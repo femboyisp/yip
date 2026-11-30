@@ -521,6 +521,7 @@ pub fn dispatch_cmd(
                 uptime_secs: start_time.elapsed().as_secs(),
                 ca_status: Some("Enforced (Root Ed25519) — Zero-Trust Admission".into()),
                 spsc_queue_drops: spsc_drops,
+                mesh_ipv4: pm.local_ipv4().map(|(ip, prefix)| format!("{ip}/{prefix}")),
             }
         }
         ControlCmd::ListPeers => {
@@ -1187,6 +1188,7 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             uptime_secs,
             ca_status,
             spsc_queue_drops,
+            mesh_ipv4,
         } => {
             if !ok {
                 return Err("daemon reported status error");
@@ -1196,6 +1198,9 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             let _ = writeln!(out, "\x1b[1;32m●\x1b[0m \x1b[1myipd\x1b[0m v{version}");
             let _ = writeln!(out, "  Device:     \x1b[1m{device}\x1b[0m");
             let _ = writeln!(out, "  Mesh IPv6:  \x1b[36m{node_addr}\x1b[0m");
+            if let Some(ip4) = mesh_ipv4 {
+                let _ = writeln!(out, "  Mesh IPv4:  \x1b[36m{ip4}\x1b[0m");
+            }
             if !public_key.is_empty() {
                 let _ = writeln!(out, "  Public Key: \x1b[33m{public_key}\x1b[0m");
             }
@@ -1301,6 +1306,9 @@ pub fn run_cli_peers(socket_path: &Path, json: bool) -> Result<(), String> {
                     parity,
                     rec
                 );
+                if !p.allowed_ips.is_empty() {
+                    println!("  allowed_ips: {}", p.allowed_ips.join(", "));
+                }
             }
             Ok(())
         }
@@ -2528,6 +2536,7 @@ mod tests {
             uptime_secs: 10,
             ca_status: None,
             spsc_queue_drops: 0,
+            mesh_ipv4: None,
         };
         let text_zero = format_cli_status(&resp_zero).unwrap();
         assert!(!text_zero.contains("Ring Drops"));
@@ -2548,6 +2557,7 @@ mod tests {
             uptime_secs: 10,
             ca_status: None,
             spsc_queue_drops: 42,
+            mesh_ipv4: None,
         };
         let text_nonzero = format_cli_status(&resp_nonzero).unwrap();
         assert!(text_nonzero.contains("Ring Drops: \x1b[31m42\x1b[0m\n"));
@@ -2583,6 +2593,7 @@ mod tests {
             uptime_secs: 10,
             ca_status: None,
             spsc_queue_drops: 0,
+            mesh_ipv4: None,
         };
         assert_eq!(
             format_cli_status(&resp_not_ok),
@@ -3075,6 +3086,7 @@ mod tests {
             fec_ratio_pct: 3,
             cert_status: "CA Valid".into(),
             alias: None,
+            allowed_ips: Vec::new(),
         };
 
         let p2 = PeerStats {
@@ -3093,6 +3105,7 @@ mod tests {
             fec_ratio_pct: 0,
             cert_status: "CA Valid".into(),
             alias: None,
+            allowed_ips: Vec::new(),
         };
 
         let peers = vec![p1, p2];

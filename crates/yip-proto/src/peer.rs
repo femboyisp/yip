@@ -71,6 +71,8 @@ pub struct PeerStats {
     pub fec_ratio_pct: u8,
     #[serde(default = "default_cert_status")]
     pub cert_status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_ips: Vec<String>,
 }
 
 fn default_cert_status() -> String {

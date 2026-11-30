@@ -212,6 +212,13 @@ pub fn run(config: Config) -> io::Result<()> {
     // Enable anti-DPI obfuscation (3a) when the network `obf_psk` is configured.
     // `None` leaves the manager on the byte-identical 2a/2b/2c plaintext path.
     manager.set_obf_psk(config.obf_psk);
+    if !config.peer_allowed_ips.is_empty() {
+        manager.set_peer_allowed_ips(config.peer_allowed_ips.clone());
+    }
+    let local_ipv4 = config
+        .node_ipv4
+        .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
+    manager.set_local_ipv4(local_ipv4);
     // Opt-in idle cover traffic (3b Task 4): a no-op unless obf is also on
     // (`PeerManager::tick_dispatch` gates cover emission on both).
     if let Some(allow) = config.allow_plaintext_gossip {
@@ -293,6 +300,14 @@ pub fn run(config: Config) -> io::Result<()> {
     // their own (plain IPv4) tunnel addresses independently of this and do
     // not depend on it succeeding.
     assign_mesh_address(&config.device, local_addr);
+    let extra_v4_routes: Vec<(std::net::Ipv4Addr, u8)> = config
+        .peer_allowed_ips
+        .values()
+        .flat_map(|v| v.iter().copied())
+        .collect();
+    if local_ipv4.is_some() || !extra_v4_routes.is_empty() {
+        assign_mesh_ipv4(&config.device, local_ipv4, &extra_v4_routes);
+    }
 
     // Set TUN non-blocking before entering the epoll loop.  run_poll also
     // calls fcntl internally (belt-and-suspenders; idempotent).
@@ -509,6 +524,37 @@ pub(crate) fn assign_mesh_address(device: &str, local_addr: std::net::Ipv6Addr) 
         Ok(s) if s.success() => {}
         Ok(s) => eprintln!("yipd: `ip -6 route add {prefix_arg} dev {device}` exited {s}"),
         Err(e) => eprintln!("yipd: could not run ip to add mesh route {prefix_arg}: {e}"),
+    }
+}
+
+/// Best-effort: assign the node's configured/cert IPv4 address (`addr/prefix`)
+/// and any static `allowed_ips` routes over `device` via the `ip` CLI.
+pub(crate) fn assign_mesh_ipv4(
+    device: &str,
+    local_ipv4: Option<(std::net::Ipv4Addr, u8)>,
+    routes: &[(std::net::Ipv4Addr, u8)],
+) {
+    if let Some((addr, prefix)) = local_ipv4 {
+        let addr_arg = format!("{addr}/{prefix}");
+        match Command::new("ip")
+            .args(["-4", "addr", "add", &addr_arg, "dev", device])
+            .status()
+        {
+            Ok(s) if s.success() => {}
+            Ok(s) => eprintln!("yipd: `ip -4 addr add {addr_arg} dev {device}` exited {s}"),
+            Err(e) => eprintln!("yipd: could not run ip to assign mesh IPv4 {addr_arg}: {e}"),
+        }
+    }
+    for &(net, prefix) in routes {
+        let route_arg = format!("{net}/{prefix}");
+        match Command::new("ip")
+            .args(["-4", "route", "replace", &route_arg, "dev", device])
+            .status()
+        {
+            Ok(s) if s.success() => {}
+            Ok(s) => eprintln!("yipd: `ip -4 route replace {route_arg} dev {device}` exited {s}"),
+            Err(e) => eprintln!("yipd: could not run ip to add IPv4 route {route_arg}: {e}"),
+        }
     }
 }
 

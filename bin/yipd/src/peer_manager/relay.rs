@@ -332,8 +332,13 @@ impl PeerManager {
                 self.peers[idx].cached_resp = Some(resp_pkt.clone());
                 self.peers[idx].cached_resp_init_eph = crate::handshake::init_ephemeral(dg);
                 self.peers[idx].last_accepted_init_ts = Some(init_ts);
+                let decoded_init_cert = Cert::decode(initiator_cert);
                 self.peers[idx].admitted_cert_not_after =
-                    Cert::decode(initiator_cert).map(|c| c.not_after);
+                    decoded_init_cert.as_ref().map(|c| c.not_after);
+                if let Some(ref cert) = decoded_init_cert {
+                    self.route_table_v4
+                        .set_cert_routes_from_cert(remote_static, cert);
+                }
                 self.peers[idx].relay = true;
                 self.peers[idx].path.committed(PathKind::Relayed);
                 self.peers[idx].path_kind = Some(PathKind::Relayed);
@@ -421,8 +426,13 @@ impl PeerManager {
                 }
                 self.by_tag.insert(dp.conn_tag(), idx);
                 self.peers[idx].session_obf_key = sess_obf;
+                let decoded_resp_cert = Cert::decode(&responder_payload);
                 self.peers[idx].admitted_cert_not_after =
-                    Cert::decode(&responder_payload).map(|c| c.not_after);
+                    decoded_resp_cert.as_ref().map(|c| c.not_after);
+                if let Some(ref cert) = decoded_resp_cert {
+                    self.route_table_v4
+                        .set_cert_routes_from_cert(self.peers[idx].pubkey, cert);
+                }
                 self.peers[idx].relay = true;
                 self.peers[idx].path.committed(PathKind::Relayed);
                 self.peers[idx].path_kind = Some(PathKind::Relayed);
@@ -505,41 +515,55 @@ impl PeerManager {
                     (None, None, Vec::new())
                 }
                 crate::epoch::EpochInbound::Tun(buf) => {
-                    self.peers[idx].rx_bytes += buf.len() as u64;
-                    self.peers[idx].rx_packets += 1;
-                    self.metrics.record_rx(buf.len() as u64, 1);
-                    (Some(buf), None, Vec::new())
+                    if !self.verify_ingress_ipv4(idx, &buf) {
+                        self.metrics.record_drop(1);
+                        (None, None, Vec::new())
+                    } else {
+                        self.peers[idx].rx_bytes += buf.len() as u64;
+                        self.peers[idx].rx_packets += 1;
+                        self.metrics.record_rx(buf.len() as u64, 1);
+                        (Some(buf), None, Vec::new())
+                    }
                 }
                 crate::epoch::EpochInbound::Send(dgs) => {
                     (None, None, dgs.iter().map(|d| d.bytes.clone()).collect())
                 }
                 crate::epoch::EpochInbound::TunThenSend(buf, dgs) => {
-                    self.peers[idx].rx_bytes += buf.len() as u64;
-                    self.peers[idx].rx_packets += 1;
-                    self.metrics.record_rx(buf.len() as u64, 1);
-                    (
-                        Some(buf),
-                        None,
-                        dgs.iter().map(|d| d.bytes.clone()).collect(),
-                    )
+                    let udp = dgs.iter().map(|d| d.bytes.clone()).collect();
+                    if !self.verify_ingress_ipv4(idx, &buf) {
+                        self.metrics.record_drop(1);
+                        (None, None, udp)
+                    } else {
+                        self.peers[idx].rx_bytes += buf.len() as u64;
+                        self.peers[idx].rx_packets += 1;
+                        self.metrics.record_rx(buf.len() as u64, 1);
+                        (Some(buf), None, udp)
+                    }
                 }
                 crate::epoch::EpochInbound::TunBatch(batch) => {
-                    let total_bytes: u64 = batch.iter().map(|b| b.len() as u64).sum();
-                    self.peers[idx].rx_bytes += total_bytes;
-                    self.peers[idx].rx_packets += batch.len() as u64;
-                    self.metrics.record_rx(total_bytes, batch.len() as u64);
-                    (None, Some(batch), Vec::new())
+                    let batch = self.filter_ingress_batch(idx, batch);
+                    if batch.is_empty() {
+                        (None, None, Vec::new())
+                    } else {
+                        let total_bytes: u64 = batch.iter().map(|b| b.len() as u64).sum();
+                        self.peers[idx].rx_bytes += total_bytes;
+                        self.peers[idx].rx_packets += batch.len() as u64;
+                        self.metrics.record_rx(total_bytes, batch.len() as u64);
+                        (None, Some(batch), Vec::new())
+                    }
                 }
                 crate::epoch::EpochInbound::TunBatchThenSend(batch, dgs) => {
-                    let total_bytes: u64 = batch.iter().map(|b| b.len() as u64).sum();
-                    self.peers[idx].rx_bytes += total_bytes;
-                    self.peers[idx].rx_packets += batch.len() as u64;
-                    self.metrics.record_rx(total_bytes, batch.len() as u64);
-                    (
-                        None,
-                        Some(batch),
-                        dgs.iter().map(|d| d.bytes.clone()).collect(),
-                    )
+                    let udp = dgs.iter().map(|d| d.bytes.clone()).collect();
+                    let batch = self.filter_ingress_batch(idx, batch);
+                    if batch.is_empty() {
+                        (None, None, udp)
+                    } else {
+                        let total_bytes: u64 = batch.iter().map(|b| b.len() as u64).sum();
+                        self.peers[idx].rx_bytes += total_bytes;
+                        self.peers[idx].rx_packets += batch.len() as u64;
+                        self.metrics.record_rx(total_bytes, batch.len() as u64);
+                        (None, Some(batch), udp)
+                    }
                 }
             };
             (res, promoted_epoch)

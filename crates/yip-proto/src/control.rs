@@ -181,6 +181,8 @@ pub enum ControlResponse {
         ca_status: Option<String>,
         #[serde(default)]
         spsc_queue_drops: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mesh_ipv4: Option<String>,
     },
     ListPeers {
         ok: bool,

@@ -191,6 +191,7 @@ fn test_all_existing_control_response_variants_round_trip() {
             uptime_secs: 100,
             ca_status: Some("valid".to_string()),
             spsc_queue_drops: 0,
+            mesh_ipv4: Some("10.42.0.1/24".to_string()),
         },
         ControlResponse::ListPeers {
             ok: true,
@@ -210,6 +211,7 @@ fn test_all_existing_control_response_variants_round_trip() {
                 rtt_ms: Some(15),
                 fec_ratio_pct: 12,
                 cert_status: "CA Valid".to_string(),
+                allowed_ips: vec!["10.42.0.3/32".to_string()],
             }],
         },
         ControlResponse::CertStatus {
@@ -634,6 +636,7 @@ fn test_peer_state_and_peer_stats_serde() {
         rtt_ms: Some(25),
         fec_ratio_pct: 10,
         cert_status: "CA Valid".to_string(),
+        allowed_ips: Vec::new(),
     };
 
     let json = serde_json::to_string(&stats).unwrap();

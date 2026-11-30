@@ -337,6 +337,8 @@ impl PeerManager {
                 }
                 if let Some(cert) = Cert::decode(initiator_cert) {
                     self.peers[idx].admitted_cert_not_after = Some(cert.not_after);
+                    self.route_table_v4
+                        .set_cert_routes_from_cert(remote_static, &cert);
                 }
                 let init_eph = crate::handshake::init_ephemeral(dg).expect(
                     "start_responder already parsed dg's msg1; its leading 32 bytes are `e`",
@@ -400,8 +402,13 @@ impl PeerManager {
                 self.peers[idx].session_obf_key = sess_obf;
                 self.peers[idx].endpoint = Some(src); // learn the observed endpoint
                 self.peers[idx].last_accepted_init_ts = Some(init_ts);
+                let decoded_init_cert = Cert::decode(initiator_cert);
                 self.peers[idx].admitted_cert_not_after =
-                    Cert::decode(initiator_cert).map(|c| c.not_after);
+                    decoded_init_cert.as_ref().map(|c| c.not_after);
+                if let Some(ref cert) = decoded_init_cert {
+                    self.route_table_v4
+                        .set_cert_routes_from_cert(remote_static, cert);
+                }
                 self.peers[idx].cached_resp = Some(resp_pkt.clone());
                 self.peers[idx].cached_resp_init_eph = crate::handshake::init_ephemeral(dg);
                 self.by_tag.insert(dp.conn_tag(), idx);
@@ -506,8 +513,13 @@ impl PeerManager {
                 }
                 self.by_tag.insert(dp.conn_tag(), idx);
                 self.peers[idx].session_obf_key = sess_obf;
+                let decoded_resp_cert = Cert::decode(&responder_payload);
                 self.peers[idx].admitted_cert_not_after =
-                    Cert::decode(&responder_payload).map(|c| c.not_after);
+                    decoded_resp_cert.as_ref().map(|c| c.not_after);
+                if let Some(ref cert) = decoded_resp_cert {
+                    self.route_table_v4
+                        .set_cert_routes_from_cert(self.peers[idx].pubkey, cert);
+                }
                 // `src` == this peer's `endpoint` (matched above). Commit the
                 // path stage we completed over (Direct or Punched); a relayed
                 // resp is handled by `relayed_handshake_resp` instead.

@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Read as _;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -47,7 +47,7 @@ fn usage() -> String {
     "usage: yip-ca <genkey|sign-cert|sign-roots|dealer-gen|serve|enroll> [args]\n\
      \n\
      yip-ca genkey\n\
-     yip-ca sign-cert --member <hex32> --member-sign <hex32> --network <hex16> (--days <N> | --secs <N>) [--ca-private <hex>] [--pq-key <hex>]\n\
+     yip-ca sign-cert --member <hex32> --member-sign <hex32> --network <hex16> (--days <N> | --secs <N>) [--ca-private <hex>] [--pq-key <hex>] [--node-ipv4 <ip/cidr>] [--ipv4-pool <net/cidr> [--pool-state <file>]] [--advertise-routes <cidr,...>]\n\
      yip-ca sign-roots --roots <file> --version <N> [--ca-private <hex>]\n\
      yip-ca dealer-gen --threshold <T> --signers <N> --out-dir <DIR>\n\
      yip-ca serve --role <coordinator|signer> ...\n\
@@ -264,6 +264,35 @@ fn cmd_sign_cert(args: &[String]) -> Result<(), String> {
         tags.push((yip_membership::cert::TAG_PQ_ENCAPS_KEY, pq_bytes));
     }
 
+    let node_ipv4 = match (flags.get("node-ipv4"), flags.get("ipv4-pool")) {
+        (Some(_), Some(_)) => {
+            return Err("cannot specify both --node-ipv4 and --ipv4-pool".to_string());
+        }
+        (Some(raw), None) => Some(parse_ipv4_cidr(raw)?),
+        (None, Some(pool_raw)) => {
+            let pool = parse_ipv4_cidr(pool_raw)?;
+            let state_path = flags
+                .get("pool-state")
+                .map(String::as_str)
+                .unwrap_or(".yip-ca-ipv4-pool.txt");
+            let member_hex = hex_encode(&member_pubkey);
+            let allocated = allocate_from_pool(pool, &member_hex, state_path)?;
+            eprintln!("allocated node_ipv4={}/{}", allocated.0, allocated.1);
+            Some(allocated)
+        }
+        (None, None) => None,
+    };
+
+    let advertised_routes = match flags.get("advertise-routes") {
+        Some(raw) => raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(parse_ipv4_cidr)
+            .collect::<Result<Vec<_>, _>>()?,
+        None => Vec::new(),
+    };
+
     let mut cert = Cert {
         version: 1,
         member_pubkey,
@@ -274,6 +303,12 @@ fn cmd_sign_cert(args: &[String]) -> Result<(), String> {
         tags,
         ca_sig: [0u8; 64],
     };
+    if let Some((ip4, prefix)) = node_ipv4 {
+        cert.set_node_ipv4(ip4, prefix);
+    }
+    if !advertised_routes.is_empty() {
+        cert.set_advertised_routes_v4(&advertised_routes);
+    }
     let sig = ca_key.sign(&cert_signing_body(&cert));
     cert.ca_sig = sig.to_bytes();
 
@@ -436,4 +471,115 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
         out.push(byte);
     }
     Ok(out)
+}
+
+fn parse_ipv4_cidr(raw: &str) -> Result<(Ipv4Addr, u8), String> {
+    let trimmed = raw.trim();
+    let (ip_str, prefix_str) = trimmed
+        .split_once('/')
+        .ok_or_else(|| format!("invalid IPv4 CIDR {trimmed:?}: expected <ip>/<prefix>"))?;
+    let ip: Ipv4Addr = ip_str
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid IPv4 address {ip_str:?}: {e}"))?;
+    let prefix: u8 = prefix_str
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid IPv4 prefix length {prefix_str:?}: {e}"))?;
+    if prefix > 32 {
+        return Err(format!(
+            "invalid IPv4 prefix length {prefix}: must be 0..=32"
+        ));
+    }
+    Ok((ip, prefix))
+}
+
+fn allocate_from_pool(
+    pool: (Ipv4Addr, u8),
+    member_hex: &str,
+    state_path: &str,
+) -> Result<(Ipv4Addr, u8), String> {
+    let (net_ip, prefix) = pool;
+    let mask = if prefix == 0 {
+        0u32
+    } else if prefix >= 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    let net_u32 = u32::from(net_ip) & mask;
+    let bcast_u32 = net_u32 | !mask;
+    let (first_host, last_host) = if prefix >= 31 {
+        (net_u32, bcast_u32)
+    } else {
+        (net_u32 + 1, bcast_u32 - 1)
+    };
+
+    let mut entries: Vec<(String, Ipv4Addr, u8)> = Vec::new();
+    if let Ok(content) = std::fs::read_to_string(state_path) {
+        for line in content.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((m, cidr)) = line.split_once('=') {
+                if let Ok((ip, p)) = parse_ipv4_cidr(cidr) {
+                    if m.trim() == member_hex {
+                        return Ok((ip, p));
+                    }
+                    entries.push((m.trim().to_string(), ip, p));
+                }
+            }
+        }
+    }
+
+    let mut candidate = first_host;
+    while candidate <= last_host {
+        let ip = Ipv4Addr::from(candidate);
+        if !entries.iter().any(|(_, used, _)| *used == ip) {
+            entries.push((member_hex.to_string(), ip, prefix));
+            let mut out = String::new();
+            for (m, used, p) in &entries {
+                let _ = writeln!(out, "{m}={used}/{p}");
+            }
+            std::fs::write(state_path, out)
+                .map_err(|e| format!("failed to write pool state {state_path:?}: {e}"))?;
+            return Ok((ip, prefix));
+        }
+        if candidate == u32::MAX {
+            break;
+        }
+        candidate += 1;
+    }
+    Err(format!("IPv4 pool {net_ip}/{prefix} is exhausted"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ipv4_pool_allocator_sequential_and_idempotent() {
+        let dir = std::env::temp_dir().join(format!("yip-ca-pool-test-{}", std::process::id()));
+        let _ = std::fs::remove_file(&dir);
+        let path = dir.to_string_lossy().to_string();
+        let pool = parse_ipv4_cidr("10.42.0.0/30").unwrap();
+
+        let a1 = allocate_from_pool(pool, "aaaa", &path).unwrap();
+        assert_eq!(a1, (Ipv4Addr::new(10, 42, 0, 1), 30));
+
+        // Idempotent for same member
+        let a1_again = allocate_from_pool(pool, "aaaa", &path).unwrap();
+        assert_eq!(a1_again, a1);
+
+        // Next member gets .2
+        let a2 = allocate_from_pool(pool, "bbbb", &path).unwrap();
+        assert_eq!(a2, (Ipv4Addr::new(10, 42, 0, 2), 30));
+
+        // /30 only has .1 and .2 as usable hosts; third fails
+        let err = allocate_from_pool(pool, "cccc", &path).unwrap_err();
+        assert!(err.contains("exhausted"));
+
+        let _ = std::fs::remove_file(&dir);
+    }
 }
