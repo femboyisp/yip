@@ -42,8 +42,9 @@ declare -A DST=(
     [netbird]="$NB_B"
     [nebula]="$NEB_B"
     [openziti]="${OZ_B:-}"
+    [netmaker]="${NM_B:-}"
 )
-TUNNELS=(baseline yip wireguard wireguard-go amneziawg openvpn n2n zerotier tailscale netbird nebula openziti)
+TUNNELS=(baseline yip wireguard wireguard-go amneziawg openvpn n2n zerotier tailscale netbird nebula openziti netmaker)
 
 # ── iperf3 server on B (whole-suite) ────────────────────────────────────────
 iperf_up()   { B "systemctl reset-failed yipbench-iperf 2>/dev/null; systemctl stop yipbench-iperf 2>/dev/null; \

@@ -627,15 +627,15 @@ The table below provides a quick reference to all cryptographic algorithms, key 
 
 ---
 
-## 9. Trust-Model Comparison: `yip` vs. OpenZiti
+## 9. Trust-Model Comparison: `yip` vs. OpenZiti & Netmaker
 
-OpenZiti and `yip` both eliminate implicit trust in the underlay network, but they sit at different points in the control-plane, cryptographic, and data-plane design space:
+OpenZiti, Netmaker, and `yip` all target zero-trust overlay networking, but they sit at different points in the control-plane, cryptographic, and data-plane design space:
 
-| Dimension | OpenZiti (`ziti` + `ziti-edge-tunnel`) | `yip` (`yipd` + `yip-ca`) |
-| :--- | :--- | :--- |
-| **Control & Trust Root** | Centralized Controller + X.509 PKI (classical ECDSA/RSA) issuing edge identities and policy ACLs | Offline root CA or decentralized **RFC 9591 FROST *t*-of-*n* Threshold CA** (ROAST Byzantine-resilient quorum) |
-| **Data-Plane Topology** | Controller + Edge Router fabric (traffic traverses edge router(s) for dial/bind mediation) | **Direct P2P mesh** with STUN hole punching + optional blind encrypted relay fallback |
-| **Key Exchange & PQ** | Classical TLS/mTLS (X.509 certificates; no built-in ML-KEM hybrid) | **Hybrid Post-Quantum Noise** (`PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3`) |
-| **Addressing & Anti-Spoofing** | Service-level DNS/IP interception (`intercept.v1` / `host.v1`) via `ziti-edge-tunnel` | Cryptographic `fd00::/8` IPv6 (`BLAKE3-120`) + signed-cert/static IPv4 routing with strict ingress RPF |
-| **Loss Resilience** | TCP/TLS transport over underlay: vulnerable to TCP-over-TCP head-of-line blocking under packet loss | UDP datagram plane with **in-flight Cauchy RS-FEC** (`GF(256)`), preventing TCP collapse up to ~5-10% loss |
-| **DPI / Censorship Resistance** | Standard TLS 1.3 ALPN/SNI handshakes (identifiable by active TLS probing unless fronted) | Zero-magic-byte SipHash-CTR wire codec, `yip-obf` masking, Chrome TLS profile, and **REALITY** splice-on-probe |
+| Dimension | OpenZiti (`ziti` + `ziti-edge-tunnel`) | Netmaker (`netmaker` + `netclient`) | `yip` (`yipd` + `yip-ca`) |
+| :--- | :--- | :--- | :--- |
+| **Control & Trust Root** | Centralized Controller + X.509 PKI (classical ECDSA/RSA) issuing edge identities and policy ACLs | Centralized REST API + external MQTT broker (`mosquitto`) distributing WireGuard keys and ACLs | Offline root CA or decentralized **RFC 9591 FROST *t*-of-*n* Threshold CA** (ROAST Byzantine-resilient quorum) |
+| **Data-Plane Topology** | Controller + Edge Router fabric (traffic traverses edge router(s) for dial/bind mediation) | Direct P2P WireGuard mesh (kernel `wg` managed by `netclient`) with optional relay/egress gateway | **Direct P2P mesh** with STUN hole punching + optional blind encrypted relay fallback |
+| **Key Exchange & PQ** | Classical TLS/mTLS (X.509 certificates; no built-in ML-KEM hybrid) | Classical X25519 Noise_IK (standard WireGuard; no built-in ML-KEM hybrid) | **Hybrid Post-Quantum Noise** (`PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3`) |
+| **Addressing & Anti-Spoofing** | Service-level DNS/IP interception (`intercept.v1` / `host.v1`) via `ziti-edge-tunnel` | Control-plane assigned IPv4/IPv6 with WireGuard `AllowedIPs` cryptokey routing | Cryptographic `fd00::/8` IPv6 (`BLAKE3-120`) + signed-cert/static IPv4 routing with strict ingress RPF |
+| **Loss Resilience** | TCP/TLS transport over underlay: vulnerable to TCP-over-TCP head-of-line blocking under packet loss | Unmitigated UDP/WireGuard: inner TCP collapses under 1–10% underlay loss | UDP datagram plane with **in-flight Cauchy RS-FEC** (`GF(256)`), preventing TCP collapse up to ~5-10% loss |
+| **DPI / Censorship Resistance** | Standard TLS 1.3 ALPN/SNI handshakes (identifiable by active TLS probing unless fronted) | Standard WireGuard UDP headers/handshake (easily fingerprinted by DPI) | Zero-magic-byte SipHash-CTR wire codec, `yip-obf` masking, Chrome TLS profile, and **REALITY** splice-on-probe |

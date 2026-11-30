@@ -51,6 +51,8 @@ check_status() {
     (command -v nebula >/dev/null 2>&1 && command -v nebula-cert >/dev/null 2>&1) && echo "INSTALLED ($(which nebula))" || echo "MISSING"
     printf "  %-12s : " "OpenZiti"
     (command -v ziti >/dev/null 2>&1 && command -v ziti-edge-tunnel >/dev/null 2>&1) && echo "INSTALLED ($(which ziti-edge-tunnel))" || echo "MISSING"
+    printf "  %-12s : " "Netmaker"
+    (command -v netmaker >/dev/null 2>&1 && command -v netclient >/dev/null 2>&1) && echo "INSTALLED ($(which netclient))" || (command -v netclient >/dev/null 2>&1 && echo "CLIENT-ONLY ($(which netclient))" || echo "MISSING")
 }
 
 setup_wireguard_go() {
@@ -332,6 +334,37 @@ setup_openziti() {
     log "OpenZiti setup step complete."
 }
 
+setup_netmaker() {
+    log "Setting up Netmaker (netmaker, nmctl & netclient)..."
+    local nm_tag nm_arch nm_base
+    nm_tag="$(curl -sIL https://github.com/gravitl/netmaker/releases/latest | grep -i '^location:' | tail -1 | tr -d '\r' | awk -F'/' '{print $NF}' || true)"
+    nm_arch="amd64"
+    [ "$(uname -m)" = "aarch64" ] && nm_arch="arm64"
+    if [ -n "$nm_tag" ]; then
+        nm_base="https://github.com/gravitl/netmaker/releases/download/${nm_tag}"
+        if ! command -v netmaker >/dev/null 2>&1; then
+            log "Fetching netmaker ${nm_tag}..."
+            curl -fsSL -o "$TARGET_BIN_DIR/netmaker" "${nm_base}/netmaker-linux-${nm_arch}" 2>/dev/null || true
+            [ -f "$TARGET_BIN_DIR/netmaker" ] && chmod 755 "$TARGET_BIN_DIR/netmaker" || true
+        fi
+        if ! command -v nmctl >/dev/null 2>&1; then
+            log "Fetching nmctl ${nm_tag}..."
+            curl -fsSL -o "$TARGET_BIN_DIR/nmctl" "${nm_base}/nmctl-linux-${nm_arch}" 2>/dev/null || true
+            [ -f "$TARGET_BIN_DIR/nmctl" ] && chmod 755 "$TARGET_BIN_DIR/nmctl" || true
+        fi
+    fi
+    if ! command -v netclient >/dev/null 2>&1; then
+        local nc_tag
+        nc_tag="$(curl -sIL https://github.com/gravitl/netclient/releases/latest | grep -i '^location:' | tail -1 | tr -d '\r' | awk -F'/' '{print $NF}' || true)"
+        if [ -n "$nc_tag" ]; then
+            log "Fetching netclient ${nc_tag}..."
+            curl -fsSL -o "$TARGET_BIN_DIR/netclient" "https://github.com/gravitl/netclient/releases/download/${nc_tag}/netclient-linux-${nm_arch}" 2>/dev/null || true
+            [ -f "$TARGET_BIN_DIR/netclient" ] && chmod 755 "$TARGET_BIN_DIR/netclient" || true
+        fi
+    fi
+    log "Netmaker setup step complete."
+}
+
 # ── Entrypoint ────────────────────────────────────────────────────────────────
 if [ $# -eq 0 ] || [ "${1:-}" = "--check" ]; then
     check_status
@@ -349,6 +382,7 @@ while [ $# -gt 0 ]; do
             setup_netbird
             setup_nebula
             setup_openziti
+            setup_netmaker
             ;;
         --wireguard-go)
             setup_wireguard_go
@@ -374,12 +408,15 @@ while [ $# -gt 0 ]; do
         --openziti)
             setup_openziti
             ;;
+        --netmaker)
+            setup_netmaker
+            ;;
         --check)
             check_status
             ;;
         *)
             echo "Unknown argument: $1"
-            echo "Usage: $0 [--all | --wireguard-go | --amneziawg | --n2n | --zerotier | --tailscale | --netbird | --nebula | --openziti | --check]"
+            echo "Usage: $0 [--all | --wireguard-go | --amneziawg | --n2n | --zerotier | --tailscale | --netbird | --nebula | --openziti | --netmaker | --check]"
             exit 1
             ;;
     esac
