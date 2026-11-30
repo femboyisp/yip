@@ -51,15 +51,37 @@ use crate::peer_manager::PeerManager;
 /// Only returns on a fatal I/O error.
 pub fn run(config: Config) -> io::Result<()> {
     // Regime B single-peer multi-core throughput scaling & AF_XDP kernel bypass:
-    // When shards > 1 or AF_XDP kernel bypass is enabled, delegate to the sharded event loop which
-    // provides symmetric flow pinning (guaranteeing zero TCP reordering), lock-free cross-shard SPSC routing,
-    // multi-port UDP egress pool selection, AF_XDP ring processing, and 20 Hz coalesced timer ticks.
-    if config.shards > 1 || config.xdp {
+    // When shards > 1 or AF_XDP kernel bypass is enabled on raw UDP (without TLS/REALITY relay-dial),
+    // delegate to the sharded event loop which provides symmetric flow pinning (guaranteeing zero TCP
+    // reordering), lock-free cross-shard SPSC routing, multi-port UDP egress pool selection, AF_XDP
+    // ring processing, and 20 Hz coalesced timer ticks.
+    let is_relay_tls_or_reality = matches!(
+        config.rendezvous,
+        Some(crate::config::Rendezvous::Tls { .. } | crate::config::Rendezvous::Reality { .. })
+    );
+    if config.xdp
+        && (config.transport != crate::config::TransportMode::RawUdp || is_relay_tls_or_reality)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "AF_XDP currently only supports raw UDP transport without TLS/REALITY relay-dial",
+        ));
+    }
+    if (config.shards > 1 || config.xdp)
+        && config.transport == crate::config::TransportMode::RawUdp
+        && !is_relay_tls_or_reality
+    {
         let shards = config.shards.max(1);
         if config.driver.as_deref() == Some("uring") && shards > 1 {
             eprintln!("yipd: note: driver 'uring' specified with shards > 1; io_uring operates in single-shard mode, using sharded epoll engine");
         }
         return crate::sharding::run_sharded(config, shards);
+    }
+    if config.shards > 1 {
+        eprintln!(
+            "yipd: note: shards={} falls back to single-shard event loop for TLS/REALITY relay or non-raw transport",
+            config.shards
+        );
     }
 
     // The data-plane UDP socket is bound lazily, only on the transports that
