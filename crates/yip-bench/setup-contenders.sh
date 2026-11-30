@@ -49,6 +49,8 @@ check_status() {
     (command -v netbird >/dev/null 2>&1 && command -v netbird-mgmt >/dev/null 2>&1 && command -v netbird-signal >/dev/null 2>&1) && echo "INSTALLED ($(which netbird))" || (command -v netbird >/dev/null 2>&1 && echo "CLIENT-ONLY ($(which netbird))" || echo "MISSING")
     printf "  %-12s : " "Nebula"
     (command -v nebula >/dev/null 2>&1 && command -v nebula-cert >/dev/null 2>&1) && echo "INSTALLED ($(which nebula))" || echo "MISSING"
+    printf "  %-12s : " "OpenZiti"
+    (command -v ziti >/dev/null 2>&1 && command -v ziti-edge-tunnel >/dev/null 2>&1) && echo "INSTALLED ($(which ziti-edge-tunnel))" || echo "MISSING"
 }
 
 setup_wireguard_go() {
@@ -284,6 +286,52 @@ setup_nebula() {
     log "Nebula setup step complete."
 }
 
+setup_openziti() {
+    log "Setting up OpenZiti (ziti & ziti-edge-tunnel)..."
+    if ! command -v ziti >/dev/null 2>&1; then
+        log "Fetching prebuilt ziti CLI/controller/router..."
+        local ziti_tag ziti_ver ziti_arch ziti_url ziti_tmp
+        ziti_tag="$(curl -sIL https://github.com/openziti/ziti/releases/latest | grep -i '^location:' | tail -1 | tr -d '\r' | awk -F'/' '{print $NF}' || true)"
+        if [ -n "$ziti_tag" ]; then
+            ziti_ver="${ziti_tag#v}"
+            ziti_arch="amd64"
+            [ "$(uname -m)" = "aarch64" ] && ziti_arch="arm64"
+            ziti_url="https://github.com/openziti/ziti/releases/download/${ziti_tag}/ziti-linux-${ziti_arch}-${ziti_ver}.tar.gz"
+            ziti_tmp="$(mktemp -d /tmp/ziti.XXXXXX)"
+            if curl -fsSL "$ziti_url" 2>/dev/null | tar -xz -C "$ziti_tmp" 2>/dev/null; then
+                local ziti_bin
+                ziti_bin="$(find "$ziti_tmp" -type f -name ziti | head -1)"
+                [ -n "$ziti_bin" ] && install -m 755 "$ziti_bin" "$TARGET_BIN_DIR/ziti" 2>/dev/null || true
+            fi
+            rm -rf "$ziti_tmp"
+        fi
+    fi
+    if ! command -v ziti-edge-tunnel >/dev/null 2>&1; then
+        log "Fetching prebuilt ziti-edge-tunnel..."
+        local tun_tag tun_arch tun_url tun_tmp tun_zip
+        tun_tag="$(curl -sIL https://github.com/openziti/ziti-tunnel-sdk-c/releases/latest | grep -i '^location:' | tail -1 | tr -d '\r' | awk -F'/' '{print $NF}' || true)"
+        if [ -n "$tun_tag" ]; then
+            tun_arch="x86_64"
+            [ "$(uname -m)" = "aarch64" ] && tun_arch="arm64"
+            tun_url="https://github.com/openziti/ziti-tunnel-sdk-c/releases/download/${tun_tag}/ziti-edge-tunnel-Linux_${tun_arch}.zip"
+            tun_tmp="$(mktemp -d /tmp/ziti-tun.XXXXXX)"
+            tun_zip="$tun_tmp/ziti-edge-tunnel.zip"
+            if curl -fsSL -o "$tun_zip" "$tun_url" 2>/dev/null; then
+                if command -v unzip >/dev/null 2>&1; then
+                    unzip -q "$tun_zip" -d "$tun_tmp" 2>/dev/null || true
+                elif command -v python3 >/dev/null 2>&1; then
+                    python3 -m zipfile -e "$tun_zip" "$tun_tmp" 2>/dev/null || true
+                fi
+                local tun_bin
+                tun_bin="$(find "$tun_tmp" -type f -name ziti-edge-tunnel | head -1)"
+                [ -n "$tun_bin" ] && install -m 755 "$tun_bin" "$TARGET_BIN_DIR/ziti-edge-tunnel" 2>/dev/null || true
+            fi
+            rm -rf "$tun_tmp"
+        fi
+    fi
+    log "OpenZiti setup step complete."
+}
+
 # ── Entrypoint ────────────────────────────────────────────────────────────────
 if [ $# -eq 0 ] || [ "${1:-}" = "--check" ]; then
     check_status
@@ -300,6 +348,7 @@ while [ $# -gt 0 ]; do
             setup_tailscale
             setup_netbird
             setup_nebula
+            setup_openziti
             ;;
         --wireguard-go)
             setup_wireguard_go
@@ -322,12 +371,15 @@ while [ $# -gt 0 ]; do
         --nebula)
             setup_nebula
             ;;
+        --openziti)
+            setup_openziti
+            ;;
         --check)
             check_status
             ;;
         *)
             echo "Unknown argument: $1"
-            echo "Usage: $0 [--all | --wireguard-go | --amneziawg | --n2n | --zerotier | --tailscale | --netbird | --nebula | --check]"
+            echo "Usage: $0 [--all | --wireguard-go | --amneziawg | --n2n | --zerotier | --tailscale | --netbird | --nebula | --openziti | --check]"
             exit 1
             ;;
     esac

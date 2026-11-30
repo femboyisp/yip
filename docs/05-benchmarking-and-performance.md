@@ -717,3 +717,19 @@ To eliminate inter-core cache-line bouncing and lock-free ring thrashing:
    ```bash
    numactl --cpunodebind=0 --membind=0 yipd /etc/yip/node.config
    ```
+
+---
+
+## OpenZiti Contender Loss-Sweep Baseline (`netns` `veth` + `tc netem`)
+
+OpenZiti (`ziti v2.0.9` controller/router + `ziti-edge-tunnel v1.20.0`) is integrated into [`crates/yip-bench/setup-contenders.sh`](../crates/yip-bench/setup-contenders.sh) (`--openziti`) and [`crates/yip-bench/tests/run-iperf-compare.sh`](../crates/yip-bench/tests/run-iperf-compare.sh). Measured locally in isolated Linux network namespaces over a `veth` pair with symmetric `tc netem` (`delay 5ms`, `loss X%`, `iperf3 -t 8`, single-stream `cubic` TCP and `2G` UDP):
+
+| Loss (`netem`) | TCP Goodput | UDP Goodput | CPU % | RAM (MB) |
+| :---: | :---: | :---: | :---: | :---: |
+| **0%** | 875.5 Mbit/s | 374.1 Mbit/s | 48.3% | 187.8 MB |
+| **1%** | 18.4 Mbit/s | 16.7 Mbit/s | 24.6% | 187.6 MB |
+| **3%** | 8.1 Mbit/s | 7.5 Mbit/s | 20.1% | 181.7 MB |
+| **5%** | 4.5 Mbit/s | 5.4 Mbit/s | 20.3% | 181.8 MB |
+| **10%** | 1.5 Mbit/s | 1.2 Mbit/s | 26.7% | 184.2 MB |
+
+Because OpenZiti's edge router / tunnel link runs over TLS/TCP, injected underlay packet loss triggers head-of-line blocking and CUBIC congestion-window collapse (dropping from 875.5 Mbit/s at 0% loss to 18.4 Mbit/s at 1% loss). By contrast, `yip` reconstructs lost symbols in-flight via Cauchy RS-FEC without stalling the inner TCP stream.

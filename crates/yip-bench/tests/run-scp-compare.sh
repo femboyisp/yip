@@ -44,9 +44,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 # ── configuration ─────────────────────────────────────────────────────────────
-CONTENDERS="${CONTENDERS:-yip wireguard wireguard-go amneziawg openvpn n2n zerotier tailscale netbird nebula}"
+CONTENDERS="${CONTENDERS:-yip wireguard wireguard-go amneziawg openvpn n2n zerotier tailscale netbird nebula openziti}"
 if [ "$CONTENDERS" = "all" ]; then
-    CONTENDERS="yip wireguard wireguard-go amneziawg openvpn n2n zerotier tailscale netbird nebula"
+    CONTENDERS="yip wireguard wireguard-go amneziawg openvpn n2n zerotier tailscale netbird nebula openziti"
 fi
 LOSS_RATES="${LOSS_RATES:-0 5 10}"
 FILE_SIZES_MB="${FILE_SIZES_MB:-100}"

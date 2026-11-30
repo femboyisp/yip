@@ -6,6 +6,10 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Added
+- **OpenZiti Benchmark Contender Integration & Trust-Model Comparison (`crates/yip-bench`, `docs`, #303).**
+  - Added `setup_openziti` (`ziti` + `ziti-edge-tunnel`) to `crates/yip-bench/setup-contenders.sh` and OpenZiti netns lifecycle/telemetry to `contenders-lib.sh`, `run-iperf-compare.sh`, `run-scp-compare.sh`, and `wan/run-wan-bench.sh`.
+  - Ran the `0%/1%/3%/5%/10%` `netem` loss sweep for OpenZiti (`875.5 Mbit/s` @ 0% collapsing to `18.4 Mbit/s` @ 1% and `1.5 Mbit/s` @ 10%), updated `generate-graphs.py`, and regenerated benchmark SVG/PNG assets.
+  - Added a trust-model comparison section in `docs/04-security-and-threat-model.md` contrasting OpenZiti's centralized controller/edge-router X.509 PKI against `yip`'s RFC 9591 FROST threshold CA, ML-KEM-768 hybrid PQNoise, and direct P2P mesh.
 - **Per-Peer Mesh IPv4 Routing, Ingress RPF, and CA Pool Allocation (`crates/yip-membership`, `crates/yip-proto`, `bin/yipd`, `bin/yip-ca`, #306).**
   - Added signed membership certificate extension tags `TAG_NODE_IPV4` and `TAG_ADVERTISED_ROUTES_V4` in `yip-membership` to carry each node's mesh IPv4 address and advertised IPv4 subnets.
   - Added `[node] ipv4`, `[node] advertise_routes`, and per-peer `[[peer]] allowed_ips` CIDR configuration directives in `yipd`.

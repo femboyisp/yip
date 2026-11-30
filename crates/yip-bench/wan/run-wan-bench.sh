@@ -41,8 +41,9 @@ declare -A DST=(
     [tailscale]="$TS_B"
     [netbird]="$NB_B"
     [nebula]="$NEB_B"
+    [openziti]="${OZ_B:-}"
 )
-TUNNELS=(baseline yip wireguard wireguard-go amneziawg openvpn n2n zerotier tailscale netbird nebula)
+TUNNELS=(baseline yip wireguard wireguard-go amneziawg openvpn n2n zerotier tailscale netbird nebula openziti)
 
 # ── iperf3 server on B (whole-suite) ────────────────────────────────────────
 iperf_up()   { B "systemctl reset-failed yipbench-iperf 2>/dev/null; systemctl stop yipbench-iperf 2>/dev/null; \

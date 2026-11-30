@@ -13,6 +13,7 @@
 #   8. tailscale    — Mesh VPN based on WireGuard with Headscale self-hosted coordination server
 #   9. netbird      — WireGuard-based overlay mesh with local management & WebRTC signaling
 #  10. nebula       — Mutually authenticated peer-to-peer overlay network (Slack / Defined Networking)
+#  11. openziti     — Zero-trust overlay mesh (OpenZiti controller/router + ziti-edge-tunnel)
 #
 # Sourced by run-iperf-compare.sh and run-scp-compare.sh.
 set -euo pipefail
@@ -113,6 +114,14 @@ NEB_PORT="4242"
 NEB_AVAILABLE=""
 PID_NEB_A=""; PID_NEB_B=""
 
+# ── 11. OpenZiti ──────────────────────────────────────────────────────────────
+NS_ZIA="${NS_ZIA:-ipfZIA}"; NS_ZIB="${NS_ZIB:-ipfZIB}"; VZIA="${VZIA:-ipfvZIA}"; VZIB="${VZIB:-ipfvZIB}"
+VZIA_IP="${VZIA_IP:-10.30.0.1}"; VZIB_IP="${VZIB_IP:-10.30.0.2}"
+TUN_ZIA_IP="${TUN_ZIA_IP:-10.31.0.1}"; TUN_ZIB_IP="${TUN_ZIB_IP:-10.31.0.2}"
+TUN_ZIA_IP6="${TUN_ZIA_IP6:-N/A}"; TUN_ZIB_IP6="${TUN_ZIB_IP6:-N/A}"
+OZ_AVAILABLE=""
+PID_OZ_QS=""; PID_OZ_TUN=""
+
 ALL_NETNS_LIST=(
     "$NS_YA" "$NS_YB"
     "$NS_WA" "$NS_WB"
@@ -124,6 +133,7 @@ ALL_NETNS_LIST=(
     "$NS_TA" "$NS_TB"
     "$NS_BA" "$NS_BB"
     "$NS_EA" "$NS_EB"
+    "$NS_ZIA" "$NS_ZIB"
 )
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1564,6 +1574,104 @@ stop_nebula() {
     rm -rf "$TMPDIR_TEST/nebula" "$TMPDIR_TEST/nebula_a.log" "$TMPDIR_TEST/nebula_b.log" 2>/dev/null || true
 }
 
+start_openziti() {
+    if ! command -v ziti >/dev/null 2>&1 || ! command -v ziti-edge-tunnel >/dev/null 2>&1; then
+        echo "[openziti] SKIP: ziti or ziti-edge-tunnel binary not found"
+        OZ_AVAILABLE=false
+        return 1
+    fi
+    echo "[openziti] setting up OpenZiti controller/router + ziti-edge-tunnel"
+    make_pair "$NS_ZIA" "$NS_ZIB" "$VZIA" "$VZIB" "$VZIA_IP" "$VZIB_IP"
+    ip netns exec "$NS_ZIA" ip addr add "${TUN_ZIA_IP}/32" dev lo 2>/dev/null || true
+
+    local oz_dir="$TMPDIR_TEST/openziti"
+    mkdir -p "$oz_dir/home" "/etc/netns/$NS_ZIA" "/etc/netns/$NS_ZIB"
+    printf "127.0.0.1 localhost\n%s ziti-ctrl.local\n" "$VZIA_IP" > "/etc/netns/$NS_ZIA/hosts"
+    printf "127.0.0.1 localhost\n%s ziti-ctrl.local\n" "$VZIA_IP" > "/etc/netns/$NS_ZIB/hosts"
+
+    ip netns exec "$NS_ZIA" env ZITI_HOME="$oz_dir/home" \
+        ziti edge quickstart \
+        --home "$oz_dir/home" \
+        --ctrl-address "ziti-ctrl.local" \
+        --ctrl-port 1280 \
+        --router-address "ziti-ctrl.local" \
+        --router-port 3022 \
+        --username admin \
+        --password admin \
+        > "$TMPDIR_TEST/openziti_qs.log" 2>&1 &
+    PID_OZ_QS=$!
+
+    local elapsed=0 interval=0.5 max_wait=30
+    while true; do
+        if ip netns exec "$NS_ZIB" ziti edge login "ziti-ctrl.local:1280" -u admin -p admin -y >/dev/null 2>&1; then
+            break
+        fi
+        if ! kill -0 "$PID_OZ_QS" 2>/dev/null; then
+            echo "[error] openziti quickstart died during startup" >&2
+            cat "$TMPDIR_TEST/openziti_qs.log" >&2 || true
+            stop_openziti
+            OZ_AVAILABLE=false
+            return 1
+        fi
+        elapsed=$(awk "BEGIN {print $elapsed + $interval}")
+        if awk "BEGIN {exit ($elapsed >= $max_wait) ? 0 : 1}"; then
+            echo "[error] timed out waiting for openziti controller" >&2
+            cat "$TMPDIR_TEST/openziti_qs.log" >&2 || true
+            stop_openziti
+            OZ_AVAILABLE=false
+            return 1
+        fi
+        sleep "$interval"
+    done
+
+    ip netns exec "$NS_ZIB" ziti edge create identity ziti-b -a dialer -o "$oz_dir/b.jwt" >/dev/null 2>&1
+    ip netns exec "$NS_ZIB" ziti edge enroll "$oz_dir/b.jwt" -o "$oz_dir/b.json" >/dev/null 2>&1
+    ip netns exec "$NS_ZIB" ziti edge create config iperf-intercept intercept.v1 \
+        "{\"protocols\":[\"tcp\",\"udp\"],\"addresses\":[\"${TUN_ZIA_IP}\"],\"portRanges\":[{\"low\":1,\"high\":65535}]}" >/dev/null 2>&1
+    ip netns exec "$NS_ZIB" ziti edge create config iperf-host host.v1 \
+        "{\"forwardProtocol\":true,\"allowedProtocols\":[\"tcp\",\"udp\"],\"address\":\"${TUN_ZIA_IP}\",\"forwardPort\":true,\"allowedPortRanges\":[{\"low\":1,\"high\":65535}]}" >/dev/null 2>&1
+    ip netns exec "$NS_ZIB" ziti edge create service iperf-svc --configs iperf-intercept,iperf-host >/dev/null 2>&1
+    ip netns exec "$NS_ZIB" ziti edge create service-policy iperf-dial Dial --service-roles '@iperf-svc' --identity-roles '#dialer' >/dev/null 2>&1
+    ip netns exec "$NS_ZIB" ziti edge create service-policy iperf-bind Bind --service-roles '@iperf-svc' --identity-roles '#all' >/dev/null 2>&1
+
+    ip netns exec "$NS_ZIB" ziti-edge-tunnel run -i "$oz_dir/b.json" > "$TMPDIR_TEST/openziti_tun.log" 2>&1 &
+    PID_OZ_TUN=$!
+
+    elapsed=0
+    while true; do
+        if ip netns exec "$NS_ZIB" ip route show | grep -q "${TUN_ZIA_IP}"; then
+            break
+        fi
+        if ! kill -0 "$PID_OZ_TUN" 2>/dev/null; then
+            echo "[error] ziti-edge-tunnel died during startup" >&2
+            cat "$TMPDIR_TEST/openziti_tun.log" >&2 || true
+            stop_openziti
+            OZ_AVAILABLE=false
+            return 1
+        fi
+        elapsed=$(awk "BEGIN {print $elapsed + $interval}")
+        if awk "BEGIN {exit ($elapsed >= 20) ? 0 : 1}"; then
+            echo "[error] timed out waiting for ziti-edge-tunnel intercept route" >&2
+            cat "$TMPDIR_TEST/openziti_tun.log" >&2 || true
+            stop_openziti
+            OZ_AVAILABLE=false
+            return 1
+        fi
+        sleep "$interval"
+    done
+    sleep 1
+    OZ_AVAILABLE=true
+    return 0
+}
+
+stop_openziti() {
+    LAST_CHECK_PIDS=("$PID_OZ_QS:ozQuickstart" "$PID_OZ_TUN:ozTunnel")
+    reap_pids "$PID_OZ_QS" "$PID_OZ_TUN"
+    PID_OZ_QS=""; PID_OZ_TUN=""
+    clean_netns "$NS_ZIA" "$NS_ZIB"
+    rm -rf "/etc/netns/$NS_ZIA" "/etc/netns/$NS_ZIB" "$TMPDIR_TEST/openziti" "$TMPDIR_TEST/openziti_qs.log" "$TMPDIR_TEST/openziti_tun.log" 2>/dev/null || true
+}
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Contender Query & Dispatch
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1641,6 +1749,13 @@ get_contender_info() {
             TUN_A_IP="$TUN_EA_IP"; TUN_B_IP="$TUN_EB_IP"
             TUN_A_IP6="$TUN_EA_IP6"; TUN_B_IP6="$TUN_EB_IP6"
             ;;
+        openziti|ziti)
+            CONTENDER_CANONICAL="openziti"
+            NS_A="$NS_ZIA"; NS_B="$NS_ZIB"; VETH_A="$VZIA"; VETH_B="$VZIB"
+            VETH_A_IP="$VZIA_IP"; VETH_B_IP="$VZIB_IP"
+            TUN_A_IP="$TUN_ZIA_IP"; TUN_B_IP="$TUN_ZIB_IP"
+            TUN_A_IP6="$TUN_ZIA_IP6"; TUN_B_IP6="$TUN_ZIB_IP6"
+            ;;
         *)
             return 1
             ;;
@@ -1662,6 +1777,7 @@ start_contender() {
         tailscale|ts) start_tailscale || rc=$? ;;
         netbird|nb) start_netbird || rc=$? ;;
         nebula|neb) start_nebula || rc=$? ;;
+        openziti|ziti) start_openziti || rc=$? ;;
         *) echo "[error] unknown contender: $name" >&2; return 1 ;;
     esac
     if [ $rc -ne 0 ]; then
@@ -1684,6 +1800,7 @@ stop_contender() {
         tailscale|ts) stop_tailscale ;;
         netbird|nb) stop_netbird ;;
         nebula|neb) stop_nebula ;;
+        openziti|ziti) stop_openziti ;;
         *) echo "[error] unknown contender: $name" >&2; return 1 ;;
     esac
 }
@@ -1699,10 +1816,11 @@ start_all_contenders() {
     start_contender "tailscale" || true
     start_contender "netbird" || true
     start_contender "nebula" || true
+    start_contender "openziti" || true
 }
 
 stop_all_contenders() {
-    for c in yip wireguard wireguard-go amneziawg openvpn n2n zerotier tailscale netbird nebula; do
+    for c in yip wireguard wireguard-go amneziawg openvpn n2n zerotier tailscale netbird nebula openziti; do
         stop_contender "$c"
     done
 }

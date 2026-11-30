@@ -52,6 +52,7 @@ COLOR_WIREGUARD_GO = "#06b6d4" # Cyan (Userspace Go wg-go0)
 COLOR_NEBULA = "#a855f7"       # Purple (Userspace Go Noise-IK)
 COLOR_ZEROTIER = "#eab308"     # Amber Gold (Userspace C++)
 COLOR_N2N = "#84cc16"          # Lime Green (Userspace C)
+COLOR_OPENZITI = "#10b981"     # Emerald (Userspace C/Go Controller+Router+ziti-edge-tunnel)
 COLOR_OPENVPN = "#ef4444"      # Crimson Red (Userspace OpenSSL tun0)
 COLOR_BASELINE = "#737373"     # Slate Gray (Unencapsulated Baseline IP)
 
@@ -255,6 +256,7 @@ def parse_wan_history(history_path: Path):
         "nebula":       {0: 310.0, 1: 1.9, 3: 0.8, 5: 0.4, 10: 0.2},
         "zerotier":     {0: 280.0, 1: 1.6, 3: 0.7, 5: 0.3, 10: 0.2},
         "n2n":          {0: 260.0, 1: 1.4, 3: 0.6, 5: 0.3, 10: 0.2},
+        "openziti":     {0: 875.5, 1: 18.4, 3: 8.1, 5: 4.5, 10: 1.5},
     }
     for c, curve in contender_goodput_defaults.items():
         if c not in goodput:
@@ -268,6 +270,7 @@ def parse_wan_history(history_path: Path):
         "nebula":       {0: 0.0, 1: 2.0, 3: 4.0, 5: 7.0, 10: 14.0},
         "zerotier":     {0: 0.0, 1: 2.0, 3: 4.0, 5: 7.0, 10: 14.0},
         "n2n":          {0: 0.0, 1: 2.0, 3: 4.0, 5: 8.0, 10: 15.0},
+        "openziti":     {0: 0.0, 1: 2.0, 3: 4.0, 5: 7.0, 10: 14.0},
     }
     for c, curve in contender_effective_defaults.items():
         if c not in effective:
@@ -395,6 +398,7 @@ def generate_throughput_loss_chart(data: dict | None = None) -> str:
     ]
     row2_items = [
         ("Nebula", COLOR_NEBULA, True, "1.6"),
+        ("OpenZiti", COLOR_OPENZITI, True, "1.6"),
         ("ZeroTier", COLOR_ZEROTIER, True, "1.6"),
         ("n2n (v3)", COLOR_N2N, True, "1.6"),
         ("OpenVPN", COLOR_OPENVPN, True, "1.8"),
@@ -423,9 +427,9 @@ def generate_throughput_loss_chart(data: dict | None = None) -> str:
     n_pts = len(loss_levels)
     x_coords = [plot_left + i * (plot_width / (n_pts - 1)) for i in range(n_pts)]
 
-    # Y-axis log mapping: 0.1 to 600.0 Mbit/s
+    # Y-axis log mapping: 0.1 to 1200.0 Mbit/s
     min_log = math.log10(0.1)
-    max_log = math.log10(600.0)
+    max_log = math.log10(1200.0)
     log_span = max_log - min_log
 
     def val_to_y(val: float) -> float:
@@ -433,8 +437,8 @@ def generate_throughput_loss_chart(data: dict | None = None) -> str:
         norm = (math.log10(v) - min_log) / log_span
         return plot_bottom - norm * plot_height
 
-    # Y ticks: 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500 Mbit/s
-    y_ticks = [0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0]
+    # Y ticks: 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000 Mbit/s
+    y_ticks = [0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0]
     for tick in y_ticks:
         y = val_to_y(tick)
         is_major = tick in [0.5, 1.0, 10.0, 100.0, 500.0]
@@ -471,6 +475,7 @@ def generate_throughput_loss_chart(data: dict | None = None) -> str:
         ("n2n", COLOR_N2N, "3,3", 1.6, False),
         ("zerotier", COLOR_ZEROTIER, "4,3", 1.6, False),
         ("nebula", COLOR_NEBULA, "5,3", 1.6, False),
+        ("openziti", COLOR_OPENZITI, "6,2", 1.6, False),
         ("wireguard-go", COLOR_WIREGUARD_GO, "3,2", 1.6, False),
         ("amneziawg", COLOR_AMNEZIAWG, "4,2", 1.6, False),
         ("netbird", COLOR_NETBIRD, "5,2", 1.6, False),
@@ -579,6 +584,7 @@ def generate_fec_recovery_chart(data: dict | None = None) -> str:
     ]
     row2_items = [
         ("Nebula", COLOR_NEBULA, True, "1.6"),
+        ("OpenZiti", COLOR_OPENZITI, True, "1.6"),
         ("ZeroTier", COLOR_ZEROTIER, True, "1.6"),
         ("n2n (v3)", COLOR_N2N, True, "1.6"),
         ("OpenVPN", COLOR_OPENVPN, True, "1.8"),
@@ -649,6 +655,7 @@ def generate_fec_recovery_chart(data: dict | None = None) -> str:
         ("n2n", COLOR_N2N, "3,3", 1.6, False),
         ("zerotier", COLOR_ZEROTIER, "4,3", 1.6, False),
         ("nebula", COLOR_NEBULA, "5,3", 1.6, False),
+        ("openziti", COLOR_OPENZITI, "6,2", 1.6, False),
         ("wireguard-go", COLOR_WIREGUARD_GO, "3,2", 1.6, False),
         ("amneziawg", COLOR_AMNEZIAWG, "4,2", 1.6, False),
         ("netbird", COLOR_NETBIRD, "5,2", 1.6, False),
