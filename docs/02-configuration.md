@@ -128,6 +128,7 @@ transport=raw
 # Remote peer declaration: Host B
 [peer]
 public_key=9b49ffeb4566b53a0f78cae08920bc9e30a6e0c60f252cfdf4740e74f8c92b21
+pq_public_key=<pq_public-hex-from-Host-B-yipd-genkey>
 endpoint=203.0.113.2:443
 ```
 
@@ -151,6 +152,7 @@ transport=raw
 # Remote peer declaration: Host A
 [peer]
 public_key=7df4d68205f03a2cae7e1713444fcda80ff43a29de7e9b0b4b2c159286d9a11a
+pq_public_key=<pq_public-hex-from-Host-A-yipd-genkey>
 endpoint=198.51.100.1:443
 ```
 
@@ -240,6 +242,7 @@ obf_psk=c058438031ac60191a28852334d20f33ef7ad15ac39ede42150bd23d66f5b024
 # Remote peer: endpoint is omitted because Node B is behind NAT
 [peer]
 public_key=1f5b6b76d9723a79221777a7450522c32faa7300efd59b0a5efa42665cac0a0a
+pq_public_key=<pq_public-hex-from-Node-B-yipd-genkey>
 ```
 
 #### Node B Configuration (`/etc/yip/yipd.conf`)
@@ -259,6 +262,7 @@ obf_psk=c058438031ac60191a28852334d20f33ef7ad15ac39ede42150bd23d66f5b024
 # Remote peer: endpoint is omitted because Node A is behind NAT
 [peer]
 public_key=bf923deeaddb66dde39e99987abdfd789c54eb882a570c340cd338071727ceeb
+pq_public_key=<pq_public-hex-from-Node-A-yipd-genkey>
 ```
 
 > [!TIP]
@@ -327,6 +331,7 @@ defense_jitter_max_ms=4
 # Far-end peer terminating through the same REALITY relay
 [peer]
 public_key=93dedf18e5942c787403576ab4fc80e8969a760912613957781c930ae0ddbb61
+pq_public_key=<pq_public-hex-from-peer-yipd-genkey>
 ```
 
 > [!IMPORTANT]
@@ -387,11 +392,13 @@ transport=raw
 # Remote Datacenter Peer
 [peer]
 public_key=4138e653ea9d05e0455dbca11bda603b54d6fa7c588523ae1c5eec7d121c272f
+pq_public_key=<pq_public-hex-from-datacenter-peer-yipd-genkey>
 endpoint=203.0.113.50:443
 
 # Remote Branch Office Peer
 [peer]
 public_key=19b48f95c0c920f3c8340d99ef871ef3b55a8e0cb2049e6f3dfaa6221f00b991
+pq_public_key=<pq_public-hex-from-branch-peer-yipd-genkey>
 endpoint=198.51.100.200:443
 ```
 
@@ -647,7 +654,7 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | `public_key` | String (Hex) | *None* (Required) | 64 hex characters (32 bytes) | Remote peer's public X25519 key. Authenticates the peer during Noise-IK key exchange. |
 | `endpoint` | String | *None* (Optional) | `IP:port` (IPv4 or `[IPv6]:port`) | Direct UDP endpoint. If omitted, the peer is reached via rendezvous STUN hole punching or blind relaying. |
 | `kem` | String | *Inherits node `kem`* | `mlkem768`, `mlkem1024`, `mlkem512` | Optional per-peer post-quantum KEM override. |
-| `pq_public_key` | String (Hex) | *None* (Optional) | Hex string (1,184 B for 768, 1,568 B for 1024, 800 B for 512) | Static post-quantum public encapsulation key for this peer (GHSA-cw9q-4c58-hv9p). |
+| `pq_public_key` | String (Hex) | *Required for static peers* (optional with CA `cert`) | Hex string (1,184 B / 2,368 hex chars for `mlkem768`, 1,568 B for `1024`, 800 B for `512`) | Static post-quantum public encapsulation key for this peer (`pq_public=` from `yipd --genkey`). Required for static `[peer]` blocks when no CA membership `cert` distributes keys (GHSA-cw9q-4c58-hv9p). |
 | `allowed_ips` | String / List (CIDR) | *None* (Optional) | Comma-separated or TOML array of IPv4 CIDRs (`10.42.0.2/32`, `192.168.10.0/24`) | Static per-peer IPv4 routes and ingress RPF allowlist. Takes precedence over cert-advertised routes. |
 
 #### Node-Level IPv4 Mesh Directives (`[node]` / Top-Level)
