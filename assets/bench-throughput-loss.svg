@@ -30,40 +30,45 @@
   <line x1="75.00" y1="96.00" x2="91.00" y2="96.00" stroke="#a855f7" stroke-width="1.60" stroke-dasharray="4,2"/>
   <circle cx="83.00" cy="96.00" r="3.20" fill="#a855f7"/>
   <text x="97.00" y="100.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">Nebula</text>
-  <line x1="146.00" y1="96.00" x2="162.00" y2="96.00" stroke="#eab308" stroke-width="1.60" stroke-dasharray="4,2"/>
-  <circle cx="154.00" cy="96.00" r="3.20" fill="#eab308"/>
-  <text x="168.00" y="100.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">ZeroTier</text>
-  <line x1="230.00" y1="96.00" x2="246.00" y2="96.00" stroke="#84cc16" stroke-width="1.60" stroke-dasharray="4,2"/>
-  <circle cx="238.00" cy="96.00" r="3.20" fill="#84cc16"/>
-  <text x="252.00" y="100.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">n2n (v3)</text>
-  <line x1="314.00" y1="96.00" x2="330.00" y2="96.00" stroke="#ef4444" stroke-width="1.80" stroke-dasharray="4,2"/>
-  <circle cx="322.00" cy="96.00" r="3.20" fill="#ef4444"/>
-  <text x="336.00" y="100.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">OpenVPN</text>
-  <line x1="391.50" y1="96.00" x2="407.50" y2="96.00" stroke="#737373" stroke-width="1.50" stroke-dasharray="4,2"/>
-  <circle cx="399.50" cy="96.00" r="3.20" fill="#737373"/>
-  <text x="413.50" y="100.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">Baseline (No Tunnel)</text>
-  <line x1="75.00" y1="405.78" x2="880.00" y2="405.78" stroke="#0a0a0a" stroke-width="1.00"/>
-  <text x="67.00" y="409.78" fill="#737373" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">0.2</text>
-  <line x1="75.00" y1="373.76" x2="880.00" y2="373.76" stroke="#141414" stroke-width="1.00"/>
-  <text x="67.00" y="377.76" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">0.5</text>
-  <line x1="75.00" y1="349.54" x2="880.00" y2="349.54" stroke="#141414" stroke-width="1.00"/>
-  <text x="67.00" y="353.54" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">1</text>
-  <line x1="75.00" y1="325.32" x2="880.00" y2="325.32" stroke="#0a0a0a" stroke-width="1.00"/>
-  <text x="67.00" y="329.32" fill="#737373" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">2</text>
-  <line x1="75.00" y1="293.30" x2="880.00" y2="293.30" stroke="#0a0a0a" stroke-width="1.00"/>
-  <text x="67.00" y="297.30" fill="#737373" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">5</text>
-  <line x1="75.00" y1="269.07" x2="880.00" y2="269.07" stroke="#141414" stroke-width="1.00"/>
-  <text x="67.00" y="273.07" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">10</text>
-  <line x1="75.00" y1="244.85" x2="880.00" y2="244.85" stroke="#0a0a0a" stroke-width="1.00"/>
-  <text x="67.00" y="248.85" fill="#737373" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">20</text>
-  <line x1="75.00" y1="212.83" x2="880.00" y2="212.83" stroke="#0a0a0a" stroke-width="1.00"/>
-  <text x="67.00" y="216.83" fill="#737373" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">50</text>
-  <line x1="75.00" y1="188.61" x2="880.00" y2="188.61" stroke="#141414" stroke-width="1.00"/>
-  <text x="67.00" y="192.61" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">100</text>
-  <line x1="75.00" y1="164.39" x2="880.00" y2="164.39" stroke="#0a0a0a" stroke-width="1.00"/>
-  <text x="67.00" y="168.39" fill="#737373" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">200</text>
-  <line x1="75.00" y1="132.37" x2="880.00" y2="132.37" stroke="#141414" stroke-width="1.00"/>
-  <text x="67.00" y="136.37" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">500</text>
+  <line x1="146.00" y1="96.00" x2="162.00" y2="96.00" stroke="#10b981" stroke-width="1.60" stroke-dasharray="4,2"/>
+  <circle cx="154.00" cy="96.00" r="3.20" fill="#10b981"/>
+  <text x="168.00" y="100.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">OpenZiti</text>
+  <line x1="230.00" y1="96.00" x2="246.00" y2="96.00" stroke="#eab308" stroke-width="1.60" stroke-dasharray="4,2"/>
+  <circle cx="238.00" cy="96.00" r="3.20" fill="#eab308"/>
+  <text x="252.00" y="100.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">ZeroTier</text>
+  <line x1="314.00" y1="96.00" x2="330.00" y2="96.00" stroke="#84cc16" stroke-width="1.60" stroke-dasharray="4,2"/>
+  <circle cx="322.00" cy="96.00" r="3.20" fill="#84cc16"/>
+  <text x="336.00" y="100.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">n2n (v3)</text>
+  <line x1="398.00" y1="96.00" x2="414.00" y2="96.00" stroke="#ef4444" stroke-width="1.80" stroke-dasharray="4,2"/>
+  <circle cx="406.00" cy="96.00" r="3.20" fill="#ef4444"/>
+  <text x="420.00" y="100.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">OpenVPN</text>
+  <line x1="475.50" y1="96.00" x2="491.50" y2="96.00" stroke="#737373" stroke-width="1.50" stroke-dasharray="4,2"/>
+  <circle cx="483.50" cy="96.00" r="3.20" fill="#737373"/>
+  <text x="497.50" y="100.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">Baseline (No Tunnel)</text>
+  <line x1="75.00" y1="407.57" x2="880.00" y2="407.57" stroke="#0a0a0a" stroke-width="1.00"/>
+  <text x="67.00" y="411.57" fill="#737373" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">0.2</text>
+  <line x1="75.00" y1="377.91" x2="880.00" y2="377.91" stroke="#141414" stroke-width="1.00"/>
+  <text x="67.00" y="381.91" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">0.5</text>
+  <line x1="75.00" y1="355.48" x2="880.00" y2="355.48" stroke="#141414" stroke-width="1.00"/>
+  <text x="67.00" y="359.48" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">1</text>
+  <line x1="75.00" y1="333.04" x2="880.00" y2="333.04" stroke="#0a0a0a" stroke-width="1.00"/>
+  <text x="67.00" y="337.04" fill="#737373" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">2</text>
+  <line x1="75.00" y1="303.38" x2="880.00" y2="303.38" stroke="#0a0a0a" stroke-width="1.00"/>
+  <text x="67.00" y="307.38" fill="#737373" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">5</text>
+  <line x1="75.00" y1="280.95" x2="880.00" y2="280.95" stroke="#141414" stroke-width="1.00"/>
+  <text x="67.00" y="284.95" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">10</text>
+  <line x1="75.00" y1="258.52" x2="880.00" y2="258.52" stroke="#0a0a0a" stroke-width="1.00"/>
+  <text x="67.00" y="262.52" fill="#737373" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">20</text>
+  <line x1="75.00" y1="228.86" x2="880.00" y2="228.86" stroke="#0a0a0a" stroke-width="1.00"/>
+  <text x="67.00" y="232.86" fill="#737373" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">50</text>
+  <line x1="75.00" y1="206.43" x2="880.00" y2="206.43" stroke="#141414" stroke-width="1.00"/>
+  <text x="67.00" y="210.43" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">100</text>
+  <line x1="75.00" y1="183.99" x2="880.00" y2="183.99" stroke="#0a0a0a" stroke-width="1.00"/>
+  <text x="67.00" y="187.99" fill="#737373" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">200</text>
+  <line x1="75.00" y1="154.34" x2="880.00" y2="154.34" stroke="#141414" stroke-width="1.00"/>
+  <text x="67.00" y="158.34" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">500</text>
+  <line x1="75.00" y1="131.90" x2="880.00" y2="131.90" stroke="#0a0a0a" stroke-width="1.00"/>
+  <text x="67.00" y="135.90" fill="#737373" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">1000</text>
   <line x1="75.00" y1="126.00" x2="75.00" y2="430.00" stroke="#141414" stroke-width="1.00"/>
   <text x="75.00" y="448.00" fill="#a3a3a3" font-size="11" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="middle">0%</text>
   <line x1="276.25" y1="126.00" x2="276.25" y2="430.00" stroke="#141414" stroke-width="1.00"/>
@@ -76,84 +81,90 @@
   <text x="880.00" y="448.00" fill="#a3a3a3" font-size="11" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="middle">10%</text>
   <text x="477.50" y="466.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="middle">Netem Injected Packet Loss Percentage (Outer Transit Path)</text>
   <text x="24.00" y="278.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="middle" transform="rotate(-90 24.00 278.00)">TCP Goodput (Mbit/s, log scale)</text>
-  <polyline points="75.00,173.73 276.25,302.89 477.50,329.00 678.75,349.54 880.00,357.34" fill="none" stroke="#737373" stroke-width="1.50" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4,4"/>
-  <circle cx="75.00" cy="173.73" r="3.00" fill="#737373" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="276.25" cy="302.89" r="3.00" fill="#737373" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="477.50" cy="329.00" r="3.00" fill="#737373" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="678.75" cy="349.54" r="3.00" fill="#737373" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="880.00" cy="357.34" r="3.00" fill="#737373" stroke="#000000" stroke-width="1.50"/>
-  <polyline points="75.00,230.22 276.25,312.33 477.50,349.54 678.75,357.34 880.00,373.76" fill="none" stroke="#ef4444" stroke-width="1.80" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="2,2"/>
-  <circle cx="75.00" cy="230.22" r="3.00" fill="#ef4444" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="276.25" cy="312.33" r="3.00" fill="#ef4444" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="477.50" cy="349.54" r="3.00" fill="#ef4444" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="678.75" cy="357.34" r="3.00" fill="#ef4444" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="880.00" cy="373.76" r="3.00" fill="#ef4444" stroke="#000000" stroke-width="1.50"/>
-  <polyline points="75.00,155.22 276.25,337.78 477.50,367.39 678.75,391.61 880.00,405.78" fill="none" stroke="#84cc16" stroke-width="1.60" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3,3"/>
-  <circle cx="75.00" cy="155.22" r="3.00" fill="#84cc16" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="276.25" cy="337.78" r="3.00" fill="#84cc16" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="477.50" cy="367.39" r="3.00" fill="#84cc16" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="678.75" cy="391.61" r="3.00" fill="#84cc16" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="880.00" cy="405.78" r="3.00" fill="#84cc16" stroke="#000000" stroke-width="1.50"/>
-  <polyline points="75.00,152.63 276.25,333.11 477.50,362.00 678.75,391.61 880.00,405.78" fill="none" stroke="#eab308" stroke-width="1.60" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4,3"/>
-  <circle cx="75.00" cy="152.63" r="3.00" fill="#eab308" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="276.25" cy="333.11" r="3.00" fill="#eab308" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="477.50" cy="362.00" r="3.00" fill="#eab308" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="678.75" cy="391.61" r="3.00" fill="#eab308" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="880.00" cy="405.78" r="3.00" fill="#eab308" stroke="#000000" stroke-width="1.50"/>
-  <polyline points="75.00,149.08 276.25,327.11 477.50,357.34 678.75,381.56 880.00,405.78" fill="none" stroke="#a855f7" stroke-width="1.60" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5,3"/>
-  <circle cx="75.00" cy="149.08" r="3.00" fill="#a855f7" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="276.25" cy="327.11" r="3.00" fill="#a855f7" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="477.50" cy="357.34" r="3.00" fill="#a855f7" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="678.75" cy="381.56" r="3.00" fill="#a855f7" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="880.00" cy="405.78" r="3.00" fill="#a855f7" stroke="#000000" stroke-width="1.50"/>
-  <polyline points="75.00,139.99 276.25,317.52 477.50,349.54 678.75,367.39 880.00,391.61" fill="none" stroke="#06b6d4" stroke-width="1.60" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3,2"/>
-  <circle cx="75.00" cy="139.99" r="3.00" fill="#06b6d4" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="276.25" cy="317.52" r="3.00" fill="#06b6d4" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="477.50" cy="349.54" r="3.00" fill="#06b6d4" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="678.75" cy="367.39" r="3.00" fill="#06b6d4" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="880.00" cy="391.61" r="3.00" fill="#06b6d4" stroke="#000000" stroke-width="1.50"/>
-  <polyline points="75.00,140.31 276.25,318.94 477.50,349.54 678.75,367.39 880.00,391.61" fill="none" stroke="#14b8a6" stroke-width="1.60" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4,2"/>
-  <circle cx="75.00" cy="140.31" r="3.00" fill="#14b8a6" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="276.25" cy="318.94" r="3.00" fill="#14b8a6" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="477.50" cy="349.54" r="3.00" fill="#14b8a6" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="678.75" cy="367.39" r="3.00" fill="#14b8a6" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="880.00" cy="391.61" r="3.00" fill="#14b8a6" stroke="#000000" stroke-width="1.50"/>
-  <polyline points="75.00,140.87 276.25,321.99 477.50,353.22 678.75,373.76 880.00,391.61" fill="none" stroke="#ec4899" stroke-width="1.60" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5,2"/>
-  <circle cx="75.00" cy="140.87" r="3.00" fill="#ec4899" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="276.25" cy="321.99" r="3.00" fill="#ec4899" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="477.50" cy="353.22" r="3.00" fill="#ec4899" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="678.75" cy="373.76" r="3.00" fill="#ec4899" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="880.00" cy="391.61" r="3.00" fill="#ec4899" stroke="#000000" stroke-width="1.50"/>
-  <polyline points="75.00,140.61 276.25,320.43 477.50,353.22 678.75,373.76 880.00,391.61" fill="none" stroke="#6366f1" stroke-width="1.60" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6,3"/>
-  <circle cx="75.00" cy="140.61" r="3.00" fill="#6366f1" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="276.25" cy="320.43" r="3.00" fill="#6366f1" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="477.50" cy="353.22" r="3.00" fill="#6366f1" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="678.75" cy="373.76" r="3.00" fill="#6366f1" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="880.00" cy="391.61" r="3.00" fill="#6366f1" stroke="#000000" stroke-width="1.50"/>
-  <polyline points="75.00,139.26 276.25,314.83 477.50,346.21 678.75,362.00 880.00,381.56" fill="none" stroke="#38bdf8" stroke-width="2.20" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="75.00" cy="139.26" r="3.00" fill="#38bdf8" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="276.25" cy="314.83" r="3.00" fill="#38bdf8" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="477.50" cy="346.21" r="3.00" fill="#38bdf8" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="678.75" cy="362.00" r="3.00" fill="#38bdf8" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="880.00" cy="381.56" r="3.00" fill="#38bdf8" stroke="#000000" stroke-width="1.50"/>
-  <polyline points="75.00,139.14 276.25,144.90 477.50,142.68 678.75,145.03 880.00,164.37" fill="none" stroke="#ff6600" stroke-width="3.50" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="75.00" cy="139.14" r="4.50" fill="#ff6600" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="276.25" cy="144.90" r="4.50" fill="#ff6600" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="477.50" cy="142.68" r="4.50" fill="#ff6600" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="678.75" cy="145.03" r="4.50" fill="#ff6600" stroke="#000000" stroke-width="1.50"/>
-  <circle cx="880.00" cy="164.37" r="4.50" fill="#ff6600" stroke="#000000" stroke-width="1.50"/>
-  <polygon points="75.00,430.00 75.00,139.14 276.25,144.90 477.50,142.68 678.75,145.03 880.00,164.37 880.00,430.00" fill="#ff6600" stroke="none" opacity="0.08"/>
-  <rect x="387.50" y="110.68" width="246.40" height="20.00" fill="#0a0a0a" rx="5.00" stroke="#1f1f1f" stroke-width="1.00"/>
-  <text x="510.70" y="124.68" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="middle">338× advantage (372.3 vs 1.1 Mbit/s)</text>
-  <rect x="730.80" y="142.37" width="131.20" height="20.00" fill="#0a0a0a" rx="5.00" stroke="#ff6600" stroke-width="1.00"/>
-  <text x="796.40" y="156.37" fill="#ff6600" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="middle">200.1 Mbit/s (yip)</text>
-  <rect x="750.00" y="387.56" width="112.00" height="20.00" fill="#0a0a0a" rx="5.00" stroke="#38bdf8" stroke-width="1.00"/>
-  <text x="806.00" y="401.56" fill="#38bdf8" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="middle">0.4 Mbit/s (WG)</text>
-  <line x1="886.00" y1="164.37" x2="886.00" y2="381.56" stroke="#ff6600" stroke-width="1.50"/>
-  <line x1="882.00" y1="164.37" x2="886.00" y2="164.37" stroke="#ff6600" stroke-width="1.50"/>
-  <line x1="882.00" y1="381.56" x2="886.00" y2="381.56" stroke="#ff6600" stroke-width="1.50"/>
-  <rect x="620.40" y="262.96" width="233.60" height="20.00" fill="#0a0a0a" rx="5.00" stroke="#ff6600" stroke-width="1.00"/>
-  <text x="737.20" y="276.96" fill="#ff7b1a" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="middle">500× higher goodput (200.1 vs 0.4)</text>
+  <polyline points="75.00,192.64 276.25,312.27 477.50,336.45 678.75,355.48 880.00,362.70" fill="none" stroke="#737373" stroke-width="1.50" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4,4"/>
+  <circle cx="75.00" cy="192.64" r="3.00" fill="#737373" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="276.25" cy="312.27" r="3.00" fill="#737373" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="477.50" cy="336.45" r="3.00" fill="#737373" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="678.75" cy="355.48" r="3.00" fill="#737373" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="880.00" cy="362.70" r="3.00" fill="#737373" stroke="#000000" stroke-width="1.50"/>
+  <polyline points="75.00,244.96 276.25,321.02 477.50,355.48 678.75,362.70 880.00,377.91" fill="none" stroke="#ef4444" stroke-width="1.80" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="2,2"/>
+  <circle cx="75.00" cy="244.96" r="3.00" fill="#ef4444" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="276.25" cy="321.02" r="3.00" fill="#ef4444" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="477.50" cy="355.48" r="3.00" fill="#ef4444" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="678.75" cy="362.70" r="3.00" fill="#ef4444" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="880.00" cy="377.91" r="3.00" fill="#ef4444" stroke="#000000" stroke-width="1.50"/>
+  <polyline points="75.00,175.50 276.25,344.59 477.50,372.01 678.75,394.44 880.00,407.57" fill="none" stroke="#84cc16" stroke-width="1.60" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3,3"/>
+  <circle cx="75.00" cy="175.50" r="3.00" fill="#84cc16" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="276.25" cy="344.59" r="3.00" fill="#84cc16" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="477.50" cy="372.01" r="3.00" fill="#84cc16" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="678.75" cy="394.44" r="3.00" fill="#84cc16" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="880.00" cy="407.57" r="3.00" fill="#84cc16" stroke="#000000" stroke-width="1.50"/>
+  <polyline points="75.00,173.10 276.25,340.26 477.50,367.02 678.75,394.44 880.00,407.57" fill="none" stroke="#eab308" stroke-width="1.60" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4,3"/>
+  <circle cx="75.00" cy="173.10" r="3.00" fill="#eab308" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="276.25" cy="340.26" r="3.00" fill="#eab308" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="477.50" cy="367.02" r="3.00" fill="#eab308" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="678.75" cy="394.44" r="3.00" fill="#eab308" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="880.00" cy="407.57" r="3.00" fill="#eab308" stroke="#000000" stroke-width="1.50"/>
+  <polyline points="75.00,169.81 276.25,334.70 477.50,362.70 678.75,385.13 880.00,407.57" fill="none" stroke="#a855f7" stroke-width="1.60" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5,3"/>
+  <circle cx="75.00" cy="169.81" r="3.00" fill="#a855f7" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="276.25" cy="334.70" r="3.00" fill="#a855f7" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="477.50" cy="362.70" r="3.00" fill="#a855f7" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="678.75" cy="385.13" r="3.00" fill="#a855f7" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="880.00" cy="407.57" r="3.00" fill="#a855f7" stroke="#000000" stroke-width="1.50"/>
+  <polyline points="75.00,136.20 276.25,261.21 477.50,287.77 678.75,306.79 880.00,342.35" fill="none" stroke="#10b981" stroke-width="1.60" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6,2"/>
+  <circle cx="75.00" cy="136.20" r="3.00" fill="#10b981" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="276.25" cy="261.21" r="3.00" fill="#10b981" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="477.50" cy="287.77" r="3.00" fill="#10b981" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="678.75" cy="306.79" r="3.00" fill="#10b981" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="880.00" cy="342.35" r="3.00" fill="#10b981" stroke="#000000" stroke-width="1.50"/>
+  <polyline points="75.00,161.39 276.25,325.82 477.50,355.48 678.75,372.01 880.00,394.44" fill="none" stroke="#06b6d4" stroke-width="1.60" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3,2"/>
+  <circle cx="75.00" cy="161.39" r="3.00" fill="#06b6d4" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="276.25" cy="325.82" r="3.00" fill="#06b6d4" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="477.50" cy="355.48" r="3.00" fill="#06b6d4" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="678.75" cy="372.01" r="3.00" fill="#06b6d4" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="880.00" cy="394.44" r="3.00" fill="#06b6d4" stroke="#000000" stroke-width="1.50"/>
+  <polyline points="75.00,161.69 276.25,327.14 477.50,355.48 678.75,372.01 880.00,394.44" fill="none" stroke="#14b8a6" stroke-width="1.60" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4,2"/>
+  <circle cx="75.00" cy="161.69" r="3.00" fill="#14b8a6" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="276.25" cy="327.14" r="3.00" fill="#14b8a6" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="477.50" cy="355.48" r="3.00" fill="#14b8a6" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="678.75" cy="372.01" r="3.00" fill="#14b8a6" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="880.00" cy="394.44" r="3.00" fill="#14b8a6" stroke="#000000" stroke-width="1.50"/>
+  <polyline points="75.00,162.21 276.25,329.96 477.50,358.89 678.75,377.91 880.00,394.44" fill="none" stroke="#ec4899" stroke-width="1.60" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5,2"/>
+  <circle cx="75.00" cy="162.21" r="3.00" fill="#ec4899" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="276.25" cy="329.96" r="3.00" fill="#ec4899" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="477.50" cy="358.89" r="3.00" fill="#ec4899" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="678.75" cy="377.91" r="3.00" fill="#ec4899" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="880.00" cy="394.44" r="3.00" fill="#ec4899" stroke="#000000" stroke-width="1.50"/>
+  <polyline points="75.00,161.96 276.25,328.52 477.50,358.89 678.75,377.91 880.00,394.44" fill="none" stroke="#6366f1" stroke-width="1.60" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6,3"/>
+  <circle cx="75.00" cy="161.96" r="3.00" fill="#6366f1" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="276.25" cy="328.52" r="3.00" fill="#6366f1" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="477.50" cy="358.89" r="3.00" fill="#6366f1" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="678.75" cy="377.91" r="3.00" fill="#6366f1" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="880.00" cy="394.44" r="3.00" fill="#6366f1" stroke="#000000" stroke-width="1.50"/>
+  <polyline points="75.00,160.72 276.25,323.33 477.50,352.39 678.75,367.02 880.00,385.13" fill="none" stroke="#38bdf8" stroke-width="2.20" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="75.00" cy="160.72" r="3.00" fill="#38bdf8" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="276.25" cy="323.33" r="3.00" fill="#38bdf8" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="477.50" cy="352.39" r="3.00" fill="#38bdf8" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="678.75" cy="367.02" r="3.00" fill="#38bdf8" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="880.00" cy="385.13" r="3.00" fill="#38bdf8" stroke="#000000" stroke-width="1.50"/>
+  <polyline points="75.00,160.60 276.25,165.94 477.50,163.88 678.75,166.06 880.00,183.98" fill="none" stroke="#ff6600" stroke-width="3.50" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="75.00" cy="160.60" r="4.50" fill="#ff6600" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="276.25" cy="165.94" r="4.50" fill="#ff6600" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="477.50" cy="163.88" r="4.50" fill="#ff6600" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="678.75" cy="166.06" r="4.50" fill="#ff6600" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="880.00" cy="183.98" r="4.50" fill="#ff6600" stroke="#000000" stroke-width="1.50"/>
+  <polygon points="75.00,430.00 75.00,160.60 276.25,165.94 477.50,163.88 678.75,166.06 880.00,183.98 880.00,430.00" fill="#ff6600" stroke="none" opacity="0.08"/>
+  <rect x="387.50" y="131.88" width="246.40" height="20.00" fill="#0a0a0a" rx="5.00" stroke="#1f1f1f" stroke-width="1.00"/>
+  <text x="510.70" y="145.88" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="middle">338× advantage (372.3 vs 1.1 Mbit/s)</text>
+  <rect x="730.80" y="161.98" width="131.20" height="20.00" fill="#0a0a0a" rx="5.00" stroke="#ff6600" stroke-width="1.00"/>
+  <text x="796.40" y="175.98" fill="#ff6600" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="middle">200.1 Mbit/s (yip)</text>
+  <rect x="750.00" y="391.13" width="112.00" height="20.00" fill="#0a0a0a" rx="5.00" stroke="#38bdf8" stroke-width="1.00"/>
+  <text x="806.00" y="405.13" fill="#38bdf8" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="middle">0.4 Mbit/s (WG)</text>
+  <line x1="886.00" y1="183.98" x2="886.00" y2="385.13" stroke="#ff6600" stroke-width="1.50"/>
+  <line x1="882.00" y1="183.98" x2="886.00" y2="183.98" stroke="#ff6600" stroke-width="1.50"/>
+  <line x1="882.00" y1="385.13" x2="886.00" y2="385.13" stroke="#ff6600" stroke-width="1.50"/>
+  <rect x="620.40" y="274.55" width="233.60" height="20.00" fill="#0a0a0a" rx="5.00" stroke="#ff6600" stroke-width="1.00"/>
+  <text x="737.20" y="288.55" fill="#ff7b1a" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="middle">500× higher goodput (200.1 vs 0.4)</text>
   <rect x="75.00" y="470.00" width="82.40" height="16.00" fill="#0a0a0a" rx="5.00" stroke="#1f1f1f" stroke-width="1.00"/>
   <text x="116.20" y="481.20" fill="#a3a3a3" font-size="9" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="middle">METHODOLOGY</text>
   <text x="165.40" y="482.00" fill="#737373" font-size="10.5" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">Standard CUBIC TCP collapses by &gt;99% without FEC; yip reconstructs missing packets in-flight with zero RTT penalty.</text>

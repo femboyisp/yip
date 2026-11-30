@@ -339,20 +339,22 @@ This walkthrough sets up a direct, point-to-point encrypted tunnel between two d
 ```sh
 yipd --genkey
 ```
-*Example Output:*
+*Example Output (with `pq_public` truncated for readability):*
 ```text
 private=e81d76326087b220d3f237ef39aa4d91361ff55b7661005a7657d23d8c117d4a
 public=7df4d68205f03a2cae7e1713444fcda80ff43a29de7e9b0b4b2c159286d9a11a
+pq_public=<2368-hex-char-mlkem768-encapsulation-key>
 ```
 
 #### On Host B:
 ```sh
 yipd --genkey
 ```
-*Example Output:*
+*Example Output (with `pq_public` truncated for readability):*
 ```text
 private=50b522bb0b57e7eb133e9b11b5275ea011cf8c3f4e24eb37452d192131b0e01c
 public=9b49ffeb4566b53a0f78cae08920bc9e30a6e0c60f252cfdf4740e74f8c92b21
+pq_public=<2368-hex-char-mlkem768-encapsulation-key>
 ```
 
 > [!CAUTION]
@@ -409,6 +411,7 @@ control_socket=/run/yipd/yipd.sock
 # Remote peer: Host B
 [peer]
 public_key=9b49ffeb4566b53a0f78cae08920bc9e30a6e0c60f252cfdf4740e74f8c92b21
+pq_public_key=<pq_public-hex-from-Host-B-yipd-genkey>
 endpoint=203.0.113.2:443
 ```
 
@@ -444,6 +447,7 @@ control_socket=/run/yipd/yipd.sock
 # Remote peer: Host A
 [peer]
 public_key=7df4d68205f03a2cae7e1713444fcda80ff43a29de7e9b0b4b2c159286d9a11a
+pq_public_key=<pq_public-hex-from-Host-A-yipd-genkey>
 endpoint=198.51.100.1:443
 ```
 

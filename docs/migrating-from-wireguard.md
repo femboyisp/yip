@@ -93,6 +93,7 @@ device        = yip0
 
 [peer]
 public_key    = 6ed3f82ba6450cd14ec52509deb42a87c6a8d2fa91a5a145f2ddcfdb0d675d12
+pq_public_key = <2368-hex-char pq_public= from Host B yipd --genkey>
 endpoint      = 203.0.113.2:443
 ```
 
@@ -124,6 +125,7 @@ route_mode    = "ExitNode"
 
 [peer]
 public_key    = 1f5b6b76d9723a79221777a7450522c32faa7300efd59b0a5efa42665cac0a0a
+pq_public_key = <2368-hex-char pq_public= from Gateway yipd --genkey>
 endpoint      = 198.51.100.1:443
 ```
 

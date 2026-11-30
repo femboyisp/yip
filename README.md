@@ -99,7 +99,8 @@ cargo install yipd yip-ca
 # Or automated installer: curl -fsSL https://raw.githubusercontent.com/femboyisp/yip/main/install.sh | sh
 # Or pre-compiled binary: cargo binstall yipd yip-ca
 
-# 2. Generate identity keypair and print self-certifying overlay IPv6 address
+# 2. Generate identity keypair (prints private=, public=, and pq_public=)
+#    and print the self-certifying overlay IPv6 address
 sudo mkdir -p /etc/yip
 yipd --genkey | sudo tee /etc/yip/node.key > /dev/null
 sudo chmod 0600 /etc/yip/node.key
@@ -107,7 +108,9 @@ yipd --addr $(grep '^public=' /etc/yip/node.key | cut -d= -f2)
 
 # 3. Install configuration (/etc/yip/yipd.conf)
 # yip defaults to NIST FIPS 203 ML-KEM-768 hybrid key exchange (kem=mlkem768).
-# Turnkey configs are provided in examples/point-to-point/ (yipd-host-a.conf and yipd-host-b.conf).
+# Turnkey reference configs are in examples/point-to-point/ (yipd-host-a.conf / yipd-host-b.conf).
+# Replace local_private, local_public, and each [peer]'s public_key, pq_public_key (from the
+# peer's `pq_public=` line), and endpoint with your hosts' values.
 sudo cp examples/point-to-point/yipd-host-a.conf /etc/yip/yipd.conf
 sudo chmod 0600 /etc/yip/yipd.conf
 
@@ -115,9 +118,13 @@ sudo chmod 0600 /etc/yip/yipd.conf
 sudo systemctl start yipd
 # Or run manually in foreground: sudo yipd /etc/yip/yipd.conf
 
-# 5. Verify telemetry, post-quantum session status, and ping overlay peer
+# 5. Bring up the TUN interface with your overlay IPv6 address (on both hosts)
+sudo ip link set yip0 up
+sudo ip -6 addr add <this-host-overlay-ip>/64 dev yip0
+
+# 6. Verify telemetry, post-quantum session status, and ping overlay peer
 yipctl status
-ping6 <peer-overlay-ip>
+ping -6 <peer-overlay-ip>
 ```
 
 ---
@@ -138,8 +145,12 @@ device        = yip0
 # Remote peer: Host B (203.0.113.2)
 [peer]
 public_key    = 1f5b6b76d9723a79221777a7450522c32faa7300efd59b0a5efa42665cac0a0a
+pq_public_key = <2368-hex-char pq_public= from Host B yipd --genkey>
 endpoint      = 203.0.113.2:443
 ```
+
+> [!IMPORTANT]
+> Static `[peer]` blocks under the default `kem = mlkem768` require `pq_public_key` (the `pq_public=` hex line printed by `yipd --genkey` on the remote peer). Without `pq_public_key` (or a CA membership `cert`), the post-quantum hybrid handshake cannot encapsulate to the peer and retries in a loop. See [`examples/point-to-point/yipd-host-a.conf`](examples/point-to-point/yipd-host-a.conf) for a complete, ready-to-run pair.
 
 ### Mode 2: NAT Rendezvous (Behind CGNAT)
 Node behind NAT discovering and coordinating through an intermediate rendezvous relay:
@@ -156,6 +167,7 @@ rendezvous    = 198.51.100.5:443
 # Remote peer: Node B (endpoint resolved dynamically via rendezvous)
 [peer]
 public_key    = 6ed3f82ba6450cd14ec52509deb42a87c6a8d2fa91a5a145f2ddcfdb0d675d12
+pq_public_key = <2368-hex-char pq_public= from Node B yipd --genkey>
 ```
 
 ### Mode 3: Zero-Trust Offline CA Mesh

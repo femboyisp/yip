@@ -13,6 +13,8 @@
 #   8. tailscale    — Mesh VPN based on WireGuard with Headscale self-hosted coordination server
 #   9. netbird      — WireGuard-based overlay mesh with local management & WebRTC signaling
 #  10. nebula       — Mutually authenticated peer-to-peer overlay network (Slack / Defined Networking)
+#  11. openziti     — Zero-trust overlay mesh (OpenZiti controller/router + ziti-edge-tunnel)
+#  12. netmaker     — WireGuard-based mesh with centralized REST/MQTT control plane (netmaker + netclient)
 #
 # Sourced by run-iperf-compare.sh and run-scp-compare.sh.
 set -euo pipefail
@@ -34,7 +36,7 @@ NS_YA="${NS_YA:-ipfYA}"; NS_YB="${NS_YB:-ipfYB}"; VYA="${VYA:-ipfvYA}"; VYB="${V
 VYA_IP="${VYA_IP:-10.10.0.1}"; VYB_IP="${VYB_IP:-10.10.0.2}"
 TUN_YA_IP="${TUN_YA_IP:-10.11.0.1}"; TUN_YB_IP="${TUN_YB_IP:-10.11.0.2}"
 TUN_YA_IP6="${TUN_YA_IP6:-fd00:11::1}"; TUN_YB_IP6="${TUN_YB_IP6:-fd00:11::2}"
-YPORT_A="443"; YPORT_B="443"; YIP_TUN_DEV="yip0"; YIP_MTU="${YIP_MTU:-1420}"; YIP_SHARDS="${YIP_SHARDS:-1}"
+YPORT_A="443"; YPORT_B="443"; YIP_TUN_DEV="yip0"; YIP_MTU="${YIP_MTU:-1420}"; YIP_SHARDS="${YIP_SHARDS:-auto}"
 PID_YA=""; PID_YB=""
 
 # ── 2. WireGuard (Kernel) ─────────────────────────────────────────────────────
@@ -113,6 +115,22 @@ NEB_PORT="4242"
 NEB_AVAILABLE=""
 PID_NEB_A=""; PID_NEB_B=""
 
+# ── 11. OpenZiti ──────────────────────────────────────────────────────────────
+NS_ZIA="${NS_ZIA:-ipfZIA}"; NS_ZIB="${NS_ZIB:-ipfZIB}"; VZIA="${VZIA:-ipfvZIA}"; VZIB="${VZIB:-ipfvZIB}"
+VZIA_IP="${VZIA_IP:-10.30.0.1}"; VZIB_IP="${VZIB_IP:-10.30.0.2}"
+TUN_ZIA_IP="${TUN_ZIA_IP:-10.31.0.1}"; TUN_ZIB_IP="${TUN_ZIB_IP:-10.31.0.2}"
+TUN_ZIA_IP6="${TUN_ZIA_IP6:-fd00:31::1}"; TUN_ZIB_IP6="${TUN_ZIB_IP6:-fd00:31::2}"
+OZ_AVAILABLE=""
+PID_OZ_QS=""; PID_OZ_TUN=""
+
+# ── 12. Netmaker ──────────────────────────────────────────────────────────────
+NS_NMA="${NS_NMA:-ipfNMA}"; NS_NMB="${NS_NMB:-ipfNMB}"; VNMA="${VNMA:-ipfvNMA}"; VNMB="${VNMB:-ipfvNMB}"
+VNMA_IP="${VNMA_IP:-10.32.0.1}"; VNMB_IP="${VNMB_IP:-10.32.0.2}"
+TUN_NMA_IP="${TUN_NMA_IP:-10.33.0.1}"; TUN_NMB_IP="${TUN_NMB_IP:-10.33.0.2}"
+TUN_NMA_IP6="${TUN_NMA_IP6:-N/A}"; TUN_NMB_IP6="${TUN_NMB_IP6:-N/A}"
+NM_AVAILABLE=""
+PID_NM_MQ=""; PID_NM_SRV=""; PID_NM_PROXY=""; PID_NM_CA=""; PID_NM_CB=""
+
 ALL_NETNS_LIST=(
     "$NS_YA" "$NS_YB"
     "$NS_WA" "$NS_WB"
@@ -124,6 +142,8 @@ ALL_NETNS_LIST=(
     "$NS_TA" "$NS_TB"
     "$NS_BA" "$NS_BB"
     "$NS_EA" "$NS_EB"
+    "$NS_ZIA" "$NS_ZIB"
+    "$NS_NMA" "$NS_NMB"
 )
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -352,6 +372,31 @@ verify_isolation() {
             done
             for p in $(pgrep -x nebula 2>/dev/null || true); do
                 if is_test_pid "$p"; then leaked_pids+=("$p(nebula)"); fi
+            done
+            ;;
+        openziti|ziti)
+            for ns in "${NS_ZIA:-}" "${NS_ZIB:-}"; do
+                if [ -n "$ns" ] && echo "$ns_list" | grep -qx "$ns"; then leaked_ns+=("$ns"); fi
+            done
+            for p in $(pgrep -x ziti 2>/dev/null || true); do
+                if is_test_pid "$p"; then leaked_pids+=("$p(ziti)"); fi
+            done
+            for p in $(pgrep -x ziti-edge-tunnel 2>/dev/null || true); do
+                if is_test_pid "$p"; then leaked_pids+=("$p(ziti-edge-tunnel)"); fi
+            done
+            ;;
+        netmaker|nm)
+            for ns in "${NS_NMA:-}" "${NS_NMB:-}"; do
+                if [ -n "$ns" ] && echo "$ns_list" | grep -qx "$ns"; then leaked_ns+=("$ns"); fi
+            done
+            for p in $(pgrep -x netmaker 2>/dev/null || true); do
+                if is_test_pid "$p"; then leaked_pids+=("$p(netmaker)"); fi
+            done
+            for p in $(pgrep -x netclient 2>/dev/null || true); do
+                if is_test_pid "$p"; then leaked_pids+=("$p(netclient)"); fi
+            done
+            for p in $(pgrep -x mosquitto 2>/dev/null || true); do
+                if is_test_pid "$p"; then leaked_pids+=("$p(mosquitto)"); fi
             done
             ;;
         yip-driver)
@@ -1564,6 +1609,326 @@ stop_nebula() {
     rm -rf "$TMPDIR_TEST/nebula" "$TMPDIR_TEST/nebula_a.log" "$TMPDIR_TEST/nebula_b.log" 2>/dev/null || true
 }
 
+start_openziti() {
+    if ! command -v ziti >/dev/null 2>&1 || ! command -v ziti-edge-tunnel >/dev/null 2>&1; then
+        echo "[openziti] SKIP: ziti or ziti-edge-tunnel binary not found"
+        OZ_AVAILABLE=false
+        return 1
+    fi
+    echo "[openziti] setting up OpenZiti controller/router + ziti-edge-tunnel"
+    make_pair "$NS_ZIA" "$NS_ZIB" "$VZIA" "$VZIB" "$VZIA_IP" "$VZIB_IP"
+    ip netns exec "$NS_ZIA" ip addr add "${TUN_ZIA_IP}/32" dev lo 2>/dev/null || true
+    ip netns exec "$NS_ZIA" ip -6 addr add "${TUN_ZIA_IP6}/128" dev lo 2>/dev/null || true
+
+    local oz_dir="$TMPDIR_TEST/openziti"
+    mkdir -p "$oz_dir/home" "/etc/netns/$NS_ZIA" "/etc/netns/$NS_ZIB"
+    printf "127.0.0.1 localhost\n%s ziti-ctrl.local\n" "$VZIA_IP" > "/etc/netns/$NS_ZIA/hosts"
+    printf "127.0.0.1 localhost\n%s ziti-ctrl.local\n" "$VZIA_IP" > "/etc/netns/$NS_ZIB/hosts"
+
+    ip netns exec "$NS_ZIA" env ZITI_HOME="$oz_dir/home" \
+        ziti edge quickstart \
+        --home "$oz_dir/home" \
+        --ctrl-address "ziti-ctrl.local" \
+        --ctrl-port 1280 \
+        --router-address "ziti-ctrl.local" \
+        --router-port 3022 \
+        --username admin \
+        --password admin \
+        > "$TMPDIR_TEST/openziti_qs.log" 2>&1 &
+    PID_OZ_QS=$!
+
+    local elapsed=0 interval=0.5 max_wait=30
+    while true; do
+        if ip netns exec "$NS_ZIB" ziti edge login "ziti-ctrl.local:1280" -u admin -p admin -y >/dev/null 2>&1; then
+            break
+        fi
+        if ! kill -0 "$PID_OZ_QS" 2>/dev/null; then
+            echo "[error] openziti quickstart died during startup" >&2
+            cat "$TMPDIR_TEST/openziti_qs.log" >&2 || true
+            stop_openziti
+            OZ_AVAILABLE=false
+            return 1
+        fi
+        elapsed=$(awk "BEGIN {print $elapsed + $interval}")
+        if awk "BEGIN {exit ($elapsed >= $max_wait) ? 0 : 1}"; then
+            echo "[error] timed out waiting for openziti controller" >&2
+            cat "$TMPDIR_TEST/openziti_qs.log" >&2 || true
+            stop_openziti
+            OZ_AVAILABLE=false
+            return 1
+        fi
+        sleep "$interval"
+    done
+
+    local oz_prov_log="$TMPDIR_TEST/openziti_provision.log"
+    if ! {
+        ip netns exec "$NS_ZIB" ziti edge create identity ziti-b -a dialer -o "$oz_dir/b.jwt" &&
+        ip netns exec "$NS_ZIB" ziti edge enroll "$oz_dir/b.jwt" -o "$oz_dir/b.json" &&
+        ip netns exec "$NS_ZIB" ziti edge create config iperf-intercept intercept.v1 \
+            "{\"protocols\":[\"tcp\",\"udp\"],\"addresses\":[\"${TUN_ZIA_IP}\"],\"portRanges\":[{\"low\":1,\"high\":65535}]}" &&
+        ip netns exec "$NS_ZIB" ziti edge create config iperf-host host.v1 \
+            "{\"forwardProtocol\":true,\"allowedProtocols\":[\"tcp\",\"udp\"],\"address\":\"${TUN_ZIA_IP}\",\"forwardPort\":true,\"allowedPortRanges\":[{\"low\":1,\"high\":65535}]}" &&
+        ip netns exec "$NS_ZIB" ziti edge create service iperf-svc --configs iperf-intercept,iperf-host &&
+        ip netns exec "$NS_ZIB" ziti edge create service-policy iperf-dial Dial --service-roles '@iperf-svc' --identity-roles '#dialer' &&
+        ip netns exec "$NS_ZIB" ziti edge create service-policy iperf-bind Bind --service-roles '@iperf-svc' --identity-roles '#all' &&
+        ip netns exec "$NS_ZIB" ziti edge create config iperf-intercept-v6 intercept.v1 \
+            "{\"protocols\":[\"tcp\",\"udp\"],\"addresses\":[\"${TUN_ZIA_IP6}\"],\"portRanges\":[{\"low\":1,\"high\":65535}]}" &&
+        ip netns exec "$NS_ZIB" ziti edge create config iperf-host-v6 host.v1 \
+            "{\"forwardProtocol\":true,\"allowedProtocols\":[\"tcp\",\"udp\"],\"address\":\"[${TUN_ZIA_IP6}]\",\"forwardPort\":true,\"allowedPortRanges\":[{\"low\":1,\"high\":65535}]}" &&
+        ip netns exec "$NS_ZIB" ziti edge create service iperf-svc-v6 --configs iperf-intercept-v6,iperf-host-v6 &&
+        ip netns exec "$NS_ZIB" ziti edge create service-policy iperf-dial-v6 Dial --service-roles '@iperf-svc-v6' --identity-roles '#dialer' &&
+        ip netns exec "$NS_ZIB" ziti edge create service-policy iperf-bind-v6 Bind --service-roles '@iperf-svc-v6' --identity-roles '#all'
+    } >"$oz_prov_log" 2>&1; then
+        echo "[error] openziti provisioning failed:" >&2
+        cat "$oz_prov_log" >&2 || true
+        stop_openziti
+        OZ_AVAILABLE=false
+        return 1
+    fi
+
+    ip netns exec "$NS_ZIB" ziti-edge-tunnel run -i "$oz_dir/b.json" > "$TMPDIR_TEST/openziti_tun.log" 2>&1 &
+    PID_OZ_TUN=$!
+
+    elapsed=0
+    while true; do
+        if ip netns exec "$NS_ZIB" ip route show | grep -q "${TUN_ZIA_IP}"; then
+            break
+        fi
+        if ! kill -0 "$PID_OZ_TUN" 2>/dev/null; then
+            echo "[error] ziti-edge-tunnel died during startup" >&2
+            cat "$TMPDIR_TEST/openziti_tun.log" >&2 || true
+            stop_openziti
+            OZ_AVAILABLE=false
+            return 1
+        fi
+        elapsed=$(awk "BEGIN {print $elapsed + $interval}")
+        if awk "BEGIN {exit ($elapsed >= 20) ? 0 : 1}"; then
+            echo "[error] timed out waiting for ziti-edge-tunnel intercept route" >&2
+            cat "$TMPDIR_TEST/openziti_tun.log" >&2 || true
+            stop_openziti
+            OZ_AVAILABLE=false
+            return 1
+        fi
+        sleep "$interval"
+    done
+    ip netns exec "$NS_ZIB" ip -6 addr add "${TUN_ZIB_IP6}/64" dev ziti0 2>/dev/null || true
+    sleep 1
+    OZ_AVAILABLE=true
+    return 0
+}
+
+stop_openziti() {
+    LAST_CHECK_PIDS=("$PID_OZ_QS:ozQuickstart" "$PID_OZ_TUN:ozTunnel")
+    reap_pids "$PID_OZ_QS" "$PID_OZ_TUN"
+    PID_OZ_QS=""; PID_OZ_TUN=""
+    clean_netns "$NS_ZIA" "$NS_ZIB"
+    rm -rf "/etc/netns/$NS_ZIA" "/etc/netns/$NS_ZIB" "$TMPDIR_TEST/openziti" "$TMPDIR_TEST/openziti_qs.log" "$TMPDIR_TEST/openziti_tun.log" 2>/dev/null || true
+}
+
+start_netmaker() {
+    if ! command -v netclient >/dev/null 2>&1; then
+        echo "[netmaker] SKIP: netclient binary not found"
+        NM_AVAILABLE=false
+        return 1
+    fi
+    local tok_a="${NETMAKER_TOKEN_A:-}"
+    local tok_b="${NETMAKER_TOKEN_B:-}"
+    if [ -z "$tok_a" ] || [ -z "$tok_b" ]; then
+        if ! command -v netmaker >/dev/null 2>&1 || ! command -v mosquitto >/dev/null 2>&1; then
+            echo "[netmaker] SKIP: netmaker or mosquitto MQTT broker not found (or set NETMAKER_TOKEN_A/B)"
+            NM_AVAILABLE=false
+            return 1
+        fi
+    fi
+
+    echo "[netmaker] setting up Netmaker mesh"
+    make_pair "$NS_NMA" "$NS_NMB" "$VNMA" "$VNMB" "$VNMA_IP" "$VNMB_IP"
+    ip netns exec "$NS_NMA" ip route add default via "$VNMB_IP" dev "$VNMA" 2>/dev/null || true
+    ip netns exec "$NS_NMB" ip route add default via "$VNMA_IP" dev "$VNMB" 2>/dev/null || true
+
+    local nm_dir="$TMPDIR_TEST/netmaker"
+    mkdir -p "$nm_dir/etc_a" "$nm_dir/etc_b" "/etc/netns/$NS_NMA" "/etc/netns/$NS_NMB"
+    : > "/etc/netns/$NS_NMA/resolv.conf"
+    : > "/etc/netns/$NS_NMB/resolv.conf"
+
+    if [ -z "$tok_a" ] || [ -z "$tok_b" ]; then
+        cat > "$nm_dir/mosquitto.conf" <<EOF
+listener 1883 ${VNMA_IP}
+allow_anonymous true
+listener 8883 ${VNMA_IP}
+protocol websockets
+allow_anonymous true
+EOF
+        ip netns exec "$NS_NMA" mosquitto -c "$nm_dir/mosquitto.conf" > "$TMPDIR_TEST/nm_mq.log" 2>&1 &
+        PID_NM_MQ=$!
+
+        openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout "$nm_dir/key.pem" -out "$nm_dir/cert.pem" \
+            -days 1 -subj "/CN=${VNMA_IP}" \
+            -addext "subjectAltName=IP:${VNMA_IP}" >/dev/null 2>&1
+
+        cat > "$nm_dir/tls_proxy.py" <<PYEOF
+import asyncio, ssl
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain("$nm_dir/cert.pem", "$nm_dir/key.pem")
+async def pipe(r, w):
+    try:
+        while data := await r.read(65536):
+            w.write(data); await w.drain()
+    except Exception:
+        pass
+    finally:
+        w.close()
+async def handle(cr, cw):
+    try:
+        first = await cr.read(4096)
+        if not first:
+            cw.close(); return
+        target_port = 8883 if b"Upgrade: websocket" in first or b"upgrade: websocket" in first or b"GET /mqtt" in first else 8081
+        sr, sw = await asyncio.open_connection("${VNMA_IP}", target_port)
+        sw.write(first); await sw.drain()
+        await asyncio.gather(pipe(cr, sw), pipe(sr, cw))
+    except Exception:
+        cw.close()
+async def main():
+    srv = await asyncio.start_server(handle, "${VNMA_IP}", 443, ssl=ctx)
+    async with srv:
+        await srv.serve_forever()
+asyncio.run(main())
+PYEOF
+        ip netns exec "$NS_NMA" python3 "$nm_dir/tls_proxy.py" > "$TMPDIR_TEST/nm_proxy.log" 2>&1 &
+        PID_NM_PROXY=$!
+
+        cat > "$nm_dir/netmaker.yaml" <<EOF
+server:
+  server: "${VNMA_IP}"
+  apiconn: "${VNMA_IP}"
+  apihost: "${VNMA_IP}"
+  apiport: "8081"
+  broker: "${VNMA_IP}"
+  serverbrokerendpoint: "wss://${VNMA_IP}:443"
+  mqport: "1883"
+  brokertype: "mosquitto"
+  masterkey: "yipbenchmasterkey"
+  sqltype: "sqlite3"
+  sqldbpath: "${nm_dir}/netmaker.db"
+  dnsmode: "off"
+  stun: false
+  telemetry: "off"
+EOF
+
+        (
+            cd "$nm_dir"
+            exec ip netns exec "$NS_NMA" env \
+                SQL_TYPE=sqlite3 \
+                SQL_DB_PATH="$nm_dir/netmaker.db" \
+                SERVER_HOST="$VNMA_IP" \
+                SERVER_NAME="$VNMA_IP" \
+                PUBLIC_IP="$VNMA_IP" \
+                API_CONN_STRING="$VNMA_IP" \
+                BROKER_NAME="$VNMA_IP" \
+                BROKER_ENDPOINT="mqtt://${VNMA_IP}:1883" \
+                SERVER_BROKER_ENDPOINT="mqtt://${VNMA_IP}:1883" \
+                TELEMETRY=off \
+                DISABLE_REMOTE_IP_CHECK=true \
+                STUN=false \
+                API_PORT=8081 \
+                MASTER_KEY=yipbenchmasterkey \
+                netmaker -c "$nm_dir/netmaker.yaml"
+        ) > "$TMPDIR_TEST/nm_srv.log" 2>&1 &
+        PID_NM_SRV=$!
+
+        local elapsed=0 interval=0.5 max_wait=25
+        while true; do
+            if ip netns exec "$NS_NMB" curl -fsS "http://${VNMA_IP}:8081/api/server/status" >/dev/null 2>&1; then
+                break
+            fi
+            if ! kill -0 "$PID_NM_SRV" 2>/dev/null; then
+                echo "[error] netmaker server died during startup" >&2
+                cat "$TMPDIR_TEST/nm_srv.log" >&2 || true
+                stop_netmaker
+                NM_AVAILABLE=false
+                return 1
+            fi
+            elapsed=$(awk "BEGIN {print $elapsed + $interval}")
+            if awk "BEGIN {exit ($elapsed >= $max_wait) ? 0 : 1}"; then
+                echo "[error] timed out waiting for netmaker REST API" >&2
+                cat "$TMPDIR_TEST/nm_mq.log" "$TMPDIR_TEST/nm_srv.log" >&2 || true
+                stop_netmaker
+                NM_AVAILABLE=false
+                return 1
+            fi
+            sleep "$interval"
+        done
+
+        ip netns exec "$NS_NMA" curl -fsS -X POST "http://${VNMA_IP}:8081/api/networks" \
+            -H "Authorization: Bearer yipbenchmasterkey" \
+            -H "Content-Type: application/json" \
+            -d '{"netid":"yipbench","addressrange":"10.33.0.0/24","addressrange6":"fd00:33::/64","defaultinterface":"netmaker"}' >/dev/null 2>&1 || true
+
+        local key_json
+        key_json="$(ip netns exec "$NS_NMA" curl -fsS -X POST "http://${VNMA_IP}:8081/api/v1/enrollment-keys" \
+            -H "Authorization: Bearer yipbenchmasterkey" \
+            -H "Content-Type: application/json" \
+            -d "{\"name\":\"benchkey-$$-$(date +%s)\",\"uses\":5,\"networks\":[\"yipbench\"],\"tags\":[\"yipbench\"],\"unlimited\":false}" 2>/dev/null || true)"
+        tok_a="$(printf '%s' "$key_json" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('token',''))" 2>/dev/null || true)"
+        if [ -z "$tok_a" ]; then
+            tok_a="$(ip netns exec "$NS_NMA" curl -fsS "http://${VNMA_IP}:8081/api/v1/enrollment-keys" \
+                -H "Authorization: Bearer yipbenchmasterkey" 2>/dev/null | \
+                python3 -c "import sys,json; d=json.load(sys.stdin); keys=d if isinstance(d,list) else d.get('response',[]); print(keys[0].get('token','') if keys else '')" 2>/dev/null || true)"
+        fi
+        tok_b="$tok_a"
+    fi
+
+    if [ -z "$tok_a" ] || [ -z "$tok_b" ]; then
+        echo "[netmaker] SKIP: failed to obtain enrollment token"
+        stop_netmaker
+        NM_AVAILABLE=false
+        return 1
+    fi
+
+    ip netns exec "$NS_NMA" unshare -m bash -c "mount --make-rprivate / && mkdir -p /etc/netclient && mount --bind '$nm_dir/etc_a' /etc/netclient && SSL_CERT_FILE='$nm_dir/cert.pem' netclient join -t '$tok_a' -e '$VNMA_IP' -p 51890 -o node-a && exec env SSL_CERT_FILE='$nm_dir/cert.pem' netclient -v 4 daemon" > "$TMPDIR_TEST/nm_a.log" 2>&1 &
+    PID_NM_CA=$!
+    ip netns exec "$NS_NMB" unshare -m bash -c "mount --make-rprivate / && mkdir -p /etc/netclient && mount --bind '$nm_dir/etc_b' /etc/netclient && SSL_CERT_FILE='$nm_dir/cert.pem' netclient join -t '$tok_b' -e '$VNMB_IP' -p 51891 -o node-b && exec env SSL_CERT_FILE='$nm_dir/cert.pem' netclient -v 4 daemon" > "$TMPDIR_TEST/nm_b.log" 2>&1 &
+    PID_NM_CB=$!
+
+    local elapsed=0 interval=0.5 max_wait=25
+    while true; do
+        local dev_ip dev_ip6
+        dev_ip="$(ip netns exec "$NS_NMA" ip -4 -o addr show dev netmaker 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1 || true)"
+        dev_ip6="$(ip netns exec "$NS_NMA" ip -6 -o addr show dev netmaker scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1 || true)"
+        if [ -n "$dev_ip" ]; then
+            TUN_NMA_IP="$dev_ip"
+            [ -n "$dev_ip6" ] && TUN_NMA_IP6="$dev_ip6"
+            if ip netns exec "$NS_NMB" ping -c 1 -W 1 "$TUN_NMA_IP" >/dev/null 2>&1; then
+                sleep 1
+                break
+            fi
+        fi
+        elapsed=$(awk "BEGIN {print $elapsed + $interval}")
+        if awk "BEGIN {exit ($elapsed >= $max_wait) ? 0 : 1}"; then
+            echo "[error] timed out waiting for netmaker tunnel ping" >&2
+            ip netns exec "$NS_NMA" wg show >&2 || true
+            ip netns exec "$NS_NMB" wg show >&2 || true
+            tail -n 20 "$TMPDIR_TEST/nm_srv.log" "$TMPDIR_TEST/nm_mq.log" "$TMPDIR_TEST/nm_a.log" "$TMPDIR_TEST/nm_b.log" >&2 || true
+            stop_netmaker
+            NM_AVAILABLE=false
+            return 1
+        fi
+        sleep "$interval"
+    done
+    NM_AVAILABLE=true
+    return 0
+}
+
+stop_netmaker() {
+    LAST_CHECK_PIDS=("$PID_NM_MQ:nmMq" "$PID_NM_SRV:nmSrv" "$PID_NM_PROXY:nmProxy" "$PID_NM_CA:nmA" "$PID_NM_CB:nmB")
+    reap_pids "$PID_NM_MQ" "$PID_NM_SRV" "$PID_NM_PROXY" "$PID_NM_CA" "$PID_NM_CB"
+    PID_NM_MQ=""; PID_NM_SRV=""; PID_NM_PROXY=""; PID_NM_CA=""; PID_NM_CB=""
+    clean_netns "$NS_NMA" "$NS_NMB"
+    rm -rf "/etc/netns/$NS_NMA" "/etc/netns/$NS_NMB" "$TMPDIR_TEST/netmaker" "$TMPDIR_TEST/nm_mq.log" "$TMPDIR_TEST/nm_srv.log" "$TMPDIR_TEST/nm_proxy.log" "$TMPDIR_TEST/nm_a.log" "$TMPDIR_TEST/nm_b.log" 2>/dev/null || true
+}
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Contender Query & Dispatch
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1641,6 +2006,20 @@ get_contender_info() {
             TUN_A_IP="$TUN_EA_IP"; TUN_B_IP="$TUN_EB_IP"
             TUN_A_IP6="$TUN_EA_IP6"; TUN_B_IP6="$TUN_EB_IP6"
             ;;
+        openziti|ziti)
+            CONTENDER_CANONICAL="openziti"
+            NS_A="$NS_ZIA"; NS_B="$NS_ZIB"; VETH_A="$VZIA"; VETH_B="$VZIB"
+            VETH_A_IP="$VZIA_IP"; VETH_B_IP="$VZIB_IP"
+            TUN_A_IP="$TUN_ZIA_IP"; TUN_B_IP="$TUN_ZIB_IP"
+            TUN_A_IP6="$TUN_ZIA_IP6"; TUN_B_IP6="$TUN_ZIB_IP6"
+            ;;
+        netmaker|nm)
+            CONTENDER_CANONICAL="netmaker"
+            NS_A="$NS_NMA"; NS_B="$NS_NMB"; VETH_A="$VNMA"; VETH_B="$VNMB"
+            VETH_A_IP="$VNMA_IP"; VETH_B_IP="$VNMB_IP"
+            TUN_A_IP="$TUN_NMA_IP"; TUN_B_IP="$TUN_NMB_IP"
+            TUN_A_IP6="$TUN_NMA_IP6"; TUN_B_IP6="$TUN_NMB_IP6"
+            ;;
         *)
             return 1
             ;;
@@ -1662,6 +2041,8 @@ start_contender() {
         tailscale|ts) start_tailscale || rc=$? ;;
         netbird|nb) start_netbird || rc=$? ;;
         nebula|neb) start_nebula || rc=$? ;;
+        openziti|ziti) start_openziti || rc=$? ;;
+        netmaker|nm) start_netmaker || rc=$? ;;
         *) echo "[error] unknown contender: $name" >&2; return 1 ;;
     esac
     if [ $rc -ne 0 ]; then
@@ -1684,6 +2065,8 @@ stop_contender() {
         tailscale|ts) stop_tailscale ;;
         netbird|nb) stop_netbird ;;
         nebula|neb) stop_nebula ;;
+        openziti|ziti) stop_openziti ;;
+        netmaker|nm) stop_netmaker ;;
         *) echo "[error] unknown contender: $name" >&2; return 1 ;;
     esac
 }
@@ -1699,10 +2082,12 @@ start_all_contenders() {
     start_contender "tailscale" || true
     start_contender "netbird" || true
     start_contender "nebula" || true
+    start_contender "openziti" || true
+    start_contender "netmaker" || true
 }
 
 stop_all_contenders() {
-    for c in yip wireguard wireguard-go amneziawg openvpn n2n zerotier tailscale netbird nebula; do
+    for c in yip wireguard wireguard-go amneziawg openvpn n2n zerotier tailscale netbird nebula openziti netmaker; do
         stop_contender "$c"
     done
 }
