@@ -61,10 +61,10 @@ jobs:
             shards: 1
           - name: "multi-stream-p4"
             streams: 4
-            shards: 1
+            shards: "auto"
           - name: "multi-stream-p8"
             streams: 8
-            shards: 1
+            shards: "auto"
           - name: "multi-shard-auto"
             streams: 1
             shards: "auto"
