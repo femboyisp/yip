@@ -31,7 +31,7 @@ sysctl -qw net.ipv6.conf.all.accept_dad=0 \
     net.ipv4.tcp_reordering=20 2>/dev/null || true
 
 # Pre-sweep: clean any orphaned contender namespaces from previous test runs
-for _pre_ns in ipfYA ipfYB ipfWA ipfWB ipfGGA ipfGGB ipfOA ipfOB ipfNA ipfNB ipfAA ipfAB ipfZA ipfZB ipfTA ipfTB ipfBA ipfBB ipfEA ipfEB; do
+for _pre_ns in ipfYA ipfYB ipfWA ipfWB ipfGGA ipfGGB ipfOA ipfOB ipfNA ipfNB ipfAA ipfAB ipfZA ipfZB ipfTA ipfTB ipfBA ipfBB ipfEA ipfEB ipfZIA ipfZIB ipfNMA ipfNMB; do
     ip netns pids "$_pre_ns" 2>/dev/null | xargs -r kill -9 2>/dev/null || true
     ip netns del "$_pre_ns" 2>/dev/null || true
 done

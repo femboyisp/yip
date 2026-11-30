@@ -374,6 +374,31 @@ verify_isolation() {
                 if is_test_pid "$p"; then leaked_pids+=("$p(nebula)"); fi
             done
             ;;
+        openziti|ziti)
+            for ns in "${NS_ZIA:-}" "${NS_ZIB:-}"; do
+                if [ -n "$ns" ] && echo "$ns_list" | grep -qx "$ns"; then leaked_ns+=("$ns"); fi
+            done
+            for p in $(pgrep -x ziti 2>/dev/null || true); do
+                if is_test_pid "$p"; then leaked_pids+=("$p(ziti)"); fi
+            done
+            for p in $(pgrep -x ziti-edge-tunnel 2>/dev/null || true); do
+                if is_test_pid "$p"; then leaked_pids+=("$p(ziti-edge-tunnel)"); fi
+            done
+            ;;
+        netmaker|nm)
+            for ns in "${NS_NMA:-}" "${NS_NMB:-}"; do
+                if [ -n "$ns" ] && echo "$ns_list" | grep -qx "$ns"; then leaked_ns+=("$ns"); fi
+            done
+            for p in $(pgrep -x netmaker 2>/dev/null || true); do
+                if is_test_pid "$p"; then leaked_pids+=("$p(netmaker)"); fi
+            done
+            for p in $(pgrep -x netclient 2>/dev/null || true); do
+                if is_test_pid "$p"; then leaked_pids+=("$p(netclient)"); fi
+            done
+            for p in $(pgrep -x mosquitto 2>/dev/null || true); do
+                if is_test_pid "$p"; then leaked_pids+=("$p(mosquitto)"); fi
+            done
+            ;;
         yip-driver)
             for ns in "${NS_DA:-}" "${NS_DB:-}"; do
                 if [ -n "$ns" ] && echo "$ns_list" | grep -qx "$ns"; then leaked_ns+=("$ns"); fi
@@ -1854,9 +1879,9 @@ EOF
         return 1
     fi
 
-    ip netns exec "$NS_NMA" unshare -m bash -c "mkdir -p /etc/netclient && mount --bind '$nm_dir/etc_a' /etc/netclient && SSL_CERT_FILE='$nm_dir/cert.pem' netclient join -t '$tok_a' -e '$VNMA_IP' -p 51890 -o node-a && exec env SSL_CERT_FILE='$nm_dir/cert.pem' netclient -v 4 daemon" > "$TMPDIR_TEST/nm_a.log" 2>&1 &
+    ip netns exec "$NS_NMA" unshare -m bash -c "mount --make-rprivate / && mkdir -p /etc/netclient && mount --bind '$nm_dir/etc_a' /etc/netclient && SSL_CERT_FILE='$nm_dir/cert.pem' netclient join -t '$tok_a' -e '$VNMA_IP' -p 51890 -o node-a && exec env SSL_CERT_FILE='$nm_dir/cert.pem' netclient -v 4 daemon" > "$TMPDIR_TEST/nm_a.log" 2>&1 &
     PID_NM_CA=$!
-    ip netns exec "$NS_NMB" unshare -m bash -c "mkdir -p /etc/netclient && mount --bind '$nm_dir/etc_b' /etc/netclient && SSL_CERT_FILE='$nm_dir/cert.pem' netclient join -t '$tok_b' -e '$VNMB_IP' -p 51891 -o node-b && exec env SSL_CERT_FILE='$nm_dir/cert.pem' netclient -v 4 daemon" > "$TMPDIR_TEST/nm_b.log" 2>&1 &
+    ip netns exec "$NS_NMB" unshare -m bash -c "mount --make-rprivate / && mkdir -p /etc/netclient && mount --bind '$nm_dir/etc_b' /etc/netclient && SSL_CERT_FILE='$nm_dir/cert.pem' netclient join -t '$tok_b' -e '$VNMB_IP' -p 51891 -o node-b && exec env SSL_CERT_FILE='$nm_dir/cert.pem' netclient -v 4 daemon" > "$TMPDIR_TEST/nm_b.log" 2>&1 &
     PID_NM_CB=$!
 
     local elapsed=0 interval=0.5 max_wait=25
