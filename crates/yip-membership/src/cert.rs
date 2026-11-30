@@ -612,10 +612,31 @@ mod tests {
         let ca_pub = ca_key.verifying_key().to_bytes();
         assert!(verify_cert(&decoded, &[ca_pub], &[2u8; 16], &[1u8; 32], 50, 0).is_ok());
 
-        // Malformed prefix (> 32) is rejected
+        // Malformed prefix (> 32) is rejected, while boundary prefix == 32 is accepted
         let mut bad = cert.clone();
         bad.tags.retain(|(t, _)| *t != TAG_NODE_IPV4);
         bad.tags.push((TAG_NODE_IPV4, vec![10, 0, 0, 1, 33]));
         assert_eq!(bad.node_ipv4(), None);
+
+        // Calling set_node_ipv4 again replaces the existing tag (prefix 32 boundary)
+        bad.set_node_ipv4(Ipv4Addr::new(10, 99, 0, 5), 32);
+        assert_eq!(
+            bad.tags.iter().filter(|(t, _)| *t == TAG_NODE_IPV4).count(),
+            1
+        );
+        assert_eq!(bad.node_ipv4(), Some((Ipv4Addr::new(10, 99, 0, 5), 32)));
+
+        // advertised_routes_v4 accepts prefix == 32 and rejects prefix > 32
+        bad.tags.retain(|(t, _)| *t != TAG_ADVERTISED_ROUTES_V4);
+        bad.tags
+            .push((TAG_ADVERTISED_ROUTES_V4, vec![1, 10, 0, 0, 1, 32]));
+        assert_eq!(
+            bad.advertised_routes_v4(),
+            vec![(Ipv4Addr::new(10, 0, 0, 1), 32)]
+        );
+        bad.tags.retain(|(t, _)| *t != TAG_ADVERTISED_ROUTES_V4);
+        bad.tags
+            .push((TAG_ADVERTISED_ROUTES_V4, vec![1, 10, 0, 0, 2, 33]));
+        assert!(bad.advertised_routes_v4().is_empty());
     }
 }

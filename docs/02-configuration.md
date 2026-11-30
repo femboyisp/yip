@@ -457,11 +457,14 @@ On your offline administrative workstation:
 yip-ca genkey > ca.key
 
 # Issue cert for Member Node A (using Node A's identity and signing public keys)
+# Optional: --ipv4-pool (or --node-ipv4) assigns a mesh IPv4 address in the signed cert
 yip-ca sign-cert \
   --member 4cbc48cf095389d829abf3c7d78747ca35c96483375bd73860b2ebba94c99d50 \
   --member-sign c0b221a5986e7d279d9c39040a1db1721ee57f5febb2f6be4a661aa1076e9e8a \
   --network f11a8e0df8fa6352eeb62192de7ece47 \
   --days 365 \
+  --ipv4-pool 10.42.0.0/24 \
+  --pool-state /etc/yip/ca-ipv4-pool.txt \
   --ca-private $(grep '^ca_private=' ca.key | cut -d= -f2) > nodeA.cert
 
 # Assemble and sign the seed root set (listing Seed Node)
@@ -645,10 +648,22 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | `endpoint` | String | *None* (Optional) | `IP:port` (IPv4 or `[IPv6]:port`) | Direct UDP endpoint. If omitted, the peer is reached via rendezvous STUN hole punching or blind relaying. |
 | `kem` | String | *Inherits node `kem`* | `mlkem768`, `mlkem1024`, `mlkem512` | Optional per-peer post-quantum KEM override. |
 | `pq_public_key` | String (Hex) | *None* (Optional) | Hex string (1,184 B for 768, 1,568 B for 1024, 800 B for 512) | Static post-quantum public encapsulation key for this peer (GHSA-cw9q-4c58-hv9p). |
+| `allowed_ips` | String / List (CIDR) | *None* (Optional) | Comma-separated or TOML array of IPv4 CIDRs (`10.42.0.2/32`, `192.168.10.0/24`) | Static per-peer IPv4 routes and ingress RPF allowlist. Takes precedence over cert-advertised routes. |
+
+#### Node-Level IPv4 Mesh Directives (`[node]` / Top-Level)
+
+| Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
+| :--- | :--- | :--- | :--- | :--- |
+| `ipv4` | String (CIDR) | *None* (Optional) | IPv4 CIDR (e.g. `10.42.0.1/24`) | Assigns a local mesh IPv4 address/prefix to the TUN interface (falls back to `TAG_NODE_IPV4` from `cert` if omitted). |
+| `advertise_routes` | String / List (CIDR) | *Empty* | Comma-separated or TOML array of IPv4 CIDRs | Subnets advertised by this node in its signed mesh certificate (`TAG_ADVERTISED_ROUTES_V4`). |
 
 > [!IMPORTANT]
-> **Cryptographic Addressing vs. WireGuard `allowed_ips`**:
-> Unlike WireGuard, `yip` does **not** parse or rely on `allowed_ips` prefix filtering for access control. In `yip`, peer overlay addresses in `fd00::/8` are **cryptographically derived** from the peer's public key (via `BLAKE3-120`). Inbound packets are authenticated against the sender's authenticated cryptographic session key; address spoofing and squatting are mathematically prevented at the crypto layer. Direct route configuration is handled via the operating system network stack (`ip -6 route`). Advanced per-peer overrides (`fec_ratio_override`, custom `keepalive_secs`) are planned extensions; link maintenance and adaptive FEC recovery are handled automatically by `yip`'s transport engine.
+> **Cryptographic IPv6 Addressing vs. Mesh IPv4 Routing (`allowed_ips` & RPF)**:
+> In `yip`, peer overlay IPv6 addresses in `fd00::/8` are **cryptographically derived** from each peer's public key (`BLAKE3-120`) and require zero route configuration. For IPv4 in mesh mode, `yipd` builds a per-peer IPv4 routing table from:
+> 1. **Static `[peer]` `allowed_ips`** (highest precedence, longest-prefix match), and
+> 2. **Signed Certificate Claims** (`TAG_NODE_IPV4` `/32` host route + `TAG_ADVERTISED_ROUTES_V4`, with deterministic lowest-`public_key` tie-breaking on overlaps).
+>
+> In multi-peer mesh mode (or whenever IPv4 routes are configured), `yipd` enforces strict **ingress Reverse Path Forwarding (RPF)** on decrypted inner IPv4 source addresses, dropping packets whose source IP does not belong to the authenticated sender peer. Single-peer point-to-point setups with no IPv4 routes configured continue to accept manually assigned TUN IPv4 addresses for backward compatibility. `yipctl status` displays `Mesh IPv4` when configured, and `yipctl peers` displays each peer's active `allowed_ips`.
 
 ---
 
