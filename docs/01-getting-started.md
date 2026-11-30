@@ -636,6 +636,8 @@ yip-ca sign-cert \
   --ca-private 2b4a919864d4a8e2eefb4081cb96e95c1d70e8f3956960cfdfca00ec063bc97a > /etc/yip/node.cert
 ```
 
+If you want automatic IPv4 mesh addressing in addition to the default cryptographic `fd00::/8` IPv6 overlay, pass `--ipv4-pool 10.42.0.0/24` (or `--node-ipv4 10.42.0.1/24` and `--advertise-routes 192.168.10.0/24`) to `yip-ca sign-cert`. `yipd` automatically configures the cert's IPv4 address onto `yip0` and enforces per-peer IPv4 routing and ingress RPF.
+
 Place the generated `/etc/yip/node.cert` on the member node with permissions `0644`.
 
 ### Step 4: Create and Sign the Bootstrap Root Set

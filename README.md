@@ -159,7 +159,7 @@ public_key    = 6ed3f82ba6450cd14ec52509deb42a87c6a8d2fa91a5a145f2ddcfdb0d675d12
 ```
 
 ### Mode 3: Zero-Trust Offline CA Mesh
-Nodes discover and peer with authorized members automatically via signed gossip and rendezvous, requiring zero manual `[peer]` entries:
+Nodes discover and peer with authorized members automatically via signed gossip and rendezvous, requiring zero manual `[peer]` entries (and optionally carrying mesh IPv4 addresses/subnets via `yip-ca sign-cert --ipv4-pool` or `[peer] allowed_ips`):
 
 ```ini
 # /etc/yip/yipd.conf (Mesh Member Node)

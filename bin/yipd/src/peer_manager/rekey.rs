@@ -674,6 +674,8 @@ impl PeerManager {
         }
         if let Some(cert) = Cert::decode(&responder_payload) {
             self.peers[idx].admitted_cert_not_after = Some(cert.not_after);
+            self.route_table_v4
+                .set_cert_routes_from_cert(self.peers[idx].pubkey, &cert);
         }
         self.peers[idx].rtt_ms = Some(now_ms.saturating_sub(rk.last_sent_ms) as u32);
 

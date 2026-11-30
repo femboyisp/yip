@@ -881,6 +881,7 @@ mod tests {
             fec_ratio_pct: 5,
             cert_status: "CA Valid".into(),
             alias: None,
+            allowed_ips: Vec::new(),
         };
 
         let snap = registry.snapshot(std::slice::from_ref(&peer));
@@ -1061,6 +1062,7 @@ mod tests {
             fec_ratio_pct: 10,
             cert_status: "CA Valid".into(),
             alias: None,
+            allowed_ips: Vec::new(),
         };
 
         let server = MetricsHttpServer::start(

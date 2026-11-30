@@ -668,6 +668,7 @@ fn test_metrics_registry_cached_peer_stats_fallback_in_http_scraper() {
         fec_ratio_pct: 3,
         cert_status: "CA Valid".to_string(),
         alias: None,
+        allowed_ips: Vec::new(),
     };
     registry.update_peer_stats(vec![peer]);
 

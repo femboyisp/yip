@@ -71,7 +71,7 @@
 //! `Outcome::None`, never corrupted state.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use yip_io::poll::{Dispatch, DispatchOut, EgressDatagram};
 use yip_membership::{Cert, GossipMsg};
@@ -426,6 +426,11 @@ pub struct PeerManager {
     /// `node_addr -> peers index`, populated at construction (addresses are
     /// derived from each peer's configured public key and never change).
     by_addr: HashMap<Ipv6Addr, usize>,
+    /// Optional local mesh IPv4 address/prefix (`[node] ipv4` or cert `TAG_NODE_IPV4`).
+    local_ipv4: Option<(Ipv4Addr, u8)>,
+    /// IPv4 L3 routing table (static `[[peer]] allowed_ips` + verified cert
+    /// `node_ipv4`/`advertised_routes_v4` with deterministic conflict resolution).
+    route_table_v4: routing::RouteTableV4,
     /// `node_id -> peers index`, populated at construction. Used to demux
     /// `RdvEvent`s (which are keyed by rendezvous node id) back to a peer.
     by_node: HashMap<NodeId, usize>,
@@ -712,6 +717,8 @@ impl PeerManager {
             peers,
             by_tag: HashMap::new(),
             by_addr,
+            local_ipv4: None,
+            route_table_v4: routing::RouteTableV4::default(),
             by_node,
             rendezvous,
             membership,
@@ -780,6 +787,32 @@ impl PeerManager {
             mgr.admit_member(pubkey, vec![addr], 0);
         }
         mgr
+    }
+
+    /// Replace the static per-peer IPv4 `allowed_ips` table (from `Config::peer_allowed_ips`).
+    pub fn set_peer_allowed_ips(&mut self, map: HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>>) {
+        self.route_table_v4.set_static_routes(map);
+    }
+
+    /// Set the local mesh IPv4 address/prefix for `yipctl status` reporting.
+    pub fn set_local_ipv4(&mut self, addr: Option<(Ipv4Addr, u8)>) {
+        self.local_ipv4 = addr;
+    }
+
+    /// Return the configured local mesh IPv4 address/prefix, if any.
+    pub fn local_ipv4(&self) -> Option<(Ipv4Addr, u8)> {
+        self.local_ipv4
+    }
+
+    /// Active IPv4 CIDRs currently routed to `pubkey` (static `allowed_ips` if set,
+    /// otherwise cert-advertised `node_ipv4` / `advertised_routes_v4`).
+    pub fn peer_routes_v4(&self, pubkey: &[u8; 32]) -> Vec<(Ipv4Addr, u8)> {
+        self.route_table_v4.routes_for(pubkey)
+    }
+
+    /// All active winning IPv4 routes `(addr, prefix, pubkey, is_static)`.
+    pub fn all_routes_v4(&self) -> Vec<(Ipv4Addr, u8, [u8; 32], bool)> {
+        self.route_table_v4.all_routes()
     }
 
     /// Runtime admission of a discovered member: push a fresh `Idle` [`Peer`]
@@ -1995,6 +2028,7 @@ impl PeerManager {
         let addr = node_addr(pubkey);
         self.by_node.remove(&node);
         self.by_addr.remove(&addr);
+        self.route_table_v4.remove_peer(pubkey);
 
         // 3. Remove peer from peers vector.
         self.peers.remove(idx);
@@ -2294,6 +2328,11 @@ impl PeerManager {
                 };
 
                 let cert_status = "CA Valid".to_string();
+                let allowed_ips = self
+                    .peer_routes_v4(&p.pubkey)
+                    .into_iter()
+                    .map(|(a, prefix)| format!("{a}/{prefix}"))
+                    .collect();
 
                 PeerStats {
                     public_key: p.pubkey,
@@ -2311,6 +2350,7 @@ impl PeerManager {
                     rtt_ms: p.rtt_ms,
                     fec_ratio_pct,
                     cert_status,
+                    allowed_ips,
                 }
             })
             .collect()
@@ -3350,6 +3390,20 @@ fn ipv6_dst(inner: &[u8]) -> Option<Ipv6Addr> {
     let mut octets = [0u8; 16];
     octets.copy_from_slice(&inner[24..40]);
     Some(Ipv6Addr::from(octets))
+}
+
+pub(super) fn ipv4_src(inner: &[u8]) -> Option<Ipv4Addr> {
+    if inner.len() < 20 || inner[0] >> 4 != 4 {
+        return None;
+    }
+    Some(Ipv4Addr::new(inner[12], inner[13], inner[14], inner[15]))
+}
+
+pub(super) fn ipv4_dst(inner: &[u8]) -> Option<Ipv4Addr> {
+    if inner.len() < 20 || inner[0] >> 4 != 4 {
+        return None;
+    }
+    Some(Ipv4Addr::new(inner[16], inner[17], inner[18], inner[19]))
 }
 
 // ── obfuscation free helpers (3a) ───────────────────────────────────────────

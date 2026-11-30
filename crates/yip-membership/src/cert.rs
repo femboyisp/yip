@@ -52,6 +52,14 @@ pub fn cert_signing_body(c: &Cert) -> Vec<u8> {
 /// Certificate tag carrying a member's post-quantum encapsulation public key (ML-KEM).
 pub const TAG_PQ_ENCAPS_KEY: u8 = 1;
 
+/// Certificate tag carrying a member's optional IPv4 overlay address and prefix length
+/// (`[ipv4_octets(4), prefix_len(1)]`).
+pub const TAG_NODE_IPV4: u8 = 2;
+
+/// Certificate tag carrying a member's optional advertised IPv4 CIDRs
+/// (`[count(1), (ipv4_octets(4), prefix_len(1)) * count]`).
+pub const TAG_ADVERTISED_ROUTES_V4: u8 = 3;
+
 impl Cert {
     /// Retrieve the member's post-quantum encapsulation key from `tags` if present.
     pub fn pq_encaps_key(&self) -> Option<&[u8]> {
@@ -59,6 +67,76 @@ impl Cert {
             .iter()
             .find(|(tag, _)| *tag == TAG_PQ_ENCAPS_KEY)
             .map(|(_, val)| val.as_slice())
+    }
+
+    /// Retrieve the member's optional IPv4 overlay address and prefix length from `tags`.
+    pub fn node_ipv4(&self) -> Option<(Ipv4Addr, u8)> {
+        let (_, val) = self.tags.iter().find(|(tag, _)| *tag == TAG_NODE_IPV4)?;
+        if val.len() != 5 || val[4] > 32 {
+            return None;
+        }
+        Some((Ipv4Addr::new(val[0], val[1], val[2], val[3]), val[4]))
+    }
+
+    /// Set (or replace) the member's optional IPv4 overlay address and prefix length in `tags`.
+    pub fn set_node_ipv4(&mut self, addr: Ipv4Addr, prefix: u8) {
+        self.tags.retain(|(tag, _)| *tag != TAG_NODE_IPV4);
+        if prefix <= 32 {
+            let o = addr.octets();
+            self.tags
+                .push((TAG_NODE_IPV4, vec![o[0], o[1], o[2], o[3], prefix]));
+        }
+    }
+
+    /// Retrieve the member's advertised IPv4 CIDRs from `tags`.
+    pub fn advertised_routes_v4(&self) -> Vec<(Ipv4Addr, u8)> {
+        let Some((_, val)) = self
+            .tags
+            .iter()
+            .find(|(tag, _)| *tag == TAG_ADVERTISED_ROUTES_V4)
+        else {
+            return Vec::new();
+        };
+        let Some((&count, rest)) = val.split_first() else {
+            return Vec::new();
+        };
+        let count = usize::from(count);
+        if rest.len() != count * 5 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(count);
+        for &chunk in rest.as_chunks::<5>().0 {
+            if chunk[4] > 32 {
+                return Vec::new();
+            }
+            out.push((
+                Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]),
+                chunk[4],
+            ));
+        }
+        out
+    }
+
+    /// Set (or replace) the member's advertised IPv4 CIDRs in `tags` (max 255 routes, prefix <= 32).
+    pub fn set_advertised_routes_v4(&mut self, routes: &[(Ipv4Addr, u8)]) {
+        self.tags
+            .retain(|(tag, _)| *tag != TAG_ADVERTISED_ROUTES_V4);
+        let valid: Vec<(Ipv4Addr, u8)> = routes
+            .iter()
+            .copied()
+            .filter(|(_, p)| *p <= 32)
+            .take(usize::from(u8::MAX))
+            .collect();
+        if valid.is_empty() {
+            return;
+        }
+        let mut buf = Vec::with_capacity(1 + valid.len() * 5);
+        buf.push(u8::try_from(valid.len()).unwrap_or(u8::MAX));
+        for (addr, prefix) in valid {
+            buf.extend_from_slice(&addr.octets());
+            buf.push(prefix);
+        }
+        self.tags.push((TAG_ADVERTISED_ROUTES_V4, buf));
     }
 
     /// Serialize `self` onto `out` (appends; caller clears if reusing):
@@ -500,5 +578,65 @@ mod tests {
         assert_eq!(cert.pq_encaps_key(), Some(&[0x42; 800][..]));
         cert.tags.retain(|(tag, _)| *tag != TAG_PQ_ENCAPS_KEY);
         assert_eq!(cert.pq_encaps_key(), None);
+    }
+
+    #[test]
+    fn test_cert_ipv4_and_advertised_routes_roundtrip() {
+        let ca_key = ca();
+        let mut cert = make_cert(&ca_key, [1u8; 32], [2u8; 16], 0, 100);
+        assert_eq!(cert.node_ipv4(), None);
+        assert!(cert.advertised_routes_v4().is_empty());
+
+        cert.set_node_ipv4(Ipv4Addr::new(10, 99, 0, 2), 24);
+        cert.set_advertised_routes_v4(&[
+            (Ipv4Addr::new(192, 168, 50, 0), 24),
+            (Ipv4Addr::new(10, 10, 0, 0), 16),
+        ]);
+
+        // Re-sign with updated tags
+        let sig = ca_key.sign(&cert_signing_body(&cert));
+        cert.ca_sig = sig.to_bytes();
+
+        let mut encoded = Vec::new();
+        cert.encode(&mut encoded);
+        let decoded = Cert::decode(&encoded).expect("decode cert with ipv4 tags");
+        assert_eq!(decoded.node_ipv4(), Some((Ipv4Addr::new(10, 99, 0, 2), 24)));
+        assert_eq!(
+            decoded.advertised_routes_v4(),
+            vec![
+                (Ipv4Addr::new(192, 168, 50, 0), 24),
+                (Ipv4Addr::new(10, 10, 0, 0), 16),
+            ]
+        );
+
+        let ca_pub = ca_key.verifying_key().to_bytes();
+        assert!(verify_cert(&decoded, &[ca_pub], &[2u8; 16], &[1u8; 32], 50, 0).is_ok());
+
+        // Malformed prefix (> 32) is rejected, while boundary prefix == 32 is accepted
+        let mut bad = cert.clone();
+        bad.tags.retain(|(t, _)| *t != TAG_NODE_IPV4);
+        bad.tags.push((TAG_NODE_IPV4, vec![10, 0, 0, 1, 33]));
+        assert_eq!(bad.node_ipv4(), None);
+
+        // Calling set_node_ipv4 again replaces the existing tag (prefix 32 boundary)
+        bad.set_node_ipv4(Ipv4Addr::new(10, 99, 0, 5), 32);
+        assert_eq!(
+            bad.tags.iter().filter(|(t, _)| *t == TAG_NODE_IPV4).count(),
+            1
+        );
+        assert_eq!(bad.node_ipv4(), Some((Ipv4Addr::new(10, 99, 0, 5), 32)));
+
+        // advertised_routes_v4 accepts prefix == 32 and rejects prefix > 32
+        bad.tags.retain(|(t, _)| *t != TAG_ADVERTISED_ROUTES_V4);
+        bad.tags
+            .push((TAG_ADVERTISED_ROUTES_V4, vec![1, 10, 0, 0, 1, 32]));
+        assert_eq!(
+            bad.advertised_routes_v4(),
+            vec![(Ipv4Addr::new(10, 0, 0, 1), 32)]
+        );
+        bad.tags.retain(|(t, _)| *t != TAG_ADVERTISED_ROUTES_V4);
+        bad.tags
+            .push((TAG_ADVERTISED_ROUTES_V4, vec![1, 10, 0, 0, 2, 33]));
+        assert!(bad.advertised_routes_v4().is_empty());
     }
 }

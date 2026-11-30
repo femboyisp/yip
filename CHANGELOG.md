@@ -5,6 +5,13 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+### Added
+- **Per-Peer Mesh IPv4 Routing, Ingress RPF, and CA Pool Allocation (`crates/yip-membership`, `crates/yip-proto`, `bin/yipd`, `bin/yip-ca`, #306).**
+  - Added signed membership certificate extension tags `TAG_NODE_IPV4` and `TAG_ADVERTISED_ROUTES_V4` in `yip-membership` to carry each node's mesh IPv4 address and advertised IPv4 subnets.
+  - Added `[node] ipv4`, `[node] advertise_routes`, and per-peer `[[peer]] allowed_ips` CIDR configuration directives in `yipd`.
+  - Implemented `RouteTableV4` in `PeerManager` with deterministic precedence (static `allowed_ips` overrides > cert-advertised routes, longest-prefix match, lowest-`public_key` tie-breaker) and strict ingress IPv4 RPF anti-spoofing in multi-peer mesh mode.
+  - Added automatic OS TUN IPv4 address/route setup in `yipd`, `Mesh IPv4` / `allowed_ips` reporting in `yipctl status` and `yipctl peers`, `--node-ipv4` / `--advertise-routes` / `--ipv4-pool` allocation in `yip-ca sign-cert`, and a 3-node `netns` mesh IPv4 + RPF integration test in CI.
+
 ### Changed
 - **Workspace `v0.2.0` Publish Readiness (`Cargo.toml`).**
   - Removed the version constraint from the internal `yip-verify` `[dev-dependencies]` entry so `cargo publish --workspace` packages and publishes all `v0.2.0` crates cleanly to crates.io.

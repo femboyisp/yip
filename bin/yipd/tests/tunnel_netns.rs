@@ -159,6 +159,22 @@ fn triangle_full_mesh_ping() {
 }
 
 #[test]
+fn triangle_mesh_ipv4_ping() {
+    let is_root = have_root();
+    if !is_root {
+        eprintln!("SKIP triangle_mesh_ipv4_ping: needs root (run under sudo in CI)");
+        return;
+    }
+    let yipd = env!("CARGO_BIN_EXE_yipd");
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/run-netns-mesh-ipv4.sh");
+    let status = Command::new("bash").arg(script).arg(yipd).status().unwrap();
+    assert!(
+        status.success(),
+        "3-peer netns mesh IPv4 routing + RPF test failed"
+    );
+}
+
+#[test]
 fn arq_recovers_bulk_loss() {
     // Requires root: netns creation + TUN device + tc netem.
     let is_root = have_root();

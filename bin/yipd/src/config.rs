@@ -268,6 +268,64 @@ pub struct Config {
     pub config_path: Option<std::path::PathBuf>,
     /// Whether unencrypted plaintext gossip is permitted (#207).
     pub allow_plaintext_gossip: Option<bool>,
+    /// Optional local IPv4 overlay address and prefix length (`ipv4 = "10.99.0.1/24"`).
+    pub node_ipv4: Option<(std::net::Ipv4Addr, u8)>,
+    /// Optional IPv4 CIDRs advertised by this node in its signed certificate.
+    pub advertise_routes_v4: Vec<(std::net::Ipv4Addr, u8)>,
+    /// Static per-peer allowed IPv4 CIDRs (`allowed_ips` inside `[peer]` blocks).
+    pub peer_allowed_ips: std::collections::HashMap<[u8; 32], Vec<(std::net::Ipv4Addr, u8)>>,
+}
+
+/// Parse an IPv4 CIDR string (`10.99.0.1/24` or `10.99.0.1`, defaulting to `/32`).
+pub(crate) fn parse_ipv4_cidr(raw: &str) -> io::Result<(std::net::Ipv4Addr, u8)> {
+    let clean = raw.trim().trim_matches('"').trim();
+    if let Some((ip_str, prefix_str)) = clean.split_once('/') {
+        let ip: std::net::Ipv4Addr = ip_str.trim().parse().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid IPv4 address '{ip_str}': {e}"),
+            )
+        })?;
+        let prefix: u8 = prefix_str.trim().parse().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid IPv4 prefix '{prefix_str}': {e}"),
+            )
+        })?;
+        if prefix > 32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("IPv4 prefix length {prefix} exceeds 32"),
+            ));
+        }
+        Ok((ip, prefix))
+    } else {
+        let ip: std::net::Ipv4Addr = clean.parse().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid IPv4 address '{clean}': {e}"),
+            )
+        })?;
+        Ok((ip, 32))
+    }
+}
+
+/// Parse a comma-separated or bracketed list of IPv4 CIDRs (`["10.99.0.2/32", "192.168.50.0/24"]`).
+pub(crate) fn parse_ipv4_cidr_list(raw: &str) -> io::Result<Vec<(std::net::Ipv4Addr, u8)>> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let mut out = Vec::new();
+    for item in inner.split(',') {
+        let clean = item.trim().trim_matches('"').trim();
+        if clean.is_empty() {
+            continue;
+        }
+        out.push(parse_ipv4_cidr(clean)?);
+    }
+    Ok(out)
 }
 
 // ── hex decode helper ─────────────────────────────────────────────────────────
@@ -712,6 +770,13 @@ impl Config {
         let mut xdp_ifname: Option<String> = None;
         let mut xdp_mode: Option<String> = None;
         let mut allow_plaintext_gossip: Option<bool> = None;
+        let mut node_ipv4: Option<(std::net::Ipv4Addr, u8)> = None;
+        let mut advertise_routes_v4: Vec<(std::net::Ipv4Addr, u8)> = Vec::new();
+        let mut cur_allowed_ips: Vec<(std::net::Ipv4Addr, u8)> = Vec::new();
+        let mut peer_allowed_ips: std::collections::HashMap<
+            [u8; 32],
+            Vec<(std::net::Ipv4Addr, u8)>,
+        > = std::collections::HashMap::new();
 
         for line in text.lines() {
             let line = line.trim();
@@ -721,6 +786,15 @@ impl Config {
 
             // Check for section headers (e.g. [peer], [mesh], [node], [general])
             if line.starts_with('[') && line.ends_with(']') {
+                if let Some(pk) = cur_pk {
+                    if !cur_allowed_ips.is_empty() {
+                        peer_allowed_ips
+                            .entry(pk)
+                            .or_default()
+                            .append(&mut cur_allowed_ips);
+                    }
+                }
+                cur_allowed_ips.clear();
                 flush_peer_block(cur_pk, cur_ep, cur_alias, cur_kem, cur_pq_pk, &mut peers)?;
                 cur_pk = None;
                 cur_ep = None;
@@ -1088,6 +1162,23 @@ impl Config {
                     };
                     allow_plaintext_gossip = Some(b);
                 }
+                "ipv4" => {
+                    node_ipv4 = Some(parse_ipv4_cidr(val)?);
+                }
+                "advertise_routes" | "advertise_routes_v4" => {
+                    advertise_routes_v4.extend(parse_ipv4_cidr_list(val)?);
+                }
+                "allowed_ips" | "allowed_ips_v4" => {
+                    let parsed = parse_ipv4_cidr_list(val)?;
+                    if in_peer_block || cur_pk.is_some() {
+                        cur_allowed_ips.extend(parsed);
+                    } else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "allowed_ips must be specified inside a [peer] block",
+                        ));
+                    }
+                }
                 // Silently ignore unknown keys for forward-compatibility. The
                 // netns config files still contain `initiate=true|false` from
                 // before Task 5 removed the field; this is intentional so
@@ -1099,6 +1190,14 @@ impl Config {
         }
 
         // Flush any trailing peer block
+        if let Some(pk) = cur_pk {
+            if !cur_allowed_ips.is_empty() {
+                peer_allowed_ips
+                    .entry(pk)
+                    .or_default()
+                    .append(&mut cur_allowed_ips);
+            }
+        }
         flush_peer_block(cur_pk, cur_ep, cur_alias, cur_kem, cur_pq_pk, &mut peers)?;
 
         // If no [peer] blocks, try legacy single-peer format
@@ -1365,6 +1464,9 @@ impl Config {
             kem: global_kem.unwrap_or(yip_crypto::PqKemAlgorithm::MlKem768),
             config_path: None,
             allow_plaintext_gossip,
+            node_ipv4,
+            advertise_routes_v4,
+            peer_allowed_ips,
         })
     }
 }
@@ -3168,5 +3270,46 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
             Some(vec![1, 2, 3, 4, 5, 6, 7, 8])
         );
         assert_eq!(cfg.peers[1].pq_public_key, None);
+    }
+
+    #[test]
+    fn test_config_ipv4_advertise_routes_and_peer_allowed_ips() {
+        let base =
+            "local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
+             local_public=00000000000000000000000000000000000000000000000000000000000000aa\n\
+             listen=0.0.0.0:443\ndevice=yip0\n";
+        let pk1 = [0xb1u8; 32];
+        let pk1_hex = hex_encode(&pk1);
+        let text = format!(
+            "{base}\
+             ipv4=\"10.99.0.1/24\"\n\
+             advertise_routes=[\"192.168.50.0/24\", \"10.20.0.0/16\"]\n\
+             [peer]\n\
+             public_key={pk1_hex}\n\
+             endpoint=10.0.0.1:443\n\
+             allowed_ips=[\"10.99.0.2/32\", \"192.168.60.0/24\"]\n"
+        );
+        let cfg = Config::parse(&text).unwrap();
+        assert_eq!(
+            cfg.node_ipv4,
+            Some((std::net::Ipv4Addr::new(10, 99, 0, 1), 24))
+        );
+        assert_eq!(
+            cfg.advertise_routes_v4,
+            vec![
+                (std::net::Ipv4Addr::new(192, 168, 50, 0), 24),
+                (std::net::Ipv4Addr::new(10, 20, 0, 0), 16),
+            ]
+        );
+        assert_eq!(
+            cfg.peer_allowed_ips.get(&pk1),
+            Some(&vec![
+                (std::net::Ipv4Addr::new(10, 99, 0, 2), 32),
+                (std::net::Ipv4Addr::new(192, 168, 60, 0), 24),
+            ])
+        );
+
+        let bad_prefix = format!("{base}ipv4=10.99.0.1/33\n");
+        assert!(Config::parse(&bad_prefix).is_err());
     }
 }
