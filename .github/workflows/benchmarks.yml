@@ -59,15 +59,27 @@ jobs:
           - name: "single-stream"
             streams: 1
             shards: 1
+            cc: "cubic"
+          - name: "single-stream-bbr"
+            streams: 1
+            shards: 1
+            cc: "bbr"
           - name: "multi-stream-p4"
             streams: 4
             shards: "auto"
+            cc: "cubic"
           - name: "multi-stream-p8"
             streams: 8
             shards: "auto"
+            cc: "cubic"
+          - name: "multi-stream-p8-bbr"
+            streams: 8
+            shards: "auto"
+            cc: "bbr"
           - name: "multi-shard-auto"
             streams: 1
             shards: "auto"
+            cc: "cubic"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -79,9 +91,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config iproute2 iputils-ping iperf3 wireguard-tools openvpn jq n2n
-      - name: Load wireguard kernel module & disable restrictive AppArmor profiles
+      - name: Load kernel modules & disable restrictive AppArmor profiles
         run: |
           sudo modprobe wireguard 2>/dev/null || echo "[note] wireguard module unavailable"
+          sudo modprobe tcp_bbr 2>/dev/null || echo "[note] tcp_bbr module unavailable"
           sudo apparmor_parser -R /etc/apparmor.d/wg 2>/dev/null || true
           sudo apparmor_parser -R /etc/apparmor.d/usr.bin.wg 2>/dev/null || true
           sudo apparmor_parser -R /etc/apparmor.d/wg-quick 2>/dev/null || true
@@ -91,6 +104,7 @@ jobs:
           sudo sysctl -w net.ipv6.conf.all.accept_dad=0
           sudo sysctl -w net.ipv6.conf.default.accept_dad=0
           sudo sysctl -w net.ipv6.conf.all.forwarding=1
+          sudo sysctl -w net.core.default_qdisc=fq || true
       - name: Build yipd release
         run: cargo build --release -p yipd
       - name: Set up contenders
@@ -104,6 +118,7 @@ jobs:
           sudo env "PATH=$PATH" \
             IPERF_STREAMS="${{ matrix.config.streams }}" \
             YIP_SHARDS="${{ matrix.config.shards }}" \
+            TCP_CC="${{ matrix.config.cc }}" \
             OUTPUT_JSON="iperf-results-${{ matrix.config.name }}.json" \
             bash crates/yip-bench/tests/run-iperf-compare.sh ./target/release/yipd | tee "iperf-results-${{ matrix.config.name }}.txt"
       - name: Upload benchmark telemetry artifact
