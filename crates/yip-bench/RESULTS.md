@@ -1021,3 +1021,17 @@ Measured with `ziti v2.0.9` + `ziti-edge-tunnel v1.20.0` in isolated Linux `netn
 | **3%** | 8.1 Mbit/s | 7.5 Mbit/s | 20.1% | 181.7 MB |
 | **5%** | 4.5 Mbit/s | 5.4 Mbit/s | 20.3% | 181.8 MB |
 | **10%** | 1.5 Mbit/s | 1.2 Mbit/s | 26.7% | 184.2 MB |
+
+---
+
+## Netmaker Contender Loss-Sweep (`netns` `veth` + `tc netem` 5 ms delay)
+
+Measured with `netmaker v1.8.0` + `netclient v1.8.0` + `mosquitto` in isolated Linux `netns` (`CONTENDERS="netmaker" LOSS_RATES="0 1 3 5 10"`):
+
+| Netem Loss | IPv4 TCP Goodput | IPv6 TCP Goodput | UDP Goodput (IPv4) | CPU % | RAM |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| **0%** | 2,075.8 Mbit/s | 2,035.2 Mbit/s | 1,995.7 Mbit/s | 40.3% | 44.2 MB |
+| **1%** | 12.6 Mbit/s | 9.9 Mbit/s | 1,874.9 Mbit/s | 36.8% | 45.1 MB |
+| **3%** | 5.9 Mbit/s | 6.5 Mbit/s | 1,934.2 Mbit/s | 37.8% | 45.6 MB |
+| **5%** | 4.3 Mbit/s | 4.2 Mbit/s | 1,888.9 Mbit/s | 44.8% | 44.4 MB |
+| **10%** | 1.3 Mbit/s | 1.4 Mbit/s | 1,703.9 Mbit/s | 32.3% | 44.8 MB |

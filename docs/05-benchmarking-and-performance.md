@@ -732,4 +732,18 @@ OpenZiti (`ziti v2.0.9` controller/router + `ziti-edge-tunnel v1.20.0`) is integ
 | **5%** | 4.5 Mbit/s | 5.4 Mbit/s | 20.3% | 181.8 MB |
 | **10%** | 1.5 Mbit/s | 1.2 Mbit/s | 26.7% | 184.2 MB |
 
-Because OpenZiti's edge router / tunnel link runs over TLS/TCP, injected underlay packet loss triggers head-of-line blocking and CUBIC congestion-window collapse (dropping from 875.5 Mbit/s at 0% loss to 18.4 Mbit/s at 1% loss). By contrast, `yip` reconstructs lost symbols in-flight via Cauchy RS-FEC without stalling the inner TCP stream.
+Because OpenZiti's edge router / tunnel link runs over TLS/TCP, injected underlay packet loss triggers head-of-line blocking and CUBIC congestion-window collapse (dropping from 875.5 Mbit/s at 0% loss to 18.4 Mbit/s at 1% loss). By contrast, `yip` reconstructs lost symbols in-flight via Cauchy RS-FEC without stalling the inner TCP stream. Note that `ziti-edge-tunnel` (`ziti-tunnel-sdk-c`) on Linux only intercepts IPv4 CIDRs on `ziti0`, so OpenZiti IPv6 tunnel metrics are `N/A`.
+
+---
+
+## Netmaker Contender Loss-Sweep Baseline (`netns` `veth` + `tc netem`)
+
+Netmaker (`netmaker v1.8.0` + `netclient v1.8.0` + `mosquitto` MQTT broker) is integrated into [`crates/yip-bench/setup-contenders.sh`](../crates/yip-bench/setup-contenders.sh) (`--netmaker`) and [`crates/yip-bench/tests/run-iperf-compare.sh`](../crates/yip-bench/tests/run-iperf-compare.sh). Measured locally in isolated Linux network namespaces over a `veth` pair with symmetric `tc netem` (`delay 5ms`, `loss X%`, `iperf3 -t 8`, single-stream `cubic` TCP and `2G` UDP):
+
+| Loss (`netem`) | IPv4 TCP Goodput | IPv6 TCP Goodput | UDP Goodput (IPv4) | CPU % | RAM (MB) |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| **0%** | 2,075.8 Mbit/s | 2,035.2 Mbit/s | 1,995.7 Mbit/s | 40.3% | 44.2 MB |
+| **1%** | 12.6 Mbit/s | 9.9 Mbit/s | 1,874.9 Mbit/s | 36.8% | 45.1 MB |
+| **3%** | 5.9 Mbit/s | 6.5 Mbit/s | 1,934.2 Mbit/s | 37.8% | 45.6 MB |
+| **5%** | 4.3 Mbit/s | 4.2 Mbit/s | 1,888.9 Mbit/s | 44.8% | 44.4 MB |
+| **10%** | 1.3 Mbit/s | 1.4 Mbit/s | 1,703.9 Mbit/s | 32.3% | 44.8 MB |

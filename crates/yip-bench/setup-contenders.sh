@@ -362,6 +362,18 @@ setup_netmaker() {
             [ -f "$TARGET_BIN_DIR/netclient" ] && chmod 755 "$TARGET_BIN_DIR/netclient" || true
         fi
     fi
+    if ! command -v mosquitto >/dev/null 2>&1; then
+        log "Installing mosquitto MQTT broker..."
+        if command -v apt-get >/dev/null 2>&1; then
+            DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq mosquitto >/dev/null 2>&1 || true
+        elif command -v xbps-install >/dev/null 2>&1; then
+            xbps-install -Sy mosquitto >/dev/null 2>&1 || true
+        elif command -v dnf >/dev/null 2>&1; then
+            dnf install -y -q mosquitto >/dev/null 2>&1 || true
+        elif command -v pacman >/dev/null 2>&1; then
+            pacman -Sy --noconfirm mosquitto >/dev/null 2>&1 || true
+        fi
+    fi
     log "Netmaker setup step complete."
 }
 

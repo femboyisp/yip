@@ -119,6 +119,7 @@ PID_NEB_A=""; PID_NEB_B=""
 NS_ZIA="${NS_ZIA:-ipfZIA}"; NS_ZIB="${NS_ZIB:-ipfZIB}"; VZIA="${VZIA:-ipfvZIA}"; VZIB="${VZIB:-ipfvZIB}"
 VZIA_IP="${VZIA_IP:-10.30.0.1}"; VZIB_IP="${VZIB_IP:-10.30.0.2}"
 TUN_ZIA_IP="${TUN_ZIA_IP:-10.31.0.1}"; TUN_ZIB_IP="${TUN_ZIB_IP:-10.31.0.2}"
+# ziti-edge-tunnel (Linux C SDK) only intercepts IPv4 CIDRs on ziti0.
 TUN_ZIA_IP6="${TUN_ZIA_IP6:-N/A}"; TUN_ZIB_IP6="${TUN_ZIB_IP6:-N/A}"
 OZ_AVAILABLE=""
 PID_OZ_QS=""; PID_OZ_TUN=""
@@ -129,7 +130,7 @@ VNMA_IP="${VNMA_IP:-10.32.0.1}"; VNMB_IP="${VNMB_IP:-10.32.0.2}"
 TUN_NMA_IP="${TUN_NMA_IP:-10.33.0.1}"; TUN_NMB_IP="${TUN_NMB_IP:-10.33.0.2}"
 TUN_NMA_IP6="${TUN_NMA_IP6:-N/A}"; TUN_NMB_IP6="${TUN_NMB_IP6:-N/A}"
 NM_AVAILABLE=""
-PID_NM_MQ=""; PID_NM_SRV=""; PID_NM_CA=""; PID_NM_CB=""
+PID_NM_MQ=""; PID_NM_SRV=""; PID_NM_PROXY=""; PID_NM_CA=""; PID_NM_CB=""
 
 ALL_NETNS_LIST=(
     "$NS_YA" "$NS_YB"
@@ -1700,27 +1701,99 @@ start_netmaker() {
 
     echo "[netmaker] setting up Netmaker mesh"
     make_pair "$NS_NMA" "$NS_NMB" "$VNMA" "$VNMB" "$VNMA_IP" "$VNMB_IP"
+    ip netns exec "$NS_NMA" ip route add default via "$VNMB_IP" dev "$VNMA" 2>/dev/null || true
+    ip netns exec "$NS_NMB" ip route add default via "$VNMA_IP" dev "$VNMB" 2>/dev/null || true
 
     local nm_dir="$TMPDIR_TEST/netmaker"
-    mkdir -p "$nm_dir/a" "$nm_dir/b"
+    mkdir -p "$nm_dir/etc_a" "$nm_dir/etc_b" "/etc/netns/$NS_NMA" "/etc/netns/$NS_NMB"
+    : > "/etc/netns/$NS_NMA/resolv.conf"
+    : > "/etc/netns/$NS_NMB/resolv.conf"
 
     if [ -z "$tok_a" ] || [ -z "$tok_b" ]; then
         cat > "$nm_dir/mosquitto.conf" <<EOF
 listener 1883 ${VNMA_IP}
 allow_anonymous true
+listener 8883 ${VNMA_IP}
+protocol websockets
+allow_anonymous true
 EOF
         ip netns exec "$NS_NMA" mosquitto -c "$nm_dir/mosquitto.conf" > "$TMPDIR_TEST/nm_mq.log" 2>&1 &
         PID_NM_MQ=$!
 
-        ip netns exec "$NS_NMA" env \
-            SQL_TYPE=sqlite3 \
-            SQL_DB_PATH="$nm_dir/netmaker.db" \
-            SERVER_HOST="$VNMA_IP" \
-            API_PORT=8081 \
-            MASTER_KEY=yipbenchmasterkey \
-            MQ_HOST="$VNMA_IP" \
-            MQ_PORT=1883 \
-            netmaker > "$TMPDIR_TEST/nm_srv.log" 2>&1 &
+        openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout "$nm_dir/key.pem" -out "$nm_dir/cert.pem" \
+            -days 1 -subj "/CN=${VNMA_IP}" \
+            -addext "subjectAltName=IP:${VNMA_IP}" >/dev/null 2>&1
+
+        cat > "$nm_dir/tls_proxy.py" <<PYEOF
+import asyncio, ssl
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain("$nm_dir/cert.pem", "$nm_dir/key.pem")
+async def pipe(r, w):
+    try:
+        while data := await r.read(65536):
+            w.write(data); await w.drain()
+    except Exception:
+        pass
+    finally:
+        w.close()
+async def handle(cr, cw):
+    try:
+        first = await cr.read(4096)
+        if not first:
+            cw.close(); return
+        target_port = 8883 if b"Upgrade: websocket" in first or b"upgrade: websocket" in first or b"GET /mqtt" in first else 8081
+        sr, sw = await asyncio.open_connection("${VNMA_IP}", target_port)
+        sw.write(first); await sw.drain()
+        await asyncio.gather(pipe(cr, sw), pipe(sr, cw))
+    except Exception:
+        cw.close()
+async def main():
+    srv = await asyncio.start_server(handle, "${VNMA_IP}", 443, ssl=ctx)
+    async with srv:
+        await srv.serve_forever()
+asyncio.run(main())
+PYEOF
+        ip netns exec "$NS_NMA" python3 "$nm_dir/tls_proxy.py" > "$TMPDIR_TEST/nm_proxy.log" 2>&1 &
+        PID_NM_PROXY=$!
+
+        cat > "$nm_dir/netmaker.yaml" <<EOF
+server:
+  server: "${VNMA_IP}"
+  apiconn: "${VNMA_IP}"
+  apihost: "${VNMA_IP}"
+  apiport: "8081"
+  broker: "${VNMA_IP}"
+  serverbrokerendpoint: "wss://${VNMA_IP}:443"
+  mqport: "1883"
+  brokertype: "mosquitto"
+  masterkey: "yipbenchmasterkey"
+  sqltype: "sqlite3"
+  sqldbpath: "${nm_dir}/netmaker.db"
+  dnsmode: "off"
+  stun: false
+  telemetry: "off"
+EOF
+
+        (
+            cd "$nm_dir"
+            exec ip netns exec "$NS_NMA" env \
+                SQL_TYPE=sqlite3 \
+                SQL_DB_PATH="$nm_dir/netmaker.db" \
+                SERVER_HOST="$VNMA_IP" \
+                SERVER_NAME="$VNMA_IP" \
+                PUBLIC_IP="$VNMA_IP" \
+                API_CONN_STRING="$VNMA_IP" \
+                BROKER_NAME="$VNMA_IP" \
+                BROKER_ENDPOINT="mqtt://${VNMA_IP}:1883" \
+                SERVER_BROKER_ENDPOINT="mqtt://${VNMA_IP}:1883" \
+                TELEMETRY=off \
+                DISABLE_REMOTE_IP_CHECK=true \
+                STUN=false \
+                API_PORT=8081 \
+                MASTER_KEY=yipbenchmasterkey \
+                netmaker -c "$nm_dir/netmaker.yaml"
+        ) > "$TMPDIR_TEST/nm_srv.log" 2>&1 &
         PID_NM_SRV=$!
 
         local elapsed=0 interval=0.5 max_wait=25
@@ -1738,6 +1811,7 @@ EOF
             elapsed=$(awk "BEGIN {print $elapsed + $interval}")
             if awk "BEGIN {exit ($elapsed >= $max_wait) ? 0 : 1}"; then
                 echo "[error] timed out waiting for netmaker REST API" >&2
+                cat "$TMPDIR_TEST/nm_mq.log" "$TMPDIR_TEST/nm_srv.log" >&2 || true
                 stop_netmaker
                 NM_AVAILABLE=false
                 return 1
@@ -1748,14 +1822,19 @@ EOF
         ip netns exec "$NS_NMA" curl -fsS -X POST "http://${VNMA_IP}:8081/api/networks" \
             -H "Authorization: Bearer yipbenchmasterkey" \
             -H "Content-Type: application/json" \
-            -d '{"netid":"yipbench","addressrange":"10.33.0.0/24","defaultinterface":"netmaker"}' >/dev/null 2>&1 || true
+            -d '{"netid":"yipbench","addressrange":"10.33.0.0/24","addressrange6":"fd00:33::/64","defaultinterface":"netmaker"}' >/dev/null 2>&1 || true
 
         local key_json
         key_json="$(ip netns exec "$NS_NMA" curl -fsS -X POST "http://${VNMA_IP}:8081/api/v1/enrollment-keys" \
             -H "Authorization: Bearer yipbenchmasterkey" \
             -H "Content-Type: application/json" \
-            -d '{"uses":5,"networks":["yipbench"],"unlimited":false}' 2>/dev/null || true)"
+            -d "{\"name\":\"benchkey-$$-$(date +%s)\",\"uses\":5,\"networks\":[\"yipbench\"],\"tags\":[\"yipbench\"],\"unlimited\":false}" 2>/dev/null || true)"
         tok_a="$(printf '%s' "$key_json" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('token',''))" 2>/dev/null || true)"
+        if [ -z "$tok_a" ]; then
+            tok_a="$(ip netns exec "$NS_NMA" curl -fsS "http://${VNMA_IP}:8081/api/v1/enrollment-keys" \
+                -H "Authorization: Bearer yipbenchmasterkey" 2>/dev/null | \
+                python3 -c "import sys,json; d=json.load(sys.stdin); keys=d if isinstance(d,list) else d.get('response',[]); print(keys[0].get('token','') if keys else '')" 2>/dev/null || true)"
+        fi
         tok_b="$tok_a"
     fi
 
@@ -1766,23 +1845,30 @@ EOF
         return 1
     fi
 
-    ip netns exec "$NS_NMA" netclient join -t "$tok_a" -e "$VNMA_IP" -p 51890 > "$TMPDIR_TEST/nm_a.log" 2>&1 || true
-    ip netns exec "$NS_NMB" netclient join -t "$tok_b" -e "$VNMB_IP" -p 51891 > "$TMPDIR_TEST/nm_b.log" 2>&1 || true
+    ip netns exec "$NS_NMA" unshare -m bash -c "mkdir -p /etc/netclient && mount --bind '$nm_dir/etc_a' /etc/netclient && SSL_CERT_FILE='$nm_dir/cert.pem' netclient join -t '$tok_a' -e '$VNMA_IP' -p 51890 -o node-a && exec env SSL_CERT_FILE='$nm_dir/cert.pem' netclient -v 4 daemon" > "$TMPDIR_TEST/nm_a.log" 2>&1 &
+    PID_NM_CA=$!
+    ip netns exec "$NS_NMB" unshare -m bash -c "mkdir -p /etc/netclient && mount --bind '$nm_dir/etc_b' /etc/netclient && SSL_CERT_FILE='$nm_dir/cert.pem' netclient join -t '$tok_b' -e '$VNMB_IP' -p 51891 -o node-b && exec env SSL_CERT_FILE='$nm_dir/cert.pem' netclient -v 4 daemon" > "$TMPDIR_TEST/nm_b.log" 2>&1 &
+    PID_NM_CB=$!
 
-    local dev_ip
-    dev_ip="$(ip netns exec "$NS_NMA" ip -4 -o addr show dev netmaker 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1 || true)"
-    if [ -n "$dev_ip" ]; then
-        TUN_NMA_IP="$dev_ip"
-    fi
-
-    local elapsed=0 interval=0.5 max_wait=20
+    local elapsed=0 interval=0.5 max_wait=25
     while true; do
-        if ip netns exec "$NS_NMB" ping -c 1 -W 1 "$TUN_NMA_IP" >/dev/null 2>&1; then
-            break
+        local dev_ip dev_ip6
+        dev_ip="$(ip netns exec "$NS_NMA" ip -4 -o addr show dev netmaker 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1 || true)"
+        dev_ip6="$(ip netns exec "$NS_NMA" ip -6 -o addr show dev netmaker scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1 || true)"
+        if [ -n "$dev_ip" ]; then
+            TUN_NMA_IP="$dev_ip"
+            [ -n "$dev_ip6" ] && TUN_NMA_IP6="$dev_ip6"
+            if ip netns exec "$NS_NMB" ping -c 1 -W 1 "$TUN_NMA_IP" >/dev/null 2>&1; then
+                sleep 1
+                break
+            fi
         fi
         elapsed=$(awk "BEGIN {print $elapsed + $interval}")
         if awk "BEGIN {exit ($elapsed >= $max_wait) ? 0 : 1}"; then
             echo "[error] timed out waiting for netmaker tunnel ping" >&2
+            ip netns exec "$NS_NMA" wg show >&2 || true
+            ip netns exec "$NS_NMB" wg show >&2 || true
+            tail -n 20 "$TMPDIR_TEST/nm_srv.log" "$TMPDIR_TEST/nm_mq.log" "$TMPDIR_TEST/nm_a.log" "$TMPDIR_TEST/nm_b.log" >&2 || true
             stop_netmaker
             NM_AVAILABLE=false
             return 1
@@ -1794,11 +1880,11 @@ EOF
 }
 
 stop_netmaker() {
-    LAST_CHECK_PIDS=("$PID_NM_MQ:nmMq" "$PID_NM_SRV:nmSrv" "$PID_NM_CA:nmA" "$PID_NM_CB:nmB")
-    reap_pids "$PID_NM_MQ" "$PID_NM_SRV" "$PID_NM_CA" "$PID_NM_CB"
-    PID_NM_MQ=""; PID_NM_SRV=""; PID_NM_CA=""; PID_NM_CB=""
+    LAST_CHECK_PIDS=("$PID_NM_MQ:nmMq" "$PID_NM_SRV:nmSrv" "$PID_NM_PROXY:nmProxy" "$PID_NM_CA:nmA" "$PID_NM_CB:nmB")
+    reap_pids "$PID_NM_MQ" "$PID_NM_SRV" "$PID_NM_PROXY" "$PID_NM_CA" "$PID_NM_CB"
+    PID_NM_MQ=""; PID_NM_SRV=""; PID_NM_PROXY=""; PID_NM_CA=""; PID_NM_CB=""
     clean_netns "$NS_NMA" "$NS_NMB"
-    rm -rf "$TMPDIR_TEST/netmaker" "$TMPDIR_TEST/nm_mq.log" "$TMPDIR_TEST/nm_srv.log" "$TMPDIR_TEST/nm_a.log" "$TMPDIR_TEST/nm_b.log" 2>/dev/null || true
+    rm -rf "/etc/netns/$NS_NMA" "/etc/netns/$NS_NMB" "$TMPDIR_TEST/netmaker" "$TMPDIR_TEST/nm_mq.log" "$TMPDIR_TEST/nm_srv.log" "$TMPDIR_TEST/nm_proxy.log" "$TMPDIR_TEST/nm_a.log" "$TMPDIR_TEST/nm_b.log" 2>/dev/null || true
 }
 
 # ══════════════════════════════════════════════════════════════════════════════
