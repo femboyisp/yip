@@ -2,7 +2,7 @@
 # run-scp-compare.sh — Real-world SCP file transfer benchmark under netem loss.
 #
 # Measures real OpenSSH scp throughput and goodput under packet loss across
-# VPN contenders (yip, wireguard, wireguard-go, amneziawg, openvpn, n2n, zerotier, tailscale, netbird, nebula).
+# VPN contenders (yip, wireguard, wireguard-go, amneziawg, openvpn, n2n, zerotier, tailscale, netbird, nebula, openziti, netmaker).
 #
 # Sweeps configurable payload sizes (FILE_SIZES_MB, default: 100) and loss rates
 # (LOSS_RATES, default: 0 5 10). Contenders are isolated with start/stop lifecycles.

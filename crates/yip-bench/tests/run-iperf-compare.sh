@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # run-iperf-compare.sh — iperf3 TCP & UDP throughput + ping latency/loss under netem,
 # across contemporary tunnels and mesh overlays in dual-stack IPv4 and IPv6:
-#   yip, WireGuard, WireGuard-Go, AmneziaWG, OpenVPN, n2n, ZeroTier, Tailscale, NetBird, Nebula.
+#   yip, WireGuard, WireGuard-Go, AmneziaWG, OpenVPN, n2n, ZeroTier, Tailscale, NetBird, Nebula, OpenZiti, Netmaker.
 #
 # Each contender is set up in its OWN dedicated netns pair; at each loss rate
 # (0 5 10 %, symmetric delay 5ms) we run:

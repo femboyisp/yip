@@ -1660,23 +1660,31 @@ start_openziti() {
         sleep "$interval"
     done
 
-    ip netns exec "$NS_ZIB" ziti edge create identity ziti-b -a dialer -o "$oz_dir/b.jwt" >/dev/null 2>&1
-    ip netns exec "$NS_ZIB" ziti edge enroll "$oz_dir/b.jwt" -o "$oz_dir/b.json" >/dev/null 2>&1
-    ip netns exec "$NS_ZIB" ziti edge create config iperf-intercept intercept.v1 \
-        "{\"protocols\":[\"tcp\",\"udp\"],\"addresses\":[\"${TUN_ZIA_IP}\"],\"portRanges\":[{\"low\":1,\"high\":65535}]}" >/dev/null 2>&1
-    ip netns exec "$NS_ZIB" ziti edge create config iperf-host host.v1 \
-        "{\"forwardProtocol\":true,\"allowedProtocols\":[\"tcp\",\"udp\"],\"address\":\"${TUN_ZIA_IP}\",\"forwardPort\":true,\"allowedPortRanges\":[{\"low\":1,\"high\":65535}]}" >/dev/null 2>&1
-    ip netns exec "$NS_ZIB" ziti edge create service iperf-svc --configs iperf-intercept,iperf-host >/dev/null 2>&1
-    ip netns exec "$NS_ZIB" ziti edge create service-policy iperf-dial Dial --service-roles '@iperf-svc' --identity-roles '#dialer' >/dev/null 2>&1
-    ip netns exec "$NS_ZIB" ziti edge create service-policy iperf-bind Bind --service-roles '@iperf-svc' --identity-roles '#all' >/dev/null 2>&1
-
-    ip netns exec "$NS_ZIB" ziti edge create config iperf-intercept-v6 intercept.v1 \
-        "{\"protocols\":[\"tcp\",\"udp\"],\"addresses\":[\"${TUN_ZIA_IP6}\"],\"portRanges\":[{\"low\":1,\"high\":65535}]}" >/dev/null 2>&1
-    ip netns exec "$NS_ZIB" ziti edge create config iperf-host-v6 host.v1 \
-        "{\"forwardProtocol\":true,\"allowedProtocols\":[\"tcp\",\"udp\"],\"address\":\"[${TUN_ZIA_IP6}]\",\"forwardPort\":true,\"allowedPortRanges\":[{\"low\":1,\"high\":65535}]}" >/dev/null 2>&1
-    ip netns exec "$NS_ZIB" ziti edge create service iperf-svc-v6 --configs iperf-intercept-v6,iperf-host-v6 >/dev/null 2>&1
-    ip netns exec "$NS_ZIB" ziti edge create service-policy iperf-dial-v6 Dial --service-roles '@iperf-svc-v6' --identity-roles '#dialer' >/dev/null 2>&1
-    ip netns exec "$NS_ZIB" ziti edge create service-policy iperf-bind-v6 Bind --service-roles '@iperf-svc-v6' --identity-roles '#all' >/dev/null 2>&1
+    local oz_prov_log="$TMPDIR_TEST/openziti_provision.log"
+    if ! {
+        ip netns exec "$NS_ZIB" ziti edge create identity ziti-b -a dialer -o "$oz_dir/b.jwt" &&
+        ip netns exec "$NS_ZIB" ziti edge enroll "$oz_dir/b.jwt" -o "$oz_dir/b.json" &&
+        ip netns exec "$NS_ZIB" ziti edge create config iperf-intercept intercept.v1 \
+            "{\"protocols\":[\"tcp\",\"udp\"],\"addresses\":[\"${TUN_ZIA_IP}\"],\"portRanges\":[{\"low\":1,\"high\":65535}]}" &&
+        ip netns exec "$NS_ZIB" ziti edge create config iperf-host host.v1 \
+            "{\"forwardProtocol\":true,\"allowedProtocols\":[\"tcp\",\"udp\"],\"address\":\"${TUN_ZIA_IP}\",\"forwardPort\":true,\"allowedPortRanges\":[{\"low\":1,\"high\":65535}]}" &&
+        ip netns exec "$NS_ZIB" ziti edge create service iperf-svc --configs iperf-intercept,iperf-host &&
+        ip netns exec "$NS_ZIB" ziti edge create service-policy iperf-dial Dial --service-roles '@iperf-svc' --identity-roles '#dialer' &&
+        ip netns exec "$NS_ZIB" ziti edge create service-policy iperf-bind Bind --service-roles '@iperf-svc' --identity-roles '#all' &&
+        ip netns exec "$NS_ZIB" ziti edge create config iperf-intercept-v6 intercept.v1 \
+            "{\"protocols\":[\"tcp\",\"udp\"],\"addresses\":[\"${TUN_ZIA_IP6}\"],\"portRanges\":[{\"low\":1,\"high\":65535}]}" &&
+        ip netns exec "$NS_ZIB" ziti edge create config iperf-host-v6 host.v1 \
+            "{\"forwardProtocol\":true,\"allowedProtocols\":[\"tcp\",\"udp\"],\"address\":\"[${TUN_ZIA_IP6}]\",\"forwardPort\":true,\"allowedPortRanges\":[{\"low\":1,\"high\":65535}]}" &&
+        ip netns exec "$NS_ZIB" ziti edge create service iperf-svc-v6 --configs iperf-intercept-v6,iperf-host-v6 &&
+        ip netns exec "$NS_ZIB" ziti edge create service-policy iperf-dial-v6 Dial --service-roles '@iperf-svc-v6' --identity-roles '#dialer' &&
+        ip netns exec "$NS_ZIB" ziti edge create service-policy iperf-bind-v6 Bind --service-roles '@iperf-svc-v6' --identity-roles '#all'
+    } >"$oz_prov_log" 2>&1; then
+        echo "[error] openziti provisioning failed:" >&2
+        cat "$oz_prov_log" >&2 || true
+        stop_openziti
+        OZ_AVAILABLE=false
+        return 1
+    fi
 
     ip netns exec "$NS_ZIB" ziti-edge-tunnel run -i "$oz_dir/b.json" > "$TMPDIR_TEST/openziti_tun.log" 2>&1 &
     PID_OZ_TUN=$!
