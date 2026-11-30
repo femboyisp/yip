@@ -732,7 +732,7 @@ OpenZiti (`ziti v2.0.9` controller/router + `ziti-edge-tunnel v1.20.0`) is integ
 | **5%** | 4.5 Mbit/s | 5.4 Mbit/s | 20.3% | 181.8 MB |
 | **10%** | 1.5 Mbit/s | 1.2 Mbit/s | 26.7% | 184.2 MB |
 
-Because OpenZiti's edge router / tunnel link runs over TLS/TCP, injected underlay packet loss triggers head-of-line blocking and CUBIC congestion-window collapse (dropping from 875.5 Mbit/s at 0% loss to 18.4 Mbit/s at 1% loss). By contrast, `yip` reconstructs lost symbols in-flight via Cauchy RS-FEC without stalling the inner TCP stream. Note that `ziti-edge-tunnel` (`ziti-tunnel-sdk-c`) on Linux only intercepts IPv4 CIDRs on `ziti0`, so OpenZiti IPv6 tunnel metrics are `N/A`.
+Because OpenZiti's edge router / tunnel link runs over TLS/TCP, injected underlay packet loss triggers head-of-line blocking and CUBIC congestion-window collapse (dropping from 875.5 Mbit/s at 0% loss to 18.4 Mbit/s at 1% loss). By contrast, `yip` reconstructs lost symbols in-flight via Cauchy RS-FEC without stalling the inner TCP stream. Note that OpenZiti IPv6 interception requires a bracketed `host.v1` target (`[fd00:31::1]`) and a ULA source address on `ziti0`.
 
 ---
 

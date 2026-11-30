@@ -1020,9 +1020,7 @@ impl Config {
                 "tls_sni" => tls_sni = Some(val.to_owned()),
                 "shards" | "threads" => {
                     let n = if val.eq_ignore_ascii_case("auto") {
-                        std::thread::available_parallelism()
-                            .map(|p| p.get().min(8))
-                            .unwrap_or(1)
+                        default_auto_shards()
                     } else {
                         let parsed = val.parse::<usize>().map_err(|e| {
                             io::Error::new(
@@ -1042,16 +1040,7 @@ impl Config {
                 }
                 "crypto_workers" | "crypto_threads" => {
                     let n = if val.eq_ignore_ascii_case("auto") {
-                        std::thread::available_parallelism()
-                            .map(|p| {
-                                let count = p.get();
-                                if count > 2 {
-                                    (count / 2).min(4)
-                                } else {
-                                    0
-                                }
-                            })
-                            .unwrap_or(0)
+                        default_auto_crypto_workers()
                     } else {
                         val.parse::<usize>().map_err(|e| {
                             io::Error::new(
@@ -1431,6 +1420,15 @@ impl Config {
             None
         };
 
+        let resolved_shards = shards.unwrap_or_else(default_auto_shards);
+        let resolved_crypto_workers = crypto_workers.unwrap_or_else(|| {
+            if resolved_shards == 1 {
+                default_auto_crypto_workers()
+            } else {
+                0
+            }
+        });
+
         Ok(Config {
             local_private: local_private.ok_or_else(|| missing("local_private"))?,
             local_public: local_public.ok_or_else(|| missing("local_public"))?,
@@ -1451,8 +1449,8 @@ impl Config {
             traffic_defense,
             transport,
             tls_sni: tls_sni.unwrap_or_else(|| DEFAULT_TLS_SNI.to_owned()),
-            shards: shards.unwrap_or(1),
-            crypto_workers: crypto_workers.unwrap_or(0),
+            shards: resolved_shards,
+            crypto_workers: resolved_crypto_workers,
             control_socket,
             mtu,
             metrics_listen,
@@ -1469,6 +1467,25 @@ impl Config {
             peer_allowed_ips,
         })
     }
+}
+
+fn default_auto_shards() -> usize {
+    std::thread::available_parallelism()
+        .map(|p| p.get().min(8))
+        .unwrap_or(1)
+}
+
+fn default_auto_crypto_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|p| {
+            let count = p.get();
+            if count > 2 {
+                (count / 2).min(4)
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0)
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────────
@@ -1488,7 +1505,13 @@ mod tests {
         assert_eq!(c.device, "yip0");
         assert_eq!(c.local_private[31], 0xff);
         assert_eq!(c.peers[0].public_key[31], 0xbb);
-        assert_eq!(c.shards, 1);
+        assert_eq!(c.shards, default_auto_shards());
+        let expected_cw = if c.shards == 1 {
+            default_auto_crypto_workers()
+        } else {
+            0
+        };
+        assert_eq!(c.crypto_workers, expected_cw);
         assert!(!c.xdp);
         assert_eq!(c.xdp_ifname, None);
         assert_eq!(c.xdp_mode, None);

@@ -36,7 +36,7 @@ NS_YA="${NS_YA:-ipfYA}"; NS_YB="${NS_YB:-ipfYB}"; VYA="${VYA:-ipfvYA}"; VYB="${V
 VYA_IP="${VYA_IP:-10.10.0.1}"; VYB_IP="${VYB_IP:-10.10.0.2}"
 TUN_YA_IP="${TUN_YA_IP:-10.11.0.1}"; TUN_YB_IP="${TUN_YB_IP:-10.11.0.2}"
 TUN_YA_IP6="${TUN_YA_IP6:-fd00:11::1}"; TUN_YB_IP6="${TUN_YB_IP6:-fd00:11::2}"
-YPORT_A="443"; YPORT_B="443"; YIP_TUN_DEV="yip0"; YIP_MTU="${YIP_MTU:-1420}"; YIP_SHARDS="${YIP_SHARDS:-auto}"; YIP_CRYPTO_WORKERS="${YIP_CRYPTO_WORKERS:-auto}"
+YPORT_A="443"; YPORT_B="443"; YIP_TUN_DEV="yip0"; YIP_MTU="${YIP_MTU:-1420}"; YIP_SHARDS="${YIP_SHARDS:-auto}"
 PID_YA=""; PID_YB=""
 
 # ── 2. WireGuard (Kernel) ─────────────────────────────────────────────────────
@@ -119,8 +119,7 @@ PID_NEB_A=""; PID_NEB_B=""
 NS_ZIA="${NS_ZIA:-ipfZIA}"; NS_ZIB="${NS_ZIB:-ipfZIB}"; VZIA="${VZIA:-ipfvZIA}"; VZIB="${VZIB:-ipfvZIB}"
 VZIA_IP="${VZIA_IP:-10.30.0.1}"; VZIB_IP="${VZIB_IP:-10.30.0.2}"
 TUN_ZIA_IP="${TUN_ZIA_IP:-10.31.0.1}"; TUN_ZIB_IP="${TUN_ZIB_IP:-10.31.0.2}"
-# ziti-edge-tunnel (Linux C SDK) only intercepts IPv4 CIDRs on ziti0.
-TUN_ZIA_IP6="${TUN_ZIA_IP6:-N/A}"; TUN_ZIB_IP6="${TUN_ZIB_IP6:-N/A}"
+TUN_ZIA_IP6="${TUN_ZIA_IP6:-fd00:31::1}"; TUN_ZIB_IP6="${TUN_ZIB_IP6:-fd00:31::2}"
 OZ_AVAILABLE=""
 PID_OZ_QS=""; PID_OZ_TUN=""
 
@@ -438,7 +437,6 @@ peer_endpoint=${VYB_IP}:${YPORT_B}
 device=${YIP_TUN_DEV}
 initiate=false
 shards=${YIP_SHARDS}
-crypto_workers=${YIP_CRYPTO_WORKERS}
 EOF
 
     cat > "$CFG_B" <<EOF
@@ -451,7 +449,6 @@ peer_endpoint=${VYA_IP}:${YPORT_A}
 device=${YIP_TUN_DEV}
 initiate=true
 shards=${YIP_SHARDS}
-crypto_workers=${YIP_CRYPTO_WORKERS}
 EOF
 
     make_pair "$NS_YA" "$NS_YB" "$VYA" "$VYB" "$VYA_IP" "$VYB_IP"
@@ -1596,6 +1593,7 @@ start_openziti() {
     echo "[openziti] setting up OpenZiti controller/router + ziti-edge-tunnel"
     make_pair "$NS_ZIA" "$NS_ZIB" "$VZIA" "$VZIB" "$VZIA_IP" "$VZIB_IP"
     ip netns exec "$NS_ZIA" ip addr add "${TUN_ZIA_IP}/32" dev lo 2>/dev/null || true
+    ip netns exec "$NS_ZIA" ip -6 addr add "${TUN_ZIA_IP6}/128" dev lo 2>/dev/null || true
 
     local oz_dir="$TMPDIR_TEST/openziti"
     mkdir -p "$oz_dir/home" "/etc/netns/$NS_ZIA" "/etc/netns/$NS_ZIB"
@@ -1647,6 +1645,14 @@ start_openziti() {
     ip netns exec "$NS_ZIB" ziti edge create service-policy iperf-dial Dial --service-roles '@iperf-svc' --identity-roles '#dialer' >/dev/null 2>&1
     ip netns exec "$NS_ZIB" ziti edge create service-policy iperf-bind Bind --service-roles '@iperf-svc' --identity-roles '#all' >/dev/null 2>&1
 
+    ip netns exec "$NS_ZIB" ziti edge create config iperf-intercept-v6 intercept.v1 \
+        "{\"protocols\":[\"tcp\",\"udp\"],\"addresses\":[\"${TUN_ZIA_IP6}\"],\"portRanges\":[{\"low\":1,\"high\":65535}]}" >/dev/null 2>&1
+    ip netns exec "$NS_ZIB" ziti edge create config iperf-host-v6 host.v1 \
+        "{\"forwardProtocol\":true,\"allowedProtocols\":[\"tcp\",\"udp\"],\"address\":\"[${TUN_ZIA_IP6}]\",\"forwardPort\":true,\"allowedPortRanges\":[{\"low\":1,\"high\":65535}]}" >/dev/null 2>&1
+    ip netns exec "$NS_ZIB" ziti edge create service iperf-svc-v6 --configs iperf-intercept-v6,iperf-host-v6 >/dev/null 2>&1
+    ip netns exec "$NS_ZIB" ziti edge create service-policy iperf-dial-v6 Dial --service-roles '@iperf-svc-v6' --identity-roles '#dialer' >/dev/null 2>&1
+    ip netns exec "$NS_ZIB" ziti edge create service-policy iperf-bind-v6 Bind --service-roles '@iperf-svc-v6' --identity-roles '#all' >/dev/null 2>&1
+
     ip netns exec "$NS_ZIB" ziti-edge-tunnel run -i "$oz_dir/b.json" > "$TMPDIR_TEST/openziti_tun.log" 2>&1 &
     PID_OZ_TUN=$!
 
@@ -1672,6 +1678,7 @@ start_openziti() {
         fi
         sleep "$interval"
     done
+    ip netns exec "$NS_ZIB" ip -6 addr add "${TUN_ZIB_IP6}/64" dev ziti0 2>/dev/null || true
     sleep 1
     OZ_AVAILABLE=true
     return 0
