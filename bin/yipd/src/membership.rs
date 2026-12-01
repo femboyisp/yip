@@ -50,21 +50,18 @@ fn clock_skew_secs() -> u64 {
 /// `tick_digest` — pure gossip-chattiness control, unrelated to cert clocks.
 const GOSSIP_INTERVAL_MS: u64 = 5_000;
 
-/// Max `Record`s carried in a single `GossipMsg::Records` reply to a
-/// `PullRequest`. Bounds the reply size regardless of how many `node_id`s a
-/// single request names — a crafted `PullRequest` listing every `node_id` we
-/// hold must not turn into one unboundedly large `Records` datagram (an
-/// amplification concern even when the requester is a legitimate,
-/// source-validated peer: `PeerManager::on_gossip` restricts *who* may ask,
-/// not how much a single ask can cost). When we hold more records than fit
-/// in one reply, `on_gossip` splits them across multiple bounded `Records`
-/// messages instead of emitting one oversized one.
-const MAX_GOSSIP_RECORDS_PER_REPLY: usize = 32;
+/// Max encoded size of a `GossipMsg::Records` reply holding more than one
+/// record, so that its control frame fits the path MTU
+/// (`peer_manager::OBF_MTU_BUDGET`, less the frame's 28 bytes). A count would
+/// not bound it: a record is about 250 bytes, or 1.5 KB when its cert carries a
+/// post-quantum key. A larger record goes out alone. This also keeps a
+/// `PullRequest` naming everything we hold from producing one huge datagram.
+const MAX_GOSSIP_RECORDS_LEN: usize = 1_392;
 
 /// Max `(node_id, seq)` entries carried in a single `GossipMsg::Digest`
 /// emitted by `tick_digest` (#44). Each entry encodes as `NodeId(16) +
 /// seq(8) = 24` bytes. A directory larger than this cap is split across
-/// multiple `Digest` messages (mirrors `MAX_GOSSIP_RECORDS_PER_REPLY` for
+/// multiple `Digest` messages (mirrors `MAX_GOSSIP_RECORDS_LEN` for
 /// `Records`), instead of one unboundedly large digest — which, at ≥~2731
 /// entries, would encode past 65535 bytes and make `yip_obf::obfuscate`'s
 /// `u16` body-length cast fail (fail-soft as of #44, but still unshippable),
@@ -156,6 +153,33 @@ fn build_signed_record(
     let body = record::record_signing_body(&r);
     r.sig = record::sign(&body, sign_priv);
     r
+}
+
+/// Group `recs`, in order, into `Records` messages of at most
+/// [`MAX_GOSSIP_RECORDS_LEN`] encoded bytes, at least one record each.
+fn split_records(recs: impl Iterator<Item = Record>) -> Vec<GossipMsg> {
+    // Message tag and count.
+    const HEADER: usize = 1 + 2;
+    let mut out = Vec::new();
+    let mut batch = Vec::new();
+    let mut len = HEADER;
+    let mut encoded = Vec::new();
+    for rec in recs {
+        encoded.clear();
+        rec.encode(&mut encoded);
+        // Each record is length-prefixed.
+        let rec_len = 2 + encoded.len();
+        if !batch.is_empty() && len + rec_len > MAX_GOSSIP_RECORDS_LEN {
+            out.push(GossipMsg::Records(std::mem::take(&mut batch)));
+            len = HEADER;
+        }
+        len += rec_len;
+        batch.push(rec);
+    }
+    if !batch.is_empty() {
+        out.push(GossipMsg::Records(batch));
+    }
+    out
 }
 
 impl Membership {
@@ -364,8 +388,8 @@ impl Membership {
     ///   hold at a lower-or-equal `seq` than advertised.
     /// - `PullRequest`: reply with the `Records` we actually hold for the
     ///   requested ids (silently skipping ones we don't have), split across
-    ///   multiple messages of at most `MAX_GOSSIP_RECORDS_PER_REPLY` records
-    ///   each so one request cannot produce one unboundedly large reply.
+    ///   messages of at most `MAX_GOSSIP_RECORDS_LEN` bytes so each fits a
+    ///   datagram.
     /// - `Records`: `ingest_record` each (invalid ones are dropped, not
     ///   poisoned); no reply.
     pub fn on_gossip(&mut self, msg: GossipMsg, now: u64) -> Vec<GossipMsg> {
@@ -388,13 +412,8 @@ impl Membership {
                 }
             }
             GossipMsg::PullRequest(ids) => {
-                let recs: Vec<Record> = ids
-                    .iter()
-                    .filter_map(|nid| self.directory.get(nid).cloned())
-                    .collect();
-                recs.chunks(MAX_GOSSIP_RECORDS_PER_REPLY)
-                    .map(|chunk| GossipMsg::Records(chunk.to_vec()))
-                    .collect()
+                let recs = ids.iter().filter_map(|nid| self.directory.get(nid));
+                split_records(recs.cloned())
             }
             GossipMsg::Records(recs) => {
                 for r in recs {
@@ -1017,7 +1036,7 @@ mod tests {
     }
 
     // (i) Fix-pass (Task 6): a `PullRequest` naming more `node_id`s than fit
-    // in one `MAX_GOSSIP_RECORDS_PER_REPLY` batch must not produce one
+    // in one `MAX_GOSSIP_RECORDS_LEN` message must not produce one
     // unboundedly large `Records` reply — an amplification/CPU concern even
     // once the caller (`PeerManager::on_gossip`) restricts *who* may ask.
     // `on_gossip` must instead split the reply across multiple `Records`
@@ -1032,7 +1051,7 @@ mod tests {
         let member_sign_key = SigningKey::from_bytes(&[199u8; 32]);
         let member_sign_pub = member_sign_key.verifying_key().to_bytes();
 
-        let total = MAX_GOSSIP_RECORDS_PER_REPLY * 2 + 5;
+        let total = 69;
         let mut ids = Vec::with_capacity(total);
         for i in 0..total {
             let mut member_pk = [0u8; 32];
@@ -1052,12 +1071,15 @@ mod tests {
 
         let mut got_ids = std::collections::HashSet::new();
         for msg in &resp {
+            let mut encoded = Vec::new();
+            msg.encode(&mut encoded);
+            assert!(
+                encoded.len() <= MAX_GOSSIP_RECORDS_LEN,
+                "each Records message must respect the size cap"
+            );
             match msg {
                 GossipMsg::Records(recs) => {
-                    assert!(
-                        recs.len() <= MAX_GOSSIP_RECORDS_PER_REPLY,
-                        "each Records message must respect the per-reply cap"
-                    );
+                    assert!(recs.len() > 1, "small records share a message");
                     for r in recs {
                         got_ids.insert(r.node_id);
                     }
@@ -1073,6 +1095,47 @@ mod tests {
         for nid in &ids {
             assert!(got_ids.contains(nid), "missing requested record {nid:?}");
         }
+    }
+
+    /// #327: a record whose cert carries a post-quantum key is about 1.5 KB.
+    /// Several in one reply would exceed the largest datagram a driver carries,
+    /// so the reply would be lost on every retry.
+    #[test]
+    fn pull_request_reply_with_post_quantum_certs_fits_a_datagram() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        let sign_key = SigningKey::from_bytes(&[199u8; 32]);
+        let sign_pub = sign_key.verifying_key().to_bytes();
+
+        let mut ids = Vec::new();
+        for i in 0..4u8 {
+            let mut cert = make_cert(&ca, [100 + i; 32], sign_pub, net, 0, 1_000_000);
+            cert.tags
+                .push((yip_membership::TAG_PQ_ENCAPS_KEY, vec![i; 1_184]));
+            cert.ca_sig = ca.sign(&cert_signing_body(&cert)).to_bytes();
+            let endpoints = vec!["192.0.2.1:10000".parse().unwrap()];
+            let rec = build_signed_record(cert, endpoints, 1, &sign_key.to_bytes());
+            ids.push(rec.node_id);
+            assert!(m.ingest_record(rec, 500));
+        }
+
+        let mut got = Vec::new();
+        for msg in m.on_gossip(GossipMsg::PullRequest(ids.clone()), 500) {
+            let mut encoded = Vec::new();
+            msg.encode(&mut encoded);
+            // Room for the control frame, obfuscation envelope and padding.
+            assert!(
+                encoded.len() + 128 <= yip_io::MAX_WIRE_DATAGRAM,
+                "reply of {} bytes cannot be sent",
+                encoded.len()
+            );
+            let GossipMsg::Records(recs) = msg else {
+                panic!("expected Records, got {msg:?}");
+            };
+            got.extend(recs.into_iter().map(|r| r.node_id));
+        }
+        assert_eq!(got, ids, "every record is delivered once, in order");
     }
 
     // ── #37 Task 4: `sign_registration` / `verify_record` ───────────────

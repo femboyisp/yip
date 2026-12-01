@@ -555,8 +555,9 @@ pub fn flush_tx(
                 }
                 let dst = tx[run.members[0]].dst;
                 match send_gso_indexed(udp_fd, tx, &run.members, run.segment_size, dst) {
-                    Ok(true) => {}
-                    Ok(false) => {
+                    Ok(GsoSend::Done) => {}
+                    Ok(GsoSend::TooBig) => plain_indices.extend_from_slice(&run.members),
+                    Ok(GsoSend::Unsupported) => {
                         *enabled = false; // latch: GSO unsupported here
                         plain_indices.extend_from_slice(&run.members);
                     }
@@ -734,16 +735,37 @@ pub fn send_mmsg_indexed(
 }
 
 /// Send an already-assembled `payload` (N × `segment_size` bytes) as ONE
-/// `sendmsg` with a `UDP_SEGMENT` cmsg to `dst`. `Ok(true)`: accepted, or a
-/// transient full send buffer dropped it (acceptable single-burst loss, as in
-/// `send_mmsg`). `Ok(false)`: GSO unsupported (`EIO`/`EINVAL`) — caller latches
-/// GSO off and plain-sends the run.
+/// Result of a `UDP_SEGMENT` send.
+#[derive(Debug, PartialEq, Eq)]
+enum GsoSend {
+    /// Accepted, or dropped by a momentarily full send buffer (acceptable
+    /// single-burst loss, as in `send_mmsg`).
+    Done,
+    /// Segments exceed the path MTU: this run must be sent plain, so that IP can
+    /// fragment it.
+    TooBig,
+    /// The socket or path cannot do GSO.
+    Unsupported,
+}
+
+impl GsoSend {
+    fn from_error(e: io::Error) -> io::Result<Self> {
+        match e.raw_os_error().unwrap_or(0) {
+            libc::EWOULDBLOCK | libc::ENOBUFS => Ok(Self::Done),
+            libc::EMSGSIZE => Ok(Self::TooBig),
+            libc::EIO | libc::EINVAL => Ok(Self::Unsupported),
+            _ => Err(e),
+        }
+    }
+}
+
+/// `sendmsg` with a `UDP_SEGMENT` cmsg to `dst`.
 fn send_gso_payload(
     udp_fd: RawFd,
     payload: &[u8],
     segment_size: u16,
     dst: SocketAddr,
-) -> io::Result<bool> {
+) -> io::Result<GsoSend> {
     let (mut storage, addr_len) = std_to_sockaddr(dst);
     let mut iov = libc::iovec {
         // SAFETY: cast a shared slice to *mut for the iovec ABI; sendmsg only
@@ -787,17 +809,9 @@ fn send_gso_payload(
     // frame's storage, valid until sendmsg returns. MSG_NOSIGNAL suppresses SIGPIPE.
     let ret = unsafe { libc::sendmsg(udp_fd, &raw const msg, libc::MSG_NOSIGNAL) };
     if ret < 0 {
-        let e = io::Error::last_os_error();
-        let raw = e.raw_os_error().unwrap_or(0);
-        if raw == libc::EWOULDBLOCK || raw == libc::EAGAIN || raw == libc::ENOBUFS {
-            return Ok(true); // transient full buffer: drop this run (acceptable)
-        }
-        if raw == libc::EIO || raw == libc::EINVAL {
-            return Ok(false); // GSO unsupported → caller latches off + plain-sends
-        }
-        return Err(e);
+        return GsoSend::from_error(io::Error::last_os_error());
     }
-    Ok(true)
+    Ok(GsoSend::Done)
 }
 
 /// Assemble `run`'s payloads into `payload` (reused) and GSO-send them.
@@ -815,7 +829,7 @@ fn send_gso(
     segment_size: u16,
     dst: SocketAddr,
     payload: &mut Vec<u8>,
-) -> io::Result<bool> {
+) -> io::Result<GsoSend> {
     payload.clear();
     for dg in run {
         payload.extend_from_slice(&dg.bytes);
@@ -831,9 +845,9 @@ fn send_gso_indexed(
     indices: &[usize],
     segment_size: u16,
     dst: SocketAddr,
-) -> io::Result<bool> {
+) -> io::Result<GsoSend> {
     if indices.is_empty() {
-        return Ok(true);
+        return Ok(GsoSend::Done);
     }
     debug_assert!(indices.len() <= MAX_DATAGRAM_BATCH);
     let count = indices.len().min(MAX_DATAGRAM_BATCH);
@@ -884,17 +898,9 @@ fn send_gso_indexed(
     // valid until sendmsg returns. MSG_NOSIGNAL suppresses SIGPIPE on closed peer.
     let ret = unsafe { libc::sendmsg(udp_fd, &raw const msg, libc::MSG_NOSIGNAL) };
     if ret < 0 {
-        let e = io::Error::last_os_error();
-        let raw = e.raw_os_error().unwrap_or(0);
-        if raw == libc::EWOULDBLOCK || raw == libc::EAGAIN || raw == libc::ENOBUFS {
-            return Ok(true); // transient full buffer: drop this run (acceptable)
-        }
-        if raw == libc::EIO || raw == libc::EINVAL {
-            return Ok(false); // GSO unsupported → caller latches off + plain-sends
-        }
-        return Err(e);
+        return GsoSend::from_error(io::Error::last_os_error());
     }
-    Ok(true)
+    Ok(GsoSend::Done)
 }
 
 /// Non-blocking `recvmmsg(2)`: drain up to `bufs.len().min(MAX_DATAGRAM_BATCH)`
@@ -1557,7 +1563,7 @@ mod tests {
         let mut payload = Vec::new();
         let accepted =
             send_gso(tx.as_raw_fd(), &run, 1000, rx_addr, &mut payload).expect("send_gso");
-        if !accepted {
+        if accepted != GsoSend::Done {
             return; // kernel lacks UDP_SEGMENT here — nothing to assert.
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1602,6 +1608,49 @@ mod tests {
             count, 4,
             "all four datagrams must arrive (GSO or plain fallback)"
         );
+    }
+
+    /// A run whose segments exceed the path MTU is refused by the kernel as a GSO
+    /// send. It must go out as plain datagrams (which IP fragments) instead of
+    /// failing the driver, and GSO must stay on for other runs.
+    #[test]
+    fn flush_tx_sends_segments_larger_than_the_mtu_without_gso() {
+        use std::net::UdpSocket;
+        let rx = UdpSocket::bind("[::1]:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let tx_sock = UdpSocket::bind("[::1]:0").unwrap();
+        let mtu: libc::c_int = 1280;
+        // SAFETY: `mtu` is a live c_int and its size is passed as the length.
+        let rc = unsafe {
+            libc::setsockopt(
+                tx_sock.as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_MTU,
+                std::ptr::from_ref(&mtu).cast(),
+                libc::socklen_t::try_from(size_of::<libc::c_int>()).unwrap(),
+            )
+        };
+        assert_eq!(rc, 0, "IPV6_MTU: {}", io::Error::last_os_error());
+
+        let dst = rx.local_addr().unwrap();
+        let mut gso = GsoScratch::new();
+        let mut buf = [0u8; 2048];
+        for len in [1400, 1000] {
+            let mut tx = vec![
+                EgressDatagram {
+                    fate: 0,
+                    dst,
+                    bytes: vec![7; len],
+                };
+                3
+            ];
+            flush_tx(tx_sock.as_raw_fd(), &mut tx, &mut gso).expect("flush_tx");
+            for _ in 0..3 {
+                assert_eq!(rx.recv(&mut buf).expect("datagram arrives"), len);
+            }
+            assert!(gso.enabled, "GSO stays on for segments that fit");
+        }
     }
 
     #[test]

@@ -6,6 +6,11 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Fixed
+- **Mesh Discovery With Obfuscation (`bin/yipd`, #327).**
+  - Fragmented handshakes (`HandshakeFrag`), which a hello carrying a membership certificate needs, were dropped on arrival when `obf_psk` was set, so mesh nodes never connected. Fragments are now accepted, always masked with the network key, and padded like whole handshakes.
+  - Gossip replies are split by size instead of every 32 records. Records with a post-quantum key are about 1.5 KB, so a reply holding two exceeded the 2 KB datagram limit and was lost on every retry: a node that asked for two at once never learned either, with or without `obf_psk`.
+- **Poll Driver Exited on Oversized GSO Runs (`crates/yip-io`, #327).**
+  - Recent kernels refuse a UDP GSO send whose segments exceed the path MTU with `EMSGSIZE`, which ended the daemon. Such a run is now sent as plain datagrams.
 - **Truncated TCP Streams on Close (`crates/yip-io`).**
   - `tun_offload::split_gro` copied `FIN` onto every segment of a TSO burst instead of the last, so a receiver could see end-of-stream early, lose the rest of the data and reset the connection.
 - **io_uring Driver Dropped TUN Bursts (`crates/yip-io`, #326).**

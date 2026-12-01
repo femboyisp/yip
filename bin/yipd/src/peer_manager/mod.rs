@@ -143,13 +143,10 @@ const MAX_PENDING_TUN: usize = 16;
 const MAX_GOSSIP_TARGETS: usize = 4;
 
 /// Cap on the number of `GossipMsg` replies emitted for one inbound gossip
-/// datagram. `Membership::on_gossip` already bounds each `Records` message to
-/// `MAX_GOSSIP_RECORDS_PER_REPLY` records (splitting a large `PullRequest`
-/// answer across multiple messages rather than one unboundedly large one), so
-/// this is a belt-and-suspenders ceiling on the number of such messages sent
-/// per inbound datagram (also caps `Digest`/`PullRequest` replies, which are
-/// always exactly one message).
-const MAX_GOSSIP_REPLIES: usize = 8;
+/// datagram. `Membership::on_gossip` bounds the size of each, so this bounds
+/// what one request can cost (at most 64 KB). Records left out are asked for
+/// again after the next digest.
+const MAX_GOSSIP_REPLIES: usize = 32;
 
 /// An initiator handshake in flight, awaiting `[HandshakeResp]`. Boxed by
 /// [`PeerSessionState::Handshaking`] so that variant stays pointer-sized like
@@ -3511,6 +3508,15 @@ fn own_dispatch(out: DispatchOut<'_>) -> OwnedDispatchParts {
     }
 }
 
+/// Whether `ptype` is a handshake datagram, whole or fragmented. These are sent
+/// before a session key exists (or to replace one), so under obfuscation they
+/// use the network key.
+fn is_handshake_type(ptype: u8) -> bool {
+    ptype == PacketType::HandshakeInit as u8
+        || ptype == PacketType::HandshakeResp as u8
+        || ptype == PacketType::HandshakeFrag as u8
+}
+
 /// The maximum obfuscation padding (bytes) for an envelope leading with
 /// `ptype`, whose current plaintext datagram (type byte + body) is `dg_len`
 /// bytes: generous for handshakes (they are small and otherwise highly
@@ -3521,7 +3527,7 @@ fn obf_pad_max(ptype: u8, dg_len: usize) -> usize {
     // header (nonce+type+len), so budget against the body length.
     let body_len = dg_len.saturating_sub(1);
     let room = OBF_MTU_BUDGET.saturating_sub(body_len + yip_obf::MIN_ENVELOPE);
-    if ptype == PacketType::HandshakeInit as u8 || ptype == PacketType::HandshakeResp as u8 {
+    if is_handshake_type(ptype) {
         room
     } else {
         room.min(OBF_DATA_PAD_MAX)

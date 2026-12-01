@@ -33,7 +33,7 @@ impl PeerManager {
     ///     `Data`/`Control`/`Gossip` — mirrors `handle_data_or_control`'s
     ///     plaintext roaming fallback loop, one layer up.
     /// (b) Otherwise (or if (a)/(a') did not yield one of those types), try
-    ///     the network `obf_key`; accept only `HandshakeInit`/`HandshakeResp`
+    ///     the network `obf_key`; accept only handshakes, whole or fragmented
     ///     — this covers a brand-new peer's `Init` AND a re-handshake from a
     ///     known src.
     ///
@@ -128,9 +128,7 @@ impl PeerManager {
                 if ptype == yip_obf::JUNK_TYPE {
                     return None; // idle-cover decoy: inert, dropped, no fall-through
                 }
-                if ptype == PacketType::HandshakeInit as u8
-                    || ptype == PacketType::HandshakeResp as u8
-                {
+                if is_handshake_type(ptype) {
                     return Some(reassemble(ptype, &body));
                 }
             }
@@ -165,7 +163,7 @@ impl PeerManager {
     /// gossip digest to a not-yet-`Established` root) so wrapping never silently
     /// drops a datagram.
     pub fn obf_key_for_egress(&self, dst: SocketAddr, ptype: u8) -> Option<[u8; 16]> {
-        if ptype == PacketType::HandshakeInit as u8 || ptype == PacketType::HandshakeResp as u8 {
+        if is_handshake_type(ptype) {
             return self.obf_key;
         }
         self.peers
@@ -615,6 +613,102 @@ mod tests {
         let src: SocketAddr = "203.0.113.66:6666".parse().unwrap();
         assert!(matches!(pm.on_udp(src, &dg, 0), DispatchOut::None));
         assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
+    }
+
+    /// Split a handshake datagram into fragments and mask each one exactly as
+    /// egress to `dst` does.
+    fn masked_fragments(pm: &mut PeerManager, dst: SocketAddr, full: &[u8]) -> Vec<Vec<u8>> {
+        let mut dgs: Vec<EgressDatagram> =
+            yip_wire::fragment::chunk_handshake_datagram(full, 600, 7)
+                .into_iter()
+                .map(|bytes| EgressDatagram {
+                    fate: 0,
+                    dst,
+                    bytes,
+                })
+                .collect();
+        assert!(dgs.len() > 1, "the handshake must actually be fragmented");
+        pm.obf_egress(&mut dgs);
+        dgs.into_iter().map(|d| d.bytes).collect()
+    }
+
+    /// #327: a hello too large for one datagram (one carrying a membership
+    /// certificate) arrives as masked `HandshakeFrag`s and must still produce a
+    /// response.
+    #[test]
+    fn fragmented_init_establishes_with_obfuscation() {
+        let psk = [0x27u8; 32];
+        let (kp_a, kp_b) = (
+            yip_crypto::generate_keypair(),
+            yip_crypto::generate_keypair(),
+        );
+        let ep_a: SocketAddr = "10.0.0.1:1000".parse().unwrap();
+        let ep_b: SocketAddr = "10.0.0.2:2000".parse().unwrap();
+        let build = |kp: &yip_crypto::Keypair, remote: &yip_crypto::Keypair, ep| {
+            let (ek, _) = yip_crypto::derive_pq_keypair(
+                &remote.private,
+                yip_crypto::PqKemAlgorithm::MlKem768,
+            );
+            let peer = PeerConfig {
+                public_key: remote.public,
+                endpoint: Some(ep),
+                alias: None,
+                kem: None,
+                pq_public_key: Some(ek.as_bytes().to_vec()),
+            };
+            let mut pm = PeerManager::new(
+                kp.private,
+                kp.public,
+                &[peer],
+                TunnelMode::L3Tun,
+                None,
+                None,
+                false,
+            );
+            pm.set_obf_psk(Some(psk));
+            pm
+        };
+        let mut pm_a = build(&kp_a, &kp_b, ep_b);
+        let mut pm_b = build(&kp_b, &kp_a, ep_a);
+
+        let init = pm_a
+            .begin_handshake(0, ep_b, false, 0)
+            .expect("handshake starts")
+            .pop()
+            .expect("init is the last datagram")
+            .bytes;
+        assert_eq!(init[0], PacketType::HandshakeInit as u8);
+
+        let mut resp = None;
+        for frag in masked_fragments(&mut pm_a, ep_b, &init) {
+            assert!(resp.is_none(), "responded before the last fragment");
+            if let DispatchOut::Udp(e) | DispatchOut::Both(_, e) = pm_b.on_udp(ep_a, &frag, 0) {
+                resp = e.first().map(|d| d.bytes.clone());
+            }
+        }
+        let resp = resp.expect("a fragmented init must be answered");
+        pm_a.on_udp(ep_b, &resp, 0);
+        assert!(established_tag(&pm_a, 0).is_some());
+        assert_eq!(established_tag(&pm_a, 0), established_tag(&pm_b, 0));
+    }
+
+    /// #327: fragments of a rekey sent to an `Established` peer use the network
+    /// key, like the whole handshake would, and the peer accepts them.
+    #[test]
+    fn rekey_fragments_between_established_peers_use_the_network_key() {
+        let psk = [0x28u8; 32];
+        let (mut pm_a, mut pm_b, ep_a, ep_b, _, _) = established_pm_pair_with_obf(u64::MAX, psk);
+        let mut full = vec![PacketType::HandshakeInit as u8];
+        full.extend_from_slice(&[0x5Au8; 1500]);
+        let plain = yip_wire::fragment::chunk_handshake_datagram(&full, 600, 7);
+
+        let masked = masked_fragments(&mut pm_a, ep_b, &full);
+        for (dg, want) in masked.iter().zip(&plain) {
+            let (ptype, _) = yip_obf::deobfuscate(&yip_obf::derive_key(&psk), dg)
+                .expect("fragment is masked with the network key");
+            assert_eq!(ptype, PacketType::HandshakeFrag as u8);
+            assert_eq!(pm_b.deobf_ingress(ep_a, dg).as_ref(), Some(want));
+        }
     }
 
     #[test]
