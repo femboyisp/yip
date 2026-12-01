@@ -1884,13 +1884,13 @@ impl PeerManager {
         self.peers[idx].session_obf_key = sess_obf;
         self.peers[idx].path.committed(PathKind::Direct);
         self.peers[idx].path_kind = Some(PathKind::Direct);
-        let ratio = self.fec_config.redundancy_pct as f32 / 100.0;
+        let fec_config = self.fec_config;
         if let PeerSessionState::Established(ref mut epochs) = self.peers[idx].state {
             epochs.promote_from_rekey(dp, now_ms);
-            epochs.set_fec_repair_ratio(ratio);
+            epochs.apply_fec_config(&fec_config);
         } else {
             let mut epoch_set = Box::new(crate::epoch::EpochSet::new(dp, now_ms));
-            epoch_set.set_fec_repair_ratio(ratio);
+            epoch_set.apply_fec_config(&fec_config);
             self.peers[idx].state = PeerSessionState::Established(epoch_set);
         }
     }
@@ -1908,10 +1908,9 @@ impl PeerManager {
     /// Dynamically update the FEC configuration across all established sessions.
     pub fn set_fec_config(&mut self, config: crate::control::FecConfig) {
         self.fec_config = config;
-        let ratio = config.redundancy_pct as f32 / 100.0;
         for peer in &mut self.peers {
             if let PeerSessionState::Established(ref mut epochs) = peer.state {
-                epochs.set_fec_repair_ratio(ratio);
+                epochs.apply_fec_config(&config);
             }
         }
     }

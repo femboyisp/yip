@@ -1,0 +1,258 @@
+//! Round-trip estimation from loss feedback.
+//!
+//! Every feedback report names the highest counter the peer has seen. Knowing
+//! when that counter left gives a round-trip sample that also includes the
+//! peer's feedback delay — exactly the time a NACK-driven repair takes, which
+//! is what the reorder hold and the retransmit timers need.
+#![forbid(unsafe_code)]
+
+use std::collections::VecDeque;
+
+/// Send timestamps retained. One entry per millisecond of sending, so this
+/// covers about four seconds.
+const MAX_SEND_TIMES: usize = 4096;
+
+/// Samples above this are stale bookkeeping, not a path.
+const MAX_SAMPLE_MS: u64 = 4_000;
+
+/// How long a minimum is trusted before a newer one replaces it. The true floor
+/// lies in the current or previous window, so it can follow a route change.
+const MIN_WINDOW_MS: u64 = 10_000;
+
+/// Queueing allowance over the minimum before a path counts as loaded. Covers
+/// the jitter of the peer's feedback timer.
+const HEADROOM_SLACK_MS: u64 = 25;
+
+/// Smoothed round-trip estimate (RFC 6298 gains) fed by counter feedback.
+#[derive(Debug, Clone)]
+pub struct RttEstimator {
+    /// First counter sent in each millisecond, in ascending counter order.
+    send_times: VecDeque<(u64, u64)>,
+    last_high: Option<u64>,
+    /// `(srtt, rttvar)` once a sample has been taken.
+    estimate: Option<(f64, f64)>,
+    /// Smallest sample in the current and previous windows.
+    min_current: Option<u64>,
+    min_previous: Option<u64>,
+    window_start_ms: u64,
+}
+
+impl RttEstimator {
+    /// An estimator with no samples. Allocates up front: `on_send` is on the
+    /// per-packet path.
+    pub fn new() -> Self {
+        Self {
+            send_times: VecDeque::with_capacity(MAX_SEND_TIMES),
+            last_high: None,
+            estimate: None,
+            min_current: None,
+            min_previous: None,
+            window_start_ms: 0,
+        }
+    }
+
+    /// Record that `counter` was sent at `now_ms`.
+    pub fn on_send(&mut self, counter: u64, now_ms: u64) {
+        if let Some(&(last_counter, last_ms)) = self.send_times.back() {
+            if last_ms == now_ms || counter <= last_counter {
+                return;
+            }
+        }
+        if self.send_times.len() >= MAX_SEND_TIMES {
+            self.send_times.pop_front();
+        }
+        self.send_times.push_back((counter, now_ms));
+    }
+
+    /// Take a sample from a report whose highest seen counter is `high_counter`.
+    ///
+    /// Only a report that advances `high_counter` is a sample: one that repeats
+    /// it says nothing about when the counter arrived.
+    pub fn on_feedback(&mut self, high_counter: u64, now_ms: u64) {
+        if self.last_high.is_some_and(|last| high_counter <= last) {
+            return;
+        }
+        self.last_high = Some(high_counter);
+        let idx = self
+            .send_times
+            .partition_point(|&(counter, _)| counter <= high_counter);
+        let Some(&(_, sent_ms)) = idx.checked_sub(1).and_then(|i| self.send_times.get(i)) else {
+            return;
+        };
+        self.send_times.drain(..idx - 1);
+        let sample = now_ms.saturating_sub(sent_ms);
+        if sample > MAX_SAMPLE_MS {
+            return;
+        }
+        if now_ms.saturating_sub(self.window_start_ms) >= MIN_WINDOW_MS {
+            self.window_start_ms = now_ms;
+            self.min_previous = self.min_current.take();
+        }
+        self.min_current = Some(self.min_current.map_or(sample, |m| m.min(sample)));
+        let sample = f64::from(u32::try_from(sample).unwrap_or(u32::MAX));
+        self.estimate = Some(match self.estimate {
+            None => (sample, sample / 2.0),
+            Some((srtt, var)) => (
+                0.875 * srtt + 0.125 * sample,
+                0.75 * var + 0.25 * (srtt - sample).abs(),
+            ),
+        });
+    }
+
+    /// Forget everything, e.g. when the peer's address changes.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Smoothed feedback round trip in milliseconds, if known.
+    pub fn srtt_ms(&self) -> Option<u64> {
+        self.estimate.map(|(srtt, _)| ceil_ms(srtt))
+    }
+
+    /// Smallest recent feedback round trip in milliseconds, if known.
+    pub fn min_ms(&self) -> Option<u64> {
+        match (self.min_current, self.min_previous) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Whether the path shows no sign of a standing queue. Extra load is only
+    /// harmless while this holds.
+    pub fn has_headroom(&self) -> bool {
+        match (self.srtt_ms(), self.min_ms()) {
+            (Some(srtt), Some(min)) => srtt <= min.saturating_add(HEADROOM_SLACK_MS.max(min / 4)),
+            _ => false,
+        }
+    }
+
+    /// Time by which a round trip has almost certainly completed:
+    /// `srtt + 4 * rttvar`, if known.
+    pub fn upper_ms(&self) -> Option<u64> {
+        self.estimate.map(|(srtt, var)| ceil_ms(srtt + 4.0 * var))
+    }
+}
+
+impl Default for RttEstimator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Round a non-negative millisecond estimate up to an integer, via `Duration`
+/// so no float-to-int cast is needed.
+fn ceil_ms(v: f64) -> u64 {
+    u64::try_from(std::time::Duration::from_secs_f64(v.max(0.0) / 1000.0).as_micros())
+        .unwrap_or(u64::MAX)
+        .div_ceil(1000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_samples_means_no_estimate() {
+        let mut r = RttEstimator::new();
+        assert_eq!(r.srtt_ms(), None);
+        assert_eq!(r.upper_ms(), None);
+        r.on_feedback(5, 100);
+        assert_eq!(r.srtt_ms(), None, "unknown counter is not a sample");
+    }
+
+    #[test]
+    fn steady_path_converges_on_its_round_trip() {
+        let mut r = RttEstimator::new();
+        for i in 0..200u64 {
+            r.on_send(i, i * 10);
+            if i >= 5 {
+                r.on_feedback(i - 5, i * 10);
+            }
+        }
+        assert_eq!(r.srtt_ms(), Some(50));
+        assert!(r.upper_ms().unwrap() <= 52, "{:?}", r.upper_ms());
+    }
+
+    #[test]
+    fn counters_between_recorded_milliseconds_use_their_own_millisecond() {
+        let mut r = RttEstimator::new();
+        for c in 0..100 {
+            r.on_send(c, 10);
+        }
+        r.on_send(100, 20);
+        r.on_feedback(57, 60);
+        assert_eq!(r.srtt_ms(), Some(50), "counter 57 left at 10 ms");
+    }
+
+    /// One send/feedback pair with the given round trip.
+    fn sample(r: &mut RttEstimator, counter: u64, sent_ms: u64, rtt_ms: u64) {
+        r.on_send(counter, sent_ms);
+        r.on_feedback(counter, sent_ms + rtt_ms);
+    }
+
+    #[test]
+    fn headroom_is_lost_when_a_queue_builds_and_returns_when_it_drains() {
+        let mut r = RttEstimator::new();
+        assert!(!r.has_headroom(), "unknown path");
+        let mut c = 0;
+        let mut run = |r: &mut RttEstimator, rtt: u64, n: u64| {
+            for _ in 0..n {
+                c += 1;
+                sample(r, c, c * 10, rtt);
+            }
+        };
+        run(&mut r, 100, 50);
+        assert!(r.has_headroom());
+        run(&mut r, 125, 100);
+        assert!(r.has_headroom(), "within slack");
+        run(&mut r, 160, 100);
+        assert!(!r.has_headroom());
+        run(&mut r, 100, 100);
+        assert!(r.has_headroom());
+    }
+
+    #[test]
+    fn minimum_forgets_a_path_that_changed() {
+        let mut r = RttEstimator::new();
+        sample(&mut r, 1, 0, 20);
+        assert_eq!(r.min_ms(), Some(20));
+        sample(&mut r, 2, 10_000, 80);
+        assert_eq!(r.min_ms(), Some(20), "previous window still counts");
+        sample(&mut r, 3, 20_100, 80);
+        assert_eq!(r.min_ms(), Some(80));
+    }
+
+    #[test]
+    fn repeated_high_counter_is_not_resampled() {
+        let mut r = RttEstimator::new();
+        r.on_send(1, 0);
+        r.on_feedback(1, 50);
+        r.on_feedback(1, 900);
+        assert_eq!(r.srtt_ms(), Some(50));
+    }
+
+    #[test]
+    fn stale_sample_is_rejected_at_the_limit() {
+        let mut r = RttEstimator::new();
+        r.on_send(1, 0);
+        r.on_feedback(1, MAX_SAMPLE_MS + 1);
+        assert_eq!(r.srtt_ms(), None);
+        r.on_send(2, 10_000);
+        r.on_feedback(2, 10_000 + MAX_SAMPLE_MS);
+        assert_eq!(r.srtt_ms(), Some(MAX_SAMPLE_MS));
+    }
+
+    #[test]
+    fn send_times_are_bounded_and_reset_clears() {
+        let mut r = RttEstimator::new();
+        for i in 0..100_000u64 {
+            r.on_send(i, i);
+        }
+        assert_eq!(r.send_times.len(), MAX_SEND_TIMES);
+        r.on_feedback(99_999, 100_049);
+        assert_eq!(r.srtt_ms(), Some(50));
+        r.reset();
+        assert_eq!(r.srtt_ms(), None);
+        assert!(r.send_times.is_empty());
+    }
+}

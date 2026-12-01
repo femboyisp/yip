@@ -456,6 +456,24 @@ pub struct FecConfig {
     pub parity_shards: usize,
 }
 
+impl FecConfig {
+    /// Parity floor, in percent, that this configuration pins on every flow class.
+    ///
+    /// `None` means no floor: each class's adaptive controller follows measured
+    /// loss, down to zero parity on a clean link. The stock `Adaptive` preset is
+    /// the only such configuration — its `redundancy_pct` is a nominal figure
+    /// for status output. Every other preset, and `Adaptive` with an explicitly
+    /// overridden percentage, is an operator asking for that much parity always.
+    pub fn parity_floor_pct(&self) -> Option<u8> {
+        let nominal = FecPreset::Adaptive.default_config().redundancy_pct;
+        if self.preset == FecPreset::Adaptive && self.redundancy_pct == nominal {
+            None
+        } else {
+            Some(self.redundancy_pct)
+        }
+    }
+}
+
 impl Default for FecConfig {
     fn default() -> Self {
         FecPreset::Adaptive.default_config()
@@ -853,6 +871,23 @@ pub fn extract_ip_dst(inner: &[u8]) -> Option<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_stock_adaptive_has_no_parity_floor() {
+        assert_eq!(FecConfig::default().parity_floor_pct(), None);
+        for (preset, pct) in [
+            (FecPreset::Off, 0),
+            (FecPreset::Low, 5),
+            (FecPreset::Hostile, 30),
+        ] {
+            assert_eq!(preset.default_config().parity_floor_pct(), Some(pct));
+        }
+        let pinned = FecConfig {
+            redundancy_pct: 25,
+            ..FecConfig::default()
+        };
+        assert_eq!(pinned.parity_floor_pct(), Some(25));
+    }
 
     #[test]
     fn test_status_response_spsc_queue_drops_backward_compatibility() {

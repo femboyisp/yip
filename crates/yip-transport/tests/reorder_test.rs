@@ -1119,3 +1119,108 @@ fn test_reorder_buffer_high_concurrency_churn() {
     flushed += rb.poll_timeouts(200, |_| {});
     assert!(flushed > 0, "timeouts must flush pending buffered packets");
 }
+
+fn seg(seq: u32) -> Vec<u8> {
+    make_ipv4_tcp_packet([10, 0, 0, 1], [10, 0, 0, 2], 1234, 80, seq, &[0x11; 100])
+}
+
+/// Two holes a millisecond apart: giving up on the first must not surface the
+/// second, which is still within its own hold and may yet be repaired.
+#[test]
+fn expiring_one_gap_leaves_later_gaps_waiting() {
+    let mut rb = ReorderBuffer::new(50);
+    rb.process(&seg(1000), false, 100, |_| {});
+    rb.process(&seg(1200), false, 100, |_| {}); // hole at 1100
+    rb.process(&seg(1400), false, 120, |_| {}); // hole at 1300
+
+    let mut out = Vec::new();
+    assert_eq!(rb.poll_timeouts(150, |p| out.push(p.to_vec())), 1);
+    assert_eq!(out, [seg(1200)]);
+    assert_eq!(rb.held(), 1);
+
+    out.clear();
+    assert_eq!(
+        rb.process(&seg(1300), false, 169, |p| out.push(p.to_vec())),
+        ReorderOutcome::InOrder
+    );
+    assert_eq!(out, [seg(1300), seg(1400)]);
+    assert_eq!(rb.held(), 0);
+}
+
+/// Filling the first hole restarts the clock from the next hole's own arrival.
+#[test]
+fn filling_a_gap_gives_the_next_gap_its_full_hold() {
+    let mut rb = ReorderBuffer::new(50);
+    rb.process(&seg(1000), false, 100, |_| {});
+    rb.process(&seg(1200), false, 100, |_| {});
+    rb.process(&seg(1400), false, 140, |_| {});
+    rb.process(&seg(1100), false, 145, |_| {});
+    assert_eq!(rb.poll_timeouts(189, |_| {}), 0);
+    assert_eq!(rb.poll_timeouts(190, |_| {}), 1);
+}
+
+#[test]
+fn narrowing_a_gap_does_not_extend_its_deadline() {
+    let mut rb = ReorderBuffer::new(50);
+    rb.process(&seg(1000), false, 100, |_| {});
+    rb.process(&seg(1300), false, 100, |_| {});
+    rb.process(&seg(1200), false, 140, |_| {});
+    assert_eq!(rb.poll_timeouts(150, |_| {}), 2);
+}
+
+#[test]
+fn changing_the_deadline_applies_to_held_packets() {
+    let mut rb = ReorderBuffer::new(500);
+    rb.process(&seg(1000), false, 100, |_| {});
+    rb.process(&seg(1200), false, 100, |_| {});
+    assert_eq!(rb.poll_timeouts(130, |_| {}), 0);
+    rb.set_deadline_ms(25);
+    assert_eq!(rb.poll_timeouts(130, |_| {}), 1);
+}
+
+/// Segments that partly overlap (a re-segmented retransmit) must not strand
+/// the buffered packet whose start was passed over.
+#[test]
+fn overlapping_fill_releases_held_packets() {
+    let mut rb = ReorderBuffer::new(50);
+    rb.process(&seg(1000), false, 100, |_| {});
+    rb.process(&seg(1150), false, 100, |_| {});
+    let mut out = Vec::new();
+    rb.process(&seg(1100), false, 101, |p| out.push(p.to_vec()));
+    assert_eq!(out, [seg(1100), seg(1150)]);
+    assert_eq!(rb.held(), 0);
+}
+
+/// A WAN repair round trip at 1 Gbit/s: thousands of packets wait on one hole.
+#[test]
+fn one_hole_can_hold_back_a_bandwidth_delay_product() {
+    let mut rb = ReorderBuffer::new(500);
+    rb.process(&seg(0), false, 0, |_| {});
+    for i in 2..=8_000u32 {
+        assert_eq!(
+            rb.process(&seg(i * 100), false, u64::from(i / 80), |_| {}),
+            ReorderOutcome::Buffered
+        );
+    }
+    let mut n = 0u32;
+    rb.process(&seg(100), false, 110, |p| {
+        n += 1;
+        assert_eq!(p, seg(n * 100), "strictly in order");
+    });
+    assert_eq!(n, 8_000);
+}
+
+#[test]
+fn held_packets_are_bounded_across_flows() {
+    let mut rb = ReorderBuffer::new(500);
+    let pkt = |port: u16, seq: u32| {
+        make_ipv4_tcp_packet([10, 0, 0, 1], [10, 0, 0, 2], port, 80, seq, &[0x11; 100])
+    };
+    for port in 1..=4 {
+        rb.process(&pkt(port, 0), false, 0, |_| {});
+        for i in 2..6_000u32 {
+            rb.process(&pkt(port, i * 100), false, 0, |_| {});
+            assert!(rb.held() <= yip_transport::reorder::MAX_HELD_SLOTS);
+        }
+    }
+}
