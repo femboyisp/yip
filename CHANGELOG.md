@@ -10,6 +10,8 @@ All notable changes to this project are documented here, following
   - Handshake fragments (`HandshakeFrag`) that arrived through the rendezvous relay were dropped, so peers whose hello needs fragments, such as one carrying a membership certificate, could not connect over it.
 - **Flaky High-RTT Check (`crates/yip-bench`, CI).**
   - `run-high-rtt.sh` judged one run per cell. CI now makes three and applies the goodput floor to the best; stalls and wire overhead are still checked on each.
+- **Tunnel Stalled While Sending More Than It Could Carry (`crates/yip-io`, `bin/yipd`).**
+  - The poll, sharded, QUIC and TLS loops read the TUN device, and most of them the socket, until it was empty. While an application sent faster than that, nothing was received, ticked or reported: pings waited up to 5 s behind a 2 Gbit/s UDP flood. Each source now gets a bounded turn, and the wait is under 100 ms.
 - **Mesh Discovery With Obfuscation (`bin/yipd`, #327).**
   - Fragmented handshakes (`HandshakeFrag`), which a hello carrying a membership certificate needs, were dropped on arrival when `obf_psk` was set, so mesh nodes never connected. Fragments are now accepted, always masked with the network key, and padded like whole handshakes.
   - Gossip replies are split by size instead of every 32 records. Records with a post-quantum key are about 1.5 KB, so a reply holding two exceeded the 2 KB datagram limit and was lost on every retry: a node that asked for two at once never learned either, with or without `obf_psk`.

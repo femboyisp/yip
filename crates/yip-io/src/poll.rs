@@ -173,7 +173,7 @@ fn drain_udp(
     vnet_hdr: bool,
     coalescer: &mut crate::tun_offload::Coalescer,
 ) -> io::Result<()> {
-    loop {
+    for _ in 0..MAX_UDP_BATCHES_PER_WAKE {
         let n = recv_mmsg(udp_fd, bufs, lens, srcs, &mut gso.rx_arena)?;
         if n == 0 {
             break; // socket drained
@@ -301,6 +301,12 @@ impl<D: Dispatch> TunEmitter<'_, D> {
     }
 }
 
+/// TUN reads, and UDP receive batches, handled before the other source gets its
+/// turn. Draining one until it is empty would never end while something fills it
+/// as fast as it is read, and the other, with `tick`, would starve.
+pub const MAX_TUN_READS_PER_WAKE: usize = 256;
+pub const MAX_UDP_BATCHES_PER_WAKE: usize = 8;
+
 /// When `vnet_hdr` is set (kernel GSO/GRO offload active on the TUN fd), each
 /// read may be a kernel-GRO'd super-frame prefixed with a `virtio_net_hdr`;
 /// `split_gro` splits it into `split_out`/`split_offs` and each resulting MTU
@@ -340,7 +346,7 @@ pub fn drain_tun(
             err: None,
         };
 
-        loop {
+        for _ in 0..MAX_TUN_READS_PER_WAKE {
             // SAFETY: `buf` is a valid caller-owned buffer; `tun_fd` is a valid
             // non-blocking TUN fd. TUN is not a socket, so we `read` rather than `recv`.
             let n = unsafe { libc::read(tun_fd, buf.as_mut_ptr().cast(), buf.len()) };
@@ -1608,6 +1614,100 @@ mod tests {
             count, 4,
             "all four datagrams must arrive (GSO or plain fallback)"
         );
+    }
+
+    /// Counts what it is given and answers every datagram with one to `reply`.
+    struct Counter {
+        tun: usize,
+        udp: usize,
+        reply: Option<SocketAddr>,
+    }
+
+    impl Dispatch for Counter {
+        fn on_udp(
+            &mut self,
+            _src: SocketAddr,
+            _dg: &[u8],
+            _now_ms: u64,
+            out: &mut Vec<EgressDatagram>,
+        ) -> DispatchOut<'_> {
+            self.udp += 1;
+            out.extend(self.reply.map(|dst| EgressDatagram {
+                fate: 0,
+                dst,
+                bytes: vec![1; 32],
+            }));
+            DispatchOut::None
+        }
+
+        fn on_tun(&mut self, _inner: &[u8], _now_ms: u64, _out: &mut Vec<EgressDatagram>) {
+            self.tun += 1;
+        }
+
+        fn tick(&mut self, _now_ms: u64, _out: &mut Vec<EgressDatagram>) {}
+    }
+
+    fn counter(reply: Option<SocketAddr>) -> Counter {
+        Counter {
+            tun: 0,
+            udp: 0,
+            reply,
+        }
+    }
+
+    /// A TUN device that always has another packet must not keep the driver from
+    /// its UDP socket.
+    #[test]
+    fn drain_tun_returns_while_the_tun_still_has_packets() {
+        let tun = std::fs::File::open("/dev/zero").unwrap();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut d = counter(None);
+        drain_tun(
+            tun.as_raw_fd(),
+            udp.as_raw_fd(),
+            &mut d,
+            0,
+            &mut Vec::new(),
+            &mut GsoScratch::new(),
+            false,
+            &mut [0u8; 64],
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(d.tun, MAX_TUN_READS_PER_WAKE);
+    }
+
+    /// Nor must a socket that fills as fast as it is emptied.
+    #[test]
+    fn drain_udp_returns_while_the_socket_still_has_datagrams() {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_nonblocking(true).unwrap();
+        crate::set_socket_buffers(&udp, 4 << 20).unwrap();
+        let me = udp.local_addr().unwrap();
+        for _ in 0..MAX_DATAGRAM_BATCH {
+            udp.send_to(&[1; 32], me).unwrap();
+        }
+        let tun = std::fs::File::options()
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        let mut d = counter(Some(me));
+        drain_udp(
+            udp.as_raw_fd(),
+            tun.as_raw_fd(),
+            &mut d,
+            0,
+            &mut Box::new([[0u8; MAX_WIRE_DATAGRAM]; MAX_DATAGRAM_BATCH]),
+            &mut [0; MAX_DATAGRAM_BATCH],
+            &mut [me; MAX_DATAGRAM_BATCH],
+            &mut Vec::new(),
+            &mut GsoScratch::new(),
+            false,
+            &mut crate::tun_offload::Coalescer::new(false),
+        )
+        .unwrap();
+        assert_eq!(d.udp, MAX_UDP_BATCHES_PER_WAKE * MAX_DATAGRAM_BATCH);
     }
 
     /// A run whose segments exceed the path MTU is refused by the kernel as a GSO

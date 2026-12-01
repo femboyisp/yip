@@ -194,6 +194,11 @@ use yip_io::af_xdp::{
 
 use crate::config::Config;
 
+/// Receive batches a worker handles before its TUN queue gets its turn: as many
+/// datagrams as the poll driver handles.
+const MAX_UDP_BATCHES: usize = yip_io::poll::MAX_UDP_BATCHES_PER_WAKE * yip_io::MAX_DATAGRAM_BATCH
+    / yip_io::batch::BATCH_SIZE_64;
+
 /// Message passed across worker shards via lock-free SPSC ring buffers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShardMsg {
@@ -1016,7 +1021,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     // 1. Drain local UDP socket / AF_XDP RX ring via on_udp
                     if ready.udp || xsk_rx_ready {
                         if xsk_sock.mode() == XskBindMode::FallbackRecvmmsg {
-                            loop {
+                            for _ in 0..MAX_UDP_BATCHES {
                                 match batch_sock.recvmmsg_batch(&mut rx_buffers, &mut rx_datagrams) {
                                     Ok(0) => break,
                                     Ok(count) => {
@@ -1092,7 +1097,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                             }
                         } else if let Some(ref mut s) = slab {
                             let mut descs = [XskDesc::default(); 32];
-                            loop {
+                            for _ in 0..MAX_UDP_BATCHES {
                                 let count = xsk_sock.rx_ring_mut().consume_batch(&mut descs);
                                 if count == 0 {
                                     break;
@@ -1227,7 +1232,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                 }
                             };
 
-                        loop {
+                        for _ in 0..yip_io::poll::MAX_TUN_READS_PER_WAKE {
                             match yip_io::epoll::read_fd(tun_fd, &mut tun_buf) {
                                 Ok(0) => break,
                                 Ok(n) => {
