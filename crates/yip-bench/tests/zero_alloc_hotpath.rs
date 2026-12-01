@@ -86,8 +86,9 @@ fn make_ipv4_udp(
     p
 }
 
-#[test]
-fn test_zero_alloc_hotpath_framing() {
+// Runs without the libtest harness (`harness = false`): DHAT counts allocations
+// across the whole process, and libtest allocates on its own threads meanwhile.
+fn main() {
     let _profiler = dhat::Profiler::builder().testing().build();
 
     let codec = Codec::new([1u8; 16], [2u8; 16]);

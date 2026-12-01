@@ -56,3 +56,7 @@ harness = false
 
 [lints]
 workspace = true
+
+[[test]]
+name = "zero_alloc_hotpath"
+harness = false
