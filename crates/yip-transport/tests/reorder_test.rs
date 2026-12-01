@@ -1124,27 +1124,47 @@ fn seg(seq: u32) -> Vec<u8> {
     make_ipv4_tcp_packet([10, 0, 0, 1], [10, 0, 0, 2], 1234, 80, seq, &[0x11; 100])
 }
 
-/// Two holes a millisecond apart: giving up on the first must not surface the
-/// second, which is still within its own hold and may yet be repaired.
+/// Once one gap is let through the inner sender is recovering, and takes older
+/// unacknowledged segments for lost. Nothing may stay behind a later gap.
 #[test]
-fn expiring_one_gap_leaves_later_gaps_waiting() {
+fn expiring_one_gap_releases_everything_held() {
     let mut rb = ReorderBuffer::new(50);
     rb.process(&seg(1000), false, 100, |_| {});
     rb.process(&seg(1200), false, 100, |_| {}); // hole at 1100
     rb.process(&seg(1400), false, 120, |_| {}); // hole at 1300
 
     let mut out = Vec::new();
-    assert_eq!(rb.poll_timeouts(150, |p| out.push(p.to_vec())), 1);
-    assert_eq!(out, [seg(1200)]);
-    assert_eq!(rb.held(), 1);
-
-    out.clear();
-    assert_eq!(
-        rb.process(&seg(1300), false, 169, |p| out.push(p.to_vec())),
-        ReorderOutcome::InOrder
-    );
-    assert_eq!(out, [seg(1300), seg(1400)]);
+    assert_eq!(rb.poll_timeouts(149, |p| out.push(p.to_vec())), 0);
+    assert_eq!(rb.poll_timeouts(150, |p| out.push(p.to_vec())), 2);
+    assert_eq!(out, [seg(1200), seg(1400)]);
     assert_eq!(rb.held(), 0);
+}
+
+/// After a gap is let through, later ones are held only briefly, for one
+/// recovery period that further gaps do not extend.
+#[test]
+fn recovering_flow_is_held_briefly_for_one_recovery_only() {
+    let mut rb = ReorderBuffer::new(100);
+    rb.process(&seg(1000), false, 0, |_| {});
+    rb.process(&seg(1200), false, 0, |_| {});
+    assert_eq!(rb.poll_timeouts(99, |_| {}), 0);
+    assert_eq!(
+        rb.poll_timeouts(100, |_| {}),
+        1,
+        "surfaced: recovery until 200"
+    );
+
+    rb.process(&seg(1400), false, 150, |_| {});
+    assert_eq!(rb.poll_timeouts(174, |_| {}), 0);
+    assert_eq!(
+        rb.poll_timeouts(175, |_| {}),
+        1,
+        "short hold while recovering"
+    );
+
+    rb.process(&seg(1600), false, 200, |_| {});
+    assert_eq!(rb.poll_timeouts(299, |_| {}), 0, "full hold again");
+    assert_eq!(rb.poll_timeouts(300, |_| {}), 1);
 }
 
 /// Filling the first hole restarts the clock from the next hole's own arrival.

@@ -2,9 +2,13 @@
 //!
 //! Absorbs network jitter, packet reordering and repair latency by holding
 //! out-of-order TCP segments per 4-tuple until the gap in front of them fills,
-//! then delivering contiguous runs in strictly monotonic sequence order. A gap
-//! that outlives the hold is given up on alone: the run behind it is released,
-//! and later gaps keep their own deadlines.
+//! then delivering contiguous runs in strictly monotonic sequence order.
+//!
+//! A gap that outlives the hold is given up on, and everything behind it goes
+//! out with it. The inner sender is then in recovery, where holding more would
+//! do harm: once it sees its retransmission acknowledged it takes every older
+//! unacknowledged segment for lost, including all those held back here. So a
+//! flow that has surfaced a gap gets only a short hold for a while.
 //!
 //! Storage grows with use. Once buffers have been allocated they are recycled,
 //! so steady-state processing performs no dynamic allocation.
@@ -22,6 +26,9 @@ pub const MAX_FLOW_REORDER_SLOTS: usize = 16_384;
 /// Maximum number of slots buffered across all flows, bounding memory to about
 /// `MAX_HELD_SLOTS * MAX_SLOT_PACKET_LEN` (32 MiB) per tunnel session.
 pub const MAX_HELD_SLOTS: usize = 16_384;
+
+/// Longest a flow is held only briefly after one of its gaps was let through.
+const MAX_RECOVERY_MS: u64 = 150;
 
 /// Buffers allocated up front, so light reordering never allocates.
 const PREALLOCATED_BUFFERS: usize = 32;
@@ -84,6 +91,9 @@ pub struct FlowReorderState {
     pub slots: VecDeque<ReorderSlot>,
     /// Number of valid slots currently held for this flow.
     pub slot_count: usize,
+    /// Until when the inner sender is presumed to be recovering from a gap that
+    /// was let through (0 when not).
+    pub recovering_until_ms: u64,
 }
 
 impl FlowReorderState {
@@ -96,6 +106,7 @@ impl FlowReorderState {
             initialized: false,
             slots: VecDeque::new(),
             slot_count: 0,
+            recovering_until_ms: 0,
         }
     }
 
@@ -109,6 +120,7 @@ impl FlowReorderState {
         self.slots.clear();
         self.slot_count = 0;
         self.deadline_ms = 0;
+        self.recovering_until_ms = 0;
     }
 
     /// Index at which a packet starting at `seq` keeps `slots` ordered, or `Err`
@@ -128,10 +140,14 @@ impl FlowReorderState {
 
     /// Set the deadline for the gap in front of the first buffered packet.
     fn arm(&mut self, hold_ms: u64) {
-        self.deadline_ms = self
-            .slots
-            .front()
-            .map_or(0, |s| s.arrival_ms.saturating_add(hold_ms));
+        self.deadline_ms = self.slots.front().map_or(0, |s| {
+            let hold_ms = if s.arrival_ms < self.recovering_until_ms {
+                hold_ms.min(DEFAULT_REORDER_DEADLINE_MS)
+            } else {
+                hold_ms
+            };
+            s.arrival_ms.saturating_add(hold_ms)
+        });
     }
 }
 
@@ -353,8 +369,7 @@ where
     drained
 }
 
-/// Give up on every gap whose hold has run out, releasing the run behind each.
-/// Returns the number of packets emitted.
+/// If the first gap's hold has run out, surface it. Returns the packets emitted.
 fn flush_expired<F>(
     flow: &mut FlowReorderState,
     pool: &mut BufferPool,
@@ -365,10 +380,30 @@ fn flush_expired<F>(
 where
     F: FnMut(&[u8]),
 {
-    let mut flushed = 0;
-    while flow.deadline_ms != 0 && now_ms >= flow.deadline_ms {
-        flushed += usize::from(emit_front(flow, pool, emit));
-        flushed += drain_contiguous_slots(flow, pool, hold_ms, emit);
+    if flow.deadline_ms == 0 || now_ms < flow.deadline_ms {
+        return 0;
+    }
+    surface_gaps(flow, pool, hold_ms, now_ms, emit)
+}
+
+/// Emit everything a flow has buffered, and note that its sender will now be
+/// recovering. Recovery takes about as long as the hold, which is sized to the
+/// round trip.
+fn surface_gaps<F>(
+    flow: &mut FlowReorderState,
+    pool: &mut BufferPool,
+    hold_ms: u64,
+    now_ms: u64,
+    emit: &mut F,
+) -> usize
+where
+    F: FnMut(&[u8]),
+{
+    let flushed = flush_all(flow, pool, emit);
+    // One recovery per surfacing: extending it on every gap let through meanwhile
+    // would leave a lossy flow without a hold for good.
+    if now_ms >= flow.recovering_until_ms {
+        flow.recovering_until_ms = now_ms.saturating_add(hold_ms.min(MAX_RECOVERY_MS));
     }
     flushed
 }
@@ -559,7 +594,7 @@ impl ReorderBuffer {
         if seq_after(parsed.seq, flow.expected_seq) {
             let mut outcome = ReorderOutcome::Buffered;
             if table_full || flow.slot_count >= MAX_FLOW_REORDER_SLOTS {
-                flush_all(flow, pool, &mut emit);
+                surface_gaps(flow, pool, hold_ms, now_ms, &mut emit);
                 outcome = ReorderOutcome::Flushed;
             } else if flush_expired(flow, pool, hold_ms, now_ms, &mut emit) > 0 {
                 outcome = ReorderOutcome::Flushed;

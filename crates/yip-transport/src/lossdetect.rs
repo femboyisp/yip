@@ -35,6 +35,14 @@ pub const MAX_NACKS_PER_COUNTER: u8 = 8;
 /// on a long path; the second covers the first being lost.
 const QUICK_REPEAT_MS: u64 = 10;
 
+/// Reported counters remembered for repeating, oldest dropped first. Bounds the
+/// per-report scan when more is lost than can be repaired.
+const MAX_NACKED: usize = 4_096;
+
+/// With several shards, how long after its last data packet a stream still counts
+/// as arriving at this one.
+const DATA_RECENT_MS: u64 = 1_000;
+
 /// A counter already reported missing, awaiting repair.
 #[derive(Debug, Clone, Copy)]
 struct Nacked {
@@ -120,6 +128,8 @@ struct StreamState {
     high_counter: u64,
     seen_any: bool,
     resolved_below: u64,
+    /// When a data packet of this stream was last seen here.
+    last_data_ms: Option<u64>,
 }
 
 impl StreamState {
@@ -128,6 +138,7 @@ impl StreamState {
             high_counter: 0,
             seen_any: false,
             resolved_below: start,
+            last_data_ms: None,
         }
     }
 }
@@ -141,6 +152,8 @@ pub struct LossDetector {
     stride: u64,
     /// Per-stride stream state tracking high counters and resolved watermarks.
     streams: Vec<StreamState>,
+    /// The stream whose high counter advanced last.
+    latest_stream: usize,
     /// Pending counters: counter → timestamp when first seen/implied.
     pub(crate) pending: BTreeMap<u64, u64>,
     /// Objects delivered since the last `report` call.
@@ -171,6 +184,7 @@ impl LossDetector {
             window,
             stride: 1,
             streams: vec![StreamState::new(0)],
+            latest_stream: 0,
             pending: BTreeMap::new(),
             delivered: 0,
             resolved_below: 0,
@@ -198,6 +212,7 @@ impl LossDetector {
         if self.stride != stride {
             self.stride = stride;
             self.streams = (0..stride).map(StreamState::new).collect();
+            self.latest_stream = 0;
             self.resolved_below = 0;
         }
     }
@@ -267,6 +282,33 @@ impl LossDetector {
     /// - If `counter > high_counter + 1`, every counter in the gap
     ///   `(high_counter, counter)` is inserted as implied-pending.
     pub fn on_seen(&mut self, counter: u64, now_ms: u64) {
+        let s = self.stream_idx(counter);
+        self.streams[s].last_data_ms = Some(now_ms);
+        self.note_seen(counter, now_ms);
+    }
+
+    /// Record an authenticated control packet, which is delivered as it is seen.
+    ///
+    /// Like a data packet it reveals the gap before it — except that with several
+    /// shards, control packets reach all of them while data reaches one. A shard
+    /// that does not receive the stream's data must not take it for lost.
+    pub fn on_control(&mut self, counter: u64, now_ms: u64) {
+        let s = self.stream_idx(counter);
+        let receives_data = self.stride <= 1
+            || self.streams[s]
+                .last_data_ms
+                .is_some_and(|at| now_ms.saturating_sub(at) <= DATA_RECENT_MS);
+        if receives_data {
+            self.note_seen(counter, now_ms);
+        } else if !self.streams[s].seen_any || counter > self.streams[s].high_counter {
+            self.streams[s].high_counter = counter;
+            self.streams[s].seen_any = true;
+            self.latest_stream = s;
+        }
+        self.on_delivered(counter);
+    }
+
+    fn note_seen(&mut self, counter: u64, now_ms: u64) {
         // If already resolved, ignore silently (handles late duplicates).
         if self.is_resolved(counter) {
             return;
@@ -278,6 +320,7 @@ impl LossDetector {
         if !stream.seen_any {
             stream.high_counter = counter;
             stream.seen_any = true;
+            self.latest_stream = s;
             // Add counter itself to pending (seen-awaiting-delivery).
             self.pending.entry(counter).or_insert(now_ms);
             self.enforce_window();
@@ -295,6 +338,7 @@ impl LossDetector {
                 c = c.saturating_add(stride);
             }
             stream.high_counter = counter;
+            self.latest_stream = s;
         }
 
         // Add counter itself to pending (seen-awaiting-delivery), idempotent.
@@ -341,11 +385,11 @@ impl LossDetector {
             .any(|&first_ms| now_ms.saturating_sub(first_ms) >= self.grace_ms)
     }
 
-    /// Counters whose NACK is due again, at most [`MAX_NACK`]; gives up on those
+    /// Counters whose NACK is due again, at most `room`; gives up on those
     /// already reported [`MAX_NACKS_PER_COUNTER`] times.
-    fn take_retries(&mut self, now_ms: u64) -> Vec<u64> {
+    fn take_retries(&mut self, now_ms: u64, room: usize) -> Vec<u64> {
         let mut due = Vec::new();
-        if now_ms < self.next_retry_ms {
+        if room == 0 || now_ms < self.next_retry_ms {
             return due;
         }
         let retry_ms = self.retry_ms;
@@ -356,7 +400,7 @@ impl LossDetector {
             if n.count >= MAX_NACKS_PER_COUNTER {
                 return false;
             }
-            if due.len() < MAX_NACK {
+            if due.len() < room {
                 due.push(c);
                 n.count += 1;
                 let quick = QUICK_REPEAT_MS.min(retry_ms);
@@ -379,8 +423,7 @@ impl LossDetector {
     /// The `delivered_count` field reflects deliveries since the last call to
     /// `report`; it is reset afterwards.
     pub fn report(&mut self, now_ms: u64) -> LossReport {
-        // Overdue repeats first: they are the oldest holes.
-        let mut missing = self.take_retries(now_ms);
+        let mut missing: Vec<u64> = Vec::new();
 
         // Collect counters whose grace period has expired, as many as fit in one
         // report. The rest stay pending for the next one: marking a counter
@@ -397,7 +440,7 @@ impl LossDetector {
                     None
                 }
             })
-            .take(MAX_NACK - missing.len())
+            .take(MAX_NACK)
             .collect();
 
         for c in promoted {
@@ -409,7 +452,11 @@ impl LossDetector {
                 self.nacked.insert(c, Nacked { count: 1, next_ms });
             }
         }
-        while self.nacked.len() > self.window {
+        // Repeats take what room is left. A first report is worth more than another
+        // repeat: under heavy loss, repeats alone could fill every report.
+        let room = MAX_NACK - missing.len();
+        missing.extend(self.take_retries(now_ms, room));
+        while self.nacked.len() > MAX_NACKED.min(self.window) {
             if self.nacked.pop_first().is_none() {
                 break;
             }
@@ -421,13 +468,10 @@ impl LossDetector {
             .min()
             .unwrap_or(u64::MAX);
 
-        let high_counter = self
-            .streams
-            .iter()
-            .filter(|st| st.seen_any)
-            .map(|st| st.high_counter)
-            .max()
-            .unwrap_or(0);
+        // The streams' counters are unrelated, so the largest says nothing about
+        // the others. Name the one heard from last: it is the one whose sender can
+        // use the report for timing.
+        let high_counter = self.streams[self.latest_stream].high_counter;
         let delivered_count = self.delivered;
         self.delivered = 0;
 
@@ -882,5 +926,86 @@ mod tests {
         assert!(!d.has_expired_pending(8));
         assert!(d.has_expired_pending(9));
         assert_eq!(d.report(9).missing, [1]);
+    }
+
+    /// Repeats must never crowd out losses that have not been reported at all.
+    #[test]
+    fn fresh_losses_are_reported_before_repeats() {
+        let mut d = LossDetector::new(5, 4096);
+        d.set_retry_ms(20);
+        d.on_seen(0, 0);
+        d.on_delivered(0);
+        d.on_seen(65, 0); // 64 holes
+        d.on_delivered(65);
+        assert_eq!(d.report(5).missing, (1..=64).collect::<Vec<u64>>());
+
+        d.on_seen(100, 10); // 34 more; repeats of the first 64 fall due at 15
+        d.on_delivered(100);
+        let second = d.report(20).missing;
+        assert_eq!(second.len(), MAX_NACK);
+        assert_eq!(second[..34], (66..=99).collect::<Vec<u64>>());
+        assert_eq!(second[34..], (1..=30).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn retry_state_is_bounded() {
+        let mut d = LossDetector::new(0, 100_000);
+        d.set_retry_ms(1_000_000);
+        d.on_seen(0, 0);
+        d.on_seen(50_000, 0);
+        for t in 0..2_000 {
+            d.report(t);
+        }
+        assert!(d.nacked.len() <= MAX_NACKED);
+    }
+
+    /// A quiet stream with large counters must not mask a busy one.
+    #[test]
+    fn report_names_the_stream_heard_from_last() {
+        let mut d = LossDetector::new(5, 4096);
+        d.set_stride(4);
+        for c in [8_001, 8_005] {
+            d.on_seen(c, 0);
+            d.on_delivered(c);
+        }
+        assert_eq!(d.report(1).high_counter, 8_005);
+        for c in [2, 6] {
+            d.on_seen(c, 2);
+            d.on_delivered(c);
+        }
+        assert_eq!(d.report(3).high_counter, 6);
+        d.on_seen(8_009, 4);
+        d.on_seen(2, 5); // old news does not count as progress
+        assert_eq!(d.report(6).high_counter, 8_009);
+    }
+
+    #[test]
+    fn control_reveals_a_lost_tail_on_a_single_shard() {
+        let mut d = LossDetector::new(5, 4096);
+        d.on_seen(0, 0);
+        d.on_delivered(0);
+        d.on_control(3, 1);
+        assert_eq!(d.report(10).missing, [1, 2]);
+    }
+
+    /// Control packets are broadcast to every shard; data is not.
+    #[test]
+    fn control_implies_no_loss_on_a_shard_that_does_not_get_the_data() {
+        let mut d = LossDetector::new(5, 4096);
+        d.set_stride(4);
+        d.on_control(2, 0);
+        d.on_control(402, 1); // 99 data packets went to another shard
+        assert!(!d.has_outstanding());
+        assert!(d.report(100).missing.is_empty());
+        assert_eq!(d.report(100).high_counter, 402);
+
+        // Once this shard does receive the stream's data, gaps count again...
+        d.on_seen(406, 200);
+        d.on_delivered(406);
+        d.on_control(414, 1_200);
+        assert_eq!(d.report(1_300).missing, [410]);
+        // ...until it has been quiet for a while.
+        d.on_control(422, 1_201);
+        assert!(!d.has_outstanding());
     }
 }
