@@ -484,6 +484,28 @@ mod tests {
         );
     }
 
+    /// The caller accumulates a burst of TUN packets in one egress batch. Each
+    /// datagram must be wrapped exactly once, or only the last packet of the
+    /// burst can be unwrapped by the peer.
+    #[test]
+    fn every_packet_of_a_tun_burst_is_wrapped_once() {
+        let (mut pm_a, mut pm_b, ep_a, _ep_b, _, _) =
+            established_pm_pair_with_obf(1_000_000, [0x5Au8; 32]);
+        let pkt = dummy_tun_pkt();
+        let mut batch = Vec::new();
+        for _ in 0..8 {
+            pm_a.on_tun_into(&pkt, 1, &mut batch);
+        }
+        assert!(batch.len() >= 8);
+        for dg in &batch {
+            assert!(
+                pm_b.deobf_ingress(ep_a, &dg.bytes)
+                    .is_some_and(|plain| plain[0] == PacketType::Data as u8),
+                "datagram does not unwrap to tunnel data"
+            );
+        }
+    }
+
     /// (3b-b) With obfuscation on, a junk datagram sent from an `Established`
     /// peer's source (session-keyed) is silently dropped by `on_udp`: no
     /// egress, and the peer's session state is left completely untouched.
