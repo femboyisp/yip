@@ -28,6 +28,8 @@ All notable changes to this project are documented here, following
   - Updated `PeerManager::install_established_session_at` to rotate existing `EpochSet` sessions via `promote_from_rekey` instead of overwriting them, preserving the previous-epoch grace window across worker shards during rekey.
 
 ### Added
+- **High-RTT Netem Validation (`crates/yip-bench`, CI, #313).**
+  - Added `crates/yip-bench/tests/run-high-rtt.sh`: 100/200/300 ms RTT at 0/1/5/10% loss with CUBIC and BBR on a rate-limited link, reporting goodput, wire bytes per delivered byte and receiver stalls, and asserting floors with `ASSERT=true`. Wired into the benchmark workflows as `high-rtt-netem`.
 - **OpenZiti & Netmaker Benchmark Contender Integration & Trust-Model Comparison (`crates/yip-bench`, `docs`, #303).**
   - Added `setup_openziti` (`ziti` + `ziti-edge-tunnel`) and `setup_netmaker` (`netmaker`, `nmctl`, `netclient`) to `crates/yip-bench/setup-contenders.sh` and netns lifecycle/telemetry to `contenders-lib.sh`, `run-iperf-compare.sh`, `run-scp-compare.sh`, and `wan/run-wan-bench.sh`.
   - Ran the `0%/1%/3%/5%/10%` `netem` loss sweep for OpenZiti (`875.5 Mbit/s` @ 0% collapsing to `18.4 Mbit/s` @ 1% and `1.5 Mbit/s` @ 10%), updated `generate-graphs.py`, and regenerated benchmark SVG/PNG assets.

@@ -33,3 +33,35 @@ jobs:
             cat "$f" 2>/dev/null || echo "(missing: $f)"
             echo "::endgroup::"
           done
+
+  high-rtt-netem:
+    name: high-rtt-netem (${{ matrix.rtt }} ms, ${{ matrix.cc }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rtt: [100, 200, 300]
+        cc: [cubic, bbr]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install BoringSSL build deps & networking tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config iproute2 iputils-ping iperf3 jq ethtool
+      - name: Load BBR and raise socket buffer limits
+        run: |
+          sudo modprobe tcp_bbr 2>/dev/null || echo "[note] tcp_bbr module unavailable"
+          sudo sysctl -w net.core.rmem_max=67108864 net.core.wmem_max=67108864
+      - name: Build yipd release
+        run: cargo build --release -p yipd
+      - name: Run high-RTT sweep
+        run: |
+          set -o pipefail
+          sudo env "PATH=$PATH" \
+            RTTS="${{ matrix.rtt }}" \
+            LOSSES="0 1 5 10" \
+            CCS="${{ matrix.cc }}" \
+            ASSERT=true \
+            OUTPUT_JSON="high-rtt-${{ matrix.rtt }}-${{ matrix.cc }}.json" \
+            bash crates/yip-bench/tests/run-high-rtt.sh ./target/release/yipd | tee "high-rtt-${{ matrix.rtt }}-${{ matrix.cc }}.txt"
