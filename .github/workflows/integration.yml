@@ -176,8 +176,16 @@ jobs:
         # tcpdump: this job's 26 tests span ~30 harness scripts, and ten of
         # them capture with tcpdump (flowshape, rekey, replay-hijack,
         # path-switch, the mimicry oracles). It is NOT preinstalled — see the
-        # corrected note on the tshark step below.
+        # note on the tshark step below.
         run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev pkg-config iproute2 iputils-ping tcpdump
+      - name: Install tshark
+        # run-netns-discovery.sh and run-netns-replay-hijack.sh read their
+        # captures with tshark, which is not on the runner image. Installed
+        # before the netns tests: the discovery tests skip without it (#327).
+        # DEBIAN_FRONTEND=noninteractive: its postinst otherwise asks whether
+        # non-superusers may capture packets.
+        run: sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
+
       - name: Build and run yipd netns tunnel tests under sudo
         run: |
           # Filter for the tunnel_netns test binary specifically: a --no-run build
@@ -219,6 +227,10 @@ jobs:
               # (A tool-absent SKIP from the harness itself, exit 0, is acceptable.)
               if grep -q "SKIP $t: needs root" "$LOG"; then
                 echo "::error::netns test $t ($mode) skipped — runner is not root"
+                exit 1
+              fi
+              if [[ "$t" == discovery_dynamic_ping* ]] && grep -q "^SKIP " "$LOG"; then
+                echo "::error::netns test $t ($mode) skipped — its tools are installed above"
                 exit 1
               fi
             done
@@ -359,19 +371,6 @@ jobs:
             echo "::error::hardening.36 path-switch money test (poll) failed — A did not converge over the relay, or the retarget did not draw a fresh ephemeral"
             exit 1
           fi
-
-      - name: Install tshark
-        # run-netns-replay-hijack.sh (below) uses tshark to extract a
-        # captured [HandshakeInit] datagram's raw UDP payload for replay, and
-        # is not present on the runner image. Neither is tcpdump -- an earlier
-        # version of this comment claimed it was preinstalled, which is how
-        # flowshape_not_obviously_constant came to fail on
-        # `exec of "tcpdump" failed`. Both are installed explicitly now
-        # (tcpdump with the netns tooling above).
-        # DEBIAN_FRONTEND=noninteractive: tshark's postinst otherwise prompts
-        # (debconf) to ask whether non-superusers may capture packets; this
-        # job always invokes it via sudo anyway, so the prompt is moot.
-        run: sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
 
       - name: Run the anti-replay.34 endpoint-hijack/restart money test under sudo (poll driver)
         # run-netns-replay-hijack.sh: proves the #34 freshness gate end-to-end
