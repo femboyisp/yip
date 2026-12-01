@@ -66,7 +66,7 @@ jobs:
         run: |
           sudo modprobe wireguard || echo "[note] wireguard module unavailable; WG column will be skipped"
           # The runner's AppArmor profile stops `wg` reading keys outside /etc/wireguard.
-          sudo apparmor_parser -R /etc/apparmor.d/wg 2>/dev/null || true
+          sudo apparmor_parser -R /etc/apparmor.d/wg || true
       - name: Build test binaries
         run: cargo test -p yip-bench --test netem_bench --no-run --message-format=json | tee /tmp/netem-build.json
       - name: Run netem harness tests under sudo
@@ -527,6 +527,8 @@ jobs:
           # wireguard-tools: provides `wg` for the port-plausibility oracle.
           sudo apt-get install -y libpcap-dev libjson-c-dev libgcrypt20-dev autoconf automake libtool pkg-config gettext cmake clang libclang-dev iproute2 iputils-ping tcpdump wireguard-tools
           sudo modprobe wireguard || true
+          # The runner's AppArmor profile stops `wg` reading keys outside /etc/wireguard.
+          sudo apparmor_parser -R /etc/apparmor.d/wg || true
 
       # Pinned nDPI checkout: this SHA is the exact commit vendored locally at
       # refrences/nDPI (git-ignored/local per CLAUDE.md, so CI can't just use

@@ -78,7 +78,7 @@ jobs:
         run: |
           sudo modprobe wireguard || echo "[note] wireguard module unavailable; WG column will be skipped"
           # The runner's AppArmor profile stops `wg` reading keys outside /etc/wireguard.
-          sudo apparmor_parser -R /etc/apparmor.d/wg 2>/dev/null || true
+          sudo apparmor_parser -R /etc/apparmor.d/wg || true
       - name: Set up optional benchmark contenders
         run: |
           sudo env "PATH=$PATH" ./crates/yip-bench/setup-contenders.sh --check
@@ -544,6 +544,8 @@ jobs:
           # wireguard-tools: provides `wg` for the port-plausibility oracle.
           sudo apt-get install -y libpcap-dev libjson-c-dev libgcrypt20-dev autoconf automake libtool pkg-config gettext cmake clang libclang-dev iproute2 iputils-ping tcpdump wireguard-tools
           sudo modprobe wireguard || true
+          # The runner's AppArmor profile stops `wg` reading keys outside /etc/wireguard.
+          sudo apparmor_parser -R /etc/apparmor.d/wg || true
 
       - name: Install DPI evaluation toolchains (tshark, Suricata, Zeek)
         run: |
