@@ -64,7 +64,7 @@ fn print_daemon_usage() {
     println!("      --kem <ALGO>        Post-quantum KEM algorithm: mlkem768, mlkem1024, mlkem512 (default: mlkem768)");
     println!("      --mtu <BYTES>       TUN device MTU (576-65535, default: 1400)");
     println!("      --metrics-listen <ADDR> Prometheus/OTEL HTTP metrics listen address (e.g. 127.0.0.1:9184)");
-    println!("      --shards <N|auto>   Worker shards for multi-core scaling (default: 1)");
+    println!("      --shards <N|auto>   Worker shards for multi-core scaling (default: auto)");
     println!("      --crypto-workers <N|auto> Dedicated crypto workers (default: 0)");
     println!("      --driver <DRIVER>   I/O engine driver: epoll, uring, xdp");
     println!("      --xdp               Enable AF_XDP (XSK) zero-copy kernel bypass");

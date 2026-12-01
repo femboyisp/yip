@@ -5,6 +5,11 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+### Changed
+- **Default `shards = auto` with `crypto_workers = 0` when `shards > 1` (`bin/yipd`, #314).**
+  - `Config::parse` now defaults `shards` to `auto` (`available_parallelism().min(8)`), enabling multi-core scaling out of the box.
+  - When `shards > 1`, `crypto_workers` defaults to `0` (inline per-shard crypto) to avoid thread oversubscription; when `shards == 1`, `crypto_workers` defaults to `auto`.
+
 ### Fixed
 - **Multi-Shard TLS/REALITY Relay Fallback & Handshake Fragment/Rekey Continuity (`bin/yipd`, #309, #310).**
   - Updated `tunnel::run` to fall back to the single-shard event loop when `shards > 1` is configured with `rendezvous = tls://...`, `reality://...`, or non-raw transports (and return a clear error if AF_XDP is requested with TLS/REALITY relay-dial), ensuring `relay_client` is spawned instead of entering UDP-only `run_sharded`.

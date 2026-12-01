@@ -556,7 +556,7 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 | `device_kind` | String | `tun` | `tun`, `tap` | Selects datapath encapsulation mode: `tun` creates an L3 (IP) tunnel; `tap` creates an L2 (Ethernet frame) tunnel for bridging. |
 | `overlay_ip` | String (CIDR) | *Self-derived* | IPv4 or IPv6 CIDR address | Overlay IP address assigned to the tunnel interface. Can be configured manually or derived via `yipd --addr`. |
 | `mtu` | Integer | `1400` | `576` to `65535` | Maximum Transmission Unit. Set to `1400` for standard WAN paths to accommodate UDP/IP/crypto overhead. Set up to `9000` for jumbo-frame LANs. |
-| `shards`<br/>*(Alias: `threads`)* | Integer | `1` | `1` to `N` (CPU core count) | Number of worker execution threads. Values > 1 allocate `IFF_MULTI_QUEUE` descriptors and pin workers to discrete physical cores. |
+| `shards`<br/>*(Alias: `threads`)* | Integer or `auto` | `auto` | `1` to `N` or `auto` | Number of worker execution threads (`auto` = `available_parallelism().min(8)`). Values > 1 allocate `IFF_MULTI_QUEUE` descriptors, pin workers to discrete physical cores, and default `crypto_workers` to `0`. |
 | `driver` | String (Env) | `epoll` | `epoll`, `io_uring`, `af_xdp` | Datapath socket engine. Configured via runtime environment variables (`YIP_USE_URING=1`, `YIP_URING_BUSYPOLL=1`). |
 
 ---
