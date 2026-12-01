@@ -616,6 +616,10 @@ sudo bash bin/yipd/tests/run-arq-integrity.sh target/release/yipd
 
 # 3. Live head-to-head comparison against Linux in-kernel WireGuard
 sudo bash bin/yipd/tests/run-netns-wireguard-comp.sh target/release/yipd
+
+# 4. Long lossy paths: 100/200/300 ms RTT, 0-10% loss, CUBIC and BBR, reporting
+#    goodput and wire bytes per byte of goodput on a rate-limited link
+sudo bash crates/yip-bench/tests/run-high-rtt.sh target/release/yipd
 ```
 
 ### Automated Multi-Region Cloud WAN Harness
