@@ -45,6 +45,24 @@ use crate::peer_manager::PeerManager;
 
 // ── public entry point ────────────────────────────────────────────────────────
 
+/// Why `config` must run on one shard whatever `shards` says, if it must.
+///
+/// Only shard 0 holds control-plane state. A worker cannot tell an obfuscated
+/// handshake from data, and does not see rendezvous traffic, relayed paths or
+/// certificate expiry, so a session would fail to establish there or outlive its
+/// peer's authorization.
+fn single_shard_reason(config: &Config) -> Option<&'static str> {
+    if config.obf_psk.is_some() {
+        Some("obf_psk")
+    } else if config.rendezvous.is_some() {
+        Some("rendezvous")
+    } else if config.cert.is_some() {
+        Some("mesh membership")
+    } else {
+        None
+    }
+}
+
 /// Run the tunnel: bind, create TUN/TAP, then loop forever via the selected
 /// I/O driver, handshaking lazily in-loop as [`PeerManager`] needs to.
 ///
@@ -67,11 +85,18 @@ pub fn run(config: Config) -> io::Result<()> {
             "AF_XDP currently only supports raw UDP transport without TLS/REALITY relay-dial",
         ));
     }
-    if (config.shards > 1 || config.xdp)
-        && config.transport == crate::config::TransportMode::RawUdp
+    let single_shard_reason = single_shard_reason(&config);
+    if config.transport == crate::config::TransportMode::RawUdp
         && !is_relay_tls_or_reality
+        && (config.xdp || (config.shards > 1 && single_shard_reason.is_none()))
     {
-        let shards = config.shards.max(1);
+        let shards = match single_shard_reason {
+            Some(reason) if config.shards > 1 => {
+                eprintln!("yipd: note: using one shard: {reason} does not work across shards");
+                1
+            }
+            _ => config.shards.max(1),
+        };
         if config.driver.as_deref() == Some("uring") && shards > 1 {
             eprintln!("yipd: note: driver 'uring' specified with shards > 1; io_uring operates in single-shard mode, using sharded epoll engine");
         }
@@ -79,8 +104,9 @@ pub fn run(config: Config) -> io::Result<()> {
     }
     if config.shards > 1 {
         eprintln!(
-            "yipd: note: shards={} falls back to single-shard event loop for TLS/REALITY relay or non-raw transport",
-            config.shards
+            "yipd: note: shards={} falls back to single-shard event loop for {}",
+            config.shards,
+            single_shard_reason.unwrap_or("TLS/REALITY relay or non-raw transport")
         );
     }
 
@@ -583,6 +609,26 @@ pub(crate) fn assign_mesh_ipv4(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_plane_features_run_on_one_shard() {
+        let base =
+            "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+            local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+            peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+            peer_endpoint=127.0.0.1:51820\n\
+            listen=127.0.0.1:51821\ndevice=yip0\nshards=4\n";
+        let reason = |extra: &str| {
+            let config = Config::parse(&format!("{base}{extra}")).expect("valid config");
+            single_shard_reason(&config)
+        };
+        assert_eq!(reason(""), None);
+        assert_eq!(
+            reason("obf_psk=0404040404040404040404040404040404040404040404040404040404040404\n"),
+            Some("obf_psk")
+        );
+        assert_eq!(reason("rendezvous=127.0.0.1:51822\n"), Some("rendezvous"));
+    }
 
     #[test]
     fn test_tunnel_run_fails_on_invalid_device_name() {

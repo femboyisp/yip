@@ -441,8 +441,13 @@ fi
 # something that supersedes round 1's `next` slot), else round 1 could
 # still be the CURRENT round at replay time.
 INIT_FRAMES="$TMPDIR_TEST/init_frames.txt"
-tshark -r "$PCAP" -Y "udp && udp.payload[0:1] == 00 && udp.length >= 41" \
-    -T fields -e udp.payload 2>/dev/null | tr -d ':' > "$INIT_FRAMES"
+# Read from a pipe: a confined tshark (Ubuntu's AppArmor profile) may be refused
+# the capture file itself. Extraction errors must be visible and fatal.
+cat "$PCAP" | tshark -r - -Y "udp && udp.payload[0:1] == 00 && udp.length >= 41" \
+    -T fields -e udp.payload | tr -d ':' > "$INIT_FRAMES" || {
+    echo "[FAIL] tshark could not read the capture"
+    exit 1
+}
 INIT_FRAME_COUNT="$(wc -l < "$INIT_FRAMES" | tr -d ' ')"
 echo "[check] captured $INIT_FRAME_COUNT HandshakeInit frame(s) from A during burn-in"
 if [ "$INIT_FRAME_COUNT" -lt 3 ]; then

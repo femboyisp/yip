@@ -9,6 +9,12 @@ on:
 permissions:
   contents: read
 
+# `bash` (unlike the default shell) sets pipefail. Without it, `test | tee log`
+# succeeds whatever the test did.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   bench-smoke:
     runs-on: privileged
@@ -57,7 +63,10 @@ jobs:
         # apt line, one day later — does not.
         run: sudo apt-get install -y iproute2 iputils-ping iperf3 wireguard-tools
       - name: Load wireguard kernel module
-        run: sudo modprobe wireguard || echo "[note] wireguard module unavailable; WG column will be skipped"
+        run: |
+          sudo modprobe wireguard || echo "[note] wireguard module unavailable; WG column will be skipped"
+          # The runner's AppArmor profile stops `wg` reading keys outside /etc/wireguard.
+          sudo apparmor_parser -R /etc/apparmor.d/wg || true
       - name: Build test binaries
         run: cargo test -p yip-bench --test netem_bench --no-run --message-format=json | tee /tmp/netem-build.json
       - name: Run netem harness tests under sudo
@@ -518,6 +527,8 @@ jobs:
           # wireguard-tools: provides `wg` for the port-plausibility oracle.
           sudo apt-get install -y libpcap-dev libjson-c-dev libgcrypt20-dev autoconf automake libtool pkg-config gettext cmake clang libclang-dev iproute2 iputils-ping tcpdump wireguard-tools
           sudo modprobe wireguard || true
+          # The runner's AppArmor profile stops `wg` reading keys outside /etc/wireguard.
+          sudo apparmor_parser -R /etc/apparmor.d/wg || true
 
       # Pinned nDPI checkout: this SHA is the exact commit vendored locally at
       # refrences/nDPI (git-ignored/local per CLAUDE.md, so CI can't just use

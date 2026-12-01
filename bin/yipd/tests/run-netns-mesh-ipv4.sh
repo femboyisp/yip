@@ -65,29 +65,40 @@ GENKEY_C="$("$YIPD" --genkey)"
 
 PRIV_A="$(echo "$GENKEY_A" | grep '^private=' | cut -d= -f2)"
 PUB_A="$(echo "$GENKEY_A" | grep '^public=' | cut -d= -f2)"
-SIGN_PUB_A="$(echo "$GENKEY_A" | grep '^sign_public=' | cut -d= -f2 || echo "$PUB_A")"
+SIGNKEY_A="$("$YIP_CA" genkey)"
+SIGN_PUB_A="$(echo "$SIGNKEY_A" | grep '^ca_public=' | cut -d= -f2)"
+SIGN_PRIV_A="$(echo "$SIGNKEY_A" | grep '^ca_private=' | cut -d= -f2)"
 PQ_PUB_A="$(echo "$GENKEY_A" | grep '^pq_public=' | cut -d= -f2)"
 
 PRIV_B="$(echo "$GENKEY_B" | grep '^private=' | cut -d= -f2)"
 PUB_B="$(echo "$GENKEY_B" | grep '^public=' | cut -d= -f2)"
-SIGN_PUB_B="$(echo "$GENKEY_B" | grep '^sign_public=' | cut -d= -f2 || echo "$PUB_B")"
+SIGNKEY_B="$("$YIP_CA" genkey)"
+SIGN_PUB_B="$(echo "$SIGNKEY_B" | grep '^ca_public=' | cut -d= -f2)"
+SIGN_PRIV_B="$(echo "$SIGNKEY_B" | grep '^ca_private=' | cut -d= -f2)"
 PQ_PUB_B="$(echo "$GENKEY_B" | grep '^pq_public=' | cut -d= -f2)"
 
 PRIV_C="$(echo "$GENKEY_C" | grep '^private=' | cut -d= -f2)"
 PUB_C="$(echo "$GENKEY_C" | grep '^public=' | cut -d= -f2)"
-SIGN_PUB_C="$(echo "$GENKEY_C" | grep '^sign_public=' | cut -d= -f2 || echo "$PUB_C")"
+SIGNKEY_C="$("$YIP_CA" genkey)"
+SIGN_PUB_C="$(echo "$SIGNKEY_C" | grep '^ca_public=' | cut -d= -f2)"
+SIGN_PRIV_C="$(echo "$SIGNKEY_C" | grep '^ca_private=' | cut -d= -f2)"
 PQ_PUB_C="$(echo "$GENKEY_C" | grep '^pq_public=' | cut -d= -f2)"
 
 POOL_STATE="$TMPDIR_TEST/pool.txt"
-CERT_A="$("$YIP_CA" sign-cert --member "$PUB_A" --member-sign "$SIGN_PUB_A" --network "$NET_ID" --days 1 --ca-private "$CA_PRIV" --ipv4-pool 10.42.0.0/24 --pool-state "$POOL_STATE")"
-CERT_B="$("$YIP_CA" sign-cert --member "$PUB_B" --member-sign "$SIGN_PUB_B" --network "$NET_ID" --days 1 --ca-private "$CA_PRIV" --ipv4-pool 10.42.0.0/24 --pool-state "$POOL_STATE")"
-CERT_C="$("$YIP_CA" sign-cert --member "$PUB_C" --member-sign "$SIGN_PUB_C" --network "$NET_ID" --days 1 --ca-private "$CA_PRIV" --ipv4-pool 10.42.0.0/24 --pool-state "$POOL_STATE")"
+CERT_A="$("$YIP_CA" sign-cert --member "$PUB_A" --member-sign "$SIGN_PUB_A" --pq-key "$PQ_PUB_A" --network "$NET_ID" --days 1 --ca-private "$CA_PRIV" --ipv4-pool 10.42.0.0/24 --pool-state "$POOL_STATE")"
+CERT_B="$("$YIP_CA" sign-cert --member "$PUB_B" --member-sign "$SIGN_PUB_B" --pq-key "$PQ_PUB_B" --network "$NET_ID" --days 1 --ca-private "$CA_PRIV" --ipv4-pool 10.42.0.0/24 --pool-state "$POOL_STATE")"
+CERT_C="$("$YIP_CA" sign-cert --member "$PUB_C" --member-sign "$SIGN_PUB_C" --pq-key "$PQ_PUB_C" --network "$NET_ID" --days 1 --ca-private "$CA_PRIV" --ipv4-pool 10.42.0.0/24 --pool-state "$POOL_STATE")"
 
 ROOTS_FILE="$TMPDIR_TEST/roots.txt"
 cat > "$ROOTS_FILE" <<EOF
 ${PUB_A} ${IP_A}:${PORT}
 EOF
-ROOTS_HEX="$("$YIP_CA" sign-roots --roots "$ROOTS_FILE" --version 1 --ca-private "$CA_PRIV")"
+ROOTS_HEX_FILE="$TMPDIR_TEST/roots.hex"
+"$YIP_CA" sign-roots --roots "$ROOTS_FILE" --version 1 --ca-private "$CA_PRIV" >"$ROOTS_HEX_FILE"
+for n in A B C; do
+    cert="CERT_$n"
+    echo "${!cert}" >"$TMPDIR_TEST/cert$n.hex"
+done
 
 CFG_A="$TMPDIR_TEST/yipA.conf"
 CFG_B="$TMPDIR_TEST/yipB.conf"
@@ -100,8 +111,10 @@ listen=${IP_A}:${PORT}
 device=${TUN_DEV}
 device_kind=tun
 ca_public=${CA_PUB}
-cert_hex=${CERT_A}
-roots_hex=${ROOTS_HEX}
+member_sign_private=${SIGN_PRIV_A}
+network_id=${NET_ID}
+cert=${TMPDIR_TEST}/certA.hex
+roots=${ROOTS_HEX_FILE}
 [peer]
 public_key=${PUB_B}
 pq_public_key=${PQ_PUB_B}
@@ -119,8 +132,10 @@ listen=${IP_B}:${PORT}
 device=${TUN_DEV}
 device_kind=tun
 ca_public=${CA_PUB}
-cert_hex=${CERT_B}
-roots_hex=${ROOTS_HEX}
+member_sign_private=${SIGN_PRIV_B}
+network_id=${NET_ID}
+cert=${TMPDIR_TEST}/certB.hex
+roots=${ROOTS_HEX_FILE}
 [peer]
 public_key=${PUB_A}
 pq_public_key=${PQ_PUB_A}
@@ -138,8 +153,10 @@ listen=${IP_C}:${PORT}
 device=${TUN_DEV}
 device_kind=tun
 ca_public=${CA_PUB}
-cert_hex=${CERT_C}
-roots_hex=${ROOTS_HEX}
+member_sign_private=${SIGN_PRIV_C}
+network_id=${NET_ID}
+cert=${TMPDIR_TEST}/certC.hex
+roots=${ROOTS_HEX_FILE}
 [peer]
 public_key=${PUB_A}
 pq_public_key=${PQ_PUB_A}

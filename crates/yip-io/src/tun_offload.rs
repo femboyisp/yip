@@ -790,7 +790,7 @@ pub fn split_gro(frame: &[u8], out: &mut Vec<u8>, offsets: &mut Vec<(usize, usiz
             let ip_ck = ipv4_checksum_with_base(base_sum, total, ip_id);
             s[10..12].copy_from_slice(&ip_ck.to_be_bytes());
             if off + n < payload.len() {
-                s[x.ip_hdr_len + 13] &= !TCP_FLAG_PSH;
+                s[x.ip_hdr_len + 13] &= !(TCP_FLAG_FIN | TCP_FLAG_PSH);
             }
             tcp_checksum(s, x.ip_hdr_len);
             offsets.push((start, hdr + n));
@@ -819,7 +819,7 @@ pub fn split_gro(frame: &[u8], out: &mut Vec<u8>, offsets: &mut Vec<(usize, usiz
             s[4..6].copy_from_slice(&ipv6_payload_len.to_be_bytes());
             s[44..48].copy_from_slice(&seq.to_be_bytes());
             if off + n < payload.len() {
-                s[40 + 13] &= !TCP_FLAG_PSH;
+                s[40 + 13] &= !(TCP_FLAG_FIN | TCP_FLAG_PSH);
             }
             ipv6_tcp_checksum(s);
             offsets.push((start, hdr + n));
@@ -1847,6 +1847,43 @@ mod tests {
                 verify_ipv4_tcp_checksum(seg),
                 "TCP segment checksum must be valid"
             );
+        }
+    }
+
+    /// FIN ends the stream right after the segment carrying it: on an earlier
+    /// segment the receiver would discard everything behind it.
+    #[test]
+    fn split_gro_leaves_fin_only_on_the_last_segment() {
+        let payload = [0xAA; 250];
+        let flags = TCP_FLAG_FIN | TCP_FLAG_PSH | 0x10;
+        let v4 = mk_tcp([10, 0, 0, 1], [10, 0, 0, 2], 9, 80, 1000, flags, &payload);
+        let v6 = mk_ipv6_tcp([1; 16], [2; 16], 9, 80, 1000, flags, &payload);
+        for (pkt, gso_type, l4) in [(v4, GSO_TCPV4, 20), (v6, GSO_TCPV6, 40)] {
+            let mut frame = vec![0u8; VNET_HDR_LEN];
+            write_vnet_hdr(
+                &VnetHdr {
+                    flags: F_NEEDS_CSUM,
+                    gso_type,
+                    hdr_len: u16::try_from(l4 + 20).unwrap(),
+                    gso_size: 100,
+                    csum_start: u16::try_from(l4).unwrap(),
+                    csum_offset: 16,
+                },
+                &mut frame,
+            );
+            frame.extend_from_slice(&pkt);
+            let (mut out, mut offs) = (Vec::new(), Vec::new());
+            assert!(split_gro(&frame, &mut out, &mut offs));
+            let got: Vec<u8> = offs.iter().map(|&(s, _)| out[s + l4 + 13]).collect();
+            assert_eq!(got, [0x10, 0x10, flags], "gso type {gso_type}");
+            for &(s, l) in &offs {
+                let seg = &out[s..s + l];
+                assert!(if l4 == 20 {
+                    verify_ipv4_tcp_checksum(seg)
+                } else {
+                    verify_ipv6_tcp_checksum(seg)
+                });
+            }
         }
     }
 

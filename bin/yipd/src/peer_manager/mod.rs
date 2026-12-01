@@ -2511,6 +2511,10 @@ impl Dispatch for PeerManager {
         self.on_tun_into(inner, now_ms, out);
     }
 
+    fn finish_tun(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>) {
+        self.finish_tun(now_ms, out);
+    }
+
     fn tick(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>) {
         if let Some(pkts) = self.tick(now_ms) {
             out.extend(pkts.iter().cloned());
@@ -2611,19 +2615,51 @@ impl PeerManager {
         let mut fresh = std::mem::take(&mut self.tun_egress_scratch);
         fresh.clear();
         self.on_tun_dispatch_into(inner, now_ms, &mut fresh);
-        match (jitter, self.obf_key.is_some()) {
-            (false, _) => self.obf_egress(&mut fresh),
-            (true, true) => self.obf_egress_with_jitter(&mut fresh, now_ms),
-            (true, false) => self.jitter_unobfuscated_egress(&mut fresh, now_ms),
-        }
+        self.wrap_tun_egress(&mut fresh, now_ms);
         out.append(&mut fresh);
         self.tun_egress_scratch = fresh;
+    }
+
+    /// End of a TUN burst: append packets still in the crypto pools to `out`.
+    pub fn finish_tun(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>) {
+        if self.crypto_workers == 0 {
+            return;
+        }
+        let mut fresh = std::mem::take(&mut self.tun_egress_scratch);
+        fresh.clear();
+        for idx in 0..self.peers.len() {
+            let start = fresh.len();
+            if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
+                epochs.current_mut().finish_tun(now_ms, &mut fresh);
+            }
+            self.metrics.record_fec_tx((fresh.len() - start) as u64);
+            if self.peers[idx].relay {
+                for dg in fresh.split_off(start) {
+                    fresh.extend(self.relay_wrap(idx, dg.bytes));
+                }
+            }
+        }
+        self.wrap_tun_egress(&mut fresh, now_ms);
+        out.append(&mut fresh);
+        self.tun_egress_scratch = fresh;
+    }
+
+    /// Obfuscate and jitter datagrams that have not been through either.
+    fn wrap_tun_egress(&mut self, fresh: &mut Vec<EgressDatagram>, now_ms: u64) {
+        let jitter = self.traffic_defense.jitter_max_ms != 0 || !self.scheduled_egress.is_empty();
+        match (jitter, self.obf_key.is_some()) {
+            (false, false) => {}
+            (false, true) => self.obf_egress(fresh),
+            (true, true) => self.obf_egress_with_jitter(fresh, now_ms),
+            (true, false) => self.jitter_unobfuscated_egress(fresh, now_ms),
+        }
     }
 
     pub fn on_tun(&mut self, inner: &[u8], now_ms: u64) -> &[EgressDatagram] {
         let mut out = std::mem::take(&mut self.egress);
         out.clear();
         self.on_tun_into(inner, now_ms, &mut out);
+        self.finish_tun(now_ms, &mut out);
         self.egress = out;
         &self.egress
     }
