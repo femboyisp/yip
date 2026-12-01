@@ -300,7 +300,7 @@ impl LossDetector {
                 .is_some_and(|at| now_ms.saturating_sub(at) <= DATA_RECENT_MS);
         if receives_data {
             self.note_seen(counter, now_ms);
-        } else if !self.streams[s].seen_any || counter > self.streams[s].high_counter {
+        } else if counter > self.streams[s].high_counter {
             self.streams[s].high_counter = counter;
             self.streams[s].seen_any = true;
             self.latest_stream = s;
@@ -389,7 +389,7 @@ impl LossDetector {
     /// already reported [`MAX_NACKS_PER_COUNTER`] times.
     fn take_retries(&mut self, now_ms: u64, room: usize) -> Vec<u64> {
         let mut due = Vec::new();
-        if room == 0 || now_ms < self.next_retry_ms {
+        if now_ms < self.next_retry_ms {
             return due;
         }
         let retry_ms = self.retry_ms;
@@ -956,7 +956,7 @@ mod tests {
         for t in 0..2_000 {
             d.report(t);
         }
-        assert!(d.nacked.len() <= MAX_NACKED);
+        assert_eq!(d.nacked.len(), MAX_NACKED);
     }
 
     /// A quiet stream with large counters must not mask a busy one.
@@ -998,6 +998,11 @@ mod tests {
         assert!(!d.has_outstanding());
         assert!(d.report(100).missing.is_empty());
         assert_eq!(d.report(100).high_counter, 402);
+
+        // A repeated counter is not progress.
+        d.on_control(8_001, 101);
+        d.on_control(402, 102);
+        assert_eq!(d.report(103).high_counter, 8_001);
 
         // Once this shard does receive the stream's data, gaps count again...
         d.on_seen(406, 200);

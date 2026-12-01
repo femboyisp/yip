@@ -1222,6 +1222,7 @@ fn one_hole_can_hold_back_a_bandwidth_delay_product() {
             ReorderOutcome::Buffered
         );
     }
+    assert_eq!(rb.held(), 7_999);
     let mut n = 0u32;
     rb.process(&seg(100), false, 110, |p| {
         n += 1;

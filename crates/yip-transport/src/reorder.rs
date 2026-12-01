@@ -124,13 +124,8 @@ impl FlowReorderState {
     }
 
     /// Index at which a packet starting at `seq` keeps `slots` ordered, or `Err`
-    /// if one is already buffered there. Arrivals are nearly always newest-last.
+    /// if one is already buffered there.
     fn insert_position(&self, seq: u32) -> Result<usize, ()> {
-        match self.slots.back() {
-            None => return Ok(0),
-            Some(last) if seq_after(seq, last.seq) => return Ok(self.slots.len()),
-            Some(_) => {}
-        }
         let idx = self.slots.partition_point(|s| seq_before(s.seq, seq));
         match self.slots.get(idx) {
             Some(s) if s.seq == seq => Err(()),
@@ -329,12 +324,12 @@ fn parse_tcp(packet: &[u8], l2: bool) -> Option<ParsedTcp> {
 }
 
 /// Emit the first buffered packet and advance past it.
-fn emit_front<F>(flow: &mut FlowReorderState, pool: &mut BufferPool, emit: &mut F) -> bool
+fn emit_front<F>(flow: &mut FlowReorderState, pool: &mut BufferPool, emit: &mut F)
 where
     F: FnMut(&[u8]),
 {
     let Some(slot) = flow.slots.pop_front() else {
-        return false;
+        return;
     };
     flow.slot_count = flow.slots.len();
     emit(&slot.data);
@@ -343,30 +338,24 @@ where
         flow.expected_seq = slot_end;
     }
     pool.put(slot.data);
-    true
 }
 
-/// Emit buffered packets up to the next gap, returning how many.
+/// Emit buffered packets up to the next gap.
 fn drain_contiguous_slots<F>(
     flow: &mut FlowReorderState,
     pool: &mut BufferPool,
     hold_ms: u64,
     emit: &mut F,
-) -> usize
-where
+) where
     F: FnMut(&[u8]),
 {
-    let mut drained = 0;
-    while flow
-        .slots
-        .front()
-        .is_some_and(|s| seq_leq(s.seq, flow.expected_seq))
-    {
-        emit_front(flow, pool, emit);
-        drained += 1;
+    for _ in 0..flow.slots.len() {
+        match flow.slots.front() {
+            Some(s) if seq_leq(s.seq, flow.expected_seq) => emit_front(flow, pool, emit),
+            _ => break,
+        }
     }
     flow.arm(hold_ms);
-    drained
 }
 
 /// If the first gap's hold has run out, surface it. Returns the packets emitted.
@@ -413,9 +402,9 @@ fn flush_all<F>(flow: &mut FlowReorderState, pool: &mut BufferPool, emit: &mut F
 where
     F: FnMut(&[u8]),
 {
-    let mut flushed = 0;
-    while emit_front(flow, pool, emit) {
-        flushed += 1;
+    let flushed = flow.slots.len();
+    for _ in 0..flushed {
+        emit_front(flow, pool, emit);
     }
     flow.deadline_ms = 0;
     flushed
@@ -675,5 +664,25 @@ impl ReorderBuffer {
 impl Default for ReorderBuffer {
     fn default() -> Self {
         Self::new(DEFAULT_REORDER_DEADLINE_MS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffer_pool_reuses_buffers_up_to_its_limit() {
+        let mut pool = BufferPool::new();
+        assert_eq!(pool.idle.len(), PREALLOCATED_BUFFERS);
+        let buf = pool.take(b"packet");
+        assert_eq!(buf, b"packet");
+        assert_eq!(pool.idle.len(), PREALLOCATED_BUFFERS - 1);
+        pool.put(buf);
+        assert_eq!(pool.idle.len(), PREALLOCATED_BUFFERS);
+        for _ in 0..MAX_IDLE_BUFFERS {
+            pool.put(Vec::new());
+        }
+        assert_eq!(pool.idle.len(), MAX_IDLE_BUFFERS);
     }
 }

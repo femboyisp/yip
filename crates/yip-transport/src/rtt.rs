@@ -222,6 +222,45 @@ mod tests {
         assert_eq!(r.min_ms(), Some(80));
     }
 
+    /// RFC 6298: first sample seeds srtt and rttvar = sample / 2, then gains of
+    /// 1/8 and 1/4.
+    #[test]
+    fn estimate_follows_rfc_6298() {
+        let mut r = RttEstimator::new();
+        r.on_send(1, 0);
+        r.on_feedback(1, 50);
+        assert_eq!((r.srtt_ms(), r.upper_ms()), (Some(50), Some(150)));
+        // Counter 2 left in the same millisecond, so its record must survive.
+        r.on_feedback(2, 60);
+        // srtt 51.25; rttvar 0.75 * 25 + 0.25 * 10 = 21.25; 51.25 + 85 = 136.25
+        assert_eq!((r.srtt_ms(), r.upper_ms()), (Some(52), Some(137)));
+    }
+
+    #[test]
+    fn one_send_time_per_millisecond_in_counter_order() {
+        let mut r = RttEstimator::new();
+        r.on_send(10, 5);
+        r.on_send(11, 5); // same millisecond
+        r.on_send(9, 6); // counter out of order
+        assert_eq!(r.send_times, [(10, 5)]);
+        r.on_send(11, 6);
+        assert_eq!(r.send_times, [(10, 5), (11, 6)]);
+    }
+
+    /// The queueing allowance is a quarter of a long path's round trip.
+    #[test]
+    fn headroom_allowance_scales_with_the_path() {
+        for (rtt, headroom) in [(240, true), (270, false)] {
+            let mut r = RttEstimator::new();
+            sample(&mut r, 1, 0, 200);
+            for i in 0..200 {
+                sample(&mut r, 2 + i, 1 + i, rtt);
+            }
+            assert_eq!(r.min_ms(), Some(200));
+            assert_eq!(r.has_headroom(), headroom, "{rtt} ms over a 200 ms path");
+        }
+    }
+
     #[test]
     fn repeated_high_counter_is_not_resampled() {
         let mut r = RttEstimator::new();
