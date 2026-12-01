@@ -11,6 +11,7 @@
 #      with ARQ (large UDP flows are not).
 #   5. Assert every byte arrived intact.
 #   6. Assert the sending daemon counted retransmissions (yip_arq_retransmits_total).
+#      The sender is paced, so loss is the link's and not a full TUN queue.
 #   7. Assert the inner TCP retransmitted far less than the link lost.
 #
 # Usage: run-arq-integrity.sh [<path-to-yipd>]
@@ -44,10 +45,11 @@ fi
 
 # ── parameters ────────────────────────────────────────────────────────────────
 MIB="${MIB:-32}"
-LOSS_PCT="5"
+LOSS_PCT="${LOSS_PCT:-5}"
+PACE_MBIT="${PACE_MBIT:-100}"
 # Inner TCP retransmissions as a share of segments sent. Without ARQ this would
 # be about LOSS_PCT.
-MAX_TCP_RETRANS_PCT="2.5"
+MAX_TCP_RETRANS_PCT="0.5"
 
 # ── netns / veth names ────────────────────────────────────────────────────────
 NS_A="arqA"
@@ -241,11 +243,15 @@ print(total, digest.hexdigest())
 PY
 RX_PID=$!
 sleep 0.5
-TX="$(ip netns exec "$NS_B" timeout 90 python3 - "$TUN_A_IP" "$MIB" <<'PY'
+TX="$(ip netns exec "$NS_B" timeout 90 python3 - "$TUN_A_IP" "$MIB" "$PACE_MBIT" <<'PY'
 import hashlib, os, socket, sys
 block = os.urandom(1 << 20)
 digest, sock = hashlib.sha256(), socket.create_connection((sys.argv[1], 7890), timeout=30)
 sock.settimeout(60)
+# Pace well below the tunnel's capacity. Unpaced, TCP overflows the TUN queue, and
+# those drops never reach yip, so they say nothing about its recovery.
+SO_MAX_PACING_RATE = 47
+sock.setsockopt(socket.SOL_SOCKET, SO_MAX_PACING_RATE, int(sys.argv[3]) * 125_000)
 for i in range(int(sys.argv[2])):
     chunk = i.to_bytes(8, "big") + block[8:]
     sock.sendall(chunk)

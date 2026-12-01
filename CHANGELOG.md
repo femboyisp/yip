@@ -8,6 +8,8 @@ All notable changes to this project are documented here, following
 ### Fixed
 - **Truncated TCP Streams on Close (`crates/yip-io`).**
   - `tun_offload::split_gro` copied `FIN` onto every segment of a TSO burst instead of the last, so a receiver could see end-of-stream early, lose the rest of the data and reset the connection.
+- **io_uring Driver Dropped TUN Bursts (`crates/yip-io`, #326).**
+  - A burst larger than the driver's send slots (a reorder hole closing can release thousands of packets) is now held and written in order instead of dropped, and part of the slot table stays free for UDP.
 - **Sharding With Obfuscation, Rendezvous or Mesh Membership (`bin/yipd`, #318, #319).**
   - `shards > 1` with `obf_psk`, `rendezvous` or a mesh certificate now runs on one shard, with a note, instead of failing to establish. These need control-plane state that only shard 0 holds.
 - **Crypto Workers (`bin/yipd`, #320).**

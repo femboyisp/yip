@@ -9,6 +9,7 @@
 //! uses a single pooled read that is re-submitted after each completion;
 //! multishot `read` is not yet relied on.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::RawFd;
@@ -49,6 +50,12 @@ const TUN_READ_DEPTH: usize = 16;
 const UDP_RECV_DEPTH: usize = 256;
 const BUF_GROUP: u16 = 17;
 const SEND_SLOTS: usize = 256;
+/// TUN frames that may wait for a free send slot. Sized for the largest burst the
+/// reorder buffer can release at once.
+const MAX_TUN_BACKLOG: usize = 16_384;
+/// Send slots TUN writes may hold; the rest stay free for UDP, so a TUN burst
+/// cannot crowd out NACKs, repairs or control packets.
+const MAX_TUN_IN_FLIGHT: usize = SEND_SLOTS - 64;
 const TAG_SHIFT: u32 = 56;
 const TAG_UDP_RECV: u64 = 1_u64 << TAG_SHIFT;
 const TAG_TUN_RECV: u64 = 2_u64 << TAG_SHIFT;
@@ -238,6 +245,10 @@ pub struct UringDriver {
     /// Reusable send-buffer pool: released in-flight buffers are recycled here
     /// instead of freed, so the hot send path does no per-packet allocation.
     free_bufs: Vec<Vec<u8>>,
+    /// TUN frames waiting, in order, for a free send slot.
+    tun_backlog: VecDeque<Vec<u8>>,
+    /// Send slots held by TUN writes.
+    tun_in_flight: usize,
     /// Reusable scratch for a received datagram, so recv dispatch does no
     /// per-packet allocation (poll.rs dispatches from a reused stack buffer).
     recv_scratch: Vec<u8>,
@@ -327,6 +338,8 @@ impl UringDriver {
             gso_ctx,
             send_kind,
             free_bufs: Vec::with_capacity(SEND_SLOTS),
+            tun_backlog: VecDeque::new(),
+            tun_in_flight: 0,
             recv_scratch: Vec::with_capacity(MAX_WIRE_DATAGRAM),
             cqe_buf: Vec::with_capacity(
                 usize::try_from(RING_ENTRIES).expect("RING_ENTRIES fits usize"),
@@ -557,12 +570,44 @@ impl UringDriver {
         Ok(())
     }
 
+    /// Write `frame` to the TUN, or hold it until earlier writes complete. Fails
+    /// only when [`MAX_TUN_BACKLOG`] frames are already held.
     fn queue_tun_write(&mut self, frame: &[u8]) -> io::Result<()> {
         if frame.is_empty() {
             return Ok(());
         }
-        let slot_id = self.alloc_in_flight_slot_copy(frame, MAX_WIRE_DATAGRAM)?;
+        if frame.len() > MAX_WIRE_DATAGRAM {
+            return Err(io::Error::other("payload exceeds in-flight slot limit"));
+        }
+        if self.tun_backlog.len() >= MAX_TUN_BACKLOG {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "tun backlog full",
+            ));
+        }
+        let mut buf = self.free_bufs.pop().unwrap_or_default();
+        buf.clear();
+        buf.extend_from_slice(frame);
+        // Through the backlog even when a slot is free, so frames stay in order.
+        self.tun_backlog.push_back(buf);
+        self.flush_tun_backlog()
+    }
+
+    /// Submit held TUN frames while slots are free.
+    fn flush_tun_backlog(&mut self) -> io::Result<()> {
+        while self.tun_in_flight < MAX_TUN_IN_FLIGHT && self.in_flight.iter().any(Option::is_none) {
+            let Some(buf) = self.tun_backlog.pop_front() else {
+                break;
+            };
+            self.submit_tun_write(buf)?;
+        }
+        Ok(())
+    }
+
+    fn submit_tun_write(&mut self, buf: Vec<u8>) -> io::Result<()> {
+        let slot_id = self.alloc_in_flight_slot(buf, MAX_WIRE_DATAGRAM)?;
         self.send_kind[slot_id] = Some(SendKind::Tun);
+        self.tun_in_flight += 1;
         let (ptr, len_u32) = {
             let slot_buf = self.in_flight[slot_id]
                 .as_ref()
@@ -591,7 +636,9 @@ impl UringDriver {
         }
         self.gso_meta[slot_id] = None;
         self.gso_ctx[slot_id] = None;
-        self.send_kind[slot_id] = None;
+        if matches!(self.send_kind[slot_id].take(), Some(SendKind::Tun)) {
+            self.tun_in_flight -= 1;
+        }
     }
 
     /// Rejects any batch that contains two datagrams of the same FEC fate
@@ -1246,6 +1293,15 @@ impl UringDriver {
             if let Err(e) = self.queue_tun_write(pkt) {
                 eprintln!("uring: drop drained tun packet: {e}");
             }
+        }
+        // Frames still held have all their slots in flight, so the next wait
+        // returns as soon as one completes.
+        if let Err(e) = self.flush_tun_backlog() {
+            self.dropped_sends += 1;
+            eprintln!(
+                "uring: drop tun write: {e} (dropped_sends={})",
+                self.dropped_sends
+            );
         }
 
         // SQEs queued above (re-armed recvs, tick sends) are flushed by the
@@ -2112,5 +2168,81 @@ mod tests {
         }
         drop(driver);
         std::thread::sleep(Duration::from_millis(200));
+    }
+
+    /// One released reorder hole can hand over far more frames than there are
+    /// in-flight slots. They must all reach the TUN, in order.
+    #[test]
+    fn uring_tun_burst_larger_than_slot_table_is_written_in_order() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        let _guard = URING_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind idle udp");
+        let (tun, mut reader) = UnixStream::pair().expect("make tun stand-in");
+        reader.set_nonblocking(true).expect("nonblocking reader");
+        let Ok(mut driver) = UringDriver::new(sock.as_raw_fd(), tun.as_raw_fd()) else {
+            eprintln!(
+                "SKIP uring_tun_burst_larger_than_slot_table_is_written_in_order: io_uring unavailable"
+            );
+            return;
+        };
+
+        let total = u32::try_from(SEND_SLOTS * 5 + 7).expect("fits u32");
+        let mut expected = Vec::new();
+        for i in 0..total {
+            driver
+                .queue_tun_write(&i.to_be_bytes())
+                .expect("a burst must not be dropped");
+            expected.extend_from_slice(&i.to_be_bytes());
+        }
+
+        let mut got = Vec::new();
+        let mut buf = [0_u8; 4096];
+        let mut dispatch = TickCountDispatch { ticks: 0 };
+        for _ in 0..200 {
+            driver.poll_once(&mut dispatch).expect("poll_once succeeds");
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            if got.len() >= expected.len() {
+                break;
+            }
+        }
+        assert_eq!(got.len(), expected.len(), "every frame is written");
+        assert!(got == expected, "frames are written in order");
+        assert!(driver.tun_backlog.is_empty());
+        drop(driver);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    #[test]
+    fn uring_tun_backlog_is_bounded() {
+        let _guard = URING_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind idle udp");
+        let (tun_rd, tun_wr) = make_pipe().expect("make tun placeholder pipe");
+        if let Ok(mut driver) = UringDriver::new(sock.as_raw_fd(), tun_rd) {
+            for _ in 0..MAX_TUN_IN_FLIGHT + MAX_TUN_BACKLOG {
+                driver.queue_tun_write(b"x").expect("within the bound");
+            }
+            assert!(driver.queue_tun_write(b"x").is_err());
+            assert_eq!(driver.tun_backlog.len(), MAX_TUN_BACKLOG);
+            drop(driver);
+            std::thread::sleep(Duration::from_millis(200));
+        } else {
+            eprintln!("SKIP uring_tun_backlog_is_bounded: io_uring unavailable");
+        }
+        // SAFETY: `tun_rd` and `tun_wr` are open pipe file descriptors.
+        unsafe {
+            libc::close(tun_rd);
+            libc::close(tun_wr);
+        }
     }
 }
