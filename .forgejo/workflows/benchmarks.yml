@@ -61,6 +61,7 @@ jobs:
           sudo env "PATH=$PATH" \
             RTTS="${{ matrix.rtt }}" \
             LOSSES="0 1 5 10" \
+            RUNS=3 \
             CCS="${{ matrix.cc }}" \
             ASSERT=true \
             OUTPUT_JSON="high-rtt-${{ matrix.rtt }}-${{ matrix.cc }}.json" \
