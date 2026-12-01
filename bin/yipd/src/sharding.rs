@@ -150,7 +150,7 @@ pub fn shard_for_fec_control(payload: &[u8], num_shards: usize) -> Option<usize>
 }
 
 /// Returns true if the outer datagram payload is a peer control frame destined
-/// for Shard 0 (HandshakeInit, HandshakeResp, Gossip, or EncryptedControl).
+/// for Shard 0 (HandshakeInit, HandshakeResp, HandshakeFrag, Gossip, or EncryptedControl).
 #[inline]
 pub fn is_peer_control(payload: &[u8]) -> bool {
     if payload.is_empty() {
@@ -159,6 +159,7 @@ pub fn is_peer_control(payload: &[u8]) -> bool {
     let pt = payload[0];
     pt == crate::handshake::PacketType::HandshakeInit as u8
         || pt == crate::handshake::PacketType::HandshakeResp as u8
+        || pt == crate::handshake::PacketType::HandshakeFrag as u8
         || pt == crate::handshake::PacketType::Gossip as u8
         || pt == crate::handshake::PacketType::EncryptedControl as u8
 }
@@ -1025,11 +1026,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             let dg = &rx_datagrams[i];
                                             let payload = &rx_buffers[i][..dg.len];
 
-                                            let is_peer_control = !payload.is_empty()
-                                                && (payload[0] == crate::handshake::PacketType::HandshakeInit as u8
-                                                    || payload[0] == crate::handshake::PacketType::HandshakeResp as u8
-                                                    || payload[0] == crate::handshake::PacketType::Gossip as u8
-                                                    || payload[0] == crate::handshake::PacketType::EncryptedControl as u8);
+                                            let is_peer_control = is_peer_control(payload);
                                             if shard_id != 0 && is_peer_control {
                                                 if let Some(Some(ref tx)) = tx_channels.first() {
                                                     push_spsc(
@@ -1106,11 +1103,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     if (desc.len as usize) <= s.chunk_size() {
                                         let payload =
                                             s.chunk_slice(desc.addr, desc.len as usize);
-                                        let is_peer_control = !payload.is_empty()
-                                            && (payload[0] == crate::handshake::PacketType::HandshakeInit as u8
-                                                || payload[0] == crate::handshake::PacketType::HandshakeResp as u8
-                                                || payload[0] == crate::handshake::PacketType::Gossip as u8
-                                                || payload[0] == crate::handshake::PacketType::EncryptedControl as u8);
+                                        let is_peer_control = is_peer_control(payload);
                                         if shard_id != 0 && is_peer_control {
                                             if let Some(Some(ref tx)) = tx_channels.first() {
                                                 push_spsc(
@@ -1401,10 +1394,11 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                 ctrl_send_nonce: 0,
                                                 ctrl_replay: yip_crypto::ReplayWindow::new(),
                                             };
-                                            manager.install_established_session(
+                                            manager.install_established_session_at(
                                                 &epoch.peer_pk,
                                                 established,
                                                 epoch.endpoint,
+                                                cached_now_ms,
                                             );
                                         }
                                     }
@@ -2295,10 +2289,11 @@ mod tests {
             "EncryptedControl on worker shard must be forwarded to Shard 0 as PeerDatagram"
         );
 
-        // 2. HandshakeInit, HandshakeResp, and Gossip on worker shard must also be forwarded to Shard 0
+        // 2. HandshakeInit, HandshakeResp, HandshakeFrag, and Gossip on worker shard must also be forwarded to Shard 0
         for pt in [
             crate::handshake::PacketType::HandshakeInit,
             crate::handshake::PacketType::HandshakeResp,
+            crate::handshake::PacketType::HandshakeFrag,
             crate::handshake::PacketType::Gossip,
         ] {
             let dg = vec![pt as u8, 10, 20, 30];

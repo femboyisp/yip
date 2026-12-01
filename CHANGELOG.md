@@ -5,6 +5,12 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+### Fixed
+- **Multi-Shard TLS/REALITY Relay Fallback & Handshake Fragment/Rekey Continuity (`bin/yipd`, #309, #310).**
+  - Updated `tunnel::run` to fall back to the single-shard event loop when `shards > 1` is configured with `rendezvous = tls://...`, `reality://...`, or non-raw transports (and return a clear error if AF_XDP is requested with TLS/REALITY relay-dial), ensuring `relay_client` is spawned instead of entering UDP-only `run_sharded`.
+  - Added `PacketType::HandshakeFrag` to `sharding::is_peer_control` so fragmented ML-KEM-768 handshake/rekey datagrams received on worker shards are forwarded to Shard 0 rather than dropped.
+  - Updated `PeerManager::install_established_session_at` to rotate existing `EpochSet` sessions via `promote_from_rekey` instead of overwriting them, preserving the previous-epoch grace window across worker shards during rekey.
+
 ### Added
 - **OpenZiti & Netmaker Benchmark Contender Integration & Trust-Model Comparison (`crates/yip-bench`, `docs`, #303).**
   - Added `setup_openziti` (`ziti` + `ziti-edge-tunnel`) and `setup_netmaker` (`netmaker`, `nmctl`, `netclient`) to `crates/yip-bench/setup-contenders.sh` and netns lifecycle/telemetry to `contenders-lib.sh`, `run-iperf-compare.sh`, `run-scp-compare.sh`, and `wan/run-wan-bench.sh`.

@@ -1829,6 +1829,17 @@ impl PeerManager {
         established: Established,
         endpoint: Option<SocketAddr>,
     ) {
+        self.install_established_session_at(peer_pk, established, endpoint, 0);
+    }
+
+    /// Directly install or rotate an established session epoch at `now_ms`.
+    pub fn install_established_session_at(
+        &mut self,
+        peer_pk: &[u8; 32],
+        established: Established,
+        endpoint: Option<SocketAddr>,
+        now_ms: u64,
+    ) {
         let idx = match self.peers.iter().position(|p| p.pubkey == *peer_pk) {
             Some(i) => i,
             None => {
@@ -1873,9 +1884,15 @@ impl PeerManager {
         self.peers[idx].session_obf_key = sess_obf;
         self.peers[idx].path.committed(PathKind::Direct);
         self.peers[idx].path_kind = Some(PathKind::Direct);
-        let mut epoch_set = Box::new(crate::epoch::EpochSet::new(dp, 0));
-        epoch_set.set_fec_repair_ratio(self.fec_config.redundancy_pct as f32 / 100.0);
-        self.peers[idx].state = PeerSessionState::Established(epoch_set);
+        let ratio = self.fec_config.redundancy_pct as f32 / 100.0;
+        if let PeerSessionState::Established(ref mut epochs) = self.peers[idx].state {
+            epochs.promote_from_rekey(dp, now_ms);
+            epochs.set_fec_repair_ratio(ratio);
+        } else {
+            let mut epoch_set = Box::new(crate::epoch::EpochSet::new(dp, now_ms));
+            epoch_set.set_fec_repair_ratio(ratio);
+            self.peers[idx].state = PeerSessionState::Established(epoch_set);
+        }
     }
 
     /// Returns the active FEC runtime configuration.

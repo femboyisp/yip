@@ -3755,3 +3755,87 @@ fn test_peer_alias_untrimmed_whitespace_normalization() {
     let err = pm.add_peer(cfg2).expect_err("must reject duplicate alias");
     assert_eq!(err, "duplicate peer alias");
 }
+
+#[test]
+fn test_install_established_session_at_rotates_existing_epoch() {
+    let mut pm = test_peer_manager();
+    let peer_pk = [77u8; 32];
+    let ep: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+
+    let make_established = |seed: u8| {
+        let resp_kp = generate_keypair();
+        let init_kp = generate_keypair();
+        let mut res = Handshake::responder(&resp_kp.private).unwrap();
+        let resp_ek = res.local_pq_ek().unwrap();
+        let mut ini = Handshake::initiator_with_remote_pq_ek(
+            &init_kp.private,
+            &resp_kp.public,
+            resp_ek.as_bytes(),
+        )
+        .unwrap();
+        let m1 = ini.write_message(&[]).unwrap();
+        let _ = res.read_message(&m1).unwrap();
+        let m2 = res.write_message(&[]).unwrap();
+        let _ = ini.read_message(&m2).unwrap();
+        let mut cb = ini.channel_binding();
+        cb[0] ^= seed;
+        let (auth_key, hp_key) = derive_wire_keys(&cb);
+        let (ini_send_k, ini_recv_k) = ini.raw_split_keys();
+        let (init_ctrl, resp_ctrl) = crate::control_codec::derive_control_keys(&auth_key);
+        Established {
+            session: ini.into_session().unwrap(),
+            auth_key,
+            hp_key,
+            raw_send_key: ini_send_k,
+            raw_recv_key: ini_recv_k,
+            ctrl_codec: crate::control_codec::ControlCodec::new(init_ctrl, resp_ctrl),
+            ctrl_send_nonce: 0,
+            ctrl_replay: yip_crypto::ReplayWindow::new(),
+        }
+    };
+
+    let est0 = make_established(1);
+    let tag0 = conn_tag_from_keys(&est0.auth_key, &est0.hp_key);
+    pm.install_established_session_at(&peer_pk, est0, Some(ep), 1_000);
+
+    let idx = pm.peers.iter().position(|p| p.pubkey == peer_pk).unwrap();
+    let initial_epoch = match &pm.peers[idx].state {
+        PeerSessionState::Established(epochs) => {
+            assert_eq!(epochs.epoch(), 1);
+            epochs.epoch()
+        }
+        other => panic!(
+            "expected Established, got {:?}",
+            std::mem::discriminant(other)
+        ),
+    };
+
+    // Re-installing an established session for the same peer must rotate via promote_from_rekey
+    // rather than resetting EpochSet back to epoch 1.
+    let est1 = make_established(2);
+    let tag1 = conn_tag_from_keys(&est1.auth_key, &est1.hp_key);
+    assert_ne!(tag0, tag1);
+    pm.install_established_session_at(&peer_pk, est1, Some(ep), 2_000);
+
+    match &pm.peers[idx].state {
+        PeerSessionState::Established(epochs) => {
+            assert_eq!(
+                epochs.epoch(),
+                initial_epoch + 1,
+                "epoch must increment on rekey rotation"
+            );
+            assert_eq!(epochs.current().conn_tag(), tag1);
+            assert_eq!(
+                epochs.previous.as_ref().map(|dp| dp.conn_tag()),
+                Some(tag0),
+                "previous epoch must remain in grace window"
+            );
+        }
+        other => panic!(
+            "expected Established, got {:?}",
+            std::mem::discriminant(other)
+        ),
+    }
+    assert_eq!(pm.by_tag.get(&tag0), Some(&idx));
+    assert_eq!(pm.by_tag.get(&tag1), Some(&idx));
+}
