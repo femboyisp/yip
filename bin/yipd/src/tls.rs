@@ -1038,7 +1038,7 @@ pub(crate) fn pump<M: TlsDispatch>(
                     }
                 }
             } else if token == TOKEN_TUN {
-                loop {
+                for _ in 0..yip_io::poll::MAX_TUN_READS_PER_WAKE {
                     match read_fd(tun_fd, &mut tun_read_buf) {
                         Ok(0) => break,
                         Ok(n) => {
