@@ -11,6 +11,8 @@ All notable changes to this project are documented here, following
   - Bulk (ARQ) parity is spent in proportion to measured raw loss across packets instead of being rounded up per packet. Raw loss is estimated from packets sent without parity, since loss reported after recovery falls as parity rises and made the controller hunt.
   - Large UDP flows, which have no ARQ, are duplicated under loss up to 5,000 packets/s.
   - On a 1 Gbit/s link at 1 ms RTT (`netem`, single CUBIC stream): 450 to 901 Mbit/s at 0% loss and 455 to about 846 Mbit/s at 1%, with wire bytes per delivered byte falling from 2.2 to 1.1-1.15. With `shards=8` at 50 ms and 0% loss: 246 to 862 Mbit/s.
+- **Flaky DHAT Zero-Allocation Gate (`crates/yip-bench`).**
+  - `zero_alloc_hotpath` runs without the libtest harness, whose own threads could allocate inside a measured region.
 - **Obfuscated TUN Bursts Wrapped More Than Once (`bin/yipd`).**
   - `PeerManager::on_tun_into` obfuscated the whole accumulated egress batch for every packet added to it, so all but the last packet of a TUN burst were undecodable at the peer. Each datagram is now wrapped once. Single CUBIC stream with `obf_psk` on a clean 1 Gbit/s link: about 40 to 893 Mbit/s.
 - **Residual Loss Reaching Inner TCP at WAN Round Trips (`crates/yip-transport`, `bin/yipd`, #312).**
