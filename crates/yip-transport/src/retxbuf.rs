@@ -12,6 +12,7 @@ struct Entry {
     class: FlowClass,
     object_id: u16,
     inserted_ms: u64,
+    last_retx_ms: Option<u64>,
 }
 
 /// Bounded LRU+TTL buffer of sent ciphertext objects, keyed by send-counter.
@@ -70,6 +71,7 @@ impl RetxBuffer {
             existing.class = class;
             existing.object_id = object_id;
             existing.inserted_ms = now_ms;
+            existing.last_retx_ms = None;
             return Some(old);
         }
 
@@ -93,6 +95,7 @@ impl RetxBuffer {
                 class,
                 object_id,
                 inserted_ms: now_ms,
+                last_retx_ms: None,
             },
         );
         self.order.push_back(counter);
@@ -110,6 +113,29 @@ impl RetxBuffer {
             return None;
         }
         Some((&entry.ciphertext, entry.class, entry.object_id))
+    }
+
+    /// Whether `counter` was retransmitted less than `min_gap_ms` ago, so a
+    /// repeated NACK for it must predate that repair's arrival.
+    pub fn recently_retransmitted(&self, counter: u64, now_ms: u64, min_gap_ms: u64) -> bool {
+        self.map
+            .get(&counter)
+            .and_then(|e| e.last_retx_ms)
+            .is_some_and(|at| now_ms.saturating_sub(at) < min_gap_ms)
+    }
+
+    /// Whether `counter` has been retransmitted at all.
+    pub fn was_retransmitted(&self, counter: u64) -> bool {
+        self.map
+            .get(&counter)
+            .is_some_and(|e| e.last_retx_ms.is_some())
+    }
+
+    /// Note that `counter` was retransmitted at `now_ms`.
+    pub fn mark_retransmitted(&mut self, counter: u64, now_ms: u64) {
+        if let Some(e) = self.map.get_mut(&counter) {
+            e.last_retx_ms = Some(now_ms);
+        }
     }
 
     /// Evict all entries whose age exceeds `ttl_ms`.
@@ -155,6 +181,22 @@ mod tests {
         let mut b = RetxBuffer::new(1024, 2000);
         b.put(7, vec![1], FlowClass::Bulk, 0, 0);
         assert!(b.get(7, 3000).is_none(), "expired past ttl");
+    }
+
+    #[test]
+    fn retransmit_spacing_is_tracked_per_counter() {
+        let mut b = RetxBuffer::new(16, 2000);
+        b.put(7, vec![1], FlowClass::Bulk, 1, 0);
+        assert!(!b.recently_retransmitted(7, 100, 50));
+        assert!(!b.was_retransmitted(7));
+        b.mark_retransmitted(7, 100);
+        assert!(b.was_retransmitted(7));
+        assert!(b.recently_retransmitted(7, 149, 50));
+        assert!(!b.recently_retransmitted(7, 150, 50));
+        b.mark_retransmitted(8, 150); // unknown counter: no effect
+        assert!(!b.recently_retransmitted(8, 150, 50));
+        b.put(7, vec![2], FlowClass::Bulk, 2, 160);
+        assert!(!b.recently_retransmitted(7, 160, 50), "new object");
     }
 
     #[test]

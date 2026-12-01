@@ -509,6 +509,8 @@ pub struct PeerManager {
     pub traffic_defense: TrafficDefenseConfig,
     /// Bounded queue for micro-jitter delayed egress datagrams (traffic defense).
     pub scheduled_egress: VecDeque<ScheduledDatagram>,
+    /// Reused scratch for the egress of one TUN packet before it joins the batch.
+    tun_egress_scratch: Vec<EgressDatagram>,
     /// RaptorQ symbol size passed to `DataPlane::new` at every establish site
     /// (3c.1 Task 2). Defaults to `1200` — the pre-3c.1 hardcode, byte-identical
     /// for raw/obf mode. QUIC mode (3c.1 Tasks 4/5) overrides it via
@@ -739,6 +741,7 @@ impl PeerManager {
             cover_traffic_ms: None,
             traffic_defense: TrafficDefenseConfig::default(),
             scheduled_egress: VecDeque::new(),
+            tun_egress_scratch: Vec::new(),
             data_symbol_size: DEFAULT_DATA_SYMBOL_SIZE,
             relay_only,
             rekey_interval_ms: std::env::var("YIP_REKEY_INTERVAL_MS")
@@ -1884,13 +1887,13 @@ impl PeerManager {
         self.peers[idx].session_obf_key = sess_obf;
         self.peers[idx].path.committed(PathKind::Direct);
         self.peers[idx].path_kind = Some(PathKind::Direct);
-        let ratio = self.fec_config.redundancy_pct as f32 / 100.0;
+        let fec_config = self.fec_config;
         if let PeerSessionState::Established(ref mut epochs) = self.peers[idx].state {
             epochs.promote_from_rekey(dp, now_ms);
-            epochs.set_fec_repair_ratio(ratio);
+            epochs.apply_fec_config(&fec_config);
         } else {
             let mut epoch_set = Box::new(crate::epoch::EpochSet::new(dp, now_ms));
-            epoch_set.set_fec_repair_ratio(ratio);
+            epoch_set.apply_fec_config(&fec_config);
             self.peers[idx].state = PeerSessionState::Established(epoch_set);
         }
     }
@@ -1908,10 +1911,9 @@ impl PeerManager {
     /// Dynamically update the FEC configuration across all established sessions.
     pub fn set_fec_config(&mut self, config: crate::control::FecConfig) {
         self.fec_config = config;
-        let ratio = config.redundancy_pct as f32 / 100.0;
         for peer in &mut self.peers {
             if let PeerSessionState::Established(ref mut epochs) = peer.state {
-                epochs.set_fec_repair_ratio(ratio);
+                epochs.apply_fec_config(&config);
             }
         }
     }
@@ -2596,23 +2598,26 @@ impl PeerManager {
 
     /// Seal `inner`, FEC-encode, and write framed datagrams directly into `out`.
     /// Zero-copy ownership transfer avoids cloning and intermediate buffers.
+    /// Append the egress for one TUN packet to `out`, which may already hold a
+    /// burst's earlier packets. Those are finished: obfuscating or jittering them
+    /// again would make them undecodable.
     pub fn on_tun_into(&mut self, inner: &[u8], now_ms: u64, out: &mut Vec<EgressDatagram>) {
-        if self.traffic_defense.jitter_max_ms == 0 && self.scheduled_egress.is_empty() {
-            if self.obf_key.is_none() {
-                self.on_tun_dispatch_into(inner, now_ms, out);
-                return;
-            }
+        let jitter = self.traffic_defense.jitter_max_ms != 0 || !self.scheduled_egress.is_empty();
+        if !jitter && self.obf_key.is_none() {
             self.on_tun_dispatch_into(inner, now_ms, out);
-            self.obf_egress(out);
             return;
         }
 
-        self.on_tun_dispatch_into(inner, now_ms, out);
-        if self.obf_key.is_some() {
-            self.obf_egress_with_jitter(out, now_ms);
-        } else {
-            self.jitter_unobfuscated_egress(out, now_ms);
+        let mut fresh = std::mem::take(&mut self.tun_egress_scratch);
+        fresh.clear();
+        self.on_tun_dispatch_into(inner, now_ms, &mut fresh);
+        match (jitter, self.obf_key.is_some()) {
+            (false, _) => self.obf_egress(&mut fresh),
+            (true, true) => self.obf_egress_with_jitter(&mut fresh, now_ms),
+            (true, false) => self.jitter_unobfuscated_egress(&mut fresh, now_ms),
         }
+        out.append(&mut fresh);
+        self.tun_egress_scratch = fresh;
     }
 
     pub fn on_tun(&mut self, inner: &[u8], now_ms: u64) -> &[EgressDatagram] {

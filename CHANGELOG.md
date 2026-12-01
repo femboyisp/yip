@@ -6,6 +6,22 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Fixed
+- **FEC Overhead on Clean and Low-Loss Links (`crates/yip-transport`, `crates/yip-proto`, `bin/yipd`, #311).**
+  - The default `adaptive` FEC preset no longer pins its nominal 12% as a parity floor on every flow class. With most packets a single symbol, that floor rounded up to sending everything twice, at any loss rate, and never decayed. `low`, `hostile`, `custom` and an explicit `fec_redundancy` still set a floor.
+  - Bulk (ARQ) parity is spent in proportion to measured raw loss across packets instead of being rounded up per packet. Raw loss is estimated from packets sent without parity, since loss reported after recovery falls as parity rises and made the controller hunt.
+  - Large UDP flows, which have no ARQ, are duplicated under loss up to 5,000 packets/s.
+  - On a 1 Gbit/s link at 1 ms RTT (`netem`, single CUBIC stream): 450 to 901 Mbit/s at 0% loss and 455 to about 846 Mbit/s at 1%, with wire bytes per delivered byte falling from 2.2 to 1.1-1.15. With `shards=8` at 50 ms and 0% loss: 246 to 862 Mbit/s.
+- **Flaky DHAT Zero-Allocation Gate (`crates/yip-bench`).**
+  - `zero_alloc_hotpath` runs without the libtest harness, whose own threads could allocate inside a measured region.
+- **Obfuscated TUN Bursts Wrapped More Than Once (`bin/yipd`).**
+  - `PeerManager::on_tun_into` obfuscated the whole accumulated egress batch for every packet added to it, so all but the last packet of a TUN burst were undecodable at the peer. Each datagram is now wrapped once. Single CUBIC stream with `obf_psk` on a clean 1 Gbit/s link: about 40 to 893 Mbit/s.
+- **Residual Loss Reaching Inner TCP at WAN Round Trips (`crates/yip-transport`, `bin/yipd`, #312).**
+  - NACKs are repeated, in pairs, until the packet is delivered (up to four rounds), after any losses not yet reported; previously one lost report or repair lost the packet for good. Losses beyond the 64 that fit in a report go in further reports instead of being dropped.
+  - The sender answers repeated NACKs at most once per round trip and caps repair traffic at 40% of symbols sent, so a congested path is not answered with more load.
+  - The TCP reorder buffer holds a gap for a measured repair round trip (plus two retries) rather than a fixed 25 ms, only while something repairable is outstanding, and can hold a bandwidth-delay product (16,384 packets, was 128). A flow that had a gap let through is held only briefly while its sender recovers.
+  - On paths of 40 ms and up that show no queueing, lossy bulk traffic gets parity up front. Above 150 ms gaps are not held for repair: the wait reads as path delay and ends CUBIC slow start early.
+  - With several shards, control packets reach every shard but data reaches one; the others no longer report that data as lost (which cost 4x wire overhead at `shards=8`), and no shard times itself by another's counters.
+  - Single CUBIC stream, 10% loss: 66-95 to 341-423 Mbit/s at 1 Gbit/s and 50 ms RTT. `run-iperf-compare.sh` (10 ms RTT, no rate cap, 8 shards), IPv4/IPv6: 839/619 to 1564-1836/1602-1740 Mbit/s at 5% loss, 178/181 to 888-1149/54-989 Mbit/s at 10% (one IPv6 run left slow start early). Known limits: inner TCP still retransmits 2-5% of segments in bursts when a lossy link saturates, and at 1 Gbit/s and 300 ms RTT a CUBIC stream at 1-5% loss remains slower than 0.2.0 (faster at 0% loss, and at every loss rate tested on a 200 Mbit/s link).
 - **Multi-Shard TLS/REALITY Relay Fallback & Handshake Fragment/Rekey Continuity (`bin/yipd`, #309, #310).**
   - Updated `tunnel::run` to fall back to the single-shard event loop when `shards > 1` is configured with `rendezvous = tls://...`, `reality://...`, or non-raw transports (and return a clear error if AF_XDP is requested with TLS/REALITY relay-dial), ensuring `relay_client` is spawned instead of entering UDP-only `run_sharded`.
   - Added `PacketType::HandshakeFrag` to `sharding::is_peer_control` so fragmented ML-KEM-768 handshake/rekey datagrams received on worker shards are forwarded to Shard 0 rather than dropped.
@@ -23,6 +39,8 @@ All notable changes to this project are documented here, following
   - Added automatic OS TUN IPv4 address/route setup in `yipd`, `Mesh IPv4` / `allowed_ips` reporting in `yipctl status` and `yipctl peers`, `--node-ipv4` / `--advertise-routes` / `--ipv4-pool` allocation in `yip-ca sign-cert`, and a 3-node `netns` mesh IPv4 + RPF integration test in CI.
 
 ### Changed
+- **Pinned Rust Toolchain (`rust-toolchain.toml`).**
+  - Local hooks and CI now use the same Rust version, so a lint added by a newer stable release cannot fail CI on code that passed locally.
 - **Workspace `v0.2.0` Publish Readiness (`Cargo.toml`).**
   - Removed the version constraint from the internal `yip-verify` `[dev-dependencies]` entry so `cargo publish --workspace` packages and publishes all `v0.2.0` crates cleanly to crates.io.
 - **Benchmark Methodology Transparency Audit and Visual Theme Unification (`crates/yip-bench`, `docs`, `README.md`).**

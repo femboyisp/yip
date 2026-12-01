@@ -583,7 +583,7 @@ Parameters governing userspace Galois Field $GF(2^8)$ Cauchy Reed-Solomon erasur
 
 > [!TIP]
 > **Clever Fox Tip: Dynamic Loss Adaptation**
-> yip doesn't just blast redundant packets blindly. Its Cauchy Reed-Solomon engine continuously gauges link turbulence: on clean links, repair overhead stays at a feather-light 10%, but when packets start disappearing into the void, yip automatically boosts parity output up to 50% to reconstruct your packets without breaking stride.
+> yip doesn't just blast redundant packets blindly. Its Cauchy Reed-Solomon engine continuously gauges link turbulence: on clean links it sends no parity at all for bulk traffic, and when packets start disappearing into the void it repairs them by retransmission, adding parity up front where a repair would take too long.
 
 > [!NOTE]
 > The Cauchy Reed-Solomon FEC engine (`crates/yip-transport/src/fec.rs`) is built into the `yip` transport layer and automatically generates proactive repair symbols adaptively based on real-time link loss. The parameters below document default internal values and planned configuration overrides.
@@ -596,6 +596,8 @@ Parameters governing userspace Galois Field $GF(2^8)$ Cauchy Reed-Solomon erasur
 | `max_repair_ratio` | Float | `0.50` (50%) | `0.0` to `2.0` | Maximum adaptive FEC repair symbol overhead dynamically allocated under extreme packet loss. |
 | `target_loss_fraction` | Float | `0.01` (1%) | `0.00` to `0.20` | Dynamic loss threshold that triggers automatic upward scaling of the FEC repair ratio. |
 | `arq_timeout_ms` | Integer | `30` | `5` to `500` ms | Selective retransmission timeout before unrecoverable erasure blocks request retransmission. |
+| `fec_preset` | String | `adaptive` | `off`, `low`, `adaptive`, `hostile`, `custom` | `adaptive` follows measured loss down to zero parity on a clean link. `low` (5%) and `hostile` (30%) pin that much parity as a floor. |
+| `fec_redundancy` | Integer | *(from preset)* | `0` to `100` (%) | Parity floor, always sent regardless of measured loss. Leave unset for fully adaptive behaviour. |
 
 ---
 

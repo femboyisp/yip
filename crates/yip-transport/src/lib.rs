@@ -55,6 +55,9 @@ pub use lossdetect::LossDetector;
 pub mod retxbuf;
 pub use retxbuf::RetxBuffer;
 
+pub mod rtt;
+pub use rtt::RttEstimator;
+
 pub mod reorder;
 pub use reorder::{
     FlowReorderState, ReorderBuffer, ReorderOutcome, ReorderSlot, MAX_CONCURRENT_TRACKED_FLOWS,
@@ -145,6 +148,8 @@ pub struct Transport {
     /// `1200` (byte-identical to the pre-3c.1 hardcode); QUIC mode (Tasks 4/5)
     /// will pass a different value.
     symbol_size: u16,
+    /// Timestamp of the latest classified packet, pacing duplicate emission.
+    now_ms: u64,
 }
 
 impl Transport {
@@ -152,20 +157,26 @@ impl Transport {
     /// `symbol_size`, applied to every class's [`FlowParams`] in place of the
     /// per-class default from `FlowClass::params()`.
     pub fn new(rules: Vec<PolicyRule>, symbol_size: u16) -> Self {
-        let mut default_ctrl = AdaptiveController::new_for(FlowClass::Default.params());
-        default_ctrl.set_min_ratio(0.0);
         Self {
             classifier: Classifier::new(rules),
             encoder: FecEncoder::new(),
-            controllers: [
-                AdaptiveController::new_for(FlowClass::Realtime.params()),
-                AdaptiveController::new_for(FlowClass::Bulk.params()),
-                default_ctrl,
-                AdaptiveController::new_for(FlowClass::Ack.params()),
-            ],
+            controllers: Self::default_controllers(),
             reassemblers: HashMap::new(),
             symbol_size,
+            now_ms: 0,
         }
+    }
+
+    /// Fresh per-class controllers, indexed by [`class_index`].
+    fn default_controllers() -> [AdaptiveController; 4] {
+        let mut default_ctrl = AdaptiveController::new_for(FlowClass::Default.params());
+        default_ctrl.set_min_ratio(0.0);
+        [
+            AdaptiveController::new_for(FlowClass::Realtime.params()),
+            AdaptiveController::new_for(FlowClass::Bulk.params()),
+            default_ctrl,
+            AdaptiveController::new_for(FlowClass::Ack.params()),
+        ]
     }
 
     /// Reconfigure shard start object id and stride increment for multi-core scaling.
@@ -204,12 +215,12 @@ impl Transport {
         l2: bool,
         now_ms: u64,
     ) -> (FlowClass, Vec<Symbol>) {
-        let class = self.classifier.classify(inner, l2, now_ms);
+        let class = self.classify(inner, l2, now_ms);
         let params = self.params_for(class);
         let source = u32::try_from(ciphertext.len().div_ceil(usize::from(params.symbol_size)))
             .unwrap_or(u32::MAX)
             .max(1);
-        let repair = self.controllers[class_index(class)].repair_count(source);
+        let repair = self.controllers[class_index(class)].next_repair_count(source, self.now_ms);
         let syms = self.encoder.encode(ciphertext, params, repair);
         (class, syms)
     }
@@ -237,6 +248,7 @@ impl Transport {
     /// assert_eq!(class, FlowClass::Default);
     /// ```
     pub fn classify(&mut self, inner: &[u8], l2: bool, now_ms: u64) -> FlowClass {
+        self.now_ms = now_ms;
         self.classifier.classify(inner, l2, now_ms)
     }
 
@@ -262,7 +274,7 @@ impl Transport {
         let source = u32::try_from(ciphertext.len().div_ceil(usize::from(params.symbol_size)))
             .unwrap_or(u32::MAX)
             .max(1);
-        let repair = self.controllers[class_index(class)].repair_count(source);
+        let repair = self.controllers[class_index(class)].next_repair_count(source, self.now_ms);
         self.encoder.encode_scratch(ciphertext, params, repair)
     }
 
@@ -350,12 +362,30 @@ impl Transport {
         self.controllers[class_index(FlowClass::Bulk)].ratio()
     }
 
+    /// Report `lost` of `sent` `class` packets that carried no parity; see
+    /// [`AdaptiveController::observe_unprotected`].
+    pub fn observe_unprotected(&mut self, class: FlowClass, lost: u32, sent: u32) {
+        self.controllers[class_index(class)].observe_unprotected(lost, sent);
+    }
+
+    /// Have ARQ classes protect objects up front on a lossy path instead of
+    /// waiting for repair; see [`AdaptiveController::set_proactive`].
+    pub fn set_proactive(&mut self, proactive: bool) {
+        self.controllers[class_index(FlowClass::Bulk)].set_proactive(proactive);
+    }
+
     /// Dynamically override the repair ratio across all flow class controllers.
     pub fn set_fec_repair_ratio(&mut self, ratio: f32) {
         for c in &mut self.controllers {
             c.set_ratio(ratio);
             c.set_min_ratio(ratio);
         }
+    }
+
+    /// Remove any parity floor set by [`Self::set_fec_repair_ratio`], returning
+    /// every class to its own adaptive controller defaults.
+    pub fn clear_fec_repair_floor(&mut self) {
+        self.controllers = Self::default_controllers();
     }
 
     /// Total count of FEC symbols produced by the encoder.
@@ -656,6 +686,46 @@ mod tests {
             let ratio = t.controllers[class_index(*class)].ratio();
             assert!((ratio - 0.42).abs() < 1e-5);
             assert!((t.controllers[class_index(*class)].min_ratio() - 0.42).abs() < 1e-5);
+        }
+    }
+
+    /// Raw-loss evidence and the proactive switch must reach the Bulk controller.
+    #[test]
+    fn raw_loss_and_proactive_reach_the_bulk_controller() {
+        let mut t = Transport::new(vec![], 1200);
+        t.observe_unprotected(FlowClass::Bulk, 0, 1_000_000);
+        let raw = t.controllers[class_index(FlowClass::Bulk)].raw_loss();
+        assert!(raw < 1e-5, "{raw}");
+        t.observe_unprotected(FlowClass::Bulk, 100_000, 1_000_000);
+
+        t.observe_loss(FlowClass::Bulk, 0.0);
+        t.controllers[class_index(FlowClass::Bulk)].set_ratio(0.0);
+        let ct = vec![0u8; 1000];
+        assert_eq!(t.encode_scratch_with_class(&ct, FlowClass::Bulk).len(), 1);
+        t.set_proactive(true);
+        assert_eq!(t.encode_scratch_with_class(&ct, FlowClass::Bulk).len(), 3);
+        t.set_proactive(false);
+        assert_eq!(t.encode_scratch_with_class(&ct, FlowClass::Bulk).len(), 1);
+    }
+
+    #[test]
+    fn clear_fec_repair_floor_restores_class_defaults() {
+        let mut t = Transport::new(vec![], 1200);
+        t.set_fec_repair_ratio(0.42);
+        t.clear_fec_repair_floor();
+        let fresh = Transport::new(vec![], 1200);
+        for class in [
+            FlowClass::Realtime,
+            FlowClass::Bulk,
+            FlowClass::Default,
+            FlowClass::Ack,
+        ] {
+            let i = class_index(class);
+            assert_eq!(t.controllers[i].ratio(), fresh.controllers[i].ratio());
+            assert_eq!(
+                t.controllers[i].min_ratio(),
+                fresh.controllers[i].min_ratio()
+            );
         }
     }
 

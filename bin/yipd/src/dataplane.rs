@@ -3,14 +3,15 @@
 //! Mutex-free data plane: owns the AEAD session, FEC transport, wire codec,
 //! and auxiliary buffers.  Driven by the epoll event loop in `yip_io::poll`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use yip_crypto::session::ChaCha20Poly1305Cipher;
 use yip_transport::{
-    ControlFrame, FlowClass, LossDetector, PlpmtuController, PmtuManager, RetxBuffer, Transport,
+    ControlFrame, FlowClass, LossDetector, PlpmtuController, PmtuManager, RetxBuffer, RttEstimator,
+    Transport, MAX_NACK,
 };
 use yip_wire::{Codec, WireCodec as _};
 
@@ -42,16 +43,53 @@ pub struct DataPlaneCounters {
 // ── constants (wired into DataPlane::new; tunnel.rs keeps its own copies until
 //    Task 3 replaces the two-thread loop with this DataPlane) ─────────────────
 
-const SENT_LOG_CAPACITY: usize = 16_384;
-const RETX_BUFFER_MAX: usize = 16_384;
+const SENT_LOG_CAPACITY: usize = 32_768;
+// Must cover a repair round trip of sending: 1 Gbit/s of 1400-byte packets for
+// ~360 ms. A NACK for an evicted entry cannot be served.
+const RETX_BUFFER_MAX: usize = 32_768;
 const RETX_BUFFER_TTL_MS: u64 = 2000;
-const RETX_EXTRA_REPAIR: u32 = 4;
+
+// A retransmission is the whole object plus this many repair symbols, so it
+// survives losses of its own. A repeat means the last one did not get through.
+const RETX_REPAIR_FIRST: u32 = 1;
+const RETX_REPAIR_REPEAT: u32 = 2;
+
+// Retransmission budget: at most 2/5 of the symbols originally sent, plus a
+// burst. The inner TCP flow never sees a loss that ARQ repairs, so without a
+// cap a congested bottleneck would be answered with ever more traffic. Past the
+// budget, losses reach TCP and it backs off.
+const RETX_EARN_PER_SYMBOL: u32 = 2;
+const RETX_COST_PER_SYMBOL: u32 = 5;
+const RETX_BUDGET_MAX: u32 = 16_384 * RETX_COST_PER_SYMBOL;
+const RETX_BUDGET_START: u32 = 256 * RETX_COST_PER_SYMBOL;
+
+// NACK repeat interval before the path's round trip is known, and its floor.
+const NACK_RETRY_DEFAULT_MS: u64 = 100;
+const NACK_RETRY_MIN_MS: u64 = 20;
+
+// Round trip above which waiting for a repair costs the inner TCP flow more than
+// sending parity up front, as long as the path has room for it.
+const PROACTIVE_MIN_RTT_MS: u64 = 40;
+
+// Round trip above which a gap is not held open for repair at all. The wait reads
+// as a doubling of path delay, which makes CUBIC leave slow start hundreds of
+// megabits early; on such paths up-front parity carries the load alone.
+const MAX_REPAIR_RTT_MS: u64 = 150;
+
+// Longest a TCP gap is held open for repair, whatever the round trip.
+const MAX_REPAIR_HOLD_MS: u64 = 1_000;
+// Detection grace plus feedback pacing, added to the repair round trips.
+const REPAIR_HOLD_SLACK_MS: u64 = 30;
 
 // How often (in milliseconds of elapsed tunnel time) the ingress side emits
 // a loss-feedback Control packet to the peer.
 const FEEDBACK_INTERVAL_MS: u64 = 30;
 // Minimum interval between gap-triggered immediate loss feedback emissions.
 const MIN_GAP_FEEDBACK_INTERVAL_MS: u64 = 5;
+// The same, when the last emission was full and more losses are waiting.
+const MIN_BACKLOG_FEEDBACK_INTERVAL_MS: u64 = 1;
+// Reports sent in one emission while each is full.
+const MAX_REPORTS_PER_EMISSION: usize = 4;
 
 // How often to sweep the MAC table for expired entries. `tick` fires on every
 // epoll iteration (≥100 Hz), so an unconditional O(n) sweep would scan the whole
@@ -90,6 +128,8 @@ pub struct SentLog {
     capacity: usize,
     map: HashMap<u64, (FlowClass, u16)>,
     order: VecDeque<(u64, FlowClass, u16)>,
+    /// Counters sent without parity, ascending, bounded like `order`.
+    bare: VecDeque<u64>,
 }
 
 impl SentLog {
@@ -98,6 +138,7 @@ impl SentLog {
             capacity,
             map: HashMap::with_capacity(capacity),
             order: VecDeque::with_capacity(capacity),
+            bare: VecDeque::with_capacity(capacity),
         }
     }
 
@@ -109,6 +150,31 @@ impl SentLog {
         }
         self.map.insert(counter, (class, len));
         self.order.push_back((counter, class, len));
+    }
+
+    /// Note that `counter`, a Bulk packet or a feedback report, carries no parity.
+    /// Counters arrive in order except around packets still in the crypto pool.
+    pub fn mark_bare(&mut self, counter: u64) {
+        if self.bare.len() >= self.capacity {
+            self.bare.pop_front();
+        }
+        let at = match self.bare.back() {
+            Some(&last) if last > counter => self.bare.partition_point(|&c| c < counter),
+            _ => self.bare.len(),
+        };
+        self.bare.insert(at, counter);
+    }
+
+    /// Whether `counter` was sent without parity.
+    pub fn is_bare(&self, counter: u64) -> bool {
+        self.bare.binary_search(&counter).is_ok()
+    }
+
+    /// Packets sent without parity with counters in `start..=end`.
+    pub fn count_bare(&self, start: u64, end: u64) -> u32 {
+        let from = self.bare.partition_point(|&c| c < start);
+        let to = self.bare.partition_point(|&c| c <= end);
+        u32::try_from(to.saturating_sub(from)).unwrap_or(u32::MAX)
     }
 
     pub fn get(&self, counter: u64) -> Option<FlowClass> {
@@ -308,6 +374,17 @@ pub struct DataPlane {
     /// Reused scratch for TCP SYN MSS clamping on the egress tunnel dispatch hotpath.
     syn_clamp_buf: Vec<u8>,
     reorder_buffer: yip_transport::reorder::ReorderBuffer,
+    /// Feedback round trip to the peer.
+    rtt: RttEstimator,
+    /// Minimum gap before the next loss-triggered feedback report.
+    gap_feedback_interval_ms: u64,
+    /// Counters the peer has already reported missing, so a repeated NACK is
+    /// not counted as fresh loss. Bounded to `SENT_LOG_CAPACITY`.
+    reported_missing: BTreeSet<u64>,
+    /// Bare losses reported but not yet counted against sent traffic.
+    bare_lost: u32,
+    /// Remaining retransmission budget, in `RETX_COST_PER_SYMBOL` units.
+    retx_budget: u32,
     tun_drained: Vec<Vec<u8>>,
     tun_drained_count: usize,
     tick_tun_drained: Vec<Vec<u8>>,
@@ -342,6 +419,18 @@ fn frame_symbols_with_class_into(
     let symbols = transport.encode_scratch_with_class(ciphertext, class);
     let pkt_wire_len = u16::try_from(ciphertext.len()).unwrap_or(u16::MAX);
     sent_log.insert(counter, class, pkt_wire_len);
+    let source_symbols = symbols
+        .iter()
+        .scan(0, |covered, s| {
+            let more = *covered < ciphertext.len();
+            *covered += s.data.len();
+            Some(more)
+        })
+        .filter(|&more| more)
+        .count();
+    if class == FlowClass::Bulk && symbols.len() == source_symbols {
+        sent_log.mark_bare(counter);
+    }
 
     if class.params().arq {
         if let Some(oid) = symbols.first().map(|s| s.object_id) {
@@ -541,7 +630,11 @@ impl DataPlane {
             peer_addr,
             sent_log: SentLog::new(SENT_LOG_CAPACITY),
             retx: RetxBuffer::new(RETX_BUFFER_MAX, RETX_BUFFER_TTL_MS),
-            detector: LossDetector::new(5, SENT_LOG_CAPACITY),
+            detector: {
+                let mut detector = LossDetector::new(5, SENT_LOG_CAPACITY);
+                detector.set_retry_ms(NACK_RETRY_DEFAULT_MS);
+                detector
+            },
             mac_table: MacTable::new(DEFAULT_MAC_TABLE_CAPACITY, DEFAULT_MAC_TABLE_TTL_MS),
             last_loss_report_high: 0,
             last_feedback_ms: 0,
@@ -569,6 +662,11 @@ impl DataPlane {
             wire_payload_scratch: Vec::new(),
             syn_clamp_buf: Vec::new(),
             reorder_buffer: yip_transport::reorder::ReorderBuffer::default(),
+            rtt: RttEstimator::new(),
+            gap_feedback_interval_ms: MIN_GAP_FEEDBACK_INTERVAL_MS,
+            reported_missing: BTreeSet::new(),
+            bare_lost: 0,
+            retx_budget: RETX_BUDGET_START,
             tun_drained: (0..DRAINED_SCRATCH_CAP)
                 .map(|_| Vec::with_capacity(2048))
                 .collect(),
@@ -608,6 +706,8 @@ impl DataPlane {
                 self.pmtu.on_blackhole_detected();
                 self.pmtu.update_confirmed_symbol_size(floor);
                 self.consecutive_blackhole_intervals = 0;
+                self.rtt.reset();
+                self.detector.set_retry_ms(NACK_RETRY_DEFAULT_MS);
             }
             self.peer_addr = addr;
         }
@@ -618,9 +718,16 @@ impl DataPlane {
         self.transport.bulk_repair_ratio()
     }
 
-    /// Dynamically override the FEC repair ratio across transport controllers.
-    pub fn set_fec_repair_ratio(&mut self, ratio: f32) {
-        self.transport.set_fec_repair_ratio(ratio);
+    /// Apply `config`'s parity floor, or drop back to fully adaptive parity when
+    /// it has none (see [`yip_proto::control::FecConfig::parity_floor_pct`]).
+    ///
+    /// A fresh session already starts fully adaptive, so `None` is only an
+    /// effective change when a floor had been set earlier.
+    pub fn apply_fec_config(&mut self, config: &yip_proto::control::FecConfig) {
+        match config.parity_floor_pct() {
+            Some(pct) => self.transport.set_fec_repair_ratio(f32::from(pct) / 100.0),
+            None => self.transport.clear_fec_repair_floor(),
+        }
     }
 
     /// Total count of FEC symbols produced and transmitted.
@@ -685,6 +792,21 @@ impl DataPlane {
         now_ms: u64,
         out: &mut Vec<yip_io::poll::EgressDatagram>,
     ) {
+        let before = out.len();
+        self.seal_and_frame(inner, now_ms, out);
+        let symbols = u32::try_from(out.len().saturating_sub(before)).unwrap_or(u32::MAX);
+        self.retx_budget = self
+            .retx_budget
+            .saturating_add(symbols.saturating_mul(RETX_EARN_PER_SYMBOL))
+            .min(RETX_BUDGET_MAX);
+    }
+
+    fn seal_and_frame(
+        &mut self,
+        inner: &[u8],
+        now_ms: u64,
+        out: &mut Vec<yip_io::poll::EgressDatagram>,
+    ) {
         if self.l2 {
             if let Some(src_mac) = source_mac_from_ethernet_frame(inner) {
                 self.mac_table
@@ -704,6 +826,7 @@ impl DataPlane {
                 Ok(c) => c,
                 Err(_) => return,
             };
+            self.rtt.on_send(counter, now_ms);
             let inner_len = effective_inner.len();
             if inner_len.saturating_add(16) <= MAX_OUTBOUND_LEN {
                 let mut task = EncryptTask {
@@ -794,6 +917,7 @@ impl DataPlane {
             Ok(c) => c,
             Err(_) => return,
         };
+        self.rtt.on_send(counter, now_ms);
         frame_symbols_into(
             &mut self.transport,
             &mut self.sent_log,
@@ -900,7 +1024,7 @@ impl DataPlane {
                     None => {
                         if (class == FlowClass::Bulk || class == FlowClass::Default)
                             && now_ms.saturating_sub(self.last_feedback_ms)
-                                >= MIN_GAP_FEEDBACK_INTERVAL_MS
+                                >= self.gap_feedback_interval_ms
                             && self.detector.has_expired_pending(now_ms)
                             && self.emit_feedback_into_scratch(now_ms)
                         {
@@ -1009,6 +1133,7 @@ impl DataPlane {
                     }
                 }
 
+                self.refresh_reorder_hold();
                 self.tun_drained_count = 0;
                 let inner = &self.inner_scratch;
                 let l2 = self.l2;
@@ -1025,7 +1150,7 @@ impl DataPlane {
                 });
 
                 let has_fb = if (class == FlowClass::Bulk || class == FlowClass::Default)
-                    && now_ms.saturating_sub(self.last_feedback_ms) >= MIN_GAP_FEEDBACK_INTERVAL_MS
+                    && now_ms.saturating_sub(self.last_feedback_ms) >= self.gap_feedback_interval_ms
                     && self.detector.has_expired_pending(now_ms)
                 {
                     self.emit_feedback_into_scratch(now_ms)
@@ -1079,8 +1204,7 @@ impl DataPlane {
 
                 // Authentication succeeded: notify the detector that we saw this
                 // control counter and that it is immediately resolved.
-                self.detector.on_seen(counter, now_ms);
-                self.detector.on_delivered(counter);
+                self.detector.on_control(counter, now_ms);
 
                 // Decode the ControlFrame.
                 let frame = match ControlFrame::decode(&self.control_scratch) {
@@ -1095,6 +1219,13 @@ impl DataPlane {
 
                 match frame {
                     ControlFrame::Feedback(report) => {
+                        // Reports reach every shard, but a counter only means
+                        // something to the shard whose sequence it belongs to.
+                        let own_high = self.is_own_counter(report.high_counter);
+                        if own_high {
+                            self.on_feedback_rtt(report.high_counter, now_ms);
+                        }
+
                         // Attribute missing counters to flow classes and size buckets via the sent-log.
                         let mut missing_rt: u32 = 0;
                         let mut missing_bulk: u32 = 0;
@@ -1102,8 +1233,16 @@ impl DataPlane {
                         let mut missing_large: u32 = 0;
                         let mut missing_small: u32 = 0;
                         let mut unmapped_missing: u32 = 0;
+                        let mut missing_bare: u32 = 0;
 
                         for &c in &report.missing {
+                            // A repeated NACK asks again; it is not new loss.
+                            if !self.reported_missing.insert(c) {
+                                continue;
+                            }
+                            if self.sent_log.is_bare(c) {
+                                missing_bare = missing_bare.saturating_add(1);
+                            }
                             if let Some(&(class, len)) = self.sent_log.map.get(&c) {
                                 match class {
                                     FlowClass::Realtime => {
@@ -1129,14 +1268,20 @@ impl DataPlane {
                             }
                         }
 
+                        while self.reported_missing.len() > SENT_LOG_CAPACITY {
+                            self.reported_missing.pop_first();
+                        }
+
+                        let mut sent_bare: u32 = 0;
                         let (sent_rt, sent_bulk, sent_default, sent_large, sent_small) =
-                            if report.high_counter > self.last_loss_report_high {
+                            if own_high && report.high_counter > self.last_loss_report_high {
                                 let start = if self.last_loss_report_high == 0 {
                                     self.sent_log.order.front().map(|(c, _, _)| *c).unwrap_or(0)
                                 } else {
                                     self.last_loss_report_high.saturating_add(1)
                                 };
                                 self.last_loss_report_high = report.high_counter;
+                                sent_bare = self.sent_log.count_bare(start, report.high_counter);
                                 let window_counts = self
                                     .sent_log
                                     .count_classes_in_range(start, report.high_counter);
@@ -1244,6 +1389,14 @@ impl DataPlane {
                                 .observe_loss(FlowClass::Default, frac_default.max(channel_loss));
                         }
 
+                        // A window may name losses from earlier ones; carry what
+                        // exceeds it rather than discard the evidence.
+                        self.bare_lost = self.bare_lost.saturating_add(missing_bare);
+                        let lost = self.bare_lost.min(sent_bare);
+                        self.bare_lost -= lost;
+                        self.transport
+                            .observe_unprotected(FlowClass::Bulk, lost, sent_bare);
+
                         // Size-differential MTU blackhole loss detection (RFC 8899 §5.2):
                         // Distinguishes size-dependent loss (large drops while small succeeds)
                         // from uniform link or congestion loss where all sizes drop symmetrically.
@@ -1275,7 +1428,17 @@ impl DataPlane {
                         // retransmit buffer and the class has ARQ enabled.
                         self.retx_scratch.clear();
 
+                        // A NACK repeated sooner than a repair could have landed
+                        // is the receiver guarding against a lost report.
+                        let min_gap_ms = self.rtt.srtt_ms().unwrap_or(0).saturating_mul(3) / 4;
+
                         for &missing_counter in &report.missing {
+                            if self
+                                .retx
+                                .recently_retransmitted(missing_counter, now_ms, min_gap_ms)
+                            {
+                                continue;
+                            }
                             let retx_entry = self
                                 .retx
                                 .get(missing_counter, now_ms)
@@ -1288,13 +1451,31 @@ impl DataPlane {
                                 continue;
                             }
 
+                            let extra_repair = if self.retx.was_retransmitted(missing_counter) {
+                                RETX_REPAIR_REPEAT
+                            } else {
+                                RETX_REPAIR_FIRST
+                            };
+                            let source = u32::try_from(
+                                ct.len()
+                                    .div_ceil(usize::from(self.transport.symbol_size()).max(1)),
+                            )
+                            .unwrap_or(u32::MAX);
+                            let cost = source
+                                .saturating_add(extra_repair)
+                                .saturating_mul(RETX_COST_PER_SYMBOL);
+                            let Some(left) = self.retx_budget.checked_sub(cost) else {
+                                break;
+                            };
+                            self.retx_budget = left;
+                            self.retx.mark_retransmitted(missing_counter, now_ms);
+
                             // Count this retransmit for observability.
                             self.arq_retx_count = self.arq_retx_count.saturating_add(1);
 
                             // Generate fresh repair symbols with the original object_id.
                             let repair_syms =
-                                self.transport
-                                    .repair_object(&ct, cls, oid, RETX_EXTRA_REPAIR);
+                                self.transport.repair_object(&ct, cls, oid, extra_repair);
 
                             // Frame and collect all repair datagrams.
                             for sym in &repair_syms {
@@ -1342,6 +1523,7 @@ impl DataPlane {
                                 return Outcome::None;
                             }
                         };
+                        self.rtt.on_send(sealed.counter, now_ms);
                         self.retx_scratch.clear();
                         let mut pkt = Vec::with_capacity(1 + 8 + sealed.ciphertext.len());
                         pkt.push(PacketType::Control as u8);
@@ -1413,6 +1595,7 @@ impl DataPlane {
             self.syn_clamp_buf.shrink_to(SCRATCH_BUFFER_MAX_CAP);
         }
 
+        self.refresh_reorder_hold();
         self.tick_tun_drained_count = 0;
         let tick_drained = &mut self.tick_tun_drained;
         let tick_drained_count = &mut self.tick_tun_drained_count;
@@ -1458,7 +1641,7 @@ impl DataPlane {
         }
 
         // ── gap-triggered loss feedback emission ───────────────────────────────
-        if now_ms.saturating_sub(self.last_feedback_ms) >= MIN_GAP_FEEDBACK_INTERVAL_MS
+        if now_ms.saturating_sub(self.last_feedback_ms) >= self.gap_feedback_interval_ms
             && self.detector.has_expired_pending(now_ms)
             && self.emit_feedback_into_scratch(now_ms)
         {
@@ -1484,6 +1667,7 @@ impl DataPlane {
                         return None;
                     }
                 };
+                self.rtt.on_send(sealed.counter, now_ms);
                 if self.tick_scratch.is_empty() {
                     self.tick_scratch.push(yip_io::poll::EgressDatagram {
                         fate: 0,
@@ -1491,6 +1675,7 @@ impl DataPlane {
                         bytes: Vec::new(),
                     });
                 }
+                self.tick_scratch.truncate(1);
                 let dg = &mut self.tick_scratch[0];
                 dg.dst = self.peer_addr;
                 dg.bytes.clear();
@@ -1509,6 +1694,56 @@ impl DataPlane {
         }
     }
 
+    /// How long a TCP gap is worth holding open for the peer to repair: the
+    /// first repair round, plus two retries in case a NACK or repair is lost.
+    fn repair_hold_ms(&self) -> u64 {
+        let floor = yip_transport::reorder::DEFAULT_REORDER_DEADLINE_MS;
+        if self.too_long_to_repair() {
+            return floor;
+        }
+        match (self.rtt.srtt_ms(), self.rtt.upper_ms()) {
+            (Some(srtt), Some(upper)) => srtt
+                .saturating_add(upper.max(NACK_RETRY_MIN_MS).saturating_mul(2))
+                .saturating_add(REPAIR_HOLD_SLACK_MS)
+                .clamp(floor, MAX_REPAIR_HOLD_MS),
+            _ => floor,
+        }
+    }
+
+    fn too_long_to_repair(&self) -> bool {
+        self.rtt.min_ms().is_some_and(|m| m > MAX_REPAIR_RTT_MS)
+    }
+
+    /// Hold gaps for a full repair only while something repairable is missing.
+    /// Otherwise the hole was lost before the tunnel (or given up on), no repair
+    /// is coming, and the inner TCP sender should hear about it promptly.
+    fn refresh_reorder_hold(&mut self) {
+        let hold = if self.detector.has_outstanding() {
+            self.repair_hold_ms()
+        } else {
+            yip_transport::reorder::DEFAULT_REORDER_DEADLINE_MS
+        };
+        self.reorder_buffer.set_deadline_ms(hold);
+    }
+
+    /// Whether `counter` belongs to this shard's send sequence.
+    fn is_own_counter(&self, counter: u64) -> bool {
+        let stride = self.session.stride().max(1);
+        counter % stride == self.session.send_counter() % stride
+    }
+
+    /// Take a round-trip sample, then retune the NACK retry timer and whether
+    /// to protect bulk traffic ahead of loss.
+    fn on_feedback_rtt(&mut self, high_counter: u64, now_ms: u64) {
+        self.rtt.on_feedback(high_counter, now_ms);
+        if let Some(upper) = self.rtt.upper_ms() {
+            self.detector.set_retry_ms(upper.max(NACK_RETRY_MIN_MS));
+        }
+        let long_path = self.rtt.min_ms().is_some_and(|m| m >= PROACTIVE_MIN_RTT_MS);
+        self.transport
+            .set_proactive(long_path && self.rtt.has_headroom());
+    }
+
     /// Construct and seal a `ControlFrame::Feedback` packet into `tick_scratch`.
     fn emit_feedback_into_scratch(&mut self, now_ms: u64) -> bool {
         self.last_feedback_ms = now_ms;
@@ -1522,40 +1757,53 @@ impl DataPlane {
             FEEDBACK_INTERVAL_MS
         };
 
-        // Build the report from the current detector state.
-        let report = self.detector.report(now_ms);
-        let frame = ControlFrame::Feedback(report);
-        let report_bytes = frame.encode();
+        self.gap_feedback_interval_ms = MIN_BACKLOG_FEEDBACK_INTERVAL_MS;
+        let mut built = 0;
+        while built < MAX_REPORTS_PER_EMISSION {
+            // Build the report from the current detector state.
+            let report = self.detector.report(now_ms);
+            let full = report.missing.len() >= MAX_NACK;
+            let report_bytes = ControlFrame::Feedback(report).encode();
 
-        // Seal the report. The counter comes from the unified session sequence;
-        // the peer's detector will call on_seen for it.
-        let sealed = match self.session.seal(&report_bytes) {
-            Ok(s) => s,
-            Err(_) => {
-                self.counters
-                    .tick_seal_errors
-                    .fetch_add(1, Ordering::Relaxed);
-                return false;
+            // Seal the report. The counter comes from the unified session sequence;
+            // the peer's detector will call on_seen for it.
+            let sealed = match self.session.seal(&report_bytes) {
+                Ok(s) => s,
+                Err(_) => {
+                    self.counters
+                        .tick_seal_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+            };
+
+            self.rtt.on_send(sealed.counter, now_ms);
+            self.sent_log.mark_bare(sealed.counter);
+
+            // Build:  [type:1][counter:8be][ciphertext] into a reused tick-scratch
+            // entry (allocated once, then just cleared/refilled).
+            if self.tick_scratch.len() <= built {
+                self.tick_scratch.push(yip_io::poll::EgressDatagram {
+                    fate: 0,
+                    dst: self.peer_addr,
+                    bytes: Vec::new(),
+                });
             }
-        };
+            let dg = &mut self.tick_scratch[built];
+            dg.dst = self.peer_addr;
+            dg.bytes.clear();
+            dg.bytes.push(PacketType::Control as u8);
+            dg.bytes.extend_from_slice(&sealed.counter.to_be_bytes());
+            dg.bytes.extend_from_slice(&sealed.ciphertext);
+            built += 1;
 
-        // Build:  [type:1][counter:8be][ciphertext] into the single reused
-        // tick-scratch entry (allocated once, then just cleared/refilled).
-        if self.tick_scratch.is_empty() {
-            self.tick_scratch.push(yip_io::poll::EgressDatagram {
-                fate: 0,
-                dst: self.peer_addr,
-                bytes: Vec::new(),
-            });
+            if !full {
+                self.gap_feedback_interval_ms = MIN_GAP_FEEDBACK_INTERVAL_MS;
+                break;
+            }
         }
-        let dg = &mut self.tick_scratch[0];
-        dg.dst = self.peer_addr;
-        dg.bytes.clear();
-        dg.bytes.push(PacketType::Control as u8);
-        dg.bytes.extend_from_slice(&sealed.counter.to_be_bytes());
-        dg.bytes.extend_from_slice(&sealed.ciphertext);
-
-        true
+        self.tick_scratch.truncate(built);
+        built > 0
     }
 
     /// Drain any pending packets (e.g. flushed due to expired reorder deadlines).
@@ -2318,6 +2566,58 @@ mod tests {
     }
 
     #[test]
+    fn sent_log_tracks_bare_packets() {
+        let mut log = SentLog::new(4);
+        assert_eq!(log.count_bare(0, 100), 0);
+        for c in [2, 5, 6, 9] {
+            log.mark_bare(c);
+        }
+        assert!(log.is_bare(5));
+        assert!(!log.is_bare(4));
+        assert_eq!(log.count_bare(2, 9), 4, "inclusive");
+        assert_eq!(log.count_bare(3, 8), 2);
+        assert_eq!(log.count_bare(8, 3), 0, "inverted range");
+        log.mark_bare(12);
+        assert!(!log.is_bare(2), "oldest evicted at capacity");
+        assert_eq!(log.count_bare(0, 100), 4);
+        log.mark_bare(11);
+        assert!(
+            log.is_bare(11) && log.is_bare(12),
+            "late counter keeps order"
+        );
+        assert_eq!(log.count_bare(11, 12), 2);
+    }
+
+    /// Only packets without repair symbols reveal the raw loss rate.
+    #[test]
+    fn only_unprotected_packets_are_logged_as_bare() {
+        // 1400-byte IPv4 TCP segments: Bulk, two symbols each.
+        let mut inner = vec![0u8; 1400];
+        inner[0] = 0x45;
+        inner[2..4].copy_from_slice(&1400u16.to_be_bytes());
+        inner[9] = 6;
+        inner[32] = 5 << 4;
+        inner[33] = 0x10;
+
+        let (mut a, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+        for _ in 0..200 {
+            a.transport.observe_loss(FlowClass::Bulk, 0.0);
+        }
+        let mut out = Vec::new();
+        a.on_tun_into(&inner, 1, &mut out);
+        assert_eq!(out.len(), 2, "two source symbols, no parity");
+        assert_eq!(a.sent_log.bare.len(), 1);
+
+        a.transport.set_fec_repair_ratio(1.0);
+        out.clear();
+        a.on_tun_into(&inner, 2, &mut out);
+        assert!(out.len() > 2);
+        assert_eq!(a.sent_log.bare.len(), 1, "protected: not logged");
+        assert!(a.emit_feedback_into_scratch(100));
+        assert_eq!(a.sent_log.bare.len(), 2, "feedback is always bare");
+    }
+
+    #[test]
     fn sent_log_binary_search_under_churn_with_wrapped_ring() {
         let mut log = SentLog::new(10);
         // Insert 25 monotonic counters (1..=25). This forces the VecDeque to wrap around its ring buffer.
@@ -2380,6 +2680,228 @@ mod tests {
                 default: 0,
             }
         );
+    }
+
+    /// Deliver a feedback report from `b` to `a`, returning how many datagrams
+    /// `a` answers with.
+    fn feed_report(
+        a: &mut DataPlane,
+        b: &mut DataPlane,
+        high_counter: u64,
+        missing: Vec<u64>,
+        now_ms: u64,
+    ) -> usize {
+        let frame = ControlFrame::Feedback(yip_transport::LossReport {
+            delivered_count: 0,
+            high_counter,
+            missing,
+        });
+        let sealed = b.session.seal(&frame.encode()).unwrap();
+        let mut dg = vec![PacketType::Control as u8];
+        dg.extend_from_slice(&sealed.counter.to_be_bytes());
+        dg.extend_from_slice(&sealed.ciphertext);
+        match a.on_udp_datagram(&dg, now_ms) {
+            Outcome::Send(pkts) => pkts.len(),
+            _ => 0,
+        }
+    }
+
+    /// Queue `count` one-symbol Bulk objects for retransmission.
+    fn stock_retx(a: &mut DataPlane, count: u64, now_ms: u64) {
+        for c in 0..count {
+            let oid = u16::try_from(c).unwrap().saturating_add(1);
+            a.sent_log.insert(c, FlowClass::Bulk, 1000);
+            a.retx
+                .put(c, vec![0xA5; 1000], FlowClass::Bulk, oid, now_ms);
+        }
+    }
+
+    /// #312: a NACK repeated to survive report loss must not be answered twice
+    /// while the first repair is in flight, but must be once it is overdue.
+    #[test]
+    fn repeated_nack_is_answered_once_per_round_trip() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        stock_retx(&mut a, 2, 0);
+        a.rtt.on_send(1, 0);
+        // Round trip of 100 ms, and the first NACK for counter 0.
+        assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 100), 2, "k=1 + 1");
+        assert_eq!(a.rtt.srtt_ms(), Some(100));
+        assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 110), 0);
+        assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 174), 0);
+        assert_eq!(
+            feed_report(&mut a, &mut b, 1, vec![0], 175),
+            3,
+            "overdue repair is re-sent with more protection"
+        );
+        assert_eq!(a.arq_retx_count, 2);
+    }
+
+    /// A repeated NACK is a request, not evidence of more loss.
+    #[test]
+    fn repeated_nack_does_not_inflate_measured_loss() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        stock_retx(&mut a, 100, 0);
+        feed_report(&mut a, &mut b, 99, vec![7], 10);
+        let after_first = a.bulk_repair_ratio();
+        for i in 0..20u64 {
+            let c = 100 + i;
+            a.sent_log.insert(c, FlowClass::Bulk, 1000);
+            feed_report(&mut a, &mut b, c, vec![7], 20 + i);
+        }
+        assert!(
+            a.bulk_repair_ratio() < after_first,
+            "parity must decay while nothing new is lost"
+        );
+    }
+
+    /// Repair traffic is bounded by traffic sent, so a congested path is not
+    /// answered with ever more load.
+    #[test]
+    fn retransmissions_stop_at_the_budget_and_resume_as_it_is_earned() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let nacks = 64;
+        stock_retx(&mut a, 2_000, 0);
+        let mut sent = 0;
+        for i in 0..20u64 {
+            let missing = (i * nacks..(i + 1) * nacks).collect();
+            sent += feed_report(&mut a, &mut b, 1_999, missing, 1 + i);
+        }
+        assert_eq!(
+            sent,
+            usize::try_from(RETX_BUDGET_START / RETX_COST_PER_SYMBOL).unwrap(),
+            "exactly the starting budget"
+        );
+        assert_eq!(feed_report(&mut a, &mut b, 1_999, vec![1_990], 50), 0);
+
+        // Five datagrams sent earn two repair symbols: one retransmission.
+        let mut out = Vec::new();
+        let mut inner = vec![0u8; 60];
+        inner[0] = 0x45;
+        while out.len() < 5 {
+            a.on_tun_into(&inner, 60, &mut out);
+        }
+        assert_eq!(feed_report(&mut a, &mut b, 1_999, vec![1_990], 70), 2);
+    }
+
+    /// Gaps wait for a repair round trip only while one could be coming.
+    #[test]
+    fn reorder_hold_follows_rtt_only_while_something_is_repairable() {
+        let floor = yip_transport::reorder::DEFAULT_REORDER_DEADLINE_MS;
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.refresh_reorder_hold();
+        assert_eq!(a.reorder_buffer.deadline_ms(), floor);
+
+        a.detector.on_seen(0, 0);
+        a.detector.on_delivered(0);
+        a.detector.on_seen(2, 0);
+        a.detector.on_delivered(2);
+        a.refresh_reorder_hold();
+        assert_eq!(
+            a.reorder_buffer.deadline_ms(),
+            floor,
+            "round trip not yet known"
+        );
+
+        a.rtt.on_send(1, 0);
+        feed_report(&mut a, &mut b, 1, vec![], 50);
+        a.refresh_reorder_hold();
+        // srtt 50, var 25 -> upper 150; 50 + 2 * 150 + slack.
+        assert_eq!(
+            a.reorder_buffer.deadline_ms(),
+            350 + REPAIR_HOLD_SLACK_MS,
+            "repair plus two retries"
+        );
+
+        a.detector.on_delivered(1);
+        a.refresh_reorder_hold();
+        assert_eq!(a.reorder_buffer.deadline_ms(), floor, "nothing to wait for");
+    }
+
+    /// The hold is capped, and not applied at all past the longest round trip
+    /// worth waiting out.
+    #[test]
+    fn reorder_hold_has_limits() {
+        let floor = yip_transport::reorder::DEFAULT_REORDER_DEADLINE_MS;
+        for (min, then, want) in [
+            (MAX_REPAIR_RTT_MS, 3_000, MAX_REPAIR_HOLD_MS),
+            (MAX_REPAIR_RTT_MS + 1, 3_000, floor),
+        ] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            a.rtt.on_send(1, 0);
+            feed_report(&mut a, &mut b, 1, vec![], min);
+            a.rtt.on_send(2, min + 1);
+            feed_report(&mut a, &mut b, 2, vec![], min + 1 + then);
+            assert_eq!(a.repair_hold_ms(), want, "minimum round trip {min} ms");
+        }
+    }
+
+    /// More losses than one report carries go out together; more than one
+    /// emission carries shortens the wait for the next.
+    #[test]
+    fn loss_backlog_sends_several_reports_at_once() {
+        let per_emission = u64::try_from(MAX_NACK * MAX_REPORTS_PER_EMISSION).unwrap();
+        for (holes, reports, interval) in [
+            (1, 1, MIN_GAP_FEEDBACK_INTERVAL_MS),
+            (100, 2, MIN_GAP_FEEDBACK_INTERVAL_MS),
+            (
+                per_emission + 1,
+                MAX_REPORTS_PER_EMISSION,
+                MIN_BACKLOG_FEEDBACK_INTERVAL_MS,
+            ),
+        ] {
+            let (mut a, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+            for c in [0, holes + 1] {
+                a.detector.on_seen(c, 0);
+                a.detector.on_delivered(c);
+            }
+            assert!(a.emit_feedback_into_scratch(10));
+            assert_eq!(a.tick_scratch.len(), reports, "{holes} holes");
+            assert_eq!(a.gap_feedback_interval_ms, interval, "{holes} holes");
+        }
+    }
+
+    /// Feedback is broadcast to every shard. One shard's counters say nothing
+    /// about another's round trip or loss window.
+    #[test]
+    fn feedback_about_another_shards_counters_is_not_used_for_timing() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_shard(1, 4);
+        b.set_shard(0, 4);
+        a.rtt.on_send(5, 0);
+        a.sent_log.insert(5, FlowClass::Bulk, 1000);
+
+        feed_report(&mut a, &mut b, 8_002, vec![], 30);
+        assert_eq!(a.rtt.srtt_ms(), None);
+        assert_eq!(a.last_loss_report_high, 0);
+
+        feed_report(&mut a, &mut b, 5, vec![], 50);
+        assert_eq!(a.rtt.srtt_ms(), Some(50));
+        assert_eq!(a.last_loss_report_high, 5);
+    }
+
+    /// #311: the stock FEC config must not pin parity on a clean link.
+    #[test]
+    fn default_fec_config_lets_clean_link_parity_reach_zero() {
+        let (mut a, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let adaptive = yip_proto::control::FecConfig::default();
+        a.apply_fec_config(&adaptive);
+        for _ in 0..200 {
+            a.transport.observe_loss(FlowClass::Bulk, 0.0);
+        }
+        assert_eq!(a.bulk_repair_ratio(), 0.0);
+
+        let hostile = yip_proto::control::FecPreset::Hostile.default_config();
+        a.apply_fec_config(&hostile);
+        for _ in 0..200 {
+            a.transport.observe_loss(FlowClass::Bulk, 0.0);
+        }
+        assert!((a.bulk_repair_ratio() - 0.30).abs() < 1e-6, "pinned floor");
+
+        a.apply_fec_config(&adaptive);
+        for _ in 0..200 {
+            a.transport.observe_loss(FlowClass::Bulk, 0.0);
+        }
+        assert_eq!(a.bulk_repair_ratio(), 0.0, "floor lifted again");
     }
 
     #[test]

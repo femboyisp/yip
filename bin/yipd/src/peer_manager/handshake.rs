@@ -441,7 +441,7 @@ impl PeerManager {
                     self.egress.extend(out.iter().cloned());
                 }
                 let mut epoch_set = Box::new(crate::epoch::EpochSet::new(dp, now_ms));
-                epoch_set.set_fec_repair_ratio(self.fec_config.redundancy_pct as f32 / 100.0);
+                epoch_set.apply_fec_config(&self.fec_config);
                 self.peers[idx].state = PeerSessionState::Established(epoch_set);
                 self.record_new_epoch(idx);
                 self.metrics.record_handshake_success();
@@ -545,7 +545,7 @@ impl PeerManager {
                     self.egress.extend(out.iter().cloned());
                 }
                 let mut epoch_set = Box::new(crate::epoch::EpochSet::new(dp, now_ms));
-                epoch_set.set_fec_repair_ratio(self.fec_config.redundancy_pct as f32 / 100.0);
+                epoch_set.apply_fec_config(&self.fec_config);
                 self.peers[idx].state = PeerSessionState::Established(epoch_set);
                 self.record_new_epoch(idx);
                 self.metrics.record_handshake_success();

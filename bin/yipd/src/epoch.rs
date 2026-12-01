@@ -155,10 +155,10 @@ impl EpochSet {
         self.current.bulk_repair_ratio()
     }
 
-    pub fn set_fec_repair_ratio(&mut self, ratio: f32) {
-        self.current.set_fec_repair_ratio(ratio);
+    pub fn apply_fec_config(&mut self, config: &yip_proto::control::FecConfig) {
+        self.current.apply_fec_config(config);
         if let Some(ref mut n) = self.next {
-            n.dp.set_fec_repair_ratio(ratio);
+            n.dp.apply_fec_config(config);
         }
     }
 

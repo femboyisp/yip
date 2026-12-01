@@ -3,6 +3,45 @@
 
 use crate::FlowParams;
 
+/// Sustained ceiling on whole-packet duplicates per second for a non-ARQ flow
+/// class without a parity floor (bulk-sized UDP).
+///
+/// A one-symbol object can only be protected by sending it twice. That is cheap
+/// insurance for a modest UDP stream, but doubling a line-rate stream that has
+/// no congestion control turns loss into more loss.
+const MAX_DUPLICATES_PER_SEC: f64 = 5_000.0;
+
+/// The same for an ARQ class on a long path with headroom, where TCP backs off
+/// if the duplicates are too much. Bounds CPU cost, not link load.
+const MAX_PROACTIVE_PER_SEC: f64 = 40_000.0;
+
+/// Burst allowance for either ceiling, as seconds of it.
+const DUPLICATE_BURST_SECS: f64 = 0.010;
+
+/// Long-run loss at which an ARQ class on a long path protects every object...
+const PROACTIVE_MIN_LOSS: f64 = 0.0025;
+
+/// ...and at which it does so twice over: at 10% loss one duplicate still leaves
+/// 1% of packets waiting out a repair.
+const PROACTIVE_DOUBLE_LOSS: f64 = 0.04;
+
+/// Packets over which the raw loss estimate is averaged. Beyond it, history is
+/// scaled back to fit, so the estimate forgets in proportion to traffic, not time.
+const RAW_LOSS_WINDOW: f64 = 2_000.0;
+
+/// Loss assumed before any is measured, as `(lost, sent)` packets: 1%, with
+/// enough weight to protect a connection's first round trips on a long path and
+/// little enough that a clean link disproves it in a few hundred packets.
+const RAW_LOSS_PRIOR: (f64, f64) = (4.0, 400.0);
+
+/// While protecting proactively, one object in this many goes out bare. Loss is
+/// reported after recovery, so bare packets are the only view of the raw rate.
+const PROBE_INTERVAL: u32 = 128;
+
+/// The same at [`PROACTIVE_DOUBLE_LOSS`], where a bare object is so likely to be
+/// lost that probing as often would leak more loss than protection lets through.
+const PROBE_INTERVAL_HIGH_LOSS: u32 = 1_024;
+
 /// Tracks and adjusts the proactive repair ratio for one flow class.
 #[derive(Debug, Clone)]
 pub struct AdaptiveController {
@@ -14,6 +53,50 @@ pub struct AdaptiveController {
     loss_velocity: f32,
     initialized: bool,
     arq: bool,
+    /// `(lost, sent)` over recent packets sent without parity.
+    raw_loss: (f64, f64),
+    /// Objects since the last bare probe.
+    since_probe: u32,
+    /// Fractional repair symbols earned but not yet emitted (ARQ classes).
+    parity_credit: f64,
+    /// Paces duplicates of small objects.
+    duplicates: TokenBucket,
+    /// Whether an ARQ class should protect objects up front rather than wait for
+    /// repair; see [`AdaptiveController::set_proactive`].
+    proactive: bool,
+}
+
+/// A millisecond-granular token bucket.
+#[derive(Debug, Clone)]
+struct TokenBucket {
+    per_ms: f64,
+    burst: f64,
+    tokens: f64,
+    refilled_ms: u64,
+}
+
+impl TokenBucket {
+    fn new(per_sec: f64) -> Self {
+        let burst = per_sec * DUPLICATE_BURST_SECS;
+        Self {
+            per_ms: per_sec / 1000.0,
+            burst,
+            tokens: burst,
+            refilled_ms: 0,
+        }
+    }
+
+    fn take(&mut self, n: u32, now_ms: u64) -> bool {
+        let elapsed = u32::try_from(now_ms.saturating_sub(self.refilled_ms)).unwrap_or(u32::MAX);
+        self.refilled_ms = self.refilled_ms.max(now_ms);
+        self.tokens = (self.tokens + f64::from(elapsed) * self.per_ms).min(self.burst);
+        let want = f64::from(n);
+        if self.tokens < want {
+            return false;
+        }
+        self.tokens -= want;
+        true
+    }
 }
 
 impl AdaptiveController {
@@ -34,6 +117,15 @@ impl AdaptiveController {
             loss_velocity: 0.0,
             initialized: false,
             arq: params.arq,
+            raw_loss: RAW_LOSS_PRIOR,
+            since_probe: 0,
+            parity_credit: 0.0,
+            duplicates: TokenBucket::new(if params.arq {
+                MAX_PROACTIVE_PER_SEC
+            } else {
+                MAX_DUPLICATES_PER_SEC
+            }),
+            proactive: false,
         }
     }
 
@@ -58,6 +150,14 @@ impl AdaptiveController {
     /// Dynamically set the minimum ratio floor.
     pub fn set_min_ratio(&mut self, min_ratio: f32) {
         self.min_ratio = min_ratio.clamp(0.0, 1.0);
+    }
+
+    /// Set whether an ARQ class should protect each object up front once loss is
+    /// seen. Worth its overhead only where a repair takes long enough to read as
+    /// path delay to the inner TCP sender, and the path can absorb the load.
+    /// No effect on other classes.
+    pub fn set_proactive(&mut self, proactive: bool) {
+        self.proactive = proactive;
     }
 
     /// The current minimum ratio floor.
@@ -86,6 +186,7 @@ impl AdaptiveController {
         self.prev_loss = 0.0;
         self.loss_velocity = 0.0;
         self.initialized = false;
+        self.raw_loss = RAW_LOSS_PRIOR;
     }
 
     /// Update from an observed loss fraction (0.0..=1.0).
@@ -150,6 +251,25 @@ impl AdaptiveController {
         }
     }
 
+    /// Fold in `lost` of `sent` packets that carried no parity.
+    ///
+    /// [`Self::observe_loss`] sees loss left over after recovery, which falls as
+    /// parity rises; steering parity by it alone makes it hunt. Packets sent bare
+    /// show what the link itself is doing.
+    pub fn observe_unprotected(&mut self, lost: u32, sent: u32) {
+        let lost = lost.min(sent);
+        self.raw_loss.0 += f64::from(lost);
+        self.raw_loss.1 += f64::from(sent);
+        let scale = (RAW_LOSS_WINDOW / self.raw_loss.1).min(1.0);
+        self.raw_loss.0 *= scale;
+        self.raw_loss.1 *= scale;
+    }
+
+    /// Estimated loss rate of the link before any recovery.
+    pub fn raw_loss(&self) -> f64 {
+        self.raw_loss.0 / self.raw_loss.1
+    }
+
     /// How many repair symbols to emit for an object with `source_symbols` source symbols.
     ///
     /// Returns `0` when `ratio` has decayed to zero (clean link) or when a singleton
@@ -178,6 +298,65 @@ impl AdaptiveController {
             let n = u32::try_from(raw as i64).unwrap_or(u32::MAX);
             n.max(1)
         }
+    }
+
+    /// Repair symbols to emit for the next object, spending parity in proportion
+    /// to [`Self::ratio`] across objects rather than rounding each one up.
+    ///
+    /// Most tunnelled packets are one- or two-symbol objects, where rounding a
+    /// 5% ratio up to one symbol costs 50-100% of the wire. Three cases:
+    ///
+    /// - ARQ classes accumulate fractional credit, so a 5% ratio costs 5%, and
+    ///   spend no more than the raw loss rate. An object sent without
+    ///   parity is still recoverable by retransmission. The exception is
+    ///   [`Self::set_proactive`].
+    /// - A non-ARQ class with a floor (`Realtime`, `Ack`, or an operator-set
+    ///   floor) has no fallback, so every object keeps its parity.
+    /// - A non-ARQ class without one (`Default`) protects one-symbol objects once
+    ///   loss is seen, up to `MAX_DUPLICATES_PER_SEC`.
+    pub fn next_repair_count(&mut self, source_symbols: u32, now_ms: u64) -> u32 {
+        if source_symbols == 0 {
+            return 0;
+        }
+        if self.arq {
+            if self.proactive && self.raw_loss() >= PROACTIVE_MIN_LOSS {
+                let (want, probe_interval) = if self.raw_loss() >= PROACTIVE_DOUBLE_LOSS {
+                    (2, PROBE_INTERVAL_HIGH_LOSS)
+                } else {
+                    (1, PROBE_INTERVAL)
+                };
+                self.since_probe += 1;
+                if self.since_probe >= probe_interval {
+                    self.since_probe = 0;
+                    return 0;
+                }
+                if self.duplicates.take(want, now_ms) {
+                    return want.max(self.repair_count(source_symbols));
+                }
+            }
+            if self.ratio <= f32::EPSILON {
+                self.parity_credit = 0.0;
+                return 0;
+            }
+            let ratio = if self.initialized {
+                f64::from(self.ratio).min(self.raw_loss().max(f64::from(self.min_ratio)))
+            } else {
+                f64::from(self.ratio)
+            };
+            self.parity_credit += f64::from(source_symbols) * ratio;
+            let mut n = 0;
+            // 1e-6 absorbs f32->f64 rounding (0.2f32 * 5 summing to 0.99999...).
+            while self.parity_credit >= 1.0 - 1e-6 {
+                self.parity_credit -= 1.0;
+                n += 1;
+            }
+            return n;
+        }
+        let guaranteed = self.repair_count(source_symbols);
+        if guaranteed > 0 || self.ratio <= f32::EPSILON {
+            return guaranteed;
+        }
+        u32::from(self.duplicates.take(1, now_ms))
     }
 }
 
@@ -210,6 +389,216 @@ mod tests {
         // at the initial 5% ratio, 100 source symbols -> at least a few repair
         assert!(c.repair_count(100) >= 1);
         assert!(c.repair_count(0) == 0 || c.repair_count(0) >= 1); // never panics on zero
+    }
+
+    fn emitted(c: &mut AdaptiveController, k: u32, objects: u32) -> u32 {
+        (0..objects).map(|_| c.next_repair_count(k, 0)).sum()
+    }
+
+    #[test]
+    fn arq_parity_is_proportional_for_small_objects() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        for (ratio, k, want) in [
+            (0.05, 1, 50),
+            (0.05, 2, 100),
+            (0.10, 1, 100),
+            (0.30, 1, 300),
+        ] {
+            c.set_ratio(ratio);
+            let got = emitted(&mut c, k, 1000);
+            assert!(
+                got.abs_diff(want) <= 1,
+                "ratio {ratio} k {k}: want ~{want} repair symbols per 1000 objects, got {got}"
+            );
+        }
+    }
+
+    #[test]
+    fn arq_parity_is_spread_evenly_not_bunched() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        c.set_ratio(0.20);
+        let seq: Vec<u32> = (0..10).map(|_| c.next_repair_count(1, 0)).collect();
+        assert_eq!(seq, [0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn arq_parity_credit_is_dropped_once_the_link_is_clean() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        c.set_ratio(0.9);
+        assert_eq!(c.next_repair_count(1, 0), 0);
+        c.set_ratio(0.0);
+        assert_eq!(c.next_repair_count(1, 0), 0);
+        c.set_ratio(0.1);
+        assert_eq!(
+            c.next_repair_count(1, 0),
+            0,
+            "credit must not survive a clean spell"
+        );
+    }
+
+    /// A report covering a handful of packets turns one loss into a 25% spike.
+    /// That must not buy a burst of parity for a link losing 1%.
+    #[test]
+    fn arq_parity_tracks_raw_loss_not_spikes() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        let mut sent = 0;
+        for i in 0..2_000u32 {
+            let lost = u32::from(i % 25 == 0);
+            c.observe_loss(if lost == 1 { 0.25 } else { 0.0 });
+            c.observe_unprotected(lost, 4); // 1% on average
+            if i >= 200 {
+                sent += emitted(&mut c, 1, 100);
+            }
+        }
+        let pct = f64::from(sent) / (1_800.0 * 100.0) * 100.0;
+        assert!(pct < 2.0, "1% loss must not cost {pct:.1}% parity");
+    }
+
+    #[test]
+    fn raw_loss_starts_at_the_prior_converges_and_forgets() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        assert!((c.raw_loss() - 0.01).abs() < 1e-9);
+        c.observe_unprotected(0, 0);
+        assert!((c.raw_loss() - 0.01).abs() < 1e-9, "no evidence, no change");
+        for _ in 0..100 {
+            c.observe_unprotected(10, 100);
+        }
+        assert!((c.raw_loss() - 0.10).abs() < 0.005, "{}", c.raw_loss());
+        for _ in 0..100 {
+            c.observe_unprotected(0, 100);
+        }
+        assert!(c.raw_loss() < 0.001, "{}", c.raw_loss());
+        c.observe_unprotected(900, 100);
+        assert!(c.raw_loss() <= 1.0, "lost is capped at sent");
+    }
+
+    #[test]
+    fn arq_parity_honours_an_operator_floor_on_a_clean_link() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        c.set_ratio(0.30);
+        c.set_min_ratio(0.30);
+        for _ in 0..200 {
+            c.observe_loss(0.0);
+        }
+        assert!(emitted(&mut c, 1, 1000).abs_diff(300) <= 1);
+    }
+
+    /// The window holds exactly its size in packets: the prior is forgotten in
+    /// proportion to what displaces it.
+    #[test]
+    fn raw_loss_window_is_a_fixed_number_of_packets() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        c.observe_unprotected(0, 1_600); // fills the 2000-packet window exactly
+        assert!((c.raw_loss() - 4.0 / 2_000.0).abs() < 1e-9);
+        c.observe_unprotected(0, 2_000); // history is now half of 4000
+        assert!((c.raw_loss() - 4.0 / 4_000.0).abs() < 1e-9);
+        c.observe_unprotected(100, 1_000); // (2 + 100) of 3000
+        assert!((c.raw_loss() - 102.0 / 3_000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn reset_forgets_raw_loss() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        c.observe_unprotected(1_000, 1_000);
+        c.reset();
+        assert!((c.raw_loss() - 0.01).abs() < 1e-9);
+    }
+
+    #[test]
+    fn proactive_arq_protects_objects_once_lossy() {
+        let lossy = |per_mille: u32| {
+            let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+            c.set_proactive(true);
+            c.observe_loss(0.0);
+            for _ in 0..100 {
+                c.observe_unprotected(per_mille, 1_000);
+            }
+            c.set_ratio(0.0); // residual loss is nil: raw loss alone decides
+            c
+        };
+        let objects = 2 * PROBE_INTERVAL;
+        assert_eq!(emitted(&mut lossy(0), 1, objects), 0, "clean link");
+        assert_eq!(emitted(&mut lossy(2), 1, objects), 0, "below the threshold");
+        assert_eq!(
+            emitted(&mut lossy(10), 1, objects),
+            objects - 2,
+            "two probes"
+        );
+        assert_eq!(emitted(&mut lossy(39), 1, objects), objects - 2);
+        assert_eq!(
+            emitted(&mut lossy(50), 1, 150),
+            300,
+            "twice over, rarely probed"
+        );
+
+        let mut c = lossy(10);
+        assert!(
+            emitted(&mut c, 1, 10_000) < 600,
+            "past the ceiling, parity is proportional again"
+        );
+        c.set_proactive(false);
+        assert_eq!(emitted(&mut lossy(0), 1, 100), 0);
+        c.set_ratio(0.1);
+        assert!(
+            c.next_repair_count(1, 10_000) + c.next_repair_count(1, 10_000) <= 1,
+            "off: proportional"
+        );
+    }
+
+    /// Protection that works must not talk itself out of existence: residual
+    /// loss near zero says nothing about the raw rate.
+    #[test]
+    fn proactive_protection_is_stable_under_its_own_success() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        c.set_proactive(true);
+        for _ in 0..50 {
+            c.observe_unprotected(20, 1_000);
+        }
+        for ms in 0..2_000 {
+            c.observe_loss(0.0); // everything recovered
+            let sent: u32 = emitted_at(&mut c, 1, 10, ms);
+            assert!(sent >= 8, "protection lapsed at {ms} ms: {sent}/10");
+        }
+    }
+
+    fn emitted_at(c: &mut AdaptiveController, k: u32, objects: u32, ms: u64) -> u32 {
+        (0..objects).map(|_| c.next_repair_count(k, ms)).sum()
+    }
+
+    #[test]
+    fn floor_classes_protect_every_object() {
+        for class in [FlowClass::Realtime, FlowClass::Ack] {
+            let mut c = AdaptiveController::new_for(class.params());
+            assert_eq!(emitted(&mut c, 1, 1000), 1000, "{class:?}");
+        }
+    }
+
+    #[test]
+    fn lossy_udp_is_duplicated_only_up_to_the_rate_ceiling() {
+        let mut c = AdaptiveController::new_for(FlowClass::Default.params());
+        assert_eq!(c.next_repair_count(1, 0), 0, "clean link: no duplication");
+        c.observe_loss(0.05);
+        assert_eq!(
+            emitted(&mut c, 1, 1000),
+            50,
+            "one burst at a single instant"
+        );
+        // 10 packets/ms offered against a 5/ms ceiling.
+        let mut got = 0;
+        for ms in 1..=100 {
+            for _ in 0..10 {
+                got += c.next_repair_count(1, ms);
+            }
+        }
+        assert_eq!(got, 500);
+        // 4 packets/ms is under it: all protected.
+        got = 0;
+        for ms in 101..=200 {
+            for _ in 0..4 {
+                got += c.next_repair_count(1, ms);
+            }
+        }
+        assert_eq!(got, 400);
     }
 
     #[test]
