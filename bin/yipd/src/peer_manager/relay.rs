@@ -135,7 +135,27 @@ impl PeerManager {
             self.peers[idx].relay = true;
         }
 
-        if payload[0] == PacketType::HandshakeInit as u8 {
+        if payload[0] == PacketType::HandshakeFrag as u8 {
+            // Every relayed datagram comes from the server's address: tell the
+            // senders' fragments apart by node instead.
+            let sender = SocketAddr::new(std::net::Ipv6Addr::from(src_node).into(), 0);
+            let full = match self
+                .handshake_reassembler
+                .process_datagram_from(Some(sender), payload)
+            {
+                Ok(Some(full)) => full,
+                _ => return DispatchOut::None,
+            };
+            match full.first() {
+                Some(&t) if t == PacketType::HandshakeInit as u8 => {
+                    self.relayed_handshake_init(idx, &full, now_ms)
+                }
+                Some(&t) if t == PacketType::HandshakeResp as u8 => {
+                    self.relayed_handshake_resp(idx, &full, now_ms)
+                }
+                _ => DispatchOut::None,
+            }
+        } else if payload[0] == PacketType::HandshakeInit as u8 {
             self.relayed_handshake_init(idx, payload, now_ms)
         } else if payload[0] == PacketType::HandshakeResp as u8 {
             self.relayed_handshake_resp(idx, payload, now_ms)
@@ -664,6 +684,86 @@ mod tests {
     use crate::peer_manager::testutil::*;
     use ed25519_dalek::SigningKey;
     use yip_crypto::generate_keypair;
+
+    /// The fragments of `full`, as the relay delivers them from `src`.
+    fn relayed_fragments(src: &yip_crypto::Keypair, full: &[u8], id: u32) -> Vec<Vec<u8>> {
+        let frags = yip_wire::fragment::chunk_handshake_datagram(full, 600, id);
+        assert!(frags.len() > 1, "the handshake must actually be fragmented");
+        frags.into_iter().map(|f| relay_deliver(src, f)).collect()
+    }
+
+    /// Responder `R` and two initiators that reach it only through the relay.
+    fn relay_responder() -> (PeerManager, Vec<(yip_crypto::Keypair, Vec<u8>)>) {
+        let kp_r = generate_keypair();
+        let initiators: Vec<_> = (0..2)
+            .map(|_| {
+                let kp = generate_keypair();
+                let payload = crate::handshake::frame_init_payload(&[]);
+                let (_, init) =
+                    HandshakeState::start_initiator(&kp.private, &kp_r.public, &payload).unwrap();
+                (kp, init)
+            })
+            .collect();
+        let peers: Vec<PeerConfig> = initiators
+            .iter()
+            .map(|(kp, _)| PeerConfig {
+                public_key: kp.public,
+                endpoint: None,
+                alias: None,
+                kem: None,
+                pq_public_key: None,
+            })
+            .collect();
+        let (pm, _) = pm_with_mock_rdv(&kp_r, &peers);
+        (pm, initiators)
+    }
+
+    /// A hello too large for one datagram (one carrying a membership
+    /// certificate) is fragmented over the relay as well.
+    #[test]
+    fn a_fragmented_init_through_the_relay_is_answered() {
+        let (mut pm, initiators) = relay_responder();
+        let (kp, init) = &initiators[0];
+        let frags = relayed_fragments(kp, init, 7);
+        let (last, first) = frags.split_last().unwrap();
+        for f in first {
+            assert!(matches!(pm.on_udp(mock_server(), f, 0), DispatchOut::None));
+        }
+        assert!(has_relayed_handshake_resp(&pm.on_udp(
+            mock_server(),
+            last,
+            0
+        )));
+        assert!(established_tag(&pm, 0).is_some());
+        assert!(pm.peers[0].relay);
+    }
+
+    /// Two peers' fragments share the relay's address, and may share an id.
+    #[test]
+    fn relayed_fragments_of_two_peers_are_not_mixed() {
+        let (mut pm, initiators) = relay_responder();
+        let frags: Vec<_> = initiators
+            .iter()
+            .map(|(kp, init)| relayed_fragments(kp, init, 7))
+            .collect();
+        for (a, b) in frags[0].iter().zip(&frags[1]) {
+            let _ = pm.on_udp(mock_server(), a, 0);
+            let _ = pm.on_udp(mock_server(), b, 0);
+        }
+        assert!(established_tag(&pm, 0).is_some());
+        assert!(established_tag(&pm, 1).is_some());
+    }
+
+    /// Nothing is kept for a sender that is not a known peer.
+    #[test]
+    fn relayed_fragments_of_an_unknown_peer_are_dropped() {
+        let (mut pm, initiators) = relay_responder();
+        let stranger = generate_keypair();
+        for f in relayed_fragments(&stranger, &initiators[0].1, 7) {
+            assert!(matches!(pm.on_udp(mock_server(), &f, 0), DispatchOut::None));
+        }
+        assert!(established_tag(&pm, 0).is_none());
+    }
 
     /// Relay-path counterpart of
     /// `stale_replayed_cold_start_init_does_not_hijack_endpoint`: the same
