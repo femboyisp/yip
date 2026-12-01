@@ -353,11 +353,12 @@ identities = [bytes.fromhex(tok) for tok in hex_tokens]
 cmd = ["tshark", "-r", "-", "-Y", "udp", "-T", "fields", "-e", "udp.payload"]
 # Read from a pipe: a confined tshark (Ubuntu's AppArmor profile) may be refused
 # a capture file under /tmp.
-with open(pcap_file, "rb") as capture:
-    res = subprocess.run(cmd, stdin=capture, stdout=subprocess.PIPE, text=True, check=True)
+with open(pcap_file, "rb") as f:
+    capture = f.read()
+res = subprocess.run(cmd, input=capture, stdout=subprocess.PIPE, check=True)
 
 packets = []
-for line in res.stdout.strip().splitlines():
+for line in res.stdout.decode().splitlines():
     line = line.strip().replace(":", "")
     if line:
         packets.append(bytes.fromhex(line))
