@@ -150,7 +150,7 @@ pub fn shard_for_fec_control(payload: &[u8], num_shards: usize) -> Option<usize>
 }
 
 /// Returns true if the outer datagram payload is a peer control frame destined
-/// for Shard 0 (HandshakeInit, HandshakeResp, Gossip, or EncryptedControl).
+/// for Shard 0 (HandshakeInit, HandshakeResp, HandshakeFrag, Gossip, or EncryptedControl).
 #[inline]
 pub fn is_peer_control(payload: &[u8]) -> bool {
     if payload.is_empty() {

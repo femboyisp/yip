@@ -1884,12 +1884,13 @@ impl PeerManager {
         self.peers[idx].session_obf_key = sess_obf;
         self.peers[idx].path.committed(PathKind::Direct);
         self.peers[idx].path_kind = Some(PathKind::Direct);
+        let ratio = self.fec_config.redundancy_pct as f32 / 100.0;
         if let PeerSessionState::Established(ref mut epochs) = self.peers[idx].state {
             epochs.promote_from_rekey(dp, now_ms);
-            epochs.set_fec_repair_ratio(self.fec_config.redundancy_pct as f32 / 100.0);
+            epochs.set_fec_repair_ratio(ratio);
         } else {
             let mut epoch_set = Box::new(crate::epoch::EpochSet::new(dp, now_ms));
-            epoch_set.set_fec_repair_ratio(self.fec_config.redundancy_pct as f32 / 100.0);
+            epoch_set.set_fec_repair_ratio(ratio);
             self.peers[idx].state = PeerSessionState::Established(epoch_set);
         }
     }
