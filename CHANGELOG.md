@@ -39,6 +39,8 @@ All notable changes to this project are documented here, following
   - Added automatic OS TUN IPv4 address/route setup in `yipd`, `Mesh IPv4` / `allowed_ips` reporting in `yipctl status` and `yipctl peers`, `--node-ipv4` / `--advertise-routes` / `--ipv4-pool` allocation in `yip-ca sign-cert`, and a 3-node `netns` mesh IPv4 + RPF integration test in CI.
 
 ### Changed
+- **Pinned Rust Toolchain (`rust-toolchain.toml`).**
+  - Local hooks and CI now use the same Rust version, so a lint added by a newer stable release cannot fail CI on code that passed locally.
 - **Workspace `v0.2.0` Publish Readiness (`Cargo.toml`).**
   - Removed the version constraint from the internal `yip-verify` `[dev-dependencies]` entry so `cargo publish --workspace` packages and publishes all `v0.2.0` crates cleanly to crates.io.
 - **Benchmark Methodology Transparency Audit and Visual Theme Unification (`crates/yip-bench`, `docs`, `README.md`).**

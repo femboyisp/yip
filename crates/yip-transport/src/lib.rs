@@ -689,6 +689,25 @@ mod tests {
         }
     }
 
+    /// Raw-loss evidence and the proactive switch must reach the Bulk controller.
+    #[test]
+    fn raw_loss_and_proactive_reach_the_bulk_controller() {
+        let mut t = Transport::new(vec![], 1200);
+        t.observe_unprotected(FlowClass::Bulk, 0, 1_000_000);
+        let raw = t.controllers[class_index(FlowClass::Bulk)].raw_loss();
+        assert!(raw < 1e-5, "{raw}");
+        t.observe_unprotected(FlowClass::Bulk, 100_000, 1_000_000);
+
+        t.observe_loss(FlowClass::Bulk, 0.0);
+        t.controllers[class_index(FlowClass::Bulk)].set_ratio(0.0);
+        let ct = vec![0u8; 1000];
+        assert_eq!(t.encode_scratch_with_class(&ct, FlowClass::Bulk).len(), 1);
+        t.set_proactive(true);
+        assert_eq!(t.encode_scratch_with_class(&ct, FlowClass::Bulk).len(), 3);
+        t.set_proactive(false);
+        assert_eq!(t.encode_scratch_with_class(&ct, FlowClass::Bulk).len(), 1);
+    }
+
     #[test]
     fn clear_fec_repair_floor_restores_class_defaults() {
         let mut t = Transport::new(vec![], 1200);

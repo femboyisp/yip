@@ -1803,11 +1803,7 @@ impl DataPlane {
             }
         }
         self.tick_scratch.truncate(built);
-        if built == 0 {
-            return false;
-        }
-
-        true
+        built > 0
     }
 
     /// Drain any pending packets (e.g. flushed due to expired reorder deadlines).

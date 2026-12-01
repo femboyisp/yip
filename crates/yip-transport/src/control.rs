@@ -25,8 +25,8 @@ const PROACTIVE_MIN_LOSS: f64 = 0.0025;
 /// 1% of packets waiting out a repair.
 const PROACTIVE_DOUBLE_LOSS: f64 = 0.04;
 
-/// Packets over which the raw loss estimate is averaged. Once exceeded, history
-/// is halved, so the estimate forgets in proportion to traffic, not time.
+/// Packets over which the raw loss estimate is averaged. Beyond it, history is
+/// scaled back to fit, so the estimate forgets in proportion to traffic, not time.
 const RAW_LOSS_WINDOW: f64 = 2_000.0;
 
 /// Loss assumed before any is measured, as `(lost, sent)` packets: 1%, with
@@ -260,10 +260,9 @@ impl AdaptiveController {
         let lost = lost.min(sent);
         self.raw_loss.0 += f64::from(lost);
         self.raw_loss.1 += f64::from(sent);
-        while self.raw_loss.1 > RAW_LOSS_WINDOW {
-            self.raw_loss.0 /= 2.0;
-            self.raw_loss.1 /= 2.0;
-        }
+        let scale = (RAW_LOSS_WINDOW / self.raw_loss.1).min(1.0);
+        self.raw_loss.0 *= scale;
+        self.raw_loss.1 *= scale;
     }
 
     /// Estimated loss rate of the link before any recovery.
@@ -354,7 +353,7 @@ impl AdaptiveController {
             return n;
         }
         let guaranteed = self.repair_count(source_symbols);
-        if guaranteed > 0 || source_symbols > 1 || self.ratio <= f32::EPSILON {
+        if guaranteed > 0 || self.ratio <= f32::EPSILON {
             return guaranteed;
         }
         u32::from(self.duplicates.take(1, now_ms))
@@ -482,6 +481,19 @@ mod tests {
             c.observe_loss(0.0);
         }
         assert!(emitted(&mut c, 1, 1000).abs_diff(300) <= 1);
+    }
+
+    /// The window holds exactly its size in packets: the prior is forgotten in
+    /// proportion to what displaces it.
+    #[test]
+    fn raw_loss_window_is_a_fixed_number_of_packets() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        c.observe_unprotected(0, 1_600); // fills the 2000-packet window exactly
+        assert!((c.raw_loss() - 4.0 / 2_000.0).abs() < 1e-9);
+        c.observe_unprotected(0, 2_000); // history is now half of 4000
+        assert!((c.raw_loss() - 4.0 / 4_000.0).abs() < 1e-9);
+        c.observe_unprotected(100, 1_000); // (2 + 100) of 3000
+        assert!((c.raw_loss() - 102.0 / 3_000.0).abs() < 1e-9);
     }
 
     #[test]
