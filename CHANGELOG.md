@@ -6,6 +6,14 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Fixed
+- **Truncated TCP Streams on Close (`crates/yip-io`).**
+  - `tun_offload::split_gro` copied `FIN` onto every segment of a TSO burst instead of the last, so a receiver could see end-of-stream early, lose the rest of the data and reset the connection.
+- **Sharding With Obfuscation, Rendezvous or Mesh Membership (`bin/yipd`, #318, #319).**
+  - `shards > 1` with `obf_psk`, `rendezvous` or a mesh certificate now runs on one shard, with a note, instead of failing to establish. These need control-plane state that only shard 0 holds.
+- **Crypto Workers (`bin/yipd`, #320).**
+  - The last packets of a TUN burst no longer wait in the outbound pool for the next burst, idle workers park instead of spinning, and inbound packets are opened inline. `crypto_workers=4` on one shard: 12 to 900 Mbit/s single-stream on a 1 Gbit/s link.
+- **Test and CI Integrity (`crates/yip-io`, `bin/yipd`, CI, #321, #322, #323).**
+  - The AF_XDP poll test no longer closes a descriptor another test may own. Privileged CI steps fail when a test piped through `tee` fails. `run-netns-mesh-ipv4.sh` configures real certificates, and `run-arq-integrity.sh` drives a TCP flow and checks data integrity, ARQ retransmissions (new `yip_arq_retransmits_total` metric) and inner TCP retransmissions.
 - **FEC Overhead on Clean and Low-Loss Links (`crates/yip-transport`, `crates/yip-proto`, `bin/yipd`, #311).**
   - The default `adaptive` FEC preset no longer pins its nominal 12% as a parity floor on every flow class. With most packets a single symbol, that floor rounded up to sending everything twice, at any loss rate, and never decayed. `low`, `hostile`, `custom` and an explicit `fec_redundancy` still set a floor.
   - Bulk (ARQ) parity is spent in proportion to measured raw loss across packets instead of being rounded up per packet. Raw loss is estimated from packets sent without parity, since loss reported after recovery falls as parity rises and made the controller hunt.

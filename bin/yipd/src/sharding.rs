@@ -1285,6 +1285,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                 &mut gso,
                             );
                         });
+                        manager.finish_tun(cached_now_ms, &mut egress_batch);
                         if !egress_batch.is_empty() {
                             let send_fd = if let Some(first_dg) = egress_batch.first() {
                                 select_egress_socket(
@@ -1456,6 +1457,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                 }
                             }
                         }
+                        manager.finish_tun(cached_now_ms, &mut egress_batch);
                         if !egress_batch.is_empty() {
                             let send_fd = if let Some(first_dg) = egress_batch.first() {
                                 select_egress_socket(

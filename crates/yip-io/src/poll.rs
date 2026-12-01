@@ -52,6 +52,10 @@ pub trait Dispatch {
     /// (see [`EgressDatagram`]).
     fn on_tun(&mut self, inner: &[u8], now_ms: u64, out: &mut Vec<EgressDatagram>);
 
+    /// Called once the TUN device has been drained, after a run of [`Self::on_tun`].
+    /// Egress held back for the burst is appended to `out`.
+    fn finish_tun(&mut self, _now_ms: u64, _out: &mut Vec<EgressDatagram>) {}
+
     /// Called at least every 10 ms. Addressed feedback/keepalive datagrams to
     /// send on the UDP socket are appended directly to `out` (zero-copy).
     fn tick(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>);
@@ -387,6 +391,7 @@ pub fn drain_tun(
         }
     }
 
+    d.finish_tun(now_ms, tx);
     flush_tx(udp_fd, tx, gso)?; // send the burst's remaining egress
     d.recycle(&mut gso.recycle);
     Ok(())
@@ -1972,6 +1977,17 @@ mod tests {
         assert!(out.is_empty());
     }
 
+    /// Point `fd` at something that is not a socket, so the next send on it fails
+    /// and [`run_poll`] returns. Closing it instead would free the number for
+    /// another test running in parallel, whose descriptor the loop would then use
+    /// and close.
+    fn make_sends_fail(fd: RawFd) {
+        let null = std::fs::File::open("/dev/null").unwrap();
+        // SAFETY: both descriptors are open; dup2 atomically replaces `fd`.
+        let rc = unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&null), fd) };
+        assert_eq!(rc, fd);
+    }
+
     #[test]
     fn test_run_poll_with_xsk_fd() {
         struct XskDispatch {
@@ -2006,8 +2022,7 @@ mod tests {
                         bytes: vec![1, 2, 3],
                     });
                     // Force exit for negative fd test
-                    // SAFETY: Closing udp_fd makes flush_tx fail immediately
-                    unsafe { libc::close(self.udp_fd) };
+                    make_sends_fail(self.udp_fd);
                 }
             }
             fn xsk_fd(&self) -> Option<RawFd> {
@@ -2020,9 +2035,7 @@ mod tests {
                     dst: SocketAddr::from(([127, 0, 0, 1], 1234)),
                     bytes: vec![1, 2, 3],
                 });
-                // Close udp_fd to trigger flush_tx error and break loop
-                // SAFETY: Closing valid open fd to trigger simulated I/O error
-                unsafe { libc::close(self.udp_fd) };
+                make_sends_fail(self.udp_fd);
                 1
             }
         }
@@ -2045,8 +2058,9 @@ mod tests {
                 on_xsk_called: false,
             };
             let _ = run_poll(udp_fd, tun_rd, false, false, &mut d);
-            // SAFETY: Closing tun pipe fds
+            // SAFETY: all three are open and owned here
             unsafe {
+                libc::close(udp_fd);
                 libc::close(tun_rd);
                 libc::close(tun_wr);
             }
@@ -2081,12 +2095,13 @@ mod tests {
             let res = run_poll(udp_fd, tun_rd, false, false, &mut d);
             assert!(
                 res.is_err(),
-                "run_poll should exit with error after udp_fd was closed"
+                "run_poll should exit with error once sends fail"
             );
             assert!(d.on_xsk_called, "on_xsk must have been called");
 
-            // SAFETY: Close remaining pipe fds
+            // SAFETY: all five are open and owned here
             unsafe {
+                libc::close(udp_fd);
                 libc::close(tun_rd);
                 libc::close(tun_wr);
                 libc::close(xsk_rd);

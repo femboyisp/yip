@@ -15,9 +15,6 @@ use yip_transport::{
 };
 use yip_wire::{Codec, WireCodec as _};
 
-use crate::crypto_pool::inbound::{
-    DecryptTask, InboundCryptoPool, MAX_PACKET_LEN as MAX_INBOUND_LEN,
-};
 use crate::crypto_pool::outbound::{
     EncryptTask, OutboundCryptoPool, MAX_PACKET_LEN as MAX_OUTBOUND_LEN,
 };
@@ -75,6 +72,9 @@ const PROACTIVE_MIN_RTT_MS: u64 = 40;
 // as a doubling of path delay, which makes CUBIC leave slow start hundreds of
 // megabits early; on such paths up-front parity carries the load alone.
 const MAX_REPAIR_RTT_MS: u64 = 150;
+
+// Longest the end of a TUN burst waits for the crypto pool.
+const MAX_SEAL_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
 // Longest a TCP gap is held open for repair, whatever the round trip.
 const MAX_REPAIR_HOLD_MS: u64 = 1_000;
@@ -392,7 +392,6 @@ pub struct DataPlane {
     pub send_cipher: Arc<ChaCha20Poly1305Cipher>,
     pub recv_cipher: Arc<ChaCha20Poly1305Cipher>,
     pub outbound_pool: Option<OutboundCryptoPool>,
-    pub inbound_pool: Option<InboundCryptoPool>,
     pub crypto_workers: usize,
 }
 
@@ -678,7 +677,6 @@ impl DataPlane {
             send_cipher,
             recv_cipher,
             outbound_pool: None,
-            inbound_pool: None,
             crypto_workers: 0,
         }
     }
@@ -740,6 +738,11 @@ impl DataPlane {
         self.transport.fec_recovered_count()
     }
 
+    /// Total count of objects retransmitted in answer to a NACK.
+    pub fn arq_retransmit_count(&self) -> u64 {
+        self.arq_retx_count
+    }
+
     /// Total count of FEC objects dropped due to expiration or capacity eviction.
     pub fn fec_unrecoverable_count(&self) -> u64 {
         self.transport.fec_unrecoverable_count()
@@ -754,23 +757,20 @@ impl DataPlane {
         self.detector.set_stride(num_shards as u64);
     }
 
-    /// Configure dedicated parallel worker pool threads for AEAD operations.
+    /// Configure dedicated worker threads for sealing outbound packets.
+    ///
+    /// Inbound packets are opened inline: each must be opened before it can be
+    /// delivered, so handing one to another thread and waiting only adds the cost
+    /// of the hand-off.
     pub fn set_crypto_workers(&mut self, workers: usize) {
         self.crypto_workers = workers;
         if let Some(pool) = self.outbound_pool.take() {
-            pool.shutdown();
-        }
-        if let Some(pool) = self.inbound_pool.take() {
             pool.shutdown();
         }
         if workers > 0 {
             self.outbound_pool = Some(OutboundCryptoPool::new(
                 workers,
                 self.session.send_counter(),
-            ));
-            self.inbound_pool = Some(InboundCryptoPool::new(
-                workers,
-                self.session.replay_latest(),
             ));
         }
     }
@@ -820,96 +820,39 @@ impl DataPlane {
             inner
         };
 
-        if let Some(ref mut pool) = self.outbound_pool {
+        let inner_len = effective_inner.len();
+        if self.outbound_pool.is_some() && inner_len.saturating_add(16) <= MAX_OUTBOUND_LEN {
             let class = self.transport.classify(effective_inner, self.l2, now_ms);
             let counter = match self.session.reserve_counters(1) {
                 Ok(c) => c,
                 Err(_) => return,
             };
             self.rtt.on_send(counter, now_ms);
-            let inner_len = effective_inner.len();
-            if inner_len.saturating_add(16) <= MAX_OUTBOUND_LEN {
-                let mut task = EncryptTask {
-                    peer_id: 0,
-                    seq: 0,
-                    counter,
-                    dst: self.peer_addr,
-                    fate: 0,
-                    conn_tag: self.conn_tag,
-                    cipher: Arc::clone(&self.send_cipher),
-                    class,
-                    len: inner_len,
-                    payload: [0u8; MAX_OUTBOUND_LEN],
-                };
-                task.payload[..inner_len].copy_from_slice(effective_inner);
-                if pool.dispatch_encrypt(task).is_ok() {
-                    let transport = &mut self.transport;
-                    let sent_log = &mut self.sent_log;
-                    let retx = &mut self.retx;
-                    let retx_buf_pool = &mut self.retx_buf_pool;
-                    let egress_pool = &mut self.egress_pool;
-                    let wire_payload_scratch = &mut self.wire_payload_scratch;
-                    let codec = &self.codec;
-                    let conn_tag = self.conn_tag;
-                    let peer_addr = self.peer_addr;
-
-                    pool.drain_completed(|dg| {
-                        frame_symbols_with_class_into(
-                            transport,
-                            sent_log,
-                            retx,
-                            retx_buf_pool,
-                            egress_pool,
-                            wire_payload_scratch,
-                            codec,
-                            conn_tag,
-                            peer_addr,
-                            dg.counter,
-                            &dg.bytes[..dg.len],
-                            dg.class,
-                            now_ms,
-                            out,
-                        );
-                    });
-
-                    if out.is_empty() {
-                        let spin_start = std::time::Instant::now();
-                        let mut spins = 0;
-                        while out.is_empty()
-                            && spin_start.elapsed() < std::time::Duration::from_millis(100)
-                        {
-                            pool.drain_completed(|dg| {
-                                frame_symbols_with_class_into(
-                                    transport,
-                                    sent_log,
-                                    retx,
-                                    retx_buf_pool,
-                                    egress_pool,
-                                    wire_payload_scratch,
-                                    codec,
-                                    conn_tag,
-                                    peer_addr,
-                                    dg.counter,
-                                    &dg.bytes[..dg.len],
-                                    dg.class,
-                                    now_ms,
-                                    out,
-                                );
-                            });
-                            if !out.is_empty() {
-                                break;
-                            }
-                            if spins < 1000 {
-                                std::hint::spin_loop();
-                                spins += 1;
-                            } else {
-                                std::thread::yield_now();
-                            }
-                        }
-                    }
-                    return;
+            let mut task = EncryptTask {
+                peer_id: 0,
+                seq: 0,
+                counter,
+                dst: self.peer_addr,
+                fate: 0,
+                conn_tag: self.conn_tag,
+                cipher: Arc::clone(&self.send_cipher),
+                class,
+                len: inner_len,
+                payload: [0u8; MAX_OUTBOUND_LEN],
+            };
+            task.payload[..inner_len].copy_from_slice(effective_inner);
+            // The counter is spent, so the packet must go through the pool; if that
+            // is full, collect finished packets to make room.
+            while let Some(pool) = self.outbound_pool.as_mut() {
+                match pool.dispatch_encrypt(task) {
+                    Ok(()) => break,
+                    Err(rejected) => task = rejected,
                 }
+                self.collect_sealed(now_ms, out);
+                std::thread::yield_now();
             }
+            self.collect_sealed(now_ms, out);
+            return;
         }
 
         // ── 1. Seal (no-alloc: writes into the reused `seal_buf`) ──────────────
@@ -937,6 +880,58 @@ impl DataPlane {
         );
     }
 
+    /// Frame every packet the outbound crypto pool has finished, in order.
+    fn collect_sealed(&mut self, now_ms: u64, out: &mut Vec<yip_io::poll::EgressDatagram>) {
+        let Some(ref mut pool) = self.outbound_pool else {
+            return;
+        };
+        let transport = &mut self.transport;
+        let sent_log = &mut self.sent_log;
+        let retx = &mut self.retx;
+        let retx_buf_pool = &mut self.retx_buf_pool;
+        let egress_pool = &mut self.egress_pool;
+        let wire_payload_scratch = &mut self.wire_payload_scratch;
+        let codec = &self.codec;
+        let conn_tag = self.conn_tag;
+        let peer_addr = self.peer_addr;
+        pool.drain_completed(|dg| {
+            frame_symbols_with_class_into(
+                transport,
+                sent_log,
+                retx,
+                retx_buf_pool,
+                egress_pool,
+                wire_payload_scratch,
+                codec,
+                conn_tag,
+                peer_addr,
+                dg.counter,
+                &dg.bytes[..dg.len],
+                dg.class,
+                now_ms,
+                out,
+            );
+        });
+    }
+
+    /// End of a TUN burst: wait for the outbound crypto pool to finish what was
+    /// handed to it, and frame it. Nothing else would send a burst's last packets
+    /// until the next burst arrives.
+    pub fn finish_tun(&mut self, now_ms: u64, out: &mut Vec<yip_io::poll::EgressDatagram>) {
+        let start = std::time::Instant::now();
+        while self
+            .outbound_pool
+            .as_ref()
+            .is_some_and(|pool| pool.in_flight() > 0)
+        {
+            self.collect_sealed(now_ms, out);
+            if start.elapsed() > MAX_SEAL_WAIT {
+                return;
+            }
+            std::thread::yield_now();
+        }
+    }
+
     /// Recycle flushed datagram buffers back into the pool to preserve capacities.
     pub fn recycle(&mut self, batch: &mut Vec<yip_io::poll::EgressDatagram>) {
         for mut dg in batch.drain(..) {
@@ -960,6 +955,7 @@ impl DataPlane {
         let mut out = std::mem::take(&mut self.egress_scratch);
         self.recycle(&mut out);
         self.on_tun_into(inner, now_ms, &mut out);
+        self.finish_tun(now_ms, &mut out);
         self.egress_scratch = out;
         &self.egress_scratch
     }
@@ -1038,85 +1034,16 @@ impl DataPlane {
                 self.detector.on_delivered(counter);
 
                 // Open the AEAD ciphertext directly into inner_scratch.
-                if let Some(ref mut pool) = self.inbound_pool {
-                    if !self.session.check_replay(counter) {
-                        return Outcome::None;
-                    }
-                    let ct_len = ciphertext.len();
-                    if ct_len <= MAX_INBOUND_LEN {
-                        let mut task = DecryptTask {
-                            peer_id: 0,
-                            counter,
-                            cipher: Arc::clone(&self.recv_cipher),
-                            len: ct_len,
-                            ciphertext: [0u8; MAX_INBOUND_LEN],
-                        };
-                        task.ciphertext[..ct_len].copy_from_slice(ciphertext);
-                        let mut success = false;
-                        if pool.dispatch_decrypt(task).is_ok() {
-                            let mut target_plain: Option<[u8; MAX_INBOUND_LEN]> = None;
-                            let mut target_len = 0;
-                            let spin_start = std::time::Instant::now();
-                            let mut spins = 0;
-                            while target_plain.is_none()
-                                && spin_start.elapsed() < std::time::Duration::from_millis(100)
-                            {
-                                pool.drain_completed(|pkt| {
-                                    if pkt.counter == counter && pkt.success {
-                                        target_plain = Some(pkt.plain);
-                                        target_len = pkt.len;
-                                    }
-                                });
-                                if target_plain.is_some() {
-                                    break;
-                                }
-                                if spins < 1000 {
-                                    std::hint::spin_loop();
-                                    spins += 1;
-                                } else {
-                                    std::thread::yield_now();
-                                }
-                            }
-
-                            if let Some(plain_buf) = target_plain {
-                                self.session.commit_replay(counter);
-                                self.inner_scratch.clear();
-                                self.inner_scratch
-                                    .extend_from_slice(&plain_buf[..target_len]);
-                                success = true;
-                            }
-                        }
-                        if !success {
-                            self.counters
-                                .ingress_open_errors
-                                .fetch_add(1, Ordering::Relaxed);
-                            return Outcome::None;
-                        }
-                    } else {
-                        self.inner_scratch.clear();
-                        if self
-                            .session
-                            .open_into(counter, ciphertext, &mut self.inner_scratch)
-                            .is_err()
-                        {
-                            self.counters
-                                .ingress_open_errors
-                                .fetch_add(1, Ordering::Relaxed);
-                            return Outcome::None;
-                        }
-                    }
-                } else {
-                    self.inner_scratch.clear();
-                    if self
-                        .session
-                        .open_into(counter, ciphertext, &mut self.inner_scratch)
-                        .is_err()
-                    {
-                        self.counters
-                            .ingress_open_errors
-                            .fetch_add(1, Ordering::Relaxed);
-                        return Outcome::None;
-                    }
+                self.inner_scratch.clear();
+                if self
+                    .session
+                    .open_into(counter, ciphertext, &mut self.inner_scratch)
+                    .is_err()
+                {
+                    self.counters
+                        .ingress_open_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Outcome::None;
                 }
 
                 self.transport
@@ -1609,32 +1536,6 @@ impl DataPlane {
             *tick_drained_count += 1;
         });
 
-        if let Some(ref mut pool) = self.inbound_pool {
-            let session = &mut self.session;
-            let transport = &mut self.transport;
-            let reorder_buffer = &mut self.reorder_buffer;
-            let l2 = self.l2;
-            let tick_drained = &mut self.tick_tun_drained;
-            let tick_drained_count = &mut self.tick_tun_drained_count;
-
-            pool.drain_completed(|pkt| {
-                if pkt.success && session.check_replay(pkt.counter) {
-                    session.commit_replay(pkt.counter);
-                    let pkt_slice = &pkt.plain[..pkt.len];
-                    transport.observe_ingress(pkt_slice, l2, now_ms);
-                    reorder_buffer.process(pkt_slice, l2, now_ms, |p| {
-                        if *tick_drained_count < tick_drained.len() {
-                            tick_drained[*tick_drained_count].clear();
-                            tick_drained[*tick_drained_count].extend_from_slice(p);
-                        } else {
-                            tick_drained.push(p.to_vec());
-                        }
-                        *tick_drained_count += 1;
-                    });
-                }
-            });
-        }
-
         if now_ms.saturating_sub(self.last_sweep_ms) >= MAC_SWEEP_INTERVAL_MS {
             self.last_sweep_ms = now_ms;
             self.mac_table.sweep(now_ms);
@@ -1848,9 +1749,6 @@ impl Drop for DataPlane {
         if let Some(pool) = self.outbound_pool.take() {
             pool.shutdown();
         }
-        if let Some(pool) = self.inbound_pool.take() {
-            pool.shutdown();
-        }
     }
 }
 
@@ -1899,6 +1797,10 @@ impl yip_io::poll::Dispatch for DataPlane {
 
     fn on_tun(&mut self, inner: &[u8], now_ms: u64, out: &mut Vec<yip_io::poll::EgressDatagram>) {
         self.on_tun_into(inner, now_ms, out);
+    }
+
+    fn finish_tun(&mut self, now_ms: u64, out: &mut Vec<yip_io::poll::EgressDatagram>) {
+        self.finish_tun(now_ms, out);
     }
 
     fn tick(&mut self, now_ms: u64, out: &mut Vec<yip_io::poll::EgressDatagram>) {

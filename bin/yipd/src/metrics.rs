@@ -25,6 +25,7 @@ pub struct MetricsRegistry {
     // FEC
     fec_tx_symbols: AtomicU64,
     fec_recovered_symbols: AtomicU64,
+    arq_retransmits: AtomicU64,
     fec_burst_drops: AtomicU64,
     // DAITA
     daita_padding_bytes: AtomicU64,
@@ -61,6 +62,7 @@ impl MetricsRegistry {
             dropped_packets: AtomicU64::new(0),
             fec_tx_symbols: AtomicU64::new(0),
             fec_recovered_symbols: AtomicU64::new(0),
+            arq_retransmits: AtomicU64::new(0),
             fec_burst_drops: AtomicU64::new(0),
             daita_padding_bytes: AtomicU64::new(0),
             daita_decoy_packets: AtomicU64::new(0),
@@ -117,6 +119,11 @@ impl MetricsRegistry {
     pub fn record_fec_recovered(&self, symbols: u64) {
         self.fec_recovered_symbols
             .fetch_add(symbols, Ordering::Relaxed);
+    }
+
+    /// Record objects retransmitted in answer to a NACK.
+    pub fn record_arq_retransmits(&self, objects: u64) {
+        self.arq_retransmits.fetch_add(objects, Ordering::Relaxed);
     }
 
     /// Record unrecoverable FEC burst drops.
@@ -449,6 +456,11 @@ impl MetricsRegistry {
         );
         out.push_str("# TYPE yip_fec_unrecoverable_bursts_total counter\n");
         let _ = writeln!(out, "yip_fec_unrecoverable_bursts_total {fec_bursts}");
+
+        let arq_retransmits = self.arq_retransmits.load(Ordering::Relaxed);
+        out.push_str("# HELP yip_arq_retransmits_total Objects retransmitted after a NACK\n");
+        out.push_str("# TYPE yip_arq_retransmits_total counter\n");
+        let _ = writeln!(out, "yip_arq_retransmits_total {arq_retransmits}");
 
         out.push_str("# HELP yip_fec_recovery_rate_ratio Ratio of recovered to missing symbols\n");
         out.push_str("# TYPE yip_fec_recovery_rate_ratio gauge\n");

@@ -170,6 +170,10 @@ impl EpochSet {
         self.current.fec_recovered_count()
     }
 
+    pub fn arq_retransmit_count(&self) -> u64 {
+        self.current.arq_retransmit_count()
+    }
+
     pub fn fec_unrecoverable_count(&self) -> u64 {
         self.current.fec_unrecoverable_count()
     }

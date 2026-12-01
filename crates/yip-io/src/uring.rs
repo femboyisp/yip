@@ -968,6 +968,7 @@ impl UringDriver {
         // `flush_pending_gso` at the end of `poll_once`. Flush early if the
         // staging buffer fills mid-drain.
         d.on_tun(frame, now_ms, &mut self.pending_gso);
+        d.finish_tun(now_ms, &mut self.pending_gso);
         if self.pending_gso.len() >= MAX_PENDING_GSO_DATAGRAMS {
             self.flush_pending_gso();
         }

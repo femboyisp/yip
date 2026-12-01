@@ -344,6 +344,7 @@ impl PeerManager {
             return DispatchOut::None;
         };
         let prev_rec = epochs.fec_recovered_count();
+        let prev_arq = epochs.arq_retransmit_count();
         let prev_burst = epochs.fec_unrecoverable_count();
         // `EpochInbound::Send`/`TunThenSend` carry the full `EgressDatagram`
         // (real `dst` + `fate`), so no reconstruction from
@@ -360,6 +361,11 @@ impl PeerManager {
         } else {
             None
         };
+        // A promotion mid-call restarts the count; saturating skips that one.
+        let arq_diff = epochs.arq_retransmit_count().saturating_sub(prev_arq);
+        if arq_diff > 0 {
+            self.metrics.record_arq_retransmits(arq_diff);
+        }
         let rec_diff = epochs.fec_recovered_count().saturating_sub(prev_rec);
         if rec_diff > 0 {
             self.metrics.record_fec_recovered(rec_diff);

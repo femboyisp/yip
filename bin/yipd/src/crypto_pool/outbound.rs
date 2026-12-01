@@ -17,6 +17,11 @@ pub const QUEUE_CAP: usize = 512;
 pub const ROB_CAP: usize = 2048;
 pub const MAX_PACKET_LEN: usize = 2048;
 
+/// Empty polls before an idle worker parks. Spinning for good would cost a core
+/// per worker, and starve the event loop when there are more workers than cores.
+const IDLE_SPINS: u32 = 2_000;
+const IDLE_PARK: std::time::Duration = std::time::Duration::from_millis(10);
+
 #[derive(Debug)]
 pub struct EncryptTask {
     pub peer_id: usize,
@@ -83,13 +88,22 @@ impl OutboundCryptoPool {
                 .name(format!("yipd-crypto-tx-{worker_id}"))
                 .spawn(move || {
                     let mut batch = Vec::with_capacity(64);
+                    let mut idle_spins = 0;
                     while !flag.load(Ordering::Relaxed) {
                         batch.clear();
                         let count = rx_task.drain_batch(&mut batch, 32);
                         if count == 0 {
-                            std::hint::spin_loop();
+                            if idle_spins < IDLE_SPINS {
+                                idle_spins += 1;
+                                std::hint::spin_loop();
+                            } else {
+                                // Woken by the next dispatch. The timeout only
+                                // covers shutdown.
+                                std::thread::park_timeout(IDLE_PARK);
+                            }
                             continue;
                         }
+                        idle_spins = 0;
 
                         for msg in batch.drain(..) {
                             match msg {
@@ -165,11 +179,17 @@ impl OutboundCryptoPool {
         match self.worker_tx[target_worker].push(WorkerMsg::Task(task)) {
             Ok(()) => {
                 self.next_seq = self.next_seq.wrapping_add(1);
+                self.threads[target_worker].thread().unpark();
                 Ok(())
             }
             Err(WorkerMsg::Task(task)) => Err(task),
             Err(WorkerMsg::Shutdown) => unreachable!(),
         }
+    }
+
+    /// Packets dispatched but not yet drained.
+    pub fn in_flight(&self) -> u64 {
+        self.next_seq.saturating_sub(self.rob.next_expected_seq())
     }
 
     /// Drain completed datagrams in strict monotonic sequence.
@@ -205,6 +225,7 @@ impl Drop for OutboundCryptoPool {
             let _ = tx.push(WorkerMsg::Shutdown);
         }
         for handle in self.threads.drain(..) {
+            handle.thread().unpark();
             let _ = handle.join();
         }
     }
