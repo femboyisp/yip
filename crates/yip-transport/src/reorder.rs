@@ -89,6 +89,11 @@ pub struct FlowReorderState {
     pub slots: VecDeque<ReorderSlot>,
     /// Number of valid slots currently held for this flow.
     pub slot_count: usize,
+    /// Packets from behind `expected_seq` (the sender's retransmissions of gaps
+    /// already let through), kept until what was held when they came has gone.
+    deferred: VecDeque<Vec<u8>>,
+    /// Sequence `expected_seq` must reach before `deferred` goes out.
+    defer_until: u32,
 }
 
 impl FlowReorderState {
@@ -101,6 +106,8 @@ impl FlowReorderState {
             initialized: false,
             slots: VecDeque::new(),
             slot_count: 0,
+            deferred: VecDeque::new(),
+            defer_until: 0,
         }
     }
 
@@ -111,6 +118,7 @@ impl FlowReorderState {
     }
 
     fn clear_slots(&mut self) {
+        self.deferred.clear();
         self.slots.clear();
         self.slot_count = 0;
         self.deadline_ms = 0;
@@ -343,6 +351,23 @@ fn drain_contiguous_slots<F>(
         }
     }
     flow.arm(hold_ms);
+    release_deferred(flow, pool, emit);
+}
+
+/// Let deferred retransmissions out once the data held ahead of them has gone.
+fn release_deferred<F>(flow: &mut FlowReorderState, pool: &mut BufferPool, emit: &mut F)
+where
+    F: FnMut(&[u8]),
+{
+    if flow.deferred.is_empty()
+        || !(flow.slots.is_empty() || !seq_before(flow.expected_seq, flow.defer_until))
+    {
+        return;
+    }
+    while let Some(buf) = flow.deferred.pop_front() {
+        emit(&buf);
+        pool.put(buf);
+    }
 }
 
 /// Surface each gap whose hold has run out. Returns the packets emitted.
@@ -396,6 +421,7 @@ where
     for _ in 0..flushed {
         emit_front(flow, pool, emit);
     }
+    release_deferred(flow, pool, emit);
     flow.deadline_ms = 0;
     flushed
 }
@@ -449,7 +475,10 @@ impl ReorderBuffer {
 
     /// Packets currently buffered across all flows.
     pub fn held(&self) -> usize {
-        self.flows.iter().map(|f| f.slot_count).sum()
+        self.flows
+            .iter()
+            .map(|f| f.slot_count + f.deferred.len())
+            .sum()
     }
 
     fn find_or_create_flow<F>(&mut self, key: &FlowKey, now_ms: u64, emit: &mut F) -> usize
@@ -629,7 +658,22 @@ impl ReorderBuffer {
             return outcome;
         }
 
-        // Retransmitted / duplicate / old packet
+        // Retransmitted / duplicate / old packet. Overtaking what is held would
+        // show the sender a packet it sent just now arriving before thousands it
+        // sent earlier, and it would take all of those for lost.
+        if !seq_after(seq_end, flow.expected_seq)
+            && packet.len() <= MAX_SLOT_PACKET_LEN
+            && !table_full
+        {
+            if let Some(last) = flow.slots.back() {
+                let end = last.seq.wrapping_add(last.seg_len);
+                if flow.deferred.is_empty() || seq_after(end, flow.defer_until) {
+                    flow.defer_until = end;
+                }
+                flow.deferred.push_back(pool.take(packet));
+                return ReorderOutcome::Buffered;
+            }
+        }
         emit(packet);
         if seq_after(seq_end, flow.expected_seq) {
             flow.expected_seq = seq_end;

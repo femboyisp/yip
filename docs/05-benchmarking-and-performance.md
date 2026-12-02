@@ -226,6 +226,8 @@ The following empirical measurements are extracted from the authoritative multi-
 
 While small single-vCPU cloud instances (`t3.small`) demonstrate the conservative edge VPS baseline, high-throughput edge nodes and datacenter routers operate over dedicated multi-gigabit connections. When paired with multi-queue sharding and the parallel crypto worker pool (`crypto_workers=auto`), `yip` scales seamlessly on standard Linux sockets.
 
+> **Note:** later measurements found `crypto_workers` slower than inline crypto for a single stream (about 2,290 Mbit/s with 0 workers against 1,820 with `auto`); see the crypto worker pool section of `03-architecture.md`. The default is 0.
+
 #### 2 Gbps Dedicated Link Loss Sweep
 
 Evaluated across dedicated high-BDP network namespaces simulating a 2.0 Gbps physical link with 10 ms RTT and symmetric packet loss across all 10 contenders:

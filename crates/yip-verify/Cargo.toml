@@ -17,7 +17,7 @@ turmoil = "0.7"
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
 yip-membership = { workspace = true }
 yip-transport = { workspace = true }
-yip-crypto = { workspace = true }
+yip-crypto = { workspace = true, features = ["testutil"] }
 yip-wire = { workspace = true }
 yip-io = { workspace = true }
 yipd = { path = "../../bin/yipd" }

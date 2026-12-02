@@ -340,7 +340,7 @@ Because reconstruction completes in sub-microsecond time, the repair overhead is
 
 A central tenet of `yip`'s systems philosophy is **engineering for real-world hostility while maintaining line-rate clean performance**.
 
-With standard socket GSO/GRO offloads (`recvmmsg`/`sendmmsg` super-frames) and the multi-core parallel cryptographic execution pool (`crypto_workers=auto`), `yip` eliminates the historical userspace syscall bottleneck:
+With standard socket GSO/GRO offloads (`recvmmsg`/`sendmmsg` super-frames) `yip` eliminates the historical userspace syscall bottleneck:
 - On clean gigabit and multi-gigabit links (0% loss), `yip` saturates the wire at line rate (e.g. **1,980 Mbit/s** on 2 Gbps links, matching in-kernel WireGuard's 1,985 Mbit/s) with negligible CPU overhead on modern systems.
 - In multi-core throughput scaling, `yip` delivers **21.56 Gbps** over standard unprivileged Linux sockets and up to **40.27 Gbps** with optional AF_XDP.
 

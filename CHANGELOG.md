@@ -6,6 +6,17 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Fixed
+- **Inner TCP Resent Whole Windows at 10% Loss (`crates/yip-transport`, #312).**
+  - When the tunnel let a gap through while still holding later packets for repair, the sender's retransmission of that gap went straight to the receiver, ahead of the held packets. The sender then saw a packet it had just sent arrive before thousands it sent earlier, and RACK loss detection took all of those for lost. Such retransmissions now wait until what was held ahead of them has gone out; they count against the same 32,768-packet budget.
+  - Single CUBIC stream, 50 ms RTT, 10% loss, 1 Gbit/s: runs that resent a whole window (13,000-28,000 retransmissions) went from 6 of 23 to 0 of 12; the most in any run is now 260. 5% loss and short paths are unchanged.
+- **DPI Check Failed Before It Ran (CI).**
+  - The openSUSE repository that CI installed Zeek from let its signing key expire on 2026-12-02, so `apt-get update` failed and the required `dpi-undetectability` check failed on every pull request. Zeek now runs from its official image, pinned by digest, through `bin/yipd/tests/zeek-in-docker.sh`.
+- **Documentation Recommended the Slower Crypto Setting (`docs`).**
+  - `crypto_workers=auto` was described as the fast setting. Measured, every worker count was slower than the default inline crypto (2,290 Mbit/s with 0 workers, 1,820 with `auto`, one stream). The docs now say so; the default stays 0.
+- **`YIP_EGRESS_POOL` Tunnels Never Came Up (`bin/yipd`).**
+  - With the egress pool on, handshakes also left from pool sockets, whose ports nothing reads, so the peer's answer was lost. Only established data uses the pool now.
+- **`yip-verify` Tests Failed When Run On Their Own (`crates/yip-verify`).**
+  - `cargo test -p yip-verify` failed three zero-allocation tests with a handshake error: their test tunnels need `yip-crypto`'s `testutil` feature, which only a whole-workspace run switched on. The crate now asks for it.
 - **Long Lossy Paths Slower Than 0.2.0 (`crates/yip-transport`, `bin/yipd`).**
   - A loss report from a peer that had received nothing named counter 0, and a report arriving just after counter 0 left was taken as a round trip of a millisecond or two. That stayed the minimum for up to 20 s, often from the start of a session or epoch, and turned off everything sized to the path. Such reports are no longer samples.
   - Since 0.2.0 stopped sending every packet twice, a repair on a path over 150 ms is visible to the inner sender, and a CUBIC stream left slow start at the first one. Such paths now protect every bulk packet under heavy loss (4% and up), whether or not they look loaded; lighter loss keeps the usual protection while the path has headroom, so copies do not take the room of new data on a capped link. Single CUBIC stream, 200 ms, Mbit/s, 0.2.0 against now: 1 Gbit/s link, 1% loss 348-371 against 258-443, 5% 173-246 against 220-253; 200 Mbit/s link, clean 77 against 146-152, 1% 77-78 against 113-140, 5% 43-79 against 50-56. At 300 ms and 2% it is 12% slower than 0.2.0.
@@ -71,6 +82,10 @@ All notable changes to this project are documented here, following
 ### Changed
 - **Faster Counter Lookups (`crates/yip-transport`, `bin/yipd`).**
   - The maps keyed by packet counter and connection tag used the standard library's SipHash, which defends against keys an attacker picks; nobody outside picks these. A one-multiply hasher replaces it there. One CUBIC stream, uncapped: 2,465-2,526 Mbit/s to 2,642-2,727.
+- **Documentation-Only Pull Requests Can Merge Without an Override (`.github/workflows`).**
+  - Their required checks never started, because `paths-ignore` skipped the whole workflow. The workflows now always start, and a first job skips the required ones when only documentation changed, which counts as passing.
+- **Mutation Testing Covers `yipd` and `yip-io` on Pull Requests (`.github/workflows`).**
+  - Pull requests were mutation-tested in six library crates only; `yipd` and `yip-io`, where most changes land, were covered nightly or not at all. Both are now included, split over four parallel jobs.
 - **Pinned Rust Toolchain (`rust-toolchain.toml`).**
   - Local hooks and CI now use the same Rust version, so a lint added by a newer stable release cannot fail CI on code that passed locally.
 - **Workspace `v0.2.0` Publish Readiness (`Cargo.toml`).**
