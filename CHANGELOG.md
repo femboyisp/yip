@@ -69,6 +69,8 @@ All notable changes to this project are documented here, following
   - Added automatic OS TUN IPv4 address/route setup in `yipd`, `Mesh IPv4` / `allowed_ips` reporting in `yipctl status` and `yipctl peers`, `--node-ipv4` / `--advertise-routes` / `--ipv4-pool` allocation in `yip-ca sign-cert`, and a 3-node `netns` mesh IPv4 + RPF integration test in CI.
 
 ### Changed
+- **Mutation Testing Covers `yipd` and `yip-io` on Pull Requests (`.github/workflows`).**
+  - Pull requests were mutation-tested in six library crates only; `yipd` and `yip-io`, where most changes land, were covered nightly or not at all. Both are now included, split over four parallel jobs.
 - **Pinned Rust Toolchain (`rust-toolchain.toml`).**
   - Local hooks and CI now use the same Rust version, so a lint added by a newer stable release cannot fail CI on code that passed locally.
 - **Workspace `v0.2.0` Publish Readiness (`Cargo.toml`).**

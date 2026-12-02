@@ -15,6 +15,12 @@ permissions:
 jobs:
   mutants:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # On a pull request the mutants are split over four jobs: yipd's tests
+        # take over a minute per mutant.
+        shard: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,9 +45,12 @@ jobs:
             --package yip-obf \
             --package yip-membership \
             --package yip-rendezvous \
+            --package yipd \
+            --package yip-io \
+            --shard ${{ matrix.shard }}/4 \
             --in-diff pr.diff --in-place --timeout 120
       - name: Mutation test (logic & control crates)
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && matrix.shard == 0
         run: >
           cargo mutants
           --package yip-wire
@@ -56,6 +65,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: mutants-report
+          name: mutants-report-${{ matrix.shard }}
           path: mutants.out/
           retention-days: 14
