@@ -4,8 +4,9 @@
 //! oldest entry (by insertion order) when the cap is reached.  Entries older
 //! than `ttl_ms` are considered expired and are not returned by `get`.
 
+use crate::counter_map::CounterMap;
 use crate::FlowClass;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 struct Entry {
     ciphertext: Vec<u8>,
@@ -22,7 +23,7 @@ struct Entry {
 /// the receiver's existing FEC decoder is topped up rather than a new one
 /// being started.
 pub struct RetxBuffer {
-    map: HashMap<u64, Entry>,
+    map: CounterMap<Entry>,
     order: VecDeque<u64>,
     max: usize,
     ttl_ms: u64,
@@ -33,7 +34,7 @@ impl RetxBuffer {
     /// age exceeds `ttl_ms` milliseconds.
     pub fn new(max: usize, ttl_ms: u64) -> Self {
         Self {
-            map: HashMap::new(),
+            map: CounterMap::default(),
             order: VecDeque::new(),
             max: max.max(1),
             ttl_ms,

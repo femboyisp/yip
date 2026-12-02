@@ -419,7 +419,7 @@ pub struct PeerManager {
     /// still route correctly via the source-address fallback in
     /// `route_data` until (if ever) a later inbound datagram happens to
     /// warm this map's `insert` path for the peer again.
-    by_tag: HashMap<u64, usize>,
+    by_tag: yip_transport::counter_map::CounterMap<usize>,
     /// `node_addr -> peers index`, populated at construction (addresses are
     /// derived from each peer's configured public key and never change).
     by_addr: HashMap<Ipv6Addr, usize>,
@@ -714,7 +714,7 @@ impl PeerManager {
             local_pub,
             mode,
             peers,
-            by_tag: HashMap::new(),
+            by_tag: yip_transport::counter_map::CounterMap::default(),
             by_addr,
             local_ipv4: None,
             route_table_v4: routing::RouteTableV4::default(),

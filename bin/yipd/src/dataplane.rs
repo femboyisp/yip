@@ -3,7 +3,7 @@
 //! Mutex-free data plane: owns the AEAD session, FEC transport, wire codec,
 //! and auxiliary buffers.  Driven by the epoll event loop in `yip_io::poll`.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -126,7 +126,7 @@ pub struct SizeCounts {
 /// O(1) via the `HashMap`; eviction is O(1) via the `VecDeque`.
 pub struct SentLog {
     capacity: usize,
-    map: HashMap<u64, (FlowClass, u16)>,
+    map: yip_transport::counter_map::CounterMap<(FlowClass, u16)>,
     order: VecDeque<(u64, FlowClass, u16)>,
     /// Counters sent without parity, ascending, bounded like `order`.
     bare: VecDeque<u64>,
@@ -136,7 +136,7 @@ impl SentLog {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            map: HashMap::with_capacity(capacity),
+            map: yip_transport::counter_map::counter_map_with_capacity(capacity),
             order: VecDeque::with_capacity(capacity),
             bare: VecDeque::with_capacity(capacity),
         }
