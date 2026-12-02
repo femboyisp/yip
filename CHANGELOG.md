@@ -6,6 +6,9 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Fixed
+- **Inner TCP Resent Whole Windows at 10% Loss (`crates/yip-transport`, #312).**
+  - When the tunnel let a gap through while still holding later packets for repair, the sender's retransmission of that gap went straight to the receiver, ahead of the held packets. The sender then saw a packet it had just sent arrive before thousands it sent earlier, and RACK loss detection took all of those for lost. Such retransmissions now wait until what was held ahead of them has gone out; they count against the same 32,768-packet budget.
+  - Single CUBIC stream, 50 ms RTT, 10% loss, 1 Gbit/s: runs that resent a whole window (13,000-28,000 retransmissions) went from 6 of 23 to 0 of 12; the most in any run is now 260. 5% loss and short paths are unchanged.
 - **Long Lossy Paths Slower Than 0.2.0 (`crates/yip-transport`, `bin/yipd`).**
   - A loss report from a peer that had received nothing named counter 0, and a report arriving just after counter 0 left was taken as a round trip of a millisecond or two. That stayed the minimum for up to 20 s, often from the start of a session or epoch, and turned off everything sized to the path. Such reports are no longer samples.
   - Since 0.2.0 stopped sending every packet twice, a repair on a path over 150 ms is visible to the inner sender, and a CUBIC stream left slow start at the first one. Such paths now protect every bulk packet under heavy loss (4% and up), whether or not they look loaded; lighter loss keeps the usual protection while the path has headroom, so copies do not take the room of new data on a capped link. Single CUBIC stream, 200 ms, Mbit/s, 0.2.0 against now: 1 Gbit/s link, 1% loss 348-371 against 258-443, 5% 173-246 against 220-253; 200 Mbit/s link, clean 77 against 146-152, 1% 77-78 against 113-140, 5% 43-79 against 50-56. At 300 ms and 2% it is 12% slower than 0.2.0.
