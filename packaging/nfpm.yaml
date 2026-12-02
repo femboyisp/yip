@@ -10,14 +10,14 @@ version: ${YIP_VERSION}
 release: 1
 section: net
 priority: optional
-maintainer: femboyisp <yip@femboy.zip>
+maintainer: FEMBOY CYBER NETWORKS LLC <security@femboy.zip>
 description: |
   Obfuscated, loss-tolerant mesh VPN.
   yipd is the tunnel daemon; yip-ca issues mesh membership certificates and
   yip-rendezvous helps peers behind NAT find each other. Services are
   installed but not enabled: put a config in /etc/yip/yipd.conf (see
   /usr/share/yip/example.config), then enable yipd.
-vendor: femboyisp
+vendor: FEMBOY CYBER NETWORKS LLC
 homepage: https://github.com/femboyisp/yip
 license: AGPL-3.0-or-later
 
