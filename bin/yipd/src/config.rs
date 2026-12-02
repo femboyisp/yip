@@ -243,6 +243,10 @@ pub struct Config {
     /// Number of worker shards for multi-core throughput scaling (`shards=N` or `threads=N`).
     /// Defaults to 1 (single-threaded).
     pub shards: usize,
+    /// First CPU core worker shards are pinned to (`shard_cpu_offset=N`):
+    /// shard `k` runs on core `(N + k) % cores`. Defaults to 0. Lets two
+    /// daemons on one machine use different cores.
+    pub shard_cpu_offset: usize,
     /// Dedicated parallel worker crypto threads (`crypto_workers=N|auto` or `--crypto-workers <N|auto>`).
     /// Defaults to 0 (inline crypto).
     pub crypto_workers: usize,
@@ -761,6 +765,7 @@ impl Config {
         let mut transport = TransportMode::default();
         let mut tls_sni: Option<String> = None;
         let mut shards: Option<usize> = None;
+        let mut shard_cpu_offset: usize = 0;
         let mut crypto_workers: Option<usize> = None;
         let mut control_socket: Option<std::path::PathBuf> = None;
         let mut mtu: Option<u32> = None;
@@ -1039,6 +1044,14 @@ impl Config {
                         parsed
                     };
                     shards = Some(n);
+                }
+                "shard_cpu_offset" => {
+                    shard_cpu_offset = val.parse::<usize>().map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid shard_cpu_offset: {e}"),
+                        )
+                    })?;
                 }
                 "crypto_workers" | "crypto_threads" => {
                     let n = if val.eq_ignore_ascii_case("auto") {
@@ -1452,6 +1465,7 @@ impl Config {
             transport,
             tls_sni: tls_sni.unwrap_or_else(|| DEFAULT_TLS_SNI.to_owned()),
             shards: shards.unwrap_or(1),
+            shard_cpu_offset,
             crypto_workers: crypto_workers.unwrap_or(0),
             control_socket,
             mtu,
@@ -1476,6 +1490,15 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shard_cpu_offset_is_read_and_defaults_to_zero() {
+        let base = BASE_CFG;
+        assert_eq!(Config::parse(base).unwrap().shard_cpu_offset, 0);
+        let set = format!("{base}shard_cpu_offset=6\n");
+        assert_eq!(Config::parse(&set).unwrap().shard_cpu_offset, 6);
+        assert!(Config::parse(&format!("{base}shard_cpu_offset=-1\n")).is_err());
+    }
     use crate::mode::TunnelMode;
 
     #[test]

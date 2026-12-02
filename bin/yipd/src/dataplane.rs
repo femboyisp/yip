@@ -1643,6 +1643,8 @@ impl DataPlane {
         let long_path = self.rtt.min_ms().is_some_and(|m| m >= PROACTIVE_MIN_RTT_MS);
         self.transport
             .set_proactive(long_path && self.rtt.has_headroom());
+        let too_long = self.too_long_to_repair();
+        self.transport.set_too_long_to_repair(too_long);
     }
 
     /// Construct and seal a `ControlFrame::Feedback` packet into `tick_scratch`.

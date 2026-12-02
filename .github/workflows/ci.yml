@@ -10,12 +10,6 @@ on:
       - '**.md'
       - 'docs/**'
   pull_request:
-    paths-ignore:
-      - 'crates/yip-bench/RESULTS.md'
-      - 'crates/yip-bench/wan/results/**'
-      - 'assets/**'
-      - '**.md'
-      - 'docs/**'
   workflow_dispatch:
 
 permissions:
@@ -26,9 +20,32 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
+  # Pull requests that change only documentation still report every required
+  # check: jobs skipped by their condition count as passed. Anything else, or a
+  # failure to tell, runs them.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        run: |
+          code=true
+          if [ "${{ github.event_name }}" = pull_request ] &&
+             files="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")" &&
+             [ -n "$files" ] &&
+             ! grep -qvE '^(crates/yip-bench/RESULTS\.md|crates/yip-bench/wan/results/|assets/|docs/)|\.md$' <<<"$files"; then
+            code=false
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
   changelog:
+    needs: changes
     name: Enforce CHANGELOG update
-    if: github.event_name == 'pull_request'
+    if: needs.changes.outputs.code == 'true' && (github.event_name == 'pull_request')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -44,6 +61,8 @@ jobs:
           fi
 
   build-test:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -84,6 +103,8 @@ jobs:
           MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-disable-isolation"
 
   shear:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -96,6 +117,8 @@ jobs:
         run: cargo shear
 
   deny:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
