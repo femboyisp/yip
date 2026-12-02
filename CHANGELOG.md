@@ -55,6 +55,7 @@ All notable changes to this project are documented here, following
   - Updated `PeerManager::install_established_session_at` to rotate existing `EpochSet` sessions via `promote_from_rekey` instead of overwriting them, preserving the previous-epoch grace window across worker shards during rekey.
 
 ### Added
+- **`shard_cpu_offset` (`bin/yipd`).** Worker shard `k` is pinned to core `(offset + k) % cores`, so two daemons on one machine can use different cores. Previously shard `k` always took core `k`, and a shard number past the last core was not pinned at all.
 - **High-RTT Netem Validation (`crates/yip-bench`, CI, #313).**
   - Added `crates/yip-bench/tests/run-high-rtt.sh`: 100/200/300 ms RTT at 0/1/5/10% loss with CUBIC and BBR on a rate-limited link, reporting goodput, wire bytes per delivered byte and receiver stalls, and asserting floors with `ASSERT=true`. Wired into the benchmark workflows as `high-rtt-netem`.
 - **OpenZiti & Netmaker Benchmark Contender Integration & Trust-Model Comparison (`crates/yip-bench`, `docs`, #303).**
