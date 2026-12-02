@@ -9,7 +9,7 @@ All notable changes to this project are documented here, following
 - **Fragmented Handshakes Through the Relay (`bin/yipd`).**
   - Handshake fragments (`HandshakeFrag`) that arrived through the rendezvous relay were dropped, so peers whose hello needs fragments, such as one carrying a membership certificate, could not connect over it.
 - **Flaky High-RTT Check (`crates/yip-bench`, CI).**
-  - `run-high-rtt.sh` judged one run per cell. CI now makes three and applies the goodput floor to the best. One run of the three may stall or give no result, which is reported; wire overhead is still checked on each.
+  - `run-high-rtt.sh` judged one run per cell. CI now makes three and applies the goodput floor to the best. One run of the three may stall or give no result, which is reported; wire overhead is still checked on each. Each round trip gets a fresh tunnel, started once the path has that delay; one started before measured the shorter path and sized its repair to it.
 - **Tunnel Stalled While Sending More Than It Could Carry (`crates/yip-io`, `bin/yipd`).**
   - The poll, sharded, QUIC and TLS loops read the TUN device, and most of them the socket, until it was empty. While an application sent faster than that, nothing was received, ticked or reported: pings waited up to 5 s behind a 2 Gbit/s UDP flood. Each source now gets a bounded turn, and the wait is under 100 ms.
 - **Mesh Discovery With Obfuscation (`bin/yipd`, #327).**
