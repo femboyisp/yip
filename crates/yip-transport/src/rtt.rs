@@ -69,6 +69,14 @@ impl RttEstimator {
     /// Only a report that advances `high_counter` is a sample: one that repeats
     /// it says nothing about when the counter arrived.
     pub fn on_feedback(&mut self, high_counter: u64, now_ms: u64) {
+        // A peer that has received nothing yet reports 0 as well, and keeps
+        // reporting, as a keepalive. Taken as a sample, a report arriving right
+        // after counter 0 left would pass for a round trip of a millisecond or two
+        // and stay the minimum for its window. A genuine report of counter 0 is
+        // one sample lost.
+        if high_counter == 0 {
+            return;
+        }
         if self.last_high.is_some_and(|last| high_counter <= last) {
             return;
         }
@@ -150,6 +158,19 @@ fn ceil_ms(v: f64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A report from a peer that has received nothing names counter 0.
+    #[test]
+    fn a_report_naming_counter_zero_is_not_a_sample() {
+        let mut r = RttEstimator::new();
+        r.on_send(0, 100);
+        r.on_feedback(0, 101);
+        assert_eq!(r.min_ms(), None);
+        assert_eq!(r.srtt_ms(), None);
+        r.on_send(1, 102);
+        r.on_feedback(1, 302);
+        assert_eq!(r.min_ms(), Some(200));
+    }
 
     #[test]
     fn no_samples_means_no_estimate() {
