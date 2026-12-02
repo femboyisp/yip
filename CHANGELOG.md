@@ -6,6 +6,8 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Fixed
+- **Documentation Recommended the Slower Crypto Setting (`docs`).**
+  - `crypto_workers=auto` was described as the fast setting. Measured, every worker count was slower than the default inline crypto (2,290 Mbit/s with 0 workers, 1,820 with `auto`, one stream). The docs now say so; the default stays 0.
 - **`YIP_EGRESS_POOL` Tunnels Never Came Up (`bin/yipd`).**
   - With the egress pool on, handshakes also left from pool sockets, whose ports nothing reads, so the peer's answer was lost. Only established data uses the pool now.
 - **`yip-verify` Tests Failed When Run On Their Own (`crates/yip-verify`).**
