@@ -6,6 +6,8 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Fixed
+- **Dependency Check Failed on a Yanked Crate (`Cargo.lock`).**
+  - `pin-project-lite` 0.2.18 was yanked, so `cargo deny` failed on every pull request. Updated to 0.2.19.
 - **Inner TCP Resent Whole Windows at 10% Loss (`crates/yip-transport`, #312).**
   - When the tunnel let a gap through while still holding later packets for repair, the sender's retransmission of that gap went straight to the receiver, ahead of the held packets. The sender then saw a packet it had just sent arrive before thousands it sent earlier, and RACK loss detection took all of those for lost. Such retransmissions now wait until what was held ahead of them has gone out; they count against the same 32,768-packet budget.
   - Single CUBIC stream, 50 ms RTT, 10% loss, 1 Gbit/s: runs that resent a whole window (13,000-28,000 retransmissions) went from 6 of 23 to 0 of 12; the most in any run is now 260. 5% loss and short paths are unchanged.
