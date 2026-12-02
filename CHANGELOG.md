@@ -6,6 +6,8 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Fixed
+- **`YIP_EGRESS_POOL` Tunnels Never Came Up (`bin/yipd`).**
+  - With the egress pool on, handshakes also left from pool sockets, whose ports nothing reads, so the peer's answer was lost. Only established data uses the pool now.
 - **Fragmented Handshakes Through the Relay (`bin/yipd`).**
   - Handshake fragments (`HandshakeFrag`) that arrived through the rendezvous relay were dropped, so peers whose hello needs fragments, such as one carrying a membership certificate, could not connect over it.
 - **Flaky High-RTT Check (`crates/yip-bench`, CI).**
