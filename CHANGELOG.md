@@ -8,13 +8,16 @@ All notable changes to this project are documented here, following
 ### Fixed
 - **`yip-verify` Tests Failed When Run On Their Own (`crates/yip-verify`).**
   - `cargo test -p yip-verify` failed three zero-allocation tests with a handshake error: their test tunnels need `yip-crypto`'s `testutil` feature, which only a whole-workspace run switched on. The crate now asks for it.
+- **Long Lossy Paths Slower Than 0.2.0 (`crates/yip-transport`, `bin/yipd`).**
+  - A loss report from a peer that had received nothing named counter 0, and a report arriving just after counter 0 left was taken as a round trip of a millisecond or two. That stayed the minimum for up to 20 s, often from the start of a session or epoch, and turned off everything sized to the path. Such reports are no longer samples.
+  - Since 0.2.0 stopped sending every packet twice, a repair on a path over 150 ms is visible to the inner sender, and a CUBIC stream left slow start at the first one. Such paths now protect every bulk packet under heavy loss (4% and up), whether or not they look loaded; lighter loss keeps the usual protection while the path has headroom, so copies do not take the room of new data on a capped link. Single CUBIC stream, 200 ms, Mbit/s, 0.2.0 against now: 1 Gbit/s link, 1% loss 348-371 against 258-443, 5% 173-246 against 220-253; 200 Mbit/s link, clean 77 against 146-152, 1% 77-78 against 113-140, 5% 43-79 against 50-56. At 300 ms and 2% it is 12% slower than 0.2.0.
 - **Inner TCP Retransmissions on Lossy Links (`crates/yip-transport`, #312).**
   - When one gap outlived its hold, or the reorder buffer filled, everything held was released with every gap in it, so one late repair became thousands of losses. Only the gap that expired is let through now, and up to 32,768 packets (was 16,384; 64 MB per session) are held, since a full queue makes repairs take longer than the path's round trip.
   - Single CUBIC stream at 1 Gbit/s, retransmissions per run: 10 ms RTT and 5% loss, 34,000-49,000 to 0-2; 50 ms and 5%, 4,200-15,700 to mostly 0-31 (1 of 6 runs burst). Throughput is unchanged.
 - **Fragmented Handshakes Through the Relay (`bin/yipd`).**
   - Handshake fragments (`HandshakeFrag`) that arrived through the rendezvous relay were dropped, so peers whose hello needs fragments, such as one carrying a membership certificate, could not connect over it.
 - **Flaky High-RTT Check (`crates/yip-bench`, CI).**
-  - `run-high-rtt.sh` judged one run per cell. CI now makes three and applies the goodput floor to the best. One run of the three may stall or give no result, which is reported; wire overhead is still checked on each.
+  - `run-high-rtt.sh` judged one run per cell. CI now makes three and applies the goodput floor to the best. One run of the three may stall or give no result, which is reported; wire overhead is still checked on each. Each round trip gets a fresh tunnel, started once the path has that delay; one started before measured the shorter path and sized its repair to it.
 - **Tunnel Stalled While Sending More Than It Could Carry (`crates/yip-io`, `bin/yipd`).**
   - The poll, sharded, QUIC and TLS loops read the TUN device, and most of them the socket, until it was empty. While an application sent faster than that, nothing was received, ticked or reported: pings waited up to 5 s behind a 2 Gbit/s UDP flood. Each source now gets a bounded turn, and the wait is under 100 ms.
 - **Mesh Discovery With Obfuscation (`bin/yipd`, #327).**
@@ -54,6 +57,7 @@ All notable changes to this project are documented here, following
   - Updated `PeerManager::install_established_session_at` to rotate existing `EpochSet` sessions via `promote_from_rekey` instead of overwriting them, preserving the previous-epoch grace window across worker shards during rekey.
 
 ### Added
+- **`shard_cpu_offset` (`bin/yipd`).** Worker shard `k` is pinned to core `(offset + k) % cores`, so two daemons on one machine can use different cores. Previously shard `k` always took core `k`, and a shard number past the last core was not pinned at all.
 - **High-RTT Netem Validation (`crates/yip-bench`, CI, #313).**
   - Added `crates/yip-bench/tests/run-high-rtt.sh`: 100/200/300 ms RTT at 0/1/5/10% loss with CUBIC and BBR on a rate-limited link, reporting goodput, wire bytes per delivered byte and receiver stalls, and asserting floors with `ASSERT=true`. Wired into the benchmark workflows as `high-rtt-netem`.
 - **OpenZiti & Netmaker Benchmark Contender Integration & Trust-Model Comparison (`crates/yip-bench`, `docs`, #303).**
@@ -67,6 +71,10 @@ All notable changes to this project are documented here, following
   - Added automatic OS TUN IPv4 address/route setup in `yipd`, `Mesh IPv4` / `allowed_ips` reporting in `yipctl status` and `yipctl peers`, `--node-ipv4` / `--advertise-routes` / `--ipv4-pool` allocation in `yip-ca sign-cert`, and a 3-node `netns` mesh IPv4 + RPF integration test in CI.
 
 ### Changed
+- **Documentation-Only Pull Requests Can Merge Without an Override (`.github/workflows`).**
+  - Their required checks never started, because `paths-ignore` skipped the whole workflow. The workflows now always start, and a first job skips the required ones when only documentation changed, which counts as passing.
+- **Mutation Testing Covers `yipd` and `yip-io` on Pull Requests (`.github/workflows`).**
+  - Pull requests were mutation-tested in six library crates only; `yipd` and `yip-io`, where most changes land, were covered nightly or not at all. Both are now included, split over four parallel jobs.
 - **Pinned Rust Toolchain (`rust-toolchain.toml`).**
   - Local hooks and CI now use the same Rust version, so a lint added by a newer stable release cannot fail CI on code that passed locally.
 - **Workspace `v0.2.0` Publish Readiness (`Cargo.toml`).**

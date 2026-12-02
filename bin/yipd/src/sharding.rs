@@ -199,6 +199,17 @@ use crate::config::Config;
 const MAX_UDP_BATCHES: usize = yip_io::poll::MAX_UDP_BATCHES_PER_WAKE * yip_io::MAX_DATAGRAM_BATCH
     / yip_io::batch::BATCH_SIZE_64;
 
+/// The core worker shard `shard_id` is pinned to: counted from `offset`, and
+/// wrapped to the machine's `cores` rather than asking for one that does not
+/// exist.
+fn shard_core(offset: usize, shard_id: usize, cores: usize) -> usize {
+    offset.saturating_add(shard_id) % cores.max(1)
+}
+
+fn available_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+}
+
 /// Message passed across worker shards via lock-free SPSC ring buffers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShardMsg {
@@ -881,9 +892,10 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
             .spawn(move || -> io::Result<()> {
                 let _guard = ShutdownGuard;
 
-                if let Err(e) = yip_io::pin_current_thread(shard_id) {
+                let core = shard_core(cfg.shard_cpu_offset, shard_id, available_cores());
+                if let Err(e) = yip_io::pin_current_thread(core) {
                     eprintln!(
-                        "warning: sched_setaffinity(core={shard_id}) failed: {e} -- continuing unpinned"
+                        "warning: sched_setaffinity(core={core}) failed: {e} -- continuing unpinned"
                     );
                 }
 
@@ -1579,6 +1591,15 @@ mod tests {
             key[i * 8..(i + 1) * 8].copy_from_slice(&state.to_le_bytes());
         }
         key
+    }
+
+    #[test]
+    fn shard_cores_start_at_the_offset_and_wrap() {
+        assert_eq!(shard_core(0, 3, 12), 3);
+        assert_eq!(shard_core(6, 3, 12), 9);
+        assert_eq!(shard_core(6, 7, 12), 1);
+        assert_eq!(shard_core(0, 5, 4), 1, "more shards than cores");
+        assert_eq!(shard_core(usize::MAX, 2, 0), 0);
     }
 
     #[test]
