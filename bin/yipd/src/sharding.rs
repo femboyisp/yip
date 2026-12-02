@@ -199,6 +199,17 @@ use crate::config::Config;
 const MAX_UDP_BATCHES: usize = yip_io::poll::MAX_UDP_BATCHES_PER_WAKE * yip_io::MAX_DATAGRAM_BATCH
     / yip_io::batch::BATCH_SIZE_64;
 
+/// The core worker shard `shard_id` is pinned to: counted from `offset`, and
+/// wrapped to the machine's `cores` rather than asking for one that does not
+/// exist.
+fn shard_core(offset: usize, shard_id: usize, cores: usize) -> usize {
+    offset.saturating_add(shard_id) % cores.max(1)
+}
+
+fn available_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+}
+
 /// Message passed across worker shards via lock-free SPSC ring buffers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShardMsg {
@@ -514,16 +525,21 @@ fn handle_dispatch_out(
     }
 }
 
+/// The socket to send a batch led by `first` from. Only established data uses
+/// the egress pool: the peer answers a handshake at the address it came from,
+/// and nothing reads the pool's sockets.
 pub(crate) fn select_egress_socket<'a>(
     default_sock: &'a std::net::UdpSocket,
     pool: &'a [std::net::UdpSocket],
     pkt: &[u8],
     is_tap: bool,
-    dst: std::net::SocketAddr,
+    first: &yip_io::poll::EgressDatagram,
 ) -> &'a std::net::UdpSocket {
-    if pool.is_empty() {
+    let is_data = first.bytes.first() == Some(&(crate::handshake::PacketType::Data as u8));
+    if pool.is_empty() || !is_data {
         return default_sock;
     }
+    let dst = first.dst;
     let ip_pkt = if is_tap {
         if pkt.len() >= 14
             && ((pkt[12] == 0x08 && pkt[13] == 0x00) || (pkt[12] == 0x86 && pkt[13] == 0xdd))
@@ -881,9 +897,10 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
             .spawn(move || -> io::Result<()> {
                 let _guard = ShutdownGuard;
 
-                if let Err(e) = yip_io::pin_current_thread(shard_id) {
+                let core = shard_core(cfg.shard_cpu_offset, shard_id, available_cores());
+                if let Err(e) = yip_io::pin_current_thread(core) {
                     eprintln!(
-                        "warning: sched_setaffinity(core={shard_id}) failed: {e} -- continuing unpinned"
+                        "warning: sched_setaffinity(core={core}) failed: {e} -- continuing unpinned"
                     );
                 }
 
@@ -1192,7 +1209,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                 &egress_pool,
                                                 pkt,
                                                 is_tap,
-                                                first_dg.dst,
+                                                first_dg,
                                             )
                                             .as_raw_fd()
                                         } else {
@@ -1221,7 +1238,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             &egress_pool,
                                             pkt,
                                             is_tap,
-                                            first_dg.dst,
+                                            first_dg,
                                         )
                                         .as_raw_fd()
                                     } else {
@@ -1298,7 +1315,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     &egress_pool,
                                     &tun_buf[vnet_len..],
                                     is_tap,
-                                    first_dg.dst,
+                                    first_dg,
                                 )
                                 .as_raw_fd()
                             } else {
@@ -1334,7 +1351,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                         &egress_pool,
                                                         pkt,
                                                         is_tap,
-                                                        first_dg.dst,
+                                                        first_dg,
                                                     )
                                                     .as_raw_fd()
                                                 } else {
@@ -1359,7 +1376,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                         &egress_pool,
                                                         pkt,
                                                         is_tap,
-                                                        first_dg.dst,
+                                                        first_dg,
                                                     )
                                                     .as_raw_fd()
                                                 } else {
@@ -1470,7 +1487,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     &egress_pool,
                                     &tun_buf[vnet_len..],
                                     is_tap,
-                                    first_dg.dst,
+                                    first_dg,
                                 )
                                 .as_raw_fd()
                             } else {
@@ -1579,6 +1596,15 @@ mod tests {
             key[i * 8..(i + 1) * 8].copy_from_slice(&state.to_le_bytes());
         }
         key
+    }
+
+    #[test]
+    fn shard_cores_start_at_the_offset_and_wrap() {
+        assert_eq!(shard_core(0, 3, 12), 3);
+        assert_eq!(shard_core(6, 3, 12), 9);
+        assert_eq!(shard_core(6, 7, 12), 1);
+        assert_eq!(shard_core(0, 5, 4), 1, "more shards than cores");
+        assert_eq!(shard_core(usize::MAX, 2, 0), 0);
     }
 
     #[test]
@@ -1947,6 +1973,47 @@ mod tests {
         assert!(timer.should_check_time(2049));
     }
 
+    fn data(dst: SocketAddr) -> yip_io::poll::EgressDatagram {
+        yip_io::poll::EgressDatagram {
+            fate: 0,
+            dst,
+            bytes: vec![crate::handshake::PacketType::Data as u8, 0],
+        }
+    }
+
+    /// The peer answers a handshake where it came from, and nothing reads the
+    /// pool's sockets.
+    #[test]
+    fn only_data_leaves_from_the_egress_pool() {
+        let default = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let pool =
+            crate::port::bind_udp_egress_pool(SocketAddr::from(([127, 0, 0, 1], 0)), 2).unwrap();
+        let dst: SocketAddr = "192.0.2.1:51820".parse().unwrap();
+        let port = |s: &std::net::UdpSocket| s.local_addr().unwrap().port();
+        for t in [
+            crate::handshake::PacketType::HandshakeInit,
+            crate::handshake::PacketType::HandshakeResp,
+            crate::handshake::PacketType::HandshakeFrag,
+            crate::handshake::PacketType::Control,
+            crate::handshake::PacketType::EncryptedControl,
+        ] {
+            let mut dg = data(dst);
+            dg.bytes[0] = t as u8;
+            let chosen = select_egress_socket(&default, &pool, &[], false, &dg);
+            assert_eq!(port(chosen), port(&default), "{t:?}");
+        }
+        assert_ne!(
+            port(select_egress_socket(
+                &default,
+                &pool,
+                &[],
+                false,
+                &data(dst)
+            )),
+            port(&default)
+        );
+    }
+
     #[test]
     fn test_select_egress_socket_address_family_matching() {
         let v4_default = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind v4 default");
@@ -1957,7 +2024,7 @@ mod tests {
         let v4_dst: SocketAddr = "192.0.2.1:51820".parse().unwrap();
 
         // 1. When pool is IPv4 and peer destination is IPv6 -> safely falls back to default socket
-        let selected = select_egress_socket(&v4_default, &v4_pool, &[], false, v6_dst);
+        let selected = select_egress_socket(&v4_default, &v4_pool, &[], false, &data(v6_dst));
         assert_eq!(
             selected.local_addr().unwrap().port(),
             v4_default.local_addr().unwrap().port(),
@@ -1965,7 +2032,7 @@ mod tests {
         );
 
         // 2. When pool is IPv4 and peer destination is IPv4 -> selects socket from pool
-        let selected = select_egress_socket(&v4_default, &v4_pool, &[], false, v4_dst);
+        let selected = select_egress_socket(&v4_default, &v4_pool, &[], false, &data(v4_dst));
         let selected_port = selected.local_addr().unwrap().port();
         assert!(
             selected_port == v4_pool[0].local_addr().unwrap().port()
@@ -1978,7 +2045,8 @@ mod tests {
             if let Ok(v6_pool) =
                 crate::port::bind_udp_egress_pool(SocketAddr::from(([0u8; 16], 0)), 2)
             {
-                let selected_v6 = select_egress_socket(&v6_default, &v6_pool, &[], false, v6_dst);
+                let selected_v6 =
+                    select_egress_socket(&v6_default, &v6_pool, &[], false, &data(v6_dst));
                 assert!(selected_v6.local_addr().unwrap().is_ipv6());
                 let selected_v6_port = selected_v6.local_addr().unwrap().port();
                 assert!(
@@ -1987,7 +2055,8 @@ mod tests {
                 );
 
                 // 4. When pool is IPv6 and destination is IPv4 -> safely falls back to default socket
-                let fallback_v4 = select_egress_socket(&v6_default, &v6_pool, &[], false, v4_dst);
+                let fallback_v4 =
+                    select_egress_socket(&v6_default, &v6_pool, &[], false, &data(v4_dst));
                 assert_eq!(
                     fallback_v4.local_addr().unwrap().port(),
                     v6_default.local_addr().unwrap().port()

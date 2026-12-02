@@ -469,13 +469,15 @@ The parallel crypto pool strictly bounds resident memory usage:
 - Total memory overhead across all worker threads remains strictly below 50 MB resident set size (RSS), adhering to `#![forbid(unsafe_code)]` and zero-leakage safety guarantees.
 
 #### 6. Configuration & Runtime Flags
-The crypto worker pool is configured in `yipd.conf` or overridden via CLI flags:
+The crypto worker pool is configured in `yipd.conf` or overridden via CLI flags.
+
+> **Measured slower than inline crypto.** On a 12-core machine, one TCP stream through one shard ran at about 2,290 Mbit/s with `crypto_workers=0`, 2,130 with 1 worker, 2,040 with 2, 1,800 with 4 and 1,820 with `auto`. The workers only take the ChaCha20-Poly1305 step, and moving each packet to another core and back costs more than that step saves. Leave it at 0 (the default) unless your own measurements show a gain.
 
 ```ini
 # /etc/yip/yipd.conf
 
 # Number of dedicated crypto worker threads (0 = inline synchronous crypto, >0 = parallel pool, "auto" = logical core count)
-crypto_workers = "auto"
+crypto_workers = 0
 
 # Legacy alias
 # crypto_threads = 4
@@ -483,7 +485,7 @@ crypto_workers = "auto"
 
 Command-line override:
 ```bash
-# Enable parallel crypto workers auto-scaled to available CPU cores
+# Parallel crypto workers, one per logical core (measured slower; see the note above)
 yipd --crypto-workers auto /etc/yip/yipd.conf
 
 # Explicit worker count
