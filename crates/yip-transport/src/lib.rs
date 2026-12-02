@@ -374,6 +374,13 @@ impl Transport {
         self.controllers[class_index(FlowClass::Bulk)].set_proactive(proactive);
     }
 
+    /// Have ARQ classes protect every object under heavy loss where a repair
+    /// would always be too slow; see
+    /// [`AdaptiveController::set_too_long_to_repair`].
+    pub fn set_too_long_to_repair(&mut self, too_long: bool) {
+        self.controllers[class_index(FlowClass::Bulk)].set_too_long_to_repair(too_long);
+    }
+
     /// Dynamically override the repair ratio across all flow class controllers.
     pub fn set_fec_repair_ratio(&mut self, ratio: f32) {
         for c in &mut self.controllers {
@@ -598,6 +605,29 @@ mod tests {
         ] {
             assert_eq!(t.params_for(class).symbol_size, 1200);
         }
+    }
+
+    /// The switch reaches the bulk class: once loss is seen, every bulk object
+    /// carries copies on a path too long to repair under heavy loss.
+    #[test]
+    fn too_long_to_repair_protects_bulk_objects() {
+        let copies = |too_long: bool| {
+            let mut t = Transport::new(vec![], 1200);
+            for _ in 0..100 {
+                t.observe_unprotected(FlowClass::Bulk, 50, 1_000);
+            }
+            t.observe_loss(FlowClass::Bulk, 0.0);
+            t.set_too_long_to_repair(too_long);
+            (0..50)
+                .map(|_| {
+                    t.encode_scratch_with_class(&[7; 100], FlowClass::Bulk)
+                        .len()
+                        - 1
+                })
+                .sum::<usize>()
+        };
+        assert_eq!(copies(true), 100, "two copies each at 5% loss");
+        assert!(copies(false) < 10, "proportional to the loss");
     }
 
     #[test]
