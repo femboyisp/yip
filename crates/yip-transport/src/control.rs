@@ -64,6 +64,9 @@ pub struct AdaptiveController {
     /// Whether an ARQ class should protect objects up front rather than wait for
     /// repair; see [`AdaptiveController::set_proactive`].
     proactive: bool,
+    /// Whether a repair takes so long that protecting every object up front is
+    /// worth whatever it costs; see [`AdaptiveController::set_too_long_to_repair`].
+    too_long_to_repair: bool,
 }
 
 /// A millisecond-granular token bucket.
@@ -126,6 +129,7 @@ impl AdaptiveController {
                 MAX_DUPLICATES_PER_SEC
             }),
             proactive: false,
+            too_long_to_repair: false,
         }
     }
 
@@ -158,6 +162,16 @@ impl AdaptiveController {
     /// No effect on other classes.
     pub fn set_proactive(&mut self, proactive: bool) {
         self.proactive = proactive;
+    }
+
+    /// Set whether a repair takes so long that the inner sender reads its wait as
+    /// path delay: on such a path the slow start of a CUBIC stream ends at the
+    /// first one. Under heavy loss an ARQ class then protects every object
+    /// whether or not the path looks loaded and at any rate. Lighter loss is left
+    /// to [`Self::set_proactive`]: copies on a capped link would take the room
+    /// of new data.
+    pub fn set_too_long_to_repair(&mut self, too_long: bool) {
+        self.too_long_to_repair = too_long;
     }
 
     /// The current minimum ratio floor.
@@ -319,7 +333,10 @@ impl AdaptiveController {
             return 0;
         }
         if self.arq {
-            if self.proactive && self.raw_loss() >= PROACTIVE_MIN_LOSS {
+            // Where a repair is too slow, heavy loss is protected however loaded
+            // the path looks: a CUBIC stream there would not leave slow start.
+            let forced = self.too_long_to_repair && self.raw_loss() >= PROACTIVE_DOUBLE_LOSS;
+            if (self.proactive || forced) && self.raw_loss() >= PROACTIVE_MIN_LOSS {
                 let (want, probe_interval) = if self.raw_loss() >= PROACTIVE_DOUBLE_LOSS {
                     (2, PROBE_INTERVAL_HIGH_LOSS)
                 } else {
@@ -330,7 +347,7 @@ impl AdaptiveController {
                     self.since_probe = 0;
                     return 0;
                 }
-                if self.duplicates.take(want, now_ms) {
+                if forced || self.duplicates.take(want, now_ms) {
                     return want.max(self.repair_count(source_symbols));
                 }
             }
@@ -542,6 +559,37 @@ mod tests {
         assert!(
             c.next_repair_count(1, 10_000) + c.next_repair_count(1, 10_000) <= 1,
             "off: proportional"
+        );
+    }
+
+    /// Where a repair is always too slow, heavy loss is protected past the rate
+    /// ceiling and whether or not proactive is set.
+    #[test]
+    fn a_path_too_long_to_repair_protects_every_object_under_heavy_loss() {
+        let at = |per_mille: u32, too_long: bool| {
+            let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+            c.set_too_long_to_repair(too_long);
+            for _ in 0..100 {
+                c.observe_unprotected(per_mille, 1_000);
+            }
+            c.set_ratio(0.0);
+            c
+        };
+        let objects = 20_000;
+        assert_eq!(
+            emitted(&mut at(50, true), 1, objects),
+            2 * (objects - objects / PROBE_INTERVAL_HIGH_LOSS),
+            "twice over, past the rate ceiling"
+        );
+        assert_eq!(
+            emitted(&mut at(20, true), 1, 1_000),
+            0,
+            "lighter loss: not forced"
+        );
+        assert_eq!(emitted(&mut at(0, true), 1, 1_000), 0, "a clean link");
+        assert!(
+            emitted(&mut at(50, false), 1, objects) < 1_000,
+            "off: the ceiling"
         );
     }
 
