@@ -66,6 +66,9 @@ All notable changes to this project are documented here, following
   - Updated `PeerManager::install_established_session_at` to rotate existing `EpochSet` sessions via `promote_from_rekey` instead of overwriting them, preserving the previous-epoch grace window across worker shards during rekey.
 
 ### Added
+- **Distribution Packages and armv7 Builds (`packaging/`, release CI).**
+  - Releases now carry `.deb`, `.rpm` and Alpine `.apk` packages, built with nFPM from the static binaries, plus a `PKGBUILD` for the AUR package `yip-bin`. They install to `/usr/bin` with the systemd units (OpenRC on Alpine), `/etc/yip/` and an example config in `/usr/share/yip/`; nothing is enabled until there is a config. Each is installed and removed in a clean Debian, Fedora, Alpine and Arch container before a release is published, and on every pull request that touches packaging.
+  - A third static target, `armv7-unknown-linux-musleabihf`, for 32-bit ARM boards and routers; `install.sh` picks it on `armv7l`. `io-uring` has no 32-bit bindings of its own, so its 64-bit ones are used: every io_uring struct is fixed-width, and the crate's layout tests pass for armv7 under qemu.
 - **`shard_cpu_offset` (`bin/yipd`).** Worker shard `k` is pinned to core `(offset + k) % cores`, so two daemons on one machine can use different cores. Previously shard `k` always took core `k`, and a shard number past the last core was not pinned at all.
 - **High-RTT Netem Validation (`crates/yip-bench`, CI, #313).**
   - Added `crates/yip-bench/tests/run-high-rtt.sh`: 100/200/300 ms RTT at 0/1/5/10% loss with CUBIC and BBR on a rate-limited link, reporting goodput, wire bytes per delivered byte and receiver stalls, and asserting floors with `ASSERT=true`. Wired into the benchmark workflows as `high-rtt-netem`.
