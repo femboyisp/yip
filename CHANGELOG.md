@@ -6,6 +6,8 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Fixed
+- **`YIP_EGRESS_POOL` Tunnels Never Came Up (`bin/yipd`).**
+  - With the egress pool on, handshakes also left from pool sockets, whose ports nothing reads, so the peer's answer was lost. Only established data uses the pool now.
 - **`yip-verify` Tests Failed When Run On Their Own (`crates/yip-verify`).**
   - `cargo test -p yip-verify` failed three zero-allocation tests with a handshake error: their test tunnels need `yip-crypto`'s `testutil` feature, which only a whole-workspace run switched on. The crate now asks for it.
 - **Long Lossy Paths Slower Than 0.2.0 (`crates/yip-transport`, `bin/yipd`).**
