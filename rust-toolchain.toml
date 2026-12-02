@@ -4,4 +4,4 @@
 channel = "1.100"
 profile = "minimal"
 components = ["clippy", "rustfmt", "llvm-tools"]
-targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "armv7-unknown-linux-musleabihf"]

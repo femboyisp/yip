@@ -5,6 +5,14 @@ name: Release
   push:
     tags:
       - 'v*'
+  # Pull requests that touch packaging build every target and install-test the
+  # packages; only a tag or a dispatch with a tag publishes.
+  pull_request:
+    paths:
+      - 'packaging/**'
+      - 'contrib/**'
+      - '.github/workflows/release.yml'
+      - 'rust-toolchain.toml'
   workflow_dispatch:
     inputs:
       tag:
@@ -43,6 +51,21 @@ jobs:
             cc: aarch64-linux-musl-gcc
             cxx: aarch64-linux-musl-g++
             ar: aarch64-linux-musl-ar
+          # musl.cc has no hard-float ARMv7 toolchain; Bootlin publishes
+          # versioned, checksummed ones.
+          - target: armv7-unknown-linux-musleabihf
+            musl_cross_url: https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--musl--stable-2026.08-1.tar.xz
+            musl_cross_sha256: 9147bafae4aa272321a3c6440d04d83b7e23411b2d344f875541d84c4444ba9b
+            musl_cross_dir: armv7-eabihf--musl--stable-2026.08-1
+            linker: arm-buildroot-linux-musleabihf-gcc
+            cc: arm-buildroot-linux-musleabihf-gcc
+            cxx: arm-buildroot-linux-musleabihf-g++
+            ar: arm-buildroot-linux-musleabihf-ar
+            sysroot: armv7-eabihf--musl--stable-2026.08-1/arm-buildroot-linux-musleabihf/sysroot
+            # io-uring ships kernel bindings for 64-bit targets only. Its
+            # structs are all fixed-width, and its own layout tests pass for
+            # armv7 under qemu-arm, so the 64-bit bindings are used as is.
+            extra_rustflags: --cfg io_uring_skip_arch_check
 
     steps:
       - name: Checkout repository
@@ -61,10 +84,10 @@ jobs:
       - name: Set up musl cross-compilation toolchain
         run: |
           echo "Fetching ${{ matrix.target }} musl toolchain..."
-          TMP_TGZ="$(mktemp --suffix=.tgz)"
+          TMP_TGZ="$(mktemp)"
           curl -fsSL --retry 3 --retry-connrefused "${{ matrix.musl_cross_url }}" -o "$TMP_TGZ"
           echo "${{ matrix.musl_cross_sha256 }}  $TMP_TGZ" | sha256sum -c -
-          sudo tar -xz -f "$TMP_TGZ" -C /opt
+          sudo tar -x -f "$TMP_TGZ" -C /opt
           rm -f "$TMP_TGZ"
           echo "/opt/${{ matrix.musl_cross_dir }}/bin" >> $GITHUB_PATH
           UPPER_TARGET="$(echo "${{ matrix.target }}" | tr '[:lower:]' '[:upper:]' | tr '-' '_')"
@@ -72,8 +95,11 @@ jobs:
           echo "CC_${{ matrix.target }}=/opt/${{ matrix.musl_cross_dir }}/bin/${{ matrix.cc }}" >> $GITHUB_ENV
           echo "CXX_${{ matrix.target }}=/opt/${{ matrix.musl_cross_dir }}/bin/${{ matrix.cxx }}" >> $GITHUB_ENV
           echo "AR_${{ matrix.target }}=/opt/${{ matrix.musl_cross_dir }}/bin/${{ matrix.ar }}" >> $GITHUB_ENV
-          SYSROOT_DIR="$(echo "${{ matrix.target }}" | sed 's/-unknown-/-/')"
-          echo "BINDGEN_EXTRA_CLANG_ARGS_${{ matrix.target }}=--sysroot=/opt/${{ matrix.musl_cross_dir }}/${SYSROOT_DIR}" >> $GITHUB_ENV
+          SYSROOT="${{ matrix.sysroot }}"
+          if [ -z "$SYSROOT" ]; then
+            SYSROOT="${{ matrix.musl_cross_dir }}/$(echo "${{ matrix.target }}" | sed 's/-unknown-/-/')"
+          fi
+          echo "BINDGEN_EXTRA_CLANG_ARGS_${{ matrix.target }}=--sysroot=/opt/${SYSROOT}" >> $GITHUB_ENV
 
       - name: Resolve release tag
         id: vars
@@ -83,7 +109,8 @@ jobs:
             if [[ "${{ github.ref }}" == refs/tags/* ]]; then
               TAG="${{ github.ref_name }}"
             else
-              TAG="v0.0.0-${GITHUB_SHA::8}"
+              # Snapshot builds: rpm and Arch versions cannot carry a hyphen.
+              TAG="v0.0.0"
             fi
           fi
           case "$TAG" in
@@ -94,6 +121,7 @@ jobs:
 
       - name: Build release binaries
         run: |
+          RUSTFLAGS="${RUSTFLAGS} ${{ matrix.extra_rustflags }}" \
           cargo build --release --target ${{ matrix.target }} \
             -p yipd -p yip-ca -p yip-rendezvous-bin
 
@@ -110,43 +138,53 @@ jobs:
             fi
           done
 
-      - name: Package release archive
+      - name: Install nFPM
         run: |
-          TAG="${{ steps.vars.outputs.tag }}"
-          TARGET="${{ matrix.target }}"
-          PKG_NAME="yip-${TAG}-${TARGET}"
-          STAGE_DIR="${RUNNER_TEMP:-/tmp}/${PKG_NAME}"
-          rm -rf "${STAGE_DIR}"
-          mkdir -p "${STAGE_DIR}"
+          NFPM_VERSION=2.49.0
+          NFPM_SHA256=2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7
+          TMP_TGZ="$(mktemp)"
+          curl -fsSL --retry 3 "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" -o "$TMP_TGZ"
+          echo "${NFPM_SHA256}  $TMP_TGZ" | sha256sum -c -
+          sudo tar -xzf "$TMP_TGZ" -C /usr/local/bin nfpm
+          rm -f "$TMP_TGZ"
 
-          TARGET_DIR="target/${TARGET}/release"
-          cp "${TARGET_DIR}/yipd" "${STAGE_DIR}/"
-          cp "${TARGET_DIR}/yip-ca" "${STAGE_DIR}/"
-          cp "${TARGET_DIR}/yip-rendezvous" "${STAGE_DIR}/"
-          cp example.config "${STAGE_DIR}/"
-          cp LICENSE "${STAGE_DIR}/"
-          cp README.md "${STAGE_DIR}/"
-          cp -r contrib "${STAGE_DIR}/"
-
-          tar -czvf "${PKG_NAME}.tar.gz" -C "${RUNNER_TEMP:-/tmp}" "${PKG_NAME}"
-          sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256"
-
-          mkdir -p dist
-          mv "${PKG_NAME}.tar.gz" dist/
-          mv "${PKG_NAME}.tar.gz.sha256" dist/
+      - name: Package tarball, .deb, .rpm and .apk
+        run: |
+          bash packaging/build-packages.sh "${{ matrix.target }}" "${{ steps.vars.outputs.tag }}" \
+            "target/${{ matrix.target }}/release" dist
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
-          path: |
-            dist/yip-*.tar.gz
-            dist/yip-*.tar.gz.sha256
+          path: dist/*
           if-no-files-found: error
+
+  test-packages:
+    name: install-test packages
+    needs: build-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download x86_64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-x86_64-unknown-linux-musl
+          path: dist
+
+      - name: Install in Debian, Fedora, Alpine and Arch
+        run: |
+          cd dist
+          sha256sum yip-*.tar.gz > SHA256SUMS
+          VERSION="$(ls yip-v*-x86_64-unknown-linux-musl.tar.gz | sed -E 's/^yip-v(.*)-x86_64-unknown-linux-musl\.tar\.gz$/\1/')"
+          cd ..
+          bash packaging/test-packages.sh dist "$VERSION"
 
   publish-release:
     name: publish
-    needs: build-release
+    needs: [build-release, test-packages]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     steps:
@@ -163,7 +201,7 @@ jobs:
       - name: Collate SHA256SUMS
         run: |
           cd dist
-          sha256sum yip-*.tar.gz > SHA256SUMS
+          sha256sum yip-*.tar.gz *.deb *.rpm *.apk > SHA256SUMS
           cat SHA256SUMS
 
       - name: Resolve release tag
@@ -179,11 +217,18 @@ jobs:
           esac
           echo "tag=$TAG" >> $GITHUB_OUTPUT
 
+      - name: Render the AUR PKGBUILD (yip-bin)
+        run: bash packaging/arch/render-pkgbuild.sh "${{ steps.vars.outputs.tag }}" dist/SHA256SUMS > dist/PKGBUILD
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.vars.outputs.tag }}
           files: |
             dist/yip-*.tar.gz
+            dist/*.deb
+            dist/*.rpm
+            dist/*.apk
             dist/SHA256SUMS
+            dist/PKGBUILD
           generate_release_notes: true

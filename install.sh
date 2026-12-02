@@ -74,8 +74,11 @@ if [ -z "$TARGET" ]; then
         aarch64|arm64)
             TARGET="aarch64-unknown-linux-musl"
             ;;
+        armv7l|armv7)
+            TARGET="armv7-unknown-linux-musleabihf"
+            ;;
         *)
-            echo "Error: Unsupported architecture '$ARCH'. Only x86_64/amd64 and aarch64/arm64 are supported." >&2
+            echo "Error: Unsupported architecture '$ARCH'. Only x86_64/amd64, aarch64/arm64 and armv7 are supported." >&2
             exit 1
             ;;
     esac

@@ -1,0 +1,76 @@
+# nFPM config for the .deb, .rpm and Alpine .apk packages.
+# Run through packaging/build-packages.sh, which stages the binaries and
+# rewritten units, runs nFPM from that staging directory (nFPM does not expand
+# variables in content paths, so they are relative to it) and sets YIP_ARCH and
+# YIP_VERSION.
+name: yip
+arch: ${YIP_ARCH}
+platform: linux
+version: ${YIP_VERSION}
+release: 1
+section: net
+priority: optional
+maintainer: femboyisp <yip@femboy.zip>
+description: |
+  Obfuscated, loss-tolerant mesh VPN.
+  yipd is the tunnel daemon; yip-ca issues mesh membership certificates and
+  yip-rendezvous helps peers behind NAT find each other. Services are
+  installed but not enabled: put a config in /etc/yip/yipd.conf (see
+  /usr/share/yip/example.config), then enable yipd.
+vendor: femboyisp
+homepage: https://github.com/femboyisp/yip
+license: AGPL-3.0-or-later
+
+contents:
+  - src: ./yipd
+    dst: /usr/bin/yipd
+    file_info: { mode: 0755 }
+  - src: ./yip-ca
+    dst: /usr/bin/yip-ca
+    file_info: { mode: 0755 }
+  - src: ./yip-rendezvous
+    dst: /usr/bin/yip-rendezvous
+    file_info: { mode: 0755 }
+
+  - dst: /etc/yip
+    type: dir
+    file_info: { mode: 0755 }
+
+  - src: ./example.config
+    dst: /usr/share/yip/example.config
+  - src: ./README.md
+    dst: /usr/share/doc/yip/README.md
+  - src: ./LICENSE
+    dst: /usr/share/licenses/yip/LICENSE
+
+  # systemd units for Debian/Ubuntu and Fedora/RHEL.
+  - src: ./systemd/yipd.service
+    dst: /usr/lib/systemd/system/yipd.service
+    packager: deb
+  - src: ./systemd/yip-rendezvous.service
+    dst: /usr/lib/systemd/system/yip-rendezvous.service
+    packager: deb
+  - src: ./systemd/yipd.service
+    dst: /usr/lib/systemd/system/yipd.service
+    packager: rpm
+  - src: ./systemd/yip-rendezvous.service
+    dst: /usr/lib/systemd/system/yip-rendezvous.service
+    packager: rpm
+
+  # OpenRC scripts for Alpine.
+  - src: ./openrc/yipd
+    dst: /etc/init.d/yipd
+    packager: apk
+    file_info: { mode: 0755 }
+  - src: ./openrc/yip-rendezvous
+    dst: /etc/init.d/yip-rendezvous
+    packager: apk
+    file_info: { mode: 0755 }
+
+overrides:
+  deb:
+    scripts:
+      postinstall: ./postinstall.sh
+  rpm:
+    scripts:
+      postinstall: ./postinstall.sh
