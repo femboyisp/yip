@@ -576,11 +576,10 @@ jobs:
         run: |
           DEBIAN_FRONTEND=noninteractive sudo apt-get install -y tshark
           sudo apt-get install -y suricata
-          UBUNTU_VER=$(lsb_release -rs)
-          echo "deb http://download.opensuse.org/repositories/security:/zeek/xUbuntu_${UBUNTU_VER}/ /" | sudo tee /etc/apt/sources.list.d/security:zeek.list
-          curl -fsSL "https://download.opensuse.org/repositories/security:zeek/xUbuntu_${UBUNTU_VER}/Release.key" | gpg --dearmor | sudo tee /etc/apt/trusted.gpg.d/security_zeek.gpg > /dev/null
-          sudo apt-get update
-          sudo apt-get install -y zeek-lts || sudo apt-get install -y zeek
+          # Zeek runs from its official, digest-pinned image. The OBS apt repo
+          # it used to come from let its signing key expire (2026-12-02).
+          sudo install -D -m 0755 bin/yipd/tests/zeek-in-docker.sh /opt/zeek/bin/zeek
+          /opt/zeek/bin/zeek --version
           echo "/opt/zeek/bin" >> $GITHUB_PATH
 
       - name: Run multi-engine DPI parser unit tests
