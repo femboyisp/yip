@@ -6,6 +6,8 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Fixed
+- **Documentation Recommended the Slower Crypto Setting (`docs`).**
+  - `crypto_workers=auto` was described as the fast setting. Measured, every worker count was slower than the default inline crypto (2,290 Mbit/s with 0 workers, 1,820 with `auto`, one stream). The docs now say so; the default stays 0.
 - **Inner TCP Retransmissions on Lossy Links (`crates/yip-transport`, #312).**
   - When one gap outlived its hold, or the reorder buffer filled, everything held was released with every gap in it, so one late repair became thousands of losses. Only the gap that expired is let through now, and up to 32,768 packets (was 16,384; 64 MB per session) are held, since a full queue makes repairs take longer than the path's round trip.
   - Single CUBIC stream at 1 Gbit/s, retransmissions per run: 10 ms RTT and 5% loss, 34,000-49,000 to 0-2; 50 ms and 5%, 4,200-15,700 to mostly 0-31 (1 of 6 runs burst). Throughput is unchanged.
