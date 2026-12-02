@@ -71,6 +71,8 @@ All notable changes to this project are documented here, following
 ### Changed
 - **Documentation-Only Pull Requests Can Merge Without an Override (`.github/workflows`).**
   - Their required checks never started, because `paths-ignore` skipped the whole workflow. The workflows now always start, and a first job skips the required ones when only documentation changed, which counts as passing.
+- **Mutation Testing Covers `yipd` and `yip-io` on Pull Requests (`.github/workflows`).**
+  - Pull requests were mutation-tested in six library crates only; `yipd` and `yip-io`, where most changes land, were covered nightly or not at all. Both are now included, split over four parallel jobs.
 - **Pinned Rust Toolchain (`rust-toolchain.toml`).**
   - Local hooks and CI now use the same Rust version, so a lint added by a newer stable release cannot fail CI on code that passed locally.
 - **Workspace `v0.2.0` Publish Readiness (`Cargo.toml`).**
