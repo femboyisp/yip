@@ -64,6 +64,9 @@ pub struct AdaptiveController {
     /// Whether an ARQ class should protect objects up front rather than wait for
     /// repair; see [`AdaptiveController::set_proactive`].
     proactive: bool,
+    /// Whether a repair takes so long that protecting every object up front is
+    /// worth whatever it costs; see [`AdaptiveController::set_too_long_to_repair`].
+    too_long_to_repair: bool,
 }
 
 /// A millisecond-granular token bucket.
@@ -126,6 +129,7 @@ impl AdaptiveController {
                 MAX_DUPLICATES_PER_SEC
             }),
             proactive: false,
+            too_long_to_repair: false,
         }
     }
 
@@ -158,6 +162,14 @@ impl AdaptiveController {
     /// No effect on other classes.
     pub fn set_proactive(&mut self, proactive: bool) {
         self.proactive = proactive;
+    }
+
+    /// Set whether a repair takes so long that the inner sender reads its wait as
+    /// path delay however rare it is: on such a path the slow start of a CUBIC
+    /// stream ends at the first one. An ARQ class then protects every object once
+    /// loss is seen, whether or not the path looks loaded and at any rate.
+    pub fn set_too_long_to_repair(&mut self, too_long: bool) {
+        self.too_long_to_repair = too_long;
     }
 
     /// The current minimum ratio floor.
@@ -319,7 +331,8 @@ impl AdaptiveController {
             return 0;
         }
         if self.arq {
-            if self.proactive && self.raw_loss() >= PROACTIVE_MIN_LOSS {
+            let protect = self.proactive || self.too_long_to_repair;
+            if protect && self.raw_loss() >= PROACTIVE_MIN_LOSS {
                 let (want, probe_interval) = if self.raw_loss() >= PROACTIVE_DOUBLE_LOSS {
                     (2, PROBE_INTERVAL_HIGH_LOSS)
                 } else {
@@ -330,7 +343,7 @@ impl AdaptiveController {
                     self.since_probe = 0;
                     return 0;
                 }
-                if self.duplicates.take(want, now_ms) {
+                if self.too_long_to_repair || self.duplicates.take(want, now_ms) {
                     return want.max(self.repair_count(source_symbols));
                 }
             }
@@ -543,6 +556,40 @@ mod tests {
             c.next_repair_count(1, 10_000) + c.next_repair_count(1, 10_000) <= 1,
             "off: proportional"
         );
+    }
+
+    /// Where a repair is always too slow, every object is protected once loss
+    /// is seen, past the rate ceiling and whether or not proactive is set.
+    #[test]
+    fn a_path_too_long_to_repair_protects_every_object() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        c.set_too_long_to_repair(true);
+        for _ in 0..100 {
+            c.observe_unprotected(10, 1_000);
+        }
+        c.set_ratio(0.0);
+        let objects = 20_000;
+        let sent = emitted(&mut c, 1, objects);
+        assert_eq!(
+            sent,
+            objects - objects / PROBE_INTERVAL,
+            "all but the probes"
+        );
+
+        let mut clean = AdaptiveController::new_for(FlowClass::Bulk.params());
+        clean.set_too_long_to_repair(true);
+        for _ in 0..100 {
+            clean.observe_unprotected(0, 1_000);
+        }
+        clean.set_ratio(0.0);
+        assert_eq!(
+            emitted(&mut clean, 1, 1_000),
+            0,
+            "a clean link carries no copies"
+        );
+
+        c.set_too_long_to_repair(false);
+        assert!(emitted(&mut c, 1, 10_000) < 600, "off: back to the ceiling");
     }
 
     /// Protection that works must not talk itself out of existence: residual

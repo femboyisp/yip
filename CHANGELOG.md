@@ -6,6 +6,9 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Fixed
+- **Long Lossy Paths Slower Than 0.2.0 (`crates/yip-transport`, `bin/yipd`).**
+  - A loss report from a peer that had received nothing named counter 0, and a report arriving just after counter 0 left was taken as a round trip of a millisecond or two. That stayed the minimum for up to 20 s, often from the start of a session or epoch, and turned off everything sized to the path. Such reports are no longer samples.
+  - Since 0.2.0 stopped sending every packet twice, a repair on a path over 150 ms is visible to the inner sender, and a CUBIC stream left slow start at the first one. Such paths now protect every bulk packet once loss is seen, whether or not they look loaded. Single CUBIC stream, 1 Gbit/s, 200 ms: 1% loss 342-351 Mbit/s (0.2.0 364-370; before this 32-461), 5% 190-258 (0.2.0 184-362; before this 12-288), clean 591-711 (0.2.0 367).
 - **Fragmented Handshakes Through the Relay (`bin/yipd`).**
   - Handshake fragments (`HandshakeFrag`) that arrived through the rendezvous relay were dropped, so peers whose hello needs fragments, such as one carrying a membership certificate, could not connect over it.
 - **Flaky High-RTT Check (`crates/yip-bench`, CI).**

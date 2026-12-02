@@ -374,6 +374,13 @@ impl Transport {
         self.controllers[class_index(FlowClass::Bulk)].set_proactive(proactive);
     }
 
+    /// Have ARQ classes protect every object once loss is seen, where a repair
+    /// would always be too slow; see
+    /// [`AdaptiveController::set_too_long_to_repair`].
+    pub fn set_too_long_to_repair(&mut self, too_long: bool) {
+        self.controllers[class_index(FlowClass::Bulk)].set_too_long_to_repair(too_long);
+    }
+
     /// Dynamically override the repair ratio across all flow class controllers.
     pub fn set_fec_repair_ratio(&mut self, ratio: f32) {
         for c in &mut self.controllers {
