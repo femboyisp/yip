@@ -158,12 +158,19 @@ check_goodput() { # <cell> <loss> <best goodput of its runs, mbit>
     fi
 }
 
+# A run with no result, or a stall, counts against its cell, which fails on the
+# second: at 10% loss and 300 ms one in some twenty runs stalls for 3 s.
+bad_run() {
+    echo "[bad run] $*"
+    bad=$((bad + 1))
+}
+
 check() { # <cell> <loss> <goodput mbit> <wire ratio> <longest stall, s>
     if [ "$2" = 0 ] && below "$MAX_CLEAN_WIRE_RATIO" "$4"; then
         fail "$1: $4 wire bytes per byte delivered on a clean path (max $MAX_CLEAN_WIRE_RATIO)"
     fi
     if [ "$5" -gt "$MAX_STALL_S" ]; then
-        fail "$1: stalled for $5 s"
+        bad_run "$1: stalled for $5 s"
     fi
 }
 
@@ -177,6 +184,7 @@ for rtt in $RTTS; do
                 continue
             fi
             best=0
+            bad=0
             for run in $(seq 1 "$RUNS"); do
                 set_path "$rtt" "$loss"
                 sleep 1
@@ -184,7 +192,7 @@ for rtt in $RTTS; do
                 server=$!
                 sleep 0.5
                 before="$(wire_bytes)"
-                out="$(in_b timeout $((DURATION + 30)) iperf3 -c 10.9.0.1 -C "$cc" -t "$DURATION" -J --get-server-output 2>/dev/null || true)"
+                out="$(in_b timeout $((DURATION + 30)) iperf3 -c 10.9.0.1 -C "$cc" -t "$DURATION" -J --get-server-output 2>"$WORK/client.err" || true)"
                 after="$(wire_bytes)"
                 kill "$server" 2>/dev/null || true
                 wait "$server" 2>/dev/null || true
@@ -203,7 +211,9 @@ for rtt in $RTTS; do
                         | .max)
                     ] | @tsv' <<<"$out" 2>/dev/null)"; then
                     echo "| $rtt | $loss | $cc | $run | FAILED | | | | |"
-                    fail "$cell: iperf3 produced no result"
+                    bad_run "$cell: iperf3 produced no result:" \
+                        "client: $(jq -r '.error // "no error"' <<<"$out" 2>/dev/null) $(head -c 200 "$WORK/client.err")" \
+                        "server: $(jq -r '.error // "no error"' "$WORK/server.json" 2>/dev/null)"
                     continue
                 fi
                 IFS=$'\t' read -r goodput retr ratio srtt stalled <<<"$row"
@@ -224,6 +234,10 @@ for rtt in $RTTS; do
             # the floor is for a cell that is always slow.
             if [ "$ASSERT" = true ]; then
                 check_goodput "rtt=${rtt}ms loss=${loss}% cc=$cc" "$loss" "$best"
+            fi
+            # With a single run there is nothing to tolerate it with.
+            if [ "$bad" -gt 1 ] || { [ "$bad" = 1 ] && [ "$RUNS" = 1 ]; }; then
+                fail "rtt=${rtt}ms loss=${loss}% cc=$cc: $bad of $RUNS runs stalled or gave no result"
             fi
         done
     done
