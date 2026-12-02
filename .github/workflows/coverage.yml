@@ -2,19 +2,37 @@
 name: Coverage
 on:
   pull_request:
-    paths-ignore:
-      - 'crates/yip-bench/RESULTS.md'
-      - 'crates/yip-bench/wan/results/**'
-      - 'assets/**'
-      - '**.md'
-      - 'docs/**'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  # Pull requests that change only documentation still report every required
+  # check: jobs skipped by their condition count as passed. Anything else, or a
+  # failure to tell, runs them.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        run: |
+          code=true
+          if [ "${{ github.event_name }}" = pull_request ] &&
+             files="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")" &&
+             [ -n "$files" ] &&
+             ! grep -qvE '^(crates/yip-bench/RESULTS\.md|crates/yip-bench/wan/results/|assets/|docs/)|\.md$' <<<"$files"; then
+            code=false
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
   coverage:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

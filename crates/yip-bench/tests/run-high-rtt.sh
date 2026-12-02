@@ -107,23 +107,6 @@ for run in in_a in_b; do
     $run sysctl -qw net.ipv4.tcp_no_metrics_save=1
 done
 
-in_a "$YIPD" "$WORK/a.conf" >"$WORK/a.log" 2>&1 &
-in_b "$YIPD" "$WORK/b.conf" >"$WORK/b.log" 2>&1 &
-for _ in $(seq 1 50); do
-    in_a ip link show yip0 >/dev/null 2>&1 && in_b ip link show yip0 >/dev/null 2>&1 && break
-    sleep 0.1
-done
-in_a ip addr add 10.9.0.1/24 dev yip0
-in_b ip addr add 10.9.0.2/24 dev yip0
-in_a ip link set yip0 up
-in_b ip link set yip0 up
-sleep 1
-if ! in_b ping -c 5 -i 0.2 -W 2 10.9.0.1 >/dev/null; then
-    echo "[error] tunnel did not come up"
-    cat "$WORK/a.log" "$WORK/b.log"
-    exit 1
-fi
-
 set_path() { # <rtt ms> <loss %>
     local run limit
     # One round trip of packets at line rate, at least 1000, for the queue; the
@@ -133,6 +116,41 @@ set_path() { # <rtt ms> <loss %>
     for run in in_a in_b; do
         $run tc qdisc replace dev e0 root netem \
             delay "$(($1 / 2))ms" loss "$2%" rate "${RATE_MBIT}mbit" limit "$((limit * 2))"
+    done
+}
+
+# A fresh tunnel for each round trip, started once the path has it: a tunnel
+# that measured a shorter path keeps its minimum round trip for up to 20 s, and
+# sizes its repair to that.
+start_tunnel() {
+    in_a "$YIPD" "$WORK/a.conf" >"$WORK/a.log" 2>&1 &
+    in_b "$YIPD" "$WORK/b.conf" >"$WORK/b.log" 2>&1 &
+    for _ in $(seq 1 50); do
+        in_a ip link show yip0 >/dev/null 2>&1 && in_b ip link show yip0 >/dev/null 2>&1 && break
+        sleep 0.1
+    done
+    in_a ip addr add 10.9.0.1/24 dev yip0
+    in_b ip addr add 10.9.0.2/24 dev yip0
+    in_a ip link set yip0 up
+    in_b ip link set yip0 up
+    sleep 1
+    if ! in_b ping -c 5 -i 0.2 -W 4 10.9.0.1 >/dev/null; then
+        echo "[error] tunnel did not come up"
+        cat "$WORK/a.log" "$WORK/b.log"
+        exit 1
+    fi
+}
+
+stop_tunnel() {
+    local ns pid
+    for ns in "$NS_A" "$NS_B"; do
+        for pid in $(ip netns pids "$ns" 2>/dev/null || true); do
+            kill "$pid" 2>/dev/null || true
+        done
+    done
+    for _ in $(seq 1 50); do
+        in_a ip link show yip0 >/dev/null 2>&1 || in_b ip link show yip0 >/dev/null 2>&1 || break
+        sleep 0.1
     done
 }
 
@@ -177,6 +195,8 @@ check() { # <cell> <loss> <goodput mbit> <wire ratio> <longest stall, s>
 echo "| rtt ms | loss % | cc | run | goodput Mbit/s | retransmits | wire/goodput | srtt ms | stalled s |"
 echo "|--------|--------|----|-----|----------------|-------------|--------------|---------|-----------|"
 for rtt in $RTTS; do
+    set_path "$rtt" 0
+    start_tunnel
     for loss in $LOSSES; do
         for cc in $CCS; do
             if ! grep -qw "$cc" <<<"$available_cc"; then
@@ -241,6 +261,7 @@ for rtt in $RTTS; do
             fi
         done
     done
+    stop_tunnel
 done
 
 if [ -n "$OUTPUT_JSON" ]; then
