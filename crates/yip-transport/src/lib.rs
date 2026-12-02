@@ -607,6 +607,29 @@ mod tests {
         }
     }
 
+    /// The switch reaches the bulk class: once loss is seen, every bulk object
+    /// carries a copy on a path too long to repair, and none does otherwise.
+    #[test]
+    fn too_long_to_repair_protects_bulk_objects() {
+        let copies = |too_long: bool| {
+            let mut t = Transport::new(vec![], 1200);
+            for _ in 0..100 {
+                t.observe_unprotected(FlowClass::Bulk, 20, 1_000);
+            }
+            t.observe_loss(FlowClass::Bulk, 0.0);
+            t.set_too_long_to_repair(too_long);
+            (0..50)
+                .map(|_| {
+                    t.encode_scratch_with_class(&[7; 100], FlowClass::Bulk)
+                        .len()
+                        - 1
+                })
+                .sum::<usize>()
+        };
+        assert_eq!(copies(true), 50);
+        assert!(copies(false) < 10, "proportional to the loss");
+    }
+
     #[test]
     fn test_transport_set_shard() {
         let mut t = Transport::new(vec![], 1200);
