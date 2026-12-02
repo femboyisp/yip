@@ -6,6 +6,8 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Fixed
+- **DPI Check Failed Before It Ran (CI).**
+  - The openSUSE repository that CI installed Zeek from let its signing key expire on 2026-12-02, so `apt-get update` failed and the required `dpi-undetectability` check failed on every pull request. Zeek now runs from its official image, pinned by digest, through `bin/yipd/tests/zeek-in-docker.sh`.
 - **Documentation Recommended the Slower Crypto Setting (`docs`).**
   - `crypto_workers=auto` was described as the fast setting. Measured, every worker count was slower than the default inline crypto (2,290 Mbit/s with 0 workers, 1,820 with `auto`, one stream). The docs now say so; the default stays 0.
 - **`YIP_EGRESS_POOL` Tunnels Never Came Up (`bin/yipd`).**
