@@ -9,6 +9,8 @@ All notable changes to this project are documented here, following
 - **Inner TCP Resent Whole Windows at 10% Loss (`crates/yip-transport`, #312).**
   - When the tunnel let a gap through while still holding later packets for repair, the sender's retransmission of that gap went straight to the receiver, ahead of the held packets. The sender then saw a packet it had just sent arrive before thousands it sent earlier, and RACK loss detection took all of those for lost. Such retransmissions now wait until what was held ahead of them has gone out; they count against the same 32,768-packet budget.
   - Single CUBIC stream, 50 ms RTT, 10% loss, 1 Gbit/s: runs that resent a whole window (13,000-28,000 retransmissions) went from 6 of 23 to 0 of 12; the most in any run is now 260. 5% loss and short paths are unchanged.
+- **DPI Check Failed Before It Ran (CI).**
+  - The openSUSE repository that CI installed Zeek from let its signing key expire on 2026-12-02, so `apt-get update` failed and the required `dpi-undetectability` check failed on every pull request. Zeek now runs from its official image, pinned by digest, through `bin/yipd/tests/zeek-in-docker.sh`.
 - **Documentation Recommended the Slower Crypto Setting (`docs`).**
   - `crypto_workers=auto` was described as the fast setting. Measured, every worker count was slower than the default inline crypto (2,290 Mbit/s with 0 workers, 1,820 with `auto`, one stream). The docs now say so; the default stays 0.
 - **`YIP_EGRESS_POOL` Tunnels Never Came Up (`bin/yipd`).**
