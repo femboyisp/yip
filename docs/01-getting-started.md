@@ -94,6 +94,26 @@ sudo setcap 'cap_net_admin,cap_net_raw,cap_bpf,cap_ipc_lock+ep' /usr/local/bin/y
 
 ## 2. Installation Methods
 
+### Distribution Packages
+
+Every [release](https://github.com/femboyisp/yip/releases) carries packages for x86_64, aarch64 and armv7, built from the same static binaries as the tarballs and listed in its `SHA256SUMS`. They install `yipd`, `yip-ca` and `yip-rendezvous` to `/usr/bin`, the service files (systemd units, or OpenRC scripts on Alpine), an empty `/etc/yip/` and an example config at `/usr/share/yip/example.config`. Nothing is enabled or started: write `/etc/yip/yipd.conf` first.
+
+The packages are not signed yet, so each package manager needs to be told to accept them. Check them against `SHA256SUMS` first.
+
+| Distribution | Install |
+| :--- | :--- |
+| Debian, Ubuntu | `sudo apt install ./yip_<version>-1_amd64.deb` |
+| Fedora, RHEL, openSUSE | `sudo dnf install --nogpgcheck ./yip-<version>-1.x86_64.rpm` |
+| Alpine | `sudo apk add --allow-untrusted ./yip_<version>-r1_x86_64.apk` |
+| Arch | the release's `PKGBUILD` (AUR package `yip-bin`): `makepkg -si` |
+
+Then:
+
+```sh
+sudo cp /usr/share/yip/example.config /etc/yip/yipd.conf   # and edit it
+sudo systemctl enable --now yipd                            # Alpine: rc-update add yipd && rc-service yipd start
+```
+
 ### Option A: Automated POSIX Installer
 
 The official installer detects your architecture, verifies SHA-256 release checksums, places binaries in `/usr/local/bin`, seeds configuration examples in `/etc/yip/`, and registers init services for detected init managers ([install.sh](../install.sh)):
