@@ -16,7 +16,7 @@ pub mod rlnc;
 pub use rlnc::{RlncDecoder, RlncEncoder};
 
 pub mod classify;
-pub use classify::{is_pure_tcp_ack, Classifier, FlowKey, PolicyRule};
+pub use classify::{is_pure_tcp_ack, is_tcp_handshake, Classifier, FlowKey, PolicyRule};
 
 pub mod flow;
 pub use flow::FlowTable;
@@ -151,7 +151,16 @@ pub struct Transport {
     symbol_size: u16,
     /// Timestamp of the latest classified packet, pacing duplicate emission.
     now_ms: u64,
+    /// The latest classified packet was a TCP SYN or SYN-ACK; its object gets
+    /// [`HANDSHAKE_REPAIRS`] repair symbols at least.
+    handshake: bool,
 }
+
+/// Repair symbols a TCP SYN or SYN-ACK is sent with at least, whatever the
+/// link is doing: three copies in all, so 10% random loss drops one in a
+/// thousand. A lost one costs the inner TCP its 1 s handshake timeout and
+/// leaves it growing from a window of a few packets (#312).
+const HANDSHAKE_REPAIRS: u32 = 2;
 
 impl Transport {
     /// Build a transport with the given classifier policy rules and Reed–Solomon
@@ -165,6 +174,7 @@ impl Transport {
             reassemblers: HashMap::new(),
             symbol_size,
             now_ms: 0,
+            handshake: false,
         }
     }
 
@@ -221,7 +231,7 @@ impl Transport {
         let source = u32::try_from(ciphertext.len().div_ceil(usize::from(params.symbol_size)))
             .unwrap_or(u32::MAX)
             .max(1);
-        let repair = self.controllers[class_index(class)].next_repair_count(source, self.now_ms);
+        let repair = self.next_repairs(class, source);
         let syms = self.encoder.encode(ciphertext, params, repair);
         (class, syms)
     }
@@ -250,7 +260,19 @@ impl Transport {
     /// ```
     pub fn classify(&mut self, inner: &[u8], l2: bool, now_ms: u64) -> FlowClass {
         self.now_ms = now_ms;
+        self.handshake = is_tcp_handshake(inner, l2);
         self.classifier.classify(inner, l2, now_ms)
+    }
+
+    /// Repair symbols for the next object of `class`, raised for a TCP
+    /// handshake segment (see [`HANDSHAKE_REPAIRS`]).
+    fn next_repairs(&mut self, class: FlowClass, source: u32) -> u32 {
+        let repair = self.controllers[class_index(class)].next_repair_count(source, self.now_ms);
+        if std::mem::take(&mut self.handshake) {
+            repair.max(HANDSHAKE_REPAIRS)
+        } else {
+            repair
+        }
     }
 
     /// Zero-allocation encode using an explicit pre-computed `FlowClass`.
@@ -275,7 +297,7 @@ impl Transport {
         let source = u32::try_from(ciphertext.len().div_ceil(usize::from(params.symbol_size)))
             .unwrap_or(u32::MAX)
             .max(1);
-        let repair = self.controllers[class_index(class)].next_repair_count(source, self.now_ms);
+        let repair = self.next_repairs(class, source);
         self.encoder.encode_scratch(ciphertext, params, repair)
     }
 
@@ -421,6 +443,44 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tcp_with_flags(flags: u8, payload: usize) -> Vec<u8> {
+        let total = u16::try_from(40 + payload).unwrap();
+        let mut p = vec![0x45, 0];
+        p.extend_from_slice(&total.to_be_bytes());
+        p.extend_from_slice(&[0, 0, 0x40, 0, 64, 6, 0, 0, 10, 9, 0, 2, 10, 9, 0, 1]);
+        p.extend_from_slice(&[0xe2, 0x84, 0x14, 0x51, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, flags]);
+        p.extend_from_slice(&[0xff, 0xff, 0, 0, 0, 0]);
+        p.resize(usize::from(total), 0xaa);
+        p
+    }
+
+    /// A lost SYN or SYN-ACK costs the inner TCP its 1 s handshake timeout and
+    /// leaves it starting with a congestion window of a few packets (#312), so
+    /// both go out three times over whatever else the link is doing.
+    #[test]
+    fn tcp_handshake_segments_go_out_three_times() {
+        let mut t = Transport::new(vec![], 1200);
+        for flags in [0x02, 0x12] {
+            t.classify(&tcp_with_flags(flags, 0), false, 0);
+            let syms = t.encode_scratch_with_class(&[0u8; 60], FlowClass::Default);
+            assert_eq!(
+                syms.len(),
+                3,
+                "flags {flags:#x}: one source and two repairs"
+            );
+        }
+        // Nothing else is affected: a plain data segment, an ACK, an RST.
+        for flags in [0x18, 0x10, 0x04, 0x14] {
+            let class = t.classify(&tcp_with_flags(flags, 0), false, 0);
+            let syms = t.encode_scratch_with_class(&[0u8; 60], class);
+            assert!(
+                syms.len() < 3,
+                "flags {flags:#x} got {} symbols",
+                syms.len()
+            );
+        }
+    }
 
     #[test]
     fn default_flow_class_is_default() {

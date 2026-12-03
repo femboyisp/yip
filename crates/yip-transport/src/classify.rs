@@ -130,6 +130,51 @@ impl Classifier {
     }
 }
 
+/// The TCP segment (header and payload) of an inner IPv4/IPv6 packet, if it
+/// carries one.
+fn tcp_segment(inner: &[u8], l2: bool) -> Option<&[u8]> {
+    let ip = if l2 {
+        let ethertype = u16::from_be_bytes([*inner.get(12)?, *inner.get(13)?]);
+        match ethertype {
+            0x0800 | 0x86DD => inner.get(14..)?,
+            _ => return None,
+        }
+    } else {
+        inner
+    };
+    let first_byte = *ip.first()?;
+    match first_byte >> 4 {
+        4 => {
+            let ihl = usize::from(first_byte & 0x0F) * 4;
+            let b = ip.get(2..4)?;
+            let total_len = usize::from(u16::from_be_bytes([b[0], b[1]]));
+            if ihl < 20 || total_len < ihl + 20 || ip.len() < total_len || *ip.get(9)? != 6 {
+                return None;
+            }
+            ip.get(ihl..total_len)
+        }
+        6 => {
+            if *ip.get(6)? != 6 {
+                return None;
+            }
+            let b = ip.get(4..6)?;
+            let total_len = 40 + usize::from(u16::from_be_bytes([b[0], b[1]]));
+            ip.get(40..total_len)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `inner` opens a TCP connection: a SYN or SYN-ACK.
+///
+/// Losing one costs the inner TCP its handshake timeout (1 s) and, on Linux,
+/// leaves it in congestion avoidance from a window of a few packets.
+pub fn is_tcp_handshake(inner: &[u8], l2: bool) -> bool {
+    tcp_segment(inner, l2)
+        .and_then(|tcp| tcp.get(13))
+        .is_some_and(|&flags| flags & 0x02 != 0 && flags & 0x04 == 0)
+}
+
 /// Statelessly inspect an L3/L2 packet to check whether it is a pure TCP ACK
 /// (zero payload bytes, ACK flag set, and SYN/FIN/RST cleared).
 ///
@@ -137,67 +182,8 @@ impl Classifier {
 /// `FlowClass::Ack` provides 0-RTT proactive FEC protection without blocking
 /// on reactive ARQ timeouts.
 pub fn is_pure_tcp_ack(inner: &[u8], l2: bool) -> bool {
-    let ip = if l2 {
-        let Some(ethertype_bytes) = inner.get(12..14) else {
-            return false;
-        };
-        let ethertype = u16::from_be_bytes([ethertype_bytes[0], ethertype_bytes[1]]);
-        match ethertype {
-            0x0800 | 0x86DD => match inner.get(14..) {
-                Some(payload) => payload,
-                None => return false,
-            },
-            _ => return false,
-        }
-    } else {
-        inner
-    };
-
-    let Some(&first_byte) = ip.first() else {
+    let Some(tcp) = tcp_segment(inner, l2) else {
         return false;
-    };
-    let version = first_byte >> 4;
-    let tcp = match version {
-        4 => {
-            let ihl = usize::from(first_byte & 0x0F) * 4;
-            if ihl < 20 {
-                return false;
-            }
-            let total_len = match ip.get(2..4) {
-                Some(b) => usize::from(u16::from_be_bytes([b[0], b[1]])),
-                None => return false,
-            };
-            if total_len < ihl + 20 || ip.len() < total_len {
-                return false;
-            }
-            let proto = match ip.get(9) {
-                Some(&p) => p,
-                None => return false,
-            };
-            if proto != 6 {
-                return false;
-            }
-            &ip[ihl..total_len]
-        }
-        6 => {
-            let proto = match ip.get(6) {
-                Some(&p) => p,
-                None => return false,
-            };
-            if proto != 6 {
-                return false;
-            }
-            let payload_len = match ip.get(4..6) {
-                Some(b) => usize::from(u16::from_be_bytes([b[0], b[1]])),
-                None => return false,
-            };
-            let total_len = 40 + payload_len;
-            if ip.len() < total_len {
-                return false;
-            }
-            &ip[40..total_len]
-        }
-        _ => return false,
     };
 
     let Some(tcp_hdr) = tcp.get(..20) else {

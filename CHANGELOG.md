@@ -6,6 +6,8 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Fixed
+- **Lost TCP Handshakes on Lossy Links (`crates/yip-transport`, #312).**
+  - A TCP SYN or SYN-ACK went out once, or twice once loss had been seen, so at 10% loss about 2.5% of connections lost one. The inner TCP then waited out its 1 s handshake timeout and, on Linux, started in congestion avoidance from a window of a few packets: a single CUBIC stream at 50 ms needed about 15 s to reach speed (one run measured 91 Mbit/s against about 450). Both now always go out three times. 300 connects at 10% loss, twice: SYN retransmissions 15 to 1, SYN-ACK 12 to 2.
 - **UDPspeeder Missing From the FEC Comparison (`crates/yip-bench`, CI).**
   - Nothing installed `speederv2`, so `udp_loss_recovery_comparison` always skipped its UDPspeeder column. `setup-contenders.sh --udpspeeder` (also in `--all`) now installs the 20230206.0 release, checked by SHA-256, and `netem-comparison` runs it.
   - `actions/setup-go` no longer asks for a module cache: the repository has no `go.sum`, so every benchmark job logged a cache warning.
