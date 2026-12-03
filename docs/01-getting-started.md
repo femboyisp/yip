@@ -114,6 +114,39 @@ sudo cp /usr/share/yip/example.config /etc/yip/yipd.conf   # and edit it
 sudo systemctl enable --now yipd                            # Alpine: rc-update add yipd && rc-service yipd start
 ```
 
+### Nix and NixOS
+
+The repository is a flake (x86_64-linux, aarch64-linux). It builds yip from source, BoringSSL included:
+
+```sh
+nix run github:femboyisp/yip -- --version
+nix profile install github:femboyisp/yip
+```
+
+On NixOS, the flake's module runs `yipd` (and optionally `yip-rendezvous`) with the same capabilities and sandboxing as the systemd units in `contrib/systemd/`:
+
+```nix
+{
+  inputs.yip.url = "github:femboyisp/yip";
+
+  outputs = { nixpkgs, yip, ... }: {
+    nixosConfigurations.router = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        yip.nixosModules.default
+        {
+          services.yip.enable = true;
+          # Holds the node's private key: keep it out of the Nix store.
+          services.yip.configFile = "/etc/yip/yipd.conf";
+          # services.yip.rendezvous.enable = true;
+          # services.yip.rendezvous.extraArgs = [ "--listen-udp" "0.0.0.0:443" ];
+        }
+      ];
+    };
+  };
+}
+```
+
 ### Option A: Automated POSIX Installer
 
 The official installer detects your architecture, verifies SHA-256 release checksums, places binaries in `/usr/local/bin`, seeds configuration examples in `/etc/yip/`, and registers init services for detected init managers ([install.sh](../install.sh)):

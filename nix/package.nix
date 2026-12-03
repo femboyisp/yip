@@ -1,0 +1,75 @@
+{
+  lib,
+  rustPlatform,
+  cmake,
+  pkg-config,
+  perl,
+  go,
+  git,
+}:
+
+let
+  cargoToml = lib.importTOML ../Cargo.toml;
+in
+rustPlatform.buildRustPackage {
+  pname = "yip";
+  inherit (cargoToml.workspace.package) version;
+
+  # Only what the build reads; reference checkouts and benchmarks stay out.
+  src = lib.fileset.toSource {
+    root = ../.;
+    fileset = lib.fileset.unions [
+      ../Cargo.toml
+      ../Cargo.lock
+      ../crates
+      ../bin
+      ../benches
+      ../contrib
+      ../example.config
+    ];
+  };
+
+  cargoLock.lockFile = ../Cargo.lock;
+
+  # BoringSSL (the TLS mimicry transport) builds with cmake, perl and go;
+  # boring-sys applies its patches with git; its Rust bindings come from
+  # bindgen.
+  nativeBuildInputs = [
+    cmake
+    pkg-config
+    perl
+    go
+    git
+    rustPlatform.bindgenHook
+  ];
+  # cmake is for BoringSSL only; the package itself builds with cargo.
+  dontUseCmakeConfigure = true;
+
+  cargoBuildFlags = [
+    "-p"
+    "yipd"
+    "-p"
+    "yip-ca"
+    "-p"
+    "yip-rendezvous-bin"
+  ];
+
+  # The test suite needs network namespaces and root; CI runs it elsewhere.
+  doCheck = false;
+
+  postInstall = ''
+    install -Dm644 example.config $out/share/yip/example.config
+    for unit in contrib/systemd/*.service; do
+      sed "s#/usr/local/bin/#$out/bin/#g" "$unit" > "''${unit##*/}"
+      install -Dm644 "''${unit##*/}" "$out/lib/systemd/system/''${unit##*/}"
+    done
+  '';
+
+  meta = {
+    description = "Obfuscated, loss-tolerant mesh VPN";
+    homepage = "https://github.com/femboyisp/yip";
+    license = lib.licenses.agpl3Plus;
+    mainProgram = "yipd";
+    platforms = lib.platforms.linux;
+  };
+}

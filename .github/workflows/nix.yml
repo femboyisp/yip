@@ -1,0 +1,32 @@
+---
+name: Nix
+
+'on':
+  pull_request:
+    paths:
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'nix/**'
+      - 'Cargo.lock'
+      - '.github/workflows/nix.yml'
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  flake:
+    name: nix flake check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      # Builds the package from source (BoringSSL included) and evaluates the
+      # NixOS module into a yipd unit.
+      - name: nix flake check
+        run: nix flake check -L
+      - name: The built yipd runs
+        run: nix run .#yip -- --version
