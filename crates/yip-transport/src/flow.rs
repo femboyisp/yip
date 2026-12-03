@@ -41,6 +41,11 @@ impl FlowTable {
     }
 
     /// Number of tracked flows.
+    /// Packets seen on `key` so far, in either direction (0 if unknown).
+    pub fn packets(&self, key: &FlowKey) -> u32 {
+        self.map.get(key).map_or(0, |s| s.packets)
+    }
+
     pub fn len(&self) -> usize {
         self.map.len()
     }
