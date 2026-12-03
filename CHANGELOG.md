@@ -5,6 +5,8 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-03
+
 ### Fixed
 - **Rendezvous Accepted Anyone's Word for a Node (`crates/yip-rendezvous`, `bin/yip-rendezvous`). Breaking.**
   - Without `--roots`, anyone could register a new or expired node id and receive its lookups. Such a server now refuses to start unless `--allow-unsigned` is given, or nodes register over the TLS front. The service files read `YIP_RENDEZVOUS_ARGS` from `/etc/default/yip-rendezvous`.
@@ -908,6 +910,7 @@ All notable changes to this project are documented here, following
   via Criterion, and a `tc netem` latency/loss harness comparing the yip tunnel
   against kernel WireGuard (results in `crates/yip-bench/README.md`).
 
-[Unreleased]: https://github.com/femboyisp/yip/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/femboyisp/yip/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/femboyisp/yip/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/femboyisp/yip/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/femboyisp/yip/releases/tag/v0.1.0
