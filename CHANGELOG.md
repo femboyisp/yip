@@ -6,6 +6,9 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Fixed
+- **Retransmission Bursts at Each Rekey (`bin/yipd`, `crates/yip-transport`, #312).**
+  - A rekey switched to a new epoch with an empty reorder buffer, and the old epoch was never ticked again. The new epoch's packets reached the inner TCP ahead of what the old one still held behind a gap, and TCP resent that whole window: at 10% loss, a switch holding 9,945 packets was followed by 10,486 retransmissions. The new epoch now takes over the reorder buffer and places the old epoch's late packets in it; the old epoch keeps asking for repairs during its 15 s grace, and the round-trip estimate carries over.
+  - Single CUBIC stream, 50 ms RTT, 10% loss, 1 Gbit/s, runs over 1,000 retransmissions: rekey every 20 s, 5 of 20 to 0 of 20; default 120 s rekey, 3 of 50 to 0 of 30. 0% loss unchanged (873 Mbit/s both).
 - **UDPspeeder Missing From the FEC Comparison (`crates/yip-bench`, CI).**
   - Nothing installed `speederv2`, so `udp_loss_recovery_comparison` always skipped its UDPspeeder column. `setup-contenders.sh --udpspeeder` (also in `--all`) now installs the 20230206.0 release, checked by SHA-256, and `netem-comparison` runs it.
   - `actions/setup-go` no longer asks for a module cache: the repository has no `go.sum`, so every benchmark job logged a cache warning.
