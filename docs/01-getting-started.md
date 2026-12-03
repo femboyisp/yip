@@ -114,6 +114,34 @@ sudo cp /usr/share/yip/example.config /etc/yip/yipd.conf   # and edit it
 sudo systemctl enable --now yipd                            # Alpine: rc-update add yipd && rc-service yipd start
 ```
 
+### OpenWrt
+
+Releases also carry OpenWrt packages, built in the OpenWrt SDK from the same static binaries: `.ipk` for OpenWrt 24.10 (opkg) and `.apk` for 25.12. There are two packages: `yip` (`yipd`, `yip-ca`, a procd init script and `/etc/config/yip`, depending on `kmod-tun`) and `yip-rendezvous`. Each is built for these package architectures:
+
+| Package architecture | Example devices |
+| :--- | :--- |
+| `x86_64` | x86 routers, VMs |
+| `aarch64_cortex-a53` | MediaTek Filogic (most Wi-Fi 6/7 routers) |
+| `aarch64_cortex-a72` | Raspberry Pi 4 |
+| `aarch64_generic` | other 64-bit ARM (`armsr`) |
+| `arm_cortex-a7_neon-vfpv4` | Qualcomm IPQ40xx |
+| `arm_cortex-a9_vfpv3-d16` | Marvell mvebu (Turris Omnia, WRT AC) |
+
+`grep DISTRIB_ARCH /etc/openwrt_release` prints the router's architecture. MIPS routers are not covered.
+
+```sh
+# OpenWrt 24.10
+opkg update && opkg install ./openwrt-yip_<version>-r1_<arch>.ipk
+# OpenWrt 25.12 (unsigned, like the other packages: check SHA256SUMS first)
+apk update && apk add --allow-untrusted ./openwrt-yip_<version>-r1_<arch>.apk
+
+cp /etc/yip/example.config /etc/yip/yipd.conf   # and edit it
+uci set yip.main.enabled=1 && uci commit yip
+service yipd enable && service yipd start
+```
+
+`/etc/yip/` and `/etc/config/yip` are kept across sysupgrade. To route through the mesh, add the TUN device (`device=`, `yip0` by default) to a firewall zone, for example a `yip` zone forwarding to and from `lan`, and allow the `listen=` UDP port in from `wan`.
+
 ### Option A: Automated POSIX Installer
 
 The official installer detects your architecture, verifies SHA-256 release checksums, places binaries in `/usr/local/bin`, seeds configuration examples in `/etc/yip/`, and registers init services for detected init managers ([install.sh](../install.sh)):
