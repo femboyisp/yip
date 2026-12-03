@@ -182,9 +182,69 @@ jobs:
           cd ..
           bash packaging/test-packages.sh dist "$VERSION"
 
+  # OpenWrt packages: the static musl binaries wrapped by the OpenWrt SDK with a
+  # procd init script and UCI config. 24.10 makes .ipk (opkg), 25.12 .apk.
+  # One SDK per package architecture; the x86-64 ones are install-tested in
+  # the matching OpenWrt rootfs.
+  openwrt:
+    name: openwrt (${{ matrix.sdk }} ${{ matrix.release }})
+    needs: build-release
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ['24.10.5', '25.12.0']
+        sdk:
+          - x86-64                # x86_64
+          - armsr-armv8           # aarch64_generic
+          - mediatek-filogic      # aarch64_cortex-a53
+          - bcm27xx-bcm2711       # aarch64_cortex-a72
+          - ipq40xx-generic       # arm_cortex-a7_neon-vfpv4
+          - mvebu-cortexa9        # arm_cortex-a9_vfpv3-d16
+        include:
+          - sdk: x86-64
+            target: x86_64-unknown-linux-musl
+          - sdk: armsr-armv8
+            target: aarch64-unknown-linux-musl
+          - sdk: mediatek-filogic
+            target: aarch64-unknown-linux-musl
+          - sdk: bcm27xx-bcm2711
+            target: aarch64-unknown-linux-musl
+          - sdk: ipq40xx-generic
+            target: armv7-unknown-linux-musleabihf
+          - sdk: mvebu-cortexa9
+            target: armv7-unknown-linux-musleabihf
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download the ${{ matrix.target }} release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist-in
+
+      - name: Build the OpenWrt packages
+        run: |
+          mkdir bins
+          tar -xzf dist-in/yip-v*-${{ matrix.target }}.tar.gz -C bins --strip-components=1
+          VERSION="$(ls dist-in/yip-v*-${{ matrix.target }}.tar.gz | sed -E 's/^dist-in\/yip-v(.*)-${{ matrix.target }}\.tar\.gz$/\1/')"
+          bash packaging/openwrt/build-openwrt.sh "openwrt/sdk:${{ matrix.sdk }}-${{ matrix.release }}" "$VERSION" bins openwrt
+
+      - name: Install-test in the OpenWrt rootfs
+        if: matrix.sdk == 'x86-64'
+        run: bash packaging/openwrt/test-openwrt.sh "openwrt/rootfs:x86-64-${{ matrix.release }}" openwrt
+
+      - name: Upload OpenWrt packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-openwrt-${{ matrix.sdk }}-${{ matrix.release }}
+          path: openwrt/*
+          if-no-files-found: error
+
   publish-release:
     name: publish
-    needs: [build-release, test-packages]
+    needs: [build-release, test-packages, openwrt]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     steps:
@@ -201,7 +261,7 @@ jobs:
       - name: Collate SHA256SUMS
         run: |
           cd dist
-          sha256sum yip-*.tar.gz *.deb *.rpm *.apk > SHA256SUMS
+          sha256sum yip-*.tar.gz *.deb *.rpm *.apk *.ipk > SHA256SUMS
           cat SHA256SUMS
 
       - name: Resolve release tag
@@ -229,6 +289,7 @@ jobs:
             dist/*.deb
             dist/*.rpm
             dist/*.apk
+            dist/*.ipk
             dist/SHA256SUMS
             dist/PKGBUILD
           generate_release_notes: true

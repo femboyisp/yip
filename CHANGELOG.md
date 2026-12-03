@@ -75,6 +75,10 @@ All notable changes to this project are documented here, following
   - `nix run github:femboyisp/yip` builds `yipd`, `yip-ca` and `yip-rendezvous` from source (BoringSSL included) for x86_64-linux and aarch64-linux.
   - `nixosModules.default` adds `services.yip` and `services.yip.rendezvous`, with the capabilities and sandboxing of `contrib/systemd/`. The config path is a string, so the node's private key stays out of the Nix store.
   - CI runs `nix flake check` (package build and module evaluation) on pull requests that touch the flake, `nix/` or `Cargo.lock`.
+- **OpenWrt Packages (`packaging/openwrt/`, release CI, #302).**
+  - Releases carry `yip` and `yip-rendezvous` packages for OpenWrt 24.10 (`.ipk`) and 25.12 (`.apk`), built in the OpenWrt SDK from the static musl binaries, for `x86_64`, `aarch64_generic`, `aarch64_cortex-a53`, `aarch64_cortex-a72`, `arm_cortex-a7_neon-vfpv4` and `arm_cortex-a9_vfpv3-d16`. MIPS is not covered.
+  - `yip` depends on `kmod-tun` and ships a procd init script and `/etc/config/yip` (`enabled`, off by default, and the config path); `yip-rendezvous` has `/etc/config/yip-rendezvous` (`enabled`, `listen_udp`, extra `arg`s). `/etc/yip/` is kept across sysupgrade.
+  - The x86_64 packages are installed, checked and removed in the OpenWrt 24.10 and 25.12 rootfs images before a release is published.
 - **`shard_cpu_offset` (`bin/yipd`).** Worker shard `k` is pinned to core `(offset + k) % cores`, so two daemons on one machine can use different cores. Previously shard `k` always took core `k`, and a shard number past the last core was not pinned at all.
 - **High-RTT Netem Validation (`crates/yip-bench`, CI, #313).**
   - Added `crates/yip-bench/tests/run-high-rtt.sh`: 100/200/300 ms RTT at 0/1/5/10% loss with CUBIC and BBR on a rate-limited link, reporting goodput, wire bytes per delivered byte and receiver stalls, and asserting floors with `ASSERT=true`. Wired into the benchmark workflows as `high-rtt-netem`.
