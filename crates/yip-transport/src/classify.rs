@@ -148,7 +148,8 @@ fn tcp_segment(inner: &[u8], l2: bool) -> Option<&[u8]> {
             let ihl = usize::from(first_byte & 0x0F) * 4;
             let b = ip.get(2..4)?;
             let total_len = usize::from(u16::from_be_bytes([b[0], b[1]]));
-            if ihl < 20 || total_len < ihl + 20 || ip.len() < total_len || *ip.get(9)? != 6 {
+            // A buffer shorter than `total_len` fails the `get` below.
+            if ihl < 20 || total_len < ihl + 20 || *ip.get(9)? != 6 {
                 return None;
             }
             ip.get(ihl..total_len)
@@ -266,6 +267,45 @@ fn parse_ip(inner: &[u8], l2: bool) -> Option<Parsed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 40-byte IPv4 SYN: 20-byte IP header, 20-byte TCP header.
+    fn ipv4_syn() -> Vec<u8> {
+        let mut p = vec![
+            0x45, 0, 0, 40, 0, 0, 0x40, 0, 64, 6, 0, 0, 10, 9, 0, 2, 10, 9, 0, 1,
+        ];
+        p.extend_from_slice(&[0xe2, 0x84, 0x14, 0x51, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x02]);
+        p.extend_from_slice(&[0xff, 0xff, 0, 0, 0, 0]);
+        p
+    }
+
+    #[test]
+    fn handshake_needs_a_well_formed_ipv4_tcp_header() {
+        assert!(is_tcp_handshake(&ipv4_syn(), false));
+
+        // IHL 16: the 4 bytes short header would put byte 29 at the flags.
+        let mut short_ihl = ipv4_syn();
+        short_ihl[0] = 0x44;
+        short_ihl[29] = 0x02;
+        assert!(!is_tcp_handshake(&short_ihl, false), "IHL under 20");
+
+        // Total length 34 leaves 14 bytes of TCP: flags, but no full header.
+        let mut cut = ipv4_syn();
+        cut[3] = 34;
+        cut[33] = 0x02;
+        cut.truncate(34);
+        assert!(!is_tcp_handshake(&cut, false), "shorter than a TCP header");
+
+        let mut udp = ipv4_syn();
+        udp[9] = 17;
+        assert!(!is_tcp_handshake(&udp, false), "not TCP");
+
+        let mut truncated = ipv4_syn();
+        truncated.truncate(39);
+        assert!(
+            !is_tcp_handshake(&truncated, false),
+            "buffer shorter than total length"
+        );
+    }
     use crate::FlowClass;
 
     fn ipv4(dscp: u8, proto: u8, dst_port: u16) -> Vec<u8> {
