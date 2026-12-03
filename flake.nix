@@ -1,0 +1,54 @@
+{
+  description = "yip: obfuscated, loss-tolerant mesh VPN";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+    in
+    {
+      packages = forAllSystems (pkgs: rec {
+        yip = pkgs.callPackage ./nix/package.nix { };
+        default = yip;
+      });
+
+      nixosModules = rec {
+        yip = import ./nix/module.nix self;
+        default = yip;
+      };
+
+      checks = forAllSystems (pkgs: {
+        package = self.packages.${pkgs.stdenv.hostPlatform.system}.yip;
+        # The module evaluates and renders a yipd unit with the hardening and
+        # capabilities of contrib/systemd/yipd.service.
+        module =
+          let
+            system = nixpkgs.lib.nixosSystem {
+              inherit (pkgs.stdenv.hostPlatform) system;
+              modules = [
+                self.nixosModules.default
+                {
+                  services.yip.enable = true;
+                  services.yip.configFile = "/etc/yip/yipd.conf";
+                  boot.loader.grub.enable = false;
+                  fileSystems."/" = {
+                    device = "none";
+                    fsType = "tmpfs";
+                  };
+                  system.stateVersion = "25.11";
+                }
+              ];
+            };
+          in
+          system.config.systemd.units."yipd.service".unit;
+      });
+
+      formatter = forAllSystems (pkgs: pkgs.nixfmt-rfc-style);
+    };
+}

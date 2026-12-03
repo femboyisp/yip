@@ -114,6 +114,38 @@ sudo cp /usr/share/yip/example.config /etc/yip/yipd.conf   # and edit it
 sudo systemctl enable --now yipd                            # Alpine: rc-update add yipd && rc-service yipd start
 ```
 
+### Nix and NixOS
+
+The repository is a flake (x86_64-linux, aarch64-linux). It builds yip from source, BoringSSL included:
+
+```sh
+nix run github:femboyisp/yip -- --version
+nix profile install github:femboyisp/yip
+```
+
+On NixOS, the flake's module runs `yipd` (and optionally `yip-rendezvous`) with the same capabilities and sandboxing as the systemd units in `contrib/systemd/`:
+
+```nix
+{
+  inputs.yip.url = "github:femboyisp/yip";
+
+  outputs = { nixpkgs, yip, ... }: {
+    nixosConfigurations.router = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        yip.nixosModules.default
+        {
+          services.yip.enable = true;
+          # Holds the node's private key: keep it out of the Nix store.
+          services.yip.configFile = "/etc/yip/yipd.conf";
+          # services.yip.rendezvous.enable = true;
+          # services.yip.rendezvous.extraArgs = [ "--listen-udp" "0.0.0.0:443" ];
+        }
+      ];
+    };
+  };
+}
+```
 ### OpenWrt
 
 Releases also carry OpenWrt packages, built in the OpenWrt SDK from the same static binaries: `.ipk` for OpenWrt 24.10 (opkg) and `.apk` for 25.12. There are two packages: `yip` (`yipd`, `yip-ca`, a procd init script and `/etc/config/yip`, depending on `kmod-tun`) and `yip-rendezvous`. Each is built for these package architectures:
