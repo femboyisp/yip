@@ -281,15 +281,40 @@ impl EpochSet {
             );
             if !matches!(out, EpochInbound::None) {
                 // Confirmed: promote next -> current, old current -> previous.
+                // `next` decoded unordered; place it behind what the old epoch holds.
                 self.promote_next(now_ms);
-                return out;
+                return self.reorder_through_current(out, now_ms);
             }
         }
-        // previous (grace)
+        // previous (grace): its inner packets go through current's reorder
+        // buffer, which holds what the old epoch left behind a gap.
         if let Some(prev) = self.previous.as_mut() {
-            return Self::own(prev.on_udp_datagram(dg, now_ms));
+            let out = Self::own(prev.on_udp_datagram(dg, now_ms));
+            let waiting = prev.has_outstanding_repairs();
+            self.current.set_held_for_previous(waiting);
+            return self.reorder_through_current(out, now_ms);
         }
         EpochInbound::None
+    }
+
+    /// Run the TUN packets of an inbound result through `current`'s reorder buffer.
+    fn reorder_through_current(&mut self, out: EpochInbound, now_ms: u64) -> EpochInbound {
+        let (tun, send) = match out {
+            EpochInbound::Tun(p) => (vec![p], None),
+            EpochInbound::TunBatch(b) => (b, None),
+            EpochInbound::TunThenSend(p, s) => (vec![p], Some(s)),
+            EpochInbound::TunBatchThenSend(b, s) => (b, Some(s)),
+            other => return other,
+        };
+        let mut ready = self.current.reorder_inner(tun, now_ms);
+        match (ready.len(), send) {
+            (0, None) => EpochInbound::None,
+            (0, Some(s)) => EpochInbound::Send(s),
+            (1, None) => EpochInbound::Tun(ready.pop().expect("one")),
+            (1, Some(s)) => EpochInbound::TunThenSend(ready.pop().expect("one"), s),
+            (_, None) => EpochInbound::TunBatch(ready),
+            (_, Some(s)) => EpochInbound::TunBatchThenSend(ready, s),
+        }
     }
 
     /// The epochs in the order inbound datagrams are tried against them.
@@ -340,8 +365,8 @@ impl EpochSet {
         let Some(new) = self.next.take() else {
             return;
         };
-        let old = std::mem::replace(&mut self.current, new.dp);
-        self.current.inherit_peer_shards(&old);
+        let mut old = std::mem::replace(&mut self.current, new.dp);
+        self.current.adopt_path_state(&mut old);
         self.current_created_ms = now_ms;
         self.previous = Some(old);
         self.previous_retire_ms = now_ms.saturating_add(PREVIOUS_EPOCH_GRACE_MS);
@@ -392,7 +417,7 @@ impl EpochSet {
     /// responder installed it (the responder sent the Resp), so switch outbound
     /// immediately; the old epoch becomes receive-only `previous`.
     pub fn promote_from_rekey(&mut self, mut new_dp: Box<DataPlane>, now_ms: u64) {
-        new_dp.inherit_peer_shards(&self.current);
+        new_dp.adopt_path_state(&mut self.current);
         let old = std::mem::replace(&mut self.current, new_dp);
         self.current_created_ms = now_ms;
         self.previous = Some(old);
@@ -410,10 +435,13 @@ impl EpochSet {
     /// instead (see `NextEpoch`'s doc comment).
     pub fn install_next(
         &mut self,
-        new_dp: Box<DataPlane>,
+        mut new_dp: Box<DataPlane>,
         init_eph: [u8; 32],
         cached_resp: Vec<u8>,
     ) {
+        // Until it is promoted and takes over the reorder buffer, `next`
+        // hands its packets on unordered (see `inbound_open`).
+        new_dp.set_reorder_passthrough();
         self.next = Some(NextEpoch {
             dp: new_dp,
             init_eph,
@@ -439,8 +467,24 @@ impl EpochSet {
         self.next.as_mut().map(|n| &mut *n.dp)
     }
 
+    /// Tick the superseded epoch during its grace: it still asks for repairs
+    /// of what it is missing, and `current` keeps a repair hold while it does.
+    pub fn tick_previous(&mut self, now_ms: u64) -> Vec<EgressDatagram> {
+        let Some(prev) = self.previous.as_mut() else {
+            return Vec::new();
+        };
+        let out = prev
+            .tick_feedback(now_ms)
+            .map(<[_]>::to_vec)
+            .unwrap_or_default();
+        let waiting = prev.has_outstanding_repairs();
+        self.current.set_held_for_previous(waiting);
+        out
+    }
+
     pub fn retire_previous_if_due(&mut self, now_ms: u64) {
         if self.previous.is_some() && now_ms >= self.previous_retire_ms {
+            self.current.set_held_for_previous(false);
             self.previous = None;
         }
     }
@@ -605,6 +649,121 @@ mod tests {
             retry_ms: 0,
             target,
         }
+    }
+
+    fn tcp_packet(seq: u32, payload: &[u8]) -> Vec<u8> {
+        let total_len = u16::try_from(40 + payload.len()).unwrap();
+        let mut pkt = vec![0x45, 0x00];
+        pkt.extend_from_slice(&total_len.to_be_bytes());
+        pkt.extend_from_slice(&[0, 1, 0x40, 0, 64, 6, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]);
+        pkt.extend_from_slice(&1234u16.to_be_bytes());
+        pkt.extend_from_slice(&80u16.to_be_bytes());
+        pkt.extend_from_slice(&seq.to_be_bytes());
+        pkt.extend_from_slice(&[0, 0, 0, 0, 0x50, 0x10, 0xff, 0xff, 0, 0, 0, 0]);
+        pkt.extend_from_slice(payload);
+        pkt
+    }
+
+    fn tcp_seq(pkt: &[u8]) -> u32 {
+        u32::from_be_bytes(pkt[24..28].try_into().unwrap())
+    }
+
+    /// The TUN packets an inbound result carries, in order.
+    fn tun_of(out: EpochInbound) -> Vec<Vec<u8>> {
+        match out {
+            EpochInbound::Tun(p) | EpochInbound::TunThenSend(p, _) => vec![p],
+            EpochInbound::TunBatch(b) | EpochInbound::TunBatchThenSend(b, _) => b,
+            EpochInbound::None | EpochInbound::Send(_) => Vec::new(),
+        }
+    }
+
+    /// Feed every datagram, collecting the TCP sequence numbers that reach the TUN.
+    fn deliver(set: &mut EpochSet, dgrams: &[Vec<u8>], now_ms: u64) -> Vec<u32> {
+        dgrams
+            .iter()
+            .flat_map(|dg| tun_of(set.inbound_open(dg, now_ms)))
+            .map(|p| tcp_seq(&p))
+            .collect()
+    }
+
+    fn seal(sender: &mut DataPlane, seq: u32, now_ms: u64) -> Vec<Vec<u8>> {
+        let payload = [0xabu8; 100];
+        sender
+            .on_tun_packet(&tcp_packet(seq, &payload), now_ms)
+            .iter()
+            .map(|d| d.bytes.clone())
+            .collect()
+    }
+
+    /// #312: a rekey must not let the new epoch's packets reach TCP ahead of
+    /// what the old epoch still holds behind a gap. TCP would take the whole
+    /// held window for lost and send it again.
+    #[test]
+    fn new_epoch_waits_behind_what_the_old_epoch_holds() {
+        let (mut peer_old, us_old) = epoch_pair();
+        let mut set = EpochSet::new(us_old, 0);
+
+        assert_eq!(
+            deliver(&mut set, &seal(&mut peer_old, 1000, 0), 0),
+            vec![1000]
+        );
+        let lost = seal(&mut peer_old, 1100, 1);
+        assert!(
+            deliver(&mut set, &seal(&mut peer_old, 1200, 2), 2).is_empty(),
+            "1200 waits behind the gap at 1100"
+        );
+
+        let (mut peer_new, us_new) = epoch_pair();
+        set.install_next(us_new, [0x31u8; 32], vec![]);
+        assert!(
+            deliver(&mut set, &seal(&mut peer_new, 1300, 3), 3).is_empty(),
+            "the new epoch's 1300 must wait behind the old epoch's gap"
+        );
+        assert!(set.previous.is_some(), "the new epoch was promoted");
+
+        // The repair arrives late, under the old keys.
+        assert_eq!(deliver(&mut set, &lost, 4), vec![1100, 1200, 1300]);
+    }
+
+    /// The initiator's switch (`promote_from_rekey`) keeps the same order.
+    #[test]
+    fn initiator_switch_waits_behind_what_the_old_epoch_holds() {
+        let (mut peer_old, us_old) = epoch_pair();
+        let mut set = EpochSet::new(us_old, 0);
+        assert_eq!(
+            deliver(&mut set, &seal(&mut peer_old, 1000, 0), 0),
+            vec![1000]
+        );
+        let lost = seal(&mut peer_old, 1100, 1);
+        assert!(deliver(&mut set, &seal(&mut peer_old, 1200, 2), 2).is_empty());
+
+        let (mut peer_new, us_new) = epoch_pair();
+        set.promote_from_rekey(us_new, 3);
+        assert!(
+            deliver(&mut set, &seal(&mut peer_new, 1300, 3), 3).is_empty(),
+            "the new epoch's 1300 must wait behind the old epoch's gap"
+        );
+        assert_eq!(deliver(&mut set, &lost, 4), vec![1100, 1200, 1300]);
+    }
+
+    /// After the switch the old epoch still asks for what it is missing.
+    #[test]
+    fn superseded_epoch_still_asks_for_repairs() {
+        let (mut peer_old, us_old) = epoch_pair();
+        let mut set = EpochSet::new(us_old, 0);
+        deliver(&mut set, &seal(&mut peer_old, 1000, 0), 0);
+        let _lost = seal(&mut peer_old, 1100, 1);
+        deliver(&mut set, &seal(&mut peer_old, 1200, 2), 2);
+
+        let (_peer_new, us_new) = epoch_pair();
+        set.promote_from_rekey(us_new, 3);
+        let asked = (3..2_000)
+            .step_by(10)
+            .any(|t| !set.tick_previous(t).is_empty());
+        assert!(
+            asked,
+            "the superseded epoch never asked for the missing packet"
+        );
     }
 
     #[test]
