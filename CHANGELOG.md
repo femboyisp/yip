@@ -6,6 +6,9 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Fixed
+- **UDPspeeder Missing From the FEC Comparison (`crates/yip-bench`, CI).**
+  - Nothing installed `speederv2`, so `udp_loss_recovery_comparison` always skipped its UDPspeeder column. `setup-contenders.sh --udpspeeder` (also in `--all`) now installs the 20230206.0 release, checked by SHA-256, and `netem-comparison` runs it.
+  - `actions/setup-go` no longer asks for a module cache: the repository has no `go.sum`, so every benchmark job logged a cache warning.
 - **Flaky Flow-Shape Check (`bin/yipd/tests`, CI, #348).**
   - `flowshape_not_obviously_constant` failed about 1 run in 70: with 8 sessions, the handshake spans (both sides' junk counts, each 3-12) often landed within 6 of each other by chance. It now runs 16 sessions, which brings that to about 1 in 16,000; a fixed junk count still fails it (spans 10-11, spread 1). The check takes about 25 s longer.
 

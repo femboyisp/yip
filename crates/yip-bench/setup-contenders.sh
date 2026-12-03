@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # setup-contenders.sh — Turnkey helper to install or build optional benchmark contenders:
-#   wireguard-go, AmneziaWG, ZeroTier, Tailscale (with Headscale coordinator), NetBird, and Nebula.
+#   wireguard-go, AmneziaWG, ZeroTier, Tailscale (with Headscale coordinator), NetBird, Nebula,
+#   and UDPspeeder.
 #
 # Usage:
 #   sudo ./setup-contenders.sh --all
@@ -10,6 +11,7 @@
 #   sudo ./setup-contenders.sh --tailscale
 #   sudo ./setup-contenders.sh --netbird
 #   sudo ./setup-contenders.sh --nebula
+#   sudo ./setup-contenders.sh --udpspeeder
 #   ./setup-contenders.sh --check
 set -euo pipefail
 
@@ -51,6 +53,8 @@ check_status() {
     (command -v nebula >/dev/null 2>&1 && command -v nebula-cert >/dev/null 2>&1) && echo "INSTALLED ($(which nebula))" || echo "MISSING"
     printf "  %-12s : " "OpenZiti"
     (command -v ziti >/dev/null 2>&1 && command -v ziti-edge-tunnel >/dev/null 2>&1) && echo "INSTALLED ($(which ziti-edge-tunnel))" || echo "MISSING"
+    printf "  %-12s : " "UDPspeeder"
+    command -v speederv2 >/dev/null 2>&1 && echo "INSTALLED ($(which speederv2))" || echo "MISSING"
     printf "  %-12s : " "Netmaker"
     (command -v netmaker >/dev/null 2>&1 && command -v netclient >/dev/null 2>&1) && echo "INSTALLED ($(which netclient))" || (command -v netclient >/dev/null 2>&1 && echo "CLIENT-ONLY ($(which netclient))" || echo "MISSING")
 }
@@ -334,6 +338,37 @@ setup_openziti() {
     log "OpenZiti setup step complete."
 }
 
+# UDPspeeder, pinned to its 20230206.0 release and checked by SHA-256. A
+# 20261202.0 release appeared on 2026-12-02 after three years without one, with
+# a different asset layout; move the pin only after checking it.
+UDPSPEEDER_URL="https://github.com/wangyu-/UDPspeeder/releases/download/20230206.0/speederv2_binaries.tar.gz"
+UDPSPEEDER_SHA256="b64dd376a948995cb5da17d8eb171338ccd0553b9380e5164f8cb5ac4131bcaa"
+
+setup_udpspeeder() {
+    log "Setting up UDPspeeder (speederv2)..."
+    if command -v speederv2 >/dev/null 2>&1; then
+        log "speederv2 already installed."
+        return 0
+    fi
+    local member tmp
+    case "$(uname -m)" in
+        x86_64) member=speederv2_amd64 ;;
+        i?86) member=speederv2_x86 ;;
+        armv6l|armv7l) member=speederv2_arm ;;
+        *) warn "No prebuilt speederv2 for $(uname -m); skipping."; return 0 ;;
+    esac
+    tmp="$(mktemp -d /tmp/udpspeeder.XXXXXX)"
+    if curl -fsSL -o "$tmp/speeder.tgz" "$UDPSPEEDER_URL" \
+        && echo "$UDPSPEEDER_SHA256  $tmp/speeder.tgz" | sha256sum -c --quiet - \
+        && tar -xzf "$tmp/speeder.tgz" -C "$tmp" "$member"; then
+        install -m 755 "$tmp/$member" "$TARGET_BIN_DIR/speederv2"
+        log "UDPspeeder installed."
+    else
+        warn "UDPspeeder download or checksum check failed; its column will be skipped."
+    fi
+    rm -r -- "$tmp"
+}
+
 setup_netmaker() {
     log "Setting up Netmaker (netmaker, nmctl & netclient)..."
     local nm_tag nm_arch nm_base
@@ -395,6 +430,7 @@ while [ $# -gt 0 ]; do
             setup_nebula
             setup_openziti
             setup_netmaker
+            setup_udpspeeder
             ;;
         --wireguard-go)
             setup_wireguard_go
@@ -423,12 +459,15 @@ while [ $# -gt 0 ]; do
         --netmaker)
             setup_netmaker
             ;;
+        --udpspeeder)
+            setup_udpspeeder
+            ;;
         --check)
             check_status
             ;;
         *)
             echo "Unknown argument: $1"
-            echo "Usage: $0 [--all | --wireguard-go | --amneziawg | --n2n | --zerotier | --tailscale | --netbird | --nebula | --openziti | --netmaker | --check]"
+            echo "Usage: $0 [--all | --wireguard-go | --amneziawg | --n2n | --zerotier | --tailscale | --netbird | --nebula | --openziti | --netmaker | --udpspeeder | --check]"
             exit 1
             ;;
     esac
