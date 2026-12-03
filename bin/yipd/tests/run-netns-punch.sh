@@ -166,7 +166,7 @@ ip netns exec "$NS_T" iptables -A FORWARD -i "$VETH_B_T" -o "$VETH_A_T" -j ACCEP
 
 # ── 4. start yip-rendezvous in T, bound on both subnets ───────────────────────
 LOG_RDV="$TMPDIR_TEST/rdv.log"
-RDV_ARGS=("0.0.0.0:${RDV_PORT}")
+RDV_ARGS=("0.0.0.0:${RDV_PORT}" --allow-unsigned)
 [ -n "${OBF_PSK:-}" ] && RDV_ARGS+=(--obf-psk "${OBF_PSK}")
 echo "[start] starting yip-rendezvous in T on 0.0.0.0:${RDV_PORT}"
 ip netns exec "$NS_T" "$RDV" "${RDV_ARGS[@]}" >"$LOG_RDV" 2>&1 &

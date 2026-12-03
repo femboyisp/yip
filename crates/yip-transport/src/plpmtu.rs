@@ -12,6 +12,9 @@ pub const MAGIC_MTU_PROBE: [u8; 2] = [0xFF, 0x50];
 /// Magic 2-byte header identifying an MTU probe acknowledgment frame ("FA" = 0xFF41).
 pub const MAGIC_MTU_PROBE_ACK: [u8; 2] = [0xFF, 0x41];
 
+/// Magic 2-byte header identifying a shard count frame ("SH" = 0xFF53).
+pub const MAGIC_SHARDS: [u8; 2] = [0xFF, 0x53];
+
 /// Discrete search ladder of candidate symbol sizes corresponding to common MTU standards:
 /// - Tier 0: 1120 (safe minimum wire budget / IPv6 1280 / cellular relays)
 /// - Tier 1: 1320 (PPPoE / tunnel-in-tunnel)
@@ -44,6 +47,8 @@ pub enum ControlFrame {
         probe_id: u16,
         accepted_symbol_size: u16,
     },
+    /// The sender's number of worker shards.
+    Shards(u8),
 }
 
 impl ControlFrame {
@@ -73,6 +78,11 @@ impl ControlFrame {
                 bytes.extend_from_slice(&accepted_symbol_size.to_be_bytes());
                 bytes
             }
+            Self::Shards(count) => {
+                let mut bytes = MAGIC_SHARDS.to_vec();
+                bytes.push(*count);
+                bytes
+            }
         }
     }
 
@@ -100,6 +110,8 @@ impl ControlFrame {
                 probe_id,
                 accepted_symbol_size,
             })
+        } else if bytes.len() == 3 && bytes[0..2] == MAGIC_SHARDS {
+            Some(Self::Shards(bytes[2]))
         } else {
             LossReport::decode(bytes).map(Self::Feedback)
         }
@@ -372,6 +384,19 @@ mod tests {
         let raw_bytes = report.encode();
         let frame = ControlFrame::decode(&raw_bytes).expect("decode raw LossReport bytes");
         assert_eq!(frame, ControlFrame::Feedback(report));
+    }
+
+    #[test]
+    fn shard_count_round_trips_and_rejects_other_lengths() {
+        let encoded = ControlFrame::Shards(8).encode();
+        assert_eq!(encoded, [0xFF, 0x53, 8]);
+        assert_eq!(
+            ControlFrame::decode(&encoded),
+            Some(ControlFrame::Shards(8))
+        );
+        assert_eq!(ControlFrame::decode(&encoded[..2]), None);
+        assert_eq!(ControlFrame::decode(&[0xFF, 0x53, 8, 0]), None);
+        assert_eq!(ControlFrame::decode(&[0xFF, 0x54, 8]), None);
     }
 
     #[test]

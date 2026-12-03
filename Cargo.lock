@@ -3188,6 +3188,7 @@ dependencies = [
  "io-uring",
  "libc",
  "loom",
+ "socket2 0.5.10",
 ]
 
 [[package]]

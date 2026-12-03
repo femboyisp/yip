@@ -6,6 +6,19 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Fixed
+- **Rendezvous Accepted Anyone's Word for a Node (`crates/yip-rendezvous`, `bin/yip-rendezvous`). Breaking.**
+  - Without `--roots`, anyone could register a new or expired node id and receive its lookups. Such a server now refuses to start unless `--allow-unsigned` is given, or nodes register over the TLS front. The service files read `YIP_RENDEZVOUS_ARGS` from `/etc/default/yip-rendezvous`.
+- **Replay Protection Across Shards (`crates/yip-crypto`, `bin/yipd`).**
+  - With `shards > 1` each shard kept its own replay window, so a captured data packet was accepted once more on every other shard, and could move that shard's endpoint for the peer. All shards of a session now share one window. Control packets, which every shard acts on, are opened once and handed to the others decrypted.
+- **Replay Window Edge and Unequal Shard Counts (`crates/yip-crypto`).**
+  - The oldest counters in the replay window (up to 63, about 131,000 packets back) could be accepted a second time, with any number of shards. The window ended inside a word it had already cleared.
+  - Between peers with different shard counts, flows on the sender's quieter shards stopped: their counters fell behind the busy shard's window. Each residue of the counter now has its own window.
+- **Roaming With Several Shards (`bin/yipd`).**
+  - When a peer's address changed, only the shard that received its next data packet followed it; the others kept sending to the old address. That shard now tells the rest.
+- **One Peer's Traffic on Several Shards (`crates/yip-io`, `crates/yip-transport`, `bin/yipd`).**
+  - Everything from one peer arrived on one `SO_REUSEPORT` socket, and its replies left from the same shard, so one peer never used more than one shard. Peers now tell each other their shard count; between two with the same count, a socket filter hands each packet to the shard its counter belongs to. Eight TCP streams between two nodes on one machine, no added delay or loss: 3.0 Gbit/s on one shard, 4.4-4.5 on two, 6.6-8.1 on four. One stream is unchanged. Tunnels with `obf_psk`, `rendezvous` or a mesh certificate still use one shard.
+- **Rekey With Several Shards (`bin/yipd`).**
+  - The responder of a rekey gave the new keys to shard 0 only, so a tunnel whose traffic arrived on another shard stopped working. The new epoch now reaches every shard, and whichever first sees the peer use it tells the rest.
 - **Dependency Check Failed on a Yanked Crate (`Cargo.lock`).**
   - `pin-project-lite` 0.2.18 was yanked, so `cargo deny` failed on every pull request. Updated to 0.2.19.
 - **Inner TCP Resent Whole Windows at 10% Loss (`crates/yip-transport`, #312).**

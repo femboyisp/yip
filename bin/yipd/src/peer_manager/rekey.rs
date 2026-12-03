@@ -551,6 +551,9 @@ impl PeerManager {
             unreachable!("state cannot change between the two borrows above")
         };
         epochs.install_next(dp, init_eph, resp_pkt.clone());
+        if self.num_shards > 1 {
+            self.record_next_epoch(idx);
+        }
         // #34: record the accepted label so a replay of this same round (or
         // anything older) can never be re-accepted.
         self.peers[idx].last_accepted_init_ts = Some(init_ts);

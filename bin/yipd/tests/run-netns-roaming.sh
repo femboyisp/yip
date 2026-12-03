@@ -223,7 +223,7 @@ ip netns exec "$NS_T" iptables -A FORWARD -i "$VETH_B_T" -o "$VETH_A_T" -j ACCEP
 # ── 4. start yip-rendezvous in T, bound on both subnets, obf ON ──────────────
 LOG_RDV="$TMPDIR_TEST/rdv.log"
 echo "[start] starting yip-rendezvous in T on 0.0.0.0:${RDV_PORT} (obf on)"
-ip netns exec "$NS_T" "$RDV" "0.0.0.0:${RDV_PORT}" --obf-psk "${OBF_PSK}" \
+ip netns exec "$NS_T" "$RDV" "0.0.0.0:${RDV_PORT}" --allow-unsigned --obf-psk "${OBF_PSK}" \
     >"$LOG_RDV" 2>&1 &
 PID_RDV=$!
 sleep 0.3

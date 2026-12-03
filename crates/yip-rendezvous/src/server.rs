@@ -75,9 +75,14 @@ pub struct RendezvousServer {
     /// registration). `None` (via [`new`](Self::new)) is the rootless/legacy
     /// mode, byte-identical to pre-#37 behavior.
     roots_cfg: Option<(Vec<[u8; 32]>, [u8; 16])>,
+    /// Whether a rootless server accepts `Register`, which nothing proves came
+    /// from the node it names.
+    allow_unsigned: bool,
 }
 
 impl RendezvousServer {
+    /// A rootless server that accepts no UDP registrations: anyone could claim
+    /// any node in an unsigned one. Clients of the TLS front authenticate there.
     pub fn new(_now_ms: u64) -> Self {
         Self {
             regs: HashMap::new(),
@@ -85,6 +90,16 @@ impl RendezvousServer {
             tls_seen: HashMap::new(),
             forwarded: Arc::new(AtomicU64::new(0)),
             roots_cfg: None,
+            allow_unsigned: false,
+        }
+    }
+
+    /// A rootless server that accepts unsigned registrations. Whoever registers a
+    /// node first, or after its registration expired, receives its lookups.
+    pub fn new_unsigned(now_ms: u64) -> Self {
+        Self {
+            allow_unsigned: true,
+            ..Self::new(now_ms)
         }
     }
 
@@ -98,6 +113,7 @@ impl RendezvousServer {
             tls_seen: HashMap::new(),
             forwarded: Arc::new(AtomicU64::new(0)),
             roots_cfg: Some((ca_pubkeys, network_id)),
+            allow_unsigned: false,
         }
     }
 
@@ -308,9 +324,9 @@ impl RendezvousServer {
         match msg {
             Message::Register { node, counter } => {
                 // A rooted (mesh) server requires every registration to be
-                // signed and verified against its roots; an unauthenticated
-                // legacy `Register` is dropped outright rather than trusted.
-                if self.roots_cfg.is_some() {
+                // signed and verified against its roots, and a rootless one
+                // only trusts an unsigned `Register` if told to.
+                if !self.allow_unsigned {
                     return Vec::new();
                 }
                 self.register_if_fresh(node, counter, src, now_ms);
@@ -422,7 +438,7 @@ mod tests {
 
     #[test]
     fn register_then_lookup_returns_observed_reflexive() {
-        let mut s = RendezvousServer::new(0);
+        let mut s = RendezvousServer::new_unsigned(0);
         let a = node_id(&[1u8; 32]);
         let _b = node_id(&[2u8; 32]); // documents which peer looks A up; id itself unused
                                       // A registers from its observed reflexive addr.
@@ -453,7 +469,7 @@ mod tests {
 
     #[test]
     fn lookup_unregistered_returns_notfound() {
-        let mut s = RendezvousServer::new(0);
+        let mut s = RendezvousServer::new_unsigned(0);
         let a = node_id(&[1u8; 32]);
         let out = s.handle(
             addr("203.0.113.9:52000"),
@@ -469,7 +485,7 @@ mod tests {
 
     #[test]
     fn ttl_expiry_evicts_registration() {
-        let mut s = RendezvousServer::new(0);
+        let mut s = RendezvousServer::new_unsigned(0);
         let a = node_id(&[1u8; 32]);
         s.handle(
             addr("198.51.100.7:41000"),
@@ -492,7 +508,7 @@ mod tests {
 
     #[test]
     fn relay_forwards_to_registered_dst_and_counts() {
-        let mut s = RendezvousServer::new(0);
+        let mut s = RendezvousServer::new_unsigned(0);
         let a = node_id(&[1u8; 32]);
         let b = node_id(&[2u8; 32]);
         s.handle(
@@ -530,7 +546,7 @@ mod tests {
 
     #[test]
     fn relay_to_unregistered_dst_drops_no_forward() {
-        let mut s = RendezvousServer::new(0);
+        let mut s = RendezvousServer::new_unsigned(0);
         let a = node_id(&[1u8; 32]);
         let b = node_id(&[2u8; 32]);
         let out = s.handle(
@@ -549,7 +565,7 @@ mod tests {
 
     #[test]
     fn rate_limit_caps_messages_per_source_window() {
-        let mut s = RendezvousServer::new(0);
+        let mut s = RendezvousServer::new_unsigned(0);
         let a = node_id(&[1u8; 32]);
         let src = addr("203.0.113.9:52000");
         // Exceed the per-window cap; excess Lookups must produce no replies.
@@ -568,7 +584,7 @@ mod tests {
 
     #[test]
     fn rates_map_grows_with_distinct_sources_but_stays_within_cap() {
-        let mut s = RendezvousServer::new(0);
+        let mut s = RendezvousServer::new_unsigned(0);
         let a = node_id(&[1u8; 32]);
         // Comfortably below MAX_RATE_ENTRIES: exercises normal growth and
         // confirms the map only ever holds one entry per distinct source.
@@ -581,7 +597,7 @@ mod tests {
 
     #[test]
     fn register_rejects_stale_or_equal_counter() {
-        let mut s = RendezvousServer::new(0);
+        let mut s = RendezvousServer::new_unsigned(0);
         let n = node_id(&[1u8; 32]);
         let a = addr("10.0.0.1:41000");
         // First registration at counter 5 is accepted.
@@ -647,7 +663,7 @@ mod tests {
 
     #[test]
     fn register_if_fresh_rejects_stale_and_same_counter() {
-        let mut s = RendezvousServer::new(0);
+        let mut s = RendezvousServer::new_unsigned(0);
         let n = node_id(&[1u8; 32]);
         let a = addr("10.0.0.1:41000");
         // First-seen node: always accepted.
@@ -668,7 +684,7 @@ mod tests {
 
     #[test]
     fn register_if_fresh_refuses_new_node_at_capacity() {
-        let mut s = RendezvousServer::new(0);
+        let mut s = RendezvousServer::new_unsigned(0);
         for i in 0..MAX_REGISTRATIONS {
             let idx = u32::try_from(i).expect("index fits u32");
             let mut id = [0u8; 32];
@@ -710,7 +726,7 @@ mod tests {
     /// synthetic `0.0.0.0:0` to a UDP `Lookup` (I4).
     #[test]
     fn register_if_fresh_tls_does_not_populate_regs() {
-        let mut s = RendezvousServer::new(0);
+        let mut s = RendezvousServer::new_unsigned(0);
         let node = node_id(&[1u8; 32]);
 
         assert!(
@@ -740,7 +756,7 @@ mod tests {
     /// strictly-greater one (mirrors the UDP-path freshness, on `tls_seen`).
     #[test]
     fn register_if_fresh_tls_rejects_stale_and_accepts_advance() {
-        let mut s = RendezvousServer::new(0);
+        let mut s = RendezvousServer::new_unsigned(0);
         let n = node_id(&[2u8; 32]);
         assert!(s.register_if_fresh_tls(n, 5, 0), "first-seen accepted");
         assert!(
@@ -758,7 +774,7 @@ mod tests {
     /// (client-bound), never receives.
     #[test]
     fn handle_ignores_server_bound_only_messages() {
-        let mut s = RendezvousServer::new(0);
+        let mut s = RendezvousServer::new_unsigned(0);
         let n = node_id(&[3u8; 32]);
         let a = addr("10.0.0.9:40000");
         assert!(
@@ -785,7 +801,7 @@ mod tests {
     /// elapsed: a `Lookup` dropped while the window is full flows again after.
     #[test]
     fn rate_window_resets_after_interval() {
-        let mut s = RendezvousServer::new(0);
+        let mut s = RendezvousServer::new_unsigned(0);
         let a = addr("10.0.0.5:40000");
         let n = node_id(&[4u8; 32]);
         // Exhaust the window at t=0 (Lookups return NotFound but still count).
@@ -811,7 +827,7 @@ mod tests {
 
     #[test]
     fn rate_capacity_guard_blocks_new_source_but_services_existing() {
-        let mut s = RendezvousServer::new(0);
+        let mut s = RendezvousServer::new_unsigned(0);
         // Pre-fill the rates map to capacity with dummy tracked sources via
         // direct field access (same module) -- a 131_072-iteration `handle`
         // loop would be needlessly slow; this exercises the same guard.
@@ -1079,9 +1095,29 @@ mod tests {
         );
     }
 
+    /// GHSA-6h6h-828v-rr2w: anyone could claim a new or expired node id.
     #[test]
-    fn rootless_server_keeps_legacy_register() {
-        let mut s = RendezvousServer::new(0); // no roots
+    fn a_rootless_server_refuses_unsigned_registrations_by_default() {
+        let mut s = RendezvousServer::new(0);
+        let node = [1u8; 16];
+        let from = addr("198.51.100.7:41000");
+        let register = Message::Register { node, counter: 1 };
+        assert!(s.handle(from, register, 0, now_secs(0)).is_empty());
+        assert!(!s.is_registered(&node, 1));
+        let out = s.handle(
+            addr("203.0.113.9:5"),
+            Message::Lookup { node },
+            1,
+            now_secs(1),
+        );
+        assert!(!out
+            .iter()
+            .any(|(_, m)| matches!(m, Message::PeerInfo { .. })));
+    }
+
+    #[test]
+    fn a_rootless_server_accepts_unsigned_registrations_if_told_to() {
+        let mut s = RendezvousServer::new_unsigned(0); // no roots
         let a = [1u8; 16];
         let _ = s.handle(
             addr("198.51.100.7:41000"),
@@ -1105,7 +1141,7 @@ mod tests {
 
     #[test]
     fn test_rootless_register_prevents_unauthenticated_takeover_and_relay_spoofing() {
-        let mut s = RendezvousServer::new(0);
+        let mut s = RendezvousServer::new_unsigned(0);
         let victim = [0x55u8; 16];
         let legitimate_addr = addr("198.51.100.10:41000");
         let attacker_addr = addr("203.0.113.99:55555");
@@ -1401,7 +1437,7 @@ mod tests {
 
     #[test]
     fn test_server_handle_register_auth() {
-        let mut s = RendezvousServer::new(0);
+        let mut s = RendezvousServer::new_unsigned(0);
         let src = addr("198.51.100.7:41000");
         let node = [42u8; 16];
         let counter = 1234u64;
@@ -1422,7 +1458,7 @@ mod tests {
 
     #[test]
     fn test_server_forwarded_handle() {
-        let s = RendezvousServer::new(0);
+        let s = RendezvousServer::new_unsigned(0);
         assert_eq!(s.forwarded_count(), 0);
         let handle = s.forwarded_handle();
         handle.fetch_add(5, Ordering::Relaxed);
@@ -1433,7 +1469,7 @@ mod tests {
 
     #[test]
     fn test_server_roots_cfg_getter() {
-        let s_rootless = RendezvousServer::new(0);
+        let s_rootless = RendezvousServer::new_unsigned(0);
         assert!(s_rootless.roots_cfg().is_none());
 
         let ca_pubs = vec![[7u8; 32]];
@@ -1446,7 +1482,7 @@ mod tests {
 
     #[test]
     fn test_server_is_registered_boundary() {
-        let mut s = RendezvousServer::new(0);
+        let mut s = RendezvousServer::new_unsigned(0);
         let node = [1u8; 16];
         let now = 1_000;
         s.register_if_fresh(node, 1, addr("192.0.2.1:1234"), now);
@@ -1458,7 +1494,7 @@ mod tests {
 
     #[test]
     fn test_server_sweep() {
-        let mut s = RendezvousServer::new(0);
+        let mut s = RendezvousServer::new_unsigned(0);
         let node1 = [1u8; 16];
         let node2 = [2u8; 16];
         let src = addr("192.0.2.1:1234");
@@ -1494,7 +1530,7 @@ mod tests {
 
     #[test]
     fn test_register_if_fresh_expiry_boundaries() {
-        let mut s = RendezvousServer::new(0);
+        let mut s = RendezvousServer::new_unsigned(0);
         let node = [1u8; 16];
         let src = addr("192.0.2.1:1234");
         assert!(s.register_if_fresh(node, 10, src, 1_000));
@@ -1570,7 +1606,7 @@ mod tests {
 
     #[test]
     fn test_handle_lookup_and_relay_expiry_boundary() {
-        let mut s = RendezvousServer::new(0);
+        let mut s = RendezvousServer::new_unsigned(0);
         let node = [1u8; 16];
         let src = addr("192.0.2.1:1234");
         s.register_if_fresh(node, 1, src, 1_000);

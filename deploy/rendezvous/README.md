@@ -12,11 +12,13 @@ This guide documents the production deployment of the public `yip-rendezvous` da
 
 ## 2. Automated Service Installation
 
-Run the setup script with administrative privileges:
+Run the setup script with administrative privileges. A public server, whose clients belong to different networks, cannot check signed registrations, so it needs `--allow-unsigned`: anyone can then claim any node id, and receive its lookups until the owner registers. Peers still authenticate each other end to end. A server for one mesh should use `--roots <path> --network-id <hex32>` instead.
 
 ```bash
-sudo bash deploy/rendezvous/setup-rendezvous.sh
+sudo YIP_RENDEZVOUS_ARGS=--allow-unsigned bash deploy/rendezvous/setup-rendezvous.sh
 ```
+
+The setting is kept in `/etc/default/yip-rendezvous`. An installation from 0.2.0 or earlier needs it before it is upgraded.
 
 The script:
 1. Provisions the unprivileged system user and group `yip-rendezvous`.

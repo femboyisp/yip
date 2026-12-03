@@ -5,6 +5,7 @@
 //! and support monotonic sequence counters and 120s epoch rekeying via BLAKE3 ratchet (domain tag `0x04`).
 
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::symmetric::SymmetricState;
@@ -25,6 +26,10 @@ pub const REPLAY_WORDS_STANDARD: usize = 128;
 pub const REPLAY_WINDOW_BITS_HIGH_THROUGHPUT: u64 = 131_072;
 pub const REPLAY_WORDS_HIGH_THROUGHPUT: usize = 2048;
 
+/// PerClass profile replay window parameters (64 byte bitmap).
+pub const REPLAY_WINDOW_BITS_PER_CLASS: u64 = 512;
+pub const REPLAY_WORDS_PER_CLASS: usize = 8;
+
 /// Number of past counters the replay window tracks behind the latest in HighThroughput mode.
 pub const REPLAY_WINDOW_BITS: u64 = REPLAY_WINDOW_BITS_HIGH_THROUGHPUT;
 pub const REPLAY_WORDS: usize = REPLAY_WORDS_HIGH_THROUGHPUT;
@@ -38,6 +43,8 @@ pub enum ReplayProfile {
     /// 16 KB bitmap tracking 131,072 bits behind the latest seen counter.
     /// Designed for multi-gigabit multi-core pipelines absorbing high burst jitter.
     HighThroughput,
+    /// 64 byte bitmap, for one of a session's many counter classes.
+    PerClass,
 }
 
 impl ReplayProfile {
@@ -47,6 +54,7 @@ impl ReplayProfile {
         match self {
             Self::Standard => REPLAY_WINDOW_BITS_STANDARD,
             Self::HighThroughput => REPLAY_WINDOW_BITS_HIGH_THROUGHPUT,
+            Self::PerClass => REPLAY_WINDOW_BITS_PER_CLASS,
         }
     }
 
@@ -56,6 +64,7 @@ impl ReplayProfile {
         match self {
             Self::Standard => REPLAY_WORDS_STANDARD,
             Self::HighThroughput => REPLAY_WORDS_HIGH_THROUGHPUT,
+            Self::PerClass => REPLAY_WORDS_PER_CLASS,
         }
     }
 }
@@ -130,6 +139,14 @@ impl ReplayWindow {
         1u64 << (counter % 64)
     }
 
+    /// Whether `counter`, at most `latest`, is in a word the ring has reused. The
+    /// word of `latest` is only partly filled, so this starts before a counter is
+    /// `bits` behind.
+    #[inline]
+    fn is_too_old(&self, counter: u64) -> bool {
+        self.latest / 64 - counter / 64 >= self.bitmap.len() as u64
+    }
+
     /// Would `counter` be accepted right now? Read-only - does not mutate state.
     pub fn check(&self, counter: u64) -> bool {
         if !self.started {
@@ -138,9 +155,8 @@ impl ReplayWindow {
         if counter > self.latest {
             true
         } else {
-            let diff = self.latest - counter;
-            if diff >= self.profile.bits() {
-                return false; // too old
+            if self.is_too_old(counter) {
+                return false;
             }
             let idx = self.word_idx(counter);
             let mask = Self::bit_mask(counter);
@@ -181,8 +197,7 @@ impl ReplayWindow {
             let idx = self.word_idx(counter);
             self.bitmap[idx] |= Self::bit_mask(counter);
         } else {
-            let diff = self.latest - counter;
-            if diff < self.profile.bits() {
+            if !self.is_too_old(counter) {
                 let idx = self.word_idx(counter);
                 self.bitmap[idx] |= Self::bit_mask(counter);
             }
@@ -210,8 +225,8 @@ impl ReplayWindow {
         if !self.started {
             0
         } else {
-            self.latest
-                .saturating_sub(self.profile.bits().saturating_sub(1))
+            let oldest_word = (self.latest / 64).saturating_sub(self.bitmap.len() as u64 - 1);
+            oldest_word * 64
         }
     }
 }
@@ -403,6 +418,92 @@ pub struct Sealed {
     pub ciphertext: Vec<u8>,
 }
 
+/// Number of counter classes a session's replay window is split into, by residue.
+///
+/// A sender with several shards gives each its own residue, and they advance at
+/// different rates. In a single window a quiet shard's counters would soon be too
+/// old. This is a multiple of every shard count from 1 to 8, so no two shards
+/// share a class.
+const REPLAY_CLASSES: u64 = 840;
+
+/// The window of one class, which holds `counter / REPLAY_CLASSES`, on its own
+/// cache lines so that shards receiving different classes do not contend.
+#[repr(align(128))]
+struct ReplayClass(Mutex<ReplayWindow>);
+
+/// The replay window of a session's receive keys, shared by every [`Session`]
+/// that holds them.
+///
+/// When worker shards each open packets of the same session, a counter must be
+/// accepted once across all of them, whichever shard a datagram reaches.
+#[derive(Clone)]
+pub struct SharedReplay(Arc<[ReplayClass]>);
+
+impl SharedReplay {
+    fn new() -> Self {
+        let class = || {
+            ReplayClass(Mutex::new(ReplayWindow::new_with_profile(
+                ReplayProfile::PerClass,
+            )))
+        };
+        Self((0..REPLAY_CLASSES).map(|_| class()).collect())
+    }
+
+    fn lock(class: &ReplayClass) -> MutexGuard<'_, ReplayWindow> {
+        // A window is never left half-updated by a panic.
+        class.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[inline]
+    fn window(&self, counter: u64) -> MutexGuard<'_, ReplayWindow> {
+        Self::lock(&self.0[(counter % REPLAY_CLASSES) as usize])
+    }
+
+    #[inline]
+    fn check(&self, counter: u64) -> bool {
+        self.window(counter).check(counter / REPLAY_CLASSES)
+    }
+
+    /// Record `counter`, or return `false` if it was recorded since it was
+    /// checked, by another shard.
+    #[inline]
+    fn commit(&self, counter: u64) -> bool {
+        self.window(counter).check_and_set(counter / REPLAY_CLASSES)
+    }
+
+    /// The windows that have recorded anything, with their residues.
+    fn started(&self) -> impl Iterator<Item = (u64, MutexGuard<'_, ReplayWindow>)> {
+        (0..REPLAY_CLASSES)
+            .zip(self.0.iter().map(Self::lock))
+            .filter(|(_, w)| w.started())
+    }
+
+    fn latest(&self) -> u64 {
+        self.started()
+            .map(|(class, w)| w.latest() * REPLAY_CLASSES + class)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn floor(&self) -> u64 {
+        self.started()
+            .map(|(class, w)| w.floor() * REPLAY_CLASSES + class)
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// Whether both handles refer to the same window.
+    pub fn same_window(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for SharedReplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedReplay")
+    }
+}
+
 /// An established AEAD session. Seals outgoing frames under a monotonic counter
 /// and opens incoming frames out of order, rejecting replays.
 ///
@@ -412,7 +513,7 @@ pub struct Session {
     pair: SessionPair,
     send_counter: u64,
     stride: u64,
-    replays: Vec<ReplayWindow>,
+    replays: SharedReplay,
     sealed_any: bool,
 }
 
@@ -432,30 +533,24 @@ impl Session {
     /// Construct a session from an established [`SessionPair`].
     pub fn from_session_pair(pair: SessionPair, start_counter: u64, stride: u64) -> Self {
         let stride = if stride == 0 { 1 } else { stride };
-        let replays_count = stride.clamp(1, 64) as usize;
-        let replays = (0..replays_count).map(|_| ReplayWindow::new()).collect();
         Session {
             pair,
             send_counter: start_counter,
             stride,
-            replays,
+            replays: SharedReplay::new(),
             sealed_any: false,
         }
     }
 
-    #[inline]
-    fn replay_idx(&self, counter: u64) -> usize {
-        if self.stride <= 1 {
-            0
-        } else {
-            (counter % (self.replays.len() as u64)) as usize
-        }
+    /// This session's replay window, to give with [`use_replay`](Self::use_replay)
+    /// to another session that holds the same keys.
+    pub fn share_replay(&self) -> SharedReplay {
+        self.replays.clone()
     }
 
-    #[inline]
-    fn replay_window_for(&self, counter: u64) -> &ReplayWindow {
-        let idx = self.replay_idx(counter);
-        &self.replays[idx]
+    /// Reject any counter already accepted by a session sharing `replay`.
+    pub fn use_replay(&mut self, replay: SharedReplay) {
+        self.replays = replay;
     }
 
     /// Access the underlying directional [`SessionPair`].
@@ -500,7 +595,7 @@ impl Session {
 
     /// Returns true if this session has processed traffic (sent or received frames).
     pub fn started(&self) -> bool {
-        self.sealed_any || self.replays.iter().any(|w| w.started())
+        self.sealed_any || self.replays.started().next().is_some()
     }
 
     /// Reconfigure the send counter and stride increment for this session.
@@ -526,8 +621,6 @@ impl Session {
             self.send_counter = self.send_counter.saturating_add(diff);
         }
         self.stride = stride;
-        let replays_count = stride.clamp(1, 64) as usize;
-        self.replays.resize_with(replays_count, ReplayWindow::new);
         Ok(())
     }
 
@@ -602,8 +695,7 @@ impl Session {
     /// The replay window is checked read-only *before* AEAD, then committed only
     /// *after* the frame authenticates.
     pub fn open(&mut self, counter: u64, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let idx = self.replay_idx(counter);
-        if !self.replays[idx].check(counter) {
+        if !self.replays.check(counter) {
             return Err(CryptoError::Replay);
         }
         let mut buf = ciphertext.to_vec();
@@ -611,7 +703,9 @@ impl Session {
             .pair
             .recv
             .open_in_place(counter, &mut buf, ciphertext.len())?;
-        self.replays[idx].commit(counter);
+        if !self.replays.commit(counter) {
+            return Err(CryptoError::Replay);
+        }
         buf.truncate(plain_len);
         Ok(buf)
     }
@@ -619,7 +713,7 @@ impl Session {
     /// Check whether `counter` is valid within the anti-replay window without committing it.
     #[inline]
     pub fn check_replay(&self, counter: u64) -> bool {
-        self.replay_window_for(counter).check(counter)
+        self.replays.check(counter)
     }
 
     /// Commit `counter` into the anti-replay window.
@@ -644,18 +738,17 @@ impl Session {
     /// ```
     #[inline]
     pub fn commit_replay(&mut self, counter: u64) {
-        let idx = self.replay_idx(counter);
-        self.replays[idx].commit(counter);
+        self.replays.commit(counter);
     }
 
     /// Returns the greatest counter seen by the anti-replay window.
     pub fn replay_latest(&self) -> u64 {
-        self.replays.iter().map(|w| w.latest()).max().unwrap_or(0)
+        self.replays.latest()
     }
 
     /// Returns the lowest counter acceptable by the anti-replay window without being too old.
     pub fn replay_floor(&self) -> u64 {
-        self.replays.iter().map(|w| w.floor()).min().unwrap_or(0)
+        self.replays.floor()
     }
 
     /// Seal into a caller-owned reusable buffer (no per-call allocation).
@@ -767,8 +860,7 @@ impl Session {
         ciphertext: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), CryptoError> {
-        let idx = self.replay_idx(counter);
-        if !self.replays[idx].check(counter) {
+        if !self.replays.check(counter) {
             return Err(CryptoError::Replay);
         }
         out.clear();
@@ -777,7 +869,10 @@ impl Session {
             .pair
             .recv
             .open_in_place(counter, out, ciphertext.len())?;
-        self.replays[idx].commit(counter);
+        if !self.replays.commit(counter) {
+            out.clear();
+            return Err(CryptoError::Replay);
+        }
         out.truncate(plain_len);
         Ok(())
     }
@@ -813,10 +908,13 @@ impl Session {
         buf: &mut [u8],
         sealed_len: usize,
     ) -> Result<usize, CryptoError> {
-        let idx = self.replay_idx(counter);
-        let window = &mut self.replays[idx];
-        self.pair
-            .recv
-            .open_in_place_with_window(counter, buf, sealed_len, window)
+        if !self.replays.check(counter) {
+            return Err(CryptoError::Replay);
+        }
+        let plain_len = self.pair.recv.open_in_place(counter, buf, sealed_len)?;
+        if !self.replays.commit(counter) {
+            return Err(CryptoError::Replay);
+        }
+        Ok(plain_len)
     }
 }

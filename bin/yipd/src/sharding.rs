@@ -221,8 +221,15 @@ pub enum ShardMsg {
     PeerDatagram(Vec<u8>, std::net::SocketAddr),
     /// Handshake/control datagram received on non-0 worker forwarded to Shard 0.
     HandshakeForward(Vec<u8>, std::net::SocketAddr),
-    /// ARQ loss feedback datagram forwarded to the target worker shard owning the FEC block.
-    ArqFeedback(Vec<u8>, std::net::SocketAddr),
+    /// Control packet opened by another shard, for this one to act on as well.
+    SharedControl(SharedControlMsg),
+    /// Another shard saw the peer use a rekey's new epoch: switch to it.
+    EpochConfirmed { peer_pk: [u8; 32], conn_tag: u64 },
+    /// Another shard saw the peer arrive, authenticated, from a new address.
+    PeerRoamed {
+        peer_pk: [u8; 32],
+        addr: std::net::SocketAddr,
+    },
     /// Peer removal broadcast from Shard 0 to worker shards.
     PeerRemoval([u8; 32]),
     /// Peer removal broadcast alias.
@@ -234,7 +241,7 @@ pub enum ShardMsg {
 }
 
 /// Established session epoch parameters replicated across worker shards.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct SessionEpochMsg {
     pub peer_pk: [u8; 32],
     pub send_key: [u8; 32],
@@ -242,6 +249,37 @@ pub struct SessionEpochMsg {
     pub auth_key: [u8; 16],
     pub hp_key: [u8; 16],
     pub endpoint: Option<std::net::SocketAddr>,
+    /// Whether the peer is known to have this epoch. If not, it is only used for
+    /// receiving until the peer is seen to use it.
+    pub confirmed: bool,
+    /// Replay window of the epoch, shared by all shards.
+    pub replay: yip_crypto::SharedReplay,
+}
+
+impl PartialEq for SessionEpochMsg {
+    fn eq(&self, other: &Self) -> bool {
+        self.peer_pk == other.peer_pk
+            && self.send_key == other.send_key
+            && self.recv_key == other.recv_key
+            && self.auth_key == other.auth_key
+            && self.hp_key == other.hp_key
+            && self.endpoint == other.endpoint
+            && self.confirmed == other.confirmed
+            && self.replay.same_window(&other.replay)
+    }
+}
+
+impl Eq for SessionEpochMsg {}
+
+/// A control packet opened by one shard and handed to the others decrypted: each
+/// acts on it, but opening it again would be a replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedControlMsg {
+    pub peer_pk: [u8; 32],
+    pub conn_tag: u64,
+    pub counter: u64,
+    pub payload: Vec<u8>,
+    pub src: std::net::SocketAddr,
 }
 
 /// Backwards-compatible alias for cross-shard packet messages.
@@ -478,6 +516,18 @@ pub fn reset_shutdown() {
 }
 
 #[inline]
+/// Send what `manager` has for the other shards to each of them.
+fn share_with_shards<const CAP: usize>(
+    manager: &mut crate::peer_manager::PeerManager,
+    tx_channels: &[Option<yip_io::spsc::SpscProducer<OutboundPacket, CAP>>],
+) {
+    for msg in manager.drain_shard_msgs() {
+        for tx in tx_channels.iter().flatten() {
+            push_spsc(tx, msg.clone());
+        }
+    }
+}
+
 fn handle_dispatch_out(
     out: yip_io::poll::DispatchOut<'_>,
     tun_fd: RawFd,
@@ -758,6 +808,13 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
 
     let mut sockets =
         crate::port::bind_udp_reuseport(config.listen, config.listen_port_auto, num_shards)?;
+    if let Err(e) = yip_io::reuseport::steer_by_counter(
+        &sockets[0],
+        crate::handshake::PacketType::SteeredData as u8,
+        u32::try_from(num_shards).unwrap_or(u32::MAX),
+    ) {
+        eprintln!("yipd: cannot steer packets to shards ({e}); one shard will receive all of a peer's traffic");
+    }
 
     // Set up N x (N - 1) SPSC ring buffer matrix
     let mut tx_matrix: Vec<Vec<Option<yip_io::spsc::SpscProducer<OutboundPacket, 8192>>>> = (0
@@ -1062,23 +1119,6 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                 continue;
                                             }
 
-                                            let is_ctrl = !payload.is_empty()
-                                                && payload[0] == crate::handshake::PacketType::Control as u8;
-                                            if num_shards > 1 && is_ctrl {
-                                                for k in 0..num_shards {
-                                                    if k != shard_id {
-                                                        if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                                            push_spsc(
-                                                                tx,
-                                                                ShardMsg::ArqFeedback(
-                                                                    payload.to_vec(),
-                                                                    dg.src,
-                                                                ),
-                                                            );
-                                                        }
-                                                    }
-                                                }
-                                            }
 
                                             let out =
                                                 manager.on_udp(dg.src, payload, cached_now_ms);
@@ -1137,23 +1177,6 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                 );
                                             }
                                         } else {
-                                            let is_ctrl = !payload.is_empty()
-                                                && payload[0] == crate::handshake::PacketType::Control as u8;
-                                            if num_shards > 1 && is_ctrl {
-                                                for k in 0..num_shards {
-                                                    if k != shard_id {
-                                                        if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                                            push_spsc(
-                                                                tx,
-                                                                ShardMsg::ArqFeedback(
-                                                                    payload.to_vec(),
-                                                                    cfg.listen,
-                                                                ),
-                                                            );
-                                                        }
-                                                    }
-                                                }
-                                            }
                                             let out = manager.on_udp(cfg.listen, payload, cached_now_ms);
                                             handle_dispatch_out(
                                                 out,
@@ -1187,6 +1210,8 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                             }
                         }
                     }
+
+                    share_with_shards(&mut manager, &tx_channels);
 
                     // 2. Drain local TUN queue fd
                     if ready.tun {
@@ -1397,33 +1422,13 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                         }
                                     }
                                     ShardMsg::SessionEpoch(epoch) => {
-                                        if let Ok(shard_session) = yip_crypto::Session::from_raw_keys(
-                                            &epoch.send_key,
-                                            &epoch.recv_key,
-                                            shard_id as u64,
-                                            num_shards as u64,
-                                        ) {
-                                            let (init_ctrl, resp_ctrl) =
-                                                crate::control_codec::derive_control_keys(&epoch.auth_key);
-                                            let established = crate::handshake::Established {
-                                                session: shard_session,
-                                                auth_key: epoch.auth_key,
-                                                hp_key: epoch.hp_key,
-                                                raw_send_key: epoch.send_key,
-                                                raw_recv_key: epoch.recv_key,
-                                                ctrl_codec: crate::control_codec::ControlCodec::new(
-                                                    init_ctrl, resp_ctrl,
-                                                ),
-                                                ctrl_send_nonce: 0,
-                                                ctrl_replay: yip_crypto::ReplayWindow::new(),
-                                            };
-                                            manager.install_established_session_at(
-                                                &epoch.peer_pk,
-                                                established,
-                                                epoch.endpoint,
-                                                cached_now_ms,
-                                            );
-                                        }
+                                        manager.install_shard_epoch(epoch, cached_now_ms);
+                                    }
+                                    ShardMsg::PeerRoamed { peer_pk, addr } => {
+                                        manager.follow_roam(peer_pk, *addr);
+                                    }
+                                    ShardMsg::EpochConfirmed { peer_pk, conn_tag } => {
+                                        manager.confirm_shard_epoch(peer_pk, *conn_tag, cached_now_ms);
                                     }
                                     ShardMsg::PeerDatagram(bytes, src)
                                     | ShardMsg::HandshakeForward(bytes, src) => {
@@ -1447,8 +1452,8 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             }
                                         }
                                     }
-                                    ShardMsg::ArqFeedback(bytes, src) => {
-                                        let out = manager.on_udp(*src, bytes, cached_now_ms);
+                                    ShardMsg::SharedControl(msg) => {
+                                        let out = manager.on_shared_control(msg, cached_now_ms);
                                         handle_dispatch_out(
                                             out,
                                             tun_fd,
@@ -1507,6 +1512,8 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                         auto_poller
                             .record_packet_burst(std::time::Instant::now(), packets_this_iter);
                     }
+
+                    share_with_shards(&mut manager, &tx_channels);
 
                     // 4. Cadence tick (feedback / keepalive / retransmit / cover)
                     // Coalesced to 20 Hz (50 ms interval) or every 2048 packets.

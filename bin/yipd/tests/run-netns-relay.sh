@@ -162,7 +162,7 @@ ip netns exec "$NS_R" sysctl -q -w net.ipv4.conf.all.forwarding=0
 
 # ── 4. start yip-rendezvous in R, bound on both subnets ───────────────────────
 LOG_RDV="$TMPDIR_TEST/rdv.log"
-RDV_ARGS=("0.0.0.0:${RDV_PORT}")
+RDV_ARGS=("0.0.0.0:${RDV_PORT}" --allow-unsigned)
 [ -n "${OBF_PSK:-}" ] && RDV_ARGS+=(--obf-psk "${OBF_PSK}")
 echo "[start] starting yip-rendezvous in R on 0.0.0.0:${RDV_PORT}"
 ip netns exec "$NS_R" "$RDV" "${RDV_ARGS[@]}" >"$LOG_RDV" 2>&1 &

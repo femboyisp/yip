@@ -220,8 +220,11 @@ sequenceDiagram
 On a publicly accessible cloud instance (e.g. `198.51.100.5`):
 
 ```sh
-# Run unprivileged standalone rendezvous with shared obfuscation PSK
-yip-rendezvous 0.0.0.0:51821 \
+# Run unprivileged standalone rendezvous with shared obfuscation PSK.
+# --allow-unsigned accepts registrations that nothing proves: anyone who can reach
+# the server can claim any node id. With mesh certificates, use
+# --roots <path> --network-id <hex32> instead. One of the two is required.
+yip-rendezvous 0.0.0.0:51821 --allow-unsigned \
   --obf-psk c058438031ac60191a28852334d20f33ef7ad15ac39ede42150bd23d66f5b024
 ```
 

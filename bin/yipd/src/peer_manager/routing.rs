@@ -1,5 +1,6 @@
 //! Path-SM driving for idle peers, inbound/outbound routing, and established-session dispatch.
 use super::*;
+use crate::sharding::{ShardMsg, SharedControlMsg};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RouteEntryV4 {
@@ -309,8 +310,25 @@ impl PeerManager {
     /// return traffic keeps targeting the peer's stale (post-rebind, dead)
     /// address.
     pub fn relearn_endpoint(&mut self, idx: usize, src: SocketAddr) {
+        if self.move_endpoint(idx, src) && self.num_shards > 1 {
+            let peer_pk = self.peers[idx].pubkey;
+            let addr = self.peers[idx].endpoint.unwrap_or(src);
+            self.shard_msgs.push(ShardMsg::PeerRoamed { peer_pk, addr });
+        }
+    }
+
+    /// Another shard saw peer `peer_pk` arrive from `addr`, authenticated.
+    pub fn follow_roam(&mut self, peer_pk: &[u8; 32], addr: SocketAddr) {
+        if let Some(idx) = self.peers.iter().position(|p| p.pubkey == *peer_pk) {
+            self.move_endpoint(idx, addr);
+        }
+    }
+
+    /// Point peer `idx` at `src`, keeping its port when only that differs.
+    /// Returns whether the endpoint changed.
+    fn move_endpoint(&mut self, idx: usize, src: SocketAddr) -> bool {
         if self.peers[idx].relay {
-            return;
+            return false;
         }
         if let Some(ref mut ep) = self.peers[idx].endpoint {
             if ep.ip() != src.ip() {
@@ -320,12 +338,15 @@ impl PeerManager {
                     epochs.set_peer_addr(new_endpoint);
                 }
                 eprintln!("peer_manager: relearn_endpoint: peer {idx} roamed to {new_endpoint}");
+                return true;
             }
+            false
         } else {
             self.peers[idx].endpoint = Some(src);
             if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
                 epochs.set_peer_addr(src);
             }
+            true
         }
     }
 
@@ -340,6 +361,59 @@ impl PeerManager {
         dg: &[u8],
         now_ms: u64,
     ) -> DispatchOut<'_> {
+        self.dispatch_opened(idx, src, |epochs| epochs.inbound_open(dg, now_ms))
+    }
+
+    /// Act on a control packet that another shard opened.
+    pub fn on_shared_control(
+        &mut self,
+        msg: &crate::sharding::SharedControlMsg,
+        now_ms: u64,
+    ) -> DispatchOut<'_> {
+        let Some(idx) = self.peers.iter().position(|p| p.pubkey == msg.peer_pk) else {
+            return DispatchOut::None;
+        };
+        self.dispatch_opened(idx, msg.src, |epochs| {
+            epochs.inbound_shared_control(msg.conn_tag, msg.counter, &msg.payload, now_ms)
+        })
+    }
+
+    /// Tell the other shards what they need to know after `epochs` of peer `idx`
+    /// processed a datagram.
+    fn share_with_shards(&mut self, idx: usize, src: SocketAddr, promoted: bool) {
+        if self.num_shards <= 1 {
+            return;
+        }
+        let peer_pk = self.peers[idx].pubkey;
+        let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
+            return;
+        };
+        if promoted {
+            self.shard_msgs.push(ShardMsg::EpochConfirmed {
+                peer_pk,
+                conn_tag: epochs.conn_tag(),
+            });
+        }
+        if let Some((conn_tag, counter, payload)) = epochs.take_opened_control() {
+            self.shard_msgs
+                .push(ShardMsg::SharedControl(SharedControlMsg {
+                    peer_pk,
+                    conn_tag,
+                    counter,
+                    payload,
+                    src,
+                }));
+        }
+    }
+
+    /// Run `open` on peer `idx`'s epochs and re-map its `EpochInbound` into a
+    /// `DispatchOut`.
+    fn dispatch_opened(
+        &mut self,
+        idx: usize,
+        src: SocketAddr,
+        open: impl FnOnce(&mut crate::epoch::EpochSet) -> crate::epoch::EpochInbound,
+    ) -> DispatchOut<'_> {
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
             return DispatchOut::None;
         };
@@ -353,7 +427,7 @@ impl PeerManager {
         // `server_addr()` stand-in; `endpoint` may hold an unconfirmed
         // candidate or `None`).
         let prev_epoch = epochs.epoch();
-        let opened = epochs.inbound_open(dg, now_ms);
+        let opened = open(epochs);
         let promoted_epoch = if epochs.epoch() != prev_epoch {
             let ep = epochs.epoch();
             let obf = epochs.current_obf_key();
@@ -374,6 +448,7 @@ impl PeerManager {
         if burst_diff > 0 {
             self.metrics.record_fec_burst_drop(burst_diff);
         }
+        self.share_with_shards(idx, src, promoted_epoch.is_some());
         if let Some((ep, obf)) = promoted_epoch {
             self.peers[idx].session_obf_key = obf;
             self.metrics.record_rekey();
@@ -463,7 +538,7 @@ impl PeerManager {
             // Real Data ingress for this peer (3b Task 4): only the `Data`
             // ptype counts as activity, not `Control` (the loss-feedback
             // packet also routes through here).
-            if dg[0] == PacketType::Data as u8 {
+            if dg[0] == PacketType::Data as u8 || dg[0] == PacketType::SteeredData as u8 {
                 self.peers[idx].last_activity_ms = now_ms;
             }
             return self.dispatch_established(idx, src, dg, now_ms);
@@ -523,6 +598,7 @@ impl PeerManager {
                 };
                 (h, rec_diff, burst_diff, promoted_epoch)
             };
+            self.share_with_shards(idx, src, promoted_epoch.is_some());
             if let Some((ep, obf)) = promoted_epoch {
                 self.peers[idx].session_obf_key = obf;
                 self.metrics.record_rekey();

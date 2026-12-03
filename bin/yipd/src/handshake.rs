@@ -43,6 +43,10 @@ pub enum PacketType {
     HandshakeFrag = 5,
     /// In-session encrypted control/anti-entropy gossip packet (#207).
     EncryptedControl = 6,
+    /// Like `Data`, sent to a peer with the same number of shards, whose sockets
+    /// hand each packet to the shard its counter belongs to. Never used with
+    /// obfuscation, whose own types start at 7.
+    SteeredData = 9,
 }
 
 // ── established session ───────────────────────────────────────────────────────

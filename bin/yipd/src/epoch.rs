@@ -281,12 +281,7 @@ impl EpochSet {
             );
             if !matches!(out, EpochInbound::None) {
                 // Confirmed: promote next -> current, old current -> previous.
-                let new = self.next.take().expect("checked is_some");
-                let old = std::mem::replace(&mut self.current, new.dp);
-                self.current_created_ms = now_ms;
-                self.previous = Some(old);
-                self.previous_retire_ms = now_ms.saturating_add(PREVIOUS_EPOCH_GRACE_MS);
-                self.epoch = self.epoch.saturating_add(1);
+                self.promote_next(now_ms);
                 return out;
             }
         }
@@ -295,6 +290,62 @@ impl EpochSet {
             return Self::own(prev.on_udp_datagram(dg, now_ms));
         }
         EpochInbound::None
+    }
+
+    /// The epochs in the order inbound datagrams are tried against them.
+    fn epochs_mut(&mut self) -> impl Iterator<Item = &mut DataPlane> {
+        std::iter::once(&mut *self.current)
+            .chain(self.next.as_mut().map(|n| &mut *n.dp))
+            .chain(self.previous.as_deref_mut())
+    }
+
+    /// A control packet just opened here that the other shards need, as
+    /// `(conn_tag, counter, payload)`.
+    pub fn take_opened_control(&mut self) -> Option<(u64, u64, Vec<u8>)> {
+        self.epochs_mut().find_map(|dp| {
+            let (counter, payload) = dp.take_opened_control()?;
+            Some((dp.conn_tag(), counter, payload))
+        })
+    }
+
+    /// Process a control packet another shard opened under the epoch `conn_tag`.
+    pub fn inbound_shared_control(
+        &mut self,
+        conn_tag: u64,
+        counter: u64,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> EpochInbound {
+        let dp = self.epochs_mut().find(|dp| dp.conn_tag() == conn_tag);
+        dp.map_or(EpochInbound::None, |dp| {
+            Self::own(dp.on_shared_control(counter, payload, now_ms))
+        })
+    }
+
+    /// Promote `next` if it is the epoch `conn_tag`: another shard saw the peer
+    /// use it. Returns whether it was promoted.
+    pub fn confirm_next(&mut self, conn_tag: u64, now_ms: u64) -> bool {
+        let confirmed = self
+            .next
+            .as_ref()
+            .is_some_and(|n| n.dp.conn_tag() == conn_tag);
+        if confirmed {
+            self.promote_next(now_ms);
+        }
+        confirmed
+    }
+
+    /// Switch to `next`: the old epoch becomes receive-only `previous`.
+    fn promote_next(&mut self, now_ms: u64) {
+        let Some(new) = self.next.take() else {
+            return;
+        };
+        let old = std::mem::replace(&mut self.current, new.dp);
+        self.current.inherit_peer_shards(&old);
+        self.current_created_ms = now_ms;
+        self.previous = Some(old);
+        self.previous_retire_ms = now_ms.saturating_add(PREVIOUS_EPOCH_GRACE_MS);
+        self.epoch = self.epoch.saturating_add(1);
     }
 
     /// Open an inbound encrypted control datagram against the epochs in order
@@ -321,12 +372,7 @@ impl EpochSet {
             };
             if next_res.is_ok() {
                 // Confirmed: promote next -> current, old current -> previous
-                let new = self.next.take().expect("checked is_some");
-                let old = std::mem::replace(&mut self.current, new.dp);
-                self.current_created_ms = now_ms;
-                self.previous = Some(old);
-                self.previous_retire_ms = now_ms.saturating_add(PREVIOUS_EPOCH_GRACE_MS);
-                self.epoch = self.epoch.saturating_add(1);
+                self.promote_next(now_ms);
                 return next_res;
             }
         }
@@ -345,7 +391,8 @@ impl EpochSet {
     /// Initiator switch on rekey completion: it now holds `new` AND knows the
     /// responder installed it (the responder sent the Resp), so switch outbound
     /// immediately; the old epoch becomes receive-only `previous`.
-    pub fn promote_from_rekey(&mut self, new_dp: Box<DataPlane>, now_ms: u64) {
+    pub fn promote_from_rekey(&mut self, mut new_dp: Box<DataPlane>, now_ms: u64) {
+        new_dp.inherit_peer_shards(&self.current);
         let old = std::mem::replace(&mut self.current, new_dp);
         self.current_created_ms = now_ms;
         self.previous = Some(old);
@@ -385,6 +432,11 @@ impl EpochSet {
             .as_ref()
             .filter(|n| &n.init_eph == init_eph)
             .map(|n| n.cached_resp.as_slice())
+    }
+
+    /// The unconfirmed epoch, if any.
+    pub fn next_mut(&mut self) -> Option<&mut DataPlane> {
+        self.next.as_mut().map(|n| &mut *n.dp)
     }
 
     pub fn retire_previous_if_due(&mut self, now_ms: u64) {

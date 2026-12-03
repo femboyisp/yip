@@ -294,7 +294,7 @@ ip netns exec "$NS_T" iptables -P FORWARD ACCEPT
 # ── 4. start yip-rendezvous in T, bound on all three subnets ──────────────────
 LOG_RDV="$TMPDIR_TEST/rdv.log"
 echo "[start] starting yip-rendezvous in T on 0.0.0.0:${RDV_PORT}"
-ip netns exec "$NS_T" "$RDV" "0.0.0.0:${RDV_PORT}" >"$LOG_RDV" 2>&1 &
+ip netns exec "$NS_T" "$RDV" "0.0.0.0:${RDV_PORT}" --allow-unsigned >"$LOG_RDV" 2>&1 &
 PID_RDV=$!
 sleep 0.3
 

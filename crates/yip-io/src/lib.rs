@@ -30,6 +30,9 @@ pub(crate) type IovLen = libc::c_int;
 #[cfg(not(target_env = "musl"))]
 pub(crate) type IovLen = libc::size_t;
 
+/// Steering of `SO_REUSEPORT` sockets.
+pub mod reuseport;
+
 pub use ack_coalesce::AckCompressor;
 pub use addr::{sockaddr_to_std, std_to_sockaddr};
 pub use bpf::{BpfFilterStatus, XdpRedirectFilter};

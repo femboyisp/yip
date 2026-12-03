@@ -40,6 +40,11 @@ pub struct DataPlaneCounters {
 // ── constants (wired into DataPlane::new; tunnel.rs keeps its own copies until
 //    Task 3 replaces the two-thread loop with this DataPlane) ─────────────────
 
+/// How often a node with several shards tells its peer how many it has.
+const SHARDS_INTERVAL_MS: u64 = 5_000;
+/// How long a peer's shard count is believed, so that one that restarts with
+/// another count, or an older version, is noticed.
+const PEER_SHARDS_TTL_MS: u64 = 20_000;
 const SENT_LOG_CAPACITY: usize = 32_768;
 // Must cover a repair round trip of sending: 1 Gbit/s of 1400-byte packets for
 // ~360 ms. A NACK for an evicted entry cannot be served.
@@ -337,6 +342,14 @@ pub struct DataPlane {
     feedback_interval_ms: u64,
     /// Count of ARQ retransmits emitted (for observability / periodic log).
     arq_retx_count: u64,
+    /// This shard, and how many there are.
+    shard: (usize, usize),
+    /// The peer's shard count, and when it last said so.
+    peer_shards: Option<(u8, u64)>,
+    /// When this node last told the peer its shard count.
+    shards_sent_ms: Option<u64>,
+    /// Counter of a control packet opened here that other shards need.
+    opened_control: Option<u64>,
     /// In-band PLPMTUD state machine.
     pub plpmtu: PlpmtuController,
     /// Dynamic underlay path MTU and TCP MSS clamping manager.
@@ -409,6 +422,7 @@ fn frame_symbols_with_class_into(
     codec: &Codec,
     conn_tag: u64,
     peer_addr: SocketAddr,
+    data_type: PacketType,
     counter: u64,
     ciphertext: &[u8],
     class: FlowClass,
@@ -458,7 +472,7 @@ fn frame_symbols_with_class_into(
         dg.fate = sym.object_id;
         dg.dst = peer_addr;
         dg.bytes.clear();
-        dg.bytes.push(PacketType::Data as u8);
+        dg.bytes.push(data_type as u8);
         let frame =
             wire_glue::symbol_to_frame_into(conn_tag, sym, counter, class, wire_payload_scratch);
         codec.frame_ref_into(&frame, &mut dg.bytes);
@@ -481,6 +495,7 @@ fn frame_symbols_into(
     conn_tag: u64,
     l2: bool,
     peer_addr: SocketAddr,
+    data_type: PacketType,
     counter: u64,
     ciphertext: &[u8],
     effective_inner: &[u8],
@@ -498,6 +513,7 @@ fn frame_symbols_into(
         codec,
         conn_tag,
         peer_addr,
+        data_type,
         counter,
         ciphertext,
         class,
@@ -646,6 +662,10 @@ impl DataPlane {
             },
             feedback_interval_ms: FEEDBACK_INTERVAL_MS,
             arq_retx_count: 0,
+            shard: (0, 1),
+            peer_shards: None,
+            shards_sent_ms: None,
+            opened_control: None,
             plpmtu: PlpmtuController::new(),
             pmtu: PmtuManager::new(),
             consecutive_blackhole_intervals: 0,
@@ -753,8 +773,39 @@ impl DataPlane {
         if num_shards > 1 {
             let _ = self.session.set_stride(shard_id as u64, num_shards as u64);
         }
+        self.shard = (shard_id, num_shards);
         self.transport.set_shard(shard_id, num_shards);
         self.detector.set_stride(num_shards as u64);
+    }
+
+    /// Keep what `old`, the previous epoch, knew of the peer's shards.
+    pub fn inherit_peer_shards(&mut self, old: &Self) {
+        self.peer_shards = old.peer_shards;
+    }
+
+    /// The type to send data under: steered when the peer has as many shards as
+    /// this node, so that each of its shards receives one of ours.
+    fn data_type(&self, now_ms: u64) -> PacketType {
+        match self.peer_shards {
+            Some((count, at))
+                if self.shard.1 > 1
+                    && usize::from(count) == self.shard.1
+                    && now_ms.saturating_sub(at) < PEER_SHARDS_TTL_MS =>
+            {
+                PacketType::SteeredData
+            }
+            _ => PacketType::Data,
+        }
+    }
+
+    /// Whether this shard should tell the peer how many there are.
+    fn shards_due(&self, now_ms: u64) -> bool {
+        let (id, count) = self.shard;
+        id == 0
+            && count > 1
+            && self
+                .shards_sent_ms
+                .is_none_or(|at| now_ms.saturating_sub(at) >= SHARDS_INTERVAL_MS)
     }
 
     /// Configure dedicated worker threads for sealing outbound packets.
@@ -807,6 +858,7 @@ impl DataPlane {
         now_ms: u64,
         out: &mut Vec<yip_io::poll::EgressDatagram>,
     ) {
+        let data_type = self.data_type(now_ms);
         if self.l2 {
             if let Some(src_mac) = source_mac_from_ethernet_frame(inner) {
                 self.mac_table
@@ -872,6 +924,7 @@ impl DataPlane {
             self.conn_tag,
             self.l2,
             self.peer_addr,
+            data_type,
             counter,
             &self.seal_buf,
             effective_inner,
@@ -882,6 +935,7 @@ impl DataPlane {
 
     /// Frame every packet the outbound crypto pool has finished, in order.
     fn collect_sealed(&mut self, now_ms: u64, out: &mut Vec<yip_io::poll::EgressDatagram>) {
+        let data_type = self.data_type(now_ms);
         let Some(ref mut pool) = self.outbound_pool else {
             return;
         };
@@ -905,6 +959,7 @@ impl DataPlane {
                 codec,
                 conn_tag,
                 peer_addr,
+                data_type,
                 dg.counter,
                 &dg.bytes[..dg.len],
                 dg.class,
@@ -981,7 +1036,7 @@ impl DataPlane {
         }
 
         match dg[0] {
-            b if b == PacketType::Data as u8 => {
+            b if b == PacketType::Data as u8 || b == PacketType::SteeredData as u8 => {
                 let wire = &dg[1..];
 
                 // Deframe (auth + header-deprotect). On failure, drop the packet.
@@ -1129,368 +1184,417 @@ impl DataPlane {
                     return Outcome::None;
                 }
 
-                // Authentication succeeded: notify the detector that we saw this
-                // control counter and that it is immediately resolved.
-                self.detector.on_control(counter, now_ms);
+                if self.session.stride() > 1 {
+                    self.opened_control = Some(counter);
+                }
+                self.on_opened_control(counter, now_ms)
+            }
 
-                // Decode the ControlFrame.
-                let frame = match ControlFrame::decode(&self.control_scratch) {
-                    Some(f) => f,
-                    None => {
+            _ => Outcome::None,
+        }
+    }
+
+    /// The control packet opened by the last [`Self::on_udp_datagram`], if the
+    /// other shards need to be given it: each of them acts on every control
+    /// packet, but only one may open it.
+    pub fn take_opened_control(&mut self) -> Option<(u64, Vec<u8>)> {
+        let counter = self.opened_control.take()?;
+        Some((counter, self.control_scratch.clone()))
+    }
+
+    /// Process a control packet that another shard opened.
+    pub fn on_shared_control(&mut self, counter: u64, payload: &[u8], now_ms: u64) -> Outcome<'_> {
+        self.control_scratch.clear();
+        self.control_scratch.extend_from_slice(payload);
+        self.on_opened_control(counter, now_ms)
+    }
+
+    /// Act on the authenticated control packet in `control_scratch`.
+    fn on_opened_control(&mut self, counter: u64, now_ms: u64) -> Outcome<'_> {
+        // The detector saw this control counter; it is immediately resolved.
+        self.detector.on_control(counter, now_ms);
+
+        // Decode the ControlFrame.
+        let frame = match ControlFrame::decode(&self.control_scratch) {
+            Some(f) => f,
+            None => {
+                self.counters
+                    .ingress_control_malformed_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                return Outcome::None;
+            }
+        };
+
+        match frame {
+            ControlFrame::Feedback(report) => {
+                // Reports reach every shard, but a counter only means
+                // something to the shard whose sequence it belongs to.
+                let own_high = self.is_own_counter(report.high_counter);
+                if own_high {
+                    self.on_feedback_rtt(report.high_counter, now_ms);
+                }
+
+                // Attribute missing counters to flow classes and size buckets via the sent-log.
+                let mut missing_rt: u32 = 0;
+                let mut missing_bulk: u32 = 0;
+                let mut missing_default: u32 = 0;
+                let mut missing_large: u32 = 0;
+                let mut missing_small: u32 = 0;
+                let mut unmapped_missing: u32 = 0;
+                let mut missing_bare: u32 = 0;
+
+                for &c in &report.missing {
+                    // A repeated NACK asks again; it is not new loss.
+                    if !self.reported_missing.insert(c) {
+                        continue;
+                    }
+                    if self.sent_log.is_bare(c) {
+                        missing_bare = missing_bare.saturating_add(1);
+                    }
+                    if let Some(&(class, len)) = self.sent_log.map.get(&c) {
+                        match class {
+                            FlowClass::Realtime => {
+                                missing_rt = missing_rt.saturating_add(1);
+                            }
+                            FlowClass::Bulk => {
+                                missing_bulk = missing_bulk.saturating_add(1);
+                            }
+                            FlowClass::Default => {
+                                missing_default = missing_default.saturating_add(1);
+                            }
+                            FlowClass::Ack => {
+                                // Pure TCP ACKs are proactive-only; ARQ retransmission is not performed.
+                            }
+                        }
+                        if len >= 1200 {
+                            missing_large = missing_large.saturating_add(1);
+                        } else if len <= 256 {
+                            missing_small = missing_small.saturating_add(1);
+                        }
+                    } else {
+                        unmapped_missing = unmapped_missing.saturating_add(1);
+                    }
+                }
+
+                while self.reported_missing.len() > SENT_LOG_CAPACITY {
+                    self.reported_missing.pop_first();
+                }
+
+                let mut sent_bare: u32 = 0;
+                let (sent_rt, sent_bulk, sent_default, sent_large, sent_small) =
+                    if own_high && report.high_counter > self.last_loss_report_high {
+                        let start = if self.last_loss_report_high == 0 {
+                            self.sent_log.order.front().map(|(c, _, _)| *c).unwrap_or(0)
+                        } else {
+                            self.last_loss_report_high.saturating_add(1)
+                        };
+                        self.last_loss_report_high = report.high_counter;
+                        sent_bare = self.sent_log.count_bare(start, report.high_counter);
+                        let window_counts = self
+                            .sent_log
+                            .count_classes_in_range(start, report.high_counter);
+                        let size_counts = self
+                            .sent_log
+                            .count_sizes_in_range(start, report.high_counter);
+                        (
+                            window_counts.realtime,
+                            window_counts.bulk,
+                            window_counts.default,
+                            size_counts.large,
+                            size_counts.small,
+                        )
+                    } else {
+                        let mut large_cnt = 0u32;
+                        let mut small_cnt = 0u32;
+                        for &(_, len) in self.sent_log.map.values() {
+                            if len >= 1200 {
+                                large_cnt = large_cnt.saturating_add(1);
+                            } else if len <= 256 {
+                                small_cnt = small_cnt.saturating_add(1);
+                            }
+                        }
+                        (
+                            self.sent_log.count_class(FlowClass::Realtime),
+                            self.sent_log.count_class(FlowClass::Bulk),
+                            self.sent_log.count_class(FlowClass::Default),
+                            large_cnt,
+                            small_cnt,
+                        )
+                    };
+
+                if unmapped_missing > 0 {
+                    let total_class_sent = sent_default
+                        .saturating_add(sent_bulk)
+                        .saturating_add(sent_rt);
+                    if total_class_sent > 0 {
+                        let default_share = ((unmapped_missing as u64) * (sent_default as u64)
+                            / (total_class_sent as u64))
+                            as u32;
+                        let bulk_share = ((unmapped_missing as u64) * (sent_bulk as u64)
+                            / (total_class_sent as u64))
+                            as u32;
+                        let rt_share = unmapped_missing
+                            .saturating_sub(default_share)
+                            .saturating_sub(bulk_share);
+                        missing_default = missing_default.saturating_add(default_share);
+                        missing_bulk = missing_bulk.saturating_add(bulk_share);
+                        missing_rt = missing_rt.saturating_add(rt_share);
+                    } else {
+                        missing_default = missing_default.saturating_add(unmapped_missing);
+                    }
+
+                    let total_size_sent = sent_large.saturating_add(sent_small);
+                    if total_size_sent > 0 {
+                        let large_share = ((unmapped_missing as u64) * (sent_large as u64)
+                            / (total_size_sent as u64))
+                            as u32;
+                        let small_share = unmapped_missing.saturating_sub(large_share);
+                        missing_large = missing_large.saturating_add(large_share);
+                        missing_small = missing_small.saturating_add(small_share);
+                    } else if sent_large >= sent_small {
+                        missing_large = missing_large.saturating_add(unmapped_missing);
+                    } else {
+                        missing_small = missing_small.saturating_add(unmapped_missing);
+                    }
+                }
+
+                let total_sent = sent_rt
+                    .saturating_add(sent_bulk)
+                    .saturating_add(sent_default);
+                let total_missing = missing_rt
+                    .saturating_add(missing_bulk)
+                    .saturating_add(missing_default);
+                let channel_loss = if total_sent > 0 || total_missing > 0 {
+                    fraction_f32(total_missing, total_sent.max(total_missing).max(1))
+                } else {
+                    0.0
+                };
+
+                let compute_frac = |missing: u32, sent: u32| -> f32 {
+                    if sent > 0 || missing > 0 {
+                        let denom = sent.max(missing).max(1);
+                        fraction_f32(missing, denom)
+                    } else {
+                        0.0
+                    }
+                };
+
+                let frac_rt = compute_frac(missing_rt, sent_rt);
+                let frac_bulk = compute_frac(missing_bulk, sent_bulk);
+                let frac_default = compute_frac(missing_default, sent_default);
+
+                if sent_rt > 0 || missing_rt > 0 || channel_loss > 0.0 {
+                    self.transport
+                        .observe_loss(FlowClass::Realtime, frac_rt.max(channel_loss));
+                }
+                if sent_bulk > 0 || missing_bulk > 0 || channel_loss > 0.0 {
+                    self.transport
+                        .observe_loss(FlowClass::Bulk, frac_bulk.max(channel_loss));
+                }
+                if sent_default > 0 || missing_default > 0 || channel_loss > 0.0 {
+                    self.transport
+                        .observe_loss(FlowClass::Default, frac_default.max(channel_loss));
+                }
+
+                // A window may name losses from earlier ones; carry what
+                // exceeds it rather than discard the evidence.
+                self.bare_lost = self.bare_lost.saturating_add(missing_bare);
+                let lost = self.bare_lost.min(sent_bare);
+                self.bare_lost -= lost;
+                self.transport
+                    .observe_unprotected(FlowClass::Bulk, lost, sent_bare);
+
+                // Size-differential MTU blackhole loss detection (RFC 8899 §5.2):
+                // Distinguishes size-dependent loss (large drops while small succeeds)
+                // from uniform link or congestion loss where all sizes drop symmetrically.
+                if sent_large >= 5 && sent_small >= 3 {
+                    let large_loss = fraction_f32(missing_large, sent_large.max(missing_large));
+                    let small_loss = fraction_f32(missing_small, sent_small.max(missing_small));
+                    if large_loss >= 0.80 && small_loss < 0.30 {
+                        self.consecutive_blackhole_intervals =
+                            self.consecutive_blackhole_intervals.saturating_add(1);
+                        if self.consecutive_blackhole_intervals >= 2 {
+                            self.consecutive_blackhole_intervals = 0;
+                            if let Some(floor) = self.plpmtu.on_blackhole() {
+                                self.transport.set_symbol_size(floor);
+                                self.pmtu.on_blackhole_detected();
+                                self.pmtu.update_confirmed_symbol_size(floor);
+                            }
+                        }
+                    } else {
+                        self.consecutive_blackhole_intervals = 0;
+                    }
+                } else if sent_large >= 5 || sent_small >= 3 {
+                    self.consecutive_blackhole_intervals = 0;
+                }
+
+                // ARQ: for each missing counter reported by the peer,
+                // generate fresh repair symbols if the entry is still in the
+                // retransmit buffer and the class has ARQ enabled.
+                self.retx_scratch.clear();
+
+                // A NACK repeated sooner than a repair could have landed
+                // is the receiver guarding against a lost report.
+                let min_gap_ms = self.rtt.srtt_ms().unwrap_or(0).saturating_mul(3) / 4;
+
+                for &missing_counter in &report.missing {
+                    if self
+                        .retx
+                        .recently_retransmitted(missing_counter, now_ms, min_gap_ms)
+                    {
+                        continue;
+                    }
+                    let retx_entry = self
+                        .retx
+                        .get(missing_counter, now_ms)
+                        .map(|(ct, cls, oid)| (ct.to_vec(), cls, oid));
+
+                    let Some((ct, cls, oid)) = retx_entry else {
+                        continue;
+                    };
+                    if !cls.params().arq {
+                        continue;
+                    }
+
+                    let extra_repair = if self.retx.was_retransmitted(missing_counter) {
+                        RETX_REPAIR_REPEAT
+                    } else {
+                        RETX_REPAIR_FIRST
+                    };
+                    let source = u32::try_from(
+                        ct.len()
+                            .div_ceil(usize::from(self.transport.symbol_size()).max(1)),
+                    )
+                    .unwrap_or(u32::MAX);
+                    let cost = source
+                        .saturating_add(extra_repair)
+                        .saturating_mul(RETX_COST_PER_SYMBOL);
+                    let Some(left) = self.retx_budget.checked_sub(cost) else {
+                        break;
+                    };
+                    self.retx_budget = left;
+                    self.retx.mark_retransmitted(missing_counter, now_ms);
+
+                    // Count this retransmit for observability.
+                    self.arq_retx_count = self.arq_retx_count.saturating_add(1);
+
+                    // Generate fresh repair symbols with the original object_id.
+                    let repair_syms = self.transport.repair_object(&ct, cls, oid, extra_repair);
+
+                    // Frame and collect all repair datagrams.
+                    for sym in &repair_syms {
+                        let frame =
+                            wire_glue::symbol_to_frame(self.conn_tag, sym, missing_counter, cls);
+                        let dg_bytes = self.codec.frame(&frame);
+                        let mut pkt = Vec::with_capacity(1 + dg_bytes.len());
+                        pkt.push(self.data_type(now_ms) as u8);
+                        pkt.extend_from_slice(&dg_bytes);
+                        self.retx_scratch.push(yip_io::poll::EgressDatagram {
+                            fate: oid,
+                            dst: self.peer_addr,
+                            bytes: pkt,
+                        });
+                    }
+                }
+
+                if self.retx_scratch.is_empty() {
+                    Outcome::None
+                } else {
+                    Outcome::Send(&self.retx_scratch)
+                }
+            }
+
+            ControlFrame::Shards(count) => {
+                self.peer_shards = Some((count, now_ms));
+                Outcome::None
+            }
+
+            ControlFrame::MtuProbe {
+                probe_id,
+                target_symbol_size,
+                ..
+            } => {
+                let ack = ControlFrame::MtuProbeAck {
+                    probe_id,
+                    accepted_symbol_size: target_symbol_size,
+                };
+                let ack_bytes = ack.encode();
+                let sealed = match self.session.seal(&ack_bytes) {
+                    Ok(s) => s,
+                    Err(_) => {
                         self.counters
-                            .ingress_control_malformed_errors
+                            .ingress_seal_errors
                             .fetch_add(1, Ordering::Relaxed);
                         return Outcome::None;
                     }
                 };
-
-                match frame {
-                    ControlFrame::Feedback(report) => {
-                        // Reports reach every shard, but a counter only means
-                        // something to the shard whose sequence it belongs to.
-                        let own_high = self.is_own_counter(report.high_counter);
-                        if own_high {
-                            self.on_feedback_rtt(report.high_counter, now_ms);
-                        }
-
-                        // Attribute missing counters to flow classes and size buckets via the sent-log.
-                        let mut missing_rt: u32 = 0;
-                        let mut missing_bulk: u32 = 0;
-                        let mut missing_default: u32 = 0;
-                        let mut missing_large: u32 = 0;
-                        let mut missing_small: u32 = 0;
-                        let mut unmapped_missing: u32 = 0;
-                        let mut missing_bare: u32 = 0;
-
-                        for &c in &report.missing {
-                            // A repeated NACK asks again; it is not new loss.
-                            if !self.reported_missing.insert(c) {
-                                continue;
-                            }
-                            if self.sent_log.is_bare(c) {
-                                missing_bare = missing_bare.saturating_add(1);
-                            }
-                            if let Some(&(class, len)) = self.sent_log.map.get(&c) {
-                                match class {
-                                    FlowClass::Realtime => {
-                                        missing_rt = missing_rt.saturating_add(1);
-                                    }
-                                    FlowClass::Bulk => {
-                                        missing_bulk = missing_bulk.saturating_add(1);
-                                    }
-                                    FlowClass::Default => {
-                                        missing_default = missing_default.saturating_add(1);
-                                    }
-                                    FlowClass::Ack => {
-                                        // Pure TCP ACKs are proactive-only; ARQ retransmission is not performed.
-                                    }
-                                }
-                                if len >= 1200 {
-                                    missing_large = missing_large.saturating_add(1);
-                                } else if len <= 256 {
-                                    missing_small = missing_small.saturating_add(1);
-                                }
-                            } else {
-                                unmapped_missing = unmapped_missing.saturating_add(1);
-                            }
-                        }
-
-                        while self.reported_missing.len() > SENT_LOG_CAPACITY {
-                            self.reported_missing.pop_first();
-                        }
-
-                        let mut sent_bare: u32 = 0;
-                        let (sent_rt, sent_bulk, sent_default, sent_large, sent_small) =
-                            if own_high && report.high_counter > self.last_loss_report_high {
-                                let start = if self.last_loss_report_high == 0 {
-                                    self.sent_log.order.front().map(|(c, _, _)| *c).unwrap_or(0)
-                                } else {
-                                    self.last_loss_report_high.saturating_add(1)
-                                };
-                                self.last_loss_report_high = report.high_counter;
-                                sent_bare = self.sent_log.count_bare(start, report.high_counter);
-                                let window_counts = self
-                                    .sent_log
-                                    .count_classes_in_range(start, report.high_counter);
-                                let size_counts = self
-                                    .sent_log
-                                    .count_sizes_in_range(start, report.high_counter);
-                                (
-                                    window_counts.realtime,
-                                    window_counts.bulk,
-                                    window_counts.default,
-                                    size_counts.large,
-                                    size_counts.small,
-                                )
-                            } else {
-                                let mut large_cnt = 0u32;
-                                let mut small_cnt = 0u32;
-                                for &(_, len) in self.sent_log.map.values() {
-                                    if len >= 1200 {
-                                        large_cnt = large_cnt.saturating_add(1);
-                                    } else if len <= 256 {
-                                        small_cnt = small_cnt.saturating_add(1);
-                                    }
-                                }
-                                (
-                                    self.sent_log.count_class(FlowClass::Realtime),
-                                    self.sent_log.count_class(FlowClass::Bulk),
-                                    self.sent_log.count_class(FlowClass::Default),
-                                    large_cnt,
-                                    small_cnt,
-                                )
-                            };
-
-                        if unmapped_missing > 0 {
-                            let total_class_sent = sent_default
-                                .saturating_add(sent_bulk)
-                                .saturating_add(sent_rt);
-                            if total_class_sent > 0 {
-                                let default_share = ((unmapped_missing as u64)
-                                    * (sent_default as u64)
-                                    / (total_class_sent as u64))
-                                    as u32;
-                                let bulk_share = ((unmapped_missing as u64) * (sent_bulk as u64)
-                                    / (total_class_sent as u64))
-                                    as u32;
-                                let rt_share = unmapped_missing
-                                    .saturating_sub(default_share)
-                                    .saturating_sub(bulk_share);
-                                missing_default = missing_default.saturating_add(default_share);
-                                missing_bulk = missing_bulk.saturating_add(bulk_share);
-                                missing_rt = missing_rt.saturating_add(rt_share);
-                            } else {
-                                missing_default = missing_default.saturating_add(unmapped_missing);
-                            }
-
-                            let total_size_sent = sent_large.saturating_add(sent_small);
-                            if total_size_sent > 0 {
-                                let large_share = ((unmapped_missing as u64) * (sent_large as u64)
-                                    / (total_size_sent as u64))
-                                    as u32;
-                                let small_share = unmapped_missing.saturating_sub(large_share);
-                                missing_large = missing_large.saturating_add(large_share);
-                                missing_small = missing_small.saturating_add(small_share);
-                            } else if sent_large >= sent_small {
-                                missing_large = missing_large.saturating_add(unmapped_missing);
-                            } else {
-                                missing_small = missing_small.saturating_add(unmapped_missing);
-                            }
-                        }
-
-                        let total_sent = sent_rt
-                            .saturating_add(sent_bulk)
-                            .saturating_add(sent_default);
-                        let total_missing = missing_rt
-                            .saturating_add(missing_bulk)
-                            .saturating_add(missing_default);
-                        let channel_loss = if total_sent > 0 || total_missing > 0 {
-                            fraction_f32(total_missing, total_sent.max(total_missing).max(1))
-                        } else {
-                            0.0
-                        };
-
-                        let compute_frac = |missing: u32, sent: u32| -> f32 {
-                            if sent > 0 || missing > 0 {
-                                let denom = sent.max(missing).max(1);
-                                fraction_f32(missing, denom)
-                            } else {
-                                0.0
-                            }
-                        };
-
-                        let frac_rt = compute_frac(missing_rt, sent_rt);
-                        let frac_bulk = compute_frac(missing_bulk, sent_bulk);
-                        let frac_default = compute_frac(missing_default, sent_default);
-
-                        if sent_rt > 0 || missing_rt > 0 || channel_loss > 0.0 {
-                            self.transport
-                                .observe_loss(FlowClass::Realtime, frac_rt.max(channel_loss));
-                        }
-                        if sent_bulk > 0 || missing_bulk > 0 || channel_loss > 0.0 {
-                            self.transport
-                                .observe_loss(FlowClass::Bulk, frac_bulk.max(channel_loss));
-                        }
-                        if sent_default > 0 || missing_default > 0 || channel_loss > 0.0 {
-                            self.transport
-                                .observe_loss(FlowClass::Default, frac_default.max(channel_loss));
-                        }
-
-                        // A window may name losses from earlier ones; carry what
-                        // exceeds it rather than discard the evidence.
-                        self.bare_lost = self.bare_lost.saturating_add(missing_bare);
-                        let lost = self.bare_lost.min(sent_bare);
-                        self.bare_lost -= lost;
-                        self.transport
-                            .observe_unprotected(FlowClass::Bulk, lost, sent_bare);
-
-                        // Size-differential MTU blackhole loss detection (RFC 8899 §5.2):
-                        // Distinguishes size-dependent loss (large drops while small succeeds)
-                        // from uniform link or congestion loss where all sizes drop symmetrically.
-                        if sent_large >= 5 && sent_small >= 3 {
-                            let large_loss =
-                                fraction_f32(missing_large, sent_large.max(missing_large));
-                            let small_loss =
-                                fraction_f32(missing_small, sent_small.max(missing_small));
-                            if large_loss >= 0.80 && small_loss < 0.30 {
-                                self.consecutive_blackhole_intervals =
-                                    self.consecutive_blackhole_intervals.saturating_add(1);
-                                if self.consecutive_blackhole_intervals >= 2 {
-                                    self.consecutive_blackhole_intervals = 0;
-                                    if let Some(floor) = self.plpmtu.on_blackhole() {
-                                        self.transport.set_symbol_size(floor);
-                                        self.pmtu.on_blackhole_detected();
-                                        self.pmtu.update_confirmed_symbol_size(floor);
-                                    }
-                                }
-                            } else {
-                                self.consecutive_blackhole_intervals = 0;
-                            }
-                        } else if sent_large >= 5 || sent_small >= 3 {
-                            self.consecutive_blackhole_intervals = 0;
-                        }
-
-                        // ARQ: for each missing counter reported by the peer,
-                        // generate fresh repair symbols if the entry is still in the
-                        // retransmit buffer and the class has ARQ enabled.
-                        self.retx_scratch.clear();
-
-                        // A NACK repeated sooner than a repair could have landed
-                        // is the receiver guarding against a lost report.
-                        let min_gap_ms = self.rtt.srtt_ms().unwrap_or(0).saturating_mul(3) / 4;
-
-                        for &missing_counter in &report.missing {
-                            if self
-                                .retx
-                                .recently_retransmitted(missing_counter, now_ms, min_gap_ms)
-                            {
-                                continue;
-                            }
-                            let retx_entry = self
-                                .retx
-                                .get(missing_counter, now_ms)
-                                .map(|(ct, cls, oid)| (ct.to_vec(), cls, oid));
-
-                            let Some((ct, cls, oid)) = retx_entry else {
-                                continue;
-                            };
-                            if !cls.params().arq {
-                                continue;
-                            }
-
-                            let extra_repair = if self.retx.was_retransmitted(missing_counter) {
-                                RETX_REPAIR_REPEAT
-                            } else {
-                                RETX_REPAIR_FIRST
-                            };
-                            let source = u32::try_from(
-                                ct.len()
-                                    .div_ceil(usize::from(self.transport.symbol_size()).max(1)),
-                            )
-                            .unwrap_or(u32::MAX);
-                            let cost = source
-                                .saturating_add(extra_repair)
-                                .saturating_mul(RETX_COST_PER_SYMBOL);
-                            let Some(left) = self.retx_budget.checked_sub(cost) else {
-                                break;
-                            };
-                            self.retx_budget = left;
-                            self.retx.mark_retransmitted(missing_counter, now_ms);
-
-                            // Count this retransmit for observability.
-                            self.arq_retx_count = self.arq_retx_count.saturating_add(1);
-
-                            // Generate fresh repair symbols with the original object_id.
-                            let repair_syms =
-                                self.transport.repair_object(&ct, cls, oid, extra_repair);
-
-                            // Frame and collect all repair datagrams.
-                            for sym in &repair_syms {
-                                let frame = wire_glue::symbol_to_frame(
-                                    self.conn_tag,
-                                    sym,
-                                    missing_counter,
-                                    cls,
-                                );
-                                let dg_bytes = self.codec.frame(&frame);
-                                let mut pkt = Vec::with_capacity(1 + dg_bytes.len());
-                                pkt.push(PacketType::Data as u8);
-                                pkt.extend_from_slice(&dg_bytes);
-                                self.retx_scratch.push(yip_io::poll::EgressDatagram {
-                                    fate: oid,
-                                    dst: self.peer_addr,
-                                    bytes: pkt,
-                                });
-                            }
-                        }
-
-                        if self.retx_scratch.is_empty() {
-                            Outcome::None
-                        } else {
-                            Outcome::Send(&self.retx_scratch)
-                        }
-                    }
-
-                    ControlFrame::MtuProbe {
-                        probe_id,
-                        target_symbol_size,
-                        ..
-                    } => {
-                        let ack = ControlFrame::MtuProbeAck {
-                            probe_id,
-                            accepted_symbol_size: target_symbol_size,
-                        };
-                        let ack_bytes = ack.encode();
-                        let sealed = match self.session.seal(&ack_bytes) {
-                            Ok(s) => s,
-                            Err(_) => {
-                                self.counters
-                                    .ingress_seal_errors
-                                    .fetch_add(1, Ordering::Relaxed);
-                                return Outcome::None;
-                            }
-                        };
-                        self.rtt.on_send(sealed.counter, now_ms);
-                        self.retx_scratch.clear();
-                        let mut pkt = Vec::with_capacity(1 + 8 + sealed.ciphertext.len());
-                        pkt.push(PacketType::Control as u8);
-                        pkt.extend_from_slice(&sealed.counter.to_be_bytes());
-                        pkt.extend_from_slice(&sealed.ciphertext);
-                        self.retx_scratch.push(yip_io::poll::EgressDatagram {
-                            fate: 0,
-                            dst: self.peer_addr,
-                            bytes: pkt,
-                        });
-                        Outcome::Send(&self.retx_scratch)
-                    }
-
-                    ControlFrame::MtuProbeAck {
-                        probe_id,
-                        accepted_symbol_size,
-                    } => {
-                        if let Some(new_sym) = self.plpmtu.on_ack(probe_id, accepted_symbol_size) {
-                            if new_sym > self.transport.symbol_size() {
-                                self.transport.set_symbol_size(new_sym);
-                            }
-                            let wire_mtu = match new_sym {
-                                s if s >= 1436 => 1500,
-                                s if s >= 1320 => 1280,
-                                _ => 1184,
-                            };
-                            self.pmtu.on_probe_confirmed(wire_mtu);
-                            self.pmtu.update_confirmed_symbol_size(new_sym);
-                            self.consecutive_blackhole_intervals = 0;
-                        }
-                        Outcome::None
-                    }
-                }
+                self.rtt.on_send(sealed.counter, now_ms);
+                self.retx_scratch.clear();
+                let mut pkt = Vec::with_capacity(1 + 8 + sealed.ciphertext.len());
+                pkt.push(PacketType::Control as u8);
+                pkt.extend_from_slice(&sealed.counter.to_be_bytes());
+                pkt.extend_from_slice(&sealed.ciphertext);
+                self.retx_scratch.push(yip_io::poll::EgressDatagram {
+                    fate: 0,
+                    dst: self.peer_addr,
+                    bytes: pkt,
+                });
+                Outcome::Send(&self.retx_scratch)
             }
 
-            _ => {
-                // Unknown packet type — drop silently.
+            ControlFrame::MtuProbeAck {
+                probe_id,
+                accepted_symbol_size,
+            } => {
+                if let Some(new_sym) = self.plpmtu.on_ack(probe_id, accepted_symbol_size) {
+                    if new_sym > self.transport.symbol_size() {
+                        self.transport.set_symbol_size(new_sym);
+                    }
+                    let wire_mtu = match new_sym {
+                        s if s >= 1436 => 1500,
+                        s if s >= 1320 => 1280,
+                        _ => 1184,
+                    };
+                    self.pmtu.on_probe_confirmed(wire_mtu);
+                    self.pmtu.update_confirmed_symbol_size(new_sym);
+                    self.consecutive_blackhole_intervals = 0;
+                }
                 Outcome::None
             }
         }
+    }
+
+    /// Seal `frame` into a single control datagram.
+    fn emit_control(
+        &mut self,
+        frame: &ControlFrame,
+        now_ms: u64,
+    ) -> Option<&[yip_io::poll::EgressDatagram]> {
+        let sealed = match self.session.seal(&frame.encode()) {
+            Ok(s) => s,
+            Err(_) => {
+                self.counters
+                    .tick_seal_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        };
+        self.rtt.on_send(sealed.counter, now_ms);
+        if self.tick_scratch.is_empty() {
+            self.tick_scratch.push(yip_io::poll::EgressDatagram {
+                fate: 0,
+                dst: self.peer_addr,
+                bytes: Vec::new(),
+            });
+        }
+        self.tick_scratch.truncate(1);
+        let dg = &mut self.tick_scratch[0];
+        dg.dst = self.peer_addr;
+        dg.bytes.clear();
+        dg.bytes.push(PacketType::Control as u8);
+        dg.bytes.extend_from_slice(&sealed.counter.to_be_bytes());
+        dg.bytes.extend_from_slice(&sealed.ciphertext);
+        Some(&self.tick_scratch)
     }
 
     /// Periodic tick: emit a feedback `Control` packet if enough time has elapsed,
@@ -1541,6 +1645,13 @@ impl DataPlane {
             self.mac_table.sweep(now_ms);
         }
 
+        // ── shard count ────────────────────────────────────────────────────────
+        if self.shards_due(now_ms) {
+            self.shards_sent_ms = Some(now_ms);
+            let count = u8::try_from(self.shard.1).unwrap_or(u8::MAX);
+            return self.emit_control(&ControlFrame::Shards(count), now_ms);
+        }
+
         // ── gap-triggered loss feedback emission ───────────────────────────────
         if now_ms.saturating_sub(self.last_feedback_ms) >= self.gap_feedback_interval_ms
             && self.detector.has_expired_pending(now_ms)
@@ -1558,32 +1669,7 @@ impl DataPlane {
                     target_symbol_size,
                     padding: vec![0u8; pad_len],
                 };
-                let probe_bytes = probe.encode();
-                let sealed = match self.session.seal(&probe_bytes) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        self.counters
-                            .tick_seal_errors
-                            .fetch_add(1, Ordering::Relaxed);
-                        return None;
-                    }
-                };
-                self.rtt.on_send(sealed.counter, now_ms);
-                if self.tick_scratch.is_empty() {
-                    self.tick_scratch.push(yip_io::poll::EgressDatagram {
-                        fate: 0,
-                        dst: self.peer_addr,
-                        bytes: Vec::new(),
-                    });
-                }
-                self.tick_scratch.truncate(1);
-                let dg = &mut self.tick_scratch[0];
-                dg.dst = self.peer_addr;
-                dg.bytes.clear();
-                dg.bytes.push(PacketType::Control as u8);
-                dg.bytes.extend_from_slice(&sealed.counter.to_be_bytes());
-                dg.bytes.extend_from_slice(&sealed.ciphertext);
-                return Some(&self.tick_scratch);
+                return self.emit_control(&probe, now_ms);
             }
             return None;
         }
@@ -2781,6 +2867,84 @@ mod tests {
         feed_report(&mut a, &mut b, 5, vec![], 50);
         assert_eq!(a.rtt.srtt_ms(), Some(50));
         assert_eq!(a.last_loss_report_high, 5);
+    }
+
+    fn types(sent: &[yip_io::poll::EgressDatagram]) -> Vec<u8> {
+        sent.iter().map(|d| d.bytes[0]).collect()
+    }
+
+    /// Run `b`'s shard count message, if one is due, into `a`.
+    fn advertise(b: &mut DataPlane, a: &mut DataPlane, now_ms: u64) -> bool {
+        let sent = b.tick(now_ms).map(<[_]>::to_vec).unwrap_or_default();
+        for dg in &sent {
+            let _ = a.on_udp_datagram(&dg.bytes, now_ms);
+        }
+        a.peer_shards.is_some_and(|(_, at)| at == now_ms)
+    }
+
+    #[test]
+    fn data_is_steered_only_to_a_peer_with_as_many_shards() {
+        let (data, steered) = (PacketType::Data as u8, PacketType::SteeredData as u8);
+        for (ours, theirs, want) in [(4, 4, steered), (4, 2, data), (2, 4, data)] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            a.set_shard(1, ours);
+            b.set_shard(0, theirs);
+            assert_eq!(
+                types(a.on_tun_packet(&[0; 100], 0)),
+                [data],
+                "not yet known"
+            );
+            assert!(advertise(&mut b, &mut a, 10));
+            let sent = a.on_tun_packet(&[1; 100], 11).to_vec();
+            assert_eq!(types(&sent), [want], "{ours} and {theirs} shards");
+            assert!(matches!(
+                b.on_udp_datagram(&sent[0].bytes, 12),
+                Outcome::TunWrite(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_single_shard_neither_steers_nor_advertises() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        assert!(!advertise(&mut b, &mut a, 10_000));
+        a.peer_shards = Some((1, 10_000));
+        let sent = a.on_tun_packet(&[0; 100], 10_001).to_vec();
+        assert_eq!(types(&sent), [PacketType::Data as u8]);
+    }
+
+    #[test]
+    fn a_shard_count_is_repeated_expires_and_follows_a_rekey() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_shard(1, 4);
+        b.set_shard(0, 4);
+        assert!(advertise(&mut b, &mut a, 10));
+        assert!(!b.shards_due(10 + SHARDS_INTERVAL_MS - 1));
+        assert!(b.shards_due(10 + SHARDS_INTERVAL_MS));
+        assert!(!a.shards_due(1_000_000), "only shard 0 tells the peer");
+
+        let last = 10 + PEER_SHARDS_TTL_MS - 1;
+        assert_eq!(a.data_type(last), PacketType::SteeredData);
+        assert_eq!(a.data_type(last + 1), PacketType::Data);
+
+        let (mut next, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        next.set_shard(1, 4);
+        assert_eq!(next.data_type(11), PacketType::Data);
+        next.inherit_peer_shards(&a);
+        assert_eq!(next.data_type(11), PacketType::SteeredData);
+    }
+
+    /// The socket filter reads the counter at this offset.
+    #[test]
+    fn the_counter_is_readable_where_the_socket_filter_expects_it() {
+        let (mut a, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_shard(3, 8);
+        for want in [3u64, 11, 19] {
+            let sent = a.on_tun_packet(&[0; 100], 0).to_vec();
+            let at = yip_io::reuseport::COUNTER_OFFSET;
+            let counter = sent[0].bytes[at..at + 8].try_into().unwrap();
+            assert_eq!(u64::from_be_bytes(counter), want);
+        }
     }
 
     /// #311: the stock FEC config must not pin parity on a clean link.

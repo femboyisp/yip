@@ -546,6 +546,8 @@ pub struct PeerManager {
     pub crypto_workers: usize,
     /// Newly established session epochs queued for cross-shard broadcast.
     new_epochs: Vec<crate::sharding::SessionEpochMsg>,
+    /// Messages for every other shard.
+    shard_msgs: Vec<crate::sharding::ShardMsg>,
     /// Peer removals queued for cross-shard broadcast.
     peer_removals: Vec<[u8; 32]>,
     /// Dynamic config reloads queued for cross-shard broadcast.
@@ -754,6 +756,7 @@ impl PeerManager {
             num_shards: 1,
             crypto_workers: 0,
             new_epochs: Vec::new(),
+            shard_msgs: Vec::new(),
             peer_removals: Vec::new(),
             config_reloads: Vec::new(),
             control: None,
@@ -1745,6 +1748,11 @@ impl PeerManager {
         std::mem::take(&mut self.new_epochs)
     }
 
+    /// Drain messages for every other shard.
+    pub fn drain_shard_msgs(&mut self) -> std::vec::Drain<'_, crate::sharding::ShardMsg> {
+        self.shard_msgs.drain(..)
+    }
+
     /// Drain queued peer removals for cross-shard broadcast.
     pub fn drain_peer_removals(&mut self) -> Vec<[u8; 32]> {
         std::mem::take(&mut self.peer_removals)
@@ -1765,6 +1773,59 @@ impl PeerManager {
         self.config_reloads.push(path);
     }
 
+    /// Give the other shards a rekey's new epoch to receive under, before the
+    /// peer is known to have switched to it.
+    pub(crate) fn record_next_epoch(&mut self, idx: usize) {
+        let peer = &mut self.peers[idx];
+        if let PeerSessionState::Established(ref mut epochs) = peer.state {
+            if let Some(next) = epochs.next_mut() {
+                let msg = epoch_msg(peer.pubkey, next, peer.endpoint, false);
+                self.new_epochs.push(msg);
+            }
+        }
+    }
+
+    /// Install an epoch that shard 0 negotiated.
+    pub fn install_shard_epoch(&mut self, msg: &crate::sharding::SessionEpochMsg, now_ms: u64) {
+        let Ok(mut session) = yip_crypto::Session::from_raw_keys(
+            &msg.send_key,
+            &msg.recv_key,
+            self.shard_id as u64,
+            self.num_shards as u64,
+        ) else {
+            return;
+        };
+        session.use_replay(msg.replay.clone());
+        let (init_ctrl, resp_ctrl) = crate::control_codec::derive_control_keys(&msg.auth_key);
+        let established = Established {
+            session,
+            auth_key: msg.auth_key,
+            hp_key: msg.hp_key,
+            raw_send_key: msg.send_key,
+            raw_recv_key: msg.recv_key,
+            ctrl_codec: crate::control_codec::ControlCodec::new(init_ctrl, resp_ctrl),
+            ctrl_send_nonce: 0,
+            ctrl_replay: yip_crypto::ReplayWindow::new(),
+        };
+        self.install_epoch(
+            &msg.peer_pk,
+            established,
+            msg.endpoint,
+            now_ms,
+            msg.confirmed,
+        );
+    }
+
+    /// Switch peer `peer_pk` to its unconfirmed epoch `conn_tag`.
+    pub fn confirm_shard_epoch(&mut self, peer_pk: &[u8; 32], conn_tag: u64, now_ms: u64) {
+        let Some(peer) = self.peers.iter_mut().find(|p| p.pubkey == *peer_pk) else {
+            return;
+        };
+        if let PeerSessionState::Established(ref mut epochs) = peer.state {
+            epochs.confirm_next(conn_tag, now_ms);
+        }
+    }
+
     /// Record a newly established epoch and configure stride on Shard 0.
     pub(crate) fn record_new_epoch(&mut self, idx: usize) {
         let peer_pk = self.peers[idx].pubkey;
@@ -1779,19 +1840,8 @@ impl PeerManager {
                     .current_mut()
                     .set_shard(self.shard_id, self.num_shards);
             }
-            let dp = epochs.current();
-            let send_key = *dp.raw_send_key();
-            let recv_key = *dp.raw_recv_key();
-            let auth_key = *dp.auth_key();
-            let hp_key = *dp.hp_key();
-            self.new_epochs.push(crate::sharding::SessionEpochMsg {
-                peer_pk,
-                send_key,
-                recv_key,
-                auth_key,
-                hp_key,
-                endpoint,
-            });
+            let msg = epoch_msg(peer_pk, epochs.current_mut(), endpoint, true);
+            self.new_epochs.push(msg);
         }
         if self.traffic_defense.daita_profile != yip_obf::DaitaProfile::Off {
             let engine = yip_obf::DaitaEngine::new(
@@ -1840,6 +1890,17 @@ impl PeerManager {
         endpoint: Option<SocketAddr>,
         now_ms: u64,
     ) {
+        self.install_epoch(peer_pk, established, endpoint, now_ms, true);
+    }
+
+    fn install_epoch(
+        &mut self,
+        peer_pk: &[u8; 32],
+        established: Established,
+        endpoint: Option<SocketAddr>,
+        now_ms: u64,
+        confirmed: bool,
+    ) {
         let idx = match self.peers.iter().position(|p| p.pubkey == *peer_pk) {
             Some(i) => i,
             None => {
@@ -1886,7 +1947,13 @@ impl PeerManager {
         self.peers[idx].path_kind = Some(PathKind::Direct);
         let fec_config = self.fec_config;
         if let PeerSessionState::Established(ref mut epochs) = self.peers[idx].state {
-            epochs.promote_from_rekey(dp, now_ms);
+            if confirmed {
+                epochs.promote_from_rekey(dp, now_ms);
+            } else {
+                // Shards other than 0 never answer an Init, so there is no
+                // handshake to match or resend.
+                epochs.install_next(dp, [0; 32], Vec::new());
+            }
             epochs.apply_fec_config(&fec_config);
         } else {
             let mut epoch_set = Box::new(crate::epoch::EpochSet::new(dp, now_ms));
@@ -3531,6 +3598,25 @@ fn obf_pad_max(ptype: u8, dg_len: usize) -> usize {
         room
     } else {
         room.min(OBF_DATA_PAD_MAX)
+    }
+}
+
+/// The message that gives the other shards the epoch `dp`.
+fn epoch_msg(
+    peer_pk: [u8; 32],
+    dp: &mut DataPlane,
+    endpoint: Option<SocketAddr>,
+    confirmed: bool,
+) -> crate::sharding::SessionEpochMsg {
+    crate::sharding::SessionEpochMsg {
+        peer_pk,
+        send_key: *dp.raw_send_key(),
+        recv_key: *dp.raw_recv_key(),
+        auth_key: *dp.auth_key(),
+        hp_key: *dp.hp_key(),
+        endpoint,
+        confirmed,
+        replay: dp.session_mut().share_replay(),
     }
 }
 

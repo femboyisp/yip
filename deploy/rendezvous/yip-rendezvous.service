@@ -8,7 +8,12 @@ Wants=network-online.target
 Type=simple
 User=yip-rendezvous
 Group=yip-rendezvous
-ExecStart=/usr/local/bin/yip-rendezvous --listen-udp 0.0.0.0:443
+# Set YIP_RENDEZVOUS_ARGS here to "--roots <path> --network-id <hex32>" (signed
+# registrations, recommended) or "--allow-unsigned". The server needs one of them.
+EnvironmentFile=-/etc/default/yip-rendezvous
+ExecStart=/usr/local/bin/yip-rendezvous --listen-udp 0.0.0.0:443 $YIP_RENDEZVOUS_ARGS
+# Exit status 2: the arguments are wrong, and will be again.
+RestartPreventExitStatus=2
 Restart=always
 RestartSec=3s
 LimitNOFILE=65535

@@ -1,6 +1,7 @@
 use super::testutil::*;
 use super::*;
 use crate::handshake::Established;
+use crate::sharding::ShardMsg;
 use crate::wire_glue::derive_wire_keys;
 use yip_crypto::{generate_keypair, Handshake};
 
@@ -3838,4 +3839,232 @@ fn test_install_established_session_at_rotates_existing_epoch() {
     }
     assert_eq!(pm.by_tag.get(&tag0), Some(&idx));
     assert_eq!(pm.by_tag.get(&tag1), Some(&idx));
+}
+
+/// Two nodes of `shards` shards each, with an established session on all of them.
+struct ShardedPair {
+    a: Vec<PeerManager>,
+    b: Vec<PeerManager>,
+    ep_a: SocketAddr,
+    ep_b: SocketAddr,
+}
+
+impl ShardedPair {
+    fn new(shards: usize) -> Self {
+        let (kp_a, kp_b) = (generate_keypair(), generate_keypair());
+        let ep_a: SocketAddr = "10.0.0.1:1000".parse().unwrap();
+        let ep_b: SocketAddr = "10.0.0.2:2000".parse().unwrap();
+        let build = |kp: &yip_crypto::Keypair, remote: &yip_crypto::Keypair, ep| {
+            (0..shards)
+                .map(|shard| {
+                    let (ek, _) = yip_crypto::derive_pq_keypair(
+                        &remote.private,
+                        yip_crypto::PqKemAlgorithm::MlKem768,
+                    );
+                    let peer = PeerConfig {
+                        public_key: remote.public,
+                        endpoint: Some(ep),
+                        alias: None,
+                        kem: None,
+                        pq_public_key: Some(ek.as_bytes().to_vec()),
+                    };
+                    let mut pm = PeerManager::new(
+                        kp.private,
+                        kp.public,
+                        &[peer],
+                        TunnelMode::L3Tun,
+                        None,
+                        None,
+                        false,
+                    );
+                    pm.rekey_interval_ms = u64::MAX;
+                    pm.set_num_shards(shards);
+                    pm.set_shard_id(shard);
+                    pm
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut pair = Self {
+            a: build(&kp_a, &kp_b, ep_b),
+            b: build(&kp_b, &kp_a, ep_a),
+            ep_a,
+            ep_b,
+        };
+        let init = pair.a[0].on_tun(&dummy_tun_pkt(), 0)[0].bytes.clone();
+        let resp = resp_bytes(&pair.b[0].on_udp(ep_a, &init, 0));
+        pair.a[0].on_udp(ep_b, &resp[0], 0);
+        pair.sync(0);
+        pair
+    }
+
+    /// Deliver what each shard has for the others.
+    fn sync(&mut self, now_ms: u64) {
+        for node in [&mut self.a, &mut self.b] {
+            for from in 0..node.len() {
+                let mut msgs: Vec<ShardMsg> = node[from]
+                    .drain_new_epochs()
+                    .into_iter()
+                    .map(ShardMsg::SessionEpoch)
+                    .collect();
+                msgs.extend(node[from].drain_shard_msgs());
+                for (to, pm) in node.iter_mut().enumerate() {
+                    if to == from {
+                        continue;
+                    }
+                    for msg in &msgs {
+                        match msg {
+                            ShardMsg::SessionEpoch(e) => pm.install_shard_epoch(e, now_ms),
+                            ShardMsg::EpochConfirmed { peer_pk, conn_tag } => {
+                                pm.confirm_shard_epoch(peer_pk, *conn_tag, now_ms);
+                            }
+                            ShardMsg::SharedControl(c) => {
+                                let _ = pm.on_shared_control(c, now_ms);
+                            }
+                            ShardMsg::PeerRoamed { peer_pk, addr } => {
+                                pm.follow_roam(peer_pk, *addr)
+                            }
+                            other => panic!("unexpected {other:?}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn tag(pm: &PeerManager) -> u64 {
+        established_tag(pm, 0).expect("established")
+    }
+}
+
+fn delivers(out: &DispatchOut<'_>) -> bool {
+    matches!(
+        out,
+        DispatchOut::Tun(_)
+            | DispatchOut::Both(..)
+            | DispatchOut::TunBatch(_)
+            | DispatchOut::TunBatchThenUdp(..)
+    )
+}
+
+#[test]
+fn a_packet_is_delivered_once_whichever_shards_it_reaches() {
+    let foreign: SocketAddr = "203.0.113.9:4444".parse().unwrap();
+    for sender in 0..4 {
+        for first in 0..4 {
+            let mut pair = ShardedPair::new(4);
+            let data = pair.a[sender].on_tun(&dummy_tun_pkt(), 1)[0].bytes.clone();
+            assert!(delivers(&pair.b[first].on_udp(pair.ep_a, &data, 2)));
+            for shard in 0..4 {
+                for src in [pair.ep_a, foreign] {
+                    let out = pair.b[shard].on_udp(src, &data, 3);
+                    assert!(!delivers(&out), "shard {shard} accepted a replay");
+                }
+                assert_eq!(pair.b[shard].peers[0].endpoint, Some(pair.ep_a));
+            }
+        }
+    }
+}
+
+/// Every shard acts on a control packet, but it is opened once.
+#[test]
+fn a_control_packet_is_shared_once_and_replays_reach_no_shard() {
+    let mut pair = ShardedPair::new(4);
+    // A gap in shard 1's sequence makes the receiver report a loss.
+    // Only bulk traffic, such as a full-size TCP segment, is retransmitted.
+    let mut segment = vec![0u8; 1400];
+    segment[0] = 0x45;
+    segment[2..4].copy_from_slice(&1400u16.to_be_bytes());
+    segment[9] = 6;
+    segment[32] = 0x50;
+    segment[33] = 0x10;
+    let pkts: Vec<Vec<Vec<u8>>> = (0..3)
+        .map(|_| {
+            let sent = pair.a[1].on_tun(&segment, 1);
+            sent.iter().map(|d| d.bytes.clone()).collect()
+        })
+        .collect();
+    for dg in pkts[0].iter().chain(&pkts[2]) {
+        pair.b[1].on_udp(pair.ep_a, dg, 2);
+    }
+    let control = pair.b[1]
+        .tick(100)
+        .expect("a loss report")
+        .iter()
+        .find(|d| d.bytes[0] == PacketType::Control as u8)
+        .expect("a control packet")
+        .bytes
+        .clone();
+
+    let _ = pair.a[3].on_udp(pair.ep_b, &control, 101);
+    let shared: Vec<ShardMsg> = pair.a[3].drain_shard_msgs().collect();
+    let [ShardMsg::SharedControl(msg)] = shared.as_slice() else {
+        panic!("expected one shared control packet, got {shared:?}");
+    };
+    assert_eq!(msg.conn_tag, ShardedPair::tag(&pair.a[3]));
+    assert_eq!(msg.src, pair.ep_b);
+    // The shard that sent the missing packet answers the report.
+    let out = pair.a[1].on_shared_control(msg, 102);
+    assert!(matches!(out, DispatchOut::Udp(_)), "no retransmission");
+
+    for shard in 0..4 {
+        let _ = pair.a[shard].on_udp(pair.ep_b, &control, 103);
+        assert_eq!(pair.a[shard].drain_shard_msgs().count(), 0);
+    }
+}
+
+#[test]
+fn a_rekey_reaches_every_shard_of_both_peers() {
+    let mut pair = ShardedPair::new(4);
+    let old = ShardedPair::tag(&pair.a[0]);
+    let peer_hex: String = pair.a[0].peers[0]
+        .pubkey
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    pair.a[0].trigger_rekey(&peer_hex, 1_000).expect("rekey");
+    let inits: Vec<_> = pair.a[0].drain_tick_egress();
+    let mut resp = Vec::new();
+    for init in &inits {
+        resp.extend(resp_bytes(&pair.b[0].on_udp(pair.ep_a, &init.bytes, 1_001)));
+    }
+    pair.sync(1_001);
+    let _ = pair.a[0].on_udp(pair.ep_b, &resp[0], 1_002);
+    pair.sync(1_002);
+
+    let new = ShardedPair::tag(&pair.a[0]);
+    assert_ne!(old, new);
+    for pm in &pair.a {
+        assert_eq!(ShardedPair::tag(pm), new);
+    }
+    for pm in &pair.b {
+        assert_eq!(ShardedPair::tag(pm), old, "unconfirmed: not used to send");
+    }
+    // A packet under the new epoch reaches a shard that did not negotiate it.
+    let data = pair.a[2].on_tun(&dummy_tun_pkt(), 1_003)[0].bytes.clone();
+    assert!(delivers(&pair.b[3].on_udp(pair.ep_a, &data, 1_004)));
+    pair.sync(1_004);
+    for pm in &pair.b {
+        assert_eq!(ShardedPair::tag(pm), new, "every shard switched");
+    }
+    for shard in 0..4 {
+        assert!(!delivers(&pair.b[shard].on_udp(pair.ep_a, &data, 1_005)));
+    }
+}
+
+/// A NAT rebind seen by one shard moves every shard's traffic to the new address.
+#[test]
+fn a_peer_that_roams_is_followed_by_every_shard() {
+    let mut pair = ShardedPair::new(4);
+    let roamed: SocketAddr = "10.0.0.77:1000".parse().unwrap();
+    let data = pair.a[1].on_tun(&dummy_tun_pkt(), 1)[0].bytes.clone();
+    assert!(delivers(&pair.b[2].on_udp(roamed, &data, 2)));
+    pair.sync(2);
+    for (shard, pm) in pair.b.iter_mut().enumerate() {
+        assert_eq!(pm.peers[0].endpoint, Some(roamed), "shard {shard}");
+        let sent = pm.on_tun(&dummy_tun_pkt(), 3).to_vec();
+        assert!(
+            sent.iter().all(|d| d.dst == roamed),
+            "shard {shard} still sends to the old address"
+        );
+    }
 }

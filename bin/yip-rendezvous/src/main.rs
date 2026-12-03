@@ -280,6 +280,7 @@ async fn main() -> std::io::Result<()> {
     // to carry a verified `RegisterSigned` record.
     let mut roots_path: Option<String> = None;
     let mut network_id_hex: Option<String> = None;
+    let mut allow_unsigned = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -291,11 +292,13 @@ async fn main() -> std::io::Result<()> {
                      [--reality-short-id <hex16>]... [--reality-server-name <name>]... \
                      [--reality-cert-refresh-secs <secs>] [--reality-cert-max-stale-secs <secs>] \
                      [--reality-replay-max-bucket <n>] [--reality-max-inflight <n>]]] \
-                     [--roots <path> --network-id <hex32>]\n\
+                     [--roots <path> --network-id <hex32> | --allow-unsigned]\n\
                      (--reality-dest supersedes --decoy when both are set; --tls-cert/--tls-key are \
                      optional when --reality-dest is set — REALITY forges its own per-SNI cert; \
                      --roots/--network-id are both-or-neither and switch the server into mesh mode, \
-                     requiring every registration to carry a verified signed record)\n\
+                     requiring every registration to carry a verified signed record; without them, \
+                     UDP registrations are refused unless --allow-unsigned accepts unsigned ones, \
+                     in which anyone can claim any node id)\n\
                      e.g. 0.0.0.0:51821"
                 );
                 return Ok(());
@@ -439,6 +442,7 @@ async fn main() -> std::io::Result<()> {
                 };
                 roots_path = Some(v);
             }
+            "--allow-unsigned" => allow_unsigned = true,
             "--network-id" => {
                 let Some(v) = args.next() else {
                     eprintln!("--network-id requires a 32-char hex argument");
@@ -577,10 +581,40 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
+    match (mesh_cfg.is_some(), allow_unsigned, listen_tcp.is_some()) {
+        (true, true, _) => {
+            eprintln!(
+                "--allow-unsigned conflicts with --roots, which requires signed registrations"
+            );
+            std::process::exit(2);
+        }
+        (false, false, false) => {
+            eprintln!(
+                "no way for nodes to register: pass --roots and --network-id to accept signed \
+                 registrations (recommended), or --allow-unsigned to accept unsigned ones, in \
+                 which anyone can claim any node id"
+            );
+            std::process::exit(2);
+        }
+        (false, false, true) => {
+            eprintln!(
+                "yip-rendezvous: refusing UDP registrations; nodes register over the TLS front \
+                 (--roots or --allow-unsigned enables UDP)"
+            );
+        }
+        (false, true, _) => {
+            eprintln!(
+                "warning: --allow-unsigned: anyone who can reach this server can claim any node id"
+            );
+        }
+        (true, false, _) => {}
+    }
+
     // Millisecond clock from a monotonic base (Instant), so `now_ms` never goes
     // backwards and needs no wall clock.
     let base = Instant::now();
     let server = Arc::new(Mutex::new(match mesh_cfg {
+        None if allow_unsigned => RendezvousServer::new_unsigned(0),
         None => RendezvousServer::new(0),
         Some((ca_pubkeys, network_id)) => {
             RendezvousServer::new_with_roots(0, ca_pubkeys, network_id)

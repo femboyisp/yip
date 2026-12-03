@@ -21,7 +21,7 @@ pub use handshake::{
 };
 pub use session::{
     noise_nonce, rekey_transport_key, ChaCha20Poly1305Cipher, ReplayProfile, ReplayWindow, Sealed,
-    Session, SessionPair, REPLAY_WINDOW_BITS, REPLAY_WINDOW_BITS_HIGH_THROUGHPUT,
+    Session, SessionPair, SharedReplay, REPLAY_WINDOW_BITS, REPLAY_WINDOW_BITS_HIGH_THROUGHPUT,
     REPLAY_WINDOW_BITS_STANDARD, REPLAY_WORDS, REPLAY_WORDS_HIGH_THROUGHPUT, REPLAY_WORDS_STANDARD,
 };
 pub use symmetric::SymmetricState;
@@ -892,7 +892,8 @@ mod tests {
         let big = 200_000u64;
         w.commit(big);
         assert_eq!(w.latest(), big);
-        assert_eq!(w.floor(), big - (w.profile().bits() - 1));
+        // The oldest word the ring still holds.
+        assert_eq!(w.floor(), (big / 64 + 1) * 64 - w.profile().bits());
         assert!(w.check(w.floor()));
         assert!(!w.check(w.floor() - 1));
     }
@@ -927,7 +928,10 @@ mod tests {
             .unwrap();
         assert_eq!(opened2, b"far_future");
         assert_eq!(s.replay_latest(), 200_000);
-        assert_eq!(s.replay_floor(), 68_929);
+        // Counter 0 is in a class that has not advanced.
+        assert_eq!(s.replay_floor(), 0);
+        s.commit_replay(840 * 1_000_000);
+        assert_eq!(s.replay_floor(), 80, "now that of 200,000 is the oldest");
     }
 
     #[test]
@@ -1428,6 +1432,224 @@ mod tests {
         assert_eq!(a.stride(), 8);
         assert_eq!(a.send_counter(), 9);
         assert_eq!(a.send_counter() % 8, 1);
+    }
+
+    /// Four sessions with one set of receive keys, as held by four shards.
+    fn sharded_receivers() -> (Session, Vec<Session>) {
+        let (k1, k2) = ([1u8; 32], [2u8; 32]);
+        let sender = Session::from_raw_keys(&k1, &k2, 0, 1).unwrap();
+        let mut shards: Vec<Session> = (0..4)
+            .map(|k| Session::from_raw_keys(&k2, &k1, k, 4).unwrap())
+            .collect();
+        let shared = shards[0].share_replay();
+        for s in &mut shards[1..] {
+            s.use_replay(shared.clone());
+        }
+        (sender, shards)
+    }
+
+    #[test]
+    fn shared_replay_accepts_a_counter_once_across_sessions() {
+        let (mut sender, mut shards) = sharded_receivers();
+        for first in 0..8usize {
+            let sealed = sender.seal(b"hello").unwrap();
+            assert!(shards.iter().all(|s| s.check_replay(sealed.counter)));
+            let got = shards[first % 4]
+                .open(sealed.counter, &sealed.ciphertext)
+                .unwrap();
+            assert_eq!(got, b"hello");
+            for s in &mut shards {
+                assert!(!s.check_replay(sealed.counter));
+                let mut buf = Vec::new();
+                let c = sealed.counter;
+                assert!(matches!(
+                    s.open(c, &sealed.ciphertext),
+                    Err(CryptoError::Replay)
+                ));
+                assert!(matches!(
+                    s.open_into(c, &sealed.ciphertext, &mut buf),
+                    Err(CryptoError::Replay)
+                ));
+                let mut in_place = sealed.ciphertext.clone();
+                let len = in_place.len();
+                assert!(matches!(
+                    s.open_in_place(c, &mut in_place, len),
+                    Err(CryptoError::Replay)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn every_open_records_its_counter_in_the_shared_window() {
+        let (mut sender, mut shards) = sharded_receivers();
+        let a = sender.seal(b"a").unwrap();
+        let b = sender.seal(b"b").unwrap();
+        let c = sender.seal(b"c").unwrap();
+        let mut out = Vec::new();
+        shards[0]
+            .open_into(a.counter, &a.ciphertext, &mut out)
+            .unwrap();
+        assert_eq!(out, b"a");
+        let mut buf = b.ciphertext.clone();
+        let len = buf.len();
+        assert_eq!(
+            shards[1].open_in_place(b.counter, &mut buf, len).unwrap(),
+            1
+        );
+        shards[2].commit_replay(c.counter);
+        for counter in [a.counter, b.counter, c.counter] {
+            assert!(!shards[3].check_replay(counter));
+        }
+        assert_eq!(shards[3].replay_latest(), 2);
+        assert!(shards[3].started());
+    }
+
+    #[test]
+    fn a_failed_open_does_not_record_the_counter() {
+        let (mut sender, mut shards) = sharded_receivers();
+        let sealed = sender.seal(b"hello").unwrap();
+        let mut forged = sealed.ciphertext.clone();
+        forged[0] ^= 1;
+        assert!(shards[0].open(sealed.counter, &forged).is_err());
+        assert!(!shards[1].started());
+        assert!(shards[1].open(sealed.counter, &sealed.ciphertext).is_ok());
+    }
+
+    /// Two shards that both checked a counter before either recorded it.
+    #[test]
+    fn racing_opens_accept_a_counter_once() {
+        let (mut sender, shards) = sharded_receivers();
+        let frames: Vec<_> = (0..2_000).map(|_| sender.seal(&[7; 64]).unwrap()).collect();
+        let frames = std::sync::Arc::new(frames);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(shards.len()));
+        let accepted: usize = shards
+            .into_iter()
+            .map(|mut s| {
+                let (frames, barrier) = (frames.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    let mut n = 0;
+                    barrier.wait();
+                    for f in frames.iter() {
+                        n += usize::from(s.open(f.counter, &f.ciphertext).is_ok());
+                    }
+                    n
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .sum();
+        assert_eq!(accepted, frames.len());
+    }
+
+    #[test]
+    fn sharing_keeps_counters_already_seen_and_hands_out_one_window() {
+        let (k1, k2) = ([1u8; 32], [2u8; 32]);
+        let mut sender = Session::from_raw_keys(&k1, &k2, 0, 1).unwrap();
+        let mut rx = Session::from_raw_keys(&k2, &k1, 0, 4).unwrap();
+        let sealed = sender.seal(b"x").unwrap();
+        rx.open(sealed.counter, &sealed.ciphertext).unwrap();
+
+        let first = rx.share_replay();
+        assert!(!rx.check_replay(sealed.counter));
+        assert!(rx.check_replay(sealed.counter + 1));
+        assert!(first.same_window(&rx.share_replay()));
+        let other = Session::from_raw_keys(&k2, &k1, 1, 4).unwrap();
+        assert!(!first.same_window(&other.share_replay()));
+    }
+
+    /// A sender's shards advance at different rates, and the receiver may have
+    /// any number of shards itself.
+    #[test]
+    fn a_quiet_shard_of_the_sender_is_not_too_old() {
+        for shards in 1..=8u64 {
+            let mut rx = Session::from_raw_keys(&[2; 32], &[1; 32], 0, 1).unwrap();
+            let busy = 840 * 20_000;
+            rx.commit_replay(busy);
+            assert_eq!(rx.replay_latest(), busy);
+            for quiet in 1..shards {
+                assert!(rx.check_replay(quiet), "shard {quiet} of {shards}");
+                rx.commit_replay(quiet);
+                assert!(!rx.check_replay(quiet));
+            }
+            assert!(!rx.check_replay(0), "the busy shard's own is too old");
+        }
+    }
+
+    #[test]
+    fn a_session_accepts_each_counter_once_however_late() {
+        let mut rx = Session::from_raw_keys(&[2; 32], &[1; 32], 0, 1).unwrap();
+        let late: Vec<u64> = (0..200_000).filter(|c| c % 7 == 3).collect();
+        for c in (0..200_000u64).filter(|c| c % 7 != 3) {
+            assert!(rx.check_replay(c));
+            rx.commit_replay(c);
+        }
+        for c in late {
+            assert!(rx.check_replay(c), "{c} arrived late");
+            rx.commit_replay(c);
+        }
+        assert!((0..200_000).all(|c| !rx.check_replay(c)));
+        assert!(rx.check_replay(200_000));
+    }
+
+    /// The ring forgets a whole word at a time; what it forgot must be too old.
+    #[test]
+    fn a_counter_once_seen_is_never_accepted_again() {
+        for profile in [
+            ReplayProfile::Standard,
+            ReplayProfile::HighThroughput,
+            ReplayProfile::PerClass,
+        ] {
+            for extra in [0, 1, 10, 62, 63, 64, 65, 1000] {
+                let latest = profile.bits() + extra;
+                let mut w = ReplayWindow::new_with_profile(profile);
+                for c in 0..=latest {
+                    assert!(w.check_and_set(c));
+                }
+                let again = (0..=latest).find(|c| w.check(*c));
+                assert_eq!(again, None, "{profile:?}, latest {latest}");
+                let floor = w.floor();
+                assert_eq!(latest / 64 - floor / 64, profile.words() as u64 - 1);
+                assert_eq!(floor % 64, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_counter_at_the_floor_is_accepted_and_one_below_is_not() {
+        let mut w = ReplayWindow::new_with_profile(ReplayProfile::PerClass);
+        w.commit(5_000);
+        let floor = w.floor();
+        assert!(!w.check(floor - 1));
+        assert!(w.check(floor));
+        w.commit(floor);
+        assert!(!w.check(floor));
+    }
+
+    #[test]
+    fn the_floor_is_in_counters_not_class_positions() {
+        let mut s = Session::from_raw_keys(&[2; 32], &[1; 32], 0, 1).unwrap();
+        s.commit_replay(840 * 6_400 + 5);
+        // Eight words are held, the newest being word 100.
+        assert_eq!(s.replay_floor(), 840 * 93 * 64 + 5);
+        assert!(s.check_replay(s.replay_floor()));
+        assert!(!s.check_replay(s.replay_floor() - 840));
+    }
+
+    #[test]
+    fn a_shared_replay_names_itself() {
+        let s = Session::from_raw_keys(&[2; 32], &[1; 32], 0, 1).unwrap();
+        assert_eq!(format!("{:?}", s.share_replay()), "SharedReplay");
+    }
+
+    #[test]
+    fn set_stride_keeps_a_shared_window() {
+        let mut s = Session::from_raw_keys(&[2; 32], &[1; 32], 0, 4).unwrap();
+        let shared = s.share_replay();
+        s.set_stride(1, 2).unwrap();
+        assert_eq!(s.stride(), 2);
+        assert!(shared.same_window(&s.share_replay()));
     }
 
     #[test]
