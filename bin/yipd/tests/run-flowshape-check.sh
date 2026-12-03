@@ -97,9 +97,12 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 0
 fi
 
-# N >= 5 per the brief; use 8 for a negligible (~1e-4) false-fail probability
-# on assertion (b) even under adversarial-looking bad luck.
-N=8
+# N sessions for assertion (b). A span is roughly a near-constant base plus
+# both sides' Jc, each uniform in [3, 12] (gen_range is inclusive), so the
+# false-fail rate is P(max - min < SPREAD_MIN) over N draws of that sum.
+# Simulated: N=8 fails about 1.5% of runs (it did on CI, #348: spans 18-22);
+# N=12 about 1e-3; N=16 about 6e-5. Each session takes about 3 s.
+N=16
 
 # Dense-cluster parameters (see the MEASUREMENT block in the header).
 #
