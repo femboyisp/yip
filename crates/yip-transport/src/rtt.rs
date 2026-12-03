@@ -108,6 +108,20 @@ impl RttEstimator {
     }
 
     /// Forget everything, e.g. when the peer's address changes.
+    /// The estimate to start a new counter space with, such as a rekeyed
+    /// session numbering its packets from the start again: what is known
+    /// about the path (smoothed estimate, minimums), none of the old
+    /// counters, which would hide every sample of the new ones.
+    pub fn for_new_counters(&self) -> Self {
+        Self {
+            estimate: self.estimate,
+            min_current: self.min_current,
+            min_previous: self.min_previous,
+            window_start_ms: self.window_start_ms,
+            ..Self::new()
+        }
+    }
+
     pub fn reset(&mut self) {
         *self = Self::new();
     }
@@ -158,6 +172,29 @@ fn ceil_ms(v: f64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A rekeyed session numbers its packets from the start again. What is
+    /// carried over must keep the path's estimate but sample the new counters.
+    #[test]
+    fn carried_estimate_samples_a_new_counter_space() {
+        let mut old = RttEstimator::new();
+        for c in 1..=500u64 {
+            old.on_send(10_000 + c, c);
+        }
+        old.on_feedback(10_400, 450);
+        let before = old.srtt_ms().unwrap();
+        assert_eq!(before, 50);
+
+        let mut new = old.for_new_counters();
+        assert_eq!(new.srtt_ms(), Some(before), "the estimate comes across");
+        assert_eq!(new.min_ms(), old.min_ms(), "so do the minimums");
+        new.on_send(1, 1_000);
+        new.on_feedback(1, 1_090);
+        assert!(
+            new.srtt_ms().unwrap() > before,
+            "a sample from the new counters is taken"
+        );
+    }
 
     /// A report from a peer that has received nothing names counter 0.
     #[test]

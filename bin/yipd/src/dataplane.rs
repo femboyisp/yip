@@ -800,7 +800,7 @@ impl DataPlane {
     pub fn adopt_path_state(&mut self, old: &mut Self) {
         self.inherit_peer_shards(old);
         std::mem::swap(&mut self.reorder_buffer, &mut old.reorder_buffer);
-        self.rtt = old.rtt.clone();
+        self.rtt = old.rtt.for_new_counters();
         self.reorder_passthrough = false;
         old.reorder_passthrough = true;
         self.held_for_previous = false;
