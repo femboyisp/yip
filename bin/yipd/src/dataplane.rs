@@ -801,7 +801,6 @@ impl DataPlane {
         self.inherit_peer_shards(old);
         std::mem::swap(&mut self.reorder_buffer, &mut old.reorder_buffer);
         self.rtt = old.rtt.for_new_counters();
-        self.reorder_passthrough = false;
         old.reorder_passthrough = true;
         self.held_for_previous = false;
         self.set_held_for_previous(old.has_outstanding_repairs());
@@ -818,11 +817,6 @@ impl DataPlane {
         } else {
             None
         }
-    }
-
-    /// Hand inner packets on unordered: see [`Self::reorder_passthrough`].
-    pub fn set_reorder_passthrough(&mut self) {
-        self.reorder_passthrough = true;
     }
 
     /// Whether this epoch still waits on repairs for something it has seen.
@@ -2877,6 +2871,42 @@ mod tests {
         a.detector.on_delivered(1);
         a.refresh_reorder_hold();
         assert_eq!(a.reorder_buffer.deadline_ms(), floor, "nothing to wait for");
+    }
+
+    /// After a rekey the new epoch keeps a repair hold for the gaps the old
+    /// one is still waiting on, sized by the round trip it carried over.
+    #[test]
+    fn adopted_epoch_holds_for_the_old_epochs_repairs() {
+        let floor = yip_transport::reorder::DEFAULT_REORDER_DEADLINE_MS;
+        let (mut old, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        old.rtt.on_send(1, 0);
+        feed_report(&mut old, &mut b, 1, vec![], 50);
+        old.detector.on_seen(0, 0);
+        old.detector.on_delivered(0);
+        old.detector.on_seen(2, 0);
+        old.detector.on_delivered(2);
+
+        let (mut new, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        new.adopt_path_state(&mut old);
+        assert_eq!(
+            new.reorder_buffer.deadline_ms(),
+            350 + REPAIR_HOLD_SLACK_MS,
+            "the old epoch still waits on counter 1"
+        );
+        new.set_held_for_previous(false);
+        assert_eq!(
+            new.reorder_buffer.deadline_ms(),
+            floor,
+            "nothing left to wait for"
+        );
+
+        // An old epoch with nothing outstanding leaves no hold behind.
+        let (mut done, mut d) = dataplane_pair(TunnelMode::L3Tun, false);
+        done.rtt.on_send(1, 0);
+        feed_report(&mut done, &mut d, 1, vec![], 50);
+        let (mut next, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        next.adopt_path_state(&mut done);
+        assert_eq!(next.reorder_buffer.deadline_ms(), floor);
     }
 
     /// The hold is capped, and not applied at all past the longest round trip

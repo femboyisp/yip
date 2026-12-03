@@ -281,7 +281,9 @@ impl EpochSet {
             );
             if !matches!(out, EpochInbound::None) {
                 // Confirmed: promote next -> current, old current -> previous.
-                // `next` decoded unordered; place it behind what the old epoch holds.
+                // `next` opens one packet before it is promoted, and its own empty
+                // buffer passes that straight on: place it behind what the old
+                // epoch holds.
                 self.promote_next(now_ms);
                 return self.reorder_through_current(out, now_ms);
             }
@@ -435,13 +437,10 @@ impl EpochSet {
     /// instead (see `NextEpoch`'s doc comment).
     pub fn install_next(
         &mut self,
-        mut new_dp: Box<DataPlane>,
+        new_dp: Box<DataPlane>,
         init_eph: [u8; 32],
         cached_resp: Vec<u8>,
     ) {
-        // Until it is promoted and takes over the reorder buffer, `next`
-        // hands its packets on unordered (see `inbound_open`).
-        new_dp.set_reorder_passthrough();
         self.next = Some(NextEpoch {
             dp: new_dp,
             init_eph,
@@ -752,7 +751,7 @@ mod tests {
         let (mut peer_old, us_old) = epoch_pair();
         let mut set = EpochSet::new(us_old, 0);
         deliver(&mut set, &seal(&mut peer_old, 1000, 0), 0);
-        let _lost = seal(&mut peer_old, 1100, 1);
+        let lost = seal(&mut peer_old, 1100, 1);
         deliver(&mut set, &seal(&mut peer_old, 1200, 2), 2);
 
         let (_peer_new, us_new) = epoch_pair();
@@ -763,6 +762,15 @@ mod tests {
         assert!(
             asked,
             "the superseded epoch never asked for the missing packet"
+        );
+
+        // Once the repair lands there is nothing more to ask for.
+        assert_eq!(deliver(&mut set, &lost, 2_000), vec![1100, 1200]);
+        assert!(
+            (2_010..4_000)
+                .step_by(10)
+                .all(|t| set.tick_previous(t).is_empty()),
+            "asked again after the repair arrived"
         );
     }
 

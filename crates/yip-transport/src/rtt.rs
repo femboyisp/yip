@@ -173,6 +173,28 @@ fn ceil_ms(v: f64) -> u64 {
 mod tests {
     use super::*;
 
+    /// The minimum of the previous window, and where the current window began,
+    /// come across too.
+    #[test]
+    fn carried_estimate_keeps_its_minimum_windows() {
+        let mut old = RttEstimator::new();
+        old.on_send(1, 19_950);
+        old.on_feedback(1, 20_000); // window starts at 20 s, minimum 50
+        old.on_send(2, 30_900);
+        old.on_feedback(2, 31_000); // next window from 31 s: 100, 50 before it
+        assert_eq!(old.min_ms(), Some(50));
+
+        let mut new = old.for_new_counters();
+        assert_eq!(new.min_ms(), Some(50), "the previous window's minimum");
+        new.on_send(1, 32_000);
+        new.on_feedback(1, 32_080);
+        assert_eq!(
+            new.min_ms(),
+            Some(50),
+            "still inside the window begun at 31 s"
+        );
+    }
+
     /// A rekeyed session numbers its packets from the start again. What is
     /// carried over must keep the path's estimate but sample the new counters.
     #[test]
