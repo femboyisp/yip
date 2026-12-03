@@ -3050,6 +3050,15 @@ impl PeerManager {
                                 }
                             }
                         }
+                        for d in epochs.tick_previous(now_ms) {
+                            if relay {
+                                if let Some(w) = self.relay_wrap(i, d.bytes) {
+                                    self.tick_egress.push(w);
+                                }
+                            } else {
+                                self.tick_egress.push(d);
+                            }
+                        }
                         PeerSessionState::Established(epochs)
                     }
                     other => other,
@@ -3224,6 +3233,15 @@ impl PeerManager {
                             }
                         } else {
                             self.tick_egress.extend(pkts.iter().cloned());
+                        }
+                    }
+                    for d in epochs.tick_previous(now_ms) {
+                        if relay {
+                            if let Some(w) = self.relay_wrap(i, d.bytes) {
+                                self.tick_egress.push(w);
+                            }
+                        } else {
+                            self.tick_egress.push(d);
                         }
                     }
                     PeerSessionState::Established(epochs)

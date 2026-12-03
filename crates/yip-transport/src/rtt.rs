@@ -108,6 +108,20 @@ impl RttEstimator {
     }
 
     /// Forget everything, e.g. when the peer's address changes.
+    /// The estimate to start a new counter space with, such as a rekeyed
+    /// session numbering its packets from the start again: what is known
+    /// about the path (smoothed estimate, minimums), none of the old
+    /// counters, which would hide every sample of the new ones.
+    pub fn for_new_counters(&self) -> Self {
+        Self {
+            estimate: self.estimate,
+            min_current: self.min_current,
+            min_previous: self.min_previous,
+            window_start_ms: self.window_start_ms,
+            ..Self::new()
+        }
+    }
+
     pub fn reset(&mut self) {
         *self = Self::new();
     }
@@ -158,6 +172,51 @@ fn ceil_ms(v: f64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The minimum of the previous window, and where the current window began,
+    /// come across too.
+    #[test]
+    fn carried_estimate_keeps_its_minimum_windows() {
+        let mut old = RttEstimator::new();
+        old.on_send(1, 19_950);
+        old.on_feedback(1, 20_000); // window starts at 20 s, minimum 50
+        old.on_send(2, 30_900);
+        old.on_feedback(2, 31_000); // next window from 31 s: 100, 50 before it
+        assert_eq!(old.min_ms(), Some(50));
+
+        let mut new = old.for_new_counters();
+        assert_eq!(new.min_ms(), Some(50), "the previous window's minimum");
+        new.on_send(1, 32_000);
+        new.on_feedback(1, 32_080);
+        assert_eq!(
+            new.min_ms(),
+            Some(50),
+            "still inside the window begun at 31 s"
+        );
+    }
+
+    /// A rekeyed session numbers its packets from the start again. What is
+    /// carried over must keep the path's estimate but sample the new counters.
+    #[test]
+    fn carried_estimate_samples_a_new_counter_space() {
+        let mut old = RttEstimator::new();
+        for c in 1..=500u64 {
+            old.on_send(10_000 + c, c);
+        }
+        old.on_feedback(10_400, 450);
+        let before = old.srtt_ms().unwrap();
+        assert_eq!(before, 50);
+
+        let mut new = old.for_new_counters();
+        assert_eq!(new.srtt_ms(), Some(before), "the estimate comes across");
+        assert_eq!(new.min_ms(), old.min_ms(), "so do the minimums");
+        new.on_send(1, 1_000);
+        new.on_feedback(1, 1_090);
+        assert!(
+            new.srtt_ms().unwrap() > before,
+            "a sample from the new counters is taken"
+        );
+    }
 
     /// A report from a peer that has received nothing names counter 0.
     #[test]

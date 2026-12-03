@@ -387,6 +387,12 @@ pub struct DataPlane {
     /// Reused scratch for TCP SYN MSS clamping on the egress tunnel dispatch hotpath.
     syn_clamp_buf: Vec<u8>,
     reorder_buffer: yip_transport::reorder::ReorderBuffer,
+    /// Set on an epoch a rekey has superseded: its inner packets go out
+    /// unordered, for the current epoch's reorder buffer to place.
+    reorder_passthrough: bool,
+    /// The superseded epoch still waits on repairs, so gaps it left in the
+    /// (shared) reorder buffer deserve a full repair hold.
+    held_for_previous: bool,
     /// Feedback round trip to the peer.
     rtt: RttEstimator,
     /// Minimum gap before the next loss-triggered feedback report.
@@ -681,6 +687,8 @@ impl DataPlane {
             wire_payload_scratch: Vec::new(),
             syn_clamp_buf: Vec::new(),
             reorder_buffer: yip_transport::reorder::ReorderBuffer::default(),
+            reorder_passthrough: false,
+            held_for_previous: false,
             rtt: RttEstimator::new(),
             gap_feedback_interval_ms: MIN_GAP_FEEDBACK_INTERVAL_MS,
             reported_missing: BTreeSet::new(),
@@ -781,6 +789,59 @@ impl DataPlane {
     /// Keep what `old`, the previous epoch, knew of the peer's shards.
     pub fn inherit_peer_shards(&mut self, old: &Self) {
         self.peer_shards = old.peer_shards;
+    }
+
+    /// Take over from the epoch a rekey supersedes. Keys change; the path and
+    /// the inner flows do not. The reorder buffer comes across with whatever
+    /// the old epoch holds behind a gap, so the new epoch's packets queue
+    /// behind it instead of overtaking it (TCP would take the overtaken window
+    /// for lost, #312), and the round-trip estimate comes across so holds and
+    /// protection are sized to the path from the first packet.
+    pub fn adopt_path_state(&mut self, old: &mut Self) {
+        self.inherit_peer_shards(old);
+        std::mem::swap(&mut self.reorder_buffer, &mut old.reorder_buffer);
+        self.rtt = old.rtt.for_new_counters();
+        old.reorder_passthrough = true;
+        self.held_for_previous = false;
+        self.set_held_for_previous(old.has_outstanding_repairs());
+    }
+
+    /// The tick of an epoch a rekey has superseded: only ask for repairs of
+    /// what it is still missing, so gaps it left behind get filled.
+    pub fn tick_feedback(&mut self, now_ms: u64) -> Option<&[yip_io::poll::EgressDatagram]> {
+        if now_ms.saturating_sub(self.last_feedback_ms) >= self.gap_feedback_interval_ms
+            && self.detector.has_expired_pending(now_ms)
+            && self.emit_feedback_into_scratch(now_ms)
+        {
+            Some(&self.tick_scratch)
+        } else {
+            None
+        }
+    }
+
+    /// Whether this epoch still waits on repairs for something it has seen.
+    pub fn has_outstanding_repairs(&self) -> bool {
+        self.detector.has_outstanding()
+    }
+
+    /// See [`Self::held_for_previous`].
+    pub fn set_held_for_previous(&mut self, held: bool) {
+        if self.held_for_previous != held {
+            self.held_for_previous = held;
+            self.refresh_reorder_hold();
+        }
+    }
+
+    /// Place inner packets another epoch decoded (see [`Self::adopt_path_state`])
+    /// in this epoch's reorder buffer; returns what is now ready for the TUN.
+    pub fn reorder_inner(&mut self, pkts: Vec<Vec<u8>>, now_ms: u64) -> Vec<Vec<u8>> {
+        self.refresh_reorder_hold();
+        let mut out = Vec::with_capacity(pkts.len());
+        for pkt in &pkts {
+            self.reorder_buffer
+                .process(pkt, self.l2, now_ms, |p| out.push(p.to_vec()));
+        }
+        out
     }
 
     /// The type to send data under: steered when the peer has as many shards as
@@ -1121,7 +1182,7 @@ impl DataPlane {
                 let l2 = self.l2;
                 let tun_drained = &mut self.tun_drained;
                 let tun_drained_count = &mut self.tun_drained_count;
-                self.reorder_buffer.process(inner, l2, now_ms, |pkt| {
+                let mut emit = |pkt: &[u8]| {
                     if *tun_drained_count < tun_drained.len() {
                         tun_drained[*tun_drained_count].clear();
                         tun_drained[*tun_drained_count].extend_from_slice(pkt);
@@ -1129,7 +1190,12 @@ impl DataPlane {
                         tun_drained.push(pkt.to_vec());
                     }
                     *tun_drained_count += 1;
-                });
+                };
+                if self.reorder_passthrough {
+                    emit(inner);
+                } else {
+                    self.reorder_buffer.process(inner, l2, now_ms, emit);
+                }
 
                 let has_fb = if (class == FlowClass::Bulk || class == FlowClass::Default)
                     && now_ms.saturating_sub(self.last_feedback_ms) >= self.gap_feedback_interval_ms
@@ -1705,7 +1771,7 @@ impl DataPlane {
     /// Otherwise the hole was lost before the tunnel (or given up on), no repair
     /// is coming, and the inner TCP sender should hear about it promptly.
     fn refresh_reorder_hold(&mut self) {
-        let hold = if self.detector.has_outstanding() {
+        let hold = if self.detector.has_outstanding() || self.held_for_previous {
             self.repair_hold_ms()
         } else {
             yip_transport::reorder::DEFAULT_REORDER_DEADLINE_MS
@@ -2805,6 +2871,42 @@ mod tests {
         a.detector.on_delivered(1);
         a.refresh_reorder_hold();
         assert_eq!(a.reorder_buffer.deadline_ms(), floor, "nothing to wait for");
+    }
+
+    /// After a rekey the new epoch keeps a repair hold for the gaps the old
+    /// one is still waiting on, sized by the round trip it carried over.
+    #[test]
+    fn adopted_epoch_holds_for_the_old_epochs_repairs() {
+        let floor = yip_transport::reorder::DEFAULT_REORDER_DEADLINE_MS;
+        let (mut old, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        old.rtt.on_send(1, 0);
+        feed_report(&mut old, &mut b, 1, vec![], 50);
+        old.detector.on_seen(0, 0);
+        old.detector.on_delivered(0);
+        old.detector.on_seen(2, 0);
+        old.detector.on_delivered(2);
+
+        let (mut new, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        new.adopt_path_state(&mut old);
+        assert_eq!(
+            new.reorder_buffer.deadline_ms(),
+            350 + REPAIR_HOLD_SLACK_MS,
+            "the old epoch still waits on counter 1"
+        );
+        new.set_held_for_previous(false);
+        assert_eq!(
+            new.reorder_buffer.deadline_ms(),
+            floor,
+            "nothing left to wait for"
+        );
+
+        // An old epoch with nothing outstanding leaves no hold behind.
+        let (mut done, mut d) = dataplane_pair(TunnelMode::L3Tun, false);
+        done.rtt.on_send(1, 0);
+        feed_report(&mut done, &mut d, 1, vec![], 50);
+        let (mut next, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        next.adopt_path_state(&mut done);
+        assert_eq!(next.reorder_buffer.deadline_ms(), floor);
     }
 
     /// The hold is capped, and not applied at all past the longest round trip
