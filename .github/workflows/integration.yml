@@ -103,6 +103,7 @@ jobs:
         run: |
           sudo env "PATH=$PATH" ./crates/yip-bench/setup-contenders.sh --check
           sudo env "PATH=$PATH" ./crates/yip-bench/setup-contenders.sh --amneziawg || echo "[note] amneziawg setup skipped"
+          sudo env "PATH=$PATH" ./crates/yip-bench/setup-contenders.sh --udpspeeder || echo "[note] udpspeeder setup skipped"
           ./crates/yip-bench/setup-contenders.sh --check
       - name: Build test binaries
         run: cargo test -p yip-bench --test netem_bench --no-run --message-format=json | tee /tmp/netem-build.json
