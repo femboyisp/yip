@@ -13,6 +13,9 @@
 //!   number, so it cannot overtake egress already handed to workers.
 //! - TUN out (16): ordered → TUN writer → ordered. When none is free the
 //!   ordered stage stops taking inbound batches, which backs up to the socket.
+//!   Output of a single `on_udp`/`drain_tun` call that outgrows the free
+//!   slots is spilled in order rather than waited for, so ticks and the
+//!   outbound path keep running while the TUN device is stuck.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -28,7 +31,7 @@ use super::io_threads::{
 use super::order::InOrder;
 use super::waker::Waker;
 use super::work::{spawn_worker, StageWork, WorkerRings};
-use crate::poll::{set_nonblocking, Dispatch, DispatchOut, EgressDatagram};
+use crate::poll::{route_dispatch_out, set_nonblocking, Dispatch, EgressDatagram};
 use crate::spsc::spsc_pair;
 use crate::MAX_WIRE_DATAGRAM;
 
@@ -112,7 +115,11 @@ struct WorkerEnds {
     wake: Arc<Waker>,
 }
 
-/// Slots carrying decoded packets to the TUN writer.
+/// Slots carrying decoded packets to the TUN writer. Never blocks: a packet
+/// that finds no free slot is copied to `spill`, and packets after it follow
+/// it there until slots come back, so order is kept. The ordered stage checks
+/// [`Self::has_room`] (which requires an empty spill) before each `on_udp`
+/// and `drain_tun`, so the spill holds at most one such call's output.
 struct TunOut {
     cur: Option<Box<Batch>>,
     #[expect(
@@ -122,22 +129,49 @@ struct TunOut {
     stash: Vec<Box<Batch>>,
     to_writer: Tx,
     back: Rx,
+    /// Spilled packets back to back; `spill_lens[spill_next..]` are pending.
+    spill: Vec<u8>,
+    spill_lens: Vec<usize>,
+    spill_next: usize,
+    spill_off: usize,
 }
 
 impl TunOut {
+    fn new(slots: usize, to_writer: Tx, back: Rx) -> Self {
+        Self {
+            cur: None,
+            stash: (0..slots).map(|_| Batch::new()).collect(),
+            to_writer,
+            back,
+            spill: Vec::new(),
+            spill_lens: Vec::new(),
+            spill_next: 0,
+            spill_off: 0,
+        }
+    }
+
     fn reclaim(&mut self) {
         while let Some(b) = self.back.pop() {
             self.stash.push(b);
         }
     }
 
-    /// Whether at least one more packet can be queued without waiting.
-    fn has_room(&mut self) -> bool {
-        if self.cur.as_ref().is_some_and(|b| b.count < BATCH_PACKETS) {
-            return true;
+    fn spilled(&self) -> bool {
+        self.spill_next < self.spill_lens.len()
+    }
+
+    /// Whether at least one more packet can go straight into a slot: nothing
+    /// is spilled (after moving what fits) and a slot has room.
+    fn has_room(&mut self) -> io::Result<bool> {
+        self.drain_spill()?;
+        if self.spilled() {
+            return Ok(false);
+        }
+        if self.cur.is_some() {
+            return Ok(true); // a held slot is never full: full slots go at once
         }
         self.reclaim();
-        !self.stash.is_empty()
+        Ok(!self.stash.is_empty())
     }
 
     /// Hand the current slot to the TUN writer if it holds anything.
@@ -149,86 +183,68 @@ impl TunOut {
         Ok(())
     }
 
-    /// Queue one packet, handing full slots over. Waits for the TUN writer to
-    /// return a slot when none is free (only when one `on_udp` result, or a
-    /// `drain_tun` burst, outgrows the room checked beforehand).
-    fn push(&mut self, pkt: &[u8], wake: &Waker, quit: &dyn Fn() -> bool) -> io::Result<()> {
+    /// Put `pkt` in a slot; `false` if no slot is free.
+    fn try_put(&mut self, pkt: &[u8]) -> io::Result<bool> {
+        if self.cur.is_none() {
+            self.reclaim();
+            let Some(mut b) = self.stash.pop() else {
+                return Ok(false);
+            };
+            b.clear();
+            self.cur = Some(b);
+        }
+        let b = self.cur.as_mut().expect("slot held");
+        let pushed = b.push(pkt, UNSPECIFIED);
+        debug_assert!(pushed, "a held slot has room and pkt fits");
+        if b.count == BATCH_PACKETS {
+            self.flush()?;
+        }
+        Ok(true)
+    }
+
+    /// Queue one packet, in order behind anything spilled.
+    fn push(&mut self, pkt: &[u8]) -> io::Result<()> {
         if pkt.len() > MAX_WIRE_DATAGRAM {
             return Ok(()); // no slot can hold it; inner packets are MTU-sized
         }
-        loop {
-            if let Some(b) = self.cur.as_mut() {
-                if b.push(pkt, UNSPECIFIED) {
-                    if b.count == BATCH_PACKETS {
-                        self.flush()?;
-                    }
-                    return Ok(());
+        if self.spilled() || !self.try_put(pkt)? {
+            self.spill.extend_from_slice(pkt);
+            self.spill_lens.push(pkt.len());
+        }
+        Ok(())
+    }
+
+    /// Move spilled packets into slots as far as slots allow.
+    fn drain_spill(&mut self) -> io::Result<()> {
+        if !self.spilled() {
+            return Ok(());
+        }
+        let spill = std::mem::take(&mut self.spill);
+        let mut res = Ok(());
+        while self.spill_next < self.spill_lens.len() {
+            let len = self.spill_lens[self.spill_next];
+            match self.try_put(&spill[self.spill_off..self.spill_off + len]) {
+                Ok(true) => {
+                    self.spill_next += 1;
+                    self.spill_off += len;
                 }
-                self.flush()?;
-            }
-            loop {
-                self.reclaim();
-                if let Some(mut b) = self.stash.pop() {
-                    b.clear();
-                    self.cur = Some(b);
+                Ok(false) => break,
+                Err(e) => {
+                    res = Err(e);
                     break;
                 }
-                if quit() {
-                    return Ok(()); // shutting down: the packet goes with the pipeline
-                }
-                wake.wait(STARVED_WAIT_MS, || !self.back.is_empty())?;
             }
         }
-    }
-}
-
-/// Copy `DispatchOut` datagrams into `fb` using recycled buffers, as `drain_udp` does.
-fn copy_udp(pkts: &[EgressDatagram], fb: &mut Vec<EgressDatagram>, pool: &mut Vec<EgressDatagram>) {
-    for s in pkts {
-        let mut slot = pool.pop().unwrap_or_else(|| EgressDatagram {
-            fate: s.fate,
-            dst: s.dst,
-            bytes: Vec::with_capacity(MAX_WIRE_DATAGRAM),
-        });
-        slot.fate = s.fate;
-        slot.dst = s.dst;
-        slot.bytes.clear();
-        slot.bytes.extend_from_slice(&s.bytes);
-        fb.push(slot);
-    }
-}
-
-/// Route one `on_udp` result exactly as `drain_udp` does: TUN packets to the
-/// TUN writer in order, UDP into the outbound feedback.
-fn route(
-    out: DispatchOut<'_>,
-    tun: &mut TunOut,
-    fb: &mut Vec<EgressDatagram>,
-    pool: &mut Vec<EgressDatagram>,
-    wake: &Waker,
-    quit: &dyn Fn() -> bool,
-) -> io::Result<()> {
-    match out {
-        DispatchOut::None => {}
-        DispatchOut::Tun(inner) => tun.push(inner, wake, quit)?,
-        DispatchOut::Udp(pkts) => copy_udp(pkts, fb, pool),
-        DispatchOut::Both(inner, pkts) => {
-            tun.push(inner, wake, quit)?;
-            copy_udp(pkts, fb, pool);
+        self.spill = spill;
+        if !self.spilled() {
+            // Keep the capacity for the next overflow.
+            self.spill.clear();
+            self.spill_lens.clear();
+            self.spill_next = 0;
+            self.spill_off = 0;
         }
-        DispatchOut::TunBatch(batch) => {
-            for pkt in batch {
-                tun.push(pkt, wake, quit)?;
-            }
-        }
-        DispatchOut::TunBatchThenUdp(batch, pkts) => {
-            for pkt in batch {
-                tun.push(pkt, wake, quit)?;
-            }
-            copy_udp(pkts, fb, pool);
-        }
+        res
     }
-    Ok(())
 }
 
 /// State and ring ends of the ordered stage (the calling thread).
@@ -393,12 +409,7 @@ impl Ordered {
 
     /// Inbound batches, in sequence, through `on_udp`; pauses at a datagram
     /// boundary while the TUN writer has no free room.
-    fn deliver_inbound<D: Dispatch>(
-        &mut self,
-        d: &mut D,
-        now_ms: u64,
-        quit: &dyn Fn() -> bool,
-    ) -> io::Result<bool> {
+    fn deliver_inbound<D: Dispatch>(&mut self, d: &mut D, now_ms: u64) -> io::Result<bool> {
         let mut any = false;
         loop {
             let (b, mut i) = match self.in_cur.take() {
@@ -409,20 +420,25 @@ impl Ordered {
                 },
             };
             while i < b.count {
-                if !self.tun.has_room() {
+                if !self.tun.has_room()? {
                     self.in_cur = Some((b, i));
                     return Ok(any);
                 }
                 any = true;
                 let out = d.on_udp(b.srcs[i], b.packet(i), now_ms, &mut self.fb);
-                route(
+                let tun = &mut self.tun;
+                let mut res = Ok(());
+                route_dispatch_out(
                     out,
-                    &mut self.tun,
+                    |pkt| {
+                        if res.is_ok() {
+                            res = tun.push(pkt);
+                        }
+                    },
                     &mut self.fb,
                     &mut self.pool,
-                    &self.wake,
-                    quit,
-                )?;
+                );
+                res?;
                 i += 1;
             }
             put(&self.udp_free, b, "UDP reader free ring full")?;
@@ -430,13 +446,13 @@ impl Ordered {
     }
 
     /// `Dispatch::drain_tun` output to the TUN writer, in order.
-    fn drain_tun<D: Dispatch>(&mut self, d: &mut D, quit: &dyn Fn() -> bool) -> io::Result<()> {
-        if !self.tun.has_room() {
+    fn drain_tun<D: Dispatch>(&mut self, d: &mut D) -> io::Result<()> {
+        if !self.tun.has_room()? {
             return Ok(()); // left in `d` until the TUN writer catches up
         }
         d.drain_tun(&mut self.tun_drained);
         for pkt in self.tun_drained.drain(..) {
-            self.tun.push(&pkt, &self.wake, quit)?;
+            self.tun.push(&pkt)?;
         }
         Ok(())
     }
@@ -468,7 +484,7 @@ impl Ordered {
             busy |= self.forward_inbound()?;
             busy |= self.plan_outbound(d, now_ms)?;
             busy |= self.collect()?;
-            busy |= self.deliver_inbound(d, now_ms, &quit)?;
+            busy |= self.deliver_inbound(d, now_ms)?;
             busy |= self.flush_feedback()?;
 
             let now = Instant::now();
@@ -481,7 +497,8 @@ impl Ordered {
                 next_tick = now + TICK;
                 busy |= self.flush_feedback()?;
             }
-            self.drain_tun(d, &quit)?;
+            self.drain_tun(d)?;
+            self.tun.drain_spill()?;
             self.tun.flush()?;
             busy |= self.release_outbound()?;
 
@@ -492,7 +509,11 @@ impl Ordered {
                     .unwrap_or(10)
                     .min(10);
                 // Writers return slots without waking us: poll for them.
-                if self.in_cur.is_some() || !self.fb.is_empty() || self.at_udp_writer > 0 {
+                if self.in_cur.is_some()
+                    || self.tun.spilled()
+                    || !self.fb.is_empty()
+                    || self.at_udp_writer > 0
+                {
                     timeout = timeout.min(STARVED_WAIT_MS);
                 }
                 if timeout > 0 {
@@ -642,12 +663,7 @@ pub fn run_pipeline<D: Dispatch>(
         at_udp_writer: 0,
         fb: Vec::with_capacity(BATCH_PACKETS * 4),
         pool: Vec::with_capacity(RECYCLE_CAP),
-        tun: TunOut {
-            cur: None,
-            stash: (0..TUN_OUT_SLOTS).map(|_| Batch::new()).collect(),
-            to_writer: tun_writer,
-            back: tun_written,
-        },
+        tun: TunOut::new(TUN_OUT_SLOTS, tun_writer, tun_written),
         tun_drained: Vec::new(),
     };
     let res = ordered.run(d, &threads);
@@ -662,7 +678,7 @@ mod tests {
     use crate::poll::{run_poll, DispatchOut, EgressDatagram};
     use std::net::{SocketAddr, UdpSocket};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
@@ -810,6 +826,7 @@ mod tests {
         fate: u16,
         /// Every datagram `on_udp` was given, in order.
         seen: Arc<Mutex<Vec<Vec<u8>>>>,
+        udp_calls: Arc<AtomicUsize>,
         /// When each tick ran.
         ticks: Arc<Mutex<Vec<Instant>>>,
         /// `run_poll` only returns on an error: once set, `tick` emits a
@@ -824,6 +841,7 @@ mod tests {
                 buf: Vec::new(),
                 fate: 0,
                 seen: Arc::default(),
+                udp_calls: Arc::default(),
                 ticks: Arc::default(),
                 quit: Arc::default(),
             }
@@ -839,6 +857,7 @@ mod tests {
             _out: &mut Vec<EgressDatagram>,
         ) -> DispatchOut<'_> {
             self.seen.lock().unwrap().push(dg.to_vec());
+            self.udp_calls.fetch_add(1, Ordering::SeqCst);
             self.buf.clear();
             self.buf.extend_from_slice(dg);
             DispatchOut::Tun(&self.buf)
@@ -953,14 +972,152 @@ mod tests {
     /// Packets either side may be ahead of what has come out.
     const WINDOW: usize = 64;
 
+    /// What the exchange script needs from its Dispatch.
+    trait Scripted: Dispatch + Send + 'static {
+        fn make(peer: SocketAddr) -> Self;
+        /// `on_udp` calls so far.
+        fn udp_calls(&self) -> Arc<AtomicUsize>;
+        fn quit(&self) -> Arc<AtomicBool>;
+        /// TUN packets and peer datagrams `n` inbound and `n` TUN packets yield.
+        fn expected(n: usize) -> (usize, usize);
+    }
+
+    impl Scripted for Echo {
+        fn make(peer: SocketAddr) -> Self {
+            Echo::new(peer)
+        }
+        fn udp_calls(&self) -> Arc<AtomicUsize> {
+            self.udp_calls.clone()
+        }
+        fn quit(&self) -> Arc<AtomicBool> {
+            self.quit.clone()
+        }
+        fn expected(n: usize) -> (usize, usize) {
+            (n, n)
+        }
+    }
+
+    /// Copy of `p` with its tag byte replaced.
+    fn retag(tag: u8, p: &[u8]) -> Vec<u8> {
+        let mut v = p.to_vec();
+        v[0] = tag;
+        v
+    }
+
+    /// UDP reply `Cycler` makes from `dg`. Padded past any `payload` length:
+    /// `flush_tx` coalesces same-length datagrams to one destination into one
+    /// GSO run, which can reorder them within a send burst, and bursts are
+    /// grouped differently in `run_poll` and the pipeline. Disjoint lengths
+    /// keep replies and echoes from ever sharing a run.
+    fn reply(dg: &[u8]) -> Vec<u8> {
+        let mut v = retag(b'R', dg);
+        v.resize(dg.len() + 400, 0xEE);
+        v
+    }
+
+    /// Returns every `DispatchOut` variant in turn from `on_udp`; TUN packets
+    /// go to the peer as `Echo` sends them.
+    struct Cycler {
+        peer: SocketAddr,
+        n: usize,
+        one: Vec<u8>,
+        many: Vec<Vec<u8>>,
+        udp: Vec<EgressDatagram>,
+        udp_calls: Arc<AtomicUsize>,
+        quit: Arc<AtomicBool>,
+    }
+
+    /// Per variant in `Cycler`'s order: TUN packets and UDP datagrams.
+    const CYCLE: [(usize, usize); 6] = [(0, 0), (1, 0), (0, 1), (1, 1), (2, 0), (2, 1)];
+
+    impl Dispatch for Cycler {
+        fn on_udp(
+            &mut self,
+            _src: SocketAddr,
+            dg: &[u8],
+            _now_ms: u64,
+            _out: &mut Vec<EgressDatagram>,
+        ) -> DispatchOut<'_> {
+            self.udp_calls.fetch_add(1, Ordering::SeqCst);
+            let k = self.n % CYCLE.len();
+            self.n += 1;
+            self.one = dg.to_vec();
+            self.many = vec![dg.to_vec(), retag(b'V', dg)];
+            self.udp = vec![EgressDatagram {
+                fate: k as u16,
+                dst: self.peer,
+                bytes: reply(dg),
+            }];
+            match k {
+                0 => DispatchOut::None,
+                1 => DispatchOut::Tun(&self.one),
+                2 => DispatchOut::Udp(&self.udp),
+                3 => DispatchOut::Both(&self.one, &self.udp),
+                4 => DispatchOut::TunBatch(&self.many),
+                _ => DispatchOut::TunBatchThenUdp(&self.many, &self.udp),
+            }
+        }
+
+        fn on_tun(&mut self, inner: &[u8], _now_ms: u64, out: &mut Vec<EgressDatagram>) {
+            out.push(EgressDatagram {
+                fate: 7,
+                dst: self.peer,
+                bytes: inner.to_vec(),
+            });
+        }
+
+        fn tick(&mut self, _now_ms: u64, out: &mut Vec<EgressDatagram>) {
+            if self.quit.load(Ordering::SeqCst) {
+                out.push(EgressDatagram {
+                    fate: 0,
+                    dst: "[::1]:9".parse().unwrap(),
+                    bytes: vec![0],
+                });
+            }
+        }
+    }
+
+    impl Scripted for Cycler {
+        fn make(peer: SocketAddr) -> Self {
+            Self {
+                peer,
+                n: 0,
+                one: Vec::new(),
+                many: Vec::new(),
+                udp: Vec::new(),
+                udp_calls: Arc::default(),
+                quit: Arc::default(),
+            }
+        }
+        fn udp_calls(&self) -> Arc<AtomicUsize> {
+            self.udp_calls.clone()
+        }
+        fn quit(&self) -> Arc<AtomicBool> {
+            self.quit.clone()
+        }
+        fn expected(n: usize) -> (usize, usize) {
+            let (tun, udp) = (0..n).fold((0, 0), |(t, u), i| {
+                let (dt, du) = CYCLE[i % CYCLE.len()];
+                (t + dt, u + du)
+            });
+            (tun, n + udp)
+        }
+    }
+
+    /// Peer datagrams carrying `tag`, in arrival order.
+    fn with_tag(peer: &[Vec<u8>], tag: u8) -> Vec<Vec<u8>> {
+        peer.iter().filter(|p| p[0] == tag).cloned().collect()
+    }
+
     /// Feed `EXCHANGE` datagrams and TUN packets, interleaved, and return the
     /// TUN byte stream and the peer's datagram sequence.
-    fn scripted_exchange(engine: Engine) -> (Vec<u8>, Vec<Vec<u8>>) {
+    fn scripted_exchange<D: Scripted>(engine: Engine) -> (Vec<u8>, Vec<Vec<u8>>) {
         let rig = Rig::new();
-        let echo = Echo::new(rig.peer.local_addr().unwrap());
-        let quit = echo.quit.clone();
+        let d = D::make(rig.peer.local_addr().unwrap());
+        let (calls, quit) = (d.udp_calls(), d.quit());
+        let (want_tun, want_peer) = D::expected(EXCHANGE);
         let is_poll = matches!(engine, Engine::Poll);
-        let run = start(engine, &rig, echo, quit);
+        let run = start(engine, &rig, d, quit);
         let deadline = Instant::now() + Duration::from_secs(30);
         let (mut tun_got, mut peer_got) = (Vec::new(), Vec::new());
         for i in 0..EXCHANGE {
@@ -969,14 +1126,15 @@ mod tests {
             loop {
                 rig.recv_peer(&mut peer_got);
                 rig.recv_tun(&mut tun_got);
-                if i + 1 - tun_got.len().min(peer_got.len()) <= WINDOW {
+                let echoed = peer_got.iter().filter(|p| p[0] == b'T').count();
+                if i + 1 - calls.load(Ordering::SeqCst).min(echoed) <= WINDOW {
                     break;
                 }
                 assert!(Instant::now() < deadline, "exchange stalled at {i}");
                 rig.wait_readable(50);
             }
         }
-        while tun_got.len() < EXCHANGE || peer_got.len() < EXCHANGE {
+        while tun_got.len() < want_tun || peer_got.len() < want_peer {
             assert!(
                 Instant::now() < deadline,
                 "exchange incomplete: tun {} peer {}",
@@ -993,13 +1151,15 @@ mod tests {
         } else {
             res.unwrap();
         }
+        assert_eq!(tun_got.len(), want_tun);
+        assert_eq!(peer_got.len(), want_peer);
         (tun_got.concat(), peer_got)
     }
 
     #[test]
     fn pipeline_matches_run_poll_for_a_scripted_exchange() {
-        let (poll_tun, poll_peer) = scripted_exchange(Engine::Poll);
-        let (pipe_tun, pipe_peer) = scripted_exchange(pass_through(3));
+        let (poll_tun, poll_peer) = scripted_exchange::<Echo>(Engine::Poll);
+        let (pipe_tun, pipe_peer) = scripted_exchange::<Echo>(pass_through(3));
         let want_tun: Vec<u8> = (0..EXCHANGE).flat_map(|i| payload(b'U', i)).collect();
         let want_peer: Vec<Vec<u8>> = (0..EXCHANGE).map(|i| payload(b'T', i)).collect();
         assert!(
@@ -1017,6 +1177,49 @@ mod tests {
         assert!(
             pipe_peer == poll_peer,
             "pipeline peer stream differs from run_poll"
+        );
+    }
+
+    /// Every `DispatchOut` variant routes as `drain_udp` routes it. The peer
+    /// stream mixes two directions whose interleaving is timing (in
+    /// `run_poll` too), so each direction's subsequence is compared.
+    #[test]
+    fn pipeline_matches_run_poll_for_every_dispatch_out_variant() {
+        let (poll_tun, poll_peer) = scripted_exchange::<Cycler>(Engine::Poll);
+        let (pipe_tun, pipe_peer) = scripted_exchange::<Cycler>(pass_through(3));
+        assert!(
+            pipe_tun == poll_tun,
+            "pipeline TUN stream differs from run_poll"
+        );
+        for tag in *b"TR" {
+            let (poll, pipe) = (with_tag(&poll_peer, tag), with_tag(&pipe_peer, tag));
+            assert!(!poll.is_empty());
+            assert!(
+                pipe == poll,
+                "pipeline peer datagrams tagged {} differ from run_poll",
+                tag as char
+            );
+        }
+        assert_eq!(pipe_peer.len(), poll_peer.len());
+        // run_poll itself did what each variant asks.
+        let want_tun: Vec<u8> = (0..EXCHANGE)
+            .flat_map(|i| {
+                let p = payload(b'U', i);
+                match i % CYCLE.len() {
+                    1 | 3 => p,
+                    4 | 5 => [p.clone(), retag(b'V', &p)].concat(),
+                    _ => Vec::new(),
+                }
+            })
+            .collect();
+        assert!(poll_tun == want_tun, "run_poll TUN stream differs");
+        let want_r: Vec<Vec<u8>> = (0..EXCHANGE)
+            .filter(|i| matches!(i % CYCLE.len(), 2 | 3 | 5))
+            .map(|i| reply(&payload(b'U', i)))
+            .collect();
+        assert!(
+            with_tag(&poll_peer, b'R') == want_r,
+            "run_poll UDP replies differ"
         );
     }
 
@@ -1174,24 +1377,63 @@ mod tests {
 
     #[test]
     fn slow_tun_writer_backpressures_without_loss() {
-        const DATAGRAMS: usize = 10_000;
+        const MAX_SENT: usize = 10_000;
+        /// Datagrams per send burst: well inside the receive buffer below.
+        const BURST: usize = 64;
         let rig = Rig::new();
+        // The kernel default (net.core.rmem_default), so the test does not
+        // depend on the host allowing a large receive buffer.
+        socket2::SockRef::from(&rig.yip)
+            .set_recv_buffer_size(212_992)
+            .unwrap();
         let echo = Echo::new(rig.peer.local_addr().unwrap());
         let seen = echo.seen.clone();
+        let calls = echo.udp_calls.clone();
         let run = start(pass_through(3), &rig, echo, Arc::default());
         let t0 = Instant::now();
-        for i in 0..DATAGRAMS {
-            rig.send_udp(&payload(b'U', i));
+        // The TUN side is not read. Send bursts the socket can hold until one
+        // stays queued while `on_udp` sees nothing new for 100 ms: the
+        // pipeline is full and its reader has stopped.
+        let mut sent = 0usize;
+        loop {
+            assert!(
+                sent < MAX_SENT,
+                "reader never stopped after {sent} datagrams"
+            );
+            for _ in 0..BURST {
+                rig.send_udp(&payload(b'U', sent));
+                sent += 1;
+            }
+            let before = calls.load(Ordering::SeqCst);
+            let waited = Instant::now();
+            let backed_up = loop {
+                if rig.yip_socket_empty() {
+                    break false;
+                }
+                if waited.elapsed() >= Duration::from_millis(100) {
+                    break calls.load(Ordering::SeqCst) == before;
+                }
+                std::thread::yield_now();
+            };
+            if backed_up {
+                break;
+            }
         }
-        // The TUN side is not read for 300 ms.
-        while t0.elapsed() < Duration::from_millis(300) {
+        let stuck_at = calls.load(Ordering::SeqCst);
+        let blocked = Instant::now();
+        while t0.elapsed() < Duration::from_millis(300)
+            || blocked.elapsed() < Duration::from_millis(100)
+        {
             std::thread::yield_now();
         }
-        // The pipeline's slots hold far fewer than DATAGRAMS, so with the TUN
-        // side blocked the rest must still be waiting in the socket.
         assert!(
             !rig.yip_socket_empty(),
             "reader kept reading past backpressure"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            stuck_at,
+            "on_udp ran while the TUN side was blocked"
         );
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut tun_got = Vec::new();
@@ -1213,7 +1455,7 @@ mod tests {
         run.finish().unwrap();
         rig.recv_tun(&mut tun_got);
         let seen = seen.lock().unwrap();
-        assert!(!seen.is_empty());
+        assert!(seen.len() > stuck_at);
         assert!(
             tun_got == *seen,
             "TUN stream differs from what left the socket"
@@ -1223,6 +1465,129 @@ mod tests {
             nums.windows(2).all(|w| w[0] < w[1]),
             "out of order or duplicated"
         );
+    }
+
+    const BURST_PACKETS: usize = 100;
+
+    fn burst_packet(n: u32, j: usize) -> Vec<u8> {
+        let mut v = vec![b'B'];
+        v.extend_from_slice(&n.to_be_bytes());
+        v.extend_from_slice(&(j as u32).to_be_bytes());
+        v.resize(200, j as u8);
+        v
+    }
+
+    /// Each inbound datagram becomes a `TunBatch` of `BURST_PACKETS` packets
+    /// (more than one slot holds); TUN packets go to the peer.
+    struct Burst {
+        peer: SocketAddr,
+        batch: Vec<Vec<u8>>,
+        udp_calls: Arc<AtomicUsize>,
+        ticks: Arc<Mutex<Vec<Instant>>>,
+    }
+
+    impl Dispatch for Burst {
+        fn on_udp(
+            &mut self,
+            _src: SocketAddr,
+            dg: &[u8],
+            _now_ms: u64,
+            _out: &mut Vec<EgressDatagram>,
+        ) -> DispatchOut<'_> {
+            self.udp_calls.fetch_add(1, Ordering::SeqCst);
+            let n = number(dg);
+            self.batch = (0..BURST_PACKETS).map(|j| burst_packet(n, j)).collect();
+            DispatchOut::TunBatch(&self.batch)
+        }
+
+        fn on_tun(&mut self, inner: &[u8], _now_ms: u64, out: &mut Vec<EgressDatagram>) {
+            out.push(EgressDatagram {
+                fate: 0,
+                dst: self.peer,
+                bytes: inner.to_vec(),
+            });
+        }
+
+        fn tick(&mut self, _now_ms: u64, _out: &mut Vec<EgressDatagram>) {
+            self.ticks.lock().unwrap().push(Instant::now());
+        }
+    }
+
+    #[test]
+    fn a_stuck_tun_does_not_stall_ticks_or_outbound() {
+        const DATAGRAMS: usize = 50;
+        const UPLOAD: usize = 20;
+        let rig = Rig::new();
+        let burst = Burst {
+            peer: rig.peer.local_addr().unwrap(),
+            batch: Vec::new(),
+            udp_calls: Arc::default(),
+            ticks: Arc::default(),
+        };
+        let (calls, ticks) = (burst.udp_calls.clone(), burst.ticks.clone());
+        let run = start(pass_through(3), &rig, burst, Arc::default());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for i in 0..DATAGRAMS {
+            rig.send_udp(&payload(b'U', i));
+        }
+        // The TUN side is not read: DATAGRAMS * BURST_PACKETS packets are far
+        // more than the TUN-out slots and the socket buffer hold.
+        while calls.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "no datagram reached on_udp");
+            std::thread::yield_now();
+        }
+        let t0 = Instant::now();
+        let mut peer_got = Vec::new();
+        for j in 0..UPLOAD {
+            rig.send_tun(&payload(b'T', j), deadline);
+        }
+        while peer_got.len() < UPLOAD {
+            assert!(
+                Instant::now() < t0 + Duration::from_secs(5),
+                "outbound stalled while the TUN was blocked: {} of {UPLOAD}",
+                peer_got.len()
+            );
+            poll_in(&[rig.peer.as_raw_fd()], 50);
+            rig.recv_peer(&mut peer_got);
+        }
+        while t0.elapsed() < Duration::from_millis(250) {
+            std::thread::yield_now();
+        }
+        let in_window = ticks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&t| t >= t0 && t - t0 <= Duration::from_millis(200))
+            .count();
+        assert!(
+            in_window >= 10,
+            "{in_window} ticks in 200 ms while the TUN was blocked"
+        );
+        assert!(
+            calls.load(Ordering::SeqCst) < DATAGRAMS,
+            "the TUN was never blocked"
+        );
+        let want: Vec<Vec<u8>> = (0..DATAGRAMS as u32)
+            .flat_map(|n| (0..BURST_PACKETS).map(move |j| burst_packet(n, j)))
+            .collect();
+        let mut tun_got = Vec::new();
+        while tun_got.len() < want.len() {
+            assert!(
+                Instant::now() < deadline,
+                "TUN drained only {} of {}",
+                tun_got.len(),
+                want.len()
+            );
+            poll_in(&[rig.tun_test.as_raw_fd()], 50);
+            rig.recv_tun(&mut tun_got);
+        }
+        run.finish().unwrap();
+        rig.recv_tun(&mut tun_got);
+        assert!(
+            tun_got == want,
+            "TUN stream lost, duplicated or reordered packets"
+        );
+        assert!(peer_got == (0..UPLOAD).map(|j| payload(b'T', j)).collect::<Vec<_>>());
     }
 
     #[test]

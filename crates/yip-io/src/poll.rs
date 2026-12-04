@@ -180,61 +180,13 @@ fn drain_udp(
         }
         for i in 0..n {
             let dg = &bufs[i][..lens[i]];
-            match d.on_udp(srcs[i], dg, now_ms, tx) {
-                DispatchOut::None => {}
-                DispatchOut::Tun(inner) => write_to_tun(tun_fd, inner, vnet_hdr, coalescer),
-                DispatchOut::Udp(pkts) => {
-                    for s in pkts {
-                        let mut slot = gso.recycle.pop().unwrap_or_else(|| EgressDatagram {
-                            fate: s.fate,
-                            dst: s.dst,
-                            bytes: Vec::with_capacity(crate::MAX_WIRE_DATAGRAM),
-                        });
-                        slot.fate = s.fate;
-                        slot.dst = s.dst;
-                        slot.bytes.clear();
-                        slot.bytes.extend_from_slice(&s.bytes);
-                        tx.push(slot);
-                    }
-                }
-                DispatchOut::Both(inner, pkts) => {
-                    write_to_tun(tun_fd, inner, vnet_hdr, coalescer);
-                    for s in pkts {
-                        let mut slot = gso.recycle.pop().unwrap_or_else(|| EgressDatagram {
-                            fate: s.fate,
-                            dst: s.dst,
-                            bytes: Vec::with_capacity(crate::MAX_WIRE_DATAGRAM),
-                        });
-                        slot.fate = s.fate;
-                        slot.dst = s.dst;
-                        slot.bytes.clear();
-                        slot.bytes.extend_from_slice(&s.bytes);
-                        tx.push(slot);
-                    }
-                }
-                DispatchOut::TunBatch(batch) => {
-                    for pkt in batch {
-                        write_to_tun(tun_fd, pkt, vnet_hdr, coalescer);
-                    }
-                }
-                DispatchOut::TunBatchThenUdp(batch, pkts) => {
-                    for pkt in batch {
-                        write_to_tun(tun_fd, pkt, vnet_hdr, coalescer);
-                    }
-                    for s in pkts {
-                        let mut slot = gso.recycle.pop().unwrap_or_else(|| EgressDatagram {
-                            fate: s.fate,
-                            dst: s.dst,
-                            bytes: Vec::with_capacity(crate::MAX_WIRE_DATAGRAM),
-                        });
-                        slot.fate = s.fate;
-                        slot.dst = s.dst;
-                        slot.bytes.clear();
-                        slot.bytes.extend_from_slice(&s.bytes);
-                        tx.push(slot);
-                    }
-                }
-            }
+            let out = d.on_udp(srcs[i], dg, now_ms, tx);
+            route_dispatch_out(
+                out,
+                |inner| write_to_tun(tun_fd, inner, vnet_hdr, coalescer),
+                tx,
+                &mut gso.recycle,
+            );
         }
         flush_tx(udp_fd, tx, gso)?; // send any UDP replies for this recv burst
         d.recycle(&mut gso.recycle);
@@ -248,6 +200,57 @@ fn drain_udp(
         }
     }
     Ok(())
+}
+
+/// Route one [`Dispatch::on_udp`] result: inner packets go to `tun` in order,
+/// datagrams are copied onto `tx` (TUN first where a variant has both).
+/// Shared by [`drain_udp`] and the pipeline's ordered stage.
+pub(crate) fn route_dispatch_out(
+    out: DispatchOut<'_>,
+    mut tun: impl FnMut(&[u8]),
+    tx: &mut Vec<EgressDatagram>,
+    recycle: &mut Vec<EgressDatagram>,
+) {
+    match out {
+        DispatchOut::None => {}
+        DispatchOut::Tun(inner) => tun(inner),
+        DispatchOut::Udp(pkts) => copy_egress(pkts, tx, recycle),
+        DispatchOut::Both(inner, pkts) => {
+            tun(inner);
+            copy_egress(pkts, tx, recycle);
+        }
+        DispatchOut::TunBatch(batch) => {
+            for pkt in batch {
+                tun(pkt);
+            }
+        }
+        DispatchOut::TunBatchThenUdp(batch, pkts) => {
+            for pkt in batch {
+                tun(pkt);
+            }
+            copy_egress(pkts, tx, recycle);
+        }
+    }
+}
+
+/// Copy `pkts` onto `tx`, reusing buffers from `recycle` where it has any.
+fn copy_egress(
+    pkts: &[EgressDatagram],
+    tx: &mut Vec<EgressDatagram>,
+    recycle: &mut Vec<EgressDatagram>,
+) {
+    for s in pkts {
+        let mut slot = recycle.pop().unwrap_or_else(|| EgressDatagram {
+            fate: s.fate,
+            dst: s.dst,
+            bytes: Vec::with_capacity(crate::MAX_WIRE_DATAGRAM),
+        });
+        slot.fate = s.fate;
+        slot.dst = s.dst;
+        slot.bytes.clear();
+        slot.bytes.extend_from_slice(&s.bytes);
+        tx.push(slot);
+    }
 }
 
 /// Write a decoded inner packet destined for TUN. With `vnet_hdr` active,
