@@ -154,7 +154,14 @@ pub struct Transport {
     /// The latest classified packet was a TCP SYN or SYN-ACK; its object gets
     /// [`HANDSHAKE_REPAIRS`] repair symbols at least.
     handshake: bool,
+    /// The latest classified packet belongs to a young TCP connection: it gets
+    /// [`HANDSHAKE_REPAIRS`] too while the link shows loss.
+    young_tcp: bool,
 }
+
+/// Measured loss, averaged, above which a young TCP connection's packets get
+/// the handshake's protection.
+const YOUNG_TCP_MIN_LOSS: f32 = 0.0025;
 
 /// Repair symbols a TCP SYN or SYN-ACK is sent with at least, whatever the
 /// link is doing: three copies in all, so 10% random loss drops one in a
@@ -175,6 +182,7 @@ impl Transport {
             symbol_size,
             now_ms: 0,
             handshake: false,
+            young_tcp: false,
         }
     }
 
@@ -261,14 +269,24 @@ impl Transport {
     pub fn classify(&mut self, inner: &[u8], l2: bool, now_ms: u64) -> FlowClass {
         self.now_ms = now_ms;
         self.handshake = is_tcp_handshake(inner, l2);
-        self.classifier.classify(inner, l2, now_ms)
+        let class = self.classifier.classify(inner, l2, now_ms);
+        self.young_tcp = self.classifier.young_tcp();
+        class
+    }
+
+    /// Whether any class has measured loss on the link (see [`YOUNG_TCP_MIN_LOSS`]).
+    fn link_shows_loss(&self) -> bool {
+        self.controllers
+            .iter()
+            .any(|c| c.is_initialized() && c.ewma_loss() >= YOUNG_TCP_MIN_LOSS)
     }
 
     /// Repair symbols for the next object of `class`, raised for a TCP
     /// handshake segment (see [`HANDSHAKE_REPAIRS`]).
     fn next_repairs(&mut self, class: FlowClass, source: u32) -> u32 {
         let repair = self.controllers[class_index(class)].next_repair_count(source, self.now_ms);
-        if std::mem::take(&mut self.handshake) {
+        let young = std::mem::take(&mut self.young_tcp) && self.link_shows_loss();
+        if std::mem::take(&mut self.handshake) || young {
             repair.max(HANDSHAKE_REPAIRS)
         } else {
             repair
@@ -453,6 +471,55 @@ mod tests {
         p.extend_from_slice(&[0xff, 0xff, 0, 0, 0, 0]);
         p.resize(usize::from(total), 0xaa);
         p
+    }
+
+    /// A TCP connection's first packets are as costly to lose as its SYN: with
+    /// nothing sent after them the tunnel cannot see the gap, and the inner
+    /// TCP's retransmission timeout leaves it crawling (#312). While the link
+    /// shows loss they go out three times; later packets and clean links are
+    /// unaffected.
+    #[test]
+    fn young_tcp_connections_get_copies_while_the_link_is_lossy() {
+        let data = tcp_with_flags(0x18, 37);
+
+        let mut clean = Transport::new(vec![], 1200);
+        let class = clean.classify(&data, false, 0);
+        assert_eq!(
+            clean.encode_scratch_with_class(&[0u8; 80], class).len(),
+            1,
+            "clean link"
+        );
+
+        let mut lossy = Transport::new(vec![], 1200);
+        lossy.observe_loss(FlowClass::Default, 0.05);
+        let mut sizes = Vec::new();
+        for i in 0..20 {
+            let class = lossy.classify(&data, false, i);
+            sizes.push(lossy.encode_scratch_with_class(&[0u8; 80], class).len());
+        }
+        assert!(sizes[..16].iter().all(|&n| n == 3), "first 16: {sizes:?}");
+        assert!(
+            sizes[16..].iter().all(|&n| n < 3),
+            "later packets: {sizes:?}"
+        );
+
+        // Loss measured, and measured to be nil: no copies.
+        let mut measured_clean = Transport::new(vec![], 1200);
+        measured_clean.observe_loss(FlowClass::Default, 0.0);
+        let class = measured_clean.classify(&data, false, 0);
+        let n = measured_clean
+            .encode_scratch_with_class(&[0u8; 80], class)
+            .len();
+        assert_eq!(n, 1, "loss measured at zero");
+
+        // A young UDP flow is not a TCP connection.
+        let mut udp = data.clone();
+        udp[9] = 17;
+        let mut lossy_udp = Transport::new(vec![], 1200);
+        lossy_udp.observe_loss(FlowClass::Default, 0.05);
+        let class = lossy_udp.classify(&udp, false, 0);
+        let n = lossy_udp.encode_scratch_with_class(&[0u8; 80], class).len();
+        assert!(n < 3, "young UDP got {n} symbols");
     }
 
     /// A lost SYN or SYN-ACK costs the inner TCP its 1 s handshake timeout and

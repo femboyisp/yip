@@ -56,7 +56,16 @@ pub struct PolicyRule {
 pub struct Classifier {
     rules: Vec<PolicyRule>,
     flows: FlowTable,
+    /// The latest classified packet belongs to a TCP connection that has seen
+    /// no more than [`YOUNG_TCP_PACKETS`] packets.
+    young_tcp: bool,
 }
+
+/// Packets, both directions, for which a TCP connection counts as young: its
+/// handshake, its first request and its first window. A loss among them that
+/// nothing after it reveals costs the inner TCP a retransmission timeout and
+/// most of its window.
+const YOUNG_TCP_PACKETS: u32 = 16;
 
 struct Parsed {
     dscp: u8,
@@ -69,6 +78,7 @@ impl Classifier {
         Self {
             rules,
             flows: FlowTable::new(1024, 10_000),
+            young_tcp: false,
         }
     }
 
@@ -77,6 +87,7 @@ impl Classifier {
     /// `now_ms` is the current wall-clock time in milliseconds, used by the flow
     /// heuristic.
     pub fn classify(&mut self, inner: &[u8], l2: bool, now_ms: u64) -> FlowClass {
+        self.young_tcp = false;
         // 0. stateless pure TCP ACK detection
         if is_pure_tcp_ack(inner, l2) {
             return FlowClass::Ack;
@@ -103,6 +114,8 @@ impl Classifier {
         if p.key.proto == 6 || p.key.proto == 17 {
             let canonical = p.key.canonical();
             self.flows.observe(&canonical, inner.len(), now_ms);
+            self.young_tcp =
+                p.key.proto == 6 && self.flows.packets(&canonical) <= YOUNG_TCP_PACKETS;
             if let Some(class) = self.flows.classify(&canonical) {
                 return class;
             }
@@ -113,6 +126,12 @@ impl Classifier {
         }
         // 4. default
         FlowClass::Default
+    }
+
+    /// Whether the latest classified packet belongs to a young TCP connection
+    /// (see [`YOUNG_TCP_PACKETS`]).
+    pub fn young_tcp(&self) -> bool {
+        self.young_tcp
     }
 
     /// Observe an ingress packet arriving from a peer to update the bidirectional
