@@ -2,7 +2,7 @@
 
 use std::io;
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{fence, AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub struct Waker {
@@ -25,6 +25,8 @@ impl Waker {
 
     /// Wake the waiter; writes the eventfd only if it is parked.
     pub fn wake(&self) {
+        // Order the producer's ring push before the `parked` read (pairs with `wait`).
+        fence(Ordering::SeqCst);
         if self.parked.swap(false, Ordering::SeqCst) {
             let one: u64 = 1;
             // SAFETY: writes 8 bytes from a live u64 to our own open eventfd.
@@ -53,6 +55,8 @@ impl Waker {
     /// Park until woken, `ready()` is true, or `timeout_ms` elapses.
     pub fn wait(&self, timeout_ms: i32, ready: impl Fn() -> bool) -> io::Result<()> {
         self.parked.store(true, Ordering::SeqCst);
+        // Order the `parked` store before the readiness re-check (pairs with `wake`).
+        fence(Ordering::SeqCst);
         if !ready() {
             let mut pfd = libc::pollfd {
                 fd: self.fd,

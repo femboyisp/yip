@@ -133,7 +133,7 @@ pub enum DispatchOut<'a> {
 // ── internal helpers ──────────────────────────────────────────────────────────
 
 /// Set a file descriptor to non-blocking mode via `fcntl(O_NONBLOCK)`.
-fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+pub(crate) fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     // SAFETY: `fd` is a valid open file descriptor supplied by the caller.
     // `fcntl(F_SETFL, O_NONBLOCK)` is a pure flag-set on the open-file
     // description; it cannot invalidate memory or cause UB.

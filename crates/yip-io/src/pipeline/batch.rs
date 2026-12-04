@@ -75,6 +75,11 @@ impl Batch {
         self.spare.pop().unwrap_or_default()
     }
 
+    /// Take one emptied egress buffer kept by [`Self::clear`], if any.
+    pub fn take_spare(&mut self) -> Option<Vec<u8>> {
+        self.spare.pop()
+    }
+
     /// Append a packet; `false` when the batch is full or `bytes` exceeds
     /// [`MAX_WIRE_DATAGRAM`].
     pub fn push(&mut self, bytes: &[u8], src: SocketAddr) -> bool {
