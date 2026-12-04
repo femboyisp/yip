@@ -64,6 +64,26 @@ fn single_shard_reason(config: &Config) -> Option<&'static str> {
     }
 }
 
+/// Why `pipeline = on` keeps a raw-UDP, single-shard daemon on `run_poll`,
+/// or `None` when the pipeline supports `config`. The pipeline schedules
+/// `tick` differently from `run_poll`, so features that time egress from it
+/// (scheduled junk and cover traffic) or drive the control plane through it
+/// (obfuscation, rendezvous/relay/hole punching, mesh membership) stay on
+/// today's loop, as the design's fallback rule says.
+fn pipeline_unsupported_reason(config: &Config) -> Option<&'static str> {
+    if let Some(reason) = single_shard_reason(config) {
+        Some(reason)
+    } else if config.cover_traffic_ms.is_some() {
+        Some("cover_traffic_ms")
+    } else if config.traffic_defense.preset != yip_obf::TrafficDefensePreset::Off
+        || config.traffic_defense.cover_interval_ms.is_some()
+    {
+        Some("traffic_defense")
+    } else {
+        None
+    }
+}
+
 /// Say once that `pipeline = on` does not apply to the path `config` takes
 /// (`reason`), which keeps running `fallback`. Silent for `off` and `auto`.
 fn note_pipeline_unsupported(config: &Config, reason: &str, fallback: &str) {
@@ -520,10 +540,19 @@ pub fn run(config: Config) -> io::Result<()> {
     // writer and worker threads around this thread's ordered stage). Packet
     // work still runs here; the workers pass batches through untouched.
     // `auto` behaves as `off` until the pipeline beats `run_poll`.
+    let use_pipeline = !use_uring
+        && config.pipeline == PipelineMode::On
+        && match pipeline_unsupported_reason(&config) {
+            Some(reason) => {
+                note_pipeline_unsupported(&config, reason, "the poll loop");
+                false
+            }
+            None => true,
+        };
     if use_uring {
         note_pipeline_unsupported(&config, "io_uring", "the io_uring loop");
         yip_io::uring::run_uring(udp_fd, tun_fd, &mut manager)
-    } else if config.pipeline == PipelineMode::On {
+    } else if use_pipeline {
         let workers = config.pipeline_workers;
         eprintln!("yipd: note: pipeline: on (workers={workers})");
         yip_io::pipeline::run_pipeline(
@@ -661,6 +690,34 @@ mod tests {
             Some("obf_psk")
         );
         assert_eq!(reason("rendezvous=127.0.0.1:51822\n"), Some("rendezvous"));
+    }
+
+    #[test]
+    fn pipeline_falls_back_for_control_plane_and_defense_features() {
+        let base =
+            "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+            local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+            peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+            peer_endpoint=127.0.0.1:51820\n\
+            listen=127.0.0.1:51821\ndevice=yip0\npipeline=on\n";
+        let psk = "obf_psk=0404040404040404040404040404040404040404040404040404040404040404\n";
+        let reason = |extra: &str| {
+            let config = Config::parse(&format!("{base}{extra}")).expect("valid config");
+            pipeline_unsupported_reason(&config)
+        };
+        assert_eq!(reason(""), None);
+        assert_eq!(reason(psk), Some("obf_psk"));
+        assert_eq!(reason("rendezvous=127.0.0.1:51822\n"), Some("rendezvous"));
+        assert_eq!(reason("cover_traffic_ms=50\n"), Some("cover_traffic_ms"));
+        let defense =
+            Config::parse(&format!("{base}{psk}traffic_defense=balanced\n")).expect("valid config");
+        assert_eq!(pipeline_unsupported_reason(&defense), Some("obf_psk"));
+        let mut defense = defense;
+        defense.obf_psk = None;
+        assert_eq!(
+            pipeline_unsupported_reason(&defense),
+            Some("traffic_defense")
+        );
     }
 
     #[test]
