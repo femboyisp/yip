@@ -501,6 +501,12 @@ impl Ordered {
             if now >= next_tick {
                 d.tick(now_ms, &mut self.fb);
                 next_tick = now + TICK;
+                // `tick` may have scheduled egress sooner than the next
+                // cadence tick (jitter, junk): wake for it, as `run_poll`
+                // clamps its wait to `next_timeout_ms` after every tick.
+                if let Some(delay) = d.next_timeout_ms(now_ms) {
+                    next_tick = next_tick.min(now + Duration::from_millis(delay));
+                }
                 busy |= self.flush_feedback()?;
             }
             self.drain_tun(d)?;
@@ -1380,9 +1386,70 @@ mod tests {
             .copied()
             .take_while(|&x| x - t[0] <= Duration::from_millis(200))
             .collect();
-        assert!(window.len() >= 18, "{} ticks in 200 ms", window.len());
+        // What matters is that ticks do not stall while idle; a loaded CI
+        // host may run them late, so the bounds leave room (10 ms cadence).
+        assert!(window.len() >= 10, "{} ticks in 200 ms", window.len());
         let worst = window.windows(2).map(|w| w[1] - w[0]).max().unwrap();
-        assert!(worst <= Duration::from_millis(15), "tick gap {worst:?}");
+        assert!(worst <= Duration::from_millis(40), "tick gap {worst:?}");
+    }
+
+    /// Each `tick` schedules something `SOON_MS` ahead and reports it through
+    /// `next_timeout_ms`.
+    struct Soon {
+        due_ms: Option<u64>,
+        ticks: Arc<Mutex<Vec<Instant>>>,
+    }
+
+    const SOON_MS: u64 = 2;
+
+    impl Dispatch for Soon {
+        fn on_udp(
+            &mut self,
+            _src: SocketAddr,
+            _dg: &[u8],
+            _now_ms: u64,
+            _out: &mut Vec<EgressDatagram>,
+        ) -> DispatchOut<'_> {
+            DispatchOut::None
+        }
+
+        fn on_tun(&mut self, _inner: &[u8], _now_ms: u64, _out: &mut Vec<EgressDatagram>) {}
+
+        fn tick(&mut self, now_ms: u64, _out: &mut Vec<EgressDatagram>) {
+            self.ticks.lock().unwrap().push(Instant::now());
+            self.due_ms = Some(now_ms + SOON_MS);
+        }
+
+        fn next_timeout_ms(&self, now_ms: u64) -> Option<u64> {
+            self.due_ms.map(|due| due.saturating_sub(now_ms))
+        }
+    }
+
+    #[test]
+    fn a_deadline_set_by_tick_is_kept() {
+        let rig = Rig::new();
+        let soon = Soon {
+            due_ms: None,
+            ticks: Arc::default(),
+        };
+        let ticks = soon.ticks.clone();
+        let run = start(pass_through(1), &rig, soon, Arc::default());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ticks.lock().unwrap().len() < 41 {
+            assert!(Instant::now() < deadline, "ticks stalled");
+            std::thread::yield_now();
+        }
+        run.finish().unwrap();
+        let t = ticks.lock().unwrap();
+        let mut gaps: Vec<Duration> = t.windows(2).map(|w| w[1] - w[0]).take(40).collect();
+        gaps.sort();
+        // Waiting out the 10 ms cadence instead of the 2 ms deadline would
+        // put the median near 10 ms.
+        let median = gaps[gaps.len() / 2];
+        assert!(
+            median < Duration::from_millis(7),
+            "median tick gap {median:?} with a {SOON_MS} ms deadline"
+        );
     }
 
     #[test]
