@@ -255,6 +255,8 @@ struct Ordered {
     out_stash: Vec<Box<Batch>>,
     udp_writer: Tx,
     udp_written: Rx,
+    /// Slots handed to the UDP writer and not yet returned.
+    at_udp_writer: usize,
     /// UDP produced by the ordered stage, not yet in a sequenced batch.
     fb: Vec<EgressDatagram>,
     /// Sent egress buffers offered to `Dispatch::recycle`.
@@ -274,6 +276,7 @@ impl Ordered {
         let mut any = false;
         while let Some(mut b) = self.udp_written.pop() {
             any = true;
+            self.at_udp_writer -= 1;
             while let Some(bytes) = b.take_spare() {
                 if self.pool.len() < RECYCLE_CAP {
                     self.pool.push(EgressDatagram {
@@ -383,6 +386,7 @@ impl Ordered {
         while let Some(b) = self.out_order.pop_ready() {
             any = true;
             put(&self.udp_writer, b, "UDP writer ring full")?;
+            self.at_udp_writer += 1;
         }
         Ok(any)
     }
@@ -488,7 +492,7 @@ impl Ordered {
                     .unwrap_or(10)
                     .min(10);
                 // Writers return slots without waking us: poll for them.
-                if self.in_cur.is_some() || !self.fb.is_empty() {
+                if self.in_cur.is_some() || !self.fb.is_empty() || self.at_udp_writer > 0 {
                     timeout = timeout.min(STARVED_WAIT_MS);
                 }
                 if timeout > 0 {
@@ -502,10 +506,13 @@ impl Ordered {
 
 /// Run the pipelined data plane until `stop` is set (then `Ok`) or a stage
 /// fails (then its error). The calling thread is the ordered stage and drives
-/// `d` exactly as [`crate::poll::run_poll`] does: inbound datagrams reach
-/// `on_udp` in arrival order, TUN packets reach `on_tun` in arrival order,
-/// `tick` runs every 10 ms (sooner per `next_timeout_ms`) and sent egress goes
-/// back through `recycle`. `work` runs on `cfg.workers` threads between.
+/// `d` like [`crate::poll::run_poll`]: inbound datagrams reach `on_udp` in
+/// arrival order and their results are routed as `drain_udp` routes them; TUN
+/// packets reach `on_tun` in arrival order, with `finish_tun` after each batch
+/// (not each drain); `tick` runs on a 10 ms deadline (sooner per
+/// `next_timeout_ms`), not after every wakeup; sent egress goes back through
+/// `recycle`. AF_XDP (`xsk_fd`/`on_xsk`) is not driven. `work` runs on
+/// `cfg.workers` threads between the two ordered visits of each batch.
 #[expect(
     clippy::too_many_arguments,
     reason = "run_poll's arguments plus the pipeline's config, work and stop"
@@ -632,6 +639,7 @@ pub fn run_pipeline<D: Dispatch>(
         out_stash,
         udp_writer,
         udp_written,
+        at_udp_writer: 0,
         fb: Vec::with_capacity(BATCH_PACKETS * 4),
         pool: Vec::with_capacity(RECYCLE_CAP),
         tun: TunOut {
@@ -1215,6 +1223,49 @@ mod tests {
             nums.windows(2).all(|w| w[0] < w[1]),
             "out of order or duplicated"
         );
+    }
+
+    #[test]
+    fn a_failing_stage_thread_tears_down_and_returns_its_error() {
+        let rig = Rig::new();
+        let echo = Echo::new(rig.peer.local_addr().unwrap());
+        let quit = echo.quit.clone();
+        let run = start(pass_through(3), &rig, echo, Arc::default());
+        // The next tick emits an IPv6 datagram; the UDP writer's send fails.
+        quit.store(true, Ordering::SeqCst);
+        assert!(
+            run.finished_within(Duration::from_secs(2)),
+            "run_pipeline kept running after a stage thread failed"
+        );
+        let e = run.handle.join().expect("engine panicked").unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EAFNOSUPPORT), "{e}");
+        assert!(run.stop.stopped());
+    }
+
+    struct PanicOnWork;
+
+    impl StageWork for PanicOnWork {
+        fn process(&self, _dir: Direction, _batch: &mut Batch) {
+            panic!("worker panic (expected by the test)");
+        }
+    }
+
+    #[test]
+    fn a_panicking_worker_tears_down_with_an_error() {
+        let rig = Rig::new();
+        let echo = Echo::new(rig.peer.local_addr().unwrap());
+        let engine = Engine::Pipeline {
+            workers: 2,
+            work: Arc::new(PanicOnWork),
+        };
+        let run = start(engine, &rig, echo, Arc::default());
+        rig.send_udp(&payload(b'U', 0));
+        assert!(
+            run.finished_within(Duration::from_secs(2)),
+            "run_pipeline kept running after a worker panicked"
+        );
+        let e = run.handle.join().expect("engine panicked").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Other, "{e}");
     }
 
     #[test]
