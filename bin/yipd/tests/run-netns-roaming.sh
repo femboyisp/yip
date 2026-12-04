@@ -148,6 +148,11 @@ echo "[setup] node_addr A=$ADDR_A B=$ADDR_B"
 CFG_A="$TMPDIR_TEST/yipA.conf"
 CFG_B="$TMPDIR_TEST/yipB.conf"
 
+# Extra global config lines for both peers (`\n` separates lines), e.g.
+# YIP_EXTRA_CONFIG='pipeline = on'; they go above `[peer]`, which ends the
+# global section.
+EXTRA_CONFIG="$(printf '%b' "${YIP_EXTRA_CONFIG:-}")"
+
 # A binds the WILDCARD address (0.0.0.0), not a fixed local IP: this is what
 # lets the rebind below change A's on-wire source without touching A's
 # process at all (see header comment).
@@ -160,6 +165,7 @@ device=${TUN_DEV}
 device_kind=tun
 rendezvous=${IP_T_A}:${RDV_PORT}
 obf_psk=${OBF_PSK}
+${EXTRA_CONFIG}
 [peer]
 public_key=${PUB_B}
 pq_public_key=${PQ_PUB_B}
@@ -174,6 +180,7 @@ device=${TUN_DEV}
 device_kind=tun
 rendezvous=${IP_T_B}:${RDV_PORT}
 obf_psk=${OBF_PSK}
+${EXTRA_CONFIG}
 [peer]
 public_key=${PUB_A}
 pq_public_key=${PQ_PUB_A}

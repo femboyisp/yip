@@ -41,6 +41,21 @@ pub enum TransportMode {
     Tls,
 }
 
+/// Whether the threaded data plane is used (`pipeline=off|on|auto`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PipelineMode {
+    #[default]
+    Off,
+    On,
+    Auto,
+}
+
+fn auto_pipeline_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|p| p.get().saturating_sub(4).clamp(1, 4))
+        .unwrap_or(1)
+}
+
 /// Default SNI presented by `transport=tls` when `tls_sni` is not
 /// configured — a widely-fronted, unremarkable domain chosen so a mimicry
 /// handshake doesn't stand out with a blank or bespoke SNI.
@@ -250,6 +265,11 @@ pub struct Config {
     /// Dedicated parallel worker crypto threads (`crypto_workers=N|auto` or `--crypto-workers <N|auto>`).
     /// Defaults to 0 (inline crypto).
     pub crypto_workers: usize,
+    /// Threaded data plane (`pipeline=off|on|auto`). Defaults to `off`.
+    pub pipeline: PipelineMode,
+    /// Pipeline worker threads (`pipeline_workers=1..64|auto`); auto is
+    /// `available_parallelism - 4` clamped to 1..=4.
+    pub pipeline_workers: usize,
     /// Optional path to UNIX domain control socket (`control_socket=<path>` or `--control <path>`).
     pub control_socket: Option<std::path::PathBuf>,
     /// Configured TUN device MTU (`mtu=<576..=65535>`).
@@ -767,6 +787,8 @@ impl Config {
         let mut shards: Option<usize> = None;
         let mut shard_cpu_offset: usize = 0;
         let mut crypto_workers: Option<usize> = None;
+        let mut pipeline = PipelineMode::Off;
+        let mut pipeline_workers: Option<usize> = None;
         let mut control_socket: Option<std::path::PathBuf> = None;
         let mut mtu: Option<u32> = None;
         let mut metrics_listen: Option<SocketAddr> = None;
@@ -1074,6 +1096,41 @@ impl Config {
                         })?
                     };
                     crypto_workers = Some(n);
+                }
+                "pipeline" => {
+                    pipeline = match val.to_ascii_lowercase().as_str() {
+                        "off" => PipelineMode::Off,
+                        "on" => PipelineMode::On,
+                        "auto" => PipelineMode::Auto,
+                        other => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid pipeline value {other:?} (want off|on|auto)"),
+                            ));
+                        }
+                    };
+                }
+                "pipeline_workers" => {
+                    let n = if val.eq_ignore_ascii_case("auto") {
+                        auto_pipeline_workers()
+                    } else {
+                        let n = val.parse::<usize>().map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid pipeline_workers count: {e}"),
+                            )
+                        })?;
+                        if !(1..=64).contains(&n) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "invalid pipeline_workers count: {n} (want 1..=64 or auto)"
+                                ),
+                            ));
+                        }
+                        n
+                    };
+                    pipeline_workers = Some(n);
                 }
                 "control_socket" | "control" => {
                     control_socket = Some(std::path::PathBuf::from(val));
@@ -1467,6 +1524,8 @@ impl Config {
             shards: shards.unwrap_or(1),
             shard_cpu_offset,
             crypto_workers: crypto_workers.unwrap_or(0),
+            pipeline,
+            pipeline_workers: pipeline_workers.unwrap_or_else(auto_pipeline_workers),
             control_socket,
             mtu,
             metrics_listen,
@@ -1490,6 +1549,32 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_min_config(extra: &str) -> Config {
+        Config::parse(&format!("{BASE_CFG}{extra}")).unwrap()
+    }
+
+    fn parse_min_config_err(extra: &str) -> String {
+        Config::parse(&format!("{BASE_CFG}{extra}"))
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn pipeline_defaults_off() {
+        let c = parse_min_config("");
+        assert_eq!(c.pipeline, PipelineMode::Off);
+        assert!(c.pipeline_workers >= 1);
+    }
+
+    #[test]
+    fn pipeline_keys_parse() {
+        let c = parse_min_config("pipeline = on\npipeline_workers = 3\n");
+        assert_eq!(c.pipeline, PipelineMode::On);
+        assert_eq!(c.pipeline_workers, 3);
+        assert!(parse_min_config_err("pipeline = sometimes\n").contains("pipeline"));
+        assert!(parse_min_config_err("pipeline_workers = 0\n").contains("pipeline_workers"));
+    }
 
     #[test]
     fn shard_cpu_offset_is_read_and_defaults_to_zero() {

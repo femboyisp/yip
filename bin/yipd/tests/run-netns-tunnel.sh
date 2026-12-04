@@ -43,6 +43,9 @@ cleanup() {
     [ -n "$PID_B" ] && kill -9 "$PID_B" 2>/dev/null || true
     ip netns del "$NS_A" 2>/dev/null || true
     ip netns del "$NS_B" 2>/dev/null || true
+    if [ -n "${YIP_LOG_DIR:-}" ]; then
+        command cp "$TMPDIR_TEST"/yip[AB].log "$YIP_LOG_DIR"/ 2>/dev/null || true
+    fi
     rm -rf "$TMPDIR_TEST"
 }
 trap cleanup EXIT
@@ -92,6 +95,13 @@ EOF
 [ -n "${OBF_PSK:-}" ] && echo "obf_psk=${OBF_PSK}" >> "$CFG_B"
 [ -n "${COVER_MS:-}" ] && echo "cover_traffic_ms=${COVER_MS}" >> "$CFG_B"
 [ -n "${TRAFFIC_DEFENSE:-}" ] && echo "traffic_defense=${TRAFFIC_DEFENSE}" >> "$CFG_B"
+
+# Extra config lines for both peers (`\n` separates lines), e.g.
+# YIP_EXTRA_CONFIG='pipeline = on'.
+if [ -n "${YIP_EXTRA_CONFIG:-}" ]; then
+    printf '%b\n' "$YIP_EXTRA_CONFIG" >> "$CFG_A"
+    printf '%b\n' "$YIP_EXTRA_CONFIG" >> "$CFG_B"
+fi
 
 # ── 3. create namespaces and veth pair ────────────────────────────────────────
 echo "[setup] creating network namespaces"
@@ -237,13 +247,14 @@ fi
 
 # ── 8. TCP iperf3 throughput test ───────────────────────────────────────────
 if [ "${RUN_IPERF:-0}" = "1" ]; then
-    echo "[test] starting 3-second TCP iperf3 across the tunnel"
+    IPERF_SECS="${IPERF_SECS:-3}"
+    echo "[test] starting ${IPERF_SECS}-second TCP iperf3 across the tunnel"
     IPERF_SERVER_LOG="$TMPDIR_TEST/iperf_server.log"
     IPERF_CLIENT_LOG="$TMPDIR_TEST/iperf_client.log"
     ip netns exec "$NS_A" iperf3 -s -1 -p 5201 >"$IPERF_SERVER_LOG" 2>&1 &
     IPERF_PID=$!
     sleep 0.3
-    if ip netns exec "$NS_B" iperf3 -c "$TUN_A_IP" -p 5201 -t 3 >"$IPERF_CLIENT_LOG" 2>&1; then
+    if ip netns exec "$NS_B" iperf3 -c "$TUN_A_IP" -p 5201 -t "$IPERF_SECS" >"$IPERF_CLIENT_LOG" 2>&1; then
         echo "[PASS] iperf3 succeeded"
         cat "$IPERF_CLIENT_LOG"
         wait "$IPERF_PID" 2>/dev/null || true

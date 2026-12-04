@@ -1,6 +1,7 @@
 //! The yipd tunnel: binds a UDP socket, creates the TUN/TAP device, then
 //! drives the data loop via a single-threaded epoll `PollDriver` (or
-//! `UringDriver`) backed by [`PeerManager`].
+//! `UringDriver`, or with `pipeline = on` the threaded
+//! [`yip_io::pipeline::run_pipeline`]) backed by [`PeerManager`].
 //!
 //! # Architecture (Task 5)
 //!
@@ -39,7 +40,7 @@ use yip_device::{DeviceKind, TunTap};
 use yip_io::set_socket_buffers;
 
 use crate::addr::MESH_PREFIX_LEN;
-use crate::config::Config;
+use crate::config::{Config, PipelineMode};
 use crate::mode::TunnelMode;
 use crate::peer_manager::PeerManager;
 
@@ -60,6 +61,34 @@ fn single_shard_reason(config: &Config) -> Option<&'static str> {
         Some("mesh membership")
     } else {
         None
+    }
+}
+
+/// Why `pipeline = on` keeps a raw-UDP, single-shard daemon on `run_poll`,
+/// or `None` when the pipeline supports `config`. The pipeline schedules
+/// `tick` differently from `run_poll`, so features that time egress from it
+/// (scheduled junk and cover traffic) or drive the control plane through it
+/// (obfuscation, rendezvous/relay/hole punching, mesh membership) stay on
+/// today's loop, as the design's fallback rule says.
+fn pipeline_unsupported_reason(config: &Config) -> Option<&'static str> {
+    if let Some(reason) = single_shard_reason(config) {
+        Some(reason)
+    } else if config.cover_traffic_ms.is_some() {
+        Some("cover_traffic_ms")
+    } else if config.traffic_defense.preset != yip_obf::TrafficDefensePreset::Off
+        || config.traffic_defense.cover_interval_ms.is_some()
+    {
+        Some("traffic_defense")
+    } else {
+        None
+    }
+}
+
+/// Say once that `pipeline = on` does not apply to the path `config` takes
+/// (`reason`), which keeps running `fallback`. Silent for `off` and `auto`.
+fn note_pipeline_unsupported(config: &Config, reason: &str, fallback: &str) {
+    if config.pipeline == PipelineMode::On {
+        eprintln!("yipd: note: pipeline: not supported with {reason}, using {fallback}");
     }
 }
 
@@ -100,6 +129,8 @@ pub fn run(config: Config) -> io::Result<()> {
         if config.driver.as_deref() == Some("uring") && shards > 1 {
             eprintln!("yipd: note: driver 'uring' specified with shards > 1; io_uring operates in single-shard mode, using sharded epoll engine");
         }
+        let reason = if config.xdp { "AF_XDP" } else { "shards > 1" };
+        note_pipeline_unsupported(&config, reason, "the sharded loop");
         return crate::sharding::run_sharded(config, shards);
     }
     if config.shards > 1 {
@@ -380,6 +411,7 @@ pub fn run(config: Config) -> io::Result<()> {
             .iter()
             .filter_map(|p| p.endpoint.map(|ep| (p.public_key, ep)))
             .collect();
+        note_pipeline_unsupported(&config, "transport=quic", "the QUIC loop");
         let sock = bind_dataplane_udp(&config)?;
         return crate::quic::run_quic(sock, tun_fd, &mut manager, config.local_public, &quic_peers);
     }
@@ -396,6 +428,7 @@ pub fn run(config: Config) -> io::Result<()> {
             .iter()
             .filter_map(|p| p.endpoint.map(|ep| (p.public_key, ep)))
             .collect();
+        note_pipeline_unsupported(&config, "transport=tls", "the TLS loop");
         return crate::tls::run_tls(
             tun_fd,
             &mut manager,
@@ -427,6 +460,7 @@ pub fn run(config: Config) -> io::Result<()> {
     // pump, structurally the same class of loop as `run_quic`/`run_tls`, not
     // `yip_io::uring`/`yip_io::poll::run_poll`.
     if let Some((host, port, relay_addr)) = relay_tls {
+        note_pipeline_unsupported(&config, "rendezvous=tls://", "the relay loop");
         let obf_key = yip_obf::derive_key(
             config
                 .obf_psk
@@ -463,6 +497,7 @@ pub fn run(config: Config) -> io::Result<()> {
     // `SOCK_DGRAM` `UnixDatagram::pair()` socketpair convention and the same
     // `run_relay_tls` pump — the data plane is scheme-agnostic.
     if let Some((host, port, pubkey, short_id, sni, verify, relay_addr)) = relay_reality {
+        note_pipeline_unsupported(&config, "rendezvous=reality://", "the relay loop");
         let obf_key = yip_obf::derive_key(
             config
                 .obf_psk
@@ -501,8 +536,37 @@ pub fn run(config: Config) -> io::Result<()> {
     let udp_fd = sock.as_raw_fd();
     // `sock` is held on the stack until `run()` returns, so `udp_fd` stays valid
     // for the whole driver loop below (which only returns on a fatal I/O error).
+    // `pipeline = on` swaps `run_poll` for the threaded data plane (reader,
+    // writer and worker threads around this thread's ordered stage). Packet
+    // work still runs here; the workers pass batches through untouched.
+    // `auto` behaves as `off` until the pipeline beats `run_poll`.
+    let use_pipeline = !use_uring
+        && config.pipeline == PipelineMode::On
+        && match pipeline_unsupported_reason(&config) {
+            Some(reason) => {
+                note_pipeline_unsupported(&config, reason, "the poll loop");
+                false
+            }
+            None => true,
+        };
     if use_uring {
+        note_pipeline_unsupported(&config, "io_uring", "the io_uring loop");
         yip_io::uring::run_uring(udp_fd, tun_fd, &mut manager)
+    } else if use_pipeline {
+        let workers = config.pipeline_workers;
+        eprintln!(
+            "yipd: note: pipeline: on (workers={workers}), experimental; pipeline = auto currently means off"
+        );
+        yip_io::pipeline::run_pipeline(
+            udp_fd,
+            tun_fd,
+            tun.vnet_hdr_len().is_some(),
+            tun.has_uso(),
+            &mut manager,
+            &yip_io::pipeline::PipelineConfig { workers },
+            std::sync::Arc::new(yip_io::pipeline::PassThrough),
+            yip_io::pipeline::Stop::new(),
+        )
     } else {
         yip_io::poll::run_poll(
             udp_fd,
@@ -628,6 +692,34 @@ mod tests {
             Some("obf_psk")
         );
         assert_eq!(reason("rendezvous=127.0.0.1:51822\n"), Some("rendezvous"));
+    }
+
+    #[test]
+    fn pipeline_falls_back_for_control_plane_and_defense_features() {
+        let base =
+            "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+            local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+            peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+            peer_endpoint=127.0.0.1:51820\n\
+            listen=127.0.0.1:51821\ndevice=yip0\npipeline=on\n";
+        let psk = "obf_psk=0404040404040404040404040404040404040404040404040404040404040404\n";
+        let reason = |extra: &str| {
+            let config = Config::parse(&format!("{base}{extra}")).expect("valid config");
+            pipeline_unsupported_reason(&config)
+        };
+        assert_eq!(reason(""), None);
+        assert_eq!(reason(psk), Some("obf_psk"));
+        assert_eq!(reason("rendezvous=127.0.0.1:51822\n"), Some("rendezvous"));
+        assert_eq!(reason("cover_traffic_ms=50\n"), Some("cover_traffic_ms"));
+        let defense =
+            Config::parse(&format!("{base}{psk}traffic_defense=balanced\n")).expect("valid config");
+        assert_eq!(pipeline_unsupported_reason(&defense), Some("obf_psk"));
+        let mut defense = defense;
+        defense.obf_psk = None;
+        assert_eq!(
+            pipeline_unsupported_reason(&defense),
+            Some("traffic_defense")
+        );
     }
 
     #[test]

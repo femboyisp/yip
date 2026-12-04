@@ -5,6 +5,12 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+### Added
+- **Experimental Threaded Data Plane (`bin/yipd`, `crates/yip-io`, #360).**
+  - `pipeline = on` runs the raw-UDP data plane as a threaded pipeline: reader and writer threads for the UDP socket and the TUN device and `pipeline_workers` worker threads, around the thread that does the packet work, which stays on that one thread for now. It is experimental and off by default; `auto` currently means `off`.
+  - Only a raw-UDP, epoll, single-shard daemon uses it. With `obf_psk`, cover traffic, `traffic_defense`, a rendezvous (relay, hole punching), mesh membership, QUIC or TLS, io_uring or several shards, `yipd` says once that the pipeline is not supported there and runs the usual loop.
+  - The UDP writer paces itself (1.5 times its measured rate, one slot back to back) so its bursts fit a veth receiver's backlog at the default `net.core.netdev_max_backlog`.
+
 ### Fixed
 - **Slow Start After an Early Loss on Lossy Links (`crates/yip-transport`, #312).**
   - A loss among a TCP connection's first packets that nothing sent after it reveals could not be repaired, and the inner TCP's retransmission timeout left it with a window of 1 and a slow-start threshold of a few packets: one capture showed iperf3's first 37-byte request lost and resent 250 ms later, and that run averaged 5 Mbit/s. While the link shows loss (0.25% or more measured), a TCP connection's first 16 packets now go out three times, like its SYN. 600 connects with a 37-byte first request at 10% loss: data retransmissions 10 to 1. A clean link is unaffected (907-914 KB on the wire either way).
