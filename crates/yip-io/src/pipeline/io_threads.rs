@@ -69,10 +69,6 @@ impl Backoff {
         Self(0)
     }
 
-    fn reset(&mut self) {
-        self.0 = 0;
-    }
-
     fn snooze(&mut self) {
         if self.0 < SPINS {
             self.0 += 1;
@@ -149,13 +145,17 @@ fn hand_over(mut b: Box<Batch>, out: &Tx, wake: &Waker, stop: &Stop) -> bool {
     }
 }
 
-/// Return a written slot to `free`, waiting while it is full. `false` once stopped.
-fn give_back(mut b: Box<Batch>, free: &Tx, stop: &Stop) -> bool {
+/// Return a written slot to `free` and wake its owner (`back`), waiting
+/// while `free` is full. `false` once stopped.
+fn give_back(mut b: Box<Batch>, free: &Tx, back: &Waker, stop: &Stop) -> bool {
     b.clear();
     let mut backoff = Backoff::new();
     loop {
         match free.push(b) {
-            Ok(()) => return true,
+            Ok(()) => {
+                back.wake();
+                return true;
+            }
             Err(back) => {
                 b = back;
                 if stop.stopped() {
@@ -354,30 +354,37 @@ pub fn spawn_tun_reader(
     })
 }
 
+/// Wait on `wake` until `input` has a slot or `stop` is set. The producer
+/// wakes it after each push; the timeout only bounds a missed wakeup.
+fn wait_input(input: &Rx, wake: &Waker, stop: &Stop) -> io::Result<()> {
+    wake.wait(IDLE_POLL_MS, || !input.is_empty() || stop.stopped())
+}
+
 /// UDP writer: sends each slot's `egress` with [`flush_tx`] (GSO enabled
 /// until a send reports it unsupported, as in `run_poll`), then returns the
-/// cleared slot through `free`.
+/// cleared slot through `free` and wakes `back`. It parks on `wake`, which
+/// the producer wakes after each push.
 pub fn spawn_udp_writer(
     udp_fd: RawFd,
     input: Rx,
     free: Tx,
+    wake: Arc<Waker>,
+    back: Arc<Waker>,
     stop: Stop,
 ) -> JoinHandle<io::Result<()>> {
     spawn("yip-udp-tx", move || {
         let mut gso = GsoScratch::new();
-        let mut backoff = Backoff::new();
         while !stop.stopped() {
             let Some(mut b) = input.pop() else {
-                backoff.snooze();
+                wait_input(&input, &wake, &stop)?;
                 continue;
             };
-            backoff.reset();
             let sent = flush_tx(udp_fd, &mut b.egress, &mut gso);
             // flush_tx parks the sent buffers in `gso.recycle`; hand them back
             // to the slot so `clear` keeps them for reuse.
             b.egress.append(&mut gso.recycle);
             sent?;
-            if !give_back(b, &free, &stop) {
+            if !give_back(b, &free, &back, &stop) {
                 break;
             }
         }
@@ -420,24 +427,29 @@ fn write_frame(tun_fd: RawFd, mut frame: &[u8], stop: &Stop) -> io::Result<bool>
 
 /// TUN writer: writes each packet through [`write_to_tun_with`] and a
 /// [`Coalescer`] (UDP segments coalesce when `has_uso`, as in `run_poll`),
-/// retrying on `EAGAIN`, then returns the cleared slot.
+/// retrying on `EAGAIN`, then returns the cleared slot and wakes `back`. It
+/// parks on `wake`, which the producer wakes after each push.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fds, offload flags, both rings, both wakers and stop"
+)]
 pub fn spawn_tun_writer(
     tun_fd: RawFd,
     vnet_hdr: bool,
     has_uso: bool,
     input: Rx,
     free: Tx,
+    wake: Arc<Waker>,
+    back: Arc<Waker>,
     stop: Stop,
 ) -> JoinHandle<io::Result<()>> {
     spawn("yip-tun-tx", move || {
         let mut coalescer = Coalescer::new(has_uso);
-        let mut backoff = Backoff::new();
         while !stop.stopped() {
             let Some(b) = input.pop() else {
-                backoff.snooze();
+                wait_input(&input, &wake, &stop)?;
                 continue;
             };
-            backoff.reset();
             let mut res: io::Result<bool> = Ok(true);
             for i in 0..b.count {
                 write_to_tun_with(b.packet(i), vnet_hdr, &mut coalescer, |frame| {
@@ -455,7 +467,7 @@ pub fn spawn_tun_writer(
                     res = write_frame(tun_fd, frame, &stop);
                 }
             }
-            if !res? || !give_back(b, &free, &stop) {
+            if !res? || !give_back(b, &free, &back, &stop) {
                 break;
             }
         }
@@ -756,6 +768,82 @@ mod tests {
         assert!(m <= TOTAL);
     }
 
+    /// Park on `back` (with a long timeout) until a slot comes back on
+    /// `free`; returns how long that took.
+    fn time_slot_return(back: &Waker, free: &Rx) -> Duration {
+        let t0 = Instant::now();
+        while free.is_empty() && t0.elapsed() < Duration::from_secs(10) {
+            back.wait(5_000, || !free.is_empty()).unwrap();
+        }
+        assert!(!free.is_empty(), "no slot came back");
+        t0.elapsed()
+    }
+
+    #[test]
+    fn writers_wake_their_owner_when_they_return_a_slot() {
+        // UDP writer: the owner parks on `back` with a 5 s timeout; only the
+        // writer's wake after returning the slot gets it out quickly.
+        let peer = rx_socket();
+        let dst = peer.local_addr().unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_nonblocking(true).unwrap();
+        let (in_tx, in_rx) = ring();
+        let (free_tx, free_rx) = ring();
+        let (wake, back) = (Waker::new().unwrap(), Waker::new().unwrap());
+        let stop = Stop::new();
+        let h = spawn_udp_writer(
+            sock.as_raw_fd(),
+            in_rx,
+            free_tx,
+            wake.clone(),
+            back.clone(),
+            stop.clone(),
+        );
+        std::thread::sleep(Duration::from_millis(30)); // let it park
+        let mut b = Batch::new();
+        let mut bytes = b.egress_buf();
+        bytes.extend_from_slice(&7u32.to_be_bytes());
+        b.egress.push(EgressDatagram {
+            fate: 0,
+            dst,
+            bytes,
+        });
+        in_tx.push(b).unwrap();
+        wake.wake();
+        assert!(time_slot_return(&back, &free_rx) < Duration::from_secs(1));
+        stop.stop();
+        wake.wake();
+        join_within(h, Duration::from_secs(1)).unwrap();
+
+        // TUN writer, same check.
+        let (rd, wr) = pipe();
+        let (in_tx, in_rx) = ring();
+        let (free_tx, free_rx) = ring();
+        let (wake, back) = (Waker::new().unwrap(), Waker::new().unwrap());
+        let stop = Stop::new();
+        let h = spawn_tun_writer(
+            wr,
+            false,
+            false,
+            in_rx,
+            free_tx,
+            wake.clone(),
+            back.clone(),
+            stop.clone(),
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        let mut b = Batch::new();
+        assert!(b.push(&[0x45; 40], TUN_SRC));
+        in_tx.push(b).unwrap();
+        wake.wake();
+        assert!(time_slot_return(&back, &free_rx) < Duration::from_secs(1));
+        stop.stop();
+        wake.wake();
+        join_within(h, Duration::from_secs(1)).unwrap();
+        close(rd);
+        close(wr);
+    }
+
     #[test]
     fn writers_preserve_batch_order() {
         // UDP writer.
@@ -766,7 +854,14 @@ mod tests {
         let (in_tx, in_rx) = ring();
         let (free_tx, free_rx) = ring();
         let stop = Stop::new();
-        let h = spawn_udp_writer(sock.as_raw_fd(), in_rx, free_tx, stop.clone());
+        let h = spawn_udp_writer(
+            sock.as_raw_fd(),
+            in_rx,
+            free_tx,
+            Waker::new().unwrap(),
+            Waker::new().unwrap(),
+            stop.clone(),
+        );
         for seq in 0u64..10 {
             let mut b = Batch::new();
             b.seq = seq;
@@ -809,7 +904,16 @@ mod tests {
         let (in_tx, in_rx) = ring();
         let (free_tx, free_rx) = ring();
         let stop = Stop::new();
-        let h = spawn_tun_writer(wr, false, false, in_rx, free_tx, stop.clone());
+        let h = spawn_tun_writer(
+            wr,
+            false,
+            false,
+            in_rx,
+            free_tx,
+            Waker::new().unwrap(),
+            Waker::new().unwrap(),
+            stop.clone(),
+        );
         for seq in 0u64..10 {
             let mut b = Batch::new();
             b.seq = seq;
@@ -896,7 +1000,14 @@ mod tests {
             win_tx.push(b).unwrap();
         }
         let (wfree_tx, _wfree_rx) = full_ring();
-        let uw = spawn_udp_writer(wsock.as_raw_fd(), win_rx, wfree_tx, stop.clone());
+        let uw = spawn_udp_writer(
+            wsock.as_raw_fd(),
+            win_rx,
+            wfree_tx,
+            Waker::new().unwrap(),
+            Waker::new().unwrap(),
+            stop.clone(),
+        );
 
         // TUN writer: input full, the pipe is never read so it fills up.
         let (prd, pwr) = pipe();
@@ -908,7 +1019,16 @@ mod tests {
             pin_tx.push(b).unwrap();
         }
         let (pfree_tx, _pfree_rx) = ring();
-        let tw = spawn_tun_writer(pwr, false, false, pin_rx, pfree_tx, stop.clone());
+        let tw = spawn_tun_writer(
+            pwr,
+            false,
+            false,
+            pin_rx,
+            pfree_tx,
+            Waker::new().unwrap(),
+            Waker::new().unwrap(),
+            stop.clone(),
+        );
         // Wait until the pipe is full, so the TUN writer is parked on POLLOUT.
         let probe = [1u8; 1500];
         assert!(wait_until(Duration::from_secs(5), || {
@@ -961,7 +1081,16 @@ mod tests {
         let (in_tx, in_rx) = ring();
         let (free_tx, free_rx) = ring();
         let stop = Stop::new();
-        let h = spawn_tun_writer(wr, false, false, in_rx, free_tx, stop.clone());
+        let h = spawn_tun_writer(
+            wr,
+            false,
+            false,
+            in_rx,
+            free_tx,
+            Waker::new().unwrap(),
+            Waker::new().unwrap(),
+            stop.clone(),
+        );
         let mut n = 0u32;
         for seq in 0..BATCHES as u64 {
             let mut b = Batch::new();
@@ -1029,7 +1158,16 @@ mod tests {
             let (in_tx, in_rx) = ring();
             let (free_tx, free_rx) = ring();
             let stop = Stop::new();
-            let h = spawn_tun_writer(wr, true, has_uso, in_rx, free_tx, stop.clone());
+            let h = spawn_tun_writer(
+                wr,
+                true,
+                has_uso,
+                in_rx,
+                free_tx,
+                Waker::new().unwrap(),
+                Waker::new().unwrap(),
+                stop.clone(),
+            );
             // Three batches of 50 contiguous segments of one flow.
             for seq in 0u64..3 {
                 let mut b = Batch::new();

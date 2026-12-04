@@ -50,9 +50,6 @@ const OUT_RESERVE: usize = 2;
 const TUN_OUT_SLOTS: usize = 16;
 /// Recycled egress buffers kept for `Dispatch::recycle`, as `flush_tx` keeps.
 const RECYCLE_CAP: usize = 512;
-/// Wait while blocked on something whose producer does not wake us (a writer
-/// returning slots).
-const STARVED_WAIT_MS: i32 = 1;
 const UNSPECIFIED: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 
 fn ring() -> (Tx, Rx) {
@@ -128,6 +125,8 @@ struct TunOut {
     )]
     stash: Vec<Box<Batch>>,
     to_writer: Tx,
+    /// The TUN writer's waker, woken after each push to `to_writer`.
+    writer_wake: Arc<Waker>,
     back: Rx,
     /// Spilled packets back to back; `spill_lens[spill_next..]` are pending.
     spill: Vec<u8>,
@@ -137,11 +136,12 @@ struct TunOut {
 }
 
 impl TunOut {
-    fn new(slots: usize, to_writer: Tx, back: Rx) -> Self {
+    fn new(slots: usize, to_writer: Tx, writer_wake: Arc<Waker>, back: Rx) -> Self {
         Self {
             cur: None,
             stash: (0..slots).map(|_| Batch::new()).collect(),
             to_writer,
+            writer_wake,
             back,
             spill: Vec::new(),
             spill_lens: Vec::new(),
@@ -179,6 +179,7 @@ impl TunOut {
         if self.cur.as_ref().is_some_and(|b| b.count > 0) {
             let b = self.cur.take().expect("slot held");
             put(&self.to_writer, b, "TUN writer ring full")?;
+            self.writer_wake.wake();
         }
         Ok(())
     }
@@ -270,6 +271,8 @@ struct Ordered {
     )]
     out_stash: Vec<Box<Batch>>,
     udp_writer: Tx,
+    /// The UDP writer's waker, woken after pushes to `udp_writer`.
+    udp_writer_wake: Arc<Waker>,
     udp_written: Rx,
     /// Slots handed to the UDP writer and not yet returned.
     at_udp_writer: usize,
@@ -404,6 +407,9 @@ impl Ordered {
             put(&self.udp_writer, b, "UDP writer ring full")?;
             self.at_udp_writer += 1;
         }
+        if any {
+            self.udp_writer_wake.wake();
+        }
         Ok(any)
     }
 
@@ -505,17 +511,12 @@ impl Ordered {
             if !busy {
                 let now = Instant::now();
                 let until_tick = next_tick.saturating_duration_since(now);
-                let mut timeout = i32::try_from(until_tick.as_micros().div_ceil(1000))
+                // Writers wake us when they return a slot, so a stage
+                // waiting for one (a paused inbound batch, a spill, pending
+                // feedback) parks like any other.
+                let timeout = i32::try_from(until_tick.as_micros().div_ceil(1000))
                     .unwrap_or(10)
                     .min(10);
-                // Writers return slots without waking us: poll for them.
-                if self.in_cur.is_some()
-                    || self.tun.spilled()
-                    || !self.fb.is_empty()
-                    || self.at_udp_writer > 0
-                {
-                    timeout = timeout.min(STARVED_WAIT_MS);
-                }
                 if timeout > 0 {
                     self.wake
                         .wait(timeout, || self.input_ready() || self.stop.stopped())?;
@@ -596,21 +597,29 @@ pub fn run_pipeline<D: Dispatch>(
 
     let (udp_writer, udp_writer_rx) = ring();
     let (udp_written_tx, udp_written) = ring();
+    let udp_writer_wake = Waker::new()?;
+    threads.wakers.push(udp_writer_wake.clone());
     threads.handles.push(spawn_udp_writer(
         udp_fd,
         udp_writer_rx,
         udp_written_tx,
+        udp_writer_wake.clone(),
+        wake.clone(),
         stop.clone(),
     ));
 
     let (tun_writer, tun_writer_rx) = ring();
     let (tun_written_tx, tun_written) = ring();
+    let tun_writer_wake = Waker::new()?;
+    threads.wakers.push(tun_writer_wake.clone());
     threads.handles.push(spawn_tun_writer(
         tun_fd,
         vnet_hdr,
         has_uso,
         tun_writer_rx,
         tun_written_tx,
+        tun_writer_wake.clone(),
+        wake.clone(),
         stop.clone(),
     ));
 
@@ -659,11 +668,12 @@ pub fn run_pipeline<D: Dispatch>(
         out_seq: 0,
         out_stash,
         udp_writer,
+        udp_writer_wake,
         udp_written,
         at_udp_writer: 0,
         fb: Vec::with_capacity(BATCH_PACKETS * 4),
         pool: Vec::with_capacity(RECYCLE_CAP),
-        tun: TunOut::new(TUN_OUT_SLOTS, tun_writer, tun_written),
+        tun: TunOut::new(TUN_OUT_SLOTS, tun_writer, tun_writer_wake, tun_written),
         tun_drained: Vec::new(),
     };
     let res = ordered.run(d, &threads);
