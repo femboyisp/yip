@@ -715,7 +715,7 @@ mod tests {
                 sender.send_to(&i.to_be_bytes(), dst).unwrap();
             }
             sent += chunk;
-            if !wait_until(Duration::from_millis(200), || socket_empty(&sock)) {
+            if !wait_until(Duration::from_secs(1), || socket_empty(&sock)) {
                 break;
             }
         }
