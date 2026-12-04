@@ -33,6 +33,23 @@ impl Waker {
         }
     }
 
+    #[cfg(test)]
+    fn is_parked(&self) -> bool {
+        self.parked.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn counter(&self) -> u64 {
+        let mut buf: u64 = 0;
+        // SAFETY: reads 8 bytes into a live u64 from our own nonblocking eventfd.
+        let r = unsafe { libc::read(self.fd, std::ptr::from_mut(&mut buf).cast(), 8) };
+        if r == 8 {
+            buf
+        } else {
+            0
+        }
+    }
+
     /// Park until woken, `ready()` is true, or `timeout_ms` elapses.
     pub fn wait(&self, timeout_ms: i32, ready: impl Fn() -> bool) -> io::Result<()> {
         self.parked.store(true, Ordering::SeqCst);
@@ -71,20 +88,63 @@ impl Drop for Waker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
     #[test]
     fn waker_wakes_a_parked_waiter_and_times_out_otherwise() {
         let w = Waker::new().unwrap();
-        let t = std::time::Instant::now();
+        let t = Instant::now();
         w.wait(20, || false).unwrap();
-        assert!(t.elapsed() >= std::time::Duration::from_millis(15));
+        assert!(t.elapsed() >= Duration::from_millis(15));
         let w2 = w.clone();
+        // The waking thread fires only once the waiter is parked, so there is
+        // no dependence on scheduling delays.
         let h = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            while !w2.is_parked() {
+                std::thread::yield_now();
+            }
             w2.wake();
         });
-        let t = std::time::Instant::now();
-        w.wait(1_000, || false).unwrap();
-        assert!(t.elapsed() < std::time::Duration::from_millis(500));
+        let t = Instant::now();
+        w.wait(10_000, || false).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(5));
         h.join().unwrap();
+    }
+
+    #[test]
+    fn wait_returns_at_once_when_ready() {
+        let w = Waker::new().unwrap();
+        let t = Instant::now();
+        w.wait(10_000, || true).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert!(!w.is_parked());
+    }
+
+    #[test]
+    fn wake_without_a_parked_waiter_does_not_write() {
+        let w = Waker::new().unwrap();
+        w.wake();
+        assert_eq!(w.counter(), 0);
+        // A wait afterwards is not woken spuriously.
+        let t = Instant::now();
+        w.wait(20, || false).unwrap();
+        assert!(t.elapsed() >= Duration::from_millis(15));
+    }
+
+    #[test]
+    fn drained_counter_does_not_cause_an_instant_second_return() {
+        let w = Waker::new().unwrap();
+        let w2 = w.clone();
+        let h = std::thread::spawn(move || {
+            while !w2.is_parked() {
+                std::thread::yield_now();
+            }
+            w2.wake();
+        });
+        w.wait(10_000, || false).unwrap();
+        h.join().unwrap();
+        let t = Instant::now();
+        w.wait(30, || false).unwrap();
+        assert!(t.elapsed() >= Duration::from_millis(25));
     }
 }

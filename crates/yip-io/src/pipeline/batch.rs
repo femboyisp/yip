@@ -31,6 +31,16 @@ pub struct Batch {
     spare: Vec<Vec<u8>>,
 }
 
+impl std::fmt::Debug for Batch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Batch")
+            .field("seq", &self.seq)
+            .field("count", &self.count)
+            .field("egress", &self.egress.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Batch {
     /// Allocate an empty batch on the heap.
     #[must_use]
@@ -105,5 +115,25 @@ mod tests {
         assert_eq!(b.packet(5), &[5u8; 10]);
         b.clear();
         assert_eq!(b.count, 0);
+    }
+
+    #[test]
+    fn egress_buffers_are_reused_across_clear() {
+        let mut b = Batch::new();
+        let mut buf = b.egress_buf();
+        buf.extend_from_slice(&[7u8; 1500]);
+        let ptr = buf.as_ptr();
+        let cap = buf.capacity();
+        b.egress.push(EgressDatagram {
+            fate: 0,
+            dst: SRC,
+            bytes: buf,
+        });
+        b.clear();
+        assert!(b.egress.is_empty());
+        let again = b.egress_buf();
+        assert!(again.is_empty());
+        assert_eq!(again.as_ptr(), ptr);
+        assert_eq!(again.capacity(), cap);
     }
 }

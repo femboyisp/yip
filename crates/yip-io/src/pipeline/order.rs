@@ -17,12 +17,17 @@ impl InOrder {
         }
     }
 
-    /// Park a finished batch. At most `SLOTS_PER_DIRECTION` batches are in
-    /// flight, so distinct in-flight sequences never share a slot.
-    pub fn push(&mut self, b: Box<Batch>) {
+    /// Park a finished batch. Returns the batch back (nothing is dropped) when
+    /// its `seq` is already released (`< next`) or its slot is occupied, which
+    /// means more than `SLOTS_PER_DIRECTION` batches are in flight or a
+    /// sequence was duplicated.
+    pub fn push(&mut self, b: Box<Batch>) -> Result<(), Box<Batch>> {
         let i = (b.seq % SLOTS_PER_DIRECTION as u64) as usize;
-        debug_assert!(self.slots[i].is_none(), "slot collision for seq {}", b.seq);
+        if b.seq < self.next || self.slots[i].is_some() {
+            return Err(b);
+        }
         self.slots[i] = Some(b);
+        Ok(())
     }
 
     /// The batch whose `seq` is next, else `None`.
@@ -54,7 +59,7 @@ mod tests {
         for seq in [2u64, 0, 3, 1] {
             let mut b = Batch::new();
             b.seq = seq;
-            o.push(b);
+            o.push(b).unwrap();
         }
         let got: Vec<u64> = std::iter::from_fn(|| o.pop_ready())
             .map(|b| b.seq)
@@ -66,7 +71,42 @@ mod tests {
         let mut o = InOrder::new();
         let mut b = Batch::new();
         b.seq = 1;
-        o.push(b);
+        o.push(b).unwrap();
         assert!(o.pop_ready().is_none());
+    }
+
+    fn batch(seq: u64) -> Box<Batch> {
+        let mut b = Batch::new();
+        b.seq = seq;
+        b
+    }
+
+    #[test]
+    fn in_order_wraps_around_reusing_popped_slots() {
+        let mut o = InOrder::new();
+        let n = SLOTS_PER_DIRECTION as u64;
+        for seq in 0..3 * n {
+            o.push(batch(seq)).unwrap();
+            assert_eq!(o.pop_ready().unwrap().seq, seq);
+            assert!(o.pop_ready().is_none());
+        }
+    }
+
+    #[test]
+    fn in_order_returns_batch_on_slot_collision() {
+        let mut o = InOrder::new();
+        o.push(batch(0)).unwrap();
+        let back = o.push(batch(SLOTS_PER_DIRECTION as u64)).unwrap_err();
+        assert_eq!(back.seq, SLOTS_PER_DIRECTION as u64);
+        // The occupant was not lost.
+        assert_eq!(o.pop_ready().unwrap().seq, 0);
+    }
+
+    #[test]
+    fn in_order_returns_batch_for_already_released_seq() {
+        let mut o = InOrder::new();
+        o.push(batch(0)).unwrap();
+        o.pop_ready().unwrap();
+        assert_eq!(o.push(batch(0)).unwrap_err().seq, 0);
     }
 }
