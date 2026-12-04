@@ -361,45 +361,19 @@ pub fn drain_tun(
         };
 
         for _ in 0..MAX_TUN_READS_PER_WAKE {
-            // SAFETY: `buf` is a valid caller-owned buffer; `tun_fd` is a valid
-            // non-blocking TUN fd. TUN is not a socket, so we `read` rather than `recv`.
-            let n = unsafe { libc::read(tun_fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if n < 0 {
-                let e = io::Error::last_os_error();
-                let raw = e.raw_os_error().unwrap_or(0);
-                if raw == libc::EWOULDBLOCK || raw == libc::EAGAIN {
-                    break;
-                }
-                if raw == libc::EINTR {
-                    continue;
-                }
-                return Err(e);
-            }
-            if n == 0 {
-                break;
-            }
-            let n = usize::try_from(n).expect("non-negative read return fits usize");
-            if vnet_hdr {
-                if crate::tun_offload::split_gro(&buf[..n], split_out, split_offs) {
-                    for &(s, l) in split_offs.iter() {
-                        ack_compressor.push(&split_out[s..s + l], |pkt| emitter.emit(pkt));
-                        if emitter.err.is_some() {
-                            break;
-                        }
-                    }
-                } else if let Some(body) = buf.get(crate::tun_offload::VNET_HDR_LEN..n) {
-                    // Unparseable vnet_hdr framing (e.g. GSO_NONE with a non-IPv4/TCP
-                    // body, or any other read that isn't a segmentable TCP run):
-                    // feed the frame body as a single packet, same as the plain path.
-                    ack_compressor.push(body, |pkt| emitter.emit(pkt));
-                }
-                // else: read shorter than the vnet_hdr prefix itself — drop it.
-            } else {
-                let inner = &buf[..n];
-                ack_compressor.push(inner, |pkt| emitter.emit(pkt));
-            }
-
-            if emitter.err.is_some() {
+            let read = tun_read_once(
+                tun_fd,
+                vnet_hdr,
+                buf,
+                split_out,
+                split_offs,
+                &mut ack_compressor,
+                |pkt| {
+                    emitter.emit(pkt);
+                    emitter.err.is_none()
+                },
+            )?;
+            if matches!(read, TunRead::Dry | TunRead::Eof) || emitter.err.is_some() {
                 break;
             }
         }
@@ -415,6 +389,75 @@ pub fn drain_tun(
     flush_tx(udp_fd, tx, gso)?; // send the burst's remaining egress
     d.recycle(&mut gso.recycle);
     Ok(())
+}
+
+/// What one [`tun_read_once`] call saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TunRead {
+    /// A frame was read and its packets fed to the compressor.
+    Packets,
+    /// `EAGAIN`: nothing queued.
+    Dry,
+    /// The read returned 0.
+    Eof,
+    /// `EINTR`: nothing read, try again.
+    Interrupted,
+}
+
+/// One TUN read, shared by [`drain_tun`] and the pipeline TUN reader so both
+/// handle a read identically. With `vnet_hdr`, a kernel-GRO'd super-frame is
+/// `split_gro`'d into `split_out`/`split_offs` and each MTU packet is pushed
+/// through `ack`; an unparseable frame feeds its body (post-prefix) as one
+/// packet; a read shorter than the prefix is dropped. Without `vnet_hdr` the
+/// read is one packet. `emit` returns `false` to stop feeding the rest of
+/// this frame's segments (an error downstream).
+pub(crate) fn tun_read_once(
+    tun_fd: RawFd,
+    vnet_hdr: bool,
+    buf: &mut [u8],
+    split_out: &mut Vec<u8>,
+    split_offs: &mut Vec<(usize, usize)>,
+    ack: &mut crate::ack_coalesce::AckCompressor,
+    mut emit: impl FnMut(&[u8]) -> bool,
+) -> io::Result<TunRead> {
+    // SAFETY: `buf` is a valid caller-owned buffer; `tun_fd` is a valid
+    // non-blocking TUN fd. TUN is not a socket, so we `read` rather than `recv`.
+    let n = unsafe { libc::read(tun_fd, buf.as_mut_ptr().cast(), buf.len()) };
+    if n < 0 {
+        let e = io::Error::last_os_error();
+        let raw = e.raw_os_error().unwrap_or(0);
+        if raw == libc::EWOULDBLOCK || raw == libc::EAGAIN {
+            return Ok(TunRead::Dry);
+        }
+        if raw == libc::EINTR {
+            return Ok(TunRead::Interrupted);
+        }
+        return Err(e);
+    }
+    if n == 0 {
+        return Ok(TunRead::Eof);
+    }
+    let n = usize::try_from(n).expect("non-negative read return fits usize");
+    let mut go = true;
+    if vnet_hdr {
+        if crate::tun_offload::split_gro(&buf[..n], split_out, split_offs) {
+            for &(s, l) in split_offs.iter() {
+                ack.push(&split_out[s..s + l], |pkt| go &= emit(pkt));
+                if !go {
+                    break;
+                }
+            }
+        } else if let Some(body) = buf.get(crate::tun_offload::VNET_HDR_LEN..n) {
+            // Unparseable vnet_hdr framing (e.g. GSO_NONE with a non-IPv4/TCP
+            // body, or any other read that isn't a segmentable TCP run):
+            // feed the frame body as a single packet, same as the plain path.
+            ack.push(body, |pkt| go &= emit(pkt));
+        }
+        // else: read shorter than the vnet_hdr prefix itself — drop it.
+    } else {
+        ack.push(&buf[..n], |pkt| go &= emit(pkt));
+    }
+    Ok(TunRead::Packets)
 }
 
 /// Pre-allocated vectorized I/O arena for `sendmmsg` and `recvmmsg`.

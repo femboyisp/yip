@@ -19,10 +19,11 @@ use super::batch::{Batch, BATCH_PACKETS, SLOTS_PER_DIRECTION};
 use super::waker::Waker;
 use crate::ack_coalesce::AckCompressor;
 use crate::poll::{
-    flush_tx, recv_mmsg, write_to_tun_with, GsoScratch, MmsgBatchArena, MAX_TUN_READS_PER_WAKE,
+    flush_tx, recv_mmsg, tun_read_once, write_to_tun_with, GsoScratch, MmsgBatchArena, TunRead,
+    MAX_TUN_READS_PER_WAKE,
 };
 use crate::spsc::{SpscConsumer, SpscProducer};
-use crate::tun_offload::{split_gro, Coalescer, MAX_GSO_PAYLOAD, VNET_HDR_LEN};
+use crate::tun_offload::{Coalescer, MAX_GSO_PAYLOAD, VNET_HDR_LEN};
 use crate::MAX_WIRE_DATAGRAM;
 
 /// Producer end of a slot ring.
@@ -308,45 +309,36 @@ pub fn spawn_tun_reader(
             if !fill.ensure_slot() {
                 break;
             }
-            // SAFETY: `buf` is a live buffer of `buf.len()` bytes; `tun_fd` is
-            // a non-blocking fd. TUN is not a socket, so `read` rather than `recv`.
-            let n = unsafe { libc::read(tun_fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
-                if n < 0 {
-                    let e = io::Error::last_os_error();
-                    match e.raw_os_error() {
-                        Some(libc::EINTR) => continue,
-                        Some(libc::EAGAIN) => {}
-                        _ => return Err(e),
+            let read = tun_read_once(
+                tun_fd,
+                vnet_hdr,
+                &mut buf,
+                &mut split_out,
+                &mut split_offs,
+                &mut ack,
+                |pkt| {
+                    fill.emit(pkt);
+                    !fill.halted
+                },
+            )?;
+            match read {
+                TunRead::Interrupted => continue,
+                TunRead::Packets => {}
+                TunRead::Dry | TunRead::Eof => {
+                    // Dry: release what is buffered, then wait for more.
+                    ack.flush(|pkt| fill.emit(pkt));
+                    fill.flush();
+                    reads = 0;
+                    if fill.halted {
+                        break;
                     }
-                }
-                // Dry: release what is buffered, then wait for more.
-                ack.flush(|pkt| fill.emit(pkt));
-                fill.flush();
-                reads = 0;
-                if fill.halted {
-                    break;
-                }
-                if n == 0 {
-                    std::thread::sleep(SNOOZE); // EOF: nothing to poll for
-                } else {
-                    poll_fd(tun_fd, libc::POLLIN, IDLE_POLL_MS)?;
-                }
-                continue;
-            }
-            let n = usize::try_from(n).expect("positive read return fits usize");
-            if vnet_hdr {
-                if split_gro(&buf[..n], &mut split_out, &mut split_offs) {
-                    for &(s, l) in &split_offs {
-                        ack.push(&split_out[s..s + l], |pkt| fill.emit(pkt));
+                    if read == TunRead::Eof {
+                        std::thread::sleep(SNOOZE); // nothing to poll for
+                    } else {
+                        poll_fd(tun_fd, libc::POLLIN, IDLE_POLL_MS)?;
                     }
-                } else if let Some(body) = buf.get(VNET_HDR_LEN..n) {
-                    // Unparseable vnet_hdr framing: the frame body as one packet.
-                    ack.push(body, |pkt| fill.emit(pkt));
+                    continue;
                 }
-                // else: shorter than the vnet_hdr prefix itself, dropped.
-            } else {
-                ack.push(&buf[..n], |pkt| fill.emit(pkt));
             }
             if fill.halted {
                 break;
@@ -362,18 +354,17 @@ pub fn spawn_tun_reader(
     })
 }
 
-/// UDP writer: sends each slot's `egress` with [`flush_tx`] (GSO when
-/// `has_uso`), then returns the cleared slot through `free`.
+/// UDP writer: sends each slot's `egress` with [`flush_tx`] (GSO enabled
+/// until a send reports it unsupported, as in `run_poll`), then returns the
+/// cleared slot through `free`.
 pub fn spawn_udp_writer(
     udp_fd: RawFd,
-    has_uso: bool,
     input: Rx,
     free: Tx,
     stop: Stop,
 ) -> JoinHandle<io::Result<()>> {
     spawn("yip-udp-tx", move || {
         let mut gso = GsoScratch::new();
-        gso.enabled = has_uso;
         let mut backoff = Backoff::new();
         while !stop.stopped() {
             let Some(mut b) = input.pop() else {
@@ -394,14 +385,21 @@ pub fn spawn_udp_writer(
     })
 }
 
-/// Write `frame` to the TUN fd, waiting on `POLLOUT` while it would block.
+/// Write all of `frame` to the TUN fd, waiting on `POLLOUT` while it would block.
 /// Other errors drop the frame, as `poll`'s TUN write does. `false` once stopped.
-fn write_frame(tun_fd: RawFd, frame: &[u8], stop: &Stop) -> io::Result<bool> {
+fn write_frame(tun_fd: RawFd, mut frame: &[u8], stop: &Stop) -> io::Result<bool> {
     loop {
         // SAFETY: `frame` is a live slice; `tun_fd` is an open fd.
         let rc = unsafe { libc::write(tun_fd, frame.as_ptr().cast(), frame.len()) };
         if rc >= 0 {
-            return Ok(true);
+            // A TUN write is all or nothing; a short write (a pipe standing in
+            // for TUN) continues with the rest.
+            let n = usize::try_from(rc).expect("non-negative write return fits usize");
+            frame = &frame[n.min(frame.len())..];
+            if frame.is_empty() || n == 0 {
+                return Ok(true);
+            }
+            continue;
         }
         let e = io::Error::last_os_error();
         match e.raw_os_error() {
@@ -421,16 +419,18 @@ fn write_frame(tun_fd: RawFd, frame: &[u8], stop: &Stop) -> io::Result<bool> {
 }
 
 /// TUN writer: writes each packet through [`write_to_tun_with`] and a
-/// [`Coalescer`], retrying on `EAGAIN`, then returns the cleared slot.
+/// [`Coalescer`] (UDP segments coalesce when `has_uso`, as in `run_poll`),
+/// retrying on `EAGAIN`, then returns the cleared slot.
 pub fn spawn_tun_writer(
     tun_fd: RawFd,
     vnet_hdr: bool,
+    has_uso: bool,
     input: Rx,
     free: Tx,
     stop: Stop,
 ) -> JoinHandle<io::Result<()>> {
     spawn("yip-tun-tx", move || {
-        let mut coalescer = Coalescer::new(false);
+        let mut coalescer = Coalescer::new(has_uso);
         let mut backoff = Backoff::new();
         while !stop.stopped() {
             let Some(b) = input.pop() else {
@@ -766,7 +766,7 @@ mod tests {
         let (in_tx, in_rx) = ring();
         let (free_tx, free_rx) = ring();
         let stop = Stop::new();
-        let h = spawn_udp_writer(sock.as_raw_fd(), true, in_rx, free_tx, stop.clone());
+        let h = spawn_udp_writer(sock.as_raw_fd(), in_rx, free_tx, stop.clone());
         for seq in 0u64..10 {
             let mut b = Batch::new();
             b.seq = seq;
@@ -809,7 +809,7 @@ mod tests {
         let (in_tx, in_rx) = ring();
         let (free_tx, free_rx) = ring();
         let stop = Stop::new();
-        let h = spawn_tun_writer(wr, false, in_rx, free_tx, stop.clone());
+        let h = spawn_tun_writer(wr, false, false, in_rx, free_tx, stop.clone());
         for seq in 0u64..10 {
             let mut b = Batch::new();
             b.seq = seq;
@@ -896,7 +896,7 @@ mod tests {
             win_tx.push(b).unwrap();
         }
         let (wfree_tx, _wfree_rx) = full_ring();
-        let uw = spawn_udp_writer(wsock.as_raw_fd(), false, win_rx, wfree_tx, stop.clone());
+        let uw = spawn_udp_writer(wsock.as_raw_fd(), win_rx, wfree_tx, stop.clone());
 
         // TUN writer: input full, the pipe is never read so it fills up.
         let (prd, pwr) = pipe();
@@ -908,7 +908,7 @@ mod tests {
             pin_tx.push(b).unwrap();
         }
         let (pfree_tx, _pfree_rx) = ring();
-        let tw = spawn_tun_writer(pwr, false, pin_rx, pfree_tx, stop.clone());
+        let tw = spawn_tun_writer(pwr, false, false, pin_rx, pfree_tx, stop.clone());
         // Wait until the pipe is full, so the TUN writer is parked on POLLOUT.
         let probe = [1u8; 1500];
         assert!(wait_until(Duration::from_secs(5), || {
@@ -924,6 +924,155 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(2));
         for fd in [trd, twr, prd, pwr] {
             close(fd);
+        }
+    }
+
+    /// Read whatever the pipe holds into `stream`; at most `max` bytes per call.
+    fn read_some(rd: RawFd, stream: &mut Vec<u8>, max: usize) {
+        let mut buf = [0u8; 65536];
+        let max = max.min(buf.len());
+        // SAFETY: `buf` is live and at least `max` bytes; `rd` is an open pipe read end.
+        let n = unsafe { libc::read(rd, buf.as_mut_ptr().cast(), max) };
+        if n > 0 {
+            stream.extend_from_slice(&buf[..usize::try_from(n).unwrap()]);
+        }
+    }
+
+    /// Pop returned slots until `want` came back.
+    fn slots_returned(free: &Rx, want: usize) -> bool {
+        let mut returned = 0;
+        wait_until(Duration::from_secs(10), || {
+            while let Some(b) = free.pop() {
+                assert_eq!(b.count, 0, "returned slot is cleared");
+                returned += 1;
+            }
+            returned == want
+        })
+    }
+
+    #[test]
+    fn slow_tun_writer_loses_nothing_when_the_device_blocks() {
+        // 64 x 64 x 1500 B is ~6 MB through a 64 KB pipe that is read slowly,
+        // so the writer keeps hitting EAGAIN and must retry, not drop.
+        const PKT: usize = 1500;
+        const BATCHES: usize = SLOTS_PER_DIRECTION;
+        const TOTAL: usize = BATCHES * crate::pipeline::BATCH_PACKETS;
+        let (rd, wr) = pipe();
+        let (in_tx, in_rx) = ring();
+        let (free_tx, free_rx) = ring();
+        let stop = Stop::new();
+        let h = spawn_tun_writer(wr, false, false, in_rx, free_tx, stop.clone());
+        let mut n = 0u32;
+        for seq in 0..BATCHES as u64 {
+            let mut b = Batch::new();
+            b.seq = seq;
+            let mut p = [0u8; PKT];
+            while b.count < crate::pipeline::BATCH_PACKETS {
+                p[..4].copy_from_slice(&n.to_be_bytes());
+                assert!(b.push(&p, SRC));
+                n += 1;
+            }
+            in_tx.push(b).unwrap();
+        }
+        let mut stream = Vec::new();
+        assert!(wait_until(Duration::from_secs(60), || {
+            read_some(rd, &mut stream, PKT);
+            std::thread::yield_now();
+            stream.len() >= TOTAL * PKT
+        }));
+        // Nothing beyond the packets either.
+        read_some(rd, &mut stream, PKT);
+        assert_eq!(stream.len(), TOTAL * PKT);
+        let nums: Vec<u32> = stream.chunks(PKT).map(number).collect();
+        assert_eq!(nums, (0..u32::try_from(TOTAL).unwrap()).collect::<Vec<_>>());
+        assert!(slots_returned(&free_rx, BATCHES));
+        stop.stop();
+        join_within(h, Duration::from_secs(1)).unwrap();
+        close(rd);
+        close(wr);
+    }
+
+    /// Split a byte stream of vnet_hdr frames (IPv4) into TCP segments.
+    /// Returns (segments, frames, frames that carried more than one segment).
+    fn decode_vnet_stream(stream: &[u8]) -> (Vec<Vec<u8>>, usize, usize) {
+        let (mut segs, mut frames, mut gso_frames) = (Vec::new(), 0, 0);
+        let mut off = 0;
+        let (mut out, mut offs) = (Vec::new(), Vec::new());
+        while stream.len() >= off + VNET_HDR_LEN + 4 {
+            let ip = off + VNET_HDR_LEN;
+            let total = usize::from(u16::from_be_bytes([stream[ip + 2], stream[ip + 3]]));
+            let end = ip + total;
+            if stream.len() < end {
+                break;
+            }
+            assert!(crate::tun_offload::split_gro(
+                &stream[off..end],
+                &mut out,
+                &mut offs
+            ));
+            frames += 1;
+            if offs.len() > 1 {
+                gso_frames += 1;
+            }
+            segs.extend(offs.iter().map(|&(s, l)| out[s..s + l].to_vec()));
+            off = end;
+        }
+        (segs, frames, gso_frames)
+    }
+
+    #[test]
+    fn vnet_hdr_tun_writer_coalesces_every_segment_once_in_order() {
+        const SEG: usize = 100;
+        const SEGS: usize = 150;
+        for has_uso in [false, true] {
+            let (rd, wr) = pipe();
+            let (in_tx, in_rx) = ring();
+            let (free_tx, free_rx) = ring();
+            let stop = Stop::new();
+            let h = spawn_tun_writer(wr, true, has_uso, in_rx, free_tx, stop.clone());
+            // Three batches of 50 contiguous segments of one flow.
+            for seq in 0u64..3 {
+                let mut b = Batch::new();
+                b.seq = seq;
+                for j in 0..50 {
+                    let i = usize::try_from(seq).unwrap() * 50 + j;
+                    let mut payload = [0u8; SEG];
+                    payload[..4].copy_from_slice(&u32::try_from(i).unwrap().to_be_bytes());
+                    let tcp_seq = 1000 + u32::try_from(i * SEG).unwrap();
+                    assert!(b.push(&ipv4_tcp(tcp_seq, &payload), SRC));
+                }
+                in_tx.push(b).unwrap();
+            }
+            // The last segments are only written by the flush on empty input.
+            let mut stream = Vec::new();
+            let mut decoded = (Vec::new(), 0, 0);
+            assert!(
+                wait_until(Duration::from_secs(10), || {
+                    read_some(rd, &mut stream, usize::MAX);
+                    decoded = decode_vnet_stream(&stream);
+                    decoded.0.len() >= SEGS
+                }),
+                "has_uso={has_uso}: got {} of {SEGS} segments",
+                decoded.0.len()
+            );
+            let (segs, frames, gso_frames) = decoded;
+            assert_eq!(segs.len(), SEGS, "has_uso={has_uso}");
+            for (i, p) in segs.iter().enumerate() {
+                let tcp_seq = u32::from_be_bytes(p[24..28].try_into().unwrap());
+                assert_eq!(
+                    tcp_seq,
+                    1000 + u32::try_from(i * SEG).unwrap(),
+                    "segment {i}"
+                );
+                assert_eq!(number(&p[40..]), u32::try_from(i).unwrap(), "segment {i}");
+            }
+            assert!(gso_frames > 0, "segments were coalesced into GSO frames");
+            assert!(frames < SEGS);
+            assert!(slots_returned(&free_rx, 3));
+            stop.stop();
+            join_within(h, Duration::from_secs(1)).unwrap();
+            close(rd);
+            close(wr);
         }
     }
 }
