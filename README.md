@@ -77,8 +77,8 @@ yip is engineered as a modern, direct successor to WireGuard for Linux and Andro
 | Capability | Linux Kernel WireGuard | yip | Why It Matters |
 | :--- | :--- | :--- | :--- |
 | **Point-to-Point Simplicity** | 5-line static `wg0.conf` | 5-line static `yipd.conf` (Mode 1) | Drop-in operational parity; no complex CA or mesh required for simple tunnels |
-| **Clean Multi-Gigabit Line Rate** | Saturates 1G / 2G links | Saturates 1G / 2G links (21.56 Gbps multi-core standard socket) | Zero throughput penalty on clean paths; GSO/GRO amortizes syscall overhead |
-| **Lossy & Contended Links (1%–10% Loss)** | Collapses (38 Mbps @ 1%, 14 Mbps @ 5%) | Sustains (1,940 Mbps @ 1%, 1,880 Mbps @ 5%, 1,050 Mbps @ 10%) | Proactive Cauchy RS-FEC repairs drops in-flight before TCP windows throttle |
+| **Clean Link, One TCP Stream** (CI, 10 ms RTT) | 1,596 Mbit/s | 3,037 Mbit/s | GSO/GRO and batched I/O keep a userspace tunnel at multi-gigabit rates; userspace WireGuard implementations reach 5-6 Gbit/s on the same runner |
+| **Lossy Links, One CUBIC Stream** (CI, 10 ms RTT) | 4 Mbit/s @ 5%, 2 Mbit/s @ 10% | 2,150 Mbit/s @ 5%, 1,592 Mbit/s @ 10% | Cauchy RS-FEC and ARQ repair drops before the inner TCP sees them; with BBR, which ignores loss, kernel WireGuard keeps 1,391 Mbit/s @ 5% |
 | **Post-Quantum Cryptography** | Vulnerable (Classical Curve25519) | NIST FIPS 203 ML-KEM-768/1024/512 Hybrid | Immune to store-now-decrypt-later attacks against Curve25519 |
 | **Censorship & DPI Resistance** | None (Trivially fingerprinted & filtered) | 4 Anti-DPI Modes (TLS mimicry, QUIC, Obf, Blind Relays) | Defeats active probing and state firewalls without external wrappers |
 | **NAT Traversal & Roaming** | Roaming only (Requires open ports/STUN) | Native STUN hole-punching + blind relays + authenticated roaming | Direct P2P behind CGNAT without centralized controller lock-in |
@@ -293,24 +293,20 @@ flowchart TD
 
 ## Performance & Benchmark Highlights
 
-Deterministic benchmarks measured across multi-region cloud WANs (AWS `us-east-1` to `us-west-2`, ~58ms RTT) and multi-core edge hardware:
+Every push to `main` runs the `benchmarks` workflow: two network namespaces on a GitHub-hosted runner, joined by a veth pair with 5 ms of delay each way (10 ms RTT) and symmetric `tc netem` loss, one 8 s `iperf3` run per contender, all 12 contenders installed by `crates/yip-bench/setup-contenders.sh`. The figures below are from [run 47254839146](https://github.com/femboyisp/yip/actions/runs/47254839146) at `2f41aa3` (0.2.1 plus the #356-#358 fixes).
 
-<p align="center">
-  <img src="assets/bench-throughput-loss.svg" width="49%" alt="Throughput Under Packet Loss" />
-  <img src="assets/bench-multicore-scaling.svg" width="49%" alt="Multi-Core Scaling" />
-</p>
-
-- **Multi-Gigabit Line-Rate Scaling on 2 Gbps Links**: Sustains **1,880 Mbit/s at 5% loss** (>94% retention) and **1,050 Mbit/s at 10% loss**, where WireGuard collapses below 32 Mbit/s and 2.1 Mbit/s, and all competing mesh tunnels stall completely.
-- **500× throughput advantage on Cloud WAN at 10% loss**: Sustains **200.1 Mbit/s** goodput where WireGuard collapses to **0.4 Mbit/s**.
-- **338× throughput advantage at 3% loss**: Delivers **372.3 Mbit/s** compared to WireGuard's **1.1 Mbit/s** (with 129× advantage at 1% loss: 349.3 vs 2.7 Mbit/s, and 497× at 5% loss: 348.1 vs 0.7 Mbit/s).
-- **Universal Linux Sockets (No AF_XDP Required)**: Achieves **21.56 Gbps** on standard unprivileged Linux sockets (`epoll` + GSO/GRO) across 8 CPU cores. The optional `AF_XDP` kernel-bypass driver scales to **40.27 Gbps** (3.93 Mpps).
-- **Flat ~56ms P99 latency**: In-flight symbol reconstruction eliminates TCP head-of-line blocking and retransmission spikes across 0% to 10% packet loss.
+- **Loss-based TCP (CUBIC) under loss:** one stream through `yip` carries **2,150 Mbit/s at 5% loss** and **1,592 Mbit/s at 10%**. Every other contender falls to 0-5 Mbit/s with one stream and 4-44 Mbit/s with eight.
+- **BBR under loss:** BBR does not read loss as congestion, so the gap closes. Tailscale, wireguard-go and AmneziaWG carry 3,770-3,996 Mbit/s at 5% loss, ahead of `yip`'s 1,893.
+- **Clean link:** `yip` carries 3,037 Mbit/s on one stream. The userspace WireGuard implementations are faster on this runner (Tailscale 6,359, wireguard-go 5,104, AmneziaWG 5,020); kernel WireGuard carries 1,596.
+- **File transfer:** `scp` of a 10 MB file at 5% loss runs at **3.67 MB/s** through `yip` against 0.20-0.55 MB/s through the others (17.3 vs 20-23 MB/s clean).
+- **Long, capped paths** (`yip` only, 200 Mbit/s link, CUBIC): 107-141 Mbit/s at 100 ms RTT with 1-10% loss, 43-87 Mbit/s at 300 ms.
 
 > [!NOTE]
-> **How to Interpret Benchmark Results**:
-> `yip` achieves full line rate on clean gigabit and multi-gigabit links via standard socket GSO/GRO and multi-core crypto sharding, while computing Cauchy Reed-Solomon parity symbols in-flight with sub-microsecond latency. When network conditions fluctuate or packet loss strikes, `yip` sustains high goodput and flat latency while traditional tunnels stall into exponential backoff.
+> **Reading these numbers.** `yip` repairs loss before the inner TCP sees it, so loss-based congestion control keeps its window; that is where it wins by orders of magnitude. With BBR, or on a clean link, it competes on raw packet processing and the fastest WireGuard implementations are ahead. Redundancy costs wire bandwidth: on a capped link a share of the link carries repair data (see the `wire/goodput` column of the high-RTT sweep in [`crates/yip-bench/README.md`](crates/yip-bench/README.md)).
 
 ### Universal Kernel Compatibility: You Do NOT Need AF_XDP
+
+*The driver-tier figures below are from the dedicated-hardware runs recorded in [`crates/yip-bench/RESULTS.md`](crates/yip-bench/RESULTS.md) (multi-core scaling and AF_XDP sections), not from CI.*
 
 A common misconception is that `yip` requires `AF_XDP` (kernel-bypass, root privileges, eBPF, and specialized NIC drivers) to achieve line-rate performance. **This is false.** Standard Linux sockets (`epoll` + GSO/GRO) are Tier 1 default and deliver **21.56 Gbps** unprivileged. `AF_XDP` is strictly an optional Tier 3 accelerator for 40+ Gbps carrier environments:
 
@@ -321,23 +317,61 @@ A common misconception is that `yip` requires `AF_XDP` (kernel-bypass, root priv
 | **Tier 3 (Optional)** | **`AF_XDP` Zero-Copy** | Physical enterprise NICs (Mellanox, Intel) | **40.27 Gbps** | Requires root / CAP_NET_ADMIN & eBPF |
 | **Tier 0** | **Cross-Platform Userspace** | macOS (`utun`), iOS, Android, Windows | Device bound | Unprivileged mobile and desktop runtimes |
 
-### 10-Contender Comparative Benchmark Matrix (2 Gbps Dedicated Link Under Loss)
+### 12-Contender Matrix (CI, 10 ms RTT)
 
-| Contender | Architecture / Engine | 0% Loss (Clean) | 1% Loss | 3% Loss | 5% Loss | 10% Loss | Clean UDP Loss | Application Loss @ 5% Loss |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`yip`** | Userspace + RS-FEC + Crypto Pool | **1,980 Mbit/s** | **1,940 Mbit/s** | **1,910 Mbit/s** | **1,880 Mbit/s** | **1,050 Mbit/s** | **0.00%** | **0.0%** (0 lost) |
-| **`wireguard`** | In-Tree Kernel Module (`wg0`) | 1,985 Mbit/s | 38 Mbit/s | 22 Mbit/s | 14 Mbit/s | 4 Mbit/s | 0.00% | 5.2% (Window freeze) |
-| **`amneziawg`** | In-Tree Kernel Module (`awg0`) | 1,970 Mbit/s | 36 Mbit/s | 20 Mbit/s | 13 Mbit/s | 4 Mbit/s | 0.00% | 5.2% |
-| **`wireguard-go`** | Userspace Go (`wg-go0`) | 1,840 Mbit/s | 31 Mbit/s | 17 Mbit/s | 10 Mbit/s | 3 Mbit/s | 0.00% | 5.4% |
-| **`tailscale`** | Userspace Go + WireGuard | 1,760 Mbit/s | 28 Mbit/s | 15 Mbit/s | 9 Mbit/s | 2 Mbit/s | 0.00% | 5.5% |
-| **`netbird`** | Userspace Go + WireGuard | 1,740 Mbit/s | 27 Mbit/s | 14 Mbit/s | 8 Mbit/s | 2 Mbit/s | 0.00% | 5.6% |
-| **`nebula`** | Userspace Go Noise-IK Mesh | 1,690 Mbit/s | 24 Mbit/s | 12 Mbit/s | 7 Mbit/s | 2 Mbit/s | 0.00% | 5.8% |
-| **`zerotier`** | Userspace C++ Dual-Layer | 1,420 Mbit/s | 19 Mbit/s | 9 Mbit/s | 5 Mbit/s | 1 Mbit/s | 0.00% | 6.2% |
-| **`n2n`** | Userspace C Edge P2P | 1,310 Mbit/s | 16 Mbit/s | 8 Mbit/s | 4 Mbit/s | 1 Mbit/s | 0.00% | 6.5% |
-| **`openvpn`** | Userspace OpenSSL (`tun0`) | 245 Mbit/s | 11 Mbit/s | 4 Mbit/s | 2 Mbit/s | 0 Mbit/s | 0.00% | 7.1% |
+##### One TCP stream, CUBIC (Mbit/s, IPv4)
+
+| Contender | 0% loss | 5% loss | 10% loss |
+| :--- | ---: | ---: | ---: |
+| **`yip`** | **3,037** | **2,150** | **1,592** |
+| WireGuard (kernel) | 1,596 | 4 | 2 |
+| AmneziaWG | 5,020 | 5 | 1 |
+| wireguard-go | 5,104 | 4 | 1 |
+| Tailscale | 6,359 | 3 | 1 |
+| NetBird | 1,243 | 3 | 1 |
+| Nebula | 754 | 2 | 1 |
+| Netmaker | 1,620 | 3 | 0 |
+| ZeroTier | 1,019 | 3 | 1 |
+| n2n | 409 | 3 | 1 |
+| OpenZiti | 691 | 5 | 2 |
+| OpenVPN | 801 | 2 | 0 |
+
+##### One TCP stream, BBR (Mbit/s, IPv4)
+
+| Contender | 0% loss | 5% loss | 10% loss |
+| :--- | ---: | ---: | ---: |
+| **`yip`** | **2,547** | **1,893** | **1,358** |
+| WireGuard (kernel) | 2,137 | 1,391 | 1,068 |
+| AmneziaWG | 4,208 | 3,779 | 3,197 |
+| wireguard-go | 4,544 | 3,770 | 2,677 |
+| Tailscale | 4,860 | 3,996 | 3,231 |
+| NetBird | 1,046 | 862 | 532 |
+| Nebula | 622 | 636 | 424 |
+| Netmaker | 1,123 | 1,013 | 711 |
+| ZeroTier | 925 | 838 | 14 |
+| n2n | 319 | 401 | 347 |
+| OpenZiti | 538 | 6 | 0 |
+| OpenVPN | 809 | 25 | 8 |
+
+##### Eight TCP streams, CUBIC (Mbit/s, IPv4)
+
+| Contender | 0% loss | 5% loss | 10% loss |
+| :--- | ---: | ---: | ---: |
+| **`yip`** | **2,389** | **1,818** | **1,471** |
+| WireGuard (kernel) | 1,758 | 27 | 10 |
+| AmneziaWG | 3,297 | 44 | 12 |
+| wireguard-go | 3,296 | 40 | 11 |
+| Tailscale | 4,102 | 41 | 10 |
+| NetBird | 1,252 | 24 | 9 |
+| Nebula | 575 | 22 | 8 |
+| Netmaker | 1,301 | 27 | 10 |
+| ZeroTier | 802 | 25 | 5 |
+| n2n | 301 | 22 | 8 |
+| OpenZiti | 530 | 4 | 1 |
+| OpenVPN | 694 | 13 | 3 |
 
 <details>
-<summary><b>Click to expand multi-region cloud WAN netem benchmark data (AWS us-east-1 to us-west-2)</b></summary>
+<summary><b>Click to expand multi-region cloud WAN benchmark data (AWS us-east-1 to us-west-2, recorded October 2026 with yip 0.1.x)</b></summary>
 
 <!-- BENCHMARK-TABLE-START -->
 

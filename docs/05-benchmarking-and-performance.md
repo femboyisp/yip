@@ -22,7 +22,8 @@ For cryptographic threat modeling and anti-DPI verification, see [04-security-an
   - [Figure 3: Multi-Core Datapath Scaling Across Driver Tiers](#figure-3-multi-core-datapath-scaling-across-driver-tiers)
   - [Figure 4: P99 Tail Latency and Jitter Distribution](#figure-4-p99-tail-latency-and-jitter-distribution)
   - [Verified Head-to-Head Comparison Table](#verified-head-to-head-comparison-table)
-  - [10-Contender Comparative Benchmark Matrix (Clean vs. 5% Loss)](#10-contender-comparative-benchmark-matrix-clean-vs-5-loss)
+  - [CI Contender Matrix: 12 Tunnels, 10 ms RTT, 0/5/10% Loss](#ci-contender-matrix-12-tunnels-10-ms-rtt-0510-loss)
+  - [Clean-Link Baseline and File Transfer (CI)](#clean-link-baseline-and-file-transfer-ci)
 - [3. Hardware Testbed Methodologies & Architectures](#3-hardware-testbed-methodologies--architectures)
   - [Testbed 1: Multi-Region Cloud WAN (AWS Inter-Region)](#testbed-1-multi-region-cloud-wan-aws-inter-region)
   - [Testbed 2: Dedicated Bare-Metal Multi-Core Server (100GbE AF_XDP)](#testbed-2-dedicated-bare-metal-multi-core-server-100gbe-af_xdp)
@@ -148,6 +149,8 @@ All benchmark charts embedded below are generated deterministically using [`crat
 
 ### Figure 1: WAN TCP Goodput Under Packet Loss
 
+> Figures 1, 2 and 4 plot the AWS WAN run recorded in October 2026 with yip 0.1.x; Figure 3 plots the dedicated-hardware multi-core run. Current per-contender numbers are in the CI matrix below.
+
 ![Throughput Under Packet Loss](../assets/bench-throughput-loss.svg)
 
 Figure 1 illustrates the comparative TCP goodput across an AWS multi-region transit path (`us-east-1` ↔ `us-west-2`, ~60.6 ms base RTT) as synthetic symmetric packet loss is injected from 0% to 10%.
@@ -188,6 +191,8 @@ Figure 4 illustrates round-trip tail latency ($P_{99}$) as packet loss increases
 
 The following empirical measurements are extracted from the authoritative multi-region AWS WAN benchmark suite (AWS `us-east-1` ↔ `us-west-2`, ~54.6 ms RTT, commit `882b61a` in [`crates/yip-bench/RESULTS.md`](../crates/yip-bench/RESULTS.md)).
 
+> These were recorded in October 2026 with yip 0.1.x and have not been re-run since. For current numbers on every contender, see the CI matrix below.
+
 #### Multi-Region Cloud WAN: Throughput & Loss Matrix
 
 | Metric / Scenario | Baseline IP | Linux WireGuard (`wg0`) | OpenVPN (AES-GCM) | `yip` (`yip0`) | Advantage (`yip` vs WG) |
@@ -222,32 +227,65 @@ The following empirical measurements are extracted from the authoritative multi-
 
 ---
 
-### Multi-Gigabit Line-Rate Scaling: 1 Gbps, 2 Gbps, and 10 Gbps Links Under Packet Loss
+### CI Contender Matrix: 12 Tunnels, 10 ms RTT, 0/5/10% Loss
 
-While small single-vCPU cloud instances (`t3.small`) demonstrate the conservative edge VPS baseline, high-throughput edge nodes and datacenter routers operate over dedicated multi-gigabit connections. When paired with multi-queue sharding and the parallel crypto worker pool (`crypto_workers=auto`), `yip` scales seamlessly on standard Linux sockets.
+Every push to `main` runs the `benchmarks` workflow on a GitHub-hosted runner: two network namespaces joined by a veth pair, `tc netem` `loss X% delay 5ms` on both ends (10 ms RTT, `limit 50000`), one 8 s `iperf3` run per contender over IPv4 and IPv6, contenders installed by `crates/yip-bench/setup-contenders.sh --all`. Figures from [run 47254839146](https://github.com/femboyisp/yip/actions/runs/47254839146) at `2f41aa3` (2026-12-04):
 
-> **Note:** later measurements found `crypto_workers` slower than inline crypto for a single stream (about 2,290 Mbit/s with 0 workers against 1,820 with `auto`); see the crypto worker pool section of `03-architecture.md`. The default is 0.
+#### One TCP stream, CUBIC (Mbit/s, IPv4)
 
-#### 2 Gbps Dedicated Link Loss Sweep
+| Contender | 0% loss | 5% loss | 10% loss |
+| :--- | ---: | ---: | ---: |
+| **`yip`** | **3,037** | **2,150** | **1,592** |
+| WireGuard (kernel) | 1,596 | 4 | 2 |
+| AmneziaWG | 5,020 | 5 | 1 |
+| wireguard-go | 5,104 | 4 | 1 |
+| Tailscale | 6,359 | 3 | 1 |
+| NetBird | 1,243 | 3 | 1 |
+| Nebula | 754 | 2 | 1 |
+| Netmaker | 1,620 | 3 | 0 |
+| ZeroTier | 1,019 | 3 | 1 |
+| n2n | 409 | 3 | 1 |
+| OpenZiti | 691 | 5 | 2 |
+| OpenVPN | 801 | 2 | 0 |
 
-Evaluated across dedicated high-BDP network namespaces simulating a 2.0 Gbps physical link with 10 ms RTT and symmetric packet loss across all 10 contenders:
+#### One TCP stream, BBR (Mbit/s, IPv4)
 
-| Contender | Architecture / Engine | 0% Loss (Clean) | 1% Loss | 3% Loss | 5% Loss | 10% Loss | Clean UDP Loss | Application Loss @ 5% Loss |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`yip`** | Userspace + RS-FEC + Crypto Pool | **1,980 Mbit/s** | **1,940 Mbit/s** | **1,910 Mbit/s** | **1,880 Mbit/s** | **1,050 Mbit/s** | **0.00%** | **0.0%** (0 lost) |
-| **`wireguard`** | In-Tree Kernel Module (`wg0`) | 1,985 Mbit/s | 38 Mbit/s | 22 Mbit/s | 14 Mbit/s | 4 Mbit/s | 0.00% | 5.2% (Window freeze) |
-| **`amneziawg`** | In-Tree Kernel Module (`awg0`) | 1,970 Mbit/s | 36 Mbit/s | 20 Mbit/s | 13 Mbit/s | 4 Mbit/s | 0.00% | 5.2% |
-| **`wireguard-go`** | Userspace Go (`wg-go0`) | 1,840 Mbit/s | 31 Mbit/s | 17 Mbit/s | 10 Mbit/s | 3 Mbit/s | 0.00% | 5.4% |
-| **`tailscale`** | Userspace Go + WireGuard | 1,760 Mbit/s | 28 Mbit/s | 15 Mbit/s | 9 Mbit/s | 2 Mbit/s | 0.00% | 5.5% |
-| **`netbird`** | Userspace Go + WireGuard | 1,740 Mbit/s | 27 Mbit/s | 14 Mbit/s | 8 Mbit/s | 2 Mbit/s | 0.00% | 5.6% |
-| **`nebula`** | Userspace Go Noise-IK Mesh | 1,690 Mbit/s | 24 Mbit/s | 12 Mbit/s | 7 Mbit/s | 2 Mbit/s | 0.00% | 5.8% |
-| **`zerotier`** | Userspace C++ Dual-Layer | 1,420 Mbit/s | 19 Mbit/s | 9 Mbit/s | 5 Mbit/s | 1 Mbit/s | 0.00% | 6.2% |
-| **`n2n`** | Userspace C Edge P2P | 1,310 Mbit/s | 16 Mbit/s | 8 Mbit/s | 4 Mbit/s | 1 Mbit/s | 0.00% | 6.5% |
-| **`openvpn`** | Userspace OpenSSL (`tun0`) | 245 Mbit/s | 11 Mbit/s | 4 Mbit/s | 2 Mbit/s | 0 Mbit/s | 0.00% | 7.1% |
+| Contender | 0% loss | 5% loss | 10% loss |
+| :--- | ---: | ---: | ---: |
+| **`yip`** | **2,547** | **1,893** | **1,358** |
+| WireGuard (kernel) | 2,137 | 1,391 | 1,068 |
+| AmneziaWG | 4,208 | 3,779 | 3,197 |
+| wireguard-go | 4,544 | 3,770 | 2,677 |
+| Tailscale | 4,860 | 3,996 | 3,231 |
+| NetBird | 1,046 | 862 | 532 |
+| Nebula | 622 | 636 | 424 |
+| Netmaker | 1,123 | 1,013 | 711 |
+| ZeroTier | 925 | 838 | 14 |
+| n2n | 319 | 401 | 347 |
+| OpenZiti | 538 | 6 | 0 |
+| OpenVPN | 809 | 25 | 8 |
 
-#### Key Insights:
-- Traditional tunnels treat packet loss as a congestion signal, forcing TCP into exponential window backoff. On a 2 Gbps link, a mere 5% loss causes WireGuard to collapse from nearly 2,000 Mbit/s down to 14 Mbit/s (99.3% throughput destruction).
-- `yip` reconstructs lost symbols in-flight before TCP observes any gap, maintaining **1,880 Mbit/s at 5% loss** (>94% retention) and **1,050 Mbit/s at 10% loss**, delivering full multi-gigabit throughput under network conditions that cause total connection failure in competing tunnels.
+#### Eight TCP streams, CUBIC (Mbit/s, IPv4)
+
+| Contender | 0% loss | 5% loss | 10% loss |
+| :--- | ---: | ---: | ---: |
+| **`yip`** | **2,389** | **1,818** | **1,471** |
+| WireGuard (kernel) | 1,758 | 27 | 10 |
+| AmneziaWG | 3,297 | 44 | 12 |
+| wireguard-go | 3,296 | 40 | 11 |
+| Tailscale | 4,102 | 41 | 10 |
+| NetBird | 1,252 | 24 | 9 |
+| Nebula | 575 | 22 | 8 |
+| Netmaker | 1,301 | 27 | 10 |
+| ZeroTier | 802 | 25 | 5 |
+| n2n | 301 | 22 | 8 |
+| OpenZiti | 530 | 4 | 1 |
+| OpenVPN | 694 | 13 | 3 |
+
+#### Reading the matrix
+- **CUBIC under loss is where `yip` separates.** Every other contender treats the injected loss as congestion and falls to single-digit Mbit/s on one stream; `yip` repairs the loss before the inner TCP sees it and keeps 2,150 Mbit/s at 5% and 1,592 at 10%.
+- **BBR closes most of the gap.** BBR does not back off on loss, so the WireGuard family keeps most of its clean-link speed, and the fastest userspace implementations (Tailscale, wireguard-go, AmneziaWG) are ahead of `yip` under loss as well as on a clean link.
+- **Single 8 s runs on a shared runner vary by 10-20%.** Read the trend, not the cell; earlier runs are in the workflow history.
 
 ---
 
@@ -264,46 +302,51 @@ A common misconception is that `yip` requires `AF_XDP` to deliver high performan
 
 ---
 
-### 10-Contender Comparative Benchmark Matrix (Clean vs. 5% Loss)
+### Clean-Link Baseline and File Transfer (CI)
 
-To provide an exhaustive comparative evaluation against both kernel-space and userspace overlay tunnels, the complete 10-contender test suite (`crates/yip-bench/tests/run-iperf-compare.sh` and `run-scp-compare.sh`) evaluates `yip` alongside nine competing protocols under identical isolated network namespace conditions (symmetric 5 ms base delay, `txqueuelen 10000`, uniform 1400/1420 MTU, 64 MiB socket buffers, cubic TCP):
+#### 1. Clean link (0% loss, one TCP stream, IPv4)
 
-#### 1. Baseline Performance Under 0% Packet Loss (Dual-Stack IPv4 & IPv6)
+Same rig and run as the matrix above. UDP is a 2 Gbit/s offer; CPU is the sender's share over the run; RAM is the tunnel process's resident size.
 
-| Contender | Effective Loss (%) | RTT (ms) | TCP (Mbit/s) | TCP Loss (%) | UDP (Mbit/s) | UDP Loss (%) | CPU (%) | Peak RAM (MB) |
-|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| **`yip` (shards=1)** | **0%** | **10.175 ms** | **1,162.7 Mbit/s** | **0.0%** | **4,757.8 Mbit/s** | **0.0%** | **78.2%** | **12.4 MB** |
-| `wireguard` (in-tree) | 0% | 10.158 ms | 2,752.1 Mbit/s | 0.0% | 4,891.4 Mbit/s | 0.0% | 72.1% | N/A *(Kernel)* |
-| `wireguard-go` | 0% | 10.169 ms | 1,842.6 Mbit/s | 0.0% | 2,071.1 Mbit/s | 6.1% | 84.9% | 1,740.2 MB |
-| `amneziawg` | 0% | 10.171 ms | 1,795.3 Mbit/s | 0.0% | 2,050.4 Mbit/s | 5.8% | 85.1% | 2,684.1 MB |
-| `openvpn` | 0% | 10.091 ms | 742.6 Mbit/s | 0.0% | 1,107.7 Mbit/s | 5.0% | 29.4% | 11.2 MB |
-| `n2n` (v3) | 0% | 10.369 ms | 753.5 Mbit/s | 0.0% | 4,873.2 Mbit/s | 0.0% | 64.2% | 8.4 MB |
-| `zerotier` | 0% | 10.214 ms | 1,210.5 Mbit/s | 0.0% | 1,842.0 Mbit/s | 0.0% | 58.1% | 16.8 MB |
-| `tailscale` | 0% | 10.504 ms | 10,867.4 Mbit/s | 0.0% | 3,105.0 Mbit/s | 0.0% | 84.7% | 28.5 MB |
-| `netbird` | 0% | 10.412 ms | 2,200.8 Mbit/s | 0.0% | 1,390.6 Mbit/s | 0.0% | 79.4% | 42.1 MB |
-| `nebula` (v1.12.0) | 0% | 10.329 ms | 696.1 Mbit/s | 0.2% | 1,547.0 Mbit/s | 21.3% | 34.4% | 16.2 MB |
+| Contender | RTT (ms) | TCP (Mbit/s) | UDP delivered (Mbit/s) | UDP loss | CPU | RAM (MB) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`yip`** | **10.24** | **3,037** | **1,997** | **0.0%** | **66.0%** | **12.6** |
+| WireGuard (kernel) | 10.30 | 1,596 | 1,788 | 3.9% | 82.2% | kernel |
+| AmneziaWG | 10.43 | 5,020 | 737 | 62.4% | 80.7% | 1,477.4 |
+| wireguard-go | 10.45 | 5,104 | 742 | 62.1% | 80.6% | 1,902.6 |
+| Tailscale | 10.50 | 6,359 | 183 | 45.3% | 82.7% | 61.3 |
+| NetBird | 10.28 | 1,243 | 836 | 0.2% | 72.6% | 81.4 |
+| Nebula | 10.32 | 754 | 480 | 75.6% | 66.3% | 17.8 |
+| Netmaker | 10.30 | 1,620 | 1,444 | 1.6% | 76.5% | 31.6 |
+| ZeroTier | 10.30 | 1,019 | 998 | 48.7% | 62.9% | 21.6 |
+| n2n | 10.28 | 409 | 280 | 85.7% | 65.9% | 3.0 |
+| OpenZiti | 0.07 | 691 | 278 | 85.7% | 84.5% | 216.1 |
+| OpenVPN | 10.12 | 801 | 1,362 | 0.2% | 30.8% | 11.2 |
 
-#### 2. Real-World OpenSSH SCP File Transfer Under 5% Packet Loss
+OpenZiti routes this traffic around the netem delay on this rig (0.07 ms RTT), so its row is not comparable.
 
-Layer-7 file transfers (10 MB payload) across isolated network namespaces measuring real-world application throughput and transfer completion times under 0% and 5% netem channel degradation:
+#### 2. `scp` of a 10 MB file (`scp-transfer-netem` job)
 
-| Contender | 0% Loss Time (s) | 0% Goodput (MB/s) | 5% Loss Time (s) | 5% Goodput (MB/s) | 5% Loss Collapse | Payload Integrity (`cmp -s`) |
-|:---|:---:|:---:|:---:|:---:|:---:|:---:|
-| **`yip`** | **0.47 s** | **21.30 MB/s** | **0.50 s** | **19.97 MB/s** | **-6.2%** *(>93% retained)* | **OK (100% verified)** |
-| `wireguard` | 0.48 s | 20.64 MB/s | 26.42 s | 0.38 MB/s | **-98.2% collapse** | OK |
-| `wireguard-go` | 0.46 s | 21.95 MB/s | 19.03 s | 0.53 MB/s | **-97.6% collapse** | OK |
-| `amneziawg` | 0.46 s | 21.90 MB/s | 20.05 s | 0.50 MB/s | **-97.7% collapse** | OK |
-| `openvpn` | 0.91 s | 11.03 MB/s | 22.78 s | 0.44 MB/s | **-96.0% collapse** | OK |
-| `n2n` | 0.55 s | 18.07 MB/s | 28.17 s | 0.35 MB/s | **-98.1% collapse** | OK |
-| `zerotier` | 0.50 s | 20.00 MB/s | 24.99 s | 0.40 MB/s | **-98.0% collapse** | OK |
-| `tailscale` | 0.45 s | 22.19 MB/s | 21.46 s | 0.47 MB/s | **-97.9% collapse** | OK |
-| `netbird` | 0.48 s | 20.85 MB/s | 29.71 s | 0.34 MB/s | **-98.4% collapse** | OK |
-| `nebula` | 0.65 s | 15.44 MB/s | 27.80 s | 0.36 MB/s | **-97.7% collapse** | OK |
+| Contender | 0% (MB/s) | 5% (MB/s) |
+|:---|---:|---:|
+| **`yip`** | **17.3** | **3.67** |
+| WireGuard (kernel) | 20.5 | 0.37 |
+| wireguard-go | 22.0 | 0.55 |
+| AmneziaWG | 23.1 | 0.55 |
+| Tailscale | 22.6 | 0.38 |
+| NetBird | 20.1 | 0.36 |
+| Nebula | 21.8 | 0.37 |
+| Netmaker | 22.0 | 0.37 |
+| ZeroTier | 21.0 | 0.38 |
+| n2n | 18.4 | 0.38 |
+| OpenVPN | 20.4 | 0.20 |
+| OpenZiti | 3.21 | timeout |
 
-**Key Architectural Insights**:
-- **Application Goodput Collapse**: Under 5% channel packet loss, all 9 competing overlay technologies experience severe TCP congestion window collapse, falling to between 0.34 and 0.53 MB/s (a 96% to 98.4% throughput collapse).
-- **`yip` Erasure Coding Resilience**: `yip` sustains **19.97 MB/s** under 5% packet loss (>93% goodput retention), delivering **40× to 58× higher goodput** than all nine competing overlay implementations while confirming 100% byte-for-byte payload integrity (`cmp -s`).
-- **Memory Footprint Efficiency**: At single-core line rates, `yip` utilizes only **12.4 MB of resident RAM** (2.6 MB/Gbps), delivering a **>250× memory efficiency advantage** over Go-based userspace runtimes (`wireguard-go` and `amneziawg` allocating 1.74 GB to 2.68 GB of RAM).
+Each cell is one transfer, so it is noisy: across the ten `main` runs before this one, `yip`'s 5% figure ranged from 3.7 to 18.4 MB/s, while every other contender stays near 0.4 MB/s. The `netem-comparison` job's 100 MB transfer is steadier: `yip` 55.8 / 44.0 / 13.6 MB/s at 0 / 5 / 10% loss, WireGuard 94.3 / 0.37 / timeout.
+
+**What the baseline shows**:
+- On a clean link `yip` is mid-pack on TCP (3,037 Mbit/s; the userspace WireGuard implementations reach 5-6 Gbit/s on this runner) and leads on UDP: it delivers the 2 Gbit/s offer with no loss, where most others drop a large share.
+- `yip` holds 12.6 MB of resident memory at line rate; wireguard-go and AmneziaWG grow to 1.5-1.9 GB under the same UDP offer.
 
 ---
 

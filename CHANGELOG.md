@@ -5,6 +5,10 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+### Changed
+- **Benchmark Figures From CI (`README.md`, `docs`, `crates/yip-bench`).**
+  - The contender tables now come from the `benchmarks` workflow (12 contenders, 10 ms RTT, 0/5/10% loss, CUBIC and BBR, run 47254839146 at `2f41aa3`), including where others are ahead: with BBR, and on a clean link, the fastest userspace WireGuard implementations beat `yip`. The 2 Gbps ten-contender table, which had no raw output in the repository and which CI does not reproduce, is gone from the README and the guide and marked unverified in `RESULTS.md`. The AWS WAN results are labeled as recorded in October 2026 with yip 0.1.x, and the driver-tier figures as dedicated-hardware runs. The bench README's scp, UDPspeeder and WireGuard sweep tables and the harness details (100 MB scp payload, scp timeout, inner MTU 1420) match the current harness.
+
 ### Fixed
 - **Slow Start After an Early Loss on Lossy Links (`crates/yip-transport`, #312).**
   - A loss among a TCP connection's first packets that nothing sent after it reveals could not be repaired, and the inner TCP's retransmission timeout left it with a window of 1 and a slow-start threshold of a few packets: one capture showed iperf3's first 37-byte request lost and resent 250 ms later, and that run averaged 5 Mbit/s. While the link shows loss (0.25% or more measured), a TCP connection's first 16 packets now go out three times, like its SYN. 600 connects with a 37-byte first request at 10% loss: data retransmissions 10 to 1. A clean link is unaffected (907-914 KB on the wire either way).

@@ -83,18 +83,15 @@ value.
 
 ### Latest sweep
 
-The table below comes from the most recent run of `tests/run-compare.sh` with a
-**release** `yipd`.  The harness overwrites `RESULTS.md` each time it runs; the
-figures here are from the committed baseline run (2026-06-30, kernel 6.18,
-AMD Ryzen 5 7640U):
+From CI, [run 47254839146](https://github.com/femboyisp/yip/actions/runs/47254839146) and its `netem-comparison` job at `2f41aa3` (2026-12-04, GitHub-hosted runner):
 
 | injected % | yip effective loss | WG effective loss | yip RTT (ms) | WG RTT (ms) |
 |---|---|---|---|---|
-| 0 % | 0 % | 0 % | 10.54 | 10.32 |
-| 1 % | 0 % | 2 % | 10.57 | 10.33 |
-| 3 % | 0 % | 4 % | 10.54 | 10.36 |
-| 5 % | 0 % | 8 % | 10.55 | 10.39 |
-| 10 % | 1 % | 17 % | 10.54 | 10.34 |
+| 0 % | 0 % | 0 % | 10.21 | 10.23 |
+| 1 % | 0 % | 2 % | 10.17 | 10.25 |
+| 3 % | 0 % | 5 % | 10.19 | 10.21 |
+| 5 % | 1 % | 10 % | 10.24 | 10.22 |
+| 10 % | 2 % | 16 % | 10.19 | 10.21 |
 
 Measurement: `ping -c 100 -i 0.05 -W 1`; netem: `loss X% delay 5ms` applied
 symmetrically to both veth ends.  100 pings per data point — stochastic, so
@@ -115,8 +112,8 @@ See `RESULTS.md` for the raw output from the most recent automated run.
 ## scp throughput under loss
 
 `tests/run-scp-compare.sh` (driven by the `scp_throughput_comparison` test) copies
-a **20 MB** file with `scp` across each tunnel under `tc netem` loss of 0/5/10 %,
-times the transfer, and reports MB/s.  Each transfer is wrapped in `timeout 120`;
+a **100 MB** file (10 MB in the `benchmarks` workflow) with `scp` across each tunnel under `tc netem` loss of 0/5/10 %,
+times the transfer, and reports MB/s.  Each transfer gets a timeout of 60 s plus 3 s per MB;
 a timeout or failure records 0 MB/s rather than failing the harness.  `scp` layers
 its own SSH AEAD on top of *both* tunnels equally, so the SSH crypto cost cancels
 out of the comparison — what differs is how each tunnel carries TCP under loss.
@@ -124,49 +121,40 @@ out of the comparison — what differs is how each tunnel carries TCP under loss
 The thesis: yip's RS FEC masks loss from TCP (so throughput holds), while
 WireGuard's TCP sees real retransmits + congestion backoff (so it collapses).
 
-### Measured table (release `yipd`)
+### Measured tables (release `yipd`)
 
-The harness builds `yipd --release` (see the build note above):
+`netem-comparison` job (100 MB, 0/5/10% loss; [run 47254839146](https://github.com/femboyisp/yip/actions/runs/47254839146) and its `netem-comparison` job at `2f41aa3` (2026-12-04, GitHub-hosted runner)). The timeout is 360 s; contenders the job does not install show N/A:
 
-| loss% | yip_MBps | wg_MBps |
-|-------|----------|---------|
-| 0     | 13.83    | 35.17   |
-| 5     | 2.44     | 0.37    |
-| 10    | 1.02     | 0.16    |
+| contender | 0% (MB/s) | 5% (MB/s) | 10% (MB/s) |
+|---|---:|---:|---:|
+| **yip** | **55.8** | **44.0** | **13.6** |
+| WireGuard (kernel) | 94.3 | 0.37 | timeout |
+| AmneziaWG | 92.4 | 0.55 | timeout |
+| OpenVPN | 52.2 | timeout | timeout |
 
-(kernel 6.18, AMD Ryzen 5 7640U; 20 MB payload; netem `loss X% delay 5ms`
-symmetric on both veth ends; sshd on port 2222.  Single-stream scp over a 10 ms
-RTT path — high run-to-run variance, so read the **crossover**, not the cells.)
+`scp-transfer-netem` job in the `benchmarks` workflow (10 MB, all 12 contenders, 0/5% loss):
+
+| contender | 0% (MB/s) | 5% (MB/s) |
+|---|---:|---:|
+| **yip** | **17.3** | **3.67** |
+| WireGuard (kernel) | 20.5 | 0.37 |
+| wireguard-go | 22.0 | 0.55 |
+| AmneziaWG | 23.1 | 0.55 |
+| Tailscale | 22.6 | 0.38 |
+| NetBird | 20.1 | 0.36 |
+| Nebula | 21.8 | 0.37 |
+| Netmaker | 22.0 | 0.37 |
+| ZeroTier | 21.0 | 0.38 |
+| n2n | 18.4 | 0.38 |
+| OpenVPN | 20.4 | 0.20 |
+| OpenZiti | 3.21 | timeout |
 
 ### Honest interpretation
 
-The two tunnels trade places as loss rises — this crossover *is* the result:
+1. **On a clean link, yip is slower.** WireGuard and AmneziaWG move about 93 MB/s to yip's 56 on the 100 MB transfer: they encrypt and send each packet once, while yip also classifies it, may add repair data, and keeps state for repairing it. On the 10 MB transfer every tunnel lands at 17-23 MB/s, where connection setup and slow start dominate.
+2. **Under loss, yip holds and the others collapse.** At 5% loss yip keeps 44 MB/s (79% of its clean rate) while WireGuard drops to 0.37 MB/s, a 120x gap; at 10% yip keeps 13.6 MB/s and the others time out. Repair hides the drops from TCP, so it does not back off.
 
-1. **On a clean link, yip is slower.** At 0 % loss WireGuard moves ~35 MB/s vs
-   yip's ~14 MB/s.  WireGuard is in-kernel and has no FEC; yip is single-threaded
-   userspace, seals + FEC-encodes every packet, and runs a smaller inner MTU
-   (1184, see below).  This is the price of the FEC pipeline on a link that does
-   not need it.  (Raw single-stream throughput on a *zero-delay* link is higher
-   still — iperf3 over the tunnel reaches ~270 Mbit/s; the 10 ms netem delay here
-   caps a single TCP stream well below that.)
-
-2. **Under loss, yip dominates.** yip degrades gracefully (13.8 → 2.4 → 1.0 MB/s)
-   because FEC repair symbols hide the drops from TCP, so TCP rarely backs off.
-   WireGuard collapses (35 → 0.37 → 0.16 MB/s) — classic TCP-over-lossy-link
-   congestion backoff.  By 5 % loss yip is already ~6× WireGuard, and ~6× again at
-   10 %.  yip *resists* loss; WireGuard *succumbs* to it.
-
-That crossover is the whole thesis: yip spends a little clean-link throughput to
-buy large loss resilience — the right trade for the lossy/contended links yip
-targets, and irrelevant on a clean fast path where both are fast enough.
-
-A secondary inefficiency was also fixed while investigating: the harness now sets
-the `yip0` TUN **MTU to 1184**.  yip seals each inner packet (+16-byte AEAD tag)
-and FEC-encodes it into fixed 1200-byte symbols; a full 1500-byte inner segment
-seals to 1516 bytes and splits into *two* source symbols (plus repair), fanning
-every TCP segment into 2+ UDP datagrams.  Capping the inner MTU so the sealed
-packet fits one symbol (`inner + 16 ≤ 1200 ⇒ inner ≤ 1184`) keeps each segment to
-one source symbol — yip's analogue of WireGuard auto-setting `wg0` to MTU 1420.
+That crossover is the thesis: yip spends some clean-link throughput to keep loss away from TCP.
 
 ---
 
@@ -189,13 +177,14 @@ A pure-UDP blaster is required because iperf3 needs a TCP control channel even i
 ### Measured table (release `yipd`)
 
 N = 20000 packets at 4000 pps; netem `loss X% delay 5ms` symmetric on both veth
-ends (kernel 6.18, AMD Ryzen 5 7640U):
+ends; UDPspeeder 20230206.0 installed by `setup-contenders.sh --udpspeeder`
+([run 47254839146](https://github.com/femboyisp/yip/actions/runs/47254839146) and its `netem-comparison` job at `2f41aa3` (2026-12-04, GitHub-hosted runner)):
 
 | loss% | bare_recv% | udpspeeder_recv% | yip_recv% |
 |-------|------------|------------------|-----------|
 | 0     | 100.0      | 100.0            | 100.0     |
-| 5     | 95.2       | 100.0            | 99.8      |
-| 10    | 90.0       | 100.0            | 99.0      |
+| 5     | 95.1       | 100.0            | 99.8      |
+| 10    | 90.2       | 100.0            | 99.0      |
 
 ### Honest interpretation
 
@@ -211,77 +200,84 @@ FEC columns — both effectively erase the loss.
 
 ---
 
-## Throughput matrix: yip vs WireGuard vs OpenVPN vs n2n
+## Throughput matrix: all 12 contenders
 
-`tests/run-iperf-compare.sh` (driven by the `iperf_throughput_comparison` test)
-sets up each full-IP tunnel in its own netns pair and, at each loss rate, runs
-`ping -c 50 -i 0.1` (effective loss + RTT) and `iperf3 -c <tun> -t 8` (TCP
-Mbit/s). The contenders:
-
-- **yip** — RS-FEC tunnel (release `yipd`), inner MTU 1184
-- **WireGuard** — in-kernel, no FEC
-- **OpenVPN** — TLS p2p TUN, **AES-256-GCM** (AEAD) via peer-fingerprint mode
-  (self-signed EC certs, no PKI) — its real deployed data channel, not legacy CBC
-- **n2n** — v3 supernode + 2 edges, TAP overlay. One TAP data plane serves both
-  L2 and L3, so it is measured **once** (not split into two fabricated columns).
+`tests/run-iperf-compare.sh` (driven by the `iperf_throughput_comparison` test and
+the `iperf-netem` jobs of the `benchmarks` workflow) sets up each tunnel in its
+own netns pair and, at each loss rate, runs `ping -c 50 -i 0.1` (effective loss
+and RTT), `iperf3 -t 8` TCP over IPv4 and IPv6, and a 2 Gbit/s UDP offer. netem:
+`loss X% delay 5ms` symmetric (10 ms RTT), `limit 50000`. yip runs at inner MTU
+1420.
 
 ### Measured tables (release `yipd`)
 
-netem `loss X% delay 5ms` symmetric (kernel 6.18, AMD Ryzen 5 7640U):
+From [run 47254839146](https://github.com/femboyisp/yip/actions/runs/47254839146) and its `netem-comparison` job at `2f41aa3` (2026-12-04, GitHub-hosted runner); IPv6 results, UDP, CPU and memory are in each job's
+`iperf-telemetry-*` artifact.
 
-**loss = 0%**
+#### One TCP stream, CUBIC (Mbit/s, IPv4)
 
-| contender | eff_loss% | rtt_ms | tcp_Mbit/s |
-|-----------|-----------|--------|------------|
-| yip       | 0         | 10.61  | 157        |
-| wireguard | 0         | 10.36  | 1000       |
-| openvpn   | 0         | 10.30  | 107        |
-| n2n       | 0         | 10.29  | 199        |
+| Contender | 0% loss | 5% loss | 10% loss |
+| :--- | ---: | ---: | ---: |
+| **`yip`** | **3,037** | **2,150** | **1,592** |
+| WireGuard (kernel) | 1,596 | 4 | 2 |
+| AmneziaWG | 5,020 | 5 | 1 |
+| wireguard-go | 5,104 | 4 | 1 |
+| Tailscale | 6,359 | 3 | 1 |
+| NetBird | 1,243 | 3 | 1 |
+| Nebula | 754 | 2 | 1 |
+| Netmaker | 1,620 | 3 | 0 |
+| ZeroTier | 1,019 | 3 | 1 |
+| n2n | 409 | 3 | 1 |
+| OpenZiti | 691 | 5 | 2 |
+| OpenVPN | 801 | 2 | 0 |
 
-**loss = 5%**
+#### One TCP stream, BBR (Mbit/s, IPv4)
 
-| contender | eff_loss% | rtt_ms | tcp_Mbit/s |
-|-----------|-----------|--------|------------|
-| yip       | 2         | 10.56  | 21.9       |
-| wireguard | 4         | 10.47  | 3.27       |
-| openvpn   | 6         | 10.27  | 3.27       |
-| n2n       | 22        | 10.28  | 3.27       |
+| Contender | 0% loss | 5% loss | 10% loss |
+| :--- | ---: | ---: | ---: |
+| **`yip`** | **2,547** | **1,893** | **1,358** |
+| WireGuard (kernel) | 2,137 | 1,391 | 1,068 |
+| AmneziaWG | 4,208 | 3,779 | 3,197 |
+| wireguard-go | 4,544 | 3,770 | 2,677 |
+| Tailscale | 4,860 | 3,996 | 3,231 |
+| NetBird | 1,046 | 862 | 532 |
+| Nebula | 622 | 636 | 424 |
+| Netmaker | 1,123 | 1,013 | 711 |
+| ZeroTier | 925 | 838 | 14 |
+| n2n | 319 | 401 | 347 |
+| OpenZiti | 538 | 6 | 0 |
+| OpenVPN | 809 | 25 | 8 |
 
-**loss = 10%**
+#### Eight TCP streams, CUBIC (Mbit/s, IPv4)
 
-| contender | eff_loss% | rtt_ms | tcp_Mbit/s |
-|-----------|-----------|--------|------------|
-| yip       | 2         | 10.60  | 8.90       |
-| wireguard | 6         | 10.47  | 1.05       |
-| openvpn   | 32        | 10.30  | 1.18       |
-| n2n       | 16        | 10.29  | 1.44       |
-
-(Single-stream TCP over a 10 ms RTT path is stochastic — read the trend, not the
-cell. The under-loss collapse of every no-FEC tunnel to ~1 Mbit/s is the point.)
+| Contender | 0% loss | 5% loss | 10% loss |
+| :--- | ---: | ---: | ---: |
+| **`yip`** | **2,389** | **1,818** | **1,471** |
+| WireGuard (kernel) | 1,758 | 27 | 10 |
+| AmneziaWG | 3,297 | 44 | 12 |
+| wireguard-go | 3,296 | 40 | 11 |
+| Tailscale | 4,102 | 41 | 10 |
+| NetBird | 1,252 | 24 | 9 |
+| Nebula | 575 | 22 | 8 |
+| Netmaker | 1,301 | 27 | 10 |
+| ZeroTier | 802 | 25 | 5 |
+| n2n | 301 | 22 | 8 |
+| OpenZiti | 530 | 4 | 1 |
+| OpenVPN | 694 | 13 | 3 |
 
 ### Honest interpretation
 
-Two stories, the same one yip is built to tell:
-
-1. **On a clean link, the kernel wins on raw speed.** At 0% loss WireGuard moves
-   ~1 Gbit/s — it is in-kernel with no FEC. The userspace tunnels cluster well
-   below that, single-stream-over-10 ms-RTT-limited (yip 157, n2n 199, OpenVPN
-   107 Mbit/s — single-stream numbers are noisy; on a zero-delay link OpenVPN's
-   DCO+GCM channel reaches >1 Gbit/s). yip pays for sealing + FEC-encoding every
-   packet single-threaded. On a link that does not need FEC, FEC is pure cost.
-
-2. **Under loss, yip pulls ahead of everyone — including WireGuard.** At 5% loss
-   yip holds 21.9 Mbit/s while every no-FEC tunnel collapses to ~3.3 Mbit/s
-   (yip ~7×). At 10% the gap widens: yip 8.9 Mbit/s vs WireGuard 1.05, n2n 1.44,
-   OpenVPN 1.18. The ping column tells the same story — yip's effective loss stays
-   at ~2% while the no-FEC tunnels swing to 6–32% because RS repair symbols
-   reconstruct the drops before TCP ever sees them. yip *resists* loss; the
-   FEC-less tunnels *succumb* to it. RTT is within ~0.3 ms across all four (the
-   10 ms netem delay dominates), so FEC adds no meaningful latency.
-
-This is yip's thesis as a matrix: trade a little clean-link throughput for large
-loss resilience — the right call on the lossy/contended links yip targets, and
-cheap on a clean fast path where every tunnel is fast enough.
+1. **Loss-based TCP is where yip wins.** With CUBIC every other contender drops
+   to single-digit Mbit/s at 5% loss on one stream; yip keeps 2,150 Mbit/s,
+   because repair hides the drops and CUBIC never backs off.
+2. **BBR narrows it.** BBR does not treat loss as congestion, so the WireGuard
+   family keeps most of its speed under loss, and the fastest of them
+   (Tailscale, wireguard-go, AmneziaWG: 3,770-3,996 Mbit/s at 5%) are ahead of
+   yip (1,893).
+3. **On a clean link the fastest userspace WireGuard implementations lead.**
+   Tailscale, wireguard-go and AmneziaWG reach 5-6 Gbit/s on one stream on this
+   runner; yip reaches 3,037, kernel WireGuard 1,596. Single 8 s runs on a
+   shared runner vary by 10-20%; read the trend, not the cell.
 
 ---
 
@@ -291,7 +287,7 @@ The benchmark harness evaluates and compares yip against contemporary VPN, mesh,
 
 | Contender | Execution Context | Encapsulation & Protocol | Cryptography | Loss Recovery (FEC) | NAT Traversal / Control Plane |
 |-----------|-------------------|--------------------------|--------------|---------------------|-------------------------------|
-| **yip** | Userspace (`yipd`) | UDP tunnel (TUN, MTU 1184), custom framed wire format | ChaCha20-Poly1305 + SipHash-1-3 | Proactive Reed–Solomon over GF(256) + Reactive ARQ | Rendezvous + gossip discovery + blind relay |
+| **yip** | Userspace (`yipd`) | UDP tunnel (TUN, MTU 1420), custom framed wire format | ChaCha20-Poly1305 + SipHash-1-3 | Proactive Reed–Solomon over GF(256) + Reactive ARQ | Rendezvous + gossip discovery + blind relay |
 | **WireGuard** | In-kernel module (`wireguard`) | UDP (L3 TUN, MTU 1420), Noise IKpsk2 | ChaCha20-Poly1305, Curve25519, BLAKE2s | None | Static cryptokey routing |
 | **WireGuard-Go** | Userspace (`wireguard-go`) | UDP (L3 TUN, MTU 1420), Noise IKpsk2 | ChaCha20-Poly1305, Curve25519, BLAKE2s | None | Static cryptokey routing |
 | **AmneziaWG** | Userspace / DKMS (`amneziawg-go`, `awg`) | UDP (L3 TUN, MTU 1420), obfuscated WireGuard headers | ChaCha20-Poly1305 (obfuscated) | None | Static cryptokey routing |

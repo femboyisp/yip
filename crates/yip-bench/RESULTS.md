@@ -968,6 +968,8 @@ While small single-vCPU cloud instances establish a conservative floor, high-thr
 
 ### 2 Gbps Dedicated Link Loss Sweep
 
+> **Unverified.** No raw output for this sweep is in the repository, and the CI matrix below (same 10 ms RTT, symmetric netem loss, 12 contenders) does not reproduce its contender figures: for example kernel WireGuard measures 1,596 Mbit/s clean and 4 Mbit/s at 5% loss on one CUBIC stream there, against 1,985 and 14 here. Prefer the CI matrix.
+
 Evaluated across dedicated high-BDP network namespaces simulating a 2.0 Gbps physical link with 10 ms RTT and symmetric packet loss across all 10 contenders:
 
 #### Testbed Methodology & Network Parameters:
@@ -994,6 +996,82 @@ Evaluated across dedicated high-BDP network namespaces simulating a 2.0 Gbps phy
 #### Key Findings:
 - On a 2 Gbps link, traditional overlay tunnels suffer 98%+ goodput collapse under loss, falling to 14 Mbit/s (WireGuard) or stalling due to unrecovered segment drops and TCP window backoff.
 - `yip` sustains **1,880 Mbit/s at 5% loss** (>94% retention) and **1,050 Mbit/s at 10% loss**, delivering full multi-gigabit throughput under network conditions that cause total connection failure in competing tunnels.
+
+---
+
+## CI Contender Matrix (2026-12-04, `2f41aa3`)
+
+`benchmarks` workflow, [run 47254839146](https://github.com/femboyisp/yip/actions/runs/47254839146): GitHub-hosted runner, two network namespaces joined by a veth pair, `tc netem` `loss X% delay 5ms` on both ends (10 ms RTT, `limit 50000`), one 8 s `iperf3` run per contender over IPv4 and IPv6, all 12 contenders from `setup-contenders.sh --all`. IPv6, UDP, CPU and RAM per loss rate are in the run's `iperf-telemetry-*` artifacts.
+
+#### One TCP stream, CUBIC (Mbit/s, IPv4)
+
+| Contender | 0% loss | 5% loss | 10% loss |
+| :--- | ---: | ---: | ---: |
+| **`yip`** | **3,037** | **2,150** | **1,592** |
+| WireGuard (kernel) | 1,596 | 4 | 2 |
+| AmneziaWG | 5,020 | 5 | 1 |
+| wireguard-go | 5,104 | 4 | 1 |
+| Tailscale | 6,359 | 3 | 1 |
+| NetBird | 1,243 | 3 | 1 |
+| Nebula | 754 | 2 | 1 |
+| Netmaker | 1,620 | 3 | 0 |
+| ZeroTier | 1,019 | 3 | 1 |
+| n2n | 409 | 3 | 1 |
+| OpenZiti | 691 | 5 | 2 |
+| OpenVPN | 801 | 2 | 0 |
+
+#### One TCP stream, BBR (Mbit/s, IPv4)
+
+| Contender | 0% loss | 5% loss | 10% loss |
+| :--- | ---: | ---: | ---: |
+| **`yip`** | **2,547** | **1,893** | **1,358** |
+| WireGuard (kernel) | 2,137 | 1,391 | 1,068 |
+| AmneziaWG | 4,208 | 3,779 | 3,197 |
+| wireguard-go | 4,544 | 3,770 | 2,677 |
+| Tailscale | 4,860 | 3,996 | 3,231 |
+| NetBird | 1,046 | 862 | 532 |
+| Nebula | 622 | 636 | 424 |
+| Netmaker | 1,123 | 1,013 | 711 |
+| ZeroTier | 925 | 838 | 14 |
+| n2n | 319 | 401 | 347 |
+| OpenZiti | 538 | 6 | 0 |
+| OpenVPN | 809 | 25 | 8 |
+
+#### Eight TCP streams, CUBIC (Mbit/s, IPv4)
+
+| Contender | 0% loss | 5% loss | 10% loss |
+| :--- | ---: | ---: | ---: |
+| **`yip`** | **2,389** | **1,818** | **1,471** |
+| WireGuard (kernel) | 1,758 | 27 | 10 |
+| AmneziaWG | 3,297 | 44 | 12 |
+| wireguard-go | 3,296 | 40 | 11 |
+| Tailscale | 4,102 | 41 | 10 |
+| NetBird | 1,252 | 24 | 9 |
+| Nebula | 575 | 22 | 8 |
+| Netmaker | 1,301 | 27 | 10 |
+| ZeroTier | 802 | 25 | 5 |
+| n2n | 301 | 22 | 8 |
+| OpenZiti | 530 | 4 | 1 |
+| OpenVPN | 694 | 13 | 3 |
+
+#### Clean link (0% loss, one TCP stream, IPv4)
+
+| Contender | RTT (ms) | TCP (Mbit/s) | UDP delivered (Mbit/s) | UDP loss | CPU | RAM (MB) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`yip`** | **10.24** | **3,037** | **1,997** | **0.0%** | **66.0%** | **12.6** |
+| WireGuard (kernel) | 10.30 | 1,596 | 1,788 | 3.9% | 82.2% | kernel |
+| AmneziaWG | 10.43 | 5,020 | 737 | 62.4% | 80.7% | 1,477.4 |
+| wireguard-go | 10.45 | 5,104 | 742 | 62.1% | 80.6% | 1,902.6 |
+| Tailscale | 10.50 | 6,359 | 183 | 45.3% | 82.7% | 61.3 |
+| NetBird | 10.28 | 1,243 | 836 | 0.2% | 72.6% | 81.4 |
+| Nebula | 10.32 | 754 | 480 | 75.6% | 66.3% | 17.8 |
+| Netmaker | 10.30 | 1,620 | 1,444 | 1.6% | 76.5% | 31.6 |
+| ZeroTier | 10.30 | 1,019 | 998 | 48.7% | 62.9% | 21.6 |
+| n2n | 10.28 | 409 | 280 | 85.7% | 65.9% | 3.0 |
+| OpenZiti | 0.07 | 691 | 278 | 85.7% | 84.5% | 216.1 |
+| OpenVPN | 10.12 | 801 | 1,362 | 0.2% | 30.8% | 11.2 |
+
+OpenZiti routes this traffic around the netem delay on this rig (0.07 ms RTT), so its row is not comparable.
 
 ---
 
