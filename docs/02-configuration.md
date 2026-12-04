@@ -562,6 +562,8 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 | `shards`<br/>*(Alias: `threads`)* | Integer | `1` | `1` to `N` (CPU core count) | Number of worker execution threads. Values > 1 allocate `IFF_MULTI_QUEUE` descriptors and pin workers to discrete physical cores. |
 | `shard_cpu_offset` | Integer | `0` | `0` to `N` | First CPU core for worker shards: shard `k` is pinned to core `(offset + k) % cores`. Give two daemons on one machine different offsets so their shards do not share cores. |
 | `driver` | String (Env) | `epoll` | `epoll`, `io_uring`, `af_xdp` | Datapath socket engine. Configured via runtime environment variables (`YIP_USE_URING=1`, `YIP_URING_BUSYPOLL=1`). |
+| `pipeline` | String | `off` | `off`, `on`, `auto` | **Experimental.** `on` runs the raw-UDP data plane as a threaded pipeline: reader and writer threads for the UDP socket and the TUN device, and `pipeline_workers` worker threads, around the thread that does the packet work. `auto` currently means `off`. Only a raw-UDP, epoll-driver, single-shard daemon uses it; with `obf_psk`, `cover_traffic_ms`, `traffic_defense`, a `rendezvous` (relay, hole punching), mesh membership (`cert`), `transport=quic`/`tls`, io_uring or `shards` > 1, `yipd` logs once that the pipeline is not supported there and runs the usual loop. |
+| `pipeline_workers` | Integer | `auto` | `1` to `64`, or `auto` | **Experimental.** Worker threads for `pipeline = on`; `auto` is the CPU count minus 4, clamped to 1-4. Ignored unless the pipeline runs. |
 
 ---
 

@@ -6,8 +6,10 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Added
-- **Threaded Data Plane (`bin/yipd`, `crates/yip-io`, #360).**
-  - `pipeline = on` runs the raw-UDP data plane as a threaded pipeline; packet work stays on one thread for now (#360)
+- **Experimental Threaded Data Plane (`bin/yipd`, `crates/yip-io`, #360).**
+  - `pipeline = on` runs the raw-UDP data plane as a threaded pipeline: reader and writer threads for the UDP socket and the TUN device and `pipeline_workers` worker threads, around the thread that does the packet work, which stays on that one thread for now. It is experimental and off by default; `auto` currently means `off`.
+  - Only a raw-UDP, epoll, single-shard daemon uses it. With `obf_psk`, cover traffic, `traffic_defense`, a rendezvous (relay, hole punching), mesh membership, QUIC or TLS, io_uring or several shards, `yipd` says once that the pipeline is not supported there and runs the usual loop.
+  - The UDP writer paces itself (1.5 times its measured rate, one slot back to back) so its bursts fit a veth receiver's backlog at the default `net.core.netdev_max_backlog`.
 
 ### Fixed
 - **Slow Start After an Early Loss on Lossy Links (`crates/yip-transport`, #312).**

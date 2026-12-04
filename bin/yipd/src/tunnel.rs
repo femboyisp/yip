@@ -554,7 +554,9 @@ pub fn run(config: Config) -> io::Result<()> {
         yip_io::uring::run_uring(udp_fd, tun_fd, &mut manager)
     } else if use_pipeline {
         let workers = config.pipeline_workers;
-        eprintln!("yipd: note: pipeline: on (workers={workers})");
+        eprintln!(
+            "yipd: note: pipeline: on (workers={workers}), experimental; pipeline = auto currently means off"
+        );
         yip_io::pipeline::run_pipeline(
             udp_fd,
             tun_fd,
