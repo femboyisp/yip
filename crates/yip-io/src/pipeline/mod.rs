@@ -1,0 +1,11 @@
+//! Building blocks of the opt-in threaded data plane: fixed-size batch slots
+//! that travel between threads, an eventfd waker, and in-order release of
+//! batches a worker pool finished out of order.
+
+pub mod batch;
+pub mod order;
+pub mod waker;
+
+pub use batch::{Batch, BATCH_PACKETS, SLOTS_PER_DIRECTION};
+pub use order::InOrder;
+pub use waker::Waker;

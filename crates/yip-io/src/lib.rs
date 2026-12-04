@@ -10,6 +10,7 @@ pub mod bpf;
 pub mod epoll;
 pub(crate) mod gso;
 pub mod nonce;
+pub mod pipeline;
 pub mod poll;
 pub mod spsc;
 pub mod tun_offload;
