@@ -1,6 +1,7 @@
 //! The yipd tunnel: binds a UDP socket, creates the TUN/TAP device, then
 //! drives the data loop via a single-threaded epoll `PollDriver` (or
-//! `UringDriver`) backed by [`PeerManager`].
+//! `UringDriver`, or with `pipeline = on` the threaded
+//! [`yip_io::pipeline::run_pipeline`]) backed by [`PeerManager`].
 //!
 //! # Architecture (Task 5)
 //!
@@ -39,7 +40,7 @@ use yip_device::{DeviceKind, TunTap};
 use yip_io::set_socket_buffers;
 
 use crate::addr::MESH_PREFIX_LEN;
-use crate::config::Config;
+use crate::config::{Config, PipelineMode};
 use crate::mode::TunnelMode;
 use crate::peer_manager::PeerManager;
 
@@ -60,6 +61,14 @@ fn single_shard_reason(config: &Config) -> Option<&'static str> {
         Some("mesh membership")
     } else {
         None
+    }
+}
+
+/// Say once that `pipeline = on` does not apply to the path `config` takes
+/// (`reason`), which keeps running `fallback`. Silent for `off` and `auto`.
+fn note_pipeline_unsupported(config: &Config, reason: &str, fallback: &str) {
+    if config.pipeline == PipelineMode::On {
+        eprintln!("yipd: note: pipeline: not supported with {reason}, using {fallback}");
     }
 }
 
@@ -100,6 +109,8 @@ pub fn run(config: Config) -> io::Result<()> {
         if config.driver.as_deref() == Some("uring") && shards > 1 {
             eprintln!("yipd: note: driver 'uring' specified with shards > 1; io_uring operates in single-shard mode, using sharded epoll engine");
         }
+        let reason = if config.xdp { "AF_XDP" } else { "shards > 1" };
+        note_pipeline_unsupported(&config, reason, "the sharded loop");
         return crate::sharding::run_sharded(config, shards);
     }
     if config.shards > 1 {
@@ -380,6 +391,7 @@ pub fn run(config: Config) -> io::Result<()> {
             .iter()
             .filter_map(|p| p.endpoint.map(|ep| (p.public_key, ep)))
             .collect();
+        note_pipeline_unsupported(&config, "transport=quic", "the QUIC loop");
         let sock = bind_dataplane_udp(&config)?;
         return crate::quic::run_quic(sock, tun_fd, &mut manager, config.local_public, &quic_peers);
     }
@@ -396,6 +408,7 @@ pub fn run(config: Config) -> io::Result<()> {
             .iter()
             .filter_map(|p| p.endpoint.map(|ep| (p.public_key, ep)))
             .collect();
+        note_pipeline_unsupported(&config, "transport=tls", "the TLS loop");
         return crate::tls::run_tls(
             tun_fd,
             &mut manager,
@@ -427,6 +440,7 @@ pub fn run(config: Config) -> io::Result<()> {
     // pump, structurally the same class of loop as `run_quic`/`run_tls`, not
     // `yip_io::uring`/`yip_io::poll::run_poll`.
     if let Some((host, port, relay_addr)) = relay_tls {
+        note_pipeline_unsupported(&config, "rendezvous=tls://", "the relay loop");
         let obf_key = yip_obf::derive_key(
             config
                 .obf_psk
@@ -463,6 +477,7 @@ pub fn run(config: Config) -> io::Result<()> {
     // `SOCK_DGRAM` `UnixDatagram::pair()` socketpair convention and the same
     // `run_relay_tls` pump — the data plane is scheme-agnostic.
     if let Some((host, port, pubkey, short_id, sni, verify, relay_addr)) = relay_reality {
+        note_pipeline_unsupported(&config, "rendezvous=reality://", "the relay loop");
         let obf_key = yip_obf::derive_key(
             config
                 .obf_psk
@@ -501,8 +516,26 @@ pub fn run(config: Config) -> io::Result<()> {
     let udp_fd = sock.as_raw_fd();
     // `sock` is held on the stack until `run()` returns, so `udp_fd` stays valid
     // for the whole driver loop below (which only returns on a fatal I/O error).
+    // `pipeline = on` swaps `run_poll` for the threaded data plane (reader,
+    // writer and worker threads around this thread's ordered stage). Packet
+    // work still runs here; the workers pass batches through untouched.
+    // `auto` behaves as `off` until the pipeline beats `run_poll`.
     if use_uring {
+        note_pipeline_unsupported(&config, "io_uring", "the io_uring loop");
         yip_io::uring::run_uring(udp_fd, tun_fd, &mut manager)
+    } else if config.pipeline == PipelineMode::On {
+        let workers = config.pipeline_workers;
+        eprintln!("yipd: note: pipeline: on (workers={workers})");
+        yip_io::pipeline::run_pipeline(
+            udp_fd,
+            tun_fd,
+            tun.vnet_hdr_len().is_some(),
+            tun.has_uso(),
+            &mut manager,
+            &yip_io::pipeline::PipelineConfig { workers },
+            std::sync::Arc::new(yip_io::pipeline::PassThrough),
+            yip_io::pipeline::Stop::new(),
+        )
     } else {
         yip_io::poll::run_poll(
             udp_fd,

@@ -120,6 +120,13 @@ initiate=true
 metrics_listen=127.0.0.1:9184
 EOF
 
+# Extra config lines for both peers (`\n` separates lines), e.g.
+# YIP_EXTRA_CONFIG='pipeline = on'.
+if [ -n "${YIP_EXTRA_CONFIG:-}" ]; then
+    printf '%b\n' "$YIP_EXTRA_CONFIG" >> "$CFG_A"
+    printf '%b\n' "$YIP_EXTRA_CONFIG" >> "$CFG_B"
+fi
+
 # ── 3. create namespaces and veth pair (NO loss yet) ─────────────────────────
 echo "[setup] creating network namespaces"
 ip netns add "$NS_A"
