@@ -3,9 +3,13 @@
 //! batches a worker pool finished out of order.
 
 pub mod batch;
+pub mod io_threads;
 pub mod order;
 pub mod waker;
 
 pub use batch::{Batch, BATCH_PACKETS, SLOTS_PER_DIRECTION};
+pub use io_threads::{
+    spawn_tun_reader, spawn_tun_writer, spawn_udp_reader, spawn_udp_writer, Rx, Stop, Tx,
+};
 pub use order::InOrder;
 pub use waker::Waker;

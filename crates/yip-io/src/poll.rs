@@ -255,21 +255,35 @@ fn drain_udp(
 /// contiguous follow-up, or return a just-flushed super-frame to write now);
 /// otherwise write it straight through, unchanged from today's behaviour.
 #[inline]
-fn write_to_tun(
+pub(crate) fn write_to_tun(
     tun_fd: RawFd,
     inner: &[u8],
     vnet_hdr: bool,
     coalescer: &mut crate::tun_offload::Coalescer,
+) {
+    write_to_tun_with(inner, vnet_hdr, coalescer, |frame| {
+        send_to_tun(tun_fd, frame)
+    });
+}
+
+/// [`write_to_tun`] with the final write supplied by the caller: `send` gets
+/// each frame that is ready for the TUN device.
+#[inline]
+pub(crate) fn write_to_tun_with(
+    inner: &[u8],
+    vnet_hdr: bool,
+    coalescer: &mut crate::tun_offload::Coalescer,
+    mut send: impl FnMut(&[u8]),
 ) {
     if inner.is_empty() {
         return;
     }
     if vnet_hdr {
         if let Some(frame) = coalescer.push(inner) {
-            send_to_tun(tun_fd, frame);
+            send(frame);
         }
     } else {
-        send_to_tun(tun_fd, inner);
+        send(inner);
     }
 }
 
