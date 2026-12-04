@@ -13,7 +13,7 @@ use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::batch::{Batch, BATCH_PACKETS, SLOTS_PER_DIRECTION};
 use super::waker::Waker;
@@ -360,6 +360,100 @@ fn wait_input(input: &Rx, wake: &Waker, stop: &Stop) -> io::Result<()> {
     wake.wait(IDLE_POLL_MS, || !input.is_empty() || stop.stopped())
 }
 
+/// Datagrams the UDP writer may send back to back.
+const PACE_BURST: f64 = BATCH_PACKETS as f64;
+/// How often the writer re-measures its send rate.
+const PACE_WINDOW: Duration = Duration::from_millis(1);
+/// The writer may send this much faster than it has been sending.
+const PACE_HEADROOM: f64 = 1.5;
+/// Lowest pace in datagrams per second (about 1.2 Gbit/s of full-size
+/// datagrams), so a quiet spell does not throttle the next burst much.
+const PACE_MIN_PPS: f64 = 100_000.0;
+/// Weight of the newest window in the measured rate.
+const PACE_EWMA: f64 = 0.25;
+
+/// Token bucket in front of the UDP writer, sized from its measured send rate.
+///
+/// The writer gets whole slots at once, often several when workers finish
+/// together, and sends them as one burst. On a veth path (netem, containers)
+/// such a burst lands in one CPU's receive backlog (`netdev_max_backlog`,
+/// 1000 by default) faster than its softirq drains it, and the kernel drops
+/// the rest; `run_poll`, which interleaves sends with packet work, does not
+/// burst like that. The bucket lets the writer send at `PACE_HEADROOM` times
+/// its recent rate (at least `PACE_MIN_PPS`), at most `PACE_BURST` datagrams
+/// back to back, so a rising rate is followed within a few windows but a
+/// burst is spread out.
+struct Pacer {
+    /// Datagrams per nanosecond the bucket refills at.
+    per_ns: f64,
+    tokens: f64,
+    last: Instant,
+    window_start: Instant,
+    window_sent: f64,
+    /// Measured rate, datagrams per second.
+    rate: f64,
+}
+
+impl Pacer {
+    fn new(now: Instant) -> Self {
+        Self {
+            per_ns: PACE_MIN_PPS / 1e9,
+            tokens: PACE_BURST,
+            last: now,
+            window_start: now,
+            window_sent: 0.0,
+            rate: 0.0,
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let ns = (now - self.last).as_nanos() as f64;
+        self.tokens = (self.tokens + ns * self.per_ns).min(PACE_BURST);
+        self.last = now;
+        let elapsed = now - self.window_start;
+        if elapsed >= PACE_WINDOW {
+            let measured = self.window_sent / elapsed.as_secs_f64();
+            self.rate += PACE_EWMA * (measured - self.rate);
+            self.per_ns = (self.rate * PACE_HEADROOM).max(PACE_MIN_PPS) / 1e9;
+            self.window_start = now;
+            self.window_sent = 0.0;
+        }
+    }
+
+    /// How long to wait before `n` datagrams may go; zero once they may (and
+    /// then they are counted as sent).
+    fn delay(&mut self, n: usize, now: Instant) -> Duration {
+        self.refill(now);
+        let n = (n as f64).min(PACE_BURST);
+        if self.tokens >= n {
+            self.tokens -= n;
+            self.window_sent += n;
+            return Duration::ZERO;
+        }
+        Duration::from_nanos(((n - self.tokens) / self.per_ns).ceil() as u64)
+    }
+
+    /// Wait until `n` datagrams may go (sleeping in steps of at most 100 µs).
+    fn wait_for(&mut self, n: usize, stop: &Stop) {
+        loop {
+            let d = self.delay(n, Instant::now());
+            if d.is_zero() || stop.stopped() {
+                return;
+            }
+            if d >= PACE_SPIN_BELOW {
+                std::thread::sleep(d.min(PACE_STEP));
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+}
+
+/// Longest single wait step.
+const PACE_STEP: Duration = Duration::from_micros(100);
+/// Shorter waits spin: a sleep this short overshoots by more than it waits.
+const PACE_SPIN_BELOW: Duration = Duration::from_micros(50);
+
 /// UDP writer: sends each slot's `egress` with [`flush_tx`] (GSO enabled
 /// until a send reports it unsupported, as in `run_poll`), then returns the
 /// cleared slot through `free` and wakes `back`. It parks on `wake`, which
@@ -374,11 +468,13 @@ pub fn spawn_udp_writer(
 ) -> JoinHandle<io::Result<()>> {
     spawn("yip-udp-tx", move || {
         let mut gso = GsoScratch::new();
+        let mut pacer = Pacer::new(Instant::now());
         while !stop.stopped() {
             let Some(mut b) = input.pop() else {
                 wait_input(&input, &wake, &stop)?;
                 continue;
             };
+            pacer.wait_for(b.egress.len(), &stop);
             let sent = flush_tx(udp_fd, &mut b.egress, &mut gso);
             // flush_tx parks the sent buffers in `gso.recycle`; hand them back
             // to the slot so `clear` keeps them for reuse.
@@ -484,6 +580,51 @@ mod tests {
     use std::net::{SocketAddr, UdpSocket};
     use std::os::fd::AsRawFd;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn pacer_spreads_a_burst_of_slots() {
+        let t0 = Instant::now();
+        let mut p = Pacer::new(t0);
+        assert_eq!(
+            p.delay(BATCH_PACKETS, t0),
+            Duration::ZERO,
+            "one slot goes at once"
+        );
+        let wait = p.delay(BATCH_PACKETS, t0);
+        // At the floor rate a second slot waits BATCH_PACKETS / PACE_MIN_PPS.
+        let want = Duration::from_secs_f64(BATCH_PACKETS as f64 / PACE_MIN_PPS);
+        assert!(
+            wait >= want.mul_f64(0.99) && wait <= want.mul_f64(1.01),
+            "second slot waits {wait:?}, want {want:?}"
+        );
+        assert_eq!(p.delay(BATCH_PACKETS, t0 + wait), Duration::ZERO);
+    }
+
+    #[test]
+    fn pacer_follows_a_rising_rate() {
+        // Demand: a slot every 100 us (640k datagrams/s), six times the
+        // floor. The writer sends each slot once the pacer lets it, as
+        // `wait_for` does.
+        let t0 = Instant::now();
+        let mut p = Pacer::new(t0);
+        let step = Duration::from_micros(100);
+        let mut t = t0;
+        let mut lag = Duration::ZERO;
+        for i in 1..=400u32 {
+            let arrives = t0 + step * i;
+            t = t.max(arrives);
+            loop {
+                let d = p.delay(BATCH_PACKETS, t);
+                if d.is_zero() {
+                    break;
+                }
+                t += d;
+            }
+            lag = t - arrives;
+        }
+        // After 40 ms the pace has caught up with what arrives.
+        assert!(lag <= step * 2, "last slot sent {lag:?} after it arrived");
+    }
 
     const SRC: SocketAddr = SocketAddr::new(
         std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
