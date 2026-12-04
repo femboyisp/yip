@@ -6,6 +6,8 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Fixed
+- **Slow Start After an Early Loss on Lossy Links (`crates/yip-transport`, #312).**
+  - A loss among a TCP connection's first packets that nothing sent after it reveals could not be repaired, and the inner TCP's retransmission timeout left it with a window of 1 and a slow-start threshold of a few packets: one capture showed iperf3's first 37-byte request lost and resent 250 ms later, and that run averaged 5 Mbit/s. While the link shows loss (0.25% or more measured), a TCP connection's first 16 packets now go out three times, like its SYN. 600 connects with a 37-byte first request at 10% loss: data retransmissions 10 to 1. A clean link is unaffected (907-914 KB on the wire either way).
 - **Lost TCP Handshakes on Lossy Links (`crates/yip-transport`, #312).**
   - A TCP SYN or SYN-ACK went out once, or twice once loss had been seen, so at 10% loss about 2.5% of connections lost one. The inner TCP then waited out its 1 s handshake timeout and, on Linux, started in congestion avoidance from a window of a few packets: a single CUBIC stream at 50 ms needed about 15 s to reach speed (one run measured 91 Mbit/s against about 450). Both now always go out three times. 300 connects at 10% loss, twice: SYN retransmissions 15 to 1, SYN-ACK 12 to 2.
 - **Retransmission Bursts at Each Rekey (`bin/yipd`, `crates/yip-transport`, #312).**
