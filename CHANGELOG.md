@@ -5,6 +5,15 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+### Added
+- **One Rendezvous Server for Many Networks (`crates/yip-rendezvous`, `bin/yip-rendezvous`, #382).**
+  - `--roots-dir <dir>` loads one `<network-id-hex32>.roots` file per network (the `--roots` format). Each `RegisterSigned` is checked against the roots of the network its CA-signed certificate names.
+  - Lookups and relays, over UDP and the TLS front, only reach members of the requester's own network; a source with no live registration cannot look up a mesh member. A single-network `--roots` server answers unregistered lookups as before.
+  - The directory is rescanned every 10 s: new and changed files apply, a deleted file removes its network, evicts its members and closes their TLS tunnels, and a file that fails to parse keeps the previous roots.
+  - Registrations and TLS tunnels are kept per network, so a node id certified by another network's CA, or claimed by an unsigned `Register`, never displaces or receives a member's traffic.
+  - `--allow-unsigned` can be combined with `--roots-dir`; unsigned and signed registrations never see each other.
+  - `RendezvousServer::new_multi_network`, `set_network_roots`, `remove_network`, `is_rooted`, `network_ids` and `network_roots` are new; `roots_cfg` is deprecated.
+
 ### Fixed
 - **Slow Start After an Early Loss on Lossy Links (`crates/yip-transport`, #312).**
   - A loss among a TCP connection's first packets that nothing sent after it reveals could not be repaired, and the inner TCP's retransmission timeout left it with a window of 1 and a slow-start threshold of a few packets: one capture showed iperf3's first 37-byte request lost and resent 250 ms later, and that run averaged 5 Mbit/s. While the link shows loss (0.25% or more measured), a TCP connection's first 16 packets now go out three times, like its SYN. 600 connects with a 37-byte first request at 10% loss: data retransmissions 10 to 1. A clean link is unaffected (907-914 KB on the wire either way).

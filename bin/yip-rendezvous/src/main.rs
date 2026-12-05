@@ -9,8 +9,10 @@ mod reality;
 mod reality_cert;
 mod reality_io;
 mod reality_replay;
+mod roots_dir;
 mod tls_front;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,6 +24,8 @@ use yip_membership::RootSet;
 use yip_rendezvous::{decode, encode, Message, RendezvousServer};
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+/// How often `--roots-dir` is rescanned for added, changed or removed networks.
+const ROOTS_RESCAN_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Recover the inbound rendezvous `Message` from a received datagram.
 /// Obf on (`obf_key = Some`): deobfuscate the envelope, require the dedicated
@@ -280,6 +284,9 @@ async fn main() -> std::io::Result<()> {
     // to carry a verified `RegisterSigned` record.
     let mut roots_path: Option<String> = None;
     let mut network_id_hex: Option<String> = None;
+    // Multi-network mode (#382): a directory of `<network-id-hex32>.roots`
+    // files, rescanned while running. Exclusive with --roots/--network-id.
+    let mut roots_dir_path: Option<String> = None;
     let mut allow_unsigned = false;
 
     while let Some(arg) = args.next() {
@@ -292,11 +299,15 @@ async fn main() -> std::io::Result<()> {
                      [--reality-short-id <hex16>]... [--reality-server-name <name>]... \
                      [--reality-cert-refresh-secs <secs>] [--reality-cert-max-stale-secs <secs>] \
                      [--reality-replay-max-bucket <n>] [--reality-max-inflight <n>]]] \
-                     [--roots <path> --network-id <hex32> | --allow-unsigned]\n\
+                     [--roots <path> --network-id <hex32> | --roots-dir <dir> [--allow-unsigned] \
+                     | --allow-unsigned]\n\
                      (--reality-dest supersedes --decoy when both are set; --tls-cert/--tls-key are \
                      optional when --reality-dest is set — REALITY forges its own per-SNI cert; \
                      --roots/--network-id are both-or-neither and switch the server into mesh mode, \
-                     requiring every registration to carry a verified signed record; without them, \
+                     requiring every registration to carry a verified signed record; --roots-dir \
+                     serves many networks from <dir>/<network-id-hex32>.roots files (same format as \
+                     --roots), rescanned every 10 s, and keeps networks apart; with --allow-unsigned \
+                     it also accepts unsigned registrations, which never see mesh members; without them, \
                      UDP registrations are refused unless --allow-unsigned accepts unsigned ones, \
                      in which anyone can claim any node id)\n\
                      e.g. 0.0.0.0:51821"
@@ -443,6 +454,13 @@ async fn main() -> std::io::Result<()> {
                 roots_path = Some(v);
             }
             "--allow-unsigned" => allow_unsigned = true,
+            "--roots-dir" => {
+                let Some(v) = args.next() else {
+                    eprintln!("--roots-dir requires a directory argument");
+                    std::process::exit(2);
+                };
+                roots_dir_path = Some(v);
+            }
             "--network-id" => {
                 let Some(v) = args.next() else {
                     eprintln!("--network-id requires a 32-char hex argument");
@@ -553,6 +571,34 @@ async fn main() -> std::io::Result<()> {
     // both-or-neither — an operator passing only one clearly wants mesh and
     // silently falling back to rootless would be a security downgrade, so
     // that mismatch is rejected up front, before any network I/O.
+    if roots_dir_path.is_some() && (roots_path.is_some() || network_id_hex.is_some()) {
+        eprintln!("--roots-dir replaces --roots/--network-id; pass one or the other");
+        std::process::exit(2);
+    }
+    let multi_roots: Option<(std::path::PathBuf, roots_dir::NetworkRoots)> =
+        roots_dir_path.map(|dir| {
+            let dir = std::path::PathBuf::from(dir);
+            let scanned = roots_dir::scan_dir(&dir, parse_roots_file).unwrap_or_else(|e| {
+                eprintln!("failed to read --roots-dir {dir:?}: {e}");
+                std::process::exit(2);
+            });
+            let mut roots = HashMap::new();
+            for (network_id, parsed) in scanned {
+                match parsed {
+                    Ok(keys) => {
+                        roots.insert(network_id, keys);
+                    }
+                    Err(e) => eprintln!("warning: --roots-dir: skipping {e}"),
+                }
+            }
+            eprintln!(
+                "yip-rendezvous: multi-network mode, {} network{} from {}",
+                roots.len(),
+                if roots.len() == 1 { "" } else { "s" },
+                dir.display()
+            );
+            (dir, roots)
+        });
     let mesh_cfg: Option<(Vec<[u8; 32]>, [u8; 16])> = match (roots_path, network_id_hex) {
         (Some(path), Some(net_hex)) => {
             let contents = std::fs::read_to_string(&path).unwrap_or_else(|e| {
@@ -581,7 +627,17 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
-    match (mesh_cfg.is_some(), allow_unsigned, listen_tcp.is_some()) {
+    match (
+        mesh_cfg.is_some() || multi_roots.is_some(),
+        allow_unsigned,
+        listen_tcp.is_some(),
+    ) {
+        (true, true, _) if multi_roots.is_some() => {
+            eprintln!(
+                "warning: --allow-unsigned with --roots-dir: unsigned registrations are accepted \
+                 alongside the configured networks; they only ever see each other"
+            );
+        }
         (true, true, _) => {
             eprintln!(
                 "--allow-unsigned conflicts with --roots, which requires signed registrations"
@@ -613,13 +669,28 @@ async fn main() -> std::io::Result<()> {
     // Millisecond clock from a monotonic base (Instant), so `now_ms` never goes
     // backwards and needs no wall clock.
     let base = Instant::now();
-    let server = Arc::new(Mutex::new(match mesh_cfg {
-        None if allow_unsigned => RendezvousServer::new_unsigned(0),
-        None => RendezvousServer::new(0),
-        Some((ca_pubkeys, network_id)) => {
+    let (roots_dir, initial_multi) = match multi_roots {
+        Some((dir, roots)) => (Some(dir), Some(roots)),
+        None => (None, None),
+    };
+    let server = Arc::new(Mutex::new(match (initial_multi, mesh_cfg) {
+        (Some(roots), _) => RendezvousServer::new_multi_network(0, roots, allow_unsigned),
+        (None, None) if allow_unsigned => RendezvousServer::new_unsigned(0),
+        (None, None) => RendezvousServer::new(0),
+        (None, Some((ca_pubkeys, network_id))) => {
             RendezvousServer::new_with_roots(0, ca_pubkeys, network_id)
         }
     }));
+    // TLS-front delivery routes, shared with the `--roots-dir` reload task so
+    // removing a network also closes its members' tunnels.
+    let routes: tls_front::Routes = Arc::new(Mutex::new(HashMap::new()));
+    if let Some(dir) = roots_dir {
+        tokio::spawn(rescan_roots_dir(
+            dir,
+            Arc::clone(&server),
+            Arc::clone(&routes),
+        ));
+    }
 
     let sock = tokio::net::UdpSocket::bind(&listen).await?;
     eprintln!("yip-rendezvous listening on {listen} (udp)");
@@ -664,7 +735,7 @@ async fn main() -> std::io::Result<()> {
             obf_key,
             decoy: decoy_addr,
             base,
-            routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            routes: Arc::clone(&routes),
             // REALITY.1 Task 4: wired from --reality-*; None keeps the 3c.3
             // Trojan front's behavior byte-identical.
             reality: reality_cfg,
@@ -675,6 +746,90 @@ async fn main() -> std::io::Result<()> {
     }
 
     run_udp(sock, Arc::clone(&server), obf_key, base).await
+}
+
+/// Parse one `--roots-dir` file: the `--roots` format, verified, for the
+/// network named by the file.
+fn parse_roots_file(contents: &str, network_hex: &str) -> Result<Vec<[u8; 32]>, String> {
+    roots_cfg_from(contents, network_hex).map(|(keys, _)| keys)
+}
+
+/// Rescan `--roots-dir` every [`ROOTS_RESCAN_INTERVAL`] and apply the diff:
+/// add or update networks, remove networks whose file was deleted (evicting
+/// their registrations and closing their TLS tunnels), and keep the current
+/// roots for any file that fails to parse. Files are read and verified
+/// outside the server lock; only the diff is applied under it.
+async fn rescan_roots_dir(
+    dir: std::path::PathBuf,
+    server: Arc<Mutex<RendezvousServer>>,
+    routes: tls_front::Routes,
+) {
+    let mut tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + ROOTS_RESCAN_INTERVAL,
+        ROOTS_RESCAN_INTERVAL,
+    );
+    let mut last_errors: Vec<String> = Vec::new();
+    loop {
+        tick.tick().await;
+        let scan_dir = dir.clone();
+        let scanned = match tokio::task::spawn_blocking(move || {
+            roots_dir::scan_dir(&scan_dir, parse_roots_file)
+        })
+        .await
+        {
+            Ok(Ok(scanned)) => scanned,
+            Ok(Err(e)) => {
+                eprintln!(
+                    "warning: --roots-dir rescan of {} failed: {e}; keeping current networks",
+                    dir.display()
+                );
+                continue;
+            }
+            Err(_) => continue,
+        };
+        let diff = {
+            let mut srv = server.lock().await;
+            let current: roots_dir::NetworkRoots = srv
+                .network_ids()
+                .into_iter()
+                .filter_map(|id| srv.network_roots(&id).map(|keys| (id, keys.to_vec())))
+                .collect();
+            let diff = roots_dir::diff(&current, scanned);
+            for (network_id, keys) in &diff.upsert {
+                let verb = if current.contains_key(network_id) {
+                    "updated"
+                } else {
+                    "added"
+                };
+                srv.set_network_roots(*network_id, keys.clone());
+                eprintln!(
+                    "yip-rendezvous: {verb} network {}",
+                    roots_dir::hex16(network_id)
+                );
+            }
+            for network_id in &diff.remove {
+                let evicted = srv.remove_network(network_id);
+                eprintln!(
+                    "yip-rendezvous: removed network {} ({evicted} registration{} evicted)",
+                    roots_dir::hex16(network_id),
+                    if evicted == 1 { "" } else { "s" }
+                );
+            }
+            diff
+        };
+        if !diff.remove.is_empty() {
+            routes
+                .lock()
+                .await
+                .retain(|_, r| r.network.is_none_or(|n| !diff.remove.contains(&n)));
+        }
+        if diff.errors != last_errors {
+            for e in &diff.errors {
+                eprintln!("warning: --roots-dir: {e}; keeping that network's current roots");
+            }
+            last_errors = diff.errors;
+        }
+    }
 }
 
 /// The UDP rendezvous task: recover a Message, drive the shared state machine,

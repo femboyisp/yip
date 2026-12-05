@@ -15,18 +15,24 @@ use crate::TLS_FRAME_CAP as MAX_FIRST_FRAME;
 pub enum Classify {
     /// A valid, fresh Register from a client that knows `obf_psk`. `reply` is
     /// the framed obfuscated response to write back before entering the pump.
-    Upgrade { node: NodeId, reply: Vec<u8> },
+    /// `network` is the verified record's `cert.network_id` in rooted mode,
+    /// `None` for a rootless `RegisterAuth` client.
+    Upgrade {
+        node: NodeId,
+        reply: Vec<u8>,
+        network: Option<[u8; 16]>,
+    },
     /// Anything else — proxy this connection to the decoy backend.
     Decoy,
 }
 
 /// Pure classification of the first frame. De-frames `[u16 len][obf env]`,
 /// deobfuscates with `obf_key` (requiring RDV_TYPE), decodes, and:
-/// - In rooted mesh mode (`server.roots_cfg().is_some()`): requires a verified
+/// - In rooted mesh mode (`server.is_rooted()`): requires a verified
 ///   `Message::RegisterSigned` (cert chain and signature verified against roots,
 ///   sequence within wall-clock bounds, and fresh on the TLS path). Rejects bare
 ///   `Register` as decoy.
-/// - In rootless mode (`server.roots_cfg().is_none()`): requires a verified
+/// - In rootless mode (`!server.is_rooted()`): requires a verified
 ///   `Message::RegisterAuth` (valid MAC under `obf_key` and fresh on the TLS path).
 ///   Rejects bare `Register` as decoy (#64).
 pub fn classify_first_frame(
@@ -71,7 +77,7 @@ pub fn classify_first_frame_at(
     let Some(msg) = decode(&body) else {
         return Classify::Decoy;
     };
-    if server.roots_cfg().is_some() {
+    if server.is_rooted() {
         // Rooted mode: reject bare Register, require verified RegisterSigned.
         let Message::RegisterSigned { record } = msg else {
             return Classify::Decoy;
@@ -91,6 +97,7 @@ pub fn classify_first_frame_at(
         Classify::Upgrade {
             node: record.node_id,
             reply,
+            network: Some(record.cert.network_id),
         }
     } else {
         // Rootless mode: require verified RegisterAuth with valid MAC.
@@ -105,7 +112,11 @@ pub fn classify_first_frame_at(
             return Classify::Decoy;
         }
         let reply = crate::frame_obf(obf_key, &Message::RegisterAuth { node, counter, mac });
-        Classify::Upgrade { node, reply }
+        Classify::Upgrade {
+            node,
+            reply,
+            network: None,
+        }
     }
 }
 
@@ -163,7 +174,11 @@ where
     };
 
     match decision {
-        Some(Classify::Upgrade { node, reply }) => {
+        Some(Classify::Upgrade {
+            node,
+            reply,
+            network,
+        }) => {
             if stream.write_all(&reply).await.is_err() {
                 return;
             }
@@ -177,7 +192,7 @@ where
             } else {
                 Vec::new()
             };
-            super::conn_tunnel::run_tunnel(stream, cfg, node, prefix).await;
+            super::conn_tunnel::run_tunnel(stream, cfg, node, network, prefix).await;
         }
         _ => {
             if cfg.reality.is_some() {
@@ -309,7 +324,9 @@ mod tests {
         let mut s = RendezvousServer::new(0);
         let frame = framed_register_auth(&key, node, 1);
         match classify_first_frame(&frame, &key, &mut s, 0) {
-            Classify::Upgrade { node: got, reply } => {
+            Classify::Upgrade {
+                node: got, reply, ..
+            } => {
                 assert_eq!(got, node);
                 assert!(!reply.is_empty());
                 // The TLS-only freshness state (`register_if_fresh_tls`) must
@@ -664,8 +681,13 @@ mod tests {
         );
         let classified = classify_first_frame(&buf, &obf_key, &mut server, 0);
         match classified {
-            Classify::Upgrade { node, reply } => {
+            Classify::Upgrade {
+                node,
+                reply,
+                network,
+            } => {
                 assert_eq!(node, rec.node_id);
+                assert_eq!(network, Some(rec.cert.network_id));
                 let len = usize::from(u16::from_be_bytes([reply[0], reply[1]]));
                 let (ptype, body) = yip_obf::deobfuscate(&obf_key, &reply[2..2 + len]).unwrap();
                 assert_eq!(ptype, yip_obf::RDV_TYPE);
