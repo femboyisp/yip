@@ -23,6 +23,13 @@ impl PeerManager {
         if !due {
             return None;
         }
+        // Global pacing: at most LOOKUP_BUDGET_PER_SEC per second across all
+        // peers, so a node with thousands of unreached peers stays under the
+        // relay's per-source limit. A refused peer stays due and is first in
+        // line on the next pass (`lookup_cursor`).
+        if !self.take_server_budget(idx, now_ms, false) {
+            return None;
+        }
         let node = self.peers[idx].node;
         let dg = self.rendezvous.as_mut().map(|r| r.lookup(node))?;
         self.peers[idx].last_lookup_ms = Some(now_ms);
@@ -383,7 +390,7 @@ impl PeerManager {
                 ));
                 self.record_new_epoch(idx);
                 self.metrics.record_handshake_success();
-                self.metrics.update_peer_stats(self.list_peers());
+                self.peer_stats_dirty = true;
                 for b in owned {
                     if let Some(d) = self.relay_wrap(idx, b) {
                         self.egress.push(d);
@@ -475,7 +482,7 @@ impl PeerManager {
                 ));
                 self.record_new_epoch(idx);
                 self.metrics.record_handshake_success();
-                self.metrics.update_peer_stats(self.list_peers());
+                self.peer_stats_dirty = true;
                 for b in owned {
                     if let Some(d) = self.relay_wrap(idx, b) {
                         self.egress.push(d);
@@ -505,6 +512,7 @@ impl PeerManager {
     fn relayed_data(&mut self, idx: usize, dg: &[u8], now_ms: u64) -> DispatchOut<'_> {
         if !dg.is_empty() && dg[0] == PacketType::Data as u8 {
             self.peers[idx].last_activity_ms = now_ms;
+            self.wake_peer(idx);
         }
         let ((tun, tun_batch, udp), promoted_epoch) = {
             let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {

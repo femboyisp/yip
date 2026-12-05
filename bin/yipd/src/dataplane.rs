@@ -89,6 +89,15 @@ const REPAIR_HOLD_SLACK_MS: u64 = 30;
 // How often (in milliseconds of elapsed tunnel time) the ingress side emits
 // a loss-feedback Control packet to the peer.
 const FEEDBACK_INTERVAL_MS: u64 = 30;
+/// Periodic feedback continues this long after the session last sent or
+/// received data, which covers tail-loss recovery (the receiver's feedback is
+/// what tells the sender a final flight was lost). After that an idle session
+/// sends only a keepalive every [`IDLE_KEEPALIVE_MS`], instead of a feedback
+/// packet every 30 ms for as long as it exists.
+pub(crate) const FEEDBACK_LINGER_MS: u64 = 2_000;
+/// Keepalive interval for an idle session: holds NAT and firewall mappings
+/// open (they commonly expire after 30 s or more of silence).
+pub(crate) const IDLE_KEEPALIVE_MS: u64 = 25_000;
 // Minimum interval between gap-triggered immediate loss feedback emissions.
 const MIN_GAP_FEEDBACK_INTERVAL_MS: u64 = 5;
 // The same, when the last emission was full and more losses are waiting.
@@ -348,6 +357,9 @@ pub struct DataPlane {
 
     // Feedback / log timers (mirror what ingress thread holds in tunnel.rs).
     last_feedback_ms: u64,
+    /// When this session last sent or received DATA (not control: counting
+    /// control would let two idle peers keep each other's feedback going).
+    last_traffic_ms: u64,
     last_sweep_ms: u64,
     /// Whether obfuscation is on for this session (`PeerManager::obf_key.is_some()`
     /// at construction). Gates whether the feedback cadence is jittered (3b Task 5).
@@ -677,6 +689,7 @@ impl DataPlane {
             mac_table: MacTable::new(DEFAULT_MAC_TABLE_CAPACITY, DEFAULT_MAC_TABLE_TTL_MS),
             last_loss_report_high: 0,
             last_feedback_ms: 0,
+            last_traffic_ms: 0,
             last_sweep_ms: 0,
             obf_on,
             obf_key: if obf_on {
@@ -935,6 +948,7 @@ impl DataPlane {
         now_ms: u64,
         out: &mut Vec<yip_io::poll::EgressDatagram>,
     ) {
+        self.last_traffic_ms = now_ms;
         let data_type = self.data_type(now_ms);
         if self.l2 {
             if let Some(src_mac) = source_mac_from_ethernet_frame(inner) {
@@ -1144,6 +1158,7 @@ impl DataPlane {
 
                 // Notify the loss detector that we saw this counter.
                 self.detector.on_seen(counter, now_ms);
+                self.last_traffic_ms = now_ms;
 
                 // Feed the symbol to the FEC reassembler; continue until an object decodes.
                 let ciphertext = match self.transport.decode_borrowed(counter, &sym, class, now_ms)
@@ -1745,7 +1760,9 @@ impl DataPlane {
         }
 
         // ── periodic feedback emission ─────────────────────────────────────────
-        if now_ms.saturating_sub(self.last_feedback_ms) < self.feedback_interval_ms {
+        let since_feedback = now_ms.saturating_sub(self.last_feedback_ms);
+        let quiet = !self.is_active(now_ms) && since_feedback < IDLE_KEEPALIVE_MS;
+        if since_feedback < self.feedback_interval_ms || quiet {
             // Check if PLPMTUD has an in-band probe to emit between feedback ticks
             if let Some((probe_id, target_symbol_size, pad_len)) = self.plpmtu.on_tick(now_ms) {
                 let probe = ControlFrame::MtuProbe {
@@ -1767,6 +1784,14 @@ impl DataPlane {
 
     /// How long a TCP gap is worth holding open for the peer to repair: the
     /// first repair round, plus two retries in case a NACK or repair is lost.
+    /// Whether this session moved data within [`FEEDBACK_LINGER_MS`], or still
+    /// has repairs outstanding. Idle sessions get no periodic feedback, and
+    /// `PeerManager::tick` visits them less often.
+    pub fn is_active(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.last_traffic_ms) < FEEDBACK_LINGER_MS
+            || self.detector.has_outstanding()
+    }
+
     fn repair_hold_ms(&self) -> u64 {
         let floor = yip_transport::reorder::DEFAULT_REORDER_DEADLINE_MS;
         if self.too_long_to_repair() {
@@ -2570,6 +2595,99 @@ mod tests {
         assert_eq!(a.pmtu.tun_mtu(), 1420);
         assert_eq!(a.pmtu.confirmed_symbol_size(), 1436);
         assert_eq!(a.pmtu.max_mss_for_packet(false), 1368);
+    }
+
+    /// #388: periodic feedback only while data moves, plus a keepalive.
+    #[test]
+    fn idle_sessions_stop_periodic_feedback_and_keep_alive() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let dgs: Vec<Vec<u8>> = a
+            .on_tun_packet(&[0x45u8; 200], 100)
+            .iter()
+            .map(|d| d.bytes.clone())
+            .collect();
+        assert!(a.is_active(100), "sending makes a session active");
+        for dg in &dgs {
+            let _ = b.on_udp_datagram(dg, 100);
+        }
+        assert!(b.is_active(100), "receiving data makes a session active");
+        assert!(b.is_active(100 + FEEDBACK_LINGER_MS - 1));
+        assert!(
+            !b.is_active(100 + FEEDBACK_LINGER_MS),
+            "linger is exclusive"
+        );
+        // Within the linger window, feedback flows on its 30 ms cadence.
+        assert!(b.tick(200).is_some(), "active receiver sends feedback");
+        // Exactly every feedback interval while active.
+        let small = |out: Option<&[yip_io::poll::EgressDatagram]>| {
+            out.is_some_and(|o| o.iter().any(|d| d.bytes.len() < 1_000))
+        };
+        let interval = b.feedback_interval_ms;
+        assert!(!small(b.tick(200 + interval - 1)));
+        assert!(small(b.tick(200 + interval)), "feedback on the interval");
+        let last_feedback = 200 + interval;
+        // Long after the last data, nothing until the keepalive is due.
+        let quiet = 100 + FEEDBACK_LINGER_MS + 1;
+        assert!(!b.is_active(quiet));
+        let mut sent = 0;
+        let mut t = quiet;
+        while t < last_feedback + IDLE_KEEPALIVE_MS - 50 {
+            // MTU probes (padded to the probed size) may still go out;
+            // periodic feedback (small control packets) must not.
+            sent += b.tick(t).map_or(0, |out| {
+                out.iter().filter(|d| d.bytes.len() < 1_000).count()
+            });
+            t += 10;
+        }
+        assert_eq!(
+            sent, 0,
+            "an idle session sends no feedback between keepalives"
+        );
+        let keepalive_at = last_feedback + IDLE_KEEPALIVE_MS;
+        assert!(
+            b.tick(keepalive_at)
+                .is_some_and(|out| out.iter().any(|d| d.bytes.len() < 1_000)),
+            "keepalive after IDLE_KEEPALIVE_MS"
+        );
+        assert!(
+            b.tick(keepalive_at + 10)
+                .is_none_or(|out| out.iter().all(|d| d.bytes.len() >= 1_000)),
+            "then no feedback again"
+        );
+        // The next keepalive is due exactly IDLE_KEEPALIVE_MS later.
+        let next = keepalive_at + IDLE_KEEPALIVE_MS;
+        assert!(b
+            .tick(next - 1)
+            .is_none_or(|out| out.iter().all(|d| d.bytes.len() >= 1_000)));
+        assert!(
+            b.tick(next)
+                .is_some_and(|out| out.iter().any(|d| d.bytes.len() < 1_000)),
+            "keepalive exactly IDLE_KEEPALIVE_MS after the last one"
+        );
+    }
+
+    /// #388: received control (feedback, keepalives) is not activity, so two
+    /// idle peers cannot keep each other's feedback going.
+    #[test]
+    fn control_packets_do_not_make_a_session_active() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let keepalive: Vec<Vec<u8>> = a
+            .tick(IDLE_KEEPALIVE_MS)
+            .expect("first keepalive")
+            .iter()
+            .map(|d| d.bytes.clone())
+            .collect();
+        assert!(
+            !a.is_active(IDLE_KEEPALIVE_MS),
+            "sending a keepalive is not activity"
+        );
+        for dg in &keepalive {
+            let _ = b.on_udp_datagram(dg, IDLE_KEEPALIVE_MS);
+        }
+        assert!(
+            !b.is_active(IDLE_KEEPALIVE_MS),
+            "receiving one is not activity either"
+        );
     }
 
     #[test]

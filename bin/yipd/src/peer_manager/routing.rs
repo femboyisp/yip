@@ -162,6 +162,9 @@ impl PeerManager {
                 }
             }
             PathAction::Relay => {
+                if !self.take_server_budget(idx, now_ms, false) {
+                    return; // paced; still Relaying, so asked again next pass
+                }
                 let server = self.server_addr();
                 if let Some(dgs) = self.begin_handshake(idx, server, true, now_ms) {
                     self.tick_egress.extend(dgs);
@@ -276,7 +279,8 @@ impl PeerManager {
     /// dispatched to, or `None` if none can be determined. Pure routing
     /// decision — does not touch any `DataPlane` state. See the module doc
     /// for why source-address matching is primary and the raw `dg[1..9]`
-    /// `by_tag` hint is secondary.
+    /// `by_tag` hint is secondary. The address match is an index lookup
+    /// ([`established_at`](Self::established_at)), not a scan.
     fn route_data(&self, src: SocketAddr, dg: &[u8]) -> Option<usize> {
         if dg.len() >= 9 && dg[0] == PacketType::Data as u8 {
             let tag_bytes: [u8; 8] = dg[1..9].try_into().expect("checked len >= 9 above");
@@ -287,9 +291,7 @@ impl PeerManager {
                 }
             }
         }
-        self.peers.iter().position(|p| {
-            p.endpoint == Some(src) && matches!(p.state, PeerSessionState::Established(_))
-        })
+        self.established_at(src)
     }
 
     /// WireGuard-style roaming: after a datagram has AUTHENTICATED and passed
@@ -319,7 +321,7 @@ impl PeerManager {
 
     /// Another shard saw peer `peer_pk` arrive from `addr`, authenticated.
     pub fn follow_roam(&mut self, peer_pk: &[u8; 32], addr: SocketAddr) {
-        if let Some(idx) = self.peers.iter().position(|p| p.pubkey == *peer_pk) {
+        if let Some(idx) = self.index_of_pubkey(peer_pk) {
             self.move_endpoint(idx, addr);
         }
     }
@@ -342,7 +344,7 @@ impl PeerManager {
             }
             false
         } else {
-            self.peers[idx].endpoint = Some(src);
+            self.set_endpoint(idx, Some(src));
             if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
                 epochs.set_peer_addr(src);
             }
@@ -370,7 +372,7 @@ impl PeerManager {
         msg: &crate::sharding::SharedControlMsg,
         now_ms: u64,
     ) -> DispatchOut<'_> {
-        let Some(idx) = self.peers.iter().position(|p| p.pubkey == msg.peer_pk) else {
+        let Some(idx) = self.index_of_pubkey(&msg.peer_pk) else {
             return DispatchOut::None;
         };
         self.dispatch_opened(idx, msg.src, |epochs| {
@@ -540,6 +542,7 @@ impl PeerManager {
             // packet also routes through here).
             if dg[0] == PacketType::Data as u8 || dg[0] == PacketType::SteeredData as u8 {
                 self.peers[idx].last_activity_ms = now_ms;
+                self.wake_peer(idx);
             }
             return self.dispatch_established(idx, src, dg, now_ms);
         }
@@ -812,6 +815,15 @@ mod tests {
             pm.route_data(peer_b.endpoint.unwrap(), &untagged_dg),
             Some(1)
         );
+
+        // Only `Data` carries the tag hint: a `Control` datagram with the
+        // same bytes is routed by address alone.
+        let mut control = dg.clone();
+        control[0] = PacketType::Control as u8;
+        assert_eq!(pm.route_data(unrelated_src, &control), None);
+        assert_eq!(pm.route_data(peer_b.endpoint.unwrap(), &control), Some(1));
+        // Too short to carry a tag: address only.
+        assert_eq!(pm.route_data(unrelated_src, &dg[..8]), None);
     }
 
     #[test]

@@ -26,7 +26,10 @@
 //! small-mesh baseline, default 3), `--max-tick-ratio` (tick cost vs the
 //! baseline, default unchecked), `--max-kib-per-peer` (RSS per established
 //! peer, default unchecked; includes allocator slack from the dropped
-//! spokes, so it over-reports) and `--min-established-pct` (default 100).
+//! spokes, so it over-reports), `--min-established-pct` (default 100),
+//! `--max-tick-ns-per-peer` (steady-state tick cost per peer, default
+//! unchecked) and `--min-handshake-ratio` (hub handshakes/s with N peers over
+//! the small mesh's, default unchecked).
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -45,6 +48,8 @@ struct Args {
     max_tick_ratio: f64,
     max_kib_per_peer: f64,
     min_established_pct: f64,
+    max_tick_ns_per_peer: f64,
+    min_handshake_ratio: f64,
 }
 
 fn parse_args() -> Args {
@@ -58,6 +63,8 @@ fn parse_args() -> Args {
         max_tick_ratio: f64::INFINITY,
         max_kib_per_peer: f64::INFINITY,
         min_established_pct: 100.0,
+        max_tick_ns_per_peer: f64::INFINITY,
+        min_handshake_ratio: 0.0,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -69,6 +76,12 @@ fn parse_args() -> Args {
             "--max-ratio" => a.max_ratio = val().parse().expect("--max-ratio"),
             "--max-tick-ratio" => a.max_tick_ratio = val().parse().expect("--max-tick-ratio"),
             "--max-kib-per-peer" => a.max_kib_per_peer = val().parse().expect("--max-kib-per-peer"),
+            "--max-tick-ns-per-peer" => {
+                a.max_tick_ns_per_peer = val().parse().expect("--max-tick-ns-per-peer");
+            }
+            "--min-handshake-ratio" => {
+                a.min_handshake_ratio = val().parse().expect("--min-handshake-ratio");
+            }
             "--min-established-pct" => {
                 a.min_established_pct = val().parse().expect("--min-established-pct");
             }
@@ -147,6 +160,7 @@ struct Mesh {
     established: usize,
     rss_configured: u64,
     rss_established: u64,
+    idle_datagrams_per_sec: f64,
 }
 
 /// Build a hub with `n` peers, handshake every spoke, keep the last `live`.
@@ -241,6 +255,7 @@ fn build_mesh(n: usize, live: usize, obf: bool) -> Mesh {
         established,
         rss_configured,
         rss_established,
+        idle_datagrams_per_sec: 0.0,
     }
 }
 
@@ -272,12 +287,36 @@ fn ingress_ns(mesh: &mut Mesh, packets: usize, start_ms: u64) -> (f64, usize) {
     (hub_time.as_nanos() as f64 / sent.max(1) as f64, got)
 }
 
+/// Mean `tick` cost, and the datagrams those ticks sent (idle traffic), in
+/// steady state: one simulated minute of 50 ms ticks first lets one-off
+/// start-up work (MTU probing, the first keepalives) finish.
 fn tick_us(mesh: &mut Mesh, ticks: u64, start_ms: u64) -> f64 {
-    let t = Instant::now();
-    for j in 0..ticks {
-        let _ = mesh.hub.tick(start_ms + 10 * j);
+    let settle_until = start_ms + 60_000;
+    let mut t_ms = start_ms;
+    while t_ms < settle_until {
+        let _ = mesh.hub.tick(t_ms);
+        t_ms += 50;
     }
-    t.elapsed().as_secs_f64() * 1e6 / ticks as f64
+    let start_ms = settle_until;
+    let t = Instant::now();
+    let mut sent = 0usize;
+    let mut sizes = std::collections::BTreeMap::new();
+    for j in 0..ticks {
+        if let Some(out) = mesh.hub.tick(start_ms + 10 * j) {
+            sent += out.len();
+            for d in out {
+                *sizes
+                    .entry((d.bytes[0], d.bytes.len() / 100 * 100))
+                    .or_insert(0usize) += 1;
+            }
+        }
+    }
+    if std::env::var_os("MESH_SIZES").is_some() {
+        eprintln!("idle egress by (type, size bucket): {sizes:?}");
+    }
+    let us = t.elapsed().as_secs_f64() * 1e6 / ticks as f64;
+    mesh.idle_datagrams_per_sec = sent as f64 / (ticks as f64 * 0.010);
+    us
 }
 
 fn main() {
@@ -343,6 +382,20 @@ fn main() {
             args.max_kib_per_peer
         ),
     );
+    let tick_ns_per_peer = big_tick * 1_000.0 / n;
+    check(
+        tick_ns_per_peer <= args.max_tick_ns_per_peer,
+        format!(
+            "steady-state tick {tick_ns_per_peer:.1} ns per peer (<= {})",
+            args.max_tick_ns_per_peer
+        ),
+    );
+    let small_hs = args.live as f64 / small.handshake_time.as_secs_f64().max(1e-9);
+    let hs_ratio = hs_per_sec / small_hs.max(1e-9);
+    check(
+        hs_ratio >= args.min_handshake_ratio,
+        format!("handshakes {hs_per_sec:.0}/s with {} peers vs {small_hs:.0}/s with {} ({hs_ratio:.2}x, >= {})", args.peers, args.live, args.min_handshake_ratio),
+    );
     let tick_ratio = big_tick / small_tick.max(1e-9);
     check(
         tick_ratio <= args.max_tick_ratio,
@@ -350,6 +403,14 @@ fn main() {
             "tick {tick_ratio:.1}x baseline (<= {})",
             args.max_tick_ratio
         ),
+    );
+    println!(
+        "  idle tick egress: {:.0} datagrams/s with {} peers ({:.1}/s per peer); {:.0}/s with {}",
+        big.idle_datagrams_per_sec,
+        args.peers,
+        big.idle_datagrams_per_sec / n,
+        small.idle_datagrams_per_sec,
+        args.live
     );
     check(big_got > 0, "hub delivered inner packets".to_string());
     check(

@@ -3681,6 +3681,7 @@ fn test_peer_manager_tick_daita_timer_actions() {
         let dp = fake_established_dataplane(1234, "10.0.0.1:1000".parse().unwrap());
         pm.peers[0].state =
             PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp), 0)));
+        pm.daita_ever = true; // as the production setters do
         pm.peers[0].daita_engine = Some(DaitaEngine::new_test_padding_on_timer(
             Duration::from_millis(1),
             Duration::ZERO,
@@ -4067,4 +4068,239 @@ fn a_peer_that_roams_is_followed_by_every_shard() {
             "shard {shard} still sends to the old address"
         );
     }
+}
+
+/// #388: a node with many peers it has not reached yet must not burst
+/// messages to the rendezvous server past the relay's per-source limit (64
+/// per second): neither lookups while punching nor relayed handshakes once
+/// every punch window expires together. Every peer must still get its turn.
+#[test]
+fn rendezvous_traffic_is_paced_and_reaches_every_peer() {
+    let local = generate_keypair();
+    let peers: Vec<PeerConfig> = (0..500)
+        .map(|_| PeerConfig {
+            public_key: generate_keypair().public,
+            endpoint: None,
+            alias: None,
+            kem: None,
+            pq_public_key: None,
+        })
+        .collect();
+    let wanted: std::collections::HashSet<_> =
+        peers.iter().map(|p| node_id(&p.public_key)).collect();
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, &peers);
+
+    let mut reached = std::collections::HashSet::new();
+    let mut to_server = std::collections::BTreeMap::<u64, usize>::new();
+    let mut now = 0;
+    while now <= 30_000 {
+        if let Some(out) = pm.tick(now) {
+            for d in out {
+                if d.dst != mock_server() {
+                    continue;
+                }
+                *to_server.entry(now / 1_000).or_default() += 1;
+                match yip_rendezvous::decode(&d.bytes) {
+                    Some(yip_rendezvous::Message::Lookup { node }) => {
+                        reached.insert(node);
+                    }
+                    Some(yip_rendezvous::Message::RelaySend { dst, .. }) => {
+                        reached.insert(dst);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        now += 10;
+    }
+    // Registration refreshes (one per 20 s) ride on top of the budget.
+    let limit = super::SERVER_SEND_BUDGET_PER_SEC as usize + 2;
+    let worst = to_server.values().copied().max().unwrap_or(0);
+    assert!(
+        worst <= limit,
+        "{worst} messages to the server in one second: {to_server:?}"
+    );
+    assert_eq!(
+        reached.len(),
+        wanted.len(),
+        "every peer was looked up or relayed to within 30 s"
+    );
+}
+
+/// #388: an idle established peer is ticked at most every IDLE_PEER_TICK_MS,
+/// skipped in between without touching its `Peer`, and woken by traffic.
+#[test]
+fn idle_established_peers_are_ticked_sparingly_and_woken_by_traffic() {
+    let (mut pm, _, _) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let base = 100_000;
+    assert!(pm.peer_tick_due(0, base), "first visit ticks it");
+    assert_eq!(
+        pm.idle_until_ms[0],
+        base + super::IDLE_PEER_TICK_MS,
+        "and marks it idle"
+    );
+    assert!(!pm.peer_tick_due(0, base + 10), "skipped while idle");
+    assert!(!pm.peer_tick_due(0, base + super::IDLE_PEER_TICK_MS - 1));
+    assert!(
+        pm.peer_tick_due(0, base + super::IDLE_PEER_TICK_MS),
+        "due again"
+    );
+    pm.wake_peer(0);
+    assert_eq!(pm.idle_until_ms[0], 0);
+    assert!(
+        pm.peer_tick_due(0, base + super::IDLE_PEER_TICK_MS + 1),
+        "woken"
+    );
+    // Egress to the peer wakes it too.
+    let _ = pm.peer_tick_due(0, base + 5_000);
+    assert_ne!(pm.idle_until_ms[0], 0);
+    let _ = pm.on_tun(&dummy_tun_pkt(), base + 5_001);
+    assert_eq!(pm.idle_until_ms[0], 0, "sending to the peer wakes it");
+    // A handshaking peer is never skipped.
+    pm.drop_session(0);
+    assert!(pm.peer_tick_due(0, base + 6_000));
+    assert!(pm.peer_tick_due(0, base + 6_001));
+    assert!(pm.peer_tick_due(0, base + 6_002) || pm.peers.len() == 1);
+}
+
+/// #388: peer lookups by key and by endpoint are indexed, and stay right
+/// when a peer in the middle is removed (indices shift).
+#[test]
+fn pubkey_and_endpoint_indexes_survive_peer_removal() {
+    let local = generate_keypair();
+    let kps: Vec<_> = (0..3).map(|_| generate_keypair()).collect();
+    let cfgs: Vec<PeerConfig> = kps
+        .iter()
+        .enumerate()
+        .map(|(i, kp)| PeerConfig {
+            public_key: kp.public,
+            endpoint: Some(format!("10.9.0.{}:9000", i + 1).parse().unwrap()),
+            alias: None,
+            kem: None,
+            pq_public_key: None,
+        })
+        .collect();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &cfgs,
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    for (i, kp) in kps.iter().enumerate() {
+        assert_eq!(pm.index_of_pubkey(&kp.public), Some(i));
+    }
+    assert_eq!(pm.index_of_pubkey(&[0xee; 32]), None);
+    pm.remove_peer(&kps[1].public).unwrap();
+    assert_eq!(pm.index_of_pubkey(&kps[1].public), None);
+    assert_eq!(pm.index_of_pubkey(&kps[2].public), Some(1), "shifted down");
+    assert_eq!(pm.idle_until_ms.len(), pm.peers.len());
+    let ep3: SocketAddr = "10.9.0.3:9000".parse().unwrap();
+    assert_eq!(pm.endpoint_index.get(&ep3), Some(&vec![1]));
+    // Only Established peers are found by endpoint.
+    assert_eq!(pm.established_at(ep3), None);
+    // set_endpoint moves the index entry.
+    let moved: SocketAddr = "10.9.9.9:1".parse().unwrap();
+    pm.set_endpoint(1, Some(moved));
+    assert!(!pm.endpoint_index.contains_key(&ep3));
+    assert_eq!(pm.endpoint_index.get(&moved), Some(&vec![1]));
+    pm.set_endpoint(1, None);
+    assert!(!pm.endpoint_index.contains_key(&moved));
+}
+
+/// #388: a completed handshake marks the cached peer stats dirty instead of
+/// rebuilding every peer's stats on the spot; tick refreshes them soon after.
+#[test]
+fn handshakes_mark_peer_stats_dirty_and_tick_refreshes_them() {
+    let (mut a, _b, _, _, _, _) = established_pm_pair(u64::MAX);
+    assert!(a.peer_stats_dirty || a.last_metrics_update_ms == 0);
+    a.peer_stats_dirty = true;
+    a.last_metrics_update_ms = 1_000;
+    let _ = a.tick(1_000 + super::PEER_STATS_DIRTY_MS - 1);
+    assert!(a.peer_stats_dirty, "not before PEER_STATS_DIRTY_MS");
+    let _ = a.tick(1_000 + super::PEER_STATS_DIRTY_MS);
+    assert!(!a.peer_stats_dirty, "refreshed");
+    assert_eq!(a.metrics.get_cached_peer_stats().len(), a.peers.len());
+}
+
+/// #388: an established peer is only skipped while nothing needs it ticked:
+/// cover traffic, a DAITA engine, a forced rekey or a previous epoch each
+/// keep it on every pass.
+#[test]
+fn peers_with_pending_work_are_never_treated_as_idle() {
+    let base = 100_000;
+    type Setup = fn(&mut PeerManager);
+    let setups: [(&str, Setup); 4] = [
+        ("cover traffic", |pm| pm.cover_traffic_ms = Some(1_000)),
+        ("daita engine", |pm| {
+            pm.peers[0].daita_engine =
+                yip_obf::DaitaEngine::new(yip_obf::DaitaProfile::Front, std::time::Instant::now())
+                    .ok();
+            assert!(pm.peers[0].daita_engine.is_some());
+        }),
+        ("forced rekey", |pm| {
+            let PeerSessionState::Established(epochs) = &mut pm.peers[0].state else {
+                panic!("established");
+            };
+            epochs.force_rekey = true;
+        }),
+        ("previous epoch", |pm| {
+            let ep = pm.peers[0].endpoint.unwrap();
+            let PeerSessionState::Established(epochs) = &mut pm.peers[0].state else {
+                panic!("established");
+            };
+            epochs.previous = Some(Box::new(fake_established_dataplane(7, ep)));
+        }),
+    ];
+    for (what, setup) in setups {
+        let (mut pm, _, _) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+        setup(&mut pm);
+        assert!(pm.peer_tick_due(0, base), "{what}");
+        assert!(pm.peer_tick_due(0, base + 1), "{what}: ticked every pass");
+    }
+}
+
+/// #388: `daita_ever` turns on (and stays on) once any DAITA profile is set,
+/// so the DAITA timer pass is skipped only on nodes that never used it.
+#[test]
+fn daita_ever_tracks_any_daita_profile() {
+    let (mut pm, _, _) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    pm.set_peer_daita_profile(0, yip_obf::DaitaProfile::Off);
+    pm.set_traffic_defense(TrafficDefenseConfig::default());
+    assert!(!pm.daita_ever);
+    pm.set_peer_daita_profile(0, yip_obf::DaitaProfile::Front);
+    assert!(pm.daita_ever);
+    pm.set_peer_daita_profile(0, yip_obf::DaitaProfile::Off);
+    assert!(pm.daita_ever, "sticky");
+
+    let (mut pm, _, _) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    pm.set_traffic_defense(
+        TrafficDefenseConfig::default().with_daita_profile(yip_obf::DaitaProfile::Front),
+    );
+    assert!(pm.daita_ever);
+    pm.set_traffic_defense(TrafficDefenseConfig::default());
+    assert!(pm.daita_ever, "sticky");
+}
+
+/// #388: the rendezvous send budget remembers the first peer a fresh
+/// request was refused for (the next pass starts there); refused retries
+/// are not remembered.
+#[test]
+fn server_budget_remembers_first_refused_lookup_only() {
+    let (mut pm, _, _) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let now = 50_000;
+    for _ in 0..super::SERVER_RETRY_BUDGET_PER_SEC {
+        assert!(pm.take_server_budget(0, now, true));
+    }
+    assert!(!pm.take_server_budget(3, now, true), "retry budget spent");
+    assert_eq!(pm.lookup_refused_at, None, "refused retries not remembered");
+    for _ in super::SERVER_RETRY_BUDGET_PER_SEC..super::SERVER_SEND_BUDGET_PER_SEC {
+        assert!(pm.take_server_budget(0, now, false));
+    }
+    assert!(!pm.take_server_budget(7, now, false), "send budget spent");
+    assert!(!pm.take_server_budget(9, now, false));
+    assert_eq!(pm.lookup_refused_at, Some(7), "first refusal remembered");
+    assert!(pm.take_server_budget(0, now + 1_000, false), "next window");
 }

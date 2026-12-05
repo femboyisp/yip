@@ -1,9 +1,9 @@
 ---
 # yipd mesh-scale check: one node with thousands of peers, on one CPU.
-# Gates what holds today (every peer establishes without obfuscation,
-# packets are delivered, memory per established peer); CPU scaling (tick
-# and ingress cost against a small mesh, obfuscated handshakes) is reported
-# and becomes gated as it is fixed (#388).
+# Gates, with and without obfuscation: every peer establishes, packets are
+# delivered, memory per established peer, ingress cost against a 16-peer
+# mesh, steady-state tick cost per peer and handshake throughput against the
+# small mesh (#388).
 name: mesh-scale
 on:
   pull_request:
@@ -58,12 +58,15 @@ jobs:
           set -o pipefail
           taskset -c 0 cargo run --release -p yipd --example mesh_scale -- \
             --peers "$PEERS" --live 16 --packets 10000 \
-            --max-ratio 100 --max-kib-per-peer 256 --gate | tee mesh-plain.txt
-      - name: obfuscated (reported)
+            --max-ratio 1.5 --max-kib-per-peer 256 --max-tick-ns-per-peer 50 \
+            --min-handshake-ratio 0.5 --gate | tee mesh-plain.txt
+      - name: obfuscated (gated)
         run: |
           set -o pipefail
           taskset -c 0 cargo run --release -p yipd --example mesh_scale -- \
-            --peers 1000 --live 16 --packets 5000 --obf | tee mesh-obf.txt
+            --peers "$PEERS" --live 16 --packets 10000 --obf \
+            --max-ratio 1.5 --max-kib-per-peer 256 --max-tick-ns-per-peer 50 \
+            --min-handshake-ratio 0.5 --gate | tee mesh-obf.txt
       - name: summary
         if: always()
         run: |
