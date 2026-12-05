@@ -184,6 +184,8 @@ PQ_PUB_A="$(echo "$GENKEY_A" | grep '^pq_public=' | cut -d= -f2)"
 PRIV_B="$(echo "$GENKEY_B" | grep '^private=' | cut -d= -f2)"
 PUB_B="$(echo "$GENKEY_B" | grep '^public=' | cut -d= -f2)"
 PQ_PUB_B="$(echo "$GENKEY_B" | grep '^pq_public=' | cut -d= -f2)"
+ADDR_A="$("$YIPD" --addr "$PUB_A")"
+ADDR_B="$("$YIPD" --addr "$PUB_B")"
 
 CFG_A="$TMPDIR_TEST/yipA.conf"
 CFG_B="$TMPDIR_TEST/yipB.conf"
@@ -294,6 +296,16 @@ for i in $(seq 1 "$N"); do
         fi
         sleep 0.25
     done
+
+    # yipd starts a handshake when the first packet needs one. The host's
+    # own link-local chatter on yip0 (router solicitations, MLD) used to be
+    # that packet; it is now kept off the tunnel (#392), so each side sends
+    # one packet to the other's mesh address here, which keeps the "both
+    # peers initiate" shape this check measures.
+    ip netns exec "$NS_A" ip -6 route add fd00::/8 dev "$TUN_DEV" 2>/dev/null || true
+    ip netns exec "$NS_B" ip -6 route add fd00::/8 dev "$TUN_DEV" 2>/dev/null || true
+    ip netns exec "$NS_A" ping -6 -c 1 -W 1 "$ADDR_B" >/dev/null 2>&1 &
+    ip netns exec "$NS_B" ping -6 -c 1 -W 1 "$ADDR_A" >/dev/null 2>&1 &
 
     # tcpdump's userspace read loop can lag real kernel packet delivery by
     # up to ~1s under scheduling contention (observed empirically: the BPF

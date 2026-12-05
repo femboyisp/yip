@@ -2966,6 +2966,16 @@ impl PeerManager {
     }
 
     fn on_tun_dispatch_into(&mut self, inner: &[u8], now_ms: u64, out: &mut Vec<EgressDatagram>) {
+        // #392: the host's link-scoped traffic (router solicitations, MLD,
+        // mDNS, link-local unicast) is for this link only. Tunneling it would
+        // keep every session active and leak host names to peers. L2 mode
+        // carries the whole link, so it is left alone there.
+        if self.mode == TunnelMode::L3Tun
+            && crate::control::extract_ip_dst(inner).is_some_and(is_link_scoped_dst)
+        {
+            self.metrics.record_link_scoped_drop();
+            return;
+        }
         if let Some(dst) = crate::control::extract_ip_dst(inner) {
             if self.split_tunnel.should_bypass(dst) {
                 self.split_tunnel.record_bypassed(inner.len() as u64);
@@ -3918,6 +3928,24 @@ fn now_wall_clock_ms() -> u64 {
 
 #[cfg(test)]
 pub(crate) mod testutil;
+
+/// Whether `dst` is scoped to the local link and must not cross the tunnel:
+/// IPv6 link-local unicast (`fe80::/10`), interface- or link-scoped multicast
+/// (`ff01::/16`, `ff02::/16`, and the reserved scope 0), IPv4 link-local
+/// (`169.254.0.0/16`), local-network multicast (`224.0.0.0/24`) and the
+/// limited broadcast address.
+pub(crate) fn is_link_scoped_dst(dst: std::net::IpAddr) -> bool {
+    match dst {
+        std::net::IpAddr::V6(a) => {
+            let s0 = a.segments()[0];
+            s0 & 0xffc0 == 0xfe80 || (a.is_multicast() && s0 & 0x000f <= 2)
+        }
+        std::net::IpAddr::V4(a) => {
+            let o = a.octets();
+            a.is_link_local() || (o[0] == 224 && o[1] == 0 && o[2] == 0) || a.is_broadcast()
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;
