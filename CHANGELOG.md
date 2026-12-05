@@ -35,6 +35,23 @@ All notable changes to this project are documented here, following
   - Measured with the new `bin/yipd/examples/mesh_scale`: about 200 KB RSS (about 100 KB of heap) per established session, down from about 1.9 MB. That is roughly 1 GB instead of 9.5 GB for a node with 5,000 peers.
   - The `mesh-scale` workflow runs it on every yipd PR (2,000 peers, one CPU), and nightly at 5,000 peers.
   - CPU scaling with peer count is tracked in #388.
+- **Per-Peer CPU and Handshake Stalls on Large Meshes (`bin/yipd`, `crates/yip-obf`, #388).**
+  - Idle sessions no longer send loss feedback every 30 ms forever. Feedback stops 2 s after the last data packet, and a keepalive goes out every 25 s. Received feedback and keepalives do not count as traffic, so two idle peers cannot keep each other busy.
+  - The timer pass visits an idle established peer once a second instead of every 10 ms. Lookups of a peer by key or by endpoint, and the per-packet endpoint match, are now index lookups instead of scans over every peer.
+  - A completed handshake marks the peer list for a refresh instead of rebuilding every peer's stats on the spot.
+  - With obfuscation on, a new peer's handshake is tried with the network key before established peers' session keys. Before, some established peer's key could claim the handshake, and almost half of the handshakes at 5,000 peers failed this way. The trial of every peer's session key for a roamed source checks one block first and is capped per second.
+  - Rendezvous lookups, relay escalations and relayed handshake retries share a per-second budget, and each pass starts where the last one ran out of budget, so every peer is reached.
+  - `yip_obf::peek_header` is new.
+  - Measured with `bin/yipd/examples/mesh_scale` at 5,000 peers:
+
+    | Measure | Before | After |
+    |---|---|---|
+    | Timer pass | 4 ms | 32 µs (69 µs with obfuscation) |
+    | Handshakes per second, obfuscation on | 32 | about 1,960 |
+    | Sessions established, obfuscation on | 56% | 100% |
+    | Packets sent per idle peer per second | 34.5 | 0 |
+
+  - The `mesh-scale` workflow now also gates the timer pass, the handshake rate and an obfuscated run.
 - **Slow Start After an Early Loss on Lossy Links (`crates/yip-transport`, #312).**
   - A loss among a TCP connection's first packets that nothing sent after it reveals could not be repaired, and the inner TCP's retransmission timeout left it with a window of 1 and a slow-start threshold of a few packets: one capture showed iperf3's first 37-byte request lost and resent 250 ms later, and that run averaged 5 Mbit/s. While the link shows loss (0.25% or more measured), a TCP connection's first 16 packets now go out three times, like its SYN. 600 connects with a 37-byte first request at 10% loss: data retransmissions 10 to 1. A clean link is unaffected (907-914 KB on the wire either way).
 - **Lost TCP Handshakes on Lossy Links (`crates/yip-transport`, #312).**
