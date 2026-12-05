@@ -12,10 +12,20 @@ This guide documents the production deployment of the public `yip-rendezvous` da
 
 ## 2. Automated Service Installation
 
-Run the setup script with administrative privileges. A public server, whose clients belong to different networks, cannot check signed registrations, so it needs `--allow-unsigned`: anyone can then claim any node id, and receive its lookups until the owner registers. Peers still authenticate each other end to end. A server for one mesh should use `--roots <path> --network-id <hex32>` instead.
+Run the setup script with administrative privileges. Pick how the server checks registrations:
+
+- **One mesh:** `--roots <path> --network-id <hex32>`. Every registration must be signed by a member of that network.
+- **Many networks on one server:** `--roots-dir <dir>`. The directory holds one file per network, named `<network-id-hex32>.roots`, in the same format as `--roots`.
+  - Each signed registration is checked against the roots of the network in its certificate.
+  - Lookups and relays never cross networks, and a source with no live registration cannot look up a mesh member.
+  - The server rescans the directory every 10 s. A new or changed file adds or updates a network; deleting a file removes the network and evicts its members. A file that fails to parse keeps that network's previous roots.
+  - Write each file under a temporary name and rename it into place. Dotfiles and names that are not exactly `<hex32>.roots` are ignored.
+- **Unsigned:** `--allow-unsigned` accepts registrations that nothing proves: anyone can then claim any node id, and receive its lookups until the owner registers. Peers still authenticate each other end to end. With `--roots-dir`, unsigned registrations can be accepted alongside the configured networks during a migration; the two never see each other.
 
 ```bash
-sudo YIP_RENDEZVOUS_ARGS=--allow-unsigned bash deploy/rendezvous/setup-rendezvous.sh
+sudo YIP_RENDEZVOUS_ARGS="--roots-dir /etc/yip-rendezvous/networks" bash deploy/rendezvous/setup-rendezvous.sh
+# or, while clients that cannot sign yet are still in use:
+sudo YIP_RENDEZVOUS_ARGS="--roots-dir /etc/yip-rendezvous/networks --allow-unsigned" bash deploy/rendezvous/setup-rendezvous.sh
 ```
 
 The setting is kept in `/etc/default/yip-rendezvous`. An installation from 0.2.0 or earlier needs it before it is upgraded.

@@ -43,6 +43,24 @@ struct Reg {
     record: Option<Record>,
 }
 
+/// Registrations are keyed by the network a verified `RegisterSigned` proved
+/// membership of (`None` for an unsigned `Register`) AND the node id. A node
+/// id is derived from a public key, so a CA of another network could certify
+/// the same id: keying by network keeps that from displacing the real member
+/// in its own network.
+type RegKey = (Option<[u8; 16]>, NodeId);
+
+/// Who is asking, as far as the server can tell from the source address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// No live registration from this source address.
+    Unregistered,
+    /// A live unsigned `Register` from this address.
+    Unsigned,
+    /// A live verified `RegisterSigned` for this network from this address.
+    Signed([u8; 16]),
+}
+
 struct Rate {
     window_start_ms: u64,
     count: usize,
@@ -59,7 +77,7 @@ struct TlsSeen {
 
 /// Soft-state rendezvous + blind relay. Keyed by `NodeId`.
 pub struct RendezvousServer {
-    regs: HashMap<NodeId, Reg>,
+    regs: HashMap<RegKey, Reg>,
     rates: HashMap<SocketAddr, Rate>,
     tls_seen: HashMap<NodeId, TlsSeen>,
     /// Blind-relay forward count. An `Arc<AtomicU64>` (not a bare `u64`) so a
@@ -68,15 +86,25 @@ pub struct RendezvousServer {
     /// a cloned handle ([`forwarded_handle`](Self::forwarded_handle)) without
     /// acquiring the global `server` mutex per relayed frame (#68).
     forwarded: Arc<AtomicU64>,
-    /// `Some((ca_pubkeys, network_id))` when this server is running "rooted"
-    /// (mesh mode): `RegisterSigned` records are verified against these
-    /// roots before being trusted, and legacy unsigned `Register` is
-    /// dropped outright (a mesh must not accept an unauthenticated
-    /// registration). `None` (via [`new`](Self::new)) is the rootless/legacy
-    /// mode, byte-identical to pre-#37 behavior.
-    roots_cfg: Option<(Vec<[u8; 32]>, [u8; 16])>,
-    /// Whether a rootless server accepts `Register`, which nothing proves came
-    /// from the node it names.
+    /// Trusted CA public keys per network ID. A `RegisterSigned` is verified
+    /// against the entry for its own CA-signed `cert.network_id`; a record
+    /// for a network with no entry is dropped.
+    roots: HashMap<[u8; 16], Vec<[u8; 32]>>,
+    /// Mesh mode, fixed at construction: the TLS front then requires signed
+    /// registrations. Deliberately NOT derived from `roots` being non-empty,
+    /// so a relay never changes mode as networks are added or removed.
+    rooted: bool,
+    /// The `(ca_pubkeys, network_id)` a single-network server was built
+    /// with, kept only for the deprecated [`roots_cfg`](Self::roots_cfg).
+    legacy_single: Option<(Vec<[u8; 32]>, [u8; 16])>,
+    /// Source address -> the registration made from it, to scope lookups and
+    /// relays by the requester's own registration.
+    addr_index: HashMap<SocketAddr, RegKey>,
+    /// Whether `Register`, which nothing proves came from the node it names,
+    /// is accepted. Independent of `rooted`: a multi-network relay can accept
+    /// signed registrations for its networks and unsigned ones for others
+    /// during a migration. Unsigned and signed registrations never see each
+    /// other.
     allow_unsigned: bool,
 }
 
@@ -89,7 +117,10 @@ impl RendezvousServer {
             rates: HashMap::new(),
             tls_seen: HashMap::new(),
             forwarded: Arc::new(AtomicU64::new(0)),
-            roots_cfg: None,
+            roots: HashMap::new(),
+            rooted: false,
+            legacy_single: None,
+            addr_index: HashMap::new(),
             allow_unsigned: false,
         }
     }
@@ -106,15 +137,71 @@ impl RendezvousServer {
     /// A rooted (mesh-mode) server: `RegisterSigned` records are verified
     /// against `ca_pubkeys`/`network_id`, and legacy unsigned `Register` is
     /// dropped (see [`roots_cfg`](Self::roots_cfg)).
-    pub fn new_with_roots(_now_ms: u64, ca_pubkeys: Vec<[u8; 32]>, network_id: [u8; 16]) -> Self {
+    pub fn new_with_roots(now_ms: u64, ca_pubkeys: Vec<[u8; 32]>, network_id: [u8; 16]) -> Self {
+        let mut roots = HashMap::new();
+        roots.insert(network_id, ca_pubkeys.clone());
         Self {
-            regs: HashMap::new(),
-            rates: HashMap::new(),
-            tls_seen: HashMap::new(),
-            forwarded: Arc::new(AtomicU64::new(0)),
-            roots_cfg: Some((ca_pubkeys, network_id)),
-            allow_unsigned: false,
+            roots,
+            rooted: true,
+            legacy_single: Some((ca_pubkeys, network_id)),
+            ..Self::new(now_ms)
         }
+    }
+
+    /// A rooted server for many networks at once (one shared relay). Each
+    /// `RegisterSigned` is verified against the roots for its own
+    /// `cert.network_id`, and lookups/relays never cross networks. A source
+    /// must hold a live registration to reach any signed registration.
+    /// `allow_unsigned` additionally accepts unsigned `Register`s, which only
+    /// ever see each other.
+    pub fn new_multi_network(
+        now_ms: u64,
+        roots: HashMap<[u8; 16], Vec<[u8; 32]>>,
+        allow_unsigned: bool,
+    ) -> Self {
+        Self {
+            roots,
+            rooted: true,
+            allow_unsigned,
+            ..Self::new(now_ms)
+        }
+    }
+
+    /// True for a server built with roots (single- or multi-network), even
+    /// if every network has since been removed.
+    pub fn is_rooted(&self) -> bool {
+        self.rooted
+    }
+
+    /// The networks this server currently verifies registrations for.
+    pub fn network_ids(&self) -> Vec<[u8; 16]> {
+        let mut ids: Vec<[u8; 16]> = self.roots.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The CA public keys trusted for `network_id`, if it is configured.
+    pub fn network_roots(&self, network_id: &[u8; 16]) -> Option<&[[u8; 32]]> {
+        self.roots.get(network_id).map(Vec::as_slice)
+    }
+
+    /// Add a network, or replace its trusted CA keys. Registrations already
+    /// accepted stay until they expire or re-register; the new keys apply
+    /// to every `RegisterSigned` from now on.
+    pub fn set_network_roots(&mut self, network_id: [u8; 16], ca_pubkeys: Vec<[u8; 32]>) {
+        self.roots.insert(network_id, ca_pubkeys);
+    }
+
+    /// Stop serving `network_id`: forget its roots and evict every
+    /// registration in it. Returns how many registrations were evicted.
+    pub fn remove_network(&mut self, network_id: &[u8; 16]) -> usize {
+        self.roots.remove(network_id);
+        let before = self.regs.len();
+        self.regs.retain(|key, _| key.0 != Some(*network_id));
+        let regs = &self.regs;
+        self.addr_index
+            .retain(|addr, key| regs.get(key).is_some_and(|r| r.addr == *addr));
+        before - self.regs.len()
     }
 
     pub fn forwarded_count(&self) -> u64 {
@@ -148,23 +235,33 @@ impl RendezvousServer {
     /// True iff `node` has a live (unexpired) registration. Used by the TLS
     /// front to distinguish an upgraded tunnel client from a decoy request.
     pub fn is_registered(&self, node: &NodeId, now_ms: u64) -> bool {
-        self.regs.get(node).is_some_and(|r| r.expiry_ms > now_ms)
+        let live = |key: &RegKey| self.regs.get(key).is_some_and(|r| r.expiry_ms > now_ms);
+        live(&(None, *node)) || self.roots.keys().any(|net| live(&(Some(*net), *node)))
     }
 
-    /// Returns `Some((ca_pubkeys, network_id))` if this server is in rooted (mesh) mode,
-    /// or `None` if running rootless.
+    /// Returns `Some((ca_pubkeys, network_id))` for a server built with
+    /// [`new_with_roots`](Self::new_with_roots), `None` otherwise (including
+    /// multi-network servers).
+    #[deprecated(
+        since = "0.2.2",
+        note = "use is_rooted(), network_ids() and network_roots(); a relay can serve many networks"
+    )]
     pub fn roots_cfg(&self) -> Option<&(Vec<[u8; 32]>, [u8; 16])> {
-        self.roots_cfg.as_ref()
+        self.legacy_single.as_ref()
     }
 
     /// Verifies a `RegisterSigned` record's cert, signature, network ID, and
     /// sequence freshness window against this server's `roots_cfg`.
     pub fn verify_signed_record(&self, record: &Record, now_secs: u64) -> bool {
-        let Some((ca_pubkeys, network_id)) = self.roots_cfg.as_ref() else {
+        // Pick the roots by the network the CA signed into the cert: a record
+        // for network A can only verify under A's CA keys, and `verify` checks
+        // `cert.network_id` against this same id.
+        let network_id = record.cert.network_id;
+        let Some(ca_pubkeys) = self.roots.get(&network_id) else {
             return false;
         };
         if record
-            .verify(ca_pubkeys, network_id, now_secs, REGISTRATION_SKEW_SECS)
+            .verify(ca_pubkeys, &network_id, now_secs, REGISTRATION_SKEW_SECS)
             .is_err()
         {
             return false;
@@ -206,6 +303,9 @@ impl RendezvousServer {
     /// Evict expired registrations. Call on a timer from the socket loop.
     pub fn sweep(&mut self, now_ms: u64) {
         self.regs.retain(|_, reg| reg.expiry_ms > now_ms);
+        let regs = &self.regs;
+        self.addr_index
+            .retain(|addr, key| regs.get(key).is_some_and(|r| r.addr == *addr));
         // Rate windows are cheap; drop stale ones opportunistically.
         self.rates
             .retain(|_, r| now_ms.saturating_sub(r.window_start_ms) < RATE_WINDOW_MS);
@@ -226,11 +326,13 @@ impl RendezvousServer {
         src: SocketAddr,
         now_ms: u64,
     ) -> bool {
-        self.register_if_fresh_inner(node, counter, src, now_ms, false)
+        self.register_if_fresh_inner((None, node), counter, src, now_ms, false)
     }
 
     /// Freshness gate for signed registrations. A verified cryptographic signature
-    /// permits legitimate roaming across source addresses.
+    /// permits legitimate roaming across source addresses. Registers outside
+    /// any network scope; `handle` files a verified `RegisterSigned` under
+    /// its certificate's network instead.
     pub fn register_if_fresh_signed(
         &mut self,
         node: NodeId,
@@ -238,18 +340,18 @@ impl RendezvousServer {
         src: SocketAddr,
         now_ms: u64,
     ) -> bool {
-        self.register_if_fresh_inner(node, counter, src, now_ms, true)
+        self.register_if_fresh_inner((None, node), counter, src, now_ms, true)
     }
 
     fn register_if_fresh_inner(
         &mut self,
-        node: NodeId,
+        key: RegKey,
         counter: u64,
         src: SocketAddr,
         now_ms: u64,
         is_signed: bool,
     ) -> bool {
-        if let Some(existing) = self.regs.get(&node) {
+        if let Some(existing) = self.regs.get(&key) {
             if existing.expiry_ms > now_ms {
                 if counter <= existing.last_counter {
                     return false; // stale / replay
@@ -262,11 +364,20 @@ impl RendezvousServer {
                 }
             }
         }
-        if self.regs.len() >= MAX_REGISTRATIONS && !self.regs.contains_key(&node) {
+        if self.regs.len() >= MAX_REGISTRATIONS && !self.regs.contains_key(&key) {
             return false; // at capacity; refuse a brand-new id
         }
+        // Roaming: drop the index entry for the address this registration
+        // is leaving, so `addr_index` stays bounded by `regs`.
+        let left_addr = self.regs.get(&key).map(|r| r.addr).filter(|a| *a != src);
+        if let Some(old_addr) = left_addr {
+            if self.addr_index.get(&old_addr) == Some(&key) {
+                self.addr_index.remove(&old_addr);
+            }
+        }
+        self.addr_index.insert(src, key);
         self.regs.insert(
-            node,
+            key,
             Reg {
                 addr: src,
                 expiry_ms: now_ms.saturating_add(REG_TTL_MS),
@@ -281,6 +392,42 @@ impl RendezvousServer {
             },
         );
         true
+    }
+
+    /// The requester's scope, from the live registration at `src`.
+    fn scope_of(&self, src: SocketAddr, now_ms: u64) -> Scope {
+        let Some(key) = self.addr_index.get(&src) else {
+            return Scope::Unregistered;
+        };
+        match self.regs.get(key) {
+            Some(reg) if reg.addr == src && reg.expiry_ms > now_ms => match key.0 {
+                Some(net) => Scope::Signed(net),
+                None => Scope::Unsigned,
+            },
+            _ => Scope::Unregistered,
+        }
+    }
+
+    /// The live registration of `node` that a requester in `scope` may learn
+    /// about or relay to. A signed requester only resolves within its own
+    /// network, so neither an unsigned `Register` nor another network's
+    /// member claiming the same node id can capture its lookups. Unsigned and
+    /// unregistered requesters resolve unsigned registrations; on a
+    /// single-network server an unregistered requester also resolves that
+    /// network's members, as before #382.
+    fn resolve(&self, scope: Scope, node: NodeId, now_ms: u64) -> Option<&Reg> {
+        let live = |key: RegKey| self.regs.get(&key).filter(|r| r.expiry_ms > now_ms);
+        match scope {
+            Scope::Signed(net) => live((Some(net), node)),
+            Scope::Unsigned => live((None, node)),
+            // Only a single-network server has a network to fall back to; a
+            // multi-network one never serves members to unregistered sources.
+            Scope::Unregistered => self
+                .legacy_single
+                .as_ref()
+                .and_then(|(_, net)| live((Some(*net), node)))
+                .or_else(|| live((None, node))),
+        }
     }
 
     /// Freshness gate for the TLS-front discriminator, kept SEPARATE from the
@@ -337,9 +484,9 @@ impl RendezvousServer {
                     return Vec::new();
                 }
 
-                let node = record.node_id;
-                if self.register_if_fresh_signed(node, record.seq, src, now_ms) {
-                    if let Some(reg) = self.regs.get_mut(&node) {
+                let key = (Some(record.cert.network_id), record.node_id);
+                if self.register_if_fresh_inner(key, record.seq, src, now_ms, true) {
+                    if let Some(reg) = self.regs.get_mut(&key) {
                         reg.record = Some(record);
                     }
                 }
@@ -348,42 +495,45 @@ impl RendezvousServer {
             // `RegisterAuth` is TLS-Trojan-front only and verified by `conn.rs` using
             // `obf_key`. Arriving over UDP, it must be silently dropped.
             Message::RegisterAuth { .. } => Vec::new(),
-            Message::Lookup { node } => match self.regs.get(&node) {
-                Some(reg) if reg.expiry_ms > now_ms => {
-                    let peer_addr = reg.addr;
-                    let mut out = vec![(
-                        src,
-                        Message::PeerInfo {
-                            node,
-                            reflexive: peer_addr,
-                            record: reg.record.clone(),
-                        },
-                    )];
-                    // Tell the looked-up peer to punch back toward the requester.
-                    out.push((
-                        peer_addr,
-                        Message::PunchHint {
-                            node,
-                            reflexive: src,
-                        },
-                    ));
-                    out
+            Message::Lookup { node } => {
+                match self.resolve(self.scope_of(src, now_ms), node, now_ms) {
+                    Some(reg) => {
+                        let peer_addr = reg.addr;
+                        let mut out = vec![(
+                            src,
+                            Message::PeerInfo {
+                                node,
+                                reflexive: peer_addr,
+                                record: reg.record.clone(),
+                            },
+                        )];
+                        // Tell the looked-up peer to punch back toward the requester.
+                        out.push((
+                            peer_addr,
+                            Message::PunchHint {
+                                node,
+                                reflexive: src,
+                            },
+                        ));
+                        out
+                    }
+                    _ => vec![(src, Message::NotFound { node })],
                 }
-                _ => vec![(src, Message::NotFound { node })],
-            },
+            }
             Message::RelaySend {
                 src: sender,
                 dst,
                 payload,
             } => {
+                let scope = self.scope_of(src, now_ms);
                 // GHSA-6h6h-828v-rr2w: Validate RelaySend's claimed source node against sender's registered endpoint.
-                if let Some(sender_reg) = self.regs.get(&sender) {
-                    if sender_reg.expiry_ms > now_ms && sender_reg.addr != src {
+                if let Some(sender_reg) = self.resolve(scope, sender, now_ms) {
+                    if sender_reg.addr != src {
                         return Vec::new();
                     }
                 }
-                match self.regs.get(&dst) {
-                    Some(reg) if reg.expiry_ms > now_ms => {
+                match self.resolve(scope, dst, now_ms) {
+                    Some(reg) => {
                         self.record_relay_forward();
                         vec![(
                             reg.addr,
@@ -1468,9 +1618,11 @@ mod tests {
     }
 
     #[test]
+    #[expect(deprecated)]
     fn test_server_roots_cfg_getter() {
         let s_rootless = RendezvousServer::new_unsigned(0);
         assert!(s_rootless.roots_cfg().is_none());
+        assert!(!s_rootless.is_rooted());
 
         let ca_pubs = vec![[7u8; 32]];
         let net_id = [9u8; 16];
@@ -1478,6 +1630,533 @@ mod tests {
         let roots = s_rooted.roots_cfg().expect("roots_cfg should be Some");
         assert_eq!(roots.0, ca_pubs);
         assert_eq!(roots.1, net_id);
+        assert!(s_rooted.is_rooted());
+        assert_eq!(s_rooted.network_ids(), vec![net_id]);
+        assert_eq!(s_rooted.network_roots(&net_id), Some(ca_pubs.as_slice()));
+
+        let multi = RendezvousServer::new_multi_network(0, HashMap::new(), false);
+        assert!(multi.is_rooted(), "rooted is a mode, not 'has roots'");
+        assert!(multi.roots_cfg().is_none());
+    }
+
+    // ── #382: many networks on one relay ──
+
+    /// A member of `network_id` whose cert is signed by the CA `ca_seed`.
+    /// Returns the CA pubkey and a fresh signed record (seq = `seq`).
+    fn member_of(
+        ca_seed: u8,
+        network_id: [u8; 16],
+        member_seed: u8,
+        seq: u64,
+    ) -> ([u8; 32], Record) {
+        let ca = SigningKey::from_bytes(&[ca_seed; 32]);
+        let member_sign_key = SigningKey::from_bytes(&[member_seed; 32]);
+        let cert = mk_cert(
+            &ca,
+            [member_seed; 32],
+            member_sign_key.verifying_key().to_bytes(),
+            network_id,
+        );
+        let rec = build_signed_record(cert, vec![], seq, &member_sign_key.to_bytes());
+        (ca.verifying_key().to_bytes(), rec)
+    }
+
+    const NET_A: [u8; 16] = [0xaa; 16];
+    const NET_B: [u8; 16] = [0xbb; 16];
+
+    /// A two-network relay with one member registered in each.
+    fn two_network_relay() -> (RendezvousServer, Record, SocketAddr, Record, SocketAddr) {
+        let (ca_a, rec_a) = member_of(1, NET_A, 11, 1);
+        let (ca_b, rec_b) = member_of(2, NET_B, 22, 1);
+        let mut roots = HashMap::new();
+        roots.insert(NET_A, vec![ca_a]);
+        roots.insert(NET_B, vec![ca_b]);
+        let mut s = RendezvousServer::new_multi_network(0, roots, false);
+        let (src_a, src_b) = (addr("198.51.100.1:1000"), addr("198.51.100.2:2000"));
+        s.handle(
+            src_a,
+            Message::RegisterSigned {
+                record: rec_a.clone(),
+            },
+            0,
+            0,
+        );
+        s.handle(
+            src_b,
+            Message::RegisterSigned {
+                record: rec_b.clone(),
+            },
+            0,
+            0,
+        );
+        (s, rec_a, src_a, rec_b, src_b)
+    }
+
+    #[test]
+    fn multi_network_relay_accepts_members_of_every_configured_network() {
+        let (s, rec_a, _, rec_b, _) = two_network_relay();
+        assert!(s.is_registered(&rec_a.node_id, 1));
+        assert!(s.is_registered(&rec_b.node_id, 1));
+    }
+
+    #[test]
+    fn record_for_an_unconfigured_network_or_forged_network_claim_is_rejected() {
+        let (mut s, ..) = two_network_relay();
+        // A real CA for a network the relay does not serve.
+        let (_, rec_c) = member_of(3, [0xcc; 16], 33, 1);
+        s.handle(
+            addr("198.51.100.3:3000"),
+            Message::RegisterSigned {
+                record: rec_c.clone(),
+            },
+            0,
+            0,
+        );
+        assert!(!s.is_registered(&rec_c.node_id, 1));
+        // A cert signed by A's CA that claims network B.
+        let (_, forged) = member_of(1, NET_B, 44, 1);
+        s.handle(
+            addr("198.51.100.4:4000"),
+            Message::RegisterSigned {
+                record: forged.clone(),
+            },
+            0,
+            0,
+        );
+        assert!(
+            !s.is_registered(&forged.node_id, 1),
+            "B's roots must not accept A's CA"
+        );
+    }
+
+    #[test]
+    fn lookup_and_relay_never_cross_networks() {
+        let (mut s, rec_a, src_a, rec_b, src_b) = two_network_relay();
+        let a2_src = addr("198.51.100.5:5000");
+        let (_, rec_a2) = member_of(1, NET_A, 55, 1);
+        s.handle(
+            a2_src,
+            Message::RegisterSigned {
+                record: rec_a2.clone(),
+            },
+            0,
+            0,
+        );
+
+        // Same network: served, with a punch hint to the target.
+        let out = s.handle(
+            a2_src,
+            Message::Lookup {
+                node: rec_a.node_id,
+            },
+            1,
+            0,
+        );
+        assert!(out.iter().any(|(d, m)| *d == a2_src
+            && matches!(m, Message::PeerInfo { reflexive, .. } if *reflexive == src_a)));
+        // Other network: indistinguishable from an unknown node, no hint sent.
+        let out = s.handle(
+            a2_src,
+            Message::Lookup {
+                node: rec_b.node_id,
+            },
+            1,
+            0,
+        );
+        assert_eq!(
+            out,
+            vec![(
+                a2_src,
+                Message::NotFound {
+                    node: rec_b.node_id
+                }
+            )]
+        );
+
+        let relay = |s: &mut RendezvousServer, from, src, dst| {
+            s.handle(
+                from,
+                Message::RelaySend {
+                    src,
+                    dst,
+                    payload: vec![1, 2, 3],
+                },
+                2,
+                0,
+            )
+        };
+        assert_eq!(
+            relay(&mut s, a2_src, rec_a2.node_id, rec_a.node_id).len(),
+            1
+        );
+        assert!(relay(&mut s, a2_src, rec_a2.node_id, rec_b.node_id).is_empty());
+        assert!(relay(&mut s, src_b, rec_b.node_id, rec_a.node_id).is_empty());
+        assert_eq!(s.forwarded_count(), 1);
+    }
+
+    #[test]
+    fn register_if_fresh_signed_accepts_fresh_and_rejects_replays_unscoped() {
+        let mut s = RendezvousServer::new_unsigned(0);
+        let node = node_id(&[5u8; 32]);
+        assert!(s.register_if_fresh_signed(node, 5, addr("192.0.2.5:5"), 0));
+        assert!(!s.register_if_fresh_signed(node, 5, addr("192.0.2.5:5"), 1));
+        // Signed refreshes may roam to a new address.
+        assert!(s.register_if_fresh_signed(node, 6, addr("192.0.2.6:6"), 2));
+        assert!(s.is_registered(&node, 3));
+    }
+
+    #[test]
+    fn roaming_drops_the_old_address_from_the_index() {
+        let (mut s, rec_a, src_a, ..) = two_network_relay();
+        let (_, moved) = member_of(1, NET_A, 11, 2);
+        let new_src = addr("198.51.100.99:9999");
+        s.handle(new_src, Message::RegisterSigned { record: moved }, 1, 0);
+        assert!(
+            !s.addr_index.contains_key(&src_a),
+            "old address must not linger"
+        );
+        assert_eq!(
+            s.addr_index.get(&new_src),
+            Some(&(Some(NET_A), rec_a.node_id))
+        );
+        // A refresh from the same address keeps its entry.
+        let (_, again) = member_of(1, NET_A, 11, 3);
+        s.handle(new_src, Message::RegisterSigned { record: again }, 2, 0);
+        assert_eq!(
+            s.addr_index.get(&new_src),
+            Some(&(Some(NET_A), rec_a.node_id))
+        );
+    }
+
+    #[test]
+    fn sweep_and_remove_network_keep_live_index_entries() {
+        let (mut s, _, src_a, rec_b, src_b) = two_network_relay();
+        s.sweep(1);
+        assert_eq!(s.addr_index.len(), 2, "nothing expired, nothing dropped");
+        assert_eq!(
+            s.addr_index.get(&src_b),
+            Some(&(Some(NET_B), rec_b.node_id))
+        );
+        s.remove_network(&NET_A);
+        assert!(!s.addr_index.contains_key(&src_a));
+        assert_eq!(
+            s.addr_index.get(&src_b),
+            Some(&(Some(NET_B), rec_b.node_id))
+        );
+        s.sweep(REG_TTL_MS + 1);
+        assert!(
+            s.addr_index.is_empty(),
+            "expired registrations leave the index"
+        );
+    }
+
+    #[test]
+    fn an_expired_requester_is_unregistered_even_before_sweep() {
+        let (ca_a, rec_a) = member_of(1, NET_A, 11, 1);
+        let (_, rec_a2) = member_of(1, NET_A, 12, 1);
+        let mut roots = HashMap::new();
+        roots.insert(NET_A, vec![ca_a]);
+        let mut s = RendezvousServer::new_multi_network(0, roots, false);
+        let (src_a, src_a2) = (addr("198.51.100.1:1000"), addr("198.51.100.2:2000"));
+        // The requester registered at 0 (expires at REG_TTL_MS); the target
+        // registered later, so it is still live at the boundary.
+        s.handle(src_a, Message::RegisterSigned { record: rec_a }, 0, 0);
+        s.handle(
+            src_a2,
+            Message::RegisterSigned {
+                record: rec_a2.clone(),
+            },
+            1_000,
+            0,
+        );
+        let live = s.handle(
+            src_a,
+            Message::Lookup {
+                node: rec_a2.node_id,
+            },
+            REG_TTL_MS - 1,
+            0,
+        );
+        assert!(live
+            .iter()
+            .any(|(_, m)| matches!(m, Message::PeerInfo { .. })));
+        let expired = s.handle(
+            src_a,
+            Message::Lookup {
+                node: rec_a2.node_id,
+            },
+            REG_TTL_MS,
+            0,
+        );
+        assert_eq!(
+            expired,
+            vec![(
+                src_a,
+                Message::NotFound {
+                    node: rec_a2.node_id
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn strict_scope_hides_signed_members_from_unregistered_sources() {
+        let (mut s, rec_a, ..) = two_network_relay();
+        let stranger = addr("203.0.113.50:5");
+        let out = s.handle(
+            stranger,
+            Message::Lookup {
+                node: rec_a.node_id,
+            },
+            1,
+            0,
+        );
+        assert_eq!(
+            out,
+            vec![(
+                stranger,
+                Message::NotFound {
+                    node: rec_a.node_id
+                }
+            )]
+        );
+        let out = s.handle(
+            stranger,
+            Message::RelaySend {
+                src: [9; 16],
+                dst: rec_a.node_id,
+                payload: vec![0],
+            },
+            1,
+            0,
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn single_network_relay_still_serves_unregistered_lookups() {
+        let (ca_a, rec_a) = member_of(1, NET_A, 11, 1);
+        let mut s = RendezvousServer::new_with_roots(0, vec![ca_a], NET_A);
+        let src = addr("198.51.100.1:1000");
+        s.handle(
+            src,
+            Message::RegisterSigned {
+                record: rec_a.clone(),
+            },
+            0,
+            0,
+        );
+        let out = s.handle(
+            addr("203.0.113.50:5"),
+            Message::Lookup {
+                node: rec_a.node_id,
+            },
+            1,
+            0,
+        );
+        assert!(out
+            .iter()
+            .any(|(_, m)| matches!(m, Message::PeerInfo { .. })));
+    }
+
+    #[test]
+    fn removing_a_network_evicts_its_members_and_rejects_new_ones() {
+        let (mut s, rec_a, src_a, rec_b, _) = two_network_relay();
+        assert_eq!(s.remove_network(&NET_A), 1);
+        assert!(!s.is_registered(&rec_a.node_id, 1));
+        assert!(s.is_registered(&rec_b.node_id, 1));
+        assert_eq!(s.network_ids(), vec![NET_B]);
+        let (_, again) = member_of(1, NET_A, 11, 2);
+        s.handle(src_a, Message::RegisterSigned { record: again }, 2, 0);
+        assert!(!s.is_registered(&rec_a.node_id, 3));
+        // Adding it back at runtime works without a restart.
+        let (ca_a, again) = member_of(1, NET_A, 11, 3);
+        s.set_network_roots(NET_A, vec![ca_a]);
+        s.handle(src_a, Message::RegisterSigned { record: again }, 4, 0);
+        assert!(s.is_registered(&rec_a.node_id, 5));
+        assert!(s.is_rooted());
+    }
+
+    #[test]
+    fn unsigned_and_signed_registrations_never_see_each_other() {
+        let (ca_a, rec_a) = member_of(1, NET_A, 11, 1);
+        let mut roots = HashMap::new();
+        roots.insert(NET_A, vec![ca_a]);
+        let mut s = RendezvousServer::new_multi_network(0, roots, true);
+        let signed_src = addr("198.51.100.1:1000");
+        s.handle(
+            signed_src,
+            Message::RegisterSigned {
+                record: rec_a.clone(),
+            },
+            0,
+            0,
+        );
+
+        let legacy = node_id(&[77u8; 32]);
+        let legacy_src = addr("198.51.100.7:7000");
+        s.handle(
+            legacy_src,
+            Message::Register {
+                node: legacy,
+                counter: 1,
+            },
+            0,
+            0,
+        );
+        assert!(
+            s.is_registered(&legacy, 1),
+            "--allow-unsigned still works alongside roots"
+        );
+
+        // Unsigned peers find each other, but not mesh members, and vice versa.
+        let other_legacy_src = addr("198.51.100.8:8000");
+        let other = node_id(&[78u8; 32]);
+        s.handle(
+            other_legacy_src,
+            Message::Register {
+                node: other,
+                counter: 1,
+            },
+            0,
+            0,
+        );
+        let out = s.handle(other_legacy_src, Message::Lookup { node: legacy }, 1, 0);
+        assert!(out
+            .iter()
+            .any(|(_, m)| matches!(m, Message::PeerInfo { .. })));
+        let out = s.handle(
+            other_legacy_src,
+            Message::Lookup {
+                node: rec_a.node_id,
+            },
+            1,
+            0,
+        );
+        assert!(matches!(out.as_slice(), [(_, Message::NotFound { .. })]));
+        let out = s.handle(signed_src, Message::Lookup { node: legacy }, 1, 0);
+        assert!(matches!(out.as_slice(), [(_, Message::NotFound { .. })]));
+    }
+
+    #[test]
+    fn another_networks_ca_certifying_the_same_node_id_cannot_displace_a_member() {
+        let (mut s, rec_a, src_a, _, src_b) = two_network_relay();
+        // Network B's CA certifies A's member public key (seed 11, which is
+        // public), so its record carries the same node id, with a higher seq.
+        let (_, impostor) = member_of(2, NET_B, 11, 99);
+        assert_eq!(impostor.node_id, rec_a.node_id);
+        let impostor_src = addr("203.0.113.77:7777");
+        s.handle(
+            impostor_src,
+            Message::RegisterSigned { record: impostor },
+            1,
+            0,
+        );
+
+        // A member of A still resolves the real member.
+        let a2_src = addr("198.51.100.5:5000");
+        let (_, rec_a2) = member_of(1, NET_A, 55, 1);
+        s.handle(a2_src, Message::RegisterSigned { record: rec_a2 }, 1, 0);
+        let out = s.handle(
+            a2_src,
+            Message::Lookup {
+                node: rec_a.node_id,
+            },
+            2,
+            0,
+        );
+        assert!(out.iter().any(|(d, m)| *d == a2_src
+            && matches!(m, Message::PeerInfo { reflexive, .. } if *reflexive == src_a)));
+        assert!(!out.iter().any(|(d, _)| *d == impostor_src));
+        // A relay to that node id from A goes to the real member.
+        let out = s.handle(
+            a2_src,
+            Message::RelaySend {
+                src: member_of(1, NET_A, 55, 1).1.node_id,
+                dst: rec_a.node_id,
+                payload: vec![1],
+            },
+            3,
+            0,
+        );
+        assert_eq!(out.first().map(|(d, _)| *d), Some(src_a));
+        // B's members see B's registration for that id, never A's address.
+        let out = s.handle(
+            src_b,
+            Message::Lookup {
+                node: rec_a.node_id,
+            },
+            3,
+            0,
+        );
+        assert!(out.iter().any(
+            |(_, m)| matches!(m, Message::PeerInfo { reflexive, .. } if *reflexive == impostor_src)
+        ));
+        assert!(!out.iter().any(|(d, _)| *d == src_a));
+    }
+
+    #[test]
+    fn unsigned_register_cannot_squat_or_downgrade_a_signed_member() {
+        let (ca_a, rec_a) = member_of(1, NET_A, 11, 1);
+        let mut roots = HashMap::new();
+        roots.insert(NET_A, vec![ca_a]);
+        let mut s = RendezvousServer::new_multi_network(0, roots, true);
+        let peer_src = addr("198.51.100.9:9000");
+        let (_, rec_peer) = member_of(1, NET_A, 12, 1);
+        s.handle(peer_src, Message::RegisterSigned { record: rec_peer }, 0, 0);
+
+        // Squat: an unsigned Register claims A's node id before A registers.
+        let squatter = addr("203.0.113.66:6666");
+        s.handle(
+            squatter,
+            Message::Register {
+                node: rec_a.node_id,
+                counter: 1,
+            },
+            0,
+            0,
+        );
+        // A mesh member looking A up must not be sent to the squatter.
+        let out = s.handle(
+            peer_src,
+            Message::Lookup {
+                node: rec_a.node_id,
+            },
+            1,
+            0,
+        );
+        assert!(!out.iter().any(|(d, _)| *d == squatter));
+        assert!(matches!(out.as_slice(), [(_, Message::NotFound { .. })]));
+
+        // A's signed registration takes the id over; an unsigned Register from
+        // A's own address cannot then downgrade it.
+        let a_src = addr("198.51.100.1:1000");
+        s.handle(
+            a_src,
+            Message::RegisterSigned {
+                record: rec_a.clone(),
+            },
+            2,
+            0,
+        );
+        s.handle(
+            a_src,
+            Message::Register {
+                node: rec_a.node_id,
+                counter: u64::MAX,
+            },
+            3,
+            0,
+        );
+        let out = s.handle(
+            peer_src,
+            Message::Lookup {
+                node: rec_a.node_id,
+            },
+            4,
+            0,
+        );
+        assert!(out.iter().any(|(_, m)| matches!(m, Message::PeerInfo { record: Some(_), reflexive, .. } if *reflexive == a_src)));
     }
 
     #[test]

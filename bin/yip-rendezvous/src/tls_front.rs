@@ -68,6 +68,42 @@ pub struct RealityCfg {
     pub replay: Arc<crate::reality_replay::ReplayGuard>,
 }
 
+/// A TLS-connected relay peer's delivery channel, tagged with the network its
+/// verified `RegisterSigned` proved membership of (`None` for a rootless
+/// `RegisterAuth` peer). Relays only cross between routes whose networks match.
+///
+/// The map entry holds the only `Sender` for the tunnel's channel, so removing
+/// the entry (a newer connection for the same node replaced it, or its
+/// network was dropped from the relay) closes the channel and ends the tunnel.
+/// `id` lets a tunnel recognise its own entry without keeping a `Sender`.
+/// TLS-front delivery channels by node, shared between the front and the
+/// `--roots-dir` reload task.
+/// Keyed by `(network, node)` for the same reason as the server's
+/// registrations: another network's member claiming the same node id must not
+/// replace (and so close) a member's tunnel.
+pub type Routes = Arc<Mutex<std::collections::HashMap<RouteKey, TunnelRoute>>>;
+
+/// `(network, node)`; `network` is `None` for a rootless `RegisterAuth` peer.
+pub type RouteKey = (Option<[u8; 16]>, yip_rendezvous::NodeId);
+
+#[derive(Debug, Clone)]
+pub struct TunnelRoute {
+    pub network: Option<[u8; 16]>,
+    pub tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    pub id: u64,
+}
+
+impl TunnelRoute {
+    pub fn new(network: Option<[u8; 16]>, tx: tokio::sync::mpsc::Sender<Vec<u8>>) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            network,
+            tx,
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+}
+
 pub struct TlsFrontCfg {
     pub server: Arc<Mutex<RendezvousServer>>,
     pub obf_key: [u8; 16],
@@ -76,11 +112,7 @@ pub struct TlsFrontCfg {
     /// Delivery channels for TLS-connected relay peers, keyed by `NodeId`.
     /// Registered by `conn_tunnel::run_tunnel` on upgrade and removed on
     /// disconnect; `RelaySend { dst }` routes here when `dst` is TLS-connected.
-    pub routes: Arc<
-        Mutex<
-            std::collections::HashMap<yip_rendezvous::NodeId, tokio::sync::mpsc::Sender<Vec<u8>>>,
-        >,
-    >,
+    pub routes: Routes,
     /// REALITY anti-probe mode (REALITY.1). `None` keeps the 3c.3 Trojan
     /// front's behavior byte-identical (terminate TLS immediately, classify
     /// the first frame, decoy-or-tunnel).
