@@ -4304,3 +4304,84 @@ fn server_budget_remembers_first_refused_lookup_only() {
     assert_eq!(pm.lookup_refused_at, Some(7), "first refusal remembered");
     assert!(pm.take_server_budget(0, now + 1_000, false), "next window");
 }
+
+fn ipv6_pkt_to_str(dst: &str) -> Vec<u8> {
+    let dst: std::net::Ipv6Addr = dst.parse().unwrap();
+    let mut p = vec![0u8; 48];
+    p[0] = 0x60;
+    p[5] = 8; // payload length
+    p[6] = 58; // ICMPv6
+    p[7] = 255;
+    p[8..24].copy_from_slice(&"fe80::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
+    p[24..40].copy_from_slice(&dst.octets());
+    p
+}
+
+fn ipv4_pkt_to_arr(dst: [u8; 4]) -> Vec<u8> {
+    let mut p = vec![0u8; 28];
+    p[0] = 0x45;
+    p[3] = 28;
+    p[8] = 64;
+    p[9] = 17;
+    p[12..16].copy_from_slice(&[10, 0, 0, 1]);
+    p[16..20].copy_from_slice(&dst);
+    p
+}
+
+/// #392: in L3 mode the host's link-scoped traffic (router solicitations,
+/// MLD, mDNS, link-local unicast, IPv4 link-local multicast and limited
+/// broadcast) never leaves the host: no egress, no activity, counted.
+#[test]
+fn link_scoped_tun_traffic_never_leaves_the_host() {
+    let (mut pm, _, _) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let link_scoped: Vec<Vec<u8>> = vec![
+        ipv6_pkt_to_str("ff02::2"),
+        ipv6_pkt_to_str("ff02::16"),
+        ipv6_pkt_to_str("ff02::fb"),
+        ipv6_pkt_to_str("ff01::1"),
+        ipv6_pkt_to_str("fe80::1234"),
+        ipv4_pkt_to_arr([224, 0, 0, 251]),
+        ipv4_pkt_to_arr([255, 255, 255, 255]),
+        ipv4_pkt_to_arr([169, 254, 1, 2]),
+    ];
+    for (i, pkt) in link_scoped.iter().enumerate() {
+        assert!(pm.on_tun(pkt, 1_000).is_empty(), "packet {i} left the host");
+    }
+    assert_eq!(pm.peers[0].last_activity_ms, 0, "not activity");
+    assert_eq!(pm.metrics.link_scoped_dropped(), link_scoped.len() as u64);
+    // Wider scopes and routable traffic still go to the peer.
+    for pkt in [
+        ipv6_pkt_to_str("ff05::1"),
+        ipv6_pkt_to_str("fd00::1"),
+        ipv4_pkt_to_arr([224, 0, 1, 1]),
+        ipv4_pkt_to_arr([10, 0, 0, 2]),
+        dummy_tun_pkt(),
+    ] {
+        assert!(!pm.on_tun(&pkt, 2_000).is_empty());
+    }
+    assert_eq!(pm.metrics.link_scoped_dropped(), link_scoped.len() as u64);
+}
+
+/// #392: L2 (TAP) mode carries the whole link, so nothing is filtered.
+#[test]
+fn l2_mode_keeps_link_scoped_traffic() {
+    let (mut pm, _, _) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    pm.mode = TunnelMode::L2Tap;
+    assert!(!pm.on_tun(&ipv6_pkt_to_str("ff02::2"), 1_000).is_empty());
+    assert_eq!(pm.metrics.link_scoped_dropped(), 0);
+}
+
+/// #392: the link-scoped ranges, at their edges.
+#[test]
+fn link_scoped_destination_ranges() {
+    assert!(!super::is_link_scoped_dst("ff05::1".parse().unwrap()));
+    assert!(super::is_link_scoped_dst("ff02::1".parse().unwrap()));
+    assert!(super::is_link_scoped_dst("febf::1".parse().unwrap()));
+    assert!(!super::is_link_scoped_dst("fec0::1".parse().unwrap()));
+    assert!(super::is_link_scoped_dst("224.0.0.255".parse().unwrap()));
+    assert!(!super::is_link_scoped_dst("224.0.1.0".parse().unwrap()));
+    assert!(super::is_link_scoped_dst(
+        "169.254.255.255".parse().unwrap()
+    ));
+    assert!(!super::is_link_scoped_dst("169.253.0.1".parse().unwrap()));
+}
