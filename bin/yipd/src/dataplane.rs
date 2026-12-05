@@ -106,6 +106,16 @@ const LOCAL_TAP_PEER_ID: u64 = 0;
 const ETHERNET_HEADER_LEN: usize = 14;
 const ETHERNET_SOURCE_MAC_OFFSET: usize = 6;
 const DRAINED_SCRATCH_CAP: usize = 32;
+
+/// Give every drain scratch buffer its 2 KB on first use, so draining stays
+/// allocation-free afterwards without idle sessions holding the buffers.
+fn warm_drained(bufs: &mut [Vec<u8>]) {
+    if bufs.first().is_some_and(|b| b.capacity() == 0) {
+        for b in bufs.iter_mut() {
+            b.reserve(2048);
+        }
+    }
+}
 const SCRATCH_BUFFER_MAX_CAP: usize = 65_536 + 256;
 
 // ── SentLog ───────────────────────────────────────────────────────────────────
@@ -138,16 +148,24 @@ pub struct SentLog {
 }
 
 impl SentLog {
+    /// `capacity` bounds the log. Storage is reserved on the first insert,
+    /// not here: an idle session (most of a large mesh) holds none, and a
+    /// sending one is allocation-free from its first packet on.
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            map: yip_transport::counter_map::counter_map_with_capacity(capacity),
-            order: VecDeque::with_capacity(capacity),
-            bare: VecDeque::with_capacity(capacity),
+            map: yip_transport::counter_map::counter_map_with_capacity(0),
+            order: VecDeque::new(),
+            bare: VecDeque::new(),
         }
     }
 
     pub fn insert(&mut self, counter: u64, class: FlowClass, len: u16) {
+        if self.order.capacity() == 0 {
+            self.map.reserve(self.capacity);
+            self.order.reserve(self.capacity);
+            self.bare.reserve(self.capacity);
+        }
         if self.map.len() >= self.capacity {
             if let Some((oldest, _, _)) = self.order.pop_front() {
                 self.map.remove(&oldest);
@@ -694,13 +712,11 @@ impl DataPlane {
             reported_missing: BTreeSet::new(),
             bare_lost: 0,
             retx_budget: RETX_BUDGET_START,
-            tun_drained: (0..DRAINED_SCRATCH_CAP)
-                .map(|_| Vec::with_capacity(2048))
-                .collect(),
+            // Scratch buffers are sized on first use (`warm_drained`) and then
+            // reused, so a session that never receives holds no 2 KB buffers.
+            tun_drained: (0..DRAINED_SCRATCH_CAP).map(|_| Vec::new()).collect(),
             tun_drained_count: 0,
-            tick_tun_drained: (0..DRAINED_SCRATCH_CAP)
-                .map(|_| Vec::with_capacity(2048))
-                .collect(),
+            tick_tun_drained: (0..DRAINED_SCRATCH_CAP).map(|_| Vec::new()).collect(),
             tick_tun_drained_count: 0,
             send_cipher,
             recv_cipher,
@@ -1178,6 +1194,7 @@ impl DataPlane {
 
                 self.refresh_reorder_hold();
                 self.tun_drained_count = 0;
+                warm_drained(&mut self.tun_drained);
                 let inner = &self.inner_scratch;
                 let l2 = self.l2;
                 let tun_drained = &mut self.tun_drained;
@@ -1694,6 +1711,7 @@ impl DataPlane {
 
         self.refresh_reorder_hold();
         self.tick_tun_drained_count = 0;
+        warm_drained(&mut self.tick_tun_drained);
         let tick_drained = &mut self.tick_tun_drained;
         let tick_drained_count = &mut self.tick_tun_drained_count;
         self.reorder_buffer.poll_timeouts(now_ms, |pkt| {

@@ -38,11 +38,12 @@ pub struct RttEstimator {
 }
 
 impl RttEstimator {
-    /// An estimator with no samples. Allocates up front: `on_send` is on the
-    /// per-packet path.
+    /// An estimator with no samples. The send-time history is reserved on the
+    /// first send rather than here, so idle sessions in a large mesh stay
+    /// small while `on_send` stays allocation-free on a sending session.
     pub fn new() -> Self {
         Self {
-            send_times: VecDeque::with_capacity(MAX_SEND_TIMES),
+            send_times: VecDeque::new(),
             last_high: None,
             estimate: None,
             min_current: None,
@@ -53,6 +54,9 @@ impl RttEstimator {
 
     /// Record that `counter` was sent at `now_ms`.
     pub fn on_send(&mut self, counter: u64, now_ms: u64) {
+        if self.send_times.capacity() == 0 {
+            self.send_times.reserve(MAX_SEND_TIMES);
+        }
         if let Some(&(last_counter, last_ms)) = self.send_times.back() {
             if last_ms == now_ms || counter <= last_counter {
                 return;

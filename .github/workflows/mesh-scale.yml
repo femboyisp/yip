@@ -1,0 +1,75 @@
+---
+# yipd mesh-scale check: one node with thousands of peers, on one CPU.
+# Gates what holds today (every peer establishes without obfuscation,
+# packets are delivered, memory per established peer); CPU scaling (tick
+# and ingress cost against a small mesh, obfuscated handshakes) is reported
+# and becomes gated as it is fixed (#388).
+name: mesh-scale
+on:
+  pull_request:
+    paths:
+      - 'bin/yipd/**'
+      - 'crates/yip-transport/**'
+      - 'crates/yip-crypto/**'
+      - 'crates/yip-obf/**'
+      - 'crates/yip-wire/**'
+      - 'Cargo.lock'
+      - '.github/workflows/mesh-scale.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'bin/yipd/**'
+      - 'crates/yip-transport/**'
+      - 'crates/yip-crypto/**'
+      - 'crates/yip-obf/**'
+      - 'crates/yip-wire/**'
+      - '.github/workflows/mesh-scale.yml'
+  schedule:
+    - cron: '41 3 * * *'
+  workflow_dispatch:
+    inputs:
+      peers:
+        description: 'Peers on the hub'
+        default: '5000'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mesh-scale-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mesh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PEERS: ${{ inputs.peers || (github.event_name == 'schedule' && '5000') || '2000' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: build
+        run: cargo build --release -p yipd --example mesh_scale
+      - name: plain (gated)
+        run: |
+          set -o pipefail
+          taskset -c 0 cargo run --release -p yipd --example mesh_scale -- \
+            --peers "$PEERS" --live 16 --packets 10000 \
+            --max-ratio 100 --max-kib-per-peer 256 --gate | tee mesh-plain.txt
+      - name: obfuscated (reported)
+        run: |
+          set -o pipefail
+          taskset -c 0 cargo run --release -p yipd --example mesh_scale -- \
+            --peers 1000 --live 16 --packets 5000 --obf | tee mesh-obf.txt
+      - name: summary
+        if: always()
+        run: |
+          {
+            echo '### yipd mesh scale'
+            for f in mesh-plain.txt mesh-obf.txt; do
+              echo "#### $f"; echo '```'; cat "$f" 2>/dev/null || echo '(no output)'; echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -57,9 +57,11 @@ impl MacTable {
         Self {
             capacity,
             ttl_ms,
-            index: HashMap::with_capacity(capacity),
-            nodes: Vec::with_capacity(capacity),
-            free: Vec::with_capacity(capacity),
+            // Grown on demand up to `capacity`: every session has a table,
+            // but only L2 (TAP) sessions ever learn a MAC address.
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
             head: NIL,
             tail: NIL,
         }

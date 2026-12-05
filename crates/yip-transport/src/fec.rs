@@ -84,9 +84,15 @@ pub struct FecScratchArena {
     symbols: Vec<Symbol>,
 }
 
+/// An empty arena that grows on first use to what the encoder needs (see
+/// [`FecScratchArena::ensure_capacity`]) and then stays allocation-free.
+/// Every session owns an encoder, so preallocating the 256-shard maximum
+/// here cost about 1 MB per session even when FEC never encodes more than a
+/// few shards; [`FecScratchArena::new`] still preallocates for callers that
+/// want the worst case warm up front.
 impl Default for FecScratchArena {
     fn default() -> Self {
-        Self::new()
+        Self::with_capacity(0, 0)
     }
 }
 
