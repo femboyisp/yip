@@ -4157,7 +4157,7 @@ fn idle_established_peers_are_ticked_sparingly_and_woken_by_traffic() {
     let _ = pm.on_tun(&dummy_tun_pkt(), base + 5_001);
     assert_eq!(pm.idle_until_ms[0], 0, "sending to the peer wakes it");
     // A handshaking peer is never skipped.
-    pm.drop_session(0);
+    pm.drop_session(0, 50_000);
     assert!(pm.peer_tick_due(0, base + 6_000));
     assert!(pm.peer_tick_due(0, base + 6_001));
     assert!(pm.peer_tick_due(0, base + 6_002) || pm.peers.len() == 1);
@@ -4303,6 +4303,41 @@ fn server_budget_remembers_first_refused_lookup_only() {
     assert!(!pm.take_server_budget(9, now, false));
     assert_eq!(pm.lookup_refused_at, Some(7), "first refusal remembered");
     assert!(pm.take_server_budget(0, now + 1_000, false), "next window");
+}
+
+/// #395: a rendezvous-only peer whose session is dropped (cert sweep,
+/// removal, expiry) is brought up again by the next TUN packet. The path
+/// state machine stayed `committed` from the old session, so `advance`
+/// returned `Idle` forever and the peer could never reconnect.
+#[test]
+fn dropped_session_reconnects_on_next_tun_packet() {
+    let local = generate_keypair();
+    let peer_kp = generate_keypair();
+    let peer = PeerConfig {
+        public_key: peer_kp.public,
+        endpoint: None,
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+    // As after a relayed session came up.
+    let ep = mock_server();
+    pm.peers[0].state = PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(
+        Box::new(fake_established_dataplane(7, ep)),
+        0,
+    )));
+    pm.peers[0].relay = true;
+    pm.peers[0].path.committed(crate::path::PathKind::Relayed);
+
+    pm.drop_session(0, 50_000);
+    assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
+    let out = pm.on_tun(&dummy_tun_pkt(), 50_001).to_vec();
+    assert!(
+        !out.is_empty(),
+        "the next packet to a dropped peer starts a lookup or handshake"
+    );
+    assert!(out.iter().all(|d| d.dst == mock_server()));
 }
 
 fn ipv6_pkt_to_str(dst: &str) -> Vec<u8> {
