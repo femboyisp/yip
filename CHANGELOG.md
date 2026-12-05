@@ -57,6 +57,7 @@ All notable changes to this project are documented here, following
   - An epoch that carried no data (only keepalives, feedback and other control) is rekeyed after 10 minutes instead of the interval. When data moves again, an epoch older than the interval is rekeyed at once. A forced rekey (for example on counter exhaustion) is unchanged.
   - Each session's interval is 80–100% of the configured one, chosen by its connection tag, so sessions that came up together do not rekey in the same tick. The spread only shortens intervals.
   - With worker shards, data on any shard counts: the flag lives in the epoch's shared replay state.
+  - The empty frame a rekey sends to confirm its new epoch does not count as data, so a session that went idle is rekeyed once after its last data and then waits for the idle interval.
   - `Session::note_data` and `Session::carried_data` are new in `yip-crypto`.
   - `SECURITY.md`, the README and the architecture and threat-model docs now state the schedule: keys that carried data are replaced within 120 s, idle sessions within 10 minutes.
   - Measured with `bin/yipd/examples/mesh_scale` at 1,000 idle peers and a 30 s interval: 1.0 handshake datagrams per peer per second before, none after. At 5,000 idle peers the 10-minute cap costs about 9 handshakes per second, spread out. The `mesh-scale` workflow runs with a 30 s interval and gates idle egress per peer.
