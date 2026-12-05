@@ -218,6 +218,19 @@ pub fn verify_cert(
     if !verify_any(&body, &c.ca_sig, ca_pubkeys) {
         return Err(CertError::BadSig);
     }
+    check_cert_fields(c, network_id, member_pubkey, now, skew)
+}
+
+/// Everything [`verify_cert`] checks except the CA signature: member,
+/// network and validity window. For a cert whose signature the caller has
+/// already verified (an identical cert, under the same roots).
+pub fn check_cert_fields(
+    c: &Cert,
+    network_id: &[u8; 16],
+    member_pubkey: &[u8; 32],
+    now: u64,
+    skew: u64,
+) -> Result<(), CertError> {
     if &c.member_pubkey != member_pubkey {
         return Err(CertError::WrongMember);
     }

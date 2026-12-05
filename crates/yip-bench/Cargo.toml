@@ -19,6 +19,9 @@ libc = "0.2"
 socket2 = "0.5"
 yip-io = { workspace = true }
 dhat = "0.3.3"
+yip-rendezvous = { workspace = true }
+yip-membership = { workspace = true }
+ed25519-dalek = { version = "3", default-features = false }
 
 [[bench]]
 name = "hotpath"

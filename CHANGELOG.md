@@ -14,6 +14,14 @@ All notable changes to this project are documented here, following
   - `--allow-unsigned` can be combined with `--roots-dir`; unsigned and signed registrations never see each other.
   - `RendezvousServer::new_multi_network`, `set_network_roots`, `remove_network`, `is_rooted`, `network_ids` and `network_roots` are new; `roots_cfg` is deprecated.
 
+- **Rendezvous Limits and Sizing for Small Relays (`crates/yip-rendezvous`, `bin/yip-rendezvous`, `crates/yip-membership`, #385).**
+  - `--max-registrations`, `--max-peers-per-network` (default 8,192), `--max-unsigned` and `--max-networks` (default 100,000). Each refuses only new node ids or networks. A network at its quota can no longer stop other networks' members from registering.
+  - `--roots-dir` rescans are incremental. An unchanged directory costs one `stat` (a few µs at 100,000 networks), and only files whose size, mtime or inode changed are re-read. A full re-`stat` every 6th scan catches edits that skip the rename.
+  - A refresh carrying the certificate the relay already verified under the network's current roots checks one signature instead of two. Measured at about 24,000 refreshes per second per core, up from 10,000, or about 480,000 nodes per core at yipd's 20 s refresh.
+  - `sweep` gives memory back after a burst. Signed records are stored boxed, so unsigned registrations stay small.
+  - `crates/yip-bench/examples/rendezvous_scale` measures all of this. The new `rendezvous-scale` workflow gates every PR on it, pinned to one CPU with 100,000 networks and 65,000 registrations: memory per network and per registration, no re-reads on an unchanged rescan, a throughput floor and peak RSS. A nightly run goes to 1M registrations.
+  - New API: `Limits`, `RendezvousServer::with_limits`, `registrations_in`, `yip_rendezvous::roots_dir`, `Record::verify_with_known_cert` and `cert::check_cert_fields`. `set_network_roots` now returns whether the network was added.
+
 ### Fixed
 - **About 1.9 MB of Memory per Peer Session (`bin/yipd`, `crates/yip-transport`).**
   - Every established session preallocated worst-case buffers whether or not it carried traffic:
