@@ -14,6 +14,14 @@ All notable changes to this project are documented here, following
   - `--allow-unsigned` can be combined with `--roots-dir`; unsigned and signed registrations never see each other.
   - `RendezvousServer::new_multi_network`, `set_network_roots`, `remove_network`, `is_rooted`, `network_ids` and `network_roots` are new; `roots_cfg` is deprecated.
 
+- **Rendezvous Limits and Sizing for Small Relays (`crates/yip-rendezvous`, `bin/yip-rendezvous`, `crates/yip-membership`, #385).**
+  - `--max-registrations`, `--max-peers-per-network` (default 8,192), `--max-unsigned` and `--max-networks` (default 100,000). Each refuses only new node ids or networks. A network at its quota can no longer stop other networks' members from registering.
+  - `--roots-dir` rescans are incremental. An unchanged directory costs one `stat` (a few µs at 100,000 networks), and only files whose size, mtime or inode changed are re-read. A full re-`stat` every 6th scan catches edits that skip the rename.
+  - A refresh carrying the certificate the relay already verified under the network's current roots checks one signature instead of two. Measured at about 24,000 refreshes per second per core, up from 10,000, or about 480,000 nodes per core at yipd's 20 s refresh.
+  - `sweep` gives memory back after a burst. Signed records are stored boxed, so unsigned registrations stay small.
+  - `crates/yip-bench/examples/rendezvous_scale` measures all of this. The new `rendezvous-scale` workflow gates every PR on it, pinned to one CPU with 100,000 networks and 65,000 registrations: memory per network and per registration, no re-reads on an unchanged rescan, a throughput floor and peak RSS. A nightly run goes to 1M registrations.
+  - New API: `Limits`, `RendezvousServer::with_limits`, `registrations_in`, `yip_rendezvous::roots_dir`, `Record::verify_with_known_cert` and `cert::check_cert_fields`. `set_network_roots` now returns whether the network was added.
+
 ### Fixed
 - **Slow Start After an Early Loss on Lossy Links (`crates/yip-transport`, #312).**
   - A loss among a TCP connection's first packets that nothing sent after it reveals could not be repaired, and the inner TCP's retransmission timeout left it with a window of 1 and a slow-start threshold of a few packets: one capture showed iperf3's first 37-byte request lost and resent 250 ms later, and that run averaged 5 Mbit/s. While the link shows loss (0.25% or more measured), a TCP connection's first 16 packets now go out three times, like its SYN. 600 connects with a 37-byte first request at 10% loss: data retransmissions 10 to 1. A clean link is unaffected (907-914 KB on the wire either way).

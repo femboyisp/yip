@@ -9,7 +9,6 @@ mod reality;
 mod reality_cert;
 mod reality_io;
 mod reality_replay;
-mod roots_dir;
 mod tls_front;
 
 use std::collections::HashMap;
@@ -21,7 +20,8 @@ use tokio::sync::Mutex;
 
 use tls_front::RealityCfg;
 use yip_membership::RootSet;
-use yip_rendezvous::{decode, encode, Message, RendezvousServer};
+use yip_rendezvous::roots_dir::{self, RootsDir};
+use yip_rendezvous::{decode, encode, Limits, Message, RendezvousServer};
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// How often `--roots-dir` is rescanned for added, changed or removed networks.
@@ -287,6 +287,8 @@ async fn main() -> std::io::Result<()> {
     // Multi-network mode (#382): a directory of `<network-id-hex32>.roots`
     // files, rescanned while running. Exclusive with --roots/--network-id.
     let mut roots_dir_path: Option<String> = None;
+    // Capacity limits (#385); each refuses only NEW registrations/networks.
+    let mut limits = Limits::default();
     let mut allow_unsigned = false;
 
     while let Some(arg) = args.next() {
@@ -300,14 +302,17 @@ async fn main() -> std::io::Result<()> {
                      [--reality-cert-refresh-secs <secs>] [--reality-cert-max-stale-secs <secs>] \
                      [--reality-replay-max-bucket <n>] [--reality-max-inflight <n>]]] \
                      [--roots <path> --network-id <hex32> | --roots-dir <dir> [--allow-unsigned] \
-                     | --allow-unsigned]\n\
+                     | --allow-unsigned] [--max-registrations <n>] [--max-peers-per-network <n>] \
+                     [--max-unsigned <n>] [--max-networks <n>]\n\
                      (--reality-dest supersedes --decoy when both are set; --tls-cert/--tls-key are \
                      optional when --reality-dest is set — REALITY forges its own per-SNI cert; \
                      --roots/--network-id are both-or-neither and switch the server into mesh mode, \
                      requiring every registration to carry a verified signed record; --roots-dir \
                      serves many networks from <dir>/<network-id-hex32>.roots files (same format as \
                      --roots), rescanned every 10 s, and keeps networks apart; with --allow-unsigned \
-                     it also accepts unsigned registrations, which never see mesh members; without them, \
+                     it also accepts unsigned registrations, which never see mesh members; the --max-* \
+                     limits (defaults 65536 / 8192 / 65536 / 100000) only ever refuse new node ids or \
+                     networks; without them, \
                      UDP registrations are refused unless --allow-unsigned accepts unsigned ones, \
                      in which anyone can claim any node id)\n\
                      e.g. 0.0.0.0:51821"
@@ -454,6 +459,22 @@ async fn main() -> std::io::Result<()> {
                 roots_path = Some(v);
             }
             "--allow-unsigned" => allow_unsigned = true,
+            "--max-registrations"
+            | "--max-peers-per-network"
+            | "--max-unsigned"
+            | "--max-networks" => {
+                let value = args.next().and_then(|v| v.parse::<usize>().ok());
+                let Some(value) = value.filter(|v| *v > 0) else {
+                    eprintln!("{arg} requires a positive integer");
+                    std::process::exit(2);
+                };
+                match arg.as_str() {
+                    "--max-registrations" => limits.max_registrations = value,
+                    "--max-peers-per-network" => limits.max_per_network = value,
+                    "--max-unsigned" => limits.max_unsigned = value,
+                    _ => limits.max_networks = value,
+                }
+            }
             "--roots-dir" => {
                 let Some(v) = args.next() else {
                     eprintln!("--roots-dir requires a directory argument");
@@ -575,30 +596,7 @@ async fn main() -> std::io::Result<()> {
         eprintln!("--roots-dir replaces --roots/--network-id; pass one or the other");
         std::process::exit(2);
     }
-    let multi_roots: Option<(std::path::PathBuf, roots_dir::NetworkRoots)> =
-        roots_dir_path.map(|dir| {
-            let dir = std::path::PathBuf::from(dir);
-            let scanned = roots_dir::scan_dir(&dir, parse_roots_file).unwrap_or_else(|e| {
-                eprintln!("failed to read --roots-dir {dir:?}: {e}");
-                std::process::exit(2);
-            });
-            let mut roots = HashMap::new();
-            for (network_id, parsed) in scanned {
-                match parsed {
-                    Ok(keys) => {
-                        roots.insert(network_id, keys);
-                    }
-                    Err(e) => eprintln!("warning: --roots-dir: skipping {e}"),
-                }
-            }
-            eprintln!(
-                "yip-rendezvous: multi-network mode, {} network{} from {}",
-                roots.len(),
-                if roots.len() == 1 { "" } else { "s" },
-                dir.display()
-            );
-            (dir, roots)
-        });
+    let multi_roots: Option<RootsDir> = roots_dir_path.map(RootsDir::new);
     let mesh_cfg: Option<(Vec<[u8; 32]>, [u8; 16])> = match (roots_path, network_id_hex) {
         (Some(path), Some(net_hex)) => {
             let contents = std::fs::read_to_string(&path).unwrap_or_else(|e| {
@@ -669,24 +667,42 @@ async fn main() -> std::io::Result<()> {
     // Millisecond clock from a monotonic base (Instant), so `now_ms` never goes
     // backwards and needs no wall clock.
     let base = Instant::now();
-    let (roots_dir, initial_multi) = match multi_roots {
-        Some((dir, roots)) => (Some(dir), Some(roots)),
-        None => (None, None),
-    };
-    let server = Arc::new(Mutex::new(match (initial_multi, mesh_cfg) {
-        (Some(roots), _) => RendezvousServer::new_multi_network(0, roots, allow_unsigned),
-        (None, None) if allow_unsigned => RendezvousServer::new_unsigned(0),
-        (None, None) => RendezvousServer::new(0),
-        (None, Some((ca_pubkeys, network_id))) => {
+    let mut server = match (multi_roots.is_some(), mesh_cfg) {
+        (true, _) => RendezvousServer::new_multi_network(0, HashMap::new(), allow_unsigned),
+        (false, None) if allow_unsigned => RendezvousServer::new_unsigned(0),
+        (false, None) => RendezvousServer::new(0),
+        (false, Some((ca_pubkeys, network_id))) => {
             RendezvousServer::new_with_roots(0, ca_pubkeys, network_id)
         }
-    }));
+    }
+    .with_limits(limits);
     // TLS-front delivery routes, shared with the `--roots-dir` reload task so
     // removing a network also closes its members' tunnels.
     let routes: tls_front::Routes = Arc::new(Mutex::new(HashMap::new()));
-    if let Some(dir) = roots_dir {
+    let roots_dir = match multi_roots {
+        Some(mut rd) => {
+            let (diff, stats) = rd.scan().unwrap_or_else(|e| {
+                eprintln!("failed to read --roots-dir {}: {e}", rd.path().display());
+                std::process::exit(2);
+            });
+            let refused = apply_roots_diff(&mut server, &diff, &mut Vec::new(), true);
+            rd.commit(&diff, &refused);
+            eprintln!(
+                "yip-rendezvous: multi-network mode, {} network{} from {} ({} file{} read)",
+                rd.applied().len(),
+                if rd.applied().len() == 1 { "" } else { "s" },
+                rd.path().display(),
+                stats.parsed,
+                if stats.parsed == 1 { "" } else { "s" },
+            );
+            Some(rd)
+        }
+        None => None,
+    };
+    let server = Arc::new(Mutex::new(server));
+    if let Some(rd) = roots_dir {
         tokio::spawn(rescan_roots_dir(
-            dir,
+            rd,
             Arc::clone(&server),
             Arc::clone(&routes),
         ));
@@ -748,19 +764,63 @@ async fn main() -> std::io::Result<()> {
     run_udp(sock, Arc::clone(&server), obf_key, base).await
 }
 
-/// Parse one `--roots-dir` file: the `--roots` format, verified, for the
-/// network named by the file.
-fn parse_roots_file(contents: &str, network_hex: &str) -> Result<Vec<[u8; 32]>, String> {
-    roots_cfg_from(contents, network_hex).map(|(keys, _)| keys)
+/// Apply one `--roots-dir` diff to `srv`. Returns the networks refused for
+/// lack of room (over `--max-networks`); they stay pending and are offered
+/// again. Parse errors are logged only when they change, so a steady state is
+/// quiet. At `startup`, individual adds are not logged (the caller prints a
+/// summary).
+fn apply_roots_diff(
+    srv: &mut RendezvousServer,
+    diff: &roots_dir::RootsDiff,
+    last_errors: &mut Vec<String>,
+    startup: bool,
+) -> std::collections::HashSet<[u8; 16]> {
+    let mut refused = std::collections::HashSet::new();
+    for (network_id, keys) in &diff.upsert {
+        let existed = srv.network_roots(network_id).is_some();
+        if srv.set_network_roots(*network_id, keys.clone()) {
+            if !startup {
+                let verb = if existed { "updated" } else { "added" };
+                eprintln!(
+                    "yip-rendezvous: {verb} network {}",
+                    roots_dir::hex16(network_id)
+                );
+            }
+        } else {
+            refused.insert(*network_id);
+        }
+    }
+    if !refused.is_empty() {
+        eprintln!(
+            "warning: --max-networks ({}) reached: {} network{} not loaded",
+            srv.limits().max_networks,
+            refused.len(),
+            if refused.len() == 1 { "" } else { "s" }
+        );
+    }
+    for network_id in &diff.remove {
+        let evicted = srv.remove_network(network_id);
+        eprintln!(
+            "yip-rendezvous: removed network {} ({evicted} registration{} evicted)",
+            roots_dir::hex16(network_id),
+            if evicted == 1 { "" } else { "s" }
+        );
+    }
+    if diff.errors != *last_errors {
+        for e in &diff.errors {
+            eprintln!("warning: --roots-dir: {e}; keeping that network's current roots");
+        }
+        last_errors.clone_from(&diff.errors);
+    }
+    refused
 }
 
-/// Rescan `--roots-dir` every [`ROOTS_RESCAN_INTERVAL`] and apply the diff:
-/// add or update networks, remove networks whose file was deleted (evicting
-/// their registrations and closing their TLS tunnels), and keep the current
-/// roots for any file that fails to parse. Files are read and verified
-/// outside the server lock; only the diff is applied under it.
+/// Rescan `--roots-dir` every [`ROOTS_RESCAN_INTERVAL`]. Reading and
+/// verifying happen on a blocking thread with no lock held; an unchanged
+/// directory costs one `stat` and never touches the server lock. Removing a
+/// network evicts its registrations and closes its TLS tunnels.
 async fn rescan_roots_dir(
-    dir: std::path::PathBuf,
+    mut rd: RootsDir,
     server: Arc<Mutex<RendezvousServer>>,
     routes: tls_front::Routes,
 ) {
@@ -771,63 +831,42 @@ async fn rescan_roots_dir(
     let mut last_errors: Vec<String> = Vec::new();
     loop {
         tick.tick().await;
-        let scan_dir = dir.clone();
-        let scanned = match tokio::task::spawn_blocking(move || {
-            roots_dir::scan_dir(&scan_dir, parse_roots_file)
+        let scanned = tokio::task::spawn_blocking(move || {
+            let res = rd.scan();
+            (rd, res)
         })
-        .await
-        {
-            Ok(Ok(scanned)) => scanned,
-            Ok(Err(e)) => {
+        .await;
+        let Ok((back, res)) = scanned else {
+            eprintln!("warning: --roots-dir rescan task failed; stopping rescans");
+            return;
+        };
+        rd = back;
+        let diff = match res {
+            Ok((diff, _)) => diff,
+            Err(e) => {
                 eprintln!(
                     "warning: --roots-dir rescan of {} failed: {e}; keeping current networks",
-                    dir.display()
+                    rd.path().display()
                 );
                 continue;
             }
-            Err(_) => continue,
         };
-        let diff = {
+        if diff.upsert.is_empty() && diff.remove.is_empty() {
+            if diff.errors != last_errors {
+                apply_roots_diff(&mut *server.lock().await, &diff, &mut last_errors, false);
+            }
+            continue;
+        }
+        let refused = {
             let mut srv = server.lock().await;
-            let current: roots_dir::NetworkRoots = srv
-                .network_ids()
-                .into_iter()
-                .filter_map(|id| srv.network_roots(&id).map(|keys| (id, keys.to_vec())))
-                .collect();
-            let diff = roots_dir::diff(&current, scanned);
-            for (network_id, keys) in &diff.upsert {
-                let verb = if current.contains_key(network_id) {
-                    "updated"
-                } else {
-                    "added"
-                };
-                srv.set_network_roots(*network_id, keys.clone());
-                eprintln!(
-                    "yip-rendezvous: {verb} network {}",
-                    roots_dir::hex16(network_id)
-                );
-            }
-            for network_id in &diff.remove {
-                let evicted = srv.remove_network(network_id);
-                eprintln!(
-                    "yip-rendezvous: removed network {} ({evicted} registration{} evicted)",
-                    roots_dir::hex16(network_id),
-                    if evicted == 1 { "" } else { "s" }
-                );
-            }
-            diff
+            apply_roots_diff(&mut srv, &diff, &mut last_errors, false)
         };
+        rd.commit(&diff, &refused);
         if !diff.remove.is_empty() {
             routes
                 .lock()
                 .await
-                .retain(|_, r| r.network.is_none_or(|n| !diff.remove.contains(&n)));
-        }
-        if diff.errors != last_errors {
-            for e in &diff.errors {
-                eprintln!("warning: --roots-dir: {e}; keeping that network's current roots");
-            }
-            last_errors = diff.errors;
+                .retain(|key, _| key.0.is_none_or(|n| !diff.remove.contains(&n)));
         }
     }
 }
