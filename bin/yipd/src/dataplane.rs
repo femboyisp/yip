@@ -2618,12 +2618,20 @@ mod tests {
         );
         // Within the linger window, feedback flows on its 30 ms cadence.
         assert!(b.tick(200).is_some(), "active receiver sends feedback");
+        // Exactly every feedback interval while active.
+        let small = |out: Option<&[yip_io::poll::EgressDatagram]>| {
+            out.is_some_and(|o| o.iter().any(|d| d.bytes.len() < 1_000))
+        };
+        let interval = b.feedback_interval_ms;
+        assert!(!small(b.tick(200 + interval - 1)));
+        assert!(small(b.tick(200 + interval)), "feedback on the interval");
+        let last_feedback = 200 + interval;
         // Long after the last data, nothing until the keepalive is due.
         let quiet = 100 + FEEDBACK_LINGER_MS + 1;
         assert!(!b.is_active(quiet));
         let mut sent = 0;
         let mut t = quiet;
-        while t < 200 + IDLE_KEEPALIVE_MS - 50 {
+        while t < last_feedback + IDLE_KEEPALIVE_MS - 50 {
             // MTU probes (padded to the probed size) may still go out;
             // periodic feedback (small control packets) must not.
             sent += b.tick(t).map_or(0, |out| {
@@ -2635,7 +2643,7 @@ mod tests {
             sent, 0,
             "an idle session sends no feedback between keepalives"
         );
-        let keepalive_at = 200 + IDLE_KEEPALIVE_MS;
+        let keepalive_at = last_feedback + IDLE_KEEPALIVE_MS;
         assert!(
             b.tick(keepalive_at)
                 .is_some_and(|out| out.iter().any(|d| d.bytes.len() < 1_000)),
