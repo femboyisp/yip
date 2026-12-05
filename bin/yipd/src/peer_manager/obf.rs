@@ -1,6 +1,26 @@
 //! Obfuscation: ingress deobfuscation, egress masking, junk bursts, per-session obf keys.
 use super::*;
 
+/// Most session-key checks per second spent on obfuscated datagrams from
+/// unknown sources (the roaming trial in [`PeerManager::deobf_ingress_at`]).
+/// A header check is one SipHash, so this bounds that work to a few ms/s.
+pub(super) const ROAM_TRIAL_KEYS_PER_SEC: u32 = 200_000;
+
+/// Outcome of trying one peer's session keys on an obfuscated datagram.
+enum SessionUnmask {
+    Accepted(Vec<u8>),
+    Junk,
+    NoMatch,
+}
+
+/// Types an established session sends under its session obfuscation key.
+fn is_session_type(ptype: u8) -> bool {
+    ptype == PacketType::Data as u8
+        || ptype == PacketType::Control as u8
+        || ptype == PacketType::EncryptedControl as u8
+        || ptype == PacketType::Gossip as u8
+}
+
 impl PeerManager {
     /// The per-session obfuscation key for a just-established peer, derived
     /// from its handshake `hp_key` — but only when obfuscation is enabled
@@ -21,105 +41,48 @@ impl PeerManager {
     // 2a/2b/2c plaintext path (byte-identical).
 
     /// Recover the plaintext `[ptype] ‖ body` datagram from an obfuscated
-    /// ingress datagram `dg` that arrived from `src`, by source + trial-unmask,
-    /// or `None` if it unmasks to nothing dispatchable (⇒ drop). Only called on
-    /// the obfuscation-enabled path.
-    ///
-    /// Order (matches the addendum):
-    /// (a) If `src` is a known `Established` peer, try that peer's
-    ///     `session_obf_key`; accept only `Data`/`Control`/`Gossip`.
-    /// (a') Otherwise (the peer may have roamed to a new source), trial every
-    ///     `Established` peer's `session_obf_key` in turn; accept only
-    ///     `Data`/`Control`/`Gossip` — mirrors `handle_data_or_control`'s
-    ///     plaintext roaming fallback loop, one layer up.
-    /// (b) Otherwise (or if (a)/(a') did not yield one of those types), try
-    ///     the network `obf_key`; accept only handshakes, whole or fragmented
-    ///     — this covers a brand-new peer's `Init` AND a re-handshake from a
-    ///     known src.
-    ///
-    /// A wrong key yields `None` or a garbage `(ptype, body)`; the type-set
-    /// filters and, ultimately, the inner Noise/AEAD/frame verify make every
-    /// mismatch a safe drop — never a mis-dispatch with side effects.
+    /// ingress datagram `dg` that arrived from `src`, or `None` if it unmasks
+    /// to nothing dispatchable (⇒ drop). Only called on the obfuscation-enabled
+    /// path. See [`deobf_ingress_at`](Self::deobf_ingress_at).
     pub(super) fn deobf_ingress(&mut self, src: SocketAddr, dg: &[u8]) -> Option<Vec<u8>> {
-        // (a) established peer whose endpoint matches src → session candidate keys.
-        let peer_idx = self.peers.iter().position(|p| {
-            p.endpoint == Some(src) && matches!(p.state, PeerSessionState::Established(_))
-        });
-        if let Some(idx) = peer_idx {
-            if let PeerSessionState::Established(ref epochs) = self.peers[idx].state {
-                let mut keys = epochs.candidate_obf_keys();
-                if keys.is_empty() {
-                    if let Some(k) = self.peers[idx].session_obf_key {
-                        keys.push(k);
-                    }
-                }
-                for key in keys {
-                    if let Some((ptype, body)) = yip_obf::deobfuscate(&key, dg) {
-                        if ptype == yip_obf::JUNK_TYPE {
-                            if let Some(engine) = &mut self.peers[idx].daita_engine {
-                                let now = std::time::Instant::now();
-                                let _ = engine.on_tunnel_recv(now);
-                                let _ = engine.on_padding_recv(now);
-                            }
-                            return None; // idle-cover decoy: inert, dropped, no fall-through
-                        }
-                        if ptype == PacketType::Data as u8
-                            || ptype == PacketType::Control as u8
-                            || ptype == PacketType::EncryptedControl as u8
-                            || ptype == PacketType::Gossip as u8
-                        {
-                            if let Some(engine) = &mut self.peers[idx].daita_engine {
-                                let now = std::time::Instant::now();
-                                let _ = engine.on_tunnel_recv(now);
-                                if ptype == PacketType::Data as u8 {
-                                    let _ = engine.on_normal_recv(now);
-                                }
-                            }
-                            return Some(reassemble(ptype, &body));
-                        }
-                    }
-                }
-            }
-        }
-        // (a') Roaming fallback: no endpoint match, but the datagram may be a
-        // roamed Established peer's Data/Control/Gossip under its candidate session keys.
-        // Trial each Established peer's candidate keys; a wrong key yields None or a
-        // garbage type that the type-set + the downstream inner Noise/AEAD verify
-        // drop safely.
-        for idx in 0..self.peers.len() {
-            if let PeerSessionState::Established(ref epochs) = self.peers[idx].state {
-                let mut keys = epochs.candidate_obf_keys();
-                if keys.is_empty() {
-                    if let Some(k) = self.peers[idx].session_obf_key {
-                        keys.push(k);
-                    }
-                }
-                for key in keys {
-                    if let Some((ptype, body)) = yip_obf::deobfuscate(&key, dg) {
-                        if ptype == yip_obf::JUNK_TYPE {
-                            if let Some(engine) = &mut self.peers[idx].daita_engine {
-                                let now = std::time::Instant::now();
-                                let _ = engine.on_tunnel_recv(now);
-                                let _ = engine.on_padding_recv(now);
-                            }
-                            return None;
-                        }
-                        if ptype == PacketType::Data as u8
-                            || ptype == PacketType::Control as u8
-                            || ptype == PacketType::EncryptedControl as u8
-                            || ptype == PacketType::Gossip as u8
-                        {
-                            if let Some(engine) = &mut self.peers[idx].daita_engine {
-                                let now = std::time::Instant::now();
-                                let _ = engine.on_tunnel_recv(now);
-                                if ptype == PacketType::Data as u8 {
-                                    let _ = engine.on_normal_recv(now);
-                                }
-                            }
-                            return Some(reassemble(ptype, &body));
-                        }
-                    }
-                }
+        self.deobf_ingress_at(src, dg, 0)
+    }
+
+    /// [`deobf_ingress`](Self::deobf_ingress) at `now_ms`.
+    ///
+    /// Order:
+    /// (a) If `src` is a known `Established` peer, try that peer's session
+    ///     keys; accept only `Data`/`Control`/`EncryptedControl`/`Gossip`.
+    /// (b) Otherwise, or if (a) did not yield one of those, try the network
+    ///     `obf_key`; accept only handshakes, whole or fragmented. This covers
+    ///     a brand-new peer's `Init` and a re-handshake from a known source.
+    /// (a') Otherwise the sender may be an `Established` peer that roamed to
+    ///     a new source: trial every `Established` peer's session keys.
+    ///
+    /// The envelope has no integrity check, so a wrong key "succeeds" now and
+    /// then (a plausible type byte and length). Trying the network key BEFORE
+    /// the roaming trial is what keeps a new peer's handshake from being
+    /// claimed by some established peer's key; with thousands of peers that
+    /// happened to a large share of handshakes. The roaming trial costs one
+    /// key check per established peer, so it first checks only the header
+    /// ([`yip_obf::peek_header`], one SipHash) and is capped at
+    /// [`ROAM_TRIAL_KEYS_PER_SEC`] key checks per second: unmatched datagrams
+    /// cannot cost O(peers) work without bound, and a roamed peer that misses
+    /// the budget gets through on a later packet, keepalive or re-handshake.
+    /// A mis-claimed datagram is still safe: the inner AEAD rejects it.
+    pub(super) fn deobf_ingress_at(
+        &mut self,
+        src: SocketAddr,
+        dg: &[u8],
+        now_ms: u64,
+    ) -> Option<Vec<u8>> {
+        // (a) established peer whose endpoint matches src.
+        let known = self.established_at(src);
+        if let Some(idx) = known {
+            match self.try_session_keys(idx, dg, false) {
+                SessionUnmask::Accepted(plain) => return Some(plain),
+                SessionUnmask::Junk => return None,
+                SessionUnmask::NoMatch => {}
             }
         }
         // (b) pre-session network key → handshakes only.
@@ -133,7 +96,75 @@ impl PeerManager {
                 }
             }
         }
+        // (a') roaming fallback, header-checked and budgeted.
+        if now_ms.saturating_sub(self.roam_window_start_ms) >= 1_000 {
+            self.roam_window_start_ms = now_ms;
+            self.roam_keys_tried = 0;
+        }
+        for idx in 0..self.peers.len() {
+            if Some(idx) == known
+                || !matches!(self.peers[idx].state, PeerSessionState::Established(_))
+            {
+                continue;
+            }
+            if self.roam_keys_tried >= ROAM_TRIAL_KEYS_PER_SEC {
+                self.metrics.record_drop(1);
+                return None;
+            }
+            match self.try_session_keys(idx, dg, true) {
+                SessionUnmask::Accepted(plain) => return Some(plain),
+                SessionUnmask::Junk => return None,
+                SessionUnmask::NoMatch => {}
+            }
+        }
         None
+    }
+
+    /// Try peer `idx`'s session obfuscation keys on `dg`. With `budgeted`,
+    /// each key costs one unit of the roaming budget and is header-checked
+    /// before the full unmask.
+    fn try_session_keys(&mut self, idx: usize, dg: &[u8], budgeted: bool) -> SessionUnmask {
+        let PeerSessionState::Established(ref epochs) = self.peers[idx].state else {
+            return SessionUnmask::NoMatch;
+        };
+        let mut keys = epochs.candidate_obf_keys();
+        if keys.is_empty() {
+            if let Some(k) = self.peers[idx].session_obf_key {
+                keys.push(k);
+            }
+        }
+        for key in keys {
+            if budgeted {
+                self.roam_keys_tried = self.roam_keys_tried.saturating_add(1);
+                // One SipHash block rejects nearly every wrong key; the type
+                // is checked after the full unmask below.
+                if yip_obf::peek_header(&key, dg).is_none() {
+                    continue;
+                }
+            }
+            let Some((ptype, body)) = yip_obf::deobfuscate(&key, dg) else {
+                continue;
+            };
+            if ptype == yip_obf::JUNK_TYPE {
+                if let Some(engine) = &mut self.peers[idx].daita_engine {
+                    let now = std::time::Instant::now();
+                    let _ = engine.on_tunnel_recv(now);
+                    let _ = engine.on_padding_recv(now);
+                }
+                return SessionUnmask::Junk; // idle-cover decoy: inert, dropped
+            }
+            if is_session_type(ptype) {
+                if let Some(engine) = &mut self.peers[idx].daita_engine {
+                    let now = std::time::Instant::now();
+                    let _ = engine.on_tunnel_recv(now);
+                    if ptype == PacketType::Data as u8 {
+                        let _ = engine.on_normal_recv(now);
+                    }
+                }
+                return SessionUnmask::Accepted(reassemble(ptype, &body));
+            }
+        }
+        SessionUnmask::NoMatch
     }
 
     /// Build a plaintext JUNK decoy datagram `[JUNK_TYPE][random body]`. The
@@ -409,6 +440,86 @@ mod tests {
         let mut plaintext = vec![PacketType::Data as u8];
         plaintext.extend_from_slice(&[0x55u8; 40]);
         (pm, sess, plaintext)
+    }
+
+    /// #388: the envelope has no integrity check, so some handshakes from a
+    /// new source happen to unmask under an established peer's session key to
+    /// a session packet type. Those must still be read as handshakes (network
+    /// key first), not handed to that peer as data.
+    #[test]
+    fn handshake_that_a_session_key_would_claim_is_still_a_handshake() {
+        let (mut pm, sess, _) = established_obf_peer_with_data();
+        let net = pm.obf_key.expect("obf on");
+        let body = vec![0x77u8; 300];
+        let claimed = (0..2_000_000)
+            .find_map(|_| {
+                let dg = yip_obf::obfuscate(&net, PacketType::HandshakeInit as u8, &body, 0)?;
+                match yip_obf::peek_header(&sess, &dg) {
+                    Some((t, _)) if is_session_type(t) => Some(dg),
+                    _ => None,
+                }
+            })
+            .expect("a nonce whose header the session key misreads");
+        let stranger: SocketAddr = "203.0.113.200:5000".parse().unwrap();
+        let out = pm
+            .deobf_ingress_at(stranger, &claimed, 0)
+            .expect("dispatchable");
+        assert_eq!(out[0], PacketType::HandshakeInit as u8);
+        assert_eq!(&out[1..], &body[..]);
+    }
+
+    /// #388: trying established peers' keys on datagrams from unknown sources
+    /// is capped per second; past the cap they are dropped, and a roamed peer
+    /// gets through again in the next window.
+    #[test]
+    fn only_session_traffic_types_count_as_session_types() {
+        for t in [
+            PacketType::Data,
+            PacketType::Control,
+            PacketType::EncryptedControl,
+            PacketType::Gossip,
+        ] {
+            assert!(is_session_type(t as u8), "type {}", t as u8);
+        }
+        for t in [
+            PacketType::HandshakeInit,
+            PacketType::HandshakeResp,
+            PacketType::HandshakeFrag,
+        ] {
+            assert!(!is_session_type(t as u8), "type {}", t as u8);
+        }
+        assert!(!is_session_type(yip_obf::JUNK_TYPE));
+    }
+
+    /// #388: a datagram from a known peer's endpoint that its keys did not
+    /// open is not tried against that peer again in the roaming trial.
+    #[test]
+    fn roaming_trial_skips_the_peer_already_tried_by_endpoint() {
+        let (mut pm, _sess, _plaintext) = established_obf_peer_with_data();
+        let ep = pm.peers[0].endpoint.unwrap();
+        assert!(pm.deobf_ingress_at(ep, &[0xABu8; 64], 5_000).is_none());
+        assert_eq!(pm.roam_keys_tried, 0);
+        let roamed: SocketAddr = "198.51.100.231:41111".parse().unwrap();
+        assert!(pm.deobf_ingress_at(roamed, &[0xABu8; 64], 5_000).is_none());
+        assert!(pm.roam_keys_tried >= 1, "an unknown source is trialled");
+    }
+
+    #[test]
+    fn roaming_trial_is_budgeted_per_second() {
+        let (mut pm, sess, plaintext) = established_obf_peer_with_data();
+        let obf = yip_obf::obfuscate(&sess, PacketType::Data as u8, &plaintext[1..], 0).unwrap();
+        let roamed: SocketAddr = "198.51.100.231:41111".parse().unwrap();
+        assert!(pm.deobf_ingress_at(roamed, &obf, 5_000).is_some());
+        pm.roam_keys_tried = ROAM_TRIAL_KEYS_PER_SEC;
+        assert!(
+            pm.deobf_ingress_at(roamed, &obf, 5_500).is_none(),
+            "over budget"
+        );
+        assert!(
+            pm.deobf_ingress_at(roamed, &obf, 6_000).is_some(),
+            "next window"
+        );
+        assert_eq!(pm.roam_keys_tried, 1);
     }
 
     /// With obfuscation on, a `Data` datagram obfuscated under an

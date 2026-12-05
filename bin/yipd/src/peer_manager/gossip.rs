@@ -132,9 +132,7 @@ impl PeerManager {
         dg: &[u8],
         _now_ms: u64,
     ) -> DispatchOut<'_> {
-        let Some(peer_idx) = self.peers.iter().position(|p| {
-            p.endpoint == Some(src) && matches!(p.state, PeerSessionState::Established(_))
-        }) else {
+        let Some(peer_idx) = self.established_at(src) else {
             return DispatchOut::None;
         };
 
@@ -167,9 +165,7 @@ impl PeerManager {
         dg: &[u8],
         _now_ms: u64,
     ) -> DispatchOut<'_> {
-        let Some(peer_idx) = self.peers.iter().position(|p| {
-            p.endpoint == Some(src) && matches!(p.state, PeerSessionState::Established(_))
-        }) else {
+        let Some(peer_idx) = self.established_at(src) else {
             return DispatchOut::None;
         };
         let Some(msg) = GossipMsg::decode(&dg[1..]) else {

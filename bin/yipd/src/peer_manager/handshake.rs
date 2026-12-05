@@ -26,6 +26,7 @@ impl PeerManager {
         via_relay: bool,
         now_ms: u64,
     ) -> Option<Vec<EgressDatagram>> {
+        self.wake_peer(idx);
         let pubkey = self.peers[idx].pubkey;
         // Present our CA-signed membership cert as msg1's Noise payload so the
         // responder can admit us by cert (2c). Empty when membership is None —
@@ -113,7 +114,7 @@ impl PeerManager {
         } else {
             // Direct/Punch probe: route this peer's traffic (and the
             // `[HandshakeResp]` match in `handle_handshake_resp`) to `target`.
-            self.peers[idx].endpoint = Some(target);
+            self.set_endpoint(idx, Some(target));
         }
         let retry_ms = if self.obf_key.is_some() {
             jitter_ms(HANDSHAKE_RETRY_MS)
@@ -210,6 +211,7 @@ impl PeerManager {
     /// Re-admission is guarded by the cold-start cert check, so a revoked
     /// peer cannot re-establish.
     pub(super) fn drop_session(&mut self, idx: usize) {
+        self.wake_peer(idx);
         let tags: Vec<u64> = if let PeerSessionState::Established(epochs) = &self.peers[idx].state {
             let mut t = vec![epochs.current.conn_tag()];
             if let Some(n) = epochs.next.as_ref() {
@@ -227,7 +229,7 @@ impl PeerManager {
         }
         self.peers[idx].state = PeerSessionState::Idle;
         self.peers[idx].admitted_cert_not_after = None;
-        self.metrics.update_peer_stats(self.list_peers());
+        self.peer_stats_dirty = true;
     }
 
     pub(super) fn handle_handshake_init(
@@ -273,7 +275,7 @@ impl PeerManager {
         // path → drop with NO reply, PRE-session, exactly like 2a's allowlist
         // drop. Membership only supplies a candidate; the Noise session that
         // `start_responder` just built still gates admission (anti-hijack).
-        let idx = match self.peers.iter().position(|p| p.pubkey == remote_static) {
+        let idx = match self.index_of_pubkey(&remote_static) {
             Some(i) => i,
             None => {
                 let cert_admits = self.membership.as_ref().is_some_and(|m| {
@@ -287,7 +289,7 @@ impl PeerManager {
                 // Admit the cert-verified member (endpoint learned from `src`
                 // in the establish arm below). Cert carries no endpoints.
                 self.admit_member(remote_static, Vec::new(), now_ms);
-                match self.peers.iter().position(|p| p.pubkey == remote_static) {
+                match self.index_of_pubkey(&remote_static) {
                     Some(i) => i,
                     None => return DispatchOut::None,
                 }
@@ -400,7 +402,7 @@ impl PeerManager {
                 }
 
                 self.peers[idx].session_obf_key = sess_obf;
-                self.peers[idx].endpoint = Some(src); // learn the observed endpoint
+                self.set_endpoint(idx, Some(src)); // learn the observed endpoint
                 self.peers[idx].last_accepted_init_ts = Some(init_ts);
                 let decoded_init_cert = Cert::decode(initiator_cert);
                 self.peers[idx].admitted_cert_not_after =
@@ -445,7 +447,7 @@ impl PeerManager {
                 self.peers[idx].state = PeerSessionState::Established(epoch_set);
                 self.record_new_epoch(idx);
                 self.metrics.record_handshake_success();
-                self.metrics.update_peer_stats(self.list_peers());
+                self.peer_stats_dirty = true;
 
                 DispatchOut::Udp(&self.egress)
             }
@@ -523,7 +525,7 @@ impl PeerManager {
                 // `src` == this peer's `endpoint` (matched above). Commit the
                 // path stage we completed over (Direct or Punched); a relayed
                 // resp is handled by `relayed_handshake_resp` instead.
-                self.peers[idx].endpoint = Some(src);
+                self.set_endpoint(idx, Some(src));
                 let kind = Self::kind_for_stage(self.peers[idx].path.stage());
                 self.peers[idx].path.committed(kind);
                 self.peers[idx].path_kind = Some(kind);
@@ -549,7 +551,7 @@ impl PeerManager {
                 self.peers[idx].state = PeerSessionState::Established(epoch_set);
                 self.record_new_epoch(idx);
                 self.metrics.record_handshake_success();
-                self.metrics.update_peer_stats(self.list_peers());
+                self.peer_stats_dirty = true;
 
                 if self.egress.is_empty() {
                     DispatchOut::None

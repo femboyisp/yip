@@ -104,6 +104,13 @@ mod routing;
 /// How long an in-flight initiator handshake waits before resending
 /// `[HandshakeInit]`.
 const HANDSHAKE_RETRY_MS: u64 = 1_000;
+/// An established peer with no data, rekey or previous epoch in flight is
+/// ticked at most this often, instead of on every event-loop pass. Its timers
+/// (keepalive, rekey schedule, MTU probes) run on second-scale deadlines.
+const IDLE_PEER_TICK_MS: u64 = 1_000;
+/// After a session is established or dropped, the cached peer stats are
+/// rebuilt at most this soon (building them visits every peer).
+const PEER_STATS_DIRTY_MS: u64 = 100;
 /// Total time an initiator keeps retransmitting *the same* `[HandshakeInit]`
 /// (holding one Noise ephemeral) before giving up and reverting to `Idle`.
 ///
@@ -130,6 +137,16 @@ const REG_REFRESH_MS: u64 = 20_000;
 /// peer while it is still searching for a candidate — debounces the
 /// `NeedLookup` action so `tick`/`on_tun` do not spam the server every call.
 const LOOKUP_INTERVAL_MS: u64 = 1_000;
+/// Discretionary messages to the rendezvous server per second, across all
+/// peers: lookups and the start or retry of a relayed handshake. The relay
+/// drops a source past 64 messages per second (`MAX_MSGS_PER_WINDOW`), and
+/// registrations and relayed data share what is left. A node with thousands
+/// of unreached peers otherwise sent one lookup per peer per second, then one
+/// relayed Init per peer per second once their punch windows expired.
+const SERVER_SEND_BUDGET_PER_SEC: u32 = 40;
+/// Of that, at most this many per second may be relayed-handshake retries,
+/// so retries of pending handshakes never starve lookups and new starts.
+const SERVER_RETRY_BUDGET_PER_SEC: u32 = 20;
 
 /// Cap on TUN packets buffered per peer while its handshake is in flight.
 /// Bounds memory when a peer streams into an unestablished (or unreachable)
@@ -370,6 +387,9 @@ struct Peer {
     /// never goes tellingly silent"). Drives the idle gate in `tick_dispatch`'s
     /// cover-traffic emission; irrelevant when `cover_traffic_ms` is unset.
     last_activity_ms: u64,
+    /// Earliest `now_ms` at which an idle established peer is ticked again
+    /// (see [`IDLE_PEER_TICK_MS`]). Busy peers ignore it.
+    next_idle_tick_ms: u64,
     /// Monotonic `now_ms` timestamp of the last cover (junk) datagram emitted
     /// to this peer (3b Task 4). Defaults to `0`. Bounds cover emission to at
     /// most one datagram per peer per `cover_traffic_ms` interval.
@@ -431,6 +451,32 @@ pub struct PeerManager {
     /// `node_id -> peers index`, populated at construction. Used to demux
     /// `RdvEvent`s (which are keyed by rendezvous node id) back to a peer.
     by_node: HashMap<NodeId, usize>,
+    /// Endpoint → indices of the peers whose `endpoint` it is (relay peers
+    /// share the rendezvous server's address). Kept current by
+    /// [`set_endpoint`](Self::set_endpoint) and rebuilt when indices shift;
+    /// lookups re-validate, so a stale entry can only miss.
+    endpoint_index: HashMap<SocketAddr, Vec<usize>>,
+    /// Parallel to `peers`: `now_ms` before which an idle established peer
+    /// needs no tick (0 = tick on every pass). Kept in its own small array so
+    /// a pass skips idle peers without touching their `Peer` (see
+    /// `peer_tick_due`); cleared wherever a peer sees traffic, starts a
+    /// handshake or loses its session.
+    idle_until_ms: Vec<u64>,
+    /// Set once any peer has been given a DAITA engine; until then the DAITA
+    /// timer pass in `tick_dispatch` (which visits every peer) is skipped.
+    daita_ever: bool,
+    /// A session was established or dropped since the cached peer stats
+    /// were built; `tick_dispatch` refreshes them within
+    /// `PEER_STATS_DIRTY_MS` instead of every event rebuilding all of them.
+    peer_stats_dirty: bool,
+    /// Lookup budget window (see `LOOKUP_BUDGET_PER_SEC`).
+    lookup_window_start_ms: u64,
+    lookups_in_window: u32,
+    server_retries_in_window: u32,
+    /// Where the next pass over unconnected peers starts: the first peer the
+    /// budget turned away, so every peer gets its turn.
+    lookup_cursor: usize,
+    lookup_refused_at: Option<usize>,
     /// The configured rendezvous+relay client, or `None` for a pure-2a
     /// (direct-only) deployment. When `None`, `on_udp`/`on_tun`/`tick` never
     /// consult the path SM and behave byte-identically to 2a.
@@ -491,6 +537,10 @@ pub struct PeerManager {
     /// for Data/Control/Gossip. Set once, before the event loop starts (see
     /// [`PeerManager::set_obf_psk`]).
     obf_key: Option<[u8; 16]>,
+    /// Roaming-trial budget window for obfuscated ingress from unknown
+    /// sources (see `obf::ROAM_TRIAL_KEYS_PER_SEC`).
+    roam_window_start_ms: u64,
+    roam_keys_tried: u32,
     /// Fast userspace PRNG for junk-datagram sizing/content (3b) — see
     /// [`PeerManager::build_junk`]. Seeded once from the OS RNG; never used
     /// for any security decision (junk bytes are keystream-masked by
@@ -655,9 +705,13 @@ impl PeerManager {
         let mut peers = Vec::with_capacity(peers_cfg.len());
         let mut by_addr = HashMap::with_capacity(peers_cfg.len());
         let mut by_node = HashMap::with_capacity(peers_cfg.len());
+        let mut endpoint_index: HashMap<SocketAddr, Vec<usize>> = HashMap::new();
         for (i, p) in peers_cfg.iter().enumerate() {
             let addr = node_addr(&p.public_key);
             by_addr.insert(addr, i);
+            if let Some(ep) = p.endpoint {
+                endpoint_index.entry(ep).or_default().push(i);
+            }
             let node = node_id(&p.public_key);
             by_node.insert(node, i);
             // A peer with a configured endpoint starts in the Direct stage with
@@ -700,6 +754,7 @@ impl PeerManager {
                 last_lookup_ms: None,
                 session_obf_key: None,
                 last_activity_ms: 0,
+                next_idle_tick_ms: 0,
                 last_cover_ms: 0,
                 next_cover_interval_ms: None,
                 tx_bytes: 0,
@@ -721,6 +776,15 @@ impl PeerManager {
             local_ipv4: None,
             route_table_v4: routing::RouteTableV4::default(),
             by_node,
+            endpoint_index,
+            idle_until_ms: vec![0; peers_cfg.len()],
+            daita_ever: false,
+            peer_stats_dirty: false,
+            lookup_window_start_ms: 0,
+            lookups_in_window: 0,
+            server_retries_in_window: 0,
+            lookup_cursor: 0,
+            lookup_refused_at: None,
             rendezvous,
             membership,
             local_node_id: node_id(&local_pub),
@@ -736,6 +800,8 @@ impl PeerManager {
             tun_scratch: Vec::new(),
             tun_batch_scratch: Vec::new(),
             obf_key: None,
+            roam_window_start_ms: 0,
+            roam_keys_tried: 0,
             junk_rng: yip_obf::XorShift64::from_getrandom(),
             cover_traffic_ms: None,
             traffic_defense: TrafficDefenseConfig::default(),
@@ -827,7 +893,7 @@ impl PeerManager {
     /// up. Membership only ever supplies a *candidate*: the Noise handshake
     /// still gates the session (anti-hijack).
     fn admit_member(&mut self, pubkey: [u8; 32], endpoints: Vec<SocketAddr>, now_ms: u64) {
-        if pubkey == self.local_pub || self.peers.iter().any(|p| p.pubkey == pubkey) {
+        if pubkey == self.local_pub || self.index_of_pubkey(&pubkey).is_some() {
             return;
         }
         let idx = self.peers.len();
@@ -843,6 +909,9 @@ impl PeerManager {
         }
         self.by_addr.insert(addr, idx);
         self.by_node.insert(node, idx);
+        if let Some(ep) = endpoints.first() {
+            self.endpoint_index.entry(*ep).or_default().push(idx);
+        }
         self.peers.push(Peer {
             pubkey,
             alias: None,
@@ -865,6 +934,7 @@ impl PeerManager {
             last_lookup_ms: None,
             session_obf_key: None,
             last_activity_ms: 0,
+            next_idle_tick_ms: 0,
             last_cover_ms: 0,
             next_cover_interval_ms: None,
             tx_bytes: 0,
@@ -875,6 +945,7 @@ impl PeerManager {
             transport_name: None,
             daita_engine: None,
         });
+        self.idle_until_ms.push(0);
     }
 
     /// Enable (or disable) anti-DPI obfuscation for this manager from the
@@ -918,6 +989,7 @@ impl PeerManager {
     /// Store traffic defense (DAITA packet length quantization and decoy bursts) configuration.
     pub fn set_traffic_defense(&mut self, cfg: TrafficDefenseConfig) {
         let profile = cfg.daita_profile.clone();
+        self.daita_ever |= profile != yip_obf::DaitaProfile::Off;
         self.traffic_defense = cfg;
         let now = std::time::Instant::now();
         for peer in &mut self.peers {
@@ -933,6 +1005,7 @@ impl PeerManager {
 
     /// Configure the DAITA profile for a specific peer.
     pub fn set_peer_daita_profile(&mut self, peer_idx: usize, profile: yip_obf::DaitaProfile) {
+        self.daita_ever |= profile != yip_obf::DaitaProfile::Off;
         if let Some(peer) = self.peers.get_mut(peer_idx) {
             if profile == yip_obf::DaitaProfile::Off {
                 peer.daita_engine = None;
@@ -1818,9 +1891,10 @@ impl PeerManager {
 
     /// Switch peer `peer_pk` to its unconfirmed epoch `conn_tag`.
     pub fn confirm_shard_epoch(&mut self, peer_pk: &[u8; 32], conn_tag: u64, now_ms: u64) {
-        let Some(peer) = self.peers.iter_mut().find(|p| p.pubkey == *peer_pk) else {
+        let Some(idx) = self.index_of_pubkey(peer_pk) else {
             return;
         };
+        let peer = &mut self.peers[idx];
         if let PeerSessionState::Established(ref mut epochs) = peer.state {
             epochs.confirm_next(conn_tag, now_ms);
         }
@@ -1844,6 +1918,7 @@ impl PeerManager {
             self.new_epochs.push(msg);
         }
         if self.traffic_defense.daita_profile != yip_obf::DaitaProfile::Off {
+            self.daita_ever = true;
             let engine = yip_obf::DaitaEngine::new(
                 self.traffic_defense.daita_profile.clone(),
                 std::time::Instant::now(),
@@ -1901,12 +1976,12 @@ impl PeerManager {
         now_ms: u64,
         confirmed: bool,
     ) {
-        let idx = match self.peers.iter().position(|p| p.pubkey == *peer_pk) {
+        let idx = match self.index_of_pubkey(peer_pk) {
             Some(i) => i,
             None => {
                 let eps = endpoint.into_iter().collect();
                 self.admit_member(*peer_pk, eps, 0);
-                match self.peers.iter().position(|p| p.pubkey == *peer_pk) {
+                match self.index_of_pubkey(peer_pk) {
                     Some(i) => i,
                     None => return,
                 }
@@ -1920,7 +1995,7 @@ impl PeerManager {
             .unwrap_or_else(|| "0.0.0.0:0".parse().unwrap());
 
         if let Some(ep) = endpoint {
-            self.peers[idx].endpoint = Some(ep);
+            self.set_endpoint(idx, Some(ep));
             self.peers[idx].path.on_direct_addr(ep);
         }
 
@@ -2055,6 +2130,9 @@ impl PeerManager {
             path.on_direct_addr(ep);
         }
         self.by_node.insert(node, idx);
+        if let Some(ep) = cfg.endpoint {
+            self.endpoint_index.entry(ep).or_default().push(idx);
+        }
         self.by_addr.insert(addr, idx);
         let (peer_kem, explicit_kem) = match cfg.kem {
             Some(k) => (k, true),
@@ -2082,6 +2160,7 @@ impl PeerManager {
             last_lookup_ms: None,
             session_obf_key: None,
             last_activity_ms: 0,
+            next_idle_tick_ms: 0,
             last_cover_ms: 0,
             next_cover_interval_ms: None,
             tx_bytes: 0,
@@ -2092,6 +2171,7 @@ impl PeerManager {
             transport_name: transport,
             daita_engine: None,
         });
+        self.idle_until_ms.push(0);
         self.metrics.update_peer_stats(self.list_peers());
         Ok(())
     }
@@ -2115,6 +2195,8 @@ impl PeerManager {
 
         // 3. Remove peer from peers vector.
         self.peers.remove(idx);
+        self.idle_until_ms.remove(idx);
+        self.reindex_endpoints();
 
         // 4. Shift down indices greater than idx in by_node, by_addr, and by_tag.
         for v in self.by_node.values_mut() {
@@ -2208,7 +2290,7 @@ impl PeerManager {
                 preserved_peers += 1;
                 let mut changed = false;
                 if self.peers[idx].endpoint != new_peer.endpoint {
-                    self.peers[idx].endpoint = new_peer.endpoint;
+                    self.set_endpoint(idx, new_peer.endpoint);
                     if let Some(ep) = new_peer.endpoint {
                         self.peers[idx].path.on_direct_addr(ep);
                         if let PeerSessionState::Established(ref mut epochs) = self.peers[idx].state
@@ -2656,7 +2738,7 @@ impl PeerManager {
             let (tun, tun_batch, udp) = own_dispatch(self.on_rdv(&body, now_ms));
             return self.finish_wrapped(tun, tun_batch, udp, now_ms);
         }
-        let Some(plain) = self.deobf_ingress(src, dg) else {
+        let Some(plain) = self.deobf_ingress_at(src, dg, now_ms) else {
             self.metrics.record_drop(1);
             return DispatchOut::None;
         };
@@ -2941,6 +3023,7 @@ impl PeerManager {
             // the idle-cover-traffic gate in `tick_dispatch` does not fire
             // while real traffic is flowing.
             self.peers[idx].last_activity_ms = now_ms;
+            self.wake_peer(idx);
             self.peers[idx].tx_bytes += inner.len() as u64;
             self.peers[idx].tx_packets += 1;
             self.metrics.record_tx(inner.len() as u64, 1);
@@ -3017,6 +3100,123 @@ impl PeerManager {
         }
     }
 
+    /// Take one unit of the per-second server send budget for peer `idx`
+    /// (`retry`: a relayed-handshake retry, capped separately). On refusal
+    /// the peer is remembered so the next pass starts with it.
+    pub(super) fn take_server_budget(&mut self, idx: usize, now_ms: u64, retry: bool) -> bool {
+        if now_ms.saturating_sub(self.lookup_window_start_ms) >= 1_000 {
+            self.lookup_window_start_ms = now_ms;
+            self.lookups_in_window = 0;
+            self.server_retries_in_window = 0;
+        }
+        let over = self.lookups_in_window >= SERVER_SEND_BUDGET_PER_SEC
+            || (retry && self.server_retries_in_window >= SERVER_RETRY_BUDGET_PER_SEC);
+        if over {
+            if !retry {
+                self.lookup_refused_at.get_or_insert(idx);
+            }
+            return false;
+        }
+        self.lookups_in_window += 1;
+        if retry {
+            self.server_retries_in_window += 1;
+        }
+        true
+    }
+
+    /// Index of the peer with static key `pk`, via `by_node` (O(1)) rather
+    /// than a scan of `peers`; the key is re-checked, so a stale entry misses.
+    pub(super) fn index_of_pubkey(&self, pk: &[u8; 32]) -> Option<usize> {
+        self.by_node
+            .get(&node_id(pk))
+            .copied()
+            .filter(|&i| self.peers.get(i).is_some_and(|p| p.pubkey == *pk))
+    }
+
+    /// The `Established` peer whose endpoint is `src`, from `endpoint_index`
+    /// (O(1), re-validated) instead of a scan of every peer. With several
+    /// matches the lowest index wins, as the scan it replaces did.
+    pub(super) fn established_at(&self, src: SocketAddr) -> Option<usize> {
+        self.endpoint_index
+            .get(&src)?
+            .iter()
+            .copied()
+            .filter(|&i| {
+                self.peers.get(i).is_some_and(|p| {
+                    p.endpoint == Some(src) && matches!(p.state, PeerSessionState::Established(_))
+                })
+            })
+            .min()
+    }
+
+    /// Set peer `i`'s endpoint, keeping `endpoint_index` current. Every
+    /// production write of `Peer::endpoint` goes through here.
+    pub(super) fn set_endpoint(&mut self, i: usize, endpoint: Option<SocketAddr>) {
+        if let Some(old) = self.peers[i].endpoint {
+            if let Some(v) = self.endpoint_index.get_mut(&old) {
+                v.retain(|&j| j != i);
+                if v.is_empty() {
+                    self.endpoint_index.remove(&old);
+                }
+            }
+        }
+        self.peers[i].endpoint = endpoint;
+        if let Some(ep) = endpoint {
+            let v = self.endpoint_index.entry(ep).or_default();
+            if !v.contains(&i) {
+                v.push(i);
+            }
+        }
+    }
+
+    /// Rebuild `endpoint_index` after peer indices shift.
+    fn reindex_endpoints(&mut self) {
+        self.endpoint_index.clear();
+        for (i, p) in self.peers.iter().enumerate() {
+            if let Some(ep) = p.endpoint {
+                self.endpoint_index.entry(ep).or_default().push(i);
+            }
+        }
+    }
+
+    /// Whether peer `i` must be ticked on this pass. Everything but an idle
+    /// established peer is ticked every pass; an idle established peer (no
+    /// data within the feedback linger, no rekey, no previous epoch, no cover
+    /// traffic) only every [`IDLE_PEER_TICK_MS`]. The first check reads only
+    /// `idle_until_ms`, so skipping an idle peer does not touch its `Peer`.
+    fn peer_tick_due(&mut self, i: usize, now_ms: u64) -> bool {
+        if self.idle_until_ms.get(i).is_some_and(|&t| now_ms < t) {
+            return false;
+        }
+        let cover = self.cover_traffic_ms.is_some() || self.peers[i].daita_engine.is_some();
+        let idle = match &self.peers[i].state {
+            PeerSessionState::Established(epochs) => {
+                !(cover
+                    || epochs.rekey.is_some()
+                    || epochs.force_rekey
+                    || epochs.previous.is_some()
+                    || epochs.current().is_active(now_ms))
+            }
+            _ => false,
+        };
+        if let Some(t) = self.idle_until_ms.get_mut(i) {
+            *t = if idle {
+                now_ms.saturating_add(IDLE_PEER_TICK_MS)
+            } else {
+                0
+            };
+        }
+        true
+    }
+
+    /// Peer `i` saw traffic or changed session state: tick it on every pass
+    /// again until it is found idle.
+    pub(super) fn wake_peer(&mut self, i: usize) {
+        if let Some(t) = self.idle_until_ms.get_mut(i) {
+            *t = 0;
+        }
+    }
+
     fn tick_dispatch(&mut self, now_ms: u64) -> Option<&[EgressDatagram]> {
         self.tick_egress.clear();
 
@@ -3026,6 +3226,9 @@ impl PeerManager {
         // strictly owned by Shard 0 to prevent multi-shard handshake glare and epoch collisions.
         if self.num_shards > 1 && self.shard_id != 0 {
             for i in 0..self.peers.len() {
+                if !self.peer_tick_due(i, now_ms) {
+                    continue;
+                }
                 let relay = self.peers[i].relay;
                 let old_state = std::mem::replace(&mut self.peers[i].state, PeerSessionState::Idle);
                 let new_state = match old_state {
@@ -3072,9 +3275,15 @@ impl PeerManager {
             };
         }
 
-        if now_ms.saturating_sub(self.last_metrics_update_ms) >= 500
+        // Every 500 ms, or 1 ms per peer for big meshes: building every
+        // peer's stats is the costliest thing a tick does at 5,000 peers.
+        let metrics_iv = 500u64.max(u64::try_from(self.peers.len()).unwrap_or(u64::MAX));
+        let since_metrics = now_ms.saturating_sub(self.last_metrics_update_ms);
+        if since_metrics >= metrics_iv
             || self.last_metrics_update_ms == 0
+            || (self.peer_stats_dirty && since_metrics >= PEER_STATS_DIRTY_MS)
         {
+            self.peer_stats_dirty = false;
             self.last_metrics_update_ms = now_ms.max(1);
             self.metrics.update_peer_stats(self.list_peers());
         }
@@ -3153,9 +3362,14 @@ impl PeerManager {
                         // this now-relay-flagged peer.
                         let server = self.server_addr();
                         self.peers[i].state = PeerSessionState::Idle;
-                        self.peers[i].endpoint = None;
-                        if let Some(dgs) = self.begin_handshake(i, server, true, now_ms) {
-                            self.tick_egress.extend(dgs);
+                        self.set_endpoint(i, None);
+                        // Paced: if the server budget is spent, the peer stays
+                        // Idle in the Relaying stage and `drive_path_idle`
+                        // starts the relayed handshake when its turn comes.
+                        if self.take_server_budget(i, now_ms, false) {
+                            if let Some(dgs) = self.begin_handshake(i, server, true, now_ms) {
+                                self.tick_egress.extend(dgs);
+                            }
                         }
                         continue;
                     }
@@ -3214,6 +3428,9 @@ impl PeerManager {
                 }
             }
 
+            if !self.peer_tick_due(i, now_ms) {
+                continue;
+            }
             let relay = self.peers[i].relay;
             let old_state = std::mem::replace(&mut self.peers[i].state, PeerSessionState::Idle);
             let new_state = match old_state {
@@ -3255,6 +3472,10 @@ impl PeerManager {
                         // the next TUN packet starts a fresh attempt.
                         self.peers[i].pending_tun.clear();
                         PeerSessionState::Idle
+                    } else if relay && !self.take_server_budget(i, now_ms, true) {
+                        // Relayed retry deferred by the server budget; due
+                        // again on the next pass.
+                        PeerSessionState::Handshaking(handshaking)
                     } else {
                         // Retransmit the SAME init (same ephemeral) so the
                         // responder's cached reply stays valid — see
@@ -3305,10 +3526,16 @@ impl PeerManager {
         // what brings up a rendezvous-only (endpoint:None) peer, and keeps
         // hole-punching proactive rather than waiting on TUN traffic.
         if self.rendezvous.is_some() {
-            for i in 0..self.peers.len() {
+            let n = self.peers.len();
+            self.lookup_refused_at = None;
+            for k in 0..n {
+                let i = (self.lookup_cursor + k) % n;
                 if matches!(self.peers[i].state, PeerSessionState::Idle) {
                     self.drive_path_idle(i, now_ms);
                 }
+            }
+            if let Some(i) = self.lookup_refused_at {
+                self.lookup_cursor = i;
             }
         }
 
@@ -3389,7 +3616,8 @@ impl PeerManager {
 
         // ── DAITA state machine timers ───────────────────────────────────────
         let now_instant = std::time::Instant::now();
-        for i in 0..self.peers.len() {
+        let daita_peers = if self.daita_ever { self.peers.len() } else { 0 };
+        for i in 0..daita_peers {
             if !matches!(self.peers[i].state, PeerSessionState::Established(_)) {
                 continue;
             }
