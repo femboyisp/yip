@@ -23,6 +23,18 @@ All notable changes to this project are documented here, following
   - New API: `Limits`, `RendezvousServer::with_limits`, `registrations_in`, `yip_rendezvous::roots_dir`, `Record::verify_with_known_cert` and `cert::check_cert_fields`. `set_network_roots` now returns whether the network was added.
 
 ### Fixed
+- **About 1.9 MB of Memory per Peer Session (`bin/yipd`, `crates/yip-transport`).**
+  - Every established session preallocated worst-case buffers whether or not it carried traffic:
+    - a 256-shard FEC scratch arena (about 1 MB per encoder);
+    - a 32,768-entry sent log;
+    - 64 drain buffers of 2 KB each;
+    - a 4,096-entry RTT history;
+    - the reorder buffer's packet pool and slot queues;
+    - an L2 MAC table, even in L3 mode.
+  - They are now reserved on first use: the sent log and RTT history on the first send, the drain buffers on the first receive, and the reorder buffers on the first TCP packet. The FEC arena grows to what is actually encoded, and the MAC table grows as it learns. Idle peers hold none of it, and active sessions stay allocation-free after their first packets.
+  - Measured with the new `bin/yipd/examples/mesh_scale`: about 200 KB RSS (about 100 KB of heap) per established session, down from about 1.9 MB. That is roughly 1 GB instead of 9.5 GB for a node with 5,000 peers.
+  - The `mesh-scale` workflow runs it on every yipd PR (2,000 peers, one CPU), and nightly at 5,000 peers.
+  - CPU scaling with peer count is tracked in #388.
 - **Slow Start After an Early Loss on Lossy Links (`crates/yip-transport`, #312).**
   - A loss among a TCP connection's first packets that nothing sent after it reveals could not be repaired, and the inner TCP's retransmission timeout left it with a window of 1 and a slow-start threshold of a few packets: one capture showed iperf3's first 37-byte request lost and resent 250 ms later, and that run averaged 5 Mbit/s. While the link shows loss (0.25% or more measured), a TCP connection's first 16 packets now go out three times, like its SYN. 600 connects with a 37-byte first request at 10% loss: data retransmissions 10 to 1. A clean link is unaffected (907-914 KB on the wire either way).
 - **Lost TCP Handshakes on Lossy Links (`crates/yip-transport`, #312).**

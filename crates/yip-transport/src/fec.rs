@@ -84,9 +84,15 @@ pub struct FecScratchArena {
     symbols: Vec<Symbol>,
 }
 
+/// An empty arena that grows on first use to what the encoder needs (see
+/// [`FecScratchArena::ensure_capacity`]) and then stays allocation-free.
+/// Every session owns an encoder, so preallocating the 256-shard maximum
+/// here cost about 1 MB per session even when FEC never encodes more than a
+/// few shards; [`FecScratchArena::new`] still preallocates for callers that
+/// want the worst case warm up front.
 impl Default for FecScratchArena {
     fn default() -> Self {
-        Self::new()
+        Self::with_capacity(0, 0)
     }
 }
 
@@ -1067,6 +1073,18 @@ impl FecReassembler {
 mod tests {
     use super::*;
     use crate::FlowClass;
+
+    #[test]
+    fn default_arena_is_empty_and_new_is_preallocated() {
+        let lazy = FecScratchArena::default();
+        assert!(lazy.symbols().is_empty());
+        assert_eq!(lazy.repair_shards.len(), 0);
+        let mut grown = FecScratchArena::default();
+        grown.ensure_capacity(3, 100);
+        assert_eq!(grown.symbols().len(), 3);
+        let warm = FecScratchArena::new();
+        assert_eq!(warm.symbols().len(), DEFAULT_MAX_SHARDS);
+    }
 
     #[test]
     fn source_symbols_are_systematic_raw_data() {
