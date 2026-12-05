@@ -980,6 +980,11 @@ mod tests {
         let mut set = EpochSet::new(us, 0);
         let interval = 1000u64;
         assert!(!set.current.carried_data());
+        // The idle cap is minutes, not the interval: never before 8 minutes
+        // (the earliest a 10-minute cap reaches after its spread), always
+        // by 10.
+        assert!(!set.needs_rekey(8 * 60_000 - 1, true, interval));
+        assert!(set.needs_rekey(10 * 60_000, true, interval));
         let idle = rekey_interval_for(IDLE_REKEY_MS, set.current.conn_tag());
         assert!(idle >= IDLE_REKEY_MS * 4 / 5);
         assert!(!set.needs_rekey(idle - 1, true, interval), "idle winner");
