@@ -28,8 +28,10 @@
 //! peer, default unchecked; includes allocator slack from the dropped
 //! spokes, so it over-reports), `--min-established-pct` (default 100),
 //! `--max-tick-ns-per-peer` (steady-state tick cost per peer, default
-//! unchecked) and `--min-handshake-ratio` (hub handshakes/s with N peers over
-//! the small mesh's, default unchecked).
+//! unchecked), `--min-handshake-ratio` (hub handshakes/s with N peers over
+//! the small mesh's, default unchecked) and `--max-idle-egress-per-peer`
+//! (datagrams/s the hub sends per idle peer, default unchecked; set
+//! `YIP_REKEY_INTERVAL_MS` below the idle window to include rekeys).
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -49,6 +51,7 @@ struct Args {
     max_kib_per_peer: f64,
     min_established_pct: f64,
     max_tick_ns_per_peer: f64,
+    max_idle_egress_per_peer: f64,
     min_handshake_ratio: f64,
 }
 
@@ -64,6 +67,7 @@ fn parse_args() -> Args {
         max_kib_per_peer: f64::INFINITY,
         min_established_pct: 100.0,
         max_tick_ns_per_peer: f64::INFINITY,
+        max_idle_egress_per_peer: f64::INFINITY,
         min_handshake_ratio: 0.0,
     };
     let mut it = std::env::args().skip(1);
@@ -76,6 +80,9 @@ fn parse_args() -> Args {
             "--max-ratio" => a.max_ratio = val().parse().expect("--max-ratio"),
             "--max-tick-ratio" => a.max_tick_ratio = val().parse().expect("--max-tick-ratio"),
             "--max-kib-per-peer" => a.max_kib_per_peer = val().parse().expect("--max-kib-per-peer"),
+            "--max-idle-egress-per-peer" => {
+                a.max_idle_egress_per_peer = val().parse().expect("--max-idle-egress-per-peer");
+            }
             "--max-tick-ns-per-peer" => {
                 a.max_tick_ns_per_peer = val().parse().expect("--max-tick-ns-per-peer");
             }
@@ -411,6 +418,14 @@ fn main() {
         big.idle_datagrams_per_sec / n,
         small.idle_datagrams_per_sec,
         args.live
+    );
+    let idle_per_peer = (big.idle_datagrams_per_sec - small.idle_datagrams_per_sec).max(0.0) / n;
+    check(
+        idle_per_peer <= args.max_idle_egress_per_peer,
+        format!(
+            "idle egress {idle_per_peer:.2}/s per peer beyond the baseline (<= {})",
+            args.max_idle_egress_per_peer
+        ),
     );
     check(big_got > 0, "hub delivered inner packets".to_string());
     check(

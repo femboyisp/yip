@@ -5,6 +5,7 @@
 //! and support monotonic sequence counters and 120s epoch rekeying via BLAKE3 ratchet (domain tag `0x04`).
 
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -436,8 +437,15 @@ struct ReplayClass(Mutex<ReplayWindow>);
 ///
 /// When worker shards each open packets of the same session, a counter must be
 /// accepted once across all of them, whichever shard a datagram reaches.
+///
+/// It also records whether any shard moved data under these keys
+/// ([`Session::note_data`]), which decides whether an idle session needs a
+/// rekey.
 #[derive(Clone)]
-pub struct SharedReplay(Arc<[ReplayClass]>);
+pub struct SharedReplay {
+    classes: Arc<[ReplayClass]>,
+    data: Arc<AtomicBool>,
+}
 
 impl SharedReplay {
     fn new() -> Self {
@@ -446,7 +454,10 @@ impl SharedReplay {
                 ReplayProfile::PerClass,
             )))
         };
-        Self((0..REPLAY_CLASSES).map(|_| class()).collect())
+        Self {
+            classes: (0..REPLAY_CLASSES).map(|_| class()).collect(),
+            data: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     fn lock(class: &ReplayClass) -> MutexGuard<'_, ReplayWindow> {
@@ -456,7 +467,7 @@ impl SharedReplay {
 
     #[inline]
     fn window(&self, counter: u64) -> MutexGuard<'_, ReplayWindow> {
-        Self::lock(&self.0[(counter % REPLAY_CLASSES) as usize])
+        Self::lock(&self.classes[(counter % REPLAY_CLASSES) as usize])
     }
 
     #[inline]
@@ -474,7 +485,7 @@ impl SharedReplay {
     /// The windows that have recorded anything, with their residues.
     fn started(&self) -> impl Iterator<Item = (u64, MutexGuard<'_, ReplayWindow>)> {
         (0..REPLAY_CLASSES)
-            .zip(self.0.iter().map(Self::lock))
+            .zip(self.classes.iter().map(Self::lock))
             .filter(|(_, w)| w.started())
     }
 
@@ -494,7 +505,7 @@ impl SharedReplay {
 
     /// Whether both handles refer to the same window.
     pub fn same_window(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.classes, &other.classes)
     }
 }
 
@@ -591,6 +602,21 @@ impl Session {
     /// Rekey both send and receive transport keys using BLAKE3 tag `0x04`.
     pub fn rekey(&mut self) {
         self.pair.rekey();
+    }
+
+    /// Record that data (not control) moved under these keys. Shared by every
+    /// shard holding the session; a relaxed load first, so the per-packet
+    /// cost after the first packet is a read of an unchanging cache line.
+    #[inline]
+    pub fn note_data(&self) {
+        if !self.replays.data.load(Ordering::Relaxed) {
+            self.replays.data.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether any shard recorded data under these keys ([`Self::note_data`]).
+    pub fn carried_data(&self) -> bool {
+        self.replays.data.load(Ordering::Relaxed)
     }
 
     /// Returns true if this session has processed traffic (sent or received frames).

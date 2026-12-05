@@ -949,6 +949,7 @@ impl DataPlane {
         out: &mut Vec<yip_io::poll::EgressDatagram>,
     ) {
         self.last_traffic_ms = now_ms;
+        self.note_data();
         let data_type = self.data_type(now_ms);
         if self.l2 {
             if let Some(src_mac) = source_mac_from_ethernet_frame(inner) {
@@ -1159,6 +1160,7 @@ impl DataPlane {
                 // Notify the loss detector that we saw this counter.
                 self.detector.on_seen(counter, now_ms);
                 self.last_traffic_ms = now_ms;
+                self.note_data();
 
                 // Feed the symbol to the FEC reassembler; continue until an object decodes.
                 let ciphertext = match self.transport.decode_borrowed(counter, &sym, class, now_ms)
@@ -1790,6 +1792,18 @@ impl DataPlane {
     pub fn is_active(&self, now_ms: u64) -> bool {
         now_ms.saturating_sub(self.last_traffic_ms) < FEEDBACK_LINGER_MS
             || self.detector.has_outstanding()
+    }
+
+    /// Whether data (not control) moved under this epoch's keys, sent or
+    /// received, on any shard. An epoch that carried none is not rekeyed.
+    pub fn carried_data(&self) -> bool {
+        self.session.carried_data()
+    }
+
+    /// Record that data moved under this epoch's keys (see
+    /// [`carried_data`](Self::carried_data)).
+    pub(crate) fn note_data(&self) {
+        self.session.note_data();
     }
 
     fn repair_hold_ms(&self) -> u64 {

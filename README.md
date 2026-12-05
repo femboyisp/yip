@@ -271,7 +271,7 @@ flowchart TD
 
 ### 4. Post-Quantum Cryptography & Identity
 - **Single-RTT Hybrid Handshake**: Blends native zero-allocation PQNoise_IKpsk2 (Curve25519) with NIST FIPS 203 ML-KEM-768 (Kyber) by default, supporting ML-KEM-1024 and ML-KEM-512 with sub-microsecond wire chunking and reassembly.
-- **120-Second Epoch Ratcheting**: Automated forward-secrecy key rotation with a 20-second dual-receive grace window prevents dropped packets during rekey transitions.
+- **120-Second Epoch Ratcheting**: Automated forward-secrecy key rotation, within 120 s for any key that carried data and within 10 minutes for an idle session, with a 20-second dual-receive grace window that prevents dropped packets during rekey transitions.
 - **Rigorous Memory Hygiene**: Cryptographic secrets implement explicit `Zeroize` traits to purge private key material from memory buffers immediately upon drop.
 - **Self-Certifying IPv6 Addressing**: Cryptographic BLAKE3 key derivation derives immutable, anti-spoofing overlay addresses in the `fd00::/8` ULA space directly from node public keys.
 

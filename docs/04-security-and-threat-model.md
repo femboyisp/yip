@@ -294,7 +294,7 @@ flowchart TD
 
 Even with strong authenticated encryption, holding static session keys indefinitely introduces risk: a physical memory dump, side-channel attack, or cryptographic compromise of a long-lived key would expose all historic traffic transmitted under that key.
 
-`yip` implements an autonomous **120-Second Epoch Ratchet** governed by [`bin/yipd/src/epoch.rs`](../bin/yipd/src/epoch.rs). Every 120,000 milliseconds (`REKEY_INTERVAL_MS`), the daemon initiates an in-band ephemeral rekey:
+`yip` implements an autonomous **120-Second Epoch Ratchet** governed by [`bin/yipd/src/epoch.rs`](../bin/yipd/src/epoch.rs). An epoch that has carried data is rekeyed once it is 96–120 s old (the configured interval, `YIP_REKEY_INTERVAL_MS`, shortened by up to 20% per session so peers do not rekey in lockstep), whether or not data is still flowing. An epoch that has carried only keepalives, loss feedback and membership gossip is rekeyed after 8–10 minutes instead (`IDLE_REKEY_MS`), and at once if data starts moving after the interval has passed. So the key behind any user data is retired within 120 s of its last use; idle control traffic is covered within 10 minutes. Each rekey is an in-band ephemeral rekey:
 - Rekeying executes a fresh Noise-IKpsk2 handshake with fresh ephemeral X25519 keys and fresh ML-KEM encapsulation keys.
 - Completely new transport encryption and decryption keys are derived.
 - Rekeying occurs in the background while user traffic continues to transmit without interruption.
