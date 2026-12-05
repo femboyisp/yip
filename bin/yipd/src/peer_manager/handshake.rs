@@ -210,7 +210,11 @@ impl PeerManager {
     /// revert the peer to `Idle`. Idempotent for a non-Established peer.
     /// Re-admission is guarded by the cold-start cert check, so a revoked
     /// peer cannot re-establish.
-    pub(super) fn drop_session(&mut self, idx: usize) {
+    /// Tear down peer `idx`'s session and return it to `Idle`. The path
+    /// state machine is reset too (#395): left `committed` from the old
+    /// session, it would never start another lookup, punch or handshake, so
+    /// the next packet to the peer would wait forever.
+    pub(super) fn drop_session(&mut self, idx: usize, now_ms: u64) {
         self.wake_peer(idx);
         let tags: Vec<u64> = if let PeerSessionState::Established(epochs) = &self.peers[idx].state {
             let mut t = vec![epochs.current.conn_tag()];
@@ -228,6 +232,7 @@ impl PeerManager {
             self.by_tag.remove(&tag);
         }
         self.peers[idx].state = PeerSessionState::Idle;
+        self.peers[idx].path.reset(now_ms);
         self.peers[idx].admitted_cert_not_after = None;
         self.peer_stats_dirty = true;
     }
@@ -334,7 +339,7 @@ impl PeerManager {
                 if !self.is_root(remote_static)
                     && !self.responder_cert_ok(initiator_cert, remote_static)
                 {
-                    self.drop_session(idx);
+                    self.drop_session(idx, now_ms);
                     return DispatchOut::None;
                 }
                 if let Some(cert) = Cert::decode(initiator_cert) {
@@ -656,7 +661,7 @@ mod tests {
         // Drop the session: reverts to Idle, evicts by_tag — but
         // `last_accepted_init_ts` is in-memory and survives (never reset by
         // `drop_session`).
-        pm_r.drop_session(0);
+        pm_r.drop_session(0, 0);
         assert!(matches!(pm_r.peers[0].state, PeerSessionState::Idle));
         assert!(
             !pm_r.by_tag.contains_key(&old_tag),
@@ -747,7 +752,7 @@ mod tests {
         assert_eq!(resp1.len(), 1);
         assert_eq!(pm_r.peers[0].endpoint, Some(ep_i));
 
-        pm_r.drop_session(0);
+        pm_r.drop_session(0, 0);
         assert!(matches!(pm_r.peers[0].state, PeerSessionState::Idle));
         assert_eq!(pm_r.peers[0].last_accepted_init_ts, Some(t1));
 
@@ -1244,7 +1249,7 @@ mod tests {
         let (mut pm, _tag) = pm_mesh_established_peer([5u8; 32], [6u8; 32], 100_000);
         // Session dropped (as the #41a rekey guard, or the liveness sweep,
         // would do): the peer stays tabled, reverts to Idle.
-        pm.drop_session(0);
+        pm.drop_session(0, 0);
         assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
         assert!(pm.by_tag.is_empty());
 
@@ -1450,7 +1455,7 @@ mod tests {
 
         // Drop the session (as a real revocation/liveness event would), then
         // re-establish from Idle with another empty-payload Init.
-        pm.drop_session(0);
+        pm.drop_session(0, 0);
         assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
 
         let (_hs2, init2) = HandshakeState::start_initiator(

@@ -2185,7 +2185,8 @@ impl PeerManager {
         };
 
         // 1. Tear down live session if established (removes conn_tags from by_tag).
-        self.drop_session(idx);
+        // The peer is removed below, so its path state's clock is moot.
+        self.drop_session(idx, 0);
 
         // 2. Remove mappings for the target peer.
         let addr = node_addr(pubkey);
@@ -3695,7 +3696,7 @@ impl PeerManager {
                 .map(|(i, _)| i)
                 .collect();
             for i in stale {
-                self.drop_session(i);
+                self.drop_session(i, now_ms);
             }
         }
 

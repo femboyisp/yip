@@ -23,6 +23,9 @@ All notable changes to this project are documented here, following
   - New API: `Limits`, `RendezvousServer::with_limits`, `registrations_in`, `yip_rendezvous::roots_dir`, `Record::verify_with_known_cert` and `cert::check_cert_fields`. `set_network_roots` now returns whether the network was added.
 
 ### Fixed
+- **A Peer Behind NAT Never Reconnected After Its Session Was Dropped (`bin/yipd`, #395).**
+  - Dropping a session (a revoked or expired certificate at rekey, the certificate liveness sweep, or peer removal) returned the peer to idle but left its path state marked as committed to the old path. Neither the next packet to the peer nor the rendezvous pass then started another lookup, punch or handshake, so a rendezvous-only peer stayed unreachable until restart.
+  - Dropping a session now resets the path state. In a test with each peer behind a real NAT, a dropped session answers again in milliseconds instead of never.
 - **About 1.9 MB of Memory per Peer Session (`bin/yipd`, `crates/yip-transport`).**
   - Every established session preallocated worst-case buffers whether or not it carried traffic:
     - a 256-shard FEC scratch arena (about 1 MB per encoder);
