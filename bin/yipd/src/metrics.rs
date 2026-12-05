@@ -38,6 +38,7 @@ pub struct MetricsRegistry {
     current_epoch: AtomicU64,
     // Split tunnel
     split_bypassed_packets: AtomicU64,
+    tun_link_scoped_dropped: AtomicU64,
     split_bypassed_bytes: AtomicU64,
     split_overlay_packets: AtomicU64,
     split_overlay_bytes: AtomicU64,
@@ -72,6 +73,7 @@ impl MetricsRegistry {
             rekeys: AtomicU64::new(0),
             current_epoch: AtomicU64::new(1),
             split_bypassed_packets: AtomicU64::new(0),
+            tun_link_scoped_dropped: AtomicU64::new(0),
             split_bypassed_bytes: AtomicU64::new(0),
             split_overlay_packets: AtomicU64::new(0),
             split_overlay_bytes: AtomicU64::new(0),
@@ -166,6 +168,16 @@ impl MetricsRegistry {
     /// Update the current active cryptographic epoch ID.
     pub fn set_current_epoch(&self, epoch: u64) {
         self.current_epoch.store(epoch, Ordering::Relaxed);
+    }
+
+    /// Record a TUN packet dropped for a link-scoped destination (#392).
+    pub fn record_link_scoped_drop(&self) {
+        self.tun_link_scoped_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// TUN packets dropped for a link-scoped destination (#392).
+    pub fn link_scoped_dropped(&self) -> u64 {
+        self.tun_link_scoped_dropped.load(Ordering::Relaxed)
     }
 
     /// Record split-tunnel bypassed direct packets and bytes.
@@ -512,6 +524,14 @@ impl MetricsRegistry {
         out.push_str("# HELP yip_crypto_current_epoch Current active cryptographic epoch ID\n");
         out.push_str("# TYPE yip_crypto_current_epoch gauge\n");
         let _ = writeln!(out, "yip_crypto_current_epoch {current_epoch}");
+
+        out.push_str("# HELP yip_tun_link_scoped_dropped_total TUN packets to link-scoped destinations, kept off the tunnel\n");
+        out.push_str("# TYPE yip_tun_link_scoped_dropped_total counter\n");
+        let _ = writeln!(
+            out,
+            "yip_tun_link_scoped_dropped_total {}",
+            self.tun_link_scoped_dropped.load(Ordering::Relaxed)
+        );
 
         // Split tunnel metrics
         out.push_str("# HELP yip_split_tunnel_bypassed_packets_total Packets routed directly to physical interface\n");
