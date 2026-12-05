@@ -2997,9 +2997,13 @@ mod tests {
         let mut out = Vec::new();
         let mut inner = vec![0u8; 60];
         inner[0] = 0x45;
-        while out.len() < 5 {
+        for _ in 0..100 {
+            if out.len() >= 5 {
+                break;
+            }
             a.on_tun_into(&inner, 60, &mut out);
         }
+        assert!(out.len() >= 5, "sending produces datagrams");
         assert_eq!(feed_report(&mut a, &mut b, 1_999, vec![1_990], 70), 2);
     }
 
