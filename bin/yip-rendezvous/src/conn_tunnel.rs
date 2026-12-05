@@ -73,7 +73,7 @@ pub async fn run_tunnel<St>(
     // The routes map holds the only `Sender`: if this entry is replaced (the
     // node reconnected) or removed (its network was dropped), `rx` closes and
     // this tunnel ends. `route_id` identifies our entry at exit.
-    let route = TunnelRoute::new(network, tx);
+    let route = TunnelRoute::new(tx);
     let route_id = route.id;
     cfg.routes.lock().await.insert((network, node), route);
 
@@ -256,7 +256,7 @@ mod tests {
         cfg.routes
             .lock()
             .await
-            .insert((None, b), TunnelRoute::new(None, tx));
+            .insert((None, b), TunnelRoute::new(tx));
 
         // A's RelaySend, pre-framed, sitting in the "prefix" buffer.
         let mut prefix = framed(
@@ -326,7 +326,7 @@ mod tests {
         cfg.routes
             .lock()
             .await
-            .insert((None, b), TunnelRoute::new(None, tx));
+            .insert((None, b), TunnelRoute::new(tx));
 
         // Test with 0 replenish rate to test exact quota enforcement deterministically under high CPU load
         let mut limiter = FrameRateLimiter::new(1000.0, 0.0);
@@ -367,7 +367,7 @@ mod tests {
         cfg.routes
             .lock()
             .await
-            .insert((None, b), TunnelRoute::new(None, tx));
+            .insert((None, b), TunnelRoute::new(tx));
 
         // FrameRateLimiter with no replenishment so violations accumulate deterministically
         let mut limiter = FrameRateLimiter::new(100.0, 0.0);
@@ -404,7 +404,7 @@ mod tests {
         cfg.routes
             .lock()
             .await
-            .insert((None, x), TunnelRoute::new(None, tx1));
+            .insert((None, x), TunnelRoute::new(tx1));
 
         // X reconnects: a new task registers a fresh sender, overwriting the
         // map entry before the old task's exit path runs.
@@ -412,7 +412,7 @@ mod tests {
         cfg.routes
             .lock()
             .await
-            .insert((None, x), TunnelRoute::new(None, tx2.clone()));
+            .insert((None, x), TunnelRoute::new(tx2.clone()));
 
         // Simulate the OLD task's exit-removal logic: only remove if the map
         // still holds *our* sender.
@@ -555,11 +555,11 @@ mod tests {
         cfg.routes
             .lock()
             .await
-            .insert((Some(net_a), dst_a), TunnelRoute::new(Some(net_a), tx_a));
+            .insert((Some(net_a), dst_a), TunnelRoute::new(tx_a));
         cfg.routes
             .lock()
             .await
-            .insert((Some(net_b), dst_b), TunnelRoute::new(Some(net_b), tx_b));
+            .insert((Some(net_b), dst_b), TunnelRoute::new(tx_b));
 
         let send = |dst| Message::RelaySend {
             src: node_id(&[3u8; 32]),
@@ -584,7 +584,7 @@ mod tests {
         cfg.routes
             .lock()
             .await
-            .insert((Some(net_b), dst_a), TunnelRoute::new(Some(net_b), tx_b2));
+            .insert((Some(net_b), dst_a), TunnelRoute::new(tx_b2));
         route(send(dst_a), &cfg, Some(net_a)).await;
         route(send(dst_a), &cfg, Some(net_b)).await;
         assert!(rx_a.try_recv().is_ok(), "A's member still reaches A's node");

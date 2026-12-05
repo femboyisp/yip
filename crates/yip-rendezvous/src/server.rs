@@ -20,8 +20,39 @@ pub const REGISTRATION_SKEW_SECS: u64 = 300;
 
 /// Registration lifetime; clients refresh well within this.
 pub const REG_TTL_MS: u64 = 60_000;
-/// Hard cap on concurrent registrations (memory bound).
+/// Default cap on concurrent registrations (memory bound); see [`Limits`].
 pub const MAX_REGISTRATIONS: usize = 65_536;
+/// Default cap on live registrations in one network; see [`Limits`].
+pub const MAX_PER_NETWORK: usize = 8_192;
+/// Default cap on networks a multi-network relay serves; see [`Limits`].
+pub const MAX_NETWORKS: usize = 100_000;
+
+/// Capacity limits. Every limit refuses something NEW (a node id, a network);
+/// none ever evicts a live registration, and refreshes of existing
+/// registrations always pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// All live registrations together.
+    pub max_registrations: usize,
+    /// Live registrations within one network, so a network's CA holder
+    /// cannot fill the relay and lock every other network out.
+    pub max_per_network: usize,
+    /// Live unsigned registrations together (they share one scope).
+    pub max_unsigned: usize,
+    /// Networks with roots configured.
+    pub max_networks: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_registrations: MAX_REGISTRATIONS,
+            max_per_network: MAX_PER_NETWORK,
+            max_unsigned: MAX_REGISTRATIONS,
+            max_networks: MAX_NETWORKS,
+        }
+    }
+}
 /// Hard cap on distinct source addresses tracked for rate limiting (memory
 /// bound). Set to 2x `MAX_REGISTRATIONS` as generous headroom for legitimate
 /// distinct sources (registered peers plus in-flight lookups/relays from
@@ -39,8 +70,13 @@ struct Reg {
     /// The signed directory record backing this registration, when it
     /// arrived via `RegisterSigned` and verified. `None` for a legacy
     /// unsigned `Register` (rootless servers only) — `Lookup` then serves
-    /// `record: None` in `PeerInfo`, same as before this task.
-    record: Option<Record>,
+    /// `record: None` in `PeerInfo`, same as before this task. Boxed so an
+    /// unsigned registration does not carry a record-sized hole.
+    record: Option<Box<Record>>,
+    /// The roots generation `record.cert` was CA-verified under (0 for
+    /// none). A refresh carrying the identical cert under the same
+    /// generation skips the CA signature check (see `verify_registration`).
+    roots_gen: u64,
 }
 
 /// Registrations are keyed by the network a verified `RegisterSigned` proved
@@ -49,6 +85,26 @@ struct Reg {
 /// the same id: keying by network keeps that from displacing the real member
 /// in its own network.
 type RegKey = (Option<[u8; 16]>, NodeId);
+
+/// Tables at or below this capacity are never shrunk.
+const SHRINK_MIN_CAPACITY: usize = 1024;
+
+/// The capacity to shrink a table to, if `len` uses under a quarter of a
+/// non-trivial `capacity`: twice `len`, but at least half the minimum.
+fn sparse_shrink_target(len: usize, capacity: usize) -> Option<usize> {
+    if capacity > SHRINK_MIN_CAPACITY && len.saturating_mul(4) < capacity {
+        Some(len.saturating_mul(2).max(SHRINK_MIN_CAPACITY / 2))
+    } else {
+        None
+    }
+}
+
+/// Shrink `map` when it is using under a quarter of a non-trivial capacity.
+fn shrink_if_sparse<K: std::hash::Hash + Eq, V>(map: &mut HashMap<K, V>) {
+    if let Some(target) = sparse_shrink_target(map.len(), map.capacity()) {
+        map.shrink_to(target);
+    }
+}
 
 /// Who is asking, as far as the server can tell from the source address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +146,10 @@ pub struct RendezvousServer {
     /// against the entry for its own CA-signed `cert.network_id`; a record
     /// for a network with no entry is dropped.
     roots: HashMap<[u8; 16], Vec<[u8; 32]>>,
+    /// Per network, a generation that changes whenever its CA keys change,
+    /// so certs verified under old keys are re-verified.
+    roots_gen: HashMap<[u8; 16], u64>,
+    next_roots_gen: u64,
     /// Mesh mode, fixed at construction: the TLS front then requires signed
     /// registrations. Deliberately NOT derived from `roots` being non-empty,
     /// so a relay never changes mode as networks are added or removed.
@@ -106,6 +166,9 @@ pub struct RendezvousServer {
     /// during a migration. Unsigned and signed registrations never see each
     /// other.
     allow_unsigned: bool,
+    limits: Limits,
+    /// Live registrations per scope (`None` = unsigned), for the quotas.
+    counts: HashMap<Option<[u8; 16]>, usize>,
 }
 
 impl RendezvousServer {
@@ -118,11 +181,32 @@ impl RendezvousServer {
             tls_seen: HashMap::new(),
             forwarded: Arc::new(AtomicU64::new(0)),
             roots: HashMap::new(),
+            roots_gen: HashMap::new(),
+            next_roots_gen: 1,
             rooted: false,
             legacy_single: None,
             addr_index: HashMap::new(),
             allow_unsigned: false,
+            limits: Limits::default(),
+            counts: HashMap::new(),
         }
+    }
+
+    /// Replace the capacity limits (see [`Limits`]). Takes effect for new
+    /// registrations and networks; nothing already live is evicted.
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// Live registrations in `network_id` (`None`: unsigned), counting any
+    /// that expired since the last [`sweep`](Self::sweep).
+    pub fn registrations_in(&self, network_id: Option<[u8; 16]>) -> usize {
+        self.counts.get(&network_id).copied().unwrap_or(0)
     }
 
     /// A rootless server that accepts unsigned registrations. Whoever registers a
@@ -138,14 +222,13 @@ impl RendezvousServer {
     /// against `ca_pubkeys`/`network_id`, and legacy unsigned `Register` is
     /// dropped (see [`roots_cfg`](Self::roots_cfg)).
     pub fn new_with_roots(now_ms: u64, ca_pubkeys: Vec<[u8; 32]>, network_id: [u8; 16]) -> Self {
-        let mut roots = HashMap::new();
-        roots.insert(network_id, ca_pubkeys.clone());
-        Self {
-            roots,
+        let mut s = Self {
             rooted: true,
-            legacy_single: Some((ca_pubkeys, network_id)),
+            legacy_single: Some((ca_pubkeys.clone(), network_id)),
             ..Self::new(now_ms)
-        }
+        };
+        s.insert_roots(network_id, ca_pubkeys);
+        s
     }
 
     /// A rooted server for many networks at once (one shared relay). Each
@@ -159,11 +242,23 @@ impl RendezvousServer {
         roots: HashMap<[u8; 16], Vec<[u8; 32]>>,
         allow_unsigned: bool,
     ) -> Self {
-        Self {
-            roots,
+        let mut s = Self {
             rooted: true,
             allow_unsigned,
             ..Self::new(now_ms)
+        };
+        for (network_id, ca_pubkeys) in roots {
+            s.insert_roots(network_id, ca_pubkeys);
+        }
+        s
+    }
+
+    /// Store `network_id`'s keys, starting a new generation if they changed.
+    fn insert_roots(&mut self, network_id: [u8; 16], ca_pubkeys: Vec<[u8; 32]>) {
+        if self.roots.get(&network_id) != Some(&ca_pubkeys) {
+            self.roots_gen.insert(network_id, self.next_roots_gen);
+            self.next_roots_gen += 1;
+            self.roots.insert(network_id, ca_pubkeys);
         }
     }
 
@@ -188,14 +283,22 @@ impl RendezvousServer {
     /// Add a network, or replace its trusted CA keys. Registrations already
     /// accepted stay until they expire or re-register; the new keys apply
     /// to every `RegisterSigned` from now on.
-    pub fn set_network_roots(&mut self, network_id: [u8; 16], ca_pubkeys: Vec<[u8; 32]>) {
-        self.roots.insert(network_id, ca_pubkeys);
+    /// Returns false, changing nothing, when adding a NEW network would exceed
+    /// [`Limits::max_networks`]; replacing an existing network always works.
+    pub fn set_network_roots(&mut self, network_id: [u8; 16], ca_pubkeys: Vec<[u8; 32]>) -> bool {
+        if !self.roots.contains_key(&network_id) && self.roots.len() >= self.limits.max_networks {
+            return false;
+        }
+        self.insert_roots(network_id, ca_pubkeys);
+        true
     }
 
     /// Stop serving `network_id`: forget its roots and evict every
     /// registration in it. Returns how many registrations were evicted.
     pub fn remove_network(&mut self, network_id: &[u8; 16]) -> usize {
         self.roots.remove(network_id);
+        self.roots_gen.remove(network_id);
+        self.counts.remove(&Some(*network_id));
         let before = self.regs.len();
         self.regs.retain(|key, _| key.0 != Some(*network_id));
         let regs = &self.regs;
@@ -253,6 +356,16 @@ impl RendezvousServer {
     /// Verifies a `RegisterSigned` record's cert, signature, network ID, and
     /// sequence freshness window against this server's `roots_cfg`.
     pub fn verify_signed_record(&self, record: &Record, now_secs: u64) -> bool {
+        self.verify_registration(record, now_secs, false)
+    }
+
+    /// `verify_signed_record`, optionally trusting the cert's CA signature
+    /// (`known_cert`): only when the caller found this exact cert, CA
+    /// signature included, already accepted under the network's current
+    /// roots generation. The record signature (which itself covers the
+    /// whole cert), validity window, network and node-id binding are always
+    /// checked. Halves the signature checks for steady-state refreshes.
+    fn verify_registration(&self, record: &Record, now_secs: u64, known_cert: bool) -> bool {
         // Pick the roots by the network the CA signed into the cert: a record
         // for network A can only verify under A's CA keys, and `verify` checks
         // `cert.network_id` against this same id.
@@ -260,10 +373,12 @@ impl RendezvousServer {
         let Some(ca_pubkeys) = self.roots.get(&network_id) else {
             return false;
         };
-        if record
-            .verify(ca_pubkeys, &network_id, now_secs, REGISTRATION_SKEW_SECS)
-            .is_err()
-        {
+        let verified = if known_cert {
+            record.verify_with_known_cert(&network_id, now_secs, REGISTRATION_SKEW_SECS)
+        } else {
+            record.verify(ca_pubkeys, &network_id, now_secs, REGISTRATION_SKEW_SECS)
+        };
+        if verified.is_err() {
             return false;
         }
         let now_wall_ms = now_secs.saturating_mul(1000);
@@ -282,7 +397,8 @@ impl RendezvousServer {
         // Actively-tracked sources are never evicted mid-window by this
         // guard, and `sweep` continuously frees entries whose window has
         // aged out, so capacity is self-healing under normal load.
-        if self.rates.len() >= MAX_RATE_ENTRIES && !self.rates.contains_key(&src) {
+        let max_rates = self.limits.max_registrations.saturating_mul(2);
+        if self.rates.len() >= max_rates && !self.rates.contains_key(&src) {
             return false;
         }
         let r = self.rates.entry(src).or_insert(Rate {
@@ -302,7 +418,19 @@ impl RendezvousServer {
 
     /// Evict expired registrations. Call on a timer from the socket loop.
     pub fn sweep(&mut self, now_ms: u64) {
-        self.regs.retain(|_, reg| reg.expiry_ms > now_ms);
+        let counts = &mut self.counts;
+        self.regs.retain(|key, reg| {
+            let keep = reg.expiry_ms > now_ms;
+            if !keep {
+                if let Some(n) = counts.get_mut(&key.0) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        counts.remove(&key.0);
+                    }
+                }
+            }
+            keep
+        });
         let regs = &self.regs;
         self.addr_index
             .retain(|addr, key| regs.get(key).is_some_and(|r| r.addr == *addr));
@@ -311,6 +439,13 @@ impl RendezvousServer {
             .retain(|_, r| now_ms.saturating_sub(r.window_start_ms) < RATE_WINDOW_MS);
         // Same 60 s horizon as `regs`, so `tls_seen` is equally bounded.
         self.tls_seen.retain(|_, s| s.expiry_ms > now_ms);
+        // Give memory back after a burst (e.g. every node re-registering
+        // after a restart): a table at under a quarter of its capacity is
+        // shrunk to twice its size. Small tables are left alone.
+        shrink_if_sparse(&mut self.regs);
+        shrink_if_sparse(&mut self.addr_index);
+        shrink_if_sparse(&mut self.rates);
+        shrink_if_sparse(&mut self.tls_seen);
     }
 
     /// Register `node` iff the message is fresh: a first-seen/expired node, or a
@@ -364,8 +499,20 @@ impl RendezvousServer {
                 }
             }
         }
-        if self.regs.len() >= MAX_REGISTRATIONS && !self.regs.contains_key(&key) {
-            return false; // at capacity; refuse a brand-new id
+        let is_new = !self.regs.contains_key(&key);
+        if is_new {
+            // At capacity: refuse a brand-new id, never evict a live one.
+            let quota = if key.0.is_some() {
+                self.limits.max_per_network
+            } else {
+                self.limits.max_unsigned
+            };
+            if self.regs.len() >= self.limits.max_registrations
+                || self.registrations_in(key.0) >= quota
+            {
+                return false;
+            }
+            *self.counts.entry(key.0).or_insert(0) += 1;
         }
         // Roaming: drop the index entry for the address this registration
         // is leaving, so `addr_index` stays bounded by `regs`.
@@ -389,6 +536,7 @@ impl RendezvousServer {
                 // verified registration rather than lingering from a
                 // previous one.
                 record: None,
+                roots_gen: 0,
             },
         );
         true
@@ -480,14 +628,24 @@ impl RendezvousServer {
                 Vec::new()
             }
             Message::RegisterSigned { record } => {
-                if !self.verify_signed_record(&record, now_secs) {
+                let network_id = record.cert.network_id;
+                let key = (Some(network_id), record.node_id);
+                let roots_gen = self.roots_gen.get(&network_id).copied().unwrap_or(0);
+                // A network without roots has generation 0, which no stored
+                // registration carries, and fails verification anyway.
+                let known_cert = self.regs.get(&key).is_some_and(|r| {
+                    r.roots_gen == roots_gen
+                        && r.record
+                            .as_deref()
+                            .is_some_and(|old| old.cert == record.cert)
+                });
+                if !self.verify_registration(&record, now_secs, known_cert) {
                     return Vec::new();
                 }
-
-                let key = (Some(record.cert.network_id), record.node_id);
                 if self.register_if_fresh_inner(key, record.seq, src, now_ms, true) {
                     if let Some(reg) = self.regs.get_mut(&key) {
-                        reg.record = Some(record);
+                        reg.record = Some(Box::new(record));
+                        reg.roots_gen = roots_gen;
                     }
                 }
                 Vec::new()
@@ -504,7 +662,7 @@ impl RendezvousServer {
                             Message::PeerInfo {
                                 node,
                                 reflexive: peer_addr,
-                                record: reg.record.clone(),
+                                record: reg.record.as_deref().cloned(),
                             },
                         )];
                         // Tell the looked-up peer to punch back toward the requester.
@@ -1897,6 +2055,301 @@ mod tests {
                 }
             )]
         );
+    }
+
+    // ── #385: limits ──
+
+    fn small_limits() -> Limits {
+        Limits {
+            max_registrations: 6,
+            max_per_network: 2,
+            max_unsigned: 2,
+            max_networks: 2,
+        }
+    }
+
+    fn register_signed(
+        s: &mut RendezvousServer,
+        ca: u8,
+        net: [u8; 16],
+        member: u8,
+        seq: u64,
+        now: u64,
+    ) -> NodeId {
+        let (_, rec) = member_of(ca, net, member, seq);
+        let node = rec.node_id;
+        let src = SocketAddr::from(([198, 51, 100, member], 1000));
+        s.handle(src, Message::RegisterSigned { record: rec }, now, 0);
+        node
+    }
+
+    #[test]
+    fn a_full_network_cannot_lock_out_other_networks() {
+        let (ca_a, _) = member_of(1, NET_A, 1, 1);
+        let (ca_b, _) = member_of(2, NET_B, 1, 1);
+        let roots = HashMap::from([(NET_A, vec![ca_a]), (NET_B, vec![ca_b])]);
+        let mut s =
+            RendezvousServer::new_multi_network(0, roots, false).with_limits(small_limits());
+        let a1 = register_signed(&mut s, 1, NET_A, 11, 1, 0);
+        register_signed(&mut s, 1, NET_A, 12, 1, 0);
+        let a3 = register_signed(&mut s, 1, NET_A, 13, 1, 0);
+        assert_eq!(s.registrations_in(Some(NET_A)), 2, "quota caps network A");
+        assert!(!s.is_registered(&a3, 1));
+        let b1 = register_signed(&mut s, 2, NET_B, 21, 1, 0);
+        assert!(s.is_registered(&b1, 1), "network B still registers");
+        // A refresh of an existing member at quota always passes.
+        register_signed(&mut s, 1, NET_A, 11, 2, 30_000);
+        assert!(
+            s.is_registered(&a1, REG_TTL_MS + 1),
+            "refresh extended the registration"
+        );
+    }
+
+    #[test]
+    fn total_and_unsigned_caps_refuse_new_ids_only() {
+        let mut s = RendezvousServer::new_unsigned(0).with_limits(Limits {
+            max_registrations: 3,
+            max_unsigned: 2,
+            ..Limits::default()
+        });
+        let ids: Vec<NodeId> = (1..=3u8).map(|i| node_id(&[i; 32])).collect();
+        for (i, id) in ids.iter().enumerate() {
+            let src = SocketAddr::from(([192, 0, 2, u8::try_from(i).unwrap()], 1));
+            s.handle(
+                src,
+                Message::Register {
+                    node: *id,
+                    counter: 1,
+                },
+                0,
+                0,
+            );
+        }
+        assert_eq!(s.registrations_in(None), 2);
+        assert!(
+            !s.is_registered(&ids[2], 1),
+            "unsigned quota refuses the third"
+        );
+        // Existing ids still refresh.
+        let src0 = SocketAddr::from(([192, 0, 2, 0], 1));
+        assert!(s.register_if_fresh(ids[0], 2, src0, 1));
+
+        let mut t = RendezvousServer::new_unsigned(0).with_limits(Limits {
+            max_registrations: 1,
+            ..Limits::default()
+        });
+        assert!(t.register_if_fresh(ids[0], 1, src0, 0));
+        assert!(!t.register_if_fresh(ids[1], 1, SocketAddr::from(([192, 0, 2, 9], 1)), 0));
+        assert_eq!(t.limits().max_registrations, 1);
+    }
+
+    #[test]
+    fn expiry_and_network_removal_free_quota() {
+        let (ca_a, _) = member_of(1, NET_A, 1, 1);
+        let roots = HashMap::from([(NET_A, vec![ca_a])]);
+        let mut s =
+            RendezvousServer::new_multi_network(0, roots, false).with_limits(small_limits());
+        register_signed(&mut s, 1, NET_A, 11, 1, 0);
+        register_signed(&mut s, 1, NET_A, 12, 1, 0);
+        // Still counted until swept.
+        let late = register_signed(&mut s, 1, NET_A, 13, 1, REG_TTL_MS + 1);
+        assert!(!s.is_registered(&late, REG_TTL_MS + 2));
+        s.sweep(REG_TTL_MS + 1);
+        assert_eq!(s.registrations_in(Some(NET_A)), 0);
+        let late = register_signed(&mut s, 1, NET_A, 13, 2, REG_TTL_MS + 2);
+        assert!(s.is_registered(&late, REG_TTL_MS + 3));
+        assert_eq!(s.registrations_in(Some(NET_A)), 1);
+        // A partial sweep only uncounts what expired.
+        register_signed(&mut s, 1, NET_A, 14, 2, REG_TTL_MS + 50);
+        s.sweep(2 * REG_TTL_MS + 3);
+        assert_eq!(s.registrations_in(Some(NET_A)), 1);
+        s.remove_network(&NET_A);
+        assert_eq!(s.registrations_in(Some(NET_A)), 0);
+    }
+
+    #[test]
+    fn max_networks_refuses_new_networks_but_allows_key_rotation() {
+        let mut s = RendezvousServer::new_multi_network(0, HashMap::new(), false)
+            .with_limits(small_limits());
+        assert!(s.set_network_roots([1; 16], vec![[1; 32]]));
+        assert!(s.set_network_roots([2; 16], vec![[2; 32]]));
+        assert!(
+            !s.set_network_roots([3; 16], vec![[3; 32]]),
+            "third network refused"
+        );
+        assert_eq!(s.network_ids(), vec![[1; 16], [2; 16]]);
+        assert!(
+            s.set_network_roots([2; 16], vec![[9; 32]]),
+            "rotating keys always works"
+        );
+        assert_eq!(s.network_roots(&[2; 16]), Some(&[[9u8; 32]][..]));
+        s.remove_network(&[1; 16]);
+        assert!(
+            s.set_network_roots([3; 16], vec![[3; 32]]),
+            "room after a removal"
+        );
+    }
+
+    #[test]
+    fn sweep_gives_back_memory_after_a_burst() {
+        let mut s = RendezvousServer::new_unsigned(0);
+        for i in 0..20_000u32 {
+            s.handle(synth_addr(i), Message::Lookup { node: [0; 16] }, 0, 0);
+        }
+        let burst = s.rates.capacity();
+        assert!(burst >= 20_000);
+        s.sweep(RATE_WINDOW_MS + 1);
+        assert!(s.rates.is_empty());
+        assert!(
+            s.rates.capacity() < burst / 4,
+            "capacity {} after sweep",
+            s.rates.capacity()
+        );
+        assert_eq!(
+            sparse_shrink_target(0, 1024),
+            None,
+            "at the minimum: left alone"
+        );
+        assert_eq!(sparse_shrink_target(0, 1025), Some(512));
+        assert_eq!(sparse_shrink_target(256, 1025), Some(512));
+        assert_eq!(
+            sparse_shrink_target(257, 1028),
+            None,
+            "exactly a quarter is not sparse"
+        );
+        assert_eq!(sparse_shrink_target(256, 1028), Some(512));
+        assert_eq!(sparse_shrink_target(300, 2000), Some(600));
+        assert_eq!(sparse_shrink_target(1000, 4000), None);
+        assert_eq!(sparse_shrink_target(999, 4000), Some(1998));
+        // A small table is left alone.
+        let mut small = HashMap::with_capacity(500);
+        small.insert(1u8, ());
+        let cap = small.capacity();
+        shrink_if_sparse(&mut small);
+        assert_eq!(small.capacity(), cap);
+        // A busy table is left alone.
+        let mut busy: HashMap<u32, ()> = (0..3000).map(|i| (i, ())).collect();
+        let cap = busy.capacity();
+        shrink_if_sparse(&mut busy);
+        assert_eq!(busy.capacity(), cap);
+    }
+
+    /// Where a lookup from a fellow member of `net` sends you for `node`.
+    fn reflexive_of(
+        s: &mut RendezvousServer,
+        asker: SocketAddr,
+        node: NodeId,
+        now: u64,
+    ) -> Option<SocketAddr> {
+        s.handle(asker, Message::Lookup { node }, now, 0)
+            .into_iter()
+            .find_map(|(_, m)| match m {
+                Message::PeerInfo { reflexive, .. } => Some(reflexive),
+                _ => None,
+            })
+    }
+
+    fn cache_relay() -> (RendezvousServer, Record, SocketAddr, SocketAddr) {
+        let (ca_a, rec) = member_of(1, NET_A, 11, 1);
+        let roots = HashMap::from([(NET_A, vec![ca_a])]);
+        let mut s = RendezvousServer::new_multi_network(0, roots, false);
+        let src = addr("198.51.100.1:1000");
+        s.handle(
+            src,
+            Message::RegisterSigned {
+                record: rec.clone(),
+            },
+            0,
+            0,
+        );
+        let asker = addr("198.51.100.2:2000");
+        let (_, peer) = member_of(1, NET_A, 12, 1);
+        s.handle(asker, Message::RegisterSigned { record: peer }, 0, 0);
+        (s, rec, src, asker)
+    }
+
+    #[test]
+    fn refresh_with_the_same_cert_roams_on_the_fast_path() {
+        let (mut s, rec, _, asker) = cache_relay();
+        let (_, again) = member_of(1, NET_A, 11, 2);
+        assert_eq!(again.cert, rec.cert);
+        let moved = addr("198.51.100.9:9000");
+        s.handle(moved, Message::RegisterSigned { record: again }, 1, 0);
+        assert_eq!(reflexive_of(&mut s, asker, rec.node_id, 2), Some(moved));
+    }
+
+    #[test]
+    fn rotated_roots_force_a_full_reverify_of_a_cached_cert() {
+        let (mut s, rec, src, asker) = cache_relay();
+        let (ca_new, _) = member_of(9, NET_A, 1, 1);
+        assert!(s.set_network_roots(NET_A, vec![ca_new]));
+        // Same cert as before, now signed by a CA the network no longer trusts.
+        let (_, again) = member_of(1, NET_A, 11, 2);
+        s.handle(
+            addr("198.51.100.9:9000"),
+            Message::RegisterSigned { record: again },
+            1,
+            0,
+        );
+        assert_eq!(
+            reflexive_of(&mut s, asker, rec.node_id, 2),
+            Some(src),
+            "rejected, not moved"
+        );
+    }
+
+    #[test]
+    fn a_different_cert_is_always_fully_verified() {
+        let (mut s, rec, src, asker) = cache_relay();
+        // Same member keys, but a cert the CA never signed.
+        let member_sign = SigningKey::from_bytes(&[11; 32]);
+        let mut forged = rec.cert.clone();
+        forged.not_after = u64::MAX - 1;
+        forged.ca_sig = [7u8; 64];
+        let rec2 = build_signed_record(forged, vec![], 2, &member_sign.to_bytes());
+        assert_eq!(rec2.node_id, rec.node_id);
+        s.handle(
+            addr("198.51.100.9:9000"),
+            Message::RegisterSigned { record: rec2 },
+            1,
+            0,
+        );
+        assert_eq!(
+            reflexive_of(&mut s, asker, rec.node_id, 2),
+            Some(src),
+            "forged cert rejected"
+        );
+    }
+
+    #[test]
+    fn roots_generation_changes_only_when_keys_change() {
+        let mut s = RendezvousServer::new_with_roots(0, vec![[1; 32]], NET_A);
+        let g0 = s.roots_gen[&NET_A];
+        assert!(s.set_network_roots(NET_A, vec![[1; 32]]));
+        assert_eq!(s.roots_gen[&NET_A], g0, "same keys keep the generation");
+        assert!(s.set_network_roots(NET_A, vec![[2; 32]]));
+        let g1 = s.roots_gen[&NET_A];
+        assert_ne!(g1, g0);
+        assert!(s.set_network_roots(NET_B, vec![[1; 32]]));
+        assert_ne!(
+            s.roots_gen[&NET_B], g1,
+            "every network gets its own generation"
+        );
+        s.remove_network(&NET_A);
+        assert!(!s.roots_gen.contains_key(&NET_A));
+    }
+
+    #[test]
+    fn rate_tracking_scales_with_the_registration_limit() {
+        let mut s = RendezvousServer::new_unsigned(0).with_limits(Limits {
+            max_registrations: 2,
+            ..Limits::default()
+        });
+        for i in 0..5u8 {
+            let src = SocketAddr::from(([203, 0, 113, i], 1));
+            s.handle(src, Message::Lookup { node: [0; 16] }, 0, 0);
+        }
+        assert_eq!(s.rates.len(), 4, "2 x max_registrations sources tracked");
     }
 
     #[test]

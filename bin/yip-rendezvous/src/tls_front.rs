@@ -68,9 +68,8 @@ pub struct RealityCfg {
     pub replay: Arc<crate::reality_replay::ReplayGuard>,
 }
 
-/// A TLS-connected relay peer's delivery channel, tagged with the network its
-/// verified `RegisterSigned` proved membership of (`None` for a rootless
-/// `RegisterAuth` peer). Relays only cross between routes whose networks match.
+/// A TLS-connected relay peer's delivery channel. Its network is part of the
+/// [`RouteKey`], so relays only cross between peers of the same network.
 ///
 /// The map entry holds the only `Sender` for the tunnel's channel, so removing
 /// the entry (a newer connection for the same node replaced it, or its
@@ -88,16 +87,14 @@ pub type RouteKey = (Option<[u8; 16]>, yip_rendezvous::NodeId);
 
 #[derive(Debug, Clone)]
 pub struct TunnelRoute {
-    pub network: Option<[u8; 16]>,
     pub tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     pub id: u64,
 }
 
 impl TunnelRoute {
-    pub fn new(network: Option<[u8; 16]>, tx: tokio::sync::mpsc::Sender<Vec<u8>>) -> Self {
+    pub fn new(tx: tokio::sync::mpsc::Sender<Vec<u8>>) -> Self {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
-            network,
             tx,
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
