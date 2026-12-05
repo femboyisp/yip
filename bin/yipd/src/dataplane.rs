@@ -2573,6 +2573,34 @@ mod tests {
     }
 
     #[test]
+    fn sent_log_reserves_its_bound_on_the_first_insert() {
+        let mut log = SentLog::new(64);
+        assert_eq!(log.order.capacity(), 0, "an idle session holds no log");
+        assert_eq!(log.bare.capacity(), 0);
+        log.insert(1, FlowClass::Bulk, 100);
+        assert!(log.order.capacity() >= 64);
+        assert!(log.bare.capacity() >= 64);
+        assert!(log.map.capacity() >= 64);
+        let cap = log.order.capacity();
+        for c in 2..200 {
+            log.insert(c, FlowClass::Bulk, 100);
+        }
+        assert_eq!(log.order.capacity(), cap, "bounded, no regrowth");
+    }
+
+    #[test]
+    fn warm_drained_sizes_every_buffer_once() {
+        let mut bufs: Vec<Vec<u8>> = (0..4).map(|_| Vec::new()).collect();
+        warm_drained(&mut bufs);
+        assert!(bufs.iter().all(|b| b.capacity() >= 2048));
+        // Already warm: a buffer that was given back smaller is left alone.
+        bufs[1] = Vec::with_capacity(8);
+        warm_drained(&mut bufs);
+        assert!(bufs[1].capacity() < 2048);
+        warm_drained(&mut []);
+    }
+
+    #[test]
     fn sent_log_count_classes_in_range_works() {
         // 1. Empty log / range
         let mut log = SentLog::new(4);

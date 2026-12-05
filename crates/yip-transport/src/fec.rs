@@ -1075,6 +1075,18 @@ mod tests {
     use crate::FlowClass;
 
     #[test]
+    fn default_arena_is_empty_and_new_is_preallocated() {
+        let lazy = FecScratchArena::default();
+        assert!(lazy.symbols().is_empty());
+        assert_eq!(lazy.repair_shards.len(), 0);
+        let mut grown = FecScratchArena::default();
+        grown.ensure_capacity(3, 100);
+        assert_eq!(grown.symbols().len(), 3);
+        let warm = FecScratchArena::new();
+        assert_eq!(warm.symbols().len(), DEFAULT_MAX_SHARDS);
+    }
+
+    #[test]
     fn source_symbols_are_systematic_raw_data() {
         let params = FlowClass::Default.params();
         let ct = vec![0x5Au8; 1200];

@@ -217,6 +217,14 @@ pub fn is_learnable_source_mac(mac: [u8; 6]) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn new_table_holds_no_storage_until_it_learns() {
+        let table = MacTable::new(4096, 300_000);
+        assert_eq!(table.index.capacity(), 0);
+        assert_eq!(table.nodes.capacity(), 0);
+        assert_eq!(table.free.capacity(), 0);
+    }
+
     const TTL_MS: u64 = 300_000;
 
     fn mac(byte: u8) -> [u8; 6] {

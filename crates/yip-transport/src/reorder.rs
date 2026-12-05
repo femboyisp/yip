@@ -732,6 +732,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reorder_buffers_are_allocated_on_the_first_tcp_packet_only() {
+        let mut buf = ReorderBuffer::new(DEFAULT_REORDER_DEADLINE_MS);
+        assert!(buf.pool.idle.is_empty());
+        assert!(buf.flows.iter().all(|f| f.slots.capacity() == 0));
+        // Not TCP: still nothing.
+        buf.process(&[0u8; 20], false, 1, |_| {});
+        assert!(buf.pool.idle.is_empty());
+        let mut tcp = vec![0u8; 40];
+        tcp[0] = 0x45;
+        tcp[2..4].copy_from_slice(&40u16.to_be_bytes());
+        tcp[9] = 6;
+        tcp[32] = 0x50;
+        tcp[33] = 0x10;
+        buf.process(&tcp, false, 2, |_| {});
+        assert_eq!(buf.pool.idle.len(), PREALLOCATED_BUFFERS);
+        assert!(buf
+            .flows
+            .iter()
+            .all(|f| f.slots.capacity() >= PREALLOCATED_BUFFERS));
+    }
+
+    #[test]
     fn buffer_pool_reuses_buffers_up_to_its_limit() {
         let mut pool = BufferPool::new();
         assert_eq!(pool.idle.len(), 0, "starts empty");

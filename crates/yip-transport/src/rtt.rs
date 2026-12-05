@@ -177,6 +177,23 @@ fn ceil_ms(v: f64) -> u64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn send_history_is_reserved_on_the_first_send_only() {
+        let mut est = RttEstimator::new();
+        assert_eq!(
+            est.send_times.capacity(),
+            0,
+            "an idle estimator holds nothing"
+        );
+        est.on_send(1, 10);
+        let cap = est.send_times.capacity();
+        assert!(cap >= MAX_SEND_TIMES);
+        for c in 2..100 {
+            est.on_send(c, 10 + c);
+        }
+        assert_eq!(est.send_times.capacity(), cap, "no regrowth while sending");
+    }
+
     /// The minimum of the previous window, and where the current window began,
     /// come across too.
     #[test]
