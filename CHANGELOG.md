@@ -30,6 +30,7 @@ All notable changes to this project are documented here, following
   - In L3 mode, packets the host addresses to its own link went to the peer as data: IPv6 router solicitations, multicast listener reports, mDNS, and link-local unicast. Sessions on a normal machine therefore never went idle, so idle feedback suppression, idle tick skipping and idle rekey timing never applied. Every peer also received the host's mDNS names and service announcements.
   - Packets to `fe80::/10`, to interface- or link-scoped IPv6 multicast (`ff00::/16` to `ff02::/16`), to `169.254.0.0/16`, to `224.0.0.0/24` and to `255.255.255.255` are now dropped at the TUN and counted in `yip_tun_link_scoped_dropped_total`. Mesh unicast and wider multicast scopes are unchanged. L2 (TAP) mode carries the whole link, so nothing is filtered there.
   - In a test with each peer behind a real NAT, an idle 5-minute pause sent about 170 datagrams through the NAT instead of about 820.
+  - A peer configured with only a direct endpoint now handshakes when the first real packet needs it, as with WireGuard. Before, the router solicitation the kernel sends when `yip0` comes up started that handshake at startup by accident.
 - **About 1.9 MB of Memory per Peer Session (`bin/yipd`, `crates/yip-transport`).**
   - Every established session preallocated worst-case buffers whether or not it carried traffic:
     - a 256-shard FEC scratch arena (about 1 MB per encoder);
