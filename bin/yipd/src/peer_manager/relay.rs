@@ -260,7 +260,7 @@ impl PeerManager {
                 if !self.is_root(remote_static)
                     && !self.responder_cert_ok(initiator_cert, remote_static)
                 {
-                    self.drop_session(idx);
+                    self.drop_session(idx, now_ms);
                     return DispatchOut::None;
                 }
                 // #34/#36: a direct-established (relay==false) peer receiving a
@@ -817,7 +817,7 @@ mod tests {
         // Drop the session: reverts to Idle, evicts by_tag — but
         // `last_accepted_init_ts` (and `relay`) are in-memory and survive
         // (never reset by `drop_session`), same as the direct-path sibling.
-        pm.drop_session(0);
+        pm.drop_session(0, 0);
         assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
         assert_eq!(pm.peers[0].last_accepted_init_ts, Some(t1));
 
@@ -1493,7 +1493,7 @@ mod tests {
         assert!(pm.peers[0].relay);
 
         // Session dropped (revocation / sweep); the peer stays tabled, Idle.
-        pm.drop_session(0);
+        pm.drop_session(0, 0);
         assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
 
         // A fresh relayed cold-start Init carrying an EXPIRED cert.
