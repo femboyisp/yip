@@ -20,9 +20,9 @@ pub use handshake::{
     X25519_PUBLIC_KEY_LEN,
 };
 pub use session::{
-    noise_nonce, rekey_control_key, rekey_transport_key, split_wire_counter,
-    ChaCha20Poly1305Cipher, ReplayProfile, ReplayWindow, Sealed, Session, SessionPair,
-    SharedReplay, PHASE_BIT, REPLAY_WINDOW_BITS, REPLAY_WINDOW_BITS_HIGH_THROUGHPUT,
+    noise_nonce, rekey_control_key, rekey_control_key_mixed, rekey_transport_key,
+    split_wire_counter, ChaCha20Poly1305Cipher, ReplayProfile, ReplayWindow, Sealed, Session,
+    SessionPair, SharedReplay, PHASE_BIT, REPLAY_WINDOW_BITS, REPLAY_WINDOW_BITS_HIGH_THROUGHPUT,
     REPLAY_WINDOW_BITS_STANDARD, REPLAY_WORDS, REPLAY_WORDS_HIGH_THROUGHPUT, REPLAY_WORDS_STANDARD,
 };
 pub use symmetric::SymmetricState;
@@ -1193,6 +1193,21 @@ mod tests {
         assert_ne!(rekey_control_key(&k), rekey_transport_key(&k));
         assert_eq!(rekey_control_key(&k), rekey_control_key(&k));
         assert_eq!(rekey_transport_key(&k), rekey_transport_key(&k));
+    }
+
+    #[test]
+    fn mixed_control_step_depends_on_the_data_key() {
+        let ctrl = [0x5au8; 32];
+        let (d1, d2) = ([0x11u8; 32], [0x22u8; 32]);
+        let mixed = rekey_control_key_mixed(&ctrl, &d1);
+        assert_ne!(mixed, rekey_control_key(&ctrl), "not the plain step");
+        assert_ne!(
+            mixed,
+            rekey_control_key_mixed(&ctrl, &d2),
+            "depends on data"
+        );
+        assert_ne!(mixed, rekey_control_key_mixed(&d1, &d1), "depends on ctrl");
+        assert_eq!(mixed, rekey_control_key_mixed(&ctrl, &d1));
     }
 
     #[test]

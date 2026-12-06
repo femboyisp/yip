@@ -4576,6 +4576,116 @@ fn late_capability_jumps_to_the_clock_step() {
     assert_eq!(dp.ratchet_step(late + 1), 3);
 }
 
+/// Exchange capabilities on a fresh pair, as idle peers do on keepalives.
+fn ratcheting_pm_pair() -> (
+    PeerManager,
+    PeerManager,
+    SocketAddr,
+    SocketAddr,
+    yip_crypto::Keypair,
+) {
+    let (mut a, mut b, ep_a, ep_b, _, kp_b) = established_pm_pair(u64::MAX);
+    for t in [10, 20, 30, 40] {
+        tick_into(&mut a, &mut b, ep_a, t);
+        tick_into(&mut b, &mut a, ep_b, t);
+    }
+    for pm in [&a, &b] {
+        assert!(current_dp(pm).peer_ratchets() && current_dp(pm).peer_acked());
+    }
+    (a, b, ep_a, ep_b, kp_b)
+}
+
+/// R6: from the first step on, a control key cannot be reached from the
+/// `auth_key` that the epoch keeps, as it could be by the plain ratchet.
+#[test]
+fn gossip_keys_after_the_first_step_are_unreachable_from_auth_key() {
+    let (mut a, mut b, _, _, _) = ratcheting_pm_pair();
+    let auth = *current_dp(&a).auth_key();
+    let (init_ctrl, resp_ctrl) = crate::control_codec::derive_control_keys(&auth);
+    let gossip = |pm: &PeerManager, nonce: u64| {
+        current_dp(pm).ctrl_codec.seal(
+            nonce,
+            crate::control_codec::INNER_TYPE_GOSSIP,
+            b"members",
+            0,
+        )
+    };
+    // Someone holding `auth_key` and the plain ratchet, at `step`.
+    let opens_from_auth_key = |dg: &[u8], step: u64| {
+        [(init_ctrl, resp_ctrl), (resp_ctrl, init_ctrl)]
+            .into_iter()
+            .any(|(send, recv)| {
+                let mut codec = crate::control_codec::ControlCodec::new(send, recv);
+                codec.advance_recv_to(step);
+                codec
+                    .open(&mut yip_crypto::ReplayWindow::new(), dg, false)
+                    .is_ok()
+            })
+    };
+    assert!(
+        opens_from_auth_key(&gossip(&a, 1), 0),
+        "step 0 is within its reach"
+    );
+
+    let interval =
+        crate::epoch::rekey_interval_for(crate::dataplane::RATCHET_MS, current_dp(&a).conn_tag());
+    let t = interval + 1_000;
+    let _ = a.tick(t);
+    let _ = b.tick(t);
+    assert_eq!(current_dp(&a).ctrl_codec.send_step(), 1);
+    assert_eq!(current_dp(&b).ctrl_codec.recv_step(), 1);
+    let dg = gossip(&a, 2);
+    assert!(!opens_from_auth_key(&dg, 1), "step 1 is not");
+    let (_, payload) = current_dp(&b)
+        .ctrl_codec
+        .open(&mut yip_crypto::ReplayWindow::new(), &dg, false)
+        .expect("the peer opens it");
+    assert_eq!(payload, b"members");
+    // And the other way.
+    let dg = gossip(&b, 3);
+    assert!(!opens_from_auth_key(&dg, 1));
+    assert!(current_dp(&a)
+        .ctrl_codec
+        .open(&mut yip_crypto::ReplayWindow::new(), &dg, false)
+        .is_ok());
+}
+
+/// R7: a responder that hears nothing under the new epoch for a while (the
+/// confirm frame, the first `Capabilities` and what follows are lost)
+/// switches late, but its keys step on a clock that began when it answered.
+#[test]
+fn responder_clock_starts_at_its_response() {
+    const T: u64 = 100_000;
+    const LOST_UNTIL: u64 = T + 30_000;
+    let (mut a, mut b, ep_a, ep_b, kp_b) = ratcheting_pm_pair();
+    let peer_hex: String = kp_b.public.iter().map(|b| format!("{b:02x}")).collect();
+    a.trigger_rekey(&peer_hex, T).expect("rekey");
+    let inits = a.drain_tick_egress();
+    let mut resp = Vec::new();
+    for init in &inits {
+        resp.extend(resp_bytes(&b.on_udp(ep_a, &init.bytes, T + 1)));
+    }
+    let _ = a.on_udp(ep_b, &resp[0], T + 2);
+    let mut now = T + 2;
+    while established_tag(&b, 0) != established_tag(&a, 0) {
+        now += 1_000;
+        assert!(now < T + 120_000, "b never switched");
+        if now < LOST_UNTIL {
+            let _ = a.tick(now);
+        } else {
+            tick_into(&mut a, &mut b, ep_a, now);
+        }
+        let _ = b.tick(now);
+    }
+    assert!(now >= LOST_UNTIL, "b switched late");
+    let started_a = current_dp(&a).created_ms().expect("a's clock");
+    let started_b = current_dp(&b).created_ms().expect("b's clock");
+    assert!(
+        started_a.abs_diff(started_b) <= crate::dataplane::PHASE_GRACE_MS,
+        "a at {started_a}, b at {started_b}"
+    );
+}
+
 /// Every shard's copy of an epoch counts its steps from when shard 0 installed
 /// it, and steps on its own tick.
 #[test]

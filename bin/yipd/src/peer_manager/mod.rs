@@ -2027,7 +2027,7 @@ impl PeerManager {
             } else {
                 // Shards other than 0 never answer an Init, so there is no
                 // handshake to match or resend.
-                epochs.install_next(dp, [0; 32], Vec::new());
+                epochs.install_next(dp, [0; 32], Vec::new(), now_ms);
             }
             epochs.apply_fec_config(&fec_config);
         } else {

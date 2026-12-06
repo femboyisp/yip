@@ -432,6 +432,10 @@ impl PeerManager {
     ///    same round's ts can never be re-accepted. The responder's own
     ///    switch happens later, automatically, inside `EpochSet::inbound_open`
     ///    (Task 1) on the first inbound frame that authenticates under `next`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the handshake-derived values of one rekey Init, plus the time it arrived"
+    )]
     pub(super) fn handle_rekey_init(
         &mut self,
         idx: usize,
@@ -440,8 +444,18 @@ impl PeerManager {
         resp_pkt: Vec<u8>,
         init_ts: [u8; 12],
         init_eph: [u8; 32],
+        now_ms: u64,
     ) -> DispatchOut<'_> {
-        self.rekey_init_core(idx, established, resp_pkt, init_eph, init_ts, src, false)
+        self.rekey_init_core(
+            idx,
+            established,
+            resp_pkt,
+            init_eph,
+            init_ts,
+            src,
+            false,
+            now_ms,
+        )
     }
 
     /// Shared core for [`handle_rekey_init`] (`via_relay = false`) and its
@@ -467,6 +481,7 @@ impl PeerManager {
         init_ts: [u8; 12],
         direct_src: SocketAddr,
         via_relay: bool,
+        now_ms: u64,
     ) -> DispatchOut<'_> {
         let peer_addr = if via_relay {
             self.server_addr()
@@ -550,7 +565,7 @@ impl PeerManager {
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
             unreachable!("state cannot change between the two borrows above")
         };
-        epochs.install_next(dp, init_eph, resp_pkt.clone());
+        epochs.install_next(dp, init_eph, resp_pkt.clone(), now_ms);
         if self.num_shards > 1 {
             self.record_next_epoch(idx);
         }

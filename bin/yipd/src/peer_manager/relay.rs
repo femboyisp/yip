@@ -305,6 +305,7 @@ impl PeerManager {
                         init_ts,
                         self.server_addr(),
                         true,
+                        now_ms,
                     )
                 } else {
                     DispatchOut::None

@@ -68,6 +68,10 @@ pub struct NextEpoch {
     pub(crate) dp: Box<DataPlane>,
     pub(crate) init_eph: [u8; 32],
     pub(crate) cached_resp: Vec<u8>,
+    /// When it was installed: the responder answers the Init then, and the
+    /// initiator switches to the epoch when that answer arrives, so its key
+    /// steps count from here, however late the responder switches.
+    pub(crate) created_ms: u64,
 }
 
 pub struct EpochSet {
@@ -377,7 +381,10 @@ impl EpochSet {
         };
         let mut old = std::mem::replace(&mut self.current, new.dp);
         self.current.adopt_path_state(&mut old);
-        self.set_current_created_ms(now_ms);
+        // The rekey schedule counts from the switch; the key steps from when
+        // the epoch was installed (see `NextEpoch::created_ms`).
+        self.current_created_ms = now_ms;
+        self.current.set_created_ms(new.created_ms);
         self.previous = Some(old);
         self.previous_retire_ms = now_ms.saturating_add(PREVIOUS_EPOCH_GRACE_MS);
         self.epoch = self.epoch.saturating_add(1);
@@ -458,11 +465,13 @@ impl EpochSet {
         new_dp: Box<DataPlane>,
         init_eph: [u8; 32],
         cached_resp: Vec<u8>,
+        now_ms: u64,
     ) {
         self.next = Some(NextEpoch {
             dp: new_dp,
             init_eph,
             cached_resp,
+            created_ms: now_ms,
         });
     }
 
@@ -781,11 +790,13 @@ mod tests {
             0,
             "an epoch not yet current does not step"
         );
-        set.install_next(us_next, [0; 32], Vec::new());
+        set.install_next(us_next, [0; 32], Vec::new(), 6_000);
         assert!(set.confirm_next(tag, 7_000));
+        assert_eq!(set.current_created_ms(), 7_000, "the rekey schedule");
+        // The key steps count from the install, when the responder answered.
         let interval = interval_of(&set);
-        assert_eq!(set.current().ratchet_step(7_000 + interval - 1), 0);
-        assert_eq!(set.current().ratchet_step(7_000 + interval), 1);
+        assert_eq!(set.current().ratchet_step(6_000 + interval - 1), 0);
+        assert_eq!(set.current().ratchet_step(6_000 + interval), 1);
     }
 
     /// The superseded epoch keeps stepping on its own clock during its grace,
@@ -855,7 +866,7 @@ mod tests {
         );
 
         let (mut peer_new, us_new) = epoch_pair();
-        set.install_next(us_new, [0x31u8; 32], vec![]);
+        set.install_next(us_new, [0x31u8; 32], vec![], 0);
         assert!(
             deliver(&mut set, &seal(&mut peer_new, 1300, 3), 3).is_empty(),
             "the new epoch's 1300 must wait behind the old epoch's gap"
@@ -969,7 +980,7 @@ mod tests {
         let (mut peer_new, us_new) = epoch_pair();
         let new_conn_tag = us_new.conn_tag();
 
-        set.install_next(us_new, [0x11u8; 32], vec![0xEEu8; 4]);
+        set.install_next(us_new, [0x11u8; 32], vec![0xEEu8; 4], 0);
         assert_eq!(set.current().conn_tag(), old_conn_tag, "current unchanged");
         assert!(set.next.is_some());
 
@@ -1014,7 +1025,7 @@ mod tests {
         let (_peer_new, us_new) = epoch_pair();
         let eph = [0x77u8; 32];
         let cached = vec![0xAAu8; 12];
-        set.install_next(us_new, eph, cached.clone());
+        set.install_next(us_new, eph, cached.clone(), 0);
 
         assert_eq!(
             set.next_cached_resp_for(&eph),
@@ -1040,7 +1051,7 @@ mod tests {
         let mut set = EpochSet::new(us_old, 0);
 
         let (_peer_new, us_new) = epoch_pair();
-        set.install_next(us_new, [0x22u8; 32], vec![0xFFu8; 4]);
+        set.install_next(us_new, [0x22u8; 32], vec![0xFFu8; 4], 0);
         assert!(set.next.is_some());
 
         // Never feed a `next` frame (models a lost msg2). Old-epoch frames
@@ -1212,7 +1223,7 @@ mod tests {
         // Staging next epoch adds its key
         let (_peer3, dp3) = epoch_pair_obf(true);
         let k3 = dp3.obf_key().unwrap();
-        epochs.install_next(dp3, [1u8; 32], vec![]);
+        epochs.install_next(dp3, [1u8; 32], vec![], 0);
         assert_eq!(epochs.candidate_obf_keys().len(), 2);
         assert!(epochs.candidate_obf_keys().contains(&k1));
         assert!(epochs.candidate_obf_keys().contains(&k3));
@@ -1243,7 +1254,7 @@ mod tests {
 
         // Install next
         let (_peer2, us2) = epoch_pair();
-        set.install_next(us2, [2u8; 32], vec![]);
+        set.install_next(us2, [2u8; 32], vec![], 0);
         assert_eq!(set.next_epoch(), Some(2));
         assert_eq!(set.previous_epoch(), None);
 

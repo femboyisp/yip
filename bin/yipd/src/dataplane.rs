@@ -717,6 +717,13 @@ impl DataPlane {
         let raw_send_key = established.raw_send_key;
         let raw_recv_key = established.raw_recv_key;
         let send_cipher = Arc::new(ChaCha20Poly1305Cipher::new(*established.session.send_key()));
+        let mut ctrl_codec = established.ctrl_codec;
+        // The control keys come from `auth_key`, kept all epoch: the data
+        // keys, erased at their first step, cut the control chain off from it.
+        ctrl_codec.mix_into_first_step(
+            established.session.send_key(),
+            established.session.recv_key(),
+        );
         let codec = Codec::new(auth_key, hp_key);
         Self {
             counters: Arc::default(),
@@ -725,7 +732,7 @@ impl DataPlane {
             raw_recv_key,
             auth_key,
             hp_key,
-            ctrl_codec: established.ctrl_codec,
+            ctrl_codec,
             ctrl_send_nonce: established.ctrl_send_nonce,
             ctrl_replay: established.ctrl_replay,
             transport: Transport::new(vec![], symbol_size),
@@ -960,6 +967,12 @@ impl DataPlane {
     /// See [`Self::peer_ratchets`].
     pub fn set_peer_ratchets(&mut self, ratchets: bool) {
         self.caps.ratchets = ratchets;
+    }
+
+    /// When this epoch began, if it is current.
+    #[cfg(test)]
+    pub(crate) fn created_ms(&self) -> Option<u64> {
+        self.created_ms
     }
 
     /// Set when this epoch began; its key steps count from here.
@@ -2326,9 +2339,24 @@ fn open_at_step(
     ciphertext: &[u8],
     out: &mut Vec<u8>,
 ) -> Opened {
-    if !session.check_replay(counter) {
+    if !session.check_replay(counter)
+        || !open_under_step(session, step, counter, phase, ciphertext, out)
+    {
         return Opened::No;
     }
+    commit_stepped(session, counter, out)
+}
+
+/// The AEAD half of [`open_at_step`]: open into `out` under the key of
+/// receive step `step`, without recording the counter.
+fn open_under_step(
+    session: &yip_crypto::Session,
+    step: u64,
+    counter: u64,
+    phase: bool,
+    ciphertext: &[u8],
+    out: &mut Vec<u8>,
+) -> bool {
     let mut key = Zeroizing::new(*session.recv_key());
     for _ in session.recv_step()..step {
         let mut next = rekey_transport_key(&key);
@@ -2342,13 +2370,25 @@ fn open_at_step(
     match cipher.open_in_place(wire_counter, out, ciphertext.len()) {
         Ok(len) => {
             out.truncate(len);
-            session.commit_replay(counter);
-            Opened::Stepped
+            true
         }
         Err(_) => {
             out.clear();
-            Opened::No
+            false
         }
+    }
+}
+
+/// The replay half of [`open_at_step`]: record `counter` for a packet opened
+/// into `out`. It may fail even though the check before the AEAD passed:
+/// another shard sharing the window may have recorded it since the check, and
+/// then this copy is dropped, as the normal open path drops it.
+fn commit_stepped(session: &mut yip_crypto::Session, counter: u64, out: &mut Vec<u8>) -> Opened {
+    if session.try_commit_replay(counter) {
+        Opened::Stepped
+    } else {
+        out.clear();
+        Opened::No
     }
 }
 
@@ -4152,6 +4192,55 @@ mod tests {
                 "control: {control}"
             );
         }
+    }
+
+    /// Two shards sharing one replay window both open the same stepped
+    /// packet before either records it: only the first delivers it.
+    #[test]
+    fn fallback_open_rejects_a_replay() {
+        let (k_ab, k_ba) = ([0x11u8; 32], [0x22u8; 32]);
+        let mut sender = yip_crypto::Session::from_raw_keys(&k_ab, &k_ba, 0, 1).unwrap();
+        sender.advance_send_to(1);
+        let sealed = sender.seal(b"once").unwrap();
+        let (counter, phase) = split_wire_counter(sender.wire_counter(sealed.counter));
+        let mut r1 = yip_crypto::Session::from_raw_keys(&k_ba, &k_ab, 0, 2).unwrap();
+        let mut r2 = yip_crypto::Session::from_raw_keys(&k_ba, &k_ab, 1, 2).unwrap();
+        r2.use_replay(r1.share_replay());
+        let (mut out1, mut out2) = (Vec::new(), Vec::new());
+        // Both pass the replay check and open before either commits.
+        assert!(r1.check_replay(counter) && r2.check_replay(counter));
+        assert!(open_under_step(
+            &r1,
+            1,
+            counter,
+            phase,
+            &sealed.ciphertext,
+            &mut out1
+        ));
+        assert!(open_under_step(
+            &r2,
+            1,
+            counter,
+            phase,
+            &sealed.ciphertext,
+            &mut out2
+        ));
+        assert!(matches!(
+            commit_stepped(&mut r1, counter, &mut out1),
+            Opened::Stepped
+        ));
+        assert_eq!(out1, b"once");
+        assert!(matches!(
+            commit_stepped(&mut r2, counter, &mut out2),
+            Opened::No
+        ));
+        assert!(out2.is_empty(), "nothing to deliver");
+        // And once recorded, it is refused outright.
+        let mut out3 = Vec::new();
+        assert!(matches!(
+            open_at_step(&mut r2, 1, counter, phase, &sealed.ciphertext, &mut out3),
+            Opened::No
+        ));
     }
 
     /// A packet under a step that does not fit the clock teaches nothing.

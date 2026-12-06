@@ -3,7 +3,8 @@
 
 use crate::handshake::PacketType;
 use yip_crypto::{
-    rekey_control_key, split_wire_counter, ChaCha20Poly1305Cipher, ReplayWindow, PHASE_BIT,
+    rekey_control_key, rekey_control_key_mixed, split_wire_counter, ChaCha20Poly1305Cipher,
+    ReplayWindow, PHASE_BIT,
 };
 use zeroize::Zeroize;
 
@@ -73,6 +74,14 @@ pub struct ControlCodec {
     /// Receive key of the step before `recv_step`, kept for packets sealed
     /// just before the step. Erased by `drop_previous_recv`.
     recv_prev: Option<(ChaCha20Poly1305Cipher, [u8; 32])>,
+    /// The step-0 data key of each direction, mixed into that direction's
+    /// first control step ([`rekey_control_key_mixed`]) and erased with it.
+    /// The step-0 control keys come from `auth_key`, which the epoch keeps;
+    /// the data keys are erased at their first step, so from step 1 on no
+    /// kept key reaches a control key. Without them (a codec not built for a
+    /// `DataPlane`) every step is the plain ratchet.
+    send_mix: Option<[u8; 32]>,
+    recv_mix: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for ControlCodec {
@@ -93,6 +102,12 @@ impl Drop for ControlCodec {
         if let Some((_, k)) = &mut self.recv_prev {
             k.zeroize();
         }
+        for k in [&mut self.send_mix, &mut self.recv_mix]
+            .into_iter()
+            .flatten()
+        {
+            k.zeroize();
+        }
     }
 }
 
@@ -105,6 +120,8 @@ impl Clone for ControlCodec {
             .recv_prev
             .as_ref()
             .map(|(_, k)| (ChaCha20Poly1305Cipher::new(*k), *k));
+        c.send_mix = self.send_mix;
+        c.recv_mix = self.recv_mix;
         c
     }
 }
@@ -120,6 +137,29 @@ impl ControlCodec {
             send_step: 0,
             recv_step: 0,
             recv_prev: None,
+            send_mix: None,
+            recv_mix: None,
+        }
+    }
+
+    /// Mix the step-0 data keys into the first control step, per direction:
+    /// our send chain takes our data send key, our receive chain our data
+    /// receive key, so both sides agree. Call before the first step.
+    pub fn mix_into_first_step(&mut self, data_send: &[u8; 32], data_recv: &[u8; 32]) {
+        if self.send_step == 0 {
+            self.send_mix = Some(*data_send);
+        }
+        if self.recv_step == 0 {
+            self.recv_mix = Some(*data_recv);
+        }
+    }
+
+    /// The key one step on from `key` at `step`: mixed with `mix` for the
+    /// first step, the plain ratchet after.
+    fn step_from(key: &[u8; 32], step: u64, mix: Option<&[u8; 32]>) -> [u8; 32] {
+        match mix {
+            Some(data) if step == 0 => rekey_control_key_mixed(key, data),
+            _ => rekey_control_key(key),
         }
     }
 
@@ -133,14 +173,19 @@ impl ControlCodec {
         self.recv_step
     }
 
-    /// Ratchet the send key forward to `step` (control chain, tag `0x05`),
-    /// erasing each key it leaves. Does nothing if `step` is not ahead.
+    /// Ratchet the send key forward to `step` (control chain, tag `0x05`; the
+    /// first step mixed with the step-0 data send key, see
+    /// [`Self::mix_into_first_step`]), erasing each key it leaves. Does
+    /// nothing if `step` is not ahead.
     pub fn advance_send_to(&mut self, step: u64) {
         while self.send_step < step {
-            let next = rekey_control_key(&self.send_key);
+            let next = Self::step_from(&self.send_key, self.send_step, self.send_mix.as_ref());
             self.send_key.zeroize();
             self.send_key = next;
             self.send_step += 1;
+            if let Some(mut k) = self.send_mix.take() {
+                k.zeroize();
+            }
         }
         self.send_cipher = ChaCha20Poly1305Cipher::new(self.send_key);
     }
@@ -156,10 +201,13 @@ impl ControlCodec {
         let exactly_one = step == self.recv_step + 1;
         let left = self.recv_key;
         while self.recv_step < step {
-            let next = rekey_control_key(&self.recv_key);
+            let next = Self::step_from(&self.recv_key, self.recv_step, self.recv_mix.as_ref());
             self.recv_key.zeroize();
             self.recv_key = next;
             self.recv_step += 1;
+            if let Some(mut k) = self.recv_mix.take() {
+                k.zeroize();
+            }
         }
         self.recv_cipher = ChaCha20Poly1305Cipher::new(self.recv_key);
         self.drop_previous_recv();
@@ -248,7 +296,7 @@ impl ControlCodec {
         } else if let Some((prev, _)) = &self.recv_prev {
             prev
         } else if allow_next {
-            let mut k = rekey_control_key(&self.recv_key);
+            let mut k = Self::step_from(&self.recv_key, self.recv_step, self.recv_mix.as_ref());
             next = ChaCha20Poly1305Cipher::new(k);
             k.zeroize();
             &next

@@ -341,6 +341,23 @@ pub fn rekey_control_key(current_key: &[u8; 32]) -> [u8; 32] {
     SymmetricState::rekey_with_tag(current_key, 0x05)
 }
 
+/// The first step of a control key (step 0 to 1), with the step-0 data key of
+/// the same direction mixed in: BLAKE3 keyed with `ctrl` over
+/// `[0x05] || data`.
+///
+/// The step-0 control keys derive from a key that is kept for the whole epoch
+/// (the wire `auth_key`); mixing in the data key, which is erased at its own
+/// first step, cuts every later control key off from it. Steps after the
+/// first are plain [`rekey_control_key`].
+pub fn rekey_control_key_mixed(ctrl: &[u8; 32], data: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_keyed(ctrl);
+    hasher.update(&[0x05]);
+    hasher.update(data);
+    let mut next = [0u8; 32];
+    hasher.finalize_xof().fill(&mut next);
+    next
+}
+
 /// Bit 63 of an AEAD counter: carries `step & 1` of the key that sealed it.
 ///
 /// Counters never reach 2^63, so the bit is free, and as part of the nonce it is
@@ -936,6 +953,16 @@ impl Session {
     #[inline]
     pub fn commit_replay(&mut self, counter: u64) {
         self.replays.commit(counter);
+    }
+
+    /// Record `counter` in the replay window, returning `false` if it was
+    /// already recorded: by another session sharing the window (another shard)
+    /// since this one checked it, for instance. A packet whose commit fails
+    /// must not be delivered.
+    #[inline]
+    #[must_use]
+    pub fn try_commit_replay(&mut self, counter: u64) -> bool {
+        self.replays.commit(counter)
     }
 
     /// Returns the greatest counter seen by the anti-replay window.
