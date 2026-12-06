@@ -3924,6 +3924,9 @@ impl ShardedPair {
                             ShardMsg::PeerRoamed { peer_pk, addr } => {
                                 pm.follow_roam(peer_pk, *addr)
                             }
+                            ShardMsg::ForceRekey { peer_pk, conn_tag } => {
+                                pm.force_shard_rekey(peer_pk, *conn_tag);
+                            }
                             other => panic!("unexpected {other:?}"),
                         }
                     }
@@ -5065,4 +5068,142 @@ fn legacy_peer_never_ratchets_and_keeps_working() {
         }
         t += 20;
     }
+}
+
+fn rekey_forced(pm: &PeerManager) -> bool {
+    match &pm.peers[0].state {
+        PeerSessionState::Established(epochs) => epochs.is_rekey_forced(),
+        _ => panic!("not established"),
+    }
+}
+
+/// C1 (R10 a): b's step clock falls behind a's by more than the grace (b was
+/// suspended, say). Across a's next boundary nothing opens either way; the
+/// failures ask for a new handshake, and the pair carries data again on a new
+/// epoch whose clocks start together.
+#[test]
+fn desynced_step_clocks_heal_with_a_rekey() {
+    let (mut a, mut b, ep_a, ep_b, _) = ratcheting_pm_pair();
+    let old = established_tag(&a, 0);
+    let interval =
+        crate::epoch::rekey_interval_for(crate::dataplane::RATCHET_MS, current_dp(&a).conn_tag());
+    let ahead = crate::dataplane::PHASE_GRACE_MS + 30_000;
+    let mut wire: Vec<(bool, EgressDatagram)> = Vec::new();
+    let mut healed_at = None;
+    // b's clock, a second at a time; a's runs `ahead` of it.
+    for tb in (1..=2 * interval / 1_000).map(|s| s * 1_000) {
+        let ta = tb + ahead;
+        wire.extend(
+            a.on_tun(&dummy_tun_pkt(), ta)
+                .iter()
+                .map(|d| (true, d.clone())),
+        );
+        wire.extend(
+            b.on_tun(&dummy_tun_pkt(), tb)
+                .iter()
+                .map(|d| (false, d.clone())),
+        );
+        for _ in 0..4 {
+            for (from_a, d) in std::mem::take(&mut wire) {
+                let back = if from_a {
+                    udp_of(b.on_udp(ep_a, &d.bytes, tb))
+                } else {
+                    udp_of(a.on_udp(ep_b, &d.bytes, ta))
+                };
+                wire.extend(back.into_iter().map(|e| (!from_a, e)));
+            }
+        }
+        if let Some(out) = a.tick(ta) {
+            wire.extend(out.iter().map(|d| (true, d.clone())));
+        }
+        if let Some(out) = b.tick(tb) {
+            wire.extend(out.iter().map(|d| (false, d.clone())));
+        }
+        let (ta_tag, tb_tag) = (established_tag(&a, 0), established_tag(&b, 0));
+        if ta_tag != old && ta_tag == tb_tag && healed_at.is_none() {
+            healed_at = Some(tb);
+        }
+    }
+    let healed_at = healed_at.expect("a new epoch");
+    assert!(
+        healed_at < interval,
+        "healed at {healed_at} ms, a's boundary at {} ms on b's clock",
+        interval - ahead
+    );
+    let mut run = IdleRun {
+        datagrams: 0,
+        handshakes: 0,
+        key_changes: 0,
+        max_step: 0,
+        epochs: 0,
+        a,
+        b,
+        ep_a,
+        ep_b,
+    };
+    let tb = 2 * interval + 1_000;
+    let _ = run.a.tick(tb + ahead);
+    let _ = run.b.tick(tb);
+    for (from_a, t_from, t_to) in [(true, tb + ahead, tb), (false, tb, tb + ahead)] {
+        let (from, to, ep) = if from_a {
+            (&mut run.a, &mut run.b, run.ep_a)
+        } else {
+            (&mut run.b, &mut run.a, run.ep_b)
+        };
+        let dgs: Vec<Vec<u8>> = from
+            .on_tun(&dummy_tun_pkt(), t_from)
+            .iter()
+            .map(|d| d.bytes.clone())
+            .collect();
+        assert!(
+            dgs.iter().any(|dg| delivers(&to.on_udp(ep, dg, t_to))),
+            "data delivers from {}",
+            if from_a { "a" } else { "b" }
+        );
+    }
+}
+
+/// A worker shard that finds the step clocks out of line asks shard 0, which
+/// alone rekeys, to do so.
+#[test]
+fn a_worker_shard_asks_shard_0_to_rekey_a_desynced_peer() {
+    let mut pair = ShardedPair::new(2);
+    for t in [10, 11, 12, 13] {
+        let ShardedPair { a, b, ep_a, ep_b } = &mut pair;
+        tick_into(&mut a[0], &mut b[0], *ep_a, t);
+        tick_into(&mut b[0], &mut a[0], *ep_b, t);
+        pair.sync(t);
+    }
+    let interval = crate::epoch::rekey_interval_for(
+        crate::dataplane::RATCHET_MS,
+        current_dp(&pair.a[0]).conn_tag(),
+    );
+    let ahead = crate::dataplane::PHASE_GRACE_MS + 30_000;
+    let t0 = interval - ahead;
+    let _ = pair.a[1].tick(t0 + ahead);
+    for tb in [t0, t0 + 1_000, t0 + 2_000] {
+        let data = pair.a[1].on_tun(&dummy_tun_pkt(), tb + ahead)[0]
+            .bytes
+            .clone();
+        assert!(!delivers(&pair.b[1].on_udp(pair.ep_a, &data, tb)));
+    }
+    assert!(!rekey_forced(&pair.b[0]) && !rekey_forced(&pair.b[1]));
+    pair.sync(t0 + 2_000);
+    assert!(rekey_forced(&pair.b[0]), "shard 0 rekeys");
+    assert!(!rekey_forced(&pair.b[1]), "only shard 0 rekeys");
+}
+
+/// Shard 0 rekeys only the epoch a worker shard found out of line: one that
+/// has been replaced since is left alone.
+#[test]
+fn a_rekey_request_for_a_replaced_epoch_is_ignored() {
+    let mut pair = ShardedPair::new(2);
+    let peer_pk = pair.b[0].peers[0].pubkey;
+    let tag = ShardedPair::tag(&pair.b[0]);
+    pair.b[0].force_shard_rekey(&peer_pk, tag ^ 1);
+    assert!(!rekey_forced(&pair.b[0]));
+    pair.b[1].force_shard_rekey(&peer_pk, tag);
+    assert!(!rekey_forced(&pair.b[1]), "a worker shard never rekeys");
+    pair.b[0].force_shard_rekey(&peer_pk, tag);
+    assert!(rekey_forced(&pair.b[0]));
 }

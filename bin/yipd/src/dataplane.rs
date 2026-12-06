@@ -58,6 +58,47 @@ pub(crate) const RATCHET_MS: u64 = 120_000;
 /// How long either side of a step boundary both keys are accepted: the old
 /// one after it, the new one (derived on demand) before it.
 pub(crate) const PHASE_GRACE_MS: u64 = 15_000;
+/// How many packets from the peer must fail to open, over at least
+/// [`DESYNC_SPAN_MS`] and with none opening between, before a ratcheting
+/// epoch takes its step clock to be out of line with the peer's and asks for
+/// a new handshake.
+const DESYNC_FAILURES: u32 = 3;
+/// See [`DESYNC_FAILURES`].
+const DESYNC_SPAN_MS: u64 = 2_000;
+
+/// Packets from the peer that reached the AEAD and failed to open, since the
+/// last one that opened.
+#[derive(Debug, Clone, Copy, Default)]
+struct OpenFailures {
+    /// When the first of them arrived.
+    since_ms: Option<u64>,
+    count: u32,
+    /// This epoch has asked for a new handshake: it asks once.
+    asked: bool,
+}
+
+impl OpenFailures {
+    /// One more failure at `now_ms`. Whether this is the one that should ask
+    /// for a new handshake.
+    fn fail(&mut self, now_ms: u64) -> bool {
+        let since = *self.since_ms.get_or_insert(now_ms);
+        self.count = self.count.saturating_add(1);
+        if self.asked
+            || self.count < DESYNC_FAILURES
+            || now_ms.saturating_sub(since) < DESYNC_SPAN_MS
+        {
+            return false;
+        }
+        self.asked = true;
+        true
+    }
+
+    /// A packet opened: the count starts again.
+    fn opened(&mut self) {
+        self.since_ms = None;
+        self.count = 0;
+    }
+}
 
 /// What an epoch knows of the peer's capabilities.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -428,6 +469,10 @@ pub struct DataPlane {
     /// a stepped key before its `Capabilities` arrived: the other shards need
     /// to hear of it.
     caps_learned_at: Option<u64>,
+    /// How the last packet [`Self::on_udp_datagram`] took went: `Some(true)`
+    /// opened, `Some(false)` reached the AEAD and failed, `None` neither.
+    last_open: Option<bool>,
+    open_failures: OpenFailures,
     /// In-band PLPMTUD state machine.
     pub plpmtu: PlpmtuController,
     /// Dynamic underlay path MTU and TCP MSS clamping manager.
@@ -773,6 +818,8 @@ impl DataPlane {
             send_step_from: 0,
             prev_send_phase: false,
             caps_learned_at: None,
+            last_open: None,
+            open_failures: OpenFailures::default(),
             plpmtu: PlpmtuController::new(),
             pmtu: PmtuManager::new(),
             consecutive_blackhole_intervals: 0,
@@ -1109,6 +1156,34 @@ impl DataPlane {
         self.step_keys(now_ms);
     }
 
+    /// Note how a packet that reached the AEAD went: one that opened starts
+    /// the failure count again.
+    fn record_open(&mut self, opened: &Opened) {
+        self.last_open = match opened {
+            Opened::Current | Opened::Stepped => {
+                self.open_failures.opened();
+                Some(true)
+            }
+            Opened::Failed => Some(false),
+            Opened::No => None,
+        };
+    }
+
+    /// Whether the last packet [`Self::on_udp_datagram`] took opened.
+    pub(crate) fn last_opened(&self) -> bool {
+        self.last_open == Some(true)
+    }
+
+    /// The last packet [`Self::on_udp_datagram`] took failed to open here and
+    /// under no other epoch of the peer's: count it. Whether this epoch's
+    /// step clock now looks out of line with the peer's, which only a new
+    /// handshake mends: [`DESYNC_FAILURES`] such packets over at least
+    /// [`DESYNC_SPAN_MS`], none opening between, in an epoch that steps its
+    /// keys. Asked once per epoch.
+    pub(crate) fn count_failed_open(&mut self, now_ms: u64) -> bool {
+        self.last_open == Some(false) && self.ratcheting() && self.open_failures.fail(now_ms)
+    }
+
     /// Whether the peer has received this epoch's `Capabilities`.
     pub fn peer_acked(&self) -> bool {
         self.caps.acked
@@ -1404,6 +1479,7 @@ impl DataPlane {
     /// decodes `LossReport` → per-class `observe_loss` → ARQ retransmit
     /// for eligible NACKed counters → `Send`.
     pub fn on_udp_datagram(&mut self, dg: &[u8], now_ms: u64) -> Outcome<'_> {
+        self.last_open = None;
         if dg.is_empty() {
             return Outcome::None;
         }
@@ -1478,20 +1554,23 @@ impl DataPlane {
                     &mut self.inner_scratch,
                 ) {
                     Ok(()) => Opened::Current,
-                    Err(yip_crypto::CryptoError::Decrypt) => fallback.map_or(Opened::No, |step| {
-                        open_at_step(
-                            &mut self.session,
-                            step,
-                            counter,
-                            phase,
-                            ciphertext,
-                            &mut self.inner_scratch,
-                        )
-                    }),
+                    Err(yip_crypto::CryptoError::Decrypt) => {
+                        fallback.map_or(Opened::Failed, |step| {
+                            open_at_step(
+                                &mut self.session,
+                                step,
+                                counter,
+                                phase,
+                                ciphertext,
+                                &mut self.inner_scratch,
+                            )
+                        })
+                    }
                     Err(_) => Opened::No,
                 };
+                self.record_open(&opened);
                 match opened {
-                    Opened::No => {
+                    Opened::No | Opened::Failed => {
                         self.counters
                             .ingress_open_errors
                             .fetch_add(1, Ordering::Relaxed);
@@ -1599,7 +1678,7 @@ impl DataPlane {
                     Ok(()) => Opened::Current,
                     Err(yip_crypto::CryptoError::Decrypt) => self
                         .fallback_step(now_ms, phase)
-                        .map_or(Opened::No, |step| {
+                        .map_or(Opened::Failed, |step| {
                             open_at_step(
                                 &mut self.session,
                                 step,
@@ -1611,8 +1690,9 @@ impl DataPlane {
                         }),
                     Err(_) => Opened::No,
                 };
+                self.record_open(&opened);
                 match opened {
-                    Opened::No => {
+                    Opened::No | Opened::Failed => {
                         self.counters
                             .ingress_open_errors
                             .fetch_add(1, Ordering::Relaxed);
@@ -2325,6 +2405,9 @@ enum Opened {
     Current,
     /// Under a key the session has not stepped to: see [`open_at_step`].
     Stepped,
+    /// The AEAD rejected it under every key tried.
+    Failed,
+    /// Not opened for another reason (a replay).
     No,
 }
 
@@ -2339,10 +2422,11 @@ fn open_at_step(
     ciphertext: &[u8],
     out: &mut Vec<u8>,
 ) -> Opened {
-    if !session.check_replay(counter)
-        || !open_under_step(session, step, counter, phase, ciphertext, out)
-    {
+    if !session.check_replay(counter) {
         return Opened::No;
+    }
+    if !open_under_step(session, step, counter, phase, ciphertext, out) {
+        return Opened::Failed;
     }
     commit_stepped(session, counter, out)
 }

@@ -1900,6 +1900,24 @@ impl PeerManager {
         }
     }
 
+    /// Rekey peer `peer_pk` at the next tick, if its current epoch is still
+    /// `conn_tag`: another shard found that epoch's step clock out of line
+    /// with the peer's. Only shard 0 rekeys.
+    pub fn force_shard_rekey(&mut self, peer_pk: &[u8; 32], conn_tag: u64) {
+        if self.shard_id != 0 {
+            return;
+        }
+        let Some(idx) = self.index_of_pubkey(peer_pk) else {
+            return;
+        };
+        if let PeerSessionState::Established(ref mut epochs) = self.peers[idx].state {
+            if epochs.conn_tag() == conn_tag {
+                epochs.force_rekey = true;
+                self.wake_peer(idx);
+            }
+        }
+    }
+
     /// Record a newly established epoch and configure stride on Shard 0.
     pub(crate) fn record_new_epoch(&mut self, idx: usize) {
         let peer_pk = self.peers[idx].pubkey;

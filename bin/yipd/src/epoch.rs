@@ -82,6 +82,9 @@ pub struct EpochSet {
     pub(crate) previous_retire_ms: u64,
     pub(crate) rekey: Option<RekeyInFlight>,
     pub(crate) force_rekey: bool,
+    /// The current epoch's step clock looks out of line with the peer's (see
+    /// [`DataPlane::count_failed_open`]): it wants a new handshake.
+    desync_rekey: bool,
     pub(crate) epoch: u64,
 }
 
@@ -96,6 +99,7 @@ impl EpochSet {
             previous_retire_ms: 0,
             rekey: None,
             force_rekey: false,
+            desync_rekey: false,
             epoch: 1,
         }
     }
@@ -302,6 +306,26 @@ impl EpochSet {
             return self.reorder_through_current(out, now_ms);
         }
         EpochInbound::None
+    }
+
+    /// After [`Self::inbound_open`] took a datagram from the peer's own
+    /// address: if `current` failed to open it and neither other epoch opened
+    /// it, count it against `current`'s step clock (see
+    /// [`Self::take_desync_rekey`]). A packet another epoch opens (the peer's
+    /// old epoch during its grace, or its new one) is no sign of trouble. Not
+    /// for a packet only tried here to find who sent it.
+    pub fn count_failed_open(&mut self, now_ms: u64) {
+        let elsewhere = self.next.as_ref().is_some_and(|n| n.dp.last_opened())
+            || self.previous.as_ref().is_some_and(|p| p.last_opened());
+        if !elsewhere && self.current.count_failed_open(now_ms) {
+            self.desync_rekey = true;
+        }
+    }
+
+    /// Whether the current epoch asked for a new handshake because its step
+    /// clock looks out of line with the peer's; asking clears it.
+    pub fn take_desync_rekey(&mut self) -> bool {
+        std::mem::take(&mut self.desync_rekey)
     }
 
     /// Run the TUN packets of an inbound result through `current`'s reorder buffer.
@@ -848,6 +872,142 @@ mod tests {
         let (_, payload) = set.inbound_open_control(&dg, early).unwrap();
         assert_eq!(payload, b"ahead");
         assert_eq!(set.current().ctrl_codec.recv_step(), 0);
+    }
+
+    /// [`deliver`], counting what fails to open as the peer manager does
+    /// for a datagram from the peer's own address.
+    fn deliver_counting(set: &mut EpochSet, dgrams: &[Vec<u8>], now_ms: u64) -> Vec<u32> {
+        let mut seqs = Vec::new();
+        for dg in dgrams {
+            let out = set.inbound_open(dg, now_ms);
+            set.count_failed_open(now_ms);
+            seqs.extend(tun_of(out).iter().map(|p| tcp_seq(p)));
+        }
+        seqs
+    }
+
+    /// A pair whose `set` side's step clock lags the peer's by more than the
+    /// grace, from a moment well inside step 0 (on `set`'s clock) when the
+    /// peer has already stepped. Returns the pair, how far the peer is ahead,
+    /// that moment, and a packet the peer sealed at step 0.
+    fn desynced_set() -> (Box<DataPlane>, EpochSet, u64, u64, Vec<Vec<u8>>) {
+        let (mut peer, set, interval) = ratcheting_set(0);
+        let ahead = crate::dataplane::PHASE_GRACE_MS + 25_000;
+        let t0 = interval - crate::dataplane::PHASE_GRACE_MS - 20_000;
+        let stale = seal(&mut peer, 1, 1_000);
+        let _ = peer.tick(t0 + ahead);
+        assert_eq!(peer.session().send_step(), 1);
+        (peer, set, ahead, t0, stale)
+    }
+
+    /// One packet the peer seals at `t` on our clock fails to open here.
+    fn fail_one(peer: &mut DataPlane, set: &mut EpochSet, ahead: u64, t: u64) {
+        let dgrams = seal(peer, 7, t + ahead);
+        assert!(deliver_counting(set, &dgrams, t).is_empty(), "{t}");
+    }
+
+    /// C1 (R10 a): after a suspend or a paused VM, one side's step clock lags
+    /// the other's by more than the grace, and nothing the peer seals past a
+    /// boundary opens. A few such failures over a couple of seconds ask for a
+    /// new handshake, which starts both clocks again.
+    #[test]
+    fn desynced_step_clocks_force_a_rekey() {
+        let (mut peer, mut set, ahead, t0, _) = desynced_set();
+        fail_one(&mut peer, &mut set, ahead, t0);
+        fail_one(&mut peer, &mut set, ahead, t0 + 1_000);
+        assert!(!set.take_desync_rekey(), "two failures are not enough");
+        fail_one(&mut peer, &mut set, ahead, t0 + 2_000);
+        assert!(set.take_desync_rekey());
+        // Once per epoch.
+        for t in [t0 + 3_000, t0 + 4_000, t0 + 9_000] {
+            fail_one(&mut peer, &mut set, ahead, t);
+        }
+        assert!(!set.take_desync_rekey(), "asked once");
+    }
+
+    /// The failures must span the full two seconds, however many there are.
+    #[test]
+    fn failures_closer_together_than_the_span_do_not_force_a_rekey() {
+        let (mut peer, mut set, ahead, t0, _) = desynced_set();
+        for t in [t0, t0 + 500, t0 + 1_000, t0 + 1_999] {
+            fail_one(&mut peer, &mut set, ahead, t);
+        }
+        assert!(!set.take_desync_rekey());
+        fail_one(&mut peer, &mut set, ahead, t0 + 2_000);
+        assert!(set.take_desync_rekey());
+    }
+
+    /// Two failures, however far apart, are not enough.
+    #[test]
+    fn two_failures_do_not_force_a_rekey() {
+        let (mut peer, mut set, ahead, t0, _) = desynced_set();
+        fail_one(&mut peer, &mut set, ahead, t0);
+        fail_one(&mut peer, &mut set, ahead, t0 + 5_000);
+        assert!(!set.take_desync_rekey());
+        fail_one(&mut peer, &mut set, ahead, t0 + 5_001);
+        assert!(set.take_desync_rekey());
+    }
+
+    /// A packet that opens between failures starts the count again.
+    #[test]
+    fn an_open_between_failures_starts_the_count_again() {
+        let (mut peer, mut set, ahead, t0, stale) = desynced_set();
+        fail_one(&mut peer, &mut set, ahead, t0);
+        fail_one(&mut peer, &mut set, ahead, t0 + 1_000);
+        assert_eq!(deliver_counting(&mut set, &stale, t0 + 1_500), [1]);
+        fail_one(&mut peer, &mut set, ahead, t0 + 2_000);
+        fail_one(&mut peer, &mut set, ahead, t0 + 3_000);
+        assert!(!set.take_desync_rekey(), "counted from the open");
+        fail_one(&mut peer, &mut set, ahead, t0 + 4_000);
+        assert!(set.take_desync_rekey());
+    }
+
+    /// A `Control` packet the peer did not seal: it reaches the AEAD and fails.
+    fn junk_control(counter: u64) -> Vec<u8> {
+        let mut dg = vec![crate::handshake::PacketType::Control as u8];
+        dg.extend_from_slice(&counter.to_be_bytes());
+        dg.extend_from_slice(&[0x5a; 40]);
+        dg
+    }
+
+    /// An epoch that does not step its keys cannot fall out of step: its
+    /// failures ask for nothing.
+    #[test]
+    fn only_a_ratcheting_epoch_counts_failures() {
+        for ratcheting in [false, true] {
+            let (_, us) = epoch_pair();
+            let mut set = EpochSet::new(us, 0);
+            if ratcheting {
+                set.current_mut().settle_capabilities();
+            }
+            for (i, t) in [0, 1_000, 2_000].into_iter().enumerate() {
+                let _ = deliver_counting(&mut set, &[junk_control(i as u64 + 1)], t);
+            }
+            assert_eq!(set.take_desync_rekey(), ratcheting);
+        }
+    }
+
+    /// Feedback from the peer's old epoch during its grace fails under the
+    /// current epoch but opens under the previous one: no sign of trouble.
+    #[test]
+    fn what_another_epoch_opens_is_no_failure() {
+        let (mut peer_old, mut set, _) = ratcheting_set(0);
+        let (_, mut us_new) = epoch_pair();
+        us_new.settle_capabilities();
+        set.promote_from_rekey(us_new, 1_000);
+        for t in [1_000, 2_000, 3_000, 4_000] {
+            let sealed = peer_old.session_mut().seal(b"old").unwrap();
+            let mut dg = vec![crate::handshake::PacketType::Control as u8];
+            dg.extend_from_slice(&sealed.counter.to_be_bytes());
+            dg.extend_from_slice(&sealed.ciphertext);
+            let _ = deliver_counting(&mut set, &[dg], t);
+        }
+        assert!(!set.take_desync_rekey());
+        // Junk opens under neither, and counts.
+        for (i, t) in [5_000, 6_000, 7_000].into_iter().enumerate() {
+            let _ = deliver_counting(&mut set, &[junk_control(100 + i as u64)], t);
+        }
+        assert!(set.take_desync_rekey());
     }
 
     #[test]
