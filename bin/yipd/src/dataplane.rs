@@ -1110,8 +1110,15 @@ impl DataPlane {
             self.ctrl_codec.advance_send_to(step);
             self.send_step_from = self.session.send_counter();
             let mut key = *self.session.send_key();
-            self.send_cipher = Arc::new(ChaCha20Poly1305Cipher::new(key));
+            let cipher = ChaCha20Poly1305Cipher::new(key);
             key.zeroize();
+            // The old step's cipher is erased where it lies as it is dropped
+            // (see `ChaCha20Poly1305Cipher::erase`): here, if no outbound
+            // crypto task still holds it, else by the last task that does.
+            match Arc::get_mut(&mut self.send_cipher) {
+                Some(slot) => *slot = cipher,
+                None => self.send_cipher = Arc::new(cipher),
+            }
             // Copies of the first keys, kept only to give a new epoch to the
             // other shards, go with them.
             self.raw_send_key.zeroize();

@@ -251,14 +251,40 @@ impl std::fmt::Debug for ChaCha20Poly1305Cipher {
     }
 }
 
+/// Erase the key when the cipher goes: see [`ChaCha20Poly1305Cipher::erase`].
+/// Clearing or replacing a slot that holds a cipher (`slot = None`,
+/// `slot = new`) drops the old one where it lies, so it is erased in place.
+impl Drop for ChaCha20Poly1305Cipher {
+    fn drop(&mut self) {
+        self.erase();
+    }
+}
+
 impl ChaCha20Poly1305Cipher {
     /// Creates a new cipher instance from a 32-byte symmetric key.
     pub fn new(key: [u8; 32]) -> Self {
-        let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key)
-            .expect("32-byte key is valid for ChaCha20-Poly1305");
         Self {
-            key: LessSafeKey::new(unbound),
+            key: Self::key_from(&key),
         }
+    }
+
+    fn key_from(key: &[u8; 32]) -> LessSafeKey {
+        let unbound = UnboundKey::new(&CHACHA20_POLY1305, key)
+            .expect("32-byte key is valid for ChaCha20-Poly1305");
+        LessSafeKey::new(unbound)
+    }
+
+    /// Overwrite this cipher's key schedule, where it lies, with an all-zero
+    /// key's. ring keeps the raw key inside `LessSafeKey` and never scrubs
+    /// it, so this is the only way to reach those bytes.
+    ///
+    /// Best effort: it reaches only this cipher's own memory. Copies made
+    /// before (a cipher moved by value, a key on a stack frame since
+    /// returned, an allocation freed and not yet reused) are out of reach.
+    pub fn erase(&mut self) {
+        self.key = Self::key_from(&[0; 32]);
+        // Keep the compiler from dropping the store as dead before a free.
+        std::hint::black_box(&self.key);
     }
 
     /// Seal plaintext in-place inside `buf[..plaintext_len]`, writing the 16-byte Poly1305
@@ -722,7 +748,9 @@ impl Session {
         self.recv_step = step;
     }
 
-    /// Erase the receive key of the previous step, if one is held.
+    /// Erase the receive key of the previous step, if one is held: both the
+    /// key bytes and the cipher's copy of them, in place (see
+    /// [`ChaCha20Poly1305Cipher::erase`]).
     pub fn drop_previous_recv(&mut self) {
         self.pair.recv_prev = None;
     }

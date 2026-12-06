@@ -223,7 +223,9 @@ impl ControlCodec {
         left.zeroize();
     }
 
-    /// Erase the receive key of the previous step, if one is held.
+    /// Erase the receive key of the previous step, if one is held: the key
+    /// bytes, then the cipher's copy of them, in place as it is dropped (see
+    /// `ChaCha20Poly1305Cipher::erase`).
     pub fn drop_previous_recv(&mut self) {
         if let Some((_, k)) = &mut self.recv_prev {
             k.zeroize();

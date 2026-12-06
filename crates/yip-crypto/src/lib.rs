@@ -829,6 +829,26 @@ pub(crate) fn test_handshake_pair_with_keys(
 
 #[cfg(test)]
 mod tests {
+
+    /// I2: erasing a cipher overwrites its key schedule in place: what the
+    /// old key sealed no longer opens under it, and what an all-zero key
+    /// sealed does.
+    #[test]
+    fn erase_overwrites_the_key_in_place() {
+        let seal = |c: &ChaCha20Poly1305Cipher| {
+            let mut buf = b"secret".to_vec();
+            buf.resize(6 + 16, 0);
+            let n = c.seal_in_place(9, &mut buf, 6).unwrap();
+            (buf, n)
+        };
+        let mut c = ChaCha20Poly1305Cipher::new([7; 32]);
+        let (mut old, n) = seal(&c);
+        c.erase();
+        assert!(c.open_in_place(9, &mut old, n).is_err());
+        let (mut zero, n) = seal(&ChaCha20Poly1305Cipher::new([0; 32]));
+        assert_eq!(c.open_in_place(9, &mut zero, n).unwrap(), 6);
+        assert_eq!(&zero[..6], b"secret");
+    }
     use super::*;
 
     #[test]

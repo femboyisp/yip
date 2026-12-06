@@ -268,7 +268,12 @@
 #     there and the mutant returns exactly what the original does. Its
 #     arithmetic is tested through `suspended_between`, its clocks through
 #     `read`/`clock_ns`, and its consumers through injected offsets.
+# 42. `replace <impl Drop for ChaCha20Poly1305Cipher>::drop with ()`
+#     (crates/yip-crypto/src/session.rs). The drop erases the key schedule in
+#     memory that is released right after; no safe code can read freed memory,
+#     so no test can tell the two apart. `erase`, which it calls, is tested.
 exclude_re = [
+    "replace <impl Drop for ChaCha20Poly1305Cipher>::drop with \\(\\)",
     "crates/yip-io/src/clock\\.rs:.*replace suspended_ms -> u64 with 0",
     "crates/yip-transport/src/lossdetect\\.rs:.*replace < with <= in LossDetector::on_seen",
     "crates/yip-transport/src/pmtu\\.rs:.*replace < with (<=|==) in clamp_tcp_mss",
