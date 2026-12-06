@@ -386,7 +386,7 @@ impl EpochSet {
         let res = self
             .current
             .ctrl_codec
-            .open(&mut self.current.ctrl_replay, dg);
+            .open(&mut self.current.ctrl_replay, dg, false);
         if res.is_ok() {
             return res;
         }
@@ -395,7 +395,7 @@ impl EpochSet {
         if self.next.is_some() {
             let next_res = {
                 let next_dp = &mut self.next.as_mut().expect("checked is_some").dp;
-                next_dp.ctrl_codec.open(&mut next_dp.ctrl_replay, dg)
+                next_dp.ctrl_codec.open(&mut next_dp.ctrl_replay, dg, false)
             };
             if next_res.is_ok() {
                 // Confirmed: promote next -> current, old current -> previous
@@ -406,7 +406,7 @@ impl EpochSet {
 
         // previous (grace)
         if let Some(prev) = self.previous.as_mut() {
-            let prev_res = prev.ctrl_codec.open(&mut prev.ctrl_replay, dg);
+            let prev_res = prev.ctrl_codec.open(&mut prev.ctrl_replay, dg, false);
             if prev_res.is_ok() {
                 return prev_res;
             }

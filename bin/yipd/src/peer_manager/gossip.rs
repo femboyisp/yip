@@ -541,7 +541,7 @@ mod tests {
                 "tick_gossip egress must be uniformly padded to OBF_MTU_BUDGET"
             );
             let (inner_type, payload) = peer_codec
-                .open(&mut peer_replay, &dg.bytes)
+                .open(&mut peer_replay, &dg.bytes, false)
                 .expect("peer must open tick_gossip EncryptedControl frame");
             assert_eq!(inner_type, INNER_TYPE_GOSSIP);
             let decoded = GossipMsg::decode(&payload).expect("payload decodes to GossipMsg");
@@ -580,7 +580,7 @@ mod tests {
                 "on_gossip reply must be uniformly padded to OBF_MTU_BUDGET"
             );
             let (inner_type, payload) = peer_codec
-                .open(&mut peer_replay, &dg.bytes)
+                .open(&mut peer_replay, &dg.bytes, false)
                 .expect("peer must open on_gossip EncryptedControl frame");
             assert_eq!(inner_type, INNER_TYPE_GOSSIP);
             let decoded = GossipMsg::decode(&payload).expect("payload decodes to GossipMsg");
@@ -670,7 +670,7 @@ mod tests {
             assert_eq!(dg.bytes[0], PacketType::EncryptedControl as u8);
             assert_eq!(dg.bytes.len(), OBF_MTU_BUDGET);
             let (inner_type, payload) = peer_codec
-                .open(&mut peer_replay, &dg.bytes)
+                .open(&mut peer_replay, &dg.bytes, false)
                 .expect("peer must open reply");
             assert_eq!(inner_type, INNER_TYPE_GOSSIP);
             let decoded = GossipMsg::decode(&payload).expect("payload decodes to GossipMsg");

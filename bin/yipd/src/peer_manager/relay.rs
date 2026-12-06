@@ -1858,7 +1858,7 @@ mod tests {
                 assert_eq!(payload.len(), OBF_MTU_BUDGET);
                 let (inner_type, inner_payload) = peer_est
                     .ctrl_codec
-                    .open(&mut peer_est.ctrl_replay, &payload)
+                    .open(&mut peer_est.ctrl_replay, &payload, false)
                     .expect("peer must open reply");
                 assert_eq!(inner_type, crate::control_codec::INNER_TYPE_GOSSIP);
                 let gossip_reply =
@@ -1906,7 +1906,7 @@ mod tests {
                 assert_eq!(payload[0], PacketType::EncryptedControl as u8);
                 let (inner_type, inner_payload) = peer_est
                     .ctrl_codec
-                    .open(&mut peer_est.ctrl_replay, &payload)
+                    .open(&mut peer_est.ctrl_replay, &payload, false)
                     .expect("peer must open reply");
                 assert_eq!(inner_type, crate::control_codec::INNER_TYPE_GOSSIP);
                 let gossip_reply =
