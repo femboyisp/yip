@@ -50,13 +50,13 @@ const PEER_SHARDS_TTL_MS: u64 = 20_000;
 /// to a peer that has not said it received them. An older peer never will.
 const CAPS_RESENDS: u8 = 3;
 
-/// What a node knows of its peer's capabilities.
+/// What an epoch knows of the peer's capabilities.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PeerCapabilities {
+struct PeerCapabilities {
     /// The peer steps its keys on the clock.
-    pub ratchets: bool,
-    /// The peer has received this node's `Capabilities`.
-    pub acked: bool,
+    ratchets: bool,
+    /// The peer has received this epoch's `Capabilities`.
+    acked: bool,
 }
 
 const SENT_LOG_CAPACITY: usize = 32_768;
@@ -395,7 +395,9 @@ pub struct DataPlane {
     /// Whether this node steps its keys on the clock. Always on; off only to
     /// stand in for an older peer in tests.
     ratchet_supported: bool,
-    /// What this node knows of the peer's capabilities. Kept across rekeys.
+    /// What this epoch knows of the peer's capabilities. Each epoch learns
+    /// them afresh: a new handshake may come from a peer that restarted as an
+    /// older version.
     caps: PeerCapabilities,
     /// How many times this epoch has sent its `Capabilities` unprompted, and
     /// when it last did.
@@ -858,8 +860,6 @@ impl DataPlane {
     /// protection are sized to the path from the first packet.
     pub fn adopt_path_state(&mut self, old: &mut Self) {
         self.inherit_peer_shards(old);
-        self.ratchet_supported = old.ratchet_supported;
-        self.learn_capabilities(old.caps);
         std::mem::swap(&mut self.reorder_buffer, &mut old.reorder_buffer);
         self.rtt = old.rtt.for_new_counters();
         old.reorder_passthrough = true;
@@ -921,7 +921,7 @@ impl DataPlane {
     }
 
     /// Whether the peer steps its keys on the clock: it sent `Capabilities`
-    /// saying so, under this epoch or an earlier one of the same session.
+    /// saying so under this epoch.
     pub fn peer_ratchets(&self) -> bool {
         self.caps.ratchets
     }
@@ -931,25 +931,19 @@ impl DataPlane {
         self.caps.ratchets = ratchets;
     }
 
-    /// Whether the peer has received this node's `Capabilities`.
+    /// Whether the peer has received this epoch's `Capabilities`.
     pub fn peer_acked(&self) -> bool {
         self.caps.acked
     }
 
-    /// What this node knows of the peer's capabilities.
-    pub fn capabilities(&self) -> PeerCapabilities {
-        self.caps
-    }
-
-    /// Add what another epoch of the same session learned of the peer.
-    pub fn learn_capabilities(&mut self, caps: PeerCapabilities) {
-        self.caps.ratchets |= caps.ratchets;
-        self.caps.acked |= caps.acked;
-    }
-
-    /// Forget what this node knows of the peer's capabilities.
-    pub fn forget_capabilities(&mut self) {
-        self.caps = PeerCapabilities::default();
+    /// Mark this epoch as past the `Capabilities` exchange with a peer that
+    /// ratchets, so that its ticks carry only what a test is about.
+    #[cfg(test)]
+    pub(crate) fn settle_capabilities(&mut self) {
+        self.caps = PeerCapabilities {
+            ratchets: true,
+            acked: true,
+        };
     }
 
     /// Off stands in for an older peer: it never sends `Capabilities` and
@@ -965,11 +959,18 @@ impl DataPlane {
     /// Whether this shard should send `Capabilities`: in reply to the peer's,
     /// or unprompted on this epoch's first tick and then at most
     /// [`CAPS_RESENDS`] more times, one per [`IDLE_KEEPALIVE_MS`], until the
-    /// peer says it has ours.
+    /// peer says it has ours. While idle, only in place of a keepalive that is
+    /// due, so that an idle session sends nothing more than it did.
     fn capabilities_due(&self, now_ms: u64) -> bool {
         self.shard.0 == 0
             && self.ratchet_supported
             && (self.caps_reply_due || self.capabilities_resend_due(now_ms))
+            && (self.is_active(now_ms) || self.keepalive_due(now_ms))
+    }
+
+    /// Whether an idle session's keepalive is due.
+    fn keepalive_due(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.last_feedback_ms) >= IDLE_KEEPALIVE_MS
     }
 
     fn capabilities_resend_due(&self, now_ms: u64) -> bool {
@@ -1870,6 +1871,12 @@ impl DataPlane {
 
         // ── capabilities ───────────────────────────────────────────────────────
         if self.capabilities_due(now_ms) {
+            if !self.is_active(now_ms) {
+                // Sent in place of the keepalive: the next one is a full
+                // interval away. The peer takes either as a sign of life the
+                // same way: an authenticated control packet.
+                self.last_feedback_ms = now_ms;
+            }
             if self.capabilities_resend_due(now_ms) {
                 self.caps_sends += 1;
                 self.caps_sent_ms = Some(now_ms);
@@ -2745,10 +2752,7 @@ mod tests {
     fn idle_sessions_stop_periodic_feedback_and_keep_alive() {
         let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
         // Past the capabilities exchange, which would take a tick.
-        b.learn_capabilities(PeerCapabilities {
-            ratchets: true,
-            acked: true,
-        });
+        b.settle_capabilities();
         let dgs: Vec<Vec<u8>> = a
             .on_tun_packet(&[0x45u8; 200], 100)
             .iter()
@@ -3383,45 +3387,87 @@ mod tests {
     }
 
     /// Tick `from` at `now_ms` and hand what it sends to `to`, unless `lose`.
-    fn tick_to(from: &mut DataPlane, to: &mut DataPlane, now_ms: u64, lose: bool) {
+    /// Returns how many datagrams `from` sent, and how many `to` sent back.
+    fn tick_to(
+        from: &mut DataPlane,
+        to: &mut DataPlane,
+        now_ms: u64,
+        lose: bool,
+    ) -> (usize, usize) {
         let sent = from.tick(now_ms).map(<[_]>::to_vec).unwrap_or_default();
+        let mut back = 0;
         if !lose {
             for dg in &sent {
-                let _ = to.on_udp_datagram(&dg.bytes, now_ms);
+                back += match to.on_udp_datagram(&dg.bytes, now_ms) {
+                    Outcome::Send(p)
+                    | Outcome::TunWriteThenSend(_, p)
+                    | Outcome::TunWriteBatchThenSend(_, p) => p.len(),
+                    _ => 0,
+                };
             }
         }
+        (sent.len(), back)
+    }
+
+    /// Make both sessions active: each sends the other a data packet.
+    fn activate(a: &mut DataPlane, b: &mut DataPlane, now_ms: u64) {
+        for dg in a.on_tun_packet(&[0x45u8; 60], now_ms).to_vec() {
+            let _ = b.on_udp_datagram(&dg.bytes, now_ms);
+        }
+        for dg in b.on_tun_packet(&[0x45u8; 60], now_ms).to_vec() {
+            let _ = a.on_udp_datagram(&dg.bytes, now_ms);
+        }
+        assert!(a.is_active(now_ms) && b.is_active(now_ms));
     }
 
     fn knows_and_heard(dp: &DataPlane) -> bool {
         dp.peer_ratchets() && dp.peer_acked()
     }
 
+    /// Tick both every second from `from_ms` for `intervals` keepalive
+    /// intervals, delivering everything.
+    fn idle_along(a: &mut DataPlane, b: &mut DataPlane, from_ms: u64, intervals: u64) -> u64 {
+        let mut t = from_ms;
+        while t < from_ms + intervals * IDLE_KEEPALIVE_MS {
+            tick_to(a, b, t, false);
+            tick_to(b, a, t, false);
+            t += 1_000;
+        }
+        t
+    }
+
+    /// While data moves, the exchange takes the first tick and the next.
     #[test]
     fn capabilities_are_exchanged_on_first_tick() {
+        const T: u64 = 100_000;
         for staggered in [true, false] {
             let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            activate(&mut a, &mut b, T);
+            // No keepalive is due: this is the active path alone.
+            a.last_feedback_ms = T;
+            b.last_feedback_ms = T;
             if staggered {
-                tick_to(&mut a, &mut b, 10, false);
-                tick_to(&mut b, &mut a, 20, false);
-                tick_to(&mut a, &mut b, 30, false);
-                tick_to(&mut b, &mut a, 40, false);
+                tick_to(&mut a, &mut b, T + 10, false);
+                tick_to(&mut b, &mut a, T + 20, false);
+                tick_to(&mut a, &mut b, T + 30, false);
+                tick_to(&mut b, &mut a, T + 40, false);
             } else {
-                let from_a = a.tick(10).map(<[_]>::to_vec).unwrap_or_default();
-                let from_b = b.tick(10).map(<[_]>::to_vec).unwrap_or_default();
+                let from_a = a.tick(T + 10).map(<[_]>::to_vec).unwrap_or_default();
+                let from_b = b.tick(T + 10).map(<[_]>::to_vec).unwrap_or_default();
                 for dg in &from_a {
-                    let _ = b.on_udp_datagram(&dg.bytes, 15);
+                    let _ = b.on_udp_datagram(&dg.bytes, T + 15);
                 }
                 for dg in &from_b {
-                    let _ = a.on_udp_datagram(&dg.bytes, 15);
+                    let _ = a.on_udp_datagram(&dg.bytes, T + 15);
                 }
-                tick_to(&mut a, &mut b, 20, false);
-                tick_to(&mut b, &mut a, 20, false);
+                tick_to(&mut a, &mut b, T + 20, false);
+                tick_to(&mut b, &mut a, T + 20, false);
             }
             assert!(knows_and_heard(&a), "a, staggered: {staggered}");
             assert!(knows_and_heard(&b), "b, staggered: {staggered}");
             // Nothing more to say, however long the session idles.
-            let mut t = 50;
-            while t < 50 + 6 * IDLE_KEEPALIVE_MS {
+            let mut t = T + 50;
+            while t < T + 6 * IDLE_KEEPALIVE_MS {
                 assert!(!a.capabilities_due(t) && !b.capabilities_due(t), "{t}");
                 tick_to(&mut a, &mut b, t, false);
                 tick_to(&mut b, &mut a, t, false);
@@ -3430,21 +3476,51 @@ mod tests {
         }
     }
 
+    /// An idle epoch says it in place of keepalives it sends anyway.
+    #[test]
+    fn idle_capability_exchange_adds_no_datagrams() {
+        let run = |supported: bool| {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            a.set_ratchet_supported(supported);
+            b.set_ratchet_supported(supported);
+            let (mut from_a, mut from_b) = (0, 0);
+            let mut t = 3_000;
+            assert!(!a.is_active(t) && !b.is_active(t));
+            while t < 3_000 + 6 * IDLE_KEEPALIVE_MS {
+                let (sent, back) = tick_to(&mut a, &mut b, t, false);
+                from_a += sent;
+                from_b += back;
+                let (sent, back) = tick_to(&mut b, &mut a, t, false);
+                from_b += sent;
+                from_a += back;
+                t += 1_000;
+            }
+            (from_a, from_b, knows_and_heard(&a) && knows_and_heard(&b))
+        };
+        let (a_caps, b_caps, done) = run(true);
+        let (a_none, b_none, _) = run(false);
+        assert!(done, "the exchange completes on keepalives alone");
+        assert!(a_none > 0, "keepalives go out");
+        assert_eq!((a_caps, b_caps), (a_none, b_none));
+    }
+
     #[test]
     fn capabilities_resent_until_received() {
+        const K: u64 = IDLE_KEEPALIVE_MS;
         let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
-        tick_to(&mut a, &mut b, 10, true);
+        assert!(!a.capabilities_due(K - 1), "idle: waits for the keepalive");
+        tick_to(&mut a, &mut b, K, true);
         assert!(!b.peer_ratchets());
-        assert!(!a.capabilities_due(10 + IDLE_KEEPALIVE_MS - 1));
-        assert!(a.capabilities_due(10 + IDLE_KEEPALIVE_MS));
-        tick_to(&mut a, &mut b, 10 + IDLE_KEEPALIVE_MS, false);
+        assert!(!a.capabilities_due(2 * K - 1));
+        assert!(a.capabilities_due(2 * K));
+        tick_to(&mut a, &mut b, 2 * K, false);
         assert!(b.peer_ratchets(), "the resend got through");
 
-        // Toward a peer that never answers: the first tick and three more.
+        // Toward a peer that never answers: the first send and three more.
         let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
         let mut sends = 0;
         let mut t = 10;
-        while t < 10 + 20 * IDLE_KEEPALIVE_MS {
+        while t < 10 + 20 * K {
             if a.capabilities_due(t) {
                 sends += 1;
             }
@@ -3452,7 +3528,56 @@ mod tests {
             t += 1_000;
         }
         assert_eq!(sends, 4);
+        assert_eq!(a.caps_sends, 4);
         assert!(!a.peer_ratchets() && !a.peer_acked());
+    }
+
+    /// b hears a, but a does not hear b: b keeps answering until a does, and
+    /// never takes itself as heard before a has heard it.
+    #[test]
+    fn capabilities_resent_while_the_peer_has_not_learned() {
+        const K: u64 = IDLE_KEEPALIVE_MS;
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let mut t = K;
+        while t < 7 * K {
+            tick_to(&mut a, &mut b, t, false);
+            tick_to(&mut b, &mut a, t, t < 3 * K);
+            assert!(a.peer_ratchets() || !b.peer_acked(), "{t}");
+            t += 1_000;
+        }
+        assert!(knows_and_heard(&a) && knows_and_heard(&b));
+    }
+
+    /// a's reply to b is lost, so b never hears that a has its `Capabilities`.
+    /// That costs b a few resends in this epoch; the next starts over.
+    #[test]
+    fn a_lost_reply_costs_only_that_epoch() {
+        const T: u64 = 100_000;
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        activate(&mut a, &mut b, T);
+        tick_to(&mut a, &mut b, T + 10, false);
+        tick_to(&mut b, &mut a, T + 20, false);
+        tick_to(&mut a, &mut b, T + 30, true);
+        assert!(knows_and_heard(&a));
+        assert!(b.peer_ratchets() && !b.peer_acked());
+        let mut t = T + 40;
+        while t < T + 10 * IDLE_KEEPALIVE_MS {
+            tick_to(&mut a, &mut b, t, false);
+            tick_to(&mut b, &mut a, t, false);
+            t += 1_000;
+        }
+        assert!(!b.peer_acked(), "a has nothing to answer");
+        assert_eq!(b.caps_sends, 4, "b's sends in this epoch are bounded");
+
+        let (mut a2, mut b2) = dataplane_pair(TunnelMode::L3Tun, false);
+        a2.adopt_path_state(&mut a);
+        b2.adopt_path_state(&mut b);
+        assert!(
+            !a2.peer_ratchets() && !b2.peer_ratchets(),
+            "a new epoch asks again"
+        );
+        idle_along(&mut a2, &mut b2, t, 3);
+        assert!(knows_and_heard(&a2) && knows_and_heard(&b2));
     }
 
     #[test]
@@ -3471,22 +3596,19 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_follow_a_rekey_and_only_shard_0_sends_them() {
+    fn a_new_epoch_learns_capabilities_afresh_and_only_shard_0_sends_them() {
         let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
-        tick_to(&mut a, &mut b, 10, false);
-        tick_to(&mut b, &mut a, 20, false);
-        tick_to(&mut a, &mut b, 30, false);
+        let t = idle_along(&mut a, &mut b, 3_000, 3);
         assert!(knows_and_heard(&a) && knows_and_heard(&b));
 
         let (mut next, _) = dataplane_pair(TunnelMode::L3Tun, false);
-        assert!(next.capabilities_due(40), "a new epoch starts unaware");
         next.adopt_path_state(&mut a);
-        assert!(knows_and_heard(&next));
-        assert!(!next.capabilities_due(40), "and stays quiet once it knows");
+        assert!(!next.peer_ratchets() && !next.peer_acked());
+        assert!(next.capabilities_due(t), "a new epoch asks again");
 
         let (mut shard, _) = dataplane_pair(TunnelMode::L3Tun, false);
         shard.set_shard(1, 4);
-        assert!(!shard.capabilities_due(40), "only shard 0 tells the peer");
+        assert!(!shard.capabilities_due(t), "only shard 0 tells the peer");
     }
 
     /// The socket filter reads the counter at this offset.

@@ -252,10 +252,6 @@ pub struct SessionEpochMsg {
     /// Whether the peer is known to have this epoch. If not, it is only used for
     /// receiving until the peer is seen to use it.
     pub confirmed: bool,
-    /// Whether this epoch begins a new session rather than rekeying the one
-    /// the shards hold: what they knew of the peer no longer holds (it may
-    /// have restarted as an older version).
-    pub fresh: bool,
     /// Replay window of the epoch, shared by all shards.
     pub replay: yip_crypto::SharedReplay,
 }
@@ -269,7 +265,6 @@ impl PartialEq for SessionEpochMsg {
             && self.hp_key == other.hp_key
             && self.endpoint == other.endpoint
             && self.confirmed == other.confirmed
-            && self.fresh == other.fresh
             && self.replay.same_window(&other.replay)
     }
 }

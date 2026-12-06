@@ -4439,47 +4439,81 @@ fn tick_into(from: &mut PeerManager, to: &mut PeerManager, from_ep: SocketAddr, 
     }
 }
 
-#[test]
-fn ratchet_capability_survives_rekey_and_clears_on_drop() {
+/// Exchange capabilities between a fresh pair, then rekey it (a initiates,
+/// and its first data packet confirms the new epoch to b) at `t`.
+fn exchange_then_rekey(t: u64) -> (PeerManager, PeerManager, SocketAddr, SocketAddr) {
     let (mut a, mut b, ep_a, ep_b, _, kp_b) = established_pm_pair(u64::MAX);
-    for t in [10, 20, 30, 40, 2_000, 4_000] {
+    for t in [10, 20, 30, 40] {
         tick_into(&mut a, &mut b, ep_a, t);
         tick_into(&mut b, &mut a, ep_b, t);
     }
     for pm in [&a, &b] {
-        assert!(pm.peers[0].ratchets && pm.peers[0].ratchet_acked);
         assert!(current_dp(pm).peer_ratchets() && current_dp(pm).peer_acked());
     }
 
     let old = established_tag(&a, 0);
     let peer_hex: String = kp_b.public.iter().map(|b| format!("{b:02x}")).collect();
-    a.trigger_rekey(&peer_hex, 5_000).expect("rekey");
+    a.trigger_rekey(&peer_hex, t).expect("rekey");
     let inits = a.drain_tick_egress();
     let mut resp = Vec::new();
     for init in &inits {
-        resp.extend(resp_bytes(&b.on_udp(ep_a, &init.bytes, 5_001)));
+        resp.extend(resp_bytes(&b.on_udp(ep_a, &init.bytes, t + 1)));
     }
-    let _ = a.on_udp(ep_b, &resp[0], 5_002);
+    let _ = a.on_udp(ep_b, &resp[0], t + 2);
     assert_ne!(established_tag(&a, 0), old, "a switched epochs");
-    // The first packet under the new epoch confirms it to b.
     let data: Vec<Vec<u8>> = a
-        .on_tun(&dummy_tun_pkt(), 5_003)
+        .on_tun(&dummy_tun_pkt(), t + 3)
         .iter()
         .map(|d| d.bytes.clone())
         .collect();
     for dg in &data {
-        let _ = b.on_udp(ep_a, dg, 5_004);
+        let _ = b.on_udp(ep_a, dg, t + 4);
     }
     assert_eq!(established_tag(&b, 0), established_tag(&a, 0));
-    for pm in [&mut a, &mut b] {
-        let _ = pm.tick(5_005);
-        assert!(pm.peers[0].ratchets && pm.peers[0].ratchet_acked);
-        let dp = current_dp(pm);
-        assert!(dp.peer_ratchets() && dp.peer_acked(), "the new epoch knows");
-    }
+    (a, b, ep_a, ep_b)
+}
 
-    a.drop_session(0, 6_000);
-    assert!(!a.peers[0].ratchets && !a.peers[0].ratchet_acked);
+fn current_dp_mut(pm: &mut PeerManager) -> &mut DataPlane {
+    match &mut pm.peers[0].state {
+        PeerSessionState::Established(epochs) => epochs.current_mut(),
+        _ => panic!("not established"),
+    }
+}
+
+#[test]
+fn a_new_epoch_starts_unconfirmed_and_reconfirms() {
+    let (mut a, mut b, ep_a, ep_b) = exchange_then_rekey(5_000);
+    for pm in [&a, &b] {
+        let dp = current_dp(pm);
+        assert!(
+            !dp.peer_ratchets() && !dp.peer_acked(),
+            "a new epoch asks again"
+        );
+    }
+    for t in [5_005, 5_015, 5_025, 5_035] {
+        tick_into(&mut a, &mut b, ep_a, t);
+        tick_into(&mut b, &mut a, ep_b, t);
+    }
+    for pm in [&a, &b] {
+        let dp = current_dp(pm);
+        assert!(dp.peer_ratchets() && dp.peer_acked(), "and hears back");
+    }
+}
+
+/// The peer comes back on the next epoch as an older version (emulated by
+/// making b's new epoch not ratchet): a must not carry over what it knew.
+#[test]
+fn capability_reconfirms_after_peer_restart_as_legacy() {
+    let (mut a, mut b, ep_a, ep_b) = exchange_then_rekey(5_000);
+    current_dp_mut(&mut b).set_ratchet_supported(false);
+    let mut t = 5_005;
+    while t < 5_005 + 4 * crate::dataplane::IDLE_KEEPALIVE_MS {
+        tick_into(&mut a, &mut b, ep_a, t);
+        tick_into(&mut b, &mut a, ep_b, t);
+        t += 1_000;
+    }
+    let dp = current_dp(&a);
+    assert!(!dp.peer_ratchets() && !dp.peer_acked());
 }
 
 /// A `Capabilities` frame opened by one shard reaches every shard.
@@ -4552,9 +4586,8 @@ fn a_new_session_forgets_the_capability_on_every_shard() {
         tick_into(&mut b[0], &mut a[0], *ep_b, t);
         pair.sync(t);
     }
-    for pm in pair.a.iter_mut() {
-        let _ = pm.tick(20);
-        assert!(pm.peers[0].ratchets && pm.peers[0].ratchet_acked);
+    for pm in &pair.a {
+        assert!(current_dp(pm).peer_ratchets() && current_dp(pm).peer_acked());
     }
 
     pair.a[0].drop_session(0, 1_000);
@@ -4565,6 +4598,5 @@ fn a_new_session_forgets_the_capability_on_every_shard() {
     for (shard, pm) in pair.a.iter_mut().enumerate() {
         let _ = pm.tick(1_004);
         assert!(!current_dp(pm).peer_ratchets(), "shard {shard}");
-        assert!(!pm.peers[0].ratchets, "shard {shard}");
     }
 }

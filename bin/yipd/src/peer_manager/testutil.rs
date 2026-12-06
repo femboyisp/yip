@@ -90,7 +90,7 @@ pub(super) fn fake_established_dataplane(conn_tag: u64, peer_addr: SocketAddr) -
         false,
         1200,
     );
-    settle_capabilities(&mut dp);
+    dp.settle_capabilities();
     dp
 }
 
@@ -129,17 +129,8 @@ pub(super) fn fake_established_dataplane_with_obf(
         obf_on,
         1200,
     );
-    settle_capabilities(&mut dp);
+    dp.settle_capabilities();
     dp
-}
-
-/// Mark `dp` as past the `Capabilities` exchange with a peer that ratchets,
-/// so its ticks carry only what the test is about.
-pub(super) fn settle_capabilities(dp: &mut DataPlane) {
-    dp.learn_capabilities(crate::dataplane::PeerCapabilities {
-        ratchets: true,
-        acked: true,
-    });
 }
 
 pub(super) fn established_tag(pm: &PeerManager, idx: usize) -> Option<u64> {

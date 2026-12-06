@@ -234,7 +234,6 @@ impl PeerManager {
         self.peers[idx].state = PeerSessionState::Idle;
         self.peers[idx].path.reset(now_ms);
         self.peers[idx].admitted_cert_not_after = None;
-        self.peers[idx].set_capabilities(PeerCapabilities::default());
         self.peer_stats_dirty = true;
     }
 

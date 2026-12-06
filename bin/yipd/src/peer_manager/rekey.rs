@@ -547,7 +547,6 @@ impl PeerManager {
         if self.crypto_workers > 0 {
             dp.set_crypto_workers(self.crypto_workers);
         }
-        dp.learn_capabilities(self.peers[idx].capabilities());
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
             unreachable!("state cannot change between the two borrows above")
         };
@@ -698,7 +697,6 @@ impl PeerManager {
         if self.crypto_workers > 0 {
             dp.set_crypto_workers(self.crypto_workers);
         }
-        dp.learn_capabilities(self.peers[idx].capabilities());
 
         // Prime the new epoch (BEFORE `dp` moves into `promote_from_rekey`
         // below), emitting via the helper. Clone the FULL `EgressDatagram`s

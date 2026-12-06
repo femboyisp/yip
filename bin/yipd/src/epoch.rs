@@ -7,7 +7,7 @@
 
 use std::net::SocketAddr;
 
-use crate::dataplane::{DataPlane, Outcome, PeerCapabilities};
+use crate::dataplane::{DataPlane, Outcome};
 use crate::handshake::HandshakeState;
 use yip_io::poll::EgressDatagram;
 
@@ -324,27 +324,6 @@ impl EpochSet {
         std::iter::once(&mut *self.current)
             .chain(self.next.as_mut().map(|n| &mut *n.dp))
             .chain(self.previous.as_deref_mut())
-    }
-
-    /// What the epochs together know of the peer's capabilities; each of them
-    /// is given all of it.
-    pub fn share_capabilities(&mut self) -> PeerCapabilities {
-        let mut caps = PeerCapabilities::default();
-        for dp in self.epochs_mut() {
-            caps.ratchets |= dp.peer_ratchets();
-            caps.acked |= dp.peer_acked();
-        }
-        for dp in self.epochs_mut() {
-            dp.learn_capabilities(caps);
-        }
-        caps
-    }
-
-    /// Forget what the epochs know of the peer's capabilities.
-    pub fn forget_capabilities(&mut self) {
-        for dp in self.epochs_mut() {
-            dp.forget_capabilities();
-        }
     }
 
     /// A control packet just opened here that the other shards need, as
