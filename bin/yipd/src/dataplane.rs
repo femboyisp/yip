@@ -715,7 +715,6 @@ impl DataPlane {
     }
 
     /// Access the underlying AEAD session.
-    #[cfg_attr(not(test), expect(dead_code, reason = "helper for inspecting session"))]
     pub fn session(&self) -> &yip_crypto::Session {
         &self.session
     }

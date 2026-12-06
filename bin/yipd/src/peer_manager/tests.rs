@@ -5018,6 +5018,32 @@ fn ratchet_resets_on_full_rekey() {
     }
 }
 
+/// The phase bits datagrams carry on the wire, one per distinct counter:
+/// data in the clear counter the socket filter reads, `Control` big-endian
+/// after the type byte, `EncryptedControl` little-endian there.
+fn wire_phases(dgs: &[Vec<u8>]) -> Vec<bool> {
+    let mut counters: Vec<u64> = dgs
+        .iter()
+        .filter_map(|dg| {
+            let at = yip_io::reuseport::COUNTER_OFFSET;
+            let eight = |from: usize| -> [u8; 8] { dg[from..from + 8].try_into().unwrap() };
+            match dg[0] {
+                t if t == PacketType::Data as u8 || t == PacketType::SteeredData as u8 => {
+                    Some(u64::from_be_bytes(eight(at)))
+                }
+                t if t == PacketType::Control as u8 => Some(u64::from_be_bytes(eight(1))),
+                t if t == PacketType::EncryptedControl as u8 => Some(u64::from_le_bytes(eight(1))),
+                _ => None,
+            }
+        })
+        .collect();
+    counters.dedup();
+    counters
+        .iter()
+        .map(|c| c & yip_crypto::PHASE_BIT != 0)
+        .collect()
+}
+
 /// An older peer never sends `Capabilities`, so the newer side never steps:
 /// its phase bit stays 0 and data keeps flowing both ways through five
 /// ratchet intervals.
@@ -5060,12 +5086,21 @@ fn legacy_peer_never_ratchets_and_keeps_working() {
                 .map(|d| d.bytes.clone())
                 .collect();
             assert!(!dgs.is_empty());
+            if from_a {
+                assert_eq!(wire_phases(&dgs), [false], "interval {n}");
+            }
             assert!(
                 dgs.iter().any(|dg| delivers(&to.on_udp(ep, dg, now + 1))),
                 "interval {n}: data from {}",
                 if from_a { "a" } else { "b" }
             );
         }
+        // And what a sends on its own: feedback and keepalives.
+        let control: Vec<Vec<u8>> = a
+            .tick(t + 20)
+            .map(|out| out.iter().map(|d| d.bytes.clone()).collect())
+            .unwrap_or_default();
+        assert!(!wire_phases(&control).contains(&true), "interval {n}");
         t += 20;
     }
 }

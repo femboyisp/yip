@@ -3908,6 +3908,11 @@ fn epoch_msg(
     endpoint: Option<SocketAddr>,
     confirmed: bool,
 ) -> crate::sharding::SessionEpochMsg {
+    // The raw keys are the epoch's first; they are erased at its first step.
+    debug_assert!(
+        dp.session().send_step() == 0 && dp.session().recv_step() == 0,
+        "an epoch is given to the other shards before it steps"
+    );
     crate::sharding::SessionEpochMsg {
         peer_pk,
         send_key: *dp.raw_send_key(),
