@@ -4753,3 +4753,264 @@ fn a_new_session_forgets_the_capability_on_every_shard() {
         assert!(!current_dp(pm).peer_ratchets(), "shard {shard}");
     }
 }
+
+/// What an idle pair did over a long run, for the ratchet tests.
+struct IdleRun {
+    /// Datagrams sent that were not handshakes.
+    datagrams: usize,
+    /// Handshake datagrams (rekeys).
+    handshakes: usize,
+    /// Step advances over every epoch, both sides.
+    key_changes: u64,
+    /// The highest step any epoch reached.
+    max_step: u64,
+    /// Epochs the pair went through.
+    epochs: usize,
+    a: PeerManager,
+    b: PeerManager,
+    ep_a: SocketAddr,
+    ep_b: SocketAddr,
+}
+
+fn udp_of(out: DispatchOut<'_>) -> Vec<EgressDatagram> {
+    match out {
+        DispatchOut::Udp(e) | DispatchOut::Both(_, e) | DispatchOut::TunBatchThenUdp(_, e) => {
+            e.to_vec()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// An established pair that has moved one data packet, then idles for
+/// `minutes`, ticked every simulated second with all egress delivered.
+fn idle_run(ratchet: bool, minutes: u64) -> IdleRun {
+    use std::collections::HashMap;
+    let (mut a, mut b, ep_a, ep_b, _, _) = established_pm_pair(crate::epoch::IDLE_REKEY_MS);
+    if !ratchet {
+        current_dp_mut(&mut a).set_ratchet_supported(false);
+        current_dp_mut(&mut b).set_ratchet_supported(false);
+    }
+    let mut wire: Vec<(bool, EgressDatagram)> = a
+        .on_tun(&dummy_tun_pkt(), 1)
+        .iter()
+        .map(|d| (true, d.clone()))
+        .collect();
+    let (mut datagrams, mut handshakes) = (0, 0);
+    // The highest step seen per (side, epoch); the epoch's tag names it.
+    let mut steps: HashMap<(bool, u64), u64> = HashMap::new();
+    let legacy = |a: &mut PeerManager, b: &mut PeerManager| {
+        // A rekey's new epoch starts as supporting, so pin every one.
+        if !ratchet {
+            current_dp_mut(a).set_ratchet_supported(false);
+            current_dp_mut(b).set_ratchet_supported(false);
+        }
+    };
+    for t in (2..=minutes * 60).map(|s| s * 1_000) {
+        legacy(&mut a, &mut b);
+        for (from_a, d) in std::mem::take(&mut wire) {
+            let back = if from_a {
+                udp_of(b.on_udp(ep_a, &d.bytes, t))
+            } else {
+                udp_of(a.on_udp(ep_b, &d.bytes, t))
+            };
+            wire.extend(back.into_iter().map(|e| (!from_a, e)));
+        }
+        legacy(&mut a, &mut b);
+        if let Some(out) = a.tick(t) {
+            wire.extend(out.iter().map(|d| (true, d.clone())));
+        }
+        if let Some(out) = b.tick(t) {
+            wire.extend(out.iter().map(|d| (false, d.clone())));
+        }
+        legacy(&mut a, &mut b);
+        for (_, d) in &wire {
+            let first = d.bytes.first().copied();
+            if first == Some(PacketType::HandshakeInit as u8)
+                || first == Some(PacketType::HandshakeResp as u8)
+            {
+                handshakes += 1;
+            } else {
+                datagrams += 1;
+            }
+        }
+        for (side, pm) in [(true, &a), (false, &b)] {
+            let dp = current_dp(pm);
+            let step = steps.entry((side, dp.conn_tag())).or_insert(0);
+            *step = (*step).max(dp.session().send_step());
+        }
+    }
+    IdleRun {
+        datagrams,
+        handshakes,
+        key_changes: steps.values().sum(),
+        max_step: steps.values().copied().max().unwrap_or(0),
+        epochs: steps.len() / 2,
+        a,
+        b,
+        ep_a,
+        ep_b,
+    }
+}
+
+/// Both ways, one data packet each opens at the other end.
+fn assert_data_both_ways(run: &mut IdleRun, t: u64) {
+    for (from_a, now) in [(true, t), (false, t + 10)] {
+        let (from, to, ep) = if from_a {
+            (&mut run.a, &mut run.b, run.ep_a)
+        } else {
+            (&mut run.b, &mut run.a, run.ep_b)
+        };
+        let dgs: Vec<Vec<u8>> = from
+            .on_tun(&dummy_tun_pkt(), now)
+            .iter()
+            .map(|d| d.bytes.clone())
+            .collect();
+        assert!(!dgs.is_empty());
+        assert!(
+            dgs.iter().any(|dg| delivers(&to.on_udp(ep, dg, now + 1))),
+            "data delivers from {}",
+            if from_a { "a" } else { "b" }
+        );
+    }
+}
+
+/// R4: an idle pair steps its keys for 30 minutes without sending a datagram
+/// more than one that never ratchets. A full rekey every 8-10 idle minutes
+/// starts an epoch back at step 0, so what counts is key changes over all of
+/// them.
+#[test]
+fn idle_pair_ratchets_for_30_minutes_without_extra_packets() {
+    let mut on = idle_run(true, 30);
+    let off = idle_run(false, 30);
+    eprintln!(
+        "ratchet: {} datagrams, {} handshake, {} key changes, max step {}, {} epochs; \
+         plain: {} datagrams, {} handshake, {} epochs",
+        on.datagrams,
+        on.handshakes,
+        on.key_changes,
+        on.max_step,
+        on.epochs,
+        off.datagrams,
+        off.handshakes,
+        off.epochs
+    );
+    assert!(on.key_changes >= 12, "key changes {}", on.key_changes);
+    assert!(on.max_step >= 4, "max step {}", on.max_step);
+    assert_eq!(off.key_changes, 0);
+    // The two runs are separate sessions, with their own random epoch
+    // lengths, so they differ by the phase of the keepalive clock where an
+    // epoch begins (at most a datagram a side each); inside one epoch, below,
+    // the counts are exactly equal.
+    assert!(
+        on.datagrams.abs_diff(off.datagrams) <= 2 * on.epochs,
+        "{} datagrams against {}",
+        on.datagrams,
+        off.datagrams
+    );
+    assert_data_both_ways(&mut on, 31 * 60_000);
+}
+
+/// R4 (c), exactly: within one epoch (a data-carrying epoch is rekeyed after
+/// 8 minutes at the soonest) Capabilities frames take the place of idle
+/// keepalives, so ratcheting adds not one datagram.
+#[test]
+fn ratcheting_adds_no_datagrams_within_an_epoch() {
+    for _ in 0..5 {
+        let on = idle_run(true, 7);
+        let off = idle_run(false, 7);
+        assert_eq!((on.epochs, off.epochs), (1, 1));
+        assert_eq!(on.handshakes + off.handshakes, 0);
+        assert!(on.max_step >= 3, "it did ratchet: {}", on.max_step);
+        assert_eq!(on.datagrams, off.datagrams);
+    }
+}
+
+/// Every shard of both nodes steps together, and a packet sealed on any shard
+/// opens on any shard of the other node.
+#[test]
+fn sharded_pair_steps_in_lockstep() {
+    let mut pair = ShardedPair::new(4);
+    for t in [10, 11, 12, 13] {
+        let ShardedPair { a, b, ep_a, ep_b } = &mut pair;
+        tick_into(&mut a[0], &mut b[0], *ep_a, t);
+        tick_into(&mut b[0], &mut a[0], *ep_b, t);
+        pair.sync(t);
+    }
+    let interval = crate::epoch::rekey_interval_for(
+        crate::dataplane::RATCHET_MS,
+        current_dp(&pair.a[0]).conn_tag(),
+    );
+    for pm in pair.a.iter_mut().chain(pair.b.iter_mut()) {
+        assert!(current_dp(pm).peer_ratchets());
+    }
+    // Shard 0 steps with every shard's tick; the others only tick.
+    for n in 1..=3u64 {
+        let t = n * interval + 1_000;
+        for pm in pair.a.iter_mut().chain(pair.b.iter_mut()) {
+            let _ = pm.tick(t);
+        }
+        for pm in pair.a.iter().chain(pair.b.iter()) {
+            let dp = current_dp(pm);
+            assert_eq!(dp.session().send_step(), n);
+            assert_eq!(dp.session().recv_step(), n);
+            assert_eq!(dp.ctrl_codec.send_step(), n);
+            assert_eq!(dp.ctrl_codec.recv_step(), n);
+        }
+    }
+    // A packet is delivered once across shards (they share replay state), so
+    // each pair of shards gets a packet of its own.
+    let t = 3 * interval + 2_000;
+    for sender in 0..4 {
+        for receiver in 0..4 {
+            let data = pair.a[sender].on_tun(&dummy_tun_pkt(), t)[0].bytes.clone();
+            assert!(
+                delivers(&pair.b[receiver].on_udp(pair.ep_a, &data, t + 1)),
+                "a{sender} -> b{receiver}"
+            );
+            let data = pair.b[sender].on_tun(&dummy_tun_pkt(), t)[0].bytes.clone();
+            assert!(
+                delivers(&pair.a[receiver].on_udp(pair.ep_b, &data, t + 1)),
+                "b{sender} -> a{receiver}"
+            );
+        }
+    }
+}
+
+/// A full rekey starts its epoch at step 0 whatever step the old one reached.
+#[test]
+fn ratchet_resets_on_full_rekey() {
+    let (mut a, mut b, ep_a, ep_b, kp_b) = ratcheting_pm_pair();
+    let interval =
+        crate::epoch::rekey_interval_for(crate::dataplane::RATCHET_MS, current_dp(&a).conn_tag());
+    let t = 2 * interval + 1_000;
+    let _ = a.tick(t);
+    let _ = b.tick(t);
+    assert_eq!(current_dp(&a).session().send_step(), 2);
+    let old = established_tag(&a, 0);
+
+    let peer_hex: String = kp_b.public.iter().map(|b| format!("{b:02x}")).collect();
+    a.trigger_rekey(&peer_hex, t + 10).expect("rekey");
+    let inits = a.drain_tick_egress();
+    let mut resp = Vec::new();
+    for init in &inits {
+        resp.extend(resp_bytes(&b.on_udp(ep_a, &init.bytes, t + 11)));
+    }
+    let _ = a.on_udp(ep_b, &resp[0], t + 12);
+    let data: Vec<Vec<u8>> = a
+        .on_tun(&dummy_tun_pkt(), t + 13)
+        .iter()
+        .map(|d| d.bytes.clone())
+        .collect();
+    for dg in &data {
+        let _ = b.on_udp(ep_a, dg, t + 14);
+    }
+    assert_ne!(established_tag(&a, 0), old);
+    assert_eq!(established_tag(&a, 0), established_tag(&b, 0));
+    for pm in [&a, &b] {
+        let dp = current_dp(pm);
+        assert_eq!(dp.session().send_step(), 0);
+        assert_eq!(dp.session().recv_step(), 0);
+        assert_eq!(dp.ctrl_codec.send_step(), 0);
+        assert_eq!(dp.ctrl_codec.recv_step(), 0);
+    }
+}
