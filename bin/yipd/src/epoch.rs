@@ -514,6 +514,16 @@ impl EpochSet {
             .map(|n| n.cached_resp.as_slice())
     }
 
+    /// Answer a retransmit of the Init `next` was installed from, if this
+    /// is one, with its cached `[HandshakeResp]` (see
+    /// [`Self::next_cached_resp_for`]). The initiator may switch on this
+    /// answer rather than the first, so `next`'s key steps count from now.
+    pub fn answer_init_again(&mut self, init_eph: &[u8; 32], now_ms: u64) -> Option<Vec<u8>> {
+        let next = self.next.as_mut().filter(|n| &n.init_eph == init_eph)?;
+        next.created_ms = next.dp.ratchet_clock(now_ms);
+        Some(next.cached_resp.clone())
+    }
+
     /// The unconfirmed epoch, if any.
     pub fn next_mut(&mut self) -> Option<&mut DataPlane> {
         self.next.as_mut().map(|n| &mut *n.dp)
@@ -781,9 +791,6 @@ mod tests {
             .collect()
     }
 
-    /// #312: a rekey must not let the new epoch's packets reach TCP ahead of
-    /// what the old epoch still holds behind a gap. TCP would take the whole
-    /// held window for lost and send it again.
     /// A pair of epochs whose `set` side is installed at `created` and whose
     /// peer began at the same time, both past the capability exchange.
     fn ratcheting_set(created: u64) -> (Box<DataPlane>, EpochSet, u64) {
@@ -831,6 +838,29 @@ mod tests {
         let interval = interval_of(&set);
         assert_eq!(set.current().ratchet_step(6_000 + interval - 1), 0);
         assert_eq!(set.current().ratchet_step(6_000 + interval), 1);
+    }
+
+    /// M5: a retransmitted Init is answered again from the cached Resp, and
+    /// the initiator may switch on that later answer; `next`'s key steps
+    /// count from the latest answer, so a long run of retries cannot put the
+    /// responder past the grace behind it.
+    #[test]
+    fn answering_a_retransmitted_init_restarts_the_next_epochs_clock() {
+        let (_, mut set, _) = ratcheting_set(0);
+        let (_, mut us_next) = epoch_pair();
+        us_next.settle_capabilities();
+        let tag = us_next.conn_tag();
+        let eph = [0x42; 32];
+        set.install_next(us_next, eph, b"resp".to_vec(), 6_000);
+        assert_eq!(set.answer_init_again(&[0x43; 32], 30_000), None);
+        assert_eq!(
+            set.answer_init_again(&eph, 9_000).as_deref(),
+            Some(&b"resp"[..])
+        );
+        assert!(set.confirm_next(tag, 10_000));
+        let interval = interval_of(&set);
+        assert_eq!(set.current().ratchet_step(9_000 + interval - 1), 0);
+        assert_eq!(set.current().ratchet_step(9_000 + interval), 1);
     }
 
     /// The superseded epoch keeps stepping on its own clock during its grace,
@@ -1020,6 +1050,9 @@ mod tests {
         assert!(set.take_desync_rekey());
     }
 
+    /// #312: a rekey must not let the new epoch's packets reach TCP ahead of
+    /// what the old epoch still holds behind a gap. TCP would take the whole
+    /// held window for lost and send it again.
     #[test]
     fn new_epoch_waits_behind_what_the_old_epoch_holds() {
         let (mut peer_old, us_old) = epoch_pair();

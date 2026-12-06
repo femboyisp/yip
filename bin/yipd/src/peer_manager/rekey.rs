@@ -516,7 +516,7 @@ impl PeerManager {
             unreachable!("rekey_init_core is only called for an Established peer")
         };
 
-        if let Some(cached) = epochs.next_cached_resp_for(&init_eph).map(<[u8]>::to_vec) {
+        if let Some(cached) = epochs.answer_init_again(&init_eph, now_ms) {
             self.egress.clear();
             self.push_rekey_egress(
                 idx,
