@@ -20,8 +20,9 @@ pub use handshake::{
     X25519_PUBLIC_KEY_LEN,
 };
 pub use session::{
-    noise_nonce, rekey_transport_key, ChaCha20Poly1305Cipher, ReplayProfile, ReplayWindow, Sealed,
-    Session, SessionPair, SharedReplay, REPLAY_WINDOW_BITS, REPLAY_WINDOW_BITS_HIGH_THROUGHPUT,
+    noise_nonce, rekey_control_key, rekey_transport_key, split_wire_counter,
+    ChaCha20Poly1305Cipher, ReplayProfile, ReplayWindow, Sealed, Session, SessionPair,
+    SharedReplay, PHASE_BIT, REPLAY_WINDOW_BITS, REPLAY_WINDOW_BITS_HIGH_THROUGHPUT,
     REPLAY_WINDOW_BITS_STANDARD, REPLAY_WORDS, REPLAY_WORDS_HIGH_THROUGHPUT, REPLAY_WORDS_STANDARD,
 };
 pub use symmetric::SymmetricState;
@@ -1184,6 +1185,138 @@ mod tests {
         let p2 = b"post-rekey epoch 1 packet payload";
         let s2 = a.seal(p2).unwrap();
         assert_eq!(b.open(s2.counter, &s2.ciphertext).unwrap(), p2);
+    }
+
+    #[test]
+    fn rekey_control_key_differs_from_transport_ratchet() {
+        let k = [0x5au8; 32];
+        assert_ne!(rekey_control_key(&k), rekey_transport_key(&k));
+        assert_eq!(rekey_control_key(&k), rekey_control_key(&k));
+        assert_eq!(rekey_transport_key(&k), rekey_transport_key(&k));
+    }
+
+    #[test]
+    fn phased_session_roundtrip_across_steps() {
+        let (mut a, mut b) = crate::test_session_pair();
+        let s0 = a.seal(b"step zero").unwrap();
+        assert_eq!(a.wire_counter(s0.counter), s0.counter);
+        assert_eq!(
+            b.open_phased(s0.counter, false, &s0.ciphertext, false)
+                .unwrap(),
+            b"step zero"
+        );
+
+        a.advance_send_to(1);
+        b.advance_recv_to(1);
+        assert_eq!(a.send_step(), 1);
+        assert_eq!(b.recv_step(), 1);
+        let s1 = a.seal(b"step one").unwrap();
+        let wire = a.wire_counter(s1.counter);
+        assert_ne!(wire & PHASE_BIT, 0);
+        assert_eq!(split_wire_counter(wire), (s1.counter, true));
+        assert_eq!(
+            b.open_phased(s1.counter, true, &s1.ciphertext, false)
+                .unwrap(),
+            b"step one"
+        );
+
+        let mut sbuf = Vec::new();
+        let c = a.seal_into(b"into", &mut sbuf).unwrap();
+        let mut obuf = Vec::new();
+        b.open_phased_into(c, true, &sbuf, false, &mut obuf)
+            .unwrap();
+        assert_eq!(obuf, b"into");
+
+        // The phase-less `open` uses the current receive step's phase.
+        let s2 = a.seal(b"plain open").unwrap();
+        assert_eq!(b.open(s2.counter, &s2.ciphertext).unwrap(), b"plain open");
+    }
+
+    #[test]
+    fn packet_from_previous_step_opens_until_dropped() {
+        let (mut a, mut b) = crate::test_session_pair();
+        let s1 = a.seal(b"late one").unwrap();
+        let s2 = a.seal(b"late two").unwrap();
+        b.advance_recv_to(1);
+        assert_eq!(
+            b.open_phased(s1.counter, false, &s1.ciphertext, false)
+                .unwrap(),
+            b"late one"
+        );
+        b.drop_previous_recv();
+        assert!(b
+            .open_phased(s2.counter, false, &s2.ciphertext, false)
+            .is_err());
+    }
+
+    #[test]
+    fn next_step_opens_only_when_allowed() {
+        let (mut a, mut b) = crate::test_session_pair();
+        a.advance_send_to(1);
+        let s = a.seal(b"early").unwrap();
+        assert!(b
+            .open_phased(s.counter, true, &s.ciphertext, false)
+            .is_err());
+        assert_eq!(
+            b.open_phased(s.counter, true, &s.ciphertext, true).unwrap(),
+            b"early"
+        );
+        assert_eq!(b.recv_step(), 0);
+    }
+
+    #[test]
+    fn flipped_phase_bit_fails_and_changes_nothing() {
+        let (mut a, mut b) = crate::test_session_pair();
+        let s = a.seal(b"step zero").unwrap();
+        assert!(b.open_phased(s.counter, true, &s.ciphertext, true).is_err());
+        assert_eq!(b.recv_step(), 0);
+        assert_eq!(
+            b.open_phased(s.counter, false, &s.ciphertext, false)
+                .unwrap(),
+            b"step zero"
+        );
+    }
+
+    #[test]
+    fn advance_by_two_keeps_no_previous() {
+        let (mut a, mut b) = crate::test_session_pair();
+        a.advance_send_to(1);
+        let s = a.seal(b"step one").unwrap();
+        b.advance_recv_to(2);
+        assert_eq!(b.recv_step(), 2);
+        assert!(b.open_phased(s.counter, true, &s.ciphertext, true).is_err());
+    }
+
+    #[test]
+    fn shards_with_shared_replay_step_independently() {
+        let (mut a, mut b1) = crate::test_session_pair();
+        let mut b2 = Session::from_raw_keys(b1.send_key(), b1.recv_key(), 0, 1).unwrap();
+        b2.use_replay(b1.share_replay());
+
+        a.advance_send_to(3);
+        b1.advance_recv_to(3);
+        b2.advance_recv_to(3);
+        let s1 = a.seal(b"first").unwrap();
+        let s2 = a.seal(b"second").unwrap();
+
+        assert_eq!(
+            b1.open_phased(s1.counter, true, &s1.ciphertext, false)
+                .unwrap(),
+            b"first"
+        );
+        assert_eq!(
+            b2.open_phased(s2.counter, true, &s2.ciphertext, false)
+                .unwrap(),
+            b"second"
+        );
+        assert_eq!(
+            b2.open_phased(s1.counter, true, &s1.ciphertext, false),
+            Err(CryptoError::Replay)
+        );
+        assert_eq!(
+            b1.open_phased(s2.counter, true, &s2.ciphertext, false),
+            Err(CryptoError::Replay)
+        );
     }
 
     #[test]
