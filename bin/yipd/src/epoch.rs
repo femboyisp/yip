@@ -82,7 +82,8 @@ pub struct EpochSet {
 }
 
 impl EpochSet {
-    pub fn new(current: Box<DataPlane>, now_ms: u64) -> Self {
+    pub fn new(mut current: Box<DataPlane>, now_ms: u64) -> Self {
+        current.set_created_ms(now_ms);
         Self {
             current,
             current_created_ms: now_ms,
@@ -362,6 +363,13 @@ impl EpochSet {
         confirmed
     }
 
+    /// `current` began at `now_ms`: its rekey schedule and its key steps both
+    /// count from here.
+    fn set_current_created_ms(&mut self, now_ms: u64) {
+        self.current_created_ms = now_ms;
+        self.current.set_created_ms(now_ms);
+    }
+
     /// Switch to `next`: the old epoch becomes receive-only `previous`.
     fn promote_next(&mut self, now_ms: u64) {
         let Some(new) = self.next.take() else {
@@ -369,7 +377,7 @@ impl EpochSet {
         };
         let mut old = std::mem::replace(&mut self.current, new.dp);
         self.current.adopt_path_state(&mut old);
-        self.current_created_ms = now_ms;
+        self.set_current_created_ms(now_ms);
         self.previous = Some(old);
         self.previous_retire_ms = now_ms.saturating_add(PREVIOUS_EPOCH_GRACE_MS);
         self.epoch = self.epoch.saturating_add(1);
@@ -383,20 +391,18 @@ impl EpochSet {
         now_ms: u64,
     ) -> Result<(u8, Vec<u8>), crate::control_codec::ControlError> {
         // current
-        let res = self
-            .current
-            .ctrl_codec
-            .open(&mut self.current.ctrl_replay, dg, false);
+        let res = Self::open_control(&mut self.current, dg, now_ms);
         if res.is_ok() {
             return res;
         }
 
         // next (responder unconfirmed new epoch)
         if self.next.is_some() {
-            let next_res = {
-                let next_dp = &mut self.next.as_mut().expect("checked is_some").dp;
-                next_dp.ctrl_codec.open(&mut next_dp.ctrl_replay, dg, false)
-            };
+            let next_res = Self::open_control(
+                &mut self.next.as_mut().expect("checked is_some").dp,
+                dg,
+                now_ms,
+            );
             if next_res.is_ok() {
                 // Confirmed: promote next -> current, old current -> previous
                 self.promote_next(now_ms);
@@ -406,7 +412,7 @@ impl EpochSet {
 
         // previous (grace)
         if let Some(prev) = self.previous.as_mut() {
-            let prev_res = prev.ctrl_codec.open(&mut prev.ctrl_replay, dg, false);
+            let prev_res = Self::open_control(prev, dg, now_ms);
             if prev_res.is_ok() {
                 return prev_res;
             }
@@ -415,13 +421,25 @@ impl EpochSet {
         res
     }
 
+    /// Open an encrypted control datagram under `dp`'s control keys, stepped
+    /// to where the clock says first.
+    fn open_control(
+        dp: &mut DataPlane,
+        dg: &[u8],
+        now_ms: u64,
+    ) -> Result<(u8, Vec<u8>), crate::control_codec::ControlError> {
+        dp.step_keys(now_ms);
+        let allow_next = dp.allow_next(now_ms);
+        dp.ctrl_codec.open(&mut dp.ctrl_replay, dg, allow_next)
+    }
+
     /// Initiator switch on rekey completion: it now holds `new` AND knows the
     /// responder installed it (the responder sent the Resp), so switch outbound
     /// immediately; the old epoch becomes receive-only `previous`.
     pub fn promote_from_rekey(&mut self, mut new_dp: Box<DataPlane>, now_ms: u64) {
         new_dp.adopt_path_state(&mut self.current);
         let old = std::mem::replace(&mut self.current, new_dp);
-        self.current_created_ms = now_ms;
+        self.set_current_created_ms(now_ms);
         self.previous = Some(old);
         self.previous_retire_ms = now_ms.saturating_add(PREVIOUS_EPOCH_GRACE_MS);
         self.rekey = None;
@@ -723,6 +741,104 @@ mod tests {
     /// #312: a rekey must not let the new epoch's packets reach TCP ahead of
     /// what the old epoch still holds behind a gap. TCP would take the whole
     /// held window for lost and send it again.
+    /// A pair of epochs whose `set` side is installed at `created` and whose
+    /// peer began at the same time, both past the capability exchange.
+    fn ratcheting_set(created: u64) -> (Box<DataPlane>, EpochSet, u64) {
+        let (mut peer, mut us) = epoch_pair();
+        peer.settle_capabilities();
+        us.settle_capabilities();
+        peer.set_created_ms(created);
+        let set = EpochSet::new(us, created);
+        let interval = rekey_interval_for(crate::dataplane::RATCHET_MS, set.current().conn_tag());
+        (peer, set, interval)
+    }
+
+    /// The step interval of `set`'s current epoch.
+    fn interval_of(set: &EpochSet) -> u64 {
+        rekey_interval_for(crate::dataplane::RATCHET_MS, set.current().conn_tag())
+    }
+
+    #[test]
+    fn every_way_an_epoch_becomes_current_starts_its_clock() {
+        let (_, set, interval) = ratcheting_set(1_000);
+        assert_eq!(set.current().ratchet_step(1_000 + interval - 1), 0);
+        assert_eq!(set.current().ratchet_step(1_000 + interval), 1);
+
+        let (_, mut set, _) = ratcheting_set(0);
+        let (_, mut us_new) = epoch_pair();
+        us_new.settle_capabilities();
+        set.promote_from_rekey(us_new, 5_000);
+        let interval = interval_of(&set);
+        assert_eq!(set.current().ratchet_step(5_000 + interval - 1), 0);
+        assert_eq!(set.current().ratchet_step(5_000 + interval), 1);
+
+        let (_, mut set, _) = ratcheting_set(0);
+        let (_, mut us_next) = epoch_pair();
+        us_next.settle_capabilities();
+        let tag = us_next.conn_tag();
+        assert_eq!(
+            us_next.ratchet_step(u64::MAX / 2),
+            0,
+            "an epoch not yet current does not step"
+        );
+        set.install_next(us_next, [0; 32], Vec::new());
+        assert!(set.confirm_next(tag, 7_000));
+        let interval = interval_of(&set);
+        assert_eq!(set.current().ratchet_step(7_000 + interval - 1), 0);
+        assert_eq!(set.current().ratchet_step(7_000 + interval), 1);
+    }
+
+    /// The superseded epoch keeps stepping on its own clock during its grace,
+    /// so the peer's old epoch can still reach it across a boundary.
+    #[test]
+    fn a_superseded_epoch_opens_what_its_peer_sealed_after_a_step() {
+        let (mut peer_old, mut set, interval) = ratcheting_set(0);
+        let (_, mut us_new) = epoch_pair();
+        us_new.settle_capabilities();
+        set.promote_from_rekey(us_new, interval - 5_000);
+        let after = interval + 1_000;
+        let _ = peer_old.tick(after);
+        assert_eq!(peer_old.session().send_step(), 1);
+        let got = deliver(
+            &mut set,
+            &peer_old
+                .on_tun_packet(&tcp_packet(7, b"late"), after)
+                .iter()
+                .map(|d| d.bytes.clone())
+                .collect::<Vec<_>>(),
+            after,
+        );
+        assert_eq!(got, [7]);
+        assert_eq!(
+            set.current().session().recv_step(),
+            0,
+            "the new epoch is new"
+        );
+    }
+
+    #[test]
+    fn control_frames_open_across_a_step() {
+        let (mut peer, mut set, interval) = ratcheting_set(0);
+        let _ = peer.tick(interval);
+        assert_eq!(peer.ctrl_codec.send_step(), 1);
+        let dg = peer
+            .ctrl_codec
+            .seal(0, crate::control_codec::INNER_TYPE_GOSSIP, b"hello", 0);
+        // Before `set` ticks: opening steps it first.
+        let (_, payload) = set.inbound_open_control(&dg, interval + 1).unwrap();
+        assert_eq!(payload, b"hello");
+        // Sealed a little before the boundary on a clock that runs ahead.
+        let (mut peer, mut set, interval) = ratcheting_set(0);
+        let early = interval - 2_000;
+        let _ = peer.tick(interval);
+        let dg = peer
+            .ctrl_codec
+            .seal(1, crate::control_codec::INNER_TYPE_GOSSIP, b"ahead", 0);
+        let (_, payload) = set.inbound_open_control(&dg, early).unwrap();
+        assert_eq!(payload, b"ahead");
+        assert_eq!(set.current().ctrl_codec.recv_step(), 0);
+    }
+
     #[test]
     fn new_epoch_waits_behind_what_the_old_epoch_holds() {
         let (mut peer_old, us_old) = epoch_pair();

@@ -396,7 +396,7 @@ impl PeerManager {
                 conn_tag: epochs.conn_tag(),
             });
         }
-        if let Some((conn_tag, counter, payload)) = epochs.take_opened_control() {
+        while let Some((conn_tag, counter, payload)) = epochs.take_opened_control() {
             self.shard_msgs
                 .push(ShardMsg::SharedControl(SharedControlMsg {
                     peer_pk,

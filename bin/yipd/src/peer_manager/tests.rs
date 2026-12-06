@@ -4539,19 +4539,17 @@ fn ratchet_capability_reaches_every_shard() {
 }
 
 /// A node that never saw the peer's first `Capabilities` starts stepping when
-/// one finally arrives, straight at the step the clock gives.
-// TODO(Task 4): clock-driven stepping. The step interval is computed here as
-// the spec gives it (`rekey_interval_for(RATCHET_MS, conn_tag)` with
-// `RATCHET_MS = 120_000`); switch to Task 4's constant and remove the ignore.
+/// one finally arrives, three and a half intervals in, straight at the step
+/// the clock gives.
 #[test]
-#[ignore = "completed by Task 4 (clock-driven stepping)"]
 fn late_capability_jumps_to_the_clock_step() {
     let (mut a, mut b, ep_a, ep_b, _, _) = established_pm_pair(u64::MAX);
     let created = match &a.peers[0].state {
         PeerSessionState::Established(epochs) => epochs.current_created_ms(),
         _ => panic!("not established"),
     };
-    let interval = crate::epoch::rekey_interval_for(120_000, current_dp(&a).conn_tag());
+    let interval =
+        crate::epoch::rekey_interval_for(crate::dataplane::RATCHET_MS, current_dp(&a).conn_tag());
     let held: Vec<Vec<u8>> = b
         .tick(created + 1)
         .expect("b's first capabilities")
@@ -4569,8 +4567,37 @@ fn late_capability_jumps_to_the_clock_step() {
     for dg in &held {
         let _ = a.on_udp(ep_b, dg, late);
     }
+    assert!(current_dp(&a).peer_ratchets());
     let _ = a.tick(late + 1);
-    assert_eq!(current_dp(&a).session().send_step(), 3);
+    let dp = current_dp(&a);
+    assert_eq!(dp.session().send_step(), 3);
+    assert_eq!(dp.session().recv_step(), 3);
+    assert_eq!(dp.ctrl_codec.send_step(), 3);
+    assert_eq!(dp.ratchet_step(late + 1), 3);
+}
+
+/// Every shard's copy of an epoch counts its steps from when shard 0 installed
+/// it, and steps on its own tick.
+#[test]
+fn every_shard_steps_its_copy_of_the_epoch() {
+    let mut pair = ShardedPair::new(4);
+    for t in [10, 11, 12, 13] {
+        let ShardedPair { a, b, ep_a, ep_b } = &mut pair;
+        tick_into(&mut a[0], &mut b[0], *ep_a, t);
+        tick_into(&mut b[0], &mut a[0], *ep_b, t);
+        pair.sync(t);
+    }
+    let interval = crate::epoch::rekey_interval_for(
+        crate::dataplane::RATCHET_MS,
+        current_dp(&pair.a[0]).conn_tag(),
+    );
+    for pm in pair.a.iter_mut().chain(pair.b.iter_mut()) {
+        let _ = pm.tick(interval - 1);
+        assert_eq!(current_dp(pm).session().send_step(), 0);
+        let _ = pm.tick(interval + 1_000);
+        assert_eq!(current_dp(pm).session().send_step(), 1);
+        assert_eq!(current_dp(pm).ctrl_codec.recv_step(), 1);
+    }
 }
 
 /// A session shard 0 builds after dropping the last one starts unaware of the

@@ -9,11 +9,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use yip_crypto::session::ChaCha20Poly1305Cipher;
+use yip_crypto::{rekey_transport_key, split_wire_counter, PHASE_BIT};
 use yip_transport::{
     ControlFrame, FlowClass, LossDetector, PlpmtuController, PmtuManager, RetxBuffer, RttEstimator,
     Transport, MAX_NACK,
 };
 use yip_wire::{Codec, WireCodec as _};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto_pool::outbound::{
     EncryptTask, OutboundCryptoPool, MAX_PACKET_LEN as MAX_OUTBOUND_LEN,
@@ -49,6 +51,13 @@ const PEER_SHARDS_TTL_MS: u64 = 20_000;
 /// How many times an epoch sends `Capabilities` again, after its first tick,
 /// to a peer that has not said it received them. An older peer never will.
 const CAPS_RESENDS: u8 = 3;
+
+/// How often an epoch's keys step on the clock, before the per-session spread
+/// of [`crate::epoch::rekey_interval_for`] (96–120 s).
+pub(crate) const RATCHET_MS: u64 = 120_000;
+/// How long either side of a step boundary both keys are accepted: the old
+/// one after it, the new one (derived on demand) before it.
+pub(crate) const PHASE_GRACE_MS: u64 = 15_000;
 
 /// What an epoch knows of the peer's capabilities.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -407,6 +416,18 @@ pub struct DataPlane {
     caps_reply_due: bool,
     /// Counter of a control packet opened here that other shards need.
     opened_control: Option<u64>,
+    /// When this epoch began, on the clock its key steps follow. Unset (no
+    /// stepping) until the epoch is installed as current.
+    created_ms: Option<u64>,
+    /// The first counter sealed under the current send step, and the phase of
+    /// the step before it: a retransmission goes out under the phase its
+    /// packet was sealed with.
+    send_step_from: u64,
+    prev_send_phase: bool,
+    /// Counter of a packet that proved the peer steps its keys, opened under
+    /// a stepped key before its `Capabilities` arrived: the other shards need
+    /// to hear of it.
+    caps_learned_at: Option<u64>,
     /// In-band PLPMTUD state machine.
     pub plpmtu: PlpmtuController,
     /// Dynamic underlay path MTU and TCP MSS clamping manager.
@@ -465,8 +486,8 @@ pub struct DataPlane {
     tun_drained_count: usize,
     tick_tun_drained: Vec<Vec<u8>>,
     tick_tun_drained_count: usize,
+    /// The current send step's cipher, for the outbound crypto pool.
     pub send_cipher: Arc<ChaCha20Poly1305Cipher>,
-    pub recv_cipher: Arc<ChaCha20Poly1305Cipher>,
     pub outbound_pool: Option<OutboundCryptoPool>,
     pub crypto_workers: usize,
 }
@@ -486,12 +507,14 @@ fn frame_symbols_with_class_into(
     conn_tag: u64,
     peer_addr: SocketAddr,
     data_type: PacketType,
-    counter: u64,
+    wire_counter: u64,
     ciphertext: &[u8],
     class: FlowClass,
     now_ms: u64,
     out: &mut Vec<yip_io::poll::EgressDatagram>,
 ) {
+    // Everything but the frame itself keeps the plain counter.
+    let (counter, _) = split_wire_counter(wire_counter);
     let symbols = transport.encode_scratch_with_class(ciphertext, class);
     let pkt_wire_len = u16::try_from(ciphertext.len()).unwrap_or(u16::MAX);
     sent_log.insert(counter, class, pkt_wire_len);
@@ -536,8 +559,13 @@ fn frame_symbols_with_class_into(
         dg.dst = peer_addr;
         dg.bytes.clear();
         dg.bytes.push(data_type as u8);
-        let frame =
-            wire_glue::symbol_to_frame_into(conn_tag, sym, counter, class, wire_payload_scratch);
+        let frame = wire_glue::symbol_to_frame_into(
+            conn_tag,
+            sym,
+            wire_counter,
+            class,
+            wire_payload_scratch,
+        );
         codec.frame_ref_into(&frame, &mut dg.bytes);
         out.push(dg);
     }
@@ -559,7 +587,7 @@ fn frame_symbols_into(
     l2: bool,
     peer_addr: SocketAddr,
     data_type: PacketType,
-    counter: u64,
+    wire_counter: u64,
     ciphertext: &[u8],
     effective_inner: &[u8],
     now_ms: u64,
@@ -577,7 +605,7 @@ fn frame_symbols_into(
         conn_tag,
         peer_addr,
         data_type,
-        counter,
+        wire_counter,
         ciphertext,
         class,
         now_ms,
@@ -689,7 +717,6 @@ impl DataPlane {
         let raw_send_key = established.raw_send_key;
         let raw_recv_key = established.raw_recv_key;
         let send_cipher = Arc::new(ChaCha20Poly1305Cipher::new(*established.session.send_key()));
-        let recv_cipher = Arc::new(ChaCha20Poly1305Cipher::new(*established.session.recv_key()));
         let codec = Codec::new(auth_key, hp_key);
         Self {
             counters: Arc::default(),
@@ -735,6 +762,10 @@ impl DataPlane {
             caps_sent_ms: None,
             caps_reply_due: false,
             opened_control: None,
+            created_ms: None,
+            send_step_from: 0,
+            prev_send_phase: false,
+            caps_learned_at: None,
             plpmtu: PlpmtuController::new(),
             pmtu: PmtuManager::new(),
             consecutive_blackhole_intervals: 0,
@@ -764,7 +795,6 @@ impl DataPlane {
             tick_tun_drained: (0..DRAINED_SCRATCH_CAP).map(|_| Vec::new()).collect(),
             tick_tun_drained_count: 0,
             send_cipher,
-            recv_cipher,
             outbound_pool: None,
             crypto_workers: 0,
         }
@@ -870,6 +900,7 @@ impl DataPlane {
     /// The tick of an epoch a rekey has superseded: only ask for repairs of
     /// what it is still missing, so gaps it left behind get filled.
     pub fn tick_feedback(&mut self, now_ms: u64) -> Option<&[yip_io::poll::EgressDatagram]> {
+        self.step_keys(now_ms);
         if now_ms.saturating_sub(self.last_feedback_ms) >= self.gap_feedback_interval_ms
             && self.detector.has_expired_pending(now_ms)
             && self.emit_feedback_into_scratch(now_ms)
@@ -929,6 +960,140 @@ impl DataPlane {
     /// See [`Self::peer_ratchets`].
     pub fn set_peer_ratchets(&mut self, ratchets: bool) {
         self.caps.ratchets = ratchets;
+    }
+
+    /// Set when this epoch began; its key steps count from here.
+    pub fn set_created_ms(&mut self, ms: u64) {
+        self.created_ms = Some(ms);
+    }
+
+    /// The step this epoch's keys are at by the clock: whole ratchet intervals
+    /// since it began. 0 unless the peer ratchets too.
+    ///
+    /// Only the local clock moves it, never anything a packet says: each step
+    /// costs a hash, so a step taken from the wire would be a way to burn CPU.
+    pub fn ratchet_step(&self, now_ms: u64) -> u64 {
+        if self.ratcheting() {
+            self.clock_step(now_ms).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// Whether both sides step this epoch's keys.
+    fn ratcheting(&self) -> bool {
+        self.ratchet_supported && self.caps.ratchets
+    }
+
+    /// This session's step interval: [`RATCHET_MS`], spread by `conn_tag` the
+    /// way the rekey interval is.
+    fn ratchet_interval(&self) -> u64 {
+        crate::epoch::rekey_interval_for(RATCHET_MS, self.conn_tag).max(1)
+    }
+
+    /// Whole intervals since this epoch began, whether or not the peer steps.
+    fn clock_step(&self, now_ms: u64) -> Option<u64> {
+        let created = self.created_ms?;
+        Some(now_ms.saturating_sub(created) / self.ratchet_interval())
+    }
+
+    /// When step `step` begins.
+    fn boundary(&self, step: u64) -> u64 {
+        let created = self.created_ms.unwrap_or(0);
+        created.saturating_add(step.saturating_mul(self.ratchet_interval()))
+    }
+
+    /// Whether a packet under the step after the receive key's may be opened:
+    /// within [`PHASE_GRACE_MS`] of that step's boundary, since the peer's
+    /// clock may run a little ahead. The control codec's receive step moves
+    /// with the session's, so this serves both.
+    pub(crate) fn allow_next(&self, now_ms: u64) -> bool {
+        self.ratcheting()
+            && self.created_ms.is_some()
+            && self
+                .boundary(self.session.recv_step().saturating_add(1))
+                .saturating_sub(now_ms)
+                <= PHASE_GRACE_MS
+    }
+
+    /// Step the data and control keys, both ways, to where the clock says,
+    /// and erase the receive keys of the step before once its grace is over.
+    pub(crate) fn step_keys(&mut self, now_ms: u64) {
+        let step = self.ratchet_step(now_ms);
+        if step > self.session.send_step() {
+            self.prev_send_phase = self.session.send_step() & 1 == 1;
+            self.session.advance_send_to(step);
+            self.ctrl_codec.advance_send_to(step);
+            self.send_step_from = self.session.send_counter();
+            let mut key = *self.session.send_key();
+            self.send_cipher = Arc::new(ChaCha20Poly1305Cipher::new(key));
+            key.zeroize();
+            // Copies of the first keys, kept only to give a new epoch to the
+            // other shards, go with them.
+            self.raw_send_key.zeroize();
+            self.raw_recv_key.zeroize();
+        }
+        if step > self.session.recv_step() {
+            self.session.advance_recv_to(step);
+        }
+        if step > self.ctrl_codec.recv_step() {
+            self.ctrl_codec.advance_recv_to(step);
+        }
+        if step > 0 && now_ms >= self.boundary(step).saturating_add(PHASE_GRACE_MS) {
+            self.session.drop_previous_recv();
+            self.ctrl_codec.drop_previous_recv();
+        }
+    }
+
+    /// The wire counter of `counter`, sent earlier from this shard: with the
+    /// phase of the step it was sealed under, which may be the one before.
+    fn sent_wire_counter(&self, counter: u64) -> u64 {
+        let phase = if counter >= self.send_step_from {
+            self.session.send_step() & 1 == 1
+        } else {
+            self.prev_send_phase
+        };
+        if phase {
+            counter | PHASE_BIT
+        } else {
+            counter
+        }
+    }
+
+    /// The step to try a packet under that failed under the current key,
+    /// while the peer is not known to step its keys: it may step them and
+    /// its `Capabilities` were lost. Only a step the clock allows, with the
+    /// packet's phase: the one the clock gives, or within [`PHASE_GRACE_MS`]
+    /// of a boundary the one on the side the phase points to.
+    fn fallback_step(&self, now_ms: u64, phase: bool) -> Option<u64> {
+        if !self.ratchet_supported || self.caps.ratchets {
+            return None;
+        }
+        let k = self.clock_step(now_ms)?;
+        let since = now_ms.saturating_sub(self.boundary(k));
+        let step = if (k & 1 == 1) == phase {
+            k
+        } else if since < PHASE_GRACE_MS {
+            k.checked_sub(1)?
+        } else if self.ratchet_interval().saturating_sub(since) <= PHASE_GRACE_MS {
+            k + 1
+        } else {
+            return None;
+        };
+        (step > self.session.recv_step()).then_some(step)
+    }
+
+    /// A packet opened under a stepped key: the peer steps its keys, and so
+    /// has our `Capabilities`. Step now, tell the peer we have its, and the
+    /// other shards that it steps.
+    fn learn_peer_ratchets(&mut self, counter: u64, now_ms: u64) {
+        self.caps.ratchets = true;
+        self.caps.acked = true;
+        self.caps_reply_due = true;
+        if self.session.stride() > 1 {
+            self.caps_learned_at = Some(counter);
+        }
+        self.step_keys(now_ms);
     }
 
     /// Whether the peer has received this epoch's `Capabilities`.
@@ -1041,6 +1206,7 @@ impl DataPlane {
         now_ms: u64,
         out: &mut Vec<yip_io::poll::EgressDatagram>,
     ) {
+        self.step_keys(now_ms);
         // An empty payload (the frame a rekey sends to confirm its new
         // epoch) carries nothing, so it is neither traffic (#393) nor data
         // that would make the new epoch due for a rekey (#390).
@@ -1070,10 +1236,12 @@ impl DataPlane {
                 Err(_) => return,
             };
             self.rtt.on_send(counter, now_ms);
+            // The task carries the step's cipher and the counter's phase, so
+            // a step taken while it is in flight does not change them.
             let mut task = EncryptTask {
                 peer_id: 0,
                 seq: 0,
-                counter,
+                counter: self.session.wire_counter(counter),
                 dst: self.peer_addr,
                 fate: 0,
                 conn_tag: self.conn_tag,
@@ -1103,6 +1271,7 @@ impl DataPlane {
             Err(_) => return,
         };
         self.rtt.on_send(counter, now_ms);
+        let wire_counter = self.session.wire_counter(counter);
         frame_symbols_into(
             &mut self.transport,
             &mut self.sent_log,
@@ -1115,7 +1284,7 @@ impl DataPlane {
             self.l2,
             self.peer_addr,
             data_type,
-            counter,
+            wire_counter,
             &self.seal_buf,
             effective_inner,
             now_ms,
@@ -1150,6 +1319,7 @@ impl DataPlane {
                 conn_tag,
                 peer_addr,
                 data_type,
+                // The wire counter the pool sealed under.
                 dg.counter,
                 &dg.bytes[..dg.len],
                 dg.class,
@@ -1224,6 +1394,8 @@ impl DataPlane {
         if dg.is_empty() {
             return Outcome::None;
         }
+        // A packet may arrive past a boundary before the next tick.
+        self.step_keys(now_ms);
 
         match dg[0] {
             b if b == PacketType::Data as u8 || b == PacketType::SteeredData as u8 => {
@@ -1241,7 +1413,7 @@ impl DataPlane {
                 };
 
                 // Parse the FEC symbol + counter + class out of the frame.
-                let (sym, counter, class) = match wire_glue::frame_ref_to_symbol(&frame) {
+                let (sym, wire_counter, class) = match wire_glue::frame_ref_to_symbol(&frame) {
                     Some(t) => t,
                     None => {
                         self.counters
@@ -1251,9 +1423,14 @@ impl DataPlane {
                     }
                 };
 
+                // Only the AEAD nonce carries the phase; everything else
+                // keeps the plain counter.
+                let (counter, phase) = split_wire_counter(wire_counter);
                 if !self.session.check_replay(counter) {
                     return Outcome::None;
                 }
+                let allow_next = self.allow_next(now_ms);
+                let fallback = self.fallback_step(now_ms, phase);
 
                 // Notify the loss detector that we saw this counter.
                 self.detector.on_seen(counter, now_ms);
@@ -1280,15 +1457,35 @@ impl DataPlane {
 
                 // Open the AEAD ciphertext directly into inner_scratch.
                 self.inner_scratch.clear();
-                if self
-                    .session
-                    .open_into(counter, ciphertext, &mut self.inner_scratch)
-                    .is_err()
-                {
-                    self.counters
-                        .ingress_open_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Outcome::None;
+                let opened = match self.session.open_phased_into(
+                    counter,
+                    phase,
+                    ciphertext,
+                    allow_next,
+                    &mut self.inner_scratch,
+                ) {
+                    Ok(()) => Opened::Current,
+                    Err(yip_crypto::CryptoError::Decrypt) => fallback.map_or(Opened::No, |step| {
+                        open_at_step(
+                            &mut self.session,
+                            step,
+                            counter,
+                            phase,
+                            ciphertext,
+                            &mut self.inner_scratch,
+                        )
+                    }),
+                    Err(_) => Opened::No,
+                };
+                match opened {
+                    Opened::No => {
+                        self.counters
+                            .ingress_open_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Outcome::None;
+                    }
+                    Opened::Stepped => self.learn_peer_ratchets(counter, now_ms),
+                    Opened::Current => {}
                 }
 
                 // Traffic is a delivered, non-empty inner packet: a rekey's
@@ -1369,22 +1566,47 @@ impl DataPlane {
                         .fetch_add(1, Ordering::Relaxed);
                     return Outcome::None;
                 }
-                let counter = u64::from_be_bytes(dg[1..9].try_into().expect("exactly 8 bytes"));
+                let wire_counter =
+                    u64::from_be_bytes(dg[1..9].try_into().expect("exactly 8 bytes"));
+                let (counter, phase) = split_wire_counter(wire_counter);
                 let ct = &dg[9..];
 
                 // Decrypt the control payload FIRST — authenticate before any
                 // side-effect. A forged packet with a bogus counter must not
                 // poison the loss detector's high_counter.
                 self.control_scratch.clear();
-                if self
-                    .session
-                    .open_into(counter, ct, &mut self.control_scratch)
-                    .is_err()
-                {
-                    self.counters
-                        .ingress_open_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Outcome::None;
+                let allow_next = self.allow_next(now_ms);
+                let opened = match self.session.open_phased_into(
+                    counter,
+                    phase,
+                    ct,
+                    allow_next,
+                    &mut self.control_scratch,
+                ) {
+                    Ok(()) => Opened::Current,
+                    Err(yip_crypto::CryptoError::Decrypt) => self
+                        .fallback_step(now_ms, phase)
+                        .map_or(Opened::No, |step| {
+                            open_at_step(
+                                &mut self.session,
+                                step,
+                                counter,
+                                phase,
+                                ct,
+                                &mut self.control_scratch,
+                            )
+                        }),
+                    Err(_) => Opened::No,
+                };
+                match opened {
+                    Opened::No => {
+                        self.counters
+                            .ingress_open_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Outcome::None;
+                    }
+                    Opened::Stepped => self.learn_peer_ratchets(counter, now_ms),
+                    Opened::Current => {}
                 }
 
                 if self.session.stride() > 1 {
@@ -1400,9 +1622,21 @@ impl DataPlane {
     /// The control packet opened by the last [`Self::on_udp_datagram`], if the
     /// other shards need to be given it: each of them acts on every control
     /// packet, but only one may open it.
+    ///
+    /// After a packet proved that the peer steps its keys (see
+    /// [`Self::fallback_step`]), the next call gives a `Capabilities` that
+    /// says so, as if the peer had sent it, for the other shards to learn it
+    /// the way they learn a real one.
     pub fn take_opened_control(&mut self) -> Option<(u64, Vec<u8>)> {
-        let counter = self.opened_control.take()?;
-        Some((counter, self.control_scratch.clone()))
+        if let Some(counter) = self.opened_control.take() {
+            return Some((counter, self.control_scratch.clone()));
+        }
+        let counter = self.caps_learned_at.take()?;
+        let caps = ControlFrame::Capabilities {
+            ratchet: true,
+            seen: true,
+        };
+        Some((counter, caps.encode()))
     }
 
     /// Process a control packet that another shard opened.
@@ -1684,10 +1918,12 @@ impl DataPlane {
                     // Generate fresh repair symbols with the original object_id.
                     let repair_syms = self.transport.repair_object(&ct, cls, oid, extra_repair);
 
-                    // Frame and collect all repair datagrams.
+                    // Frame and collect all repair datagrams, under the
+                    // phase the packet was sealed with.
+                    let wire_counter = self.sent_wire_counter(missing_counter);
                     for sym in &repair_syms {
                         let frame =
-                            wire_glue::symbol_to_frame(self.conn_tag, sym, missing_counter, cls);
+                            wire_glue::symbol_to_frame(self.conn_tag, sym, wire_counter, cls);
                         let dg_bytes = self.codec.frame(&frame);
                         let mut pkt = Vec::with_capacity(1 + dg_bytes.len());
                         pkt.push(self.data_type(now_ms) as u8);
@@ -1721,6 +1957,8 @@ impl DataPlane {
                     self.caps_reply_due |= !seen || !self.caps.ratchets;
                     self.caps.ratchets = true;
                     self.caps.acked |= seen;
+                    // Learned late, the keys jump straight to the clock's step.
+                    self.step_keys(now_ms);
                 }
                 Outcome::None
             }
@@ -1748,7 +1986,7 @@ impl DataPlane {
                 self.retx_scratch.clear();
                 let mut pkt = Vec::with_capacity(1 + 8 + sealed.ciphertext.len());
                 pkt.push(PacketType::Control as u8);
-                pkt.extend_from_slice(&sealed.counter.to_be_bytes());
+                pkt.extend_from_slice(&self.session.wire_counter(sealed.counter).to_be_bytes());
                 pkt.extend_from_slice(&sealed.ciphertext);
                 self.retx_scratch.push(yip_io::poll::EgressDatagram {
                     fate: 0,
@@ -1804,11 +2042,12 @@ impl DataPlane {
             });
         }
         self.tick_scratch.truncate(1);
+        let wire_counter = self.session.wire_counter(sealed.counter);
         let dg = &mut self.tick_scratch[0];
         dg.dst = self.peer_addr;
         dg.bytes.clear();
         dg.bytes.push(PacketType::Control as u8);
-        dg.bytes.extend_from_slice(&sealed.counter.to_be_bytes());
+        dg.bytes.extend_from_slice(&wire_counter.to_be_bytes());
         dg.bytes.extend_from_slice(&sealed.ciphertext);
         Some(&self.tick_scratch)
     }
@@ -1821,6 +2060,9 @@ impl DataPlane {
     /// feedback packet was built (the caller must send it to the peer).
     /// Returns `None` if no feedback interval has elapsed.
     pub fn tick(&mut self, now_ms: u64) -> Option<&[yip_io::poll::EgressDatagram]> {
+        // Before anything that may return early: an idle session's keys step
+        // on the clock whatever it sends.
+        self.step_keys(now_ms);
         if self.tun_drained.len() > DRAINED_SCRATCH_CAP {
             self.tun_drained.truncate(DRAINED_SCRATCH_CAP);
             self.tun_drained.shrink_to_fit();
@@ -2037,11 +2279,12 @@ impl DataPlane {
                     bytes: Vec::new(),
                 });
             }
+            let wire_counter = self.session.wire_counter(sealed.counter);
             let dg = &mut self.tick_scratch[built];
             dg.dst = self.peer_addr;
             dg.bytes.clear();
             dg.bytes.push(PacketType::Control as u8);
-            dg.bytes.extend_from_slice(&sealed.counter.to_be_bytes());
+            dg.bytes.extend_from_slice(&wire_counter.to_be_bytes());
             dg.bytes.extend_from_slice(&sealed.ciphertext);
             built += 1;
 
@@ -2060,6 +2303,52 @@ impl DataPlane {
             out.push(pkt.clone());
         }
         self.tick_tun_drained_count = 0;
+    }
+}
+
+/// How a received packet opened.
+enum Opened {
+    /// Under the session's own keys.
+    Current,
+    /// Under a key the session has not stepped to: see [`open_at_step`].
+    Stepped,
+    No,
+}
+
+/// Open a packet under receive step `step`, ahead of `session`'s, with the
+/// key derived for it alone and erased after; replay is checked and recorded
+/// on the plain `counter`. The session's keys do not move.
+fn open_at_step(
+    session: &mut yip_crypto::Session,
+    step: u64,
+    counter: u64,
+    phase: bool,
+    ciphertext: &[u8],
+    out: &mut Vec<u8>,
+) -> Opened {
+    if !session.check_replay(counter) {
+        return Opened::No;
+    }
+    let mut key = Zeroizing::new(*session.recv_key());
+    for _ in session.recv_step()..step {
+        let mut next = rekey_transport_key(&key);
+        key.copy_from_slice(&next);
+        next.zeroize();
+    }
+    let cipher = ChaCha20Poly1305Cipher::new(*key);
+    let wire_counter = if phase { counter | PHASE_BIT } else { counter };
+    out.clear();
+    out.extend_from_slice(ciphertext);
+    match cipher.open_in_place(wire_counter, out, ciphertext.len()) {
+        Ok(len) => {
+            out.truncate(len);
+            session.commit_replay(counter);
+            Opened::Stepped
+        }
+        Err(_) => {
+            out.clear();
+            Opened::No
+        }
     }
 }
 
@@ -3093,6 +3382,17 @@ mod tests {
         missing: Vec<u64>,
         now_ms: u64,
     ) -> usize {
+        report_datagrams(a, b, high_counter, missing, now_ms).len()
+    }
+
+    /// [`feed_report`], returning what `a` answers with.
+    fn report_datagrams(
+        a: &mut DataPlane,
+        b: &mut DataPlane,
+        high_counter: u64,
+        missing: Vec<u64>,
+        now_ms: u64,
+    ) -> Vec<yip_io::poll::EgressDatagram> {
         let frame = ControlFrame::Feedback(yip_transport::LossReport {
             delivered_count: 0,
             high_counter,
@@ -3100,11 +3400,11 @@ mod tests {
         });
         let sealed = b.session.seal(&frame.encode()).unwrap();
         let mut dg = vec![PacketType::Control as u8];
-        dg.extend_from_slice(&sealed.counter.to_be_bytes());
+        dg.extend_from_slice(&b.session.wire_counter(sealed.counter).to_be_bytes());
         dg.extend_from_slice(&sealed.ciphertext);
         match a.on_udp_datagram(&dg, now_ms) {
-            Outcome::Send(pkts) => pkts.len(),
-            _ => 0,
+            Outcome::Send(pkts) => pkts.to_vec(),
+            _ => Vec::new(),
         }
     }
 
@@ -3609,6 +3909,266 @@ mod tests {
         let (mut shard, _) = dataplane_pair(TunnelMode::L3Tun, false);
         shard.set_shard(1, 4);
         assert!(!shard.capabilities_due(t), "only shard 0 tells the peer");
+    }
+
+    // ── clock-driven key steps ─────────────────────────────────────────────
+
+    /// A pair past the capability exchange whose epoch began at `created`.
+    fn ratcheting_pair(created: u64) -> (DataPlane, DataPlane) {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        for dp in [&mut a, &mut b] {
+            dp.settle_capabilities();
+            dp.set_created_ms(created);
+        }
+        (a, b)
+    }
+
+    fn ratchet_interval(dp: &DataPlane) -> u64 {
+        crate::epoch::rekey_interval_for(RATCHET_MS, dp.conn_tag())
+    }
+
+    /// A data packet from `from` to `to`, sealed at `now_ms`.
+    fn data_from(from: &mut DataPlane, now_ms: u64) -> Vec<yip_io::poll::EgressDatagram> {
+        from.on_tun_packet(&[0x45u8; 60], now_ms).to_vec()
+    }
+
+    /// Whether `to` delivers an inner packet from `dgs` at `now_ms`.
+    fn delivers(to: &mut DataPlane, dgs: &[yip_io::poll::EgressDatagram], now_ms: u64) -> bool {
+        dgs.iter().any(|dg| {
+            matches!(
+                to.on_udp_datagram(&dg.bytes, now_ms),
+                Outcome::TunWrite(_)
+                    | Outcome::TunWriteThenSend(..)
+                    | Outcome::TunWriteBatch(_)
+                    | Outcome::TunWriteBatchThenSend(..)
+            )
+        })
+    }
+
+    /// The counter a data datagram carries on the wire.
+    fn data_wire_counter(dg: &yip_io::poll::EgressDatagram) -> u64 {
+        let at = yip_io::reuseport::COUNTER_OFFSET;
+        u64::from_be_bytes(dg.bytes[at..at + 8].try_into().unwrap())
+    }
+
+    fn steps(dp: &DataPlane) -> [u64; 4] {
+        [
+            dp.session.send_step(),
+            dp.session.recv_step(),
+            dp.ctrl_codec.send_step(),
+            dp.ctrl_codec.recv_step(),
+        ]
+    }
+
+    #[test]
+    fn keys_step_on_the_clock_while_idle() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let interval = ratchet_interval(&a);
+        let early = data_from(&mut a, CREATED + 10);
+        let _ = a.tick(CREATED + interval - 1);
+        assert_eq!(steps(&a), [0; 4], "not before the boundary");
+        assert_eq!(a.ratchet_step(CREATED + interval), 1);
+        let _ = a.tick(CREATED + interval);
+        let _ = b.tick(CREATED + interval);
+        assert_eq!(steps(&a), [1; 4], "no packet needed");
+        assert_eq!(steps(&b), [1; 4]);
+        let past_grace = CREATED + interval + PHASE_GRACE_MS;
+        let _ = b.tick(past_grace);
+        assert!(
+            !delivers(&mut b, &early, past_grace),
+            "the step-0 key is gone"
+        );
+        let _ = a.tick(CREATED + 2 * interval);
+        assert_eq!(steps(&a), [2; 4]);
+    }
+
+    #[test]
+    fn packet_sealed_before_a_boundary_opens_after_it() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let boundary = CREATED + ratchet_interval(&a);
+        let late = data_from(&mut a, boundary - 1);
+        let _ = a.tick(boundary);
+        let _ = b.tick(boundary);
+        assert!(delivers(&mut b, &late, boundary + PHASE_GRACE_MS - 1));
+        // And the stepped keys carry what follows.
+        let next = data_from(&mut a, boundary + 1);
+        assert_ne!(data_wire_counter(&next[0]) & yip_crypto::PHASE_BIT, 0);
+        assert!(delivers(&mut b, &next, boundary + 1));
+        assert!(delivers(
+            &mut a,
+            &data_from(&mut b, boundary + 2),
+            boundary + 2
+        ));
+    }
+
+    #[test]
+    fn sender_ahead_by_less_than_grace_still_opens() {
+        const CREATED: u64 = 100_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        a.set_created_ms(CREATED - 5_000);
+        let b_boundary = CREATED + ratchet_interval(&b);
+        // a has stepped, b has not yet.
+        let t = b_boundary - 2_000;
+        let _ = a.tick(t);
+        let _ = b.tick(t);
+        assert_eq!(a.session.send_step(), 1);
+        assert_eq!(b.session.recv_step(), 0);
+        assert!(delivers(&mut b, &data_from(&mut a, t), t), "a's step 1");
+        assert!(delivers(&mut a, &data_from(&mut b, t), t), "b's step 0");
+        assert_eq!(b.session.recv_step(), 0, "the next key is not kept");
+        let _ = b.tick(b_boundary);
+        assert!(delivers(&mut b, &data_from(&mut a, b_boundary), b_boundary));
+        assert!(delivers(&mut a, &data_from(&mut b, b_boundary), b_boundary));
+    }
+
+    #[test]
+    fn no_stepping_without_peer_capability() {
+        const CREATED: u64 = 1_000;
+        // b never hears from a, so it never learns that a ratchets; a hears
+        // b, a legacy peer that never says so.
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_created_ms(CREATED);
+        b.set_created_ms(CREATED);
+        b.set_ratchet_supported(false);
+        let end = CREATED + 3 * ratchet_interval(&a) + 1;
+        let mut t = CREATED;
+        while t < end {
+            tick_to(&mut a, &mut b, t, true);
+            tick_to(&mut b, &mut a, t, false);
+            t += 1_000;
+        }
+        for dp in [&a, &b] {
+            assert_eq!(steps(dp), [0; 4]);
+            assert_eq!(dp.ratchet_step(end), 0);
+        }
+        let sent = data_from(&mut a, end);
+        assert_eq!(data_wire_counter(&sent[0]) & yip_crypto::PHASE_BIT, 0);
+        assert!(delivers(&mut b, &sent, end));
+    }
+
+    #[test]
+    fn data_and_control_frames_carry_the_phase_bit() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let t = CREATED + ratchet_interval(&a);
+        let _ = a.tick(t);
+        let _ = b.tick(t);
+        let sent = data_from(&mut a, t);
+        let wire = data_wire_counter(&sent[0]);
+        let plain = wire & !yip_crypto::PHASE_BIT;
+        assert_ne!(wire & yip_crypto::PHASE_BIT, 0, "data carries the phase");
+        assert!(a.sent_log.get(plain).is_some(), "sent log holds it plain");
+        assert!(a.sent_log.get(wire).is_none());
+        assert!(delivers(&mut b, &sent, t));
+        assert_eq!(b.replay_latest(), plain, "replay holds it plain");
+        let report = b.detector.report(t);
+        assert_eq!(report.high_counter, plain, "loss detector holds it plain");
+
+        let feedback = b.tick(t + 50).expect("feedback").to_vec();
+        assert_eq!(feedback[0].bytes[0], PacketType::Control as u8);
+        let fb_wire = u64::from_be_bytes(feedback[0].bytes[1..9].try_into().unwrap());
+        assert_ne!(fb_wire & yip_crypto::PHASE_BIT, 0, "control carries it");
+        for dg in &feedback {
+            let _ = a.on_udp_datagram(&dg.bytes, t + 50);
+        }
+        assert_eq!(a.rtt.srtt_ms(), Some(50), "RTT matched the plain counter");
+    }
+
+    #[test]
+    fn a_repair_carries_the_phase_its_packet_was_sealed_under() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let boundary = CREATED + ratchet_interval(&a);
+        // A bulk TCP segment: the class that is repaired.
+        let mut segment = vec![0x45, 0x00, 0x04, 0x28];
+        segment.extend_from_slice(&[0, 1, 0x40, 0, 64, 6, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]);
+        segment.extend_from_slice(&[0x04, 0xd2, 0, 80, 0, 0, 0, 1, 0, 0, 0, 0]);
+        segment.extend_from_slice(&[0x50, 0x10, 0xff, 0xff, 0, 0, 0, 0]);
+        segment.resize(1064, 0xA5);
+        let lost = a.on_tun_packet(&segment, boundary - 100).to_vec();
+        let plain = data_wire_counter(&lost[0]);
+        assert_eq!(plain & yip_crypto::PHASE_BIT, 0);
+        let _ = a.tick(boundary);
+        let _ = b.tick(boundary);
+        let repairs = report_datagrams(&mut a, &mut b, plain, vec![plain], boundary + 10);
+        assert!(!repairs.is_empty(), "a repairs");
+        assert_eq!(data_wire_counter(&repairs[0]), plain, "under its old phase");
+        assert!(delivers(&mut b, &repairs, boundary + 10));
+    }
+
+    #[test]
+    fn a_crypto_pool_seals_under_the_stepped_key() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        a.set_crypto_workers(1);
+        let boundary = CREATED + ratchet_interval(&a);
+        let before = data_from(&mut a, boundary - 1);
+        let _ = a.tick(boundary);
+        let _ = b.tick(boundary);
+        let after = data_from(&mut a, boundary + 1);
+        assert_ne!(data_wire_counter(&after[0]) & yip_crypto::PHASE_BIT, 0);
+        assert!(delivers(&mut b, &after, boundary + 1));
+        assert!(
+            delivers(&mut b, &before, boundary + 2),
+            "and the one before"
+        );
+    }
+
+    /// b knows that a ratchets, but a never got b's `Capabilities`. b steps at
+    /// the boundary; its packet is proof enough for a.
+    #[test]
+    fn peer_that_missed_capabilities_learns_from_a_stepped_packet() {
+        const CREATED: u64 = 1_000;
+        for control in [false, true] {
+            let (mut a, mut b) = ratcheting_pair(CREATED);
+            a.caps = PeerCapabilities::default();
+            a.set_shard(0, 2);
+            let boundary = CREATED + ratchet_interval(&a);
+            let _ = a.tick(boundary);
+            let _ = b.tick(boundary);
+            assert_eq!(a.session.send_step(), 0);
+            assert_eq!(b.session.send_step(), 1);
+            let t = boundary + 1;
+            if control {
+                let fb = report_datagrams(&mut a, &mut b, 0, vec![], t);
+                assert!(fb.is_empty());
+                assert_eq!(a.counters.ingress_open_errors.load(Ordering::Relaxed), 0);
+            } else {
+                assert!(delivers(&mut a, &data_from(&mut b, t), t), "opens");
+            }
+            assert!(a.peer_ratchets() && a.peer_acked(), "control: {control}");
+            assert_eq!(steps(&a), [1; 4], "and steps");
+            assert!(delivers(&mut b, &data_from(&mut a, t + 1), t + 1));
+            // The other shards hear of it.
+            let shared: Vec<_> = std::iter::from_fn(|| a.take_opened_control()).collect();
+            assert!(
+                shared.iter().any(|(_, p)| ControlFrame::decode(p)
+                    == Some(ControlFrame::Capabilities {
+                        ratchet: true,
+                        seen: true
+                    })),
+                "control: {control}"
+            );
+        }
+    }
+
+    /// A packet under a step that does not fit the clock teaches nothing.
+    #[test]
+    fn a_wrong_step_is_no_proof() {
+        const CREATED: u64 = 1_000_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        a.caps = PeerCapabilities::default();
+        let interval = ratchet_interval(&a);
+        // b is two steps on, a's clock says one, well clear of either boundary.
+        b.set_created_ms(CREATED - interval);
+        let t = CREATED + interval + interval / 2;
+        let _ = b.tick(t);
+        assert_eq!(b.session.send_step(), 2);
+        assert!(!delivers(&mut a, &data_from(&mut b, t), t));
+        assert!(!a.peer_ratchets());
+        assert_eq!(steps(&a), [0; 4]);
     }
 
     /// The socket filter reads the counter at this offset.
