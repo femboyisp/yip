@@ -25,7 +25,7 @@ Fixes land on `main` and are tagged for release.
 
 ## What yip protects
 
-- **Confidentiality + integrity**: ChaCha20-Poly1305 AEAD over a Noise-IK session, per-direction keys, a sliding replay window, and a one-way key ratchet: every key a session uses, idle or not, is replaced within about 120 s of its last use (15 s grace for reordered packets). A full post-quantum handshake also runs within 120 s of data, or every 10 minutes while idle, which is what recovers a session after a key compromise.
+- **Confidentiality + integrity**: ChaCha20-Poly1305 AEAD over a Noise-IK session, per-direction keys, a sliding replay window, and a one-way key ratchet: every data and control key a session uses, idle or not, is replaced within about 120 s of its last use (15 s grace for reordered packets). This gives forward secrecy only (see [the threat model](docs/04-security-and-threat-model.md#continuous-forward-secrecy--cadence) for what it does not cover). A full post-quantum handshake also runs within 120 s of data, or every 10 minutes while idle, which is what recovers a session after a key compromise.
 - **Post-Quantum Security Margin**: Single-RTT hybrid key exchange pairing NIST FIPS 203 ML-KEM-512 (Kyber) with classical X25519 Diffie-Hellman to defeat Harvest-Now, Decrypt-Later (HNDL) attacks.
 - **Decentralized Root Authority**: Optional RFC 9591 FROST(Ed25519, SHA-512) threshold CA with ROAST asynchronous coordination, preprocessed 1-RTT nonces, and memory-locked (`mlock`) rollback-immune nonce vaults to eliminate single-point-of-compromise root key theft.
 - **Identity & Admission**: Mesh membership requires CA-signed certificates; handshake admission checks static keys; TAI64N monotonic timestamps prevent replay and endpoint-hijacking; endpoint roaming follows only authenticated packets; and rendezvous registration is cryptographically authenticated.
@@ -35,6 +35,7 @@ Fixes land on `main` and are tagged for release.
 ## What yip does *not* protect — read this
 
 - **Physical Peer IP Concealment**: yip is a peer-to-peer overlay network, not an anonymizing mix-net like Tor. Connected nodes authenticate directly and see each other's physical IP addresses.
+- **Ratchet limits**: Gossip sent during an epoch's first 96-120 s stays recoverable from the long-lived `auth_key`. The header-protection, coverage-auth and obfuscation keys are not ratcheted; they reveal packet types and lengths, not payloads. There is no post-compromise security between full handshakes. See [the threat model](docs/04-security-and-threat-model.md#continuous-forward-secrecy--cadence).
 - **No independent commercial audit**: The implementation uses audited cryptographic primitives (`ring`, `blake3`, `ml-kem`, `frost-ed25519`), but the full protocol composition and daemon have not yet undergone an external third-party commercial audit.
 
 If a documented limitation above matters to your threat model, that's a reason to plan accordingly — but a *new* way to break the stated guarantees is exactly what we want to hear about privately.

@@ -229,7 +229,7 @@ Handshake packets are designed to fit strictly within the MTU budget (`OBF_MTU_B
 
 ### 120-Second Epoch Ratchet & Rekey Overlap Window
 
-To guarantee forward secrecy and protect against key compromise over long-lived sessions, every key a session uses, idle or not, is replaced within about 120 s of its last use (15 s grace for reordered packets). A full post-quantum handshake also runs within 120 s of data, or every 10 minutes while idle, which is what recovers a session after a key compromise (see [the threat model](04-security-and-threat-model.md#continuous-forward-secrecy--cadence)).
+To guarantee forward secrecy and protect against key compromise over long-lived sessions, every data and control key a session uses, idle or not, is replaced within about 120 s of its last use (15 s grace for reordered packets). This is forward secrecy only; the threat model lists what it does not cover. A full post-quantum handshake also runs within 120 s of data, or every 10 minutes while idle, which is what recovers a session after a key compromise (see [the threat model](04-security-and-threat-model.md#continuous-forward-secrecy--cadence)).
 
 Traditional VPN architectures suffer from packet drops or head-of-line stalls during rekeying due to synchronization delays. `yip` solves this with a **20-Second Dual-Receive Grace Overlap**:
 
