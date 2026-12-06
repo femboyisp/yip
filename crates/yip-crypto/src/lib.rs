@@ -1448,6 +1448,25 @@ mod tests {
         (sender, shards)
     }
 
+    /// #390: data noted by any shard's session is seen by all of them, and
+    /// opening frames (data or control) does not by itself count as data.
+    #[test]
+    fn carried_data_is_shared_across_shards() {
+        let (mut sender, mut shards) = sharded_receivers();
+        let sealed = sender.seal(b"ctrl").unwrap();
+        shards[1].open(sealed.counter, &sealed.ciphertext).unwrap();
+        assert!(shards.iter().all(|s| !s.carried_data()));
+        assert!(!sender.carried_data());
+        shards[3].note_data();
+        assert!(shards.iter().all(Session::carried_data));
+        assert!(!sender.carried_data(), "a different key set");
+        let (_, other) = sharded_receivers();
+        assert!(
+            !other[0].carried_data(),
+            "a new session starts without data"
+        );
+    }
+
     #[test]
     fn shared_replay_accepts_a_counter_once_across_sessions() {
         let (mut sender, mut shards) = sharded_receivers();

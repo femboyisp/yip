@@ -948,7 +948,13 @@ impl DataPlane {
         now_ms: u64,
         out: &mut Vec<yip_io::poll::EgressDatagram>,
     ) {
-        self.last_traffic_ms = now_ms;
+        // An empty payload (the frame a rekey sends to confirm its new
+        // epoch) carries nothing, so it is neither traffic (#393) nor data
+        // that would make the new epoch due for a rekey (#390).
+        if !inner.is_empty() {
+            self.last_traffic_ms = now_ms;
+            self.note_data();
+        }
         let data_type = self.data_type(now_ms);
         if self.l2 {
             if let Some(src_mac) = source_mac_from_ethernet_frame(inner) {
@@ -1158,7 +1164,6 @@ impl DataPlane {
 
                 // Notify the loss detector that we saw this counter.
                 self.detector.on_seen(counter, now_ms);
-                self.last_traffic_ms = now_ms;
 
                 // Feed the symbol to the FEC reassembler; continue until an object decodes.
                 let ciphertext = match self.transport.decode_borrowed(counter, &sym, class, now_ms)
@@ -1193,6 +1198,13 @@ impl DataPlane {
                     return Outcome::None;
                 }
 
+                // Traffic is a delivered, non-empty inner packet: a rekey's
+                // empty confirm frame is not (#393), and symbols still
+                // waiting on FEC are covered by `detector.has_outstanding`.
+                if !self.inner_scratch.is_empty() {
+                    self.last_traffic_ms = now_ms;
+                    self.note_data();
+                }
                 self.transport
                     .observe_ingress(&self.inner_scratch, self.l2, now_ms);
 
@@ -1790,6 +1802,18 @@ impl DataPlane {
     pub fn is_active(&self, now_ms: u64) -> bool {
         now_ms.saturating_sub(self.last_traffic_ms) < FEEDBACK_LINGER_MS
             || self.detector.has_outstanding()
+    }
+
+    /// Whether data (not control) moved under this epoch's keys, sent or
+    /// received, on any shard. An epoch that carried none is not rekeyed.
+    pub fn carried_data(&self) -> bool {
+        self.session.carried_data()
+    }
+
+    /// Record that data moved under this epoch's keys (see
+    /// [`carried_data`](Self::carried_data)).
+    pub(crate) fn note_data(&self) {
+        self.session.note_data();
     }
 
     fn repair_hold_ms(&self) -> u64 {
@@ -2664,6 +2688,36 @@ mod tests {
                 .is_some_and(|out| out.iter().any(|d| d.bytes.len() < 1_000)),
             "keepalive exactly IDLE_KEEPALIVE_MS after the last one"
         );
+    }
+
+    /// #390/#393: the empty frame a rekey sends to confirm its new epoch is
+    /// neither traffic nor data on either side: otherwise every rekey would
+    /// mark the new epoch as carrying data, and an idle session would rekey
+    /// on the short interval forever.
+    #[test]
+    fn an_empty_confirm_frame_is_not_traffic_or_data() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let confirm: Vec<Vec<u8>> = a
+            .on_tun_packet(&[], 100_000)
+            .iter()
+            .map(|d| d.bytes.clone())
+            .collect();
+        assert!(!confirm.is_empty(), "the confirm frame is sent");
+        assert!(!a.is_active(100_000) && !a.carried_data());
+        for dg in &confirm {
+            let _ = b.on_udp_datagram(dg, 100_001);
+        }
+        assert!(!b.is_active(100_001) && !b.carried_data());
+        let data: Vec<Vec<u8>> = a
+            .on_tun_packet(&[0x45u8; 60], 200_000)
+            .iter()
+            .map(|d| d.bytes.clone())
+            .collect();
+        assert!(a.is_active(200_000) && a.carried_data());
+        for dg in &data {
+            let _ = b.on_udp_datagram(dg, 200_001);
+        }
+        assert!(b.is_active(200_001) && b.carried_data());
     }
 
     /// #388: received control (feedback, keepalives) is not activity, so two

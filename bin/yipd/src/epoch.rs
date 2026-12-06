@@ -509,6 +509,19 @@ impl EpochSet {
         if self.force_rekey {
             return true;
         }
+        // An epoch that carried data is rekeyed on the interval whether or not
+        // data is still moving, so the key behind the last burst is retired
+        // within one interval of it. An epoch that never carried data (only
+        // keepalives, feedback and other control) waits for the much longer
+        // IDLE_REKEY_MS: idle peers cost few handshakes, yet no key lives
+        // forever. When data moves, an epoch past the interval is rekeyed at
+        // once.
+        let interval_ms = if self.current.carried_data() {
+            interval_ms
+        } else {
+            interval_ms.max(IDLE_REKEY_MS)
+        };
+        let interval_ms = rekey_interval_for(interval_ms, self.current.conn_tag());
         let age = now_ms.saturating_sub(self.current_created_ms);
         if is_glare_winner {
             age >= interval_ms
@@ -516,6 +529,19 @@ impl EpochSet {
             age >= interval_ms.saturating_mul(2)
         }
     }
+}
+
+/// The rekey interval of an epoch that carried no data: 10 minutes, or the
+/// configured interval if longer. Spread like the interval itself.
+pub(crate) const IDLE_REKEY_MS: u64 = 10 * 60_000;
+
+/// This session's rekey interval: `interval_ms` shortened by up to 20%,
+/// chosen by the session's random connection tag, so sessions that came up
+/// together do not all rekey in the same tick. Never longer than
+/// `interval_ms`, so no key outlives the configured interval.
+pub(crate) fn rekey_interval_for(interval_ms: u64, conn_tag: u64) -> u64 {
+    let spread = interval_ms / 5;
+    interval_ms - conn_tag % spread.saturating_add(1)
 }
 
 impl std::ops::Deref for EpochSet {
@@ -945,11 +971,76 @@ mod tests {
         }
     }
 
+    /// #390: an epoch that carried no data waits for IDLE_REKEY_MS instead of
+    /// the interval; once data moves, an old epoch is rekeyed at once. A
+    /// forced rekey (nonce exhaustion) is not gated.
+    #[test]
+    fn idle_epochs_are_rekeyed_only_once_data_moves() {
+        let (_peer, us) = epoch_pair();
+        let mut set = EpochSet::new(us, 0);
+        let interval = 1000u64;
+        assert!(!set.current.carried_data());
+        // The idle cap is minutes, not the interval: never before 8 minutes
+        // (the earliest a 10-minute cap reaches after its spread), always
+        // by 10.
+        assert!(!set.needs_rekey(8 * 60_000 - 1, true, interval));
+        assert!(set.needs_rekey(10 * 60_000, true, interval));
+        let idle = rekey_interval_for(IDLE_REKEY_MS, set.current.conn_tag());
+        assert!(idle >= IDLE_REKEY_MS * 4 / 5);
+        assert!(!set.needs_rekey(idle - 1, true, interval), "idle winner");
+        assert!(set.needs_rekey(idle, true, interval), "idle cap");
+        assert!(
+            !set.needs_rekey(2 * idle - 1, false, interval),
+            "idle loser"
+        );
+        assert!(set.needs_rekey(2 * idle, false, interval), "idle loser cap");
+        // A configured interval longer than the cap wins.
+        let long = 2 * IDLE_REKEY_MS;
+        let long_idle = rekey_interval_for(long, set.current.conn_tag());
+        assert!(!set.needs_rekey(long_idle - 1, true, long));
+        assert!(set.needs_rekey(long_idle, true, long));
+        set.force_rekey = true;
+        assert!(set.needs_rekey(1, true, interval), "forced");
+        set.force_rekey = false;
+        set.current.note_data();
+        assert!(set.current.carried_data());
+        assert!(set.needs_rekey(1_000_000, true, interval));
+        assert!(set.needs_rekey(1_000_000, false, interval));
+    }
+
+    /// #390: the per-session interval is spread over 80-100% of the
+    /// configured one by the connection tag, and never exceeds it.
+    #[test]
+    fn rekey_interval_is_spread_and_never_longer() {
+        assert_eq!(rekey_interval_for(120_000, 0), 120_000);
+        assert_eq!(rekey_interval_for(120_000, 24_000), 96_000);
+        assert_eq!(rekey_interval_for(120_000, 24_001), 120_000);
+        assert_eq!(rekey_interval_for(120_000, 7), 119_993);
+        assert_eq!(rekey_interval_for(4, u64::MAX), 4);
+        assert_eq!(rekey_interval_for(0, 12_345), 0);
+        let spread: std::collections::BTreeSet<u64> = (0..1_000u64)
+            .map(|i| rekey_interval_for(120_000, i.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+            .collect();
+        assert!(spread.iter().all(|&v| (96_000..=120_000).contains(&v)));
+        assert!(spread.len() > 900, "tags spread the interval");
+        // The schedule uses it: a session whose tag shortens the interval
+        // rekeys early.
+        let (_peer, us) = epoch_pair();
+        let set = EpochSet::new(us, 0);
+        set.current.note_data();
+        let mine = rekey_interval_for(1_000, set.current.conn_tag());
+        assert!(!set.needs_rekey(mine - 1, true, 1_000));
+        assert!(set.needs_rekey(mine, true, 1_000));
+        assert!(!set.needs_rekey(2 * mine - 1, false, 1_000));
+        assert!(set.needs_rekey(2 * mine, false, 1_000));
+    }
+
     #[test]
     fn needs_rekey_trigger_and_one_in_flight_guard() {
         let (_peer, us) = epoch_pair();
         let mut set = EpochSet::new(us, 0);
         let interval = 1000u64;
+        set.current.note_data();
 
         // Not old enough yet.
         assert!(!set.needs_rekey(500, true, interval));

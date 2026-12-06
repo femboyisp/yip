@@ -1556,4 +1556,52 @@ mod tests {
             _ => panic!("expected DispatchOut::Tun with decrypted packet"),
         }
     }
+
+    /// #390: a session that carried data is rekeyed once; the rekey's
+    /// empty confirm frame must not count as data, so the new, idle epoch
+    /// is not rekeyed again on the short interval.
+    #[test]
+    fn an_idle_session_is_rekeyed_once_after_its_last_data() {
+        fn udp(out: DispatchOut<'_>) -> Vec<EgressDatagram> {
+            match out {
+                DispatchOut::Udp(e)
+                | DispatchOut::Both(_, e)
+                | DispatchOut::TunBatchThenUdp(_, e) => e.to_vec(),
+                _ => Vec::new(),
+            }
+        }
+        let interval = 1_000;
+        let (mut pm_a, mut pm_b, ep_a, ep_b, _, _) = established_pm_pair(interval);
+        let mut inits = 0;
+        let mut wire: Vec<(bool, EgressDatagram)> = pm_a
+            .on_tun(&dummy_tun_pkt(), 10)
+            .iter()
+            .map(|d| (true, d.clone()))
+            .collect();
+        for t in (10..interval * 4).step_by(5) {
+            for (from_a, d) in std::mem::take(&mut wire) {
+                if d.bytes.first() == Some(&(PacketType::HandshakeInit as u8)) {
+                    inits += 1;
+                }
+                let back = if from_a {
+                    udp(pm_b.on_udp(ep_a, &d.bytes, t))
+                } else {
+                    udp(pm_a.on_udp(ep_b, &d.bytes, t))
+                };
+                wire.extend(back.into_iter().map(|b| (!from_a, b)));
+            }
+            if let Some(out) = pm_a.tick(t) {
+                wire.extend(out.iter().map(|d| (true, d.clone())));
+            }
+            if let Some(out) = pm_b.tick(t) {
+                wire.extend(out.iter().map(|d| (false, d.clone())));
+            }
+        }
+        assert_eq!(established_tag(&pm_a, 0), established_tag(&pm_b, 0));
+        assert_eq!(pm_a.metrics().snapshot(&[]).crypto.current_epoch, 2);
+        assert_eq!(
+            inits, 1,
+            "one rekey for the data, none for the idle epoch after it"
+        );
+    }
 }

@@ -60,6 +60,15 @@ All notable changes to this project are documented here, following
     | Packets sent per idle peer per second | 34.5 | 0 |
 
   - The `mesh-scale` workflow now also gates the timer pass, the handshake rate and an obfuscated run.
+- **Idle Sessions Rekeyed Every 120 s, All at Once (`bin/yipd`, `crates/yip-crypto`, #390).**
+  - An epoch that carried data is rekeyed on the interval as before, even once the data stops, so the key behind the last burst is retired within one interval.
+  - An epoch that carried no data (only keepalives, feedback and other control) is rekeyed after 10 minutes instead of the interval. When data moves again, an epoch older than the interval is rekeyed at once. A forced rekey (for example on counter exhaustion) is unchanged.
+  - Each session's interval is 80–100% of the configured one, chosen by its connection tag, so sessions that came up together do not rekey in the same tick. The spread only shortens intervals.
+  - With worker shards, data on any shard counts: the flag lives in the epoch's shared replay state.
+  - The empty frame a rekey sends to confirm its new epoch does not count as data, so a session that went idle is rekeyed once after its last data and then waits for the idle interval.
+  - `Session::note_data` and `Session::carried_data` are new in `yip-crypto`.
+  - `SECURITY.md`, the README and the architecture and threat-model docs now state the schedule: keys that carried data are replaced within 120 s, idle sessions within 10 minutes.
+  - Measured with `bin/yipd/examples/mesh_scale` at 1,000 idle peers and a 30 s interval: 1.0 handshake datagrams per peer per second before, none after. At 5,000 idle peers the 10-minute cap costs about 9 handshakes per second, spread out. The `mesh-scale` workflow runs with a 30 s interval and gates idle egress per peer.
 - **Slow Start After an Early Loss on Lossy Links (`crates/yip-transport`, #312).**
   - A loss among a TCP connection's first packets that nothing sent after it reveals could not be repaired, and the inner TCP's retransmission timeout left it with a window of 1 and a slow-start threshold of a few packets: one capture showed iperf3's first 37-byte request lost and resent 250 ms later, and that run averaged 5 Mbit/s. While the link shows loss (0.25% or more measured), a TCP connection's first 16 packets now go out three times, like its SYN. 600 connects with a 37-byte first request at 10% loss: data retransmissions 10 to 1. A clean link is unaffected (907-914 KB on the wire either way).
 - **Lost TCP Handshakes on Lossy Links (`crates/yip-transport`, #312).**

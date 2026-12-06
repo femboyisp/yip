@@ -25,7 +25,7 @@ Fixes land on `main` and are tagged for release.
 
 ## What yip protects
 
-- **Confidentiality + integrity**: ChaCha20-Poly1305 AEAD over a Noise-IK session, per-direction keys, a sliding replay window, and ~120 s forward-secret rekeys.
+- **Confidentiality + integrity**: ChaCha20-Poly1305 AEAD over a Noise-IK session, per-direction keys, a sliding replay window, and forward-secret rekeys: a session that carries data gets fresh keys within 120 s of using them, and an idle session (keepalives, feedback and membership gossip only) within 10 minutes.
 - **Post-Quantum Security Margin**: Single-RTT hybrid key exchange pairing NIST FIPS 203 ML-KEM-512 (Kyber) with classical X25519 Diffie-Hellman to defeat Harvest-Now, Decrypt-Later (HNDL) attacks.
 - **Decentralized Root Authority**: Optional RFC 9591 FROST(Ed25519, SHA-512) threshold CA with ROAST asynchronous coordination, preprocessed 1-RTT nonces, and memory-locked (`mlock`) rollback-immune nonce vaults to eliminate single-point-of-compromise root key theft.
 - **Identity & Admission**: Mesh membership requires CA-signed certificates; handshake admission checks static keys; TAI64N monotonic timestamps prevent replay and endpoint-hijacking; endpoint roaming follows only authenticated packets; and rendezvous registration is cryptographically authenticated.

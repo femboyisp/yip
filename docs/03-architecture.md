@@ -229,7 +229,7 @@ Handshake packets are designed to fit strictly within the MTU budget (`OBF_MTU_B
 
 ### 120-Second Epoch Ratchet & Rekey Overlap Window
 
-To guarantee forward secrecy and protect against key compromise over long-lived sessions, session keys are ratcheted every 120 seconds.
+To guarantee forward secrecy and protect against key compromise over long-lived sessions, session keys are ratcheted every 120 seconds while a session carries data, and every 10 minutes while it is idle (see [the threat model](04-security-and-threat-model.md#continuous-forward-secrecy--cadence)).
 
 Traditional VPN architectures suffer from packet drops or head-of-line stalls during rekeying due to synchronization delays. `yip` solves this with a **20-Second Dual-Receive Grace Overlap**:
 
