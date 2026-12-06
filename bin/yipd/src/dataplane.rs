@@ -4430,6 +4430,9 @@ mod tests {
         let mid = CREATED + interval + interval / 2;
         assert_eq!(a.fallback_step(mid, true), Some(1));
         assert_eq!(a.fallback_step(mid, false), None);
+        let mid3 = mid + 2 * interval;
+        assert_eq!(a.fallback_step(mid3, true), Some(3));
+        assert_eq!(a.fallback_step(mid3, false), None);
         // Shortly after a boundary, the other phase is the step before.
         assert_eq!(a.fallback_step(b2 + 1_000, false), Some(2));
         assert_eq!(a.fallback_step(b2 + 1_000, true), Some(1));
