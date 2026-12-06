@@ -399,6 +399,7 @@ impl PeerManager {
                     self.obf_key.is_some(),
                     self.data_symbol_size,
                 ));
+                dp.set_clock_offset(self.clock_offset_ms);
                 if self.num_shards > 1 {
                     dp.set_shard(self.shard_id, self.num_shards);
                 }
@@ -512,6 +513,7 @@ impl PeerManager {
                     self.obf_key.is_some(),
                     self.data_symbol_size,
                 ));
+                dp.set_clock_offset(self.clock_offset_ms);
                 if self.num_shards > 1 {
                     dp.set_shard(self.shard_id, self.num_shards);
                 }

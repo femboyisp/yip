@@ -457,9 +457,13 @@ pub struct DataPlane {
     caps_reply_due: bool,
     /// Counter of a control packet opened here that other shards need.
     opened_control: Option<u64>,
-    /// When this epoch began, on the clock its key steps follow. Unset (no
-    /// stepping) until the epoch is installed as current.
+    /// When this epoch began, on the clock its key steps follow (see
+    /// [`Self::set_clock_offset`]). Unset (no stepping) until the epoch is
+    /// installed as current.
     created_ms: Option<u64>,
+    /// Time the system has spent suspended, added to `now_ms` for the key
+    /// steps alone: the peer's clock ran on while ours stopped.
+    clock_offset_ms: u64,
     /// The first counter sealed under the current send step, and the phase of
     /// the step before it: a retransmission goes out under the phase its
     /// packet was sealed with.
@@ -815,6 +819,7 @@ impl DataPlane {
             caps_reply_due: false,
             opened_control: None,
             created_ms: None,
+            clock_offset_ms: 0,
             send_step_from: 0,
             prev_send_phase: false,
             caps_learned_at: None,
@@ -1022,9 +1027,28 @@ impl DataPlane {
         self.created_ms
     }
 
-    /// Set when this epoch began; its key steps count from here.
+    /// Set when this epoch began, at `ms` on the clock every other timer
+    /// reads; its key steps count from here.
     pub fn set_created_ms(&mut self, ms: u64) {
+        self.created_ms = Some(self.ratchet_clock(ms));
+    }
+
+    /// Set when this epoch began, on the clock its key steps follow: a time
+    /// [`Self::ratchet_clock`] gave.
+    pub(crate) fn set_created_on_ratchet_clock(&mut self, ms: u64) {
         self.created_ms = Some(ms);
+    }
+
+    /// How long the system has spent suspended (see [`yip_io::clock`]). The
+    /// key steps alone count it.
+    pub fn set_clock_offset(&mut self, ms: u64) {
+        self.clock_offset_ms = ms;
+    }
+
+    /// `now_ms` on the clock the key steps follow: it runs on through a
+    /// suspend, as the peer's clock does.
+    pub(crate) fn ratchet_clock(&self, now_ms: u64) -> u64 {
+        now_ms.saturating_add(self.clock_offset_ms)
     }
 
     /// The step this epoch's keys are at by the clock: whole ratchet intervals
@@ -1054,7 +1078,7 @@ impl DataPlane {
     /// Whole intervals since this epoch began, whether or not the peer steps.
     fn clock_step(&self, now_ms: u64) -> Option<u64> {
         let created = self.created_ms?;
-        Some(now_ms.saturating_sub(created) / self.ratchet_interval())
+        Some(self.ratchet_clock(now_ms).saturating_sub(created) / self.ratchet_interval())
     }
 
     /// When step `step` begins.
@@ -1072,7 +1096,7 @@ impl DataPlane {
             && self.created_ms.is_some()
             && self
                 .boundary(self.session.recv_step().saturating_add(1))
-                .saturating_sub(now_ms)
+                .saturating_sub(self.ratchet_clock(now_ms))
                 <= PHASE_GRACE_MS
     }
 
@@ -1099,7 +1123,9 @@ impl DataPlane {
         if step > self.ctrl_codec.recv_step() {
             self.ctrl_codec.advance_recv_to(step);
         }
-        if step > 0 && now_ms >= self.boundary(step).saturating_add(PHASE_GRACE_MS) {
+        if step > 0
+            && self.ratchet_clock(now_ms) >= self.boundary(step).saturating_add(PHASE_GRACE_MS)
+        {
             self.session.drop_previous_recv();
             self.ctrl_codec.drop_previous_recv();
         }
@@ -1130,7 +1156,7 @@ impl DataPlane {
             return None;
         }
         let k = self.clock_step(now_ms)?;
-        let since = now_ms.saturating_sub(self.boundary(k));
+        let since = self.ratchet_clock(now_ms).saturating_sub(self.boundary(k));
         let step = if (k & 1 == 1) == phase {
             k
         } else if since < PHASE_GRACE_MS {
@@ -4342,6 +4368,48 @@ mod tests {
         assert!(!delivers(&mut a, &data_from(&mut b, t), t));
         assert!(!a.peer_ratchets());
         assert_eq!(steps(&a), [0; 4]);
+    }
+
+    /// C1 (R10 b): b is suspended for longer than the grace. Its `now_ms`
+    /// stops, a's runs on; the suspend offset puts b's key steps back in
+    /// line with a's, so packets keep opening both ways across boundaries.
+    #[test]
+    fn suspend_offset_keeps_steps_aligned() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let interval = ratchet_interval(&a);
+        let suspended = PHASE_GRACE_MS + 20_000;
+        let resume = CREATED + interval / 4;
+        b.set_clock_offset(suspended);
+        // From the resume on, b's clock reads `suspended` less than a's.
+        let mut t = resume + suspended;
+        while t < CREATED + 3 * interval {
+            let tb = t - suspended;
+            assert!(delivers(&mut b, &data_from(&mut a, t), tb), "a->b at {t}");
+            assert!(delivers(&mut a, &data_from(&mut b, tb), t), "b->a at {t}");
+            t += 5_000;
+        }
+        assert_eq!(a.session.send_step(), 2);
+        assert_eq!(steps(&b), steps(&a));
+    }
+
+    /// The offset in force when an epoch begins is part of its clock: a
+    /// suspend before it has no bearing on its steps.
+    #[test]
+    fn an_offset_from_before_the_epoch_moves_no_step() {
+        const CREATED: u64 = 1_000;
+        let (_, mut b) = ratcheting_pair(CREATED);
+        let interval = ratchet_interval(&b);
+        b.set_clock_offset(10 * interval);
+        b.set_created_ms(CREATED);
+        assert_eq!(b.ratchet_step(CREATED + interval - 1), 0);
+        assert_eq!(b.ratchet_step(CREATED + interval), 1);
+        b.set_clock_offset(11 * interval);
+        assert_eq!(
+            b.ratchet_step(CREATED + interval),
+            2,
+            "a later suspend counts"
+        );
     }
 
     /// A node that does not yet know the peer steps its keys, at `created`.

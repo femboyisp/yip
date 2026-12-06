@@ -5207,3 +5207,138 @@ fn a_rekey_request_for_a_replaced_epoch_is_ignored() {
     pair.b[0].force_shard_rekey(&peer_pk, tag);
     assert!(rekey_forced(&pair.b[0]));
 }
+
+thread_local! {
+    /// What [`b_suspended`] reports, per test thread.
+    static B_SUSPENDED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A stand-in for `yip_io::clock::suspended_ms` that a test sets.
+fn b_suspended() -> u64 {
+    B_SUSPENDED.with(std::cell::Cell::get)
+}
+
+/// One data packet each way at `ta` on a's clock, `tb` on b's: whether both
+/// open.
+fn data_both_ways(
+    a: &mut PeerManager,
+    b: &mut PeerManager,
+    ep_a: SocketAddr,
+    ep_b: SocketAddr,
+    ta: u64,
+    tb: u64,
+) -> bool {
+    let to_b: Vec<Vec<u8>> = a
+        .on_tun(&dummy_tun_pkt(), ta)
+        .iter()
+        .map(|d| d.bytes.clone())
+        .collect();
+    let at_b = to_b.iter().any(|dg| delivers(&b.on_udp(ep_a, dg, tb)));
+    let to_a: Vec<Vec<u8>> = b
+        .on_tun(&dummy_tun_pkt(), tb)
+        .iter()
+        .map(|d| d.bytes.clone())
+        .collect();
+    let at_a = to_a.iter().any(|dg| delivers(&a.on_udp(ep_b, dg, ta)));
+    at_b && at_a
+}
+
+/// C1 (R10 b): b is suspended for longer than the grace. Its clock stops
+/// while a's runs on; from its next tick on, b's key steps count the time
+/// suspended, so the pair keeps carrying data across boundaries without a
+/// handshake.
+#[test]
+fn a_suspended_node_keeps_its_steps_in_line() {
+    let (mut a, mut b, ep_a, ep_b, _) = ratcheting_pm_pair();
+    b.suspend_clock = b_suspended;
+    let tag = established_tag(&a, 0);
+    let interval =
+        crate::epoch::rekey_interval_for(crate::dataplane::RATCHET_MS, current_dp(&a).conn_tag());
+    let suspended = crate::dataplane::PHASE_GRACE_MS + 30_000;
+    // b sleeps from 1 s to `suspended` + 1 s on a's clock.
+    B_SUSPENDED.with(|s| s.set(suspended));
+    for ta in (suspended + 2_000..3 * interval).step_by(1_000) {
+        let tb = ta - suspended;
+        let _ = a.tick(ta);
+        let _ = b.tick(tb);
+        assert!(
+            data_both_ways(&mut a, &mut b, ep_a, ep_b, ta, tb),
+            "at {ta}"
+        );
+    }
+    assert_eq!(current_dp(&a).session().send_step(), 2);
+    assert_eq!(current_dp(&b).session().send_step(), 2);
+    assert_eq!(established_tag(&a, 0), tag, "no handshake needed");
+}
+
+/// An epoch that begins after a suspend counts its steps from its own start:
+/// the time suspended before it moves none of them.
+#[test]
+fn an_epoch_begun_after_a_suspend_starts_at_step_0() {
+    let (mut a, mut b, ep_a, ep_b, kp_b) = ratcheting_pm_pair();
+    b.suspend_clock = b_suspended;
+    let interval =
+        crate::epoch::rekey_interval_for(crate::dataplane::RATCHET_MS, current_dp(&a).conn_tag());
+    let suspended = 10 * interval;
+    B_SUSPENDED.with(|s| s.set(suspended));
+    let ta = suspended + 2_000;
+    let tb = ta - suspended;
+    let _ = a.tick(ta);
+    let _ = b.tick(tb);
+    let old = established_tag(&a, 0);
+    let peer_hex: String = kp_b.public.iter().map(|b| format!("{b:02x}")).collect();
+    a.trigger_rekey(&peer_hex, ta).expect("rekey");
+    let inits = a.drain_tick_egress();
+    let mut resp = Vec::new();
+    for init in &inits {
+        resp.extend(resp_bytes(&b.on_udp(ep_a, &init.bytes, tb + 1)));
+    }
+    let _ = a.on_udp(ep_b, &resp[0], ta + 2);
+    assert!(data_both_ways(&mut a, &mut b, ep_a, ep_b, ta + 3, tb + 3));
+    assert_ne!(established_tag(&a, 0), old);
+    assert_eq!(established_tag(&a, 0), established_tag(&b, 0));
+    assert_eq!(current_dp(&b).ratchet_step(tb + 3), 0);
+    // The new epoch's capabilities, then across its first two boundaries.
+    for dt in [10, 20, 30, 40] {
+        let to_b: Vec<Vec<u8>> = a
+            .tick(ta + dt)
+            .map(|out| out.iter().map(|d| d.bytes.clone()).collect())
+            .unwrap_or_default();
+        for dg in &to_b {
+            let _ = b.on_udp(ep_a, dg, tb + dt);
+        }
+        let to_a: Vec<Vec<u8>> = b
+            .tick(tb + dt)
+            .map(|out| out.iter().map(|d| d.bytes.clone()).collect())
+            .unwrap_or_default();
+        for dg in &to_a {
+            let _ = a.on_udp(ep_b, dg, ta + dt);
+        }
+    }
+    assert!(current_dp(&a).peer_ratchets() && current_dp(&b).peer_ratchets());
+    let interval =
+        crate::epoch::rekey_interval_for(crate::dataplane::RATCHET_MS, current_dp(&a).conn_tag());
+    // Then b sleeps again, past the grace, before the second boundary.
+    let again = crate::dataplane::PHASE_GRACE_MS + 30_000;
+    for step in 1..=2 {
+        let dt = step * interval + 1_000;
+        let lag = if step == 2 {
+            B_SUSPENDED.with(|s| s.set(suspended + again));
+            again
+        } else {
+            0
+        };
+        let _ = a.tick(ta + dt);
+        let _ = b.tick(tb + dt - lag);
+        assert_eq!(current_dp(&a).session().send_step(), step);
+        assert_eq!(current_dp(&b).session().send_step(), step);
+        assert!(data_both_ways(
+            &mut a,
+            &mut b,
+            ep_a,
+            ep_b,
+            ta + dt,
+            tb + dt - lag
+        ));
+    }
+}

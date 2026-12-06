@@ -262,7 +262,14 @@
 #     unconditionally executes the identical `self.pending.entry(counter).or_insert(now_ms)`.
 #     Because `BTreeMap::entry(...).or_insert(...)` is idempotent, duplicate insertion produces
 #     100% identical state under all executions.
+# 41. `replace suspended_ms -> u64 with 0` (crates/yip-io/src/clock.rs)
+#     `suspended_ms` counts suspend since the process first called it. Nothing
+#     suspends the machine during a test run, so the real value is always 0
+#     there and the mutant returns exactly what the original does. Its
+#     arithmetic is tested through `suspended_between`, its clocks through
+#     `read`/`clock_ns`, and its consumers through injected offsets.
 exclude_re = [
+    "crates/yip-io/src/clock\\.rs:.*replace suspended_ms -> u64 with 0",
     "crates/yip-transport/src/lossdetect\\.rs:.*replace < with <= in LossDetector::on_seen",
     "crates/yip-transport/src/pmtu\\.rs:.*replace < with (<=|==) in clamp_tcp_mss",
     "crates/yip-transport/src/pmtu\\.rs:.*replace >= with == in clamp_tcp_mss",

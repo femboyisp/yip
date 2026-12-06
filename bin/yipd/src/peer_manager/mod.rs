@@ -598,6 +598,13 @@ pub struct PeerManager {
     new_epochs: Vec<crate::sharding::SessionEpochMsg>,
     /// Messages for every other shard.
     shard_msgs: Vec<crate::sharding::ShardMsg>,
+    /// Time the system has spent suspended, as every epoch's key steps count
+    /// it (see [`DataPlane::set_clock_offset`]); refreshed each tick from
+    /// `suspend_clock`.
+    clock_offset_ms: u64,
+    /// Reads how long the system has spent suspended: [`yip_io::clock::suspended_ms`],
+    /// or a stand-in in tests.
+    pub(crate) suspend_clock: fn() -> u64,
     /// Peer removals queued for cross-shard broadcast.
     peer_removals: Vec<[u8; 32]>,
     /// Dynamic config reloads queued for cross-shard broadcast.
@@ -823,6 +830,8 @@ impl PeerManager {
             crypto_workers: 0,
             new_epochs: Vec::new(),
             shard_msgs: Vec::new(),
+            clock_offset_ms: 0,
+            suspend_clock: yip_io::clock::suspended_ms,
             peer_removals: Vec::new(),
             config_reloads: Vec::new(),
             control: None,
@@ -1900,6 +1909,20 @@ impl PeerManager {
         }
     }
 
+    /// The system has now spent `ms` suspended: every epoch's key steps
+    /// count it, so they stay in line with the peer's, whose clock ran on.
+    pub fn set_clock_offset(&mut self, ms: u64) {
+        if ms == self.clock_offset_ms {
+            return;
+        }
+        self.clock_offset_ms = ms;
+        for peer in &mut self.peers {
+            if let PeerSessionState::Established(epochs) = &mut peer.state {
+                epochs.set_clock_offset(ms);
+            }
+        }
+    }
+
     /// Rekey peer `peer_pk` at the next tick, if its current epoch is still
     /// `conn_tag`: another shard found that epoch's step clock out of line
     /// with the peer's. Only shard 0 rekeys.
@@ -2025,6 +2048,7 @@ impl PeerManager {
             self.obf_key.is_some(),
             self.data_symbol_size,
         ));
+        dp.set_clock_offset(self.clock_offset_ms);
         if self.num_shards > 1 {
             dp.set_shard(self.shard_id, self.num_shards);
         }
@@ -2830,6 +2854,7 @@ impl PeerManager {
     }
 
     pub fn tick(&mut self, now_ms: u64) -> Option<&[EgressDatagram]> {
+        self.set_clock_offset((self.suspend_clock)());
         let _ = self.tick_dispatch(now_ms);
         if self.obf_key.is_some() {
             let mut tick_egress = std::mem::take(&mut self.tick_egress);

@@ -68,9 +68,10 @@ pub struct NextEpoch {
     pub(crate) dp: Box<DataPlane>,
     pub(crate) init_eph: [u8; 32],
     pub(crate) cached_resp: Vec<u8>,
-    /// When it was installed: the responder answers the Init then, and the
-    /// initiator switches to the epoch when that answer arrives, so its key
-    /// steps count from here, however late the responder switches.
+    /// When it was installed, on the clock its key steps follow: the
+    /// responder answers the Init then, and the initiator switches to the
+    /// epoch when that answer arrives, so its key steps count from here,
+    /// however late the responder switches.
     pub(crate) created_ms: u64,
 }
 
@@ -408,7 +409,7 @@ impl EpochSet {
         // The rekey schedule counts from the switch; the key steps from when
         // the epoch was installed (see `NextEpoch::created_ms`).
         self.current_created_ms = now_ms;
-        self.current.set_created_ms(new.created_ms);
+        self.current.set_created_on_ratchet_clock(new.created_ms);
         self.previous = Some(old);
         self.previous_retire_ms = now_ms.saturating_add(PREVIOUS_EPOCH_GRACE_MS);
         self.epoch = self.epoch.saturating_add(1);
@@ -491,11 +492,12 @@ impl EpochSet {
         cached_resp: Vec<u8>,
         now_ms: u64,
     ) {
+        let created_ms = new_dp.ratchet_clock(now_ms);
         self.next = Some(NextEpoch {
             dp: new_dp,
             init_eph,
             cached_resp,
-            created_ms: now_ms,
+            created_ms,
         });
     }
 
@@ -536,6 +538,14 @@ impl EpochSet {
         if self.previous.is_some() && now_ms >= self.previous_retire_ms {
             self.current.set_held_for_previous(false);
             self.previous = None;
+        }
+    }
+
+    /// The system has now spent `ms` suspended: see
+    /// [`DataPlane::set_clock_offset`].
+    pub fn set_clock_offset(&mut self, ms: u64) {
+        for dp in self.epochs_mut() {
+            dp.set_clock_offset(ms);
         }
     }
 
