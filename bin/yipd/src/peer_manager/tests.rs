@@ -4420,3 +4420,151 @@ fn link_scoped_destination_ranges() {
     ));
     assert!(!super::is_link_scoped_dst("169.253.0.1".parse().unwrap()));
 }
+
+fn current_dp(pm: &PeerManager) -> &DataPlane {
+    match &pm.peers[0].state {
+        PeerSessionState::Established(epochs) => epochs.current(),
+        _ => panic!("not established"),
+    }
+}
+
+/// Tick `from` at `now_ms` and hand what it sends to `to`, as from `from_ep`.
+fn tick_into(from: &mut PeerManager, to: &mut PeerManager, from_ep: SocketAddr, now_ms: u64) {
+    let sent: Vec<Vec<u8>> = from
+        .tick(now_ms)
+        .map(|out| out.iter().map(|d| d.bytes.clone()).collect())
+        .unwrap_or_default();
+    for dg in &sent {
+        let _ = to.on_udp(from_ep, dg, now_ms);
+    }
+}
+
+#[test]
+fn ratchet_capability_survives_rekey_and_clears_on_drop() {
+    let (mut a, mut b, ep_a, ep_b, _, kp_b) = established_pm_pair(u64::MAX);
+    for t in [10, 20, 30, 40, 2_000, 4_000] {
+        tick_into(&mut a, &mut b, ep_a, t);
+        tick_into(&mut b, &mut a, ep_b, t);
+    }
+    for pm in [&a, &b] {
+        assert!(pm.peers[0].ratchets && pm.peers[0].ratchet_acked);
+        assert!(current_dp(pm).peer_ratchets() && current_dp(pm).peer_acked());
+    }
+
+    let old = established_tag(&a, 0);
+    let peer_hex: String = kp_b.public.iter().map(|b| format!("{b:02x}")).collect();
+    a.trigger_rekey(&peer_hex, 5_000).expect("rekey");
+    let inits = a.drain_tick_egress();
+    let mut resp = Vec::new();
+    for init in &inits {
+        resp.extend(resp_bytes(&b.on_udp(ep_a, &init.bytes, 5_001)));
+    }
+    let _ = a.on_udp(ep_b, &resp[0], 5_002);
+    assert_ne!(established_tag(&a, 0), old, "a switched epochs");
+    // The first packet under the new epoch confirms it to b.
+    let data: Vec<Vec<u8>> = a
+        .on_tun(&dummy_tun_pkt(), 5_003)
+        .iter()
+        .map(|d| d.bytes.clone())
+        .collect();
+    for dg in &data {
+        let _ = b.on_udp(ep_a, dg, 5_004);
+    }
+    assert_eq!(established_tag(&b, 0), established_tag(&a, 0));
+    for pm in [&mut a, &mut b] {
+        let _ = pm.tick(5_005);
+        assert!(pm.peers[0].ratchets && pm.peers[0].ratchet_acked);
+        let dp = current_dp(pm);
+        assert!(dp.peer_ratchets() && dp.peer_acked(), "the new epoch knows");
+    }
+
+    a.drop_session(0, 6_000);
+    assert!(!a.peers[0].ratchets && !a.peers[0].ratchet_acked);
+}
+
+/// A `Capabilities` frame opened by one shard reaches every shard.
+#[test]
+fn ratchet_capability_reaches_every_shard() {
+    let mut pair = ShardedPair::new(4);
+    // Shard 0's first tick tells the peer its shard count; the next, this.
+    for t in [10, 11] {
+        let sent: Vec<Vec<u8>> = pair.a[0]
+            .tick(t)
+            .expect("shard count, then capabilities")
+            .iter()
+            .map(|d| d.bytes.clone())
+            .collect();
+        for dg in &sent {
+            let _ = pair.b[2].on_udp(pair.ep_a, dg, t);
+        }
+        pair.sync(t);
+    }
+    for (shard, pm) in pair.b.iter().enumerate() {
+        assert!(current_dp(pm).peer_ratchets(), "shard {shard}");
+    }
+}
+
+/// A node that never saw the peer's first `Capabilities` starts stepping when
+/// one finally arrives, straight at the step the clock gives.
+// TODO(Task 4): clock-driven stepping. The step interval is computed here as
+// the spec gives it (`rekey_interval_for(RATCHET_MS, conn_tag)` with
+// `RATCHET_MS = 120_000`); switch to Task 4's constant and remove the ignore.
+#[test]
+#[ignore = "completed by Task 4 (clock-driven stepping)"]
+fn late_capability_jumps_to_the_clock_step() {
+    let (mut a, mut b, ep_a, ep_b, _, _) = established_pm_pair(u64::MAX);
+    let created = match &a.peers[0].state {
+        PeerSessionState::Established(epochs) => epochs.current_created_ms(),
+        _ => panic!("not established"),
+    };
+    let interval = crate::epoch::rekey_interval_for(120_000, current_dp(&a).conn_tag());
+    let held: Vec<Vec<u8>> = b
+        .tick(created + 1)
+        .expect("b's first capabilities")
+        .iter()
+        .map(|d| d.bytes.clone())
+        .collect();
+    let late = created + interval * 7 / 2;
+    let mut t = created + 2;
+    while t < late {
+        // a's frames reach b; b's are all lost.
+        tick_into(&mut a, &mut b, ep_a, t);
+        let _ = b.tick(t);
+        t += 1_000;
+    }
+    for dg in &held {
+        let _ = a.on_udp(ep_b, dg, late);
+    }
+    let _ = a.tick(late + 1);
+    assert_eq!(current_dp(&a).session().send_step(), 3);
+}
+
+/// A session shard 0 builds after dropping the last one starts unaware of the
+/// peer's capabilities on every shard: the peer may have restarted as an older
+/// version. The worker shards never hear of the drop itself.
+#[test]
+fn a_new_session_forgets_the_capability_on_every_shard() {
+    let mut pair = ShardedPair::new(4);
+    // Shard 0's first tick tells the peer its shard count; the next ones, this.
+    for t in [10, 11, 12, 13] {
+        let ShardedPair { a, b, ep_a, ep_b } = &mut pair;
+        tick_into(&mut a[0], &mut b[0], *ep_a, t);
+        tick_into(&mut b[0], &mut a[0], *ep_b, t);
+        pair.sync(t);
+    }
+    for pm in pair.a.iter_mut() {
+        let _ = pm.tick(20);
+        assert!(pm.peers[0].ratchets && pm.peers[0].ratchet_acked);
+    }
+
+    pair.a[0].drop_session(0, 1_000);
+    let init = pair.a[0].on_tun(&dummy_tun_pkt(), 1_001)[0].bytes.clone();
+    let resp = resp_bytes(&pair.b[0].on_udp(pair.ep_a, &init, 1_002));
+    pair.a[0].on_udp(pair.ep_b, &resp[0], 1_003);
+    pair.sync(1_003);
+    for (shard, pm) in pair.a.iter_mut().enumerate() {
+        let _ = pm.tick(1_004);
+        assert!(!current_dp(pm).peer_ratchets(), "shard {shard}");
+        assert!(!pm.peers[0].ratchets, "shard {shard}");
+    }
+}

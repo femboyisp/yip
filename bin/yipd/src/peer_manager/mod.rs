@@ -79,7 +79,7 @@ use yip_rendezvous::{node_id, NodeId};
 
 use crate::addr::node_addr;
 use crate::config::{PeerConfig, TrafficDefenseConfig};
-use crate::dataplane::{conn_tag_from_keys, DataPlane};
+use crate::dataplane::{conn_tag_from_keys, DataPlane, PeerCapabilities};
 use crate::handshake::{Established, HandshakeState, PacketType};
 use crate::membership::Membership;
 use crate::mode::TunnelMode;
@@ -343,6 +343,12 @@ struct Peer {
     /// discovery is in flight, so a freshly-admitted peer is not prematurely
     /// dropped before its directory record arrives.
     admitted_cert_not_after: Option<u64>,
+    /// The peer steps its keys on the clock, and has received our
+    /// `Capabilities` saying we do. Learned by the session's epochs, kept
+    /// across rekeys and given to each new epoch, cleared by `drop_session`
+    /// (a restarted peer may be an older version).
+    ratchets: bool,
+    ratchet_acked: bool,
     /// Whether this peer is statically configured in `peers_cfg` (config file),
     /// or was dynamically admitted via discovery/membership.
     is_static: bool,
@@ -404,6 +410,20 @@ struct Peer {
     rtt_ms: Option<u32>,
     transport_name: Option<String>,
     daita_engine: Option<yip_obf::DaitaEngine>,
+}
+
+impl Peer {
+    fn capabilities(&self) -> PeerCapabilities {
+        PeerCapabilities {
+            ratchets: self.ratchets,
+            acked: self.ratchet_acked,
+        }
+    }
+
+    fn set_capabilities(&mut self, caps: PeerCapabilities) {
+        self.ratchets = caps.ratchets;
+        self.ratchet_acked = caps.acked;
+    }
 }
 
 /// Multi-peer router/demuxer + lazy in-loop handshake driver.
@@ -746,6 +766,8 @@ impl PeerManager {
                 cached_resp_init_eph: None,
                 last_accepted_init_ts: None,
                 admitted_cert_not_after: None,
+                ratchets: false,
+                ratchet_acked: false,
                 is_static: true,
                 node,
                 path,
@@ -926,6 +948,8 @@ impl PeerManager {
             cached_resp_init_eph: None,
             last_accepted_init_ts: None,
             admitted_cert_not_after: None,
+            ratchets: false,
+            ratchet_acked: false,
             is_static: false,
             node,
             path,
@@ -1852,7 +1876,7 @@ impl PeerManager {
         let peer = &mut self.peers[idx];
         if let PeerSessionState::Established(ref mut epochs) = peer.state {
             if let Some(next) = epochs.next_mut() {
-                let msg = epoch_msg(peer.pubkey, next, peer.endpoint, false);
+                let msg = epoch_msg(peer.pubkey, next, peer.endpoint, false, false);
                 self.new_epochs.push(msg);
             }
         }
@@ -1886,6 +1910,7 @@ impl PeerManager {
             msg.endpoint,
             now_ms,
             msg.confirmed,
+            msg.fresh,
         );
     }
 
@@ -1914,7 +1939,9 @@ impl PeerManager {
                     .current_mut()
                     .set_shard(self.shard_id, self.num_shards);
             }
-            let msg = epoch_msg(peer_pk, epochs.current_mut(), endpoint, true);
+            // `EpochSet::new` starts at epoch 1; a rekey moves past it.
+            let fresh = epochs.epoch() == 1;
+            let msg = epoch_msg(peer_pk, epochs.current_mut(), endpoint, true, fresh);
             self.new_epochs.push(msg);
         }
         if self.traffic_defense.daita_profile != yip_obf::DaitaProfile::Off {
@@ -1965,7 +1992,7 @@ impl PeerManager {
         endpoint: Option<SocketAddr>,
         now_ms: u64,
     ) {
-        self.install_epoch(peer_pk, established, endpoint, now_ms, true);
+        self.install_epoch(peer_pk, established, endpoint, now_ms, true, false);
     }
 
     fn install_epoch(
@@ -1975,6 +2002,7 @@ impl PeerManager {
         endpoint: Option<SocketAddr>,
         now_ms: u64,
         confirmed: bool,
+        fresh: bool,
     ) {
         let idx = match self.index_of_pubkey(peer_pk) {
             Some(i) => i,
@@ -2021,7 +2049,16 @@ impl PeerManager {
         self.peers[idx].path.committed(PathKind::Direct);
         self.peers[idx].path_kind = Some(PathKind::Direct);
         let fec_config = self.fec_config;
+        if fresh {
+            self.peers[idx].set_capabilities(PeerCapabilities::default());
+        }
+        let caps = self.peers[idx].capabilities();
         if let PeerSessionState::Established(ref mut epochs) = self.peers[idx].state {
+            if fresh {
+                // Shard 0 dropped the session these epochs belong to.
+                epochs.forget_capabilities();
+            }
+            dp.learn_capabilities(caps);
             if confirmed {
                 epochs.promote_from_rekey(dp, now_ms);
             } else {
@@ -2152,6 +2189,8 @@ impl PeerManager {
             cached_resp_init_eph: None,
             last_accepted_init_ts: None,
             admitted_cert_not_after: None,
+            ratchets: false,
+            ratchet_acked: false,
             is_static: false,
             node,
             path,
@@ -3245,6 +3284,7 @@ impl PeerManager {
                 let new_state = match old_state {
                     PeerSessionState::Established(mut epochs) => {
                         epochs.retire_previous_if_due(now_ms);
+                        self.peers[i].set_capabilities(epochs.share_capabilities());
                         if let Some(pkts) = epochs.current_mut().tick(now_ms) {
                             if relay {
                                 let owned: Vec<Vec<u8>> =
@@ -3447,6 +3487,7 @@ impl PeerManager {
             let new_state = match old_state {
                 PeerSessionState::Established(mut epochs) => {
                     epochs.retire_previous_if_due(now_ms);
+                    self.peers[i].set_capabilities(epochs.share_capabilities());
                     self.drive_rekey_schedule(i, relay, &mut epochs, now_ms);
                     if let Some(pkts) = epochs.current_mut().tick(now_ms) {
                         if relay {
@@ -3864,6 +3905,7 @@ fn epoch_msg(
     dp: &mut DataPlane,
     endpoint: Option<SocketAddr>,
     confirmed: bool,
+    fresh: bool,
 ) -> crate::sharding::SessionEpochMsg {
     crate::sharding::SessionEpochMsg {
         peer_pk,
@@ -3873,6 +3915,7 @@ fn epoch_msg(
         hp_key: *dp.hp_key(),
         endpoint,
         confirmed,
+        fresh,
         replay: dp.session_mut().share_replay(),
     }
 }

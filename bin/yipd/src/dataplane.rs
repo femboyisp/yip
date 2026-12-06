@@ -45,6 +45,20 @@ const SHARDS_INTERVAL_MS: u64 = 5_000;
 /// How long a peer's shard count is believed, so that one that restarts with
 /// another count, or an older version, is noticed.
 const PEER_SHARDS_TTL_MS: u64 = 20_000;
+
+/// How many times an epoch sends `Capabilities` again, after its first tick,
+/// to a peer that has not said it received them. An older peer never will.
+const CAPS_RESENDS: u8 = 3;
+
+/// What a node knows of its peer's capabilities.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PeerCapabilities {
+    /// The peer steps its keys on the clock.
+    pub ratchets: bool,
+    /// The peer has received this node's `Capabilities`.
+    pub acked: bool,
+}
+
 const SENT_LOG_CAPACITY: usize = 32_768;
 // Must cover a repair round trip of sending: 1 Gbit/s of 1400-byte packets for
 // ~360 ms. A NACK for an evicted entry cannot be served.
@@ -378,6 +392,17 @@ pub struct DataPlane {
     peer_shards: Option<(u8, u64)>,
     /// When this node last told the peer its shard count.
     shards_sent_ms: Option<u64>,
+    /// Whether this node steps its keys on the clock. Always on; off only to
+    /// stand in for an older peer in tests.
+    ratchet_supported: bool,
+    /// What this node knows of the peer's capabilities. Kept across rekeys.
+    caps: PeerCapabilities,
+    /// How many times this epoch has sent its `Capabilities` unprompted, and
+    /// when it last did.
+    caps_sends: u8,
+    caps_sent_ms: Option<u64>,
+    /// The peer needs to hear that its `Capabilities` arrived.
+    caps_reply_due: bool,
     /// Counter of a control packet opened here that other shards need.
     opened_control: Option<u64>,
     /// In-band PLPMTUD state machine.
@@ -611,7 +636,7 @@ impl DataPlane {
     }
 
     /// Access the underlying AEAD session.
-    #[expect(dead_code, reason = "helper for inspecting session")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "helper for inspecting session"))]
     pub fn session(&self) -> &yip_crypto::Session {
         &self.session
     }
@@ -702,6 +727,11 @@ impl DataPlane {
             shard: (0, 1),
             peer_shards: None,
             shards_sent_ms: None,
+            ratchet_supported: true,
+            caps: PeerCapabilities::default(),
+            caps_sends: 0,
+            caps_sent_ms: None,
+            caps_reply_due: false,
             opened_control: None,
             plpmtu: PlpmtuController::new(),
             pmtu: PmtuManager::new(),
@@ -828,6 +858,8 @@ impl DataPlane {
     /// protection are sized to the path from the first packet.
     pub fn adopt_path_state(&mut self, old: &mut Self) {
         self.inherit_peer_shards(old);
+        self.ratchet_supported = old.ratchet_supported;
+        self.learn_capabilities(old.caps);
         std::mem::swap(&mut self.reorder_buffer, &mut old.reorder_buffer);
         self.rtt = old.rtt.for_new_counters();
         old.reorder_passthrough = true;
@@ -886,6 +918,66 @@ impl DataPlane {
             }
             _ => PacketType::Data,
         }
+    }
+
+    /// Whether the peer steps its keys on the clock: it sent `Capabilities`
+    /// saying so, under this epoch or an earlier one of the same session.
+    pub fn peer_ratchets(&self) -> bool {
+        self.caps.ratchets
+    }
+
+    /// See [`Self::peer_ratchets`].
+    pub fn set_peer_ratchets(&mut self, ratchets: bool) {
+        self.caps.ratchets = ratchets;
+    }
+
+    /// Whether the peer has received this node's `Capabilities`.
+    pub fn peer_acked(&self) -> bool {
+        self.caps.acked
+    }
+
+    /// What this node knows of the peer's capabilities.
+    pub fn capabilities(&self) -> PeerCapabilities {
+        self.caps
+    }
+
+    /// Add what another epoch of the same session learned of the peer.
+    pub fn learn_capabilities(&mut self, caps: PeerCapabilities) {
+        self.caps.ratchets |= caps.ratchets;
+        self.caps.acked |= caps.acked;
+    }
+
+    /// Forget what this node knows of the peer's capabilities.
+    pub fn forget_capabilities(&mut self) {
+        self.caps = PeerCapabilities::default();
+    }
+
+    /// Off stands in for an older peer: it never sends `Capabilities` and
+    /// ignores the peer's.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "emulates an older peer in tests")
+    )]
+    pub fn set_ratchet_supported(&mut self, supported: bool) {
+        self.ratchet_supported = supported;
+    }
+
+    /// Whether this shard should send `Capabilities`: in reply to the peer's,
+    /// or unprompted on this epoch's first tick and then at most
+    /// [`CAPS_RESENDS`] more times, one per [`IDLE_KEEPALIVE_MS`], until the
+    /// peer says it has ours.
+    fn capabilities_due(&self, now_ms: u64) -> bool {
+        self.shard.0 == 0
+            && self.ratchet_supported
+            && (self.caps_reply_due || self.capabilities_resend_due(now_ms))
+    }
+
+    fn capabilities_resend_due(&self, now_ms: u64) -> bool {
+        !self.caps.acked
+            && self.caps_sends <= CAPS_RESENDS
+            && self
+                .caps_sent_ms
+                .is_none_or(|at| now_ms.saturating_sub(at) >= IDLE_KEEPALIVE_MS)
     }
 
     /// Whether this shard should tell the peer how many there are.
@@ -1619,6 +1711,19 @@ impl DataPlane {
                 Outcome::None
             }
 
+            ControlFrame::Capabilities { ratchet, seen } => {
+                if self.ratchet_supported && ratchet {
+                    // Say we heard theirs when the peer has not heard ours,
+                    // and when this is the first we hear of it: the peer may
+                    // have sent it in reply to ours, already marked seen, and
+                    // then it only learns we have it from us.
+                    self.caps_reply_due |= !seen || !self.caps.ratchets;
+                    self.caps.ratchets = true;
+                    self.caps.acked |= seen;
+                }
+                Outcome::None
+            }
+
             ControlFrame::MtuProbe {
                 probe_id,
                 target_symbol_size,
@@ -1761,6 +1866,20 @@ impl DataPlane {
             self.shards_sent_ms = Some(now_ms);
             let count = u8::try_from(self.shard.1).unwrap_or(u8::MAX);
             return self.emit_control(&ControlFrame::Shards(count), now_ms);
+        }
+
+        // ── capabilities ───────────────────────────────────────────────────────
+        if self.capabilities_due(now_ms) {
+            if self.capabilities_resend_due(now_ms) {
+                self.caps_sends += 1;
+                self.caps_sent_ms = Some(now_ms);
+            }
+            self.caps_reply_due = false;
+            let caps = ControlFrame::Capabilities {
+                ratchet: true,
+                seen: self.caps.ratchets,
+            };
+            return self.emit_control(&caps, now_ms);
         }
 
         // ── gap-triggered loss feedback emission ───────────────────────────────
@@ -2625,6 +2744,11 @@ mod tests {
     #[test]
     fn idle_sessions_stop_periodic_feedback_and_keep_alive() {
         let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        // Past the capabilities exchange, which would take a tick.
+        b.learn_capabilities(PeerCapabilities {
+            ratchets: true,
+            acked: true,
+        });
         let dgs: Vec<Vec<u8>> = a
             .on_tun_packet(&[0x45u8; 200], 100)
             .iter()
@@ -3256,6 +3380,113 @@ mod tests {
         assert_eq!(next.data_type(11), PacketType::Data);
         next.inherit_peer_shards(&a);
         assert_eq!(next.data_type(11), PacketType::SteeredData);
+    }
+
+    /// Tick `from` at `now_ms` and hand what it sends to `to`, unless `lose`.
+    fn tick_to(from: &mut DataPlane, to: &mut DataPlane, now_ms: u64, lose: bool) {
+        let sent = from.tick(now_ms).map(<[_]>::to_vec).unwrap_or_default();
+        if !lose {
+            for dg in &sent {
+                let _ = to.on_udp_datagram(&dg.bytes, now_ms);
+            }
+        }
+    }
+
+    fn knows_and_heard(dp: &DataPlane) -> bool {
+        dp.peer_ratchets() && dp.peer_acked()
+    }
+
+    #[test]
+    fn capabilities_are_exchanged_on_first_tick() {
+        for staggered in [true, false] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            if staggered {
+                tick_to(&mut a, &mut b, 10, false);
+                tick_to(&mut b, &mut a, 20, false);
+                tick_to(&mut a, &mut b, 30, false);
+                tick_to(&mut b, &mut a, 40, false);
+            } else {
+                let from_a = a.tick(10).map(<[_]>::to_vec).unwrap_or_default();
+                let from_b = b.tick(10).map(<[_]>::to_vec).unwrap_or_default();
+                for dg in &from_a {
+                    let _ = b.on_udp_datagram(&dg.bytes, 15);
+                }
+                for dg in &from_b {
+                    let _ = a.on_udp_datagram(&dg.bytes, 15);
+                }
+                tick_to(&mut a, &mut b, 20, false);
+                tick_to(&mut b, &mut a, 20, false);
+            }
+            assert!(knows_and_heard(&a), "a, staggered: {staggered}");
+            assert!(knows_and_heard(&b), "b, staggered: {staggered}");
+            // Nothing more to say, however long the session idles.
+            let mut t = 50;
+            while t < 50 + 6 * IDLE_KEEPALIVE_MS {
+                assert!(!a.capabilities_due(t) && !b.capabilities_due(t), "{t}");
+                tick_to(&mut a, &mut b, t, false);
+                tick_to(&mut b, &mut a, t, false);
+                t += 1_000;
+            }
+        }
+    }
+
+    #[test]
+    fn capabilities_resent_until_received() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        tick_to(&mut a, &mut b, 10, true);
+        assert!(!b.peer_ratchets());
+        assert!(!a.capabilities_due(10 + IDLE_KEEPALIVE_MS - 1));
+        assert!(a.capabilities_due(10 + IDLE_KEEPALIVE_MS));
+        tick_to(&mut a, &mut b, 10 + IDLE_KEEPALIVE_MS, false);
+        assert!(b.peer_ratchets(), "the resend got through");
+
+        // Toward a peer that never answers: the first tick and three more.
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let mut sends = 0;
+        let mut t = 10;
+        while t < 10 + 20 * IDLE_KEEPALIVE_MS {
+            if a.capabilities_due(t) {
+                sends += 1;
+            }
+            tick_to(&mut a, &mut b, t, true);
+            t += 1_000;
+        }
+        assert_eq!(sends, 4);
+        assert!(!a.peer_ratchets() && !a.peer_acked());
+    }
+
+    #[test]
+    fn legacy_peer_sends_no_capabilities() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        b.set_ratchet_supported(false);
+        let mut t = 10;
+        while t < 10 + 5 * IDLE_KEEPALIVE_MS {
+            assert!(!b.capabilities_due(t));
+            tick_to(&mut a, &mut b, t, false);
+            tick_to(&mut b, &mut a, t, false);
+            t += 1_000;
+        }
+        assert!(!a.peer_ratchets() && !a.peer_acked());
+        assert!(!b.peer_ratchets() && !b.peer_acked(), "b ignores a's");
+    }
+
+    #[test]
+    fn capabilities_follow_a_rekey_and_only_shard_0_sends_them() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        tick_to(&mut a, &mut b, 10, false);
+        tick_to(&mut b, &mut a, 20, false);
+        tick_to(&mut a, &mut b, 30, false);
+        assert!(knows_and_heard(&a) && knows_and_heard(&b));
+
+        let (mut next, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        assert!(next.capabilities_due(40), "a new epoch starts unaware");
+        next.adopt_path_state(&mut a);
+        assert!(knows_and_heard(&next));
+        assert!(!next.capabilities_due(40), "and stays quiet once it knows");
+
+        let (mut shard, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        shard.set_shard(1, 4);
+        assert!(!shard.capabilities_due(40), "only shard 0 tells the peer");
     }
 
     /// The socket filter reads the counter at this offset.

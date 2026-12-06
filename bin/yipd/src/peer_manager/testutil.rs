@@ -82,14 +82,16 @@ pub(super) fn fake_established_dataplane(conn_tag: u64, peer_addr: SocketAddr) -
         ctrl_send_nonce: 0,
         ctrl_replay: yip_crypto::ReplayWindow::new(),
     };
-    DataPlane::new(
+    let mut dp = DataPlane::new(
         established,
         conn_tag,
         TunnelMode::L3Tun,
         peer_addr,
         false,
         1200,
-    )
+    );
+    settle_capabilities(&mut dp);
+    dp
 }
 
 pub(super) fn fake_established_dataplane_with_obf(
@@ -119,14 +121,25 @@ pub(super) fn fake_established_dataplane_with_obf(
         ctrl_send_nonce: 0,
         ctrl_replay: yip_crypto::ReplayWindow::new(),
     };
-    DataPlane::new(
+    let mut dp = DataPlane::new(
         established,
         conn_tag,
         TunnelMode::L3Tun,
         peer_addr,
         obf_on,
         1200,
-    )
+    );
+    settle_capabilities(&mut dp);
+    dp
+}
+
+/// Mark `dp` as past the `Capabilities` exchange with a peer that ratchets,
+/// so its ticks carry only what the test is about.
+pub(super) fn settle_capabilities(dp: &mut DataPlane) {
+    dp.learn_capabilities(crate::dataplane::PeerCapabilities {
+        ratchets: true,
+        acked: true,
+    });
 }
 
 pub(super) fn established_tag(pm: &PeerManager, idx: usize) -> Option<u64> {
