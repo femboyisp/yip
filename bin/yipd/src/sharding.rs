@@ -1434,7 +1434,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                         manager.confirm_shard_epoch(peer_pk, *conn_tag, cached_now_ms);
                                     }
                                     ShardMsg::ForceRekey { peer_pk, conn_tag } => {
-                                        manager.force_shard_rekey(peer_pk, *conn_tag);
+                                        manager.force_shard_rekey(peer_pk, *conn_tag, cached_now_ms);
                                     }
                                     ShardMsg::PeerDatagram(bytes, src)
                                     | ShardMsg::HandshakeForward(bytes, src) => {

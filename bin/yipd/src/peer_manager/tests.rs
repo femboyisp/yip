@@ -3925,7 +3925,7 @@ impl ShardedPair {
                                 pm.follow_roam(peer_pk, *addr)
                             }
                             ShardMsg::ForceRekey { peer_pk, conn_tag } => {
-                                pm.force_shard_rekey(peer_pk, *conn_tag);
+                                pm.force_shard_rekey(peer_pk, *conn_tag, now_ms);
                             }
                             other => panic!("unexpected {other:?}"),
                         }
@@ -5235,12 +5235,21 @@ fn a_rekey_request_for_a_replaced_epoch_is_ignored() {
     let mut pair = ShardedPair::new(2);
     let peer_pk = pair.b[0].peers[0].pubkey;
     let tag = ShardedPair::tag(&pair.b[0]);
-    pair.b[0].force_shard_rekey(&peer_pk, tag ^ 1);
+    pair.b[0].force_shard_rekey(&peer_pk, tag ^ 1, 1_000);
     assert!(!rekey_forced(&pair.b[0]));
-    pair.b[1].force_shard_rekey(&peer_pk, tag);
+    pair.b[1].force_shard_rekey(&peer_pk, tag, 1_000);
     assert!(!rekey_forced(&pair.b[1]), "a worker shard never rekeys");
-    pair.b[0].force_shard_rekey(&peer_pk, tag);
+    pair.b[0].force_shard_rekey(&peer_pk, tag, 1_000);
     assert!(rekey_forced(&pair.b[0]));
+    // Not again within the gap, even when asked anew.
+    if let PeerSessionState::Established(epochs) = &mut pair.b[0].peers[0].state {
+        epochs.force_rekey = false;
+    }
+    let gap = crate::epoch::DESYNC_REKEY_GAP_MS;
+    pair.b[0].force_shard_rekey(&peer_pk, tag, 1_000 + gap - 1);
+    assert!(!rekey_forced(&pair.b[0]), "within the gap");
+    pair.b[0].force_shard_rekey(&peer_pk, tag, 1_000 + gap);
+    assert!(rekey_forced(&pair.b[0]), "after it");
 }
 
 thread_local! {
@@ -5376,4 +5385,58 @@ fn an_epoch_begun_after_a_suspend_starts_at_step_0() {
             tb + dt - lag
         ));
     }
+}
+
+/// The first thing a node hears after a long sleep may be the peer's rekey
+/// Init, before its own next tick. The epoch it builds then must count the
+/// sleep already, or the next tick would push the whole of it in as steps.
+#[test]
+fn an_epoch_built_before_the_first_tick_after_a_suspend_starts_at_step_0() {
+    let (mut a, mut b, ep_a, ep_b, kp_b) = ratcheting_pm_pair();
+    b.suspend_clock = b_suspended;
+    let _ = b.tick(50);
+    let interval =
+        crate::epoch::rekey_interval_for(crate::dataplane::RATCHET_MS, current_dp(&a).conn_tag());
+    let suspended = 10 * interval;
+    B_SUSPENDED.with(|s| s.set(suspended));
+    let ta = suspended + 2_000;
+    let tb = ta - suspended;
+    let _ = a.tick(ta);
+    let peer_hex: String = kp_b.public.iter().map(|b| format!("{b:02x}")).collect();
+    a.trigger_rekey(&peer_hex, ta).expect("rekey");
+    let inits = a.drain_tick_egress();
+    let mut resp = Vec::new();
+    // No tick on b between its sleep and the Init.
+    for init in &inits {
+        resp.extend(resp_bytes(&b.on_udp(ep_a, &init.bytes, tb + 1)));
+    }
+    let _ = a.on_udp(ep_b, &resp[0], ta + 2);
+    assert!(data_both_ways(&mut a, &mut b, ep_a, ep_b, ta + 3, tb + 3));
+    let _ = b.tick(tb + 4);
+    assert_eq!(current_dp(&b).ratchet_step(tb + 4), 0);
+    for dt in [10, 20, 30, 40] {
+        let to_b: Vec<Vec<u8>> = a
+            .tick(ta + dt)
+            .map(|out| out.iter().map(|d| d.bytes.clone()).collect())
+            .unwrap_or_default();
+        for dg in &to_b {
+            let _ = b.on_udp(ep_a, dg, tb + dt);
+        }
+        let to_a: Vec<Vec<u8>> = b
+            .tick(tb + dt)
+            .map(|out| out.iter().map(|d| d.bytes.clone()).collect())
+            .unwrap_or_default();
+        for dg in &to_a {
+            let _ = a.on_udp(ep_b, dg, ta + dt);
+        }
+    }
+    assert!(current_dp(&b).peer_ratchets());
+    assert_eq!(current_dp(&b).ratchet_step(tb + 50), 0);
+    let interval =
+        crate::epoch::rekey_interval_for(crate::dataplane::RATCHET_MS, current_dp(&a).conn_tag());
+    let dt = interval + 1_000;
+    let _ = a.tick(ta + dt);
+    let _ = b.tick(tb + dt);
+    assert_eq!(current_dp(&b).session().send_step(), 1);
+    assert!(data_both_ways(&mut a, &mut b, ep_a, ep_b, ta + dt, tb + dt));
 }

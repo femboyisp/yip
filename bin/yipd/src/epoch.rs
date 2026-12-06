@@ -86,6 +86,8 @@ pub struct EpochSet {
     /// The current epoch's step clock looks out of line with the peer's (see
     /// [`DataPlane::count_failed_open`]): it wants a new handshake.
     desync_rekey: bool,
+    /// When a desync last forced a rekey. Kept across epochs.
+    desync_rekey_ms: Option<u64>,
     pub(crate) epoch: u64,
 }
 
@@ -101,6 +103,7 @@ impl EpochSet {
             rekey: None,
             force_rekey: false,
             desync_rekey: false,
+            desync_rekey_ms: None,
             epoch: 1,
         }
     }
@@ -318,9 +321,23 @@ impl EpochSet {
     pub fn count_failed_open(&mut self, now_ms: u64) {
         let elsewhere = self.next.as_ref().is_some_and(|n| n.dp.last_opened())
             || self.previous.as_ref().is_some_and(|p| p.last_opened());
-        if !elsewhere && self.current.count_failed_open(now_ms) {
+        if !elsewhere && self.current.count_failed_open(now_ms) && self.desync_rekey_allowed(now_ms)
+        {
             self.desync_rekey = true;
         }
+    }
+
+    /// Whether a desync may force a rekey at `now_ms`: at most one per
+    /// [`DESYNC_REKEY_GAP_MS`]. If so, it is taken.
+    pub fn desync_rekey_allowed(&mut self, now_ms: u64) -> bool {
+        if self
+            .desync_rekey_ms
+            .is_some_and(|at| now_ms.saturating_sub(at) < DESYNC_REKEY_GAP_MS)
+        {
+            return false;
+        }
+        self.desync_rekey_ms = Some(now_ms);
+        true
     }
 
     /// Whether the current epoch asked for a new handshake because its step
@@ -605,6 +622,13 @@ impl EpochSet {
 /// The rekey interval of an epoch that carried no data: 10 minutes, or the
 /// configured interval if longer. Spread like the interval itself.
 pub(crate) const IDLE_REKEY_MS: u64 = 10 * 60_000;
+
+/// The least time between two rekeys forced by step clocks out of line (see
+/// [`EpochSet::count_failed_open`]). A packet on the `Control` path is not
+/// authenticated before the AEAD, so junk spoofed from the peer's address
+/// could otherwise drive one full handshake per epoch, back to back. A real
+/// desync needs another suspend or pause to recur.
+pub(crate) const DESYNC_REKEY_GAP_MS: u64 = crate::dataplane::RATCHET_MS;
 
 /// This session's rekey interval: `interval_ms` shortened by up to 20%,
 /// chosen by the session's random connection tag, so sessions that came up
@@ -1008,6 +1032,34 @@ mod tests {
         dg.extend_from_slice(&counter.to_be_bytes());
         dg.extend_from_slice(&[0x5a; 40]);
         dg
+    }
+
+    /// Junk that fails to open in every epoch forces at most one rekey per
+    /// [`DESYNC_REKEY_GAP_MS`], however many epochs it reaches.
+    #[test]
+    fn desync_rekeys_are_spaced_out() {
+        let (_, us) = epoch_pair();
+        let mut set = EpochSet::new(us, 0);
+        set.current_mut().settle_capabilities();
+        let mut counter = 0;
+        let mut junk_over_two_seconds = |set: &mut EpochSet, from: u64| {
+            for t in [from, from + 1_000, from + 2_000] {
+                counter += 1;
+                let _ = deliver_counting(set, &[junk_control(counter)], t);
+            }
+            set.take_desync_rekey()
+        };
+        assert!(junk_over_two_seconds(&mut set, 0));
+        let first = 2_000;
+        for (at, allowed) in [
+            (first + DESYNC_REKEY_GAP_MS - 3_000, false),
+            (first + DESYNC_REKEY_GAP_MS - 2_000, true),
+        ] {
+            let (_, mut us_new) = epoch_pair();
+            us_new.settle_capabilities();
+            set.promote_from_rekey(us_new, at);
+            assert_eq!(junk_over_two_seconds(&mut set, at), allowed, "{at}");
+        }
     }
 
     /// An epoch that does not step its keys cannot fall out of step: its
