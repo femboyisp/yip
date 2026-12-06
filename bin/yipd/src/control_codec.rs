@@ -61,6 +61,15 @@ pub fn derive_control_keys(auth_key: &[u8; 16]) -> ([u8; 32], [u8; 32]) {
     )
 }
 
+/// Zeroize a held key in place, then drop it. (`take()` would move the bytes
+/// out and erase only the copy, leaving them in the slot.)
+fn erase(slot: &mut Option<[u8; 32]>) {
+    if let Some(k) = slot {
+        k.zeroize();
+    }
+    *slot = None;
+}
+
 /// In-session encrypted control codec with uniform padding and anti-replay protection.
 pub struct ControlCodec {
     send_cipher: ChaCha20Poly1305Cipher,
@@ -183,9 +192,7 @@ impl ControlCodec {
             self.send_key.zeroize();
             self.send_key = next;
             self.send_step += 1;
-            if let Some(mut k) = self.send_mix.take() {
-                k.zeroize();
-            }
+            erase(&mut self.send_mix);
         }
         self.send_cipher = ChaCha20Poly1305Cipher::new(self.send_key);
     }
@@ -205,9 +212,7 @@ impl ControlCodec {
             self.recv_key.zeroize();
             self.recv_key = next;
             self.recv_step += 1;
-            if let Some(mut k) = self.recv_mix.take() {
-                k.zeroize();
-            }
+            erase(&mut self.recv_mix);
         }
         self.recv_cipher = ChaCha20Poly1305Cipher::new(self.recv_key);
         self.drop_previous_recv();

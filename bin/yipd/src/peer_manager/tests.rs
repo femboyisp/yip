@@ -4574,6 +4574,22 @@ fn late_capability_jumps_to_the_clock_step() {
     assert_eq!(dp.session().recv_step(), 3);
     assert_eq!(dp.ctrl_codec.send_step(), 3);
     assert_eq!(dp.ratchet_step(late + 1), 3);
+    // Gossip crosses the jump both ways: b's control chain went 0→1 (mixed)
+    // →2→3 one step at a time, a's in one jump.
+    assert_eq!(current_dp(&b).ctrl_codec.send_step(), 3);
+    let gossip = |pm: &PeerManager| {
+        current_dp(pm)
+            .ctrl_codec
+            .seal(9, crate::control_codec::INNER_TYPE_GOSSIP, b"members", 0)
+    };
+    let open = |pm: &PeerManager, dg: &[u8]| {
+        current_dp(pm)
+            .ctrl_codec
+            .open(&mut yip_crypto::ReplayWindow::new(), dg, false)
+            .map(|(_, payload)| payload)
+    };
+    assert_eq!(open(&a, &gossip(&b)).as_deref(), Ok(&b"members"[..]));
+    assert_eq!(open(&b, &gossip(&a)).as_deref(), Ok(&b"members"[..]));
 }
 
 /// Exchange capabilities on a fresh pair, as idle peers do on keepalives.
