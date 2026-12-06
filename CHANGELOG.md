@@ -6,6 +6,12 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Added
+- **Idle Key Ratchet (`crates/yip-crypto`, `bin/yipd`).**
+  - Both sides step their data keys and control/gossip keys on the epoch clock, every 96-120 s per session. Each step is a one-way BLAKE3 hash of the key. The old key is kept 15 s for reordered packets, then zeroized. Bit 63 of the AEAD counter carries the step's low bit.
+  - Every key a session uses, idle or not, is now replaced within about 120 s of its last use. Before, an idle session kept its keys until the next full handshake, up to 10 minutes. The handshake still runs within 120 s of data, or every ~10 minutes while idle, and is what recovers a session after a key compromise. The ratchet gives forward secrecy only.
+  - The first control step mixes in that direction's step-0 data key, so from step 1 on no gossip key is reachable from the long-lived `auth_key`. Gossip sent in an epoch's first step stays recoverable from `auth_key`. The header-protection, coverage-auth and obfuscation keys are not ratcheted.
+  - Each epoch both sides exchange a 3-byte `Capabilities` control frame. While idle it replaces keepalives, so idle sessions send no extra datagrams. Older peers drop it, never step, and keep working.
+
 - **One Rendezvous Server for Many Networks (`crates/yip-rendezvous`, `bin/yip-rendezvous`, #382).**
   - `--roots-dir <dir>` loads one `<network-id-hex32>.roots` file per network (the `--roots` format). Each `RegisterSigned` is checked against the roots of the network its CA-signed certificate names.
   - Lookups and relays, over UDP and the TLS front, only reach members of the requester's own network; a source with no live registration cannot look up a mesh member. A single-network `--roots` server answers unregistered lookups as before.

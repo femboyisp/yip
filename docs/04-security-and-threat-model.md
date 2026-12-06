@@ -294,10 +294,16 @@ flowchart TD
 
 Even with strong authenticated encryption, holding static session keys indefinitely introduces risk: a physical memory dump, side-channel attack, or cryptographic compromise of a long-lived key would expose all historic traffic transmitted under that key.
 
-`yip` implements an autonomous **120-Second Epoch Ratchet** governed by [`bin/yipd/src/epoch.rs`](../bin/yipd/src/epoch.rs). An epoch that has carried data is rekeyed once it is 96–120 s old (the configured interval, `YIP_REKEY_INTERVAL_MS`, shortened by up to 20% per session so peers do not rekey in lockstep), whether or not data is still flowing. An epoch that has carried only keepalives, loss feedback and membership gossip is rekeyed after 8–10 minutes instead (`IDLE_REKEY_MS`), and at once if data starts moving after the interval has passed. So the key behind any user data is retired within 120 s of its last use; idle control traffic is covered within 10 minutes. Each rekey is an in-band ephemeral rekey:
+`yip` implements an autonomous **120-Second Epoch Ratchet** governed by [`bin/yipd/src/epoch.rs`](../bin/yipd/src/epoch.rs). An epoch that has carried data is rekeyed once it is 96–120 s old (the configured interval, `YIP_REKEY_INTERVAL_MS`, shortened by up to 20% per session so peers do not rekey in lockstep), whether or not data is still flowing. An epoch that has carried only keepalives, loss feedback and membership gossip is rekeyed after 8–10 minutes instead (`IDLE_REKEY_MS`), and at once if data starts moving after the interval has passed. These handshakes are what recovers a session after a key compromise. Each rekey is an in-band ephemeral rekey:
 - Rekeying executes a fresh Noise-IKpsk2 handshake with fresh ephemeral X25519 keys and fresh ML-KEM encapsulation keys.
 - Completely new transport encryption and decryption keys are derived.
 - Rekeying occurs in the background while user traffic continues to transmit without interruption.
+
+Between handshakes, both sides also step their keys on the epoch clock. Every 96-120 s (the same per-session interval) each data key and each control/gossip key is replaced by a one-way BLAKE3 hash of itself (domain tags `0x04` for data, `0x05` for control). The old key is kept for 15 s so reordered packets still open, then zeroized. Bit 63 of the AEAD counter carries the step's low bit, so the receiver knows which key a packet used. Every key a session uses, idle or not, is therefore replaced within about 120 s of its last use, and a key stolen later cannot open traffic sent under an earlier one. The first control step also mixes in that direction's step-0 data key, so from step 1 on no gossip key can be derived from the long-lived `auth_key`. Both sides exchange a 3-byte `Capabilities` control frame each epoch; while idle it takes the place of a keepalive, so an idle session sends no extra datagrams. An older peer never sends it, never steps, and drops the frame, so the pair keeps working without ratcheting.
+
+The ratchet gives forward secrecy only. A hash chain can be run forward, so an attacker who steals a key can read everything sent under it and under every later key until the next full handshake. There is no post-compromise security between handshakes. Limits:
+- Gossip sent during an epoch's first step (its first 96-120 s) stays recoverable from `auth_key`.
+- The header-protection, coverage-auth and obfuscation keys are not ratcheted. They reveal packet types and lengths, not payloads.
 
 ### 20-Second Dual-Receive Grace Overlap
 

@@ -5014,3 +5014,55 @@ fn ratchet_resets_on_full_rekey() {
         assert_eq!(dp.ctrl_codec.recv_step(), 0);
     }
 }
+
+/// An older peer never sends `Capabilities`, so the newer side never steps:
+/// its phase bit stays 0 and data keeps flowing both ways through five
+/// ratchet intervals.
+#[test]
+fn legacy_peer_never_ratchets_and_keeps_working() {
+    // No rekey in the run, so pinning b once holds for the whole epoch.
+    let (mut a, mut b, ep_a, ep_b, _, _) = established_pm_pair(u64::MAX);
+    current_dp_mut(&mut b).set_ratchet_supported(false);
+    let created = match &a.peers[0].state {
+        PeerSessionState::Established(epochs) => epochs.current_created_ms(),
+        _ => panic!("not established"),
+    };
+    let interval =
+        crate::epoch::rekey_interval_for(crate::dataplane::RATCHET_MS, current_dp(&a).conn_tag());
+    let mut t = created + 1;
+    for n in 1..=5u64 {
+        let end = created + n * interval + 1_000;
+        while t < end {
+            tick_into(&mut a, &mut b, ep_a, t);
+            tick_into(&mut b, &mut a, ep_b, t);
+            t += 1_000;
+        }
+        for pm in [&a, &b] {
+            let dp = current_dp(pm);
+            assert!(!dp.peer_ratchets(), "interval {n}");
+            // The phase bit is the step's low bit, so step 0 means bit 0.
+            assert_eq!(dp.session().send_step(), 0, "interval {n}");
+            assert_eq!(dp.session().recv_step(), 0, "interval {n}");
+            assert_eq!(dp.ctrl_codec.send_step(), 0, "interval {n}");
+        }
+        for (from_a, now) in [(true, t), (false, t + 10)] {
+            let (from, to, ep) = if from_a {
+                (&mut a, &mut b, ep_a)
+            } else {
+                (&mut b, &mut a, ep_b)
+            };
+            let dgs: Vec<Vec<u8>> = from
+                .on_tun(&dummy_tun_pkt(), now)
+                .iter()
+                .map(|d| d.bytes.clone())
+                .collect();
+            assert!(!dgs.is_empty());
+            assert!(
+                dgs.iter().any(|dg| delivers(&to.on_udp(ep, dg, now + 1))),
+                "interval {n}: data from {}",
+                if from_a { "a" } else { "b" }
+            );
+        }
+        t += 20;
+    }
+}
