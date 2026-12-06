@@ -4344,6 +4344,108 @@ mod tests {
         assert_eq!(steps(&a), [0; 4]);
     }
 
+    /// A node that does not yet know the peer steps its keys, at `created`.
+    fn unaware_of_the_peer(created: u64) -> (DataPlane, DataPlane) {
+        let (mut a, b) = ratcheting_pair(created);
+        a.caps = PeerCapabilities::default();
+        (a, b)
+    }
+
+    /// The fallback's choice of step, around a boundary, for each phase.
+    #[test]
+    fn fallback_step_follows_the_clock_and_the_phase() {
+        const CREATED: u64 = 1_000_000;
+        let (a, _) = unaware_of_the_peer(CREATED);
+        let interval = ratchet_interval(&a);
+        let b2 = CREATED + 2 * interval;
+        // Inside a step, away from either boundary: only the clock's step.
+        let mid = CREATED + interval + interval / 2;
+        assert_eq!(a.fallback_step(mid, true), Some(1));
+        assert_eq!(a.fallback_step(mid, false), None);
+        // Shortly after a boundary, the other phase is the step before.
+        assert_eq!(a.fallback_step(b2 + 1_000, false), Some(2));
+        assert_eq!(a.fallback_step(b2 + 1_000, true), Some(1));
+        assert_eq!(a.fallback_step(b2 + PHASE_GRACE_MS - 1, true), Some(1));
+        assert_eq!(a.fallback_step(b2 + PHASE_GRACE_MS, true), None);
+        // Shortly before one, the step after.
+        assert_eq!(a.fallback_step(b2 - PHASE_GRACE_MS, false), Some(2));
+        assert_eq!(a.fallback_step(b2 - PHASE_GRACE_MS - 1, false), None);
+        assert_eq!(a.fallback_step(b2 - 1, true), Some(1));
+        // Never the step the session already has: step 0 is no fallback.
+        let b1 = CREATED + interval;
+        assert_eq!(a.fallback_step(CREATED + 1_000, false), None);
+        assert_eq!(a.fallback_step(b1 + 1_000, false), None, "k-1 = 0");
+        assert_eq!(a.fallback_step(CREATED, true), None);
+    }
+
+    /// No fallback once the peer is known to step its keys, nor on a node
+    /// that does not step its own.
+    #[test]
+    fn fallback_only_while_the_capability_is_unknown() {
+        const CREATED: u64 = 1_000_000;
+        let (mut a, _) = unaware_of_the_peer(CREATED);
+        let t = CREATED + ratchet_interval(&a) + 1_000;
+        assert_eq!(a.fallback_step(t, true), Some(1));
+        a.set_ratchet_supported(false);
+        assert_eq!(a.fallback_step(t, true), None, "does not step");
+        a.set_ratchet_supported(true);
+        a.caps.ratchets = true;
+        assert_eq!(a.fallback_step(t, true), None, "knows already");
+        a.caps = PeerCapabilities::default();
+        a.created_ms = None;
+        assert_eq!(a.fallback_step(t, true), None, "not current");
+    }
+
+    /// Just past a boundary, a packet the peer sealed just before it (its
+    /// clock a little behind) opens under the step before the clock's.
+    #[test]
+    fn fallback_opens_the_step_before_just_after_a_boundary() {
+        const CREATED: u64 = 1_000_000;
+        let (mut a, mut b) = unaware_of_the_peer(CREATED);
+        let b2 = CREATED + 2 * ratchet_interval(&a);
+        let _ = b.tick(b2 - 500);
+        assert_eq!(b.session.send_step(), 1);
+        let t = b2 + 1_000;
+        assert!(delivers(&mut a, &data_from(&mut b, b2 - 500), t), "opens");
+        assert!(a.peer_ratchets());
+        assert_eq!(a.session.recv_step(), 2, "and steps by the clock");
+    }
+
+    /// Just before a boundary, a packet the peer sealed just after it (its
+    /// clock a little ahead) opens under the step after the clock's.
+    #[test]
+    fn fallback_opens_the_step_after_just_before_a_boundary() {
+        const CREATED: u64 = 1_000_000;
+        let (mut a, mut b) = unaware_of_the_peer(CREATED);
+        let b2 = CREATED + 2 * ratchet_interval(&a);
+        let _ = b.tick(b2 + 500);
+        assert_eq!(b.session.send_step(), 2);
+        let t = b2 - 5_000;
+        assert!(delivers(&mut a, &data_from(&mut b, b2 + 500), t), "opens");
+        assert!(a.peer_ratchets());
+        assert_eq!(a.session.recv_step(), 1, "steps by its own clock");
+    }
+
+    /// Outside the grace on either side of a boundary, neither neighbour is
+    /// tried.
+    #[test]
+    fn fallback_tries_no_neighbour_outside_the_grace() {
+        const CREATED: u64 = 1_000_000;
+        let (mut a, mut b) = unaware_of_the_peer(CREATED);
+        let b2 = CREATED + 2 * ratchet_interval(&a);
+        // The peer has stepped to 2; our clock is still well inside step 1.
+        let _ = b.tick(b2);
+        let early = b2 - PHASE_GRACE_MS - 1_000;
+        assert!(!delivers(&mut a, &data_from(&mut b, b2), early));
+        // The peer is still at 1; our clock is well past the boundary.
+        let (mut a, mut b) = unaware_of_the_peer(CREATED);
+        let b2 = CREATED + 2 * ratchet_interval(&a);
+        let _ = b.tick(b2 - 1);
+        let late = b2 + PHASE_GRACE_MS + 1_000;
+        assert!(!delivers(&mut a, &data_from(&mut b, b2 - 1), late));
+        assert!(!a.peer_ratchets());
+    }
+
     /// The socket filter reads the counter at this offset.
     #[test]
     fn the_counter_is_readable_where_the_socket_filter_expects_it() {
