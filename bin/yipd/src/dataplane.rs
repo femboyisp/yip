@@ -1212,10 +1212,11 @@ impl DataPlane {
         if self.session.stride() > 1 {
             self.caps_learned_at = Some(counter);
         }
-        if step < self.ratchet_step(now_ms) {
-            self.session.advance_recv_to(step);
-            self.ctrl_codec.advance_recv_to(step);
-        }
+        let to = step.min(self.ratchet_step(now_ms));
+        self.session.advance_recv_to(to);
+        self.ctrl_codec.advance_recv_to(to);
+        // No fallback from here on: its key goes.
+        self.fallback_cipher = None;
         self.step_keys(now_ms);
     }
 
