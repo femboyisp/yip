@@ -1206,6 +1206,7 @@ impl DataPlane {
     /// A packet opened under a stepped key: the peer steps its keys, and so
     /// has our `Capabilities`. Step now, tell the peer we have its, and the
     /// other shards that it steps.
+    ///
     /// `step` is the one the packet opened under: the keys go there first,
     /// so that when the clock is one on, that step's key stays as the
     /// previous one for the rest of its packets.
