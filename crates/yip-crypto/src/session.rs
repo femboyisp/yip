@@ -717,10 +717,10 @@ impl Session {
     /// Ratchet the send key forward to `step`, one BLAKE3 step (tag `0x04`) at
     /// a time, erasing each key it leaves. Does nothing if `step` is not ahead.
     pub fn advance_send_to(&mut self, step: u64) {
-        while self.send_step < step {
+        for _ in self.send_step..step {
             self.pair.rekey_send();
-            self.send_step += 1;
         }
+        self.send_step = self.send_step.max(step);
     }
 
     /// Ratchet the receive key forward to `step`. Does nothing if `step` is not
@@ -740,9 +740,8 @@ impl Session {
             self.pair.recv_prev = Some((prev, prev_key));
         } else {
             self.pair.recv_prev = None;
-            while self.recv_step < step {
+            for _ in self.recv_step..step {
                 self.pair.rekey_recv();
-                self.recv_step += 1;
             }
         }
         self.recv_step = step;

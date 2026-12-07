@@ -1231,6 +1231,49 @@ mod tests {
     }
 
     #[test]
+    fn rekey_control_key_is_a_keyed_step_of_its_input() {
+        let a = rekey_control_key(&[0x5a; 32]);
+        let b = rekey_control_key(&[0xa5; 32]);
+        assert_ne!(a, b, "the output depends on the key");
+        for fixed in [[0u8; 32], [1u8; 32]] {
+            assert_ne!(a, fixed);
+        }
+    }
+
+    #[test]
+    fn split_wire_counter_reads_bit_63_alone() {
+        const BIT: u64 = 1 << 63;
+        assert_eq!(split_wire_counter(5), (5, false));
+        assert_eq!(split_wire_counter(BIT | 5), (5, true));
+        assert_eq!(split_wire_counter(0), (0, false));
+    }
+
+    #[test]
+    fn wire_counter_sets_the_phase_of_the_send_step() {
+        const BIT: u64 = 1 << 63;
+        let (k1, k2) = ([1u8; 32], [2u8; 32]);
+        let mut s = Session::from_raw_keys(&k1, &k2, 0, 1).unwrap();
+        assert_eq!(s.send_step(), 0);
+        assert_eq!(s.wire_counter(5), 5);
+        assert_eq!(s.wire_counter(BIT | 5), 5, "an even step clears the bit");
+        s.advance_send_to(3);
+        assert_eq!(s.send_step(), 3);
+        assert_eq!(s.wire_counter(5), BIT | 5);
+        assert_eq!(s.wire_counter(BIT | 5), BIT | 5, "an odd step keeps it");
+        s.advance_send_to(2);
+        assert_eq!(s.send_step(), 3, "a step behind is ignored");
+    }
+
+    #[test]
+    fn try_commit_replay_refuses_a_counter_seen_before() {
+        let (k1, k2) = ([1u8; 32], [2u8; 32]);
+        let mut s = Session::from_raw_keys(&k1, &k2, 0, 1).unwrap();
+        assert!(s.try_commit_replay(7));
+        assert!(!s.try_commit_replay(7));
+        assert!(s.try_commit_replay(8));
+    }
+
+    #[test]
     fn phased_session_roundtrip_across_steps() {
         let (mut a, mut b) = crate::test_session_pair();
         let s0 = a.seal(b"step zero").unwrap();

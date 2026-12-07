@@ -19,9 +19,9 @@ pub const MAGIC_SHARDS: [u8; 2] = [0xFF, 0x53];
 pub const MAGIC_CAPABILITIES: [u8; 2] = [0xFF, 0x43];
 
 /// [`ControlFrame::Capabilities`] flag: the sender steps its keys on the clock.
-const CAP_RATCHET: u8 = 1 << 0;
+const CAP_RATCHET: u8 = 0b01;
 /// [`ControlFrame::Capabilities`] flag: the sender has received the peer's.
-const CAP_SEEN: u8 = 1 << 1;
+const CAP_SEEN: u8 = 0b10;
 
 /// Discrete search ladder of candidate symbol sizes corresponding to common MTU standards:
 /// - Tier 0: 1120 (safe minimum wire budget / IPv6 1280 / cellular relays)
