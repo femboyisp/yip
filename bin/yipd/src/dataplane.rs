@@ -468,6 +468,10 @@ pub struct DataPlane {
     /// Time the system has spent suspended, added to `now_ms` for the key
     /// steps alone: the peer's clock ran on while ours stopped.
     clock_offset_ms: u64,
+    /// When, on the ratchet clock, [`Self::step_keys`] next has anything to
+    /// do: the next step's boundary, or the end of the previous step's grace.
+    /// Before it, a packet's key check is one compare. 0 when unknown.
+    next_key_event: u64,
     /// The first counter sealed under the current send step, and the phase of
     /// the step before it: a retransmission goes out under the phase its
     /// packet was sealed with.
@@ -824,6 +828,7 @@ impl DataPlane {
             opened_control: None,
             created_ms: None,
             clock_offset_ms: 0,
+            next_key_event: 0,
             send_step_from: 0,
             prev_send_phase: false,
             caps_learned_at: None,
@@ -1034,13 +1039,14 @@ impl DataPlane {
     /// Set when this epoch began, at `ms` on the clock every other timer
     /// reads; its key steps count from here.
     pub fn set_created_ms(&mut self, ms: u64) {
-        self.created_ms = Some(self.ratchet_clock(ms));
+        self.set_created_on_ratchet_clock(self.ratchet_clock(ms));
     }
 
     /// Set when this epoch began, on the clock its key steps follow: a time
     /// [`Self::ratchet_clock`] gave.
     pub(crate) fn set_created_on_ratchet_clock(&mut self, ms: u64) {
         self.created_ms = Some(ms);
+        self.next_key_event = 0;
     }
 
     /// How long the system has spent suspended (see [`yip_io::clock`]). The
@@ -1107,7 +1113,23 @@ impl DataPlane {
     /// Step the data and control keys, both ways, to where the clock says,
     /// and erase the receive keys of the step before once its grace is over.
     pub(crate) fn step_keys(&mut self, now_ms: u64) {
+        let clock = self.ratchet_clock(now_ms);
+        if clock < self.next_key_event {
+            return;
+        }
         let step = self.ratchet_step(now_ms);
+        // Only an epoch that steps keeps a deadline: one that starts to (its
+        // peer's capability learned) must not find a stale one in the way.
+        self.next_key_event = if self.ratcheting() && self.created_ms.is_some() {
+            let grace_end = self.boundary(step).saturating_add(PHASE_GRACE_MS);
+            if step > 0 && clock < grace_end {
+                grace_end
+            } else {
+                self.boundary(step.saturating_add(1))
+            }
+        } else {
+            0
+        };
         if step > self.session.send_step() {
             self.prev_send_phase = self.session.send_step() & 1 == 1;
             self.session.advance_send_to(step);
@@ -4458,6 +4480,52 @@ mod tests {
         assert!(a.fallback_cipher.is_some(), "kept while the step stays");
         a.step_keys(CREATED + ratchet_interval(&a));
         assert!(a.fallback_cipher.is_none());
+    }
+
+    /// Between key events a packet's key check does nothing; at each it
+    /// acts: the step's boundary, then the end of its grace.
+    #[test]
+    fn step_keys_waits_for_the_next_key_event() {
+        const CREATED: u64 = 1_000_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let b1 = CREATED + ratchet_interval(&a);
+        let early = data_from(&mut b, CREATED + 1);
+        let late = data_from(&mut b, CREATED + 2);
+        a.step_keys(CREATED);
+        assert_eq!(a.next_key_event, b1);
+        a.step_keys(b1 - 1);
+        assert_eq!(a.session.recv_step(), 0);
+        a.step_keys(b1);
+        assert_eq!(a.session.recv_step(), 1);
+        assert_eq!(a.next_key_event, b1 + PHASE_GRACE_MS);
+        assert!(
+            delivers(&mut a, &early, b1 + PHASE_GRACE_MS - 1),
+            "step 0 kept"
+        );
+        assert!(
+            !delivers(&mut a, &late, b1 + PHASE_GRACE_MS),
+            "erased at the grace's end"
+        );
+        assert_eq!(a.next_key_event, b1 + ratchet_interval(&a));
+        // A new start time drops the deadline.
+        a.set_created_ms(CREATED - ratchet_interval(&a));
+        assert_eq!(a.next_key_event, 0);
+        a.step_keys(b1 + PHASE_GRACE_MS);
+        assert_eq!(a.session.recv_step(), 2);
+    }
+
+    /// An epoch that does not step keeps no deadline, so that learning its
+    /// peer steps takes effect on the next packet.
+    #[test]
+    fn step_keys_keeps_no_deadline_until_the_epoch_steps() {
+        const CREATED: u64 = 1_000;
+        let (mut a, _) = unaware_of_the_peer(CREATED);
+        let b1 = CREATED + ratchet_interval(&a);
+        a.step_keys(b1 + 1);
+        assert_eq!(a.next_key_event, 0);
+        a.caps.ratchets = true;
+        a.step_keys(b1 + 2);
+        assert_eq!(a.session.recv_step(), 1);
     }
 
     /// A packet under a step that does not fit the clock teaches nothing.
