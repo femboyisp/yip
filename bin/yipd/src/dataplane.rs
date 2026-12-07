@@ -461,6 +461,8 @@ pub struct DataPlane {
     caps_sent_ms: Option<u64>,
     /// The peer needs to hear that its `Capabilities` arrived.
     caps_reply_due: bool,
+    /// See [`FallbackCipher`].
+    fallback_cipher: FallbackCipher,
     /// Counter of a control packet opened here that other shards need.
     opened_control: Option<u64>,
     /// When this epoch began, on the clock its key steps follow (see
@@ -822,6 +824,7 @@ impl DataPlane {
             caps_sends: 0,
             caps_sent_ms: None,
             caps_reply_due: false,
+            fallback_cipher: None,
             opened_control: None,
             created_ms: None,
             clock_offset_ms: 0,
@@ -1126,8 +1129,12 @@ impl DataPlane {
             self.raw_send_key.zeroize();
             self.raw_recv_key.zeroize();
         }
-        // Each does nothing unless `step` is ahead.
-        self.session.advance_recv_to(step);
+        if step > self.session.recv_step() {
+            self.session.advance_recv_to(step);
+            // See [`FallbackCipher`]: it goes once the receive step moves.
+            self.fallback_cipher = None;
+        }
+        // Does nothing unless `step` is ahead.
         self.ctrl_codec.advance_recv_to(step);
         // At step 0 there is no step before, and so nothing to erase.
         if self.ratchet_clock(now_ms) >= self.boundary(step).saturating_add(PHASE_GRACE_MS) {
@@ -1177,12 +1184,19 @@ impl DataPlane {
     /// A packet opened under a stepped key: the peer steps its keys, and so
     /// has our `Capabilities`. Step now, tell the peer we have its, and the
     /// other shards that it steps.
-    fn learn_peer_ratchets(&mut self, counter: u64, now_ms: u64) {
+    /// `step` is the one the packet opened under: the keys go there first,
+    /// so that when the clock is one on, that step's key stays as the
+    /// previous one for the rest of its packets.
+    fn learn_peer_ratchets(&mut self, counter: u64, step: u64, now_ms: u64) {
         self.caps.ratchets = true;
         self.caps.acked = true;
         self.caps_reply_due = true;
         if self.session.stride() > 1 {
             self.caps_learned_at = Some(counter);
+        }
+        if step < self.ratchet_step(now_ms) {
+            self.session.advance_recv_to(step);
+            self.ctrl_codec.advance_recv_to(step);
         }
         self.step_keys(now_ms);
     }
@@ -1191,7 +1205,7 @@ impl DataPlane {
     /// the failure count again.
     fn record_open(&mut self, opened: &Opened) {
         self.last_open = match opened {
-            Opened::Current | Opened::Stepped => {
+            Opened::Current | Opened::Stepped(_) => {
                 self.open_failures.opened();
                 Some(true)
             }
@@ -1595,6 +1609,7 @@ impl DataPlane {
                         fallback.map_or(Opened::Failed, |step| {
                             open_at_step(
                                 &mut self.session,
+                                &mut self.fallback_cipher,
                                 step,
                                 counter,
                                 phase,
@@ -1613,7 +1628,7 @@ impl DataPlane {
                             .fetch_add(1, Ordering::Relaxed);
                         return Outcome::None;
                     }
-                    Opened::Stepped => self.learn_peer_ratchets(counter, now_ms),
+                    Opened::Stepped(step) => self.learn_peer_ratchets(counter, step, now_ms),
                     Opened::Current => {}
                 }
 
@@ -1718,6 +1733,7 @@ impl DataPlane {
                         .map_or(Opened::Failed, |step| {
                             open_at_step(
                                 &mut self.session,
+                                &mut self.fallback_cipher,
                                 step,
                                 counter,
                                 phase,
@@ -1735,7 +1751,7 @@ impl DataPlane {
                             .fetch_add(1, Ordering::Relaxed);
                         return Outcome::None;
                     }
-                    Opened::Stepped => self.learn_peer_ratchets(counter, now_ms),
+                    Opened::Stepped(step) => self.learn_peer_ratchets(counter, step, now_ms),
                     Opened::Current => {}
                 }
 
@@ -2440,8 +2456,9 @@ impl DataPlane {
 enum Opened {
     /// Under the session's own keys.
     Current,
-    /// Under a key the session has not stepped to: see [`open_at_step`].
-    Stepped,
+    /// Under the key of a receive step the session has not reached: see
+    /// [`open_at_step`].
+    Stepped(u64),
     /// The AEAD rejected it under every key tried.
     Failed,
     /// Not opened for another reason (a replay).
@@ -2453,6 +2470,7 @@ enum Opened {
 /// on the plain `counter`. The session's keys do not move.
 fn open_at_step(
     session: &mut yip_crypto::Session,
+    cache: &mut FallbackCipher,
     step: u64,
     counter: u64,
     phase: bool,
@@ -2462,29 +2480,43 @@ fn open_at_step(
     if !session.check_replay(counter) {
         return Opened::No;
     }
-    if !open_under_step(session, step, counter, phase, ciphertext, out) {
+    if !open_under_step(session, cache, step, counter, phase, ciphertext, out) {
         return Opened::Failed;
     }
-    commit_stepped(session, counter, out)
+    commit_stepped(session, step, counter, out)
 }
 
+/// The receive cipher of one step ahead of the session's, derived for the
+/// fallback and kept while the clock stays in that step, so that a run of
+/// packets the fallback tries (spoofed ones among them) costs one derivation
+/// rather than one each. Cleared, and so erased, once the session's receive
+/// step moves.
+type FallbackCipher = Option<(u64, ChaCha20Poly1305Cipher)>;
+
 /// The AEAD half of [`open_at_step`]: open into `out` under the key of
-/// receive step `step`, without recording the counter.
+/// receive step `step`, without recording the counter. The key comes from
+/// `cache` when it holds that step's, else is derived into it.
 fn open_under_step(
     session: &yip_crypto::Session,
+    cache: &mut FallbackCipher,
     step: u64,
     counter: u64,
     phase: bool,
     ciphertext: &[u8],
     out: &mut Vec<u8>,
 ) -> bool {
-    let mut key = Zeroizing::new(*session.recv_key());
-    for _ in session.recv_step()..step {
-        let mut next = rekey_transport_key(&key);
-        key.copy_from_slice(&next);
-        next.zeroize();
-    }
-    let cipher = ChaCha20Poly1305Cipher::new(*key);
+    let cipher = match cache {
+        Some((cached, cipher)) if *cached == step => cipher,
+        _ => {
+            let mut key = Zeroizing::new(*session.recv_key());
+            for _ in session.recv_step()..step {
+                let mut next = rekey_transport_key(&key);
+                key.copy_from_slice(&next);
+                next.zeroize();
+            }
+            &cache.insert((step, ChaCha20Poly1305Cipher::new(*key))).1
+        }
+    };
     let wire_counter = if phase { counter | PHASE_BIT } else { counter };
     out.clear();
     out.extend_from_slice(ciphertext);
@@ -2501,12 +2533,18 @@ fn open_under_step(
 }
 
 /// The replay half of [`open_at_step`]: record `counter` for a packet opened
-/// into `out`. It may fail even though the check before the AEAD passed:
-/// another shard sharing the window may have recorded it since the check, and
-/// then this copy is dropped, as the normal open path drops it.
-fn commit_stepped(session: &mut yip_crypto::Session, counter: u64, out: &mut Vec<u8>) -> Opened {
+/// into `out` under receive step `step`. It may fail even though the check
+/// before the AEAD passed: another shard sharing the window may have recorded
+/// it since the check, and then this copy is dropped, as the normal open path
+/// drops it.
+fn commit_stepped(
+    session: &mut yip_crypto::Session,
+    step: u64,
+    counter: u64,
+    out: &mut Vec<u8>,
+) -> Opened {
     if session.try_commit_replay(counter) {
-        Opened::Stepped
+        Opened::Stepped(step)
     } else {
         out.clear();
         Opened::No
@@ -4403,6 +4441,7 @@ mod tests {
         assert!(r1.check_replay(counter) && r2.check_replay(counter));
         assert!(open_under_step(
             &r1,
+            &mut None,
             1,
             counter,
             phase,
@@ -4411,6 +4450,7 @@ mod tests {
         ));
         assert!(open_under_step(
             &r2,
+            &mut None,
             1,
             counter,
             phase,
@@ -4418,21 +4458,77 @@ mod tests {
             &mut out2
         ));
         assert!(matches!(
-            commit_stepped(&mut r1, counter, &mut out1),
-            Opened::Stepped
+            commit_stepped(&mut r1, 1, counter, &mut out1),
+            Opened::Stepped(1)
         ));
         assert_eq!(out1, b"once");
         assert!(matches!(
-            commit_stepped(&mut r2, counter, &mut out2),
+            commit_stepped(&mut r2, 1, counter, &mut out2),
             Opened::No
         ));
         assert!(out2.is_empty(), "nothing to deliver");
         // And once recorded, it is refused outright.
         let mut out3 = Vec::new();
         assert!(matches!(
-            open_at_step(&mut r2, 1, counter, phase, &sealed.ciphertext, &mut out3),
+            open_at_step(
+                &mut r2,
+                &mut None,
+                1,
+                counter,
+                phase,
+                &sealed.ciphertext,
+                &mut out3
+            ),
             Opened::No
         ));
+    }
+
+    /// The fallback derives a step's key once and opens later packets of
+    /// that step with it; a packet of another step derives that one's.
+    #[test]
+    fn fallback_cipher_is_derived_once_per_step() {
+        let (k_ab, k_ba) = ([0x11u8; 32], [0x22u8; 32]);
+        let mut sender = yip_crypto::Session::from_raw_keys(&k_ab, &k_ba, 0, 1).unwrap();
+        let receiver = yip_crypto::Session::from_raw_keys(&k_ba, &k_ab, 0, 1).unwrap();
+        let mut seal_at = |step: u64| {
+            sender.advance_send_to(step);
+            let sealed = sender.seal(b"hi").unwrap();
+            let (counter, phase) = split_wire_counter(sender.wire_counter(sealed.counter));
+            (counter, phase, sealed.ciphertext)
+        };
+        let mut cache: FallbackCipher = None;
+        let mut out = Vec::new();
+        let (c, p, ct) = seal_at(1);
+        assert!(open_under_step(
+            &receiver, &mut cache, 1, c, p, &ct, &mut out
+        ));
+        assert_eq!(cache.as_ref().map(|(s, _)| *s), Some(1));
+        // A session whose own keys are wrong still opens step 1: the key
+        // comes from the cache, not from a new derivation.
+        let stranger = yip_crypto::Session::from_raw_keys(&[9; 32], &[8; 32], 0, 1).unwrap();
+        let (c, p, ct) = seal_at(1);
+        assert!(open_under_step(
+            &stranger, &mut cache, 1, c, p, &ct, &mut out
+        ));
+        assert_eq!(out, b"hi");
+        // Step 2 is derived afresh, from the session.
+        let (c, p, ct) = seal_at(2);
+        assert!(open_under_step(
+            &receiver, &mut cache, 2, c, p, &ct, &mut out
+        ));
+        assert_eq!(cache.as_ref().map(|(s, _)| *s), Some(2));
+    }
+
+    /// The cached fallback key goes once the receive keys step.
+    #[test]
+    fn fallback_cipher_is_cleared_when_the_keys_step() {
+        const CREATED: u64 = 1_000;
+        let (mut a, _) = ratcheting_pair(CREATED);
+        a.fallback_cipher = Some((1, ChaCha20Poly1305Cipher::new([5; 32])));
+        a.step_keys(CREATED + 1);
+        assert!(a.fallback_cipher.is_some(), "kept while the step stays");
+        a.step_keys(CREATED + ratchet_interval(&a));
+        assert!(a.fallback_cipher.is_none());
     }
 
     /// A packet under a step that does not fit the clock teaches nothing.
@@ -4562,6 +4658,22 @@ mod tests {
         assert!(delivers(&mut a, &data_from(&mut b, b2 - 500), t), "opens");
         assert!(a.peer_ratchets());
         assert_eq!(a.session.recv_step(), 2, "and steps by the clock");
+    }
+
+    /// After a fallback open under the step before the clock's, the rest of
+    /// that step's packets open too: its key is kept as the previous one.
+    #[test]
+    fn fallback_to_the_step_before_keeps_that_step_open() {
+        const CREATED: u64 = 1_000_000;
+        let (mut a, mut b) = unaware_of_the_peer(CREATED);
+        let b2 = CREATED + 2 * ratchet_interval(&a);
+        let _ = b.tick(b2 - 500);
+        let first = data_from(&mut b, b2 - 500);
+        let second = data_from(&mut b, b2 - 400);
+        let t = b2 + 1_000;
+        assert!(delivers(&mut a, &first, t), "opens");
+        assert_eq!(a.session.recv_step(), 2);
+        assert!(delivers(&mut a, &second, t + 1), "and so does the next");
     }
 
     /// Just before a boundary, a packet the peer sealed just after it (its
