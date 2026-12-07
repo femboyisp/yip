@@ -210,7 +210,13 @@ for rtt in $RTTS; do
                 sleep 1
                 in_a iperf3 -s -1 -J >"$WORK/server.json" 2>/dev/null &
                 server=$!
-                sleep 0.5
+                # Start the client only once the server listens: a fixed wait
+                # was once too short, and the run failed with "Connection
+                # refused" through a working tunnel.
+                for _ in $(seq 1 50); do
+                    [ -n "$(in_a ss -Hltn 'sport = :5201')" ] && break
+                    sleep 0.1
+                done
                 before="$(wire_bytes)"
                 out="$(in_b timeout $((DURATION + 30)) iperf3 -c 10.9.0.1 -C "$cc" -t "$DURATION" -J --get-server-output 2>"$WORK/client.err" || true)"
                 after="$(wire_bytes)"
