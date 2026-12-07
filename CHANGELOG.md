@@ -6,13 +6,15 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Added
-- **Idle Key Ratchet (`crates/yip-crypto`, `bin/yipd`).**
+- **Idle Key Ratchet (`crates/yip-crypto`, `bin/yipd`, #400).**
   - Both sides step their data keys and control/gossip keys on the epoch clock, every 96-120 s per session. Each step is a one-way BLAKE3 hash of the key. The old key is kept 15 s for reordered packets, then zeroized. Bit 63 of the AEAD counter carries the step's low bit.
   - With a peer running this version, every key a session uses, idle or not, is now replaced within about 120 s of its last use. Before, an idle session kept its keys until the next full handshake, up to 10 minutes. The handshake still runs within 120 s of data, or every ~10 minutes while idle, and is what recovers a session after a key compromise. The ratchet gives forward secrecy only.
   - The first control step mixes in that direction's step-0 data key, so from step 1 on no gossip key is reachable from the long-lived `auth_key`. Gossip sent in an epoch's first step stays recoverable from `auth_key`. The header-protection, coverage-auth and obfuscation keys are not ratcheted.
   - Each epoch both sides exchange a 3-byte `Capabilities` control frame. While idle it replaces keepalives, so idle sessions send no extra datagrams. Older peers, including the Android `yip_core` engine, drop it, never step, and keep working. Their keys last until the next full handshake, as before. They log the frame as a malformed control frame, about 4 times per epoch.
   - The step clock counts time suspended (`CLOCK_BOOTTIME` on Linux), so a laptop that sleeps stays in step with its peer. If the clocks still fall out of line, three failed opens over two seconds force a new handshake: once per epoch, and at most once every 120 s per peer.
   - A cipher's key is overwritten in place when the cipher is dropped, including ring's copy inside `LessSafeKey`.
+  - Until a peer's capability is known, a packet that fails under the current key is tried under the step the clock allows. That step's key is derived once and reused, so spoofed packets cost one AEAD each, not a hash chain. When such a packet opens under the step before the clock's, that step's key is kept for its remaining packets.
+  - A packet checks its key step with one comparison until the next step boundary or the end of the 15 s grace.
 
 - **One Rendezvous Server for Many Networks (`crates/yip-rendezvous`, `bin/yip-rendezvous`, #382).**
   - `--roots-dir <dir>` loads one `<network-id-hex32>.roots` file per network (the `--roots` format). Each `RegisterSigned` is checked against the roots of the network its CA-signed certificate names.
