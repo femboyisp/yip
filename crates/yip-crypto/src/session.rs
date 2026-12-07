@@ -251,14 +251,40 @@ impl std::fmt::Debug for ChaCha20Poly1305Cipher {
     }
 }
 
+/// Erase the key when the cipher goes: see [`ChaCha20Poly1305Cipher::erase`].
+/// Clearing or replacing a slot that holds a cipher (`slot = None`,
+/// `slot = new`) drops the old one where it lies, so it is erased in place.
+impl Drop for ChaCha20Poly1305Cipher {
+    fn drop(&mut self) {
+        self.erase();
+    }
+}
+
 impl ChaCha20Poly1305Cipher {
     /// Creates a new cipher instance from a 32-byte symmetric key.
     pub fn new(key: [u8; 32]) -> Self {
-        let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key)
-            .expect("32-byte key is valid for ChaCha20-Poly1305");
         Self {
-            key: LessSafeKey::new(unbound),
+            key: Self::key_from(&key),
         }
+    }
+
+    fn key_from(key: &[u8; 32]) -> LessSafeKey {
+        let unbound = UnboundKey::new(&CHACHA20_POLY1305, key)
+            .expect("32-byte key is valid for ChaCha20-Poly1305");
+        LessSafeKey::new(unbound)
+    }
+
+    /// Overwrite this cipher's key schedule, where it lies, with an all-zero
+    /// key's. ring keeps the raw key inside `LessSafeKey` and never scrubs
+    /// it, so this is the only way to reach those bytes.
+    ///
+    /// Best effort: it reaches only this cipher's own memory. Copies made
+    /// before (a cipher moved by value, a key on a stack frame since
+    /// returned, an allocation freed and not yet reused) are out of reach.
+    pub fn erase(&mut self) {
+        self.key = Self::key_from(&[0; 32]);
+        // Keep the compiler from dropping the store as dead before a free.
+        std::hint::black_box(&self.key);
     }
 
     /// Seal plaintext in-place inside `buf[..plaintext_len]`, writing the 16-byte Poly1305
@@ -333,6 +359,53 @@ pub fn rekey_transport_key(current_key: &[u8; 32]) -> [u8; 32] {
     SymmetricState::rekey(current_key)
 }
 
+/// Step a 32-byte control-plane key using BLAKE3 in keyed mode with domain tag `0x05`.
+///
+/// The same construction as [`rekey_transport_key`] on a separate chain, so the
+/// control and data chains never share a key.
+pub fn rekey_control_key(current_key: &[u8; 32]) -> [u8; 32] {
+    SymmetricState::rekey_with_tag(current_key, 0x05)
+}
+
+/// The first step of a control key (step 0 to 1), with the step-0 data key of
+/// the same direction mixed in: BLAKE3 keyed with `ctrl` over
+/// `[0x05] || data`.
+///
+/// The step-0 control keys derive from a key that is kept for the whole epoch
+/// (the wire `auth_key`); mixing in the data key, which is erased at its own
+/// first step, cuts every later control key off from it. Steps after the
+/// first are plain [`rekey_control_key`].
+pub fn rekey_control_key_mixed(ctrl: &[u8; 32], data: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_keyed(ctrl);
+    hasher.update(&[0x05]);
+    hasher.update(data);
+    let mut next = [0u8; 32];
+    hasher.finalize_xof().fill(&mut next);
+    next
+}
+
+/// Bit 63 of an AEAD counter: carries `step & 1` of the key that sealed it.
+///
+/// Counters never reach 2^63, so the bit is free, and as part of the nonce it is
+/// authenticated: a flipped bit makes the packet fail to open.
+pub const PHASE_BIT: u64 = 1 << 63;
+
+/// Split a wire counter into the plain counter (bit 63 cleared) and its phase.
+#[inline]
+pub fn split_wire_counter(wire: u64) -> (u64, bool) {
+    (wire & !PHASE_BIT, wire & PHASE_BIT != 0)
+}
+
+/// A wire counter: `counter` with [`PHASE_BIT`] set when `phase` is true.
+#[inline]
+fn phased(counter: u64, phase: bool) -> u64 {
+    if phase {
+        counter | PHASE_BIT
+    } else {
+        counter & !PHASE_BIT
+    }
+}
+
 /// Directional AEAD transport ciphers derived from the Noise handshake `split()` output.
 ///
 /// Contains directional [`ChaCha20Poly1305Cipher`] instances for transmission and reception,
@@ -344,6 +417,9 @@ pub struct SessionPair {
     pub recv: ChaCha20Poly1305Cipher,
     send_key: Zeroizing<[u8; 32]>,
     recv_key: Zeroizing<[u8; 32]>,
+    /// The receive key of the step before the current one, held briefly after a
+    /// step so that packets sealed just before it still open.
+    recv_prev: Option<(ChaCha20Poly1305Cipher, Zeroizing<[u8; 32]>)>,
 }
 
 impl std::fmt::Debug for SessionPair {
@@ -363,6 +439,7 @@ impl SessionPair {
             recv: ChaCha20Poly1305Cipher::new(recv_key),
             send_key: Zeroizing::new(send_key),
             recv_key: Zeroizing::new(recv_key),
+            recv_prev: None,
         }
     }
 
@@ -526,6 +603,8 @@ pub struct Session {
     stride: u64,
     replays: SharedReplay,
     sealed_any: bool,
+    send_step: u64,
+    recv_step: u64,
 }
 
 impl Session {
@@ -550,6 +629,8 @@ impl Session {
             stride,
             replays: SharedReplay::new(),
             sealed_any: false,
+            send_step: 0,
+            recv_step: 0,
         }
     }
 
@@ -602,6 +683,152 @@ impl Session {
     /// Rekey both send and receive transport keys using BLAKE3 tag `0x04`.
     pub fn rekey(&mut self) {
         self.pair.rekey();
+    }
+
+    /// The step the send key has been ratcheted to ([`Self::advance_send_to`]).
+    pub fn send_step(&self) -> u64 {
+        self.send_step
+    }
+
+    /// The step the receive key has been ratcheted to ([`Self::advance_recv_to`]).
+    pub fn recv_step(&self) -> u64 {
+        self.recv_step
+    }
+
+    /// The counter as it goes on the wire and into the AEAD nonce: `counter`
+    /// with [`PHASE_BIT`] set when the send step is odd.
+    #[inline]
+    pub fn wire_counter(&self, counter: u64) -> u64 {
+        phased(counter, self.send_step & 1 == 1)
+    }
+
+    /// The phase of the current receive step.
+    #[inline]
+    fn recv_phase(&self) -> bool {
+        self.recv_step & 1 == 1
+    }
+
+    /// `counter` as sealed under the current receive step.
+    #[inline]
+    fn recv_wire_counter(&self, counter: u64) -> u64 {
+        phased(counter, self.recv_phase())
+    }
+
+    /// Ratchet the send key forward to `step`, one BLAKE3 step (tag `0x04`) at
+    /// a time, erasing each key it leaves. Does nothing if `step` is not ahead.
+    pub fn advance_send_to(&mut self, step: u64) {
+        for _ in self.send_step..step {
+            self.pair.rekey_send();
+        }
+        self.send_step = self.send_step.max(step);
+    }
+
+    /// Ratchet the receive key forward to `step`. Does nothing if `step` is not
+    /// ahead.
+    ///
+    /// An advance of exactly one keeps the key it leaves as `previous`, for
+    /// packets sealed just before the step; any other advance keeps none. An
+    /// earlier `previous` is erased either way.
+    pub fn advance_recv_to(&mut self, step: u64) {
+        if step <= self.recv_step {
+            return;
+        }
+        if step == self.recv_step + 1 {
+            let prev_key = self.pair.recv_key.clone();
+            let prev = ChaCha20Poly1305Cipher::new(*prev_key);
+            self.pair.rekey_recv();
+            self.pair.recv_prev = Some((prev, prev_key));
+        } else {
+            self.pair.recv_prev = None;
+            for _ in self.recv_step..step {
+                self.pair.rekey_recv();
+            }
+        }
+        self.recv_step = step;
+    }
+
+    /// Erase the receive key of the previous step, if one is held: both the
+    /// key bytes and the cipher's copy of them, in place (see
+    /// [`ChaCha20Poly1305Cipher::erase`]).
+    pub fn drop_previous_recv(&mut self) {
+        self.pair.recv_prev = None;
+    }
+
+    /// Open one frame received under the plain `counter` with phase bit `phase`,
+    /// enforcing replay protection on the plain counter.
+    ///
+    /// The key is the current step's if `phase` matches it, else the previous
+    /// step's if still held, else (only with `allow_next`) the next step's,
+    /// derived for this packet and erased after. The receive step never moves.
+    pub fn open_phased(
+        &mut self,
+        counter: u64,
+        phase: bool,
+        ciphertext: &[u8],
+        allow_next: bool,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let mut buf = ciphertext.to_vec();
+        let plain_len =
+            self.open_phased_in_place(counter, phase, &mut buf, ciphertext.len(), allow_next)?;
+        buf.truncate(plain_len);
+        Ok(buf)
+    }
+
+    /// [`Self::open_phased`] into a caller-owned reusable buffer.
+    pub fn open_phased_into(
+        &mut self,
+        counter: u64,
+        phase: bool,
+        ciphertext: &[u8],
+        allow_next: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
+        out.clear();
+        out.extend_from_slice(ciphertext);
+        match self.open_phased_in_place(counter, phase, out, ciphertext.len(), allow_next) {
+            Ok(plain_len) => {
+                out.truncate(plain_len);
+                Ok(())
+            }
+            Err(e) => {
+                out.clear();
+                Err(e)
+            }
+        }
+    }
+
+    /// The shared open path: replay check on the plain counter, AEAD under the
+    /// phased nonce with the key [`Self::open_phased`] chooses, then commit.
+    fn open_phased_in_place(
+        &mut self,
+        counter: u64,
+        phase: bool,
+        buf: &mut [u8],
+        sealed_len: usize,
+        allow_next: bool,
+    ) -> Result<usize, CryptoError> {
+        let counter = counter & !PHASE_BIT;
+        if !self.replays.check(counter) {
+            return Err(CryptoError::Replay);
+        }
+        let next;
+        let cipher = if phase == self.recv_phase() {
+            &self.pair.recv
+        } else if let Some((prev, _)) = &self.pair.recv_prev {
+            prev
+        } else if allow_next {
+            let mut k = rekey_transport_key(&self.pair.recv_key);
+            next = ChaCha20Poly1305Cipher::new(k);
+            k.zeroize();
+            &next
+        } else {
+            return Err(CryptoError::Decrypt);
+        };
+        let plain_len = cipher.open_in_place(phased(counter, phase), buf, sealed_len)?;
+        if !self.replays.commit(counter) {
+            return Err(CryptoError::Replay);
+        }
+        Ok(plain_len)
     }
 
     /// Record that data (not control) moved under these keys. Shared by every
@@ -705,7 +932,7 @@ impl Session {
         buf.resize(total_len, 0);
         self.pair
             .send
-            .seal_in_place(counter, &mut buf, plaintext.len())?;
+            .seal_in_place(self.wire_counter(counter), &mut buf, plaintext.len())?;
         self.send_counter = self
             .send_counter
             .checked_add(self.stride)
@@ -721,19 +948,7 @@ impl Session {
     /// The replay window is checked read-only *before* AEAD, then committed only
     /// *after* the frame authenticates.
     pub fn open(&mut self, counter: u64, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        if !self.replays.check(counter) {
-            return Err(CryptoError::Replay);
-        }
-        let mut buf = ciphertext.to_vec();
-        let plain_len = self
-            .pair
-            .recv
-            .open_in_place(counter, &mut buf, ciphertext.len())?;
-        if !self.replays.commit(counter) {
-            return Err(CryptoError::Replay);
-        }
-        buf.truncate(plain_len);
-        Ok(buf)
+        self.open_phased(counter, self.recv_phase(), ciphertext, false)
     }
 
     /// Check whether `counter` is valid within the anti-replay window without committing it.
@@ -767,6 +982,16 @@ impl Session {
         self.replays.commit(counter);
     }
 
+    /// Record `counter` in the replay window, returning `false` if it was
+    /// already recorded: by another session sharing the window (another shard)
+    /// since this one checked it, for instance. A packet whose commit fails
+    /// must not be delivered.
+    #[inline]
+    #[must_use]
+    pub fn try_commit_replay(&mut self, counter: u64) -> bool {
+        self.replays.commit(counter)
+    }
+
     /// Returns the greatest counter seen by the anti-replay window.
     pub fn replay_latest(&self) -> u64 {
         self.replays.latest()
@@ -790,7 +1015,7 @@ impl Session {
         out[..plaintext.len()].copy_from_slice(plaintext);
         self.pair
             .send
-            .seal_in_place(counter, out, plaintext.len())?;
+            .seal_in_place(self.wire_counter(counter), out, plaintext.len())?;
         self.send_counter = self
             .send_counter
             .checked_add(self.stride)
@@ -810,7 +1035,7 @@ impl Session {
         buf[..plaintext.len()].copy_from_slice(plaintext);
         self.pair
             .send
-            .seal_in_place(counter, &mut buf, plaintext.len())?;
+            .seal_in_place(self.wire_counter(counter), &mut buf, plaintext.len())?;
         Ok(Sealed {
             counter,
             ciphertext: buf,
@@ -833,7 +1058,7 @@ impl Session {
         out[..plaintext.len()].copy_from_slice(plaintext);
         self.pair
             .send
-            .seal_in_place(counter, out, plaintext.len())?;
+            .seal_in_place(self.wire_counter(counter), out, plaintext.len())?;
         Ok(())
     }
 
@@ -848,10 +1073,11 @@ impl Session {
             return Err(CryptoError::Replay);
         }
         let mut buf = ciphertext.to_vec();
-        let plain_len = self
-            .pair
-            .recv
-            .open_in_place(counter, &mut buf, ciphertext.len())?;
+        let plain_len = self.pair.recv.open_in_place(
+            self.recv_wire_counter(counter),
+            &mut buf,
+            ciphertext.len(),
+        )?;
         replay.commit(counter);
         buf.truncate(plain_len);
         Ok(buf)
@@ -870,10 +1096,10 @@ impl Session {
         }
         out.clear();
         out.extend_from_slice(ciphertext);
-        let plain_len = self
-            .pair
-            .recv
-            .open_in_place(counter, out, ciphertext.len())?;
+        let plain_len =
+            self.pair
+                .recv
+                .open_in_place(self.recv_wire_counter(counter), out, ciphertext.len())?;
         replay.commit(counter);
         out.truncate(plain_len);
         Ok(())
@@ -886,21 +1112,7 @@ impl Session {
         ciphertext: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), CryptoError> {
-        if !self.replays.check(counter) {
-            return Err(CryptoError::Replay);
-        }
-        out.clear();
-        out.extend_from_slice(ciphertext);
-        let plain_len = self
-            .pair
-            .recv
-            .open_in_place(counter, out, ciphertext.len())?;
-        if !self.replays.commit(counter) {
-            out.clear();
-            return Err(CryptoError::Replay);
-        }
-        out.truncate(plain_len);
-        Ok(())
+        self.open_phased_into(counter, self.recv_phase(), ciphertext, false, out)
     }
 
     /// Seal plaintext in-place inside `buf[..plaintext_len]`, writing the 16-byte Poly1305
@@ -915,7 +1127,9 @@ impl Session {
     ) -> Result<u64, CryptoError> {
         self.sealed_any = true;
         let counter = self.send_counter;
-        self.pair.send.seal_in_place(counter, buf, plaintext_len)?;
+        self.pair
+            .send
+            .seal_in_place(self.wire_counter(counter), buf, plaintext_len)?;
         self.send_counter = self
             .send_counter
             .checked_add(self.stride)
@@ -934,13 +1148,6 @@ impl Session {
         buf: &mut [u8],
         sealed_len: usize,
     ) -> Result<usize, CryptoError> {
-        if !self.replays.check(counter) {
-            return Err(CryptoError::Replay);
-        }
-        let plain_len = self.pair.recv.open_in_place(counter, buf, sealed_len)?;
-        if !self.replays.commit(counter) {
-            return Err(CryptoError::Replay);
-        }
-        Ok(plain_len)
+        self.open_phased_in_place(counter, self.recv_phase(), buf, sealed_len, false)
     }
 }

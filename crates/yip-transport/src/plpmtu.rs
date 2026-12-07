@@ -15,6 +15,14 @@ pub const MAGIC_MTU_PROBE_ACK: [u8; 2] = [0xFF, 0x41];
 /// Magic 2-byte header identifying a shard count frame ("SH" = 0xFF53).
 pub const MAGIC_SHARDS: [u8; 2] = [0xFF, 0x53];
 
+/// Magic 2-byte header identifying a capabilities frame ("C" = 0xFF43).
+pub const MAGIC_CAPABILITIES: [u8; 2] = [0xFF, 0x43];
+
+/// [`ControlFrame::Capabilities`] flag: the sender steps its keys on the clock.
+const CAP_RATCHET: u8 = 0b01;
+/// [`ControlFrame::Capabilities`] flag: the sender has received the peer's.
+const CAP_SEEN: u8 = 0b10;
+
 /// Discrete search ladder of candidate symbol sizes corresponding to common MTU standards:
 /// - Tier 0: 1120 (safe minimum wire budget / IPv6 1280 / cellular relays)
 /// - Tier 1: 1320 (PPPoE / tunnel-in-tunnel)
@@ -49,6 +57,14 @@ pub enum ControlFrame {
     },
     /// The sender's number of worker shards.
     Shards(u8),
+    /// What the sender supports. Three bytes, too short for a loss report, so
+    /// an older peer drops it as malformed.
+    Capabilities {
+        /// The sender steps its keys on the clock (the idle key ratchet).
+        ratchet: bool,
+        /// The sender has received the peer's `Capabilities`.
+        seen: bool,
+    },
 }
 
 impl ControlFrame {
@@ -83,6 +99,18 @@ impl ControlFrame {
                 bytes.push(*count);
                 bytes
             }
+            Self::Capabilities { ratchet, seen } => {
+                let mut bytes = MAGIC_CAPABILITIES.to_vec();
+                let mut flags = 0;
+                if *ratchet {
+                    flags |= CAP_RATCHET;
+                }
+                if *seen {
+                    flags |= CAP_SEEN;
+                }
+                bytes.push(flags);
+                bytes
+            }
         }
     }
 
@@ -112,6 +140,12 @@ impl ControlFrame {
             })
         } else if bytes.len() == 3 && bytes[0..2] == MAGIC_SHARDS {
             Some(Self::Shards(bytes[2]))
+        } else if bytes.len() == 3 && bytes[0..2] == MAGIC_CAPABILITIES {
+            // Flags this version does not know are ignored.
+            Some(Self::Capabilities {
+                ratchet: bytes[2] & CAP_RATCHET != 0,
+                seen: bytes[2] & CAP_SEEN != 0,
+            })
         } else {
             LossReport::decode(bytes).map(Self::Feedback)
         }
@@ -397,6 +431,43 @@ mod tests {
         assert_eq!(ControlFrame::decode(&encoded[..2]), None);
         assert_eq!(ControlFrame::decode(&[0xFF, 0x53, 8, 0]), None);
         assert_eq!(ControlFrame::decode(&[0xFF, 0x54, 8]), None);
+    }
+
+    #[test]
+    fn capabilities_frame_roundtrips() {
+        for (ratchet, seen, flags) in [
+            (false, false, 0b00),
+            (true, false, 0b01),
+            (false, true, 0b10),
+            (true, true, 0b11),
+        ] {
+            let frame = ControlFrame::Capabilities { ratchet, seen };
+            let encoded = frame.encode();
+            assert_eq!(encoded, [0xFF, 0x43, flags]);
+            assert_eq!(ControlFrame::decode(&encoded), Some(frame));
+        }
+        // Too short to be a loss report, so an older peer drops it as malformed.
+        assert_eq!(LossReport::decode(&[0xFF, 0x43, 0b01]), None);
+        assert_eq!(ControlFrame::decode(&[0xFF, 0x43]), None);
+        assert_eq!(ControlFrame::decode(&[0xFF, 0x43, 0b01, 0]), None);
+    }
+
+    #[test]
+    fn unknown_flags_bits_are_ignored() {
+        assert_eq!(
+            ControlFrame::decode(&[0xFF, 0x43, 0b1111_1101]),
+            Some(ControlFrame::Capabilities {
+                ratchet: true,
+                seen: false
+            })
+        );
+        assert_eq!(
+            ControlFrame::decode(&[0xFF, 0x43, 0b1111_1100]),
+            Some(ControlFrame::Capabilities {
+                ratchet: false,
+                seen: false
+            })
+        );
     }
 
     #[test]

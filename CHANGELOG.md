@@ -6,6 +6,14 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Added
+- **Idle Key Ratchet (`crates/yip-crypto`, `bin/yipd`).**
+  - Both sides step their data keys and control/gossip keys on the epoch clock, every 96-120 s per session. Each step is a one-way BLAKE3 hash of the key. The old key is kept 15 s for reordered packets, then zeroized. Bit 63 of the AEAD counter carries the step's low bit.
+  - With a peer running this version, every key a session uses, idle or not, is now replaced within about 120 s of its last use. Before, an idle session kept its keys until the next full handshake, up to 10 minutes. The handshake still runs within 120 s of data, or every ~10 minutes while idle, and is what recovers a session after a key compromise. The ratchet gives forward secrecy only.
+  - The first control step mixes in that direction's step-0 data key, so from step 1 on no gossip key is reachable from the long-lived `auth_key`. Gossip sent in an epoch's first step stays recoverable from `auth_key`. The header-protection, coverage-auth and obfuscation keys are not ratcheted.
+  - Each epoch both sides exchange a 3-byte `Capabilities` control frame. While idle it replaces keepalives, so idle sessions send no extra datagrams. Older peers, including the Android `yip_core` engine, drop it, never step, and keep working. Their keys last until the next full handshake, as before. They log the frame as a malformed control frame, about 4 times per epoch.
+  - The step clock counts time suspended (`CLOCK_BOOTTIME` on Linux), so a laptop that sleeps stays in step with its peer. If the clocks still fall out of line, three failed opens over two seconds force a new handshake: once per epoch, and at most once every 120 s per peer.
+  - A cipher's key is overwritten in place when the cipher is dropped, including ring's copy inside `LessSafeKey`.
+
 - **One Rendezvous Server for Many Networks (`crates/yip-rendezvous`, `bin/yip-rendezvous`, #382).**
   - `--roots-dir <dir>` loads one `<network-id-hex32>.roots` file per network (the `--roots` format). Each `RegisterSigned` is checked against the roots of the network its CA-signed certificate names.
   - Lookups and relays, over UDP and the TLS front, only reach members of the requester's own network; a source with no live registration cannot look up a mesh member. A single-network `--roots` server answers unregistered lookups as before.
@@ -67,7 +75,7 @@ All notable changes to this project are documented here, following
   - With worker shards, data on any shard counts: the flag lives in the epoch's shared replay state.
   - The empty frame a rekey sends to confirm its new epoch does not count as data, so a session that went idle is rekeyed once after its last data and then waits for the idle interval.
   - `Session::note_data` and `Session::carried_data` are new in `yip-crypto`.
-  - `SECURITY.md`, the README and the architecture and threat-model docs now state the schedule: keys that carried data are replaced within 120 s, idle sessions within 10 minutes.
+  - `SECURITY.md`, the README and the architecture and threat-model docs now state the schedule: keys that carried data are replaced within 120 s, idle sessions within 10 minutes. The idle-session forward-secrecy part is superseded by the Idle Key Ratchet entry above; the 10-minute idle full handshake still holds.
   - Measured with `bin/yipd/examples/mesh_scale` at 1,000 idle peers and a 30 s interval: 1.0 handshake datagrams per peer per second before, none after. At 5,000 idle peers the 10-minute cap costs about 9 handshakes per second, spread out. The `mesh-scale` workflow runs with a 30 s interval and gates idle egress per peer.
 - **Slow Start After an Early Loss on Lossy Links (`crates/yip-transport`, #312).**
   - A loss among a TCP connection's first packets that nothing sent after it reveals could not be repaired, and the inner TCP's retransmission timeout left it with a window of 1 and a slow-start threshold of a few packets: one capture showed iperf3's first 37-byte request lost and resent 250 ms later, and that run averaged 5 Mbit/s. While the link shows loss (0.25% or more measured), a TCP connection's first 16 packets now go out three times, like its SYN. 600 connects with a 37-byte first request at 10% loss: data retransmissions 10 to 1. A clean link is unaffected (907-914 KB on the wire either way).

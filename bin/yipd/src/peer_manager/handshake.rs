@@ -350,7 +350,7 @@ impl PeerManager {
                 let init_eph = crate::handshake::init_ephemeral(dg).expect(
                     "start_responder already parsed dg's msg1; its leading 32 bytes are `e`",
                 );
-                self.handle_rekey_init(idx, src, established, resp_pkt, init_ts, init_eph)
+                self.handle_rekey_init(idx, src, established, resp_pkt, init_ts, init_eph, now_ms)
             }
             PeerSessionState::Established(_) => DispatchOut::None,
             // Glare: both sides initiated simultaneously (e.g. the TUN's IPv6
@@ -399,6 +399,7 @@ impl PeerManager {
                     self.obf_key.is_some(),
                     self.data_symbol_size,
                 ));
+                dp.set_clock_offset(self.fresh_clock_offset());
                 if self.num_shards > 1 {
                     dp.set_shard(self.shard_id, self.num_shards);
                 }
@@ -512,6 +513,7 @@ impl PeerManager {
                     self.obf_key.is_some(),
                     self.data_symbol_size,
                 ));
+                dp.set_clock_offset(self.fresh_clock_offset());
                 if self.num_shards > 1 {
                     dp.set_shard(self.shard_id, self.num_shards);
                 }

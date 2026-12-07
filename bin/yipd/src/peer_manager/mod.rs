@@ -598,6 +598,13 @@ pub struct PeerManager {
     new_epochs: Vec<crate::sharding::SessionEpochMsg>,
     /// Messages for every other shard.
     shard_msgs: Vec<crate::sharding::ShardMsg>,
+    /// Time the system has spent suspended, as every epoch's key steps count
+    /// it (see [`DataPlane::set_clock_offset`]); refreshed each tick from
+    /// `suspend_clock`.
+    clock_offset_ms: u64,
+    /// Reads how long the system has spent suspended: [`yip_io::clock::suspended_ms`],
+    /// or a stand-in in tests.
+    pub(crate) suspend_clock: fn() -> u64,
     /// Peer removals queued for cross-shard broadcast.
     peer_removals: Vec<[u8; 32]>,
     /// Dynamic config reloads queued for cross-shard broadcast.
@@ -823,6 +830,8 @@ impl PeerManager {
             crypto_workers: 0,
             new_epochs: Vec::new(),
             shard_msgs: Vec::new(),
+            clock_offset_ms: 0,
+            suspend_clock: yip_io::clock::suspended_ms,
             peer_removals: Vec::new(),
             config_reloads: Vec::new(),
             control: None,
@@ -1900,6 +1909,49 @@ impl PeerManager {
         }
     }
 
+    /// Read how long the system has spent suspended, hand it to every epoch,
+    /// and return it for a new one. A new epoch takes it fresh, not as of the
+    /// last tick: after a long sleep, the peer's rekey Init may arrive before
+    /// that tick, and an epoch begun on the old value would take the whole
+    /// sleep for steps at the next one.
+    pub(crate) fn fresh_clock_offset(&mut self) -> u64 {
+        let ms = (self.suspend_clock)();
+        self.set_clock_offset(ms);
+        ms
+    }
+
+    /// The system has now spent `ms` suspended: every epoch's key steps
+    /// count it, so they stay in line with the peer's, whose clock ran on.
+    pub fn set_clock_offset(&mut self, ms: u64) {
+        if ms == self.clock_offset_ms {
+            return;
+        }
+        self.clock_offset_ms = ms;
+        for peer in &mut self.peers {
+            if let PeerSessionState::Established(epochs) = &mut peer.state {
+                epochs.set_clock_offset(ms);
+            }
+        }
+    }
+
+    /// Rekey peer `peer_pk` at the next tick, if its current epoch is still
+    /// `conn_tag`: another shard found that epoch's step clock out of line
+    /// with the peer's. Only shard 0 rekeys, and no sooner than
+    /// [`crate::epoch::DESYNC_REKEY_GAP_MS`] after the last such rekey.
+    pub fn force_shard_rekey(&mut self, peer_pk: &[u8; 32], conn_tag: u64, now_ms: u64) {
+        if self.shard_id != 0 {
+            return;
+        }
+        let Some(idx) = self.index_of_pubkey(peer_pk) else {
+            return;
+        };
+        if let PeerSessionState::Established(ref mut epochs) = self.peers[idx].state {
+            if epochs.conn_tag() == conn_tag && epochs.request_desync_rekey(now_ms) {
+                self.wake_peer(idx);
+            }
+        }
+    }
+
     /// Record a newly established epoch and configure stride on Shard 0.
     pub(crate) fn record_new_epoch(&mut self, idx: usize) {
         let peer_pk = self.peers[idx].pubkey;
@@ -2007,6 +2059,7 @@ impl PeerManager {
             self.obf_key.is_some(),
             self.data_symbol_size,
         ));
+        dp.set_clock_offset(self.fresh_clock_offset());
         if self.num_shards > 1 {
             dp.set_shard(self.shard_id, self.num_shards);
         }
@@ -2027,7 +2080,7 @@ impl PeerManager {
             } else {
                 // Shards other than 0 never answer an Init, so there is no
                 // handshake to match or resend.
-                epochs.install_next(dp, [0; 32], Vec::new());
+                epochs.install_next(dp, [0; 32], Vec::new(), now_ms);
             }
             epochs.apply_fec_config(&fec_config);
         } else {
@@ -2812,6 +2865,7 @@ impl PeerManager {
     }
 
     pub fn tick(&mut self, now_ms: u64) -> Option<&[EgressDatagram]> {
+        let _ = self.fresh_clock_offset();
         let _ = self.tick_dispatch(now_ms);
         if self.obf_key.is_some() {
             let mut tick_egress = std::mem::take(&mut self.tick_egress);
@@ -3865,6 +3919,11 @@ fn epoch_msg(
     endpoint: Option<SocketAddr>,
     confirmed: bool,
 ) -> crate::sharding::SessionEpochMsg {
+    // The raw keys are the epoch's first; they are erased at its first step.
+    debug_assert!(
+        dp.session().send_step() == 0 && dp.session().recv_step() == 0,
+        "an epoch is given to the other shards before it steps"
+    );
     crate::sharding::SessionEpochMsg {
         peer_pk,
         send_key: *dp.raw_send_key(),
