@@ -63,6 +63,7 @@ impl PeerManager {
         if self.num_shards > 1 && self.shard_id != 0 {
             return;
         }
+        epochs.poll_desync_rekey(now_ms);
         if epochs.rekey.is_none() {
             // Glare tiebreak: reuse the EXACT static-key-order comparison
             // `handle_handshake_init`/`relayed_handshake_init` use to decide

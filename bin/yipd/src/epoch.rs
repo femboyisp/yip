@@ -88,6 +88,10 @@ pub struct EpochSet {
     desync_rekey: bool,
     /// When a desync last forced a rekey. Kept across epochs.
     desync_rekey_ms: Option<u64>,
+    /// A worker shard's desync request that the gap refused (see
+    /// [`Self::request_desync_rekey`]), held for the current epoch until
+    /// the gap passes.
+    desync_rekey_pending: bool,
     pub(crate) epoch: u64,
 }
 
@@ -104,6 +108,7 @@ impl EpochSet {
             force_rekey: false,
             desync_rekey: false,
             desync_rekey_ms: None,
+            desync_rekey_pending: false,
             epoch: 1,
         }
     }
@@ -321,9 +326,33 @@ impl EpochSet {
     pub fn count_failed_open(&mut self, now_ms: u64) {
         let elsewhere = self.next.as_ref().is_some_and(|n| n.dp.last_opened())
             || self.previous.as_ref().is_some_and(|p| p.last_opened());
+        // A request the gap refuses is not granted, so a later failure asks
+        // again: once the gap has passed, it is.
         if !elsewhere && self.current.count_failed_open(now_ms) && self.desync_rekey_allowed(now_ms)
         {
+            self.current.desync_rekey_granted();
             self.desync_rekey = true;
+        }
+    }
+
+    /// Shard 0, for a worker shard's desync request: force a rekey now if the
+    /// gap allows, otherwise hold the request until it does (see
+    /// [`Self::poll_desync_rekey`]). The worker asks only once per epoch.
+    pub fn request_desync_rekey(&mut self, now_ms: u64) -> bool {
+        if self.desync_rekey_allowed(now_ms) {
+            self.force_rekey = true;
+            self.desync_rekey_pending = false;
+            true
+        } else {
+            self.desync_rekey_pending = true;
+            false
+        }
+    }
+
+    /// Force the rekey a held desync request asked for, once the gap allows.
+    pub fn poll_desync_rekey(&mut self, now_ms: u64) {
+        if self.desync_rekey_pending {
+            self.request_desync_rekey(now_ms);
         }
     }
 
@@ -428,6 +457,7 @@ impl EpochSet {
         self.current_created_ms = now_ms;
         self.current.set_created_on_ratchet_clock(new.created_ms);
         self.previous = Some(old);
+        self.desync_rekey_pending = false;
         self.previous_retire_ms = now_ms.saturating_add(PREVIOUS_EPOCH_GRACE_MS);
         self.epoch = self.epoch.saturating_add(1);
     }
@@ -493,6 +523,7 @@ impl EpochSet {
         self.previous_retire_ms = now_ms.saturating_add(PREVIOUS_EPOCH_GRACE_MS);
         self.rekey = None;
         self.force_rekey = false;
+        self.desync_rekey_pending = false;
         self.epoch = self.epoch.saturating_add(1);
     }
 
@@ -1035,31 +1066,69 @@ mod tests {
     }
 
     /// Junk that fails to open in every epoch forces at most one rekey per
-    /// [`DESYNC_REKEY_GAP_MS`], however many epochs it reaches.
+    /// [`DESYNC_REKEY_GAP_MS`], however many epochs it reaches. A request the
+    /// gap refuses is not lost: the next failure once the gap has passed asks
+    /// again, in the same epoch.
     #[test]
     fn desync_rekeys_are_spaced_out() {
         let (_, us) = epoch_pair();
         let mut set = EpochSet::new(us, 0);
         set.current_mut().settle_capabilities();
         let mut counter = 0;
-        let mut junk_over_two_seconds = |set: &mut EpochSet, from: u64| {
-            for t in [from, from + 1_000, from + 2_000] {
+        let mut junk_at = |set: &mut EpochSet, times: &[u64]| {
+            for &t in times {
                 counter += 1;
                 let _ = deliver_counting(set, &[junk_control(counter)], t);
             }
             set.take_desync_rekey()
         };
-        assert!(junk_over_two_seconds(&mut set, 0));
+        assert!(junk_at(&mut set, &[0, 1_000, 2_000]));
         let first = 2_000;
-        for (at, allowed) in [
-            (first + DESYNC_REKEY_GAP_MS - 3_000, false),
-            (first + DESYNC_REKEY_GAP_MS - 2_000, true),
-        ] {
-            let (_, mut us_new) = epoch_pair();
-            us_new.settle_capabilities();
-            set.promote_from_rekey(us_new, at);
-            assert_eq!(junk_over_two_seconds(&mut set, at), allowed, "{at}");
-        }
+        let gap = DESYNC_REKEY_GAP_MS;
+        // A new epoch falls out of line within the gap: refused.
+        let (_, mut us_new) = epoch_pair();
+        us_new.settle_capabilities();
+        let at = first + gap - 4_000;
+        set.promote_from_rekey(us_new, at);
+        assert!(!junk_at(&mut set, &[at, at + 1_000, at + 2_000]));
+        assert!(
+            !junk_at(&mut set, &[first + gap - 1]),
+            "still within the gap"
+        );
+        // The same epoch, once the gap has passed: granted, and only once.
+        assert!(
+            junk_at(&mut set, &[first + gap]),
+            "asks again after the gap"
+        );
+        assert!(
+            !junk_at(&mut set, &[first + 2 * gap]),
+            "asked once per epoch"
+        );
+    }
+
+    /// Shard 0 holds a worker shard's request that the gap refused, and
+    /// forces the rekey once the gap has passed, unless a new epoch came first.
+    #[test]
+    fn a_refused_worker_request_waits_for_the_gap() {
+        let (_, us) = epoch_pair();
+        let mut set = EpochSet::new(us, 0);
+        let gap = DESYNC_REKEY_GAP_MS;
+        assert!(set.request_desync_rekey(1_000));
+        set.force_rekey = false;
+        assert!(!set.request_desync_rekey(2_000));
+        set.poll_desync_rekey(1_000 + gap - 1);
+        assert!(!set.is_rekey_forced(), "within the gap");
+        set.poll_desync_rekey(1_000 + gap);
+        assert!(set.is_rekey_forced(), "after it");
+        set.force_rekey = false;
+        set.poll_desync_rekey(1_000 + 3 * gap);
+        assert!(!set.is_rekey_forced(), "granted once");
+        // A new epoch drops a held request.
+        assert!(!set.request_desync_rekey(1_000 + gap + 1));
+        let (_, us_new) = epoch_pair();
+        set.promote_from_rekey(us_new, 1_000 + gap + 2);
+        set.poll_desync_rekey(1_000 + 3 * gap);
+        assert!(!set.is_rekey_forced(), "the new epoch asks for itself");
     }
 
     /// An epoch that does not step its keys cannot fall out of step: its

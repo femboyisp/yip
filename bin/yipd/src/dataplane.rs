@@ -73,24 +73,26 @@ struct OpenFailures {
     /// When the first of them arrived.
     since_ms: Option<u64>,
     count: u32,
-    /// This epoch has asked for a new handshake: it asks once.
+    /// This epoch has asked for a new handshake and been granted one: it asks
+    /// once.
     asked: bool,
 }
 
 impl OpenFailures {
-    /// One more failure at `now_ms`. Whether this is the one that should ask
-    /// for a new handshake.
+    /// One more failure at `now_ms`. Whether the failures now ask for a new
+    /// handshake. They keep asking, failure after failure, until
+    /// [`Self::granted`].
     fn fail(&mut self, now_ms: u64) -> bool {
         let since = *self.since_ms.get_or_insert(now_ms);
         self.count = self.count.saturating_add(1);
-        if self.asked
-            || self.count < DESYNC_FAILURES
-            || now_ms.saturating_sub(since) < DESYNC_SPAN_MS
-        {
-            return false;
-        }
+        !self.asked
+            && self.count >= DESYNC_FAILURES
+            && now_ms.saturating_sub(since) >= DESYNC_SPAN_MS
+    }
+
+    /// A new handshake was granted: ask no more in this epoch.
+    fn granted(&mut self) {
         self.asked = true;
-        true
     }
 
     /// A packet opened: the count starts again.
@@ -1211,9 +1213,15 @@ impl DataPlane {
     /// step clock now looks out of line with the peer's, which only a new
     /// handshake mends: [`DESYNC_FAILURES`] such packets over at least
     /// [`DESYNC_SPAN_MS`], none opening between, in an epoch that steps its
-    /// keys. Asked once per epoch.
+    /// keys. It asks on each later failure until [`Self::desync_rekey_granted`].
     pub(crate) fn count_failed_open(&mut self, now_ms: u64) -> bool {
         self.last_open == Some(false) && self.ratcheting() && self.open_failures.fail(now_ms)
+    }
+
+    /// The new handshake [`Self::count_failed_open`] asked for was granted:
+    /// this epoch asks no more.
+    pub(crate) fn desync_rekey_granted(&mut self) {
+        self.open_failures.granted();
     }
 
     /// Whether the peer has received this epoch's `Capabilities`.

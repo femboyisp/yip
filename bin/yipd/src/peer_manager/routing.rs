@@ -416,7 +416,7 @@ impl PeerManager {
     /// clock is out of line with the peer's (a suspend, a paused VM). Ask for
     /// a new handshake, which starts both clocks again. Only shard 0 rekeys,
     /// so another shard asks it to.
-    fn rekey_desynced(&mut self, idx: usize) {
+    pub(super) fn rekey_desynced(&mut self, idx: usize) {
         let peer_pk = self.peers[idx].pubkey;
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
             return;

@@ -1946,8 +1946,7 @@ impl PeerManager {
             return;
         };
         if let PeerSessionState::Established(ref mut epochs) = self.peers[idx].state {
-            if epochs.conn_tag() == conn_tag && epochs.desync_rekey_allowed(now_ms) {
-                epochs.force_rekey = true;
+            if epochs.conn_tag() == conn_tag && epochs.request_desync_rekey(now_ms) {
                 self.wake_peer(idx);
             }
         }

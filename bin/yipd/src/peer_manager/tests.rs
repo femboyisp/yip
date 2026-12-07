@@ -5248,8 +5248,55 @@ fn a_rekey_request_for_a_replaced_epoch_is_ignored() {
     let gap = crate::epoch::DESYNC_REKEY_GAP_MS;
     pair.b[0].force_shard_rekey(&peer_pk, tag, 1_000 + gap - 1);
     assert!(!rekey_forced(&pair.b[0]), "within the gap");
-    pair.b[0].force_shard_rekey(&peer_pk, tag, 1_000 + gap);
-    assert!(rekey_forced(&pair.b[0]), "after it");
+    // Held, not lost: shard 0's first tick after the gap starts the rekey.
+    let _ = pair.b[0].tick(1_000 + gap);
+    match &pair.b[0].peers[0].state {
+        PeerSessionState::Established(epochs) => {
+            assert!(epochs.rekey.is_some(), "after it");
+        }
+        _ => panic!("not established"),
+    }
+}
+
+/// I-N1: a peer reached through the relay counts failed opens as a direct
+/// one does, so a desync forces a rekey there too.
+#[test]
+fn desynced_relayed_peer_forces_a_rekey() {
+    let kp_a = generate_keypair();
+    let kp_b = generate_keypair();
+    let cfg = |public_key, endpoint: &str| PeerConfig {
+        public_key,
+        endpoint: Some(endpoint.parse().unwrap()),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+    let ep_a: SocketAddr = "10.0.0.1:1000".parse().unwrap();
+    let ep_b: SocketAddr = "10.0.0.2:2000".parse().unwrap();
+    let (mut pm_a, _) = pm_with_mock_rdv(&kp_a, &[cfg(kp_b.public, "10.0.0.2:2000")]);
+    let (mut pm_b, _) = pm_with_mock_rdv(&kp_b, &[cfg(kp_a.public, "10.0.0.1:1000")]);
+    for kp in [&kp_a, &kp_b] {
+        peer_test_key_registry()
+            .lock()
+            .unwrap()
+            .insert(kp.public, (kp.private, [0xAB; 32]));
+    }
+    let init = pm_a.on_tun(&dummy_tun_pkt(), 0)[0].bytes.clone();
+    let resp = resp_bytes(&pm_b.on_udp(ep_a, &init, 0));
+    pm_a.on_udp(ep_b, &resp[0], 0);
+    assert!(established_tag(&pm_b, 0).is_some());
+    if let PeerSessionState::Established(epochs) = &mut pm_b.peers[0].state {
+        epochs.current_mut().settle_capabilities();
+    }
+    // Packets that reach the AEAD and fail, through the relay, over 2 s.
+    for (i, t) in [1_000u64, 2_000, 3_000].into_iter().enumerate() {
+        let mut junk = vec![PacketType::Control as u8];
+        junk.extend_from_slice(&(i as u64 + 1).to_be_bytes());
+        junk.extend_from_slice(&[0x5a; 40]);
+        let relayed = wrap_relay_deliver(&pm_b, &junk);
+        let _ = pm_b.on_udp(mock_server(), &relayed, t);
+    }
+    assert!(rekey_forced(&pm_b));
 }
 
 thread_local! {
