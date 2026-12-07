@@ -4297,7 +4297,13 @@ mod tests {
             assert_eq!(steps(&a), [1; 4], "and steps");
             assert!(delivers(&mut b, &data_from(&mut a, t + 1), t + 1));
             // The other shards hear of it.
-            let shared: Vec<_> = std::iter::from_fn(|| a.take_opened_control()).collect();
+            // At most two: an opened control packet and the learned
+            // `Capabilities`. Bounded, so a broken `take_opened_control`
+            // fails the test instead of looping forever.
+            let shared: Vec<_> = std::iter::from_fn(|| a.take_opened_control())
+                .take(3)
+                .collect();
+            assert!(shared.len() <= 2, "control: {control}");
             assert!(
                 shared.iter().any(|(_, p)| ControlFrame::decode(p)
                     == Some(ControlFrame::Capabilities {

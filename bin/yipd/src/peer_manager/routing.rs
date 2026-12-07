@@ -400,7 +400,11 @@ impl PeerManager {
                 conn_tag: epochs.conn_tag(),
             });
         }
-        while let Some((conn_tag, counter, payload)) = epochs.take_opened_control() {
+        // Each of the (at most three) epochs holds at most two: an opened
+        // control packet and a learned `Capabilities`.
+        for (conn_tag, counter, payload) in
+            std::iter::from_fn(|| epochs.take_opened_control()).take(6)
+        {
             self.shard_msgs
                 .push(ShardMsg::SharedControl(SharedControlMsg {
                     peer_pk,
