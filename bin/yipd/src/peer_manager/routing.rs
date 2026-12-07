@@ -427,7 +427,8 @@ impl PeerManager {
         };
         let conn_tag = epochs.conn_tag();
         eprintln!("peer_manager: key steps out of line with the peer's; rekeying");
-        if self.num_shards > 1 && self.shard_id != 0 {
+        // Only a sharded daemon has a shard other than 0.
+        if self.shard_id != 0 {
             self.shard_msgs
                 .push(ShardMsg::ForceRekey { peer_pk, conn_tag });
         } else {
