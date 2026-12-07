@@ -1017,11 +1017,6 @@ impl DataPlane {
         self.caps.ratchets
     }
 
-    /// See [`Self::peer_ratchets`].
-    pub fn set_peer_ratchets(&mut self, ratchets: bool) {
-        self.caps.ratchets = ratchets;
-    }
-
     /// When this epoch began, if it is current.
     #[cfg(test)]
     pub(crate) fn created_ms(&self) -> Option<u64> {
@@ -1125,15 +1120,11 @@ impl DataPlane {
             self.raw_send_key.zeroize();
             self.raw_recv_key.zeroize();
         }
-        if step > self.session.recv_step() {
-            self.session.advance_recv_to(step);
-        }
-        if step > self.ctrl_codec.recv_step() {
-            self.ctrl_codec.advance_recv_to(step);
-        }
-        if step > 0
-            && self.ratchet_clock(now_ms) >= self.boundary(step).saturating_add(PHASE_GRACE_MS)
-        {
+        // Each does nothing unless `step` is ahead.
+        self.session.advance_recv_to(step);
+        self.ctrl_codec.advance_recv_to(step);
+        // At step 0 there is no step before, and so nothing to erase.
+        if self.ratchet_clock(now_ms) >= self.boundary(step).saturating_add(PHASE_GRACE_MS) {
             self.session.drop_previous_recv();
             self.ctrl_codec.drop_previous_recv();
         }
@@ -4316,6 +4307,57 @@ mod tests {
                 "control: {control}"
             );
         }
+    }
+
+    /// With one shard there is no one to tell: learning from a stepped
+    /// packet queues no `Capabilities` for other shards.
+    #[test]
+    fn an_unsharded_peer_shares_nothing_when_it_learns_from_a_stepped_packet() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        a.caps = PeerCapabilities::default();
+        let boundary = CREATED + ratchet_interval(&a);
+        let _ = a.tick(boundary);
+        let _ = b.tick(boundary);
+        let t = boundary + 1;
+        assert!(delivers(&mut a, &data_from(&mut b, t), t), "opens");
+        assert!(a.peer_ratchets());
+        assert_eq!(a.take_opened_control(), None);
+    }
+
+    /// A packet repaired after a step goes out under the phase it was sealed
+    /// with: odd steps set the phase bit, even ones do not.
+    #[test]
+    fn sent_wire_counter_keeps_the_phase_each_packet_was_sealed_under() {
+        const CREATED: u64 = 1_000;
+        let (mut a, _b) = ratcheting_pair(CREATED);
+        let interval = ratchet_interval(&a);
+        let last_sent = |a: &mut DataPlane, t: u64| {
+            let _ = data_from(a, t);
+            a.session.send_counter() - 1
+        };
+        for t in 1..4 {
+            let _ = data_from(&mut a, CREATED + t);
+        }
+        let c0 = last_sent(&mut a, CREATED + 4);
+        assert!(c0 > 1);
+        assert_eq!(a.sent_wire_counter(c0), c0, "step 0: no phase bit");
+
+        let _ = a.tick(CREATED + interval);
+        assert_eq!(a.session.send_step(), 1);
+        let c1 = last_sent(&mut a, CREATED + interval + 1);
+        assert_eq!(a.sent_wire_counter(c1), c1 | yip_crypto::PHASE_BIT);
+        assert_eq!(a.sent_wire_counter(c0), c0, "sealed under step 0");
+
+        let _ = a.tick(CREATED + 2 * interval);
+        assert_eq!(a.session.send_step(), 2);
+        let c2 = last_sent(&mut a, CREATED + 2 * interval + 1);
+        assert_eq!(a.sent_wire_counter(c2), c2, "step 2: no phase bit");
+        assert_eq!(
+            a.sent_wire_counter(c1),
+            c1 | yip_crypto::PHASE_BIT,
+            "sealed under step 1"
+        );
     }
 
     /// Two shards sharing one replay window both open the same stepped

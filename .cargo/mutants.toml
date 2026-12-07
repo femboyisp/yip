@@ -330,6 +330,9 @@ exclude_re = [
     "replace > with >= in DaitaEngine::dispatch_events",
     "bin/yipd/src/peer_manager/obf\\.rs:48:.*in PeerManager::deobf_ingress",
     "crates/yip-wire/src/fragment\\.rs:.*replace < with <= in HandshakeReassembler::add_fragment",
+    # A plain counter never has bit 63 set, so `| PHASE_BIT` and `^ PHASE_BIT`
+    # give the same wire counter.
+    "replace \\| with \\^ in DataPlane::sent_wire_counter",
 ]
 
 skip_calls = ["reserve"]
