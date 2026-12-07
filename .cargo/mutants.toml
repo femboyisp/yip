@@ -332,7 +332,7 @@ exclude_re = [
     "crates/yip-wire/src/fragment\\.rs:.*replace < with <= in HandshakeReassembler::add_fragment",
     # A plain counter never has bit 63 set, so `| PHASE_BIT` and `^ PHASE_BIT`
     # give the same wire counter.
-    "replace \\| with \\^ in DataPlane::sent_wire_counter",
+    "replace \\| with \\^ in (DataPlane::sent_wire_counter|open_under_step)",
 ]
 
 skip_calls = ["reserve"]

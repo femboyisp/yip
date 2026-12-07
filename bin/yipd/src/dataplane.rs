@@ -58,6 +58,10 @@ pub(crate) const RATCHET_MS: u64 = 120_000;
 /// How long either side of a step boundary both keys are accepted: the old
 /// one after it, the new one (derived on demand) before it.
 pub(crate) const PHASE_GRACE_MS: u64 = 15_000;
+/// The furthest the keys step: 72-91 days of steps. An epoch is replaced
+/// every 10 minutes long before then; the cap only bounds what a wrong
+/// clock can cost, since each step is one key derivation per chain.
+pub(crate) const MAX_RATCHET_STEP: u64 = 1 << 16;
 /// How many packets from the peer must fail to open, over at least
 /// [`DESYNC_SPAN_MS`] and with none opening between, before a ratcheting
 /// epoch takes its step clock to be out of line with the peer's and asks for
@@ -1071,10 +1075,12 @@ impl DataPlane {
         crate::epoch::rekey_interval_for(RATCHET_MS, self.conn_tag).max(1)
     }
 
-    /// Whole intervals since this epoch began, whether or not the peer steps.
+    /// Whole intervals since this epoch began, whether or not the peer steps,
+    /// up to [`MAX_RATCHET_STEP`].
     fn clock_step(&self, now_ms: u64) -> Option<u64> {
         let created = self.created_ms?;
-        Some(self.ratchet_clock(now_ms).saturating_sub(created) / self.ratchet_interval())
+        let step = self.ratchet_clock(now_ms).saturating_sub(created) / self.ratchet_interval();
+        Some(step.min(MAX_RATCHET_STEP))
     }
 
     /// When step `step` begins.
@@ -4329,6 +4335,20 @@ mod tests {
         assert!(delivers(&mut a, &data_from(&mut b, t), t), "opens");
         assert!(a.peer_ratchets());
         assert_eq!(a.take_opened_control(), None);
+    }
+
+    /// The clock step counts whole intervals, and stops at
+    /// [`MAX_RATCHET_STEP`] however far the clock runs.
+    #[test]
+    fn clock_step_counts_intervals_up_to_the_cap() {
+        const CREATED: u64 = 1_000;
+        let (a, _b) = ratcheting_pair(CREATED);
+        let interval = ratchet_interval(&a);
+        assert_eq!(a.clock_step(CREATED + 3 * interval - 1), Some(2));
+        assert_eq!(a.clock_step(CREATED + 3 * interval), Some(3));
+        let far = CREATED + (MAX_RATCHET_STEP + 5) * interval;
+        assert_eq!(a.clock_step(far), Some(MAX_RATCHET_STEP));
+        assert_eq!(a.clock_step(u64::MAX), Some(MAX_RATCHET_STEP));
     }
 
     /// A packet repaired after a step goes out under the phase it was sealed
