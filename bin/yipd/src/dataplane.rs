@@ -1025,11 +1025,6 @@ impl DataPlane {
         self.caps.ratchets
     }
 
-    /// See [`Self::peer_ratchets`].
-    pub fn set_peer_ratchets(&mut self, ratchets: bool) {
-        self.caps.ratchets = ratchets;
-    }
-
     /// When this epoch began, if it is current.
     #[cfg(test)]
     pub(crate) fn created_ms(&self) -> Option<u64> {
@@ -1206,6 +1201,7 @@ impl DataPlane {
     /// A packet opened under a stepped key: the peer steps its keys, and so
     /// has our `Capabilities`. Step now, tell the peer we have its, and the
     /// other shards that it steps.
+    ///
     /// `step` is the one the packet opened under: the keys go there first,
     /// so that when the clock is one on, that step's key stays as the
     /// previous one for the rest of its packets.
