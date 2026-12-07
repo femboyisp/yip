@@ -187,13 +187,13 @@ impl ControlCodec {
     /// [`Self::mix_into_first_step`]), erasing each key it leaves. Does
     /// nothing if `step` is not ahead.
     pub fn advance_send_to(&mut self, step: u64) {
-        while self.send_step < step {
-            let next = Self::step_from(&self.send_key, self.send_step, self.send_mix.as_ref());
+        for at in self.send_step..step {
+            let next = Self::step_from(&self.send_key, at, self.send_mix.as_ref());
             self.send_key.zeroize();
             self.send_key = next;
-            self.send_step += 1;
             erase(&mut self.send_mix);
         }
+        self.send_step = self.send_step.max(step);
         self.send_cipher = ChaCha20Poly1305Cipher::new(self.send_key);
     }
 
@@ -207,13 +207,13 @@ impl ControlCodec {
         }
         let exactly_one = step == self.recv_step + 1;
         let left = self.recv_key;
-        while self.recv_step < step {
-            let next = Self::step_from(&self.recv_key, self.recv_step, self.recv_mix.as_ref());
+        for at in self.recv_step..step {
+            let next = Self::step_from(&self.recv_key, at, self.recv_mix.as_ref());
             self.recv_key.zeroize();
             self.recv_key = next;
-            self.recv_step += 1;
             erase(&mut self.recv_mix);
         }
+        self.recv_step = step;
         self.recv_cipher = ChaCha20Poly1305Cipher::new(self.recv_key);
         self.drop_previous_recv();
         if exactly_one {
@@ -335,6 +335,46 @@ impl ControlCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn erase_empties_the_slot() {
+        let mut slot = Some([7u8; 32]);
+        erase(&mut slot);
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn step_from_mixes_only_the_first_step() {
+        let key = [1u8; 32];
+        let data = [2u8; 32];
+        assert_eq!(
+            ControlCodec::step_from(&key, 0, Some(&data)),
+            rekey_control_key_mixed(&key, &data)
+        );
+        assert_eq!(
+            ControlCodec::step_from(&key, 1, Some(&data)),
+            rekey_control_key(&key),
+            "a mix key left past step 0 must not be mixed in again"
+        );
+        assert_eq!(
+            ControlCodec::step_from(&key, 0, None),
+            rekey_control_key(&key)
+        );
+    }
+
+    #[test]
+    fn seal_sets_the_phase_bit_on_an_odd_step_even_if_already_set() {
+        let mut codec = ControlCodec::new([3u8; 32], [4u8; 32]);
+        codec.advance_send_to(1);
+        let nonce = 5 | PHASE_BIT;
+        let out = codec.seal(nonce, 1, b"x", 0);
+        let wire = u64::from_le_bytes(out[1..9].try_into().unwrap());
+        assert_eq!(wire, nonce, "an odd step keeps the phase bit set");
+        codec.advance_send_to(2);
+        let out = codec.seal(nonce, 1, b"x", 0);
+        let wire = u64::from_le_bytes(out[1..9].try_into().unwrap());
+        assert_eq!(wire, 5, "an even step clears it");
+    }
 
     #[test]
     fn test_derive_control_keys_properties() {
