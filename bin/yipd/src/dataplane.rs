@@ -168,6 +168,18 @@ pub(crate) const FEEDBACK_LINGER_MS: u64 = 2_000;
 /// Keepalive interval for an idle session: holds NAT and firewall mappings
 /// open (they commonly expire after 30 s or more of silence).
 pub(crate) const IDLE_KEEPALIVE_MS: u64 = 25_000;
+/// With obfuscation on, each idle keepalive interval is drawn from
+/// `MIN_IDLE_KEEPALIVE_MS..=IDLE_KEEPALIVE_MS`, so that keepalives carry no
+/// fixed period for traffic analysis to match. Jittered only downward, to stay
+/// inside the NAT timeouts above.
+const MIN_IDLE_KEEPALIVE_MS: u64 = 20_000;
+
+/// A value drawn uniformly from `lo..=hi` (`lo <= hi`) with the OS RNG.
+fn random_in(lo: u64, hi: u64) -> u64 {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).expect("OS RNG");
+    lo + u64::from_le_bytes(b) % (hi - lo + 1)
+}
 // Minimum interval between gap-triggered immediate loss feedback emissions.
 const MIN_GAP_FEEDBACK_INTERVAL_MS: u64 = 5;
 // The same, when the last emission was full and more losses are waiting.
@@ -440,6 +452,10 @@ pub struct DataPlane {
     /// and is re-rolled after each emission: jittered ±25% when `obf_on`, held at
     /// the constant otherwise (3a's stored-jittered-interval pattern, e.g. `retry_ms`).
     feedback_interval_ms: u64,
+    /// Current idle keepalive interval, in ms: [`IDLE_KEEPALIVE_MS`], re-rolled
+    /// after each idle keepalive into `MIN_IDLE_KEEPALIVE_MS..=IDLE_KEEPALIVE_MS`
+    /// when `obf_on`.
+    keepalive_interval_ms: u64,
     /// Count of ARQ retransmits emitted (for observability / periodic log).
     arq_retx_count: u64,
     /// This shard, and how many there are.
@@ -819,6 +835,7 @@ impl DataPlane {
                 None
             },
             feedback_interval_ms: FEEDBACK_INTERVAL_MS,
+            keepalive_interval_ms: IDLE_KEEPALIVE_MS,
             arq_retx_count: 0,
             shard: (0, 1),
             peer_shards: None,
@@ -1298,7 +1315,7 @@ impl DataPlane {
 
     /// Whether an idle session's keepalive is due.
     fn keepalive_due(&self, now_ms: u64) -> bool {
-        now_ms.saturating_sub(self.last_feedback_ms) >= IDLE_KEEPALIVE_MS
+        now_ms.saturating_sub(self.last_feedback_ms) >= self.keepalive_interval_ms
     }
 
     fn capabilities_resend_due(&self, now_ms: u64) -> bool {
@@ -1306,7 +1323,7 @@ impl DataPlane {
             && self.caps_sends <= CAPS_RESENDS
             && self
                 .caps_sent_ms
-                .is_none_or(|at| now_ms.saturating_sub(at) >= IDLE_KEEPALIVE_MS)
+                .is_none_or(|at| now_ms.saturating_sub(at) >= self.keepalive_interval_ms)
     }
 
     /// Whether this shard should tell the peer how many there are.
@@ -2311,7 +2328,7 @@ impl DataPlane {
 
         // ── periodic feedback emission ─────────────────────────────────────────
         let since_feedback = now_ms.saturating_sub(self.last_feedback_ms);
-        let quiet = !self.is_active(now_ms) && since_feedback < IDLE_KEEPALIVE_MS;
+        let quiet = !self.is_active(now_ms) && since_feedback < self.keepalive_interval_ms;
         if since_feedback < self.feedback_interval_ms || quiet {
             // Check if PLPMTUD has an in-band probe to emit between feedback ticks
             if let Some((probe_id, target_symbol_size, pad_len)) = self.plpmtu.on_tick(now_ms) {
@@ -2416,6 +2433,11 @@ impl DataPlane {
         } else {
             FEEDBACK_INTERVAL_MS
         };
+        // An idle session's feedback is its keepalive: re-roll the next one's
+        // interval (see `MIN_IDLE_KEEPALIVE_MS`).
+        if self.obf_on && !self.is_active(now_ms) {
+            self.keepalive_interval_ms = random_in(MIN_IDLE_KEEPALIVE_MS, IDLE_KEEPALIVE_MS);
+        }
 
         self.gap_feedback_interval_ms = MIN_BACKLOG_FEEDBACK_INTERVAL_MS;
         let mut built = 0;
@@ -2996,6 +3018,59 @@ mod tests {
             emissions, 5,
             "expected 5 obf-off feedback emissions at the exact 30 ms cadence"
         );
+    }
+
+    /// The times an idle `b` sends a keepalive (a small control packet; MTU
+    /// probes are padded to 1,000 bytes or more) over `ms`, ticked every 10 ms.
+    fn idle_keepalive_times(b: &mut DataPlane, ms: u64) -> Vec<u64> {
+        let start = FEEDBACK_LINGER_MS + 1;
+        let mut times = Vec::new();
+        let mut t = start;
+        while t < start + ms {
+            if b.tick(t)
+                .is_some_and(|out| out.iter().any(|d| d.bytes.len() < 1_000))
+            {
+                times.push(t);
+            }
+            t += 10;
+        }
+        times
+    }
+
+    /// With obf on, an idle session's keepalives come 20-25 s apart, re-rolled
+    /// after each, so they carry no fixed period. Never later than 25 s: NAT
+    /// mappings commonly expire after 30 s of silence.
+    #[test]
+    fn idle_keepalive_jitters_down_when_obf_on() {
+        let (_a, mut b) = dataplane_pair(TunnelMode::L3Tun, true);
+        let times = idle_keepalive_times(&mut b, 12 * IDLE_KEEPALIVE_MS);
+        let gaps: Vec<u64> = times.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps.len() >= 10, "too few keepalives: {times:?}");
+        for &gap in &gaps {
+            assert!(
+                (MIN_IDLE_KEEPALIVE_MS..IDLE_KEEPALIVE_MS + 10).contains(&gap),
+                "keepalive gap {gap} out of 20-25 s"
+            );
+        }
+        let distinct: std::collections::HashSet<_> = gaps.iter().collect();
+        assert!(distinct.len() > 1, "keepalive gaps never vary: {gaps:?}");
+    }
+
+    #[test]
+    fn random_in_draws_every_value_of_the_range_and_nothing_else() {
+        assert_eq!(random_in(5, 5), 5);
+        let drawn: std::collections::HashSet<u64> = (0..200).map(|_| random_in(1, 2)).collect();
+        assert_eq!(drawn, [1, 2].into_iter().collect());
+    }
+
+    /// With obf off, keepalives stay exactly `IDLE_KEEPALIVE_MS` apart.
+    #[test]
+    fn idle_keepalive_stays_exact_when_obf_off() {
+        let (_a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let times = idle_keepalive_times(&mut b, 5 * IDLE_KEEPALIVE_MS);
+        let gaps: Vec<u64> = times.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps.len() >= 3, "too few keepalives: {times:?}");
+        assert!(gaps.iter().all(|&g| g == IDLE_KEEPALIVE_MS), "{gaps:?}");
     }
 
     fn test_established() -> Established {
