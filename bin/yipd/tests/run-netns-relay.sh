@@ -25,6 +25,13 @@
 # lookup->punch-attempt->escalate->relay-handshake) AND the server's final
 # `relay-forwarded=<N>` (grepped from its stderr log) has N>0 — proving the
 # BLIND RELAY, not a direct/punched path, carried the traffic.
+#
+# RDV_TARGET=far (#394): each peer instead targets R's address on the OTHER
+# subnet (reached through its default route), and drops any inbound UDP that
+# is not a reply to a flow it started, as a NAT does. R, bound to 0.0.0.0,
+# must then answer from the address each peer targeted: a reply from the
+# address the kernel picks for the route back (the near one) is dropped, and
+# the peer never registers.
 set -euo pipefail
 
 YIPD="${1:?Usage: $0 <yipd-binary> <yip-rendezvous-binary>}"
@@ -43,6 +50,14 @@ IP_R_A="10.70.0.1"   # R's address on A's subnet
 IP_B="10.71.0.2"
 IP_R_B="10.71.0.1"   # R's address on B's subnet
 PREFIX="24"
+
+# The rendezvous address each peer targets: R's address on its own subnet,
+# or with RDV_TARGET=far the one on the other.
+case "${RDV_TARGET:-near}" in
+    near) RDV_FOR_A="$IP_R_A"; RDV_FOR_B="$IP_R_B" ;;
+    far)  RDV_FOR_A="$IP_R_B"; RDV_FOR_B="$IP_R_A" ;;
+    *) echo "RDV_TARGET must be near or far" >&2; exit 2 ;;
+esac
 
 PORT_A="443"
 PORT_B="443"
@@ -96,7 +111,7 @@ local_public=${PUB_A}
 listen=${IP_A}:${PORT_A}
 device=${TUN_DEV}
 device_kind=tun
-rendezvous=${IP_R_A}:${RDV_PORT}
+rendezvous=${RDV_FOR_A}:${RDV_PORT}
 [peer]
 public_key=${PUB_B}
 pq_public_key=${PQ_PUB_B}
@@ -110,7 +125,7 @@ local_public=${PUB_B}
 listen=${IP_B}:${PORT_B}
 device=${TUN_DEV}
 device_kind=tun
-rendezvous=${IP_R_B}:${RDV_PORT}
+rendezvous=${RDV_FOR_B}:${RDV_PORT}
 [peer]
 public_key=${PUB_A}
 pq_public_key=${PQ_PUB_A}
@@ -158,6 +173,15 @@ ip netns exec "$NS_B" ip route add default via "$IP_R_B" dev "$VETH_B_N"
 # already defaults to this, but the isolation invariant this whole test rests
 # on deserves to be asserted, not assumed).
 ip netns exec "$NS_R" sysctl -q -w net.ipv4.ip_forward=0
+
+if [ "${RDV_TARGET:-near}" = far ]; then
+    command -v iptables >/dev/null 2>&1 || { echo "[error] RDV_TARGET=far needs iptables"; exit 1; }
+    echo "[setup] A and B accept only UDP replies to flows they started (NAT-like)"
+    for ns in "$NS_A" "$NS_B"; do
+        ip netns exec "$ns" iptables -A INPUT -p udp -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        ip netns exec "$ns" iptables -A INPUT -p udp -j DROP
+    done
+fi
 ip netns exec "$NS_R" sysctl -q -w net.ipv4.conf.all.forwarding=0
 
 # ── 4. start yip-rendezvous in R, bound on both subnets ───────────────────────

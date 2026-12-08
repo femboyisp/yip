@@ -313,6 +313,19 @@ jobs:
             exit 1
           fi
 
+      - name: Run the relay money test with a two-address server, near and far (#394)
+        # run-netns-relay.sh: A and B reach each other only through R's blind
+        # relay; R holds an address on each subnet and binds 0.0.0.0.
+        # RDV_TARGET=far has each peer target R's address on the OTHER subnet
+        # and drop UDP that is not a reply to its own flows (as a NAT does), so
+        # R must answer, and relay, from the address each peer sent to.
+        run: |
+          for target in near far; do
+            sudo env RDV_TARGET="$target" bash bin/yipd/tests/run-netns-relay.sh \
+              "$(pwd)/target/release/yipd" \
+              "$(pwd)/target/debug/yip-rendezvous"
+          done
+
       - name: Run the rekey.91 relay-forced money test under sudo (poll driver)
         # run-netns-rekey-relay.sh: the run-netns-relay.sh RELAY-FORCED
         # topology (A/B mutually unreachable except via R's blind relay)
