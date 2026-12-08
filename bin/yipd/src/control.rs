@@ -822,9 +822,11 @@ fn handle_client(
         let read = (&mut reader)
             .take(u64::try_from(room).unwrap_or(u64::MAX))
             .read_until(b'\n', &mut line);
-        let got_line = match read {
-            Ok(0) if line.is_empty() => break,
-            Ok(_) => true,
+        // At EOF a request held from before a wake-up is still answered;
+        // then the connection ends.
+        let (got_line, eof) = match read {
+            Ok(0) => (!line.is_empty(), true),
+            Ok(_) => (true, false),
             Err(e)
                 if session.subscription.is_some()
                     && matches!(
@@ -832,7 +834,7 @@ fn handle_client(
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) =>
             {
-                false
+                (false, false)
             }
             Err(_) => break,
         };
@@ -867,6 +869,9 @@ fn handle_client(
                     break;
                 }
             }
+        }
+        if eof {
+            break;
         }
         if let Some(frame) = session.frame_if_due(Instant::now()) {
             if writer

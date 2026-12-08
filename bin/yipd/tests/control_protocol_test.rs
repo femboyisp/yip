@@ -251,6 +251,38 @@ fn a_request_without_a_newline_is_answered_at_eof() {
     assert!(out.contains(r#""protocol_version":1"#), "{out}");
 }
 
+/// A subscribed connection wakes for frames while a request is still
+/// arriving; the part read so far is kept, and answered if the client then
+/// closes its side.
+#[test]
+fn a_partial_request_survives_wake_ups_and_is_answered_at_eof() {
+    use std::io::Read;
+    let (mut pm, path) = daemon("partial-eof");
+    let mut c = Client::connect(&path);
+    c.ask(&mut pm, &hello(1, 1));
+    c.send(&subscribe(100, false));
+    // All of it but the newline, then wake-ups, then EOF with nothing new.
+    c.writer
+        .write_all(br#"{"cmd":"hello","min_version":1,"max_version":1}"#)
+        .expect("write");
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    c.writer
+        .shutdown(std::net::Shutdown::Write)
+        .expect("shutdown");
+    c.reader
+        .get_ref()
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .expect("timeout");
+    let mut out = String::new();
+    c.reader
+        .read_to_string(&mut out)
+        .expect("the daemon answers and closes within 3 s");
+    assert!(
+        out.contains(r#""protocol_version":1"#),
+        "the joined request is answered: {out}"
+    );
+}
+
 /// Without a subscription, a connection that sends nothing is closed after
 /// the 5 s timeout.
 #[test]
