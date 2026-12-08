@@ -321,10 +321,26 @@ fn a_subscriber_that_stops_reading_is_dropped() {
         .get_ref()
         .set_read_timeout(Some(std::time::Duration::from_secs(3)))
         .expect("timeout");
+    // What was buffered drains, then EOF, within 3 s; a daemon still
+    // writing frames never gets there.
     let mut rest = Vec::new();
-    c.reader
-        .read_to_end(&mut rest)
-        .expect("the daemon closed the connection: what was buffered drains, then EOF");
+    let mut buf = vec![0u8; 1 << 16];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "still open after the stall: {} bytes more",
+            rest.len()
+        );
+        match c
+            .reader
+            .read(&mut buf)
+            .expect("the daemon closed the connection")
+        {
+            0 => break,
+            n => rest.extend_from_slice(&buf[..n]),
+        }
+    }
     assert!(
         rest.split(|b| *b == b'\n').count() < 5,
         "no stream of frames after the stall: {} bytes",
