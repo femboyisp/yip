@@ -2297,6 +2297,16 @@ impl PeerManager {
                 "cannot change local_public identity via dynamic reload (restart required)".into(),
             );
         }
+        if self
+            .control
+            .as_ref()
+            .is_some_and(|c| c.roles() != &new_config.control_roles)
+        {
+            return Err(
+                "cannot change control_read, control_operate or control_admin via dynamic reload (restart required)"
+                    .into(),
+            );
+        }
         if new_config.local_private != self.local_priv {
             return Err(
                 "cannot change local_private key via dynamic reload (restart required)".into(),

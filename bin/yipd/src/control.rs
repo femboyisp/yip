@@ -281,6 +281,7 @@ pub struct ControlHandle {
     rx: Receiver<ControlRequest>,
     _worker: JoinHandle<()>,
     socket_path: PathBuf,
+    roles: ControlRolesSpec,
 }
 
 impl ControlHandle {
@@ -327,7 +328,9 @@ impl ControlHandle {
             let _ = std::fs::create_dir_all(parent);
         }
 
-        let listener = UnixListener::bind(&path)?;
+        // Bind owner-only, so the socket is never open wider than its final
+        // mode, even for a moment before the chmod below.
+        let listener = yip_io::with_umask(0o177, || UnixListener::bind(&path))?;
         listener.set_nonblocking(false)?;
 
         let control_gid = access.group.as_deref().and_then(|name| {
@@ -346,11 +349,12 @@ impl ControlHandle {
                 }
             }
         });
+        let roles_spec = roles.clone();
         let roles = std::sync::Arc::new(ControlRoles::resolve(roles, access));
         let mode = match (access.mode, control_gid) {
             (Some(mode), Some(_)) => mode,
-            // Without the control group, no group access at all.
-            (Some(mode), None) => mode & !0o070,
+            // Without the control group, owner-only whatever was asked.
+            (Some(mode), None) => mode & 0o700,
             (None, Some(_)) => 0o660,
             (None, None) => 0o600,
         };
@@ -369,7 +373,13 @@ impl ControlHandle {
             rx,
             _worker: worker,
             socket_path,
+            roles: roles_spec,
         })
+    }
+
+    /// The roles the socket was bound with; `reload` cannot change them.
+    pub fn roles(&self) -> &ControlRolesSpec {
+        &self.roles
     }
 
     /// Try to receive the next pending control request without blocking.
@@ -564,13 +574,31 @@ fn run_listener(
     req_tx: Sender<ControlRequest>,
     roles: std::sync::Arc<ControlRoles>,
 ) {
+    let daemon_uid = yip_io::get_current_uid();
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
             break;
         };
-        let prev = ACTIVE_CLIENTS.fetch_add(1, Ordering::SeqCst);
-        if prev >= MAX_CONCURRENT_CLIENTS {
-            ACTIVE_CLIENTS.fetch_sub(1, Ordering::SeqCst);
+        // Credentials are read on Linux only; elsewhere every peer is refused.
+        #[cfg(target_os = "linux")]
+        let cred = yip_io::get_unix_peer_cred(&stream).ok();
+        #[cfg(not(target_os = "linux"))]
+        let cred: Option<yip_io::PeerCred> = None;
+        let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
+        let Some(grant) = roles.grant(cred.as_ref(), daemon_uid) else {
+            let mut writer = stream;
+            let _ = send_response(
+                &mut writer,
+                &ControlResponse::err_with(
+                    ErrorCode::Forbidden,
+                    "permission denied: no control role (control_read, control_operate, control_admin) includes you",
+                ),
+            );
+            continue;
+        };
+        let uid = cred.as_ref().map_or(0, |c| c.uid);
+
+        let Some(slot) = ClientSlot::take(uid, grant) else {
             let mut writer = stream;
             let err_resp = ControlResponse::err_with(
                 ErrorCode::Busy,
@@ -578,28 +606,86 @@ fn run_listener(
             );
             let _ = send_response(&mut writer, &err_resp);
             continue;
-        }
+        };
 
         let tx = req_tx.clone();
-        let roles = roles.clone();
         thread::spawn(move || {
-            struct ActiveGuard;
-            impl Drop for ActiveGuard {
-                fn drop(&mut self) {
-                    ACTIVE_CLIENTS.fetch_sub(1, Ordering::SeqCst);
+            let _slot = slot;
+            handle_client(stream, tx, grant);
+        });
+    }
+}
+
+/// Connection slots kept for root and the daemon's own user, so other
+/// users holding every other slot cannot lock them out.
+pub const RESERVED_OWNER_CLIENTS: usize = 8;
+
+/// Further slots kept for the operate and admin roles, so read-only
+/// connections cannot lock them out.
+pub const RESERVED_OPERATOR_CLIENTS: usize = 8;
+
+/// The most connections one user other than root or the daemon's own may
+/// hold at once.
+pub const MAX_CLIENTS_PER_UID: usize = 16;
+
+/// Connections held per uid (not counting root and the daemon's user).
+static CLIENTS_BY_UID: std::sync::Mutex<std::collections::BTreeMap<u32, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Whether one more connection fits for a peer granted `grant`: `active`
+/// connections in all, `mine` of them this user's.
+fn may_open(active: usize, mine: usize, grant: Grant) -> bool {
+    if grant.owner {
+        return active < MAX_CONCURRENT_CLIENTS;
+    }
+    let kept = match grant.tier {
+        ControlTier::Read => RESERVED_OWNER_CLIENTS + RESERVED_OPERATOR_CLIENTS,
+        ControlTier::Operate | ControlTier::Admin => RESERVED_OWNER_CLIENTS,
+    };
+    active < MAX_CONCURRENT_CLIENTS - kept && mine < MAX_CLIENTS_PER_UID
+}
+
+/// A held connection slot, given back when dropped.
+struct ClientSlot {
+    /// The uid it counts against; `None` for root and the daemon's user.
+    uid: Option<u32>,
+}
+
+impl ClientSlot {
+    fn take(uid: u32, grant: Grant) -> Option<Self> {
+        let counted = (!grant.owner).then_some(uid);
+        let mut by_uid = CLIENTS_BY_UID.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = counted.map_or(0, |u| by_uid.get(&u).copied().unwrap_or(0));
+        if !may_open(ACTIVE_CLIENTS.load(Ordering::SeqCst), mine, grant) {
+            return None;
+        }
+        ACTIVE_CLIENTS.fetch_add(1, Ordering::SeqCst);
+        if let Some(u) = counted {
+            *by_uid.entry(u).or_insert(0) += 1;
+        }
+        Some(Self { uid: counted })
+    }
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        let mut by_uid = CLIENTS_BY_UID.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(u) = self.uid {
+            if let Some(n) = by_uid.get_mut(&u) {
+                *n -= 1;
+                if *n == 0 {
+                    by_uid.remove(&u);
                 }
             }
-            let _guard = ActiveGuard;
-
-            handle_client(stream, tx, &roles);
-        });
+        }
+        ACTIVE_CLIENTS.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 /// Read newline-delimited JSON commands from a client connection and write
 /// responses. A connection starts at protocol version 0 (unversioned) and
 /// moves to the version a `hello` settles on; it can say `hello` again.
-fn handle_client(stream: UnixStream, req_tx: Sender<ControlRequest>, roles: &ControlRoles) {
+fn handle_client(stream: UnixStream, req_tx: Sender<ControlRequest>, grant: Grant) {
     let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
 
@@ -607,23 +693,6 @@ fn handle_client(stream: UnixStream, req_tx: Sender<ControlRequest>, roles: &Con
         return;
     };
     let mut writer = stream;
-
-    // Credentials are read on Linux only; elsewhere every peer is refused.
-    #[cfg(target_os = "linux")]
-    let cred = yip_io::get_unix_peer_cred(&writer).ok();
-    #[cfg(not(target_os = "linux"))]
-    let cred: Option<yip_io::PeerCred> = None;
-    let daemon_uid = yip_io::get_current_uid();
-    let Some(grant) = roles.grant(cred.as_ref(), daemon_uid) else {
-        let _ = send_response(
-            &mut writer,
-            &ControlResponse::err_with(
-                ErrorCode::Forbidden,
-                "permission denied: no control role (control_read, control_operate, control_admin) includes you",
-            ),
-        );
-        return;
-    };
 
     let mut version = 0u32;
     let mut line = String::new();
@@ -2853,6 +2922,67 @@ mod tests {
                 gids: vec![9]
             }
         );
+    }
+
+    /// Others leave root and the daemon's user their reserved slots, read
+    /// leaves operate and admin theirs, and no one other user holds more
+    /// than their share.
+    #[test]
+    fn connection_slots_are_kept_for_higher_roles_and_shared_out() {
+        use super::{
+            may_open, Grant, MAX_CLIENTS_PER_UID as PER_UID, MAX_CONCURRENT_CLIENTS as MAX,
+            RESERVED_OPERATOR_CLIENTS as OPS, RESERVED_OWNER_CLIENTS as OWNERS,
+        };
+        use yip_proto::control::ControlTier::{Admin, Operate, Read};
+        let g = |tier, owner| Grant { tier, owner };
+        let edge = |grant, limit: usize| {
+            assert!(may_open(limit - 1, 0, grant), "{grant:?} below {limit}");
+            assert!(!may_open(limit, 0, grant), "{grant:?} at {limit}");
+        };
+        edge(g(Admin, true), MAX);
+        edge(g(Admin, false), MAX - OWNERS);
+        edge(g(Operate, false), MAX - OWNERS);
+        edge(g(Read, false), MAX - OWNERS - OPS);
+        for grant in [g(Read, false), g(Operate, false), g(Admin, false)] {
+            assert!(may_open(0, PER_UID - 1, grant));
+            assert!(
+                !may_open(0, PER_UID, grant),
+                "{grant:?} over the per-user cap"
+            );
+        }
+        assert!(
+            may_open(0, PER_UID, g(Admin, true)),
+            "owners have no per-user cap"
+        );
+    }
+
+    #[test]
+    fn a_slot_counts_against_its_user_until_dropped() {
+        use super::{ClientSlot, Grant, CLIENTS_BY_UID, MAX_CLIENTS_PER_UID};
+        use yip_proto::control::ControlTier::{Admin, Read};
+        let uid = 4_000_000_123;
+        let (reader, owner) = (
+            Grant {
+                tier: Read,
+                owner: false,
+            },
+            Grant {
+                tier: Admin,
+                owner: true,
+            },
+        );
+        let held = |u| CLIENTS_BY_UID.lock().unwrap().get(&u).copied().unwrap_or(0);
+        let slots: Vec<_> = (0..MAX_CLIENTS_PER_UID)
+            .map(|_| ClientSlot::take(uid, reader).expect("a slot"))
+            .collect();
+        assert_eq!(held(uid), MAX_CLIENTS_PER_UID);
+        assert!(ClientSlot::take(uid, reader).is_none(), "over the cap");
+        let mine = ClientSlot::take(uid, owner).expect("an owner is not capped");
+        assert_eq!(held(uid), MAX_CLIENTS_PER_UID, "an owner is not counted");
+        drop(mine);
+        drop(slots);
+        assert_eq!(held(uid), 0);
+        assert!(!CLIENTS_BY_UID.lock().unwrap().contains_key(&uid));
     }
 
     #[test]

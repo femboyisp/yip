@@ -218,14 +218,15 @@ fn the_socket_is_open_only_to_its_owner_and_the_control_group() {
     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     drop(h);
 
-    // An explicit mode keeps no group bits without the control group.
+    // Without the control group the socket is owner-only, whatever mode
+    // was asked for.
     let wide = SocketAccess {
         group: None,
         mode: Some(0o666),
     };
     let h = ControlHandle::bind_with(&path, &wide).expect("bind");
     let meta = std::fs::metadata(&path).expect("stat");
-    assert_eq!(meta.permissions().mode() & 0o777, 0o606);
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     drop(h);
 }
 
@@ -278,7 +279,7 @@ fn an_outsider_gets_eacces_and_then_forbidden() {
     drop(h);
 
     let open = SocketAccess {
-        group: None,
+        group: Some("root".into()),
         mode: Some(0o666),
     };
     let h = ControlHandle::bind_with(&path, &open).expect("bind");

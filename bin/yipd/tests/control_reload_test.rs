@@ -708,3 +708,50 @@ fn test_reload_config_alias_collision_preserves_dynamic_peer() {
     assert_eq!(pm.find_peer_by_alias("primary-gateway"), Some(1));
     std::fs::remove_file(&cfg_path).ok();
 }
+
+/// The control roles are fixed at startup: a reload that changes them is
+/// refused, so revoking a role never silently fails to take effect.
+#[test]
+fn reload_refuses_to_change_the_control_roles() {
+    let id = format!("roles_{}", std::process::id());
+    let socket_path = format!("/tmp/test_control_{id}.sock");
+    let config_path = format!("/tmp/test_config_{id}.conf");
+    let kp = yip_crypto::generate_keypair();
+    let peer = yip_crypto::generate_keypair();
+    let text = |roles: &str| {
+        format!(
+            "local_private = {}\nlocal_public = {}\ndevice = yip-test0\n{roles}[peer]\npublic_key = {}\n",
+            hex_encode(&kp.private),
+            hex_encode(&kp.public),
+            hex_encode(&peer.public),
+        )
+    };
+    let start = text("control_admin = uid:1001\n");
+    std::fs::write(&config_path, &start).unwrap();
+    let cfg = Config::parse(&start).unwrap();
+    let mut pm = PeerManager::new(
+        cfg.local_private,
+        cfg.local_public,
+        &cfg.peers,
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    pm.set_config_path(Some(PathBuf::from(&config_path)));
+    let handle = ControlHandle::bind_configured(&socket_path, &cfg.control_roles).unwrap();
+    pm.set_control(Some(handle), cfg.device.clone(), std::time::Instant::now());
+
+    assert!(pm.reload_config(None).is_ok(), "same roles reload");
+    std::fs::write(&config_path, text("")).unwrap();
+    let err = pm
+        .reload_config(None)
+        .expect_err("a role change is refused");
+    assert!(
+        err.contains("control_admin") && err.contains("restart"),
+        "{err}"
+    );
+
+    drop(pm);
+    let _ = std::fs::remove_file(&config_path);
+}
