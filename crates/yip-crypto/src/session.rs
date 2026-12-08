@@ -1221,6 +1221,18 @@ mod layout_tests {
         assert_eq!(replay.heap_bytes(), classes);
     }
 
+    /// A class whose window moved to the heap adds that window's bytes.
+    #[test]
+    fn shared_replay_counts_a_class_window_on_the_heap() {
+        let replay = SharedReplay::new();
+        let classes = REPLAY_CLASSES as usize * std::mem::size_of::<ReplayClass>();
+        SharedReplay::lock(&replay.classes[0]).promote_to_high_throughput();
+        assert_eq!(
+            replay.heap_bytes(),
+            classes + REPLAY_WORDS_HIGH_THROUGHPUT * 8
+        );
+    }
+
     #[test]
     fn heap_bytes_counts_a_boxed_bitmap() {
         let w = ReplayWindow::new_with_profile(ReplayProfile::Standard);
