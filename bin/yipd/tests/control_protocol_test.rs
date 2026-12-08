@@ -14,12 +14,26 @@ fn socket_path(name: &str) -> String {
 }
 
 fn daemon(name: &str) -> (PeerManager, String) {
+    daemon_with_peers(name, &[])
+}
+
+fn one_peer() -> Vec<yipd::config::PeerConfig> {
+    vec![yipd::config::PeerConfig {
+        public_key: [1u8; 32],
+        endpoint: Some("10.0.0.1:1000".parse().unwrap()),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    }]
+}
+
+fn daemon_with_peers(name: &str, peers: &[yipd::config::PeerConfig]) -> (PeerManager, String) {
     let path = socket_path(name);
     let kp = yip_crypto::generate_keypair();
     let mut pm = PeerManager::new(
         kp.private,
         kp.public,
-        &[],
+        peers,
         yipd::mode::TunnelMode::L3Tun,
         None,
         None,
@@ -63,6 +77,123 @@ impl Client {
 
     fn ask(&mut self, pm: &mut PeerManager, req: &Value) -> Value {
         self.ask_raw(pm, &req.to_string())
+    }
+
+    fn send(&mut self, req: &Value) {
+        self.writer
+            .write_all(format!("{req}\n").as_bytes())
+            .expect("write");
+    }
+
+    /// Every message that arrives within `for_ms`, driving the event loop.
+    fn collect(&mut self, pm: &mut PeerManager, for_ms: u64) -> Vec<Value> {
+        let stream = self.reader.get_ref();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_millis(2)))
+            .expect("timeout");
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(for_ms);
+        let (mut out, mut buf) = (Vec::new(), Vec::new());
+        while std::time::Instant::now() < end {
+            let _ = pm.tick(1_000);
+            match self.reader.read_until(b'\n', &mut buf) {
+                Ok(n) if n > 0 && buf.ends_with(b"\n") => {
+                    out.push(serde_json::from_slice(&buf).expect("JSON"));
+                    buf.clear();
+                }
+                _ => {}
+            }
+        }
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("timeout");
+        out
+    }
+}
+
+fn frames(msgs: &[Value]) -> Vec<&Value> {
+    msgs.iter()
+        .filter(|m| m.get("telemetry").is_some())
+        .collect()
+}
+
+fn subscribe(interval_ms: u64, peers: bool) -> Value {
+    json!({"cmd": "subscribe", "interval_ms": interval_ms, "peers": peers})
+}
+
+/// A subscription needs version 1 and a sane interval.
+#[test]
+fn subscribing_needs_version_1_and_an_interval_in_range() {
+    let (mut pm, path) = daemon("sub-refused");
+    let mut c = Client::connect(&path);
+    let r = c.ask(&mut pm, &subscribe(1000, true));
+    assert_eq!(r["code"], "invalid_request", "version 0: {r}");
+    c.ask(&mut pm, &hello(1, 1));
+    for ms in [0, 99, 3_600_001] {
+        let r = c.ask(&mut pm, &subscribe(ms, true));
+        assert_eq!(r["code"], "invalid_request", "{ms} ms: {r}");
+    }
+    let r = c.ask(&mut pm, &subscribe(3_600_000, true));
+    assert_eq!(r["ok"], true, "{r}");
+}
+
+/// Frames come about once per interval, numbered from 0, with the counters
+/// and every peer; other replies interleave; `unsubscribe` stops them.
+#[test]
+fn a_subscription_streams_numbered_frames_until_unsubscribed() {
+    let (mut pm, path) = daemon_with_peers("sub-stream", &one_peer());
+    let mut c = Client::connect(&path);
+    c.ask(&mut pm, &hello(1, 1));
+    c.send(&subscribe(100, true));
+    let msgs = c.collect(&mut pm, 1_050);
+    assert_eq!(msgs[0]["ok"], true, "the ack first: {}", msgs[0]);
+    assert!(msgs[0].get("telemetry").is_none());
+    let fs = frames(&msgs);
+    assert!(
+        (8..=13).contains(&fs.len()),
+        "about 11 frames in 1.05 s: {}",
+        fs.len()
+    );
+    for (i, f) in fs.iter().enumerate() {
+        assert_eq!(f["telemetry"]["seq"], i, "numbered from 0");
+        assert!(f["telemetry"]["snapshot"]["uptime_seconds"].is_u64());
+        assert_eq!(f["telemetry"]["peers"].as_array().map(Vec::len), Some(1));
+    }
+
+    // A command mid-stream is answered among the frames.
+    c.send(&json!({"cmd": "status"}));
+    let msgs = c.collect(&mut pm, 300);
+    let replies: Vec<_> = msgs
+        .iter()
+        .filter(|m| m.get("telemetry").is_none())
+        .collect();
+    assert_eq!(replies.len(), 1, "{msgs:?}");
+    assert_eq!(replies[0]["peers_count"], 1);
+    assert!(!frames(&msgs).is_empty(), "the stream goes on");
+
+    c.send(&json!({"cmd": "unsubscribe"}));
+    let msgs = c.collect(&mut pm, 200);
+    let ack = msgs
+        .iter()
+        .position(|m| m["message"] == "unsubscribed")
+        .expect("unsubscribe acked");
+    assert!(frames(&msgs[ack..]).is_empty(), "no frames after the ack");
+    assert!(frames(&c.collect(&mut pm, 400)).is_empty(), "nor later");
+}
+
+/// `peers: false` leaves the per-peer stats out.
+#[test]
+fn frames_can_leave_out_the_peers() {
+    let (mut pm, path) = daemon_with_peers("sub-nopeers", &one_peer());
+    let mut c = Client::connect(&path);
+    c.ask(&mut pm, &hello(1, 1));
+    c.send(&subscribe(100, false));
+    let msgs = c.collect(&mut pm, 350);
+    let fs = frames(&msgs);
+    assert!(!fs.is_empty());
+    for f in fs {
+        assert!(f["telemetry"].get("peers").is_none(), "{f}");
+        assert!(f["telemetry"]["snapshot"].is_object());
     }
 }
 

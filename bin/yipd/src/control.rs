@@ -474,16 +474,40 @@ fn handle_client(stream: UnixStream, req_tx: Sender<ControlRequest>, control_gid
         return;
     }
 
-    let mut version = 0u32;
-    let mut line = String::new();
+    let mut session = Session {
+        version: 0,
+        privileged,
+        subscription: None,
+    };
+    // Bytes of the request being read; kept across read timeouts, which a
+    // subscription uses to wake for its next frame.
+    let mut line: Vec<u8> = Vec::new();
     loop {
-        line.clear();
-        let mut take_reader = (&mut reader).take((MAX_REQUEST_LINE_BYTES + 1) as u64);
-        let n = match take_reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
+        let wait = session.subscription.as_ref().map_or(CLIENT_TIMEOUT, |s| {
+            s.next
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1))
+        });
+        let _ = reader.get_ref().set_read_timeout(Some(wait));
+        let room = (MAX_REQUEST_LINE_BYTES + 1).saturating_sub(line.len());
+        let read = (&mut reader)
+            .take(u64::try_from(room).unwrap_or(u64::MAX))
+            .read_until(b'\n', &mut line);
+        let got_line = match read {
+            Ok(0) if line.is_empty() => break,
+            Ok(_) => true,
+            Err(e)
+                if session.subscription.is_some()
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+            {
+                false
+            }
+            Err(_) => break,
         };
-        if n > MAX_REQUEST_LINE_BYTES {
+        if line.len() > MAX_REQUEST_LINE_BYTES {
             let _ = send_response(
                 &mut writer,
                 &ControlResponse::err_with(
@@ -493,23 +517,80 @@ fn handle_client(stream: UnixStream, req_tx: Sender<ControlRequest>, control_gid
             );
             break;
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+        if got_line {
+            let request = std::mem::take(&mut line);
+            let resp = match std::str::from_utf8(&request) {
+                Err(_) => Some(ControlResponse::err_with(
+                    ErrorCode::InvalidRequest,
+                    "a request is UTF-8 JSON",
+                )),
+                Ok(text) if text.trim().is_empty() => None,
+                Ok(text) => match session.answer(text.trim(), &req_tx) {
+                    Ok(resp) => Some(resp),
+                    Err((code, msg)) => {
+                        let _ = send_response(&mut writer, &ControlResponse::err_with(code, msg));
+                        break;
+                    }
+                },
+            };
+            if let Some(resp) = resp {
+                if send_response(&mut writer, &resp).is_err() {
+                    break;
+                }
+            }
         }
-        let resp = match parse_command(trimmed) {
-            Err((code, msg)) => ControlResponse::err_with(code, msg),
-            Ok(ControlCmd::Hello {
+        if let Some(frame) = session.frame_if_due(&req_tx, Instant::now()) {
+            let stop = frame.is_err();
+            let resp = frame.unwrap_or_else(|(code, msg)| ControlResponse::err_with(code, msg));
+            if send_response(&mut writer, &resp).is_err() || stop {
+                break;
+            }
+        }
+    }
+}
+
+/// One connection's protocol state.
+struct Session {
+    /// The negotiated protocol version; 0 until a `hello`.
+    version: u32,
+    /// Whether the peer may run privileged commands.
+    privileged: bool,
+    subscription: Option<Subscription>,
+}
+
+/// A telemetry stream: a frame every `interval`, the next one at `next`.
+struct Subscription {
+    interval: Duration,
+    peers: bool,
+    next: Instant,
+    seq: u64,
+}
+
+impl Session {
+    /// Answer one request. `Err` is a refusal after which the connection
+    /// closes (the event loop is gone).
+    fn answer(
+        &mut self,
+        line: &str,
+        req_tx: &Sender<ControlRequest>,
+    ) -> Result<ControlResponse, Refusal> {
+        let refused = |(code, msg): Refusal| ControlResponse::err_with(code, msg);
+        let cmd = match parse_command(line) {
+            Ok(cmd) => cmd,
+            Err(refusal) => return Ok(refused(refusal)),
+        };
+        Ok(match cmd {
+            ControlCmd::Hello {
                 min_version,
                 max_version,
-            }) => {
+            } => {
                 let client = VersionRange {
                     min_version,
                     max_version,
                 };
                 match VersionRange::SUPPORTED.negotiate(client) {
                     Some(v) => {
-                        version = v;
+                        self.version = v;
                         ControlResponse::Hello {
                             ok: true,
                             protocol_version: v,
@@ -519,24 +600,83 @@ fn handle_client(stream: UnixStream, req_tx: Sender<ControlRequest>, control_gid
                     None => ControlResponse::unsupported_version(client),
                 }
             }
-            Ok(cmd) if cmd.is_privileged() && !privileged => ControlResponse::err_with(
+            ControlCmd::Subscribe { interval_ms, peers } => {
+                match self.subscribe(interval_ms, peers) {
+                    Ok(()) => ControlResponse::Ack {
+                        ok: true,
+                        message: format!("subscribed: a telemetry frame every {interval_ms} ms"),
+                    },
+                    Err(refusal) => refused(refusal),
+                }
+            }
+            ControlCmd::Unsubscribe => {
+                self.subscription = None;
+                ControlResponse::Ack {
+                    ok: true,
+                    message: "unsubscribed".into(),
+                }
+            }
+            cmd if cmd.is_privileged() && !self.privileged => ControlResponse::err_with(
                 ErrorCode::Forbidden,
                 "permission denied: this command needs root or the daemon's user",
             ),
-            Ok(cmd) => match check_fields(&cmd, version) {
-                Err((code, msg)) => ControlResponse::err_with(code, msg),
-                Ok(()) => match run_on_event_loop(&req_tx, cmd) {
-                    Ok(resp) => resp,
-                    Err((code, msg)) => {
-                        let _ = send_response(&mut writer, &ControlResponse::err_with(code, msg));
-                        break;
-                    }
-                },
+            cmd => match check_fields(&cmd, self.version) {
+                Err(refusal) => refused(refusal),
+                Ok(()) => run_on_event_loop(req_tx, cmd)?,
             },
-        };
-        if send_response(&mut writer, &resp).is_err() {
-            break;
+        })
+    }
+
+    /// Start (or retime) the telemetry stream; the first frame is due now.
+    fn subscribe(&mut self, interval_ms: u64, peers: bool) -> Result<(), Refusal> {
+        if self.version < 1 {
+            return Err((
+                ErrorCode::InvalidRequest,
+                "`subscribe` needs protocol version 1: send `hello` first".into(),
+            ));
         }
+        if !(MIN_TELEMETRY_INTERVAL_MS..=MAX_TELEMETRY_INTERVAL_MS).contains(&interval_ms) {
+            return Err((
+                ErrorCode::InvalidRequest,
+                format!(
+                    "`interval_ms` must be {MIN_TELEMETRY_INTERVAL_MS}..={MAX_TELEMETRY_INTERVAL_MS}"
+                ),
+            ));
+        }
+        self.subscription = Some(Subscription {
+            interval: Duration::from_millis(interval_ms),
+            peers,
+            next: Instant::now(),
+            seq: 0,
+        });
+        Ok(())
+    }
+
+    /// The next telemetry frame, if one is due at `now`. A frame fetched
+    /// late does not bring on a burst: the next is an interval after `now`.
+    /// `Err` is a refusal after which the connection closes.
+    fn frame_if_due(
+        &mut self,
+        req_tx: &Sender<ControlRequest>,
+        now: Instant,
+    ) -> Option<Result<ControlResponse, Refusal>> {
+        let sub = self.subscription.as_mut()?;
+        if now < sub.next {
+            return None;
+        }
+        sub.next = (sub.next + sub.interval).max(now + sub.interval / 2);
+        let ask = ControlCmd::Subscribe {
+            interval_ms: u64::try_from(sub.interval.as_millis()).unwrap_or(u64::MAX),
+            peers: sub.peers,
+        };
+        Some(match run_on_event_loop(req_tx, ask) {
+            Ok(ControlResponse::Telemetry { ok, mut telemetry }) => {
+                telemetry.seq = sub.seq;
+                sub.seq += 1;
+                Ok(ControlResponse::Telemetry { ok, telemetry })
+            }
+            other => other,
+        })
     }
 }
 
@@ -627,10 +767,24 @@ pub fn dispatch_cmd(
 ) -> ControlResponse {
     match cmd {
         // Answered by the connection handler, which owns the version.
-        ControlCmd::Hello { .. } => ControlResponse::err_with(
+        ControlCmd::Hello { .. } | ControlCmd::Unsubscribe => ControlResponse::err_with(
             ErrorCode::InvalidRequest,
-            "`hello` is answered by the connection, not the event loop",
+            "answered by the connection, not the event loop",
         ),
+        // The connection keeps the subscription; the event loop builds one
+        // frame per ask, from counters it already keeps.
+        ControlCmd::Subscribe { peers, .. } => {
+            let stats = pm.peer_stats();
+            let snapshot = pm.metrics().snapshot(&stats);
+            ControlResponse::Telemetry {
+                ok: true,
+                telemetry: TelemetryFrame {
+                    seq: 0,
+                    snapshot,
+                    peers: if peers { stats } else { Vec::new() },
+                },
+            }
+        }
         ControlCmd::Status => {
             let stats = pm.peer_stats();
             let spsc_drops =

@@ -815,6 +815,26 @@ names a filesystem path or a command line: version 1 refuses `reload`'s
 like paths. Version 0 still accepts `reload`'s `path`, with a warning in the
 daemon's log; that goes away in a later release.
 
+**Telemetry.** Instead of polling, a version-1 client can subscribe:
+
+```json
+{"cmd":"subscribe","interval_ms":1000,"peers":true}
+{"ok":true,"message":"subscribed: a telemetry frame every 1000 ms"}
+{"ok":true,"telemetry":{"seq":0,"snapshot":{"uptime_seconds":42,"traffic":{...},"fec":{...},...},"peers":[...]}}
+```
+
+The first frame comes at once, then one every `interval_ms` (100 ms to an
+hour). `snapshot` is the same as `get_metrics` returns: traffic and drop
+counters, FEC recoveries and unrecoverable bursts, DAITA, crypto and peer
+counts. `peers` lists each peer's state, RTT, traffic and FEC recoveries;
+`"peers":false` leaves it out. `seq` counts frames from 0, so a gap shows a
+frame was missed. Replies to other commands arrive among the frames: a frame
+is the message with a `telemetry` field. `{"cmd":"unsubscribe"}` stops the
+stream; so does closing the connection. A client that stops reading is
+disconnected after 5 s. The frames are built on the daemon's control thread
+from counters it already keeps, so subscribing adds nothing to the packet
+path.
+
 Why JSON lines and not a binary encoding: the control socket carries a few
 small messages a second at most, so encoding cost doesn't matter. JSON keeps
 the protocol debuggable with `socat`, lets clients in any language use their
