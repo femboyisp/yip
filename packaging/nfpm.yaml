@@ -57,6 +57,20 @@ contents:
     dst: /usr/lib/systemd/system/yip-rendezvous.service
     packager: rpm
 
+  # yip-rendezvous settings: how nodes register, which the admin must choose.
+  - src: ./default/yip-rendezvous
+    dst: /etc/default/yip-rendezvous
+    type: config|noreplace
+    packager: deb
+  - src: ./default/yip-rendezvous
+    dst: /etc/default/yip-rendezvous
+    type: config|noreplace
+    packager: rpm
+  - src: ./default/yip-rendezvous
+    dst: /etc/conf.d/yip-rendezvous
+    type: config|noreplace
+    packager: apk
+
   # OpenRC scripts for Alpine.
   - src: ./openrc/yipd
     dst: /etc/init.d/yipd

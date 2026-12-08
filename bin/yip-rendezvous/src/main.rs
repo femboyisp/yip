@@ -646,7 +646,11 @@ async fn main() -> std::io::Result<()> {
             eprintln!(
                 "no way for nodes to register: pass --roots and --network-id to accept signed \
                  registrations (recommended), or --allow-unsigned to accept unsigned ones, in \
-                 which anyone can claim any node id"
+                 which anyone can claim any node id. The packaged service reads these flags \
+                 from YIP_RENDEZVOUS_ARGS in /etc/default/yip-rendezvous (Debian, Fedora, Arch, \
+                 runit) or /etc/conf.d/yip-rendezvous (Alpine), from `list arg` in \
+                 /etc/config/yip-rendezvous (OpenWrt), or from services.yip.rendezvous.extraArgs \
+                 (NixOS)"
             );
             std::process::exit(2);
         }
