@@ -1132,9 +1132,20 @@ impl Config {
                 "control_socket" | "control" => {
                     control_socket = Some(std::path::PathBuf::from(val));
                 }
-                "control_read" => control_roles.read = Some(parse_principals(val)?),
-                "control_operate" => control_roles.operate = Some(parse_principals(val)?),
-                "control_admin" => control_roles.admin = Some(parse_principals(val)?),
+                "control_read" | "control_operate" | "control_admin" => {
+                    let slot = match key {
+                        "control_read" => &mut control_roles.read,
+                        "control_operate" => &mut control_roles.operate,
+                        _ => &mut control_roles.admin,
+                    };
+                    if slot.is_some() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("`{key}` is set twice: list everyone on one line"),
+                        ));
+                    }
+                    *slot = Some(parse_principals(val)?);
+                }
                 "mtu" => {
                     let m = val
                         .parse::<u32>()
@@ -3072,6 +3083,8 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
                 admin: Some(vec![]),
             }
         );
+        let twice = with("control_read=uid:1\ncontrol_read=uid:2\n").unwrap_err();
+        assert!(twice.to_string().contains("set twice"), "{twice}");
         assert_eq!(
             with("control_admin=\n").unwrap().control_roles.admin,
             Some(vec![])

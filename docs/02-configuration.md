@@ -787,8 +787,13 @@ control_admin   = uid:1001
 ```
 
 Entries are `user:NAME`, `group:NAME`, `uid:N` or `gid:N`, looked up when the
-daemon starts (a name that does not exist is skipped with a warning; `reload`
-does not change them). A command above the caller's role, and a connection
+daemon starts through the system's user and group databases (on glibc that
+includes LDAP or SSSD through NSS; the static musl release builds read
+`/etc/passwd` and `/etc/group`, plus nscd if it runs, so without nscd use
+`uid:`/`gid:` for directory accounts). A name that does not exist is skipped with a warning. Set each key
+once: a second line for the same role is an error. `reload` does not change
+the roles; reordering the entries or naming a group by its gid is not a
+change. A command above the caller's role, and a connection
 with no role at all, gets a `forbidden` error. Whatever the role, only root
 and the daemon's user may name files for the daemon to open (`reload` with a
 `path`, split-tunnel `apps` given as paths), since it opens them with its own
@@ -831,7 +836,9 @@ open:
 Every error carries a `code`: `unsupported_version`, `invalid_request`,
 `unknown_command`, `field_not_allowed`, `forbidden`, `payload_too_large`,
 `busy`, `shutting_down`, or `failed` (the command ran and did not succeed).
-Treat a code you don't know as `failed`. A connection that never says `hello`
+Treat a code you don't know as `failed`. `unsupported_version` also answers
+a command that needs a newer version than the connection's, such as
+`subscribe` before `hello`. A connection that never says `hello`
 speaks version 0, the protocol from before versioning, kept for existing
 clients.
 

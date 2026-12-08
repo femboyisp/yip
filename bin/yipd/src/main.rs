@@ -295,6 +295,11 @@ fn print_cli_usage(subcmd: &str) {
             println!("Usage: yipctl reload [CONFIG_FILE] [OPTIONS]");
             println!();
             println!("Dynamically reload daemon configuration from disk without network downtime.");
+            println!("The daemon re-reads the config file it started with.");
+            println!();
+            println!("CONFIG_FILE is deprecated and will be removed: the daemon reads it with its");
+            println!("own rights, so only root and the daemon's user may pass one. Edit the");
+            println!("daemon's config file instead.");
             println!();
             println!("Options:");
             println!("  -c, --control <SOCKET>  Path to yipd UNIX control socket");

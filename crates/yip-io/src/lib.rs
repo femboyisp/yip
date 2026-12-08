@@ -213,6 +213,62 @@ pub fn with_umask<T>(mask: u32, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// The uid of user `name`, through the system's user database (NSS on
+/// glibc: `/etc/passwd`, LDAP, SSSD...; musl reads `/etc/passwd`).
+#[cfg(unix)]
+pub fn user_uid(name: &str) -> Option<u32> {
+    let cname = std::ffi::CString::new(name).ok()?;
+    let mut buf = vec![0 as libc::c_char; 1024];
+    loop {
+        // SAFETY: zeroed passwd is a valid out-parameter (pointers and ints).
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: every pointer is valid for the call; buf's length is passed.
+        let rc = unsafe {
+            libc::getpwnam_r(
+                cname.as_ptr(),
+                std::ptr::addr_of_mut!(pwd),
+                buf.as_mut_ptr(),
+                buf.len(),
+                std::ptr::addr_of_mut!(result),
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 1 << 20 {
+            buf.resize(buf.len() * 4, 0);
+            continue;
+        }
+        return (rc == 0 && !result.is_null()).then_some(pwd.pw_uid);
+    }
+}
+
+/// The gid of group `name`, through the system's group database (NSS on
+/// glibc; musl reads `/etc/group`).
+#[cfg(unix)]
+pub fn group_gid(name: &str) -> Option<u32> {
+    let cname = std::ffi::CString::new(name).ok()?;
+    let mut buf = vec![0 as libc::c_char; 4096];
+    loop {
+        // SAFETY: zeroed group is a valid out-parameter (pointers and ints).
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: every pointer is valid for the call; buf's length is passed.
+        let rc = unsafe {
+            libc::getgrnam_r(
+                cname.as_ptr(),
+                std::ptr::addr_of_mut!(grp),
+                buf.as_mut_ptr(),
+                buf.len(),
+                std::ptr::addr_of_mut!(result),
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 1 << 24 {
+            buf.resize(buf.len() * 4, 0);
+            continue;
+        }
+        return (rc == 0 && !result.is_null()).then_some(grp.gr_gid);
+    }
+}
+
 /// Query the process current effective UID.
 #[cfg(not(unix))]
 pub fn get_current_uid() -> u32 {
@@ -1212,6 +1268,20 @@ mod peer_cred_tests {
         use std::os::unix::io::AsRawFd;
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp");
         assert_eq!(peer_groups(udp.as_raw_fd(), 64), Vec::<u32>::new());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod name_lookup_tests {
+    /// root is uid 0 and group root gid 0 everywhere yip runs; unknown or
+    /// malformed names are none.
+    #[test]
+    fn users_and_groups_resolve_by_name() {
+        assert_eq!(super::user_uid("root"), Some(0));
+        assert_eq!(super::group_gid("root"), Some(0));
+        assert_eq!(super::user_uid("no-such-user-yip"), None);
+        assert_eq!(super::group_gid("no-such-group-yip"), None);
+        assert_eq!(super::user_uid("ro\0ot"), None);
     }
 }
 

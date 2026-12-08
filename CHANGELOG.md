@@ -37,6 +37,14 @@ All notable changes to this project are documented here, following
 - **Jittered Idle Keepalives (`bin/yipd`).** With obfuscation on, an idle session's keepalives are now 20-25 s apart, drawn afresh after each one, instead of exactly every 25 s, so they carry no fixed period for traffic analysis to match. They never go past 25 s, to stay inside common 30 s NAT timeouts. Without obfuscation they stay exactly 25 s apart.
 
 ### Changed
+- **Control Socket Follow-ups (`yip-proto`, `yipd`, `yip-io`, #413).**
+  - **Breaking for `yip-proto` users:** `ControlResponse::Err` carries `code` and `supported`, and `ErrorCode` is now `#[non_exhaustive]`: match it with a `_` arm. The next crates.io release of `yip-proto` is 0.3.0. `yip_proto::control::COMMAND_NAMES` lists every command's wire name.
+  - Role names resolve through the system's user and group databases (NSS on glibc; on the musl release builds `/etc/passwd`, `/etc/group` and nscd), so LDAP and SSSD accounts work where those reach them in `control_read`/`control_operate`/`control_admin`.
+  - `reload` compares the roles once resolved: reordering entries, repeating one or naming a group by its gid no longer fails the reload. Setting the same `control_*` key twice is a config error instead of the last line winning.
+  - `subscribe` before `hello` answers `unsupported_version`, not `invalid_request`. Unknown commands are found by name, not by matching the JSON decoder's message.
+  - `yipctl reload CONFIG_FILE` warns that the file argument is deprecated and owner-only.
+  - The control socket is checked to still be the socket yipd bound, without following symlinks, before it is chowned and chmodded.
+  - Telemetry frames are written straight from the shared snapshot and peer list, with no per-subscriber copy.
 - **Smaller Replay Windows per Session (`crates/yip-crypto`, #390).** Each of a session's 840 replay-window classes now keeps its 64-byte bitmap in place instead of in its own allocation. A session's replay state drops from 161,280 to 107,520 bytes plus 840 fewer allocations (at least 270 MB less across 5,000 single-epoch sessions), with every class still on its own cache lines and replay checks unchanged. `ReplayWindow::heap_bytes` and `SharedReplay::heap_bytes` report the size.
 - **Replay Windows Sized to the Peer's Shards (`crates/yip-crypto`, `crates/yip-transport`, `bin/yipd`, #390).**
   - `Capabilities` now carries the sender's shard count (1-15) in the high four bits of its flags byte. The frame stays three bytes: a version without the count ignores those bits and still reads the ratchet flags, and older versions drop the frame as before.
