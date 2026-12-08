@@ -391,7 +391,8 @@ static ACTIVE_CLIENTS: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether a peer may use the control socket: root, the daemon's own user,
 /// or a member (primary or supplementary) of the control group. Unknown
-/// credentials are refused.
+/// credentials are refused. Group members get the read-only commands only,
+/// see [`may_run_privileged`].
 pub fn may_control(
     cred: Option<&yip_io::PeerCred>,
     daemon_uid: u32,
@@ -401,6 +402,13 @@ pub fn may_control(
         return false;
     };
     cred.uid == 0 || cred.uid == daemon_uid || control_gid.is_some_and(|gid| cred.in_group(gid))
+}
+
+/// Whether a peer may run privileged commands (those that change the daemon
+/// or probe the network, [`ControlCmd::is_privileged`]): root or the
+/// daemon's own user, not merely the control group.
+pub fn may_run_privileged(cred: Option<&yip_io::PeerCred>, daemon_uid: u32) -> bool {
+    cred.is_some_and(|c| c.uid == 0 || c.uid == daemon_uid)
 }
 
 /// Background thread loop accepting connections and servicing client requests.
@@ -453,7 +461,9 @@ fn handle_client(stream: UnixStream, req_tx: Sender<ControlRequest>, control_gid
     let cred = yip_io::get_unix_peer_cred(&writer).ok();
     #[cfg(not(target_os = "linux"))]
     let cred: Option<yip_io::PeerCred> = None;
-    if !may_control(cred.as_ref(), yip_io::get_current_uid(), control_gid) {
+    let daemon_uid = yip_io::get_current_uid();
+    let privileged = may_run_privileged(cred.as_ref(), daemon_uid);
+    if !may_control(cred.as_ref(), daemon_uid, control_gid) {
         let _ = send_response(
             &mut writer,
             &ControlResponse::err_with(
@@ -509,6 +519,10 @@ fn handle_client(stream: UnixStream, req_tx: Sender<ControlRequest>, control_gid
                     None => ControlResponse::unsupported_version(client),
                 }
             }
+            Ok(cmd) if cmd.is_privileged() && !privileged => ControlResponse::err_with(
+                ErrorCode::Forbidden,
+                "permission denied: this command needs root or the daemon's user",
+            ),
             Ok(cmd) => match check_fields(&cmd, version) {
                 Err((code, msg)) => ControlResponse::err_with(code, msg),
                 Ok(()) => match run_on_event_loop(&req_tx, cmd) {
@@ -2610,6 +2624,24 @@ mod tests {
             None
         ));
         assert!(!may_control(None, daemon, Some(group)));
+    }
+
+    /// Privileged commands stay with root and the daemon's user: the control
+    /// group reads, it does not change the daemon.
+    #[test]
+    fn only_root_and_the_daemon_user_run_privileged_commands() {
+        use super::may_run_privileged;
+        use yip_io::PeerCred;
+        let daemon = 1000;
+        let cred = |uid, gid, groups: &[u32]| PeerCred {
+            uid,
+            gid,
+            groups: groups.to_vec(),
+        };
+        assert!(may_run_privileged(Some(&cred(0, 0, &[])), daemon));
+        assert!(may_run_privileged(Some(&cred(daemon, 5, &[])), daemon));
+        assert!(!may_run_privileged(Some(&cred(2000, 960, &[960])), daemon));
+        assert!(!may_run_privileged(None, daemon));
     }
 
     #[test]

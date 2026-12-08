@@ -769,8 +769,11 @@ yipctl top
 
 #### Who may use the control socket
 
-Root, the user `yipd` runs as, and members of the `yip` group. The packages
-create the group; add a user with `usermod -aG yip <user>` (they must log in
+Root, the user `yipd` runs as, and members of the `yip` group. Group members
+may run the read-only commands (status, peers, routes, metrics, config, ...);
+commands that change the daemon or probe the network (adding peers, reload,
+rekey, tickets, ping, ...) still need root or the daemon's user and answer
+anyone else with a `forbidden` error. The packages create the group; add a user with `usermod -aG yip <user>` (they must log in
 again). When the group exists the socket is `0660` and owned by it, otherwise
 `0600`. Anyone else gets `EACCES` from `connect()`. Each connection's
 credentials are checked as well (`SO_PEERCRED`, with supplementary groups from

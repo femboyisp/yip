@@ -228,20 +228,26 @@ fn the_socket_is_open_only_to_its_owner_and_the_control_group() {
     drop(h);
 }
 
-/// Connect to `path` as `nobody` and print the first line, or the error.
-fn connect_as_nobody(path: &str) -> String {
+/// Connect to `path` as uid 65534 with only group `gid`, send each of
+/// `requests`, and return the lines read back (or the connect error).
+fn connect_as_nobody(path: &str, gid: u32, requests: &[&str]) -> String {
     // Started as root, the script drops to nobody with no groups itself.
     let out = std::process::Command::new("python3")
         .args([
             "-c",
             "import os,socket,sys\n\
-             os.setgroups([]); os.setgid(65534); os.setuid(65534)\n\
+             g=int(sys.argv[2]); os.setgroups([]); os.setgid(g); os.setuid(65534)\n\
              s=socket.socket(socket.AF_UNIX)\n\
              try:\n s.connect(sys.argv[1])\n\
              except OSError as e:\n print('connect-error', e.errno); sys.exit()\n\
-             print(s.makefile().readline().strip())",
+             f=s.makefile('rw')\n\
+             reqs=sys.argv[3:]\n\
+             if not reqs: print(f.readline().strip())\n\
+             for r in reqs:\n f.write(r+'\\n'); f.flush(); print(f.readline().strip())",
             path,
+            &gid.to_string(),
         ])
+        .args(requests)
         .output()
         .expect("python3");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
@@ -264,7 +270,10 @@ fn an_outsider_gets_eacces_and_then_forbidden() {
         mode: None,
     };
     let h = ControlHandle::bind_with(&path, &access).expect("bind");
-    assert_eq!(connect_as_nobody(&path), format!("connect-error {}", 13));
+    assert_eq!(
+        connect_as_nobody(&path, 65534, &[]),
+        format!("connect-error {}", 13)
+    );
     drop(h);
 
     let open = SocketAccess {
@@ -272,8 +281,58 @@ fn an_outsider_gets_eacces_and_then_forbidden() {
         mode: Some(0o666),
     };
     let h = ControlHandle::bind_with(&path, &open).expect("bind");
-    let line = connect_as_nobody(&path);
+    let line = connect_as_nobody(&path, 65534, &[]);
     let r: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("a response: {line}"));
     assert_eq!(r["code"], "forbidden", "{r}");
     drop(h);
+
+    // A control-group member that is neither root nor the daemon reads, and is
+    // refused the commands that change the daemon.
+    // Any ordinary group will do as the control group.
+    let (group, gid) = std::fs::read_to_string("/etc/group")
+        .expect("/etc/group")
+        .lines()
+        .find_map(|l| {
+            let mut f = l.split(':');
+            let (name, _, id) = (f.next()?, f.next()?, f.next()?);
+            let id: u32 = id.parse().ok()?;
+            (100..60000).contains(&id).then(|| (name.to_string(), id))
+        })
+        .expect("an ordinary group");
+    let member = SocketAccess {
+        group: Some(group),
+        mode: None,
+    };
+    let (mut pm, _) = daemon("member-unused");
+    let h = ControlHandle::bind_with(&path, &member).expect("bind");
+    pm.set_control(Some(h), "yip-test0".into(), std::time::Instant::now());
+    let client_path = path.clone();
+    let client = std::thread::spawn(move || {
+        connect_as_nobody(
+            &client_path,
+            gid,
+            &[
+                r#"{"cmd":"get_routes"}"#,
+                r#"{"cmd":"remove_peer","public_key":"00"}"#,
+                r#"{"cmd":"reload","path":"/etc/shadow"}"#,
+            ],
+        )
+    });
+    for _ in 0..1000 {
+        if client.is_finished() {
+            break;
+        }
+        let _ = pm.tick(1_000);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let out = client.join().expect("client");
+    let lines: Vec<Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|_| panic!("JSON: {l}")))
+        .collect();
+    assert_eq!(lines.len(), 3, "{out}");
+    assert_eq!(lines[0]["ok"], true, "a member reads: {}", lines[0]);
+    for r in &lines[1..] {
+        assert_eq!(r["code"], "forbidden", "a member changes nothing: {r}");
+    }
 }
