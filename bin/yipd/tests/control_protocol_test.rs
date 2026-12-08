@@ -158,8 +158,25 @@ fn a_subscription_streams_numbered_frames_until_unsubscribed() {
     for (i, f) in fs.iter().enumerate() {
         assert_eq!(f["telemetry"]["seq"], i, "numbered from 0");
         assert!(f["telemetry"]["snapshot"]["uptime_seconds"].is_u64());
-        assert_eq!(f["telemetry"]["peers"].as_array().map(Vec::len), Some(1));
     }
+    // The peers come in the first frame and again only when the daemon has
+    // refreshed them (every 500 ms here), not in every frame.
+    let with_peers: Vec<_> = fs
+        .iter()
+        .filter_map(|f| f["telemetry"]["peers"].as_array())
+        .collect();
+    assert_eq!(
+        fs[0]["telemetry"]["peers"].as_array().map(Vec::len),
+        Some(1),
+        "the first frame has every peer"
+    );
+    assert!(
+        (1..=4).contains(&with_peers.len()),
+        "peers on refresh only: {} of {} frames",
+        with_peers.len(),
+        fs.len()
+    );
+    assert!(with_peers.iter().all(|p| p.len() == 1));
 
     // A command mid-stream is answered among the frames.
     c.send(&json!({"cmd": "status"}));

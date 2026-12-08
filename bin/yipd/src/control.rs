@@ -284,9 +284,60 @@ pub struct ControlHandle {
     metrics: MetricsSlot,
 }
 
-/// The daemon's metrics, published by the event loop for the connection
-/// threads, which build telemetry frames from them without asking it.
-type MetricsSlot = std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<MetricsRegistry>>>>;
+/// What the connection threads share to build telemetry frames without
+/// the event loop: the daemon's metrics, which it publishes once, and the
+/// serialized pieces of the latest frame, built once for every subscriber.
+#[derive(Default)]
+pub struct TelemetrySource {
+    metrics: std::sync::RwLock<Option<std::sync::Arc<MetricsRegistry>>>,
+    parts: std::sync::Mutex<FrameParts>,
+}
+
+/// The serialized pieces of a telemetry frame.
+#[derive(Default)]
+struct FrameParts {
+    snapshot_at: Option<Instant>,
+    snapshot: std::sync::Arc<str>,
+    /// The peer statistics `peers` was built from, and a count of rebuilds.
+    peers_of: Option<std::sync::Arc<Vec<PeerStats>>>,
+    peers_gen: u64,
+    peers: std::sync::Arc<str>,
+}
+
+/// How long a serialized snapshot serves every subscriber: half the
+/// shortest interval, so each frame still carries fresh counters.
+const SNAPSHOT_REUSE: Duration = Duration::from_millis(MIN_TELEMETRY_INTERVAL_MS / 2);
+
+impl TelemetrySource {
+    /// The latest snapshot, the peer statistics and their generation, or
+    /// `None` before the event loop has published its metrics.
+    fn parts(&self, now: Instant) -> Option<(std::sync::Arc<str>, u64, std::sync::Arc<str>)> {
+        let metrics = self.metrics.read().ok()?.clone()?;
+        let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+        let stats = metrics.shared_peer_stats();
+        if !parts
+            .peers_of
+            .as_ref()
+            .is_some_and(|old| std::sync::Arc::ptr_eq(old, &stats))
+        {
+            parts.peers = serde_json::to_string(stats.as_ref()).ok()?.into();
+            parts.peers_gen += 1;
+            parts.peers_of = Some(stats.clone());
+        }
+        if parts
+            .snapshot_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= SNAPSHOT_REUSE)
+        {
+            parts.snapshot = serde_json::to_string(&metrics.snapshot(&stats))
+                .ok()?
+                .into();
+            parts.snapshot_at = Some(now);
+        }
+        Some((parts.snapshot.clone(), parts.peers_gen, parts.peers.clone()))
+    }
+}
+
+type MetricsSlot = std::sync::Arc<TelemetrySource>;
 
 use crate::metrics::MetricsRegistry;
 
@@ -402,12 +453,12 @@ impl ControlHandle {
     /// change (once, or after `set_metrics`).
     pub(crate) fn publish_metrics(&self, pm: &PeerManager) {
         let current = pm.metrics();
-        let same = self.metrics.read().is_ok_and(|slot| {
+        let same = self.metrics.metrics.read().is_ok_and(|slot| {
             slot.as_ref()
                 .is_some_and(|m| std::sync::Arc::ptr_eq(m, &current))
         });
         if !same {
-            if let Ok(mut slot) = self.metrics.write() {
+            if let Ok(mut slot) = self.metrics.metrics.write() {
                 *slot = Some(current);
             }
         }
@@ -603,10 +654,21 @@ fn run_listener(
         let cred = yip_io::get_unix_peer_cred(&stream).ok();
         #[cfg(not(target_os = "linux"))]
         let cred: Option<yip_io::PeerCred> = None;
-        let uid = cred.as_ref().map(|c| c.uid);
-        let owner = uid.is_some_and(|u| u == 0 || u == daemon_uid);
+        let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
+        let Some(grant) = roles.grant(cred.as_ref(), daemon_uid) else {
+            let mut writer = stream;
+            let _ = send_response(
+                &mut writer,
+                &ControlResponse::err_with(
+                    ErrorCode::Forbidden,
+                    "permission denied: no control role (control_read, control_operate, control_admin) includes you",
+                ),
+            );
+            continue;
+        };
+        let uid = cred.as_ref().map_or(0, |c| c.uid);
 
-        let Some(slot) = ClientSlot::take(uid, owner) else {
+        let Some(slot) = ClientSlot::take(uid, grant) else {
             let mut writer = stream;
             let err_resp = ControlResponse::err_with(
                 ErrorCode::Busy,
@@ -617,11 +679,10 @@ fn run_listener(
         };
 
         let tx = req_tx.clone();
-        let roles = roles.clone();
         let metrics = metrics.clone();
         thread::spawn(move || {
             let _slot = slot;
-            handle_client(stream, tx, &roles, cred, daemon_uid, metrics);
+            handle_client(stream, tx, grant, metrics);
         });
     }
 }
@@ -629,6 +690,10 @@ fn run_listener(
 /// Connection slots kept for root and the daemon's own user, so other
 /// users holding every other slot cannot lock them out.
 pub const RESERVED_OWNER_CLIENTS: usize = 8;
+
+/// Further slots kept for the operate and admin roles, so read-only
+/// subscribers cannot lock them out.
+pub const RESERVED_OPERATOR_CLIENTS: usize = 8;
 
 /// The most connections one user other than root or the daemon's own may
 /// hold at once.
@@ -638,29 +703,31 @@ pub const MAX_CLIENTS_PER_UID: usize = 16;
 static CLIENTS_BY_UID: std::sync::Mutex<std::collections::BTreeMap<u32, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Whether one more connection fits: `active` connections in all, `mine`
-/// of them this user's.
-fn may_open(active: usize, mine: usize, owner: bool) -> bool {
-    if owner {
-        active < MAX_CONCURRENT_CLIENTS
-    } else {
-        active < MAX_CONCURRENT_CLIENTS - RESERVED_OWNER_CLIENTS && mine < MAX_CLIENTS_PER_UID
+/// Whether one more connection fits for a peer granted `grant`: `active`
+/// connections in all, `mine` of them this user's.
+fn may_open(active: usize, mine: usize, grant: Grant) -> bool {
+    if grant.owner {
+        return active < MAX_CONCURRENT_CLIENTS;
     }
+    let kept = match grant.tier {
+        ControlTier::Read => RESERVED_OWNER_CLIENTS + RESERVED_OPERATOR_CLIENTS,
+        ControlTier::Operate | ControlTier::Admin => RESERVED_OWNER_CLIENTS,
+    };
+    active < MAX_CONCURRENT_CLIENTS - kept && mine < MAX_CLIENTS_PER_UID
 }
 
 /// A held connection slot, given back when dropped.
 struct ClientSlot {
-    /// The uid it counts against; `None` for root, the daemon's user and
-    /// unknown credentials (refused right after).
+    /// The uid it counts against; `None` for root and the daemon's user.
     uid: Option<u32>,
 }
 
 impl ClientSlot {
-    fn take(uid: Option<u32>, owner: bool) -> Option<Self> {
-        let counted = uid.filter(|_| !owner);
+    fn take(uid: u32, grant: Grant) -> Option<Self> {
+        let counted = (!grant.owner).then_some(uid);
         let mut by_uid = CLIENTS_BY_UID.lock().unwrap_or_else(|e| e.into_inner());
         let mine = counted.map_or(0, |u| by_uid.get(&u).copied().unwrap_or(0));
-        if !may_open(ACTIVE_CLIENTS.load(Ordering::SeqCst), mine, owner) {
+        if !may_open(ACTIVE_CLIENTS.load(Ordering::SeqCst), mine, grant) {
             return None;
         }
         ACTIVE_CLIENTS.fetch_add(1, Ordering::SeqCst);
@@ -692,9 +759,7 @@ impl Drop for ClientSlot {
 fn handle_client(
     stream: UnixStream,
     req_tx: Sender<ControlRequest>,
-    roles: &ControlRoles,
-    cred: Option<yip_io::PeerCred>,
-    daemon_uid: u32,
+    grant: Grant,
     metrics: MetricsSlot,
 ) {
     let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
@@ -704,17 +769,6 @@ fn handle_client(
         return;
     };
     let mut writer = stream;
-
-    let Some(grant) = roles.grant(cred.as_ref(), daemon_uid) else {
-        let _ = send_response(
-            &mut writer,
-            &ControlResponse::err_with(
-                ErrorCode::Forbidden,
-                "permission denied: no control role (control_read, control_operate, control_admin) includes you",
-            ),
-        );
-        return;
-    };
 
     let mut session = Session {
         version: 0,
@@ -783,7 +837,11 @@ fn handle_client(
             }
         }
         if let Some(frame) = session.frame_if_due(Instant::now()) {
-            if send_response(&mut writer, &frame).is_err() {
+            if writer
+                .write_all(&frame)
+                .and_then(|()| writer.flush())
+                .is_err()
+            {
                 break;
             }
         }
@@ -807,6 +865,8 @@ struct Subscription {
     peers: bool,
     next: Instant,
     seq: u64,
+    /// The generation of the peer statistics last sent, see [`FrameParts`].
+    peers_gen: Option<u64>,
 }
 
 impl Session {
@@ -900,37 +960,40 @@ impl Session {
             peers,
             next: Instant::now(),
             seq: 0,
+            peers_gen: None,
         });
         Ok(())
     }
 
-    /// The next telemetry frame, if one is due at `now`. A frame sent
-    /// late does not bring on a burst: the next is an interval after `now`.
-    /// Built here, on the connection's thread, from the counters and the
-    /// peer statistics the event loop already keeps (refreshed every 500 ms,
-    /// 1 ms per peer on big meshes); `None` until the event loop has run.
-    fn frame_if_due(&mut self, now: Instant) -> Option<ControlResponse> {
+    /// The next telemetry frame as a JSON line, if one is due at `now`. A
+    /// frame sent late does not bring on a burst: the next is an interval
+    /// after `now`. Its pieces are shared by every subscriber (see
+    /// [`TelemetrySource`]); `peers` goes out only when the daemon has
+    /// refreshed it since this subscriber's last frame. `None` until the
+    /// event loop has run.
+    fn frame_if_due(&mut self, now: Instant) -> Option<Vec<u8>> {
         let sub = self.subscription.as_mut()?;
         if now < sub.next {
             return None;
         }
         sub.next = (sub.next + sub.interval).max(now + sub.interval / 2);
-        let metrics = self.metrics.read().ok()?.clone()?;
-        let stats = metrics.shared_peer_stats();
-        let telemetry = TelemetryFrame {
-            seq: sub.seq,
-            snapshot: metrics.snapshot(&stats),
-            peers: if sub.peers {
-                stats.as_ref().clone()
-            } else {
-                Vec::new()
-            },
-        };
+        let (snapshot, peers_gen, peers) = self.metrics.parts(now)?;
+        let send_peers = sub.peers && sub.peers_gen != Some(peers_gen);
+        let mut line =
+            Vec::with_capacity(snapshot.len() + if send_peers { peers.len() } else { 0 } + 64);
+        let _ = write!(
+            line,
+            r#"{{"ok":true,"telemetry":{{"seq":{},"snapshot":{snapshot}"#,
+            sub.seq
+        );
+        if send_peers {
+            line.extend_from_slice(br#","peers":"#);
+            line.extend_from_slice(peers.as_bytes());
+            sub.peers_gen = Some(peers_gen);
+        }
+        line.extend_from_slice(b"}}\n");
         sub.seq += 1;
-        Some(ControlResponse::Telemetry {
-            ok: true,
-            telemetry,
-        })
+        Some(line)
     }
 }
 
@@ -3091,36 +3154,62 @@ mod tests {
         );
     }
 
-    /// Others leave root and the daemon's user their reserved slots, and
-    /// no one other user holds more than their share.
+    /// Others leave root and the daemon's user their reserved slots, read
+    /// leaves operate and admin theirs, and no one other user holds more
+    /// than their share.
     #[test]
-    fn connection_slots_are_kept_for_owners_and_shared_out() {
+    fn connection_slots_are_kept_for_higher_roles_and_shared_out() {
         use super::{
-            may_open, MAX_CLIENTS_PER_UID as PER_UID, MAX_CONCURRENT_CLIENTS as MAX,
-            RESERVED_OWNER_CLIENTS as KEPT,
+            may_open, Grant, MAX_CLIENTS_PER_UID as PER_UID, MAX_CONCURRENT_CLIENTS as MAX,
+            RESERVED_OPERATOR_CLIENTS as OPS, RESERVED_OWNER_CLIENTS as OWNERS,
         };
-        assert!(may_open(MAX - 1, 0, true));
-        assert!(!may_open(MAX, 0, true));
-        assert!(may_open(MAX - KEPT - 1, 0, false));
-        assert!(!may_open(MAX - KEPT, 0, false));
-        assert!(may_open(0, PER_UID - 1, false));
-        assert!(!may_open(0, PER_UID, false));
-        assert!(may_open(0, PER_UID, true), "owners have no per-user cap");
+        use yip_proto::control::ControlTier::{Admin, Operate, Read};
+        let g = |tier, owner| Grant { tier, owner };
+        let edge = |grant, limit: usize| {
+            assert!(may_open(limit - 1, 0, grant), "{grant:?} below {limit}");
+            assert!(!may_open(limit, 0, grant), "{grant:?} at {limit}");
+        };
+        edge(g(Admin, true), MAX);
+        edge(g(Admin, false), MAX - OWNERS);
+        edge(g(Operate, false), MAX - OWNERS);
+        edge(g(Read, false), MAX - OWNERS - OPS);
+        for grant in [g(Read, false), g(Operate, false), g(Admin, false)] {
+            assert!(may_open(0, PER_UID - 1, grant));
+            assert!(
+                !may_open(0, PER_UID, grant),
+                "{grant:?} over the per-user cap"
+            );
+        }
+        assert!(
+            may_open(0, PER_UID, g(Admin, true)),
+            "owners have no per-user cap"
+        );
     }
 
     #[test]
     fn a_slot_counts_against_its_user_until_dropped() {
-        use super::{ClientSlot, CLIENTS_BY_UID, MAX_CLIENTS_PER_UID};
+        use super::{ClientSlot, Grant, CLIENTS_BY_UID, MAX_CLIENTS_PER_UID};
+        use yip_proto::control::ControlTier::{Admin, Read};
         let uid = 4_000_000_123;
+        let (reader, owner) = (
+            Grant {
+                tier: Read,
+                owner: false,
+            },
+            Grant {
+                tier: Admin,
+                owner: true,
+            },
+        );
         let held = |u| CLIENTS_BY_UID.lock().unwrap().get(&u).copied().unwrap_or(0);
         let slots: Vec<_> = (0..MAX_CLIENTS_PER_UID)
-            .map(|_| ClientSlot::take(Some(uid), false).expect("a slot"))
+            .map(|_| ClientSlot::take(uid, reader).expect("a slot"))
             .collect();
         assert_eq!(held(uid), MAX_CLIENTS_PER_UID);
-        assert!(ClientSlot::take(Some(uid), false).is_none(), "over the cap");
-        let owner = ClientSlot::take(Some(uid), true).expect("an owner is not capped");
+        assert!(ClientSlot::take(uid, reader).is_none(), "over the cap");
+        let mine = ClientSlot::take(uid, owner).expect("an owner is not capped");
         assert_eq!(held(uid), MAX_CLIENTS_PER_UID, "an owner is not counted");
-        drop(owner);
+        drop(mine);
         drop(slots);
         assert_eq!(held(uid), 0);
         assert!(!CLIENTS_BY_UID.lock().unwrap().contains_key(&uid));

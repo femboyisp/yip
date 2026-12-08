@@ -290,14 +290,17 @@ pub const MIN_TELEMETRY_INTERVAL_MS: u64 = 100;
 pub const MAX_TELEMETRY_INTERVAL_MS: u64 = 3_600_000;
 
 /// One telemetry frame: the daemon-wide counters and, if asked for, every
-/// peer's stats (state, RTT, traffic, FEC recoveries).
+/// peer's stats (state, RTT, traffic, FEC recoveries) when the daemon has
+/// refreshed them since the previous frame.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TelemetryFrame {
     /// Counts frames on this subscription from 0, so a client sees gaps.
     pub seq: u64,
     pub snapshot: crate::metrics::TelemetrySnapshot,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub peers: Vec<PeerStats>,
+    /// Every peer's stats, in the first frame and whenever the daemon has
+    /// refreshed them since; absent otherwise (keep the last list).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers: Option<Vec<PeerStats>>,
 }
 
 const fn default_ping_count() -> u32 {
@@ -1174,7 +1177,7 @@ mod tests {
                 telemetry: TelemetryFrame {
                     seq: 7,
                     snapshot: crate::metrics::TelemetrySnapshot::default(),
-                    peers: Vec::new(),
+                    peers: Some(Vec::new()),
                 },
             },
         ] {
