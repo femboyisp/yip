@@ -1500,6 +1500,18 @@ mod sized_tests {
         }
     }
 
+    /// A session knows whether its replay windows are shared, and with whom.
+    #[test]
+    fn a_session_knows_who_shares_its_replay() {
+        let (_, mut one) = crate::test_session_pair();
+        let (_, mut other) = crate::test_session_pair();
+        one.use_replay(SharedReplay::for_peer_shards(2));
+        other.use_replay(SharedReplay::for_peer_shards(2));
+        assert!(!one.replay_is_shared() && !one.shares_replay_with(&other));
+        other.use_replay(one.share_replay());
+        assert!(one.replay_is_shared() && one.shares_replay_with(&other));
+    }
+
     /// A session reports its replay windows' size, and follows a sized one.
     #[test]
     fn a_session_reports_its_replay_size() {
