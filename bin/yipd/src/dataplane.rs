@@ -987,6 +987,12 @@ impl DataPlane {
     /// `None`, a peer that never said, keeps the layout that suits any count.
     pub fn size_replay_for_peer(&mut self, shards: Option<u8>) {
         if let Some(count) = shards {
+            // Shared, the windows would be replaced here and not elsewhere:
+            // one counter could then be accepted once on each side.
+            debug_assert!(
+                !self.session.replay_is_shared(),
+                "replay windows are sized before they are shared"
+            );
             self.session
                 .use_replay(yip_crypto::session::SharedReplay::for_peer_shards(count));
             self.replay_sized_for = Some(count);
@@ -1006,6 +1012,12 @@ impl DataPlane {
     /// Heap bytes of this epoch's replay windows.
     pub fn replay_heap_bytes(&self) -> usize {
         self.session.replay_heap_bytes()
+    }
+
+    /// As if the peer's `Capabilities` had said `shards`.
+    #[cfg(test)]
+    pub(crate) fn hear_peer_shards(&mut self, shards: u8) {
+        self.caps.shards = Some(shards);
     }
 
     /// Take over from the epoch a rekey supersedes. Keys change; the path and
@@ -2360,7 +2372,8 @@ impl DataPlane {
             let caps = ControlFrame::Capabilities {
                 ratchet: true,
                 seen: self.caps.ratchets,
-                shards: u8::try_from(self.shard.1).ok(),
+                // The stride the counters really step by.
+                shards: u8::try_from(self.session.stride()).ok(),
             };
             return self.emit_control(&caps, now_ms);
         }
@@ -4114,9 +4127,11 @@ mod tests {
         );
         // Packets still open, once each.
         let dgs = a.on_tun_packet(&[0x45u8; 60], 1_000).to_vec();
-        for dg in &dgs {
-            let _ = b.on_udp_datagram(&dg.bytes, 1_000);
-        }
+        let delivered = dgs
+            .iter()
+            .filter(|dg| !matches!(b.on_udp_datagram(&dg.bytes, 1_000), Outcome::None))
+            .count();
+        assert!(delivered > 0, "the first delivery opens");
         let replayed = dgs
             .iter()
             .filter(|dg| !matches!(b.on_udp_datagram(&dg.bytes, 1_001), Outcome::None))

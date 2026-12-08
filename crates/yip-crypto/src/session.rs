@@ -677,6 +677,16 @@ impl SharedReplay {
             .unwrap_or(0)
     }
 
+    /// Whether a clone of these windows is held elsewhere.
+    pub fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.classes) > 1
+    }
+
+    /// Whether `other` is these same windows.
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.classes, &other.classes)
+    }
+
     /// Heap bytes of the windows: their classes, and anything those hold.
     pub fn heap_bytes(&self) -> usize {
         std::mem::size_of_val(&*self.classes)
@@ -745,6 +755,17 @@ impl Session {
     /// to another session that holds the same keys.
     pub fn share_replay(&self) -> SharedReplay {
         self.replays.clone()
+    }
+
+    /// Whether another holder (a shard, a crypto worker) shares these replay
+    /// windows: replacing them then would split one counter space in two.
+    pub fn replay_is_shared(&self) -> bool {
+        self.replays.is_shared()
+    }
+
+    /// Whether `other` holds these same replay windows.
+    pub fn shares_replay_with(&self, other: &Session) -> bool {
+        self.replays.is_same(&other.replays)
     }
 
     /// Heap bytes of the receive keys' replay windows.
@@ -1489,6 +1510,18 @@ mod sized_tests {
         );
         session.use_replay(SharedReplay::for_peer_shards(1));
         assert_eq!(session.replay_heap_bytes(), 128 + REPLAY_WORDS_STANDARD * 8);
+    }
+
+    /// A clone shares the windows; a fresh layout does not.
+    #[test]
+    fn a_clone_shares_the_windows() {
+        let replay = SharedReplay::for_peer_shards(2);
+        assert!(!replay.is_shared());
+        let clone = replay.clone();
+        assert!(replay.is_shared() && replay.is_same(&clone));
+        assert!(!replay.is_same(&SharedReplay::for_peer_shards(2)));
+        drop(clone);
+        assert!(!replay.is_shared());
     }
 
     /// `latest` and `floor` use the sized class count.

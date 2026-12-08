@@ -5529,3 +5529,45 @@ fn a_rekey_with_a_peer_that_never_said_keeps_the_full_replay() {
     };
     assert_eq!(next, first);
 }
+
+/// Sized at a rekey, a sharded daemon's new epoch is one set of replay windows
+/// on every shard: a packet accepted on one is refused on all.
+#[test]
+fn a_sized_rekey_gives_every_shard_the_same_replay_windows() {
+    let mut pair = ShardedPair::new(4);
+    for t in [10, 20, 30, 40] {
+        tick_into(&mut pair.a[0], &mut pair.b[0], pair.ep_a, t);
+        tick_into(&mut pair.b[0], &mut pair.a[0], pair.ep_b, t);
+        pair.sync(t);
+    }
+    assert_eq!(current_dp(&pair.b[0]).peer_shard_count(), Some(4));
+    let first = current_dp(&pair.a[0]).replay_heap_bytes();
+    let peer_hex: String = pair.a[0].peers[0]
+        .pubkey
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    pair.a[0].trigger_rekey(&peer_hex, 1_000).expect("rekey");
+    let inits: Vec<_> = pair.a[0].drain_tick_egress();
+    let mut resp = Vec::new();
+    for init in &inits {
+        resp.extend(resp_bytes(&pair.b[0].on_udp(pair.ep_a, &init.bytes, 1_001)));
+    }
+    pair.sync(1_001);
+    let _ = pair.a[0].on_udp(pair.ep_b, &resp[0], 1_002);
+    pair.sync(1_002);
+    let data = pair.a[2].on_tun(&dummy_tun_pkt(), 1_003)[0].bytes.clone();
+    assert!(delivers(&pair.b[3].on_udp(pair.ep_a, &data, 1_004)));
+    pair.sync(1_004);
+
+    for side in [&pair.a, &pair.b] {
+        let zero = current_dp(&side[0]);
+        assert!(zero.replay_heap_bytes() * 10 < first, "sized for 4 shards");
+        for pm in side.iter() {
+            assert!(current_dp(pm).session().shares_replay_with(zero.session()));
+        }
+    }
+    for shard in 0..4 {
+        assert!(!delivers(&pair.b[shard].on_udp(pair.ep_a, &data, 1_005)));
+    }
+}

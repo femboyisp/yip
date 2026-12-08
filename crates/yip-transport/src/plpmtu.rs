@@ -22,6 +22,10 @@ pub const MAGIC_CAPABILITIES: [u8; 2] = [0xFF, 0x43];
 const CAP_RATCHET: u8 = 0b01;
 /// [`ControlFrame::Capabilities`] flag: the sender has received the peer's.
 const CAP_SEEN: u8 = 0b10;
+/// [`ControlFrame::Capabilities`]: the flags' high four bits hold the sender's
+/// shard count, 0 for not said. A version that does not know them ignores them,
+/// as it does any flag it does not know.
+const CAP_SHARDS_SHIFT: u32 = 4;
 
 /// Discrete search ladder of candidate symbol sizes corresponding to common MTU standards:
 /// - Tier 0: 1120 (safe minimum wire budget / IPv6 1280 / cellular relays)
@@ -57,15 +61,17 @@ pub enum ControlFrame {
     },
     /// The sender's number of worker shards.
     Shards(u8),
-    /// What the sender supports. Three or four bytes, too short for a loss
-    /// report, so an older peer drops it as malformed.
+    /// What the sender supports. Three bytes, too short for a loss report, so
+    /// a version without it drops it as malformed; one with it ignores the
+    /// flags it does not know.
     Capabilities {
         /// The sender steps its keys on the clock (the idle key ratchet).
         ratchet: bool,
         /// The sender has received the peer's `Capabilities`.
         seen: bool,
         /// The sender's number of worker shards, which its packet counters
-        /// are split by; `None` from a version that does not say.
+        /// are split by; `None` from a version that does not say. Only 1-15
+        /// can be said: any other count is sent as `None`.
         shards: Option<u8>,
     },
 }
@@ -115,8 +121,10 @@ impl ControlFrame {
                 if *seen {
                     flags |= CAP_SEEN;
                 }
+                if let Some(count @ 1..=15) = *shards {
+                    flags |= count << CAP_SHARDS_SHIFT;
+                }
                 bytes.push(flags);
-                bytes.extend(*shards);
                 bytes
             }
         }
@@ -148,12 +156,13 @@ impl ControlFrame {
             })
         } else if bytes.len() == 3 && bytes[0..2] == MAGIC_SHARDS {
             Some(Self::Shards(bytes[2]))
-        } else if matches!(bytes.len(), 3 | 4) && bytes[0..2] == MAGIC_CAPABILITIES {
+        } else if bytes.len() == 3 && bytes[0..2] == MAGIC_CAPABILITIES {
             // Flags this version does not know are ignored.
+            let shards = bytes[2] >> CAP_SHARDS_SHIFT;
             Some(Self::Capabilities {
                 ratchet: bytes[2] & CAP_RATCHET != 0,
                 seen: bytes[2] & CAP_SEEN != 0,
-                shards: bytes.get(3).copied(),
+                shards: (shards != 0).then_some(shards),
             })
         } else {
             LossReport::decode(bytes).map(Self::Feedback)
@@ -458,28 +467,36 @@ mod tests {
             let encoded = frame.encode();
             assert_eq!(encoded, [0xFF, 0x43, flags]);
             assert_eq!(ControlFrame::decode(&encoded), Some(frame));
-            for count in [1, 4, 8, 255] {
+            for count in [1, 4, 8, 15] {
                 let frame = ControlFrame::Capabilities {
                     ratchet,
                     seen,
                     shards: Some(count),
                 };
                 let encoded = frame.encode();
-                assert_eq!(encoded, [0xFF, 0x43, flags, count]);
+                assert_eq!(encoded, [0xFF, 0x43, flags | count << 4]);
                 assert_eq!(ControlFrame::decode(&encoded), Some(frame));
+            }
+            // A count that does not fit is not said.
+            for count in [0, 16, 255] {
+                let frame = ControlFrame::Capabilities {
+                    ratchet,
+                    seen,
+                    shards: Some(count),
+                };
+                assert_eq!(frame.encode(), [0xFF, 0x43, flags]);
             }
         }
         // Too short to be a loss report, so an older peer drops it as malformed.
         assert_eq!(LossReport::decode(&[0xFF, 0x43, 0b01]), None);
-        assert_eq!(LossReport::decode(&[0xFF, 0x43, 0b01, 1]), None);
         assert_eq!(ControlFrame::decode(&[0xFF, 0x43]), None);
-        assert_eq!(ControlFrame::decode(&[0xFF, 0x43, 0b01, 1, 0]), None);
+        assert_eq!(ControlFrame::decode(&[0xFF, 0x43, 0b01, 0]), None);
     }
 
     #[test]
     fn unknown_flags_bits_are_ignored() {
         assert_eq!(
-            ControlFrame::decode(&[0xFF, 0x43, 0b1111_1101]),
+            ControlFrame::decode(&[0xFF, 0x43, 0b0000_1101]),
             Some(ControlFrame::Capabilities {
                 ratchet: true,
                 seen: false,
@@ -487,13 +504,34 @@ mod tests {
             })
         );
         assert_eq!(
-            ControlFrame::decode(&[0xFF, 0x43, 0b1111_1100]),
+            ControlFrame::decode(&[0xFF, 0x43, 0b0011_1100]),
             Some(ControlFrame::Capabilities {
                 ratchet: false,
                 seen: false,
-                shards: None,
+                shards: Some(3),
             })
         );
+    }
+
+    /// A version that knows `Capabilities` but not the shard count reads the
+    /// ratchet and seen flags of one that says it, since it ignores flags it
+    /// does not know: the shard count travels inside the three-byte frame.
+    #[test]
+    fn a_version_without_the_shard_count_still_reads_the_flags() {
+        let older = |bytes: &[u8]| {
+            (bytes.len() == 3 && bytes[0..2] == MAGIC_CAPABILITIES)
+                .then(|| (bytes[2] & CAP_RATCHET != 0, bytes[2] & CAP_SEEN != 0))
+        };
+        for (ratchet, seen) in [(false, false), (true, false), (false, true), (true, true)] {
+            for count in 1..=15 {
+                let frame = ControlFrame::Capabilities {
+                    ratchet,
+                    seen,
+                    shards: Some(count),
+                };
+                assert_eq!(older(&frame.encode()), Some((ratchet, seen)));
+            }
+        }
     }
 
     #[test]

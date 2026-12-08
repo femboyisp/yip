@@ -625,9 +625,14 @@ impl EpochSet {
         if self.rekey.is_some() {
             return false;
         }
+        if self.force_rekey {
+            return true;
+        }
+        let age = now_ms.saturating_sub(self.current_created_ms);
         // A shard count from the peer that the replay state was not sized for
-        // drops a slow shard's packets until a rekey sizes it again.
-        if self.force_rekey || self.current.replay_mismatched() {
+        // drops a slow shard's packets until a rekey sizes it again. Not more
+        // often than desynced clocks force one, however often the count moves.
+        if self.current.replay_mismatched() && age >= DESYNC_REKEY_GAP_MS {
             return true;
         }
         // An epoch that carried data is rekeyed on the interval whether or not
@@ -643,7 +648,6 @@ impl EpochSet {
             interval_ms.max(IDLE_REKEY_MS)
         };
         let interval_ms = rekey_interval_for(interval_ms, self.current.conn_tag());
-        let age = now_ms.saturating_sub(self.current_created_ms);
         if is_glare_winner {
             age >= interval_ms
         } else {
@@ -1421,6 +1425,24 @@ mod tests {
         match feed(&mut peer_old, &mut set, &payload2, retire_at) {
             EpochInbound::None => {}
             _ => panic!("expected old-epoch frame to no longer open after retirement"),
+        }
+    }
+
+    /// A shard count the replay state was not sized for asks for a rekey on
+    /// either side of the glare, but not before the epoch is
+    /// `DESYNC_REKEY_GAP_MS` old; a count that agrees asks for none.
+    #[test]
+    fn a_disagreeing_shard_count_asks_for_a_rekey_at_most_so_often() {
+        let interval = 60 * 60_000;
+        let (_peer, us) = epoch_pair();
+        let mut set = EpochSet::new(us, 1_000);
+        set.current.size_replay_for_peer(Some(1));
+        set.current.hear_peer_shards(1);
+        assert!(!set.needs_rekey(1_000 + DESYNC_REKEY_GAP_MS, true, interval));
+        set.current.hear_peer_shards(4);
+        for winner in [true, false] {
+            assert!(!set.needs_rekey(1_000 + DESYNC_REKEY_GAP_MS - 1, winner, interval));
+            assert!(set.needs_rekey(1_000 + DESYNC_REKEY_GAP_MS, winner, interval));
         }
     }
 
