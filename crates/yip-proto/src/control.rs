@@ -1235,6 +1235,25 @@ mod tests {
     }
 
     #[test]
+    fn a_subscription_includes_the_peers_unless_told_not_to() {
+        let sub = |json: &str| serde_json::from_str::<ControlCmd>(json).unwrap();
+        assert_eq!(
+            sub(r#"{"cmd":"subscribe","interval_ms":500}"#),
+            ControlCmd::Subscribe {
+                interval_ms: 500,
+                peers: true
+            }
+        );
+        assert_eq!(
+            sub(r#"{"cmd":"subscribe","interval_ms":500,"peers":false}"#),
+            ControlCmd::Subscribe {
+                interval_ms: 500,
+                peers: false
+            }
+        );
+    }
+
+    #[test]
     fn each_command_needs_its_tier() {
         let tier = |json: &str| {
             serde_json::from_str::<ControlCmd>(json)

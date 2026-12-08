@@ -220,6 +220,52 @@ fn frames_need_nothing_from_the_event_loop() {
     );
 }
 
+/// Blank lines are skipped, not answered.
+#[test]
+fn blank_lines_get_no_answer() {
+    let (mut pm, path) = daemon("blank");
+    let mut c = Client::connect(&path);
+    c.writer.write_all(b"\n  \n").expect("write");
+    let r = c.ask(&mut pm, &hello(1, 1));
+    assert_eq!(
+        r["protocol_version"], 1,
+        "the first answer is the hello's: {r}"
+    );
+}
+
+/// A last request cut off by the client closing its side is still
+/// answered, and then the daemon closes the connection.
+#[test]
+fn a_request_without_a_newline_is_answered_at_eof() {
+    use std::io::Read;
+    let (_pm, path) = daemon("eof");
+    let mut s = UnixStream::connect(&path).expect("connect");
+    s.write_all(hello(1, 1).to_string().as_bytes())
+        .expect("write");
+    s.shutdown(std::net::Shutdown::Write).expect("shutdown");
+    s.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .expect("timeout");
+    let mut out = String::new();
+    s.read_to_string(&mut out)
+        .expect("the daemon answers and closes within 3 s");
+    assert!(out.contains(r#""protocol_version":1"#), "{out}");
+}
+
+/// Without a subscription, a connection that sends nothing is closed after
+/// the 5 s timeout.
+#[test]
+fn an_idle_connection_is_closed() {
+    use std::io::Read;
+    let (_pm, path) = daemon("idle-close");
+    let mut s = UnixStream::connect(&path).expect("connect");
+    s.set_read_timeout(Some(std::time::Duration::from_secs(8)))
+        .expect("timeout");
+    let started = std::time::Instant::now();
+    let mut buf = [0u8; 16];
+    assert_eq!(s.read(&mut buf).expect("closed, not timed out"), 0);
+    assert!(started.elapsed() >= std::time::Duration::from_secs(4));
+}
+
 /// `peers: false` leaves the per-peer stats out.
 #[test]
 fn frames_can_leave_out_the_peers() {

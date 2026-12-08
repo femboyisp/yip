@@ -454,7 +454,6 @@ impl ControlHandle {
 
     /// Drain and execute all pending control requests against the provided `PeerManager`.
     pub fn drain_and_dispatch(&self, pm: &mut PeerManager, device_name: &str, start_time: Instant) {
-        self.publish_metrics(pm);
         while let Ok(req) = self.try_recv() {
             let resp = dispatch_cmd(pm, req.cmd, device_name, start_time);
             let _ = req.responder.send(resp);
@@ -3356,6 +3355,83 @@ mod tests {
         assert_eq!(roles.admin.uids, vec![5]);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("control_admin") && warnings[0].contains("no such user yip"));
+    }
+
+    fn subscribed_session(interval_ms: u64) -> (super::Session, super::MetricsSlot, Instant) {
+        use super::{Grant, Session, TelemetrySource};
+        use yip_proto::control::ControlTier::Read;
+        let source = std::sync::Arc::new(TelemetrySource::default());
+        *source.metrics.write().unwrap() =
+            Some(std::sync::Arc::new(crate::metrics::MetricsRegistry::new()));
+        let mut session = Session {
+            version: 1,
+            grant: Grant {
+                tier: Read,
+                owner: false,
+            },
+            metrics: source.clone(),
+            subscription: None,
+        };
+        session.subscribe(interval_ms, true).expect("subscribed");
+        let t0 = session.subscription.as_ref().unwrap().next;
+        (session, source, t0)
+    }
+
+    /// A frame is due at each interval, not before; a late one does not
+    /// bring on a burst, the next comes an interval after it.
+    #[test]
+    fn frames_come_once_per_interval_without_bursts() {
+        let (mut s, _, t0) = subscribed_session(100);
+        let ms = Duration::from_millis;
+        let seq = |line: Vec<u8>| -> u64 {
+            let v: serde_json::Value = serde_json::from_slice(&line).unwrap();
+            v["telemetry"]["seq"].as_u64().unwrap()
+        };
+        assert_eq!(s.frame_if_due(t0).map(seq), Some(0), "the first at once");
+        assert!(
+            s.frame_if_due(t0 + ms(99)).is_none(),
+            "not before the interval"
+        );
+        assert_eq!(s.frame_if_due(t0 + ms(100)).map(seq), Some(1));
+        assert_eq!(s.frame_if_due(t0 + ms(1000)).map(seq), Some(2), "late");
+        assert!(s.frame_if_due(t0 + ms(1049)).is_none(), "no burst");
+        assert_eq!(s.frame_if_due(t0 + ms(1050)).map(seq), Some(3));
+    }
+
+    /// The peers go out in the first frame and again only after the daemon
+    /// refreshes them.
+    #[test]
+    fn peers_are_sent_only_after_a_refresh() {
+        let (mut s, source, t0) = subscribed_session(100);
+        let ms = Duration::from_millis;
+        let has_peers = |line: Vec<u8>| -> bool {
+            let v: serde_json::Value = serde_json::from_slice(&line).unwrap();
+            v["telemetry"].get("peers").is_some()
+        };
+        assert_eq!(s.frame_if_due(t0).map(has_peers), Some(true));
+        assert_eq!(s.frame_if_due(t0 + ms(100)).map(has_peers), Some(false));
+        let metrics = source.metrics.read().unwrap().clone().unwrap();
+        metrics.update_peer_stats(Vec::new());
+        assert_eq!(
+            s.frame_if_due(t0 + ms(200)).map(has_peers),
+            Some(true),
+            "refreshed"
+        );
+        assert_eq!(s.frame_if_due(t0 + ms(300)).map(has_peers), Some(false));
+    }
+
+    /// One serialized snapshot serves every subscriber for 50 ms.
+    #[test]
+    fn a_snapshot_is_reused_for_half_the_shortest_interval() {
+        let (_, source, t0) = subscribed_session(100);
+        let ms = Duration::from_millis;
+        let snap = |at| source.parts(at).unwrap().0;
+        let first = snap(t0);
+        assert!(std::sync::Arc::ptr_eq(&first, &snap(t0 + ms(49))), "reused");
+        assert!(
+            !std::sync::Arc::ptr_eq(&first, &snap(t0 + ms(50))),
+            "rebuilt"
+        );
     }
 
     #[test]
