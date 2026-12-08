@@ -35,6 +35,7 @@ All notable changes to this project are documented here, following
 - **Jittered Idle Keepalives (`bin/yipd`).** With obfuscation on, an idle session's keepalives are now 20-25 s apart, drawn afresh after each one, instead of exactly every 25 s, so they carry no fixed period for traffic analysis to match. They never go past 25 s, to stay inside common 30 s NAT timeouts. Without obfuscation they stay exactly 25 s apart.
 
 ### Fixed
+- **High-RTT Benchmark Failed on "Connection refused" (`crates/yip-bench`).** The sweep started the iperf3 client a fixed 0.5 s after the server, which was once too short. It now waits until the server listens. For each bad run (a stall, or no result) the CI job also keeps the inner TCP's state sampled every 200 ms, the iperf3 output and both yipd logs in its artifact, so a rare stall comes with evidence.
 - **A Peer Behind NAT Never Reconnected After Its Session Was Dropped (`bin/yipd`, #395).**
   - Dropping a session (a revoked or expired certificate at rekey, the certificate liveness sweep, or peer removal) returned the peer to idle but left its path state marked as committed to the old path. Neither the next packet to the peer nor the rendezvous pass then started another lookup, punch or handshake, so a rendezvous-only peer stayed unreachable until restart.
   - Dropping a session now resets the path state. In a test with each peer behind a real NAT, a dropped session answers again in milliseconds instead of never.
