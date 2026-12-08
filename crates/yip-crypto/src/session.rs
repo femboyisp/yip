@@ -1380,6 +1380,19 @@ mod growing_tests {
         assert!(!w.check_and_set(SMALL_BITS * 2));
     }
 
+    /// A window grows only when it must: in-order traffic that still fits in
+    /// 1 KB leaves it at 1 KB, wherever the counters start.
+    #[test]
+    fn a_window_that_still_fits_stays_small() {
+        for start in [0, 64 * 1_000_000 + 5] {
+            let mut w = ReplayWindow::growing();
+            for c in start..start + SMALL_BITS - 64 {
+                assert!(w.check_and_set(c));
+            }
+            assert_eq!(w.heap_bytes(), REPLAY_WORDS_STANDARD * 8, "start {start}");
+        }
+    }
+
     /// A plain Standard window never grows.
     #[test]
     fn a_standard_window_does_not_grow() {
@@ -1464,6 +1477,18 @@ mod sized_tests {
         for c in accepted {
             assert!(!replay.commit(c), "replay of {c} accepted");
         }
+    }
+
+    /// A session reports its replay windows' size, and follows a sized one.
+    #[test]
+    fn a_session_reports_its_replay_size() {
+        let (_, mut session) = crate::test_session_pair();
+        assert_eq!(
+            session.replay_heap_bytes(),
+            SharedReplay::new().heap_bytes()
+        );
+        session.use_replay(SharedReplay::for_peer_shards(1));
+        assert_eq!(session.replay_heap_bytes(), 128 + REPLAY_WORDS_STANDARD * 8);
     }
 
     /// `latest` and `floor` use the sized class count.
