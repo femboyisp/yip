@@ -875,59 +875,6 @@ async fn rescan_roots_dir(
     }
 }
 
-/// Which of this server's addresses each client last sent to (#394).
-///
-/// A server bound to the wildcard address on a host with several addresses
-/// must answer from the one a client sent to: the client's NAT holds a mapping
-/// for that address and drops anything from another. A reply to the sender
-/// uses the address its datagram arrived on; a datagram for another client (a
-/// relayed packet, a punch candidate) uses the address that client last sent
-/// to. Only datagrams that decode are noted, entries lapse a registration's
-/// lifetime after the client's last one, and the table is capped, so a flood
-/// of junk cannot grow it.
-struct LocalAddrs {
-    by_client: HashMap<SocketAddr, (IpAddr, u64)>,
-    cap: usize,
-}
-
-impl LocalAddrs {
-    fn new(cap: usize) -> Self {
-        Self {
-            by_client: HashMap::new(),
-            cap,
-        }
-    }
-
-    /// `client` sent to our address `local` at `now_ms`.
-    fn note(&mut self, client: SocketAddr, local: IpAddr, now_ms: u64) {
-        if self.by_client.len() < self.cap || self.by_client.contains_key(&client) {
-            self.by_client.insert(client, (local, now_ms));
-        }
-    }
-
-    /// The source for a datagram to `dst`, sent while handling one from `src`
-    /// that arrived on `local`: `None` leaves it to the kernel.
-    fn source_for(
-        &self,
-        dst: SocketAddr,
-        src: SocketAddr,
-        local: Option<IpAddr>,
-    ) -> Option<IpAddr> {
-        if dst == src {
-            local
-        } else {
-            self.by_client.get(&dst).map(|&(ip, _)| ip)
-        }
-    }
-
-    /// Forget clients not heard from in a registration's lifetime.
-    fn sweep(&mut self, now_ms: u64) {
-        self.by_client.retain(|_, &mut (_, seen)| {
-            now_ms.saturating_sub(seen) < yip_rendezvous::server::REG_TTL_MS
-        });
-    }
-}
-
 /// Have `sock` report the local address of each datagram (Linux).
 #[cfg(target_os = "linux")]
 fn enable_local_addrs(sock: &tokio::net::UdpSocket) -> std::io::Result<()> {
@@ -971,10 +918,25 @@ async fn send_udp(
     dst: SocketAddr,
     from: Option<IpAddr>,
 ) -> std::io::Result<usize> {
-    sock.async_io(tokio::io::Interest::WRITABLE, || {
-        yip_io::pktinfo::send(sock, wire, dst, from)
-    })
-    .await
+    let sent = sock
+        .async_io(tokio::io::Interest::WRITABLE, || {
+            yip_io::pktinfo::send(sock, wire, dst, from)
+        })
+        .await;
+    match sent {
+        // The pinned address is gone (removed since the client registered):
+        // let the kernel choose rather than drop the datagram.
+        Err(e)
+            if from.is_some()
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::AddrNotAvailable
+                ) =>
+        {
+            sock.send_to(wire, dst).await
+        }
+        other => other,
+    }
 }
 
 /// Not Linux: the kernel chooses the source.
@@ -1010,8 +972,10 @@ async fn run_udp(
             .unwrap_or(0)
     };
     let mut rx = [0u8; 2048];
-    enable_local_addrs(&sock)?;
-    let mut locals = LocalAddrs::new(yip_rendezvous::server::MAX_RATE_ENTRIES);
+    if let Err(e) = enable_local_addrs(&sock) {
+        // Degrade to the kernel's choice of source rather than not serving.
+        eprintln!("yip-rendezvous: cannot learn datagrams' local addresses ({e}); replies leave from the kernel's choice");
+    }
     let mut sweep =
         tokio::time::interval_at(tokio::time::Instant::now() + SWEEP_INTERVAL, SWEEP_INTERVAL);
     loop {
@@ -1023,23 +987,28 @@ async fn run_udp(
                 // the plain bytes exactly as before Task 4.
                 if let Some(msg) = decode_inbound(obf_key.as_ref(), &rx[..n]) {
                     let now = now_ms(base);
-                    if let Some(ip) = local {
-                        locals.note(src, ip, now);
-                    }
-                    let replies = {
+                    // Each datagram leaves from the address its client sent
+                    // to (#394): a reply from the one this request arrived
+                    // on, one for another client (a relayed packet, a punch
+                    // hint) from the one that client registered on.
+                    let replies: Vec<_> = {
                         let mut s = server.lock().await;
-                        s.handle(src, msg, now, now_secs())
+                        let out = s.handle_on(src, local, msg, now, now_secs());
+                        out.into_iter()
+                            .map(|(dst, reply)| {
+                                let from = if dst == src { local } else { s.local_addr_for(dst, now) };
+                                (dst, reply, from)
+                            })
+                            .collect()
                     };
-                    for (dst, reply) in replies {
+                    for (dst, reply, from) in replies {
                         let wire = wrap_reply(obf_key.as_ref(), &reply);
-                        let from = locals.source_for(dst, src, local);
                         // Best-effort; drop on error.
                         let _ = send_udp(&sock, &wire, dst, from).await;
                     }
                 }
             }
             _ = sweep.tick() => {
-                locals.sweep(now_ms(base));
                 let mut s = server.lock().await;
                 s.sweep(now_ms(base));
                 // Lets the netns money tests (and operators) grep stderr for the
@@ -1048,74 +1017,6 @@ async fn run_udp(
                 eprintln!("relay-forwarded={}", s.forwarded_count());
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod local_addr_tests {
-    use super::LocalAddrs;
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-
-    const NEAR: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
-    const FAR: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
-
-    fn client(last: u8) -> SocketAddr {
-        SocketAddr::from((Ipv4Addr::new(192, 0, 2, last), 4000))
-    }
-
-    /// A reply goes from the address its request arrived on; a datagram for
-    /// another client from the address that client last sent to; one for a
-    /// client never heard from is left to the kernel.
-    #[test]
-    fn each_datagram_goes_from_the_address_its_client_sent_to() {
-        let mut locals = LocalAddrs::new(16);
-        locals.note(client(1), FAR, 0);
-        locals.note(client(2), NEAR, 0);
-        assert_eq!(
-            locals.source_for(client(1), client(1), Some(FAR)),
-            Some(FAR)
-        );
-        assert_eq!(
-            locals.source_for(client(2), client(1), Some(FAR)),
-            Some(NEAR)
-        );
-        assert_eq!(locals.source_for(client(3), client(1), Some(FAR)), None);
-        // The arrival address wins over what was noted for the sender before.
-        assert_eq!(
-            locals.source_for(client(2), client(2), Some(FAR)),
-            Some(FAR)
-        );
-        // A client that moves to the other address is followed.
-        locals.note(client(2), FAR, 1);
-        assert_eq!(locals.source_for(client(2), client(1), None), Some(FAR));
-    }
-
-    /// Entries lapse a registration's lifetime after the client's last
-    /// datagram; a client still sending stays.
-    #[test]
-    fn a_silent_client_is_forgotten_after_a_registration_lifetime() {
-        let ttl = yip_rendezvous::server::REG_TTL_MS;
-        let mut locals = LocalAddrs::new(16);
-        locals.note(client(1), FAR, 0);
-        locals.note(client(2), FAR, 0);
-        locals.note(client(2), FAR, ttl);
-        locals.sweep(ttl - 1);
-        assert_eq!(locals.source_for(client(1), client(9), None), Some(FAR));
-        locals.sweep(ttl);
-        assert_eq!(locals.source_for(client(1), client(9), None), None);
-        assert_eq!(locals.source_for(client(2), client(9), None), Some(FAR));
-    }
-
-    /// Past the cap, new clients are not noted, and known ones still update.
-    #[test]
-    fn the_table_is_capped() {
-        let mut locals = LocalAddrs::new(2);
-        locals.note(client(1), NEAR, 0);
-        locals.note(client(2), NEAR, 0);
-        locals.note(client(3), FAR, 0);
-        assert_eq!(locals.source_for(client(3), client(9), None), None);
-        locals.note(client(1), FAR, 1);
-        assert_eq!(locals.source_for(client(1), client(9), None), Some(FAR));
     }
 }
 

@@ -174,6 +174,8 @@ ip netns exec "$NS_B" ip route add default via "$IP_R_B" dev "$VETH_B_N"
 # on deserves to be asserted, not assumed).
 ip netns exec "$NS_R" sysctl -q -w net.ipv4.ip_forward=0
 
+ip netns exec "$NS_R" sysctl -q -w net.ipv4.conf.all.forwarding=0
+
 if [ "${RDV_TARGET:-near}" = far ]; then
     command -v iptables >/dev/null 2>&1 || { echo "[error] RDV_TARGET=far needs iptables"; exit 1; }
     echo "[setup] A and B accept only UDP replies to flows they started (NAT-like)"
@@ -182,7 +184,6 @@ if [ "${RDV_TARGET:-near}" = far ]; then
         ip netns exec "$ns" iptables -A INPUT -p udp -j DROP
     done
 fi
-ip netns exec "$NS_R" sysctl -q -w net.ipv4.conf.all.forwarding=0
 
 # ── 4. start yip-rendezvous in R, bound on both subnets ───────────────────────
 LOG_RDV="$TMPDIR_TEST/rdv.log"

@@ -92,7 +92,9 @@ pub fn recv(
                 (libc::IPPROTO_IP, libc::IP_PKTINFO) => {
                     let info =
                         std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::in_pktinfo>());
-                    local = Some(IpAddr::from(info.ipi_addr.s_addr.to_ne_bytes()));
+                    // ipi_spec_dst is the local address; ipi_addr the
+                    // header's destination, a broadcast one included.
+                    local = Some(IpAddr::from(info.ipi_spec_dst.s_addr.to_ne_bytes()));
                 }
                 (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => {
                     let info =
@@ -104,7 +106,17 @@ pub fn recv(
             cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
         }
     }
+    let local = local.filter(|ip| can_be_source(*ip));
     Ok((len, src, local))
+}
+
+/// Whether `ip` could be a datagram's source: a unicast address, not a
+/// broadcast, multicast or unspecified one.
+fn can_be_source(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => !(v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast()),
+        IpAddr::V6(v6) => !(v6.is_unspecified() || v6.is_multicast()),
+    }
 }
 
 /// Send `payload` to `dst` from the local address `src`, or from the one the
@@ -369,6 +381,17 @@ mod tests {
         let err = send(&sock, b"x", to, Some(IpAddr::V6(Ipv6Addr::LOCALHOST)))
             .expect_err("family mismatch");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// Only unicast addresses are reported as a local address to reply from.
+    #[test]
+    fn only_unicast_addresses_can_be_a_source() {
+        for ok in ["192.0.2.1", "127.0.0.2", "::1", "2001:db8::1", "fe80::1"] {
+            assert!(can_be_source(ok.parse().unwrap()), "{ok}");
+        }
+        for bad in ["0.0.0.0", "255.255.255.255", "224.0.0.1", "::", "ff02::1"] {
+            assert!(!can_be_source(bad.parse().unwrap()), "{bad}");
+        }
     }
 
     /// Without `enable`, no local address is reported.
