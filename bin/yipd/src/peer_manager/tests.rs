@@ -4836,6 +4836,14 @@ fn idle_run(ratchet: bool, minutes: u64) -> IdleRun {
                 datagrams += 1;
             }
         }
+        // Idle epochs are rekeyed 8 minutes apart at the soonest, a few
+        // handshake datagrams each: fail at once on a rekey storm rather than
+        // simulating the rest of it.
+        let most = usize::try_from(8 * (t / (8 * 60_000) + 1)).unwrap_or(usize::MAX);
+        assert!(
+            handshakes <= most,
+            "{handshakes} handshake datagrams by {t} ms"
+        );
         for (side, pm) in [(true, &a), (false, &b)] {
             let dp = current_dp(pm);
             let step = steps.entry((side, dp.conn_tag())).or_insert(0);
