@@ -36,6 +36,8 @@ systemd_checks='
 for u in yipd yip-rendezvous; do
     grep -q "^ExecStart=/usr/bin/" /usr/lib/systemd/system/$u.service
 done
+grep -q "^EnvironmentFile=-/etc/default/yip-rendezvous" /usr/lib/systemd/system/yip-rendezvous.service
+sh /packaging/scripts/check-rendezvous-settings.sh /etc/default/yip-rendezvous
 '
 
 check() {
@@ -72,6 +74,7 @@ for s in yipd yip-rendezvous; do
     test -x /etc/init.d/\$s
     grep -q '^command=\"/usr/bin/' /etc/init.d/\$s
 done
+sh /packaging/scripts/check-rendezvous-settings.sh /etc/conf.d/yip-rendezvous
 apk del yip
 test ! -e /usr/bin/yipd
 "

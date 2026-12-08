@@ -1,0 +1,18 @@
+# Settings for the yip-rendezvous service (rendezvous & relay server).
+#
+# The server will not start until you choose how nodes register: uncomment ONE
+# of the YIP_RENDEZVOUS_ARGS lines below, then restart the service.
+#
+# Signed registrations (recommended): only nodes holding a certificate from
+# your network's CA (see yip-ca) can register. Point --roots at the CA's root
+# certificate and give the 32-hex-digit network id it was issued for.
+#YIP_RENDEZVOUS_ARGS="--roots /etc/yip/roots.pem --network-id 00000000000000000000000000000000"
+#
+# Unsigned registrations: anyone who can reach this server can register as
+# any node id and receive that node's relayed traffic (GHSA-6h6h). Use it only
+# on a network you trust end to end.
+#YIP_RENDEZVOUS_ARGS="--allow-unsigned"
+#
+# The server listens on UDP 0.0.0.0:443. To change it, add --listen-udp to the
+# line you chose, e.g. "--allow-unsigned --listen-udp 0.0.0.0:4433".
+# yip-rendezvous --help lists every option.
