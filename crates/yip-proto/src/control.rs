@@ -199,25 +199,68 @@ pub enum ControlCmd {
     GetConfig,
 }
 
+/// How much power a control command needs, lowest first. A peer granted a
+/// tier may run every command at or below it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlTier {
+    /// Look at the daemon: status, peers, routes, metrics, config.
+    Read,
+    /// Run the tunnel without changing who is in it: FEC, DAITA and
+    /// split-tunnel settings, pings, traces, crypto counters.
+    Operate,
+    /// Change membership or the daemon itself: peers, transports, tickets,
+    /// certificates, rekeys, XDP mode, reloads.
+    Admin,
+}
+
+impl ControlTier {
+    /// The tier's name, as the config and error messages spell it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Operate => "operate",
+            Self::Admin => "admin",
+        }
+    }
+}
+
 impl ControlCmd {
-    /// Returns true if this command performs daemon state mutations or active network probing
-    /// requiring root or daemon-owner credentials.
-    pub fn is_privileged(&self) -> bool {
-        !matches!(
-            self,
+    /// The tier a peer needs to run this command.
+    pub fn tier(&self) -> ControlTier {
+        match self {
             Self::Hello { .. }
-                | Self::Status
-                | Self::ListPeers
-                | Self::CertStatus
-                | Self::GetFecStatus
-                | Self::GetDaitaStatus
-                | Self::GetRoutes
-                | Self::GetTopology
-                | Self::GetSplitTunnelStatus
-                | Self::GetMetrics { .. }
-                | Self::GetXdpStatus
-                | Self::GetConfig
-        )
+            | Self::Status
+            | Self::ListPeers
+            | Self::CertStatus
+            | Self::GetFecStatus
+            | Self::GetDaitaStatus
+            | Self::GetRoutes
+            | Self::GetTopology
+            | Self::GetSplitTunnelStatus
+            | Self::GetMetrics { .. }
+            | Self::GetXdpStatus
+            | Self::GetConfig => ControlTier::Read,
+            Self::SetFecConfig { .. }
+            | Self::SetDaitaConfig { .. }
+            | Self::SetSplitTunnelConfig { .. }
+            | Self::PingPeer { .. }
+            | Self::TracePath { .. }
+            | Self::GetCryptoStatus { .. } => ControlTier::Operate,
+            Self::AddPeer { .. }
+            | Self::RemovePeer { .. }
+            | Self::SetTransport { .. }
+            | Self::CertRenew
+            | Self::TriggerRekey { .. }
+            | Self::SetXdpMode { .. }
+            | Self::CreateTicket { .. }
+            | Self::Reload { .. } => ControlTier::Admin,
+        }
+    }
+
+    /// Whether this command needs more than the read tier.
+    pub fn is_privileged(&self) -> bool {
+        self.tier() > ControlTier::Read
     }
 }
 
@@ -1137,5 +1180,49 @@ mod tests {
             endpoint: None,
         }
         .is_privileged());
+    }
+
+    #[test]
+    fn each_command_needs_its_tier() {
+        let tier = |json: &str| {
+            serde_json::from_str::<ControlCmd>(json)
+                .unwrap_or_else(|e| panic!("{json}: {e}"))
+                .tier()
+        };
+        for json in [
+            r#"{"cmd":"hello","min_version":1,"max_version":1}"#,
+            r#"{"cmd":"status"}"#,
+            r#"{"cmd":"get_config"}"#,
+        ] {
+            assert_eq!(tier(json), ControlTier::Read, "{json}");
+        }
+        for json in [
+            r#"{"cmd":"set_fec_config"}"#,
+            r#"{"cmd":"set_daita_config"}"#,
+            r#"{"cmd":"set_split_tunnel"}"#,
+            r#"{"cmd":"ping_peer","peer_node_id":"x"}"#,
+            r#"{"cmd":"trace_path","peer_node_id":"x"}"#,
+            r#"{"cmd":"get_crypto_status"}"#,
+        ] {
+            assert_eq!(tier(json), ControlTier::Operate, "{json}");
+        }
+        for json in [
+            r#"{"cmd":"add_peer","public_key":"x"}"#,
+            r#"{"cmd":"remove_peer","public_key":"x"}"#,
+            r#"{"cmd":"set_transport","public_key":"x","transport":"udp"}"#,
+            r#"{"cmd":"cert_renew"}"#,
+            r#"{"cmd":"trigger_rekey","peer":"x"}"#,
+            r#"{"cmd":"set_xdp_mode","mode":"off"}"#,
+            r#"{"cmd":"create_ticket"}"#,
+            r#"{"cmd":"reload"}"#,
+        ] {
+            assert_eq!(tier(json), ControlTier::Admin, "{json}");
+        }
+        assert!(ControlTier::Read < ControlTier::Operate);
+        assert!(ControlTier::Operate < ControlTier::Admin);
+        let names: Vec<_> = [ControlTier::Read, ControlTier::Operate, ControlTier::Admin]
+            .map(ControlTier::name)
+            .into();
+        assert_eq!(names, ["read", "operate", "admin"]);
     }
 }

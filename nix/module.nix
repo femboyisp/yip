@@ -71,6 +71,7 @@ in
 
       # Members of `yip` may use yipd's control socket without root.
       users.groups.yip = { };
+      users.groups.yip-operators = { };
 
       systemd.services.yipd = {
         description = "yip high-performance obfuscated mesh VPN daemon";
@@ -92,6 +93,8 @@ in
             "CAP_NET_RAW"
             "CAP_BPF"
             "CAP_IPC_LOCK"
+            # Gives the control socket to the yip group.
+            "CAP_CHOWN"
           ];
           AmbientCapabilities = [
             "CAP_NET_ADMIN"

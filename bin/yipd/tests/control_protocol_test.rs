@@ -6,6 +6,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 
 use serde_json::{json, Value};
+use yipd::config::{ControlPrincipal, ControlRolesSpec};
 use yipd::control::{ControlHandle, SocketAccess};
 use yipd::peer_manager::PeerManager;
 
@@ -303,36 +304,67 @@ fn an_outsider_gets_eacces_and_then_forbidden() {
         group: Some(group),
         mode: None,
     };
-    let (mut pm, _) = daemon("member-unused");
-    let h = ControlHandle::bind_with(&path, &member).expect("bind");
-    pm.set_control(Some(h), "yip-test0".into(), std::time::Instant::now());
-    let client_path = path.clone();
-    let client = std::thread::spawn(move || {
-        connect_as_nobody(
-            &client_path,
-            gid,
-            &[
-                r#"{"cmd":"get_routes"}"#,
-                r#"{"cmd":"remove_peer","public_key":"00"}"#,
-                r#"{"cmd":"reload","path":"/etc/shadow"}"#,
-            ],
-        )
-    });
-    for _ in 0..1000 {
-        if client.is_finished() {
-            break;
+    let ask = |roles: &ControlRolesSpec, requests: &'static [&'static str]| {
+        let (mut pm, _) = daemon("member-unused");
+        let h = ControlHandle::bind_with_roles(&path, &member, roles).expect("bind");
+        pm.set_control(Some(h), "yip-test0".into(), std::time::Instant::now());
+        let client_path = path.clone();
+        let client = std::thread::spawn(move || connect_as_nobody(&client_path, gid, requests));
+        for _ in 0..1000 {
+            if client.is_finished() {
+                break;
+            }
+            let _ = pm.tick(1_000);
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let _ = pm.tick(1_000);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        let out = client.join().expect("client");
+        let lines: Vec<Value> = out
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|_| panic!("JSON: {l}")))
+            .collect();
+        assert_eq!(lines.len(), requests.len().max(1), "{out}");
+        lines
+    };
+    const READ: &str = r#"{"cmd":"get_routes"}"#;
+    const OPERATE: &str = r#"{"cmd":"set_fec_config","preset":"off"}"#;
+    const ADMIN: &str = r#"{"cmd":"remove_peer","public_key":"00"}"#;
+    const FILE: &str = r#"{"cmd":"reload","path":"/etc/shadow"}"#;
+    let forbidden = |r: &Value| r["code"] == "forbidden";
+
+    // By default a control-group member reads, and is refused the
+    // commands that run or change the daemon.
+    let r = ask(&ControlRolesSpec::default(), &[READ, OPERATE, ADMIN, FILE]);
+    assert_eq!(r[0]["ok"], true, "a member reads: {}", r[0]);
+    for r in &r[1..] {
+        assert!(forbidden(r), "a member changes nothing: {r}");
     }
-    let out = client.join().expect("client");
-    let lines: Vec<Value> = out
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap_or_else(|_| panic!("JSON: {l}")))
-        .collect();
-    assert_eq!(lines.len(), 3, "{out}");
-    assert_eq!(lines[0]["ok"], true, "a member reads: {}", lines[0]);
-    for r in &lines[1..] {
-        assert_eq!(r["code"], "forbidden", "a member changes nothing: {r}");
-    }
+
+    // An operator group runs the tunnel, and still does not change it.
+    let operators = ControlRolesSpec {
+        operate: Some(vec![ControlPrincipal::Gid(gid)]),
+        ..ControlRolesSpec::default()
+    };
+    let r = ask(&operators, &[READ, OPERATE, ADMIN, FILE]);
+    assert_eq!(r[0]["ok"], true, "{}", r[0]);
+    assert!(!forbidden(&r[1]), "an operator operates: {}", r[1]);
+    assert!(forbidden(&r[2]), "{}", r[2]);
+    assert!(forbidden(&r[3]), "{}", r[3]);
+
+    // An admin changes the daemon, but only root and the daemon's user name
+    // files for it to open.
+    let admins = ControlRolesSpec {
+        admin: Some(vec![ControlPrincipal::Uid(65534)]),
+        ..ControlRolesSpec::default()
+    };
+    let r = ask(&admins, &[ADMIN, FILE]);
+    assert!(!forbidden(&r[0]), "an admin administers: {}", r[0]);
+    assert!(forbidden(&r[1]), "but names no file: {}", r[1]);
+
+    // With no role at all, not even the group gets in.
+    let nobody = ControlRolesSpec {
+        read: Some(vec![]),
+        ..ControlRolesSpec::default()
+    };
+    let r = ask(&nobody, &[]);
+    assert!(forbidden(&r[0]), "{}", r[0]);
 }
