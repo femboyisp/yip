@@ -769,18 +769,45 @@ yipctl top
 
 #### Who may use the control socket
 
-Root, the user `yipd` runs as, and members of the `yip` group. Group members
-may run the read-only commands (status, peers, routes, metrics, config, ...);
-commands that change the daemon or probe the network (adding peers, reload,
-rekey, tickets, ping, ...) still need root or the daemon's user and answer
-anyone else with a `forbidden` error. The packages create the group; add a user with `usermod -aG yip <user>` (they must log in
-again). When the group exists the socket is `0660` and owned by it, otherwise
-`0600`. Anyone else gets `EACCES` from `connect()`. Each connection's
-credentials are checked as well (`SO_PEERCRED`, with supplementary groups from
-`SO_PEERGROUPS`), so a socket opened wider still answers outsiders with a
-`forbidden` error. `YIP_CONTROL_SOCKET_GROUP` names another group and
-`YIP_CONTROL_SOCKET_MODE` sets the mode; without the group no group bits are
-kept. On platforms other than Linux the credentials cannot be read and every
+Each command needs one of three roles; a higher role includes the lower ones.
+
+| Role | Commands | Held by default |
+|------|----------|-----------------|
+| `read` | status, peers, routes, topology, metrics, FEC/DAITA/split-tunnel/XDP status, config, telemetry | the `yip` group |
+| `operate` | FEC, DAITA and split-tunnel settings, `ping`, `trace`, crypto counters | the `yip-operators` group |
+| `admin` | add/remove peers, transports, tickets, certificate renewal, rekey, XDP mode, `reload` | nobody |
+
+Root and the user `yipd` runs as hold every role. Change who holds one in the
+config (each replaces that role's default; empty or `none` grants it to nobody):
+
+```
+control_read    = group:yip
+control_operate = group:yip-operators, user:alice
+control_admin   = uid:1001
+```
+
+Entries are `user:NAME`, `group:NAME`, `uid:N` or `gid:N`, looked up when the
+daemon starts (a name that does not exist is skipped with a warning; `reload`
+does not change them). A command above the caller's role, and a connection
+with no role at all, gets a `forbidden` error. Whatever the role, only root
+and the daemon's user may name files for the daemon to open (`reload` with a
+`path`, split-tunnel `apps` given as paths), since it opens them with its own
+rights.
+
+Who can open the socket at all is set by its file permissions: when the `yip`
+group exists the socket is `0660` and owned by it, otherwise `0600`, and
+anyone else gets `EACCES` from `connect()`. So give operators and admins the
+`yip` group too, or open the socket wider with `YIP_CONTROL_SOCKET_MODE` (the
+roles are still checked on every connection, from `SO_PEERCRED` with
+supplementary groups from `SO_PEERGROUPS`). `YIP_CONTROL_SOCKET_GROUP` names
+another group, which then also becomes the default `read` role; without the
+group no group bits are kept. Giving the socket to the group needs
+`CAP_CHOWN`, which the shipped systemd unit and NixOS module grant; if it
+fails, yipd says so and the socket is for root and its own user only.
+
+The packages create both groups. Add a user with `usermod -aG yip <user>`
+(and `usermod -aG yip-operators <user>` to operate); they must log in again.
+On platforms other than Linux the credentials cannot be read and every
 connection is refused.
 
 #### The control protocol (for client authors)
@@ -831,9 +858,15 @@ counts. `peers` lists each peer's state, RTT, traffic and FEC recoveries;
 frame was missed. Replies to other commands arrive among the frames: a frame
 is the message with a `telemetry` field. `{"cmd":"unsubscribe"}` stops the
 stream; so does closing the connection. A client that stops reading is
-disconnected after 5 s. The frames are built on the daemon's control thread
-from counters it already keeps, so subscribing adds nothing to the packet
-path.
+disconnected once the socket's buffer is full and a write has waited 5 s.
+Each frame is built on the connection's own thread from counters the daemon
+already keeps and from the per-peer statistics it refreshes every 500 ms (1 ms
+per peer on meshes over 500 peers), so subscribers add no work to the packet
+path, and peer figures can be up to that old.
+
+Connections are limited to 64 at once. Eight of them are kept for root and
+the daemon's user, and no other user may hold more than 16, so one user's
+idle connections cannot lock out the rest.
 
 Why JSON lines and not a binary encoding: the control socket carries a few
 small messages a second at most, so encoding cost doesn't matter. JSON keeps

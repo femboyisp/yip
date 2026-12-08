@@ -15,7 +15,8 @@ pub const MAX_CONCURRENT_HTTP_CLIENTS: usize = 16;
 #[derive(Debug)]
 pub struct MetricsRegistry {
     start_time: Instant,
-    cached_peer_stats: RwLock<Vec<crate::peer_manager::PeerStats>>,
+    /// Swapped whole, so readers hold the lock only to clone the `Arc`.
+    cached_peer_stats: RwLock<std::sync::Arc<Vec<crate::peer_manager::PeerStats>>>,
     // Traffic
     tx_bytes: AtomicU64,
     rx_bytes: AtomicU64,
@@ -55,7 +56,7 @@ impl MetricsRegistry {
     pub fn new() -> Self {
         Self {
             start_time: Instant::now(),
-            cached_peer_stats: RwLock::new(Vec::new()),
+            cached_peer_stats: RwLock::new(std::sync::Arc::new(Vec::new())),
             tx_bytes: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
             tx_packets: AtomicU64::new(0),
@@ -82,6 +83,7 @@ impl MetricsRegistry {
 
     /// Update the cached peer telemetry statistics for exposition fallback.
     pub fn update_peer_stats(&self, stats: Vec<crate::peer_manager::PeerStats>) {
+        let stats = std::sync::Arc::new(stats);
         if let Ok(mut lock) = self.cached_peer_stats.write() {
             *lock = stats;
         }
@@ -89,6 +91,11 @@ impl MetricsRegistry {
 
     /// Retrieve the cached peer telemetry statistics.
     pub fn get_cached_peer_stats(&self) -> Vec<crate::peer_manager::PeerStats> {
+        self.shared_peer_stats().as_ref().clone()
+    }
+
+    /// The cached peer statistics without copying them.
+    pub fn shared_peer_stats(&self) -> std::sync::Arc<Vec<crate::peer_manager::PeerStats>> {
         self.cached_peer_stats
             .read()
             .map(|lock| lock.clone())

@@ -13,7 +13,7 @@ use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::config::PeerConfig;
+use crate::config::{ControlPrincipal, ControlRolesSpec, PeerConfig};
 use crate::peer_manager::{PeerManager, PeerStats};
 
 pub use yip_proto::control::*;
@@ -281,7 +281,14 @@ pub struct ControlHandle {
     rx: Receiver<ControlRequest>,
     _worker: JoinHandle<()>,
     socket_path: PathBuf,
+    metrics: MetricsSlot,
 }
+
+/// The daemon's metrics, published by the event loop for the connection
+/// threads, which build telemetry frames from them without asking it.
+type MetricsSlot = std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<MetricsRegistry>>>>;
+
+use crate::metrics::MetricsRegistry;
 
 impl ControlHandle {
     /// Bind a new UNIX domain socket listener at `path` and spawn the
@@ -298,6 +305,26 @@ impl ControlHandle {
     /// connection is then checked against the peer's credentials too, see
     /// [`may_control`].
     pub fn bind_with(path: impl AsRef<Path>, access: &SocketAccess) -> std::io::Result<Self> {
+        Self::bind_with_roles(path, access, &ControlRolesSpec::default())
+    }
+
+    /// [`bind`](Self::bind) for a daemon's config: the socket access from
+    /// the environment, the roles from `control_read` / `control_operate` /
+    /// `control_admin`.
+    pub fn bind_configured(
+        path: impl AsRef<Path>,
+        roles: &ControlRolesSpec,
+    ) -> std::io::Result<Self> {
+        Self::bind_with_roles(path, &SocketAccess::from_env(), roles)
+    }
+
+    /// [`bind_with`](Self::bind_with) and the roles that say who may run
+    /// what, see [`ControlRoles`].
+    pub fn bind_with_roles(
+        path: impl AsRef<Path>,
+        access: &SocketAccess,
+        roles: &ControlRolesSpec,
+    ) -> std::io::Result<Self> {
         use std::os::unix::fs::PermissionsExt;
         let path = path.as_ref().to_path_buf();
         if path.exists() {
@@ -310,11 +337,23 @@ impl ControlHandle {
         let listener = UnixListener::bind(&path)?;
         listener.set_nonblocking(false)?;
 
-        let control_gid = access
-            .group
-            .as_deref()
-            .and_then(lookup_group_gid)
-            .filter(|gid| std::os::unix::fs::chown(&path, None, Some(*gid)).is_ok());
+        let control_gid = access.group.as_deref().and_then(|name| {
+            let Some(gid) = lookup_group_gid(name) else {
+                eprintln!("yipd: control: no group `{name}`: the socket is for root and the daemon's user only");
+                return None;
+            };
+            match std::os::unix::fs::chown(&path, None, Some(gid)) {
+                Ok(()) => Some(gid),
+                Err(e) => {
+                    eprintln!(
+                        "yipd: control: cannot give the socket to group `{name}` ({e}); \
+                         the service needs CAP_CHOWN. It is for root and the daemon's user only"
+                    );
+                    None
+                }
+            }
+        });
+        let roles = std::sync::Arc::new(ControlRoles::resolve(roles, access));
         let mode = match (access.mode, control_gid) {
             (Some(mode), Some(_)) => mode,
             // Without the control group, no group access at all.
@@ -326,17 +365,20 @@ impl ControlHandle {
 
         let (tx, rx) = channel();
         let socket_path = path.clone();
+        let metrics = MetricsSlot::default();
+        let listener_metrics = metrics.clone();
 
         let worker = thread::Builder::new()
             .name("yipd-control".into())
             .spawn(move || {
-                run_listener(listener, tx, control_gid);
+                run_listener(listener, tx, roles, listener_metrics);
             })?;
 
         Ok(Self {
             rx,
             _worker: worker,
             socket_path,
+            metrics,
         })
     }
 
@@ -347,9 +389,27 @@ impl ControlHandle {
 
     /// Drain and execute all pending control requests against the provided `PeerManager`.
     pub fn drain_and_dispatch(&self, pm: &mut PeerManager, device_name: &str, start_time: Instant) {
+        self.publish_metrics(pm);
         while let Ok(req) = self.try_recv() {
             let resp = dispatch_cmd(pm, req.cmd, device_name, start_time);
             let _ = req.responder.send(resp);
+        }
+    }
+}
+
+impl ControlHandle {
+    /// Let the connection threads see `pm`'s metrics; a lock only when they
+    /// change (once, or after `set_metrics`).
+    pub(crate) fn publish_metrics(&self, pm: &PeerManager) {
+        let current = pm.metrics();
+        let same = self.metrics.read().is_ok_and(|slot| {
+            slot.as_ref()
+                .is_some_and(|m| std::sync::Arc::ptr_eq(m, &current))
+        });
+        if !same {
+            if let Ok(mut slot) = self.metrics.write() {
+                *slot = Some(current);
+            }
         }
     }
 }
@@ -389,37 +449,164 @@ pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 static ACTIVE_CLIENTS: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether a peer may use the control socket: root, the daemon's own user,
-/// or a member (primary or supplementary) of the control group. Unknown
-/// credentials are refused. Group members get the read-only commands only,
-/// see [`may_run_privileged`].
-pub fn may_control(
-    cred: Option<&yip_io::PeerCred>,
-    daemon_uid: u32,
-    control_gid: Option<u32>,
-) -> bool {
-    let Some(cred) = cred else {
-        return false;
-    };
-    cred.uid == 0 || cred.uid == daemon_uid || control_gid.is_some_and(|gid| cred.in_group(gid))
+/// The users and groups holding one control tier.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Principals {
+    pub uids: Vec<u32>,
+    pub gids: Vec<u32>,
 }
 
-/// Whether a peer may run privileged commands (those that change the daemon
-/// or probe the network, [`ControlCmd::is_privileged`]): root or the
-/// daemon's own user, not merely the control group.
-pub fn may_run_privileged(cred: Option<&yip_io::PeerCred>, daemon_uid: u32) -> bool {
-    cred.is_some_and(|c| c.uid == 0 || c.uid == daemon_uid)
+impl Principals {
+    /// Whether `cred` is one of these users or in one of these groups,
+    /// primary or supplementary.
+    pub fn admits(&self, cred: &yip_io::PeerCred) -> bool {
+        self.uids.contains(&cred.uid) || self.gids.iter().any(|gid| cred.in_group(*gid))
+    }
+
+    /// Look the names up. A name that does not exist is left out, with a
+    /// warning when `warn` (it was configured, not a default).
+    fn resolve(list: &[ControlPrincipal], tier: ControlTier, warn: bool) -> Self {
+        let mut out = Self::default();
+        for p in list {
+            let found = match p {
+                ControlPrincipal::Uid(uid) => {
+                    out.uids.push(*uid);
+                    true
+                }
+                ControlPrincipal::Gid(gid) => {
+                    out.gids.push(*gid);
+                    true
+                }
+                ControlPrincipal::User(name) => {
+                    lookup_user_uid(name).map(|u| out.uids.push(u)).is_some()
+                }
+                ControlPrincipal::Group(name) => {
+                    lookup_group_gid(name).map(|g| out.gids.push(g)).is_some()
+                }
+            };
+            if !found && warn {
+                eprintln!(
+                    "yipd: control: `control_{}` names {p:?}, which does not exist; skipped",
+                    tier.name()
+                );
+            }
+        }
+        out
+    }
+}
+
+/// What a connected peer may do: run commands up to `tier`, and, as root or
+/// the daemon's own user (`owner`), name files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Grant {
+    pub tier: ControlTier,
+    pub owner: bool,
+}
+
+/// Who holds each control tier. Root and the daemon's own user hold all
+/// three; a higher tier includes the lower ones.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ControlRoles {
+    pub read: Principals,
+    pub operate: Principals,
+    pub admin: Principals,
+}
+
+/// The group whose members may operate the daemon by default.
+pub const DEFAULT_OPERATOR_GROUP: &str = "yip-operators";
+
+impl ControlRoles {
+    /// The roles in `spec`, with its defaults: the control group (`yip`)
+    /// reads, `yip-operators` operates, nobody else administers.
+    pub fn resolve(spec: &ControlRolesSpec, access: &SocketAccess) -> Self {
+        let default_read: Vec<_> = access
+            .group
+            .iter()
+            .cloned()
+            .map(ControlPrincipal::Group)
+            .collect();
+        let default_operate = vec![ControlPrincipal::Group(DEFAULT_OPERATOR_GROUP.into())];
+        let tier =
+            |list: &Option<Vec<ControlPrincipal>>, default: &[ControlPrincipal], t| match list {
+                Some(list) => Principals::resolve(list, t, true),
+                None => Principals::resolve(default, t, false),
+            };
+        Self {
+            read: tier(&spec.read, &default_read, ControlTier::Read),
+            operate: tier(&spec.operate, &default_operate, ControlTier::Operate),
+            admin: tier(&spec.admin, &[], ControlTier::Admin),
+        }
+    }
+
+    /// What `cred` may do, or `None` if it may not use the socket at all.
+    /// Unknown credentials get nothing.
+    pub fn grant(&self, cred: Option<&yip_io::PeerCred>, daemon_uid: u32) -> Option<Grant> {
+        let cred = cred?;
+        let owner = cred.uid == 0 || cred.uid == daemon_uid;
+        let tier = if owner || self.admin.admits(cred) {
+            ControlTier::Admin
+        } else if self.operate.admits(cred) {
+            ControlTier::Operate
+        } else if self.read.admits(cred) {
+            ControlTier::Read
+        } else {
+            return None;
+        };
+        Some(Grant { tier, owner })
+    }
+}
+
+/// The uid of user `name`, from `/etc/passwd`.
+fn lookup_user_uid(name: &str) -> Option<u32> {
+    let content = std::fs::read_to_string("/etc/passwd").ok()?;
+    content.lines().find_map(|line| {
+        let mut parts = line.split(':');
+        let (user, _, uid) = (parts.next()?, parts.next()?, parts.next()?);
+        (user == name).then(|| uid.parse().ok()).flatten()
+    })
+}
+
+/// The command's wire name (`add_peer`, ...), for messages.
+fn command_name(cmd: &ControlCmd) -> String {
+    serde_json::to_value(cmd)
+        .ok()
+        .and_then(|v| v.get("cmd")?.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// Whether `cmd` names a file, which the daemon would open with its own
+/// rights: only root and the daemon's own user may do that.
+fn names_a_file(cmd: &ControlCmd) -> bool {
+    match cmd {
+        ControlCmd::Reload { path } => path.is_some(),
+        ControlCmd::SetSplitTunnelConfig {
+            apps: Some(apps), ..
+        } => apps.iter().any(|a| a.contains('/') || a.contains('\\')),
+        _ => false,
+    }
 }
 
 /// Background thread loop accepting connections and servicing client requests.
-fn run_listener(listener: UnixListener, req_tx: Sender<ControlRequest>, control_gid: Option<u32>) {
+fn run_listener(
+    listener: UnixListener,
+    req_tx: Sender<ControlRequest>,
+    roles: std::sync::Arc<ControlRoles>,
+    metrics: MetricsSlot,
+) {
+    let daemon_uid = yip_io::get_current_uid();
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
             break;
         };
-        let prev = ACTIVE_CLIENTS.fetch_add(1, Ordering::SeqCst);
-        if prev >= MAX_CONCURRENT_CLIENTS {
-            ACTIVE_CLIENTS.fetch_sub(1, Ordering::SeqCst);
+        // Credentials are read on Linux only; elsewhere every peer is refused.
+        #[cfg(target_os = "linux")]
+        let cred = yip_io::get_unix_peer_cred(&stream).ok();
+        #[cfg(not(target_os = "linux"))]
+        let cred: Option<yip_io::PeerCred> = None;
+        let uid = cred.as_ref().map(|c| c.uid);
+        let owner = uid.is_some_and(|u| u == 0 || u == daemon_uid);
+
+        let Some(slot) = ClientSlot::take(uid, owner) else {
             let mut writer = stream;
             let err_resp = ControlResponse::err_with(
                 ErrorCode::Busy,
@@ -427,27 +614,89 @@ fn run_listener(listener: UnixListener, req_tx: Sender<ControlRequest>, control_
             );
             let _ = send_response(&mut writer, &err_resp);
             continue;
-        }
+        };
 
         let tx = req_tx.clone();
+        let roles = roles.clone();
+        let metrics = metrics.clone();
         thread::spawn(move || {
-            struct ActiveGuard;
-            impl Drop for ActiveGuard {
-                fn drop(&mut self) {
-                    ACTIVE_CLIENTS.fetch_sub(1, Ordering::SeqCst);
+            let _slot = slot;
+            handle_client(stream, tx, &roles, cred, daemon_uid, metrics);
+        });
+    }
+}
+
+/// Connection slots kept for root and the daemon's own user, so other
+/// users holding every other slot cannot lock them out.
+pub const RESERVED_OWNER_CLIENTS: usize = 8;
+
+/// The most connections one user other than root or the daemon's own may
+/// hold at once.
+pub const MAX_CLIENTS_PER_UID: usize = 16;
+
+/// Connections held per uid (not counting root and the daemon's user).
+static CLIENTS_BY_UID: std::sync::Mutex<std::collections::BTreeMap<u32, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Whether one more connection fits: `active` connections in all, `mine`
+/// of them this user's.
+fn may_open(active: usize, mine: usize, owner: bool) -> bool {
+    if owner {
+        active < MAX_CONCURRENT_CLIENTS
+    } else {
+        active < MAX_CONCURRENT_CLIENTS - RESERVED_OWNER_CLIENTS && mine < MAX_CLIENTS_PER_UID
+    }
+}
+
+/// A held connection slot, given back when dropped.
+struct ClientSlot {
+    /// The uid it counts against; `None` for root, the daemon's user and
+    /// unknown credentials (refused right after).
+    uid: Option<u32>,
+}
+
+impl ClientSlot {
+    fn take(uid: Option<u32>, owner: bool) -> Option<Self> {
+        let counted = uid.filter(|_| !owner);
+        let mut by_uid = CLIENTS_BY_UID.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = counted.map_or(0, |u| by_uid.get(&u).copied().unwrap_or(0));
+        if !may_open(ACTIVE_CLIENTS.load(Ordering::SeqCst), mine, owner) {
+            return None;
+        }
+        ACTIVE_CLIENTS.fetch_add(1, Ordering::SeqCst);
+        if let Some(u) = counted {
+            *by_uid.entry(u).or_insert(0) += 1;
+        }
+        Some(Self { uid: counted })
+    }
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        let mut by_uid = CLIENTS_BY_UID.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(u) = self.uid {
+            if let Some(n) = by_uid.get_mut(&u) {
+                *n -= 1;
+                if *n == 0 {
+                    by_uid.remove(&u);
                 }
             }
-            let _guard = ActiveGuard;
-
-            handle_client(stream, tx, control_gid);
-        });
+        }
+        ACTIVE_CLIENTS.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 /// Read newline-delimited JSON commands from a client connection and write
 /// responses. A connection starts at protocol version 0 (unversioned) and
 /// moves to the version a `hello` settles on; it can say `hello` again.
-fn handle_client(stream: UnixStream, req_tx: Sender<ControlRequest>, control_gid: Option<u32>) {
+fn handle_client(
+    stream: UnixStream,
+    req_tx: Sender<ControlRequest>,
+    roles: &ControlRoles,
+    cred: Option<yip_io::PeerCred>,
+    daemon_uid: u32,
+    metrics: MetricsSlot,
+) {
     let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
 
@@ -456,28 +705,22 @@ fn handle_client(stream: UnixStream, req_tx: Sender<ControlRequest>, control_gid
     };
     let mut writer = stream;
 
-    // Credentials are read on Linux only; elsewhere every peer is refused.
-    #[cfg(target_os = "linux")]
-    let cred = yip_io::get_unix_peer_cred(&writer).ok();
-    #[cfg(not(target_os = "linux"))]
-    let cred: Option<yip_io::PeerCred> = None;
-    let daemon_uid = yip_io::get_current_uid();
-    let privileged = may_run_privileged(cred.as_ref(), daemon_uid);
-    if !may_control(cred.as_ref(), daemon_uid, control_gid) {
+    let Some(grant) = roles.grant(cred.as_ref(), daemon_uid) else {
         let _ = send_response(
             &mut writer,
             &ControlResponse::err_with(
                 ErrorCode::Forbidden,
-                "permission denied: the control socket is for root, the daemon's user and the control group",
+                "permission denied: no control role (control_read, control_operate, control_admin) includes you",
             ),
         );
         return;
-    }
+    };
 
     let mut session = Session {
         version: 0,
-        privileged,
+        grant,
         subscription: None,
+        metrics,
     };
     // Bytes of the request being read; kept across read timeouts, which a
     // subscription uses to wake for its next frame.
@@ -539,10 +782,8 @@ fn handle_client(stream: UnixStream, req_tx: Sender<ControlRequest>, control_gid
                 }
             }
         }
-        if let Some(frame) = session.frame_if_due(&req_tx, Instant::now()) {
-            let stop = frame.is_err();
-            let resp = frame.unwrap_or_else(|(code, msg)| ControlResponse::err_with(code, msg));
-            if send_response(&mut writer, &resp).is_err() || stop {
+        if let Some(frame) = session.frame_if_due(Instant::now()) {
+            if send_response(&mut writer, &frame).is_err() {
                 break;
             }
         }
@@ -553,8 +794,10 @@ fn handle_client(stream: UnixStream, req_tx: Sender<ControlRequest>, control_gid
 struct Session {
     /// The negotiated protocol version; 0 until a `hello`.
     version: u32,
-    /// Whether the peer may run privileged commands.
-    privileged: bool,
+    /// What the peer may run.
+    grant: Grant,
+    /// Where telemetry frames come from.
+    metrics: MetricsSlot,
     subscription: Option<Subscription>,
 }
 
@@ -616,9 +859,18 @@ impl Session {
                     message: "unsubscribed".into(),
                 }
             }
-            cmd if cmd.is_privileged() && !self.privileged => ControlResponse::err_with(
+            cmd if cmd.tier() > self.grant.tier => ControlResponse::err_with(
                 ErrorCode::Forbidden,
-                "permission denied: this command needs root or the daemon's user",
+                format!(
+                    "permission denied: `{}` needs the {} role; you have {}",
+                    command_name(&cmd),
+                    cmd.tier().name(),
+                    self.grant.tier.name()
+                ),
+            ),
+            cmd if names_a_file(&cmd) && !self.grant.owner => ControlResponse::err_with(
+                ErrorCode::Forbidden,
+                "permission denied: only root and the daemon's user may name files",
             ),
             cmd => match check_fields(&cmd, self.version) {
                 Err(refusal) => refused(refusal),
@@ -652,30 +904,32 @@ impl Session {
         Ok(())
     }
 
-    /// The next telemetry frame, if one is due at `now`. A frame fetched
+    /// The next telemetry frame, if one is due at `now`. A frame sent
     /// late does not bring on a burst: the next is an interval after `now`.
-    /// `Err` is a refusal after which the connection closes.
-    fn frame_if_due(
-        &mut self,
-        req_tx: &Sender<ControlRequest>,
-        now: Instant,
-    ) -> Option<Result<ControlResponse, Refusal>> {
+    /// Built here, on the connection's thread, from the counters and the
+    /// peer statistics the event loop already keeps (refreshed every 500 ms,
+    /// 1 ms per peer on big meshes); `None` until the event loop has run.
+    fn frame_if_due(&mut self, now: Instant) -> Option<ControlResponse> {
         let sub = self.subscription.as_mut()?;
         if now < sub.next {
             return None;
         }
         sub.next = (sub.next + sub.interval).max(now + sub.interval / 2);
-        let ask = ControlCmd::Subscribe {
-            interval_ms: u64::try_from(sub.interval.as_millis()).unwrap_or(u64::MAX),
-            peers: sub.peers,
+        let metrics = self.metrics.read().ok()?.clone()?;
+        let stats = metrics.shared_peer_stats();
+        let telemetry = TelemetryFrame {
+            seq: sub.seq,
+            snapshot: metrics.snapshot(&stats),
+            peers: if sub.peers {
+                stats.as_ref().clone()
+            } else {
+                Vec::new()
+            },
         };
-        Some(match run_on_event_loop(req_tx, ask) {
-            Ok(ControlResponse::Telemetry { ok, mut telemetry }) => {
-                telemetry.seq = sub.seq;
-                sub.seq += 1;
-                Ok(ControlResponse::Telemetry { ok, telemetry })
-            }
-            other => other,
+        sub.seq += 1;
+        Some(ControlResponse::Telemetry {
+            ok: true,
+            telemetry,
         })
     }
 }
@@ -767,23 +1021,11 @@ pub fn dispatch_cmd(
 ) -> ControlResponse {
     match cmd {
         // Answered by the connection handler, which owns the version.
-        ControlCmd::Hello { .. } | ControlCmd::Unsubscribe => ControlResponse::err_with(
-            ErrorCode::InvalidRequest,
-            "answered by the connection, not the event loop",
-        ),
-        // The connection keeps the subscription; the event loop builds one
-        // frame per ask, from counters it already keeps.
-        ControlCmd::Subscribe { peers, .. } => {
-            let stats = pm.peer_stats();
-            let snapshot = pm.metrics().snapshot(&stats);
-            ControlResponse::Telemetry {
-                ok: true,
-                telemetry: TelemetryFrame {
-                    seq: 0,
-                    snapshot,
-                    peers: if peers { stats } else { Vec::new() },
-                },
-            }
+        ControlCmd::Hello { .. } | ControlCmd::Subscribe { .. } | ControlCmd::Unsubscribe => {
+            ControlResponse::err_with(
+                ErrorCode::InvalidRequest,
+                "answered by the connection, not the event loop",
+            )
         }
         ControlCmd::Status => {
             let stats = pm.peer_stats();
@@ -2742,60 +2984,176 @@ pub fn run_cli_config(socket_path: &Path, json: bool) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    /// Root, the daemon's user and the control group, primary or
-    /// supplementary, may control the daemon; nobody else, and not a peer
-    /// whose credentials could not be read.
-    #[test]
-    fn only_root_the_daemon_user_and_the_control_group_may_control() {
-        use super::may_control;
-        use yip_io::PeerCred;
-        let (daemon, group) = (1000, 960);
-        let cred = |uid, gid, groups: &[u32]| PeerCred {
+    fn cred(uid: u32, gid: u32, groups: &[u32]) -> yip_io::PeerCred {
+        yip_io::PeerCred {
             uid,
             gid,
             groups: groups.to_vec(),
-        };
-        assert!(may_control(Some(&cred(0, 0, &[])), daemon, Some(group)));
-        assert!(may_control(Some(&cred(daemon, 100, &[])), daemon, None));
-        assert!(may_control(
-            Some(&cred(2000, group, &[])),
-            daemon,
-            Some(group)
-        ));
-        assert!(may_control(
-            Some(&cred(2000, 100, &[5, group])),
-            daemon,
-            Some(group)
-        ));
-        assert!(!may_control(
-            Some(&cred(2000, 100, &[5])),
-            daemon,
-            Some(group)
-        ));
-        assert!(!may_control(
-            Some(&cred(2000, group, &[group])),
-            daemon,
-            None
-        ));
-        assert!(!may_control(None, daemon, Some(group)));
+        }
     }
 
-    /// Privileged commands stay with root and the daemon's user: the control
-    /// group reads, it does not change the daemon.
+    fn roles() -> super::ControlRoles {
+        use super::{ControlRoles, Principals};
+        ControlRoles {
+            read: Principals {
+                uids: vec![],
+                gids: vec![960],
+            },
+            operate: Principals {
+                uids: vec![3000],
+                gids: vec![961],
+            },
+            admin: Principals {
+                uids: vec![4000],
+                gids: vec![962],
+            },
+        }
+    }
+
+    /// Root and the daemon's user hold every tier and may name files; the
+    /// roles give the rest their highest tier, primary or supplementary
+    /// group; nobody else, and no unreadable credentials, gets in.
     #[test]
-    fn only_root_and_the_daemon_user_run_privileged_commands() {
-        use super::may_run_privileged;
-        use yip_io::PeerCred;
-        let daemon = 1000;
-        let cred = |uid, gid, groups: &[u32]| PeerCred {
-            uid,
-            gid,
-            groups: groups.to_vec(),
+    fn each_peer_gets_its_highest_role() {
+        use super::Grant;
+        use yip_proto::control::ControlTier::{Admin, Operate, Read};
+        let (r, daemon) = (roles(), 1000);
+        let grant = |c: yip_io::PeerCred| r.grant(Some(&c), daemon);
+        let g = |tier, owner| Some(Grant { tier, owner });
+        assert_eq!(grant(cred(0, 0, &[])), g(Admin, true));
+        assert_eq!(grant(cred(daemon, 5, &[])), g(Admin, true));
+        assert_eq!(grant(cred(4000, 5, &[])), g(Admin, false));
+        assert_eq!(grant(cred(2000, 5, &[962])), g(Admin, false));
+        assert_eq!(grant(cred(3000, 5, &[])), g(Operate, false));
+        assert_eq!(grant(cred(2000, 961, &[])), g(Operate, false));
+        assert_eq!(
+            grant(cred(2000, 960, &[961])),
+            g(Operate, false),
+            "the higher"
+        );
+        assert_eq!(grant(cred(2000, 960, &[])), g(Read, false));
+        assert_eq!(grant(cred(2000, 5, &[1, 960])), g(Read, false));
+        assert_eq!(grant(cred(2000, 5, &[1])), None);
+        assert_eq!(r.grant(None, daemon), None);
+        let nobody = super::ControlRoles::default();
+        assert_eq!(nobody.grant(Some(&cred(2000, 960, &[960])), daemon), None);
+    }
+
+    /// Defaults: the control group reads, `yip-operators` operates (when it
+    /// exists), nobody else administers; a configured list replaces its
+    /// default, and an empty one grants nothing.
+    #[test]
+    fn roles_resolve_with_their_defaults() {
+        use super::{ControlRoles, Principals, SocketAccess};
+        use crate::config::{ControlPrincipal as P, ControlRolesSpec};
+        let access = |group: Option<&str>| SocketAccess {
+            group: group.map(str::to_owned),
+            mode: None,
         };
-        assert!(may_run_privileged(Some(&cred(0, 0, &[])), daemon));
-        assert!(may_run_privileged(Some(&cred(daemon, 5, &[])), daemon));
-        assert!(!may_run_privileged(Some(&cred(2000, 960, &[960])), daemon));
-        assert!(!may_run_privileged(None, daemon));
+        let root_gid = super::lookup_group_gid("root").expect("a root group");
+        let d = ControlRoles::resolve(&ControlRolesSpec::default(), &access(Some("root")));
+        assert_eq!(d.read.gids, vec![root_gid]);
+        assert_eq!(
+            d.operate.gids,
+            super::lookup_group_gid("yip-operators")
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(d.admin, Principals::default());
+        assert_eq!(
+            ControlRoles::resolve(&ControlRolesSpec::default(), &access(None)).read,
+            Principals::default()
+        );
+        let spec = ControlRolesSpec {
+            read: Some(vec![]),
+            operate: Some(vec![
+                P::Uid(7),
+                P::User("root".into()),
+                P::Group("no such group yip".into()),
+            ]),
+            admin: Some(vec![P::Gid(9), P::User("no such user yip".into())]),
+        };
+        let c = ControlRoles::resolve(&spec, &access(Some("root")));
+        assert_eq!(c.read, Principals::default());
+        assert_eq!(
+            c.operate,
+            Principals {
+                uids: vec![7, 0],
+                gids: vec![]
+            }
+        );
+        assert_eq!(
+            c.admin,
+            Principals {
+                uids: vec![],
+                gids: vec![9]
+            }
+        );
+    }
+
+    /// Others leave root and the daemon's user their reserved slots, and
+    /// no one other user holds more than their share.
+    #[test]
+    fn connection_slots_are_kept_for_owners_and_shared_out() {
+        use super::{
+            may_open, MAX_CLIENTS_PER_UID as PER_UID, MAX_CONCURRENT_CLIENTS as MAX,
+            RESERVED_OWNER_CLIENTS as KEPT,
+        };
+        assert!(may_open(MAX - 1, 0, true));
+        assert!(!may_open(MAX, 0, true));
+        assert!(may_open(MAX - KEPT - 1, 0, false));
+        assert!(!may_open(MAX - KEPT, 0, false));
+        assert!(may_open(0, PER_UID - 1, false));
+        assert!(!may_open(0, PER_UID, false));
+        assert!(may_open(0, PER_UID, true), "owners have no per-user cap");
+    }
+
+    #[test]
+    fn a_slot_counts_against_its_user_until_dropped() {
+        use super::{ClientSlot, CLIENTS_BY_UID, MAX_CLIENTS_PER_UID};
+        let uid = 4_000_000_123;
+        let held = |u| CLIENTS_BY_UID.lock().unwrap().get(&u).copied().unwrap_or(0);
+        let slots: Vec<_> = (0..MAX_CLIENTS_PER_UID)
+            .map(|_| ClientSlot::take(Some(uid), false).expect("a slot"))
+            .collect();
+        assert_eq!(held(uid), MAX_CLIENTS_PER_UID);
+        assert!(ClientSlot::take(Some(uid), false).is_none(), "over the cap");
+        let owner = ClientSlot::take(Some(uid), true).expect("an owner is not capped");
+        assert_eq!(held(uid), MAX_CLIENTS_PER_UID, "an owner is not counted");
+        drop(owner);
+        drop(slots);
+        assert_eq!(held(uid), 0);
+        assert!(!CLIENTS_BY_UID.lock().unwrap().contains_key(&uid));
+    }
+
+    #[test]
+    fn users_are_looked_up_by_name() {
+        assert_eq!(super::lookup_user_uid("root"), Some(0));
+        assert_eq!(super::lookup_user_uid("no such user yip"), None);
+    }
+
+    #[test]
+    fn reload_paths_and_app_paths_name_files() {
+        use super::{names_a_file, ControlCmd};
+        let split = |apps: &[&str]| ControlCmd::SetSplitTunnelConfig {
+            enabled: None,
+            mode: None,
+            cidrs: None,
+            domains: None,
+            apps: Some(apps.iter().map(|a| a.to_string()).collect()),
+        };
+        assert!(names_a_file(&ControlCmd::Reload {
+            path: Some("/etc/shadow".into())
+        }));
+        assert!(!names_a_file(&ControlCmd::Reload { path: None }));
+        assert!(names_a_file(&split(&["firefox", "/usr/bin/curl"])));
+        assert!(names_a_file(&split(&["C:\\curl.exe"])));
+        assert!(!names_a_file(&split(&["firefox"])));
+        assert!(!names_a_file(&ControlCmd::Status));
+        assert_eq!(
+            super::command_name(&ControlCmd::Reload { path: None }),
+            "reload"
+        );
     }
 
     #[test]

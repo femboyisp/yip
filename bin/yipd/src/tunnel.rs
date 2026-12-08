@@ -286,7 +286,10 @@ pub fn run(config: Config) -> io::Result<()> {
     }
     manager.set_crypto_workers(config.crypto_workers);
     let control_handle = if let Some(ref path) = config.control_socket {
-        Some(crate::control::ControlHandle::bind(path)?)
+        Some(crate::control::ControlHandle::bind_configured(
+            path,
+            &config.control_roles,
+        )?)
     } else {
         None
     };

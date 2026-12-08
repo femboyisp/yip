@@ -3778,6 +3778,7 @@ impl PeerManager {
 
         // ── control socket dispatch ───────────────────────────────────────────
         if let Some(ctrl) = self.control.as_ref() {
+            ctrl.publish_metrics(self);
             let mut reqs = Vec::new();
             while let Ok(req) = ctrl.try_recv() {
                 reqs.push(req);
