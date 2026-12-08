@@ -3269,6 +3269,7 @@ dependencies = [
  "tokio-boring",
  "x25519-dalek",
  "x509-parser",
+ "yip-io",
  "yip-membership",
  "yip-obf",
  "yip-rendezvous",

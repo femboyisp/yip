@@ -12,7 +12,7 @@ mod reality_replay;
 mod tls_front;
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -875,9 +875,84 @@ async fn rescan_roots_dir(
     }
 }
 
+/// Have `sock` report the local address of each datagram (Linux).
+#[cfg(target_os = "linux")]
+fn enable_local_addrs(sock: &tokio::net::UdpSocket) -> std::io::Result<()> {
+    yip_io::pktinfo::enable(sock, sock.local_addr()?.is_ipv6())
+}
+
+/// Not Linux: datagrams carry no local address.
+#[cfg(not(target_os = "linux"))]
+fn enable_local_addrs(_sock: &tokio::net::UdpSocket) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// One datagram: its length, sender, and the local address it was sent to.
+#[cfg(target_os = "linux")]
+async fn recv_udp(
+    sock: &tokio::net::UdpSocket,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr, Option<IpAddr>)> {
+    sock.async_io(tokio::io::Interest::READABLE, || {
+        yip_io::pktinfo::recv(sock, buf)
+    })
+    .await
+}
+
+/// Not Linux: no local address.
+#[cfg(not(target_os = "linux"))]
+async fn recv_udp(
+    sock: &tokio::net::UdpSocket,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr, Option<IpAddr>)> {
+    let (n, src) = sock.recv_from(buf).await?;
+    Ok((n, src, None))
+}
+
+/// Send `wire` to `dst` from the local address `from` (`None`: the kernel's
+/// choice).
+#[cfg(target_os = "linux")]
+async fn send_udp(
+    sock: &tokio::net::UdpSocket,
+    wire: &[u8],
+    dst: SocketAddr,
+    from: Option<IpAddr>,
+) -> std::io::Result<usize> {
+    let sent = sock
+        .async_io(tokio::io::Interest::WRITABLE, || {
+            yip_io::pktinfo::send(sock, wire, dst, from)
+        })
+        .await;
+    match sent {
+        // The pinned address is gone (removed since the client registered):
+        // let the kernel choose rather than drop the datagram.
+        Err(e)
+            if from.is_some()
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::AddrNotAvailable
+                ) =>
+        {
+            sock.send_to(wire, dst).await
+        }
+        other => other,
+    }
+}
+
+/// Not Linux: the kernel chooses the source.
+#[cfg(not(target_os = "linux"))]
+async fn send_udp(
+    sock: &tokio::net::UdpSocket,
+    wire: &[u8],
+    dst: SocketAddr,
+    _from: Option<IpAddr>,
+) -> std::io::Result<usize> {
+    sock.send_to(wire, dst).await
+}
+
 /// The UDP rendezvous task: recover a Message, drive the shared state machine,
-/// send replies. Sweeps on a 5 s interval. Behavior-identical to the previous
-/// blocking loop.
+/// send replies, each from the address its client sent to. Sweeps on a 5 s
+/// interval.
 async fn run_udp(
     sock: tokio::net::UdpSocket,
     server: Arc<Mutex<RendezvousServer>>,
@@ -897,23 +972,39 @@ async fn run_udp(
             .unwrap_or(0)
     };
     let mut rx = [0u8; 2048];
+    if let Err(e) = enable_local_addrs(&sock) {
+        // Degrade to the kernel's choice of source rather than not serving.
+        eprintln!("yip-rendezvous: cannot learn datagrams' local addresses ({e}); replies leave from the kernel's choice");
+    }
     let mut sweep =
         tokio::time::interval_at(tokio::time::Instant::now() + SWEEP_INTERVAL, SWEEP_INTERVAL);
     loop {
         tokio::select! {
-            r = sock.recv_from(&mut rx) => {
-                let (n, src) = r?;
+            r = recv_udp(&sock, &mut rx) => {
+                let (n, src, local) = r?;
                 // Obf on: unwrap the rendezvous envelope first (wrong key /
                 // wrong ptype ⇒ drop, fail-closed, no panic). Obf off: decode
                 // the plain bytes exactly as before Task 4.
                 if let Some(msg) = decode_inbound(obf_key.as_ref(), &rx[..n]) {
-                    let replies = {
+                    let now = now_ms(base);
+                    // Each datagram leaves from the address its client sent
+                    // to (#394): a reply from the one this request arrived
+                    // on, one for another client (a relayed packet, a punch
+                    // hint) from the one that client registered on.
+                    let replies: Vec<_> = {
                         let mut s = server.lock().await;
-                        s.handle(src, msg, now_ms(base), now_secs())
+                        let out = s.handle_on(src, local, msg, now, now_secs());
+                        out.into_iter()
+                            .map(|(dst, reply)| {
+                                let from = if dst == src { local } else { s.local_addr_for(dst, now) };
+                                (dst, reply, from)
+                            })
+                            .collect()
                     };
-                    for (dst, reply) in replies {
+                    for (dst, reply, from) in replies {
                         let wire = wrap_reply(obf_key.as_ref(), &reply);
-                        let _ = sock.send_to(&wire, dst).await; // best-effort; drop on error
+                        // Best-effort; drop on error.
+                        let _ = send_udp(&sock, &wire, dst, from).await;
                     }
                 }
             }
