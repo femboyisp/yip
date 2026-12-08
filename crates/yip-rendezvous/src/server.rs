@@ -653,9 +653,18 @@ impl RendezvousServer {
                 if !self.allow_unsigned {
                     return Vec::new();
                 }
+                // An unsigned refresh proves nothing beyond the source
+                // address, which can be forged: it keeps the local address
+                // of the live registration it refreshes. Only a new (or
+                // lapsed) registration takes the one it arrived on.
+                let kept = self
+                    .regs
+                    .get(&(None, node))
+                    .filter(|r| r.expiry_ms > now_ms)
+                    .and_then(|r| r.local);
                 if self.register_if_fresh(node, counter, src, now_ms) {
                     if let Some(reg) = self.regs.get_mut(&(None, node)) {
-                        reg.local = local;
+                        reg.local = kept.or(local);
                     }
                 }
                 Vec::new()
@@ -955,11 +964,17 @@ mod tests {
         // Nor does a replayed (stale) registration.
         s.handle_on(a, Some(near), reg(1), 2, now_secs(2));
         assert_eq!(s.local_addr_for(a, 2), Some(far));
-        // A fresh one does: the client moved to the other address.
+        // Nor does a fresh unsigned one: its source can be forged, so a
+        // refresh keeps the live registration's local address.
         s.handle_on(a, Some(near), reg(2), 3, now_secs(3));
-        assert_eq!(s.local_addr_for(a, 3), Some(near));
+        assert_eq!(s.local_addr_for(a, 3), Some(far));
         // It lapses with the registration, and other addresses have none.
         assert_eq!(s.local_addr_for(a, 3 + REG_TTL_MS), None);
+        assert_eq!(s.local_addr_for(addr("192.0.2.2:4000"), 3), None);
+        // A registration after the lapse takes its own.
+        let later = 3 + REG_TTL_MS;
+        s.handle_on(a, Some(near), reg(3), later, now_secs(later));
+        assert_eq!(s.local_addr_for(a, later), Some(near));
         assert_eq!(s.local_addr_for(addr("192.0.2.2:4000"), 3), None);
     }
 
