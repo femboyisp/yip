@@ -575,7 +575,7 @@ pub struct Sealed {
 /// share a class.
 const REPLAY_CLASSES: u64 = 840;
 
-/// The window of one class, which holds `counter / REPLAY_CLASSES`, on its own
+/// The window of one class, which holds `counter / ` the class count, on its own
 /// cache lines so that shards receiving different classes do not contend.
 #[repr(align(128))]
 struct ReplayClass(Mutex<ReplayWindow>);
@@ -596,16 +596,41 @@ pub struct SharedReplay {
 }
 
 impl SharedReplay {
+    /// For a peer whose shard count is not known: one small window per
+    /// residue of [`REPLAY_CLASSES`], which suits any count from 1 to 8.
     fn new() -> Self {
-        let class = || {
-            ReplayClass(Mutex::new(ReplayWindow::new_with_profile(
-                ReplayProfile::PerClass,
-            )))
-        };
+        Self::with_classes(REPLAY_CLASSES, || {
+            ReplayWindow::new_with_profile(ReplayProfile::PerClass)
+        })
+    }
+
+    /// For a peer that sends from `shards` worker shards, shard `i` using the
+    /// counters `i, i + shards, ...`: one [`ReplayWindow::growing`] window per
+    /// shard, about 1 KB each while idle. A count outside 1 to 8 gets
+    /// [`SharedReplay::new`]'s layout.
+    ///
+    /// A count lower than the peer's real one only drops a slow shard's
+    /// packets as too old; it never accepts a counter twice.
+    pub fn for_peer_shards(shards: u8) -> Self {
+        match shards {
+            1..=8 => Self::with_classes(u64::from(shards), ReplayWindow::growing),
+            _ => Self::new(),
+        }
+    }
+
+    fn with_classes(count: u64, window: impl Fn() -> ReplayWindow) -> Self {
         Self {
-            classes: (0..REPLAY_CLASSES).map(|_| class()).collect(),
+            classes: (0..count)
+                .map(|_| ReplayClass(Mutex::new(window())))
+                .collect(),
             data: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// How many classes the counters are split into.
+    #[inline]
+    fn class_count(&self) -> u64 {
+        self.classes.len() as u64
     }
 
     fn lock(class: &ReplayClass) -> MutexGuard<'_, ReplayWindow> {
@@ -615,38 +640,39 @@ impl SharedReplay {
 
     #[inline]
     fn window(&self, counter: u64) -> MutexGuard<'_, ReplayWindow> {
-        Self::lock(&self.classes[(counter % REPLAY_CLASSES) as usize])
+        Self::lock(&self.classes[(counter % self.class_count()) as usize])
     }
 
     #[inline]
     fn check(&self, counter: u64) -> bool {
-        self.window(counter).check(counter / REPLAY_CLASSES)
+        self.window(counter).check(counter / self.class_count())
     }
 
     /// Record `counter`, or return `false` if it was recorded since it was
     /// checked, by another shard.
     #[inline]
     fn commit(&self, counter: u64) -> bool {
-        self.window(counter).check_and_set(counter / REPLAY_CLASSES)
+        self.window(counter)
+            .check_and_set(counter / self.class_count())
     }
 
     /// The windows that have recorded anything, with their residues.
     fn started(&self) -> impl Iterator<Item = (u64, MutexGuard<'_, ReplayWindow>)> {
-        (0..REPLAY_CLASSES)
+        (0..self.class_count())
             .zip(self.classes.iter().map(Self::lock))
             .filter(|(_, w)| w.started())
     }
 
     fn latest(&self) -> u64 {
         self.started()
-            .map(|(class, w)| w.latest() * REPLAY_CLASSES + class)
+            .map(|(class, w)| w.latest() * self.class_count() + class)
             .max()
             .unwrap_or(0)
     }
 
     fn floor(&self) -> u64 {
         self.started()
-            .map(|(class, w)| w.floor() * REPLAY_CLASSES + class)
+            .map(|(class, w)| w.floor() * self.class_count() + class)
             .min()
             .unwrap_or(0)
     }
@@ -1357,5 +1383,91 @@ mod growing_tests {
             w.check_and_set(c);
         }
         assert_eq!(w.heap_bytes(), REPLAY_WORDS_STANDARD * 8);
+    }
+}
+
+#[cfg(test)]
+mod sized_tests {
+    use super::*;
+
+    /// Counters of `shards` sender shards, shard `i` sending `i, i + n, ...`,
+    /// shard 0 fastest and the last slowest: in the order they are sent.
+    fn sent(shards: u64, rounds: u64) -> Vec<u64> {
+        let mut next: Vec<u64> = (0..shards).collect();
+        let mut out = Vec::new();
+        for round in 0..rounds {
+            for shard in 0..shards {
+                // Shard `s` sends on one round in `s * 50 + 1`.
+                if round % (shard * 50 + 1) == 0 {
+                    out.push(next[shard as usize]);
+                    next[shard as usize] += shards;
+                }
+            }
+        }
+        out
+    }
+
+    /// Sized to the peer's shards, every counter is accepted once however
+    /// unevenly the shards send, and refused after.
+    #[test]
+    fn sized_to_the_peer_accepts_each_counter_once() {
+        for shards in 1..=8u8 {
+            let replay = SharedReplay::for_peer_shards(shards);
+            let counters = sent(u64::from(shards), 40_000);
+            for &c in &counters {
+                assert!(replay.check(c), "shards={shards}: fresh {c} refused");
+                assert!(replay.commit(c), "shards={shards}: fresh {c} refused");
+            }
+            for &c in &counters {
+                assert!(!replay.check(c), "shards={shards}: replay of {c} accepted");
+                assert!(!replay.commit(c), "shards={shards}: replay of {c} accepted");
+            }
+        }
+    }
+
+    /// One window per shard: 128 bytes and a growing window each, so an idle
+    /// single-shard peer costs about 1 KB, against 107,520 bytes unsized.
+    #[test]
+    fn sized_replay_is_small() {
+        let one = SharedReplay::for_peer_shards(1);
+        assert_eq!(one.heap_bytes(), 128 + REPLAY_WORDS_STANDARD * 8);
+        let eight = SharedReplay::for_peer_shards(8);
+        assert_eq!(eight.heap_bytes(), 8 * (128 + REPLAY_WORDS_STANDARD * 8));
+    }
+
+    /// A count this version cannot size for keeps one class per residue of 840.
+    #[test]
+    fn an_unsizable_count_keeps_the_840_classes() {
+        for shards in [0u8, 9, 255] {
+            let replay = SharedReplay::for_peer_shards(shards);
+            assert_eq!(replay.heap_bytes(), SharedReplay::new().heap_bytes());
+        }
+    }
+
+    /// Sized for fewer shards than the peer has, a slow shard's counters fall
+    /// behind and are dropped as too old, but no counter is accepted twice.
+    #[test]
+    fn a_wrong_size_drops_but_never_accepts_a_replay() {
+        let replay = SharedReplay::for_peer_shards(1);
+        let counters = sent(4, 40_000);
+        let accepted: Vec<u64> = counters
+            .iter()
+            .copied()
+            .filter(|&c| replay.commit(c))
+            .collect();
+        assert!(accepted.len() < counters.len(), "expected some drops");
+        for c in accepted {
+            assert!(!replay.commit(c), "replay of {c} accepted");
+        }
+    }
+
+    /// `latest` and `floor` use the sized class count.
+    #[test]
+    fn latest_and_floor_follow_the_class_count() {
+        let replay = SharedReplay::for_peer_shards(2);
+        assert!(replay.commit(7));
+        assert!(replay.commit(10));
+        assert_eq!(replay.latest(), 10);
+        assert_eq!(replay.floor(), 0);
     }
 }
