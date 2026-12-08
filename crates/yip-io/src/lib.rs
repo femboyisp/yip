@@ -11,6 +11,8 @@ pub mod clock;
 pub mod epoll;
 pub(crate) mod gso;
 pub mod nonce;
+#[cfg(target_os = "linux")]
+pub mod pktinfo;
 pub mod poll;
 pub mod spsc;
 pub mod tun_offload;
