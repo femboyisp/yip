@@ -5487,3 +5487,45 @@ fn an_epoch_built_before_the_first_tick_after_a_suspend_starts_at_step_0() {
     assert_eq!(current_dp(&b).session().send_step(), 1);
     assert!(data_both_ways(&mut a, &mut b, ep_a, ep_b, ta + dt, tb + dt));
 }
+
+/// The replay state of a session's first epoch suits a peer of any shard
+/// count; a rekey sizes the next for the count the peer said, so a
+/// single-shard peer's session keeps one small window (#390).
+#[test]
+fn a_rekey_sizes_the_replay_for_the_peers_shards() {
+    let (a0, b0, ..) = established_pm_pair(u64::MAX);
+    let first = current_dp(&b0).replay_heap_bytes();
+    drop((a0, b0));
+    let (a, b, ..) = exchange_then_rekey(5_000);
+    for pm in [&a, &b] {
+        let bytes = current_dp(pm).replay_heap_bytes();
+        assert!(bytes * 50 < first, "{bytes} of {first}");
+    }
+}
+
+/// A peer that never said its shard count gets the layout that suits any.
+#[test]
+fn a_rekey_with_a_peer_that_never_said_keeps_the_full_replay() {
+    let (mut a, mut b, ep_a, ep_b, _, kp_b) = established_pm_pair(u64::MAX);
+    let first = current_dp(&b).replay_heap_bytes();
+    current_dp_mut(&mut a).set_ratchet_supported(false);
+    for t in [10, 20, 30, 40] {
+        tick_into(&mut a, &mut b, ep_a, t);
+        tick_into(&mut b, &mut a, ep_b, t);
+    }
+    assert_eq!(current_dp(&b).peer_shard_count(), None);
+    let peer_hex: String = kp_b.public.iter().map(|b| format!("{b:02x}")).collect();
+    a.trigger_rekey(&peer_hex, 5_000).expect("rekey");
+    let inits = a.drain_tick_egress();
+    for init in &inits {
+        let _ = b.on_udp(ep_a, &init.bytes, 5_001);
+    }
+    let next = match &mut b.peers[0].state {
+        PeerSessionState::Established(epochs) => epochs
+            .next_mut()
+            .expect("b holds the next epoch")
+            .replay_heap_bytes(),
+        _ => panic!("not established"),
+    };
+    assert_eq!(next, first);
+}

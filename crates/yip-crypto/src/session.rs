@@ -747,6 +747,11 @@ impl Session {
         self.replays.clone()
     }
 
+    /// Heap bytes of the receive keys' replay windows.
+    pub fn replay_heap_bytes(&self) -> usize {
+        self.replays.heap_bytes()
+    }
+
     /// Reject any counter already accepted by a session sharing `replay`.
     pub fn use_replay(&mut self, replay: SharedReplay) {
         self.replays = replay;

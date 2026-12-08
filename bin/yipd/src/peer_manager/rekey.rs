@@ -2,6 +2,15 @@
 use super::*;
 
 impl PeerManager {
+    /// How many shards peer `idx` sends from, as its current epoch knows:
+    /// the replay windows of the epoch a rekey builds are sized for it.
+    fn peer_shard_count(&self, idx: usize) -> Option<u8> {
+        match &self.peers[idx].state {
+            PeerSessionState::Established(epochs) => epochs.peer_shard_count(),
+            _ => None,
+        }
+    }
+
     /// Emit one rekey-related datagram into `self.egress`: relay-wrapped when
     /// `via_relay` (a `relay_wrap` `None` is a clean skip — the rekey just
     /// retries), else pushed AS-IS. Used by the rekey cores so the
@@ -561,6 +570,7 @@ impl PeerManager {
         if self.num_shards > 1 {
             dp.set_shard(self.shard_id, self.num_shards);
         }
+        dp.size_replay_for_peer(self.peer_shard_count(idx));
         if self.crypto_workers > 0 {
             dp.set_crypto_workers(self.crypto_workers);
         }
@@ -712,6 +722,7 @@ impl PeerManager {
         if self.num_shards > 1 {
             dp.set_shard(self.shard_id, self.num_shards);
         }
+        dp.size_replay_for_peer(self.peer_shard_count(idx));
         if self.crypto_workers > 0 {
             dp.set_crypto_workers(self.crypto_workers);
         }

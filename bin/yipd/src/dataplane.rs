@@ -113,6 +113,8 @@ struct PeerCapabilities {
     ratchets: bool,
     /// The peer has received this epoch's `Capabilities`.
     acked: bool,
+    /// How many shards the peer sends from, if it said.
+    shards: Option<u8>,
 }
 
 const SENT_LOG_CAPACITY: usize = 32_768;
@@ -462,6 +464,8 @@ pub struct DataPlane {
     shard: (usize, usize),
     /// The peer's shard count, and when it last said so.
     peer_shards: Option<(u8, u64)>,
+    /// The peer shard count the replay windows were sized for, if any.
+    replay_sized_for: Option<u8>,
     /// When this node last told the peer its shard count.
     shards_sent_ms: Option<u64>,
     /// Whether this node steps its keys on the clock. Always on; off only to
@@ -839,6 +843,7 @@ impl DataPlane {
             arq_retx_count: 0,
             shard: (0, 1),
             peer_shards: None,
+            replay_sized_for: None,
             shards_sent_ms: None,
             ratchet_supported: true,
             caps: PeerCapabilities::default(),
@@ -969,6 +974,38 @@ impl DataPlane {
     /// Keep what `old`, the previous epoch, knew of the peer's shards.
     pub fn inherit_peer_shards(&mut self, old: &Self) {
         self.peer_shards = old.peer_shards;
+    }
+
+    /// How many shards the peer sends from: what it said in this epoch's
+    /// `Capabilities`, else the count this epoch's replay state was sized for.
+    pub fn peer_shard_count(&self) -> Option<u8> {
+        self.caps.shards.or(self.replay_sized_for)
+    }
+
+    /// Give this epoch, before it opens anything, replay windows sized for a
+    /// peer that sends from `shards` shards (see `SharedReplay::for_peer_shards`).
+    /// `None`, a peer that never said, keeps the layout that suits any count.
+    pub fn size_replay_for_peer(&mut self, shards: Option<u8>) {
+        if let Some(count) = shards {
+            self.session
+                .use_replay(yip_crypto::session::SharedReplay::for_peer_shards(count));
+            self.replay_sized_for = Some(count);
+        }
+    }
+
+    /// Whether the peer said a shard count other than the one this epoch's
+    /// replay state was sized for: a slow shard's packets would be dropped as
+    /// too old until a rekey sizes it again.
+    pub fn replay_mismatched(&self) -> bool {
+        matches!(
+            (self.replay_sized_for, self.caps.shards),
+            (Some(sized), Some(said)) if sized != said
+        )
+    }
+
+    /// Heap bytes of this epoch's replay windows.
+    pub fn replay_heap_bytes(&self) -> usize {
+        self.session.replay_heap_bytes()
     }
 
     /// Take over from the epoch a rekey supersedes. Keys change; the path and
@@ -1288,6 +1325,7 @@ impl DataPlane {
         self.caps = PeerCapabilities {
             ratchets: true,
             acked: true,
+            shards: self.caps.shards,
         };
     }
 
@@ -2136,7 +2174,14 @@ impl DataPlane {
                 Outcome::None
             }
 
-            ControlFrame::Capabilities { ratchet, seen, .. } => {
+            ControlFrame::Capabilities {
+                ratchet,
+                seen,
+                shards,
+            } => {
+                if shards.is_some() {
+                    self.caps.shards = shards;
+                }
                 if self.ratchet_supported && ratchet {
                     // Say we heard theirs when the peer has not heard ours,
                     // and when this is the first we hear of it: the peer may
@@ -2315,7 +2360,7 @@ impl DataPlane {
             let caps = ControlFrame::Capabilities {
                 ratchet: true,
                 seen: self.caps.ratchets,
-                shards: None,
+                shards: u8::try_from(self.shard.1).ok(),
             };
             return self.emit_control(&caps, now_ms);
         }
@@ -4022,6 +4067,80 @@ mod tests {
 
     fn knows_and_heard(dp: &DataPlane) -> bool {
         dp.peer_ratchets() && dp.peer_acked()
+    }
+
+    /// Exchange `Capabilities` between `a` and `b`, both active.
+    fn exchange_capabilities(a: &mut DataPlane, b: &mut DataPlane, from_ms: u64) {
+        activate(a, b, from_ms);
+        for t in [from_ms + 10, from_ms + 20, from_ms + 30, from_ms + 40] {
+            tick_to(a, b, t, false);
+            tick_to(b, a, t, false);
+        }
+    }
+
+    /// `Capabilities` tells the peer how many shards send, which it learns.
+    #[test]
+    fn capabilities_tell_the_peer_how_many_shards_send() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        assert_eq!(b.peer_shard_count(), None);
+        a.set_shard(0, 4);
+        exchange_capabilities(&mut a, &mut b, 100_000);
+        assert_eq!(b.peer_shard_count(), Some(4));
+        assert_eq!(a.peer_shard_count(), Some(1));
+    }
+
+    /// A peer that sends no `Capabilities` leaves the count unknown.
+    #[test]
+    fn a_legacy_peer_leaves_the_shard_count_unknown() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_ratchet_supported(false);
+        exchange_capabilities(&mut a, &mut b, 100_000);
+        assert_eq!(b.peer_shard_count(), None);
+    }
+
+    /// Sized for a single-shard peer, the replay state is one small window;
+    /// unknown, it keeps the 840 classes.
+    #[test]
+    fn sizing_the_replay_for_one_shard_shrinks_it() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let unknown = b.replay_heap_bytes();
+        b.size_replay_for_peer(None);
+        assert_eq!(b.replay_heap_bytes(), unknown);
+        b.size_replay_for_peer(Some(1));
+        assert!(
+            b.replay_heap_bytes() * 50 < unknown,
+            "{}",
+            b.replay_heap_bytes()
+        );
+        // Packets still open, once each.
+        let dgs = a.on_tun_packet(&[0x45u8; 60], 1_000).to_vec();
+        for dg in &dgs {
+            let _ = b.on_udp_datagram(&dg.bytes, 1_000);
+        }
+        let replayed = dgs
+            .iter()
+            .filter(|dg| !matches!(b.on_udp_datagram(&dg.bytes, 1_001), Outcome::None))
+            .count();
+        assert_eq!(replayed, 0, "a replayed packet was delivered");
+        // The count it was sized for stands in until the peer says its own.
+        assert_eq!(b.peer_shard_count(), Some(1));
+    }
+
+    /// A shard count from the peer that disagrees with the one the replay
+    /// state was sized for asks for a rekey, which sizes it afresh.
+    #[test]
+    fn a_shard_count_that_disagrees_with_the_sizing_wants_a_rekey() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        b.size_replay_for_peer(Some(2));
+        assert!(!b.replay_mismatched(), "nothing heard yet");
+        exchange_capabilities(&mut a, &mut b, 100_000);
+        assert_eq!(b.peer_shard_count(), Some(1));
+        assert!(b.replay_mismatched());
+
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        b.size_replay_for_peer(Some(1));
+        exchange_capabilities(&mut a, &mut b, 100_000);
+        assert!(!b.replay_mismatched(), "the count agrees");
     }
 
     /// Tick both every second from `from_ms` for `intervals` keepalive

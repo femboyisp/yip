@@ -625,7 +625,9 @@ impl EpochSet {
         if self.rekey.is_some() {
             return false;
         }
-        if self.force_rekey {
+        // A shard count from the peer that the replay state was not sized for
+        // drops a slow shard's packets until a rekey sizes it again.
+        if self.force_rekey || self.current.replay_mismatched() {
             return true;
         }
         // An epoch that carried data is rekeyed on the interval whether or not
