@@ -1822,6 +1822,7 @@ impl DataPlane {
         let caps = ControlFrame::Capabilities {
             ratchet: true,
             seen: true,
+            shards: None,
         };
         Some((counter, caps.encode()))
     }
@@ -2135,7 +2136,7 @@ impl DataPlane {
                 Outcome::None
             }
 
-            ControlFrame::Capabilities { ratchet, seen } => {
+            ControlFrame::Capabilities { ratchet, seen, .. } => {
                 if self.ratchet_supported && ratchet {
                     // Say we heard theirs when the peer has not heard ours,
                     // and when this is the first we hear of it: the peer may
@@ -2314,6 +2315,7 @@ impl DataPlane {
             let caps = ControlFrame::Capabilities {
                 ratchet: true,
                 seen: self.caps.ratchets,
+                shards: None,
             };
             return self.emit_control(&caps, now_ms);
         }
@@ -4451,7 +4453,8 @@ mod tests {
                 shared.iter().any(|(_, p)| ControlFrame::decode(p)
                     == Some(ControlFrame::Capabilities {
                         ratchet: true,
-                        seen: true
+                        seen: true,
+                        shards: None,
                     })),
                 "control: {control}"
             );

@@ -57,13 +57,16 @@ pub enum ControlFrame {
     },
     /// The sender's number of worker shards.
     Shards(u8),
-    /// What the sender supports. Three bytes, too short for a loss report, so
-    /// an older peer drops it as malformed.
+    /// What the sender supports. Three or four bytes, too short for a loss
+    /// report, so an older peer drops it as malformed.
     Capabilities {
         /// The sender steps its keys on the clock (the idle key ratchet).
         ratchet: bool,
         /// The sender has received the peer's `Capabilities`.
         seen: bool,
+        /// The sender's number of worker shards, which its packet counters
+        /// are split by; `None` from a version that does not say.
+        shards: Option<u8>,
     },
 }
 
@@ -99,7 +102,11 @@ impl ControlFrame {
                 bytes.push(*count);
                 bytes
             }
-            Self::Capabilities { ratchet, seen } => {
+            Self::Capabilities {
+                ratchet,
+                seen,
+                shards,
+            } => {
                 let mut bytes = MAGIC_CAPABILITIES.to_vec();
                 let mut flags = 0;
                 if *ratchet {
@@ -109,6 +116,7 @@ impl ControlFrame {
                     flags |= CAP_SEEN;
                 }
                 bytes.push(flags);
+                bytes.extend(*shards);
                 bytes
             }
         }
@@ -140,11 +148,12 @@ impl ControlFrame {
             })
         } else if bytes.len() == 3 && bytes[0..2] == MAGIC_SHARDS {
             Some(Self::Shards(bytes[2]))
-        } else if bytes.len() == 3 && bytes[0..2] == MAGIC_CAPABILITIES {
+        } else if matches!(bytes.len(), 3 | 4) && bytes[0..2] == MAGIC_CAPABILITIES {
             // Flags this version does not know are ignored.
             Some(Self::Capabilities {
                 ratchet: bytes[2] & CAP_RATCHET != 0,
                 seen: bytes[2] & CAP_SEEN != 0,
+                shards: bytes.get(3).copied(),
             })
         } else {
             LossReport::decode(bytes).map(Self::Feedback)
@@ -441,15 +450,30 @@ mod tests {
             (false, true, 0b10),
             (true, true, 0b11),
         ] {
-            let frame = ControlFrame::Capabilities { ratchet, seen };
+            let frame = ControlFrame::Capabilities {
+                ratchet,
+                seen,
+                shards: None,
+            };
             let encoded = frame.encode();
             assert_eq!(encoded, [0xFF, 0x43, flags]);
             assert_eq!(ControlFrame::decode(&encoded), Some(frame));
+            for count in [1, 4, 8, 255] {
+                let frame = ControlFrame::Capabilities {
+                    ratchet,
+                    seen,
+                    shards: Some(count),
+                };
+                let encoded = frame.encode();
+                assert_eq!(encoded, [0xFF, 0x43, flags, count]);
+                assert_eq!(ControlFrame::decode(&encoded), Some(frame));
+            }
         }
         // Too short to be a loss report, so an older peer drops it as malformed.
         assert_eq!(LossReport::decode(&[0xFF, 0x43, 0b01]), None);
+        assert_eq!(LossReport::decode(&[0xFF, 0x43, 0b01, 1]), None);
         assert_eq!(ControlFrame::decode(&[0xFF, 0x43]), None);
-        assert_eq!(ControlFrame::decode(&[0xFF, 0x43, 0b01, 0]), None);
+        assert_eq!(ControlFrame::decode(&[0xFF, 0x43, 0b01, 1, 0]), None);
     }
 
     #[test]
@@ -458,14 +482,16 @@ mod tests {
             ControlFrame::decode(&[0xFF, 0x43, 0b1111_1101]),
             Some(ControlFrame::Capabilities {
                 ratchet: true,
-                seen: false
+                seen: false,
+                shards: None,
             })
         );
         assert_eq!(
             ControlFrame::decode(&[0xFF, 0x43, 0b1111_1100]),
             Some(ControlFrame::Capabilities {
                 ratchet: false,
-                seen: false
+                seen: false,
+                shards: None,
             })
         );
     }

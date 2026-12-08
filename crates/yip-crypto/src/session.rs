@@ -575,7 +575,7 @@ pub struct Sealed {
 /// share a class.
 const REPLAY_CLASSES: u64 = 840;
 
-/// The window of one class, which holds `counter / ` the class count, on its own
+/// The window of one class, which holds its counters divided by the class count, on its own
 /// cache lines so that shards receiving different classes do not contend.
 #[repr(align(128))]
 struct ReplayClass(Mutex<ReplayWindow>);
