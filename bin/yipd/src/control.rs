@@ -3013,7 +3013,7 @@ mod tests {
             },
         );
         let held = |u| CLIENTS_BY_UID.lock().unwrap().get(&u).copied().unwrap_or(0);
-        let slots: Vec<_> = (0..MAX_CLIENTS_PER_UID)
+        let mut slots: Vec<_> = (0..MAX_CLIENTS_PER_UID)
             .map(|_| ClientSlot::take(uid, reader).expect("a slot"))
             .collect();
         assert_eq!(held(uid), MAX_CLIENTS_PER_UID);
@@ -3021,6 +3021,16 @@ mod tests {
         let mine = ClientSlot::take(uid, owner).expect("an owner is not capped");
         assert_eq!(held(uid), MAX_CLIENTS_PER_UID, "an owner is not counted");
         drop(mine);
+        slots.pop();
+        assert_eq!(
+            held(uid),
+            MAX_CLIENTS_PER_UID - 1,
+            "one given back, the rest still held"
+        );
+        assert!(ClientSlot::take(uid, reader).is_some_and(|s| {
+            slots.push(s);
+            true
+        }));
         drop(slots);
         assert_eq!(held(uid), 0);
         assert!(!CLIENTS_BY_UID.lock().unwrap().contains_key(&uid));
