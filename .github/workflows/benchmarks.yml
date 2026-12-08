@@ -172,6 +172,7 @@ jobs:
             CCS="${{ matrix.cc }}" \
             ASSERT=true \
             OUTPUT_JSON="high-rtt-${{ matrix.rtt }}-${{ matrix.cc }}.json" \
+            EVIDENCE_DIR="high-rtt-evidence" \
             bash crates/yip-bench/tests/run-high-rtt.sh ./target/release/yipd | tee "high-rtt-${{ matrix.rtt }}-${{ matrix.cc }}.txt"
       - name: Upload high-RTT telemetry artifact
         if: always()
@@ -181,6 +182,7 @@ jobs:
           path: |
             high-rtt-*.txt
             high-rtt-*.json
+            high-rtt-evidence/
       - name: Publish high-RTT results to Step Summary
         if: always()
         run: |
