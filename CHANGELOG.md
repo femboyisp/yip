@@ -34,6 +34,9 @@ All notable changes to this project are documented here, following
 
 - **Jittered Idle Keepalives (`bin/yipd`).** With obfuscation on, an idle session's keepalives are now 20-25 s apart, drawn afresh after each one, instead of exactly every 25 s, so they carry no fixed period for traffic analysis to match. They never go past 25 s, to stay inside common 30 s NAT timeouts. Without obfuscation they stay exactly 25 s apart.
 
+### Changed
+- **Smaller Replay Windows per Session (`crates/yip-crypto`, #390).** Each of a session's 840 replay-window classes now keeps its 64-byte bitmap in place instead of in its own allocation. A session's replay state drops from 161,280 to 107,520 bytes plus 840 fewer allocations (at least 270 MB less across 5,000 single-epoch sessions), with every class still on its own cache lines and replay checks unchanged. `ReplayWindow::heap_bytes` and `SharedReplay::heap_bytes` report the size.
+
 ### Fixed
 - **A Peer Behind NAT Never Reconnected After Its Session Was Dropped (`bin/yipd`, #395).**
   - Dropping a session (a revoked or expired certificate at rekey, the certificate liveness sweep, or peer removal) returned the peer to idle but left its path state marked as committed to the old path. Neither the next packet to the peer nor the rendezvous pass then started another lookup, punch or handshake, so a rendezvous-only peer stayed unreachable until restart.
