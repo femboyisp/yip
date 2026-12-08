@@ -408,7 +408,11 @@ impl ControlHandle {
             }
         });
         let roles_spec = roles.clone();
-        let roles = std::sync::Arc::new(ControlRoles::resolve(roles, access));
+        let (roles, warnings) = ControlRoles::resolve_reporting(roles, access);
+        for warning in warnings {
+            eprintln!("yipd: control: {warning}");
+        }
+        let roles = std::sync::Arc::new(roles);
         let mode = match (access.mode, control_gid) {
             (Some(mode), Some(_)) => mode,
             // Without the control group, owner-only whatever was asked.
@@ -524,10 +528,11 @@ impl Principals {
         self.uids.contains(&cred.uid) || self.gids.iter().any(|gid| cred.in_group(*gid))
     }
 
-    /// Look the names up. A name that does not exist is left out, with a
-    /// warning when `warn` (it was configured, not a default).
-    fn resolve(list: &[ControlPrincipal], tier: ControlTier, warn: bool) -> Self {
+    /// Look the names up. A name that does not exist is left out, and
+    /// returned.
+    fn resolve(list: &[ControlPrincipal]) -> (Self, Vec<&ControlPrincipal>) {
         let mut out = Self::default();
+        let mut missing = Vec::new();
         for p in list {
             let found = match p {
                 ControlPrincipal::Uid(uid) => {
@@ -545,14 +550,11 @@ impl Principals {
                     lookup_group_gid(name).map(|g| out.gids.push(g)).is_some()
                 }
             };
-            if !found && warn {
-                eprintln!(
-                    "yipd: control: `control_{}` names {p:?}, which does not exist; skipped",
-                    tier.name()
-                );
+            if !found {
+                missing.push(p);
             }
         }
-        out
+        (out, missing)
     }
 }
 
@@ -580,6 +582,16 @@ impl ControlRoles {
     /// The roles in `spec`, with its defaults: the control group (`yip`)
     /// reads, `yip-operators` operates, nobody else administers.
     pub fn resolve(spec: &ControlRolesSpec, access: &SocketAccess) -> Self {
+        Self::resolve_reporting(spec, access).0
+    }
+
+    /// [`resolve`](Self::resolve), and a warning for each configured name
+    /// that does not exist (a missing default group is not worth one).
+    pub fn resolve_reporting(
+        spec: &ControlRolesSpec,
+        access: &SocketAccess,
+    ) -> (Self, Vec<String>) {
+        let mut warnings = Vec::new();
         let default_read: Vec<_> = access
             .group
             .iter()
@@ -587,16 +599,27 @@ impl ControlRoles {
             .map(ControlPrincipal::Group)
             .collect();
         let default_operate = vec![ControlPrincipal::Group(DEFAULT_OPERATOR_GROUP.into())];
-        let tier =
-            |list: &Option<Vec<ControlPrincipal>>, default: &[ControlPrincipal], t| match list {
-                Some(list) => Principals::resolve(list, t, true),
-                None => Principals::resolve(default, t, false),
-            };
-        Self {
+        let mut tier = |list: &Option<Vec<ControlPrincipal>>,
+                        default: &[ControlPrincipal],
+                        t: ControlTier| match list {
+            Some(list) => {
+                let (found, missing) = Principals::resolve(list);
+                warnings.extend(missing.into_iter().map(|p| {
+                    format!(
+                        "`control_{}` names {p:?}, which does not exist; skipped",
+                        t.name()
+                    )
+                }));
+                found
+            }
+            None => Principals::resolve(default).0,
+        };
+        let roles = Self {
             read: tier(&spec.read, &default_read, ControlTier::Read),
             operate: tier(&spec.operate, &default_operate, ControlTier::Operate),
             admin: tier(&spec.admin, &[], ControlTier::Admin),
-        }
+        };
+        (roles, warnings)
     }
 
     /// What `cred` may do, or `None` if it may not use the socket at all.
@@ -929,22 +952,14 @@ impl Session {
                     message: "unsubscribed".into(),
                 }
             }
-            cmd if cmd.tier() > self.grant.tier => ControlResponse::err_with(
-                ErrorCode::Forbidden,
-                format!(
-                    "permission denied: `{}` needs the {} role; you have {}",
-                    command_name(&cmd),
-                    cmd.tier().name(),
-                    self.grant.tier.name()
-                ),
-            ),
-            cmd if names_a_file(&cmd) && !self.grant.owner => ControlResponse::err_with(
-                ErrorCode::Forbidden,
-                "permission denied: only root and the daemon's user may name files",
-            ),
-            cmd => match check_fields(&cmd, self.version) {
+            cmd => match admit(&cmd, self.grant, self.version) {
                 Err(refusal) => refused(refusal),
-                Ok(()) => run_on_event_loop(req_tx, cmd)?,
+                Ok(note) => {
+                    if let Some(note) = note {
+                        eprintln!("yipd: control: {note}");
+                    }
+                    run_on_event_loop(req_tx, cmd)?
+                }
             },
         })
     }
@@ -1037,22 +1052,47 @@ fn parse_command(line: &str) -> Result<ControlCmd, Refusal> {
 /// Refuse fields the negotiated version does not allow. From version 1 no
 /// field names a filesystem path: `reload` re-reads the daemon's own config,
 /// and split-tunnel apps are names, not paths.
-fn check_fields(cmd: &ControlCmd, version: u32) -> Result<(), Refusal> {
+/// Whether a peer granted `grant`, on protocol `version`, may run `cmd`:
+/// its role must cover the command, only root and the daemon's user name
+/// files, and from version 1 no field is a path. `Ok(Some(note))` runs it
+/// with a deprecation note for the log.
+fn admit(cmd: &ControlCmd, grant: Grant, version: u32) -> Result<Option<&'static str>, Refusal> {
+    if cmd.tier() > grant.tier {
+        return Err((
+            ErrorCode::Forbidden,
+            format!(
+                "permission denied: `{}` needs the {} role; you have {}",
+                command_name(cmd),
+                cmd.tier().name(),
+                grant.tier.name()
+            ),
+        ));
+    }
+    if names_a_file(cmd) && !grant.owner {
+        return Err((
+            ErrorCode::Forbidden,
+            "permission denied: only root and the daemon's user may name files".into(),
+        ));
+    }
+    check_fields(cmd, version)
+}
+
+/// The version-dependent field rules, see [`admit`].
+fn check_fields(cmd: &ControlCmd, version: u32) -> Result<Option<&'static str>, Refusal> {
     let refuse = |msg: &str| Err((ErrorCode::FieldNotAllowed, msg.to_string()));
     match cmd {
         ControlCmd::Reload { path: Some(_) } if version >= 1 => refuse(
             "`reload` takes no `path` from protocol version 1: the daemon re-reads its own config",
         ),
-        ControlCmd::Reload { path: Some(_) } => {
-            eprintln!("yipd: control: `reload` with a `path` is deprecated and goes away with protocol version 0");
-            Ok(())
-        }
+        ControlCmd::Reload { path: Some(_) } => Ok(Some(
+            "`reload` with a `path` is deprecated and goes away with protocol version 0",
+        )),
         ControlCmd::SetSplitTunnelConfig {
             apps: Some(apps), ..
         } if version >= 1 && apps.iter().any(|a| a.contains('/') || a.contains('\\')) => {
             refuse("split-tunnel `apps` are application names, not paths")
         }
-        _ => Ok(()),
+        _ => Ok(None),
     }
 }
 
@@ -3225,6 +3265,89 @@ mod tests {
         assert!(!CLIENTS_BY_UID.lock().unwrap().contains_key(&uid));
     }
 
+    /// The role must cover the command, only owners name files, and the
+    /// version decides which fields are allowed.
+    #[test]
+    fn admit_checks_role_files_and_fields() {
+        use super::{admit, ControlCmd, ErrorCode, Grant};
+        use yip_proto::control::ControlTier::{Admin, Operate, Read};
+        let g = |tier, owner| Grant { tier, owner };
+        let code = |r: Result<Option<&'static str>, (ErrorCode, String)>| r.map_err(|(c, _)| c);
+        let fec = ControlCmd::SetFecConfig {
+            preset: None,
+            redundancy_pct: None,
+            data_shards: None,
+            parity_shards: None,
+        };
+        let rm = ControlCmd::RemovePeer {
+            public_key: "00".into(),
+        };
+        let reload_path = ControlCmd::Reload {
+            path: Some("/etc/shadow".into()),
+        };
+        assert_eq!(
+            code(admit(&ControlCmd::Status, g(Read, false), 1)),
+            Ok(None)
+        );
+        assert_eq!(
+            code(admit(&fec, g(Read, false), 1)),
+            Err(ErrorCode::Forbidden)
+        );
+        assert_eq!(code(admit(&fec, g(Operate, false), 1)), Ok(None));
+        assert_eq!(
+            code(admit(&rm, g(Operate, false), 1)),
+            Err(ErrorCode::Forbidden)
+        );
+        assert_eq!(code(admit(&rm, g(Admin, false), 1)), Ok(None));
+        let (_, msg) = admit(&rm, g(Read, false), 1).unwrap_err();
+        assert!(
+            msg.contains("`remove_peer` needs the admin role; you have read"),
+            "{msg}"
+        );
+        // Files: an admin who is not an owner names none; an owner may on
+        // version 0, with a deprecation note, and not on version 1.
+        assert_eq!(
+            code(admit(&reload_path, g(Admin, false), 0)),
+            Err(ErrorCode::Forbidden)
+        );
+        let note = admit(&reload_path, g(Admin, true), 0).expect("allowed on v0");
+        assert!(note.is_some_and(|n| n.contains("deprecated")), "{note:?}");
+        assert_eq!(
+            code(admit(&reload_path, g(Admin, true), 1)),
+            Err(ErrorCode::FieldNotAllowed)
+        );
+        assert_eq!(
+            code(admit(
+                &ControlCmd::Reload { path: None },
+                g(Admin, false),
+                1
+            )),
+            Ok(None)
+        );
+    }
+
+    /// A configured name that does not exist is reported; a missing default
+    /// group is not.
+    #[test]
+    fn missing_configured_names_are_reported() {
+        use super::{ControlRoles, SocketAccess};
+        use crate::config::{ControlPrincipal as P, ControlRolesSpec};
+        let access = SocketAccess {
+            group: Some("no such group yip".into()),
+            mode: None,
+        };
+        let (_, quiet) = ControlRoles::resolve_reporting(&ControlRolesSpec::default(), &access);
+        assert!(quiet.is_empty(), "{quiet:?}");
+        let spec = ControlRolesSpec {
+            admin: Some(vec![P::User("no such user yip".into()), P::Uid(5)]),
+            ..ControlRolesSpec::default()
+        };
+        let (roles, warnings) = ControlRoles::resolve_reporting(&spec, &access);
+        assert_eq!(roles.admin.uids, vec![5]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("control_admin") && warnings[0].contains("no such user yip"));
+    }
+
     #[test]
     fn users_are_looked_up_by_name() {
         assert_eq!(super::lookup_user_uid("root"), Some(0));
@@ -4149,6 +4272,18 @@ mod tests {
             dispatch_cmd(&mut pm, bad_redundancy, "yip0", start),
             ControlResponse::Err { .. }
         ));
+        // 100% is the edge, and allowed.
+        let full_redundancy = ControlCmd::SetFecConfig {
+            preset: None,
+            redundancy_pct: Some(100),
+            data_shards: None,
+            parity_shards: None,
+        };
+        let resp = dispatch_cmd(&mut pm, full_redundancy, "yip0", start);
+        assert!(
+            !matches!(resp, ControlResponse::Err { .. }),
+            "100% redundancy is allowed: {resp:?}"
+        );
 
         // Set FEC config with data shards == 0
         let bad_k = ControlCmd::SetFecConfig {
