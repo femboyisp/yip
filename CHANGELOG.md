@@ -36,6 +36,11 @@ All notable changes to this project are documented here, following
 
 ### Changed
 - **Smaller Replay Windows per Session (`crates/yip-crypto`, #390).** Each of a session's 840 replay-window classes now keeps its 64-byte bitmap in place instead of in its own allocation. A session's replay state drops from 161,280 to 107,520 bytes plus 840 fewer allocations (at least 270 MB less across 5,000 single-epoch sessions), with every class still on its own cache lines and replay checks unchanged. `ReplayWindow::heap_bytes` and `SharedReplay::heap_bytes` report the size.
+- **Replay Windows Sized to the Peer's Shards (`crates/yip-crypto`, `crates/yip-transport`, `bin/yipd`, #390).**
+  - `Capabilities` now carries the sender's shard count (1-15) in the high four bits of its flags byte. The frame stays three bytes: a version without the count ignores those bits and still reads the ratchet flags, and older versions drop the frame as before.
+  - A rekey sizes the next epoch's replay windows for the count the peer said: one window per sender shard instead of 840 classes. A single-shard peer's session takes 1,152 bytes while idle and 16,512 once busy, against 107,520. At 5,000 idle single-shard peers that is about 6 MB instead of about 540 MB, from each session's first rekey on (an idle session's first epoch keeps the full layout for up to 10 minutes).
+  - Each window starts at 1 KB (8,192 counters) and grows to 16 KB (131,072 counters) just before it would first reuse a slot, while it still holds every counter it accepted, so growing never lets a replay through.
+  - A session's first epoch, and every epoch with a peer that never says its count, keep the 840-class layout. A count that disagrees with the sizing forces a rekey, at most once a ratchet interval; until then a wrong count only drops a slow shard's packets as too old and never accepts one twice.
 
 ### Fixed
 - **High-RTT Benchmark Failed on "Connection refused" (`crates/yip-bench`).** The sweep started the iperf3 client a fixed 0.5 s after the server, which was once too short. It now waits until the server listens. For each bad run (a stall, or no result) the CI job also keeps the inner TCP's state sampled every 200 ms, the iperf3 output and both yipd logs in its artifact, so a rare stall comes with evidence.
