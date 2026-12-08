@@ -851,15 +851,17 @@ daemon's log; that goes away in a later release.
 ```
 
 The first frame comes at once, then one every `interval_ms` (100 ms to an
-hour). `snapshot` is the same as `get_metrics` returns: traffic and drop
-counters, FEC recoveries and unrecoverable bursts, DAITA, crypto and peer
-counts. `peers` lists each peer's state, RTT, traffic and FEC recoveries. It
-comes in the first frame and then only when the daemon has refreshed it, so
-keep the last list; `"peers":false` leaves it out. `seq` counts frames from 0, so a gap shows a
-frame was missed. Replies to other commands arrive among the frames: a frame
+hour). `snapshot` holds the `get_metrics` counters: traffic and drops, FEC
+recoveries and unrecoverable bursts, DAITA, crypto, and the peer counts; its
+`peers.list` is always empty. `peers` lists each peer's state, RTT, traffic
+and FEC recoveries. It comes in the first frame and then only when the daemon
+has refreshed it, so keep the last list; `"peers":false` leaves it out.
+`seq` counts frames from 0, so a gap shows a frame was missed. Replies to other commands arrive among the frames: a frame
 is the message with a `telemetry` field. `{"cmd":"unsubscribe"}` stops the
 stream; so does closing the connection. A client that stops reading is
 disconnected once the socket's buffer is full and a write has waited 5 s.
+Closing the sending side ends the connection too, so keep it open while
+you listen (with `socat`, pass `-t` a long timeout or use `-u` in reverse).
 Frames are built on the connections' threads from counters the daemon
 already keeps and from the per-peer statistics it refreshes every 500 ms (1 ms
 per peer on meshes over 500 peers), so subscribers add no work to the packet

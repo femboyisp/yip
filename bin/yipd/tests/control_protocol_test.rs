@@ -310,7 +310,12 @@ fn frames_can_leave_out_the_peers() {
     assert!(!fs.is_empty());
     for f in fs {
         assert!(f["telemetry"].get("peers").is_none(), "{f}");
-        assert!(f["telemetry"]["snapshot"].is_object());
+        assert_eq!(f["telemetry"]["snapshot"]["peers"]["total"], 1, "{f}");
+        assert_eq!(
+            f["telemetry"]["snapshot"]["peers"]["list"],
+            json!([]),
+            "the per-peer list never rides in the snapshot: {f}"
+        );
     }
 }
 

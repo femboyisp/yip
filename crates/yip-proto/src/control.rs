@@ -57,7 +57,8 @@ pub enum ErrorCode {
     UnknownCommand,
     /// A field is not allowed at the negotiated protocol version.
     FieldNotAllowed,
-    /// The caller is not root, the daemon's user, or in the control group.
+    /// The caller's role does not cover the command, or only root and the
+    /// daemon's user may name a file.
     Forbidden,
     /// The request line exceeds the size limit.
     PayloadTooLarge,

@@ -204,6 +204,24 @@ impl MetricsRegistry {
 
     /// Take a structured snapshot of all telemetry metrics.
     pub fn snapshot(&self, peer_stats: &[crate::peer_manager::PeerStats]) -> TelemetrySnapshot {
+        self.snapshot_with(peer_stats, true)
+    }
+
+    /// [`snapshot`](Self::snapshot) without the per-peer list: the peer
+    /// counts and every counter, but `peers.list` empty. Telemetry frames
+    /// carry the list on its own, and only when it changes.
+    pub fn counters_snapshot(
+        &self,
+        peer_stats: &[crate::peer_manager::PeerStats],
+    ) -> TelemetrySnapshot {
+        self.snapshot_with(peer_stats, false)
+    }
+
+    fn snapshot_with(
+        &self,
+        peer_stats: &[crate::peer_manager::PeerStats],
+        with_list: bool,
+    ) -> TelemetrySnapshot {
         let fallback_stats;
         let peer_stats = if peer_stats.is_empty() {
             fallback_stats = self.get_cached_peer_stats();
@@ -256,6 +274,7 @@ impl MetricsRegistry {
 
         let peer_items = peer_stats
             .iter()
+            .take(if with_list { usize::MAX } else { 0 })
             .map(|p| PeerTelemetryItem {
                 public_key: p.public_key.iter().map(|b| format!("{b:02x}")).collect(),
                 node_addr: p.node_addr.to_string(),

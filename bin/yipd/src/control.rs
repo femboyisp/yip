@@ -329,7 +329,7 @@ impl TelemetrySource {
             .snapshot_at
             .is_none_or(|at| now.saturating_duration_since(at) >= SNAPSHOT_REUSE)
         {
-            parts.snapshot = serde_json::to_string(&metrics.snapshot(&stats))
+            parts.snapshot = serde_json::to_string(&metrics.counters_snapshot(&stats))
                 .ok()?
                 .into();
             parts.snapshot_at = Some(now);
@@ -462,8 +462,9 @@ impl ControlHandle {
 }
 
 impl ControlHandle {
-    /// Let the connection threads see `pm`'s metrics; a lock only when they
-    /// change (once, or after `set_metrics`).
+    /// Let the connection threads see `pm`'s metrics: a read lock and a
+    /// pointer compare each tick, a write only when the registry changes
+    /// (once, or after `set_metrics`).
     pub(crate) fn publish_metrics(&self, pm: &PeerManager) {
         let current = pm.metrics();
         let same = self.metrics.metrics.read().is_ok_and(|slot| {
@@ -1053,9 +1054,6 @@ fn parse_command(line: &str) -> Result<ControlCmd, Refusal> {
     })
 }
 
-/// Refuse fields the negotiated version does not allow. From version 1 no
-/// field names a filesystem path: `reload` re-reads the daemon's own config,
-/// and split-tunnel apps are names, not paths.
 /// Whether a peer granted `grant`, on protocol `version`, may run `cmd`:
 /// its role must cover the command, only root and the daemon's user name
 /// files, and from version 1 no field is a path. `Ok(Some(note))` runs it
