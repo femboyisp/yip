@@ -282,6 +282,7 @@ pub struct ControlHandle {
     _worker: JoinHandle<()>,
     socket_path: PathBuf,
     metrics: MetricsSlot,
+    roles: ControlRolesSpec,
 }
 
 /// What the connection threads share to build telemetry frames without
@@ -385,7 +386,9 @@ impl ControlHandle {
             let _ = std::fs::create_dir_all(parent);
         }
 
-        let listener = UnixListener::bind(&path)?;
+        // Bind owner-only, so the socket is never open wider than its final
+        // mode, even for a moment before the chmod below.
+        let listener = yip_io::with_umask(0o177, || UnixListener::bind(&path))?;
         listener.set_nonblocking(false)?;
 
         let control_gid = access.group.as_deref().and_then(|name| {
@@ -404,11 +407,12 @@ impl ControlHandle {
                 }
             }
         });
+        let roles_spec = roles.clone();
         let roles = std::sync::Arc::new(ControlRoles::resolve(roles, access));
         let mode = match (access.mode, control_gid) {
             (Some(mode), Some(_)) => mode,
-            // Without the control group, no group access at all.
-            (Some(mode), None) => mode & !0o070,
+            // Without the control group, owner-only whatever was asked.
+            (Some(mode), None) => mode & 0o700,
             (None, Some(_)) => 0o660,
             (None, None) => 0o600,
         };
@@ -430,7 +434,13 @@ impl ControlHandle {
             _worker: worker,
             socket_path,
             metrics,
+            roles: roles_spec,
         })
+    }
+
+    /// The roles the socket was bound with; `reload` cannot change them.
+    pub fn roles(&self) -> &ControlRolesSpec {
+        &self.roles
     }
 
     /// Try to receive the next pending control request without blocking.

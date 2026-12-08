@@ -801,7 +801,7 @@ anyone else gets `EACCES` from `connect()`. So give operators and admins the
 roles are still checked on every connection, from `SO_PEERCRED` with
 supplementary groups from `SO_PEERGROUPS`). `YIP_CONTROL_SOCKET_GROUP` names
 another group, which then also becomes the default `read` role; without the
-group no group bits are kept. Giving the socket to the group needs
+group the socket is owner-only (`0600`) whatever the mode. Giving the socket to the group needs
 `CAP_CHOWN`, which the shipped systemd unit and NixOS module grant; if it
 fails, yipd says so and the socket is for root and its own user only.
 

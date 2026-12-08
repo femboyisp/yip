@@ -99,6 +99,10 @@ overrides:
   apk:
     scripts:
       postinstall: ./postinstall.sh
-      # apk runs post-install on a fresh install only; an upgrade from a
-      # release without the groups needs them too.
-      postupgrade: ./postinstall.sh
+
+# apk runs post-install on a fresh install only; an upgrade from a release
+# without the control groups needs them too. (nFPM takes upgrade scripts
+# here, not under overrides.)
+apk:
+  scripts:
+    postupgrade: ./postinstall.sh
