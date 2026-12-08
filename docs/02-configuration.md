@@ -767,6 +767,56 @@ yipctl cert renew
 yipctl top
 ```
 
+#### Who may use the control socket
+
+Root, the user `yipd` runs as, and members of the `yip` group. The packages
+create the group; add a user with `usermod -aG yip <user>` (they must log in
+again). When the group exists the socket is `0660` and owned by it, otherwise
+`0600`. Anyone else gets `EACCES` from `connect()`. Each connection's
+credentials are checked as well (`SO_PEERCRED`, with supplementary groups from
+`SO_PEERGROUPS`), so a socket opened wider still answers outsiders with a
+`forbidden` error. `YIP_CONTROL_SOCKET_GROUP` names another group and
+`YIP_CONTROL_SOCKET_MODE` sets the mode; without the group no group bits are
+kept. On platforms other than Linux the credentials cannot be read and every
+connection is refused.
+
+#### The control protocol (for client authors)
+
+One JSON object per line in each direction. A client opens with a `hello`
+naming the versions it speaks, and the daemon answers with the newest one in
+common:
+
+```json
+{"cmd":"hello","min_version":1,"max_version":1}
+{"ok":true,"protocol_version":1,"supported":{"min_version":1,"max_version":1}}
+```
+
+With no version in common the answer is an error and the connection stays
+open:
+
+```json
+{"ok":false,"error":"no common protocol version: ...","code":"unsupported_version","supported":{"min_version":1,"max_version":1}}
+```
+
+Every error carries a `code`: `unsupported_version`, `invalid_request`,
+`unknown_command`, `field_not_allowed`, `forbidden`, `payload_too_large`,
+`busy`, `shutting_down`, or `failed` (the command ran and did not succeed).
+Treat a code you don't know as `failed`. A connection that never says `hello`
+speaks version 0, the protocol from before versioning, kept for existing
+clients.
+
+From version 1, changes are additive: new commands, new optional request
+fields, new response fields. Ignore fields you don't know. No request field
+names a filesystem path or a command line: version 1 refuses `reload`'s
+`path` (the daemon re-reads its own config) and split-tunnel `apps` that look
+like paths. Version 0 still accepts `reload`'s `path`, with a warning in the
+daemon's log; that goes away in a later release.
+
+Why JSON lines and not a binary encoding: the control socket carries a few
+small messages a second at most, so encoding cost doesn't matter. JSON keeps
+the protocol debuggable with `socat`, lets clients in any language use their
+stock JSON library, and lets fields be added without breaking anyone.
+
 ---
 
 ## 5. `yip-ca` Command-Line Reference

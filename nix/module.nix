@@ -69,6 +69,9 @@ in
     (mkIf cfg.enable {
       boot.kernelModules = [ "tun" ];
 
+      # Members of `yip` may use yipd's control socket without root.
+      users.groups.yip = { };
+
       systemd.services.yipd = {
         description = "yip high-performance obfuscated mesh VPN daemon";
         documentation = [ "https://github.com/femboyisp/yip" ];

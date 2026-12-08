@@ -242,6 +242,40 @@ pub struct ControlRequest {
     pub responder: Sender<ControlResponse>,
 }
 
+/// Who may use the control socket, beyond root and the daemon's own user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SocketAccess {
+    /// The control group, whose members may connect (default `yip`).
+    pub group: Option<String>,
+    /// The socket's mode; default 0660 with the control group, else 0600.
+    pub mode: Option<u32>,
+}
+
+/// The group whose members may use the control socket by default.
+pub const DEFAULT_CONTROL_GROUP: &str = "yip";
+
+impl SocketAccess {
+    /// From `YIP_CONTROL_SOCKET_GROUP` (default `yip`) and
+    /// `YIP_CONTROL_SOCKET_MODE` (octal).
+    pub fn from_env() -> Self {
+        let group = std::env::var("YIP_CONTROL_SOCKET_GROUP")
+            .unwrap_or_else(|_| DEFAULT_CONTROL_GROUP.to_string());
+        let mode = std::env::var("YIP_CONTROL_SOCKET_MODE")
+            .ok()
+            .and_then(|v| parse_octal_mode(&v));
+        Self {
+            group: (!group.trim().is_empty()).then(|| group.trim().to_string()),
+            mode,
+        }
+    }
+}
+
+/// An octal permission string (`0660`, `0o660`, `660`), at most 0o777.
+fn parse_octal_mode(v: &str) -> Option<u32> {
+    let digits = v.trim().trim_start_matches("0o");
+    u32::from_str_radix(digits, 8).ok().filter(|m| *m <= 0o777)
+}
+
 /// Controller handle maintained by the dataplane / tunnel event loop.
 pub struct ControlHandle {
     rx: Receiver<ControlRequest>,
@@ -250,8 +284,21 @@ pub struct ControlHandle {
 }
 
 impl ControlHandle {
-    /// Bind a new UNIX domain socket listener at `path` and spawn the background listener thread.
+    /// Bind a new UNIX domain socket listener at `path` and spawn the
+    /// background listener thread, with access from [`SocketAccess::from_env`].
     pub fn bind(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        Self::bind_with(path, &SocketAccess::from_env())
+    }
+
+    /// [`bind`](Self::bind) with explicit access settings.
+    ///
+    /// The socket is chowned to the control group first and only then given
+    /// group permissions, so a failed chown never opens it to the daemon's
+    /// own group: without the control group it is owner-only (0600). Every
+    /// connection is then checked against the peer's credentials too, see
+    /// [`may_control`].
+    pub fn bind_with(path: impl AsRef<Path>, access: &SocketAccess) -> std::io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
         let path = path.as_ref().to_path_buf();
         if path.exists() {
             let _ = std::fs::remove_file(&path);
@@ -263,31 +310,19 @@ impl ControlHandle {
         let listener = UnixListener::bind(&path)?;
         listener.set_nonblocking(false)?;
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // Configure socket permissions: default 0600 (owner only) for secure operation.
-            // When running with group sharing (e.g. yip-client in 'yip' group), set
-            // YIP_CONTROL_SOCKET_MODE=0660 and YIP_CONTROL_SOCKET_GROUP=yip.
-            let mode = if let Ok(val) = std::env::var("YIP_CONTROL_SOCKET_MODE") {
-                let trimmed = val.trim().trim_start_matches("0o").trim_start_matches('0');
-                if trimmed.is_empty() {
-                    0o600
-                } else {
-                    u32::from_str_radix(trimmed, 8).unwrap_or(0o600)
-                }
-            } else {
-                0o600
-            };
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
-
-            // Optionally chown group if YIP_CONTROL_SOCKET_GROUP is set
-            if let Ok(target_group) = std::env::var("YIP_CONTROL_SOCKET_GROUP") {
-                if let Some(gid) = lookup_group_gid(&target_group) {
-                    let _ = std::os::unix::fs::chown(&path, None, Some(gid));
-                }
-            }
-        }
+        let control_gid = access
+            .group
+            .as_deref()
+            .and_then(lookup_group_gid)
+            .filter(|gid| std::os::unix::fs::chown(&path, None, Some(*gid)).is_ok());
+        let mode = match (access.mode, control_gid) {
+            (Some(mode), Some(_)) => mode,
+            // Without the control group, no group access at all.
+            (Some(mode), None) => mode & !0o070,
+            (None, Some(_)) => 0o660,
+            (None, None) => 0o600,
+        };
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
 
         let (tx, rx) = channel();
         let socket_path = path.clone();
@@ -295,7 +330,7 @@ impl ControlHandle {
         let worker = thread::Builder::new()
             .name("yipd-control".into())
             .spawn(move || {
-                run_listener(listener, tx);
+                run_listener(listener, tx, control_gid);
             })?;
 
         Ok(Self {
@@ -354,19 +389,22 @@ pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 static ACTIVE_CLIENTS: AtomicUsize = AtomicUsize::new(0);
 
-fn is_caller_privileged(caller_uid: Option<u32>) -> bool {
-    match caller_uid {
-        Some(0) => true,
-        #[cfg(unix)]
-        Some(uid) => uid == yip_io::get_current_uid(),
-        #[cfg(not(unix))]
-        Some(_) => false,
-        None => false,
-    }
+/// Whether a peer may use the control socket: root, the daemon's own user,
+/// or a member (primary or supplementary) of the control group. Unknown
+/// credentials are refused.
+pub fn may_control(
+    cred: Option<&yip_io::PeerCred>,
+    daemon_uid: u32,
+    control_gid: Option<u32>,
+) -> bool {
+    let Some(cred) = cred else {
+        return false;
+    };
+    cred.uid == 0 || cred.uid == daemon_uid || control_gid.is_some_and(|gid| cred.in_group(gid))
 }
 
 /// Background thread loop accepting connections and servicing client requests.
-fn run_listener(listener: UnixListener, req_tx: Sender<ControlRequest>) {
+fn run_listener(listener: UnixListener, req_tx: Sender<ControlRequest>, control_gid: Option<u32>) {
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
             break;
@@ -375,10 +413,10 @@ fn run_listener(listener: UnixListener, req_tx: Sender<ControlRequest>) {
         if prev >= MAX_CONCURRENT_CLIENTS {
             ACTIVE_CLIENTS.fetch_sub(1, Ordering::SeqCst);
             let mut writer = stream;
-            let err_resp = ControlResponse::Err {
-                ok: false,
-                error: "server busy: max concurrent control clients exceeded".into(),
-            };
+            let err_resp = ControlResponse::err_with(
+                ErrorCode::Busy,
+                "server busy: max concurrent control clients exceeded",
+            );
             let _ = send_response(&mut writer, &err_resp);
             continue;
         }
@@ -393,101 +431,170 @@ fn run_listener(listener: UnixListener, req_tx: Sender<ControlRequest>) {
             }
             let _guard = ActiveGuard;
 
-            handle_client(stream, tx);
+            handle_client(stream, tx, control_gid);
         });
     }
 }
 
-/// Read newline-delimited JSON commands from a client connection and write responses.
-fn handle_client(stream: UnixStream, req_tx: Sender<ControlRequest>) {
+/// Read newline-delimited JSON commands from a client connection and write
+/// responses. A connection starts at protocol version 0 (unversioned) and
+/// moves to the version a `hello` settles on; it can say `hello` again.
+fn handle_client(stream: UnixStream, req_tx: Sender<ControlRequest>, control_gid: Option<u32>) {
     let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
-
-    let caller_uid = yip_io::get_unix_peer_uid(&stream).ok();
-    let caller_privileged = is_caller_privileged(caller_uid);
 
     let Ok(mut reader) = stream.try_clone().map(BufReader::new) else {
         return;
     };
     let mut writer = stream;
-    let mut line = String::new();
 
+    // Credentials are read on Linux only; elsewhere every peer is refused.
+    #[cfg(target_os = "linux")]
+    let cred = yip_io::get_unix_peer_cred(&writer).ok();
+    #[cfg(not(target_os = "linux"))]
+    let cred: Option<yip_io::PeerCred> = None;
+    if !may_control(cred.as_ref(), yip_io::get_current_uid(), control_gid) {
+        let _ = send_response(
+            &mut writer,
+            &ControlResponse::err_with(
+                ErrorCode::Forbidden,
+                "permission denied: the control socket is for root, the daemon's user and the control group",
+            ),
+        );
+        return;
+    }
+
+    let mut version = 0u32;
+    let mut line = String::new();
     loop {
         line.clear();
         let mut take_reader = (&mut reader).take((MAX_REQUEST_LINE_BYTES + 1) as u64);
-        match take_reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(n) => {
-                if n > MAX_REQUEST_LINE_BYTES {
-                    let err_resp = ControlResponse::Err {
-                        ok: false,
-                        error: "request payload exceeds maximum size limit (64 KiB)".into(),
-                    };
-                    let _ = send_response(&mut writer, &err_resp);
-                    break;
-                }
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-
-                let parsed: Result<ControlCmd, _> = serde_json::from_str(trimmed);
-                match parsed {
-                    Ok(cmd) => {
-                        if cmd.is_privileged() && !caller_privileged {
-                            let err_resp = ControlResponse::Err {
-                                ok: false,
-                                error: "permission denied: privileged command requires root or daemon owner UID".into(),
-                            };
-                            if send_response(&mut writer, &err_resp).is_err() {
-                                break;
-                            }
-                            continue;
-                        }
-
-                        let (resp_tx, resp_rx) = channel();
-                        let req = ControlRequest {
-                            cmd,
-                            responder: resp_tx,
-                        };
-                        if req_tx.send(req).is_err() {
-                            let err_resp = ControlResponse::Err {
-                                ok: false,
-                                error: "server shutting down".into(),
-                            };
-                            let _ = send_response(&mut writer, &err_resp);
-                            break;
-                        }
-                        match resp_rx.recv() {
-                            Ok(resp) => {
-                                if send_response(&mut writer, &resp).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(_) => {
-                                let err_resp = ControlResponse::Err {
-                                    ok: false,
-                                    error: "request dropped by event loop".into(),
-                                };
-                                let _ = send_response(&mut writer, &err_resp);
-                                break;
-                            }
+        let n = match take_reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if n > MAX_REQUEST_LINE_BYTES {
+            let _ = send_response(
+                &mut writer,
+                &ControlResponse::err_with(
+                    ErrorCode::PayloadTooLarge,
+                    "request payload exceeds maximum size limit (64 KiB)",
+                ),
+            );
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resp = match parse_command(trimmed) {
+            Err((code, msg)) => ControlResponse::err_with(code, msg),
+            Ok(ControlCmd::Hello {
+                min_version,
+                max_version,
+            }) => {
+                let client = VersionRange {
+                    min_version,
+                    max_version,
+                };
+                match VersionRange::SUPPORTED.negotiate(client) {
+                    Some(v) => {
+                        version = v;
+                        ControlResponse::Hello {
+                            ok: true,
+                            protocol_version: v,
+                            supported: VersionRange::SUPPORTED,
                         }
                     }
-                    Err(e) => {
-                        let err_resp = ControlResponse::Err {
-                            ok: false,
-                            error: format!("invalid JSON command: {e}"),
-                        };
-                        if send_response(&mut writer, &err_resp).is_err() {
-                            break;
-                        }
-                    }
+                    None => ControlResponse::unsupported_version(client),
                 }
             }
-            Err(_) => break,
+            Ok(cmd) => match check_fields(&cmd, version) {
+                Err((code, msg)) => ControlResponse::err_with(code, msg),
+                Ok(()) => match run_on_event_loop(&req_tx, cmd) {
+                    Ok(resp) => resp,
+                    Err((code, msg)) => {
+                        let _ = send_response(&mut writer, &ControlResponse::err_with(code, msg));
+                        break;
+                    }
+                },
+            },
+        };
+        if send_response(&mut writer, &resp).is_err() {
+            break;
         }
     }
+}
+
+/// Why a request was refused: the error code and a message for people.
+type Refusal = (ErrorCode, String);
+
+/// Decode one request line, telling a malformed request from an unknown
+/// command.
+fn parse_command(line: &str) -> Result<ControlCmd, Refusal> {
+    let value: serde_json::Value = serde_json::from_str(line)
+        .map_err(|e| (ErrorCode::InvalidRequest, format!("invalid JSON: {e}")))?;
+    let Some(name) = value.get("cmd").and_then(serde_json::Value::as_str) else {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "a request is a JSON object with a string `cmd`".into(),
+        ));
+    };
+    let name = name.to_string();
+    serde_json::from_value(value).map_err(|e| {
+        if e.to_string().starts_with("unknown variant") {
+            (
+                ErrorCode::UnknownCommand,
+                format!("unknown command `{name}`"),
+            )
+        } else {
+            (ErrorCode::InvalidRequest, format!("invalid `{name}`: {e}"))
+        }
+    })
+}
+
+/// Refuse fields the negotiated version does not allow. From version 1 no
+/// field names a filesystem path: `reload` re-reads the daemon's own config,
+/// and split-tunnel apps are names, not paths.
+fn check_fields(cmd: &ControlCmd, version: u32) -> Result<(), Refusal> {
+    let refuse = |msg: &str| Err((ErrorCode::FieldNotAllowed, msg.to_string()));
+    match cmd {
+        ControlCmd::Reload { path: Some(_) } if version >= 1 => refuse(
+            "`reload` takes no `path` from protocol version 1: the daemon re-reads its own config",
+        ),
+        ControlCmd::Reload { path: Some(_) } => {
+            eprintln!("yipd: control: `reload` with a `path` is deprecated and goes away with protocol version 0");
+            Ok(())
+        }
+        ControlCmd::SetSplitTunnelConfig {
+            apps: Some(apps), ..
+        } if version >= 1 && apps.iter().any(|a| a.contains('/') || a.contains('\\')) => {
+            refuse("split-tunnel `apps` are application names, not paths")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Hand `cmd` to the event loop and wait for its response. `Err` is a
+/// response after which the connection should close.
+fn run_on_event_loop(
+    req_tx: &Sender<ControlRequest>,
+    cmd: ControlCmd,
+) -> Result<ControlResponse, Refusal> {
+    let (resp_tx, resp_rx) = channel();
+    let req = ControlRequest {
+        cmd,
+        responder: resp_tx,
+    };
+    if req_tx.send(req).is_err() {
+        return Err((ErrorCode::ShuttingDown, "server shutting down".into()));
+    }
+    resp_rx.recv().map_err(|_| {
+        (
+            ErrorCode::ShuttingDown,
+            "request dropped by event loop".into(),
+        )
+    })
 }
 
 fn send_response(writer: &mut UnixStream, resp: &ControlResponse) -> std::io::Result<()> {
@@ -505,6 +612,11 @@ pub fn dispatch_cmd(
     start_time: Instant,
 ) -> ControlResponse {
     match cmd {
+        // Answered by the connection handler, which owns the version.
+        ControlCmd::Hello { .. } => ControlResponse::err_with(
+            ErrorCode::InvalidRequest,
+            "`hello` is answered by the connection, not the event loop",
+        ),
         ControlCmd::Status => {
             let stats = pm.peer_stats();
             let spsc_drops =
@@ -538,20 +650,16 @@ pub fn dispatch_cmd(
             let pk = match crate::config::hex_to_32(&public_key) {
                 Ok(k) => k,
                 Err(_) => {
-                    return ControlResponse::Err {
-                        ok: false,
-                        error: "invalid public_key hex (must be 64 hex characters)".into(),
-                    };
+                    return ControlResponse::err(
+                        "invalid public_key hex (must be 64 hex characters)",
+                    );
                 }
             };
             let ep: Option<SocketAddr> = match endpoint {
                 Some(s) => match s.parse() {
                     Ok(a) => Some(a),
                     Err(_) => {
-                        return ControlResponse::Err {
-                            ok: false,
-                            error: "invalid endpoint socket address".into(),
-                        };
+                        return ControlResponse::err("invalid endpoint socket address");
                     }
                 },
                 None => None,
@@ -564,10 +672,7 @@ pub fn dispatch_cmd(
                 Some(ref s) => match crate::config::hex_decode_vec(s.trim()) {
                     Ok(bytes) => Some(bytes),
                     Err(_) => {
-                        return ControlResponse::Err {
-                            ok: false,
-                            error: "invalid pq_public_key hex".into(),
-                        };
+                        return ControlResponse::err("invalid pq_public_key hex");
                     }
                 },
                 None => None,
@@ -585,10 +690,7 @@ pub fn dispatch_cmd(
                         ok: true,
                         message: "peer added".into(),
                     },
-                    Err(e) => ControlResponse::Err {
-                        ok: false,
-                        error: e.into(),
-                    },
+                    Err(e) => ControlResponse::err(e),
                 }
             } else {
                 match pm.add_peer(cfg) {
@@ -596,10 +698,7 @@ pub fn dispatch_cmd(
                         ok: true,
                         message: "peer added".into(),
                     },
-                    Err(e) => ControlResponse::Err {
-                        ok: false,
-                        error: e.into(),
-                    },
+                    Err(e) => ControlResponse::err(e),
                 }
             }
         }
@@ -610,10 +709,9 @@ pub fn dispatch_cmd(
                     if let Some(idx) = pm.find_peer_by_alias(&public_key) {
                         pm.peer_pubkey(idx).expect("peer exists")
                     } else {
-                        return ControlResponse::Err {
-                            ok: false,
-                            error: "invalid public_key hex or unknown peer alias".into(),
-                        };
+                        return ControlResponse::err(
+                            "invalid public_key hex or unknown peer alias",
+                        );
                     }
                 }
             };
@@ -622,10 +720,7 @@ pub fn dispatch_cmd(
                     ok: true,
                     message: "peer removed".into(),
                 },
-                Err(e) => ControlResponse::Err {
-                    ok: false,
-                    error: e.into(),
-                },
+                Err(e) => ControlResponse::err(e),
             }
         }
         ControlCmd::SetTransport {
@@ -638,10 +733,9 @@ pub fn dispatch_cmd(
                     if let Some(idx) = pm.find_peer_by_alias(&public_key) {
                         pm.peer_pubkey(idx).expect("peer exists")
                     } else {
-                        return ControlResponse::Err {
-                            ok: false,
-                            error: "invalid public_key hex or unknown peer alias".into(),
-                        };
+                        return ControlResponse::err(
+                            "invalid public_key hex or unknown peer alias",
+                        );
                     }
                 }
             };
@@ -653,10 +747,7 @@ pub fn dispatch_cmd(
         }
         ControlCmd::CertStatus => {
             let Some(m) = pm.membership() else {
-                return ControlResponse::Err {
-                    ok: false,
-                    error: "membership directory is not enabled".into(),
-                };
+                return ControlResponse::err("membership directory is not enabled");
             };
             let cert = m.own_cert();
             let now = std::time::SystemTime::now()
@@ -682,10 +773,7 @@ pub fn dispatch_cmd(
                 message: "certificate renewed successfully".into(),
                 new_not_after: Some(new_cert.not_after),
             },
-            Err(e) => ControlResponse::Err {
-                ok: false,
-                error: format!("certificate renewal failed: {e}"),
-            },
+            Err(e) => ControlResponse::err(format!("certificate renewal failed: {e}")),
         },
         ControlCmd::GetFecStatus => {
             let (
@@ -720,19 +808,13 @@ pub fn dispatch_cmd(
                         current = p.default_config();
                     }
                     Err(e) => {
-                        return ControlResponse::Err {
-                            ok: false,
-                            error: e,
-                        };
+                        return ControlResponse::err(e);
                     }
                 }
             }
             if let Some(pct) = redundancy_pct {
                 if pct > 100 {
-                    return ControlResponse::Err {
-                        ok: false,
-                        error: "redundancy percentage must be between 0 and 100".into(),
-                    };
+                    return ControlResponse::err("redundancy percentage must be between 0 and 100");
                 }
                 current.redundancy_pct = pct;
                 if current.preset != FecPreset::Custom && current.preset != FecPreset::Adaptive {
@@ -741,10 +823,7 @@ pub fn dispatch_cmd(
             }
             if let Some(k) = data_shards {
                 if k == 0 {
-                    return ControlResponse::Err {
-                        ok: false,
-                        error: "data shards (k) must be at least 1".into(),
-                    };
+                    return ControlResponse::err("data shards (k) must be at least 1");
                 }
                 current.data_shards = k;
                 current.preset = FecPreset::Custom;
@@ -797,10 +876,7 @@ pub fn dispatch_cmd(
                         current = p.to_defense_config();
                     }
                     Err(e) => {
-                        return ControlResponse::Err {
-                            ok: false,
-                            error: e,
-                        };
+                        return ControlResponse::err(e);
                     }
                 }
             }
@@ -814,10 +890,7 @@ pub fn dispatch_cmd(
             }
             if let Some(bm) = cover_burst_max {
                 if bm == 0 {
-                    return ControlResponse::Err {
-                        ok: false,
-                        error: "cover_burst_max must be at least 1".into(),
-                    };
+                    return ControlResponse::err("cover_burst_max must be at least 1");
                 }
                 current.cover_burst_max = bm;
             }
@@ -874,10 +947,7 @@ pub fn dispatch_cmd(
                 match m_str.parse::<SplitMode>() {
                     Ok(m) => Some(m),
                     Err(e) => {
-                        return ControlResponse::Err {
-                            ok: false,
-                            error: e,
-                        };
+                        return ControlResponse::err(e);
                     }
                 }
             } else {
@@ -893,10 +963,7 @@ pub fn dispatch_cmd(
                         cfg.cidrs.len()
                     ),
                 },
-                Err(e) => ControlResponse::Err {
-                    ok: false,
-                    error: e,
-                },
+                Err(e) => ControlResponse::err(e),
             }
         }
         ControlCmd::TracePath { peer_node_id } => {
@@ -927,10 +994,7 @@ pub fn dispatch_cmd(
                 stddev_rtt_ms: res.stddev_rtt_ms,
                 samples: res.samples,
             },
-            Err(e) => ControlResponse::Err {
-                ok: false,
-                error: e,
-            },
+            Err(e) => ControlResponse::err(e),
         },
         ControlCmd::GetMetrics { peer } => {
             let mut stats = pm.peer_stats();
@@ -960,7 +1024,7 @@ pub fn dispatch_cmd(
                 .unwrap_or(0);
             match pm.crypto_status(peer.as_deref(), now_ms) {
                 Ok(sessions) => ControlResponse::CryptoStatus { ok: true, sessions },
-                Err(error) => ControlResponse::Err { ok: false, error },
+                Err(error) => ControlResponse::err(error),
             }
         }
         ControlCmd::TriggerRekey { peer } => {
@@ -970,13 +1034,13 @@ pub fn dispatch_cmd(
                 .unwrap_or(0);
             match pm.trigger_rekey(&peer, now_ms) {
                 Ok(message) => ControlResponse::Ack { ok: true, message },
-                Err(error) => ControlResponse::Err { ok: false, error },
+                Err(error) => ControlResponse::err(error),
             }
         }
         ControlCmd::GetXdpStatus => pm.xdp_status(),
         ControlCmd::SetXdpMode { mode } => match pm.set_xdp_mode(&mode) {
             Ok(message) => ControlResponse::Ack { ok: true, message },
-            Err(error) => ControlResponse::Err { ok: false, error },
+            Err(error) => ControlResponse::err(error),
         },
         ControlCmd::CreateTicket {
             name,
@@ -1003,10 +1067,7 @@ pub fn dispatch_cmd(
             let uri = match ticket.to_uri() {
                 Ok(u) => u,
                 Err(e) => {
-                    return ControlResponse::Err {
-                        ok: false,
-                        error: format!("failed to format ticket URI: {e}"),
-                    };
+                    return ControlResponse::err(format!("failed to format ticket URI: {e}"));
                 }
             };
             let qr_terminal = ticket.render_qr_terminal().unwrap_or_default();
@@ -2513,6 +2574,55 @@ pub fn run_cli_config(socket_path: &Path, json: bool) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// Root, the daemon's user and the control group, primary or
+    /// supplementary, may control the daemon; nobody else, and not a peer
+    /// whose credentials could not be read.
+    #[test]
+    fn only_root_the_daemon_user_and_the_control_group_may_control() {
+        use super::may_control;
+        use yip_io::PeerCred;
+        let (daemon, group) = (1000, 960);
+        let cred = |uid, gid, groups: &[u32]| PeerCred {
+            uid,
+            gid,
+            groups: groups.to_vec(),
+        };
+        assert!(may_control(Some(&cred(0, 0, &[])), daemon, Some(group)));
+        assert!(may_control(Some(&cred(daemon, 100, &[])), daemon, None));
+        assert!(may_control(
+            Some(&cred(2000, group, &[])),
+            daemon,
+            Some(group)
+        ));
+        assert!(may_control(
+            Some(&cred(2000, 100, &[5, group])),
+            daemon,
+            Some(group)
+        ));
+        assert!(!may_control(
+            Some(&cred(2000, 100, &[5])),
+            daemon,
+            Some(group)
+        ));
+        assert!(!may_control(
+            Some(&cred(2000, group, &[group])),
+            daemon,
+            None
+        ));
+        assert!(!may_control(None, daemon, Some(group)));
+    }
+
+    #[test]
+    fn octal_modes_parse_and_out_of_range_ones_do_not() {
+        use super::parse_octal_mode;
+        assert_eq!(parse_octal_mode("0660"), Some(0o660));
+        assert_eq!(parse_octal_mode("0o600"), Some(0o600));
+        assert_eq!(parse_octal_mode(" 640 "), Some(0o640));
+        assert_eq!(parse_octal_mode("0"), Some(0));
+        assert_eq!(parse_octal_mode("1777"), None);
+        assert_eq!(parse_octal_mode("rw"), None);
+    }
+
     use super::*;
 
     fn setup_test_peer_manager() -> (PeerManager, Instant) {
@@ -2566,10 +2676,7 @@ mod tests {
         assert!(text_nonzero.contains("Network ID: net42"));
         assert!(text_nonzero.contains("v0.1.0"));
 
-        let resp_err = ControlResponse::Err {
-            ok: false,
-            error: "mock error".into(),
-        };
+        let resp_err = ControlResponse::err("mock error");
         assert_eq!(format_cli_status(&resp_err), Err("mock error"));
 
         let resp_other = ControlResponse::Ack {
@@ -2905,18 +3012,51 @@ mod tests {
     fn test_control_handle_custom_permissions() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let socket_path = format!("/tmp/test_control_perm_{}.sock", std::process::id());
-        std::env::set_var("YIP_CONTROL_SOCKET_MODE", "0660");
+        // A mode from the environment applies, but without a control group
+        // to own the socket its group bits are dropped (#369).
+        std::env::set_var("YIP_CONTROL_SOCKET_MODE", "0640");
+        std::env::set_var("YIP_CONTROL_SOCKET_GROUP", "nonexistent_test_group_xyz");
         let handle = ControlHandle::bind(&socket_path).unwrap();
         std::env::remove_var("YIP_CONTROL_SOCKET_MODE");
+        std::env::remove_var("YIP_CONTROL_SOCKET_GROUP");
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let meta = std::fs::metadata(&socket_path).unwrap();
             let mode = meta.permissions().mode() & 0o777;
-            assert_eq!(mode, 0o660);
+            assert_eq!(mode, 0o600);
         }
         drop(handle);
+    }
+
+    #[test]
+    fn socket_access_comes_from_the_environment() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        std::env::remove_var("YIP_CONTROL_SOCKET_GROUP");
+        std::env::remove_var("YIP_CONTROL_SOCKET_MODE");
+        assert_eq!(
+            SocketAccess::from_env(),
+            SocketAccess {
+                group: Some("yip".into()),
+                mode: None
+            }
+        );
+        std::env::set_var("YIP_CONTROL_SOCKET_GROUP", " wheel ");
+        std::env::set_var("YIP_CONTROL_SOCKET_MODE", "0640");
+        let set = SocketAccess::from_env();
+        std::env::set_var("YIP_CONTROL_SOCKET_GROUP", "");
+        let empty = SocketAccess::from_env();
+        std::env::remove_var("YIP_CONTROL_SOCKET_GROUP");
+        std::env::remove_var("YIP_CONTROL_SOCKET_MODE");
+        assert_eq!(
+            set,
+            SocketAccess {
+                group: Some("wheel".into()),
+                mode: Some(0o640)
+            }
+        );
+        assert_eq!(empty.group, None, "an empty group means none");
     }
 
     #[test]
@@ -3823,10 +3963,7 @@ mod tests {
         let srv = std::thread::spawn(move || {
             while running_clone.load(Ordering::Relaxed) {
                 if let Ok(req) = handle.try_recv() {
-                    let resp = ControlResponse::Err {
-                        ok: false,
-                        error: "internal daemon error".into(),
-                    };
+                    let resp = ControlResponse::err("internal daemon error");
                     let _ = req.responder.send(resp);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -3942,7 +4079,7 @@ mod tests {
             start_time,
         );
         match rekey_resp {
-            ControlResponse::Err { ok, error } => {
+            ControlResponse::Err { ok, error, .. } => {
                 assert!(!ok);
                 assert!(error.contains("not established (state: Idle)"));
             }
@@ -3958,7 +4095,7 @@ mod tests {
             start_time,
         );
         match rekey_nf {
-            ControlResponse::Err { ok, error } => {
+            ControlResponse::Err { ok, error, .. } => {
                 assert!(!ok);
                 assert!(
                     error.contains("not found in mesh routing table"),
@@ -3983,10 +4120,7 @@ mod tests {
         let srv = std::thread::spawn(move || {
             while running_clone.load(Ordering::Relaxed) {
                 if let Ok(req) = handle.try_recv() {
-                    let resp = ControlResponse::Err {
-                        ok: false,
-                        error: "internal daemon error".into(),
-                    };
+                    let resp = ControlResponse::err("internal daemon error");
                     let _ = req.responder.send(resp);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -4183,7 +4317,7 @@ mod tests {
             start_time,
         );
         match set_bad {
-            ControlResponse::Err { ok, error } => {
+            ControlResponse::Err { ok, error, .. } => {
                 assert!(!ok);
                 assert!(error.contains("invalid xdp mode"));
             }
@@ -4233,10 +4367,7 @@ mod tests {
                             ok: true,
                             message: format!("XDP mode updated to '{mode}'"),
                         },
-                        _ => ControlResponse::Err {
-                            ok: false,
-                            error: "unexpected cmd in mock".into(),
-                        },
+                        _ => ControlResponse::err("unexpected cmd in mock"),
                     };
                     let _ = req.responder.send(resp);
                 }
@@ -4318,10 +4449,7 @@ mod tests {
                             ),
                             reloaded: true,
                         },
-                        _ => ControlResponse::Err {
-                            ok: false,
-                            error: "unexpected cmd".into(),
-                        },
+                        _ => ControlResponse::err("unexpected cmd"),
                     };
                     let _ = req.responder.send(resp);
                 }

@@ -91,6 +91,96 @@ pub fn get_unix_peer_uid(stream: &std::os::unix::net::UnixStream) -> std::io::Re
     }
 }
 
+/// Who is on the other end of a UNIX domain socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerCred {
+    /// Effective user ID.
+    pub uid: u32,
+    /// Primary group ID.
+    pub gid: u32,
+    /// Supplementary group IDs; empty if the kernel cannot say (before 4.13).
+    pub groups: Vec<u32>,
+}
+
+impl PeerCred {
+    /// Whether the peer is in group `gid`, primary or supplementary.
+    pub fn in_group(&self, gid: u32) -> bool {
+        self.gid == gid || self.groups.contains(&gid)
+    }
+}
+
+/// The credentials of a peer connected to a UNIX domain socket:
+/// `SO_PEERCRED` for the user and primary group, `SO_PEERGROUPS` for the
+/// supplementary groups (so `usermod -aG` membership counts).
+#[cfg(target_os = "linux")]
+pub fn get_unix_peer_cred(stream: &std::os::unix::net::UnixStream) -> std::io::Result<PeerCred> {
+    use std::os::unix::io::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let mut ucred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::ucred>())
+        .expect("size_of::<ucred>() fits socklen_t");
+    // SAFETY: `ucred` is a live, correctly sized buffer and `len` its size;
+    // getsockopt writes at most `len` bytes into it.
+    let res = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut ucred).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if res != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(PeerCred {
+        uid: ucred.uid,
+        gid: ucred.gid,
+        groups: peer_groups(fd, 64),
+    })
+}
+
+/// The peer's supplementary groups via `SO_PEERGROUPS`, starting with room
+/// for `room` and growing when the kernel says it needs more. Empty when the
+/// kernel cannot say (before 4.13, or no peer): membership then rests on the
+/// primary group alone, which only ever refuses more.
+#[cfg(target_os = "linux")]
+fn peer_groups(fd: std::os::unix::io::RawFd, room: usize) -> Vec<u32> {
+    let gid_size = std::mem::size_of::<libc::gid_t>();
+    let mut groups: Vec<libc::gid_t> = vec![0; room];
+    // Twice is enough: the second try is sized by the kernel's answer.
+    for _ in 0..2 {
+        let Ok(mut len) = libc::socklen_t::try_from(groups.len() * gid_size) else {
+            return Vec::new();
+        };
+        // SAFETY: `groups` holds `len` bytes of gid_t; getsockopt writes at
+        // most `len` bytes and sets `len` to what it wrote (or needs).
+        let res = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERGROUPS,
+                groups.as_mut_ptr().cast::<libc::c_void>(),
+                &raw mut len,
+            )
+        };
+        let len = usize::try_from(len).expect("socklen_t fits usize");
+        if res == 0 {
+            groups.truncate(len / gid_size);
+            return groups;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::ERANGE) {
+            return Vec::new();
+        }
+        groups.resize(len.div_ceil(gid_size), 0);
+    }
+    Vec::new()
+}
+
 /// Query the effective UID of a peer connected to a UNIX domain socket.
 #[cfg(not(target_os = "linux"))]
 pub fn get_unix_peer_uid(_stream: &std::os::unix::net::UnixStream) -> std::io::Result<u32> {
@@ -1047,5 +1137,64 @@ mod tests {
         // Real syscall wrapper smoke test
         let res_real = attach_xdp_with_fallback(99999, -1, 0);
         assert!(res_real.is_err());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod peer_cred_tests {
+    use super::*;
+
+    /// Both ends of a socket pair are this process: same user, same groups.
+    #[test]
+    fn a_peer_reports_this_processes_user_and_groups() {
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let cred = get_unix_peer_cred(&a).expect("cred");
+        // SAFETY: getegid/geteuid have no preconditions.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        assert_eq!((cred.uid, cred.gid), (uid, gid));
+        assert!(cred.in_group(gid));
+        // SAFETY: a zero-length query returns the count and writes nothing.
+        let n = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        let mut ours = vec![0; usize::try_from(n).expect("count")];
+        // SAFETY: `ours` holds `n` gid_t.
+        let n = unsafe { libc::getgroups(n, ours.as_mut_ptr()) };
+        ours.truncate(usize::try_from(n).expect("count"));
+        ours.sort_unstable();
+        let mut theirs = cred.groups.clone();
+        theirs.sort_unstable();
+        assert_eq!(theirs, ours, "exactly this process's supplementary groups");
+        assert!(!cred.in_group(u32::MAX - 1), "not in an unknown group");
+    }
+
+    /// Too little room grows to fit; no room at all still gets every group.
+    #[test]
+    fn the_group_buffer_grows_to_fit() {
+        use std::os::unix::io::AsRawFd;
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let all = peer_groups(a.as_raw_fd(), 64);
+        for room in [0, 1] {
+            assert_eq!(peer_groups(a.as_raw_fd(), room), all, "room {room}");
+        }
+    }
+
+    /// Membership is the primary group or any supplementary one.
+    #[test]
+    fn membership_is_primary_or_supplementary() {
+        let cred = PeerCred {
+            uid: 1000,
+            gid: 100,
+            groups: vec![5, 960],
+        };
+        assert!(cred.in_group(100), "primary only");
+        assert!(cred.in_group(960), "supplementary only");
+        assert!(!cred.in_group(7));
+    }
+
+    /// A socket with no peer has no peer groups.
+    #[test]
+    fn no_peer_means_no_groups() {
+        use std::os::unix::io::AsRawFd;
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp");
+        assert_eq!(peer_groups(udp.as_raw_fd(), 64), Vec::<u32>::new());
     }
 }

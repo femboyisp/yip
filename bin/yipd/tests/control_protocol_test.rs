@@ -1,0 +1,279 @@
+//! The versioned control protocol (#369): `hello` negotiation, typed errors,
+//! fields refused from version 1, and the socket's permissions.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+
+use serde_json::{json, Value};
+use yipd::control::{ControlHandle, SocketAccess};
+use yipd::peer_manager::PeerManager;
+
+fn socket_path(name: &str) -> String {
+    format!("/tmp/yipd-proto-{}-{name}.sock", std::process::id())
+}
+
+fn daemon(name: &str) -> (PeerManager, String) {
+    let path = socket_path(name);
+    let kp = yip_crypto::generate_keypair();
+    let mut pm = PeerManager::new(
+        kp.private,
+        kp.public,
+        &[],
+        yipd::mode::TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    let handle = ControlHandle::bind(&path).expect("bind");
+    pm.set_control(Some(handle), "yip-test0".into(), std::time::Instant::now());
+    (pm, path)
+}
+
+/// One client connection; `ask` drives the event loop until the answer is in.
+struct Client {
+    writer: UnixStream,
+    reader: BufReader<UnixStream>,
+}
+
+impl Client {
+    fn connect(path: &str) -> Self {
+        let stream = UnixStream::connect(path).expect("connect");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("timeout");
+        Self {
+            writer: stream.try_clone().expect("clone"),
+            reader: BufReader::new(stream),
+        }
+    }
+
+    fn ask_raw(&mut self, pm: &mut PeerManager, line: &str) -> Value {
+        self.writer
+            .write_all(format!("{line}\n").as_bytes())
+            .expect("write");
+        for _ in 0..40 {
+            let _ = pm.tick(1_000);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut out = String::new();
+        self.reader.read_line(&mut out).expect("read");
+        serde_json::from_str(&out).expect("a JSON response")
+    }
+
+    fn ask(&mut self, pm: &mut PeerManager, req: &Value) -> Value {
+        self.ask_raw(pm, &req.to_string())
+    }
+}
+
+fn hello(min: u32, max: u32) -> Value {
+    json!({"cmd": "hello", "min_version": min, "max_version": max})
+}
+
+#[test]
+fn hello_settles_on_the_newest_common_version() {
+    let (mut pm, path) = daemon("hello");
+    let mut c = Client::connect(&path);
+    let r = c.ask(&mut pm, &hello(1, 1));
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["protocol_version"], 1);
+    assert_eq!(r["supported"], json!({"min_version": 1, "max_version": 1}));
+    // A newer client that still speaks 1 gets 1.
+    let r = c.ask(&mut pm, &hello(1, 9));
+    assert_eq!(r["protocol_version"], 1);
+}
+
+/// No common version is a typed error, and the connection stays usable.
+#[test]
+fn an_unsupported_version_is_a_typed_error_not_a_disconnect() {
+    let (mut pm, path) = daemon("unsupported");
+    let mut c = Client::connect(&path);
+    for (min, max) in [(2, 3), (0, 0), (3, 2)] {
+        let r = c.ask(&mut pm, &hello(min, max));
+        assert_eq!(r["ok"], false, "{min}..={max}");
+        assert_eq!(r["code"], "unsupported_version", "{min}..={max}");
+        assert_eq!(r["supported"], json!({"min_version": 1, "max_version": 1}));
+    }
+    let r = c.ask(&mut pm, &json!({"cmd": "status"}));
+    assert_eq!(
+        r["ok"], true,
+        "still answering after the refused hello: {r}"
+    );
+}
+
+/// Malformed requests and unknown commands get their own codes, and the
+/// connection carries on.
+#[test]
+fn bad_requests_are_typed_errors() {
+    let (mut pm, path) = daemon("bad");
+    let mut c = Client::connect(&path);
+    let r = c.ask(&mut pm, &json!({"cmd": "connect", "profile": "x"}));
+    assert_eq!(
+        (r["ok"].clone(), r["code"].clone()),
+        (json!(false), json!("unknown_command"))
+    );
+    for bad in [
+        "not json",
+        r#"{"cmd": 5}"#,
+        r#"["status"]"#,
+        r#"{"cmd":"remove_peer"}"#,
+    ] {
+        let r = c.ask_raw(&mut pm, bad);
+        assert_eq!(r["code"], "invalid_request", "{bad}: {r}");
+    }
+    let r = c.ask(&mut pm, &json!({"cmd": "status"}));
+    assert_eq!(r["ok"], true);
+}
+
+/// A request line may be 64 KiB, newline included; one byte more is
+/// refused as too large.
+#[test]
+fn the_request_size_limit_is_exact() {
+    let (mut pm, path) = daemon("size");
+    let max = yipd::control::MAX_REQUEST_LINE_BYTES;
+    let mut c = Client::connect(&path);
+    // `ask_raw` adds the newline: max - 1 bytes + '\n' = max.
+    let r = c.ask_raw(&mut pm, &"a".repeat(max - 1));
+    assert_eq!(
+        r["code"], "invalid_request",
+        "a full-size line is read whole"
+    );
+    let mut c = Client::connect(&path);
+    let r = c.ask_raw(&mut pm, &"a".repeat(max));
+    assert_eq!(r["code"], "payload_too_large");
+}
+
+/// From version 1 no field names a path: `reload` re-reads the daemon's own
+/// config, and split-tunnel apps are names. Version 0 keeps `reload`'s path
+/// for now.
+#[test]
+fn version_1_refuses_paths() {
+    let (mut pm, path) = daemon("paths");
+    let mut v1 = Client::connect(&path);
+    v1.ask(&mut pm, &hello(1, 1));
+    let r = v1.ask(&mut pm, &json!({"cmd": "reload", "path": "/etc/passwd"}));
+    assert_eq!(r["code"], "field_not_allowed", "{r}");
+    for app in ["/usr/bin/firefox", "C:\\Program Files\\x.exe"] {
+        let r = v1.ask(&mut pm, &json!({"cmd": "set_split_tunnel", "apps": [app]}));
+        assert_eq!(r["code"], "field_not_allowed", "{app}: {r}");
+    }
+    let r = v1.ask(
+        &mut pm,
+        &json!({"cmd": "set_split_tunnel", "apps": ["firefox"]}),
+    );
+    assert_ne!(r["code"], "field_not_allowed", "a name is fine: {r}");
+
+    let mut v0 = Client::connect(&path);
+    let r = v0.ask(
+        &mut pm,
+        &json!({"cmd": "reload", "path": "/nonexistent/yipd.conf"}),
+    );
+    assert_ne!(
+        r["code"], "field_not_allowed",
+        "version 0 keeps the path: {r}"
+    );
+}
+
+/// The name of the group with `gid`, from /etc/group.
+fn group_name(gid: u32) -> Option<String> {
+    std::fs::read_to_string("/etc/group")
+        .ok()?
+        .lines()
+        .find_map(|l| {
+            let mut f = l.split(':');
+            let (name, _, id) = (f.next()?, f.next()?, f.next()?);
+            (id.parse::<u32>().ok()? == gid).then(|| name.to_string())
+        })
+}
+
+/// With the control group the socket is group read-write and owned by that
+/// group; without it, owner-only.
+#[test]
+fn the_socket_is_open_only_to_its_owner_and_the_control_group() {
+    let path = socket_path("perms");
+    let gid = std::fs::metadata("/proc/self").expect("self").gid();
+    let Some(group) = group_name(gid) else {
+        eprintln!("skip: no /etc/group name for gid {gid}");
+        return;
+    };
+    let access = SocketAccess {
+        group: Some(group),
+        mode: None,
+    };
+    let h = ControlHandle::bind_with(&path, &access).expect("bind");
+    let meta = std::fs::metadata(&path).expect("stat");
+    assert_eq!(
+        (meta.permissions().mode() & 0o777, meta.gid()),
+        (0o660, gid)
+    );
+    drop(h);
+
+    let none = SocketAccess {
+        group: Some("no-such-group-369".into()),
+        mode: None,
+    };
+    let h = ControlHandle::bind_with(&path, &none).expect("bind");
+    let meta = std::fs::metadata(&path).expect("stat");
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    drop(h);
+
+    // An explicit mode keeps no group bits without the control group.
+    let wide = SocketAccess {
+        group: None,
+        mode: Some(0o666),
+    };
+    let h = ControlHandle::bind_with(&path, &wide).expect("bind");
+    let meta = std::fs::metadata(&path).expect("stat");
+    assert_eq!(meta.permissions().mode() & 0o777, 0o606);
+    drop(h);
+}
+
+/// Connect to `path` as `nobody` and print the first line, or the error.
+fn connect_as_nobody(path: &str) -> String {
+    // Started as root, the script drops to nobody with no groups itself.
+    let out = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import os,socket,sys\n\
+             os.setgroups([]); os.setgid(65534); os.setuid(65534)\n\
+             s=socket.socket(socket.AF_UNIX)\n\
+             try:\n s.connect(sys.argv[1])\n\
+             except OSError as e:\n print('connect-error', e.errno); sys.exit()\n\
+             print(s.makefile().readline().strip())",
+            path,
+        ])
+        .output()
+        .expect("python3");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Run as root (`sudo`, CI's netns job): someone outside root, the daemon's
+/// user and the control group gets EACCES from the socket's permissions,
+/// and if an operator opens the socket wider, `forbidden` from the
+/// credential check.
+#[test]
+#[ignore = "needs root: run with --ignored under sudo"]
+fn an_outsider_gets_eacces_and_then_forbidden() {
+    // /proc/self is owned by the effective user.
+    let uid = std::fs::metadata("/proc/self").expect("self").uid();
+    assert_eq!(uid, 0, "run this test as root");
+
+    let path = socket_path("outsider");
+    let access = SocketAccess {
+        group: Some("root".into()),
+        mode: None,
+    };
+    let h = ControlHandle::bind_with(&path, &access).expect("bind");
+    assert_eq!(connect_as_nobody(&path), format!("connect-error {}", 13));
+    drop(h);
+
+    let open = SocketAccess {
+        group: None,
+        mode: Some(0o666),
+    };
+    let h = ControlHandle::bind_with(&path, &open).expect("bind");
+    let line = connect_as_nobody(&path);
+    let r: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("a response: {line}"));
+    assert_eq!(r["code"], "forbidden", "{r}");
+    drop(h);
+}

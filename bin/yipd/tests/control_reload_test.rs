@@ -336,7 +336,7 @@ fn test_control_get_config_and_reload() {
                 "expected identity error message, got: {message}"
             );
         }
-        ControlResponse::Err { ok, error } => {
+        ControlResponse::Err { ok, error, .. } => {
             assert!(!ok);
             assert!(
                 error.contains("local_public") || error.contains("identity"),

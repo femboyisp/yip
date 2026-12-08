@@ -57,6 +57,14 @@ contents:
     dst: /usr/lib/systemd/system/yip-rendezvous.service
     packager: rpm
 
+  # The yip group, whose members may use yipd's control socket.
+  - src: ./sysusers/yip.conf
+    dst: /usr/lib/sysusers.d/yip.conf
+    packager: deb
+  - src: ./sysusers/yip.conf
+    dst: /usr/lib/sysusers.d/yip.conf
+    packager: rpm
+
   # yip-rendezvous settings: how nodes register, which the admin must choose.
   - src: ./default/yip-rendezvous
     dst: /etc/default/yip-rendezvous
@@ -86,5 +94,8 @@ overrides:
     scripts:
       postinstall: ./postinstall.sh
   rpm:
+    scripts:
+      postinstall: ./postinstall.sh
+  apk:
     scripts:
       postinstall: ./postinstall.sh

@@ -31,6 +31,7 @@ done
 yipd --version | grep -q "^yipd "
 test -d /etc/yip
 test -f /usr/share/yip/example.config
+grep -q "^yip:" /etc/group
 '
 systemd_checks='
 for u in yipd yip-rendezvous; do

@@ -35,6 +35,8 @@ package() {
     done
     install -dm755 "$pkgdir/etc/yip"
     install -Dm644 contrib/default/yip-rendezvous "$pkgdir/etc/default/yip-rendezvous"
+    # pacman's sysusers hook creates the yip group (control socket access).
+    install -Dm644 contrib/sysusers/yip.conf "$pkgdir/usr/lib/sysusers.d/yip.conf"
     install -Dm644 example.config "$pkgdir/usr/share/yip/example.config"
     install -Dm644 README.md "$pkgdir/usr/share/doc/yip/README.md"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
