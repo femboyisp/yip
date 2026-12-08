@@ -70,12 +70,50 @@ impl ReplayProfile {
     }
 }
 
+/// A replay window's ring of words: in place for [`ReplayProfile::PerClass`],
+/// which a session has 840 of, and on the heap for the larger profiles.
+#[derive(Clone)]
+enum Bitmap {
+    Inline([u64; REPLAY_WORDS_PER_CLASS]),
+    Heap(Box<[u64]>),
+}
+
+impl Bitmap {
+    fn new(words: usize) -> Self {
+        if words == REPLAY_WORDS_PER_CLASS {
+            Self::Inline([0; REPLAY_WORDS_PER_CLASS])
+        } else {
+            Self::Heap(vec![0u64; words].into_boxed_slice())
+        }
+    }
+}
+
+impl std::ops::Deref for Bitmap {
+    type Target = [u64];
+
+    fn deref(&self) -> &[u64] {
+        match self {
+            Self::Inline(words) => words,
+            Self::Heap(words) => words,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Bitmap {
+    fn deref_mut(&mut self) -> &mut [u64] {
+        match self {
+            Self::Inline(words) => words,
+            Self::Heap(words) => words,
+        }
+    }
+}
+
 /// A wide sliding replay window over a monotonic `u64` counter using a circular word ring.
 #[derive(Clone)]
 pub struct ReplayWindow {
     profile: ReplayProfile,
     latest: u64,
-    bitmap: Box<[u64]>,
+    bitmap: Bitmap,
     started: bool,
 }
 
@@ -91,7 +129,7 @@ impl ReplayWindow {
         Self {
             profile,
             latest: 0,
-            bitmap: vec![0u64; words].into_boxed_slice(),
+            bitmap: Bitmap::new(words),
             started: false,
         }
     }
@@ -99,6 +137,14 @@ impl ReplayWindow {
     /// Current sizing profile of the replay window.
     pub fn profile(&self) -> ReplayProfile {
         self.profile
+    }
+
+    /// Heap bytes this window holds outside itself.
+    pub fn heap_bytes(&self) -> usize {
+        match &self.bitmap {
+            Bitmap::Inline(_) => 0,
+            Bitmap::Heap(words) => std::mem::size_of_val(&**words),
+        }
     }
 
     /// Returns true if this replay window has committed at least one counter.
@@ -114,7 +160,7 @@ impl ReplayWindow {
         }
         let old_words = self.bitmap.len();
         let new_words = ReplayProfile::HighThroughput.words();
-        let mut new_bitmap = vec![0u64; new_words].into_boxed_slice();
+        let mut new_bitmap = Bitmap::new(new_words);
 
         if self.started {
             let latest_word = self.latest / 64;
@@ -578,6 +624,16 @@ impl SharedReplay {
             .map(|(class, w)| w.floor() * REPLAY_CLASSES + class)
             .min()
             .unwrap_or(0)
+    }
+
+    /// Heap bytes of the windows: their classes, and anything those hold.
+    pub fn heap_bytes(&self) -> usize {
+        std::mem::size_of_val(&*self.classes)
+            + self
+                .classes
+                .iter()
+                .map(|c| Self::lock(c).heap_bytes())
+                .sum::<usize>()
     }
 
     /// Whether both handles refer to the same window.
@@ -1149,5 +1205,39 @@ impl Session {
         sealed_len: usize,
     ) -> Result<usize, CryptoError> {
         self.open_phased_in_place(counter, self.recv_phase(), buf, sealed_len, false)
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    /// A session's replay windows live in their classes: no allocation per class.
+    #[test]
+    fn shared_replay_keeps_each_class_bitmap_inline() {
+        let replay = SharedReplay::new();
+        let classes = REPLAY_CLASSES as usize * std::mem::size_of::<ReplayClass>();
+        assert_eq!(std::mem::size_of::<ReplayClass>(), 128);
+        assert_eq!(replay.heap_bytes(), classes);
+    }
+
+    /// A class whose window moved to the heap adds that window's bytes.
+    #[test]
+    fn shared_replay_counts_a_class_window_on_the_heap() {
+        let replay = SharedReplay::new();
+        let classes = REPLAY_CLASSES as usize * std::mem::size_of::<ReplayClass>();
+        SharedReplay::lock(&replay.classes[0]).promote_to_high_throughput();
+        assert_eq!(
+            replay.heap_bytes(),
+            classes + REPLAY_WORDS_HIGH_THROUGHPUT * 8
+        );
+    }
+
+    #[test]
+    fn heap_bytes_counts_a_boxed_bitmap() {
+        let w = ReplayWindow::new_with_profile(ReplayProfile::Standard);
+        assert_eq!(w.heap_bytes(), REPLAY_WORDS_STANDARD * 8);
+        let w = ReplayWindow::new_with_profile(ReplayProfile::PerClass);
+        assert_eq!(w.heap_bytes(), 0);
     }
 }

@@ -34,6 +34,9 @@ All notable changes to this project are documented here, following
 
 - **Jittered Idle Keepalives (`bin/yipd`).** With obfuscation on, an idle session's keepalives are now 20-25 s apart, drawn afresh after each one, instead of exactly every 25 s, so they carry no fixed period for traffic analysis to match. They never go past 25 s, to stay inside common 30 s NAT timeouts. Without obfuscation they stay exactly 25 s apart.
 
+### Changed
+- **Smaller Replay Windows per Session (`crates/yip-crypto`, #390).** Each of a session's 840 replay-window classes now keeps its 64-byte bitmap in place instead of in its own allocation. A session's replay state drops from 161,280 to 107,520 bytes plus 840 fewer allocations (at least 270 MB less across 5,000 single-epoch sessions), with every class still on its own cache lines and replay checks unchanged. `ReplayWindow::heap_bytes` and `SharedReplay::heap_bytes` report the size.
+
 ### Fixed
 - **High-RTT Benchmark Failed on "Connection refused" (`crates/yip-bench`).** The sweep started the iperf3 client a fixed 0.5 s after the server, which was once too short. It now waits until the server listens. For each bad run (a stall, or no result) the CI job also keeps the inner TCP's state sampled every 200 ms, the iperf3 output and both yipd logs in its artifact, so a rare stall comes with evidence.
 - **A Peer Behind NAT Never Reconnected After Its Session Was Dropped (`bin/yipd`, #395).**
