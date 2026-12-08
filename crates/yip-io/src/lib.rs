@@ -213,13 +213,39 @@ pub fn with_umask<T>(mask: u32, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Call `lookup` with a buffer of `start` bytes, four times bigger after
+/// each `ERANGE` up to `max`: the `get*nam_r` calls need room for the
+/// entry's strings. `lookup` returns the call's code and its answer.
+#[cfg(unix)]
+fn with_growing_buffer<T>(
+    start: usize,
+    max: usize,
+    mut lookup: impl FnMut(&mut [libc::c_char]) -> (libc::c_int, Option<T>),
+) -> Option<T> {
+    let mut buf = vec![0 as libc::c_char; start];
+    loop {
+        let (rc, found) = lookup(&mut buf);
+        if rc == libc::ERANGE && buf.len() < max {
+            buf.resize(buf.len() * 4, 0);
+            continue;
+        }
+        return if rc == 0 { found } else { None };
+    }
+}
+
+/// The most a user lookup's buffer grows to (an entry is a few strings).
+#[cfg(unix)]
+const PASSWD_BUF_MAX: usize = 1 << 20;
+/// The most a group lookup's buffer grows to (a group lists its members).
+#[cfg(unix)]
+const GROUP_BUF_MAX: usize = 1 << 24;
+
 /// The uid of user `name`, through the system's user database (NSS on
 /// glibc: `/etc/passwd`, LDAP, SSSD...; musl reads `/etc/passwd`).
 #[cfg(unix)]
 pub fn user_uid(name: &str) -> Option<u32> {
     let cname = std::ffi::CString::new(name).ok()?;
-    let mut buf = vec![0 as libc::c_char; 1024];
-    loop {
+    with_growing_buffer(1024, PASSWD_BUF_MAX, |buf| {
         // SAFETY: zeroed passwd is a valid out-parameter (pointers and ints).
         let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
         let mut result: *mut libc::passwd = std::ptr::null_mut();
@@ -233,12 +259,8 @@ pub fn user_uid(name: &str) -> Option<u32> {
                 std::ptr::addr_of_mut!(result),
             )
         };
-        if rc == libc::ERANGE && buf.len() < 1 << 20 {
-            buf.resize(buf.len() * 4, 0);
-            continue;
-        }
-        return (rc == 0 && !result.is_null()).then_some(pwd.pw_uid);
-    }
+        (rc, (!result.is_null()).then_some(pwd.pw_uid))
+    })
 }
 
 /// The gid of group `name`, through the system's group database (NSS on
@@ -246,8 +268,7 @@ pub fn user_uid(name: &str) -> Option<u32> {
 #[cfg(unix)]
 pub fn group_gid(name: &str) -> Option<u32> {
     let cname = std::ffi::CString::new(name).ok()?;
-    let mut buf = vec![0 as libc::c_char; 4096];
-    loop {
+    with_growing_buffer(4096, GROUP_BUF_MAX, |buf| {
         // SAFETY: zeroed group is a valid out-parameter (pointers and ints).
         let mut grp: libc::group = unsafe { std::mem::zeroed() };
         let mut result: *mut libc::group = std::ptr::null_mut();
@@ -261,12 +282,8 @@ pub fn group_gid(name: &str) -> Option<u32> {
                 std::ptr::addr_of_mut!(result),
             )
         };
-        if rc == libc::ERANGE && buf.len() < 1 << 24 {
-            buf.resize(buf.len() * 4, 0);
-            continue;
-        }
-        return (rc == 0 && !result.is_null()).then_some(grp.gr_gid);
-    }
+        (rc, (!result.is_null()).then_some(grp.gr_gid))
+    })
 }
 
 /// Query the process current effective UID.
@@ -1282,6 +1299,45 @@ mod name_lookup_tests {
         assert_eq!(super::user_uid("no-such-user-yip"), None);
         assert_eq!(super::group_gid("no-such-group-yip"), None);
         assert_eq!(super::user_uid("ro\0ot"), None);
+    }
+
+    /// The buffer grows fourfold on ERANGE until the entry fits, and stops
+    /// at the cap; any other failure is no answer.
+    #[test]
+    fn a_lookup_buffer_grows_until_the_entry_fits() {
+        let fits_at = |need: usize| {
+            let mut sizes = Vec::new();
+            let got = super::with_growing_buffer(1024, super::PASSWD_BUF_MAX, |buf| {
+                sizes.push(buf.len());
+                if buf.len() < need {
+                    (libc::ERANGE, None)
+                } else {
+                    (0, Some(buf.len()))
+                }
+            });
+            (got, sizes)
+        };
+        assert_eq!(fits_at(100), (Some(1024), vec![1024]));
+        assert_eq!(fits_at(5000), (Some(16384), vec![1024, 4096, 16384]));
+        // Up to the cap (1 MiB = 1024 * 4^5) and no further.
+        let (got, sizes) = fits_at(1 << 20);
+        assert_eq!(got, Some(1 << 20));
+        assert_eq!(sizes.len(), 6);
+        let (got, sizes) = fits_at((1 << 20) + 1);
+        assert_eq!(got, None, "past the cap");
+        assert_eq!(sizes.last(), Some(&(1 << 20)));
+        assert_eq!(sizes.len(), 6);
+        // A group lists its members: its lookup may grow well past a user's.
+        assert!(std::hint::black_box(super::GROUP_BUF_MAX) >= 16 * super::PASSWD_BUF_MAX);
+        // Another error, or success with no entry, is none.
+        assert_eq!(
+            super::with_growing_buffer(8, 64, |_| (libc::EIO, Some(1u32))),
+            None
+        );
+        assert_eq!(
+            super::with_growing_buffer(8, 64, |_| (0, None::<u32>)),
+            None
+        );
     }
 }
 
