@@ -115,12 +115,27 @@ pub struct ReplayWindow {
     latest: u64,
     bitmap: Bitmap,
     started: bool,
+    /// Grows from `Standard` to `HighThroughput` before it first reuses a slot.
+    grows: bool,
+    /// The lowest word any committed counter fell in.
+    low_word: u64,
 }
 
 impl ReplayWindow {
     /// Create a replay window with the default `HighThroughput` profile (16 KB / 131,072 bits).
     pub fn new() -> Self {
         Self::new_with_profile(ReplayProfile::HighThroughput)
+    }
+
+    /// A `Standard` window (1 KB) that grows to `HighThroughput` (16 KB) once
+    /// traffic would make it reuse a slot: before then it still holds every
+    /// counter it accepted, so growing loses none of them. An idle session
+    /// stays small; a busy one gets the wide window.
+    pub fn growing() -> Self {
+        Self {
+            grows: true,
+            ..Self::new_with_profile(ReplayProfile::Standard)
+        }
     }
 
     /// Create a replay window configured with a specific sizing profile.
@@ -131,6 +146,8 @@ impl ReplayWindow {
             latest: 0,
             bitmap: Bitmap::new(words),
             started: false,
+            grows: false,
+            low_word: 0,
         }
     }
 
@@ -216,12 +233,19 @@ impl ReplayWindow {
         if !self.started {
             self.started = true;
             self.latest = counter;
+            self.low_word = counter / 64;
             let idx = self.word_idx(counter);
             self.bitmap[idx] = Self::bit_mask(counter);
             return;
         }
 
         if counter > self.latest {
+            // Grow while the ring still holds every counter it accepted:
+            // before this one would reuse the slot of the lowest of them.
+            if self.grows && counter / 64 - self.low_word >= self.bitmap.len() as u64 {
+                self.grows = false;
+                self.promote_to_high_throughput();
+            }
             let diff = counter - self.latest;
             let window_bits = self.profile.bits();
             let total_words = self.bitmap.len();
@@ -247,6 +271,7 @@ impl ReplayWindow {
             if !self.is_too_old(counter) {
                 let idx = self.word_idx(counter);
                 self.bitmap[idx] |= Self::bit_mask(counter);
+                self.low_word = self.low_word.min(counter / 64);
             }
         }
     }
@@ -1239,5 +1264,98 @@ mod layout_tests {
         assert_eq!(w.heap_bytes(), REPLAY_WORDS_STANDARD * 8);
         let w = ReplayWindow::new_with_profile(ReplayProfile::PerClass);
         assert_eq!(w.heap_bytes(), 0);
+    }
+}
+
+#[cfg(test)]
+mod growing_tests {
+    use super::*;
+
+    const SMALL_BITS: u64 = REPLAY_WORDS_STANDARD as u64 * 64;
+
+    #[test]
+    fn a_growing_window_starts_small() {
+        let w = ReplayWindow::growing();
+        assert_eq!(w.heap_bytes(), REPLAY_WORDS_STANDARD * 8);
+    }
+
+    /// In-order traffic grows the window before it reuses a slot, and every
+    /// counter it accepted is still refused afterwards.
+    #[test]
+    fn a_busy_window_grows_and_still_refuses_what_it_saw() {
+        let mut w = ReplayWindow::growing();
+        let end = SMALL_BITS * 3;
+        for c in 0..end {
+            assert!(w.check_and_set(c), "fresh counter {c} refused");
+        }
+        assert_eq!(w.heap_bytes(), REPLAY_WORDS_HIGH_THROUGHPUT * 8);
+        for c in 0..end {
+            assert!(!w.check_and_set(c), "replayed counter {c} accepted");
+        }
+    }
+
+    /// An early counter, its slot about to be reused, is still refused once
+    /// the window has grown past it: growing never forgets.
+    #[test]
+    fn growing_keeps_counters_the_small_window_held() {
+        for early in [0, 1, 63, 64, SMALL_BITS - 1] {
+            let mut w = ReplayWindow::growing();
+            assert!(w.check_and_set(early));
+            // The first counter whose word would reuse `early`'s slot.
+            let reuse = (early / 64 + REPLAY_WORDS_STANDARD as u64) * 64;
+            assert!(w.check_and_set(reuse));
+            assert_eq!(w.heap_bytes(), REPLAY_WORDS_HIGH_THROUGHPUT * 8);
+            assert!(
+                !w.check_and_set(early),
+                "replay of {early} accepted after growing"
+            );
+            assert!(!w.check(early));
+        }
+    }
+
+    /// A reordered counter below the first one seen is kept through growing.
+    #[test]
+    fn growing_keeps_a_reordered_counter_below_the_first() {
+        let mut w = ReplayWindow::growing();
+        assert!(w.check_and_set(4_000));
+        assert!(w.check_and_set(10));
+        assert!(w.check_and_set(10 + SMALL_BITS));
+        assert_eq!(w.heap_bytes(), REPLAY_WORDS_HIGH_THROUGHPUT * 8);
+        assert!(!w.check_and_set(10), "replay of 10 accepted after growing");
+        assert!(!w.check_and_set(4_000));
+    }
+
+    /// A jump of more than the small window, as the first move, grows before
+    /// clearing.
+    #[test]
+    fn a_large_leap_grows_and_still_refuses_what_it_saw() {
+        let mut w = ReplayWindow::growing();
+        assert!(w.check_and_set(5));
+        assert!(w.check_and_set(5 + SMALL_BITS * 4));
+        assert_eq!(w.heap_bytes(), REPLAY_WORDS_HIGH_THROUGHPUT * 8);
+        assert!(!w.check_and_set(5), "replay of 5 accepted after a leap");
+    }
+
+    /// A counter older than any the window saw, and older than its floor once
+    /// grown and slid, is refused as too old.
+    #[test]
+    fn a_grown_window_slides_like_a_high_throughput_one() {
+        let mut w = ReplayWindow::growing();
+        let big = REPLAY_WORDS_HIGH_THROUGHPUT as u64 * 64;
+        assert!(w.check_and_set(0));
+        assert!(w.check_and_set(SMALL_BITS * 2));
+        assert!(w.check_and_set(big * 3));
+        assert!(!w.check_and_set(0));
+        assert!(!w.check_and_set(SMALL_BITS * 2));
+    }
+
+    /// A plain Standard window never grows.
+    #[test]
+    fn a_standard_window_does_not_grow() {
+        let mut w = ReplayWindow::new_with_profile(ReplayProfile::Standard);
+        for c in 0..SMALL_BITS * 3 {
+            w.check_and_set(c);
+        }
+        assert_eq!(w.heap_bytes(), REPLAY_WORDS_STANDARD * 8);
     }
 }
