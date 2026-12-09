@@ -1100,10 +1100,11 @@ impl Config {
                 }
                 "tls_sni" => tls_sni = Some(val.to_owned()),
                 "shards" | "threads" => {
-                    let n = if val.eq_ignore_ascii_case("auto") {
-                        std::thread::available_parallelism()
-                            .map(|p| p.get().min(8))
-                            .unwrap_or(1)
+                    if val.eq_ignore_ascii_case("auto") {
+                        // Leave `None` so finalization applies the same rule as
+                        // omitting `shards`: 1 for single-peer configs (enabling
+                        // `pipeline = auto`), `min(CPUs, 8)` for multi-peer/mesh.
+                        shards = None;
                     } else {
                         let parsed = val.parse::<usize>().map_err(|e| {
                             io::Error::new(
@@ -1117,9 +1118,8 @@ impl Config {
                                 "shards must be at least 1",
                             ));
                         }
-                        parsed
-                    };
-                    shards = Some(n);
+                        shards = Some(parsed);
+                    }
                 }
                 "shard_cpu_offset" => {
                     shard_cpu_offset = val.parse::<usize>().map_err(|e| {
@@ -1826,6 +1826,13 @@ mod tests {
         if c_multi.shards > 1 {
             assert_eq!(c_multi.crypto_workers, 0);
         }
+
+        // Explicit `shards=auto` must match omitted `shards` for both single-peer and multi-peer.
+        let c_single_explicit = Config::parse(&format!("{base}shards=auto\n{peer1}")).unwrap();
+        assert_eq!(c_single_explicit.shards, 1);
+        let c_multi_explicit =
+            Config::parse(&format!("{base}shards=auto\n{peer1}{peer2}")).unwrap();
+        assert_eq!(c_multi_explicit.shards, expected_auto);
     }
 
     #[test]

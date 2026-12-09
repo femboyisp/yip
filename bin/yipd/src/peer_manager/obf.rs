@@ -82,12 +82,7 @@ impl PeerManager {
         if let Some(idx) = known {
             match self.try_session_keys(idx, dg, false) {
                 SessionUnmask::Accepted(plain) => return Some(plain),
-                SessionUnmask::Junk => {
-                    if dg.len() > 140 && dg.len() < 210 {
-                        eprintln!("DBG deobf shard={} JUNK len={}", self.shard_id, dg.len());
-                    }
-                    return None;
-                }
+                SessionUnmask::Junk => return None,
                 SessionUnmask::NoMatch => {}
             }
         }
@@ -1027,5 +1022,87 @@ mod tests {
             yip_obf::obfuscate(&curr_obf, PacketType::Data as u8, &[7, 8, 9], 0).unwrap();
         assert!(pm.is_shard0_control_datagram(roamed_ep, &enc_ctrl_curr));
         assert!(!pm.is_shard0_control_datagram(roamed_ep, &data_curr));
+    }
+
+    #[test]
+    fn on_udp_batch_item_handles_removed_or_shifted_peer_without_panic() {
+        use crate::pipeline_work::{InboundResult, InboundWorkItem, PipelineBatchWork};
+        use yip_io::pipeline::Batch;
+        use yip_io::poll::Dispatch;
+
+        let ep0: SocketAddr = "198.51.100.30:5000".parse().unwrap();
+        let ep1: SocketAddr = "198.51.100.31:5001".parse().unwrap();
+        let p0 = peer_cfg(30, "198.51.100.30:5000");
+        let p1 = peer_cfg(31, "198.51.100.31:5001");
+        let pk0 = p0.public_key;
+        let pk1 = p1.public_key;
+
+        let mut pm = PeerManager::new(
+            [32u8; 32],
+            [33u8; 32],
+            &[p0, p1],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        let dp0 = fake_established_dataplane(300, ep0);
+        let dp1 = fake_established_dataplane(301, ep1);
+        let (codec1, recv_cipher1, recv_phase1, _) = dp1.inbound_worker_keys();
+        let epochs0 = crate::epoch::EpochSet::new(Box::new(dp0), 0);
+        let epochs1 = crate::epoch::EpochSet::new(Box::new(dp1), 0);
+        let epoch1 = epochs1.epoch();
+        pm.peers[0].state = PeerSessionState::Established(Box::new(epochs0));
+        pm.peers[1].state = PeerSessionState::Established(Box::new(epochs1));
+
+        // Build a preopened batch referencing peer_idx=1 (pk1).
+        let mut batch = Batch::new();
+        let payload = [0x45u8; 40];
+        batch.bufs[0][..payload.len()].copy_from_slice(&payload);
+        batch.lens[0] = payload.len();
+        batch.srcs[0] = ep1;
+        batch.count = 1;
+        let mut work = PipelineBatchWork::new();
+        work.inbound_by_slot[0] = 0;
+        work.inbound.push(InboundWorkItem {
+            buf_idx: 0,
+            peer_idx: 1,
+            peer_pk: pk1,
+            epoch: epoch1,
+            codec: codec1,
+            recv_cipher: recv_cipher1,
+            recv_phase: recv_phase1,
+            bulk_symbol_size: 1200,
+            default_symbol_size: 1200,
+            realtime_symbol_size: 1200,
+            ack_symbol_size: 1200,
+            result: InboundResult::Opened {
+                peer_idx: 1,
+                peer_pk: pk1,
+                epoch: epoch1,
+                counter: 5,
+                class: yip_transport::FlowClass::Default,
+                pt_len: payload.len(),
+            },
+        });
+        batch.work_state = Some(Box::new(work));
+
+        // Remove peer 0 while the batch is in flight: peer 1 shifts to index 0,
+        // so peer_idx=1 is now OOB. Must resolve by pubkey without panicking.
+        pm.remove_peer(&pk0).unwrap();
+        let mut out = Vec::new();
+        let disp = Dispatch::on_udp_batch_item(&mut pm, ep1, &mut batch, 0, 100, &mut out);
+        assert!(
+            !matches!(disp, yip_io::poll::DispatchOut::None),
+            "shifted peer must still be resolved by pubkey"
+        );
+
+        // Now remove peer 1 completely: must return None cleanly (no panic, no fallback).
+        pm.remove_peer(&pk1).unwrap();
+        let disp2 = Dispatch::on_udp_batch_item(&mut pm, ep1, &mut batch, 0, 101, &mut out);
+        assert!(
+            matches!(disp2, yip_io::poll::DispatchOut::None),
+            "removed peer must drop preopened item cleanly"
+        );
     }
 }

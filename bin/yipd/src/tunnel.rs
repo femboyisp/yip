@@ -63,6 +63,8 @@ fn pipeline_unsupported_reason(config: &Config) -> Option<&'static str> {
         Some("cover_traffic_ms")
     } else if config.traffic_defense.preset != yip_obf::TrafficDefensePreset::Off
         || config.traffic_defense.cover_interval_ms.is_some()
+        || config.traffic_defense.jitter_max_ms != 0
+        || config.traffic_defense.daita_profile != yip_obf::DaitaProfile::Off
     {
         Some("traffic_defense")
     } else {

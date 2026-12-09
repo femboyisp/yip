@@ -572,6 +572,9 @@ pub struct DataPlane {
     /// The previous send step's cipher (kept only during `PHASE_GRACE_MS` when
     /// `retx` holds deferred-seal plaintext entries, then cleared for forward secrecy).
     prev_send_cipher: Option<Arc<ChaCha20Poly1305Cipher>>,
+    /// Lowest send counter sealed under `prev_send_cipher` (entries below this
+    /// belong to an even older step whose cipher was already erased).
+    prev_send_step_from: u64,
     /// The current receive step's cipher, for the pipeline inbound worker.
     pub recv_cipher: Arc<ChaCha20Poly1305Cipher>,
     pub outbound_pool: Option<OutboundCryptoPool>,
@@ -896,6 +899,7 @@ impl DataPlane {
             tick_tun_drained_count: 0,
             send_cipher,
             prev_send_cipher: None,
+            prev_send_step_from: 0,
             recv_cipher,
             outbound_pool: None,
             crypto_workers: 0,
@@ -1208,8 +1212,12 @@ impl DataPlane {
             0
         };
         if step > self.session.send_step() {
-            self.prev_send_phase = self.session.send_step() & 1 == 1;
-            self.prev_send_cipher = if self.retx.has_plaintext() {
+            let prev_step = self.session.send_step();
+            self.prev_send_phase = prev_step & 1 == 1;
+            self.prev_send_step_from = self.send_step_from;
+            // Only retain the immediately preceding step's cipher; if the clock
+            // jumped >= 2 steps, the old cipher is already stale.
+            self.prev_send_cipher = if step == prev_step + 1 && self.retx.has_plaintext() {
                 Some(Arc::clone(&self.send_cipher))
             } else {
                 None
@@ -1734,6 +1742,11 @@ impl DataPlane {
     /// The `Outcome` borrows internal reused buffers; the caller must consume
     /// them before making the next `&mut self` call.
     ///
+    /// Read-only replay-window check (used before committing via `on_preopened_single_symbol`).
+    pub(crate) fn check_replay(&self, counter: u64) -> bool {
+        self.session.check_replay(counter)
+    }
+
     /// Deliver a single-symbol (`K == 1`) data packet that was already
     /// deframed and AEAD-opened on a pipeline worker thread.
     pub fn on_preopened_single_symbol(
@@ -1745,7 +1758,7 @@ impl DataPlane {
     ) -> Outcome<'_> {
         self.last_open = None;
         self.step_keys(now_ms);
-        if !self.session.check_replay(counter) {
+        if !self.session.try_commit_replay(counter) {
             return Outcome::None;
         }
         self.record_open(&Opened::Current);
@@ -2274,7 +2287,8 @@ impl DataPlane {
                     }
                     if is_plaintext
                         && missing_counter < self.send_step_from
-                        && self.prev_send_cipher.is_none()
+                        && (self.prev_send_cipher.is_none()
+                            || missing_counter < self.prev_send_step_from)
                     {
                         continue;
                     }
@@ -2284,9 +2298,13 @@ impl DataPlane {
                     } else {
                         RETX_REPAIR_FIRST
                     };
-                    let source = u32::try_from(
+                    let wire_len = if is_plaintext {
+                        ct.len().saturating_add(16)
+                    } else {
                         ct.len()
-                            .div_ceil(usize::from(self.transport.symbol_size()).max(1)),
+                    };
+                    let source = u32::try_from(
+                        wire_len.div_ceil(usize::from(self.transport.symbol_size()).max(1)),
                     )
                     .unwrap_or(u32::MAX);
                     let cost = source
@@ -5661,6 +5679,53 @@ mod tests {
         assert!(
             delivers(&mut b, &retx_dgs, CREATED + 20),
             "ARQ repair of on_tun_into packet must decrypt cleanly (not double-sealed)"
+        );
+    }
+
+    #[test]
+    fn on_preopened_single_symbol_commits_and_rejects_replay() {
+        const CREATED: u64 = 1_000;
+        let (_a, mut b) = ratcheting_pair(CREATED);
+        let payload = [0x45u8; 64];
+
+        // First delivery of counter 7 succeeds.
+        assert!(
+            !matches!(
+                b.on_preopened_single_symbol(7, FlowClass::Default, &payload, CREATED + 1),
+                Outcome::None
+            ),
+            "first delivery of preopened counter 7 must succeed"
+        );
+        // Replaying counter 7 must be rejected by the committed replay window.
+        assert!(
+            matches!(
+                b.on_preopened_single_symbol(7, FlowClass::Default, &payload, CREATED + 2),
+                Outcome::None
+            ),
+            "replayed preopened counter 7 must be rejected"
+        );
+    }
+
+    #[test]
+    fn step_keys_multi_step_jump_clears_prev_send_cipher() {
+        const CREATED: u64 = 1_000;
+        let (mut a, _b) = ratcheting_pair(CREATED);
+        let interval = ratchet_interval(&a);
+
+        // Store a plaintext Bulk packet in `retx` at step 0.
+        let mut pkt = vec![0u8; 1200];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&1200u16.to_be_bytes());
+        pkt[9] = 6;
+        a.prepare_outbound_item(&pkt, 0, CREATED + 10)
+            .expect("prepare_outbound_item");
+        assert!(a.retx.has_plaintext());
+
+        // Jump directly from step 0 to step 2 (>= 2-step jump): prev_send_cipher must be None.
+        a.step_keys(CREATED + 2 * interval);
+        assert!(
+            a.prev_send_cipher.is_none(),
+            "a >=2-step ratchet jump must clear prev_send_cipher"
         );
     }
 }

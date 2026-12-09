@@ -21,6 +21,7 @@ pub enum InboundResult {
     /// Successfully deframed and AEAD-opened in place into `batch.bufs[buf_idx][..pt_len]`.
     Opened {
         peer_idx: usize,
+        peer_pk: [u8; 32],
         epoch: u64,
         counter: u64,
         class: FlowClass,
@@ -32,6 +33,7 @@ pub enum InboundResult {
 pub struct InboundWorkItem {
     pub buf_idx: usize,
     pub peer_idx: usize,
+    pub peer_pk: [u8; 32],
     pub epoch: u64,
     pub codec: Codec,
     pub recv_cipher: Arc<ChaCha20Poly1305Cipher>,
@@ -178,6 +180,7 @@ fn process_inbound(
             bufs[item.buf_idx][..pt_len].copy_from_slice(&work.seal_scratch[..pt_len]);
             item.result = InboundResult::Opened {
                 peer_idx: item.peer_idx,
+                peer_pk: item.peer_pk,
                 epoch: item.epoch,
                 counter,
                 class,
@@ -425,6 +428,7 @@ mod tests {
             in_work.inbound.push(InboundWorkItem {
                 buf_idx: idx,
                 peer_idx: 0,
+                peer_pk: [7u8; 32],
                 epoch: 3,
                 codec,
                 recv_cipher: Arc::clone(&cipher),
@@ -448,21 +452,29 @@ mod tests {
         match st.inbound[0].result {
             InboundResult::Opened {
                 peer_idx: 0,
+                peer_pk,
                 epoch: 3,
                 counter: 42,
                 class: FlowClass::Default,
                 pt_len,
-            } => assert_eq!(&in_batch.bufs[0][..pt_len], p0),
+            } => {
+                assert_eq!(peer_pk, [7u8; 32]);
+                assert_eq!(&in_batch.bufs[0][..pt_len], p0);
+            }
             other => panic!("unexpected result 0: {other:?}"),
         }
         match st.inbound[1].result {
             InboundResult::Opened {
                 peer_idx: 0,
+                peer_pk,
                 epoch: 3,
                 counter: 43,
                 class: FlowClass::Realtime,
                 pt_len,
-            } => assert_eq!(&in_batch.bufs[1][..pt_len], p1),
+            } => {
+                assert_eq!(peer_pk, [7u8; 32]);
+                assert_eq!(&in_batch.bufs[1][..pt_len], p1);
+            }
             other => panic!("unexpected result 1: {other:?}"),
         }
         assert!(matches!(st.inbound[2].result, InboundResult::Fallback));
@@ -472,11 +484,15 @@ mod tests {
         match st.inbound[6].result {
             InboundResult::Opened {
                 peer_idx: 0,
+                peer_pk,
                 epoch: 3,
                 counter: 46,
                 class: FlowClass::Default,
                 pt_len: 16,
-            } => assert_eq!(&in_batch.bufs[6][..16], &[0x55u8; 16]),
+            } => {
+                assert_eq!(peer_pk, [7u8; 32]);
+                assert_eq!(&in_batch.bufs[6][..16], &[0x55u8; 16]);
+            }
             other => panic!("unexpected result 6: {other:?}"),
         }
     }
@@ -527,6 +543,7 @@ mod tests {
         in_work.inbound.push(InboundWorkItem {
             buf_idx: 0,
             peer_idx: 0,
+            peer_pk: [7u8; 32],
             epoch: 2,
             codec,
             recv_cipher: wrong_cipher,

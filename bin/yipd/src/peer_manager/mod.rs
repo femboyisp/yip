@@ -999,6 +999,10 @@ impl PeerManager {
     /// must be forwarded to shard 0 (handshakes, gossip, encrypted control,
     /// or rendezvous server traffic — including when `obf_psk` is active).
     pub fn is_shard0_control_datagram(&self, src: SocketAddr, dg: &[u8]) -> bool {
+        // Bound the roaming header-peek scan so unauthenticated UDP floods on
+        // large multi-peer meshes cannot trigger unbounded O(N_peers) work.
+        const MAX_ROAM_PEEK_KEYS: usize = 64;
+
         if self.rdv_server_addr == Some(src) {
             return true;
         }
@@ -1008,7 +1012,7 @@ impl PeerManager {
         let is_session_ctrl = |ptype: u8| {
             ptype == PacketType::EncryptedControl as u8 || ptype == PacketType::Gossip as u8
         };
-        let check_peer = |idx: usize, peek_only: bool| -> Option<bool> {
+        let check_peer = |idx: usize, budget: &mut usize| -> Option<bool> {
             let PeerSessionState::Established(ref epochs) = self.peers[idx].state else {
                 return None;
             };
@@ -1019,22 +1023,26 @@ impl PeerManager {
                 }
             }
             for key in keys {
-                if peek_only && yip_obf::peek_header(&key, dg).is_none() {
-                    continue;
+                if *budget == 0 {
+                    return None;
                 }
-                if let Some((ptype, _)) = yip_obf::deobfuscate(&key, dg) {
-                    if ptype == yip_obf::JUNK_TYPE {
-                        return Some(false);
-                    }
-                    if is_session_ctrl(ptype) {
-                        return Some(true);
-                    }
-                    if ptype == PacketType::Data as u8
-                        || ptype == PacketType::SteeredData as u8
-                        || ptype == PacketType::Control as u8
-                    {
-                        return Some(false);
-                    }
+                *budget -= 1;
+                // `peek_header` decrypts only the 1-block SipHash header,
+                // avoiding double full-payload deobfuscation on the worker hot path.
+                let Some((ptype, _)) = yip_obf::peek_header(&key, dg) else {
+                    continue;
+                };
+                if ptype == yip_obf::JUNK_TYPE {
+                    return Some(false);
+                }
+                if is_session_ctrl(ptype) {
+                    return Some(true);
+                }
+                if ptype == PacketType::Data as u8
+                    || ptype == PacketType::SteeredData as u8
+                    || ptype == PacketType::Control as u8
+                {
+                    return Some(false);
                 }
             }
             None
@@ -1042,12 +1050,13 @@ impl PeerManager {
         // (a) Known established peer at `src` (checks current + previous epoch obf keys).
         let known = self.established_at(src);
         if let Some(idx) = known {
-            if let Some(is_ctrl) = check_peer(idx, false) {
+            let mut direct_budget = usize::MAX;
+            if let Some(is_ctrl) = check_peer(idx, &mut direct_budget) {
                 return is_ctrl;
             }
         }
         // (b) Pre-session network key (handshakes / rendezvous).
-        if let Some((ptype, _)) = yip_obf::deobfuscate(&net_key, dg) {
+        if let Some((ptype, _)) = yip_obf::peek_header(&net_key, dg) {
             if ptype == yip_obf::JUNK_TYPE {
                 return false;
             }
@@ -1055,12 +1064,16 @@ impl PeerManager {
                 return true;
             }
         }
-        // (a') Roaming peer whose endpoint has not updated on this shard yet.
+        // (a') Bounded roaming scan for peers whose endpoint has not updated on this shard yet.
+        let mut roam_budget = MAX_ROAM_PEEK_KEYS;
         for idx in 0..self.peers.len() {
+            if roam_budget == 0 {
+                break;
+            }
             if Some(idx) == known {
                 continue;
             }
-            if let Some(is_ctrl) = check_peer(idx, true) {
+            if let Some(is_ctrl) = check_peer(idx, &mut roam_budget) {
                 return is_ctrl;
             }
         }
@@ -2860,6 +2873,10 @@ impl Dispatch for PeerManager {
         work.inbound_by_slot.fill(u8::MAX);
         work.outbound.clear();
 
+        if self.obf_key.is_some() {
+            return;
+        }
+
         for i in 0..batch.count {
             let dg = &batch.bufs[i][..batch.lens[i]];
             if dg.is_empty()
@@ -2870,6 +2887,7 @@ impl Dispatch for PeerManager {
             let Some(peer_idx) = self.route_data(batch.srcs[i], dg) else {
                 continue;
             };
+            let peer_pk = self.peers[peer_idx].pubkey;
             let PeerSessionState::Established(epochs) = &self.peers[peer_idx].state else {
                 continue;
             };
@@ -2880,6 +2898,7 @@ impl Dispatch for PeerManager {
             work.inbound.push(InboundWorkItem {
                 buf_idx: i,
                 peer_idx,
+                peer_pk,
                 epoch,
                 codec,
                 recv_cipher,
@@ -2913,20 +2932,39 @@ impl Dispatch for PeerManager {
                 match item.result {
                     InboundResult::Opened {
                         peer_idx,
+                        peer_pk,
                         epoch,
                         counter,
                         class,
                         pt_len,
-                    } => Some((peer_idx, epoch, counter, class, pt_len)),
+                    } => Some((peer_idx, peer_pk, epoch, counter, class, pt_len)),
                     InboundResult::Fallback => None,
                 }
             });
 
-        if let Some((peer_idx, epoch, counter, class, pt_len)) = preopened {
-            self.peers[peer_idx].last_activity_ms = now_ms;
-            self.wake_peer(peer_idx);
+        if let Some((peer_idx, peer_pk, epoch, counter, class, pt_len)) = preopened {
+            // Re-validate peer identity in case `reload_config`/`remove_peer`
+            // mutated `self.peers` while this batch was in flight. Never fall
+            // back to `Dispatch::on_udp` here because `batch.bufs[index]` now
+            // holds plaintext rather than the original wire datagram.
+            let resolved_idx = match self.peers.get(peer_idx) {
+                Some(p) if p.pubkey == peer_pk => peer_idx,
+                _ => match self.index_of_pubkey(&peer_pk) {
+                    Some(i) => i,
+                    None => return DispatchOut::None,
+                },
+            };
+            if !matches!(
+                &self.peers[resolved_idx].state,
+                PeerSessionState::Established(e)
+                    if e.epoch() == epoch && e.current().check_replay(counter)
+            ) {
+                return DispatchOut::None;
+            }
+            self.peers[resolved_idx].last_activity_ms = now_ms;
+            self.wake_peer(resolved_idx);
             let disp = self.dispatch_preopened(
-                peer_idx,
+                resolved_idx,
                 src,
                 epoch,
                 counter,
@@ -2989,7 +3027,9 @@ impl Dispatch for PeerManager {
                             && !self.peers[idx].relay
                             && self.peers[idx].daita_engine.is_none()
                             && self.obf_key.is_none()
-                            && self.crypto_workers == 0;
+                            && self.crypto_workers == 0
+                            && self.traffic_defense.jitter_max_ms == 0
+                            && self.scheduled_egress.is_empty();
                     if can_offload {
                         self.split_tunnel.record_routed(inner.len() as u64);
                         self.metrics

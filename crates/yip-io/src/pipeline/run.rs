@@ -286,8 +286,6 @@ struct Ordered {
     /// The UDP writer's waker, woken after pushes to `udp_writer`.
     udp_writer_wake: Arc<Waker>,
     udp_written: Rx,
-    /// Slots handed to the UDP writer and not yet returned.
-    at_udp_writer: usize,
     /// UDP produced by the ordered stage, not yet in a sequenced batch.
     fb: Vec<EgressDatagram>,
     /// Sent egress buffers offered to `Dispatch::recycle`.
@@ -307,7 +305,6 @@ impl Ordered {
         let mut any = false;
         while let Some(mut b) = self.udp_written.pop() {
             any = true;
-            self.at_udp_writer -= 1;
             while let Some(bytes) = b.take_spare() {
                 if self.pool.len() < RECYCLE_CAP {
                     self.pool.push(EgressDatagram {
@@ -406,7 +403,6 @@ impl Ordered {
         while let Some(b) = self.out_order.pop_ready() {
             any = true;
             put(&self.udp_writer, b, "UDP writer ring full")?;
-            self.at_udp_writer += 1;
         }
         if any {
             self.udp_writer_wake.wake();
@@ -514,6 +510,9 @@ impl Ordered {
             self.drain_tun(d)?;
             self.tun.drain_spill()?;
             self.tun.flush()?;
+            if self.in_cur.is_some() && self.tun.has_room()? {
+                busy = true;
+            }
             busy |= self.release_outbound()?;
 
             if !busy {
@@ -678,7 +677,6 @@ pub fn run_pipeline<D: Dispatch>(
         udp_writer,
         udp_writer_wake,
         udp_written,
-        at_udp_writer: 0,
         fb: Vec::with_capacity(BATCH_PACKETS * 4),
         pool: Vec::with_capacity(RECYCLE_CAP),
         tun: TunOut::new(TUN_OUT_SLOTS, tun_writer, tun_writer_wake, tun_written),
@@ -1856,7 +1854,6 @@ mod tests {
             udp_writer: udp_out_tx,
             udp_writer_wake: wake.clone(),
             udp_written: udp_wr_rx,
-            at_udp_writer: 0,
             out_stash: Vec::new(),
             pool: Vec::new(),
             fb: Vec::new(),

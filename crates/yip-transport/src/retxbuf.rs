@@ -7,6 +7,7 @@
 use crate::counter_map::CounterMap;
 use crate::FlowClass;
 use std::collections::VecDeque;
+use zeroize::Zeroize;
 
 struct Entry {
     ciphertext: Vec<u8>,
@@ -15,6 +16,14 @@ struct Entry {
     inserted_ms: u64,
     last_retx_ms: Option<u64>,
     is_plaintext: bool,
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        if self.is_plaintext {
+            self.ciphertext.zeroize();
+        }
+    }
 }
 
 /// Bounded LRU+TTL buffer of sent ciphertext (or deferred-seal plaintext)
@@ -105,7 +114,7 @@ impl RetxBuffer {
         if let Some(existing) = self.map.get_mut(&counter) {
             let mut old = std::mem::replace(&mut existing.ciphertext, payload);
             if existing.is_plaintext {
-                old.fill(0);
+                old.zeroize();
                 self.plaintext_count = self.plaintext_count.saturating_sub(1);
             }
             if is_plaintext {
@@ -126,11 +135,12 @@ impl RetxBuffer {
             if let Some(old) = self.order.pop_front() {
                 if let Some(mut entry) = self.map.remove(&old) {
                     if entry.is_plaintext {
-                        entry.ciphertext.fill(0);
+                        entry.ciphertext.zeroize();
+                        entry.is_plaintext = false;
                         self.plaintext_count = self.plaintext_count.saturating_sub(1);
                     }
                     if recycled.is_none() {
-                        recycled = Some(entry.ciphertext);
+                        recycled = Some(std::mem::take(&mut entry.ciphertext));
                     }
                 }
             }
@@ -218,11 +228,12 @@ impl RetxBuffer {
                 let k = self.order.pop_front().expect("front exists");
                 if let Some(mut entry) = self.map.remove(&k) {
                     if entry.is_plaintext {
-                        entry.ciphertext.fill(0);
+                        entry.ciphertext.zeroize();
+                        entry.is_plaintext = false;
                         self.plaintext_count = self.plaintext_count.saturating_sub(1);
                     }
                     if evicted.is_none() {
-                        evicted = Some(entry.ciphertext);
+                        evicted = Some(std::mem::take(&mut entry.ciphertext));
                     }
                 }
             } else {
@@ -264,11 +275,12 @@ mod tests {
             b.get_with_kind(2, 0),
             Some((&[0xcc, 0xdd][..], FlowClass::Default, 11, false))
         );
-        // Evicting counter 1 returns a zeroized buffer and clears has_plaintext.
+        // Evicting counter 1 returns a zeroized+cleared buffer (retaining capacity) and clears has_plaintext.
         let recycled = b
             .put(3, vec![0xee], FlowClass::Default, 12, 0)
             .expect("evicted");
-        assert_eq!(recycled, vec![0, 0]);
+        assert!(recycled.is_empty());
+        assert!(recycled.capacity() >= 2);
         assert!(!b.has_plaintext());
     }
 
