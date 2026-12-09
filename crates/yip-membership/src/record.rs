@@ -125,7 +125,32 @@ impl Record {
             now,
             skew,
         )?;
+        self.verify_member_signature()
+    }
 
+    /// [`verify`](Self::verify) for a record whose `cert` the caller has
+    /// already verified against the current CA keys (it compared the cert
+    /// byte for byte, CA signature included, with one that passed `verify`
+    /// under the same roots). Skips only the CA signature check: network,
+    /// validity window, node-id binding and the record signature are still
+    /// checked.
+    pub fn verify_with_known_cert(
+        &self,
+        network_id: &[u8; 16],
+        now: u64,
+        skew: u64,
+    ) -> Result<(), CertError> {
+        crate::cert::check_cert_fields(
+            &self.cert,
+            network_id,
+            &self.cert.member_pubkey,
+            now,
+            skew,
+        )?;
+        self.verify_member_signature()
+    }
+
+    fn verify_member_signature(&self) -> Result<(), CertError> {
         let vk = VerifyingKey::from_bytes(&self.cert.member_sign_pubkey)
             .map_err(|_| CertError::BadSig)?;
         let sig = Signature::from_bytes(&self.sig);
@@ -208,6 +233,82 @@ mod tests {
         );
 
         (r, ca_pub, net)
+    }
+
+    #[test]
+    fn verify_with_known_cert_skips_only_the_ca_signature() {
+        let (r, _, net) = make_signed_record();
+        assert_eq!(r.verify_with_known_cert(&net, 150, 0), Ok(()));
+        // The record signature covers the whole cert, CA signature included,
+        // so even here a cert altered after the member signed fails.
+        let mut altered = r.clone();
+        altered.cert.ca_sig = [0u8; 64];
+        assert_eq!(
+            altered.verify_with_known_cert(&net, 150, 0),
+            Err(CertError::BadSig)
+        );
+        assert_eq!(
+            r.verify_with_known_cert(&[8u8; 16], 150, 0),
+            Err(CertError::WrongNetwork)
+        );
+        assert_eq!(
+            r.verify_with_known_cert(&net, 99, 0),
+            Err(CertError::NotYetValid)
+        );
+        assert_eq!(
+            r.verify_with_known_cert(&net, 200, 0),
+            Err(CertError::Expired)
+        );
+        assert_eq!(
+            r.verify_with_known_cert(&net, 200, 1),
+            Ok(()),
+            "skew widens the window"
+        );
+        let mut bad_sig = r.clone();
+        bad_sig.sig[0] ^= 1;
+        assert_eq!(
+            bad_sig.verify_with_known_cert(&net, 150, 0),
+            Err(CertError::BadSig)
+        );
+        let mut tampered = r.clone();
+        tampered.seq += 1;
+        assert_eq!(
+            tampered.verify_with_known_cert(&net, 150, 0),
+            Err(CertError::BadSig)
+        );
+        let mut squat = r.clone();
+        squat.node_id = [9u8; 16];
+        assert!(squat.verify_with_known_cert(&net, 150, 0).is_err());
+        let mut bad_key = r;
+        bad_key.cert.member_sign_pubkey = [0xffu8; 32];
+        assert_eq!(
+            bad_key.verify_with_known_cert(&net, 150, 0),
+            Err(CertError::BadSig)
+        );
+    }
+
+    #[test]
+    fn check_cert_fields_checks_member_network_and_window() {
+        let (r, _, net) = make_signed_record();
+        let member = r.cert.member_pubkey;
+        let check = |n: &[u8; 16], m: &[u8; 32], now, skew| {
+            crate::cert::check_cert_fields(&r.cert, n, m, now, skew)
+        };
+        assert_eq!(check(&net, &member, 150, 0), Ok(()));
+        assert_eq!(check(&net, &[2u8; 32], 150, 0), Err(CertError::WrongMember));
+        assert_eq!(
+            check(&[0u8; 16], &member, 150, 0),
+            Err(CertError::WrongNetwork)
+        );
+        assert_eq!(
+            check(&net, &member, 100, 0),
+            Ok(()),
+            "not_before is inclusive"
+        );
+        assert_eq!(check(&net, &member, 99, 1), Ok(()));
+        assert_eq!(check(&net, &member, 98, 1), Err(CertError::NotYetValid));
+        assert_eq!(check(&net, &member, 199, 0), Ok(()));
+        assert_eq!(check(&net, &member, 200, 0), Err(CertError::Expired));
     }
 
     #[test]

@@ -57,6 +57,28 @@ contents:
     dst: /usr/lib/systemd/system/yip-rendezvous.service
     packager: rpm
 
+  # The yip group, whose members may use yipd's control socket.
+  - src: ./sysusers/yip.conf
+    dst: /usr/lib/sysusers.d/yip.conf
+    packager: deb
+  - src: ./sysusers/yip.conf
+    dst: /usr/lib/sysusers.d/yip.conf
+    packager: rpm
+
+  # yip-rendezvous settings: how nodes register, which the admin must choose.
+  - src: ./default/yip-rendezvous
+    dst: /etc/default/yip-rendezvous
+    type: config|noreplace
+    packager: deb
+  - src: ./default/yip-rendezvous
+    dst: /etc/default/yip-rendezvous
+    type: config|noreplace
+    packager: rpm
+  - src: ./default/yip-rendezvous
+    dst: /etc/conf.d/yip-rendezvous
+    type: config|noreplace
+    packager: apk
+
   # OpenRC scripts for Alpine.
   - src: ./openrc/yipd
     dst: /etc/init.d/yipd
@@ -74,3 +96,13 @@ overrides:
   rpm:
     scripts:
       postinstall: ./postinstall.sh
+  apk:
+    scripts:
+      postinstall: ./postinstall.sh
+
+# apk runs post-install on a fresh install only; an upgrade from a release
+# without the control groups needs them too. (nFPM takes upgrade scripts
+# here, not under overrides.)
+apk:
+  scripts:
+    postupgrade: ./postinstall.sh

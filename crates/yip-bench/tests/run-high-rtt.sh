@@ -19,6 +19,8 @@
 #   SHARDS=1               yipd shards
 #   ASSERT=false           enforce thresholds
 #   OUTPUT_JSON=           write results here
+#   EVIDENCE_DIR=          for each bad run, keep the inner TCP's state sampled
+#                          every 200 ms, the iperf3 output and both yipd logs here
 set -euo pipefail
 
 YIPD="${1:?usage: run-high-rtt.sh <path-to-yipd>}"
@@ -31,6 +33,7 @@ RUNS="${RUNS:-1}"
 SHARDS="${SHARDS:-1}"
 ASSERT="${ASSERT:-false}"
 OUTPUT_JSON="${OUTPUT_JSON:-}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-}"
 
 # Minimum goodput in percent of RATE_MBIT, by loss rate. Floors for catching a
 # collapse or a stall, not targets: single lossy TCP runs vary a lot.
@@ -134,6 +137,8 @@ start_tunnel() {
     in_a ip link set yip0 up
     in_b ip link set yip0 up
     sleep 1
+    tunnel_t0=$(date +%s)
+    tunnel_bad=0
     if ! in_b ping -c 5 -i 0.2 -W 4 10.9.0.1 >/dev/null; then
         echo "[error] tunnel did not come up"
         cat "$WORK/a.log" "$WORK/b.log"
@@ -143,6 +148,10 @@ start_tunnel() {
 
 stop_tunnel() {
     local ns pid
+    if [ -n "$EVIDENCE_DIR" ] && [ "$tunnel_bad" -gt 0 ]; then
+        cp "$WORK/a.log" "$EVIDENCE_DIR/rtt-$rtt-a.log"
+        cp "$WORK/b.log" "$EVIDENCE_DIR/rtt-$rtt-b.log"
+    fi
     for ns in "$NS_A" "$NS_B"; do
         for pid in $(ip netns pids "$ns" 2>/dev/null || true); do
             kill "$pid" 2>/dev/null || true
@@ -181,6 +190,14 @@ check_goodput() { # <cell> <loss> <best goodput of its runs, mbit>
 bad_run() {
     echo "[bad run] $*"
     bad=$((bad + 1))
+    tunnel_bad=$((tunnel_bad + 1))
+    if [ -n "$EVIDENCE_DIR" ]; then
+        local d="$EVIDENCE_DIR/rtt-$rtt-loss-$loss-$cc-run-$run"
+        mkdir -p "$d"
+        echo "$run_t0" >"$d/started-s-after-tunnel"
+        cp "$WORK/tcp.txt" "$WORK/server.json" "$WORK/client.err" "$d/" 2>/dev/null || true
+        printf '%s\n' "$out" >"$d/client.json"
+    fi
 }
 
 check() { # <cell> <loss> <goodput mbit> <wire ratio> <longest stall, s>
@@ -210,10 +227,27 @@ for rtt in $RTTS; do
                 sleep 1
                 in_a iperf3 -s -1 -J >"$WORK/server.json" 2>/dev/null &
                 server=$!
-                sleep 0.5
+                # Start the client only once the server listens: a fixed wait
+                # was once too short, and the run failed with "Connection
+                # refused" through a working tunnel.
+                for _ in $(seq 1 50); do
+                    [ -n "$(in_a ss -Hltn 'sport = :5201')" ] && break
+                    sleep 0.1
+                done
                 before="$(wire_bytes)"
+                run_t0=$(($(date +%s) - tunnel_t0))
+                sampler=
+                if [ -n "$EVIDENCE_DIR" ]; then
+                    while :; do
+                        date +%s.%N
+                        in_b ss -tin dst 10.9.0.1 dport = 5201 || true
+                        sleep 0.2
+                    done >"$WORK/tcp.txt" 2>&1 &
+                    sampler=$!
+                fi
                 out="$(in_b timeout $((DURATION + 30)) iperf3 -c 10.9.0.1 -C "$cc" -t "$DURATION" -J --get-server-output 2>"$WORK/client.err" || true)"
                 after="$(wire_bytes)"
+                [ -z "$sampler" ] || kill "$sampler" 2>/dev/null || true
                 kill "$server" 2>/dev/null || true
                 wait "$server" 2>/dev/null || true
                 cell="rtt=${rtt}ms loss=${loss}% cc=$cc run=$run"

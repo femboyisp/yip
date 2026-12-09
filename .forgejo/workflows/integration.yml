@@ -160,7 +160,7 @@ jobs:
         # them capture with tcpdump (flowshape, rekey, replay-hijack,
         # path-switch, the mimicry oracles). It is NOT preinstalled — see the
         # note on the tshark step below.
-        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev pkg-config iproute2 iputils-ping tcpdump
+        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev pkg-config iproute2 iputils-ping tcpdump iptables python3
       - name: Install tshark
         # run-netns-discovery.sh and run-netns-replay-hijack.sh read their
         # captures with tshark, which is not on the runner image. Installed
@@ -270,6 +270,29 @@ jobs:
             echo "::error::9a rekey money test (uring) failed — loss-free rotation or on-wire conn_tag rotation regressed"
             exit 1
           fi
+
+      - name: Run the control-socket access test as root (#369)
+        # An outsider (nobody, no groups) gets EACCES from the socket's
+        # permissions, and `forbidden` from the credential check when the
+        # socket is opened wider. Built as the runner user, run under sudo.
+        run: |
+          exe=$(cargo test -p yipd --test control_protocol_test --no-run 2>&1 \
+            | grep -o 'target/[^ )]*control_protocol_test-[0-9a-f]*' | head -1)
+          test -n "$exe"
+          sudo "$exe" --ignored --exact an_outsider_gets_eacces_and_then_forbidden
+
+      - name: Run the relay money test with a two-address server, near and far (#394)
+        # run-netns-relay.sh: A and B reach each other only through R's blind
+        # relay; R holds an address on each subnet and binds 0.0.0.0.
+        # RDV_TARGET=far has each peer target R's address on the OTHER subnet
+        # and drop UDP that is not a reply to its own flows (as a NAT does), so
+        # R must answer, and relay, from the address each peer sent to.
+        run: |
+          for target in near far; do
+            sudo env RDV_TARGET="$target" bash bin/yipd/tests/run-netns-relay.sh \
+              "$(pwd)/target/release/yipd" \
+              "$(pwd)/target/debug/yip-rendezvous"
+          done
 
       - name: Run the rekey.91 relay-forced money test under sudo (poll driver)
         # run-netns-rekey-relay.sh: the run-netns-relay.sh RELAY-FORCED

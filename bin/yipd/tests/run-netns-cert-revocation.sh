@@ -29,7 +29,9 @@
 # ── the two enforcement mechanisms this test exercises together ──
 #   (a) rekey Init cert re-verify (`responder_cert_ok` on the rekey Init's
 #       OWN attached cert payload) — drops the session the moment either
-#       side sends a rekey Init carrying an expired cert.
+#       side sends a rekey Init carrying an expired cert. Idle sessions no
+#       longer rekey on the short interval (#390), so here this fires only
+#       if A's later pings start one.
 #   (b) periodic cert-liveness sweep (`member_cert_valid` against the
 #       directory) — drops any Established mesh peer whose directory-cached
 #       cert has expired, independent of any inbound message, throttled to
@@ -294,8 +296,11 @@ echo "[start] starting yipRevA (YIP_REKEY_INTERVAL_MS=$YIP_REKEY_INTERVAL_MS)"
 ip netns exec "$NS_A" "$YIPD" "$CFG_A" >"$LOG_A" 2>&1 &
 PID_A=$!
 
-echo "[start] starting yipRevB"
-ip netns exec "$NS_B" env -u YIP_REKEY_INTERVAL_MS "$YIPD" "$CFG_B" >"$LOG_B" 2>&1 &
+echo "[start] starting yipRevB (YIP_REKEY_INTERVAL_MS=$YIP_REKEY_INTERVAL_MS)"
+# B runs at the fast cadence too: its cert sweep (b) is throttled to its own
+# rekey interval, and since idle sessions stopped rekeying (#390) the sweep is
+# what drops A's idle session, not a rekey Init from A.
+ip netns exec "$NS_B" "$YIPD" "$CFG_B" >"$LOG_B" 2>&1 &
 PID_B=$!
 
 # ── 5. wait for TUN devices to appear in all three namespaces ─────────────────

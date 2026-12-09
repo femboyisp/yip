@@ -23,6 +23,13 @@ impl PeerManager {
         if !due {
             return None;
         }
+        // Global pacing: at most LOOKUP_BUDGET_PER_SEC per second across all
+        // peers, so a node with thousands of unreached peers stays under the
+        // relay's per-source limit. A refused peer stays due and is first in
+        // line on the next pass (`lookup_cursor`).
+        if !self.take_server_budget(idx, now_ms, false) {
+            return None;
+        }
         let node = self.peers[idx].node;
         let dg = self.rendezvous.as_mut().map(|r| r.lookup(node))?;
         self.peers[idx].last_lookup_ms = Some(now_ms);
@@ -253,7 +260,7 @@ impl PeerManager {
                 if !self.is_root(remote_static)
                     && !self.responder_cert_ok(initiator_cert, remote_static)
                 {
-                    self.drop_session(idx);
+                    self.drop_session(idx, now_ms);
                     return DispatchOut::None;
                 }
                 // #34/#36: a direct-established (relay==false) peer receiving a
@@ -298,6 +305,7 @@ impl PeerManager {
                         init_ts,
                         self.server_addr(),
                         true,
+                        now_ms,
                     )
                 } else {
                     DispatchOut::None
@@ -341,6 +349,7 @@ impl PeerManager {
                     self.obf_key.is_some(),
                     self.data_symbol_size,
                 ));
+                dp.set_clock_offset(self.fresh_clock_offset());
                 if self.num_shards > 1 {
                     dp.set_shard(self.shard_id, self.num_shards);
                 }
@@ -383,7 +392,7 @@ impl PeerManager {
                 ));
                 self.record_new_epoch(idx);
                 self.metrics.record_handshake_success();
-                self.metrics.update_peer_stats(self.list_peers());
+                self.peer_stats_dirty = true;
                 for b in owned {
                     if let Some(d) = self.relay_wrap(idx, b) {
                         self.egress.push(d);
@@ -438,6 +447,7 @@ impl PeerManager {
                     self.obf_key.is_some(),
                     self.data_symbol_size,
                 ));
+                dp.set_clock_offset(self.fresh_clock_offset());
                 if self.num_shards > 1 {
                     dp.set_shard(self.shard_id, self.num_shards);
                 }
@@ -475,7 +485,7 @@ impl PeerManager {
                 ));
                 self.record_new_epoch(idx);
                 self.metrics.record_handshake_success();
-                self.metrics.update_peer_stats(self.list_peers());
+                self.peer_stats_dirty = true;
                 for b in owned {
                     if let Some(d) = self.relay_wrap(idx, b) {
                         self.egress.push(d);
@@ -505,8 +515,9 @@ impl PeerManager {
     fn relayed_data(&mut self, idx: usize, dg: &[u8], now_ms: u64) -> DispatchOut<'_> {
         if !dg.is_empty() && dg[0] == PacketType::Data as u8 {
             self.peers[idx].last_activity_ms = now_ms;
+            self.wake_peer(idx);
         }
-        let ((tun, tun_batch, udp), promoted_epoch) = {
+        let ((tun, tun_batch, udp), promoted_epoch, desync) = {
             let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
                 return DispatchOut::None;
             };
@@ -514,6 +525,10 @@ impl PeerManager {
             let prev_burst = epochs.fec_unrecoverable_count();
             let prev_epoch = epochs.epoch();
             let opened = epochs.inbound_open(dg, now_ms);
+            // The relay delivers only this peer's packets, as the peer's own
+            // address does on the direct path: count what fails to open.
+            epochs.count_failed_open(now_ms);
+            let desync = epochs.take_desync_rekey();
             let promoted_epoch = if epochs.epoch() != prev_epoch {
                 let ep = epochs.epoch();
                 let obf = epochs.current_obf_key();
@@ -586,8 +601,11 @@ impl PeerManager {
                     }
                 }
             };
-            (res, promoted_epoch)
+            (res, promoted_epoch, desync)
         };
+        if desync {
+            self.rekey_desynced(idx);
+        }
         if let Some((ep, obf)) = promoted_epoch {
             self.peers[idx].session_obf_key = obf;
             self.metrics.record_rekey();
@@ -809,7 +827,7 @@ mod tests {
         // Drop the session: reverts to Idle, evicts by_tag — but
         // `last_accepted_init_ts` (and `relay`) are in-memory and survive
         // (never reset by `drop_session`), same as the direct-path sibling.
-        pm.drop_session(0);
+        pm.drop_session(0, 0);
         assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
         assert_eq!(pm.peers[0].last_accepted_init_ts, Some(t1));
 
@@ -1485,7 +1503,7 @@ mod tests {
         assert!(pm.peers[0].relay);
 
         // Session dropped (revocation / sweep); the peer stays tabled, Idle.
-        pm.drop_session(0);
+        pm.drop_session(0, 0);
         assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
 
         // A fresh relayed cold-start Init carrying an EXPIRED cert.
@@ -1850,7 +1868,7 @@ mod tests {
                 assert_eq!(payload.len(), OBF_MTU_BUDGET);
                 let (inner_type, inner_payload) = peer_est
                     .ctrl_codec
-                    .open(&mut peer_est.ctrl_replay, &payload)
+                    .open(&mut peer_est.ctrl_replay, &payload, false)
                     .expect("peer must open reply");
                 assert_eq!(inner_type, crate::control_codec::INNER_TYPE_GOSSIP);
                 let gossip_reply =
@@ -1898,7 +1916,7 @@ mod tests {
                 assert_eq!(payload[0], PacketType::EncryptedControl as u8);
                 let (inner_type, inner_payload) = peer_est
                     .ctrl_codec
-                    .open(&mut peer_est.ctrl_replay, &payload)
+                    .open(&mut peer_est.ctrl_replay, &payload, false)
                     .expect("peer must open reply");
                 assert_eq!(inner_type, crate::control_codec::INNER_TYPE_GOSSIP);
                 let gossip_reply =

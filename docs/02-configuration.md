@@ -223,7 +223,9 @@ On a publicly accessible cloud instance (e.g. `198.51.100.5`):
 # Run unprivileged standalone rendezvous with shared obfuscation PSK.
 # --allow-unsigned accepts registrations that nothing proves: anyone who can reach
 # the server can claim any node id. With mesh certificates, use
-# --roots <path> --network-id <hex32> instead. One of the two is required.
+# --roots <path> --network-id <hex32> for one mesh, or --roots-dir <dir> for many
+# (one <network-id-hex32>.roots file per network, rescanned every 10 s).
+# One of these is required.
 yip-rendezvous 0.0.0.0:51821 --allow-unsigned \
   --obf-psk c058438031ac60191a28852334d20f33ef7ad15ac39ede42150bd23d66f5b024
 ```
@@ -766,6 +768,124 @@ yipctl cert renew
 # Launch the real-time terminal throughput dashboard
 yipctl top
 ```
+
+#### Who may use the control socket
+
+Each command needs one of three roles; a higher role includes the lower ones.
+
+| Role | Commands | Held by default |
+|------|----------|-----------------|
+| `read` | status, peers, routes, topology, metrics, FEC/DAITA/split-tunnel/XDP status, config, telemetry | the `yip` group |
+| `operate` | FEC, DAITA and split-tunnel settings, `ping`, `trace`, crypto counters | the `yip-operators` group |
+| `admin` | add/remove peers, transports, tickets, certificate renewal, rekey, XDP mode, `reload` | nobody |
+
+Root and the user `yipd` runs as hold every role. Change who holds one in the
+config (each replaces that role's default; empty or `none` grants it to nobody):
+
+```
+control_read    = group:yip
+control_operate = group:yip-operators, user:alice
+control_admin   = uid:1001
+```
+
+Entries are `user:NAME`, `group:NAME`, `uid:N` or `gid:N`, looked up when the
+daemon starts through the system's user and group databases (on glibc that
+includes LDAP or SSSD through NSS; the static musl release builds read
+`/etc/passwd` and `/etc/group`, plus nscd if it runs, so without nscd use
+`uid:`/`gid:` for directory accounts). A name that does not exist is skipped with a warning. Set each key
+once: a second line for the same role is an error. `reload` does not change
+the roles; reordering the entries or naming a group by its gid is not a
+change. A command above the caller's role, and a connection
+with no role at all, gets a `forbidden` error. Whatever the role, only root
+and the daemon's user may name files for the daemon to open (`reload` with a
+`path`, split-tunnel `apps` given as paths), since it opens them with its own
+rights.
+
+Who can open the socket at all is set by its file permissions: when the `yip`
+group exists the socket is `0660` and owned by it, otherwise `0600`, and
+anyone else gets `EACCES` from `connect()`. So give operators and admins the
+`yip` group too, or open the socket wider with `YIP_CONTROL_SOCKET_MODE` (the
+roles are still checked on every connection, from `SO_PEERCRED` with
+supplementary groups from `SO_PEERGROUPS`). `YIP_CONTROL_SOCKET_GROUP` names
+another group, which then also becomes the default `read` role; without the
+group the socket is owner-only (`0600`) whatever the mode. Giving the socket to the group needs
+`CAP_CHOWN`, which the shipped systemd unit and NixOS module grant; if it
+fails, yipd says so and the socket is for root and its own user only.
+
+The packages create both groups. Add a user with `usermod -aG yip <user>`
+(and `usermod -aG yip-operators <user>` to operate); they must log in again.
+On platforms other than Linux the credentials cannot be read and every
+connection is refused.
+
+#### The control protocol (for client authors)
+
+One JSON object per line in each direction. A client opens with a `hello`
+naming the versions it speaks, and the daemon answers with the newest one in
+common:
+
+```json
+{"cmd":"hello","min_version":1,"max_version":1}
+{"ok":true,"protocol_version":1,"supported":{"min_version":1,"max_version":1}}
+```
+
+With no version in common the answer is an error and the connection stays
+open:
+
+```json
+{"ok":false,"error":"no common protocol version: ...","code":"unsupported_version","supported":{"min_version":1,"max_version":1}}
+```
+
+Every error carries a `code`: `unsupported_version`, `invalid_request`,
+`unknown_command`, `field_not_allowed`, `forbidden`, `payload_too_large`,
+`busy`, `shutting_down`, or `failed` (the command ran and did not succeed).
+Treat a code you don't know as `failed`. `unsupported_version` also answers
+a command that needs a newer version than the connection's, such as
+`subscribe` before `hello`. A connection that never says `hello`
+speaks version 0, the protocol from before versioning, kept for existing
+clients.
+
+From version 1, changes are additive: new commands, new optional request
+fields, new response fields. Ignore fields you don't know. No request field
+names a filesystem path or a command line: version 1 refuses `reload`'s
+`path` (the daemon re-reads its own config) and split-tunnel `apps` that look
+like paths. Version 0 still accepts `reload`'s `path`, with a warning in the
+daemon's log; that goes away in a later release.
+
+**Telemetry.** Instead of polling, a version-1 client can subscribe:
+
+```json
+{"cmd":"subscribe","interval_ms":1000,"peers":true}
+{"ok":true,"message":"subscribed: a telemetry frame every 1000 ms"}
+{"ok":true,"telemetry":{"seq":0,"snapshot":{"uptime_seconds":42,"traffic":{...},"fec":{...},...},"peers":[...]}}
+```
+
+The first frame comes at once, then one every `interval_ms` (100 ms to an
+hour). `snapshot` holds the `get_metrics` counters: traffic and drops, FEC
+recoveries and unrecoverable bursts, DAITA, crypto, and the peer counts; its
+`peers.list` is always empty. `peers` lists each peer's state, RTT, traffic
+and FEC recoveries. It comes in the first frame and then only when the daemon
+has refreshed it, so keep the last list; `"peers":false` leaves it out.
+`seq` counts frames from 0, so a gap shows a frame was missed. Replies to other commands arrive among the frames: a frame
+is the message with a `telemetry` field. `{"cmd":"unsubscribe"}` stops the
+stream; so does closing the connection. A client that stops reading is
+disconnected once the socket's buffer is full and a write has waited 5 s.
+Closing the sending side ends the connection too, so keep it open while
+you listen (with `socat`, pass `-t` a long timeout or use `-u` in reverse).
+Frames are built on the connections' threads from counters the daemon
+already keeps and from the per-peer statistics it refreshes every 500 ms (1 ms
+per peer on meshes over 500 peers), so subscribers add no work to the packet
+path, and peer figures can be up to that old. Each refresh is serialized once
+for every subscriber.
+
+Connections are limited to 64 at once. Eight are kept for root and the
+daemon's user and eight more for the operate and admin roles, and no other
+user may hold more than 16, so read-only connections cannot lock out the
+rest.
+
+Why JSON lines and not a binary encoding: the control socket carries a few
+small messages a second at most, so encoding cost doesn't matter. JSON keeps
+the protocol debuggable with `socat`, lets clients in any language use their
+stock JSON library, and lets fields be added without breaking anyone.
 
 ---
 

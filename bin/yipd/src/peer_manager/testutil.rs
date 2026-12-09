@@ -82,14 +82,16 @@ pub(super) fn fake_established_dataplane(conn_tag: u64, peer_addr: SocketAddr) -
         ctrl_send_nonce: 0,
         ctrl_replay: yip_crypto::ReplayWindow::new(),
     };
-    DataPlane::new(
+    let mut dp = DataPlane::new(
         established,
         conn_tag,
         TunnelMode::L3Tun,
         peer_addr,
         false,
         1200,
-    )
+    );
+    dp.settle_capabilities();
+    dp
 }
 
 pub(super) fn fake_established_dataplane_with_obf(
@@ -119,14 +121,16 @@ pub(super) fn fake_established_dataplane_with_obf(
         ctrl_send_nonce: 0,
         ctrl_replay: yip_crypto::ReplayWindow::new(),
     };
-    DataPlane::new(
+    let mut dp = DataPlane::new(
         established,
         conn_tag,
         TunnelMode::L3Tun,
         peer_addr,
         obf_on,
         1200,
-    )
+    );
+    dp.settle_capabilities();
+    dp
 }
 
 pub(super) fn established_tag(pm: &PeerManager, idx: usize) -> Option<u64> {
@@ -225,10 +229,11 @@ pub(super) fn pm_with_established_peer(
     );
     pm.rekey_interval_ms = interval_ms;
     const FAKE_TAG: u64 = 0x1234_5678_9abc_def0;
-    pm.peers[0].state = PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(
-        Box::new(fake_established_dataplane(FAKE_TAG, ep)),
-        0,
-    )));
+    // The session has carried data, so the rekey schedule applies to it.
+    let dp = fake_established_dataplane(FAKE_TAG, ep);
+    dp.note_data();
+    pm.peers[0].state =
+        PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp), 0)));
     pm.by_tag.insert(FAKE_TAG, 0);
     (pm, FAKE_TAG, ep)
 }

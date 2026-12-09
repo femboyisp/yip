@@ -28,7 +28,9 @@ pub const MAX_FLOW_REORDER_SLOTS: usize = 32_768;
 /// `MAX_HELD_SLOTS * MAX_SLOT_PACKET_LEN` (64 MiB) per tunnel session.
 pub const MAX_HELD_SLOTS: usize = 32_768;
 
-/// Buffers allocated up front, so light reordering never allocates.
+/// Buffers allocated when a session first carries TCP, so light reordering
+/// never allocates. Not at construction: most sessions in a large mesh are
+/// idle and should not hold them.
 const PREALLOCATED_BUFFERS: usize = 32;
 
 /// Idle buffers kept for reuse; the rest are freed after a burst drains.
@@ -151,13 +153,28 @@ impl Default for FlowReorderState {
 #[derive(Debug)]
 struct BufferPool {
     idle: Vec<Vec<u8>>,
+    warmed: bool,
 }
 
 impl BufferPool {
+    /// Starts empty; [`warm`](Self::warm) fills it on first use.
     fn new() -> Self {
-        let mut idle = Vec::with_capacity(MAX_IDLE_BUFFERS);
-        idle.extend((0..PREALLOCATED_BUFFERS).map(|_| Vec::with_capacity(MAX_SLOT_PACKET_LEN)));
-        Self { idle }
+        Self {
+            idle: Vec::new(),
+            warmed: false,
+        }
+    }
+
+    /// Allocate the up-front buffers once. Returns true the first time.
+    fn warm(&mut self) -> bool {
+        if self.warmed {
+            return false;
+        }
+        self.warmed = true;
+        self.idle.reserve(PREALLOCATED_BUFFERS);
+        self.idle
+            .extend((0..PREALLOCATED_BUFFERS).map(|_| Vec::with_capacity(MAX_SLOT_PACKET_LEN)));
+        true
     }
 
     fn take(&mut self, packet: &[u8]) -> Vec<u8> {
@@ -437,10 +454,7 @@ impl ReorderBuffer {
     /// Create a new reorder buffer with the specified eviction deadline in milliseconds.
     pub fn new(micro_deadline_ms: u64) -> Self {
         let flows: Vec<FlowReorderState> = (0..MAX_CONCURRENT_TRACKED_FLOWS)
-            .map(|_| FlowReorderState {
-                slots: VecDeque::with_capacity(PREALLOCATED_BUFFERS),
-                ..FlowReorderState::new()
-            })
+            .map(|_| FlowReorderState::new())
             .collect();
         let flows = flows
             .into_boxed_slice()
@@ -542,6 +556,13 @@ impl ReorderBuffer {
             emit(packet);
             return ReorderOutcome::Bypassed;
         };
+        // First TCP packet of this session: allocate the reorder buffers now
+        // rather than for every idle session in the mesh.
+        if self.pool.warm() {
+            for flow in self.flows.iter_mut() {
+                flow.slots.reserve(PREALLOCATED_BUFFERS);
+            }
+        }
 
         // TCP RST resets matching flow and bypasses
         if parsed.rst {
@@ -711,8 +732,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reorder_buffers_are_allocated_on_the_first_tcp_packet_only() {
+        let mut buf = ReorderBuffer::new(DEFAULT_REORDER_DEADLINE_MS);
+        assert!(buf.pool.idle.is_empty());
+        assert!(buf.flows.iter().all(|f| f.slots.capacity() == 0));
+        // Not TCP: still nothing.
+        buf.process(&[0u8; 20], false, 1, |_| {});
+        assert!(buf.pool.idle.is_empty());
+        let mut tcp = vec![0u8; 40];
+        tcp[0] = 0x45;
+        tcp[2..4].copy_from_slice(&40u16.to_be_bytes());
+        tcp[9] = 6;
+        tcp[32] = 0x50;
+        tcp[33] = 0x10;
+        buf.process(&tcp, false, 2, |_| {});
+        assert_eq!(buf.pool.idle.len(), PREALLOCATED_BUFFERS);
+        assert!(buf
+            .flows
+            .iter()
+            .all(|f| f.slots.capacity() >= PREALLOCATED_BUFFERS));
+    }
+
+    #[test]
     fn buffer_pool_reuses_buffers_up_to_its_limit() {
         let mut pool = BufferPool::new();
+        assert_eq!(pool.idle.len(), 0, "starts empty");
+        let cold = pool.take(b"cold");
+        assert_eq!(cold, b"cold");
+        assert!(cold.capacity() >= MAX_SLOT_PACKET_LEN);
+        assert!(pool.warm(), "first warm allocates");
+        assert!(!pool.warm(), "only once");
         assert_eq!(pool.idle.len(), PREALLOCATED_BUFFERS);
         let buf = pool.take(b"packet");
         assert_eq!(buf, b"packet");

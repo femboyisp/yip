@@ -38,7 +38,17 @@ jobs:
         run: |
           git fetch origin ${{ github.base_ref }}
           git diff origin/${{ github.base_ref }}...HEAD > pr.diff
-          cargo mutants \
+          # Log disk, memory and the biggest processes, so a runner that dies
+          # mid-shard shows what ran out.
+          (while sleep 30; do
+            echo "res $(date +%T) disk $(df -h / | awk 'NR==2{print $4}') free" \
+              "mem $(free -m | awk 'NR==2{print $7}')M" \
+              "top $(ps -eo rss=,comm= --sort=-rss | head -3 | tr -s ' \n' ' ')"
+          done) &
+          # A mutant that allocates without bound fails its test instead of
+          # taking the runner down with it, faster than --timeout can.
+          ulimit -v 8000000
+          cargo mutants --caught --unviable \
             --package yip-wire \
             --package yip-transport \
             --package yip-crypto \

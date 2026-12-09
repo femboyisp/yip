@@ -225,6 +225,9 @@ pub enum ShardMsg {
     SharedControl(SharedControlMsg),
     /// Another shard saw the peer use a rekey's new epoch: switch to it.
     EpochConfirmed { peer_pk: [u8; 32], conn_tag: u64 },
+    /// Another shard found the step clock of epoch `conn_tag` out of line
+    /// with the peer's: shard 0 rekeys.
+    ForceRekey { peer_pk: [u8; 32], conn_tag: u64 },
     /// Another shard saw the peer arrive, authenticated, from a new address.
     PeerRoamed {
         peer_pk: [u8; 32],
@@ -967,7 +970,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 manager.set_listen_port(cfg.listen.port());
                 if shard_id == 0 {
                     let control_handle = if let Some(ref path) = cfg.control_socket {
-                        Some(crate::control::ControlHandle::bind(path)?)
+                        Some(crate::control::ControlHandle::bind_configured(path, &cfg.control_roles)?)
                     } else {
                         None
                     };
@@ -1429,6 +1432,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     }
                                     ShardMsg::EpochConfirmed { peer_pk, conn_tag } => {
                                         manager.confirm_shard_epoch(peer_pk, *conn_tag, cached_now_ms);
+                                    }
+                                    ShardMsg::ForceRekey { peer_pk, conn_tag } => {
+                                        manager.force_shard_rekey(peer_pk, *conn_tag, cached_now_ms);
                                     }
                                     ShardMsg::PeerDatagram(bytes, src)
                                     | ShardMsg::HandshakeForward(bytes, src) => {

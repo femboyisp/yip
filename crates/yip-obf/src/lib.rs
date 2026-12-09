@@ -187,6 +187,25 @@ pub fn obfuscate(key: &[u8; 16], ptype: u8, body: &[u8], pad_len: usize) -> Opti
     }
 }
 
+/// The `(ptype, body_len)` that [`deobfuscate`] would return under `key`, or
+/// `None` exactly when it would return `None`, computing only the first
+/// keystream block (one SipHash) instead of the whole datagram. A cheap
+/// pre-filter when trying many candidate keys.
+pub fn peek_header(key: &[u8; 16], dg: &[u8]) -> Option<(u8, usize)> {
+    if dg.len() < MIN_ENVELOPE {
+        return None;
+    }
+    let nonce: [u8; NONCE_LEN] = dg[..NONCE_LEN].try_into().ok()?;
+    let mut h = SipHasher24::new_with_key(key);
+    h.write(&nonce);
+    h.write(&0u64.to_be_bytes());
+    let ks = h.finish().to_be_bytes();
+    let masked = &dg[NONCE_LEN..];
+    let ptype = masked[0] ^ ks[0];
+    let body_len = usize::from(u16::from_be_bytes([masked[1] ^ ks[1], masked[2] ^ ks[2]]));
+    (3 + body_len <= masked.len()).then_some((ptype, body_len))
+}
+
 /// Recover `(ptype, body)`, or `None` if too short / length-inconsistent.
 pub fn deobfuscate(key: &[u8; 16], dg: &[u8]) -> Option<(u8, Vec<u8>)> {
     if dg.len() < MIN_ENVELOPE {
@@ -274,6 +293,34 @@ pub fn round_to_bucket(raw_wire_len: usize, buckets: &[usize], max_budget: usize
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn peek_header_agrees_with_deobfuscate() {
+        let key = derive_key(&[5u8; 32]);
+        let wrong = derive_key(&[6u8; 32]);
+        for body_len in [0usize, 1, 7, 8, 100, 1300] {
+            let body = vec![0xabu8; body_len];
+            let dg = obfuscate(&key, 4, &body, 17).unwrap();
+            assert_eq!(peek_header(&key, &dg), Some((4, body_len)));
+            for k in [&key, &wrong] {
+                assert_eq!(
+                    peek_header(k, &dg),
+                    deobfuscate(k, &dg).map(|(t, b)| (t, b.len())),
+                    "body_len {body_len}"
+                );
+            }
+        }
+        assert_eq!(peek_header(&key, &[0u8; MIN_ENVELOPE - 1]), None);
+        // The smallest envelope (empty body, no padding) is accepted.
+        let dg = obfuscate(&key, 4, &[], 0).unwrap();
+        assert_eq!(dg.len(), MIN_ENVELOPE);
+        assert_eq!(peek_header(&key, &dg), Some((4, 0)));
+        // A length field that overruns the datagram is rejected, like deobfuscate.
+        let dg = obfuscate(&key, 4, &[1, 2, 3], 0).unwrap();
+        assert_eq!(peek_header(&key, &dg[..dg.len() - 1]), None);
+        assert_eq!(deobfuscate(&key, &dg[..dg.len() - 1]), None);
+    }
+
     use super::*;
 
     #[test]

@@ -2,6 +2,15 @@
 use super::*;
 
 impl PeerManager {
+    /// How many shards peer `idx` sends from, as its current epoch knows:
+    /// the replay windows of the epoch a rekey builds are sized for it.
+    fn peer_shard_count(&self, idx: usize) -> Option<u8> {
+        match &self.peers[idx].state {
+            PeerSessionState::Established(epochs) => epochs.peer_shard_count(),
+            _ => None,
+        }
+    }
+
     /// Emit one rekey-related datagram into `self.egress`: relay-wrapped when
     /// `via_relay` (a `relay_wrap` `None` is a clean skip — the rekey just
     /// retries), else pushed AS-IS. Used by the rekey cores so the
@@ -63,6 +72,7 @@ impl PeerManager {
         if self.num_shards > 1 && self.shard_id != 0 {
             return;
         }
+        epochs.poll_desync_rekey(now_ms);
         if epochs.rekey.is_none() {
             // Glare tiebreak: reuse the EXACT static-key-order comparison
             // `handle_handshake_init`/`relayed_handshake_init` use to decide
@@ -432,6 +442,10 @@ impl PeerManager {
     ///    same round's ts can never be re-accepted. The responder's own
     ///    switch happens later, automatically, inside `EpochSet::inbound_open`
     ///    (Task 1) on the first inbound frame that authenticates under `next`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the handshake-derived values of one rekey Init, plus the time it arrived"
+    )]
     pub(super) fn handle_rekey_init(
         &mut self,
         idx: usize,
@@ -440,8 +454,18 @@ impl PeerManager {
         resp_pkt: Vec<u8>,
         init_ts: [u8; 12],
         init_eph: [u8; 32],
+        now_ms: u64,
     ) -> DispatchOut<'_> {
-        self.rekey_init_core(idx, established, resp_pkt, init_eph, init_ts, src, false)
+        self.rekey_init_core(
+            idx,
+            established,
+            resp_pkt,
+            init_eph,
+            init_ts,
+            src,
+            false,
+            now_ms,
+        )
     }
 
     /// Shared core for [`handle_rekey_init`] (`via_relay = false`) and its
@@ -467,6 +491,7 @@ impl PeerManager {
         init_ts: [u8; 12],
         direct_src: SocketAddr,
         via_relay: bool,
+        now_ms: u64,
     ) -> DispatchOut<'_> {
         let peer_addr = if via_relay {
             self.server_addr()
@@ -501,7 +526,7 @@ impl PeerManager {
             unreachable!("rekey_init_core is only called for an Established peer")
         };
 
-        if let Some(cached) = epochs.next_cached_resp_for(&init_eph).map(<[u8]>::to_vec) {
+        if let Some(cached) = epochs.answer_init_again(&init_eph, now_ms) {
             self.egress.clear();
             self.push_rekey_egress(
                 idx,
@@ -541,16 +566,18 @@ impl PeerManager {
             self.obf_key.is_some(),
             self.data_symbol_size,
         ));
+        dp.set_clock_offset(self.fresh_clock_offset());
         if self.num_shards > 1 {
             dp.set_shard(self.shard_id, self.num_shards);
         }
+        dp.size_replay_for_peer(self.peer_shard_count(idx));
         if self.crypto_workers > 0 {
             dp.set_crypto_workers(self.crypto_workers);
         }
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
             unreachable!("state cannot change between the two borrows above")
         };
-        epochs.install_next(dp, init_eph, resp_pkt.clone());
+        epochs.install_next(dp, init_eph, resp_pkt.clone(), now_ms);
         if self.num_shards > 1 {
             self.record_next_epoch(idx);
         }
@@ -691,9 +718,11 @@ impl PeerManager {
             self.obf_key.is_some(),
             self.data_symbol_size,
         ));
+        dp.set_clock_offset(self.fresh_clock_offset());
         if self.num_shards > 1 {
             dp.set_shard(self.shard_id, self.num_shards);
         }
+        dp.size_replay_for_peer(self.peer_shard_count(idx));
         if self.crypto_workers > 0 {
             dp.set_crypto_workers(self.crypto_workers);
         }
@@ -1555,5 +1584,53 @@ mod tests {
             }
             _ => panic!("expected DispatchOut::Tun with decrypted packet"),
         }
+    }
+
+    /// #390: a session that carried data is rekeyed once; the rekey's
+    /// empty confirm frame must not count as data, so the new, idle epoch
+    /// is not rekeyed again on the short interval.
+    #[test]
+    fn an_idle_session_is_rekeyed_once_after_its_last_data() {
+        fn udp(out: DispatchOut<'_>) -> Vec<EgressDatagram> {
+            match out {
+                DispatchOut::Udp(e)
+                | DispatchOut::Both(_, e)
+                | DispatchOut::TunBatchThenUdp(_, e) => e.to_vec(),
+                _ => Vec::new(),
+            }
+        }
+        let interval = 1_000;
+        let (mut pm_a, mut pm_b, ep_a, ep_b, _, _) = established_pm_pair(interval);
+        let mut inits = 0;
+        let mut wire: Vec<(bool, EgressDatagram)> = pm_a
+            .on_tun(&dummy_tun_pkt(), 10)
+            .iter()
+            .map(|d| (true, d.clone()))
+            .collect();
+        for t in (10..interval * 4).step_by(5) {
+            for (from_a, d) in std::mem::take(&mut wire) {
+                if d.bytes.first() == Some(&(PacketType::HandshakeInit as u8)) {
+                    inits += 1;
+                }
+                let back = if from_a {
+                    udp(pm_b.on_udp(ep_a, &d.bytes, t))
+                } else {
+                    udp(pm_a.on_udp(ep_b, &d.bytes, t))
+                };
+                wire.extend(back.into_iter().map(|b| (!from_a, b)));
+            }
+            if let Some(out) = pm_a.tick(t) {
+                wire.extend(out.iter().map(|d| (true, d.clone())));
+            }
+            if let Some(out) = pm_b.tick(t) {
+                wire.extend(out.iter().map(|d| (false, d.clone())));
+            }
+        }
+        assert_eq!(established_tag(&pm_a, 0), established_tag(&pm_b, 0));
+        assert_eq!(pm_a.metrics().snapshot(&[]).crypto.current_epoch, 2);
+        assert_eq!(
+            inits, 1,
+            "one rekey for the data, none for the idle epoch after it"
+        );
     }
 }

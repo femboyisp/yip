@@ -162,6 +162,9 @@ impl PeerManager {
                 }
             }
             PathAction::Relay => {
+                if !self.take_server_budget(idx, now_ms, false) {
+                    return; // paced; still Relaying, so asked again next pass
+                }
                 let server = self.server_addr();
                 if let Some(dgs) = self.begin_handshake(idx, server, true, now_ms) {
                     self.tick_egress.extend(dgs);
@@ -276,7 +279,8 @@ impl PeerManager {
     /// dispatched to, or `None` if none can be determined. Pure routing
     /// decision — does not touch any `DataPlane` state. See the module doc
     /// for why source-address matching is primary and the raw `dg[1..9]`
-    /// `by_tag` hint is secondary.
+    /// `by_tag` hint is secondary. The address match is an index lookup
+    /// ([`established_at`](Self::established_at)), not a scan.
     fn route_data(&self, src: SocketAddr, dg: &[u8]) -> Option<usize> {
         if dg.len() >= 9 && dg[0] == PacketType::Data as u8 {
             let tag_bytes: [u8; 8] = dg[1..9].try_into().expect("checked len >= 9 above");
@@ -287,9 +291,7 @@ impl PeerManager {
                 }
             }
         }
-        self.peers.iter().position(|p| {
-            p.endpoint == Some(src) && matches!(p.state, PeerSessionState::Established(_))
-        })
+        self.established_at(src)
     }
 
     /// WireGuard-style roaming: after a datagram has AUTHENTICATED and passed
@@ -319,7 +321,7 @@ impl PeerManager {
 
     /// Another shard saw peer `peer_pk` arrive from `addr`, authenticated.
     pub fn follow_roam(&mut self, peer_pk: &[u8; 32], addr: SocketAddr) {
-        if let Some(idx) = self.peers.iter().position(|p| p.pubkey == *peer_pk) {
+        if let Some(idx) = self.index_of_pubkey(peer_pk) {
             self.move_endpoint(idx, addr);
         }
     }
@@ -342,7 +344,7 @@ impl PeerManager {
             }
             false
         } else {
-            self.peers[idx].endpoint = Some(src);
+            self.set_endpoint(idx, Some(src));
             if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
                 epochs.set_peer_addr(src);
             }
@@ -361,7 +363,11 @@ impl PeerManager {
         dg: &[u8],
         now_ms: u64,
     ) -> DispatchOut<'_> {
-        self.dispatch_opened(idx, src, |epochs| epochs.inbound_open(dg, now_ms))
+        self.dispatch_opened(idx, src, |epochs| {
+            let out = epochs.inbound_open(dg, now_ms);
+            epochs.count_failed_open(now_ms);
+            out
+        })
     }
 
     /// Act on a control packet that another shard opened.
@@ -370,7 +376,7 @@ impl PeerManager {
         msg: &crate::sharding::SharedControlMsg,
         now_ms: u64,
     ) -> DispatchOut<'_> {
-        let Some(idx) = self.peers.iter().position(|p| p.pubkey == msg.peer_pk) else {
+        let Some(idx) = self.index_of_pubkey(&msg.peer_pk) else {
             return DispatchOut::None;
         };
         self.dispatch_opened(idx, msg.src, |epochs| {
@@ -394,7 +400,11 @@ impl PeerManager {
                 conn_tag: epochs.conn_tag(),
             });
         }
-        if let Some((conn_tag, counter, payload)) = epochs.take_opened_control() {
+        // Each of the (at most three) epochs holds at most two: an opened
+        // control packet and a learned `Capabilities`.
+        for (conn_tag, counter, payload) in
+            std::iter::from_fn(|| epochs.take_opened_control()).take(6)
+        {
             self.shard_msgs
                 .push(ShardMsg::SharedControl(SharedControlMsg {
                     peer_pk,
@@ -403,6 +413,27 @@ impl PeerManager {
                     payload,
                     src,
                 }));
+        }
+    }
+
+    /// Peer `idx`'s current epoch cannot open what the peer sends: its step
+    /// clock is out of line with the peer's (a suspend, a paused VM). Ask for
+    /// a new handshake, which starts both clocks again. Only shard 0 rekeys,
+    /// so another shard asks it to.
+    pub(super) fn rekey_desynced(&mut self, idx: usize) {
+        let peer_pk = self.peers[idx].pubkey;
+        let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
+            return;
+        };
+        let conn_tag = epochs.conn_tag();
+        eprintln!("peer_manager: key steps out of line with the peer's; rekeying");
+        // Only a sharded daemon has a shard other than 0.
+        if self.shard_id != 0 {
+            self.shard_msgs
+                .push(ShardMsg::ForceRekey { peer_pk, conn_tag });
+        } else {
+            epochs.force_rekey = true;
+            self.wake_peer(idx);
         }
     }
 
@@ -428,6 +459,7 @@ impl PeerManager {
         // candidate or `None`).
         let prev_epoch = epochs.epoch();
         let opened = open(epochs);
+        let desync = epochs.take_desync_rekey();
         let promoted_epoch = if epochs.epoch() != prev_epoch {
             let ep = epochs.epoch();
             let obf = epochs.current_obf_key();
@@ -449,6 +481,9 @@ impl PeerManager {
             self.metrics.record_fec_burst_drop(burst_diff);
         }
         self.share_with_shards(idx, src, promoted_epoch.is_some());
+        if desync {
+            self.rekey_desynced(idx);
+        }
         if let Some((ep, obf)) = promoted_epoch {
             self.peers[idx].session_obf_key = obf;
             self.metrics.record_rekey();
@@ -540,6 +575,7 @@ impl PeerManager {
             // packet also routes through here).
             if dg[0] == PacketType::Data as u8 || dg[0] == PacketType::SteeredData as u8 {
                 self.peers[idx].last_activity_ms = now_ms;
+                self.wake_peer(idx);
             }
             return self.dispatch_established(idx, src, dg, now_ms);
         }
@@ -812,6 +848,15 @@ mod tests {
             pm.route_data(peer_b.endpoint.unwrap(), &untagged_dg),
             Some(1)
         );
+
+        // Only `Data` carries the tag hint: a `Control` datagram with the
+        // same bytes is routed by address alone.
+        let mut control = dg.clone();
+        control[0] = PacketType::Control as u8;
+        assert_eq!(pm.route_data(unrelated_src, &control), None);
+        assert_eq!(pm.route_data(peer_b.endpoint.unwrap(), &control), Some(1));
+        // Too short to carry a tag: address only.
+        assert_eq!(pm.route_data(unrelated_src, &dg[..8]), None);
     }
 
     #[test]

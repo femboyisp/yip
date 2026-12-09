@@ -1,0 +1,442 @@
+#![forbid(unsafe_code)]
+
+//! yipd mesh-scale benchmark: one hub `PeerManager` with N peers.
+//!
+//! Drives the real public `PeerManager` API (`on_tun`, `on_udp`, `tick`),
+//! single-threaded, the way `yipd`'s event loop does, and reports what a node
+//! pays per peer:
+//!
+//! 1. memory for N configured peers, and per established session;
+//! 2. hub-side CPU per cold handshake (Noise IK + ML-KEM);
+//! 3. per-packet ingress cost on the hub with N peers, against the same hub
+//!    with only a handful of peers, so a per-packet scan over all peers
+//!    shows up as a ratio;
+//! 4. `tick` cost with N established peers.
+//!
+//! Only the last `--live` spokes are kept after their handshake (the rest
+//! are dropped once established), so the hub's state is measured, not the
+//! spokes'. Those live spokes sit at the END of the hub's peer list, the
+//! worst case for any linear search.
+//!
+//! ```text
+//! cargo run --release -p yipd --example mesh_scale -- --peers 5000 --obf --gate
+//! ```
+//!
+//! Budgets (each a failure under `--gate`): `--max-ratio` (ingress cost vs the
+//! small-mesh baseline, default 3), `--max-tick-ratio` (tick cost vs the
+//! baseline, default unchecked), `--max-kib-per-peer` (RSS per established
+//! peer, default unchecked; includes allocator slack from the dropped
+//! spokes, so it over-reports), `--min-established-pct` (default 100),
+//! `--max-tick-ns-per-peer` (steady-state tick cost per peer, default
+//! unchecked), `--min-handshake-ratio` (hub handshakes/s with N peers over
+//! the small mesh's, default unchecked) and `--max-idle-egress-per-peer`
+//! (datagrams/s the hub sends per idle peer, default unchecked; set
+//! `YIP_REKEY_INTERVAL_MS` below the idle window to include rekeys).
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use yip_io::poll::DispatchOut;
+use yipd::config::PeerConfig;
+use yipd::mode::TunnelMode;
+use yipd::peer_manager::PeerManager;
+
+struct Args {
+    peers: usize,
+    live: usize,
+    packets: usize,
+    obf: bool,
+    gate: bool,
+    max_ratio: f64,
+    max_tick_ratio: f64,
+    max_kib_per_peer: f64,
+    min_established_pct: f64,
+    max_tick_ns_per_peer: f64,
+    max_idle_egress_per_peer: f64,
+    min_handshake_ratio: f64,
+}
+
+fn parse_args() -> Args {
+    let mut a = Args {
+        peers: 5_000,
+        live: 32,
+        packets: 20_000,
+        obf: false,
+        gate: false,
+        max_ratio: 3.0,
+        max_tick_ratio: f64::INFINITY,
+        max_kib_per_peer: f64::INFINITY,
+        min_established_pct: 100.0,
+        max_tick_ns_per_peer: f64::INFINITY,
+        max_idle_egress_per_peer: f64::INFINITY,
+        min_handshake_ratio: 0.0,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let mut val = || it.next().unwrap_or_else(|| panic!("{arg} needs a value"));
+        match arg.as_str() {
+            "--peers" => a.peers = val().parse().expect("--peers"),
+            "--live" => a.live = val().parse().expect("--live"),
+            "--packets" => a.packets = val().parse().expect("--packets"),
+            "--max-ratio" => a.max_ratio = val().parse().expect("--max-ratio"),
+            "--max-tick-ratio" => a.max_tick_ratio = val().parse().expect("--max-tick-ratio"),
+            "--max-kib-per-peer" => a.max_kib_per_peer = val().parse().expect("--max-kib-per-peer"),
+            "--max-idle-egress-per-peer" => {
+                a.max_idle_egress_per_peer = val().parse().expect("--max-idle-egress-per-peer");
+            }
+            "--max-tick-ns-per-peer" => {
+                a.max_tick_ns_per_peer = val().parse().expect("--max-tick-ns-per-peer");
+            }
+            "--min-handshake-ratio" => {
+                a.min_handshake_ratio = val().parse().expect("--min-handshake-ratio");
+            }
+            "--min-established-pct" => {
+                a.min_established_pct = val().parse().expect("--min-established-pct");
+            }
+            "--obf" => a.obf = true,
+            "--gate" => a.gate = true,
+            other => panic!("unknown argument {other}"),
+        }
+    }
+    a.live = a.live.clamp(1, a.peers.max(1));
+    a
+}
+
+fn rss() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .and_then(|v| v.split_whitespace().next())
+        .and_then(|kb| kb.parse::<u64>().ok())
+        .map_or(0, |kb| kb * 1024)
+}
+
+fn udp_out(out: &DispatchOut<'_>) -> Vec<Vec<u8>> {
+    match out {
+        DispatchOut::Udp(e) | DispatchOut::Both(_, e) | DispatchOut::TunBatchThenUdp(_, e) => {
+            e.iter().map(|d| d.bytes.clone()).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn delivered(out: &DispatchOut<'_>) -> usize {
+    match out {
+        DispatchOut::Tun(_) | DispatchOut::Both(_, _) => 1,
+        DispatchOut::TunBatch(b) | DispatchOut::TunBatchThenUdp(b, _) => b.len(),
+        _ => 0,
+    }
+}
+
+struct Spoke {
+    pm: PeerManager,
+    ep: SocketAddr,
+    packet: Vec<u8>,
+}
+
+fn endpoint(i: usize) -> SocketAddr {
+    let i = u32::try_from(i).expect("peer index fits u32");
+    SocketAddr::from(([10, (i >> 16) as u8, (i >> 8) as u8, i as u8], 40_000))
+}
+
+const HUB_EP: ([u8; 4], u16) = ([192, 0, 2, 1], 443);
+
+fn pq_public(private: &[u8; 32]) -> Vec<u8> {
+    let (ek, _) = yip_crypto::derive_pq_keypair(private, yip_crypto::PqKemAlgorithm::MlKem768);
+    ek.as_bytes().to_vec()
+}
+
+/// An IPv6 packet from `src` to `dst` overlay addresses with a 24-byte
+/// payload (next header 59, "no next header").
+fn inner_packet(src: std::net::Ipv6Addr, dst: std::net::Ipv6Addr) -> Vec<u8> {
+    let payload = 24u16;
+    let mut p = vec![0u8; 40 + usize::from(payload)];
+    p[0] = 0x60;
+    p[4..6].copy_from_slice(&payload.to_be_bytes());
+    p[6] = 59;
+    p[7] = 64;
+    p[8..24].copy_from_slice(&src.octets());
+    p[24..40].copy_from_slice(&dst.octets());
+    p
+}
+
+struct Mesh {
+    hub: PeerManager,
+    live: Vec<Spoke>,
+    handshake_time: Duration,
+    established: usize,
+    rss_configured: u64,
+    rss_established: u64,
+    idle_datagrams_per_sec: f64,
+}
+
+/// Build a hub with `n` peers, handshake every spoke, keep the last `live`.
+fn build_mesh(n: usize, live: usize, obf: bool) -> Mesh {
+    let psk = [0x42u8; 32];
+    let hub_kp = yip_crypto::generate_keypair();
+    let hub_addr = yip_proto::addr::node_addr(&hub_kp.public);
+    let hub_cfg = PeerConfig {
+        public_key: hub_kp.public,
+        endpoint: Some(SocketAddr::from(HUB_EP)),
+        alias: None,
+        kem: None,
+        pq_public_key: Some(pq_public(&hub_kp.private)),
+    };
+    let spokes: Vec<_> = (0..n).map(|_| yip_crypto::generate_keypair()).collect();
+    let cfgs: Vec<PeerConfig> = spokes
+        .iter()
+        .enumerate()
+        .map(|(i, kp)| PeerConfig {
+            public_key: kp.public,
+            endpoint: Some(endpoint(i)),
+            alias: None,
+            kem: None,
+            pq_public_key: Some(pq_public(&kp.private)),
+        })
+        .collect();
+
+    let rss0 = rss();
+    let mut hub = PeerManager::new(
+        hub_kp.private,
+        hub_kp.public,
+        &cfgs,
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    if obf {
+        hub.set_obf_psk(Some(psk));
+    }
+    drop(cfgs);
+    let rss_configured = rss().saturating_sub(rss0);
+
+    let mut live_spokes = Vec::with_capacity(live);
+    let mut handshake_time = Duration::ZERO;
+    let mut established = 0;
+    for (i, kp) in spokes.iter().enumerate() {
+        let mut pm = PeerManager::new(
+            kp.private,
+            kp.public,
+            std::slice::from_ref(&hub_cfg),
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        if obf {
+            pm.set_obf_psk(Some(psk));
+        }
+        let ep = endpoint(i);
+        let packet = inner_packet(yip_proto::addr::node_addr(&kp.public), hub_addr);
+        let init: Vec<Vec<u8>> = pm
+            .on_tun(&packet, 0)
+            .iter()
+            .map(|d| d.bytes.clone())
+            .collect();
+        let mut resp = Vec::new();
+        let t = Instant::now();
+        for dg in &init {
+            resp.extend(udp_out(&hub.on_udp(ep, dg, 0)));
+        }
+        handshake_time += t.elapsed();
+        for dg in &resp {
+            let _ = pm.on_udp(SocketAddr::from(HUB_EP), dg, 0);
+        }
+        if pm
+            .list_peers()
+            .iter()
+            .any(|p| p.state.eq_ignore_ascii_case("established"))
+        {
+            established += 1;
+        }
+        if i + live >= n {
+            live_spokes.push(Spoke { pm, ep, packet });
+        }
+    }
+    let rss_established = rss().saturating_sub(rss0);
+    Mesh {
+        hub,
+        live: live_spokes,
+        handshake_time,
+        established,
+        rss_configured,
+        rss_established,
+        idle_datagrams_per_sec: 0.0,
+    }
+}
+
+/// Hub-side ns per ingress data datagram, spread over the live spokes.
+fn ingress_ns(mesh: &mut Mesh, packets: usize, start_ms: u64) -> (f64, usize) {
+    let mut hub_time = Duration::ZERO;
+    let mut sent = 0usize;
+    let mut got = 0usize;
+    let mut now = start_ms;
+    let n_live = mesh.live.len();
+    for k in 0..packets {
+        if k % 64 == 0 {
+            now += 1;
+        }
+        let spoke = &mut mesh.live[k % n_live];
+        let dgs: Vec<Vec<u8>> = spoke
+            .pm
+            .on_tun(&spoke.packet.clone(), now)
+            .iter()
+            .map(|d| d.bytes.clone())
+            .collect();
+        let t = Instant::now();
+        for dg in &dgs {
+            got += delivered(&mesh.hub.on_udp(spoke.ep, dg, now));
+        }
+        hub_time += t.elapsed();
+        sent += dgs.len();
+    }
+    (hub_time.as_nanos() as f64 / sent.max(1) as f64, got)
+}
+
+/// Mean `tick` cost, and the datagrams those ticks sent (idle traffic), in
+/// steady state: one simulated minute of 50 ms ticks first lets one-off
+/// start-up work (MTU probing, the first keepalives) finish.
+fn tick_us(mesh: &mut Mesh, ticks: u64, start_ms: u64) -> f64 {
+    let settle_until = start_ms + 60_000;
+    let mut t_ms = start_ms;
+    while t_ms < settle_until {
+        let _ = mesh.hub.tick(t_ms);
+        t_ms += 50;
+    }
+    let start_ms = settle_until;
+    let t = Instant::now();
+    let mut sent = 0usize;
+    let mut sizes = std::collections::BTreeMap::new();
+    for j in 0..ticks {
+        if let Some(out) = mesh.hub.tick(start_ms + 10 * j) {
+            sent += out.len();
+            for d in out {
+                *sizes
+                    .entry((d.bytes[0], d.bytes.len() / 100 * 100))
+                    .or_insert(0usize) += 1;
+            }
+        }
+    }
+    if std::env::var_os("MESH_SIZES").is_some() {
+        eprintln!("idle egress by (type, size bucket): {sizes:?}");
+    }
+    let us = t.elapsed().as_secs_f64() * 1e6 / ticks as f64;
+    mesh.idle_datagrams_per_sec = sent as f64 / (ticks as f64 * 0.010);
+    us
+}
+
+fn main() {
+    let args = parse_args();
+    let mut failures = Vec::new();
+    let mut check = |ok: bool, what: String| {
+        println!("  [{}] {what}", if ok { "ok" } else { "FAIL" });
+        if !ok {
+            failures.push(what);
+        }
+    };
+    println!(
+        "mesh_scale: hub with {} peers, {} live spokes, obf={}",
+        args.peers, args.live, args.obf
+    );
+
+    let mut small = build_mesh(args.live, args.live, args.obf);
+    let (small_ns, small_got) = ingress_ns(&mut small, args.packets, 1_000);
+    let small_tick = tick_us(&mut small, 200, 10_000);
+    println!(
+        "  baseline ({} peers): ingress {small_ns:.0} ns/datagram ({small_got} delivered), tick {small_tick:.1} us",
+        args.live
+    );
+
+    let mut big = build_mesh(args.peers, args.live, args.obf);
+    let n = args.peers.max(1) as f64;
+    println!(
+        "  {} peers: {} established; configured +{:.1} MiB ({:.0} B/peer), established +{:.1} MiB ({:.0} B/peer)",
+        args.peers,
+        big.established,
+        big.rss_configured as f64 / 1048576.0,
+        big.rss_configured as f64 / n,
+        big.rss_established as f64 / 1048576.0,
+        big.rss_established as f64 / n,
+    );
+    let hs_per_sec = n / big.handshake_time.as_secs_f64().max(1e-9);
+    println!(
+        "  hub handshakes: {:?} for {} = {hs_per_sec:.0}/s on one core",
+        big.handshake_time, args.peers
+    );
+    let (big_ns, big_got) = ingress_ns(&mut big, args.packets, 1_000);
+    let big_tick = tick_us(&mut big, 200, 10_000);
+    let ratio = big_ns / small_ns.max(1.0);
+    println!(
+        "  {} peers: ingress {big_ns:.0} ns/datagram ({big_got} delivered, {ratio:.2}x baseline), tick {big_tick:.1} us ({:.1}x baseline)",
+        args.peers,
+        big_tick / small_tick.max(1e-9)
+    );
+
+    let established_pct = 100.0 * big.established as f64 / n;
+    check(
+        established_pct >= args.min_established_pct,
+        format!(
+            "{established_pct:.1}% of peers established (>= {}%)",
+            args.min_established_pct
+        ),
+    );
+    let kib_per_peer = big.rss_established as f64 / n / 1024.0;
+    check(
+        kib_per_peer <= args.max_kib_per_peer,
+        format!(
+            "{kib_per_peer:.0} KiB RSS per established peer (<= {})",
+            args.max_kib_per_peer
+        ),
+    );
+    let tick_ns_per_peer = big_tick * 1_000.0 / n;
+    check(
+        tick_ns_per_peer <= args.max_tick_ns_per_peer,
+        format!(
+            "steady-state tick {tick_ns_per_peer:.1} ns per peer (<= {})",
+            args.max_tick_ns_per_peer
+        ),
+    );
+    let small_hs = args.live as f64 / small.handshake_time.as_secs_f64().max(1e-9);
+    let hs_ratio = hs_per_sec / small_hs.max(1e-9);
+    check(
+        hs_ratio >= args.min_handshake_ratio,
+        format!("handshakes {hs_per_sec:.0}/s with {} peers vs {small_hs:.0}/s with {} ({hs_ratio:.2}x, >= {})", args.peers, args.live, args.min_handshake_ratio),
+    );
+    let tick_ratio = big_tick / small_tick.max(1e-9);
+    check(
+        tick_ratio <= args.max_tick_ratio,
+        format!(
+            "tick {tick_ratio:.1}x baseline (<= {})",
+            args.max_tick_ratio
+        ),
+    );
+    println!(
+        "  idle tick egress: {:.0} datagrams/s with {} peers ({:.1}/s per peer); {:.0}/s with {}",
+        big.idle_datagrams_per_sec,
+        args.peers,
+        big.idle_datagrams_per_sec / n,
+        small.idle_datagrams_per_sec,
+        args.live
+    );
+    let idle_per_peer = (big.idle_datagrams_per_sec - small.idle_datagrams_per_sec).max(0.0) / n;
+    check(
+        idle_per_peer <= args.max_idle_egress_per_peer,
+        format!(
+            "idle egress {idle_per_peer:.2}/s per peer beyond the baseline (<= {})",
+            args.max_idle_egress_per_peer
+        ),
+    );
+    check(big_got > 0, "hub delivered inner packets".to_string());
+    check(
+        ratio <= args.max_ratio,
+        format!(
+            "ingress with {} peers is {ratio:.2}x the {}-peer baseline (<= {})",
+            args.peers, args.live, args.max_ratio
+        ),
+    );
+    if args.gate && !failures.is_empty() {
+        eprintln!("mesh_scale: {} budget(s) failed", failures.len());
+        std::process::exit(1);
+    }
+}

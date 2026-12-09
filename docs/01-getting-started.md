@@ -96,7 +96,7 @@ sudo setcap 'cap_net_admin,cap_net_raw,cap_bpf,cap_ipc_lock+ep' /usr/local/bin/y
 
 ### Distribution Packages
 
-Every [release](https://github.com/femboyisp/yip/releases) carries packages for x86_64, aarch64 and armv7, built from the same static binaries as the tarballs and listed in its `SHA256SUMS`. They install `yipd`, `yip-ca` and `yip-rendezvous` to `/usr/bin`, the service files (systemd units, or OpenRC scripts on Alpine), an empty `/etc/yip/` and an example config at `/usr/share/yip/example.config`. Nothing is enabled or started: write `/etc/yip/yipd.conf` first.
+Every [release](https://github.com/femboyisp/yip/releases) carries packages for x86_64, aarch64 and armv7, built from the same static binaries as the tarballs and listed in its `SHA256SUMS`. They install `yipd`, `yip-ca` and `yip-rendezvous` to `/usr/bin`, the service files (systemd units, or OpenRC scripts on Alpine), an empty `/etc/yip/` and an example config at `/usr/share/yip/example.config`. Nothing is enabled or started: write `/etc/yip/yipd.conf` first. To run `yip-rendezvous`, first choose how nodes register by uncommenting one line in `/etc/default/yip-rendezvous` (`/etc/conf.d/yip-rendezvous` on Alpine): signed registrations with `--roots` and `--network-id` (recommended), or `--allow-unsigned`. Until you do, the service exits at once and says so. On OpenWrt the same choice is a commented `list arg` block in `/etc/config/yip-rendezvous`.
 
 The packages are not signed yet, so each package manager needs to be told to accept them. Check them against `SHA256SUMS` first.
 
@@ -139,7 +139,9 @@ On NixOS, the flake's module runs `yipd` (and optionally `yip-rendezvous`) with 
           # Holds the node's private key: keep it out of the Nix store.
           services.yip.configFile = "/etc/yip/yipd.conf";
           # services.yip.rendezvous.enable = true;
-          # services.yip.rendezvous.extraArgs = [ "--listen-udp" "0.0.0.0:443" ];
+          # It must say how nodes register (the build fails otherwise):
+          # services.yip.rendezvous.extraArgs = [ "--listen-udp" "0.0.0.0:443"
+          #   "--roots" "/etc/yip/roots.pem" "--network-id" "<32 hex digits>" ];
         }
       ];
     };

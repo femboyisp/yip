@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod proto;
+pub mod roots_dir;
 pub mod server;
 
 pub use proto::{
@@ -11,4 +12,4 @@ pub use proto::{
     encode, node_id, register_auth_payload, verify_register_auth_mac, verify_register_mac, Message,
     NodeId, RENDEZVOUS_NODE_ID_CONTEXT_V2, RENDEZVOUS_REG_AUTH_KEY_CONTEXT_V2,
 };
-pub use server::RendezvousServer;
+pub use server::{Limits, RendezvousServer};
