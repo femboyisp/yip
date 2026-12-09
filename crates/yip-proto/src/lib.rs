@@ -14,9 +14,11 @@ pub use addr::{
 };
 pub use control::{
     extract_ip_dst, ip_matches_cidr, parse_cidr, ControlCmd, ControlResponse, ControlTier,
-    DaemonConfig, DaitaConfig, DaitaPreset, FecConfig, FecPreset, HopTrace, LatencyCategory,
-    MeshTopologyGraph, PeerConfigEntry, PeerCryptoStatus, PingPeerResult, RouteEntry, SplitMode,
-    SplitTunnelConfig, SplitTunnelTelemetry, TopologyLink, TopologyNode, XdpMode,
+    DaemonConfig, DaitaConfig, DaitaPreset, ErrorCode, FecConfig, FecPreset, HopTrace,
+    LatencyCategory, MeshTopologyGraph, PeerConfigEntry, PeerCryptoStatus, PingPeerResult,
+    RouteEntry, SplitMode, SplitTunnelConfig, SplitTunnelTelemetry, TelemetryFrame, TopologyLink,
+    TopologyNode, VersionRange, XdpMode, MAX_TELEMETRY_INTERVAL_MS, MIN_PROTOCOL_VERSION,
+    MIN_TELEMETRY_INTERVAL_MS, PROTOCOL_VERSION,
 };
 pub use metrics::{
     CryptoTelemetry, DaitaTelemetry, FecTelemetry, PeerTelemetryItem, PeersTelemetry,

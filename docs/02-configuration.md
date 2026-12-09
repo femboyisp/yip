@@ -842,6 +842,37 @@ names a filesystem path or a command line: version 1 refuses `reload`'s
 like paths. Version 0 still accepts `reload`'s `path`, with a warning in the
 daemon's log; that goes away in a later release.
 
+**Telemetry.** Instead of polling, a version-1 client can subscribe:
+
+```json
+{"cmd":"subscribe","interval_ms":1000,"peers":true}
+{"ok":true,"message":"subscribed: a telemetry frame every 1000 ms"}
+{"ok":true,"telemetry":{"seq":0,"snapshot":{"uptime_seconds":42,"traffic":{...},"fec":{...},...},"peers":[...]}}
+```
+
+The first frame comes at once, then one every `interval_ms` (100 ms to an
+hour). `snapshot` holds the `get_metrics` counters: traffic and drops, FEC
+recoveries and unrecoverable bursts, DAITA, crypto, and the peer counts; its
+`peers.list` is always empty. `peers` lists each peer's state, RTT, traffic
+and FEC recoveries. It comes in the first frame and then only when the daemon
+has refreshed it, so keep the last list; `"peers":false` leaves it out.
+`seq` counts frames from 0, so a gap shows a frame was missed. Replies to other commands arrive among the frames: a frame
+is the message with a `telemetry` field. `{"cmd":"unsubscribe"}` stops the
+stream; so does closing the connection. A client that stops reading is
+disconnected once the socket's buffer is full and a write has waited 5 s.
+Closing the sending side ends the connection too, so keep it open while
+you listen (with `socat`, pass `-t` a long timeout or use `-u` in reverse).
+Frames are built on the connections' threads from counters the daemon
+already keeps and from the per-peer statistics it refreshes every 500 ms (1 ms
+per peer on meshes over 500 peers), so subscribers add no work to the packet
+path, and peer figures can be up to that old. Each refresh is serialized once
+for every subscriber.
+
+Connections are limited to 64 at once. Eight are kept for root and the
+daemon's user and eight more for the operate and admin roles, and no other
+user may hold more than 16, so read-only connections cannot lock out the
+rest.
+
 Why JSON lines and not a binary encoding: the control socket carries a few
 small messages a second at most, so encoding cost doesn't matter. JSON keeps
 the protocol debuggable with `socat`, lets clients in any language use their

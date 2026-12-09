@@ -281,8 +281,66 @@ pub struct ControlHandle {
     rx: Receiver<ControlRequest>,
     _worker: JoinHandle<()>,
     socket_path: PathBuf,
+    metrics: MetricsSlot,
     roles: ControlRolesSpec,
 }
+
+/// What the connection threads share to build telemetry frames without
+/// the event loop: the daemon's metrics, which it publishes once, and the
+/// serialized pieces of the latest frame, built once for every subscriber.
+#[derive(Default)]
+pub struct TelemetrySource {
+    metrics: std::sync::RwLock<Option<std::sync::Arc<MetricsRegistry>>>,
+    parts: std::sync::Mutex<FrameParts>,
+}
+
+/// The serialized pieces of a telemetry frame.
+#[derive(Default)]
+struct FrameParts {
+    snapshot_at: Option<Instant>,
+    snapshot: std::sync::Arc<str>,
+    /// The peer statistics `peers` was built from, and a count of rebuilds.
+    peers_of: Option<std::sync::Arc<Vec<PeerStats>>>,
+    peers_gen: u64,
+    peers: std::sync::Arc<str>,
+}
+
+/// How long a serialized snapshot serves every subscriber: half the
+/// shortest interval, so each frame still carries fresh counters.
+const SNAPSHOT_REUSE: Duration = Duration::from_millis(MIN_TELEMETRY_INTERVAL_MS / 2);
+
+impl TelemetrySource {
+    /// The latest snapshot, the peer statistics and their generation, or
+    /// `None` before the event loop has published its metrics.
+    fn parts(&self, now: Instant) -> Option<(std::sync::Arc<str>, u64, std::sync::Arc<str>)> {
+        let metrics = self.metrics.read().ok()?.clone()?;
+        let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+        let stats = metrics.shared_peer_stats();
+        if !parts
+            .peers_of
+            .as_ref()
+            .is_some_and(|old| std::sync::Arc::ptr_eq(old, &stats))
+        {
+            parts.peers = serde_json::to_string(stats.as_ref()).ok()?.into();
+            parts.peers_gen += 1;
+            parts.peers_of = Some(stats.clone());
+        }
+        if parts
+            .snapshot_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= SNAPSHOT_REUSE)
+        {
+            parts.snapshot = serde_json::to_string(&metrics.counters_snapshot(&stats))
+                .ok()?
+                .into();
+            parts.snapshot_at = Some(now);
+        }
+        Some((parts.snapshot.clone(), parts.peers_gen, parts.peers.clone()))
+    }
+}
+
+type MetricsSlot = std::sync::Arc<TelemetrySource>;
+
+use crate::metrics::MetricsRegistry;
 
 impl ControlHandle {
     /// Bind a new UNIX domain socket listener at `path` and spawn the
@@ -366,17 +424,20 @@ impl ControlHandle {
 
         let (tx, rx) = channel();
         let socket_path = path.clone();
+        let metrics = MetricsSlot::default();
+        let listener_metrics = metrics.clone();
 
         let worker = thread::Builder::new()
             .name("yipd-control".into())
             .spawn(move || {
-                run_listener(listener, tx, roles);
+                run_listener(listener, tx, roles, listener_metrics);
             })?;
 
         Ok(Self {
             rx,
             _worker: worker,
             socket_path,
+            metrics,
             roles: roles_spec,
         })
     }
@@ -396,6 +457,24 @@ impl ControlHandle {
         while let Ok(req) = self.try_recv() {
             let resp = dispatch_cmd(pm, req.cmd, device_name, start_time);
             let _ = req.responder.send(resp);
+        }
+    }
+}
+
+impl ControlHandle {
+    /// Let the connection threads see `pm`'s metrics: a read lock and a
+    /// pointer compare each tick, a write only when the registry changes
+    /// (once, or after `set_metrics`).
+    pub(crate) fn publish_metrics(&self, pm: &PeerManager) {
+        let current = pm.metrics();
+        let same = self.metrics.metrics.read().is_ok_and(|slot| {
+            slot.as_ref()
+                .is_some_and(|m| std::sync::Arc::ptr_eq(m, &current))
+        });
+        if !same {
+            if let Ok(mut slot) = self.metrics.metrics.write() {
+                *slot = Some(current);
+            }
         }
     }
 }
@@ -596,6 +675,7 @@ fn run_listener(
     listener: UnixListener,
     req_tx: Sender<ControlRequest>,
     roles: std::sync::Arc<ControlRoles>,
+    metrics: MetricsSlot,
 ) {
     let daemon_uid = yip_io::get_current_uid();
     for stream in listener.incoming() {
@@ -632,9 +712,10 @@ fn run_listener(
         };
 
         let tx = req_tx.clone();
+        let metrics = metrics.clone();
         thread::spawn(move || {
             let _slot = slot;
-            handle_client(stream, tx, grant);
+            handle_client(stream, tx, grant, metrics);
         });
     }
 }
@@ -644,7 +725,7 @@ fn run_listener(
 pub const RESERVED_OWNER_CLIENTS: usize = 8;
 
 /// Further slots kept for the operate and admin roles, so read-only
-/// connections cannot lock them out.
+/// subscribers cannot lock them out.
 pub const RESERVED_OPERATOR_CLIENTS: usize = 8;
 
 /// The most connections one user other than root or the daemon's own may
@@ -708,7 +789,12 @@ impl Drop for ClientSlot {
 /// Read newline-delimited JSON commands from a client connection and write
 /// responses. A connection starts at protocol version 0 (unversioned) and
 /// moves to the version a `hello` settles on; it can say `hello` again.
-fn handle_client(stream: UnixStream, req_tx: Sender<ControlRequest>, grant: Grant) {
+fn handle_client(
+    stream: UnixStream,
+    req_tx: Sender<ControlRequest>,
+    grant: Grant,
+    metrics: MetricsSlot,
+) {
     let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
 
@@ -717,16 +803,43 @@ fn handle_client(stream: UnixStream, req_tx: Sender<ControlRequest>, grant: Gran
     };
     let mut writer = stream;
 
-    let mut version = 0u32;
-    let mut line = String::new();
+    let mut session = Session {
+        version: 0,
+        grant,
+        subscription: None,
+        metrics,
+    };
+    // Bytes of the request being read; kept across read timeouts, which a
+    // subscription uses to wake for its next frame.
+    let mut line: Vec<u8> = Vec::new();
     loop {
-        line.clear();
-        let mut take_reader = (&mut reader).take((MAX_REQUEST_LINE_BYTES + 1) as u64);
-        let n = match take_reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
+        let wait = session.subscription.as_ref().map_or(CLIENT_TIMEOUT, |s| {
+            s.next
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1))
+        });
+        let _ = reader.get_ref().set_read_timeout(Some(wait));
+        let room = (MAX_REQUEST_LINE_BYTES + 1).saturating_sub(line.len());
+        let read = (&mut reader)
+            .take(u64::try_from(room).unwrap_or(u64::MAX))
+            .read_until(b'\n', &mut line);
+        // At EOF a request held from before a wake-up is still answered;
+        // then the connection ends.
+        let (got_line, eof) = match read {
+            Ok(0) => (!line.is_empty(), true),
+            Ok(_) => (true, false),
+            Err(e)
+                if session.subscription.is_some()
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+            {
+                (false, false)
+            }
+            Err(_) => break,
         };
-        if n > MAX_REQUEST_LINE_BYTES {
+        if line.len() > MAX_REQUEST_LINE_BYTES {
             let _ = send_response(
                 &mut writer,
                 &ControlResponse::err_with(
@@ -736,23 +849,89 @@ fn handle_client(stream: UnixStream, req_tx: Sender<ControlRequest>, grant: Gran
             );
             break;
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+        if got_line {
+            let request = std::mem::take(&mut line);
+            let resp = match std::str::from_utf8(&request) {
+                Err(_) => Some(ControlResponse::err_with(
+                    ErrorCode::InvalidRequest,
+                    "a request is UTF-8 JSON",
+                )),
+                Ok(text) if text.trim().is_empty() => None,
+                Ok(text) => match session.answer(text.trim(), &req_tx) {
+                    Ok(resp) => Some(resp),
+                    Err((code, msg)) => {
+                        let _ = send_response(&mut writer, &ControlResponse::err_with(code, msg));
+                        break;
+                    }
+                },
+            };
+            if let Some(resp) = resp {
+                if send_response(&mut writer, &resp).is_err() {
+                    break;
+                }
+            }
         }
-        let resp = match parse_command(trimmed) {
-            Err((code, msg)) => ControlResponse::err_with(code, msg),
-            Ok(ControlCmd::Hello {
+        if eof {
+            break;
+        }
+        if let Some(frame) = session.frame_if_due(Instant::now()) {
+            if writer
+                .write_all(&frame)
+                .and_then(|()| writer.flush())
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+}
+
+/// One connection's protocol state.
+struct Session {
+    /// The negotiated protocol version; 0 until a `hello`.
+    version: u32,
+    /// What the peer may run.
+    grant: Grant,
+    /// Where telemetry frames come from.
+    metrics: MetricsSlot,
+    subscription: Option<Subscription>,
+}
+
+/// A telemetry stream: a frame every `interval`, the next one at `next`.
+struct Subscription {
+    interval: Duration,
+    peers: bool,
+    next: Instant,
+    seq: u64,
+    /// The generation of the peer statistics last sent, see [`FrameParts`].
+    peers_gen: Option<u64>,
+}
+
+impl Session {
+    /// Answer one request. `Err` is a refusal after which the connection
+    /// closes (the event loop is gone).
+    fn answer(
+        &mut self,
+        line: &str,
+        req_tx: &Sender<ControlRequest>,
+    ) -> Result<ControlResponse, Refusal> {
+        let refused = |(code, msg): Refusal| ControlResponse::err_with(code, msg);
+        let cmd = match parse_command(line) {
+            Ok(cmd) => cmd,
+            Err(refusal) => return Ok(refused(refusal)),
+        };
+        Ok(match cmd {
+            ControlCmd::Hello {
                 min_version,
                 max_version,
-            }) => {
+            } => {
                 let client = VersionRange {
                     min_version,
                     max_version,
                 };
                 match VersionRange::SUPPORTED.negotiate(client) {
                     Some(v) => {
-                        version = v;
+                        self.version = v;
                         ControlResponse::Hello {
                             ok: true,
                             protocol_version: v,
@@ -762,26 +941,89 @@ fn handle_client(stream: UnixStream, req_tx: Sender<ControlRequest>, grant: Gran
                     None => ControlResponse::unsupported_version(client),
                 }
             }
-            Ok(cmd) => match admit(&cmd, grant, version) {
-                Err((code, msg)) => ControlResponse::err_with(code, msg),
+            ControlCmd::Subscribe { interval_ms, peers } => {
+                match self.subscribe(interval_ms, peers) {
+                    Ok(()) => ControlResponse::Ack {
+                        ok: true,
+                        message: format!("subscribed: a telemetry frame every {interval_ms} ms"),
+                    },
+                    Err(refusal) => refused(refusal),
+                }
+            }
+            ControlCmd::Unsubscribe => {
+                self.subscription = None;
+                ControlResponse::Ack {
+                    ok: true,
+                    message: "unsubscribed".into(),
+                }
+            }
+            cmd => match admit(&cmd, self.grant, self.version) {
+                Err(refusal) => refused(refusal),
                 Ok(note) => {
                     if let Some(note) = note {
                         eprintln!("yipd: control: {note}");
                     }
-                    match run_on_event_loop(&req_tx, cmd) {
-                        Ok(resp) => resp,
-                        Err((code, msg)) => {
-                            let _ =
-                                send_response(&mut writer, &ControlResponse::err_with(code, msg));
-                            break;
-                        }
-                    }
+                    run_on_event_loop(req_tx, cmd)?
                 }
             },
-        };
-        if send_response(&mut writer, &resp).is_err() {
-            break;
+        })
+    }
+
+    /// Start (or retime) the telemetry stream; the first frame is due now.
+    fn subscribe(&mut self, interval_ms: u64, peers: bool) -> Result<(), Refusal> {
+        if self.version < 1 {
+            return Err((
+                ErrorCode::InvalidRequest,
+                "`subscribe` needs protocol version 1: send `hello` first".into(),
+            ));
         }
+        if !(MIN_TELEMETRY_INTERVAL_MS..=MAX_TELEMETRY_INTERVAL_MS).contains(&interval_ms) {
+            return Err((
+                ErrorCode::InvalidRequest,
+                format!(
+                    "`interval_ms` must be {MIN_TELEMETRY_INTERVAL_MS}..={MAX_TELEMETRY_INTERVAL_MS}"
+                ),
+            ));
+        }
+        self.subscription = Some(Subscription {
+            interval: Duration::from_millis(interval_ms),
+            peers,
+            next: Instant::now(),
+            seq: 0,
+            peers_gen: None,
+        });
+        Ok(())
+    }
+
+    /// The next telemetry frame as a JSON line, if one is due at `now`. A
+    /// frame sent late does not bring on a burst: the next is an interval
+    /// after `now`. Its pieces are shared by every subscriber (see
+    /// [`TelemetrySource`]); `peers` goes out only when the daemon has
+    /// refreshed it since this subscriber's last frame. `None` until the
+    /// event loop has run.
+    fn frame_if_due(&mut self, now: Instant) -> Option<Vec<u8>> {
+        let sub = self.subscription.as_mut()?;
+        if now < sub.next {
+            return None;
+        }
+        sub.next = (sub.next + sub.interval).max(now + sub.interval / 2);
+        let (snapshot, peers_gen, peers) = self.metrics.parts(now)?;
+        let send_peers = sub.peers && sub.peers_gen != Some(peers_gen);
+        let mut line =
+            Vec::with_capacity(snapshot.len() + if send_peers { peers.len() } else { 0 } + 64);
+        let _ = write!(
+            line,
+            r#"{{"ok":true,"telemetry":{{"seq":{},"snapshot":{snapshot}"#,
+            sub.seq
+        );
+        if send_peers {
+            line.extend_from_slice(br#","peers":"#);
+            line.extend_from_slice(peers.as_bytes());
+            sub.peers_gen = Some(peers_gen);
+        }
+        line.extend_from_slice(b"}}\n");
+        sub.seq += 1;
+        Some(line)
     }
 }
 
@@ -812,9 +1054,6 @@ fn parse_command(line: &str) -> Result<ControlCmd, Refusal> {
     })
 }
 
-/// Refuse fields the negotiated version does not allow. From version 1 no
-/// field names a filesystem path: `reload` re-reads the daemon's own config,
-/// and split-tunnel apps are names, not paths.
 /// Whether a peer granted `grant`, on protocol `version`, may run `cmd`:
 /// its role must cover the command, only root and the daemon's user name
 /// files, and from version 1 no field is a path. `Ok(Some(note))` runs it
@@ -897,10 +1136,12 @@ pub fn dispatch_cmd(
 ) -> ControlResponse {
     match cmd {
         // Answered by the connection handler, which owns the version.
-        ControlCmd::Hello { .. } => ControlResponse::err_with(
-            ErrorCode::InvalidRequest,
-            "`hello` is answered by the connection, not the event loop",
-        ),
+        ControlCmd::Hello { .. } | ControlCmd::Subscribe { .. } | ControlCmd::Unsubscribe => {
+            ControlResponse::err_with(
+                ErrorCode::InvalidRequest,
+                "answered by the connection, not the event loop",
+            )
+        }
         ControlCmd::Status => {
             let stats = pm.peer_stats();
             let spsc_drops =
@@ -3117,6 +3358,83 @@ mod tests {
         assert_eq!(roles.admin.uids, vec![5]);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("control_admin") && warnings[0].contains("no such user yip"));
+    }
+
+    fn subscribed_session(interval_ms: u64) -> (super::Session, super::MetricsSlot, Instant) {
+        use super::{Grant, Session, TelemetrySource};
+        use yip_proto::control::ControlTier::Read;
+        let source = std::sync::Arc::new(TelemetrySource::default());
+        *source.metrics.write().unwrap() =
+            Some(std::sync::Arc::new(crate::metrics::MetricsRegistry::new()));
+        let mut session = Session {
+            version: 1,
+            grant: Grant {
+                tier: Read,
+                owner: false,
+            },
+            metrics: source.clone(),
+            subscription: None,
+        };
+        session.subscribe(interval_ms, true).expect("subscribed");
+        let t0 = session.subscription.as_ref().unwrap().next;
+        (session, source, t0)
+    }
+
+    /// A frame is due at each interval, not before; a late one does not
+    /// bring on a burst, the next comes an interval after it.
+    #[test]
+    fn frames_come_once_per_interval_without_bursts() {
+        let (mut s, _, t0) = subscribed_session(100);
+        let ms = Duration::from_millis;
+        let seq = |line: Vec<u8>| -> u64 {
+            let v: serde_json::Value = serde_json::from_slice(&line).unwrap();
+            v["telemetry"]["seq"].as_u64().unwrap()
+        };
+        assert_eq!(s.frame_if_due(t0).map(seq), Some(0), "the first at once");
+        assert!(
+            s.frame_if_due(t0 + ms(99)).is_none(),
+            "not before the interval"
+        );
+        assert_eq!(s.frame_if_due(t0 + ms(100)).map(seq), Some(1));
+        assert_eq!(s.frame_if_due(t0 + ms(1000)).map(seq), Some(2), "late");
+        assert!(s.frame_if_due(t0 + ms(1049)).is_none(), "no burst");
+        assert_eq!(s.frame_if_due(t0 + ms(1050)).map(seq), Some(3));
+    }
+
+    /// The peers go out in the first frame and again only after the daemon
+    /// refreshes them.
+    #[test]
+    fn peers_are_sent_only_after_a_refresh() {
+        let (mut s, source, t0) = subscribed_session(100);
+        let ms = Duration::from_millis;
+        let has_peers = |line: Vec<u8>| -> bool {
+            let v: serde_json::Value = serde_json::from_slice(&line).unwrap();
+            v["telemetry"].get("peers").is_some()
+        };
+        assert_eq!(s.frame_if_due(t0).map(has_peers), Some(true));
+        assert_eq!(s.frame_if_due(t0 + ms(100)).map(has_peers), Some(false));
+        let metrics = source.metrics.read().unwrap().clone().unwrap();
+        metrics.update_peer_stats(Vec::new());
+        assert_eq!(
+            s.frame_if_due(t0 + ms(200)).map(has_peers),
+            Some(true),
+            "refreshed"
+        );
+        assert_eq!(s.frame_if_due(t0 + ms(300)).map(has_peers), Some(false));
+    }
+
+    /// One serialized snapshot serves every subscriber for 50 ms.
+    #[test]
+    fn a_snapshot_is_reused_for_half_the_shortest_interval() {
+        let (_, source, t0) = subscribed_session(100);
+        let ms = Duration::from_millis;
+        let snap = |at| source.parts(at).unwrap().0;
+        let first = snap(t0);
+        assert!(std::sync::Arc::ptr_eq(&first, &snap(t0 + ms(49))), "reused");
+        assert!(
+            !std::sync::Arc::ptr_eq(&first, &snap(t0 + ms(50))),
+            "rebuilt"
+        );
     }
 
     #[test]

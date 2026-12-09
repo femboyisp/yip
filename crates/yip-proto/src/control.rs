@@ -57,7 +57,8 @@ pub enum ErrorCode {
     UnknownCommand,
     /// A field is not allowed at the negotiated protocol version.
     FieldNotAllowed,
-    /// The caller is not root, the daemon's user, or in the control group.
+    /// The caller's role does not cover the command, or only root and the
+    /// daemon's user may name a file.
     Forbidden,
     /// The request line exceeds the size limit.
     PayloadTooLarge,
@@ -80,6 +81,19 @@ pub enum ControlCmd {
     /// or an `unsupported_version` error that leaves the connection open.
     #[serde(rename = "hello")]
     Hello { min_version: u32, max_version: u32 },
+    /// Stream a [`ControlResponse::Telemetry`] frame every `interval_ms`
+    /// (protocol version 1). Replies to other commands interleave with the
+    /// frames; a frame is the response with a `telemetry` field.
+    #[serde(rename = "subscribe")]
+    Subscribe {
+        interval_ms: u64,
+        /// Include every peer's stats in each frame.
+        #[serde(default = "default_true")]
+        peers: bool,
+    },
+    /// Stop the telemetry stream.
+    #[serde(rename = "unsubscribe")]
+    Unsubscribe,
     #[serde(rename = "status")]
     Status,
     #[serde(rename = "list_peers")]
@@ -230,6 +244,8 @@ impl ControlCmd {
     pub fn tier(&self) -> ControlTier {
         match self {
             Self::Hello { .. }
+            | Self::Subscribe { .. }
+            | Self::Unsubscribe
             | Self::Status
             | Self::ListPeers
             | Self::CertStatus
@@ -264,6 +280,30 @@ impl ControlCmd {
     }
 }
 
+const fn default_true() -> bool {
+    true
+}
+
+/// The shortest telemetry interval a client may ask for.
+pub const MIN_TELEMETRY_INTERVAL_MS: u64 = 100;
+
+/// The longest telemetry interval a client may ask for (an hour).
+pub const MAX_TELEMETRY_INTERVAL_MS: u64 = 3_600_000;
+
+/// One telemetry frame: the daemon-wide counters and, if asked for, every
+/// peer's stats (state, RTT, traffic, FEC recoveries) when the daemon has
+/// refreshed them since the previous frame.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TelemetryFrame {
+    /// Counts frames on this subscription from 0, so a client sees gaps.
+    pub seq: u64,
+    pub snapshot: crate::metrics::TelemetrySnapshot,
+    /// Every peer's stats, in the first frame and whenever the daemon has
+    /// refreshed them since; absent otherwise (keep the last list).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers: Option<Vec<PeerStats>>,
+}
+
 const fn default_ping_count() -> u32 {
     4
 }
@@ -276,6 +316,11 @@ const fn default_ping_timeout_ms() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
 pub enum ControlResponse {
+    /// One frame of a [`ControlCmd::Subscribe`] stream.
+    Telemetry {
+        ok: bool,
+        telemetry: TelemetryFrame,
+    },
     /// The version a [`ControlCmd::Hello`] settled on.
     Hello {
         ok: bool,
@@ -1128,6 +1173,14 @@ mod tests {
                 ok: true,
                 message: "done".into(),
             },
+            ControlResponse::Telemetry {
+                ok: true,
+                telemetry: TelemetryFrame {
+                    seq: 7,
+                    snapshot: crate::metrics::TelemetrySnapshot::default(),
+                    peers: Some(Vec::new()),
+                },
+            },
         ] {
             let json = serde_json::to_string(&resp).unwrap();
             let back: ControlResponse = serde_json::from_str(&json).unwrap();
@@ -1180,6 +1233,25 @@ mod tests {
             endpoint: None,
         }
         .is_privileged());
+    }
+
+    #[test]
+    fn a_subscription_includes_the_peers_unless_told_not_to() {
+        let sub = |json: &str| serde_json::from_str::<ControlCmd>(json).unwrap();
+        assert_eq!(
+            sub(r#"{"cmd":"subscribe","interval_ms":500}"#),
+            ControlCmd::Subscribe {
+                interval_ms: 500,
+                peers: true
+            }
+        );
+        assert_eq!(
+            sub(r#"{"cmd":"subscribe","interval_ms":500,"peers":false}"#),
+            ControlCmd::Subscribe {
+                interval_ms: 500,
+                peers: false
+            }
+        );
     }
 
     #[test]

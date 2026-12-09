@@ -15,12 +15,26 @@ fn socket_path(name: &str) -> String {
 }
 
 fn daemon(name: &str) -> (PeerManager, String) {
+    daemon_with_peers(name, &[])
+}
+
+fn one_peer() -> Vec<yipd::config::PeerConfig> {
+    vec![yipd::config::PeerConfig {
+        public_key: [1u8; 32],
+        endpoint: Some("10.0.0.1:1000".parse().unwrap()),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    }]
+}
+
+fn daemon_with_peers(name: &str, peers: &[yipd::config::PeerConfig]) -> (PeerManager, String) {
     let path = socket_path(name);
     let kp = yip_crypto::generate_keypair();
     let mut pm = PeerManager::new(
         kp.private,
         kp.public,
-        &[],
+        peers,
         yipd::mode::TunnelMode::L3Tun,
         None,
         None,
@@ -64,6 +78,244 @@ impl Client {
 
     fn ask(&mut self, pm: &mut PeerManager, req: &Value) -> Value {
         self.ask_raw(pm, &req.to_string())
+    }
+
+    fn send(&mut self, req: &Value) {
+        self.writer
+            .write_all(format!("{req}\n").as_bytes())
+            .expect("write");
+    }
+
+    /// Every message that arrives within `for_ms`, driving the event loop.
+    fn collect(&mut self, pm: &mut PeerManager, for_ms: u64) -> Vec<Value> {
+        let stream = self.reader.get_ref();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_millis(2)))
+            .expect("timeout");
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(for_ms);
+        let (mut out, mut buf) = (Vec::new(), Vec::new());
+        while std::time::Instant::now() < end {
+            let _ = pm.tick(1_000);
+            match self.reader.read_until(b'\n', &mut buf) {
+                Ok(n) if n > 0 && buf.ends_with(b"\n") => {
+                    out.push(serde_json::from_slice(&buf).expect("JSON"));
+                    buf.clear();
+                }
+                _ => {}
+            }
+        }
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("timeout");
+        out
+    }
+}
+
+fn frames(msgs: &[Value]) -> Vec<&Value> {
+    msgs.iter()
+        .filter(|m| m.get("telemetry").is_some())
+        .collect()
+}
+
+fn subscribe(interval_ms: u64, peers: bool) -> Value {
+    json!({"cmd": "subscribe", "interval_ms": interval_ms, "peers": peers})
+}
+
+/// A subscription needs version 1 and a sane interval.
+#[test]
+fn subscribing_needs_version_1_and_an_interval_in_range() {
+    let (mut pm, path) = daemon("sub-refused");
+    let mut c = Client::connect(&path);
+    let r = c.ask(&mut pm, &subscribe(1000, true));
+    assert_eq!(r["code"], "invalid_request", "version 0: {r}");
+    c.ask(&mut pm, &hello(1, 1));
+    for ms in [0, 99, 3_600_001] {
+        let r = c.ask(&mut pm, &subscribe(ms, true));
+        assert_eq!(r["code"], "invalid_request", "{ms} ms: {r}");
+    }
+    let r = c.ask(&mut pm, &subscribe(3_600_000, true));
+    assert_eq!(r["ok"], true, "{r}");
+}
+
+/// Frames come about once per interval, numbered from 0, with the counters
+/// and every peer; other replies interleave; `unsubscribe` stops them.
+#[test]
+fn a_subscription_streams_numbered_frames_until_unsubscribed() {
+    let (mut pm, path) = daemon_with_peers("sub-stream", &one_peer());
+    let mut c = Client::connect(&path);
+    c.ask(&mut pm, &hello(1, 1));
+    c.send(&subscribe(100, true));
+    let msgs = c.collect(&mut pm, 1_050);
+    assert_eq!(msgs[0]["ok"], true, "the ack first: {}", msgs[0]);
+    assert!(msgs[0].get("telemetry").is_none());
+    let fs = frames(&msgs);
+    assert!(
+        (8..=13).contains(&fs.len()),
+        "about 11 frames in 1.05 s: {}",
+        fs.len()
+    );
+    for (i, f) in fs.iter().enumerate() {
+        assert_eq!(f["telemetry"]["seq"], i, "numbered from 0");
+        assert!(f["telemetry"]["snapshot"]["uptime_seconds"].is_u64());
+    }
+    // The peers come in the first frame and again only when the daemon has
+    // refreshed them (every 500 ms here), not in every frame.
+    let with_peers: Vec<_> = fs
+        .iter()
+        .filter_map(|f| f["telemetry"]["peers"].as_array())
+        .collect();
+    assert_eq!(
+        fs[0]["telemetry"]["peers"].as_array().map(Vec::len),
+        Some(1),
+        "the first frame has every peer"
+    );
+    assert!(
+        (1..=4).contains(&with_peers.len()),
+        "peers on refresh only: {} of {} frames",
+        with_peers.len(),
+        fs.len()
+    );
+    assert!(with_peers.iter().all(|p| p.len() == 1));
+
+    // A command mid-stream is answered among the frames.
+    c.send(&json!({"cmd": "status"}));
+    let msgs = c.collect(&mut pm, 300);
+    let replies: Vec<_> = msgs
+        .iter()
+        .filter(|m| m.get("telemetry").is_none())
+        .collect();
+    assert_eq!(replies.len(), 1, "{msgs:?}");
+    assert_eq!(replies[0]["peers_count"], 1);
+    assert!(!frames(&msgs).is_empty(), "the stream goes on");
+
+    c.send(&json!({"cmd": "unsubscribe"}));
+    let msgs = c.collect(&mut pm, 200);
+    let ack = msgs
+        .iter()
+        .position(|m| m["message"] == "unsubscribed")
+        .expect("unsubscribe acked");
+    assert!(frames(&msgs[ack..]).is_empty(), "no frames after the ack");
+    assert!(frames(&c.collect(&mut pm, 400)).is_empty(), "nor later");
+}
+
+/// Frames are built on the connection's thread from what the event loop
+/// already keeps: once it has run, they keep coming while it is idle.
+#[test]
+fn frames_need_nothing_from_the_event_loop() {
+    let (mut pm, path) = daemon_with_peers("sub-idle", &one_peer());
+    let mut c = Client::connect(&path);
+    c.ask(&mut pm, &hello(1, 1));
+    let _ = pm.tick(1_000);
+    c.send(&subscribe(100, true));
+    // Collect while ticking another daemon: nothing serves this one's
+    // requests meanwhile.
+    let (mut idle, _) = daemon("sub-idle-other");
+    let msgs = c.collect(&mut idle, 450);
+    let fs = frames(&msgs);
+    assert!(fs.len() >= 3, "frames while idle: {msgs:?}");
+    assert_eq!(
+        fs[0]["telemetry"]["peers"].as_array().map(Vec::len),
+        Some(1)
+    );
+}
+
+/// Blank lines are skipped, not answered.
+#[test]
+fn blank_lines_get_no_answer() {
+    let (mut pm, path) = daemon("blank");
+    let mut c = Client::connect(&path);
+    c.writer.write_all(b"\n  \n").expect("write");
+    let r = c.ask(&mut pm, &hello(1, 1));
+    assert_eq!(
+        r["protocol_version"], 1,
+        "the first answer is the hello's: {r}"
+    );
+}
+
+/// A last request cut off by the client closing its side is still
+/// answered, and then the daemon closes the connection.
+#[test]
+fn a_request_without_a_newline_is_answered_at_eof() {
+    use std::io::Read;
+    let (_pm, path) = daemon("eof");
+    let mut s = UnixStream::connect(&path).expect("connect");
+    s.write_all(hello(1, 1).to_string().as_bytes())
+        .expect("write");
+    s.shutdown(std::net::Shutdown::Write).expect("shutdown");
+    s.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .expect("timeout");
+    let mut out = String::new();
+    s.read_to_string(&mut out)
+        .expect("the daemon answers and closes within 3 s");
+    assert!(out.contains(r#""protocol_version":1"#), "{out}");
+}
+
+/// A subscribed connection wakes for frames while a request is still
+/// arriving; the part read so far is kept, and answered if the client then
+/// closes its side.
+#[test]
+fn a_partial_request_survives_wake_ups_and_is_answered_at_eof() {
+    use std::io::Read;
+    let (mut pm, path) = daemon("partial-eof");
+    let mut c = Client::connect(&path);
+    c.ask(&mut pm, &hello(1, 1));
+    c.send(&subscribe(100, false));
+    // All of it but the newline, then wake-ups, then EOF with nothing new.
+    c.writer
+        .write_all(br#"{"cmd":"hello","min_version":1,"max_version":1}"#)
+        .expect("write");
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    c.writer
+        .shutdown(std::net::Shutdown::Write)
+        .expect("shutdown");
+    c.reader
+        .get_ref()
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .expect("timeout");
+    let mut out = String::new();
+    c.reader
+        .read_to_string(&mut out)
+        .expect("the daemon answers and closes within 3 s");
+    assert!(
+        out.contains(r#""protocol_version":1"#),
+        "the joined request is answered: {out}"
+    );
+}
+
+/// Without a subscription, a connection that sends nothing is closed after
+/// the 5 s timeout.
+#[test]
+fn an_idle_connection_is_closed() {
+    use std::io::Read;
+    let (_pm, path) = daemon("idle-close");
+    let mut s = UnixStream::connect(&path).expect("connect");
+    s.set_read_timeout(Some(std::time::Duration::from_secs(8)))
+        .expect("timeout");
+    let started = std::time::Instant::now();
+    let mut buf = [0u8; 16];
+    assert_eq!(s.read(&mut buf).expect("closed, not timed out"), 0);
+    assert!(started.elapsed() >= std::time::Duration::from_secs(4));
+}
+
+/// `peers: false` leaves the per-peer stats out.
+#[test]
+fn frames_can_leave_out_the_peers() {
+    let (mut pm, path) = daemon_with_peers("sub-nopeers", &one_peer());
+    let mut c = Client::connect(&path);
+    c.ask(&mut pm, &hello(1, 1));
+    c.send(&subscribe(100, false));
+    let msgs = c.collect(&mut pm, 350);
+    let fs = frames(&msgs);
+    assert!(!fs.is_empty());
+    for f in fs {
+        assert!(f["telemetry"].get("peers").is_none(), "{f}");
+        assert_eq!(f["telemetry"]["snapshot"]["peers"]["total"], 1, "{f}");
+        assert_eq!(
+            f["telemetry"]["snapshot"]["peers"]["list"],
+            json!([]),
+            "the per-peer list never rides in the snapshot: {f}"
+        );
     }
 }
 
