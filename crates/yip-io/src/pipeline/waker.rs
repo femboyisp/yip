@@ -151,4 +151,14 @@ mod tests {
         w.wait(30, || false).unwrap();
         assert!(t.elapsed() >= Duration::from_millis(25));
     }
+
+    #[test]
+    fn drop_closes_fd() {
+        let w = Waker::new().unwrap();
+        let fd = w.fd;
+        drop(w);
+        // SAFETY: `fd` was just closed by `Drop` and is not reused on this single-threaded test.
+        let rc = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert_eq!(rc, -1);
+    }
 }

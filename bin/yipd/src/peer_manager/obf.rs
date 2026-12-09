@@ -16,6 +16,7 @@ enum SessionUnmask {
 /// Types an established session sends under its session obfuscation key.
 fn is_session_type(ptype: u8) -> bool {
     ptype == PacketType::Data as u8
+        || ptype == PacketType::SteeredData as u8
         || ptype == PacketType::Control as u8
         || ptype == PacketType::EncryptedControl as u8
         || ptype == PacketType::Gossip as u8
@@ -81,7 +82,12 @@ impl PeerManager {
         if let Some(idx) = known {
             match self.try_session_keys(idx, dg, false) {
                 SessionUnmask::Accepted(plain) => return Some(plain),
-                SessionUnmask::Junk => return None,
+                SessionUnmask::Junk => {
+                    if dg.len() > 140 && dg.len() < 210 {
+                        eprintln!("DBG deobf shard={} JUNK len={}", self.shard_id, dg.len());
+                    }
+                    return None;
+                }
                 SessionUnmask::NoMatch => {}
             }
         }
@@ -157,7 +163,7 @@ impl PeerManager {
                 if let Some(engine) = &mut self.peers[idx].daita_engine {
                     let now = std::time::Instant::now();
                     let _ = engine.on_tunnel_recv(now);
-                    if ptype == PacketType::Data as u8 {
+                    if ptype == PacketType::Data as u8 || ptype == PacketType::SteeredData as u8 {
                         let _ = engine.on_normal_recv(now);
                     }
                 }
@@ -227,7 +233,11 @@ impl PeerManager {
     /// already keeps every gossip datagram well under this cap, so in
     /// practice this is defense-in-depth, not the expected path.
     pub(super) fn obf_egress(&mut self, dgs: &mut Vec<EgressDatagram>) {
-        let server = self.rendezvous.as_ref().map(|r| r.server_addr());
+        let server = self
+            .rendezvous
+            .as_ref()
+            .map(|r| r.server_addr())
+            .or(self.rdv_server_addr);
         let defense_active = self.traffic_defense.preset != yip_obf::TrafficDefensePreset::Off
             && !self.traffic_defense.buckets.is_empty();
         let max_budget = 1420.max(OBF_MTU_BUDGET);
@@ -333,7 +343,10 @@ impl PeerManager {
     pub(super) fn obf_egress_with_jitter(&mut self, dgs: &mut Vec<EgressDatagram>, now_ms: u64) {
         let mut are_data = Vec::with_capacity(dgs.len());
         for d in dgs.iter() {
-            are_data.push(d.bytes.first() == Some(&(crate::handshake::PacketType::Data as u8)));
+            are_data.push(d.bytes.first().is_some_and(|&b| {
+                b == crate::handshake::PacketType::Data as u8
+                    || b == crate::handshake::PacketType::SteeredData as u8
+            }));
         }
         self.obf_egress(dgs);
         self.apply_egress_jitter(dgs, &are_data, now_ms);
@@ -347,7 +360,10 @@ impl PeerManager {
     ) {
         let mut are_data = Vec::with_capacity(dgs.len());
         for d in dgs.iter() {
-            are_data.push(d.bytes.first() == Some(&(crate::handshake::PacketType::Data as u8)));
+            are_data.push(d.bytes.first().is_some_and(|&b| {
+                b == crate::handshake::PacketType::Data as u8
+                    || b == crate::handshake::PacketType::SteeredData as u8
+            }));
         }
         self.apply_egress_jitter(dgs, &are_data, now_ms);
     }
@@ -954,5 +970,11 @@ mod tests {
                 .is_some(),
             "Roamed Data datagram must transition Front DAITA machine"
         );
+    }
+
+    #[test]
+    fn steered_data_is_accepted_as_session_type_for_obf() {
+        assert!(is_session_type(PacketType::SteeredData as u8));
+        assert!(is_session_type(PacketType::Data as u8));
     }
 }

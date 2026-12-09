@@ -21,6 +21,7 @@ pub enum InboundResult {
     /// Successfully deframed and AEAD-opened in place into `batch.bufs[buf_idx][..pt_len]`.
     Opened {
         peer_idx: usize,
+        epoch: u64,
         counter: u64,
         class: FlowClass,
         pt_len: usize,
@@ -31,6 +32,7 @@ pub enum InboundResult {
 pub struct InboundWorkItem {
     pub buf_idx: usize,
     pub peer_idx: usize,
+    pub epoch: u64,
     pub codec: Codec,
     pub recv_cipher: Arc<ChaCha20Poly1305Cipher>,
     pub recv_phase: bool,
@@ -87,6 +89,12 @@ impl PipelineBatchWork {
             seal_scratch: Vec::with_capacity(2048),
             wire_payload_scratch: Vec::with_capacity(2048),
         }
+    }
+}
+
+impl Default for PipelineBatchWork {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -157,9 +165,13 @@ fn process_inbound(
         // Copy the ciphertext payload to the start of `bufs[buf_idx]` and open in place.
         let dst_buf = &mut bufs[item.buf_idx];
         dst_buf[..ct_len].copy_from_slice(&sym.data);
-        if let Ok(pt_len) = item.recv_cipher.open_in_place(wire_counter, dst_buf, ct_len) {
+        if let Ok(pt_len) = item
+            .recv_cipher
+            .open_in_place(wire_counter, dst_buf, ct_len)
+        {
             item.result = InboundResult::Opened {
                 peer_idx: item.peer_idx,
+                epoch: item.epoch,
                 counter,
                 class,
                 pt_len,
@@ -211,6 +223,254 @@ fn process_outbound(batch: &mut Batch, work: &mut PipelineBatchWork) {
                 dst: item.dst,
                 bytes,
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn test_codec_and_cipher() -> (Codec, Arc<ChaCha20Poly1305Cipher>) {
+        let mut key = [0u8; 32];
+        key[0] = 7;
+        let cipher = Arc::new(ChaCha20Poly1305Cipher::new(key));
+        let codec = Codec::new([1u8; 16], [2u8; 16]);
+        (codec, cipher)
+    }
+
+    #[test]
+    fn outbound_seals_and_inbound_opens_single_symbol_and_handles_fallbacks() {
+        let stage = PipelineStageWork;
+        let (codec, cipher) = test_codec_and_cipher();
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41000);
+
+        // 1. Outbound: normal packet + clamped_syn packet.
+        let mut out_batch = Batch::new();
+        let p0 = b"hello pipeline outbound";
+        let p1 = b"syn-clamped";
+        out_batch.bufs[0][..p0.len()].copy_from_slice(p0);
+        out_batch.lens[0] = p0.len();
+        out_batch.bufs[1][..4].copy_from_slice(b"junk");
+        out_batch.lens[1] = 4;
+        out_batch.count = 2;
+
+        let mut work = PipelineBatchWork::new();
+        let params = FlowParams {
+            symbol_size: 1200,
+            initial_repair_ratio: 0.0,
+            deadline: std::time::Duration::from_millis(10),
+            arq: false,
+        };
+        work.outbound.push(OutboundWorkItem {
+            buf_idx: 0,
+            pt_len: p0.len(),
+            clamped_syn: None,
+            wire_counter: 42,
+            dst,
+            conn_tag: 0xdeadbeef,
+            data_type: 2,
+            class: FlowClass::Default,
+            object_id: 7,
+            repair: 0,
+            params,
+            codec,
+            cipher: Arc::clone(&cipher),
+        });
+        work.outbound.push(OutboundWorkItem {
+            buf_idx: 1,
+            pt_len: 4,
+            clamped_syn: Some(p1.to_vec()),
+            wire_counter: 43,
+            dst,
+            conn_tag: 0xdeadbeef,
+            data_type: 2,
+            class: FlowClass::Realtime,
+            object_id: 8,
+            repair: 0,
+            params,
+            codec,
+            cipher: Arc::clone(&cipher),
+        });
+        out_batch.work_state = Some(Box::new(work));
+        stage.process(Direction::Outbound, &mut out_batch);
+        assert_eq!(out_batch.egress.len(), 2);
+        assert!(out_batch.egress[0].bytes.capacity() >= 1500);
+        assert_eq!(out_batch.egress[0].fate, 7);
+        assert_eq!(out_batch.egress[1].fate, 8);
+        assert_eq!(out_batch.egress[0].dst, dst);
+
+        // Outbound with pt_len == 0 (kills `pt_len + 16` -> `pt_len * 16`).
+        let mut empty_batch = Batch::new();
+        empty_batch.count = 1;
+        let mut empty_work = PipelineBatchWork::new();
+        empty_work.outbound.push(OutboundWorkItem {
+            buf_idx: 0,
+            pt_len: 0,
+            clamped_syn: None,
+            wire_counter: 44,
+            dst,
+            conn_tag: 0xdeadbeef,
+            data_type: 2,
+            class: FlowClass::Default,
+            object_id: 9,
+            repair: 0,
+            params,
+            codec,
+            cipher: Arc::clone(&cipher),
+        });
+        empty_batch.work_state = Some(Box::new(empty_work));
+        stage.process(Direction::Outbound, &mut empty_batch);
+        assert_eq!(empty_batch.egress.len(), 1);
+
+        // 2. Inbound: open the two outbound datagrams + test fallback cases.
+        let mut in_batch = Batch::new();
+        let dg0 = &out_batch.egress[0].bytes;
+        let dg1 = &out_batch.egress[1].bytes;
+        in_batch.bufs[0][..dg0.len()].copy_from_slice(dg0);
+        in_batch.lens[0] = dg0.len();
+        in_batch.bufs[1][..dg1.len()].copy_from_slice(dg1);
+        in_batch.lens[1] = dg1.len();
+        // index 2: wrong phase -> Fallback
+        in_batch.bufs[2][..dg0.len()].copy_from_slice(dg0);
+        in_batch.lens[2] = dg0.len();
+        // index 3: bad frame -> Fallback
+        in_batch.bufs[3][..4].copy_from_slice(&[2, 0, 0, 0]);
+        in_batch.lens[3] = 4;
+        // index 4: empty (len == 0) -> Fallback
+        in_batch.lens[4] = 0;
+        // index 5: multi-symbol (object_size > sym_size) -> Fallback
+        let mut multi_batch = Batch::new();
+        multi_batch.bufs[0][..50].copy_from_slice(&[0x45u8; 50]);
+        multi_batch.lens[0] = 50;
+        multi_batch.count = 1;
+        let mut multi_work = PipelineBatchWork::new();
+        multi_work.outbound.push(OutboundWorkItem {
+            buf_idx: 0,
+            pt_len: 50,
+            clamped_syn: None,
+            wire_counter: 45,
+            dst,
+            conn_tag: 0xdeadbeef,
+            data_type: 2,
+            class: FlowClass::Default,
+            object_id: 10,
+            repair: 0,
+            params: FlowParams {
+                symbol_size: 32,
+                initial_repair_ratio: 0.0,
+                deadline: std::time::Duration::from_millis(10),
+                arq: false,
+            },
+            codec,
+            cipher: Arc::clone(&cipher),
+        });
+        multi_batch.work_state = Some(Box::new(multi_work));
+        stage.process(Direction::Outbound, &mut multi_batch);
+        assert!(multi_batch.egress.len() >= 2);
+        let multi_dg = &multi_batch.egress[0].bytes;
+        in_batch.bufs[5][..multi_dg.len()].copy_from_slice(multi_dg);
+        in_batch.lens[5] = multi_dg.len();
+        // index 6: exact symbol_size boundary (ct_len == sym_size) -> Opened
+        let mut exact_batch = Batch::new();
+        exact_batch.bufs[0][..16].copy_from_slice(&[0x55u8; 16]);
+        exact_batch.lens[0] = 16;
+        exact_batch.count = 1;
+        let mut exact_work = PipelineBatchWork::new();
+        exact_work.outbound.push(OutboundWorkItem {
+            buf_idx: 0,
+            pt_len: 16,
+            clamped_syn: None,
+            wire_counter: 46,
+            dst,
+            conn_tag: 0xdeadbeef,
+            data_type: 2,
+            class: FlowClass::Default,
+            object_id: 11,
+            repair: 0,
+            params: FlowParams {
+                symbol_size: 32,
+                initial_repair_ratio: 0.0,
+                deadline: std::time::Duration::from_millis(10),
+                arq: false,
+            },
+            codec,
+            cipher: Arc::clone(&cipher),
+        });
+        exact_batch.work_state = Some(Box::new(exact_work));
+        stage.process(Direction::Outbound, &mut exact_batch);
+        let exact_dg = &exact_batch.egress[0].bytes;
+        in_batch.bufs[6][..exact_dg.len()].copy_from_slice(exact_dg);
+        in_batch.lens[6] = exact_dg.len();
+        in_batch.count = 7;
+
+        let mut in_work = PipelineBatchWork::new();
+        for (idx, phase, sym_sz) in [
+            (0, false, 1200u16),
+            (1, false, 1200),
+            (2, true, 1200),
+            (3, false, 1200),
+            (4, false, 1200),
+            (5, false, 32),
+            (6, false, 32),
+        ] {
+            in_work.inbound.push(InboundWorkItem {
+                buf_idx: idx,
+                peer_idx: 0,
+                epoch: 3,
+                codec,
+                recv_cipher: Arc::clone(&cipher),
+                recv_phase: phase,
+                bulk_symbol_size: sym_sz,
+                default_symbol_size: sym_sz,
+                realtime_symbol_size: sym_sz,
+                ack_symbol_size: sym_sz,
+                result: InboundResult::Fallback,
+            });
+        }
+        in_batch.work_state = Some(Box::new(in_work));
+        stage.process(Direction::Inbound, &mut in_batch);
+
+        let st = in_batch
+            .work_state
+            .as_ref()
+            .unwrap()
+            .downcast_ref::<PipelineBatchWork>()
+            .unwrap();
+        match st.inbound[0].result {
+            InboundResult::Opened {
+                peer_idx: 0,
+                epoch: 3,
+                counter: 42,
+                class: FlowClass::Default,
+                pt_len,
+            } => assert_eq!(&in_batch.bufs[0][..pt_len], p0),
+            other => panic!("unexpected result 0: {other:?}"),
+        }
+        match st.inbound[1].result {
+            InboundResult::Opened {
+                peer_idx: 0,
+                epoch: 3,
+                counter: 43,
+                class: FlowClass::Realtime,
+                pt_len,
+            } => assert_eq!(&in_batch.bufs[1][..pt_len], p1),
+            other => panic!("unexpected result 1: {other:?}"),
+        }
+        assert!(matches!(st.inbound[2].result, InboundResult::Fallback));
+        assert!(matches!(st.inbound[3].result, InboundResult::Fallback));
+        assert!(matches!(st.inbound[4].result, InboundResult::Fallback));
+        assert!(matches!(st.inbound[5].result, InboundResult::Fallback));
+        match st.inbound[6].result {
+            InboundResult::Opened {
+                peer_idx: 0,
+                epoch: 3,
+                counter: 46,
+                class: FlowClass::Default,
+                pt_len: 16,
+            } => assert_eq!(&in_batch.bufs[6][..16], &[0x55u8; 16]),
+            other => panic!("unexpected result 6: {other:?}"),
         }
     }
 }

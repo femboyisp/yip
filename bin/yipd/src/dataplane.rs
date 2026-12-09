@@ -1040,6 +1040,8 @@ impl DataPlane {
         self.inherit_peer_shards(old);
         std::mem::swap(&mut self.reorder_buffer, &mut old.reorder_buffer);
         self.rtt = old.rtt.for_new_counters();
+        self.transport.adopt_controllers_from(&old.transport);
+        self.gap_feedback_interval_ms = old.gap_feedback_interval_ms;
         old.reorder_passthrough = true;
         self.held_for_previous = false;
         self.set_held_for_previous(old.has_outstanding_repairs());
@@ -1478,8 +1480,7 @@ impl DataPlane {
         let wire_counter = self.session.wire_counter(counter);
         let class = self.transport.classify(effective_inner, self.l2, now_ms);
         let ct_len = pt_len.saturating_add(16);
-        let (object_id, repair, params) =
-            self.transport.plan_encode_with_class(ct_len, class);
+        let (object_id, repair, params) = self.transport.plan_encode_with_class(ct_len, class);
         let source_symbols = ct_len.div_ceil(usize::from(params.symbol_size)).max(1);
         let total_symbols = source_symbols.saturating_add(repair as usize);
 
@@ -1497,10 +1498,7 @@ impl DataPlane {
                 .unwrap_or_else(|| Vec::with_capacity(ct_len));
             buf.clear();
             buf.extend_from_slice(effective_inner);
-            if let Some(mut recycled) =
-                self.retx
-                    .put(counter, buf, class, object_id, now_ms)
-            {
+            if let Some(mut recycled) = self.retx.put(counter, buf, class, object_id, now_ms) {
                 recycled.clear();
                 if self.retx_buf_pool.len() < 512 {
                     self.retx_buf_pool.push(recycled);
@@ -1532,9 +1530,7 @@ impl DataPlane {
     }
 
     /// Snapshot of keys and symbol sizes needed by inbound pipeline workers.
-    pub fn inbound_worker_keys(
-        &self,
-    ) -> (Codec, Arc<ChaCha20Poly1305Cipher>, bool, [u16; 4]) {
+    pub fn inbound_worker_keys(&self) -> (Codec, Arc<ChaCha20Poly1305Cipher>, bool, [u16; 4]) {
         let current_phase = self.session.recv_step() & 1 == 1;
         let sizes = [
             self.transport.params_for(FlowClass::Realtime).symbol_size,
@@ -1542,7 +1538,12 @@ impl DataPlane {
             self.transport.params_for(FlowClass::Default).symbol_size,
             self.transport.params_for(FlowClass::Bulk).symbol_size,
         ];
-        (self.codec, Arc::clone(&self.recv_cipher), current_phase, sizes)
+        (
+            self.codec,
+            Arc::clone(&self.recv_cipher),
+            current_phase,
+            sizes,
+        )
     }
 
     fn seal_and_frame(
@@ -1757,12 +1758,8 @@ impl DataPlane {
 
         if self.l2 {
             if let Some(src_mac) = source_mac_from_ethernet_frame(&self.inner_scratch) {
-                self.mac_table.learn(
-                    src_mac,
-                    SINGLE_REMOTE_PEER_ID,
-                    LearnOrigin::Peer,
-                    now_ms,
-                );
+                self.mac_table
+                    .learn(src_mac, SINGLE_REMOTE_PEER_ID, LearnOrigin::Peer, now_ms);
             }
         }
 
@@ -2297,9 +2294,7 @@ impl DataPlane {
                         let cipher = if missing_counter >= self.send_step_from {
                             &self.send_cipher
                         } else {
-                            self.prev_send_cipher
-                                .as_ref()
-                                .unwrap_or(&self.send_cipher)
+                            self.prev_send_cipher.as_ref().unwrap_or(&self.send_cipher)
                         };
                         ct.resize(pt_len + 16, 0);
                         let Ok(ct_len) = cipher.seal_in_place(wire_counter, &mut ct, pt_len) else {
@@ -4069,6 +4064,25 @@ mod tests {
         let (mut next, _) = dataplane_pair(TunnelMode::L3Tun, false);
         next.adopt_path_state(&mut done);
         assert_eq!(next.reorder_buffer.deadline_ms(), floor);
+    }
+
+    #[test]
+    fn adopted_epoch_preserves_loss_ratio_and_feedback_interval() {
+        let (mut old, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+        for _ in 0..10 {
+            old.transport.observe_loss(FlowClass::Bulk, 0.10);
+        }
+        old.gap_feedback_interval_ms = 42;
+        let old_ratio = old.transport.bulk_repair_ratio();
+        assert!(
+            old_ratio > 0.0,
+            "expected non-zero bulk repair ratio after loss"
+        );
+
+        let (mut new, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        new.adopt_path_state(&mut old);
+        assert!((new.transport.bulk_repair_ratio() - old_ratio).abs() < 1e-6);
+        assert_eq!(new.gap_feedback_interval_ms, 42);
     }
 
     /// The hold is capped, and not applied at all past the longest round trip

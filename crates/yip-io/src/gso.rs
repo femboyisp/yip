@@ -70,7 +70,7 @@ pub fn partition_fate_safe(dgs: &[EgressDatagram], hard_cap: usize, out: &mut Ve
     let mut i = 0;
     while i < dgs.len() {
         let head = &dgs[i];
-        let Some(seg) = u16::try_from(head.bytes.len()).ok().filter(|&l| l > 0) else {
+        let Some(seg) = u16::try_from(head.bytes.len()).ok().filter(|&l| l != 0) else {
             // Cannot be a GSO segment (empty or > u16): emit as a singleton.
             if run_idx < out.len() {
                 out[run_idx].segment_size = 0;
@@ -224,5 +224,15 @@ mod tests {
             runs(&d, 64),
             vec![(1400, vec![0]), (100, vec![1]), (1400, vec![2])]
         );
+    }
+
+    #[test]
+    fn partition_reuses_out_vec_for_zero_len_singleton() {
+        let mut out = Vec::new();
+        partition_fate_safe(&[dg(1, A, 1200), dg(2, A, 1200)], 64, &mut out);
+        assert_eq!(out[0].segment_size, 1200);
+        partition_fate_safe(&[dg(1, A, 0)], 64, &mut out);
+        assert_eq!(out[0].segment_size, 0);
+        assert_eq!(out[0].members, vec![0]);
     }
 }

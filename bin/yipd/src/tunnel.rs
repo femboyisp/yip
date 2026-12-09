@@ -46,33 +46,19 @@ use crate::peer_manager::PeerManager;
 
 // ── public entry point ────────────────────────────────────────────────────────
 
-/// Why `config` must run on one shard whatever `shards` says, if it must.
-///
-/// Only shard 0 holds control-plane state. A worker cannot tell an obfuscated
-/// handshake from data, and does not see rendezvous traffic, relayed paths or
-/// certificate expiry, so a session would fail to establish there or outlive its
-/// peer's authorization.
-fn single_shard_reason(config: &Config) -> Option<&'static str> {
+/// Why `pipeline = on` (or `auto`) keeps a raw-UDP, single-shard daemon on
+/// `run_poll`, or `None` when the pipeline supports `config`. The pipeline
+/// schedules `tick` differently from `run_poll`, so features that time egress
+/// from it (scheduled junk and cover traffic) or drive the control plane
+/// through it (obfuscation, rendezvous/relay/hole punching, mesh membership)
+/// stay on today's loop.
+fn pipeline_unsupported_reason(config: &Config) -> Option<&'static str> {
     if config.obf_psk.is_some() {
         Some("obf_psk")
     } else if config.rendezvous.is_some() {
         Some("rendezvous")
     } else if config.cert.is_some() {
         Some("mesh membership")
-    } else {
-        None
-    }
-}
-
-/// Why `pipeline = on` keeps a raw-UDP, single-shard daemon on `run_poll`,
-/// or `None` when the pipeline supports `config`. The pipeline schedules
-/// `tick` differently from `run_poll`, so features that time egress from it
-/// (scheduled junk and cover traffic) or drive the control plane through it
-/// (obfuscation, rendezvous/relay/hole punching, mesh membership) stay on
-/// today's loop, as the design's fallback rule says.
-fn pipeline_unsupported_reason(config: &Config) -> Option<&'static str> {
-    if let Some(reason) = single_shard_reason(config) {
-        Some(reason)
     } else if config.cover_traffic_ms.is_some() {
         Some("cover_traffic_ms")
     } else if config.traffic_defense.preset != yip_obf::TrafficDefensePreset::Off
@@ -114,18 +100,11 @@ pub fn run(config: Config) -> io::Result<()> {
             "AF_XDP currently only supports raw UDP transport without TLS/REALITY relay-dial",
         ));
     }
-    let single_shard_reason = single_shard_reason(&config);
     if config.transport == crate::config::TransportMode::RawUdp
         && !is_relay_tls_or_reality
-        && (config.xdp || (config.shards > 1 && single_shard_reason.is_none()))
+        && (config.xdp || config.shards > 1)
     {
-        let shards = match single_shard_reason {
-            Some(reason) if config.shards > 1 => {
-                eprintln!("yipd: note: using one shard: {reason} does not work across shards");
-                1
-            }
-            _ => config.shards.max(1),
-        };
+        let shards = config.shards.max(1);
         if config.driver.as_deref() == Some("uring") && shards > 1 {
             eprintln!("yipd: note: driver 'uring' specified with shards > 1; io_uring operates in single-shard mode, using sharded epoll engine");
         }
@@ -135,9 +114,8 @@ pub fn run(config: Config) -> io::Result<()> {
     }
     if config.shards > 1 {
         eprintln!(
-            "yipd: note: shards={} falls back to single-shard event loop for {}",
-            config.shards,
-            single_shard_reason.unwrap_or("TLS/REALITY relay or non-raw transport")
+            "yipd: note: shards={} falls back to single-shard event loop for TLS/REALITY relay or non-raw transport",
+            config.shards
         );
     }
 
@@ -672,26 +650,6 @@ pub(crate) fn assign_mesh_ipv4(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn control_plane_features_run_on_one_shard() {
-        let base =
-            "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
-            local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
-            peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
-            peer_endpoint=127.0.0.1:51820\n\
-            listen=127.0.0.1:51821\ndevice=yip0\nshards=4\n";
-        let reason = |extra: &str| {
-            let config = Config::parse(&format!("{base}{extra}")).expect("valid config");
-            single_shard_reason(&config)
-        };
-        assert_eq!(reason(""), None);
-        assert_eq!(
-            reason("obf_psk=0404040404040404040404040404040404040404040404040404040404040404\n"),
-            Some("obf_psk")
-        );
-        assert_eq!(reason("rendezvous=127.0.0.1:51822\n"), Some("rendezvous"));
-    }
 
     #[test]
     fn pipeline_falls_back_for_control_plane_and_defense_features() {

@@ -463,11 +463,10 @@ pub(crate) fn tun_read_once(
     let n = unsafe { libc::read(tun_fd, buf.as_mut_ptr().cast(), buf.len()) };
     if n < 0 {
         let e = io::Error::last_os_error();
-        let raw = e.raw_os_error().unwrap_or(0);
-        if raw == libc::EWOULDBLOCK || raw == libc::EAGAIN {
+        if e.kind() == io::ErrorKind::WouldBlock {
             return Ok(TunRead::Dry);
         }
-        if raw == libc::EINTR {
+        if e.kind() == io::ErrorKind::Interrupted {
             return Ok(TunRead::Interrupted);
         }
         return Err(e);
@@ -2352,5 +2351,106 @@ mod tests {
                 libc::close(xsk_wr);
             }
         }
+    }
+
+    #[test]
+    fn tun_read_once_covers_eof_dry_err_and_early_stop() {
+        let mut fds = [0 as RawFd; 2];
+        // SAFETY: `fds` is a valid 2-element fd array.
+        let pipe_rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK) };
+        assert_eq!(pipe_rc, 0);
+        let (rd, wr) = (fds[0], fds[1]);
+        let mut buf = [0u8; 256];
+        let mut split_out = Vec::new();
+        let mut split_offs = Vec::new();
+        let mut ack = crate::ack_coalesce::AckCompressor::new();
+
+        // Dry (EAGAIN)
+        assert_eq!(
+            tun_read_once(
+                rd,
+                false,
+                &mut buf,
+                &mut split_out,
+                &mut split_offs,
+                &mut ack,
+                |_| true
+            )
+            .unwrap(),
+            TunRead::Dry
+        );
+
+        // Plain packet with emit returning false -> go &= false
+        // SAFETY: `b"abcd"` is a 4-byte live slice and `wr` is an open pipe write fd.
+        let wr_rc = unsafe { libc::write(wr, b"abcd".as_ptr().cast(), 4) };
+        assert_eq!(wr_rc, 4);
+        let mut called = 0;
+        assert_eq!(
+            tun_read_once(
+                rd,
+                false,
+                &mut buf,
+                &mut split_out,
+                &mut split_offs,
+                &mut ack,
+                |_| {
+                    called += 1;
+                    false
+                }
+            )
+            .unwrap(),
+            TunRead::Packets
+        );
+        assert_eq!(called, 1);
+
+        // vnet_hdr unparseable fallback with emit returning false
+        let frame = [0u8; crate::tun_offload::VNET_HDR_LEN + 4];
+        // SAFETY: `frame` is a live stack array and `wr` is an open pipe write fd.
+        let frame_rc = unsafe { libc::write(wr, frame.as_ptr().cast(), frame.len()) };
+        assert_eq!(frame_rc, frame.len() as isize);
+        assert_eq!(
+            tun_read_once(
+                rd,
+                true,
+                &mut buf,
+                &mut split_out,
+                &mut split_offs,
+                &mut ack,
+                |_| false
+            )
+            .unwrap(),
+            TunRead::Packets
+        );
+
+        // EOF
+        // SAFETY: `wr` is an open fd owned by this test.
+        unsafe { libc::close(wr) };
+        assert_eq!(
+            tun_read_once(
+                rd,
+                false,
+                &mut buf,
+                &mut split_out,
+                &mut split_offs,
+                &mut ack,
+                |_| true
+            )
+            .unwrap(),
+            TunRead::Eof
+        );
+        // SAFETY: `rd` is an open fd owned by this test.
+        unsafe { libc::close(rd) };
+
+        // Invalid fd -> Err
+        assert!(tun_read_once(
+            -1,
+            false,
+            &mut buf,
+            &mut split_out,
+            &mut split_offs,
+            &mut ack,
+            |_| true
+        )
+        .is_err());
     }
 }

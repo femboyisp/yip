@@ -55,8 +55,7 @@ const RECYCLE_CAP: usize = 512;
 const FB_CAP: usize = BATCH_PACKETS * 4;
 const UNSPECIFIED: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 
-static OVERSIZED_TUN_DROPS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static OVERSIZED_TUN_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn ring() -> (Tx, Rx) {
     spsc_pair::<Box<Batch>, SLOTS_PER_DIRECTION>()
@@ -428,9 +427,7 @@ impl Ordered {
                 },
             };
             while i < b.count {
-                if !self.tun.has_room()?
-                    || (self.fb.len() >= FB_CAP && self.out_stash.is_empty())
-                {
+                if !self.tun.has_room()? || (self.fb.len() >= FB_CAP && self.out_stash.is_empty()) {
                     self.in_cur = Some((b, i));
                     return Ok(any);
                 }
@@ -1737,5 +1734,195 @@ mod tests {
         );
         assert!(stopped.elapsed() <= Duration::from_secs(1));
         run.handle.join().expect("engine panicked").unwrap();
+    }
+
+    #[test]
+    fn pipeline_low_latency_echo_and_oversized_tun_drop() {
+        let rig = Rig::new();
+        let echo = Echo::new(rig.peer.local_addr().unwrap());
+        let run = start(pass_through(2), &rig, echo, Arc::default());
+
+        let t0 = Instant::now();
+        let mut got = Vec::new();
+        for i in 0..20usize {
+            let msg = payload(b'L', i);
+            rig.send_udp(&msg);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                got.clear();
+                rig.recv_tun(&mut got);
+                if let Some(pkt) = got.first() {
+                    assert_eq!(pkt.as_slice(), msg.as_slice());
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    panic!("timed out waiting for packet {i}");
+                }
+                std::thread::yield_now();
+            }
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "20 roundtrips took {:?}; busy/input_ready must wake without 10ms poll sleeps",
+            t0.elapsed()
+        );
+
+        run.stop.stop();
+        assert!(run.finished_within(Duration::from_secs(1)));
+        run.handle.join().expect("engine panicked").unwrap();
+
+        // TunOut::push drops oversized packets and counts them.
+        let (free_tx, _free_rx) = crate::spsc::spsc_pair::<Box<Batch>, SLOTS_PER_DIRECTION>();
+        let (back_tx, back_rx) = crate::spsc::spsc_pair::<Box<Batch>, SLOTS_PER_DIRECTION>();
+        let _ = back_tx.push(Batch::new());
+        let mut tun = TunOut {
+            cur: None,
+            stash: Vec::new(),
+            spill: Vec::new(),
+            spill_lens: Vec::new(),
+            spill_next: 0,
+            spill_off: 0,
+            to_writer: free_tx,
+            back: back_rx,
+            writer_wake: Waker::new().unwrap(),
+        };
+        let before = OVERSIZED_TUN_DROPS.load(std::sync::atomic::Ordering::Relaxed);
+        tun.push(&vec![1u8; MAX_WIRE_DATAGRAM]).unwrap();
+        assert_eq!(
+            OVERSIZED_TUN_DROPS.load(std::sync::atomic::Ordering::Relaxed),
+            before
+        );
+        tun.push(&vec![1u8; MAX_WIRE_DATAGRAM + 1]).unwrap();
+        assert_eq!(
+            OVERSIZED_TUN_DROPS.load(std::sync::atomic::Ordering::Relaxed),
+            before + 1
+        );
+        assert_eq!(FB_CAP, 256);
+    }
+
+    #[test]
+    fn ordered_input_ready_and_worker_for_and_drain_tun() {
+        // Test worker_for with 2 workers and input_ready on each ring.
+        let rig = Rig::new();
+        let mut d = Echo::new(rig.peer.local_addr().unwrap());
+        let (udp_in_tx, udp_in_rx) = crate::spsc::spsc_pair::<Box<Batch>, SLOTS_PER_DIRECTION>();
+        let (udp_free_tx, _udp_free_rx) =
+            crate::spsc::spsc_pair::<Box<Batch>, SLOTS_PER_DIRECTION>();
+        let (tun_in_tx, tun_in_rx) = crate::spsc::spsc_pair::<Box<Batch>, SLOTS_PER_DIRECTION>();
+        let (tun_free_tx, _tun_free_rx) =
+            crate::spsc::spsc_pair::<Box<Batch>, SLOTS_PER_DIRECTION>();
+        let (udp_out_tx, _udp_out_rx) = crate::spsc::spsc_pair::<Box<Batch>, SLOTS_PER_DIRECTION>();
+        let (udp_wr_tx, udp_wr_rx) = crate::spsc::spsc_pair::<Box<Batch>, SLOTS_PER_DIRECTION>();
+        let (tun_out_tx, tun_out_rx) = crate::spsc::spsc_pair::<Box<Batch>, SLOTS_PER_DIRECTION>();
+        let (tun_back_tx, tun_back_rx) =
+            crate::spsc::spsc_pair::<Box<Batch>, SLOTS_PER_DIRECTION>();
+
+        let (w0_in_tx, _w0_in_rx) = crate::spsc::spsc_pair::<Box<Batch>, SLOTS_PER_DIRECTION>();
+        let (w0_ib_tx, w0_ib_rx) = crate::spsc::spsc_pair::<Box<Batch>, SLOTS_PER_DIRECTION>();
+        let (w0_out_tx, _w0_out_rx) = crate::spsc::spsc_pair::<Box<Batch>, SLOTS_PER_DIRECTION>();
+        let (w0_ob_tx, w0_ob_rx) = crate::spsc::spsc_pair::<Box<Batch>, SLOTS_PER_DIRECTION>();
+        let (w1_in_tx, _w1_in_rx) = crate::spsc::spsc_pair::<Box<Batch>, SLOTS_PER_DIRECTION>();
+        let (_w1_ib_tx, w1_ib_rx) = crate::spsc::spsc_pair::<Box<Batch>, SLOTS_PER_DIRECTION>();
+        let (w1_out_tx, _w1_out_rx) = crate::spsc::spsc_pair::<Box<Batch>, SLOTS_PER_DIRECTION>();
+        let (_w1_ob_tx, w1_ob_rx) = crate::spsc::spsc_pair::<Box<Batch>, SLOTS_PER_DIRECTION>();
+
+        let wake = Waker::new().unwrap();
+        let mut ord = Ordered {
+            stop: Stop::new(),
+            wake: wake.clone(),
+            workers: vec![
+                WorkerEnds {
+                    inbound_to: w0_in_tx,
+                    inbound_back: w0_ib_rx,
+                    outbound_to: w0_out_tx,
+                    outbound_back: w0_ob_rx,
+                    wake: wake.clone(),
+                },
+                WorkerEnds {
+                    inbound_to: w1_in_tx,
+                    inbound_back: w1_ib_rx,
+                    outbound_to: w1_out_tx,
+                    outbound_back: w1_ob_rx,
+                    wake: wake.clone(),
+                },
+            ],
+            udp_in: udp_in_rx,
+            udp_free: udp_free_tx,
+            in_seq: 0,
+            tun_in: tun_in_rx,
+            tun_free: tun_free_tx,
+            out_order: InOrder::new(),
+            out_seq: 0,
+            udp_writer: udp_out_tx,
+            udp_writer_wake: wake.clone(),
+            udp_written: udp_wr_rx,
+            at_udp_writer: 0,
+            out_stash: Vec::new(),
+            pool: Vec::new(),
+            fb: Vec::new(),
+            in_order: InOrder::new(),
+            in_cur: None,
+            tun: TunOut {
+                cur: None,
+                stash: vec![Batch::new()],
+                spill: Vec::new(),
+                spill_lens: Vec::new(),
+                spill_next: 0,
+                spill_off: 0,
+                to_writer: tun_out_tx,
+                back: tun_back_rx,
+                writer_wake: wake,
+            },
+            tun_drained: Vec::new(),
+        };
+
+        assert_eq!(ord.worker_for(0), 0);
+        assert_eq!(ord.worker_for(1), 1);
+        assert!(!ord.input_ready());
+
+        assert!(udp_in_tx.push(Batch::new()).is_ok());
+        assert!(ord.input_ready());
+        let _ = ord.udp_in.pop();
+        assert!(!ord.input_ready());
+
+        assert!(tun_in_tx.push(Batch::new()).is_ok());
+        assert!(ord.input_ready());
+        let _ = ord.tun_in.pop();
+
+        assert!(udp_wr_tx.push(Batch::new()).is_ok());
+        assert!(ord.input_ready());
+        let _ = ord.udp_written.pop();
+
+        assert!(tun_back_tx.push(Batch::new()).is_ok());
+        assert!(ord.input_ready());
+        let _ = ord.tun.back.pop();
+
+        assert!(w0_ib_tx.push(Batch::new()).is_ok());
+        assert!(ord.input_ready());
+        let _ = ord.workers[0].inbound_back.pop();
+
+        assert!(w0_ob_tx.push(Batch::new()).is_ok());
+        assert!(ord.input_ready());
+        let _ = ord.workers[0].outbound_back.pop();
+        assert!(!ord.input_ready());
+
+        // FB_CAP pause in deliver_inbound.
+        let mut b = Batch::new();
+        b.seq = 0;
+        b.push(b"pkt", rig.peer.local_addr().unwrap());
+        assert!(ord.in_order.push(b).is_ok());
+        ord.fb.resize(
+            FB_CAP,
+            EgressDatagram {
+                fate: 0,
+                dst: rig.peer.local_addr().unwrap(),
+                bytes: Vec::new(),
+            },
+        );
+        assert!(!ord.deliver_inbound(&mut d, 0).unwrap());
+        ord.fb.clear();
+        assert!(ord.deliver_inbound(&mut d, 0).unwrap());
+        ord.tun.flush().unwrap();
+        assert!(tun_out_rx.pop().is_some());
     }
 }

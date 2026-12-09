@@ -104,3 +104,80 @@ pub(crate) fn spawn_worker(
         })
         .expect("spawn pipeline worker thread")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::batch::Batch;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct CountWork(Arc<AtomicUsize>);
+    impl StageWork for CountWork {
+        fn process(&self, _dir: Direction, _batch: &mut Batch) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn worker_processes_inbound_and_outbound_without_idle_sleep_and_stops() {
+        let (in_in_tx, in_in_rx) =
+            crate::spsc::spsc_pair::<Box<Batch>, { crate::pipeline::SLOTS_PER_DIRECTION }>();
+        let (in_out_tx, in_out_rx) =
+            crate::spsc::spsc_pair::<Box<Batch>, { crate::pipeline::SLOTS_PER_DIRECTION }>();
+        let (out_in_tx, out_in_rx) =
+            crate::spsc::spsc_pair::<Box<Batch>, { crate::pipeline::SLOTS_PER_DIRECTION }>();
+        let (out_out_tx, out_out_rx) =
+            crate::spsc::spsc_pair::<Box<Batch>, { crate::pipeline::SLOTS_PER_DIRECTION }>();
+        let own = Waker::new().unwrap();
+        let ordered = Waker::new().unwrap();
+        let stop = Stop::new();
+        let count = Arc::new(AtomicUsize::new(0));
+
+        let h = spawn_worker(
+            0,
+            Arc::new(CountWork(Arc::clone(&count))),
+            WorkerRings {
+                inbound_in: in_in_rx,
+                inbound_out: in_out_tx,
+                outbound_in: out_in_rx,
+                outbound_out: out_out_tx,
+            },
+            own.clone(),
+            ordered,
+            stop.clone(),
+        );
+
+        let t = Instant::now();
+        for seq in 0..8 {
+            assert!(in_in_tx.push(Batch::new()).is_ok());
+            own.wake();
+            assert!(out_in_tx.push(Batch::new()).is_ok());
+            own.wake();
+            let (mut got_in, mut got_out) = (false, false);
+            while !got_in || !got_out {
+                if !got_in && in_out_rx.pop().is_some() {
+                    got_in = true;
+                }
+                if !got_out && out_out_rx.pop().is_some() {
+                    got_out = true;
+                }
+                if t.elapsed() > Duration::from_secs(2) {
+                    panic!("worker stalled at seq {seq}");
+                }
+                std::thread::yield_now();
+            }
+        }
+        assert!(
+            t.elapsed() < Duration::from_millis(180),
+            "busy worker must not sleep WORKER_IDLE_MS"
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 16);
+
+        let t_stop = Instant::now();
+        stop.stop();
+        own.wake();
+        h.join().unwrap().unwrap();
+        assert!(t_stop.elapsed() < Duration::from_millis(150));
+    }
+}

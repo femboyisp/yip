@@ -219,7 +219,7 @@ impl PeerManager {
                     if let Some(&idx) = self.by_addr.get(&dst) {
                         return Some(idx);
                     }
-                    if self.membership.is_none() && self.peers.len() == 1 {
+                    if !self.has_membership && self.peers.len() == 1 {
                         return Some(0);
                     }
                     return None;
@@ -230,7 +230,7 @@ impl PeerManager {
                             return Some(idx);
                         }
                     }
-                    if (self.membership.is_none() || !self.route_table_v4.has_any_routes())
+                    if (!self.has_membership || !self.route_table_v4.has_any_routes())
                         && self.peers.len() == 1
                     {
                         return Some(0);
@@ -370,17 +370,22 @@ impl PeerManager {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "preopened worker result metadata"
+    )]
     pub(super) fn dispatch_preopened(
         &mut self,
         idx: usize,
         src: SocketAddr,
+        epoch: u64,
         counter: u64,
         class: yip_transport::FlowClass,
         plaintext: &[u8],
         now_ms: u64,
     ) -> DispatchOut<'_> {
         self.dispatch_opened(idx, src, |epochs| {
-            epochs.inbound_preopened_single_symbol(counter, class, plaintext, now_ms)
+            epochs.inbound_preopened_single_symbol(epoch, counter, class, plaintext, now_ms)
         })
     }
 

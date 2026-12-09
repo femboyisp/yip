@@ -661,7 +661,10 @@ mod tests {
         stop.stop();
         let t = Instant::now();
         p.wait_for(BATCH_PACKETS, &stop);
-        assert!(t.elapsed() < Duration::from_secs(1), "wait_for ignored stop");
+        assert!(
+            t.elapsed() < Duration::from_secs(1),
+            "wait_for ignored stop"
+        );
     }
 
     #[test]
@@ -1405,5 +1408,124 @@ mod tests {
             close(rd);
             close(wr);
         }
+    }
+
+    #[test]
+    fn pacer_idle_gap_rate_adaptation_and_delay_math() {
+        let t0 = Instant::now();
+        let mut p = Pacer::new(t0);
+        // Drain initial burst.
+        assert_eq!(p.delay(64, t0), Duration::ZERO);
+        // Advance past PACE_WINDOW with window_sent > 0 to adapt rate downward/upward.
+        let t1 = t0 + PACE_WINDOW + Duration::from_millis(5);
+        p.refill(t1);
+        let rate_after_active = p.rate;
+        assert!(rate_after_active < 10_000_000.0);
+        assert!(p.per_ns > 0.0 && p.per_ns < 1.0);
+
+        // Advance past PACE_IDLE_GAP with window_sent == 0: rate must be preserved.
+        let t2 = t1 + PACE_IDLE_GAP + Duration::from_millis(5);
+        p.refill(t2);
+        assert_eq!(p.rate, rate_after_active);
+        assert_eq!(p.window_start, t2);
+
+        // Drain burst, refill a small 2us slice: tokens must be > 0 and < PACE_BURST.
+        assert_eq!(p.delay(64, t2), Duration::ZERO);
+        let t3 = t2 + Duration::from_micros(2);
+        p.refill(t3);
+        assert!(
+            p.tokens > 0.0 && p.tokens < PACE_BURST,
+            "tokens={}",
+            p.tokens
+        );
+        let tok_before = p.tokens;
+        let d = p.delay(10, t3);
+        assert!(d > Duration::ZERO);
+        assert!(
+            d < Duration::from_nanos((10.0 / p.per_ns).ceil() as u64),
+            "delay {d:?} must subtract existing tokens ({tok_before})"
+        );
+
+        // wait_for must actually sleep when tokens are depleted.
+        let stop = Stop::new();
+        let w_start = Instant::now();
+        p.wait_for(64, &stop);
+        assert!(w_start.elapsed() >= Duration::from_micros(100));
+    }
+
+    #[test]
+    fn udp_writer_chunks_over_batch_packets_and_write_frame_paths() {
+        use std::net::UdpSocket;
+        let rx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dst = rx_sock.local_addr().unwrap();
+        rx_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let tx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+        let (in_tx, in_rx) =
+            crate::spsc::spsc_pair::<Box<Batch>, { super::super::SLOTS_PER_DIRECTION }>();
+        let (free_tx, free_rx) =
+            crate::spsc::spsc_pair::<Box<Batch>, { super::super::SLOTS_PER_DIRECTION }>();
+        let wake = Waker::new().unwrap();
+        let back = Waker::new().unwrap();
+        let stop = Stop::new();
+        let h = spawn_udp_writer(
+            tx_sock.as_raw_fd(),
+            in_rx,
+            free_tx,
+            wake.clone(),
+            back,
+            stop.clone(),
+        );
+
+        let mut b = Batch::new();
+        let total = BATCH_PACKETS + 10;
+        for i in 0..total {
+            b.egress.push(EgressDatagram {
+                fate: i as u16 + 1,
+                dst,
+                bytes: vec![i as u8; 32],
+            });
+        }
+        assert!(in_tx.push(b).is_ok());
+        wake.wake();
+
+        let mut buf = [0u8; 64];
+        for i in 0..total {
+            let n = rx_sock.recv(&mut buf).unwrap();
+            assert_eq!(n, 32);
+            assert_eq!(buf[0], i as u8);
+        }
+        assert!(slots_returned(&free_rx, 1));
+        stop.stop();
+        wake.wake();
+        join_within(h, Duration::from_secs(1)).unwrap();
+
+        // write_frame: empty frame, invalid fd, and EAGAIN + stop on full pipe.
+        assert!(write_frame(-1, &[], &stop).unwrap());
+        assert!(write_frame(-1, b"abc", &stop).unwrap());
+
+        let (rd, wr) = pipe();
+        let stop2 = Stop::new();
+        let big = vec![0x55u8; 4096];
+        loop {
+            // SAFETY: `big` is a live buffer of 4096 bytes and `wr` is an open nonblocking pipe fd.
+            let rc = unsafe { libc::write(wr, big.as_ptr().cast(), big.len()) };
+            if rc < 0 {
+                break;
+            }
+        }
+        stop2.stop();
+        assert!(!write_frame(wr, b"more", &stop2).unwrap());
+        close(rd);
+        close(wr);
+
+        // Backoff + poll_fd smoke.
+        let mut bo = Backoff::new();
+        for _ in 0..=SPINS {
+            bo.snooze();
+        }
+        assert!(poll_fd(-1, libc::POLLIN, 1).is_ok());
     }
 }

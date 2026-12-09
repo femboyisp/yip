@@ -1569,6 +1569,21 @@ impl Config {
             None
         };
 
+        let resolved_shards = shards.unwrap_or_else(|| {
+            if peers.len() > 1 || cert.is_some() {
+                std::thread::available_parallelism()
+                    .map(|p| p.get().min(8))
+                    .unwrap_or(1)
+            } else {
+                1
+            }
+        });
+        let resolved_crypto_workers = if resolved_shards > 1 {
+            0
+        } else {
+            crypto_workers.unwrap_or(0)
+        };
+
         Ok(Config {
             local_private: local_private.ok_or_else(|| missing("local_private"))?,
             local_public: local_public.ok_or_else(|| missing("local_public"))?,
@@ -1589,9 +1604,9 @@ impl Config {
             traffic_defense,
             transport,
             tls_sni: tls_sni.unwrap_or_else(|| DEFAULT_TLS_SNI.to_owned()),
-            shards: shards.unwrap_or(1),
+            shards: resolved_shards,
             shard_cpu_offset,
-            crypto_workers: crypto_workers.unwrap_or(0),
+            crypto_workers: resolved_crypto_workers,
             pipeline,
             pipeline_workers: pipeline_workers.unwrap_or_else(auto_pipeline_workers),
             control_socket,
@@ -1785,6 +1800,32 @@ mod tests {
         let text_threads_auto = format!("{base}threads=auto\n");
         let c_threads_auto = Config::parse(&text_threads_auto).unwrap();
         assert!(c_threads_auto.shards >= 1 && c_threads_auto.shards <= 8);
+    }
+
+    #[test]
+    fn multi_peer_defaults_shards_auto_and_zeroes_crypto_workers() {
+        let base = "device=yip0\nlisten=0.0.0.0:443\n\
+                    local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
+                    local_public=00000000000000000000000000000000000000000000000000000000000000aa\n";
+        let peer1 =
+            "[peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000bb\n";
+        let peer2 =
+            "[peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000cc\n";
+
+        let c_single = Config::parse(&format!("{base}crypto_workers=2\n{peer1}")).unwrap();
+        assert_eq!(c_single.peers.len(), 1);
+        assert_eq!(c_single.shards, 1);
+        assert_eq!(c_single.crypto_workers, 2);
+
+        let c_multi = Config::parse(&format!("{base}crypto_workers=2\n{peer1}{peer2}")).unwrap();
+        assert_eq!(c_multi.peers.len(), 2);
+        let expected_auto = std::thread::available_parallelism()
+            .map(|p| p.get().min(8))
+            .unwrap_or(1);
+        assert_eq!(c_multi.shards, expected_auto);
+        if c_multi.shards > 1 {
+            assert_eq!(c_multi.crypto_workers, 0);
+        }
     }
 
     #[test]

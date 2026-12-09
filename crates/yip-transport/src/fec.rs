@@ -2506,4 +2506,19 @@ mod tests {
             "pool must not exceed capacity 2 when already full"
         );
     }
+
+    #[test]
+    fn encode_with_id_arena_encodes_with_explicit_id() {
+        let mut arena = FecScratchArena::new();
+        let params = crate::FlowParams {
+            symbol_size: 64,
+            initial_repair_ratio: 0.0,
+            deadline: std::time::Duration::from_millis(10),
+            arq: false,
+        };
+        let syms = FecEncoder::encode_with_id_arena(b"hello world", params, 42, 1, &mut arena);
+        assert_eq!(syms.len(), 2);
+        assert_eq!(syms[0].object_id, 42);
+        assert_eq!(syms[0].data.as_slice(), b"hello world");
+    }
 }

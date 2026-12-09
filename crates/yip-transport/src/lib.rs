@@ -420,6 +420,12 @@ impl Transport {
         self.controllers[class_index(class)].observe_loss(loss);
     }
 
+    /// Carry adaptive FEC/loss controller state from a superseded epoch
+    /// (`rekey`) so the new epoch keeps the measured path loss and ratio.
+    pub fn adopt_controllers_from(&mut self, old: &Self) {
+        self.controllers = old.controllers.clone();
+    }
+
     /// Current repair ratio for the `Bulk` class controller.
     ///
     /// Useful for diagnostics: on a clean link this decays to 0.0 (ARQ bypass
@@ -1016,5 +1022,25 @@ mod tests {
             "encode_scratch_with_class must produce symbols"
         );
         assert_eq!(syms_explicit.len(), 4);
+    }
+
+    #[test]
+    fn is_single_symbol_size_boundaries_and_adopt_controllers() {
+        let mut t1 = Transport::new(vec![], 1200);
+        let sym = u32::from(t1.params_for(FlowClass::Bulk).symbol_size);
+        assert!(!t1.is_single_symbol_size(0, FlowClass::Bulk));
+        assert!(t1.is_single_symbol_size(1, FlowClass::Bulk));
+        assert!(t1.is_single_symbol_size(sym, FlowClass::Bulk));
+        assert!(!t1.is_single_symbol_size(sym + 1, FlowClass::Bulk));
+
+        for _ in 0..10 {
+            t1.observe_loss(FlowClass::Bulk, 0.15);
+        }
+        let ratio = t1.bulk_repair_ratio();
+        assert!(ratio > 0.0);
+        let mut t2 = Transport::new(vec![], 1200);
+        assert!((t2.bulk_repair_ratio() - ratio).abs() > 1e-4);
+        t2.adopt_controllers_from(&t1);
+        assert!((t2.bulk_repair_ratio() - ratio).abs() < 1e-6);
     }
 }

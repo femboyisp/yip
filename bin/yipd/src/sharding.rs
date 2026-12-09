@@ -257,6 +257,8 @@ pub struct SessionEpochMsg {
     pub confirmed: bool,
     /// Replay window of the epoch, shared by all shards.
     pub replay: yip_crypto::SharedReplay,
+    /// Whether this peer is currently routed through the rendezvous relay.
+    pub relay: bool,
 }
 
 impl PartialEq for SessionEpochMsg {
@@ -268,6 +270,7 @@ impl PartialEq for SessionEpochMsg {
             && self.hp_key == other.hp_key
             && self.endpoint == other.endpoint
             && self.confirmed == other.confirmed
+            && self.relay == other.relay
             && self.replay.same_window(&other.replay)
     }
 }
@@ -662,6 +665,7 @@ fn dst_for_packet(pkt: &[u8], is_tap: bool) -> Option<Ipv6Addr> {
 fn create_peer_manager(
     config: &Config,
     peers: &[crate::config::PeerConfig],
+    shard_id: usize,
 ) -> io::Result<crate::peer_manager::PeerManager> {
     let rendezvous: Option<Box<dyn crate::rendezvous::Rendezvous>> = match &config.rendezvous {
         None => None,
@@ -738,19 +742,33 @@ fn create_peer_manager(
         Some(crate::config::Rendezvous::Tls { .. } | crate::config::Rendezvous::Reality { .. })
     );
 
+    let rdv_server_addr = rendezvous.as_ref().map(|r| r.server_addr());
+    let has_membership = membership.is_some();
+    let shard_rendezvous = if shard_id == 0 { rendezvous } else { None };
+    let shard_membership = if shard_id == 0 { membership } else { None };
+
     let mut manager = crate::peer_manager::PeerManager::new(
         config.local_private,
         config.local_public,
         peers,
         config.device_kind,
-        rendezvous,
-        membership,
+        shard_rendezvous,
+        shard_membership,
         relay_only,
     );
+    manager.set_rdv_server_addr(rdv_server_addr);
+    manager.set_has_membership(has_membership);
     if let Some(allow) = config.allow_plaintext_gossip {
         manager.allow_plaintext_gossip = allow;
     }
     manager.set_obf_psk(config.obf_psk);
+    if !config.peer_allowed_ips.is_empty() {
+        manager.set_peer_allowed_ips(config.peer_allowed_ips.clone());
+    }
+    let local_ipv4 = config
+        .node_ipv4
+        .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
+    manager.set_local_ipv4(local_ipv4);
     manager.set_cover_traffic_ms(config.cover_traffic_ms);
     manager.set_traffic_defense(config.traffic_defense.clone());
     manager.set_config_path(config.config_path.clone());
@@ -808,6 +826,16 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
 
     let local_addr = crate::addr::node_addr(&config.local_public);
     crate::tunnel::assign_mesh_address(&config.device, local_addr);
+    let local_ipv4 = config
+        .node_ipv4
+        .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
+    let mut extra_v4_routes = Vec::new();
+    for cidrs in config.peer_allowed_ips.values() {
+        extra_v4_routes.extend(cidrs.iter().copied());
+    }
+    if local_ipv4.is_some() || !extra_v4_routes.is_empty() {
+        crate::tunnel::assign_mesh_ipv4(&config.device, local_ipv4, &extra_v4_routes);
+    }
 
     let mut sockets =
         crate::port::bind_udp_reuseport(config.listen, config.listen_port_auto, num_shards)?;
@@ -964,7 +992,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     );
                 }
 
-                let mut manager = create_peer_manager(&cfg, &peers)?;
+                let mut manager = create_peer_manager(&cfg, &peers, shard_id)?;
                 manager.set_num_shards(num_shards);
                 manager.set_shard_id(shard_id);
                 manager.set_listen_port(cfg.listen.port());
@@ -1108,8 +1136,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             let dg = &rx_datagrams[i];
                                             let payload = &rx_buffers[i][..dg.len];
 
-                                            let is_peer_control = is_peer_control(payload);
-                                            if shard_id != 0 && is_peer_control {
+                                            if shard_id != 0
+                                                && manager.is_shard0_control_datagram(dg.src, payload)
+                                            {
                                                 if let Some(Some(ref tx)) = tx_channels.first() {
                                                     push_spsc(
                                                         tx,
@@ -1168,8 +1197,10 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     if (desc.len as usize) <= s.chunk_size() {
                                         let payload =
                                             s.chunk_slice(desc.addr, desc.len as usize);
-                                        let is_peer_control = is_peer_control(payload);
-                                        if shard_id != 0 && is_peer_control {
+                                        if shard_id != 0
+                                            && manager
+                                                .is_shard0_control_datagram(cfg.listen, payload)
+                                        {
                                             if let Some(Some(ref tx)) = tx_channels.first() {
                                                 push_spsc(
                                                     tx,

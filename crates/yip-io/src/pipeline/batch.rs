@@ -144,5 +144,18 @@ mod tests {
         assert!(again.is_empty());
         assert_eq!(again.as_ptr(), ptr);
         assert_eq!(again.capacity(), cap);
+        assert!(b.take_spare().is_none());
+
+        b.egress.push(EgressDatagram {
+            fate: 0,
+            dst: SRC,
+            bytes: again,
+        });
+        b.clear();
+        let taken = b.take_spare();
+        assert!(taken.is_some());
+        assert!(format!("{b:?}").contains("Batch"));
+        assert!(b.push(&[1u8; MAX_WIRE_DATAGRAM], SRC));
+        assert!(!b.push(&[1u8; MAX_WIRE_DATAGRAM + 1], SRC));
     }
 }

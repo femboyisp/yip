@@ -481,6 +481,9 @@ pub struct PeerManager {
     /// (direct-only) deployment. When `None`, `on_udp`/`on_tun`/`tick` never
     /// consult the path SM and behave byte-identically to 2a.
     rendezvous: Option<Box<dyn Rendezvous>>,
+    /// Rendezvous server address (kept on worker shards so they can forward
+    /// rendezvous replies to shard 0 and wrap relayed egress).
+    rdv_server_addr: Option<SocketAddr>,
     /// The mesh membership directory (2c), or `None` for a pure-2a/2b
     /// deployment. When `None`, every membership branch is skipped and the
     /// manager behaves byte-identically to 2a/2b: no cert is presented or
@@ -537,6 +540,9 @@ pub struct PeerManager {
     /// for Data/Control/Gossip. Set once, before the event loop starts (see
     /// [`PeerManager::set_obf_psk`]).
     obf_key: Option<[u8; 16]>,
+    /// Whether mesh membership/discovery is configured (true on all shards when
+    /// enabled, even though `membership` itself only lives on shard 0).
+    has_membership: bool,
     /// Roaming-trial budget window for obfuscated ingress from unknown
     /// sources (see `obf::ROAM_TRIAL_KEYS_PER_SEC`).
     roam_window_start_ms: u64,
@@ -792,6 +798,8 @@ impl PeerManager {
             server_retries_in_window: 0,
             lookup_cursor: 0,
             lookup_refused_at: None,
+            rdv_server_addr: rendezvous.as_ref().map(|r| r.server_addr()),
+            has_membership: membership.is_some(),
             rendezvous,
             membership,
             local_node_id: node_id(&local_pub),
@@ -971,6 +979,44 @@ impl PeerManager {
     /// argument since no handshake can complete before the loop starts.
     pub fn set_obf_psk(&mut self, obf_psk: Option<[u8; 32]>) {
         self.obf_key = obf_psk.map(|p| yip_obf::derive_key(&p));
+    }
+
+    /// Record the rendezvous server address (used on worker shards where
+    /// `self.rendezvous` is `None`).
+    pub fn set_rdv_server_addr(&mut self, addr: Option<SocketAddr>) {
+        if addr.is_some() {
+            self.rdv_server_addr = addr;
+        }
+    }
+
+    /// Record whether mesh membership/discovery is enabled (even on worker shards
+    /// where `membership` itself is `None`).
+    pub fn set_has_membership(&mut self, has: bool) {
+        self.has_membership = has;
+    }
+
+    /// Whether an inbound UDP datagram received on a worker shard (`shard_id != 0`)
+    /// must be forwarded to shard 0 (handshakes, gossip, encrypted control,
+    /// or rendezvous server traffic — including when `obf_psk` is active).
+    pub fn is_shard0_control_datagram(&self, src: SocketAddr, dg: &[u8]) -> bool {
+        if self.rdv_server_addr == Some(src) {
+            return true;
+        }
+        let Some(net_key) = self.obf_key else {
+            return crate::sharding::is_peer_control(dg);
+        };
+        if let Some((ptype, _)) = yip_obf::deobfuscate(&net_key, dg) {
+            return crate::sharding::is_peer_control(&[ptype]);
+        }
+        if let Some(idx) = self.route_data(src, dg) {
+            if let Some(sess_key) = self.peers[idx].session_obf_key {
+                if let Some((ptype, _)) = yip_obf::deobfuscate(&sess_key, dg) {
+                    return ptype == PacketType::EncryptedControl as u8
+                        || ptype == PacketType::Gossip as u8;
+                }
+            }
+        }
+        false
     }
 
     /// Enable (or disable) opt-in idle cover traffic (3b Task 4) from the
@@ -1859,9 +1905,10 @@ impl PeerManager {
     /// peer is known to have switched to it.
     pub(crate) fn record_next_epoch(&mut self, idx: usize) {
         let peer = &mut self.peers[idx];
+        let relay = peer.relay;
         if let PeerSessionState::Established(ref mut epochs) = peer.state {
             if let Some(next) = epochs.next_mut() {
-                let msg = epoch_msg(peer.pubkey, next, peer.endpoint, false);
+                let msg = epoch_msg(peer.pubkey, next, peer.endpoint, false, relay);
                 self.new_epochs.push(msg);
             }
         }
@@ -1895,6 +1942,7 @@ impl PeerManager {
             msg.endpoint,
             now_ms,
             msg.confirmed,
+            msg.relay,
         );
     }
 
@@ -1956,6 +2004,7 @@ impl PeerManager {
     pub(crate) fn record_new_epoch(&mut self, idx: usize) {
         let peer_pk = self.peers[idx].pubkey;
         let endpoint = self.peers[idx].endpoint;
+        let relay = self.peers[idx].relay;
         if let PeerSessionState::Established(ref mut epochs) = self.peers[idx].state {
             if self.num_shards > 1 {
                 let _ = epochs
@@ -1966,7 +2015,7 @@ impl PeerManager {
                     .current_mut()
                     .set_shard(self.shard_id, self.num_shards);
             }
-            let msg = epoch_msg(peer_pk, epochs.current_mut(), endpoint, true);
+            let msg = epoch_msg(peer_pk, epochs.current_mut(), endpoint, true, relay);
             self.new_epochs.push(msg);
         }
         if self.traffic_defense.daita_profile != yip_obf::DaitaProfile::Off {
@@ -2017,7 +2066,7 @@ impl PeerManager {
         endpoint: Option<SocketAddr>,
         now_ms: u64,
     ) {
-        self.install_epoch(peer_pk, established, endpoint, now_ms, true);
+        self.install_epoch(peer_pk, established, endpoint, now_ms, true, false);
     }
 
     fn install_epoch(
@@ -2027,6 +2076,7 @@ impl PeerManager {
         endpoint: Option<SocketAddr>,
         now_ms: u64,
         confirmed: bool,
+        relay: bool,
     ) {
         let idx = match self.index_of_pubkey(peer_pk) {
             Some(i) => i,
@@ -2071,8 +2121,14 @@ impl PeerManager {
         let addr = node_addr(peer_pk);
         self.by_addr.insert(addr, idx);
         self.peers[idx].session_obf_key = sess_obf;
-        self.peers[idx].path.committed(PathKind::Direct);
-        self.peers[idx].path_kind = Some(PathKind::Direct);
+        self.peers[idx].relay = relay;
+        let path_kind = if relay {
+            PathKind::Relayed
+        } else {
+            PathKind::Direct
+        };
+        self.peers[idx].path.committed(path_kind);
+        self.peers[idx].path_kind = Some(path_kind);
         let fec_config = self.fec_config;
         if let PeerSessionState::Established(ref mut epochs) = self.peers[idx].state {
             if confirmed {
@@ -2768,10 +2824,12 @@ impl Dispatch for PeerManager {
             let PeerSessionState::Established(epochs) = &self.peers[peer_idx].state else {
                 continue;
             };
+            let epoch = epochs.epoch();
             let (codec, recv_cipher, recv_phase, sizes) = epochs.current().inbound_worker_keys();
             work.inbound.push(InboundWorkItem {
                 buf_idx: i,
                 peer_idx,
+                epoch,
                 codec,
                 recv_cipher,
                 recv_phase,
@@ -2805,20 +2863,22 @@ impl Dispatch for PeerManager {
                     .and_then(|item| match item.result {
                         InboundResult::Opened {
                             peer_idx,
+                            epoch,
                             counter,
                             class,
                             pt_len,
-                        } => Some((peer_idx, counter, class, pt_len)),
+                        } => Some((peer_idx, epoch, counter, class, pt_len)),
                         InboundResult::Fallback => None,
                     })
             });
 
-        if let Some((peer_idx, counter, class, pt_len)) = preopened {
+        if let Some((peer_idx, epoch, counter, class, pt_len)) = preopened {
             self.peers[peer_idx].last_activity_ms = now_ms;
             self.wake_peer(peer_idx);
             let disp = self.dispatch_preopened(
                 peer_idx,
                 src,
+                epoch,
                 counter,
                 class,
                 &batch.bufs[index][..pt_len],
@@ -2874,13 +2934,12 @@ impl Dispatch for PeerManager {
                     }
                 }
                 if let Some(idx) = self.route_tun_index(inner) {
-                    let can_offload = matches!(
-                        self.peers[idx].state,
-                        PeerSessionState::Established(_)
-                    ) && !self.peers[idx].relay
-                        && self.peers[idx].daita_engine.is_none()
-                        && self.obf_key.is_none()
-                        && self.crypto_workers == 0;
+                    let can_offload =
+                        matches!(self.peers[idx].state, PeerSessionState::Established(_))
+                            && !self.peers[idx].relay
+                            && self.peers[idx].daita_engine.is_none()
+                            && self.obf_key.is_none()
+                            && self.crypto_workers == 0;
                     if can_offload {
                         self.split_tunnel.record_routed(inner.len() as u64);
                         self.metrics
@@ -2964,7 +3023,11 @@ impl PeerManager {
         // unwrap it before handing the plaintext `yip_rendezvous::Message`
         // bytes to `on_rdv`, then wrap only the peer-directed egress it
         // yields. Wrong key / wrong ptype ⇒ drop (fail-closed), never a panic.
-        let server = self.rendezvous.as_ref().map(|r| r.server_addr());
+        let server = self
+            .rendezvous
+            .as_ref()
+            .map(|r| r.server_addr())
+            .or(self.rdv_server_addr);
         if Some(src) == server {
             let Some(key) = self.obf_key else {
                 return DispatchOut::None;
@@ -4105,6 +4168,7 @@ fn epoch_msg(
     dp: &mut DataPlane,
     endpoint: Option<SocketAddr>,
     confirmed: bool,
+    relay: bool,
 ) -> crate::sharding::SessionEpochMsg {
     // The raw keys are the epoch's first; they are erased at its first step.
     debug_assert!(
@@ -4119,6 +4183,7 @@ fn epoch_msg(
         hp_key: *dp.hp_key(),
         endpoint,
         confirmed,
+        relay,
         replay: dp.session_mut().share_replay(),
     }
 }
