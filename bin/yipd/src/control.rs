@@ -282,7 +282,10 @@ pub struct ControlHandle {
     _worker: JoinHandle<()>,
     socket_path: PathBuf,
     metrics: MetricsSlot,
-    roles: ControlRolesSpec,
+    /// The roles the socket was bound with, resolved, and how to resolve
+    /// a new spec the same way.
+    roles: std::sync::Arc<ControlRoles>,
+    access: SocketAccess,
 }
 
 /// What the connection threads share to build telemetry frames without
@@ -390,13 +393,16 @@ impl ControlHandle {
         // mode, even for a moment before the chmod below.
         let listener = yip_io::with_umask(0o177, || UnixListener::bind(&path))?;
         listener.set_nonblocking(false)?;
+        // What was bound, so nothing put in its place (a symlink, another
+        // file) is chowned or chmodded below.
+        let bound = socket_identity(&path)?;
 
         let control_gid = access.group.as_deref().and_then(|name| {
             let Some(gid) = lookup_group_gid(name) else {
                 eprintln!("yipd: control: no group `{name}`: the socket is for root and the daemon's user only");
                 return None;
             };
-            match std::os::unix::fs::chown(&path, None, Some(gid)) {
+            match std::os::unix::fs::lchown(&path, None, Some(gid)) {
                 Ok(()) => Some(gid),
                 Err(e) => {
                     eprintln!(
@@ -407,12 +413,12 @@ impl ControlHandle {
                 }
             }
         });
-        let roles_spec = roles.clone();
         let (roles, warnings) = ControlRoles::resolve_reporting(roles, access);
         for warning in warnings {
             eprintln!("yipd: control: {warning}");
         }
         let roles = std::sync::Arc::new(roles);
+        let listener_roles = roles.clone();
         let mode = match (access.mode, control_gid) {
             (Some(mode), Some(_)) => mode,
             // Without the control group, owner-only whatever was asked.
@@ -420,6 +426,12 @@ impl ControlHandle {
             (None, Some(_)) => 0o660,
             (None, None) => 0o600,
         };
+        if socket_identity(&path)? != bound {
+            return Err(std::io::Error::other(format!(
+                "{} was replaced while yipd set it up",
+                path.display()
+            )));
+        }
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
 
         let (tx, rx) = channel();
@@ -430,7 +442,7 @@ impl ControlHandle {
         let worker = thread::Builder::new()
             .name("yipd-control".into())
             .spawn(move || {
-                run_listener(listener, tx, roles, listener_metrics);
+                run_listener(listener, tx, listener_roles, listener_metrics);
             })?;
 
         Ok(Self {
@@ -438,13 +450,16 @@ impl ControlHandle {
             _worker: worker,
             socket_path,
             metrics,
-            roles: roles_spec,
+            roles,
+            access: access.clone(),
         })
     }
 
-    /// The roles the socket was bound with; `reload` cannot change them.
-    pub fn roles(&self) -> &ControlRolesSpec {
-        &self.roles
+    /// Whether `spec` would give anyone a different role than the socket
+    /// was bound with; `reload` cannot change them. Compared once resolved,
+    /// so reordering the entries or naming a group by its gid is no change.
+    pub fn changes_roles(&self, spec: &ControlRolesSpec) -> bool {
+        ControlRoles::resolve(spec, &self.access) != *self.roles
     }
 
     /// Try to receive the next pending control request without blocking.
@@ -485,22 +500,24 @@ impl Drop for ControlHandle {
     }
 }
 
+/// The device and inode of the socket at `path`, without following a
+/// symlink; an error if it is not a socket.
+fn socket_identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_socket() {
+        return Err(std::io::Error::other(format!(
+            "{} is not the socket yipd bound",
+            path.display()
+        )));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// The gid of group `group_name`, through the system's group database.
 #[cfg(unix)]
 pub(crate) fn lookup_group_gid(group_name: &str) -> Option<u32> {
-    let content = std::fs::read_to_string("/etc/group").ok()?;
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.split(':');
-        if let (Some(name), Some(_), Some(gid_str)) = (parts.next(), parts.next(), parts.next()) {
-            if name == group_name {
-                return gid_str.parse::<u32>().ok();
-            }
-        }
-    }
-    None
+    yip_io::group_gid(group_name)
 }
 
 /// Maximum concurrent active control client connections.
@@ -553,6 +570,10 @@ impl Principals {
             if !found {
                 missing.push(p);
             }
+        }
+        for ids in [&mut out.uids, &mut out.gids] {
+            ids.sort_unstable();
+            ids.dedup();
         }
         (out, missing)
     }
@@ -640,14 +661,9 @@ impl ControlRoles {
     }
 }
 
-/// The uid of user `name`, from `/etc/passwd`.
+/// The uid of user `name`, through the system's user database.
 fn lookup_user_uid(name: &str) -> Option<u32> {
-    let content = std::fs::read_to_string("/etc/passwd").ok()?;
-    content.lines().find_map(|line| {
-        let mut parts = line.split(':');
-        let (user, _, uid) = (parts.next()?, parts.next()?, parts.next()?);
-        (user == name).then(|| uid.parse().ok()).flatten()
-    })
+    yip_io::user_uid(name)
 }
 
 /// The command's wire name (`add_peer`, ...), for messages.
@@ -875,8 +891,8 @@ fn handle_client(
             break;
         }
         if let Some(frame) = session.frame_if_due(Instant::now()) {
-            if writer
-                .write_all(&frame)
+            if frame
+                .write_to(&mut writer)
                 .and_then(|()| writer.flush())
                 .is_err()
             {
@@ -973,7 +989,7 @@ impl Session {
     fn subscribe(&mut self, interval_ms: u64, peers: bool) -> Result<(), Refusal> {
         if self.version < 1 {
             return Err((
-                ErrorCode::InvalidRequest,
+                ErrorCode::UnsupportedVersion,
                 "`subscribe` needs protocol version 1: send `hello` first".into(),
             ));
         }
@@ -1001,7 +1017,7 @@ impl Session {
     /// [`TelemetrySource`]); `peers` goes out only when the daemon has
     /// refreshed it since this subscriber's last frame. `None` until the
     /// event loop has run.
-    fn frame_if_due(&mut self, now: Instant) -> Option<Vec<u8>> {
+    fn frame_if_due(&mut self, now: Instant) -> Option<Frame> {
         let sub = self.subscription.as_mut()?;
         if now < sub.next {
             return None;
@@ -1009,21 +1025,60 @@ impl Session {
         sub.next = (sub.next + sub.interval).max(now + sub.interval / 2);
         let (snapshot, peers_gen, peers) = self.metrics.parts(now)?;
         let send_peers = sub.peers && sub.peers_gen != Some(peers_gen);
-        let mut line =
-            Vec::with_capacity(snapshot.len() + if send_peers { peers.len() } else { 0 } + 64);
-        let _ = write!(
-            line,
-            r#"{{"ok":true,"telemetry":{{"seq":{},"snapshot":{snapshot}"#,
-            sub.seq
-        );
         if send_peers {
-            line.extend_from_slice(br#","peers":"#);
-            line.extend_from_slice(peers.as_bytes());
             sub.peers_gen = Some(peers_gen);
         }
-        line.extend_from_slice(b"}}\n");
+        let frame = Frame {
+            head: format!(r#"{{"ok":true,"telemetry":{{"seq":{},"snapshot":"#, sub.seq),
+            snapshot,
+            peers: send_peers.then_some(peers),
+        };
         sub.seq += 1;
-        Some(line)
+        Some(frame)
+    }
+}
+
+/// One telemetry frame, as its pieces: the shared snapshot and peers are
+/// written from where they are, not copied per subscriber.
+struct Frame {
+    head: String,
+    snapshot: std::sync::Arc<str>,
+    peers: Option<std::sync::Arc<str>>,
+}
+
+impl Frame {
+    fn slices(&self) -> Vec<std::io::IoSlice<'_>> {
+        use std::io::IoSlice;
+        let mut out = vec![
+            IoSlice::new(self.head.as_bytes()),
+            IoSlice::new(self.snapshot.as_bytes()),
+        ];
+        if let Some(peers) = &self.peers {
+            out.push(IoSlice::new(br#","peers":"#));
+            out.push(IoSlice::new(peers.as_bytes()));
+        }
+        out.push(IoSlice::new(b"}}\n"));
+        out
+    }
+
+    /// Write the whole frame with as few calls as the socket allows.
+    fn write_to(&self, w: &mut impl Write) -> std::io::Result<()> {
+        let mut slices = self.slices();
+        let mut rest = &mut slices[..];
+        while !rest.is_empty() {
+            match w.write_vectored(rest) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => std::io::IoSlice::advance_slices(&mut rest, n),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> Vec<u8> {
+        self.slices().iter().flat_map(|s| s.to_vec()).collect()
     }
 }
 
@@ -1041,17 +1096,15 @@ fn parse_command(line: &str) -> Result<ControlCmd, Refusal> {
             "a request is a JSON object with a string `cmd`".into(),
         ));
     };
+    if !yip_proto::control::COMMAND_NAMES.contains(&name) {
+        return Err((
+            ErrorCode::UnknownCommand,
+            format!("unknown command `{name}`"),
+        ));
+    }
     let name = name.to_string();
-    serde_json::from_value(value).map_err(|e| {
-        if e.to_string().starts_with("unknown variant") {
-            (
-                ErrorCode::UnknownCommand,
-                format!("unknown command `{name}`"),
-            )
-        } else {
-            (ErrorCode::InvalidRequest, format!("invalid `{name}`: {e}"))
-        }
-    })
+    serde_json::from_value(value)
+        .map_err(|e| (ErrorCode::InvalidRequest, format!("invalid `{name}`: {e}")))
 }
 
 /// Whether a peer granted `grant`, on protocol `version`, may run `cmd`:
@@ -3011,6 +3064,12 @@ pub fn run_cli_reload(
     custom_path: Option<&str>,
     json: bool,
 ) -> std::io::Result<()> {
+    if custom_path.is_some() {
+        eprintln!(
+            "yipctl: reload CONFIG_FILE is deprecated: only root and the daemon's user may \
+             pass one, and a later version drops it. Edit the daemon's config file instead."
+        );
+    }
     let cmd = ControlCmd::Reload {
         path: custom_path.map(|s| s.to_string()),
     };
@@ -3193,9 +3252,10 @@ mod tests {
         assert_eq!(
             c.operate,
             Principals {
-                uids: vec![7, 0],
+                uids: vec![0, 7],
                 gids: vec![]
-            }
+            },
+            "sorted, so a reordered spec resolves the same"
         );
         assert_eq!(
             c.admin,
@@ -3386,8 +3446,8 @@ mod tests {
     fn frames_come_once_per_interval_without_bursts() {
         let (mut s, _, t0) = subscribed_session(100);
         let ms = Duration::from_millis;
-        let seq = |line: Vec<u8>| -> u64 {
-            let v: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        let seq = |frame: super::Frame| -> u64 {
+            let v: serde_json::Value = serde_json::from_slice(&frame.bytes()).unwrap();
             v["telemetry"]["seq"].as_u64().unwrap()
         };
         assert_eq!(s.frame_if_due(t0).map(seq), Some(0), "the first at once");
@@ -3407,8 +3467,8 @@ mod tests {
     fn peers_are_sent_only_after_a_refresh() {
         let (mut s, source, t0) = subscribed_session(100);
         let ms = Duration::from_millis;
-        let has_peers = |line: Vec<u8>| -> bool {
-            let v: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        let has_peers = |frame: super::Frame| -> bool {
+            let v: serde_json::Value = serde_json::from_slice(&frame.bytes()).unwrap();
             v["telemetry"].get("peers").is_some()
         };
         assert_eq!(s.frame_if_due(t0).map(has_peers), Some(true));
@@ -3435,6 +3495,78 @@ mod tests {
             !std::sync::Arc::ptr_eq(&first, &snap(t0 + ms(50))),
             "rebuilt"
         );
+    }
+
+    /// A frame comes out whole however little each write takes, and a
+    /// writer that takes nothing is an error, not a spin.
+    #[test]
+    fn a_frame_is_written_whole_through_short_writes() {
+        struct Trickle(Vec<u8>, usize);
+        impl std::io::Write for Trickle {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.1 += 1;
+                if self.1.is_multiple_of(3) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let n = buf.len().min(3);
+                self.0.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct Full;
+        impl std::io::Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for peers in [None, Some(r#"[{"a":1}]"#.into())] {
+            let frame = super::Frame {
+                head: r#"{"ok":true,"telemetry":{"seq":7,"snapshot":"#.into(),
+                snapshot: r#"{"uptime_seconds":1}"#.into(),
+                peers,
+            };
+            let mut out = Trickle(Vec::new(), 0);
+            frame.write_to(&mut out).expect("written");
+            assert_eq!(out.0, frame.bytes());
+            let v: serde_json::Value = serde_json::from_slice(&out.0).expect("one JSON line");
+            assert_eq!(v["telemetry"]["seq"], 7);
+            assert_eq!(v["telemetry"].get("peers").is_some(), frame.peers.is_some());
+            assert!(out.0.ends_with(b"}}\n"));
+            let err = frame.write_to(&mut Full).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+        }
+    }
+
+    /// Only the bound socket itself is set up: not a symlink to it, not a
+    /// file in its place.
+    #[test]
+    fn socket_identity_takes_only_a_socket() {
+        let dir = std::env::temp_dir().join(format!("yip-sockid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s");
+        let _l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let id = super::socket_identity(&sock).expect("a socket");
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&sock, &link).unwrap();
+        assert!(super::socket_identity(&link).is_err(), "a symlink");
+        let file = dir.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(super::socket_identity(&file).is_err(), "a file");
+        let other = dir.join("t");
+        let _m = std::os::unix::net::UnixListener::bind(&other).unwrap();
+        assert_ne!(
+            super::socket_identity(&other).unwrap(),
+            id,
+            "another socket"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

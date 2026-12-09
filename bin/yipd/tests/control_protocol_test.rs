@@ -128,7 +128,7 @@ fn subscribing_needs_version_1_and_an_interval_in_range() {
     let (mut pm, path) = daemon("sub-refused");
     let mut c = Client::connect(&path);
     let r = c.ask(&mut pm, &subscribe(1000, true));
-    assert_eq!(r["code"], "invalid_request", "version 0: {r}");
+    assert_eq!(r["code"], "unsupported_version", "version 0: {r}");
     c.ask(&mut pm, &hello(1, 1));
     for ms in [0, 99, 3_600_001] {
         let r = c.ask(&mut pm, &subscribe(ms, true));
@@ -281,6 +281,79 @@ fn a_partial_request_survives_wake_ups_and_is_answered_at_eof() {
         out.contains(r#""protocol_version":1"#),
         "the joined request is answered: {out}"
     );
+}
+
+/// A subscriber that stops reading is dropped once its socket buffer is
+/// full and a write has waited 5 s.
+#[test]
+fn a_subscriber_that_stops_reading_is_dropped() {
+    use std::io::Read;
+    let peers: Vec<_> = (0..3000u16)
+        .map(|i| {
+            let mut key = [7u8; 32];
+            key[..2].copy_from_slice(&i.to_be_bytes());
+            yipd::config::PeerConfig {
+                public_key: key,
+                endpoint: Some(
+                    format!("10.1.{}.{}:1000", i / 250, i % 250 + 1)
+                        .parse()
+                        .unwrap(),
+                ),
+                alias: None,
+                kem: None,
+                pq_public_key: None,
+            }
+        })
+        .collect();
+    let (mut pm, path) = daemon_with_peers("stalled", &peers);
+    let mut c = Client::connect(&path);
+    c.ask(&mut pm, &hello(1, 1));
+    c.send(&subscribe(100, true));
+    // Tick until the first frame, with every peer, is being written; then
+    // read nothing. A write that sends part of it may wait 5 s, and the next
+    // waits 5 s more with nothing taken: by 12 s the daemon has given up.
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(12) {
+        let _ = pm.tick(1_000);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    c.reader
+        .get_ref()
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .expect("timeout");
+    // What was buffered drains, then EOF, within 3 s; a daemon still
+    // writing frames never gets there.
+    let mut rest = Vec::new();
+    let mut buf = vec![0u8; 1 << 16];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "still open after the stall: {} bytes more",
+            rest.len()
+        );
+        match c
+            .reader
+            .read(&mut buf)
+            .expect("the daemon closed the connection")
+        {
+            0 => break,
+            n => rest.extend_from_slice(&buf[..n]),
+        }
+    }
+    assert!(
+        rest.split(|b| *b == b'\n').count() < 5,
+        "no stream of frames after the stall: {} bytes",
+        rest.len()
+    );
+    // Others still get answers.
+    let mut other = Client::connect(&path);
+    other
+        .reader
+        .get_ref()
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .expect("timeout");
+    assert_eq!(other.ask(&mut pm, &hello(1, 1))["protocol_version"], 1);
 }
 
 /// Without a subscription, a connection that sends nothing is closed after

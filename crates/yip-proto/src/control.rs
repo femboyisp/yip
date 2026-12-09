@@ -45,11 +45,14 @@ impl VersionRange {
 
 /// Why a command failed, for clients to act on without parsing `error`.
 ///
-/// Unknown codes from a newer daemon decode as [`ErrorCode::Failed`].
+/// Unknown codes from a newer daemon decode as [`ErrorCode::Failed`], and
+/// new codes may be added, so match with a `_` arm.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
-    /// No protocol version in common; `supported` says which the daemon speaks.
+    /// No protocol version in common (`supported` says which the daemon
+    /// speaks), or the command needs a newer version than the connection's.
     UnsupportedVersion,
     /// The request was not a JSON object with a `cmd` string.
     InvalidRequest,
@@ -72,6 +75,39 @@ pub enum ErrorCode {
     #[serde(other)]
     Failed,
 }
+
+/// The wire name (`cmd`) of every [`ControlCmd`], so a server can tell an
+/// unknown command from a malformed known one.
+pub const COMMAND_NAMES: &[&str] = &[
+    "hello",
+    "subscribe",
+    "unsubscribe",
+    "status",
+    "list_peers",
+    "add_peer",
+    "remove_peer",
+    "set_transport",
+    "cert_status",
+    "cert_renew",
+    "get_fec_status",
+    "set_fec_config",
+    "get_daita_status",
+    "set_daita_config",
+    "get_routes",
+    "get_topology",
+    "get_split_tunnel",
+    "set_split_tunnel",
+    "trace_path",
+    "ping_peer",
+    "get_metrics",
+    "get_crypto_status",
+    "trigger_rekey",
+    "get_xdp_status",
+    "set_xdp_mode",
+    "create_ticket",
+    "reload",
+    "get_config",
+];
 
 /// Inbound control commands received over the UNIX socket.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1252,6 +1288,41 @@ mod tests {
                 peers: false
             }
         );
+    }
+
+    /// Every name in the list is a command, once, and every command is in
+    /// the list: a bare `{"cmd": name}` is never an unknown variant, and
+    /// each unit command's own name is listed.
+    #[test]
+    fn command_names_lists_every_command() {
+        let mut seen = std::collections::HashSet::new();
+        for name in COMMAND_NAMES {
+            assert!(seen.insert(name), "{name} twice");
+            let json = format!(r#"{{"cmd":"{name}"}}"#);
+            if let Err(e) = serde_json::from_str::<ControlCmd>(&json) {
+                assert!(!e.to_string().contains("unknown variant"), "{name}: {e}");
+            }
+        }
+        assert!(serde_json::from_str::<ControlCmd>(r#"{"cmd":"no_such"}"#).is_err());
+        assert_eq!(COMMAND_NAMES.len(), 28);
+        for cmd in [
+            ControlCmd::Status,
+            ControlCmd::ListPeers,
+            ControlCmd::CertStatus,
+            ControlCmd::CertRenew,
+            ControlCmd::GetFecStatus,
+            ControlCmd::GetDaitaStatus,
+            ControlCmd::GetRoutes,
+            ControlCmd::GetTopology,
+            ControlCmd::GetSplitTunnelStatus,
+            ControlCmd::GetXdpStatus,
+            ControlCmd::GetConfig,
+            ControlCmd::Unsubscribe,
+        ] {
+            let v = serde_json::to_value(&cmd).unwrap();
+            let name = v["cmd"].as_str().unwrap();
+            assert!(COMMAND_NAMES.contains(&name), "{name} missing");
+        }
     }
 
     #[test]

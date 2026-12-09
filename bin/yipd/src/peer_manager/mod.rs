@@ -2300,7 +2300,7 @@ impl PeerManager {
         if self
             .control
             .as_ref()
-            .is_some_and(|c| c.roles() != &new_config.control_roles)
+            .is_some_and(|c| c.changes_roles(&new_config.control_roles))
         {
             return Err(
                 "cannot change control_read, control_operate or control_admin via dynamic reload (restart required)"

@@ -726,7 +726,7 @@ fn reload_refuses_to_change_the_control_roles() {
             hex_encode(&peer.public),
         )
     };
-    let start = text("control_admin = uid:1001\n");
+    let start = text("control_admin = uid:1001, gid:0\n");
     std::fs::write(&config_path, &start).unwrap();
     let cfg = Config::parse(&start).unwrap();
     let mut pm = PeerManager::new(
@@ -743,6 +743,17 @@ fn reload_refuses_to_change_the_control_roles() {
     pm.set_control(Some(handle), cfg.device.clone(), std::time::Instant::now());
 
     assert!(pm.reload_config(None).is_ok(), "same roles reload");
+    // The same people, reordered, repeated and with a group by name: no
+    // change.
+    std::fs::write(
+        &config_path,
+        text("control_admin = group:root, uid:1001, uid:1001\n"),
+    )
+    .unwrap();
+    assert!(
+        pm.reload_config(None).is_ok(),
+        "the same roles written differently reload"
+    );
     std::fs::write(&config_path, text("")).unwrap();
     let err = pm
         .reload_config(None)
