@@ -563,6 +563,9 @@ pub struct DataPlane {
     bare_lost: u32,
     /// Remaining retransmission budget, in `RETX_COST_PER_SYMBOL` units.
     retx_budget: u32,
+    /// Last timestamp (`now_ms`) when a feedback report reported missing packets
+    /// (used to skip per-packet `retx` copies on sustained 0%-loss flows).
+    last_loss_seen_ms: Option<u64>,
     tun_drained: Vec<Vec<u8>>,
     tun_drained_count: usize,
     tick_tun_drained: Vec<Vec<u8>>,
@@ -891,6 +894,7 @@ impl DataPlane {
             reported_missing: BTreeSet::new(),
             bare_lost: 0,
             retx_budget: RETX_BUDGET_START,
+            last_loss_seen_ms: None,
             // Scratch buffers are sized on first use (`warm_drained`) and then
             // reused, so a session that never receives holds no 2 KB buffers.
             tun_drained: (0..DRAINED_SCRATCH_CAP).map(|_| Vec::new()).collect(),
@@ -1044,6 +1048,7 @@ impl DataPlane {
         self.rtt = old.rtt.for_new_counters();
         self.transport.adopt_controllers_from(&old.transport);
         self.gap_feedback_interval_ms = old.gap_feedback_interval_ms;
+        self.last_loss_seen_ms = old.last_loss_seen_ms;
         old.reorder_passthrough = true;
         self.held_for_previous = false;
         self.set_held_for_previous(old.has_outstanding_repairs());
@@ -1504,7 +1509,19 @@ impl DataPlane {
             self.sent_log.mark_bare(counter);
         }
 
-        if class.params().arq {
+        // Keep ARQ retx populated during connection startup (first 1024 packets),
+        // when proactive repair is active, or whenever any loss was seen in the
+        // last 10 s; skip the per-packet copy on sustained 0%-loss gigabit flows
+        // to unblock the serialized `Ordered` thread.
+        const CLEAN_RETX_WARMUP_PACKETS: u64 = 1024;
+        const CLEAN_RETX_COOLDOWN_MS: u64 = 10_000;
+        let buffer_retx = class.params().arq
+            && (counter < CLEAN_RETX_WARMUP_PACKETS
+                || repair > 0
+                || self
+                    .last_loss_seen_ms
+                    .is_some_and(|t| now_ms.saturating_sub(t) <= CLEAN_RETX_COOLDOWN_MS));
+        if buffer_retx {
             let mut buf = self
                 .retx_buf_pool
                 .pop()
@@ -2221,6 +2238,9 @@ impl DataPlane {
                 let frac_bulk = compute_frac(missing_bulk, sent_bulk);
                 let frac_default = compute_frac(missing_default, sent_default);
 
+                if !report.missing.is_empty() || channel_loss > 0.0 {
+                    self.last_loss_seen_ms = Some(now_ms);
+                }
                 if sent_rt > 0 || missing_rt > 0 || channel_loss > 0.0 {
                     self.transport
                         .observe_loss(FlowClass::Realtime, frac_rt.max(channel_loss));

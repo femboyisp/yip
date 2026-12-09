@@ -365,10 +365,10 @@ const PACE_BURST: f64 = BATCH_PACKETS as f64;
 /// How often the writer re-measures its send rate.
 const PACE_WINDOW: Duration = Duration::from_millis(1);
 /// The writer may send this much faster than it has been sending.
-const PACE_HEADROOM: f64 = 2.0;
-/// Lowest pace in datagrams per second (about 3.8-4.5 Gbit/s of full-size
-/// datagrams), so a quiet spell or post-idle burst does not stall TCP ramp-up.
-const PACE_MIN_PPS: f64 = 400_000.0;
+const PACE_HEADROOM: f64 = 1.75;
+/// Lowest pace in datagrams per second (about 3.3-4.0 Gbit/s of full-size
+/// datagrams), balancing fast TCP ramp-up with burst headroom on rate-capped paths.
+const PACE_MIN_PPS: f64 = 350_000.0;
 /// Weight of the newest window in the measured rate.
 const PACE_EWMA: f64 = 0.25;
 /// An idle gap at least this long resets the window without decaying `rate`.

@@ -59,18 +59,21 @@ impl Batch {
             lens: [0; BATCH_PACKETS],
             srcs: [UNSPECIFIED; BATCH_PACKETS],
             bufs,
-            egress: Vec::with_capacity(BATCH_PACKETS * 4),
-            spare: Vec::with_capacity(BATCH_PACKETS * 4),
+            egress: Vec::with_capacity(BATCH_PACKETS),
+            spare: Vec::with_capacity(BATCH_PACKETS),
             work_state: None,
         })
     }
 
-    /// Empty the batch; egress byte buffers are retained for [`Self::egress_buf`].
+    /// Empty the batch; egress byte buffers are retained for [`Self::egress_buf`]
+    /// up to `BATCH_PACKETS` per slot to keep pipeline RSS bounded after parity bursts.
     pub fn clear(&mut self) {
         self.count = 0;
         for mut d in self.egress.drain(..) {
-            d.bytes.clear();
-            self.spare.push(d.bytes);
+            if self.spare.len() < BATCH_PACKETS {
+                d.bytes.clear();
+                self.spare.push(d.bytes);
+            }
         }
     }
 
