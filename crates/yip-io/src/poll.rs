@@ -86,6 +86,41 @@ pub trait Dispatch {
     fn on_xsk(&mut self, _now_ms: u64, _out: &mut Vec<EgressDatagram>) -> usize {
         0
     }
+
+    /// Optional pipeline hook: attach per-batch metadata before an inbound batch
+    /// is handed to a worker thread (`StageWork::process(Direction::Inbound, ..)`).
+    fn prepare_inbound_batch(&mut self, _batch: &mut crate::pipeline::Batch) {}
+
+    /// Optional pipeline hook: process one item of an inbound batch after the
+    /// worker thread returns it. Defaults to [`Self::on_udp`].
+    fn on_udp_batch_item(
+        &mut self,
+        src: SocketAddr,
+        batch: &mut crate::pipeline::Batch,
+        index: usize,
+        now_ms: u64,
+        out: &mut Vec<EgressDatagram>,
+    ) -> DispatchOut<'_> {
+        self.on_udp(src, batch.packet(index), now_ms, out)
+    }
+
+    /// Optional pipeline hook: plan an outbound TUN batch before it is handed
+    /// to a worker thread (`StageWork::process(Direction::Outbound, ..)`).
+    /// Defaults to calling [`Self::on_tun`] per packet followed by
+    /// [`Self::finish_tun`].
+    fn prepare_outbound_batch(&mut self, batch: &mut crate::pipeline::Batch, now_ms: u64) {
+        let crate::pipeline::Batch {
+            count,
+            lens,
+            bufs,
+            egress,
+            ..
+        } = batch;
+        for i in 0..*count {
+            self.on_tun(&bufs[i][..lens[i]], now_ms, egress);
+        }
+        self.finish_tun(now_ms, egress);
+    }
 }
 
 /// One egress datagram: its destination, plus the FEC "fate group" it

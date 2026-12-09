@@ -19,6 +19,7 @@ pub mod metrics;
 mod mode;
 mod path;
 mod peer_manager;
+mod pipeline_work;
 mod port;
 mod quic;
 mod relay_client;

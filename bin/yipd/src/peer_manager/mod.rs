@@ -2742,6 +2742,182 @@ impl Dispatch for PeerManager {
     fn next_timeout_ms(&self, now_ms: u64) -> Option<u64> {
         self.next_scheduled_egress_delay_ms(now_ms)
     }
+
+    fn prepare_inbound_batch(&mut self, batch: &mut yip_io::pipeline::Batch) {
+        use crate::pipeline_work::{InboundResult, InboundWorkItem, PipelineBatchWork};
+
+        let state = batch
+            .work_state
+            .get_or_insert_with(|| Box::new(PipelineBatchWork::new()));
+        let Some(work) = state.downcast_mut::<PipelineBatchWork>() else {
+            return;
+        };
+        work.inbound.clear();
+        work.outbound.clear();
+
+        for i in 0..batch.count {
+            let dg = &batch.bufs[i][..batch.lens[i]];
+            if dg.is_empty()
+                || (dg[0] != PacketType::Data as u8 && dg[0] != PacketType::SteeredData as u8)
+            {
+                continue;
+            }
+            let Some(peer_idx) = self.route_data(batch.srcs[i], dg) else {
+                continue;
+            };
+            let PeerSessionState::Established(epochs) = &self.peers[peer_idx].state else {
+                continue;
+            };
+            let (codec, recv_cipher, recv_phase, sizes) = epochs.current().inbound_worker_keys();
+            work.inbound.push(InboundWorkItem {
+                buf_idx: i,
+                peer_idx,
+                codec,
+                recv_cipher,
+                recv_phase,
+                realtime_symbol_size: sizes[0],
+                ack_symbol_size: sizes[1],
+                default_symbol_size: sizes[2],
+                bulk_symbol_size: sizes[3],
+                result: InboundResult::Fallback,
+            });
+        }
+    }
+
+    fn on_udp_batch_item(
+        &mut self,
+        src: SocketAddr,
+        batch: &mut yip_io::pipeline::Batch,
+        index: usize,
+        now_ms: u64,
+        out: &mut Vec<EgressDatagram>,
+    ) -> DispatchOut<'_> {
+        use crate::pipeline_work::{InboundResult, PipelineBatchWork};
+
+        let preopened = batch
+            .work_state
+            .as_ref()
+            .and_then(|s| s.downcast_ref::<PipelineBatchWork>())
+            .and_then(|work| {
+                work.inbound
+                    .iter()
+                    .find(|item| item.buf_idx == index)
+                    .and_then(|item| match item.result {
+                        InboundResult::Opened {
+                            peer_idx,
+                            counter,
+                            class,
+                            pt_len,
+                        } => Some((peer_idx, counter, class, pt_len)),
+                        InboundResult::Fallback => None,
+                    })
+            });
+
+        if let Some((peer_idx, counter, class, pt_len)) = preopened {
+            self.peers[peer_idx].last_activity_ms = now_ms;
+            self.wake_peer(peer_idx);
+            let disp = self.dispatch_preopened(
+                peer_idx,
+                src,
+                counter,
+                class,
+                &batch.bufs[index][..pt_len],
+                now_ms,
+            );
+            return match disp {
+                DispatchOut::None => DispatchOut::None,
+                DispatchOut::Tun(inner) => DispatchOut::Tun(inner),
+                DispatchOut::Udp(pkts) => {
+                    out.extend(pkts.iter().cloned());
+                    DispatchOut::Udp(&[])
+                }
+                DispatchOut::Both(inner, pkts) => {
+                    out.extend(pkts.iter().cloned());
+                    DispatchOut::Both(inner, &[])
+                }
+                DispatchOut::TunBatch(b) => DispatchOut::TunBatch(b),
+                DispatchOut::TunBatchThenUdp(b, pkts) => {
+                    out.extend(pkts.iter().cloned());
+                    DispatchOut::TunBatchThenUdp(b, &[])
+                }
+            };
+        }
+
+        Dispatch::on_udp(self, src, batch.packet(index), now_ms, out)
+    }
+
+    fn prepare_outbound_batch(&mut self, batch: &mut yip_io::pipeline::Batch, now_ms: u64) {
+        use crate::pipeline_work::PipelineBatchWork;
+
+        let mut state = batch
+            .work_state
+            .take()
+            .unwrap_or_else(|| Box::new(PipelineBatchWork::new()));
+        let count = batch.count;
+        if let Some(work) = state.downcast_mut::<PipelineBatchWork>() {
+            work.inbound.clear();
+            work.outbound.clear();
+            for i in 0..count {
+                let inner = &batch.bufs[i][..batch.lens[i]];
+                if self.mode == TunnelMode::L3Tun
+                    && crate::control::extract_ip_dst(inner).is_some_and(is_link_scoped_dst)
+                {
+                    self.metrics.record_link_scoped_drop();
+                    continue;
+                }
+                if let Some(dst) = crate::control::extract_ip_dst(inner) {
+                    if self.split_tunnel.should_bypass(dst) {
+                        self.split_tunnel.record_bypassed(inner.len() as u64);
+                        self.metrics
+                            .record_split_tunnel_bypass(inner.len() as u64, 1);
+                        continue;
+                    }
+                }
+                if let Some(idx) = self.route_tun_index(inner) {
+                    let can_offload = matches!(
+                        self.peers[idx].state,
+                        PeerSessionState::Established(_)
+                    ) && !self.peers[idx].relay
+                        && self.peers[idx].daita_engine.is_none()
+                        && self.obf_key.is_none()
+                        && self.crypto_workers == 0;
+                    if can_offload {
+                        self.split_tunnel.record_routed(inner.len() as u64);
+                        self.metrics
+                            .record_split_tunnel_overlay(inner.len() as u64, 1);
+                        self.peers[idx].last_activity_ms = now_ms;
+                        self.wake_peer(idx);
+                        self.peers[idx].tx_bytes += inner.len() as u64;
+                        self.peers[idx].tx_packets += 1;
+                        self.metrics.record_tx(inner.len() as u64, 1);
+                        let PeerSessionState::Established(epochs) = &mut self.peers[idx].state
+                        else {
+                            unreachable!("matched Established");
+                        };
+                        if let Some(item) =
+                            epochs.current_mut().prepare_outbound_item(inner, i, now_ms)
+                        {
+                            let ct_len = item.pt_len.saturating_add(16);
+                            let sym_count = ct_len
+                                .div_ceil(usize::from(item.params.symbol_size))
+                                .max(1)
+                                .saturating_add(item.repair as usize);
+                            self.metrics.record_fec_tx(sym_count as u64);
+                            work.outbound.push(item);
+                        }
+                        continue;
+                    }
+                }
+                self.on_tun_into(inner, now_ms, &mut batch.egress);
+            }
+        } else {
+            for i in 0..count {
+                self.on_tun_into(&batch.bufs[i][..batch.lens[i]], now_ms, &mut batch.egress);
+            }
+        }
+        batch.work_state = Some(state);
+        self.finish_tun(now_ms, &mut batch.egress);
+    }
 }
 
 impl PeerManager {

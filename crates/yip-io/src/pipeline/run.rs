@@ -331,10 +331,11 @@ impl Ordered {
     }
 
     /// Inbound batches from the UDP reader go to their worker.
-    fn forward_inbound(&mut self) -> io::Result<bool> {
+    fn forward_inbound<D: Dispatch>(&mut self, d: &mut D) -> io::Result<bool> {
         let mut any = false;
         while let Some(mut b) = self.udp_in.pop() {
             any = true;
+            d.prepare_inbound_batch(&mut b);
             b.seq = self.in_seq;
             self.in_seq += 1;
             let w = &self.workers[self.worker_for(b.seq)];
@@ -344,27 +345,15 @@ impl Ordered {
         Ok(any)
     }
 
-    /// TUN batches: pending feedback first, then `on_tun` per packet and
-    /// `finish_tun`, all into the batch's egress; then to a worker.
+    /// TUN batches: pending feedback first, then `prepare_outbound_batch`,
+    /// then to a worker.
     fn plan_outbound<D: Dispatch>(&mut self, d: &mut D, now_ms: u64) -> io::Result<bool> {
         let mut any = false;
         while let Some(mut b) = self.tun_in.pop() {
             any = true;
             // The slot's egress is empty; swapping keeps both vectors' capacity.
             std::mem::swap(&mut b.egress, &mut self.fb);
-            {
-                let Batch {
-                    count,
-                    lens,
-                    bufs,
-                    egress,
-                    ..
-                } = &mut *b;
-                for i in 0..*count {
-                    d.on_tun(&bufs[i][..lens[i]], now_ms, egress);
-                }
-            }
-            d.finish_tun(now_ms, &mut b.egress);
+            d.prepare_outbound_batch(&mut b, now_ms);
             b.seq = self.out_seq;
             self.out_seq += 1;
             let w = &self.workers[self.worker_for(b.seq)];
@@ -431,7 +420,7 @@ impl Ordered {
     fn deliver_inbound<D: Dispatch>(&mut self, d: &mut D, now_ms: u64) -> io::Result<bool> {
         let mut any = false;
         loop {
-            let (b, mut i) = match self.in_cur.take() {
+            let (mut b, mut i) = match self.in_cur.take() {
                 Some(cur) => cur,
                 None => match self.in_order.pop_ready() {
                     Some(b) => (b, 0),
@@ -446,7 +435,8 @@ impl Ordered {
                     return Ok(any);
                 }
                 any = true;
-                let out = d.on_udp(b.srcs[i], b.packet(i), now_ms, &mut self.fb);
+                let src = b.srcs[i];
+                let out = d.on_udp_batch_item(src, &mut b, i, now_ms, &mut self.fb);
                 let tun = &mut self.tun;
                 let mut res = Ok(());
                 route_dispatch_out(
@@ -502,7 +492,7 @@ impl Ordered {
             }
             let now_ms = ms(Instant::now());
             let mut busy = self.take_written(d)?;
-            busy |= self.forward_inbound()?;
+            busy |= self.forward_inbound(d)?;
             busy |= self.plan_outbound(d, now_ms)?;
             busy |= self.collect()?;
             busy |= self.deliver_inbound(d, now_ms)?;

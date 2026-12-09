@@ -539,12 +539,10 @@ pub fn run(config: Config) -> io::Result<()> {
     let udp_fd = sock.as_raw_fd();
     // `sock` is held on the stack until `run()` returns, so `udp_fd` stays valid
     // for the whole driver loop below (which only returns on a fatal I/O error).
-    // `pipeline = on` swaps `run_poll` for the threaded data plane (reader,
-    // writer and worker threads around this thread's ordered stage). Packet
-    // work still runs here; the workers pass batches through untouched.
-    // `auto` behaves as `off` until the pipeline beats `run_poll`.
+    // `pipeline = on` (or `auto`) swaps `run_poll` for the threaded data plane
+    // (reader, writer and worker threads) on raw-UDP, single-shard epoll configs.
     let use_pipeline = !use_uring
-        && config.pipeline == PipelineMode::On
+        && matches!(config.pipeline, PipelineMode::On | PipelineMode::Auto)
         && match pipeline_unsupported_reason(&config) {
             Some(reason) => {
                 note_pipeline_unsupported(&config, reason, "the poll loop");
@@ -557,9 +555,7 @@ pub fn run(config: Config) -> io::Result<()> {
         yip_io::uring::run_uring(udp_fd, tun_fd, &mut manager)
     } else if use_pipeline {
         let workers = config.pipeline_workers;
-        eprintln!(
-            "yipd: note: pipeline: on (workers={workers}), experimental; pipeline = auto currently means off"
-        );
+        eprintln!("yipd: note: pipeline: on (workers={workers})");
         yip_io::pipeline::run_pipeline(
             udp_fd,
             tun_fd,
@@ -567,7 +563,7 @@ pub fn run(config: Config) -> io::Result<()> {
             tun.has_uso(),
             &mut manager,
             &yip_io::pipeline::PipelineConfig { workers },
-            std::sync::Arc::new(yip_io::pipeline::PassThrough),
+            std::sync::Arc::new(crate::pipeline_work::PipelineStageWork),
             yip_io::pipeline::Stop::new(),
         )
     } else {

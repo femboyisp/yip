@@ -569,6 +569,12 @@ pub struct DataPlane {
     tick_tun_drained_count: usize,
     /// The current send step's cipher, for the outbound crypto pool.
     pub send_cipher: Arc<ChaCha20Poly1305Cipher>,
+    /// The previous send step's cipher (for ARQ retransmit if `retx` holds plaintext).
+    prev_send_cipher: Option<Arc<ChaCha20Poly1305Cipher>>,
+    /// The current receive step's cipher, for the pipeline inbound worker.
+    pub recv_cipher: Arc<ChaCha20Poly1305Cipher>,
+    /// True when `retx` stores plaintext (offloaded pipeline sealing).
+    retx_holds_plaintext: bool,
     pub outbound_pool: Option<OutboundCryptoPool>,
     pub crypto_workers: usize,
 }
@@ -797,6 +803,7 @@ impl DataPlane {
         let raw_send_key = established.raw_send_key;
         let raw_recv_key = established.raw_recv_key;
         let send_cipher = Arc::new(ChaCha20Poly1305Cipher::new(*established.session.send_key()));
+        let recv_cipher = Arc::new(ChaCha20Poly1305Cipher::new(*established.session.recv_key()));
         let mut ctrl_codec = established.ctrl_codec;
         // The control keys come from `auth_key`, kept all epoch: the data
         // keys, erased at their first step, cut the control chain off from it.
@@ -889,6 +896,9 @@ impl DataPlane {
             tick_tun_drained: (0..DRAINED_SCRATCH_CAP).map(|_| Vec::new()).collect(),
             tick_tun_drained_count: 0,
             send_cipher,
+            prev_send_cipher: None,
+            recv_cipher,
+            retx_holds_plaintext: false,
             outbound_pool: None,
             crypto_workers: 0,
         }
@@ -1199,19 +1209,14 @@ impl DataPlane {
         };
         if step > self.session.send_step() {
             self.prev_send_phase = self.session.send_step() & 1 == 1;
+            self.prev_send_cipher = Some(Arc::clone(&self.send_cipher));
             self.session.advance_send_to(step);
             self.ctrl_codec.advance_send_to(step);
             self.send_step_from = self.session.send_counter();
             let mut key = *self.session.send_key();
             let cipher = ChaCha20Poly1305Cipher::new(key);
             key.zeroize();
-            // The old step's cipher is erased where it lies as it is dropped
-            // (see `ChaCha20Poly1305Cipher::erase`): here, if no outbound
-            // crypto task still holds it, else by the last task that does.
-            match Arc::get_mut(&mut self.send_cipher) {
-                Some(slot) => *slot = cipher,
-                None => self.send_cipher = Arc::new(cipher),
-            }
+            self.send_cipher = Arc::new(cipher);
             // Copies of the first keys, kept only to give a new epoch to the
             // other shards, go with them.
             self.raw_send_key.zeroize();
@@ -1219,6 +1224,7 @@ impl DataPlane {
         }
         if step > self.session.recv_step() {
             self.session.advance_recv_to(step);
+            self.recv_cipher = Arc::new(ChaCha20Poly1305Cipher::new(*self.session.recv_key()));
             // See [`FallbackCipher`]: it goes once the receive step moves.
             self.fallback_cipher = None;
         }
@@ -1430,6 +1436,115 @@ impl DataPlane {
             .min(RETX_BUDGET_MAX);
     }
 
+    /// Pipeline-mode outbound planner: performs all stateful per-packet work
+    /// (key stepping, MAC learning, SYN MSS clamping, flow classification,
+    /// counter reservation, RTT tracking, FEC planning, `sent_log`, and ARQ
+    /// `retx` buffering), returning an [`OutboundWorkItem`] for a worker thread
+    /// to AEAD-seal, FEC-encode, and wire-frame.
+    pub fn prepare_outbound_item(
+        &mut self,
+        inner: &[u8],
+        buf_idx: usize,
+        now_ms: u64,
+    ) -> Option<crate::pipeline_work::OutboundWorkItem> {
+        self.step_keys(now_ms);
+        if !inner.is_empty() {
+            self.last_traffic_ms = now_ms;
+            self.note_data();
+        }
+        let data_type = self.data_type(now_ms) as u8;
+        if self.l2 {
+            if let Some(src_mac) = source_mac_from_ethernet_frame(inner) {
+                self.mac_table
+                    .learn(src_mac, LOCAL_TAP_PEER_ID, LearnOrigin::LocalTap, now_ms);
+            }
+        }
+
+        let clamped_syn = if !self.l2 {
+            let effective = self.pmtu.clamp_syn(inner, &mut self.syn_clamp_buf);
+            if effective.as_ptr() == self.syn_clamp_buf.as_ptr() {
+                Some(self.syn_clamp_buf.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let pt_len = clamped_syn.as_ref().map_or(inner.len(), Vec::len);
+        let effective_inner = clamped_syn.as_deref().unwrap_or(inner);
+
+        let counter = self.session.reserve_counters(1).ok()?;
+        self.rtt.on_send(counter, now_ms);
+        let wire_counter = self.session.wire_counter(counter);
+        let class = self.transport.classify(effective_inner, self.l2, now_ms);
+        let ct_len = pt_len.saturating_add(16);
+        let (object_id, repair, params) =
+            self.transport.plan_encode_with_class(ct_len, class);
+        let source_symbols = ct_len.div_ceil(usize::from(params.symbol_size)).max(1);
+        let total_symbols = source_symbols.saturating_add(repair as usize);
+
+        let pkt_wire_len = u16::try_from(ct_len).unwrap_or(u16::MAX);
+        self.sent_log.insert(counter, class, pkt_wire_len);
+        if class == FlowClass::Bulk && repair == 0 {
+            self.sent_log.mark_bare(counter);
+        }
+
+        if class.params().arq {
+            self.retx_holds_plaintext = true;
+            let mut buf = self
+                .retx_buf_pool
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(ct_len));
+            buf.clear();
+            buf.extend_from_slice(effective_inner);
+            if let Some(mut recycled) =
+                self.retx
+                    .put(counter, buf, class, object_id, now_ms)
+            {
+                recycled.clear();
+                if self.retx_buf_pool.len() < 512 {
+                    self.retx_buf_pool.push(recycled);
+                }
+            }
+        }
+
+        let sym_count = u32::try_from(total_symbols).unwrap_or(u32::MAX);
+        self.retx_budget = self
+            .retx_budget
+            .saturating_add(sym_count.saturating_mul(RETX_EARN_PER_SYMBOL))
+            .min(RETX_BUDGET_MAX);
+
+        Some(crate::pipeline_work::OutboundWorkItem {
+            buf_idx,
+            pt_len,
+            clamped_syn,
+            wire_counter,
+            dst: self.peer_addr,
+            conn_tag: self.conn_tag,
+            data_type,
+            class,
+            object_id,
+            repair,
+            params,
+            codec: self.codec,
+            cipher: Arc::clone(&self.send_cipher),
+        })
+    }
+
+    /// Snapshot of keys and symbol sizes needed by inbound pipeline workers.
+    pub fn inbound_worker_keys(
+        &self,
+    ) -> (Codec, Arc<ChaCha20Poly1305Cipher>, bool, [u16; 4]) {
+        let current_phase = self.session.recv_step() & 1 == 1;
+        let sizes = [
+            self.transport.params_for(FlowClass::Realtime).symbol_size,
+            self.transport.params_for(FlowClass::Ack).symbol_size,
+            self.transport.params_for(FlowClass::Default).symbol_size,
+            self.transport.params_for(FlowClass::Bulk).symbol_size,
+        ];
+        (self.codec, Arc::clone(&self.recv_cipher), current_phase, sizes)
+    }
+
     fn seal_and_frame(
         &mut self,
         inner: &[u8],
@@ -1610,6 +1725,91 @@ impl DataPlane {
     /// The `Outcome` borrows internal reused buffers; the caller must consume
     /// them before making the next `&mut self` call.
     ///
+    /// Deliver a single-symbol (`K == 1`) data packet that was already
+    /// deframed and AEAD-opened on a pipeline worker thread.
+    pub fn on_preopened_single_symbol(
+        &mut self,
+        counter: u64,
+        class: FlowClass,
+        plaintext: &[u8],
+        now_ms: u64,
+    ) -> Outcome<'_> {
+        self.last_open = None;
+        self.step_keys(now_ms);
+        if !self.session.check_replay(counter) {
+            return Outcome::None;
+        }
+        self.record_open(&Opened::Current);
+        self.detector.on_seen(counter, now_ms);
+        self.detector.on_delivered(counter);
+        self.inner_scratch.clear();
+        self.inner_scratch.extend_from_slice(plaintext);
+        self.deliver_opened_plaintext(class, now_ms)
+    }
+
+    fn deliver_opened_plaintext(&mut self, class: FlowClass, now_ms: u64) -> Outcome<'_> {
+        if !self.inner_scratch.is_empty() {
+            self.last_traffic_ms = now_ms;
+            self.note_data();
+        }
+        self.transport
+            .observe_ingress(&self.inner_scratch, self.l2, now_ms);
+
+        if self.l2 {
+            if let Some(src_mac) = source_mac_from_ethernet_frame(&self.inner_scratch) {
+                self.mac_table.learn(
+                    src_mac,
+                    SINGLE_REMOTE_PEER_ID,
+                    LearnOrigin::Peer,
+                    now_ms,
+                );
+            }
+        }
+
+        self.refresh_reorder_hold();
+        self.tun_drained_count = 0;
+        warm_drained(&mut self.tun_drained);
+        let inner = &self.inner_scratch;
+        let l2 = self.l2;
+        let tun_drained = &mut self.tun_drained;
+        let tun_drained_count = &mut self.tun_drained_count;
+        let mut emit = |pkt: &[u8]| {
+            if *tun_drained_count < tun_drained.len() {
+                tun_drained[*tun_drained_count].clear();
+                tun_drained[*tun_drained_count].extend_from_slice(pkt);
+            } else {
+                tun_drained.push(pkt.to_vec());
+            }
+            *tun_drained_count += 1;
+        };
+        if self.reorder_passthrough {
+            emit(inner);
+        } else {
+            self.reorder_buffer.process(inner, l2, now_ms, emit);
+        }
+
+        let has_fb = if (class == FlowClass::Bulk || class == FlowClass::Default)
+            && now_ms.saturating_sub(self.last_feedback_ms) >= self.gap_feedback_interval_ms
+            && self.detector.has_expired_pending(now_ms)
+        {
+            self.emit_feedback_into_scratch(now_ms)
+        } else {
+            false
+        };
+
+        match (self.tun_drained_count, has_fb) {
+            (0, true) => Outcome::Send(&self.tick_scratch),
+            (0, false) => Outcome::None,
+            (1, true) => Outcome::TunWriteThenSend(&self.tun_drained[0], &self.tick_scratch),
+            (1, false) => Outcome::TunWrite(&self.tun_drained[0]),
+            (_, true) => Outcome::TunWriteBatchThenSend(
+                &self.tun_drained[..self.tun_drained_count],
+                &self.tick_scratch,
+            ),
+            (_, false) => Outcome::TunWriteBatch(&self.tun_drained[..self.tun_drained_count]),
+        }
+    }
+
     /// # Data path (`dg[0] == PacketType::Data`)
     ///
     /// Deframes → parses symbol → updates detector → FEC-decodes →
@@ -1726,70 +1926,7 @@ impl DataPlane {
                 // Traffic is a delivered, non-empty inner packet: a rekey's
                 // empty confirm frame is not (#393), and symbols still
                 // waiting on FEC are covered by `detector.has_outstanding`.
-                if !self.inner_scratch.is_empty() {
-                    self.last_traffic_ms = now_ms;
-                    self.note_data();
-                }
-                self.transport
-                    .observe_ingress(&self.inner_scratch, self.l2, now_ms);
-
-                if self.l2 {
-                    if let Some(src_mac) = source_mac_from_ethernet_frame(&self.inner_scratch) {
-                        self.mac_table.learn(
-                            src_mac,
-                            SINGLE_REMOTE_PEER_ID,
-                            LearnOrigin::Peer,
-                            now_ms,
-                        );
-                    }
-                }
-
-                self.refresh_reorder_hold();
-                self.tun_drained_count = 0;
-                warm_drained(&mut self.tun_drained);
-                let inner = &self.inner_scratch;
-                let l2 = self.l2;
-                let tun_drained = &mut self.tun_drained;
-                let tun_drained_count = &mut self.tun_drained_count;
-                let mut emit = |pkt: &[u8]| {
-                    if *tun_drained_count < tun_drained.len() {
-                        tun_drained[*tun_drained_count].clear();
-                        tun_drained[*tun_drained_count].extend_from_slice(pkt);
-                    } else {
-                        tun_drained.push(pkt.to_vec());
-                    }
-                    *tun_drained_count += 1;
-                };
-                if self.reorder_passthrough {
-                    emit(inner);
-                } else {
-                    self.reorder_buffer.process(inner, l2, now_ms, emit);
-                }
-
-                let has_fb = if (class == FlowClass::Bulk || class == FlowClass::Default)
-                    && now_ms.saturating_sub(self.last_feedback_ms) >= self.gap_feedback_interval_ms
-                    && self.detector.has_expired_pending(now_ms)
-                {
-                    self.emit_feedback_into_scratch(now_ms)
-                } else {
-                    false
-                };
-
-                match (self.tun_drained_count, has_fb) {
-                    (0, true) => Outcome::Send(&self.tick_scratch),
-                    (0, false) => Outcome::None,
-                    (1, true) => {
-                        Outcome::TunWriteThenSend(&self.tun_drained[0], &self.tick_scratch)
-                    }
-                    (1, false) => Outcome::TunWrite(&self.tun_drained[0]),
-                    (_, true) => Outcome::TunWriteBatchThenSend(
-                        &self.tun_drained[..self.tun_drained_count],
-                        &self.tick_scratch,
-                    ),
-                    (_, false) => {
-                        Outcome::TunWriteBatch(&self.tun_drained[..self.tun_drained_count])
-                    }
-                }
+                self.deliver_opened_plaintext(class, now_ms)
             }
 
             b if b == PacketType::Control as u8 => {
@@ -2153,6 +2290,23 @@ impl DataPlane {
                     // Count this retransmit for observability.
                     self.arq_retx_count = self.arq_retx_count.saturating_add(1);
 
+                    let mut ct = ct;
+                    if self.retx_holds_plaintext {
+                        let pt_len = ct.len();
+                        let wire_counter = self.sent_wire_counter(missing_counter);
+                        let cipher = if missing_counter >= self.send_step_from {
+                            &self.send_cipher
+                        } else {
+                            self.prev_send_cipher
+                                .as_ref()
+                                .unwrap_or(&self.send_cipher)
+                        };
+                        ct.resize(pt_len + 16, 0);
+                        let Ok(ct_len) = cipher.seal_in_place(wire_counter, &mut ct, pt_len) else {
+                            continue;
+                        };
+                        ct.truncate(ct_len);
+                    }
                     // Generate fresh repair symbols with the original object_id.
                     let repair_syms = self.transport.repair_object(&ct, cls, oid, extra_repair);
 

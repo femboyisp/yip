@@ -265,7 +265,7 @@ pub struct Config {
     /// Dedicated parallel worker crypto threads (`crypto_workers=N|auto` or `--crypto-workers <N|auto>`).
     /// Defaults to 0 (inline crypto).
     pub crypto_workers: usize,
-    /// Threaded data plane (`pipeline=off|on|auto`). Defaults to `off`.
+    /// Threaded data plane (`pipeline=off|on|auto`). Defaults to `auto`.
     pub pipeline: PipelineMode,
     /// Pipeline worker threads (`pipeline_workers=1..64|auto`); auto is
     /// `available_parallelism - 4` clamped to 1..=4.
@@ -840,7 +840,7 @@ impl Config {
         let mut shards: Option<usize> = None;
         let mut shard_cpu_offset: usize = 0;
         let mut crypto_workers: Option<usize> = None;
-        let mut pipeline = PipelineMode::Off;
+        let mut pipeline = PipelineMode::Auto;
         let mut pipeline_workers: Option<usize> = None;
         let mut control_socket: Option<std::path::PathBuf> = None;
         let mut control_roles = ControlRolesSpec::default();
@@ -1630,9 +1630,9 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_defaults_off() {
+    fn pipeline_defaults_auto() {
         let c = parse_min_config("");
-        assert_eq!(c.pipeline, PipelineMode::Off);
+        assert_eq!(c.pipeline, PipelineMode::Auto);
         assert!(c.pipeline_workers >= 1);
     }
 

@@ -218,7 +218,7 @@ impl Transport {
 
     /// `class`'s default [`FlowParams`], with `symbol_size` overridden by the
     /// value this `Transport` was constructed with.
-    fn params_for(&self, class: FlowClass) -> FlowParams {
+    pub fn params_for(&self, class: FlowClass) -> FlowParams {
         let mut params = class.params();
         params.symbol_size = self.symbol_size;
         params
@@ -291,6 +291,31 @@ impl Transport {
         } else {
             repair
         }
+    }
+
+    /// Plan an encode for a ciphertext of `ciphertext_len` bytes without
+    /// running RS-FEC yet: allocates `object_id` and returns
+    /// `(object_id, repair_count, params)`.
+    pub fn plan_encode_with_class(
+        &mut self,
+        ciphertext_len: usize,
+        class: FlowClass,
+    ) -> (u16, u32, FlowParams) {
+        let params = self.params_for(class);
+        let source = u32::try_from(ciphertext_len.div_ceil(usize::from(params.symbol_size)))
+            .unwrap_or(u32::MAX)
+            .max(1);
+        let repair = self.next_repairs(class, source);
+        let object_id = self.encoder.advance_object_id();
+        (object_id, repair, params)
+    }
+
+    /// Whether an object of `object_size` bytes in `class` fits in a single
+    /// FEC source symbol (`K == 1`).
+    #[must_use]
+    pub fn is_single_symbol_size(&self, object_size: u32, class: FlowClass) -> bool {
+        let symbol_size = u32::from(self.params_for(class).symbol_size);
+        object_size > 0 && object_size <= symbol_size
     }
 
     /// Zero-allocation encode using an explicit pre-computed `FlowClass`.

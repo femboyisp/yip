@@ -29,6 +29,9 @@ pub struct Batch {
     pub egress: Vec<EgressDatagram>,
     /// Emptied egress buffers kept across `clear` for reuse.
     spare: Vec<Vec<u8>>,
+    /// Opaque per-batch scratch owned by the `Dispatch`/`StageWork` pair.
+    /// Retained across [`Self::clear`] so implementations can reuse allocations.
+    pub work_state: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 impl std::fmt::Debug for Batch {
@@ -58,6 +61,7 @@ impl Batch {
             bufs,
             egress: Vec::with_capacity(BATCH_PACKETS * 4),
             spare: Vec::with_capacity(BATCH_PACKETS * 4),
+            work_state: None,
         })
     }
 

@@ -230,7 +230,7 @@ impl FecEncoder {
     }
 
     #[inline]
-    fn advance_object_id(&mut self) -> u16 {
+    pub(crate) fn advance_object_id(&mut self) -> u16 {
         let id = self.next_object_id;
         let mut next = self.next_object_id.wrapping_add(self.stride);
         if next == 0 {
@@ -279,6 +279,17 @@ impl FecEncoder {
         arena: &'a mut FecScratchArena,
     ) -> &'a [Symbol] {
         self.encode_with_arena(ciphertext, params, repair, arena)
+    }
+
+    /// Zero-allocation encode under an explicit `object_id` using an external [`FecScratchArena`].
+    pub fn encode_with_id_arena<'a>(
+        ciphertext: &[u8],
+        params: crate::FlowParams,
+        object_id: u16,
+        repair: u32,
+        arena: &'a mut FecScratchArena,
+    ) -> &'a [Symbol] {
+        Self::build_with_arena(ciphertext, params, object_id, repair, arena)
     }
 
     /// Zero-allocation encode using the encoder's internal scratch arena, returning a

@@ -281,7 +281,7 @@ impl PeerManager {
     /// for why source-address matching is primary and the raw `dg[1..9]`
     /// `by_tag` hint is secondary. The address match is an index lookup
     /// ([`established_at`](Self::established_at)), not a scan.
-    fn route_data(&self, src: SocketAddr, dg: &[u8]) -> Option<usize> {
+    pub(super) fn route_data(&self, src: SocketAddr, dg: &[u8]) -> Option<usize> {
         if dg.len() >= 9 && dg[0] == PacketType::Data as u8 {
             let tag_bytes: [u8; 8] = dg[1..9].try_into().expect("checked len >= 9 above");
             let tag = u64::from_be_bytes(tag_bytes);
@@ -367,6 +367,20 @@ impl PeerManager {
             let out = epochs.inbound_open(dg, now_ms);
             epochs.count_failed_open(now_ms);
             out
+        })
+    }
+
+    pub(super) fn dispatch_preopened(
+        &mut self,
+        idx: usize,
+        src: SocketAddr,
+        counter: u64,
+        class: yip_transport::FlowClass,
+        plaintext: &[u8],
+        now_ms: u64,
+    ) -> DispatchOut<'_> {
+        self.dispatch_opened(idx, src, |epochs| {
+            epochs.inbound_preopened_single_symbol(counter, class, plaintext, now_ms)
         })
     }
 

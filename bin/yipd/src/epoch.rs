@@ -282,6 +282,19 @@ impl EpochSet {
     /// result under `next` means the peer has switched to the new epoch →
     /// promote it (responder confirmed-switch). Steady state (no next/previous)
     /// is a single try, identical to today.
+    pub fn inbound_preopened_single_symbol(
+        &mut self,
+        counter: u64,
+        class: yip_transport::FlowClass,
+        plaintext: &[u8],
+        now_ms: u64,
+    ) -> EpochInbound {
+        Self::own(
+            self.current
+                .on_preopened_single_symbol(counter, class, plaintext, now_ms),
+        )
+    }
+
     pub fn inbound_open(&mut self, dg: &[u8], now_ms: u64) -> EpochInbound {
         // current
         let out = Self::own(self.current.on_udp_datagram(dg, now_ms));
