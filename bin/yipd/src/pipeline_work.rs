@@ -74,6 +74,9 @@ pub struct OutboundWorkItem {
 /// Per-slot scratch retained inside `Batch::work_state` across pipeline cycles.
 pub struct PipelineBatchWork {
     pub inbound: Vec<InboundWorkItem>,
+    /// O(1) map from `Batch` slot index (`0..BATCH_PACKETS`) to index in `inbound`,
+    /// or `u8::MAX` if that slot has no inbound work item.
+    pub inbound_by_slot: [u8; BATCH_PACKETS],
     pub outbound: Vec<OutboundWorkItem>,
     pub fec_arena: FecScratchArena,
     pub seal_scratch: Vec<u8>,
@@ -84,6 +87,7 @@ impl PipelineBatchWork {
     pub fn new() -> Self {
         Self {
             inbound: Vec::with_capacity(BATCH_PACKETS),
+            inbound_by_slot: [u8::MAX; BATCH_PACKETS],
             outbound: Vec::with_capacity(BATCH_PACKETS),
             fec_arena: FecScratchArena::new(),
             seal_scratch: Vec::with_capacity(2048),
@@ -162,13 +166,16 @@ fn process_inbound(
         if ct_len > bufs[item.buf_idx].len() {
             continue;
         }
-        // Copy the ciphertext payload to the start of `bufs[buf_idx]` and open in place.
-        let dst_buf = &mut bufs[item.buf_idx];
-        dst_buf[..ct_len].copy_from_slice(&sym.data);
-        if let Ok(pt_len) = item
-            .recv_cipher
-            .open_in_place(wire_counter, dst_buf, ct_len)
+        // Open into scratch first so that on AEAD failure (e.g. previous-epoch
+        // or fallback-step packet), `bufs[item.buf_idx]` still holds the intact
+        // wire datagram for `PeerManager::on_udp` fallback.
+        work.seal_scratch.clear();
+        work.seal_scratch.extend_from_slice(&sym.data);
+        if let Ok(pt_len) =
+            item.recv_cipher
+                .open_in_place(wire_counter, &mut work.seal_scratch, ct_len)
         {
+            bufs[item.buf_idx][..pt_len].copy_from_slice(&work.seal_scratch[..pt_len]);
             item.result = InboundResult::Opened {
                 peer_idx: item.peer_idx,
                 epoch: item.epoch,
@@ -472,5 +479,78 @@ mod tests {
             } => assert_eq!(&in_batch.bufs[6][..16], &[0x55u8; 16]),
             other => panic!("unexpected result 6: {other:?}"),
         }
+    }
+
+    #[test]
+    fn inbound_failed_open_preserves_wire_datagram_for_fallback() {
+        let stage = PipelineStageWork;
+        let (codec, send_cipher) = test_codec_and_cipher();
+        let wrong_cipher = Arc::new(ChaCha20Poly1305Cipher::new([99u8; 32]));
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41001);
+
+        let mut out_batch = Batch::new();
+        let payload = b"previous-epoch-packet";
+        out_batch.bufs[0][..payload.len()].copy_from_slice(payload);
+        out_batch.lens[0] = payload.len();
+        out_batch.count = 1;
+        let mut out_work = PipelineBatchWork::new();
+        out_work.outbound.push(OutboundWorkItem {
+            buf_idx: 0,
+            pt_len: payload.len(),
+            clamped_syn: None,
+            wire_counter: 100,
+            dst,
+            conn_tag: 0x1234,
+            data_type: 2,
+            class: FlowClass::Default,
+            object_id: 1,
+            repair: 0,
+            params: FlowParams {
+                symbol_size: 1200,
+                initial_repair_ratio: 0.0,
+                deadline: std::time::Duration::from_millis(10),
+                arq: false,
+            },
+            codec,
+            cipher: send_cipher,
+        });
+        out_batch.work_state = Some(Box::new(out_work));
+        stage.process(Direction::Outbound, &mut out_batch);
+        assert_eq!(out_batch.egress.len(), 1);
+        let original_wire = out_batch.egress[0].bytes.clone();
+
+        let mut in_batch = Batch::new();
+        in_batch.bufs[0][..original_wire.len()].copy_from_slice(&original_wire);
+        in_batch.lens[0] = original_wire.len();
+        in_batch.count = 1;
+        let mut in_work = PipelineBatchWork::new();
+        in_work.inbound.push(InboundWorkItem {
+            buf_idx: 0,
+            peer_idx: 0,
+            epoch: 2,
+            codec,
+            recv_cipher: wrong_cipher,
+            recv_phase: false,
+            bulk_symbol_size: 1200,
+            default_symbol_size: 1200,
+            realtime_symbol_size: 1200,
+            ack_symbol_size: 1200,
+            result: InboundResult::Fallback,
+        });
+        in_batch.work_state = Some(Box::new(in_work));
+        stage.process(Direction::Inbound, &mut in_batch);
+
+        let st = in_batch
+            .work_state
+            .as_ref()
+            .unwrap()
+            .downcast_ref::<PipelineBatchWork>()
+            .unwrap();
+        assert!(matches!(st.inbound[0].result, InboundResult::Fallback));
+        assert_eq!(
+            &in_batch.bufs[0][..original_wire.len()],
+            original_wire.as_slice(),
+            "failed worker open_in_place must not corrupt the wire datagram needed for on_udp fallback"
+        );
     }
 }

@@ -977,4 +977,55 @@ mod tests {
         assert!(is_session_type(PacketType::SteeredData as u8));
         assert!(is_session_type(PacketType::Data as u8));
     }
+
+    #[test]
+    fn is_shard0_control_datagram_handles_rekey_overlap_and_roaming() {
+        let peer_ep: SocketAddr = "198.51.100.20:5000".parse().unwrap();
+        let roamed_ep: SocketAddr = "198.51.100.99:6000".parse().unwrap();
+        let peer = peer_cfg(20, "198.51.100.20:5000");
+
+        let mut pm = PeerManager::new(
+            [21u8; 32],
+            [22u8; 32],
+            &[peer],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        pm.set_obf_psk(Some([0x11u8; 32]));
+
+        let dp_curr = fake_established_dataplane_with_obf(101, peer_ep, true);
+        let curr_obf = dp_curr.obf_key().unwrap();
+        let mut epochs = crate::epoch::EpochSet::new(Box::new(dp_curr), 0);
+
+        let dp_next = fake_established_dataplane_with_obf(102, peer_ep, true);
+        let next_obf = dp_next.obf_key().unwrap();
+        assert_ne!(curr_obf, next_obf);
+        epochs.install_next(Box::new(dp_next), [1u8; 32], vec![], 100);
+        pm.peers[0].state = PeerSessionState::Established(Box::new(epochs));
+        pm.peers[0].session_obf_key = Some(curr_obf);
+
+        let enc_ctrl_next =
+            yip_obf::obfuscate(&next_obf, PacketType::EncryptedControl as u8, &[1, 2, 3], 0)
+                .unwrap();
+        let gossip_next =
+            yip_obf::obfuscate(&next_obf, PacketType::Gossip as u8, &[4, 5, 6], 0).unwrap();
+        let data_next =
+            yip_obf::obfuscate(&next_obf, PacketType::Data as u8, &[7, 8, 9], 0).unwrap();
+
+        // Rekey overlap: next epoch's session obf key must route EncryptedControl/Gossip to shard 0.
+        assert!(pm.is_shard0_control_datagram(peer_ep, &enc_ctrl_next));
+        assert!(pm.is_shard0_control_datagram(peer_ep, &gossip_next));
+        assert!(!pm.is_shard0_control_datagram(peer_ep, &data_next));
+
+        // Roamed source address: must route EncryptedControl/Gossip to shard 0, not Data.
+        let enc_ctrl_curr =
+            yip_obf::obfuscate(&curr_obf, PacketType::EncryptedControl as u8, &[1, 2, 3], 0)
+                .unwrap();
+        let data_curr =
+            yip_obf::obfuscate(&curr_obf, PacketType::Data as u8, &[7, 8, 9], 0).unwrap();
+        assert!(pm.is_shard0_control_datagram(roamed_ep, &enc_ctrl_curr));
+        assert!(!pm.is_shard0_control_datagram(roamed_ep, &data_curr));
+    }
 }

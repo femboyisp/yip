@@ -1005,15 +1005,63 @@ impl PeerManager {
         let Some(net_key) = self.obf_key else {
             return crate::sharding::is_peer_control(dg);
         };
-        if let Some((ptype, _)) = yip_obf::deobfuscate(&net_key, dg) {
-            return crate::sharding::is_peer_control(&[ptype]);
-        }
-        if let Some(idx) = self.route_data(src, dg) {
-            if let Some(sess_key) = self.peers[idx].session_obf_key {
-                if let Some((ptype, _)) = yip_obf::deobfuscate(&sess_key, dg) {
-                    return ptype == PacketType::EncryptedControl as u8
-                        || ptype == PacketType::Gossip as u8;
+        let is_session_ctrl = |ptype: u8| {
+            ptype == PacketType::EncryptedControl as u8 || ptype == PacketType::Gossip as u8
+        };
+        let check_peer = |idx: usize, peek_only: bool| -> Option<bool> {
+            let PeerSessionState::Established(ref epochs) = self.peers[idx].state else {
+                return None;
+            };
+            let mut keys = epochs.candidate_obf_keys();
+            if keys.is_empty() {
+                if let Some(k) = self.peers[idx].session_obf_key {
+                    keys.push(k);
                 }
+            }
+            for key in keys {
+                if peek_only && yip_obf::peek_header(&key, dg).is_none() {
+                    continue;
+                }
+                if let Some((ptype, _)) = yip_obf::deobfuscate(&key, dg) {
+                    if ptype == yip_obf::JUNK_TYPE {
+                        return Some(false);
+                    }
+                    if is_session_ctrl(ptype) {
+                        return Some(true);
+                    }
+                    if ptype == PacketType::Data as u8
+                        || ptype == PacketType::SteeredData as u8
+                        || ptype == PacketType::Control as u8
+                    {
+                        return Some(false);
+                    }
+                }
+            }
+            None
+        };
+        // (a) Known established peer at `src` (checks current + previous epoch obf keys).
+        let known = self.established_at(src);
+        if let Some(idx) = known {
+            if let Some(is_ctrl) = check_peer(idx, false) {
+                return is_ctrl;
+            }
+        }
+        // (b) Pre-session network key (handshakes / rendezvous).
+        if let Some((ptype, _)) = yip_obf::deobfuscate(&net_key, dg) {
+            if ptype == yip_obf::JUNK_TYPE {
+                return false;
+            }
+            if crate::sharding::is_peer_control(&[ptype]) {
+                return true;
+            }
+        }
+        // (a') Roaming peer whose endpoint has not updated on this shard yet.
+        for idx in 0..self.peers.len() {
+            if Some(idx) == known {
+                continue;
+            }
+            if let Some(is_ctrl) = check_peer(idx, true) {
+                return is_ctrl;
             }
         }
         false
@@ -2809,6 +2857,7 @@ impl Dispatch for PeerManager {
             return;
         };
         work.inbound.clear();
+        work.inbound_by_slot.fill(u8::MAX);
         work.outbound.clear();
 
         for i in 0..batch.count {
@@ -2826,6 +2875,8 @@ impl Dispatch for PeerManager {
             };
             let epoch = epochs.epoch();
             let (codec, recv_cipher, recv_phase, sizes) = epochs.current().inbound_worker_keys();
+            let item_idx = u8::try_from(work.inbound.len()).unwrap_or(u8::MAX);
+            work.inbound_by_slot[i] = item_idx;
             work.inbound.push(InboundWorkItem {
                 buf_idx: i,
                 peer_idx,
@@ -2857,19 +2908,18 @@ impl Dispatch for PeerManager {
             .as_ref()
             .and_then(|s| s.downcast_ref::<PipelineBatchWork>())
             .and_then(|work| {
-                work.inbound
-                    .iter()
-                    .find(|item| item.buf_idx == index)
-                    .and_then(|item| match item.result {
-                        InboundResult::Opened {
-                            peer_idx,
-                            epoch,
-                            counter,
-                            class,
-                            pt_len,
-                        } => Some((peer_idx, epoch, counter, class, pt_len)),
-                        InboundResult::Fallback => None,
-                    })
+                let slot = *work.inbound_by_slot.get(index)?;
+                let item = work.inbound.get(usize::from(slot))?;
+                match item.result {
+                    InboundResult::Opened {
+                        peer_idx,
+                        epoch,
+                        counter,
+                        class,
+                        pt_len,
+                    } => Some((peer_idx, epoch, counter, class, pt_len)),
+                    InboundResult::Fallback => None,
+                }
             });
 
         if let Some((peer_idx, epoch, counter, class, pt_len)) = preopened {

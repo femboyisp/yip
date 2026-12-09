@@ -569,12 +569,11 @@ pub struct DataPlane {
     tick_tun_drained_count: usize,
     /// The current send step's cipher, for the outbound crypto pool.
     pub send_cipher: Arc<ChaCha20Poly1305Cipher>,
-    /// The previous send step's cipher (for ARQ retransmit if `retx` holds plaintext).
+    /// The previous send step's cipher (kept only during `PHASE_GRACE_MS` when
+    /// `retx` holds deferred-seal plaintext entries, then cleared for forward secrecy).
     prev_send_cipher: Option<Arc<ChaCha20Poly1305Cipher>>,
     /// The current receive step's cipher, for the pipeline inbound worker.
     pub recv_cipher: Arc<ChaCha20Poly1305Cipher>,
-    /// True when `retx` stores plaintext (offloaded pipeline sealing).
-    retx_holds_plaintext: bool,
     pub outbound_pool: Option<OutboundCryptoPool>,
     pub crypto_workers: usize,
 }
@@ -898,7 +897,6 @@ impl DataPlane {
             send_cipher,
             prev_send_cipher: None,
             recv_cipher,
-            retx_holds_plaintext: false,
             outbound_pool: None,
             crypto_workers: 0,
         }
@@ -1211,7 +1209,11 @@ impl DataPlane {
         };
         if step > self.session.send_step() {
             self.prev_send_phase = self.session.send_step() & 1 == 1;
-            self.prev_send_cipher = Some(Arc::clone(&self.send_cipher));
+            self.prev_send_cipher = if self.retx.has_plaintext() {
+                Some(Arc::clone(&self.send_cipher))
+            } else {
+                None
+            };
             self.session.advance_send_to(step);
             self.ctrl_codec.advance_send_to(step);
             self.send_step_from = self.session.send_counter();
@@ -1226,7 +1228,10 @@ impl DataPlane {
         }
         if step > self.session.recv_step() {
             self.session.advance_recv_to(step);
-            self.recv_cipher = Arc::new(ChaCha20Poly1305Cipher::new(*self.session.recv_key()));
+            let mut key = *self.session.recv_key();
+            let cipher = ChaCha20Poly1305Cipher::new(key);
+            key.zeroize();
+            self.recv_cipher = Arc::new(cipher);
             // See [`FallbackCipher`]: it goes once the receive step moves.
             self.fallback_cipher = None;
         }
@@ -1236,6 +1241,7 @@ impl DataPlane {
         if self.ratchet_clock(now_ms) >= self.boundary(step).saturating_add(PHASE_GRACE_MS) {
             self.session.drop_previous_recv();
             self.ctrl_codec.drop_previous_recv();
+            self.prev_send_cipher = None;
         }
     }
 
@@ -1491,14 +1497,16 @@ impl DataPlane {
         }
 
         if class.params().arq {
-            self.retx_holds_plaintext = true;
             let mut buf = self
                 .retx_buf_pool
                 .pop()
                 .unwrap_or_else(|| Vec::with_capacity(ct_len));
             buf.clear();
             buf.extend_from_slice(effective_inner);
-            if let Some(mut recycled) = self.retx.put(counter, buf, class, object_id, now_ms) {
+            if let Some(mut recycled) = self
+                .retx
+                .put_plaintext(counter, buf, class, object_id, now_ms)
+            {
                 recycled.clear();
                 if self.retx_buf_pool.len() < 512 {
                     self.retx_buf_pool.push(recycled);
@@ -2255,13 +2263,19 @@ impl DataPlane {
                     }
                     let retx_entry = self
                         .retx
-                        .get(missing_counter, now_ms)
-                        .map(|(ct, cls, oid)| (ct.to_vec(), cls, oid));
+                        .get_with_kind(missing_counter, now_ms)
+                        .map(|(ct, cls, oid, is_pt)| (ct.to_vec(), cls, oid, is_pt));
 
-                    let Some((ct, cls, oid)) = retx_entry else {
+                    let Some((ct, cls, oid, is_plaintext)) = retx_entry else {
                         continue;
                     };
                     if !cls.params().arq {
+                        continue;
+                    }
+                    if is_plaintext
+                        && missing_counter < self.send_step_from
+                        && self.prev_send_cipher.is_none()
+                    {
                         continue;
                     }
 
@@ -2288,13 +2302,16 @@ impl DataPlane {
                     self.arq_retx_count = self.arq_retx_count.saturating_add(1);
 
                     let mut ct = ct;
-                    if self.retx_holds_plaintext {
+                    if is_plaintext {
                         let pt_len = ct.len();
                         let wire_counter = self.sent_wire_counter(missing_counter);
                         let cipher = if missing_counter >= self.send_step_from {
                             &self.send_cipher
                         } else {
-                            self.prev_send_cipher.as_ref().unwrap_or(&self.send_cipher)
+                            let Some(prev) = self.prev_send_cipher.as_ref() else {
+                                continue;
+                            };
+                            prev
                         };
                         ct.resize(pt_len + 16, 0);
                         let Ok(ct_len) = cipher.seal_in_place(wire_counter, &mut ct, pt_len) else {
@@ -5551,6 +5568,99 @@ mod tests {
             a.pmtu.max_mss_for_packet(true),
             1220,
             "IPv6 MSS must strictly clamp to 1220 floor per RFC 8200"
+        );
+    }
+
+    #[test]
+    fn prev_send_cipher_only_kept_for_plaintext_retx_and_cleared_after_grace() {
+        const CREATED: u64 = 1_000;
+        let (mut a, _b) = ratcheting_pair(CREATED);
+        let interval = ratchet_interval(&a);
+
+        // Step 1 with no plaintext entries in `retx`: prev_send_cipher must stay None.
+        let b1 = CREATED + interval;
+        a.step_keys(b1);
+        assert!(
+            a.prev_send_cipher.is_none(),
+            "prev_send_cipher must not be retained when retx has no plaintext entries"
+        );
+
+        // Insert a deferred-seal plaintext entry via prepare_outbound_item (large TCP -> Bulk -> arq=true).
+        let mut pkt = vec![0u8; 1200];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&1200u16.to_be_bytes());
+        pkt[9] = 6; // TCP
+        let item = a
+            .prepare_outbound_item(&pkt, 0, b1 + 10)
+            .expect("prepare_outbound_item succeeds");
+        assert!(a.retx.has_plaintext());
+        assert_eq!(item.buf_idx, 0);
+
+        // Step 2: prev_send_cipher is retained during PHASE_GRACE_MS.
+        let b2 = CREATED + 2 * interval;
+        a.step_keys(b2);
+        assert!(
+            a.prev_send_cipher.is_some(),
+            "prev_send_cipher must be retained during grace when retx has plaintext"
+        );
+
+        // Once PHASE_GRACE_MS elapses, prev_send_cipher must be cleared for forward secrecy.
+        a.step_keys(b2 + PHASE_GRACE_MS);
+        assert!(
+            a.prev_send_cipher.is_none(),
+            "prev_send_cipher must be cleared once PHASE_GRACE_MS elapses"
+        );
+    }
+
+    #[test]
+    fn mixed_prepare_outbound_item_and_on_tun_into_retx_does_not_double_seal() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let mut pkt0 = vec![0u8; 1200];
+        pkt0[0] = 0x45;
+        pkt0[2..4].copy_from_slice(&1200u16.to_be_bytes());
+        pkt0[9] = 6; // TCP -> Bulk (arq=true)
+        let mut pkt1 = pkt0.clone();
+        pkt1[100] = 0xab;
+
+        // Counter 0: pipeline offload path stores plaintext in `retx`.
+        let item0 = a
+            .prepare_outbound_item(&pkt0, 0, CREATED + 1)
+            .expect("prepare_outbound_item");
+        let c0 = split_wire_counter(item0.wire_counter).0;
+        assert!(a.retx.get_with_kind(c0, CREATED + 1).expect("c0 in retx").3);
+
+        // Counter 1: fallback `on_tun_into` path stores ciphertext in `retx`.
+        let mut out = Vec::new();
+        a.on_tun_into(&pkt1, CREATED + 2, &mut out);
+        assert!(!out.is_empty());
+        let c1 = split_wire_counter(data_wire_counter(&out[0])).0;
+        assert!(
+            !a.retx.get_with_kind(c1, CREATED + 2).expect("c1 in retx").3,
+            "on_tun_into entry must be tagged as ciphertext, not plaintext"
+        );
+
+        // Ask `a` to ARQ-retransmit counter 1 via a signed LossReport from `b`.
+        a.retx_budget = RETX_BUDGET_MAX;
+        let report = yip_transport::LossReport {
+            delivered_count: 1,
+            high_counter: c1 + 1,
+            missing: vec![c1],
+        };
+        let frame = ControlFrame::Feedback(report);
+        let sealed = b.session.seal(&frame.encode()).expect("seal feedback");
+        let mut ctrl_dg = vec![PacketType::Control as u8];
+        ctrl_dg.extend_from_slice(&sealed.counter.to_be_bytes());
+        ctrl_dg.extend_from_slice(&sealed.ciphertext);
+        let retx_dgs = match a.on_udp_datagram(&ctrl_dg, CREATED + 10) {
+            Outcome::Send(dgs) => dgs.to_vec(),
+            _ => panic!("expected ARQ Send outcome"),
+        };
+        assert!(!retx_dgs.is_empty(), "expected repair datagrams for c1");
+        // Verify `b` can actually decrypt and deliver `pkt1` (not double-sealed).
+        assert!(
+            delivers(&mut b, &retx_dgs, CREATED + 20),
+            "ARQ repair of on_tun_into packet must decrypt cleanly (not double-sealed)"
         );
     }
 }
