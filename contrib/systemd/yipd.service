@@ -11,7 +11,8 @@ Restart=always
 RestartSec=3s
 
 # Privileges and capabilities
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_IPC_LOCK
+# CAP_CHOWN gives the control socket to the yip group.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_IPC_LOCK CAP_CHOWN
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_IPC_LOCK
 LimitMEMLOCK=infinity
 

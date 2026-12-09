@@ -10,10 +10,76 @@ pub use crate::metrics::SplitTunnelTelemetry;
 use crate::peer::PeerStats;
 use crate::ticket::NetworkTicket;
 
+/// The newest control protocol version this build speaks.
+///
+/// Version 0 is the unversioned protocol: a connection that never sends
+/// [`ControlCmd::Hello`]. From version 1 on, evolution is additive only: new
+/// commands, new optional request fields, new response fields. A change that
+/// would break a version-1 client is a new version.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// The oldest versioned protocol this build still speaks.
+pub const MIN_PROTOCOL_VERSION: u32 = 1;
+
+/// A range of protocol versions, both ends inclusive.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VersionRange {
+    pub min_version: u32,
+    pub max_version: u32,
+}
+
+impl VersionRange {
+    /// The versions this build speaks.
+    pub const SUPPORTED: Self = Self {
+        min_version: MIN_PROTOCOL_VERSION,
+        max_version: PROTOCOL_VERSION,
+    };
+
+    /// The newest version both ranges contain, if any.
+    pub fn negotiate(self, other: Self) -> Option<u32> {
+        let hi = self.max_version.min(other.max_version);
+        let lo = self.min_version.max(other.min_version);
+        (lo <= hi).then_some(hi)
+    }
+}
+
+/// Why a command failed, for clients to act on without parsing `error`.
+///
+/// Unknown codes from a newer daemon decode as [`ErrorCode::Failed`].
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// No protocol version in common; `supported` says which the daemon speaks.
+    UnsupportedVersion,
+    /// The request was not a JSON object with a `cmd` string.
+    InvalidRequest,
+    /// The `cmd` is not one this daemon knows.
+    UnknownCommand,
+    /// A field is not allowed at the negotiated protocol version.
+    FieldNotAllowed,
+    /// The caller is not root, the daemon's user, or in the control group.
+    Forbidden,
+    /// The request line exceeds the size limit.
+    PayloadTooLarge,
+    /// Too many control clients are connected.
+    Busy,
+    /// The daemon is shutting down.
+    ShuttingDown,
+    /// The command ran and did not succeed (peer unknown, bad value, ...).
+    /// Last, so codes from a newer daemon decode as this.
+    #[default]
+    #[serde(other)]
+    Failed,
+}
+
 /// Inbound control commands received over the UNIX socket.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "cmd")]
 pub enum ControlCmd {
+    /// Negotiate a protocol version. The reply is [`ControlResponse::Hello`],
+    /// or an `unsupported_version` error that leaves the connection open.
+    #[serde(rename = "hello")]
+    Hello { min_version: u32, max_version: u32 },
     #[serde(rename = "status")]
     Status,
     #[serde(rename = "list_peers")]
@@ -124,31 +190,77 @@ pub enum ControlCmd {
     },
     #[serde(rename = "reload")]
     Reload {
-        #[serde(default)]
+        /// Deprecated, version 0 only: a config file to read instead of the
+        /// daemon's own. Refused (`field_not_allowed`) from version 1 on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
     },
     #[serde(rename = "get_config")]
     GetConfig,
 }
 
+/// How much power a control command needs, lowest first. A peer granted a
+/// tier may run every command at or below it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlTier {
+    /// Look at the daemon: status, peers, routes, metrics, config.
+    Read,
+    /// Run the tunnel without changing who is in it: FEC, DAITA and
+    /// split-tunnel settings, pings, traces, crypto counters.
+    Operate,
+    /// Change membership or the daemon itself: peers, transports, tickets,
+    /// certificates, rekeys, XDP mode, reloads.
+    Admin,
+}
+
+impl ControlTier {
+    /// The tier's name, as the config and error messages spell it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Operate => "operate",
+            Self::Admin => "admin",
+        }
+    }
+}
+
 impl ControlCmd {
-    /// Returns true if this command performs daemon state mutations or active network probing
-    /// requiring root or daemon-owner credentials.
+    /// The tier a peer needs to run this command.
+    pub fn tier(&self) -> ControlTier {
+        match self {
+            Self::Hello { .. }
+            | Self::Status
+            | Self::ListPeers
+            | Self::CertStatus
+            | Self::GetFecStatus
+            | Self::GetDaitaStatus
+            | Self::GetRoutes
+            | Self::GetTopology
+            | Self::GetSplitTunnelStatus
+            | Self::GetMetrics { .. }
+            | Self::GetXdpStatus
+            | Self::GetConfig => ControlTier::Read,
+            Self::SetFecConfig { .. }
+            | Self::SetDaitaConfig { .. }
+            | Self::SetSplitTunnelConfig { .. }
+            | Self::PingPeer { .. }
+            | Self::TracePath { .. }
+            | Self::GetCryptoStatus { .. } => ControlTier::Operate,
+            Self::AddPeer { .. }
+            | Self::RemovePeer { .. }
+            | Self::SetTransport { .. }
+            | Self::CertRenew
+            | Self::TriggerRekey { .. }
+            | Self::SetXdpMode { .. }
+            | Self::CreateTicket { .. }
+            | Self::Reload { .. } => ControlTier::Admin,
+        }
+    }
+
+    /// Whether this command needs more than the read tier.
     pub fn is_privileged(&self) -> bool {
-        !matches!(
-            self,
-            Self::Status
-                | Self::ListPeers
-                | Self::CertStatus
-                | Self::GetFecStatus
-                | Self::GetDaitaStatus
-                | Self::GetRoutes
-                | Self::GetTopology
-                | Self::GetSplitTunnelStatus
-                | Self::GetMetrics { .. }
-                | Self::GetXdpStatus
-                | Self::GetConfig
-        )
+        self.tier() > ControlTier::Read
     }
 }
 
@@ -164,6 +276,12 @@ const fn default_ping_timeout_ms() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
 pub enum ControlResponse {
+    /// The version a [`ControlCmd::Hello`] settled on.
+    Hello {
+        ok: bool,
+        protocol_version: u32,
+        supported: VersionRange,
+    },
     Status {
         ok: bool,
         version: String,
@@ -321,7 +439,43 @@ pub enum ControlResponse {
     Err {
         ok: bool,
         error: String,
+        #[serde(default)]
+        code: ErrorCode,
+        /// The daemon's versions, on an `unsupported_version` error.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supported: Option<VersionRange>,
     },
+}
+
+impl ControlResponse {
+    /// A failed command: [`ErrorCode::Failed`] with `error` for people.
+    pub fn err(error: impl Into<String>) -> Self {
+        Self::err_with(ErrorCode::Failed, error)
+    }
+
+    /// A failure with a specific code.
+    pub fn err_with(code: ErrorCode, error: impl Into<String>) -> Self {
+        Self::Err {
+            ok: false,
+            error: error.into(),
+            code,
+            supported: None,
+        }
+    }
+
+    /// No version in common with `client`.
+    pub fn unsupported_version(client: VersionRange) -> Self {
+        let ours = VersionRange::SUPPORTED;
+        Self::Err {
+            ok: false,
+            error: format!(
+                "no common protocol version: client speaks {}..={}, daemon speaks {}..={}",
+                client.min_version, client.max_version, ours.min_version, ours.max_version
+            ),
+            code: ErrorCode::UnsupportedVersion,
+            supported: Some(ours),
+        }
+    }
 }
 
 /// Static daemon configuration inspectable via control socket.
@@ -941,6 +1095,58 @@ mod tests {
     }
 
     #[test]
+    fn versions_negotiate_to_the_newest_common_one() {
+        let r = |min_version, max_version| VersionRange {
+            min_version,
+            max_version,
+        };
+        assert_eq!(r(1, 3).negotiate(r(2, 5)), Some(3));
+        assert_eq!(r(1, 1).negotiate(r(1, 1)), Some(1));
+        assert_eq!(r(1, 1).negotiate(r(2, 3)), None);
+        assert_eq!(r(2, 3).negotiate(r(1, 1)), None);
+        assert_eq!(r(1, 3).negotiate(r(3, 2)), None, "an empty client range");
+    }
+
+    /// Responses are untagged: each must decode back as itself, an error
+    /// without a code (an older daemon) as `failed`, and an unknown code
+    /// (a newer one) as `failed` too.
+    #[test]
+    fn responses_round_trip_and_error_codes_degrade() {
+        for resp in [
+            ControlResponse::Hello {
+                ok: true,
+                protocol_version: 1,
+                supported: VersionRange::SUPPORTED,
+            },
+            ControlResponse::err("peer not found"),
+            ControlResponse::err_with(ErrorCode::Forbidden, "no"),
+            ControlResponse::unsupported_version(VersionRange {
+                min_version: 2,
+                max_version: 3,
+            }),
+            ControlResponse::Ack {
+                ok: true,
+                message: "done".into(),
+            },
+        ] {
+            let json = serde_json::to_string(&resp).unwrap();
+            let back: ControlResponse = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, resp, "{json}");
+        }
+        let old: ControlResponse = serde_json::from_str(r#"{"ok":false,"error":"x"}"#).unwrap();
+        assert_eq!(old, ControlResponse::err("x"));
+        let newer: ControlResponse =
+            serde_json::from_str(r#"{"ok":false,"error":"x","code":"from_the_future"}"#).unwrap();
+        assert_eq!(newer, ControlResponse::err("x"));
+        let json = serde_json::to_string(&ControlResponse::err_with(
+            ErrorCode::UnsupportedVersion,
+            "x",
+        ))
+        .unwrap();
+        assert!(json.contains(r#""code":"unsupported_version""#), "{json}");
+    }
+
+    #[test]
     fn test_control_cmd_privilege_classification() {
         assert!(!ControlCmd::Status.is_privileged());
         assert!(!ControlCmd::ListPeers.is_privileged());
@@ -974,5 +1180,49 @@ mod tests {
             endpoint: None,
         }
         .is_privileged());
+    }
+
+    #[test]
+    fn each_command_needs_its_tier() {
+        let tier = |json: &str| {
+            serde_json::from_str::<ControlCmd>(json)
+                .unwrap_or_else(|e| panic!("{json}: {e}"))
+                .tier()
+        };
+        for json in [
+            r#"{"cmd":"hello","min_version":1,"max_version":1}"#,
+            r#"{"cmd":"status"}"#,
+            r#"{"cmd":"get_config"}"#,
+        ] {
+            assert_eq!(tier(json), ControlTier::Read, "{json}");
+        }
+        for json in [
+            r#"{"cmd":"set_fec_config"}"#,
+            r#"{"cmd":"set_daita_config"}"#,
+            r#"{"cmd":"set_split_tunnel"}"#,
+            r#"{"cmd":"ping_peer","peer_node_id":"x"}"#,
+            r#"{"cmd":"trace_path","peer_node_id":"x"}"#,
+            r#"{"cmd":"get_crypto_status"}"#,
+        ] {
+            assert_eq!(tier(json), ControlTier::Operate, "{json}");
+        }
+        for json in [
+            r#"{"cmd":"add_peer","public_key":"x"}"#,
+            r#"{"cmd":"remove_peer","public_key":"x"}"#,
+            r#"{"cmd":"set_transport","public_key":"x","transport":"udp"}"#,
+            r#"{"cmd":"cert_renew"}"#,
+            r#"{"cmd":"trigger_rekey","peer":"x"}"#,
+            r#"{"cmd":"set_xdp_mode","mode":"off"}"#,
+            r#"{"cmd":"create_ticket"}"#,
+            r#"{"cmd":"reload"}"#,
+        ] {
+            assert_eq!(tier(json), ControlTier::Admin, "{json}");
+        }
+        assert!(ControlTier::Read < ControlTier::Operate);
+        assert!(ControlTier::Operate < ControlTier::Admin);
+        let names: Vec<_> = [ControlTier::Read, ControlTier::Operate, ControlTier::Admin]
+            .map(ControlTier::name)
+            .into();
+        assert_eq!(names, ["read", "operate", "admin"]);
     }
 }
