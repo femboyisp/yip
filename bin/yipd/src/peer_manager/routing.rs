@@ -363,7 +363,11 @@ impl PeerManager {
         dg: &[u8],
         now_ms: u64,
     ) -> DispatchOut<'_> {
-        self.dispatch_opened(idx, src, |epochs| epochs.inbound_open(dg, now_ms))
+        self.dispatch_opened(idx, src, |epochs| {
+            let out = epochs.inbound_open(dg, now_ms);
+            epochs.count_failed_open(now_ms);
+            out
+        })
     }
 
     /// Act on a control packet that another shard opened.
@@ -396,7 +400,11 @@ impl PeerManager {
                 conn_tag: epochs.conn_tag(),
             });
         }
-        if let Some((conn_tag, counter, payload)) = epochs.take_opened_control() {
+        // Each of the (at most three) epochs holds at most two: an opened
+        // control packet and a learned `Capabilities`.
+        for (conn_tag, counter, payload) in
+            std::iter::from_fn(|| epochs.take_opened_control()).take(6)
+        {
             self.shard_msgs
                 .push(ShardMsg::SharedControl(SharedControlMsg {
                     peer_pk,
@@ -405,6 +413,27 @@ impl PeerManager {
                     payload,
                     src,
                 }));
+        }
+    }
+
+    /// Peer `idx`'s current epoch cannot open what the peer sends: its step
+    /// clock is out of line with the peer's (a suspend, a paused VM). Ask for
+    /// a new handshake, which starts both clocks again. Only shard 0 rekeys,
+    /// so another shard asks it to.
+    pub(super) fn rekey_desynced(&mut self, idx: usize) {
+        let peer_pk = self.peers[idx].pubkey;
+        let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
+            return;
+        };
+        let conn_tag = epochs.conn_tag();
+        eprintln!("peer_manager: key steps out of line with the peer's; rekeying");
+        // Only a sharded daemon has a shard other than 0.
+        if self.shard_id != 0 {
+            self.shard_msgs
+                .push(ShardMsg::ForceRekey { peer_pk, conn_tag });
+        } else {
+            epochs.force_rekey = true;
+            self.wake_peer(idx);
         }
     }
 
@@ -430,6 +459,7 @@ impl PeerManager {
         // candidate or `None`).
         let prev_epoch = epochs.epoch();
         let opened = open(epochs);
+        let desync = epochs.take_desync_rekey();
         let promoted_epoch = if epochs.epoch() != prev_epoch {
             let ep = epochs.epoch();
             let obf = epochs.current_obf_key();
@@ -451,6 +481,9 @@ impl PeerManager {
             self.metrics.record_fec_burst_drop(burst_diff);
         }
         self.share_with_shards(idx, src, promoted_epoch.is_some());
+        if desync {
+            self.rekey_desynced(idx);
+        }
         if let Some((ep, obf)) = promoted_epoch {
             self.peers[idx].session_obf_key = obf;
             self.metrics.record_rekey();

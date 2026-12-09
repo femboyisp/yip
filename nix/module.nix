@@ -46,7 +46,21 @@ in
           "--listen-udp"
           "0.0.0.0:443"
         ];
-        description = "Arguments for yip-rendezvous.";
+        description = ''
+          Arguments for yip-rendezvous. They must say how nodes register:
+          `--roots <path> --network-id <hex32>` (signed registrations,
+          recommended), `--roots-dir <dir>`, `--allow-unsigned` (anyone can
+          claim any node id, GHSA-6h6h), or `--listen-tcp` (registrations over
+          the TLS front only). The server will not start without one.
+        '';
+        example = [
+          "--listen-udp"
+          "0.0.0.0:443"
+          "--roots"
+          "/etc/yip/roots.pem"
+          "--network-id"
+          "00000000000000000000000000000000"
+        ];
       };
     };
   };
@@ -54,6 +68,10 @@ in
   config = lib.mkMerge [
     (mkIf cfg.enable {
       boot.kernelModules = [ "tun" ];
+
+      # Members of `yip` may use yipd's control socket without root.
+      users.groups.yip = { };
+      users.groups.yip-operators = { };
 
       systemd.services.yipd = {
         description = "yip high-performance obfuscated mesh VPN daemon";
@@ -75,6 +93,8 @@ in
             "CAP_NET_RAW"
             "CAP_BPF"
             "CAP_IPC_LOCK"
+            # Gives the control socket to the yip group.
+            "CAP_CHOWN"
           ];
           AmbientCapabilities = [
             "CAP_NET_ADMIN"
@@ -105,6 +125,21 @@ in
     })
 
     (mkIf cfg.rendezvous.enable {
+      assertions = [
+        {
+          assertion = lib.any (flag: lib.elem flag cfg.rendezvous.extraArgs) [
+            "--roots"
+            "--roots-dir"
+            "--allow-unsigned"
+            "--listen-tcp"
+          ];
+          message = ''
+            services.yip.rendezvous.extraArgs must say how nodes register: add
+            "--roots" <path> "--network-id" <hex32> (signed registrations,
+            recommended) or "--allow-unsigned" (anyone can claim any node id).
+          '';
+        }
+      ];
       systemd.services.yip-rendezvous = {
         description = "yip rendezvous & relay server";
         documentation = [ "https://github.com/femboyisp/yip" ];
@@ -121,6 +156,8 @@ in
           );
           Restart = "always";
           RestartSec = "3s";
+          # Exit status 2: the arguments are wrong, and will be again.
+          RestartPreventExitStatus = 2;
 
           CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];
           AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];

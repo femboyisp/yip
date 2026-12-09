@@ -2,7 +2,7 @@
 //! TTL, per-source rate limiting, and blind relay forwarding. No I/O — the
 //! `bin/yip-rendezvous` loop owns the socket and the clock.
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -77,6 +77,11 @@ struct Reg {
     /// none). A refresh carrying the identical cert under the same
     /// generation skips the CA signature check (see `verify_registration`).
     roots_gen: u64,
+    /// Which of this server's addresses the registration arrived on, so
+    /// datagrams for this client leave from the address its NAT expects
+    /// (#394). Set only by an accepted registration, never by other
+    /// datagrams, so a spoofed source cannot redirect it.
+    local: Option<IpAddr>,
 }
 
 /// Registrations are keyed by the network a verified `RegisterSigned` proved
@@ -416,6 +421,15 @@ impl RendezvousServer {
         true
     }
 
+    /// The local address the live registration at `addr` arrived on, if one
+    /// is known: the source to send to `addr` from.
+    pub fn local_addr_for(&self, addr: SocketAddr, now_ms: u64) -> Option<IpAddr> {
+        let reg = self.regs.get(self.addr_index.get(&addr)?)?;
+        (reg.addr == addr && reg.expiry_ms > now_ms)
+            .then_some(reg.local)
+            .flatten()
+    }
+
     /// Evict expired registrations. Call on a timer from the socket loop.
     pub fn sweep(&mut self, now_ms: u64) {
         let counts = &mut self.counts;
@@ -537,6 +551,7 @@ impl RendezvousServer {
                 // previous one.
                 record: None,
                 roots_gen: 0,
+                local: None,
             },
         );
         true
@@ -613,6 +628,20 @@ impl RendezvousServer {
         now_ms: u64,
         now_secs: u64,
     ) -> Vec<(SocketAddr, Message)> {
+        self.handle_on(src, None, msg, now_ms, now_secs)
+    }
+
+    /// [`handle`](Self::handle) for a datagram that arrived on the local
+    /// address `local`: an accepted registration remembers it, for
+    /// [`local_addr_for`](Self::local_addr_for).
+    pub fn handle_on(
+        &mut self,
+        src: SocketAddr,
+        local: Option<IpAddr>,
+        msg: Message,
+        now_ms: u64,
+        now_secs: u64,
+    ) -> Vec<(SocketAddr, Message)> {
         if !self.rate_ok(src, now_ms) {
             return Vec::new();
         }
@@ -624,7 +653,20 @@ impl RendezvousServer {
                 if !self.allow_unsigned {
                     return Vec::new();
                 }
-                self.register_if_fresh(node, counter, src, now_ms);
+                // An unsigned refresh proves nothing beyond the source
+                // address, which can be forged: it keeps the local address
+                // of the live registration it refreshes. Only a new (or
+                // lapsed) registration takes the one it arrived on.
+                let kept = self
+                    .regs
+                    .get(&(None, node))
+                    .filter(|r| r.expiry_ms > now_ms)
+                    .and_then(|r| r.local);
+                if self.register_if_fresh(node, counter, src, now_ms) {
+                    if let Some(reg) = self.regs.get_mut(&(None, node)) {
+                        reg.local = kept.or(local);
+                    }
+                }
                 Vec::new()
             }
             Message::RegisterSigned { record } => {
@@ -646,6 +688,7 @@ impl RendezvousServer {
                     if let Some(reg) = self.regs.get_mut(&key) {
                         reg.record = Some(Box::new(record));
                         reg.roots_gen = roots_gen;
+                        reg.local = local;
                     }
                 }
                 Vec::new()
@@ -901,6 +944,38 @@ mod tests {
         }
         assert_eq!(s.rates.len(), 2_000);
         assert!(s.rates.len() <= MAX_RATE_ENTRIES);
+    }
+
+    #[test]
+    fn the_local_address_comes_only_from_an_accepted_registration() {
+        let near: IpAddr = "198.51.100.1".parse().unwrap();
+        let far: IpAddr = "203.0.113.1".parse().unwrap();
+        let mut s = RendezvousServer::new_unsigned(0);
+        let a = addr("192.0.2.1:4000");
+        let node = node_id(&[1u8; 32]);
+        let reg = |counter| Message::Register { node, counter };
+        assert_eq!(s.local_addr_for(a, 0), None, "never registered");
+        s.handle_on(a, Some(far), reg(1), 0, now_secs(0));
+        assert_eq!(s.local_addr_for(a, 0), Some(far));
+        // A spoofed Lookup from the client's address, to the other local
+        // address, does not move it.
+        s.handle_on(a, Some(near), Message::Lookup { node }, 1, now_secs(1));
+        assert_eq!(s.local_addr_for(a, 1), Some(far));
+        // Nor does a replayed (stale) registration.
+        s.handle_on(a, Some(near), reg(1), 2, now_secs(2));
+        assert_eq!(s.local_addr_for(a, 2), Some(far));
+        // Nor does a fresh unsigned one: its source can be forged, so a
+        // refresh keeps the live registration's local address.
+        s.handle_on(a, Some(near), reg(2), 3, now_secs(3));
+        assert_eq!(s.local_addr_for(a, 3), Some(far));
+        // It lapses with the registration, and other addresses have none.
+        assert_eq!(s.local_addr_for(a, 3 + REG_TTL_MS), None);
+        assert_eq!(s.local_addr_for(addr("192.0.2.2:4000"), 3), None);
+        // A registration after the lapse takes its own.
+        let later = 3 + REG_TTL_MS;
+        s.handle_on(a, Some(near), reg(3), later, now_secs(later));
+        assert_eq!(s.local_addr_for(a, later), Some(near));
+        assert_eq!(s.local_addr_for(addr("192.0.2.2:4000"), 3), None);
     }
 
     #[test]

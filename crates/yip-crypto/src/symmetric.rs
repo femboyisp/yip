@@ -118,8 +118,16 @@ impl SymmetricState {
     /// Uses keyed BLAKE3 keyed by `current_key` with domain separation tag `0x04`
     /// and generates 32 bytes of extendable output.
     pub fn rekey(current_key: &[u8; 32]) -> [u8; 32] {
+        Self::rekey_with_tag(current_key, 0x04)
+    }
+
+    /// Derive the next 32-byte key of the chain named by the domain separation
+    /// `tag`: keyed BLAKE3 keyed by `current_key` over the single byte `tag`.
+    ///
+    /// Distinct tags give independent chains from the same key.
+    pub fn rekey_with_tag(current_key: &[u8; 32], tag: u8) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new_keyed(current_key);
-        hasher.update(&[0x04]);
+        hasher.update(&[tag]);
         let mut next_key = [0u8; 32];
         hasher.finalize_xof().fill(&mut next_key);
         next_key

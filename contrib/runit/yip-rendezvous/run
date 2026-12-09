@@ -6,8 +6,9 @@ ulimit -l unlimited 2>/dev/null || true
 mkdir -p /run/yip-rendezvous
 chmod 0755 /run/yip-rendezvous
 
-# Set YIP_RENDEZVOUS_ARGS here to "--roots <path> --network-id <hex32>" (signed
-# registrations, recommended) or "--allow-unsigned". The server needs one of them.
+# Choose how nodes register in /etc/default/yip-rendezvous: YIP_RENDEZVOUS_ARGS
+# set to "--roots <path> --network-id <hex32>" (signed registrations,
+# recommended) or "--allow-unsigned". The server will not start without one.
 [ -r /etc/default/yip-rendezvous ] && . /etc/default/yip-rendezvous
 
 # shellcheck disable=SC2086

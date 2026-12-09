@@ -305,6 +305,7 @@ impl PeerManager {
                         init_ts,
                         self.server_addr(),
                         true,
+                        now_ms,
                     )
                 } else {
                     DispatchOut::None
@@ -348,6 +349,7 @@ impl PeerManager {
                     self.obf_key.is_some(),
                     self.data_symbol_size,
                 ));
+                dp.set_clock_offset(self.fresh_clock_offset());
                 if self.num_shards > 1 {
                     dp.set_shard(self.shard_id, self.num_shards);
                 }
@@ -445,6 +447,7 @@ impl PeerManager {
                     self.obf_key.is_some(),
                     self.data_symbol_size,
                 ));
+                dp.set_clock_offset(self.fresh_clock_offset());
                 if self.num_shards > 1 {
                     dp.set_shard(self.shard_id, self.num_shards);
                 }
@@ -514,7 +517,7 @@ impl PeerManager {
             self.peers[idx].last_activity_ms = now_ms;
             self.wake_peer(idx);
         }
-        let ((tun, tun_batch, udp), promoted_epoch) = {
+        let ((tun, tun_batch, udp), promoted_epoch, desync) = {
             let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
                 return DispatchOut::None;
             };
@@ -522,6 +525,10 @@ impl PeerManager {
             let prev_burst = epochs.fec_unrecoverable_count();
             let prev_epoch = epochs.epoch();
             let opened = epochs.inbound_open(dg, now_ms);
+            // The relay delivers only this peer's packets, as the peer's own
+            // address does on the direct path: count what fails to open.
+            epochs.count_failed_open(now_ms);
+            let desync = epochs.take_desync_rekey();
             let promoted_epoch = if epochs.epoch() != prev_epoch {
                 let ep = epochs.epoch();
                 let obf = epochs.current_obf_key();
@@ -594,8 +601,11 @@ impl PeerManager {
                     }
                 }
             };
-            (res, promoted_epoch)
+            (res, promoted_epoch, desync)
         };
+        if desync {
+            self.rekey_desynced(idx);
+        }
         if let Some((ep, obf)) = promoted_epoch {
             self.peers[idx].session_obf_key = obf;
             self.metrics.record_rekey();
@@ -1858,7 +1868,7 @@ mod tests {
                 assert_eq!(payload.len(), OBF_MTU_BUDGET);
                 let (inner_type, inner_payload) = peer_est
                     .ctrl_codec
-                    .open(&mut peer_est.ctrl_replay, &payload)
+                    .open(&mut peer_est.ctrl_replay, &payload, false)
                     .expect("peer must open reply");
                 assert_eq!(inner_type, crate::control_codec::INNER_TYPE_GOSSIP);
                 let gossip_reply =
@@ -1906,7 +1916,7 @@ mod tests {
                 assert_eq!(payload[0], PacketType::EncryptedControl as u8);
                 let (inner_type, inner_payload) = peer_est
                     .ctrl_codec
-                    .open(&mut peer_est.ctrl_replay, &payload)
+                    .open(&mut peer_est.ctrl_replay, &payload, false)
                     .expect("peer must open reply");
                 assert_eq!(inner_type, crate::control_codec::INNER_TYPE_GOSSIP);
                 let gossip_reply =

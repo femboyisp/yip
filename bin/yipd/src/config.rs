@@ -252,6 +252,9 @@ pub struct Config {
     pub crypto_workers: usize,
     /// Optional path to UNIX domain control socket (`control_socket=<path>` or `--control <path>`).
     pub control_socket: Option<std::path::PathBuf>,
+    /// Who may use the control socket, and for what (`control_read=`,
+    /// `control_operate=`, `control_admin=`).
+    pub control_roles: ControlRolesSpec,
     /// Configured TUN device MTU (`mtu=<576..=65535>`).
     pub mtu: Option<u32>,
     /// Optional Prometheus/OpenTelemetry HTTP metrics scraping endpoint (`metrics_listen=<ip:port>`).
@@ -381,6 +384,56 @@ pub(crate) fn hex_to_16(hex: &str) -> io::Result<[u8; 16]> {
 
 /// Parse a network id: if 32 hex digits, decode directly; otherwise, hash
 /// the string with BLAKE3 to produce a deterministic 16-byte network id.
+/// A user or group named in a `control_*` role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlPrincipal {
+    User(String),
+    Group(String),
+    Uid(u32),
+    Gid(u32),
+}
+
+/// Who holds each control tier, beyond root and the daemon's own user (who
+/// always hold all three). `None` keeps a tier's default: `group:yip` reads,
+/// `group:yip-operators` operates, nobody else administers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ControlRolesSpec {
+    pub read: Option<Vec<ControlPrincipal>>,
+    pub operate: Option<Vec<ControlPrincipal>>,
+    pub admin: Option<Vec<ControlPrincipal>>,
+}
+
+/// A comma-separated list of `user:NAME`, `group:NAME`, `uid:N` or `gid:N`.
+/// An empty list (or `none`) grants the tier to nobody.
+pub(crate) fn parse_principals(val: &str) -> io::Result<Vec<ControlPrincipal>> {
+    let bad = |item: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("control role entry `{item}`: expected user:NAME, group:NAME, uid:N or gid:N"),
+        )
+    };
+    let val = val.trim();
+    if val.is_empty() || val.eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+    val.split(',')
+        .map(str::trim)
+        .map(|item| {
+            let (kind, name) = item.split_once(':').ok_or_else(|| bad(item))?;
+            let name = name.trim();
+            let id = || name.parse::<u32>().map_err(|_| bad(item));
+            match kind.trim() {
+                _ if name.is_empty() => Err(bad(item)),
+                "user" => Ok(ControlPrincipal::User(name.to_string())),
+                "group" => Ok(ControlPrincipal::Group(name.to_string())),
+                "uid" => id().map(ControlPrincipal::Uid),
+                "gid" => id().map(ControlPrincipal::Gid),
+                _ => Err(bad(item)),
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn parse_network_id(val: &str) -> io::Result<[u8; 16]> {
     let clean = val.trim_matches('"').trim();
     if clean.len() == 32 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -768,6 +821,7 @@ impl Config {
         let mut shard_cpu_offset: usize = 0;
         let mut crypto_workers: Option<usize> = None;
         let mut control_socket: Option<std::path::PathBuf> = None;
+        let mut control_roles = ControlRolesSpec::default();
         let mut mtu: Option<u32> = None;
         let mut metrics_listen: Option<SocketAddr> = None;
         let mut driver: Option<String> = None;
@@ -1077,6 +1131,20 @@ impl Config {
                 }
                 "control_socket" | "control" => {
                     control_socket = Some(std::path::PathBuf::from(val));
+                }
+                "control_read" | "control_operate" | "control_admin" => {
+                    let slot = match key {
+                        "control_read" => &mut control_roles.read,
+                        "control_operate" => &mut control_roles.operate,
+                        _ => &mut control_roles.admin,
+                    };
+                    if slot.is_some() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("`{key}` is set twice: list everyone on one line"),
+                        ));
+                    }
+                    *slot = Some(parse_principals(val)?);
                 }
                 "mtu" => {
                     let m = val
@@ -1468,6 +1536,7 @@ impl Config {
             shard_cpu_offset,
             crypto_workers: crypto_workers.unwrap_or(0),
             control_socket,
+            control_roles,
             mtu,
             metrics_listen,
             driver,
@@ -2988,6 +3057,41 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         .unwrap();
         assert_eq!(cfg.listen, "0.0.0.0:9999".parse().unwrap());
         assert!(!cfg.listen_port_auto);
+    }
+
+    #[test]
+    fn parses_control_roles() {
+        use super::ControlPrincipal::{Gid, Group, Uid, User};
+        let with = |roles: &str| {
+            Config::parse(&format!(
+                "local_private=0000000000000000000000000000000000000000000000000000000000000001\n\
+                 local_public=0000000000000000000000000000000000000000000000000000000000000002\n\
+                 device=yip0\n{roles}[peer]\n\
+                 public_key=0000000000000000000000000000000000000000000000000000000000000003\n"
+            ))
+        };
+        assert_eq!(with("").unwrap().control_roles, ControlRolesSpec::default());
+        let cfg = with(
+            "control_read=group:yip, user:alice\ncontrol_operate=uid:1001,gid:20\ncontrol_admin=none\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.control_roles,
+            ControlRolesSpec {
+                read: Some(vec![Group("yip".into()), User("alice".into())]),
+                operate: Some(vec![Uid(1001), Gid(20)]),
+                admin: Some(vec![]),
+            }
+        );
+        let twice = with("control_read=uid:1\ncontrol_read=uid:2\n").unwrap_err();
+        assert!(twice.to_string().contains("set twice"), "{twice}");
+        assert_eq!(
+            with("control_admin=\n").unwrap().control_roles.admin,
+            Some(vec![])
+        );
+        for bad in ["alice", "user:", "uid:x", "gid:-1", "host:a", "group:yip,"] {
+            assert!(with(&format!("control_operate={bad}\n")).is_err(), "{bad}");
+        }
     }
 
     #[test]

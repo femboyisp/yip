@@ -932,7 +932,7 @@ mod tests {
 
         let (inner_type_b, opened_b) = b
             .ctrl_codec
-            .open(&mut b.ctrl_replay, &frame_a)
+            .open(&mut b.ctrl_replay, &frame_a, false)
             .expect("responder must open initiator control frame");
         assert_eq!(inner_type_b, crate::control_codec::INNER_TYPE_GOSSIP);
         assert_eq!(opened_b, payload_a);
@@ -949,7 +949,7 @@ mod tests {
 
         let (inner_type_a, opened_a) = a
             .ctrl_codec
-            .open(&mut a.ctrl_replay, &frame_b)
+            .open(&mut a.ctrl_replay, &frame_b, false)
             .expect("initiator must open responder control frame");
         assert_eq!(inner_type_a, crate::control_codec::INNER_TYPE_GOSSIP);
         assert_eq!(opened_a, payload_b);

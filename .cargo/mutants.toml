@@ -262,7 +262,23 @@
 #     unconditionally executes the identical `self.pending.entry(counter).or_insert(now_ms)`.
 #     Because `BTreeMap::entry(...).or_insert(...)` is idempotent, duplicate insertion produces
 #     100% identical state under all executions.
+# 41. `replace suspended_ms -> u64 with 0` (crates/yip-io/src/clock.rs)
+#     `suspended_ms` counts suspend since the process first called it. Nothing
+#     suspends the machine during a test run, so the real value is always 0
+#     there and the mutant returns exactly what the original does. Its
+#     arithmetic is tested through `suspended_between`, its clocks through
+#     `read`/`clock_ns`, and its consumers through injected offsets.
+# 42. `replace <impl Drop for ChaCha20Poly1305Cipher>::drop with ()`
+#     (crates/yip-crypto/src/session.rs). The drop erases the key schedule in
+#     memory that is released right after; no safe code can read freed memory,
+#     so no test can tell the two apart. `erase`, which it calls, is tested.
+# 43. `replace <impl Drop for ControlCodec>::drop with ()`
+#     (bin/yipd/src/control_codec.rs). Same as 42: the drop zeroizes key
+#     bytes in memory released right after, which no safe code can read.
 exclude_re = [
+    "replace <impl Drop for ChaCha20Poly1305Cipher>::drop with \\(\\)",
+    "replace <impl Drop for ControlCodec>::drop with \\(\\)",
+    "crates/yip-io/src/clock\\.rs:.*replace suspended_ms -> u64 with 0",
     "crates/yip-transport/src/lossdetect\\.rs:.*replace < with <= in LossDetector::on_seen",
     "crates/yip-transport/src/pmtu\\.rs:.*replace < with (<=|==) in clamp_tcp_mss",
     "crates/yip-transport/src/pmtu\\.rs:.*replace >= with == in clamp_tcp_mss",
@@ -314,6 +330,9 @@ exclude_re = [
     "replace > with >= in DaitaEngine::dispatch_events",
     "bin/yipd/src/peer_manager/obf\\.rs:48:.*in PeerManager::deobf_ingress",
     "crates/yip-wire/src/fragment\\.rs:.*replace < with <= in HandshakeReassembler::add_fragment",
+    # A plain counter never has bit 63 set, so `| PHASE_BIT` and `^ PHASE_BIT`
+    # give the same wire counter.
+    "replace \\| with \\^ in (DataPlane::sent_wire_counter|open_under_step)",
 ]
 
 skip_calls = ["reserve"]

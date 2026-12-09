@@ -847,7 +847,7 @@ mod tests {
         let k_next = dp_next.obf_key().unwrap();
         assert_ne!(k_curr, k_next);
 
-        epochs.install_next(Box::new(dp_next), [1u8; 32], vec![]);
+        epochs.install_next(Box::new(dp_next), [1u8; 32], vec![], 0);
         pm.peers[0].state = PeerSessionState::Established(Box::new(epochs));
         // pm.peers[0].session_obf_key is deliberately left None or pointing to k_curr
         pm.peers[0].session_obf_key = Some(k_curr);
