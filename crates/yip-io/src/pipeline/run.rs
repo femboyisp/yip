@@ -30,7 +30,7 @@ use super::io_threads::{
 };
 use super::order::InOrder;
 use super::waker::Waker;
-use super::work::{spawn_worker, StageWork, WorkerRings};
+use super::work::{spawn_worker, Direction, StageWork, WorkerRings};
 use crate::poll::{route_dispatch_out, set_nonblocking, Dispatch, EgressDatagram};
 use crate::spsc::spsc_pair;
 use crate::MAX_WIRE_DATAGRAM;
@@ -260,10 +260,16 @@ impl TunOut {
     }
 }
 
+/// Small batches (e.g. pings, interactive packets, sparse ACKs) are processed
+/// inline on the ordered stage when no earlier worker batch is in flight,
+/// avoiding cross-thread eventfd wakeups on the latency-sensitive path.
+const INLINE_BATCH_LIMIT: usize = 4;
+
 /// State and ring ends of the ordered stage (the calling thread).
 struct Ordered {
     wake: Arc<Waker>,
     stop: Stop,
+    work: Arc<dyn StageWork>,
     workers: Vec<WorkerEnds>,
     // inbound
     udp_free: Tx,
@@ -326,7 +332,8 @@ impl Ordered {
         Ok(any)
     }
 
-    /// Inbound batches from the UDP reader go to their worker.
+    /// Inbound batches from the UDP reader go to their worker, or run inline
+    /// when small and nothing is in flight on workers.
     fn forward_inbound<D: Dispatch>(&mut self, d: &mut D) -> io::Result<bool> {
         let mut any = false;
         while let Some(mut b) = self.udp_in.pop() {
@@ -334,15 +341,25 @@ impl Ordered {
             d.prepare_inbound_batch(&mut b);
             b.seq = self.in_seq;
             self.in_seq += 1;
-            let w = &self.workers[self.worker_for(b.seq)];
-            put(&w.inbound_to, b, "worker inbound ring full")?;
-            w.wake.wake();
+            if b.count <= INLINE_BATCH_LIMIT && b.seq == self.in_order.next_seq() {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.work.process(Direction::Inbound, &mut b);
+                }))
+                .map_err(|_| io::Error::other("pipeline: inline stage work panicked"))?;
+                self.in_order
+                    .push(b)
+                    .map_err(|_| bug("inbound reorder slot taken"))?;
+            } else {
+                let w = &self.workers[self.worker_for(b.seq)];
+                put(&w.inbound_to, b, "worker inbound ring full")?;
+                w.wake.wake();
+            }
         }
         Ok(any)
     }
 
     /// TUN batches: pending feedback first, then `prepare_outbound_batch`,
-    /// then to a worker.
+    /// then to a worker (or inline when small and nothing is in flight).
     fn plan_outbound<D: Dispatch>(&mut self, d: &mut D, now_ms: u64) -> io::Result<bool> {
         let mut any = false;
         while let Some(mut b) = self.tun_in.pop() {
@@ -352,9 +369,19 @@ impl Ordered {
             d.prepare_outbound_batch(&mut b, now_ms);
             b.seq = self.out_seq;
             self.out_seq += 1;
-            let w = &self.workers[self.worker_for(b.seq)];
-            put(&w.outbound_to, b, "worker outbound ring full")?;
-            w.wake.wake();
+            if b.count <= INLINE_BATCH_LIMIT && b.seq == self.out_order.next_seq() {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.work.process(Direction::Outbound, &mut b);
+                }))
+                .map_err(|_| io::Error::other("pipeline: inline stage work panicked"))?;
+                self.out_order
+                    .push(b)
+                    .map_err(|_| bug("outbound reorder slot taken"))?;
+            } else {
+                let w = &self.workers[self.worker_for(b.seq)];
+                put(&w.outbound_to, b, "worker outbound ring full")?;
+                w.wake.wake();
+            }
         }
         Ok(any)
     }
@@ -663,6 +690,7 @@ pub fn run_pipeline<D: Dispatch>(
     let mut ordered = Ordered {
         wake,
         stop,
+        work,
         workers,
         udp_free,
         udp_in,
@@ -1828,6 +1856,7 @@ mod tests {
         let mut ord = Ordered {
             stop: Stop::new(),
             wake: wake.clone(),
+            work: Arc::new(crate::pipeline::PassThrough),
             workers: vec![
                 WorkerEnds {
                     inbound_to: w0_in_tx,

@@ -54,6 +54,16 @@ impl Waker {
 
     /// Park until woken, `ready()` is true, or `timeout_ms` elapses.
     pub fn wait(&self, timeout_ms: i32, ready: impl Fn() -> bool) -> io::Result<()> {
+        // Short adaptive spin (~3-5 us) before entering the kernel poll(2)
+        // syscall avoids eventfd write + scheduler wakeup overhead when the
+        // upstream stage is only microseconds away from pushing a batch.
+        const SPIN_ITERS: u32 = 256;
+        for _ in 0..SPIN_ITERS {
+            if ready() {
+                return Ok(());
+            }
+            std::hint::spin_loop();
+        }
         self.parked.store(true, Ordering::SeqCst);
         // Order the `parked` store before the readiness re-check (pairs with `wake`).
         fence(Ordering::SeqCst);

@@ -365,10 +365,10 @@ const PACE_BURST: f64 = BATCH_PACKETS as f64;
 /// How often the writer re-measures its send rate.
 const PACE_WINDOW: Duration = Duration::from_millis(1);
 /// The writer may send this much faster than it has been sending.
-const PACE_HEADROOM: f64 = 1.5;
-/// Lowest pace in datagrams per second (about 3.0 Gbit/s of full-size
-/// datagrams), so a quiet spell or post-idle burst does not stall feedback.
-const PACE_MIN_PPS: f64 = 250_000.0;
+const PACE_HEADROOM: f64 = 2.0;
+/// Lowest pace in datagrams per second (about 3.8-4.5 Gbit/s of full-size
+/// datagrams), so a quiet spell or post-idle burst does not stall TCP ramp-up.
+const PACE_MIN_PPS: f64 = 400_000.0;
 /// Weight of the newest window in the measured rate.
 const PACE_EWMA: f64 = 0.25;
 /// An idle gap at least this long resets the window without decaying `rate`.
@@ -439,15 +439,21 @@ impl Pacer {
         Duration::from_nanos(((n - self.tokens) / self.per_ns).ceil() as u64)
     }
 
-    /// Wait until `n` datagrams may go (sleeping in steps of at most 100 µs,
-    /// without spinning on the writer's CPU).
+    /// Wait until `n` datagrams may go (spinning for sub-50 µs delays to avoid
+    /// kernel timer-slack oversleep, and sleeping in steps of at most 100 µs
+    /// for longer waits).
     fn wait_for(&mut self, n: usize, stop: &Stop) {
+        const SPIN_THRESHOLD: Duration = Duration::from_micros(50);
         loop {
             let d = self.delay(n, Instant::now());
             if d.is_zero() || stop.stopped() {
                 return;
             }
-            std::thread::sleep(d.min(PACE_STEP));
+            if d <= SPIN_THRESHOLD {
+                std::hint::spin_loop();
+            } else {
+                std::thread::sleep(d.min(PACE_STEP));
+            }
         }
     }
 }

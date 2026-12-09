@@ -1,6 +1,7 @@
 //! Pipeline worker stage: offloads per-packet AEAD seal/open, FEC encoding,
 //! and wire framing/deframing onto `yip-io` worker threads.
 
+use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -80,7 +81,6 @@ pub struct PipelineBatchWork {
     /// or `u8::MAX` if that slot has no inbound work item.
     pub inbound_by_slot: [u8; BATCH_PACKETS],
     pub outbound: Vec<OutboundWorkItem>,
-    pub fec_arena: FecScratchArena,
     pub seal_scratch: Vec<u8>,
     pub wire_payload_scratch: Vec<u8>,
 }
@@ -91,11 +91,17 @@ impl PipelineBatchWork {
             inbound: Vec::with_capacity(BATCH_PACKETS),
             inbound_by_slot: [u8::MAX; BATCH_PACKETS],
             outbound: Vec::with_capacity(BATCH_PACKETS),
-            fec_arena: FecScratchArena::new(),
             seal_scratch: Vec::with_capacity(2048),
             wire_payload_scratch: Vec::with_capacity(2048),
         }
     }
+}
+
+thread_local! {
+    /// Per-thread FEC scratch arena for outbound encoding (avoids allocating
+    /// 128 per-slot arenas and keeps the working set hot in L2 cache).
+    static OUTBOUND_FEC_ARENA: RefCell<FecScratchArena> =
+        RefCell::new(FecScratchArena::with_capacity(16, 2048));
 }
 
 impl Default for PipelineBatchWork {
@@ -191,50 +197,53 @@ fn process_inbound(
 }
 
 fn process_outbound(batch: &mut Batch, work: &mut PipelineBatchWork) {
-    for item in work.outbound.drain(..) {
-        let inner: &[u8] = match item.clamped_syn.as_deref() {
-            Some(s) => s,
-            None => &batch.bufs[item.buf_idx][..item.pt_len],
-        };
-        let pt_len = inner.len();
-        work.seal_scratch.clear();
-        work.seal_scratch.extend_from_slice(inner);
-        work.seal_scratch.resize(pt_len + 16, 0);
-        let Ok(ct_len) =
-            item.cipher
-                .seal_in_place(item.wire_counter, &mut work.seal_scratch, pt_len)
-        else {
-            continue;
-        };
-        let syms = FecEncoder::encode_with_id_arena(
-            &work.seal_scratch[..ct_len],
-            item.params,
-            item.object_id,
-            item.repair,
-            &mut work.fec_arena,
-        );
-        for sym in syms {
-            let mut bytes = batch.egress_buf();
-            if bytes.capacity() < 1500 {
-                bytes.reserve(1500 - bytes.capacity());
-            }
-            bytes.clear();
-            bytes.push(item.data_type);
-            let frame = wire_glue::symbol_to_frame_into(
-                item.conn_tag,
-                sym,
-                item.wire_counter,
-                item.class,
-                &mut work.wire_payload_scratch,
+    OUTBOUND_FEC_ARENA.with(|arena_cell| {
+        let mut fec_arena = arena_cell.borrow_mut();
+        for item in work.outbound.drain(..) {
+            let inner: &[u8] = match item.clamped_syn.as_deref() {
+                Some(s) => s,
+                None => &batch.bufs[item.buf_idx][..item.pt_len],
+            };
+            let pt_len = inner.len();
+            work.seal_scratch.clear();
+            work.seal_scratch.extend_from_slice(inner);
+            work.seal_scratch.resize(pt_len + 16, 0);
+            let Ok(ct_len) =
+                item.cipher
+                    .seal_in_place(item.wire_counter, &mut work.seal_scratch, pt_len)
+            else {
+                continue;
+            };
+            let syms = FecEncoder::encode_with_id_arena(
+                &work.seal_scratch[..ct_len],
+                item.params,
+                item.object_id,
+                item.repair,
+                &mut fec_arena,
             );
-            item.codec.frame_ref_into(&frame, &mut bytes);
-            batch.egress.push(EgressDatagram {
-                fate: sym.object_id,
-                dst: item.dst,
-                bytes,
-            });
+            for sym in syms {
+                let mut bytes = batch.egress_buf();
+                if bytes.capacity() < 1500 {
+                    bytes.reserve(1500 - bytes.capacity());
+                }
+                bytes.clear();
+                bytes.push(item.data_type);
+                let frame = wire_glue::symbol_to_frame_into(
+                    item.conn_tag,
+                    sym,
+                    item.wire_counter,
+                    item.class,
+                    &mut work.wire_payload_scratch,
+                );
+                item.codec.frame_ref_into(&frame, &mut bytes);
+                batch.egress.push(EgressDatagram {
+                    fate: sym.object_id,
+                    dst: item.dst,
+                    bytes,
+                });
+            }
         }
-    }
+    });
 }
 
 #[cfg(test)]

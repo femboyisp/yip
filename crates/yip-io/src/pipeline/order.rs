@@ -34,6 +34,12 @@ impl InOrder {
         Ok(())
     }
 
+    /// The next sequence number expected to be released.
+    #[must_use]
+    pub fn next_seq(&self) -> u64 {
+        self.next
+    }
+
     /// The batch whose `seq` is next, else `None`.
     pub fn pop_ready(&mut self) -> Option<Box<Batch>> {
         let i = (self.next % SLOTS_PER_DIRECTION as u64) as usize;
