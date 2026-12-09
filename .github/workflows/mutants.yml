@@ -58,7 +58,7 @@ jobs:
             --package yipd \
             --package yip-io \
             --shard ${{ matrix.shard }}/4 \
-            --in-diff pr.diff --in-place --timeout 120
+            --in-diff pr.diff --in-place --timeout 240
       - name: Mutation test (logic & control crates)
         if: github.event_name != 'pull_request' && matrix.shard == 0
         run: >

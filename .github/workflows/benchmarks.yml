@@ -286,3 +286,71 @@ jobs:
           if [ -f pipeline-vs-poll.md ]; then
             cat pipeline-vs-poll.md >> $GITHUB_STEP_SUMMARY
           fi
+
+  high-rtt-contenders:
+    name: high-rtt-contenders (${{ matrix.rtt }} ms, ${{ matrix.cc }})
+    runs-on: ubuntu-latest
+    environment: benchmark-approval
+    strategy:
+      fail-fast: false
+      matrix:
+        rtt: [100, 200, 300]
+        cc: [cubic]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '>=1.22'
+          cache: false
+      - name: Install BoringSSL build deps & networking tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config iproute2 iputils-ping iperf3 wireguard-tools openvpn jq n2n python3
+      - name: Load kernel modules & disable restrictive AppArmor profiles
+        run: |
+          sudo modprobe wireguard 2>/dev/null || echo "[note] wireguard module unavailable"
+          sudo modprobe tcp_bbr 2>/dev/null || echo "[note] tcp_bbr module unavailable"
+          sudo apparmor_parser -R /etc/apparmor.d/wg 2>/dev/null || true
+          sudo apparmor_parser -R /etc/apparmor.d/usr.bin.wg 2>/dev/null || true
+          sudo apparmor_parser -R /etc/apparmor.d/wg-quick 2>/dev/null || true
+          sudo apparmor_parser -R /etc/apparmor.d/usr.bin.wg-quick 2>/dev/null || true
+      - name: Configure kernel sysctls for IPv6 and netem
+        run: |
+          sudo sysctl -w net.ipv6.conf.all.accept_dad=0
+          sudo sysctl -w net.ipv6.conf.default.accept_dad=0
+          sudo sysctl -w net.ipv6.conf.all.forwarding=1
+          sudo sysctl -w net.core.rmem_max=67108864 net.core.wmem_max=67108864
+      - name: Build yipd release
+        run: cargo build --release -p yipd
+      - name: Set up contenders
+        run: |
+          sudo env "PATH=$PATH" ./crates/yip-bench/setup-contenders.sh --check
+          sudo env "PATH=$PATH" ./crates/yip-bench/setup-contenders.sh --all || echo "[note] some contender setup steps non-fatal"
+          ./crates/yip-bench/setup-contenders.sh --check
+      - name: Run high-RTT contender loss matrix (#381)
+        run: |
+          set -o pipefail
+          sudo env "PATH=$PATH" \
+            RTTS="${{ matrix.rtt }}" \
+            LOSS_RATES="1 5 10" \
+            RUNS=3 \
+            TCP_CC="${{ matrix.cc }}" \
+            OUTPUT_PREFIX="high-rtt-contenders-${{ matrix.rtt }}-${{ matrix.cc }}" \
+            bash crates/yip-bench/tests/run-high-rtt-contenders.sh ./target/release/yipd
+      - name: Upload high-RTT contender telemetry artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: high-rtt-contenders-${{ matrix.rtt }}-${{ matrix.cc }}
+          path: |
+            high-rtt-contenders-${{ matrix.rtt }}-${{ matrix.cc }}.csv
+            high-rtt-contenders-${{ matrix.rtt }}-${{ matrix.cc }}.md
+            high-rtt-contenders-${{ matrix.rtt }}-${{ matrix.cc }}.svg
+      - name: Publish high-RTT contender matrix to Step Summary
+        if: always()
+        run: |
+          f="high-rtt-contenders-${{ matrix.rtt }}-${{ matrix.cc }}.md"
+          if [ -f "$f" ]; then
+            cat "$f" >> $GITHUB_STEP_SUMMARY
+          fi
