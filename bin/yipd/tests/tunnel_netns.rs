@@ -57,6 +57,13 @@ fn pipeline_on_carries_a_tunnel() {
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/run-netns-tunnel.sh");
     let log_dir = std::env::temp_dir().join(format!("yipd-pipeline-logs-{}", std::process::id()));
     std::fs::create_dir_all(&log_dir).unwrap();
+    struct RemoveDirOnDrop(std::path::PathBuf);
+    impl Drop for RemoveDirOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = RemoveDirOnDrop(log_dir.clone());
     let status = Command::new("bash")
         .arg(script)
         .arg(yipd)
@@ -76,7 +83,6 @@ fn pipeline_on_carries_a_tunnel() {
         .iter()
         .map(|f| std::fs::read_to_string(log_dir.join(f)).unwrap_or_default())
         .collect();
-    let _ = std::fs::remove_dir_all(&log_dir);
     assert!(status.success(), "ping or iperf3 failed with pipeline = on");
     for (name, log) in ["yipA", "yipB"].iter().zip(&logs) {
         assert!(

@@ -366,11 +366,13 @@ const PACE_BURST: f64 = BATCH_PACKETS as f64;
 const PACE_WINDOW: Duration = Duration::from_millis(1);
 /// The writer may send this much faster than it has been sending.
 const PACE_HEADROOM: f64 = 1.5;
-/// Lowest pace in datagrams per second (about 1.2 Gbit/s of full-size
-/// datagrams), so a quiet spell does not throttle the next burst much.
-const PACE_MIN_PPS: f64 = 100_000.0;
+/// Lowest pace in datagrams per second (about 3.0 Gbit/s of full-size
+/// datagrams), so a quiet spell or post-idle burst does not stall feedback.
+const PACE_MIN_PPS: f64 = 250_000.0;
 /// Weight of the newest window in the measured rate.
 const PACE_EWMA: f64 = 0.25;
+/// An idle gap at least this long resets the window without decaying `rate`.
+const PACE_IDLE_GAP: Duration = Duration::from_millis(50);
 
 /// Token bucket in front of the UDP writer, sized from its measured send rate.
 ///
@@ -412,11 +414,15 @@ impl Pacer {
         self.last = now;
         let elapsed = now - self.window_start;
         if elapsed >= PACE_WINDOW {
-            let measured = self.window_sent / elapsed.as_secs_f64();
-            self.rate += PACE_EWMA * (measured - self.rate);
-            self.per_ns = (self.rate * PACE_HEADROOM).max(PACE_MIN_PPS) / 1e9;
-            self.window_start = now;
-            self.window_sent = 0.0;
+            if self.window_sent == 0.0 && elapsed >= PACE_IDLE_GAP {
+                self.window_start = now;
+            } else {
+                let measured = self.window_sent / elapsed.as_secs_f64();
+                self.rate += PACE_EWMA * (measured - self.rate);
+                self.per_ns = (self.rate * PACE_HEADROOM).max(PACE_MIN_PPS) / 1e9;
+                self.window_start = now;
+                self.window_sent = 0.0;
+            }
         }
     }
 
@@ -433,26 +439,21 @@ impl Pacer {
         Duration::from_nanos(((n - self.tokens) / self.per_ns).ceil() as u64)
     }
 
-    /// Wait until `n` datagrams may go (sleeping in steps of at most 100 µs).
+    /// Wait until `n` datagrams may go (sleeping in steps of at most 100 µs,
+    /// without spinning on the writer's CPU).
     fn wait_for(&mut self, n: usize, stop: &Stop) {
         loop {
             let d = self.delay(n, Instant::now());
             if d.is_zero() || stop.stopped() {
                 return;
             }
-            if d >= PACE_SPIN_BELOW {
-                std::thread::sleep(d.min(PACE_STEP));
-            } else {
-                std::hint::spin_loop();
-            }
+            std::thread::sleep(d.min(PACE_STEP));
         }
     }
 }
 
 /// Longest single wait step.
 const PACE_STEP: Duration = Duration::from_micros(100);
-/// Shorter waits spin: a sleep this short overshoots by more than it waits.
-const PACE_SPIN_BELOW: Duration = Duration::from_micros(50);
 
 /// UDP writer: sends each slot's `egress` with [`flush_tx`] (GSO enabled
 /// until a send reports it unsupported, as in `run_poll`), then returns the
@@ -469,17 +470,39 @@ pub fn spawn_udp_writer(
     spawn("yip-udp-tx", move || {
         let mut gso = GsoScratch::new();
         let mut pacer = Pacer::new(Instant::now());
+        let mut chunk = Vec::with_capacity(BATCH_PACKETS);
         while !stop.stopped() {
             let Some(mut b) = input.pop() else {
                 wait_input(&input, &wake, &stop)?;
                 continue;
             };
-            pacer.wait_for(b.egress.len(), &stop);
-            let sent = flush_tx(udp_fd, &mut b.egress, &mut gso);
-            // flush_tx parks the sent buffers in `gso.recycle`; hand them back
-            // to the slot so `clear` keeps them for reuse.
-            b.egress.append(&mut gso.recycle);
-            sent?;
+            if b.egress.len() <= BATCH_PACKETS {
+                pacer.wait_for(b.egress.len(), &stop);
+                let sent = flush_tx(udp_fd, &mut b.egress, &mut gso);
+                // flush_tx parks the sent buffers in `gso.recycle`; hand them back
+                // to the slot so `clear` keeps them for reuse.
+                b.egress.append(&mut gso.recycle);
+                sent?;
+            } else {
+                // Split slots carrying > BATCH_PACKETS (e.g. FEC parity) so no
+                // burst exceeds `PACE_BURST` datagrams on the wire.
+                let mut total = b.egress.len();
+                let mut it = b.egress.drain(..);
+                while total > 0 && !stop.stopped() {
+                    let take = total.min(BATCH_PACKETS);
+                    chunk.extend(it.by_ref().take(take));
+                    total -= take;
+                    pacer.wait_for(chunk.len(), &stop);
+                    let sent = flush_tx(udp_fd, &mut chunk, &mut gso);
+                    if let Err(e) = sent {
+                        drop(it);
+                        b.egress.append(&mut gso.recycle);
+                        return Err(e);
+                    }
+                }
+                drop(it);
+                b.egress.append(&mut gso.recycle);
+            }
             if !give_back(b, &free, &back, &stop) {
                 break;
             }
@@ -626,6 +649,34 @@ mod tests {
         assert!(lag <= step * 2, "last slot sent {lag:?} after it arrived");
     }
 
+    #[test]
+    fn pacer_wait_for_paces_and_honors_stop() {
+        let mut p = Pacer::new(Instant::now());
+        let stop = Stop::new();
+        // First burst goes immediately.
+        p.wait_for(BATCH_PACKETS, &stop);
+        // Drain tokens completely, then stop so `wait_for` exits early.
+        p.tokens = 0.0;
+        p.per_ns = 1.0 / 1_000_000_000.0; // 1 pps -> would wait 64 s without stop
+        stop.stop();
+        let t = Instant::now();
+        p.wait_for(BATCH_PACKETS, &stop);
+        assert!(t.elapsed() < Duration::from_secs(1), "wait_for ignored stop");
+    }
+
+    #[test]
+    fn pacer_preserves_rate_across_idle_gap() {
+        let t0 = Instant::now();
+        let mut p = Pacer::new(t0);
+        // Simulate a fast rate learned before going idle.
+        p.rate = 500_000.0;
+        p.per_ns = (p.rate * PACE_HEADROOM) / 1e9;
+        // 200 ms idle gap with 0 sent must not decay `rate` toward zero.
+        let d = p.delay(BATCH_PACKETS, t0 + Duration::from_millis(200));
+        assert_eq!(d, Duration::ZERO);
+        assert_eq!(p.rate, 500_000.0);
+    }
+
     const SRC: SocketAddr = SocketAddr::new(
         std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
         4000,
@@ -653,7 +704,7 @@ mod tests {
             Some(socket2::Protocol::UDP),
         )
         .unwrap();
-        let _ = s.set_recv_buffer_size(16 << 20);
+        s.set_recv_buffer_size(16 << 20).unwrap();
         s.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
             .unwrap();
         s.set_nonblocking(true).unwrap();
@@ -1118,7 +1169,8 @@ mod tests {
         let (trd, twr) = pipe();
         let pkt = ipv4_tcp(1, &[7u8; 200]);
         // SAFETY: `pkt` is live; `twr` is the open pipe write end.
-        unsafe { libc::write(twr, pkt.as_ptr().cast(), pkt.len()) };
+        let wn = unsafe { libc::write(twr, pkt.as_ptr().cast(), pkt.len()) };
+        assert_eq!(wn, isize::try_from(pkt.len()).unwrap());
         let (_tfree_tx, tfree_rx) = free_ring(4);
         let (tout_tx, _tout_rx) = full_ring();
         let twake = Waker::new().unwrap();
@@ -1245,7 +1297,7 @@ mod tests {
             in_tx.push(b).unwrap();
         }
         let mut stream = Vec::new();
-        assert!(wait_until(Duration::from_secs(60), || {
+        assert!(wait_until(Duration::from_secs(10), || {
             read_some(rd, &mut stream, PKT);
             std::thread::yield_now();
             stream.len() >= TOTAL * PKT

@@ -18,12 +18,16 @@ impl InOrder {
     }
 
     /// Park a finished batch. Returns the batch back (nothing is dropped) when
-    /// its `seq` is already released (`< next`) or its slot is occupied, which
-    /// means more than `SLOTS_PER_DIRECTION` batches are in flight or a
-    /// sequence was duplicated.
+    /// its `seq` is already released (`< next`), beyond the reorder window
+    /// (`>= next + SLOTS_PER_DIRECTION`), or its slot is occupied, which means
+    /// more than `SLOTS_PER_DIRECTION` batches are in flight or a sequence was
+    /// duplicated.
     pub fn push(&mut self, b: Box<Batch>) -> Result<(), Box<Batch>> {
         let i = (b.seq % SLOTS_PER_DIRECTION as u64) as usize;
-        if b.seq < self.next || self.slots[i].is_some() {
+        if b.seq < self.next
+            || b.seq - self.next >= SLOTS_PER_DIRECTION as u64
+            || self.slots[i].is_some()
+        {
             return Err(b);
         }
         self.slots[i] = Some(b);
@@ -108,5 +112,16 @@ mod tests {
         o.push(batch(0)).unwrap();
         o.pop_ready().unwrap();
         assert_eq!(o.push(batch(0)).unwrap_err().seq, 0);
+    }
+
+    #[test]
+    fn in_order_returns_batch_beyond_window_when_slot_empty() {
+        let mut o = InOrder::new();
+        o.push(batch(0)).unwrap();
+        o.pop_ready().unwrap();
+        // `next` is now 1 and slot 1 is empty; `next + SLOTS_PER_DIRECTION`
+        // would alias slot 1 and must be rejected immediately.
+        let beyond = 1 + SLOTS_PER_DIRECTION as u64;
+        assert_eq!(o.push(batch(beyond)).unwrap_err().seq, beyond);
     }
 }

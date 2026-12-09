@@ -53,124 +53,72 @@ pub struct GsoRun {
     pub members: Vec<usize>,
 }
 
-/// Greedily partition `dgs` into fate-safe runs (arrival order, multi-pass).
-/// Each pass starts a run at the first remaining datagram and admits every later
-/// remaining datagram that shares its `dst` and byte length, has a `fate` not yet
-/// in the run, and fits under `max_gso_run_len(seg, hard_cap)`; the rest defer to
-/// the next pass. A zero-length or > `u16` datagram forms its own `segment_size 0`
-/// singleton. Reuses `out` (cleared first). Exactly one run is emitted per pass,
-/// so the loop always makes progress and terminates.
+/// Partition `dgs` into contiguous fate-safe runs in arrival order.
+/// Each run starts at the next datagram and admits subsequent adjacent
+/// datagrams that share its `dst` and byte length, have a `fate` not yet in
+/// the run, and fit under `max_gso_run_len(seg, hard_cap)`. Stopping on the
+/// first non-matching datagram preserves exact wire order across runs. A
+/// zero-length or > `u16` datagram forms its own `segment_size 0` singleton.
+/// Reuses `out` (cleared first).
 pub fn partition_fate_safe(dgs: &[EgressDatagram], hard_cap: usize, out: &mut Vec<GsoRun>) {
     if dgs.is_empty() {
         out.clear();
         return;
     }
 
-    if dgs.len() <= 128 {
-        let mut remaining_mask: u128 = if dgs.len() == 128 {
-            !0
-        } else {
-            (1u128 << dgs.len()) - 1
-        };
-
-        let mut run_idx = 0;
-        while remaining_mask != 0 {
-            let head_idx = remaining_mask.trailing_zeros() as usize;
-            remaining_mask &= !(1u128 << head_idx);
-            let head = &dgs[head_idx];
-
-            let seg = match u16::try_from(head.bytes.len()).ok().filter(|&l| l > 0) {
-                Some(s) => s,
-                None => {
-                    // Cannot be a GSO segment (empty or > u16): emit as a singleton.
-                    if run_idx < out.len() {
-                        out[run_idx].segment_size = 0;
-                        out[run_idx].members.clear();
-                        out[run_idx].members.push(head_idx);
-                    } else {
-                        out.push(GsoRun {
-                            segment_size: 0,
-                            members: vec![head_idx],
-                        });
-                    }
-                    run_idx += 1;
-                    continue;
-                }
-            };
-
-            let cap = max_gso_run_len(seg, hard_cap);
+    let mut run_idx = 0;
+    let mut i = 0;
+    while i < dgs.len() {
+        let head = &dgs[i];
+        let Some(seg) = u16::try_from(head.bytes.len()).ok().filter(|&l| l > 0) else {
+            // Cannot be a GSO segment (empty or > u16): emit as a singleton.
             if run_idx < out.len() {
-                out[run_idx].segment_size = seg;
+                out[run_idx].segment_size = 0;
                 out[run_idx].members.clear();
-                out[run_idx].members.push(head_idx);
+                out[run_idx].members.push(i);
             } else {
-                let mut members = Vec::with_capacity(cap);
-                members.push(head_idx);
-                out.push(GsoRun {
-                    segment_size: seg,
-                    members,
-                });
-            }
-
-            for i in (head_idx + 1)..dgs.len() {
-                if (remaining_mask & (1u128 << i)) == 0 {
-                    continue;
-                }
-                let d = &dgs[i];
-                let members = &out[run_idx].members;
-                let admit = d.dst == head.dst
-                    && d.bytes.len() == head.bytes.len()
-                    && (d.fate == 0 || members.iter().all(|&k| dgs[k].fate != d.fate))
-                    && members.len() < cap;
-                if admit {
-                    remaining_mask &= !(1u128 << i);
-                    out[run_idx].members.push(i);
-                }
-            }
-            run_idx += 1;
-        }
-        out.truncate(run_idx);
-        return;
-    }
-
-    // Fallback for batches > 128:
-    out.clear();
-    let mut remaining: Vec<usize> = (0..dgs.len()).collect();
-    while !remaining.is_empty() {
-        let head_idx = remaining[0];
-        let head = &dgs[head_idx];
-        match u16::try_from(head.bytes.len()).ok().filter(|&l| l > 0) {
-            None => {
                 out.push(GsoRun {
                     segment_size: 0,
-                    members: vec![head_idx],
+                    members: vec![i],
                 });
-                remaining.remove(0);
             }
-            Some(seg) => {
-                let cap = max_gso_run_len(seg, hard_cap);
-                let mut members = vec![head_idx];
-                let mut deferred: Vec<usize> = Vec::new();
-                for &i in &remaining[1..] {
-                    let d = &dgs[i];
-                    let admit = d.dst == head.dst
-                        && d.bytes.len() == head.bytes.len()
-                        && (d.fate == 0 || members.iter().all(|&k| dgs[k].fate != d.fate))
-                        && members.len() < cap;
-                    if admit {
-                        members.push(i);
-                    } else {
-                        deferred.push(i);
-                    }
-                }
-                out.push(GsoRun {
-                    segment_size: seg,
-                    members,
-                });
-                remaining = deferred;
-            }
+            run_idx += 1;
+            i += 1;
+            continue;
+        };
+
+        let cap = max_gso_run_len(seg, hard_cap);
+        if run_idx < out.len() {
+            out[run_idx].segment_size = seg;
+            out[run_idx].members.clear();
+            out[run_idx].members.push(i);
+        } else {
+            let mut members = Vec::with_capacity(cap);
+            members.push(i);
+            out.push(GsoRun {
+                segment_size: seg,
+                members,
+            });
         }
+
+        let mut j = i + 1;
+        while j < dgs.len() {
+            let d = &dgs[j];
+            let members = &out[run_idx].members;
+            let admit = members.len() < cap
+                && d.dst == head.dst
+                && d.bytes.len() == head.bytes.len()
+                && (d.fate == 0 || members.iter().all(|&k| dgs[k].fate != d.fate));
+            if !admit {
+                break;
+            }
+            out[run_idx].members.push(j);
+            j += 1;
+        }
+        run_idx += 1;
+        i = j;
     }
+    out.truncate(run_idx);
 }
 
 #[cfg(test)]
@@ -268,5 +216,13 @@ mod tests {
     #[test]
     fn partition_zero_len_is_singleton_seg0() {
         assert_eq!(runs(&[dg(1, A, 0)], 64), vec![(0, vec![0])]);
+    }
+    #[test]
+    fn partition_preserves_order_across_mixed_sizes() {
+        let d = [dg(1, A, 1400), dg(2, A, 100), dg(3, A, 1400)];
+        assert_eq!(
+            runs(&d, 64),
+            vec![(1400, vec![0]), (100, vec![1]), (1400, vec![2])]
+        );
     }
 }

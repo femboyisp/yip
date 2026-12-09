@@ -50,7 +50,13 @@ const OUT_RESERVE: usize = 2;
 const TUN_OUT_SLOTS: usize = 16;
 /// Recycled egress buffers kept for `Dispatch::recycle`, as `flush_tx` keeps.
 const RECYCLE_CAP: usize = 512;
+/// Bound on pending feedback datagrams in the ordered stage when `out_stash`
+/// is empty (prevents unbounded growth if the UDP writer is backed up).
+const FB_CAP: usize = BATCH_PACKETS * 4;
 const UNSPECIFIED: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+
+static OVERSIZED_TUN_DROPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 fn ring() -> (Tx, Rx) {
     spsc_pair::<Box<Batch>, SLOTS_PER_DIRECTION>()
@@ -206,7 +212,14 @@ impl TunOut {
     /// Queue one packet, in order behind anything spilled.
     fn push(&mut self, pkt: &[u8]) -> io::Result<()> {
         if pkt.len() > MAX_WIRE_DATAGRAM {
-            return Ok(()); // no slot can hold it; inner packets are MTU-sized
+            let n = OVERSIZED_TUN_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n == 1 || n.is_power_of_two() {
+                eprintln!(
+                    "yip-io: pipeline: dropping oversized inner packet ({} > {MAX_WIRE_DATAGRAM} bytes, total={n})",
+                    pkt.len()
+                );
+            }
+            return Ok(());
         }
         if self.spilled() || !self.try_put(pkt)? {
             self.spill.extend_from_slice(pkt);
@@ -426,7 +439,9 @@ impl Ordered {
                 },
             };
             while i < b.count {
-                if !self.tun.has_room()? {
+                if !self.tun.has_room()?
+                    || (self.fb.len() >= FB_CAP && self.out_stash.is_empty())
+                {
                     self.in_cur = Some((b, i));
                     return Ok(any);
                 }
@@ -707,8 +722,8 @@ mod tests {
             Some(socket2::Protocol::UDP),
         )
         .unwrap();
-        let _ = s.set_recv_buffer_size(16 << 20);
-        let _ = s.set_send_buffer_size(16 << 20);
+        s.set_recv_buffer_size(16 << 20).unwrap();
+        s.set_send_buffer_size(16 << 20).unwrap();
         s.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
             .unwrap();
         s.set_nonblocking(true).unwrap();

@@ -20,6 +20,17 @@ pub enum Direction {
 
 /// Work a worker thread does on each batch. It sees one batch at a time and
 /// must not depend on the order batches are processed in.
+///
+/// Contract:
+/// - For [`Direction::Inbound`], `batch.bufs[0..batch.count]` holds raw
+///   datagrams from the UDP socket.
+/// - For [`Direction::Outbound`], `batch.bufs[0..batch.count]` holds raw TUN
+///   packets to transform into `batch.egress`. Note that `batch.egress` may
+///   *already* contain ready-to-send datagrams (e.g., pending feedback or
+///   control frames prepended by the ordered stage); workers must preserve
+///   existing entries in `batch.egress` and only append/extend with their own
+///   output. Feedback-only batches (`batch.count == 0` with only ready
+///   `egress`) bypass `StageWork` altogether.
 pub trait StageWork: Send + Sync + 'static {
     fn process(&self, dir: Direction, batch: &mut Batch);
 }
