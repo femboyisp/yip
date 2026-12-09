@@ -37,7 +37,19 @@ docker run --rm \
 	-v "$bin:/yipbin:ro" \
 	-v "$work:/out" \
 	"$image" bash -euc '
-		bash /builder/setup.sh >/dev/null
+		# The mirror sometimes answers 503 or stalls mid-download: let wget
+		# resume and retry on its own, and rerun the setup from a clean
+		# directory if that is not enough.
+		printf "%s\n" "read_timeout = 60" "tries = 10" "waitretry = 15" \
+			"retry_on_http_error = 429,500,502,503,504" "continue = on" >/tmp/wgetrc
+		export WGETRC=/tmp/wgetrc
+		for try in 1 2 3; do
+			bash /builder/setup.sh >/dev/null && break
+			[ "$try" = 3 ] && { echo "SDK setup failed 3 times" >&2; exit 1; }
+			echo "SDK setup failed (try $try); retrying in 60 s" >&2
+			rm -f /builder/sha256sums* /builder/openwrt-sdk-*
+			sleep 60
+		done
 		cp -r /pkgsrc /builder/package/yip
 		make defconfig >/dev/null
 		make package/yip/compile V=s YIP_VERSION="'"$version"'" YIP_BIN_DIR=/yipbin
