@@ -1035,3 +1035,33 @@ Measured with `netmaker v1.8.0` + `netclient v1.8.0` + `mosquitto` in isolated L
 | **3%** | 5.9 Mbit/s | 6.5 Mbit/s | 1,934.2 Mbit/s | 37.8% | 45.6 MB |
 | **5%** | 4.3 Mbit/s | 4.2 Mbit/s | 1,888.9 Mbit/s | 44.8% | 44.4 MB |
 | **10%** | 1.3 Mbit/s | 1.4 Mbit/s | 1,703.9 Mbit/s | 32.3% | 44.8 MB |
+
+---
+
+## Threaded Pipelined Data Plane (`pipeline = on` vs `pipeline = off`, #360)
+
+Reproducible A/B comparison via `sudo bash crates/yip-bench/tests/run-pipeline-compare.sh ./target/release/yipd` (isolated Linux `netns` + `veth`, `MTU = 1184`, `shards = 1`, 8 s per `iperf3` run with 1 s omit):
+
+### 12-CPU Host (`workers = 4`)
+
+| Scenario | Metric | `pipeline = off` (poll) | `pipeline = on` (threaded) | Delta |
+|---|---|---:|---:|---:|
+| **0% loss, 0 ms** | TCP 1-stream | 3,429.6 Mbps (0 retx) | **6,618.9 Mbps** (0 retx) | **+93.0% (1.93×)** |
+| **0% loss, 0 ms** | TCP 4-stream | 3,241.1 Mbps (0 retx) | **6,114.5 Mbps** | **+88.7% (1.89×)** |
+| **0% loss, 0 ms** | UDP (1100 B) | 2,281.3 Mbps (54.1% loss) | **3,789.8 Mbps (6.5% loss)** | **+66.1% (1.66×)** |
+| **0% loss, 0 ms** | Ping RTT (avg ± mdev) | 0.235 ± 0.073 ms | **0.506 ± 0.117 ms** | +0.27 ms |
+| **5% loss, 5 ms** | TCP 1-stream | 774.0 Mbps (1 retx) | 704.0 Mbps (0 retx) | -9.0% (0.91×) |
+| **5% loss, 5 ms** | TCP 4-stream | 2,277.4 Mbps (0 retx) | **2,452.2 Mbps** (5 retx) | **+7.7% (1.08×)** |
+| **5% loss, 5 ms** | Ping RTT (avg ± mdev) | 10.288 ± 0.105 ms | **10.532 ± 0.194 ms** | +2.4% (1.02×) |
+
+### 4-CPU GitHub Actions Runner (`workers = 1`, CI `benchmarks/pipeline-vs-poll`)
+
+| Scenario | Metric | `pipeline = off` (poll) | `pipeline = on` (1 worker) | Delta |
+|---|---|---:|---:|---:|
+| **0% loss, 0 ms** | TCP 1-stream | 2,914.8 Mbps (0 retx) | **2,995.4 Mbps** (0 retx) | **+2.8% (1.03×)** |
+| **0% loss, 0 ms** | TCP 4-stream | 2,725.2 Mbps (0 retx) | **3,100.3 Mbps** (2 retx) | **+13.8% (1.14×)** |
+| **0% loss, 0 ms** | UDP (1100 B) | 1,726.6 Mbps (33.5% loss) | 1,706.5 Mbps (35.3% loss) | -1.2% (0.99×) |
+| **0% loss, 0 ms** | Ping RTT (avg ± mdev) | 0.183 ± 0.024 ms | **0.289 ± 0.025 ms** | +0.11 ms |
+| **5% loss, 5 ms** | TCP 1-stream | 799.0 Mbps (1 retx) | 702.4 Mbps (0 retx) | -12.1% (0.88×) |
+| **5% loss, 5 ms** | TCP 4-stream | 1,993.9 Mbps (0 retx) | 1,921.4 Mbps (4 retx) | -3.6% (0.96×) |
+| **5% loss, 5 ms** | Ping RTT (avg ± mdev) | 10.329 ± 0.057 ms | **10.314 ± 0.059 ms** | **-0.1% (1.00×)** |

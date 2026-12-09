@@ -300,6 +300,7 @@ Deterministic benchmarks measured across multi-region cloud WANs (AWS `us-east-1
   <img src="assets/bench-multicore-scaling.svg" width="49%" alt="Multi-Core Scaling" />
 </p>
 
+- **Threaded Pipelined Data Plane (`pipeline = auto` by default)**: Reaches **6.62 Gbps** single-stream TCP (+93% over single-threaded `poll`), **6.11 Gbps** 4-stream TCP (+89%), and **3.79 Gbps** UDP (+66%, with 8× lower loss) on a single Linux TUN interface with zero config required.
 - **Multi-Gigabit Line-Rate Scaling on 2 Gbps Links**: Sustains **1,880 Mbit/s at 5% loss** (>94% retention) and **1,050 Mbit/s at 10% loss**, where WireGuard collapses below 32 Mbit/s and 2.1 Mbit/s, and all competing mesh tunnels stall completely.
 - **500× throughput advantage on Cloud WAN at 10% loss**: Sustains **200.1 Mbit/s** goodput where WireGuard collapses to **0.4 Mbit/s**.
 - **338× throughput advantage at 3% loss**: Delivers **372.3 Mbit/s** compared to WireGuard's **1.1 Mbit/s** (with 129× advantage at 1% loss: 349.3 vs 2.7 Mbit/s, and 497× at 5% loss: 348.1 vs 0.7 Mbit/s).
