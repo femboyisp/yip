@@ -251,3 +251,38 @@ jobs:
             cat scp-results.txt >> $GITHUB_STEP_SUMMARY
             echo '```' >> $GITHUB_STEP_SUMMARY
           fi
+
+  pipeline-vs-poll:
+    name: pipeline-vs-poll
+    runs-on: ubuntu-latest
+    environment: benchmark-approval
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install networking tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config iproute2 iputils-ping iperf3 jq
+      - name: Build yipd release
+        run: cargo build --release -p yipd
+      - name: Run pipeline=on vs pipeline=off benchmark
+        run: |
+          set -o pipefail
+          sudo env "PATH=$PATH" \
+            DURATION=8 \
+            OUTPUT_JSON="pipeline-vs-poll.json" \
+            bash crates/yip-bench/tests/run-pipeline-compare.sh ./target/release/yipd | tee pipeline-vs-poll.md
+      - name: Upload pipeline-vs-poll telemetry artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipeline-vs-poll-telemetry
+          path: |
+            pipeline-vs-poll.md
+            pipeline-vs-poll.json
+      - name: Publish pipeline-vs-poll results to Step Summary
+        if: always()
+        run: |
+          if [ -f pipeline-vs-poll.md ]; then
+            cat pipeline-vs-poll.md >> $GITHUB_STEP_SUMMARY
+          fi

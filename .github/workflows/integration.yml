@@ -260,6 +260,14 @@ jobs:
               fi
             done
           done
+          # Pipelined data plane (#360): runs its own threaded pipeline driver
+          # (`pipeline = on`) rather than PollDriver/UringDriver.
+          echo "running pipeline_on_carries_a_tunnel (pipeline = on)"
+          sudo -E "$BIN" pipeline_on_carries_a_tunnel --exact --nocapture --test-threads=1 2>&1 | tee /tmp/netns-pipeline.log
+          if grep -q "SKIP pipeline_on_carries_a_tunnel: needs root" /tmp/netns-pipeline.log; then
+            echo "::error::pipeline_on_carries_a_tunnel skipped — runner is not root"
+            exit 1
+          fi
           # QUIC-mimicry (3c.1 Task 6) and TLS-mimicry (3c.2 Task 6) tests: poll
           # driver ONLY. run_quic and run_tls both ignore YIP_USE_URING (each is
           # its own poll-style pump), so these are deliberately not part of the
