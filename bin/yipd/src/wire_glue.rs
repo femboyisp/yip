@@ -135,7 +135,7 @@ pub fn single_symbol_frame_ref<'a>(
     FrameRef {
         conn_tag,
         object_id,
-        payload_id: [0, 0, 0, 0],
+        payload_id: yip_transport::fec::SINGLE_SYMBOL_PAYLOAD_ID,
         flags: class_to_flags(class),
         payload,
     }

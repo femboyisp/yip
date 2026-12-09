@@ -13,7 +13,11 @@ use std::collections::VecDeque;
 const MAX_OBJECT_SIZE: u32 = 262_144;
 
 /// Codec tag for RS-v1 in `payload_id[0]` (pre-slots RLC as 0x02).
-const CODEC_RS_V1: u8 = 0x01;
+pub const CODEC_RS_V1: u8 = 0x01;
+
+/// Canonical `payload_id` for a single-symbol (`K == 1`, `symbol_index == 0`,
+/// `scheme == 0`) RS-v1 frame.
+pub const SINGLE_SYMBOL_PAYLOAD_ID: [u8; 4] = [CODEC_RS_V1, 0, 0, 0];
 
 /// One wire-bound RS symbol plus the metadata the receiver needs.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -2302,12 +2302,11 @@ impl DataPlane {
                     {
                         continue;
                     }
-                    let retx_entry = self
+                    let Some((ct_len_raw, cls, oid, is_plaintext)) = self
                         .retx
                         .get_with_kind(missing_counter, now_ms)
-                        .map(|(ct, cls, oid, is_pt)| (ct.to_vec(), cls, oid, is_pt));
-
-                    let Some((ct, cls, oid, is_plaintext)) = retx_entry else {
+                        .map(|(ct, cls, oid, is_pt)| (ct.len(), cls, oid, is_pt))
+                    else {
                         continue;
                     };
                     if !cls.params().arq {
@@ -2327,9 +2326,9 @@ impl DataPlane {
                         RETX_REPAIR_FIRST
                     };
                     let wire_len = if is_plaintext {
-                        ct.len().saturating_add(16)
+                        ct_len_raw.saturating_add(16)
                     } else {
-                        ct.len()
+                        ct_len_raw
                     };
                     let source = u32::try_from(
                         wire_len.div_ceil(usize::from(self.transport.symbol_size()).max(1)),
@@ -2341,13 +2340,19 @@ impl DataPlane {
                     let Some(left) = self.retx_budget.checked_sub(cost) else {
                         break;
                     };
+                    let Some(mut ct) = self
+                        .retx
+                        .get_with_kind(missing_counter, now_ms)
+                        .map(|(b, _, _, _)| b.to_vec())
+                    else {
+                        continue;
+                    };
                     self.retx_budget = left;
                     self.retx.mark_retransmitted(missing_counter, now_ms);
 
                     // Count this retransmit for observability.
                     self.arq_retx_count = self.arq_retx_count.saturating_add(1);
 
-                    let mut ct = ct;
                     if is_plaintext {
                         let pt_len = ct.len();
                         let wire_counter = self.sent_wire_counter(missing_counter);
@@ -2355,12 +2360,14 @@ impl DataPlane {
                             &self.send_cipher
                         } else {
                             let Some(prev) = self.prev_send_cipher.as_ref() else {
+                                ct.zeroize();
                                 continue;
                             };
                             prev
                         };
                         ct.resize(pt_len + 16, 0);
                         let Ok(ct_len) = cipher.seal_in_place(wire_counter, &mut ct, pt_len) else {
+                            ct.zeroize();
                             continue;
                         };
                         ct.truncate(ct_len);
@@ -5754,6 +5761,114 @@ mod tests {
         assert!(
             a.prev_send_cipher.is_none(),
             "a >=2-step ratchet jump must clear prev_send_cipher"
+        );
+    }
+
+    #[test]
+    fn pipeline_outbound_single_symbol_interop_with_on_udp_datagram() {
+        use crate::pipeline_work::{PipelineBatchWork, PipelineStageWork};
+        use yip_io::pipeline::{Batch, Direction, StageWork};
+
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let payload = b"pipeline-on-to-pipeline-off-interop";
+
+        let item = a
+            .prepare_outbound_item(payload, 0, CREATED + 1)
+            .expect("prepare_outbound_item");
+        assert_eq!(
+            item.repair, 0,
+            "clean path must exercise zero-repair fast path"
+        );
+
+        let mut batch = Batch::new();
+        batch.bufs[0][..payload.len()].copy_from_slice(payload);
+        batch.lens[0] = payload.len();
+        batch.count = 1;
+        let mut work = PipelineBatchWork::new();
+        work.outbound.push(item);
+        batch.work_state = Some(Box::new(work));
+
+        PipelineStageWork.process(Direction::Outbound, &mut batch);
+        assert_eq!(batch.egress.len(), 1);
+
+        // Feed the worker-emitted datagram directly into `b.on_udp_datagram`
+        // (the `pipeline = off` / `FecReassembler` fallback path).
+        match b.on_udp_datagram(&batch.egress[0].bytes, CREATED + 2) {
+            Outcome::TunWrite(inner) => assert_eq!(inner, payload),
+            Outcome::TunWriteThenSend(inner, _) => assert_eq!(inner, payload),
+            _ => {
+                panic!("pipeline=off receiver must decode and deliver pipeline=on fast-path frame")
+            }
+        }
+    }
+
+    #[test]
+    fn clean_link_retx_bypass_warms_up_rearms_on_loss_and_cools_down() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let mut bulk = vec![0u8; 1200];
+        bulk[0] = 0x45;
+        bulk[2..4].copy_from_slice(&1200u16.to_be_bytes());
+        bulk[9] = 6; // TCP -> Bulk (arq=true)
+
+        // 1. Warmup (counter < 1024): buffered in retx.
+        let item0 = a.prepare_outbound_item(&bulk, 0, CREATED + 1).unwrap();
+        let c0 = split_wire_counter(item0.wire_counter).0;
+        assert!(
+            a.retx.get(c0, CREATED + 1).is_some(),
+            "warmup packet must be buffered"
+        );
+
+        // 2. Past warmup (counter >= 1024) with no loss: bypassed on clean link.
+        a.session.reserve_counters(1024).unwrap();
+        let item_clean = a.prepare_outbound_item(&bulk, 0, CREATED + 2).unwrap();
+        let c_clean = split_wire_counter(item_clean.wire_counter).0;
+        assert!(c_clean >= 1024);
+        assert!(
+            a.retx.get(c_clean, CREATED + 2).is_none(),
+            "sustained clean link must skip retx copy past warmup"
+        );
+
+        // 3. Feedback reporting a missing packet re-arms `last_loss_seen_ms` and resumes retx buffering.
+        let report = yip_transport::LossReport {
+            delivered_count: 100,
+            high_counter: c_clean + 1,
+            missing: vec![c_clean],
+        };
+        let sealed = b
+            .session
+            .seal(&ControlFrame::Feedback(report).encode())
+            .unwrap();
+        let mut ctrl_dg = vec![PacketType::Control as u8];
+        ctrl_dg.extend_from_slice(&sealed.counter.to_be_bytes());
+        ctrl_dg.extend_from_slice(&sealed.ciphertext);
+        let _ = a.on_udp_datagram(&ctrl_dg, CREATED + 100);
+        assert_eq!(a.last_loss_seen_ms, Some(CREATED + 100));
+
+        let item_loss = a.prepare_outbound_item(&bulk, 0, CREATED + 200).unwrap();
+        let c_loss = split_wire_counter(item_loss.wire_counter).0;
+        assert!(
+            a.retx.get(c_loss, CREATED + 200).is_some(),
+            "loss feedback must re-arm retx buffering"
+        );
+
+        // 4. `adopt_path_state` preserves `last_loss_seen_ms` across rekey.
+        let (mut a_next, _) = ratcheting_pair(CREATED + 300);
+        a_next.adopt_path_state(&mut a);
+        assert_eq!(a_next.last_loss_seen_ms, Some(CREATED + 100));
+
+        // 5. After 10 s cooldown with repair == 0, clean-link bypass resumes.
+        let (mut a_cool, _) = ratcheting_pair(CREATED);
+        a_cool.last_loss_seen_ms = Some(CREATED + 100);
+        a_cool.session.reserve_counters(1024).unwrap();
+        let item_after = a_cool
+            .prepare_outbound_item(&bulk, 0, CREATED + 10_200)
+            .unwrap();
+        let c_after = split_wire_counter(item_after.wire_counter).0;
+        assert!(
+            a_cool.retx.get(c_after, CREATED + 10_200).is_none(),
+            "retx bypass must resume after 10 s clean cooldown"
         );
     }
 }

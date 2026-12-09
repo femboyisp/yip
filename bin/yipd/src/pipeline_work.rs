@@ -158,13 +158,15 @@ fn process_inbound(
         let class = parts.class;
         let wire_counter = parts.counter;
         let sym_size = u32::from(item.symbol_size_for(class));
-        // Only fast-path single-symbol objects (`K == 1`, `symbol_index == 0`)
+        // Only fast-path single-symbol RS-v1 objects (`K == 1`, `symbol_index == 0`)
         // under the current receive key phase; multi-symbol FEC or stepped keys
         // fall back cleanly to `PeerManager::on_udp`.
         if parts.object_size == 0
             || parts.object_size > sym_size
+            || parts.payload_id[0] != yip_transport::fec::CODEC_RS_V1
             || parts.payload_id[1] != 0
             || parts.payload_id[2] != 0
+            || parts.data.len() != parts.object_size as usize
         {
             continue;
         }
@@ -622,6 +624,70 @@ mod tests {
             &in_batch.bufs[0][..original_wire.len()],
             original_wire.as_slice(),
             "failed worker open_in_place must not corrupt the wire datagram needed for on_udp fallback"
+        );
+    }
+
+    #[test]
+    fn outbound_single_symbol_fast_path_matches_fec_encoder_byte_for_byte() {
+        let stage = PipelineStageWork;
+        let (codec, cipher) = test_codec_and_cipher();
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41002);
+        let payload = b"exact-wire-parity-check";
+        let params = FlowParams {
+            symbol_size: 1200,
+            initial_repair_ratio: 0.0,
+            deadline: std::time::Duration::from_millis(10),
+            arq: false,
+        };
+
+        // Fast path via PipelineStageWork.
+        let mut batch = Batch::new();
+        batch.bufs[0][..payload.len()].copy_from_slice(payload);
+        batch.lens[0] = payload.len();
+        batch.count = 1;
+        let mut work = PipelineBatchWork::new();
+        work.outbound.push(OutboundWorkItem {
+            buf_idx: 0,
+            pt_len: payload.len(),
+            clamped_syn: None,
+            wire_counter: 77,
+            dst,
+            conn_tag: 0xfeedface,
+            data_type: 2,
+            class: FlowClass::Default,
+            object_id: 19,
+            repair: 0,
+            params,
+            codec,
+            cipher: Arc::clone(&cipher),
+        });
+        batch.work_state = Some(Box::new(work));
+        stage.process(Direction::Outbound, &mut batch);
+        assert_eq!(batch.egress.len(), 1);
+        let fast_wire = &batch.egress[0].bytes;
+
+        // Canonical path via FecEncoder::encode_with_id_arena + symbol_to_frame_into.
+        let mut ct = payload.to_vec();
+        ct.resize(payload.len() + 16, 0);
+        let ct_len = cipher.seal_in_place(77, &mut ct, payload.len()).unwrap();
+        let mut arena = FecScratchArena::with_capacity(4, 2048);
+        let syms = FecEncoder::encode_with_id_arena(&ct[..ct_len], params, 19, 0, &mut arena);
+        assert_eq!(syms.len(), 1);
+        let mut scratch = Vec::new();
+        let frame = wire_glue::symbol_to_frame_into(
+            0xfeedface,
+            &syms[0],
+            77,
+            FlowClass::Default,
+            &mut scratch,
+        );
+        let mut canon_wire = vec![2u8];
+        codec.frame_ref_into(&frame, &mut canon_wire);
+
+        assert_eq!(
+            fast_wire.as_slice(),
+            canon_wire.as_slice(),
+            "single-symbol outbound fast path must be byte-identical to FecEncoder + symbol_to_frame_into"
         );
     }
 }

@@ -537,7 +537,10 @@ impl Ordered {
             self.drain_tun(d)?;
             self.tun.drain_spill()?;
             self.tun.flush()?;
-            if self.in_cur.is_some() && self.tun.has_room()? {
+            if self.in_cur.is_some()
+                && self.tun.has_room()?
+                && (self.fb.len() < FB_CAP || !self.out_stash.is_empty())
+            {
                 busy = true;
             }
             busy |= self.release_outbound()?;
