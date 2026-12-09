@@ -98,6 +98,49 @@ pub fn frame_to_symbol(frame: &Frame) -> Option<(Symbol, u64, FlowClass)> {
     Some((sym, counter, flags_to_class(frame.flags)))
 }
 
+/// Zero-allocation borrowed view of a received frame's symbol metadata and
+/// ciphertext slice (avoids per-packet `Vec` allocation on the pipeline hot path).
+pub struct BorrowedSymbolParts<'a> {
+    pub object_size: u32,
+    pub payload_id: [u8; 4],
+    pub counter: u64,
+    pub class: FlowClass,
+    pub data: &'a [u8],
+}
+
+/// Parse a received borrowed frame into a zero-allocation [`BorrowedSymbolParts`].
+pub fn frame_ref_to_symbol_parts<'a>(frame: &FrameRef<'a>) -> Option<BorrowedSymbolParts<'a>> {
+    if frame.payload.len() < 12 {
+        return None;
+    }
+    let counter = u64::from_be_bytes(frame.payload[0..8].try_into().ok()?);
+    let object_size = u32::from_be_bytes(frame.payload[8..12].try_into().ok()?);
+    Some(BorrowedSymbolParts {
+        object_size,
+        payload_id: frame.payload_id,
+        counter,
+        class: flags_to_class(frame.flags),
+        data: &frame.payload[12..],
+    })
+}
+
+/// Zero-allocation `FrameRef` construction when `payload` already holds
+/// `[counter (8B)][object_size (4B)][ciphertext]`.
+pub fn single_symbol_frame_ref<'a>(
+    conn_tag: u64,
+    object_id: u16,
+    class: FlowClass,
+    payload: &'a [u8],
+) -> FrameRef<'a> {
+    FrameRef {
+        conn_tag,
+        object_id,
+        payload_id: [0, 0, 0, 0],
+        flags: class_to_flags(class),
+        payload,
+    }
+}
+
 /// Parse a received borrowed frame into `(Symbol, u64, FlowClass)` without allocating intermediate buffers.
 pub fn frame_ref_to_symbol(frame: &FrameRef<'_>) -> Option<(Symbol, u64, FlowClass)> {
     if frame.payload.len() < 12 {

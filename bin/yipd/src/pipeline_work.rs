@@ -152,17 +152,19 @@ fn process_inbound(
         let Ok(frame) = item.codec.deframe_borrowed(wire) else {
             continue;
         };
-        let Some((sym, wire_counter, class)) = wire_glue::frame_ref_to_symbol(&frame) else {
+        let Some(parts) = wire_glue::frame_ref_to_symbol_parts(&frame) else {
             continue;
         };
+        let class = parts.class;
+        let wire_counter = parts.counter;
         let sym_size = u32::from(item.symbol_size_for(class));
         // Only fast-path single-symbol objects (`K == 1`, `symbol_index == 0`)
         // under the current receive key phase; multi-symbol FEC or stepped keys
         // fall back cleanly to `PeerManager::on_udp`.
-        if sym.object_size == 0
-            || sym.object_size > sym_size
-            || sym.payload_id[1] != 0
-            || sym.payload_id[2] != 0
+        if parts.object_size == 0
+            || parts.object_size > sym_size
+            || parts.payload_id[1] != 0
+            || parts.payload_id[2] != 0
         {
             continue;
         }
@@ -170,7 +172,7 @@ fn process_inbound(
         if phase != item.recv_phase {
             continue;
         }
-        let ct_len = sym.data.len();
+        let ct_len = parts.data.len();
         if ct_len > bufs[item.buf_idx].len() {
             continue;
         }
@@ -178,7 +180,7 @@ fn process_inbound(
         // or fallback-step packet), `bufs[item.buf_idx]` still holds the intact
         // wire datagram for `PeerManager::on_udp` fallback.
         work.seal_scratch.clear();
-        work.seal_scratch.extend_from_slice(&sym.data);
+        work.seal_scratch.extend_from_slice(parts.data);
         if let Ok(pt_len) =
             item.recv_cipher
                 .open_in_place(wire_counter, &mut work.seal_scratch, ct_len)
@@ -205,9 +207,52 @@ fn process_outbound(batch: &mut Batch, work: &mut PipelineBatchWork) {
                 None => &batch.bufs[item.buf_idx][..item.pt_len],
             };
             let pt_len = inner.len();
+            let expected_ct_len = pt_len + 16;
+            // Fast path: single-symbol, zero-repair packets bypass FecEncoder
+            // and seal directly into `wire_payload_scratch[12..]`, eliminating
+            // two full-packet copies per packet.
+            if item.repair == 0 && expected_ct_len <= usize::from(item.params.symbol_size) {
+                work.wire_payload_scratch.clear();
+                work.wire_payload_scratch
+                    .extend_from_slice(&item.wire_counter.to_be_bytes());
+                work.wire_payload_scratch
+                    .extend_from_slice(&(expected_ct_len as u32).to_be_bytes());
+                work.wire_payload_scratch.extend_from_slice(inner);
+                work.wire_payload_scratch.resize(12 + expected_ct_len, 0);
+                let Ok(ct_len) = item.cipher.seal_in_place(
+                    item.wire_counter,
+                    &mut work.wire_payload_scratch[12..],
+                    pt_len,
+                ) else {
+                    continue;
+                };
+                if ct_len != expected_ct_len {
+                    work.wire_payload_scratch[8..12]
+                        .copy_from_slice(&(ct_len as u32).to_be_bytes());
+                }
+                let mut bytes = batch.egress_buf();
+                if bytes.capacity() < 1500 {
+                    bytes.reserve(1500 - bytes.capacity());
+                }
+                bytes.clear();
+                bytes.push(item.data_type);
+                let frame = wire_glue::single_symbol_frame_ref(
+                    item.conn_tag,
+                    item.object_id,
+                    item.class,
+                    &work.wire_payload_scratch[..12 + ct_len],
+                );
+                item.codec.frame_ref_into(&frame, &mut bytes);
+                batch.egress.push(EgressDatagram {
+                    fate: item.object_id,
+                    dst: item.dst,
+                    bytes,
+                });
+                continue;
+            }
             work.seal_scratch.clear();
             work.seal_scratch.extend_from_slice(inner);
-            work.seal_scratch.resize(pt_len + 16, 0);
+            work.seal_scratch.resize(expected_ct_len, 0);
             let Ok(ct_len) =
                 item.cipher
                     .seal_in_place(item.wire_counter, &mut work.seal_scratch, pt_len)

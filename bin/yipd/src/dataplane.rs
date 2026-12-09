@@ -1764,21 +1764,32 @@ impl DataPlane {
         self.record_open(&Opened::Current);
         self.detector.on_seen(counter, now_ms);
         self.detector.on_delivered(counter);
-        self.inner_scratch.clear();
-        self.inner_scratch.extend_from_slice(plaintext);
-        self.deliver_opened_plaintext(class, now_ms)
+        let has_fb = self.process_opened_plaintext_slice(plaintext, class, now_ms);
+        self.tun_outcome(has_fb)
     }
 
     fn deliver_opened_plaintext(&mut self, class: FlowClass, now_ms: u64) -> Outcome<'_> {
-        if !self.inner_scratch.is_empty() {
+        let mut scratch = std::mem::take(&mut self.inner_scratch);
+        let has_fb = self.process_opened_plaintext_slice(&scratch, class, now_ms);
+        scratch.clear();
+        self.inner_scratch = scratch;
+        self.tun_outcome(has_fb)
+    }
+
+    fn process_opened_plaintext_slice(
+        &mut self,
+        inner: &[u8],
+        class: FlowClass,
+        now_ms: u64,
+    ) -> bool {
+        if !inner.is_empty() {
             self.last_traffic_ms = now_ms;
             self.note_data();
         }
-        self.transport
-            .observe_ingress(&self.inner_scratch, self.l2, now_ms);
+        self.transport.observe_ingress(inner, self.l2, now_ms);
 
         if self.l2 {
-            if let Some(src_mac) = source_mac_from_ethernet_frame(&self.inner_scratch) {
+            if let Some(src_mac) = source_mac_from_ethernet_frame(inner) {
                 self.mac_table
                     .learn(src_mac, SINGLE_REMOTE_PEER_ID, LearnOrigin::Peer, now_ms);
             }
@@ -1787,7 +1798,6 @@ impl DataPlane {
         self.refresh_reorder_hold();
         self.tun_drained_count = 0;
         warm_drained(&mut self.tun_drained);
-        let inner = &self.inner_scratch;
         let l2 = self.l2;
         let tun_drained = &mut self.tun_drained;
         let tun_drained_count = &mut self.tun_drained_count;
@@ -1806,15 +1816,13 @@ impl DataPlane {
             self.reorder_buffer.process(inner, l2, now_ms, emit);
         }
 
-        let has_fb = if (class == FlowClass::Bulk || class == FlowClass::Default)
+        (class == FlowClass::Bulk || class == FlowClass::Default)
             && now_ms.saturating_sub(self.last_feedback_ms) >= self.gap_feedback_interval_ms
             && self.detector.has_expired_pending(now_ms)
-        {
-            self.emit_feedback_into_scratch(now_ms)
-        } else {
-            false
-        };
+            && self.emit_feedback_into_scratch(now_ms)
+    }
 
+    fn tun_outcome(&self, has_fb: bool) -> Outcome<'_> {
         match (self.tun_drained_count, has_fb) {
             (0, true) => Outcome::Send(&self.tick_scratch),
             (0, false) => Outcome::None,
