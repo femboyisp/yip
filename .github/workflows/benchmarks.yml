@@ -23,7 +23,7 @@ permissions:
 
 jobs:
   benchmarks:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment: benchmark-approval
     steps:
       - uses: actions/checkout@v4
@@ -50,7 +50,7 @@ jobs:
 
   iperf-netem-bench:
     name: iperf-netem (${{ matrix.config.name }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment: benchmark-approval
     strategy:
       fail-fast: false
@@ -142,7 +142,7 @@ jobs:
 
   high-rtt-netem:
     name: high-rtt-netem (${{ matrix.rtt }} ms, ${{ matrix.cc }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment: benchmark-approval
     strategy:
       fail-fast: false
@@ -194,7 +194,7 @@ jobs:
 
   scp-netem-bench:
     name: scp-transfer-netem
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment: benchmark-approval
     steps:
       - uses: actions/checkout@v4
@@ -254,7 +254,7 @@ jobs:
 
   pipeline-vs-poll:
     name: pipeline-vs-poll
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment: benchmark-approval
     steps:
       - uses: actions/checkout@v4
@@ -289,7 +289,7 @@ jobs:
 
   high-rtt-contenders:
     name: high-rtt-contenders (${{ matrix.rtt }} ms, ${{ matrix.cc }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment: benchmark-approval
     strategy:
       fail-fast: false

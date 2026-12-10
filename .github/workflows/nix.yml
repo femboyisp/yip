@@ -20,7 +20,7 @@ permissions:
 jobs:
   flake:
     name: nix flake check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31

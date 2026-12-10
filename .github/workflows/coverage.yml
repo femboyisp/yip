@@ -12,7 +12,7 @@ jobs:
   # check: jobs skipped by their condition count as passed. Anything else, or a
   # failure to tell, runs them.
   changes:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       code: ${{ steps.diff.outputs.code }}
     steps:
@@ -33,7 +33,7 @@ jobs:
   coverage:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
