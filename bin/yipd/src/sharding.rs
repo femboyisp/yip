@@ -2565,14 +2565,29 @@ mod tests {
         assert!(!should_forward_to_shard0(1, &m1, src, &data_dg));
 
         // Verify peer_allowed_ips were applied to the created PeerManager (kills delete ! on 767).
-        m0.set_has_membership(true);
-        let mut pkt_unmatched = vec![0x45, 0x00, 0x00, 0x28];
-        pkt_unmatched.extend_from_slice(&[0u8; 12]);
-        pkt_unmatched.extend_from_slice(&[10, 99, 0, 99]); // not 10.99.0.2
-        pkt_unmatched.resize(40, 0);
+        // With 2 peers and `10.99.0.2/32` mapped to peer 1, an Idle peer 1 emits HandshakeInit
+        // on `on_tun` only when `set_peer_allowed_ips` populated the v4 route table.
+        let peer2_pk = [0x04u8; 32];
+        let two_peers = vec![
+            cfg.peers[0].clone(),
+            crate::config::PeerConfig {
+                public_key: peer2_pk,
+                endpoint: Some("127.0.0.1:51823".parse().unwrap()),
+                alias: None,
+                kem: None,
+                pq_public_key: None,
+            },
+        ];
+        cfg.peer_allowed_ips
+            .insert(peer2_pk, vec![(std::net::Ipv4Addr::new(10, 99, 0, 22), 32)]);
+        let mut m2 = create_peer_manager(&cfg, &two_peers, 0).expect("2-peer shard 0");
+        let mut pkt_to_peer2 = vec![0x45, 0x00, 0x00, 0x28];
+        pkt_to_peer2.extend_from_slice(&[0u8; 12]);
+        pkt_to_peer2.extend_from_slice(&[10, 99, 0, 22]);
+        pkt_to_peer2.resize(40, 0);
         assert!(
-            m0.on_tun(&pkt_unmatched, 1000).is_empty(),
-            "unmatched IPv4 dst must be dropped when peer_allowed_ips is loaded"
+            !m2.on_tun(&pkt_to_peer2, 1000).is_empty(),
+            "IPv4 packet matching peer 1's allowed_ips must route and trigger HandshakeInit"
         );
 
         // Verify shard_id == 0 gets membership while shard_id == 1 does not (kills == -> != on 750).

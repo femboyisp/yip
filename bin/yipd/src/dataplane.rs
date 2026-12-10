@@ -6006,12 +6006,14 @@ mod tests {
         assert_eq!(a.last_loss_seen_ms, Some(CREATED + 60));
 
         // Counter < send_step_from with prev_send_cipher == None and counter >= prev_send_step_from
-        // must be skipped (kills || -> && on line 2318).
+        // must be skipped BEFORE charging retx_budget / arq_retx_count (kills || -> && on line 2318).
         let item_pre_none = a.prepare_outbound_item(&bulk, 0, CREATED + 62).unwrap();
         let c_pre_none = split_wire_counter(item_pre_none.wire_counter).0;
         a.send_step_from = c_pre_none + 1;
         a.prev_send_step_from = 0;
         a.prev_send_cipher = None;
+        let retx_count_before = a.arq_retx_count;
+        let retx_budget_before = a.retx_budget;
         let rep_pre_none = yip_transport::LossReport {
             delivered_count: 10,
             high_counter: c_pre_none + 2,
@@ -6020,6 +6022,14 @@ mod tests {
         assert!(
             !send_ctrl(&mut a, rep_pre_none, CREATED + 65),
             "plaintext ARQ < send_step_from with prev_send_cipher=None must be skipped"
+        );
+        assert_eq!(
+            a.arq_retx_count, retx_count_before,
+            "skipped plaintext ARQ must not increment arq_retx_count"
+        );
+        assert_eq!(
+            a.retx_budget, retx_budget_before,
+            "skipped plaintext ARQ must not deduct retx_budget"
         );
         a.send_step_from = 0;
 
