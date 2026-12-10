@@ -2563,5 +2563,69 @@ mod tests {
         assert!(should_forward_to_shard0(1, &m1, src, &init_dg));
         let data_dg = vec![crate::handshake::PacketType::Data as u8, 0, 1, 2];
         assert!(!should_forward_to_shard0(1, &m1, src, &data_dg));
+
+        // Verify peer_allowed_ips were applied to the created PeerManager (kills delete ! on 767).
+        m0.set_has_membership(true);
+        let mut pkt_unmatched = vec![0x45, 0x00, 0x00, 0x28];
+        pkt_unmatched.extend_from_slice(&[0u8; 12]);
+        pkt_unmatched.extend_from_slice(&[10, 99, 0, 99]); // not 10.99.0.2
+        pkt_unmatched.resize(40, 0);
+        assert!(
+            m0.on_tun(&pkt_unmatched, 1000).is_empty(),
+            "unmatched IPv4 dst must be dropped when peer_allowed_ips is loaded"
+        );
+
+        // Verify shard_id == 0 gets membership while shard_id == 1 does not (kills == -> != on 750).
+        use ed25519_dalek::{Signer, SigningKey};
+        let ca = SigningKey::from_bytes(&[0x11u8; 32]);
+        let ca_pub = ca.verifying_key().to_bytes();
+        let sign_priv = [0x22u8; 32];
+        let sign_pub = SigningKey::from_bytes(&sign_priv)
+            .verifying_key()
+            .to_bytes();
+        let net_id = [0x42u8; 16];
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut cert = yip_membership::Cert {
+            version: 1,
+            member_pubkey: cfg.local_public,
+            member_sign_pubkey: sign_pub,
+            network_id: net_id,
+            not_before: now_secs - 60,
+            not_after: now_secs + 3600,
+            tags: vec![],
+            ca_sig: [0u8; 64],
+        };
+        cert.ca_sig = ca
+            .sign(&yip_membership::cert::cert_signing_body(&cert))
+            .to_bytes();
+        let root_addr: std::net::SocketAddr = "127.0.0.1:51899".parse().unwrap();
+        let mut roots = yip_membership::RootSet {
+            roots: vec![(ca_pub, root_addr)],
+            version: 1,
+            ca_sig: [0u8; 64],
+        };
+        roots.ca_sig = ca
+            .sign(&yip_membership::cert::rootset_signing_body(&roots))
+            .to_bytes();
+        cfg.ca_public = vec![ca_pub];
+        cfg.member_sign_private = Some(sign_priv);
+        cfg.network_id = Some(net_id);
+        cfg.cert = Some(cert);
+        cfg.roots = Some(roots);
+        let mut mm0 = create_peer_manager(&cfg, &cfg.peers, 0).expect("shard 0 mesh");
+        let mut mm1 = create_peer_manager(&cfg, &cfg.peers, 1).expect("shard 1 mesh");
+        let mout0 = mm0.tick(1000).unwrap_or(&[]);
+        let mout1 = mm1.tick(1000).unwrap_or(&[]);
+        assert!(
+            mout0.iter().any(|d| d.dst == root_addr),
+            "shard 0 must own membership gossip"
+        );
+        assert!(
+            !mout1.iter().any(|d| d.dst == root_addr),
+            "worker shard must not own membership gossip"
+        );
     }
 }

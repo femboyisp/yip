@@ -5739,6 +5739,65 @@ fn is_shard0_control_datagram_obf_types_rdv_and_roam_budget() {
     )
     .unwrap();
     assert!(pm.is_shard0_control_datagram("10.9.9.9:9999".parse().unwrap(), &init));
+
+    // Roaming budget cap (64 keys): with 65 established peers at unrelated endpoints and the
+    // matching session key on peer #65, `-=` exhausts the 64-key budget and returns false
+    // (kills -= -> /= on line 1029).
+    let mut peers_cfg = Vec::new();
+    for i in 0..65u8 {
+        let mut pk = [0u8; 32];
+        pk[0] = i.wrapping_add(10);
+        peers_cfg.push(crate::config::PeerConfig {
+            public_key: pk,
+            pq_public_key: None,
+            endpoint: Some(SocketAddr::from(([10, 1, 0, i.wrapping_add(1)], 5000))),
+            alias: None,
+            kem: None,
+        });
+    }
+    let mut pm65 = PeerManager::new(
+        [1u8; 32],
+        [2u8; 32],
+        &peers_cfg,
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    pm65.set_obf_psk(Some(psk));
+    for (i, peer) in pm65.peers.iter_mut().enumerate() {
+        let ep_i = peer.endpoint.unwrap();
+        let dp = fake_established_dataplane(0x1000 + i as u64, ep_i);
+        peer.state =
+            PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp), 0)));
+        peer.session_obf_key = Some([i as u8; 16]);
+    }
+    let last_key = [64u8; 16];
+    let obf_last = yip_obf::obfuscate(
+        &last_key,
+        crate::handshake::PacketType::EncryptedControl as u8,
+        &[1, 2, 3, 4],
+        0,
+    )
+    .unwrap();
+    let unknown_src: SocketAddr = "10.9.9.99:9999".parse().unwrap();
+    assert!(
+        !pm65.is_shard0_control_datagram(unknown_src, &obf_last),
+        "65th peer must not be scanned past MAX_ROAM_PEEK_KEYS=64"
+    );
+    // Peer #0 is within budget and MUST be found during roaming scan.
+    let first_key = [0u8; 16];
+    let obf_first = yip_obf::obfuscate(
+        &first_key,
+        crate::handshake::PacketType::EncryptedControl as u8,
+        &[1, 2, 3, 4],
+        0,
+    )
+    .unwrap();
+    assert!(
+        pm65.is_shard0_control_datagram(unknown_src, &obf_first),
+        "1st peer must be found within MAX_ROAM_PEEK_KEYS budget"
+    );
 }
 
 #[test]

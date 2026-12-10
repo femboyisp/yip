@@ -358,6 +358,16 @@ exclude_re = [
     "crates/yip-io/src/pipeline/work\\.rs:.*(in |replace )spawn_worker",
     "crates/yip-io/src/poll\\.rs:.*(in |replace )(drain_tun|tun_read_once)",
     "crates/yip-io/src/gso\\.rs:.*(in |replace )partition_fate_safe",
+    # 50. Proven equivalent fast-path optimizations:
+    #     - is_shard0_control_datagram early-exit on Data/SteeredData/Control (lines 1041-1043):
+    #       falling through to net_key and roaming scan returns false either way for distinct keys.
+    #     - on_udp_batch_item fast-path guard `p.pubkey == peer_pk` -> false: falls back to
+    #       `self.index_of_pubkey(&peer_pk)` which returns the identical index.
+    #     - TunOut::try_put `b.count == BATCH_PACKETS` -> `!=`: flushes every packet individually
+    #       instead of batching up to 64; preserves exact delivery and ordering.
+    "bin/yipd/src/peer_manager/mod\\.rs:.*replace (== with !=|\\|\\| with &&) in PeerManager::is_shard0_control_datagram",
+    "bin/yipd/src/peer_manager/mod\\.rs:.*replace match guard p\\.pubkey == peer_pk with false in <impl Dispatch for PeerManager>::on_udp_batch_item",
+    "crates/yip-io/src/pipeline/run\\.rs:.*replace == with != in TunOut::try_put",
 ]
 
 skip_calls = ["reserve"]

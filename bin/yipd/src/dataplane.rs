@@ -5973,8 +5973,27 @@ mod tests {
         assert_eq!(a.last_loss_seen_ms, None);
 
         // 2. Plaintext ARQ under current send_cipher (missing_counter >= send_step_from).
+        // Use a 1-byte Bulk plaintext entry so `pt_len + 16 = 17` while `pt_len * 16 = 16 < 17`
+        // (kills + -> * on line 2368).
+        let c_tiny = 999u64;
+        a.retx
+            .put_plaintext(c_tiny, vec![0x42], FlowClass::Bulk, 1, CREATED + 45);
+        let rep_tiny = yip_transport::LossReport {
+            delivered_count: 10,
+            high_counter: c_tiny + 1,
+            missing: vec![c_tiny],
+        };
+        assert!(
+            send_ctrl(&mut a, rep_tiny, CREATED + 46),
+            "1-byte plaintext ARQ must seal with pt_len + 16"
+        );
+
+        // Exact boundary: missing_counter == send_step_from with prev_send_cipher == None
+        // must STILL emit repair (kills < -> <= and < -> == on line 2316).
         let item_cur = a.prepare_outbound_item(&bulk, 0, CREATED + 50).unwrap();
         let c_cur = split_wire_counter(item_cur.wire_counter).0;
+        a.send_step_from = c_cur;
+        a.prev_send_cipher = None;
         let rep_cur = yip_transport::LossReport {
             delivered_count: 10,
             high_counter: c_cur + 1,
@@ -5982,9 +6001,27 @@ mod tests {
         };
         assert!(
             send_ctrl(&mut a, rep_cur, CREATED + 60),
-            "plaintext ARQ under current send_cipher must emit repair"
+            "plaintext ARQ at exact send_step_from with prev_send_cipher=None must emit repair"
         );
         assert_eq!(a.last_loss_seen_ms, Some(CREATED + 60));
+
+        // Counter < send_step_from with prev_send_cipher == None and counter >= prev_send_step_from
+        // must be skipped (kills || -> && on line 2318).
+        let item_pre_none = a.prepare_outbound_item(&bulk, 0, CREATED + 62).unwrap();
+        let c_pre_none = split_wire_counter(item_pre_none.wire_counter).0;
+        a.send_step_from = c_pre_none + 1;
+        a.prev_send_step_from = 0;
+        a.prev_send_cipher = None;
+        let rep_pre_none = yip_transport::LossReport {
+            delivered_count: 10,
+            high_counter: c_pre_none + 2,
+            missing: vec![c_pre_none],
+        };
+        assert!(
+            !send_ctrl(&mut a, rep_pre_none, CREATED + 65),
+            "plaintext ARQ < send_step_from with prev_send_cipher=None must be skipped"
+        );
+        a.send_step_from = 0;
 
         // 3. Plaintext ARQ across one key step: prev_send_cipher covers [prev_send_step_from, send_step_from),
         // while counters < prev_send_step_from are skipped. Place packets just before each step boundary
@@ -6007,7 +6044,8 @@ mod tests {
         );
 
         // Step 2: place a fresh packet right before step 2, then step; c_old is < prev_send_step_from
-        // (skipped) while c_s1_fresh >= prev_send_step_from (covered by prev_send_cipher).
+        // (skipped) while c_s1_fresh at exact prev_send_step_from boundary emits repair
+        // (kills < -> <= and < -> == on line 2318).
         let step2_ms = CREATED + 2 * interval + 10;
         let item_s1_fresh = a.prepare_outbound_item(&bulk, 0, step2_ms - 50).unwrap();
         let c_s1_fresh = split_wire_counter(item_s1_fresh.wire_counter).0;
@@ -6024,6 +6062,7 @@ mod tests {
             "plaintext ARQ older than prev_send_step_from must be skipped"
         );
 
+        a.prev_send_step_from = c_s1_fresh;
         let rep_boundary = yip_transport::LossReport {
             delivered_count: 10,
             high_counter: c_s2 + 1,
@@ -6031,7 +6070,34 @@ mod tests {
         };
         assert!(
             send_ctrl(&mut a, rep_boundary, step2_ms + 20),
-            "plaintext ARQ in prev_send_cipher range after step 2 must emit repair"
+            "plaintext ARQ at exact prev_send_step_from boundary must emit repair"
+        );
+    }
+
+    #[test]
+    fn realtime_preopened_does_not_trigger_gap_feedback() {
+        const CREATED: u64 = 1_000;
+        let (_a, mut b) = ratcheting_pair(CREATED);
+        // Create a gap (counter 0 seen, counter 2 seen -> counter 1 missing) and advance past hold.
+        let _ = b.on_preopened_single_symbol(0, FlowClass::Realtime, b"p0", CREATED);
+        let _ = b.on_preopened_single_symbol(2, FlowClass::Realtime, b"p2", CREATED + 1);
+        let later = CREATED + 5_000;
+        assert!(b.detector.has_expired_pending(later));
+        // Realtime packet must NOT trigger gap feedback (kills == -> != on FlowClass::Bulk at 1836).
+        assert!(
+            matches!(
+                b.on_preopened_single_symbol(3, FlowClass::Realtime, b"p3", later),
+                Outcome::TunWrite(_)
+            ),
+            "Realtime must not emit gap feedback"
+        );
+        // Bulk packet MUST trigger gap feedback.
+        assert!(
+            matches!(
+                b.on_preopened_single_symbol(4, FlowClass::Bulk, b"p4", later + 100),
+                Outcome::TunWriteThenSend(_, _)
+            ),
+            "Bulk must emit gap feedback when pending gap expired"
         );
     }
 }
