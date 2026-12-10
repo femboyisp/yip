@@ -128,7 +128,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# ── 1. generate keypairs ──────────────────────────────────────────────────────
+# ── 1. generate keypairs + signed rendezvous credentials ──────────────────────
+# shellcheck source=lib-signed-rdv.sh
+source "$(dirname "$0")/lib-signed-rdv.sh"
+setup_signed_rdv
+
 echo "[setup] generating keypairs"
 GENKEY_A="$("$YIPD" --genkey)"
 GENKEY_B="$("$YIPD" --genkey)"
@@ -163,6 +167,7 @@ local_public=${PUB_A}
 listen=0.0.0.0:${PORT_A}
 device=${TUN_DEV}
 device_kind=tun
+$(emit_signed_node_cfg "$PUB_A" "$PQ_PUB_A" "$TMPDIR_TEST/certA.hex")
 rendezvous=${IP_T_A}:${RDV_PORT}
 obf_psk=${OBF_PSK}
 ${EXTRA_CONFIG}
@@ -178,6 +183,7 @@ local_public=${PUB_B}
 listen=${IP_B}:${PORT_B}
 device=${TUN_DEV}
 device_kind=tun
+$(emit_signed_node_cfg "$PUB_B" "$PQ_PUB_B" "$TMPDIR_TEST/certB.hex")
 rendezvous=${IP_T_B}:${RDV_PORT}
 obf_psk=${OBF_PSK}
 ${EXTRA_CONFIG}
@@ -230,7 +236,7 @@ ip netns exec "$NS_T" iptables -A FORWARD -i "$VETH_B_T" -o "$VETH_A_T" -j ACCEP
 # ── 4. start yip-rendezvous in T, bound on both subnets, obf ON ──────────────
 LOG_RDV="$TMPDIR_TEST/rdv.log"
 echo "[start] starting yip-rendezvous in T on 0.0.0.0:${RDV_PORT} (obf on)"
-ip netns exec "$NS_T" "$RDV" "0.0.0.0:${RDV_PORT}" --allow-unsigned --obf-psk "${OBF_PSK}" \
+ip netns exec "$NS_T" "$RDV" "0.0.0.0:${RDV_PORT}" "${RDV_SIGNED_ARGS[@]}" --obf-psk "${OBF_PSK}" \
     >"$LOG_RDV" 2>&1 &
 PID_RDV=$!
 sleep 0.3

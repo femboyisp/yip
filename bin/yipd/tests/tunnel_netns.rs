@@ -293,12 +293,22 @@ fn relay_path_ping() {
         );
         return;
     }
+    let yip_ca = yip_ca_bin();
+    if !yip_ca.exists() {
+        eprintln!(
+            "SKIP relay_path_ping: yip-ca binary not found at {}; \
+             run `cargo build -p yip-ca` first",
+            yip_ca.display()
+        );
+        return;
+    }
     let yipd = env!("CARGO_BIN_EXE_yipd");
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/run-netns-relay.sh");
     let status = Command::new("bash")
         .arg(script)
         .arg(yipd)
         .arg(&rdv)
+        .env("YIPCA", &yip_ca)
         .status()
         .unwrap();
     assert!(
@@ -507,12 +517,22 @@ fn relay_path_ping_obfuscated() {
         );
         return;
     }
+    let yip_ca = yip_ca_bin();
+    if !yip_ca.exists() {
+        eprintln!(
+            "SKIP relay_path_ping_obfuscated: yip-ca binary not found at {}; \
+             run `cargo build -p yip-ca` first",
+            yip_ca.display()
+        );
+        return;
+    }
     let yipd = env!("CARGO_BIN_EXE_yipd");
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/run-netns-relay.sh");
     let status = Command::new("bash")
         .arg(script)
         .arg(yipd)
         .arg(&rdv)
+        .env("YIPCA", &yip_ca)
         .env("OBF_PSK", OBF_PSK)
         .status()
         .unwrap();
@@ -540,12 +560,22 @@ fn hole_punch_ping_obfuscated() {
         );
         return;
     }
+    let yip_ca = yip_ca_bin();
+    if !yip_ca.exists() {
+        eprintln!(
+            "SKIP hole_punch_ping_obfuscated: yip-ca binary not found at {}; \
+             run `cargo build -p yip-ca` first",
+            yip_ca.display()
+        );
+        return;
+    }
     let yipd = env!("CARGO_BIN_EXE_yipd");
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/run-netns-punch.sh");
     let status = Command::new("bash")
         .arg(script)
         .arg(yipd)
         .arg(&rdv)
+        .env("YIPCA", &yip_ca)
         .env("OBF_PSK", OBF_PSK)
         .status()
         .unwrap();
@@ -606,12 +636,22 @@ fn hole_punch_ping() {
         );
         return;
     }
+    let yip_ca = yip_ca_bin();
+    if !yip_ca.exists() {
+        eprintln!(
+            "SKIP hole_punch_ping: yip-ca binary not found at {}; \
+             run `cargo build -p yip-ca` first",
+            yip_ca.display()
+        );
+        return;
+    }
     let yipd = env!("CARGO_BIN_EXE_yipd");
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/run-netns-punch.sh");
     let status = Command::new("bash")
         .arg(script)
         .arg(yipd)
         .arg(&rdv)
+        .env("YIPCA", &yip_ca)
         .status()
         .unwrap();
     assert!(
