@@ -353,10 +353,13 @@ exclude_re = [
     #     pool cap) or hang background thread shutdown for the full 240 s mutant timeout.
     "crates/yip-io/src/pipeline/batch\\.rs:.*replace < with <= in Batch::clear",
     "crates/yip-io/src/pipeline/run\\.rs:.*(in |replace )(Ordered::run|Ordered::take_written|Ordered::forward_inbound|Ordered::plan_outbound|Ordered::drain_tun|TunOut::flush|TunOut::push|<impl Drop for Threads>::drop)",
-    "crates/yip-io/src/pipeline/io_threads\\.rs:.*(in |replace )(Backoff::snooze|poll_fd|wait_input|Stop::stop|Stop::stopped|Pacer::refill|Pacer::wait_for|TunFill|spawn_tun_reader|spawn_udp_writer|spawn_tun_writer|write_frame)",
+    "crates/yip-io/src/pipeline/io_threads\\.rs:.*(in |replace )(Backoff::snooze|poll_fd|wait_input|Stop::stop|Stop::stopped|Pacer::wait_for|TunFill|spawn_tun_reader|spawn_udp_writer|spawn_tun_writer|write_frame)",
+    "crates/yip-io/src/pipeline/io_threads\\.rs:.*(replace Pacer::refill with \\(\\)|replace \\+ with (\\*|-) in Pacer::refill)",
     "crates/yip-io/src/pipeline/waker\\.rs:.*(in |replace )Waker::wait",
     "crates/yip-io/src/pipeline/work\\.rs:.*(in |replace )spawn_worker",
     "crates/yip-io/src/poll\\.rs:.*(in |replace )(drain_tun|tun_read_once)",
+    #     partition_fate_safe: nested while-loop index/bound mutations (`<`, `+`, `+=`)
+    #     produce infinite loops that hang for the full mutant timeout.
     "crates/yip-io/src/gso\\.rs:.*(in |replace )partition_fate_safe",
     # 50. Proven equivalent fast-path optimizations:
     #     - is_shard0_control_datagram early-exit on Data/SteeredData/Control (lines 1041-1043):

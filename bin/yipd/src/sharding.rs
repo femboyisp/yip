@@ -784,9 +784,6 @@ fn create_peer_manager(
     Ok(manager)
 }
 
-/// Run the sharded multi-core tunnel event loop across `num_shards` worker threads.
-///
-/// Allocates a multi-queue TUN/TAP device, binds `num_shards` `SO_REUSEPORT` UDP sockets,
 fn should_assign_mesh_ipv4(
     local_ipv4: Option<(std::net::Ipv4Addr, u8)>,
     extra_v4_routes: &[(std::net::Ipv4Addr, u8)],
@@ -803,6 +800,9 @@ fn should_forward_to_shard0(
     shard_id != 0 && manager.is_shard0_control_datagram(src, payload)
 }
 
+/// Run the sharded multi-core tunnel event loop across `num_shards` worker threads.
+///
+/// Allocates a multi-queue TUN/TAP device, binds `num_shards` `SO_REUSEPORT` UDP sockets,
 /// sets up an N x (N - 1) SPSC ring buffer matrix for lock-free cross-shard routing,
 /// partitions configured peers across shards, and spawns `num_shards` core-pinned threads.
 pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {

@@ -62,7 +62,6 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
@@ -153,7 +152,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: integration-bins
-          path: .
+          path: target
       - run: chmod +x target/release/yipd target/ci-bins/netem_bench
       - name: Install netns/netem + wireguard tooling
         # The job image (catthehacker/ubuntu:act-22.04) ships NO iproute2 and no ping —
@@ -235,7 +234,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: integration-bins
-          path: .
+          path: target
       - run: chmod +x target/ci-bins/yip_device_test
       - name: Run yip-device tests under sudo (CAP_NET_ADMIN)
         run: |
@@ -262,7 +261,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: integration-bins
-          path: .
+          path: target
       - run: chmod +x target/release/yipd target/debug/yipd target/debug/yip-rendezvous target/debug/yip-ca target/ci-bins/tunnel_netns target/ci-bins/control_protocol_test
       - name: Install netns tooling and tshark
         run: |
@@ -314,7 +313,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: integration-bins
-          path: .
+          path: target
       - run: chmod +x target/release/yipd target/debug/yipd target/debug/yip-rendezvous target/debug/yip-ca target/ci-bins/tunnel_netns
       - name: Install netns tooling and tshark
         run: |
@@ -348,7 +347,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: integration-bins
-          path: .
+          path: target
       - run: chmod +x target/release/yipd target/release/examples/rekey_epoch_witness target/debug/yip-rendezvous target/debug/yip-ca
       - name: Install netns tooling and tshark
         run: |
@@ -631,7 +630,7 @@ jobs:
   # Required status check aggregator for main branch protection.
   netns-tunnel-test:
     needs: [changes, netns-tunnel-poll, netns-tunnel-uring, netns-money-scripts]
-    if: always() && needs.changes.outputs.code == 'true'
+    if: "!cancelled() && always() && needs.changes.outputs.code == 'true'"
     runs-on: ubuntu-24.04
     steps:
       - name: Verify all netns tunnel shards passed
@@ -661,7 +660,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: integration-bins
-          path: .
+          path: target
       - run: chmod +x target/release/yipd target/debug/yip-rendezvous target/debug/yip-ca
       - name: Cache pinned ndpiReader build
         id: cache-ndpi

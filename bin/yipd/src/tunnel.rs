@@ -97,6 +97,7 @@ fn should_use_pipeline(config: &Config, use_uring: bool) -> bool {
             None => true,
         }
 }
+/// Run the tunnel event loop over `config`'s TUN/TAP device and selected
 /// I/O driver, handshaking lazily in-loop as [`PeerManager`] needs to.
 ///
 /// Only returns on a fatal I/O error.
