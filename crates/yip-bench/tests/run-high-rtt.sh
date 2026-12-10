@@ -200,9 +200,15 @@ bad_run() {
     fi
 }
 
-check() { # <cell> <loss> <goodput mbit> <wire ratio> <longest stall, s>
+check() { # <cell> <loss> <goodput mbit> <wire/sent ratio> <longest stall, s>
+    # On a clean path, compare wire bytes against sum_sent.bytes rather than
+    # sum_received.bytes: at 300 ms RTT with a deep netem queue, iperf3's
+    # control-socket TEST_END stops server accounting while 20-45 MB already on
+    # e0 is still in flight, inflating wire/received even with 0 drops and 0
+    # redundancy. sum_sent.bytes excludes both TCP retransmits and tunnel
+    # redundancy, so any real overhead still trips MAX_CLEAN_WIRE_RATIO.
     if [ "$2" = 0 ] && below "$MAX_CLEAN_WIRE_RATIO" "$4"; then
-        fail "$1: $4 wire bytes per byte delivered on a clean path (max $MAX_CLEAN_WIRE_RATIO)"
+        fail "$1: $4 wire bytes per byte sent on a clean path (max $MAX_CLEAN_WIRE_RATIO)"
     fi
     if [ "$5" -gt "$MAX_STALL_S" ]; then
         bad_run "$1: stalled for $5 s"
@@ -258,6 +264,7 @@ for rtt in $RTTS; do
                     [ (.end.sum_received.bits_per_second / 1e6 * 10 | round / 10),
                       .end.sum_sent.retransmits,
                       ($wire / .end.sum_received.bytes * 100 | round / 100),
+                      ($wire / .end.sum_sent.bytes * 100 | round / 100),
                       (.end.streams[0].sender.mean_rtt / 1000 | round),
                       (reduce (.server_output_json.intervals[] | select(.sum.seconds > 0.5) | .sum.bytes) as $b
                           ({run: 0, max: 0};
@@ -270,7 +277,7 @@ for rtt in $RTTS; do
                         "server: $(jq -r '.error // "no error"' "$WORK/server.json" 2>/dev/null)"
                     continue
                 fi
-                IFS=$'\t' read -r goodput retr ratio srtt stalled <<<"$row"
+                IFS=$'\t' read -r goodput retr ratio sent_ratio srtt stalled <<<"$row"
                 echo "| $rtt | $loss | $cc | $run | $goodput | $retr | $ratio | $srtt | $stalled |"
                 jq -nc --argjson rtt "$rtt" --argjson loss "$loss" --arg cc "$cc" --argjson run "$run" \
                     --argjson g "$goodput" --argjson r "$retr" --argjson w "$ratio" \
@@ -281,7 +288,7 @@ for rtt in $RTTS; do
                     best="$goodput"
                 fi
                 if [ "$ASSERT" = true ]; then
-                    check "$cell" "$loss" "$goodput" "$ratio" "$stalled"
+                    check "$cell" "$loss" "$goodput" "$sent_ratio" "$stalled"
                 fi
             done
             # A single lossy CUBIC run leaves slow start early now and then (#312);
