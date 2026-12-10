@@ -274,5 +274,24 @@ mod tests {
         };
         let (_, _, class_ack) = frame_ref_to_symbol(&frame_ack).unwrap();
         assert_eq!(class_ack, FlowClass::Ack);
+
+        // Borrowed variant boundary tests (kills < -> <= / == in frame_ref_to_symbol_parts).
+        assert!(frame_ref_to_symbol_parts(&frame_empty).is_none());
+        let parts_12 = frame_ref_to_symbol_parts(&frame_exact_12).unwrap();
+        assert_eq!(parts_12.counter, 42);
+        assert_eq!(parts_12.object_size, 100);
+        assert!(parts_12.data.is_empty());
+        assert_eq!(parts_12.class, FlowClass::Realtime);
+        let frame_13 = FrameRef {
+            conn_tag: 1,
+            object_id: 10,
+            payload_id: [1, 2, 3, 4],
+            flags: 1,
+            payload: &[0, 0, 0, 0, 0, 0, 0, 45, 0, 0, 0, 1, 0xAB],
+        };
+        let parts_13 = frame_ref_to_symbol_parts(&frame_13).unwrap();
+        assert_eq!(parts_13.counter, 45);
+        assert_eq!(parts_13.data, &[0xAB]);
+        assert_eq!(parts_13.class, FlowClass::Bulk);
     }
 }

@@ -787,6 +787,22 @@ fn create_peer_manager(
 /// Run the sharded multi-core tunnel event loop across `num_shards` worker threads.
 ///
 /// Allocates a multi-queue TUN/TAP device, binds `num_shards` `SO_REUSEPORT` UDP sockets,
+fn should_assign_mesh_ipv4(
+    local_ipv4: Option<(std::net::Ipv4Addr, u8)>,
+    extra_v4_routes: &[(std::net::Ipv4Addr, u8)],
+) -> bool {
+    local_ipv4.is_some() || !extra_v4_routes.is_empty()
+}
+
+fn should_forward_to_shard0(
+    shard_id: usize,
+    manager: &crate::peer_manager::PeerManager,
+    src: std::net::SocketAddr,
+    payload: &[u8],
+) -> bool {
+    shard_id != 0 && manager.is_shard0_control_datagram(src, payload)
+}
+
 /// sets up an N x (N - 1) SPSC ring buffer matrix for lock-free cross-shard routing,
 /// partitions configured peers across shards, and spawns `num_shards` core-pinned threads.
 pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
@@ -835,7 +851,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
     for cidrs in config.peer_allowed_ips.values() {
         extra_v4_routes.extend(cidrs.iter().copied());
     }
-    if local_ipv4.is_some() || !extra_v4_routes.is_empty() {
+    if should_assign_mesh_ipv4(local_ipv4, &extra_v4_routes) {
         crate::tunnel::assign_mesh_ipv4(&config.device, local_ipv4, &extra_v4_routes);
     }
 
@@ -1138,9 +1154,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             let dg = &rx_datagrams[i];
                                             let payload = &rx_buffers[i][..dg.len];
 
-                                            if shard_id != 0
-                                                && manager.is_shard0_control_datagram(dg.src, payload)
-                                            {
+                                            if should_forward_to_shard0(
+                                                shard_id, &manager, dg.src, payload,
+                                            ) {
                                                 if let Some(Some(ref tx)) = tx_channels.first() {
                                                     push_spsc(
                                                         tx,
@@ -1199,10 +1215,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     if (desc.len as usize) <= s.chunk_size() {
                                         let payload =
                                             s.chunk_slice(desc.addr, desc.len as usize);
-                                        if shard_id != 0
-                                            && manager
-                                                .is_shard0_control_datagram(cfg.listen, payload)
-                                        {
+                                        if should_forward_to_shard0(
+                                            shard_id, &manager, cfg.listen, payload,
+                                        ) {
                                             if let Some(Some(ref tx)) = tx_channels.first() {
                                                 push_spsc(
                                                     tx,
@@ -2478,5 +2493,75 @@ mod tests {
             }
             other => panic!("expected ShardMsg::PeerDatagram, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn session_epoch_msg_partial_eq_checks_all_fields() {
+        let replay = yip_crypto::SharedReplay::for_peer_shards(2);
+        let base = SessionEpochMsg {
+            peer_pk: [1u8; 32],
+            send_key: [2u8; 32],
+            recv_key: [3u8; 32],
+            auth_key: [4u8; 16],
+            hp_key: [5u8; 16],
+            endpoint: Some("127.0.0.1:5000".parse().unwrap()),
+            confirmed: true,
+            replay: replay.clone(),
+            relay: false,
+        };
+        assert_eq!(base, base.clone());
+        let mut diff_relay = base.clone();
+        diff_relay.relay = true;
+        assert_ne!(base, diff_relay);
+        let mut diff_pk = base.clone();
+        diff_pk.peer_pk = [9u8; 32];
+        assert_ne!(base, diff_pk);
+    }
+
+    #[test]
+    fn sharding_helpers_and_create_peer_manager_boundaries() {
+        assert!(!should_assign_mesh_ipv4(None, &[]));
+        assert!(should_assign_mesh_ipv4(
+            Some((std::net::Ipv4Addr::new(10, 0, 0, 1), 24)),
+            &[]
+        ));
+        assert!(should_assign_mesh_ipv4(
+            None,
+            &[(std::net::Ipv4Addr::new(10, 1, 0, 0), 16)]
+        ));
+
+        let mut cfg = crate::config::Config::parse(
+            "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+             local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+             peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+             peer_endpoint=127.0.0.1:51820\n\
+             listen=127.0.0.1:51821\ndevice=yip0\n\
+             rendezvous=127.0.0.1:51822\n",
+        )
+        .expect("valid config");
+        let peer_pk = [3u8; 32];
+        cfg.peer_allowed_ips
+            .insert(peer_pk, vec![(std::net::Ipv4Addr::new(10, 99, 0, 2), 32)]);
+
+        let mut m0 = create_peer_manager(&cfg, &cfg.peers, 0).expect("shard 0");
+        let mut m1 = create_peer_manager(&cfg, &cfg.peers, 1).expect("shard 1");
+        let rdv_addr: std::net::SocketAddr = "127.0.0.1:51822".parse().unwrap();
+        let out0 = m0.tick(1000).unwrap_or(&[]);
+        let out1 = m1.tick(1000).unwrap_or(&[]);
+        assert!(
+            out0.iter().any(|d| d.dst == rdv_addr),
+            "shard 0 owns rendezvous registration"
+        );
+        assert!(
+            !out1.iter().any(|d| d.dst == rdv_addr),
+            "worker shard must not own rendezvous client"
+        );
+
+        let init_dg = vec![crate::handshake::PacketType::HandshakeInit as u8, 0, 1, 2];
+        let src: std::net::SocketAddr = "127.0.0.1:51820".parse().unwrap();
+        assert!(!should_forward_to_shard0(0, &m0, src, &init_dg));
+        assert!(should_forward_to_shard0(1, &m1, src, &init_dg));
+        let data_dg = vec![crate::handshake::PacketType::Data as u8, 0, 1, 2];
+        assert!(!should_forward_to_shard0(1, &m1, src, &data_dg));
     }
 }

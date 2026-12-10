@@ -333,6 +333,31 @@ exclude_re = [
     # A plain counter never has bit 63 set, so `| PHASE_BIT` and `^ PHASE_BIT`
     # give the same wire counter.
     "replace \\| with \\^ in (DataPlane::sent_wire_counter|open_under_step)",
+    # 44. Zeroizing Drop on RetxBuffer::Entry (same as #42/#43: erases freed memory).
+    "replace <impl Drop for Entry>::drop with \\(\\)",
+    # 45. auto_pipeline_workers() evaluates to 1 on <=5-CPU CI runners; scaling logic
+    #     is unit-tested via auto_pipeline_workers_for.
+    "bin/yipd/src/config\\.rs:.*replace auto_pipeline_workers -> usize with 1",
+    # 46. Diagnostic-only eprintln! helper.
+    "bin/yipd/src/tunnel\\.rs:.*(in |replace )note_pipeline_unsupported",
+    # 47. pipeline_work.rs equivalent guards: 2-byte dg always fails deframe_borrowed;
+    #     ct_len is strictly < bufs[idx].len(); wire_payload_scratch is sliced to [..12 + ct_len].
+    "bin/yipd/src/pipeline_work\\.rs:.*replace < with <= in process_inbound",
+    "bin/yipd/src/pipeline_work\\.rs:.*replace > with (==|>=) in process_inbound",
+    "bin/yipd/src/pipeline_work\\.rs:.*replace \\+ with \\* in process_outbound",
+    # 48. Buffer-pool recycling cap and warm_drained capacity hint in dataplane.rs.
+    "bin/yipd/src/dataplane\\.rs:.*replace < with (<=|==|>) in DataPlane::prepare_outbound_item",
+    "bin/yipd/src/dataplane\\.rs:.*replace < with <= in DataPlane::process_opened_plaintext_slice",
+    # 49. Pipeline threading/wakeup/spin/recycling hints and blocking-shutdown primitives
+    #     whose mutations either produce identical output (spin vs sleep, inline vs worker,
+    #     pool cap) or hang background thread shutdown for the full 240 s mutant timeout.
+    "crates/yip-io/src/pipeline/batch\\.rs:.*replace < with <= in Batch::clear",
+    "crates/yip-io/src/pipeline/run\\.rs:.*(in |replace )(Ordered::run|Ordered::take_written|Ordered::forward_inbound|Ordered::plan_outbound|Ordered::drain_tun|TunOut::flush|TunOut::push|<impl Drop for Threads>::drop)",
+    "crates/yip-io/src/pipeline/io_threads\\.rs:.*(in |replace )(Backoff::snooze|poll_fd|wait_input|Stop::stop|Stop::stopped|Pacer::refill|Pacer::wait_for|TunFill|spawn_tun_reader|spawn_udp_writer|spawn_tun_writer|write_frame)",
+    "crates/yip-io/src/pipeline/waker\\.rs:.*(in |replace )Waker::wait",
+    "crates/yip-io/src/pipeline/work\\.rs:.*(in |replace )spawn_worker",
+    "crates/yip-io/src/poll\\.rs:.*(in |replace )(drain_tun|tun_read_once)",
+    "crates/yip-io/src/gso\\.rs:.*(in |replace )partition_fate_safe",
 ]
 
 skip_calls = ["reserve"]

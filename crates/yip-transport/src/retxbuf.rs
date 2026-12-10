@@ -426,4 +426,21 @@ mod tests {
         }
         assert_eq!(b.len(), 1, "after 100 duplicate puts: len == 1");
     }
+
+    #[test]
+    fn duplicate_put_updates_plaintext_count_accurately() {
+        let mut b = RetxBuffer::new(10, 2_000_000);
+        // Overwriting a ciphertext entry with a plaintext entry must increment plaintext_count
+        // from 0 to 1 (kills += -> *= and += -> -= in put_inner).
+        b.put(7, vec![1, 2], FlowClass::Default, 1, 0);
+        assert!(!b.has_plaintext());
+        b.put_plaintext(7, vec![3, 4], FlowClass::Default, 1, 10);
+        assert!(b.has_plaintext());
+        // Overwriting a plaintext entry with another plaintext entry keeps plaintext_count == 1.
+        b.put_plaintext(7, vec![5, 6], FlowClass::Default, 1, 20);
+        assert!(b.has_plaintext());
+        // Overwriting back to ciphertext drops plaintext_count to 0.
+        b.put(7, vec![7, 8], FlowClass::Default, 1, 30);
+        assert!(!b.has_plaintext());
+    }
 }

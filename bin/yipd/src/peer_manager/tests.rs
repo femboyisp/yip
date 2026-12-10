@@ -5580,3 +5580,328 @@ fn a_sized_rekey_gives_every_shard_the_same_replay_windows() {
         assert!(!delivers(&pair.b[shard].on_udp(pair.ep_a, &data, 1_005)));
     }
 }
+
+#[test]
+fn drop_session_single_shard_does_not_emit_shard_msg() {
+    let (mut pm, _tag, _ep) = pm_with_established_peer([1u8; 32], [2u8; 32], 100);
+    assert_eq!(pm.num_shards, 1);
+    assert_eq!(pm.shard_id, 0);
+    pm.drop_session(0, 200);
+    assert_eq!(
+        pm.drain_shard_msgs().len(),
+        0,
+        "single-shard drop_session must not queue SessionDropped"
+    );
+}
+
+#[test]
+fn jitter_helpers_schedule_data_and_steered_data_but_not_handshake() {
+    let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], 100);
+    pm.set_traffic_defense(crate::peer_manager::TrafficDefenseConfig {
+        jitter_max_ms: 50,
+        ..Default::default()
+    });
+
+    // Unobfuscated jitter: Data and SteeredData are eligible for scheduling;
+    // HandshakeInit must never be delayed.
+    let mut delayed_data = false;
+    let mut delayed_steered = false;
+    for step in 0..32u64 {
+        let now = 1000 + step * 100;
+        let mut dgs = vec![
+            EgressDatagram {
+                fate: 0,
+                dst: ep,
+                bytes: vec![crate::handshake::PacketType::Data as u8, 1, 2, 3],
+            },
+            EgressDatagram {
+                fate: 0,
+                dst: ep,
+                bytes: vec![crate::handshake::PacketType::SteeredData as u8, 1, 2, 3],
+            },
+            EgressDatagram {
+                fate: 0,
+                dst: ep,
+                bytes: vec![crate::handshake::PacketType::HandshakeInit as u8, 1, 2, 3],
+            },
+        ];
+        pm.jitter_unobfuscated_egress(&mut dgs, now);
+        assert!(
+            dgs.iter()
+                .any(|d| d.bytes[0] == crate::handshake::PacketType::HandshakeInit as u8),
+            "HandshakeInit must be sent immediately"
+        );
+        if !dgs
+            .iter()
+            .any(|d| d.bytes[0] == crate::handshake::PacketType::Data as u8)
+        {
+            delayed_data = true;
+        }
+        if !dgs
+            .iter()
+            .any(|d| d.bytes[0] == crate::handshake::PacketType::SteeredData as u8)
+        {
+            delayed_steered = true;
+        }
+        pm.scheduled_egress.clear();
+    }
+    assert!(delayed_data, "Data datagram should be jitter-scheduled");
+    assert!(
+        delayed_steered,
+        "SteeredData datagram should be jitter-scheduled"
+    );
+
+    // Obfuscated jitter: SteeredData must also be treated as data.
+    pm.set_obf_psk(Some([0xAA; 32]));
+    let mut obf_steered_delayed = false;
+    for step in 0..32u64 {
+        let now = 5000 + step * 100;
+        let mut dgs = vec![EgressDatagram {
+            fate: 0,
+            dst: ep,
+            bytes: vec![crate::handshake::PacketType::SteeredData as u8, 1, 2, 3],
+        }];
+        pm.obf_egress_with_jitter(&mut dgs, now);
+        if dgs.is_empty() && !pm.scheduled_egress.is_empty() {
+            obf_steered_delayed = true;
+            break;
+        }
+        pm.scheduled_egress.clear();
+    }
+    assert!(
+        obf_steered_delayed,
+        "obfuscated SteeredData must be jitter-scheduled"
+    );
+}
+
+#[test]
+fn route_tun_index_ipv4_single_peer_with_membership_and_no_v4_routes() {
+    let (mut pm, _tag, _ep) = pm_with_established_peer([1u8; 32], [2u8; 32], 100);
+    pm.set_has_membership(true);
+    let mut pkt = vec![0x45, 0x00, 0x00, 0x28];
+    pkt.extend_from_slice(&[0u8; 12]);
+    pkt.extend_from_slice(&[10, 77, 0, 2]);
+    pkt.resize(40, 0);
+    // With has_membership=true, single peer, and no IPv4 routes configured, fallback routes to peer 0.
+    assert_eq!(pm.route_tun_index(&pkt), Some(0));
+    // Once any IPv4 route is configured, an unmatched IPv4 dst must NOT fall back to peer 0.
+    let mut allowed = std::collections::HashMap::new();
+    allowed.insert([2u8; 32], vec![(std::net::Ipv4Addr::new(10, 88, 0, 2), 32)]);
+    pm.set_peer_allowed_ips(allowed);
+    assert_eq!(pm.route_tun_index(&pkt), None);
+}
+
+#[test]
+fn is_shard0_control_datagram_obf_types_rdv_and_roam_budget() {
+    let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], 100);
+    let rdv: SocketAddr = "10.0.0.99:51821".parse().unwrap();
+    pm.set_rdv_server_addr(Some(rdv));
+    assert!(pm.is_shard0_control_datagram(rdv, &[0xFF, 0, 1]));
+
+    let psk = [0x55u8; 32];
+    pm.set_obf_psk(Some(psk));
+    let net_key = pm.obf_key.unwrap();
+    let sess_key = [0x77u8; 16];
+    pm.peers[0].session_obf_key = Some(sess_key);
+
+    // Known peer at `ep`: Data, SteeredData, Control -> false; EncryptedControl, Gossip -> true.
+    for ptype in [
+        crate::handshake::PacketType::Data as u8,
+        crate::handshake::PacketType::SteeredData as u8,
+        crate::handshake::PacketType::Control as u8,
+    ] {
+        let obf = yip_obf::obfuscate(&sess_key, ptype, &[1, 2, 3, 4], 0).unwrap();
+        assert!(
+            !pm.is_shard0_control_datagram(ep, &obf),
+            "ptype {ptype} must stay on worker shard"
+        );
+    }
+    for ptype in [
+        crate::handshake::PacketType::EncryptedControl as u8,
+        crate::handshake::PacketType::Gossip as u8,
+    ] {
+        let obf = yip_obf::obfuscate(&sess_key, ptype, &[1, 2, 3, 4], 0).unwrap();
+        assert!(
+            pm.is_shard0_control_datagram(ep, &obf),
+            "ptype {ptype} must forward to shard 0"
+        );
+    }
+
+    // Network-key JUNK_TYPE -> false (kills == -> != on JUNK_TYPE check).
+    let junk = yip_obf::obfuscate(&net_key, yip_obf::JUNK_TYPE, &[0; 16], 0).unwrap();
+    assert!(!pm.is_shard0_control_datagram("10.9.9.9:9999".parse().unwrap(), &junk));
+    // Network-key HandshakeInit -> true.
+    let init = yip_obf::obfuscate(
+        &net_key,
+        crate::handshake::PacketType::HandshakeInit as u8,
+        &[0; 16],
+        0,
+    )
+    .unwrap();
+    assert!(pm.is_shard0_control_datagram("10.9.9.9:9999".parse().unwrap(), &init));
+}
+
+#[test]
+fn prepare_inbound_batch_and_on_udp_batch_item_guards() {
+    use yip_io::pipeline::Batch;
+    use yip_io::poll::Dispatch;
+
+    let mut pair = ShardedPair::new(1);
+    let ep_a = pair.ep_a;
+    let data_dg = pair.a[0].on_tun(&dummy_tun_pkt(), 101)[0].bytes.clone();
+    assert_eq!(data_dg[0], crate::handshake::PacketType::Data as u8);
+    let mut steered_dg = data_dg.clone();
+    steered_dg[0] = crate::handshake::PacketType::SteeredData as u8;
+    let init_dg = vec![crate::handshake::PacketType::HandshakeInit as u8, 1, 2, 3];
+
+    let mut batch = Batch::new();
+    batch.push(&data_dg, ep_a);
+    batch.push(&steered_dg, ep_a);
+    batch.push(&init_dg, ep_a);
+    batch.push(&[], ep_a);
+
+    Dispatch::prepare_inbound_batch(&mut pair.b[0], &mut batch);
+    {
+        let work = batch
+            .work_state
+            .as_ref()
+            .unwrap()
+            .downcast_ref::<crate::pipeline_work::PipelineBatchWork>()
+            .unwrap();
+        assert_eq!(
+            work.inbound.len(),
+            2,
+            "Data and SteeredData queued; Init and empty skipped"
+        );
+        assert_eq!(work.inbound[0].buf_idx, 0);
+        assert_eq!(work.inbound[1].buf_idx, 1);
+    }
+
+    // Run worker stage to open slot 0, then verify on_udp_batch_item delivers when pubkey matches
+    // and drops cleanly when peer_idx's pubkey was replaced in flight.
+    use yip_io::pipeline::{Direction, StageWork};
+    crate::pipeline_work::PipelineStageWork.process(Direction::Inbound, &mut batch);
+
+    // Replace slot 0's peer_pk with a mismatched key -> must return DispatchOut::None (kills 2955).
+    {
+        let work = batch
+            .work_state
+            .as_mut()
+            .unwrap()
+            .downcast_mut::<crate::pipeline_work::PipelineBatchWork>()
+            .unwrap();
+        if let crate::pipeline_work::InboundResult::Opened { peer_pk, .. } =
+            &mut work.inbound[0].result
+        {
+            *peer_pk = [0xEE; 32];
+        } else {
+            panic!("expected Opened");
+        }
+    }
+    let mut out = Vec::new();
+    let res_mismatch =
+        Dispatch::on_udp_batch_item(&mut pair.b[0], ep_a, &mut batch, 0, 102, &mut out);
+    assert!(matches!(res_mismatch, DispatchOut::None));
+
+    // Restore true peer_pk -> delivers cleanly!
+    let true_pk = pair.b[0].peers[0].pubkey;
+    {
+        let work = batch
+            .work_state
+            .as_mut()
+            .unwrap()
+            .downcast_mut::<crate::pipeline_work::PipelineBatchWork>()
+            .unwrap();
+        if let crate::pipeline_work::InboundResult::Opened { peer_pk, .. } =
+            &mut work.inbound[0].result
+        {
+            *peer_pk = true_pk;
+        }
+    }
+    let res_ok = Dispatch::on_udp_batch_item(&mut pair.b[0], ep_a, &mut batch, 0, 103, &mut out);
+    assert!(!matches!(res_ok, DispatchOut::None));
+}
+
+#[test]
+fn prepare_outbound_batch_guards_and_counters() {
+    use yip_io::pipeline::Batch;
+    use yip_io::poll::Dispatch;
+
+    let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], 100);
+    let pkt = dummy_tun_pkt();
+    // Link-scoped IPv6 packet (fe80::1) must be dropped in L3Tun mode.
+    let mut link_local = vec![0u8; 40];
+    link_local[0] = 0x60; // IPv6
+    link_local[24] = 0xfe;
+    link_local[25] = 0x80;
+    link_local[39] = 0x01;
+
+    let mut batch = Batch::new();
+    batch.push(&link_local, ep);
+    batch.push(&pkt, ep);
+    batch.push(&pkt, ep);
+
+    Dispatch::prepare_outbound_batch(&mut pm, &mut batch, 200);
+    let work_len = |b: &Batch| {
+        b.work_state
+            .as_ref()
+            .unwrap()
+            .downcast_ref::<crate::pipeline_work::PipelineBatchWork>()
+            .unwrap()
+            .outbound
+            .len()
+    };
+    assert_eq!(
+        work_len(&batch),
+        2,
+        "link-local dropped, 2 normal packets offloaded"
+    );
+    assert_eq!(pm.peers[0].tx_packets, 2);
+    assert_eq!(pm.peers[0].tx_bytes, (pkt.len() * 2) as u64);
+
+    // Each can_offload disqualifier must independently prevent offload.
+    let mut b1 = Batch::new();
+    b1.push(&pkt, ep);
+    pm.peers[0].relay = true;
+    Dispatch::prepare_outbound_batch(&mut pm, &mut b1, 201);
+    assert_eq!(work_len(&b1), 0, "relay must prevent offload");
+    pm.peers[0].relay = false;
+
+    pm.peers[0].daita_engine = Some(
+        yip_obf::DaitaEngine::new(yip_obf::DaitaProfile::Balanced, std::time::Instant::now())
+            .expect("daita"),
+    );
+    Dispatch::prepare_outbound_batch(&mut pm, &mut b1, 202);
+    assert_eq!(work_len(&b1), 0, "daita_engine must prevent offload");
+    pm.peers[0].daita_engine = None;
+
+    pm.set_obf_psk(Some([0xAA; 32]));
+    Dispatch::prepare_outbound_batch(&mut pm, &mut b1, 203);
+    assert_eq!(work_len(&b1), 0, "obf_key must prevent offload");
+    pm.set_obf_psk(None);
+
+    pm.crypto_workers = 2;
+    Dispatch::prepare_outbound_batch(&mut pm, &mut b1, 204);
+    assert_eq!(work_len(&b1), 0, "crypto_workers > 0 must prevent offload");
+    pm.crypto_workers = 0;
+
+    pm.traffic_defense.jitter_max_ms = 10;
+    Dispatch::prepare_outbound_batch(&mut pm, &mut b1, 205);
+    assert_eq!(work_len(&b1), 0, "jitter_max_ms > 0 must prevent offload");
+    pm.traffic_defense.jitter_max_ms = 0;
+
+    pm.scheduled_egress.push_back(ScheduledDatagram {
+        deliver_after_ms: 999,
+        datagram: EgressDatagram {
+            fate: 0,
+            dst: ep,
+            bytes: vec![2, 1, 2],
+        },
+    });
+    Dispatch::prepare_outbound_batch(&mut pm, &mut b1, 206);
+    assert_eq!(
+        work_len(&b1),
+        0,
+        "non-empty scheduled_egress must prevent offload"
+    );
+}

@@ -80,7 +80,23 @@ fn note_pipeline_unsupported(config: &Config, reason: &str, fallback: &str) {
     }
 }
 
-/// Run the tunnel: bind, create TUN/TAP, then loop forever via the selected
+fn should_use_sharded(config: &Config, is_relay_tls_or_reality: bool) -> bool {
+    config.transport == crate::config::TransportMode::RawUdp
+        && !is_relay_tls_or_reality
+        && (config.xdp || config.shards > 1)
+}
+
+fn should_use_pipeline(config: &Config, use_uring: bool) -> bool {
+    !use_uring
+        && matches!(config.pipeline, PipelineMode::On | PipelineMode::Auto)
+        && match pipeline_unsupported_reason(config) {
+            Some(reason) => {
+                note_pipeline_unsupported(config, reason, "the poll loop");
+                false
+            }
+            None => true,
+        }
+}
 /// I/O driver, handshaking lazily in-loop as [`PeerManager`] needs to.
 ///
 /// Only returns on a fatal I/O error.
@@ -102,10 +118,7 @@ pub fn run(config: Config) -> io::Result<()> {
             "AF_XDP currently only supports raw UDP transport without TLS/REALITY relay-dial",
         ));
     }
-    if config.transport == crate::config::TransportMode::RawUdp
-        && !is_relay_tls_or_reality
-        && (config.xdp || config.shards > 1)
-    {
+    if should_use_sharded(&config, is_relay_tls_or_reality) {
         let shards = config.shards.max(1);
         if config.driver.as_deref() == Some("uring") && shards > 1 {
             eprintln!("yipd: note: driver 'uring' specified with shards > 1; io_uring operates in single-shard mode, using sharded epoll engine");
@@ -521,15 +534,7 @@ pub fn run(config: Config) -> io::Result<()> {
     // for the whole driver loop below (which only returns on a fatal I/O error).
     // `pipeline = on` (or `auto`) swaps `run_poll` for the threaded data plane
     // (reader, writer and worker threads) on raw-UDP, single-shard epoll configs.
-    let use_pipeline = !use_uring
-        && matches!(config.pipeline, PipelineMode::On | PipelineMode::Auto)
-        && match pipeline_unsupported_reason(&config) {
-            Some(reason) => {
-                note_pipeline_unsupported(&config, reason, "the poll loop");
-                false
-            }
-            None => true,
-        };
+    let use_pipeline = should_use_pipeline(&config, use_uring);
     if use_uring {
         note_pipeline_unsupported(&config, "io_uring", "the io_uring loop");
         yip_io::uring::run_uring(udp_fd, tun_fd, &mut manager)
@@ -679,6 +684,64 @@ mod tests {
             pipeline_unsupported_reason(&defense),
             Some("traffic_defense")
         );
+
+        // Each individual traffic_defense knob must trigger fallback independently
+        // (kills || -> && mutants in pipeline_unsupported_reason).
+        let mut only_preset = Config::parse(base).expect("valid config");
+        only_preset.traffic_defense.preset = yip_obf::TrafficDefensePreset::Balanced;
+        only_preset.traffic_defense.cover_interval_ms = None;
+        only_preset.traffic_defense.jitter_max_ms = 0;
+        only_preset.traffic_defense.daita_profile = yip_obf::DaitaProfile::Off;
+        assert_eq!(
+            pipeline_unsupported_reason(&only_preset),
+            Some("traffic_defense")
+        );
+
+        let mut only_cover = Config::parse(base).expect("valid config");
+        only_cover.traffic_defense.cover_interval_ms = Some(50);
+        assert_eq!(
+            pipeline_unsupported_reason(&only_cover),
+            Some("traffic_defense")
+        );
+
+        let mut only_jitter = Config::parse(base).expect("valid config");
+        only_jitter.traffic_defense.jitter_max_ms = 10;
+        assert_eq!(
+            pipeline_unsupported_reason(&only_jitter),
+            Some("traffic_defense")
+        );
+
+        let mut only_daita = Config::parse(base).expect("valid config");
+        only_daita.traffic_defense.daita_profile = yip_obf::DaitaProfile::Balanced;
+        assert_eq!(
+            pipeline_unsupported_reason(&only_daita),
+            Some("traffic_defense")
+        );
+
+        // Verify should_use_sharded and should_use_pipeline decision helpers.
+        let mut cfg = Config::parse(base).expect("valid config");
+        cfg.shards = 1;
+        cfg.xdp = false;
+        assert!(!should_use_sharded(&cfg, false));
+        cfg.shards = 2;
+        assert!(should_use_sharded(&cfg, false));
+        assert!(!should_use_sharded(&cfg, true));
+        cfg.transport = crate::config::TransportMode::Quic;
+        assert!(!should_use_sharded(&cfg, false));
+        cfg.transport = crate::config::TransportMode::RawUdp;
+        cfg.shards = 1;
+        cfg.xdp = true;
+        assert!(should_use_sharded(&cfg, false));
+
+        let mut pcfg = Config::parse(base).expect("valid config");
+        pcfg.pipeline = PipelineMode::Auto;
+        assert!(should_use_pipeline(&pcfg, false));
+        assert!(!should_use_pipeline(&pcfg, true));
+        pcfg.pipeline = PipelineMode::Off;
+        assert!(!should_use_pipeline(&pcfg, false));
+        pcfg.pipeline = PipelineMode::On;
+        pcfg.obf_psk = Some([1u8; 32]);
+        assert!(!should_use_pipeline(&pcfg, false));
     }
 
     #[test]

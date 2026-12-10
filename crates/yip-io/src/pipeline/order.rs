@@ -96,8 +96,10 @@ mod tests {
         let mut o = InOrder::new();
         let n = SLOTS_PER_DIRECTION as u64;
         for seq in 0..3 * n {
+            assert_eq!(o.next_seq(), seq);
             o.push(batch(seq)).unwrap();
             assert_eq!(o.pop_ready().unwrap().seq, seq);
+            assert_eq!(o.next_seq(), seq + 1);
             assert!(o.pop_ready().is_none());
         }
     }

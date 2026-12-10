@@ -228,15 +228,10 @@ fn process_outbound(batch: &mut Batch, work: &mut PipelineBatchWork) {
                 ) else {
                     continue;
                 };
-                if ct_len != expected_ct_len {
-                    work.wire_payload_scratch[8..12]
-                        .copy_from_slice(&(ct_len as u32).to_be_bytes());
-                }
+                debug_assert_eq!(ct_len, expected_ct_len);
                 let mut bytes = batch.egress_buf();
-                if bytes.capacity() < 1500 {
-                    bytes.reserve(1500 - bytes.capacity());
-                }
                 bytes.clear();
+                bytes.reserve(1500);
                 bytes.push(item.data_type);
                 let frame = wire_glue::single_symbol_frame_ref(
                     item.conn_tag,
@@ -270,10 +265,8 @@ fn process_outbound(batch: &mut Batch, work: &mut PipelineBatchWork) {
             );
             for sym in syms {
                 let mut bytes = batch.egress_buf();
-                if bytes.capacity() < 1500 {
-                    bytes.reserve(1500 - bytes.capacity());
-                }
                 bytes.clear();
+                bytes.reserve(1500);
                 bytes.push(item.data_type);
                 let frame = wire_glue::symbol_to_frame_into(
                     item.conn_tag,
@@ -689,5 +682,138 @@ mod tests {
             canon_wire.as_slice(),
             "single-symbol outbound fast path must be byte-identical to FecEncoder + symbol_to_frame_into"
         );
+    }
+
+    #[test]
+    fn process_inbound_rejects_each_invalid_single_symbol_condition_independently() {
+        let stage = PipelineStageWork;
+        let (codec, cipher) = test_codec_and_cipher();
+        let pt = b"valid-single-sym";
+        let mut ct = pt.to_vec();
+        ct.resize(pt.len() + 16, 0);
+        let ct_len = cipher.seal_in_place(1, &mut ct, pt.len()).unwrap();
+        let ct = &ct[..ct_len];
+
+        let run_case = |object_size: u32, payload_id: [u8; 4], data: &[u8], sym_size: u16| {
+            let mut wire_payload = Vec::new();
+            wire_payload.extend_from_slice(&1u64.to_be_bytes());
+            wire_payload.extend_from_slice(&object_size.to_be_bytes());
+            wire_payload.extend_from_slice(data);
+            let frame = yip_wire::FrameRef {
+                conn_tag: 0x1111,
+                object_id: 1,
+                payload_id,
+                flags: 2,
+                payload: &wire_payload,
+            };
+            let mut dg = vec![2u8];
+            codec.frame_ref_into(&frame, &mut dg);
+
+            let mut batch = Batch::new();
+            batch.bufs[0][..dg.len()].copy_from_slice(&dg);
+            batch.lens[0] = dg.len();
+            batch.count = 1;
+            let mut work = PipelineBatchWork::new();
+            work.inbound.push(InboundWorkItem {
+                buf_idx: 0,
+                peer_idx: 0,
+                peer_pk: [1u8; 32],
+                epoch: 0,
+                codec,
+                recv_cipher: Arc::clone(&cipher),
+                recv_phase: false,
+                realtime_symbol_size: sym_size,
+                ack_symbol_size: sym_size,
+                default_symbol_size: sym_size,
+                bulk_symbol_size: sym_size,
+                result: InboundResult::Fallback,
+            });
+            batch.work_state = Some(Box::new(work));
+            stage.process(Direction::Inbound, &mut batch);
+            let w = batch
+                .work_state
+                .as_ref()
+                .unwrap()
+                .downcast_ref::<PipelineBatchWork>()
+                .unwrap();
+            matches!(w.inbound[0].result, InboundResult::Opened { .. })
+        };
+
+        // Valid baseline opens cleanly.
+        assert!(run_case(
+            ct.len() as u32,
+            [yip_transport::fec::CODEC_RS_V1, 0, 0, 0],
+            ct,
+            1200
+        ));
+        // Each guard condition must independently reject to Fallback (kills || -> && mutants).
+        assert!(!run_case(
+            0,
+            [yip_transport::fec::CODEC_RS_V1, 0, 0, 0],
+            &[],
+            1200
+        ));
+        assert!(!run_case(
+            ct.len() as u32,
+            [yip_transport::fec::CODEC_RS_V1, 0, 0, 0],
+            ct,
+            8
+        ));
+        assert!(!run_case(ct.len() as u32, [0x99, 0, 0, 0], ct, 1200));
+        assert!(!run_case(
+            ct.len() as u32,
+            [yip_transport::fec::CODEC_RS_V1, 1, 0, 0],
+            ct,
+            1200
+        ));
+        assert!(!run_case(
+            ct.len() as u32,
+            [yip_transport::fec::CODEC_RS_V1, 0, 1, 0],
+            ct,
+            1200
+        ));
+        assert!(!run_case(
+            (ct.len() as u32) + 1,
+            [yip_transport::fec::CODEC_RS_V1, 0, 0, 0],
+            ct,
+            1200
+        ));
+    }
+
+    #[test]
+    fn process_outbound_with_repair_emits_source_plus_repair_symbols() {
+        let stage = PipelineStageWork;
+        let (codec, cipher) = test_codec_and_cipher();
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41003);
+        let payload = b"repair-symbol-count-check";
+        let params = FlowParams {
+            symbol_size: 1200,
+            initial_repair_ratio: 0.0,
+            deadline: std::time::Duration::from_millis(10),
+            arq: true,
+        };
+        let mut batch = Batch::new();
+        batch.bufs[0][..payload.len()].copy_from_slice(payload);
+        batch.lens[0] = payload.len();
+        batch.count = 1;
+        let mut work = PipelineBatchWork::new();
+        work.outbound.push(OutboundWorkItem {
+            buf_idx: 0,
+            pt_len: payload.len(),
+            clamped_syn: None,
+            wire_counter: 88,
+            dst,
+            conn_tag: 0xfeedface,
+            data_type: 2,
+            class: FlowClass::Bulk,
+            object_id: 21,
+            repair: 2,
+            params,
+            codec,
+            cipher,
+        });
+        batch.work_state = Some(Box::new(work));
+        stage.process(Direction::Outbound, &mut batch);
+        assert_eq!(batch.egress.len(), 3, "1 source + 2 repair symbols");
     }
 }

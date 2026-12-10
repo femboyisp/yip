@@ -656,6 +656,38 @@ mod tests {
     }
 
     #[test]
+    fn pacer_refill_ewma_and_idle_gap_preserves_rate() {
+        let t0 = Instant::now();
+        let mut p = Pacer::new(t0);
+        // Send 1000 packets in 1 ms -> measured = 1_000_000 pps.
+        // EWMA with alpha=0.25 from rate=0 -> rate = 250_000 pps.
+        p.window_sent = 1000.0;
+        let t1 = t0 + Duration::from_millis(1);
+        p.refill(t1);
+        assert!(
+            (p.rate - 250_000.0).abs() < 1_000.0,
+            "expected EWMA ~250k, got {}",
+            p.rate
+        );
+        // Second active window with 0 sent after 1 ms (< PACE_IDLE_GAP): decays rate by 0.75.
+        let t2 = t1 + Duration::from_millis(1);
+        p.refill(t2);
+        assert!(
+            (p.rate - 187_500.0).abs() < 1_000.0,
+            "short quiet window must decay rate, got {}",
+            p.rate
+        );
+        let saved_rate = p.rate;
+        // Idle gap >= PACE_IDLE_GAP with window_sent == 0: must NOT decay rate.
+        let t3 = t2 + PACE_IDLE_GAP;
+        p.refill(t3);
+        assert_eq!(
+            p.rate, saved_rate,
+            "idle gap must reset window without decaying rate"
+        );
+    }
+
+    #[test]
     fn pacer_wait_for_paces_and_honors_stop() {
         let mut p = Pacer::new(Instant::now());
         let stop = Stop::new();
@@ -1217,7 +1249,10 @@ mod tests {
         for seq in 0..SLOTS_PER_DIRECTION as u64 {
             let mut b = Batch::new();
             b.seq = seq;
-            while b.push(&[1u8; 1500], SRC) {}
+            for _ in 0..crate::pipeline::BATCH_PACKETS {
+                assert!(b.push(&[1u8; 1500], SRC));
+            }
+            assert!(!b.push(&[1u8; 1500], SRC));
             pin_tx.push(b).unwrap();
         }
         let (pfree_tx, _pfree_rx) = ring();

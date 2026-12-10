@@ -50,9 +50,13 @@ pub enum PipelineMode {
     Auto,
 }
 
+fn auto_pipeline_workers_for(cpus: usize) -> usize {
+    cpus.saturating_sub(4).clamp(1, 4)
+}
+
 fn auto_pipeline_workers() -> usize {
     std::thread::available_parallelism()
-        .map(|p| p.get().saturating_sub(4).clamp(1, 4))
+        .map(|p| auto_pipeline_workers_for(p.get()))
         .unwrap_or(1)
 }
 
@@ -3571,5 +3575,15 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
 
         let bad_prefix = format!("{base}ipv4=10.99.0.1/33\n");
         assert!(Config::parse(&bad_prefix).is_err());
+    }
+
+    #[test]
+    fn auto_pipeline_workers_scales_with_cpu_count() {
+        assert_eq!(auto_pipeline_workers_for(1), 1);
+        assert_eq!(auto_pipeline_workers_for(4), 1);
+        assert_eq!(auto_pipeline_workers_for(5), 1);
+        assert_eq!(auto_pipeline_workers_for(6), 2);
+        assert_eq!(auto_pipeline_workers_for(8), 4);
+        assert_eq!(auto_pipeline_workers_for(16), 4);
     }
 }

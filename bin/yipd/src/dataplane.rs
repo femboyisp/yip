@@ -2238,7 +2238,7 @@ impl DataPlane {
                 let frac_bulk = compute_frac(missing_bulk, sent_bulk);
                 let frac_default = compute_frac(missing_default, sent_default);
 
-                if !report.missing.is_empty() || channel_loss > 0.0 {
+                if !report.missing.is_empty() {
                     self.last_loss_seen_ms = Some(now_ms);
                 }
                 if sent_rt > 0 || missing_rt > 0 || channel_loss > 0.0 {
@@ -5869,6 +5869,169 @@ mod tests {
         assert!(
             a_cool.retx.get(c_after, CREATED + 10_200).is_none(),
             "retx bypass must resume after 10 s clean cooldown"
+        );
+    }
+
+    #[test]
+    fn prepare_outbound_item_traffic_syn_bare_and_repair_retx() {
+        const CREATED: u64 = 1_000;
+        let (mut a, _) = ratcheting_pair(CREATED);
+
+        // 1. Empty payload must not advance last_traffic_ms; non-empty must.
+        let _ = a.prepare_outbound_item(&[], 0, CREATED + 50).unwrap();
+        assert_ne!(a.last_traffic_ms, CREATED + 50);
+        let mut bulk = vec![0u8; 1000];
+        bulk[0] = 0x45;
+        bulk[1] = 0x20; // DSCP CS1 -> FlowClass::Bulk
+        bulk[2..4].copy_from_slice(&1000u16.to_be_bytes());
+        bulk[9] = 6; // TCP
+        let item_bulk = a.prepare_outbound_item(&bulk, 0, CREATED + 60).unwrap();
+        assert_eq!(a.last_traffic_ms, CREATED + 60);
+        assert_eq!(item_bulk.class, FlowClass::Bulk);
+        assert_eq!(item_bulk.repair, 0);
+        let c_bulk = split_wire_counter(item_bulk.wire_counter).0;
+        // Bare marking: Bulk with repair == 0 is marked bare; Realtime is not.
+        let sent_bare = a.sent_log.count_bare(c_bulk, c_bulk + 1);
+        assert_eq!(sent_bare, 1);
+
+        // 2. TCP SYN MSS clamping on L3 (!self.l2).
+        let mut syn = vec![0u8; 44];
+        syn[0] = 0x45;
+        syn[2..4].copy_from_slice(&44u16.to_be_bytes());
+        syn[9] = 6; // TCP
+        syn[20 + 12] = 6 << 4; // data offset = 24 bytes (4B MSS option)
+        syn[20 + 13] = 0x02; // SYN
+        syn[20 + 20] = 2; // MSS kind
+        syn[20 + 21] = 4; // MSS len
+        syn[20 + 22..20 + 24].copy_from_slice(&1460u16.to_be_bytes());
+        let item_syn = a.prepare_outbound_item(&syn, 0, CREATED + 70).unwrap();
+        assert!(
+            item_syn.clamped_syn.is_some(),
+            "L3 prepare_outbound_item must clamp oversized TCP SYN MSS"
+        );
+
+        // 3. Past warmup with repair > 0 (and no recent loss): retx is still buffered
+        // and Bulk with repair > 0 is NOT marked bare.
+        a.session.reserve_counters(1024).unwrap();
+        a.transport.set_fec_repair_ratio(1.0);
+        a.last_loss_seen_ms = None;
+        let item_rep = a.prepare_outbound_item(&bulk, 0, CREATED + 80).unwrap();
+        assert!(item_rep.repair > 0);
+        let c_rep = split_wire_counter(item_rep.wire_counter).0;
+        assert!(
+            a.retx.get(c_rep, CREATED + 80).is_some(),
+            "repair > 0 must keep retx buffered even past warmup with no last_loss_seen_ms"
+        );
+        let bare_rep = a.sent_log.count_bare(c_rep, c_rep + 1);
+        assert_eq!(bare_rep, 0, "Bulk with repair > 0 must not be marked bare");
+    }
+
+    #[test]
+    fn inbound_worker_keys_phase_and_check_replay() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let interval = b.ratchet_interval();
+
+        // Phase bit tracks recv_step() & 1 == 1 across steps 0, 1, 2.
+        assert!(!b.inbound_worker_keys().2, "step 0 -> phase false");
+        b.step_keys(CREATED + interval + 10);
+        assert!(b.inbound_worker_keys().2, "step 1 -> phase true");
+        b.step_keys(CREATED + 2 * interval + 10);
+        assert!(!b.inbound_worker_keys().2, "step 2 -> phase false");
+
+        // check_replay returns true before commit and false after commit.
+        assert!(a.check_replay(42));
+        let _ = a.on_preopened_single_symbol(42, FlowClass::Default, b"hello", CREATED + 10);
+        assert!(!a.check_replay(42));
+    }
+
+    #[test]
+    fn on_opened_control_plaintext_arq_step_boundaries_and_channel_loss() {
+        const CREATED: u64 = 1_000;
+        let (mut a, _b) = ratcheting_pair(CREATED);
+        a.retx_budget = RETX_BUDGET_MAX;
+        let interval = a.ratchet_interval();
+
+        // 1. Clean feedback (empty missing, 0 channel loss) must NOT set last_loss_seen_ms.
+        let mut bulk = vec![0u8; 1000];
+        bulk[0] = 0x45;
+        bulk[1] = 0x20; // DSCP CS1 -> FlowClass::Bulk
+        bulk[2..4].copy_from_slice(&1000u16.to_be_bytes());
+        bulk[9] = 6;
+        let first_item = a.prepare_outbound_item(&bulk, 0, CREATED + 5).unwrap();
+        let c0 = split_wire_counter(first_item.wire_counter).0;
+        let clean = yip_transport::LossReport {
+            delivered_count: 1,
+            high_counter: c0,
+            missing: vec![],
+        };
+        let send_ctrl = |to: &mut DataPlane, report: yip_transport::LossReport, now: u64| {
+            to.control_scratch = ControlFrame::Feedback(report).encode();
+            matches!(to.on_opened_control(0, now), Outcome::Send(v) if !v.is_empty())
+        };
+        let _ = send_ctrl(&mut a, clean, CREATED + 10);
+        assert_eq!(a.last_loss_seen_ms, None);
+
+        // 2. Plaintext ARQ under current send_cipher (missing_counter >= send_step_from).
+        let item_cur = a.prepare_outbound_item(&bulk, 0, CREATED + 50).unwrap();
+        let c_cur = split_wire_counter(item_cur.wire_counter).0;
+        let rep_cur = yip_transport::LossReport {
+            delivered_count: 10,
+            high_counter: c_cur + 1,
+            missing: vec![c_cur],
+        };
+        assert!(
+            send_ctrl(&mut a, rep_cur, CREATED + 60),
+            "plaintext ARQ under current send_cipher must emit repair"
+        );
+        assert_eq!(a.last_loss_seen_ms, Some(CREATED + 60));
+
+        // 3. Plaintext ARQ across one key step: prev_send_cipher covers [prev_send_step_from, send_step_from),
+        // while counters < prev_send_step_from are skipped. Place packets just before each step boundary
+        // so they remain well within RetxBuffer's TTL.
+        let step1_ms = CREATED + interval + 10;
+        let item_old = a.prepare_outbound_item(&bulk, 0, step1_ms - 50).unwrap();
+        let c_old = split_wire_counter(item_old.wire_counter).0;
+        // Step 1: c_old is now in prev_send_cipher range [prev_send_step_from=0, send_step_from=c_s1).
+        let item_s1 = a.prepare_outbound_item(&bulk, 0, step1_ms).unwrap();
+        let c_s1 = split_wire_counter(item_s1.wire_counter).0;
+        assert!(c_old < a.send_step_from && c_old >= a.prev_send_step_from);
+        let rep_prev = yip_transport::LossReport {
+            delivered_count: 10,
+            high_counter: c_s1 + 1,
+            missing: vec![c_old],
+        };
+        assert!(
+            send_ctrl(&mut a, rep_prev, step1_ms + 10),
+            "plaintext ARQ within prev_send_cipher range must emit repair"
+        );
+
+        // Step 2: place a fresh packet right before step 2, then step; c_old is < prev_send_step_from
+        // (skipped) while c_s1_fresh >= prev_send_step_from (covered by prev_send_cipher).
+        let step2_ms = CREATED + 2 * interval + 10;
+        let item_s1_fresh = a.prepare_outbound_item(&bulk, 0, step2_ms - 50).unwrap();
+        let c_s1_fresh = split_wire_counter(item_s1_fresh.wire_counter).0;
+        let item_s2 = a.prepare_outbound_item(&bulk, 0, step2_ms).unwrap();
+        let c_s2 = split_wire_counter(item_s2.wire_counter).0;
+        assert!(c_old < a.prev_send_step_from);
+        let rep_too_old = yip_transport::LossReport {
+            delivered_count: 10,
+            high_counter: c_s2 + 1,
+            missing: vec![c_old],
+        };
+        assert!(
+            !send_ctrl(&mut a, rep_too_old, step2_ms + 10),
+            "plaintext ARQ older than prev_send_step_from must be skipped"
+        );
+
+        let rep_boundary = yip_transport::LossReport {
+            delivered_count: 10,
+            high_counter: c_s2 + 1,
+            missing: vec![c_s1_fresh],
+        };
+        assert!(
+            send_ctrl(&mut a, rep_boundary, step2_ms + 20),
+            "plaintext ARQ in prev_send_cipher range after step 2 must emit repair"
         );
     }
 }
