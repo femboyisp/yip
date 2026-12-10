@@ -15,6 +15,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: integration-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # `bash` (unlike the default shell) sets pipefail. Without it, `test | tee log`
 # succeeds whatever the test did.
 defaults:
@@ -44,6 +48,74 @@ jobs:
           fi
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"
 
+  build-integration-bins:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install BoringSSL build deps (cmake + libclang)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config jq
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: integration-bins-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            integration-bins-${{ runner.os }}-
+      - name: Build shared integration binaries once
+        run: |
+          mkdir -p target/ci-bins
+          cargo build --release -p yipd
+          cargo build --release -p yipd --example rekey_epoch_witness
+          cargo build -p yip-rendezvous-bin -p yip-ca
+
+          TUNNEL_BIN=$(cargo test -p yipd --test tunnel_netns --no-run --message-format=json \
+            | jq -r 'select(.executable != null) | .executable' \
+            | grep tunnel_netns | tail -n1)
+          test -n "$TUNNEL_BIN" || { echo "::error::could not locate tunnel_netns test binary"; exit 1; }
+          cp "$TUNNEL_BIN" target/ci-bins/tunnel_netns
+
+          CTRL_BIN=$(cargo test -p yipd --test control_protocol_test --no-run --message-format=json \
+            | jq -r 'select(.executable != null) | .executable' \
+            | grep control_protocol_test | tail -n1)
+          test -n "$CTRL_BIN" || { echo "::error::could not locate control_protocol_test binary"; exit 1; }
+          cp "$CTRL_BIN" target/ci-bins/control_protocol_test
+
+          NETEM_BIN=$(cargo test -p yip-bench --test netem_bench --no-run --message-format=json \
+            | jq -r 'select(.executable != null) | .executable' \
+            | tail -n1)
+          test -n "$NETEM_BIN" || { echo "::error::could not locate netem_bench test binary"; exit 1; }
+          cp "$NETEM_BIN" target/ci-bins/netem_bench
+
+          DEV_BIN=$(cargo test -p yip-device --no-run --message-format=json \
+            | jq -r 'select(.executable != null) | .executable' \
+            | tail -n1)
+          test -n "$DEV_BIN" || { echo "::error::could not locate yip-device test binary"; exit 1; }
+          cp "$DEV_BIN" target/ci-bins/yip_device_test
+      - name: Upload shared integration binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-bins
+          path: |
+            target/release/yipd
+            target/release/examples/rekey_epoch_witness
+            target/debug/yipd
+            target/debug/yip-rendezvous
+            target/debug/yip-ca
+            target/ci-bins/tunnel_netns
+            target/ci-bins/control_protocol_test
+            target/ci-bins/netem_bench
+            target/ci-bins/yip_device_test
+          retention-days: 1
+
   bench-smoke:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -51,6 +123,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: bench-smoke-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            bench-smoke-${{ runner.os }}-
       - name: Bench smoke (compile + quick run, not a perf gate)
         # --warm-up-time 1 --measurement-time 1 --sample-size 10 keeps the job
         # fast while proving every Criterion group compiles and executes.
@@ -62,18 +144,17 @@ jobs:
           --warm-up-time 1 --measurement-time 1 --sample-size 10
 
   netem-comparison:
-    needs: changes
+    needs: [changes, build-integration-bins]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install BoringSSL build deps (cmake + libclang)
-        # The release yipd built below links `boring` (BoringSSL), whose build
-        # needs cmake + a C/C++ toolchain, and whose bindgen step needs libclang.
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config
+      - name: Download shared integration binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: integration-bins
+          path: .
+      - run: chmod +x target/release/yipd target/ci-bins/netem_bench
       - name: Install netns/netem + wireguard tooling
         # The job image (catthehacker/ubuntu:act-22.04) ships NO iproute2 and no ping —
         # `ip`, `tc` and `ping` are all absent from it, which is why run-yip-netem.sh
@@ -93,7 +174,7 @@ jobs:
         # list iproute2/iputils-ping as Recommends. That is not a dependency, and
         # it stopped resolving: run 277 logs "Setting up iproute2"; run 290 — same
         # apt line, one day later — does not.
-        run: sudo apt-get install -y iproute2 iputils-ping iperf3 wireguard-tools openvpn jq
+        run: sudo apt-get update && sudo apt-get install -y iproute2 iputils-ping iperf3 wireguard-tools openvpn jq
       - name: Load wireguard kernel module
         run: |
           sudo modprobe wireguard || echo "[note] wireguard module unavailable; WG column will be skipped"
@@ -105,17 +186,10 @@ jobs:
           sudo env "PATH=$PATH" ./crates/yip-bench/setup-contenders.sh --amneziawg || echo "[note] amneziawg setup skipped"
           sudo env "PATH=$PATH" ./crates/yip-bench/setup-contenders.sh --udpspeeder || echo "[note] udpspeeder setup skipped"
           ./crates/yip-bench/setup-contenders.sh --check
-      - name: Build test binaries
-        run: cargo test -p yip-bench --test netem_bench --no-run --message-format=json | tee /tmp/netem-build.json
       - name: Run netem harness tests under sudo
         run: |
-          BIN=$(jq -r 'select(.executable != null) | .executable' /tmp/netem-build.json | tail -n1)
-          test -n "$BIN" || { echo "::error::could not locate netem_bench test binary"; exit 1; }
+          BIN="$(pwd)/target/ci-bins/netem_bench"
           echo "running $BIN under sudo"
-          # Build yipd (release) so the test harness can find it (avoids a second
-          # in-script build). Release is required: debug RaptorQ is ~75x slower,
-          # which would make yip look artificially bad against in-kernel WireGuard.
-          cargo build --release -p yipd
           # Run both tests sequentially; the WG test gracefully skips if WG is unavailable.
           sudo -E "$BIN" yip_tunnel_under_netem_loss    --nocapture --test-threads=1 2>&1 | tee /tmp/netem-yip.log
           sudo -E "$BIN" comparison_under_netem_loss    --nocapture --test-threads=1 2>&1 | tee /tmp/netem-compare.log
@@ -152,21 +226,20 @@ jobs:
           fi
 
   device-tests:
-    needs: changes
+    needs: [changes, build-integration-bins]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build and run yip-device tests under sudo (CAP_NET_ADMIN)
+      - name: Download shared integration binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: integration-bins
+          path: .
+      - run: chmod +x target/ci-bins/yip_device_test
+      - name: Run yip-device tests under sudo (CAP_NET_ADMIN)
         run: |
-          # In a single-crate --no-run build the only artifact with an
-          # executable is the test binary; this filter is robust to target-name
-          # normalization (yip-device vs yip_device).
-          BIN=$(cargo test -p yip-device --no-run --message-format=json \
-            | jq -r 'select(.executable != null) | .executable' \
-            | tail -n1)
-          test -n "$BIN" || { echo "::error::could not locate yip-device test binary"; exit 1; }
+          BIN="$(pwd)/target/ci-bins/yip_device_test"
           echo "running $BIN under sudo"
           # --test-threads=1: these tests create fixed-named kernel interfaces and
           # must not run concurrently (parallel runs race on the interface name).
@@ -179,99 +252,45 @@ jobs:
             exit 1
           fi
 
-  netns-tunnel-test:
-    needs: changes
+  netns-tunnel-poll:
+    needs: [changes, build-integration-bins]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install BoringSSL build deps (cmake + libclang) and netns tooling
-        # The TLS-mimicry transport (3c.2) links the `boring` crate, whose
-        # build compiles BoringSSL (needs cmake + a C/C++ toolchain) and whose
-        # bindgen step needs libclang. The Forgejo runner image does not ship
-        # these, so install them explicitly.
-        #
-        # iproute2 + iputils-ping are what run-netns-tunnel.sh actually drives
-        # (`ip` 42x, `ping` 4x) and are likewise absent from the runner image,
-        # so every attempt died identically at run-netns-tunnel.sh:86. Every
-        # job that needs `ip` now declares it: relying on it arriving as a
-        # Recommends of something else is what broke netem-comparison.
-        #
-        # tcpdump: this job's 26 tests span ~30 harness scripts, and ten of
-        # them capture with tcpdump (flowshape, rekey, replay-hijack,
-        # path-switch, the mimicry oracles). It is NOT preinstalled — see the
-        # note on the tshark step below.
-        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev pkg-config iproute2 iputils-ping iperf3 tcpdump iptables
-      - name: Install tshark
-        # run-netns-discovery.sh and run-netns-replay-hijack.sh read their
-        # captures with tshark, which is not on the runner image. Installed
-        # before the netns tests: the discovery tests skip without it (#327).
-        # DEBIAN_FRONTEND=noninteractive: its postinst otherwise asks whether
-        # non-superusers may capture packets.
-        run: sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
-
-      - name: Build and run yipd netns tunnel tests under sudo
+      - name: Download shared integration binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: integration-bins
+          path: .
+      - run: chmod +x target/release/yipd target/debug/yipd target/debug/yip-rendezvous target/debug/yip-ca target/ci-bins/tunnel_netns target/ci-bins/control_protocol_test
+      - name: Install netns tooling and tshark
         run: |
-          # Filter for the tunnel_netns test binary specifically: a --no-run build
-          # of -p yipd also emits the yipd daemon binary, and a bare `tail -n1`
-          # can grab that instead of the test harness.
-          BIN=$(cargo test -p yipd --test tunnel_netns --no-run --message-format=json \
-            | jq -r 'select(.executable != null) | .executable' \
-            | grep tunnel_netns | tail -n1)
-          test -n "$BIN" || { echo "::error::could not locate tunnel_netns test binary"; exit 1; }
-          # arq_recovers_bulk_loss drives a real Bulk flow and needs a release yipd
-          # (debug RaptorQ is ~75x slower).
-          cargo build --release -p yipd
-          # relay_path_ping and hole_punch_ping need the yip-rendezvous server
-          # binary (a debug build is fine: these are ping-only tests). It lives
-          # in a different package, so cargo does not build it as a side effect
-          # of the tunnel_netns test build above; the test locates it at
-          # target/debug/yip-rendezvous and SKIPs with instructions if absent,
-          # so build it here to keep this job honest (not vacuously green).
-          cargo build -p yip-rendezvous-bin
-          # discovery_dynamic_ping / admission_rejects_uncertified /
-          # discovery_survives_root_outage (2c) need the `yip-ca` offline-CA
-          # binary to mint keys/certs/root sets; it lives in a different
-          # workspace package too (like yip-rendezvous-bin above), so build it
-          # here to keep this job honest (not vacuously green via a SKIP).
-          cargo build -p yip-ca
-          echo "running netns tunnel tests under sudo: $BIN"
-          # --exact so ping_across_yipd_tunnel does not also match _under_loss.
-          for mode in poll uring; do
-            for t in ping_across_yipd_tunnel ping_across_yipd_tunnel_under_loss arq_recovers_bulk_loss l2_tap_ping_or_arp_across_tunnel triangle_full_mesh_ping triangle_mesh_ipv4_ping relay_path_ping hole_punch_ping discovery_dynamic_ping admission_rejects_uncertified discovery_survives_root_outage obfuscated_ping obfuscated_ping_with_cover obf_psk_mismatch_no_connection relay_path_ping_obfuscated hole_punch_ping_obfuscated discovery_dynamic_ping_obfuscated flowshape_not_obviously_constant; do
-              LOG="/tmp/netns-$mode-$t.log"
-              if [ "$mode" = "uring" ]; then
-                echo "running $t with UringDriver (opt-in: YIP_USE_URING=1)"
-                sudo -E env YIP_USE_URING=1 "$BIN" "$t" --exact --nocapture --test-threads=1 2>&1 | tee "$LOG"
-              else
-                echo "running $t with default driver (PollDriver)"
-                sudo -E "$BIN" "$t" --exact --nocapture --test-threads=1 2>&1 | tee "$LOG"
-              fi
-              # Honesty guard: these tests must run for real, not skip for non-root.
-              # (A tool-absent SKIP from the harness itself, exit 0, is acceptable.)
-              if grep -q "SKIP $t: needs root" "$LOG"; then
-                echo "::error::netns test $t ($mode) skipped — runner is not root"
-                exit 1
-              fi
-              if [[ "$t" == discovery_dynamic_ping* ]] && grep -q "^SKIP " "$LOG"; then
-                echo "::error::netns test $t ($mode) skipped — its tools are installed above"
-                exit 1
-              fi
-            done
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3 tcpdump iptables tshark
+      - name: Run yipd netns tunnel tests under sudo (poll + pipeline + mimicry)
+        run: |
+          BIN="$(pwd)/target/ci-bins/tunnel_netns"
+          echo "running netns tunnel tests (poll) under sudo: $BIN"
+          for t in ping_across_yipd_tunnel ping_across_yipd_tunnel_under_loss arq_recovers_bulk_loss l2_tap_ping_or_arp_across_tunnel triangle_full_mesh_ping triangle_mesh_ipv4_ping relay_path_ping hole_punch_ping discovery_dynamic_ping admission_rejects_uncertified discovery_survives_root_outage obfuscated_ping obfuscated_ping_with_cover obf_psk_mismatch_no_connection relay_path_ping_obfuscated hole_punch_ping_obfuscated discovery_dynamic_ping_obfuscated flowshape_not_obviously_constant; do
+            LOG="/tmp/netns-poll-$t.log"
+            echo "running $t with default driver (PollDriver)"
+            sudo -E "$BIN" "$t" --exact --nocapture --test-threads=1 2>&1 | tee "$LOG"
+            if grep -q "SKIP $t: needs root" "$LOG"; then
+              echo "::error::netns test $t (poll) skipped — runner is not root"
+              exit 1
+            fi
+            if [[ "$t" == discovery_dynamic_ping* ]] && grep -q "^SKIP " "$LOG"; then
+              echo "::error::netns test $t (poll) skipped — its tools are installed above"
+              exit 1
+            fi
           done
-          # Pipelined data plane (#360): runs its own threaded pipeline driver
-          # (`pipeline = on`) rather than PollDriver/UringDriver.
           echo "running pipeline_on_carries_a_tunnel (pipeline = on)"
           sudo -E "$BIN" pipeline_on_carries_a_tunnel --exact --nocapture --test-threads=1 2>&1 | tee /tmp/netns-pipeline.log
           if grep -q "SKIP pipeline_on_carries_a_tunnel: needs root" /tmp/netns-pipeline.log; then
             echo "::error::pipeline_on_carries_a_tunnel skipped — runner is not root"
             exit 1
           fi
-          # QUIC-mimicry (3c.1 Task 6) and TLS-mimicry (3c.2 Task 6) tests: poll
-          # driver ONLY. run_quic and run_tls both ignore YIP_USE_URING (each is
-          # its own poll-style pump), so these are deliberately not part of the
-          # poll/uring loop above.
           for t in quic_tunnel_ping quic_ping_under_loss tls_tunnel_ping; do
             LOG="/tmp/netns-quic-$t.log"
             echo "running $t with default driver (PollDriver; mimicry pumps ignore YIP_USE_URING)"
@@ -281,13 +300,60 @@ jobs:
               exit 1
             fi
           done
+      - name: Run the control-socket access test as root (#369)
+        run: |
+          sudo "$(pwd)/target/ci-bins/control_protocol_test" --ignored --exact an_outsider_gets_eacces_and_then_forbidden
 
-      - name: Build the rekey_epoch_witness on-wire proof tool
-        # Standalone example binary (not a #[test]): see its module doc for
-        # why it counts distinct cleartext Noise-IK ephemeral keys rather
-        # than trying to decode session data, which is cryptographically
-        # impossible from a passive capture (forward secrecy).
-        run: cargo build --release -p yipd --example rekey_epoch_witness
+  netns-tunnel-uring:
+    needs: [changes, build-integration-bins]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download shared integration binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: integration-bins
+          path: .
+      - run: chmod +x target/release/yipd target/debug/yipd target/debug/yip-rendezvous target/debug/yip-ca target/ci-bins/tunnel_netns
+      - name: Install netns tooling and tshark
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3 tcpdump iptables tshark
+      - name: Run yipd netns tunnel tests under sudo (uring)
+        run: |
+          BIN="$(pwd)/target/ci-bins/tunnel_netns"
+          echo "running netns tunnel tests (uring) under sudo: $BIN"
+          for t in ping_across_yipd_tunnel ping_across_yipd_tunnel_under_loss arq_recovers_bulk_loss l2_tap_ping_or_arp_across_tunnel triangle_full_mesh_ping triangle_mesh_ipv4_ping relay_path_ping hole_punch_ping discovery_dynamic_ping admission_rejects_uncertified discovery_survives_root_outage obfuscated_ping obfuscated_ping_with_cover obf_psk_mismatch_no_connection relay_path_ping_obfuscated hole_punch_ping_obfuscated discovery_dynamic_ping_obfuscated flowshape_not_obviously_constant; do
+            LOG="/tmp/netns-uring-$t.log"
+            echo "running $t with UringDriver (opt-in: YIP_USE_URING=1)"
+            sudo -E env YIP_USE_URING=1 "$BIN" "$t" --exact --nocapture --test-threads=1 2>&1 | tee "$LOG"
+            if grep -q "SKIP $t: needs root" "$LOG"; then
+              echo "::error::netns test $t (uring) skipped — runner is not root"
+              exit 1
+            fi
+            if [[ "$t" == discovery_dynamic_ping* ]] && grep -q "^SKIP " "$LOG"; then
+              echo "::error::netns test $t (uring) skipped — its tools are installed above"
+              exit 1
+            fi
+          done
+
+  netns-money-scripts:
+    needs: [changes, build-integration-bins]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download shared integration binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: integration-bins
+          path: .
+      - run: chmod +x target/release/yipd target/release/examples/rekey_epoch_witness target/debug/yip-rendezvous target/debug/yip-ca
+      - name: Install netns tooling and tshark
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3 tcpdump iptables tshark
 
       - name: Run the 9a rekey money test under sudo (poll driver)
         # run-netns-rekey.sh: two yipd peers held to YIP_REKEY_INTERVAL_MS=2000
@@ -320,16 +386,6 @@ jobs:
             echo "::error::9a rekey money test (uring) failed — loss-free rotation or on-wire conn_tag rotation regressed"
             exit 1
           fi
-
-      - name: Run the control-socket access test as root (#369)
-        # An outsider (nobody, no groups) gets EACCES from the socket's
-        # permissions, and `forbidden` from the credential check when the
-        # socket is opened wider. Built as the runner user, run under sudo.
-        run: |
-          exe=$(cargo test -p yipd --test control_protocol_test --no-run 2>&1 \
-            | grep -o 'target/[^ )]*control_protocol_test-[0-9a-f]*' | head -1)
-          test -n "$exe"
-          sudo "$exe" --ignored --exact an_outsider_gets_eacces_and_then_forbidden
 
       - name: Run the relay money test with a two-address server, near and far (#394)
         # run-netns-relay.sh: A and B reach each other only through R's blind
@@ -572,8 +628,26 @@ jobs:
             exit 1
           fi
 
+  # Required status check aggregator for main branch protection.
+  netns-tunnel-test:
+    needs: [changes, netns-tunnel-poll, netns-tunnel-uring, netns-money-scripts]
+    if: always() && needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify all netns tunnel shards passed
+        run: |
+          echo "netns-tunnel-poll:   ${{ needs.netns-tunnel-poll.result }}"
+          echo "netns-tunnel-uring:  ${{ needs.netns-tunnel-uring.result }}"
+          echo "netns-money-scripts: ${{ needs.netns-money-scripts.result }}"
+          if [ "${{ needs.netns-tunnel-poll.result }}" != "success" ] || \
+             [ "${{ needs.netns-tunnel-uring.result }}" != "success" ] || \
+             [ "${{ needs.netns-money-scripts.result }}" != "success" ]; then
+            echo "::error::One or more netns-tunnel-test shards failed"
+            exit 1
+          fi
+
   dpi-undetectability:
-    needs: changes
+    needs: [changes, build-integration-bins]
     if: needs.changes.outputs.code == 'true'
     # The anti-DPI undetectability merge gate (3a Task 7): fails the build if
     # a wire/obfuscation change reintroduces a DPI-recognizable fingerprint.
@@ -583,23 +657,25 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install nDPI build dependencies
-        # libpcap-dev is required (ndpiReader reads/writes pcaps). json-c and
-        # gcrypt are optional (nDPI degrades gracefully without them, as
-        # confirmed by the local build under refrences/nDPI) but installed
-        # here anyway for full feature parity with the vendored dev build.
+      - name: Download shared integration binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: integration-bins
+          path: .
+      - run: chmod +x target/release/yipd target/debug/yip-rendezvous target/debug/yip-ca
+      - name: Cache pinned ndpiReader build
+        id: cache-ndpi
+        uses: actions/cache@v4
+        with:
+          path: /tmp/nDPI
+          key: ndpi-${{ runner.os }}-6dcb2622360edb28304d76b2f6a25984b706c618
+      - name: Install nDPI runtime/build dependencies
         run: |
           sudo apt-get update
-          # cmake: required to build the `boring` crate (BoringSSL) that the
-          # transport=tls oracle's release yipd links (3c.2).
-          # clang + libclang-dev: boring's bindgen step (the transport=tls yipd
-          # links BoringSSL) needs libclang; the runner image doesn't ship it.
-          # iproute2 + iputils-ping + tcpdump: what run-ndpi-oracle.sh drives
-          # directly (`ip` 33x, `tcpdump` 8x, `ping` 7x). All absent from the
-          # runner image, so every attempt died at run-ndpi-oracle.sh:129.
-          # wireguard-tools: provides `wg` for the port-plausibility oracle.
-          sudo apt-get install -y libpcap-dev libjson-c-dev libgcrypt20-dev autoconf automake libtool pkg-config gettext cmake clang libclang-dev iproute2 iputils-ping tcpdump wireguard-tools
+          sudo apt-get install -y libpcap-dev libjson-c-dev libgcrypt20-dev iproute2 iputils-ping tcpdump wireguard-tools
+          if [ "${{ steps.cache-ndpi.outputs.cache-hit }}" != "true" ]; then
+            sudo apt-get install -y autoconf automake libtool pkg-config gettext
+          fi
           sudo modprobe wireguard || true
           # The runner's AppArmor profile stops `wg` reading keys outside /etc/wireguard.
           sudo apparmor_parser -R /etc/apparmor.d/wg || true
@@ -626,6 +702,7 @@ jobs:
       # (and re-verify the assertions in bin/yipd/tests/run-ndpi-oracle.sh
       # still hold against the new nDPI) when refreshing.
       - name: Clone pinned nDPI
+        if: steps.cache-ndpi.outputs.cache-hit != 'true'
         env:
           NDPI_REF: 6dcb2622360edb28304d76b2f6a25984b706c618
         run: |
@@ -635,22 +712,13 @@ jobs:
           git -C /tmp/nDPI checkout FETCH_HEAD
 
       - name: Build ndpiReader
+        if: steps.cache-ndpi.outputs.cache-hit != 'true'
         run: |
           cd /tmp/nDPI
           ./autogen.sh
           ./configure
           make -j"$(nproc)"
           test -x example/ndpiReader || { echo "::error::ndpiReader did not build"; exit 1; }
-
-      - name: Build release yipd
-        run: cargo build --release -p yipd
-
-      - name: Build yip-rendezvous
-        # Debug build: the 3c.3 probe-resistance oracle below runs the binary
-        # directly (not netns-namespaced tunnel throughput), so a debug build
-        # is sufficient — mirrors the local repro command in
-        # run-netns-reality-probe.sh's header.
-        run: cargo build -p yip-rendezvous-bin
 
       - name: Run the nDPI undetectability oracle under sudo
         run: |
