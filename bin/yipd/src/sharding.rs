@@ -237,6 +237,8 @@ pub enum ShardMsg {
     PeerRemoval([u8; 32]),
     /// Peer removal broadcast alias.
     RemovePeer([u8; 32]),
+    /// Peer session teardown (e.g. cert expiry/revocation) broadcast from Shard 0 to worker shards.
+    SessionDropped([u8; 32]),
     /// Dynamic config reload broadcast from Shard 0 to worker shards.
     ConfigReload(Option<String>),
     /// Dynamic config reload broadcast alias.
@@ -1513,6 +1515,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     ShardMsg::PeerRemoval(pk) | ShardMsg::RemovePeer(pk) => {
                                         let _ = manager.remove_peer(pk);
                                     }
+                                    ShardMsg::SessionDropped(pk) => {
+                                        manager.drop_shard_session(pk, cached_now_ms);
+                                    }
                                     ShardMsg::ConfigReload(path) | ShardMsg::ReloadConfig(path) => {
                                         if let Err(e) = manager.reload_config(path.as_deref()) {
                                             eprintln!("worker shard reload_config error: {}", e);
@@ -1604,6 +1609,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                         }
                                     }
                                 }
+                                share_with_shards(&mut manager, &tx_channels);
                             }
                         }
                     }

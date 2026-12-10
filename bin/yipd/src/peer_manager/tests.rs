@@ -3927,6 +3927,7 @@ impl ShardedPair {
                             ShardMsg::ForceRekey { peer_pk, conn_tag } => {
                                 pm.force_shard_rekey(peer_pk, *conn_tag, now_ms);
                             }
+                            ShardMsg::SessionDropped(pk) => pm.drop_shard_session(pk, now_ms),
                             other => panic!("unexpected {other:?}"),
                         }
                     }

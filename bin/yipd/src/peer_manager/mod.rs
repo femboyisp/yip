@@ -2078,6 +2078,10 @@ impl PeerManager {
             }
             let msg = epoch_msg(peer_pk, epochs.current_mut(), endpoint, true, relay);
             self.new_epochs.push(msg);
+            // A fresh epoch supersedes any pending teardown for the old session.
+            self.shard_msgs.retain(
+                |m| !matches!(m, crate::sharding::ShardMsg::SessionDropped(pk) if *pk == peer_pk),
+            );
         }
         if self.traffic_defense.daita_profile != yip_obf::DaitaProfile::Off {
             self.daita_ever = true;
