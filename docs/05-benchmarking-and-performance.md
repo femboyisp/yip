@@ -350,7 +350,7 @@ The Cloud WAN testbed measures real-world performance over commodity cloud infra
 - **Tunnel Configurations & MTU Sizing:**
   - **Physical Underlay MTU:** 1500 bytes (standard Ethernet).
   - **Overlay MTU:** 1380 bytes uniformly configured across all contenders (`yipbench0`, `wgbench`, `tunovpn0`, `awg0`, etc.) to guarantee identical segment sizing without IP fragmentation.
-  - **Framing Overhead:** `yip` introduces 76 bytes total overhead (32-byte header + 16-byte Poly1305 MAC + 8-byte UDP + 20-byte IPv4); WireGuard introduces 60 bytes (32-byte header/auth + 8-byte UDP + 20-byte IPv4). Setting overlay MTU to 1380 bytes ensures that inner 1380-byte packets fit into outer 1500-byte underlay packets with zero IP fragmentation, providing an apples-to-apples MTU baseline for all contenders.
+  - **Framing Overhead:** `yip` introduces an exact fixed **80 bytes** over IPv4 (**100 bytes** over IPv6): 52 B UDP payload (`1 B` packet type + `15 B` `yip-wire` header + `8 B` wire counter + `4 B` object size + `16 B` Poly1305 MAC + `8 B` SipHash-1-3 wire tag) + `8 B` UDP + `20 B` IPv4 (or `40 B` IPv6); WireGuard introduces 60 bytes (32-byte header/auth + 8-byte UDP + 20-byte IPv4). Setting overlay MTU to 1380 bytes ensures that inner 1380-byte packets fit into outer 1500-byte underlay packets with zero IP fragmentation, providing an apples-to-apples MTU baseline for all contenders.
   - `yip`: Default UDP outer transport, MTU 1380, `transport = "raw"`, vectorized epoll engine with adaptive Reed-Solomon FEC.
   - `wireguard`: Linux in-tree kernel module (`wg0`), MTU 1380, default cryptographic parameters.
   - `openvpn`: Static-key tunnel, AES-256-GCM cipher, UDP transport, MTU 1380.

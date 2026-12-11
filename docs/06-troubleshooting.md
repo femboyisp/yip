@@ -405,15 +405,26 @@ The transport column will now indicate `relay (blind)`.
 - `iperf3 -c fd00:yip:peer::1` achieves zero throughput or drops to a few kilobytes per second.
 
 #### Root Causes
-1. **Encapsulation Overhead Exceeding Physical Underlay MTU:** Standard Ethernet MTU is 1500 bytes. Encapsulating overlay packets adds:
-   - Outer IPv4 header: 20 bytes (or IPv6: 40 bytes)
-   - Outer UDP header: 8 bytes
-   - Obfuscation header: 11 bytes
-   - `yip-wire` frame header: 15 bytes
-   - Header authentication tag (SipHash-2-4): 8 bytes
-   - Inner AEAD Poly1305 authentication tag: 16 bytes
-   - **Total minimum overhead:** 78 bytes (IPv4) or 98 bytes (IPv6).
-   If the overlay interface is set to `mtu = 1500`, transmitted packets will be `1578+` bytes, causing silent packet drops on transit paths that discard jumbo frames.
+1. **Encapsulation Overhead Exceeding Physical Underlay MTU:** Standard Ethernet MTU is 1500 bytes. For a non-obfuscated, single-symbol (`K = 1`) raw-UDP data packet, `yip` has an **exact fixed overhead** of **52 bytes of UDP payload** (**80 bytes over IPv4**, **100 bytes over IPv6**):
+
+   | Component | IPv4 | IPv6 | Notes |
+   | :--- | ---: | ---: | :--- |
+   | Outer IP header | 20 B | 40 B | |
+   | Outer UDP header | 8 B | 8 B | |
+   | `PacketType` byte (`Data` / `SteeredData`) | 1 B | 1 B | |
+   | `yip-wire` frame header (`HEADER_LEN`) | 15 B | 15 B | |
+   | `wire_counter` (`u64`) | 8 B | 8 B | |
+   | `object_size` (`u32`) | 4 B | 4 B | |
+   | Inner AEAD tag (ChaCha20-Poly1305) | 16 B | 16 B | |
+   | `yip-wire` authentication tag (`TAG_LEN`, SipHash-1-3) | 8 B | 8 B | |
+   | **Exact fixed raw-UDP overhead** | **80 B** | **100 B** | **Guaranteed by unit test** |
+
+   - **Default `mtu = 1400`:** Fits `1500 - 100 = 1400` bytes cleanly over IPv6 standard Ethernet (and `1420` over IPv4-only Ethernet).
+   - **PPPoE (1492 B underlay):** Exact maximum unfragmented MTU is **`1392`** (IPv6) or **`1412`** (IPv4).
+   - **Obfuscation (`obf_psk` enabled):** Replaces the 1-byte `PacketType` with the 11-byte `yip-obf` envelope (`MIN_ENVELOPE = 11`), adding **+10 bytes** fixed minimum (**90 B IPv4 / 110 B IPv6**) before any random or bucket padding.
+   - **Nested protocols (e.g., VXLAN inside `yip`):** Because `yip`'s raw-UDP overhead is fixed at 80 B (IPv4) / 100 B (IPv6), compute the inner overlay MTU deterministically as `underlay_mtu - yip_overhead - nested_overhead`. For example, running VXLAN (50 B over IPv4 or 70 B over IPv6) inside a default `mtu = 1400` `yip` tunnel yields an exact inner VXLAN MTU of `1350` (IPv4 VXLAN) or `1330` (IPv6 VXLAN).
+
+   If the overlay interface is set to `mtu = 1500`, transmitted outer packets will be `1580` bytes (IPv4) or `1600` bytes (IPv6), causing outer fragmentation or silent packet drops on transit paths that discard oversized frames.
 2. **Path MTU Discovery (PMTUD) Blackholing:** Upstream transit routers drop fragmented packets and filter ICMP `Fragmentation Needed` (ICMPv4 Type 3, Code 4) or `Packet Too Big` (ICMPv6 Type 2) messages. As a result, TCP senders never scale down their Maximum Segment Size (MSS).
 
 #### Step-by-Step Remediation
@@ -422,25 +433,28 @@ The transport column will now indicate `relay (blind)`.
 Run a binary search with do-not-fragment (`-M do` / `-M dont`) ICMP probes across the overlay:
 
 ```bash
-# Test 1420 bytes payload + 8 byte ICMP header = 1428 bytes
-ping -6 -M do -s 1420 fd00:yip:peer::1
+# IPv6: 1352 B ICMP payload + 8 B ICMPv6 + 40 B IPv6 = 1400 B inner packet (1500 B outer IPv6)
+ping -6 -M do -s 1352 fd00:yip:peer::1
 
-# Step down until packets pass without packet loss
-ping -6 -M do -s 1360 fd00:yip:peer::1
-ping -6 -M do -s 1280 fd00:yip:peer::1
+# PPPoE (1492 B underlay): 1344 B payload + 48 B = 1392 B inner packet (1492 B outer IPv6)
+ping -6 -M do -s 1344 fd00:yip:peer::1
+
+# Step down further if transit underlay is smaller (e.g. 1280 B cellular/mobile)
+ping -6 -M do -s 1232 fd00:yip:peer::1
 ```
-Notice the largest payload size $S$ that completes with 0% loss. The maximum safe overlay MTU is $S + 8$ (for ICMPv6 header).
+Notice the largest payload size $S$ that completes with 0% loss. The maximum safe overlay MTU is $S + 48$ for IPv6 (40 B IPv6 + 8 B ICMPv6) or $S + 28$ for IPv4 (20 B IPv4 + 8 B ICMPv4).
 
-##### Step 4.2: Configure Conservative Overlay MTU in yip Configuration
-Open `/etc/yip/node.toml` and set a safe MTU:
+##### Step 4.2: Configure Exact Overlay MTU in yip Configuration
+Open `/etc/yip/node.toml` and set the exact MTU for your underlay:
 
 ```toml
 [interface]
 name = "yip0"
-# Recommended safe MTU for standard Ethernet (1500 - 80 = 1420)
-# Use 1360 for PPPoE (1492) or cloud VPCs (GCP 1460)
-# Use 1280 for cellular / mobile / heavily encapsulated underlays
-mtu = 1360
+# Standard Ethernet (1500 B): 1400 (default, 1500 - 100 B IPv6) or 1420 (IPv4-only)
+# PPPoE (1492 B):             1392 (IPv6) or 1412 (IPv4)
+# Cloud VPC (GCP 1460 B):     1360 (IPv6) or 1380 (IPv4)
+# Cellular / mobile underlay: 1280
+mtu = 1392
 ```
 Or apply dynamically to the running interface:
 ```bash
