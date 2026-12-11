@@ -6158,4 +6158,67 @@ mod tests {
             "Bulk must emit gap feedback when pending gap expired"
         );
     }
+
+    #[test]
+    fn reorder_buffer_in_order_gap_fill_and_deadline_drain_preserve_packets() {
+        const CREATED: u64 = 1_000;
+        let (_a, mut b) = ratcheting_pair(CREATED);
+        b.reorder_passthrough = false;
+
+        let mk_tcp = |seq: u32, fill: u8, payload_len: usize| -> Vec<u8> {
+            let total = u16::try_from(40 + payload_len).unwrap();
+            let mut p = vec![0x45, 0];
+            p.extend_from_slice(&total.to_be_bytes());
+            p.extend_from_slice(&[0, 0, 0x40, 0, 64, 6, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]);
+            p.extend_from_slice(&12345u16.to_be_bytes());
+            p.extend_from_slice(&443u16.to_be_bytes());
+            p.extend_from_slice(&seq.to_be_bytes());
+            p.extend_from_slice(&1u32.to_be_bytes());
+            p.extend_from_slice(&[0x50, 0x18, 0xff, 0xff, 0, 0, 0, 0]);
+            p.resize(usize::from(total), fill);
+            p
+        };
+
+        // 1. In-order initial segment -> fast-path single_is_inner Outcome::TunWrite.
+        let seg1 = mk_tcp(100, 0x11, 20);
+        match b.on_preopened_single_symbol(0, FlowClass::Bulk, &seg1, CREATED) {
+            Outcome::TunWrite(out) => assert_eq!(out, seg1.as_slice()),
+            _ => panic!("expected TunWrite for seg1"),
+        }
+
+        // 2. Out-of-order segment (gap at 120..140) -> held, Outcome::None.
+        let seg3 = mk_tcp(140, 0x33, 30);
+        assert!(matches!(
+            b.on_preopened_single_symbol(2, FlowClass::Bulk, &seg3, CREATED + 1),
+            Outcome::None
+        ));
+
+        // 3. Gap-filling segment (different length from seg3) -> drains [seg2, seg3].
+        let seg2 = mk_tcp(120, 0x22, 20);
+        match b.on_preopened_single_symbol(1, FlowClass::Bulk, &seg2, CREATED + 2) {
+            Outcome::TunWriteBatch(batch) | Outcome::TunWriteBatchThenSend(batch, _) => {
+                assert_eq!(batch.len(), 2);
+                assert_eq!(batch[0], seg2);
+                assert_eq!(batch[1], seg3);
+            }
+            _ => panic!("expected TunWriteBatch for [seg2, seg3]"),
+        }
+
+        // 4. Out-of-order segment of same length as a later arrival, drained on deadline:
+        //    ensures `emit(held)` does not alias `inner` when ptr != inner.
+        let held = mk_tcp(190, 0x44, 20); // gap at 170..190
+        assert!(matches!(
+            b.on_preopened_single_symbol(4, FlowClass::Bulk, &held, CREATED + 10),
+            Outcome::None
+        ));
+        let later_same_len = mk_tcp(210, 0x55, 20); // arrives past reorder hold deadline
+        match b.on_preopened_single_symbol(5, FlowClass::Bulk, &later_same_len, CREATED + 5_000) {
+            Outcome::TunWriteBatch(batch) | Outcome::TunWriteBatchThenSend(batch, _) => {
+                assert_eq!(batch.len(), 2);
+                assert_eq!(batch[0], held);
+                assert_eq!(batch[1], later_same_len);
+            }
+            _ => panic!("expected TunWriteBatch for [held, later_same_len]"),
+        }
+    }
 }

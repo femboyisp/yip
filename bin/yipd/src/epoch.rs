@@ -1835,5 +1835,16 @@ mod tests {
         assert!(matches!(res2, EpochInboundInto::TunInBuf));
         assert_eq!(tun_buf, inner2);
         assert_eq!(tun_buf.as_ptr(), initial_ptr);
+
+        // Stale epoch 0 must be rejected (kills `== -> !=` on `self.epoch == epoch`).
+        let res_stale = set.inbound_preopened_single_symbol_into(
+            0,
+            6,
+            yip_transport::FlowClass::Default,
+            &inner2,
+            12,
+            &mut tun_buf,
+        );
+        assert!(matches!(res_stale, EpochInboundInto::None));
     }
 }

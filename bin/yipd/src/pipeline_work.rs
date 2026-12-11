@@ -220,8 +220,7 @@ fn process_outbound(batch: &mut Batch, work: &mut PipelineBatchWork) {
                 let header_offset = 1;
                 let payload_offset = header_offset + yip_wire::HEADER_LEN;
                 let ct_offset = payload_offset + 12;
-                let total_len = ct_offset + expected_ct_len + yip_wire::TAG_LEN;
-                bytes.reserve(total_len.max(1500));
+                bytes.reserve((ct_offset + expected_ct_len + yip_wire::TAG_LEN).max(1500));
                 bytes.push(item.data_type);
                 bytes.resize(payload_offset, 0);
                 bytes.extend_from_slice(&item.wire_counter.to_be_bytes());

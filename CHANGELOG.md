@@ -6,6 +6,11 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Added
+- **Data-Plane Copy, Allocation, and Hash-Lookup Trimming (`bin/yipd`, `crates/yip-transport`, `crates/yip-wire`, #362).**
+  - Eliminated per-packet `Vec` heap allocation and free on RX by writing single-packet TUN frames directly into `PeerManager::tun_scratch` via `EpochSet::inbound_open_into` and `inbound_preopened_single_symbol_into`.
+  - Added a zero-copy in-order RX fast path in `DataPlane` bypassing `tun_drained[0]`, and a zero-allocation, zero-copy `K == 1` FEC receive fast path (`FecReassembler::push_zero_copy` / `Transport::decode_zero_copy`).
+  - Added `Codec::frame_in_place` so both `pipeline = on` and `pipeline = off` seal and frame directly into the egress datagram buffer without an intermediate `wire_payload_scratch` copy.
+  - Replaced `std::collections::HashMap` (`DefaultHasher`) on hot internal tables (`Transport::reassemblers` → `[Option<FecReassembler>; 4]`, `FlowTable::map` and `PeerManager::{by_addr, by_node, endpoint_index}` → `FxHashMap`).
 - **Threaded Data Plane (`bin/yipd`, `crates/yip-io`, `crates/yip-transport`, `crates/yip-wire`, #360, #364, #365).**
   - `pipeline = auto` (now the default — zero config needed) and `pipeline = on` run the raw-UDP data plane as a threaded pipeline with dedicated UDP/TUN reader and writer threads and `pipeline_workers` worker threads offloading per-packet AEAD seal/open, single-symbol FEC, and wire framing/deframing.
   - Only a raw-UDP, epoll, single-shard daemon uses it. With `obf_psk`, cover traffic, `traffic_defense` (preset, cover, jitter, or DAITA), a rendezvous (relay, hole punching), mesh membership (`cert`), QUIC or TLS, io_uring or several shards, `yipd` falls back cleanly to the single-thread loop.
