@@ -560,7 +560,7 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 | `device`<br/>*(TOML: `name`)* | String | *None* (Required) | String (e.g. `yip0`, `tun1`) | Virtual network adapter name registered with the Linux network stack. |
 | `device_kind` | String | `tun` | `tun`, `tap` | Selects datapath encapsulation mode: `tun` creates an L3 (IP) tunnel; `tap` creates an L2 (Ethernet frame) tunnel for bridging. |
 | `overlay_ip` | String (CIDR) | *Self-derived* | IPv4 or IPv6 CIDR address | Overlay IP address assigned to the tunnel interface. Can be configured manually or derived via `yipd --addr`. |
-| `mtu` | Integer | `1400` | `576` to `65535` | Maximum Transmission Unit. Set to `1400` for standard WAN paths to accommodate UDP/IP/crypto overhead. Set up to `9000` for jumbo-frame LANs. |
+| `mtu` | Integer | `1400` | `576` to `65535` | Maximum Transmission Unit. Fixed raw-UDP wire overhead is guaranteed at **100 B (IPv6)** / **80 B (IPv4)** (`52 B` UDP payload; `+10 B` minimum with `obf_psk`), so the default `1400` fits 1500 B Ethernet over IPv6 with zero fragmentation. Use `1392` (IPv6) / `1412` (IPv4) on 1492 B PPPoE links, or up to `9000` on jumbo-frame LANs. |
 | `shards`<br/>*(Alias: `threads`)* | Integer / String | `auto` | `1` to `N`, or `auto` | Number of worker execution threads. `auto` selects `1` for single-peer configs (allowing `pipeline = auto`) and `min(CPUs, 8)` for multi-peer or `cert` mesh configs. Values > 1 allocate `IFF_MULTI_QUEUE` descriptors, pin workers to discrete cores, and force `crypto_workers = 0`. |
 | `shard_cpu_offset` | Integer | `0` | `0` to `N` | First CPU core for worker shards: shard `k` is pinned to core `(offset + k) % cores`. Give two daemons on one machine different offsets so their shards do not share cores. |
 | `driver` | String (Env) | `epoll` | `epoll`, `io_uring`, `af_xdp` | Datapath socket engine. Configured via runtime environment variables (`YIP_USE_URING=1`, `YIP_URING_BUSYPOLL=1`). |
@@ -665,7 +665,7 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | `endpoint` | String | *None* (Optional) | `IP:port` (IPv4 or `[IPv6]:port`) | Direct UDP endpoint. If omitted, the peer is reached via rendezvous STUN hole punching or blind relaying. |
 | `kem` | String | *Inherits node `kem`* | `mlkem768`, `mlkem1024`, `mlkem512` | Optional per-peer post-quantum KEM override. |
 | `pq_public_key` | String (Hex) | *Required for static peers* (optional with CA `cert`) | Hex string (1,184 B / 2,368 hex chars for `mlkem768`, 1,568 B for `1024`, 800 B for `512`) | Static post-quantum public encapsulation key for this peer (`pq_public=` from `yipd --genkey`). Required for static `[peer]` blocks when no CA membership `cert` distributes keys (GHSA-cw9q-4c58-hv9p). |
-| `allowed_ips` | String / List (CIDR) | *None* (Optional) | Comma-separated or TOML array of IPv4 CIDRs (`10.42.0.2/32`, `192.168.10.0/24`) | Static per-peer IPv4 routes and ingress RPF allowlist. Takes precedence over cert-advertised routes. |
+| `allowed_ips` | String / List (CIDR) | *None* (Optional) | Comma-separated or TOML array of IPv4 and/or IPv6 CIDRs (`10.42.0.2/32`, `fdcd:edcb:d76f::/64`) | Static per-peer IPv4/IPv6 routes and ingress RPF allowlist (aliases: `allowed_ips_v4`, `allowed_ips_v6`). Takes precedence over cert-advertised routes and installs matching kernel routes on `device`. |
 
 #### Node-Level IPv4 Mesh Directives (`[node]` / Top-Level)
 
@@ -675,12 +675,14 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | `advertise_routes` | String / List (CIDR) | *Empty* | Comma-separated or TOML array of IPv4 CIDRs | Subnets advertised by this node in its signed mesh certificate (`TAG_ADVERTISED_ROUTES_V4`). |
 
 > [!IMPORTANT]
-> **Cryptographic IPv6 Addressing vs. Mesh IPv4 Routing (`allowed_ips` & RPF)**:
-> In `yip`, peer overlay IPv6 addresses in `fd00::/8` are **cryptographically derived** from each peer's public key (`BLAKE3-120`) and require zero route configuration. For IPv4 in mesh mode, `yipd` builds a per-peer IPv4 routing table from:
-> 1. **Static `[peer]` `allowed_ips`** (highest precedence, longest-prefix match), and
-> 2. **Signed Certificate Claims** (`TAG_NODE_IPV4` `/32` host route + `TAG_ADVERTISED_ROUTES_V4`, with deterministic lowest-`public_key` tie-breaking on overlaps).
+> **Cryptographic IPv6 `/128` Addressing & Dual-Stack `allowed_ips` Routing (IPv4 + IPv6 RPF)**:
+> In `yip`, each peer's overlay IPv6 address in `fd00::/8` is **cryptographically derived** from its public key (`BLAKE3-120`). In static-peer configurations, `yipd` installs only your local `/128`, one `/128` host route per configured peer, and any explicitly configured IPv6 `allowed_ips` prefixes — it does **not** install a blanket `fd00::/8` route, so existing RFC 4193 ULA subnets are never hijacked. (The blanket `fd00::/8` route is only installed when dynamic mesh discovery via `cert`, `rendezvous`, or `roots` is enabled.)
 >
-> In multi-peer mesh mode (or whenever IPv4 routes are configured), `yipd` enforces strict **ingress Reverse Path Forwarding (RPF)** on decrypted inner IPv4 source addresses, dropping packets whose source IP does not belong to the authenticated sender peer. Single-peer point-to-point setups with no IPv4 routes configured continue to accept manually assigned TUN IPv4 addresses for backward compatibility. `yipctl status` displays `Mesh IPv4` when configured, and `yipctl peers` displays each peer's active `allowed_ips`.
+> `[peer]` `allowed_ips` accepts any mix of IPv4 and IPv6 CIDRs (e.g., `allowed_ips = ["fdcd:edcb:d76f::/64", "fdcc:c99d:b6cf::/48", "10.99.0.2/32"]`; `allowed_ips_v4` and `allowed_ips_v6` are also supported):
+> 1. **Static `[peer]` `allowed_ips`** (highest precedence, longest-prefix match, automatically installed as kernel routes on `device`), and
+> 2. **Signed Certificate Claims** (IPv4 `TAG_NODE_IPV4` `/32` host route + `TAG_ADVERTISED_ROUTES_V4`, with deterministic lowest-`public_key` tie-breaking on overlaps).
+>
+> Whenever IPv4 or IPv6 routes are configured, `yipd` enforces strict **ingress Reverse Path Forwarding (RPF)** on decrypted inner source addresses (always allowing each peer's own cryptographic `/128`), dropping packets whose source IP does not belong to the authenticated sender peer. `yipctl status` displays `Mesh IPv4` when configured, and `yipctl peers` displays each peer's active IPv4 and IPv6 `allowed_ips`.
 
 ---
 

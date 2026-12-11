@@ -46,6 +46,21 @@ use crate::peer_manager::PeerManager;
 
 // ── public entry point ────────────────────────────────────────────────────────
 
+/// Default TUN MTU: 1500 B Ethernet minus the exact 100 B IPv6 raw-UDP wire overhead.
+pub(crate) const DEFAULT_TUN_MTU: u32 = 1400;
+
+/// Exact fixed raw-UDP wire overhead for a single-symbol (`K = 1`) data packet:
+/// 1 B PacketType + 15 B yip-wire header + 8 B wire_counter + 4 B object_size
+/// + 16 B ChaCha20-Poly1305 tag + 8 B SipHash-1-3 wire tag = 52 B UDP payload overhead.
+#[cfg(test)]
+pub(crate) const RAW_UDP_PAYLOAD_OVERHEAD: usize = 52;
+/// Exact fixed outer IPv4 + UDP + yip raw wire overhead (`20 + 8 + 52 = 80 B`).
+#[cfg(test)]
+pub(crate) const IPV4_WIRE_OVERHEAD: usize = 20 + 8 + RAW_UDP_PAYLOAD_OVERHEAD;
+/// Exact fixed outer IPv6 + UDP + yip raw wire overhead (`40 + 8 + 52 = 100 B`).
+#[cfg(test)]
+pub(crate) const IPV6_WIRE_OVERHEAD: usize = 40 + 8 + RAW_UDP_PAYLOAD_OVERHEAD;
+
 /// Why `pipeline = on` (or `auto`) keeps a raw-UDP, single-shard daemon on
 /// `run_poll`, or `None` when the pipeline supports `config`. The pipeline
 /// schedules `tick` differently from `run_poll`, so features that time egress
@@ -288,6 +303,7 @@ pub fn run(config: Config) -> io::Result<()> {
     if !config.peer_allowed_ips.is_empty() {
         manager.set_peer_allowed_ips(config.peer_allowed_ips.clone());
     }
+    manager.set_peer_allowed_ips_v6(config.peer_allowed_ips_v6.clone());
     let local_ipv4 = config
         .node_ipv4
         .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
@@ -358,7 +374,7 @@ pub fn run(config: Config) -> io::Result<()> {
     let tun =
         TunTap::create(&config.device, device_kind, want_vnet_hdr).map_err(io::Error::other)?;
 
-    let mtu = config.mtu.unwrap_or(1400);
+    let mtu = config.mtu.unwrap_or(DEFAULT_TUN_MTU);
     if let Err(e) = tun.set_mtu(mtu) {
         eprintln!("warning: failed to set mtu {mtu} on {}: {e}", config.device);
     }
@@ -375,7 +391,7 @@ pub fn run(config: Config) -> io::Result<()> {
     // not take down the tunnel — existing single-peer netns tests assign
     // their own (plain IPv4) tunnel addresses independently of this and do
     // not depend on it succeeding.
-    assign_mesh_address(&config.device, local_addr);
+    assign_mesh_address_from_config(&config, local_addr);
     let extra_v4_routes: Vec<(std::net::Ipv4Addr, u8)> = config
         .peer_allowed_ips
         .values()
@@ -598,12 +614,125 @@ fn bind_dataplane_udp(config: &Config) -> io::Result<UdpSocket> {
     Ok(sock)
 }
 
-/// Best-effort: assign `local_addr/128` to `device` and route the mesh
-/// prefix (`fd00::/8`) over it, via the `ip` CLI. Errors (including `ip`
-/// being absent) are logged and swallowed — this is additive to whatever
-/// addressing a test harness assigns itself, never required for the tunnel
-/// to function in single-peer 2a scope.
-pub(crate) fn assign_mesh_address(device: &str, local_addr: std::net::Ipv6Addr) {
+fn mask_v6_net(addr: std::net::Ipv6Addr, prefix: u8) -> std::net::Ipv6Addr {
+    let mask = if prefix == 0 {
+        0
+    } else if prefix >= 128 {
+        u128::MAX
+    } else {
+        u128::MAX << (128 - prefix)
+    };
+    std::net::Ipv6Addr::from(u128::from(addr) & mask)
+}
+
+fn mask_v4_net(addr: std::net::Ipv4Addr, prefix: u8) -> std::net::Ipv4Addr {
+    let mask = if prefix == 0 {
+        0
+    } else if prefix >= 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    std::net::Ipv4Addr::from(u32::from(addr) & mask)
+}
+
+pub(crate) fn should_install_mesh_prefix(config: &Config) -> bool {
+    config.cert.is_some() || config.rendezvous.is_some() || config.roots.is_some()
+}
+
+pub(crate) fn assign_mesh_address_from_config(config: &Config, local_addr: std::net::Ipv6Addr) {
+    let peer_addrs: Vec<std::net::Ipv6Addr> = config
+        .peers
+        .iter()
+        .map(|p| crate::addr::node_addr(&p.public_key))
+        .collect();
+    let extra_v6_routes: Vec<(std::net::Ipv6Addr, u8)> = config
+        .peer_allowed_ips_v6
+        .values()
+        .flat_map(|v| v.iter().copied())
+        .collect();
+    assign_mesh_address(
+        &config.device,
+        local_addr,
+        &peer_addrs,
+        &extra_v6_routes,
+        should_install_mesh_prefix(config),
+    );
+}
+
+/// Best-effort: install `/128` host routes for `peer_addrs` and masked IPv6/IPv4
+/// `allowed_ips` routes on `device` from shard 0 only (used on hot-reload).
+pub(crate) fn install_peer_routes_if_shard0(
+    shard_id: usize,
+    device: &str,
+    peer_addrs: &[std::net::Ipv6Addr],
+    v6_routes: &[(std::net::Ipv6Addr, u8)],
+    v4_routes: &[(std::net::Ipv4Addr, u8)],
+) {
+    if shard_id == 0 && !device.is_empty() {
+        install_peer_routes(device, peer_addrs, v6_routes, v4_routes);
+    }
+}
+
+/// Best-effort: install `/128` host routes for `peer_addrs` and masked IPv6/IPv4
+/// `allowed_ips` routes on `device` (used both at startup and on hot-reload).
+pub(crate) fn install_peer_routes(
+    device: &str,
+    peer_addrs: &[std::net::Ipv6Addr],
+    v6_routes: &[(std::net::Ipv6Addr, u8)],
+    v4_routes: &[(std::net::Ipv4Addr, u8)],
+) {
+    for &peer_addr in peer_addrs {
+        let route_arg = format!("{peer_addr}/128");
+        match Command::new("ip")
+            .args(["-6", "route", "replace", &route_arg, "dev", device])
+            .status()
+        {
+            Ok(s) if s.success() => {}
+            Ok(s) => eprintln!("yipd: `ip -6 route replace {route_arg} dev {device}` exited {s}"),
+            Err(e) => eprintln!("yipd: could not run ip to add peer route {route_arg}: {e}"),
+        }
+    }
+    for &(net, prefix) in v6_routes {
+        let masked = mask_v6_net(net, prefix);
+        let route_arg = format!("{masked}/{prefix}");
+        match Command::new("ip")
+            .args(["-6", "route", "replace", &route_arg, "dev", device])
+            .status()
+        {
+            Ok(s) if s.success() => {}
+            Ok(s) => eprintln!("yipd: `ip -6 route replace {route_arg} dev {device}` exited {s}"),
+            Err(e) => eprintln!("yipd: could not run ip to add IPv6 route {route_arg}: {e}"),
+        }
+    }
+    for &(net, prefix) in v4_routes {
+        let masked = mask_v4_net(net, prefix);
+        let route_arg = format!("{masked}/{prefix}");
+        match Command::new("ip")
+            .args(["-4", "route", "replace", &route_arg, "dev", device])
+            .status()
+        {
+            Ok(s) if s.success() => {}
+            Ok(s) => eprintln!("yipd: `ip -4 route replace {route_arg} dev {device}` exited {s}"),
+            Err(e) => eprintln!("yipd: could not run ip to add IPv4 route {route_arg}: {e}"),
+        }
+    }
+}
+
+/// Best-effort: assign `local_addr/128` to `device` and install `/128` routes
+/// for each statically configured peer's cryptographic IPv6 address plus any
+/// static IPv6 `allowed_ips` prefixes over `device`, via the `ip` CLI.
+///
+/// Only installs a blanket `fd00::/8` route when `install_mesh_prefix` is true
+/// (dynamic mesh discovery via `cert`/`rendezvous`/`roots`), so static-peer
+/// deployments never hijack existing RFC 4193 ULA subnets on the host.
+pub(crate) fn assign_mesh_address(
+    device: &str,
+    local_addr: std::net::Ipv6Addr,
+    peer_addrs: &[std::net::Ipv6Addr],
+    v6_routes: &[(std::net::Ipv6Addr, u8)],
+    install_mesh_prefix: bool,
+) {
     let addr_arg = format!("{local_addr}/128");
     match Command::new("ip")
         .args(["-6", "addr", "add", &addr_arg, "dev", device])
@@ -613,15 +742,18 @@ pub(crate) fn assign_mesh_address(device: &str, local_addr: std::net::Ipv6Addr) 
         Ok(s) => eprintln!("yipd: `ip -6 addr add {addr_arg} dev {device}` exited {s}"),
         Err(e) => eprintln!("yipd: could not run ip to assign mesh address {addr_arg}: {e}"),
     }
-    let prefix_arg = format!("fd00::/{MESH_PREFIX_LEN}");
-    match Command::new("ip")
-        .args(["-6", "route", "add", &prefix_arg, "dev", device])
-        .status()
-    {
-        Ok(s) if s.success() => {}
-        Ok(s) => eprintln!("yipd: `ip -6 route add {prefix_arg} dev {device}` exited {s}"),
-        Err(e) => eprintln!("yipd: could not run ip to add mesh route {prefix_arg}: {e}"),
+    if install_mesh_prefix {
+        let prefix_arg = format!("fd00::/{MESH_PREFIX_LEN}");
+        match Command::new("ip")
+            .args(["-6", "route", "replace", &prefix_arg, "dev", device])
+            .status()
+        {
+            Ok(s) if s.success() => {}
+            Ok(s) => eprintln!("yipd: `ip -6 route replace {prefix_arg} dev {device}` exited {s}"),
+            Err(e) => eprintln!("yipd: could not run ip to add mesh route {prefix_arg}: {e}"),
+        }
     }
+    install_peer_routes(device, peer_addrs, v6_routes, &[]);
 }
 
 /// Best-effort: assign the node's configured/cert IPv4 address (`addr/prefix`)
@@ -643,7 +775,8 @@ pub(crate) fn assign_mesh_ipv4(
         }
     }
     for &(net, prefix) in routes {
-        let route_arg = format!("{net}/{prefix}");
+        let masked = mask_v4_net(net, prefix);
+        let route_arg = format!("{masked}/{prefix}");
         match Command::new("ip")
             .args(["-4", "route", "replace", &route_arg, "dev", device])
             .status()
@@ -758,5 +891,88 @@ device=interface_name_that_is_way_too_long_for_linux_ifnamsiz
         let config = Config::parse(config_text).expect("valid config syntax");
         let res = run(config);
         assert!(res.is_err(), "tunnel run must return Err on invalid device");
+    }
+
+    #[test]
+    fn mask_net_clears_host_bits_for_v4_and_v6() {
+        assert_eq!(
+            mask_v6_net(
+                "fdcd:edcb:d76f:1234:5678:9abc:def0:1234".parse().unwrap(),
+                48
+            ),
+            "fdcd:edcb:d76f::".parse::<std::net::Ipv6Addr>().unwrap()
+        );
+        assert_eq!(
+            mask_v6_net(
+                "fdcd:edcb:d76f:1234:5678:9abc:def0:1234".parse().unwrap(),
+                64
+            ),
+            "fdcd:edcb:d76f:1234::"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+        );
+        assert_eq!(
+            mask_v6_net("fdcd:edcb:d76f::2".parse().unwrap(), 128),
+            "fdcd:edcb:d76f::2".parse::<std::net::Ipv6Addr>().unwrap()
+        );
+        assert_eq!(
+            mask_v6_net("fdcd:edcb:d76f::2".parse().unwrap(), 0),
+            std::net::Ipv6Addr::UNSPECIFIED
+        );
+        assert_eq!(
+            mask_v4_net(std::net::Ipv4Addr::new(192, 168, 123, 55), 16),
+            std::net::Ipv4Addr::new(192, 168, 0, 0)
+        );
+        assert_eq!(
+            mask_v4_net(std::net::Ipv4Addr::new(192, 168, 1, 55), 24),
+            std::net::Ipv4Addr::new(192, 168, 1, 0)
+        );
+        assert_eq!(
+            mask_v4_net(std::net::Ipv4Addr::new(192, 168, 1, 55), 32),
+            std::net::Ipv4Addr::new(192, 168, 1, 55)
+        );
+        assert_eq!(
+            mask_v4_net(std::net::Ipv4Addr::new(192, 168, 1, 55), 0),
+            std::net::Ipv4Addr::UNSPECIFIED
+        );
+    }
+
+    #[test]
+    fn should_install_mesh_prefix_only_when_dynamic_mesh_enabled() {
+        let base = "\
+local_private=0101010101010101010101010101010101010101010101010101010101010101
+local_public=0202020202020202020202020202020202020202020202020202020202020202
+peer_public=0303030303030303030303030303030303030303030303030303030303030303
+peer_endpoint=127.0.0.1:51820
+listen=127.0.0.1:51821
+device=yip0
+";
+        let cfg = Config::parse(base).expect("valid static config");
+        assert!(!should_install_mesh_prefix(&cfg));
+
+        let with_rdv =
+            Config::parse(&format!("{base}rendezvous=127.0.0.1:443\n")).expect("valid rdv config");
+        assert!(should_install_mesh_prefix(&with_rdv));
+
+        let mut with_roots = cfg.clone();
+        with_roots.roots = Some(yip_membership::RootSet {
+            roots: Vec::new(),
+            version: 1,
+            ca_sig: [0u8; 64],
+        });
+        assert!(should_install_mesh_prefix(&with_roots));
+
+        let mut with_cert = cfg;
+        with_cert.cert = Some(yip_membership::Cert {
+            version: 1,
+            member_pubkey: [0u8; 32],
+            member_sign_pubkey: [0u8; 32],
+            network_id: [0u8; 16],
+            not_before: 0,
+            not_after: 1,
+            tags: Vec::new(),
+            ca_sig: [0u8; 64],
+        });
+        assert!(should_install_mesh_prefix(&with_cert));
     }
 }

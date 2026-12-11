@@ -419,8 +419,8 @@ If your responsibility is deploying, configuring, monitoring, and maintaining se
    - This ensures outbound tunnel traffic traverses corporate firewalls, hotel captive portals, and restrictive ISP filters that block non-standard UDP ports.
 4. **Path MTU Sizing to Eliminate Black Holes:**
    - Read [06-troubleshooting.md#symptom-4-packet-loss-tcp-stalls-or-path-mtu-blackholing](06-troubleshooting.md#symptom-4-packet-loss-tcp-stalls-or-path-mtu-blackholing).
-   - Standard Ethernet networks require an overlay MTU of **1,420 bytes** (accounting for 80 bytes of encryption and FEC framing overhead).
-   - For mobile cellular links, satellite connections, or PPPoE uplinks, clamp interface MTU to **1,280 bytes** to prevent Path MTU Discovery (PMTUD) packet drops.
+   - Standard 1,500-byte Ethernet networks use the default overlay MTU of **1,400 bytes** (accounting for the exact fixed **100-byte** IPv6 raw-UDP overhead; **1,420 bytes** over IPv4-only with **80-byte** overhead).
+   - For 1,492-byte PPPoE uplinks, set `mtu = 1392` (IPv6) or `1412` (IPv4); for cellular or heavily encapsulated underlays, clamp MTU to **1,280 bytes** to prevent Path MTU Discovery (PMTUD) packet drops.
 
 ### Pathway 2: For Protocol and Systems Developers
 

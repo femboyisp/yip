@@ -303,8 +303,10 @@ pub struct Config {
     pub node_ipv4: Option<(std::net::Ipv4Addr, u8)>,
     /// Optional IPv4 CIDRs advertised by this node in its signed certificate.
     pub advertise_routes_v4: Vec<(std::net::Ipv4Addr, u8)>,
-    /// Static per-peer allowed IPv4 CIDRs (`allowed_ips` inside `[peer]` blocks).
+    /// Static per-peer allowed IPv4 CIDRs (`allowed_ips` / `allowed_ips_v4` inside `[peer]` blocks).
     pub peer_allowed_ips: std::collections::HashMap<[u8; 32], Vec<(std::net::Ipv4Addr, u8)>>,
+    /// Static per-peer allowed IPv6 CIDRs (`allowed_ips` / `allowed_ips_v6` inside `[peer]` blocks).
+    pub peer_allowed_ips_v6: std::collections::HashMap<[u8; 32], Vec<(std::net::Ipv6Addr, u8)>>,
 }
 
 /// Parse an IPv4 CIDR string (`10.99.0.1/24` or `10.99.0.1`, defaulting to `/32`).
@@ -357,6 +359,85 @@ pub(crate) fn parse_ipv4_cidr_list(raw: &str) -> io::Result<Vec<(std::net::Ipv4A
         out.push(parse_ipv4_cidr(clean)?);
     }
     Ok(out)
+}
+
+/// Parse an IPv6 CIDR string (`fdcd:edcb:d76f::/64` or bare `fdcd:edcb:d76f::2` -> `/128`).
+pub(crate) fn parse_ipv6_cidr(raw: &str) -> io::Result<(std::net::Ipv6Addr, u8)> {
+    let clean = raw.trim().trim_matches(&['"', '\''][..]).trim();
+    if let Some((ip_str, prefix_str)) = clean.split_once('/') {
+        let ip: std::net::Ipv6Addr = ip_str.trim().parse().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid IPv6 address '{ip_str}': {e}"),
+            )
+        })?;
+        let prefix: u8 = prefix_str.trim().parse().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid IPv6 prefix '{prefix_str}': {e}"),
+            )
+        })?;
+        if prefix > 128 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("IPv6 prefix length {prefix} exceeds 128"),
+            ));
+        }
+        Ok((ip, prefix))
+    } else {
+        let ip: std::net::Ipv6Addr = clean.parse().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid IPv6 address '{clean}': {e}"),
+            )
+        })?;
+        Ok((ip, 128))
+    }
+}
+
+/// Parse a comma-separated or bracketed list of IPv6 CIDRs.
+pub(crate) fn parse_ipv6_cidr_list(raw: &str) -> io::Result<Vec<(std::net::Ipv6Addr, u8)>> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let mut out = Vec::new();
+    for item in inner.split(',') {
+        let clean = item.trim().trim_matches(&['"', '\''][..]).trim();
+        if clean.is_empty() {
+            continue;
+        }
+        out.push(parse_ipv6_cidr(clean)?);
+    }
+    Ok(out)
+}
+
+pub(crate) type Ipv4Cidr = (std::net::Ipv4Addr, u8);
+pub(crate) type Ipv6Cidr = (std::net::Ipv6Addr, u8);
+
+/// Parse a mixed comma-separated or bracketed list of IPv4 and IPv6 CIDRs.
+pub(crate) fn parse_mixed_cidr_list(raw: &str) -> io::Result<(Vec<Ipv4Cidr>, Vec<Ipv6Cidr>)> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for item in inner.split(',') {
+        let clean = item.trim().trim_matches(&['"', '\''][..]).trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let ip_part = clean.split_once('/').map_or(clean, |(ip, _)| ip).trim();
+        if ip_part.contains(':') {
+            v6.push(parse_ipv6_cidr(clean)?);
+        } else {
+            v4.push(parse_ipv4_cidr(clean)?);
+        }
+    }
+    Ok((v4, v6))
 }
 
 // ── hex decode helper ─────────────────────────────────────────────────────────
@@ -858,9 +939,14 @@ impl Config {
         let mut node_ipv4: Option<(std::net::Ipv4Addr, u8)> = None;
         let mut advertise_routes_v4: Vec<(std::net::Ipv4Addr, u8)> = Vec::new();
         let mut cur_allowed_ips: Vec<(std::net::Ipv4Addr, u8)> = Vec::new();
+        let mut cur_allowed_ips_v6: Vec<(std::net::Ipv6Addr, u8)> = Vec::new();
         let mut peer_allowed_ips: std::collections::HashMap<
             [u8; 32],
             Vec<(std::net::Ipv4Addr, u8)>,
+        > = std::collections::HashMap::new();
+        let mut peer_allowed_ips_v6: std::collections::HashMap<
+            [u8; 32],
+            Vec<(std::net::Ipv6Addr, u8)>,
         > = std::collections::HashMap::new();
 
         for line in text.lines() {
@@ -878,15 +964,23 @@ impl Config {
                             .or_default()
                             .append(&mut cur_allowed_ips);
                     }
+                    if !cur_allowed_ips_v6.is_empty() {
+                        peer_allowed_ips_v6
+                            .entry(pk)
+                            .or_default()
+                            .append(&mut cur_allowed_ips_v6);
+                    }
                 }
                 cur_allowed_ips.clear();
+                cur_allowed_ips_v6.clear();
                 flush_peer_block(cur_pk, cur_ep, cur_alias, cur_kem, cur_pq_pk, &mut peers)?;
                 cur_pk = None;
                 cur_ep = None;
                 cur_alias = None;
                 cur_kem = None;
                 cur_pq_pk = None;
-                in_peer_block = line.eq_ignore_ascii_case("[peer]");
+                in_peer_block =
+                    line.eq_ignore_ascii_case("[peer]") || line.eq_ignore_ascii_case("[[peer]]");
                 continue;
             }
 
@@ -1310,14 +1404,37 @@ impl Config {
                 "advertise_routes" | "advertise_routes_v4" => {
                     advertise_routes_v4.extend(parse_ipv4_cidr_list(val)?);
                 }
-                "allowed_ips" | "allowed_ips_v4" => {
+                "allowed_ips" => {
+                    let (v4, v6) = parse_mixed_cidr_list(val)?;
+                    if in_peer_block || cur_pk.is_some() {
+                        cur_allowed_ips.extend(v4);
+                        cur_allowed_ips_v6.extend(v6);
+                    } else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "allowed_ips must be specified inside a [peer] block",
+                        ));
+                    }
+                }
+                "allowed_ips_v4" => {
                     let parsed = parse_ipv4_cidr_list(val)?;
                     if in_peer_block || cur_pk.is_some() {
                         cur_allowed_ips.extend(parsed);
                     } else {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            "allowed_ips must be specified inside a [peer] block",
+                            "allowed_ips_v4 must be specified inside a [peer] block",
+                        ));
+                    }
+                }
+                "allowed_ips_v6" => {
+                    let parsed = parse_ipv6_cidr_list(val)?;
+                    if in_peer_block || cur_pk.is_some() {
+                        cur_allowed_ips_v6.extend(parsed);
+                    } else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "allowed_ips_v6 must be specified inside a [peer] block",
                         ));
                     }
                 }
@@ -1338,6 +1455,12 @@ impl Config {
                     .entry(pk)
                     .or_default()
                     .append(&mut cur_allowed_ips);
+            }
+            if !cur_allowed_ips_v6.is_empty() {
+                peer_allowed_ips_v6
+                    .entry(pk)
+                    .or_default()
+                    .append(&mut cur_allowed_ips_v6);
             }
         }
         flush_peer_block(cur_pk, cur_ep, cur_alias, cur_kem, cur_pq_pk, &mut peers)?;
@@ -1628,6 +1751,7 @@ impl Config {
             node_ipv4,
             advertise_routes_v4,
             peer_allowed_ips,
+            peer_allowed_ips_v6,
         })
     }
 }
@@ -3575,6 +3699,61 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
 
         let bad_prefix = format!("{base}ipv4=10.99.0.1/33\n");
         assert!(Config::parse(&bad_prefix).is_err());
+    }
+
+    #[test]
+    fn test_config_ipv6_and_mixed_peer_allowed_ips() {
+        let base = "device=yip0\nlisten=0.0.0.0:51820\nlocal_private=1111111111111111111111111111111111111111111111111111111111111111\nlocal_public=1212121212121212121212121212121212121212121212121212121212121212\n";
+        let pk1_hex = "2222222222222222222222222222222222222222222222222222222222222222";
+        let pk2_hex = "3333333333333333333333333333333333333333333333333333333333333333";
+        let text = format!(
+            "{base}\
+             [peer]\n\
+             allowed_ips=['fdcd:edcb:d76f::/64', \"fdcc:c99d:b6cf::/48\", \"10.99.0.2/32\", \"\"]\n\
+             allowed_ips_v4=10.99.0.3/32\n\
+             public_key={pk1_hex}\n\
+             endpoint=127.0.0.1:51821\n\
+             [[peer]]\n\
+             allowed_ips_v6=fdcd:edcb:d76f::2/128,::/0\n\
+             public_key={pk2_hex}\n\
+             endpoint=127.0.0.1:51822\n"
+        );
+        let cfg = Config::parse(&text).expect("parse mixed v4+v6 allowed_ips");
+        let pk1 = [0x22u8; 32];
+        let pk2 = [0x33u8; 32];
+        assert_eq!(
+            cfg.peer_allowed_ips.get(&pk1),
+            Some(&vec![
+                (std::net::Ipv4Addr::new(10, 99, 0, 2), 32),
+                (std::net::Ipv4Addr::new(10, 99, 0, 3), 32),
+            ])
+        );
+        assert_eq!(
+            cfg.peer_allowed_ips_v6.get(&pk1),
+            Some(&vec![
+                ("fdcd:edcb:d76f::".parse().unwrap(), 64),
+                ("fdcc:c99d:b6cf::".parse().unwrap(), 48),
+            ])
+        );
+        assert_eq!(
+            cfg.peer_allowed_ips_v6.get(&pk2),
+            Some(&vec![
+                ("fdcd:edcb:d76f::2".parse().unwrap(), 128),
+                ("::".parse().unwrap(), 0),
+            ])
+        );
+        // Bare IPv6 without /prefix defaults to /128.
+        assert_eq!(
+            parse_ipv6_cidr("fdcd:edcb:d76f::9").unwrap(),
+            ("fdcd:edcb:d76f::9".parse().unwrap(), 128)
+        );
+
+        let bad_v6_prefix =
+            format!("{base}[peer]\npublic_key={pk1_hex}\nallowed_ips=fdcd:edcb:d76f::/129\n");
+        assert!(Config::parse(&bad_v6_prefix).is_err());
+
+        let outside_peer = format!("{base}allowed_ips_v6=fdcd:edcb:d76f::/64\n");
+        assert!(Config::parse(&outside_peer).is_err());
     }
 
     #[test]

@@ -6221,4 +6221,58 @@ mod tests {
             _ => panic!("expected TunWriteBatch for [held, later_same_len]"),
         }
     }
+
+    #[test]
+    fn fixed_wire_overhead_is_exactly_80b_ipv4_and_100b_ipv6() {
+        use crate::tunnel::{
+            DEFAULT_TUN_MTU, IPV4_WIRE_OVERHEAD, IPV6_WIRE_OVERHEAD, RAW_UDP_PAYLOAD_OVERHEAD,
+        };
+        use yip_io::poll::Dispatch;
+
+        // Exact framing math:
+        //   1 (PacketType) + 15 (yip-wire HEADER_LEN) + 8 (wire_counter)
+        // + 4 (object_size) + 16 (AEAD tag) + 8 (yip-wire TAG_LEN) = 52 B UDP payload overhead.
+        assert_eq!(RAW_UDP_PAYLOAD_OVERHEAD, 52);
+        assert_eq!(
+            1 + yip_wire::HEADER_LEN + 8 + 4 + 16 + yip_wire::TAG_LEN,
+            RAW_UDP_PAYLOAD_OVERHEAD
+        );
+        assert_eq!(IPV4_WIRE_OVERHEAD, 80);
+        assert_eq!(IPV6_WIRE_OVERHEAD, 100);
+        assert_eq!(DEFAULT_TUN_MTU as usize + IPV6_WIRE_OVERHEAD, 1500);
+
+        // Obfuscation replaces the 1 B PacketType with MIN_ENVELOPE (11 B): +10 B minimum.
+        assert_eq!(yip_obf::MIN_ENVELOPE, 11);
+        assert_eq!(IPV4_WIRE_OVERHEAD + (yip_obf::MIN_ENVELOPE - 1), 90);
+        assert_eq!(IPV6_WIRE_OVERHEAD + (yip_obf::MIN_ENVELOPE - 1), 110);
+
+        for (mtu, expected_ipv6_outer) in [(1400usize, 1500usize), (1392usize, 1492usize)] {
+            let (mut a, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+            a.transport
+                .set_symbol_size(u16::try_from(mtu + 48).unwrap());
+
+            // Minimal valid IPv6 packet of exact length `mtu`.
+            let mut inner = vec![0u8; mtu];
+            inner[0] = 0x60; // IPv6 version 6
+            let payload_len = u16::try_from(mtu - 40).unwrap();
+            inner[4..6].copy_from_slice(&payload_len.to_be_bytes());
+            inner[6] = 58; // ICMPv6
+
+            let mut out = Vec::new();
+            <DataPlane as Dispatch>::on_tun(&mut a, &inner, 1_000, &mut out);
+            assert!(
+                !out.is_empty(),
+                "on_tun must emit at least the K=1 source datagram"
+            );
+
+            let udp_payload_len = out[0].bytes.len();
+            assert_eq!(
+                udp_payload_len,
+                mtu + RAW_UDP_PAYLOAD_OVERHEAD,
+                "K=1 raw UDP payload overhead must be exactly 52 B for mtu={mtu}"
+            );
+            assert_eq!(20 + 8 + udp_payload_len, mtu + IPV4_WIRE_OVERHEAD);
+            assert_eq!(40 + 8 + udp_payload_len, expected_ipv6_outer);
+        }
+    }
 }

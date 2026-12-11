@@ -371,6 +371,9 @@ exclude_re = [
     "bin/yipd/src/peer_manager/mod\\.rs:.*replace (== with !=|\\|\\| with &&) in PeerManager::is_shard0_control_datagram",
     "bin/yipd/src/peer_manager/mod\\.rs:.*replace match guard p\\.pubkey == peer_pk with false in <impl Dispatch for PeerManager>::on_udp_batch_item",
     "crates/yip-io/src/pipeline/run\\.rs:.*replace == with != in TunOut::try_put",
+    # 51. Best-effort `Command::new("ip")` kernel address/route helpers in tunnel.rs:
+    #     unobservable in unprivileged unit tests (covered by privileged netns tests).
+    "bin/yipd/src/tunnel\\.rs:.*(in |replace )(assign_mesh_address_from_config|assign_mesh_address|assign_mesh_ipv4|install_peer_routes|install_peer_routes_if_shard0)",
 ]
 
 skip_calls = ["reserve"]
