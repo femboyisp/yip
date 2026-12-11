@@ -5,7 +5,252 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+### Added
+- **Data-Plane Copy, Allocation, and Hash-Lookup Trimming (`bin/yipd`, `crates/yip-transport`, `crates/yip-wire`, #362).**
+  - Eliminated per-packet `Vec` heap allocation and free on RX by writing single-packet TUN frames directly into `PeerManager::tun_scratch` via `EpochSet::inbound_open_into` and `inbound_preopened_single_symbol_into`.
+  - Added a zero-copy in-order RX fast path in `DataPlane` bypassing `tun_drained[0]`, and a zero-allocation, zero-copy `K == 1` FEC receive fast path (`FecReassembler::push_zero_copy` / `Transport::decode_zero_copy`).
+  - Added `Codec::frame_in_place` so both `pipeline = on` and `pipeline = off` seal and frame directly into the egress datagram buffer without an intermediate `wire_payload_scratch` copy.
+  - Replaced `std::collections::HashMap` (`DefaultHasher`) on hot internal tables (`Transport::reassemblers` → `[Option<FecReassembler>; 4]`, `FlowTable::map` and `PeerManager::{by_addr, by_node, endpoint_index}` → `FxHashMap`).
+- **Threaded Data Plane (`bin/yipd`, `crates/yip-io`, `crates/yip-transport`, `crates/yip-wire`, #360, #364, #365).**
+  - `pipeline = auto` (now the default — zero config needed) and `pipeline = on` run the raw-UDP data plane as a threaded pipeline with dedicated UDP/TUN reader and writer threads and `pipeline_workers` worker threads offloading per-packet AEAD seal/open, single-symbol FEC, and wire framing/deframing.
+  - Only a raw-UDP, epoll, single-shard daemon uses it. With `obf_psk`, cover traffic, `traffic_defense` (preset, cover, jitter, or DAITA), a rendezvous (relay, hole punching), mesh membership (`cert`), QUIC or TLS, io_uring or several shards, `yipd` falls back cleanly to the single-thread loop.
+  - Hot-path optimizations: thread-local compact `FecScratchArena`, inline small-batch (`<= 4` packets) fast path on `Ordered`, adaptive spin before `poll(2)` in `Waker::wait`, zero-alloc borrowed inbound frame parsing (`BorrowedSymbolParts`), zero-copy single-symbol outbound sealing with canonical `CODEC_RS_V1` `payload_id`, clean-link `RetxBuffer` bypass past warmup, and bounded `Batch::spare` per slot.
+  - The UDP writer paces itself (`1.75×` its measured rate, `350,000 pps` floor, idle-gap rate preservation, spin for sub-50 µs waits, and `BATCH_PACKETS` chunking) so bursts fit a veth receiver's backlog at default `net.core.netdev_max_backlog`.
+  - `flush_tx` (`partition_fate_safe`) now groups only contiguous same-destination, same-length runs in `O(N)` so wire order is never perturbed across mixed packet sizes (#364).
+  - Bounded the inbound feedback queue, enforced the `InOrder` slot window limit, added `OVERSIZED_TUN_DROPS` telemetry (#365), added `pipeline_on_carries_a_tunnel` to privileged integration CI, and added the `pipeline-vs-poll` A/B benchmark (`crates/yip-bench/tests/run-pipeline-compare.sh`).
+- **Multi-Shard Support for Obfuscation, Rendezvous, and Mesh (`bin/yipd`, #368, #314).**
+  - `shards > 1` now works alongside `obf_psk` (including `SteeredData` session unmasking), `rendezvous` relay/punching, and `cert` mesh membership by isolating rendezvous and membership state to shard 0 and forwarding control datagrams cleanly.
+  - `shards` now defaults to `auto` (`min(CPUs, 8)` for multi-peer or `cert` mesh configs; `1` for single-peer configs so `pipeline = auto` engages), and `crypto_workers` is automatically zeroed when `shards > 1`.
+- **Versioned Control Protocol (`yip-proto`, `yipd`, #369).** Clients can open with `{"cmd":"hello","min_version":1,"max_version":1}` and get the newest version both sides speak; with none in common they get an `unsupported_version` error and the connection stays open. Every error now carries a `code` (`unknown_command`, `invalid_request`, `forbidden`, ...), so clients don't parse messages. From version 1 no request field names a filesystem path: `reload` re-reads the daemon's own config and split-tunnel `apps` are names. Connections without `hello` keep the old behaviour. The framing stays JSON lines; see "The control protocol" in `docs/02-configuration.md`.
+- **Telemetry Subscription on the Control Socket (`yip-proto`, `yipd`, #369).** A version-1 client sends `{"cmd":"subscribe","interval_ms":1000}` and gets a frame at once and then every interval (100 ms to an hour): the `get_metrics` counters (traffic, drops, FEC, DAITA, crypto) and, unless `"peers":false`, each peer's state, RTT, traffic and FEC recoveries, numbered by `seq`. Replies to other commands interleave; `unsubscribe` or closing the connection stops it. Each frame is built on the connection's thread from counters and per-peer statistics the daemon already keeps (refreshed every 500 ms), so subscribers add no work to the packet path. Per-peer stats travel apart from the counters: serialized once per refresh for every subscriber, and sent only when refreshed, so a 5,000-peer mesh does not resend its peer list in every frame. Clients no longer need to poll.
+- **Idle Key Ratchet (`crates/yip-crypto`, `bin/yipd`, #400).**
+  - Both sides step their data keys and control/gossip keys on the epoch clock, every 96-120 s per session. Each step is a one-way BLAKE3 hash of the key. The old key is kept 15 s for reordered packets, then zeroized. Bit 63 of the AEAD counter carries the step's low bit.
+  - With a peer running this version, every key a session uses, idle or not, is now replaced within about 120 s of its last use. Before, an idle session kept its keys until the next full handshake, up to 10 minutes. The handshake still runs within 120 s of data, or every ~10 minutes while idle, and is what recovers a session after a key compromise. The ratchet gives forward secrecy only.
+  - The first control step mixes in that direction's step-0 data key, so from step 1 on no gossip key is reachable from the long-lived `auth_key`. Gossip sent in an epoch's first step stays recoverable from `auth_key`. The header-protection, coverage-auth and obfuscation keys are not ratcheted.
+  - Each epoch both sides exchange a 3-byte `Capabilities` control frame. While idle it replaces keepalives, so idle sessions send no extra datagrams. Older peers, including the Android `yip_core` engine, drop it, never step, and keep working. Their keys last until the next full handshake, as before. They log the frame as a malformed control frame, about 4 times per epoch.
+  - The step clock counts time suspended (`CLOCK_BOOTTIME` on Linux), so a laptop that sleeps stays in step with its peer. If the clocks still fall out of line, three failed opens over two seconds force a new handshake: once per epoch, and at most once every 120 s per peer.
+  - A cipher's key is overwritten in place when the cipher is dropped, including ring's copy inside `LessSafeKey`.
+  - Until a peer's capability is known, a packet that fails under the current key is tried under the step the clock allows. That step's key is derived once and reused, so spoofed packets cost one AEAD each, not a hash chain. When such a packet opens under the step before the clock's, that step's key is kept for its remaining packets.
+  - A packet checks its key step with one comparison until the next step boundary or the end of the 15 s grace.
+
+- **One Rendezvous Server for Many Networks (`crates/yip-rendezvous`, `bin/yip-rendezvous`, #382).**
+  - `--roots-dir <dir>` loads one `<network-id-hex32>.roots` file per network (the `--roots` format). Each `RegisterSigned` is checked against the roots of the network its CA-signed certificate names.
+  - Lookups and relays, over UDP and the TLS front, only reach members of the requester's own network; a source with no live registration cannot look up a mesh member. A single-network `--roots` server answers unregistered lookups as before.
+  - The directory is rescanned every 10 s: new and changed files apply, a deleted file removes its network, evicts its members and closes their TLS tunnels, and a file that fails to parse keeps the previous roots.
+  - Registrations and TLS tunnels are kept per network, so a node id certified by another network's CA, or claimed by an unsigned `Register`, never displaces or receives a member's traffic.
+  - `--allow-unsigned` can be combined with `--roots-dir`; unsigned and signed registrations never see each other.
+  - `RendezvousServer::new_multi_network`, `set_network_roots`, `remove_network`, `is_rooted`, `network_ids` and `network_roots` are new; `roots_cfg` is deprecated.
+
+- **Rendezvous Limits and Sizing for Small Relays (`crates/yip-rendezvous`, `bin/yip-rendezvous`, `crates/yip-membership`, #385).**
+  - `--max-registrations`, `--max-peers-per-network` (default 8,192), `--max-unsigned` and `--max-networks` (default 100,000). Each refuses only new node ids or networks. A network at its quota can no longer stop other networks' members from registering.
+  - `--roots-dir` rescans are incremental. An unchanged directory costs one `stat` (a few µs at 100,000 networks), and only files whose size, mtime or inode changed are re-read. A full re-`stat` every 6th scan catches edits that skip the rename.
+  - A refresh carrying the certificate the relay already verified under the network's current roots checks one signature instead of two. Measured at about 24,000 refreshes per second per core, up from 10,000, or about 480,000 nodes per core at yipd's 20 s refresh.
+  - `sweep` gives memory back after a burst. Signed records are stored boxed, so unsigned registrations stay small.
+  - `crates/yip-bench/examples/rendezvous_scale` measures all of this. The new `rendezvous-scale` workflow gates every PR on it, pinned to one CPU with 100,000 networks and 65,000 registrations: memory per network and per registration, no re-reads on an unchanged rescan, a throughput floor and peak RSS. A nightly run goes to 1M registrations.
+  - New API: `Limits`, `RendezvousServer::with_limits`, `registrations_in`, `yip_rendezvous::roots_dir`, `Record::verify_with_known_cert` and `cert::check_cert_fields`. `set_network_roots` now returns whether the network was added.
+
+- **Jittered Idle Keepalives (`bin/yipd`).** With obfuscation on, an idle session's keepalives are now 20-25 s apart, drawn afresh after each one, instead of exactly every 25 s, so they carry no fixed period for traffic analysis to match. They never go past 25 s, to stay inside common 30 s NAT timeouts. Without obfuscation they stay exactly 25 s apart.
+
 ### Changed
+- **Control Socket Follow-ups (`yip-proto`, `yipd`, `yip-io`, #413).**
+  - **Breaking for `yip-proto` users:** `ControlResponse::Err` carries `code` and `supported`, and `ErrorCode` is now `#[non_exhaustive]`: match it with a `_` arm. The next crates.io release of `yip-proto` is 0.3.0. `yip_proto::control::COMMAND_NAMES` lists every command's wire name.
+  - Role names resolve through the system's user and group databases (NSS on glibc; on the musl release builds `/etc/passwd`, `/etc/group` and nscd), so LDAP and SSSD accounts work where those reach them in `control_read`/`control_operate`/`control_admin`.
+  - `reload` compares the roles once resolved: reordering entries, repeating one or naming a group by its gid no longer fails the reload. Setting the same `control_*` key twice is a config error instead of the last line winning.
+  - `subscribe` before `hello` answers `unsupported_version`, not `invalid_request`. Unknown commands are found by name, not by matching the JSON decoder's message.
+  - `yipctl reload CONFIG_FILE` warns that the file argument is deprecated and owner-only.
+  - The control socket is checked to still be the socket yipd bound, without following symlinks, before it is chowned and chmodded.
+  - Telemetry frames are written straight from the shared snapshot and peer list, with no per-subscriber copy.
+- **Smaller Replay Windows per Session (`crates/yip-crypto`, #390).** Each of a session's 840 replay-window classes now keeps its 64-byte bitmap in place instead of in its own allocation. A session's replay state drops from 161,280 to 107,520 bytes plus 840 fewer allocations (at least 270 MB less across 5,000 single-epoch sessions), with every class still on its own cache lines and replay checks unchanged. `ReplayWindow::heap_bytes` and `SharedReplay::heap_bytes` report the size.
+- **Replay Windows Sized to the Peer's Shards (`crates/yip-crypto`, `crates/yip-transport`, `bin/yipd`, #390).**
+  - `Capabilities` now carries the sender's shard count (1-15) in the high four bits of its flags byte. The frame stays three bytes: a version without the count ignores those bits and still reads the ratchet flags, and older versions drop the frame as before.
+  - A rekey sizes the next epoch's replay windows for the count the peer said: one window per sender shard instead of 840 classes. A single-shard peer's session takes 1,152 bytes while idle and 16,512 once busy, against 107,520. At 5,000 idle single-shard peers that is about 6 MB instead of about 540 MB, from each session's first rekey on (an idle session's first epoch keeps the full layout for up to 10 minutes).
+  - Each window starts at 1 KB (8,192 counters) and grows to 16 KB (131,072 counters) just before it would first reuse a slot, while it still holds every counter it accepted, so growing never lets a replay through.
+  - A session's first epoch, and every epoch with a peer that never says its count, keep the 840-class layout. A count that disagrees with the sizing forces a rekey, at most once a ratchet interval; until then a wrong count only drops a slow shard's packets as too old and never accepts one twice.
+
+### Security
+
+- **Control Socket Roles: Read, Operate, Admin (`yipd`, `yip-proto`, packaging, #369, #411).** Every connection's credentials are checked (`SO_PEERCRED`, supplementary groups via `SO_PEERGROUPS`) and each command needs a role: `read` (status, peers, metrics, ...), `operate` (FEC, DAITA and split-tunnel settings, ping, trace) or `admin` (peers, tickets, transports, rekey, XDP mode, reload). Root and the daemon's user hold all three; by default the `yip` group reads, `yip-operators` operates and nobody else administers, and `control_read` / `control_operate` / `control_admin` in the config change that (`user:`, `group:`, `uid:`, `gid:`). Anyone with no role is refused, reads included (previously any user who could connect could read status). Only root and the daemon's user may name files for the daemon to open, whatever their role. The packages create both groups (Alpine on upgrade too); with `yip` the socket is `0660 root:yip`, without it `0600`, and the systemd unit and NixOS module now grant `CAP_CHOWN` so the daemon can give it to the group. A missing group or failed chown is logged and leaves the socket owner-only (`0600`, even with `YIP_CONTROL_SOCKET_MODE` set), and the socket is created under a `0177` umask so it is never wider than that, even before its mode is set. Connections are capped at 64, with 8 kept for root and the daemon's user and 8 for the operate and admin roles, and at most 16 per other user. `reload` refuses to change the roles (restart required).
+
+### Fixed
+- **Ignore Unspecified and Port-0 Signed Endpoints (`bin/yipd`, `bin/yipd/tests`).** Filtered `!ep.ip().is_unspecified() && ep.port() != 0` when ingesting peer `Record::endpoints` in `PeerManager::on_rdv` (`PeerCandidate`) and `admit_member`, preventing nodes listening on `0.0.0.0:443` from causing peers to probe `0.0.0.0:443` (looping their own `HandshakeInit` back to themselves and escalating to the relay). Also pinned `shards=1` in `lib-signed-rdv.sh`'s `emit_signed_node_cfg` so single-peer `poll`/`uring` netns tests exercise `PollDriver`/`UringDriver` directly.
+- **OpenWrt package builds survive a flaky mirror (`packaging/openwrt`).** The SDK download from downloads.openwrt.org sometimes answers 503 or stalls, which failed the release workflow after 40+ minutes. `wget` now times out reads after 60 s, retries 429/5xx and resumes; the SDK setup itself is retried up to 3 times from a clean directory.
+- **Dependencies: `serde` 1.0.229 was yanked.** Moved `serde`, `serde_core` and `serde_derive` to 1.0.230 so `cargo deny` passes again.
+- **An Unsigned Refresh Keeps the Registration's Reply Address (`crates/yip-rendezvous`, #412).** On a server run with `--allow-unsigned`, a `Register` with a higher counter forged from a client's address moved the server address its relayed packets and punch hints were sent from (#394), so the client's NAT dropped them. An unsigned refresh now keeps the live registration's address; only a new or lapsed registration, or a signed one, sets it.
+- **`yip-rendezvous` Answers From the Address It Was Sent To (`bin/yip-rendezvous`, `crates/yip-io`, #394).** Bound to `0.0.0.0` on a host with several addresses, the server replied from whichever address the kernel chose for the route back, so a client behind NAT that targeted another one dropped every reply and stayed in `handshaking`. On Linux the server now reads each datagram's destination (`IP_PKTINFO` / `IPV6_RECVPKTINFO`, in the new `yip_io::pktinfo`) and sends replies from it; a relayed packet or punch hint for another client goes from the address that client registered on. Only an accepted registration records that address, so a spoofed datagram cannot redirect another client's traffic; if the address has since been removed, the kernel picks the source instead. Single-homed servers are unaffected. `run-netns-relay.sh` gains `RDV_TARGET=far` (each peer targets the server's other address behind a NAT-like filter), now run in CI.
+- **Packaged `yip-rendezvous` Explains How to Start It (`contrib`, `packaging`, `nix`, `bin/yip-rendezvous`, #355).** Since 0.2.1 the server needs a registration mode, which no package supplied, so enabling the packaged service always failed. deb, rpm and Arch now ship `/etc/default/yip-rendezvous` and Alpine `/etc/conf.d/yip-rendezvous` (kept across upgrades), with the signed (`--roots` + `--network-id`, recommended) and unsigned (`--allow-unsigned`) choices commented out: the admin uncomments one. Until then the server exits with status 2 and its message names these files. The OpenWrt config gains the same commented choices, the NixOS module refuses to build without one and no longer restarts on exit status 2, and the OpenRC script keeps its default `--listen-udp` when `YIP_RENDEZVOUS_ARGS` is set.
+- **High-RTT Benchmark Failed on "Connection refused" (`crates/yip-bench`).** The sweep started the iperf3 client a fixed 0.5 s after the server, which was once too short. It now waits until the server listens. For each bad run (a stall, or no result) the CI job also keeps the inner TCP's state sampled every 200 ms, the iperf3 output and both yipd logs in its artifact, so a rare stall comes with evidence.
+- **A Peer Behind NAT Never Reconnected After Its Session Was Dropped (`bin/yipd`, #395).**
+  - Dropping a session (a revoked or expired certificate at rekey, the certificate liveness sweep, or peer removal) returned the peer to idle but left its path state marked as committed to the old path. Neither the next packet to the peer nor the rendezvous pass then started another lookup, punch or handshake, so a rendezvous-only peer stayed unreachable until restart.
+  - Dropping a session now resets the path state. In a test with each peer behind a real NAT, a dropped session answers again in milliseconds instead of never.
+- **The Host's Link-Local Traffic Was Sent Through the Tunnel (`bin/yipd`, #392).**
+  - In L3 mode, packets the host addresses to its own link went to the peer as data: IPv6 router solicitations, multicast listener reports, mDNS, and link-local unicast. Sessions on a normal machine therefore never went idle, so idle feedback suppression, idle tick skipping and idle rekey timing never applied. Every peer also received the host's mDNS names and service announcements.
+  - Packets to `fe80::/10`, to interface- or link-scoped IPv6 multicast (`ff00::/16` to `ff02::/16`), to `169.254.0.0/16`, to `224.0.0.0/24` and to `255.255.255.255` are now dropped at the TUN and counted in `yip_tun_link_scoped_dropped_total`. Mesh unicast and wider multicast scopes are unchanged. L2 (TAP) mode carries the whole link, so nothing is filtered there.
+  - In a test with each peer behind a real NAT, an idle 5-minute pause sent about 170 datagrams through the NAT instead of about 820.
+  - A peer configured with only a direct endpoint now handshakes when the first real packet needs it, as with WireGuard. Before, the router solicitation the kernel sends when `yip0` comes up started that handshake at startup by accident.
+- **About 1.9 MB of Memory per Peer Session (`bin/yipd`, `crates/yip-transport`).**
+  - Every established session preallocated worst-case buffers whether or not it carried traffic:
+    - a 256-shard FEC scratch arena (about 1 MB per encoder);
+    - a 32,768-entry sent log;
+    - 64 drain buffers of 2 KB each;
+    - a 4,096-entry RTT history;
+    - the reorder buffer's packet pool and slot queues;
+    - an L2 MAC table, even in L3 mode.
+  - They are now reserved on first use: the sent log and RTT history on the first send, the drain buffers on the first receive, and the reorder buffers on the first TCP packet. The FEC arena grows to what is actually encoded, and the MAC table grows as it learns. Idle peers hold none of it, and active sessions stay allocation-free after their first packets.
+  - Measured with the new `bin/yipd/examples/mesh_scale`: about 200 KB RSS (about 100 KB of heap) per established session, down from about 1.9 MB. That is roughly 1 GB instead of 9.5 GB for a node with 5,000 peers.
+  - The `mesh-scale` workflow runs it on every yipd PR (2,000 peers, one CPU), and nightly at 5,000 peers.
+  - CPU scaling with peer count is tracked in #388.
+- **Per-Peer CPU and Handshake Stalls on Large Meshes (`bin/yipd`, `crates/yip-obf`, #388).**
+  - Idle sessions no longer send loss feedback every 30 ms forever. Feedback stops 2 s after the last data packet, and a keepalive goes out every 25 s. Received feedback and keepalives do not count as traffic, so two idle peers cannot keep each other busy.
+  - The timer pass visits an idle established peer once a second instead of every 10 ms. Lookups of a peer by key or by endpoint, and the per-packet endpoint match, are now index lookups instead of scans over every peer.
+  - A completed handshake marks the peer list for a refresh instead of rebuilding every peer's stats on the spot.
+  - With obfuscation on, a new peer's handshake is tried with the network key before established peers' session keys. Before, some established peer's key could claim the handshake, and almost half of the handshakes at 5,000 peers failed this way. The trial of every peer's session key for a roamed source checks one block first and is capped per second.
+  - Rendezvous lookups, relay escalations and relayed handshake retries share a per-second budget, and each pass starts where the last one ran out of budget, so every peer is reached.
+  - `yip_obf::peek_header` is new.
+  - Measured with `bin/yipd/examples/mesh_scale` at 5,000 peers:
+
+    | Measure | Before | After |
+    |---|---|---|
+    | Timer pass | 4 ms | 32 µs (69 µs with obfuscation) |
+    | Handshakes per second, obfuscation on | 32 | about 1,960 |
+    | Sessions established, obfuscation on | 56% | 100% |
+    | Packets sent per idle peer per second | 34.5 | 0 |
+
+  - The `mesh-scale` workflow now also gates the timer pass, the handshake rate and an obfuscated run.
+- **Idle Sessions Rekeyed Every 120 s, All at Once (`bin/yipd`, `crates/yip-crypto`, #390).**
+  - An epoch that carried data is rekeyed on the interval as before, even once the data stops, so the key behind the last burst is retired within one interval.
+  - An epoch that carried no data (only keepalives, feedback and other control) is rekeyed after 10 minutes instead of the interval. When data moves again, an epoch older than the interval is rekeyed at once. A forced rekey (for example on counter exhaustion) is unchanged.
+  - Each session's interval is 80–100% of the configured one, chosen by its connection tag, so sessions that came up together do not rekey in the same tick. The spread only shortens intervals.
+  - With worker shards, data on any shard counts: the flag lives in the epoch's shared replay state.
+  - The empty frame a rekey sends to confirm its new epoch does not count as data, so a session that went idle is rekeyed once after its last data and then waits for the idle interval.
+  - `Session::note_data` and `Session::carried_data` are new in `yip-crypto`.
+  - `SECURITY.md`, the README and the architecture and threat-model docs now state the schedule: keys that carried data are replaced within 120 s, idle sessions within 10 minutes. The idle-session forward-secrecy part is superseded by the Idle Key Ratchet entry above; the 10-minute idle full handshake still holds.
+  - Measured with `bin/yipd/examples/mesh_scale` at 1,000 idle peers and a 30 s interval: 1.0 handshake datagrams per peer per second before, none after. At 5,000 idle peers the 10-minute cap costs about 9 handshakes per second, spread out. The `mesh-scale` workflow runs with a 30 s interval and gates idle egress per peer.
+- **Slow Start After an Early Loss on Lossy Links (`crates/yip-transport`, #312).**
+  - A loss among a TCP connection's first packets that nothing sent after it reveals could not be repaired, and the inner TCP's retransmission timeout left it with a window of 1 and a slow-start threshold of a few packets: one capture showed iperf3's first 37-byte request lost and resent 250 ms later, and that run averaged 5 Mbit/s. While the link shows loss (0.25% or more measured), a TCP connection's first 16 packets now go out three times, like its SYN. 600 connects with a 37-byte first request at 10% loss: data retransmissions 10 to 1. A clean link is unaffected (907-914 KB on the wire either way).
+- **Lost TCP Handshakes on Lossy Links (`crates/yip-transport`, #312).**
+  - A TCP SYN or SYN-ACK went out once, or twice once loss had been seen, so at 10% loss about 2.5% of connections lost one. The inner TCP then waited out its 1 s handshake timeout and, on Linux, started in congestion avoidance from a window of a few packets: a single CUBIC stream at 50 ms needed about 15 s to reach speed (one run measured 91 Mbit/s against about 450). Both now always go out three times. 300 connects at 10% loss, twice: SYN retransmissions 15 to 1, SYN-ACK 12 to 2.
+- **Retransmission Bursts at Each Rekey (`bin/yipd`, `crates/yip-transport`, #312).**
+  - A rekey switched to a new epoch with an empty reorder buffer, and the old epoch was never ticked again. The new epoch's packets reached the inner TCP ahead of what the old one still held behind a gap, and TCP resent that whole window: at 10% loss, a switch holding 9,945 packets was followed by 10,486 retransmissions. The new epoch now takes over the reorder buffer and places the old epoch's late packets in it; the old epoch keeps asking for repairs during its 15 s grace, and the round-trip estimate carries over.
+  - Single CUBIC stream, 50 ms RTT, 10% loss, 1 Gbit/s, runs over 1,000 retransmissions: rekey every 20 s, 5 of 20 to 0 of 20; default 120 s rekey, 3 of 50 to 0 of 30. 0% loss unchanged (873 Mbit/s both).
+- **UDPspeeder Missing From the FEC Comparison (`crates/yip-bench`, CI).**
+  - Nothing installed `speederv2`, so `udp_loss_recovery_comparison` always skipped its UDPspeeder column. `setup-contenders.sh --udpspeeder` (also in `--all`) now installs the 20230206.0 release, checked by SHA-256, and `netem-comparison` runs it.
+  - `actions/setup-go` no longer asks for a module cache: the repository has no `go.sum`, so every benchmark job logged a cache warning.
+- **Flaky Flow-Shape Check (`bin/yipd/tests`, CI, #348).**
+  - `flowshape_not_obviously_constant` failed about 1 run in 70: with 8 sessions, the handshake spans (both sides' junk counts, each 3-12) often landed within 6 of each other by chance. It now runs 16 sessions, which brings that to about 1 in 16,000; a fixed junk count still fails it (spans 10-11, spread 1). The check takes about 25 s longer.
+
+## [0.2.1] - 2026-12-03
+
+### Fixed
+- **Rendezvous Accepted Anyone's Word for a Node (`crates/yip-rendezvous`, `bin/yip-rendezvous`). Breaking.**
+  - Without `--roots`, anyone could register a new or expired node id and receive its lookups. Such a server now refuses to start unless `--allow-unsigned` is given, or nodes register over the TLS front. The service files read `YIP_RENDEZVOUS_ARGS` from `/etc/default/yip-rendezvous`.
+- **Replay Protection Across Shards (`crates/yip-crypto`, `bin/yipd`).**
+  - With `shards > 1` each shard kept its own replay window, so a captured data packet was accepted once more on every other shard, and could move that shard's endpoint for the peer. All shards of a session now share one window. Control packets, which every shard acts on, are opened once and handed to the others decrypted.
+- **Replay Window Edge and Unequal Shard Counts (`crates/yip-crypto`).**
+  - The oldest counters in the replay window (up to 63, about 131,000 packets back) could be accepted a second time, with any number of shards. The window ended inside a word it had already cleared.
+  - Between peers with different shard counts, flows on the sender's quieter shards stopped: their counters fell behind the busy shard's window. Each residue of the counter now has its own window.
+- **Roaming With Several Shards (`bin/yipd`).**
+  - When a peer's address changed, only the shard that received its next data packet followed it; the others kept sending to the old address. That shard now tells the rest.
+- **One Peer's Traffic on Several Shards (`crates/yip-io`, `crates/yip-transport`, `bin/yipd`).**
+  - Everything from one peer arrived on one `SO_REUSEPORT` socket, and its replies left from the same shard, so one peer never used more than one shard. Peers now tell each other their shard count; between two with the same count, a socket filter hands each packet to the shard its counter belongs to. Eight TCP streams between two nodes on one machine, no added delay or loss: 3.0 Gbit/s on one shard, 4.4-4.5 on two, 6.6-8.1 on four. One stream is unchanged. Tunnels with `obf_psk`, `rendezvous` or a mesh certificate still use one shard.
+- **Rekey With Several Shards (`bin/yipd`).**
+  - The responder of a rekey gave the new keys to shard 0 only, so a tunnel whose traffic arrived on another shard stopped working. The new epoch now reaches every shard, and whichever first sees the peer use it tells the rest.
+- **Dependency Check Failed on a Yanked Crate (`Cargo.lock`).**
+  - `pin-project-lite` 0.2.18 was yanked, so `cargo deny` failed on every pull request. Updated to 0.2.19.
+- **Inner TCP Resent Whole Windows at 10% Loss (`crates/yip-transport`, #312).**
+  - When the tunnel let a gap through while still holding later packets for repair, the sender's retransmission of that gap went straight to the receiver, ahead of the held packets. The sender then saw a packet it had just sent arrive before thousands it sent earlier, and RACK loss detection took all of those for lost. Such retransmissions now wait until what was held ahead of them has gone out; they count against the same 32,768-packet budget.
+  - Single CUBIC stream, 50 ms RTT, 10% loss, 1 Gbit/s: runs that resent a whole window (13,000-28,000 retransmissions) went from 6 of 23 to 0 of 12; the most in any run is now 260. 5% loss and short paths are unchanged.
+- **DPI Check Failed Before It Ran (CI).**
+  - The openSUSE repository that CI installed Zeek from let its signing key expire on 2026-12-02, so `apt-get update` failed and the required `dpi-undetectability` check failed on every pull request. Zeek now runs from its official image, pinned by digest, through `bin/yipd/tests/zeek-in-docker.sh`.
+- **Documentation Recommended the Slower Crypto Setting (`docs`).**
+  - `crypto_workers=auto` was described as the fast setting. Measured, every worker count was slower than the default inline crypto (2,290 Mbit/s with 0 workers, 1,820 with `auto`, one stream). The docs now say so; the default stays 0.
+- **`YIP_EGRESS_POOL` Tunnels Never Came Up (`bin/yipd`).**
+  - With the egress pool on, handshakes also left from pool sockets, whose ports nothing reads, so the peer's answer was lost. Only established data uses the pool now.
+- **`yip-verify` Tests Failed When Run On Their Own (`crates/yip-verify`).**
+  - `cargo test -p yip-verify` failed three zero-allocation tests with a handshake error: their test tunnels need `yip-crypto`'s `testutil` feature, which only a whole-workspace run switched on. The crate now asks for it.
+- **Long Lossy Paths Slower Than 0.2.0 (`crates/yip-transport`, `bin/yipd`).**
+  - A loss report from a peer that had received nothing named counter 0, and a report arriving just after counter 0 left was taken as a round trip of a millisecond or two. That stayed the minimum for up to 20 s, often from the start of a session or epoch, and turned off everything sized to the path. Such reports are no longer samples.
+  - Since 0.2.0 stopped sending every packet twice, a repair on a path over 150 ms is visible to the inner sender, and a CUBIC stream left slow start at the first one. Such paths now protect every bulk packet under heavy loss (4% and up), whether or not they look loaded; lighter loss keeps the usual protection while the path has headroom, so copies do not take the room of new data on a capped link. Single CUBIC stream, 200 ms, Mbit/s, 0.2.0 against now: 1 Gbit/s link, 1% loss 348-371 against 258-443, 5% 173-246 against 220-253; 200 Mbit/s link, clean 77 against 146-152, 1% 77-78 against 113-140, 5% 43-79 against 50-56. At 300 ms and 2% it is 12% slower than 0.2.0.
+- **Inner TCP Retransmissions on Lossy Links (`crates/yip-transport`, #312).**
+  - When one gap outlived its hold, or the reorder buffer filled, everything held was released with every gap in it, so one late repair became thousands of losses. Only the gap that expired is let through now, and up to 32,768 packets (was 16,384; 64 MB per session) are held, since a full queue makes repairs take longer than the path's round trip.
+  - Single CUBIC stream at 1 Gbit/s, retransmissions per run: 10 ms RTT and 5% loss, 34,000-49,000 to 0-2; 50 ms and 5%, 4,200-15,700 to mostly 0-31 (1 of 6 runs burst). Throughput is unchanged.
+- **Fragmented Handshakes Through the Relay (`bin/yipd`).**
+  - Handshake fragments (`HandshakeFrag`) that arrived through the rendezvous relay were dropped, so peers whose hello needs fragments, such as one carrying a membership certificate, could not connect over it.
+- **Flaky High-RTT Check (`crates/yip-bench`, CI).**
+  - `run-high-rtt.sh` judged one run per cell. CI now makes three and applies the goodput floor to the best. One run of the three may stall or give no result, which is reported; wire overhead is still checked on each. Each round trip gets a fresh tunnel, started once the path has that delay; one started before measured the shorter path and sized its repair to it.
+- **Tunnel Stalled While Sending More Than It Could Carry (`crates/yip-io`, `bin/yipd`).**
+  - The poll, sharded, QUIC and TLS loops read the TUN device, and most of them the socket, until it was empty. While an application sent faster than that, nothing was received, ticked or reported: pings waited up to 5 s behind a 2 Gbit/s UDP flood. Each source now gets a bounded turn, and the wait is under 100 ms.
+- **Mesh Discovery With Obfuscation (`bin/yipd`, #327).**
+  - Fragmented handshakes (`HandshakeFrag`), which a hello carrying a membership certificate needs, were dropped on arrival when `obf_psk` was set, so mesh nodes never connected. Fragments are now accepted, always masked with the network key, and padded like whole handshakes.
+  - Gossip replies are split by size instead of every 32 records. Records with a post-quantum key are about 1.5 KB, so a reply holding two exceeded the 2 KB datagram limit and was lost on every retry: a node that asked for two at once never learned either, with or without `obf_psk`.
+- **Poll Driver Exited on Oversized GSO Runs (`crates/yip-io`, #327).**
+  - Recent kernels refuse a UDP GSO send whose segments exceed the path MTU with `EMSGSIZE`, which ended the daemon. Such a run is now sent as plain datagrams.
+- **Truncated TCP Streams on Close (`crates/yip-io`).**
+  - `tun_offload::split_gro` copied `FIN` onto every segment of a TSO burst instead of the last, so a receiver could see end-of-stream early, lose the rest of the data and reset the connection.
+- **io_uring Driver Dropped TUN Bursts (`crates/yip-io`, #326).**
+  - A burst larger than the driver's send slots (a reorder hole closing can release thousands of packets) is now held and written in order instead of dropped, and part of the slot table stays free for UDP.
+- **Sharding With Obfuscation, Rendezvous or Mesh Membership (`bin/yipd`, #318, #319).**
+  - `shards > 1` with `obf_psk`, `rendezvous` or a mesh certificate now runs on one shard, with a note, instead of failing to establish. These need control-plane state that only shard 0 holds.
+- **Crypto Workers (`bin/yipd`, #320).**
+  - The last packets of a TUN burst no longer wait in the outbound pool for the next burst, idle workers park instead of spinning, and inbound packets are opened inline. `crypto_workers=4` on one shard: 12 to 900 Mbit/s single-stream on a 1 Gbit/s link.
+- **Test and CI Integrity (`crates/yip-io`, `bin/yipd`, CI, #321, #322, #323).**
+  - The AF_XDP poll test no longer closes a descriptor another test may own. Privileged CI steps fail when a test piped through `tee` fails. `run-netns-mesh-ipv4.sh` configures real certificates, and `run-arq-integrity.sh` drives a TCP flow and checks data integrity, ARQ retransmissions (new `yip_arq_retransmits_total` metric) and inner TCP retransmissions.
+- **FEC Overhead on Clean and Low-Loss Links (`crates/yip-transport`, `crates/yip-proto`, `bin/yipd`, #311).**
+  - The default `adaptive` FEC preset no longer pins its nominal 12% as a parity floor on every flow class. With most packets a single symbol, that floor rounded up to sending everything twice, at any loss rate, and never decayed. `low`, `hostile`, `custom` and an explicit `fec_redundancy` still set a floor.
+  - Bulk (ARQ) parity is spent in proportion to measured raw loss across packets instead of being rounded up per packet. Raw loss is estimated from packets sent without parity, since loss reported after recovery falls as parity rises and made the controller hunt.
+  - Large UDP flows, which have no ARQ, are duplicated under loss up to 5,000 packets/s.
+  - On a 1 Gbit/s link at 1 ms RTT (`netem`, single CUBIC stream): 450 to 901 Mbit/s at 0% loss and 455 to about 846 Mbit/s at 1%, with wire bytes per delivered byte falling from 2.2 to 1.1-1.15. With `shards=8` at 50 ms and 0% loss: 246 to 862 Mbit/s.
+- **Flaky DHAT Zero-Allocation Gate (`crates/yip-bench`).**
+  - `zero_alloc_hotpath` runs without the libtest harness, whose own threads could allocate inside a measured region.
+- **Obfuscated TUN Bursts Wrapped More Than Once (`bin/yipd`).**
+  - `PeerManager::on_tun_into` obfuscated the whole accumulated egress batch for every packet added to it, so all but the last packet of a TUN burst were undecodable at the peer. Each datagram is now wrapped once. Single CUBIC stream with `obf_psk` on a clean 1 Gbit/s link: about 40 to 893 Mbit/s.
+- **Residual Loss Reaching Inner TCP at WAN Round Trips (`crates/yip-transport`, `bin/yipd`, #312).**
+  - NACKs are repeated, in pairs, until the packet is delivered (up to four rounds), after any losses not yet reported; previously one lost report or repair lost the packet for good. Losses beyond the 64 that fit in a report go in further reports instead of being dropped.
+  - The sender answers repeated NACKs at most once per round trip and caps repair traffic at 40% of symbols sent, so a congested path is not answered with more load.
+  - The TCP reorder buffer holds a gap for a measured repair round trip (plus two retries) rather than a fixed 25 ms, only while something repairable is outstanding, and can hold a bandwidth-delay product (16,384 packets, was 128). A flow that had a gap let through is held only briefly while its sender recovers.
+  - On paths of 40 ms and up that show no queueing, lossy bulk traffic gets parity up front. Above 150 ms gaps are not held for repair: the wait reads as path delay and ends CUBIC slow start early.
+  - With several shards, control packets reach every shard but data reaches one; the others no longer report that data as lost (which cost 4x wire overhead at `shards=8`), and no shard times itself by another's counters.
+  - Single CUBIC stream, 10% loss: 66-95 to 341-423 Mbit/s at 1 Gbit/s and 50 ms RTT. `run-iperf-compare.sh` (10 ms RTT, no rate cap, 8 shards), IPv4/IPv6: 839/619 to 1564-1836/1602-1740 Mbit/s at 5% loss, 178/181 to 888-1149/54-989 Mbit/s at 10% (one IPv6 run left slow start early). Known limits: inner TCP still retransmits 2-5% of segments in bursts when a lossy link saturates, and at 1 Gbit/s and 300 ms RTT a CUBIC stream at 1-5% loss remains slower than 0.2.0 (faster at 0% loss, and at every loss rate tested on a 200 Mbit/s link).
+- **Multi-Shard TLS/REALITY Relay Fallback & Handshake Fragment/Rekey Continuity (`bin/yipd`, #309, #310).**
+  - Updated `tunnel::run` to fall back to the single-shard event loop when `shards > 1` is configured with `rendezvous = tls://...`, `reality://...`, or non-raw transports (and return a clear error if AF_XDP is requested with TLS/REALITY relay-dial), ensuring `relay_client` is spawned instead of entering UDP-only `run_sharded`.
+  - Added `PacketType::HandshakeFrag` to `sharding::is_peer_control` so fragmented ML-KEM-768 handshake/rekey datagrams received on worker shards are forwarded to Shard 0 rather than dropped.
+  - Updated `PeerManager::install_established_session_at` to rotate existing `EpochSet` sessions via `promote_from_rekey` instead of overwriting them, preserving the previous-epoch grace window across worker shards during rekey.
+
+### Added
+- **Distribution Packages and armv7 Builds (`packaging/`, release CI).**
+  - Releases now carry `.deb`, `.rpm` and Alpine `.apk` packages, built with nFPM from the static binaries, plus a `PKGBUILD` for the AUR package `yip-bin`. They install to `/usr/bin` with the systemd units (OpenRC on Alpine), `/etc/yip/` and an example config in `/usr/share/yip/`; nothing is enabled until there is a config. Each is installed and removed in a clean Debian, Fedora, Alpine and Arch container before a release is published, and on every pull request that touches packaging.
+  - A third static target, `armv7-unknown-linux-musleabihf`, for 32-bit ARM boards and routers; `install.sh` picks it on `armv7l`. `io-uring` has no 32-bit bindings of its own, so its 64-bit ones are used: every io_uring struct is fixed-width, and the crate's layout tests pass for armv7 under qemu.
+- **Nix Flake and NixOS Module (`flake.nix`, `nix/`).**
+  - `nix run github:femboyisp/yip` builds `yipd`, `yip-ca` and `yip-rendezvous` from source (BoringSSL included) for x86_64-linux and aarch64-linux.
+  - `nixosModules.default` adds `services.yip` and `services.yip.rendezvous`, with the capabilities and sandboxing of `contrib/systemd/`. The config path is a string, so the node's private key stays out of the Nix store.
+  - CI runs `nix flake check` (package build and module evaluation) on pull requests that touch the flake, `nix/` or `Cargo.lock`.
+- **OpenWrt Packages (`packaging/openwrt/`, release CI, #302).**
+  - Releases carry `yip` and `yip-rendezvous` packages for OpenWrt 24.10 (`.ipk`) and 25.12 (`.apk`), built in the OpenWrt SDK from the static musl binaries, for `x86_64`, `aarch64_generic`, `aarch64_cortex-a53`, `aarch64_cortex-a72`, `arm_cortex-a7_neon-vfpv4` and `arm_cortex-a9_vfpv3-d16`. MIPS is not covered.
+  - `yip` depends on `kmod-tun` and ships a procd init script and `/etc/config/yip` (`enabled`, off by default, and the config path); `yip-rendezvous` has `/etc/config/yip-rendezvous` (`enabled`, `listen_udp`, extra `arg`s). `/etc/yip/` is kept across sysupgrade.
+  - The x86_64 packages are installed, checked and removed in the OpenWrt 24.10 and 25.12 rootfs images before a release is published.
+- **`shard_cpu_offset` (`bin/yipd`).** Worker shard `k` is pinned to core `(offset + k) % cores`, so two daemons on one machine can use different cores. Previously shard `k` always took core `k`, and a shard number past the last core was not pinned at all.
+- **High-RTT Netem Validation (`crates/yip-bench`, CI, #313).**
+  - Added `crates/yip-bench/tests/run-high-rtt.sh`: 100/200/300 ms RTT at 0/1/5/10% loss with CUBIC and BBR on a rate-limited link, reporting goodput, wire bytes per delivered byte and receiver stalls, and asserting floors with `ASSERT=true`. Wired into the benchmark workflows as `high-rtt-netem`.
+- **OpenZiti & Netmaker Benchmark Contender Integration & Trust-Model Comparison (`crates/yip-bench`, `docs`, #303).**
+  - Added `setup_openziti` (`ziti` + `ziti-edge-tunnel`) and `setup_netmaker` (`netmaker`, `nmctl`, `netclient`) to `crates/yip-bench/setup-contenders.sh` and netns lifecycle/telemetry to `contenders-lib.sh`, `run-iperf-compare.sh`, `run-scp-compare.sh`, and `wan/run-wan-bench.sh`.
+  - Ran the `0%/1%/3%/5%/10%` `netem` loss sweep for OpenZiti (`875.5 Mbit/s` @ 0% collapsing to `18.4 Mbit/s` @ 1% and `1.5 Mbit/s` @ 10%), updated `generate-graphs.py`, and regenerated benchmark SVG/PNG assets.
+  - Added a trust-model comparison section in `docs/04-security-and-threat-model.md` contrasting OpenZiti and Netmaker against `yip`'s RFC 9591 FROST threshold CA, ML-KEM-768 hybrid PQNoise, and direct P2P mesh.
+- **Per-Peer Mesh IPv4 Routing, Ingress RPF, and CA Pool Allocation (`crates/yip-membership`, `crates/yip-proto`, `bin/yipd`, `bin/yip-ca`, #306).**
+  - Added signed membership certificate extension tags `TAG_NODE_IPV4` and `TAG_ADVERTISED_ROUTES_V4` in `yip-membership` to carry each node's mesh IPv4 address and advertised IPv4 subnets.
+  - Added `[node] ipv4`, `[node] advertise_routes`, and per-peer `[[peer]] allowed_ips` CIDR configuration directives in `yipd`.
+  - Implemented `RouteTableV4` in `PeerManager` with deterministic precedence (static `allowed_ips` overrides > cert-advertised routes, longest-prefix match, lowest-`public_key` tie-breaker) and strict ingress IPv4 RPF anti-spoofing in multi-peer mesh mode.
+  - Added automatic OS TUN IPv4 address/route setup in `yipd`, `Mesh IPv4` / `allowed_ips` reporting in `yipctl status` and `yipctl peers`, `--node-ipv4` / `--advertise-routes` / `--ipv4-pool` allocation in `yip-ca sign-cert`, and a 3-node `netns` mesh IPv4 + RPF integration test in CI.
+
+### Changed
+- **Faster Counter Lookups (`crates/yip-transport`, `bin/yipd`).**
+  - The maps keyed by packet counter and connection tag used the standard library's SipHash, which defends against keys an attacker picks; nobody outside picks these. A one-multiply hasher replaces it there. One CUBIC stream, uncapped: 2,465-2,526 Mbit/s to 2,642-2,727.
+- **Documentation-Only Pull Requests Can Merge Without an Override (`.github/workflows`).**
+  - Their required checks never started, because `paths-ignore` skipped the whole workflow. The workflows now always start, and a first job skips the required ones when only documentation changed, which counts as passing.
+- **Mutation Testing Covers `yipd` and `yip-io` on Pull Requests (`.github/workflows`).**
+  - Pull requests were mutation-tested in six library crates only; `yipd` and `yip-io`, where most changes land, were covered nightly or not at all. Both are now included, split over four parallel jobs.
+- **Pinned Rust Toolchain (`rust-toolchain.toml`).**
+  - Local hooks and CI now use the same Rust version, so a lint added by a newer stable release cannot fail CI on code that passed locally.
+- **Workspace `v0.2.0` Publish Readiness (`Cargo.toml`).**
+  - Removed the version constraint from the internal `yip-verify` `[dev-dependencies]` entry so `cargo publish --workspace` packages and publishes all `v0.2.0` crates cleanly to crates.io.
 - **Benchmark Methodology Transparency Audit and Visual Theme Unification (`crates/yip-bench`, `docs`, `README.md`).**
   - Documented explicit testbed conditions across all benchmark documentation: CPU models (AWS `t3.small` Intel Xeon Platinum 8259CL for WAN; AMD Ryzen 5 7640U / AMD EPYC for local netns and 2 Gbps dedicated link), NIC/veth topologies (AWS ENA multi-region transit vs Linux `veth` pair with `txqueuelen 10000`), `tc netem` loss injection parameters (outer UDP egress drop targeting peer IP via 4-band `prio` qdisc with 0 ms added delay on WAN; symmetric netem drop + 5 ms delay on local netns), TCP congestion control settings (default Linux `cubic` with `fq_codel` qdisc), and MTUs (1500 byte underlay MTU, uniform 1380 byte inner overlay MTU across contenders).
   - Derived the theoretical TCP throughput bounds under the Mathis formula ($BW \le \frac{\text{MSS}}{\text{RTT}} \times \frac{C}{\sqrt{p}}$), demonstrating that WireGuard's collapse to 1.1 Mbit/s under 3% loss over a 55 ms RTT link precisely reflects fundamental loss-based congestion control limits, whereas `yip`'s in-flight Cauchy RS-FEC reconstructs lost symbols before host stack observation to prevent congestion window halving.
@@ -798,6 +1043,7 @@ All notable changes to this project are documented here, following
   via Criterion, and a `tc netem` latency/loss harness comparing the yip tunnel
   against kernel WireGuard (results in `crates/yip-bench/README.md`).
 
-[Unreleased]: https://github.com/femboyisp/yip/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/femboyisp/yip/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/femboyisp/yip/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/femboyisp/yip/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/femboyisp/yip/releases/tag/v0.1.0

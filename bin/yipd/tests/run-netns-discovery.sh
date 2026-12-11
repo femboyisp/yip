@@ -342,23 +342,47 @@ NODE_ID_R="$("$YIPD" --node-id "$PUB_R")"
 python3 - "$PCAP" "$PUB_A" "$PUB_B" "$PUB_R" \
     "$SIGNPUB_A" "$SIGNPUB_B" "$SIGNPUB_R" \
     "$NODE_ID_A" "$NODE_ID_B" "$NODE_ID_R" \
-    "$NETWORK_ID" << 'EOF'
+    "$NETWORK_ID" "${OBF_PSK:+obf}" << 'EOF'
 import subprocess, sys
 
 pcap_file = sys.argv[1]
+obfuscated = sys.argv.pop() == "obf"
 hex_tokens = [tok.strip().lower() for tok in sys.argv[2:] if tok.strip()]
 identities = [bytes.fromhex(tok) for tok in hex_tokens]
 
-cmd = ["tshark", "-r", pcap_file, "-Y", "udp", "-T", "fields", "-e", "udp.payload"]
-res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+cmd = ["tshark", "-r", "-", "-Y", "udp", "-T", "fields", "-e", "udp.payload"]
+# Read from a pipe: a confined tshark (Ubuntu's AppArmor profile) may be refused
+# a capture file under /tmp.
+with open(pcap_file, "rb") as f:
+    capture = f.read()
+res = subprocess.run(cmd, input=capture, stdout=subprocess.PIPE, check=True)
 
 packets = []
-for line in res.stdout.strip().splitlines():
+for line in res.stdout.decode().splitlines():
     line = line.strip().replace(":", "")
     if line:
         packets.append(bytes.fromhex(line))
 
 print(f"[pcap] analyzing {len(packets)} packets captured on discovery bridge")
+
+if obfuscated:
+    # Every datagram, handshakes included, is masked behind a random nonce: no
+    # identity may appear, and the first byte must be spread over its range
+    # rather than name a packet type (0-8, expected in 9 of 256 by chance).
+    if len(packets) < 200:
+        print(f"[FAIL] only {len(packets)} packets captured, too few to judge")
+        sys.exit(1)
+    for i, pkt in enumerate(packets):
+        for ident in identities:
+            if ident in pkt:
+                print(f"[FAIL] packet {i}: leaked plaintext identity/record bytes {ident.hex()}")
+                sys.exit(1)
+    typed = sum(pkt[0] <= 8 for pkt in packets)
+    if typed > len(packets) // 10:
+        print(f"[FAIL] {typed} of {len(packets)} packets start with a plaintext packet type")
+        sys.exit(1)
+    print(f"[PASS] wire secrecy verified: 0 identity leaks and no packet-type bytes ({typed} by chance) across {len(packets)} obfuscated packets")
+    sys.exit(0)
 
 encrypted_ctrl_count = 0
 plaintext_gossip_count = 0

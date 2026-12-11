@@ -12,38 +12,84 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   mutants:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # On a pull request the mutants are split over eight jobs so large PRs
+        # finish well within the 6-hour GitHub Actions job timeout.
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-mutants-${{ matrix.shard }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-mutants-${{ matrix.shard }}-
+            ${{ runner.os }}-mutants-
+      - name: Cache cargo-mutants and cargo-nextest binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-mutants
+            ~/.cargo/bin/cargo-nextest
+          key: ${{ runner.os }}-cargo-bin-mutants-nextest-v1
       - name: Install build prerequisites (BoringSSL needs cmake + libclang)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config
       # taiki-e/install-action is not mirrored on this Forgejo instance.
-      - name: Install cargo-mutants
-        run: cargo install cargo-mutants --locked
+      - name: Install cargo-mutants and cargo-nextest (if not cached)
+        run: |
+          command -v cargo-mutants >/dev/null 2>&1 || cargo install cargo-mutants --locked
+          command -v cargo-nextest >/dev/null 2>&1 || cargo install cargo-nextest --locked
       - name: Diff-scoped mutation test on PR
         if: github.event_name == 'pull_request'
         run: |
           git fetch origin ${{ github.base_ref }}
           git diff origin/${{ github.base_ref }}...HEAD > pr.diff
-          cargo mutants \
+          # Log disk, memory and the biggest processes, so a runner that dies
+          # mid-shard shows what ran out.
+          (while sleep 30; do
+            echo "res $(date +%T) disk $(df -h / | awk 'NR==2{print $4}') free" \
+              "mem $(free -m | awk 'NR==2{print $7}')M" \
+              "top $(ps -eo rss=,comm= --sort=-rss | head -3 | tr -s ' \n' ' ')"
+          done) &
+          # A mutant that allocates without bound fails its test instead of
+          # taking the runner down with it, faster than --timeout can.
+          ulimit -v 8000000
+          cargo mutants --caught --unviable \
+            --test-tool=nextest \
             --package yip-wire \
             --package yip-transport \
             --package yip-crypto \
             --package yip-obf \
             --package yip-membership \
             --package yip-rendezvous \
-            --in-diff pr.diff --in-place --timeout 120
+            --package yipd \
+            --package yip-io \
+            --shard ${{ matrix.shard }}/8 \
+            --in-diff pr.diff --in-place --timeout 240
       - name: Mutation test (logic & control crates)
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && matrix.shard == 0
         run: >
           cargo mutants
+          --test-tool=nextest
           --package yip-wire
           --package yip-transport
           --package yip-crypto
@@ -56,6 +102,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: mutants-report
+          name: mutants-report-${{ matrix.shard }}
           path: mutants.out/
           retention-days: 14

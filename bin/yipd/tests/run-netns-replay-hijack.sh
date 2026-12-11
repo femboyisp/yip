@@ -154,6 +154,7 @@ TCPDUMP_PID=""
 
 cleanup() {
     echo "[cleanup] killing daemons/tcpdump, removing namespaces"
+    [ -n "$PID_A" ] && kill -CONT "$PID_A" 2>/dev/null || true
     [ -n "$PID_A" ] && kill "$PID_A" 2>/dev/null || true
     [ -n "$PID_B" ] && kill "$PID_B" 2>/dev/null || true
     [ -n "$PID_RDV" ] && kill "$PID_RDV" 2>/dev/null || true
@@ -187,6 +188,10 @@ trap cleanup EXIT
 # pubkeys is equivalent to Rust's `[u8; 32]` lexicographic `<`. ~50% chance
 # per attempt; capped well above what randomness could plausibly need.
 echo "[setup] generating keypairs (retrying until PUB_A < PUB_B, for a deterministic initiator)"
+# shellcheck source=lib-signed-rdv.sh
+source "$(dirname "$0")/lib-signed-rdv.sh"
+setup_signed_rdv
+
 PUB_A=""
 PUB_B=""
 for _attempt in $(seq 1 50); do
@@ -224,6 +229,7 @@ local_public=${PUB_A}
 listen=${IP_A}:${PORT_A}
 device=${TUN_DEV}
 device_kind=tun
+$(emit_signed_node_cfg "$PUB_A" "$PQ_PUB_A" "$TMPDIR_TEST/certA.hex")
 rendezvous=${IP_T_A}:${RDV_PORT}
 [peer]
 public_key=${PUB_B}
@@ -237,6 +243,7 @@ local_public=${PUB_B}
 listen=${IP_B}:${PORT_B}
 device=${TUN_DEV}
 device_kind=tun
+$(emit_signed_node_cfg "$PUB_B" "$PQ_PUB_B" "$TMPDIR_TEST/certB.hex")
 rendezvous=${IP_T_B}:${RDV_PORT}
 [peer]
 public_key=${PUB_A}
@@ -294,7 +301,7 @@ ip netns exec "$NS_T" iptables -P FORWARD ACCEPT
 # ── 4. start yip-rendezvous in T, bound on all three subnets ──────────────────
 LOG_RDV="$TMPDIR_TEST/rdv.log"
 echo "[start] starting yip-rendezvous in T on 0.0.0.0:${RDV_PORT}"
-ip netns exec "$NS_T" "$RDV" "0.0.0.0:${RDV_PORT}" >"$LOG_RDV" 2>&1 &
+ip netns exec "$NS_T" "$RDV" "0.0.0.0:${RDV_PORT}" "${RDV_SIGNED_ARGS[@]}" >"$LOG_RDV" 2>&1 &
 PID_RDV=$!
 sleep 0.3
 
@@ -441,8 +448,43 @@ fi
 # something that supersedes round 1's `next` slot), else round 1 could
 # still be the CURRENT round at replay time.
 INIT_FRAMES="$TMPDIR_TEST/init_frames.txt"
-tshark -r "$PCAP" -Y "udp && udp.payload[0:1] == 00 && udp.length >= 41" \
-    -T fields -e udp.payload 2>/dev/null | tr -d ':' > "$INIT_FRAMES"
+# Read from a pipe: a confined tshark (Ubuntu's AppArmor profile) may be refused
+# the capture file itself. Extraction errors must be visible and fatal.
+# Accept both unfragmented HandshakeInit (0x00) and fragmented HandshakeInit
+# (0x05 with target_packet_type == 0x00, used whenever a CA-signed cert pushes
+# the ML-KEM flight above 1400 B). Each line in INIT_FRAMES is one complete
+# Init round's datagram(s), space-separated in fragment order.
+cat "$PCAP" | tshark -r - \
+    -Y "udp && ((udp.payload[0:1] == 00 && udp.length >= 41) || (udp.payload[0:1] == 05 && udp.payload[1:1] == 00 && udp.length >= 20))" \
+    -T fields -e udp.payload | tr -d ':' | python3 -c '
+import sys
+rounds = []
+frags = {}
+order = []
+for line in sys.stdin:
+    h = line.strip()
+    if not h:
+        continue
+    b = bytes.fromhex(h)
+    if b[0] == 0:
+        rounds.append([h])
+    elif b[0] == 5 and len(b) >= 12 and b[1] == 0:
+        msg_id = int.from_bytes(b[2:6], "big")
+        idx, total = b[6], b[7]
+        if msg_id not in frags:
+            frags[msg_id] = (total, {})
+            order.append(msg_id)
+        frags[msg_id][1][idx] = h
+for msg_id in order:
+    total, parts = frags[msg_id]
+    if len(parts) == total:
+        rounds.append([parts[i] for i in range(total)])
+for r in rounds:
+    print(" ".join(r))
+' > "$INIT_FRAMES" || {
+    echo "[FAIL] tshark could not read the capture"
+    exit 1
+}
 INIT_FRAME_COUNT="$(wc -l < "$INIT_FRAMES" | tr -d ' ')"
 echo "[check] captured $INIT_FRAME_COUNT HandshakeInit frame(s) from A during burn-in"
 if [ "$INIT_FRAME_COUNT" -lt 3 ]; then
@@ -465,10 +507,10 @@ cat > "$REPLAY_PY" <<'PYEOF'
 import socket
 import sys
 
-hex_payload, dst_ip, dst_port = sys.argv[1], sys.argv[2], int(sys.argv[3])
-payload = bytes.fromhex(hex_payload)
+hex_payloads, dst_ip, dst_port = sys.argv[1], sys.argv[2], int(sys.argv[3])
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.sendto(payload, (dst_ip, dst_port))
+for hex_payload in hex_payloads.split():
+    s.sendto(bytes.fromhex(hex_payload), (dst_ip, dst_port))
 s.close()
 PYEOF
 
@@ -592,6 +634,12 @@ while ip netns exec "$NS_B" ip link show "$TUN_DEV" >/dev/null 2>&1; do
     sleep 0.25
 done
 
+# Pause A while restarting B so A cannot race a fresh Init onto cold-start B
+# before S replays the captured round-1 Init (which would populate B's
+# last_accepted_init_ts and trigger the per-peer freshness gate instead of the
+# cold-start boot floor gate).
+kill -STOP "$PID_A" 2>/dev/null || true
+
 LOG_B_RESTART="$TMPDIR_TEST/yipB-restart.log"
 echo "[start] restarting yipReplB (cold start boot_floor_ts initialized)"
 ip netns exec "$NS_B" "$YIPD" "$CFG_B" >"$LOG_B_RESTART" 2>&1 &
@@ -621,6 +669,9 @@ else
     dump_logs
     exit 1
 fi
+
+# Resume A and verify recovery within a bounded window
+kill -CONT "$PID_A" 2>/dev/null || true
 
 # Then initiate ping from A to restarted B and verify recovery within a bounded window
 RESTART_B_PING_LOG="$TMPDIR_TEST/restart_b_ping.log"

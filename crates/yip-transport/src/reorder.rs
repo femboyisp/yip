@@ -1,15 +1,40 @@
 //! Flow-aware ingress micro-reorder buffer.
 //!
-//! Absorbs network jitter, packet reordering, and multi-queue hashing skew by
-//! holding out-of-order TCP segments per 4-tuple up to a micro-deadline (1.5-2.0 ms),
+//! Absorbs network jitter, packet reordering and repair latency by holding
+//! out-of-order TCP segments per 4-tuple until the gap in front of them fills,
 //! then delivering contiguous runs in strictly monotonic sequence order.
 //!
-//! Guarantees zero dynamic allocations during steady-state packet processing on the hot path.
+//! A gap that outlives the hold is let through alone: what follows it goes out up
+//! to the next gap, which keeps its own hold. The inner sender, in recovery, may
+//! take segments still held here for lost, so a later gap can cost a few
+//! retransmissions; releasing everything would surface every gap behind the first,
+//! thousands of them on a fast lossy path.
+//!
+//! Storage grows with use. Once buffers have been allocated they are recycled,
+//! so steady-state processing performs no dynamic allocation.
+
+use std::collections::VecDeque;
 
 use crate::classify::FlowKey;
 
 /// Maximum number of out-of-order slots buffered per flow.
-pub const MAX_FLOW_REORDER_SLOTS: usize = 128;
+///
+/// Holding a gap open for one repair round trip means buffering everything that
+/// arrives meanwhile. This covers 1 Gbit/s of 1400-byte packets for ~360 ms, a
+/// round trip with a full queue ahead of it.
+pub const MAX_FLOW_REORDER_SLOTS: usize = 32_768;
+
+/// Maximum number of slots buffered across all flows, bounding memory to about
+/// `MAX_HELD_SLOTS * MAX_SLOT_PACKET_LEN` (64 MiB) per tunnel session.
+pub const MAX_HELD_SLOTS: usize = 32_768;
+
+/// Buffers allocated when a session first carries TCP, so light reordering
+/// never allocates. Not at construction: most sessions in a large mesh are
+/// idle and should not hold them.
+const PREALLOCATED_BUFFERS: usize = 32;
+
+/// Idle buffers kept for reuse; the rest are freed after a burst drains.
+const MAX_IDLE_BUFFERS: usize = 2_048;
 
 /// Maximum number of concurrent flows actively tracked in the reorder table.
 pub const MAX_CONCURRENT_TRACKED_FLOWS: usize = 16;
@@ -32,7 +57,7 @@ const EMPTY_FLOW_KEY: FlowKey = FlowKey {
 };
 
 /// An individual buffered packet slot.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ReorderSlot {
     /// Starting TCP sequence number of the buffered packet.
     pub seq: u32,
@@ -42,26 +67,10 @@ pub struct ReorderSlot {
     pub len: u16,
     /// Whether this slot currently holds a valid packet.
     pub valid: bool,
-    /// Bounded inline buffer holding the raw packet data.
-    pub data: [u8; MAX_SLOT_PACKET_LEN],
-}
-
-impl ReorderSlot {
-    pub const fn new() -> Self {
-        Self {
-            seq: 0,
-            seg_len: 0,
-            len: 0,
-            valid: false,
-            data: [0u8; MAX_SLOT_PACKET_LEN],
-        }
-    }
-}
-
-impl Default for ReorderSlot {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// When the packet was buffered.
+    pub arrival_ms: u64,
+    /// The raw packet.
+    pub data: Vec<u8>,
 }
 
 /// State tracking for a single TCP directional flow.
@@ -71,16 +80,22 @@ pub struct FlowReorderState {
     pub key: FlowKey,
     /// Next expected TCP sequence number for in-order delivery.
     pub expected_seq: u32,
-    /// Timestamp in milliseconds when buffered packets for this flow expire.
+    /// Timestamp in milliseconds when the gap at `expected_seq` is given up on
+    /// (0 when nothing is buffered).
     pub deadline_ms: u64,
     /// Timestamp in milliseconds when this flow was last observed.
     pub last_seen_ms: u64,
     /// Whether sequence tracking has been initialized for this flow.
     pub initialized: bool,
-    /// Fixed-size table of buffered out-of-order slots.
-    pub slots: [ReorderSlot; MAX_FLOW_REORDER_SLOTS],
+    /// Buffered out-of-order packets, in ascending sequence order.
+    pub slots: VecDeque<ReorderSlot>,
     /// Number of valid slots currently held for this flow.
     pub slot_count: usize,
+    /// Packets from behind `expected_seq` (the sender's retransmissions of gaps
+    /// already let through), kept until what was held when they came has gone.
+    deferred: VecDeque<Vec<u8>>,
+    /// Sequence `expected_seq` must reach before `deferred` goes out.
+    defer_until: u32,
 }
 
 impl FlowReorderState {
@@ -91,25 +106,91 @@ impl FlowReorderState {
             deadline_ms: 0,
             last_seen_ms: 0,
             initialized: false,
-            slots: [ReorderSlot::new(); MAX_FLOW_REORDER_SLOTS],
+            slots: VecDeque::new(),
             slot_count: 0,
+            deferred: VecDeque::new(),
+            defer_until: 0,
         }
     }
 
     /// Reset all state and invalidate all buffered slots.
     pub fn reset(&mut self) {
         self.initialized = false;
-        self.deadline_ms = 0;
+        self.clear_slots();
+    }
+
+    fn clear_slots(&mut self) {
+        self.deferred.clear();
+        self.slots.clear();
         self.slot_count = 0;
-        for slot in &mut self.slots {
-            slot.valid = false;
+        self.deadline_ms = 0;
+    }
+
+    /// Index at which a packet starting at `seq` keeps `slots` ordered, or `Err`
+    /// if one is already buffered there.
+    fn insert_position(&self, seq: u32) -> Result<usize, ()> {
+        let idx = self.slots.partition_point(|s| seq_before(s.seq, seq));
+        match self.slots.get(idx) {
+            Some(s) if s.seq == seq => Err(()),
+            _ => Ok(idx),
         }
+    }
+
+    /// Set the deadline for the gap in front of the first buffered packet.
+    fn arm(&mut self, hold_ms: u64) {
+        let first = self.slots.front();
+        self.deadline_ms = first.map_or(0, |s| s.arrival_ms.saturating_add(hold_ms));
     }
 }
 
 impl Default for FlowReorderState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Recycled packet buffers.
+#[derive(Debug)]
+struct BufferPool {
+    idle: Vec<Vec<u8>>,
+    warmed: bool,
+}
+
+impl BufferPool {
+    /// Starts empty; [`warm`](Self::warm) fills it on first use.
+    fn new() -> Self {
+        Self {
+            idle: Vec::new(),
+            warmed: false,
+        }
+    }
+
+    /// Allocate the up-front buffers once. Returns true the first time.
+    fn warm(&mut self) -> bool {
+        if self.warmed {
+            return false;
+        }
+        self.warmed = true;
+        self.idle.reserve(PREALLOCATED_BUFFERS);
+        self.idle
+            .extend((0..PREALLOCATED_BUFFERS).map(|_| Vec::with_capacity(MAX_SLOT_PACKET_LEN)));
+        true
+    }
+
+    fn take(&mut self, packet: &[u8]) -> Vec<u8> {
+        let mut buf = self
+            .idle
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(MAX_SLOT_PACKET_LEN));
+        buf.clear();
+        buf.extend_from_slice(packet);
+        buf
+    }
+
+    fn put(&mut self, buf: Vec<u8>) {
+        if self.idle.len() < MAX_IDLE_BUFFERS {
+            self.idle.push(buf);
+        }
     }
 }
 
@@ -254,32 +335,119 @@ fn parse_tcp(packet: &[u8], l2: bool) -> Option<ParsedTcp> {
     })
 }
 
-fn drain_contiguous_slots<F>(flow: &mut FlowReorderState, emit: &mut F)
+/// Emit the first buffered packet and advance past it.
+fn emit_front<F>(flow: &mut FlowReorderState, pool: &mut BufferPool, emit: &mut F)
 where
     F: FnMut(&[u8]),
 {
-    while let Some(idx) = flow
-        .slots
-        .iter()
-        .position(|slot| slot.valid && slot.seq == flow.expected_seq)
-    {
-        let slot = &mut flow.slots[idx];
-        let seg_len = slot.seg_len;
-        emit(&slot.data[..slot.len as usize]);
-        flow.expected_seq = slot.seq.wrapping_add(seg_len);
-        slot.valid = false;
-        flow.slot_count = flow.slot_count.saturating_sub(1);
+    let Some(slot) = flow.slots.pop_front() else {
+        return;
+    };
+    flow.slot_count = flow.slots.len();
+    emit(&slot.data);
+    let slot_end = slot.seq.wrapping_add(slot.seg_len);
+    if seq_after(slot_end, flow.expected_seq) {
+        flow.expected_seq = slot_end;
     }
+    pool.put(slot.data);
+}
 
-    if flow.slot_count == 0 {
-        flow.deadline_ms = 0;
+/// Emit buffered packets up to the next gap.
+fn drain_contiguous_slots<F>(
+    flow: &mut FlowReorderState,
+    pool: &mut BufferPool,
+    hold_ms: u64,
+    emit: &mut F,
+) where
+    F: FnMut(&[u8]),
+{
+    for _ in 0..flow.slots.len() {
+        match flow.slots.front() {
+            Some(s) if seq_leq(s.seq, flow.expected_seq) => emit_front(flow, pool, emit),
+            _ => break,
+        }
     }
+    flow.arm(hold_ms);
+    release_deferred(flow, pool, emit);
+}
+
+/// Let deferred retransmissions out once the data held ahead of them has gone.
+fn release_deferred<F>(flow: &mut FlowReorderState, pool: &mut BufferPool, emit: &mut F)
+where
+    F: FnMut(&[u8]),
+{
+    if flow.deferred.is_empty()
+        || !(flow.slots.is_empty() || !seq_before(flow.expected_seq, flow.defer_until))
+    {
+        return;
+    }
+    while let Some(buf) = flow.deferred.pop_front() {
+        emit(&buf);
+        pool.put(buf);
+    }
+}
+
+/// Surface each gap whose hold has run out. Returns the packets emitted.
+fn flush_expired<F>(
+    flow: &mut FlowReorderState,
+    pool: &mut BufferPool,
+    hold_ms: u64,
+    now_ms: u64,
+    emit: &mut F,
+) -> usize
+where
+    F: FnMut(&[u8]),
+{
+    let mut flushed = 0;
+    // At most one gap per packet held.
+    for _ in 0..flow.slots.len() {
+        if flow.deadline_ms == 0 || now_ms < flow.deadline_ms {
+            break;
+        }
+        flushed += surface_gap(flow, pool, hold_ms, emit);
+    }
+    flushed
+}
+
+/// Let the first gap through: emit what is buffered up to the next one, which
+/// keeps its own hold. Releasing the rest too would turn one late repair into as
+/// many losses as there are gaps behind it. Returns the packets emitted.
+fn surface_gap<F>(
+    flow: &mut FlowReorderState,
+    pool: &mut BufferPool,
+    hold_ms: u64,
+    emit: &mut F,
+) -> usize
+where
+    F: FnMut(&[u8]),
+{
+    let held = flow.slots.len();
+    if let Some(first) = flow.slots.front() {
+        flow.expected_seq = first.seq;
+    }
+    drain_contiguous_slots(flow, pool, hold_ms, emit);
+    held - flow.slots.len()
+}
+
+/// Emit everything a flow has buffered, gaps and all.
+fn flush_all<F>(flow: &mut FlowReorderState, pool: &mut BufferPool, emit: &mut F) -> usize
+where
+    F: FnMut(&[u8]),
+{
+    let flushed = flow.slots.len();
+    for _ in 0..flushed {
+        emit_front(flow, pool, emit);
+    }
+    release_deferred(flow, pool, emit);
+    flow.deadline_ms = 0;
+    flushed
 }
 
 /// Zero-allocation flow-aware micro-reorder buffer.
 pub struct ReorderBuffer {
     micro_deadline_ms: u64,
     flows: Box<[FlowReorderState; MAX_CONCURRENT_TRACKED_FLOWS]>,
+    pool: BufferPool,
 }
 
 impl ReorderBuffer {
@@ -295,6 +463,7 @@ impl ReorderBuffer {
         Self {
             micro_deadline_ms: micro_deadline_ms.max(1),
             flows,
+            pool: BufferPool::new(),
         }
     }
 
@@ -305,54 +474,25 @@ impl ReorderBuffer {
     }
 
     /// Dynamically update the micro-reorder eviction deadline in milliseconds.
+    /// Applies to packets already buffered as well.
     #[inline]
     pub fn set_deadline_ms(&mut self, deadline_ms: u64) {
-        self.micro_deadline_ms = deadline_ms.max(1);
+        let hold_ms = deadline_ms.max(1);
+        if hold_ms == self.micro_deadline_ms {
+            return;
+        }
+        self.micro_deadline_ms = hold_ms;
+        for flow in self.flows.iter_mut() {
+            flow.arm(hold_ms);
+        }
     }
 
-    fn flush_flow_slots<F>(&mut self, flow_idx: usize, emit: &mut F) -> usize
-    where
-        F: FnMut(&[u8]),
-    {
-        let flow = &mut self.flows[flow_idx];
-        if flow.slot_count == 0 {
-            flow.deadline_ms = 0;
-            return 0;
-        }
-
-        let mut indices = [0usize; MAX_FLOW_REORDER_SLOTS];
-        let mut count = 0;
-        for (i, slot) in flow.slots.iter().enumerate() {
-            if slot.valid {
-                indices[count] = i;
-                count += 1;
-            }
-        }
-
-        // Sort slot indices by sequence number in ascending RFC 793 order
-        indices[..count].sort_by(|&a, &b| {
-            let seq_a = flow.slots[a].seq;
-            let seq_b = flow.slots[b].seq;
-            let diff = seq_a.wrapping_sub(seq_b) as i32;
-            diff.cmp(&0)
-        });
-
-        let mut flushed = 0;
-        for &idx in &indices[..count] {
-            let slot = &mut flow.slots[idx];
-            let seg_len = slot.seg_len;
-            emit(&slot.data[..slot.len as usize]);
-            let slot_end = slot.seq.wrapping_add(seg_len);
-            if seq_after(slot_end, flow.expected_seq) {
-                flow.expected_seq = slot_end;
-            }
-            slot.valid = false;
-            flushed += 1;
-        }
-
-        flow.slot_count = 0;
-        flow.deadline_ms = 0;
-        flushed
+    /// Packets currently buffered across all flows.
+    pub fn held(&self) -> usize {
+        self.flows
+            .iter()
+            .map(|f| f.slot_count + f.deferred.len())
+            .sum()
     }
 
     fn find_or_create_flow<F>(&mut self, key: &FlowKey, now_ms: u64, emit: &mut F) -> usize
@@ -373,11 +513,7 @@ impl ReorderBuffer {
                 flow.key = key.clone();
                 flow.last_seen_ms = now_ms;
                 flow.expected_seq = 0;
-                flow.deadline_ms = 0;
-                flow.slot_count = 0;
-                for s in &mut flow.slots {
-                    s.valid = false;
-                }
+                flow.clear_slots();
                 return i;
             }
         }
@@ -392,17 +528,13 @@ impl ReorderBuffer {
             }
         }
 
-        self.flush_flow_slots(lru_idx, emit);
         let flow = &mut self.flows[lru_idx];
+        flush_all(flow, &mut self.pool, emit);
         flow.key = key.clone();
         flow.initialized = false;
         flow.last_seen_ms = now_ms;
         flow.expected_seq = 0;
-        flow.deadline_ms = 0;
-        flow.slot_count = 0;
-        for s in &mut flow.slots {
-            s.valid = false;
-        }
+        flow.clear_slots();
         lru_idx
     }
 
@@ -424,6 +556,13 @@ impl ReorderBuffer {
             emit(packet);
             return ReorderOutcome::Bypassed;
         };
+        // First TCP packet of this session: allocate the reorder buffers now
+        // rather than for every idle session in the mesh.
+        if self.pool.warm() {
+            for flow in self.flows.iter_mut() {
+                flow.slots.reserve(PREALLOCATED_BUFFERS);
+            }
+        }
 
         // TCP RST resets matching flow and bypasses
         if parsed.rst {
@@ -443,11 +582,7 @@ impl ReorderBuffer {
             let flow = &mut self.flows[flow_idx];
             flow.expected_seq = parsed.seq.wrapping_add(1);
             flow.initialized = true;
-            flow.slot_count = 0;
-            flow.deadline_ms = 0;
-            for s in &mut flow.slots {
-                s.valid = false;
-            }
+            flow.clear_slots();
             emit(packet);
             return ReorderOutcome::Bypassed;
         }
@@ -459,11 +594,15 @@ impl ReorderBuffer {
         }
 
         let flow_idx = self.find_or_create_flow(&parsed.key, now_ms, &mut emit);
+        let hold_ms = self.micro_deadline_ms;
+        let table_full = self.held() >= MAX_HELD_SLOTS;
+        let pool = &mut self.pool;
         let flow = &mut self.flows[flow_idx];
+        let seq_end = parsed.seq.wrapping_add(parsed.seg_len);
 
         // Uninitialized flow: initialize with this packet's sequence range
         if !flow.initialized {
-            flow.expected_seq = parsed.seq.wrapping_add(parsed.seg_len);
+            flow.expected_seq = seq_end;
             flow.initialized = true;
             flow.last_seen_ms = now_ms;
             emit(packet);
@@ -475,110 +614,108 @@ impl ReorderBuffer {
         // In-order packet
         if parsed.seq == flow.expected_seq {
             emit(packet);
-            flow.expected_seq = parsed.seq.wrapping_add(parsed.seg_len);
-            drain_contiguous_slots(flow, &mut emit);
+            flow.expected_seq = seq_end;
+            drain_contiguous_slots(flow, pool, hold_ms, &mut emit);
             return ReorderOutcome::InOrder;
         }
+
         // Out-of-order gap in the future
         if seq_after(parsed.seq, flow.expected_seq) {
-            let deadline_expired = flow.deadline_ms != 0 && now_ms >= flow.deadline_ms;
-            let buffer_full = flow.slot_count >= MAX_FLOW_REORDER_SLOTS;
-
-            if buffer_full || deadline_expired {
-                self.flush_flow_slots(flow_idx, &mut emit);
-                let flow = &mut self.flows[flow_idx];
-
-                if parsed.seq == flow.expected_seq {
+            let mut outcome = ReorderOutcome::Buffered;
+            if table_full || flow.slot_count >= MAX_FLOW_REORDER_SLOTS {
+                if surface_gap(flow, pool, hold_ms, &mut emit) == 0 {
+                    // Other flows hold it all: there is no room for this one.
+                    flow.expected_seq = seq_end;
                     emit(packet);
-                    flow.expected_seq = parsed.seq.wrapping_add(parsed.seg_len);
-                    return ReorderOutcome::Flushed;
-                } else if seq_after(parsed.seq, flow.expected_seq) {
-                    if packet.len() <= MAX_SLOT_PACKET_LEN {
-                        let slot = &mut flow.slots[0];
-                        slot.seq = parsed.seq;
-                        slot.seg_len = parsed.seg_len;
-                        slot.len = packet.len() as u16;
-                        slot.valid = true;
-                        slot.data[..packet.len()].copy_from_slice(packet);
-                        flow.slot_count = 1;
-                        flow.deadline_ms = now_ms.saturating_add(self.micro_deadline_ms);
-                        return ReorderOutcome::Flushed;
-                    } else {
-                        emit(packet);
-                        flow.expected_seq = parsed.seq.wrapping_add(parsed.seg_len);
-                        return ReorderOutcome::Flushed;
-                    }
-                } else {
-                    emit(packet);
-                    let seq_end = parsed.seq.wrapping_add(parsed.seg_len);
-                    if seq_after(seq_end, flow.expected_seq) {
-                        flow.expected_seq = seq_end;
-                    }
                     return ReorderOutcome::Flushed;
                 }
-            } else if packet.len() <= MAX_SLOT_PACKET_LEN {
-                for slot in flow.slots.iter() {
-                    if slot.valid && slot.seq == parsed.seq {
-                        return ReorderOutcome::Duplicate;
-                    }
-                }
+                outcome = ReorderOutcome::Flushed;
+            } else if flush_expired(flow, pool, hold_ms, now_ms, &mut emit) > 0 {
+                outcome = ReorderOutcome::Flushed;
+            }
 
-                for slot in flow.slots.iter_mut() {
-                    if !slot.valid {
-                        slot.seq = parsed.seq;
-                        slot.seg_len = parsed.seg_len;
-                        slot.len = packet.len() as u16;
-                        slot.valid = true;
-                        slot.data[..packet.len()].copy_from_slice(packet);
-                        flow.slot_count += 1;
-                        if flow.deadline_ms == 0 {
-                            flow.deadline_ms = now_ms.saturating_add(self.micro_deadline_ms);
-                        }
-                        return ReorderOutcome::Buffered;
-                    }
-                }
-
-                return ReorderOutcome::Buffered;
-            } else {
+            // Giving up on a gap may have moved `expected_seq` up to or past us.
+            if seq_leq(parsed.seq, flow.expected_seq) {
                 emit(packet);
-                let seq_end = parsed.seq.wrapping_add(parsed.seg_len);
+                if seq_after(seq_end, flow.expected_seq) {
+                    flow.expected_seq = seq_end;
+                }
+                drain_contiguous_slots(flow, pool, hold_ms, &mut emit);
+                return outcome;
+            }
+
+            let Some(len) = u16::try_from(packet.len())
+                .ok()
+                .filter(|_| packet.len() <= MAX_SLOT_PACKET_LEN)
+            else {
+                // Too big to hold: it goes out now, and what preceded it with it.
+                flush_all(flow, pool, &mut emit);
+                emit(packet);
                 if seq_after(seq_end, flow.expected_seq) {
                     flow.expected_seq = seq_end;
                 }
                 return ReorderOutcome::Bypassed;
+            };
+            let Ok(idx) = flow.insert_position(parsed.seq) else {
+                return ReorderOutcome::Duplicate;
+            };
+            flow.slots.insert(
+                idx,
+                ReorderSlot {
+                    seq: parsed.seq,
+                    seg_len: parsed.seg_len,
+                    len,
+                    valid: true,
+                    arrival_ms: now_ms,
+                    data: pool.take(packet),
+                },
+            );
+            flow.slot_count = flow.slots.len();
+            // A packet landing ahead of the first one narrows the same gap; it
+            // must not restart the clock on it.
+            if flow.deadline_ms == 0 {
+                flow.arm(hold_ms);
             }
+            return outcome;
         }
 
-        // Retransmitted / duplicate / old packet (seq_before(parsed.seq, flow.expected_seq) or exact match)
+        // Retransmitted / duplicate / old packet. Overtaking what is held would
+        // show the sender a packet it sent just now arriving before thousands it
+        // sent earlier, and it would take all of those for lost.
+        if !seq_after(seq_end, flow.expected_seq)
+            && packet.len() <= MAX_SLOT_PACKET_LEN
+            && !table_full
+        {
+            if let Some(last) = flow.slots.back() {
+                let end = last.seq.wrapping_add(last.seg_len);
+                if flow.deferred.is_empty() || seq_after(end, flow.defer_until) {
+                    flow.defer_until = end;
+                }
+                flow.deferred.push_back(pool.take(packet));
+                return ReorderOutcome::Buffered;
+            }
+        }
         emit(packet);
-        if seq_before(parsed.seq, flow.expected_seq) {
-            let seq_end = parsed.seq.wrapping_add(parsed.seg_len);
-            if seq_after(seq_end, flow.expected_seq) {
-                flow.expected_seq = seq_end;
-                drain_contiguous_slots(flow, &mut emit);
-                return ReorderOutcome::InOrder;
-            }
-            return ReorderOutcome::Duplicate;
+        if seq_after(seq_end, flow.expected_seq) {
+            flow.expected_seq = seq_end;
+            drain_contiguous_slots(flow, pool, hold_ms, &mut emit);
+            return ReorderOutcome::InOrder;
         }
-
         ReorderOutcome::Duplicate
     }
 
-    /// Check all active flows for expired reorder deadlines and flush held slots.
+    /// Check all active flows for expired reorder deadlines and release what
+    /// was held behind them.
     ///
     /// Returns the total number of packets flushed.
     pub fn poll_timeouts<F>(&mut self, now_ms: u64, mut emit: F) -> usize
     where
         F: FnMut(&[u8]),
     {
+        let hold_ms = self.micro_deadline_ms;
         let mut total_flushed = 0;
-        for i in 0..MAX_CONCURRENT_TRACKED_FLOWS {
-            if self.flows[i].initialized
-                && self.flows[i].deadline_ms != 0
-                && now_ms >= self.flows[i].deadline_ms
-            {
-                total_flushed += self.flush_flow_slots(i, &mut emit);
-            }
+        for flow in self.flows.iter_mut().filter(|f| f.initialized) {
+            total_flushed += flush_expired(flow, &mut self.pool, hold_ms, now_ms, &mut emit);
         }
         total_flushed
     }
@@ -587,5 +724,53 @@ impl ReorderBuffer {
 impl Default for ReorderBuffer {
     fn default() -> Self {
         Self::new(DEFAULT_REORDER_DEADLINE_MS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reorder_buffers_are_allocated_on_the_first_tcp_packet_only() {
+        let mut buf = ReorderBuffer::new(DEFAULT_REORDER_DEADLINE_MS);
+        assert!(buf.pool.idle.is_empty());
+        assert!(buf.flows.iter().all(|f| f.slots.capacity() == 0));
+        // Not TCP: still nothing.
+        buf.process(&[0u8; 20], false, 1, |_| {});
+        assert!(buf.pool.idle.is_empty());
+        let mut tcp = vec![0u8; 40];
+        tcp[0] = 0x45;
+        tcp[2..4].copy_from_slice(&40u16.to_be_bytes());
+        tcp[9] = 6;
+        tcp[32] = 0x50;
+        tcp[33] = 0x10;
+        buf.process(&tcp, false, 2, |_| {});
+        assert_eq!(buf.pool.idle.len(), PREALLOCATED_BUFFERS);
+        assert!(buf
+            .flows
+            .iter()
+            .all(|f| f.slots.capacity() >= PREALLOCATED_BUFFERS));
+    }
+
+    #[test]
+    fn buffer_pool_reuses_buffers_up_to_its_limit() {
+        let mut pool = BufferPool::new();
+        assert_eq!(pool.idle.len(), 0, "starts empty");
+        let cold = pool.take(b"cold");
+        assert_eq!(cold, b"cold");
+        assert!(cold.capacity() >= MAX_SLOT_PACKET_LEN);
+        assert!(pool.warm(), "first warm allocates");
+        assert!(!pool.warm(), "only once");
+        assert_eq!(pool.idle.len(), PREALLOCATED_BUFFERS);
+        let buf = pool.take(b"packet");
+        assert_eq!(buf, b"packet");
+        assert_eq!(pool.idle.len(), PREALLOCATED_BUFFERS - 1);
+        pool.put(buf);
+        assert_eq!(pool.idle.len(), PREALLOCATED_BUFFERS);
+        for _ in 0..MAX_IDLE_BUFFERS {
+            pool.put(Vec::new());
+        }
+        assert_eq!(pool.idle.len(), MAX_IDLE_BUFFERS);
     }
 }

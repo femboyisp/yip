@@ -1,6 +1,7 @@
 //! The yipd tunnel: binds a UDP socket, creates the TUN/TAP device, then
 //! drives the data loop via a single-threaded epoll `PollDriver` (or
-//! `UringDriver`) backed by [`PeerManager`].
+//! `UringDriver`, or with `pipeline = on` the threaded
+//! [`yip_io::pipeline::run_pipeline`]) backed by [`PeerManager`].
 //!
 //! # Architecture (Task 5)
 //!
@@ -39,27 +40,99 @@ use yip_device::{DeviceKind, TunTap};
 use yip_io::set_socket_buffers;
 
 use crate::addr::MESH_PREFIX_LEN;
-use crate::config::Config;
+use crate::config::{Config, PipelineMode};
 use crate::mode::TunnelMode;
 use crate::peer_manager::PeerManager;
 
 // ── public entry point ────────────────────────────────────────────────────────
 
-/// Run the tunnel: bind, create TUN/TAP, then loop forever via the selected
+/// Why `pipeline = on` (or `auto`) keeps a raw-UDP, single-shard daemon on
+/// `run_poll`, or `None` when the pipeline supports `config`. The pipeline
+/// schedules `tick` differently from `run_poll`, so features that time egress
+/// from it (scheduled junk and cover traffic) or drive the control plane
+/// through it (obfuscation, rendezvous/relay/hole punching, mesh membership)
+/// stay on today's loop.
+fn pipeline_unsupported_reason(config: &Config) -> Option<&'static str> {
+    if config.obf_psk.is_some() {
+        Some("obf_psk")
+    } else if config.rendezvous.is_some() {
+        Some("rendezvous")
+    } else if config.cert.is_some() {
+        Some("mesh membership")
+    } else if config.cover_traffic_ms.is_some() {
+        Some("cover_traffic_ms")
+    } else if config.traffic_defense.preset != yip_obf::TrafficDefensePreset::Off
+        || config.traffic_defense.cover_interval_ms.is_some()
+        || config.traffic_defense.jitter_max_ms != 0
+        || config.traffic_defense.daita_profile != yip_obf::DaitaProfile::Off
+    {
+        Some("traffic_defense")
+    } else {
+        None
+    }
+}
+
+/// Say once that `pipeline = on` does not apply to the path `config` takes
+/// (`reason`), which keeps running `fallback`. Silent for `off` and `auto`.
+fn note_pipeline_unsupported(config: &Config, reason: &str, fallback: &str) {
+    if config.pipeline == PipelineMode::On {
+        eprintln!("yipd: note: pipeline: not supported with {reason}, using {fallback}");
+    }
+}
+
+fn should_use_sharded(config: &Config, is_relay_tls_or_reality: bool) -> bool {
+    config.transport == crate::config::TransportMode::RawUdp
+        && !is_relay_tls_or_reality
+        && (config.xdp || config.shards > 1)
+}
+
+fn should_use_pipeline(config: &Config, use_uring: bool) -> bool {
+    !use_uring
+        && matches!(config.pipeline, PipelineMode::On | PipelineMode::Auto)
+        && match pipeline_unsupported_reason(config) {
+            Some(reason) => {
+                note_pipeline_unsupported(config, reason, "the poll loop");
+                false
+            }
+            None => true,
+        }
+}
+/// Run the tunnel event loop over `config`'s TUN/TAP device and selected
 /// I/O driver, handshaking lazily in-loop as [`PeerManager`] needs to.
 ///
 /// Only returns on a fatal I/O error.
 pub fn run(config: Config) -> io::Result<()> {
     // Regime B single-peer multi-core throughput scaling & AF_XDP kernel bypass:
-    // When shards > 1 or AF_XDP kernel bypass is enabled, delegate to the sharded event loop which
-    // provides symmetric flow pinning (guaranteeing zero TCP reordering), lock-free cross-shard SPSC routing,
-    // multi-port UDP egress pool selection, AF_XDP ring processing, and 20 Hz coalesced timer ticks.
-    if config.shards > 1 || config.xdp {
+    // When shards > 1 or AF_XDP kernel bypass is enabled on raw UDP (without TLS/REALITY relay-dial),
+    // delegate to the sharded event loop which provides symmetric flow pinning (guaranteeing zero TCP
+    // reordering), lock-free cross-shard SPSC routing, multi-port UDP egress pool selection, AF_XDP
+    // ring processing, and 20 Hz coalesced timer ticks.
+    let is_relay_tls_or_reality = matches!(
+        config.rendezvous,
+        Some(crate::config::Rendezvous::Tls { .. } | crate::config::Rendezvous::Reality { .. })
+    );
+    if config.xdp
+        && (config.transport != crate::config::TransportMode::RawUdp || is_relay_tls_or_reality)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "AF_XDP currently only supports raw UDP transport without TLS/REALITY relay-dial",
+        ));
+    }
+    if should_use_sharded(&config, is_relay_tls_or_reality) {
         let shards = config.shards.max(1);
         if config.driver.as_deref() == Some("uring") && shards > 1 {
             eprintln!("yipd: note: driver 'uring' specified with shards > 1; io_uring operates in single-shard mode, using sharded epoll engine");
         }
+        let reason = if config.xdp { "AF_XDP" } else { "shards > 1" };
+        note_pipeline_unsupported(&config, reason, "the sharded loop");
         return crate::sharding::run_sharded(config, shards);
+    }
+    if config.shards > 1 {
+        eprintln!(
+            "yipd: note: shards={} falls back to single-shard event loop for TLS/REALITY relay or non-raw transport",
+            config.shards
+        );
     }
 
     // The data-plane UDP socket is bound lazily, only on the transports that
@@ -212,6 +285,13 @@ pub fn run(config: Config) -> io::Result<()> {
     // Enable anti-DPI obfuscation (3a) when the network `obf_psk` is configured.
     // `None` leaves the manager on the byte-identical 2a/2b/2c plaintext path.
     manager.set_obf_psk(config.obf_psk);
+    if !config.peer_allowed_ips.is_empty() {
+        manager.set_peer_allowed_ips(config.peer_allowed_ips.clone());
+    }
+    let local_ipv4 = config
+        .node_ipv4
+        .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
+    manager.set_local_ipv4(local_ipv4);
     // Opt-in idle cover traffic (3b Task 4): a no-op unless obf is also on
     // (`PeerManager::tick_dispatch` gates cover emission on both).
     if let Some(allow) = config.allow_plaintext_gossip {
@@ -231,7 +311,10 @@ pub fn run(config: Config) -> io::Result<()> {
     }
     manager.set_crypto_workers(config.crypto_workers);
     let control_handle = if let Some(ref path) = config.control_socket {
-        Some(crate::control::ControlHandle::bind(path)?)
+        Some(crate::control::ControlHandle::bind_configured(
+            path,
+            &config.control_roles,
+        )?)
     } else {
         None
     };
@@ -293,6 +376,14 @@ pub fn run(config: Config) -> io::Result<()> {
     // their own (plain IPv4) tunnel addresses independently of this and do
     // not depend on it succeeding.
     assign_mesh_address(&config.device, local_addr);
+    let extra_v4_routes: Vec<(std::net::Ipv4Addr, u8)> = config
+        .peer_allowed_ips
+        .values()
+        .flat_map(|v| v.iter().copied())
+        .collect();
+    if local_ipv4.is_some() || !extra_v4_routes.is_empty() {
+        assign_mesh_ipv4(&config.device, local_ipv4, &extra_v4_routes);
+    }
 
     // Set TUN non-blocking before entering the epoll loop.  run_poll also
     // calls fcntl internally (belt-and-suspenders; idempotent).
@@ -317,6 +408,7 @@ pub fn run(config: Config) -> io::Result<()> {
             .iter()
             .filter_map(|p| p.endpoint.map(|ep| (p.public_key, ep)))
             .collect();
+        note_pipeline_unsupported(&config, "transport=quic", "the QUIC loop");
         let sock = bind_dataplane_udp(&config)?;
         return crate::quic::run_quic(sock, tun_fd, &mut manager, config.local_public, &quic_peers);
     }
@@ -333,6 +425,7 @@ pub fn run(config: Config) -> io::Result<()> {
             .iter()
             .filter_map(|p| p.endpoint.map(|ep| (p.public_key, ep)))
             .collect();
+        note_pipeline_unsupported(&config, "transport=tls", "the TLS loop");
         return crate::tls::run_tls(
             tun_fd,
             &mut manager,
@@ -364,6 +457,7 @@ pub fn run(config: Config) -> io::Result<()> {
     // pump, structurally the same class of loop as `run_quic`/`run_tls`, not
     // `yip_io::uring`/`yip_io::poll::run_poll`.
     if let Some((host, port, relay_addr)) = relay_tls {
+        note_pipeline_unsupported(&config, "rendezvous=tls://", "the relay loop");
         let obf_key = yip_obf::derive_key(
             config
                 .obf_psk
@@ -400,6 +494,7 @@ pub fn run(config: Config) -> io::Result<()> {
     // `SOCK_DGRAM` `UnixDatagram::pair()` socketpair convention and the same
     // `run_relay_tls` pump — the data plane is scheme-agnostic.
     if let Some((host, port, pubkey, short_id, sni, verify, relay_addr)) = relay_reality {
+        note_pipeline_unsupported(&config, "rendezvous=reality://", "the relay loop");
         let obf_key = yip_obf::derive_key(
             config
                 .obf_psk
@@ -438,8 +533,25 @@ pub fn run(config: Config) -> io::Result<()> {
     let udp_fd = sock.as_raw_fd();
     // `sock` is held on the stack until `run()` returns, so `udp_fd` stays valid
     // for the whole driver loop below (which only returns on a fatal I/O error).
+    // `pipeline = on` (or `auto`) swaps `run_poll` for the threaded data plane
+    // (reader, writer and worker threads) on raw-UDP, single-shard epoll configs.
+    let use_pipeline = should_use_pipeline(&config, use_uring);
     if use_uring {
+        note_pipeline_unsupported(&config, "io_uring", "the io_uring loop");
         yip_io::uring::run_uring(udp_fd, tun_fd, &mut manager)
+    } else if use_pipeline {
+        let workers = config.pipeline_workers;
+        eprintln!("yipd: note: pipeline: on (workers={workers})");
+        yip_io::pipeline::run_pipeline(
+            udp_fd,
+            tun_fd,
+            tun.vnet_hdr_len().is_some(),
+            tun.has_uso(),
+            &mut manager,
+            &yip_io::pipeline::PipelineConfig { workers },
+            std::sync::Arc::new(crate::pipeline_work::PipelineStageWork),
+            yip_io::pipeline::Stop::new(),
+        )
     } else {
         yip_io::poll::run_poll(
             udp_fd,
@@ -512,9 +624,126 @@ pub(crate) fn assign_mesh_address(device: &str, local_addr: std::net::Ipv6Addr) 
     }
 }
 
+/// Best-effort: assign the node's configured/cert IPv4 address (`addr/prefix`)
+/// and any static `allowed_ips` routes over `device` via the `ip` CLI.
+pub(crate) fn assign_mesh_ipv4(
+    device: &str,
+    local_ipv4: Option<(std::net::Ipv4Addr, u8)>,
+    routes: &[(std::net::Ipv4Addr, u8)],
+) {
+    if let Some((addr, prefix)) = local_ipv4 {
+        let addr_arg = format!("{addr}/{prefix}");
+        match Command::new("ip")
+            .args(["-4", "addr", "add", &addr_arg, "dev", device])
+            .status()
+        {
+            Ok(s) if s.success() => {}
+            Ok(s) => eprintln!("yipd: `ip -4 addr add {addr_arg} dev {device}` exited {s}"),
+            Err(e) => eprintln!("yipd: could not run ip to assign mesh IPv4 {addr_arg}: {e}"),
+        }
+    }
+    for &(net, prefix) in routes {
+        let route_arg = format!("{net}/{prefix}");
+        match Command::new("ip")
+            .args(["-4", "route", "replace", &route_arg, "dev", device])
+            .status()
+        {
+            Ok(s) if s.success() => {}
+            Ok(s) => eprintln!("yipd: `ip -4 route replace {route_arg} dev {device}` exited {s}"),
+            Err(e) => eprintln!("yipd: could not run ip to add IPv4 route {route_arg}: {e}"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipeline_falls_back_for_control_plane_and_defense_features() {
+        let base =
+            "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+            local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+            peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+            peer_endpoint=127.0.0.1:51820\n\
+            listen=127.0.0.1:51821\ndevice=yip0\npipeline=on\n";
+        let psk = "obf_psk=0404040404040404040404040404040404040404040404040404040404040404\n";
+        let reason = |extra: &str| {
+            let config = Config::parse(&format!("{base}{extra}")).expect("valid config");
+            pipeline_unsupported_reason(&config)
+        };
+        assert_eq!(reason(""), None);
+        assert_eq!(reason(psk), Some("obf_psk"));
+        assert_eq!(reason("rendezvous=127.0.0.1:51822\n"), Some("rendezvous"));
+        assert_eq!(reason("cover_traffic_ms=50\n"), Some("cover_traffic_ms"));
+        let defense =
+            Config::parse(&format!("{base}{psk}traffic_defense=balanced\n")).expect("valid config");
+        assert_eq!(pipeline_unsupported_reason(&defense), Some("obf_psk"));
+        let mut defense = defense;
+        defense.obf_psk = None;
+        assert_eq!(
+            pipeline_unsupported_reason(&defense),
+            Some("traffic_defense")
+        );
+
+        // Each individual traffic_defense knob must trigger fallback independently
+        // (kills || -> && mutants in pipeline_unsupported_reason).
+        let mut only_preset = Config::parse(base).expect("valid config");
+        only_preset.traffic_defense.preset = yip_obf::TrafficDefensePreset::Balanced;
+        only_preset.traffic_defense.cover_interval_ms = None;
+        only_preset.traffic_defense.jitter_max_ms = 0;
+        only_preset.traffic_defense.daita_profile = yip_obf::DaitaProfile::Off;
+        assert_eq!(
+            pipeline_unsupported_reason(&only_preset),
+            Some("traffic_defense")
+        );
+
+        let mut only_cover = Config::parse(base).expect("valid config");
+        only_cover.traffic_defense.cover_interval_ms = Some(50);
+        assert_eq!(
+            pipeline_unsupported_reason(&only_cover),
+            Some("traffic_defense")
+        );
+
+        let mut only_jitter = Config::parse(base).expect("valid config");
+        only_jitter.traffic_defense.jitter_max_ms = 10;
+        assert_eq!(
+            pipeline_unsupported_reason(&only_jitter),
+            Some("traffic_defense")
+        );
+
+        let mut only_daita = Config::parse(base).expect("valid config");
+        only_daita.traffic_defense.daita_profile = yip_obf::DaitaProfile::Balanced;
+        assert_eq!(
+            pipeline_unsupported_reason(&only_daita),
+            Some("traffic_defense")
+        );
+
+        // Verify should_use_sharded and should_use_pipeline decision helpers.
+        let mut cfg = Config::parse(base).expect("valid config");
+        cfg.shards = 1;
+        cfg.xdp = false;
+        assert!(!should_use_sharded(&cfg, false));
+        cfg.shards = 2;
+        assert!(should_use_sharded(&cfg, false));
+        assert!(!should_use_sharded(&cfg, true));
+        cfg.transport = crate::config::TransportMode::Quic;
+        assert!(!should_use_sharded(&cfg, false));
+        cfg.transport = crate::config::TransportMode::RawUdp;
+        cfg.shards = 1;
+        cfg.xdp = true;
+        assert!(should_use_sharded(&cfg, false));
+
+        let mut pcfg = Config::parse(base).expect("valid config");
+        pcfg.pipeline = PipelineMode::Auto;
+        assert!(should_use_pipeline(&pcfg, false));
+        assert!(!should_use_pipeline(&pcfg, true));
+        pcfg.pipeline = PipelineMode::Off;
+        assert!(!should_use_pipeline(&pcfg, false));
+        pcfg.pipeline = PipelineMode::On;
+        pcfg.obf_psk = Some([1u8; 32]);
+        assert!(!should_use_pipeline(&pcfg, false));
+    }
 
     #[test]
     fn test_tunnel_run_fails_on_invalid_device_name() {

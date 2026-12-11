@@ -26,13 +26,13 @@ The following table maps standard WireGuard configuration directives directly to
 | `PrivateKey = <32-byte-base64>` | `local_private = <64-character-hex>` | Node secret key (converted to hex) |
 | *(Derived Public Key)* | `local_public = <64-character-hex>` | Node public key (extracted from `yipd --genkey`) |
 | `ListenPort = 51820` | `listen = 0.0.0.0:443` | `yip` defaults to port 443 to evade DPI port blocks |
-| `Address = 10.0.0.1/24` | `device = yip0` + overlay | Interface name; overlay IP derived cryptographically |
+| `Address = 10.0.0.1/24` | `ipv4 = 10.0.0.1/24` (or `yip-ca --ipv4-pool`) | Optional local IPv4 address; IPv6 `fd00::/8` is derived cryptographically |
 | `MTU = 1420` | Automatic (1280–1420) | `yip` automatically negotiates optimal MTU |
 | `[Peer]` | `[peer]` | Peer definition block |
 | `PublicKey = <32-byte-base64>` | `public_key = <64-character-hex>` | Remote peer public identity (in hex) |
 | `Endpoint = 198.51.100.2:51820` | `endpoint = 198.51.100.2:443` | Remote peer UDP endpoint |
 | `AllowedIPs = 0.0.0.0/0, ::/0` | `route_mode = "ExitNode"` | Full-tunnel default gateway mode |
-| `AllowedIPs = 10.0.0.2/32` | `route_mode = "MeshOnly"` | Default point-to-point overlay routing |
+| `AllowedIPs = 10.0.0.2/32` | `allowed_ips = 10.0.0.2/32` (or cert `node_ipv4`) | Per-peer IPv4 routing + strict ingress RPF |
 | `AllowedIPs = 192.168.1.0/24` | `route_mode = "SplitTunnel"` | Subnet routing with explicit CIDRs |
 | `PersistentKeepalive = 25` | Handled automatically | `yip` sends adaptive heartbeats dynamically |
 | *(None / Classical only)* | `kem = mlkem768` | NIST FIPS 203 hybrid post-quantum KEM (`mlkem768`, `mlkem1024`, `mlkem512`) |
@@ -93,6 +93,7 @@ device        = yip0
 
 [peer]
 public_key    = 6ed3f82ba6450cd14ec52509deb42a87c6a8d2fa91a5a145f2ddcfdb0d675d12
+pq_public_key = <2368-hex-char pq_public= from Host B yipd --genkey>
 endpoint      = 203.0.113.2:443
 ```
 
@@ -124,6 +125,7 @@ route_mode    = "ExitNode"
 
 [peer]
 public_key    = 1f5b6b76d9723a79221777a7450522c32faa7300efd59b0a5efa42665cac0a0a
+pq_public_key = <2368-hex-char pq_public= from Gateway yipd --genkey>
 endpoint      = 198.51.100.1:443
 ```
 

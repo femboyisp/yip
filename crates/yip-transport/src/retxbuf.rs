@@ -4,27 +4,41 @@
 //! oldest entry (by insertion order) when the cap is reached.  Entries older
 //! than `ttl_ms` are considered expired and are not returned by `get`.
 
+use crate::counter_map::CounterMap;
 use crate::FlowClass;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use zeroize::Zeroize;
 
 struct Entry {
     ciphertext: Vec<u8>,
     class: FlowClass,
     object_id: u16,
     inserted_ms: u64,
+    last_retx_ms: Option<u64>,
+    is_plaintext: bool,
 }
 
-/// Bounded LRU+TTL buffer of sent ciphertext objects, keyed by send-counter.
+impl Drop for Entry {
+    fn drop(&mut self) {
+        if self.is_plaintext {
+            self.ciphertext.zeroize();
+        }
+    }
+}
+
+/// Bounded LRU+TTL buffer of sent ciphertext (or deferred-seal plaintext)
+/// objects, keyed by send-counter.
 ///
 /// Used by the ARQ sender: after [`Self::put`]ting an object, a later NACK can
 /// retrieve it via [`Self::get`] and retransmit it with the *same* `object_id` so
 /// the receiver's existing FEC decoder is topped up rather than a new one
 /// being started.
 pub struct RetxBuffer {
-    map: HashMap<u64, Entry>,
+    map: CounterMap<Entry>,
     order: VecDeque<u64>,
     max: usize,
     ttl_ms: u64,
+    plaintext_count: usize,
 }
 
 impl RetxBuffer {
@@ -32,11 +46,17 @@ impl RetxBuffer {
     /// age exceeds `ttl_ms` milliseconds.
     pub fn new(max: usize, ttl_ms: u64) -> Self {
         Self {
-            map: HashMap::new(),
+            map: CounterMap::default(),
             order: VecDeque::new(),
             max: max.max(1),
             ttl_ms,
+            plaintext_count: 0,
         }
+    }
+
+    /// Whether any currently retained entry holds unsealed plaintext.
+    pub fn has_plaintext(&self) -> bool {
+        self.plaintext_count > 0
     }
 
     /// Number of entries currently in the buffer.
@@ -63,13 +83,48 @@ impl RetxBuffer {
         object_id: u16,
         now_ms: u64,
     ) -> Option<Vec<u8>> {
+        self.put_inner(counter, ciphertext, class, object_id, now_ms, false)
+    }
+
+    /// Store a sent object whose payload is still plaintext (for deferred
+    /// sealing on ARQ retransmit). Evicted or replaced plaintext buffers are
+    /// zeroed before being returned or dropped.
+    pub fn put_plaintext(
+        &mut self,
+        counter: u64,
+        plaintext: Vec<u8>,
+        class: FlowClass,
+        object_id: u16,
+        now_ms: u64,
+    ) -> Option<Vec<u8>> {
+        self.put_inner(counter, plaintext, class, object_id, now_ms, true)
+    }
+
+    fn put_inner(
+        &mut self,
+        counter: u64,
+        payload: Vec<u8>,
+        class: FlowClass,
+        object_id: u16,
+        now_ms: u64,
+        is_plaintext: bool,
+    ) -> Option<Vec<u8>> {
         // Defensive: if this counter already exists, update it in place without
         // pushing to the order deque again (which would create a phantom entry).
         if let Some(existing) = self.map.get_mut(&counter) {
-            let old = std::mem::replace(&mut existing.ciphertext, ciphertext);
+            let mut old = std::mem::replace(&mut existing.ciphertext, payload);
+            if existing.is_plaintext {
+                old.zeroize();
+                self.plaintext_count = self.plaintext_count.saturating_sub(1);
+            }
+            if is_plaintext {
+                self.plaintext_count += 1;
+            }
             existing.class = class;
             existing.object_id = object_id;
             existing.inserted_ms = now_ms;
+            existing.last_retx_ms = None;
+            existing.is_plaintext = is_plaintext;
             return Some(old);
         }
 
@@ -78,21 +133,31 @@ impl RetxBuffer {
 
         if self.map.len() >= self.max {
             if let Some(old) = self.order.pop_front() {
-                if let Some(entry) = self.map.remove(&old) {
+                if let Some(mut entry) = self.map.remove(&old) {
+                    if entry.is_plaintext {
+                        entry.ciphertext.zeroize();
+                        entry.is_plaintext = false;
+                        self.plaintext_count = self.plaintext_count.saturating_sub(1);
+                    }
                     if recycled.is_none() {
-                        recycled = Some(entry.ciphertext);
+                        recycled = Some(std::mem::take(&mut entry.ciphertext));
                     }
                 }
             }
         }
 
+        if is_plaintext {
+            self.plaintext_count += 1;
+        }
         self.map.insert(
             counter,
             Entry {
-                ciphertext,
+                ciphertext: payload,
                 class,
                 object_id,
                 inserted_ms: now_ms,
+                last_retx_ms: None,
+                is_plaintext,
             },
         );
         self.order.push_back(counter);
@@ -105,11 +170,50 @@ impl RetxBuffer {
     /// - the entry does not exist, or
     /// - the entry is older than `ttl_ms` (measured from `now_ms`).
     pub fn get(&self, counter: u64, now_ms: u64) -> Option<(&[u8], FlowClass, u16)> {
+        let (bytes, class, oid, _) = self.get_with_kind(counter, now_ms)?;
+        Some((bytes, class, oid))
+    }
+
+    /// Retrieve a stored object by send-counter along with whether it holds
+    /// unsealed plaintext (`true`) or already-sealed ciphertext (`false`).
+    pub fn get_with_kind(
+        &self,
+        counter: u64,
+        now_ms: u64,
+    ) -> Option<(&[u8], FlowClass, u16, bool)> {
         let entry = self.map.get(&counter)?;
         if now_ms.saturating_sub(entry.inserted_ms) > self.ttl_ms {
             return None;
         }
-        Some((&entry.ciphertext, entry.class, entry.object_id))
+        Some((
+            &entry.ciphertext,
+            entry.class,
+            entry.object_id,
+            entry.is_plaintext,
+        ))
+    }
+
+    /// Whether `counter` was retransmitted less than `min_gap_ms` ago, so a
+    /// repeated NACK for it must predate that repair's arrival.
+    pub fn recently_retransmitted(&self, counter: u64, now_ms: u64, min_gap_ms: u64) -> bool {
+        self.map
+            .get(&counter)
+            .and_then(|e| e.last_retx_ms)
+            .is_some_and(|at| now_ms.saturating_sub(at) < min_gap_ms)
+    }
+
+    /// Whether `counter` has been retransmitted at all.
+    pub fn was_retransmitted(&self, counter: u64) -> bool {
+        self.map
+            .get(&counter)
+            .is_some_and(|e| e.last_retx_ms.is_some())
+    }
+
+    /// Note that `counter` was retransmitted at `now_ms`.
+    pub fn mark_retransmitted(&mut self, counter: u64, now_ms: u64) {
+        if let Some(e) = self.map.get_mut(&counter) {
+            e.last_retx_ms = Some(now_ms);
+        }
     }
 
     /// Evict all entries whose age exceeds `ttl_ms`.
@@ -122,9 +226,14 @@ impl RetxBuffer {
                 .is_none_or(|e| now_ms.saturating_sub(e.inserted_ms) > self.ttl_ms);
             if expired {
                 let k = self.order.pop_front().expect("front exists");
-                if let Some(entry) = self.map.remove(&k) {
+                if let Some(mut entry) = self.map.remove(&k) {
+                    if entry.is_plaintext {
+                        entry.ciphertext.zeroize();
+                        entry.is_plaintext = false;
+                        self.plaintext_count = self.plaintext_count.saturating_sub(1);
+                    }
                     if evicted.is_none() {
-                        evicted = Some(entry.ciphertext);
+                        evicted = Some(std::mem::take(&mut entry.ciphertext));
                     }
                 }
             } else {
@@ -148,6 +257,31 @@ mod tests {
         assert_eq!(ct, &[1, 2, 3]);
         assert_eq!(class, FlowClass::Bulk);
         assert_eq!(oid, 99);
+        assert!(!b.has_plaintext());
+    }
+
+    #[test]
+    fn retx_tracks_plaintext_per_entry_and_zeroizes_on_evict() {
+        let mut b = RetxBuffer::new(2, 2000);
+        assert!(!b.has_plaintext());
+        b.put_plaintext(1, vec![0xaa, 0xbb], FlowClass::Default, 10, 0);
+        b.put(2, vec![0xcc, 0xdd], FlowClass::Default, 11, 0);
+        assert!(b.has_plaintext());
+        assert_eq!(
+            b.get_with_kind(1, 0),
+            Some((&[0xaa, 0xbb][..], FlowClass::Default, 10, true))
+        );
+        assert_eq!(
+            b.get_with_kind(2, 0),
+            Some((&[0xcc, 0xdd][..], FlowClass::Default, 11, false))
+        );
+        // Evicting counter 1 returns a zeroized+cleared buffer (retaining capacity) and clears has_plaintext.
+        let recycled = b
+            .put(3, vec![0xee], FlowClass::Default, 12, 0)
+            .expect("evicted");
+        assert!(recycled.is_empty());
+        assert!(recycled.capacity() >= 2);
+        assert!(!b.has_plaintext());
     }
 
     #[test]
@@ -155,6 +289,22 @@ mod tests {
         let mut b = RetxBuffer::new(1024, 2000);
         b.put(7, vec![1], FlowClass::Bulk, 0, 0);
         assert!(b.get(7, 3000).is_none(), "expired past ttl");
+    }
+
+    #[test]
+    fn retransmit_spacing_is_tracked_per_counter() {
+        let mut b = RetxBuffer::new(16, 2000);
+        b.put(7, vec![1], FlowClass::Bulk, 1, 0);
+        assert!(!b.recently_retransmitted(7, 100, 50));
+        assert!(!b.was_retransmitted(7));
+        b.mark_retransmitted(7, 100);
+        assert!(b.was_retransmitted(7));
+        assert!(b.recently_retransmitted(7, 149, 50));
+        assert!(!b.recently_retransmitted(7, 150, 50));
+        b.mark_retransmitted(8, 150); // unknown counter: no effect
+        assert!(!b.recently_retransmitted(8, 150, 50));
+        b.put(7, vec![2], FlowClass::Bulk, 2, 160);
+        assert!(!b.recently_retransmitted(7, 160, 50), "new object");
     }
 
     #[test]
@@ -275,5 +425,22 @@ mod tests {
             b.put(42, vec![99], FlowClass::Realtime, 33, 200);
         }
         assert_eq!(b.len(), 1, "after 100 duplicate puts: len == 1");
+    }
+
+    #[test]
+    fn duplicate_put_updates_plaintext_count_accurately() {
+        let mut b = RetxBuffer::new(10, 2_000_000);
+        // Overwriting a ciphertext entry with a plaintext entry must increment plaintext_count
+        // from 0 to 1 (kills += -> *= and += -> -= in put_inner).
+        b.put(7, vec![1, 2], FlowClass::Default, 1, 0);
+        assert!(!b.has_plaintext());
+        b.put_plaintext(7, vec![3, 4], FlowClass::Default, 1, 10);
+        assert!(b.has_plaintext());
+        // Overwriting a plaintext entry with another plaintext entry keeps plaintext_count == 1.
+        b.put_plaintext(7, vec![5, 6], FlowClass::Default, 1, 20);
+        assert!(b.has_plaintext());
+        // Overwriting back to ciphertext drops plaintext_count to 0.
+        b.put(7, vec![7, 8], FlowClass::Default, 1, 30);
+        assert!(!b.has_plaintext());
     }
 }

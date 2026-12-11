@@ -16,7 +16,7 @@ pub mod rlnc;
 pub use rlnc::{RlncDecoder, RlncEncoder};
 
 pub mod classify;
-pub use classify::{is_pure_tcp_ack, Classifier, FlowKey, PolicyRule};
+pub use classify::{is_pure_tcp_ack, is_tcp_handshake, Classifier, FlowKey, PolicyRule};
 
 pub mod flow;
 pub use flow::FlowTable;
@@ -52,8 +52,12 @@ pub use feedback::{LossReport, MAX_NACK};
 pub mod lossdetect;
 pub use lossdetect::LossDetector;
 
+pub mod counter_map;
 pub mod retxbuf;
 pub use retxbuf::RetxBuffer;
+
+pub mod rtt;
+pub use rtt::RttEstimator;
 
 pub mod reorder;
 pub use reorder::{
@@ -61,7 +65,6 @@ pub use reorder::{
     MAX_FLOW_REORDER_SLOTS, MAX_SLOT_PACKET_LEN,
 };
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 /// Latency/reliability class assigned to a flow by the classifier.
@@ -139,33 +142,59 @@ pub struct Transport {
     classifier: Classifier,
     encoder: FecEncoder,
     controllers: [AdaptiveController; 4],
-    reassemblers: HashMap<u8, FecReassembler>,
+    reassemblers: [Option<FecReassembler>; 4],
     /// Reed–Solomon symbol size applied to every class's [`FlowParams`], overriding
     /// the per-class default from `FlowClass::params()`. Raw/obf mode passes
     /// `1200` (byte-identical to the pre-3c.1 hardcode); QUIC mode (Tasks 4/5)
     /// will pass a different value.
     symbol_size: u16,
+    /// Timestamp of the latest classified packet, pacing duplicate emission.
+    now_ms: u64,
+    /// The latest classified packet was a TCP SYN or SYN-ACK; its object gets
+    /// [`HANDSHAKE_REPAIRS`] repair symbols at least.
+    handshake: bool,
+    /// The latest classified packet belongs to a young TCP connection: it gets
+    /// [`HANDSHAKE_REPAIRS`] too while the link shows loss.
+    young_tcp: bool,
 }
+
+/// Measured loss, averaged, above which a young TCP connection's packets get
+/// the handshake's protection.
+const YOUNG_TCP_MIN_LOSS: f32 = 0.0025;
+
+/// Repair symbols a TCP SYN or SYN-ACK is sent with at least, whatever the
+/// link is doing: three copies in all, so 10% random loss drops one in a
+/// thousand. A lost one costs the inner TCP its 1 s handshake timeout and
+/// leaves it growing from a window of a few packets (#312).
+const HANDSHAKE_REPAIRS: u32 = 2;
 
 impl Transport {
     /// Build a transport with the given classifier policy rules and Reed–Solomon
     /// `symbol_size`, applied to every class's [`FlowParams`] in place of the
     /// per-class default from `FlowClass::params()`.
     pub fn new(rules: Vec<PolicyRule>, symbol_size: u16) -> Self {
-        let mut default_ctrl = AdaptiveController::new_for(FlowClass::Default.params());
-        default_ctrl.set_min_ratio(0.0);
         Self {
             classifier: Classifier::new(rules),
             encoder: FecEncoder::new(),
-            controllers: [
-                AdaptiveController::new_for(FlowClass::Realtime.params()),
-                AdaptiveController::new_for(FlowClass::Bulk.params()),
-                default_ctrl,
-                AdaptiveController::new_for(FlowClass::Ack.params()),
-            ],
-            reassemblers: HashMap::new(),
+            controllers: Self::default_controllers(),
+            reassemblers: [None, None, None, None],
             symbol_size,
+            now_ms: 0,
+            handshake: false,
+            young_tcp: false,
         }
+    }
+
+    /// Fresh per-class controllers, indexed by [`class_index`].
+    fn default_controllers() -> [AdaptiveController; 4] {
+        let mut default_ctrl = AdaptiveController::new_for(FlowClass::Default.params());
+        default_ctrl.set_min_ratio(0.0);
+        [
+            AdaptiveController::new_for(FlowClass::Realtime.params()),
+            AdaptiveController::new_for(FlowClass::Bulk.params()),
+            default_ctrl,
+            AdaptiveController::new_for(FlowClass::Ack.params()),
+        ]
     }
 
     /// Reconfigure shard start object id and stride increment for multi-core scaling.
@@ -176,7 +205,7 @@ impl Transport {
     /// Dynamically update the active symbol size for future encodes and reassembly.
     pub fn set_symbol_size(&mut self, symbol_size: u16) {
         self.symbol_size = symbol_size;
-        for re in self.reassemblers.values_mut() {
+        for re in self.reassemblers.iter_mut().flatten() {
             re.set_symbol_size(symbol_size);
         }
     }
@@ -188,7 +217,7 @@ impl Transport {
 
     /// `class`'s default [`FlowParams`], with `symbol_size` overridden by the
     /// value this `Transport` was constructed with.
-    fn params_for(&self, class: FlowClass) -> FlowParams {
+    pub fn params_for(&self, class: FlowClass) -> FlowParams {
         let mut params = class.params();
         params.symbol_size = self.symbol_size;
         params
@@ -204,12 +233,12 @@ impl Transport {
         l2: bool,
         now_ms: u64,
     ) -> (FlowClass, Vec<Symbol>) {
-        let class = self.classifier.classify(inner, l2, now_ms);
+        let class = self.classify(inner, l2, now_ms);
         let params = self.params_for(class);
         let source = u32::try_from(ciphertext.len().div_ceil(usize::from(params.symbol_size)))
             .unwrap_or(u32::MAX)
             .max(1);
-        let repair = self.controllers[class_index(class)].repair_count(source);
+        let repair = self.next_repairs(class, source);
         let syms = self.encoder.encode(ciphertext, params, repair);
         (class, syms)
     }
@@ -237,7 +266,55 @@ impl Transport {
     /// assert_eq!(class, FlowClass::Default);
     /// ```
     pub fn classify(&mut self, inner: &[u8], l2: bool, now_ms: u64) -> FlowClass {
-        self.classifier.classify(inner, l2, now_ms)
+        self.now_ms = now_ms;
+        self.handshake = is_tcp_handshake(inner, l2);
+        let class = self.classifier.classify(inner, l2, now_ms);
+        self.young_tcp = self.classifier.young_tcp();
+        class
+    }
+
+    /// Whether any class has measured loss on the link (see [`YOUNG_TCP_MIN_LOSS`]).
+    fn link_shows_loss(&self) -> bool {
+        self.controllers
+            .iter()
+            .any(|c| c.is_initialized() && c.ewma_loss() >= YOUNG_TCP_MIN_LOSS)
+    }
+
+    /// Repair symbols for the next object of `class`, raised for a TCP
+    /// handshake segment (see [`HANDSHAKE_REPAIRS`]).
+    fn next_repairs(&mut self, class: FlowClass, source: u32) -> u32 {
+        let repair = self.controllers[class_index(class)].next_repair_count(source, self.now_ms);
+        let young = std::mem::take(&mut self.young_tcp) && self.link_shows_loss();
+        if std::mem::take(&mut self.handshake) || young {
+            repair.max(HANDSHAKE_REPAIRS)
+        } else {
+            repair
+        }
+    }
+
+    /// Plan an encode for a ciphertext of `ciphertext_len` bytes without
+    /// running RS-FEC yet: allocates `object_id` and returns
+    /// `(object_id, repair_count, params)`.
+    pub fn plan_encode_with_class(
+        &mut self,
+        ciphertext_len: usize,
+        class: FlowClass,
+    ) -> (u16, u32, FlowParams) {
+        let params = self.params_for(class);
+        let source = u32::try_from(ciphertext_len.div_ceil(usize::from(params.symbol_size)))
+            .unwrap_or(u32::MAX)
+            .max(1);
+        let repair = self.next_repairs(class, source);
+        let object_id = self.encoder.advance_object_id();
+        (object_id, repair, params)
+    }
+
+    /// Whether an object of `object_size` bytes in `class` fits in a single
+    /// FEC source symbol (`K == 1`).
+    #[must_use]
+    pub fn is_single_symbol_size(&self, object_size: u32, class: FlowClass) -> bool {
+        let symbol_size = u32::from(self.params_for(class).symbol_size);
+        object_size > 0 && object_size <= symbol_size
     }
 
     /// Zero-allocation encode using an explicit pre-computed `FlowClass`.
@@ -262,7 +339,7 @@ impl Transport {
         let source = u32::try_from(ciphertext.len().div_ceil(usize::from(params.symbol_size)))
             .unwrap_or(u32::MAX)
             .max(1);
-        let repair = self.controllers[class_index(class)].repair_count(source);
+        let repair = self.next_repairs(class, source);
         self.encoder.encode_scratch(ciphertext, params, repair)
     }
 
@@ -288,11 +365,10 @@ impl Transport {
         now_ms: u64,
     ) -> Option<Vec<u8>> {
         let params = self.params_for(class);
-        let idx = u8::try_from(class_index(class)).expect("4 classes");
+        let idx = class_index(class);
         let deadline_ms = params.deadline.as_millis() as u64;
-        self.reassemblers
-            .entry(idx)
-            .or_insert_with(|| FecReassembler::new(params.symbol_size, 256))
+        self.reassemblers[idx]
+            .get_or_insert_with(|| FecReassembler::new(params.symbol_size, 256))
             .push(object_key, symbol, now_ms, deadline_ms)
     }
 
@@ -306,12 +382,29 @@ impl Transport {
         now_ms: u64,
     ) -> Option<&[u8]> {
         let params = self.params_for(class);
-        let idx = u8::try_from(class_index(class)).expect("4 classes");
+        let idx = class_index(class);
         let deadline_ms = params.deadline.as_millis() as u64;
-        self.reassemblers
-            .entry(idx)
-            .or_insert_with(|| FecReassembler::new(params.symbol_size, 256))
+        self.reassemblers[idx]
+            .get_or_insert_with(|| FecReassembler::new(params.symbol_size, 256))
             .push_borrowed(object_key, symbol, now_ms, deadline_ms)
+    }
+
+    /// Feed a received symbol into the FEC reassembler for `class`, borrowing
+    /// `symbol.data` directly with zero copies and zero heap allocations for
+    /// single-symbol (`K == 1`) source objects.
+    pub fn decode_zero_copy<'a>(
+        &'a mut self,
+        object_key: u64,
+        symbol: &'a Symbol,
+        class: FlowClass,
+        now_ms: u64,
+    ) -> Option<&'a [u8]> {
+        let params = self.params_for(class);
+        let idx = class_index(class);
+        let deadline_ms = params.deadline.as_millis() as u64;
+        self.reassemblers[idx]
+            .get_or_insert_with(|| FecReassembler::new(params.symbol_size, 256))
+            .push_zero_copy(object_key, symbol, now_ms, deadline_ms)
     }
 
     /// Update the classifier flow table with an observed decrypted ingress packet.
@@ -342,12 +435,37 @@ impl Transport {
         self.controllers[class_index(class)].observe_loss(loss);
     }
 
+    /// Carry adaptive FEC/loss controller state from a superseded epoch
+    /// (`rekey`) so the new epoch keeps the measured path loss and ratio.
+    pub fn adopt_controllers_from(&mut self, old: &Self) {
+        self.controllers = old.controllers.clone();
+    }
+
     /// Current repair ratio for the `Bulk` class controller.
     ///
     /// Useful for diagnostics: on a clean link this decays to 0.0 (ARQ bypass
     /// fires, no proactive FEC symbols sent for bulk traffic).
     pub fn bulk_repair_ratio(&self) -> f32 {
         self.controllers[class_index(FlowClass::Bulk)].ratio()
+    }
+
+    /// Report `lost` of `sent` `class` packets that carried no parity; see
+    /// [`AdaptiveController::observe_unprotected`].
+    pub fn observe_unprotected(&mut self, class: FlowClass, lost: u32, sent: u32) {
+        self.controllers[class_index(class)].observe_unprotected(lost, sent);
+    }
+
+    /// Have ARQ classes protect objects up front on a lossy path instead of
+    /// waiting for repair; see [`AdaptiveController::set_proactive`].
+    pub fn set_proactive(&mut self, proactive: bool) {
+        self.controllers[class_index(FlowClass::Bulk)].set_proactive(proactive);
+    }
+
+    /// Have ARQ classes protect every object under heavy loss where a repair
+    /// would always be too slow; see
+    /// [`AdaptiveController::set_too_long_to_repair`].
+    pub fn set_too_long_to_repair(&mut self, too_long: bool) {
+        self.controllers[class_index(FlowClass::Bulk)].set_too_long_to_repair(too_long);
     }
 
     /// Dynamically override the repair ratio across all flow class controllers.
@@ -358,6 +476,12 @@ impl Transport {
         }
     }
 
+    /// Remove any parity floor set by [`Self::set_fec_repair_ratio`], returning
+    /// every class to its own adaptive controller defaults.
+    pub fn clear_fec_repair_floor(&mut self) {
+        self.controllers = Self::default_controllers();
+    }
+
     /// Total count of FEC symbols produced by the encoder.
     pub fn total_symbols_tx(&self) -> u64 {
         self.encoder.symbols_encoded()
@@ -366,7 +490,8 @@ impl Transport {
     /// Total number of objects reconstructed via repair/parity shards across all classes.
     pub fn fec_recovered_count(&self) -> u64 {
         self.reassemblers
-            .values()
+            .iter()
+            .flatten()
             .map(|r| r.recovered_count())
             .sum()
     }
@@ -374,7 +499,8 @@ impl Transport {
     /// Total number of objects dropped due to expiration or capacity eviction before decoding.
     pub fn fec_unrecoverable_count(&self) -> u64 {
         self.reassemblers
-            .values()
+            .iter()
+            .flatten()
             .map(|r| r.unrecoverable_count())
             .sum()
     }
@@ -383,6 +509,110 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tcp_with_flags(flags: u8, payload: usize) -> Vec<u8> {
+        let total = u16::try_from(40 + payload).unwrap();
+        let mut p = vec![0x45, 0];
+        p.extend_from_slice(&total.to_be_bytes());
+        p.extend_from_slice(&[0, 0, 0x40, 0, 64, 6, 0, 0, 10, 9, 0, 2, 10, 9, 0, 1]);
+        p.extend_from_slice(&[0xe2, 0x84, 0x14, 0x51, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, flags]);
+        p.extend_from_slice(&[0xff, 0xff, 0, 0, 0, 0]);
+        p.resize(usize::from(total), 0xaa);
+        p
+    }
+
+    /// A TCP connection's first packets are as costly to lose as its SYN: with
+    /// nothing sent after them the tunnel cannot see the gap, and the inner
+    /// TCP's retransmission timeout leaves it crawling (#312). While the link
+    /// shows loss they go out three times; later packets and clean links are
+    /// unaffected.
+    #[test]
+    fn decode_zero_copy_borrows_k1_and_dedupes() {
+        let mut tx = Transport::new(vec![], 1200);
+        let mut rx = Transport::new(vec![], 1200);
+        let payload = vec![0x7Cu8; 300];
+        let syms = tx.encode_scratch_with_class(&payload, FlowClass::Default);
+        let sym = syms[0].clone();
+        let out = rx
+            .decode_zero_copy(1, &sym, FlowClass::Default, 10)
+            .expect("single symbol decodes");
+        assert!(std::ptr::eq(out.as_ptr(), sym.data.as_ptr()));
+        assert_eq!(out, payload.as_slice());
+        assert!(rx
+            .decode_zero_copy(1, &sym, FlowClass::Default, 11)
+            .is_none());
+    }
+
+    #[test]
+    fn young_tcp_connections_get_copies_while_the_link_is_lossy() {
+        let data = tcp_with_flags(0x18, 37);
+
+        let mut clean = Transport::new(vec![], 1200);
+        let class = clean.classify(&data, false, 0);
+        assert_eq!(
+            clean.encode_scratch_with_class(&[0u8; 80], class).len(),
+            1,
+            "clean link"
+        );
+
+        let mut lossy = Transport::new(vec![], 1200);
+        lossy.observe_loss(FlowClass::Default, 0.05);
+        let mut sizes = Vec::new();
+        for i in 0..20 {
+            let class = lossy.classify(&data, false, i);
+            sizes.push(lossy.encode_scratch_with_class(&[0u8; 80], class).len());
+        }
+        assert!(sizes[..16].iter().all(|&n| n == 3), "first 16: {sizes:?}");
+        assert!(
+            sizes[16..].iter().all(|&n| n < 3),
+            "later packets: {sizes:?}"
+        );
+
+        // Loss measured, and measured to be nil: no copies.
+        let mut measured_clean = Transport::new(vec![], 1200);
+        measured_clean.observe_loss(FlowClass::Default, 0.0);
+        let class = measured_clean.classify(&data, false, 0);
+        let n = measured_clean
+            .encode_scratch_with_class(&[0u8; 80], class)
+            .len();
+        assert_eq!(n, 1, "loss measured at zero");
+
+        // A young UDP flow is not a TCP connection.
+        let mut udp = data.clone();
+        udp[9] = 17;
+        let mut lossy_udp = Transport::new(vec![], 1200);
+        lossy_udp.observe_loss(FlowClass::Default, 0.05);
+        let class = lossy_udp.classify(&udp, false, 0);
+        let n = lossy_udp.encode_scratch_with_class(&[0u8; 80], class).len();
+        assert!(n < 3, "young UDP got {n} symbols");
+    }
+
+    /// A lost SYN or SYN-ACK costs the inner TCP its 1 s handshake timeout and
+    /// leaves it starting with a congestion window of a few packets (#312), so
+    /// both go out three times over whatever else the link is doing.
+    #[test]
+    fn tcp_handshake_segments_go_out_three_times() {
+        let mut t = Transport::new(vec![], 1200);
+        for flags in [0x02, 0x12] {
+            t.classify(&tcp_with_flags(flags, 0), false, 0);
+            let syms = t.encode_scratch_with_class(&[0u8; 60], FlowClass::Default);
+            assert_eq!(
+                syms.len(),
+                3,
+                "flags {flags:#x}: one source and two repairs"
+            );
+        }
+        // Nothing else is affected: a plain data segment, an ACK, an RST.
+        for flags in [0x18, 0x10, 0x04, 0x14] {
+            let class = t.classify(&tcp_with_flags(flags, 0), false, 0);
+            let syms = t.encode_scratch_with_class(&[0u8; 60], class);
+            assert!(
+                syms.len() < 3,
+                "flags {flags:#x} got {} symbols",
+                syms.len()
+            );
+        }
+    }
 
     #[test]
     fn default_flow_class_is_default() {
@@ -570,6 +800,29 @@ mod tests {
         }
     }
 
+    /// The switch reaches the bulk class: once loss is seen, every bulk object
+    /// carries copies on a path too long to repair under heavy loss.
+    #[test]
+    fn too_long_to_repair_protects_bulk_objects() {
+        let copies = |too_long: bool| {
+            let mut t = Transport::new(vec![], 1200);
+            for _ in 0..100 {
+                t.observe_unprotected(FlowClass::Bulk, 50, 1_000);
+            }
+            t.observe_loss(FlowClass::Bulk, 0.0);
+            t.set_too_long_to_repair(too_long);
+            (0..50)
+                .map(|_| {
+                    t.encode_scratch_with_class(&[7; 100], FlowClass::Bulk)
+                        .len()
+                        - 1
+                })
+                .sum::<usize>()
+        };
+        assert_eq!(copies(true), 100, "two copies each at 5% loss");
+        assert!(copies(false) < 10, "proportional to the loss");
+    }
+
     #[test]
     fn test_transport_set_shard() {
         let mut t = Transport::new(vec![], 1200);
@@ -656,6 +909,46 @@ mod tests {
             let ratio = t.controllers[class_index(*class)].ratio();
             assert!((ratio - 0.42).abs() < 1e-5);
             assert!((t.controllers[class_index(*class)].min_ratio() - 0.42).abs() < 1e-5);
+        }
+    }
+
+    /// Raw-loss evidence and the proactive switch must reach the Bulk controller.
+    #[test]
+    fn raw_loss_and_proactive_reach_the_bulk_controller() {
+        let mut t = Transport::new(vec![], 1200);
+        t.observe_unprotected(FlowClass::Bulk, 0, 1_000_000);
+        let raw = t.controllers[class_index(FlowClass::Bulk)].raw_loss();
+        assert!(raw < 1e-5, "{raw}");
+        t.observe_unprotected(FlowClass::Bulk, 100_000, 1_000_000);
+
+        t.observe_loss(FlowClass::Bulk, 0.0);
+        t.controllers[class_index(FlowClass::Bulk)].set_ratio(0.0);
+        let ct = vec![0u8; 1000];
+        assert_eq!(t.encode_scratch_with_class(&ct, FlowClass::Bulk).len(), 1);
+        t.set_proactive(true);
+        assert_eq!(t.encode_scratch_with_class(&ct, FlowClass::Bulk).len(), 3);
+        t.set_proactive(false);
+        assert_eq!(t.encode_scratch_with_class(&ct, FlowClass::Bulk).len(), 1);
+    }
+
+    #[test]
+    fn clear_fec_repair_floor_restores_class_defaults() {
+        let mut t = Transport::new(vec![], 1200);
+        t.set_fec_repair_ratio(0.42);
+        t.clear_fec_repair_floor();
+        let fresh = Transport::new(vec![], 1200);
+        for class in [
+            FlowClass::Realtime,
+            FlowClass::Bulk,
+            FlowClass::Default,
+            FlowClass::Ack,
+        ] {
+            let i = class_index(class);
+            assert_eq!(t.controllers[i].ratio(), fresh.controllers[i].ratio());
+            assert_eq!(
+                t.controllers[i].min_ratio(),
+                fresh.controllers[i].min_ratio()
+            );
         }
     }
 
@@ -763,5 +1056,25 @@ mod tests {
             "encode_scratch_with_class must produce symbols"
         );
         assert_eq!(syms_explicit.len(), 4);
+    }
+
+    #[test]
+    fn is_single_symbol_size_boundaries_and_adopt_controllers() {
+        let mut t1 = Transport::new(vec![], 1200);
+        let sym = u32::from(t1.params_for(FlowClass::Bulk).symbol_size);
+        assert!(!t1.is_single_symbol_size(0, FlowClass::Bulk));
+        assert!(t1.is_single_symbol_size(1, FlowClass::Bulk));
+        assert!(t1.is_single_symbol_size(sym, FlowClass::Bulk));
+        assert!(!t1.is_single_symbol_size(sym + 1, FlowClass::Bulk));
+
+        for _ in 0..10 {
+            t1.observe_loss(FlowClass::Bulk, 0.15);
+        }
+        let ratio = t1.bulk_repair_ratio();
+        assert!(ratio > 0.0);
+        let mut t2 = Transport::new(vec![], 1200);
+        assert!((t2.bulk_repair_ratio() - ratio).abs() > 1e-4);
+        t2.adopt_controllers_from(&t1);
+        assert!((t2.bulk_repair_ratio() - ratio).abs() < 1e-6);
     }
 }

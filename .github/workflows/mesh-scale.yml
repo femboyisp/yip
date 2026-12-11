@@ -1,0 +1,90 @@
+---
+# yipd mesh-scale check: one node with thousands of peers, on one CPU.
+# Gates, with and without obfuscation: every peer establishes, packets are
+# delivered, memory per established peer, ingress cost against a 16-peer
+# mesh, steady-state tick cost per peer and handshake throughput against the
+# small mesh (#388).
+name: mesh-scale
+on:
+  pull_request:
+    paths:
+      - 'bin/yipd/**'
+      - 'crates/yip-transport/**'
+      - 'crates/yip-crypto/**'
+      - 'crates/yip-obf/**'
+      - 'crates/yip-wire/**'
+      - 'Cargo.lock'
+      - '.github/workflows/mesh-scale.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'bin/yipd/**'
+      - 'crates/yip-transport/**'
+      - 'crates/yip-crypto/**'
+      - 'crates/yip-obf/**'
+      - 'crates/yip-wire/**'
+      - '.github/workflows/mesh-scale.yml'
+  schedule:
+    - cron: '41 3 * * *'
+  workflow_dispatch:
+    inputs:
+      peers:
+        description: 'Peers on the hub'
+        default: '5000'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mesh-scale-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mesh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PEERS: ${{ inputs.peers || (github.event_name == 'schedule' && '5000') || '2000' }}
+      # Below the 60 s idle window, so an idle rekey storm shows up as egress.
+      YIP_REKEY_INTERVAL_MS: '30000'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: mesh-scale-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            mesh-scale-${{ runner.os }}-
+      - name: build
+        run: cargo build --release -p yipd --example mesh_scale
+      - name: plain (gated)
+        run: |
+          set -o pipefail
+          taskset -c 0 cargo run --release -p yipd --example mesh_scale -- \
+            --peers "$PEERS" --live 16 --packets 10000 \
+            --max-ratio 1.5 --max-kib-per-peer 256 --max-tick-ns-per-peer 50 \
+            --min-handshake-ratio 0.5 --max-idle-egress-per-peer 0.05 --gate | tee mesh-plain.txt
+      - name: obfuscated (gated)
+        run: |
+          set -o pipefail
+          taskset -c 0 cargo run --release -p yipd --example mesh_scale -- \
+            --peers "$PEERS" --live 16 --packets 10000 --obf \
+            --max-ratio 1.5 --max-kib-per-peer 256 --max-tick-ns-per-peer 50 \
+            --min-handshake-ratio 0.5 --max-idle-egress-per-peer 0.05 --gate | tee mesh-obf.txt
+      - name: summary
+        if: always()
+        run: |
+          {
+            echo '### yipd mesh scale'
+            for f in mesh-plain.txt mesh-obf.txt; do
+              echo "#### $f"; echo '```'; cat "$f" 2>/dev/null || echo '(no output)'; echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

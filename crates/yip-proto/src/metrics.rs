@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Structured telemetry snapshot suitable for JSON export and OpenTelemetry mapping.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct TelemetrySnapshot {
     pub uptime_seconds: u64,
     pub traffic: TrafficTelemetry,

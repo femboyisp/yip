@@ -2,7 +2,10 @@
 #![forbid(unsafe_code)]
 
 use crate::handshake::PacketType;
-use yip_crypto::{ChaCha20Poly1305Cipher, ReplayWindow};
+use yip_crypto::{
+    rekey_control_key, rekey_control_key_mixed, split_wire_counter, ChaCha20Poly1305Cipher,
+    ReplayWindow, PHASE_BIT,
+};
 use zeroize::Zeroize;
 
 /// Inner payload type for gossip anti-entropy records.
@@ -58,12 +61,36 @@ pub fn derive_control_keys(auth_key: &[u8; 16]) -> ([u8; 32], [u8; 32]) {
     )
 }
 
+/// Zeroize a held key in place, then drop it. (`take()` would move the bytes
+/// out and erase only the copy, leaving them in the slot.)
+fn erase(slot: &mut Option<[u8; 32]>) {
+    if let Some(k) = slot {
+        k.zeroize();
+    }
+    *slot = None;
+}
+
 /// In-session encrypted control codec with uniform padding and anti-replay protection.
 pub struct ControlCodec {
     send_cipher: ChaCha20Poly1305Cipher,
     recv_cipher: ChaCha20Poly1305Cipher,
     send_key: [u8; 32],
     recv_key: [u8; 32],
+    /// Step the send key has been ratcheted to; its parity is the phase bit.
+    send_step: u64,
+    /// Step the receive key has been ratcheted to.
+    recv_step: u64,
+    /// Receive key of the step before `recv_step`, kept for packets sealed
+    /// just before the step. Erased by `drop_previous_recv`.
+    recv_prev: Option<(ChaCha20Poly1305Cipher, [u8; 32])>,
+    /// The step-0 data key of each direction, mixed into that direction's
+    /// first control step ([`rekey_control_key_mixed`]) and erased with it.
+    /// The step-0 control keys come from `auth_key`, which the epoch keeps;
+    /// the data keys are erased at their first step, so from step 1 on no
+    /// kept key reaches a control key. Without them (a codec not built for a
+    /// `DataPlane`) every step is the plain ratchet.
+    send_mix: Option<[u8; 32]>,
+    recv_mix: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for ControlCodec {
@@ -81,12 +108,30 @@ impl Drop for ControlCodec {
     fn drop(&mut self) {
         self.send_key.zeroize();
         self.recv_key.zeroize();
+        if let Some((_, k)) = &mut self.recv_prev {
+            k.zeroize();
+        }
+        for k in [&mut self.send_mix, &mut self.recv_mix]
+            .into_iter()
+            .flatten()
+        {
+            k.zeroize();
+        }
     }
 }
 
 impl Clone for ControlCodec {
     fn clone(&self) -> Self {
-        Self::new(self.send_key, self.recv_key)
+        let mut c = Self::new(self.send_key, self.recv_key);
+        c.send_step = self.send_step;
+        c.recv_step = self.recv_step;
+        c.recv_prev = self
+            .recv_prev
+            .as_ref()
+            .map(|(_, k)| (ChaCha20Poly1305Cipher::new(*k), *k));
+        c.send_mix = self.send_mix;
+        c.recv_mix = self.recv_mix;
+        c
     }
 }
 
@@ -98,7 +143,94 @@ impl ControlCodec {
             recv_cipher: ChaCha20Poly1305Cipher::new(recv_key),
             send_key,
             recv_key,
+            send_step: 0,
+            recv_step: 0,
+            recv_prev: None,
+            send_mix: None,
+            recv_mix: None,
         }
+    }
+
+    /// Mix the step-0 data keys into the first control step, per direction:
+    /// our send chain takes our data send key, our receive chain our data
+    /// receive key, so both sides agree. Call before the first step.
+    pub fn mix_into_first_step(&mut self, data_send: &[u8; 32], data_recv: &[u8; 32]) {
+        if self.send_step == 0 {
+            self.send_mix = Some(*data_send);
+        }
+        if self.recv_step == 0 {
+            self.recv_mix = Some(*data_recv);
+        }
+    }
+
+    /// The key one step on from `key` at `step`: mixed with `mix` for the
+    /// first step, the plain ratchet after.
+    fn step_from(key: &[u8; 32], step: u64, mix: Option<&[u8; 32]>) -> [u8; 32] {
+        match mix {
+            Some(data) if step == 0 => rekey_control_key_mixed(key, data),
+            _ => rekey_control_key(key),
+        }
+    }
+
+    /// The step the send key has been ratcheted to.
+    pub fn send_step(&self) -> u64 {
+        self.send_step
+    }
+
+    /// The step the receive key has been ratcheted to.
+    pub fn recv_step(&self) -> u64 {
+        self.recv_step
+    }
+
+    /// Ratchet the send key forward to `step` (control chain, tag `0x05`; the
+    /// first step mixed with the step-0 data send key, see
+    /// [`Self::mix_into_first_step`]), erasing each key it leaves. Does
+    /// nothing if `step` is not ahead.
+    pub fn advance_send_to(&mut self, step: u64) {
+        for at in self.send_step..step {
+            let next = Self::step_from(&self.send_key, at, self.send_mix.as_ref());
+            self.send_key.zeroize();
+            self.send_key = next;
+            erase(&mut self.send_mix);
+        }
+        self.send_step = self.send_step.max(step);
+        self.send_cipher = ChaCha20Poly1305Cipher::new(self.send_key);
+    }
+
+    /// Ratchet the receive key forward to `step`. Does nothing if `step` is
+    /// not ahead. An advance of exactly one keeps the key it leaves as
+    /// `previous`; any other advance keeps none, and an earlier `previous`
+    /// is erased either way.
+    pub fn advance_recv_to(&mut self, step: u64) {
+        if step <= self.recv_step {
+            return;
+        }
+        let exactly_one = step == self.recv_step + 1;
+        let left = self.recv_key;
+        for at in self.recv_step..step {
+            let next = Self::step_from(&self.recv_key, at, self.recv_mix.as_ref());
+            self.recv_key.zeroize();
+            self.recv_key = next;
+            erase(&mut self.recv_mix);
+        }
+        self.recv_step = step;
+        self.recv_cipher = ChaCha20Poly1305Cipher::new(self.recv_key);
+        self.drop_previous_recv();
+        if exactly_one {
+            self.recv_prev = Some((ChaCha20Poly1305Cipher::new(left), left));
+        }
+        let mut left = left;
+        left.zeroize();
+    }
+
+    /// Erase the receive key of the previous step, if one is held: the key
+    /// bytes, then the cipher's copy of them, in place as it is dropped (see
+    /// `ChaCha20Poly1305Cipher::erase`).
+    pub fn drop_previous_recv(&mut self) {
+        if let Some((_, k)) = &mut self.recv_prev {
+            k.zeroize();
+        }
+        self.recv_prev = None;
     }
 
     /// Seal an inner payload into an encrypted control frame with uniform padding.
@@ -120,16 +252,21 @@ impl ControlCodec {
         let min_plain_len = 3 + inner_len;
         let plain_len = min_plain_len.max(target_bucket.saturating_sub(1 + 8 + 16));
         let total_len = 1 + 8 + plain_len + 16;
+        let wire = if self.send_step & 1 == 1 {
+            nonce | PHASE_BIT
+        } else {
+            nonce & !PHASE_BIT
+        };
         let mut out = vec![0u8; total_len];
         out[0] = PacketType::EncryptedControl as u8;
-        out[1..9].copy_from_slice(&nonce.to_le_bytes());
+        out[1..9].copy_from_slice(&wire.to_le_bytes());
         out[9] = inner_type;
         out[10..12].copy_from_slice(&(inner_len as u16).to_be_bytes());
         out[12..12 + inner_len].copy_from_slice(payload);
         // Trailing bytes in out[12 + inner_len..9 + plain_len] remain 0x00 padding
 
         self.send_cipher
-            .seal_in_place(nonce, &mut out[9..], plain_len)
+            .seal_in_place(wire, &mut out[9..], plain_len)
             .expect("seal buffer capacity is sufficient");
 
         out
@@ -137,11 +274,17 @@ impl ControlCodec {
 
     /// Open and verify an encrypted control frame, updating the anti-replay window upon success.
     ///
+    /// The key is the current receive step's if the frame's phase bit matches
+    /// it, else the previous step's if held, else (only with `allow_next`) the
+    /// next step's, derived for this frame and erased after. Replay runs on the
+    /// plain nonce; a failed open changes no key and commits nothing.
+    ///
     /// Returns `(inner_type, payload)` with padding cleanly stripped.
     pub fn open(
         &self,
         replay: &mut ReplayWindow,
         datagram: &[u8],
+        allow_next: bool,
     ) -> Result<(u8, Vec<u8>), ControlError> {
         if datagram.len() < MIN_CONTROL_FRAME_LEN {
             return Err(ControlError::ShortDatagram);
@@ -149,16 +292,29 @@ impl ControlCodec {
         if datagram[0] != PacketType::EncryptedControl as u8 {
             return Err(ControlError::InvalidPacketType);
         }
-        let nonce = u64::from_le_bytes(datagram[1..9].try_into().unwrap());
+        let wire = u64::from_le_bytes(datagram[1..9].try_into().unwrap());
+        let (nonce, phase) = split_wire_counter(wire);
         if !replay.check(nonce) {
             return Err(ControlError::Replay);
         }
+        let next;
+        let cipher = if phase == (self.recv_step & 1 == 1) {
+            &self.recv_cipher
+        } else if let Some((prev, _)) = &self.recv_prev {
+            prev
+        } else if allow_next {
+            let mut k = Self::step_from(&self.recv_key, self.recv_step, self.recv_mix.as_ref());
+            next = ChaCha20Poly1305Cipher::new(k);
+            k.zeroize();
+            &next
+        } else {
+            return Err(ControlError::Crypto);
+        };
 
         let mut cipher_buf = datagram[9..].to_vec();
         let cipher_len = cipher_buf.len();
-        let plain_len = self
-            .recv_cipher
-            .open_in_place(nonce, &mut cipher_buf, cipher_len)
+        let plain_len = cipher
+            .open_in_place(wire, &mut cipher_buf, cipher_len)
             .map_err(|_| ControlError::Crypto)?;
 
         if plain_len < 3 {
@@ -179,6 +335,46 @@ impl ControlCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn erase_empties_the_slot() {
+        let mut slot = Some([7u8; 32]);
+        erase(&mut slot);
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn step_from_mixes_only_the_first_step() {
+        let key = [1u8; 32];
+        let data = [2u8; 32];
+        assert_eq!(
+            ControlCodec::step_from(&key, 0, Some(&data)),
+            rekey_control_key_mixed(&key, &data)
+        );
+        assert_eq!(
+            ControlCodec::step_from(&key, 1, Some(&data)),
+            rekey_control_key(&key),
+            "a mix key left past step 0 must not be mixed in again"
+        );
+        assert_eq!(
+            ControlCodec::step_from(&key, 0, None),
+            rekey_control_key(&key)
+        );
+    }
+
+    #[test]
+    fn seal_sets_the_phase_bit_on_an_odd_step_even_if_already_set() {
+        let mut codec = ControlCodec::new([3u8; 32], [4u8; 32]);
+        codec.advance_send_to(1);
+        let nonce = 5 | PHASE_BIT;
+        let out = codec.seal(nonce, 1, b"x", 0);
+        let wire = u64::from_le_bytes(out[1..9].try_into().unwrap());
+        assert_eq!(wire, nonce, "an odd step keeps the phase bit set");
+        codec.advance_send_to(2);
+        let out = codec.seal(nonce, 1, b"x", 0);
+        let wire = u64::from_le_bytes(out[1..9].try_into().unwrap());
+        assert_eq!(wire, 5, "an even step clears it");
+    }
 
     #[test]
     fn test_derive_control_keys_properties() {
@@ -212,7 +408,7 @@ mod tests {
 
         let mut replay = ReplayWindow::new();
         let (inner_type, opened) = resp_codec
-            .open(&mut replay, &sealed)
+            .open(&mut replay, &sealed, false)
             .expect("open should succeed");
         assert_eq!(inner_type, INNER_TYPE_GOSSIP);
         assert_eq!(opened, payload);
@@ -224,7 +420,7 @@ mod tests {
 
         let mut init_replay = ReplayWindow::new();
         let (r_type, r_opened) = init_codec
-            .open(&mut init_replay, &resp_sealed)
+            .open(&mut init_replay, &resp_sealed, false)
             .expect("initiator open should succeed");
         assert_eq!(r_type, INNER_TYPE_GOSSIP);
         assert_eq!(r_opened, resp_payload);
@@ -249,7 +445,7 @@ mod tests {
             );
 
             let (inner_type, opened) = resp_codec
-                .open(&mut replay, &sealed)
+                .open(&mut replay, &sealed, false)
                 .expect("open padded frame");
             assert_eq!(inner_type, INNER_TYPE_GOSSIP);
             assert_eq!(opened, payload, "unpadded payload must match original");
@@ -260,7 +456,7 @@ mod tests {
         let sealed_min = init_codec.seal(999, INNER_TYPE_GOSSIP, payload, 0);
         assert_eq!(sealed_min.len(), min_expected);
         let (inner_type, opened_min) = resp_codec
-            .open(&mut replay, &sealed_min)
+            .open(&mut replay, &sealed_min, false)
             .expect("open unpadded frame");
         assert_eq!(inner_type, INNER_TYPE_GOSSIP);
         assert_eq!(opened_min, payload);
@@ -277,10 +473,10 @@ mod tests {
         let sealed = init_codec.seal(42, INNER_TYPE_GOSSIP, payload, 128);
 
         let mut replay = ReplayWindow::new();
-        assert!(resp_codec.open(&mut replay, &sealed).is_ok());
+        assert!(resp_codec.open(&mut replay, &sealed, false).is_ok());
 
         // Second attempt with identical nonce must be rejected
-        let err = resp_codec.open(&mut replay, &sealed).unwrap_err();
+        let err = resp_codec.open(&mut replay, &sealed, false).unwrap_err();
         assert_eq!(err, ControlError::Replay);
     }
 
@@ -299,7 +495,9 @@ mod tests {
         let mut tampered_cipher = sealed.clone();
         tampered_cipher[12] ^= 0x01;
         assert_eq!(
-            resp_codec.open(&mut replay, &tampered_cipher).unwrap_err(),
+            resp_codec
+                .open(&mut replay, &tampered_cipher, false)
+                .unwrap_err(),
             ControlError::Crypto
         );
 
@@ -307,7 +505,9 @@ mod tests {
         let mut tampered_tag = sealed.clone();
         *tampered_tag.last_mut().unwrap() ^= 0x80;
         assert_eq!(
-            resp_codec.open(&mut replay, &tampered_tag).unwrap_err(),
+            resp_codec
+                .open(&mut replay, &tampered_tag, false)
+                .unwrap_err(),
             ControlError::Crypto
         );
 
@@ -315,7 +515,9 @@ mod tests {
         let mut tampered_nonce = sealed.clone();
         tampered_nonce[1] ^= 0x01;
         assert_eq!(
-            resp_codec.open(&mut replay, &tampered_nonce).unwrap_err(),
+            resp_codec
+                .open(&mut replay, &tampered_nonce, false)
+                .unwrap_err(),
             ControlError::Crypto
         );
 
@@ -323,14 +525,16 @@ mod tests {
         let mut tampered_type = sealed.clone();
         tampered_type[0] = 0x01; // Not EncryptedControl
         assert_eq!(
-            resp_codec.open(&mut replay, &tampered_type).unwrap_err(),
+            resp_codec
+                .open(&mut replay, &tampered_type, false)
+                .unwrap_err(),
             ControlError::InvalidPacketType
         );
 
         // Truncated frame
         let truncated = &sealed[..MIN_CONTROL_FRAME_LEN - 1];
         assert_eq!(
-            resp_codec.open(&mut replay, truncated).unwrap_err(),
+            resp_codec.open(&mut replay, truncated, false).unwrap_err(),
             ControlError::ShortDatagram
         );
     }
@@ -349,7 +553,7 @@ mod tests {
 
         // Initiator cannot open frames sealed with its own send key
         assert_eq!(
-            init_codec.open(&mut replay, &sealed).unwrap_err(),
+            init_codec.open(&mut replay, &sealed, false).unwrap_err(),
             ControlError::Crypto
         );
 
@@ -358,12 +562,12 @@ mod tests {
         let (other_init, other_resp) = derive_control_keys(&other_auth_key);
         let other_codec = ControlCodec::new(other_resp, other_init);
         assert_eq!(
-            other_codec.open(&mut replay, &sealed).unwrap_err(),
+            other_codec.open(&mut replay, &sealed, false).unwrap_err(),
             ControlError::Crypto
         );
 
         // Intended recipient can open
-        assert!(resp_codec.open(&mut replay, &sealed).is_ok());
+        assert!(resp_codec.open(&mut replay, &sealed, false).is_ok());
     }
 
     #[test]
@@ -376,7 +580,7 @@ mod tests {
         let sealed = init_codec.seal(5, INNER_TYPE_GOSSIP, &[], 64);
         let mut replay = ReplayWindow::new();
         let (inner_type, opened) = resp_codec
-            .open(&mut replay, &sealed)
+            .open(&mut replay, &sealed, false)
             .expect("open empty payload");
         assert_eq!(inner_type, INNER_TYPE_GOSSIP);
         assert!(opened.is_empty());
@@ -403,7 +607,7 @@ mod tests {
 
         let mut replay = ReplayWindow::new();
         assert_eq!(
-            resp_codec.open(&mut replay, &datagram).unwrap_err(),
+            resp_codec.open(&mut replay, &datagram, false).unwrap_err(),
             ControlError::MalformedInner
         );
         // Nonce was not committed due to validation failure
@@ -419,5 +623,98 @@ mod tests {
         assert!(debug_str.contains("[redacted]"));
         assert!(!debug_str.contains(&format!("{:02x?}", init_key)));
         assert!(!debug_str.contains(&format!("{:02x?}", resp_key)));
+    }
+
+    fn pair() -> (ControlCodec, ControlCodec) {
+        let (i, r) = derive_control_keys(&[0x31u8; 16]);
+        (ControlCodec::new(i, r), ControlCodec::new(r, i))
+    }
+
+    #[test]
+    fn control_roundtrip_across_steps() {
+        let (mut tx, mut rx) = pair();
+        let mut replay = ReplayWindow::new();
+        for step in 0..4u64 {
+            tx.advance_send_to(step);
+            rx.advance_recv_to(step);
+            let sealed = tx.seal(step + 1, INNER_TYPE_GOSSIP, b"hi", 64);
+            let wire = u64::from_le_bytes(sealed[1..9].try_into().unwrap());
+            assert_eq!(wire & PHASE_BIT != 0, step & 1 == 1);
+            let (t, p) = rx.open(&mut replay, &sealed, false).unwrap();
+            assert_eq!((t, p.as_slice()), (INNER_TYPE_GOSSIP, &b"hi"[..]));
+        }
+        assert_eq!((tx.send_step(), rx.recv_step()), (3, 3));
+    }
+
+    #[test]
+    fn control_previous_step_opens_until_dropped() {
+        let (tx, mut rx) = pair();
+        let old = tx.seal(1, INNER_TYPE_GOSSIP, b"old", 64);
+        rx.advance_recv_to(1);
+        let mut replay = ReplayWindow::new();
+        // Sender still at step 0: phase 0 opens under the held previous key.
+        assert!(rx.open(&mut replay, &old, false).is_ok());
+        let old2 = tx.seal(2, INNER_TYPE_GOSSIP, b"old2", 64);
+        rx.drop_previous_recv();
+        assert_eq!(
+            rx.open(&mut replay, &old2, false).unwrap_err(),
+            ControlError::Crypto
+        );
+        // A multi-step advance keeps no previous.
+        let (tx2, mut rx2) = pair();
+        let s0 = tx2.seal(1, INNER_TYPE_GOSSIP, b"x", 64);
+        rx2.advance_recv_to(2);
+        assert!(rx2.open(&mut ReplayWindow::new(), &s0, false).is_err());
+        // allow_next derives the next key on demand without moving the step.
+        let (mut tx3, rx3) = pair();
+        tx3.advance_send_to(1);
+        let s1 = tx3.seal(1, INNER_TYPE_GOSSIP, b"n", 64);
+        let mut rep = ReplayWindow::new();
+        assert!(rx3.open(&mut rep, &s1, false).is_err());
+        assert!(rx3.open(&mut rep, &s1, true).is_ok());
+        assert_eq!(rx3.recv_step(), 0);
+    }
+
+    #[test]
+    fn control_flipped_bit_fails_and_changes_nothing() {
+        let (mut tx, mut rx) = pair();
+        tx.advance_send_to(1);
+        rx.advance_recv_to(1);
+        let sealed = tx.seal(7, INNER_TYPE_GOSSIP, b"p", 64);
+        let mut flipped = sealed.clone();
+        flipped[8] ^= 0x80; // phase bit
+        let mut replay = ReplayWindow::new();
+        assert_eq!(
+            rx.open(&mut replay, &flipped, true).unwrap_err(),
+            ControlError::Crypto
+        );
+        assert_eq!(rx.recv_step(), 1);
+        assert!(replay.check(7), "nothing committed");
+        assert!(rx.open(&mut replay, &sealed, false).is_ok());
+    }
+
+    #[test]
+    fn control_chain_is_independent_of_data_chain() {
+        let (i, r) = derive_control_keys(&[0x31u8; 16]);
+        let mut tx = ControlCodec::new(i, r);
+        tx.advance_send_to(1);
+        let sealed = tx.seal(1, INNER_TYPE_GOSSIP, b"c", 64);
+        let good = ControlCodec::new(r, rekey_control_key(&i));
+        let bad = ControlCodec::new(r, yip_crypto::rekey_transport_key(&i));
+        let mut rx_good = good;
+        let mut rx_bad = bad;
+        // Receivers built at step 0 from the candidate key, so open the
+        // phase-1 frame via the previous-key path by setting recv_step 1.
+        rx_good.recv_step = 1;
+        rx_bad.recv_step = 1;
+        assert!(rx_good
+            .open(&mut ReplayWindow::new(), &sealed, false)
+            .is_ok());
+        assert_eq!(
+            rx_bad
+                .open(&mut ReplayWindow::new(), &sealed, false)
+                .unwrap_err(),
+            ControlError::Crypto
+        );
     }
 }

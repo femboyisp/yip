@@ -10,7 +10,11 @@ impl PeerManager {
     pub(super) fn relay_wrap(&mut self, idx: usize, raw: Vec<u8>) -> Option<EgressDatagram> {
         let node = self.peers[idx].node;
         let local = self.local_node_id;
-        self.rendezvous.as_mut().map(|r| r.relay(local, node, &raw))
+        if let Some(r) = self.rendezvous.as_mut() {
+            return Some(r.relay(local, node, &raw));
+        }
+        self.rdv_server_addr
+            .map(|s| crate::rendezvous::ConfiguredServerRendezvous::new(s).relay(local, node, &raw))
     }
 
     /// Emit a `lookup(peer_node)` for peer `idx`, debounced to at most one per
@@ -21,6 +25,13 @@ impl PeerManager {
             Some(t) => now_ms.saturating_sub(t) >= LOOKUP_INTERVAL_MS,
         };
         if !due {
+            return None;
+        }
+        // Global pacing: at most LOOKUP_BUDGET_PER_SEC per second across all
+        // peers, so a node with thousands of unreached peers stays under the
+        // relay's per-source limit. A refused peer stays due and is first in
+        // line on the next pass (`lookup_cursor`).
+        if !self.take_server_budget(idx, now_ms, false) {
             return None;
         }
         let node = self.peers[idx].node;
@@ -68,7 +79,9 @@ impl PeerManager {
                                 (Some(_), Some(r)) => {
                                     self.peers[idx].path.on_peer_candidate(addr, now_ms);
                                     for ep in r.endpoints.iter().rev() {
-                                        self.peers[idx].path.on_peer_candidate(*ep, now_ms);
+                                        if !ep.ip().is_unspecified() && ep.port() != 0 {
+                                            self.peers[idx].path.on_peer_candidate(*ep, now_ms);
+                                        }
                                     }
                                 }
                                 _ => {
@@ -135,7 +148,27 @@ impl PeerManager {
             self.peers[idx].relay = true;
         }
 
-        if payload[0] == PacketType::HandshakeInit as u8 {
+        if payload[0] == PacketType::HandshakeFrag as u8 {
+            // Every relayed datagram comes from the server's address: tell the
+            // senders' fragments apart by node instead.
+            let sender = SocketAddr::new(std::net::Ipv6Addr::from(src_node).into(), 0);
+            let full = match self
+                .handshake_reassembler
+                .process_datagram_from(Some(sender), payload)
+            {
+                Ok(Some(full)) => full,
+                _ => return DispatchOut::None,
+            };
+            match full.first() {
+                Some(&t) if t == PacketType::HandshakeInit as u8 => {
+                    self.relayed_handshake_init(idx, &full, now_ms)
+                }
+                Some(&t) if t == PacketType::HandshakeResp as u8 => {
+                    self.relayed_handshake_resp(idx, &full, now_ms)
+                }
+                _ => DispatchOut::None,
+            }
+        } else if payload[0] == PacketType::HandshakeInit as u8 {
             self.relayed_handshake_init(idx, payload, now_ms)
         } else if payload[0] == PacketType::HandshakeResp as u8 {
             self.relayed_handshake_resp(idx, payload, now_ms)
@@ -233,7 +266,7 @@ impl PeerManager {
                 if !self.is_root(remote_static)
                     && !self.responder_cert_ok(initiator_cert, remote_static)
                 {
-                    self.drop_session(idx);
+                    self.drop_session(idx, now_ms);
                     return DispatchOut::None;
                 }
                 // #34/#36: a direct-established (relay==false) peer receiving a
@@ -278,6 +311,7 @@ impl PeerManager {
                         init_ts,
                         self.server_addr(),
                         true,
+                        now_ms,
                     )
                 } else {
                     DispatchOut::None
@@ -321,6 +355,7 @@ impl PeerManager {
                     self.obf_key.is_some(),
                     self.data_symbol_size,
                 ));
+                dp.set_clock_offset(self.fresh_clock_offset());
                 if self.num_shards > 1 {
                     dp.set_shard(self.shard_id, self.num_shards);
                 }
@@ -332,8 +367,13 @@ impl PeerManager {
                 self.peers[idx].cached_resp = Some(resp_pkt.clone());
                 self.peers[idx].cached_resp_init_eph = crate::handshake::init_ephemeral(dg);
                 self.peers[idx].last_accepted_init_ts = Some(init_ts);
+                let decoded_init_cert = Cert::decode(initiator_cert);
                 self.peers[idx].admitted_cert_not_after =
-                    Cert::decode(initiator_cert).map(|c| c.not_after);
+                    decoded_init_cert.as_ref().map(|c| c.not_after);
+                if let Some(ref cert) = decoded_init_cert {
+                    self.route_table_v4
+                        .set_cert_routes_from_cert(remote_static, cert);
+                }
                 self.peers[idx].relay = true;
                 self.peers[idx].path.committed(PathKind::Relayed);
                 self.peers[idx].path_kind = Some(PathKind::Relayed);
@@ -358,7 +398,7 @@ impl PeerManager {
                 ));
                 self.record_new_epoch(idx);
                 self.metrics.record_handshake_success();
-                self.metrics.update_peer_stats(self.list_peers());
+                self.peer_stats_dirty = true;
                 for b in owned {
                     if let Some(d) = self.relay_wrap(idx, b) {
                         self.egress.push(d);
@@ -413,6 +453,7 @@ impl PeerManager {
                     self.obf_key.is_some(),
                     self.data_symbol_size,
                 ));
+                dp.set_clock_offset(self.fresh_clock_offset());
                 if self.num_shards > 1 {
                     dp.set_shard(self.shard_id, self.num_shards);
                 }
@@ -421,8 +462,13 @@ impl PeerManager {
                 }
                 self.by_tag.insert(dp.conn_tag(), idx);
                 self.peers[idx].session_obf_key = sess_obf;
+                let decoded_resp_cert = Cert::decode(&responder_payload);
                 self.peers[idx].admitted_cert_not_after =
-                    Cert::decode(&responder_payload).map(|c| c.not_after);
+                    decoded_resp_cert.as_ref().map(|c| c.not_after);
+                if let Some(ref cert) = decoded_resp_cert {
+                    self.route_table_v4
+                        .set_cert_routes_from_cert(self.peers[idx].pubkey, cert);
+                }
                 self.peers[idx].relay = true;
                 self.peers[idx].path.committed(PathKind::Relayed);
                 self.peers[idx].path_kind = Some(PathKind::Relayed);
@@ -445,7 +491,7 @@ impl PeerManager {
                 ));
                 self.record_new_epoch(idx);
                 self.metrics.record_handshake_success();
-                self.metrics.update_peer_stats(self.list_peers());
+                self.peer_stats_dirty = true;
                 for b in owned {
                     if let Some(d) = self.relay_wrap(idx, b) {
                         self.egress.push(d);
@@ -475,8 +521,9 @@ impl PeerManager {
     fn relayed_data(&mut self, idx: usize, dg: &[u8], now_ms: u64) -> DispatchOut<'_> {
         if !dg.is_empty() && dg[0] == PacketType::Data as u8 {
             self.peers[idx].last_activity_ms = now_ms;
+            self.wake_peer(idx);
         }
-        let ((tun, tun_batch, udp), promoted_epoch) = {
+        let ((tun, tun_batch, udp), promoted_epoch, desync) = {
             let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
                 return DispatchOut::None;
             };
@@ -484,6 +531,10 @@ impl PeerManager {
             let prev_burst = epochs.fec_unrecoverable_count();
             let prev_epoch = epochs.epoch();
             let opened = epochs.inbound_open(dg, now_ms);
+            // The relay delivers only this peer's packets, as the peer's own
+            // address does on the direct path: count what fails to open.
+            epochs.count_failed_open(now_ms);
+            let desync = epochs.take_desync_rekey();
             let promoted_epoch = if epochs.epoch() != prev_epoch {
                 let ep = epochs.epoch();
                 let obf = epochs.current_obf_key();
@@ -505,45 +556,62 @@ impl PeerManager {
                     (None, None, Vec::new())
                 }
                 crate::epoch::EpochInbound::Tun(buf) => {
-                    self.peers[idx].rx_bytes += buf.len() as u64;
-                    self.peers[idx].rx_packets += 1;
-                    self.metrics.record_rx(buf.len() as u64, 1);
-                    (Some(buf), None, Vec::new())
+                    if !self.verify_ingress_ipv4(idx, &buf) {
+                        self.metrics.record_drop(1);
+                        (None, None, Vec::new())
+                    } else {
+                        self.peers[idx].rx_bytes += buf.len() as u64;
+                        self.peers[idx].rx_packets += 1;
+                        self.metrics.record_rx(buf.len() as u64, 1);
+                        (Some(buf), None, Vec::new())
+                    }
                 }
                 crate::epoch::EpochInbound::Send(dgs) => {
                     (None, None, dgs.iter().map(|d| d.bytes.clone()).collect())
                 }
                 crate::epoch::EpochInbound::TunThenSend(buf, dgs) => {
-                    self.peers[idx].rx_bytes += buf.len() as u64;
-                    self.peers[idx].rx_packets += 1;
-                    self.metrics.record_rx(buf.len() as u64, 1);
-                    (
-                        Some(buf),
-                        None,
-                        dgs.iter().map(|d| d.bytes.clone()).collect(),
-                    )
+                    let udp = dgs.iter().map(|d| d.bytes.clone()).collect();
+                    if !self.verify_ingress_ipv4(idx, &buf) {
+                        self.metrics.record_drop(1);
+                        (None, None, udp)
+                    } else {
+                        self.peers[idx].rx_bytes += buf.len() as u64;
+                        self.peers[idx].rx_packets += 1;
+                        self.metrics.record_rx(buf.len() as u64, 1);
+                        (Some(buf), None, udp)
+                    }
                 }
                 crate::epoch::EpochInbound::TunBatch(batch) => {
-                    let total_bytes: u64 = batch.iter().map(|b| b.len() as u64).sum();
-                    self.peers[idx].rx_bytes += total_bytes;
-                    self.peers[idx].rx_packets += batch.len() as u64;
-                    self.metrics.record_rx(total_bytes, batch.len() as u64);
-                    (None, Some(batch), Vec::new())
+                    let batch = self.filter_ingress_batch(idx, batch);
+                    if batch.is_empty() {
+                        (None, None, Vec::new())
+                    } else {
+                        let total_bytes: u64 = batch.iter().map(|b| b.len() as u64).sum();
+                        self.peers[idx].rx_bytes += total_bytes;
+                        self.peers[idx].rx_packets += batch.len() as u64;
+                        self.metrics.record_rx(total_bytes, batch.len() as u64);
+                        (None, Some(batch), Vec::new())
+                    }
                 }
                 crate::epoch::EpochInbound::TunBatchThenSend(batch, dgs) => {
-                    let total_bytes: u64 = batch.iter().map(|b| b.len() as u64).sum();
-                    self.peers[idx].rx_bytes += total_bytes;
-                    self.peers[idx].rx_packets += batch.len() as u64;
-                    self.metrics.record_rx(total_bytes, batch.len() as u64);
-                    (
-                        None,
-                        Some(batch),
-                        dgs.iter().map(|d| d.bytes.clone()).collect(),
-                    )
+                    let udp = dgs.iter().map(|d| d.bytes.clone()).collect();
+                    let batch = self.filter_ingress_batch(idx, batch);
+                    if batch.is_empty() {
+                        (None, None, udp)
+                    } else {
+                        let total_bytes: u64 = batch.iter().map(|b| b.len() as u64).sum();
+                        self.peers[idx].rx_bytes += total_bytes;
+                        self.peers[idx].rx_packets += batch.len() as u64;
+                        self.metrics.record_rx(total_bytes, batch.len() as u64);
+                        (None, Some(batch), udp)
+                    }
                 }
             };
-            (res, promoted_epoch)
+            (res, promoted_epoch, desync)
         };
+        if desync {
+            self.rekey_desynced(idx);
+        }
         if let Some((ep, obf)) = promoted_epoch {
             self.peers[idx].session_obf_key = obf;
             self.metrics.record_rekey();
@@ -641,6 +709,86 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use yip_crypto::generate_keypair;
 
+    /// The fragments of `full`, as the relay delivers them from `src`.
+    fn relayed_fragments(src: &yip_crypto::Keypair, full: &[u8], id: u32) -> Vec<Vec<u8>> {
+        let frags = yip_wire::fragment::chunk_handshake_datagram(full, 600, id);
+        assert!(frags.len() > 1, "the handshake must actually be fragmented");
+        frags.into_iter().map(|f| relay_deliver(src, f)).collect()
+    }
+
+    /// Responder `R` and two initiators that reach it only through the relay.
+    fn relay_responder() -> (PeerManager, Vec<(yip_crypto::Keypair, Vec<u8>)>) {
+        let kp_r = generate_keypair();
+        let initiators: Vec<_> = (0..2)
+            .map(|_| {
+                let kp = generate_keypair();
+                let payload = crate::handshake::frame_init_payload(&[]);
+                let (_, init) =
+                    HandshakeState::start_initiator(&kp.private, &kp_r.public, &payload).unwrap();
+                (kp, init)
+            })
+            .collect();
+        let peers: Vec<PeerConfig> = initiators
+            .iter()
+            .map(|(kp, _)| PeerConfig {
+                public_key: kp.public,
+                endpoint: None,
+                alias: None,
+                kem: None,
+                pq_public_key: None,
+            })
+            .collect();
+        let (pm, _) = pm_with_mock_rdv(&kp_r, &peers);
+        (pm, initiators)
+    }
+
+    /// A hello too large for one datagram (one carrying a membership
+    /// certificate) is fragmented over the relay as well.
+    #[test]
+    fn a_fragmented_init_through_the_relay_is_answered() {
+        let (mut pm, initiators) = relay_responder();
+        let (kp, init) = &initiators[0];
+        let frags = relayed_fragments(kp, init, 7);
+        let (last, first) = frags.split_last().unwrap();
+        for f in first {
+            assert!(matches!(pm.on_udp(mock_server(), f, 0), DispatchOut::None));
+        }
+        assert!(has_relayed_handshake_resp(&pm.on_udp(
+            mock_server(),
+            last,
+            0
+        )));
+        assert!(established_tag(&pm, 0).is_some());
+        assert!(pm.peers[0].relay);
+    }
+
+    /// Two peers' fragments share the relay's address, and may share an id.
+    #[test]
+    fn relayed_fragments_of_two_peers_are_not_mixed() {
+        let (mut pm, initiators) = relay_responder();
+        let frags: Vec<_> = initiators
+            .iter()
+            .map(|(kp, init)| relayed_fragments(kp, init, 7))
+            .collect();
+        for (a, b) in frags[0].iter().zip(&frags[1]) {
+            let _ = pm.on_udp(mock_server(), a, 0);
+            let _ = pm.on_udp(mock_server(), b, 0);
+        }
+        assert!(established_tag(&pm, 0).is_some());
+        assert!(established_tag(&pm, 1).is_some());
+    }
+
+    /// Nothing is kept for a sender that is not a known peer.
+    #[test]
+    fn relayed_fragments_of_an_unknown_peer_are_dropped() {
+        let (mut pm, initiators) = relay_responder();
+        let stranger = generate_keypair();
+        for f in relayed_fragments(&stranger, &initiators[0].1, 7) {
+            assert!(matches!(pm.on_udp(mock_server(), &f, 0), DispatchOut::None));
+        }
+        assert!(established_tag(&pm, 0).is_none());
+    }
+
     /// Relay-path counterpart of
     /// `stale_replayed_cold_start_init_does_not_hijack_endpoint`: the same
     /// #34 freshness gate, `if !self.accept_fresh_init(idx, &init_ts) {
@@ -685,7 +833,7 @@ mod tests {
         // Drop the session: reverts to Idle, evicts by_tag — but
         // `last_accepted_init_ts` (and `relay`) are in-memory and survive
         // (never reset by `drop_session`), same as the direct-path sibling.
-        pm.drop_session(0);
+        pm.drop_session(0, 0);
         assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
         assert_eq!(pm.peers[0].last_accepted_init_ts, Some(t1));
 
@@ -1361,7 +1509,7 @@ mod tests {
         assert!(pm.peers[0].relay);
 
         // Session dropped (revocation / sweep); the peer stays tabled, Idle.
-        pm.drop_session(0);
+        pm.drop_session(0, 0);
         assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
 
         // A fresh relayed cold-start Init carrying an EXPIRED cert.
@@ -1430,6 +1578,63 @@ mod tests {
             !out.iter().any(|d| d.dst == reflexive),
             "probe Init must not be sent toward reflexive address when signed endpoint is present"
         );
+    }
+
+    #[test]
+    fn peer_candidate_ignores_unspecified_and_zero_port_signed_endpoints() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let peer = PeerConfig {
+            public_key: peer_kp.public,
+            endpoint: None,
+            alias: None,
+            kem: None,
+            pq_public_key: None,
+        };
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _sent) = pm_with_mock_rdv_and_membership(&local, &[peer], membership);
+
+        let unspec_v4: SocketAddr = "0.0.0.0:443".parse().unwrap();
+        let unspec_v6: SocketAddr = "[::]:443".parse().unwrap();
+        let zero_port: SocketAddr = "198.51.100.10:0".parse().unwrap();
+        let reflexive: SocketAddr = "203.0.113.50:50000".parse().unwrap();
+        let valid_rec = mk_record(
+            &ca,
+            56,
+            peer_kp.public,
+            vec![unspec_v4, unspec_v6, zero_port],
+            1,
+        );
+        let mut buf = Vec::new();
+        yip_rendezvous::encode(
+            &yip_rendezvous::Message::PeerInfo {
+                node: node_id(&peer_kp.public),
+                reflexive,
+                record: Some(valid_rec),
+            },
+            &mut buf,
+        );
+        let out = pm.on_udp(mock_server(), &buf, 0);
+        assert!(matches!(out, DispatchOut::None));
+        assert_eq!(
+            pm.peers[0].path.candidate(),
+            Some(reflexive),
+            "unspecified and port-0 signed endpoints must not shadow the reflexive address"
+        );
+
+        // admit_member must also drop unspecified / port-0 endpoints while keeping valid ones.
+        let before = pm.peers.len();
+        let gossip_kp = generate_keypair();
+        pm.admit_member(gossip_kp.public, vec![unspec_v4, unspec_v6, zero_port], 10);
+        assert_eq!(pm.peers.len(), before + 1);
+        assert_eq!(pm.peers[before].endpoint, None);
+
+        let gossip_kp2 = generate_keypair();
+        let valid_ep: SocketAddr = "198.51.100.12:443".parse().unwrap();
+        pm.admit_member(gossip_kp2.public, vec![unspec_v4, valid_ep], 11);
+        assert_eq!(pm.peers.len(), before + 2);
+        assert_eq!(pm.peers[before + 1].endpoint, Some(valid_ep));
     }
 
     /// #102: in mesh mode, `PunchTo` for an unknown/unrecognized node must not emit
@@ -1726,7 +1931,7 @@ mod tests {
                 assert_eq!(payload.len(), OBF_MTU_BUDGET);
                 let (inner_type, inner_payload) = peer_est
                     .ctrl_codec
-                    .open(&mut peer_est.ctrl_replay, &payload)
+                    .open(&mut peer_est.ctrl_replay, &payload, false)
                     .expect("peer must open reply");
                 assert_eq!(inner_type, crate::control_codec::INNER_TYPE_GOSSIP);
                 let gossip_reply =
@@ -1774,7 +1979,7 @@ mod tests {
                 assert_eq!(payload[0], PacketType::EncryptedControl as u8);
                 let (inner_type, inner_payload) = peer_est
                     .ctrl_codec
-                    .open(&mut peer_est.ctrl_replay, &payload)
+                    .open(&mut peer_est.ctrl_replay, &payload, false)
                     .expect("peer must open reply");
                 assert_eq!(inner_type, crate::control_codec::INNER_TYPE_GOSSIP);
                 let gossip_reply =

@@ -10,26 +10,47 @@ on:
       - '**.md'
       - 'docs/**'
   pull_request:
-    paths-ignore:
-      - 'crates/yip-bench/RESULTS.md'
-      - 'crates/yip-bench/wan/results/**'
-      - 'assets/**'
-      - '**.md'
-      - 'docs/**'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
 
 jobs:
+  # Pull requests that change only documentation still report every required
+  # check: jobs skipped by their condition count as passed. Anything else, or a
+  # failure to tell, runs them.
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        run: |
+          code=true
+          if [ "${{ github.event_name }}" = pull_request ] &&
+             files="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")" &&
+             [ -n "$files" ] &&
+             ! grep -qvE '^(crates/yip-bench/RESULTS\.md|crates/yip-bench/wan/results/|assets/|docs/)|\.md$' <<<"$files"; then
+            code=false
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
   changelog:
+    needs: changes
     name: Enforce CHANGELOG update
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    if: needs.changes.outputs.code == 'true' && (github.event_name == 'pull_request')
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,12 +65,25 @@ jobs:
           fi
 
   build-test:
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-ci-build-test-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-ci-build-test-
       - name: Install build prerequisites (BoringSSL needs cmake + libclang)
         run: |
           sudo apt-get update
@@ -84,25 +118,39 @@ jobs:
           MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-disable-isolation"
 
   shear:
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       # taiki-e/install-action is not mirrored on this Forgejo instance; install
       # the tool directly instead of via the composite action.
+      - name: Cache cargo-shear binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-shear
+          key: ${{ runner.os }}-cargo-bin-shear-v1
       - name: Install cargo-shear
-        run: cargo install cargo-shear --locked
+        run: command -v cargo-shear >/dev/null 2>&1 || cargo install cargo-shear --locked
       - name: Unused dependencies
         run: cargo shear
 
   deny:
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       # EmbarkStudios/cargo-deny-action is not mirrored on this Forgejo instance;
       # install and run cargo-deny directly (same default `cargo deny check`).
+      - name: Cache cargo-deny binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: ${{ runner.os }}-cargo-bin-deny-v1
       - name: Install cargo-deny
-        run: cargo install cargo-deny --locked
+        run: command -v cargo-deny >/dev/null 2>&1 || cargo install cargo-deny --locked
       - name: License + advisory check
         run: cargo deny check

@@ -11,7 +11,8 @@ mod reality_io;
 mod reality_replay;
 mod tls_front;
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,9 +20,12 @@ use tokio::sync::Mutex;
 
 use tls_front::RealityCfg;
 use yip_membership::RootSet;
-use yip_rendezvous::{decode, encode, Message, RendezvousServer};
+use yip_rendezvous::roots_dir::{self, RootsDir};
+use yip_rendezvous::{decode, encode, Limits, Message, RendezvousServer};
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+/// How often `--roots-dir` is rescanned for added, changed or removed networks.
+const ROOTS_RESCAN_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Recover the inbound rendezvous `Message` from a received datagram.
 /// Obf on (`obf_key = Some`): deobfuscate the envelope, require the dedicated
@@ -280,6 +284,12 @@ async fn main() -> std::io::Result<()> {
     // to carry a verified `RegisterSigned` record.
     let mut roots_path: Option<String> = None;
     let mut network_id_hex: Option<String> = None;
+    // Multi-network mode (#382): a directory of `<network-id-hex32>.roots`
+    // files, rescanned while running. Exclusive with --roots/--network-id.
+    let mut roots_dir_path: Option<String> = None;
+    // Capacity limits (#385); each refuses only NEW registrations/networks.
+    let mut limits = Limits::default();
+    let mut allow_unsigned = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -291,11 +301,20 @@ async fn main() -> std::io::Result<()> {
                      [--reality-short-id <hex16>]... [--reality-server-name <name>]... \
                      [--reality-cert-refresh-secs <secs>] [--reality-cert-max-stale-secs <secs>] \
                      [--reality-replay-max-bucket <n>] [--reality-max-inflight <n>]]] \
-                     [--roots <path> --network-id <hex32>]\n\
+                     [--roots <path> --network-id <hex32> | --roots-dir <dir> [--allow-unsigned] \
+                     | --allow-unsigned] [--max-registrations <n>] [--max-peers-per-network <n>] \
+                     [--max-unsigned <n>] [--max-networks <n>]\n\
                      (--reality-dest supersedes --decoy when both are set; --tls-cert/--tls-key are \
                      optional when --reality-dest is set — REALITY forges its own per-SNI cert; \
                      --roots/--network-id are both-or-neither and switch the server into mesh mode, \
-                     requiring every registration to carry a verified signed record)\n\
+                     requiring every registration to carry a verified signed record; --roots-dir \
+                     serves many networks from <dir>/<network-id-hex32>.roots files (same format as \
+                     --roots), rescanned every 10 s, and keeps networks apart; with --allow-unsigned \
+                     it also accepts unsigned registrations, which never see mesh members; the --max-* \
+                     limits (defaults 65536 / 8192 / 65536 / 100000) only ever refuse new node ids or \
+                     networks; without them, \
+                     UDP registrations are refused unless --allow-unsigned accepts unsigned ones, \
+                     in which anyone can claim any node id)\n\
                      e.g. 0.0.0.0:51821"
                 );
                 return Ok(());
@@ -439,6 +458,30 @@ async fn main() -> std::io::Result<()> {
                 };
                 roots_path = Some(v);
             }
+            "--allow-unsigned" => allow_unsigned = true,
+            "--max-registrations"
+            | "--max-peers-per-network"
+            | "--max-unsigned"
+            | "--max-networks" => {
+                let value = args.next().and_then(|v| v.parse::<usize>().ok());
+                let Some(value) = value.filter(|v| *v > 0) else {
+                    eprintln!("{arg} requires a positive integer");
+                    std::process::exit(2);
+                };
+                match arg.as_str() {
+                    "--max-registrations" => limits.max_registrations = value,
+                    "--max-peers-per-network" => limits.max_per_network = value,
+                    "--max-unsigned" => limits.max_unsigned = value,
+                    _ => limits.max_networks = value,
+                }
+            }
+            "--roots-dir" => {
+                let Some(v) = args.next() else {
+                    eprintln!("--roots-dir requires a directory argument");
+                    std::process::exit(2);
+                };
+                roots_dir_path = Some(v);
+            }
             "--network-id" => {
                 let Some(v) = args.next() else {
                     eprintln!("--network-id requires a 32-char hex argument");
@@ -549,6 +592,11 @@ async fn main() -> std::io::Result<()> {
     // both-or-neither — an operator passing only one clearly wants mesh and
     // silently falling back to rootless would be a security downgrade, so
     // that mismatch is rejected up front, before any network I/O.
+    if roots_dir_path.is_some() && (roots_path.is_some() || network_id_hex.is_some()) {
+        eprintln!("--roots-dir replaces --roots/--network-id; pass one or the other");
+        std::process::exit(2);
+    }
+    let multi_roots: Option<RootsDir> = roots_dir_path.map(RootsDir::new);
     let mesh_cfg: Option<(Vec<[u8; 32]>, [u8; 16])> = match (roots_path, network_id_hex) {
         (Some(path), Some(net_hex)) => {
             let contents = std::fs::read_to_string(&path).unwrap_or_else(|e| {
@@ -577,15 +625,92 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
+    match (
+        mesh_cfg.is_some() || multi_roots.is_some(),
+        allow_unsigned,
+        listen_tcp.is_some(),
+    ) {
+        (true, true, _) if multi_roots.is_some() => {
+            eprintln!(
+                "warning: --allow-unsigned with --roots-dir: unsigned registrations are accepted \
+                 alongside the configured networks; they only ever see each other"
+            );
+        }
+        (true, true, _) => {
+            eprintln!(
+                "--allow-unsigned conflicts with --roots, which requires signed registrations"
+            );
+            std::process::exit(2);
+        }
+        (false, false, false) => {
+            eprintln!(
+                "no way for nodes to register: pass --roots and --network-id to accept signed \
+                 registrations (recommended), or --allow-unsigned to accept unsigned ones, in \
+                 which anyone can claim any node id. The packaged service reads these flags \
+                 from YIP_RENDEZVOUS_ARGS in /etc/default/yip-rendezvous (Debian, Fedora, Arch, \
+                 runit) or /etc/conf.d/yip-rendezvous (Alpine), from `list arg` in \
+                 /etc/config/yip-rendezvous (OpenWrt), or from services.yip.rendezvous.extraArgs \
+                 (NixOS)"
+            );
+            std::process::exit(2);
+        }
+        (false, false, true) => {
+            eprintln!(
+                "yip-rendezvous: refusing UDP registrations; nodes register over the TLS front \
+                 (--roots or --allow-unsigned enables UDP)"
+            );
+        }
+        (false, true, _) => {
+            eprintln!(
+                "warning: --allow-unsigned: anyone who can reach this server can claim any node id"
+            );
+        }
+        (true, false, _) => {}
+    }
+
     // Millisecond clock from a monotonic base (Instant), so `now_ms` never goes
     // backwards and needs no wall clock.
     let base = Instant::now();
-    let server = Arc::new(Mutex::new(match mesh_cfg {
-        None => RendezvousServer::new(0),
-        Some((ca_pubkeys, network_id)) => {
+    let mut server = match (multi_roots.is_some(), mesh_cfg) {
+        (true, _) => RendezvousServer::new_multi_network(0, HashMap::new(), allow_unsigned),
+        (false, None) if allow_unsigned => RendezvousServer::new_unsigned(0),
+        (false, None) => RendezvousServer::new(0),
+        (false, Some((ca_pubkeys, network_id))) => {
             RendezvousServer::new_with_roots(0, ca_pubkeys, network_id)
         }
-    }));
+    }
+    .with_limits(limits);
+    // TLS-front delivery routes, shared with the `--roots-dir` reload task so
+    // removing a network also closes its members' tunnels.
+    let routes: tls_front::Routes = Arc::new(Mutex::new(HashMap::new()));
+    let roots_dir = match multi_roots {
+        Some(mut rd) => {
+            let (diff, stats) = rd.scan().unwrap_or_else(|e| {
+                eprintln!("failed to read --roots-dir {}: {e}", rd.path().display());
+                std::process::exit(2);
+            });
+            let refused = apply_roots_diff(&mut server, &diff, &mut Vec::new(), true);
+            rd.commit(&diff, &refused);
+            eprintln!(
+                "yip-rendezvous: multi-network mode, {} network{} from {} ({} file{} read)",
+                rd.applied().len(),
+                if rd.applied().len() == 1 { "" } else { "s" },
+                rd.path().display(),
+                stats.parsed,
+                if stats.parsed == 1 { "" } else { "s" },
+            );
+            Some(rd)
+        }
+        None => None,
+    };
+    let server = Arc::new(Mutex::new(server));
+    if let Some(rd) = roots_dir {
+        tokio::spawn(rescan_roots_dir(
+            rd,
+            Arc::clone(&server),
+            Arc::clone(&routes),
+        ));
+    }
 
     let sock = tokio::net::UdpSocket::bind(&listen).await?;
     eprintln!("yip-rendezvous listening on {listen} (udp)");
@@ -630,7 +755,7 @@ async fn main() -> std::io::Result<()> {
             obf_key,
             decoy: decoy_addr,
             base,
-            routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            routes: Arc::clone(&routes),
             // REALITY.1 Task 4: wired from --reality-*; None keeps the 3c.3
             // Trojan front's behavior byte-identical.
             reality: reality_cfg,
@@ -643,9 +768,191 @@ async fn main() -> std::io::Result<()> {
     run_udp(sock, Arc::clone(&server), obf_key, base).await
 }
 
+/// Apply one `--roots-dir` diff to `srv`. Returns the networks refused for
+/// lack of room (over `--max-networks`); they stay pending and are offered
+/// again. Parse errors are logged only when they change, so a steady state is
+/// quiet. At `startup`, individual adds are not logged (the caller prints a
+/// summary).
+fn apply_roots_diff(
+    srv: &mut RendezvousServer,
+    diff: &roots_dir::RootsDiff,
+    last_errors: &mut Vec<String>,
+    startup: bool,
+) -> std::collections::HashSet<[u8; 16]> {
+    let mut refused = std::collections::HashSet::new();
+    for (network_id, keys) in &diff.upsert {
+        let existed = srv.network_roots(network_id).is_some();
+        if srv.set_network_roots(*network_id, keys.clone()) {
+            if !startup {
+                let verb = if existed { "updated" } else { "added" };
+                eprintln!(
+                    "yip-rendezvous: {verb} network {}",
+                    roots_dir::hex16(network_id)
+                );
+            }
+        } else {
+            refused.insert(*network_id);
+        }
+    }
+    if !refused.is_empty() {
+        eprintln!(
+            "warning: --max-networks ({}) reached: {} network{} not loaded",
+            srv.limits().max_networks,
+            refused.len(),
+            if refused.len() == 1 { "" } else { "s" }
+        );
+    }
+    for network_id in &diff.remove {
+        let evicted = srv.remove_network(network_id);
+        eprintln!(
+            "yip-rendezvous: removed network {} ({evicted} registration{} evicted)",
+            roots_dir::hex16(network_id),
+            if evicted == 1 { "" } else { "s" }
+        );
+    }
+    if diff.errors != *last_errors {
+        for e in &diff.errors {
+            eprintln!("warning: --roots-dir: {e}; keeping that network's current roots");
+        }
+        last_errors.clone_from(&diff.errors);
+    }
+    refused
+}
+
+/// Rescan `--roots-dir` every [`ROOTS_RESCAN_INTERVAL`]. Reading and
+/// verifying happen on a blocking thread with no lock held; an unchanged
+/// directory costs one `stat` and never touches the server lock. Removing a
+/// network evicts its registrations and closes its TLS tunnels.
+async fn rescan_roots_dir(
+    mut rd: RootsDir,
+    server: Arc<Mutex<RendezvousServer>>,
+    routes: tls_front::Routes,
+) {
+    let mut tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + ROOTS_RESCAN_INTERVAL,
+        ROOTS_RESCAN_INTERVAL,
+    );
+    let mut last_errors: Vec<String> = Vec::new();
+    loop {
+        tick.tick().await;
+        let scanned = tokio::task::spawn_blocking(move || {
+            let res = rd.scan();
+            (rd, res)
+        })
+        .await;
+        let Ok((back, res)) = scanned else {
+            eprintln!("warning: --roots-dir rescan task failed; stopping rescans");
+            return;
+        };
+        rd = back;
+        let diff = match res {
+            Ok((diff, _)) => diff,
+            Err(e) => {
+                eprintln!(
+                    "warning: --roots-dir rescan of {} failed: {e}; keeping current networks",
+                    rd.path().display()
+                );
+                continue;
+            }
+        };
+        if diff.upsert.is_empty() && diff.remove.is_empty() {
+            if diff.errors != last_errors {
+                apply_roots_diff(&mut *server.lock().await, &diff, &mut last_errors, false);
+            }
+            continue;
+        }
+        let refused = {
+            let mut srv = server.lock().await;
+            apply_roots_diff(&mut srv, &diff, &mut last_errors, false)
+        };
+        rd.commit(&diff, &refused);
+        if !diff.remove.is_empty() {
+            routes
+                .lock()
+                .await
+                .retain(|key, _| key.0.is_none_or(|n| !diff.remove.contains(&n)));
+        }
+    }
+}
+
+/// Have `sock` report the local address of each datagram (Linux).
+#[cfg(target_os = "linux")]
+fn enable_local_addrs(sock: &tokio::net::UdpSocket) -> std::io::Result<()> {
+    yip_io::pktinfo::enable(sock, sock.local_addr()?.is_ipv6())
+}
+
+/// Not Linux: datagrams carry no local address.
+#[cfg(not(target_os = "linux"))]
+fn enable_local_addrs(_sock: &tokio::net::UdpSocket) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// One datagram: its length, sender, and the local address it was sent to.
+#[cfg(target_os = "linux")]
+async fn recv_udp(
+    sock: &tokio::net::UdpSocket,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr, Option<IpAddr>)> {
+    sock.async_io(tokio::io::Interest::READABLE, || {
+        yip_io::pktinfo::recv(sock, buf)
+    })
+    .await
+}
+
+/// Not Linux: no local address.
+#[cfg(not(target_os = "linux"))]
+async fn recv_udp(
+    sock: &tokio::net::UdpSocket,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr, Option<IpAddr>)> {
+    let (n, src) = sock.recv_from(buf).await?;
+    Ok((n, src, None))
+}
+
+/// Send `wire` to `dst` from the local address `from` (`None`: the kernel's
+/// choice).
+#[cfg(target_os = "linux")]
+async fn send_udp(
+    sock: &tokio::net::UdpSocket,
+    wire: &[u8],
+    dst: SocketAddr,
+    from: Option<IpAddr>,
+) -> std::io::Result<usize> {
+    let sent = sock
+        .async_io(tokio::io::Interest::WRITABLE, || {
+            yip_io::pktinfo::send(sock, wire, dst, from)
+        })
+        .await;
+    match sent {
+        // The pinned address is gone (removed since the client registered):
+        // let the kernel choose rather than drop the datagram.
+        Err(e)
+            if from.is_some()
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::AddrNotAvailable
+                ) =>
+        {
+            sock.send_to(wire, dst).await
+        }
+        other => other,
+    }
+}
+
+/// Not Linux: the kernel chooses the source.
+#[cfg(not(target_os = "linux"))]
+async fn send_udp(
+    sock: &tokio::net::UdpSocket,
+    wire: &[u8],
+    dst: SocketAddr,
+    _from: Option<IpAddr>,
+) -> std::io::Result<usize> {
+    sock.send_to(wire, dst).await
+}
+
 /// The UDP rendezvous task: recover a Message, drive the shared state machine,
-/// send replies. Sweeps on a 5 s interval. Behavior-identical to the previous
-/// blocking loop.
+/// send replies, each from the address its client sent to. Sweeps on a 5 s
+/// interval.
 async fn run_udp(
     sock: tokio::net::UdpSocket,
     server: Arc<Mutex<RendezvousServer>>,
@@ -665,23 +972,39 @@ async fn run_udp(
             .unwrap_or(0)
     };
     let mut rx = [0u8; 2048];
+    if let Err(e) = enable_local_addrs(&sock) {
+        // Degrade to the kernel's choice of source rather than not serving.
+        eprintln!("yip-rendezvous: cannot learn datagrams' local addresses ({e}); replies leave from the kernel's choice");
+    }
     let mut sweep =
         tokio::time::interval_at(tokio::time::Instant::now() + SWEEP_INTERVAL, SWEEP_INTERVAL);
     loop {
         tokio::select! {
-            r = sock.recv_from(&mut rx) => {
-                let (n, src) = r?;
+            r = recv_udp(&sock, &mut rx) => {
+                let (n, src, local) = r?;
                 // Obf on: unwrap the rendezvous envelope first (wrong key /
                 // wrong ptype ⇒ drop, fail-closed, no panic). Obf off: decode
                 // the plain bytes exactly as before Task 4.
                 if let Some(msg) = decode_inbound(obf_key.as_ref(), &rx[..n]) {
-                    let replies = {
+                    let now = now_ms(base);
+                    // Each datagram leaves from the address its client sent
+                    // to (#394): a reply from the one this request arrived
+                    // on, one for another client (a relayed packet, a punch
+                    // hint) from the one that client registered on.
+                    let replies: Vec<_> = {
                         let mut s = server.lock().await;
-                        s.handle(src, msg, now_ms(base), now_secs())
+                        let out = s.handle_on(src, local, msg, now, now_secs());
+                        out.into_iter()
+                            .map(|(dst, reply)| {
+                                let from = if dst == src { local } else { s.local_addr_for(dst, now) };
+                                (dst, reply, from)
+                            })
+                            .collect()
                     };
-                    for (dst, reply) in replies {
+                    for (dst, reply, from) in replies {
                         let wire = wrap_reply(obf_key.as_ref(), &reply);
-                        let _ = sock.send_to(&wire, dst).await; // best-effort; drop on error
+                        // Best-effort; drop on error.
+                        let _ = send_udp(&sock, &wire, dst, from).await;
                     }
                 }
             }

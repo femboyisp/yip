@@ -12,6 +12,16 @@ else
     SUDO="sudo"
 fi
 
+# How nodes may register; the server refuses to start without one of the two.
+if [ -n "${YIP_RENDEZVOUS_ARGS:-}" ]; then
+    echo "YIP_RENDEZVOUS_ARGS=\"${YIP_RENDEZVOUS_ARGS}\"" | $SUDO tee /etc/default/yip-rendezvous >/dev/null
+elif [ ! -f /etc/default/yip-rendezvous ]; then
+    echo "[deploy] set YIP_RENDEZVOUS_ARGS to one of:" >&2
+    echo "  '--roots <path> --network-id <hex32>'  signed registrations (one mesh)" >&2
+    echo "  '--allow-unsigned'                     anyone can claim any node id" >&2
+    exit 2
+fi
+
 echo "[deploy] preparing yip-rendezvous system service"
 
 # 1. System user and group creation

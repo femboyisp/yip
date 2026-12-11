@@ -41,6 +41,25 @@ pub enum TransportMode {
     Tls,
 }
 
+/// Whether the threaded data plane is used (`pipeline=off|on|auto`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PipelineMode {
+    #[default]
+    Off,
+    On,
+    Auto,
+}
+
+fn auto_pipeline_workers_for(cpus: usize) -> usize {
+    cpus.saturating_sub(4).clamp(1, 4)
+}
+
+fn auto_pipeline_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|p| auto_pipeline_workers_for(p.get()))
+        .unwrap_or(1)
+}
+
 /// Default SNI presented by `transport=tls` when `tls_sni` is not
 /// configured — a widely-fronted, unremarkable domain chosen so a mimicry
 /// handshake doesn't stand out with a blank or bespoke SNI.
@@ -243,11 +262,23 @@ pub struct Config {
     /// Number of worker shards for multi-core throughput scaling (`shards=N` or `threads=N`).
     /// Defaults to 1 (single-threaded).
     pub shards: usize,
+    /// First CPU core worker shards are pinned to (`shard_cpu_offset=N`):
+    /// shard `k` runs on core `(N + k) % cores`. Defaults to 0. Lets two
+    /// daemons on one machine use different cores.
+    pub shard_cpu_offset: usize,
     /// Dedicated parallel worker crypto threads (`crypto_workers=N|auto` or `--crypto-workers <N|auto>`).
     /// Defaults to 0 (inline crypto).
     pub crypto_workers: usize,
+    /// Threaded data plane (`pipeline=off|on|auto`). Defaults to `auto`.
+    pub pipeline: PipelineMode,
+    /// Pipeline worker threads (`pipeline_workers=1..64|auto`); auto is
+    /// `available_parallelism - 4` clamped to 1..=4.
+    pub pipeline_workers: usize,
     /// Optional path to UNIX domain control socket (`control_socket=<path>` or `--control <path>`).
     pub control_socket: Option<std::path::PathBuf>,
+    /// Who may use the control socket, and for what (`control_read=`,
+    /// `control_operate=`, `control_admin=`).
+    pub control_roles: ControlRolesSpec,
     /// Configured TUN device MTU (`mtu=<576..=65535>`).
     pub mtu: Option<u32>,
     /// Optional Prometheus/OpenTelemetry HTTP metrics scraping endpoint (`metrics_listen=<ip:port>`).
@@ -268,6 +299,64 @@ pub struct Config {
     pub config_path: Option<std::path::PathBuf>,
     /// Whether unencrypted plaintext gossip is permitted (#207).
     pub allow_plaintext_gossip: Option<bool>,
+    /// Optional local IPv4 overlay address and prefix length (`ipv4 = "10.99.0.1/24"`).
+    pub node_ipv4: Option<(std::net::Ipv4Addr, u8)>,
+    /// Optional IPv4 CIDRs advertised by this node in its signed certificate.
+    pub advertise_routes_v4: Vec<(std::net::Ipv4Addr, u8)>,
+    /// Static per-peer allowed IPv4 CIDRs (`allowed_ips` inside `[peer]` blocks).
+    pub peer_allowed_ips: std::collections::HashMap<[u8; 32], Vec<(std::net::Ipv4Addr, u8)>>,
+}
+
+/// Parse an IPv4 CIDR string (`10.99.0.1/24` or `10.99.0.1`, defaulting to `/32`).
+pub(crate) fn parse_ipv4_cidr(raw: &str) -> io::Result<(std::net::Ipv4Addr, u8)> {
+    let clean = raw.trim().trim_matches('"').trim();
+    if let Some((ip_str, prefix_str)) = clean.split_once('/') {
+        let ip: std::net::Ipv4Addr = ip_str.trim().parse().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid IPv4 address '{ip_str}': {e}"),
+            )
+        })?;
+        let prefix: u8 = prefix_str.trim().parse().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid IPv4 prefix '{prefix_str}': {e}"),
+            )
+        })?;
+        if prefix > 32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("IPv4 prefix length {prefix} exceeds 32"),
+            ));
+        }
+        Ok((ip, prefix))
+    } else {
+        let ip: std::net::Ipv4Addr = clean.parse().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid IPv4 address '{clean}': {e}"),
+            )
+        })?;
+        Ok((ip, 32))
+    }
+}
+
+/// Parse a comma-separated or bracketed list of IPv4 CIDRs (`["10.99.0.2/32", "192.168.50.0/24"]`).
+pub(crate) fn parse_ipv4_cidr_list(raw: &str) -> io::Result<Vec<(std::net::Ipv4Addr, u8)>> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let mut out = Vec::new();
+    for item in inner.split(',') {
+        let clean = item.trim().trim_matches('"').trim();
+        if clean.is_empty() {
+            continue;
+        }
+        out.push(parse_ipv4_cidr(clean)?);
+    }
+    Ok(out)
 }
 
 // ── hex decode helper ─────────────────────────────────────────────────────────
@@ -284,7 +373,7 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 
 /// Decode a 64-char hex string into 32 bytes. Shared with `main.rs`'s
 /// `--addr` subcommand so the two paths cannot drift.
-pub(crate) fn hex_to_32(hex: &str) -> io::Result<[u8; 32]> {
+pub fn hex_to_32(hex: &str) -> io::Result<[u8; 32]> {
     if hex.len() != 64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -319,6 +408,56 @@ pub(crate) fn hex_to_16(hex: &str) -> io::Result<[u8; 16]> {
 
 /// Parse a network id: if 32 hex digits, decode directly; otherwise, hash
 /// the string with BLAKE3 to produce a deterministic 16-byte network id.
+/// A user or group named in a `control_*` role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlPrincipal {
+    User(String),
+    Group(String),
+    Uid(u32),
+    Gid(u32),
+}
+
+/// Who holds each control tier, beyond root and the daemon's own user (who
+/// always hold all three). `None` keeps a tier's default: `group:yip` reads,
+/// `group:yip-operators` operates, nobody else administers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ControlRolesSpec {
+    pub read: Option<Vec<ControlPrincipal>>,
+    pub operate: Option<Vec<ControlPrincipal>>,
+    pub admin: Option<Vec<ControlPrincipal>>,
+}
+
+/// A comma-separated list of `user:NAME`, `group:NAME`, `uid:N` or `gid:N`.
+/// An empty list (or `none`) grants the tier to nobody.
+pub(crate) fn parse_principals(val: &str) -> io::Result<Vec<ControlPrincipal>> {
+    let bad = |item: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("control role entry `{item}`: expected user:NAME, group:NAME, uid:N or gid:N"),
+        )
+    };
+    let val = val.trim();
+    if val.is_empty() || val.eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+    val.split(',')
+        .map(str::trim)
+        .map(|item| {
+            let (kind, name) = item.split_once(':').ok_or_else(|| bad(item))?;
+            let name = name.trim();
+            let id = || name.parse::<u32>().map_err(|_| bad(item));
+            match kind.trim() {
+                _ if name.is_empty() => Err(bad(item)),
+                "user" => Ok(ControlPrincipal::User(name.to_string())),
+                "group" => Ok(ControlPrincipal::Group(name.to_string())),
+                "uid" => id().map(ControlPrincipal::Uid),
+                "gid" => id().map(ControlPrincipal::Gid),
+                _ => Err(bad(item)),
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn parse_network_id(val: &str) -> io::Result<[u8; 16]> {
     let clean = val.trim_matches('"').trim();
     if clean.len() == 32 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -703,8 +842,12 @@ impl Config {
         let mut transport = TransportMode::default();
         let mut tls_sni: Option<String> = None;
         let mut shards: Option<usize> = None;
+        let mut shard_cpu_offset: usize = 0;
         let mut crypto_workers: Option<usize> = None;
+        let mut pipeline = PipelineMode::Auto;
+        let mut pipeline_workers: Option<usize> = None;
         let mut control_socket: Option<std::path::PathBuf> = None;
+        let mut control_roles = ControlRolesSpec::default();
         let mut mtu: Option<u32> = None;
         let mut metrics_listen: Option<SocketAddr> = None;
         let mut driver: Option<String> = None;
@@ -712,6 +855,13 @@ impl Config {
         let mut xdp_ifname: Option<String> = None;
         let mut xdp_mode: Option<String> = None;
         let mut allow_plaintext_gossip: Option<bool> = None;
+        let mut node_ipv4: Option<(std::net::Ipv4Addr, u8)> = None;
+        let mut advertise_routes_v4: Vec<(std::net::Ipv4Addr, u8)> = Vec::new();
+        let mut cur_allowed_ips: Vec<(std::net::Ipv4Addr, u8)> = Vec::new();
+        let mut peer_allowed_ips: std::collections::HashMap<
+            [u8; 32],
+            Vec<(std::net::Ipv4Addr, u8)>,
+        > = std::collections::HashMap::new();
 
         for line in text.lines() {
             let line = line.trim();
@@ -721,6 +871,15 @@ impl Config {
 
             // Check for section headers (e.g. [peer], [mesh], [node], [general])
             if line.starts_with('[') && line.ends_with(']') {
+                if let Some(pk) = cur_pk {
+                    if !cur_allowed_ips.is_empty() {
+                        peer_allowed_ips
+                            .entry(pk)
+                            .or_default()
+                            .append(&mut cur_allowed_ips);
+                    }
+                }
+                cur_allowed_ips.clear();
                 flush_peer_block(cur_pk, cur_ep, cur_alias, cur_kem, cur_pq_pk, &mut peers)?;
                 cur_pk = None;
                 cur_ep = None;
@@ -945,10 +1104,11 @@ impl Config {
                 }
                 "tls_sni" => tls_sni = Some(val.to_owned()),
                 "shards" | "threads" => {
-                    let n = if val.eq_ignore_ascii_case("auto") {
-                        std::thread::available_parallelism()
-                            .map(|p| p.get().min(8))
-                            .unwrap_or(1)
+                    if val.eq_ignore_ascii_case("auto") {
+                        // Leave `None` so finalization applies the same rule as
+                        // omitting `shards`: 1 for single-peer configs (enabling
+                        // `pipeline = auto`), `min(CPUs, 8)` for multi-peer/mesh.
+                        shards = None;
                     } else {
                         let parsed = val.parse::<usize>().map_err(|e| {
                             io::Error::new(
@@ -962,9 +1122,16 @@ impl Config {
                                 "shards must be at least 1",
                             ));
                         }
-                        parsed
-                    };
-                    shards = Some(n);
+                        shards = Some(parsed);
+                    }
+                }
+                "shard_cpu_offset" => {
+                    shard_cpu_offset = val.parse::<usize>().map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid shard_cpu_offset: {e}"),
+                        )
+                    })?;
                 }
                 "crypto_workers" | "crypto_threads" => {
                     let n = if val.eq_ignore_ascii_case("auto") {
@@ -988,8 +1155,57 @@ impl Config {
                     };
                     crypto_workers = Some(n);
                 }
+                "pipeline" => {
+                    pipeline = match val.to_ascii_lowercase().as_str() {
+                        "off" => PipelineMode::Off,
+                        "on" => PipelineMode::On,
+                        "auto" => PipelineMode::Auto,
+                        other => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid pipeline value {other:?} (want off|on|auto)"),
+                            ));
+                        }
+                    };
+                }
+                "pipeline_workers" => {
+                    let n = if val.eq_ignore_ascii_case("auto") {
+                        auto_pipeline_workers()
+                    } else {
+                        let n = val.parse::<usize>().map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid pipeline_workers count: {e}"),
+                            )
+                        })?;
+                        if !(1..=64).contains(&n) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "invalid pipeline_workers count: {n} (want 1..=64 or auto)"
+                                ),
+                            ));
+                        }
+                        n
+                    };
+                    pipeline_workers = Some(n);
+                }
                 "control_socket" | "control" => {
                     control_socket = Some(std::path::PathBuf::from(val));
+                }
+                "control_read" | "control_operate" | "control_admin" => {
+                    let slot = match key {
+                        "control_read" => &mut control_roles.read,
+                        "control_operate" => &mut control_roles.operate,
+                        _ => &mut control_roles.admin,
+                    };
+                    if slot.is_some() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("`{key}` is set twice: list everyone on one line"),
+                        ));
+                    }
+                    *slot = Some(parse_principals(val)?);
                 }
                 "mtu" => {
                     let m = val
@@ -1088,6 +1304,23 @@ impl Config {
                     };
                     allow_plaintext_gossip = Some(b);
                 }
+                "ipv4" => {
+                    node_ipv4 = Some(parse_ipv4_cidr(val)?);
+                }
+                "advertise_routes" | "advertise_routes_v4" => {
+                    advertise_routes_v4.extend(parse_ipv4_cidr_list(val)?);
+                }
+                "allowed_ips" | "allowed_ips_v4" => {
+                    let parsed = parse_ipv4_cidr_list(val)?;
+                    if in_peer_block || cur_pk.is_some() {
+                        cur_allowed_ips.extend(parsed);
+                    } else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "allowed_ips must be specified inside a [peer] block",
+                        ));
+                    }
+                }
                 // Silently ignore unknown keys for forward-compatibility. The
                 // netns config files still contain `initiate=true|false` from
                 // before Task 5 removed the field; this is intentional so
@@ -1099,6 +1332,14 @@ impl Config {
         }
 
         // Flush any trailing peer block
+        if let Some(pk) = cur_pk {
+            if !cur_allowed_ips.is_empty() {
+                peer_allowed_ips
+                    .entry(pk)
+                    .or_default()
+                    .append(&mut cur_allowed_ips);
+            }
+        }
         flush_peer_block(cur_pk, cur_ep, cur_alias, cur_kem, cur_pq_pk, &mut peers)?;
 
         // If no [peer] blocks, try legacy single-peer format
@@ -1332,6 +1573,21 @@ impl Config {
             None
         };
 
+        let resolved_shards = shards.unwrap_or_else(|| {
+            if peers.len() > 1 || cert.is_some() {
+                std::thread::available_parallelism()
+                    .map(|p| p.get().min(8))
+                    .unwrap_or(1)
+            } else {
+                1
+            }
+        });
+        let resolved_crypto_workers = if resolved_shards > 1 {
+            0
+        } else {
+            crypto_workers.unwrap_or(0)
+        };
+
         Ok(Config {
             local_private: local_private.ok_or_else(|| missing("local_private"))?,
             local_public: local_public.ok_or_else(|| missing("local_public"))?,
@@ -1352,9 +1608,13 @@ impl Config {
             traffic_defense,
             transport,
             tls_sni: tls_sni.unwrap_or_else(|| DEFAULT_TLS_SNI.to_owned()),
-            shards: shards.unwrap_or(1),
-            crypto_workers: crypto_workers.unwrap_or(0),
+            shards: resolved_shards,
+            shard_cpu_offset,
+            crypto_workers: resolved_crypto_workers,
+            pipeline,
+            pipeline_workers: pipeline_workers.unwrap_or_else(auto_pipeline_workers),
             control_socket,
+            control_roles,
             mtu,
             metrics_listen,
             driver,
@@ -1365,6 +1625,9 @@ impl Config {
             kem: global_kem.unwrap_or(yip_crypto::PqKemAlgorithm::MlKem768),
             config_path: None,
             allow_plaintext_gossip,
+            node_ipv4,
+            advertise_routes_v4,
+            peer_allowed_ips,
         })
     }
 }
@@ -1374,6 +1637,41 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_min_config(extra: &str) -> Config {
+        Config::parse(&format!("{BASE_CFG}{extra}")).unwrap()
+    }
+
+    fn parse_min_config_err(extra: &str) -> String {
+        Config::parse(&format!("{BASE_CFG}{extra}"))
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn pipeline_defaults_auto() {
+        let c = parse_min_config("");
+        assert_eq!(c.pipeline, PipelineMode::Auto);
+        assert!(c.pipeline_workers >= 1);
+    }
+
+    #[test]
+    fn pipeline_keys_parse() {
+        let c = parse_min_config("pipeline = on\npipeline_workers = 3\n");
+        assert_eq!(c.pipeline, PipelineMode::On);
+        assert_eq!(c.pipeline_workers, 3);
+        assert!(parse_min_config_err("pipeline = sometimes\n").contains("pipeline"));
+        assert!(parse_min_config_err("pipeline_workers = 0\n").contains("pipeline_workers"));
+    }
+
+    #[test]
+    fn shard_cpu_offset_is_read_and_defaults_to_zero() {
+        let base = BASE_CFG;
+        assert_eq!(Config::parse(base).unwrap().shard_cpu_offset, 0);
+        let set = format!("{base}shard_cpu_offset=6\n");
+        assert_eq!(Config::parse(&set).unwrap().shard_cpu_offset, 6);
+        assert!(Config::parse(&format!("{base}shard_cpu_offset=-1\n")).is_err());
+    }
     use crate::mode::TunnelMode;
 
     #[test]
@@ -1506,6 +1804,39 @@ mod tests {
         let text_threads_auto = format!("{base}threads=auto\n");
         let c_threads_auto = Config::parse(&text_threads_auto).unwrap();
         assert!(c_threads_auto.shards >= 1 && c_threads_auto.shards <= 8);
+    }
+
+    #[test]
+    fn multi_peer_defaults_shards_auto_and_zeroes_crypto_workers() {
+        let base = "device=yip0\nlisten=0.0.0.0:443\n\
+                    local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
+                    local_public=00000000000000000000000000000000000000000000000000000000000000aa\n";
+        let peer1 =
+            "[peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000bb\n";
+        let peer2 =
+            "[peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000cc\n";
+
+        let c_single = Config::parse(&format!("{base}crypto_workers=2\n{peer1}")).unwrap();
+        assert_eq!(c_single.peers.len(), 1);
+        assert_eq!(c_single.shards, 1);
+        assert_eq!(c_single.crypto_workers, 2);
+
+        let c_multi = Config::parse(&format!("{base}crypto_workers=2\n{peer1}{peer2}")).unwrap();
+        assert_eq!(c_multi.peers.len(), 2);
+        let expected_auto = std::thread::available_parallelism()
+            .map(|p| p.get().min(8))
+            .unwrap_or(1);
+        assert_eq!(c_multi.shards, expected_auto);
+        if c_multi.shards > 1 {
+            assert_eq!(c_multi.crypto_workers, 0);
+        }
+
+        // Explicit `shards=auto` must match omitted `shards` for both single-peer and multi-peer.
+        let c_single_explicit = Config::parse(&format!("{base}shards=auto\n{peer1}")).unwrap();
+        assert_eq!(c_single_explicit.shards, 1);
+        let c_multi_explicit =
+            Config::parse(&format!("{base}shards=auto\n{peer1}{peer2}")).unwrap();
+        assert_eq!(c_multi_explicit.shards, expected_auto);
     }
 
     #[test]
@@ -2866,6 +3197,41 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
     }
 
     #[test]
+    fn parses_control_roles() {
+        use super::ControlPrincipal::{Gid, Group, Uid, User};
+        let with = |roles: &str| {
+            Config::parse(&format!(
+                "local_private=0000000000000000000000000000000000000000000000000000000000000001\n\
+                 local_public=0000000000000000000000000000000000000000000000000000000000000002\n\
+                 device=yip0\n{roles}[peer]\n\
+                 public_key=0000000000000000000000000000000000000000000000000000000000000003\n"
+            ))
+        };
+        assert_eq!(with("").unwrap().control_roles, ControlRolesSpec::default());
+        let cfg = with(
+            "control_read=group:yip, user:alice\ncontrol_operate=uid:1001,gid:20\ncontrol_admin=none\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.control_roles,
+            ControlRolesSpec {
+                read: Some(vec![Group("yip".into()), User("alice".into())]),
+                operate: Some(vec![Uid(1001), Gid(20)]),
+                admin: Some(vec![]),
+            }
+        );
+        let twice = with("control_read=uid:1\ncontrol_read=uid:2\n").unwrap_err();
+        assert!(twice.to_string().contains("set twice"), "{twice}");
+        assert_eq!(
+            with("control_admin=\n").unwrap().control_roles.admin,
+            Some(vec![])
+        );
+        for bad in ["alice", "user:", "uid:x", "gid:-1", "host:a", "group:yip,"] {
+            assert!(with(&format!("control_operate={bad}\n")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn parses_control_socket_when_present() {
         let cfg = Config::parse(
             "local_private=0000000000000000000000000000000000000000000000000000000000000001\n\
@@ -3168,5 +3534,56 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
             Some(vec![1, 2, 3, 4, 5, 6, 7, 8])
         );
         assert_eq!(cfg.peers[1].pq_public_key, None);
+    }
+
+    #[test]
+    fn test_config_ipv4_advertise_routes_and_peer_allowed_ips() {
+        let base =
+            "local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
+             local_public=00000000000000000000000000000000000000000000000000000000000000aa\n\
+             listen=0.0.0.0:443\ndevice=yip0\n";
+        let pk1 = [0xb1u8; 32];
+        let pk1_hex = hex_encode(&pk1);
+        let text = format!(
+            "{base}\
+             ipv4=\"10.99.0.1/24\"\n\
+             advertise_routes=[\"192.168.50.0/24\", \"10.20.0.0/16\"]\n\
+             [peer]\n\
+             public_key={pk1_hex}\n\
+             endpoint=10.0.0.1:443\n\
+             allowed_ips=[\"10.99.0.2/32\", \"192.168.60.0/24\"]\n"
+        );
+        let cfg = Config::parse(&text).unwrap();
+        assert_eq!(
+            cfg.node_ipv4,
+            Some((std::net::Ipv4Addr::new(10, 99, 0, 1), 24))
+        );
+        assert_eq!(
+            cfg.advertise_routes_v4,
+            vec![
+                (std::net::Ipv4Addr::new(192, 168, 50, 0), 24),
+                (std::net::Ipv4Addr::new(10, 20, 0, 0), 16),
+            ]
+        );
+        assert_eq!(
+            cfg.peer_allowed_ips.get(&pk1),
+            Some(&vec![
+                (std::net::Ipv4Addr::new(10, 99, 0, 2), 32),
+                (std::net::Ipv4Addr::new(192, 168, 60, 0), 24),
+            ])
+        );
+
+        let bad_prefix = format!("{base}ipv4=10.99.0.1/33\n");
+        assert!(Config::parse(&bad_prefix).is_err());
+    }
+
+    #[test]
+    fn auto_pipeline_workers_scales_with_cpu_count() {
+        assert_eq!(auto_pipeline_workers_for(1), 1);
+        assert_eq!(auto_pipeline_workers_for(4), 1);
+        assert_eq!(auto_pipeline_workers_for(5), 1);
+        assert_eq!(auto_pipeline_workers_for(6), 2);
+        assert_eq!(auto_pipeline_workers_for(8), 4);
+        assert_eq!(auto_pipeline_workers_for(16), 4);
     }
 }

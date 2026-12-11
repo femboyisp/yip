@@ -229,7 +229,7 @@ Handshake packets are designed to fit strictly within the MTU budget (`OBF_MTU_B
 
 ### 120-Second Epoch Ratchet & Rekey Overlap Window
 
-To guarantee forward secrecy and protect against key compromise over long-lived sessions, session keys are ratcheted every 120 seconds.
+To guarantee forward secrecy and protect against key compromise over long-lived sessions, every data and control key a session uses, idle or not, is replaced within about 120 s of its last use (15 s grace for reordered packets), when both peers run this version. With an older peer, including the Android `yip_core` engine, keys last until the next full handshake, up to about 10 minutes while idle. This is forward secrecy only; the threat model lists what it does not cover. A full post-quantum handshake also runs within 120 s of data, or every 10 minutes while idle, which is what recovers a session after a key compromise (see [the threat model](04-security-and-threat-model.md#continuous-forward-secrecy--cadence)).
 
 Traditional VPN architectures suffer from packet drops or head-of-line stalls during rekeying due to synchronization delays. `yip` solves this with a **20-Second Dual-Receive Grace Overlap**:
 
@@ -469,13 +469,15 @@ The parallel crypto pool strictly bounds resident memory usage:
 - Total memory overhead across all worker threads remains strictly below 50 MB resident set size (RSS), adhering to `#![forbid(unsafe_code)]` and zero-leakage safety guarantees.
 
 #### 6. Configuration & Runtime Flags
-The crypto worker pool is configured in `yipd.conf` or overridden via CLI flags:
+The crypto worker pool is configured in `yipd.conf` or overridden via CLI flags.
+
+> **Measured slower than inline crypto.** On a 12-core machine, one TCP stream through one shard ran at about 2,290 Mbit/s with `crypto_workers=0`, 2,130 with 1 worker, 2,040 with 2, 1,800 with 4 and 1,820 with `auto`. The workers only take the ChaCha20-Poly1305 step, and moving each packet to another core and back costs more than that step saves. Leave it at 0 (the default) unless your own measurements show a gain.
 
 ```ini
 # /etc/yip/yipd.conf
 
 # Number of dedicated crypto worker threads (0 = inline synchronous crypto, >0 = parallel pool, "auto" = logical core count)
-crypto_workers = "auto"
+crypto_workers = 0
 
 # Legacy alias
 # crypto_threads = 4
@@ -483,7 +485,7 @@ crypto_workers = "auto"
 
 Command-line override:
 ```bash
-# Enable parallel crypto workers auto-scaled to available CPU cores
+# Parallel crypto workers, one per logical core (measured slower; see the note above)
 yipd --crypto-workers auto /etc/yip/yipd.conf
 
 # Explicit worker count

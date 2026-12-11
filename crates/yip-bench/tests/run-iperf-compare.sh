@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # run-iperf-compare.sh — iperf3 TCP & UDP throughput + ping latency/loss under netem,
 # across contemporary tunnels and mesh overlays in dual-stack IPv4 and IPv6:
-#   yip, WireGuard, WireGuard-Go, AmneziaWG, OpenVPN, n2n, ZeroTier, Tailscale, NetBird, Nebula.
+#   yip, WireGuard, WireGuard-Go, AmneziaWG, OpenVPN, n2n, ZeroTier, Tailscale, NetBird, Nebula, OpenZiti, Netmaker.
 #
 # Each contender is set up in its OWN dedicated netns pair; at each loss rate
 # (0 5 10 %, symmetric delay 5ms) we run:
@@ -31,7 +31,7 @@ sysctl -qw net.ipv6.conf.all.accept_dad=0 \
     net.ipv4.tcp_reordering=20 2>/dev/null || true
 
 # Pre-sweep: clean any orphaned contender namespaces from previous test runs
-for _pre_ns in ipfYA ipfYB ipfWA ipfWB ipfGGA ipfGGB ipfOA ipfOB ipfNA ipfNB ipfAA ipfAB ipfZA ipfZB ipfTA ipfTB ipfBA ipfBB ipfEA ipfEB; do
+for _pre_ns in ipfYA ipfYB ipfWA ipfWB ipfGGA ipfGGB ipfOA ipfOB ipfNA ipfNB ipfAA ipfAB ipfZA ipfZB ipfTA ipfTB ipfBA ipfBB ipfEA ipfEB ipfZIA ipfZIB ipfNMA ipfNMB; do
     ip netns pids "$_pre_ns" 2>/dev/null | xargs -r kill -9 2>/dev/null || true
     ip netns del "$_pre_ns" 2>/dev/null || true
 done
@@ -556,6 +556,8 @@ for LOSS in $LOSS_RATES; do
         [ "$TS_AVAILABLE"   = true ] && apply_netem "$NS_TA" "$NS_TB" "$VTA" "$VTB" "$LOSS"
         [ "$NB_AVAILABLE"   = true ] && apply_netem "$NS_BA" "$NS_BB" "$VBA" "$VBB" "$LOSS"
         [ "$NEB_AVAILABLE"  = true ] && apply_netem "$NS_EA" "$NS_EB" "$VEA" "$VEB" "$LOSS"
+        [ "$OZ_AVAILABLE"   = true ] && apply_netem "$NS_ZIA" "$NS_ZIB" "$VZIA" "$VZIB" "$LOSS"
+        [ "$NM_AVAILABLE"   = true ] && apply_netem "$NS_NMA" "$NS_NMB" "$VNMA" "$VNMB" "$LOSS"
     fi
 
     # ── yip ───────────────────────────────────────────────────────────────────
@@ -770,6 +772,46 @@ for LOSS in $LOSS_RATES; do
         fi
     fi
 
+    # ── OpenZiti ──────────────────────────────────────────────────────────────
+    OZ_LOSS="N/A"; OZ_RTT="N/A"; OZ_TCP="N/A"; OZ_TCP_LOSS="N/A"; OZ_UDP_MBPS="N/A"; OZ_UDP_LOSS="N/A"; OZ_CPU="N/A"; OZ_EFF="N/A"; OZ_RAM="N/A"; OZ_RAM_EFF="N/A"
+    OZ6_LOSS="N/A"; OZ6_RTT="N/A"; OZ6_TCP="N/A"; OZ6_TCP_LOSS="N/A"; OZ6_UDP_MBPS="N/A"; OZ6_UDP_LOSS="N/A"; OZ6_CPU="N/A"; OZ6_EFF="N/A"; OZ6_RAM="N/A"; OZ6_RAM_EFF="N/A"
+    if (contender_wanted "openziti" || contender_wanted "ziti") && [ "${OZ_AVAILABLE:-true}" != false ]; then
+        if [ "$CONTENDER_ISOLATION" = true ]; then
+            if start_contender "openziti"; then
+                apply_netem "$NS_ZIA" "$NS_ZIB" "$VZIA" "$VZIB" "$LOSS"
+                measure_contender "openziti" "$NS_ZIA" "$NS_ZIB" "$TUN_ZIA_IP" "$TUN_ZIA_IP6" "$LOSS"
+                OZ_LOSS="$M_LOSS"; OZ_RTT="$M_RTT"; OZ_TCP="$M_TCP"; OZ_TCP_LOSS="$M_TCP_LOSS"; OZ_UDP_MBPS="$M_UDP_MBPS"; OZ_UDP_LOSS="$M_UDP_LOSS"; OZ_CPU="$M_CPU"; OZ_EFF="$M_EFF"; OZ_RAM="$M_RAM"; OZ_RAM_EFF="$M_RAM_EFF"
+                OZ6_LOSS="$M6_LOSS"; OZ6_RTT="$M6_RTT"; OZ6_TCP="$M6_TCP"; OZ6_TCP_LOSS="$M6_TCP_LOSS"; OZ6_UDP_MBPS="$M6_UDP_MBPS"; OZ6_UDP_LOSS="$M6_UDP_LOSS"; OZ6_CPU="$M6_CPU"; OZ6_EFF="$M6_EFF"; OZ6_RAM="$M6_RAM"; OZ6_RAM_EFF="$M6_RAM_EFF"
+                stop_contender "openziti"
+                verify_isolation "openziti"
+            fi
+        elif [ "$OZ_AVAILABLE" = true ]; then
+            measure_contender "openziti" "$NS_ZIA" "$NS_ZIB" "$TUN_ZIA_IP" "$TUN_ZIA_IP6" "$LOSS"
+            OZ_LOSS="$M_LOSS"; OZ_RTT="$M_RTT"; OZ_TCP="$M_TCP"; OZ_TCP_LOSS="$M_TCP_LOSS"; OZ_UDP_MBPS="$M_UDP_MBPS"; OZ_UDP_LOSS="$M_UDP_LOSS"; OZ_CPU="$M_CPU"; OZ_EFF="$M_EFF"; OZ_RAM="$M_RAM"; OZ_RAM_EFF="$M_RAM_EFF"
+            OZ6_LOSS="$M6_LOSS"; OZ6_RTT="$M6_RTT"; OZ6_TCP="$M6_TCP"; OZ6_TCP_LOSS="$M6_TCP_LOSS"; OZ6_UDP_MBPS="$M6_UDP_MBPS"; OZ6_UDP_LOSS="$M6_UDP_LOSS"; OZ6_CPU="$M6_CPU"; OZ6_EFF="$M6_EFF"; OZ6_RAM="$M6_RAM"; OZ6_RAM_EFF="$M6_RAM_EFF"
+        fi
+    fi
+
+    # ── Netmaker ──────────────────────────────────────────────────────────────
+    NM_LOSS="N/A"; NM_RTT="N/A"; NM_TCP="N/A"; NM_TCP_LOSS="N/A"; NM_UDP_MBPS="N/A"; NM_UDP_LOSS="N/A"; NM_CPU="N/A"; NM_EFF="N/A"; NM_RAM="N/A"; NM_RAM_EFF="N/A"
+    NM6_LOSS="N/A"; NM6_RTT="N/A"; NM6_TCP="N/A"; NM6_TCP_LOSS="N/A"; NM6_UDP_MBPS="N/A"; NM6_UDP_LOSS="N/A"; NM6_CPU="N/A"; NM6_EFF="N/A"; NM6_RAM="N/A"; NM6_RAM_EFF="N/A"
+    if (contender_wanted "netmaker" || contender_wanted "nm") && [ "${NM_AVAILABLE:-true}" != false ]; then
+        if [ "$CONTENDER_ISOLATION" = true ]; then
+            if start_contender "netmaker"; then
+                apply_netem "$NS_NMA" "$NS_NMB" "$VNMA" "$VNMB" "$LOSS"
+                measure_contender "netmaker" "$NS_NMA" "$NS_NMB" "$TUN_NMA_IP" "$TUN_NMA_IP6" "$LOSS"
+                NM_LOSS="$M_LOSS"; NM_RTT="$M_RTT"; NM_TCP="$M_TCP"; NM_TCP_LOSS="$M_TCP_LOSS"; NM_UDP_MBPS="$M_UDP_MBPS"; NM_UDP_LOSS="$M_UDP_LOSS"; NM_CPU="$M_CPU"; NM_EFF="$M_EFF"; NM_RAM="$M_RAM"; NM_RAM_EFF="$M_RAM_EFF"
+                NM6_LOSS="$M6_LOSS"; NM6_RTT="$M6_RTT"; NM6_TCP="$M6_TCP"; NM6_TCP_LOSS="$M6_TCP_LOSS"; NM6_UDP_MBPS="$M6_UDP_MBPS"; NM6_UDP_LOSS="$M6_UDP_LOSS"; NM6_CPU="$M6_CPU"; NM6_EFF="$M6_EFF"; NM6_RAM="$M6_RAM"; NM6_RAM_EFF="$M6_RAM_EFF"
+                stop_contender "netmaker"
+                verify_isolation "netmaker"
+            fi
+        elif [ "$NM_AVAILABLE" = true ]; then
+            measure_contender "netmaker" "$NS_NMA" "$NS_NMB" "$TUN_NMA_IP" "$TUN_NMA_IP6" "$LOSS"
+            NM_LOSS="$M_LOSS"; NM_RTT="$M_RTT"; NM_TCP="$M_TCP"; NM_TCP_LOSS="$M_TCP_LOSS"; NM_UDP_MBPS="$M_UDP_MBPS"; NM_UDP_LOSS="$M_UDP_LOSS"; NM_CPU="$M_CPU"; NM_EFF="$M_EFF"; NM_RAM="$M_RAM"; NM_RAM_EFF="$M_RAM_EFF"
+            NM6_LOSS="$M6_LOSS"; NM6_RTT="$M6_RTT"; NM6_TCP="$M6_TCP"; NM6_TCP_LOSS="$M6_TCP_LOSS"; NM6_UDP_MBPS="$M6_UDP_MBPS"; NM6_UDP_LOSS="$M6_UDP_LOSS"; NM6_CPU="$M6_CPU"; NM6_EFF="$M6_EFF"; NM6_RAM="$M6_RAM"; NM6_RAM_EFF="$M6_RAM_EFF"
+        fi
+    fi
+
     # ── emit per-loss-rate tables ─────────────────────────────────────────────
     YIP_LABEL="yip"
     if [ "$YIP_SHARDS" = "auto" ]; then
@@ -792,6 +834,8 @@ for LOSS in $LOSS_RATES; do
     printf "  | %-12s | %-9s | %-6s | %-10s | %-9s | %-10s | %-9s | %-4s | %-15s | %-6s | %-16s |\n" "tailscale" "$T_LOSS" "$T_RTT" "$T_TCP" "$T_TCP_LOSS" "$T_UDP_MBPS" "$T_UDP_LOSS" "$T_CPU" "$T_EFF" "$T_RAM" "$T_RAM_EFF"
     printf "  | %-12s | %-9s | %-6s | %-10s | %-9s | %-10s | %-9s | %-4s | %-15s | %-6s | %-16s |\n" "netbird"   "$B_LOSS" "$B_RTT" "$B_TCP" "$B_TCP_LOSS" "$B_UDP_MBPS" "$B_UDP_LOSS" "$B_CPU" "$B_EFF" "$B_RAM" "$B_RAM_EFF"
     printf "  | %-12s | %-9s | %-6s | %-10s | %-9s | %-10s | %-9s | %-4s | %-15s | %-6s | %-16s |\n" "nebula"    "$E_LOSS" "$E_RTT" "$E_TCP" "$E_TCP_LOSS" "$E_UDP_MBPS" "$E_UDP_LOSS" "$E_CPU" "$E_EFF" "$E_RAM" "$E_RAM_EFF"
+    printf "  | %-12s | %-9s | %-6s | %-10s | %-9s | %-10s | %-9s | %-4s | %-15s | %-6s | %-16s |\n" "openziti"  "$OZ_LOSS" "$OZ_RTT" "$OZ_TCP" "$OZ_TCP_LOSS" "$OZ_UDP_MBPS" "$OZ_UDP_LOSS" "$OZ_CPU" "$OZ_EFF" "$OZ_RAM" "$OZ_RAM_EFF"
+    printf "  | %-12s | %-9s | %-6s | %-10s | %-9s | %-10s | %-9s | %-4s | %-15s | %-6s | %-16s |\n" "netmaker"  "$NM_LOSS" "$NM_RTT" "$NM_TCP" "$NM_TCP_LOSS" "$NM_UDP_MBPS" "$NM_UDP_LOSS" "$NM_CPU" "$NM_EFF" "$NM_RAM" "$NM_RAM_EFF"
 
     record_telemetry "$YIP_LABEL" "$LOSS" 4 "$Y_LOSS" "$Y_RTT" "$Y_TCP" "$Y_TCP_LOSS" "$Y_UDP_MBPS" "$Y_UDP_LOSS" "$Y_CPU" "$Y_EFF" "$Y_RAM" "$Y_RAM_EFF"
     record_telemetry "wireguard" "$LOSS" 4 "$W_LOSS" "$W_RTT" "$W_TCP" "$W_TCP_LOSS" "$W_UDP_MBPS" "$W_UDP_LOSS" "$W_CPU" "$W_EFF" "$W_RAM" "$W_RAM_EFF"
@@ -803,6 +847,8 @@ for LOSS in $LOSS_RATES; do
     record_telemetry "tailscale" "$LOSS" 4 "$T_LOSS" "$T_RTT" "$T_TCP" "$T_TCP_LOSS" "$T_UDP_MBPS" "$T_UDP_LOSS" "$T_CPU" "$T_EFF" "$T_RAM" "$T_RAM_EFF"
     record_telemetry "netbird" "$LOSS" 4 "$B_LOSS" "$B_RTT" "$B_TCP" "$B_TCP_LOSS" "$B_UDP_MBPS" "$B_UDP_LOSS" "$B_CPU" "$B_EFF" "$B_RAM" "$B_RAM_EFF"
     record_telemetry "nebula" "$LOSS" 4 "$E_LOSS" "$E_RTT" "$E_TCP" "$E_TCP_LOSS" "$E_UDP_MBPS" "$E_UDP_LOSS" "$E_CPU" "$E_EFF" "$E_RAM" "$E_RAM_EFF"
+    record_telemetry "openziti" "$LOSS" 4 "$OZ_LOSS" "$OZ_RTT" "$OZ_TCP" "$OZ_TCP_LOSS" "$OZ_UDP_MBPS" "$OZ_UDP_LOSS" "$OZ_CPU" "$OZ_EFF" "$OZ_RAM" "$OZ_RAM_EFF"
+    record_telemetry "netmaker" "$LOSS" 4 "$NM_LOSS" "$NM_RTT" "$NM_TCP" "$NM_TCP_LOSS" "$NM_UDP_MBPS" "$NM_UDP_LOSS" "$NM_CPU" "$NM_EFF" "$NM_RAM" "$NM_RAM_EFF"
 
     echo ""
     echo "  --- IPv6 loss=${LOSS}% ---"
@@ -818,6 +864,8 @@ for LOSS in $LOSS_RATES; do
     printf "  | %-12s | %-9s | %-6s | %-10s | %-9s | %-10s | %-9s | %-4s | %-15s | %-6s | %-16s |\n" "tailscale" "$T6_LOSS" "$T6_RTT" "$T6_TCP" "$T6_TCP_LOSS" "$T6_UDP_MBPS" "$T6_UDP_LOSS" "$T6_CPU" "$T6_EFF" "$T6_RAM" "$T6_RAM_EFF"
     printf "  | %-12s | %-9s | %-6s | %-10s | %-9s | %-10s | %-9s | %-4s | %-15s | %-6s | %-16s |\n" "netbird"   "$B6_LOSS" "$B6_RTT" "$B6_TCP" "$B6_TCP_LOSS" "$B6_UDP_MBPS" "$B6_UDP_LOSS" "$B6_CPU" "$B6_EFF" "$B6_RAM" "$B6_RAM_EFF"
     printf "  | %-12s | %-9s | %-6s | %-10s | %-9s | %-10s | %-9s | %-4s | %-15s | %-6s | %-16s |\n" "nebula"    "$E6_LOSS" "$E6_RTT" "$E6_TCP" "$E6_TCP_LOSS" "$E6_UDP_MBPS" "$E6_UDP_LOSS" "$E6_CPU" "$E6_EFF" "$E6_RAM" "$E6_RAM_EFF"
+    printf "  | %-12s | %-9s | %-6s | %-10s | %-9s | %-10s | %-9s | %-4s | %-15s | %-6s | %-16s |\n" "openziti"  "$OZ6_LOSS" "$OZ6_RTT" "$OZ6_TCP" "$OZ6_TCP_LOSS" "$OZ6_UDP_MBPS" "$OZ6_UDP_LOSS" "$OZ6_CPU" "$OZ6_EFF" "$OZ6_RAM" "$OZ6_RAM_EFF"
+    printf "  | %-12s | %-9s | %-6s | %-10s | %-9s | %-10s | %-9s | %-4s | %-15s | %-6s | %-16s |\n" "netmaker"  "$NM6_LOSS" "$NM6_RTT" "$NM6_TCP" "$NM6_TCP_LOSS" "$NM6_UDP_MBPS" "$NM6_UDP_LOSS" "$NM6_CPU" "$NM6_EFF" "$NM6_RAM" "$NM6_RAM_EFF"
 
     record_telemetry "$YIP_LABEL" "$LOSS" 6 "$Y6_LOSS" "$Y6_RTT" "$Y6_TCP" "$Y6_TCP_LOSS" "$Y6_UDP_MBPS" "$Y6_UDP_LOSS" "$Y6_CPU" "$Y6_EFF" "$Y6_RAM" "$Y6_RAM_EFF"
     record_telemetry "wireguard" "$LOSS" 6 "$W6_LOSS" "$W6_RTT" "$W6_TCP" "$W6_TCP_LOSS" "$W6_UDP_MBPS" "$W6_UDP_LOSS" "$W6_CPU" "$W6_EFF" "$W6_RAM" "$W6_RAM_EFF"
@@ -829,6 +877,8 @@ for LOSS in $LOSS_RATES; do
     record_telemetry "tailscale" "$LOSS" 6 "$T6_LOSS" "$T6_RTT" "$T6_TCP" "$T6_TCP_LOSS" "$T6_UDP_MBPS" "$T6_UDP_LOSS" "$T6_CPU" "$T6_EFF" "$T6_RAM" "$T6_RAM_EFF"
     record_telemetry "netbird" "$LOSS" 6 "$B6_LOSS" "$B6_RTT" "$B6_TCP" "$B6_TCP_LOSS" "$B6_UDP_MBPS" "$B6_UDP_LOSS" "$B6_CPU" "$B6_EFF" "$B6_RAM" "$B6_RAM_EFF"
     record_telemetry "nebula" "$LOSS" 6 "$E6_LOSS" "$E6_RTT" "$E6_TCP" "$E6_TCP_LOSS" "$E6_UDP_MBPS" "$E6_UDP_LOSS" "$E6_CPU" "$E6_EFF" "$E6_RAM" "$E6_RAM_EFF"
+    record_telemetry "openziti" "$LOSS" 6 "$OZ6_LOSS" "$OZ6_RTT" "$OZ6_TCP" "$OZ6_TCP_LOSS" "$OZ6_UDP_MBPS" "$OZ6_UDP_LOSS" "$OZ6_CPU" "$OZ6_EFF" "$OZ6_RAM" "$OZ6_RAM_EFF"
+    record_telemetry "netmaker" "$LOSS" 6 "$NM6_LOSS" "$NM6_RTT" "$NM6_TCP" "$NM6_TCP_LOSS" "$NM6_UDP_MBPS" "$NM6_UDP_LOSS" "$NM6_CPU" "$NM6_EFF" "$NM6_RAM" "$NM6_RAM_EFF"
 done
 
 if [ "$CONTENDER_ISOLATION" = false ]; then

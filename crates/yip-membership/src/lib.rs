@@ -8,7 +8,10 @@ pub mod gossip;
 pub mod ids;
 pub mod record;
 
-pub use cert::{verify_cert, Cert, CertError, RootSet, TAG_PQ_ENCAPS_KEY};
+pub use cert::{
+    verify_cert, Cert, CertError, RootSet, TAG_ADVERTISED_ROUTES_V4, TAG_NODE_IPV4,
+    TAG_PQ_ENCAPS_KEY,
+};
 pub use gossip::GossipMsg;
 pub use ids::{node_addr, node_id, NodeId};
 pub use record::Record;

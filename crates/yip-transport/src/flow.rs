@@ -4,7 +4,8 @@
 
 use crate::classify::FlowKey;
 use crate::FlowClass;
-use std::collections::{HashMap, VecDeque};
+use rustc_hash::FxHashMap;
+use std::collections::VecDeque;
 
 const MIN_PACKETS: u32 = 4;
 const SMALL_BYTES: f32 = 256.0;
@@ -23,7 +24,7 @@ struct FlowStat {
 
 /// A bounded per-flow table feeding the classifier heuristic.
 pub struct FlowTable {
-    map: HashMap<FlowKey, FlowStat>,
+    map: FxHashMap<FlowKey, FlowStat>,
     order: VecDeque<FlowKey>,
     max: usize,
     ttl_ms: u64,
@@ -33,7 +34,7 @@ impl FlowTable {
     /// Create a table holding at most `max` flows, evicting entries idle for `ttl_ms`.
     pub fn new(max: usize, ttl_ms: u64) -> Self {
         Self {
-            map: HashMap::new(),
+            map: FxHashMap::default(),
             order: VecDeque::new(),
             max: max.max(1),
             ttl_ms,
@@ -41,6 +42,11 @@ impl FlowTable {
     }
 
     /// Number of tracked flows.
+    /// Packets seen on `key` so far, in either direction (0 if unknown).
+    pub fn packets(&self, key: &FlowKey) -> u32 {
+        self.map.get(key).map_or(0, |s| s.packets)
+    }
+
     pub fn len(&self) -> usize {
         self.map.len()
     }

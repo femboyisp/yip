@@ -13,7 +13,7 @@ use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::config::PeerConfig;
+use crate::config::{ControlPrincipal, ControlRolesSpec, PeerConfig};
 use crate::peer_manager::{PeerManager, PeerStats};
 
 pub use yip_proto::control::*;
@@ -242,16 +242,145 @@ pub struct ControlRequest {
     pub responder: Sender<ControlResponse>,
 }
 
+/// Who may use the control socket, beyond root and the daemon's own user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SocketAccess {
+    /// The control group, whose members may connect (default `yip`).
+    pub group: Option<String>,
+    /// The socket's mode; default 0660 with the control group, else 0600.
+    pub mode: Option<u32>,
+}
+
+/// The group whose members may use the control socket by default.
+pub const DEFAULT_CONTROL_GROUP: &str = "yip";
+
+impl SocketAccess {
+    /// From `YIP_CONTROL_SOCKET_GROUP` (default `yip`) and
+    /// `YIP_CONTROL_SOCKET_MODE` (octal).
+    pub fn from_env() -> Self {
+        let group = std::env::var("YIP_CONTROL_SOCKET_GROUP")
+            .unwrap_or_else(|_| DEFAULT_CONTROL_GROUP.to_string());
+        let mode = std::env::var("YIP_CONTROL_SOCKET_MODE")
+            .ok()
+            .and_then(|v| parse_octal_mode(&v));
+        Self {
+            group: (!group.trim().is_empty()).then(|| group.trim().to_string()),
+            mode,
+        }
+    }
+}
+
+/// An octal permission string (`0660`, `0o660`, `660`), at most 0o777.
+fn parse_octal_mode(v: &str) -> Option<u32> {
+    let digits = v.trim().trim_start_matches("0o");
+    u32::from_str_radix(digits, 8).ok().filter(|m| *m <= 0o777)
+}
+
 /// Controller handle maintained by the dataplane / tunnel event loop.
 pub struct ControlHandle {
     rx: Receiver<ControlRequest>,
     _worker: JoinHandle<()>,
     socket_path: PathBuf,
+    metrics: MetricsSlot,
+    /// The roles the socket was bound with, resolved, and how to resolve
+    /// a new spec the same way.
+    roles: std::sync::Arc<ControlRoles>,
+    access: SocketAccess,
 }
 
+/// What the connection threads share to build telemetry frames without
+/// the event loop: the daemon's metrics, which it publishes once, and the
+/// serialized pieces of the latest frame, built once for every subscriber.
+#[derive(Default)]
+pub struct TelemetrySource {
+    metrics: std::sync::RwLock<Option<std::sync::Arc<MetricsRegistry>>>,
+    parts: std::sync::Mutex<FrameParts>,
+}
+
+/// The serialized pieces of a telemetry frame.
+#[derive(Default)]
+struct FrameParts {
+    snapshot_at: Option<Instant>,
+    snapshot: std::sync::Arc<str>,
+    /// The peer statistics `peers` was built from, and a count of rebuilds.
+    peers_of: Option<std::sync::Arc<Vec<PeerStats>>>,
+    peers_gen: u64,
+    peers: std::sync::Arc<str>,
+}
+
+/// How long a serialized snapshot serves every subscriber: half the
+/// shortest interval, so each frame still carries fresh counters.
+const SNAPSHOT_REUSE: Duration = Duration::from_millis(MIN_TELEMETRY_INTERVAL_MS / 2);
+
+impl TelemetrySource {
+    /// The latest snapshot, the peer statistics and their generation, or
+    /// `None` before the event loop has published its metrics.
+    fn parts(&self, now: Instant) -> Option<(std::sync::Arc<str>, u64, std::sync::Arc<str>)> {
+        let metrics = self.metrics.read().ok()?.clone()?;
+        let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+        let stats = metrics.shared_peer_stats();
+        if !parts
+            .peers_of
+            .as_ref()
+            .is_some_and(|old| std::sync::Arc::ptr_eq(old, &stats))
+        {
+            parts.peers = serde_json::to_string(stats.as_ref()).ok()?.into();
+            parts.peers_gen += 1;
+            parts.peers_of = Some(stats.clone());
+        }
+        if parts
+            .snapshot_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= SNAPSHOT_REUSE)
+        {
+            parts.snapshot = serde_json::to_string(&metrics.counters_snapshot(&stats))
+                .ok()?
+                .into();
+            parts.snapshot_at = Some(now);
+        }
+        Some((parts.snapshot.clone(), parts.peers_gen, parts.peers.clone()))
+    }
+}
+
+type MetricsSlot = std::sync::Arc<TelemetrySource>;
+
+use crate::metrics::MetricsRegistry;
+
 impl ControlHandle {
-    /// Bind a new UNIX domain socket listener at `path` and spawn the background listener thread.
+    /// Bind a new UNIX domain socket listener at `path` and spawn the
+    /// background listener thread, with access from [`SocketAccess::from_env`].
     pub fn bind(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        Self::bind_with(path, &SocketAccess::from_env())
+    }
+
+    /// [`bind`](Self::bind) with explicit access settings.
+    ///
+    /// The socket is chowned to the control group first and only then given
+    /// group permissions, so a failed chown never opens it to the daemon's
+    /// own group: without the control group it is owner-only (0600). Every
+    /// connection is then checked against the peer's credentials too, see
+    /// [`may_control`].
+    pub fn bind_with(path: impl AsRef<Path>, access: &SocketAccess) -> std::io::Result<Self> {
+        Self::bind_with_roles(path, access, &ControlRolesSpec::default())
+    }
+
+    /// [`bind`](Self::bind) for a daemon's config: the socket access from
+    /// the environment, the roles from `control_read` / `control_operate` /
+    /// `control_admin`.
+    pub fn bind_configured(
+        path: impl AsRef<Path>,
+        roles: &ControlRolesSpec,
+    ) -> std::io::Result<Self> {
+        Self::bind_with_roles(path, &SocketAccess::from_env(), roles)
+    }
+
+    /// [`bind_with`](Self::bind_with) and the roles that say who may run
+    /// what, see [`ControlRoles`].
+    pub fn bind_with_roles(
+        path: impl AsRef<Path>,
+        access: &SocketAccess,
+        roles: &ControlRolesSpec,
+    ) -> std::io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
         let path = path.as_ref().to_path_buf();
         if path.exists() {
             let _ = std::fs::remove_file(&path);
@@ -260,49 +389,77 @@ impl ControlHandle {
             let _ = std::fs::create_dir_all(parent);
         }
 
-        let listener = UnixListener::bind(&path)?;
+        // Bind owner-only, so the socket is never open wider than its final
+        // mode, even for a moment before the chmod below.
+        let listener = yip_io::with_umask(0o177, || UnixListener::bind(&path))?;
         listener.set_nonblocking(false)?;
+        // What was bound, so nothing put in its place (a symlink, another
+        // file) is chowned or chmodded below.
+        let bound = socket_identity(&path)?;
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // Configure socket permissions: default 0600 (owner only) for secure operation.
-            // When running with group sharing (e.g. yip-client in 'yip' group), set
-            // YIP_CONTROL_SOCKET_MODE=0660 and YIP_CONTROL_SOCKET_GROUP=yip.
-            let mode = if let Ok(val) = std::env::var("YIP_CONTROL_SOCKET_MODE") {
-                let trimmed = val.trim().trim_start_matches("0o").trim_start_matches('0');
-                if trimmed.is_empty() {
-                    0o600
-                } else {
-                    u32::from_str_radix(trimmed, 8).unwrap_or(0o600)
-                }
-            } else {
-                0o600
+        let control_gid = access.group.as_deref().and_then(|name| {
+            let Some(gid) = lookup_group_gid(name) else {
+                eprintln!("yipd: control: no group `{name}`: the socket is for root and the daemon's user only");
+                return None;
             };
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
-
-            // Optionally chown group if YIP_CONTROL_SOCKET_GROUP is set
-            if let Ok(target_group) = std::env::var("YIP_CONTROL_SOCKET_GROUP") {
-                if let Some(gid) = lookup_group_gid(&target_group) {
-                    let _ = std::os::unix::fs::chown(&path, None, Some(gid));
+            match std::os::unix::fs::lchown(&path, None, Some(gid)) {
+                Ok(()) => Some(gid),
+                Err(e) => {
+                    eprintln!(
+                        "yipd: control: cannot give the socket to group `{name}` ({e}); \
+                         the service needs CAP_CHOWN. It is for root and the daemon's user only"
+                    );
+                    None
                 }
             }
+        });
+        let (roles, warnings) = ControlRoles::resolve_reporting(roles, access);
+        for warning in warnings {
+            eprintln!("yipd: control: {warning}");
         }
+        let roles = std::sync::Arc::new(roles);
+        let listener_roles = roles.clone();
+        let mode = match (access.mode, control_gid) {
+            (Some(mode), Some(_)) => mode,
+            // Without the control group, owner-only whatever was asked.
+            (Some(mode), None) => mode & 0o700,
+            (None, Some(_)) => 0o660,
+            (None, None) => 0o600,
+        };
+        if socket_identity(&path)? != bound {
+            return Err(std::io::Error::other(format!(
+                "{} was replaced while yipd set it up",
+                path.display()
+            )));
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
 
         let (tx, rx) = channel();
         let socket_path = path.clone();
+        let metrics = MetricsSlot::default();
+        let listener_metrics = metrics.clone();
 
         let worker = thread::Builder::new()
             .name("yipd-control".into())
             .spawn(move || {
-                run_listener(listener, tx);
+                run_listener(listener, tx, listener_roles, listener_metrics);
             })?;
 
         Ok(Self {
             rx,
             _worker: worker,
             socket_path,
+            metrics,
+            roles,
+            access: access.clone(),
         })
+    }
+
+    /// Whether `spec` would give anyone a different role than the socket
+    /// was bound with; `reload` cannot change them. Compared once resolved,
+    /// so reordering the entries or naming a group by its gid is no change.
+    pub fn changes_roles(&self, spec: &ControlRolesSpec) -> bool {
+        ControlRoles::resolve(spec, &self.access) != *self.roles
     }
 
     /// Try to receive the next pending control request without blocking.
@@ -319,28 +476,48 @@ impl ControlHandle {
     }
 }
 
+impl ControlHandle {
+    /// Let the connection threads see `pm`'s metrics: a read lock and a
+    /// pointer compare each tick, a write only when the registry changes
+    /// (once, or after `set_metrics`).
+    pub(crate) fn publish_metrics(&self, pm: &PeerManager) {
+        let current = pm.metrics();
+        let same = self.metrics.metrics.read().is_ok_and(|slot| {
+            slot.as_ref()
+                .is_some_and(|m| std::sync::Arc::ptr_eq(m, &current))
+        });
+        if !same {
+            if let Ok(mut slot) = self.metrics.metrics.write() {
+                *slot = Some(current);
+            }
+        }
+    }
+}
+
 impl Drop for ControlHandle {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 
+/// The device and inode of the socket at `path`, without following a
+/// symlink; an error if it is not a socket.
+fn socket_identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_socket() {
+        return Err(std::io::Error::other(format!(
+            "{} is not the socket yipd bound",
+            path.display()
+        )));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// The gid of group `group_name`, through the system's group database.
 #[cfg(unix)]
 pub(crate) fn lookup_group_gid(group_name: &str) -> Option<u32> {
-    let content = std::fs::read_to_string("/etc/group").ok()?;
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.split(':');
-        if let (Some(name), Some(_), Some(gid_str)) = (parts.next(), parts.next(), parts.next()) {
-            if name == group_name {
-                return gid_str.parse::<u32>().ok();
-            }
-        }
-    }
-    None
+    yip_io::group_gid(group_name)
 }
 
 /// Maximum concurrent active control client connections.
@@ -354,140 +531,646 @@ pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 static ACTIVE_CLIENTS: AtomicUsize = AtomicUsize::new(0);
 
-fn is_caller_privileged(caller_uid: Option<u32>) -> bool {
-    match caller_uid {
-        Some(0) => true,
-        #[cfg(unix)]
-        Some(uid) => uid == yip_io::get_current_uid(),
-        #[cfg(not(unix))]
-        Some(_) => false,
-        None => false,
+/// The users and groups holding one control tier.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Principals {
+    pub uids: Vec<u32>,
+    pub gids: Vec<u32>,
+}
+
+impl Principals {
+    /// Whether `cred` is one of these users or in one of these groups,
+    /// primary or supplementary.
+    pub fn admits(&self, cred: &yip_io::PeerCred) -> bool {
+        self.uids.contains(&cred.uid) || self.gids.iter().any(|gid| cred.in_group(*gid))
+    }
+
+    /// Look the names up. A name that does not exist is left out, and
+    /// returned.
+    fn resolve(list: &[ControlPrincipal]) -> (Self, Vec<&ControlPrincipal>) {
+        let mut out = Self::default();
+        let mut missing = Vec::new();
+        for p in list {
+            let found = match p {
+                ControlPrincipal::Uid(uid) => {
+                    out.uids.push(*uid);
+                    true
+                }
+                ControlPrincipal::Gid(gid) => {
+                    out.gids.push(*gid);
+                    true
+                }
+                ControlPrincipal::User(name) => {
+                    lookup_user_uid(name).map(|u| out.uids.push(u)).is_some()
+                }
+                ControlPrincipal::Group(name) => {
+                    lookup_group_gid(name).map(|g| out.gids.push(g)).is_some()
+                }
+            };
+            if !found {
+                missing.push(p);
+            }
+        }
+        for ids in [&mut out.uids, &mut out.gids] {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        (out, missing)
+    }
+}
+
+/// What a connected peer may do: run commands up to `tier`, and, as root or
+/// the daemon's own user (`owner`), name files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Grant {
+    pub tier: ControlTier,
+    pub owner: bool,
+}
+
+/// Who holds each control tier. Root and the daemon's own user hold all
+/// three; a higher tier includes the lower ones.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ControlRoles {
+    pub read: Principals,
+    pub operate: Principals,
+    pub admin: Principals,
+}
+
+/// The group whose members may operate the daemon by default.
+pub const DEFAULT_OPERATOR_GROUP: &str = "yip-operators";
+
+impl ControlRoles {
+    /// The roles in `spec`, with its defaults: the control group (`yip`)
+    /// reads, `yip-operators` operates, nobody else administers.
+    pub fn resolve(spec: &ControlRolesSpec, access: &SocketAccess) -> Self {
+        Self::resolve_reporting(spec, access).0
+    }
+
+    /// [`resolve`](Self::resolve), and a warning for each configured name
+    /// that does not exist (a missing default group is not worth one).
+    pub fn resolve_reporting(
+        spec: &ControlRolesSpec,
+        access: &SocketAccess,
+    ) -> (Self, Vec<String>) {
+        let mut warnings = Vec::new();
+        let default_read: Vec<_> = access
+            .group
+            .iter()
+            .cloned()
+            .map(ControlPrincipal::Group)
+            .collect();
+        let default_operate = vec![ControlPrincipal::Group(DEFAULT_OPERATOR_GROUP.into())];
+        let mut tier = |list: &Option<Vec<ControlPrincipal>>,
+                        default: &[ControlPrincipal],
+                        t: ControlTier| match list {
+            Some(list) => {
+                let (found, missing) = Principals::resolve(list);
+                warnings.extend(missing.into_iter().map(|p| {
+                    format!(
+                        "`control_{}` names {p:?}, which does not exist; skipped",
+                        t.name()
+                    )
+                }));
+                found
+            }
+            None => Principals::resolve(default).0,
+        };
+        let roles = Self {
+            read: tier(&spec.read, &default_read, ControlTier::Read),
+            operate: tier(&spec.operate, &default_operate, ControlTier::Operate),
+            admin: tier(&spec.admin, &[], ControlTier::Admin),
+        };
+        (roles, warnings)
+    }
+
+    /// What `cred` may do, or `None` if it may not use the socket at all.
+    /// Unknown credentials get nothing.
+    pub fn grant(&self, cred: Option<&yip_io::PeerCred>, daemon_uid: u32) -> Option<Grant> {
+        let cred = cred?;
+        let owner = cred.uid == 0 || cred.uid == daemon_uid;
+        let tier = if owner || self.admin.admits(cred) {
+            ControlTier::Admin
+        } else if self.operate.admits(cred) {
+            ControlTier::Operate
+        } else if self.read.admits(cred) {
+            ControlTier::Read
+        } else {
+            return None;
+        };
+        Some(Grant { tier, owner })
+    }
+}
+
+/// The uid of user `name`, through the system's user database.
+fn lookup_user_uid(name: &str) -> Option<u32> {
+    yip_io::user_uid(name)
+}
+
+/// The command's wire name (`add_peer`, ...), for messages.
+fn command_name(cmd: &ControlCmd) -> String {
+    serde_json::to_value(cmd)
+        .ok()
+        .and_then(|v| v.get("cmd")?.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// Whether `cmd` names a file, which the daemon would open with its own
+/// rights: only root and the daemon's own user may do that.
+fn names_a_file(cmd: &ControlCmd) -> bool {
+    match cmd {
+        ControlCmd::Reload { path } => path.is_some(),
+        ControlCmd::SetSplitTunnelConfig {
+            apps: Some(apps), ..
+        } => apps.iter().any(|a| a.contains('/') || a.contains('\\')),
+        _ => false,
     }
 }
 
 /// Background thread loop accepting connections and servicing client requests.
-fn run_listener(listener: UnixListener, req_tx: Sender<ControlRequest>) {
+fn run_listener(
+    listener: UnixListener,
+    req_tx: Sender<ControlRequest>,
+    roles: std::sync::Arc<ControlRoles>,
+    metrics: MetricsSlot,
+) {
+    let daemon_uid = yip_io::get_current_uid();
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
             break;
         };
-        let prev = ACTIVE_CLIENTS.fetch_add(1, Ordering::SeqCst);
-        if prev >= MAX_CONCURRENT_CLIENTS {
-            ACTIVE_CLIENTS.fetch_sub(1, Ordering::SeqCst);
+        // Credentials are read on Linux only; elsewhere every peer is refused.
+        #[cfg(target_os = "linux")]
+        let cred = yip_io::get_unix_peer_cred(&stream).ok();
+        #[cfg(not(target_os = "linux"))]
+        let cred: Option<yip_io::PeerCred> = None;
+        let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
+        let Some(grant) = roles.grant(cred.as_ref(), daemon_uid) else {
             let mut writer = stream;
-            let err_resp = ControlResponse::Err {
-                ok: false,
-                error: "server busy: max concurrent control clients exceeded".into(),
-            };
+            let _ = send_response(
+                &mut writer,
+                &ControlResponse::err_with(
+                    ErrorCode::Forbidden,
+                    "permission denied: no control role (control_read, control_operate, control_admin) includes you",
+                ),
+            );
+            continue;
+        };
+        let uid = cred.as_ref().map_or(0, |c| c.uid);
+
+        let Some(slot) = ClientSlot::take(uid, grant) else {
+            let mut writer = stream;
+            let err_resp = ControlResponse::err_with(
+                ErrorCode::Busy,
+                "server busy: max concurrent control clients exceeded",
+            );
             let _ = send_response(&mut writer, &err_resp);
             continue;
-        }
+        };
 
         let tx = req_tx.clone();
+        let metrics = metrics.clone();
         thread::spawn(move || {
-            struct ActiveGuard;
-            impl Drop for ActiveGuard {
-                fn drop(&mut self) {
-                    ACTIVE_CLIENTS.fetch_sub(1, Ordering::SeqCst);
-                }
-            }
-            let _guard = ActiveGuard;
-
-            handle_client(stream, tx);
+            let _slot = slot;
+            handle_client(stream, tx, grant, metrics);
         });
     }
 }
 
-/// Read newline-delimited JSON commands from a client connection and write responses.
-fn handle_client(stream: UnixStream, req_tx: Sender<ControlRequest>) {
+/// Connection slots kept for root and the daemon's own user, so other
+/// users holding every other slot cannot lock them out.
+pub const RESERVED_OWNER_CLIENTS: usize = 8;
+
+/// Further slots kept for the operate and admin roles, so read-only
+/// subscribers cannot lock them out.
+pub const RESERVED_OPERATOR_CLIENTS: usize = 8;
+
+/// The most connections one user other than root or the daemon's own may
+/// hold at once.
+pub const MAX_CLIENTS_PER_UID: usize = 16;
+
+/// Connections held per uid (not counting root and the daemon's user).
+static CLIENTS_BY_UID: std::sync::Mutex<std::collections::BTreeMap<u32, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Whether one more connection fits for a peer granted `grant`: `active`
+/// connections in all, `mine` of them this user's.
+fn may_open(active: usize, mine: usize, grant: Grant) -> bool {
+    if grant.owner {
+        return active < MAX_CONCURRENT_CLIENTS;
+    }
+    let kept = match grant.tier {
+        ControlTier::Read => RESERVED_OWNER_CLIENTS + RESERVED_OPERATOR_CLIENTS,
+        ControlTier::Operate | ControlTier::Admin => RESERVED_OWNER_CLIENTS,
+    };
+    active < MAX_CONCURRENT_CLIENTS - kept && mine < MAX_CLIENTS_PER_UID
+}
+
+/// A held connection slot, given back when dropped.
+struct ClientSlot {
+    /// The uid it counts against; `None` for root and the daemon's user.
+    uid: Option<u32>,
+}
+
+impl ClientSlot {
+    fn take(uid: u32, grant: Grant) -> Option<Self> {
+        let counted = (!grant.owner).then_some(uid);
+        let mut by_uid = CLIENTS_BY_UID.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = counted.map_or(0, |u| by_uid.get(&u).copied().unwrap_or(0));
+        if !may_open(ACTIVE_CLIENTS.load(Ordering::SeqCst), mine, grant) {
+            return None;
+        }
+        ACTIVE_CLIENTS.fetch_add(1, Ordering::SeqCst);
+        if let Some(u) = counted {
+            *by_uid.entry(u).or_insert(0) += 1;
+        }
+        Some(Self { uid: counted })
+    }
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        let mut by_uid = CLIENTS_BY_UID.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(u) = self.uid {
+            if let Some(n) = by_uid.get_mut(&u) {
+                *n -= 1;
+                if *n == 0 {
+                    by_uid.remove(&u);
+                }
+            }
+        }
+        ACTIVE_CLIENTS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Read newline-delimited JSON commands from a client connection and write
+/// responses. A connection starts at protocol version 0 (unversioned) and
+/// moves to the version a `hello` settles on; it can say `hello` again.
+fn handle_client(
+    stream: UnixStream,
+    req_tx: Sender<ControlRequest>,
+    grant: Grant,
+    metrics: MetricsSlot,
+) {
     let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
-
-    let caller_uid = yip_io::get_unix_peer_uid(&stream).ok();
-    let caller_privileged = is_caller_privileged(caller_uid);
 
     let Ok(mut reader) = stream.try_clone().map(BufReader::new) else {
         return;
     };
     let mut writer = stream;
-    let mut line = String::new();
 
+    let mut session = Session {
+        version: 0,
+        grant,
+        subscription: None,
+        metrics,
+    };
+    // Bytes of the request being read; kept across read timeouts, which a
+    // subscription uses to wake for its next frame.
+    let mut line: Vec<u8> = Vec::new();
     loop {
-        line.clear();
-        let mut take_reader = (&mut reader).take((MAX_REQUEST_LINE_BYTES + 1) as u64);
-        match take_reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(n) => {
-                if n > MAX_REQUEST_LINE_BYTES {
-                    let err_resp = ControlResponse::Err {
-                        ok: false,
-                        error: "request payload exceeds maximum size limit (64 KiB)".into(),
-                    };
-                    let _ = send_response(&mut writer, &err_resp);
-                    break;
-                }
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-
-                let parsed: Result<ControlCmd, _> = serde_json::from_str(trimmed);
-                match parsed {
-                    Ok(cmd) => {
-                        if cmd.is_privileged() && !caller_privileged {
-                            let err_resp = ControlResponse::Err {
-                                ok: false,
-                                error: "permission denied: privileged command requires root or daemon owner UID".into(),
-                            };
-                            if send_response(&mut writer, &err_resp).is_err() {
-                                break;
-                            }
-                            continue;
-                        }
-
-                        let (resp_tx, resp_rx) = channel();
-                        let req = ControlRequest {
-                            cmd,
-                            responder: resp_tx,
-                        };
-                        if req_tx.send(req).is_err() {
-                            let err_resp = ControlResponse::Err {
-                                ok: false,
-                                error: "server shutting down".into(),
-                            };
-                            let _ = send_response(&mut writer, &err_resp);
-                            break;
-                        }
-                        match resp_rx.recv() {
-                            Ok(resp) => {
-                                if send_response(&mut writer, &resp).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(_) => {
-                                let err_resp = ControlResponse::Err {
-                                    ok: false,
-                                    error: "request dropped by event loop".into(),
-                                };
-                                let _ = send_response(&mut writer, &err_resp);
-                                break;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let err_resp = ControlResponse::Err {
-                            ok: false,
-                            error: format!("invalid JSON command: {e}"),
-                        };
-                        if send_response(&mut writer, &err_resp).is_err() {
-                            break;
-                        }
-                    }
-                }
+        let wait = session.subscription.as_ref().map_or(CLIENT_TIMEOUT, |s| {
+            s.next
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1))
+        });
+        let _ = reader.get_ref().set_read_timeout(Some(wait));
+        let room = (MAX_REQUEST_LINE_BYTES + 1).saturating_sub(line.len());
+        let read = (&mut reader)
+            .take(u64::try_from(room).unwrap_or(u64::MAX))
+            .read_until(b'\n', &mut line);
+        // At EOF a request held from before a wake-up is still answered;
+        // then the connection ends.
+        let (got_line, eof) = match read {
+            Ok(0) => (!line.is_empty(), true),
+            Ok(_) => (true, false),
+            Err(e)
+                if session.subscription.is_some()
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+            {
+                (false, false)
             }
             Err(_) => break,
+        };
+        if line.len() > MAX_REQUEST_LINE_BYTES {
+            let _ = send_response(
+                &mut writer,
+                &ControlResponse::err_with(
+                    ErrorCode::PayloadTooLarge,
+                    "request payload exceeds maximum size limit (64 KiB)",
+                ),
+            );
+            break;
+        }
+        if got_line {
+            let request = std::mem::take(&mut line);
+            let resp = match std::str::from_utf8(&request) {
+                Err(_) => Some(ControlResponse::err_with(
+                    ErrorCode::InvalidRequest,
+                    "a request is UTF-8 JSON",
+                )),
+                Ok(text) if text.trim().is_empty() => None,
+                Ok(text) => match session.answer(text.trim(), &req_tx) {
+                    Ok(resp) => Some(resp),
+                    Err((code, msg)) => {
+                        let _ = send_response(&mut writer, &ControlResponse::err_with(code, msg));
+                        break;
+                    }
+                },
+            };
+            if let Some(resp) = resp {
+                if send_response(&mut writer, &resp).is_err() {
+                    break;
+                }
+            }
+        }
+        if eof {
+            break;
+        }
+        if let Some(frame) = session.frame_if_due(Instant::now()) {
+            if frame
+                .write_to(&mut writer)
+                .and_then(|()| writer.flush())
+                .is_err()
+            {
+                break;
+            }
         }
     }
+}
+
+/// One connection's protocol state.
+struct Session {
+    /// The negotiated protocol version; 0 until a `hello`.
+    version: u32,
+    /// What the peer may run.
+    grant: Grant,
+    /// Where telemetry frames come from.
+    metrics: MetricsSlot,
+    subscription: Option<Subscription>,
+}
+
+/// A telemetry stream: a frame every `interval`, the next one at `next`.
+struct Subscription {
+    interval: Duration,
+    peers: bool,
+    next: Instant,
+    seq: u64,
+    /// The generation of the peer statistics last sent, see [`FrameParts`].
+    peers_gen: Option<u64>,
+}
+
+impl Session {
+    /// Answer one request. `Err` is a refusal after which the connection
+    /// closes (the event loop is gone).
+    fn answer(
+        &mut self,
+        line: &str,
+        req_tx: &Sender<ControlRequest>,
+    ) -> Result<ControlResponse, Refusal> {
+        let refused = |(code, msg): Refusal| ControlResponse::err_with(code, msg);
+        let cmd = match parse_command(line) {
+            Ok(cmd) => cmd,
+            Err(refusal) => return Ok(refused(refusal)),
+        };
+        Ok(match cmd {
+            ControlCmd::Hello {
+                min_version,
+                max_version,
+            } => {
+                let client = VersionRange {
+                    min_version,
+                    max_version,
+                };
+                match VersionRange::SUPPORTED.negotiate(client) {
+                    Some(v) => {
+                        self.version = v;
+                        ControlResponse::Hello {
+                            ok: true,
+                            protocol_version: v,
+                            supported: VersionRange::SUPPORTED,
+                        }
+                    }
+                    None => ControlResponse::unsupported_version(client),
+                }
+            }
+            ControlCmd::Subscribe { interval_ms, peers } => {
+                match self.subscribe(interval_ms, peers) {
+                    Ok(()) => ControlResponse::Ack {
+                        ok: true,
+                        message: format!("subscribed: a telemetry frame every {interval_ms} ms"),
+                    },
+                    Err(refusal) => refused(refusal),
+                }
+            }
+            ControlCmd::Unsubscribe => {
+                self.subscription = None;
+                ControlResponse::Ack {
+                    ok: true,
+                    message: "unsubscribed".into(),
+                }
+            }
+            cmd => match admit(&cmd, self.grant, self.version) {
+                Err(refusal) => refused(refusal),
+                Ok(note) => {
+                    if let Some(note) = note {
+                        eprintln!("yipd: control: {note}");
+                    }
+                    run_on_event_loop(req_tx, cmd)?
+                }
+            },
+        })
+    }
+
+    /// Start (or retime) the telemetry stream; the first frame is due now.
+    fn subscribe(&mut self, interval_ms: u64, peers: bool) -> Result<(), Refusal> {
+        if self.version < 1 {
+            return Err((
+                ErrorCode::UnsupportedVersion,
+                "`subscribe` needs protocol version 1: send `hello` first".into(),
+            ));
+        }
+        if !(MIN_TELEMETRY_INTERVAL_MS..=MAX_TELEMETRY_INTERVAL_MS).contains(&interval_ms) {
+            return Err((
+                ErrorCode::InvalidRequest,
+                format!(
+                    "`interval_ms` must be {MIN_TELEMETRY_INTERVAL_MS}..={MAX_TELEMETRY_INTERVAL_MS}"
+                ),
+            ));
+        }
+        self.subscription = Some(Subscription {
+            interval: Duration::from_millis(interval_ms),
+            peers,
+            next: Instant::now(),
+            seq: 0,
+            peers_gen: None,
+        });
+        Ok(())
+    }
+
+    /// The next telemetry frame as a JSON line, if one is due at `now`. A
+    /// frame sent late does not bring on a burst: the next is an interval
+    /// after `now`. Its pieces are shared by every subscriber (see
+    /// [`TelemetrySource`]); `peers` goes out only when the daemon has
+    /// refreshed it since this subscriber's last frame. `None` until the
+    /// event loop has run.
+    fn frame_if_due(&mut self, now: Instant) -> Option<Frame> {
+        let sub = self.subscription.as_mut()?;
+        if now < sub.next {
+            return None;
+        }
+        sub.next = (sub.next + sub.interval).max(now + sub.interval / 2);
+        let (snapshot, peers_gen, peers) = self.metrics.parts(now)?;
+        let send_peers = sub.peers && sub.peers_gen != Some(peers_gen);
+        if send_peers {
+            sub.peers_gen = Some(peers_gen);
+        }
+        let frame = Frame {
+            head: format!(r#"{{"ok":true,"telemetry":{{"seq":{},"snapshot":"#, sub.seq),
+            snapshot,
+            peers: send_peers.then_some(peers),
+        };
+        sub.seq += 1;
+        Some(frame)
+    }
+}
+
+/// One telemetry frame, as its pieces: the shared snapshot and peers are
+/// written from where they are, not copied per subscriber.
+struct Frame {
+    head: String,
+    snapshot: std::sync::Arc<str>,
+    peers: Option<std::sync::Arc<str>>,
+}
+
+impl Frame {
+    fn slices(&self) -> Vec<std::io::IoSlice<'_>> {
+        use std::io::IoSlice;
+        let mut out = vec![
+            IoSlice::new(self.head.as_bytes()),
+            IoSlice::new(self.snapshot.as_bytes()),
+        ];
+        if let Some(peers) = &self.peers {
+            out.push(IoSlice::new(br#","peers":"#));
+            out.push(IoSlice::new(peers.as_bytes()));
+        }
+        out.push(IoSlice::new(b"}}\n"));
+        out
+    }
+
+    /// Write the whole frame with as few calls as the socket allows.
+    fn write_to(&self, w: &mut impl Write) -> std::io::Result<()> {
+        let mut slices = self.slices();
+        let mut rest = &mut slices[..];
+        while !rest.is_empty() {
+            match w.write_vectored(rest) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => std::io::IoSlice::advance_slices(&mut rest, n),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> Vec<u8> {
+        self.slices().iter().flat_map(|s| s.to_vec()).collect()
+    }
+}
+
+/// Why a request was refused: the error code and a message for people.
+type Refusal = (ErrorCode, String);
+
+/// Decode one request line, telling a malformed request from an unknown
+/// command.
+fn parse_command(line: &str) -> Result<ControlCmd, Refusal> {
+    let value: serde_json::Value = serde_json::from_str(line)
+        .map_err(|e| (ErrorCode::InvalidRequest, format!("invalid JSON: {e}")))?;
+    let Some(name) = value.get("cmd").and_then(serde_json::Value::as_str) else {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "a request is a JSON object with a string `cmd`".into(),
+        ));
+    };
+    if !yip_proto::control::COMMAND_NAMES.contains(&name) {
+        return Err((
+            ErrorCode::UnknownCommand,
+            format!("unknown command `{name}`"),
+        ));
+    }
+    let name = name.to_string();
+    serde_json::from_value(value)
+        .map_err(|e| (ErrorCode::InvalidRequest, format!("invalid `{name}`: {e}")))
+}
+
+/// Whether a peer granted `grant`, on protocol `version`, may run `cmd`:
+/// its role must cover the command, only root and the daemon's user name
+/// files, and from version 1 no field is a path. `Ok(Some(note))` runs it
+/// with a deprecation note for the log.
+fn admit(cmd: &ControlCmd, grant: Grant, version: u32) -> Result<Option<&'static str>, Refusal> {
+    if cmd.tier() > grant.tier {
+        return Err((
+            ErrorCode::Forbidden,
+            format!(
+                "permission denied: `{}` needs the {} role; you have {}",
+                command_name(cmd),
+                cmd.tier().name(),
+                grant.tier.name()
+            ),
+        ));
+    }
+    if names_a_file(cmd) && !grant.owner {
+        return Err((
+            ErrorCode::Forbidden,
+            "permission denied: only root and the daemon's user may name files".into(),
+        ));
+    }
+    check_fields(cmd, version)
+}
+
+/// The version-dependent field rules, see [`admit`].
+fn check_fields(cmd: &ControlCmd, version: u32) -> Result<Option<&'static str>, Refusal> {
+    let refuse = |msg: &str| Err((ErrorCode::FieldNotAllowed, msg.to_string()));
+    match cmd {
+        ControlCmd::Reload { path: Some(_) } if version >= 1 => refuse(
+            "`reload` takes no `path` from protocol version 1: the daemon re-reads its own config",
+        ),
+        ControlCmd::Reload { path: Some(_) } => Ok(Some(
+            "`reload` with a `path` is deprecated and goes away with protocol version 0",
+        )),
+        ControlCmd::SetSplitTunnelConfig {
+            apps: Some(apps), ..
+        } if version >= 1 && apps.iter().any(|a| a.contains('/') || a.contains('\\')) => {
+            refuse("split-tunnel `apps` are application names, not paths")
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Hand `cmd` to the event loop and wait for its response. `Err` is a
+/// response after which the connection should close.
+fn run_on_event_loop(
+    req_tx: &Sender<ControlRequest>,
+    cmd: ControlCmd,
+) -> Result<ControlResponse, Refusal> {
+    let (resp_tx, resp_rx) = channel();
+    let req = ControlRequest {
+        cmd,
+        responder: resp_tx,
+    };
+    if req_tx.send(req).is_err() {
+        return Err((ErrorCode::ShuttingDown, "server shutting down".into()));
+    }
+    resp_rx.recv().map_err(|_| {
+        (
+            ErrorCode::ShuttingDown,
+            "request dropped by event loop".into(),
+        )
+    })
 }
 
 fn send_response(writer: &mut UnixStream, resp: &ControlResponse) -> std::io::Result<()> {
@@ -505,6 +1188,13 @@ pub fn dispatch_cmd(
     start_time: Instant,
 ) -> ControlResponse {
     match cmd {
+        // Answered by the connection handler, which owns the version.
+        ControlCmd::Hello { .. } | ControlCmd::Subscribe { .. } | ControlCmd::Unsubscribe => {
+            ControlResponse::err_with(
+                ErrorCode::InvalidRequest,
+                "answered by the connection, not the event loop",
+            )
+        }
         ControlCmd::Status => {
             let stats = pm.peer_stats();
             let spsc_drops =
@@ -521,6 +1211,7 @@ pub fn dispatch_cmd(
                 uptime_secs: start_time.elapsed().as_secs(),
                 ca_status: Some("Enforced (Root Ed25519) — Zero-Trust Admission".into()),
                 spsc_queue_drops: spsc_drops,
+                mesh_ipv4: pm.local_ipv4().map(|(ip, prefix)| format!("{ip}/{prefix}")),
             }
         }
         ControlCmd::ListPeers => {
@@ -537,20 +1228,16 @@ pub fn dispatch_cmd(
             let pk = match crate::config::hex_to_32(&public_key) {
                 Ok(k) => k,
                 Err(_) => {
-                    return ControlResponse::Err {
-                        ok: false,
-                        error: "invalid public_key hex (must be 64 hex characters)".into(),
-                    };
+                    return ControlResponse::err(
+                        "invalid public_key hex (must be 64 hex characters)",
+                    );
                 }
             };
             let ep: Option<SocketAddr> = match endpoint {
                 Some(s) => match s.parse() {
                     Ok(a) => Some(a),
                     Err(_) => {
-                        return ControlResponse::Err {
-                            ok: false,
-                            error: "invalid endpoint socket address".into(),
-                        };
+                        return ControlResponse::err("invalid endpoint socket address");
                     }
                 },
                 None => None,
@@ -563,10 +1250,7 @@ pub fn dispatch_cmd(
                 Some(ref s) => match crate::config::hex_decode_vec(s.trim()) {
                     Ok(bytes) => Some(bytes),
                     Err(_) => {
-                        return ControlResponse::Err {
-                            ok: false,
-                            error: "invalid pq_public_key hex".into(),
-                        };
+                        return ControlResponse::err("invalid pq_public_key hex");
                     }
                 },
                 None => None,
@@ -584,10 +1268,7 @@ pub fn dispatch_cmd(
                         ok: true,
                         message: "peer added".into(),
                     },
-                    Err(e) => ControlResponse::Err {
-                        ok: false,
-                        error: e.into(),
-                    },
+                    Err(e) => ControlResponse::err(e),
                 }
             } else {
                 match pm.add_peer(cfg) {
@@ -595,10 +1276,7 @@ pub fn dispatch_cmd(
                         ok: true,
                         message: "peer added".into(),
                     },
-                    Err(e) => ControlResponse::Err {
-                        ok: false,
-                        error: e.into(),
-                    },
+                    Err(e) => ControlResponse::err(e),
                 }
             }
         }
@@ -609,10 +1287,9 @@ pub fn dispatch_cmd(
                     if let Some(idx) = pm.find_peer_by_alias(&public_key) {
                         pm.peer_pubkey(idx).expect("peer exists")
                     } else {
-                        return ControlResponse::Err {
-                            ok: false,
-                            error: "invalid public_key hex or unknown peer alias".into(),
-                        };
+                        return ControlResponse::err(
+                            "invalid public_key hex or unknown peer alias",
+                        );
                     }
                 }
             };
@@ -621,10 +1298,7 @@ pub fn dispatch_cmd(
                     ok: true,
                     message: "peer removed".into(),
                 },
-                Err(e) => ControlResponse::Err {
-                    ok: false,
-                    error: e.into(),
-                },
+                Err(e) => ControlResponse::err(e),
             }
         }
         ControlCmd::SetTransport {
@@ -637,10 +1311,9 @@ pub fn dispatch_cmd(
                     if let Some(idx) = pm.find_peer_by_alias(&public_key) {
                         pm.peer_pubkey(idx).expect("peer exists")
                     } else {
-                        return ControlResponse::Err {
-                            ok: false,
-                            error: "invalid public_key hex or unknown peer alias".into(),
-                        };
+                        return ControlResponse::err(
+                            "invalid public_key hex or unknown peer alias",
+                        );
                     }
                 }
             };
@@ -652,10 +1325,7 @@ pub fn dispatch_cmd(
         }
         ControlCmd::CertStatus => {
             let Some(m) = pm.membership() else {
-                return ControlResponse::Err {
-                    ok: false,
-                    error: "membership directory is not enabled".into(),
-                };
+                return ControlResponse::err("membership directory is not enabled");
             };
             let cert = m.own_cert();
             let now = std::time::SystemTime::now()
@@ -681,10 +1351,7 @@ pub fn dispatch_cmd(
                 message: "certificate renewed successfully".into(),
                 new_not_after: Some(new_cert.not_after),
             },
-            Err(e) => ControlResponse::Err {
-                ok: false,
-                error: format!("certificate renewal failed: {e}"),
-            },
+            Err(e) => ControlResponse::err(format!("certificate renewal failed: {e}")),
         },
         ControlCmd::GetFecStatus => {
             let (
@@ -719,19 +1386,13 @@ pub fn dispatch_cmd(
                         current = p.default_config();
                     }
                     Err(e) => {
-                        return ControlResponse::Err {
-                            ok: false,
-                            error: e,
-                        };
+                        return ControlResponse::err(e);
                     }
                 }
             }
             if let Some(pct) = redundancy_pct {
                 if pct > 100 {
-                    return ControlResponse::Err {
-                        ok: false,
-                        error: "redundancy percentage must be between 0 and 100".into(),
-                    };
+                    return ControlResponse::err("redundancy percentage must be between 0 and 100");
                 }
                 current.redundancy_pct = pct;
                 if current.preset != FecPreset::Custom && current.preset != FecPreset::Adaptive {
@@ -740,10 +1401,7 @@ pub fn dispatch_cmd(
             }
             if let Some(k) = data_shards {
                 if k == 0 {
-                    return ControlResponse::Err {
-                        ok: false,
-                        error: "data shards (k) must be at least 1".into(),
-                    };
+                    return ControlResponse::err("data shards (k) must be at least 1");
                 }
                 current.data_shards = k;
                 current.preset = FecPreset::Custom;
@@ -796,10 +1454,7 @@ pub fn dispatch_cmd(
                         current = p.to_defense_config();
                     }
                     Err(e) => {
-                        return ControlResponse::Err {
-                            ok: false,
-                            error: e,
-                        };
+                        return ControlResponse::err(e);
                     }
                 }
             }
@@ -813,10 +1468,7 @@ pub fn dispatch_cmd(
             }
             if let Some(bm) = cover_burst_max {
                 if bm == 0 {
-                    return ControlResponse::Err {
-                        ok: false,
-                        error: "cover_burst_max must be at least 1".into(),
-                    };
+                    return ControlResponse::err("cover_burst_max must be at least 1");
                 }
                 current.cover_burst_max = bm;
             }
@@ -873,10 +1525,7 @@ pub fn dispatch_cmd(
                 match m_str.parse::<SplitMode>() {
                     Ok(m) => Some(m),
                     Err(e) => {
-                        return ControlResponse::Err {
-                            ok: false,
-                            error: e,
-                        };
+                        return ControlResponse::err(e);
                     }
                 }
             } else {
@@ -892,10 +1541,7 @@ pub fn dispatch_cmd(
                         cfg.cidrs.len()
                     ),
                 },
-                Err(e) => ControlResponse::Err {
-                    ok: false,
-                    error: e,
-                },
+                Err(e) => ControlResponse::err(e),
             }
         }
         ControlCmd::TracePath { peer_node_id } => {
@@ -926,10 +1572,7 @@ pub fn dispatch_cmd(
                 stddev_rtt_ms: res.stddev_rtt_ms,
                 samples: res.samples,
             },
-            Err(e) => ControlResponse::Err {
-                ok: false,
-                error: e,
-            },
+            Err(e) => ControlResponse::err(e),
         },
         ControlCmd::GetMetrics { peer } => {
             let mut stats = pm.peer_stats();
@@ -959,7 +1602,7 @@ pub fn dispatch_cmd(
                 .unwrap_or(0);
             match pm.crypto_status(peer.as_deref(), now_ms) {
                 Ok(sessions) => ControlResponse::CryptoStatus { ok: true, sessions },
-                Err(error) => ControlResponse::Err { ok: false, error },
+                Err(error) => ControlResponse::err(error),
             }
         }
         ControlCmd::TriggerRekey { peer } => {
@@ -969,13 +1612,13 @@ pub fn dispatch_cmd(
                 .unwrap_or(0);
             match pm.trigger_rekey(&peer, now_ms) {
                 Ok(message) => ControlResponse::Ack { ok: true, message },
-                Err(error) => ControlResponse::Err { ok: false, error },
+                Err(error) => ControlResponse::err(error),
             }
         }
         ControlCmd::GetXdpStatus => pm.xdp_status(),
         ControlCmd::SetXdpMode { mode } => match pm.set_xdp_mode(&mode) {
             Ok(message) => ControlResponse::Ack { ok: true, message },
-            Err(error) => ControlResponse::Err { ok: false, error },
+            Err(error) => ControlResponse::err(error),
         },
         ControlCmd::CreateTicket {
             name,
@@ -1002,10 +1645,7 @@ pub fn dispatch_cmd(
             let uri = match ticket.to_uri() {
                 Ok(u) => u,
                 Err(e) => {
-                    return ControlResponse::Err {
-                        ok: false,
-                        error: format!("failed to format ticket URI: {e}"),
-                    };
+                    return ControlResponse::err(format!("failed to format ticket URI: {e}"));
                 }
             };
             let qr_terminal = ticket.render_qr_terminal().unwrap_or_default();
@@ -1187,6 +1827,7 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             uptime_secs,
             ca_status,
             spsc_queue_drops,
+            mesh_ipv4,
         } => {
             if !ok {
                 return Err("daemon reported status error");
@@ -1196,6 +1837,9 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             let _ = writeln!(out, "\x1b[1;32m●\x1b[0m \x1b[1myipd\x1b[0m v{version}");
             let _ = writeln!(out, "  Device:     \x1b[1m{device}\x1b[0m");
             let _ = writeln!(out, "  Mesh IPv6:  \x1b[36m{node_addr}\x1b[0m");
+            if let Some(ip4) = mesh_ipv4 {
+                let _ = writeln!(out, "  Mesh IPv4:  \x1b[36m{ip4}\x1b[0m");
+            }
             if !public_key.is_empty() {
                 let _ = writeln!(out, "  Public Key: \x1b[33m{public_key}\x1b[0m");
             }
@@ -1301,6 +1945,9 @@ pub fn run_cli_peers(socket_path: &Path, json: bool) -> Result<(), String> {
                     parity,
                     rec
                 );
+                if !p.allowed_ips.is_empty() {
+                    println!("  allowed_ips: {}", p.allowed_ips.join(", "));
+                }
             }
             Ok(())
         }
@@ -2417,6 +3064,12 @@ pub fn run_cli_reload(
     custom_path: Option<&str>,
     json: bool,
 ) -> std::io::Result<()> {
+    if custom_path.is_some() {
+        eprintln!(
+            "yipctl: reload CONFIG_FILE is deprecated: only root and the daemon's user may \
+             pass one, and a later version drops it. Edit the daemon's config file instead."
+        );
+    }
     let cmd = ControlCmd::Reload {
         path: custom_path.map(|s| s.to_string()),
     };
@@ -2505,6 +3158,463 @@ pub fn run_cli_config(socket_path: &Path, json: bool) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    fn cred(uid: u32, gid: u32, groups: &[u32]) -> yip_io::PeerCred {
+        yip_io::PeerCred {
+            uid,
+            gid,
+            groups: groups.to_vec(),
+        }
+    }
+
+    fn roles() -> super::ControlRoles {
+        use super::{ControlRoles, Principals};
+        ControlRoles {
+            read: Principals {
+                uids: vec![],
+                gids: vec![960],
+            },
+            operate: Principals {
+                uids: vec![3000],
+                gids: vec![961],
+            },
+            admin: Principals {
+                uids: vec![4000],
+                gids: vec![962],
+            },
+        }
+    }
+
+    /// Root and the daemon's user hold every tier and may name files; the
+    /// roles give the rest their highest tier, primary or supplementary
+    /// group; nobody else, and no unreadable credentials, gets in.
+    #[test]
+    fn each_peer_gets_its_highest_role() {
+        use super::Grant;
+        use yip_proto::control::ControlTier::{Admin, Operate, Read};
+        let (r, daemon) = (roles(), 1000);
+        let grant = |c: yip_io::PeerCred| r.grant(Some(&c), daemon);
+        let g = |tier, owner| Some(Grant { tier, owner });
+        assert_eq!(grant(cred(0, 0, &[])), g(Admin, true));
+        assert_eq!(grant(cred(daemon, 5, &[])), g(Admin, true));
+        assert_eq!(grant(cred(4000, 5, &[])), g(Admin, false));
+        assert_eq!(grant(cred(2000, 5, &[962])), g(Admin, false));
+        assert_eq!(grant(cred(3000, 5, &[])), g(Operate, false));
+        assert_eq!(grant(cred(2000, 961, &[])), g(Operate, false));
+        assert_eq!(
+            grant(cred(2000, 960, &[961])),
+            g(Operate, false),
+            "the higher"
+        );
+        assert_eq!(grant(cred(2000, 960, &[])), g(Read, false));
+        assert_eq!(grant(cred(2000, 5, &[1, 960])), g(Read, false));
+        assert_eq!(grant(cred(2000, 5, &[1])), None);
+        assert_eq!(r.grant(None, daemon), None);
+        let nobody = super::ControlRoles::default();
+        assert_eq!(nobody.grant(Some(&cred(2000, 960, &[960])), daemon), None);
+    }
+
+    /// Defaults: the control group reads, `yip-operators` operates (when it
+    /// exists), nobody else administers; a configured list replaces its
+    /// default, and an empty one grants nothing.
+    #[test]
+    fn roles_resolve_with_their_defaults() {
+        use super::{ControlRoles, Principals, SocketAccess};
+        use crate::config::{ControlPrincipal as P, ControlRolesSpec};
+        let access = |group: Option<&str>| SocketAccess {
+            group: group.map(str::to_owned),
+            mode: None,
+        };
+        let root_gid = super::lookup_group_gid("root").expect("a root group");
+        let d = ControlRoles::resolve(&ControlRolesSpec::default(), &access(Some("root")));
+        assert_eq!(d.read.gids, vec![root_gid]);
+        assert_eq!(
+            d.operate.gids,
+            super::lookup_group_gid("yip-operators")
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(d.admin, Principals::default());
+        assert_eq!(
+            ControlRoles::resolve(&ControlRolesSpec::default(), &access(None)).read,
+            Principals::default()
+        );
+        let spec = ControlRolesSpec {
+            read: Some(vec![]),
+            operate: Some(vec![
+                P::Uid(7),
+                P::User("root".into()),
+                P::Group("no such group yip".into()),
+            ]),
+            admin: Some(vec![P::Gid(9), P::User("no such user yip".into())]),
+        };
+        let c = ControlRoles::resolve(&spec, &access(Some("root")));
+        assert_eq!(c.read, Principals::default());
+        assert_eq!(
+            c.operate,
+            Principals {
+                uids: vec![0, 7],
+                gids: vec![]
+            },
+            "sorted, so a reordered spec resolves the same"
+        );
+        assert_eq!(
+            c.admin,
+            Principals {
+                uids: vec![],
+                gids: vec![9]
+            }
+        );
+    }
+
+    /// Others leave root and the daemon's user their reserved slots, read
+    /// leaves operate and admin theirs, and no one other user holds more
+    /// than their share.
+    #[test]
+    fn connection_slots_are_kept_for_higher_roles_and_shared_out() {
+        use super::{
+            may_open, Grant, MAX_CLIENTS_PER_UID as PER_UID, MAX_CONCURRENT_CLIENTS as MAX,
+            RESERVED_OPERATOR_CLIENTS as OPS, RESERVED_OWNER_CLIENTS as OWNERS,
+        };
+        use yip_proto::control::ControlTier::{Admin, Operate, Read};
+        let g = |tier, owner| Grant { tier, owner };
+        let edge = |grant, limit: usize| {
+            assert!(may_open(limit - 1, 0, grant), "{grant:?} below {limit}");
+            assert!(!may_open(limit, 0, grant), "{grant:?} at {limit}");
+        };
+        edge(g(Admin, true), MAX);
+        edge(g(Admin, false), MAX - OWNERS);
+        edge(g(Operate, false), MAX - OWNERS);
+        edge(g(Read, false), MAX - OWNERS - OPS);
+        for grant in [g(Read, false), g(Operate, false), g(Admin, false)] {
+            assert!(may_open(0, PER_UID - 1, grant));
+            assert!(
+                !may_open(0, PER_UID, grant),
+                "{grant:?} over the per-user cap"
+            );
+        }
+        assert!(
+            may_open(0, PER_UID, g(Admin, true)),
+            "owners have no per-user cap"
+        );
+    }
+
+    #[test]
+    fn a_slot_counts_against_its_user_until_dropped() {
+        use super::{ClientSlot, Grant, CLIENTS_BY_UID, MAX_CLIENTS_PER_UID};
+        use yip_proto::control::ControlTier::{Admin, Read};
+        let uid = 4_000_000_123;
+        let (reader, owner) = (
+            Grant {
+                tier: Read,
+                owner: false,
+            },
+            Grant {
+                tier: Admin,
+                owner: true,
+            },
+        );
+        let held = |u| CLIENTS_BY_UID.lock().unwrap().get(&u).copied().unwrap_or(0);
+        let mut slots: Vec<_> = (0..MAX_CLIENTS_PER_UID)
+            .map(|_| ClientSlot::take(uid, reader).expect("a slot"))
+            .collect();
+        assert_eq!(held(uid), MAX_CLIENTS_PER_UID);
+        assert!(ClientSlot::take(uid, reader).is_none(), "over the cap");
+        let mine = ClientSlot::take(uid, owner).expect("an owner is not capped");
+        assert_eq!(held(uid), MAX_CLIENTS_PER_UID, "an owner is not counted");
+        drop(mine);
+        slots.pop();
+        assert_eq!(
+            held(uid),
+            MAX_CLIENTS_PER_UID - 1,
+            "one given back, the rest still held"
+        );
+        assert!(ClientSlot::take(uid, reader).is_some_and(|s| {
+            slots.push(s);
+            true
+        }));
+        drop(slots);
+        assert_eq!(held(uid), 0);
+        assert!(!CLIENTS_BY_UID.lock().unwrap().contains_key(&uid));
+    }
+
+    /// The role must cover the command, only owners name files, and the
+    /// version decides which fields are allowed.
+    #[test]
+    fn admit_checks_role_files_and_fields() {
+        use super::{admit, ControlCmd, ErrorCode, Grant};
+        use yip_proto::control::ControlTier::{Admin, Operate, Read};
+        let g = |tier, owner| Grant { tier, owner };
+        let code = |r: Result<Option<&'static str>, (ErrorCode, String)>| r.map_err(|(c, _)| c);
+        let fec = ControlCmd::SetFecConfig {
+            preset: None,
+            redundancy_pct: None,
+            data_shards: None,
+            parity_shards: None,
+        };
+        let rm = ControlCmd::RemovePeer {
+            public_key: "00".into(),
+        };
+        let reload_path = ControlCmd::Reload {
+            path: Some("/etc/shadow".into()),
+        };
+        assert_eq!(
+            code(admit(&ControlCmd::Status, g(Read, false), 1)),
+            Ok(None)
+        );
+        assert_eq!(
+            code(admit(&fec, g(Read, false), 1)),
+            Err(ErrorCode::Forbidden)
+        );
+        assert_eq!(code(admit(&fec, g(Operate, false), 1)), Ok(None));
+        assert_eq!(
+            code(admit(&rm, g(Operate, false), 1)),
+            Err(ErrorCode::Forbidden)
+        );
+        assert_eq!(code(admit(&rm, g(Admin, false), 1)), Ok(None));
+        let (_, msg) = admit(&rm, g(Read, false), 1).unwrap_err();
+        assert!(
+            msg.contains("`remove_peer` needs the admin role; you have read"),
+            "{msg}"
+        );
+        // Files: an admin who is not an owner names none; an owner may on
+        // version 0, with a deprecation note, and not on version 1.
+        assert_eq!(
+            code(admit(&reload_path, g(Admin, false), 0)),
+            Err(ErrorCode::Forbidden)
+        );
+        let note = admit(&reload_path, g(Admin, true), 0).expect("allowed on v0");
+        assert!(note.is_some_and(|n| n.contains("deprecated")), "{note:?}");
+        assert_eq!(
+            code(admit(&reload_path, g(Admin, true), 1)),
+            Err(ErrorCode::FieldNotAllowed)
+        );
+        assert_eq!(
+            code(admit(
+                &ControlCmd::Reload { path: None },
+                g(Admin, false),
+                1
+            )),
+            Ok(None)
+        );
+    }
+
+    /// A configured name that does not exist is reported; a missing default
+    /// group is not.
+    #[test]
+    fn missing_configured_names_are_reported() {
+        use super::{ControlRoles, SocketAccess};
+        use crate::config::{ControlPrincipal as P, ControlRolesSpec};
+        let access = SocketAccess {
+            group: Some("no such group yip".into()),
+            mode: None,
+        };
+        let (_, quiet) = ControlRoles::resolve_reporting(&ControlRolesSpec::default(), &access);
+        assert!(quiet.is_empty(), "{quiet:?}");
+        let spec = ControlRolesSpec {
+            admin: Some(vec![P::User("no such user yip".into()), P::Uid(5)]),
+            ..ControlRolesSpec::default()
+        };
+        let (roles, warnings) = ControlRoles::resolve_reporting(&spec, &access);
+        assert_eq!(roles.admin.uids, vec![5]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("control_admin") && warnings[0].contains("no such user yip"));
+    }
+
+    fn subscribed_session(interval_ms: u64) -> (super::Session, super::MetricsSlot, Instant) {
+        use super::{Grant, Session, TelemetrySource};
+        use yip_proto::control::ControlTier::Read;
+        let source = std::sync::Arc::new(TelemetrySource::default());
+        *source.metrics.write().unwrap() =
+            Some(std::sync::Arc::new(crate::metrics::MetricsRegistry::new()));
+        let mut session = Session {
+            version: 1,
+            grant: Grant {
+                tier: Read,
+                owner: false,
+            },
+            metrics: source.clone(),
+            subscription: None,
+        };
+        session.subscribe(interval_ms, true).expect("subscribed");
+        let t0 = session.subscription.as_ref().unwrap().next;
+        (session, source, t0)
+    }
+
+    /// A frame is due at each interval, not before; a late one does not
+    /// bring on a burst, the next comes an interval after it.
+    #[test]
+    fn frames_come_once_per_interval_without_bursts() {
+        let (mut s, _, t0) = subscribed_session(100);
+        let ms = Duration::from_millis;
+        let seq = |frame: super::Frame| -> u64 {
+            let v: serde_json::Value = serde_json::from_slice(&frame.bytes()).unwrap();
+            v["telemetry"]["seq"].as_u64().unwrap()
+        };
+        assert_eq!(s.frame_if_due(t0).map(seq), Some(0), "the first at once");
+        assert!(
+            s.frame_if_due(t0 + ms(99)).is_none(),
+            "not before the interval"
+        );
+        assert_eq!(s.frame_if_due(t0 + ms(100)).map(seq), Some(1));
+        assert_eq!(s.frame_if_due(t0 + ms(1000)).map(seq), Some(2), "late");
+        assert!(s.frame_if_due(t0 + ms(1049)).is_none(), "no burst");
+        assert_eq!(s.frame_if_due(t0 + ms(1050)).map(seq), Some(3));
+    }
+
+    /// The peers go out in the first frame and again only after the daemon
+    /// refreshes them.
+    #[test]
+    fn peers_are_sent_only_after_a_refresh() {
+        let (mut s, source, t0) = subscribed_session(100);
+        let ms = Duration::from_millis;
+        let has_peers = |frame: super::Frame| -> bool {
+            let v: serde_json::Value = serde_json::from_slice(&frame.bytes()).unwrap();
+            v["telemetry"].get("peers").is_some()
+        };
+        assert_eq!(s.frame_if_due(t0).map(has_peers), Some(true));
+        assert_eq!(s.frame_if_due(t0 + ms(100)).map(has_peers), Some(false));
+        let metrics = source.metrics.read().unwrap().clone().unwrap();
+        metrics.update_peer_stats(Vec::new());
+        assert_eq!(
+            s.frame_if_due(t0 + ms(200)).map(has_peers),
+            Some(true),
+            "refreshed"
+        );
+        assert_eq!(s.frame_if_due(t0 + ms(300)).map(has_peers), Some(false));
+    }
+
+    /// One serialized snapshot serves every subscriber for 50 ms.
+    #[test]
+    fn a_snapshot_is_reused_for_half_the_shortest_interval() {
+        let (_, source, t0) = subscribed_session(100);
+        let ms = Duration::from_millis;
+        let snap = |at| source.parts(at).unwrap().0;
+        let first = snap(t0);
+        assert!(std::sync::Arc::ptr_eq(&first, &snap(t0 + ms(49))), "reused");
+        assert!(
+            !std::sync::Arc::ptr_eq(&first, &snap(t0 + ms(50))),
+            "rebuilt"
+        );
+    }
+
+    /// A frame comes out whole however little each write takes, and a
+    /// writer that takes nothing is an error, not a spin.
+    #[test]
+    fn a_frame_is_written_whole_through_short_writes() {
+        struct Trickle(Vec<u8>, usize);
+        impl std::io::Write for Trickle {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.1 += 1;
+                if self.1.is_multiple_of(3) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let n = buf.len().min(3);
+                self.0.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct Full;
+        impl std::io::Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for peers in [None, Some(r#"[{"a":1}]"#.into())] {
+            let frame = super::Frame {
+                head: r#"{"ok":true,"telemetry":{"seq":7,"snapshot":"#.into(),
+                snapshot: r#"{"uptime_seconds":1}"#.into(),
+                peers,
+            };
+            let mut out = Trickle(Vec::new(), 0);
+            frame.write_to(&mut out).expect("written");
+            assert_eq!(out.0, frame.bytes());
+            let v: serde_json::Value = serde_json::from_slice(&out.0).expect("one JSON line");
+            assert_eq!(v["telemetry"]["seq"], 7);
+            assert_eq!(v["telemetry"].get("peers").is_some(), frame.peers.is_some());
+            assert!(out.0.ends_with(b"}}\n"));
+            let err = frame.write_to(&mut Full).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+        }
+    }
+
+    /// Only the bound socket itself is set up: not a symlink to it, not a
+    /// file in its place.
+    #[test]
+    fn socket_identity_takes_only_a_socket() {
+        let dir = std::env::temp_dir().join(format!("yip-sockid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let sock = dir.join("s");
+        let _l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let id = super::socket_identity(&sock).expect("a socket");
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&sock, &link).unwrap();
+        assert!(super::socket_identity(&link).is_err(), "a symlink");
+        let file = dir.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(super::socket_identity(&file).is_err(), "a file");
+        let other = dir.join("t");
+        let _m = std::os::unix::net::UnixListener::bind(&other).unwrap();
+        assert_ne!(
+            super::socket_identity(&other).unwrap(),
+            id,
+            "another socket"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn users_are_looked_up_by_name() {
+        assert_eq!(super::lookup_user_uid("root"), Some(0));
+        assert_eq!(super::lookup_user_uid("no such user yip"), None);
+    }
+
+    #[test]
+    fn reload_paths_and_app_paths_name_files() {
+        use super::{names_a_file, ControlCmd};
+        let split = |apps: &[&str]| ControlCmd::SetSplitTunnelConfig {
+            enabled: None,
+            mode: None,
+            cidrs: None,
+            domains: None,
+            apps: Some(apps.iter().map(|a| a.to_string()).collect()),
+        };
+        assert!(names_a_file(&ControlCmd::Reload {
+            path: Some("/etc/shadow".into())
+        }));
+        assert!(!names_a_file(&ControlCmd::Reload { path: None }));
+        assert!(names_a_file(&split(&["firefox", "/usr/bin/curl"])));
+        assert!(names_a_file(&split(&["C:\\curl.exe"])));
+        assert!(!names_a_file(&split(&["firefox"])));
+        assert!(!names_a_file(&ControlCmd::Status));
+        assert_eq!(
+            super::command_name(&ControlCmd::Reload { path: None }),
+            "reload"
+        );
+    }
+
+    #[test]
+    fn octal_modes_parse_and_out_of_range_ones_do_not() {
+        use super::parse_octal_mode;
+        assert_eq!(parse_octal_mode("0660"), Some(0o660));
+        assert_eq!(parse_octal_mode("0o600"), Some(0o600));
+        assert_eq!(parse_octal_mode(" 640 "), Some(0o640));
+        assert_eq!(parse_octal_mode("0"), Some(0));
+        assert_eq!(parse_octal_mode("1777"), None);
+        assert_eq!(parse_octal_mode("rw"), None);
+    }
+
     use super::*;
 
     fn setup_test_peer_manager() -> (PeerManager, Instant) {
@@ -2528,6 +3638,7 @@ mod tests {
             uptime_secs: 10,
             ca_status: None,
             spsc_queue_drops: 0,
+            mesh_ipv4: None,
         };
         let text_zero = format_cli_status(&resp_zero).unwrap();
         assert!(!text_zero.contains("Ring Drops"));
@@ -2548,6 +3659,7 @@ mod tests {
             uptime_secs: 10,
             ca_status: None,
             spsc_queue_drops: 42,
+            mesh_ipv4: None,
         };
         let text_nonzero = format_cli_status(&resp_nonzero).unwrap();
         assert!(text_nonzero.contains("Ring Drops: \x1b[31m42\x1b[0m\n"));
@@ -2556,10 +3668,7 @@ mod tests {
         assert!(text_nonzero.contains("Network ID: net42"));
         assert!(text_nonzero.contains("v0.1.0"));
 
-        let resp_err = ControlResponse::Err {
-            ok: false,
-            error: "mock error".into(),
-        };
+        let resp_err = ControlResponse::err("mock error");
         assert_eq!(format_cli_status(&resp_err), Err("mock error"));
 
         let resp_other = ControlResponse::Ack {
@@ -2583,6 +3692,7 @@ mod tests {
             uptime_secs: 10,
             ca_status: None,
             spsc_queue_drops: 0,
+            mesh_ipv4: None,
         };
         assert_eq!(
             format_cli_status(&resp_not_ok),
@@ -2894,18 +4004,51 @@ mod tests {
     fn test_control_handle_custom_permissions() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let socket_path = format!("/tmp/test_control_perm_{}.sock", std::process::id());
-        std::env::set_var("YIP_CONTROL_SOCKET_MODE", "0660");
+        // A mode from the environment applies, but without a control group
+        // to own the socket its group bits are dropped (#369).
+        std::env::set_var("YIP_CONTROL_SOCKET_MODE", "0640");
+        std::env::set_var("YIP_CONTROL_SOCKET_GROUP", "nonexistent_test_group_xyz");
         let handle = ControlHandle::bind(&socket_path).unwrap();
         std::env::remove_var("YIP_CONTROL_SOCKET_MODE");
+        std::env::remove_var("YIP_CONTROL_SOCKET_GROUP");
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let meta = std::fs::metadata(&socket_path).unwrap();
             let mode = meta.permissions().mode() & 0o777;
-            assert_eq!(mode, 0o660);
+            assert_eq!(mode, 0o600);
         }
         drop(handle);
+    }
+
+    #[test]
+    fn socket_access_comes_from_the_environment() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        std::env::remove_var("YIP_CONTROL_SOCKET_GROUP");
+        std::env::remove_var("YIP_CONTROL_SOCKET_MODE");
+        assert_eq!(
+            SocketAccess::from_env(),
+            SocketAccess {
+                group: Some("yip".into()),
+                mode: None
+            }
+        );
+        std::env::set_var("YIP_CONTROL_SOCKET_GROUP", " wheel ");
+        std::env::set_var("YIP_CONTROL_SOCKET_MODE", "0640");
+        let set = SocketAccess::from_env();
+        std::env::set_var("YIP_CONTROL_SOCKET_GROUP", "");
+        let empty = SocketAccess::from_env();
+        std::env::remove_var("YIP_CONTROL_SOCKET_GROUP");
+        std::env::remove_var("YIP_CONTROL_SOCKET_MODE");
+        assert_eq!(
+            set,
+            SocketAccess {
+                group: Some("wheel".into()),
+                mode: Some(0o640)
+            }
+        );
+        assert_eq!(empty.group, None, "an empty group means none");
     }
 
     #[test]
@@ -3075,6 +4218,7 @@ mod tests {
             fec_ratio_pct: 3,
             cert_status: "CA Valid".into(),
             alias: None,
+            allowed_ips: Vec::new(),
         };
 
         let p2 = PeerStats {
@@ -3093,6 +4237,7 @@ mod tests {
             fec_ratio_pct: 0,
             cert_status: "CA Valid".into(),
             alias: None,
+            allowed_ips: Vec::new(),
         };
 
         let peers = vec![p1, p2];
@@ -3353,6 +4498,18 @@ mod tests {
             dispatch_cmd(&mut pm, bad_redundancy, "yip0", start),
             ControlResponse::Err { .. }
         ));
+        // 100% is the edge, and allowed.
+        let full_redundancy = ControlCmd::SetFecConfig {
+            preset: None,
+            redundancy_pct: Some(100),
+            data_shards: None,
+            parity_shards: None,
+        };
+        let resp = dispatch_cmd(&mut pm, full_redundancy, "yip0", start);
+        assert!(
+            !matches!(resp, ControlResponse::Err { .. }),
+            "100% redundancy is allowed: {resp:?}"
+        );
 
         // Set FEC config with data shards == 0
         let bad_k = ControlCmd::SetFecConfig {
@@ -3810,10 +4967,7 @@ mod tests {
         let srv = std::thread::spawn(move || {
             while running_clone.load(Ordering::Relaxed) {
                 if let Ok(req) = handle.try_recv() {
-                    let resp = ControlResponse::Err {
-                        ok: false,
-                        error: "internal daemon error".into(),
-                    };
+                    let resp = ControlResponse::err("internal daemon error");
                     let _ = req.responder.send(resp);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -3929,7 +5083,7 @@ mod tests {
             start_time,
         );
         match rekey_resp {
-            ControlResponse::Err { ok, error } => {
+            ControlResponse::Err { ok, error, .. } => {
                 assert!(!ok);
                 assert!(error.contains("not established (state: Idle)"));
             }
@@ -3945,7 +5099,7 @@ mod tests {
             start_time,
         );
         match rekey_nf {
-            ControlResponse::Err { ok, error } => {
+            ControlResponse::Err { ok, error, .. } => {
                 assert!(!ok);
                 assert!(
                     error.contains("not found in mesh routing table"),
@@ -3970,10 +5124,7 @@ mod tests {
         let srv = std::thread::spawn(move || {
             while running_clone.load(Ordering::Relaxed) {
                 if let Ok(req) = handle.try_recv() {
-                    let resp = ControlResponse::Err {
-                        ok: false,
-                        error: "internal daemon error".into(),
-                    };
+                    let resp = ControlResponse::err("internal daemon error");
                     let _ = req.responder.send(resp);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -4170,7 +5321,7 @@ mod tests {
             start_time,
         );
         match set_bad {
-            ControlResponse::Err { ok, error } => {
+            ControlResponse::Err { ok, error, .. } => {
                 assert!(!ok);
                 assert!(error.contains("invalid xdp mode"));
             }
@@ -4220,10 +5371,7 @@ mod tests {
                             ok: true,
                             message: format!("XDP mode updated to '{mode}'"),
                         },
-                        _ => ControlResponse::Err {
-                            ok: false,
-                            error: "unexpected cmd in mock".into(),
-                        },
+                        _ => ControlResponse::err("unexpected cmd in mock"),
                     };
                     let _ = req.responder.send(resp);
                 }
@@ -4305,10 +5453,7 @@ mod tests {
                             ),
                             reloaded: true,
                         },
-                        _ => ControlResponse::Err {
-                            ok: false,
-                            error: "unexpected cmd".into(),
-                        },
+                        _ => ControlResponse::err("unexpected cmd"),
                     };
                     let _ = req.responder.send(resp);
                 }

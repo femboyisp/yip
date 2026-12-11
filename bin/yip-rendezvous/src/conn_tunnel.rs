@@ -9,7 +9,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use yip_rendezvous::{decode, Message, NodeId};
 
-use crate::tls_front::TlsFrontCfg;
+use crate::tls_front::{TlsFrontCfg, TunnelRoute};
 use crate::TLS_FRAME_CAP;
 
 const CHANNEL_DEPTH: usize = 64;
@@ -60,38 +60,47 @@ impl Default for FrameRateLimiter {
 /// malformed frame is seen (fail-closed teardown). `prefix` carries any bytes
 /// already read past the first (Register) frame during classification — a
 /// pipelined second frame in the same TLS read must not be lost.
-pub async fn run_tunnel<St>(mut stream: St, cfg: Arc<TlsFrontCfg>, node: NodeId, prefix: Vec<u8>)
-where
+pub async fn run_tunnel<St>(
+    mut stream: St,
+    cfg: Arc<TlsFrontCfg>,
+    node: NodeId,
+    network: Option<[u8; 16]>,
+    prefix: Vec<u8>,
+) where
     St: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(CHANNEL_DEPTH);
-    // Keep an identity handle so the exit-time removal below can tell
-    // "my registration" apart from a newer task's registration for the same
-    // `node` (reconnect race) — a `Sender` clone used only for
-    // `same_channel` identity does not keep `rx` alive in a way that matters,
-    // since this task always drops it at exit.
-    let tx_id = tx.clone();
-    cfg.routes.lock().await.insert(node, tx);
+    // The routes map holds the only `Sender`: if this entry is replaced (the
+    // node reconnected) or removed (its network was dropped), `rx` closes and
+    // this tunnel ends. `route_id` identifies our entry at exit.
+    let route = TunnelRoute::new(tx);
+    let route_id = route.id;
+    cfg.routes.lock().await.insert((network, node), route);
 
     let mut limiter = FrameRateLimiter::default();
     let mut read_buf = prefix;
     // Drain any complete frame(s) already sitting in the prefix before ever
     // touching the socket — a client that pipelines Register + RelaySend in
     // one TLS write must not have the second frame silently dropped.
-    let mut ok = drain_frames(&mut read_buf, &cfg, node, &mut limiter).await;
+    let mut ok = drain_frames(&mut read_buf, &cfg, network, &mut limiter).await;
 
     let mut chunk = [0u8; 4096];
     while ok {
         tokio::select! {
             // Deliveries destined for THIS peer (framed already).
-            Some(frame) = rx.recv() => {
-                if stream.write_all(&frame).await.is_err() { break; }
-            }
+            frame = rx.recv() => match frame {
+                Some(frame) => {
+                    if stream.write_all(&frame).await.is_err() { break; }
+                }
+                // Every sender is gone: the route was removed (e.g. its
+                // network was dropped from the relay). Close the tunnel.
+                None => break,
+            },
             r = stream.read(&mut chunk) => match r {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     read_buf.extend_from_slice(&chunk[..n]);
-                    ok = drain_frames(&mut read_buf, &cfg, node, &mut limiter).await;
+                    ok = drain_frames(&mut read_buf, &cfg, network, &mut limiter).await;
                 }
             },
         }
@@ -103,10 +112,10 @@ where
     // again.
     let mut routes = cfg.routes.lock().await;
     if routes
-        .get(&node)
-        .is_some_and(|cur| cur.same_channel(&tx_id))
+        .get(&(network, node))
+        .is_some_and(|cur| cur.id == route_id)
     {
-        routes.remove(&node);
+        routes.remove(&(network, node));
     }
 }
 
@@ -115,7 +124,7 @@ where
 async fn drain_frames(
     buf: &mut Vec<u8>,
     cfg: &TlsFrontCfg,
-    _self_node: NodeId,
+    self_network: Option<[u8; 16]>,
     limiter: &mut FrameRateLimiter,
 ) -> bool {
     loop {
@@ -148,12 +157,14 @@ async fn drain_frames(
             continue; // drop throttled frame
         }
         limiter.violations = 0;
-        route(msg, cfg).await;
+        route(msg, cfg, self_network).await;
     }
 }
 
-/// Route one decoded message from a TLS-connected peer.
-async fn route(msg: Message, cfg: &TlsFrontCfg) {
+/// Route one decoded message from a TLS-connected peer in `self_network`.
+/// Relays only reach a destination in the same network (or, rootless, a
+/// destination that is also rootless).
+async fn route(msg: Message, cfg: &TlsFrontCfg, self_network: Option<[u8; 16]>) {
     if let Message::RelaySend { dst, payload, src } = msg {
         let deliver = Message::RelayDeliver { src, payload };
         // Prefer a TLS-connected destination; the framed delivery goes on its
@@ -163,7 +174,12 @@ async fn route(msg: Message, cfg: &TlsFrontCfg) {
         // Clone the sender and drop the `routes` guard before touching it:
         // holding the global routes mutex across delivery must never happen,
         // or it wedges all routing and registration on this front.
-        let tx = cfg.routes.lock().await.get(&dst).cloned();
+        let tx = cfg
+            .routes
+            .lock()
+            .await
+            .get(&(self_network, dst))
+            .map(|r| r.tx.clone());
         if let Some(tx) = tx {
             // Best-effort, non-blocking delivery — matches the UDP path's
             // drop-on-full/errored `send_to`. This is a blind relay; the
@@ -237,7 +253,10 @@ mod tests {
 
         // Register B's delivery channel as run_tunnel would on upgrade.
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(CHANNEL_DEPTH);
-        cfg.routes.lock().await.insert(b, tx);
+        cfg.routes
+            .lock()
+            .await
+            .insert((None, b), TunnelRoute::new(tx));
 
         // A's RelaySend, pre-framed, sitting in the "prefix" buffer.
         let mut prefix = framed(
@@ -249,7 +268,7 @@ mod tests {
             },
         );
         let mut limiter = FrameRateLimiter::default();
-        assert!(drain_frames(&mut prefix, &cfg, a, &mut limiter).await);
+        assert!(drain_frames(&mut prefix, &cfg, None, &mut limiter).await);
         assert!(prefix.is_empty(), "the complete frame must be consumed");
 
         let got_frame = rx.try_recv().expect("B's channel got a delivery");
@@ -304,7 +323,10 @@ mod tests {
         let b = node_id(&[11u8; 32]);
 
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(2000);
-        cfg.routes.lock().await.insert(b, tx);
+        cfg.routes
+            .lock()
+            .await
+            .insert((None, b), TunnelRoute::new(tx));
 
         // Test with 0 replenish rate to test exact quota enforcement deterministically under high CPU load
         let mut limiter = FrameRateLimiter::new(1000.0, 0.0);
@@ -320,7 +342,7 @@ mod tests {
             buf.extend_from_slice(&frame);
         }
 
-        let ok = drain_frames(&mut buf, &cfg, a, &mut limiter).await;
+        let ok = drain_frames(&mut buf, &cfg, None, &mut limiter).await;
         assert!(
             ok,
             "drain_frames should not fail-closed on first 200 excess frames"
@@ -342,7 +364,10 @@ mod tests {
         let b = node_id(&[11u8; 32]);
 
         let (tx, _rx) = mpsc::channel::<Vec<u8>>(4000);
-        cfg.routes.lock().await.insert(b, tx);
+        cfg.routes
+            .lock()
+            .await
+            .insert((None, b), TunnelRoute::new(tx));
 
         // FrameRateLimiter with no replenishment so violations accumulate deterministically
         let mut limiter = FrameRateLimiter::new(100.0, 0.0);
@@ -358,7 +383,7 @@ mod tests {
             buf.extend_from_slice(&frame);
         }
 
-        let ok = drain_frames(&mut buf, &cfg, a, &mut limiter).await;
+        let ok = drain_frames(&mut buf, &cfg, None, &mut limiter).await;
         assert!(
             !ok,
             "sustained abuse (>2000 violations) must fail-closed disconnect"
@@ -376,26 +401,37 @@ mod tests {
 
         let (tx1, _rx1) = mpsc::channel::<Vec<u8>>(CHANNEL_DEPTH);
         let tx1_id = tx1.clone();
-        cfg.routes.lock().await.insert(x, tx1);
+        cfg.routes
+            .lock()
+            .await
+            .insert((None, x), TunnelRoute::new(tx1));
 
         // X reconnects: a new task registers a fresh sender, overwriting the
         // map entry before the old task's exit path runs.
         let (tx2, _rx2) = mpsc::channel::<Vec<u8>>(CHANNEL_DEPTH);
-        cfg.routes.lock().await.insert(x, tx2.clone());
+        cfg.routes
+            .lock()
+            .await
+            .insert((None, x), TunnelRoute::new(tx2.clone()));
 
         // Simulate the OLD task's exit-removal logic: only remove if the map
         // still holds *our* sender.
         {
             let mut routes = cfg.routes.lock().await;
-            if routes.get(&x).is_some_and(|cur| cur.same_channel(&tx1_id)) {
-                routes.remove(&x);
+            if routes
+                .get(&(None, x))
+                .is_some_and(|cur| cur.tx.same_channel(&tx1_id))
+            {
+                routes.remove(&(None, x));
             }
         }
 
         let routes = cfg.routes.lock().await;
-        let current = routes.get(&x).expect("newer registration must survive");
+        let current = routes
+            .get(&(None, x))
+            .expect("newer registration must survive");
         assert!(
-            current.same_channel(&tx2),
+            current.tx.same_channel(&tx2),
             "route for X must still point at the newer sender (tx2), not be evicted by the stale task"
         );
     }
@@ -504,5 +540,54 @@ mod tests {
             }),
             "B must receive A's relayed payload"
         );
+    }
+
+    /// #382: a TLS peer in one network cannot relay to a TLS peer in
+    /// another, while same-network relays still go through.
+    #[tokio::test]
+    async fn tls_relay_never_crosses_networks() {
+        let key = yip_obf::derive_key(&[9u8; 32]);
+        let cfg = test_cfg(key);
+        let (net_a, net_b) = ([0xaa; 16], [0xbb; 16]);
+        let (dst_a, dst_b) = (node_id(&[1u8; 32]), node_id(&[2u8; 32]));
+        let (tx_a, mut rx_a) = mpsc::channel(4);
+        let (tx_b, mut rx_b) = mpsc::channel(4);
+        cfg.routes
+            .lock()
+            .await
+            .insert((Some(net_a), dst_a), TunnelRoute::new(tx_a));
+        cfg.routes
+            .lock()
+            .await
+            .insert((Some(net_b), dst_b), TunnelRoute::new(tx_b));
+
+        let send = |dst| Message::RelaySend {
+            src: node_id(&[3u8; 32]),
+            dst,
+            payload: vec![7],
+        };
+        route(send(dst_a), &cfg, Some(net_a)).await;
+        route(send(dst_b), &cfg, Some(net_a)).await;
+        route(send(dst_a), &cfg, None).await;
+
+        assert!(rx_a.try_recv().is_ok(), "same-network relay is delivered");
+        assert!(
+            rx_a.try_recv().is_err(),
+            "a rootless sender cannot reach a mesh peer"
+        );
+        assert!(rx_b.try_recv().is_err(), "cross-network relay is dropped");
+        assert_eq!(cfg.forwarded.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // Network B registering the same node id gets its own route; A's
+        // route (and tunnel) for that id is untouched.
+        let (tx_b2, mut rx_b2) = mpsc::channel(4);
+        cfg.routes
+            .lock()
+            .await
+            .insert((Some(net_b), dst_a), TunnelRoute::new(tx_b2));
+        route(send(dst_a), &cfg, Some(net_a)).await;
+        route(send(dst_a), &cfg, Some(net_b)).await;
+        assert!(rx_a.try_recv().is_ok(), "A's member still reaches A's node");
+        assert!(rx_b2.try_recv().is_ok(), "B's member reaches B's node");
     }
 }

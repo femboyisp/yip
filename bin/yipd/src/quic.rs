@@ -755,7 +755,7 @@ pub fn run_quic(
     }
 }
 
-/// Drain all pending datagrams from the UDP socket (non-blocking) into the
+/// Drain pending datagrams from the UDP socket (non-blocking) into the
 /// endpoint. Transient/would-block conditions end the drain; a fatal error
 /// propagates.
 fn recv_all_udp(
@@ -765,7 +765,8 @@ fn recv_all_udp(
     out: &mut Vec<OutPacket>,
 ) -> io::Result<()> {
     let mut buf = [0u8; MAX_WIRE_DATAGRAM];
-    loop {
+    // Bounded, like `drain_tun`, so that neither source starves the other.
+    for _ in 0..yip_io::poll::MAX_UDP_BATCHES_PER_WAKE * yip_io::MAX_DATAGRAM_BATCH {
         match sock.recv_from(&mut buf) {
             Ok((n, from)) => {
                 qe.handle_datagram(now, from, BytesMut::from(&buf[..n]), out);
@@ -775,9 +776,10 @@ fn recv_all_udp(
             Err(e) => return Err(e),
         }
     }
+    Ok(())
 }
 
-/// Drain all pending frames from the TUN device (non-blocking) through the
+/// Drain pending frames from the TUN device (non-blocking) through the
 /// manager and out over QUIC. TUN read errors other than would-block are logged
 /// and end the drain (a transient TUN read failure must not tear down the loop).
 fn drain_tun(
@@ -789,7 +791,7 @@ fn drain_tun(
     out: &mut Vec<OutPacket>,
 ) {
     let mut buf = [0u8; MAX_WIRE_DATAGRAM];
-    loop {
+    for _ in 0..yip_io::poll::MAX_TUN_READS_PER_WAKE {
         match read_fd(tun_fd, &mut buf) {
             Ok(0) => return,
             Ok(n) => {

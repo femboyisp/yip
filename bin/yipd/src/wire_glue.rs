@@ -98,6 +98,49 @@ pub fn frame_to_symbol(frame: &Frame) -> Option<(Symbol, u64, FlowClass)> {
     Some((sym, counter, flags_to_class(frame.flags)))
 }
 
+/// Zero-allocation borrowed view of a received frame's symbol metadata and
+/// ciphertext slice (avoids per-packet `Vec` allocation on the pipeline hot path).
+pub struct BorrowedSymbolParts<'a> {
+    pub object_size: u32,
+    pub payload_id: [u8; 4],
+    pub counter: u64,
+    pub class: FlowClass,
+    pub data: &'a [u8],
+}
+
+/// Parse a received borrowed frame into a zero-allocation [`BorrowedSymbolParts`].
+pub fn frame_ref_to_symbol_parts<'a>(frame: &FrameRef<'a>) -> Option<BorrowedSymbolParts<'a>> {
+    if frame.payload.len() < 12 {
+        return None;
+    }
+    let counter = u64::from_be_bytes(frame.payload[0..8].try_into().ok()?);
+    let object_size = u32::from_be_bytes(frame.payload[8..12].try_into().ok()?);
+    Some(BorrowedSymbolParts {
+        object_size,
+        payload_id: frame.payload_id,
+        counter,
+        class: flags_to_class(frame.flags),
+        data: &frame.payload[12..],
+    })
+}
+
+/// Zero-allocation `FrameRef` construction when `payload` already holds
+/// `[counter (8B)][object_size (4B)][ciphertext]`.
+pub fn single_symbol_frame_ref<'a>(
+    conn_tag: u64,
+    object_id: u16,
+    class: FlowClass,
+    payload: &'a [u8],
+) -> FrameRef<'a> {
+    FrameRef {
+        conn_tag,
+        object_id,
+        payload_id: yip_transport::fec::SINGLE_SYMBOL_PAYLOAD_ID,
+        flags: class_to_flags(class),
+        payload,
+    }
+}
+
 /// Parse a received borrowed frame into `(Symbol, u64, FlowClass)` without allocating intermediate buffers.
 pub fn frame_ref_to_symbol(frame: &FrameRef<'_>) -> Option<(Symbol, u64, FlowClass)> {
     if frame.payload.len() < 12 {
@@ -231,5 +274,24 @@ mod tests {
         };
         let (_, _, class_ack) = frame_ref_to_symbol(&frame_ack).unwrap();
         assert_eq!(class_ack, FlowClass::Ack);
+
+        // Borrowed variant boundary tests (kills < -> <= / == in frame_ref_to_symbol_parts).
+        assert!(frame_ref_to_symbol_parts(&frame_empty).is_none());
+        let parts_12 = frame_ref_to_symbol_parts(&frame_exact_12).unwrap();
+        assert_eq!(parts_12.counter, 42);
+        assert_eq!(parts_12.object_size, 100);
+        assert!(parts_12.data.is_empty());
+        assert_eq!(parts_12.class, FlowClass::Realtime);
+        let frame_13 = FrameRef {
+            conn_tag: 1,
+            object_id: 10,
+            payload_id: [1, 2, 3, 4],
+            flags: 1,
+            payload: &[0, 0, 0, 0, 0, 0, 0, 45, 0, 0, 0, 1, 0xAB],
+        };
+        let parts_13 = frame_ref_to_symbol_parts(&frame_13).unwrap();
+        assert_eq!(parts_13.counter, 45);
+        assert_eq!(parts_13.data, &[0xAB]);
+        assert_eq!(parts_13.class, FlowClass::Bulk);
     }
 }

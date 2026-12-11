@@ -26,6 +26,7 @@ impl PeerManager {
         via_relay: bool,
         now_ms: u64,
     ) -> Option<Vec<EgressDatagram>> {
+        self.wake_peer(idx);
         let pubkey = self.peers[idx].pubkey;
         // Present our CA-signed membership cert as msg1's Noise payload so the
         // responder can admit us by cert (2c). Empty when membership is None —
@@ -113,7 +114,7 @@ impl PeerManager {
         } else {
             // Direct/Punch probe: route this peer's traffic (and the
             // `[HandshakeResp]` match in `handle_handshake_resp`) to `target`.
-            self.peers[idx].endpoint = Some(target);
+            self.set_endpoint(idx, Some(target));
         }
         let retry_ms = if self.obf_key.is_some() {
             jitter_ms(HANDSHAKE_RETRY_MS)
@@ -209,7 +210,12 @@ impl PeerManager {
     /// revert the peer to `Idle`. Idempotent for a non-Established peer.
     /// Re-admission is guarded by the cold-start cert check, so a revoked
     /// peer cannot re-establish.
-    pub(super) fn drop_session(&mut self, idx: usize) {
+    /// Tear down peer `idx`'s session and return it to `Idle`. The path
+    /// state machine is reset too (#395): left `committed` from the old
+    /// session, it would never start another lookup, punch or handshake, so
+    /// the next packet to the peer would wait forever.
+    pub(super) fn drop_session(&mut self, idx: usize, now_ms: u64) {
+        self.wake_peer(idx);
         let tags: Vec<u64> = if let PeerSessionState::Established(epochs) = &self.peers[idx].state {
             let mut t = vec![epochs.current.conn_tag()];
             if let Some(n) = epochs.next.as_ref() {
@@ -226,8 +232,23 @@ impl PeerManager {
             self.by_tag.remove(&tag);
         }
         self.peers[idx].state = PeerSessionState::Idle;
+        self.peers[idx].path.reset(now_ms);
         self.peers[idx].admitted_cert_not_after = None;
-        self.metrics.update_peer_stats(self.list_peers());
+        self.peer_stats_dirty = true;
+        if self.num_shards > 1 && self.shard_id == 0 {
+            self.shard_msgs
+                .push(crate::sharding::ShardMsg::SessionDropped(
+                    self.peers[idx].pubkey,
+                ));
+        }
+    }
+
+    /// Tear down a peer's session on a worker shard when Shard 0 broadcasts
+    /// [`crate::sharding::ShardMsg::SessionDropped`] (e.g. cert expiry/revocation).
+    pub fn drop_shard_session(&mut self, peer_pk: &[u8; 32], now_ms: u64) {
+        if let Some(idx) = self.index_of_pubkey(peer_pk) {
+            self.drop_session(idx, now_ms);
+        }
     }
 
     pub(super) fn handle_handshake_init(
@@ -273,7 +294,7 @@ impl PeerManager {
         // path → drop with NO reply, PRE-session, exactly like 2a's allowlist
         // drop. Membership only supplies a candidate; the Noise session that
         // `start_responder` just built still gates admission (anti-hijack).
-        let idx = match self.peers.iter().position(|p| p.pubkey == remote_static) {
+        let idx = match self.index_of_pubkey(&remote_static) {
             Some(i) => i,
             None => {
                 let cert_admits = self.membership.as_ref().is_some_and(|m| {
@@ -287,7 +308,7 @@ impl PeerManager {
                 // Admit the cert-verified member (endpoint learned from `src`
                 // in the establish arm below). Cert carries no endpoints.
                 self.admit_member(remote_static, Vec::new(), now_ms);
-                match self.peers.iter().position(|p| p.pubkey == remote_static) {
+                match self.index_of_pubkey(&remote_static) {
                     Some(i) => i,
                     None => return DispatchOut::None,
                 }
@@ -332,16 +353,18 @@ impl PeerManager {
                 if !self.is_root(remote_static)
                     && !self.responder_cert_ok(initiator_cert, remote_static)
                 {
-                    self.drop_session(idx);
+                    self.drop_session(idx, now_ms);
                     return DispatchOut::None;
                 }
                 if let Some(cert) = Cert::decode(initiator_cert) {
                     self.peers[idx].admitted_cert_not_after = Some(cert.not_after);
+                    self.route_table_v4
+                        .set_cert_routes_from_cert(remote_static, &cert);
                 }
                 let init_eph = crate::handshake::init_ephemeral(dg).expect(
                     "start_responder already parsed dg's msg1; its leading 32 bytes are `e`",
                 );
-                self.handle_rekey_init(idx, src, established, resp_pkt, init_ts, init_eph)
+                self.handle_rekey_init(idx, src, established, resp_pkt, init_ts, init_eph, now_ms)
             }
             PeerSessionState::Established(_) => DispatchOut::None,
             // Glare: both sides initiated simultaneously (e.g. the TUN's IPv6
@@ -390,6 +413,7 @@ impl PeerManager {
                     self.obf_key.is_some(),
                     self.data_symbol_size,
                 ));
+                dp.set_clock_offset(self.fresh_clock_offset());
                 if self.num_shards > 1 {
                     dp.set_shard(self.shard_id, self.num_shards);
                 }
@@ -398,10 +422,15 @@ impl PeerManager {
                 }
 
                 self.peers[idx].session_obf_key = sess_obf;
-                self.peers[idx].endpoint = Some(src); // learn the observed endpoint
+                self.set_endpoint(idx, Some(src)); // learn the observed endpoint
                 self.peers[idx].last_accepted_init_ts = Some(init_ts);
+                let decoded_init_cert = Cert::decode(initiator_cert);
                 self.peers[idx].admitted_cert_not_after =
-                    Cert::decode(initiator_cert).map(|c| c.not_after);
+                    decoded_init_cert.as_ref().map(|c| c.not_after);
+                if let Some(ref cert) = decoded_init_cert {
+                    self.route_table_v4
+                        .set_cert_routes_from_cert(remote_static, cert);
+                }
                 self.peers[idx].cached_resp = Some(resp_pkt.clone());
                 self.peers[idx].cached_resp_init_eph = crate::handshake::init_ephemeral(dg);
                 self.by_tag.insert(dp.conn_tag(), idx);
@@ -434,11 +463,11 @@ impl PeerManager {
                     self.egress.extend(out.iter().cloned());
                 }
                 let mut epoch_set = Box::new(crate::epoch::EpochSet::new(dp, now_ms));
-                epoch_set.set_fec_repair_ratio(self.fec_config.redundancy_pct as f32 / 100.0);
+                epoch_set.apply_fec_config(&self.fec_config);
                 self.peers[idx].state = PeerSessionState::Established(epoch_set);
                 self.record_new_epoch(idx);
                 self.metrics.record_handshake_success();
-                self.metrics.update_peer_stats(self.list_peers());
+                self.peer_stats_dirty = true;
 
                 DispatchOut::Udp(&self.egress)
             }
@@ -498,6 +527,7 @@ impl PeerManager {
                     self.obf_key.is_some(),
                     self.data_symbol_size,
                 ));
+                dp.set_clock_offset(self.fresh_clock_offset());
                 if self.num_shards > 1 {
                     dp.set_shard(self.shard_id, self.num_shards);
                 }
@@ -506,12 +536,17 @@ impl PeerManager {
                 }
                 self.by_tag.insert(dp.conn_tag(), idx);
                 self.peers[idx].session_obf_key = sess_obf;
+                let decoded_resp_cert = Cert::decode(&responder_payload);
                 self.peers[idx].admitted_cert_not_after =
-                    Cert::decode(&responder_payload).map(|c| c.not_after);
+                    decoded_resp_cert.as_ref().map(|c| c.not_after);
+                if let Some(ref cert) = decoded_resp_cert {
+                    self.route_table_v4
+                        .set_cert_routes_from_cert(self.peers[idx].pubkey, cert);
+                }
                 // `src` == this peer's `endpoint` (matched above). Commit the
                 // path stage we completed over (Direct or Punched); a relayed
                 // resp is handled by `relayed_handshake_resp` instead.
-                self.peers[idx].endpoint = Some(src);
+                self.set_endpoint(idx, Some(src));
                 let kind = Self::kind_for_stage(self.peers[idx].path.stage());
                 self.peers[idx].path.committed(kind);
                 self.peers[idx].path_kind = Some(kind);
@@ -533,11 +568,11 @@ impl PeerManager {
                     self.egress.extend(out.iter().cloned());
                 }
                 let mut epoch_set = Box::new(crate::epoch::EpochSet::new(dp, now_ms));
-                epoch_set.set_fec_repair_ratio(self.fec_config.redundancy_pct as f32 / 100.0);
+                epoch_set.apply_fec_config(&self.fec_config);
                 self.peers[idx].state = PeerSessionState::Established(epoch_set);
                 self.record_new_epoch(idx);
                 self.metrics.record_handshake_success();
-                self.metrics.update_peer_stats(self.list_peers());
+                self.peer_stats_dirty = true;
 
                 if self.egress.is_empty() {
                     DispatchOut::None
@@ -642,7 +677,7 @@ mod tests {
         // Drop the session: reverts to Idle, evicts by_tag — but
         // `last_accepted_init_ts` is in-memory and survives (never reset by
         // `drop_session`).
-        pm_r.drop_session(0);
+        pm_r.drop_session(0, 0);
         assert!(matches!(pm_r.peers[0].state, PeerSessionState::Idle));
         assert!(
             !pm_r.by_tag.contains_key(&old_tag),
@@ -733,7 +768,7 @@ mod tests {
         assert_eq!(resp1.len(), 1);
         assert_eq!(pm_r.peers[0].endpoint, Some(ep_i));
 
-        pm_r.drop_session(0);
+        pm_r.drop_session(0, 0);
         assert!(matches!(pm_r.peers[0].state, PeerSessionState::Idle));
         assert_eq!(pm_r.peers[0].last_accepted_init_ts, Some(t1));
 
@@ -1230,7 +1265,7 @@ mod tests {
         let (mut pm, _tag) = pm_mesh_established_peer([5u8; 32], [6u8; 32], 100_000);
         // Session dropped (as the #41a rekey guard, or the liveness sweep,
         // would do): the peer stays tabled, reverts to Idle.
-        pm.drop_session(0);
+        pm.drop_session(0, 0);
         assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
         assert!(pm.by_tag.is_empty());
 
@@ -1436,7 +1471,7 @@ mod tests {
 
         // Drop the session (as a real revocation/liveness event would), then
         // re-establish from Idle with another empty-payload Init.
-        pm.drop_session(0);
+        pm.drop_session(0, 0);
         assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
 
         let (_hs2, init2) = HandshakeState::start_initiator(
@@ -1765,5 +1800,65 @@ mod tests {
         assert_eq!(dgs.len(), 1, "relay path never emits junk (Task 3 scope)");
         assert_eq!(dgs[0].dst, server);
         assert!(pm.peers[0].relay, "peer marked relay-routed");
+    }
+
+    #[test]
+    fn drop_session_broadcasts_to_worker_shards_and_tears_down_session() {
+        let ep: SocketAddr = "198.51.100.44:5000".parse().unwrap();
+        let peer = peer_cfg(44, "198.51.100.44:5000");
+        let pk = peer.public_key;
+
+        let mut shard0 = PeerManager::new(
+            [45u8; 32],
+            [46u8; 32],
+            std::slice::from_ref(&peer),
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        shard0.set_shard_id(0);
+        shard0.num_shards = 4;
+        let dp0 = fake_established_dataplane(4400, ep);
+        shard0.peers[0].state =
+            PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp0), 0)));
+        shard0.by_tag.insert(4400, 0);
+
+        let mut shard1 = PeerManager::new(
+            [45u8; 32],
+            [46u8; 32],
+            &[peer],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        shard1.set_shard_id(1);
+        shard1.num_shards = 4;
+        let dp1 = fake_established_dataplane(4400, ep);
+        shard1.peers[0].state =
+            PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp1), 0)));
+        shard1.by_tag.insert(4400, 0);
+
+        shard0.drop_session(0, 1_000);
+        assert!(matches!(shard0.peers[0].state, PeerSessionState::Idle));
+        let msgs: Vec<_> = shard0.drain_shard_msgs().collect();
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, crate::sharding::ShardMsg::SessionDropped(p) if *p == pk)),
+            "shard 0 drop_session must broadcast ShardMsg::SessionDropped"
+        );
+
+        for msg in msgs {
+            if let crate::sharding::ShardMsg::SessionDropped(p) = msg {
+                shard1.drop_shard_session(&p, 1_000);
+            }
+        }
+        assert!(matches!(shard1.peers[0].state, PeerSessionState::Idle));
+        assert!(!shard1.by_tag.contains_key(&4400));
+        assert!(
+            shard1.drain_shard_msgs().next().is_none(),
+            "worker shard drop must not re-broadcast"
+        );
     }
 }

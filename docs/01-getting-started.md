@@ -94,6 +94,88 @@ sudo setcap 'cap_net_admin,cap_net_raw,cap_bpf,cap_ipc_lock+ep' /usr/local/bin/y
 
 ## 2. Installation Methods
 
+### Distribution Packages
+
+Every [release](https://github.com/femboyisp/yip/releases) carries packages for x86_64, aarch64 and armv7, built from the same static binaries as the tarballs and listed in its `SHA256SUMS`. They install `yipd`, `yip-ca` and `yip-rendezvous` to `/usr/bin`, the service files (systemd units, or OpenRC scripts on Alpine), an empty `/etc/yip/` and an example config at `/usr/share/yip/example.config`. Nothing is enabled or started: write `/etc/yip/yipd.conf` first. To run `yip-rendezvous`, first choose how nodes register by uncommenting one line in `/etc/default/yip-rendezvous` (`/etc/conf.d/yip-rendezvous` on Alpine): signed registrations with `--roots` and `--network-id` (recommended), or `--allow-unsigned`. Until you do, the service exits at once and says so. On OpenWrt the same choice is a commented `list arg` block in `/etc/config/yip-rendezvous`.
+
+The packages are not signed yet, so each package manager needs to be told to accept them. Check them against `SHA256SUMS` first.
+
+| Distribution | Install |
+| :--- | :--- |
+| Debian, Ubuntu | `sudo apt install ./yip_<version>-1_amd64.deb` |
+| Fedora, RHEL, openSUSE | `sudo dnf install --nogpgcheck ./yip-<version>-1.x86_64.rpm` |
+| Alpine | `sudo apk add --allow-untrusted ./yip_<version>-r1_x86_64.apk` |
+| Arch | the release's `PKGBUILD` (AUR package `yip-bin`): `makepkg -si` |
+
+Then:
+
+```sh
+sudo cp /usr/share/yip/example.config /etc/yip/yipd.conf   # and edit it
+sudo systemctl enable --now yipd                            # Alpine: rc-update add yipd && rc-service yipd start
+```
+
+### Nix and NixOS
+
+The repository is a flake (x86_64-linux, aarch64-linux). It builds yip from source, BoringSSL included:
+
+```sh
+nix run github:femboyisp/yip -- --version
+nix profile install github:femboyisp/yip
+```
+
+On NixOS, the flake's module runs `yipd` (and optionally `yip-rendezvous`) with the same capabilities and sandboxing as the systemd units in `contrib/systemd/`:
+
+```nix
+{
+  inputs.yip.url = "github:femboyisp/yip";
+
+  outputs = { nixpkgs, yip, ... }: {
+    nixosConfigurations.router = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        yip.nixosModules.default
+        {
+          services.yip.enable = true;
+          # Holds the node's private key: keep it out of the Nix store.
+          services.yip.configFile = "/etc/yip/yipd.conf";
+          # services.yip.rendezvous.enable = true;
+          # It must say how nodes register (the build fails otherwise):
+          # services.yip.rendezvous.extraArgs = [ "--listen-udp" "0.0.0.0:443"
+          #   "--roots" "/etc/yip/roots.pem" "--network-id" "<32 hex digits>" ];
+        }
+      ];
+    };
+  };
+}
+```
+### OpenWrt
+
+Releases also carry OpenWrt packages, built in the OpenWrt SDK from the same static binaries: `.ipk` for OpenWrt 24.10 (opkg) and `.apk` for 25.12. There are two packages: `yip` (`yipd`, `yip-ca`, a procd init script and `/etc/config/yip`, depending on `kmod-tun`) and `yip-rendezvous`. Each is built for these package architectures:
+
+| Package architecture | Example devices |
+| :--- | :--- |
+| `x86_64` | x86 routers, VMs |
+| `aarch64_cortex-a53` | MediaTek Filogic (most Wi-Fi 6/7 routers) |
+| `aarch64_cortex-a72` | Raspberry Pi 4 |
+| `aarch64_generic` | other 64-bit ARM (`armsr`) |
+| `arm_cortex-a7_neon-vfpv4` | Qualcomm IPQ40xx |
+| `arm_cortex-a9_vfpv3-d16` | Marvell mvebu (Turris Omnia, WRT AC) |
+
+`grep DISTRIB_ARCH /etc/openwrt_release` prints the router's architecture. MIPS routers are not covered.
+
+```sh
+# OpenWrt 24.10
+opkg update && opkg install ./openwrt-yip_<version>-r1_<arch>.ipk
+# OpenWrt 25.12 (unsigned, like the other packages: check SHA256SUMS first)
+apk update && apk add --allow-untrusted ./openwrt-yip_<version>-r1_<arch>.apk
+
+cp /etc/yip/example.config /etc/yip/yipd.conf   # and edit it
+uci set yip.main.enabled=1 && uci commit yip
+service yipd enable && service yipd start
+```
+
+`/etc/yip/` and `/etc/config/yip` are kept across sysupgrade. To route through the mesh, add the TUN device (`device=`, `yip0` by default) to a firewall zone, for example a `yip` zone forwarding to and from `lan`, and allow the `listen=` UDP port in from `wan`.
+
 ### Option A: Automated POSIX Installer
 
 The official installer detects your architecture, verifies SHA-256 release checksums, places binaries in `/usr/local/bin`, seeds configuration examples in `/etc/yip/`, and registers init services for detected init managers ([install.sh](../install.sh)):
@@ -339,20 +421,22 @@ This walkthrough sets up a direct, point-to-point encrypted tunnel between two d
 ```sh
 yipd --genkey
 ```
-*Example Output:*
+*Example Output (with `pq_public` truncated for readability):*
 ```text
 private=e81d76326087b220d3f237ef39aa4d91361ff55b7661005a7657d23d8c117d4a
 public=7df4d68205f03a2cae7e1713444fcda80ff43a29de7e9b0b4b2c159286d9a11a
+pq_public=<2368-hex-char-mlkem768-encapsulation-key>
 ```
 
 #### On Host B:
 ```sh
 yipd --genkey
 ```
-*Example Output:*
+*Example Output (with `pq_public` truncated for readability):*
 ```text
 private=50b522bb0b57e7eb133e9b11b5275ea011cf8c3f4e24eb37452d192131b0e01c
 public=9b49ffeb4566b53a0f78cae08920bc9e30a6e0c60f252cfdf4740e74f8c92b21
+pq_public=<2368-hex-char-mlkem768-encapsulation-key>
 ```
 
 > [!CAUTION]
@@ -409,6 +493,7 @@ control_socket=/run/yipd/yipd.sock
 # Remote peer: Host B
 [peer]
 public_key=9b49ffeb4566b53a0f78cae08920bc9e30a6e0c60f252cfdf4740e74f8c92b21
+pq_public_key=<pq_public-hex-from-Host-B-yipd-genkey>
 endpoint=203.0.113.2:443
 ```
 
@@ -444,6 +529,7 @@ control_socket=/run/yipd/yipd.sock
 # Remote peer: Host A
 [peer]
 public_key=7df4d68205f03a2cae7e1713444fcda80ff43a29de7e9b0b4b2c159286d9a11a
+pq_public_key=<pq_public-hex-from-Host-A-yipd-genkey>
 endpoint=198.51.100.1:443
 ```
 
@@ -635,6 +721,8 @@ yip-ca sign-cert \
   --days 365 \
   --ca-private 2b4a919864d4a8e2eefb4081cb96e95c1d70e8f3956960cfdfca00ec063bc97a > /etc/yip/node.cert
 ```
+
+If you want automatic IPv4 mesh addressing in addition to the default cryptographic `fd00::/8` IPv6 overlay, pass `--ipv4-pool 10.42.0.0/24` (or `--node-ipv4 10.42.0.1/24` and `--advertise-routes 192.168.10.0/24`) to `yip-ca sign-cert`. `yipd` automatically configures the cert's IPv4 address onto `yip0` and enforces per-peer IPv4 routing and ingress RPF.
 
 Place the generated `/etc/yip/node.cert` on the member node with permissions `0644`.
 

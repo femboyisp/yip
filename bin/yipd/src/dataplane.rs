@@ -3,20 +3,20 @@
 //! Mutex-free data plane: owns the AEAD session, FEC transport, wire codec,
 //! and auxiliary buffers.  Driven by the epoll event loop in `yip_io::poll`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use yip_crypto::session::ChaCha20Poly1305Cipher;
+use yip_crypto::{rekey_transport_key, split_wire_counter, PHASE_BIT};
 use yip_transport::{
-    ControlFrame, FlowClass, LossDetector, PlpmtuController, PmtuManager, RetxBuffer, Transport,
+    ControlFrame, FlowClass, LossDetector, PlpmtuController, PmtuManager, RetxBuffer, RttEstimator,
+    Transport, MAX_NACK,
 };
 use yip_wire::{Codec, WireCodec as _};
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::crypto_pool::inbound::{
-    DecryptTask, InboundCryptoPool, MAX_PACKET_LEN as MAX_INBOUND_LEN,
-};
 use crate::crypto_pool::outbound::{
     EncryptTask, OutboundCryptoPool, MAX_PACKET_LEN as MAX_OUTBOUND_LEN,
 };
@@ -42,16 +42,152 @@ pub struct DataPlaneCounters {
 // ── constants (wired into DataPlane::new; tunnel.rs keeps its own copies until
 //    Task 3 replaces the two-thread loop with this DataPlane) ─────────────────
 
-const SENT_LOG_CAPACITY: usize = 16_384;
-const RETX_BUFFER_MAX: usize = 16_384;
+/// How often a node with several shards tells its peer how many it has.
+const SHARDS_INTERVAL_MS: u64 = 5_000;
+/// How long a peer's shard count is believed, so that one that restarts with
+/// another count, or an older version, is noticed.
+const PEER_SHARDS_TTL_MS: u64 = 20_000;
+
+/// How many times an epoch sends `Capabilities` again, after its first tick,
+/// to a peer that has not said it received them. An older peer never will.
+const CAPS_RESENDS: u8 = 3;
+
+/// How often an epoch's keys step on the clock, before the per-session spread
+/// of [`crate::epoch::rekey_interval_for`] (96–120 s).
+pub(crate) const RATCHET_MS: u64 = 120_000;
+/// How long either side of a step boundary both keys are accepted: the old
+/// one after it, the new one (derived on demand) before it.
+pub(crate) const PHASE_GRACE_MS: u64 = 15_000;
+/// The furthest the keys step: 72-91 days of steps. An epoch is replaced
+/// every 10 minutes long before then; the cap only bounds what a wrong
+/// clock can cost, since each step is one key derivation per chain.
+pub(crate) const MAX_RATCHET_STEP: u64 = 1 << 16;
+/// How many packets from the peer must fail to open, over at least
+/// [`DESYNC_SPAN_MS`] and with none opening between, before a ratcheting
+/// epoch takes its step clock to be out of line with the peer's and asks for
+/// a new handshake.
+const DESYNC_FAILURES: u32 = 3;
+/// See [`DESYNC_FAILURES`].
+const DESYNC_SPAN_MS: u64 = 2_000;
+
+/// Packets from the peer that reached the AEAD and failed to open, since the
+/// last one that opened.
+#[derive(Debug, Clone, Copy, Default)]
+struct OpenFailures {
+    /// When the first of them arrived.
+    since_ms: Option<u64>,
+    count: u32,
+    /// This epoch has asked for a new handshake and been granted one: it asks
+    /// once.
+    asked: bool,
+}
+
+impl OpenFailures {
+    /// One more failure at `now_ms`. Whether the failures now ask for a new
+    /// handshake. They keep asking, failure after failure, until
+    /// [`Self::granted`].
+    fn fail(&mut self, now_ms: u64) -> bool {
+        let since = *self.since_ms.get_or_insert(now_ms);
+        self.count = self.count.saturating_add(1);
+        !self.asked
+            && self.count >= DESYNC_FAILURES
+            && now_ms.saturating_sub(since) >= DESYNC_SPAN_MS
+    }
+
+    /// A new handshake was granted: ask no more in this epoch.
+    fn granted(&mut self) {
+        self.asked = true;
+    }
+
+    /// A packet opened: the count starts again.
+    fn opened(&mut self) {
+        self.since_ms = None;
+        self.count = 0;
+    }
+}
+
+/// What an epoch knows of the peer's capabilities.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PeerCapabilities {
+    /// The peer steps its keys on the clock.
+    ratchets: bool,
+    /// The peer has received this epoch's `Capabilities`.
+    acked: bool,
+    /// How many shards the peer sends from, if it said.
+    shards: Option<u8>,
+}
+
+const SENT_LOG_CAPACITY: usize = 32_768;
+// Must cover a repair round trip of sending: 1 Gbit/s of 1400-byte packets for
+// ~360 ms. A NACK for an evicted entry cannot be served.
+const RETX_BUFFER_MAX: usize = 32_768;
 const RETX_BUFFER_TTL_MS: u64 = 2000;
-const RETX_EXTRA_REPAIR: u32 = 4;
+
+// A retransmission is the whole object plus this many repair symbols, so it
+// survives losses of its own. A repeat means the last one did not get through.
+const RETX_REPAIR_FIRST: u32 = 1;
+const RETX_REPAIR_REPEAT: u32 = 2;
+
+// Retransmission budget: at most 2/5 of the symbols originally sent, plus a
+// burst. The inner TCP flow never sees a loss that ARQ repairs, so without a
+// cap a congested bottleneck would be answered with ever more traffic. Past the
+// budget, losses reach TCP and it backs off.
+const RETX_EARN_PER_SYMBOL: u32 = 2;
+const RETX_COST_PER_SYMBOL: u32 = 5;
+const RETX_BUDGET_MAX: u32 = 16_384 * RETX_COST_PER_SYMBOL;
+const RETX_BUDGET_START: u32 = 256 * RETX_COST_PER_SYMBOL;
+
+// NACK repeat interval before the path's round trip is known, and its floor.
+const NACK_RETRY_DEFAULT_MS: u64 = 100;
+const NACK_RETRY_MIN_MS: u64 = 20;
+
+// Round trip above which waiting for a repair costs the inner TCP flow more than
+// sending parity up front, as long as the path has room for it.
+const PROACTIVE_MIN_RTT_MS: u64 = 40;
+
+// Round trip above which a gap is not held open for repair at all. The wait reads
+// as a doubling of path delay, which makes CUBIC leave slow start hundreds of
+// megabits early; on such paths up-front parity carries the load alone.
+const MAX_REPAIR_RTT_MS: u64 = 150;
+
+// Longest the end of a TUN burst waits for the crypto pool.
+const MAX_SEAL_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+// Longest a TCP gap is held open for repair, whatever the round trip.
+const MAX_REPAIR_HOLD_MS: u64 = 1_000;
+// Detection grace plus feedback pacing, added to the repair round trips.
+const REPAIR_HOLD_SLACK_MS: u64 = 30;
 
 // How often (in milliseconds of elapsed tunnel time) the ingress side emits
 // a loss-feedback Control packet to the peer.
 const FEEDBACK_INTERVAL_MS: u64 = 30;
+/// Periodic feedback continues this long after the session last sent or
+/// received data, which covers tail-loss recovery (the receiver's feedback is
+/// what tells the sender a final flight was lost). After that an idle session
+/// sends only a keepalive every [`IDLE_KEEPALIVE_MS`], instead of a feedback
+/// packet every 30 ms for as long as it exists.
+pub(crate) const FEEDBACK_LINGER_MS: u64 = 2_000;
+/// Keepalive interval for an idle session: holds NAT and firewall mappings
+/// open (they commonly expire after 30 s or more of silence).
+pub(crate) const IDLE_KEEPALIVE_MS: u64 = 25_000;
+/// With obfuscation on, each idle keepalive interval is drawn from
+/// `MIN_IDLE_KEEPALIVE_MS..=IDLE_KEEPALIVE_MS`, so that keepalives carry no
+/// fixed period for traffic analysis to match. Jittered only downward, to stay
+/// inside the NAT timeouts above.
+const MIN_IDLE_KEEPALIVE_MS: u64 = 20_000;
+
+/// A value drawn uniformly from `lo..=hi` (`lo <= hi`) with the OS RNG.
+fn random_in(lo: u64, hi: u64) -> u64 {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).expect("OS RNG");
+    lo + u64::from_le_bytes(b) % (hi - lo + 1)
+}
 // Minimum interval between gap-triggered immediate loss feedback emissions.
 const MIN_GAP_FEEDBACK_INTERVAL_MS: u64 = 5;
+// The same, when the last emission was full and more losses are waiting.
+const MIN_BACKLOG_FEEDBACK_INTERVAL_MS: u64 = 1;
+// Reports sent in one emission while each is full.
+const MAX_REPORTS_PER_EMISSION: usize = 4;
 
 // How often to sweep the MAC table for expired entries. `tick` fires on every
 // epoll iteration (≥100 Hz), so an unconditional O(n) sweep would scan the whole
@@ -63,6 +199,16 @@ const LOCAL_TAP_PEER_ID: u64 = 0;
 const ETHERNET_HEADER_LEN: usize = 14;
 const ETHERNET_SOURCE_MAC_OFFSET: usize = 6;
 const DRAINED_SCRATCH_CAP: usize = 32;
+
+/// Give every drain scratch buffer its 2 KB on first use, so draining stays
+/// allocation-free afterwards without idle sessions holding the buffers.
+fn warm_drained(bufs: &mut [Vec<u8>]) {
+    if bufs.first().is_some_and(|b| b.capacity() == 0) {
+        for b in bufs.iter_mut() {
+            b.reserve(2048);
+        }
+    }
+}
 const SCRATCH_BUFFER_MAX_CAP: usize = 65_536 + 256;
 
 // ── SentLog ───────────────────────────────────────────────────────────────────
@@ -88,20 +234,31 @@ pub struct SizeCounts {
 /// O(1) via the `HashMap`; eviction is O(1) via the `VecDeque`.
 pub struct SentLog {
     capacity: usize,
-    map: HashMap<u64, (FlowClass, u16)>,
+    map: yip_transport::counter_map::CounterMap<(FlowClass, u16)>,
     order: VecDeque<(u64, FlowClass, u16)>,
+    /// Counters sent without parity, ascending, bounded like `order`.
+    bare: VecDeque<u64>,
 }
 
 impl SentLog {
+    /// `capacity` bounds the log. Storage is reserved on the first insert,
+    /// not here: an idle session (most of a large mesh) holds none, and a
+    /// sending one is allocation-free from its first packet on.
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            map: HashMap::with_capacity(capacity),
-            order: VecDeque::with_capacity(capacity),
+            map: yip_transport::counter_map::counter_map_with_capacity(0),
+            order: VecDeque::new(),
+            bare: VecDeque::new(),
         }
     }
 
     pub fn insert(&mut self, counter: u64, class: FlowClass, len: u16) {
+        if self.order.capacity() == 0 {
+            self.map.reserve(self.capacity);
+            self.order.reserve(self.capacity);
+            self.bare.reserve(self.capacity);
+        }
         if self.map.len() >= self.capacity {
             if let Some((oldest, _, _)) = self.order.pop_front() {
                 self.map.remove(&oldest);
@@ -109,6 +266,31 @@ impl SentLog {
         }
         self.map.insert(counter, (class, len));
         self.order.push_back((counter, class, len));
+    }
+
+    /// Note that `counter`, a Bulk packet or a feedback report, carries no parity.
+    /// Counters arrive in order except around packets still in the crypto pool.
+    pub fn mark_bare(&mut self, counter: u64) {
+        if self.bare.len() >= self.capacity {
+            self.bare.pop_front();
+        }
+        let at = match self.bare.back() {
+            Some(&last) if last > counter => self.bare.partition_point(|&c| c < counter),
+            _ => self.bare.len(),
+        };
+        self.bare.insert(at, counter);
+    }
+
+    /// Whether `counter` was sent without parity.
+    pub fn is_bare(&self, counter: u64) -> bool {
+        self.bare.binary_search(&counter).is_ok()
+    }
+
+    /// Packets sent without parity with counters in `start..=end`.
+    pub fn count_bare(&self, start: u64, end: u64) -> u32 {
+        let from = self.bare.partition_point(|&c| c < start);
+        let to = self.bare.partition_point(|&c| c <= end);
+        u32::try_from(to.saturating_sub(from)).unwrap_or(u32::MAX)
     }
 
     pub fn get(&self, counter: u64) -> Option<FlowClass> {
@@ -259,6 +441,9 @@ pub struct DataPlane {
 
     // Feedback / log timers (mirror what ingress thread holds in tunnel.rs).
     last_feedback_ms: u64,
+    /// When this session last sent or received DATA (not control: counting
+    /// control would let two idle peers keep each other's feedback going).
+    last_traffic_ms: u64,
     last_sweep_ms: u64,
     /// Whether obfuscation is on for this session (`PeerManager::obf_key.is_some()`
     /// at construction). Gates whether the feedback cadence is jittered (3b Task 5).
@@ -269,8 +454,61 @@ pub struct DataPlane {
     /// and is re-rolled after each emission: jittered ±25% when `obf_on`, held at
     /// the constant otherwise (3a's stored-jittered-interval pattern, e.g. `retry_ms`).
     feedback_interval_ms: u64,
+    /// Current idle keepalive interval, in ms: [`IDLE_KEEPALIVE_MS`], re-rolled
+    /// after each idle keepalive into `MIN_IDLE_KEEPALIVE_MS..=IDLE_KEEPALIVE_MS`
+    /// when `obf_on`.
+    keepalive_interval_ms: u64,
     /// Count of ARQ retransmits emitted (for observability / periodic log).
     arq_retx_count: u64,
+    /// This shard, and how many there are.
+    shard: (usize, usize),
+    /// The peer's shard count, and when it last said so.
+    peer_shards: Option<(u8, u64)>,
+    /// The peer shard count the replay windows were sized for, if any.
+    replay_sized_for: Option<u8>,
+    /// When this node last told the peer its shard count.
+    shards_sent_ms: Option<u64>,
+    /// Whether this node steps its keys on the clock. Always on; off only to
+    /// stand in for an older peer in tests.
+    ratchet_supported: bool,
+    /// What this epoch knows of the peer's capabilities. Each epoch learns
+    /// them afresh: a new handshake may come from a peer that restarted as an
+    /// older version.
+    caps: PeerCapabilities,
+    /// How many times this epoch has sent its `Capabilities` unprompted, and
+    /// when it last did.
+    caps_sends: u8,
+    caps_sent_ms: Option<u64>,
+    /// The peer needs to hear that its `Capabilities` arrived.
+    caps_reply_due: bool,
+    /// See [`FallbackCipher`].
+    fallback_cipher: FallbackCipher,
+    /// Counter of a control packet opened here that other shards need.
+    opened_control: Option<u64>,
+    /// When this epoch began, on the clock its key steps follow (see
+    /// [`Self::set_clock_offset`]). Unset (no stepping) until the epoch is
+    /// installed as current.
+    created_ms: Option<u64>,
+    /// Time the system has spent suspended, added to `now_ms` for the key
+    /// steps alone: the peer's clock ran on while ours stopped.
+    clock_offset_ms: u64,
+    /// When, on the ratchet clock, [`Self::step_keys`] next has anything to
+    /// do: the next step's boundary, or the end of the previous step's grace.
+    /// Before it, a packet's key check is one compare. 0 when unknown.
+    next_key_event: u64,
+    /// The first counter sealed under the current send step, and the phase of
+    /// the step before it: a retransmission goes out under the phase its
+    /// packet was sealed with.
+    send_step_from: u64,
+    prev_send_phase: bool,
+    /// Counter of a packet that proved the peer steps its keys, opened under
+    /// a stepped key before its `Capabilities` arrived: the other shards need
+    /// to hear of it.
+    caps_learned_at: Option<u64>,
+    /// How the last packet [`Self::on_udp_datagram`] took went: `Some(true)`
+    /// opened, `Some(false)` reached the AEAD and failed, `None` neither.
+    last_open: Option<bool>,
+    open_failures: OpenFailures,
     /// In-band PLPMTUD state machine.
     pub plpmtu: PlpmtuController,
     /// Dynamic underlay path MTU and TCP MSS clamping manager.
@@ -308,14 +546,41 @@ pub struct DataPlane {
     /// Reused scratch for TCP SYN MSS clamping on the egress tunnel dispatch hotpath.
     syn_clamp_buf: Vec<u8>,
     reorder_buffer: yip_transport::reorder::ReorderBuffer,
+    /// Set on an epoch a rekey has superseded: its inner packets go out
+    /// unordered, for the current epoch's reorder buffer to place.
+    reorder_passthrough: bool,
+    /// The superseded epoch still waits on repairs, so gaps it left in the
+    /// (shared) reorder buffer deserve a full repair hold.
+    held_for_previous: bool,
+    /// Feedback round trip to the peer.
+    rtt: RttEstimator,
+    /// Minimum gap before the next loss-triggered feedback report.
+    gap_feedback_interval_ms: u64,
+    /// Counters the peer has already reported missing, so a repeated NACK is
+    /// not counted as fresh loss. Bounded to `SENT_LOG_CAPACITY`.
+    reported_missing: BTreeSet<u64>,
+    /// Bare losses reported but not yet counted against sent traffic.
+    bare_lost: u32,
+    /// Remaining retransmission budget, in `RETX_COST_PER_SYMBOL` units.
+    retx_budget: u32,
+    /// Last timestamp (`now_ms`) when a feedback report reported missing packets
+    /// (used to skip per-packet `retx` copies on sustained 0%-loss flows).
+    last_loss_seen_ms: Option<u64>,
     tun_drained: Vec<Vec<u8>>,
     tun_drained_count: usize,
     tick_tun_drained: Vec<Vec<u8>>,
     tick_tun_drained_count: usize,
+    /// The current send step's cipher, for the outbound crypto pool.
     pub send_cipher: Arc<ChaCha20Poly1305Cipher>,
+    /// The previous send step's cipher (kept only during `PHASE_GRACE_MS` when
+    /// `retx` holds deferred-seal plaintext entries, then cleared for forward secrecy).
+    prev_send_cipher: Option<Arc<ChaCha20Poly1305Cipher>>,
+    /// Lowest send counter sealed under `prev_send_cipher` (entries below this
+    /// belong to an even older step whose cipher was already erased).
+    prev_send_step_from: u64,
+    /// The current receive step's cipher, for the pipeline inbound worker.
     pub recv_cipher: Arc<ChaCha20Poly1305Cipher>,
     pub outbound_pool: Option<OutboundCryptoPool>,
-    pub inbound_pool: Option<InboundCryptoPool>,
     pub crypto_workers: usize,
 }
 
@@ -333,15 +598,30 @@ fn frame_symbols_with_class_into(
     codec: &Codec,
     conn_tag: u64,
     peer_addr: SocketAddr,
-    counter: u64,
+    data_type: PacketType,
+    wire_counter: u64,
     ciphertext: &[u8],
     class: FlowClass,
     now_ms: u64,
     out: &mut Vec<yip_io::poll::EgressDatagram>,
 ) {
+    // Everything but the frame itself keeps the plain counter.
+    let (counter, _) = split_wire_counter(wire_counter);
     let symbols = transport.encode_scratch_with_class(ciphertext, class);
     let pkt_wire_len = u16::try_from(ciphertext.len()).unwrap_or(u16::MAX);
     sent_log.insert(counter, class, pkt_wire_len);
+    let source_symbols = symbols
+        .iter()
+        .scan(0, |covered, s| {
+            let more = *covered < ciphertext.len();
+            *covered += s.data.len();
+            Some(more)
+        })
+        .filter(|&more| more)
+        .count();
+    if class == FlowClass::Bulk && symbols.len() == source_symbols {
+        sent_log.mark_bare(counter);
+    }
 
     if class.params().arq {
         if let Some(oid) = symbols.first().map(|s| s.object_id) {
@@ -370,10 +650,24 @@ fn frame_symbols_with_class_into(
         dg.fate = sym.object_id;
         dg.dst = peer_addr;
         dg.bytes.clear();
-        dg.bytes.push(PacketType::Data as u8);
-        let frame =
-            wire_glue::symbol_to_frame_into(conn_tag, sym, counter, class, wire_payload_scratch);
-        codec.frame_ref_into(&frame, &mut dg.bytes);
+        let header_offset = 1;
+        let payload_offset = header_offset + yip_wire::HEADER_LEN;
+        dg.bytes
+            .reserve(payload_offset + 12 + sym.data.len() + yip_wire::TAG_LEN);
+        dg.bytes.push(data_type as u8);
+        dg.bytes.resize(payload_offset, 0);
+        dg.bytes.extend_from_slice(&wire_counter.to_be_bytes());
+        dg.bytes.extend_from_slice(&sym.object_size.to_be_bytes());
+        dg.bytes.extend_from_slice(&sym.data);
+        codec.frame_in_place(
+            &mut dg.bytes,
+            header_offset,
+            conn_tag,
+            sym.object_id,
+            sym.payload_id,
+            wire_glue::class_to_flags(class),
+        );
+        let _ = &wire_payload_scratch;
         out.push(dg);
     }
 }
@@ -393,7 +687,8 @@ fn frame_symbols_into(
     conn_tag: u64,
     l2: bool,
     peer_addr: SocketAddr,
-    counter: u64,
+    data_type: PacketType,
+    wire_counter: u64,
     ciphertext: &[u8],
     effective_inner: &[u8],
     now_ms: u64,
@@ -410,7 +705,8 @@ fn frame_symbols_into(
         codec,
         conn_tag,
         peer_addr,
-        counter,
+        data_type,
+        wire_counter,
         ciphertext,
         class,
         now_ms,
@@ -471,7 +767,6 @@ impl DataPlane {
     }
 
     /// Access the underlying AEAD session.
-    #[expect(dead_code, reason = "helper for inspecting session")]
     pub fn session(&self) -> &yip_crypto::Session {
         &self.session
     }
@@ -523,6 +818,13 @@ impl DataPlane {
         let raw_recv_key = established.raw_recv_key;
         let send_cipher = Arc::new(ChaCha20Poly1305Cipher::new(*established.session.send_key()));
         let recv_cipher = Arc::new(ChaCha20Poly1305Cipher::new(*established.session.recv_key()));
+        let mut ctrl_codec = established.ctrl_codec;
+        // The control keys come from `auth_key`, kept all epoch: the data
+        // keys, erased at their first step, cut the control chain off from it.
+        ctrl_codec.mix_into_first_step(
+            established.session.send_key(),
+            established.session.recv_key(),
+        );
         let codec = Codec::new(auth_key, hp_key);
         Self {
             counters: Arc::default(),
@@ -531,7 +833,7 @@ impl DataPlane {
             raw_recv_key,
             auth_key,
             hp_key,
-            ctrl_codec: established.ctrl_codec,
+            ctrl_codec,
             ctrl_send_nonce: established.ctrl_send_nonce,
             ctrl_replay: established.ctrl_replay,
             transport: Transport::new(vec![], symbol_size),
@@ -541,10 +843,15 @@ impl DataPlane {
             peer_addr,
             sent_log: SentLog::new(SENT_LOG_CAPACITY),
             retx: RetxBuffer::new(RETX_BUFFER_MAX, RETX_BUFFER_TTL_MS),
-            detector: LossDetector::new(5, SENT_LOG_CAPACITY),
+            detector: {
+                let mut detector = LossDetector::new(5, SENT_LOG_CAPACITY);
+                detector.set_retry_ms(NACK_RETRY_DEFAULT_MS);
+                detector
+            },
             mac_table: MacTable::new(DEFAULT_MAC_TABLE_CAPACITY, DEFAULT_MAC_TABLE_TTL_MS),
             last_loss_report_high: 0,
             last_feedback_ms: 0,
+            last_traffic_ms: 0,
             last_sweep_ms: 0,
             obf_on,
             obf_key: if obf_on {
@@ -553,7 +860,27 @@ impl DataPlane {
                 None
             },
             feedback_interval_ms: FEEDBACK_INTERVAL_MS,
+            keepalive_interval_ms: IDLE_KEEPALIVE_MS,
             arq_retx_count: 0,
+            shard: (0, 1),
+            peer_shards: None,
+            replay_sized_for: None,
+            shards_sent_ms: None,
+            ratchet_supported: true,
+            caps: PeerCapabilities::default(),
+            caps_sends: 0,
+            caps_sent_ms: None,
+            caps_reply_due: false,
+            fallback_cipher: None,
+            opened_control: None,
+            created_ms: None,
+            clock_offset_ms: 0,
+            next_key_event: 0,
+            send_step_from: 0,
+            prev_send_phase: false,
+            caps_learned_at: None,
+            last_open: None,
+            open_failures: OpenFailures::default(),
             plpmtu: PlpmtuController::new(),
             pmtu: PmtuManager::new(),
             consecutive_blackhole_intervals: 0,
@@ -569,18 +896,25 @@ impl DataPlane {
             wire_payload_scratch: Vec::new(),
             syn_clamp_buf: Vec::new(),
             reorder_buffer: yip_transport::reorder::ReorderBuffer::default(),
-            tun_drained: (0..DRAINED_SCRATCH_CAP)
-                .map(|_| Vec::with_capacity(2048))
-                .collect(),
+            reorder_passthrough: false,
+            held_for_previous: false,
+            rtt: RttEstimator::new(),
+            gap_feedback_interval_ms: MIN_GAP_FEEDBACK_INTERVAL_MS,
+            reported_missing: BTreeSet::new(),
+            bare_lost: 0,
+            retx_budget: RETX_BUDGET_START,
+            last_loss_seen_ms: None,
+            // Scratch buffers are sized on first use (`warm_drained`) and then
+            // reused, so a session that never receives holds no 2 KB buffers.
+            tun_drained: (0..DRAINED_SCRATCH_CAP).map(|_| Vec::new()).collect(),
             tun_drained_count: 0,
-            tick_tun_drained: (0..DRAINED_SCRATCH_CAP)
-                .map(|_| Vec::with_capacity(2048))
-                .collect(),
+            tick_tun_drained: (0..DRAINED_SCRATCH_CAP).map(|_| Vec::new()).collect(),
             tick_tun_drained_count: 0,
             send_cipher,
+            prev_send_cipher: None,
+            prev_send_step_from: 0,
             recv_cipher,
             outbound_pool: None,
-            inbound_pool: None,
             crypto_workers: 0,
         }
     }
@@ -608,6 +942,8 @@ impl DataPlane {
                 self.pmtu.on_blackhole_detected();
                 self.pmtu.update_confirmed_symbol_size(floor);
                 self.consecutive_blackhole_intervals = 0;
+                self.rtt.reset();
+                self.detector.set_retry_ms(NACK_RETRY_DEFAULT_MS);
             }
             self.peer_addr = addr;
         }
@@ -618,9 +954,16 @@ impl DataPlane {
         self.transport.bulk_repair_ratio()
     }
 
-    /// Dynamically override the FEC repair ratio across transport controllers.
-    pub fn set_fec_repair_ratio(&mut self, ratio: f32) {
-        self.transport.set_fec_repair_ratio(ratio);
+    /// Apply `config`'s parity floor, or drop back to fully adaptive parity when
+    /// it has none (see [`yip_proto::control::FecConfig::parity_floor_pct`]).
+    ///
+    /// A fresh session already starts fully adaptive, so `None` is only an
+    /// effective change when a floor had been set earlier.
+    pub fn apply_fec_config(&mut self, config: &yip_proto::control::FecConfig) {
+        match config.parity_floor_pct() {
+            Some(pct) => self.transport.set_fec_repair_ratio(f32::from(pct) / 100.0),
+            None => self.transport.clear_fec_repair_floor(),
+        }
     }
 
     /// Total count of FEC symbols produced and transmitted.
@@ -633,6 +976,11 @@ impl DataPlane {
         self.transport.fec_recovered_count()
     }
 
+    /// Total count of objects retransmitted in answer to a NACK.
+    pub fn arq_retransmit_count(&self) -> u64 {
+        self.arq_retx_count
+    }
+
     /// Total count of FEC objects dropped due to expiration or capacity eviction.
     pub fn fec_unrecoverable_count(&self) -> u64 {
         self.transport.fec_unrecoverable_count()
@@ -643,27 +991,451 @@ impl DataPlane {
         if num_shards > 1 {
             let _ = self.session.set_stride(shard_id as u64, num_shards as u64);
         }
+        self.shard = (shard_id, num_shards);
         self.transport.set_shard(shard_id, num_shards);
         self.detector.set_stride(num_shards as u64);
     }
 
-    /// Configure dedicated parallel worker pool threads for AEAD operations.
+    /// Keep what `old`, the previous epoch, knew of the peer's shards.
+    pub fn inherit_peer_shards(&mut self, old: &Self) {
+        self.peer_shards = old.peer_shards;
+    }
+
+    /// How many shards the peer sends from: what it said in this epoch's
+    /// `Capabilities`, else the count this epoch's replay state was sized for.
+    pub fn peer_shard_count(&self) -> Option<u8> {
+        self.caps.shards.or(self.replay_sized_for)
+    }
+
+    /// Give this epoch, before it opens anything, replay windows sized for a
+    /// peer that sends from `shards` shards (see `SharedReplay::for_peer_shards`).
+    /// `None`, a peer that never said, keeps the layout that suits any count.
+    pub fn size_replay_for_peer(&mut self, shards: Option<u8>) {
+        if let Some(count) = shards {
+            // Shared, the windows would be replaced here and not elsewhere:
+            // one counter could then be accepted once on each side.
+            debug_assert!(
+                !self.session.replay_is_shared(),
+                "replay windows are sized before they are shared"
+            );
+            self.session
+                .use_replay(yip_crypto::session::SharedReplay::for_peer_shards(count));
+            self.replay_sized_for = Some(count);
+        }
+    }
+
+    /// Whether the peer said a shard count other than the one this epoch's
+    /// replay state was sized for: a slow shard's packets would be dropped as
+    /// too old until a rekey sizes it again.
+    pub fn replay_mismatched(&self) -> bool {
+        matches!(
+            (self.replay_sized_for, self.caps.shards),
+            (Some(sized), Some(said)) if sized != said
+        )
+    }
+
+    /// Heap bytes of this epoch's replay windows.
+    pub fn replay_heap_bytes(&self) -> usize {
+        self.session.replay_heap_bytes()
+    }
+
+    /// As if the peer's `Capabilities` had said `shards`.
+    #[cfg(test)]
+    pub(crate) fn hear_peer_shards(&mut self, shards: u8) {
+        self.caps.shards = Some(shards);
+    }
+
+    /// Take over from the epoch a rekey supersedes. Keys change; the path and
+    /// the inner flows do not. The reorder buffer comes across with whatever
+    /// the old epoch holds behind a gap, so the new epoch's packets queue
+    /// behind it instead of overtaking it (TCP would take the overtaken window
+    /// for lost, #312), and the round-trip estimate comes across so holds and
+    /// protection are sized to the path from the first packet.
+    pub fn adopt_path_state(&mut self, old: &mut Self) {
+        self.inherit_peer_shards(old);
+        std::mem::swap(&mut self.reorder_buffer, &mut old.reorder_buffer);
+        self.rtt = old.rtt.for_new_counters();
+        self.transport.adopt_controllers_from(&old.transport);
+        self.gap_feedback_interval_ms = old.gap_feedback_interval_ms;
+        self.last_loss_seen_ms = old.last_loss_seen_ms;
+        old.reorder_passthrough = true;
+        self.held_for_previous = false;
+        self.set_held_for_previous(old.has_outstanding_repairs());
+    }
+
+    /// The tick of an epoch a rekey has superseded: only ask for repairs of
+    /// what it is still missing, so gaps it left behind get filled.
+    pub fn tick_feedback(&mut self, now_ms: u64) -> Option<&[yip_io::poll::EgressDatagram]> {
+        self.step_keys(now_ms);
+        if now_ms.saturating_sub(self.last_feedback_ms) >= self.gap_feedback_interval_ms
+            && self.detector.has_expired_pending(now_ms)
+            && self.emit_feedback_into_scratch(now_ms)
+        {
+            Some(&self.tick_scratch)
+        } else {
+            None
+        }
+    }
+
+    /// Whether this epoch still waits on repairs for something it has seen.
+    pub fn has_outstanding_repairs(&self) -> bool {
+        self.detector.has_outstanding()
+    }
+
+    /// See [`Self::held_for_previous`].
+    pub fn set_held_for_previous(&mut self, held: bool) {
+        if self.held_for_previous != held {
+            self.held_for_previous = held;
+            self.refresh_reorder_hold();
+        }
+    }
+
+    /// Place inner packets another epoch decoded (see [`Self::adopt_path_state`])
+    /// in this epoch's reorder buffer; returns what is now ready for the TUN.
+    pub fn reorder_inner(&mut self, pkts: Vec<Vec<u8>>, now_ms: u64) -> Vec<Vec<u8>> {
+        self.refresh_reorder_hold();
+        let mut out = Vec::with_capacity(pkts.len());
+        for pkt in &pkts {
+            self.reorder_buffer
+                .process(pkt, self.l2, now_ms, |p| out.push(p.to_vec()));
+        }
+        out
+    }
+
+    /// The type to send data under: steered when the peer has as many shards as
+    /// this node, so that each of its shards receives one of ours.
+    fn data_type(&self, now_ms: u64) -> PacketType {
+        match self.peer_shards {
+            Some((count, at))
+                if self.shard.1 > 1
+                    && usize::from(count) == self.shard.1
+                    && now_ms.saturating_sub(at) < PEER_SHARDS_TTL_MS =>
+            {
+                PacketType::SteeredData
+            }
+            _ => PacketType::Data,
+        }
+    }
+
+    /// Whether the peer steps its keys on the clock: it sent `Capabilities`
+    /// saying so under this epoch.
+    pub fn peer_ratchets(&self) -> bool {
+        self.caps.ratchets
+    }
+
+    /// When this epoch began, if it is current.
+    #[cfg(test)]
+    pub(crate) fn created_ms(&self) -> Option<u64> {
+        self.created_ms
+    }
+
+    /// Set when this epoch began, at `ms` on the clock every other timer
+    /// reads; its key steps count from here.
+    pub fn set_created_ms(&mut self, ms: u64) {
+        self.set_created_on_ratchet_clock(self.ratchet_clock(ms));
+    }
+
+    /// Set when this epoch began, on the clock its key steps follow: a time
+    /// [`Self::ratchet_clock`] gave.
+    pub(crate) fn set_created_on_ratchet_clock(&mut self, ms: u64) {
+        self.created_ms = Some(ms);
+        self.next_key_event = 0;
+    }
+
+    /// How long the system has spent suspended (see [`yip_io::clock`]). The
+    /// key steps alone count it.
+    pub fn set_clock_offset(&mut self, ms: u64) {
+        self.clock_offset_ms = ms;
+    }
+
+    /// `now_ms` on the clock the key steps follow: it runs on through a
+    /// suspend, as the peer's clock does.
+    pub(crate) fn ratchet_clock(&self, now_ms: u64) -> u64 {
+        now_ms.saturating_add(self.clock_offset_ms)
+    }
+
+    /// The step this epoch's keys are at by the clock: whole ratchet intervals
+    /// since it began. 0 unless the peer ratchets too.
+    ///
+    /// Only the local clock moves it, never anything a packet says: each step
+    /// costs a hash, so a step taken from the wire would be a way to burn CPU.
+    pub fn ratchet_step(&self, now_ms: u64) -> u64 {
+        if self.ratcheting() {
+            self.clock_step(now_ms).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// Whether both sides step this epoch's keys.
+    fn ratcheting(&self) -> bool {
+        self.ratchet_supported && self.caps.ratchets
+    }
+
+    /// This session's step interval: [`RATCHET_MS`], spread by `conn_tag` the
+    /// way the rekey interval is.
+    fn ratchet_interval(&self) -> u64 {
+        crate::epoch::rekey_interval_for(RATCHET_MS, self.conn_tag).max(1)
+    }
+
+    /// Whole intervals since this epoch began, whether or not the peer steps,
+    /// up to [`MAX_RATCHET_STEP`].
+    fn clock_step(&self, now_ms: u64) -> Option<u64> {
+        let created = self.created_ms?;
+        let step = self.ratchet_clock(now_ms).saturating_sub(created) / self.ratchet_interval();
+        Some(step.min(MAX_RATCHET_STEP))
+    }
+
+    /// When step `step` begins.
+    fn boundary(&self, step: u64) -> u64 {
+        let created = self.created_ms.unwrap_or(0);
+        created.saturating_add(step.saturating_mul(self.ratchet_interval()))
+    }
+
+    /// Whether a packet under the step after the receive key's may be opened:
+    /// within [`PHASE_GRACE_MS`] of that step's boundary, since the peer's
+    /// clock may run a little ahead. The control codec's receive step moves
+    /// with the session's, so this serves both.
+    pub(crate) fn allow_next(&self, now_ms: u64) -> bool {
+        self.ratcheting()
+            && self.created_ms.is_some()
+            && self
+                .boundary(self.session.recv_step().saturating_add(1))
+                .saturating_sub(self.ratchet_clock(now_ms))
+                <= PHASE_GRACE_MS
+    }
+
+    /// Step the data and control keys, both ways, to where the clock says,
+    /// and erase the receive keys of the step before once its grace is over.
+    pub(crate) fn step_keys(&mut self, now_ms: u64) {
+        let clock = self.ratchet_clock(now_ms);
+        if clock < self.next_key_event {
+            return;
+        }
+        let step = self.ratchet_step(now_ms);
+        // Only an epoch that steps keeps a deadline: one that starts to (its
+        // peer's capability learned) must not find a stale one in the way.
+        self.next_key_event = if self.ratcheting() && self.created_ms.is_some() {
+            let grace_end = self.boundary(step).saturating_add(PHASE_GRACE_MS);
+            if step > 0 && clock < grace_end {
+                grace_end
+            } else {
+                self.boundary(step.saturating_add(1))
+            }
+        } else {
+            0
+        };
+        if step > self.session.send_step() {
+            let prev_step = self.session.send_step();
+            self.prev_send_phase = prev_step & 1 == 1;
+            self.prev_send_step_from = self.send_step_from;
+            // Only retain the immediately preceding step's cipher; if the clock
+            // jumped >= 2 steps, the old cipher is already stale.
+            self.prev_send_cipher = if step == prev_step + 1 && self.retx.has_plaintext() {
+                Some(Arc::clone(&self.send_cipher))
+            } else {
+                None
+            };
+            self.session.advance_send_to(step);
+            self.ctrl_codec.advance_send_to(step);
+            self.send_step_from = self.session.send_counter();
+            let mut key = *self.session.send_key();
+            let cipher = ChaCha20Poly1305Cipher::new(key);
+            key.zeroize();
+            self.send_cipher = Arc::new(cipher);
+            // Copies of the first keys, kept only to give a new epoch to the
+            // other shards, go with them.
+            self.raw_send_key.zeroize();
+            self.raw_recv_key.zeroize();
+        }
+        if step > self.session.recv_step() {
+            self.session.advance_recv_to(step);
+            let mut key = *self.session.recv_key();
+            let cipher = ChaCha20Poly1305Cipher::new(key);
+            key.zeroize();
+            self.recv_cipher = Arc::new(cipher);
+            // See [`FallbackCipher`]: it goes once the receive step moves.
+            self.fallback_cipher = None;
+        }
+        // Does nothing unless `step` is ahead.
+        self.ctrl_codec.advance_recv_to(step);
+        // At step 0 there is no step before, and so nothing to erase.
+        if self.ratchet_clock(now_ms) >= self.boundary(step).saturating_add(PHASE_GRACE_MS) {
+            self.session.drop_previous_recv();
+            self.ctrl_codec.drop_previous_recv();
+            self.prev_send_cipher = None;
+        }
+    }
+
+    /// The wire counter of `counter`, sent earlier from this shard: with the
+    /// phase of the step it was sealed under, which may be the one before.
+    fn sent_wire_counter(&self, counter: u64) -> u64 {
+        let phase = if counter >= self.send_step_from {
+            self.session.send_step() & 1 == 1
+        } else {
+            self.prev_send_phase
+        };
+        if phase {
+            counter | PHASE_BIT
+        } else {
+            counter
+        }
+    }
+
+    /// The step to try a packet under that failed under the current key,
+    /// while the peer is not known to step its keys: it may step them and
+    /// its `Capabilities` were lost. Only a step the clock allows, with the
+    /// packet's phase: the one the clock gives, or within [`PHASE_GRACE_MS`]
+    /// of a boundary the one on the side the phase points to.
+    fn fallback_step(&self, now_ms: u64, phase: bool) -> Option<u64> {
+        if !self.ratchet_supported || self.caps.ratchets {
+            return None;
+        }
+        let k = self.clock_step(now_ms)?;
+        let since = self.ratchet_clock(now_ms).saturating_sub(self.boundary(k));
+        let step = if (k & 1 == 1) == phase {
+            k
+        } else if since < PHASE_GRACE_MS {
+            k.checked_sub(1)?
+        } else if self.ratchet_interval().saturating_sub(since) <= PHASE_GRACE_MS {
+            k + 1
+        } else {
+            return None;
+        };
+        (step > self.session.recv_step()).then_some(step)
+    }
+
+    /// A packet opened under a stepped key: the peer steps its keys, and so
+    /// has our `Capabilities`. Step now, tell the peer we have its, and the
+    /// other shards that it steps.
+    ///
+    /// `step` is the one the packet opened under: the keys go there first,
+    /// so that when the clock is one on, that step's key stays as the
+    /// previous one for the rest of its packets.
+    fn learn_peer_ratchets(&mut self, counter: u64, step: u64, now_ms: u64) {
+        self.caps.ratchets = true;
+        self.caps.acked = true;
+        self.caps_reply_due = true;
+        if self.session.stride() > 1 {
+            self.caps_learned_at = Some(counter);
+        }
+        let to = step.min(self.ratchet_step(now_ms));
+        self.session.advance_recv_to(to);
+        self.ctrl_codec.advance_recv_to(to);
+        // No fallback from here on: its key goes.
+        self.fallback_cipher = None;
+        self.step_keys(now_ms);
+    }
+
+    /// Note how a packet that reached the AEAD went: one that opened starts
+    /// the failure count again.
+    fn record_open(&mut self, opened: &Opened) {
+        self.last_open = match opened {
+            Opened::Current | Opened::Stepped(_) => {
+                self.open_failures.opened();
+                Some(true)
+            }
+            Opened::Failed => Some(false),
+            Opened::No => None,
+        };
+    }
+
+    /// Whether the last packet [`Self::on_udp_datagram`] took opened.
+    pub(crate) fn last_opened(&self) -> bool {
+        self.last_open == Some(true)
+    }
+
+    /// The last packet [`Self::on_udp_datagram`] took failed to open here and
+    /// under no other epoch of the peer's: count it. Whether this epoch's
+    /// step clock now looks out of line with the peer's, which only a new
+    /// handshake mends: [`DESYNC_FAILURES`] such packets over at least
+    /// [`DESYNC_SPAN_MS`], none opening between, in an epoch that steps its
+    /// keys. It asks on each later failure until [`Self::desync_rekey_granted`].
+    pub(crate) fn count_failed_open(&mut self, now_ms: u64) -> bool {
+        self.last_open == Some(false) && self.ratcheting() && self.open_failures.fail(now_ms)
+    }
+
+    /// The new handshake [`Self::count_failed_open`] asked for was granted:
+    /// this epoch asks no more.
+    pub(crate) fn desync_rekey_granted(&mut self) {
+        self.open_failures.granted();
+    }
+
+    /// Whether the peer has received this epoch's `Capabilities`.
+    pub fn peer_acked(&self) -> bool {
+        self.caps.acked
+    }
+
+    /// Mark this epoch as past the `Capabilities` exchange with a peer that
+    /// ratchets, so that its ticks carry only what a test is about.
+    #[cfg(test)]
+    pub(crate) fn settle_capabilities(&mut self) {
+        self.caps = PeerCapabilities {
+            ratchets: true,
+            acked: true,
+            shards: self.caps.shards,
+        };
+    }
+
+    /// Off stands in for an older peer: it never sends `Capabilities` and
+    /// ignores the peer's.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "emulates an older peer in tests")
+    )]
+    pub fn set_ratchet_supported(&mut self, supported: bool) {
+        self.ratchet_supported = supported;
+    }
+
+    /// Whether this shard should send `Capabilities`: in reply to the peer's,
+    /// or unprompted on this epoch's first tick and then at most
+    /// [`CAPS_RESENDS`] more times, one per [`IDLE_KEEPALIVE_MS`], until the
+    /// peer says it has ours. While idle, only in place of a keepalive that is
+    /// due, so that an idle session sends nothing more than it did.
+    fn capabilities_due(&self, now_ms: u64) -> bool {
+        self.shard.0 == 0
+            && self.ratchet_supported
+            && (self.caps_reply_due || self.capabilities_resend_due(now_ms))
+            && (self.is_active(now_ms) || self.keepalive_due(now_ms))
+    }
+
+    /// Whether an idle session's keepalive is due.
+    fn keepalive_due(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.last_feedback_ms) >= self.keepalive_interval_ms
+    }
+
+    fn capabilities_resend_due(&self, now_ms: u64) -> bool {
+        !self.caps.acked
+            && self.caps_sends <= CAPS_RESENDS
+            && self
+                .caps_sent_ms
+                .is_none_or(|at| now_ms.saturating_sub(at) >= self.keepalive_interval_ms)
+    }
+
+    /// Whether this shard should tell the peer how many there are.
+    fn shards_due(&self, now_ms: u64) -> bool {
+        let (id, count) = self.shard;
+        id == 0
+            && count > 1
+            && self
+                .shards_sent_ms
+                .is_none_or(|at| now_ms.saturating_sub(at) >= SHARDS_INTERVAL_MS)
+    }
+
+    /// Configure dedicated worker threads for sealing outbound packets.
+    ///
+    /// Inbound packets are opened inline: each must be opened before it can be
+    /// delivered, so handing one to another thread and waiting only adds the cost
+    /// of the hand-off.
     pub fn set_crypto_workers(&mut self, workers: usize) {
         self.crypto_workers = workers;
         if let Some(pool) = self.outbound_pool.take() {
-            pool.shutdown();
-        }
-        if let Some(pool) = self.inbound_pool.take() {
             pool.shutdown();
         }
         if workers > 0 {
             self.outbound_pool = Some(OutboundCryptoPool::new(
                 workers,
                 self.session.send_counter(),
-            ));
-            self.inbound_pool = Some(InboundCryptoPool::new(
-                workers,
-                self.session.replay_latest(),
             ));
         }
     }
@@ -685,6 +1457,152 @@ impl DataPlane {
         now_ms: u64,
         out: &mut Vec<yip_io::poll::EgressDatagram>,
     ) {
+        let before = out.len();
+        self.seal_and_frame(inner, now_ms, out);
+        let symbols = u32::try_from(out.len().saturating_sub(before)).unwrap_or(u32::MAX);
+        self.retx_budget = self
+            .retx_budget
+            .saturating_add(symbols.saturating_mul(RETX_EARN_PER_SYMBOL))
+            .min(RETX_BUDGET_MAX);
+    }
+
+    /// Pipeline-mode outbound planner: performs all stateful per-packet work
+    /// (key stepping, MAC learning, SYN MSS clamping, flow classification,
+    /// counter reservation, RTT tracking, FEC planning, `sent_log`, and ARQ
+    /// `retx` buffering), returning an [`OutboundWorkItem`] for a worker thread
+    /// to AEAD-seal, FEC-encode, and wire-frame.
+    pub fn prepare_outbound_item(
+        &mut self,
+        inner: &[u8],
+        buf_idx: usize,
+        now_ms: u64,
+    ) -> Option<crate::pipeline_work::OutboundWorkItem> {
+        self.step_keys(now_ms);
+        if !inner.is_empty() {
+            self.last_traffic_ms = now_ms;
+            self.note_data();
+        }
+        let data_type = self.data_type(now_ms) as u8;
+        if self.l2 {
+            if let Some(src_mac) = source_mac_from_ethernet_frame(inner) {
+                self.mac_table
+                    .learn(src_mac, LOCAL_TAP_PEER_ID, LearnOrigin::LocalTap, now_ms);
+            }
+        }
+
+        let clamped_syn = if !self.l2 {
+            let effective = self.pmtu.clamp_syn(inner, &mut self.syn_clamp_buf);
+            if effective.as_ptr() == self.syn_clamp_buf.as_ptr() {
+                Some(self.syn_clamp_buf.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let pt_len = clamped_syn.as_ref().map_or(inner.len(), Vec::len);
+        let effective_inner = clamped_syn.as_deref().unwrap_or(inner);
+
+        let counter = self.session.reserve_counters(1).ok()?;
+        self.rtt.on_send(counter, now_ms);
+        let wire_counter = self.session.wire_counter(counter);
+        let class = self.transport.classify(effective_inner, self.l2, now_ms);
+        let ct_len = pt_len.saturating_add(16);
+        let (object_id, repair, params) = self.transport.plan_encode_with_class(ct_len, class);
+        let source_symbols = ct_len.div_ceil(usize::from(params.symbol_size)).max(1);
+        let total_symbols = source_symbols.saturating_add(repair as usize);
+
+        let pkt_wire_len = u16::try_from(ct_len).unwrap_or(u16::MAX);
+        self.sent_log.insert(counter, class, pkt_wire_len);
+        if class == FlowClass::Bulk && repair == 0 {
+            self.sent_log.mark_bare(counter);
+        }
+
+        // Keep ARQ retx populated during connection startup (first 1024 packets),
+        // when proactive repair is active, or whenever any loss was seen in the
+        // last 10 s; skip the per-packet copy on sustained 0%-loss gigabit flows
+        // to unblock the serialized `Ordered` thread.
+        const CLEAN_RETX_WARMUP_PACKETS: u64 = 1024;
+        const CLEAN_RETX_COOLDOWN_MS: u64 = 10_000;
+        let buffer_retx = class.params().arq
+            && (counter < CLEAN_RETX_WARMUP_PACKETS
+                || repair > 0
+                || self
+                    .last_loss_seen_ms
+                    .is_some_and(|t| now_ms.saturating_sub(t) <= CLEAN_RETX_COOLDOWN_MS));
+        if buffer_retx {
+            let mut buf = self
+                .retx_buf_pool
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(ct_len));
+            buf.clear();
+            buf.extend_from_slice(effective_inner);
+            if let Some(mut recycled) = self
+                .retx
+                .put_plaintext(counter, buf, class, object_id, now_ms)
+            {
+                recycled.clear();
+                if self.retx_buf_pool.len() < 512 {
+                    self.retx_buf_pool.push(recycled);
+                }
+            }
+        }
+
+        let sym_count = u32::try_from(total_symbols).unwrap_or(u32::MAX);
+        self.retx_budget = self
+            .retx_budget
+            .saturating_add(sym_count.saturating_mul(RETX_EARN_PER_SYMBOL))
+            .min(RETX_BUDGET_MAX);
+
+        Some(crate::pipeline_work::OutboundWorkItem {
+            buf_idx,
+            pt_len,
+            clamped_syn,
+            wire_counter,
+            dst: self.peer_addr,
+            conn_tag: self.conn_tag,
+            data_type,
+            class,
+            object_id,
+            repair,
+            params,
+            codec: self.codec,
+            cipher: Arc::clone(&self.send_cipher),
+        })
+    }
+
+    /// Snapshot of keys and symbol sizes needed by inbound pipeline workers.
+    pub fn inbound_worker_keys(&self) -> (Codec, Arc<ChaCha20Poly1305Cipher>, bool, [u16; 4]) {
+        let current_phase = self.session.recv_step() & 1 == 1;
+        let sizes = [
+            self.transport.params_for(FlowClass::Realtime).symbol_size,
+            self.transport.params_for(FlowClass::Ack).symbol_size,
+            self.transport.params_for(FlowClass::Default).symbol_size,
+            self.transport.params_for(FlowClass::Bulk).symbol_size,
+        ];
+        (
+            self.codec,
+            Arc::clone(&self.recv_cipher),
+            current_phase,
+            sizes,
+        )
+    }
+
+    fn seal_and_frame(
+        &mut self,
+        inner: &[u8],
+        now_ms: u64,
+        out: &mut Vec<yip_io::poll::EgressDatagram>,
+    ) {
+        self.step_keys(now_ms);
+        // An empty payload (the frame a rekey sends to confirm its new
+        // epoch) carries nothing, so it is neither traffic (#393) nor data
+        // that would make the new epoch due for a rekey (#390).
+        if !inner.is_empty() {
+            self.last_traffic_ms = now_ms;
+            self.note_data();
+        }
+        let data_type = self.data_type(now_ms);
         if self.l2 {
             if let Some(src_mac) = source_mac_from_ethernet_frame(inner) {
                 self.mac_table
@@ -698,95 +1616,41 @@ impl DataPlane {
             inner
         };
 
-        if let Some(ref mut pool) = self.outbound_pool {
+        let inner_len = effective_inner.len();
+        if self.outbound_pool.is_some() && inner_len.saturating_add(16) <= MAX_OUTBOUND_LEN {
             let class = self.transport.classify(effective_inner, self.l2, now_ms);
             let counter = match self.session.reserve_counters(1) {
                 Ok(c) => c,
                 Err(_) => return,
             };
-            let inner_len = effective_inner.len();
-            if inner_len.saturating_add(16) <= MAX_OUTBOUND_LEN {
-                let mut task = EncryptTask {
-                    peer_id: 0,
-                    seq: 0,
-                    counter,
-                    dst: self.peer_addr,
-                    fate: 0,
-                    conn_tag: self.conn_tag,
-                    cipher: Arc::clone(&self.send_cipher),
-                    class,
-                    len: inner_len,
-                    payload: [0u8; MAX_OUTBOUND_LEN],
-                };
-                task.payload[..inner_len].copy_from_slice(effective_inner);
-                if pool.dispatch_encrypt(task).is_ok() {
-                    let transport = &mut self.transport;
-                    let sent_log = &mut self.sent_log;
-                    let retx = &mut self.retx;
-                    let retx_buf_pool = &mut self.retx_buf_pool;
-                    let egress_pool = &mut self.egress_pool;
-                    let wire_payload_scratch = &mut self.wire_payload_scratch;
-                    let codec = &self.codec;
-                    let conn_tag = self.conn_tag;
-                    let peer_addr = self.peer_addr;
-
-                    pool.drain_completed(|dg| {
-                        frame_symbols_with_class_into(
-                            transport,
-                            sent_log,
-                            retx,
-                            retx_buf_pool,
-                            egress_pool,
-                            wire_payload_scratch,
-                            codec,
-                            conn_tag,
-                            peer_addr,
-                            dg.counter,
-                            &dg.bytes[..dg.len],
-                            dg.class,
-                            now_ms,
-                            out,
-                        );
-                    });
-
-                    if out.is_empty() {
-                        let spin_start = std::time::Instant::now();
-                        let mut spins = 0;
-                        while out.is_empty()
-                            && spin_start.elapsed() < std::time::Duration::from_millis(100)
-                        {
-                            pool.drain_completed(|dg| {
-                                frame_symbols_with_class_into(
-                                    transport,
-                                    sent_log,
-                                    retx,
-                                    retx_buf_pool,
-                                    egress_pool,
-                                    wire_payload_scratch,
-                                    codec,
-                                    conn_tag,
-                                    peer_addr,
-                                    dg.counter,
-                                    &dg.bytes[..dg.len],
-                                    dg.class,
-                                    now_ms,
-                                    out,
-                                );
-                            });
-                            if !out.is_empty() {
-                                break;
-                            }
-                            if spins < 1000 {
-                                std::hint::spin_loop();
-                                spins += 1;
-                            } else {
-                                std::thread::yield_now();
-                            }
-                        }
-                    }
-                    return;
+            self.rtt.on_send(counter, now_ms);
+            // The task carries the step's cipher and the counter's phase, so
+            // a step taken while it is in flight does not change them.
+            let mut task = EncryptTask {
+                peer_id: 0,
+                seq: 0,
+                counter: self.session.wire_counter(counter),
+                dst: self.peer_addr,
+                fate: 0,
+                conn_tag: self.conn_tag,
+                cipher: Arc::clone(&self.send_cipher),
+                class,
+                len: inner_len,
+                payload: [0u8; MAX_OUTBOUND_LEN],
+            };
+            task.payload[..inner_len].copy_from_slice(effective_inner);
+            // The counter is spent, so the packet must go through the pool; if that
+            // is full, collect finished packets to make room.
+            while let Some(pool) = self.outbound_pool.as_mut() {
+                match pool.dispatch_encrypt(task) {
+                    Ok(()) => break,
+                    Err(rejected) => task = rejected,
                 }
+                self.collect_sealed(now_ms, out);
+                std::thread::yield_now();
             }
+            self.collect_sealed(now_ms, out);
+            return;
         }
 
         // ── 1. Seal (no-alloc: writes into the reused `seal_buf`) ──────────────
@@ -794,6 +1658,8 @@ impl DataPlane {
             Ok(c) => c,
             Err(_) => return,
         };
+        self.rtt.on_send(counter, now_ms);
+        let wire_counter = self.session.wire_counter(counter);
         frame_symbols_into(
             &mut self.transport,
             &mut self.sent_log,
@@ -805,12 +1671,68 @@ impl DataPlane {
             self.conn_tag,
             self.l2,
             self.peer_addr,
-            counter,
+            data_type,
+            wire_counter,
             &self.seal_buf,
             effective_inner,
             now_ms,
             out,
         );
+    }
+
+    /// Frame every packet the outbound crypto pool has finished, in order.
+    fn collect_sealed(&mut self, now_ms: u64, out: &mut Vec<yip_io::poll::EgressDatagram>) {
+        let data_type = self.data_type(now_ms);
+        let Some(ref mut pool) = self.outbound_pool else {
+            return;
+        };
+        let transport = &mut self.transport;
+        let sent_log = &mut self.sent_log;
+        let retx = &mut self.retx;
+        let retx_buf_pool = &mut self.retx_buf_pool;
+        let egress_pool = &mut self.egress_pool;
+        let wire_payload_scratch = &mut self.wire_payload_scratch;
+        let codec = &self.codec;
+        let conn_tag = self.conn_tag;
+        let peer_addr = self.peer_addr;
+        pool.drain_completed(|dg| {
+            frame_symbols_with_class_into(
+                transport,
+                sent_log,
+                retx,
+                retx_buf_pool,
+                egress_pool,
+                wire_payload_scratch,
+                codec,
+                conn_tag,
+                peer_addr,
+                data_type,
+                // The wire counter the pool sealed under.
+                dg.counter,
+                &dg.bytes[..dg.len],
+                dg.class,
+                now_ms,
+                out,
+            );
+        });
+    }
+
+    /// End of a TUN burst: wait for the outbound crypto pool to finish what was
+    /// handed to it, and frame it. Nothing else would send a burst's last packets
+    /// until the next burst arrives.
+    pub fn finish_tun(&mut self, now_ms: u64, out: &mut Vec<yip_io::poll::EgressDatagram>) {
+        let start = std::time::Instant::now();
+        while self
+            .outbound_pool
+            .as_ref()
+            .is_some_and(|pool| pool.in_flight() > 0)
+        {
+            self.collect_sealed(now_ms, out);
+            if start.elapsed() > MAX_SEAL_WAIT {
+                return;
+            }
+            std::thread::yield_now();
+        }
     }
 
     /// Recycle flushed datagram buffers back into the pool to preserve capacities.
@@ -836,6 +1758,7 @@ impl DataPlane {
         let mut out = std::mem::take(&mut self.egress_scratch);
         self.recycle(&mut out);
         self.on_tun_into(inner, now_ms, &mut out);
+        self.finish_tun(now_ms, &mut out);
         self.egress_scratch = out;
         &self.egress_scratch
     }
@@ -845,6 +1768,134 @@ impl DataPlane {
     /// The `Outcome` borrows internal reused buffers; the caller must consume
     /// them before making the next `&mut self` call.
     ///
+    /// Read-only replay-window check (used before committing via `on_preopened_single_symbol`).
+    pub(crate) fn check_replay(&self, counter: u64) -> bool {
+        self.session.check_replay(counter)
+    }
+
+    /// Deliver a single-symbol (`K == 1`) data packet that was already
+    /// deframed and AEAD-opened on a pipeline worker thread.
+    pub fn on_preopened_single_symbol<'a>(
+        &'a mut self,
+        counter: u64,
+        class: FlowClass,
+        plaintext: &'a [u8],
+        now_ms: u64,
+    ) -> Outcome<'a> {
+        self.last_open = None;
+        self.step_keys(now_ms);
+        if !self.session.try_commit_replay(counter) {
+            return Outcome::None;
+        }
+        self.record_open(&Opened::Current);
+        self.detector.on_seen(counter, now_ms);
+        self.detector.on_delivered(counter);
+        let (has_fb, single_is_inner) =
+            self.process_opened_plaintext_slice(plaintext, class, now_ms);
+        if single_is_inner {
+            return if has_fb {
+                Outcome::TunWriteThenSend(plaintext, &self.tick_scratch)
+            } else {
+                Outcome::TunWrite(plaintext)
+            };
+        }
+        self.tun_outcome(has_fb)
+    }
+
+    fn deliver_opened_plaintext(&mut self, class: FlowClass, now_ms: u64) -> Outcome<'_> {
+        let mut scratch = std::mem::take(&mut self.inner_scratch);
+        let (has_fb, single_is_inner) =
+            self.process_opened_plaintext_slice(&scratch, class, now_ms);
+        if single_is_inner {
+            self.inner_scratch = scratch;
+            return if has_fb {
+                Outcome::TunWriteThenSend(&self.inner_scratch, &self.tick_scratch)
+            } else {
+                Outcome::TunWrite(&self.inner_scratch)
+            };
+        }
+        scratch.clear();
+        self.inner_scratch = scratch;
+        self.tun_outcome(has_fb)
+    }
+
+    fn process_opened_plaintext_slice(
+        &mut self,
+        inner: &[u8],
+        class: FlowClass,
+        now_ms: u64,
+    ) -> (bool, bool) {
+        if !inner.is_empty() {
+            self.last_traffic_ms = now_ms;
+            self.note_data();
+        }
+        self.transport.observe_ingress(inner, self.l2, now_ms);
+
+        if self.l2 {
+            if let Some(src_mac) = source_mac_from_ethernet_frame(inner) {
+                self.mac_table
+                    .learn(src_mac, SINGLE_REMOTE_PEER_ID, LearnOrigin::Peer, now_ms);
+            }
+        }
+
+        self.refresh_reorder_hold();
+        self.tun_drained_count = 0;
+        let mut single_is_inner = false;
+        if self.reorder_passthrough {
+            single_is_inner = true;
+            self.tun_drained_count = 1;
+        } else {
+            warm_drained(&mut self.tun_drained);
+            let l2 = self.l2;
+            let tun_drained = &mut self.tun_drained;
+            let tun_drained_count = &mut self.tun_drained_count;
+            let emit = |pkt: &[u8]| {
+                if *tun_drained_count == 0 && std::ptr::eq(pkt, inner) {
+                    single_is_inner = true;
+                    *tun_drained_count = 1;
+                    return;
+                }
+                if single_is_inner {
+                    if !tun_drained.is_empty() {
+                        tun_drained[0].clear();
+                        tun_drained[0].extend_from_slice(inner);
+                    } else {
+                        tun_drained.push(inner.to_vec());
+                    }
+                    single_is_inner = false;
+                }
+                if *tun_drained_count < tun_drained.len() {
+                    tun_drained[*tun_drained_count].clear();
+                    tun_drained[*tun_drained_count].extend_from_slice(pkt);
+                } else {
+                    tun_drained.push(pkt.to_vec());
+                }
+                *tun_drained_count += 1;
+            };
+            self.reorder_buffer.process(inner, l2, now_ms, emit);
+        }
+
+        let has_fb = (class == FlowClass::Bulk || class == FlowClass::Default)
+            && now_ms.saturating_sub(self.last_feedback_ms) >= self.gap_feedback_interval_ms
+            && self.detector.has_expired_pending(now_ms)
+            && self.emit_feedback_into_scratch(now_ms);
+        (has_fb, single_is_inner)
+    }
+
+    fn tun_outcome(&self, has_fb: bool) -> Outcome<'_> {
+        match (self.tun_drained_count, has_fb) {
+            (0, true) => Outcome::Send(&self.tick_scratch),
+            (0, false) => Outcome::None,
+            (1, true) => Outcome::TunWriteThenSend(&self.tun_drained[0], &self.tick_scratch),
+            (1, false) => Outcome::TunWrite(&self.tun_drained[0]),
+            (_, true) => Outcome::TunWriteBatchThenSend(
+                &self.tun_drained[..self.tun_drained_count],
+                &self.tick_scratch,
+            ),
+            (_, false) => Outcome::TunWriteBatch(&self.tun_drained[..self.tun_drained_count]),
+        }
+    }
+
     /// # Data path (`dg[0] == PacketType::Data`)
     ///
     /// Deframes → parses symbol → updates detector → FEC-decodes →
@@ -856,12 +1907,15 @@ impl DataPlane {
     /// decodes `LossReport` → per-class `observe_loss` → ARQ retransmit
     /// for eligible NACKed counters → `Send`.
     pub fn on_udp_datagram(&mut self, dg: &[u8], now_ms: u64) -> Outcome<'_> {
+        self.last_open = None;
         if dg.is_empty() {
             return Outcome::None;
         }
+        // A packet may arrive past a boundary before the next tick.
+        self.step_keys(now_ms);
 
         match dg[0] {
-            b if b == PacketType::Data as u8 => {
+            b if b == PacketType::Data as u8 || b == PacketType::SteeredData as u8 => {
                 let wire = &dg[1..];
 
                 // Deframe (auth + header-deprotect). On failure, drop the packet.
@@ -876,7 +1930,7 @@ impl DataPlane {
                 };
 
                 // Parse the FEC symbol + counter + class out of the frame.
-                let (sym, counter, class) = match wire_glue::frame_ref_to_symbol(&frame) {
+                let (sym, wire_counter, class) = match wire_glue::frame_ref_to_symbol(&frame) {
                     Some(t) => t,
                     None => {
                         self.counters
@@ -886,21 +1940,28 @@ impl DataPlane {
                     }
                 };
 
+                // Only the AEAD nonce carries the phase; everything else
+                // keeps the plain counter.
+                let (counter, phase) = split_wire_counter(wire_counter);
                 if !self.session.check_replay(counter) {
                     return Outcome::None;
                 }
+                let allow_next = self.allow_next(now_ms);
+                let fallback = self.fallback_step(now_ms, phase);
 
                 // Notify the loss detector that we saw this counter.
                 self.detector.on_seen(counter, now_ms);
 
                 // Feed the symbol to the FEC reassembler; continue until an object decodes.
-                let ciphertext = match self.transport.decode_borrowed(counter, &sym, class, now_ms)
+                let ciphertext = match self
+                    .transport
+                    .decode_zero_copy(counter, &sym, class, now_ms)
                 {
                     Some(ct) => ct,
                     None => {
                         if (class == FlowClass::Bulk || class == FlowClass::Default)
                             && now_ms.saturating_sub(self.last_feedback_ms)
-                                >= MIN_GAP_FEEDBACK_INTERVAL_MS
+                                >= self.gap_feedback_interval_ms
                             && self.detector.has_expired_pending(now_ms)
                             && self.emit_feedback_into_scratch(now_ms)
                         {
@@ -914,140 +1975,46 @@ impl DataPlane {
                 self.detector.on_delivered(counter);
 
                 // Open the AEAD ciphertext directly into inner_scratch.
-                if let Some(ref mut pool) = self.inbound_pool {
-                    if !self.session.check_replay(counter) {
-                        return Outcome::None;
+                self.inner_scratch.clear();
+                let opened = match self.session.open_phased_into(
+                    counter,
+                    phase,
+                    ciphertext,
+                    allow_next,
+                    &mut self.inner_scratch,
+                ) {
+                    Ok(()) => Opened::Current,
+                    Err(yip_crypto::CryptoError::Decrypt) => {
+                        fallback.map_or(Opened::Failed, |step| {
+                            open_at_step(
+                                &mut self.session,
+                                &mut self.fallback_cipher,
+                                step,
+                                counter,
+                                phase,
+                                ciphertext,
+                                &mut self.inner_scratch,
+                            )
+                        })
                     }
-                    let ct_len = ciphertext.len();
-                    if ct_len <= MAX_INBOUND_LEN {
-                        let mut task = DecryptTask {
-                            peer_id: 0,
-                            counter,
-                            cipher: Arc::clone(&self.recv_cipher),
-                            len: ct_len,
-                            ciphertext: [0u8; MAX_INBOUND_LEN],
-                        };
-                        task.ciphertext[..ct_len].copy_from_slice(ciphertext);
-                        let mut success = false;
-                        if pool.dispatch_decrypt(task).is_ok() {
-                            let mut target_plain: Option<[u8; MAX_INBOUND_LEN]> = None;
-                            let mut target_len = 0;
-                            let spin_start = std::time::Instant::now();
-                            let mut spins = 0;
-                            while target_plain.is_none()
-                                && spin_start.elapsed() < std::time::Duration::from_millis(100)
-                            {
-                                pool.drain_completed(|pkt| {
-                                    if pkt.counter == counter && pkt.success {
-                                        target_plain = Some(pkt.plain);
-                                        target_len = pkt.len;
-                                    }
-                                });
-                                if target_plain.is_some() {
-                                    break;
-                                }
-                                if spins < 1000 {
-                                    std::hint::spin_loop();
-                                    spins += 1;
-                                } else {
-                                    std::thread::yield_now();
-                                }
-                            }
-
-                            if let Some(plain_buf) = target_plain {
-                                self.session.commit_replay(counter);
-                                self.inner_scratch.clear();
-                                self.inner_scratch
-                                    .extend_from_slice(&plain_buf[..target_len]);
-                                success = true;
-                            }
-                        }
-                        if !success {
-                            self.counters
-                                .ingress_open_errors
-                                .fetch_add(1, Ordering::Relaxed);
-                            return Outcome::None;
-                        }
-                    } else {
-                        self.inner_scratch.clear();
-                        if self
-                            .session
-                            .open_into(counter, ciphertext, &mut self.inner_scratch)
-                            .is_err()
-                        {
-                            self.counters
-                                .ingress_open_errors
-                                .fetch_add(1, Ordering::Relaxed);
-                            return Outcome::None;
-                        }
-                    }
-                } else {
-                    self.inner_scratch.clear();
-                    if self
-                        .session
-                        .open_into(counter, ciphertext, &mut self.inner_scratch)
-                        .is_err()
-                    {
+                    Err(_) => Opened::No,
+                };
+                self.record_open(&opened);
+                match opened {
+                    Opened::No | Opened::Failed => {
                         self.counters
                             .ingress_open_errors
                             .fetch_add(1, Ordering::Relaxed);
                         return Outcome::None;
                     }
+                    Opened::Stepped(step) => self.learn_peer_ratchets(counter, step, now_ms),
+                    Opened::Current => {}
                 }
 
-                self.transport
-                    .observe_ingress(&self.inner_scratch, self.l2, now_ms);
-
-                if self.l2 {
-                    if let Some(src_mac) = source_mac_from_ethernet_frame(&self.inner_scratch) {
-                        self.mac_table.learn(
-                            src_mac,
-                            SINGLE_REMOTE_PEER_ID,
-                            LearnOrigin::Peer,
-                            now_ms,
-                        );
-                    }
-                }
-
-                self.tun_drained_count = 0;
-                let inner = &self.inner_scratch;
-                let l2 = self.l2;
-                let tun_drained = &mut self.tun_drained;
-                let tun_drained_count = &mut self.tun_drained_count;
-                self.reorder_buffer.process(inner, l2, now_ms, |pkt| {
-                    if *tun_drained_count < tun_drained.len() {
-                        tun_drained[*tun_drained_count].clear();
-                        tun_drained[*tun_drained_count].extend_from_slice(pkt);
-                    } else {
-                        tun_drained.push(pkt.to_vec());
-                    }
-                    *tun_drained_count += 1;
-                });
-
-                let has_fb = if (class == FlowClass::Bulk || class == FlowClass::Default)
-                    && now_ms.saturating_sub(self.last_feedback_ms) >= MIN_GAP_FEEDBACK_INTERVAL_MS
-                    && self.detector.has_expired_pending(now_ms)
-                {
-                    self.emit_feedback_into_scratch(now_ms)
-                } else {
-                    false
-                };
-
-                match (self.tun_drained_count, has_fb) {
-                    (0, true) => Outcome::Send(&self.tick_scratch),
-                    (0, false) => Outcome::None,
-                    (1, true) => {
-                        Outcome::TunWriteThenSend(&self.tun_drained[0], &self.tick_scratch)
-                    }
-                    (1, false) => Outcome::TunWrite(&self.tun_drained[0]),
-                    (_, true) => Outcome::TunWriteBatchThenSend(
-                        &self.tun_drained[..self.tun_drained_count],
-                        &self.tick_scratch,
-                    ),
-                    (_, false) => {
-                        Outcome::TunWriteBatch(&self.tun_drained[..self.tun_drained_count])
-                    }
-                }
+                // Traffic is a delivered, non-empty inner packet: a rekey's
+                // empty confirm frame is not (#393), and symbols still
+                // waiting on FEC are covered by `detector.has_outstanding`.
+                self.deliver_opened_plaintext(class, now_ms)
             }
 
             b if b == PacketType::Control as u8 => {
@@ -1059,329 +2026,539 @@ impl DataPlane {
                         .fetch_add(1, Ordering::Relaxed);
                     return Outcome::None;
                 }
-                let counter = u64::from_be_bytes(dg[1..9].try_into().expect("exactly 8 bytes"));
+                let wire_counter =
+                    u64::from_be_bytes(dg[1..9].try_into().expect("exactly 8 bytes"));
+                let (counter, phase) = split_wire_counter(wire_counter);
                 let ct = &dg[9..];
 
                 // Decrypt the control payload FIRST — authenticate before any
                 // side-effect. A forged packet with a bogus counter must not
                 // poison the loss detector's high_counter.
                 self.control_scratch.clear();
-                if self
-                    .session
-                    .open_into(counter, ct, &mut self.control_scratch)
-                    .is_err()
-                {
-                    self.counters
-                        .ingress_open_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Outcome::None;
+                let allow_next = self.allow_next(now_ms);
+                let opened = match self.session.open_phased_into(
+                    counter,
+                    phase,
+                    ct,
+                    allow_next,
+                    &mut self.control_scratch,
+                ) {
+                    Ok(()) => Opened::Current,
+                    Err(yip_crypto::CryptoError::Decrypt) => self
+                        .fallback_step(now_ms, phase)
+                        .map_or(Opened::Failed, |step| {
+                            open_at_step(
+                                &mut self.session,
+                                &mut self.fallback_cipher,
+                                step,
+                                counter,
+                                phase,
+                                ct,
+                                &mut self.control_scratch,
+                            )
+                        }),
+                    Err(_) => Opened::No,
+                };
+                self.record_open(&opened);
+                match opened {
+                    Opened::No | Opened::Failed => {
+                        self.counters
+                            .ingress_open_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Outcome::None;
+                    }
+                    Opened::Stepped(step) => self.learn_peer_ratchets(counter, step, now_ms),
+                    Opened::Current => {}
                 }
 
-                // Authentication succeeded: notify the detector that we saw this
-                // control counter and that it is immediately resolved.
-                self.detector.on_seen(counter, now_ms);
-                self.detector.on_delivered(counter);
+                if self.session.stride() > 1 {
+                    self.opened_control = Some(counter);
+                }
+                self.on_opened_control(counter, now_ms)
+            }
 
-                // Decode the ControlFrame.
-                let frame = match ControlFrame::decode(&self.control_scratch) {
-                    Some(f) => f,
-                    None => {
+            _ => Outcome::None,
+        }
+    }
+
+    /// The control packet opened by the last [`Self::on_udp_datagram`], if the
+    /// other shards need to be given it: each of them acts on every control
+    /// packet, but only one may open it.
+    ///
+    /// After a packet proved that the peer steps its keys (see
+    /// [`Self::fallback_step`]), the next call gives a `Capabilities` that
+    /// says so, as if the peer had sent it, for the other shards to learn it
+    /// the way they learn a real one.
+    pub fn take_opened_control(&mut self) -> Option<(u64, Vec<u8>)> {
+        if let Some(counter) = self.opened_control.take() {
+            return Some((counter, self.control_scratch.clone()));
+        }
+        let counter = self.caps_learned_at.take()?;
+        let caps = ControlFrame::Capabilities {
+            ratchet: true,
+            seen: true,
+            shards: None,
+        };
+        Some((counter, caps.encode()))
+    }
+
+    /// Process a control packet that another shard opened.
+    pub fn on_shared_control(&mut self, counter: u64, payload: &[u8], now_ms: u64) -> Outcome<'_> {
+        self.control_scratch.clear();
+        self.control_scratch.extend_from_slice(payload);
+        self.on_opened_control(counter, now_ms)
+    }
+
+    /// Act on the authenticated control packet in `control_scratch`.
+    fn on_opened_control(&mut self, counter: u64, now_ms: u64) -> Outcome<'_> {
+        // The detector saw this control counter; it is immediately resolved.
+        self.detector.on_control(counter, now_ms);
+
+        // Decode the ControlFrame.
+        let frame = match ControlFrame::decode(&self.control_scratch) {
+            Some(f) => f,
+            None => {
+                self.counters
+                    .ingress_control_malformed_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                return Outcome::None;
+            }
+        };
+
+        match frame {
+            ControlFrame::Feedback(report) => {
+                // Reports reach every shard, but a counter only means
+                // something to the shard whose sequence it belongs to.
+                let own_high = self.is_own_counter(report.high_counter);
+                if own_high {
+                    self.on_feedback_rtt(report.high_counter, now_ms);
+                }
+
+                // Attribute missing counters to flow classes and size buckets via the sent-log.
+                let mut missing_rt: u32 = 0;
+                let mut missing_bulk: u32 = 0;
+                let mut missing_default: u32 = 0;
+                let mut missing_large: u32 = 0;
+                let mut missing_small: u32 = 0;
+                let mut unmapped_missing: u32 = 0;
+                let mut missing_bare: u32 = 0;
+
+                for &c in &report.missing {
+                    // A repeated NACK asks again; it is not new loss.
+                    if !self.reported_missing.insert(c) {
+                        continue;
+                    }
+                    if self.sent_log.is_bare(c) {
+                        missing_bare = missing_bare.saturating_add(1);
+                    }
+                    if let Some(&(class, len)) = self.sent_log.map.get(&c) {
+                        match class {
+                            FlowClass::Realtime => {
+                                missing_rt = missing_rt.saturating_add(1);
+                            }
+                            FlowClass::Bulk => {
+                                missing_bulk = missing_bulk.saturating_add(1);
+                            }
+                            FlowClass::Default => {
+                                missing_default = missing_default.saturating_add(1);
+                            }
+                            FlowClass::Ack => {
+                                // Pure TCP ACKs are proactive-only; ARQ retransmission is not performed.
+                            }
+                        }
+                        if len >= 1200 {
+                            missing_large = missing_large.saturating_add(1);
+                        } else if len <= 256 {
+                            missing_small = missing_small.saturating_add(1);
+                        }
+                    } else {
+                        unmapped_missing = unmapped_missing.saturating_add(1);
+                    }
+                }
+
+                while self.reported_missing.len() > SENT_LOG_CAPACITY {
+                    self.reported_missing.pop_first();
+                }
+
+                let mut sent_bare: u32 = 0;
+                let (sent_rt, sent_bulk, sent_default, sent_large, sent_small) =
+                    if own_high && report.high_counter > self.last_loss_report_high {
+                        let start = if self.last_loss_report_high == 0 {
+                            self.sent_log.order.front().map(|(c, _, _)| *c).unwrap_or(0)
+                        } else {
+                            self.last_loss_report_high.saturating_add(1)
+                        };
+                        self.last_loss_report_high = report.high_counter;
+                        sent_bare = self.sent_log.count_bare(start, report.high_counter);
+                        let window_counts = self
+                            .sent_log
+                            .count_classes_in_range(start, report.high_counter);
+                        let size_counts = self
+                            .sent_log
+                            .count_sizes_in_range(start, report.high_counter);
+                        (
+                            window_counts.realtime,
+                            window_counts.bulk,
+                            window_counts.default,
+                            size_counts.large,
+                            size_counts.small,
+                        )
+                    } else {
+                        let mut large_cnt = 0u32;
+                        let mut small_cnt = 0u32;
+                        for &(_, len) in self.sent_log.map.values() {
+                            if len >= 1200 {
+                                large_cnt = large_cnt.saturating_add(1);
+                            } else if len <= 256 {
+                                small_cnt = small_cnt.saturating_add(1);
+                            }
+                        }
+                        (
+                            self.sent_log.count_class(FlowClass::Realtime),
+                            self.sent_log.count_class(FlowClass::Bulk),
+                            self.sent_log.count_class(FlowClass::Default),
+                            large_cnt,
+                            small_cnt,
+                        )
+                    };
+
+                if unmapped_missing > 0 {
+                    let total_class_sent = sent_default
+                        .saturating_add(sent_bulk)
+                        .saturating_add(sent_rt);
+                    if total_class_sent > 0 {
+                        let default_share = ((unmapped_missing as u64) * (sent_default as u64)
+                            / (total_class_sent as u64))
+                            as u32;
+                        let bulk_share = ((unmapped_missing as u64) * (sent_bulk as u64)
+                            / (total_class_sent as u64))
+                            as u32;
+                        let rt_share = unmapped_missing
+                            .saturating_sub(default_share)
+                            .saturating_sub(bulk_share);
+                        missing_default = missing_default.saturating_add(default_share);
+                        missing_bulk = missing_bulk.saturating_add(bulk_share);
+                        missing_rt = missing_rt.saturating_add(rt_share);
+                    } else {
+                        missing_default = missing_default.saturating_add(unmapped_missing);
+                    }
+
+                    let total_size_sent = sent_large.saturating_add(sent_small);
+                    if total_size_sent > 0 {
+                        let large_share = ((unmapped_missing as u64) * (sent_large as u64)
+                            / (total_size_sent as u64))
+                            as u32;
+                        let small_share = unmapped_missing.saturating_sub(large_share);
+                        missing_large = missing_large.saturating_add(large_share);
+                        missing_small = missing_small.saturating_add(small_share);
+                    } else if sent_large >= sent_small {
+                        missing_large = missing_large.saturating_add(unmapped_missing);
+                    } else {
+                        missing_small = missing_small.saturating_add(unmapped_missing);
+                    }
+                }
+
+                let total_sent = sent_rt
+                    .saturating_add(sent_bulk)
+                    .saturating_add(sent_default);
+                let total_missing = missing_rt
+                    .saturating_add(missing_bulk)
+                    .saturating_add(missing_default);
+                let channel_loss = if total_sent > 0 || total_missing > 0 {
+                    fraction_f32(total_missing, total_sent.max(total_missing).max(1))
+                } else {
+                    0.0
+                };
+
+                let compute_frac = |missing: u32, sent: u32| -> f32 {
+                    if sent > 0 || missing > 0 {
+                        let denom = sent.max(missing).max(1);
+                        fraction_f32(missing, denom)
+                    } else {
+                        0.0
+                    }
+                };
+
+                let frac_rt = compute_frac(missing_rt, sent_rt);
+                let frac_bulk = compute_frac(missing_bulk, sent_bulk);
+                let frac_default = compute_frac(missing_default, sent_default);
+
+                if !report.missing.is_empty() {
+                    self.last_loss_seen_ms = Some(now_ms);
+                }
+                if sent_rt > 0 || missing_rt > 0 || channel_loss > 0.0 {
+                    self.transport
+                        .observe_loss(FlowClass::Realtime, frac_rt.max(channel_loss));
+                }
+                if sent_bulk > 0 || missing_bulk > 0 || channel_loss > 0.0 {
+                    self.transport
+                        .observe_loss(FlowClass::Bulk, frac_bulk.max(channel_loss));
+                }
+                if sent_default > 0 || missing_default > 0 || channel_loss > 0.0 {
+                    self.transport
+                        .observe_loss(FlowClass::Default, frac_default.max(channel_loss));
+                }
+
+                // A window may name losses from earlier ones; carry what
+                // exceeds it rather than discard the evidence.
+                self.bare_lost = self.bare_lost.saturating_add(missing_bare);
+                let lost = self.bare_lost.min(sent_bare);
+                self.bare_lost -= lost;
+                self.transport
+                    .observe_unprotected(FlowClass::Bulk, lost, sent_bare);
+
+                // Size-differential MTU blackhole loss detection (RFC 8899 §5.2):
+                // Distinguishes size-dependent loss (large drops while small succeeds)
+                // from uniform link or congestion loss where all sizes drop symmetrically.
+                if sent_large >= 5 && sent_small >= 3 {
+                    let large_loss = fraction_f32(missing_large, sent_large.max(missing_large));
+                    let small_loss = fraction_f32(missing_small, sent_small.max(missing_small));
+                    if large_loss >= 0.80 && small_loss < 0.30 {
+                        self.consecutive_blackhole_intervals =
+                            self.consecutive_blackhole_intervals.saturating_add(1);
+                        if self.consecutive_blackhole_intervals >= 2 {
+                            self.consecutive_blackhole_intervals = 0;
+                            if let Some(floor) = self.plpmtu.on_blackhole() {
+                                self.transport.set_symbol_size(floor);
+                                self.pmtu.on_blackhole_detected();
+                                self.pmtu.update_confirmed_symbol_size(floor);
+                            }
+                        }
+                    } else {
+                        self.consecutive_blackhole_intervals = 0;
+                    }
+                } else if sent_large >= 5 || sent_small >= 3 {
+                    self.consecutive_blackhole_intervals = 0;
+                }
+
+                // ARQ: for each missing counter reported by the peer,
+                // generate fresh repair symbols if the entry is still in the
+                // retransmit buffer and the class has ARQ enabled.
+                self.retx_scratch.clear();
+
+                // A NACK repeated sooner than a repair could have landed
+                // is the receiver guarding against a lost report.
+                let min_gap_ms = self.rtt.srtt_ms().unwrap_or(0).saturating_mul(3) / 4;
+
+                for &missing_counter in &report.missing {
+                    if self
+                        .retx
+                        .recently_retransmitted(missing_counter, now_ms, min_gap_ms)
+                    {
+                        continue;
+                    }
+                    let Some((ct_len_raw, cls, oid, is_plaintext)) = self
+                        .retx
+                        .get_with_kind(missing_counter, now_ms)
+                        .map(|(ct, cls, oid, is_pt)| (ct.len(), cls, oid, is_pt))
+                    else {
+                        continue;
+                    };
+                    if !cls.params().arq {
+                        continue;
+                    }
+                    if is_plaintext
+                        && missing_counter < self.send_step_from
+                        && (self.prev_send_cipher.is_none()
+                            || missing_counter < self.prev_send_step_from)
+                    {
+                        continue;
+                    }
+
+                    let extra_repair = if self.retx.was_retransmitted(missing_counter) {
+                        RETX_REPAIR_REPEAT
+                    } else {
+                        RETX_REPAIR_FIRST
+                    };
+                    let wire_len = if is_plaintext {
+                        ct_len_raw.saturating_add(16)
+                    } else {
+                        ct_len_raw
+                    };
+                    let source = u32::try_from(
+                        wire_len.div_ceil(usize::from(self.transport.symbol_size()).max(1)),
+                    )
+                    .unwrap_or(u32::MAX);
+                    let cost = source
+                        .saturating_add(extra_repair)
+                        .saturating_mul(RETX_COST_PER_SYMBOL);
+                    let Some(left) = self.retx_budget.checked_sub(cost) else {
+                        break;
+                    };
+                    let Some(mut ct) = self
+                        .retx
+                        .get_with_kind(missing_counter, now_ms)
+                        .map(|(b, _, _, _)| b.to_vec())
+                    else {
+                        continue;
+                    };
+                    self.retx_budget = left;
+                    self.retx.mark_retransmitted(missing_counter, now_ms);
+
+                    // Count this retransmit for observability.
+                    self.arq_retx_count = self.arq_retx_count.saturating_add(1);
+
+                    if is_plaintext {
+                        let pt_len = ct.len();
+                        let wire_counter = self.sent_wire_counter(missing_counter);
+                        let cipher = if missing_counter >= self.send_step_from {
+                            &self.send_cipher
+                        } else {
+                            let Some(prev) = self.prev_send_cipher.as_ref() else {
+                                ct.zeroize();
+                                continue;
+                            };
+                            prev
+                        };
+                        ct.resize(pt_len + 16, 0);
+                        let Ok(ct_len) = cipher.seal_in_place(wire_counter, &mut ct, pt_len) else {
+                            ct.zeroize();
+                            continue;
+                        };
+                        ct.truncate(ct_len);
+                    }
+                    // Generate fresh repair symbols with the original object_id.
+                    let repair_syms = self.transport.repair_object(&ct, cls, oid, extra_repair);
+
+                    // Frame and collect all repair datagrams, under the
+                    // phase the packet was sealed with.
+                    let wire_counter = self.sent_wire_counter(missing_counter);
+                    for sym in &repair_syms {
+                        let frame =
+                            wire_glue::symbol_to_frame(self.conn_tag, sym, wire_counter, cls);
+                        let dg_bytes = self.codec.frame(&frame);
+                        let mut pkt = Vec::with_capacity(1 + dg_bytes.len());
+                        pkt.push(self.data_type(now_ms) as u8);
+                        pkt.extend_from_slice(&dg_bytes);
+                        self.retx_scratch.push(yip_io::poll::EgressDatagram {
+                            fate: oid,
+                            dst: self.peer_addr,
+                            bytes: pkt,
+                        });
+                    }
+                }
+
+                if self.retx_scratch.is_empty() {
+                    Outcome::None
+                } else {
+                    Outcome::Send(&self.retx_scratch)
+                }
+            }
+
+            ControlFrame::Shards(count) => {
+                self.peer_shards = Some((count, now_ms));
+                Outcome::None
+            }
+
+            ControlFrame::Capabilities {
+                ratchet,
+                seen,
+                shards,
+            } => {
+                if shards.is_some() {
+                    self.caps.shards = shards;
+                }
+                if self.ratchet_supported && ratchet {
+                    // Say we heard theirs when the peer has not heard ours,
+                    // and when this is the first we hear of it: the peer may
+                    // have sent it in reply to ours, already marked seen, and
+                    // then it only learns we have it from us.
+                    self.caps_reply_due |= !seen || !self.caps.ratchets;
+                    self.caps.ratchets = true;
+                    self.caps.acked |= seen;
+                    // Learned late, the keys jump straight to the clock's step.
+                    self.step_keys(now_ms);
+                }
+                Outcome::None
+            }
+
+            ControlFrame::MtuProbe {
+                probe_id,
+                target_symbol_size,
+                ..
+            } => {
+                let ack = ControlFrame::MtuProbeAck {
+                    probe_id,
+                    accepted_symbol_size: target_symbol_size,
+                };
+                let ack_bytes = ack.encode();
+                let sealed = match self.session.seal(&ack_bytes) {
+                    Ok(s) => s,
+                    Err(_) => {
                         self.counters
-                            .ingress_control_malformed_errors
+                            .ingress_seal_errors
                             .fetch_add(1, Ordering::Relaxed);
                         return Outcome::None;
                     }
                 };
-
-                match frame {
-                    ControlFrame::Feedback(report) => {
-                        // Attribute missing counters to flow classes and size buckets via the sent-log.
-                        let mut missing_rt: u32 = 0;
-                        let mut missing_bulk: u32 = 0;
-                        let mut missing_default: u32 = 0;
-                        let mut missing_large: u32 = 0;
-                        let mut missing_small: u32 = 0;
-                        let mut unmapped_missing: u32 = 0;
-
-                        for &c in &report.missing {
-                            if let Some(&(class, len)) = self.sent_log.map.get(&c) {
-                                match class {
-                                    FlowClass::Realtime => {
-                                        missing_rt = missing_rt.saturating_add(1);
-                                    }
-                                    FlowClass::Bulk => {
-                                        missing_bulk = missing_bulk.saturating_add(1);
-                                    }
-                                    FlowClass::Default => {
-                                        missing_default = missing_default.saturating_add(1);
-                                    }
-                                    FlowClass::Ack => {
-                                        // Pure TCP ACKs are proactive-only; ARQ retransmission is not performed.
-                                    }
-                                }
-                                if len >= 1200 {
-                                    missing_large = missing_large.saturating_add(1);
-                                } else if len <= 256 {
-                                    missing_small = missing_small.saturating_add(1);
-                                }
-                            } else {
-                                unmapped_missing = unmapped_missing.saturating_add(1);
-                            }
-                        }
-
-                        let (sent_rt, sent_bulk, sent_default, sent_large, sent_small) =
-                            if report.high_counter > self.last_loss_report_high {
-                                let start = if self.last_loss_report_high == 0 {
-                                    self.sent_log.order.front().map(|(c, _, _)| *c).unwrap_or(0)
-                                } else {
-                                    self.last_loss_report_high.saturating_add(1)
-                                };
-                                self.last_loss_report_high = report.high_counter;
-                                let window_counts = self
-                                    .sent_log
-                                    .count_classes_in_range(start, report.high_counter);
-                                let size_counts = self
-                                    .sent_log
-                                    .count_sizes_in_range(start, report.high_counter);
-                                (
-                                    window_counts.realtime,
-                                    window_counts.bulk,
-                                    window_counts.default,
-                                    size_counts.large,
-                                    size_counts.small,
-                                )
-                            } else {
-                                let mut large_cnt = 0u32;
-                                let mut small_cnt = 0u32;
-                                for &(_, len) in self.sent_log.map.values() {
-                                    if len >= 1200 {
-                                        large_cnt = large_cnt.saturating_add(1);
-                                    } else if len <= 256 {
-                                        small_cnt = small_cnt.saturating_add(1);
-                                    }
-                                }
-                                (
-                                    self.sent_log.count_class(FlowClass::Realtime),
-                                    self.sent_log.count_class(FlowClass::Bulk),
-                                    self.sent_log.count_class(FlowClass::Default),
-                                    large_cnt,
-                                    small_cnt,
-                                )
-                            };
-
-                        if unmapped_missing > 0 {
-                            let total_class_sent = sent_default
-                                .saturating_add(sent_bulk)
-                                .saturating_add(sent_rt);
-                            if total_class_sent > 0 {
-                                let default_share = ((unmapped_missing as u64)
-                                    * (sent_default as u64)
-                                    / (total_class_sent as u64))
-                                    as u32;
-                                let bulk_share = ((unmapped_missing as u64) * (sent_bulk as u64)
-                                    / (total_class_sent as u64))
-                                    as u32;
-                                let rt_share = unmapped_missing
-                                    .saturating_sub(default_share)
-                                    .saturating_sub(bulk_share);
-                                missing_default = missing_default.saturating_add(default_share);
-                                missing_bulk = missing_bulk.saturating_add(bulk_share);
-                                missing_rt = missing_rt.saturating_add(rt_share);
-                            } else {
-                                missing_default = missing_default.saturating_add(unmapped_missing);
-                            }
-
-                            let total_size_sent = sent_large.saturating_add(sent_small);
-                            if total_size_sent > 0 {
-                                let large_share = ((unmapped_missing as u64) * (sent_large as u64)
-                                    / (total_size_sent as u64))
-                                    as u32;
-                                let small_share = unmapped_missing.saturating_sub(large_share);
-                                missing_large = missing_large.saturating_add(large_share);
-                                missing_small = missing_small.saturating_add(small_share);
-                            } else if sent_large >= sent_small {
-                                missing_large = missing_large.saturating_add(unmapped_missing);
-                            } else {
-                                missing_small = missing_small.saturating_add(unmapped_missing);
-                            }
-                        }
-
-                        let total_sent = sent_rt
-                            .saturating_add(sent_bulk)
-                            .saturating_add(sent_default);
-                        let total_missing = missing_rt
-                            .saturating_add(missing_bulk)
-                            .saturating_add(missing_default);
-                        let channel_loss = if total_sent > 0 || total_missing > 0 {
-                            fraction_f32(total_missing, total_sent.max(total_missing).max(1))
-                        } else {
-                            0.0
-                        };
-
-                        let compute_frac = |missing: u32, sent: u32| -> f32 {
-                            if sent > 0 || missing > 0 {
-                                let denom = sent.max(missing).max(1);
-                                fraction_f32(missing, denom)
-                            } else {
-                                0.0
-                            }
-                        };
-
-                        let frac_rt = compute_frac(missing_rt, sent_rt);
-                        let frac_bulk = compute_frac(missing_bulk, sent_bulk);
-                        let frac_default = compute_frac(missing_default, sent_default);
-
-                        if sent_rt > 0 || missing_rt > 0 || channel_loss > 0.0 {
-                            self.transport
-                                .observe_loss(FlowClass::Realtime, frac_rt.max(channel_loss));
-                        }
-                        if sent_bulk > 0 || missing_bulk > 0 || channel_loss > 0.0 {
-                            self.transport
-                                .observe_loss(FlowClass::Bulk, frac_bulk.max(channel_loss));
-                        }
-                        if sent_default > 0 || missing_default > 0 || channel_loss > 0.0 {
-                            self.transport
-                                .observe_loss(FlowClass::Default, frac_default.max(channel_loss));
-                        }
-
-                        // Size-differential MTU blackhole loss detection (RFC 8899 §5.2):
-                        // Distinguishes size-dependent loss (large drops while small succeeds)
-                        // from uniform link or congestion loss where all sizes drop symmetrically.
-                        if sent_large >= 5 && sent_small >= 3 {
-                            let large_loss =
-                                fraction_f32(missing_large, sent_large.max(missing_large));
-                            let small_loss =
-                                fraction_f32(missing_small, sent_small.max(missing_small));
-                            if large_loss >= 0.80 && small_loss < 0.30 {
-                                self.consecutive_blackhole_intervals =
-                                    self.consecutive_blackhole_intervals.saturating_add(1);
-                                if self.consecutive_blackhole_intervals >= 2 {
-                                    self.consecutive_blackhole_intervals = 0;
-                                    if let Some(floor) = self.plpmtu.on_blackhole() {
-                                        self.transport.set_symbol_size(floor);
-                                        self.pmtu.on_blackhole_detected();
-                                        self.pmtu.update_confirmed_symbol_size(floor);
-                                    }
-                                }
-                            } else {
-                                self.consecutive_blackhole_intervals = 0;
-                            }
-                        } else if sent_large >= 5 || sent_small >= 3 {
-                            self.consecutive_blackhole_intervals = 0;
-                        }
-
-                        // ARQ: for each missing counter reported by the peer,
-                        // generate fresh repair symbols if the entry is still in the
-                        // retransmit buffer and the class has ARQ enabled.
-                        self.retx_scratch.clear();
-
-                        for &missing_counter in &report.missing {
-                            let retx_entry = self
-                                .retx
-                                .get(missing_counter, now_ms)
-                                .map(|(ct, cls, oid)| (ct.to_vec(), cls, oid));
-
-                            let Some((ct, cls, oid)) = retx_entry else {
-                                continue;
-                            };
-                            if !cls.params().arq {
-                                continue;
-                            }
-
-                            // Count this retransmit for observability.
-                            self.arq_retx_count = self.arq_retx_count.saturating_add(1);
-
-                            // Generate fresh repair symbols with the original object_id.
-                            let repair_syms =
-                                self.transport
-                                    .repair_object(&ct, cls, oid, RETX_EXTRA_REPAIR);
-
-                            // Frame and collect all repair datagrams.
-                            for sym in &repair_syms {
-                                let frame = wire_glue::symbol_to_frame(
-                                    self.conn_tag,
-                                    sym,
-                                    missing_counter,
-                                    cls,
-                                );
-                                let dg_bytes = self.codec.frame(&frame);
-                                let mut pkt = Vec::with_capacity(1 + dg_bytes.len());
-                                pkt.push(PacketType::Data as u8);
-                                pkt.extend_from_slice(&dg_bytes);
-                                self.retx_scratch.push(yip_io::poll::EgressDatagram {
-                                    fate: oid,
-                                    dst: self.peer_addr,
-                                    bytes: pkt,
-                                });
-                            }
-                        }
-
-                        if self.retx_scratch.is_empty() {
-                            Outcome::None
-                        } else {
-                            Outcome::Send(&self.retx_scratch)
-                        }
-                    }
-
-                    ControlFrame::MtuProbe {
-                        probe_id,
-                        target_symbol_size,
-                        ..
-                    } => {
-                        let ack = ControlFrame::MtuProbeAck {
-                            probe_id,
-                            accepted_symbol_size: target_symbol_size,
-                        };
-                        let ack_bytes = ack.encode();
-                        let sealed = match self.session.seal(&ack_bytes) {
-                            Ok(s) => s,
-                            Err(_) => {
-                                self.counters
-                                    .ingress_seal_errors
-                                    .fetch_add(1, Ordering::Relaxed);
-                                return Outcome::None;
-                            }
-                        };
-                        self.retx_scratch.clear();
-                        let mut pkt = Vec::with_capacity(1 + 8 + sealed.ciphertext.len());
-                        pkt.push(PacketType::Control as u8);
-                        pkt.extend_from_slice(&sealed.counter.to_be_bytes());
-                        pkt.extend_from_slice(&sealed.ciphertext);
-                        self.retx_scratch.push(yip_io::poll::EgressDatagram {
-                            fate: 0,
-                            dst: self.peer_addr,
-                            bytes: pkt,
-                        });
-                        Outcome::Send(&self.retx_scratch)
-                    }
-
-                    ControlFrame::MtuProbeAck {
-                        probe_id,
-                        accepted_symbol_size,
-                    } => {
-                        if let Some(new_sym) = self.plpmtu.on_ack(probe_id, accepted_symbol_size) {
-                            if new_sym > self.transport.symbol_size() {
-                                self.transport.set_symbol_size(new_sym);
-                            }
-                            let wire_mtu = match new_sym {
-                                s if s >= 1436 => 1500,
-                                s if s >= 1320 => 1280,
-                                _ => 1184,
-                            };
-                            self.pmtu.on_probe_confirmed(wire_mtu);
-                            self.pmtu.update_confirmed_symbol_size(new_sym);
-                            self.consecutive_blackhole_intervals = 0;
-                        }
-                        Outcome::None
-                    }
-                }
+                self.rtt.on_send(sealed.counter, now_ms);
+                self.retx_scratch.clear();
+                let mut pkt = Vec::with_capacity(1 + 8 + sealed.ciphertext.len());
+                pkt.push(PacketType::Control as u8);
+                pkt.extend_from_slice(&self.session.wire_counter(sealed.counter).to_be_bytes());
+                pkt.extend_from_slice(&sealed.ciphertext);
+                self.retx_scratch.push(yip_io::poll::EgressDatagram {
+                    fate: 0,
+                    dst: self.peer_addr,
+                    bytes: pkt,
+                });
+                Outcome::Send(&self.retx_scratch)
             }
 
-            _ => {
-                // Unknown packet type — drop silently.
+            ControlFrame::MtuProbeAck {
+                probe_id,
+                accepted_symbol_size,
+            } => {
+                if let Some(new_sym) = self.plpmtu.on_ack(probe_id, accepted_symbol_size) {
+                    if new_sym > self.transport.symbol_size() {
+                        self.transport.set_symbol_size(new_sym);
+                    }
+                    let wire_mtu = match new_sym {
+                        s if s >= 1436 => 1500,
+                        s if s >= 1320 => 1280,
+                        _ => 1184,
+                    };
+                    self.pmtu.on_probe_confirmed(wire_mtu);
+                    self.pmtu.update_confirmed_symbol_size(new_sym);
+                    self.consecutive_blackhole_intervals = 0;
+                }
                 Outcome::None
             }
         }
+    }
+
+    /// Seal `frame` into a single control datagram.
+    fn emit_control(
+        &mut self,
+        frame: &ControlFrame,
+        now_ms: u64,
+    ) -> Option<&[yip_io::poll::EgressDatagram]> {
+        let sealed = match self.session.seal(&frame.encode()) {
+            Ok(s) => s,
+            Err(_) => {
+                self.counters
+                    .tick_seal_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        };
+        self.rtt.on_send(sealed.counter, now_ms);
+        if self.tick_scratch.is_empty() {
+            self.tick_scratch.push(yip_io::poll::EgressDatagram {
+                fate: 0,
+                dst: self.peer_addr,
+                bytes: Vec::new(),
+            });
+        }
+        self.tick_scratch.truncate(1);
+        let wire_counter = self.session.wire_counter(sealed.counter);
+        let dg = &mut self.tick_scratch[0];
+        dg.dst = self.peer_addr;
+        dg.bytes.clear();
+        dg.bytes.push(PacketType::Control as u8);
+        dg.bytes.extend_from_slice(&wire_counter.to_be_bytes());
+        dg.bytes.extend_from_slice(&sealed.ciphertext);
+        Some(&self.tick_scratch)
     }
 
     /// Periodic tick: emit a feedback `Control` packet if enough time has elapsed,
@@ -1392,6 +2569,9 @@ impl DataPlane {
     /// feedback packet was built (the caller must send it to the peer).
     /// Returns `None` if no feedback interval has elapsed.
     pub fn tick(&mut self, now_ms: u64) -> Option<&[yip_io::poll::EgressDatagram]> {
+        // Before anything that may return early: an idle session's keys step
+        // on the clock whatever it sends.
+        self.step_keys(now_ms);
         if self.tun_drained.len() > DRAINED_SCRATCH_CAP {
             self.tun_drained.truncate(DRAINED_SCRATCH_CAP);
             self.tun_drained.shrink_to_fit();
@@ -1413,7 +2593,9 @@ impl DataPlane {
             self.syn_clamp_buf.shrink_to(SCRATCH_BUFFER_MAX_CAP);
         }
 
+        self.refresh_reorder_hold();
         self.tick_tun_drained_count = 0;
+        warm_drained(&mut self.tick_tun_drained);
         let tick_drained = &mut self.tick_tun_drained;
         let tick_drained_count = &mut self.tick_tun_drained_count;
         self.reorder_buffer.poll_timeouts(now_ms, |pkt| {
@@ -1426,39 +2608,42 @@ impl DataPlane {
             *tick_drained_count += 1;
         });
 
-        if let Some(ref mut pool) = self.inbound_pool {
-            let session = &mut self.session;
-            let transport = &mut self.transport;
-            let reorder_buffer = &mut self.reorder_buffer;
-            let l2 = self.l2;
-            let tick_drained = &mut self.tick_tun_drained;
-            let tick_drained_count = &mut self.tick_tun_drained_count;
-
-            pool.drain_completed(|pkt| {
-                if pkt.success && session.check_replay(pkt.counter) {
-                    session.commit_replay(pkt.counter);
-                    let pkt_slice = &pkt.plain[..pkt.len];
-                    transport.observe_ingress(pkt_slice, l2, now_ms);
-                    reorder_buffer.process(pkt_slice, l2, now_ms, |p| {
-                        if *tick_drained_count < tick_drained.len() {
-                            tick_drained[*tick_drained_count].clear();
-                            tick_drained[*tick_drained_count].extend_from_slice(p);
-                        } else {
-                            tick_drained.push(p.to_vec());
-                        }
-                        *tick_drained_count += 1;
-                    });
-                }
-            });
-        }
-
         if now_ms.saturating_sub(self.last_sweep_ms) >= MAC_SWEEP_INTERVAL_MS {
             self.last_sweep_ms = now_ms;
             self.mac_table.sweep(now_ms);
         }
 
+        // ── shard count ────────────────────────────────────────────────────────
+        if self.shards_due(now_ms) {
+            self.shards_sent_ms = Some(now_ms);
+            let count = u8::try_from(self.shard.1).unwrap_or(u8::MAX);
+            return self.emit_control(&ControlFrame::Shards(count), now_ms);
+        }
+
+        // ── capabilities ───────────────────────────────────────────────────────
+        if self.capabilities_due(now_ms) {
+            if !self.is_active(now_ms) {
+                // Sent in place of the keepalive: the next one is a full
+                // interval away. The peer takes either as a sign of life the
+                // same way: an authenticated control packet.
+                self.last_feedback_ms = now_ms;
+            }
+            if self.capabilities_resend_due(now_ms) {
+                self.caps_sends += 1;
+                self.caps_sent_ms = Some(now_ms);
+            }
+            self.caps_reply_due = false;
+            let caps = ControlFrame::Capabilities {
+                ratchet: true,
+                seen: self.caps.ratchets,
+                // The stride the counters really step by.
+                shards: u8::try_from(self.session.stride()).ok(),
+            };
+            return self.emit_control(&caps, now_ms);
+        }
+
         // ── gap-triggered loss feedback emission ───────────────────────────────
-        if now_ms.saturating_sub(self.last_feedback_ms) >= MIN_GAP_FEEDBACK_INTERVAL_MS
+        if now_ms.saturating_sub(self.last_feedback_ms) >= self.gap_feedback_interval_ms
             && self.detector.has_expired_pending(now_ms)
             && self.emit_feedback_into_scratch(now_ms)
         {
@@ -1466,7 +2651,9 @@ impl DataPlane {
         }
 
         // ── periodic feedback emission ─────────────────────────────────────────
-        if now_ms.saturating_sub(self.last_feedback_ms) < self.feedback_interval_ms {
+        let since_feedback = now_ms.saturating_sub(self.last_feedback_ms);
+        let quiet = !self.is_active(now_ms) && since_feedback < self.keepalive_interval_ms;
+        if since_feedback < self.feedback_interval_ms || quiet {
             // Check if PLPMTUD has an in-band probe to emit between feedback ticks
             if let Some((probe_id, target_symbol_size, pad_len)) = self.plpmtu.on_tick(now_ms) {
                 let probe = ControlFrame::MtuProbe {
@@ -1474,30 +2661,7 @@ impl DataPlane {
                     target_symbol_size,
                     padding: vec![0u8; pad_len],
                 };
-                let probe_bytes = probe.encode();
-                let sealed = match self.session.seal(&probe_bytes) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        self.counters
-                            .tick_seal_errors
-                            .fetch_add(1, Ordering::Relaxed);
-                        return None;
-                    }
-                };
-                if self.tick_scratch.is_empty() {
-                    self.tick_scratch.push(yip_io::poll::EgressDatagram {
-                        fate: 0,
-                        dst: self.peer_addr,
-                        bytes: Vec::new(),
-                    });
-                }
-                let dg = &mut self.tick_scratch[0];
-                dg.dst = self.peer_addr;
-                dg.bytes.clear();
-                dg.bytes.push(PacketType::Control as u8);
-                dg.bytes.extend_from_slice(&sealed.counter.to_be_bytes());
-                dg.bytes.extend_from_slice(&sealed.ciphertext);
-                return Some(&self.tick_scratch);
+                return self.emit_control(&probe, now_ms);
             }
             return None;
         }
@@ -1507,6 +2671,78 @@ impl DataPlane {
         } else {
             None
         }
+    }
+
+    /// How long a TCP gap is worth holding open for the peer to repair: the
+    /// first repair round, plus two retries in case a NACK or repair is lost.
+    /// Whether this session moved data within [`FEEDBACK_LINGER_MS`], or still
+    /// has repairs outstanding. Idle sessions get no periodic feedback, and
+    /// `PeerManager::tick` visits them less often.
+    pub fn is_active(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.last_traffic_ms) < FEEDBACK_LINGER_MS
+            || self.detector.has_outstanding()
+    }
+
+    /// Whether data (not control) moved under this epoch's keys, sent or
+    /// received, on any shard. An epoch that carried none is not rekeyed.
+    pub fn carried_data(&self) -> bool {
+        self.session.carried_data()
+    }
+
+    /// Record that data moved under this epoch's keys (see
+    /// [`carried_data`](Self::carried_data)).
+    pub(crate) fn note_data(&self) {
+        self.session.note_data();
+    }
+
+    fn repair_hold_ms(&self) -> u64 {
+        let floor = yip_transport::reorder::DEFAULT_REORDER_DEADLINE_MS;
+        if self.too_long_to_repair() {
+            return floor;
+        }
+        match (self.rtt.srtt_ms(), self.rtt.upper_ms()) {
+            (Some(srtt), Some(upper)) => srtt
+                .saturating_add(upper.max(NACK_RETRY_MIN_MS).saturating_mul(2))
+                .saturating_add(REPAIR_HOLD_SLACK_MS)
+                .clamp(floor, MAX_REPAIR_HOLD_MS),
+            _ => floor,
+        }
+    }
+
+    fn too_long_to_repair(&self) -> bool {
+        self.rtt.min_ms().is_some_and(|m| m > MAX_REPAIR_RTT_MS)
+    }
+
+    /// Hold gaps for a full repair only while something repairable is missing.
+    /// Otherwise the hole was lost before the tunnel (or given up on), no repair
+    /// is coming, and the inner TCP sender should hear about it promptly.
+    fn refresh_reorder_hold(&mut self) {
+        let hold = if self.detector.has_outstanding() || self.held_for_previous {
+            self.repair_hold_ms()
+        } else {
+            yip_transport::reorder::DEFAULT_REORDER_DEADLINE_MS
+        };
+        self.reorder_buffer.set_deadline_ms(hold);
+    }
+
+    /// Whether `counter` belongs to this shard's send sequence.
+    fn is_own_counter(&self, counter: u64) -> bool {
+        let stride = self.session.stride().max(1);
+        counter % stride == self.session.send_counter() % stride
+    }
+
+    /// Take a round-trip sample, then retune the NACK retry timer and whether
+    /// to protect bulk traffic ahead of loss.
+    fn on_feedback_rtt(&mut self, high_counter: u64, now_ms: u64) {
+        self.rtt.on_feedback(high_counter, now_ms);
+        if let Some(upper) = self.rtt.upper_ms() {
+            self.detector.set_retry_ms(upper.max(NACK_RETRY_MIN_MS));
+        }
+        let long_path = self.rtt.min_ms().is_some_and(|m| m >= PROACTIVE_MIN_RTT_MS);
+        self.transport
+            .set_proactive(long_path && self.rtt.has_headroom());
+        let too_long = self.too_long_to_repair();
+        self.transport.set_too_long_to_repair(too_long);
     }
 
     /// Construct and seal a `ControlFrame::Feedback` packet into `tick_scratch`.
@@ -1521,41 +2757,60 @@ impl DataPlane {
         } else {
             FEEDBACK_INTERVAL_MS
         };
-
-        // Build the report from the current detector state.
-        let report = self.detector.report(now_ms);
-        let frame = ControlFrame::Feedback(report);
-        let report_bytes = frame.encode();
-
-        // Seal the report. The counter comes from the unified session sequence;
-        // the peer's detector will call on_seen for it.
-        let sealed = match self.session.seal(&report_bytes) {
-            Ok(s) => s,
-            Err(_) => {
-                self.counters
-                    .tick_seal_errors
-                    .fetch_add(1, Ordering::Relaxed);
-                return false;
-            }
-        };
-
-        // Build:  [type:1][counter:8be][ciphertext] into the single reused
-        // tick-scratch entry (allocated once, then just cleared/refilled).
-        if self.tick_scratch.is_empty() {
-            self.tick_scratch.push(yip_io::poll::EgressDatagram {
-                fate: 0,
-                dst: self.peer_addr,
-                bytes: Vec::new(),
-            });
+        // An idle session's feedback is its keepalive: re-roll the next one's
+        // interval (see `MIN_IDLE_KEEPALIVE_MS`).
+        if self.obf_on && !self.is_active(now_ms) {
+            self.keepalive_interval_ms = random_in(MIN_IDLE_KEEPALIVE_MS, IDLE_KEEPALIVE_MS);
         }
-        let dg = &mut self.tick_scratch[0];
-        dg.dst = self.peer_addr;
-        dg.bytes.clear();
-        dg.bytes.push(PacketType::Control as u8);
-        dg.bytes.extend_from_slice(&sealed.counter.to_be_bytes());
-        dg.bytes.extend_from_slice(&sealed.ciphertext);
 
-        true
+        self.gap_feedback_interval_ms = MIN_BACKLOG_FEEDBACK_INTERVAL_MS;
+        let mut built = 0;
+        while built < MAX_REPORTS_PER_EMISSION {
+            // Build the report from the current detector state.
+            let report = self.detector.report(now_ms);
+            let full = report.missing.len() >= MAX_NACK;
+            let report_bytes = ControlFrame::Feedback(report).encode();
+
+            // Seal the report. The counter comes from the unified session sequence;
+            // the peer's detector will call on_seen for it.
+            let sealed = match self.session.seal(&report_bytes) {
+                Ok(s) => s,
+                Err(_) => {
+                    self.counters
+                        .tick_seal_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+            };
+
+            self.rtt.on_send(sealed.counter, now_ms);
+            self.sent_log.mark_bare(sealed.counter);
+
+            // Build:  [type:1][counter:8be][ciphertext] into a reused tick-scratch
+            // entry (allocated once, then just cleared/refilled).
+            if self.tick_scratch.len() <= built {
+                self.tick_scratch.push(yip_io::poll::EgressDatagram {
+                    fate: 0,
+                    dst: self.peer_addr,
+                    bytes: Vec::new(),
+                });
+            }
+            let wire_counter = self.session.wire_counter(sealed.counter);
+            let dg = &mut self.tick_scratch[built];
+            dg.dst = self.peer_addr;
+            dg.bytes.clear();
+            dg.bytes.push(PacketType::Control as u8);
+            dg.bytes.extend_from_slice(&wire_counter.to_be_bytes());
+            dg.bytes.extend_from_slice(&sealed.ciphertext);
+            built += 1;
+
+            if !full {
+                self.gap_feedback_interval_ms = MIN_GAP_FEEDBACK_INTERVAL_MS;
+                break;
+            }
+        }
+        self.tick_scratch.truncate(built);
+        built > 0
     }
 
     /// Drain any pending packets (e.g. flushed due to expired reorder deadlines).
@@ -1564,6 +2819,105 @@ impl DataPlane {
             out.push(pkt.clone());
         }
         self.tick_tun_drained_count = 0;
+    }
+}
+
+/// How a received packet opened.
+enum Opened {
+    /// Under the session's own keys.
+    Current,
+    /// Under the key of a receive step the session has not reached: see
+    /// [`open_at_step`].
+    Stepped(u64),
+    /// The AEAD rejected it under every key tried.
+    Failed,
+    /// Not opened for another reason (a replay).
+    No,
+}
+
+/// Open a packet under receive step `step`, ahead of `session`'s, with the
+/// key derived for it alone and erased after; replay is checked and recorded
+/// on the plain `counter`. The session's keys do not move.
+fn open_at_step(
+    session: &mut yip_crypto::Session,
+    cache: &mut FallbackCipher,
+    step: u64,
+    counter: u64,
+    phase: bool,
+    ciphertext: &[u8],
+    out: &mut Vec<u8>,
+) -> Opened {
+    if !session.check_replay(counter) {
+        return Opened::No;
+    }
+    if !open_under_step(session, cache, step, counter, phase, ciphertext, out) {
+        return Opened::Failed;
+    }
+    commit_stepped(session, step, counter, out)
+}
+
+/// The receive cipher of one step ahead of the session's, derived for the
+/// fallback and kept while the clock stays in that step, so that a run of
+/// packets the fallback tries (spoofed ones among them) costs one derivation
+/// rather than one each. Cleared, and so erased, once the session's receive
+/// step moves.
+type FallbackCipher = Option<(u64, ChaCha20Poly1305Cipher)>;
+
+/// The AEAD half of [`open_at_step`]: open into `out` under the key of
+/// receive step `step`, without recording the counter. The key comes from
+/// `cache` when it holds that step's, else is derived into it.
+fn open_under_step(
+    session: &yip_crypto::Session,
+    cache: &mut FallbackCipher,
+    step: u64,
+    counter: u64,
+    phase: bool,
+    ciphertext: &[u8],
+    out: &mut Vec<u8>,
+) -> bool {
+    let cipher = match cache {
+        Some((cached, cipher)) if *cached == step => cipher,
+        _ => {
+            let mut key = Zeroizing::new(*session.recv_key());
+            for _ in session.recv_step()..step {
+                let mut next = rekey_transport_key(&key);
+                key.copy_from_slice(&next);
+                next.zeroize();
+            }
+            &cache.insert((step, ChaCha20Poly1305Cipher::new(*key))).1
+        }
+    };
+    let wire_counter = if phase { counter | PHASE_BIT } else { counter };
+    out.clear();
+    out.extend_from_slice(ciphertext);
+    match cipher.open_in_place(wire_counter, out, ciphertext.len()) {
+        Ok(len) => {
+            out.truncate(len);
+            true
+        }
+        Err(_) => {
+            out.clear();
+            false
+        }
+    }
+}
+
+/// The replay half of [`open_at_step`]: record `counter` for a packet opened
+/// into `out` under receive step `step`. It may fail even though the check
+/// before the AEAD passed: another shard sharing the window may have recorded
+/// it since the check, and then this copy is dropped, as the normal open path
+/// drops it.
+fn commit_stepped(
+    session: &mut yip_crypto::Session,
+    step: u64,
+    counter: u64,
+    out: &mut Vec<u8>,
+) -> Opened {
+    if session.try_commit_replay(counter) {
+        Opened::Stepped(step)
+    } else {
+        out.clear();
+        Opened::No
     }
 }
 
@@ -1598,9 +2952,6 @@ fn fraction_f32(numerator: u32, denominator: u32) -> f32 {
 impl Drop for DataPlane {
     fn drop(&mut self) {
         if let Some(pool) = self.outbound_pool.take() {
-            pool.shutdown();
-        }
-        if let Some(pool) = self.inbound_pool.take() {
             pool.shutdown();
         }
     }
@@ -1651,6 +3002,10 @@ impl yip_io::poll::Dispatch for DataPlane {
 
     fn on_tun(&mut self, inner: &[u8], now_ms: u64, out: &mut Vec<yip_io::poll::EgressDatagram>) {
         self.on_tun_into(inner, now_ms, out);
+    }
+
+    fn finish_tun(&mut self, now_ms: u64, out: &mut Vec<yip_io::poll::EgressDatagram>) {
+        self.finish_tun(now_ms, out);
     }
 
     fn tick(&mut self, now_ms: u64, out: &mut Vec<yip_io::poll::EgressDatagram>) {
@@ -1989,6 +3344,59 @@ mod tests {
         );
     }
 
+    /// The times an idle `b` sends a keepalive (a small control packet; MTU
+    /// probes are padded to 1,000 bytes or more) over `ms`, ticked every 10 ms.
+    fn idle_keepalive_times(b: &mut DataPlane, ms: u64) -> Vec<u64> {
+        let start = FEEDBACK_LINGER_MS + 1;
+        let mut times = Vec::new();
+        let mut t = start;
+        while t < start + ms {
+            if b.tick(t)
+                .is_some_and(|out| out.iter().any(|d| d.bytes.len() < 1_000))
+            {
+                times.push(t);
+            }
+            t += 10;
+        }
+        times
+    }
+
+    /// With obf on, an idle session's keepalives come 20-25 s apart, re-rolled
+    /// after each, so they carry no fixed period. Never later than 25 s: NAT
+    /// mappings commonly expire after 30 s of silence.
+    #[test]
+    fn idle_keepalive_jitters_down_when_obf_on() {
+        let (_a, mut b) = dataplane_pair(TunnelMode::L3Tun, true);
+        let times = idle_keepalive_times(&mut b, 12 * IDLE_KEEPALIVE_MS);
+        let gaps: Vec<u64> = times.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps.len() >= 10, "too few keepalives: {times:?}");
+        for &gap in &gaps {
+            assert!(
+                (MIN_IDLE_KEEPALIVE_MS..IDLE_KEEPALIVE_MS + 10).contains(&gap),
+                "keepalive gap {gap} out of 20-25 s"
+            );
+        }
+        let distinct: std::collections::HashSet<_> = gaps.iter().collect();
+        assert!(distinct.len() > 1, "keepalive gaps never vary: {gaps:?}");
+    }
+
+    #[test]
+    fn random_in_draws_every_value_of_the_range_and_nothing_else() {
+        assert_eq!(random_in(5, 5), 5);
+        let drawn: std::collections::HashSet<u64> = (0..200).map(|_| random_in(1, 2)).collect();
+        assert_eq!(drawn, [1, 2].into_iter().collect());
+    }
+
+    /// With obf off, keepalives stay exactly `IDLE_KEEPALIVE_MS` apart.
+    #[test]
+    fn idle_keepalive_stays_exact_when_obf_off() {
+        let (_a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let times = idle_keepalive_times(&mut b, 5 * IDLE_KEEPALIVE_MS);
+        let gaps: Vec<u64> = times.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps.len() >= 3, "too few keepalives: {times:?}");
+        assert!(gaps.iter().all(|&g| g == IDLE_KEEPALIVE_MS), "{gaps:?}");
+    }
+
     fn test_established() -> Established {
         let resp_kp = generate_keypair();
         let init_kp = generate_keypair();
@@ -2250,6 +3658,159 @@ mod tests {
         assert_eq!(a.pmtu.max_mss_for_packet(false), 1368);
     }
 
+    /// #388: periodic feedback only while data moves, plus a keepalive.
+    #[test]
+    fn idle_sessions_stop_periodic_feedback_and_keep_alive() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        // Past the capabilities exchange, which would take a tick.
+        b.settle_capabilities();
+        let dgs: Vec<Vec<u8>> = a
+            .on_tun_packet(&[0x45u8; 200], 100)
+            .iter()
+            .map(|d| d.bytes.clone())
+            .collect();
+        assert!(a.is_active(100), "sending makes a session active");
+        for dg in &dgs {
+            let _ = b.on_udp_datagram(dg, 100);
+        }
+        assert!(b.is_active(100), "receiving data makes a session active");
+        assert!(b.is_active(100 + FEEDBACK_LINGER_MS - 1));
+        assert!(
+            !b.is_active(100 + FEEDBACK_LINGER_MS),
+            "linger is exclusive"
+        );
+        // Within the linger window, feedback flows on its 30 ms cadence.
+        assert!(b.tick(200).is_some(), "active receiver sends feedback");
+        // Exactly every feedback interval while active.
+        let small = |out: Option<&[yip_io::poll::EgressDatagram]>| {
+            out.is_some_and(|o| o.iter().any(|d| d.bytes.len() < 1_000))
+        };
+        let interval = b.feedback_interval_ms;
+        assert!(!small(b.tick(200 + interval - 1)));
+        assert!(small(b.tick(200 + interval)), "feedback on the interval");
+        let last_feedback = 200 + interval;
+        // Long after the last data, nothing until the keepalive is due.
+        let quiet = 100 + FEEDBACK_LINGER_MS + 1;
+        assert!(!b.is_active(quiet));
+        let mut sent = 0;
+        let mut t = quiet;
+        while t < last_feedback + IDLE_KEEPALIVE_MS - 50 {
+            // MTU probes (padded to the probed size) may still go out;
+            // periodic feedback (small control packets) must not.
+            sent += b.tick(t).map_or(0, |out| {
+                out.iter().filter(|d| d.bytes.len() < 1_000).count()
+            });
+            t += 10;
+        }
+        assert_eq!(
+            sent, 0,
+            "an idle session sends no feedback between keepalives"
+        );
+        let keepalive_at = last_feedback + IDLE_KEEPALIVE_MS;
+        assert!(
+            b.tick(keepalive_at)
+                .is_some_and(|out| out.iter().any(|d| d.bytes.len() < 1_000)),
+            "keepalive after IDLE_KEEPALIVE_MS"
+        );
+        assert!(
+            b.tick(keepalive_at + 10)
+                .is_none_or(|out| out.iter().all(|d| d.bytes.len() >= 1_000)),
+            "then no feedback again"
+        );
+        // The next keepalive is due exactly IDLE_KEEPALIVE_MS later.
+        let next = keepalive_at + IDLE_KEEPALIVE_MS;
+        assert!(b
+            .tick(next - 1)
+            .is_none_or(|out| out.iter().all(|d| d.bytes.len() >= 1_000)));
+        assert!(
+            b.tick(next)
+                .is_some_and(|out| out.iter().any(|d| d.bytes.len() < 1_000)),
+            "keepalive exactly IDLE_KEEPALIVE_MS after the last one"
+        );
+    }
+
+    /// #390/#393: the empty frame a rekey sends to confirm its new epoch is
+    /// neither traffic nor data on either side: otherwise every rekey would
+    /// mark the new epoch as carrying data, and an idle session would rekey
+    /// on the short interval forever.
+    #[test]
+    fn an_empty_confirm_frame_is_not_traffic_or_data() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let confirm: Vec<Vec<u8>> = a
+            .on_tun_packet(&[], 100_000)
+            .iter()
+            .map(|d| d.bytes.clone())
+            .collect();
+        assert!(!confirm.is_empty(), "the confirm frame is sent");
+        assert!(!a.is_active(100_000) && !a.carried_data());
+        for dg in &confirm {
+            let _ = b.on_udp_datagram(dg, 100_001);
+        }
+        assert!(!b.is_active(100_001) && !b.carried_data());
+        let data: Vec<Vec<u8>> = a
+            .on_tun_packet(&[0x45u8; 60], 200_000)
+            .iter()
+            .map(|d| d.bytes.clone())
+            .collect();
+        assert!(a.is_active(200_000) && a.carried_data());
+        for dg in &data {
+            let _ = b.on_udp_datagram(dg, 200_001);
+        }
+        assert!(b.is_active(200_001) && b.carried_data());
+    }
+
+    /// #388: received control (feedback, keepalives) is not activity, so two
+    /// idle peers cannot keep each other's feedback going.
+    #[test]
+    fn control_packets_do_not_make_a_session_active() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let keepalive: Vec<Vec<u8>> = a
+            .tick(IDLE_KEEPALIVE_MS)
+            .expect("first keepalive")
+            .iter()
+            .map(|d| d.bytes.clone())
+            .collect();
+        assert!(
+            !a.is_active(IDLE_KEEPALIVE_MS),
+            "sending a keepalive is not activity"
+        );
+        for dg in &keepalive {
+            let _ = b.on_udp_datagram(dg, IDLE_KEEPALIVE_MS);
+        }
+        assert!(
+            !b.is_active(IDLE_KEEPALIVE_MS),
+            "receiving one is not activity either"
+        );
+    }
+
+    #[test]
+    fn sent_log_reserves_its_bound_on_the_first_insert() {
+        let mut log = SentLog::new(64);
+        assert_eq!(log.order.capacity(), 0, "an idle session holds no log");
+        assert_eq!(log.bare.capacity(), 0);
+        log.insert(1, FlowClass::Bulk, 100);
+        assert!(log.order.capacity() >= 64);
+        assert!(log.bare.capacity() >= 64);
+        assert!(log.map.capacity() >= 64);
+        let cap = log.order.capacity();
+        for c in 2..200 {
+            log.insert(c, FlowClass::Bulk, 100);
+        }
+        assert_eq!(log.order.capacity(), cap, "bounded, no regrowth");
+    }
+
+    #[test]
+    fn warm_drained_sizes_every_buffer_once() {
+        let mut bufs: Vec<Vec<u8>> = (0..4).map(|_| Vec::new()).collect();
+        warm_drained(&mut bufs);
+        assert!(bufs.iter().all(|b| b.capacity() >= 2048));
+        // Already warm: a buffer that was given back smaller is left alone.
+        bufs[1] = Vec::with_capacity(8);
+        warm_drained(&mut bufs);
+        assert!(bufs[1].capacity() < 2048);
+        warm_drained(&mut []);
+    }
+
     #[test]
     fn sent_log_count_classes_in_range_works() {
         // 1. Empty log / range
@@ -2318,6 +3879,58 @@ mod tests {
     }
 
     #[test]
+    fn sent_log_tracks_bare_packets() {
+        let mut log = SentLog::new(4);
+        assert_eq!(log.count_bare(0, 100), 0);
+        for c in [2, 5, 6, 9] {
+            log.mark_bare(c);
+        }
+        assert!(log.is_bare(5));
+        assert!(!log.is_bare(4));
+        assert_eq!(log.count_bare(2, 9), 4, "inclusive");
+        assert_eq!(log.count_bare(3, 8), 2);
+        assert_eq!(log.count_bare(8, 3), 0, "inverted range");
+        log.mark_bare(12);
+        assert!(!log.is_bare(2), "oldest evicted at capacity");
+        assert_eq!(log.count_bare(0, 100), 4);
+        log.mark_bare(11);
+        assert!(
+            log.is_bare(11) && log.is_bare(12),
+            "late counter keeps order"
+        );
+        assert_eq!(log.count_bare(11, 12), 2);
+    }
+
+    /// Only packets without repair symbols reveal the raw loss rate.
+    #[test]
+    fn only_unprotected_packets_are_logged_as_bare() {
+        // 1400-byte IPv4 TCP segments: Bulk, two symbols each.
+        let mut inner = vec![0u8; 1400];
+        inner[0] = 0x45;
+        inner[2..4].copy_from_slice(&1400u16.to_be_bytes());
+        inner[9] = 6;
+        inner[32] = 5 << 4;
+        inner[33] = 0x10;
+
+        let (mut a, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+        for _ in 0..200 {
+            a.transport.observe_loss(FlowClass::Bulk, 0.0);
+        }
+        let mut out = Vec::new();
+        a.on_tun_into(&inner, 1, &mut out);
+        assert_eq!(out.len(), 2, "two source symbols, no parity");
+        assert_eq!(a.sent_log.bare.len(), 1);
+
+        a.transport.set_fec_repair_ratio(1.0);
+        out.clear();
+        a.on_tun_into(&inner, 2, &mut out);
+        assert!(out.len() > 2);
+        assert_eq!(a.sent_log.bare.len(), 1, "protected: not logged");
+        assert!(a.emit_feedback_into_scratch(100));
+        assert_eq!(a.sent_log.bare.len(), 2, "feedback is always bare");
+    }
+
+    #[test]
     fn sent_log_binary_search_under_churn_with_wrapped_ring() {
         let mut log = SentLog::new(10);
         // Insert 25 monotonic counters (1..=25). This forces the VecDeque to wrap around its ring buffer.
@@ -2380,6 +3993,1325 @@ mod tests {
                 default: 0,
             }
         );
+    }
+
+    /// Deliver a feedback report from `b` to `a`, returning how many datagrams
+    /// `a` answers with.
+    fn feed_report(
+        a: &mut DataPlane,
+        b: &mut DataPlane,
+        high_counter: u64,
+        missing: Vec<u64>,
+        now_ms: u64,
+    ) -> usize {
+        report_datagrams(a, b, high_counter, missing, now_ms).len()
+    }
+
+    /// [`feed_report`], returning what `a` answers with.
+    fn report_datagrams(
+        a: &mut DataPlane,
+        b: &mut DataPlane,
+        high_counter: u64,
+        missing: Vec<u64>,
+        now_ms: u64,
+    ) -> Vec<yip_io::poll::EgressDatagram> {
+        let frame = ControlFrame::Feedback(yip_transport::LossReport {
+            delivered_count: 0,
+            high_counter,
+            missing,
+        });
+        let sealed = b.session.seal(&frame.encode()).unwrap();
+        let mut dg = vec![PacketType::Control as u8];
+        dg.extend_from_slice(&b.session.wire_counter(sealed.counter).to_be_bytes());
+        dg.extend_from_slice(&sealed.ciphertext);
+        match a.on_udp_datagram(&dg, now_ms) {
+            Outcome::Send(pkts) => pkts.to_vec(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Queue `count` one-symbol Bulk objects for retransmission.
+    fn stock_retx(a: &mut DataPlane, count: u64, now_ms: u64) {
+        for c in 0..count {
+            let oid = u16::try_from(c).unwrap().saturating_add(1);
+            a.sent_log.insert(c, FlowClass::Bulk, 1000);
+            a.retx
+                .put(c, vec![0xA5; 1000], FlowClass::Bulk, oid, now_ms);
+        }
+    }
+
+    /// #312: a NACK repeated to survive report loss must not be answered twice
+    /// while the first repair is in flight, but must be once it is overdue.
+    #[test]
+    fn repeated_nack_is_answered_once_per_round_trip() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        stock_retx(&mut a, 2, 0);
+        a.rtt.on_send(1, 0);
+        // Round trip of 100 ms, and the first NACK for counter 0.
+        assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 100), 2, "k=1 + 1");
+        assert_eq!(a.rtt.srtt_ms(), Some(100));
+        assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 110), 0);
+        assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 174), 0);
+        assert_eq!(
+            feed_report(&mut a, &mut b, 1, vec![0], 175),
+            3,
+            "overdue repair is re-sent with more protection"
+        );
+        assert_eq!(a.arq_retx_count, 2);
+    }
+
+    /// A repeated NACK is a request, not evidence of more loss.
+    #[test]
+    fn repeated_nack_does_not_inflate_measured_loss() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        stock_retx(&mut a, 100, 0);
+        feed_report(&mut a, &mut b, 99, vec![7], 10);
+        let after_first = a.bulk_repair_ratio();
+        for i in 0..20u64 {
+            let c = 100 + i;
+            a.sent_log.insert(c, FlowClass::Bulk, 1000);
+            feed_report(&mut a, &mut b, c, vec![7], 20 + i);
+        }
+        assert!(
+            a.bulk_repair_ratio() < after_first,
+            "parity must decay while nothing new is lost"
+        );
+    }
+
+    /// Repair traffic is bounded by traffic sent, so a congested path is not
+    /// answered with ever more load.
+    #[test]
+    fn retransmissions_stop_at_the_budget_and_resume_as_it_is_earned() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let nacks = 64;
+        stock_retx(&mut a, 2_000, 0);
+        let mut sent = 0;
+        for i in 0..20u64 {
+            let missing = (i * nacks..(i + 1) * nacks).collect();
+            sent += feed_report(&mut a, &mut b, 1_999, missing, 1 + i);
+        }
+        assert_eq!(
+            sent,
+            usize::try_from(RETX_BUDGET_START / RETX_COST_PER_SYMBOL).unwrap(),
+            "exactly the starting budget"
+        );
+        assert_eq!(feed_report(&mut a, &mut b, 1_999, vec![1_990], 50), 0);
+
+        // Five datagrams sent earn two repair symbols: one retransmission.
+        let mut out = Vec::new();
+        let mut inner = vec![0u8; 60];
+        inner[0] = 0x45;
+        for _ in 0..100 {
+            if out.len() >= 5 {
+                break;
+            }
+            a.on_tun_into(&inner, 60, &mut out);
+        }
+        assert!(out.len() >= 5, "sending produces datagrams");
+        assert_eq!(feed_report(&mut a, &mut b, 1_999, vec![1_990], 70), 2);
+    }
+
+    /// Gaps wait for a repair round trip only while one could be coming.
+    #[test]
+    fn reorder_hold_follows_rtt_only_while_something_is_repairable() {
+        let floor = yip_transport::reorder::DEFAULT_REORDER_DEADLINE_MS;
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.refresh_reorder_hold();
+        assert_eq!(a.reorder_buffer.deadline_ms(), floor);
+
+        a.detector.on_seen(0, 0);
+        a.detector.on_delivered(0);
+        a.detector.on_seen(2, 0);
+        a.detector.on_delivered(2);
+        a.refresh_reorder_hold();
+        assert_eq!(
+            a.reorder_buffer.deadline_ms(),
+            floor,
+            "round trip not yet known"
+        );
+
+        a.rtt.on_send(1, 0);
+        feed_report(&mut a, &mut b, 1, vec![], 50);
+        a.refresh_reorder_hold();
+        // srtt 50, var 25 -> upper 150; 50 + 2 * 150 + slack.
+        assert_eq!(
+            a.reorder_buffer.deadline_ms(),
+            350 + REPAIR_HOLD_SLACK_MS,
+            "repair plus two retries"
+        );
+
+        a.detector.on_delivered(1);
+        a.refresh_reorder_hold();
+        assert_eq!(a.reorder_buffer.deadline_ms(), floor, "nothing to wait for");
+    }
+
+    /// After a rekey the new epoch keeps a repair hold for the gaps the old
+    /// one is still waiting on, sized by the round trip it carried over.
+    #[test]
+    fn adopted_epoch_holds_for_the_old_epochs_repairs() {
+        let floor = yip_transport::reorder::DEFAULT_REORDER_DEADLINE_MS;
+        let (mut old, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        old.rtt.on_send(1, 0);
+        feed_report(&mut old, &mut b, 1, vec![], 50);
+        old.detector.on_seen(0, 0);
+        old.detector.on_delivered(0);
+        old.detector.on_seen(2, 0);
+        old.detector.on_delivered(2);
+
+        let (mut new, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        new.adopt_path_state(&mut old);
+        assert_eq!(
+            new.reorder_buffer.deadline_ms(),
+            350 + REPAIR_HOLD_SLACK_MS,
+            "the old epoch still waits on counter 1"
+        );
+        new.set_held_for_previous(false);
+        assert_eq!(
+            new.reorder_buffer.deadline_ms(),
+            floor,
+            "nothing left to wait for"
+        );
+
+        // An old epoch with nothing outstanding leaves no hold behind.
+        let (mut done, mut d) = dataplane_pair(TunnelMode::L3Tun, false);
+        done.rtt.on_send(1, 0);
+        feed_report(&mut done, &mut d, 1, vec![], 50);
+        let (mut next, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        next.adopt_path_state(&mut done);
+        assert_eq!(next.reorder_buffer.deadline_ms(), floor);
+    }
+
+    #[test]
+    fn adopted_epoch_preserves_loss_ratio_and_feedback_interval() {
+        let (mut old, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+        for _ in 0..10 {
+            old.transport.observe_loss(FlowClass::Bulk, 0.10);
+        }
+        old.gap_feedback_interval_ms = 42;
+        let old_ratio = old.transport.bulk_repair_ratio();
+        assert!(
+            old_ratio > 0.0,
+            "expected non-zero bulk repair ratio after loss"
+        );
+
+        let (mut new, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        new.adopt_path_state(&mut old);
+        assert!((new.transport.bulk_repair_ratio() - old_ratio).abs() < 1e-6);
+        assert_eq!(new.gap_feedback_interval_ms, 42);
+    }
+
+    /// The hold is capped, and not applied at all past the longest round trip
+    /// worth waiting out.
+    #[test]
+    fn reorder_hold_has_limits() {
+        let floor = yip_transport::reorder::DEFAULT_REORDER_DEADLINE_MS;
+        for (min, then, want) in [
+            (MAX_REPAIR_RTT_MS, 3_000, MAX_REPAIR_HOLD_MS),
+            (MAX_REPAIR_RTT_MS + 1, 3_000, floor),
+        ] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            a.rtt.on_send(1, 0);
+            feed_report(&mut a, &mut b, 1, vec![], min);
+            a.rtt.on_send(2, min + 1);
+            feed_report(&mut a, &mut b, 2, vec![], min + 1 + then);
+            assert_eq!(a.repair_hold_ms(), want, "minimum round trip {min} ms");
+        }
+    }
+
+    /// More losses than one report carries go out together; more than one
+    /// emission carries shortens the wait for the next.
+    #[test]
+    fn loss_backlog_sends_several_reports_at_once() {
+        let per_emission = u64::try_from(MAX_NACK * MAX_REPORTS_PER_EMISSION).unwrap();
+        for (holes, reports, interval) in [
+            (1, 1, MIN_GAP_FEEDBACK_INTERVAL_MS),
+            (100, 2, MIN_GAP_FEEDBACK_INTERVAL_MS),
+            (
+                per_emission + 1,
+                MAX_REPORTS_PER_EMISSION,
+                MIN_BACKLOG_FEEDBACK_INTERVAL_MS,
+            ),
+        ] {
+            let (mut a, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+            for c in [0, holes + 1] {
+                a.detector.on_seen(c, 0);
+                a.detector.on_delivered(c);
+            }
+            assert!(a.emit_feedback_into_scratch(10));
+            assert_eq!(a.tick_scratch.len(), reports, "{holes} holes");
+            assert_eq!(a.gap_feedback_interval_ms, interval, "{holes} holes");
+        }
+    }
+
+    /// Feedback is broadcast to every shard. One shard's counters say nothing
+    /// about another's round trip or loss window.
+    #[test]
+    fn feedback_about_another_shards_counters_is_not_used_for_timing() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_shard(1, 4);
+        b.set_shard(0, 4);
+        a.rtt.on_send(5, 0);
+        a.sent_log.insert(5, FlowClass::Bulk, 1000);
+
+        feed_report(&mut a, &mut b, 8_002, vec![], 30);
+        assert_eq!(a.rtt.srtt_ms(), None);
+        assert_eq!(a.last_loss_report_high, 0);
+
+        feed_report(&mut a, &mut b, 5, vec![], 50);
+        assert_eq!(a.rtt.srtt_ms(), Some(50));
+        assert_eq!(a.last_loss_report_high, 5);
+    }
+
+    fn types(sent: &[yip_io::poll::EgressDatagram]) -> Vec<u8> {
+        sent.iter().map(|d| d.bytes[0]).collect()
+    }
+
+    /// Run `b`'s shard count message, if one is due, into `a`.
+    fn advertise(b: &mut DataPlane, a: &mut DataPlane, now_ms: u64) -> bool {
+        let sent = b.tick(now_ms).map(<[_]>::to_vec).unwrap_or_default();
+        for dg in &sent {
+            let _ = a.on_udp_datagram(&dg.bytes, now_ms);
+        }
+        a.peer_shards.is_some_and(|(_, at)| at == now_ms)
+    }
+
+    #[test]
+    fn data_is_steered_only_to_a_peer_with_as_many_shards() {
+        let (data, steered) = (PacketType::Data as u8, PacketType::SteeredData as u8);
+        for (ours, theirs, want) in [(4, 4, steered), (4, 2, data), (2, 4, data)] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            a.set_shard(1, ours);
+            b.set_shard(0, theirs);
+            assert_eq!(
+                types(a.on_tun_packet(&[0; 100], 0)),
+                [data],
+                "not yet known"
+            );
+            assert!(advertise(&mut b, &mut a, 10));
+            let sent = a.on_tun_packet(&[1; 100], 11).to_vec();
+            assert_eq!(types(&sent), [want], "{ours} and {theirs} shards");
+            assert!(matches!(
+                b.on_udp_datagram(&sent[0].bytes, 12),
+                Outcome::TunWrite(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_single_shard_neither_steers_nor_advertises() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        assert!(!advertise(&mut b, &mut a, 10_000));
+        a.peer_shards = Some((1, 10_000));
+        let sent = a.on_tun_packet(&[0; 100], 10_001).to_vec();
+        assert_eq!(types(&sent), [PacketType::Data as u8]);
+    }
+
+    #[test]
+    fn a_shard_count_is_repeated_expires_and_follows_a_rekey() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_shard(1, 4);
+        b.set_shard(0, 4);
+        assert!(advertise(&mut b, &mut a, 10));
+        assert!(!b.shards_due(10 + SHARDS_INTERVAL_MS - 1));
+        assert!(b.shards_due(10 + SHARDS_INTERVAL_MS));
+        assert!(!a.shards_due(1_000_000), "only shard 0 tells the peer");
+
+        let last = 10 + PEER_SHARDS_TTL_MS - 1;
+        assert_eq!(a.data_type(last), PacketType::SteeredData);
+        assert_eq!(a.data_type(last + 1), PacketType::Data);
+
+        let (mut next, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        next.set_shard(1, 4);
+        assert_eq!(next.data_type(11), PacketType::Data);
+        next.inherit_peer_shards(&a);
+        assert_eq!(next.data_type(11), PacketType::SteeredData);
+    }
+
+    /// Tick `from` at `now_ms` and hand what it sends to `to`, unless `lose`.
+    /// Returns how many datagrams `from` sent, and how many `to` sent back.
+    fn tick_to(
+        from: &mut DataPlane,
+        to: &mut DataPlane,
+        now_ms: u64,
+        lose: bool,
+    ) -> (usize, usize) {
+        let sent = from.tick(now_ms).map(<[_]>::to_vec).unwrap_or_default();
+        let mut back = 0;
+        if !lose {
+            for dg in &sent {
+                back += match to.on_udp_datagram(&dg.bytes, now_ms) {
+                    Outcome::Send(p)
+                    | Outcome::TunWriteThenSend(_, p)
+                    | Outcome::TunWriteBatchThenSend(_, p) => p.len(),
+                    _ => 0,
+                };
+            }
+        }
+        (sent.len(), back)
+    }
+
+    /// Make both sessions active: each sends the other a data packet.
+    fn activate(a: &mut DataPlane, b: &mut DataPlane, now_ms: u64) {
+        for dg in a.on_tun_packet(&[0x45u8; 60], now_ms).to_vec() {
+            let _ = b.on_udp_datagram(&dg.bytes, now_ms);
+        }
+        for dg in b.on_tun_packet(&[0x45u8; 60], now_ms).to_vec() {
+            let _ = a.on_udp_datagram(&dg.bytes, now_ms);
+        }
+        assert!(a.is_active(now_ms) && b.is_active(now_ms));
+    }
+
+    fn knows_and_heard(dp: &DataPlane) -> bool {
+        dp.peer_ratchets() && dp.peer_acked()
+    }
+
+    /// Exchange `Capabilities` between `a` and `b`, both active.
+    fn exchange_capabilities(a: &mut DataPlane, b: &mut DataPlane, from_ms: u64) {
+        activate(a, b, from_ms);
+        for t in [from_ms + 10, from_ms + 20, from_ms + 30, from_ms + 40] {
+            tick_to(a, b, t, false);
+            tick_to(b, a, t, false);
+        }
+    }
+
+    /// `Capabilities` tells the peer how many shards send, which it learns.
+    #[test]
+    fn capabilities_tell_the_peer_how_many_shards_send() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        assert_eq!(b.peer_shard_count(), None);
+        a.set_shard(0, 4);
+        exchange_capabilities(&mut a, &mut b, 100_000);
+        assert_eq!(b.peer_shard_count(), Some(4));
+        assert_eq!(a.peer_shard_count(), Some(1));
+    }
+
+    /// A peer that sends no `Capabilities` leaves the count unknown.
+    #[test]
+    fn a_legacy_peer_leaves_the_shard_count_unknown() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_ratchet_supported(false);
+        exchange_capabilities(&mut a, &mut b, 100_000);
+        assert_eq!(b.peer_shard_count(), None);
+    }
+
+    /// Sized for a single-shard peer, the replay state is one small window;
+    /// unknown, it keeps the 840 classes.
+    #[test]
+    fn sizing_the_replay_for_one_shard_shrinks_it() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let unknown = b.replay_heap_bytes();
+        b.size_replay_for_peer(None);
+        assert_eq!(b.replay_heap_bytes(), unknown);
+        b.size_replay_for_peer(Some(1));
+        assert!(
+            b.replay_heap_bytes() * 50 < unknown,
+            "{}",
+            b.replay_heap_bytes()
+        );
+        // Packets still open, once each.
+        let dgs = a.on_tun_packet(&[0x45u8; 60], 1_000).to_vec();
+        let delivered = dgs
+            .iter()
+            .filter(|dg| !matches!(b.on_udp_datagram(&dg.bytes, 1_000), Outcome::None))
+            .count();
+        assert!(delivered > 0, "the first delivery opens");
+        let replayed = dgs
+            .iter()
+            .filter(|dg| !matches!(b.on_udp_datagram(&dg.bytes, 1_001), Outcome::None))
+            .count();
+        assert_eq!(replayed, 0, "a replayed packet was delivered");
+        // The count it was sized for stands in until the peer says its own.
+        assert_eq!(b.peer_shard_count(), Some(1));
+    }
+
+    /// A shard count from the peer that disagrees with the one the replay
+    /// state was sized for asks for a rekey, which sizes it afresh.
+    #[test]
+    fn a_shard_count_that_disagrees_with_the_sizing_wants_a_rekey() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        b.size_replay_for_peer(Some(2));
+        assert!(!b.replay_mismatched(), "nothing heard yet");
+        exchange_capabilities(&mut a, &mut b, 100_000);
+        assert_eq!(b.peer_shard_count(), Some(1));
+        assert!(b.replay_mismatched());
+
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        b.size_replay_for_peer(Some(1));
+        exchange_capabilities(&mut a, &mut b, 100_000);
+        assert!(!b.replay_mismatched(), "the count agrees");
+    }
+
+    /// Tick both every second from `from_ms` for `intervals` keepalive
+    /// intervals, delivering everything.
+    fn idle_along(a: &mut DataPlane, b: &mut DataPlane, from_ms: u64, intervals: u64) -> u64 {
+        let mut t = from_ms;
+        while t < from_ms + intervals * IDLE_KEEPALIVE_MS {
+            tick_to(a, b, t, false);
+            tick_to(b, a, t, false);
+            t += 1_000;
+        }
+        t
+    }
+
+    /// While data moves, the exchange takes the first tick and the next.
+    #[test]
+    fn capabilities_are_exchanged_on_first_tick() {
+        const T: u64 = 100_000;
+        for staggered in [true, false] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            activate(&mut a, &mut b, T);
+            // No keepalive is due: this is the active path alone.
+            a.last_feedback_ms = T;
+            b.last_feedback_ms = T;
+            if staggered {
+                tick_to(&mut a, &mut b, T + 10, false);
+                tick_to(&mut b, &mut a, T + 20, false);
+                tick_to(&mut a, &mut b, T + 30, false);
+                tick_to(&mut b, &mut a, T + 40, false);
+            } else {
+                let from_a = a.tick(T + 10).map(<[_]>::to_vec).unwrap_or_default();
+                let from_b = b.tick(T + 10).map(<[_]>::to_vec).unwrap_or_default();
+                for dg in &from_a {
+                    let _ = b.on_udp_datagram(&dg.bytes, T + 15);
+                }
+                for dg in &from_b {
+                    let _ = a.on_udp_datagram(&dg.bytes, T + 15);
+                }
+                tick_to(&mut a, &mut b, T + 20, false);
+                tick_to(&mut b, &mut a, T + 20, false);
+            }
+            assert!(knows_and_heard(&a), "a, staggered: {staggered}");
+            assert!(knows_and_heard(&b), "b, staggered: {staggered}");
+            // Nothing more to say, however long the session idles.
+            let mut t = T + 50;
+            while t < T + 6 * IDLE_KEEPALIVE_MS {
+                assert!(!a.capabilities_due(t) && !b.capabilities_due(t), "{t}");
+                tick_to(&mut a, &mut b, t, false);
+                tick_to(&mut b, &mut a, t, false);
+                t += 1_000;
+            }
+        }
+    }
+
+    /// An idle epoch says it in place of keepalives it sends anyway.
+    #[test]
+    fn idle_capability_exchange_adds_no_datagrams() {
+        let run = |supported: bool| {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            a.set_ratchet_supported(supported);
+            b.set_ratchet_supported(supported);
+            let (mut from_a, mut from_b) = (0, 0);
+            let mut t = 3_000;
+            assert!(!a.is_active(t) && !b.is_active(t));
+            while t < 3_000 + 6 * IDLE_KEEPALIVE_MS {
+                let (sent, back) = tick_to(&mut a, &mut b, t, false);
+                from_a += sent;
+                from_b += back;
+                let (sent, back) = tick_to(&mut b, &mut a, t, false);
+                from_b += sent;
+                from_a += back;
+                t += 1_000;
+            }
+            (from_a, from_b, knows_and_heard(&a) && knows_and_heard(&b))
+        };
+        let (a_caps, b_caps, done) = run(true);
+        let (a_none, b_none, _) = run(false);
+        assert!(done, "the exchange completes on keepalives alone");
+        assert!(a_none > 0, "keepalives go out");
+        assert_eq!((a_caps, b_caps), (a_none, b_none));
+    }
+
+    #[test]
+    fn capabilities_resent_until_received() {
+        const K: u64 = IDLE_KEEPALIVE_MS;
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        assert!(!a.capabilities_due(K - 1), "idle: waits for the keepalive");
+        tick_to(&mut a, &mut b, K, true);
+        assert!(!b.peer_ratchets());
+        assert!(!a.capabilities_due(2 * K - 1));
+        assert!(a.capabilities_due(2 * K));
+        tick_to(&mut a, &mut b, 2 * K, false);
+        assert!(b.peer_ratchets(), "the resend got through");
+
+        // Toward a peer that never answers: the first send and three more.
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let mut sends = 0;
+        let mut t = 10;
+        while t < 10 + 20 * K {
+            if a.capabilities_due(t) {
+                sends += 1;
+            }
+            tick_to(&mut a, &mut b, t, true);
+            t += 1_000;
+        }
+        assert_eq!(sends, 4);
+        assert_eq!(a.caps_sends, 4);
+        assert!(!a.peer_ratchets() && !a.peer_acked());
+    }
+
+    /// b hears a, but a does not hear b: b keeps answering until a does, and
+    /// never takes itself as heard before a has heard it.
+    #[test]
+    fn capabilities_resent_while_the_peer_has_not_learned() {
+        const K: u64 = IDLE_KEEPALIVE_MS;
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let mut t = K;
+        while t < 7 * K {
+            tick_to(&mut a, &mut b, t, false);
+            tick_to(&mut b, &mut a, t, t < 3 * K);
+            assert!(a.peer_ratchets() || !b.peer_acked(), "{t}");
+            t += 1_000;
+        }
+        assert!(knows_and_heard(&a) && knows_and_heard(&b));
+    }
+
+    /// a's reply to b is lost, so b never hears that a has its `Capabilities`.
+    /// That costs b a few resends in this epoch; the next starts over.
+    #[test]
+    fn a_lost_reply_costs_only_that_epoch() {
+        const T: u64 = 100_000;
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        activate(&mut a, &mut b, T);
+        tick_to(&mut a, &mut b, T + 10, false);
+        tick_to(&mut b, &mut a, T + 20, false);
+        tick_to(&mut a, &mut b, T + 30, true);
+        assert!(knows_and_heard(&a));
+        assert!(b.peer_ratchets() && !b.peer_acked());
+        let mut t = T + 40;
+        while t < T + 10 * IDLE_KEEPALIVE_MS {
+            tick_to(&mut a, &mut b, t, false);
+            tick_to(&mut b, &mut a, t, false);
+            t += 1_000;
+        }
+        assert!(!b.peer_acked(), "a has nothing to answer");
+        assert_eq!(b.caps_sends, 4, "b's sends in this epoch are bounded");
+
+        let (mut a2, mut b2) = dataplane_pair(TunnelMode::L3Tun, false);
+        a2.adopt_path_state(&mut a);
+        b2.adopt_path_state(&mut b);
+        assert!(
+            !a2.peer_ratchets() && !b2.peer_ratchets(),
+            "a new epoch asks again"
+        );
+        idle_along(&mut a2, &mut b2, t, 3);
+        assert!(knows_and_heard(&a2) && knows_and_heard(&b2));
+    }
+
+    #[test]
+    fn legacy_peer_sends_no_capabilities() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        b.set_ratchet_supported(false);
+        let mut t = 10;
+        while t < 10 + 5 * IDLE_KEEPALIVE_MS {
+            assert!(!b.capabilities_due(t));
+            tick_to(&mut a, &mut b, t, false);
+            tick_to(&mut b, &mut a, t, false);
+            t += 1_000;
+        }
+        assert!(!a.peer_ratchets() && !a.peer_acked());
+        assert!(!b.peer_ratchets() && !b.peer_acked(), "b ignores a's");
+    }
+
+    #[test]
+    fn a_new_epoch_learns_capabilities_afresh_and_only_shard_0_sends_them() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let t = idle_along(&mut a, &mut b, 3_000, 3);
+        assert!(knows_and_heard(&a) && knows_and_heard(&b));
+
+        let (mut next, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        next.adopt_path_state(&mut a);
+        assert!(!next.peer_ratchets() && !next.peer_acked());
+        assert!(next.capabilities_due(t), "a new epoch asks again");
+
+        let (mut shard, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        shard.set_shard(1, 4);
+        assert!(!shard.capabilities_due(t), "only shard 0 tells the peer");
+    }
+
+    // ── clock-driven key steps ─────────────────────────────────────────────
+
+    /// A pair past the capability exchange whose epoch began at `created`.
+    fn ratcheting_pair(created: u64) -> (DataPlane, DataPlane) {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        for dp in [&mut a, &mut b] {
+            dp.settle_capabilities();
+            dp.set_created_ms(created);
+        }
+        (a, b)
+    }
+
+    fn ratchet_interval(dp: &DataPlane) -> u64 {
+        crate::epoch::rekey_interval_for(RATCHET_MS, dp.conn_tag())
+    }
+
+    /// A data packet from `from` to `to`, sealed at `now_ms`.
+    fn data_from(from: &mut DataPlane, now_ms: u64) -> Vec<yip_io::poll::EgressDatagram> {
+        from.on_tun_packet(&[0x45u8; 60], now_ms).to_vec()
+    }
+
+    /// Whether `to` delivers an inner packet from `dgs` at `now_ms`.
+    fn delivers(to: &mut DataPlane, dgs: &[yip_io::poll::EgressDatagram], now_ms: u64) -> bool {
+        dgs.iter().any(|dg| {
+            matches!(
+                to.on_udp_datagram(&dg.bytes, now_ms),
+                Outcome::TunWrite(_)
+                    | Outcome::TunWriteThenSend(..)
+                    | Outcome::TunWriteBatch(_)
+                    | Outcome::TunWriteBatchThenSend(..)
+            )
+        })
+    }
+
+    /// The counter a data datagram carries on the wire.
+    fn data_wire_counter(dg: &yip_io::poll::EgressDatagram) -> u64 {
+        let at = yip_io::reuseport::COUNTER_OFFSET;
+        u64::from_be_bytes(dg.bytes[at..at + 8].try_into().unwrap())
+    }
+
+    fn steps(dp: &DataPlane) -> [u64; 4] {
+        [
+            dp.session.send_step(),
+            dp.session.recv_step(),
+            dp.ctrl_codec.send_step(),
+            dp.ctrl_codec.recv_step(),
+        ]
+    }
+
+    #[test]
+    fn keys_step_on_the_clock_while_idle() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let interval = ratchet_interval(&a);
+        let early = data_from(&mut a, CREATED + 10);
+        let _ = a.tick(CREATED + interval - 1);
+        assert_eq!(steps(&a), [0; 4], "not before the boundary");
+        assert_eq!(a.ratchet_step(CREATED + interval), 1);
+        let _ = a.tick(CREATED + interval);
+        let _ = b.tick(CREATED + interval);
+        assert_eq!(steps(&a), [1; 4], "no packet needed");
+        assert_eq!(steps(&b), [1; 4]);
+        let past_grace = CREATED + interval + PHASE_GRACE_MS;
+        let _ = b.tick(past_grace);
+        assert!(
+            !delivers(&mut b, &early, past_grace),
+            "the step-0 key is gone"
+        );
+        let _ = a.tick(CREATED + 2 * interval);
+        assert_eq!(steps(&a), [2; 4]);
+    }
+
+    #[test]
+    fn packet_sealed_before_a_boundary_opens_after_it() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let boundary = CREATED + ratchet_interval(&a);
+        let late = data_from(&mut a, boundary - 1);
+        let _ = a.tick(boundary);
+        let _ = b.tick(boundary);
+        assert!(delivers(&mut b, &late, boundary + PHASE_GRACE_MS - 1));
+        // And the stepped keys carry what follows.
+        let next = data_from(&mut a, boundary + 1);
+        assert_ne!(data_wire_counter(&next[0]) & yip_crypto::PHASE_BIT, 0);
+        assert!(delivers(&mut b, &next, boundary + 1));
+        assert!(delivers(
+            &mut a,
+            &data_from(&mut b, boundary + 2),
+            boundary + 2
+        ));
+    }
+
+    #[test]
+    fn sender_ahead_by_less_than_grace_still_opens() {
+        const CREATED: u64 = 100_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        a.set_created_ms(CREATED - 5_000);
+        let b_boundary = CREATED + ratchet_interval(&b);
+        // a has stepped, b has not yet.
+        let t = b_boundary - 2_000;
+        let _ = a.tick(t);
+        let _ = b.tick(t);
+        assert_eq!(a.session.send_step(), 1);
+        assert_eq!(b.session.recv_step(), 0);
+        assert!(delivers(&mut b, &data_from(&mut a, t), t), "a's step 1");
+        assert!(delivers(&mut a, &data_from(&mut b, t), t), "b's step 0");
+        assert_eq!(b.session.recv_step(), 0, "the next key is not kept");
+        let _ = b.tick(b_boundary);
+        assert!(delivers(&mut b, &data_from(&mut a, b_boundary), b_boundary));
+        assert!(delivers(&mut a, &data_from(&mut b, b_boundary), b_boundary));
+    }
+
+    #[test]
+    fn no_stepping_without_peer_capability() {
+        const CREATED: u64 = 1_000;
+        // b never hears from a, so it never learns that a ratchets; a hears
+        // b, a legacy peer that never says so.
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_created_ms(CREATED);
+        b.set_created_ms(CREATED);
+        b.set_ratchet_supported(false);
+        let end = CREATED + 3 * ratchet_interval(&a) + 1;
+        let mut t = CREATED;
+        while t < end {
+            tick_to(&mut a, &mut b, t, true);
+            tick_to(&mut b, &mut a, t, false);
+            t += 1_000;
+        }
+        for dp in [&a, &b] {
+            assert_eq!(steps(dp), [0; 4]);
+            assert_eq!(dp.ratchet_step(end), 0);
+        }
+        let sent = data_from(&mut a, end);
+        assert_eq!(data_wire_counter(&sent[0]) & yip_crypto::PHASE_BIT, 0);
+        assert!(delivers(&mut b, &sent, end));
+    }
+
+    #[test]
+    fn data_and_control_frames_carry_the_phase_bit() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let t = CREATED + ratchet_interval(&a);
+        let _ = a.tick(t);
+        let _ = b.tick(t);
+        let sent = data_from(&mut a, t);
+        let wire = data_wire_counter(&sent[0]);
+        let plain = wire & !yip_crypto::PHASE_BIT;
+        assert_ne!(wire & yip_crypto::PHASE_BIT, 0, "data carries the phase");
+        assert!(a.sent_log.get(plain).is_some(), "sent log holds it plain");
+        assert!(a.sent_log.get(wire).is_none());
+        assert!(delivers(&mut b, &sent, t));
+        assert_eq!(b.replay_latest(), plain, "replay holds it plain");
+        let report = b.detector.report(t);
+        assert_eq!(report.high_counter, plain, "loss detector holds it plain");
+
+        let feedback = b.tick(t + 50).expect("feedback").to_vec();
+        assert_eq!(feedback[0].bytes[0], PacketType::Control as u8);
+        let fb_wire = u64::from_be_bytes(feedback[0].bytes[1..9].try_into().unwrap());
+        assert_ne!(fb_wire & yip_crypto::PHASE_BIT, 0, "control carries it");
+        for dg in &feedback {
+            let _ = a.on_udp_datagram(&dg.bytes, t + 50);
+        }
+        assert_eq!(a.rtt.srtt_ms(), Some(50), "RTT matched the plain counter");
+    }
+
+    #[test]
+    fn a_repair_carries_the_phase_its_packet_was_sealed_under() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let boundary = CREATED + ratchet_interval(&a);
+        // A bulk TCP segment: the class that is repaired.
+        let mut segment = vec![0x45, 0x00, 0x04, 0x28];
+        segment.extend_from_slice(&[0, 1, 0x40, 0, 64, 6, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]);
+        segment.extend_from_slice(&[0x04, 0xd2, 0, 80, 0, 0, 0, 1, 0, 0, 0, 0]);
+        segment.extend_from_slice(&[0x50, 0x10, 0xff, 0xff, 0, 0, 0, 0]);
+        segment.resize(1064, 0xA5);
+        let lost = a.on_tun_packet(&segment, boundary - 100).to_vec();
+        let plain = data_wire_counter(&lost[0]);
+        assert_eq!(plain & yip_crypto::PHASE_BIT, 0);
+        let _ = a.tick(boundary);
+        let _ = b.tick(boundary);
+        let repairs = report_datagrams(&mut a, &mut b, plain, vec![plain], boundary + 10);
+        assert!(!repairs.is_empty(), "a repairs");
+        assert_eq!(data_wire_counter(&repairs[0]), plain, "under its old phase");
+        assert!(delivers(&mut b, &repairs, boundary + 10));
+    }
+
+    #[test]
+    fn a_crypto_pool_seals_under_the_stepped_key() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        a.set_crypto_workers(1);
+        let boundary = CREATED + ratchet_interval(&a);
+        let before = data_from(&mut a, boundary - 1);
+        let _ = a.tick(boundary);
+        let _ = b.tick(boundary);
+        let after = data_from(&mut a, boundary + 1);
+        assert_ne!(data_wire_counter(&after[0]) & yip_crypto::PHASE_BIT, 0);
+        assert!(delivers(&mut b, &after, boundary + 1));
+        assert!(
+            delivers(&mut b, &before, boundary + 2),
+            "and the one before"
+        );
+    }
+
+    /// b knows that a ratchets, but a never got b's `Capabilities`. b steps at
+    /// the boundary; its packet is proof enough for a.
+    #[test]
+    fn peer_that_missed_capabilities_learns_from_a_stepped_packet() {
+        const CREATED: u64 = 1_000;
+        for control in [false, true] {
+            let (mut a, mut b) = ratcheting_pair(CREATED);
+            a.caps = PeerCapabilities::default();
+            a.set_shard(0, 2);
+            let boundary = CREATED + ratchet_interval(&a);
+            let _ = a.tick(boundary);
+            let _ = b.tick(boundary);
+            assert_eq!(a.session.send_step(), 0);
+            assert_eq!(b.session.send_step(), 1);
+            let t = boundary + 1;
+            if control {
+                let fb = report_datagrams(&mut a, &mut b, 0, vec![], t);
+                assert!(fb.is_empty());
+                assert_eq!(a.counters.ingress_open_errors.load(Ordering::Relaxed), 0);
+            } else {
+                assert!(delivers(&mut a, &data_from(&mut b, t), t), "opens");
+            }
+            assert!(a.peer_ratchets() && a.peer_acked(), "control: {control}");
+            assert_eq!(steps(&a), [1; 4], "and steps");
+            assert!(delivers(&mut b, &data_from(&mut a, t + 1), t + 1));
+            // The other shards hear of it.
+            // At most two: an opened control packet and the learned
+            // `Capabilities`. Bounded, so a broken `take_opened_control`
+            // fails the test instead of looping forever.
+            let shared: Vec<_> = std::iter::from_fn(|| a.take_opened_control())
+                .take(3)
+                .collect();
+            assert!(shared.len() <= 2, "control: {control}");
+            assert!(
+                shared.iter().any(|(_, p)| ControlFrame::decode(p)
+                    == Some(ControlFrame::Capabilities {
+                        ratchet: true,
+                        seen: true,
+                        shards: None,
+                    })),
+                "control: {control}"
+            );
+        }
+    }
+
+    /// With one shard there is no one to tell: learning from a stepped
+    /// packet queues no `Capabilities` for other shards.
+    #[test]
+    fn an_unsharded_peer_shares_nothing_when_it_learns_from_a_stepped_packet() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        a.caps = PeerCapabilities::default();
+        let boundary = CREATED + ratchet_interval(&a);
+        let _ = a.tick(boundary);
+        let _ = b.tick(boundary);
+        let t = boundary + 1;
+        assert!(delivers(&mut a, &data_from(&mut b, t), t), "opens");
+        assert!(a.peer_ratchets());
+        assert_eq!(a.take_opened_control(), None);
+    }
+
+    /// The clock step counts whole intervals, and stops at
+    /// [`MAX_RATCHET_STEP`] however far the clock runs.
+    #[test]
+    fn clock_step_counts_intervals_up_to_the_cap() {
+        const CREATED: u64 = 1_000;
+        let (a, _b) = ratcheting_pair(CREATED);
+        let interval = ratchet_interval(&a);
+        assert_eq!(a.clock_step(CREATED + 3 * interval - 1), Some(2));
+        assert_eq!(a.clock_step(CREATED + 3 * interval), Some(3));
+        let far = CREATED + (MAX_RATCHET_STEP + 5) * interval;
+        assert_eq!(a.clock_step(far), Some(MAX_RATCHET_STEP));
+        assert_eq!(a.clock_step(u64::MAX), Some(MAX_RATCHET_STEP));
+    }
+
+    /// A packet repaired after a step goes out under the phase it was sealed
+    /// with: odd steps set the phase bit, even ones do not.
+    #[test]
+    fn sent_wire_counter_keeps_the_phase_each_packet_was_sealed_under() {
+        const CREATED: u64 = 1_000;
+        let (mut a, _b) = ratcheting_pair(CREATED);
+        let interval = ratchet_interval(&a);
+        let last_sent = |a: &mut DataPlane, t: u64| {
+            let _ = data_from(a, t);
+            a.session.send_counter() - 1
+        };
+        for t in 1..4 {
+            let _ = data_from(&mut a, CREATED + t);
+        }
+        let c0 = last_sent(&mut a, CREATED + 4);
+        assert!(c0 > 1);
+        assert_eq!(a.sent_wire_counter(c0), c0, "step 0: no phase bit");
+
+        let _ = a.tick(CREATED + interval);
+        assert_eq!(a.session.send_step(), 1);
+        let c1 = last_sent(&mut a, CREATED + interval + 1);
+        assert_eq!(a.sent_wire_counter(c1), c1 | yip_crypto::PHASE_BIT);
+        assert_eq!(a.sent_wire_counter(c0), c0, "sealed under step 0");
+
+        let _ = a.tick(CREATED + 2 * interval);
+        assert_eq!(a.session.send_step(), 2);
+        let c2 = last_sent(&mut a, CREATED + 2 * interval + 1);
+        assert_eq!(a.sent_wire_counter(c2), c2, "step 2: no phase bit");
+        assert_eq!(
+            a.sent_wire_counter(c1),
+            c1 | yip_crypto::PHASE_BIT,
+            "sealed under step 1"
+        );
+    }
+
+    /// Two shards sharing one replay window both open the same stepped
+    /// packet before either records it: only the first delivers it.
+    #[test]
+    fn fallback_open_rejects_a_replay() {
+        let (k_ab, k_ba) = ([0x11u8; 32], [0x22u8; 32]);
+        let mut sender = yip_crypto::Session::from_raw_keys(&k_ab, &k_ba, 0, 1).unwrap();
+        sender.advance_send_to(1);
+        let sealed = sender.seal(b"once").unwrap();
+        let (counter, phase) = split_wire_counter(sender.wire_counter(sealed.counter));
+        let mut r1 = yip_crypto::Session::from_raw_keys(&k_ba, &k_ab, 0, 2).unwrap();
+        let mut r2 = yip_crypto::Session::from_raw_keys(&k_ba, &k_ab, 1, 2).unwrap();
+        r2.use_replay(r1.share_replay());
+        let (mut out1, mut out2) = (Vec::new(), Vec::new());
+        // Both pass the replay check and open before either commits.
+        assert!(r1.check_replay(counter) && r2.check_replay(counter));
+        assert!(open_under_step(
+            &r1,
+            &mut None,
+            1,
+            counter,
+            phase,
+            &sealed.ciphertext,
+            &mut out1
+        ));
+        assert!(open_under_step(
+            &r2,
+            &mut None,
+            1,
+            counter,
+            phase,
+            &sealed.ciphertext,
+            &mut out2
+        ));
+        assert!(matches!(
+            commit_stepped(&mut r1, 1, counter, &mut out1),
+            Opened::Stepped(1)
+        ));
+        assert_eq!(out1, b"once");
+        assert!(matches!(
+            commit_stepped(&mut r2, 1, counter, &mut out2),
+            Opened::No
+        ));
+        assert!(out2.is_empty(), "nothing to deliver");
+        // And once recorded, it is refused outright.
+        let mut out3 = Vec::new();
+        assert!(matches!(
+            open_at_step(
+                &mut r2,
+                &mut None,
+                1,
+                counter,
+                phase,
+                &sealed.ciphertext,
+                &mut out3
+            ),
+            Opened::No
+        ));
+    }
+
+    /// The fallback derives a step's key once and opens later packets of
+    /// that step with it; a packet of another step derives that one's.
+    #[test]
+    fn fallback_cipher_is_derived_once_per_step() {
+        let (k_ab, k_ba) = ([0x11u8; 32], [0x22u8; 32]);
+        let mut sender = yip_crypto::Session::from_raw_keys(&k_ab, &k_ba, 0, 1).unwrap();
+        let receiver = yip_crypto::Session::from_raw_keys(&k_ba, &k_ab, 0, 1).unwrap();
+        let mut seal_at = |step: u64| {
+            sender.advance_send_to(step);
+            let sealed = sender.seal(b"hi").unwrap();
+            let (counter, phase) = split_wire_counter(sender.wire_counter(sealed.counter));
+            (counter, phase, sealed.ciphertext)
+        };
+        let mut cache: FallbackCipher = None;
+        let mut out = Vec::new();
+        let (c, p, ct) = seal_at(1);
+        assert!(open_under_step(
+            &receiver, &mut cache, 1, c, p, &ct, &mut out
+        ));
+        assert_eq!(cache.as_ref().map(|(s, _)| *s), Some(1));
+        // A session whose own keys are wrong still opens step 1: the key
+        // comes from the cache, not from a new derivation.
+        let stranger = yip_crypto::Session::from_raw_keys(&[9; 32], &[8; 32], 0, 1).unwrap();
+        let (c, p, ct) = seal_at(1);
+        assert!(open_under_step(
+            &stranger, &mut cache, 1, c, p, &ct, &mut out
+        ));
+        assert_eq!(out, b"hi");
+        // Step 2 is derived afresh, from the session.
+        let (c, p, ct) = seal_at(2);
+        assert!(open_under_step(
+            &receiver, &mut cache, 2, c, p, &ct, &mut out
+        ));
+        assert_eq!(cache.as_ref().map(|(s, _)| *s), Some(2));
+    }
+
+    /// The cached fallback key goes once the receive keys step.
+    #[test]
+    fn fallback_cipher_is_cleared_when_the_keys_step() {
+        const CREATED: u64 = 1_000;
+        let (mut a, _) = ratcheting_pair(CREATED);
+        a.fallback_cipher = Some((1, ChaCha20Poly1305Cipher::new([5; 32])));
+        a.step_keys(CREATED + 1);
+        assert!(a.fallback_cipher.is_some(), "kept while the step stays");
+        a.step_keys(CREATED + ratchet_interval(&a));
+        assert!(a.fallback_cipher.is_none());
+    }
+
+    /// Between key events a packet's key check does nothing; at each it
+    /// acts: the step's boundary, then the end of its grace.
+    #[test]
+    fn step_keys_waits_for_the_next_key_event() {
+        const CREATED: u64 = 1_000_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let b1 = CREATED + ratchet_interval(&a);
+        let early = data_from(&mut b, CREATED + 1);
+        let late = data_from(&mut b, CREATED + 2);
+        a.step_keys(CREATED);
+        assert_eq!(a.next_key_event, b1);
+        a.step_keys(b1 - 1);
+        assert_eq!(a.session.recv_step(), 0);
+        a.step_keys(b1);
+        assert_eq!(a.session.recv_step(), 1);
+        assert_eq!(a.next_key_event, b1 + PHASE_GRACE_MS);
+        assert!(
+            delivers(&mut a, &early, b1 + PHASE_GRACE_MS - 1),
+            "step 0 kept"
+        );
+        assert!(
+            !delivers(&mut a, &late, b1 + PHASE_GRACE_MS),
+            "erased at the grace's end"
+        );
+        assert_eq!(a.next_key_event, b1 + ratchet_interval(&a));
+        // A new start time drops the deadline.
+        a.set_created_ms(CREATED - ratchet_interval(&a));
+        assert_eq!(a.next_key_event, 0);
+        a.step_keys(b1 + PHASE_GRACE_MS);
+        assert_eq!(a.session.recv_step(), 2);
+    }
+
+    /// An epoch that does not step keeps no deadline, so that learning its
+    /// peer steps takes effect on the next packet.
+    #[test]
+    fn step_keys_keeps_no_deadline_until_the_epoch_steps() {
+        const CREATED: u64 = 1_000;
+        let (mut a, _) = unaware_of_the_peer(CREATED);
+        let b1 = CREATED + ratchet_interval(&a);
+        a.step_keys(b1 + 1);
+        assert_eq!(a.next_key_event, 0);
+        a.caps.ratchets = true;
+        a.step_keys(b1 + 2);
+        assert_eq!(a.session.recv_step(), 1);
+    }
+
+    /// A packet under a step that does not fit the clock teaches nothing.
+    #[test]
+    fn a_wrong_step_is_no_proof() {
+        const CREATED: u64 = 1_000_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        a.caps = PeerCapabilities::default();
+        let interval = ratchet_interval(&a);
+        // b is two steps on, a's clock says one, well clear of either boundary.
+        b.set_created_ms(CREATED - interval);
+        let t = CREATED + interval + interval / 2;
+        let _ = b.tick(t);
+        assert_eq!(b.session.send_step(), 2);
+        assert!(!delivers(&mut a, &data_from(&mut b, t), t));
+        assert!(!a.peer_ratchets());
+        assert_eq!(steps(&a), [0; 4]);
+    }
+
+    /// C1 (R10 b): b is suspended for longer than the grace. Its `now_ms`
+    /// stops, a's runs on; the suspend offset puts b's key steps back in
+    /// line with a's, so packets keep opening both ways across boundaries.
+    #[test]
+    fn suspend_offset_keeps_steps_aligned() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let interval = ratchet_interval(&a);
+        let suspended = PHASE_GRACE_MS + 20_000;
+        let resume = CREATED + interval / 4;
+        b.set_clock_offset(suspended);
+        // From the resume on, b's clock reads `suspended` less than a's.
+        let mut t = resume + suspended;
+        while t < CREATED + 3 * interval {
+            let tb = t - suspended;
+            assert!(delivers(&mut b, &data_from(&mut a, t), tb), "a->b at {t}");
+            assert!(delivers(&mut a, &data_from(&mut b, tb), t), "b->a at {t}");
+            t += 5_000;
+        }
+        assert_eq!(a.session.send_step(), 2);
+        assert_eq!(steps(&b), steps(&a));
+    }
+
+    /// The offset in force when an epoch begins is part of its clock: a
+    /// suspend before it has no bearing on its steps.
+    #[test]
+    fn an_offset_from_before_the_epoch_moves_no_step() {
+        const CREATED: u64 = 1_000;
+        let (_, mut b) = ratcheting_pair(CREATED);
+        let interval = ratchet_interval(&b);
+        b.set_clock_offset(10 * interval);
+        b.set_created_ms(CREATED);
+        assert_eq!(b.ratchet_step(CREATED + interval - 1), 0);
+        assert_eq!(b.ratchet_step(CREATED + interval), 1);
+        b.set_clock_offset(11 * interval);
+        assert_eq!(
+            b.ratchet_step(CREATED + interval),
+            2,
+            "a later suspend counts"
+        );
+    }
+
+    /// A node that does not yet know the peer steps its keys, at `created`.
+    fn unaware_of_the_peer(created: u64) -> (DataPlane, DataPlane) {
+        let (mut a, b) = ratcheting_pair(created);
+        a.caps = PeerCapabilities::default();
+        (a, b)
+    }
+
+    /// The fallback's choice of step, around a boundary, for each phase.
+    #[test]
+    fn fallback_step_follows_the_clock_and_the_phase() {
+        const CREATED: u64 = 1_000_000;
+        let (a, _) = unaware_of_the_peer(CREATED);
+        let interval = ratchet_interval(&a);
+        let b2 = CREATED + 2 * interval;
+        // Inside a step, away from either boundary: only the clock's step.
+        let mid = CREATED + interval + interval / 2;
+        assert_eq!(a.fallback_step(mid, true), Some(1));
+        assert_eq!(a.fallback_step(mid, false), None);
+        let mid3 = mid + 2 * interval;
+        assert_eq!(a.fallback_step(mid3, true), Some(3));
+        assert_eq!(a.fallback_step(mid3, false), None);
+        // Shortly after a boundary, the other phase is the step before.
+        assert_eq!(a.fallback_step(b2 + 1_000, false), Some(2));
+        assert_eq!(a.fallback_step(b2 + 1_000, true), Some(1));
+        assert_eq!(a.fallback_step(b2 + PHASE_GRACE_MS - 1, true), Some(1));
+        assert_eq!(a.fallback_step(b2 + PHASE_GRACE_MS, true), None);
+        // Shortly before one, the step after.
+        assert_eq!(a.fallback_step(b2 - PHASE_GRACE_MS, false), Some(2));
+        assert_eq!(a.fallback_step(b2 - PHASE_GRACE_MS - 1, false), None);
+        assert_eq!(a.fallback_step(b2 - 1, true), Some(1));
+        // Never the step the session already has: step 0 is no fallback.
+        let b1 = CREATED + interval;
+        assert_eq!(a.fallback_step(CREATED + 1_000, false), None);
+        assert_eq!(a.fallback_step(b1 + 1_000, false), None, "k-1 = 0");
+        assert_eq!(a.fallback_step(CREATED, true), None);
+    }
+
+    /// No fallback once the peer is known to step its keys, nor on a node
+    /// that does not step its own.
+    #[test]
+    fn fallback_only_while_the_capability_is_unknown() {
+        const CREATED: u64 = 1_000_000;
+        let (mut a, _) = unaware_of_the_peer(CREATED);
+        let t = CREATED + ratchet_interval(&a) + 1_000;
+        assert_eq!(a.fallback_step(t, true), Some(1));
+        a.set_ratchet_supported(false);
+        assert_eq!(a.fallback_step(t, true), None, "does not step");
+        a.set_ratchet_supported(true);
+        a.caps.ratchets = true;
+        assert_eq!(a.fallback_step(t, true), None, "knows already");
+        a.caps = PeerCapabilities::default();
+        a.created_ms = None;
+        assert_eq!(a.fallback_step(t, true), None, "not current");
+    }
+
+    /// Just past a boundary, a packet the peer sealed just before it (its
+    /// clock a little behind) opens under the step before the clock's.
+    #[test]
+    fn fallback_opens_the_step_before_just_after_a_boundary() {
+        const CREATED: u64 = 1_000_000;
+        let (mut a, mut b) = unaware_of_the_peer(CREATED);
+        let b2 = CREATED + 2 * ratchet_interval(&a);
+        let _ = b.tick(b2 - 500);
+        assert_eq!(b.session.send_step(), 1);
+        let t = b2 + 1_000;
+        assert!(delivers(&mut a, &data_from(&mut b, b2 - 500), t), "opens");
+        assert!(a.peer_ratchets());
+        assert_eq!(a.session.recv_step(), 2, "and steps by the clock");
+    }
+
+    /// After a fallback open under the step before the clock's, the rest of
+    /// that step's packets open too: its key is kept as the previous one.
+    #[test]
+    fn fallback_to_the_step_before_keeps_that_step_open() {
+        const CREATED: u64 = 1_000_000;
+        let (mut a, mut b) = unaware_of_the_peer(CREATED);
+        let b2 = CREATED + 2 * ratchet_interval(&a);
+        let _ = b.tick(b2 - 500);
+        let first = data_from(&mut b, b2 - 500);
+        let second = data_from(&mut b, b2 - 400);
+        let t = b2 + 1_000;
+        assert!(delivers(&mut a, &first, t), "opens");
+        assert_eq!(a.session.recv_step(), 2);
+        assert!(delivers(&mut a, &second, t + 1), "and so does the next");
+    }
+
+    /// Just before a boundary, a packet the peer sealed just after it (its
+    /// clock a little ahead) opens under the step after the clock's.
+    #[test]
+    fn fallback_opens_the_step_after_just_before_a_boundary() {
+        const CREATED: u64 = 1_000_000;
+        let (mut a, mut b) = unaware_of_the_peer(CREATED);
+        let b2 = CREATED + 2 * ratchet_interval(&a);
+        let _ = b.tick(b2 + 500);
+        assert_eq!(b.session.send_step(), 2);
+        let t = b2 - 5_000;
+        assert!(delivers(&mut a, &data_from(&mut b, b2 + 500), t), "opens");
+        assert!(a.peer_ratchets());
+        assert_eq!(a.session.recv_step(), 1, "steps by its own clock");
+    }
+
+    /// Outside the grace on either side of a boundary, neither neighbour is
+    /// tried.
+    #[test]
+    fn fallback_tries_no_neighbour_outside_the_grace() {
+        const CREATED: u64 = 1_000_000;
+        let (mut a, mut b) = unaware_of_the_peer(CREATED);
+        let b2 = CREATED + 2 * ratchet_interval(&a);
+        // The peer has stepped to 2; our clock is still well inside step 1.
+        let _ = b.tick(b2);
+        let early = b2 - PHASE_GRACE_MS - 1_000;
+        assert!(!delivers(&mut a, &data_from(&mut b, b2), early));
+        // The peer is still at 1; our clock is well past the boundary.
+        let (mut a, mut b) = unaware_of_the_peer(CREATED);
+        let b2 = CREATED + 2 * ratchet_interval(&a);
+        let _ = b.tick(b2 - 1);
+        let late = b2 + PHASE_GRACE_MS + 1_000;
+        assert!(!delivers(&mut a, &data_from(&mut b, b2 - 1), late));
+        assert!(!a.peer_ratchets());
+    }
+
+    /// The socket filter reads the counter at this offset.
+    #[test]
+    fn the_counter_is_readable_where_the_socket_filter_expects_it() {
+        let (mut a, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_shard(3, 8);
+        for want in [3u64, 11, 19] {
+            let sent = a.on_tun_packet(&[0; 100], 0).to_vec();
+            let at = yip_io::reuseport::COUNTER_OFFSET;
+            let counter = sent[0].bytes[at..at + 8].try_into().unwrap();
+            assert_eq!(u64::from_be_bytes(counter), want);
+        }
+    }
+
+    /// #311: the stock FEC config must not pin parity on a clean link.
+    #[test]
+    fn default_fec_config_lets_clean_link_parity_reach_zero() {
+        let (mut a, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let adaptive = yip_proto::control::FecConfig::default();
+        a.apply_fec_config(&adaptive);
+        for _ in 0..200 {
+            a.transport.observe_loss(FlowClass::Bulk, 0.0);
+        }
+        assert_eq!(a.bulk_repair_ratio(), 0.0);
+
+        let hostile = yip_proto::control::FecPreset::Hostile.default_config();
+        a.apply_fec_config(&hostile);
+        for _ in 0..200 {
+            a.transport.observe_loss(FlowClass::Bulk, 0.0);
+        }
+        assert!((a.bulk_repair_ratio() - 0.30).abs() < 1e-6, "pinned floor");
+
+        a.apply_fec_config(&adaptive);
+        for _ in 0..200 {
+            a.transport.observe_loss(FlowClass::Bulk, 0.0);
+        }
+        assert_eq!(a.bulk_repair_ratio(), 0.0, "floor lifted again");
     }
 
     #[test]
@@ -2735,5 +5667,558 @@ mod tests {
             1220,
             "IPv6 MSS must strictly clamp to 1220 floor per RFC 8200"
         );
+    }
+
+    #[test]
+    fn prev_send_cipher_only_kept_for_plaintext_retx_and_cleared_after_grace() {
+        const CREATED: u64 = 1_000;
+        let (mut a, _b) = ratcheting_pair(CREATED);
+        let interval = ratchet_interval(&a);
+
+        // Step 1 with no plaintext entries in `retx`: prev_send_cipher must stay None.
+        let b1 = CREATED + interval;
+        a.step_keys(b1);
+        assert!(
+            a.prev_send_cipher.is_none(),
+            "prev_send_cipher must not be retained when retx has no plaintext entries"
+        );
+
+        // Insert a deferred-seal plaintext entry via prepare_outbound_item (large TCP -> Bulk -> arq=true).
+        let mut pkt = vec![0u8; 1200];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&1200u16.to_be_bytes());
+        pkt[9] = 6; // TCP
+        let item = a
+            .prepare_outbound_item(&pkt, 0, b1 + 10)
+            .expect("prepare_outbound_item succeeds");
+        assert!(a.retx.has_plaintext());
+        assert_eq!(item.buf_idx, 0);
+
+        // Step 2: prev_send_cipher is retained during PHASE_GRACE_MS.
+        let b2 = CREATED + 2 * interval;
+        a.step_keys(b2);
+        assert!(
+            a.prev_send_cipher.is_some(),
+            "prev_send_cipher must be retained during grace when retx has plaintext"
+        );
+
+        // Once PHASE_GRACE_MS elapses, prev_send_cipher must be cleared for forward secrecy.
+        a.step_keys(b2 + PHASE_GRACE_MS);
+        assert!(
+            a.prev_send_cipher.is_none(),
+            "prev_send_cipher must be cleared once PHASE_GRACE_MS elapses"
+        );
+    }
+
+    #[test]
+    fn mixed_prepare_outbound_item_and_on_tun_into_retx_does_not_double_seal() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let mut pkt0 = vec![0u8; 1200];
+        pkt0[0] = 0x45;
+        pkt0[2..4].copy_from_slice(&1200u16.to_be_bytes());
+        pkt0[9] = 6; // TCP -> Bulk (arq=true)
+        let mut pkt1 = pkt0.clone();
+        pkt1[100] = 0xab;
+
+        // Counter 0: pipeline offload path stores plaintext in `retx`.
+        let item0 = a
+            .prepare_outbound_item(&pkt0, 0, CREATED + 1)
+            .expect("prepare_outbound_item");
+        let c0 = split_wire_counter(item0.wire_counter).0;
+        assert!(a.retx.get_with_kind(c0, CREATED + 1).expect("c0 in retx").3);
+
+        // Counter 1: fallback `on_tun_into` path stores ciphertext in `retx`.
+        let mut out = Vec::new();
+        a.on_tun_into(&pkt1, CREATED + 2, &mut out);
+        assert!(!out.is_empty());
+        let c1 = split_wire_counter(data_wire_counter(&out[0])).0;
+        assert!(
+            !a.retx.get_with_kind(c1, CREATED + 2).expect("c1 in retx").3,
+            "on_tun_into entry must be tagged as ciphertext, not plaintext"
+        );
+
+        // Ask `a` to ARQ-retransmit counter 1 via a signed LossReport from `b`.
+        a.retx_budget = RETX_BUDGET_MAX;
+        let report = yip_transport::LossReport {
+            delivered_count: 1,
+            high_counter: c1 + 1,
+            missing: vec![c1],
+        };
+        let frame = ControlFrame::Feedback(report);
+        let sealed = b.session.seal(&frame.encode()).expect("seal feedback");
+        let mut ctrl_dg = vec![PacketType::Control as u8];
+        ctrl_dg.extend_from_slice(&sealed.counter.to_be_bytes());
+        ctrl_dg.extend_from_slice(&sealed.ciphertext);
+        let retx_dgs = match a.on_udp_datagram(&ctrl_dg, CREATED + 10) {
+            Outcome::Send(dgs) => dgs.to_vec(),
+            _ => panic!("expected ARQ Send outcome"),
+        };
+        assert!(!retx_dgs.is_empty(), "expected repair datagrams for c1");
+        // Verify `b` can actually decrypt and deliver `pkt1` (not double-sealed).
+        assert!(
+            delivers(&mut b, &retx_dgs, CREATED + 20),
+            "ARQ repair of on_tun_into packet must decrypt cleanly (not double-sealed)"
+        );
+    }
+
+    #[test]
+    fn on_preopened_single_symbol_commits_and_rejects_replay() {
+        const CREATED: u64 = 1_000;
+        let (_a, mut b) = ratcheting_pair(CREATED);
+        let payload = [0x45u8; 64];
+
+        // First delivery of counter 7 succeeds.
+        assert!(
+            !matches!(
+                b.on_preopened_single_symbol(7, FlowClass::Default, &payload, CREATED + 1),
+                Outcome::None
+            ),
+            "first delivery of preopened counter 7 must succeed"
+        );
+        // Replaying counter 7 must be rejected by the committed replay window.
+        assert!(
+            matches!(
+                b.on_preopened_single_symbol(7, FlowClass::Default, &payload, CREATED + 2),
+                Outcome::None
+            ),
+            "replayed preopened counter 7 must be rejected"
+        );
+    }
+
+    #[test]
+    fn step_keys_multi_step_jump_clears_prev_send_cipher() {
+        const CREATED: u64 = 1_000;
+        let (mut a, _b) = ratcheting_pair(CREATED);
+        let interval = ratchet_interval(&a);
+
+        // Store a plaintext Bulk packet in `retx` at step 0.
+        let mut pkt = vec![0u8; 1200];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&1200u16.to_be_bytes());
+        pkt[9] = 6;
+        a.prepare_outbound_item(&pkt, 0, CREATED + 10)
+            .expect("prepare_outbound_item");
+        assert!(a.retx.has_plaintext());
+
+        // Jump directly from step 0 to step 2 (>= 2-step jump): prev_send_cipher must be None.
+        a.step_keys(CREATED + 2 * interval);
+        assert!(
+            a.prev_send_cipher.is_none(),
+            "a >=2-step ratchet jump must clear prev_send_cipher"
+        );
+    }
+
+    #[test]
+    fn pipeline_outbound_single_symbol_interop_with_on_udp_datagram() {
+        use crate::pipeline_work::{PipelineBatchWork, PipelineStageWork};
+        use yip_io::pipeline::{Batch, Direction, StageWork};
+
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let payload = b"pipeline-on-to-pipeline-off-interop";
+
+        let item = a
+            .prepare_outbound_item(payload, 0, CREATED + 1)
+            .expect("prepare_outbound_item");
+        assert_eq!(
+            item.repair, 0,
+            "clean path must exercise zero-repair fast path"
+        );
+
+        let mut batch = Batch::new();
+        batch.bufs[0][..payload.len()].copy_from_slice(payload);
+        batch.lens[0] = payload.len();
+        batch.count = 1;
+        let mut work = PipelineBatchWork::new();
+        work.outbound.push(item);
+        batch.work_state = Some(Box::new(work));
+
+        PipelineStageWork.process(Direction::Outbound, &mut batch);
+        assert_eq!(batch.egress.len(), 1);
+
+        // Feed the worker-emitted datagram directly into `b.on_udp_datagram`
+        // (the `pipeline = off` / `FecReassembler` fallback path).
+        match b.on_udp_datagram(&batch.egress[0].bytes, CREATED + 2) {
+            Outcome::TunWrite(inner) => assert_eq!(inner, payload),
+            Outcome::TunWriteThenSend(inner, _) => assert_eq!(inner, payload),
+            _ => {
+                panic!("pipeline=off receiver must decode and deliver pipeline=on fast-path frame")
+            }
+        }
+    }
+
+    #[test]
+    fn clean_link_retx_bypass_warms_up_rearms_on_loss_and_cools_down() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let mut bulk = vec![0u8; 1200];
+        bulk[0] = 0x45;
+        bulk[2..4].copy_from_slice(&1200u16.to_be_bytes());
+        bulk[9] = 6; // TCP -> Bulk (arq=true)
+
+        // 1. Warmup (counter < 1024): buffered in retx.
+        let item0 = a.prepare_outbound_item(&bulk, 0, CREATED + 1).unwrap();
+        let c0 = split_wire_counter(item0.wire_counter).0;
+        assert!(
+            a.retx.get(c0, CREATED + 1).is_some(),
+            "warmup packet must be buffered"
+        );
+
+        // 2. Past warmup (counter >= 1024) with no loss: bypassed on clean link.
+        a.session.reserve_counters(1024).unwrap();
+        let item_clean = a.prepare_outbound_item(&bulk, 0, CREATED + 2).unwrap();
+        let c_clean = split_wire_counter(item_clean.wire_counter).0;
+        assert!(c_clean >= 1024);
+        assert!(
+            a.retx.get(c_clean, CREATED + 2).is_none(),
+            "sustained clean link must skip retx copy past warmup"
+        );
+
+        // 3. Feedback reporting a missing packet re-arms `last_loss_seen_ms` and resumes retx buffering.
+        let report = yip_transport::LossReport {
+            delivered_count: 100,
+            high_counter: c_clean + 1,
+            missing: vec![c_clean],
+        };
+        let sealed = b
+            .session
+            .seal(&ControlFrame::Feedback(report).encode())
+            .unwrap();
+        let mut ctrl_dg = vec![PacketType::Control as u8];
+        ctrl_dg.extend_from_slice(&sealed.counter.to_be_bytes());
+        ctrl_dg.extend_from_slice(&sealed.ciphertext);
+        let _ = a.on_udp_datagram(&ctrl_dg, CREATED + 100);
+        assert_eq!(a.last_loss_seen_ms, Some(CREATED + 100));
+
+        let item_loss = a.prepare_outbound_item(&bulk, 0, CREATED + 200).unwrap();
+        let c_loss = split_wire_counter(item_loss.wire_counter).0;
+        assert!(
+            a.retx.get(c_loss, CREATED + 200).is_some(),
+            "loss feedback must re-arm retx buffering"
+        );
+
+        // 4. `adopt_path_state` preserves `last_loss_seen_ms` across rekey.
+        let (mut a_next, _) = ratcheting_pair(CREATED + 300);
+        a_next.adopt_path_state(&mut a);
+        assert_eq!(a_next.last_loss_seen_ms, Some(CREATED + 100));
+
+        // 5. After 10 s cooldown with repair == 0, clean-link bypass resumes.
+        let (mut a_cool, _) = ratcheting_pair(CREATED);
+        a_cool.last_loss_seen_ms = Some(CREATED + 100);
+        a_cool.session.reserve_counters(1024).unwrap();
+        let item_after = a_cool
+            .prepare_outbound_item(&bulk, 0, CREATED + 10_200)
+            .unwrap();
+        let c_after = split_wire_counter(item_after.wire_counter).0;
+        assert!(
+            a_cool.retx.get(c_after, CREATED + 10_200).is_none(),
+            "retx bypass must resume after 10 s clean cooldown"
+        );
+    }
+
+    #[test]
+    fn prepare_outbound_item_traffic_syn_bare_and_repair_retx() {
+        const CREATED: u64 = 1_000;
+        let (mut a, _) = ratcheting_pair(CREATED);
+
+        // 1. Empty payload must not advance last_traffic_ms; non-empty must.
+        let _ = a.prepare_outbound_item(&[], 0, CREATED + 50).unwrap();
+        assert_ne!(a.last_traffic_ms, CREATED + 50);
+        let mut bulk = vec![0u8; 1000];
+        bulk[0] = 0x45;
+        bulk[1] = 0x20; // DSCP CS1 -> FlowClass::Bulk
+        bulk[2..4].copy_from_slice(&1000u16.to_be_bytes());
+        bulk[9] = 6; // TCP
+        let item_bulk = a.prepare_outbound_item(&bulk, 0, CREATED + 60).unwrap();
+        assert_eq!(a.last_traffic_ms, CREATED + 60);
+        assert_eq!(item_bulk.class, FlowClass::Bulk);
+        assert_eq!(item_bulk.repair, 0);
+        let c_bulk = split_wire_counter(item_bulk.wire_counter).0;
+        // Bare marking: Bulk with repair == 0 is marked bare; Realtime is not.
+        let sent_bare = a.sent_log.count_bare(c_bulk, c_bulk + 1);
+        assert_eq!(sent_bare, 1);
+
+        // 2. TCP SYN MSS clamping on L3 (!self.l2).
+        let mut syn = vec![0u8; 44];
+        syn[0] = 0x45;
+        syn[2..4].copy_from_slice(&44u16.to_be_bytes());
+        syn[9] = 6; // TCP
+        syn[20 + 12] = 6 << 4; // data offset = 24 bytes (4B MSS option)
+        syn[20 + 13] = 0x02; // SYN
+        syn[20 + 20] = 2; // MSS kind
+        syn[20 + 21] = 4; // MSS len
+        syn[20 + 22..20 + 24].copy_from_slice(&1460u16.to_be_bytes());
+        let item_syn = a.prepare_outbound_item(&syn, 0, CREATED + 70).unwrap();
+        assert!(
+            item_syn.clamped_syn.is_some(),
+            "L3 prepare_outbound_item must clamp oversized TCP SYN MSS"
+        );
+
+        // 3. Past warmup with repair > 0 (and no recent loss): retx is still buffered
+        // and Bulk with repair > 0 is NOT marked bare.
+        a.session.reserve_counters(1024).unwrap();
+        a.transport.set_fec_repair_ratio(1.0);
+        a.last_loss_seen_ms = None;
+        let item_rep = a.prepare_outbound_item(&bulk, 0, CREATED + 80).unwrap();
+        assert!(item_rep.repair > 0);
+        let c_rep = split_wire_counter(item_rep.wire_counter).0;
+        assert!(
+            a.retx.get(c_rep, CREATED + 80).is_some(),
+            "repair > 0 must keep retx buffered even past warmup with no last_loss_seen_ms"
+        );
+        let bare_rep = a.sent_log.count_bare(c_rep, c_rep + 1);
+        assert_eq!(bare_rep, 0, "Bulk with repair > 0 must not be marked bare");
+    }
+
+    #[test]
+    fn inbound_worker_keys_phase_and_check_replay() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let interval = b.ratchet_interval();
+
+        // Phase bit tracks recv_step() & 1 == 1 across steps 0, 1, 2.
+        assert!(!b.inbound_worker_keys().2, "step 0 -> phase false");
+        b.step_keys(CREATED + interval + 10);
+        assert!(b.inbound_worker_keys().2, "step 1 -> phase true");
+        b.step_keys(CREATED + 2 * interval + 10);
+        assert!(!b.inbound_worker_keys().2, "step 2 -> phase false");
+
+        // check_replay returns true before commit and false after commit.
+        assert!(a.check_replay(42));
+        let _ = a.on_preopened_single_symbol(42, FlowClass::Default, b"hello", CREATED + 10);
+        assert!(!a.check_replay(42));
+    }
+
+    #[test]
+    fn on_opened_control_plaintext_arq_step_boundaries_and_channel_loss() {
+        const CREATED: u64 = 1_000;
+        let (mut a, _b) = ratcheting_pair(CREATED);
+        a.retx_budget = RETX_BUDGET_MAX;
+        let interval = a.ratchet_interval();
+
+        // 1. Clean feedback (empty missing, 0 channel loss) must NOT set last_loss_seen_ms.
+        let mut bulk = vec![0u8; 1000];
+        bulk[0] = 0x45;
+        bulk[1] = 0x20; // DSCP CS1 -> FlowClass::Bulk
+        bulk[2..4].copy_from_slice(&1000u16.to_be_bytes());
+        bulk[9] = 6;
+        let first_item = a.prepare_outbound_item(&bulk, 0, CREATED + 5).unwrap();
+        let c0 = split_wire_counter(first_item.wire_counter).0;
+        let clean = yip_transport::LossReport {
+            delivered_count: 1,
+            high_counter: c0,
+            missing: vec![],
+        };
+        let send_ctrl = |to: &mut DataPlane, report: yip_transport::LossReport, now: u64| {
+            to.control_scratch = ControlFrame::Feedback(report).encode();
+            matches!(to.on_opened_control(0, now), Outcome::Send(v) if !v.is_empty())
+        };
+        let _ = send_ctrl(&mut a, clean, CREATED + 10);
+        assert_eq!(a.last_loss_seen_ms, None);
+
+        // 2. Plaintext ARQ under current send_cipher (missing_counter >= send_step_from).
+        // Use a 1-byte Bulk plaintext entry so `pt_len + 16 = 17` while `pt_len * 16 = 16 < 17`
+        // (kills + -> * on line 2368).
+        let c_tiny = 999u64;
+        a.retx
+            .put_plaintext(c_tiny, vec![0x42], FlowClass::Bulk, 1, CREATED + 45);
+        let rep_tiny = yip_transport::LossReport {
+            delivered_count: 10,
+            high_counter: c_tiny + 1,
+            missing: vec![c_tiny],
+        };
+        assert!(
+            send_ctrl(&mut a, rep_tiny, CREATED + 46),
+            "1-byte plaintext ARQ must seal with pt_len + 16"
+        );
+
+        // Exact boundary: missing_counter == send_step_from with prev_send_cipher == None
+        // must STILL emit repair (kills < -> <= and < -> == on line 2316).
+        let item_cur = a.prepare_outbound_item(&bulk, 0, CREATED + 50).unwrap();
+        let c_cur = split_wire_counter(item_cur.wire_counter).0;
+        a.send_step_from = c_cur;
+        a.prev_send_cipher = None;
+        let rep_cur = yip_transport::LossReport {
+            delivered_count: 10,
+            high_counter: c_cur + 1,
+            missing: vec![c_cur],
+        };
+        assert!(
+            send_ctrl(&mut a, rep_cur, CREATED + 60),
+            "plaintext ARQ at exact send_step_from with prev_send_cipher=None must emit repair"
+        );
+        assert_eq!(a.last_loss_seen_ms, Some(CREATED + 60));
+
+        // Counter < send_step_from with prev_send_cipher == None and counter >= prev_send_step_from
+        // must be skipped BEFORE charging retx_budget / arq_retx_count (kills || -> && on line 2318).
+        let item_pre_none = a.prepare_outbound_item(&bulk, 0, CREATED + 62).unwrap();
+        let c_pre_none = split_wire_counter(item_pre_none.wire_counter).0;
+        a.send_step_from = c_pre_none + 1;
+        a.prev_send_step_from = 0;
+        a.prev_send_cipher = None;
+        let retx_count_before = a.arq_retx_count;
+        let retx_budget_before = a.retx_budget;
+        let rep_pre_none = yip_transport::LossReport {
+            delivered_count: 10,
+            high_counter: c_pre_none + 2,
+            missing: vec![c_pre_none],
+        };
+        assert!(
+            !send_ctrl(&mut a, rep_pre_none, CREATED + 65),
+            "plaintext ARQ < send_step_from with prev_send_cipher=None must be skipped"
+        );
+        assert_eq!(
+            a.arq_retx_count, retx_count_before,
+            "skipped plaintext ARQ must not increment arq_retx_count"
+        );
+        assert_eq!(
+            a.retx_budget, retx_budget_before,
+            "skipped plaintext ARQ must not deduct retx_budget"
+        );
+        a.send_step_from = 0;
+
+        // 3. Plaintext ARQ across one key step: prev_send_cipher covers [prev_send_step_from, send_step_from),
+        // while counters < prev_send_step_from are skipped. Place packets just before each step boundary
+        // so they remain well within RetxBuffer's TTL.
+        let step1_ms = CREATED + interval + 10;
+        let item_old = a.prepare_outbound_item(&bulk, 0, step1_ms - 50).unwrap();
+        let c_old = split_wire_counter(item_old.wire_counter).0;
+        // Step 1: c_old is now in prev_send_cipher range [prev_send_step_from=0, send_step_from=c_s1).
+        let item_s1 = a.prepare_outbound_item(&bulk, 0, step1_ms).unwrap();
+        let c_s1 = split_wire_counter(item_s1.wire_counter).0;
+        assert!(c_old < a.send_step_from && c_old >= a.prev_send_step_from);
+        let rep_prev = yip_transport::LossReport {
+            delivered_count: 10,
+            high_counter: c_s1 + 1,
+            missing: vec![c_old],
+        };
+        assert!(
+            send_ctrl(&mut a, rep_prev, step1_ms + 10),
+            "plaintext ARQ within prev_send_cipher range must emit repair"
+        );
+
+        // Step 2: place a fresh packet right before step 2, then step; c_old is < prev_send_step_from
+        // (skipped) while c_s1_fresh at exact prev_send_step_from boundary emits repair
+        // (kills < -> <= and < -> == on line 2318).
+        let step2_ms = CREATED + 2 * interval + 10;
+        let item_s1_fresh = a.prepare_outbound_item(&bulk, 0, step2_ms - 50).unwrap();
+        let c_s1_fresh = split_wire_counter(item_s1_fresh.wire_counter).0;
+        let item_s2 = a.prepare_outbound_item(&bulk, 0, step2_ms).unwrap();
+        let c_s2 = split_wire_counter(item_s2.wire_counter).0;
+        assert!(c_old < a.prev_send_step_from);
+        let rep_too_old = yip_transport::LossReport {
+            delivered_count: 10,
+            high_counter: c_s2 + 1,
+            missing: vec![c_old],
+        };
+        assert!(
+            !send_ctrl(&mut a, rep_too_old, step2_ms + 10),
+            "plaintext ARQ older than prev_send_step_from must be skipped"
+        );
+
+        a.prev_send_step_from = c_s1_fresh;
+        let rep_boundary = yip_transport::LossReport {
+            delivered_count: 10,
+            high_counter: c_s2 + 1,
+            missing: vec![c_s1_fresh],
+        };
+        assert!(
+            send_ctrl(&mut a, rep_boundary, step2_ms + 20),
+            "plaintext ARQ at exact prev_send_step_from boundary must emit repair"
+        );
+    }
+
+    #[test]
+    fn realtime_preopened_does_not_trigger_gap_feedback() {
+        const CREATED: u64 = 1_000;
+        let (_a, mut b) = ratcheting_pair(CREATED);
+        // Create a gap (counter 0 seen, counter 2 seen -> counter 1 missing) and advance past hold.
+        let _ = b.on_preopened_single_symbol(0, FlowClass::Realtime, b"p0", CREATED);
+        let _ = b.on_preopened_single_symbol(2, FlowClass::Realtime, b"p2", CREATED + 1);
+        let later = CREATED + 5_000;
+        assert!(b.detector.has_expired_pending(later));
+        // Realtime packet must NOT trigger gap feedback (kills == -> != on FlowClass::Bulk at 1836).
+        assert!(
+            matches!(
+                b.on_preopened_single_symbol(3, FlowClass::Realtime, b"p3", later),
+                Outcome::TunWrite(_)
+            ),
+            "Realtime must not emit gap feedback"
+        );
+        // Bulk packet MUST trigger gap feedback.
+        assert!(
+            matches!(
+                b.on_preopened_single_symbol(4, FlowClass::Bulk, b"p4", later + 100),
+                Outcome::TunWriteThenSend(_, _)
+            ),
+            "Bulk must emit gap feedback when pending gap expired"
+        );
+    }
+
+    #[test]
+    fn reorder_buffer_in_order_gap_fill_and_deadline_drain_preserve_packets() {
+        const CREATED: u64 = 1_000;
+        let (_a, mut b) = ratcheting_pair(CREATED);
+        b.reorder_passthrough = false;
+
+        let mk_tcp = |seq: u32, fill: u8, payload_len: usize| -> Vec<u8> {
+            let total = u16::try_from(40 + payload_len).unwrap();
+            let mut p = vec![0x45, 0];
+            p.extend_from_slice(&total.to_be_bytes());
+            p.extend_from_slice(&[0, 0, 0x40, 0, 64, 6, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]);
+            p.extend_from_slice(&12345u16.to_be_bytes());
+            p.extend_from_slice(&443u16.to_be_bytes());
+            p.extend_from_slice(&seq.to_be_bytes());
+            p.extend_from_slice(&1u32.to_be_bytes());
+            p.extend_from_slice(&[0x50, 0x18, 0xff, 0xff, 0, 0, 0, 0]);
+            p.resize(usize::from(total), fill);
+            p
+        };
+
+        // 1. In-order initial segment -> fast-path single_is_inner Outcome::TunWrite.
+        let seg1 = mk_tcp(100, 0x11, 20);
+        match b.on_preopened_single_symbol(0, FlowClass::Bulk, &seg1, CREATED) {
+            Outcome::TunWrite(out) => {
+                assert!(std::ptr::eq(out, seg1.as_slice()));
+                assert_eq!(out, seg1.as_slice());
+            }
+            _ => panic!("expected TunWrite for seg1"),
+        }
+
+        // 2. Out-of-order segment (gap at 120..140) -> held, Outcome::None.
+        let seg3 = mk_tcp(140, 0x33, 30);
+        assert!(matches!(
+            b.on_preopened_single_symbol(2, FlowClass::Bulk, &seg3, CREATED + 1),
+            Outcome::None
+        ));
+
+        // 3. Gap-filling segment (different length from seg3) -> drains [seg2, seg3].
+        let seg2 = mk_tcp(120, 0x22, 20);
+        match b.on_preopened_single_symbol(1, FlowClass::Bulk, &seg2, CREATED + 2) {
+            Outcome::TunWriteBatch(batch) | Outcome::TunWriteBatchThenSend(batch, _) => {
+                assert_eq!(batch.len(), 2);
+                assert_eq!(batch[0], seg2);
+                assert_eq!(batch[1], seg3);
+            }
+            _ => panic!("expected TunWriteBatch for [seg2, seg3]"),
+        }
+
+        // 4. Out-of-order segment of same length as a later arrival, drained on deadline:
+        //    ensures `emit(held)` does not alias `inner` when ptr != inner.
+        let held = mk_tcp(190, 0x44, 20); // gap at 170..190
+        assert!(matches!(
+            b.on_preopened_single_symbol(4, FlowClass::Bulk, &held, CREATED + 10),
+            Outcome::None
+        ));
+        let later_same_len = mk_tcp(210, 0x55, 20); // arrives past reorder hold deadline
+        match b.on_preopened_single_symbol(5, FlowClass::Bulk, &later_same_len, CREATED + 5_000) {
+            Outcome::TunWriteBatch(batch) | Outcome::TunWriteBatchThenSend(batch, _) => {
+                assert_eq!(batch.len(), 2);
+                assert_eq!(batch[0], held);
+                assert_eq!(batch[1], later_same_len);
+            }
+            _ => panic!("expected TunWriteBatch for [held, later_same_len]"),
+        }
     }
 }

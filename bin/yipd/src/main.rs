@@ -4,32 +4,8 @@
 //! The yip daemon. M6 wires device <-> transport <-> crypto <-> wire <-> io
 //! and loads a static 2-peer config from a key=value file.
 
-mod addr;
-mod config;
-mod control;
-pub mod control_codec;
-pub mod crypto_pool;
-mod dataplane;
-mod epoch;
-pub(crate) mod flow;
-mod handshake;
-mod mac_table;
-mod membership;
-pub mod metrics;
-mod mode;
-mod path;
-mod peer_manager;
-mod port;
-mod quic;
-mod relay_client;
-mod rendezvous;
-pub mod sharding;
-pub mod ticket;
-mod tls;
-mod tunnel;
-mod wire_glue;
-
-use config::Config;
+use yipd::config::Config;
+use yipd::{addr, config, control, tunnel};
 
 fn banner() -> String {
     format!("yipd {}", env!("CARGO_PKG_VERSION"))
@@ -44,7 +20,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 /// on wrong length or a non-hex digit.
 fn hex_decode_32(hex: &str) -> Result<[u8; 32], String> {
     // Single-sourced with the config parser so the two decoders can't drift.
-    crate::config::hex_to_32(hex).map_err(|e| e.to_string())
+    config::hex_to_32(hex).map_err(|e| e.to_string())
 }
 
 fn print_daemon_usage() {

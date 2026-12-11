@@ -26,3 +26,6 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+socket2 = { version = "0.5", features = ["all"] }

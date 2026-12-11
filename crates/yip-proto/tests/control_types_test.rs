@@ -18,7 +18,7 @@ use yip_proto::ticket::NetworkTicket;
 fn test_control_cmd_reload_and_get_config_serde() {
     let cmd_reload_default = ControlCmd::Reload { path: None };
     let json = serde_json::to_string(&cmd_reload_default).unwrap();
-    assert_eq!(json, r#"{"cmd":"reload","path":null}"#);
+    assert_eq!(json, r#"{"cmd":"reload"}"#);
     let deserialized: ControlCmd = serde_json::from_str(r#"{"cmd":"reload"}"#).unwrap();
     assert_eq!(deserialized, cmd_reload_default);
 
@@ -191,6 +191,7 @@ fn test_all_existing_control_response_variants_round_trip() {
             uptime_secs: 100,
             ca_status: Some("valid".to_string()),
             spsc_queue_drops: 0,
+            mesh_ipv4: Some("10.42.0.1/24".to_string()),
         },
         ControlResponse::ListPeers {
             ok: true,
@@ -210,6 +211,7 @@ fn test_all_existing_control_response_variants_round_trip() {
                 rtt_ms: Some(15),
                 fec_ratio_pct: 12,
                 cert_status: "CA Valid".to_string(),
+                allowed_ips: vec!["10.42.0.3/32".to_string()],
             }],
         },
         ControlResponse::CertStatus {
@@ -394,10 +396,7 @@ fn test_all_existing_control_response_variants_round_trip() {
             ok: true,
             message: "peer added".to_string(),
         },
-        ControlResponse::Err {
-            ok: false,
-            error: "bad request".to_string(),
-        },
+        ControlResponse::err("bad request"),
     ];
 
     for resp in variants {
@@ -634,6 +633,7 @@ fn test_peer_state_and_peer_stats_serde() {
         rtt_ms: Some(25),
         fec_ratio_pct: 10,
         cert_status: "CA Valid".to_string(),
+        allowed_ips: Vec::new(),
     };
 
     let json = serde_json::to_string(&stats).unwrap();

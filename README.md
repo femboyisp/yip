@@ -99,7 +99,8 @@ cargo install yipd yip-ca
 # Or automated installer: curl -fsSL https://raw.githubusercontent.com/femboyisp/yip/main/install.sh | sh
 # Or pre-compiled binary: cargo binstall yipd yip-ca
 
-# 2. Generate identity keypair and print self-certifying overlay IPv6 address
+# 2. Generate identity keypair (prints private=, public=, and pq_public=)
+#    and print the self-certifying overlay IPv6 address
 sudo mkdir -p /etc/yip
 yipd --genkey | sudo tee /etc/yip/node.key > /dev/null
 sudo chmod 0600 /etc/yip/node.key
@@ -107,7 +108,9 @@ yipd --addr $(grep '^public=' /etc/yip/node.key | cut -d= -f2)
 
 # 3. Install configuration (/etc/yip/yipd.conf)
 # yip defaults to NIST FIPS 203 ML-KEM-768 hybrid key exchange (kem=mlkem768).
-# Turnkey configs are provided in examples/point-to-point/ (yipd-host-a.conf and yipd-host-b.conf).
+# Turnkey reference configs are in examples/point-to-point/ (yipd-host-a.conf / yipd-host-b.conf).
+# Replace local_private, local_public, and each [peer]'s public_key, pq_public_key (from the
+# peer's `pq_public=` line), and endpoint with your hosts' values.
 sudo cp examples/point-to-point/yipd-host-a.conf /etc/yip/yipd.conf
 sudo chmod 0600 /etc/yip/yipd.conf
 
@@ -115,9 +118,13 @@ sudo chmod 0600 /etc/yip/yipd.conf
 sudo systemctl start yipd
 # Or run manually in foreground: sudo yipd /etc/yip/yipd.conf
 
-# 5. Verify telemetry, post-quantum session status, and ping overlay peer
+# 5. Bring up the TUN interface with your overlay IPv6 address (on both hosts)
+sudo ip link set yip0 up
+sudo ip -6 addr add <this-host-overlay-ip>/64 dev yip0
+
+# 6. Verify telemetry, post-quantum session status, and ping overlay peer
 yipctl status
-ping6 <peer-overlay-ip>
+ping -6 <peer-overlay-ip>
 ```
 
 ---
@@ -138,8 +145,12 @@ device        = yip0
 # Remote peer: Host B (203.0.113.2)
 [peer]
 public_key    = 1f5b6b76d9723a79221777a7450522c32faa7300efd59b0a5efa42665cac0a0a
+pq_public_key = <2368-hex-char pq_public= from Host B yipd --genkey>
 endpoint      = 203.0.113.2:443
 ```
+
+> [!IMPORTANT]
+> Static `[peer]` blocks under the default `kem = mlkem768` require `pq_public_key` (the `pq_public=` hex line printed by `yipd --genkey` on the remote peer). Without `pq_public_key` (or a CA membership `cert`), the post-quantum hybrid handshake cannot encapsulate to the peer and retries in a loop. See [`examples/point-to-point/yipd-host-a.conf`](examples/point-to-point/yipd-host-a.conf) for a complete, ready-to-run pair.
 
 ### Mode 2: NAT Rendezvous (Behind CGNAT)
 Node behind NAT discovering and coordinating through an intermediate rendezvous relay:
@@ -156,10 +167,11 @@ rendezvous    = 198.51.100.5:443
 # Remote peer: Node B (endpoint resolved dynamically via rendezvous)
 [peer]
 public_key    = 6ed3f82ba6450cd14ec52509deb42a87c6a8d2fa91a5a145f2ddcfdb0d675d12
+pq_public_key = <2368-hex-char pq_public= from Node B yipd --genkey>
 ```
 
 ### Mode 3: Zero-Trust Offline CA Mesh
-Nodes discover and peer with authorized members automatically via signed gossip and rendezvous, requiring zero manual `[peer]` entries:
+Nodes discover and peer with authorized members automatically via signed gossip and rendezvous, requiring zero manual `[peer]` entries (and optionally carrying mesh IPv4 addresses/subnets via `yip-ca sign-cert --ipv4-pool` or `[peer] allowed_ips`):
 
 ```ini
 # /etc/yip/yipd.conf (Mesh Member Node)
@@ -259,7 +271,7 @@ flowchart TD
 
 ### 4. Post-Quantum Cryptography & Identity
 - **Single-RTT Hybrid Handshake**: Blends native zero-allocation PQNoise_IKpsk2 (Curve25519) with NIST FIPS 203 ML-KEM-768 (Kyber) by default, supporting ML-KEM-1024 and ML-KEM-512 with sub-microsecond wire chunking and reassembly.
-- **120-Second Epoch Ratcheting**: Automated forward-secrecy key rotation with a 20-second dual-receive grace window prevents dropped packets during rekey transitions.
+- **120-Second Epoch Ratcheting**: With a peer running this version, every data and control key a session uses, idle or not, is replaced within about 120 s of its last use. With an older peer, including the Android `yip_core` engine, keys last until the next full handshake, up to about 10 minutes while idle. Forward secrecy only; the [threat model](docs/04-security-and-threat-model.md#continuous-forward-secrecy--cadence) lists what the ratchet does not cover. The key it replaces is kept 15 s so reordered packets still open. A full post-quantum handshake also runs within 120 s of data, or every 10 minutes while idle, which is what recovers a session after a key compromise. A separate 20-second dual-receive window keeps packets flowing across those handshakes.
 - **Rigorous Memory Hygiene**: Cryptographic secrets implement explicit `Zeroize` traits to purge private key material from memory buffers immediately upon drop.
 - **Self-Certifying IPv6 Addressing**: Cryptographic BLAKE3 key derivation derives immutable, anti-spoofing overlay addresses in the `fd00::/8` ULA space directly from node public keys.
 
@@ -288,6 +300,7 @@ Deterministic benchmarks measured across multi-region cloud WANs (AWS `us-east-1
   <img src="assets/bench-multicore-scaling.svg" width="49%" alt="Multi-Core Scaling" />
 </p>
 
+- **Threaded Pipelined Data Plane (`pipeline = auto` by default)**: Reaches **6.62 Gbps** single-stream TCP (+93% over single-threaded `poll`), **6.11 Gbps** 4-stream TCP (+89%), and **3.79 Gbps** UDP (+66%, with 8× lower loss) on a single Linux TUN interface with zero config required.
 - **Multi-Gigabit Line-Rate Scaling on 2 Gbps Links**: Sustains **1,880 Mbit/s at 5% loss** (>94% retention) and **1,050 Mbit/s at 10% loss**, where WireGuard collapses below 32 Mbit/s and 2.1 Mbit/s, and all competing mesh tunnels stall completely.
 - **500× throughput advantage on Cloud WAN at 10% loss**: Sustains **200.1 Mbit/s** goodput where WireGuard collapses to **0.4 Mbit/s**.
 - **338× throughput advantage at 3% loss**: Delivers **372.3 Mbit/s** compared to WireGuard's **1.1 Mbit/s** (with 129× advantage at 1% loss: 349.3 vs 2.7 Mbit/s, and 497× at 5% loss: 348.1 vs 0.7 Mbit/s).

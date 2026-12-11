@@ -1,0 +1,98 @@
+---
+# Relay capacity gate (#385): one CPU, budgets on memory per network and per
+# registration, rescan work, and a deliberately low throughput floor. The
+# per-PR run is sized like a small relay (100k networks, 65k registrations);
+# the nightly and manual runs go to 1M registrations.
+name: rendezvous-scale
+on:
+  pull_request:
+    paths:
+      - 'crates/yip-rendezvous/**'
+      - 'crates/yip-membership/**'
+      - 'bin/yip-rendezvous/**'
+      - 'crates/yip-bench/examples/rendezvous_scale.rs'
+      - 'crates/yip-bench/Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/rendezvous-scale.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'crates/yip-rendezvous/**'
+      - 'crates/yip-membership/**'
+      - 'bin/yip-rendezvous/**'
+      - 'crates/yip-bench/examples/rendezvous_scale.rs'
+      - '.github/workflows/rendezvous-scale.yml'
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      networks:
+        description: 'Networks in --roots-dir'
+        default: '100000'
+      reg_networks:
+        description: 'Networks with registrations'
+        default: '200'
+      members:
+        description: 'Members per registered network'
+        default: '5000'
+      max_rss_mib:
+        description: 'Peak RSS budget (MiB)'
+        default: '1024'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rendezvous-scale-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  scale:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: rendezvous-scale-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            rendezvous-scale-${{ runner.os }}-
+      - name: build
+        run: cargo build --release -p yip-bench --example rendezvous_scale
+      - name: small relay (1 CPU, 100k networks, 65k registrations)
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        run: |
+          set -o pipefail
+          taskset -c 0 cargo run --release -p yip-bench --example rendezvous_scale -- \
+            --networks 100000 --reg-networks 13 --members 5000 \
+            --max-rss-mib 512 --gate | tee rendezvous-scale.txt
+      - name: large relay (1 CPU, up to 1M registrations)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          NETWORKS: ${{ inputs.networks || '100000' }}
+          REG_NETWORKS: ${{ inputs.reg_networks || '200' }}
+          MEMBERS: ${{ inputs.members || '5000' }}
+          MAX_RSS: ${{ inputs.max_rss_mib || '1024' }}
+        run: |
+          set -o pipefail
+          taskset -c 0 cargo run --release -p yip-bench --example rendezvous_scale -- \
+            --networks "$NETWORKS" --reg-networks "$REG_NETWORKS" --members "$MEMBERS" \
+            --max-rss-mib "$MAX_RSS" --gate | tee rendezvous-scale.txt
+      - name: summary
+        if: always()
+        run: |
+          {
+            echo '### rendezvous scale'
+            echo '```'
+            cat rendezvous-scale.txt 2>/dev/null || echo '(no output)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

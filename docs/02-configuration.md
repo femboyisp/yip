@@ -128,6 +128,7 @@ transport=raw
 # Remote peer declaration: Host B
 [peer]
 public_key=9b49ffeb4566b53a0f78cae08920bc9e30a6e0c60f252cfdf4740e74f8c92b21
+pq_public_key=<pq_public-hex-from-Host-B-yipd-genkey>
 endpoint=203.0.113.2:443
 ```
 
@@ -151,6 +152,7 @@ transport=raw
 # Remote peer declaration: Host A
 [peer]
 public_key=7df4d68205f03a2cae7e1713444fcda80ff43a29de7e9b0b4b2c159286d9a11a
+pq_public_key=<pq_public-hex-from-Host-A-yipd-genkey>
 endpoint=198.51.100.1:443
 ```
 
@@ -218,8 +220,13 @@ sequenceDiagram
 On a publicly accessible cloud instance (e.g. `198.51.100.5`):
 
 ```sh
-# Run unprivileged standalone rendezvous with shared obfuscation PSK
-yip-rendezvous 0.0.0.0:51821 \
+# Run unprivileged standalone rendezvous with shared obfuscation PSK.
+# --allow-unsigned accepts registrations that nothing proves: anyone who can reach
+# the server can claim any node id. With mesh certificates, use
+# --roots <path> --network-id <hex32> for one mesh, or --roots-dir <dir> for many
+# (one <network-id-hex32>.roots file per network, rescanned every 10 s).
+# One of these is required.
+yip-rendezvous 0.0.0.0:51821 --allow-unsigned \
   --obf-psk c058438031ac60191a28852334d20f33ef7ad15ac39ede42150bd23d66f5b024
 ```
 
@@ -240,6 +247,7 @@ obf_psk=c058438031ac60191a28852334d20f33ef7ad15ac39ede42150bd23d66f5b024
 # Remote peer: endpoint is omitted because Node B is behind NAT
 [peer]
 public_key=1f5b6b76d9723a79221777a7450522c32faa7300efd59b0a5efa42665cac0a0a
+pq_public_key=<pq_public-hex-from-Node-B-yipd-genkey>
 ```
 
 #### Node B Configuration (`/etc/yip/yipd.conf`)
@@ -259,6 +267,7 @@ obf_psk=c058438031ac60191a28852334d20f33ef7ad15ac39ede42150bd23d66f5b024
 # Remote peer: endpoint is omitted because Node A is behind NAT
 [peer]
 public_key=bf923deeaddb66dde39e99987abdfd789c54eb882a570c340cd338071727ceeb
+pq_public_key=<pq_public-hex-from-Node-A-yipd-genkey>
 ```
 
 > [!TIP]
@@ -327,6 +336,7 @@ defense_jitter_max_ms=4
 # Far-end peer terminating through the same REALITY relay
 [peer]
 public_key=93dedf18e5942c787403576ab4fc80e8969a760912613957781c930ae0ddbb61
+pq_public_key=<pq_public-hex-from-peer-yipd-genkey>
 ```
 
 > [!IMPORTANT]
@@ -387,11 +397,13 @@ transport=raw
 # Remote Datacenter Peer
 [peer]
 public_key=4138e653ea9d05e0455dbca11bda603b54d6fa7c588523ae1c5eec7d121c272f
+pq_public_key=<pq_public-hex-from-datacenter-peer-yipd-genkey>
 endpoint=203.0.113.50:443
 
 # Remote Branch Office Peer
 [peer]
 public_key=19b48f95c0c920f3c8340d99ef871ef3b55a8e0cb2049e6f3dfaa6221f00b991
+pq_public_key=<pq_public-hex-from-branch-peer-yipd-genkey>
 endpoint=198.51.100.200:443
 ```
 
@@ -457,11 +469,14 @@ On your offline administrative workstation:
 yip-ca genkey > ca.key
 
 # Issue cert for Member Node A (using Node A's identity and signing public keys)
+# Optional: --ipv4-pool (or --node-ipv4) assigns a mesh IPv4 address in the signed cert
 yip-ca sign-cert \
   --member 4cbc48cf095389d829abf3c7d78747ca35c96483375bd73860b2ebba94c99d50 \
   --member-sign c0b221a5986e7d279d9c39040a1db1721ee57f5febb2f6be4a661aa1076e9e8a \
   --network f11a8e0df8fa6352eeb62192de7ece47 \
   --days 365 \
+  --ipv4-pool 10.42.0.0/24 \
+  --pool-state /etc/yip/ca-ipv4-pool.txt \
   --ca-private $(grep '^ca_private=' ca.key | cut -d= -f2) > nodeA.cert
 
 # Assemble and sign the seed root set (listing Seed Node)
@@ -546,8 +561,11 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 | `device_kind` | String | `tun` | `tun`, `tap` | Selects datapath encapsulation mode: `tun` creates an L3 (IP) tunnel; `tap` creates an L2 (Ethernet frame) tunnel for bridging. |
 | `overlay_ip` | String (CIDR) | *Self-derived* | IPv4 or IPv6 CIDR address | Overlay IP address assigned to the tunnel interface. Can be configured manually or derived via `yipd --addr`. |
 | `mtu` | Integer | `1400` | `576` to `65535` | Maximum Transmission Unit. Set to `1400` for standard WAN paths to accommodate UDP/IP/crypto overhead. Set up to `9000` for jumbo-frame LANs. |
-| `shards`<br/>*(Alias: `threads`)* | Integer | `1` | `1` to `N` (CPU core count) | Number of worker execution threads. Values > 1 allocate `IFF_MULTI_QUEUE` descriptors and pin workers to discrete physical cores. |
+| `shards`<br/>*(Alias: `threads`)* | Integer / String | `auto` | `1` to `N`, or `auto` | Number of worker execution threads. `auto` selects `1` for single-peer configs (allowing `pipeline = auto`) and `min(CPUs, 8)` for multi-peer or `cert` mesh configs. Values > 1 allocate `IFF_MULTI_QUEUE` descriptors, pin workers to discrete cores, and force `crypto_workers = 0`. |
+| `shard_cpu_offset` | Integer | `0` | `0` to `N` | First CPU core for worker shards: shard `k` is pinned to core `(offset + k) % cores`. Give two daemons on one machine different offsets so their shards do not share cores. |
 | `driver` | String (Env) | `epoll` | `epoll`, `io_uring`, `af_xdp` | Datapath socket engine. Configured via runtime environment variables (`YIP_USE_URING=1`, `YIP_URING_BUSYPOLL=1`). |
+| `pipeline` | String | `auto` | `off`, `on`, `auto` | Runs the raw-UDP data plane as a threaded pipeline: reader and writer threads for the UDP socket and the TUN device, and `pipeline_workers` worker threads offloading per-packet AEAD seal/open, FEC, and framing. `auto` enables the pipeline on raw-UDP, epoll, single-shard daemons without `obf_psk`, `cover_traffic_ms`, `traffic_defense`, `rendezvous`, `cert` mesh, `transport=quic`/`tls`, or `shards > 1`, and otherwise runs the usual loop. |
+| `pipeline_workers` | Integer | `auto` | `1` to `64`, or `auto` | Worker threads for `pipeline = on` / `auto`; `auto` is the CPU count minus 4, clamped to 1-4. Ignored unless the pipeline runs. |
 
 ---
 
@@ -573,7 +591,7 @@ Parameters governing userspace Galois Field $GF(2^8)$ Cauchy Reed-Solomon erasur
 
 > [!TIP]
 > **Clever Fox Tip: Dynamic Loss Adaptation**
-> yip doesn't just blast redundant packets blindly. Its Cauchy Reed-Solomon engine continuously gauges link turbulence: on clean links, repair overhead stays at a feather-light 10%, but when packets start disappearing into the void, yip automatically boosts parity output up to 50% to reconstruct your packets without breaking stride.
+> yip doesn't just blast redundant packets blindly. Its Cauchy Reed-Solomon engine continuously gauges link turbulence: on clean links it sends no parity at all for bulk traffic, and when packets start disappearing into the void it repairs them by retransmission, adding parity up front where a repair would take too long.
 
 > [!NOTE]
 > The Cauchy Reed-Solomon FEC engine (`crates/yip-transport/src/fec.rs`) is built into the `yip` transport layer and automatically generates proactive repair symbols adaptively based on real-time link loss. The parameters below document default internal values and planned configuration overrides.
@@ -586,6 +604,8 @@ Parameters governing userspace Galois Field $GF(2^8)$ Cauchy Reed-Solomon erasur
 | `max_repair_ratio` | Float | `0.50` (50%) | `0.0` to `2.0` | Maximum adaptive FEC repair symbol overhead dynamically allocated under extreme packet loss. |
 | `target_loss_fraction` | Float | `0.01` (1%) | `0.00` to `0.20` | Dynamic loss threshold that triggers automatic upward scaling of the FEC repair ratio. |
 | `arq_timeout_ms` | Integer | `30` | `5` to `500` ms | Selective retransmission timeout before unrecoverable erasure blocks request retransmission. |
+| `fec_preset` | String | `adaptive` | `off`, `low`, `adaptive`, `hostile`, `custom` | `adaptive` follows measured loss down to zero parity on a clean link. `low` (5%) and `hostile` (30%) pin that much parity as a floor. |
+| `fec_redundancy` | Integer | *(from preset)* | `0` to `100` (%) | Parity floor, always sent regardless of measured loss. Leave unset for fully adaptive behaviour. |
 
 ---
 
@@ -644,11 +664,23 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | `public_key` | String (Hex) | *None* (Required) | 64 hex characters (32 bytes) | Remote peer's public X25519 key. Authenticates the peer during Noise-IK key exchange. |
 | `endpoint` | String | *None* (Optional) | `IP:port` (IPv4 or `[IPv6]:port`) | Direct UDP endpoint. If omitted, the peer is reached via rendezvous STUN hole punching or blind relaying. |
 | `kem` | String | *Inherits node `kem`* | `mlkem768`, `mlkem1024`, `mlkem512` | Optional per-peer post-quantum KEM override. |
-| `pq_public_key` | String (Hex) | *None* (Optional) | Hex string (1,184 B for 768, 1,568 B for 1024, 800 B for 512) | Static post-quantum public encapsulation key for this peer (GHSA-cw9q-4c58-hv9p). |
+| `pq_public_key` | String (Hex) | *Required for static peers* (optional with CA `cert`) | Hex string (1,184 B / 2,368 hex chars for `mlkem768`, 1,568 B for `1024`, 800 B for `512`) | Static post-quantum public encapsulation key for this peer (`pq_public=` from `yipd --genkey`). Required for static `[peer]` blocks when no CA membership `cert` distributes keys (GHSA-cw9q-4c58-hv9p). |
+| `allowed_ips` | String / List (CIDR) | *None* (Optional) | Comma-separated or TOML array of IPv4 CIDRs (`10.42.0.2/32`, `192.168.10.0/24`) | Static per-peer IPv4 routes and ingress RPF allowlist. Takes precedence over cert-advertised routes. |
+
+#### Node-Level IPv4 Mesh Directives (`[node]` / Top-Level)
+
+| Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
+| :--- | :--- | :--- | :--- | :--- |
+| `ipv4` | String (CIDR) | *None* (Optional) | IPv4 CIDR (e.g. `10.42.0.1/24`) | Assigns a local mesh IPv4 address/prefix to the TUN interface (falls back to `TAG_NODE_IPV4` from `cert` if omitted). |
+| `advertise_routes` | String / List (CIDR) | *Empty* | Comma-separated or TOML array of IPv4 CIDRs | Subnets advertised by this node in its signed mesh certificate (`TAG_ADVERTISED_ROUTES_V4`). |
 
 > [!IMPORTANT]
-> **Cryptographic Addressing vs. WireGuard `allowed_ips`**:
-> Unlike WireGuard, `yip` does **not** parse or rely on `allowed_ips` prefix filtering for access control. In `yip`, peer overlay addresses in `fd00::/8` are **cryptographically derived** from the peer's public key (via `BLAKE3-120`). Inbound packets are authenticated against the sender's authenticated cryptographic session key; address spoofing and squatting are mathematically prevented at the crypto layer. Direct route configuration is handled via the operating system network stack (`ip -6 route`). Advanced per-peer overrides (`fec_ratio_override`, custom `keepalive_secs`) are planned extensions; link maintenance and adaptive FEC recovery are handled automatically by `yip`'s transport engine.
+> **Cryptographic IPv6 Addressing vs. Mesh IPv4 Routing (`allowed_ips` & RPF)**:
+> In `yip`, peer overlay IPv6 addresses in `fd00::/8` are **cryptographically derived** from each peer's public key (`BLAKE3-120`) and require zero route configuration. For IPv4 in mesh mode, `yipd` builds a per-peer IPv4 routing table from:
+> 1. **Static `[peer]` `allowed_ips`** (highest precedence, longest-prefix match), and
+> 2. **Signed Certificate Claims** (`TAG_NODE_IPV4` `/32` host route + `TAG_ADVERTISED_ROUTES_V4`, with deterministic lowest-`public_key` tie-breaking on overlaps).
+>
+> In multi-peer mesh mode (or whenever IPv4 routes are configured), `yipd` enforces strict **ingress Reverse Path Forwarding (RPF)** on decrypted inner IPv4 source addresses, dropping packets whose source IP does not belong to the authenticated sender peer. Single-peer point-to-point setups with no IPv4 routes configured continue to accept manually assigned TUN IPv4 addresses for backward compatibility. `yipctl status` displays `Mesh IPv4` when configured, and `yipctl peers` displays each peer's active `allowed_ips`.
 
 ---
 
@@ -736,6 +768,124 @@ yipctl cert renew
 # Launch the real-time terminal throughput dashboard
 yipctl top
 ```
+
+#### Who may use the control socket
+
+Each command needs one of three roles; a higher role includes the lower ones.
+
+| Role | Commands | Held by default |
+|------|----------|-----------------|
+| `read` | status, peers, routes, topology, metrics, FEC/DAITA/split-tunnel/XDP status, config, telemetry | the `yip` group |
+| `operate` | FEC, DAITA and split-tunnel settings, `ping`, `trace`, crypto counters | the `yip-operators` group |
+| `admin` | add/remove peers, transports, tickets, certificate renewal, rekey, XDP mode, `reload` | nobody |
+
+Root and the user `yipd` runs as hold every role. Change who holds one in the
+config (each replaces that role's default; empty or `none` grants it to nobody):
+
+```
+control_read    = group:yip
+control_operate = group:yip-operators, user:alice
+control_admin   = uid:1001
+```
+
+Entries are `user:NAME`, `group:NAME`, `uid:N` or `gid:N`, looked up when the
+daemon starts through the system's user and group databases (on glibc that
+includes LDAP or SSSD through NSS; the static musl release builds read
+`/etc/passwd` and `/etc/group`, plus nscd if it runs, so without nscd use
+`uid:`/`gid:` for directory accounts). A name that does not exist is skipped with a warning. Set each key
+once: a second line for the same role is an error. `reload` does not change
+the roles; reordering the entries or naming a group by its gid is not a
+change. A command above the caller's role, and a connection
+with no role at all, gets a `forbidden` error. Whatever the role, only root
+and the daemon's user may name files for the daemon to open (`reload` with a
+`path`, split-tunnel `apps` given as paths), since it opens them with its own
+rights.
+
+Who can open the socket at all is set by its file permissions: when the `yip`
+group exists the socket is `0660` and owned by it, otherwise `0600`, and
+anyone else gets `EACCES` from `connect()`. So give operators and admins the
+`yip` group too, or open the socket wider with `YIP_CONTROL_SOCKET_MODE` (the
+roles are still checked on every connection, from `SO_PEERCRED` with
+supplementary groups from `SO_PEERGROUPS`). `YIP_CONTROL_SOCKET_GROUP` names
+another group, which then also becomes the default `read` role; without the
+group the socket is owner-only (`0600`) whatever the mode. Giving the socket to the group needs
+`CAP_CHOWN`, which the shipped systemd unit and NixOS module grant; if it
+fails, yipd says so and the socket is for root and its own user only.
+
+The packages create both groups. Add a user with `usermod -aG yip <user>`
+(and `usermod -aG yip-operators <user>` to operate); they must log in again.
+On platforms other than Linux the credentials cannot be read and every
+connection is refused.
+
+#### The control protocol (for client authors)
+
+One JSON object per line in each direction. A client opens with a `hello`
+naming the versions it speaks, and the daemon answers with the newest one in
+common:
+
+```json
+{"cmd":"hello","min_version":1,"max_version":1}
+{"ok":true,"protocol_version":1,"supported":{"min_version":1,"max_version":1}}
+```
+
+With no version in common the answer is an error and the connection stays
+open:
+
+```json
+{"ok":false,"error":"no common protocol version: ...","code":"unsupported_version","supported":{"min_version":1,"max_version":1}}
+```
+
+Every error carries a `code`: `unsupported_version`, `invalid_request`,
+`unknown_command`, `field_not_allowed`, `forbidden`, `payload_too_large`,
+`busy`, `shutting_down`, or `failed` (the command ran and did not succeed).
+Treat a code you don't know as `failed`. `unsupported_version` also answers
+a command that needs a newer version than the connection's, such as
+`subscribe` before `hello`. A connection that never says `hello`
+speaks version 0, the protocol from before versioning, kept for existing
+clients.
+
+From version 1, changes are additive: new commands, new optional request
+fields, new response fields. Ignore fields you don't know. No request field
+names a filesystem path or a command line: version 1 refuses `reload`'s
+`path` (the daemon re-reads its own config) and split-tunnel `apps` that look
+like paths. Version 0 still accepts `reload`'s `path`, with a warning in the
+daemon's log; that goes away in a later release.
+
+**Telemetry.** Instead of polling, a version-1 client can subscribe:
+
+```json
+{"cmd":"subscribe","interval_ms":1000,"peers":true}
+{"ok":true,"message":"subscribed: a telemetry frame every 1000 ms"}
+{"ok":true,"telemetry":{"seq":0,"snapshot":{"uptime_seconds":42,"traffic":{...},"fec":{...},...},"peers":[...]}}
+```
+
+The first frame comes at once, then one every `interval_ms` (100 ms to an
+hour). `snapshot` holds the `get_metrics` counters: traffic and drops, FEC
+recoveries and unrecoverable bursts, DAITA, crypto, and the peer counts; its
+`peers.list` is always empty. `peers` lists each peer's state, RTT, traffic
+and FEC recoveries. It comes in the first frame and then only when the daemon
+has refreshed it, so keep the last list; `"peers":false` leaves it out.
+`seq` counts frames from 0, so a gap shows a frame was missed. Replies to other commands arrive among the frames: a frame
+is the message with a `telemetry` field. `{"cmd":"unsubscribe"}` stops the
+stream; so does closing the connection. A client that stops reading is
+disconnected once the socket's buffer is full and a write has waited 5 s.
+Closing the sending side ends the connection too, so keep it open while
+you listen (with `socat`, pass `-t` a long timeout or use `-u` in reverse).
+Frames are built on the connections' threads from counters the daemon
+already keeps and from the per-peer statistics it refreshes every 500 ms (1 ms
+per peer on meshes over 500 peers), so subscribers add no work to the packet
+path, and peer figures can be up to that old. Each refresh is serialized once
+for every subscriber.
+
+Connections are limited to 64 at once. Eight are kept for root and the
+daemon's user and eight more for the operate and admin roles, and no other
+user may hold more than 16, so read-only connections cannot lock out the
+rest.
+
+Why JSON lines and not a binary encoding: the control socket carries a few
+small messages a second at most, so encoding cost doesn't matter. JSON keeps
+the protocol debuggable with `socat`, lets clients in any language use their
+stock JSON library, and lets fields be added without breaking anyone.
 
 ---
 

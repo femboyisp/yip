@@ -7,9 +7,13 @@ pub mod addr;
 pub mod af_xdp;
 pub mod batch;
 pub mod bpf;
+pub mod clock;
 pub mod epoll;
 pub(crate) mod gso;
 pub mod nonce;
+pub mod pipeline;
+#[cfg(target_os = "linux")]
+pub mod pktinfo;
 pub mod poll;
 pub mod spsc;
 pub mod tun_offload;
@@ -29,6 +33,9 @@ pub(crate) type CmsgLen = usize;
 pub(crate) type IovLen = libc::c_int;
 #[cfg(not(target_env = "musl"))]
 pub(crate) type IovLen = libc::size_t;
+
+/// Steering of `SO_REUSEPORT` sockets.
+pub mod reuseport;
 
 pub use ack_coalesce::AckCompressor;
 pub use addr::{sockaddr_to_std, std_to_sockaddr};
@@ -87,6 +94,96 @@ pub fn get_unix_peer_uid(stream: &std::os::unix::net::UnixStream) -> std::io::Re
     }
 }
 
+/// Who is on the other end of a UNIX domain socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerCred {
+    /// Effective user ID.
+    pub uid: u32,
+    /// Primary group ID.
+    pub gid: u32,
+    /// Supplementary group IDs; empty if the kernel cannot say (before 4.13).
+    pub groups: Vec<u32>,
+}
+
+impl PeerCred {
+    /// Whether the peer is in group `gid`, primary or supplementary.
+    pub fn in_group(&self, gid: u32) -> bool {
+        self.gid == gid || self.groups.contains(&gid)
+    }
+}
+
+/// The credentials of a peer connected to a UNIX domain socket:
+/// `SO_PEERCRED` for the user and primary group, `SO_PEERGROUPS` for the
+/// supplementary groups (so `usermod -aG` membership counts).
+#[cfg(target_os = "linux")]
+pub fn get_unix_peer_cred(stream: &std::os::unix::net::UnixStream) -> std::io::Result<PeerCred> {
+    use std::os::unix::io::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let mut ucred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::ucred>())
+        .expect("size_of::<ucred>() fits socklen_t");
+    // SAFETY: `ucred` is a live, correctly sized buffer and `len` its size;
+    // getsockopt writes at most `len` bytes into it.
+    let res = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut ucred).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if res != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(PeerCred {
+        uid: ucred.uid,
+        gid: ucred.gid,
+        groups: peer_groups(fd, 64),
+    })
+}
+
+/// The peer's supplementary groups via `SO_PEERGROUPS`, starting with room
+/// for `room` and growing when the kernel says it needs more. Empty when the
+/// kernel cannot say (before 4.13, or no peer): membership then rests on the
+/// primary group alone, which only ever refuses more.
+#[cfg(target_os = "linux")]
+fn peer_groups(fd: std::os::unix::io::RawFd, room: usize) -> Vec<u32> {
+    let gid_size = std::mem::size_of::<libc::gid_t>();
+    let mut groups: Vec<libc::gid_t> = vec![0; room];
+    // Twice is enough: the second try is sized by the kernel's answer.
+    for _ in 0..2 {
+        let Ok(mut len) = libc::socklen_t::try_from(groups.len() * gid_size) else {
+            return Vec::new();
+        };
+        // SAFETY: `groups` holds `len` bytes of gid_t; getsockopt writes at
+        // most `len` bytes and sets `len` to what it wrote (or needs).
+        let res = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERGROUPS,
+                groups.as_mut_ptr().cast::<libc::c_void>(),
+                &raw mut len,
+            )
+        };
+        let len = usize::try_from(len).expect("socklen_t fits usize");
+        if res == 0 {
+            groups.truncate(len / gid_size);
+            return groups;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::ERANGE) {
+            return Vec::new();
+        }
+        groups.resize(len.div_ceil(gid_size), 0);
+    }
+    Vec::new()
+}
+
 /// Query the effective UID of a peer connected to a UNIX domain socket.
 #[cfg(not(target_os = "linux"))]
 pub fn get_unix_peer_uid(_stream: &std::os::unix::net::UnixStream) -> std::io::Result<u32> {
@@ -101,6 +198,93 @@ pub fn get_unix_peer_uid(_stream: &std::os::unix::net::UnixStream) -> std::io::R
 pub fn get_current_uid() -> u32 {
     // SAFETY: geteuid is a safe, thread-safe POSIX syscall with no side effects.
     unsafe { libc::geteuid() }
+}
+
+/// Run `f` with the process's file-creation mask set to `mask`, then put
+/// the old mask back. The mask is process-wide, so files other threads
+/// create meanwhile get it too: use it around a single short call.
+#[cfg(unix)]
+pub fn with_umask<T>(mask: u32, f: impl FnOnce() -> T) -> T {
+    let mask = libc::mode_t::try_from(mask & 0o777).unwrap_or(0o777);
+    // SAFETY: umask only swaps the process's file-creation mask.
+    let old = unsafe { libc::umask(mask) };
+    let out = f();
+    // SAFETY: as above, putting the previous mask back.
+    unsafe { libc::umask(old) };
+    out
+}
+
+/// Call `lookup` with a buffer of `start` bytes, four times bigger after
+/// each `ERANGE` up to `max`: the `get*nam_r` calls need room for the
+/// entry's strings. `lookup` returns the call's code and its answer.
+#[cfg(unix)]
+fn with_growing_buffer<T>(
+    start: usize,
+    max: usize,
+    mut lookup: impl FnMut(&mut [libc::c_char]) -> (libc::c_int, Option<T>),
+) -> Option<T> {
+    let mut buf = vec![0 as libc::c_char; start];
+    loop {
+        let (rc, found) = lookup(&mut buf);
+        if rc == libc::ERANGE && buf.len() < max {
+            buf.resize(buf.len() * 4, 0);
+            continue;
+        }
+        return if rc == 0 { found } else { None };
+    }
+}
+
+/// The most a user lookup's buffer grows to (an entry is a few strings).
+#[cfg(unix)]
+const PASSWD_BUF_MAX: usize = 1 << 20;
+/// The most a group lookup's buffer grows to (a group lists its members).
+#[cfg(unix)]
+const GROUP_BUF_MAX: usize = 1 << 24;
+
+/// The uid of user `name`, through the system's user database (NSS on
+/// glibc: `/etc/passwd`, LDAP, SSSD...; musl reads `/etc/passwd`).
+#[cfg(unix)]
+pub fn user_uid(name: &str) -> Option<u32> {
+    let cname = std::ffi::CString::new(name).ok()?;
+    with_growing_buffer(1024, PASSWD_BUF_MAX, |buf| {
+        // SAFETY: zeroed passwd is a valid out-parameter (pointers and ints).
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: every pointer is valid for the call; buf's length is passed.
+        let rc = unsafe {
+            libc::getpwnam_r(
+                cname.as_ptr(),
+                std::ptr::addr_of_mut!(pwd),
+                buf.as_mut_ptr(),
+                buf.len(),
+                std::ptr::addr_of_mut!(result),
+            )
+        };
+        (rc, (!result.is_null()).then_some(pwd.pw_uid))
+    })
+}
+
+/// The gid of group `name`, through the system's group database (NSS on
+/// glibc; musl reads `/etc/group`).
+#[cfg(unix)]
+pub fn group_gid(name: &str) -> Option<u32> {
+    let cname = std::ffi::CString::new(name).ok()?;
+    with_growing_buffer(4096, GROUP_BUF_MAX, |buf| {
+        // SAFETY: zeroed group is a valid out-parameter (pointers and ints).
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: every pointer is valid for the call; buf's length is passed.
+        let rc = unsafe {
+            libc::getgrnam_r(
+                cname.as_ptr(),
+                std::ptr::addr_of_mut!(grp),
+                buf.as_mut_ptr(),
+                buf.len(),
+                std::ptr::addr_of_mut!(result),
+            )
+        };
+        (rc, (!result.is_null()).then_some(grp.gr_gid))
+    })
 }
 
 /// Query the process current effective UID.
@@ -129,8 +313,8 @@ pub const MAX_DATAGRAM_BATCH: usize = 128;
 /// encapsulated MTU-1500 payload plus yip-wire framing overhead.
 pub const MAX_WIRE_DATAGRAM: usize = 2048;
 
-/// Default socket buffer size in bytes (64 MiB) for UDP send and receive queues.
-pub const DEFAULT_SOCKET_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+/// Default socket buffer size in bytes (4 MiB) for UDP send and receive queues.
+pub const DEFAULT_SOCKET_BUFFER_BYTES: usize = 4_194_304;
 
 /// Selected I/O backend, in fallback-preference order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -547,6 +731,11 @@ mod tests {
     // post-drop sleep, keeps the total concurrent ring count at one and gives the kernel
     // time to reclaim its accounting between tests.
     static URING_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn default_socket_buffer_is_4_mib() {
+        assert_eq!(DEFAULT_SOCKET_BUFFER_BYTES, 4_194_304);
+    }
 
     #[test]
     fn backends_are_ordered_by_preference() {
@@ -1043,5 +1232,146 @@ mod tests {
         // Real syscall wrapper smoke test
         let res_real = attach_xdp_with_fallback(99999, -1, 0);
         assert!(res_real.is_err());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod peer_cred_tests {
+    use super::*;
+
+    /// Both ends of a socket pair are this process: same user, same groups.
+    #[test]
+    fn a_peer_reports_this_processes_user_and_groups() {
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let cred = get_unix_peer_cred(&a).expect("cred");
+        // SAFETY: getegid/geteuid have no preconditions.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        assert_eq!((cred.uid, cred.gid), (uid, gid));
+        assert!(cred.in_group(gid));
+        // SAFETY: a zero-length query returns the count and writes nothing.
+        let n = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        let mut ours = vec![0; usize::try_from(n).expect("count")];
+        // SAFETY: `ours` holds `n` gid_t.
+        let n = unsafe { libc::getgroups(n, ours.as_mut_ptr()) };
+        ours.truncate(usize::try_from(n).expect("count"));
+        ours.sort_unstable();
+        let mut theirs = cred.groups.clone();
+        theirs.sort_unstable();
+        assert_eq!(theirs, ours, "exactly this process's supplementary groups");
+        assert!(!cred.in_group(u32::MAX - 1), "not in an unknown group");
+    }
+
+    /// Too little room grows to fit; no room at all still gets every group.
+    #[test]
+    fn the_group_buffer_grows_to_fit() {
+        use std::os::unix::io::AsRawFd;
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let all = peer_groups(a.as_raw_fd(), 64);
+        for room in [0, 1] {
+            assert_eq!(peer_groups(a.as_raw_fd(), room), all, "room {room}");
+        }
+    }
+
+    /// Membership is the primary group or any supplementary one.
+    #[test]
+    fn membership_is_primary_or_supplementary() {
+        let cred = PeerCred {
+            uid: 1000,
+            gid: 100,
+            groups: vec![5, 960],
+        };
+        assert!(cred.in_group(100), "primary only");
+        assert!(cred.in_group(960), "supplementary only");
+        assert!(!cred.in_group(7));
+    }
+
+    /// A socket with no peer has no peer groups.
+    #[test]
+    fn no_peer_means_no_groups() {
+        use std::os::unix::io::AsRawFd;
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp");
+        assert_eq!(peer_groups(udp.as_raw_fd(), 64), Vec::<u32>::new());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod name_lookup_tests {
+    /// root is uid 0 and group root gid 0 everywhere yip runs; unknown or
+    /// malformed names are none.
+    #[test]
+    fn users_and_groups_resolve_by_name() {
+        assert_eq!(super::user_uid("root"), Some(0));
+        assert_eq!(super::group_gid("root"), Some(0));
+        assert_eq!(super::user_uid("no-such-user-yip"), None);
+        assert_eq!(super::group_gid("no-such-group-yip"), None);
+        assert_eq!(super::user_uid("ro\0ot"), None);
+    }
+
+    /// The buffer grows fourfold on ERANGE until the entry fits, and stops
+    /// at the cap; any other failure is no answer.
+    #[test]
+    fn a_lookup_buffer_grows_until_the_entry_fits() {
+        let fits_at = |need: usize| {
+            let mut sizes = Vec::new();
+            let got = super::with_growing_buffer(1024, super::PASSWD_BUF_MAX, |buf| {
+                sizes.push(buf.len());
+                if buf.len() < need {
+                    (libc::ERANGE, None)
+                } else {
+                    (0, Some(buf.len()))
+                }
+            });
+            (got, sizes)
+        };
+        assert_eq!(fits_at(100), (Some(1024), vec![1024]));
+        assert_eq!(fits_at(5000), (Some(16384), vec![1024, 4096, 16384]));
+        // Up to the cap (1 MiB = 1024 * 4^5) and no further.
+        let (got, sizes) = fits_at(1 << 20);
+        assert_eq!(got, Some(1 << 20));
+        assert_eq!(sizes.len(), 6);
+        let (got, sizes) = fits_at((1 << 20) + 1);
+        assert_eq!(got, None, "past the cap");
+        assert_eq!(sizes.last(), Some(&(1 << 20)));
+        assert_eq!(sizes.len(), 6);
+        // A group lists its members: its lookup may grow well past a user's.
+        assert!(std::hint::black_box(super::GROUP_BUF_MAX) >= 16 * super::PASSWD_BUF_MAX);
+        // Another error, or success with no entry, is none.
+        assert_eq!(
+            super::with_growing_buffer(8, 64, |_| (libc::EIO, Some(1u32))),
+            None
+        );
+        assert_eq!(
+            super::with_growing_buffer(8, 64, |_| (0, None::<u32>)),
+            None
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod umask_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The mask applies inside the call and the old one comes back after.
+    #[test]
+    fn with_umask_masks_files_made_inside_and_restores_the_old_mask() {
+        let dir = std::env::temp_dir().join(format!("yip-umask-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let make = |name: &str| {
+            let p = dir.join(name);
+            let _ = std::fs::remove_file(&p);
+            std::fs::write(&p, b"x").expect("write");
+            std::fs::metadata(&p).expect("meta").permissions().mode() & 0o777
+        };
+        let before = super::with_umask(0o022, || make("before"));
+        assert_eq!(before, 0o644);
+        assert_eq!(super::with_umask(0o177, || make("inside")), 0o600);
+        assert_eq!(super::with_umask(0o077, || 7), 7, "returns f's value");
+        // The mask set by the outer call is back once the inner one ends.
+        let after = super::with_umask(0o002, || {
+            super::with_umask(0o177, || ());
+            make("after")
+        });
+        assert_eq!(after, 0o664);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

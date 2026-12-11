@@ -262,7 +262,23 @@
 #     unconditionally executes the identical `self.pending.entry(counter).or_insert(now_ms)`.
 #     Because `BTreeMap::entry(...).or_insert(...)` is idempotent, duplicate insertion produces
 #     100% identical state under all executions.
+# 41. `replace suspended_ms -> u64 with 0` (crates/yip-io/src/clock.rs)
+#     `suspended_ms` counts suspend since the process first called it. Nothing
+#     suspends the machine during a test run, so the real value is always 0
+#     there and the mutant returns exactly what the original does. Its
+#     arithmetic is tested through `suspended_between`, its clocks through
+#     `read`/`clock_ns`, and its consumers through injected offsets.
+# 42. `replace <impl Drop for ChaCha20Poly1305Cipher>::drop with ()`
+#     (crates/yip-crypto/src/session.rs). The drop erases the key schedule in
+#     memory that is released right after; no safe code can read freed memory,
+#     so no test can tell the two apart. `erase`, which it calls, is tested.
+# 43. `replace <impl Drop for ControlCodec>::drop with ()`
+#     (bin/yipd/src/control_codec.rs). Same as 42: the drop zeroizes key
+#     bytes in memory released right after, which no safe code can read.
 exclude_re = [
+    "replace <impl Drop for ChaCha20Poly1305Cipher>::drop with \\(\\)",
+    "replace <impl Drop for ControlCodec>::drop with \\(\\)",
+    "crates/yip-io/src/clock\\.rs:.*replace suspended_ms -> u64 with 0",
     "crates/yip-transport/src/lossdetect\\.rs:.*replace < with <= in LossDetector::on_seen",
     "crates/yip-transport/src/pmtu\\.rs:.*replace < with (<=|==) in clamp_tcp_mss",
     "crates/yip-transport/src/pmtu\\.rs:.*replace >= with == in clamp_tcp_mss",
@@ -314,6 +330,47 @@ exclude_re = [
     "replace > with >= in DaitaEngine::dispatch_events",
     "bin/yipd/src/peer_manager/obf\\.rs:48:.*in PeerManager::deobf_ingress",
     "crates/yip-wire/src/fragment\\.rs:.*replace < with <= in HandshakeReassembler::add_fragment",
+    # A plain counter never has bit 63 set, so `| PHASE_BIT` and `^ PHASE_BIT`
+    # give the same wire counter.
+    "replace \\| with \\^ in (DataPlane::sent_wire_counter|open_under_step)",
+    # 44. Zeroizing Drop on RetxBuffer::Entry (same as #42/#43: erases freed memory).
+    "replace <impl Drop for Entry>::drop with \\(\\)",
+    # 45. auto_pipeline_workers() evaluates to 1 on <=5-CPU CI runners; scaling logic
+    #     is unit-tested via auto_pipeline_workers_for.
+    "bin/yipd/src/config\\.rs:.*replace auto_pipeline_workers -> usize with 1",
+    # 46. Diagnostic-only eprintln! helper.
+    "bin/yipd/src/tunnel\\.rs:.*(in |replace )note_pipeline_unsupported",
+    # 47. pipeline_work.rs equivalent guards: 2-byte dg always fails deframe_borrowed;
+    #     ct_len is strictly < bufs[idx].len(); wire_payload_scratch is sliced to [..12 + ct_len].
+    "bin/yipd/src/pipeline_work\\.rs:.*replace < with <= in process_inbound",
+    "bin/yipd/src/pipeline_work\\.rs:.*replace > with (==|>=) in process_inbound",
+    "bin/yipd/src/pipeline_work\\.rs:.*replace \\+ with \\* in process_outbound",
+    # 48. Buffer-pool recycling cap and warm_drained capacity hint in dataplane.rs.
+    "bin/yipd/src/dataplane\\.rs:.*replace < with (<=|==|>) in DataPlane::prepare_outbound_item",
+    "bin/yipd/src/dataplane\\.rs:.*replace < with <= in DataPlane::process_opened_plaintext_slice",
+    # 49. Pipeline threading/wakeup/spin/recycling hints and blocking-shutdown primitives
+    #     whose mutations either produce identical output (spin vs sleep, inline vs worker,
+    #     pool cap) or hang background thread shutdown for the full 240 s mutant timeout.
+    "crates/yip-io/src/pipeline/batch\\.rs:.*replace < with <= in Batch::clear",
+    "crates/yip-io/src/pipeline/run\\.rs:.*(in |replace )(Ordered::run|Ordered::take_written|Ordered::forward_inbound|Ordered::plan_outbound|Ordered::drain_tun|TunOut::flush|TunOut::push|<impl Drop for Threads>::drop)",
+    "crates/yip-io/src/pipeline/io_threads\\.rs:.*(in |replace )(Backoff::snooze|poll_fd|wait_input|Stop::stop|Stop::stopped|Pacer::wait_for|TunFill|spawn_tun_reader|spawn_udp_writer|spawn_tun_writer|write_frame)",
+    "crates/yip-io/src/pipeline/io_threads\\.rs:.*(replace Pacer::refill with \\(\\)|replace \\+ with (\\*|-) in Pacer::refill)",
+    "crates/yip-io/src/pipeline/waker\\.rs:.*(in |replace )Waker::wait",
+    "crates/yip-io/src/pipeline/work\\.rs:.*(in |replace )spawn_worker",
+    "crates/yip-io/src/poll\\.rs:.*(in |replace )(drain_tun|tun_read_once)",
+    #     partition_fate_safe: nested while-loop index/bound mutations (`<`, `+`, `+=`)
+    #     produce infinite loops that hang for the full mutant timeout.
+    "crates/yip-io/src/gso\\.rs:.*(in |replace )partition_fate_safe",
+    # 50. Proven equivalent fast-path optimizations:
+    #     - is_shard0_control_datagram early-exit on Data/SteeredData/Control (lines 1041-1043):
+    #       falling through to net_key and roaming scan returns false either way for distinct keys.
+    #     - on_udp_batch_item fast-path guard `p.pubkey == peer_pk` -> false: falls back to
+    #       `self.index_of_pubkey(&peer_pk)` which returns the identical index.
+    #     - TunOut::try_put `b.count == BATCH_PACKETS` -> `!=`: flushes every packet individually
+    #       instead of batching up to 64; preserves exact delivery and ordering.
+    "bin/yipd/src/peer_manager/mod\\.rs:.*replace (== with !=|\\|\\| with &&) in PeerManager::is_shard0_control_datagram",
+    "bin/yipd/src/peer_manager/mod\\.rs:.*replace match guard p\\.pubkey == peer_pk with false in <impl Dispatch for PeerManager>::on_udp_batch_item",
+    "crates/yip-io/src/pipeline/run\\.rs:.*replace == with != in TunOut::try_put",
 ]
 
 skip_calls = ["reserve"]

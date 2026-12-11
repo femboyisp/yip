@@ -30,18 +30,21 @@
   <line x1="75.00" y1="96.00" x2="91.00" y2="96.00" stroke="#a855f7" stroke-width="1.60" stroke-dasharray="4,2"/>
   <circle cx="83.00" cy="96.00" r="3.20" fill="#a855f7"/>
   <text x="97.00" y="100.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">Nebula</text>
-  <line x1="146.00" y1="96.00" x2="162.00" y2="96.00" stroke="#eab308" stroke-width="1.60" stroke-dasharray="4,2"/>
-  <circle cx="154.00" cy="96.00" r="3.20" fill="#eab308"/>
-  <text x="168.00" y="100.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">ZeroTier</text>
-  <line x1="230.00" y1="96.00" x2="246.00" y2="96.00" stroke="#84cc16" stroke-width="1.60" stroke-dasharray="4,2"/>
-  <circle cx="238.00" cy="96.00" r="3.20" fill="#84cc16"/>
-  <text x="252.00" y="100.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">n2n (v3)</text>
-  <line x1="314.00" y1="96.00" x2="330.00" y2="96.00" stroke="#ef4444" stroke-width="1.80" stroke-dasharray="4,2"/>
-  <circle cx="322.00" cy="96.00" r="3.20" fill="#ef4444"/>
-  <text x="336.00" y="100.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">OpenVPN</text>
-  <line x1="391.50" y1="96.00" x2="407.50" y2="96.00" stroke="#737373" stroke-width="1.50" stroke-dasharray="4,2"/>
-  <circle cx="399.50" cy="96.00" r="3.20" fill="#737373"/>
-  <text x="413.50" y="100.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">Baseline (No Tunnel)</text>
+  <line x1="146.00" y1="96.00" x2="162.00" y2="96.00" stroke="#10b981" stroke-width="1.60" stroke-dasharray="4,2"/>
+  <circle cx="154.00" cy="96.00" r="3.20" fill="#10b981"/>
+  <text x="168.00" y="100.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">OpenZiti</text>
+  <line x1="230.00" y1="96.00" x2="246.00" y2="96.00" stroke="#eab308" stroke-width="1.60" stroke-dasharray="4,2"/>
+  <circle cx="238.00" cy="96.00" r="3.20" fill="#eab308"/>
+  <text x="252.00" y="100.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">ZeroTier</text>
+  <line x1="314.00" y1="96.00" x2="330.00" y2="96.00" stroke="#84cc16" stroke-width="1.60" stroke-dasharray="4,2"/>
+  <circle cx="322.00" cy="96.00" r="3.20" fill="#84cc16"/>
+  <text x="336.00" y="100.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">n2n (v3)</text>
+  <line x1="398.00" y1="96.00" x2="414.00" y2="96.00" stroke="#ef4444" stroke-width="1.80" stroke-dasharray="4,2"/>
+  <circle cx="406.00" cy="96.00" r="3.20" fill="#ef4444"/>
+  <text x="420.00" y="100.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">OpenVPN</text>
+  <line x1="475.50" y1="96.00" x2="491.50" y2="96.00" stroke="#737373" stroke-width="1.50" stroke-dasharray="4,2"/>
+  <circle cx="483.50" cy="96.00" r="3.20" fill="#737373"/>
+  <text x="497.50" y="100.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">Baseline (No Tunnel)</text>
   <line x1="75.00" y1="430.00" x2="880.00" y2="430.00" stroke="#141414" stroke-width="1.00"/>
   <text x="67.00" y="434.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">0%</text>
   <line x1="75.00" y1="392.00" x2="880.00" y2="392.00" stroke="#141414" stroke-width="1.00"/>
@@ -103,6 +106,12 @@
   <circle cx="477.50" cy="354.00" r="3.00" fill="#a855f7" stroke="#000000" stroke-width="1.50"/>
   <circle cx="678.75" cy="297.00" r="3.00" fill="#a855f7" stroke="#000000" stroke-width="1.50"/>
   <circle cx="880.00" cy="164.00" r="3.00" fill="#a855f7" stroke="#000000" stroke-width="1.50"/>
+  <polyline points="75.00,430.00 276.25,392.00 477.50,354.00 678.75,297.00 880.00,164.00" fill="none" stroke="#10b981" stroke-width="1.60" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6,2"/>
+  <circle cx="75.00" cy="430.00" r="3.00" fill="#10b981" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="276.25" cy="392.00" r="3.00" fill="#10b981" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="477.50" cy="354.00" r="3.00" fill="#10b981" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="678.75" cy="297.00" r="3.00" fill="#10b981" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="880.00" cy="164.00" r="3.00" fill="#10b981" stroke="#000000" stroke-width="1.50"/>
   <polyline points="75.00,430.00 276.25,392.00 477.50,354.00 678.75,316.00 880.00,202.00" fill="none" stroke="#06b6d4" stroke-width="1.60" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3,2"/>
   <circle cx="75.00" cy="430.00" r="3.00" fill="#06b6d4" stroke="#000000" stroke-width="1.50"/>
   <circle cx="276.25" cy="392.00" r="3.00" fill="#06b6d4" stroke="#000000" stroke-width="1.50"/>

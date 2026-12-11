@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 # run-arq-integrity.sh — End-to-end ARQ integrity test.
 #
-# Proves that reactive ARQ fires and recovers bulk UDP loss end-to-end:
+# Proves that reactive ARQ fires and hides link loss from an inner TCP flow:
 #
 #   1. Set up two yipd in separate netns over a veth pair (no loss yet).
 #   2. Complete the Noise handshake and confirm baseline connectivity on a
 #      CLEAN link (loss during handshake breaks establishment).
 #   3. THEN apply tc netem loss 5% delay 5ms on both veth ends.
-#   4. Drive a Bulk-classified UDP flow (1400-byte payloads at high rate).
-#      - Bulk classification: ewma_size > 1000 bytes → arq=true.
-#   5. Assert UDP delivery ≥ 98% (FEC+ARQ recover ~5% loss).
-#   6. Assert the receiver-side yipd log contains "ARQ retransmits: N" with N > 0.
-#      This proves ARQ fired, distinct from proactive FEC alone.
+#   4. Push a TCP stream through the tunnel. Large TCP flows are Bulk, the class
+#      with ARQ (large UDP flows are not).
+#   5. Assert every byte arrived intact.
+#   6. Assert the sending daemon counted retransmissions (yip_arq_retransmits_total).
+#      The sender is paced, so loss is the link's and not a full TUN queue.
+#   7. Assert the inner TCP retransmitted far less than the link lost.
 #
 # Usage: run-arq-integrity.sh [<path-to-yipd>]
 #
@@ -42,31 +43,13 @@ if [ ! -x "$YIPD" ]; then
     exit 0
 fi
 
-# ── locate udp_tx.py / udp_rx.py ─────────────────────────────────────────────
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# Try the local tests dir, then workspace-relative yip-bench tests dir.
-PY_DIR="$SCRIPT_DIR"
-if [ ! -f "$PY_DIR/udp_tx.py" ]; then
-    # bin/yipd/tests → workspace root is three levels up
-    WORKSPACE_ROOT_PY="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-    BENCH_PY="$WORKSPACE_ROOT_PY/crates/yip-bench/tests"
-    if [ -f "$BENCH_PY/udp_tx.py" ]; then
-        PY_DIR="$BENCH_PY"
-    else
-        echo "[SKIP] run-arq-integrity: udp_tx.py not found (tried $SCRIPT_DIR and $BENCH_PY)"
-        exit 0
-    fi
-fi
-
 # ── parameters ────────────────────────────────────────────────────────────────
-# 20000 packets at 1400 bytes each. 5% loss → ~1000 lost; FEC+ARQ should
-# recover to ≥98%. High PPS (5000) saturates the flow table quickly so
-# Bulk classification kicks in within the first few milliseconds.
-N="${N:-20000}"
-PPS="${PPS:-5000}"
-PAYLOAD="${PAYLOAD:-1400}"
-LOSS_PCT="5"
-MIN_DELIVERY_PCT="98"
+MIB="${MIB:-32}"
+LOSS_PCT="${LOSS_PCT:-5}"
+PACE_MBIT="${PACE_MBIT:-100}"
+# Inner TCP retransmissions as a share of segments sent. Without ARQ this would
+# be about LOSS_PCT.
+MAX_TCP_RETRANS_PCT="0.5"
 
 # ── netns / veth names ────────────────────────────────────────────────────────
 NS_A="arqA"
@@ -134,7 +117,15 @@ listen=${VETH_B_IP}:${PORT_B}
 peer_endpoint=${VETH_A_IP}:${PORT_A}
 device=${TUN_DEV}
 initiate=true
+metrics_listen=127.0.0.1:9184
 EOF
+
+# Extra config lines for both peers (`\n` separates lines), e.g.
+# YIP_EXTRA_CONFIG='pipeline = on'.
+if [ -n "${YIP_EXTRA_CONFIG:-}" ]; then
+    printf '%b\n' "$YIP_EXTRA_CONFIG" >> "$CFG_A"
+    printf '%b\n' "$YIP_EXTRA_CONFIG" >> "$CFG_B"
+fi
 
 # ── 3. create namespaces and veth pair (NO loss yet) ─────────────────────────
 echo "[setup] creating network namespaces"
@@ -217,137 +208,99 @@ ip netns exec "$NS_B" tc qdisc replace dev "$VETH_B" root netem loss "${LOSS_PCT
 # controller knows there is loss before we start the bulk blast.
 sleep 0.5
 
-# ── 9. drive a Bulk-classified UDP flow ──────────────────────────────────────
-# 1400-byte payloads guarantee ewma_size > LARGE_BYTES (1000) → Bulk after 4+
-# packets.  5000 pps is well above MIN_RATE_PPS (20), reaching Bulk quickly.
-# Kernel-truth RX-drop instrumentation. UdpRcvbufErrors in /proc/net/snmp counts
-# datagrams the kernel dropped because the socket receive buffer was full — the
-# exact signature of an RX path that cannot drain fast enough. /proc/net/snmp is
-# per-netns, so read it inside each namespace. Captured before/after the blast
-# and reported as a delta below: if the uring driver overflows arqA's underlay
-# socket while poll does not, this is where it shows (arqA receives the bulk
-# B->A flow + retransmits, so its RcvbufErrors is the one to watch).
-udp_snmp() { # <netns> -> "RcvbufErrors InErrors InDatagrams"
-    ip netns exec "$1" python3 - <<'PY'
-h=v=None
-for line in open('/proc/net/snmp'):
-    if line.startswith('Udp:'):
-        if h is None: h=line.split()
-        else: v=line.split()
-c=dict(zip(h or [], v or []))
-print(c.get('RcvbufErrors','0'), c.get('InErrors','0'), c.get('InDatagrams','0'))
+# ── 9. push a TCP stream through the tunnel ──────────────────────────────────
+tcp_counter() { # <netns> <field> -> value
+    ip netns exec "$1" awk -v f="$2" '
+        $1 == "Tcp:" && !n { n = split($0, names); next }
+        $1 == "Tcp:" { for (i = 1; i <= n; i++) if (names[i] == f) print $i }' /proc/net/snmp
+}
+arq_retransmits() {
+    ip netns exec "$NS_B" python3 - <<'PY'
+import socket
+# The server closes without reading headers, so send none.
+sock = socket.create_connection(("127.0.0.1", 9184), timeout=5)
+sock.sendall(b"GET /metrics HTTP/1.0\r\n\r\n")
+body = b""
+try:
+    while chunk := sock.recv(65536):
+        body += chunk
+except ConnectionResetError:
+    pass
+body = body.decode()
+for line in body.splitlines():
+    if line.startswith("yip_arq_retransmits_total "):
+        print(int(float(line.split()[1])))
 PY
 }
-read -r RBE_A0 IE_A0 ID_A0 <<<"$(udp_snmp "$NS_A")"
-read -r RBE_B0 IE_B0 ID_B0 <<<"$(udp_snmp "$NS_B")"
 
-echo "[blast] sending N=${N} UDP packets (${PAYLOAD} bytes) at ${PPS} pps"
+ARQ_BEFORE="$(arq_retransmits)"
+OUT_SEGS_0="$(tcp_counter "$NS_B" OutSegs)"
+RETRANS_0="$(tcp_counter "$NS_B" RetransSegs)"
 
-# Receiver: bind on arqA's tunnel IP. RX_IDLE is the seconds-of-silence idle
-# timeout: udp_rx.py exits after that long with no packet, and also prints
-# stop=<idle|complete> + idle_gap for diagnosis.
-#
-# HISTORY: this was briefly raised to 30s on the theory that a uring CI failure
-# (96.4% delivery, ARQ retransmits still climbing) was the receiver giving up on
-# a slow retransmit tail. The diagnostic REFUTED that: the next uring CI run
-# printed `stop=idle idle_gap=30.0` at 80.1% delivery — the receiver waited the
-# full 30s and the packets never came. So it is NOT receiver patience; the
-# io_uring RX path itself is dropping datagrams under the container's load (poll
-# delivers 99.3% in the same run). Reverted to 10s; the real drop is quantified
-# by the UdpRcvbufErrors instrumentation below.
-ip netns exec "$NS_A" python3 "$PY_DIR/udp_rx.py" "$TUN_A_IP" 7890 "$N" "${RX_IDLE:-10}" \
-    >"$TMPDIR_TEST/arq.out" 2>&1 &
+echo "[blast] sending ${MIB} MiB over TCP through the tunnel"
+ip netns exec "$NS_A" timeout 90 python3 - "$TUN_A_IP" >"$TMPDIR_TEST/rx.out" 2>&1 <<'PY' &
+import hashlib, socket, sys
+srv = socket.create_server((sys.argv[1], 7890))
+conn, _ = srv.accept()
+digest, total = hashlib.sha256(), 0
+while chunk := conn.recv(1 << 16):
+    digest.update(chunk)
+    total += len(chunk)
+print(total, digest.hexdigest())
+PY
 RX_PID=$!
-
-# Brief pause to ensure receiver is bound before sender fires
-sleep 0.4
-
-# Sender: blast from arqB's tunnel IP toward arqA's tunnel IP
-ip netns exec "$NS_B" python3 "$PY_DIR/udp_tx.py" "$TUN_A_IP" 7890 "$N" "$PPS" "$PAYLOAD" \
-    >/dev/null 2>&1
-
-# Wait for receiver to finish (it exits after the idle timeout or all N received)
+sleep 0.5
+TX="$(ip netns exec "$NS_B" timeout 90 python3 - "$TUN_A_IP" "$MIB" "$PACE_MBIT" <<'PY'
+import hashlib, os, socket, sys
+block = os.urandom(1 << 20)
+digest, sock = hashlib.sha256(), socket.create_connection((sys.argv[1], 7890), timeout=30)
+sock.settimeout(60)
+# Pace well below the tunnel's capacity. Unpaced, TCP overflows the TUN queue, and
+# those drops never reach yip, so they say nothing about its recovery.
+SO_MAX_PACING_RATE = 47
+sock.setsockopt(socket.SOL_SOCKET, SO_MAX_PACING_RATE, int(sys.argv[3]) * 125_000)
+for i in range(int(sys.argv[2])):
+    chunk = i.to_bytes(8, "big") + block[8:]
+    sock.sendall(chunk)
+    digest.update(chunk)
+sock.shutdown(socket.SHUT_WR)
+sock.recv(1)  # the receiver closes once it has everything
+print(int(sys.argv[2]) << 20, digest.hexdigest())
+PY
+)" || true
 wait "$RX_PID" || true
+RX="$(cat "$TMPDIR_TEST/rx.out")"
 
-# RX-drop deltas over the blast (see udp_snmp above). A large RcvbufErrors on
-# arqA under the uring driver, ~0 under poll, would localize the loss to the
-# underlay socket overflowing because the io_uring RX path drained too slowly.
-read -r RBE_A1 IE_A1 ID_A1 <<<"$(udp_snmp "$NS_A")"
-read -r RBE_B1 IE_B1 ID_B1 <<<"$(udp_snmp "$NS_B")"
-echo "[snmp] arqA underlay UDP over blast: RcvbufErrors+=$((RBE_A1-RBE_A0)) InErrors+=$((IE_A1-IE_A0)) InDatagrams+=$((ID_A1-ID_A0))"
-echo "[snmp] arqB underlay UDP over blast: RcvbufErrors+=$((RBE_B1-RBE_B0)) InErrors+=$((IE_B1-IE_B0)) InDatagrams+=$((ID_B1-ID_B0))"
+ARQ_COUNT=$(($(arq_retransmits) - ARQ_BEFORE))
+SEGS=$(($(tcp_counter "$NS_B" OutSegs) - OUT_SEGS_0))
+RETRANS=$(($(tcp_counter "$NS_B" RetransSegs) - RETRANS_0))
+RETRANS_PCT="$(awk -v r="$RETRANS" -v s="$SEGS" 'BEGIN { printf "%.2f", (s > 0 ? 100 * r / s : 100) }')"
 
-# ── 10. parse delivery results ────────────────────────────────────────────────
-RECV_LINE="$(cat "$TMPDIR_TEST/arq.out")"
-echo "[result] $RECV_LINE"
-
-RECV_K="$(echo "$RECV_LINE" | grep -oP 'received=\K[0-9]+' || echo 0)"
-RECV_PCT="$(awk "BEGIN { if ($N > 0) printf \"%.1f\", 100.0*$RECV_K/$N; else print \"0.0\" }")"
-
-echo "[result] UDP delivered: ${RECV_PCT}% of ${N} packets (${RECV_K} received)"
-echo "[result] Minimum required: ${MIN_DELIVERY_PCT}%"
-
-# ── 11. let the log collector run a bit so periodic ARQ log line appears ─────
-# The periodic log fires every 5s; wait up to 12s for it.
-# The UDP blast goes B → A (arqB sends, arqA receives).  A's ingress sees gaps
-# in the incoming FEC stream and emits NACKs back to B.  B's ingress receives
-# the NACKs and retransmits — so ARQ retransmit counts accumulate in arqB's log.
-echo "[wait] waiting up to 12s for ARQ periodic log line in sender (arqB)"
-ARQ_WAIT=12
-ARQ_ELAPSED=0
-while [ "$ARQ_ELAPSED" -lt "$ARQ_WAIT" ]; do
-    if grep -q "ARQ retransmits:" "$LOG_B" 2>/dev/null; then
-        break
-    fi
-    sleep 1
-    ARQ_ELAPSED=$((ARQ_ELAPSED + 1))
-done
-
-# ── 12. assertions ────────────────────────────────────────────────────────────
+# ── 10. assertions ────────────────────────────────────────────────────────────
 PASS=1
-
-# Assert delivery >= MIN_DELIVERY_PCT
-if awk "BEGIN { exit (${RECV_PCT} >= ${MIN_DELIVERY_PCT}) ? 0 : 1 }"; then
-    echo "[PASS] delivery ${RECV_PCT}% >= ${MIN_DELIVERY_PCT}%"
+if [ -n "$TX" ] && [ "$TX" = "$RX" ]; then
+    echo "[PASS] ${MIB} MiB arrived intact"
 else
-    echo "[FAIL] delivery ${RECV_PCT}% < ${MIN_DELIVERY_PCT}% (FEC+ARQ did not recover enough loss)"
+    echo "[FAIL] data mismatch: sent '$TX', received '$RX'"
     PASS=0
 fi
-
-# Assert ARQ fired: find the LAST "ARQ retransmits: N" line in arqB's log (sender).
-# The UDP flow is B→A, so B's ingress is where NACKs arrive and retransmits happen.
-ARQ_COUNT=0
-if [ -f "$LOG_B" ]; then
-    ARQ_LINE="$(grep "ARQ retransmits:" "$LOG_B" | tail -1 || true)"
-    if [ -n "$ARQ_LINE" ]; then
-        ARQ_COUNT="$(echo "$ARQ_LINE" | grep -oP 'ARQ retransmits: \K[0-9]+' || echo 0)"
-    fi
-fi
-
-echo "[result] ARQ retransmit count (sender arqB): ${ARQ_COUNT}"
-
 if [ "$ARQ_COUNT" -gt 0 ]; then
     echo "[PASS] ARQ fired: ${ARQ_COUNT} objects retransmitted"
 else
     echo "[FAIL] ARQ did not fire (retransmit count = 0)"
-    echo "[debug] arqA log tail:"
-    tail -30 "$LOG_A" || true
-    echo "[debug] arqB log tail:"
-    tail -30 "$LOG_B" || true
     PASS=0
 fi
-
-echo ""
-echo "=========================================================="
-echo "  ARQ integrity test results"
-echo "  UDP delivered: ${RECV_PCT}% of ${N}  (min: ${MIN_DELIVERY_PCT}%)"
-echo "  ARQ retransmits (sender arqB): ${ARQ_COUNT}  (must be > 0)"
-echo "=========================================================="
+if awk -v a="$RETRANS_PCT" -v b="$MAX_TCP_RETRANS_PCT" 'BEGIN { exit !(a <= b) }'; then
+    echo "[PASS] inner TCP retransmitted ${RETRANS_PCT}% of ${SEGS} segments (max ${MAX_TCP_RETRANS_PCT}%)"
+else
+    echo "[FAIL] inner TCP retransmitted ${RETRANS_PCT}% of ${SEGS} segments (max ${MAX_TCP_RETRANS_PCT}%)"
+    PASS=0
+fi
 
 if [ "$PASS" -eq 1 ]; then
     echo "[PASS] run-arq-integrity: all assertions passed"
     exit 0
-else
-    echo "[FAIL] run-arq-integrity: one or more assertions failed"
-    exit 1
 fi
+echo "[FAIL] run-arq-integrity: one or more assertions failed"
+tail -30 "$LOG_A" "$LOG_B" || true
+exit 1

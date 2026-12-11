@@ -15,7 +15,8 @@ pub const MAX_CONCURRENT_HTTP_CLIENTS: usize = 16;
 #[derive(Debug)]
 pub struct MetricsRegistry {
     start_time: Instant,
-    cached_peer_stats: RwLock<Vec<crate::peer_manager::PeerStats>>,
+    /// Swapped whole, so readers hold the lock only to clone the `Arc`.
+    cached_peer_stats: RwLock<std::sync::Arc<Vec<crate::peer_manager::PeerStats>>>,
     // Traffic
     tx_bytes: AtomicU64,
     rx_bytes: AtomicU64,
@@ -25,6 +26,7 @@ pub struct MetricsRegistry {
     // FEC
     fec_tx_symbols: AtomicU64,
     fec_recovered_symbols: AtomicU64,
+    arq_retransmits: AtomicU64,
     fec_burst_drops: AtomicU64,
     // DAITA
     daita_padding_bytes: AtomicU64,
@@ -37,6 +39,7 @@ pub struct MetricsRegistry {
     current_epoch: AtomicU64,
     // Split tunnel
     split_bypassed_packets: AtomicU64,
+    tun_link_scoped_dropped: AtomicU64,
     split_bypassed_bytes: AtomicU64,
     split_overlay_packets: AtomicU64,
     split_overlay_bytes: AtomicU64,
@@ -53,7 +56,7 @@ impl MetricsRegistry {
     pub fn new() -> Self {
         Self {
             start_time: Instant::now(),
-            cached_peer_stats: RwLock::new(Vec::new()),
+            cached_peer_stats: RwLock::new(std::sync::Arc::new(Vec::new())),
             tx_bytes: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
             tx_packets: AtomicU64::new(0),
@@ -61,6 +64,7 @@ impl MetricsRegistry {
             dropped_packets: AtomicU64::new(0),
             fec_tx_symbols: AtomicU64::new(0),
             fec_recovered_symbols: AtomicU64::new(0),
+            arq_retransmits: AtomicU64::new(0),
             fec_burst_drops: AtomicU64::new(0),
             daita_padding_bytes: AtomicU64::new(0),
             daita_decoy_packets: AtomicU64::new(0),
@@ -70,6 +74,7 @@ impl MetricsRegistry {
             rekeys: AtomicU64::new(0),
             current_epoch: AtomicU64::new(1),
             split_bypassed_packets: AtomicU64::new(0),
+            tun_link_scoped_dropped: AtomicU64::new(0),
             split_bypassed_bytes: AtomicU64::new(0),
             split_overlay_packets: AtomicU64::new(0),
             split_overlay_bytes: AtomicU64::new(0),
@@ -78,6 +83,7 @@ impl MetricsRegistry {
 
     /// Update the cached peer telemetry statistics for exposition fallback.
     pub fn update_peer_stats(&self, stats: Vec<crate::peer_manager::PeerStats>) {
+        let stats = std::sync::Arc::new(stats);
         if let Ok(mut lock) = self.cached_peer_stats.write() {
             *lock = stats;
         }
@@ -85,6 +91,11 @@ impl MetricsRegistry {
 
     /// Retrieve the cached peer telemetry statistics.
     pub fn get_cached_peer_stats(&self) -> Vec<crate::peer_manager::PeerStats> {
+        self.shared_peer_stats().as_ref().clone()
+    }
+
+    /// The cached peer statistics without copying them.
+    pub fn shared_peer_stats(&self) -> std::sync::Arc<Vec<crate::peer_manager::PeerStats>> {
         self.cached_peer_stats
             .read()
             .map(|lock| lock.clone())
@@ -117,6 +128,11 @@ impl MetricsRegistry {
     pub fn record_fec_recovered(&self, symbols: u64) {
         self.fec_recovered_symbols
             .fetch_add(symbols, Ordering::Relaxed);
+    }
+
+    /// Record objects retransmitted in answer to a NACK.
+    pub fn record_arq_retransmits(&self, objects: u64) {
+        self.arq_retransmits.fetch_add(objects, Ordering::Relaxed);
     }
 
     /// Record unrecoverable FEC burst drops.
@@ -161,6 +177,16 @@ impl MetricsRegistry {
         self.current_epoch.store(epoch, Ordering::Relaxed);
     }
 
+    /// Record a TUN packet dropped for a link-scoped destination (#392).
+    pub fn record_link_scoped_drop(&self) {
+        self.tun_link_scoped_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// TUN packets dropped for a link-scoped destination (#392).
+    pub fn link_scoped_dropped(&self) -> u64 {
+        self.tun_link_scoped_dropped.load(Ordering::Relaxed)
+    }
+
     /// Record split-tunnel bypassed direct packets and bytes.
     pub fn record_split_tunnel_bypass(&self, bytes: u64, packets: u64) {
         self.split_bypassed_bytes
@@ -178,6 +204,24 @@ impl MetricsRegistry {
 
     /// Take a structured snapshot of all telemetry metrics.
     pub fn snapshot(&self, peer_stats: &[crate::peer_manager::PeerStats]) -> TelemetrySnapshot {
+        self.snapshot_with(peer_stats, true)
+    }
+
+    /// [`snapshot`](Self::snapshot) without the per-peer list: the peer
+    /// counts and every counter, but `peers.list` empty. Telemetry frames
+    /// carry the list on its own, and only when it changes.
+    pub fn counters_snapshot(
+        &self,
+        peer_stats: &[crate::peer_manager::PeerStats],
+    ) -> TelemetrySnapshot {
+        self.snapshot_with(peer_stats, false)
+    }
+
+    fn snapshot_with(
+        &self,
+        peer_stats: &[crate::peer_manager::PeerStats],
+        with_list: bool,
+    ) -> TelemetrySnapshot {
         let fallback_stats;
         let peer_stats = if peer_stats.is_empty() {
             fallback_stats = self.get_cached_peer_stats();
@@ -230,6 +274,7 @@ impl MetricsRegistry {
 
         let peer_items = peer_stats
             .iter()
+            .take(if with_list { usize::MAX } else { 0 })
             .map(|p| PeerTelemetryItem {
                 public_key: p.public_key.iter().map(|b| format!("{b:02x}")).collect(),
                 node_addr: p.node_addr.to_string(),
@@ -450,6 +495,11 @@ impl MetricsRegistry {
         out.push_str("# TYPE yip_fec_unrecoverable_bursts_total counter\n");
         let _ = writeln!(out, "yip_fec_unrecoverable_bursts_total {fec_bursts}");
 
+        let arq_retransmits = self.arq_retransmits.load(Ordering::Relaxed);
+        out.push_str("# HELP yip_arq_retransmits_total Objects retransmitted after a NACK\n");
+        out.push_str("# TYPE yip_arq_retransmits_total counter\n");
+        let _ = writeln!(out, "yip_arq_retransmits_total {arq_retransmits}");
+
         out.push_str("# HELP yip_fec_recovery_rate_ratio Ratio of recovered to missing symbols\n");
         out.push_str("# TYPE yip_fec_recovery_rate_ratio gauge\n");
         let _ = writeln!(out, "yip_fec_recovery_rate_ratio {recovery_rate_ratio:.4}");
@@ -500,6 +550,14 @@ impl MetricsRegistry {
         out.push_str("# HELP yip_crypto_current_epoch Current active cryptographic epoch ID\n");
         out.push_str("# TYPE yip_crypto_current_epoch gauge\n");
         let _ = writeln!(out, "yip_crypto_current_epoch {current_epoch}");
+
+        out.push_str("# HELP yip_tun_link_scoped_dropped_total TUN packets to link-scoped destinations, kept off the tunnel\n");
+        out.push_str("# TYPE yip_tun_link_scoped_dropped_total counter\n");
+        let _ = writeln!(
+            out,
+            "yip_tun_link_scoped_dropped_total {}",
+            self.tun_link_scoped_dropped.load(Ordering::Relaxed)
+        );
 
         // Split tunnel metrics
         out.push_str("# HELP yip_split_tunnel_bypassed_packets_total Packets routed directly to physical interface\n");
@@ -881,6 +939,7 @@ mod tests {
             fec_ratio_pct: 5,
             cert_status: "CA Valid".into(),
             alias: None,
+            allowed_ips: Vec::new(),
         };
 
         let snap = registry.snapshot(std::slice::from_ref(&peer));
@@ -1061,6 +1120,7 @@ mod tests {
             fec_ratio_pct: 10,
             cert_status: "CA Valid".into(),
             alias: None,
+            allowed_ips: Vec::new(),
         };
 
         let server = MetricsHttpServer::start(

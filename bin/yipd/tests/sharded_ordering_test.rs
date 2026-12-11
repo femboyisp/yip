@@ -451,7 +451,7 @@ fn test_session_epoch_replication_across_shards() {
 #[expect(deprecated)]
 fn test_cross_shard_arq_feedback_routes_to_encoder_shard() {
     use yipd::handshake::PacketType;
-    use yipd::sharding::{shard_for_fec_control, shard_for_fec_symbol, ShardMsg};
+    use yipd::sharding::{shard_for_fec_control, shard_for_fec_symbol};
 
     let conn_tag = 0x0102_0304_0506_0708u64;
     let object_id = 42u16;
@@ -485,23 +485,6 @@ fn test_cross_shard_arq_feedback_routes_to_encoder_shard() {
     // num_shards <= 1 returns None
     assert_eq!(shard_for_fec_control(&ctrl_dg, 1), None);
     assert_eq!(shard_for_fec_control(&ctrl_dg, 0), None);
-
-    // Also verify SPSC ring routing with ShardMsg::ArqFeedback
-    let (tx, rx) = spsc_pair::<ShardMsg, 2048>();
-    let client_addr = "127.0.0.1:9999".parse().unwrap();
-    let msg = ShardMsg::ArqFeedback(ctrl_dg.clone(), client_addr);
-    tx.push(msg).expect("push must succeed");
-
-    let mut drained = Vec::new();
-    rx.drain_batch(&mut drained, 1);
-    assert_eq!(drained.len(), 1);
-    match &drained[0] {
-        ShardMsg::ArqFeedback(bytes, addr) => {
-            assert_eq!(bytes, &ctrl_dg);
-            assert_eq!(*addr, client_addr);
-        }
-        _ => panic!("unexpected ShardMsg variant"),
-    }
 }
 
 #[test]

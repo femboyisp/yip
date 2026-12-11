@@ -9,7 +9,7 @@ use yip_rendezvous::{decode, encode, node_id, Message};
 
 fn spawn_server(listen: &str) -> Child {
     Command::new(env!("CARGO_BIN_EXE_yip-rendezvous"))
-        .arg(listen)
+        .args([listen, "--allow-unsigned"])
         .spawn()
         .expect("spawn server")
 }
@@ -161,6 +161,7 @@ fn spawn_server_with_obf_psk(listen: &str, hex_psk: &str) -> Child {
         .arg(listen)
         .arg("--obf-psk")
         .arg(hex_psk)
+        .arg("--allow-unsigned")
         .spawn()
         .expect("spawn server")
 }
@@ -282,6 +283,7 @@ fn server_accepts_listen_udp_flag() {
     let mut server = Command::new(env!("CARGO_BIN_EXE_yip-rendezvous"))
         .arg("--listen-udp")
         .arg(&listen)
+        .arg("--allow-unsigned")
         .spawn()
         .expect("spawn server with --listen-udp");
     wait_until_listening(&listen, None);
@@ -304,4 +306,26 @@ fn hex_decode(hex: &str) -> [u8; 32] {
         out[i] = (b(chunk[0]) << 4) | b(chunk[1]);
     }
     out
+}
+
+/// GHSA-6h6h-828v-rr2w: a server that would take anyone's word for a node id
+/// must be asked to.
+#[test]
+fn server_refuses_to_start_without_roots_unless_unsigned_is_allowed() {
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_yip-rendezvous"))
+            .args(["--listen-udp", "127.0.0.1:0"])
+            .args(extra)
+            .output()
+            .expect("run server")
+    };
+    for extra in [&[][..], &["--obf-psk", &"42".repeat(32)]] {
+        let out = run(extra);
+        assert_eq!(out.status.code(), Some(2));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("--roots") && err.contains("--allow-unsigned"),
+            "{err}"
+        );
+    }
 }

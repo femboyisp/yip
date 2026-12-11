@@ -43,6 +43,10 @@ pub enum PacketType {
     HandshakeFrag = 5,
     /// In-session encrypted control/anti-entropy gossip packet (#207).
     EncryptedControl = 6,
+    /// Like `Data`, sent to a peer with the same number of shards, whose sockets
+    /// hand each packet to the shard its counter belongs to. Never used with
+    /// obfuscation, whose own types start at 7.
+    SteeredData = 9,
 }
 
 // ── established session ───────────────────────────────────────────────────────
@@ -928,7 +932,7 @@ mod tests {
 
         let (inner_type_b, opened_b) = b
             .ctrl_codec
-            .open(&mut b.ctrl_replay, &frame_a)
+            .open(&mut b.ctrl_replay, &frame_a, false)
             .expect("responder must open initiator control frame");
         assert_eq!(inner_type_b, crate::control_codec::INNER_TYPE_GOSSIP);
         assert_eq!(opened_b, payload_a);
@@ -945,7 +949,7 @@ mod tests {
 
         let (inner_type_a, opened_a) = a
             .ctrl_codec
-            .open(&mut a.ctrl_replay, &frame_b)
+            .open(&mut a.ctrl_replay, &frame_b, false)
             .expect("initiator must open responder control frame");
         assert_eq!(inner_type_a, crate::control_codec::INNER_TYPE_GOSSIP);
         assert_eq!(opened_a, payload_b);

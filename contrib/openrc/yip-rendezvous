@@ -5,7 +5,11 @@ name="yip-rendezvous"
 description="yip rendezvous & relay server"
 
 command="/usr/local/bin/yip-rendezvous"
-command_args="${YIP_RENDEZVOUS_ARGS:---listen-udp 0.0.0.0:443}"
+# Choose how nodes register in /etc/conf.d/yip-rendezvous: YIP_RENDEZVOUS_ARGS
+# set to "--roots <path> --network-id <hex32>" (signed registrations,
+# recommended) or "--allow-unsigned". The server will not start without one.
+# A --listen-udp there overrides the default below.
+command_args="--listen-udp 0.0.0.0:443 ${YIP_RENDEZVOUS_ARGS}"
 supervisor="supervise-daemon"
 capabilities="^cap_net_bind_service"
 

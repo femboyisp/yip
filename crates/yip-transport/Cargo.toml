@@ -18,5 +18,9 @@ rustdoc-args = ["--cfg", "docsrs"]
 [lints]
 workspace = true
 
+[dependencies]
+rustc-hash = "2"
+zeroize = "1.8"
+
 [dev-dependencies]
 yip-verify = { workspace = true }

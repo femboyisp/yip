@@ -9,6 +9,12 @@ on:
 permissions:
   contents: read
 
+# `bash` (unlike the default shell) sets pipefail. Without it, `test | tee log`
+# succeeds whatever the test did.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   bench-smoke:
     runs-on: privileged
@@ -57,7 +63,10 @@ jobs:
         # apt line, one day later — does not.
         run: sudo apt-get install -y iproute2 iputils-ping iperf3 wireguard-tools
       - name: Load wireguard kernel module
-        run: sudo modprobe wireguard || echo "[note] wireguard module unavailable; WG column will be skipped"
+        run: |
+          sudo modprobe wireguard || echo "[note] wireguard module unavailable; WG column will be skipped"
+          # The runner's AppArmor profile stops `wg` reading keys outside /etc/wireguard.
+          sudo apparmor_parser -R /etc/apparmor.d/wg || true
       - name: Build test binaries
         run: cargo test -p yip-bench --test netem_bench --no-run --message-format=json | tee /tmp/netem-build.json
       - name: Run netem harness tests under sudo
@@ -150,8 +159,16 @@ jobs:
         # tcpdump: this job's 26 tests span ~30 harness scripts, and ten of
         # them capture with tcpdump (flowshape, rekey, replay-hijack,
         # path-switch, the mimicry oracles). It is NOT preinstalled — see the
-        # corrected note on the tshark step below.
-        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev pkg-config iproute2 iputils-ping tcpdump
+        # note on the tshark step below.
+        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev pkg-config iproute2 iputils-ping tcpdump iptables python3
+      - name: Install tshark
+        # run-netns-discovery.sh and run-netns-replay-hijack.sh read their
+        # captures with tshark, which is not on the runner image. Installed
+        # before the netns tests: the discovery tests skip without it (#327).
+        # DEBIAN_FRONTEND=noninteractive: its postinst otherwise asks whether
+        # non-superusers may capture packets.
+        run: sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
+
       - name: Build and run yipd netns tunnel tests under sudo
         run: |
           # Filter for the tunnel_netns test binary specifically: a --no-run build
@@ -193,6 +210,10 @@ jobs:
               # (A tool-absent SKIP from the harness itself, exit 0, is acceptable.)
               if grep -q "SKIP $t: needs root" "$LOG"; then
                 echo "::error::netns test $t ($mode) skipped — runner is not root"
+                exit 1
+              fi
+              if [[ "$t" == discovery_dynamic_ping* ]] && grep -q "^SKIP " "$LOG"; then
+                echo "::error::netns test $t ($mode) skipped — its tools are installed above"
                 exit 1
               fi
             done
@@ -249,6 +270,29 @@ jobs:
             echo "::error::9a rekey money test (uring) failed — loss-free rotation or on-wire conn_tag rotation regressed"
             exit 1
           fi
+
+      - name: Run the control-socket access test as root (#369)
+        # An outsider (nobody, no groups) gets EACCES from the socket's
+        # permissions, and `forbidden` from the credential check when the
+        # socket is opened wider. Built as the runner user, run under sudo.
+        run: |
+          exe=$(cargo test -p yipd --test control_protocol_test --no-run 2>&1 \
+            | grep -o 'target/[^ )]*control_protocol_test-[0-9a-f]*' | head -1)
+          test -n "$exe"
+          sudo "$exe" --ignored --exact an_outsider_gets_eacces_and_then_forbidden
+
+      - name: Run the relay money test with a two-address server, near and far (#394)
+        # run-netns-relay.sh: A and B reach each other only through R's blind
+        # relay; R holds an address on each subnet and binds 0.0.0.0.
+        # RDV_TARGET=far has each peer target R's address on the OTHER subnet
+        # and drop UDP that is not a reply to its own flows (as a NAT does), so
+        # R must answer, and relay, from the address each peer sent to.
+        run: |
+          for target in near far; do
+            sudo env RDV_TARGET="$target" bash bin/yipd/tests/run-netns-relay.sh \
+              "$(pwd)/target/release/yipd" \
+              "$(pwd)/target/debug/yip-rendezvous"
+          done
 
       - name: Run the rekey.91 relay-forced money test under sudo (poll driver)
         # run-netns-rekey-relay.sh: the run-netns-relay.sh RELAY-FORCED
@@ -333,19 +377,6 @@ jobs:
             echo "::error::hardening.36 path-switch money test (poll) failed — A did not converge over the relay, or the retarget did not draw a fresh ephemeral"
             exit 1
           fi
-
-      - name: Install tshark
-        # run-netns-replay-hijack.sh (below) uses tshark to extract a
-        # captured [HandshakeInit] datagram's raw UDP payload for replay, and
-        # is not present on the runner image. Neither is tcpdump -- an earlier
-        # version of this comment claimed it was preinstalled, which is how
-        # flowshape_not_obviously_constant came to fail on
-        # `exec of "tcpdump" failed`. Both are installed explicitly now
-        # (tcpdump with the netns tooling above).
-        # DEBIAN_FRONTEND=noninteractive: tshark's postinst otherwise prompts
-        # (debconf) to ask whether non-superusers may capture packets; this
-        # job always invokes it via sudo anyway, so the prompt is moot.
-        run: sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
 
       - name: Run the anti-replay.34 endpoint-hijack/restart money test under sudo (poll driver)
         # run-netns-replay-hijack.sh: proves the #34 freshness gate end-to-end
@@ -518,6 +549,8 @@ jobs:
           # wireguard-tools: provides `wg` for the port-plausibility oracle.
           sudo apt-get install -y libpcap-dev libjson-c-dev libgcrypt20-dev autoconf automake libtool pkg-config gettext cmake clang libclang-dev iproute2 iputils-ping tcpdump wireguard-tools
           sudo modprobe wireguard || true
+          # The runner's AppArmor profile stops `wg` reading keys outside /etc/wireguard.
+          sudo apparmor_parser -R /etc/apparmor.d/wg || true
 
       # Pinned nDPI checkout: this SHA is the exact commit vendored locally at
       # refrences/nDPI (git-ignored/local per CLAUDE.md, so CI can't just use

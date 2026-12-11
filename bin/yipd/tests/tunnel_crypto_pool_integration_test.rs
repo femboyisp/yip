@@ -142,6 +142,7 @@ fn test_crypto_pool_tunnel_end_to_end_traffic() {
 
         let mut egress = Vec::new();
         pm_a.on_tun_into(&inner, now, &mut egress);
+        pm_a.finish_tun(now, &mut egress);
         assert!(
             !egress.is_empty(),
             "packet {i} must produce egress datagrams"

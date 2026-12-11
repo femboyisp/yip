@@ -294,10 +294,20 @@ flowchart TD
 
 Even with strong authenticated encryption, holding static session keys indefinitely introduces risk: a physical memory dump, side-channel attack, or cryptographic compromise of a long-lived key would expose all historic traffic transmitted under that key.
 
-`yip` implements an autonomous **120-Second Epoch Ratchet** governed by [`bin/yipd/src/epoch.rs`](../bin/yipd/src/epoch.rs). Every 120,000 milliseconds (`REKEY_INTERVAL_MS`), the daemon initiates an in-band ephemeral rekey:
+`yip` implements an autonomous **120-Second Epoch Ratchet** governed by [`bin/yipd/src/epoch.rs`](../bin/yipd/src/epoch.rs). An epoch that has carried data is rekeyed once it is 96–120 s old (the configured interval, `YIP_REKEY_INTERVAL_MS`, shortened by up to 20% per session so peers do not rekey in lockstep), whether or not data is still flowing. An epoch that has carried only keepalives, loss feedback and membership gossip is rekeyed after 8–10 minutes instead (`IDLE_REKEY_MS`), and at once if data starts moving after the interval has passed. These handshakes are what recovers a session after a key compromise. Each rekey is an in-band ephemeral rekey:
 - Rekeying executes a fresh Noise-IKpsk2 handshake with fresh ephemeral X25519 keys and fresh ML-KEM encapsulation keys.
 - Completely new transport encryption and decryption keys are derived.
 - Rekeying occurs in the background while user traffic continues to transmit without interruption.
+
+Between handshakes, both sides also step their keys on the epoch clock. Every 96-120 s (the same per-session interval) each data key and each control/gossip key is replaced by a one-way BLAKE3 hash of itself (domain tags `0x04` for data, `0x05` for control). The old key is kept for 15 s so reordered packets still open, then zeroized. Bit 63 of the AEAD counter carries the step's low bit, so the receiver knows which key a packet used. When both peers run this version, every data and control key a session uses, idle or not, is therefore replaced within about 120 s of its last use, and a key stolen later cannot open traffic sent under an earlier one. The first control step also mixes in that direction's step-0 data key, so from step 1 on no gossip key can be derived from the long-lived `auth_key`. Both sides exchange a 3-byte `Capabilities` control frame each epoch; while idle it takes the place of a keepalive, so an idle session sends no extra datagrams. An older peer never sends it, never steps, and drops the frame, so the pair keeps working without ratcheting. Its keys then last until the next full handshake, up to about 10 minutes while idle. This includes the Android `yip_core` engine.
+
+The step clock counts time the system spent suspended (`CLOCK_BOOTTIME` on Linux), so a laptop that sleeps keeps its steps in line with its peer's. If the clocks still fall out of line by more than the 15 s grace (a paused VM, say), packets stop opening. Three failures over two seconds, with none opening between, make the epoch ask for a new handshake, once. This holds for a peer reached directly and for one reached through the relay. The handshake starts both clocks again. A peer gets at most one such handshake every 120 s, so packets spoofed from its address cannot force them back to back. A request made sooner waits until the 120 s have passed.
+
+The ratchet gives forward secrecy only. A hash chain can be run forward, so an attacker who steals a key can read everything sent under it and under every later key until the next full handshake. There is no post-compromise security between handshakes. Limits:
+- Keys step only once both peers have confirmed it in the epoch's `Capabilities` exchange. With an older peer they never do.
+- Gossip sent during an epoch's first step (its first 96-120 s) stays recoverable from `auth_key`. `auth_key` lives until the epoch is replaced: about 2 minutes while data flows, up to about 10 minutes idle, plus a 15 s grace. An epoch that carries data is replaced at about its first step, so most of its gossip is sent at step 0.
+- The header-protection, coverage-auth and obfuscation keys are not ratcheted. They reveal packet types and lengths, not payloads.
+- Keys are erased in place where yip holds them, including ring's copy inside each cipher. Copies the compiler or allocator left elsewhere are out of reach.
 
 ### 20-Second Dual-Receive Grace Overlap
 
@@ -624,3 +634,18 @@ The table below provides a quick reference to all cryptographic algorithms, key 
 | **CA Signatures** | Ed25519 (RFC 8032) | Public: 32 B, Signature: 64 B | [`crates/yip-membership/src/cert.rs`](../crates/yip-membership/src/cert.rs#L1-L50) | Node authorization without online PKI |
 | **Threshold CA** | RFC 9591 FROST(Ed25519, SHA-512) | Group PK: 32 B, Share: 32 B, Sig: 64 B | [`bin/yip-ca/src/threshold/mod.rs`](../bin/yip-ca/src/threshold/mod.rs) | *t*-of-*n* decentralized issuance & ROAST quorum |
 | **Self-Cert IPv6** | BLAKE3 Key Derivation (`fd00::/8`) | 128-bit IPv6 Address | [`bin/yipd/src/addr.rs`](../bin/yipd/src/addr.rs) | Cryptographic anti-spoofing overlay IP |
+
+---
+
+## 9. Trust-Model Comparison: `yip` vs. OpenZiti & Netmaker
+
+OpenZiti, Netmaker, and `yip` all target zero-trust overlay networking, but they sit at different points in the control-plane, cryptographic, and data-plane design space:
+
+| Dimension | OpenZiti (`ziti` + `ziti-edge-tunnel`) | Netmaker (`netmaker` + `netclient`) | `yip` (`yipd` + `yip-ca`) |
+| :--- | :--- | :--- | :--- |
+| **Control & Trust Root** | Centralized Controller + X.509 PKI (classical ECDSA/RSA) issuing edge identities and policy ACLs | Centralized REST API + external MQTT broker (`mosquitto`) distributing WireGuard keys and ACLs | Offline root CA or decentralized **RFC 9591 FROST *t*-of-*n* Threshold CA** (ROAST Byzantine-resilient quorum) |
+| **Data-Plane Topology** | Controller + Edge Router fabric (traffic traverses edge router(s) for dial/bind mediation) | Direct P2P WireGuard mesh (kernel `wg` managed by `netclient`) with optional relay/egress gateway | **Direct P2P mesh** with STUN hole punching + optional blind encrypted relay fallback |
+| **Key Exchange & PQ** | Classical TLS/mTLS (X.509 certificates; no built-in ML-KEM hybrid) | Classical X25519 Noise_IK (standard WireGuard; no built-in ML-KEM hybrid) | **Hybrid Post-Quantum Noise** (`PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3`) |
+| **Addressing & Anti-Spoofing** | Service-level DNS/IP interception (`intercept.v1` / `host.v1`) via `ziti-edge-tunnel` | Control-plane assigned IPv4/IPv6 with WireGuard `AllowedIPs` cryptokey routing | Cryptographic `fd00::/8` IPv6 (`BLAKE3-120`) + signed-cert/static IPv4 routing with strict ingress RPF |
+| **Loss Resilience** | TCP/TLS transport over underlay: vulnerable to TCP-over-TCP head-of-line blocking under packet loss | Unmitigated UDP/WireGuard: inner TCP collapses under 1–10% underlay loss | UDP datagram plane with **in-flight Cauchy RS-FEC** (`GF(256)`), preventing TCP collapse up to ~5-10% loss |
+| **DPI / Censorship Resistance** | Standard TLS 1.3 ALPN/SNI handshakes (identifiable by active TLS probing unless fronted) | Standard WireGuard UDP headers/handshake (easily fingerprinted by DPI) | Zero-magic-byte SipHash-CTR wire codec, `yip-obf` masking, Chrome TLS profile, and **REALITY** splice-on-probe |

@@ -66,5 +66,10 @@ x509-parser = { version = "0.18.1", default-features = false }
 # derivation.
 p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 
+# #394: IP_PKTINFO recv/send (yip-io holds the workspace's unsafe syscalls),
+# so a server bound to 0.0.0.0 answers from the address it was sent to.
+[target.'cfg(target_os = "linux")'.dependencies]
+yip-io = { workspace = true }
+
 [lints]
 workspace = true
