@@ -561,9 +561,11 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 | `device_kind` | String | `tun` | `tun`, `tap` | Selects datapath encapsulation mode: `tun` creates an L3 (IP) tunnel; `tap` creates an L2 (Ethernet frame) tunnel for bridging. |
 | `overlay_ip` | String (CIDR) | *Self-derived* | IPv4 or IPv6 CIDR address | Overlay IP address assigned to the tunnel interface. Can be configured manually or derived via `yipd --addr`. |
 | `mtu` | Integer | `1400` | `576` to `65535` | Maximum Transmission Unit. Set to `1400` for standard WAN paths to accommodate UDP/IP/crypto overhead. Set up to `9000` for jumbo-frame LANs. |
-| `shards`<br/>*(Alias: `threads`)* | Integer | `1` | `1` to `N` (CPU core count) | Number of worker execution threads. Values > 1 allocate `IFF_MULTI_QUEUE` descriptors and pin workers to discrete physical cores. |
+| `shards`<br/>*(Alias: `threads`)* | Integer / String | `auto` | `1` to `N`, or `auto` | Number of worker execution threads. `auto` selects `1` for single-peer configs (allowing `pipeline = auto`) and `min(CPUs, 8)` for multi-peer or `cert` mesh configs. Values > 1 allocate `IFF_MULTI_QUEUE` descriptors, pin workers to discrete cores, and force `crypto_workers = 0`. |
 | `shard_cpu_offset` | Integer | `0` | `0` to `N` | First CPU core for worker shards: shard `k` is pinned to core `(offset + k) % cores`. Give two daemons on one machine different offsets so their shards do not share cores. |
 | `driver` | String (Env) | `epoll` | `epoll`, `io_uring`, `af_xdp` | Datapath socket engine. Configured via runtime environment variables (`YIP_USE_URING=1`, `YIP_URING_BUSYPOLL=1`). |
+| `pipeline` | String | `auto` | `off`, `on`, `auto` | Runs the raw-UDP data plane as a threaded pipeline: reader and writer threads for the UDP socket and the TUN device, and `pipeline_workers` worker threads offloading per-packet AEAD seal/open, FEC, and framing. `auto` enables the pipeline on raw-UDP, epoll, single-shard daemons without `obf_psk`, `cover_traffic_ms`, `traffic_defense`, `rendezvous`, `cert` mesh, `transport=quic`/`tls`, or `shards > 1`, and otherwise runs the usual loop. |
+| `pipeline_workers` | Integer | `auto` | `1` to `64`, or `auto` | Worker threads for `pipeline = on` / `auto`; `auto` is the CPU count minus 4, clamped to 1-4. Ignored unless the pipeline runs. |
 
 ---
 

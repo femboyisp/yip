@@ -235,6 +235,20 @@ impl PeerManager {
         self.peers[idx].path.reset(now_ms);
         self.peers[idx].admitted_cert_not_after = None;
         self.peer_stats_dirty = true;
+        if self.num_shards > 1 && self.shard_id == 0 {
+            self.shard_msgs
+                .push(crate::sharding::ShardMsg::SessionDropped(
+                    self.peers[idx].pubkey,
+                ));
+        }
+    }
+
+    /// Tear down a peer's session on a worker shard when Shard 0 broadcasts
+    /// [`crate::sharding::ShardMsg::SessionDropped`] (e.g. cert expiry/revocation).
+    pub fn drop_shard_session(&mut self, peer_pk: &[u8; 32], now_ms: u64) {
+        if let Some(idx) = self.index_of_pubkey(peer_pk) {
+            self.drop_session(idx, now_ms);
+        }
     }
 
     pub(super) fn handle_handshake_init(
@@ -1786,5 +1800,65 @@ mod tests {
         assert_eq!(dgs.len(), 1, "relay path never emits junk (Task 3 scope)");
         assert_eq!(dgs[0].dst, server);
         assert!(pm.peers[0].relay, "peer marked relay-routed");
+    }
+
+    #[test]
+    fn drop_session_broadcasts_to_worker_shards_and_tears_down_session() {
+        let ep: SocketAddr = "198.51.100.44:5000".parse().unwrap();
+        let peer = peer_cfg(44, "198.51.100.44:5000");
+        let pk = peer.public_key;
+
+        let mut shard0 = PeerManager::new(
+            [45u8; 32],
+            [46u8; 32],
+            std::slice::from_ref(&peer),
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        shard0.set_shard_id(0);
+        shard0.num_shards = 4;
+        let dp0 = fake_established_dataplane(4400, ep);
+        shard0.peers[0].state =
+            PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp0), 0)));
+        shard0.by_tag.insert(4400, 0);
+
+        let mut shard1 = PeerManager::new(
+            [45u8; 32],
+            [46u8; 32],
+            &[peer],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        shard1.set_shard_id(1);
+        shard1.num_shards = 4;
+        let dp1 = fake_established_dataplane(4400, ep);
+        shard1.peers[0].state =
+            PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp1), 0)));
+        shard1.by_tag.insert(4400, 0);
+
+        shard0.drop_session(0, 1_000);
+        assert!(matches!(shard0.peers[0].state, PeerSessionState::Idle));
+        let msgs: Vec<_> = shard0.drain_shard_msgs().collect();
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, crate::sharding::ShardMsg::SessionDropped(p) if *p == pk)),
+            "shard 0 drop_session must broadcast ShardMsg::SessionDropped"
+        );
+
+        for msg in msgs {
+            if let crate::sharding::ShardMsg::SessionDropped(p) = msg {
+                shard1.drop_shard_session(&p, 1_000);
+            }
+        }
+        assert!(matches!(shard1.peers[0].state, PeerSessionState::Idle));
+        assert!(!shard1.by_tag.contains_key(&4400));
+        assert!(
+            shard1.drain_shard_msgs().next().is_none(),
+            "worker shard drop must not re-broadcast"
+        );
     }
 }

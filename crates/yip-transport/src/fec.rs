@@ -13,7 +13,11 @@ use std::collections::VecDeque;
 const MAX_OBJECT_SIZE: u32 = 262_144;
 
 /// Codec tag for RS-v1 in `payload_id[0]` (pre-slots RLC as 0x02).
-const CODEC_RS_V1: u8 = 0x01;
+pub const CODEC_RS_V1: u8 = 0x01;
+
+/// Canonical `payload_id` for a single-symbol (`K == 1`, `symbol_index == 0`,
+/// `scheme == 0`) RS-v1 frame.
+pub const SINGLE_SYMBOL_PAYLOAD_ID: [u8; 4] = [CODEC_RS_V1, 0, 0, 0];
 
 /// One wire-bound RS symbol plus the metadata the receiver needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,7 +234,7 @@ impl FecEncoder {
     }
 
     #[inline]
-    fn advance_object_id(&mut self) -> u16 {
+    pub(crate) fn advance_object_id(&mut self) -> u16 {
         let id = self.next_object_id;
         let mut next = self.next_object_id.wrapping_add(self.stride);
         if next == 0 {
@@ -279,6 +283,17 @@ impl FecEncoder {
         arena: &'a mut FecScratchArena,
     ) -> &'a [Symbol] {
         self.encode_with_arena(ciphertext, params, repair, arena)
+    }
+
+    /// Zero-allocation encode under an explicit `object_id` using an external [`FecScratchArena`].
+    pub fn encode_with_id_arena<'a>(
+        ciphertext: &[u8],
+        params: crate::FlowParams,
+        object_id: u16,
+        repair: u32,
+        arena: &'a mut FecScratchArena,
+    ) -> &'a [Symbol] {
+        Self::build_with_arena(ciphertext, params, object_id, repair, arena)
     }
 
     /// Zero-allocation encode using the encoder's internal scratch arena, returning a
@@ -2494,5 +2509,20 @@ mod tests {
             2,
             "pool must not exceed capacity 2 when already full"
         );
+    }
+
+    #[test]
+    fn encode_with_id_arena_encodes_with_explicit_id() {
+        let mut arena = FecScratchArena::new();
+        let params = crate::FlowParams {
+            symbol_size: 64,
+            initial_repair_ratio: 0.0,
+            deadline: std::time::Duration::from_millis(10),
+            arq: false,
+        };
+        let syms = FecEncoder::encode_with_id_arena(b"hello world", params, 42, 1, &mut arena);
+        assert_eq!(syms.len(), 2);
+        assert_eq!(syms[0].object_id, 42);
+        assert_eq!(syms[0].data.as_slice(), b"hello world");
     }
 }

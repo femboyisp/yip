@@ -237,6 +237,8 @@ pub enum ShardMsg {
     PeerRemoval([u8; 32]),
     /// Peer removal broadcast alias.
     RemovePeer([u8; 32]),
+    /// Peer session teardown (e.g. cert expiry/revocation) broadcast from Shard 0 to worker shards.
+    SessionDropped([u8; 32]),
     /// Dynamic config reload broadcast from Shard 0 to worker shards.
     ConfigReload(Option<String>),
     /// Dynamic config reload broadcast alias.
@@ -257,6 +259,8 @@ pub struct SessionEpochMsg {
     pub confirmed: bool,
     /// Replay window of the epoch, shared by all shards.
     pub replay: yip_crypto::SharedReplay,
+    /// Whether this peer is currently routed through the rendezvous relay.
+    pub relay: bool,
 }
 
 impl PartialEq for SessionEpochMsg {
@@ -268,6 +272,7 @@ impl PartialEq for SessionEpochMsg {
             && self.hp_key == other.hp_key
             && self.endpoint == other.endpoint
             && self.confirmed == other.confirmed
+            && self.relay == other.relay
             && self.replay.same_window(&other.replay)
     }
 }
@@ -662,6 +667,7 @@ fn dst_for_packet(pkt: &[u8], is_tap: bool) -> Option<Ipv6Addr> {
 fn create_peer_manager(
     config: &Config,
     peers: &[crate::config::PeerConfig],
+    shard_id: usize,
 ) -> io::Result<crate::peer_manager::PeerManager> {
     let rendezvous: Option<Box<dyn crate::rendezvous::Rendezvous>> = match &config.rendezvous {
         None => None,
@@ -738,19 +744,33 @@ fn create_peer_manager(
         Some(crate::config::Rendezvous::Tls { .. } | crate::config::Rendezvous::Reality { .. })
     );
 
+    let rdv_server_addr = rendezvous.as_ref().map(|r| r.server_addr());
+    let has_membership = membership.is_some();
+    let shard_rendezvous = if shard_id == 0 { rendezvous } else { None };
+    let shard_membership = if shard_id == 0 { membership } else { None };
+
     let mut manager = crate::peer_manager::PeerManager::new(
         config.local_private,
         config.local_public,
         peers,
         config.device_kind,
-        rendezvous,
-        membership,
+        shard_rendezvous,
+        shard_membership,
         relay_only,
     );
+    manager.set_rdv_server_addr(rdv_server_addr);
+    manager.set_has_membership(has_membership);
     if let Some(allow) = config.allow_plaintext_gossip {
         manager.allow_plaintext_gossip = allow;
     }
     manager.set_obf_psk(config.obf_psk);
+    if !config.peer_allowed_ips.is_empty() {
+        manager.set_peer_allowed_ips(config.peer_allowed_ips.clone());
+    }
+    let local_ipv4 = config
+        .node_ipv4
+        .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
+    manager.set_local_ipv4(local_ipv4);
     manager.set_cover_traffic_ms(config.cover_traffic_ms);
     manager.set_traffic_defense(config.traffic_defense.clone());
     manager.set_config_path(config.config_path.clone());
@@ -762,6 +782,22 @@ fn create_peer_manager(
     }
     manager.set_crypto_workers(config.crypto_workers);
     Ok(manager)
+}
+
+fn should_assign_mesh_ipv4(
+    local_ipv4: Option<(std::net::Ipv4Addr, u8)>,
+    extra_v4_routes: &[(std::net::Ipv4Addr, u8)],
+) -> bool {
+    local_ipv4.is_some() || !extra_v4_routes.is_empty()
+}
+
+fn should_forward_to_shard0(
+    shard_id: usize,
+    manager: &crate::peer_manager::PeerManager,
+    src: std::net::SocketAddr,
+    payload: &[u8],
+) -> bool {
+    shard_id != 0 && manager.is_shard0_control_datagram(src, payload)
 }
 
 /// Run the sharded multi-core tunnel event loop across `num_shards` worker threads.
@@ -808,6 +844,16 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
 
     let local_addr = crate::addr::node_addr(&config.local_public);
     crate::tunnel::assign_mesh_address(&config.device, local_addr);
+    let local_ipv4 = config
+        .node_ipv4
+        .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
+    let mut extra_v4_routes = Vec::new();
+    for cidrs in config.peer_allowed_ips.values() {
+        extra_v4_routes.extend(cidrs.iter().copied());
+    }
+    if should_assign_mesh_ipv4(local_ipv4, &extra_v4_routes) {
+        crate::tunnel::assign_mesh_ipv4(&config.device, local_ipv4, &extra_v4_routes);
+    }
 
     let mut sockets =
         crate::port::bind_udp_reuseport(config.listen, config.listen_port_auto, num_shards)?;
@@ -964,7 +1010,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     );
                 }
 
-                let mut manager = create_peer_manager(&cfg, &peers)?;
+                let mut manager = create_peer_manager(&cfg, &peers, shard_id)?;
                 manager.set_num_shards(num_shards);
                 manager.set_shard_id(shard_id);
                 manager.set_listen_port(cfg.listen.port());
@@ -1108,8 +1154,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             let dg = &rx_datagrams[i];
                                             let payload = &rx_buffers[i][..dg.len];
 
-                                            let is_peer_control = is_peer_control(payload);
-                                            if shard_id != 0 && is_peer_control {
+                                            if should_forward_to_shard0(
+                                                shard_id, &manager, dg.src, payload,
+                                            ) {
                                                 if let Some(Some(ref tx)) = tx_channels.first() {
                                                     push_spsc(
                                                         tx,
@@ -1168,8 +1215,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     if (desc.len as usize) <= s.chunk_size() {
                                         let payload =
                                             s.chunk_slice(desc.addr, desc.len as usize);
-                                        let is_peer_control = is_peer_control(payload);
-                                        if shard_id != 0 && is_peer_control {
+                                        if should_forward_to_shard0(
+                                            shard_id, &manager, cfg.listen, payload,
+                                        ) {
                                             if let Some(Some(ref tx)) = tx_channels.first() {
                                                 push_spsc(
                                                     tx,
@@ -1482,6 +1530,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     ShardMsg::PeerRemoval(pk) | ShardMsg::RemovePeer(pk) => {
                                         let _ = manager.remove_peer(pk);
                                     }
+                                    ShardMsg::SessionDropped(pk) => {
+                                        manager.drop_shard_session(pk, cached_now_ms);
+                                    }
                                     ShardMsg::ConfigReload(path) | ShardMsg::ReloadConfig(path) => {
                                         if let Err(e) = manager.reload_config(path.as_deref()) {
                                             eprintln!("worker shard reload_config error: {}", e);
@@ -1573,6 +1624,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                         }
                                     }
                                 }
+                                share_with_shards(&mut manager, &tx_channels);
                             }
                         }
                     }
@@ -2441,5 +2493,154 @@ mod tests {
             }
             other => panic!("expected ShardMsg::PeerDatagram, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn session_epoch_msg_partial_eq_checks_all_fields() {
+        let replay = yip_crypto::SharedReplay::for_peer_shards(2);
+        let base = SessionEpochMsg {
+            peer_pk: [1u8; 32],
+            send_key: [2u8; 32],
+            recv_key: [3u8; 32],
+            auth_key: [4u8; 16],
+            hp_key: [5u8; 16],
+            endpoint: Some("127.0.0.1:5000".parse().unwrap()),
+            confirmed: true,
+            replay: replay.clone(),
+            relay: false,
+        };
+        assert_eq!(base, base.clone());
+        let mut diff_relay = base.clone();
+        diff_relay.relay = true;
+        assert_ne!(base, diff_relay);
+        let mut diff_pk = base.clone();
+        diff_pk.peer_pk = [9u8; 32];
+        assert_ne!(base, diff_pk);
+    }
+
+    #[test]
+    fn sharding_helpers_and_create_peer_manager_boundaries() {
+        assert!(!should_assign_mesh_ipv4(None, &[]));
+        assert!(should_assign_mesh_ipv4(
+            Some((std::net::Ipv4Addr::new(10, 0, 0, 1), 24)),
+            &[]
+        ));
+        assert!(should_assign_mesh_ipv4(
+            None,
+            &[(std::net::Ipv4Addr::new(10, 1, 0, 0), 16)]
+        ));
+
+        let mut cfg = crate::config::Config::parse(
+            "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+             local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+             peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+             peer_endpoint=127.0.0.1:51820\n\
+             listen=127.0.0.1:51821\ndevice=yip0\n\
+             rendezvous=127.0.0.1:51822\n",
+        )
+        .expect("valid config");
+        let peer_pk = [3u8; 32];
+        cfg.peer_allowed_ips
+            .insert(peer_pk, vec![(std::net::Ipv4Addr::new(10, 99, 0, 2), 32)]);
+
+        let mut m0 = create_peer_manager(&cfg, &cfg.peers, 0).expect("shard 0");
+        let mut m1 = create_peer_manager(&cfg, &cfg.peers, 1).expect("shard 1");
+        let rdv_addr: std::net::SocketAddr = "127.0.0.1:51822".parse().unwrap();
+        let out0 = m0.tick(1000).unwrap_or(&[]);
+        let out1 = m1.tick(1000).unwrap_or(&[]);
+        assert!(
+            out0.iter().any(|d| d.dst == rdv_addr),
+            "shard 0 owns rendezvous registration"
+        );
+        assert!(
+            !out1.iter().any(|d| d.dst == rdv_addr),
+            "worker shard must not own rendezvous client"
+        );
+
+        let init_dg = vec![crate::handshake::PacketType::HandshakeInit as u8, 0, 1, 2];
+        let src: std::net::SocketAddr = "127.0.0.1:51820".parse().unwrap();
+        assert!(!should_forward_to_shard0(0, &m0, src, &init_dg));
+        assert!(should_forward_to_shard0(1, &m1, src, &init_dg));
+        let data_dg = vec![crate::handshake::PacketType::Data as u8, 0, 1, 2];
+        assert!(!should_forward_to_shard0(1, &m1, src, &data_dg));
+
+        // Verify peer_allowed_ips were applied to the created PeerManager (kills delete ! on 767).
+        // With 2 peers and `10.99.0.2/32` mapped to peer 1, an Idle peer 1 emits HandshakeInit
+        // on `on_tun` only when `set_peer_allowed_ips` populated the v4 route table.
+        let peer2_pk = [0x04u8; 32];
+        let two_peers = vec![
+            cfg.peers[0].clone(),
+            crate::config::PeerConfig {
+                public_key: peer2_pk,
+                endpoint: Some("127.0.0.1:51823".parse().unwrap()),
+                alias: None,
+                kem: None,
+                pq_public_key: None,
+            },
+        ];
+        cfg.peer_allowed_ips
+            .insert(peer2_pk, vec![(std::net::Ipv4Addr::new(10, 99, 0, 22), 32)]);
+        let mut m2 = create_peer_manager(&cfg, &two_peers, 0).expect("2-peer shard 0");
+        let mut pkt_to_peer2 = vec![0x45, 0x00, 0x00, 0x28];
+        pkt_to_peer2.extend_from_slice(&[0u8; 12]);
+        pkt_to_peer2.extend_from_slice(&[10, 99, 0, 22]);
+        pkt_to_peer2.resize(40, 0);
+        assert!(
+            !m2.on_tun(&pkt_to_peer2, 1000).is_empty(),
+            "IPv4 packet matching peer 1's allowed_ips must route and trigger HandshakeInit"
+        );
+
+        // Verify shard_id == 0 gets membership while shard_id == 1 does not (kills == -> != on 750).
+        use ed25519_dalek::{Signer, SigningKey};
+        let ca = SigningKey::from_bytes(&[0x11u8; 32]);
+        let ca_pub = ca.verifying_key().to_bytes();
+        let sign_priv = [0x22u8; 32];
+        let sign_pub = SigningKey::from_bytes(&sign_priv)
+            .verifying_key()
+            .to_bytes();
+        let net_id = [0x42u8; 16];
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut cert = yip_membership::Cert {
+            version: 1,
+            member_pubkey: cfg.local_public,
+            member_sign_pubkey: sign_pub,
+            network_id: net_id,
+            not_before: now_secs - 60,
+            not_after: now_secs + 3600,
+            tags: vec![],
+            ca_sig: [0u8; 64],
+        };
+        cert.ca_sig = ca
+            .sign(&yip_membership::cert::cert_signing_body(&cert))
+            .to_bytes();
+        let root_addr: std::net::SocketAddr = "127.0.0.1:51899".parse().unwrap();
+        let mut roots = yip_membership::RootSet {
+            roots: vec![(ca_pub, root_addr)],
+            version: 1,
+            ca_sig: [0u8; 64],
+        };
+        roots.ca_sig = ca
+            .sign(&yip_membership::cert::rootset_signing_body(&roots))
+            .to_bytes();
+        cfg.ca_public = vec![ca_pub];
+        cfg.member_sign_private = Some(sign_priv);
+        cfg.network_id = Some(net_id);
+        cfg.cert = Some(cert);
+        cfg.roots = Some(roots);
+        let mut mm0 = create_peer_manager(&cfg, &cfg.peers, 0).expect("shard 0 mesh");
+        let mut mm1 = create_peer_manager(&cfg, &cfg.peers, 1).expect("shard 1 mesh");
+        let mout0 = mm0.tick(1000).unwrap_or(&[]);
+        let mout1 = mm1.tick(1000).unwrap_or(&[]);
+        assert!(
+            mout0.iter().any(|d| d.dst == root_addr),
+            "shard 0 must own membership gossip"
+        );
+        assert!(
+            !mout1.iter().any(|d| d.dst == root_addr),
+            "worker shard must not own membership gossip"
+        );
     }
 }

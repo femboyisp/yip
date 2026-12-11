@@ -234,7 +234,21 @@ const RELAY_DELIVER_INNER_OFFSET: usize = 17;
 /// indexes past the end.
 fn unwrap_relay_envelope(payload: &[u8]) -> &[u8] {
     match payload.first() {
-        Some(&RELAY_SEND_TAG) => payload.get(RELAY_SEND_INNER_OFFSET..).unwrap_or(&[]),
+        Some(&RELAY_SEND_TAG) => {
+            // `PACKET_TYPE_HANDSHAKE_FRAG` is also 5: a direct (non-relayed)
+            // fragmented HandshakeInit/Resp on a capture with
+            // `YIP_WITNESS_UNWRAP_RELAY=1` must not have 33 bytes stripped as a
+            // `RelaySend` envelope.
+            if let Ok(f) = yip_wire::fragment::HandshakeFragment::decode(payload) {
+                if (f.target_packet_type == TYPE_HANDSHAKE_INIT
+                    || f.target_packet_type == TYPE_HANDSHAKE_RESP)
+                    && f.total_len >= 33
+                {
+                    return payload;
+                }
+            }
+            payload.get(RELAY_SEND_INNER_OFFSET..).unwrap_or(&[])
+        }
         Some(&RELAY_DELIVER_TAG) => payload.get(RELAY_DELIVER_INNER_OFFSET..).unwrap_or(&[]),
         _ => payload,
     }
@@ -263,6 +277,9 @@ fn main() {
     let mut resp_ephemerals: Vec<[u8; 32]> = Vec::new();
     let mut init_pkt_count = 0u32;
     let mut resp_pkt_count = 0u32;
+    // Reassemble fragmented handshake flights (PACKET_TYPE_HANDSHAKE_FRAG = 5),
+    // which occur whenever a peer carries a CA-signed cert (> 1400 B with ML-KEM).
+    let mut reassembler = yip_wire::fragment::HandshakeReassembler::new();
 
     for p in &pkts {
         let inner: &[u8] = if unwrap_relay {
@@ -273,9 +290,12 @@ fn main() {
         if inner.is_empty() {
             continue;
         }
-        match inner[0] {
+        let Ok(Some(datagram)) = reassembler.process_datagram(inner) else {
+            continue;
+        };
+        match datagram[0] {
             TYPE_HANDSHAKE_INIT => {
-                let Some(ephemeral) = yipd::handshake::init_ephemeral(inner) else {
+                let Some(ephemeral) = yipd::handshake::init_ephemeral(&datagram) else {
                     continue;
                 };
                 init_pkt_count += 1;
@@ -284,7 +304,7 @@ fn main() {
                 }
             }
             TYPE_HANDSHAKE_RESP => {
-                let Some(ephemeral) = yipd::handshake::resp_ephemeral(inner) else {
+                let Some(ephemeral) = yipd::handshake::resp_ephemeral(&datagram) else {
                     continue;
                 };
                 resp_pkt_count += 1;

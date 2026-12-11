@@ -128,7 +128,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# ── 1. generate keypairs ──────────────────────────────────────────────────────
+# ── 1. generate keypairs + signed rendezvous credentials ──────────────────────
+# shellcheck source=lib-signed-rdv.sh
+source "$(dirname "$0")/lib-signed-rdv.sh"
+setup_signed_rdv
+
 echo "[setup] generating keypairs"
 GENKEY_A="$("$YIPD" --genkey)"
 GENKEY_B="$("$YIPD" --genkey)"
@@ -148,6 +152,11 @@ echo "[setup] node_addr A=$ADDR_A B=$ADDR_B"
 CFG_A="$TMPDIR_TEST/yipA.conf"
 CFG_B="$TMPDIR_TEST/yipB.conf"
 
+# Extra global config lines for both peers (`\n` separates lines), e.g.
+# YIP_EXTRA_CONFIG='pipeline = on'; they go above `[peer]`, which ends the
+# global section.
+EXTRA_CONFIG="$(printf '%b' "${YIP_EXTRA_CONFIG:-}")"
+
 # A binds the WILDCARD address (0.0.0.0), not a fixed local IP: this is what
 # lets the rebind below change A's on-wire source without touching A's
 # process at all (see header comment).
@@ -158,8 +167,10 @@ local_public=${PUB_A}
 listen=0.0.0.0:${PORT_A}
 device=${TUN_DEV}
 device_kind=tun
+$(emit_signed_node_cfg "$PUB_A" "$PQ_PUB_A" "$TMPDIR_TEST/certA.hex")
 rendezvous=${IP_T_A}:${RDV_PORT}
 obf_psk=${OBF_PSK}
+${EXTRA_CONFIG}
 [peer]
 public_key=${PUB_B}
 pq_public_key=${PQ_PUB_B}
@@ -172,8 +183,10 @@ local_public=${PUB_B}
 listen=${IP_B}:${PORT_B}
 device=${TUN_DEV}
 device_kind=tun
+$(emit_signed_node_cfg "$PUB_B" "$PQ_PUB_B" "$TMPDIR_TEST/certB.hex")
 rendezvous=${IP_T_B}:${RDV_PORT}
 obf_psk=${OBF_PSK}
+${EXTRA_CONFIG}
 [peer]
 public_key=${PUB_A}
 pq_public_key=${PQ_PUB_A}
@@ -223,7 +236,7 @@ ip netns exec "$NS_T" iptables -A FORWARD -i "$VETH_B_T" -o "$VETH_A_T" -j ACCEP
 # ── 4. start yip-rendezvous in T, bound on both subnets, obf ON ──────────────
 LOG_RDV="$TMPDIR_TEST/rdv.log"
 echo "[start] starting yip-rendezvous in T on 0.0.0.0:${RDV_PORT} (obf on)"
-ip netns exec "$NS_T" "$RDV" "0.0.0.0:${RDV_PORT}" --allow-unsigned --obf-psk "${OBF_PSK}" \
+ip netns exec "$NS_T" "$RDV" "0.0.0.0:${RDV_PORT}" "${RDV_SIGNED_ARGS[@]}" --obf-psk "${OBF_PSK}" \
     >"$LOG_RDV" 2>&1 &
 PID_RDV=$!
 sleep 0.3

@@ -86,6 +86,41 @@ pub trait Dispatch {
     fn on_xsk(&mut self, _now_ms: u64, _out: &mut Vec<EgressDatagram>) -> usize {
         0
     }
+
+    /// Optional pipeline hook: attach per-batch metadata before an inbound batch
+    /// is handed to a worker thread (`StageWork::process(Direction::Inbound, ..)`).
+    fn prepare_inbound_batch(&mut self, _batch: &mut crate::pipeline::Batch) {}
+
+    /// Optional pipeline hook: process one item of an inbound batch after the
+    /// worker thread returns it. Defaults to [`Self::on_udp`].
+    fn on_udp_batch_item(
+        &mut self,
+        src: SocketAddr,
+        batch: &mut crate::pipeline::Batch,
+        index: usize,
+        now_ms: u64,
+        out: &mut Vec<EgressDatagram>,
+    ) -> DispatchOut<'_> {
+        self.on_udp(src, batch.packet(index), now_ms, out)
+    }
+
+    /// Optional pipeline hook: plan an outbound TUN batch before it is handed
+    /// to a worker thread (`StageWork::process(Direction::Outbound, ..)`).
+    /// Defaults to calling [`Self::on_tun`] per packet followed by
+    /// [`Self::finish_tun`].
+    fn prepare_outbound_batch(&mut self, batch: &mut crate::pipeline::Batch, now_ms: u64) {
+        let crate::pipeline::Batch {
+            count,
+            lens,
+            bufs,
+            egress,
+            ..
+        } = batch;
+        for i in 0..*count {
+            self.on_tun(&bufs[i][..lens[i]], now_ms, egress);
+        }
+        self.finish_tun(now_ms, egress);
+    }
 }
 
 /// One egress datagram: its destination, plus the FEC "fate group" it
@@ -133,7 +168,7 @@ pub enum DispatchOut<'a> {
 // ── internal helpers ──────────────────────────────────────────────────────────
 
 /// Set a file descriptor to non-blocking mode via `fcntl(O_NONBLOCK)`.
-fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+pub(crate) fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     // SAFETY: `fd` is a valid open file descriptor supplied by the caller.
     // `fcntl(F_SETFL, O_NONBLOCK)` is a pure flag-set on the open-file
     // description; it cannot invalidate memory or cause UB.
@@ -180,61 +215,13 @@ fn drain_udp(
         }
         for i in 0..n {
             let dg = &bufs[i][..lens[i]];
-            match d.on_udp(srcs[i], dg, now_ms, tx) {
-                DispatchOut::None => {}
-                DispatchOut::Tun(inner) => write_to_tun(tun_fd, inner, vnet_hdr, coalescer),
-                DispatchOut::Udp(pkts) => {
-                    for s in pkts {
-                        let mut slot = gso.recycle.pop().unwrap_or_else(|| EgressDatagram {
-                            fate: s.fate,
-                            dst: s.dst,
-                            bytes: Vec::with_capacity(crate::MAX_WIRE_DATAGRAM),
-                        });
-                        slot.fate = s.fate;
-                        slot.dst = s.dst;
-                        slot.bytes.clear();
-                        slot.bytes.extend_from_slice(&s.bytes);
-                        tx.push(slot);
-                    }
-                }
-                DispatchOut::Both(inner, pkts) => {
-                    write_to_tun(tun_fd, inner, vnet_hdr, coalescer);
-                    for s in pkts {
-                        let mut slot = gso.recycle.pop().unwrap_or_else(|| EgressDatagram {
-                            fate: s.fate,
-                            dst: s.dst,
-                            bytes: Vec::with_capacity(crate::MAX_WIRE_DATAGRAM),
-                        });
-                        slot.fate = s.fate;
-                        slot.dst = s.dst;
-                        slot.bytes.clear();
-                        slot.bytes.extend_from_slice(&s.bytes);
-                        tx.push(slot);
-                    }
-                }
-                DispatchOut::TunBatch(batch) => {
-                    for pkt in batch {
-                        write_to_tun(tun_fd, pkt, vnet_hdr, coalescer);
-                    }
-                }
-                DispatchOut::TunBatchThenUdp(batch, pkts) => {
-                    for pkt in batch {
-                        write_to_tun(tun_fd, pkt, vnet_hdr, coalescer);
-                    }
-                    for s in pkts {
-                        let mut slot = gso.recycle.pop().unwrap_or_else(|| EgressDatagram {
-                            fate: s.fate,
-                            dst: s.dst,
-                            bytes: Vec::with_capacity(crate::MAX_WIRE_DATAGRAM),
-                        });
-                        slot.fate = s.fate;
-                        slot.dst = s.dst;
-                        slot.bytes.clear();
-                        slot.bytes.extend_from_slice(&s.bytes);
-                        tx.push(slot);
-                    }
-                }
-            }
+            let out = d.on_udp(srcs[i], dg, now_ms, tx);
+            route_dispatch_out(
+                out,
+                |inner| write_to_tun(tun_fd, inner, vnet_hdr, coalescer),
+                tx,
+                &mut gso.recycle,
+            );
         }
         flush_tx(udp_fd, tx, gso)?; // send any UDP replies for this recv burst
         d.recycle(&mut gso.recycle);
@@ -250,26 +237,91 @@ fn drain_udp(
     Ok(())
 }
 
+/// Route one [`Dispatch::on_udp`] result: inner packets go to `tun` in order,
+/// datagrams are copied onto `tx` (TUN first where a variant has both).
+/// Shared by [`drain_udp`] and the pipeline's ordered stage.
+pub(crate) fn route_dispatch_out(
+    out: DispatchOut<'_>,
+    mut tun: impl FnMut(&[u8]),
+    tx: &mut Vec<EgressDatagram>,
+    recycle: &mut Vec<EgressDatagram>,
+) {
+    match out {
+        DispatchOut::None => {}
+        DispatchOut::Tun(inner) => tun(inner),
+        DispatchOut::Udp(pkts) => copy_egress(pkts, tx, recycle),
+        DispatchOut::Both(inner, pkts) => {
+            tun(inner);
+            copy_egress(pkts, tx, recycle);
+        }
+        DispatchOut::TunBatch(batch) => {
+            for pkt in batch {
+                tun(pkt);
+            }
+        }
+        DispatchOut::TunBatchThenUdp(batch, pkts) => {
+            for pkt in batch {
+                tun(pkt);
+            }
+            copy_egress(pkts, tx, recycle);
+        }
+    }
+}
+
+/// Copy `pkts` onto `tx`, reusing buffers from `recycle` where it has any.
+fn copy_egress(
+    pkts: &[EgressDatagram],
+    tx: &mut Vec<EgressDatagram>,
+    recycle: &mut Vec<EgressDatagram>,
+) {
+    for s in pkts {
+        let mut slot = recycle.pop().unwrap_or_else(|| EgressDatagram {
+            fate: s.fate,
+            dst: s.dst,
+            bytes: Vec::with_capacity(crate::MAX_WIRE_DATAGRAM),
+        });
+        slot.fate = s.fate;
+        slot.dst = s.dst;
+        slot.bytes.clear();
+        slot.bytes.extend_from_slice(&s.bytes);
+        tx.push(slot);
+    }
+}
+
 /// Write a decoded inner packet destined for TUN. With `vnet_hdr` active,
 /// route it through `coalescer` (which may hold it pending a same-flow
 /// contiguous follow-up, or return a just-flushed super-frame to write now);
 /// otherwise write it straight through, unchanged from today's behaviour.
 #[inline]
-fn write_to_tun(
+pub(crate) fn write_to_tun(
     tun_fd: RawFd,
     inner: &[u8],
     vnet_hdr: bool,
     coalescer: &mut crate::tun_offload::Coalescer,
+) {
+    write_to_tun_with(inner, vnet_hdr, coalescer, |frame| {
+        send_to_tun(tun_fd, frame)
+    });
+}
+
+/// [`write_to_tun`] with the final write supplied by the caller: `send` gets
+/// each frame that is ready for the TUN device.
+#[inline]
+pub(crate) fn write_to_tun_with(
+    inner: &[u8],
+    vnet_hdr: bool,
+    coalescer: &mut crate::tun_offload::Coalescer,
+    mut send: impl FnMut(&[u8]),
 ) {
     if inner.is_empty() {
         return;
     }
     if vnet_hdr {
         if let Some(frame) = coalescer.push(inner) {
-            send_to_tun(tun_fd, frame);
+            send(frame);
         }
     } else {
-        send_to_tun(tun_fd, inner);
+        send(inner);
     }
 }
 
@@ -347,45 +399,19 @@ pub fn drain_tun(
         };
 
         for _ in 0..MAX_TUN_READS_PER_WAKE {
-            // SAFETY: `buf` is a valid caller-owned buffer; `tun_fd` is a valid
-            // non-blocking TUN fd. TUN is not a socket, so we `read` rather than `recv`.
-            let n = unsafe { libc::read(tun_fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if n < 0 {
-                let e = io::Error::last_os_error();
-                let raw = e.raw_os_error().unwrap_or(0);
-                if raw == libc::EWOULDBLOCK || raw == libc::EAGAIN {
-                    break;
-                }
-                if raw == libc::EINTR {
-                    continue;
-                }
-                return Err(e);
-            }
-            if n == 0 {
-                break;
-            }
-            let n = usize::try_from(n).expect("non-negative read return fits usize");
-            if vnet_hdr {
-                if crate::tun_offload::split_gro(&buf[..n], split_out, split_offs) {
-                    for &(s, l) in split_offs.iter() {
-                        ack_compressor.push(&split_out[s..s + l], |pkt| emitter.emit(pkt));
-                        if emitter.err.is_some() {
-                            break;
-                        }
-                    }
-                } else if let Some(body) = buf.get(crate::tun_offload::VNET_HDR_LEN..n) {
-                    // Unparseable vnet_hdr framing (e.g. GSO_NONE with a non-IPv4/TCP
-                    // body, or any other read that isn't a segmentable TCP run):
-                    // feed the frame body as a single packet, same as the plain path.
-                    ack_compressor.push(body, |pkt| emitter.emit(pkt));
-                }
-                // else: read shorter than the vnet_hdr prefix itself — drop it.
-            } else {
-                let inner = &buf[..n];
-                ack_compressor.push(inner, |pkt| emitter.emit(pkt));
-            }
-
-            if emitter.err.is_some() {
+            let read = tun_read_once(
+                tun_fd,
+                vnet_hdr,
+                buf,
+                split_out,
+                split_offs,
+                &mut ack_compressor,
+                |pkt| {
+                    emitter.emit(pkt);
+                    emitter.err.is_none()
+                },
+            )?;
+            if matches!(read, TunRead::Dry | TunRead::Eof) || emitter.err.is_some() {
                 break;
             }
         }
@@ -401,6 +427,74 @@ pub fn drain_tun(
     flush_tx(udp_fd, tx, gso)?; // send the burst's remaining egress
     d.recycle(&mut gso.recycle);
     Ok(())
+}
+
+/// What one [`tun_read_once`] call saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TunRead {
+    /// A frame was read and its packets fed to the compressor.
+    Packets,
+    /// `EAGAIN`: nothing queued.
+    Dry,
+    /// The read returned 0.
+    Eof,
+    /// `EINTR`: nothing read, try again.
+    Interrupted,
+}
+
+/// One TUN read, shared by [`drain_tun`] and the pipeline TUN reader so both
+/// handle a read identically. With `vnet_hdr`, a kernel-GRO'd super-frame is
+/// `split_gro`'d into `split_out`/`split_offs` and each MTU packet is pushed
+/// through `ack`; an unparseable frame feeds its body (post-prefix) as one
+/// packet; a read shorter than the prefix is dropped. Without `vnet_hdr` the
+/// read is one packet. `emit` returns `false` to stop feeding the rest of
+/// this frame's segments (an error downstream).
+pub(crate) fn tun_read_once(
+    tun_fd: RawFd,
+    vnet_hdr: bool,
+    buf: &mut [u8],
+    split_out: &mut Vec<u8>,
+    split_offs: &mut Vec<(usize, usize)>,
+    ack: &mut crate::ack_coalesce::AckCompressor,
+    mut emit: impl FnMut(&[u8]) -> bool,
+) -> io::Result<TunRead> {
+    // SAFETY: `buf` is a valid caller-owned buffer; `tun_fd` is a valid
+    // non-blocking TUN fd. TUN is not a socket, so we `read` rather than `recv`.
+    let n = unsafe { libc::read(tun_fd, buf.as_mut_ptr().cast(), buf.len()) };
+    if n < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::WouldBlock {
+            return Ok(TunRead::Dry);
+        }
+        if e.kind() == io::ErrorKind::Interrupted {
+            return Ok(TunRead::Interrupted);
+        }
+        return Err(e);
+    }
+    if n == 0 {
+        return Ok(TunRead::Eof);
+    }
+    let n = usize::try_from(n).expect("non-negative read return fits usize");
+    let mut go = true;
+    if vnet_hdr {
+        if crate::tun_offload::split_gro(&buf[..n], split_out, split_offs) {
+            for &(s, l) in split_offs.iter() {
+                ack.push(&split_out[s..s + l], |pkt| go &= emit(pkt));
+                if !go {
+                    break;
+                }
+            }
+        } else if let Some(body) = buf.get(crate::tun_offload::VNET_HDR_LEN..n) {
+            // Unparseable vnet_hdr framing (e.g. GSO_NONE with a non-IPv4/TCP
+            // body, or any other read that isn't a segmentable TCP run):
+            // feed the frame body as a single packet, same as the plain path.
+            ack.push(body, |pkt| go &= emit(pkt));
+        }
+        // else: read shorter than the vnet_hdr prefix itself — drop it.
+    } else {
+        ack.push(&buf[..n], |pkt| go &= emit(pkt));
+    }
+    Ok(TunRead::Packets)
 }
 
 /// Pre-allocated vectorized I/O arena for `sendmmsg` and `recvmmsg`.
@@ -2257,5 +2351,106 @@ mod tests {
                 libc::close(xsk_wr);
             }
         }
+    }
+
+    #[test]
+    fn tun_read_once_covers_eof_dry_err_and_early_stop() {
+        let mut fds = [0 as RawFd; 2];
+        // SAFETY: `fds` is a valid 2-element fd array.
+        let pipe_rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK) };
+        assert_eq!(pipe_rc, 0);
+        let (rd, wr) = (fds[0], fds[1]);
+        let mut buf = [0u8; 256];
+        let mut split_out = Vec::new();
+        let mut split_offs = Vec::new();
+        let mut ack = crate::ack_coalesce::AckCompressor::new();
+
+        // Dry (EAGAIN)
+        assert_eq!(
+            tun_read_once(
+                rd,
+                false,
+                &mut buf,
+                &mut split_out,
+                &mut split_offs,
+                &mut ack,
+                |_| true
+            )
+            .unwrap(),
+            TunRead::Dry
+        );
+
+        // Plain packet with emit returning false -> go &= false
+        // SAFETY: `b"abcd"` is a 4-byte live slice and `wr` is an open pipe write fd.
+        let wr_rc = unsafe { libc::write(wr, b"abcd".as_ptr().cast(), 4) };
+        assert_eq!(wr_rc, 4);
+        let mut called = 0;
+        assert_eq!(
+            tun_read_once(
+                rd,
+                false,
+                &mut buf,
+                &mut split_out,
+                &mut split_offs,
+                &mut ack,
+                |_| {
+                    called += 1;
+                    false
+                }
+            )
+            .unwrap(),
+            TunRead::Packets
+        );
+        assert_eq!(called, 1);
+
+        // vnet_hdr unparseable fallback with emit returning false
+        let frame = [0u8; crate::tun_offload::VNET_HDR_LEN + 4];
+        // SAFETY: `frame` is a live stack array and `wr` is an open pipe write fd.
+        let frame_rc = unsafe { libc::write(wr, frame.as_ptr().cast(), frame.len()) };
+        assert_eq!(frame_rc, frame.len() as isize);
+        assert_eq!(
+            tun_read_once(
+                rd,
+                true,
+                &mut buf,
+                &mut split_out,
+                &mut split_offs,
+                &mut ack,
+                |_| false
+            )
+            .unwrap(),
+            TunRead::Packets
+        );
+
+        // EOF
+        // SAFETY: `wr` is an open fd owned by this test.
+        unsafe { libc::close(wr) };
+        assert_eq!(
+            tun_read_once(
+                rd,
+                false,
+                &mut buf,
+                &mut split_out,
+                &mut split_offs,
+                &mut ack,
+                |_| true
+            )
+            .unwrap(),
+            TunRead::Eof
+        );
+        // SAFETY: `rd` is an open fd owned by this test.
+        unsafe { libc::close(rd) };
+
+        // Invalid fd -> Err
+        assert!(tun_read_once(
+            -1,
+            false,
+            &mut buf,
+            &mut split_out,
+            &mut split_offs,
+            &mut ack,
+            |_| true
+        )
+        .is_err());
     }
 }

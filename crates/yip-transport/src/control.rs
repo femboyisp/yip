@@ -22,7 +22,8 @@ const DUPLICATE_BURST_SECS: f64 = 0.010;
 const PROACTIVE_MIN_LOSS: f64 = 0.0025;
 
 /// ...and at which it does so twice over: at 10% loss one duplicate still leaves
-/// 1% of packets waiting out a repair.
+/// 1% of packets waiting out a repair, whereas at 2-5% loss one duplicate is
+/// enough without tripling the wire rate.
 const PROACTIVE_DOUBLE_LOSS: f64 = 0.04;
 
 /// Packets over which the raw loss estimate is averaged. Beyond it, history is

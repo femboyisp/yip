@@ -10,7 +10,11 @@ impl PeerManager {
     pub(super) fn relay_wrap(&mut self, idx: usize, raw: Vec<u8>) -> Option<EgressDatagram> {
         let node = self.peers[idx].node;
         let local = self.local_node_id;
-        self.rendezvous.as_mut().map(|r| r.relay(local, node, &raw))
+        if let Some(r) = self.rendezvous.as_mut() {
+            return Some(r.relay(local, node, &raw));
+        }
+        self.rdv_server_addr
+            .map(|s| crate::rendezvous::ConfiguredServerRendezvous::new(s).relay(local, node, &raw))
     }
 
     /// Emit a `lookup(peer_node)` for peer `idx`, debounced to at most one per

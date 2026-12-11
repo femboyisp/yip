@@ -21,13 +21,59 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  benchmarks:
-    runs-on: ubuntu-latest
+  build-yipd:
+    name: build-yipd (release)
+    runs-on: ubuntu-24.04
     environment: benchmark-approval
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-bench-yipd-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bench-yipd-
+      - name: Install BoringSSL build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config
+      - name: Build yipd release
+        run: cargo build --release -p yipd
+      - name: Upload yipd release binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: yipd-release-bin
+          path: target/release/yipd
+          retention-days: 1
+
+  benchmarks:
+    runs-on: ubuntu-24.04
+    environment: benchmark-approval
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-bench-examples-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bench-examples-
       - name: build release
         run: cargo build --release -p yip-bench --examples
       - name: hotpath + mac_candidates (criterion, quick)
@@ -50,7 +96,8 @@ jobs:
 
   iperf-netem-bench:
     name: iperf-netem (${{ matrix.config.name }})
-    runs-on: ubuntu-latest
+    needs: [build-yipd]
+    runs-on: ubuntu-24.04
     environment: benchmark-approval
     strategy:
       fail-fast: false
@@ -82,16 +129,15 @@ jobs:
             cc: "cubic"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-go@v5
         with:
           go-version: '>=1.22'
           # No go.sum in this repo, so there is nothing to key a cache on.
           cache: false
-      - name: Install BoringSSL build deps & networking tools
+      - name: Install networking tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config iproute2 iputils-ping iperf3 wireguard-tools openvpn jq n2n
+          sudo apt-get install -y --no-install-recommends iproute2 iputils-ping iperf3 wireguard-tools openvpn jq n2n
       - name: Load kernel modules & disable restrictive AppArmor profiles
         run: |
           sudo modprobe wireguard 2>/dev/null || echo "[note] wireguard module unavailable"
@@ -106,8 +152,13 @@ jobs:
           sudo sysctl -w net.ipv6.conf.default.accept_dad=0
           sudo sysctl -w net.ipv6.conf.all.forwarding=1
           sudo sysctl -w net.core.default_qdisc=fq || true
-      - name: Build yipd release
-        run: cargo build --release -p yipd
+      - name: Download prebuilt yipd release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: yipd-release-bin
+          path: target/release
+      - name: Make yipd executable
+        run: chmod +x target/release/yipd
       - name: Set up contenders
         run: |
           sudo env "PATH=$PATH" ./crates/yip-bench/setup-contenders.sh --check
@@ -142,7 +193,8 @@ jobs:
 
   high-rtt-netem:
     name: high-rtt-netem (${{ matrix.rtt }} ms, ${{ matrix.cc }})
-    runs-on: ubuntu-latest
+    needs: [build-yipd]
+    runs-on: ubuntu-24.04
     environment: benchmark-approval
     strategy:
       fail-fast: false
@@ -151,17 +203,21 @@ jobs:
         cc: [cubic, bbr]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install BoringSSL build deps & networking tools
+      - name: Install networking tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config iproute2 iputils-ping iperf3 jq ethtool
+          sudo apt-get install -y --no-install-recommends iproute2 iputils-ping iperf3 jq ethtool
       - name: Load BBR and raise socket buffer limits
         run: |
           sudo modprobe tcp_bbr 2>/dev/null || echo "[note] tcp_bbr module unavailable"
           sudo sysctl -w net.core.rmem_max=67108864 net.core.wmem_max=67108864
-      - name: Build yipd release
-        run: cargo build --release -p yipd
+      - name: Download prebuilt yipd release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: yipd-release-bin
+          path: target/release
+      - name: Make yipd executable
+        run: chmod +x target/release/yipd
       - name: Run high-RTT sweep
         run: |
           set -o pipefail
@@ -194,20 +250,20 @@ jobs:
 
   scp-netem-bench:
     name: scp-transfer-netem
-    runs-on: ubuntu-latest
+    needs: [build-yipd]
+    runs-on: ubuntu-24.04
     environment: benchmark-approval
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-go@v5
         with:
           go-version: '>=1.22'
           # No go.sum in this repo, so there is nothing to key a cache on.
           cache: false
-      - name: Install OpenSSH, OpenVPN, BoringSSL build deps & networking tools
+      - name: Install OpenSSH, OpenVPN & networking tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config iproute2 iputils-ping openssh-client openssh-server wireguard-tools openvpn jq n2n
+          sudo apt-get install -y --no-install-recommends iproute2 iputils-ping openssh-client openssh-server wireguard-tools openvpn jq n2n
       - name: Load wireguard kernel module & disable restrictive AppArmor profiles
         run: |
           sudo modprobe wireguard 2>/dev/null || echo "[note] wireguard module unavailable"
@@ -218,8 +274,13 @@ jobs:
       - name: Configure kernel sysctls for netem
         run: |
           sudo sysctl -w net.ipv4.ip_forward=1
-      - name: Build yipd release
-        run: cargo build --release -p yipd
+      - name: Download prebuilt yipd release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: yipd-release-bin
+          path: target/release
+      - name: Make yipd executable
+        run: chmod +x target/release/yipd
       - name: Set up contenders
         run: |
           sudo env "PATH=$PATH" ./crates/yip-bench/setup-contenders.sh --check
@@ -250,4 +311,118 @@ jobs:
             echo '```text' >> $GITHUB_STEP_SUMMARY
             cat scp-results.txt >> $GITHUB_STEP_SUMMARY
             echo '```' >> $GITHUB_STEP_SUMMARY
+          fi
+
+  pipeline-vs-poll:
+    name: pipeline-vs-poll
+    needs: [build-yipd]
+    runs-on: ubuntu-24.04
+    environment: benchmark-approval
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install networking tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2 iputils-ping iperf3 jq
+      - name: Download prebuilt yipd release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: yipd-release-bin
+          path: target/release
+      - name: Make yipd executable
+        run: chmod +x target/release/yipd
+      - name: Run pipeline=on vs pipeline=off benchmark
+        run: |
+          set -o pipefail
+          sudo env "PATH=$PATH" \
+            DURATION=8 \
+            OUTPUT_JSON="pipeline-vs-poll.json" \
+            bash crates/yip-bench/tests/run-pipeline-compare.sh ./target/release/yipd | tee pipeline-vs-poll.md
+      - name: Upload pipeline-vs-poll telemetry artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipeline-vs-poll-telemetry
+          path: |
+            pipeline-vs-poll.md
+            pipeline-vs-poll.json
+      - name: Publish pipeline-vs-poll results to Step Summary
+        if: always()
+        run: |
+          if [ -f pipeline-vs-poll.md ]; then
+            cat pipeline-vs-poll.md >> $GITHUB_STEP_SUMMARY
+          fi
+
+  high-rtt-contenders:
+    name: high-rtt-contenders (${{ matrix.rtt }} ms, ${{ matrix.loss }}% loss, ${{ matrix.cc }})
+    needs: [build-yipd]
+    runs-on: ubuntu-24.04
+    environment: benchmark-approval
+    strategy:
+      fail-fast: false
+      matrix:
+        rtt: [100, 200, 300]
+        loss: [1, 5, 10]
+        cc: [cubic]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '>=1.22'
+          cache: false
+      - name: Install networking tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2 iputils-ping iperf3 wireguard-tools openvpn jq n2n python3
+      - name: Load kernel modules & disable restrictive AppArmor profiles
+        run: |
+          sudo modprobe wireguard 2>/dev/null || echo "[note] wireguard module unavailable"
+          sudo modprobe tcp_bbr 2>/dev/null || echo "[note] tcp_bbr module unavailable"
+          sudo apparmor_parser -R /etc/apparmor.d/wg 2>/dev/null || true
+          sudo apparmor_parser -R /etc/apparmor.d/usr.bin.wg 2>/dev/null || true
+          sudo apparmor_parser -R /etc/apparmor.d/wg-quick 2>/dev/null || true
+          sudo apparmor_parser -R /etc/apparmor.d/usr.bin.wg-quick 2>/dev/null || true
+      - name: Configure kernel sysctls for IPv6 and netem
+        run: |
+          sudo sysctl -w net.ipv6.conf.all.accept_dad=0
+          sudo sysctl -w net.ipv6.conf.default.accept_dad=0
+          sudo sysctl -w net.ipv6.conf.all.forwarding=1
+          sudo sysctl -w net.core.rmem_max=67108864 net.core.wmem_max=67108864
+      - name: Download prebuilt yipd release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: yipd-release-bin
+          path: target/release
+      - name: Make yipd executable
+        run: chmod +x target/release/yipd
+      - name: Set up contenders
+        run: |
+          sudo env "PATH=$PATH" ./crates/yip-bench/setup-contenders.sh --check
+          sudo env "PATH=$PATH" ./crates/yip-bench/setup-contenders.sh --all || echo "[note] some contender setup steps non-fatal"
+          ./crates/yip-bench/setup-contenders.sh --check
+      - name: Run high-RTT contender loss matrix (#381)
+        run: |
+          set -o pipefail
+          sudo env "PATH=$PATH" \
+            RTTS="${{ matrix.rtt }}" \
+            LOSS_RATES="${{ matrix.loss }}" \
+            RUNS=3 \
+            TCP_CC="${{ matrix.cc }}" \
+            OUTPUT_PREFIX="high-rtt-contenders-${{ matrix.rtt }}-${{ matrix.loss }}pct-${{ matrix.cc }}" \
+            bash crates/yip-bench/tests/run-high-rtt-contenders.sh ./target/release/yipd
+      - name: Upload high-RTT contender telemetry artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: high-rtt-contenders-${{ matrix.rtt }}-${{ matrix.loss }}pct-${{ matrix.cc }}
+          path: |
+            high-rtt-contenders-${{ matrix.rtt }}-${{ matrix.loss }}pct-${{ matrix.cc }}.csv
+            high-rtt-contenders-${{ matrix.rtt }}-${{ matrix.loss }}pct-${{ matrix.cc }}.md
+            high-rtt-contenders-${{ matrix.rtt }}-${{ matrix.loss }}pct-${{ matrix.cc }}.svg
+      - name: Publish high-RTT contender matrix to Step Summary
+        if: always()
+        run: |
+          f="high-rtt-contenders-${{ matrix.rtt }}-${{ matrix.loss }}pct-${{ matrix.cc }}.md"
+          if [ -f "$f" ]; then
+            cat "$f" >> $GITHUB_STEP_SUMMARY
           fi

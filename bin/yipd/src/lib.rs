@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 #![allow(unfulfilled_lint_expectations)]
 
-mod addr;
+pub mod addr;
 pub mod config;
 pub mod control;
 pub mod control_codec;
@@ -17,6 +17,7 @@ pub mod metrics;
 pub mod mode;
 mod path;
 pub mod peer_manager;
+pub mod pipeline_work;
 mod port;
 mod quic;
 mod relay_client;
@@ -24,5 +25,5 @@ mod rendezvous;
 pub mod sharding;
 pub mod ticket;
 mod tls;
-mod tunnel;
+pub mod tunnel;
 pub mod wire_glue;

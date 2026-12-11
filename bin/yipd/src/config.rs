@@ -41,6 +41,25 @@ pub enum TransportMode {
     Tls,
 }
 
+/// Whether the threaded data plane is used (`pipeline=off|on|auto`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PipelineMode {
+    #[default]
+    Off,
+    On,
+    Auto,
+}
+
+fn auto_pipeline_workers_for(cpus: usize) -> usize {
+    cpus.saturating_sub(4).clamp(1, 4)
+}
+
+fn auto_pipeline_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|p| auto_pipeline_workers_for(p.get()))
+        .unwrap_or(1)
+}
+
 /// Default SNI presented by `transport=tls` when `tls_sni` is not
 /// configured — a widely-fronted, unremarkable domain chosen so a mimicry
 /// handshake doesn't stand out with a blank or bespoke SNI.
@@ -250,6 +269,11 @@ pub struct Config {
     /// Dedicated parallel worker crypto threads (`crypto_workers=N|auto` or `--crypto-workers <N|auto>`).
     /// Defaults to 0 (inline crypto).
     pub crypto_workers: usize,
+    /// Threaded data plane (`pipeline=off|on|auto`). Defaults to `auto`.
+    pub pipeline: PipelineMode,
+    /// Pipeline worker threads (`pipeline_workers=1..64|auto`); auto is
+    /// `available_parallelism - 4` clamped to 1..=4.
+    pub pipeline_workers: usize,
     /// Optional path to UNIX domain control socket (`control_socket=<path>` or `--control <path>`).
     pub control_socket: Option<std::path::PathBuf>,
     /// Who may use the control socket, and for what (`control_read=`,
@@ -349,7 +373,7 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 
 /// Decode a 64-char hex string into 32 bytes. Shared with `main.rs`'s
 /// `--addr` subcommand so the two paths cannot drift.
-pub(crate) fn hex_to_32(hex: &str) -> io::Result<[u8; 32]> {
+pub fn hex_to_32(hex: &str) -> io::Result<[u8; 32]> {
     if hex.len() != 64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -820,6 +844,8 @@ impl Config {
         let mut shards: Option<usize> = None;
         let mut shard_cpu_offset: usize = 0;
         let mut crypto_workers: Option<usize> = None;
+        let mut pipeline = PipelineMode::Auto;
+        let mut pipeline_workers: Option<usize> = None;
         let mut control_socket: Option<std::path::PathBuf> = None;
         let mut control_roles = ControlRolesSpec::default();
         let mut mtu: Option<u32> = None;
@@ -1078,10 +1104,11 @@ impl Config {
                 }
                 "tls_sni" => tls_sni = Some(val.to_owned()),
                 "shards" | "threads" => {
-                    let n = if val.eq_ignore_ascii_case("auto") {
-                        std::thread::available_parallelism()
-                            .map(|p| p.get().min(8))
-                            .unwrap_or(1)
+                    if val.eq_ignore_ascii_case("auto") {
+                        // Leave `None` so finalization applies the same rule as
+                        // omitting `shards`: 1 for single-peer configs (enabling
+                        // `pipeline = auto`), `min(CPUs, 8)` for multi-peer/mesh.
+                        shards = None;
                     } else {
                         let parsed = val.parse::<usize>().map_err(|e| {
                             io::Error::new(
@@ -1095,9 +1122,8 @@ impl Config {
                                 "shards must be at least 1",
                             ));
                         }
-                        parsed
-                    };
-                    shards = Some(n);
+                        shards = Some(parsed);
+                    }
                 }
                 "shard_cpu_offset" => {
                     shard_cpu_offset = val.parse::<usize>().map_err(|e| {
@@ -1128,6 +1154,41 @@ impl Config {
                         })?
                     };
                     crypto_workers = Some(n);
+                }
+                "pipeline" => {
+                    pipeline = match val.to_ascii_lowercase().as_str() {
+                        "off" => PipelineMode::Off,
+                        "on" => PipelineMode::On,
+                        "auto" => PipelineMode::Auto,
+                        other => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid pipeline value {other:?} (want off|on|auto)"),
+                            ));
+                        }
+                    };
+                }
+                "pipeline_workers" => {
+                    let n = if val.eq_ignore_ascii_case("auto") {
+                        auto_pipeline_workers()
+                    } else {
+                        let n = val.parse::<usize>().map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid pipeline_workers count: {e}"),
+                            )
+                        })?;
+                        if !(1..=64).contains(&n) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "invalid pipeline_workers count: {n} (want 1..=64 or auto)"
+                                ),
+                            ));
+                        }
+                        n
+                    };
+                    pipeline_workers = Some(n);
                 }
                 "control_socket" | "control" => {
                     control_socket = Some(std::path::PathBuf::from(val));
@@ -1512,6 +1573,21 @@ impl Config {
             None
         };
 
+        let resolved_shards = shards.unwrap_or_else(|| {
+            if peers.len() > 1 || cert.is_some() {
+                std::thread::available_parallelism()
+                    .map(|p| p.get().min(8))
+                    .unwrap_or(1)
+            } else {
+                1
+            }
+        });
+        let resolved_crypto_workers = if resolved_shards > 1 {
+            0
+        } else {
+            crypto_workers.unwrap_or(0)
+        };
+
         Ok(Config {
             local_private: local_private.ok_or_else(|| missing("local_private"))?,
             local_public: local_public.ok_or_else(|| missing("local_public"))?,
@@ -1532,9 +1608,11 @@ impl Config {
             traffic_defense,
             transport,
             tls_sni: tls_sni.unwrap_or_else(|| DEFAULT_TLS_SNI.to_owned()),
-            shards: shards.unwrap_or(1),
+            shards: resolved_shards,
             shard_cpu_offset,
-            crypto_workers: crypto_workers.unwrap_or(0),
+            crypto_workers: resolved_crypto_workers,
+            pipeline,
+            pipeline_workers: pipeline_workers.unwrap_or_else(auto_pipeline_workers),
             control_socket,
             control_roles,
             mtu,
@@ -1559,6 +1637,32 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_min_config(extra: &str) -> Config {
+        Config::parse(&format!("{BASE_CFG}{extra}")).unwrap()
+    }
+
+    fn parse_min_config_err(extra: &str) -> String {
+        Config::parse(&format!("{BASE_CFG}{extra}"))
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn pipeline_defaults_auto() {
+        let c = parse_min_config("");
+        assert_eq!(c.pipeline, PipelineMode::Auto);
+        assert!(c.pipeline_workers >= 1);
+    }
+
+    #[test]
+    fn pipeline_keys_parse() {
+        let c = parse_min_config("pipeline = on\npipeline_workers = 3\n");
+        assert_eq!(c.pipeline, PipelineMode::On);
+        assert_eq!(c.pipeline_workers, 3);
+        assert!(parse_min_config_err("pipeline = sometimes\n").contains("pipeline"));
+        assert!(parse_min_config_err("pipeline_workers = 0\n").contains("pipeline_workers"));
+    }
 
     #[test]
     fn shard_cpu_offset_is_read_and_defaults_to_zero() {
@@ -1700,6 +1804,39 @@ mod tests {
         let text_threads_auto = format!("{base}threads=auto\n");
         let c_threads_auto = Config::parse(&text_threads_auto).unwrap();
         assert!(c_threads_auto.shards >= 1 && c_threads_auto.shards <= 8);
+    }
+
+    #[test]
+    fn multi_peer_defaults_shards_auto_and_zeroes_crypto_workers() {
+        let base = "device=yip0\nlisten=0.0.0.0:443\n\
+                    local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
+                    local_public=00000000000000000000000000000000000000000000000000000000000000aa\n";
+        let peer1 =
+            "[peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000bb\n";
+        let peer2 =
+            "[peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000cc\n";
+
+        let c_single = Config::parse(&format!("{base}crypto_workers=2\n{peer1}")).unwrap();
+        assert_eq!(c_single.peers.len(), 1);
+        assert_eq!(c_single.shards, 1);
+        assert_eq!(c_single.crypto_workers, 2);
+
+        let c_multi = Config::parse(&format!("{base}crypto_workers=2\n{peer1}{peer2}")).unwrap();
+        assert_eq!(c_multi.peers.len(), 2);
+        let expected_auto = std::thread::available_parallelism()
+            .map(|p| p.get().min(8))
+            .unwrap_or(1);
+        assert_eq!(c_multi.shards, expected_auto);
+        if c_multi.shards > 1 {
+            assert_eq!(c_multi.crypto_workers, 0);
+        }
+
+        // Explicit `shards=auto` must match omitted `shards` for both single-peer and multi-peer.
+        let c_single_explicit = Config::parse(&format!("{base}shards=auto\n{peer1}")).unwrap();
+        assert_eq!(c_single_explicit.shards, 1);
+        let c_multi_explicit =
+            Config::parse(&format!("{base}shards=auto\n{peer1}{peer2}")).unwrap();
+        assert_eq!(c_multi_explicit.shards, expected_auto);
     }
 
     #[test]
@@ -3438,5 +3575,15 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
 
         let bad_prefix = format!("{base}ipv4=10.99.0.1/33\n");
         assert!(Config::parse(&bad_prefix).is_err());
+    }
+
+    #[test]
+    fn auto_pipeline_workers_scales_with_cpu_count() {
+        assert_eq!(auto_pipeline_workers_for(1), 1);
+        assert_eq!(auto_pipeline_workers_for(4), 1);
+        assert_eq!(auto_pipeline_workers_for(5), 1);
+        assert_eq!(auto_pipeline_workers_for(6), 2);
+        assert_eq!(auto_pipeline_workers_for(8), 4);
+        assert_eq!(auto_pipeline_workers_for(16), 4);
     }
 }

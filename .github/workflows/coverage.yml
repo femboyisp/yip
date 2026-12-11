@@ -7,12 +7,16 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: coverage-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   # Pull requests that change only documentation still report every required
   # check: jobs skipped by their condition count as passed. Anything else, or a
   # failure to tell, runs them.
   changes:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       code: ${{ steps.diff.outputs.code }}
     steps:
@@ -33,19 +37,35 @@ jobs:
   coverage:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-coverage-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-coverage-
+      - name: Cache cargo-llvm-cov binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-llvm-cov
+          key: ${{ runner.os }}-cargo-bin-llvm-cov-v1
       - name: Install build prerequisites (BoringSSL needs cmake + libclang)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config
       # taiki-e/install-action is not mirrored on this Forgejo instance.
       - name: Install cargo-llvm-cov
-        run: cargo install cargo-llvm-cov --locked
+        run: command -v cargo-llvm-cov >/dev/null 2>&1 || cargo install cargo-llvm-cov --locked
       - name: Coverage (logic crates + yipd control plane; root/netns files regex-excluded)
         # Same reason as the `build-test` job in ci.yml: this job runs as root in
         # a container with no netns/`ip` tooling, so `is_root()` returns true and

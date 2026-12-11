@@ -11,6 +11,7 @@ pub mod clock;
 pub mod epoll;
 pub(crate) mod gso;
 pub mod nonce;
+pub mod pipeline;
 #[cfg(target_os = "linux")]
 pub mod pktinfo;
 pub mod poll;
@@ -312,8 +313,8 @@ pub const MAX_DATAGRAM_BATCH: usize = 128;
 /// encapsulated MTU-1500 payload plus yip-wire framing overhead.
 pub const MAX_WIRE_DATAGRAM: usize = 2048;
 
-/// Default socket buffer size in bytes (64 MiB) for UDP send and receive queues.
-pub const DEFAULT_SOCKET_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+/// Default socket buffer size in bytes (4 MiB) for UDP send and receive queues.
+pub const DEFAULT_SOCKET_BUFFER_BYTES: usize = 4_194_304;
 
 /// Selected I/O backend, in fallback-preference order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -730,6 +731,11 @@ mod tests {
     // post-drop sleep, keeps the total concurrent ring count at one and gives the kernel
     // time to reclaim its accounting between tests.
     static URING_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn default_socket_buffer_is_4_mib() {
+        assert_eq!(DEFAULT_SOCKET_BUFFER_BYTES, 4_194_304);
+    }
 
     #[test]
     fn backends_are_ordered_by_preference() {

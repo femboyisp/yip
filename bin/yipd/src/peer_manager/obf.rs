@@ -16,6 +16,7 @@ enum SessionUnmask {
 /// Types an established session sends under its session obfuscation key.
 fn is_session_type(ptype: u8) -> bool {
     ptype == PacketType::Data as u8
+        || ptype == PacketType::SteeredData as u8
         || ptype == PacketType::Control as u8
         || ptype == PacketType::EncryptedControl as u8
         || ptype == PacketType::Gossip as u8
@@ -157,7 +158,7 @@ impl PeerManager {
                 if let Some(engine) = &mut self.peers[idx].daita_engine {
                     let now = std::time::Instant::now();
                     let _ = engine.on_tunnel_recv(now);
-                    if ptype == PacketType::Data as u8 {
+                    if ptype == PacketType::Data as u8 || ptype == PacketType::SteeredData as u8 {
                         let _ = engine.on_normal_recv(now);
                     }
                 }
@@ -227,7 +228,11 @@ impl PeerManager {
     /// already keeps every gossip datagram well under this cap, so in
     /// practice this is defense-in-depth, not the expected path.
     pub(super) fn obf_egress(&mut self, dgs: &mut Vec<EgressDatagram>) {
-        let server = self.rendezvous.as_ref().map(|r| r.server_addr());
+        let server = self
+            .rendezvous
+            .as_ref()
+            .map(|r| r.server_addr())
+            .or(self.rdv_server_addr);
         let defense_active = self.traffic_defense.preset != yip_obf::TrafficDefensePreset::Off
             && !self.traffic_defense.buckets.is_empty();
         let max_budget = 1420.max(OBF_MTU_BUDGET);
@@ -333,7 +338,10 @@ impl PeerManager {
     pub(super) fn obf_egress_with_jitter(&mut self, dgs: &mut Vec<EgressDatagram>, now_ms: u64) {
         let mut are_data = Vec::with_capacity(dgs.len());
         for d in dgs.iter() {
-            are_data.push(d.bytes.first() == Some(&(crate::handshake::PacketType::Data as u8)));
+            are_data.push(d.bytes.first().is_some_and(|&b| {
+                b == crate::handshake::PacketType::Data as u8
+                    || b == crate::handshake::PacketType::SteeredData as u8
+            }));
         }
         self.obf_egress(dgs);
         self.apply_egress_jitter(dgs, &are_data, now_ms);
@@ -347,7 +355,10 @@ impl PeerManager {
     ) {
         let mut are_data = Vec::with_capacity(dgs.len());
         for d in dgs.iter() {
-            are_data.push(d.bytes.first() == Some(&(crate::handshake::PacketType::Data as u8)));
+            are_data.push(d.bytes.first().is_some_and(|&b| {
+                b == crate::handshake::PacketType::Data as u8
+                    || b == crate::handshake::PacketType::SteeredData as u8
+            }));
         }
         self.apply_egress_jitter(dgs, &are_data, now_ms);
     }
@@ -953,6 +964,145 @@ mod tests {
                 .next_timer_deadline()
                 .is_some(),
             "Roamed Data datagram must transition Front DAITA machine"
+        );
+    }
+
+    #[test]
+    fn steered_data_is_accepted_as_session_type_for_obf() {
+        assert!(is_session_type(PacketType::SteeredData as u8));
+        assert!(is_session_type(PacketType::Data as u8));
+    }
+
+    #[test]
+    fn is_shard0_control_datagram_handles_rekey_overlap_and_roaming() {
+        let peer_ep: SocketAddr = "198.51.100.20:5000".parse().unwrap();
+        let roamed_ep: SocketAddr = "198.51.100.99:6000".parse().unwrap();
+        let peer = peer_cfg(20, "198.51.100.20:5000");
+
+        let mut pm = PeerManager::new(
+            [21u8; 32],
+            [22u8; 32],
+            &[peer],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        pm.set_obf_psk(Some([0x11u8; 32]));
+
+        let dp_curr = fake_established_dataplane_with_obf(101, peer_ep, true);
+        let curr_obf = dp_curr.obf_key().unwrap();
+        let mut epochs = crate::epoch::EpochSet::new(Box::new(dp_curr), 0);
+
+        let dp_next = fake_established_dataplane_with_obf(102, peer_ep, true);
+        let next_obf = dp_next.obf_key().unwrap();
+        assert_ne!(curr_obf, next_obf);
+        epochs.install_next(Box::new(dp_next), [1u8; 32], vec![], 100);
+        pm.peers[0].state = PeerSessionState::Established(Box::new(epochs));
+        pm.peers[0].session_obf_key = Some(curr_obf);
+
+        let enc_ctrl_next =
+            yip_obf::obfuscate(&next_obf, PacketType::EncryptedControl as u8, &[1, 2, 3], 0)
+                .unwrap();
+        let gossip_next =
+            yip_obf::obfuscate(&next_obf, PacketType::Gossip as u8, &[4, 5, 6], 0).unwrap();
+        let data_next =
+            yip_obf::obfuscate(&next_obf, PacketType::Data as u8, &[7, 8, 9], 0).unwrap();
+
+        // Rekey overlap: next epoch's session obf key must route EncryptedControl/Gossip to shard 0.
+        assert!(pm.is_shard0_control_datagram(peer_ep, &enc_ctrl_next));
+        assert!(pm.is_shard0_control_datagram(peer_ep, &gossip_next));
+        assert!(!pm.is_shard0_control_datagram(peer_ep, &data_next));
+
+        // Roamed source address: must route EncryptedControl/Gossip to shard 0, not Data.
+        let enc_ctrl_curr =
+            yip_obf::obfuscate(&curr_obf, PacketType::EncryptedControl as u8, &[1, 2, 3], 0)
+                .unwrap();
+        let data_curr =
+            yip_obf::obfuscate(&curr_obf, PacketType::Data as u8, &[7, 8, 9], 0).unwrap();
+        assert!(pm.is_shard0_control_datagram(roamed_ep, &enc_ctrl_curr));
+        assert!(!pm.is_shard0_control_datagram(roamed_ep, &data_curr));
+    }
+
+    #[test]
+    fn on_udp_batch_item_handles_removed_or_shifted_peer_without_panic() {
+        use crate::pipeline_work::{InboundResult, InboundWorkItem, PipelineBatchWork};
+        use yip_io::pipeline::Batch;
+        use yip_io::poll::Dispatch;
+
+        let ep0: SocketAddr = "198.51.100.30:5000".parse().unwrap();
+        let ep1: SocketAddr = "198.51.100.31:5001".parse().unwrap();
+        let p0 = peer_cfg(30, "198.51.100.30:5000");
+        let p1 = peer_cfg(31, "198.51.100.31:5001");
+        let pk0 = p0.public_key;
+        let pk1 = p1.public_key;
+
+        let mut pm = PeerManager::new(
+            [32u8; 32],
+            [33u8; 32],
+            &[p0, p1],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        let dp0 = fake_established_dataplane(300, ep0);
+        let dp1 = fake_established_dataplane(301, ep1);
+        let (codec1, recv_cipher1, recv_phase1, _) = dp1.inbound_worker_keys();
+        let epochs0 = crate::epoch::EpochSet::new(Box::new(dp0), 0);
+        let epochs1 = crate::epoch::EpochSet::new(Box::new(dp1), 0);
+        let epoch1 = epochs1.epoch();
+        pm.peers[0].state = PeerSessionState::Established(Box::new(epochs0));
+        pm.peers[1].state = PeerSessionState::Established(Box::new(epochs1));
+
+        // Build a preopened batch referencing peer_idx=1 (pk1).
+        let mut batch = Batch::new();
+        let payload = [0x45u8; 40];
+        batch.bufs[0][..payload.len()].copy_from_slice(&payload);
+        batch.lens[0] = payload.len();
+        batch.srcs[0] = ep1;
+        batch.count = 1;
+        let mut work = PipelineBatchWork::new();
+        work.inbound_by_slot[0] = 0;
+        work.inbound.push(InboundWorkItem {
+            buf_idx: 0,
+            peer_idx: 1,
+            peer_pk: pk1,
+            epoch: epoch1,
+            codec: codec1,
+            recv_cipher: recv_cipher1,
+            recv_phase: recv_phase1,
+            bulk_symbol_size: 1200,
+            default_symbol_size: 1200,
+            realtime_symbol_size: 1200,
+            ack_symbol_size: 1200,
+            result: InboundResult::Opened {
+                peer_idx: 1,
+                peer_pk: pk1,
+                epoch: epoch1,
+                counter: 5,
+                class: yip_transport::FlowClass::Default,
+                pt_len: payload.len(),
+            },
+        });
+        batch.work_state = Some(Box::new(work));
+
+        // Remove peer 0 while the batch is in flight: peer 1 shifts to index 0,
+        // so peer_idx=1 is now OOB. Must resolve by pubkey without panicking.
+        pm.remove_peer(&pk0).unwrap();
+        let mut out = Vec::new();
+        let disp = Dispatch::on_udp_batch_item(&mut pm, ep1, &mut batch, 0, 100, &mut out);
+        assert!(
+            !matches!(disp, yip_io::poll::DispatchOut::None),
+            "shifted peer must still be resolved by pubkey"
+        );
+
+        // Now remove peer 1 completely: must return None cleanly (no panic, no fallback).
+        pm.remove_peer(&pk1).unwrap();
+        let disp2 = Dispatch::on_udp_batch_item(&mut pm, ep1, &mut batch, 0, 101, &mut out);
+        assert!(
+            matches!(disp2, yip_io::poll::DispatchOut::None),
+            "removed peer must drop preopened item cleanly"
         );
     }
 }

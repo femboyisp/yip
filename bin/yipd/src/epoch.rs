@@ -282,6 +282,32 @@ impl EpochSet {
     /// result under `next` means the peer has switched to the new epoch →
     /// promote it (responder confirmed-switch). Steady state (no next/previous)
     /// is a single try, identical to today.
+    pub fn inbound_preopened_single_symbol(
+        &mut self,
+        epoch: u64,
+        counter: u64,
+        class: yip_transport::FlowClass,
+        plaintext: &[u8],
+        now_ms: u64,
+    ) -> EpochInbound {
+        if self.epoch == epoch {
+            return Self::own(
+                self.current
+                    .on_preopened_single_symbol(counter, class, plaintext, now_ms),
+            );
+        }
+        if self.epoch == epoch.saturating_add(1) {
+            if let Some(prev) = self.previous.as_mut() {
+                let out =
+                    Self::own(prev.on_preopened_single_symbol(counter, class, plaintext, now_ms));
+                let waiting = prev.has_outstanding_repairs();
+                self.current.set_held_for_previous(waiting);
+                return self.reorder_through_current(out, now_ms);
+            }
+        }
+        EpochInbound::None
+    }
+
     pub fn inbound_open(&mut self, dg: &[u8], now_ms: u64) -> EpochInbound {
         // current
         let out = Self::own(self.current.on_udp_datagram(dg, now_ms));
@@ -1619,5 +1645,51 @@ mod tests {
         assert_eq!(set.current_created_ms(), 5678);
         assert_eq!(set.previous_epoch(), Some(1));
         assert!(!set.rekey_in_flight());
+    }
+
+    #[test]
+    fn inbound_preopened_single_symbol_routes_current_previous_and_rejects_stale() {
+        let (_peer1, us1) = epoch_pair();
+        let mut set = EpochSet::new(us1, 0);
+        let inner1 = vec![0x45u8; 40];
+        assert!(matches!(
+            set.inbound_preopened_single_symbol(
+                1,
+                0,
+                yip_transport::FlowClass::Default,
+                &inner1,
+                10
+            ),
+            EpochInbound::Tun(_) | EpochInbound::TunThenSend(_, _)
+        ));
+
+        let (_peer2, us2) = epoch_pair();
+        set.promote_from_rekey(us2, 20);
+        assert_eq!(set.epoch(), 2);
+        // Epoch 1 (previous) still delivers via previous_mut + reorder_through_current.
+        assert!(matches!(
+            set.inbound_preopened_single_symbol(
+                1,
+                1,
+                yip_transport::FlowClass::Default,
+                &inner1,
+                20
+            ),
+            EpochInbound::Tun(_)
+                | EpochInbound::TunBatch(_)
+                | EpochInbound::TunThenSend(_, _)
+                | EpochInbound::TunBatchThenSend(_, _)
+        ));
+        // Stale epoch 0 is rejected.
+        assert!(matches!(
+            set.inbound_preopened_single_symbol(
+                0,
+                2,
+                yip_transport::FlowClass::Default,
+                &inner1,
+                20
+            ),
+            EpochInbound::None
+        ));
     }
 }

@@ -563,12 +563,23 @@ pub struct DataPlane {
     bare_lost: u32,
     /// Remaining retransmission budget, in `RETX_COST_PER_SYMBOL` units.
     retx_budget: u32,
+    /// Last timestamp (`now_ms`) when a feedback report reported missing packets
+    /// (used to skip per-packet `retx` copies on sustained 0%-loss flows).
+    last_loss_seen_ms: Option<u64>,
     tun_drained: Vec<Vec<u8>>,
     tun_drained_count: usize,
     tick_tun_drained: Vec<Vec<u8>>,
     tick_tun_drained_count: usize,
     /// The current send step's cipher, for the outbound crypto pool.
     pub send_cipher: Arc<ChaCha20Poly1305Cipher>,
+    /// The previous send step's cipher (kept only during `PHASE_GRACE_MS` when
+    /// `retx` holds deferred-seal plaintext entries, then cleared for forward secrecy).
+    prev_send_cipher: Option<Arc<ChaCha20Poly1305Cipher>>,
+    /// Lowest send counter sealed under `prev_send_cipher` (entries below this
+    /// belong to an even older step whose cipher was already erased).
+    prev_send_step_from: u64,
+    /// The current receive step's cipher, for the pipeline inbound worker.
+    pub recv_cipher: Arc<ChaCha20Poly1305Cipher>,
     pub outbound_pool: Option<OutboundCryptoPool>,
     pub crypto_workers: usize,
 }
@@ -797,6 +808,7 @@ impl DataPlane {
         let raw_send_key = established.raw_send_key;
         let raw_recv_key = established.raw_recv_key;
         let send_cipher = Arc::new(ChaCha20Poly1305Cipher::new(*established.session.send_key()));
+        let recv_cipher = Arc::new(ChaCha20Poly1305Cipher::new(*established.session.recv_key()));
         let mut ctrl_codec = established.ctrl_codec;
         // The control keys come from `auth_key`, kept all epoch: the data
         // keys, erased at their first step, cut the control chain off from it.
@@ -882,6 +894,7 @@ impl DataPlane {
             reported_missing: BTreeSet::new(),
             bare_lost: 0,
             retx_budget: RETX_BUDGET_START,
+            last_loss_seen_ms: None,
             // Scratch buffers are sized on first use (`warm_drained`) and then
             // reused, so a session that never receives holds no 2 KB buffers.
             tun_drained: (0..DRAINED_SCRATCH_CAP).map(|_| Vec::new()).collect(),
@@ -889,6 +902,9 @@ impl DataPlane {
             tick_tun_drained: (0..DRAINED_SCRATCH_CAP).map(|_| Vec::new()).collect(),
             tick_tun_drained_count: 0,
             send_cipher,
+            prev_send_cipher: None,
+            prev_send_step_from: 0,
+            recv_cipher,
             outbound_pool: None,
             crypto_workers: 0,
         }
@@ -1030,6 +1046,9 @@ impl DataPlane {
         self.inherit_peer_shards(old);
         std::mem::swap(&mut self.reorder_buffer, &mut old.reorder_buffer);
         self.rtt = old.rtt.for_new_counters();
+        self.transport.adopt_controllers_from(&old.transport);
+        self.gap_feedback_interval_ms = old.gap_feedback_interval_ms;
+        self.last_loss_seen_ms = old.last_loss_seen_ms;
         old.reorder_passthrough = true;
         self.held_for_previous = false;
         self.set_held_for_previous(old.has_outstanding_repairs());
@@ -1198,20 +1217,23 @@ impl DataPlane {
             0
         };
         if step > self.session.send_step() {
-            self.prev_send_phase = self.session.send_step() & 1 == 1;
+            let prev_step = self.session.send_step();
+            self.prev_send_phase = prev_step & 1 == 1;
+            self.prev_send_step_from = self.send_step_from;
+            // Only retain the immediately preceding step's cipher; if the clock
+            // jumped >= 2 steps, the old cipher is already stale.
+            self.prev_send_cipher = if step == prev_step + 1 && self.retx.has_plaintext() {
+                Some(Arc::clone(&self.send_cipher))
+            } else {
+                None
+            };
             self.session.advance_send_to(step);
             self.ctrl_codec.advance_send_to(step);
             self.send_step_from = self.session.send_counter();
             let mut key = *self.session.send_key();
             let cipher = ChaCha20Poly1305Cipher::new(key);
             key.zeroize();
-            // The old step's cipher is erased where it lies as it is dropped
-            // (see `ChaCha20Poly1305Cipher::erase`): here, if no outbound
-            // crypto task still holds it, else by the last task that does.
-            match Arc::get_mut(&mut self.send_cipher) {
-                Some(slot) => *slot = cipher,
-                None => self.send_cipher = Arc::new(cipher),
-            }
+            self.send_cipher = Arc::new(cipher);
             // Copies of the first keys, kept only to give a new epoch to the
             // other shards, go with them.
             self.raw_send_key.zeroize();
@@ -1219,6 +1241,10 @@ impl DataPlane {
         }
         if step > self.session.recv_step() {
             self.session.advance_recv_to(step);
+            let mut key = *self.session.recv_key();
+            let cipher = ChaCha20Poly1305Cipher::new(key);
+            key.zeroize();
+            self.recv_cipher = Arc::new(cipher);
             // See [`FallbackCipher`]: it goes once the receive step moves.
             self.fallback_cipher = None;
         }
@@ -1228,6 +1254,7 @@ impl DataPlane {
         if self.ratchet_clock(now_ms) >= self.boundary(step).saturating_add(PHASE_GRACE_MS) {
             self.session.drop_previous_recv();
             self.ctrl_codec.drop_previous_recv();
+            self.prev_send_cipher = None;
         }
     }
 
@@ -1430,6 +1457,128 @@ impl DataPlane {
             .min(RETX_BUDGET_MAX);
     }
 
+    /// Pipeline-mode outbound planner: performs all stateful per-packet work
+    /// (key stepping, MAC learning, SYN MSS clamping, flow classification,
+    /// counter reservation, RTT tracking, FEC planning, `sent_log`, and ARQ
+    /// `retx` buffering), returning an [`OutboundWorkItem`] for a worker thread
+    /// to AEAD-seal, FEC-encode, and wire-frame.
+    pub fn prepare_outbound_item(
+        &mut self,
+        inner: &[u8],
+        buf_idx: usize,
+        now_ms: u64,
+    ) -> Option<crate::pipeline_work::OutboundWorkItem> {
+        self.step_keys(now_ms);
+        if !inner.is_empty() {
+            self.last_traffic_ms = now_ms;
+            self.note_data();
+        }
+        let data_type = self.data_type(now_ms) as u8;
+        if self.l2 {
+            if let Some(src_mac) = source_mac_from_ethernet_frame(inner) {
+                self.mac_table
+                    .learn(src_mac, LOCAL_TAP_PEER_ID, LearnOrigin::LocalTap, now_ms);
+            }
+        }
+
+        let clamped_syn = if !self.l2 {
+            let effective = self.pmtu.clamp_syn(inner, &mut self.syn_clamp_buf);
+            if effective.as_ptr() == self.syn_clamp_buf.as_ptr() {
+                Some(self.syn_clamp_buf.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let pt_len = clamped_syn.as_ref().map_or(inner.len(), Vec::len);
+        let effective_inner = clamped_syn.as_deref().unwrap_or(inner);
+
+        let counter = self.session.reserve_counters(1).ok()?;
+        self.rtt.on_send(counter, now_ms);
+        let wire_counter = self.session.wire_counter(counter);
+        let class = self.transport.classify(effective_inner, self.l2, now_ms);
+        let ct_len = pt_len.saturating_add(16);
+        let (object_id, repair, params) = self.transport.plan_encode_with_class(ct_len, class);
+        let source_symbols = ct_len.div_ceil(usize::from(params.symbol_size)).max(1);
+        let total_symbols = source_symbols.saturating_add(repair as usize);
+
+        let pkt_wire_len = u16::try_from(ct_len).unwrap_or(u16::MAX);
+        self.sent_log.insert(counter, class, pkt_wire_len);
+        if class == FlowClass::Bulk && repair == 0 {
+            self.sent_log.mark_bare(counter);
+        }
+
+        // Keep ARQ retx populated during connection startup (first 1024 packets),
+        // when proactive repair is active, or whenever any loss was seen in the
+        // last 10 s; skip the per-packet copy on sustained 0%-loss gigabit flows
+        // to unblock the serialized `Ordered` thread.
+        const CLEAN_RETX_WARMUP_PACKETS: u64 = 1024;
+        const CLEAN_RETX_COOLDOWN_MS: u64 = 10_000;
+        let buffer_retx = class.params().arq
+            && (counter < CLEAN_RETX_WARMUP_PACKETS
+                || repair > 0
+                || self
+                    .last_loss_seen_ms
+                    .is_some_and(|t| now_ms.saturating_sub(t) <= CLEAN_RETX_COOLDOWN_MS));
+        if buffer_retx {
+            let mut buf = self
+                .retx_buf_pool
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(ct_len));
+            buf.clear();
+            buf.extend_from_slice(effective_inner);
+            if let Some(mut recycled) = self
+                .retx
+                .put_plaintext(counter, buf, class, object_id, now_ms)
+            {
+                recycled.clear();
+                if self.retx_buf_pool.len() < 512 {
+                    self.retx_buf_pool.push(recycled);
+                }
+            }
+        }
+
+        let sym_count = u32::try_from(total_symbols).unwrap_or(u32::MAX);
+        self.retx_budget = self
+            .retx_budget
+            .saturating_add(sym_count.saturating_mul(RETX_EARN_PER_SYMBOL))
+            .min(RETX_BUDGET_MAX);
+
+        Some(crate::pipeline_work::OutboundWorkItem {
+            buf_idx,
+            pt_len,
+            clamped_syn,
+            wire_counter,
+            dst: self.peer_addr,
+            conn_tag: self.conn_tag,
+            data_type,
+            class,
+            object_id,
+            repair,
+            params,
+            codec: self.codec,
+            cipher: Arc::clone(&self.send_cipher),
+        })
+    }
+
+    /// Snapshot of keys and symbol sizes needed by inbound pipeline workers.
+    pub fn inbound_worker_keys(&self) -> (Codec, Arc<ChaCha20Poly1305Cipher>, bool, [u16; 4]) {
+        let current_phase = self.session.recv_step() & 1 == 1;
+        let sizes = [
+            self.transport.params_for(FlowClass::Realtime).symbol_size,
+            self.transport.params_for(FlowClass::Ack).symbol_size,
+            self.transport.params_for(FlowClass::Default).symbol_size,
+            self.transport.params_for(FlowClass::Bulk).symbol_size,
+        ];
+        (
+            self.codec,
+            Arc::clone(&self.recv_cipher),
+            current_phase,
+            sizes,
+        )
+    }
+
     fn seal_and_frame(
         &mut self,
         inner: &[u8],
@@ -1610,6 +1759,100 @@ impl DataPlane {
     /// The `Outcome` borrows internal reused buffers; the caller must consume
     /// them before making the next `&mut self` call.
     ///
+    /// Read-only replay-window check (used before committing via `on_preopened_single_symbol`).
+    pub(crate) fn check_replay(&self, counter: u64) -> bool {
+        self.session.check_replay(counter)
+    }
+
+    /// Deliver a single-symbol (`K == 1`) data packet that was already
+    /// deframed and AEAD-opened on a pipeline worker thread.
+    pub fn on_preopened_single_symbol(
+        &mut self,
+        counter: u64,
+        class: FlowClass,
+        plaintext: &[u8],
+        now_ms: u64,
+    ) -> Outcome<'_> {
+        self.last_open = None;
+        self.step_keys(now_ms);
+        if !self.session.try_commit_replay(counter) {
+            return Outcome::None;
+        }
+        self.record_open(&Opened::Current);
+        self.detector.on_seen(counter, now_ms);
+        self.detector.on_delivered(counter);
+        let has_fb = self.process_opened_plaintext_slice(plaintext, class, now_ms);
+        self.tun_outcome(has_fb)
+    }
+
+    fn deliver_opened_plaintext(&mut self, class: FlowClass, now_ms: u64) -> Outcome<'_> {
+        let mut scratch = std::mem::take(&mut self.inner_scratch);
+        let has_fb = self.process_opened_plaintext_slice(&scratch, class, now_ms);
+        scratch.clear();
+        self.inner_scratch = scratch;
+        self.tun_outcome(has_fb)
+    }
+
+    fn process_opened_plaintext_slice(
+        &mut self,
+        inner: &[u8],
+        class: FlowClass,
+        now_ms: u64,
+    ) -> bool {
+        if !inner.is_empty() {
+            self.last_traffic_ms = now_ms;
+            self.note_data();
+        }
+        self.transport.observe_ingress(inner, self.l2, now_ms);
+
+        if self.l2 {
+            if let Some(src_mac) = source_mac_from_ethernet_frame(inner) {
+                self.mac_table
+                    .learn(src_mac, SINGLE_REMOTE_PEER_ID, LearnOrigin::Peer, now_ms);
+            }
+        }
+
+        self.refresh_reorder_hold();
+        self.tun_drained_count = 0;
+        warm_drained(&mut self.tun_drained);
+        let l2 = self.l2;
+        let tun_drained = &mut self.tun_drained;
+        let tun_drained_count = &mut self.tun_drained_count;
+        let mut emit = |pkt: &[u8]| {
+            if *tun_drained_count < tun_drained.len() {
+                tun_drained[*tun_drained_count].clear();
+                tun_drained[*tun_drained_count].extend_from_slice(pkt);
+            } else {
+                tun_drained.push(pkt.to_vec());
+            }
+            *tun_drained_count += 1;
+        };
+        if self.reorder_passthrough {
+            emit(inner);
+        } else {
+            self.reorder_buffer.process(inner, l2, now_ms, emit);
+        }
+
+        (class == FlowClass::Bulk || class == FlowClass::Default)
+            && now_ms.saturating_sub(self.last_feedback_ms) >= self.gap_feedback_interval_ms
+            && self.detector.has_expired_pending(now_ms)
+            && self.emit_feedback_into_scratch(now_ms)
+    }
+
+    fn tun_outcome(&self, has_fb: bool) -> Outcome<'_> {
+        match (self.tun_drained_count, has_fb) {
+            (0, true) => Outcome::Send(&self.tick_scratch),
+            (0, false) => Outcome::None,
+            (1, true) => Outcome::TunWriteThenSend(&self.tun_drained[0], &self.tick_scratch),
+            (1, false) => Outcome::TunWrite(&self.tun_drained[0]),
+            (_, true) => Outcome::TunWriteBatchThenSend(
+                &self.tun_drained[..self.tun_drained_count],
+                &self.tick_scratch,
+            ),
+            (_, false) => Outcome::TunWriteBatch(&self.tun_drained[..self.tun_drained_count]),
+        }
+    }
+
     /// # Data path (`dg[0] == PacketType::Data`)
     ///
     /// Deframes → parses symbol → updates detector → FEC-decodes →
@@ -1726,70 +1969,7 @@ impl DataPlane {
                 // Traffic is a delivered, non-empty inner packet: a rekey's
                 // empty confirm frame is not (#393), and symbols still
                 // waiting on FEC are covered by `detector.has_outstanding`.
-                if !self.inner_scratch.is_empty() {
-                    self.last_traffic_ms = now_ms;
-                    self.note_data();
-                }
-                self.transport
-                    .observe_ingress(&self.inner_scratch, self.l2, now_ms);
-
-                if self.l2 {
-                    if let Some(src_mac) = source_mac_from_ethernet_frame(&self.inner_scratch) {
-                        self.mac_table.learn(
-                            src_mac,
-                            SINGLE_REMOTE_PEER_ID,
-                            LearnOrigin::Peer,
-                            now_ms,
-                        );
-                    }
-                }
-
-                self.refresh_reorder_hold();
-                self.tun_drained_count = 0;
-                warm_drained(&mut self.tun_drained);
-                let inner = &self.inner_scratch;
-                let l2 = self.l2;
-                let tun_drained = &mut self.tun_drained;
-                let tun_drained_count = &mut self.tun_drained_count;
-                let mut emit = |pkt: &[u8]| {
-                    if *tun_drained_count < tun_drained.len() {
-                        tun_drained[*tun_drained_count].clear();
-                        tun_drained[*tun_drained_count].extend_from_slice(pkt);
-                    } else {
-                        tun_drained.push(pkt.to_vec());
-                    }
-                    *tun_drained_count += 1;
-                };
-                if self.reorder_passthrough {
-                    emit(inner);
-                } else {
-                    self.reorder_buffer.process(inner, l2, now_ms, emit);
-                }
-
-                let has_fb = if (class == FlowClass::Bulk || class == FlowClass::Default)
-                    && now_ms.saturating_sub(self.last_feedback_ms) >= self.gap_feedback_interval_ms
-                    && self.detector.has_expired_pending(now_ms)
-                {
-                    self.emit_feedback_into_scratch(now_ms)
-                } else {
-                    false
-                };
-
-                match (self.tun_drained_count, has_fb) {
-                    (0, true) => Outcome::Send(&self.tick_scratch),
-                    (0, false) => Outcome::None,
-                    (1, true) => {
-                        Outcome::TunWriteThenSend(&self.tun_drained[0], &self.tick_scratch)
-                    }
-                    (1, false) => Outcome::TunWrite(&self.tun_drained[0]),
-                    (_, true) => Outcome::TunWriteBatchThenSend(
-                        &self.tun_drained[..self.tun_drained_count],
-                        &self.tick_scratch,
-                    ),
-                    (_, false) => {
-                        Outcome::TunWriteBatch(&self.tun_drained[..self.tun_drained_count])
-                    }
-                }
+                self.deliver_opened_plaintext(class, now_ms)
             }
 
             b if b == PacketType::Control as u8 => {
@@ -2058,6 +2238,9 @@ impl DataPlane {
                 let frac_bulk = compute_frac(missing_bulk, sent_bulk);
                 let frac_default = compute_frac(missing_default, sent_default);
 
+                if !report.missing.is_empty() {
+                    self.last_loss_seen_ms = Some(now_ms);
+                }
                 if sent_rt > 0 || missing_rt > 0 || channel_loss > 0.0 {
                     self.transport
                         .observe_loss(FlowClass::Realtime, frac_rt.max(channel_loss));
@@ -2119,15 +2302,21 @@ impl DataPlane {
                     {
                         continue;
                     }
-                    let retx_entry = self
+                    let Some((ct_len_raw, cls, oid, is_plaintext)) = self
                         .retx
-                        .get(missing_counter, now_ms)
-                        .map(|(ct, cls, oid)| (ct.to_vec(), cls, oid));
-
-                    let Some((ct, cls, oid)) = retx_entry else {
+                        .get_with_kind(missing_counter, now_ms)
+                        .map(|(ct, cls, oid, is_pt)| (ct.len(), cls, oid, is_pt))
+                    else {
                         continue;
                     };
                     if !cls.params().arq {
+                        continue;
+                    }
+                    if is_plaintext
+                        && missing_counter < self.send_step_from
+                        && (self.prev_send_cipher.is_none()
+                            || missing_counter < self.prev_send_step_from)
+                    {
                         continue;
                     }
 
@@ -2136,9 +2325,13 @@ impl DataPlane {
                     } else {
                         RETX_REPAIR_FIRST
                     };
+                    let wire_len = if is_plaintext {
+                        ct_len_raw.saturating_add(16)
+                    } else {
+                        ct_len_raw
+                    };
                     let source = u32::try_from(
-                        ct.len()
-                            .div_ceil(usize::from(self.transport.symbol_size()).max(1)),
+                        wire_len.div_ceil(usize::from(self.transport.symbol_size()).max(1)),
                     )
                     .unwrap_or(u32::MAX);
                     let cost = source
@@ -2147,12 +2340,38 @@ impl DataPlane {
                     let Some(left) = self.retx_budget.checked_sub(cost) else {
                         break;
                     };
+                    let Some(mut ct) = self
+                        .retx
+                        .get_with_kind(missing_counter, now_ms)
+                        .map(|(b, _, _, _)| b.to_vec())
+                    else {
+                        continue;
+                    };
                     self.retx_budget = left;
                     self.retx.mark_retransmitted(missing_counter, now_ms);
 
                     // Count this retransmit for observability.
                     self.arq_retx_count = self.arq_retx_count.saturating_add(1);
 
+                    if is_plaintext {
+                        let pt_len = ct.len();
+                        let wire_counter = self.sent_wire_counter(missing_counter);
+                        let cipher = if missing_counter >= self.send_step_from {
+                            &self.send_cipher
+                        } else {
+                            let Some(prev) = self.prev_send_cipher.as_ref() else {
+                                ct.zeroize();
+                                continue;
+                            };
+                            prev
+                        };
+                        ct.resize(pt_len + 16, 0);
+                        let Ok(ct_len) = cipher.seal_in_place(wire_counter, &mut ct, pt_len) else {
+                            ct.zeroize();
+                            continue;
+                        };
+                        ct.truncate(ct_len);
+                    }
                     // Generate fresh repair symbols with the original object_id.
                     let repair_syms = self.transport.repair_object(&ct, cls, oid, extra_repair);
 
@@ -3917,6 +4136,25 @@ mod tests {
         assert_eq!(next.reorder_buffer.deadline_ms(), floor);
     }
 
+    #[test]
+    fn adopted_epoch_preserves_loss_ratio_and_feedback_interval() {
+        let (mut old, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+        for _ in 0..10 {
+            old.transport.observe_loss(FlowClass::Bulk, 0.10);
+        }
+        old.gap_feedback_interval_ms = 42;
+        let old_ratio = old.transport.bulk_repair_ratio();
+        assert!(
+            old_ratio > 0.0,
+            "expected non-zero bulk repair ratio after loss"
+        );
+
+        let (mut new, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        new.adopt_path_state(&mut old);
+        assert!((new.transport.bulk_repair_ratio() - old_ratio).abs() < 1e-6);
+        assert_eq!(new.gap_feedback_interval_ms, 42);
+    }
+
     /// The hold is capped, and not applied at all past the longest round trip
     /// worth waiting out.
     #[test]
@@ -5383,6 +5621,493 @@ mod tests {
             a.pmtu.max_mss_for_packet(true),
             1220,
             "IPv6 MSS must strictly clamp to 1220 floor per RFC 8200"
+        );
+    }
+
+    #[test]
+    fn prev_send_cipher_only_kept_for_plaintext_retx_and_cleared_after_grace() {
+        const CREATED: u64 = 1_000;
+        let (mut a, _b) = ratcheting_pair(CREATED);
+        let interval = ratchet_interval(&a);
+
+        // Step 1 with no plaintext entries in `retx`: prev_send_cipher must stay None.
+        let b1 = CREATED + interval;
+        a.step_keys(b1);
+        assert!(
+            a.prev_send_cipher.is_none(),
+            "prev_send_cipher must not be retained when retx has no plaintext entries"
+        );
+
+        // Insert a deferred-seal plaintext entry via prepare_outbound_item (large TCP -> Bulk -> arq=true).
+        let mut pkt = vec![0u8; 1200];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&1200u16.to_be_bytes());
+        pkt[9] = 6; // TCP
+        let item = a
+            .prepare_outbound_item(&pkt, 0, b1 + 10)
+            .expect("prepare_outbound_item succeeds");
+        assert!(a.retx.has_plaintext());
+        assert_eq!(item.buf_idx, 0);
+
+        // Step 2: prev_send_cipher is retained during PHASE_GRACE_MS.
+        let b2 = CREATED + 2 * interval;
+        a.step_keys(b2);
+        assert!(
+            a.prev_send_cipher.is_some(),
+            "prev_send_cipher must be retained during grace when retx has plaintext"
+        );
+
+        // Once PHASE_GRACE_MS elapses, prev_send_cipher must be cleared for forward secrecy.
+        a.step_keys(b2 + PHASE_GRACE_MS);
+        assert!(
+            a.prev_send_cipher.is_none(),
+            "prev_send_cipher must be cleared once PHASE_GRACE_MS elapses"
+        );
+    }
+
+    #[test]
+    fn mixed_prepare_outbound_item_and_on_tun_into_retx_does_not_double_seal() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let mut pkt0 = vec![0u8; 1200];
+        pkt0[0] = 0x45;
+        pkt0[2..4].copy_from_slice(&1200u16.to_be_bytes());
+        pkt0[9] = 6; // TCP -> Bulk (arq=true)
+        let mut pkt1 = pkt0.clone();
+        pkt1[100] = 0xab;
+
+        // Counter 0: pipeline offload path stores plaintext in `retx`.
+        let item0 = a
+            .prepare_outbound_item(&pkt0, 0, CREATED + 1)
+            .expect("prepare_outbound_item");
+        let c0 = split_wire_counter(item0.wire_counter).0;
+        assert!(a.retx.get_with_kind(c0, CREATED + 1).expect("c0 in retx").3);
+
+        // Counter 1: fallback `on_tun_into` path stores ciphertext in `retx`.
+        let mut out = Vec::new();
+        a.on_tun_into(&pkt1, CREATED + 2, &mut out);
+        assert!(!out.is_empty());
+        let c1 = split_wire_counter(data_wire_counter(&out[0])).0;
+        assert!(
+            !a.retx.get_with_kind(c1, CREATED + 2).expect("c1 in retx").3,
+            "on_tun_into entry must be tagged as ciphertext, not plaintext"
+        );
+
+        // Ask `a` to ARQ-retransmit counter 1 via a signed LossReport from `b`.
+        a.retx_budget = RETX_BUDGET_MAX;
+        let report = yip_transport::LossReport {
+            delivered_count: 1,
+            high_counter: c1 + 1,
+            missing: vec![c1],
+        };
+        let frame = ControlFrame::Feedback(report);
+        let sealed = b.session.seal(&frame.encode()).expect("seal feedback");
+        let mut ctrl_dg = vec![PacketType::Control as u8];
+        ctrl_dg.extend_from_slice(&sealed.counter.to_be_bytes());
+        ctrl_dg.extend_from_slice(&sealed.ciphertext);
+        let retx_dgs = match a.on_udp_datagram(&ctrl_dg, CREATED + 10) {
+            Outcome::Send(dgs) => dgs.to_vec(),
+            _ => panic!("expected ARQ Send outcome"),
+        };
+        assert!(!retx_dgs.is_empty(), "expected repair datagrams for c1");
+        // Verify `b` can actually decrypt and deliver `pkt1` (not double-sealed).
+        assert!(
+            delivers(&mut b, &retx_dgs, CREATED + 20),
+            "ARQ repair of on_tun_into packet must decrypt cleanly (not double-sealed)"
+        );
+    }
+
+    #[test]
+    fn on_preopened_single_symbol_commits_and_rejects_replay() {
+        const CREATED: u64 = 1_000;
+        let (_a, mut b) = ratcheting_pair(CREATED);
+        let payload = [0x45u8; 64];
+
+        // First delivery of counter 7 succeeds.
+        assert!(
+            !matches!(
+                b.on_preopened_single_symbol(7, FlowClass::Default, &payload, CREATED + 1),
+                Outcome::None
+            ),
+            "first delivery of preopened counter 7 must succeed"
+        );
+        // Replaying counter 7 must be rejected by the committed replay window.
+        assert!(
+            matches!(
+                b.on_preopened_single_symbol(7, FlowClass::Default, &payload, CREATED + 2),
+                Outcome::None
+            ),
+            "replayed preopened counter 7 must be rejected"
+        );
+    }
+
+    #[test]
+    fn step_keys_multi_step_jump_clears_prev_send_cipher() {
+        const CREATED: u64 = 1_000;
+        let (mut a, _b) = ratcheting_pair(CREATED);
+        let interval = ratchet_interval(&a);
+
+        // Store a plaintext Bulk packet in `retx` at step 0.
+        let mut pkt = vec![0u8; 1200];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&1200u16.to_be_bytes());
+        pkt[9] = 6;
+        a.prepare_outbound_item(&pkt, 0, CREATED + 10)
+            .expect("prepare_outbound_item");
+        assert!(a.retx.has_plaintext());
+
+        // Jump directly from step 0 to step 2 (>= 2-step jump): prev_send_cipher must be None.
+        a.step_keys(CREATED + 2 * interval);
+        assert!(
+            a.prev_send_cipher.is_none(),
+            "a >=2-step ratchet jump must clear prev_send_cipher"
+        );
+    }
+
+    #[test]
+    fn pipeline_outbound_single_symbol_interop_with_on_udp_datagram() {
+        use crate::pipeline_work::{PipelineBatchWork, PipelineStageWork};
+        use yip_io::pipeline::{Batch, Direction, StageWork};
+
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let payload = b"pipeline-on-to-pipeline-off-interop";
+
+        let item = a
+            .prepare_outbound_item(payload, 0, CREATED + 1)
+            .expect("prepare_outbound_item");
+        assert_eq!(
+            item.repair, 0,
+            "clean path must exercise zero-repair fast path"
+        );
+
+        let mut batch = Batch::new();
+        batch.bufs[0][..payload.len()].copy_from_slice(payload);
+        batch.lens[0] = payload.len();
+        batch.count = 1;
+        let mut work = PipelineBatchWork::new();
+        work.outbound.push(item);
+        batch.work_state = Some(Box::new(work));
+
+        PipelineStageWork.process(Direction::Outbound, &mut batch);
+        assert_eq!(batch.egress.len(), 1);
+
+        // Feed the worker-emitted datagram directly into `b.on_udp_datagram`
+        // (the `pipeline = off` / `FecReassembler` fallback path).
+        match b.on_udp_datagram(&batch.egress[0].bytes, CREATED + 2) {
+            Outcome::TunWrite(inner) => assert_eq!(inner, payload),
+            Outcome::TunWriteThenSend(inner, _) => assert_eq!(inner, payload),
+            _ => {
+                panic!("pipeline=off receiver must decode and deliver pipeline=on fast-path frame")
+            }
+        }
+    }
+
+    #[test]
+    fn clean_link_retx_bypass_warms_up_rearms_on_loss_and_cools_down() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let mut bulk = vec![0u8; 1200];
+        bulk[0] = 0x45;
+        bulk[2..4].copy_from_slice(&1200u16.to_be_bytes());
+        bulk[9] = 6; // TCP -> Bulk (arq=true)
+
+        // 1. Warmup (counter < 1024): buffered in retx.
+        let item0 = a.prepare_outbound_item(&bulk, 0, CREATED + 1).unwrap();
+        let c0 = split_wire_counter(item0.wire_counter).0;
+        assert!(
+            a.retx.get(c0, CREATED + 1).is_some(),
+            "warmup packet must be buffered"
+        );
+
+        // 2. Past warmup (counter >= 1024) with no loss: bypassed on clean link.
+        a.session.reserve_counters(1024).unwrap();
+        let item_clean = a.prepare_outbound_item(&bulk, 0, CREATED + 2).unwrap();
+        let c_clean = split_wire_counter(item_clean.wire_counter).0;
+        assert!(c_clean >= 1024);
+        assert!(
+            a.retx.get(c_clean, CREATED + 2).is_none(),
+            "sustained clean link must skip retx copy past warmup"
+        );
+
+        // 3. Feedback reporting a missing packet re-arms `last_loss_seen_ms` and resumes retx buffering.
+        let report = yip_transport::LossReport {
+            delivered_count: 100,
+            high_counter: c_clean + 1,
+            missing: vec![c_clean],
+        };
+        let sealed = b
+            .session
+            .seal(&ControlFrame::Feedback(report).encode())
+            .unwrap();
+        let mut ctrl_dg = vec![PacketType::Control as u8];
+        ctrl_dg.extend_from_slice(&sealed.counter.to_be_bytes());
+        ctrl_dg.extend_from_slice(&sealed.ciphertext);
+        let _ = a.on_udp_datagram(&ctrl_dg, CREATED + 100);
+        assert_eq!(a.last_loss_seen_ms, Some(CREATED + 100));
+
+        let item_loss = a.prepare_outbound_item(&bulk, 0, CREATED + 200).unwrap();
+        let c_loss = split_wire_counter(item_loss.wire_counter).0;
+        assert!(
+            a.retx.get(c_loss, CREATED + 200).is_some(),
+            "loss feedback must re-arm retx buffering"
+        );
+
+        // 4. `adopt_path_state` preserves `last_loss_seen_ms` across rekey.
+        let (mut a_next, _) = ratcheting_pair(CREATED + 300);
+        a_next.adopt_path_state(&mut a);
+        assert_eq!(a_next.last_loss_seen_ms, Some(CREATED + 100));
+
+        // 5. After 10 s cooldown with repair == 0, clean-link bypass resumes.
+        let (mut a_cool, _) = ratcheting_pair(CREATED);
+        a_cool.last_loss_seen_ms = Some(CREATED + 100);
+        a_cool.session.reserve_counters(1024).unwrap();
+        let item_after = a_cool
+            .prepare_outbound_item(&bulk, 0, CREATED + 10_200)
+            .unwrap();
+        let c_after = split_wire_counter(item_after.wire_counter).0;
+        assert!(
+            a_cool.retx.get(c_after, CREATED + 10_200).is_none(),
+            "retx bypass must resume after 10 s clean cooldown"
+        );
+    }
+
+    #[test]
+    fn prepare_outbound_item_traffic_syn_bare_and_repair_retx() {
+        const CREATED: u64 = 1_000;
+        let (mut a, _) = ratcheting_pair(CREATED);
+
+        // 1. Empty payload must not advance last_traffic_ms; non-empty must.
+        let _ = a.prepare_outbound_item(&[], 0, CREATED + 50).unwrap();
+        assert_ne!(a.last_traffic_ms, CREATED + 50);
+        let mut bulk = vec![0u8; 1000];
+        bulk[0] = 0x45;
+        bulk[1] = 0x20; // DSCP CS1 -> FlowClass::Bulk
+        bulk[2..4].copy_from_slice(&1000u16.to_be_bytes());
+        bulk[9] = 6; // TCP
+        let item_bulk = a.prepare_outbound_item(&bulk, 0, CREATED + 60).unwrap();
+        assert_eq!(a.last_traffic_ms, CREATED + 60);
+        assert_eq!(item_bulk.class, FlowClass::Bulk);
+        assert_eq!(item_bulk.repair, 0);
+        let c_bulk = split_wire_counter(item_bulk.wire_counter).0;
+        // Bare marking: Bulk with repair == 0 is marked bare; Realtime is not.
+        let sent_bare = a.sent_log.count_bare(c_bulk, c_bulk + 1);
+        assert_eq!(sent_bare, 1);
+
+        // 2. TCP SYN MSS clamping on L3 (!self.l2).
+        let mut syn = vec![0u8; 44];
+        syn[0] = 0x45;
+        syn[2..4].copy_from_slice(&44u16.to_be_bytes());
+        syn[9] = 6; // TCP
+        syn[20 + 12] = 6 << 4; // data offset = 24 bytes (4B MSS option)
+        syn[20 + 13] = 0x02; // SYN
+        syn[20 + 20] = 2; // MSS kind
+        syn[20 + 21] = 4; // MSS len
+        syn[20 + 22..20 + 24].copy_from_slice(&1460u16.to_be_bytes());
+        let item_syn = a.prepare_outbound_item(&syn, 0, CREATED + 70).unwrap();
+        assert!(
+            item_syn.clamped_syn.is_some(),
+            "L3 prepare_outbound_item must clamp oversized TCP SYN MSS"
+        );
+
+        // 3. Past warmup with repair > 0 (and no recent loss): retx is still buffered
+        // and Bulk with repair > 0 is NOT marked bare.
+        a.session.reserve_counters(1024).unwrap();
+        a.transport.set_fec_repair_ratio(1.0);
+        a.last_loss_seen_ms = None;
+        let item_rep = a.prepare_outbound_item(&bulk, 0, CREATED + 80).unwrap();
+        assert!(item_rep.repair > 0);
+        let c_rep = split_wire_counter(item_rep.wire_counter).0;
+        assert!(
+            a.retx.get(c_rep, CREATED + 80).is_some(),
+            "repair > 0 must keep retx buffered even past warmup with no last_loss_seen_ms"
+        );
+        let bare_rep = a.sent_log.count_bare(c_rep, c_rep + 1);
+        assert_eq!(bare_rep, 0, "Bulk with repair > 0 must not be marked bare");
+    }
+
+    #[test]
+    fn inbound_worker_keys_phase_and_check_replay() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        let interval = b.ratchet_interval();
+
+        // Phase bit tracks recv_step() & 1 == 1 across steps 0, 1, 2.
+        assert!(!b.inbound_worker_keys().2, "step 0 -> phase false");
+        b.step_keys(CREATED + interval + 10);
+        assert!(b.inbound_worker_keys().2, "step 1 -> phase true");
+        b.step_keys(CREATED + 2 * interval + 10);
+        assert!(!b.inbound_worker_keys().2, "step 2 -> phase false");
+
+        // check_replay returns true before commit and false after commit.
+        assert!(a.check_replay(42));
+        let _ = a.on_preopened_single_symbol(42, FlowClass::Default, b"hello", CREATED + 10);
+        assert!(!a.check_replay(42));
+    }
+
+    #[test]
+    fn on_opened_control_plaintext_arq_step_boundaries_and_channel_loss() {
+        const CREATED: u64 = 1_000;
+        let (mut a, _b) = ratcheting_pair(CREATED);
+        a.retx_budget = RETX_BUDGET_MAX;
+        let interval = a.ratchet_interval();
+
+        // 1. Clean feedback (empty missing, 0 channel loss) must NOT set last_loss_seen_ms.
+        let mut bulk = vec![0u8; 1000];
+        bulk[0] = 0x45;
+        bulk[1] = 0x20; // DSCP CS1 -> FlowClass::Bulk
+        bulk[2..4].copy_from_slice(&1000u16.to_be_bytes());
+        bulk[9] = 6;
+        let first_item = a.prepare_outbound_item(&bulk, 0, CREATED + 5).unwrap();
+        let c0 = split_wire_counter(first_item.wire_counter).0;
+        let clean = yip_transport::LossReport {
+            delivered_count: 1,
+            high_counter: c0,
+            missing: vec![],
+        };
+        let send_ctrl = |to: &mut DataPlane, report: yip_transport::LossReport, now: u64| {
+            to.control_scratch = ControlFrame::Feedback(report).encode();
+            matches!(to.on_opened_control(0, now), Outcome::Send(v) if !v.is_empty())
+        };
+        let _ = send_ctrl(&mut a, clean, CREATED + 10);
+        assert_eq!(a.last_loss_seen_ms, None);
+
+        // 2. Plaintext ARQ under current send_cipher (missing_counter >= send_step_from).
+        // Use a 1-byte Bulk plaintext entry so `pt_len + 16 = 17` while `pt_len * 16 = 16 < 17`
+        // (kills + -> * on line 2368).
+        let c_tiny = 999u64;
+        a.retx
+            .put_plaintext(c_tiny, vec![0x42], FlowClass::Bulk, 1, CREATED + 45);
+        let rep_tiny = yip_transport::LossReport {
+            delivered_count: 10,
+            high_counter: c_tiny + 1,
+            missing: vec![c_tiny],
+        };
+        assert!(
+            send_ctrl(&mut a, rep_tiny, CREATED + 46),
+            "1-byte plaintext ARQ must seal with pt_len + 16"
+        );
+
+        // Exact boundary: missing_counter == send_step_from with prev_send_cipher == None
+        // must STILL emit repair (kills < -> <= and < -> == on line 2316).
+        let item_cur = a.prepare_outbound_item(&bulk, 0, CREATED + 50).unwrap();
+        let c_cur = split_wire_counter(item_cur.wire_counter).0;
+        a.send_step_from = c_cur;
+        a.prev_send_cipher = None;
+        let rep_cur = yip_transport::LossReport {
+            delivered_count: 10,
+            high_counter: c_cur + 1,
+            missing: vec![c_cur],
+        };
+        assert!(
+            send_ctrl(&mut a, rep_cur, CREATED + 60),
+            "plaintext ARQ at exact send_step_from with prev_send_cipher=None must emit repair"
+        );
+        assert_eq!(a.last_loss_seen_ms, Some(CREATED + 60));
+
+        // Counter < send_step_from with prev_send_cipher == None and counter >= prev_send_step_from
+        // must be skipped BEFORE charging retx_budget / arq_retx_count (kills || -> && on line 2318).
+        let item_pre_none = a.prepare_outbound_item(&bulk, 0, CREATED + 62).unwrap();
+        let c_pre_none = split_wire_counter(item_pre_none.wire_counter).0;
+        a.send_step_from = c_pre_none + 1;
+        a.prev_send_step_from = 0;
+        a.prev_send_cipher = None;
+        let retx_count_before = a.arq_retx_count;
+        let retx_budget_before = a.retx_budget;
+        let rep_pre_none = yip_transport::LossReport {
+            delivered_count: 10,
+            high_counter: c_pre_none + 2,
+            missing: vec![c_pre_none],
+        };
+        assert!(
+            !send_ctrl(&mut a, rep_pre_none, CREATED + 65),
+            "plaintext ARQ < send_step_from with prev_send_cipher=None must be skipped"
+        );
+        assert_eq!(
+            a.arq_retx_count, retx_count_before,
+            "skipped plaintext ARQ must not increment arq_retx_count"
+        );
+        assert_eq!(
+            a.retx_budget, retx_budget_before,
+            "skipped plaintext ARQ must not deduct retx_budget"
+        );
+        a.send_step_from = 0;
+
+        // 3. Plaintext ARQ across one key step: prev_send_cipher covers [prev_send_step_from, send_step_from),
+        // while counters < prev_send_step_from are skipped. Place packets just before each step boundary
+        // so they remain well within RetxBuffer's TTL.
+        let step1_ms = CREATED + interval + 10;
+        let item_old = a.prepare_outbound_item(&bulk, 0, step1_ms - 50).unwrap();
+        let c_old = split_wire_counter(item_old.wire_counter).0;
+        // Step 1: c_old is now in prev_send_cipher range [prev_send_step_from=0, send_step_from=c_s1).
+        let item_s1 = a.prepare_outbound_item(&bulk, 0, step1_ms).unwrap();
+        let c_s1 = split_wire_counter(item_s1.wire_counter).0;
+        assert!(c_old < a.send_step_from && c_old >= a.prev_send_step_from);
+        let rep_prev = yip_transport::LossReport {
+            delivered_count: 10,
+            high_counter: c_s1 + 1,
+            missing: vec![c_old],
+        };
+        assert!(
+            send_ctrl(&mut a, rep_prev, step1_ms + 10),
+            "plaintext ARQ within prev_send_cipher range must emit repair"
+        );
+
+        // Step 2: place a fresh packet right before step 2, then step; c_old is < prev_send_step_from
+        // (skipped) while c_s1_fresh at exact prev_send_step_from boundary emits repair
+        // (kills < -> <= and < -> == on line 2318).
+        let step2_ms = CREATED + 2 * interval + 10;
+        let item_s1_fresh = a.prepare_outbound_item(&bulk, 0, step2_ms - 50).unwrap();
+        let c_s1_fresh = split_wire_counter(item_s1_fresh.wire_counter).0;
+        let item_s2 = a.prepare_outbound_item(&bulk, 0, step2_ms).unwrap();
+        let c_s2 = split_wire_counter(item_s2.wire_counter).0;
+        assert!(c_old < a.prev_send_step_from);
+        let rep_too_old = yip_transport::LossReport {
+            delivered_count: 10,
+            high_counter: c_s2 + 1,
+            missing: vec![c_old],
+        };
+        assert!(
+            !send_ctrl(&mut a, rep_too_old, step2_ms + 10),
+            "plaintext ARQ older than prev_send_step_from must be skipped"
+        );
+
+        a.prev_send_step_from = c_s1_fresh;
+        let rep_boundary = yip_transport::LossReport {
+            delivered_count: 10,
+            high_counter: c_s2 + 1,
+            missing: vec![c_s1_fresh],
+        };
+        assert!(
+            send_ctrl(&mut a, rep_boundary, step2_ms + 20),
+            "plaintext ARQ at exact prev_send_step_from boundary must emit repair"
+        );
+    }
+
+    #[test]
+    fn realtime_preopened_does_not_trigger_gap_feedback() {
+        const CREATED: u64 = 1_000;
+        let (_a, mut b) = ratcheting_pair(CREATED);
+        // Create a gap (counter 0 seen, counter 2 seen -> counter 1 missing) and advance past hold.
+        let _ = b.on_preopened_single_symbol(0, FlowClass::Realtime, b"p0", CREATED);
+        let _ = b.on_preopened_single_symbol(2, FlowClass::Realtime, b"p2", CREATED + 1);
+        let later = CREATED + 5_000;
+        assert!(b.detector.has_expired_pending(later));
+        // Realtime packet must NOT trigger gap feedback (kills == -> != on FlowClass::Bulk at 1836).
+        assert!(
+            matches!(
+                b.on_preopened_single_symbol(3, FlowClass::Realtime, b"p3", later),
+                Outcome::TunWrite(_)
+            ),
+            "Realtime must not emit gap feedback"
+        );
+        // Bulk packet MUST trigger gap feedback.
+        assert!(
+            matches!(
+                b.on_preopened_single_symbol(4, FlowClass::Bulk, b"p4", later + 100),
+                Outcome::TunWriteThenSend(_, _)
+            ),
+            "Bulk must emit gap feedback when pending gap expired"
         );
     }
 }
