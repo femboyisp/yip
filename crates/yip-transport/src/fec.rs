@@ -759,6 +759,12 @@ pub struct FecReassembler {
     pool_payloads: Vec<Vec<u8>>,
     pool_repair_shards: Vec<Vec<(u16, Vec<u8>)>>,
     pool_repair_pools: Vec<Vec<Vec<u8>>>,
+    single_scratch: Vec<u8>,
+}
+
+enum PushResult {
+    SingleSymbol(usize),
+    Object { key: u64, size: usize },
 }
 
 impl FecReassembler {
@@ -777,10 +783,27 @@ impl FecReassembler {
             pool_payloads: Vec::with_capacity(pool_cap),
             pool_repair_shards: Vec::with_capacity(pool_cap),
             pool_repair_pools: Vec::with_capacity(pool_cap),
+            single_scratch: Vec::new(),
         }
     }
 
+    fn insert_object(&mut self, object_key: u64, state: ObjState) {
+        if let Some(mut displaced) = self.objects.insert(object_key, state) {
+            if !displaced.done {
+                self.unrecoverable_count = self.unrecoverable_count.saturating_add(1);
+            }
+            self.recycle_state(&mut displaced);
+        }
+        self.order.push_back(object_key);
+    }
+
     fn recycle_state(&mut self, state: &mut ObjState) {
+        if state.payload.capacity() == 0
+            && state.repair_shards.capacity() == 0
+            && state.repair_pool.capacity() == 0
+        {
+            return;
+        }
         let pool_limit = MAX_POOL_BUFFERS.min(self.max_objects);
         if self.pool_payloads.len() < pool_limit && !state.payload.is_empty() {
             let mut payload = std::mem::take(&mut state.payload);
@@ -878,6 +901,40 @@ impl FecReassembler {
         now_ms: u64,
         deadline_ms: u64,
     ) -> Option<&[u8]> {
+        match self.push_inner(object_key, symbol, now_ms, deadline_ms)? {
+            PushResult::SingleSymbol(len) => {
+                self.single_scratch.clear();
+                self.single_scratch.extend_from_slice(&symbol.data[..len]);
+                Some(&self.single_scratch[..len])
+            }
+            PushResult::Object { key, size } => Some(&self.objects.get(&key)?.payload[..size]),
+        }
+    }
+
+    /// Feed one received symbol, returning `symbol.data` directly with zero
+    /// copies and zero heap allocations for single-symbol (`K == 1`) source
+    /// objects. Falls back to internal reassembly storage for multi-symbol or
+    /// repair-reconstructed objects.
+    pub fn push_zero_copy<'a>(
+        &'a mut self,
+        object_key: u64,
+        symbol: &'a Symbol,
+        now_ms: u64,
+        deadline_ms: u64,
+    ) -> Option<&'a [u8]> {
+        match self.push_inner(object_key, symbol, now_ms, deadline_ms)? {
+            PushResult::SingleSymbol(len) => Some(&symbol.data[..len]),
+            PushResult::Object { key, size } => Some(&self.objects.get(&key)?.payload[..size]),
+        }
+    }
+
+    fn push_inner(
+        &mut self,
+        object_key: u64,
+        symbol: &Symbol,
+        now_ms: u64,
+        deadline_ms: u64,
+    ) -> Option<PushResult> {
         // --- Guards: object_size, codec tag, symbol_index, K bounds ---
         if symbol.object_size == 0 || symbol.object_size > MAX_OBJECT_SIZE || self.symbol_size == 0
         {
@@ -952,10 +1009,34 @@ impl FecReassembler {
                     }
                 }
             }
+            // Zero-allocation fast path for single-symbol (`K == 1`) systematic
+            // source objects: insert a zero-allocation tombstone so duplicate or
+            // repair copies of `object_key` are still deduped, without touching
+            // `acquire_buffers` or `recycle_state`.
+            if k == 1 && symbol_index == 0 {
+                self.insert_object(
+                    object_key,
+                    ObjState {
+                        payload: Vec::new(),
+                        seen_mask: [1, 0, 0, 0],
+                        source_count: 1,
+                        total_count: 1,
+                        k: 1,
+                        shard_len: obj_size,
+                        object_size: symbol.object_size,
+                        scheme,
+                        done: true,
+                        expires_at_ms: now_ms.saturating_add(deadline_ms),
+                        repair_shards: Vec::new(),
+                        repair_pool: Vec::new(),
+                    },
+                );
+                return Some(PushResult::SingleSymbol(obj_size));
+            }
             let shard_len = obj_size.min(sym_size);
             let payload_len = k.checked_mul(shard_len).unwrap_or(0);
             let bufs = self.acquire_buffers(payload_len, k, shard_len);
-            if let Some(mut displaced) = self.objects.insert(
+            self.insert_object(
                 object_key,
                 ObjState {
                     payload: bufs.payload,
@@ -971,13 +1052,7 @@ impl FecReassembler {
                     repair_shards: bufs.repair_shards,
                     repair_pool: bufs.repair_pool,
                 },
-            ) {
-                if !displaced.done {
-                    self.unrecoverable_count = self.unrecoverable_count.saturating_add(1);
-                }
-                self.recycle_state(&mut displaced);
-            }
-            self.order.push_back(object_key);
+            );
         }
         let state = self.objects.get_mut(&object_key)?;
         if now_ms > state.expires_at_ms {
@@ -1044,7 +1119,10 @@ impl FecReassembler {
             for (_, buf) in state.repair_shards.drain(..) {
                 state.repair_pool.push(buf);
             }
-            return Some(&state.payload[..size]);
+            return Some(PushResult::Object {
+                key: object_key,
+                size,
+            });
         }
 
         // Loss path: at least one repair shard is required.
@@ -1068,7 +1146,10 @@ impl FecReassembler {
         for (_, buf) in state.repair_shards.drain(..) {
             state.repair_pool.push(buf);
         }
-        Some(&state.payload[..size])
+        Some(PushResult::Object {
+            key: object_key,
+            size,
+        })
     }
 
     /// Feed one received symbol. Returns the decoded object as an owned `Vec<u8>` when it completes.
@@ -1079,7 +1160,7 @@ impl FecReassembler {
         now_ms: u64,
         deadline_ms: u64,
     ) -> Option<Vec<u8>> {
-        self.push_borrowed(object_key, symbol, now_ms, deadline_ms)
+        self.push_zero_copy(object_key, symbol, now_ms, deadline_ms)
             .map(|s| s.to_vec())
     }
 }
@@ -2524,5 +2605,40 @@ mod tests {
         assert_eq!(syms.len(), 2);
         assert_eq!(syms[0].object_id, 42);
         assert_eq!(syms[0].data.as_slice(), b"hello world");
+    }
+
+    #[test]
+    fn push_zero_copy_k1_borrows_input_dedupes_and_skips_pool_alloc() {
+        let params = FlowClass::Default.params();
+        let ct = vec![0xA5u8; 512];
+        let mut enc = FecEncoder::new();
+        let syms = enc.encode(&ct, params, 1); // K=1, R=1
+        assert_eq!(syms.len(), 2);
+
+        let mut re = FecReassembler::new(params.symbol_size, 16);
+        let decoded = re
+            .push_zero_copy(10, &syms[0], 100, 50)
+            .expect("K=1 source symbol decodes immediately");
+        assert!(
+            std::ptr::eq(decoded.as_ptr(), syms[0].data.as_ptr()),
+            "K=1 push_zero_copy must borrow symbol.data without copying"
+        );
+        assert_eq!(decoded, ct.as_slice());
+
+        // Duplicate / repair symbol for the same object_key must still be deduped.
+        assert!(re.push_zero_copy(10, &syms[0], 101, 50).is_none());
+        assert!(re.push_zero_copy(10, &syms[1], 102, 50).is_none());
+
+        // Sweeping the K=1 tombstone must not populate any recycle pools.
+        let syms2 = enc.encode(&ct, params, 0);
+        assert!(re.push_zero_copy(11, &syms2[0], 200, 50).is_some());
+        assert!(re.pool_payloads.is_empty());
+        assert!(re.pool_repair_shards.is_empty());
+        assert!(re.pool_repair_pools.is_empty());
+
+        // push_borrowed also decodes K=1 cleanly via single_scratch.
+        let syms3 = enc.encode(&ct, params, 0);
+        let borrowed = re.push_borrowed(12, &syms3[0], 201, 50).unwrap();
+        assert_eq!(borrowed, ct.as_slice());
     }
 }

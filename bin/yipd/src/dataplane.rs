@@ -650,15 +650,24 @@ fn frame_symbols_with_class_into(
         dg.fate = sym.object_id;
         dg.dst = peer_addr;
         dg.bytes.clear();
+        let header_offset = 1;
+        let payload_offset = header_offset + yip_wire::HEADER_LEN;
+        dg.bytes
+            .reserve(payload_offset + 12 + sym.data.len() + yip_wire::TAG_LEN);
         dg.bytes.push(data_type as u8);
-        let frame = wire_glue::symbol_to_frame_into(
+        dg.bytes.resize(payload_offset, 0);
+        dg.bytes.extend_from_slice(&wire_counter.to_be_bytes());
+        dg.bytes.extend_from_slice(&sym.object_size.to_be_bytes());
+        dg.bytes.extend_from_slice(&sym.data);
+        codec.frame_in_place(
+            &mut dg.bytes,
+            header_offset,
             conn_tag,
-            sym,
-            wire_counter,
-            class,
-            wire_payload_scratch,
+            sym.object_id,
+            sym.payload_id,
+            wire_glue::class_to_flags(class),
         );
-        codec.frame_ref_into(&frame, &mut dg.bytes);
+        let _ = &wire_payload_scratch;
         out.push(dg);
     }
 }
@@ -1766,13 +1775,13 @@ impl DataPlane {
 
     /// Deliver a single-symbol (`K == 1`) data packet that was already
     /// deframed and AEAD-opened on a pipeline worker thread.
-    pub fn on_preopened_single_symbol(
-        &mut self,
+    pub fn on_preopened_single_symbol<'a>(
+        &'a mut self,
         counter: u64,
         class: FlowClass,
-        plaintext: &[u8],
+        plaintext: &'a [u8],
         now_ms: u64,
-    ) -> Outcome<'_> {
+    ) -> Outcome<'a> {
         self.last_open = None;
         self.step_keys(now_ms);
         if !self.session.try_commit_replay(counter) {
@@ -1781,13 +1790,30 @@ impl DataPlane {
         self.record_open(&Opened::Current);
         self.detector.on_seen(counter, now_ms);
         self.detector.on_delivered(counter);
-        let has_fb = self.process_opened_plaintext_slice(plaintext, class, now_ms);
+        let (has_fb, single_is_inner) =
+            self.process_opened_plaintext_slice(plaintext, class, now_ms);
+        if single_is_inner {
+            return if has_fb {
+                Outcome::TunWriteThenSend(plaintext, &self.tick_scratch)
+            } else {
+                Outcome::TunWrite(plaintext)
+            };
+        }
         self.tun_outcome(has_fb)
     }
 
     fn deliver_opened_plaintext(&mut self, class: FlowClass, now_ms: u64) -> Outcome<'_> {
         let mut scratch = std::mem::take(&mut self.inner_scratch);
-        let has_fb = self.process_opened_plaintext_slice(&scratch, class, now_ms);
+        let (has_fb, single_is_inner) =
+            self.process_opened_plaintext_slice(&scratch, class, now_ms);
+        if single_is_inner {
+            self.inner_scratch = scratch;
+            return if has_fb {
+                Outcome::TunWriteThenSend(&self.inner_scratch, &self.tick_scratch)
+            } else {
+                Outcome::TunWrite(&self.inner_scratch)
+            };
+        }
         scratch.clear();
         self.inner_scratch = scratch;
         self.tun_outcome(has_fb)
@@ -1798,7 +1824,7 @@ impl DataPlane {
         inner: &[u8],
         class: FlowClass,
         now_ms: u64,
-    ) -> bool {
+    ) -> (bool, bool) {
         if !inner.is_empty() {
             self.last_traffic_ms = now_ms;
             self.note_data();
@@ -1814,29 +1840,49 @@ impl DataPlane {
 
         self.refresh_reorder_hold();
         self.tun_drained_count = 0;
-        warm_drained(&mut self.tun_drained);
-        let l2 = self.l2;
-        let tun_drained = &mut self.tun_drained;
-        let tun_drained_count = &mut self.tun_drained_count;
-        let mut emit = |pkt: &[u8]| {
-            if *tun_drained_count < tun_drained.len() {
-                tun_drained[*tun_drained_count].clear();
-                tun_drained[*tun_drained_count].extend_from_slice(pkt);
-            } else {
-                tun_drained.push(pkt.to_vec());
-            }
-            *tun_drained_count += 1;
-        };
+        let mut single_is_inner = false;
         if self.reorder_passthrough {
-            emit(inner);
+            single_is_inner = true;
+            self.tun_drained_count = 1;
         } else {
+            warm_drained(&mut self.tun_drained);
+            let l2 = self.l2;
+            let tun_drained = &mut self.tun_drained;
+            let tun_drained_count = &mut self.tun_drained_count;
+            let emit = |pkt: &[u8]| {
+                if *tun_drained_count == 0
+                    && std::ptr::eq(pkt.as_ptr(), inner.as_ptr())
+                    && pkt.len() == inner.len()
+                {
+                    single_is_inner = true;
+                    *tun_drained_count = 1;
+                    return;
+                }
+                if single_is_inner {
+                    if !tun_drained.is_empty() {
+                        tun_drained[0].clear();
+                        tun_drained[0].extend_from_slice(inner);
+                    } else {
+                        tun_drained.push(inner.to_vec());
+                    }
+                    single_is_inner = false;
+                }
+                if *tun_drained_count < tun_drained.len() {
+                    tun_drained[*tun_drained_count].clear();
+                    tun_drained[*tun_drained_count].extend_from_slice(pkt);
+                } else {
+                    tun_drained.push(pkt.to_vec());
+                }
+                *tun_drained_count += 1;
+            };
             self.reorder_buffer.process(inner, l2, now_ms, emit);
         }
 
-        (class == FlowClass::Bulk || class == FlowClass::Default)
+        let has_fb = (class == FlowClass::Bulk || class == FlowClass::Default)
             && now_ms.saturating_sub(self.last_feedback_ms) >= self.gap_feedback_interval_ms
             && self.detector.has_expired_pending(now_ms)
-            && self.emit_feedback_into_scratch(now_ms)
+            && self.emit_feedback_into_scratch(now_ms);
+        (has_fb, single_is_inner)
     }
 
     fn tun_outcome(&self, has_fb: bool) -> Outcome<'_> {
@@ -1910,7 +1956,9 @@ impl DataPlane {
                 self.detector.on_seen(counter, now_ms);
 
                 // Feed the symbol to the FEC reassembler; continue until an object decodes.
-                let ciphertext = match self.transport.decode_borrowed(counter, &sym, class, now_ms)
+                let ciphertext = match self
+                    .transport
+                    .decode_zero_copy(counter, &sym, class, now_ms)
                 {
                     Some(ct) => ct,
                     None => {

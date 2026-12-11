@@ -204,42 +204,45 @@ fn process_outbound(batch: &mut Batch, work: &mut PipelineBatchWork) {
     OUTBOUND_FEC_ARENA.with(|arena_cell| {
         let mut fec_arena = arena_cell.borrow_mut();
         for item in work.outbound.drain(..) {
-            let inner: &[u8] = match item.clamped_syn.as_deref() {
-                Some(s) => s,
-                None => &batch.bufs[item.buf_idx][..item.pt_len],
-            };
-            let pt_len = inner.len();
+            let pt_len = item.clamped_syn.as_deref().map_or(item.pt_len, <[u8]>::len);
             let expected_ct_len = pt_len + 16;
             // Fast path: single-symbol, zero-repair packets bypass FecEncoder
-            // and seal directly into `wire_payload_scratch[12..]`, eliminating
-            // two full-packet copies per packet.
+            // and seal directly into the egress datagram buffer at offset 28
+            // (`[type:1][masked_header:15][wire_counter:8][ct_len:4][ct][tag:8]`),
+            // eliminating both the FecEncoder copy and the wire_payload_scratch copy.
             if item.repair == 0 && expected_ct_len <= usize::from(item.params.symbol_size) {
-                work.wire_payload_scratch.clear();
-                work.wire_payload_scratch
-                    .extend_from_slice(&item.wire_counter.to_be_bytes());
-                work.wire_payload_scratch
-                    .extend_from_slice(&(expected_ct_len as u32).to_be_bytes());
-                work.wire_payload_scratch.extend_from_slice(inner);
-                work.wire_payload_scratch.resize(12 + expected_ct_len, 0);
-                let Ok(ct_len) = item.cipher.seal_in_place(
-                    item.wire_counter,
-                    &mut work.wire_payload_scratch[12..],
-                    pt_len,
-                ) else {
+                let mut bytes = batch.egress_buf();
+                let inner: &[u8] = match item.clamped_syn.as_deref() {
+                    Some(s) => s,
+                    None => &batch.bufs[item.buf_idx][..item.pt_len],
+                };
+                bytes.clear();
+                let header_offset = 1;
+                let payload_offset = header_offset + yip_wire::HEADER_LEN;
+                let ct_offset = payload_offset + 12;
+                let total_len = ct_offset + expected_ct_len + yip_wire::TAG_LEN;
+                bytes.reserve(total_len.max(1500));
+                bytes.push(item.data_type);
+                bytes.resize(payload_offset, 0);
+                bytes.extend_from_slice(&item.wire_counter.to_be_bytes());
+                bytes.extend_from_slice(&(expected_ct_len as u32).to_be_bytes());
+                bytes.extend_from_slice(inner);
+                bytes.resize(ct_offset + expected_ct_len, 0);
+                let Ok(ct_len) =
+                    item.cipher
+                        .seal_in_place(item.wire_counter, &mut bytes[ct_offset..], pt_len)
+                else {
                     continue;
                 };
                 debug_assert_eq!(ct_len, expected_ct_len);
-                let mut bytes = batch.egress_buf();
-                bytes.clear();
-                bytes.reserve(1500);
-                bytes.push(item.data_type);
-                let frame = wire_glue::single_symbol_frame_ref(
+                item.codec.frame_in_place(
+                    &mut bytes,
+                    header_offset,
                     item.conn_tag,
                     item.object_id,
-                    item.class,
-                    &work.wire_payload_scratch[..12 + ct_len],
+                    [yip_transport::fec::CODEC_RS_V1, 0, 0, 0],
+                    wire_glue::class_to_flags(item.class),
                 );
-                item.codec.frame_ref_into(&frame, &mut bytes);
                 batch.egress.push(EgressDatagram {
                     fate: item.object_id,
                     dst: item.dst,
@@ -247,6 +250,10 @@ fn process_outbound(batch: &mut Batch, work: &mut PipelineBatchWork) {
                 });
                 continue;
             }
+            let inner: &[u8] = match item.clamped_syn.as_deref() {
+                Some(s) => s,
+                None => &batch.bufs[item.buf_idx][..item.pt_len],
+            };
             work.seal_scratch.clear();
             work.seal_scratch.extend_from_slice(inner);
             work.seal_scratch.resize(expected_ct_len, 0);

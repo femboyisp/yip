@@ -363,8 +363,8 @@ impl PeerManager {
         dg: &[u8],
         now_ms: u64,
     ) -> DispatchOut<'_> {
-        self.dispatch_opened(idx, src, |epochs| {
-            let out = epochs.inbound_open(dg, now_ms);
+        self.dispatch_opened(idx, src, |epochs, tun_buf| {
+            let out = epochs.inbound_open_into(dg, now_ms, tun_buf);
             epochs.count_failed_open(now_ms);
             out
         })
@@ -384,8 +384,10 @@ impl PeerManager {
         plaintext: &[u8],
         now_ms: u64,
     ) -> DispatchOut<'_> {
-        self.dispatch_opened(idx, src, |epochs| {
-            epochs.inbound_preopened_single_symbol(epoch, counter, class, plaintext, now_ms)
+        self.dispatch_opened(idx, src, |epochs, tun_buf| {
+            epochs.inbound_preopened_single_symbol_into(
+                epoch, counter, class, plaintext, now_ms, tun_buf,
+            )
         })
     }
 
@@ -398,8 +400,10 @@ impl PeerManager {
         let Some(idx) = self.index_of_pubkey(&msg.peer_pk) else {
             return DispatchOut::None;
         };
-        self.dispatch_opened(idx, msg.src, |epochs| {
-            epochs.inbound_shared_control(msg.conn_tag, msg.counter, &msg.payload, now_ms)
+        self.dispatch_opened(idx, msg.src, |epochs, tun_buf| {
+            let out =
+                epochs.inbound_shared_control(msg.conn_tag, msg.counter, &msg.payload, now_ms);
+            crate::epoch::EpochSet::from_owned_into(out, tun_buf)
         })
     }
 
@@ -456,13 +460,13 @@ impl PeerManager {
         }
     }
 
-    /// Run `open` on peer `idx`'s epochs and re-map its `EpochInbound` into a
+    /// Run `open` on peer `idx`'s epochs and re-map its `EpochInboundInto` into a
     /// `DispatchOut`.
     fn dispatch_opened(
         &mut self,
         idx: usize,
         src: SocketAddr,
-        open: impl FnOnce(&mut crate::epoch::EpochSet) -> crate::epoch::EpochInbound,
+        open: impl FnOnce(&mut crate::epoch::EpochSet, &mut Vec<u8>) -> crate::epoch::EpochInboundInto,
     ) -> DispatchOut<'_> {
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
             return DispatchOut::None;
@@ -470,14 +474,14 @@ impl PeerManager {
         let prev_rec = epochs.fec_recovered_count();
         let prev_arq = epochs.arq_retransmit_count();
         let prev_burst = epochs.fec_unrecoverable_count();
-        // `EpochInbound::Send`/`TunThenSend` carry the full `EgressDatagram`
+        // `EpochInboundInto::Send`/`TunInBufThenSend` carry the full `EgressDatagram`
         // (real `dst` + `fate`), so no reconstruction from
         // `self.peers[idx].endpoint` is needed — that placeholder is wrong
         // for relay-established peers (their `DataPlane::peer_addr` is a
         // `server_addr()` stand-in; `endpoint` may hold an unconfirmed
         // candidate or `None`).
         let prev_epoch = epochs.epoch();
-        let opened = open(epochs);
+        let opened = open(epochs, &mut self.tun_scratch);
         let desync = epochs.take_desync_rekey();
         let promoted_epoch = if epochs.epoch() != prev_epoch {
             let ep = epochs.epoch();
@@ -508,32 +512,32 @@ impl PeerManager {
             self.metrics.record_rekey();
             self.metrics.set_current_epoch(ep);
         }
-        if !matches!(opened, crate::epoch::EpochInbound::None) {
+        if !matches!(opened, crate::epoch::EpochInboundInto::None) {
             // Authenticated + non-replayed (M2 roaming) — safe to roam.
             self.relearn_endpoint(idx, src);
         }
         match opened {
-            crate::epoch::EpochInbound::None => {
+            crate::epoch::EpochInboundInto::None => {
                 self.metrics.record_drop(1);
                 DispatchOut::None
             }
-            crate::epoch::EpochInbound::Tun(buf) => {
-                if !self.verify_ingress_ipv4(idx, &buf) {
+            crate::epoch::EpochInboundInto::TunInBuf => {
+                if !self.verify_ingress_ipv4(idx, &self.tun_scratch) {
                     self.metrics.record_drop(1);
                     return DispatchOut::None;
                 }
-                self.peers[idx].rx_bytes += buf.len() as u64;
+                let len = self.tun_scratch.len() as u64;
+                self.peers[idx].rx_bytes += len;
                 self.peers[idx].rx_packets += 1;
-                self.metrics.record_rx(buf.len() as u64, 1);
-                self.tun_scratch = buf;
+                self.metrics.record_rx(len, 1);
                 DispatchOut::Tun(&self.tun_scratch)
             }
-            crate::epoch::EpochInbound::Send(dgs) => {
+            crate::epoch::EpochInboundInto::Send(dgs) => {
                 self.egress = dgs;
                 DispatchOut::Udp(&self.egress)
             }
-            crate::epoch::EpochInbound::TunThenSend(buf, dgs) => {
-                if !self.verify_ingress_ipv4(idx, &buf) {
+            crate::epoch::EpochInboundInto::TunInBufThenSend(dgs) => {
+                if !self.verify_ingress_ipv4(idx, &self.tun_scratch) {
                     self.metrics.record_drop(1);
                     self.egress = dgs;
                     return if self.egress.is_empty() {
@@ -542,14 +546,14 @@ impl PeerManager {
                         DispatchOut::Udp(&self.egress)
                     };
                 }
-                self.peers[idx].rx_bytes += buf.len() as u64;
+                let len = self.tun_scratch.len() as u64;
+                self.peers[idx].rx_bytes += len;
                 self.peers[idx].rx_packets += 1;
-                self.metrics.record_rx(buf.len() as u64, 1);
-                self.tun_scratch = buf;
+                self.metrics.record_rx(len, 1);
                 self.egress = dgs;
                 DispatchOut::Both(&self.tun_scratch, &self.egress)
             }
-            crate::epoch::EpochInbound::TunBatch(batch) => {
+            crate::epoch::EpochInboundInto::TunBatch(batch) => {
                 let batch = self.filter_ingress_batch(idx, batch);
                 if batch.is_empty() {
                     return DispatchOut::None;
@@ -561,7 +565,7 @@ impl PeerManager {
                 self.tun_batch_scratch = batch;
                 DispatchOut::TunBatch(&self.tun_batch_scratch)
             }
-            crate::epoch::EpochInbound::TunBatchThenSend(batch, dgs) => {
+            crate::epoch::EpochInboundInto::TunBatchThenSend(batch, dgs) => {
                 let batch = self.filter_ingress_batch(idx, batch);
                 if batch.is_empty() {
                     self.egress = dgs;

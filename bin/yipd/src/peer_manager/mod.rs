@@ -70,6 +70,7 @@
 //! before any side effect, so trying the wrong peer just yields
 //! `Outcome::None`, never corrupted state.
 
+use rustc_hash::FxHashMap;
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -442,7 +443,7 @@ pub struct PeerManager {
     by_tag: yip_transport::counter_map::CounterMap<usize>,
     /// `node_addr -> peers index`, populated at construction (addresses are
     /// derived from each peer's configured public key and never change).
-    by_addr: HashMap<Ipv6Addr, usize>,
+    by_addr: FxHashMap<Ipv6Addr, usize>,
     /// Optional local mesh IPv4 address/prefix (`[node] ipv4` or cert `TAG_NODE_IPV4`).
     local_ipv4: Option<(Ipv4Addr, u8)>,
     /// IPv4 L3 routing table (static `[[peer]] allowed_ips` + verified cert
@@ -450,12 +451,12 @@ pub struct PeerManager {
     route_table_v4: routing::RouteTableV4,
     /// `node_id -> peers index`, populated at construction. Used to demux
     /// `RdvEvent`s (which are keyed by rendezvous node id) back to a peer.
-    by_node: HashMap<NodeId, usize>,
+    by_node: FxHashMap<NodeId, usize>,
     /// Endpoint → indices of the peers whose `endpoint` it is (relay peers
     /// share the rendezvous server's address). Kept current by
     /// [`set_endpoint`](Self::set_endpoint) and rebuilt when indices shift;
     /// lookups re-validate, so a stale entry can only miss.
-    endpoint_index: HashMap<SocketAddr, Vec<usize>>,
+    endpoint_index: FxHashMap<SocketAddr, Vec<usize>>,
     /// Parallel to `peers`: `now_ms` before which an idle established peer
     /// needs no tick (0 = tick on every pass). Kept in its own small array so
     /// a pass skips idle peers without touching their `Peer` (see
@@ -716,9 +717,9 @@ impl PeerManager {
     ) -> Self {
         let has_rendezvous = rendezvous.is_some();
         let mut peers = Vec::with_capacity(peers_cfg.len());
-        let mut by_addr = HashMap::with_capacity(peers_cfg.len());
-        let mut by_node = HashMap::with_capacity(peers_cfg.len());
-        let mut endpoint_index: HashMap<SocketAddr, Vec<usize>> = HashMap::new();
+        let mut by_addr = FxHashMap::with_capacity_and_hasher(peers_cfg.len(), Default::default());
+        let mut by_node = FxHashMap::with_capacity_and_hasher(peers_cfg.len(), Default::default());
+        let mut endpoint_index: FxHashMap<SocketAddr, Vec<usize>> = FxHashMap::default();
         for (i, p) in peers_cfg.iter().enumerate() {
             let addr = node_addr(&p.public_key);
             by_addr.insert(addr, i);
