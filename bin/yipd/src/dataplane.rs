@@ -650,15 +650,24 @@ fn frame_symbols_with_class_into(
         dg.fate = sym.object_id;
         dg.dst = peer_addr;
         dg.bytes.clear();
+        let header_offset = 1;
+        let payload_offset = header_offset + yip_wire::HEADER_LEN;
+        dg.bytes
+            .reserve(payload_offset + 12 + sym.data.len() + yip_wire::TAG_LEN);
         dg.bytes.push(data_type as u8);
-        let frame = wire_glue::symbol_to_frame_into(
+        dg.bytes.resize(payload_offset, 0);
+        dg.bytes.extend_from_slice(&wire_counter.to_be_bytes());
+        dg.bytes.extend_from_slice(&sym.object_size.to_be_bytes());
+        dg.bytes.extend_from_slice(&sym.data);
+        codec.frame_in_place(
+            &mut dg.bytes,
+            header_offset,
             conn_tag,
-            sym,
-            wire_counter,
-            class,
-            wire_payload_scratch,
+            sym.object_id,
+            sym.payload_id,
+            wire_glue::class_to_flags(class),
         );
-        codec.frame_ref_into(&frame, &mut dg.bytes);
+        let _ = &wire_payload_scratch;
         out.push(dg);
     }
 }
@@ -1766,13 +1775,13 @@ impl DataPlane {
 
     /// Deliver a single-symbol (`K == 1`) data packet that was already
     /// deframed and AEAD-opened on a pipeline worker thread.
-    pub fn on_preopened_single_symbol(
-        &mut self,
+    pub fn on_preopened_single_symbol<'a>(
+        &'a mut self,
         counter: u64,
         class: FlowClass,
-        plaintext: &[u8],
+        plaintext: &'a [u8],
         now_ms: u64,
-    ) -> Outcome<'_> {
+    ) -> Outcome<'a> {
         self.last_open = None;
         self.step_keys(now_ms);
         if !self.session.try_commit_replay(counter) {
@@ -1781,13 +1790,30 @@ impl DataPlane {
         self.record_open(&Opened::Current);
         self.detector.on_seen(counter, now_ms);
         self.detector.on_delivered(counter);
-        let has_fb = self.process_opened_plaintext_slice(plaintext, class, now_ms);
+        let (has_fb, single_is_inner) =
+            self.process_opened_plaintext_slice(plaintext, class, now_ms);
+        if single_is_inner {
+            return if has_fb {
+                Outcome::TunWriteThenSend(plaintext, &self.tick_scratch)
+            } else {
+                Outcome::TunWrite(plaintext)
+            };
+        }
         self.tun_outcome(has_fb)
     }
 
     fn deliver_opened_plaintext(&mut self, class: FlowClass, now_ms: u64) -> Outcome<'_> {
         let mut scratch = std::mem::take(&mut self.inner_scratch);
-        let has_fb = self.process_opened_plaintext_slice(&scratch, class, now_ms);
+        let (has_fb, single_is_inner) =
+            self.process_opened_plaintext_slice(&scratch, class, now_ms);
+        if single_is_inner {
+            self.inner_scratch = scratch;
+            return if has_fb {
+                Outcome::TunWriteThenSend(&self.inner_scratch, &self.tick_scratch)
+            } else {
+                Outcome::TunWrite(&self.inner_scratch)
+            };
+        }
         scratch.clear();
         self.inner_scratch = scratch;
         self.tun_outcome(has_fb)
@@ -1798,7 +1824,7 @@ impl DataPlane {
         inner: &[u8],
         class: FlowClass,
         now_ms: u64,
-    ) -> bool {
+    ) -> (bool, bool) {
         if !inner.is_empty() {
             self.last_traffic_ms = now_ms;
             self.note_data();
@@ -1814,29 +1840,46 @@ impl DataPlane {
 
         self.refresh_reorder_hold();
         self.tun_drained_count = 0;
-        warm_drained(&mut self.tun_drained);
-        let l2 = self.l2;
-        let tun_drained = &mut self.tun_drained;
-        let tun_drained_count = &mut self.tun_drained_count;
-        let mut emit = |pkt: &[u8]| {
-            if *tun_drained_count < tun_drained.len() {
-                tun_drained[*tun_drained_count].clear();
-                tun_drained[*tun_drained_count].extend_from_slice(pkt);
-            } else {
-                tun_drained.push(pkt.to_vec());
-            }
-            *tun_drained_count += 1;
-        };
+        let mut single_is_inner = false;
         if self.reorder_passthrough {
-            emit(inner);
+            single_is_inner = true;
+            self.tun_drained_count = 1;
         } else {
+            warm_drained(&mut self.tun_drained);
+            let l2 = self.l2;
+            let tun_drained = &mut self.tun_drained;
+            let tun_drained_count = &mut self.tun_drained_count;
+            let emit = |pkt: &[u8]| {
+                if *tun_drained_count == 0 && std::ptr::eq(pkt, inner) {
+                    single_is_inner = true;
+                    *tun_drained_count = 1;
+                    return;
+                }
+                if single_is_inner {
+                    if !tun_drained.is_empty() {
+                        tun_drained[0].clear();
+                        tun_drained[0].extend_from_slice(inner);
+                    } else {
+                        tun_drained.push(inner.to_vec());
+                    }
+                    single_is_inner = false;
+                }
+                if *tun_drained_count < tun_drained.len() {
+                    tun_drained[*tun_drained_count].clear();
+                    tun_drained[*tun_drained_count].extend_from_slice(pkt);
+                } else {
+                    tun_drained.push(pkt.to_vec());
+                }
+                *tun_drained_count += 1;
+            };
             self.reorder_buffer.process(inner, l2, now_ms, emit);
         }
 
-        (class == FlowClass::Bulk || class == FlowClass::Default)
+        let has_fb = (class == FlowClass::Bulk || class == FlowClass::Default)
             && now_ms.saturating_sub(self.last_feedback_ms) >= self.gap_feedback_interval_ms
             && self.detector.has_expired_pending(now_ms)
-            && self.emit_feedback_into_scratch(now_ms)
+            && self.emit_feedback_into_scratch(now_ms);
+        (has_fb, single_is_inner)
     }
 
     fn tun_outcome(&self, has_fb: bool) -> Outcome<'_> {
@@ -1910,7 +1953,9 @@ impl DataPlane {
                 self.detector.on_seen(counter, now_ms);
 
                 // Feed the symbol to the FEC reassembler; continue until an object decodes.
-                let ciphertext = match self.transport.decode_borrowed(counter, &sym, class, now_ms)
+                let ciphertext = match self
+                    .transport
+                    .decode_zero_copy(counter, &sym, class, now_ms)
                 {
                     Some(ct) => ct,
                     None => {
@@ -6109,5 +6154,71 @@ mod tests {
             ),
             "Bulk must emit gap feedback when pending gap expired"
         );
+    }
+
+    #[test]
+    fn reorder_buffer_in_order_gap_fill_and_deadline_drain_preserve_packets() {
+        const CREATED: u64 = 1_000;
+        let (_a, mut b) = ratcheting_pair(CREATED);
+        b.reorder_passthrough = false;
+
+        let mk_tcp = |seq: u32, fill: u8, payload_len: usize| -> Vec<u8> {
+            let total = u16::try_from(40 + payload_len).unwrap();
+            let mut p = vec![0x45, 0];
+            p.extend_from_slice(&total.to_be_bytes());
+            p.extend_from_slice(&[0, 0, 0x40, 0, 64, 6, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]);
+            p.extend_from_slice(&12345u16.to_be_bytes());
+            p.extend_from_slice(&443u16.to_be_bytes());
+            p.extend_from_slice(&seq.to_be_bytes());
+            p.extend_from_slice(&1u32.to_be_bytes());
+            p.extend_from_slice(&[0x50, 0x18, 0xff, 0xff, 0, 0, 0, 0]);
+            p.resize(usize::from(total), fill);
+            p
+        };
+
+        // 1. In-order initial segment -> fast-path single_is_inner Outcome::TunWrite.
+        let seg1 = mk_tcp(100, 0x11, 20);
+        match b.on_preopened_single_symbol(0, FlowClass::Bulk, &seg1, CREATED) {
+            Outcome::TunWrite(out) => {
+                assert!(std::ptr::eq(out, seg1.as_slice()));
+                assert_eq!(out, seg1.as_slice());
+            }
+            _ => panic!("expected TunWrite for seg1"),
+        }
+
+        // 2. Out-of-order segment (gap at 120..140) -> held, Outcome::None.
+        let seg3 = mk_tcp(140, 0x33, 30);
+        assert!(matches!(
+            b.on_preopened_single_symbol(2, FlowClass::Bulk, &seg3, CREATED + 1),
+            Outcome::None
+        ));
+
+        // 3. Gap-filling segment (different length from seg3) -> drains [seg2, seg3].
+        let seg2 = mk_tcp(120, 0x22, 20);
+        match b.on_preopened_single_symbol(1, FlowClass::Bulk, &seg2, CREATED + 2) {
+            Outcome::TunWriteBatch(batch) | Outcome::TunWriteBatchThenSend(batch, _) => {
+                assert_eq!(batch.len(), 2);
+                assert_eq!(batch[0], seg2);
+                assert_eq!(batch[1], seg3);
+            }
+            _ => panic!("expected TunWriteBatch for [seg2, seg3]"),
+        }
+
+        // 4. Out-of-order segment of same length as a later arrival, drained on deadline:
+        //    ensures `emit(held)` does not alias `inner` when ptr != inner.
+        let held = mk_tcp(190, 0x44, 20); // gap at 170..190
+        assert!(matches!(
+            b.on_preopened_single_symbol(4, FlowClass::Bulk, &held, CREATED + 10),
+            Outcome::None
+        ));
+        let later_same_len = mk_tcp(210, 0x55, 20); // arrives past reorder hold deadline
+        match b.on_preopened_single_symbol(5, FlowClass::Bulk, &later_same_len, CREATED + 5_000) {
+            Outcome::TunWriteBatch(batch) | Outcome::TunWriteBatchThenSend(batch, _) => {
+                assert_eq!(batch.len(), 2);
+                assert_eq!(batch[0], held);
+                assert_eq!(batch[1], later_same_len);
+            }
+            _ => panic!("expected TunWriteBatch for [held, later_same_len]"),
+        }
     }
 }

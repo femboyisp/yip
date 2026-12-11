@@ -65,7 +65,6 @@ pub use reorder::{
     MAX_FLOW_REORDER_SLOTS, MAX_SLOT_PACKET_LEN,
 };
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 /// Latency/reliability class assigned to a flow by the classifier.
@@ -143,7 +142,7 @@ pub struct Transport {
     classifier: Classifier,
     encoder: FecEncoder,
     controllers: [AdaptiveController; 4],
-    reassemblers: HashMap<u8, FecReassembler>,
+    reassemblers: [Option<FecReassembler>; 4],
     /// Reed–Solomon symbol size applied to every class's [`FlowParams`], overriding
     /// the per-class default from `FlowClass::params()`. Raw/obf mode passes
     /// `1200` (byte-identical to the pre-3c.1 hardcode); QUIC mode (Tasks 4/5)
@@ -178,7 +177,7 @@ impl Transport {
             classifier: Classifier::new(rules),
             encoder: FecEncoder::new(),
             controllers: Self::default_controllers(),
-            reassemblers: HashMap::new(),
+            reassemblers: [None, None, None, None],
             symbol_size,
             now_ms: 0,
             handshake: false,
@@ -206,7 +205,7 @@ impl Transport {
     /// Dynamically update the active symbol size for future encodes and reassembly.
     pub fn set_symbol_size(&mut self, symbol_size: u16) {
         self.symbol_size = symbol_size;
-        for re in self.reassemblers.values_mut() {
+        for re in self.reassemblers.iter_mut().flatten() {
             re.set_symbol_size(symbol_size);
         }
     }
@@ -366,11 +365,10 @@ impl Transport {
         now_ms: u64,
     ) -> Option<Vec<u8>> {
         let params = self.params_for(class);
-        let idx = u8::try_from(class_index(class)).expect("4 classes");
+        let idx = class_index(class);
         let deadline_ms = params.deadline.as_millis() as u64;
-        self.reassemblers
-            .entry(idx)
-            .or_insert_with(|| FecReassembler::new(params.symbol_size, 256))
+        self.reassemblers[idx]
+            .get_or_insert_with(|| FecReassembler::new(params.symbol_size, 256))
             .push(object_key, symbol, now_ms, deadline_ms)
     }
 
@@ -384,12 +382,29 @@ impl Transport {
         now_ms: u64,
     ) -> Option<&[u8]> {
         let params = self.params_for(class);
-        let idx = u8::try_from(class_index(class)).expect("4 classes");
+        let idx = class_index(class);
         let deadline_ms = params.deadline.as_millis() as u64;
-        self.reassemblers
-            .entry(idx)
-            .or_insert_with(|| FecReassembler::new(params.symbol_size, 256))
+        self.reassemblers[idx]
+            .get_or_insert_with(|| FecReassembler::new(params.symbol_size, 256))
             .push_borrowed(object_key, symbol, now_ms, deadline_ms)
+    }
+
+    /// Feed a received symbol into the FEC reassembler for `class`, borrowing
+    /// `symbol.data` directly with zero copies and zero heap allocations for
+    /// single-symbol (`K == 1`) source objects.
+    pub fn decode_zero_copy<'a>(
+        &'a mut self,
+        object_key: u64,
+        symbol: &'a Symbol,
+        class: FlowClass,
+        now_ms: u64,
+    ) -> Option<&'a [u8]> {
+        let params = self.params_for(class);
+        let idx = class_index(class);
+        let deadline_ms = params.deadline.as_millis() as u64;
+        self.reassemblers[idx]
+            .get_or_insert_with(|| FecReassembler::new(params.symbol_size, 256))
+            .push_zero_copy(object_key, symbol, now_ms, deadline_ms)
     }
 
     /// Update the classifier flow table with an observed decrypted ingress packet.
@@ -475,7 +490,8 @@ impl Transport {
     /// Total number of objects reconstructed via repair/parity shards across all classes.
     pub fn fec_recovered_count(&self) -> u64 {
         self.reassemblers
-            .values()
+            .iter()
+            .flatten()
             .map(|r| r.recovered_count())
             .sum()
     }
@@ -483,7 +499,8 @@ impl Transport {
     /// Total number of objects dropped due to expiration or capacity eviction before decoding.
     pub fn fec_unrecoverable_count(&self) -> u64 {
         self.reassemblers
-            .values()
+            .iter()
+            .flatten()
             .map(|r| r.unrecoverable_count())
             .sum()
     }
@@ -509,6 +526,23 @@ mod tests {
     /// TCP's retransmission timeout leaves it crawling (#312). While the link
     /// shows loss they go out three times; later packets and clean links are
     /// unaffected.
+    #[test]
+    fn decode_zero_copy_borrows_k1_and_dedupes() {
+        let mut tx = Transport::new(vec![], 1200);
+        let mut rx = Transport::new(vec![], 1200);
+        let payload = vec![0x7Cu8; 300];
+        let syms = tx.encode_scratch_with_class(&payload, FlowClass::Default);
+        let sym = syms[0].clone();
+        let out = rx
+            .decode_zero_copy(1, &sym, FlowClass::Default, 10)
+            .expect("single symbol decodes");
+        assert!(std::ptr::eq(out.as_ptr(), sym.data.as_ptr()));
+        assert_eq!(out, payload.as_slice());
+        assert!(rx
+            .decode_zero_copy(1, &sym, FlowClass::Default, 11)
+            .is_none());
+    }
+
     #[test]
     fn young_tcp_connections_get_copies_while_the_link_is_lossy() {
         let data = tcp_with_flags(0x18, 37);

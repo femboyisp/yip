@@ -95,6 +95,20 @@ pub struct EpochSet {
     pub(crate) epoch: u64,
 }
 
+/// Result of opening an inbound datagram into a caller-provided reusable
+/// `tun_buf`, avoiding a per-packet `Vec` heap allocation and free on the
+/// common single-packet TUN delivery path.
+pub enum EpochInboundInto {
+    None,
+    /// Single TUN packet written into the caller's `tun_buf`.
+    TunInBuf,
+    Send(Vec<EgressDatagram>),
+    /// Single TUN packet written into `tun_buf`, plus egress datagrams.
+    TunInBufThenSend(Vec<EgressDatagram>),
+    TunBatch(Vec<Vec<u8>>),
+    TunBatchThenSend(Vec<Vec<u8>>, Vec<EgressDatagram>),
+}
+
 impl EpochSet {
     pub fn new(mut current: Box<DataPlane>, now_ms: u64) -> Self {
         current.set_created_ms(now_ms);
@@ -264,6 +278,48 @@ impl EpochSet {
         }
     }
 
+    fn own_into(outcome: Outcome<'_>, tun_buf: &mut Vec<u8>) -> EpochInboundInto {
+        match outcome {
+            Outcome::None => EpochInboundInto::None,
+            Outcome::TunWrite(b) => {
+                tun_buf.clear();
+                tun_buf.extend_from_slice(b);
+                EpochInboundInto::TunInBuf
+            }
+            Outcome::Send(pkts) => EpochInboundInto::Send(pkts.to_vec()),
+            Outcome::TunWriteThenSend(b, pkts) => {
+                tun_buf.clear();
+                tun_buf.extend_from_slice(b);
+                EpochInboundInto::TunInBufThenSend(pkts.to_vec())
+            }
+            Outcome::TunWriteBatch(batch) => EpochInboundInto::TunBatch(batch.to_vec()),
+            Outcome::TunWriteBatchThenSend(batch, pkts) => {
+                EpochInboundInto::TunBatchThenSend(batch.to_vec(), pkts.to_vec())
+            }
+        }
+    }
+
+    pub fn from_owned_into(out: EpochInbound, tun_buf: &mut Vec<u8>) -> EpochInboundInto {
+        match out {
+            EpochInbound::None => EpochInboundInto::None,
+            EpochInbound::Tun(b) => {
+                tun_buf.clear();
+                tun_buf.extend_from_slice(&b);
+                EpochInboundInto::TunInBuf
+            }
+            EpochInbound::Send(pkts) => EpochInboundInto::Send(pkts),
+            EpochInbound::TunThenSend(b, pkts) => {
+                tun_buf.clear();
+                tun_buf.extend_from_slice(&b);
+                EpochInboundInto::TunInBufThenSend(pkts)
+            }
+            EpochInbound::TunBatch(batch) => EpochInboundInto::TunBatch(batch),
+            EpochInbound::TunBatchThenSend(batch, pkts) => {
+                EpochInboundInto::TunBatchThenSend(batch, pkts)
+            }
+        }
+    }
+
     /// Drain any pending decoded packets across active epochs into `out`.
     pub fn drain_tun(&mut self, out: &mut Vec<Vec<u8>>) {
         self.current.drain_tun(out);
@@ -306,6 +362,64 @@ impl EpochSet {
             }
         }
         EpochInbound::None
+    }
+
+    /// Zero-allocation variant of [`Self::inbound_preopened_single_symbol`] that
+    /// writes a single TUN packet into `tun_buf` on the steady-state current-epoch path.
+    pub fn inbound_preopened_single_symbol_into(
+        &mut self,
+        epoch: u64,
+        counter: u64,
+        class: yip_transport::FlowClass,
+        plaintext: &[u8],
+        now_ms: u64,
+        tun_buf: &mut Vec<u8>,
+    ) -> EpochInboundInto {
+        if self.epoch == epoch {
+            return Self::own_into(
+                self.current
+                    .on_preopened_single_symbol(counter, class, plaintext, now_ms),
+                tun_buf,
+            );
+        }
+        Self::from_owned_into(
+            self.inbound_preopened_single_symbol(epoch, counter, class, plaintext, now_ms),
+            tun_buf,
+        )
+    }
+
+    /// Zero-allocation variant of [`Self::inbound_open`] that writes a single
+    /// TUN packet into `tun_buf` on the steady-state current-epoch path.
+    pub fn inbound_open_into(
+        &mut self,
+        dg: &[u8],
+        now_ms: u64,
+        tun_buf: &mut Vec<u8>,
+    ) -> EpochInboundInto {
+        let out = Self::own_into(self.current.on_udp_datagram(dg, now_ms), tun_buf);
+        if !matches!(out, EpochInboundInto::None) {
+            return out;
+        }
+        if self.next.is_some() {
+            let out = Self::own(
+                self.next
+                    .as_mut()
+                    .expect("checked is_some")
+                    .dp
+                    .on_udp_datagram(dg, now_ms),
+            );
+            if !matches!(out, EpochInbound::None) {
+                self.promote_next(now_ms);
+                return Self::from_owned_into(self.reorder_through_current(out, now_ms), tun_buf);
+            }
+        }
+        if let Some(prev) = self.previous.as_mut() {
+            let out = Self::own(prev.on_udp_datagram(dg, now_ms));
+            let waiting = prev.has_outstanding_repairs();
+            self.current.set_held_for_previous(waiting);
+            return Self::from_owned_into(self.reorder_through_current(out, now_ms), tun_buf);
+        }
+        EpochInboundInto::None
     }
 
     pub fn inbound_open(&mut self, dg: &[u8], now_ms: u64) -> EpochInbound {
@@ -1691,5 +1805,46 @@ mod tests {
             ),
             EpochInbound::None
         ));
+    }
+
+    #[test]
+    fn inbound_open_into_and_preopened_into_reuse_tun_buf() {
+        let (mut peer, us) = epoch_pair();
+        let mut set = EpochSet::new(us, 0);
+        let mut tun_buf = Vec::with_capacity(2048);
+        let initial_ptr = tun_buf.as_ptr();
+
+        // Steady-state inbound_open_into writes directly into tun_buf without reallocating.
+        let inner = vec![0x60u8; 64];
+        let dgs = peer.on_tun_packet(&inner, 10);
+        let res = set.inbound_open_into(&dgs[0].bytes, 10, &mut tun_buf);
+        assert!(matches!(res, EpochInboundInto::TunInBuf));
+        assert_eq!(tun_buf, inner);
+        assert_eq!(tun_buf.as_ptr(), initial_ptr);
+
+        // Steady-state inbound_preopened_single_symbol_into also reuses tun_buf.
+        let inner2 = vec![0x61u8; 80];
+        let res2 = set.inbound_preopened_single_symbol_into(
+            1,
+            5,
+            yip_transport::FlowClass::Default,
+            &inner2,
+            11,
+            &mut tun_buf,
+        );
+        assert!(matches!(res2, EpochInboundInto::TunInBuf));
+        assert_eq!(tun_buf, inner2);
+        assert_eq!(tun_buf.as_ptr(), initial_ptr);
+
+        // Stale epoch 0 must be rejected (kills `== -> !=` on `self.epoch == epoch`).
+        let res_stale = set.inbound_preopened_single_symbol_into(
+            0,
+            6,
+            yip_transport::FlowClass::Default,
+            &inner2,
+            12,
+            &mut tun_buf,
+        );
+        assert!(matches!(res_stale, EpochInboundInto::None));
     }
 }

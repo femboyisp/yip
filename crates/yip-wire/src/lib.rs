@@ -203,6 +203,33 @@ impl Codec {
         })
     }
 
+    /// Serialize and header-protect a payload already written into `out` starting
+    /// at `header_offset + HEADER_LEN`.
+    ///
+    /// Callers reserve `HEADER_LEN` zero/placeholder bytes at `out[header_offset..header_offset + HEADER_LEN]`
+    /// followed by the frame payload in `out[header_offset + HEADER_LEN..]`. This method
+    /// computes the auth tag and header mask in place, writes the masked header into
+    /// `out[header_offset..header_offset + HEADER_LEN]`, and appends the 8-byte tag,
+    /// avoiding an extra full-packet copy.
+    pub fn frame_in_place(
+        &self,
+        out: &mut Vec<u8>,
+        header_offset: usize,
+        conn_tag: u64,
+        object_id: u16,
+        payload_id: [u8; 4],
+        flags: u8,
+    ) {
+        debug_assert!(out.len() >= header_offset + HEADER_LEN);
+        let mut header = write_header_fields(conn_tag, object_id, payload_id, flags);
+        let payload = &out[header_offset + HEADER_LEN..];
+        let tag = auth_tag(&self.auth_key, &header, payload);
+        let mask = header_mask(&self.hp_key, &tag);
+        xor_in_place(&mut header, &mask);
+        out[header_offset..header_offset + HEADER_LEN].copy_from_slice(&header);
+        out.extend_from_slice(&tag);
+    }
+
     /// Serialize and header-protect a borrowed [`FrameRef`] into `out`.
     pub fn frame_ref_into(&self, frame: &FrameRef<'_>, out: &mut Vec<u8>) {
         let header = write_header_fields(
@@ -383,6 +410,41 @@ mod tests {
             frame,
             "exact-MIN_FRAME datagram must be accepted"
         );
+    }
+
+    #[test]
+    fn codec_frame_in_place_matches_frame_ref_into() {
+        let codec = Codec::new([0x11u8; 16], [0x22u8; 16]);
+        let payload = b"zero-copy wire framing payload 0123456789";
+        let frame_ref = FrameRef {
+            conn_tag: 0x0102_0304_0506_0708,
+            object_id: 99,
+            payload_id: [1, 0, 0, 0],
+            flags: 2,
+            payload,
+        };
+
+        for prefix in [&[][..], &[0x01u8][..]] {
+            let mut expected = prefix.to_vec();
+            codec.frame_ref_into(&frame_ref, &mut expected);
+
+            let mut actual = prefix.to_vec();
+            let header_offset = actual.len();
+            actual.resize(header_offset + HEADER_LEN, 0);
+            actual.extend_from_slice(payload);
+            codec.frame_in_place(
+                &mut actual,
+                header_offset,
+                frame_ref.conn_tag,
+                frame_ref.object_id,
+                frame_ref.payload_id,
+                frame_ref.flags,
+            );
+
+            assert_eq!(actual, expected);
+            let parsed = codec.deframe_borrowed(&actual[header_offset..]).unwrap();
+            assert_eq!(parsed, frame_ref);
+        }
     }
 
     #[test]

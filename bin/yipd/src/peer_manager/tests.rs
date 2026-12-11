@@ -5964,3 +5964,35 @@ fn prepare_outbound_batch_guards_and_counters() {
         "non-empty scheduled_egress must prevent offload"
     );
 }
+
+#[test]
+fn dispatch_opened_tracks_rx_bytes_and_packets_on_tun_and_both() {
+    let (mut b, _tag, ep_a) = pm_with_established_peer([1u8; 32], [2u8; 32], 1_000);
+
+    // 1. Normal single-packet TunInBuf delivery increments rx_bytes and rx_packets.
+    let p0 = vec![0x60u8; 64];
+    assert!(matches!(
+        b.dispatch_preopened(0, ep_a, 1, 0, yip_transport::FlowClass::Bulk, &p0, 1_010),
+        DispatchOut::Tun(_)
+    ));
+    assert_eq!(b.peers[0].rx_bytes, 64);
+    assert_eq!(b.peers[0].rx_packets, 1);
+
+    // 2. Create a gap (counter 2 seen -> counter 1 missing) and then deliver counter 3
+    //    past the gap-feedback hold so `dispatch_opened` hits `TunInBufThenSend`.
+    let p2 = vec![0x60u8; 40];
+    assert!(matches!(
+        b.dispatch_preopened(0, ep_a, 1, 2, yip_transport::FlowClass::Bulk, &p2, 1_011),
+        DispatchOut::Tun(_)
+    ));
+    assert_eq!(b.peers[0].rx_bytes, 104);
+    assert_eq!(b.peers[0].rx_packets, 2);
+
+    let p3 = vec![0x60u8; 50];
+    assert!(matches!(
+        b.dispatch_preopened(0, ep_a, 1, 3, yip_transport::FlowClass::Bulk, &p3, 6_000),
+        DispatchOut::Both(_, _)
+    ));
+    assert_eq!(b.peers[0].rx_bytes, 154);
+    assert_eq!(b.peers[0].rx_packets, 3);
+}
