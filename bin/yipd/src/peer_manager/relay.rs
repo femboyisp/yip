@@ -79,7 +79,9 @@ impl PeerManager {
                                 (Some(_), Some(r)) => {
                                     self.peers[idx].path.on_peer_candidate(addr, now_ms);
                                     for ep in r.endpoints.iter().rev() {
-                                        self.peers[idx].path.on_peer_candidate(*ep, now_ms);
+                                        if !ep.ip().is_unspecified() && ep.port() != 0 {
+                                            self.peers[idx].path.on_peer_candidate(*ep, now_ms);
+                                        }
                                     }
                                 }
                                 _ => {
@@ -1576,6 +1578,63 @@ mod tests {
             !out.iter().any(|d| d.dst == reflexive),
             "probe Init must not be sent toward reflexive address when signed endpoint is present"
         );
+    }
+
+    #[test]
+    fn peer_candidate_ignores_unspecified_and_zero_port_signed_endpoints() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let peer = PeerConfig {
+            public_key: peer_kp.public,
+            endpoint: None,
+            alias: None,
+            kem: None,
+            pq_public_key: None,
+        };
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _sent) = pm_with_mock_rdv_and_membership(&local, &[peer], membership);
+
+        let unspec_v4: SocketAddr = "0.0.0.0:443".parse().unwrap();
+        let unspec_v6: SocketAddr = "[::]:443".parse().unwrap();
+        let zero_port: SocketAddr = "198.51.100.10:0".parse().unwrap();
+        let reflexive: SocketAddr = "203.0.113.50:50000".parse().unwrap();
+        let valid_rec = mk_record(
+            &ca,
+            56,
+            peer_kp.public,
+            vec![unspec_v4, unspec_v6, zero_port],
+            1,
+        );
+        let mut buf = Vec::new();
+        yip_rendezvous::encode(
+            &yip_rendezvous::Message::PeerInfo {
+                node: node_id(&peer_kp.public),
+                reflexive,
+                record: Some(valid_rec),
+            },
+            &mut buf,
+        );
+        let out = pm.on_udp(mock_server(), &buf, 0);
+        assert!(matches!(out, DispatchOut::None));
+        assert_eq!(
+            pm.peers[0].path.candidate(),
+            Some(reflexive),
+            "unspecified and port-0 signed endpoints must not shadow the reflexive address"
+        );
+
+        // admit_member must also drop unspecified / port-0 endpoints while keeping valid ones.
+        let before = pm.peers.len();
+        let gossip_kp = generate_keypair();
+        pm.admit_member(gossip_kp.public, vec![unspec_v4, unspec_v6, zero_port], 10);
+        assert_eq!(pm.peers.len(), before + 1);
+        assert_eq!(pm.peers[before].endpoint, None);
+
+        let gossip_kp2 = generate_keypair();
+        let valid_ep: SocketAddr = "198.51.100.12:443".parse().unwrap();
+        pm.admit_member(gossip_kp2.public, vec![unspec_v4, valid_ep], 11);
+        assert_eq!(pm.peers.len(), before + 2);
+        assert_eq!(pm.peers[before + 1].endpoint, Some(valid_ep));
     }
 
     /// #102: in mesh mode, `PunchTo` for an unknown/unrecognized node must not emit

@@ -56,11 +56,15 @@ emit_signed_node_cfg() {
     echo "$CA_PRIV" | "$YIPCA" sign-cert \
         --member "$member_pub" --member-sign "$signpub" \
         --network "$NETWORK_ID" --days 30 --pq-key "$pq_pub" > "$cert_path"
+    # Pin `shards=1` so 1-peer `poll`/`uring` netns tests that load `cert`/`roots`
+    # only for CA-signed rendezvous actually exercise PollDriver/UringDriver rather
+    # than triggering `shards=auto` multi-shard epoll (`SO_REUSEPORT` SPSC hops).
     cat <<EOF
 ca_public=${CA_PUB}
 member_sign_private=${signpriv}
 network_id=${NETWORK_ID}
 cert=${cert_path}
 roots=${ROOTS_FILE}
+shards=1
 EOF
 }
