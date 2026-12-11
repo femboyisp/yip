@@ -1850,10 +1850,7 @@ impl DataPlane {
             let tun_drained = &mut self.tun_drained;
             let tun_drained_count = &mut self.tun_drained_count;
             let emit = |pkt: &[u8]| {
-                if *tun_drained_count == 0
-                    && std::ptr::eq(pkt.as_ptr(), inner.as_ptr())
-                    && pkt.len() == inner.len()
-                {
+                if *tun_drained_count == 0 && std::ptr::eq(pkt, inner) {
                     single_is_inner = true;
                     *tun_drained_count = 1;
                     return;
@@ -6182,7 +6179,10 @@ mod tests {
         // 1. In-order initial segment -> fast-path single_is_inner Outcome::TunWrite.
         let seg1 = mk_tcp(100, 0x11, 20);
         match b.on_preopened_single_symbol(0, FlowClass::Bulk, &seg1, CREATED) {
-            Outcome::TunWrite(out) => assert_eq!(out, seg1.as_slice()),
+            Outcome::TunWrite(out) => {
+                assert!(std::ptr::eq(out, seg1.as_slice()));
+                assert_eq!(out, seg1.as_slice());
+            }
             _ => panic!("expected TunWrite for seg1"),
         }
 
