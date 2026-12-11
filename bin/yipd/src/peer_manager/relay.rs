@@ -556,7 +556,7 @@ impl PeerManager {
                     (None, None, Vec::new())
                 }
                 crate::epoch::EpochInbound::Tun(buf) => {
-                    if !self.verify_ingress_ipv4(idx, &buf) {
+                    if !self.verify_ingress_ip(idx, &buf) {
                         self.metrics.record_drop(1);
                         (None, None, Vec::new())
                     } else {
@@ -571,7 +571,7 @@ impl PeerManager {
                 }
                 crate::epoch::EpochInbound::TunThenSend(buf, dgs) => {
                     let udp = dgs.iter().map(|d| d.bytes.clone()).collect();
-                    if !self.verify_ingress_ipv4(idx, &buf) {
+                    if !self.verify_ingress_ip(idx, &buf) {
                         self.metrics.record_drop(1);
                         (None, None, udp)
                     } else {

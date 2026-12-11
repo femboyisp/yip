@@ -772,9 +772,7 @@ fn create_peer_manager(
     if !config.peer_allowed_ips.is_empty() {
         manager.set_peer_allowed_ips(config.peer_allowed_ips.clone());
     }
-    if !config.peer_allowed_ips_v6.is_empty() {
-        manager.set_peer_allowed_ips_v6(config.peer_allowed_ips_v6.clone());
-    }
+    manager.set_peer_allowed_ips_v6(config.peer_allowed_ips_v6.clone());
     let local_ipv4 = config
         .node_ipv4
         .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
@@ -843,7 +841,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
     )
     .map_err(io::Error::other)?;
 
-    let mtu = config.mtu.unwrap_or(1400);
+    let mtu = config.mtu.unwrap_or(crate::tunnel::DEFAULT_TUN_MTU);
     if let Some(first_queue) = tun_queues.first() {
         if let Err(e) = first_queue.set_mtu(mtu) {
             eprintln!("warning: failed to set mtu {mtu} on {}: {e}", config.device);
@@ -851,25 +849,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
     }
 
     let local_addr = crate::addr::node_addr(&config.local_public);
-    let peer_addrs: Vec<std::net::Ipv6Addr> = config
-        .peers
-        .iter()
-        .map(|p| crate::addr::node_addr(&p.public_key))
-        .collect();
-    let extra_v6_routes: Vec<(std::net::Ipv6Addr, u8)> = config
-        .peer_allowed_ips_v6
-        .values()
-        .flat_map(|v| v.iter().copied())
-        .collect();
-    let install_mesh_prefix =
-        config.cert.is_some() || config.rendezvous.is_some() || config.roots.is_some();
-    crate::tunnel::assign_mesh_address(
-        &config.device,
-        local_addr,
-        &peer_addrs,
-        &extra_v6_routes,
-        install_mesh_prefix,
-    );
+    crate::tunnel::assign_mesh_address_from_config(&config, local_addr);
     let local_ipv4 = config
         .node_ipv4
         .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
@@ -2612,6 +2592,8 @@ mod tests {
         ];
         cfg.peer_allowed_ips
             .insert(peer2_pk, vec![(std::net::Ipv4Addr::new(10, 99, 0, 22), 32)]);
+        cfg.peer_allowed_ips_v6
+            .insert(peer2_pk, vec![("fdcd:edcb:d76f::".parse().unwrap(), 64)]);
         let mut m2 = create_peer_manager(&cfg, &two_peers, 0).expect("2-peer shard 0");
         let mut pkt_to_peer2 = vec![0x45, 0x00, 0x00, 0x28];
         pkt_to_peer2.extend_from_slice(&[0u8; 12]);
@@ -2620,6 +2602,15 @@ mod tests {
         assert!(
             !m2.on_tun(&pkt_to_peer2, 1000).is_empty(),
             "IPv4 packet matching peer 1's allowed_ips must route and trigger HandshakeInit"
+        );
+        let mut m2_v6 = create_peer_manager(&cfg, &two_peers, 0).expect("2-peer shard 0 v6");
+        let mut pkt6_to_peer2 = vec![0u8; 40];
+        pkt6_to_peer2[0] = 0x60;
+        pkt6_to_peer2[24..40]
+            .copy_from_slice(&"fdcd:edcb:d76f::55".parse::<Ipv6Addr>().unwrap().octets());
+        assert!(
+            !m2_v6.on_tun(&pkt6_to_peer2, 1000).is_empty(),
+            "IPv6 packet matching peer 1's allowed_ips_v6 must route and trigger HandshakeInit"
         );
 
         // Verify shard_id == 0 gets membership while shard_id == 1 does not (kills == -> != on 750).

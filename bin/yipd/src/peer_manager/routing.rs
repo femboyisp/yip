@@ -360,8 +360,10 @@ impl PeerManager {
     }
 
     /// Ingress IPv6 RPF check: allow packets sourced from the peer's own
-    /// cryptographic `node_addr` unconditionally; when IPv6 `allowed_ips`
-    /// routes are configured, verify any other source IPv6 maps to peer `idx`.
+    /// cryptographic `node_addr` unconditionally; reject any packet spoofing
+    /// `self.local_addr` or another peer's cryptographic `/128`; when IPv6
+    /// `allowed_ips` routes are configured, verify any other source IPv6 maps
+    /// to peer `idx`.
     pub(super) fn verify_ingress_ipv6(&self, idx: usize, inner: &[u8]) -> bool {
         if self.mode == TunnelMode::L2Tap {
             return true;
@@ -372,16 +374,24 @@ impl PeerManager {
         if src6 == self.peers[idx].addr {
             return true;
         }
+        if src6 == self.local_addr() || self.by_addr.contains_key(&src6) {
+            return false;
+        }
         if !self.route_table_v6.has_any_routes() {
             return true;
         }
         self.route_table_v6.lookup(src6) == Some(self.peers[idx].pubkey)
     }
 
+    /// Combined L3 ingress RPF check (both IPv4 and IPv6).
+    pub(super) fn verify_ingress_ip(&self, idx: usize, inner: &[u8]) -> bool {
+        self.verify_ingress_ipv4(idx, inner) && self.verify_ingress_ipv6(idx, inner)
+    }
+
     pub(super) fn filter_ingress_batch(&mut self, idx: usize, batch: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
         let mut kept = Vec::with_capacity(batch.len());
         for pkt in batch {
-            if self.verify_ingress_ipv4(idx, &pkt) && self.verify_ingress_ipv6(idx, &pkt) {
+            if self.verify_ingress_ip(idx, &pkt) {
                 kept.push(pkt);
             } else {
                 self.metrics.record_drop(1);
@@ -639,9 +649,7 @@ impl PeerManager {
                 DispatchOut::None
             }
             crate::epoch::EpochInboundInto::TunInBuf => {
-                if !self.verify_ingress_ipv4(idx, &self.tun_scratch)
-                    || !self.verify_ingress_ipv6(idx, &self.tun_scratch)
-                {
+                if !self.verify_ingress_ip(idx, &self.tun_scratch) {
                     self.metrics.record_drop(1);
                     return DispatchOut::None;
                 }
@@ -656,9 +664,7 @@ impl PeerManager {
                 DispatchOut::Udp(&self.egress)
             }
             crate::epoch::EpochInboundInto::TunInBufThenSend(dgs) => {
-                if !self.verify_ingress_ipv4(idx, &self.tun_scratch)
-                    || !self.verify_ingress_ipv6(idx, &self.tun_scratch)
-                {
+                if !self.verify_ingress_ip(idx, &self.tun_scratch) {
                     self.metrics.record_drop(1);
                     self.egress = dgs;
                     return if self.egress.is_empty() {
@@ -794,7 +800,7 @@ impl PeerManager {
                 continue;
             };
             if let Some(ref t) = tun {
-                if !self.verify_ingress_ipv4(idx, t) || !self.verify_ingress_ipv6(idx, t) {
+                if !self.verify_ingress_ip(idx, t) {
                     self.metrics.record_drop(1);
                     tun = None;
                 }
@@ -1200,8 +1206,8 @@ mod tests {
 
         // RPF allows genuine source, rejects spoofed source from peer_b claiming peer_a's IP.
         let from_a = make_ipv4_packet(Ipv4Addr::new(10, 42, 0, 1), Ipv4Addr::new(10, 42, 0, 99));
-        assert!(pm.verify_ingress_ipv4(0, &from_a));
-        assert!(!pm.verify_ingress_ipv4(1, &from_a));
+        assert!(pm.verify_ingress_ip(0, &from_a));
+        assert!(!pm.verify_ingress_ip(1, &from_a));
 
         // Single-peer non-mesh without IPv4 routes preserves backward-compat fallback.
         let single_pm = PeerManager::new(
@@ -1273,12 +1279,12 @@ mod tests {
         let from_a_64 = make_ipv6_packet("fdcd:edcb:d76f::10".parse().unwrap(), local_src);
         let from_b_128 = make_ipv6_packet("fdcd:edcb:d76f::2".parse().unwrap(), local_src);
         let from_a_crypto = make_ipv6_packet(node_addr(&peer_a.public_key), local_src);
-        assert!(pm.verify_ingress_ipv6(0, &from_a_64));
-        assert!(!pm.verify_ingress_ipv6(1, &from_a_64));
-        assert!(pm.verify_ingress_ipv6(1, &from_b_128));
-        assert!(!pm.verify_ingress_ipv6(0, &from_b_128));
-        assert!(pm.verify_ingress_ipv6(0, &from_a_crypto));
-        assert!(!pm.verify_ingress_ipv6(1, &from_a_crypto));
+        assert!(pm.verify_ingress_ip(0, &from_a_64));
+        assert!(!pm.verify_ingress_ip(1, &from_a_64));
+        assert!(pm.verify_ingress_ip(1, &from_b_128));
+        assert!(!pm.verify_ingress_ip(0, &from_b_128));
+        assert!(pm.verify_ingress_ip(0, &from_a_crypto));
+        assert!(!pm.verify_ingress_ip(1, &from_a_crypto));
         // Non-IPv6 packet passes verify_ingress_ipv6.
         assert!(pm.verify_ingress_ipv6(0, &[0x45u8; 20]));
 
@@ -1289,10 +1295,59 @@ mod tests {
         // With peer_b's /128 removed, fdcd:edcb:d76f::2 falls back to peer_a's /64.
         assert_eq!(pm.route_tun_index(&to_b_128), Some(0));
 
-        // Verify ::/0 default route works.
+        // Verify ::/0 default route works and still blocks spoofing another peer's
+        // cryptographic /128 or local_addr.
         let mut default_v6 = HashMap::new();
         default_v6.insert(peer_b.public_key, vec![(Ipv6Addr::UNSPECIFIED, 0)]);
         pm.set_peer_allowed_ips_v6(default_v6);
         assert_eq!(pm.route_tun_index(&to_unknown), Some(1));
+        assert!(
+            !pm.verify_ingress_ipv6(1, &from_a_crypto),
+            "peer with ::/0 must not spoof another peer's cryptographic /128"
+        );
+        let from_local = make_ipv6_packet(pm.local_addr(), local_src);
+        assert!(
+            !pm.verify_ingress_ipv6(1, &from_local),
+            "peer with ::/0 must not spoof local_addr"
+        );
+
+        // Equal-prefix overlap breaks deterministically by lowest public_key (peer_a < peer_b).
+        let mut overlap_v6 = HashMap::new();
+        overlap_v6.insert(peer_b.public_key, vec![("2001:db8::".parse().unwrap(), 32)]);
+        overlap_v6.insert(peer_a.public_key, vec![("2001:db8::".parse().unwrap(), 32)]);
+        pm.set_peer_allowed_ips_v6(overlap_v6);
+        assert_eq!(pm.route_tun_index(&to_unknown), Some(0));
+
+        // Single-peer fallback applies when no v6 routes are configured, and stops when they are.
+        let mut single_pm = PeerManager::new(
+            [9u8; 32],
+            [8u8; 32],
+            std::slice::from_ref(&peer_a),
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(single_pm.route_tun_index(&to_unknown), Some(0));
+        let mut restricted_v6 = HashMap::new();
+        restricted_v6.insert(
+            peer_a.public_key,
+            vec![("fdcd:edcb:d76f::".parse().unwrap(), 64)],
+        );
+        single_pm.set_peer_allowed_ips_v6(restricted_v6);
+        assert_eq!(single_pm.route_tun_index(&to_unknown), None);
+        assert_eq!(single_pm.route_tun_index(&to_a_64), Some(0));
+
+        // L2Tap mode bypasses L3 IPv6 RPF.
+        let tap_pm = PeerManager::new(
+            [9u8; 32],
+            [8u8; 32],
+            &[peer_a],
+            TunnelMode::L2Tap,
+            None,
+            None,
+            false,
+        );
+        assert!(tap_pm.verify_ingress_ipv6(0, &from_local));
     }
 }

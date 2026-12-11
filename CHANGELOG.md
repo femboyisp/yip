@@ -6,6 +6,11 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Added
+- **Dual-Stack `allowed_ips` (IPv4 + IPv6) and `/128` Peer Routes (`bin/yipd`, #428).**
+  - `[peer]` / `[[peer]]` `allowed_ips` now accepts mixed IPv4 and IPv6 CIDRs (plus `allowed_ips_v6`, mirroring `allowed_ips_v4`) with `RouteTableV6` longest-prefix matching, `verify_ingress_ipv6` RPF, `reload_config` updates, and `yipctl peers` reporting.
+  - Static-peer configurations now install only `local_addr/128`, one `/128` host route per configured peer's cryptographic IPv6 address, and masked IPv6 `allowed_ips` routes instead of a blanket `fd00::/8` route (avoiding ULA conflicts); `fd00::/8` is only installed when dynamic mesh discovery (`cert`/`rendezvous`/`roots`) is enabled.
+- **Guaranteed Exact Fixed Wire Overhead & MTU Documentation (`bin/yipd`, `docs/`, #426).**
+  - Documented and regression-tested the exact fixed raw-UDP overhead (`52 B` UDP payload = `80 B` IPv4 / `100 B` IPv6, `+10 B` minimum with `obf_psk`), default `mtu = 1400` (`1500 - 100` for IPv6 Ethernet), PPPoE sizing (`1392` IPv6 / `1412` IPv4), and deterministic VXLAN / nested-protocol MTU formulas.
 - **Data-Plane Copy, Allocation, and Hash-Lookup Trimming (`bin/yipd`, `crates/yip-transport`, `crates/yip-wire`, #362).**
   - Eliminated per-packet `Vec` heap allocation and free on RX by writing single-packet TUN frames directly into `PeerManager::tun_scratch` via `EpochSet::inbound_open_into` and `inbound_preopened_single_symbol_into`.
   - Added a zero-copy in-order RX fast path in `DataPlane` bypassing `tun_drained[0]`, and a zero-allocation, zero-copy `K == 1` FEC receive fast path (`FecReassembler::push_zero_copy` / `Transport::decode_zero_copy`).

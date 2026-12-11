@@ -665,7 +665,7 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | `endpoint` | String | *None* (Optional) | `IP:port` (IPv4 or `[IPv6]:port`) | Direct UDP endpoint. If omitted, the peer is reached via rendezvous STUN hole punching or blind relaying. |
 | `kem` | String | *Inherits node `kem`* | `mlkem768`, `mlkem1024`, `mlkem512` | Optional per-peer post-quantum KEM override. |
 | `pq_public_key` | String (Hex) | *Required for static peers* (optional with CA `cert`) | Hex string (1,184 B / 2,368 hex chars for `mlkem768`, 1,568 B for `1024`, 800 B for `512`) | Static post-quantum public encapsulation key for this peer (`pq_public=` from `yipd --genkey`). Required for static `[peer]` blocks when no CA membership `cert` distributes keys (GHSA-cw9q-4c58-hv9p). |
-| `allowed_ips` | String / List (CIDR) | *None* (Optional) | Comma-separated or TOML array of IPv4 CIDRs (`10.42.0.2/32`, `192.168.10.0/24`) | Static per-peer IPv4 routes and ingress RPF allowlist. Takes precedence over cert-advertised routes. |
+| `allowed_ips` | String / List (CIDR) | *None* (Optional) | Comma-separated or TOML array of IPv4 and/or IPv6 CIDRs (`10.42.0.2/32`, `fdcd:edcb:d76f::/64`) | Static per-peer IPv4/IPv6 routes and ingress RPF allowlist (aliases: `allowed_ips_v4`, `allowed_ips_v6`). Takes precedence over cert-advertised routes and installs matching kernel routes on `device`. |
 
 #### Node-Level IPv4 Mesh Directives (`[node]` / Top-Level)
 

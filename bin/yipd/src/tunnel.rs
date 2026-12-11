@@ -303,9 +303,7 @@ pub fn run(config: Config) -> io::Result<()> {
     if !config.peer_allowed_ips.is_empty() {
         manager.set_peer_allowed_ips(config.peer_allowed_ips.clone());
     }
-    if !config.peer_allowed_ips_v6.is_empty() {
-        manager.set_peer_allowed_ips_v6(config.peer_allowed_ips_v6.clone());
-    }
+    manager.set_peer_allowed_ips_v6(config.peer_allowed_ips_v6.clone());
     let local_ipv4 = config
         .node_ipv4
         .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
@@ -393,25 +391,7 @@ pub fn run(config: Config) -> io::Result<()> {
     // not take down the tunnel — existing single-peer netns tests assign
     // their own (plain IPv4) tunnel addresses independently of this and do
     // not depend on it succeeding.
-    let peer_addrs: Vec<std::net::Ipv6Addr> = config
-        .peers
-        .iter()
-        .map(|p| crate::addr::node_addr(&p.public_key))
-        .collect();
-    let extra_v6_routes: Vec<(std::net::Ipv6Addr, u8)> = config
-        .peer_allowed_ips_v6
-        .values()
-        .flat_map(|v| v.iter().copied())
-        .collect();
-    let install_mesh_prefix =
-        config.cert.is_some() || config.rendezvous.is_some() || config.roots.is_some();
-    assign_mesh_address(
-        &config.device,
-        local_addr,
-        &peer_addrs,
-        &extra_v6_routes,
-        install_mesh_prefix,
-    );
+    assign_mesh_address_from_config(&config, local_addr);
     let extra_v4_routes: Vec<(std::net::Ipv4Addr, u8)> = config
         .peer_allowed_ips
         .values()
@@ -656,6 +636,89 @@ fn mask_v4_net(addr: std::net::Ipv4Addr, prefix: u8) -> std::net::Ipv4Addr {
     std::net::Ipv4Addr::from(u32::from(addr) & mask)
 }
 
+pub(crate) fn should_install_mesh_prefix(config: &Config) -> bool {
+    config.cert.is_some() || config.rendezvous.is_some() || config.roots.is_some()
+}
+
+pub(crate) fn assign_mesh_address_from_config(config: &Config, local_addr: std::net::Ipv6Addr) {
+    let peer_addrs: Vec<std::net::Ipv6Addr> = config
+        .peers
+        .iter()
+        .map(|p| crate::addr::node_addr(&p.public_key))
+        .collect();
+    let extra_v6_routes: Vec<(std::net::Ipv6Addr, u8)> = config
+        .peer_allowed_ips_v6
+        .values()
+        .flat_map(|v| v.iter().copied())
+        .collect();
+    assign_mesh_address(
+        &config.device,
+        local_addr,
+        &peer_addrs,
+        &extra_v6_routes,
+        should_install_mesh_prefix(config),
+    );
+}
+
+/// Best-effort: install `/128` host routes for `peer_addrs` and masked IPv6/IPv4
+/// `allowed_ips` routes on `device` from shard 0 only (used on hot-reload).
+pub(crate) fn install_peer_routes_if_shard0(
+    shard_id: usize,
+    device: &str,
+    peer_addrs: &[std::net::Ipv6Addr],
+    v6_routes: &[(std::net::Ipv6Addr, u8)],
+    v4_routes: &[(std::net::Ipv4Addr, u8)],
+) {
+    if shard_id == 0 && !device.is_empty() {
+        install_peer_routes(device, peer_addrs, v6_routes, v4_routes);
+    }
+}
+
+/// Best-effort: install `/128` host routes for `peer_addrs` and masked IPv6/IPv4
+/// `allowed_ips` routes on `device` (used both at startup and on hot-reload).
+pub(crate) fn install_peer_routes(
+    device: &str,
+    peer_addrs: &[std::net::Ipv6Addr],
+    v6_routes: &[(std::net::Ipv6Addr, u8)],
+    v4_routes: &[(std::net::Ipv4Addr, u8)],
+) {
+    for &peer_addr in peer_addrs {
+        let route_arg = format!("{peer_addr}/128");
+        match Command::new("ip")
+            .args(["-6", "route", "replace", &route_arg, "dev", device])
+            .status()
+        {
+            Ok(s) if s.success() => {}
+            Ok(s) => eprintln!("yipd: `ip -6 route replace {route_arg} dev {device}` exited {s}"),
+            Err(e) => eprintln!("yipd: could not run ip to add peer route {route_arg}: {e}"),
+        }
+    }
+    for &(net, prefix) in v6_routes {
+        let masked = mask_v6_net(net, prefix);
+        let route_arg = format!("{masked}/{prefix}");
+        match Command::new("ip")
+            .args(["-6", "route", "replace", &route_arg, "dev", device])
+            .status()
+        {
+            Ok(s) if s.success() => {}
+            Ok(s) => eprintln!("yipd: `ip -6 route replace {route_arg} dev {device}` exited {s}"),
+            Err(e) => eprintln!("yipd: could not run ip to add IPv6 route {route_arg}: {e}"),
+        }
+    }
+    for &(net, prefix) in v4_routes {
+        let masked = mask_v4_net(net, prefix);
+        let route_arg = format!("{masked}/{prefix}");
+        match Command::new("ip")
+            .args(["-4", "route", "replace", &route_arg, "dev", device])
+            .status()
+        {
+            Ok(s) if s.success() => {}
+            Ok(s) => eprintln!("yipd: `ip -4 route replace {route_arg} dev {device}` exited {s}"),
+            Err(e) => eprintln!("yipd: could not run ip to add IPv4 route {route_arg}: {e}"),
+        }
+    }
+}
+
 /// Best-effort: assign `local_addr/128` to `device` and install `/128` routes
 /// for each statically configured peer's cryptographic IPv6 address plus any
 /// static IPv6 `allowed_ips` prefixes over `device`, via the `ip` CLI.
@@ -682,37 +745,15 @@ pub(crate) fn assign_mesh_address(
     if install_mesh_prefix {
         let prefix_arg = format!("fd00::/{MESH_PREFIX_LEN}");
         match Command::new("ip")
-            .args(["-6", "route", "add", &prefix_arg, "dev", device])
+            .args(["-6", "route", "replace", &prefix_arg, "dev", device])
             .status()
         {
             Ok(s) if s.success() => {}
-            Ok(s) => eprintln!("yipd: `ip -6 route add {prefix_arg} dev {device}` exited {s}"),
+            Ok(s) => eprintln!("yipd: `ip -6 route replace {prefix_arg} dev {device}` exited {s}"),
             Err(e) => eprintln!("yipd: could not run ip to add mesh route {prefix_arg}: {e}"),
         }
     }
-    for &peer_addr in peer_addrs {
-        let route_arg = format!("{peer_addr}/128");
-        match Command::new("ip")
-            .args(["-6", "route", "replace", &route_arg, "dev", device])
-            .status()
-        {
-            Ok(s) if s.success() => {}
-            Ok(s) => eprintln!("yipd: `ip -6 route replace {route_arg} dev {device}` exited {s}"),
-            Err(e) => eprintln!("yipd: could not run ip to add peer route {route_arg}: {e}"),
-        }
-    }
-    for &(net, prefix) in v6_routes {
-        let masked = mask_v6_net(net, prefix);
-        let route_arg = format!("{masked}/{prefix}");
-        match Command::new("ip")
-            .args(["-6", "route", "replace", &route_arg, "dev", device])
-            .status()
-        {
-            Ok(s) if s.success() => {}
-            Ok(s) => eprintln!("yipd: `ip -6 route replace {route_arg} dev {device}` exited {s}"),
-            Err(e) => eprintln!("yipd: could not run ip to add IPv6 route {route_arg}: {e}"),
-        }
-    }
+    install_peer_routes(device, peer_addrs, v6_routes, &[]);
 }
 
 /// Best-effort: assign the node's configured/cert IPv4 address (`addr/prefix`)
@@ -855,8 +896,20 @@ device=interface_name_that_is_way_too_long_for_linux_ifnamsiz
     #[test]
     fn mask_net_clears_host_bits_for_v4_and_v6() {
         assert_eq!(
-            mask_v6_net("fdcd:edcb:d76f::2".parse().unwrap(), 64),
+            mask_v6_net(
+                "fdcd:edcb:d76f:1234:5678:9abc:def0:1234".parse().unwrap(),
+                48
+            ),
             "fdcd:edcb:d76f::".parse::<std::net::Ipv6Addr>().unwrap()
+        );
+        assert_eq!(
+            mask_v6_net(
+                "fdcd:edcb:d76f:1234:5678:9abc:def0:1234".parse().unwrap(),
+                64
+            ),
+            "fdcd:edcb:d76f:1234::"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
         );
         assert_eq!(
             mask_v6_net("fdcd:edcb:d76f::2".parse().unwrap(), 128),
@@ -865,6 +918,10 @@ device=interface_name_that_is_way_too_long_for_linux_ifnamsiz
         assert_eq!(
             mask_v6_net("fdcd:edcb:d76f::2".parse().unwrap(), 0),
             std::net::Ipv6Addr::UNSPECIFIED
+        );
+        assert_eq!(
+            mask_v4_net(std::net::Ipv4Addr::new(192, 168, 123, 55), 16),
+            std::net::Ipv4Addr::new(192, 168, 0, 0)
         );
         assert_eq!(
             mask_v4_net(std::net::Ipv4Addr::new(192, 168, 1, 55), 24),
@@ -878,5 +935,44 @@ device=interface_name_that_is_way_too_long_for_linux_ifnamsiz
             mask_v4_net(std::net::Ipv4Addr::new(192, 168, 1, 55), 0),
             std::net::Ipv4Addr::UNSPECIFIED
         );
+    }
+
+    #[test]
+    fn should_install_mesh_prefix_only_when_dynamic_mesh_enabled() {
+        let base = "\
+local_private=0101010101010101010101010101010101010101010101010101010101010101
+local_public=0202020202020202020202020202020202020202020202020202020202020202
+peer_public=0303030303030303030303030303030303030303030303030303030303030303
+peer_endpoint=127.0.0.1:51820
+listen=127.0.0.1:51821
+device=yip0
+";
+        let cfg = Config::parse(base).expect("valid static config");
+        assert!(!should_install_mesh_prefix(&cfg));
+
+        let with_rdv =
+            Config::parse(&format!("{base}rendezvous=127.0.0.1:443\n")).expect("valid rdv config");
+        assert!(should_install_mesh_prefix(&with_rdv));
+
+        let mut with_roots = cfg.clone();
+        with_roots.roots = Some(yip_membership::RootSet {
+            roots: Vec::new(),
+            version: 1,
+            ca_sig: [0u8; 64],
+        });
+        assert!(should_install_mesh_prefix(&with_roots));
+
+        let mut with_cert = cfg;
+        with_cert.cert = Some(yip_membership::Cert {
+            version: 1,
+            member_pubkey: [0u8; 32],
+            member_sign_pubkey: [0u8; 32],
+            network_id: [0u8; 16],
+            not_before: 0,
+            not_after: 1,
+            tags: Vec::new(),
+            ca_sig: [0u8; 64],
+        });
+        assert!(should_install_mesh_prefix(&with_cert));
     }
 }

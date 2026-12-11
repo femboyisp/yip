@@ -363,7 +363,7 @@ pub(crate) fn parse_ipv4_cidr_list(raw: &str) -> io::Result<Vec<(std::net::Ipv4A
 
 /// Parse an IPv6 CIDR string (`fdcd:edcb:d76f::/64` or bare `fdcd:edcb:d76f::2` -> `/128`).
 pub(crate) fn parse_ipv6_cidr(raw: &str) -> io::Result<(std::net::Ipv6Addr, u8)> {
-    let clean = raw.trim().trim_matches('"').trim();
+    let clean = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
     if let Some((ip_str, prefix_str)) = clean.split_once('/') {
         let ip: std::net::Ipv6Addr = ip_str.trim().parse().map_err(|e| {
             io::Error::new(
@@ -404,7 +404,7 @@ pub(crate) fn parse_ipv6_cidr_list(raw: &str) -> io::Result<Vec<(std::net::Ipv6A
         .unwrap_or(trimmed);
     let mut out = Vec::new();
     for item in inner.split(',') {
-        let clean = item.trim().trim_matches('"').trim();
+        let clean = item.trim().trim_matches(|c| c == '"' || c == '\'').trim();
         if clean.is_empty() {
             continue;
         }
@@ -426,7 +426,7 @@ pub(crate) fn parse_mixed_cidr_list(raw: &str) -> io::Result<(Vec<Ipv4Cidr>, Vec
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
     for item in inner.split(',') {
-        let clean = item.trim().trim_matches('"').trim();
+        let clean = item.trim().trim_matches(|c| c == '"' || c == '\'').trim();
         if clean.is_empty() {
             continue;
         }
@@ -3709,20 +3709,24 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         let text = format!(
             "{base}\
              [peer]\n\
+             allowed_ips=['fdcd:edcb:d76f::/64', \"fdcc:c99d:b6cf::/48\", \"10.99.0.2/32\", \"\"]\n\
+             allowed_ips_v4=10.99.0.3/32\n\
              public_key={pk1_hex}\n\
              endpoint=127.0.0.1:51821\n\
-             allowed_ips=[\"fdcd:edcb:d76f::/64\", \"fdcc:c99d:b6cf::/48\", \"10.99.0.2/32\", \"\"]\n\
              [[peer]]\n\
+             allowed_ips_v6=fdcd:edcb:d76f::2/128,::/0\n\
              public_key={pk2_hex}\n\
-             endpoint=127.0.0.1:51822\n\
-             allowed_ips_v6=fdcd:edcb:d76f::2,::/0\n"
+             endpoint=127.0.0.1:51822\n"
         );
         let cfg = Config::parse(&text).expect("parse mixed v4+v6 allowed_ips");
         let pk1 = [0x22u8; 32];
         let pk2 = [0x33u8; 32];
         assert_eq!(
             cfg.peer_allowed_ips.get(&pk1),
-            Some(&vec![(std::net::Ipv4Addr::new(10, 99, 0, 2), 32)])
+            Some(&vec![
+                (std::net::Ipv4Addr::new(10, 99, 0, 2), 32),
+                (std::net::Ipv4Addr::new(10, 99, 0, 3), 32),
+            ])
         );
         assert_eq!(
             cfg.peer_allowed_ips_v6.get(&pk1),
@@ -3737,6 +3741,11 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
                 ("fdcd:edcb:d76f::2".parse().unwrap(), 128),
                 ("::".parse().unwrap(), 0),
             ])
+        );
+        // Bare IPv6 without /prefix defaults to /128.
+        assert_eq!(
+            parse_ipv6_cidr("fdcd:edcb:d76f::9").unwrap(),
+            ("fdcd:edcb:d76f::9".parse().unwrap(), 128)
         );
 
         let bad_v6_prefix =

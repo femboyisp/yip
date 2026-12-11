@@ -2594,8 +2594,26 @@ impl PeerManager {
         if let Some(mtu) = new_config.mtu {
             self.mtu = mtu;
         }
+        let reload_v4: Vec<(Ipv4Addr, u8)> = new_config
+            .peer_allowed_ips
+            .values()
+            .flat_map(|v| v.iter().copied())
+            .collect();
+        let reload_v6: Vec<(Ipv6Addr, u8)> = new_config
+            .peer_allowed_ips_v6
+            .values()
+            .flat_map(|v| v.iter().copied())
+            .collect();
         self.set_peer_allowed_ips(new_config.peer_allowed_ips);
         self.set_peer_allowed_ips_v6(new_config.peer_allowed_ips_v6);
+        let peer_addrs: Vec<Ipv6Addr> = self.peers.iter().map(|p| p.addr).collect();
+        crate::tunnel::install_peer_routes_if_shard0(
+            self.shard_id,
+            &self.device_name,
+            &peer_addrs,
+            &reload_v6,
+            &reload_v4,
+        );
 
         self.metrics.update_peer_stats(self.list_peers());
 
