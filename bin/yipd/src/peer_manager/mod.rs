@@ -910,10 +910,11 @@ impl PeerManager {
     /// routable, so the existing lazy-handshake / path-escalation path brings it
     /// up. Membership only ever supplies a *candidate*: the Noise handshake
     /// still gates the session (anti-hijack).
-    fn admit_member(&mut self, pubkey: [u8; 32], endpoints: Vec<SocketAddr>, now_ms: u64) {
+    fn admit_member(&mut self, pubkey: [u8; 32], mut endpoints: Vec<SocketAddr>, now_ms: u64) {
         if pubkey == self.local_pub || self.index_of_pubkey(&pubkey).is_some() {
             return;
         }
+        endpoints.retain(|ep| !ep.ip().is_unspecified() && ep.port() != 0);
         let idx = self.peers.len();
         let addr = node_addr(&pubkey);
         let node = node_id(&pubkey);
