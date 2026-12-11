@@ -772,6 +772,9 @@ fn create_peer_manager(
     if !config.peer_allowed_ips.is_empty() {
         manager.set_peer_allowed_ips(config.peer_allowed_ips.clone());
     }
+    if !config.peer_allowed_ips_v6.is_empty() {
+        manager.set_peer_allowed_ips_v6(config.peer_allowed_ips_v6.clone());
+    }
     let local_ipv4 = config
         .node_ipv4
         .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
@@ -848,7 +851,25 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
     }
 
     let local_addr = crate::addr::node_addr(&config.local_public);
-    crate::tunnel::assign_mesh_address(&config.device, local_addr);
+    let peer_addrs: Vec<std::net::Ipv6Addr> = config
+        .peers
+        .iter()
+        .map(|p| crate::addr::node_addr(&p.public_key))
+        .collect();
+    let extra_v6_routes: Vec<(std::net::Ipv6Addr, u8)> = config
+        .peer_allowed_ips_v6
+        .values()
+        .flat_map(|v| v.iter().copied())
+        .collect();
+    let install_mesh_prefix =
+        config.cert.is_some() || config.rendezvous.is_some() || config.roots.is_some();
+    crate::tunnel::assign_mesh_address(
+        &config.device,
+        local_addr,
+        &peer_addrs,
+        &extra_v6_routes,
+        install_mesh_prefix,
+    );
     let local_ipv4 = config
         .node_ipv4
         .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));

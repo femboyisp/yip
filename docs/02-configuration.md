@@ -675,12 +675,14 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | `advertise_routes` | String / List (CIDR) | *Empty* | Comma-separated or TOML array of IPv4 CIDRs | Subnets advertised by this node in its signed mesh certificate (`TAG_ADVERTISED_ROUTES_V4`). |
 
 > [!IMPORTANT]
-> **Cryptographic IPv6 Addressing vs. Mesh IPv4 Routing (`allowed_ips` & RPF)**:
-> In `yip`, peer overlay IPv6 addresses in `fd00::/8` are **cryptographically derived** from each peer's public key (`BLAKE3-120`) and require zero route configuration. For IPv4 in mesh mode, `yipd` builds a per-peer IPv4 routing table from:
-> 1. **Static `[peer]` `allowed_ips`** (highest precedence, longest-prefix match), and
-> 2. **Signed Certificate Claims** (`TAG_NODE_IPV4` `/32` host route + `TAG_ADVERTISED_ROUTES_V4`, with deterministic lowest-`public_key` tie-breaking on overlaps).
+> **Cryptographic IPv6 `/128` Addressing & Dual-Stack `allowed_ips` Routing (IPv4 + IPv6 RPF)**:
+> In `yip`, each peer's overlay IPv6 address in `fd00::/8` is **cryptographically derived** from its public key (`BLAKE3-120`). In static-peer configurations, `yipd` installs only your local `/128`, one `/128` host route per configured peer, and any explicitly configured IPv6 `allowed_ips` prefixes — it does **not** install a blanket `fd00::/8` route, so existing RFC 4193 ULA subnets are never hijacked. (The blanket `fd00::/8` route is only installed when dynamic mesh discovery via `cert`, `rendezvous`, or `roots` is enabled.)
 >
-> In multi-peer mesh mode (or whenever IPv4 routes are configured), `yipd` enforces strict **ingress Reverse Path Forwarding (RPF)** on decrypted inner IPv4 source addresses, dropping packets whose source IP does not belong to the authenticated sender peer. Single-peer point-to-point setups with no IPv4 routes configured continue to accept manually assigned TUN IPv4 addresses for backward compatibility. `yipctl status` displays `Mesh IPv4` when configured, and `yipctl peers` displays each peer's active `allowed_ips`.
+> `[peer]` `allowed_ips` accepts any mix of IPv4 and IPv6 CIDRs (e.g., `allowed_ips = ["fdcd:edcb:d76f::/64", "fdcc:c99d:b6cf::/48", "10.99.0.2/32"]`; `allowed_ips_v4` and `allowed_ips_v6` are also supported):
+> 1. **Static `[peer]` `allowed_ips`** (highest precedence, longest-prefix match, automatically installed as kernel routes on `device`), and
+> 2. **Signed Certificate Claims** (IPv4 `TAG_NODE_IPV4` `/32` host route + `TAG_ADVERTISED_ROUTES_V4`, with deterministic lowest-`public_key` tie-breaking on overlaps).
+>
+> Whenever IPv4 or IPv6 routes are configured, `yipd` enforces strict **ingress Reverse Path Forwarding (RPF)** on decrypted inner source addresses (always allowing each peer's own cryptographic `/128`), dropping packets whose source IP does not belong to the authenticated sender peer. `yipctl status` displays `Mesh IPv4` when configured, and `yipctl peers` displays each peer's active IPv4 and IPv6 `allowed_ips`.
 
 ---
 
