@@ -363,7 +363,7 @@ pub(crate) fn parse_ipv4_cidr_list(raw: &str) -> io::Result<Vec<(std::net::Ipv4A
 
 /// Parse an IPv6 CIDR string (`fdcd:edcb:d76f::/64` or bare `fdcd:edcb:d76f::2` -> `/128`).
 pub(crate) fn parse_ipv6_cidr(raw: &str) -> io::Result<(std::net::Ipv6Addr, u8)> {
-    let clean = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    let clean = raw.trim().trim_matches(&['"', '\''][..]).trim();
     if let Some((ip_str, prefix_str)) = clean.split_once('/') {
         let ip: std::net::Ipv6Addr = ip_str.trim().parse().map_err(|e| {
             io::Error::new(
@@ -404,7 +404,7 @@ pub(crate) fn parse_ipv6_cidr_list(raw: &str) -> io::Result<Vec<(std::net::Ipv6A
         .unwrap_or(trimmed);
     let mut out = Vec::new();
     for item in inner.split(',') {
-        let clean = item.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+        let clean = item.trim().trim_matches(&['"', '\''][..]).trim();
         if clean.is_empty() {
             continue;
         }
@@ -426,7 +426,7 @@ pub(crate) fn parse_mixed_cidr_list(raw: &str) -> io::Result<(Vec<Ipv4Cidr>, Vec
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
     for item in inner.split(',') {
-        let clean = item.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+        let clean = item.trim().trim_matches(&['"', '\''][..]).trim();
         if clean.is_empty() {
             continue;
         }

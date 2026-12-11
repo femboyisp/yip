@@ -2061,4 +2061,108 @@ mod tests {
         let out = pm.on_udp(mock_server(), &relay_deliver(&peer_kp, malformed_bytes), 10);
         assert!(matches!(out, DispatchOut::None));
     }
+
+    #[test]
+    fn relayed_data_tun_then_send_enforces_ipv6_rpf() {
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let cfg_peer = PeerConfig {
+            public_key: peer_kp.public,
+            endpoint: None,
+            alias: None,
+            kem: None,
+            pq_public_key: None,
+        };
+        let (mut pm, _sent) = pm_with_mock_rdv(&local, &[cfg_peer]);
+        let mut peer_pm = PeerManager::new(
+            peer_kp.private,
+            peer_kp.public,
+            &[PeerConfig {
+                public_key: local.public,
+                endpoint: Some("127.0.0.1:4444".parse().unwrap()),
+                alias: None,
+                kem: None,
+                pq_public_key: None,
+            }],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+
+        // Restrict peer's allowed_ips_v6 so spoofed IPv6 sources fail RPF.
+        let mut allowed_v6 = HashMap::new();
+        allowed_v6.insert(
+            peer_kp.public,
+            vec![("fdcd:edcb:d76f::".parse().unwrap(), 64)],
+        );
+        pm.set_peer_allowed_ips_v6(allowed_v6);
+
+        // Complete Noise handshake over relay using peer_pm itself.
+        let peer_ep: SocketAddr = "127.0.0.1:4444".parse().unwrap();
+        let init_pkt = peer_pm.on_tun(b"bootstrap", 0)[0].bytes.clone();
+        let out1 = pm.on_udp(mock_server(), &relay_deliver(&peer_kp, init_pkt), 0);
+        let resp_payload = match out1 {
+            DispatchOut::Udp(dgs) => match yip_rendezvous::decode(&dgs[0].bytes) {
+                Some(yip_rendezvous::Message::RelaySend { payload, .. }) => payload,
+                other => panic!("expected RelaySend HandshakeResp, got {other:?}"),
+            },
+            _ => panic!("expected Udp HandshakeResp"),
+        };
+        let _ = peer_pm.on_udp(peer_ep, &resp_payload, 1);
+
+        let mk_bulk_v6 = |src: Ipv6Addr, dst: Ipv6Addr, dport: u16| -> Vec<u8> {
+            let mut p = vec![0u8; 64];
+            p[0] = 0x60;
+            p[4..6].copy_from_slice(&24u16.to_be_bytes());
+            p[6] = 6; // TCP (Bulk)
+            p[8..24].copy_from_slice(&src.octets());
+            p[24..40].copy_from_slice(&dst.octets());
+            p[40..42].copy_from_slice(&12345u16.to_be_bytes());
+            p[42..44].copy_from_slice(&dport.to_be_bytes());
+            p[52] = 0x50; // TCP data offset
+            p
+        };
+
+        let valid_src: Ipv6Addr = "fdcd:edcb:d76f::10".parse().unwrap();
+        let spoof_src: Ipv6Addr = "2001:db8::99".parse().unwrap();
+        let dst = pm.local_addr();
+
+        // Send 4 valid packets from peer; drop #1 so #2 opens a gap and #3 (after
+        // gap expiry) triggers EpochInbound::TunThenSend with NACK feedback.
+        let p0 = peer_pm.on_tun(&mk_bulk_v6(valid_src, dst, 443), 10)[0]
+            .bytes
+            .clone();
+        let _dropped_p1 = peer_pm.on_tun(&mk_bulk_v6(valid_src, dst, 444), 11);
+        let p2 = peer_pm.on_tun(&mk_bulk_v6(valid_src, dst, 445), 12)[0]
+            .bytes
+            .clone();
+        let p3_valid = peer_pm.on_tun(&mk_bulk_v6(valid_src, dst, 446), 5_000)[0]
+            .bytes
+            .clone();
+
+        let _ = pm.on_udp(mock_server(), &relay_deliver(&peer_kp, p0), 10);
+        let _ = pm.on_udp(mock_server(), &relay_deliver(&peer_kp, p2), 12);
+        let out_valid = pm.on_udp(mock_server(), &relay_deliver(&peer_kp, p3_valid), 5_000);
+        assert!(
+            matches!(out_valid, DispatchOut::Both(_, _)),
+            "valid IPv6 packet in relayed TunThenSend must deliver TUN + send feedback"
+        );
+
+        // Open another gap and deliver a SPOOFED IPv6 packet on TunThenSend:
+        // TUN delivery must be suppressed while feedback UDP still goes out.
+        let _dropped_p4 = peer_pm.on_tun(&mk_bulk_v6(valid_src, dst, 447), 5_010);
+        let p5 = peer_pm.on_tun(&mk_bulk_v6(valid_src, dst, 448), 5_011)[0]
+            .bytes
+            .clone();
+        let p6_spoof = peer_pm.on_tun(&mk_bulk_v6(spoof_src, dst, 449), 10_000)[0]
+            .bytes
+            .clone();
+        let _ = pm.on_udp(mock_server(), &relay_deliver(&peer_kp, p5), 5_011);
+        let out_spoof = pm.on_udp(mock_server(), &relay_deliver(&peer_kp, p6_spoof), 10_000);
+        assert!(
+            matches!(out_spoof, DispatchOut::Udp(_)),
+            "spoofed IPv6 packet in relayed TunThenSend must drop TUN and only send feedback"
+        );
+    }
 }
