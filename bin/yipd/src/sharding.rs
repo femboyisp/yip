@@ -261,6 +261,10 @@ pub struct SessionEpochMsg {
     pub replay: yip_crypto::SharedReplay,
     /// Whether this peer is currently routed through the rendezvous relay.
     pub relay: bool,
+    /// Verified IPv4 routes from the peer's mesh certificate (`node_ipv4` +
+    /// `advertised_routes_v4`), replicated from Shard 0 so worker shards can
+    /// route outbound IPv4 packets and pass `verify_ingress_ipv4` RPF checks.
+    pub cert_routes_v4: Vec<(std::net::Ipv4Addr, u8)>,
 }
 
 impl PartialEq for SessionEpochMsg {
@@ -273,6 +277,7 @@ impl PartialEq for SessionEpochMsg {
             && self.endpoint == other.endpoint
             && self.confirmed == other.confirmed
             && self.relay == other.relay
+            && self.cert_routes_v4 == other.cert_routes_v4
             && self.replay.same_window(&other.replay)
     }
 }
@@ -2508,6 +2513,7 @@ mod tests {
             confirmed: true,
             replay: replay.clone(),
             relay: false,
+            cert_routes_v4: Vec::new(),
         };
         assert_eq!(base, base.clone());
         let mut diff_relay = base.clone();
@@ -2516,6 +2522,11 @@ mod tests {
         let mut diff_pk = base.clone();
         diff_pk.peer_pk = [9u8; 32];
         assert_ne!(base, diff_pk);
+        let mut diff_routes = base.clone();
+        diff_routes
+            .cert_routes_v4
+            .push((std::net::Ipv4Addr::new(10, 42, 0, 2), 32));
+        assert_ne!(base, diff_routes);
     }
 
     #[test]

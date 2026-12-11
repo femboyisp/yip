@@ -1967,11 +1967,13 @@ impl PeerManager {
     /// Give the other shards a rekey's new epoch to receive under, before the
     /// peer is known to have switched to it.
     pub(crate) fn record_next_epoch(&mut self, idx: usize) {
+        let peer_pk = self.peers[idx].pubkey;
+        let cert_routes_v4 = self.route_table_v4.cert_routes_for(&peer_pk);
         let peer = &mut self.peers[idx];
         let relay = peer.relay;
         if let PeerSessionState::Established(ref mut epochs) = peer.state {
             if let Some(next) = epochs.next_mut() {
-                let msg = epoch_msg(peer.pubkey, next, peer.endpoint, false, relay);
+                let msg = epoch_msg(peer_pk, next, peer.endpoint, false, relay, cert_routes_v4);
                 self.new_epochs.push(msg);
             }
         }
@@ -1999,6 +2001,8 @@ impl PeerManager {
             ctrl_send_nonce: 0,
             ctrl_replay: yip_crypto::ReplayWindow::new(),
         };
+        self.route_table_v4
+            .set_cert_routes(msg.peer_pk, msg.cert_routes_v4.clone());
         self.install_epoch(
             &msg.peer_pk,
             established,
@@ -2078,7 +2082,15 @@ impl PeerManager {
                     .current_mut()
                     .set_shard(self.shard_id, self.num_shards);
             }
-            let msg = epoch_msg(peer_pk, epochs.current_mut(), endpoint, true, relay);
+            let cert_routes_v4 = self.route_table_v4.cert_routes_for(&peer_pk);
+            let msg = epoch_msg(
+                peer_pk,
+                epochs.current_mut(),
+                endpoint,
+                true,
+                relay,
+                cert_routes_v4,
+            );
             self.new_epochs.push(msg);
             // A fresh epoch supersedes any pending teardown for the old session.
             self.shard_msgs.retain(
@@ -4265,6 +4277,7 @@ fn epoch_msg(
     endpoint: Option<SocketAddr>,
     confirmed: bool,
     relay: bool,
+    cert_routes_v4: Vec<(Ipv4Addr, u8)>,
 ) -> crate::sharding::SessionEpochMsg {
     // The raw keys are the epoch's first; they are erased at its first step.
     debug_assert!(
@@ -4281,6 +4294,7 @@ fn epoch_msg(
         confirmed,
         relay,
         replay: dp.session_mut().share_replay(),
+        cert_routes_v4,
     }
 }
 
