@@ -76,12 +76,20 @@ impl RouteTableV4 {
                 routes.push(r);
             }
         }
+        self.set_cert_routes(pubkey, routes);
+    }
+
+    pub(super) fn set_cert_routes(&mut self, pubkey: [u8; 32], routes: Vec<(Ipv4Addr, u8)>) {
         if routes.is_empty() {
             self.cert_routes.remove(&pubkey);
         } else {
             self.cert_routes.insert(pubkey, routes);
         }
         self.compiled_cert = Self::compile_map(&self.cert_routes);
+    }
+
+    pub(super) fn cert_routes_for(&self, pubkey: &[u8; 32]) -> Vec<(Ipv4Addr, u8)> {
+        self.cert_routes.get(pubkey).cloned().unwrap_or_default()
     }
 
     pub(super) fn remove_peer(&mut self, pubkey: &[u8; 32]) {

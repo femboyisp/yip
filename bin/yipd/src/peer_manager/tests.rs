@@ -5996,3 +5996,69 @@ fn dispatch_opened_tracks_rx_bytes_and_packets_on_tun_and_both() {
     assert_eq!(b.peers[0].rx_bytes, 154);
     assert_eq!(b.peers[0].rx_packets, 3);
 }
+
+#[test]
+fn install_shard_epoch_replicates_cert_routes_v4_to_worker_shard() {
+    let (mut shard0, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], 1_000);
+    let peer_pk = shard0.peers[0].pubkey;
+    let route = (std::net::Ipv4Addr::new(10, 42, 0, 2), 32);
+    shard0.route_table_v4.set_cert_routes(peer_pk, vec![route]);
+    assert_eq!(shard0.route_table_v4.cert_routes_for(&peer_pk), vec![route]);
+
+    // Build a SessionEpochMsg carrying cert_routes_v4 and install it on a worker shard.
+    let mut worker = PeerManager::new(
+        [1u8; 32],
+        [11u8; 32],
+        &[PeerConfig {
+            public_key: peer_pk,
+            endpoint: Some(ep),
+            alias: None,
+            kem: None,
+            pq_public_key: None,
+        }],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    worker.set_shard_id(1);
+    worker.set_num_shards(4);
+    assert_eq!(
+        worker
+            .route_table_v4
+            .lookup(std::net::Ipv4Addr::new(10, 42, 0, 2)),
+        None
+    );
+
+    let msg = crate::sharding::SessionEpochMsg {
+        peer_pk,
+        send_key: [3u8; 32],
+        recv_key: [4u8; 32],
+        auth_key: [5u8; 16],
+        hp_key: [6u8; 16],
+        endpoint: Some(ep),
+        confirmed: true,
+        replay: yip_crypto::SharedReplay::for_peer_shards(4),
+        relay: false,
+        cert_routes_v4: shard0.route_table_v4.cert_routes_for(&peer_pk),
+    };
+    worker.install_shard_epoch(&msg, 1_010);
+    assert_eq!(
+        worker
+            .route_table_v4
+            .lookup(std::net::Ipv4Addr::new(10, 42, 0, 2)),
+        Some(peer_pk),
+        "worker shard must learn peer cert_routes_v4 from SessionEpochMsg"
+    );
+
+    // Clearing cert_routes_v4 removes the route on the worker shard.
+    let mut cleared = msg;
+    cleared.cert_routes_v4.clear();
+    worker.install_shard_epoch(&cleared, 1_020);
+    assert_eq!(
+        worker
+            .route_table_v4
+            .lookup(std::net::Ipv4Addr::new(10, 42, 0, 2)),
+        None
+    );
+}
