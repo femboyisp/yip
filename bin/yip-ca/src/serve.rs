@@ -24,6 +24,13 @@ use yip_membership::cert::Cert;
 pub async fn read_framed<T: serde::de::DeserializeOwned>(
     stream: &mut TcpStream,
 ) -> Result<T, std::io::Error> {
+    let buf = read_frame_bytes(stream).await?;
+    postcard::from_bytes(&buf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+}
+
+/// Reads one length-prefixed frame without decoding it.
+pub async fn read_frame_bytes(stream: &mut TcpStream) -> Result<Vec<u8>, std::io::Error> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
@@ -35,8 +42,7 @@ pub async fn read_framed<T: serde::de::DeserializeOwned>(
     }
     let mut buf = vec![0u8; len];
     stream.read_exact(&mut buf).await?;
-    postcard::from_bytes(&buf)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+    Ok(buf)
 }
 
 /// Writes a length-prefixed postcard message to an async stream.

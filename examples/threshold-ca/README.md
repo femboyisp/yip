@@ -223,3 +223,34 @@ sudo yipd cert renew
 # Output:
 # Certificate renewal requested successfully
 ```
+
+---
+
+## 7. Upgrading an Online CA from 0.2.x
+
+A 0.2.x CA signed every request (GHSA-7q72-p7pv-c63w). First decide whether
+anyone you do not trust could reach the coordinator's port.
+
+**If they could:** re-key. A certificate obtained through the flaw is signed
+by the old group key and keeps renewing on a fixed CA. Run a new
+`yip-ca dealer-gen`, start the 0.3.0 coordinator and signers with it, put the
+new `ca_public` on every node, and re-enrol every node with a bootstrap token.
+The order of upgrades does not matter then.
+
+**If they could not**, upgrade in this order:
+
+1. **Upgrade every `yipd` node.** A 0.3.0 node still renews against the 0.2.x
+   CA, presenting its current certificate.
+2. **Upgrade the coordinator and every signer together**, all to 0.3.0, with
+   the same `--admin-pubkey` and `--max-ttl`. A 0.2.x signer and a 0.3.0
+   coordinator (or the reverse) do not mix.
+3. **Check the old certificates' lifetimes.** A renewal asks for the old
+   certificate's lifetime, capped at the CA's `--max-ttl` (default 30 days).
+
+Two things wait until step 2 is done:
+
+- **New nodes.** A 0.2.x CA cannot read a bootstrap token, so `yip-ca enroll
+  --token` against it fails ("early eof").
+- **Nodes still on 0.2.x.** A 0.3.0 CA refuses their renewals (they send no
+  real credential). Such a node logs the refusal and, once its certificate
+  expires, needs a bootstrap token.
