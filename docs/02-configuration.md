@@ -674,7 +674,12 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | `ipv4` | String (CIDR) | *None* (Optional) | IPv4 CIDR (e.g. `10.42.0.1/24`) | Assigns a local mesh IPv4 address/prefix to the TUN interface (falls back to `TAG_NODE_IPV4` from `cert` if omitted). |
 | `advertise_routes` | String / List (CIDR) | *Empty* | Comma-separated or TOML array of IPv4 CIDRs | Subnets advertised by this node in its signed mesh certificate (`TAG_ADVERTISED_ROUTES_V4`). |
 | `control_url` | String (URL) | *None* (Optional) | `http://host:port[/prefix]` | `yip-ctrl` coordination server URL (or pass `--control <url>` on the CLI). Enables resumable per-node delta sync without static `[peer]` entries. |
-| `control_ticket` | String | *None* (Optional) | `yip-tkt-...` | Enrolment ticket issued by `yip-ctrl ticket create` (or pass `--ticket <ticket>` on the CLI). |
+| `control_ticket` | String | *None* (Optional) | `yip-tkt-...` | Enrolment ticket issued by `yip-ctrl ticket create` (or pass `--ticket <ticket>` on the CLI). Used once: the enrolment is saved in `control_state`. |
+| `control_state` | String (Path) | `<config>.ctrl` (CLI: `/etc/yip/<device>.ctrl`) | Writable path | Saved enrolment (identity JSON, 0600), with `<state>.cert` (renewed certificate) and `<state>.netmap` (last known map, used to start while the controller is down). |
+| `control_ca` | String (Path) | System trust store | PEM file | CA certificates trusted for an `https://` `control_url` instead of the system bundle (`--control-ca`). |
+| `control_insecure` | Boolean | `false` | `true` / `false` | Allow plain `http://` to a non-loopback controller (`--control-insecure`). Without it, `yipd` refuses: tickets and the netmap would cross the network in clear. |
+| `control_endpoint` | String (`ip:port`) | *None* (observed) | Socket address | The UDP endpoint peers should dial (`--endpoint`). Unset, the controller uses the address the node connects from with its `listen` port. |
+| `control_allow_exit` | Boolean | `false` | `true` / `false` | Accept `0.0.0.0/0` / `::/0` routes from the controller (`--allow-exit`). Other routes are always checked: never over the node's own address, and in a CA mesh only what the peer's certificate grants. |
 
 > [!IMPORTANT]
 > **Cryptographic IPv6 `/128` Addressing & Dual-Stack `allowed_ips` Routing (IPv4 + IPv6 RPF)**:

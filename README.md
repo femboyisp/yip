@@ -190,21 +190,6 @@ member_sign_private = c22239d00522843313aa03a662e8f0cb6abb7889f8f103510ebb5dee0e
 network_id          = f11a8e0df8fa6352eeb62192de7ece47
 ```
 
-### Mode 5: Self-Hosted Coordination Service (`yip-ctrl`)
-Join any node with a single ticket (`yipd --control <url> --ticket <ticket>`). `yip-ctrl` manages overlay IPAM (IPv4 + IPv6), per-node peer visibility, and resumable revisioned NDJSON delta sync over HTTP/1.1 (behind Caddy/Nginx/Traefik or direct) without ever holding the mesh root CA key (`yip-ca` still issues certificates when configured):
-
-```bash
-# 1. Create a mesh and enrolment ticket on the controller host
-yip-ctrl mesh create --db /var/lib/yip-ctrl/ctrl.db --name prod --ipv4-cidr 10.42.0.0/16
-yip-ctrl ticket create --db /var/lib/yip-ctrl/ctrl.db --mesh <mesh_id> --max-uses 10
-yip-ctrl serve --listen 127.0.0.1:8080 --db /var/lib/yip-ctrl/ctrl.db --admin-token "$ADMIN_TOKEN"
-
-# 2. Enrol and live-sync a node (applies peer/route deltas without restarting the tunnel)
-sudo yipd --control http://127.0.0.1:8080 --ticket yip-tkt-... --device yip0
-```
-
-Killing `yip-ctrl` leaves all existing tunnels and routes running undisturbed; when `yip-ctrl` restarts, nodes automatically reconnect with `?since=<last_rev>` and receive only missed deltas.
-
 ### Mode 4: Decentralized Threshold CA Mesh (*t*-of-*n* FROST)
 Eliminates single-point-of-compromise root keys. Online signers jointly issue and renew certificates via online RPC, with `yipd` handling zero-touch renewal in the background at 70% TTL:
 
@@ -234,6 +219,27 @@ sudo yipd cert renew
 ```
 
 **Complete deployment walk-through**: See the [Turnkey Threshold CA Tutorial & Systemd Units](examples/threshold-ca/README.md).
+
+### Mode 5: Self-Hosted Coordination Service (`yip-ctrl`)
+Join any node with a single ticket (`yipd --control <url> --ticket <ticket>`). `yip-ctrl` manages overlay IPAM (IPv4 + IPv6), per-node peer visibility, and resumable revisioned NDJSON delta sync over HTTP/1.1, without ever holding the mesh root CA key (`yip-ca` still issues certificates when configured):
+
+```bash
+# 1. On the controller host: a mesh, a ticket, and the server (behind a TLS proxy)
+yip-ctrl mesh create --db /var/lib/yip-ctrl/ctrl.db --name prod --ipv4-cidr 10.42.0.0/16
+yip-ctrl ticket create --db /var/lib/yip-ctrl/ctrl.db --mesh <mesh_id> --max-uses 10
+yip-ctrl serve --listen 127.0.0.1:8080 --db /var/lib/yip-ctrl/ctrl.db \
+  --admin-token-file /etc/yip-ctrl/admin-token --trusted-proxy 127.0.0.1
+
+# 2. On each node: enrol once, then live-sync peers and routes
+sudo yipd --control https://ctrl.example.net --ticket yip-tkt-... --device yip0 --listen 0.0.0.0:443
+```
+
+- **TLS:** `yipd` speaks plain `http://` only to a loopback controller (or with `--control-insecure`). Put `yip-ctrl` behind Caddy, Nginx or Traefik for `https://`; pin a private CA with `--control-ca <pem>`. Pass `--trusted-proxy` so the controller sees each node's real address.
+- **State:** the identity, certificate and last known map are saved (`/etc/yip/<device>.ctrl` by default), so a restart re-uses the enrolment and comes up on the saved map even while `yip-ctrl` is down.
+- **Endpoints:** peers are told the address each node connects from, with its listen port; set `control_endpoint=ip:port` when that is wrong (port forwards, split horizon).
+- **Trust:** `yipd` checks every peer and route the controller sends: no default route without `control_allow_exit`, nothing covering its own address, and in a CA mesh only addresses a valid certificate grants.
+
+Killing `yip-ctrl` leaves all existing tunnels and routes running undisturbed; when `yip-ctrl` restarts, nodes reconnect with `?since=<last_rev>` and receive only missed deltas.
 
 ---
 
