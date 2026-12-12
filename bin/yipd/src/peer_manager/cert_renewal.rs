@@ -172,15 +172,11 @@ impl CertRenewal {
     }
 
     fn note_save(&mut self, result: Result<(), String>) {
-        self.last_save_error = match result {
-            Ok(()) => None,
-            Err(e) => {
-                if self.last_save_error.as_deref() != Some(e.as_str()) {
-                    eprintln!("yipd: {e}; it is in use until the daemon restarts");
-                }
-                Some(e)
-            }
-        };
+        // One save per renewal: each failure is worth a line.
+        if let Err(e) = &result {
+            eprintln!("yipd: {e}; it is in use until the daemon restarts");
+        }
+        self.last_save_error = result.err();
     }
 
     /// Whether a save is running or waiting.
@@ -211,6 +207,16 @@ pub(crate) fn backoff_ms(failures: u32, jitter_permille: u64) -> u64 {
         .saturating_mul(1u64 << doublings)
         .min(MAX_BACKOFF_MS);
     base - base * jitter_permille.min(200) / 1000
+}
+
+/// A warning when the CA issued a shorter certificate than asked for.
+pub(crate) fn shortened_warning(lifetime_secs: u64, asked_secs: u64) -> Option<String> {
+    (lifetime_secs < asked_secs).then(|| {
+        format!(
+            "the CA issued the certificate for {lifetime_secs} s, shorter than the \
+             {asked_secs} s asked; later renewals keep asking for {asked_secs} s"
+        )
+    })
 }
 
 /// One renewal round trip, on the calling (renewal) thread.
@@ -358,6 +364,24 @@ mod tests {
         assert!(!r.in_progress());
     }
 
+    /// A fresh directory with mode 0700, whatever umask another test holds
+    /// at the time (control socket binds use `yip_io::with_umask(0o177)`,
+    /// which leaves a new directory without search permission).
+    pub(crate) fn private_dir(path: &Path) {
+        let _ = std::fs::remove_dir_all(path);
+        std::fs::create_dir(path).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_shorter_issue_is_warned_about() {
+        assert_eq!(shortened_warning(3_600, 3_600), None);
+        assert_eq!(shortened_warning(7_200, 3_600), None);
+        assert!(shortened_warning(3_599, 3_600).unwrap().contains("3599 s"));
+    }
+
     fn test_cert(not_after: u64) -> Cert {
         Cert {
             version: 1,
@@ -385,12 +409,7 @@ mod tests {
     #[test]
     fn a_saved_cert_replaces_the_file_and_reads_back() {
         let dir = std::env::temp_dir().join(format!("yipd-save-cert-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        // Another test may hold a strict umask while this runs (control socket
-        // binds use `yip_io::with_umask`); give the directory its mode outright.
-        #[cfg(unix)]
-        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .unwrap();
+        private_dir(&dir);
         let path = dir.join("node.cert");
         std::fs::write(&path, "old\n").unwrap();
 
@@ -427,12 +446,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_save_writes_through_a_symlink() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("yipd-save-link-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("real")).unwrap();
-        for d in [dir.clone(), dir.join("real")] {
-            std::fs::set_permissions(&d, PermissionsExt::from_mode(0o700)).unwrap();
-        }
+        private_dir(&dir);
+        private_dir(&dir.join("real"));
         let target = dir.join("real").join("node.cert");
         std::fs::write(&target, "old\n").unwrap();
         let link = dir.join("node.cert");
@@ -477,10 +493,7 @@ mod tests {
     #[test]
     fn saves_run_in_order_off_the_calling_thread() {
         let dir = std::env::temp_dir().join(format!("yipd-save-queue-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        #[cfg(unix)]
-        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .unwrap();
+        private_dir(&dir);
         let path = dir.join("node.cert");
         let mut r = CertRenewal::default();
         r.queue_save(path.clone(), test_cert(200));
@@ -501,7 +514,7 @@ mod tests {
             .unwrap()
             .contains("cannot save"));
         // A later save that works clears it.
-        std::fs::create_dir_all(&dir).unwrap();
+        private_dir(&dir);
         r.queue_save(path.clone(), test_cert(600));
         r.wait_for_save();
         assert_eq!(r.last_save_error, None);

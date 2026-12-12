@@ -6129,7 +6129,9 @@ fn a_renewed_cert_is_installed_only_if_it_is_this_nodes_and_verifies() {
     assert_eq!(pm.cert_renewal_status(), (false, 1, None, None));
     assert!(pm.cert_renewal.due(10_000), "a success clears the back-off");
     // Saved off the data-plane thread.
+    assert!(pm.cert_save_in_progress());
     pm.cert_renewal.wait_for_save();
+    assert!(!pm.cert_save_in_progress());
     assert!(std::fs::read_to_string(&path).unwrap().ends_with('\n'));
 
     // The connection to the CA is not authenticated: the cert the node
@@ -6250,4 +6252,61 @@ fn reload_refuses_to_change_where_the_cert_renews() {
     );
     assert!(reload(&mut worker, "threshold_ca_server=127.0.0.1:4443\n").is_ok());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The tick starts a renewal once 70% of the cert's lifetime has passed,
+/// checking every 5 s, and only on the manager holding the membership.
+#[test]
+fn tick_starts_a_renewal_at_70_percent_every_5_s() {
+    use ed25519_dalek::{Signer as _, SigningKey};
+    let ca = SigningKey::from_bytes(&[0x71; 32]);
+    let sign = SigningKey::from_bytes(&[0x72; 32]);
+    let now = now_secs();
+    let manager = |not_before: u64, not_after: u64| {
+        let local = generate_keypair();
+        let mut cert = mk_cert(&ca, local.public, sign.verifying_key().to_bytes());
+        cert.not_before = not_before;
+        cert.not_after = not_after;
+        cert.ca_sig = ca
+            .sign(&yip_membership::cert::cert_signing_body(&cert))
+            .to_bytes();
+        let membership = Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            TEST_NET,
+            cert,
+            sign.to_bytes(),
+            empty_roots(),
+            vec![],
+        );
+        let mut pm = PeerManager::new(
+            local.private,
+            local.public,
+            &[],
+            TunnelMode::L3Tun,
+            None,
+            Some(membership),
+            false,
+        );
+        // Nothing listens there: the attempt fails, off the tick.
+        pm.set_threshold_ca_server(Some("127.0.0.1:1".parse().unwrap()));
+        pm
+    };
+
+    // 80% of the lifetime gone: renew, but not before the 5 s check.
+    let mut old = manager(now - 80, now + 20);
+    old.tick(1_000);
+    assert!(!old.cert_renewal.in_progress(), "checked every 5 s");
+    old.tick(5_000);
+    assert!(old.cert_renewal.in_progress(), "due at 70%");
+
+    // 20% gone: not yet.
+    let mut fresh = manager(now - 20, now + 80);
+    fresh.tick(5_000);
+    assert!(!fresh.cert_renewal.in_progress());
+
+    // Backing off after a failure: not yet either.
+    let mut backing_off = manager(now - 80, now + 20);
+    backing_off.cert_renewal.failed(5_000, "refused".into(), 0);
+    backing_off.tick(5_000);
+    assert!(!backing_off.cert_renewal.in_progress());
 }
