@@ -1389,6 +1389,82 @@ fn main() -> std::io::Result<()> {
             print_daemon_usage();
             Ok(())
         }
+        Some("--control") => {
+            let url = args.next().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--control requires a controller URL (e.g. http://127.0.0.1:8080)",
+                )
+            })?;
+            let mut ticket: Option<String> = None;
+            let mut device = "yip0".to_string();
+            let mut listen = "0.0.0.0:443".to_string();
+            let mut name: Option<String> = None;
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--ticket" => ticket = args.next(),
+                    "--device" => {
+                        if let Some(d) = args.next() {
+                            device = d;
+                        }
+                    }
+                    "--listen" => {
+                        if let Some(l) = args.next() {
+                            listen = l;
+                        }
+                    }
+                    "--name" => name = args.next(),
+                    other => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("unknown option '{other}' for --control"),
+                        ));
+                    }
+                }
+            }
+            let ticket = ticket.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--control requires --ticket <ticket>",
+                )
+            })?;
+            let kp = yip_crypto::generate_keypair();
+            let (pq_ek, _) =
+                yip_crypto::derive_pq_keypair(&kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+            let mut sign_priv = [0u8; 32];
+            getrandom::fill(&mut sign_priv)
+                .map_err(|e| std::io::Error::other(format!("os rng failed: {e}")))?;
+            let sign_key = ed25519_dalek::SigningKey::from_bytes(&sign_priv);
+
+            let (enrolled, _cert) = yipd::ctrl_client::enroll_with_controller(
+                &url,
+                &ticket,
+                kp.public,
+                &sign_key,
+                Some(pq_ek.as_bytes()),
+                None,
+                name,
+            )
+            .map_err(std::io::Error::other)?;
+
+            let mut cfg_text = format!(
+                "device={device}\nlisten={listen}\nlocal_private={}\nlocal_public={}\ncontrol_url={url}\ncontrol_ticket={ticket}\n",
+                hex_encode(&kp.private),
+                hex_encode(&kp.public),
+            );
+            if let Some(ref ip4) = enrolled.ipv4 {
+                cfg_text.push_str(&format!("ipv4={ip4}\n"));
+            }
+            let mut config = config::Config::parse(&cfg_text)?;
+            config.control_mesh_id = Some(enrolled.mesh_id);
+            config.control_node_id = Some(enrolled.node_id);
+            config.control_sign_private = Some(sign_priv);
+            eprintln!(
+                "yipd: enrolled with {url} (ipv4={:?}, ipv6={}, rev={})",
+                enrolled.ipv4, enrolled.ipv6, enrolled.revision
+            );
+            tunnel::run(config)
+        }
         Some("--genkey") => {
             let kp = yip_crypto::generate_keypair();
             let (pq_ek, _) =

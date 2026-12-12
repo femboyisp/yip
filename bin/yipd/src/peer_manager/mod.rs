@@ -656,6 +656,12 @@ pub struct PeerManager {
     mtu: u32,
     /// Whether unencrypted plaintext gossip is permitted (#207).
     pub allow_plaintext_gossip: bool,
+    /// Background `yip-ctrl` resumable netmap sync client (#370).
+    ctrl_sync: Option<crate::ctrl_client::CtrlSyncClient>,
+    /// Cumulative IPv4 routes owned by `yip-ctrl` peers.
+    ctrl_routes_v4: HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>>,
+    /// Cumulative IPv6 routes owned by `yip-ctrl` peers.
+    ctrl_routes_v6: HashMap<[u8; 32], Vec<(Ipv6Addr, u8)>>,
 }
 
 /// Summary report returned after a dynamic configuration reload.
@@ -872,6 +878,9 @@ impl PeerManager {
             config_path: None,
             mtu: 1420,
             allow_plaintext_gossip: true,
+            ctrl_sync: None,
+            ctrl_routes_v4: HashMap::new(),
+            ctrl_routes_v6: HashMap::new(),
         };
 
         // Roots are pre-vetted (CA-signed root set) and therefore always-admit,
@@ -1998,6 +2007,164 @@ impl PeerManager {
             self.cert_renewal.queue_save(path.clone(), cert);
         }
         Ok(not_after)
+    }
+
+    /// Attach the background `yip-ctrl` resumable netmap sync client (#370).
+    pub fn set_ctrl_sync(&mut self, client: Option<crate::ctrl_client::CtrlSyncClient>) {
+        self.ctrl_sync = client;
+    }
+
+    /// Drains any pending [`yip_proto::ctrl::NetmapDelta`] updates from `yip-ctrl`
+    /// and applies them live without restarting the tunnel. Never blocks.
+    pub fn poll_ctrl_sync(&mut self) -> usize {
+        let deltas = match self.ctrl_sync.as_mut() {
+            Some(c) => c.poll_deltas(),
+            None => return 0,
+        };
+        let count = deltas.len();
+        for delta in deltas {
+            self.apply_netmap_delta(&delta);
+        }
+        count
+    }
+
+    /// Applies one `yip-ctrl` [`yip_proto::ctrl::NetmapDelta`] live to this
+    /// `PeerManager`: adds/updates/removes peers, refreshes IPv4/IPv6 routing
+    /// tables, and installs kernel routes from shard 0 without tearing down
+    /// established sessions of unchanged peers.
+    pub fn apply_netmap_delta(&mut self, delta: &yip_proto::ctrl::NetmapDelta) {
+        if delta.keepalive {
+            return;
+        }
+        if delta.full_snapshot {
+            let keep: std::collections::HashSet<[u8; 32]> = delta
+                .upsert_peers
+                .iter()
+                .filter_map(|p| crate::config::hex_to_32(&p.public_key).ok())
+                .collect();
+            let to_remove: Vec<[u8; 32]> = self
+                .peers
+                .iter()
+                .map(|p| p.pubkey)
+                .filter(|pk| !keep.contains(pk))
+                .collect();
+            for pk in to_remove {
+                self.ctrl_routes_v4.remove(&pk);
+                self.ctrl_routes_v6.remove(&pk);
+                let _ = self.remove_peer(&pk);
+            }
+        }
+
+        for pk_hex in &delta.remove_peers {
+            if let Ok(pk) = crate::config::hex_to_32(pk_hex) {
+                self.ctrl_routes_v4.remove(&pk);
+                self.ctrl_routes_v6.remove(&pk);
+                let _ = self.remove_peer(&pk);
+            }
+        }
+
+        for peer in &delta.upsert_peers {
+            let Ok(pk) = crate::config::hex_to_32(&peer.public_key) else {
+                continue;
+            };
+            if pk == self.local_pub {
+                continue;
+            }
+            let endpoint = peer
+                .endpoint
+                .as_deref()
+                .and_then(|s| s.parse::<SocketAddr>().ok());
+            let pq_public_key = peer.pq_public_key.as_deref().and_then(|h| {
+                if !h.len().is_multiple_of(2) {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(h.len() / 2);
+                for chunk in h.as_bytes().as_chunks::<2>().0 {
+                    let hi = (chunk[0] as char).to_digit(16)? as u8;
+                    let lo = (chunk[1] as char).to_digit(16)? as u8;
+                    out.push((hi << 4) | lo);
+                }
+                Some(out)
+            });
+
+            if let Some(idx) = self.index_of_pubkey(&pk) {
+                if let Some(ep) = endpoint {
+                    if self.peers[idx].endpoint != Some(ep) {
+                        self.set_endpoint(idx, Some(ep));
+                    }
+                }
+            } else {
+                let _ = self.add_peer(PeerConfig {
+                    public_key: pk,
+                    endpoint,
+                    alias: peer.name.clone(),
+                    kem: None,
+                    pq_public_key,
+                });
+            }
+
+            let mut v4_cidrs = Vec::new();
+            if let Some(ref ip4) = peer.ipv4 {
+                if let Ok(c) = crate::config::parse_ipv4_cidr(ip4) {
+                    v4_cidrs.push(c);
+                }
+            }
+            for r in &peer.routes_v4 {
+                if let Ok(c) = crate::config::parse_ipv4_cidr(r) {
+                    if !v4_cidrs.contains(&c) {
+                        v4_cidrs.push(c);
+                    }
+                }
+            }
+            if v4_cidrs.is_empty() {
+                self.ctrl_routes_v4.remove(&pk);
+            } else {
+                self.ctrl_routes_v4.insert(pk, v4_cidrs);
+            }
+
+            let mut v6_cidrs = Vec::new();
+            let crypto_v6 = node_addr(&pk);
+            if let Ok((ip6, p6)) = crate::config::parse_ipv6_cidr(&peer.ipv6) {
+                if ip6 != crypto_v6 || p6 != 128 {
+                    v6_cidrs.push((ip6, p6));
+                }
+            }
+            for r in &peer.routes_v6 {
+                if let Ok(c) = crate::config::parse_ipv6_cidr(r) {
+                    if !v6_cidrs.contains(&c) {
+                        v6_cidrs.push(c);
+                    }
+                }
+            }
+            if v6_cidrs.is_empty() {
+                self.ctrl_routes_v6.remove(&pk);
+            } else {
+                self.ctrl_routes_v6.insert(pk, v6_cidrs);
+            }
+        }
+
+        self.set_peer_allowed_ips(self.ctrl_routes_v4.clone());
+        self.set_peer_allowed_ips_v6(self.ctrl_routes_v6.clone());
+
+        let peer_addrs: Vec<Ipv6Addr> = self.peers.iter().map(|p| p.addr).collect();
+        let all_v4: Vec<(Ipv4Addr, u8)> = self
+            .ctrl_routes_v4
+            .values()
+            .flat_map(|v| v.iter().copied())
+            .collect();
+        let all_v6: Vec<(Ipv6Addr, u8)> = self
+            .ctrl_routes_v6
+            .values()
+            .flat_map(|v| v.iter().copied())
+            .collect();
+        crate::tunnel::install_peer_routes_if_shard0(
+            self.shard_id,
+            &self.device_name,
+            &peer_addrs,
+            &all_v6,
+            &all_v4,
+        );
+        self.metrics.update_peer_stats(self.list_peers());
     }
 
     /// The renewal state for `yipd cert status`: whether one is running
@@ -4277,6 +4444,9 @@ impl PeerManager {
                 self.drop_session(i, now_ms);
             }
         }
+
+        // ── yip-ctrl live netmap delta sync (#370), off-thread ────────────────
+        self.poll_ctrl_sync();
 
         // ── threshold CA certificate auto-renewal (70% TTL), off-thread ───────
         self.poll_cert_renewal(now_ms);

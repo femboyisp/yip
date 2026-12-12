@@ -4,6 +4,7 @@
 
 pub mod addr;
 pub mod control;
+pub mod ctrl;
 pub mod metrics;
 pub mod peer;
 pub mod ticket;

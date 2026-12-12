@@ -95,9 +95,9 @@ Set up an encrypted, forward-error-corrected tunnel with post-quantum hybrid key
 
 ```bash
 # 1. Install binaries
-cargo install yipd yip-ca
+cargo install yipd yip-ca yip-ctrl
 # Or automated installer: curl -fsSL https://raw.githubusercontent.com/femboyisp/yip/main/install.sh | sh
-# Or pre-compiled binary: cargo binstall yipd yip-ca
+# Or pre-compiled binary: cargo binstall yipd yip-ca yip-ctrl
 
 # 2. Generate identity keypair (prints private=, public=, and pq_public=)
 #    and print the self-certifying overlay IPv6 address
@@ -189,6 +189,21 @@ roots               = /etc/yip/network.roots
 member_sign_private = c22239d00522843313aa03a662e8f0cb6abb7889f8f103510ebb5dee0e924857
 network_id          = f11a8e0df8fa6352eeb62192de7ece47
 ```
+
+### Mode 5: Self-Hosted Coordination Service (`yip-ctrl`)
+Join any node with a single ticket (`yipd --control <url> --ticket <ticket>`). `yip-ctrl` manages overlay IPAM (IPv4 + IPv6), per-node peer visibility, and resumable revisioned NDJSON delta sync over HTTP/1.1 (behind Caddy/Nginx/Traefik or direct) without ever holding the mesh root CA key (`yip-ca` still issues certificates when configured):
+
+```bash
+# 1. Create a mesh and enrolment ticket on the controller host
+yip-ctrl mesh create --db /var/lib/yip-ctrl/ctrl.db --name prod --ipv4-cidr 10.42.0.0/16
+yip-ctrl ticket create --db /var/lib/yip-ctrl/ctrl.db --mesh <mesh_id> --max-uses 10
+yip-ctrl serve --listen 127.0.0.1:8080 --db /var/lib/yip-ctrl/ctrl.db --admin-token "$ADMIN_TOKEN"
+
+# 2. Enrol and live-sync a node (applies peer/route deltas without restarting the tunnel)
+sudo yipd --control http://127.0.0.1:8080 --ticket yip-tkt-... --device yip0
+```
+
+Killing `yip-ctrl` leaves all existing tunnels and routes running undisturbed; when `yip-ctrl` restarts, nodes automatically reconnect with `?since=<last_rev>` and receive only missed deltas.
 
 ### Mode 4: Decentralized Threshold CA Mesh (*t*-of-*n* FROST)
 Eliminates single-point-of-compromise root keys. Online signers jointly issue and renew certificates via online RPC, with `yipd` handling zero-touch renewal in the background at 70% TTL:

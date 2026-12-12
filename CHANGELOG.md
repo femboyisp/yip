@@ -14,6 +14,11 @@ All notable changes to this project are documented here, following
   - Fixed a `tokio::select!` cancel-safety bug in `yip-ca serve`'s signer connection loop by splitting read and write halves.
 
 ### Added
+- **Self-Hosted Coordination Service (`bin/yip-ctrl`, `crates/yip-proto`, `bin/yipd`, #370).**
+  - New `bin/yip-ctrl` binary backed by a single-writer SQLite WAL store (`meshes`, `nodes`, `ip_leases`, `tickets`, `peer_visibility`, `revision_log`) and separate in-memory presence/heartbeats + `YipSig` Ed25519 request authentication with replay protection.
+  - Monotonically revisioned, resumable per-node delta sync over HTTP/1.1 chunked NDJSON (`GET /v1/meshes/{id}/sync?since=<rev>`) with per-node peer-visibility filtering and dual-stack overlay IPAM (IPv4 `/32` pools + cryptographic or pooled IPv6 `/128`).
+  - Optional `yip-ca` threshold CA handoff: `yip-ctrl` never holds the mesh root signing key; `yipd` obtains FROST-signed certificates directly from `yip-ca` and uploads them for verification against `ca_pubkeys`.
+  - Added `yipd --control <url> --ticket <ticket>` (and `control_url=` / `control_ticket=`), background unpinned `yipd-ctrl-sync` thread, and live `PeerManager::apply_netmap_delta` updates without restarting the tunnel; killing `yip-ctrl` leaves existing tunnels running undisturbed.
 - **Dual-Stack `allowed_ips` (IPv4 + IPv6) and `/128` Peer Routes (`bin/yipd`, #428).**
   - `[peer]` / `[[peer]]` `allowed_ips` now accepts mixed IPv4 and IPv6 CIDRs (plus `allowed_ips_v6`, mirroring `allowed_ips_v4`) with `RouteTableV6` longest-prefix matching, `verify_ingress_ipv6` RPF, `reload_config` updates, and `yipctl peers` reporting.
   - Static-peer configurations now install only `local_addr/128`, one `/128` host route per configured peer's cryptographic IPv6 address, and masked IPv6 `allowed_ips` routes instead of a blanket `fd00::/8` route (avoiding ULA conflicts); `fd00::/8` is only installed when dynamic mesh discovery (`cert`/`rendezvous`/`roots`) is enabled.

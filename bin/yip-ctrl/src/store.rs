@@ -1,0 +1,1314 @@
+//! Single-writer SQLite persistence engine for `yip-ctrl` (#370).
+//!
+//! One dedicated OS thread owns the single `rusqlite::Connection` in WAL mode,
+//! receiving commands over a bounded `tokio::sync::mpsc` channel and replying
+//! over `tokio::sync::oneshot`. Serializing all durable writes through one
+//! writer eliminates `SQLITE_BUSY` lock errors under 1,000+ concurrent nodes.
+
+use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rand::RngCore;
+use rusqlite::{params, Connection, OptionalExtension};
+use tokio::sync::{mpsc, oneshot};
+use yip_membership::cert::{verify_cert, Cert};
+use yip_proto::ctrl::{
+    CreateMeshRequest, CreateMeshResponse, CreateTicketRequest, CreateTicketResponse,
+    CtrlEnrollRequest, CtrlEnrollResponse, CtrlPeer, NetmapDelta, UpdateRoutesRequest,
+    UpdateVisibilityRequest,
+};
+
+use crate::ipam::{allocate_ipv6, Ipv4Pool, Ipv6Pool};
+use crate::presence::PresenceHub;
+
+/// Maximum number of queued commands waiting for the SQLite writer thread.
+const WRITER_QUEUE_CAP: usize = 4096;
+
+/// Clock skew allowance when verifying uploaded `yip-ca` certificates.
+const CERT_CLOCK_SKEW_SECS: u64 = 300;
+
+/// Current Unix timestamp in seconds.
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Public error returned by store operations, mapped to HTTP status codes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreError {
+    BadRequest(String),
+    Unauthorized(String),
+    NotFound(String),
+    Conflict(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadRequest(s)
+            | Self::Unauthorized(s)
+            | Self::NotFound(s)
+            | Self::Conflict(s)
+            | Self::Internal(s) => f.write_str(s),
+        }
+    }
+}
+
+/// Auth metadata for a registered node.
+#[derive(Clone, Debug)]
+pub struct NodeAuthInfo {
+    pub mesh_id: String,
+    pub node_id: String,
+    pub public_key_hex: String,
+    pub sign_pubkey: [u8; 32],
+}
+
+/// Cheaply cloneable async handle to the single SQLite writer thread.
+#[derive(Clone)]
+pub struct StoreHandle {
+    tx: mpsc::Sender<StoreCmd>,
+    presence: Arc<PresenceHub>,
+}
+
+enum StoreCmd {
+    CreateMesh {
+        req: CreateMeshRequest,
+        reply: oneshot::Sender<Result<CreateMeshResponse, StoreError>>,
+    },
+    CreateTicket {
+        mesh_id: String,
+        req: CreateTicketRequest,
+        reply: oneshot::Sender<Result<CreateTicketResponse, StoreError>>,
+    },
+    EnrollNode {
+        req: CtrlEnrollRequest,
+        reply: oneshot::Sender<Result<CtrlEnrollResponse, StoreError>>,
+    },
+    UploadCert {
+        mesh_id: String,
+        node_id: String,
+        cert_hex: String,
+        reply: oneshot::Sender<Result<u64, StoreError>>,
+    },
+    GetNodeAuth {
+        mesh_id: String,
+        node_id: String,
+        reply: oneshot::Sender<Result<NodeAuthInfo, StoreError>>,
+    },
+    ComputeSyncDeltas {
+        mesh_id: String,
+        viewer_node_id: String,
+        since_rev: u64,
+        reply: oneshot::Sender<Result<Vec<NetmapDelta>, StoreError>>,
+    },
+    ListNodes {
+        mesh_id: String,
+        reply: oneshot::Sender<Result<Vec<CtrlPeer>, StoreError>>,
+    },
+    DeleteNode {
+        mesh_id: String,
+        node_id: String,
+        reply: oneshot::Sender<Result<u64, StoreError>>,
+    },
+    UpdateRoutes {
+        mesh_id: String,
+        node_id: String,
+        req: UpdateRoutesRequest,
+        reply: oneshot::Sender<Result<u64, StoreError>>,
+    },
+    UpdateVisibility {
+        mesh_id: String,
+        req: UpdateVisibilityRequest,
+        reply: oneshot::Sender<Result<u64, StoreError>>,
+    },
+}
+
+impl StoreHandle {
+    /// Opens (or creates) the SQLite database at `db_path` (use `":memory:"`
+    /// for in-memory tests) and spawns the single writer thread.
+    pub fn open(db_path: &Path, presence: Arc<PresenceHub>) -> Result<Self, StoreError> {
+        let conn = if db_path == Path::new(":memory:") {
+            Connection::open_in_memory()
+        } else {
+            if let Some(parent) = db_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| StoreError::Internal(format!("create db dir: {e}")))?;
+                }
+            }
+            Connection::open(db_path)
+        }
+        .map_err(|e| StoreError::Internal(format!("open sqlite: {e}")))?;
+
+        init_schema(&conn)?;
+
+        let (tx, mut rx) = mpsc::channel::<StoreCmd>(WRITER_QUEUE_CAP);
+        let presence_thread = Arc::clone(&presence);
+        std::thread::Builder::new()
+            .name("yip-ctrl-sqlite".into())
+            .spawn(move || {
+                while let Some(cmd) = rx.blocking_recv() {
+                    dispatch_cmd(&conn, &presence_thread, cmd);
+                }
+            })
+            .map_err(|e| StoreError::Internal(format!("spawn sqlite writer: {e}")))?;
+
+        Ok(Self { tx, presence })
+    }
+
+    pub fn presence(&self) -> &Arc<PresenceHub> {
+        &self.presence
+    }
+
+    pub async fn create_mesh(
+        &self,
+        req: CreateMeshRequest,
+    ) -> Result<CreateMeshResponse, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::CreateMesh { req, reply })
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        rx.await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))?
+    }
+
+    pub async fn create_ticket(
+        &self,
+        mesh_id: String,
+        req: CreateTicketRequest,
+    ) -> Result<CreateTicketResponse, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::CreateTicket {
+                mesh_id,
+                req,
+                reply,
+            })
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        rx.await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))?
+    }
+
+    pub async fn enroll_node(
+        &self,
+        req: CtrlEnrollRequest,
+    ) -> Result<CtrlEnrollResponse, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::EnrollNode { req, reply })
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        let resp = rx
+            .await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))??;
+        self.presence.notify_revision(&resp.mesh_id, resp.revision);
+        Ok(resp)
+    }
+
+    pub async fn upload_cert(
+        &self,
+        mesh_id: String,
+        node_id: String,
+        cert_hex: String,
+    ) -> Result<u64, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::UploadCert {
+                mesh_id: mesh_id.clone(),
+                node_id,
+                cert_hex,
+                reply,
+            })
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        let rev = rx
+            .await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))??;
+        self.presence.notify_revision(&mesh_id, rev);
+        Ok(rev)
+    }
+
+    pub async fn get_node_auth(
+        &self,
+        mesh_id: String,
+        node_id: String,
+    ) -> Result<NodeAuthInfo, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::GetNodeAuth {
+                mesh_id,
+                node_id,
+                reply,
+            })
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        rx.await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))?
+    }
+
+    pub async fn compute_sync_deltas(
+        &self,
+        mesh_id: String,
+        viewer_node_id: String,
+        since_rev: u64,
+    ) -> Result<Vec<NetmapDelta>, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::ComputeSyncDeltas {
+                mesh_id,
+                viewer_node_id,
+                since_rev,
+                reply,
+            })
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        rx.await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))?
+    }
+
+    pub async fn list_nodes(&self, mesh_id: String) -> Result<Vec<CtrlPeer>, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::ListNodes { mesh_id, reply })
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        rx.await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))?
+    }
+
+    pub async fn delete_node(&self, mesh_id: String, node_id: String) -> Result<u64, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::DeleteNode {
+                mesh_id: mesh_id.clone(),
+                node_id: node_id.clone(),
+                reply,
+            })
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        let rev = rx
+            .await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))??;
+        self.presence.remove_node(&mesh_id, &node_id);
+        self.presence.notify_revision(&mesh_id, rev);
+        Ok(rev)
+    }
+
+    pub async fn update_routes(
+        &self,
+        mesh_id: String,
+        node_id: String,
+        req: UpdateRoutesRequest,
+    ) -> Result<u64, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::UpdateRoutes {
+                mesh_id: mesh_id.clone(),
+                node_id,
+                req,
+                reply,
+            })
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        let rev = rx
+            .await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))??;
+        self.presence.notify_revision(&mesh_id, rev);
+        Ok(rev)
+    }
+
+    pub async fn update_visibility(
+        &self,
+        mesh_id: String,
+        req: UpdateVisibilityRequest,
+    ) -> Result<u64, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::UpdateVisibility {
+                mesh_id: mesh_id.clone(),
+                req,
+                reply,
+            })
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        let rev = rx
+            .await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))??;
+        self.presence.notify_revision(&mesh_id, rev);
+        Ok(rev)
+    }
+}
+
+fn init_schema(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(
+        "
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA foreign_keys = ON;
+        PRAGMA busy_timeout = 5000;
+
+        CREATE TABLE IF NOT EXISTS meshes (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            ipv4_cidr TEXT,
+            ipv6_cidr TEXT,
+            ca_addr TEXT,
+            ca_pubkeys_json TEXT NOT NULL DEFAULT '[]',
+            allow_all INTEGER NOT NULL DEFAULT 1,
+            revision INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS nodes (
+            mesh_id TEXT NOT NULL REFERENCES meshes(id) ON DELETE CASCADE,
+            node_id TEXT NOT NULL,
+            name TEXT,
+            pubkey_hex TEXT NOT NULL,
+            sign_pubkey_hex TEXT NOT NULL,
+            pq_pubkey_hex TEXT,
+            cert_hex TEXT,
+            ipv4 TEXT,
+            ipv6 TEXT NOT NULL,
+            routes_v4_json TEXT NOT NULL DEFAULT '[]',
+            routes_v6_json TEXT NOT NULL DEFAULT '[]',
+            endpoint TEXT,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (mesh_id, node_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS ip_leases (
+            mesh_id TEXT NOT NULL REFERENCES meshes(id) ON DELETE CASCADE,
+            family INTEGER NOT NULL,
+            addr TEXT NOT NULL,
+            node_id TEXT NOT NULL,
+            PRIMARY KEY (mesh_id, family, addr)
+        );
+
+        CREATE TABLE IF NOT EXISTS tickets (
+            token_hash TEXT PRIMARY KEY,
+            mesh_id TEXT NOT NULL REFERENCES meshes(id) ON DELETE CASCADE,
+            max_uses INTEGER NOT NULL,
+            used_count INTEGER NOT NULL DEFAULT 0,
+            expires_at INTEGER NOT NULL,
+            bootstrap_token_hex TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS peer_visibility (
+            mesh_id TEXT NOT NULL REFERENCES meshes(id) ON DELETE CASCADE,
+            viewer_node_id TEXT NOT NULL,
+            target_node_id TEXT NOT NULL,
+            PRIMARY KEY (mesh_id, viewer_node_id, target_node_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS revision_log (
+            mesh_id TEXT NOT NULL REFERENCES meshes(id) ON DELETE CASCADE,
+            rev INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            node_id TEXT NOT NULL,
+            pubkey_hex TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (mesh_id, rev)
+        );
+        ",
+    )
+    .map_err(|e| StoreError::Internal(format!("init schema: {e}")))
+}
+
+fn dispatch_cmd(conn: &Connection, presence: &PresenceHub, cmd: StoreCmd) {
+    match cmd {
+        StoreCmd::CreateMesh { req, reply } => {
+            let _ = reply.send(op_create_mesh(conn, req));
+        }
+        StoreCmd::CreateTicket {
+            mesh_id,
+            req,
+            reply,
+        } => {
+            let _ = reply.send(op_create_ticket(conn, &mesh_id, req));
+        }
+        StoreCmd::EnrollNode { req, reply } => {
+            let _ = reply.send(op_enroll_node(conn, req));
+        }
+        StoreCmd::UploadCert {
+            mesh_id,
+            node_id,
+            cert_hex,
+            reply,
+        } => {
+            let _ = reply.send(op_upload_cert(conn, &mesh_id, &node_id, &cert_hex));
+        }
+        StoreCmd::GetNodeAuth {
+            mesh_id,
+            node_id,
+            reply,
+        } => {
+            let _ = reply.send(op_get_node_auth(conn, &mesh_id, &node_id));
+        }
+        StoreCmd::ComputeSyncDeltas {
+            mesh_id,
+            viewer_node_id,
+            since_rev,
+            reply,
+        } => {
+            let _ = reply.send(op_compute_sync_deltas(
+                conn,
+                presence,
+                &mesh_id,
+                &viewer_node_id,
+                since_rev,
+            ));
+        }
+        StoreCmd::ListNodes { mesh_id, reply } => {
+            let _ = reply.send(op_list_nodes(conn, presence, &mesh_id));
+        }
+        StoreCmd::DeleteNode {
+            mesh_id,
+            node_id,
+            reply,
+        } => {
+            let _ = reply.send(op_delete_node(conn, &mesh_id, &node_id));
+        }
+        StoreCmd::UpdateRoutes {
+            mesh_id,
+            node_id,
+            req,
+            reply,
+        } => {
+            let _ = reply.send(op_update_routes(conn, &mesh_id, &node_id, req));
+        }
+        StoreCmd::UpdateVisibility {
+            mesh_id,
+            req,
+            reply,
+        } => {
+            let _ = reply.send(op_update_visibility(conn, &mesh_id, req));
+        }
+    }
+}
+
+fn random_hex(len_bytes: usize) -> String {
+    let mut buf = vec![0u8; len_bytes];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    hex_encode(&buf)
+}
+
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+pub(crate) fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
+    let clean = hex.trim();
+    if !clean.len().is_multiple_of(2) {
+        return Err("hex string must have even length".into());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for chunk in clean.as_bytes().as_chunks::<2>().0 {
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+pub(crate) fn decode_hex_32(hex: &str) -> Result<[u8; 32], String> {
+    let bytes = decode_hex(hex)?;
+    bytes
+        .try_into()
+        .map_err(|_| "expected 32-byte (64-char) hex key".to_string())
+}
+
+fn hex_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err("invalid hex character".into()),
+    }
+}
+
+fn bump_revision(
+    tx: &rusqlite::Transaction<'_>,
+    mesh_id: &str,
+    kind: &str,
+    node_id: &str,
+    pubkey_hex: &str,
+) -> Result<u64, StoreError> {
+    tx.execute(
+        "UPDATE meshes SET revision = revision + 1 WHERE id = ?1",
+        params![mesh_id],
+    )
+    .map_err(|e| StoreError::Internal(format!("bump revision: {e}")))?;
+    let rev: i64 = tx
+        .query_row(
+            "SELECT revision FROM meshes WHERE id = ?1",
+            params![mesh_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| StoreError::Internal(format!("read revision: {e}")))?;
+    tx.execute(
+        "INSERT INTO revision_log (mesh_id, rev, kind, node_id, pubkey_hex) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![mesh_id, rev, kind, node_id, pubkey_hex],
+    )
+    .map_err(|e| StoreError::Internal(format!("insert revision_log: {e}")))?;
+    Ok(rev as u64)
+}
+
+fn op_create_mesh(
+    conn: &Connection,
+    req: CreateMeshRequest,
+) -> Result<CreateMeshResponse, StoreError> {
+    if req.name.trim().is_empty() {
+        return Err(StoreError::BadRequest("mesh name must not be empty".into()));
+    }
+    if let Some(ref c) = req.ipv4_cidr {
+        Ipv4Pool::parse(c).map_err(StoreError::BadRequest)?;
+    }
+    if let Some(ref c) = req.ipv6_cidr {
+        Ipv6Pool::parse(c).map_err(StoreError::BadRequest)?;
+    }
+    for pk in &req.ca_pubkeys {
+        decode_hex_32(pk).map_err(StoreError::BadRequest)?;
+    }
+    let mesh_id = random_hex(16);
+    let ca_json =
+        serde_json::to_string(&req.ca_pubkeys).map_err(|e| StoreError::Internal(e.to_string()))?;
+    let now = now_unix() as i64;
+    conn.execute(
+        "INSERT INTO meshes (id, name, ipv4_cidr, ipv6_cidr, ca_addr, ca_pubkeys_json, allow_all, revision, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
+        params![
+            mesh_id,
+            req.name.trim(),
+            req.ipv4_cidr,
+            req.ipv6_cidr,
+            req.ca_addr,
+            ca_json,
+            i64::from(req.allow_all),
+            now,
+        ],
+    )
+    .map_err(|e| StoreError::Internal(format!("insert mesh: {e}")))?;
+    Ok(CreateMeshResponse {
+        mesh_id,
+        name: req.name.trim().to_string(),
+        ipv4_cidr: req.ipv4_cidr,
+        ipv6_cidr: req.ipv6_cidr,
+        allow_all: req.allow_all,
+        revision: 0,
+    })
+}
+
+fn op_create_ticket(
+    conn: &Connection,
+    mesh_id: &str,
+    req: CreateTicketRequest,
+) -> Result<CreateTicketResponse, StoreError> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM meshes WHERE id = ?1",
+            params![mesh_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    if exists.is_none() {
+        return Err(StoreError::NotFound(format!("mesh '{mesh_id}' not found")));
+    }
+    if req.max_uses == 0 {
+        return Err(StoreError::BadRequest("max_uses must be >= 1".into()));
+    }
+    let token = format!("yip-tkt-{}", random_hex(32));
+    let token_hash = hex_encode(blake3::hash(token.as_bytes()).as_bytes());
+    let expires_at = now_unix().saturating_add(req.ttl_secs.max(1));
+    conn.execute(
+        "INSERT INTO tickets (token_hash, mesh_id, max_uses, used_count, expires_at, bootstrap_token_hex)
+         VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+        params![
+            token_hash,
+            mesh_id,
+            i64::from(req.max_uses),
+            expires_at as i64,
+            req.bootstrap_token_hex,
+        ],
+    )
+    .map_err(|e| StoreError::Internal(format!("insert ticket: {e}")))?;
+    Ok(CreateTicketResponse {
+        ticket: token,
+        mesh_id: mesh_id.to_string(),
+        max_uses: req.max_uses,
+        expires_at,
+    })
+}
+
+fn op_enroll_node(
+    conn: &Connection,
+    req: CtrlEnrollRequest,
+) -> Result<CtrlEnrollResponse, StoreError> {
+    let pubkey = decode_hex_32(&req.public_key).map_err(StoreError::BadRequest)?;
+    let _sign_pk = decode_hex_32(&req.sign_pubkey).map_err(StoreError::BadRequest)?;
+    let pubkey_hex = hex_encode(&pubkey);
+    let sign_pubkey_hex = req.sign_pubkey.trim().to_ascii_lowercase();
+    let node_id = hex_encode(blake3::hash(&pubkey).as_bytes());
+    let token_hash = hex_encode(blake3::hash(req.ticket.trim().as_bytes()).as_bytes());
+    let now = now_unix();
+
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| StoreError::Internal(format!("begin tx: {e}")))?;
+
+    let ticket_row: Option<(String, i64, i64, i64, Option<String>)> = tx
+        .query_row(
+            "SELECT mesh_id, max_uses, used_count, expires_at, bootstrap_token_hex
+             FROM tickets WHERE token_hash = ?1",
+            params![token_hash],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+    let (mesh_id, max_uses, used_count, expires_at, bootstrap_token_hex) =
+        ticket_row.ok_or_else(|| StoreError::Unauthorized("invalid enrolment ticket".into()))?;
+    if now > expires_at as u64 {
+        return Err(StoreError::Unauthorized(
+            "enrolment ticket has expired".into(),
+        ));
+    }
+    if used_count >= max_uses {
+        return Err(StoreError::Unauthorized(
+            "enrolment ticket has been exhausted".into(),
+        ));
+    }
+
+    let (ipv4_cidr, ipv6_cidr, ca_addr, ca_pubkeys_json): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+    ) = tx
+        .query_row(
+            "SELECT ipv4_cidr, ipv6_cidr, ca_addr, ca_pubkeys_json FROM meshes WHERE id = ?1",
+            params![mesh_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(|e| StoreError::Internal(format!("load mesh: {e}")))?;
+    let ca_pubkeys: Vec<String> = serde_json::from_str(&ca_pubkeys_json).unwrap_or_default();
+
+    // Check if this node is already enrolled (idempotent re-enrol keeps its IP leases).
+    let existing: Option<(Option<String>, String)> = tx
+        .query_row(
+            "SELECT ipv4, ipv6 FROM nodes WHERE mesh_id = ?1 AND node_id = ?2",
+            params![mesh_id, node_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+    let (ipv4_out, ipv6_out) = if let Some((v4, v6)) = existing {
+        tx.execute(
+            "UPDATE nodes SET name = COALESCE(?3, name), sign_pubkey_hex = ?4,
+             pq_pubkey_hex = COALESCE(?5, pq_pubkey_hex), endpoint = COALESCE(?6, endpoint)
+             WHERE mesh_id = ?1 AND node_id = ?2",
+            params![
+                mesh_id,
+                node_id,
+                req.name,
+                sign_pubkey_hex,
+                req.pq_public_key,
+                req.endpoint,
+            ],
+        )
+        .map_err(|e| StoreError::Internal(format!("update node: {e}")))?;
+        (v4, v6)
+    } else {
+        // Allocate IPv4 if mesh has an ipv4_cidr pool.
+        let ipv4_assigned = if let Some(ref cidr) = ipv4_cidr {
+            let pool = Ipv4Pool::parse(cidr).map_err(StoreError::Internal)?;
+            let mut used = HashSet::new();
+            {
+                let mut stmt = tx
+                    .prepare("SELECT addr FROM ip_leases WHERE mesh_id = ?1 AND family = 4")
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![mesh_id], |r| r.get::<_, String>(0))
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
+                for addr_s in rows.flatten() {
+                    if let Ok(ip) = addr_s.parse::<Ipv4Addr>() {
+                        used.insert(ip);
+                    }
+                }
+            }
+            let ip = pool.allocate(&used).map_err(StoreError::Conflict)?;
+            tx.execute(
+                "INSERT INTO ip_leases (mesh_id, family, addr, node_id) VALUES (?1, 4, ?2, ?3)",
+                params![mesh_id, ip.to_string(), node_id],
+            )
+            .map_err(|e| StoreError::Internal(format!("insert ipv4 lease: {e}")))?;
+            Some(format!("{ip}/{}", pool.prefix))
+        } else {
+            None
+        };
+
+        // Allocate IPv6 (pool if configured, otherwise cryptographic fd00::/8).
+        let v6_pool = ipv6_cidr
+            .as_deref()
+            .map(Ipv6Pool::parse)
+            .transpose()
+            .map_err(StoreError::Internal)?;
+        let mut used_v6 = HashSet::new();
+        if v6_pool.is_some() {
+            let mut stmt = tx
+                .prepare("SELECT addr FROM ip_leases WHERE mesh_id = ?1 AND family = 6")
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![mesh_id], |r| r.get::<_, String>(0))
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            for addr_s in rows.flatten() {
+                if let Ok(ip) = addr_s.parse::<Ipv6Addr>() {
+                    used_v6.insert(ip);
+                }
+            }
+        }
+        let ipv6_ip =
+            allocate_ipv6(v6_pool.as_ref(), &pubkey, &used_v6).map_err(StoreError::Conflict)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO ip_leases (mesh_id, family, addr, node_id) VALUES (?1, 6, ?2, ?3)",
+            params![mesh_id, ipv6_ip.to_string(), node_id],
+        )
+        .map_err(|e| StoreError::Internal(format!("insert ipv6 lease: {e}")))?;
+        let ipv6_assigned = format!("{ipv6_ip}/128");
+
+        tx.execute(
+            "INSERT INTO nodes (mesh_id, node_id, name, pubkey_hex, sign_pubkey_hex, pq_pubkey_hex,
+             ipv4, ipv6, endpoint, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                mesh_id,
+                node_id,
+                req.name,
+                pubkey_hex,
+                sign_pubkey_hex,
+                req.pq_public_key,
+                ipv4_assigned,
+                ipv6_assigned,
+                req.endpoint,
+                now as i64,
+            ],
+        )
+        .map_err(|e| StoreError::Internal(format!("insert node: {e}")))?;
+
+        (ipv4_assigned, ipv6_assigned)
+    };
+
+    tx.execute(
+        "UPDATE tickets SET used_count = used_count + 1 WHERE token_hash = ?1",
+        params![token_hash],
+    )
+    .map_err(|e| StoreError::Internal(format!("increment ticket: {e}")))?;
+
+    let revision = bump_revision(&tx, &mesh_id, "upsert", &node_id, &pubkey_hex)?;
+    tx.commit()
+        .map_err(|e| StoreError::Internal(format!("commit enroll: {e}")))?;
+
+    Ok(CtrlEnrollResponse {
+        mesh_id,
+        node_id,
+        ipv4: ipv4_out,
+        ipv6: ipv6_out,
+        revision,
+        ca_addr,
+        ca_pubkeys,
+        bootstrap_token_hex,
+    })
+}
+
+fn op_upload_cert(
+    conn: &Connection,
+    mesh_id: &str,
+    node_id: &str,
+    cert_hex: &str,
+) -> Result<u64, StoreError> {
+    let cert_bytes = decode_hex(cert_hex).map_err(StoreError::BadRequest)?;
+    let cert = Cert::decode(&cert_bytes)
+        .ok_or_else(|| StoreError::BadRequest("invalid encoded yip certificate".into()))?;
+
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+    let ca_json: String = tx
+        .query_row(
+            "SELECT ca_pubkeys_json FROM meshes WHERE id = ?1",
+            params![mesh_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| StoreError::Internal(e.to_string()))?
+        .ok_or_else(|| StoreError::NotFound("mesh not found".into()))?;
+    let ca_strs: Vec<String> = serde_json::from_str(&ca_json).unwrap_or_default();
+    let ca_pks: Vec<[u8; 32]> = ca_strs
+        .iter()
+        .filter_map(|s| decode_hex_32(s).ok())
+        .collect();
+    if ca_pks.is_empty() {
+        return Err(StoreError::BadRequest(
+            "mesh has no configured ca_pubkeys".into(),
+        ));
+    }
+
+    let (pubkey_hex, sign_pubkey_hex): (String, String) = tx
+        .query_row(
+            "SELECT pubkey_hex, sign_pubkey_hex FROM nodes WHERE mesh_id = ?1 AND node_id = ?2",
+            params![mesh_id, node_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| StoreError::Internal(e.to_string()))?
+        .ok_or_else(|| StoreError::NotFound("node not found".into()))?;
+    let pubkey = decode_hex_32(&pubkey_hex).map_err(StoreError::Internal)?;
+    let sign_pk = decode_hex_32(&sign_pubkey_hex).map_err(StoreError::Internal)?;
+
+    if cert.member_pubkey != pubkey || cert.member_sign_pubkey != sign_pk {
+        return Err(StoreError::BadRequest(
+            "certificate keys do not match registered node".into(),
+        ));
+    }
+    let net_id: [u8; 16] = decode_hex(mesh_id)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .unwrap_or(cert.network_id);
+    if verify_cert(
+        &cert,
+        &ca_pks,
+        &net_id,
+        &pubkey,
+        now_unix(),
+        CERT_CLOCK_SKEW_SECS,
+    )
+    .is_err()
+    {
+        return Err(StoreError::Unauthorized(
+            "certificate failed verification against mesh CA public keys".into(),
+        ));
+    }
+
+    tx.execute(
+        "UPDATE nodes SET cert_hex = ?3 WHERE mesh_id = ?1 AND node_id = ?2",
+        params![mesh_id, node_id, cert_hex.trim().to_ascii_lowercase()],
+    )
+    .map_err(|e| StoreError::Internal(e.to_string()))?;
+    let rev = bump_revision(&tx, mesh_id, "upsert", node_id, &pubkey_hex)?;
+    tx.commit()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    Ok(rev)
+}
+
+fn op_get_node_auth(
+    conn: &Connection,
+    mesh_id: &str,
+    node_id: &str,
+) -> Result<NodeAuthInfo, StoreError> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT pubkey_hex, sign_pubkey_hex FROM nodes WHERE mesh_id = ?1 AND node_id = ?2",
+            params![mesh_id, node_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    let (public_key_hex, sign_hex) =
+        row.ok_or_else(|| StoreError::Unauthorized("unknown node".into()))?;
+    let sign_pubkey = decode_hex_32(&sign_hex).map_err(StoreError::Internal)?;
+    Ok(NodeAuthInfo {
+        mesh_id: mesh_id.to_string(),
+        node_id: node_id.to_string(),
+        public_key_hex,
+        sign_pubkey,
+    })
+}
+
+fn load_visibility(
+    conn: &Connection,
+    mesh_id: &str,
+    viewer_node_id: &str,
+) -> Result<(bool, HashSet<String>), StoreError> {
+    let allow_all_i: i64 = conn
+        .query_row(
+            "SELECT allow_all FROM meshes WHERE id = ?1",
+            params![mesh_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| StoreError::Internal(e.to_string()))?
+        .ok_or_else(|| StoreError::NotFound("mesh not found".into()))?;
+    if allow_all_i != 0 {
+        return Ok((true, HashSet::new()));
+    }
+    let mut allowed = HashSet::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT target_node_id FROM peer_visibility
+             WHERE mesh_id = ?1 AND viewer_node_id = ?2",
+        )
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    let rows = stmt
+        .query_map(params![mesh_id, viewer_node_id], |r| r.get::<_, String>(0))
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    for id in rows.flatten() {
+        allowed.insert(id);
+    }
+    Ok((false, allowed))
+}
+
+fn load_node_peer(
+    conn: &Connection,
+    presence: &PresenceHub,
+    mesh_id: &str,
+    node_id: &str,
+    now: u64,
+) -> Result<Option<CtrlPeer>, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT node_id, name, pubkey_hex, sign_pubkey_hex, pq_pubkey_hex, cert_hex,
+                    ipv4, ipv6, routes_v4_json, routes_v6_json, endpoint
+             FROM nodes WHERE mesh_id = ?1 AND node_id = ?2",
+            params![mesh_id, node_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    let Some((
+        nid,
+        name,
+        public_key,
+        sign_pubkey,
+        pq_public_key,
+        cert_hex,
+        ipv4,
+        ipv6,
+        r4_json,
+        r6_json,
+        db_ep,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let (online, live_ep) = presence.get_presence(mesh_id, &nid, now);
+    let ipv4_host = ipv4.map(|s| {
+        if let Some((ip, _)) = s.split_once('/') {
+            format!("{ip}/32")
+        } else {
+            format!("{s}/32")
+        }
+    });
+    Ok(Some(CtrlPeer {
+        node_id: nid,
+        name,
+        public_key,
+        sign_pubkey,
+        pq_public_key,
+        cert_hex,
+        endpoint: live_ep.or(db_ep),
+        ipv4: ipv4_host,
+        ipv6,
+        routes_v4: serde_json::from_str(&r4_json).unwrap_or_default(),
+        routes_v6: serde_json::from_str(&r6_json).unwrap_or_default(),
+        online,
+    }))
+}
+
+fn op_list_nodes(
+    conn: &Connection,
+    presence: &PresenceHub,
+    mesh_id: &str,
+) -> Result<Vec<CtrlPeer>, StoreError> {
+    let now = now_unix();
+    let mut stmt = conn
+        .prepare("SELECT node_id FROM nodes WHERE mesh_id = ?1 ORDER BY created_at, node_id")
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    let ids: Vec<String> = stmt
+        .query_map(params![mesh_id], |r| r.get::<_, String>(0))
+        .map_err(|e| StoreError::Internal(e.to_string()))?
+        .flatten()
+        .collect();
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(p) = load_node_peer(conn, presence, mesh_id, &id, now)? {
+            out.push(p);
+        }
+    }
+    Ok(out)
+}
+
+fn op_compute_sync_deltas(
+    conn: &Connection,
+    presence: &PresenceHub,
+    mesh_id: &str,
+    viewer_node_id: &str,
+    since_rev: u64,
+) -> Result<Vec<NetmapDelta>, StoreError> {
+    let now = now_unix();
+    let current_rev: u64 =
+        conn.query_row(
+            "SELECT revision FROM meshes WHERE id = ?1",
+            params![mesh_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|e| StoreError::Internal(e.to_string()))?
+        .ok_or_else(|| StoreError::NotFound("mesh not found".into()))? as u64;
+
+    let self_addrs: Option<(Option<String>, String)> = conn
+        .query_row(
+            "SELECT ipv4, ipv6 FROM nodes WHERE mesh_id = ?1 AND node_id = ?2",
+            params![mesh_id, viewer_node_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    let (self_ipv4, self_ipv6) =
+        self_addrs.ok_or_else(|| StoreError::Unauthorized("node removed from mesh".into()))?;
+
+    let (allow_all, allowed_set) = load_visibility(conn, mesh_id, viewer_node_id)?;
+    let is_visible = |target_id: &str| -> bool {
+        target_id != viewer_node_id && (allow_all || allowed_set.contains(target_id))
+    };
+
+    // Determine whether we must send a full snapshot:
+    // - Initial sync (`since_rev == 0`), OR
+    // - A visibility change occurred after `since_rev`.
+    let visibility_changed: bool = if since_rev > 0 && since_rev < current_rev {
+        conn.query_row(
+            "SELECT 1 FROM revision_log WHERE mesh_id = ?1 AND rev > ?2 AND kind = 'visibility' LIMIT 1",
+            params![mesh_id, since_rev as i64],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|e| StoreError::Internal(e.to_string()))?
+        .is_some()
+    } else {
+        false
+    };
+
+    if since_rev == 0 || visibility_changed {
+        let all = op_list_nodes(conn, presence, mesh_id)?;
+        let visible: Vec<CtrlPeer> = all.into_iter().filter(|p| is_visible(&p.node_id)).collect();
+        return Ok(vec![NetmapDelta {
+            rev: current_rev,
+            full_snapshot: true,
+            self_ipv4,
+            self_ipv6: Some(self_ipv6),
+            upsert_peers: visible,
+            remove_peers: Vec::new(),
+            keepalive: false,
+        }]);
+    }
+
+    if since_rev >= current_rev {
+        return Ok(Vec::new());
+    }
+
+    // Incremental delta projection for revisions in (since_rev, current_rev].
+    let mut stmt = conn
+        .prepare(
+            "SELECT rev, kind, node_id, pubkey_hex FROM revision_log
+             WHERE mesh_id = ?1 AND rev > ?2 ORDER BY rev ASC",
+        )
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    let rows: Vec<(u64, String, String, String)> = stmt
+        .query_map(params![mesh_id, since_rev as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u64,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|e| StoreError::Internal(e.to_string()))?
+        .flatten()
+        .collect();
+
+    // Collapse multiple mutations to the same peer into a single compact delta at `current_rev`.
+    let mut upserted_ids: HashMap<String, ()> = HashMap::new();
+    let mut removed_pks: HashSet<String> = HashSet::new();
+    for (_rev, kind, target_id, pk_hex) in rows {
+        if target_id == viewer_node_id {
+            continue;
+        }
+        match kind.as_str() {
+            "upsert" if is_visible(&target_id) => {
+                removed_pks.remove(&pk_hex);
+                upserted_ids.insert(target_id, ());
+            }
+            "remove" => {
+                upserted_ids.remove(&target_id);
+                if !pk_hex.is_empty() && (allow_all || allowed_set.contains(&target_id)) {
+                    removed_pks.insert(pk_hex);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut upsert_peers = Vec::with_capacity(upserted_ids.len());
+    for target_id in upserted_ids.keys() {
+        if let Some(peer) = load_node_peer(conn, presence, mesh_id, target_id, now)? {
+            upsert_peers.push(peer);
+        }
+    }
+    let remove_peers: Vec<String> = removed_pks.into_iter().collect();
+
+    Ok(vec![NetmapDelta {
+        rev: current_rev,
+        full_snapshot: false,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers,
+        remove_peers,
+        keepalive: false,
+    }])
+}
+
+fn op_delete_node(conn: &Connection, mesh_id: &str, node_id: &str) -> Result<u64, StoreError> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    let pk_hex: Option<String> = tx
+        .query_row(
+            "SELECT pubkey_hex FROM nodes WHERE mesh_id = ?1 AND node_id = ?2",
+            params![mesh_id, node_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    let Some(pubkey_hex) = pk_hex else {
+        return Err(StoreError::NotFound("node not found".into()));
+    };
+    tx.execute(
+        "DELETE FROM ip_leases WHERE mesh_id = ?1 AND node_id = ?2",
+        params![mesh_id, node_id],
+    )
+    .map_err(|e| StoreError::Internal(e.to_string()))?;
+    tx.execute(
+        "DELETE FROM peer_visibility WHERE mesh_id = ?1 AND (viewer_node_id = ?2 OR target_node_id = ?2)",
+        params![mesh_id, node_id],
+    )
+    .map_err(|e| StoreError::Internal(e.to_string()))?;
+    tx.execute(
+        "DELETE FROM nodes WHERE mesh_id = ?1 AND node_id = ?2",
+        params![mesh_id, node_id],
+    )
+    .map_err(|e| StoreError::Internal(e.to_string()))?;
+    let rev = bump_revision(&tx, mesh_id, "remove", node_id, &pubkey_hex)?;
+    tx.commit()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    Ok(rev)
+}
+
+fn op_update_routes(
+    conn: &Connection,
+    mesh_id: &str,
+    node_id: &str,
+    req: UpdateRoutesRequest,
+) -> Result<u64, StoreError> {
+    for c in &req.routes_v4 {
+        Ipv4Pool::parse(c).map_err(StoreError::BadRequest)?;
+    }
+    for c in &req.routes_v6 {
+        Ipv6Pool::parse(c).map_err(StoreError::BadRequest)?;
+    }
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    let pk_hex: Option<String> = tx
+        .query_row(
+            "SELECT pubkey_hex FROM nodes WHERE mesh_id = ?1 AND node_id = ?2",
+            params![mesh_id, node_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    let Some(pubkey_hex) = pk_hex else {
+        return Err(StoreError::NotFound("node not found".into()));
+    };
+    let r4_json = serde_json::to_string(&req.routes_v4).unwrap_or_else(|_| "[]".into());
+    let r6_json = serde_json::to_string(&req.routes_v6).unwrap_or_else(|_| "[]".into());
+    tx.execute(
+        "UPDATE nodes SET routes_v4_json = ?3, routes_v6_json = ?4
+         WHERE mesh_id = ?1 AND node_id = ?2",
+        params![mesh_id, node_id, r4_json, r6_json],
+    )
+    .map_err(|e| StoreError::Internal(e.to_string()))?;
+    let rev = bump_revision(&tx, mesh_id, "upsert", node_id, &pubkey_hex)?;
+    tx.commit()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    Ok(rev)
+}
+
+fn op_update_visibility(
+    conn: &Connection,
+    mesh_id: &str,
+    req: UpdateVisibilityRequest,
+) -> Result<u64, StoreError> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    let exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM meshes WHERE id = ?1",
+            params![mesh_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    if exists.is_none() {
+        return Err(StoreError::NotFound("mesh not found".into()));
+    }
+    tx.execute(
+        "UPDATE meshes SET allow_all = ?2 WHERE id = ?1",
+        params![mesh_id, i64::from(req.allow_all)],
+    )
+    .map_err(|e| StoreError::Internal(e.to_string()))?;
+    tx.execute(
+        "DELETE FROM peer_visibility WHERE mesh_id = ?1",
+        params![mesh_id],
+    )
+    .map_err(|e| StoreError::Internal(e.to_string()))?;
+    for (viewer, target) in req.pairs {
+        tx.execute(
+            "INSERT OR IGNORE INTO peer_visibility (mesh_id, viewer_node_id, target_node_id)
+             VALUES (?1, ?2, ?3)",
+            params![mesh_id, viewer, target],
+        )
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    }
+    let rev = bump_revision(&tx, mesh_id, "visibility", "", "")?;
+    tx.commit()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    Ok(rev)
+}

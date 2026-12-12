@@ -310,6 +310,16 @@ pub struct Config {
     pub peer_allowed_ips: std::collections::HashMap<[u8; 32], Vec<(std::net::Ipv4Addr, u8)>>,
     /// Static per-peer allowed IPv6 CIDRs (`allowed_ips` / `allowed_ips_v6` inside `[peer]` blocks).
     pub peer_allowed_ips_v6: std::collections::HashMap<[u8; 32], Vec<(std::net::Ipv6Addr, u8)>>,
+    /// Optional `yip-ctrl` coordination server URL (`control_url=` or `--control <url>`).
+    pub control_url: Option<String>,
+    /// Optional `yip-ctrl` enrolment ticket (`control_ticket=` or `--ticket <ticket>`).
+    pub control_ticket: Option<String>,
+    /// Enrolled mesh ID returned by `yip-ctrl` (set at runtime after enrolment).
+    pub control_mesh_id: Option<String>,
+    /// Enrolled node ID returned by `yip-ctrl` (set at runtime after enrolment).
+    pub control_node_id: Option<String>,
+    /// Ed25519 signing private key used to authenticate `YipSig` requests to `yip-ctrl`.
+    pub control_sign_private: Option<[u8; 32]>,
 }
 
 /// Parse an IPv4 CIDR string (`10.99.0.1/24` or `10.99.0.1`, defaulting to `/32`).
@@ -957,6 +967,8 @@ impl Config {
             [u8; 32],
             Vec<(std::net::Ipv6Addr, u8)>,
         > = std::collections::HashMap::new();
+        let mut control_url: Option<String> = None;
+        let mut control_ticket: Option<String> = None;
 
         for line in text.lines() {
             let line = line.trim();
@@ -1439,6 +1451,18 @@ impl Config {
                         ));
                     }
                 }
+                "control_url" => {
+                    let clean = val.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                    if !clean.is_empty() {
+                        control_url = Some(clean.to_string());
+                    }
+                }
+                "control_ticket" => {
+                    let clean = val.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                    if !clean.is_empty() {
+                        control_ticket = Some(clean.to_string());
+                    }
+                }
                 "allowed_ips_v6" => {
                     let parsed = parse_ipv6_cidr_list(val)?;
                     if in_peer_block || cur_pk.is_some() {
@@ -1503,7 +1527,7 @@ impl Config {
             && roots.is_some()
             && member_sign_private.is_some()
             && network_id.is_some();
-        if peers.is_empty() && !mesh_mode {
+        if peers.is_empty() && !mesh_mode && control_url.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "no peers configured (use [peer] blocks or legacy peer_public/peer_endpoint, \
@@ -1765,6 +1789,11 @@ impl Config {
             advertise_routes_v4,
             peer_allowed_ips,
             peer_allowed_ips_v6,
+            control_url,
+            control_ticket,
+            control_mesh_id: None,
+            control_node_id: None,
+            control_sign_private: None,
         })
     }
 }

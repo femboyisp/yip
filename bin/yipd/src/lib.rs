@@ -7,6 +7,7 @@ pub mod config;
 pub mod control;
 pub mod control_codec;
 pub mod crypto_pool;
+pub mod ctrl_client;
 pub mod dataplane;
 mod epoch;
 pub mod flow;
