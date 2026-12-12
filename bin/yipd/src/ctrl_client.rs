@@ -199,7 +199,7 @@ pub fn enroll_with_controller(
         let ca_addr: std::net::SocketAddr = ca_addr_str
             .parse()
             .map_err(|e| format!("invalid ca_addr '{ca_addr_str}': {e}"))?;
-        let bs_bytes = decode_hex_bytes(bs_hex)?;
+        let bs_bytes = decode_hex(bs_hex)?;
         let bs_token: yip_ca::policy::BootstrapToken = serde_json::from_slice(&bs_bytes)
             .map_err(|e| format!("decode bootstrap token: {e}"))?;
         let tags = token_cert_tags(&bs_token, p.pq_public_key);
@@ -268,7 +268,8 @@ fn token_cert_tags(
     tags
 }
 
-fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
+/// Decodes lowercase or uppercase hex.
+pub fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
     let clean = hex.trim();
     if !clean.len().is_multiple_of(2) {
         return Err("odd hex length".into());

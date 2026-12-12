@@ -9,6 +9,8 @@ pub mod control_codec;
 pub mod crypto_pool;
 pub mod ctrl_client;
 pub mod ctrl_conn;
+pub mod ctrl_policy;
+pub mod ctrl_routes;
 pub mod dataplane;
 mod epoch;
 pub mod flow;

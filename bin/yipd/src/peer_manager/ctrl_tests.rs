@@ -1,0 +1,331 @@
+//! What a node takes from `yip-ctrl` (#370): vetting, static peers, routes.
+
+use super::testutil::*;
+use super::*;
+use crate::ctrl_routes::Route;
+use ed25519_dalek::{Signer as _, SigningKey};
+use yip_crypto::generate_keypair;
+use yip_membership::cert::cert_signing_body;
+use yip_proto::ctrl::{CtrlPeer, NetmapDelta};
+
+fn hex(b: &[u8]) -> String {
+    crate::config::hex_encode(b)
+}
+
+fn ctrl_peer(pk: [u8; 32], ipv4: Option<&str>, routes_v4: &[&str]) -> CtrlPeer {
+    CtrlPeer {
+        node_id: hex(&pk[..8]),
+        name: None,
+        public_key: hex(&pk),
+        sign_pubkey: hex(&[0; 32]),
+        pq_public_key: None,
+        cert_hex: None,
+        endpoint: Some("192.0.2.10:443".into()),
+        ipv4: ipv4.map(Into::into),
+        ipv6: format!("{}/128", node_addr(&pk)),
+        routes_v4: routes_v4.iter().map(|s| s.to_string()).collect(),
+        routes_v6: Vec::new(),
+        online: true,
+    }
+}
+
+fn delta(full: bool, upsert: Vec<CtrlPeer>, remove: Vec<String>) -> NetmapDelta {
+    NetmapDelta {
+        rev: 1,
+        full_snapshot: full,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers: upsert,
+        remove_peers: remove,
+        keepalive: false,
+    }
+}
+
+fn v4(s: &str) -> (Ipv4Addr, u8) {
+    crate::config::parse_ipv4_cidr(s).unwrap()
+}
+
+fn plain_pm() -> PeerManager {
+    let mut pm = test_peer_manager();
+    pm.set_local_ipv4(Some(v4("10.55.0.1/24")));
+    pm
+}
+
+#[test]
+fn a_controller_peer_gets_its_lease_as_a_host_route() {
+    let mut pm = plain_pm();
+    let b = generate_keypair().public;
+    let vetted = pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(b, Some("10.55.0.2/24"), &[])],
+        vec![],
+    ));
+    assert!(pm.is_ctrl_peer(&b));
+    assert_eq!(pm.peer_routes_v4(&b), vec![v4("10.55.0.2/32")]);
+    assert_eq!(vetted.upsert_peers[0].routes_v4, vec!["10.55.0.2/32"]);
+    assert_eq!(vetted.upsert_peers[0].ipv4, None);
+    assert!(pm
+        .ctrl_desired_routes()
+        .contains(&Route::v4("10.55.0.2".parse().unwrap(), 32)));
+    assert!(pm
+        .ctrl_desired_routes()
+        .contains(&Route::v6(node_addr(&b), 128)));
+}
+
+#[test]
+fn a_default_route_or_one_over_this_node_is_not_installed() {
+    let mut pm = plain_pm();
+    let b = generate_keypair().public;
+    pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(
+            b,
+            Some("10.55.0.2/32"),
+            &["0.0.0.0/0", "10.55.0.0/24", "192.168.9.0/24"],
+        )],
+        vec![],
+    ));
+    assert_eq!(
+        pm.peer_routes_v4(&b),
+        vec![v4("10.55.0.2/32"), v4("192.168.9.0/24")]
+    );
+    assert!(!pm
+        .ctrl_desired_routes()
+        .contains(&Route::v4(Ipv4Addr::UNSPECIFIED, 0)));
+
+    // With control_allow_exit the default route is kept.
+    pm.set_ctrl_allow_exit(true);
+    pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(b, Some("10.55.0.2/32"), &["0.0.0.0/0"])],
+        vec![],
+    ));
+    assert!(pm
+        .ctrl_desired_routes()
+        .contains(&Route::v4(Ipv4Addr::UNSPECIFIED, 0)));
+}
+
+#[test]
+fn a_peer_cannot_take_another_peers_address() {
+    let mut pm = plain_pm();
+    let b = generate_keypair().public;
+    let c = generate_keypair().public;
+    pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(b, Some("10.55.0.2/32"), &[])],
+        vec![],
+    ));
+    // An incremental delta: c claims b's address and a /31 over it.
+    pm.apply_netmap_delta(&delta(
+        false,
+        vec![ctrl_peer(
+            c,
+            Some("10.55.0.2/32"),
+            &["10.55.0.2/31", "10.55.0.3/32"],
+        )],
+        vec![],
+    ));
+    assert_eq!(pm.peer_routes_v4(&b), vec![v4("10.55.0.2/32")]);
+    assert_eq!(pm.peer_routes_v4(&c), vec![v4("10.55.0.3/32")]);
+
+    // Within one snapshot the first claim wins.
+    pm.apply_netmap_delta(&delta(
+        true,
+        vec![
+            ctrl_peer(c, Some("10.55.0.7/32"), &[]),
+            ctrl_peer(b, Some("10.55.0.7/32"), &[]),
+        ],
+        vec![],
+    ));
+    assert_eq!(pm.peer_routes_v4(&c), vec![v4("10.55.0.7/32")]);
+    assert!(pm.peer_routes_v4(&b).is_empty());
+}
+
+#[test]
+fn static_peers_and_allowed_ips_survive_the_controller() {
+    let static_kp = generate_keypair();
+    let local = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[PeerConfig {
+            public_key: static_kp.public,
+            endpoint: Some("198.51.100.1:443".parse().unwrap()),
+            alias: Some("static".into()),
+            kem: None,
+            pq_public_key: None,
+        }],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    pm.set_local_ipv4(Some(v4("10.55.0.1/24")));
+    let mut allowed = HashMap::new();
+    allowed.insert(static_kp.public, vec![v4("172.16.0.0/16")]);
+    pm.set_peer_allowed_ips(allowed);
+
+    let b = generate_keypair().public;
+    // The snapshot omits the static peer, claims its prefix for b, and
+    // tries to repoint the static peer.
+    let mut hijack = ctrl_peer(static_kp.public, Some("10.55.0.9/32"), &[]);
+    hijack.endpoint = Some("203.0.113.66:443".into());
+    pm.apply_netmap_delta(&delta(
+        true,
+        vec![
+            ctrl_peer(b, Some("10.55.0.2/32"), &["172.16.5.0/24"]),
+            hijack,
+        ],
+        vec![],
+    ));
+    let idx = pm
+        .index_of_pubkey(&static_kp.public)
+        .expect("static peer kept");
+    assert_eq!(
+        pm.peers[idx].endpoint,
+        Some("198.51.100.1:443".parse().unwrap())
+    );
+    assert!(!pm.is_ctrl_peer(&static_kp.public));
+    assert_eq!(
+        pm.peer_routes_v4(&static_kp.public),
+        vec![v4("172.16.0.0/16")]
+    );
+    assert_eq!(pm.peer_routes_v4(&b), vec![v4("10.55.0.2/32")]);
+
+    // Removing the static peer by name, or an empty snapshot, leaves it.
+    pm.apply_netmap_delta(&delta(false, vec![], vec![hex(&static_kp.public)]));
+    pm.apply_netmap_delta(&delta(true, vec![], vec![]));
+    assert!(pm.index_of_pubkey(&static_kp.public).is_some());
+    assert!(
+        pm.index_of_pubkey(&b).is_none(),
+        "b is gone with the snapshot"
+    );
+    assert_eq!(
+        pm.peer_routes_v4(&static_kp.public),
+        vec![v4("172.16.0.0/16")]
+    );
+    // Static routes stay wanted, so the route thread never deletes them.
+    assert!(pm
+        .ctrl_desired_routes()
+        .contains(&Route::v4("172.16.0.0".parse().unwrap(), 16)));
+}
+
+#[test]
+fn a_removed_peer_loses_its_kernel_routes() {
+    let mut pm = plain_pm();
+    let b = generate_keypair().public;
+    pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(b, Some("10.55.0.2/32"), &[])],
+        vec![],
+    ));
+    assert!(!pm.ctrl_desired_routes().is_empty());
+    pm.apply_netmap_delta(&delta(false, vec![], vec![hex(&b)]));
+    assert!(pm.ctrl_desired_routes().is_empty());
+    assert!(!pm.is_ctrl_peer(&b));
+}
+
+fn signed_cert(ca: &SigningKey, member: [u8; 32], ipv4: Option<&str>, routes: &[&str]) -> String {
+    let mut c = mk_cert(ca, member, [9; 32]);
+    if let Some(ip) = ipv4 {
+        let (a, p) = v4(ip);
+        c.set_node_ipv4(a, p);
+    }
+    let r: Vec<_> = routes.iter().map(|s| v4(s)).collect();
+    c.set_advertised_routes_v4(&r);
+    c.ca_sig = ca.sign(&cert_signing_body(&c)).to_bytes();
+    let mut out = Vec::new();
+    c.encode(&mut out);
+    hex(&out)
+}
+
+fn ca_pm(ca: &SigningKey) -> PeerManager {
+    let local = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership_for(ca, local.public)),
+        false,
+    );
+    pm.set_local_ipv4(Some(v4("10.55.0.1/24")));
+    pm
+}
+
+#[test]
+fn in_a_ca_mesh_a_peer_needs_a_certificate_that_verifies() {
+    let ca = SigningKey::from_bytes(&[42; 32]);
+    let rogue = SigningKey::from_bytes(&[43; 32]);
+    let mut pm = ca_pm(&ca);
+    let no_cert = generate_keypair().public;
+    let bad_cert = generate_keypair().public;
+    let wrong_key = generate_keypair().public;
+    let good = generate_keypair().public;
+
+    let mut p_bad = ctrl_peer(bad_cert, Some("10.55.0.3/32"), &[]);
+    p_bad.cert_hex = Some(signed_cert(&rogue, bad_cert, Some("10.55.0.3/32"), &[]));
+    let mut p_wrong = ctrl_peer(wrong_key, Some("10.55.0.4/32"), &[]);
+    // A real certificate, but for another node.
+    p_wrong.cert_hex = Some(signed_cert(&ca, good, Some("10.55.0.4/32"), &[]));
+    let mut p_good = ctrl_peer(
+        good,
+        Some("10.55.0.5/32"),
+        &["192.168.7.0/24", "192.168.8.0/24"],
+    );
+    p_good.cert_hex = Some(signed_cert(
+        &ca,
+        good,
+        Some("10.55.0.5/24"),
+        &["192.168.7.0/24"],
+    ));
+
+    pm.apply_netmap_delta(&delta(
+        true,
+        vec![
+            ctrl_peer(no_cert, Some("10.55.0.2/32"), &[]),
+            p_bad,
+            p_wrong,
+            p_good.clone(),
+        ],
+        vec![],
+    ));
+    assert!(pm.index_of_pubkey(&no_cert).is_none());
+    assert!(pm.index_of_pubkey(&bad_cert).is_none());
+    assert!(pm.index_of_pubkey(&wrong_key).is_none());
+    assert!(pm.is_ctrl_peer(&good));
+    // Only what the certificate grants: its address and 192.168.7.0/24.
+    assert_eq!(
+        pm.peer_routes_v4(&good),
+        vec![v4("10.55.0.5/32"), v4("192.168.7.0/24")]
+    );
+
+    // If a later delta carries the peer without its certificate, it goes.
+    let mut stripped = p_good;
+    stripped.cert_hex = None;
+    let vetted = pm.apply_netmap_delta(&delta(false, vec![stripped], vec![]));
+    assert_eq!(vetted.remove_peers, vec![hex(&good)]);
+    assert!(pm.index_of_pubkey(&good).is_none());
+}
+
+#[test]
+fn worker_shards_apply_what_shard_0_vetted() {
+    let ca = SigningKey::from_bytes(&[42; 32]);
+    let mut shard0 = ca_pm(&ca);
+    let good = generate_keypair().public;
+    let mut p = ctrl_peer(good, Some("10.55.0.5/32"), &["192.168.8.0/24"]);
+    p.cert_hex = Some(signed_cert(&ca, good, Some("10.55.0.5/32"), &[]));
+    let rogue = generate_keypair().public;
+    let vetted = shard0.apply_netmap_delta(&delta(
+        true,
+        vec![p, ctrl_peer(rogue, Some("10.55.0.6/32"), &[])],
+        vec![],
+    ));
+
+    // A worker shard has no membership; it applies the vetted delta as is.
+    let mut worker = test_peer_manager();
+    worker.apply_vetted_netmap_delta(&vetted);
+    assert!(worker.index_of_pubkey(&rogue).is_none());
+    assert_eq!(worker.peer_routes_v4(&good), vec![v4("10.55.0.5/32")]);
+}

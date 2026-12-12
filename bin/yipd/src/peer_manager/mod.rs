@@ -71,7 +71,7 @@
 //! `Outcome::None`, never corrupted state.
 
 use rustc_hash::FxHashMap;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use yip_io::poll::{Dispatch, DispatchOut, EgressDatagram};
@@ -662,6 +662,17 @@ pub struct PeerManager {
     ctrl_routes_v4: HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>>,
     /// Cumulative IPv6 routes owned by `yip-ctrl` peers.
     ctrl_routes_v6: HashMap<[u8; 32], Vec<(Ipv6Addr, u8)>>,
+    /// Peers the controller added; only these does it update or remove.
+    ctrl_peers: HashSet<[u8; 32]>,
+    /// Static per-peer allowed IPs from config, kept apart from the controller's.
+    static_allowed_v4: HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>>,
+    static_allowed_v6: HashMap<[u8; 32], Vec<(Ipv6Addr, u8)>>,
+    /// Accept default routes from the controller (`control_allow_exit`).
+    ctrl_allow_exit: bool,
+    /// Background kernel-route thread for controller peers (shard 0 only).
+    ctrl_route_sync: Option<crate::ctrl_routes::RouteSync>,
+    /// The kernel routes last handed to `ctrl_route_sync`.
+    ctrl_desired_routes: std::collections::BTreeSet<crate::ctrl_routes::Route>,
 }
 
 /// Summary report returned after a dynamic configuration reload.
@@ -881,6 +892,12 @@ impl PeerManager {
             ctrl_sync: None,
             ctrl_routes_v4: HashMap::new(),
             ctrl_routes_v6: HashMap::new(),
+            ctrl_peers: HashSet::new(),
+            static_allowed_v4: HashMap::new(),
+            static_allowed_v6: HashMap::new(),
+            ctrl_allow_exit: false,
+            ctrl_route_sync: None,
+            ctrl_desired_routes: std::collections::BTreeSet::new(),
         };
 
         // Roots are pre-vetted (CA-signed root set) and therefore always-admit,
@@ -901,12 +918,29 @@ impl PeerManager {
 
     /// Replace the static per-peer IPv4 `allowed_ips` table (from `Config::peer_allowed_ips`).
     pub fn set_peer_allowed_ips(&mut self, map: HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>>) {
-        self.route_table_v4.set_static_routes(map);
+        self.static_allowed_v4 = map;
+        self.refresh_allowed_ips();
     }
 
     /// Replace the static per-peer IPv6 `allowed_ips` table (from `Config::peer_allowed_ips_v6`).
     pub fn set_peer_allowed_ips_v6(&mut self, map: HashMap<[u8; 32], Vec<(Ipv6Addr, u8)>>) {
-        self.route_table_v6.set_static_routes(map);
+        self.static_allowed_v6 = map;
+        self.refresh_allowed_ips();
+    }
+
+    /// Rebuilds the route tables' explicit entries: static config first, then
+    /// the controller's routes for its own peers.
+    fn refresh_allowed_ips(&mut self) {
+        let mut v4 = self.static_allowed_v4.clone();
+        for (pk, routes) in &self.ctrl_routes_v4 {
+            v4.entry(*pk).or_insert_with(|| routes.clone());
+        }
+        let mut v6 = self.static_allowed_v6.clone();
+        for (pk, routes) in &self.ctrl_routes_v6 {
+            v6.entry(*pk).or_insert_with(|| routes.clone());
+        }
+        self.route_table_v4.set_static_routes(v4);
+        self.route_table_v6.set_static_routes(v6);
     }
 
     /// Set the local mesh IPv4 address/prefix for `yipctl status` reporting.
@@ -2011,7 +2045,34 @@ impl PeerManager {
 
     /// Attach the background `yip-ctrl` resumable netmap sync client (#370).
     pub fn set_ctrl_sync(&mut self, client: Option<crate::ctrl_client::CtrlSyncClient>) {
+        if client.is_some()
+            && self.shard_id == 0
+            && !self.device_name.is_empty()
+            && self.ctrl_route_sync.is_none()
+        {
+            match crate::ctrl_routes::RouteSync::spawn(Box::new(crate::ctrl_routes::IpRoute {
+                device: self.device_name.clone(),
+            })) {
+                Ok(rs) => self.ctrl_route_sync = Some(rs),
+                Err(e) => eprintln!("yipd: {e}; controller routes will not reach the kernel"),
+            }
+        }
         self.ctrl_sync = client;
+    }
+
+    /// Accept default routes (`0.0.0.0/0`, `::/0`) from the controller.
+    pub fn set_ctrl_allow_exit(&mut self, allow: bool) {
+        self.ctrl_allow_exit = allow;
+    }
+
+    /// The kernel routes this node wants for controller peers (for tests and status).
+    pub fn ctrl_desired_routes(&self) -> &std::collections::BTreeSet<crate::ctrl_routes::Route> {
+        &self.ctrl_desired_routes
+    }
+
+    /// Whether `pk` is a peer the controller manages.
+    pub fn is_ctrl_peer(&self, pk: &[u8; 32]) -> bool {
+        self.ctrl_peers.contains(pk)
     }
 
     /// Drains any pending [`yip_proto::ctrl::NetmapDelta`] updates from `yip-ctrl`
@@ -2023,47 +2084,213 @@ impl PeerManager {
         };
         let count = deltas.len();
         for delta in deltas {
-            self.apply_netmap_delta(&delta);
-            if self.shard_id == 0 && !delta.keepalive {
+            if delta.keepalive {
+                continue;
+            }
+            let vetted = self.apply_netmap_delta(&delta);
+            if self.shard_id == 0 {
+                // Worker shards hold no CA keys: they get the vetted delta.
                 self.shard_msgs
-                    .push(crate::sharding::ShardMsg::NetmapDelta(Box::new(delta)));
+                    .push(crate::sharding::ShardMsg::NetmapDelta(Box::new(vetted)));
             }
         }
         count
     }
 
-    /// Applies one `yip-ctrl` [`yip_proto::ctrl::NetmapDelta`] live to this
-    /// `PeerManager`: adds/updates/removes peers, refreshes IPv4/IPv6 routing
-    /// tables, and installs kernel routes from shard 0 without tearing down
-    /// established sessions of unchanged peers.
-    pub fn apply_netmap_delta(&mut self, delta: &yip_proto::ctrl::NetmapDelta) {
+    /// Vets one `yip-ctrl` [`yip_proto::ctrl::NetmapDelta`] and applies it
+    /// live: adds, updates and removes controller peers, refreshes the route
+    /// tables, and hands kernel routes to the background route thread,
+    /// without touching established sessions of unchanged peers. Returns the
+    /// vetted delta, which is what worker shards apply.
+    pub fn apply_netmap_delta(
+        &mut self,
+        delta: &yip_proto::ctrl::NetmapDelta,
+    ) -> yip_proto::ctrl::NetmapDelta {
+        let vetted = self.vet_netmap_delta(delta);
+        self.apply_vetted_netmap_delta(&vetted);
+        vetted
+    }
+
+    /// Drops everything the controller may not decide (see [`crate::ctrl_policy`]):
+    /// static peers, peers without a valid CA certificate in a CA-backed mesh,
+    /// and routes outside what the policy allows. Each kept peer's routes end
+    /// up in `routes_v4` / `routes_v6`, already checked.
+    pub fn vet_netmap_delta(
+        &self,
+        delta: &yip_proto::ctrl::NetmapDelta,
+    ) -> yip_proto::ctrl::NetmapDelta {
+        use crate::ctrl_policy::{cert_grants_v4, filter_v4, filter_v6, RouteLimits};
+        let mut out = yip_proto::ctrl::NetmapDelta {
+            rev: delta.rev,
+            full_snapshot: delta.full_snapshot,
+            self_ipv4: delta.self_ipv4.clone(),
+            self_ipv6: delta.self_ipv6.clone(),
+            upsert_peers: Vec::new(),
+            remove_peers: Vec::new(),
+            keepalive: delta.keepalive,
+        };
+        if delta.keepalive {
+            return out;
+        }
+        let limits = RouteLimits {
+            allow_exit: self.ctrl_allow_exit,
+            own_v4: self.local_ipv4.map(|(ip, _)| ip),
+            own_v6: vec![node_addr(&self.local_pub)],
+        };
+        let removed: HashSet<[u8; 32]> = delta
+            .remove_peers
+            .iter()
+            .filter_map(|h| crate::config::hex_to_32(h).ok())
+            .collect();
+        // Prefixes held by others: static config always; the controller's own
+        // only when this delta builds on them (not a full snapshot).
+        let mut held_v4: Vec<(Ipv4Addr, u8)> =
+            self.static_allowed_v4.values().flatten().copied().collect();
+        let mut held_v6: Vec<(Ipv6Addr, u8)> =
+            self.static_allowed_v6.values().flatten().copied().collect();
+        let upserted: HashSet<[u8; 32]> = delta
+            .upsert_peers
+            .iter()
+            .filter_map(|p| crate::config::hex_to_32(&p.public_key).ok())
+            .collect();
+        if !delta.full_snapshot {
+            for (pk, r) in &self.ctrl_routes_v4 {
+                if !removed.contains(pk) && !upserted.contains(pk) {
+                    held_v4.extend(r.iter().copied());
+                }
+            }
+            for (pk, r) in &self.ctrl_routes_v6 {
+                if !removed.contains(pk) && !upserted.contains(pk) {
+                    held_v6.extend(r.iter().copied());
+                }
+            }
+        }
+
+        let ca_mesh = self.membership.is_some();
+        let now = now_secs();
+        let mut seen: HashSet<[u8; 32]> = HashSet::new();
+        for peer in &delta.upsert_peers {
+            let Ok(pk) = crate::config::hex_to_32(&peer.public_key) else {
+                continue;
+            };
+            if pk == self.local_pub || !seen.insert(pk) {
+                continue;
+            }
+            if self.index_of_pubkey(&pk).is_some() && !self.ctrl_peers.contains(&pk) {
+                eprintln!(
+                    "yipd: ctrl: ignoring {} (configured locally)",
+                    &peer.public_key[..8]
+                );
+                continue;
+            }
+            let mut granted = None;
+            let mut pq_from_cert = None;
+            if ca_mesh {
+                let cert = peer
+                    .cert_hex
+                    .as_deref()
+                    .and_then(|h| crate::ctrl_client::decode_hex(h).ok())
+                    .and_then(|b| yip_membership::Cert::decode(&b));
+                let valid = cert.filter(|c| {
+                    self.membership
+                        .as_ref()
+                        .is_some_and(|m| m.verify_cert(c, &pk, now))
+                });
+                let Some(cert) = valid else {
+                    eprintln!(
+                        "yipd: ctrl: dropping {}: no CA certificate that verifies",
+                        &peer.public_key[..8]
+                    );
+                    if self.ctrl_peers.contains(&pk) {
+                        out.remove_peers.push(peer.public_key.clone());
+                    }
+                    continue;
+                };
+                granted = Some(cert_grants_v4(&cert));
+                pq_from_cert = cert.pq_encaps_key().map(crate::config::hex_encode);
+            }
+
+            let mut claimed_v4 = Vec::new();
+            if let Some(ref ip4) = peer.ipv4 {
+                if let Ok(c) = crate::config::parse_ipv4_cidr(ip4) {
+                    // The pool lease is a host address, whatever prefix it carries.
+                    claimed_v4.push((c.0, 32));
+                }
+            }
+            claimed_v4.extend(
+                peer.routes_v4
+                    .iter()
+                    .filter_map(|r| crate::config::parse_ipv4_cidr(r).ok()),
+            );
+            let crypto_v6 = node_addr(&pk);
+            let mut claimed_v6 = Vec::new();
+            if let Ok((ip6, p6)) = crate::config::parse_ipv6_cidr(&peer.ipv6) {
+                if ip6 != crypto_v6 || p6 != 128 {
+                    claimed_v6.push((ip6, p6));
+                }
+            }
+            claimed_v6.extend(
+                peer.routes_v6
+                    .iter()
+                    .filter_map(|r| crate::config::parse_ipv6_cidr(r).ok()),
+            );
+            let (kept_v4, mut dropped) =
+                filter_v4(&claimed_v4, granted.as_deref(), &held_v4, &limits);
+            let (kept_v6, dropped_v6) = filter_v6(&claimed_v6, ca_mesh, &held_v6, &limits);
+            dropped.extend(dropped_v6);
+            for d in &dropped {
+                eprintln!("yipd: ctrl: not routing {d} to {}", &peer.public_key[..8]);
+            }
+            held_v4.extend(kept_v4.iter().copied());
+            held_v6.extend(kept_v6.iter().copied());
+
+            let mut v = peer.clone();
+            v.ipv4 = None;
+            v.ipv6 = format!("{crypto_v6}/128");
+            v.routes_v4 = kept_v4.iter().map(|(ip, p)| format!("{ip}/{p}")).collect();
+            v.routes_v6 = kept_v6.iter().map(|(ip, p)| format!("{ip}/{p}")).collect();
+            if pq_from_cert.is_some() {
+                v.pq_public_key = pq_from_cert;
+            }
+            out.upsert_peers.push(v);
+        }
+        for h in &delta.remove_peers {
+            if let Ok(pk) = crate::config::hex_to_32(h) {
+                if self.ctrl_peers.contains(&pk) && !out.remove_peers.contains(h) {
+                    out.remove_peers.push(h.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Applies a delta [`Self::vet_netmap_delta`] already vetted. Worker shards
+    /// call this with what shard 0 forwards.
+    pub fn apply_vetted_netmap_delta(&mut self, delta: &yip_proto::ctrl::NetmapDelta) {
         if delta.keepalive {
             return;
         }
         if delta.full_snapshot {
-            let keep: std::collections::HashSet<[u8; 32]> = delta
+            let keep: HashSet<[u8; 32]> = delta
                 .upsert_peers
                 .iter()
                 .filter_map(|p| crate::config::hex_to_32(&p.public_key).ok())
                 .collect();
-            let to_remove: Vec<[u8; 32]> = self
-                .peers
+            let gone: Vec<[u8; 32]> = self
+                .ctrl_peers
                 .iter()
-                .map(|p| p.pubkey)
-                .filter(|pk| !keep.contains(pk))
+                .filter(|pk| !keep.contains(*pk))
+                .copied()
                 .collect();
-            for pk in to_remove {
-                self.ctrl_routes_v4.remove(&pk);
-                self.ctrl_routes_v6.remove(&pk);
-                let _ = self.remove_peer(&pk);
+            for pk in gone {
+                self.forget_ctrl_peer(&pk);
             }
         }
-
         for pk_hex in &delta.remove_peers {
             if let Ok(pk) = crate::config::hex_to_32(pk_hex) {
-                self.ctrl_routes_v4.remove(&pk);
-                self.ctrl_routes_v6.remove(&pk);
-                let _ = self.remove_peer(&pk);
+                if self.ctrl_peers.contains(&pk) {
+                    self.forget_ctrl_peer(&pk);
+                }
             }
         }
 
@@ -2078,103 +2305,107 @@ impl PeerManager {
                 .endpoint
                 .as_deref()
                 .and_then(|s| s.parse::<SocketAddr>().ok());
-            let pq_public_key = peer.pq_public_key.as_deref().and_then(|h| {
-                if !h.len().is_multiple_of(2) {
-                    return None;
-                }
-                let mut out = Vec::with_capacity(h.len() / 2);
-                for chunk in h.as_bytes().as_chunks::<2>().0 {
-                    let hi = (chunk[0] as char).to_digit(16)? as u8;
-                    let lo = (chunk[1] as char).to_digit(16)? as u8;
-                    out.push((hi << 4) | lo);
-                }
-                Some(out)
-            });
+            let pq_public_key = peer
+                .pq_public_key
+                .as_deref()
+                .and_then(|h| crate::ctrl_client::decode_hex(h).ok());
 
-            if let Some(idx) = self.index_of_pubkey(&pk) {
-                if let Some(ep) = endpoint {
-                    if self.peers[idx].endpoint != Some(ep) {
-                        self.set_endpoint(idx, Some(ep));
+            match self.index_of_pubkey(&pk) {
+                Some(idx) if self.ctrl_peers.contains(&pk) => {
+                    if let Some(ep) = endpoint {
+                        if self.peers[idx].endpoint != Some(ep) {
+                            self.set_endpoint(idx, Some(ep));
+                        }
+                    }
+                    if let Some(ref alias) = peer.name {
+                        self.peers[idx].alias = Some(alias.clone());
+                    }
+                    if let Some(pq_pk) = pq_public_key {
+                        self.peers[idx].pq_public_key = Some(pq_pk);
                     }
                 }
-                if let Some(ref alias) = peer.name {
-                    self.peers[idx].alias = Some(alias.clone());
+                // Configured locally: the controller does not touch it.
+                Some(_) => continue,
+                None => {
+                    if self
+                        .add_peer(PeerConfig {
+                            public_key: pk,
+                            endpoint,
+                            alias: peer.name.clone(),
+                            kem: None,
+                            pq_public_key,
+                        })
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    self.ctrl_peers.insert(pk);
                 }
-                if let Some(pq_pk) = pq_public_key {
-                    self.peers[idx].pq_public_key = Some(pq_pk);
-                }
-            } else {
-                let _ = self.add_peer(PeerConfig {
-                    public_key: pk,
-                    endpoint,
-                    alias: peer.name.clone(),
-                    kem: None,
-                    pq_public_key,
-                });
             }
 
-            let mut v4_cidrs = Vec::new();
-            if let Some(ref ip4) = peer.ipv4 {
-                if let Ok(c) = crate::config::parse_ipv4_cidr(ip4) {
-                    v4_cidrs.push(c);
-                }
-            }
-            for r in &peer.routes_v4 {
-                if let Ok(c) = crate::config::parse_ipv4_cidr(r) {
-                    if !v4_cidrs.contains(&c) {
-                        v4_cidrs.push(c);
-                    }
-                }
-            }
-            if v4_cidrs.is_empty() {
+            let v4: Vec<(Ipv4Addr, u8)> = peer
+                .routes_v4
+                .iter()
+                .filter_map(|r| crate::config::parse_ipv4_cidr(r).ok())
+                .collect();
+            if v4.is_empty() {
                 self.ctrl_routes_v4.remove(&pk);
             } else {
-                self.ctrl_routes_v4.insert(pk, v4_cidrs);
+                self.ctrl_routes_v4.insert(pk, v4);
             }
-
-            let mut v6_cidrs = Vec::new();
-            let crypto_v6 = node_addr(&pk);
-            if let Ok((ip6, p6)) = crate::config::parse_ipv6_cidr(&peer.ipv6) {
-                if ip6 != crypto_v6 || p6 != 128 {
-                    v6_cidrs.push((ip6, p6));
-                }
-            }
-            for r in &peer.routes_v6 {
-                if let Ok(c) = crate::config::parse_ipv6_cidr(r) {
-                    if !v6_cidrs.contains(&c) {
-                        v6_cidrs.push(c);
-                    }
-                }
-            }
-            if v6_cidrs.is_empty() {
+            let v6: Vec<(Ipv6Addr, u8)> = peer
+                .routes_v6
+                .iter()
+                .filter_map(|r| crate::config::parse_ipv6_cidr(r).ok())
+                .collect();
+            if v6.is_empty() {
                 self.ctrl_routes_v6.remove(&pk);
             } else {
-                self.ctrl_routes_v6.insert(pk, v6_cidrs);
+                self.ctrl_routes_v6.insert(pk, v6);
             }
         }
 
-        self.set_peer_allowed_ips(self.ctrl_routes_v4.clone());
-        self.set_peer_allowed_ips_v6(self.ctrl_routes_v6.clone());
-
-        let peer_addrs: Vec<Ipv6Addr> = self.peers.iter().map(|p| p.addr).collect();
-        let all_v4: Vec<(Ipv4Addr, u8)> = self
-            .ctrl_routes_v4
-            .values()
-            .flat_map(|v| v.iter().copied())
-            .collect();
-        let all_v6: Vec<(Ipv6Addr, u8)> = self
-            .ctrl_routes_v6
-            .values()
-            .flat_map(|v| v.iter().copied())
-            .collect();
-        crate::tunnel::install_peer_routes_if_shard0(
-            self.shard_id,
-            &self.device_name,
-            &peer_addrs,
-            &all_v6,
-            &all_v4,
-        );
+        self.refresh_allowed_ips();
+        self.sync_ctrl_kernel_routes();
         self.metrics.update_peer_stats(self.list_peers());
+    }
+
+    fn forget_ctrl_peer(&mut self, pk: &[u8; 32]) {
+        self.ctrl_routes_v4.remove(pk);
+        self.ctrl_routes_v6.remove(pk);
+        self.ctrl_peers.remove(pk);
+        let _ = self.remove_peer(pk);
+    }
+
+    /// Hands the kernel routes for controller peers (plus static ones, so they
+    /// are never deleted) to the route thread, if anything changed.
+    fn sync_ctrl_kernel_routes(&mut self) {
+        use crate::ctrl_routes::Route;
+        let mut desired = std::collections::BTreeSet::new();
+        for p in &self.peers {
+            if self.ctrl_peers.contains(&p.pubkey) {
+                desired.insert(Route::v6(p.addr, 128));
+            }
+        }
+        for &(ip, pfx) in self.ctrl_routes_v4.values().flatten() {
+            desired.insert(Route::v4(ip, pfx));
+        }
+        for &(ip, pfx) in self.ctrl_routes_v6.values().flatten() {
+            desired.insert(Route::v6(ip, pfx));
+        }
+        for &(ip, pfx) in self.static_allowed_v4.values().flatten() {
+            desired.insert(Route::v4(ip, pfx));
+        }
+        for &(ip, pfx) in self.static_allowed_v6.values().flatten() {
+            desired.insert(Route::v6(ip, pfx));
+        }
+        if desired == self.ctrl_desired_routes {
+            return;
+        }
+        if let Some(rs) = &self.ctrl_route_sync {
+            rs.set(desired.clone());
+        }
+        self.ctrl_desired_routes = desired;
     }
 
     /// The renewal state for `yipd cert status`: whether one is running
@@ -4718,3 +4949,6 @@ pub(crate) fn is_link_scoped_dst(dst: std::net::IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ctrl_tests;

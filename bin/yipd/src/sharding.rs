@@ -1527,7 +1527,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                         }
                                     }
                                     ShardMsg::NetmapDelta(delta) => {
-                                        manager.apply_netmap_delta(delta);
+                                        manager.apply_vetted_netmap_delta(delta);
                                     }
                                 }
                             }
