@@ -329,10 +329,10 @@ fn run_cert_renew(socket: &std::path::Path, json: bool) -> std::io::Result<()> {
     )
 }
 
-/// How long `yipd cert renew` follows a renewal: the daemon's own limit,
-/// and a little for the result to reach `cert status`.
-const CLI_RENEW_WAIT: std::time::Duration =
-    std::time::Duration::from_secs(yipd::peer_manager::RENEWAL_TIMEOUT.as_secs() + 5);
+/// How long `yipd cert renew` follows a renewal: the daemon's own limit
+/// (`RENEWAL_TIMEOUT`, 30 s) and a little for the result to reach
+/// `cert status`.
+const CLI_RENEW_WAIT: std::time::Duration = std::time::Duration::from_secs(35);
 
 /// What `yipd cert renew` does, with the daemon behind `query`: asks for a
 /// renewal, then polls `cert status` every `interval`, for at most `wait`,
@@ -1630,6 +1630,15 @@ mod tests {
         );
         assert!(r.unwrap_err().to_string().contains("still running"));
         assert!(!out.contains("certificate renewed"), "{out}");
+    }
+
+    /// The CLI waits a little longer than the daemon lets a renewal run.
+    #[test]
+    fn cert_renew_outwaits_the_daemons_limit() {
+        let margin = CLI_RENEW_WAIT
+            .checked_sub(yipd::peer_manager::RENEWAL_TIMEOUT)
+            .expect("the CLI must wait at least as long as a renewal may run");
+        assert!(!margin.is_zero());
     }
 
     /// A daemon from before 0.3.0 renews within the request.

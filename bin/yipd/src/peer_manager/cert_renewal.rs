@@ -184,10 +184,15 @@ impl CertRenewal {
         self.saving.is_some() || self.pending_save.is_some()
     }
 
-    /// Waits until no save is running or waiting.
+    /// Waits until no save is running or waiting; panics after 10 s.
     #[cfg(test)]
     pub(crate) fn wait_for_save(&mut self) {
-        while self.saving.is_some() || self.pending_save.is_some() {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while self.save_in_progress() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the save never finished"
+            );
             self.poll_save();
             std::thread::sleep(Duration::from_millis(5));
         }
