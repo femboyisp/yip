@@ -65,6 +65,7 @@ fn print_daemon_usage() {
         "      --endpoint <IP:PORT> Endpoint to advertise (default: as the controller sees it)"
     );
     println!("      --allow-exit        Accept default routes (exit nodes) from the controller");
+    println!("      --accept-routes <cidrs> Accept these controller routes outside the mesh pool");
     println!("      --device <NAME>, --listen <ADDR>, --name <NAME>");
     println!("      --genkey            Generate a fresh X25519 keypair");
     println!("      --addr <HEX-KEY>    Derive self-certifying mesh IPv6 address");

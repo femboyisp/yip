@@ -50,11 +50,26 @@ pub const ENROLL_ATTEMPTS_PER_WINDOW: u32 = 20;
 /// Length of an enrolment rate window, in seconds.
 pub const ENROLL_WINDOW_SECS: u64 = 60;
 /// Addresses tracked at once; past this, stale windows are dropped, and if
-/// none are stale new addresses are refused until some expire.
+/// none are stale an entry is evicted (never a refusal: a flood of
+/// addresses must not lock out every new node).
 const ENROLL_LIMITER_MAX_ADDRS: usize = 65_536;
 
-/// A fixed-window counter of enrolment attempts per client address, so
-/// ticket guessing and hash work from one address stay bounded.
+/// The bucket an address counts against: IPv4 as is, IPv6 by its /64 (one
+/// host usually holds a whole /64). IPv4-mapped IPv6 counts as IPv4.
+fn enroll_bucket(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(std::net::Ipv6Addr::from(
+                u128::from(v6) & !((1u128 << 64) - 1),
+            )),
+        },
+    }
+}
+
+/// A fixed-window counter of enrolment attempts per client address (IPv6
+/// per /64), so ticket guessing and hash work from one source stay bounded.
 pub struct EnrollLimiter {
     per_window: u32,
     windows: std::sync::Mutex<HashMap<IpAddr, (u64, u32)>>,
@@ -77,12 +92,22 @@ impl EnrollLimiter {
 
     /// Records an attempt from `ip` at `now`; false if it is over the limit.
     pub fn allow(&self, ip: IpAddr, now: u64) -> bool {
+        let ip = enroll_bucket(ip);
         let mut map = self.windows.lock().unwrap_or_else(|e| e.into_inner());
         let window = now / ENROLL_WINDOW_SECS;
         if map.len() >= ENROLL_LIMITER_MAX_ADDRS && !map.contains_key(&ip) {
             map.retain(|_, (w, _)| *w == window);
             if map.len() >= ENROLL_LIMITER_MAX_ADDRS {
-                return false;
+                // Evict a bucket that is not over its limit, if any, so the
+                // ones being throttled stay throttled.
+                let victim = map
+                    .iter()
+                    .find(|(_, (_, n))| *n < self.per_window)
+                    .or_else(|| map.iter().next())
+                    .map(|(k, _)| *k);
+                if let Some(k) = victim {
+                    map.remove(&k);
+                }
             }
         }
         let entry = map.entry(ip).or_insert((window, 0));
@@ -838,6 +863,29 @@ mod tests {
         assert!(!lim.allow(a, t + 1), "over the limit");
         assert!(lim.allow(b, t + 1), "other addresses unaffected");
         assert!(lim.allow(a, t + ENROLL_WINDOW_SECS), "next window");
+
+        // One IPv6 /64 is one bucket.
+        let lim = EnrollLimiter::new(2);
+        assert!(lim.allow("2001:db8:1:2::1".parse().unwrap(), t));
+        assert!(lim.allow("2001:db8:1:2::ffff".parse().unwrap(), t));
+        assert!(!lim.allow("2001:db8:1:2:abcd::9".parse().unwrap(), t));
+        assert!(lim.allow("2001:db8:1:3::1".parse().unwrap(), t));
+        // IPv4-mapped counts as the IPv4 address.
+        let lim = EnrollLimiter::new(1);
+        assert!(lim.allow("192.0.2.9".parse().unwrap(), t));
+        assert!(!lim.allow("::ffff:192.0.2.9".parse().unwrap(), t));
+    }
+
+    #[test]
+    fn a_full_limiter_evicts_rather_than_refusing_new_addresses() {
+        let lim = EnrollLimiter::new(1);
+        let t = 100 * ENROLL_WINDOW_SECS;
+        for i in 0..ENROLL_LIMITER_MAX_ADDRS as u32 {
+            assert!(lim.allow(IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i)), t));
+        }
+        let fresh: IpAddr = "198.51.100.1".parse().unwrap();
+        assert!(lim.allow(fresh, t), "a new node is not locked out");
+        assert!(!lim.allow(fresh, t), "and is still limited");
     }
 
     #[test]

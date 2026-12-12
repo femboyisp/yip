@@ -584,7 +584,10 @@ fn stream_sync_once(
 
     // Read HTTP/1.1 chunked NDJSON frames until EOF or stop.
     read_chunked_ndjson(&mut reader, stop, |delta| {
-        if delta.rev > last_rev.load(Ordering::Relaxed) {
+        // A full snapshot sets the revision outright: after a controller
+        // restore it may go backwards, and resuming from the old, higher one
+        // would skip everything in between (revocations included).
+        if delta.full_snapshot || delta.rev > last_rev.load(Ordering::Relaxed) {
             last_rev.store(delta.rev, Ordering::Relaxed);
         }
         if delta.keepalive {
@@ -683,6 +686,7 @@ mod tests {
         let opts = CtrlOptions {
             ca_file: Some(ca.clone()),
             insecure: false,
+            listen: None,
         };
         let ep = parse_ctrl_url(&format!("https://localhost:{port}"), &opts).unwrap();
         let (status, body) = http_request(&ep, "GET", "/healthz", None, b"").unwrap();

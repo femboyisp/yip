@@ -75,6 +75,35 @@ pub fn netmap_path(state: &Path) -> PathBuf {
     with_suffix(state, ".netmap")
 }
 
+/// Keys of an enrolment in progress, beside `state`.
+pub fn pending_path(state: &Path) -> PathBuf {
+    with_suffix(state, ".pending")
+}
+
+/// The keys a node presents while it enrols, saved before any request so a
+/// retry after a failure (CA unreachable, no `ca_public`, unwritable state)
+/// is the same node: the controller answers it idempotently instead of
+/// refusing a new signing key or spending another ticket use.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingEnrolment {
+    pub control_url: String,
+    pub local_public: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_private: Option<String>,
+    pub sign_private: String,
+}
+
+/// Reads the pending enrolment, `None` if there is none.
+pub fn load_pending(state: &Path) -> io::Result<Option<PendingEnrolment>> {
+    match std::fs::read(pending_path(state)) {
+        Ok(b) => serde_json::from_slice(&b)
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Reads the saved identity, `None` if there is none.
 pub fn load_identity(path: &Path) -> io::Result<Option<CtrlIdentity>> {
     let text = match std::fs::read_to_string(path) {
@@ -148,7 +177,7 @@ pub fn prepare(
     let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
 
     if let Some(id) = load_identity(&path)? {
-        if id.control_url != url {
+        if id.control_url.trim_end_matches('/') != url.trim_end_matches('/') {
             return Err(invalid(format!(
                 "{} is an enrolment with {}, not {url}; remove it to enrol again",
                 path.display(),
@@ -174,20 +203,42 @@ pub fn prepare(
         )
     })?;
     // A pre-generated signing key (member_sign_private) is what a yip-ca
-    // bootstrap token attached to the ticket is bound to.
+    // bootstrap token attached to the ticket is bound to. Otherwise reuse the
+    // key of an earlier attempt, or make one.
+    let pending = load_pending(&path)?.filter(|p| {
+        p.control_url.trim_end_matches('/') == url.trim_end_matches('/')
+            && p.local_public == local_public
+    });
     let sign_priv = match config.member_sign_private.or(config.control_sign_private) {
         Some(k) => k,
-        None => {
-            let mut k = [0u8; 32];
-            getrandom::fill(&mut k).map_err(|e| io::Error::other(format!("os rng: {e}")))?;
-            k
-        }
+        None => match &pending {
+            Some(p) => hex_to_32(&p.sign_private)?,
+            None => {
+                let mut k = [0u8; 32];
+                getrandom::fill(&mut k).map_err(|e| io::Error::other(format!("os rng: {e}")))?;
+                k
+            }
+        },
     };
+    // Saving first also proves the state directory is writable before the
+    // ticket is spent.
+    let pend = PendingEnrolment {
+        control_url: url.clone(),
+        local_public: local_public.clone(),
+        local_private: save_private.then(|| hex_encode(&config.local_private)),
+        sign_private: hex_encode(&sign_priv),
+    };
+    ensure_parent(&path)?;
+    crate::peer_manager::write_private_atomic(
+        &pending_path(&path),
+        &serde_json::to_vec_pretty(&pend).map_err(io::Error::other)?,
+    )?;
     let sign_key = ed25519_dalek::SigningKey::from_bytes(&sign_priv);
     let (pq_ek, _) = yip_crypto::derive_pq_keypair(&config.local_private, config.kem);
     let opts = CtrlOptions {
         ca_file: config.control_ca.clone(),
         insecure: config.control_insecure,
+        listen: Some(config.listen),
     };
     let (enrolled, cert) = enroll(&EnrollParams {
         control_url: &url,
@@ -219,6 +270,7 @@ pub fn prepare(
         ca_addr: enrolled.ca_addr,
     };
     save_identity(&path, &id)?;
+    let _ = std::fs::remove_file(pending_path(&path));
     eprintln!(
         "yipd: enrolled with the controller as node {} in mesh {}; saved to {}",
         id.node_id,
@@ -274,6 +326,8 @@ pub struct CliControl {
     pub ca_public: Vec<String>,
     pub endpoint: Option<String>,
     pub allow_exit: bool,
+    /// `control_accept_routes=` (comma-separated CIDRs).
+    pub accept_routes: Option<String>,
 }
 
 /// Parses the options after `yipd --control <url>`.
@@ -304,6 +358,7 @@ pub fn parse_cli_control(
             "--endpoint" => cli.endpoint = Some(value()?),
             "--control-insecure" => cli.insecure = true,
             "--allow-exit" => cli.allow_exit = true,
+            "--accept-routes" => cli.accept_routes = Some(value()?),
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -335,10 +390,17 @@ pub fn cli_config(cli: &CliControl, enroll: EnrollFn<'_>) -> io::Result<Config> 
             })?;
             (hex_to_32(&hex)?, hex_to_32(&id.local_public)?)
         }
-        None => {
-            let kp = yip_crypto::generate_keypair();
-            (kp.private, kp.public)
-        }
+        None => match load_pending(&state)?
+            .filter(|p| p.control_url == cli.url)
+            .and_then(|p| Some((p.local_private?, p.local_public)))
+        {
+            // An earlier attempt failed after it was sent: be that node again.
+            Some((private, public)) => (hex_to_32(&private)?, hex_to_32(&public)?),
+            None => {
+                let kp = yip_crypto::generate_keypair();
+                (kp.private, kp.public)
+            }
+        },
     };
     let mut text = format!(
         "device={}\nlisten={}\nlocal_private={}\nlocal_public={}\ncontrol_url={}\n",
@@ -366,6 +428,9 @@ pub fn cli_config(cli: &CliControl, enroll: EnrollFn<'_>) -> io::Result<Config> 
     }
     if cli.allow_exit {
         push("control_allow_exit", "true");
+    }
+    if let Some(r) = &cli.accept_routes {
+        push("control_accept_routes", r);
     }
     let mut config = Config::parse(&text)?;
     config.control_state = Some(state);
@@ -406,7 +471,12 @@ impl NetmapCache {
         if d.self_ipv6.is_some() {
             self.self_ipv6 = d.self_ipv6.clone();
         }
-        self.rev = self.rev.max(d.rev);
+        // A snapshot sets the revision outright (see the sync client).
+        self.rev = if d.full_snapshot {
+            d.rev
+        } else {
+            self.rev.max(d.rev)
+        };
     }
 
     /// The whole map as one full-snapshot delta.
@@ -517,6 +587,62 @@ mod tests {
         assert_eq!(c2.control_sign_private, Some(sign));
         assert_eq!(c2.control_node_id.as_deref(), Some("n1"));
         assert_eq!(c2.node_ipv4, c.node_ipv4);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_enrolment_is_retried_as_the_same_node() {
+        let dir = test_dir("retry");
+        let seen = std::cell::RefCell::new(Vec::new());
+        let fail = |p: &EnrollParams<'_>| -> Result<_, String> {
+            seen.borrow_mut().push(p.sign_key.to_bytes());
+            Err("yip-ca unreachable".into())
+        };
+        let mut c = base_config(&dir);
+        assert!(prepare(&mut c, None, false, &fail).is_err());
+        let state = dir.join("yip.conf.ctrl");
+        assert!(load_identity(&state).unwrap().is_none());
+        assert!(load_pending(&state).unwrap().is_some());
+
+        let ok = |p: &EnrollParams<'_>| {
+            seen.borrow_mut().push(p.sign_key.to_bytes());
+            Ok((response(None), None))
+        };
+        let mut c2 = base_config(&dir);
+        c2.local_private = c.local_private;
+        c2.local_public = c.local_public;
+        prepare(&mut c2, None, false, &ok).unwrap();
+        let keys = seen.borrow();
+        assert_eq!(keys[0], keys[1], "the retry presents the same signing key");
+        assert!(
+            load_pending(&state).unwrap().is_none(),
+            "cleared on success"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cli_node_retries_with_the_keys_it_made() {
+        let dir = test_dir("cli-retry");
+        let state = dir.join("n.ctrl");
+        let cli = CliControl {
+            url: "http://127.0.0.1:1".into(),
+            ticket: Some("t1".into()),
+            device: "yip9".into(),
+            listen: "0.0.0.0:443".into(),
+            state: Some(state.clone()),
+            ..CliControl::default()
+        };
+        let seen = std::cell::RefCell::new(Vec::new());
+        let fail = |p: &EnrollParams<'_>| -> Result<_, String> {
+            seen.borrow_mut()
+                .push((p.public_key, p.sign_key.to_bytes()));
+            Err("down".into())
+        };
+        assert!(cli_config(&cli, &fail).is_err());
+        assert!(cli_config(&cli, &fail).is_err());
+        let s = seen.borrow();
+        assert_eq!(s[0], s[1], "same X25519 and signing keys on retry");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -742,6 +868,12 @@ mod tests {
 
         m.merge(&d(7, true, &["x"], &[]));
         assert_eq!(m.peers.keys().collect::<Vec<_>>(), vec!["x"]);
+
+        // A controller restored from backup: its snapshot's lower revision wins.
+        m.merge(&d(3, true, &["y"], &[]));
+        assert_eq!(m.rev, 3);
+        m.merge(&d(2, false, &["w"], &[]));
+        assert_eq!(m.rev, 3, "an older increment never lowers it");
 
         std::fs::write(&path, b"junk").unwrap();
         assert_eq!(NetmapCache::load(&path), NetmapCache::default());

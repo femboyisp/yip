@@ -33,6 +33,23 @@ pub struct CtrlOptions {
     pub ca_file: Option<PathBuf>,
     /// Allow plain `http://` to a host that is not loopback (`control_insecure=true`).
     pub insecure: bool,
+    /// The node's UDP listen address. The controller records the address a
+    /// request comes from as the node's endpoint, so connections try this
+    /// family first: a node listening on `0.0.0.0` must not be advertised
+    /// at the IPv6 address a dual-stack resolver happened to pick.
+    pub listen: Option<SocketAddr>,
+}
+
+/// Orders `addrs` so those of `listen`'s family come first (stable); an
+/// unspecified IPv6 listen address (`[::]`, usually dual-stack) keeps the
+/// resolver's order.
+pub fn order_for_listen(addrs: &mut [SocketAddr], listen: Option<SocketAddr>) {
+    let want_v4 = match listen {
+        Some(SocketAddr::V4(_)) => true,
+        Some(SocketAddr::V6(l)) if !l.ip().is_unspecified() => false,
+        _ => return,
+    };
+    addrs.sort_by_key(|a| a.is_ipv4() != want_v4);
 }
 
 /// A parsed controller URL, ready to connect.
@@ -47,6 +64,7 @@ pub struct CtrlEndpoint {
     pub base_path: String,
     tls: Option<Arc<rustls::ClientConfig>>,
     insecure: bool,
+    listen: Option<SocketAddr>,
 }
 
 impl std::fmt::Debug for CtrlEndpoint {
@@ -68,7 +86,7 @@ impl CtrlEndpoint {
 
     /// Opens a connection with `timeout` on connect, read and write.
     pub fn connect(&self, timeout: Duration) -> Result<CtrlConn, String> {
-        let addrs: Vec<SocketAddr> = (self.host.as_str(), self.port)
+        let mut addrs: Vec<SocketAddr> = (self.host.as_str(), self.port)
             .to_socket_addrs()
             .map_err(|e| format!("resolve {}: {e}", self.host))?
             .collect();
@@ -78,6 +96,7 @@ impl CtrlEndpoint {
         if self.tls.is_none() && !self.insecure {
             check_plaintext_allowed(&self.host, &addrs)?;
         }
+        order_for_listen(&mut addrs, self.listen);
         let mut last_err = None;
         let mut tcp = None;
         for a in &addrs {
@@ -207,6 +226,7 @@ pub fn parse_ctrl_url(raw: &str, opts: &CtrlOptions) -> Result<CtrlEndpoint, Str
         base_path,
         tls: tls_cfg,
         insecure: opts.insecure,
+        listen: opts.listen,
     })
 }
 
@@ -438,6 +458,7 @@ mod tests {
         let opts = CtrlOptions {
             ca_file: Some(ca.clone()),
             insecure: false,
+            listen: None,
         };
         let ep = parse_ctrl_url("https://ctrl.example.com/v", &opts).unwrap();
         assert!(ep.is_tls());
@@ -452,6 +473,7 @@ mod tests {
         let opts = CtrlOptions {
             ca_file: Some(ca.clone()),
             insecure: false,
+            listen: None,
         };
         let err = parse_ctrl_url("https://ctrl.example.com", &opts).unwrap_err();
         assert!(err.contains("no usable CA"), "{err}");
@@ -469,6 +491,22 @@ mod tests {
     }
 
     #[test]
+    fn connections_try_the_listen_family_first() {
+        let v4: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let mut a = vec![v6, v4];
+        order_for_listen(&mut a, Some("0.0.0.0:443".parse().unwrap()));
+        assert_eq!(a, vec![v4, v6]);
+        order_for_listen(&mut a, Some("[2001:db8::9]:443".parse().unwrap()));
+        assert_eq!(a, vec![v6, v4]);
+        let mut b = vec![v4, v6];
+        order_for_listen(&mut b, Some("[::]:443".parse().unwrap()));
+        assert_eq!(b, vec![v4, v6], "dual-stack keeps the resolver's order");
+        order_for_listen(&mut b, None);
+        assert_eq!(b, vec![v4, v6]);
+    }
+
+    #[test]
     fn connect_refuses_plaintext_to_a_public_address_unless_insecure() {
         let ep = parse_ctrl_url("http://192.0.2.1:9", &plain()).unwrap();
         let err = ep.connect(Duration::from_millis(50)).err().unwrap();
@@ -477,6 +515,7 @@ mod tests {
         let insecure = CtrlOptions {
             ca_file: None,
             insecure: true,
+            listen: None,
         };
         let ep = parse_ctrl_url("http://192.0.2.1:9", &insecure).unwrap();
         let err = ep.connect(Duration::from_millis(50)).err().unwrap();

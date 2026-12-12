@@ -119,6 +119,11 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
         None,
         false,
     );
+    // As the tunnel does: the lease (10.55.0.x/16) gives the mesh pool that
+    // controller routes must fall inside.
+    let lease = enr_a.ipv4.as_deref().expect("A has an IPv4 lease");
+    let (ip, pfx) = lease.split_once('/').unwrap();
+    pm_a.set_local_ipv4(Some((ip.parse().unwrap(), pfx.parse().unwrap())));
     let sync_client = CtrlSyncClient::start(
         &ctrl_url,
         &CtrlOptions::default(),

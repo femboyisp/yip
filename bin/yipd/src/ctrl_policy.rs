@@ -9,7 +9,12 @@
 //! - never a prefix that covers this node's own overlay address;
 //! - in a CA-backed mesh, only what the peer's CA certificate grants (its
 //!   address and advertised IPv4 routes; IPv6 limited to ULA host routes);
-//! - otherwise, never a prefix overlapping one another peer already holds.
+//! - otherwise, only prefixes inside this node's mesh pool (its leased
+//!   `ip/prefix`), a ULA `/128`, or `control_accept_routes=`, unless
+//!   `control_allow_exit=true`: so a default route split into halves
+//!   (`0.0.0.0/1` + `128.0.0.0/1`, `::/1`), or a prefix over the host's LAN,
+//!   is refused like `/0`; and never a prefix overlapping one another peer
+//!   already holds.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -25,6 +30,28 @@ pub struct RouteLimits {
     pub own_v4: Option<Ipv4Addr>,
     /// This node's overlay IPv6 addresses.
     pub own_v6: Vec<Ipv6Addr>,
+    /// The mesh's IPv4 pool, as leased to this node (`10.42.0.5/16` gives
+    /// `10.42.0.0/16`).
+    pub pool_v4: Option<V4>,
+    /// Further prefixes the operator accepts from the controller
+    /// (`control_accept_routes=`).
+    pub accept_v4: Vec<V4>,
+    pub accept_v6: Vec<V6>,
+}
+
+impl RouteLimits {
+    fn in_scope_v4(&self, net: V4) -> bool {
+        self.allow_exit
+            || self.pool_v4.is_some_and(|p| v4_covers(p, net))
+            || self.accept_v4.iter().any(|&a| v4_covers(a, net))
+    }
+
+    fn in_scope_v6(&self, net: V6) -> bool {
+        const ULA: V6 = (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7);
+        self.allow_exit
+            || (net.1 == 128 && v6_covers(ULA, net))
+            || self.accept_v6.iter().any(|&a| v6_covers(a, net))
+    }
 }
 
 fn mask_v4(ip: Ipv4Addr, prefix: u8) -> u32 {
@@ -102,6 +129,8 @@ pub fn filter_v4(
         } else if let Some(g) = granted {
             (!g.iter().any(|&a| v4_covers(a, net)))
                 .then_some("the peer's CA certificate does not grant it")
+        } else if !limits.in_scope_v4(net) {
+            Some("it is outside the mesh pool; list it in control_accept_routes or set control_allow_exit=true")
         } else if net.1 != 0 && held.iter().any(|&h| h.1 != 0 && v4_overlaps(h, net)) {
             Some("it overlaps another peer's prefix")
         } else {
@@ -138,6 +167,8 @@ pub fn filter_v6(
             Some("it covers this node's own address")
         } else if ca_mesh && !(net.1 == 128 && v6_covers(ULA, net)) {
             Some("a CA-backed mesh accepts only ULA /128 addresses over IPv6")
+        } else if !ca_mesh && !limits.in_scope_v6(net) {
+            Some("only ULA /128 addresses are accepted over IPv6; list it in control_accept_routes or set control_allow_exit=true")
         } else if net.1 != 0 && held.iter().any(|&h| h.1 != 0 && v6_overlaps(h, net)) {
             Some("it overlaps another peer's prefix")
         } else {
@@ -170,7 +201,64 @@ mod tests {
             allow_exit: false,
             own_v4: Some(own.parse().unwrap()),
             own_v6: vec!["fd00::1".parse().unwrap()],
+            pool_v4: None,
+            // Most tests here are about other rules: accept everything
+            // except a default route.
+            accept_v4: vec![v4("0.0.0.0/1"), v4("128.0.0.0/1")],
+            accept_v6: vec![v6("::/1"), v6("8000::/1")],
         }
+    }
+
+    #[test]
+    fn without_a_ca_routes_stay_inside_the_pool_or_the_accept_list() {
+        let mut l = RouteLimits {
+            own_v4: Some("10.42.0.5".parse().unwrap()),
+            own_v6: vec!["fd00::1".parse().unwrap()],
+            pool_v4: Some(v4("10.42.0.0/16")),
+            ..Default::default()
+        };
+        // A default route split into halves (or quarters) is refused like /0.
+        let split = [
+            v4("0.0.0.0/1"),
+            v4("128.0.0.0/1"),
+            v4("64.0.0.0/2"),
+            v4("192.168.1.0/24"),
+        ];
+        let (kept, dropped) = filter_v4(&split, None, &[], &l);
+        assert!(kept.is_empty(), "{kept:?}");
+        assert_eq!(dropped.len(), 4);
+        let (kept, _) = filter_v4(&[v4("10.42.7.0/24"), v4("10.42.0.9/32")], None, &[], &l);
+        assert_eq!(kept, vec![v4("10.42.7.0/24"), v4("10.42.0.9/32")]);
+
+        let (kept, dropped) = filter_v6(
+            &[
+                v6("::/1"),
+                v6("2000::/3"),
+                v6("fd12::/64"),
+                v6("fd12::5/128"),
+            ],
+            false,
+            &[],
+            &l,
+        );
+        assert_eq!(kept, vec![v6("fd12::5/128")]);
+        assert_eq!(dropped.len(), 3);
+
+        // The operator can widen it.
+        l.accept_v4 = vec![v4("192.168.0.0/16")];
+        l.accept_v6 = vec![v6("fd12::/48")];
+        let (kept, _) = filter_v4(&split, None, &[], &l);
+        assert_eq!(kept, vec![v4("192.168.1.0/24")]);
+        let (kept, _) = filter_v6(&[v6("fd12::/64"), v6("::/1")], false, &[], &l);
+        assert_eq!(kept, vec![v6("fd12::/64")]);
+
+        // allow_exit lifts the scope (still not over the node's own address).
+        l.allow_exit = true;
+        let (kept, _) = filter_v4(&split, None, &[], &l);
+        assert_eq!(
+            kept,
+            vec![v4("128.0.0.0/1"), v4("64.0.0.0/2"), v4("192.168.1.0/24")]
+        );
     }
 
     #[test]

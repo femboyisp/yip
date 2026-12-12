@@ -12,10 +12,10 @@ use tokio::sync::broadcast;
 /// How long a node is considered online after its last heartbeat.
 pub const PRESENCE_TTL_SECS: u64 = 90;
 
-/// Maximum entries kept in the in-memory `YipSig` nonce replay cache before
-/// pruning expired nonces.
 /// Longest request nonce accepted.
 pub const MAX_NONCE_LEN: usize = 64;
+/// Maximum entries kept in the in-memory `YipSig` nonce replay cache before
+/// pruning expired nonces.
 const MAX_REPLAY_ENTRIES: usize = 65_536;
 
 /// Live ephemeral state for a single node.

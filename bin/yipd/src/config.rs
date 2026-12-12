@@ -333,6 +333,10 @@ pub struct Config {
     /// Accept routes from the controller that cover `0.0.0.0/0` or `::/0`
     /// (exit nodes) (`control_allow_exit=`).
     pub control_allow_exit: bool,
+    /// Prefixes outside the mesh pool accepted from the controller
+    /// (`control_accept_routes=`, IPv4 and IPv6 CIDRs).
+    pub control_accept_v4: Vec<(std::net::Ipv4Addr, u8)>,
+    pub control_accept_v6: Vec<(std::net::Ipv6Addr, u8)>,
 }
 
 fn unquote(val: &str) -> &str {
@@ -1018,6 +1022,8 @@ impl Config {
         let mut control_endpoint: Option<String> = None;
         let mut control_state: Option<std::path::PathBuf> = None;
         let mut control_allow_exit = false;
+        let mut control_accept_v4 = Vec::new();
+        let mut control_accept_v6 = Vec::new();
 
         for line in text.lines() {
             let line = line.trim();
@@ -1540,6 +1546,11 @@ impl Config {
                 "control_allow_exit" => {
                     control_allow_exit = parse_bool_key("control_allow_exit", val)?
                 }
+                "control_accept_routes" => {
+                    let (v4, v6) = parse_mixed_cidr_list(val)?;
+                    control_accept_v4.extend(v4);
+                    control_accept_v6.extend(v6);
+                }
                 "allowed_ips_v6" => {
                     let parsed = parse_ipv6_cidr_list(val)?;
                     if in_peer_block || cur_pk.is_some() {
@@ -1876,6 +1887,8 @@ impl Config {
             control_endpoint,
             control_state,
             control_allow_exit,
+            control_accept_v4,
+            control_accept_v6,
         })
     }
 }

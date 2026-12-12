@@ -757,10 +757,11 @@ fn op_create_ticket(
     if req.max_uses == 0 {
         return Err(StoreError::BadRequest("max_uses must be >= 1".into()));
     }
-    // Spent and expired tickets (and the bootstrap tokens they carry) are
-    // of no further use: drop them.
+    // Expired tickets (and the bootstrap tokens they carry) are of no
+    // further use: drop them. A spent one stays until it expires, so a node
+    // that enrolled with it can retry idempotently.
     conn.execute(
-        "DELETE FROM tickets WHERE expires_at < ?1 OR used_count >= max_uses",
+        "DELETE FROM tickets WHERE expires_at < ?1",
         params![now_unix() as i64],
     )
     .map_err(|e| StoreError::Internal(format!("prune tickets: {e}")))?;
@@ -1610,7 +1611,7 @@ mod tests {
     }
 
     #[test]
-    fn spent_and_expired_tickets_are_dropped() {
+    fn expired_tickets_are_dropped_and_spent_ones_kept_until_expiry() {
         let c = mem();
         let now = now_unix() as i64;
         for (hash, max, used, exp) in [
@@ -1642,9 +1643,13 @@ mod tests {
             .unwrap()
             .flatten()
             .collect();
-        assert_eq!(left.len(), 2);
+        assert_eq!(left.len(), 3);
         assert!(left.contains(&"live".to_string()));
-        assert!(!left.iter().any(|h| h == "expired" || h == "spent"));
+        assert!(
+            left.contains(&"spent".to_string()),
+            "kept for idempotent retries"
+        );
+        assert!(!left.iter().any(|h| h == "expired"));
     }
 
     #[cfg(unix)]

@@ -674,6 +674,8 @@ pub struct PeerManager {
     ctrl_route_sync: Option<crate::ctrl_routes::RouteSync>,
     /// Interface for controller kernel routes; `None` keeps them out of the kernel.
     ctrl_route_device: Option<String>,
+    ctrl_accept_v4: Vec<(Ipv4Addr, u8)>,
+    ctrl_accept_v6: Vec<(Ipv6Addr, u8)>,
     /// The kernel routes last handed to `ctrl_route_sync`.
     ctrl_desired_routes: std::collections::BTreeSet<crate::ctrl_routes::Route>,
 }
@@ -901,6 +903,8 @@ impl PeerManager {
             ctrl_allow_exit: false,
             ctrl_route_sync: None,
             ctrl_route_device: None,
+            ctrl_accept_v4: Vec::new(),
+            ctrl_accept_v6: Vec::new(),
             ctrl_desired_routes: std::collections::BTreeSet::new(),
         };
 
@@ -924,12 +928,18 @@ impl PeerManager {
     pub fn set_peer_allowed_ips(&mut self, map: HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>>) {
         self.static_allowed_v4 = map;
         self.refresh_allowed_ips();
+        // A reload changes static routes: tell the route thread now, not at
+        // the next controller delta.
+        self.sync_ctrl_kernel_routes();
     }
 
     /// Replace the static per-peer IPv6 `allowed_ips` table (from `Config::peer_allowed_ips_v6`).
     pub fn set_peer_allowed_ips_v6(&mut self, map: HashMap<[u8; 32], Vec<(Ipv6Addr, u8)>>) {
         self.static_allowed_v6 = map;
         self.refresh_allowed_ips();
+        // A reload changes static routes: tell the route thread now, not at
+        // the next controller delta.
+        self.sync_ctrl_kernel_routes();
     }
 
     /// Rebuilds the route tables' explicit entries: static config first, then
@@ -2078,6 +2088,13 @@ impl PeerManager {
         self.ctrl_allow_exit = allow;
     }
 
+    /// Prefixes outside the mesh pool accepted from the controller
+    /// (`control_accept_routes=`).
+    pub fn set_ctrl_accept_routes(&mut self, v4: Vec<(Ipv4Addr, u8)>, v6: Vec<(Ipv6Addr, u8)>) {
+        self.ctrl_accept_v4 = v4;
+        self.ctrl_accept_v6 = v6;
+    }
+
     /// The kernel routes this node wants for controller peers (for tests and status).
     pub fn ctrl_desired_routes(&self) -> &std::collections::BTreeSet<crate::ctrl_routes::Route> {
         &self.ctrl_desired_routes
@@ -2149,6 +2166,9 @@ impl PeerManager {
             allow_exit: self.ctrl_allow_exit,
             own_v4: self.local_ipv4.map(|(ip, _)| ip),
             own_v6: vec![node_addr(&self.local_pub)],
+            pool_v4: self.local_ipv4.map(|(ip, p)| (ip, p.min(32))),
+            accept_v4: self.ctrl_accept_v4.clone(),
+            accept_v6: self.ctrl_accept_v6.clone(),
         };
         let removed: HashSet<[u8; 32]> = delta
             .remove_peers

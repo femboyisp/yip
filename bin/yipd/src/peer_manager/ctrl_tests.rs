@@ -85,13 +85,25 @@ fn a_default_route_or_one_over_this_node_is_not_installed() {
         )],
         vec![],
     ));
+    // 192.168.9.0/24 is outside the mesh pool: refused until accepted.
+    assert_eq!(pm.peer_routes_v4(&b), vec![v4("10.55.0.2/32")]);
+    assert!(!pm
+        .ctrl_desired_routes()
+        .contains(&Route::v4(Ipv4Addr::UNSPECIFIED, 0)));
+    pm.set_ctrl_accept_routes(vec![v4("192.168.0.0/16")], vec![]);
+    pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(
+            b,
+            Some("10.55.0.2/32"),
+            &["0.0.0.0/0", "10.55.0.0/24", "192.168.9.0/24"],
+        )],
+        vec![],
+    ));
     assert_eq!(
         pm.peer_routes_v4(&b),
         vec![v4("10.55.0.2/32"), v4("192.168.9.0/24")]
     );
-    assert!(!pm
-        .ctrl_desired_routes()
-        .contains(&Route::v4(Ipv4Addr::UNSPECIFIED, 0)));
 
     // With control_allow_exit the default route is kept.
     pm.set_ctrl_allow_exit(true);
@@ -328,4 +340,25 @@ fn worker_shards_apply_what_shard_0_vetted() {
     worker.apply_vetted_netmap_delta(&vetted);
     assert!(worker.index_of_pubkey(&rogue).is_none());
     assert_eq!(worker.peer_routes_v4(&good), vec![v4("10.55.0.5/32")]);
+}
+
+#[test]
+fn a_default_route_split_into_halves_is_refused() {
+    let mut pm = plain_pm();
+    let b = generate_keypair().public;
+    let vetted = pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(
+            b,
+            Some("10.55.0.2/32"),
+            &["0.0.0.0/1", "128.0.0.0/1", "64.0.0.0/2"],
+        )],
+        vec![],
+    ));
+    assert_eq!(pm.peer_routes_v4(&b), vec![v4("10.55.0.2/32")]);
+    assert_eq!(vetted.upsert_peers[0].routes_v4, vec!["10.55.0.2/32"]);
+    assert!(!pm
+        .ctrl_desired_routes()
+        .iter()
+        .any(|r| *r == Route::v4("128.0.0.0".parse().unwrap(), 1)));
 }
