@@ -96,6 +96,7 @@ pub struct ScheduledDatagram {
 }
 
 mod cert_renewal;
+pub(crate) use cert_renewal::{save_cert, write_private_atomic};
 mod gossip;
 mod handshake;
 mod obf;

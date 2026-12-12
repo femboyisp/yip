@@ -119,8 +119,8 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
         mesh.mesh_id.clone(),
         enr_a.node_id.clone(),
         sk_a,
-        0,
         Some("127.0.0.1:41001".into()),
+        None,
     )
     .expect("start sync");
     pm_a.set_ctrl_sync(Some(sync_client));

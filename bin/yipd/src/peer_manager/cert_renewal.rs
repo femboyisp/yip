@@ -264,12 +264,25 @@ fn renew(
 }
 
 /// Saves `cert` to `path` in the `cert=` file format (one line of hex),
-/// replacing it atomically: a temporary file beside it, written, synced
-/// and renamed over it, so a crash leaves the old certificate or the new
-/// one, never a torn file. Mode 0600 on Unix.
+/// replacing it atomically (see [`write_private_atomic`]).
 pub(crate) fn save_cert(path: &Path, cert: &Cert) -> io::Result<()> {
-    // Write through a symlinked `cert=` to the file it names: renaming over
-    // the link would replace it, leaving the target with the old cert.
+    let mut encoded = Vec::new();
+    cert.encode(&mut encoded);
+    let mut line = String::with_capacity(encoded.len() * 2 + 1);
+    for b in encoded {
+        line.push_str(&format!("{b:02x}"));
+    }
+    line.push('\n');
+    write_private_atomic(path, line.as_bytes())
+}
+
+/// Replaces `path` with `contents` atomically: a temporary file beside it,
+/// written, synced and renamed over it, so a crash leaves the old contents
+/// or the new, never a torn file. Mode 0600 on Unix. A symlinked `path` is
+/// written through to the file it names.
+pub(crate) fn write_private_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    // Renaming over a symlink would replace the link, leaving its target
+    // with the old contents.
     let resolved = std::fs::canonicalize(path).or_else(|_| std::path::absolute(path))?;
     let path = resolved.as_path();
     let name = path
@@ -279,14 +292,6 @@ pub(crate) fn save_cert(path: &Path, cert: &Cert) -> io::Result<()> {
     tmp_name.push(name);
     tmp_name.push(format!(".renew.{}.tmp", std::process::id()));
     let tmp = path.with_file_name(tmp_name);
-
-    let mut encoded = Vec::new();
-    cert.encode(&mut encoded);
-    let mut line = String::with_capacity(encoded.len() * 2 + 1);
-    for b in encoded {
-        line.push_str(&format!("{b:02x}"));
-    }
-    line.push('\n');
 
     let written = (|| {
         let mut options = std::fs::OpenOptions::new();
@@ -300,7 +305,7 @@ pub(crate) fn save_cert(path: &Path, cert: &Cert) -> io::Result<()> {
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = options.open(&tmp)?;
-        file.write_all(line.as_bytes())?;
+        file.write_all(contents)?;
         file.sync_all()?;
         std::fs::rename(&tmp, path)
     })();

@@ -316,12 +316,21 @@ impl CtrlSyncClient {
         mesh_id: String,
         node_id: String,
         sign_key: SigningKey,
-        initial_rev: u64,
         advertised_endpoint: Option<String>,
+        cache_path: Option<std::path::PathBuf>,
     ) -> Result<Self, String> {
         let ep = parse_ctrl_url(control_url, opts)?;
         let (tx, rx) = mpsc::channel();
-        let last_rev = Arc::new(AtomicU64::new(initial_rev));
+        // Start from the saved map: peers are up before (or without) the
+        // controller, and the stream resumes after its revision.
+        let cache = cache_path
+            .as_deref()
+            .map(crate::ctrl_state::NetmapCache::load)
+            .unwrap_or_default();
+        if !cache.peers.is_empty() {
+            let _ = tx.send(cache.as_snapshot());
+        }
+        let last_rev = Arc::new(AtomicU64::new(cache.rev));
         let stop = Arc::new(AtomicBool::new(false));
         let rev_bg = Arc::clone(&last_rev);
         let stop_bg = Arc::clone(&stop);
@@ -330,6 +339,12 @@ impl CtrlSyncClient {
             .name("yipd-ctrl-sync".into())
             .spawn(move || {
                 let _ = yip_io::unpin_current_thread();
+                let mut saver = CacheSaver {
+                    path: cache_path,
+                    cache,
+                    dirty: false,
+                    last_save: None,
+                };
                 sync_loop(
                     ep,
                     mesh_id,
@@ -339,7 +354,9 @@ impl CtrlSyncClient {
                     rev_bg,
                     stop_bg,
                     tx,
+                    &mut saver,
                 );
+                saver.flush();
             })
             .map_err(|e| format!("spawn yipd-ctrl-sync thread: {e}"))?;
 
@@ -361,6 +378,42 @@ impl CtrlSyncClient {
     }
 }
 
+/// Keeps the controller's map on disk, at most once a second.
+struct CacheSaver {
+    path: Option<std::path::PathBuf>,
+    cache: crate::ctrl_state::NetmapCache,
+    dirty: bool,
+    last_save: Option<std::time::Instant>,
+}
+
+impl CacheSaver {
+    const EVERY: Duration = Duration::from_secs(1);
+
+    fn note(&mut self, d: &NetmapDelta) {
+        if self.path.is_none() || d.keepalive {
+            return;
+        }
+        self.cache.merge(d);
+        self.dirty = true;
+        if self.last_save.is_none_or(|t| t.elapsed() >= Self::EVERY) {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        if let Some(p) = &self.path {
+            if let Err(e) = self.cache.save(p) {
+                eprintln!("yipd: saving the controller's map to {}: {e}", p.display());
+            }
+        }
+        self.dirty = false;
+        self.last_save = Some(std::time::Instant::now());
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 fn sync_loop(
     ep: CtrlEndpoint,
@@ -371,6 +424,7 @@ fn sync_loop(
     last_rev: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     tx: mpsc::Sender<NetmapDelta>,
+    saver: &mut CacheSaver,
 ) {
     let mut backoff_ms = MIN_RECONNECT_MS;
     while !stop.load(Ordering::Relaxed) {
@@ -394,6 +448,7 @@ fn sync_loop(
             &last_rev,
             &stop,
             &tx,
+            saver,
         ) {
             // The server ended the stream cleanly: reconnect after the
             // minimum wait, never in a tight loop.
@@ -505,6 +560,7 @@ fn stream_sync_once(
     last_rev: &Arc<AtomicU64>,
     stop: &Arc<AtomicBool>,
     tx: &mpsc::Sender<NetmapDelta>,
+    saver: &mut CacheSaver,
 ) -> Result<(), String> {
     let mut stream = ep.connect(HTTP_TIMEOUT)?;
 
@@ -544,8 +600,10 @@ fn stream_sync_once(
             // Refresh controller presence lease on every 25 s server keepalive
             // (well inside the 90 s presence TTL).
             send_heartbeat(ep, mesh_id, node_id, sign_key, advertised_endpoint);
+            saver.flush();
             return true;
         }
+        saver.note(&delta);
         tx.send(delta).is_ok()
     })
 }
@@ -652,6 +710,55 @@ mod tests {
         assert!(err.to_lowercase().contains("certificate"), "{err}");
         h.join().unwrap();
         let _ = std::fs::remove_file(ca);
+    }
+
+    #[test]
+    fn a_saved_map_comes_up_while_the_controller_is_down() {
+        use crate::ctrl_state::NetmapCache;
+        // A port nothing listens on.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let path = crate::ctrl_conn::test_support::file("netmap", "");
+        let mut cache = NetmapCache::default();
+        let mut d = NetmapDelta {
+            rev: 41,
+            full_snapshot: true,
+            self_ipv4: None,
+            self_ipv6: None,
+            upsert_peers: Vec::new(),
+            remove_peers: Vec::new(),
+            keepalive: false,
+        };
+        let peer: yip_proto::ctrl::CtrlPeer = serde_json::from_str(&format!(
+            r#"{{"node_id":"n","public_key":"{}","sign_pubkey":"{}","ipv6":"fd00::2/128"}}"#,
+            "ab".repeat(32),
+            "cd".repeat(32)
+        ))
+        .unwrap();
+        d.upsert_peers.push(peer);
+        cache.merge(&d);
+        cache.save(&path).unwrap();
+
+        let mut client = CtrlSyncClient::start(
+            &format!("http://127.0.0.1:{port}"),
+            &CtrlOptions::default(),
+            "m".into(),
+            "n".into(),
+            SigningKey::from_bytes(&[1; 32]),
+            None,
+            Some(path.clone()),
+        )
+        .unwrap();
+        assert_eq!(client.last_rev(), 41, "resumes after the saved revision");
+        let got = client.poll_deltas();
+        assert_eq!(got.len(), 1);
+        assert!(got[0].full_snapshot);
+        assert_eq!(got[0].upsert_peers[0].public_key, "ab".repeat(32));
+        drop(client);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

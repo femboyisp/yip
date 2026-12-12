@@ -25,6 +25,7 @@ fn hex_decode_32(hex: &str) -> Result<[u8; 32], String> {
 
 fn print_daemon_usage() {
     println!("Usage: yipd <config-file> [OPTIONS]");
+    println!("       yipd --control <URL> --ticket <TICKET> [CONTROLLER OPTIONS]");
     println!("       yipd <COMMAND> [OPTIONS]");
     println!();
     println!("Commands:");
@@ -46,6 +47,25 @@ fn print_daemon_usage() {
     println!("      --xdp               Enable AF_XDP (XSK) zero-copy kernel bypass");
     println!("      --xdp-ifname <DEV>  Underlay network interface for AF_XDP binding");
     println!("      --xdp-mode <MODE>   XDP driver mode: auto, generic, native, offload");
+    println!();
+    println!("Controller options (yipd --control <URL>; the first start enrols with the ticket,");
+    println!("later starts reuse the saved enrolment and need no ticket or controller):");
+    println!("      --ticket <TICKET>   yip-ctrl enrolment ticket (first start only)");
+    println!(
+        "      --state <PATH>      Where the enrolment is kept (default: /etc/yip/<device>.ctrl)"
+    );
+    println!(
+        "      --control-ca <PEM>  CA bundle to verify an https:// controller (default: system)"
+    );
+    println!("      --control-insecure  Allow plain http:// to a controller that is not loopback");
+    println!(
+        "      --ca-public <HEX>   Pin a yip-ca key (needed for a CA-backed mesh; repeatable)"
+    );
+    println!(
+        "      --endpoint <IP:PORT> Endpoint to advertise (default: as the controller sees it)"
+    );
+    println!("      --allow-exit        Accept default routes (exit nodes) from the controller");
+    println!("      --device <NAME>, --listen <ADDR>, --name <NAME>");
     println!("      --genkey            Generate a fresh X25519 keypair");
     println!("      --addr <HEX-KEY>    Derive self-certifying mesh IPv6 address");
     println!("      --node-id <HEX-KEY> Derive rendezvous node ID");
@@ -1280,42 +1300,6 @@ pub(crate) fn parse_daemon_flags(
     Ok(overrides)
 }
 
-/// Populates `config` with the identity, IPAM, and optional CA membership
-/// material returned by `yip-ctrl` during enrollment (#370).
-fn wire_ctrl_enrollment(
-    config: &mut Config,
-    enrolled: yip_proto::ctrl::CtrlEnrollResponse,
-    cert: Option<yip_membership::Cert>,
-    sign_priv: [u8; 32],
-) {
-    if config.node_ipv4.is_none() {
-        if let Some(ref ip4) = enrolled.ipv4 {
-            if let Ok(cidr) = config::parse_ipv4_cidr(ip4) {
-                config.node_ipv4 = Some(cidr);
-            }
-        }
-    }
-    if let Some(c) = cert {
-        config.network_id = Some(c.network_id);
-        config.cert = Some(c);
-        config.member_sign_private = Some(sign_priv);
-        if let Some(ca_addr) = enrolled
-            .ca_addr
-            .as_deref()
-            .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
-        {
-            config.threshold_ca_server = Some(ca_addr);
-        }
-    }
-    eprintln!(
-        "yipd: enrolled with controller (mesh={}, node={}, ipv4={:?}, ipv6={}, rev={})",
-        enrolled.mesh_id, enrolled.node_id, enrolled.ipv4, enrolled.ipv6, enrolled.revision
-    );
-    config.control_mesh_id = Some(enrolled.mesh_id);
-    config.control_node_id = Some(enrolled.node_id);
-    config.control_sign_private = Some(sign_priv);
-}
-
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args();
     let prog_name = args.next();
@@ -1429,74 +1413,12 @@ fn main() -> std::io::Result<()> {
             let url = args.next().ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    "--control requires a controller URL (e.g. http://127.0.0.1:8080)",
+                    "--control requires a controller URL (e.g. https://ctrl.example.com)",
                 )
             })?;
-            let mut ticket: Option<String> = None;
-            let mut device = "yip0".to_string();
-            let mut listen = "0.0.0.0:443".to_string();
-            let mut name: Option<String> = None;
-            while let Some(flag) = args.next() {
-                match flag.as_str() {
-                    "--ticket" => ticket = args.next(),
-                    "--device" => {
-                        if let Some(d) = args.next() {
-                            device = d;
-                        }
-                    }
-                    "--listen" => {
-                        if let Some(l) = args.next() {
-                            listen = l;
-                        }
-                    }
-                    "--name" => name = args.next(),
-                    other => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("unknown option '{other}' for --control"),
-                        ));
-                    }
-                }
-            }
-            let ticket = ticket.ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "--control requires --ticket <ticket>",
-                )
-            })?;
-            let kp = yip_crypto::generate_keypair();
-            let (pq_ek, _) =
-                yip_crypto::derive_pq_keypair(&kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
-            let mut sign_priv = [0u8; 32];
-            getrandom::fill(&mut sign_priv)
-                .map_err(|e| std::io::Error::other(format!("os rng failed: {e}")))?;
-            let sign_key = ed25519_dalek::SigningKey::from_bytes(&sign_priv);
-
-            let opts = yipd::ctrl_client::CtrlOptions::default();
-            let (enrolled, cert) =
-                yipd::ctrl_client::enroll_with_controller(&yipd::ctrl_client::EnrollParams {
-                    control_url: &url,
-                    opts: &opts,
-                    ticket: &ticket,
-                    public_key: kp.public,
-                    sign_key: &sign_key,
-                    pq_public_key: Some(pq_ek.as_bytes()),
-                    endpoint: None,
-                    name,
-                    pinned_ca: &[],
-                })
-                .map_err(std::io::Error::other)?;
-
-            let mut cfg_text = format!(
-                "device={device}\nlisten={listen}\nlocal_private={}\nlocal_public={}\ncontrol_url={url}\ncontrol_ticket={ticket}\n",
-                hex_encode(&kp.private),
-                hex_encode(&kp.public),
-            );
-            if let Some(ref ip4) = enrolled.ipv4 {
-                cfg_text.push_str(&format!("ipv4={ip4}\n"));
-            }
-            let mut config = config::Config::parse(&cfg_text)?;
-            wire_ctrl_enrollment(&mut config, enrolled, cert, sign_priv);
+            let cli = yipd::ctrl_state::parse_cli_control(url, &mut args)?;
+            let config =
+                yipd::ctrl_state::cli_config(&cli, &yipd::ctrl_client::enroll_with_controller)?;
             tunnel::run(config)
         }
         Some("--genkey") => {
@@ -1575,45 +1497,12 @@ fn main() -> std::io::Result<()> {
             if let Some(mode) = overrides.xdp_mode {
                 config.xdp_mode = Some(mode);
             }
-            if let (Some(url), Some(ticket)) =
-                (config.control_url.clone(), config.control_ticket.clone())
-            {
-                if config.control_mesh_id.is_none() {
-                    let (pq_ek, _) =
-                        yip_crypto::derive_pq_keypair(&config.local_private, config.kem);
-                    let sign_priv = match config.control_sign_private.or(config.member_sign_private)
-                    {
-                        Some(sk) => sk,
-                        None => {
-                            let mut buf = [0u8; 32];
-                            getrandom::fill(&mut buf).map_err(|e| {
-                                std::io::Error::other(format!("os rng failed: {e}"))
-                            })?;
-                            buf
-                        }
-                    };
-                    let sign_key = ed25519_dalek::SigningKey::from_bytes(&sign_priv);
-                    let opts = yipd::ctrl_client::CtrlOptions {
-                        ca_file: config.control_ca.clone(),
-                        insecure: config.control_insecure,
-                    };
-                    let (enrolled, cert) = yipd::ctrl_client::enroll_with_controller(
-                        &yipd::ctrl_client::EnrollParams {
-                            control_url: &url,
-                            opts: &opts,
-                            ticket: &ticket,
-                            public_key: config.local_public,
-                            sign_key: &sign_key,
-                            pq_public_key: Some(pq_ek.as_bytes()),
-                            endpoint: config.control_endpoint.clone(),
-                            name: None,
-                            pinned_ca: &config.ca_public,
-                        },
-                    )
-                    .map_err(std::io::Error::other)?;
-                    wire_ctrl_enrollment(&mut config, enrolled, cert, sign_priv);
-                }
-            }
+            yipd::ctrl_state::prepare(
+                &mut config,
+                None,
+                false,
+                &yipd::ctrl_client::enroll_with_controller,
+            )?;
             tunnel::run(config)
         }
         None => {

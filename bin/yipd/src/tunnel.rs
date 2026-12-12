@@ -601,8 +601,11 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
                 mesh_id,
                 node_id,
                 sign_key,
-                0,
                 config.control_endpoint.clone(),
+                config
+                    .control_state
+                    .as_deref()
+                    .map(crate::ctrl_state::netmap_path),
             ) {
                 Ok(client) => manager.set_ctrl_sync(Some(client)),
                 Err(e) => eprintln!("yipd: failed to start ctrl sync client: {e}"),

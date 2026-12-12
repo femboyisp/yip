@@ -634,6 +634,22 @@ fn is_inline_hex(val: &str) -> bool {
     val.len() >= 64 && val.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// Load a certificate file in the `cert=` format.
+pub(crate) fn load_cert_path(path: &std::path::Path) -> io::Result<Cert> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("failed to load cert from {}: {e}", path.display()),
+        )
+    })?;
+    Cert::decode(&hex_decode_vec(text.trim())?).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("failed to decode cert from {}", path.display()),
+        )
+    })
+}
+
 /// Load and decode a `cert=<path_or_hex>` value: either a path to a file
 /// containing a hex-encoded `Cert::encode` blob, or the hex-encoded blob inline.
 fn load_cert_file(val: &str) -> io::Result<Cert> {
