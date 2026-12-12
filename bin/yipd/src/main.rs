@@ -323,14 +323,20 @@ fn run_cert_renew(socket: &std::path::Path, json: bool) -> std::io::Result<()> {
         &mut |cmd| control::client_query(socket, cmd),
         json,
         std::time::Duration::from_millis(250),
+        CLI_RENEW_WAIT,
         &mut std::io::stdout(),
         &mut std::io::stderr(),
     )
 }
 
+/// How long `yipd cert renew` follows a renewal: the daemon's own limit,
+/// and a little for the result to reach `cert status`.
+const CLI_RENEW_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(yipd::peer_manager::RENEWAL_TIMEOUT.as_secs() + 5);
+
 /// What `yipd cert renew` does, with the daemon behind `query`: asks for a
-/// renewal, then polls `cert status` every `interval` until none is
-/// running. An older daemon renews within the request and says so; an
+/// renewal, then polls `cert status` every `interval`, for at most `wait`,
+/// until none is running. An older daemon renews within the request and says so; an
 /// automatic renewal already running is followed instead.
 fn cert_renew(
     query: &mut dyn FnMut(
@@ -338,6 +344,7 @@ fn cert_renew(
     ) -> Result<yipd::control::ControlResponse, String>,
     json: bool,
     interval: std::time::Duration,
+    wait: std::time::Duration,
     out: &mut dyn std::io::Write,
     err: &mut dyn std::io::Write,
 ) -> std::io::Result<()> {
@@ -388,9 +395,7 @@ fn cert_renew(
     if !json {
         writeln!(out, "Renewing with the threshold CA...")?;
     }
-    let deadline = std::time::Instant::now()
-        + yipd::peer_manager::RENEWAL_TIMEOUT
-        + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + wait;
     loop {
         std::thread::sleep(interval);
         let status = query(ControlCmd::CertStatus).map_err(std::io::Error::other)?;
@@ -408,7 +413,10 @@ fn cert_renew(
             )));
         };
         if renewal_in_progress {
-            if std::time::Instant::now() > deadline {
+            if deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .is_zero()
+            {
                 return Err(std::io::Error::other(
                     "the renewal is still running; check `yipd cert status`",
                 ));
@@ -1481,6 +1489,16 @@ mod tests {
         statuses: &[&str],
         json: bool,
     ) -> (std::io::Result<()>, String, String) {
+        renew_waiting(renew, statuses, json, std::time::Duration::from_secs(5))
+    }
+
+    /// As `renew_against`, following the renewal for at most `wait`.
+    fn renew_waiting(
+        renew: &str,
+        statuses: &[&str],
+        json: bool,
+        wait: std::time::Duration,
+    ) -> (std::io::Result<()>, String, String) {
         use yipd::control::{ControlCmd, ControlResponse};
         let parse = |s: &str| serde_json::from_str::<ControlResponse>(s).unwrap();
         let mut asked = 0;
@@ -1500,6 +1518,7 @@ mod tests {
             &mut query,
             json,
             std::time::Duration::from_millis(1),
+            wait,
             &mut out,
             &mut err,
         );
@@ -1596,6 +1615,21 @@ mod tests {
         assert!(r.unwrap_err().to_string().contains("no threshold CA"));
         assert!(err.contains("no threshold CA"), "{err}");
         assert!(!out.contains("Renewing"), "{out}");
+    }
+
+    /// A renewal still running when the wait ends is reported as such,
+    /// not as done or failed.
+    #[test]
+    fn cert_renew_gives_up_on_a_renewal_that_runs_too_long() {
+        let running = status(0, true, 1, "");
+        let (r, out, _) = renew_waiting(
+            STARTED,
+            &[&status(0, false, 1, ""), &running],
+            false,
+            std::time::Duration::ZERO,
+        );
+        assert!(r.unwrap_err().to_string().contains("still running"));
+        assert!(!out.contains("certificate renewed"), "{out}");
     }
 
     /// A daemon from before 0.3.0 renews within the request.
