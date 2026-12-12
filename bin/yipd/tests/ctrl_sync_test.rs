@@ -37,6 +37,7 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = watch::channel(false);
         let state = CtrlServerState {
+            enroll_limiter: Arc::new(yip_ctrl::http::EnrollLimiter::new(u32::MAX)),
             trusted_proxies: Default::default(),
             store: store.clone(),
             admin_token: Arc::new("admin-secret".into()),
@@ -162,6 +163,7 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
         let listener = TcpListener::bind(ctrl_addr).await.unwrap();
         let (tx, rx) = watch::channel(false);
         let state = CtrlServerState {
+            enroll_limiter: Arc::new(yip_ctrl::http::EnrollLimiter::new(u32::MAX)),
             trusted_proxies: Default::default(),
             store: store.clone(),
             admin_token: Arc::new("admin-secret".into()),

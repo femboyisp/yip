@@ -591,6 +591,7 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
         ) {
             let sign_key = ed25519_dalek::SigningKey::from_bytes(&sign_priv);
             manager.set_ctrl_allow_exit(config.control_allow_exit);
+            manager.set_ctrl_route_device(Some(config.device.clone()));
             let opts = crate::ctrl_client::CtrlOptions {
                 ca_file: config.control_ca.clone(),
                 insecure: config.control_insecure,

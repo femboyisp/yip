@@ -41,6 +41,102 @@ pub struct CtrlServerState {
     /// Reverse proxies whose `X-Forwarded-For` names the real client
     /// (`--trusted-proxy`); from anyone else the header is ignored.
     pub trusted_proxies: Arc<Vec<IpAddr>>,
+    /// Caps enrolment attempts per client address.
+    pub enroll_limiter: Arc<EnrollLimiter>,
+}
+
+/// Enrolment attempts allowed per client address per window.
+pub const ENROLL_ATTEMPTS_PER_WINDOW: u32 = 20;
+/// Length of an enrolment rate window, in seconds.
+pub const ENROLL_WINDOW_SECS: u64 = 60;
+/// Addresses tracked at once; past this, stale windows are dropped, and if
+/// none are stale new addresses are refused until some expire.
+const ENROLL_LIMITER_MAX_ADDRS: usize = 65_536;
+
+/// A fixed-window counter of enrolment attempts per client address, so
+/// ticket guessing and hash work from one address stay bounded.
+pub struct EnrollLimiter {
+    per_window: u32,
+    windows: std::sync::Mutex<HashMap<IpAddr, (u64, u32)>>,
+}
+
+impl Default for EnrollLimiter {
+    fn default() -> Self {
+        Self::new(ENROLL_ATTEMPTS_PER_WINDOW)
+    }
+}
+
+impl EnrollLimiter {
+    /// A limiter allowing `per_window` attempts per address per window.
+    pub fn new(per_window: u32) -> Self {
+        Self {
+            per_window,
+            windows: Default::default(),
+        }
+    }
+
+    /// Records an attempt from `ip` at `now`; false if it is over the limit.
+    pub fn allow(&self, ip: IpAddr, now: u64) -> bool {
+        let mut map = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        let window = now / ENROLL_WINDOW_SECS;
+        if map.len() >= ENROLL_LIMITER_MAX_ADDRS && !map.contains_key(&ip) {
+            map.retain(|_, (w, _)| *w == window);
+            if map.len() >= ENROLL_LIMITER_MAX_ADDRS {
+                return false;
+            }
+        }
+        let entry = map.entry(ip).or_insert((window, 0));
+        if entry.0 != window {
+            *entry = (window, 0);
+        }
+        if entry.1 >= self.per_window {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
+}
+
+/// Shortest admin token accepted.
+pub const MIN_ADMIN_TOKEN_LEN: usize = 16;
+
+/// Picks the admin token: `--admin-token-file` (preferred: not visible in
+/// `ps`), else `--admin-token`, else `YIP_CTRL_ADMIN_TOKEN`. A flag given
+/// without a value arrives as `"true"` and is refused, as is a token
+/// shorter than [`MIN_ADMIN_TOKEN_LEN`].
+pub fn load_admin_token(
+    flag: Option<&str>,
+    file: Option<&str>,
+    env: Option<String>,
+) -> Result<String, String> {
+    let token = if let Some(path) = file {
+        if path == "true" {
+            return Err("--admin-token-file needs a path".into());
+        }
+        std::fs::read_to_string(path)
+            .map_err(|e| format!("read --admin-token-file {path}: {e}"))?
+            .trim()
+            .to_string()
+    } else if let Some(t) = flag {
+        if t == "true" {
+            return Err("--admin-token needs a value".into());
+        }
+        t.trim().to_string()
+    } else {
+        env.map(|t| t.trim().to_string()).unwrap_or_default()
+    };
+    if token.is_empty() {
+        return Err(
+            "an admin token is required: --admin-token-file, --admin-token or YIP_CTRL_ADMIN_TOKEN"
+                .into(),
+        );
+    }
+    if token.len() < MIN_ADMIN_TOKEN_LEN {
+        return Err(format!(
+            "the admin token must be at least {MIN_ADMIN_TOKEN_LEN} characters"
+        ));
+    }
+    Ok(token)
 }
 
 /// The address a request really came from: the TCP peer, or, from a
@@ -216,6 +312,7 @@ async fn write_json(stream: &mut TcpStream, status: u16, body: &str) -> std::io:
         408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         _ => "Internal Server Error",
     };
@@ -356,9 +453,23 @@ async fn handle_connection(
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
 
     match (req.method.as_str(), segments.as_slice()) {
-        ("GET", ["healthz"]) => write_json(&mut stream, 200, r#"{"ok":true}"#).await,
+        ("GET", ["healthz"]) => {
+            if state.store.is_healthy() {
+                write_json(&mut stream, 200, r#"{"ok":true}"#).await
+            } else {
+                write_json(
+                    &mut stream,
+                    503,
+                    r#"{"ok":false,"error":"store writer stopped"}"#,
+                )
+                .await
+            }
+        }
 
         ("POST", ["v1", "enroll"]) => {
+            if !state.enroll_limiter.allow(observed, now_unix()) {
+                return write_error(&mut stream, 429, "too many enrolment attempts").await;
+            }
             let mut enroll_req: CtrlEnrollRequest = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(e) => {
@@ -685,6 +796,49 @@ async fn handle_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_admin_token_is_checked() {
+        let good = "0123456789abcdef".to_string();
+        assert_eq!(load_admin_token(Some(&good), None, None).unwrap(), good);
+        assert_eq!(
+            load_admin_token(None, None, Some(format!(" {good}\n"))).unwrap(),
+            good
+        );
+        assert!(load_admin_token(Some("true"), None, None).is_err());
+        assert!(
+            load_admin_token(Some("0123456789abcde"), None, None).is_err(),
+            "15 chars"
+        );
+        assert!(load_admin_token(None, None, None).is_err());
+        assert!(load_admin_token(None, None, Some("   ".into())).is_err());
+
+        let path = std::env::temp_dir().join(format!("yip-ctrl-token-{}", std::process::id()));
+        std::fs::write(&path, format!("{good}\n")).unwrap();
+        let p = path.to_str().unwrap();
+        // The file wins over the flag and the environment.
+        assert_eq!(
+            load_admin_token(Some("ignored-ignored-ignored"), Some(p), Some("x".into())).unwrap(),
+            good
+        );
+        assert!(load_admin_token(None, Some("true"), None).is_err());
+        assert!(load_admin_token(None, Some("/nonexistent/token"), None).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn enrolment_attempts_are_limited_per_address() {
+        let lim = EnrollLimiter::default();
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        let b: IpAddr = "192.0.2.2".parse().unwrap();
+        let t = 10 * ENROLL_WINDOW_SECS;
+        for _ in 0..ENROLL_ATTEMPTS_PER_WINDOW {
+            assert!(lim.allow(a, t));
+        }
+        assert!(!lim.allow(a, t + 1), "over the limit");
+        assert!(lim.allow(b, t + 1), "other addresses unaffected");
+        assert!(lim.allow(a, t + ENROLL_WINDOW_SECS), "next window");
+    }
 
     #[test]
     fn forwarded_for_counts_only_from_a_trusted_proxy() {

@@ -14,6 +14,8 @@ pub const PRESENCE_TTL_SECS: u64 = 90;
 
 /// Maximum entries kept in the in-memory `YipSig` nonce replay cache before
 /// pruning expired nonces.
+/// Longest request nonce accepted.
+pub const MAX_NONCE_LEN: usize = 64;
 const MAX_REPLAY_ENTRIES: usize = 65_536;
 
 /// Live ephemeral state for a single node.
@@ -160,6 +162,12 @@ impl PresenceHub {
         now_unix: u64,
         skew_secs: u64,
     ) -> Result<(), &'static str> {
+        if nonce_hex.is_empty()
+            || nonce_hex.len() > MAX_NONCE_LEN
+            || !nonce_hex.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err("request nonce must be 1-64 printable characters");
+        }
         let mut map = self.seen_nonces.write().unwrap_or_else(|e| e.into_inner());
         let cutoff = now_unix.saturating_sub(skew_secs);
         if map.len() >= MAX_REPLAY_ENTRIES {
@@ -182,6 +190,22 @@ impl PresenceHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonces_are_bounded() {
+        let hub = PresenceHub::new();
+        let max = "a".repeat(MAX_NONCE_LEN);
+        assert!(hub.check_and_record_nonce("n", &max, 100, 300).is_ok());
+        let long = "a".repeat(MAX_NONCE_LEN + 1);
+        assert!(hub.check_and_record_nonce("n", &long, 100, 300).is_err());
+        assert!(hub.check_and_record_nonce("n", "", 100, 300).is_err());
+        assert!(hub.check_and_record_nonce("n", "a b", 100, 300).is_err());
+        assert!(hub.check_and_record_nonce("n", "n-1", 100, 300).is_ok());
+        assert!(
+            hub.check_and_record_nonce("n", "n-1", 101, 300).is_err(),
+            "replay"
+        );
+    }
 
     #[test]
     fn presence_tracks_online_and_endpoint_changes() {

@@ -39,6 +39,7 @@ async fn start_ctrl(db_path: &std::path::Path) -> (SocketAddr, watch::Sender<boo
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = watch::channel(false);
     let state = CtrlServerState {
+        enroll_limiter: Arc::new(yip_ctrl::http::EnrollLimiter::new(u32::MAX)),
         trusted_proxies: Default::default(),
         store,
         admin_token: Arc::new(ADMIN_TOKEN.to_string()),
@@ -1032,5 +1033,146 @@ async fn a_node_without_a_stated_endpoint_is_reached_where_it_connected_from() {
         .find(|p| p.public_key == a_pk)
         .expect("B learns A");
     assert_eq!(a.endpoint.as_deref(), Some("127.0.0.1:41010"));
+    let _ = shutdown.send(true);
+}
+
+async fn sync_status(
+    addr: SocketAddr,
+    mesh_id: &str,
+    node_id: &str,
+    sk: &SigningKey,
+    nonce: &str,
+) -> u16 {
+    let target = format!("/v1/meshes/{mesh_id}/sync?since=0");
+    let auth = sign_node_auth(node_id, sk, "GET", &target, nonce, b"");
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth}\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).await.unwrap();
+    status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_removed_node_reaches_viewers_under_restricted_visibility() {
+    let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+    let (mesh_id, ticket) = mesh_and_ticket(addr, false).await;
+    let a = enroll_raw(addr, &ticket, 71, None, Some(1)).await;
+    let b = enroll_raw(addr, &ticket, 72, None, Some(1)).await;
+    let (st, body) = http_json(
+        addr,
+        "PUT",
+        &format!("/v1/admin/meshes/{mesh_id}/visibility"),
+        Some(&bearer),
+        &serde_json::to_string(&UpdateVisibilityRequest {
+            allow_all: false,
+            pairs: vec![(b.node_id.clone(), a.node_id.clone())],
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let sk_b = SigningKey::from_bytes(&[72; 32]);
+    let a_pk = hex_encode(&[171; 32]);
+    let first = read_first_sync_delta(addr, &mesh_id, &b.node_id, &sk_b, 0, "rv-1").await;
+    assert!(first.upsert_peers.iter().any(|p| p.public_key == a_pk));
+
+    // Removing A deletes its visibility rows; B must still be told.
+    let (st, body) = http_json(
+        addr,
+        "DELETE",
+        &format!("/v1/admin/meshes/{mesh_id}/nodes/{}", a.node_id),
+        Some(&bearer),
+        "",
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let next = read_first_sync_delta(addr, &mesh_id, &b.node_id, &sk_b, first.rev, "rv-2").await;
+    assert!(!next.full_snapshot);
+    assert_eq!(next.remove_peers, vec![a_pk]);
+
+    // And A, removed, can no longer sync.
+    let sk_a = SigningKey::from_bytes(&[71; 32]);
+    assert_eq!(
+        sync_status(addr, &mesh_id, &a.node_id, &sk_a, "rv-3").await,
+        401
+    );
+    let _ = shutdown.send(true);
+}
+
+#[tokio::test]
+async fn requests_without_the_right_credentials_are_refused() {
+    let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
+    let (mesh1, ticket1) = mesh_and_ticket(addr, true).await;
+    let (mesh2, _) = mesh_and_ticket(addr, true).await;
+    let n = enroll_raw(addr, &ticket1, 81, None, Some(1)).await;
+    let sk = SigningKey::from_bytes(&[81; 32]);
+
+    // A node of one mesh cannot read another's map.
+    assert_ne!(
+        sync_status(addr, &mesh2, &n.node_id, &sk, "na-1").await,
+        200
+    );
+    // Nor sign as another node.
+    let other = SigningKey::from_bytes(&[82; 32]);
+    assert_eq!(
+        sync_status(addr, &mesh1, &n.node_id, &other, "na-2").await,
+        401
+    );
+
+    // Admin endpoints need the exact token.
+    for auth in [
+        None,
+        Some("Bearer wrong-token-wrong-token"),
+        Some("Basic eA=="),
+    ] {
+        let (st, _) = http_json(
+            addr,
+            "GET",
+            &format!("/v1/admin/meshes/{mesh1}/nodes"),
+            auth,
+            "",
+        )
+        .await;
+        assert!(st == 401 || st == 403, "{auth:?}: {st}");
+    }
+
+    // An unknown ticket enrols nobody.
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/v1/enroll",
+        None,
+        &serde_json::to_string(&CtrlEnrollRequest {
+            listen_port: None,
+            ticket: "yip-tkt-not-a-real-ticket".into(),
+            public_key: hex_encode(&[1; 32]),
+            sign_pubkey: hex_encode(&SigningKey::from_bytes(&[83; 32]).verifying_key().to_bytes()),
+            pq_public_key: None,
+            endpoint: None,
+            name: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 401);
+
+    // A body over the limit is refused before it is read.
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"POST /v1/enroll HTTP/1.1\r\nHost: x\r\nContent-Length: 2000000\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).await.unwrap();
+    assert!(status_line.contains("413"), "{status_line}");
     let _ = shutdown.send(true);
 }

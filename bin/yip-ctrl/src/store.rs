@@ -149,6 +149,8 @@ impl StoreHandle {
                         .map_err(|e| StoreError::Internal(format!("create db dir: {e}")))?;
                 }
             }
+            make_private(db_path)
+                .map_err(|e| StoreError::Internal(format!("db file mode: {e}")))?;
             Connection::open(db_path)
         }
         .map_err(|e| StoreError::Internal(format!("open sqlite: {e}")))?;
@@ -161,7 +163,14 @@ impl StoreHandle {
             .name("yip-ctrl-sqlite".into())
             .spawn(move || {
                 while let Some(cmd) = rx.blocking_recv() {
-                    dispatch_cmd(&conn, &presence_thread, cmd);
+                    // A panic in one command drops its reply (the caller gets
+                    // an error) without taking the writer down for everyone.
+                    let run = std::panic::AssertUnwindSafe(|| {
+                        dispatch_cmd(&conn, &presence_thread, cmd);
+                    });
+                    if std::panic::catch_unwind(run).is_err() {
+                        eprintln!("yip-ctrl: a store command panicked; continuing");
+                    }
                 }
             })
             .map_err(|e| StoreError::Internal(format!("spawn sqlite writer: {e}")))?;
@@ -171,6 +180,11 @@ impl StoreHandle {
 
     pub fn presence(&self) -> &Arc<PresenceHub> {
         &self.presence
+    }
+
+    /// Whether the writer thread is still running.
+    pub fn is_healthy(&self) -> bool {
+        !self.tx.is_closed()
     }
 
     pub async fn create_mesh(
@@ -376,7 +390,50 @@ impl StoreHandle {
     }
 }
 
+/// Schema version kept in `PRAGMA user_version`.
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// The database holds bootstrap tokens and ticket hashes: create it, and
+/// tighten an existing one (with its WAL and shared-memory files, whose mode
+/// SQLite copies from it), to 0600.
+fn make_private(db_path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(db_path)?;
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = db_path.as_os_str().to_owned();
+            p.push(suffix);
+            let p = std::path::PathBuf::from(p);
+            if p.exists() {
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = db_path;
+    Ok(())
+}
+
 fn init_schema(conn: &Connection) -> Result<(), StoreError> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| StoreError::Internal(format!("read schema version: {e}")))?;
+    if version > SCHEMA_VERSION {
+        return Err(StoreError::Internal(format!(
+            "database schema {version} is newer than this yip-ctrl ({SCHEMA_VERSION}); upgrade yip-ctrl"
+        )));
+    }
+    create_tables(conn)?;
+    conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+        .map_err(|e| StoreError::Internal(format!("set schema version: {e}")))
+}
+
+fn create_tables(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(
         "
         PRAGMA journal_mode = WAL;
@@ -583,6 +640,23 @@ fn hex_nibble(b: u8) -> Result<u8, String> {
     }
 }
 
+/// Revisions of history kept per mesh for incremental sync.
+pub const REVISION_LOG_KEEP: i64 = 10_000;
+/// How often (in revisions) the log is pruned.
+const REVISION_LOG_PRUNE_EVERY: i64 = 1_000;
+
+/// Whether revisions after `since_rev` are no longer all in the log.
+fn log_gap(conn: &Connection, mesh_id: &str, since_rev: u64) -> Result<bool, StoreError> {
+    let oldest: Option<i64> = conn
+        .query_row(
+            "SELECT MIN(rev) FROM revision_log WHERE mesh_id = ?1",
+            params![mesh_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    Ok(oldest.is_some_and(|o| (since_rev as i64).saturating_add(1) < o))
+}
+
 fn bump_revision(
     tx: &rusqlite::Transaction<'_>,
     mesh_id: &str,
@@ -607,6 +681,15 @@ fn bump_revision(
         params![mesh_id, rev, kind, node_id, pubkey_hex],
     )
     .map_err(|e| StoreError::Internal(format!("insert revision_log: {e}")))?;
+    // Keep the log bounded; a client behind its oldest row gets a full
+    // snapshot (see `log_gap`).
+    if rev % REVISION_LOG_PRUNE_EVERY == 0 {
+        tx.execute(
+            "DELETE FROM revision_log WHERE mesh_id = ?1 AND rev <= ?2",
+            params![mesh_id, rev - REVISION_LOG_KEEP],
+        )
+        .map_err(|e| StoreError::Internal(format!("prune revision_log: {e}")))?;
+    }
     Ok(rev as u64)
 }
 
@@ -674,6 +757,13 @@ fn op_create_ticket(
     if req.max_uses == 0 {
         return Err(StoreError::BadRequest("max_uses must be >= 1".into()));
     }
+    // Spent and expired tickets (and the bootstrap tokens they carry) are
+    // of no further use: drop them.
+    conn.execute(
+        "DELETE FROM tickets WHERE expires_at < ?1 OR used_count >= max_uses",
+        params![now_unix() as i64],
+    )
+    .map_err(|e| StoreError::Internal(format!("prune tickets: {e}")))?;
     let token = format!("yip-tkt-{}", random_hex(32));
     let token_hash = hex_encode(blake3::hash(token.as_bytes()).as_bytes());
     let expires_at = now_unix().saturating_add(req.ttl_secs.max(1));
@@ -1242,7 +1332,8 @@ fn op_compute_sync_deltas(
         false
     };
 
-    if since_rev == 0 || since_rev > current_rev || visibility_changed {
+    let pruned = since_rev > 0 && since_rev < current_rev && log_gap(conn, mesh_id, since_rev)?;
+    if since_rev == 0 || since_rev > current_rev || visibility_changed || pruned {
         let all = op_list_nodes(conn, presence, mesh_id)?;
         let visible: Vec<CtrlPeer> = all.into_iter().filter(|p| is_visible(&p.node_id)).collect();
         return Ok(vec![NetmapDelta {
@@ -1440,4 +1531,138 @@ fn op_update_visibility(
     tx.commit()
         .map_err(|e| StoreError::Internal(e.to_string()))?;
     Ok(rev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        init_schema(&c).unwrap();
+        c.execute(
+            "INSERT INTO meshes (id, name, created_at) VALUES ('m', 'm', 0)",
+            [],
+        )
+        .unwrap();
+        c
+    }
+
+    fn log_row(c: &Connection, rev: i64) {
+        c.execute(
+            "INSERT INTO revision_log (mesh_id, rev, kind, node_id) VALUES ('m', ?1, 'upsert', 'n')",
+            params![rev],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_schema_version_is_set_and_a_newer_one_refused() {
+        let c = mem();
+        let v: i64 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        init_schema(&c).unwrap();
+        c.execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION + 1))
+            .unwrap();
+        let err = init_schema(&c).unwrap_err();
+        assert!(format!("{err:?}").contains("newer"), "{err:?}");
+    }
+
+    #[test]
+    fn a_client_behind_the_pruned_log_sees_a_gap() {
+        let c = mem();
+        assert!(!log_gap(&c, "m", 3).unwrap(), "an empty log has no gap");
+        for rev in 5..=8 {
+            log_row(&c, rev);
+        }
+        assert!(log_gap(&c, "m", 3).unwrap());
+        assert!(!log_gap(&c, "m", 4).unwrap(), "rev 5 onwards is all there");
+        assert!(!log_gap(&c, "m", 7).unwrap());
+    }
+
+    #[test]
+    fn the_log_is_pruned_every_thousand_revisions() {
+        let c = mem();
+        let keep_from = 11_000 - REVISION_LOG_KEEP;
+        log_row(&c, keep_from - 1);
+        log_row(&c, keep_from);
+        log_row(&c, keep_from + 1);
+        c.execute("UPDATE meshes SET revision = 10998 WHERE id = 'm'", [])
+            .unwrap();
+        let count = |c: &Connection| -> i64 {
+            c.query_row("SELECT COUNT(*) FROM revision_log", [], |r| r.get(0))
+                .unwrap()
+        };
+        let tx = c.unchecked_transaction().unwrap();
+        assert_eq!(bump_revision(&tx, "m", "upsert", "n", "").unwrap(), 10_999);
+        tx.commit().unwrap();
+        assert_eq!(count(&c), 4, "no prune off the boundary");
+        let tx = c.unchecked_transaction().unwrap();
+        assert_eq!(bump_revision(&tx, "m", "upsert", "n", "").unwrap(), 11_000);
+        tx.commit().unwrap();
+        let min: i64 = c
+            .query_row("SELECT MIN(rev) FROM revision_log", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(min, keep_from + 1);
+        assert_eq!(count(&c), 3);
+    }
+
+    #[test]
+    fn spent_and_expired_tickets_are_dropped() {
+        let c = mem();
+        let now = now_unix() as i64;
+        for (hash, max, used, exp) in [
+            ("expired", 5, 0, now - 1),
+            ("spent", 2, 2, now + 600),
+            ("live", 2, 1, now + 600),
+        ] {
+            c.execute(
+                "INSERT INTO tickets (token_hash, mesh_id, max_uses, used_count, expires_at)
+                 VALUES (?1, 'm', ?2, ?3, ?4)",
+                params![hash, max, used, exp],
+            )
+            .unwrap();
+        }
+        op_create_ticket(
+            &c,
+            "m",
+            CreateTicketRequest {
+                max_uses: 1,
+                ttl_secs: 60,
+                bootstrap_token_hex: None,
+            },
+        )
+        .unwrap();
+        let left: Vec<String> = c
+            .prepare("SELECT token_hash FROM tickets ORDER BY token_hash")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(left.len(), 2);
+        assert!(left.contains(&"live".to_string()));
+        assert!(!left.iter().any(|h| h == "expired" || h == "spent"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_database_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("yip-ctrl-db-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ctrl.db");
+        let wal = dir.join("ctrl.db-wal");
+        std::fs::write(&wal, b"").unwrap();
+        std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o644)).unwrap();
+        make_private(&db).unwrap();
+        for p in [&db, &wal] {
+            let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", p.display());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -672,6 +672,8 @@ pub struct PeerManager {
     ctrl_allow_exit: bool,
     /// Background kernel-route thread for controller peers (shard 0 only).
     ctrl_route_sync: Option<crate::ctrl_routes::RouteSync>,
+    /// Interface for controller kernel routes; `None` keeps them out of the kernel.
+    ctrl_route_device: Option<String>,
     /// The kernel routes last handed to `ctrl_route_sync`.
     ctrl_desired_routes: std::collections::BTreeSet<crate::ctrl_routes::Route>,
 }
@@ -898,6 +900,7 @@ impl PeerManager {
             static_allowed_v6: HashMap::new(),
             ctrl_allow_exit: false,
             ctrl_route_sync: None,
+            ctrl_route_device: None,
             ctrl_desired_routes: std::collections::BTreeSet::new(),
         };
 
@@ -2045,20 +2048,29 @@ impl PeerManager {
     }
 
     /// Attach the background `yip-ctrl` resumable netmap sync client (#370).
+    ///
+    /// Controller routes reach the kernel only after
+    /// [`set_ctrl_route_device`](Self::set_ctrl_route_device) names the
+    /// interface: a manager built in a test never touches the host's routes.
     pub fn set_ctrl_sync(&mut self, client: Option<crate::ctrl_client::CtrlSyncClient>) {
-        if client.is_some()
-            && self.shard_id == 0
-            && !self.device_name.is_empty()
-            && self.ctrl_route_sync.is_none()
+        if let Some(device) = self
+            .ctrl_route_device
+            .clone()
+            .filter(|_| client.is_some() && self.shard_id == 0 && self.ctrl_route_sync.is_none())
         {
             match crate::ctrl_routes::RouteSync::spawn(Box::new(crate::ctrl_routes::IpRoute {
-                device: self.device_name.clone(),
+                device,
             })) {
                 Ok(rs) => self.ctrl_route_sync = Some(rs),
                 Err(e) => eprintln!("yipd: {e}; controller routes will not reach the kernel"),
             }
         }
         self.ctrl_sync = client;
+    }
+
+    /// The interface controller routes are installed on (`ip route ... dev`).
+    pub fn set_ctrl_route_device(&mut self, device: Option<String>) {
+        self.ctrl_route_device = device.filter(|d| !d.is_empty());
     }
 
     /// Accept default routes (`0.0.0.0/0`, `::/0`) from the controller.

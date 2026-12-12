@@ -3,7 +3,7 @@
 //! `yip-ctrl` CLI and coordination service entrypoint (#370).
 //!
 //! Subcommands:
-//! - `yip-ctrl serve --listen <addr> --db <path> --admin-token <token>`
+//! - `yip-ctrl serve --listen <addr> --db <path> --admin-token-file <path> [--trusted-proxy <ip,...>]`
 //! - `yip-ctrl mesh create --db <path> --name <name> [--ipv4-cidr <cidr>] [--ipv6-cidr <cidr>] [--ca-addr <addr>] [--ca-public <hex>]`
 //! - `yip-ctrl ticket create --db <path> --mesh <mesh_id> [--max-uses <n>] [--ttl-secs <secs>] [--bootstrap-token <hex>]`
 
@@ -41,7 +41,7 @@ fn print_usage() {
     eprintln!(
         "yip-ctrl — self-hosted yip coordination service\n\n\
          Usage:\n  \
-           yip-ctrl serve --listen <ip:port> --db <sqlite-path> --admin-token <secret>\n  \
+           yip-ctrl serve --listen <ip:port> --db <sqlite-path> --admin-token-file <path> [--trusted-proxy <ip,...>]\n  \
            yip-ctrl mesh create --db <sqlite-path> --name <name> [--ipv4-cidr 10.42.0.0/16] [--ipv6-cidr <cidr>] [--ca-addr <ip:port>] [--ca-public <hex64>]\n  \
            yip-ctrl ticket create --db <sqlite-path> --mesh <mesh_id> [--max-uses 1] [--ttl-secs 3600] [--bootstrap-token <hex>]"
     );
@@ -68,15 +68,21 @@ async fn main() {
                     .cloned()
                     .unwrap_or_else(|| "yip-ctrl.db".into()),
             );
-            let admin_token = flags
-                .get("admin-token")
-                .cloned()
-                .or_else(|| std::env::var("YIP_CTRL_ADMIN_TOKEN").ok())
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| {
-                    eprintln!("error: non-empty --admin-token or YIP_CTRL_ADMIN_TOKEN is required");
-                    std::process::exit(2);
-                });
+            let admin_token = yip_ctrl::http::load_admin_token(
+                flags.get("admin-token").map(String::as_str),
+                flags.get("admin-token-file").map(String::as_str),
+                std::env::var("YIP_CTRL_ADMIN_TOKEN").ok(),
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            });
+            if flags.contains_key("admin-token") && !flags.contains_key("admin-token-file") {
+                eprintln!(
+                    "warning: --admin-token is visible to other local users in the process list; \
+                     prefer --admin-token-file or YIP_CTRL_ADMIN_TOKEN"
+                );
+            }
 
             let presence = Arc::new(PresenceHub::new());
             let store = StoreHandle::open(&db, presence).unwrap_or_else(|e| {
@@ -114,6 +120,7 @@ async fn main() {
                 })
                 .unwrap_or_default();
             let state = CtrlServerState {
+                enroll_limiter: Default::default(),
                 trusted_proxies: Arc::new(trusted_proxies),
                 store,
                 admin_token: Arc::new(admin_token),
