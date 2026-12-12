@@ -6074,7 +6074,11 @@ fn a_renewed_cert_is_installed_only_if_it_is_this_nodes_and_verifies() {
     let local = generate_keypair();
     let sign = SigningKey::from_bytes(&[0x52; 32]);
     let sign_pub = sign.verifying_key().to_bytes();
-    let own = mk_cert(&ca, local.public, sign_pub);
+    let mut own = mk_cert(&ca, local.public, sign_pub);
+    own.not_after = now_secs() + 3_600;
+    own.ca_sig = ca
+        .sign(&yip_membership::cert::cert_signing_body(&own))
+        .to_bytes();
     let membership = Membership::new(
         vec![ca.verifying_key().to_bytes()],
         TEST_NET,
@@ -6100,6 +6104,10 @@ fn a_renewed_cert_is_installed_only_if_it_is_this_nodes_and_verifies() {
     std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     let path = dir.join("node.cert");
     pm.set_cert_path(Some(path.clone()));
+    assert_eq!(
+        pm.membership().unwrap().ca_pubkeys(),
+        &[ca.verifying_key().to_bytes()]
+    );
 
     for (cert, why) in [
         (
@@ -6120,23 +6128,25 @@ fn a_renewed_cert_is_installed_only_if_it_is_this_nodes_and_verifies() {
 
     let mut renewed = own.clone();
     renewed.not_before = 1_000;
+    renewed.not_after = own.not_after + 100;
     renewed.ca_sig = ca
         .sign(&yip_membership::cert::cert_signing_body(&renewed))
         .to_bytes();
     pm.cert_renewal.inject(Ok(renewed.clone()));
     assert!(pm.poll_cert_renewal(10_000));
     assert_eq!(pm.membership().unwrap().own_cert(), &renewed);
-    assert_eq!(pm.cert_renewal_status(), (false, 1, None, None));
-    assert!(pm.cert_renewal.due(10_000), "a success clears the back-off");
-    // Saved off the data-plane thread.
+    // Saved off the data-plane thread; renewal_in_progress stays true until the save completes.
     assert!(pm.cert_save_in_progress());
+    assert_eq!(pm.cert_renewal_status(), (true, 1, None, None));
+    assert!(pm.cert_renewal.due(10_000), "a success clears the back-off");
     pm.cert_renewal.wait_for_save();
     assert!(!pm.cert_save_in_progress());
+    assert_eq!(pm.cert_renewal_status(), (false, 1, None, None));
     assert!(std::fs::read_to_string(&path).unwrap().ends_with('\n'));
 
     // The connection to the CA is not authenticated: the cert the node
-    // sent (or any not newer than its own), other tags, or one that has
-    // already expired, is not a renewal.
+    // sent (or any not newer than its own), other tags, one that has
+    // already expired, or one that does not extend validity, is not a renewal.
     let resign = |mut c: yip_membership::Cert| {
         c.ca_sig = ca
             .sign(&yip_membership::cert::cert_signing_body(&c))
@@ -6145,15 +6155,23 @@ fn a_renewed_cert_is_installed_only_if_it_is_this_nodes_and_verifies() {
     };
     let mut tagged = renewed.clone();
     tagged.not_before = 2_000;
+    tagged.not_after = renewed.not_after + 100;
     tagged.tags = vec![(1, vec![10, 9, 9, 9])];
     let mut expired = renewed.clone();
     expired.not_before = 2_000;
     expired.not_after = now_secs() - 10;
+    let mut same_expiry = renewed.clone();
+    same_expiry.not_before = 2_000;
+    let mut shorter_expiry = renewed.clone();
+    shorter_expiry.not_before = 2_000;
+    shorter_expiry.not_after = now_secs() + 10;
     for (cert, why) in [
         (renewed.clone(), "no newer"),
         (resign(own.clone()), "no newer"),
         (resign(tagged), "other tags"),
         (resign(expired), "already expired"),
+        (resign(same_expiry), "does not extend validity"),
+        (resign(shorter_expiry), "does not extend validity"),
     ] {
         pm.cert_renewal.inject(Ok(cert));
         assert!(pm.poll_cert_renewal(10_000));
@@ -6171,6 +6189,7 @@ fn a_renewed_cert_is_installed_only_if_it_is_this_nodes_and_verifies() {
     std::fs::remove_dir_all(&dir).unwrap();
     let mut renewed = renewed.clone();
     renewed.not_before = 3_000;
+    renewed.not_after += 100;
     let renewed = resign(renewed);
     pm.cert_renewal.inject(Ok(renewed.clone()));
     assert!(pm.poll_cert_renewal(20_000));

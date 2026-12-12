@@ -94,6 +94,17 @@ pub enum ClientRpcRequest {
     SubmitEnrollment(Box<SubmitEnrollmentPayload>),
 }
 
+/// CA-signed policy statement carried in `ClientRpcResponse::Challenge` (#433),
+/// authenticating `max_ttl_secs` under the CA's FROST group key so an on-path
+/// attacker cannot shorten a renewing node's certificate lifetime.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedPolicy {
+    pub max_ttl_secs: u64,
+    pub valid_until_unix: u64,
+    #[serde(with = "serde_bytes_64")]
+    pub signature: [u8; 64],
+}
+
 /// Coordinator -> Client RPC responses.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientRpcResponse {
@@ -103,6 +114,8 @@ pub enum ClientRpcResponse {
         /// Longest certificate lifetime the CA signs, so a renewal can ask
         /// for no more.
         max_ttl_secs: u64,
+        /// Group signature authenticating `max_ttl_secs` until `valid_until_unix`.
+        signed_policy: Option<SignedPolicy>,
     },
     Enrolled {
         /// Complete serialized `yip_membership::Cert` including the 64-byte FROST signature.
@@ -133,6 +146,16 @@ pub struct SignCertRequestPayload {
     pub challenge_nonce: [u8; 32],
     #[serde(with = "serde_bytes_64")]
     pub pop_signature: [u8; 64],
+}
+
+/// Payload for single-round signing of the CA's published `max_ttl_secs` policy (#433).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SignPolicyRequestPayload {
+    pub session_id: u128,
+    pub slot_id: NonceSlotId,
+    pub signing_package: frost::SigningPackage,
+    pub max_ttl_secs: u64,
+    pub valid_until_unix: u64,
 }
 
 /// Payload for signing response.
@@ -167,6 +190,8 @@ pub enum QuorumRpcMessage {
         /// full however many requests are refused.
         replenish_commitment: Option<Box<(NonceSlotId, frost::round1::SigningCommitments)>>,
     },
+    /// Coordinator -> Signer: Single-round signing request for a cached `SignedPolicy`.
+    SignPolicyRequest(Box<SignPolicyRequestPayload>),
 }
 
 /// Unified wire message envelope for all yip-ca TCP connections.

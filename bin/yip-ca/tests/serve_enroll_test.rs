@@ -264,3 +264,130 @@ async fn a_request_asks_for_no_more_than_the_ca_maximum() {
         SignerPolicy::default().max_ttl_secs
     );
 }
+
+/// The coordinator attaches a cached CA-signed `SignedPolicy` to challenges (#433),
+/// and `enroll_node_for_ca` refuses a MITM that tampers with `max_ttl_secs` and
+/// ignores a MITM that strips `signed_policy`.
+#[tokio::test]
+async fn challenge_carries_cached_signed_policy_and_defeats_ttl_mitm() {
+    use yip_ca::enroll::enroll_node_for_ca;
+    use yip_ca::policy::verify_signed_policy;
+
+    let ca = start_ca().await;
+
+    // 1. Two consecutive challenges return the same verified, cached SignedPolicy.
+    let mut policies = Vec::new();
+    for _ in 0..2 {
+        let mut s = tokio::net::TcpStream::connect(ca.addr).await.unwrap();
+        write_framed(
+            &mut s,
+            &CaWireMessage::ClientReq(ClientRpcRequest::GetChallenge),
+        )
+        .await
+        .unwrap();
+        match read_framed::<CaWireMessage>(&mut s).await.unwrap() {
+            CaWireMessage::ClientResp(ClientRpcResponse::Challenge {
+                max_ttl_secs,
+                signed_policy,
+                ..
+            }) => {
+                let sp = signed_policy.expect("coordinator must attach SignedPolicy");
+                assert_eq!(sp.max_ttl_secs, max_ttl_secs);
+                verify_signed_policy(&ca.root_pk, &sp, now_unix())
+                    .expect("SignedPolicy must verify under CA group key");
+                policies.push(sp);
+            }
+            other => panic!("expected Challenge, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        policies[0], policies[1],
+        "subsequent GetChallenge must reuse cached SignedPolicy without extra FROST rounds"
+    );
+
+    // 2. MITM rewriting max_ttl_secs to 62 while keeping SignedPolicy is rejected.
+    let mitm_tamper = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mitm_tamper_addr = mitm_tamper.local_addr().unwrap();
+    let real_ca = ca.addr;
+    tokio::spawn(async move {
+        let (mut client, _) = mitm_tamper.accept().await.unwrap();
+        let mut upstream = tokio::net::TcpStream::connect(real_ca).await.unwrap();
+        let req: CaWireMessage = read_framed(&mut client).await.unwrap();
+        write_framed(&mut upstream, &req).await.unwrap();
+        let mut resp: CaWireMessage = read_framed(&mut upstream).await.unwrap();
+        if let CaWireMessage::ClientResp(ClientRpcResponse::Challenge {
+            ref mut max_ttl_secs,
+            ..
+        }) = resp
+        {
+            *max_ttl_secs = 62;
+        }
+        write_framed(&mut client, &resp).await.unwrap();
+    });
+
+    let node_sign = SigningKey::from_bytes(&[0x35; 32]);
+    let node_id = [0x45; 32];
+    let token = token_for(&ca, node_id, &node_sign, None);
+    let err = enroll_node_for_ca(
+        mitm_tamper_addr,
+        &node_sign,
+        CertRequest {
+            member_pubkey: node_id,
+            network_id: NET,
+            tags: Vec::new(),
+            ttl_secs: 3_600,
+        },
+        EnrollAuth::Token(token),
+        &[ca.root_pk],
+    )
+    .await
+    .expect_err("MITM tampering with max_ttl_secs must be rejected");
+    assert!(err.contains("disagrees with signed policy"), "{err}");
+
+    // 3. MITM stripping SignedPolicy and rewriting max_ttl_secs to 62 cannot
+    //    shorten the requested lifetime: client ignores unauthenticated max_ttl_secs.
+    let mitm_strip = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mitm_strip_addr = mitm_strip.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut client, _) = mitm_strip.accept().await.unwrap();
+        let mut upstream = tokio::net::TcpStream::connect(real_ca).await.unwrap();
+        let req: CaWireMessage = read_framed(&mut client).await.unwrap();
+        write_framed(&mut upstream, &req).await.unwrap();
+        let mut resp: CaWireMessage = read_framed(&mut upstream).await.unwrap();
+        if let CaWireMessage::ClientResp(ClientRpcResponse::Challenge {
+            ref mut max_ttl_secs,
+            ref mut signed_policy,
+            ..
+        }) = resp
+        {
+            *max_ttl_secs = 62;
+            *signed_policy = None;
+        }
+        write_framed(&mut client, &resp).await.unwrap();
+        let submit: CaWireMessage = read_framed(&mut client).await.unwrap();
+        write_framed(&mut upstream, &submit).await.unwrap();
+        let enrolled: CaWireMessage = read_framed(&mut upstream).await.unwrap();
+        write_framed(&mut client, &enrolled).await.unwrap();
+    });
+
+    let token2 = token_for(&ca, node_id, &node_sign, None);
+    let cert = enroll_node_for_ca(
+        mitm_strip_addr,
+        &node_sign,
+        CertRequest {
+            member_pubkey: node_id,
+            network_id: NET,
+            tags: Vec::new(),
+            ttl_secs: 3_600,
+        },
+        EnrollAuth::Token(token2),
+        &[ca.root_pk],
+    )
+    .await
+    .expect("stripped policy must not break enrollment or shorten TTL");
+    assert_eq!(
+        cert.not_after - cert.not_before,
+        3_600,
+        "client must request its full 3600 s TTL when signed_policy is stripped"
+    );
+}

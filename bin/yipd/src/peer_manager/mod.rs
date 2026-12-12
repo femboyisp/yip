@@ -1895,7 +1895,9 @@ impl PeerManager {
             .ok_or_else(|| "membership directory is not enabled".to_string())?;
         let own_cert = membership.own_cert().clone();
         let signing_key = ed25519_dalek::SigningKey::from_bytes(membership.own_sign_priv());
-        self.cert_renewal.start(ca_server, signing_key, own_cert)
+        let ca_pubkeys = membership.ca_pubkeys().to_vec();
+        self.cert_renewal
+            .start(ca_server, signing_key, own_cert, ca_pubkeys)
     }
 
     /// Whether a renewed certificate is still being saved to `cert=`;
@@ -1978,6 +1980,12 @@ impl PeerManager {
         if cert.not_after <= now {
             return Err("the CA returned a certificate that has already expired".into());
         }
+        // Never overwrite a longer-lived working certificate with one that
+        // expires sooner (or at the same time), preventing an on-path attacker
+        // from forcing premature expiration and renewal lockout (#433).
+        if cert.not_after <= own.not_after {
+            return Err("the CA returned a certificate that does not extend validity".into());
+        }
         if let Some(warning) = cert_renewal::shortened_warning(
             cert.not_after.saturating_sub(cert.not_before),
             self.cert_renewal.lifetime_secs,
@@ -1992,11 +2000,12 @@ impl PeerManager {
         Ok(not_after)
     }
 
-    /// The renewal state for `yipd cert status`: whether one is running,
-    /// how many were installed, the last error and the last save error.
+    /// The renewal state for `yipd cert status`: whether one is running
+    /// (including saving the renewed certificate to disk), how many were
+    /// installed, the last error and the last save error.
     pub fn cert_renewal_status(&self) -> (bool, u64, Option<String>, Option<String>) {
         (
-            self.cert_renewal.in_progress(),
+            self.cert_renewal.in_progress() || self.cert_renewal.save_in_progress(),
             self.cert_renewal.renewals,
             self.cert_renewal.last_error.clone(),
             self.cert_renewal.last_save_error.clone(),
