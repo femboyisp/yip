@@ -224,6 +224,9 @@ pub struct Config {
     /// This node's CA-issued membership cert, decoded from the file named
     /// by `cert=<path>` (a hex-encoded `Cert::encode` blob, one line).
     pub cert: Option<Cert>,
+    /// The file `cert=` named, where a renewed certificate is saved; `None`
+    /// when the certificate was given inline.
+    pub cert_path: Option<std::path::PathBuf>,
     /// The CA-signed bootstrap root set, decoded from the file named by
     /// `roots=<path>` (a hex-encoded `RootSet::encode` blob, one line).
     pub roots: Option<RootSet>,
@@ -588,11 +591,16 @@ pub(crate) fn hex_decode_vec(hex: &str) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Whether a `cert=`/`roots=` value is the hex blob itself, not a path.
+fn is_inline_hex(val: &str) -> bool {
+    val.len() >= 64 && val.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 /// Load and decode a `cert=<path_or_hex>` value: either a path to a file
 /// containing a hex-encoded `Cert::encode` blob, or the hex-encoded blob inline.
 fn load_cert_file(val: &str) -> io::Result<Cert> {
     let clean = val.trim();
-    let bytes = if clean.len() >= 64 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
+    let bytes = if is_inline_hex(clean) {
         hex_decode_vec(clean)?
     } else {
         match std::fs::read_to_string(clean) {
@@ -905,6 +913,7 @@ impl Config {
         let mut rendezvous: Option<Rendezvous> = None;
         let mut ca_public: Vec<[u8; 32]> = Vec::new();
         let mut cert: Option<Cert> = None;
+        let mut cert_path: Option<std::path::PathBuf> = None;
         let mut roots: Option<RootSet> = None;
         let mut member_sign_private: Option<[u8; 32]> = None;
         let mut network_id: Option<[u8; 16]> = None;
@@ -1066,7 +1075,10 @@ impl Config {
                     });
                 }
                 "ca_public" => ca_public.push(hex_to_32(val)?),
-                "cert" => cert = Some(load_cert_file(val)?),
+                "cert" => {
+                    cert = Some(load_cert_file(val)?);
+                    cert_path = (!is_inline_hex(val.trim())).then(|| val.trim().into());
+                }
                 "roots" => roots = Some(load_roots_file(val)?),
                 "member_sign_private" => member_sign_private = Some(hex_to_32(val)?),
                 "network_id" => network_id = Some(parse_network_id(val)?),
@@ -1722,6 +1734,7 @@ impl Config {
             rendezvous,
             ca_public,
             cert,
+            cert_path,
             roots,
             member_sign_private,
             network_id,

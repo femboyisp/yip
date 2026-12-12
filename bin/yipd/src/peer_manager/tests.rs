@@ -6062,3 +6062,84 @@ fn install_shard_epoch_replicates_cert_routes_v4_to_worker_shard() {
         None
     );
 }
+
+/// A certificate the CA hands back is installed and saved only if this
+/// node's CA keys signed it, for this node's keys (#422): the connection to
+/// the CA is not authenticated.
+#[test]
+fn a_renewed_cert_is_installed_only_if_it_is_this_nodes_and_verifies() {
+    use ed25519_dalek::{Signer as _, SigningKey};
+    let ca = SigningKey::from_bytes(&[0x51; 32]);
+    let other_ca = SigningKey::from_bytes(&[0x53; 32]);
+    let local = generate_keypair();
+    let sign = SigningKey::from_bytes(&[0x52; 32]);
+    let sign_pub = sign.verifying_key().to_bytes();
+    let own = mk_cert(&ca, local.public, sign_pub);
+    let membership = Membership::new(
+        vec![ca.verifying_key().to_bytes()],
+        TEST_NET,
+        own.clone(),
+        sign.to_bytes(),
+        empty_roots(),
+        vec![],
+    );
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    let dir = std::env::temp_dir().join(format!("yipd-install-cert-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Another test may hold a strict umask while this runs (control socket
+    // binds use `yip_io::with_umask`); give the directory its mode outright.
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let path = dir.join("node.cert");
+    pm.set_cert_path(Some(path.clone()));
+
+    for (cert, why) in [
+        (
+            mk_cert(&other_ca, local.public, sign_pub),
+            "does not verify",
+        ),
+        (mk_cert(&ca, [9; 32], sign_pub), "other keys"),
+        (mk_cert(&ca, local.public, [8; 32]), "other keys"),
+    ] {
+        pm.cert_renewal.inject(Ok(cert));
+        assert!(pm.poll_cert_renewal(0));
+        let error = pm.cert_renewal.last_error.clone().unwrap();
+        assert!(error.contains(why), "{error}");
+        assert_eq!(pm.membership().unwrap().own_cert(), &own, "not installed");
+        assert!(!path.exists(), "not saved");
+    }
+    assert!(!pm.cert_renewal.due(4_000), "a failure backs off");
+
+    let mut renewed = own.clone();
+    renewed.not_before = 1_000;
+    renewed.ca_sig = ca
+        .sign(&yip_membership::cert::cert_signing_body(&renewed))
+        .to_bytes();
+    pm.cert_renewal.inject(Ok(renewed.clone()));
+    assert!(pm.poll_cert_renewal(10_000));
+    assert_eq!(pm.membership().unwrap().own_cert(), &renewed);
+    assert_eq!(pm.cert_renewal_status(), (false, 1, None, None));
+    assert!(pm.cert_renewal.due(10_000), "a success clears the back-off");
+    assert!(std::fs::read_to_string(&path).unwrap().ends_with('\n'));
+
+    // A failed save keeps the certificate in use and reports why.
+    std::fs::remove_dir_all(&dir).unwrap();
+    pm.cert_renewal.inject(Ok(renewed.clone()));
+    assert!(pm.poll_cert_renewal(20_000));
+    let (_, renewals, error, save_error) = pm.cert_renewal_status();
+    assert_eq!((renewals, error), (2, None));
+    assert!(save_error.unwrap().contains("cannot save"));
+
+    // An error from the CA is reported as is.
+    pm.cert_renewal.inject(Err("refused".into()));
+    assert!(pm.poll_cert_renewal(30_000));
+    assert_eq!(pm.cert_renewal.last_error.as_deref(), Some("refused"));
+}

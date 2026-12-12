@@ -221,6 +221,10 @@ fn test_all_existing_control_response_variants_round_trip() {
             ttl_remaining_secs: 100,
             renewal_threshold_secs: 30,
             is_threshold_ca: true,
+            renewal_in_progress: false,
+            renewals: 2,
+            last_renewal_error: Some("refused".to_string()),
+            cert_save_error: None,
         },
         ControlResponse::CertRenew {
             ok: true,
@@ -754,4 +758,27 @@ fn test_default_ping_and_xdp_flags_and_cidr_boundary_mutants() {
     let mut short_v6 = [0u8; 39];
     short_v6[0] = 0x60;
     assert_eq!(extract_ip_dst(&short_v6), None);
+}
+
+/// A daemon from before 0.3.0 sends `CertStatus` without the renewal
+/// fields (#422): it still decodes, with them at their defaults.
+#[test]
+fn a_cert_status_without_renewal_fields_still_decodes() {
+    let old = r#"{"ok":true,"not_before":100,"not_after":200,"ttl_remaining_secs":100,"renewal_threshold_secs":70,"is_threshold_ca":true}"#;
+    let decoded: ControlResponse = serde_json::from_str(old).unwrap();
+    assert_eq!(
+        decoded,
+        ControlResponse::CertStatus {
+            ok: true,
+            not_before: 100,
+            not_after: 200,
+            ttl_remaining_secs: 100,
+            renewal_threshold_secs: 70,
+            is_threshold_ca: true,
+            renewal_in_progress: false,
+            renewals: 0,
+            last_renewal_error: None,
+            cert_save_error: None,
+        }
+    );
 }

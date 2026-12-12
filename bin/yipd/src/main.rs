@@ -317,6 +317,107 @@ fn print_cli_usage(subcmd: &str) {
     }
 }
 
+/// `yipd cert renew`: start a renewal, then follow it through `CertStatus`
+/// until it finishes (#422). A daemon from before 0.3.0 renews within the
+/// `CertRenew` call itself and answers `renewed: true`.
+fn run_cert_renew(socket: &std::path::Path, json: bool) -> std::io::Result<()> {
+    use yipd::control::{ControlCmd, ControlResponse};
+    let renewals_of = |resp: &ControlResponse| match resp {
+        ControlResponse::CertStatus { renewals, .. } => Some(*renewals),
+        _ => None,
+    };
+    let before = control::client_query(socket, ControlCmd::CertStatus)
+        .ok()
+        .and_then(|r| renewals_of(&r))
+        .unwrap_or(0);
+    let resp =
+        control::client_query(socket, ControlCmd::CertRenew).map_err(std::io::Error::other)?;
+    match &resp {
+        ControlResponse::CertRenew {
+            renewed: true,
+            message,
+            new_not_after,
+            ..
+        } => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            } else {
+                println!("\x1b[1;32m✓\x1b[0m {message}");
+                if let Some(na) = new_not_after {
+                    println!("  New Not After: {na}");
+                }
+            }
+            return Ok(());
+        }
+        ControlResponse::CertRenew { .. } => {}
+        ControlResponse::Err { error, .. } => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            } else {
+                eprintln!("\x1b[1;31m✗\x1b[0m Error: {error}");
+            }
+            return Err(std::io::Error::other(error.clone()));
+        }
+        other => {
+            return Err(std::io::Error::other(format!(
+                "unexpected reply: {other:?}"
+            )))
+        }
+    }
+    if !json {
+        println!("Renewing with the threshold CA...");
+    }
+    let deadline = std::time::Instant::now()
+        + yipd::peer_manager::RENEWAL_TIMEOUT
+        + std::time::Duration::from_secs(5);
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let status =
+            control::client_query(socket, ControlCmd::CertStatus).map_err(std::io::Error::other)?;
+        let ControlResponse::CertStatus {
+            renewal_in_progress,
+            renewals,
+            not_after,
+            ref last_renewal_error,
+            ref cert_save_error,
+            ..
+        } = status
+        else {
+            return Err(std::io::Error::other(format!(
+                "unexpected reply: {status:?}"
+            )));
+        };
+        if renewal_in_progress {
+            if std::time::Instant::now() > deadline {
+                return Err(std::io::Error::other(
+                    "the renewal is still running; check `yipd cert status`",
+                ));
+            }
+            continue;
+        }
+        if json {
+            println!("{}", serde_json::to_string_pretty(&status).unwrap());
+        }
+        if renewals > before {
+            if !json {
+                println!("\x1b[1;32m✓\x1b[0m certificate renewed");
+                println!("  New Not After: {not_after}");
+                if let Some(e) = cert_save_error {
+                    println!("\x1b[1;33m!\x1b[0m {e}");
+                }
+            }
+            return Ok(());
+        }
+        let error = last_renewal_error
+            .clone()
+            .unwrap_or_else(|| "the renewal did not complete".into());
+        if !json {
+            eprintln!("\x1b[1;31m✗\x1b[0m certificate renewal failed: {error}");
+        }
+        return Err(std::io::Error::other(error));
+    }
+}
+
 fn run_client_subcommand(
     subcmd: &str,
     mut args: impl Iterator<Item = String>,
@@ -773,6 +874,10 @@ fn run_client_subcommand(
                         ttl_remaining_secs,
                         renewal_threshold_secs,
                         is_threshold_ca,
+                        renewal_in_progress,
+                        renewals,
+                        last_renewal_error,
+                        cert_save_error,
                         ..
                     } = resp
                     {
@@ -789,31 +894,29 @@ fn run_client_subcommand(
                                 "none (offline root CA)"
                             }
                         );
-                    } else if let control::ControlResponse::Err { error, .. } = resp {
-                        eprintln!("\x1b[1;31m✗\x1b[0m Error: {error}");
-                    }
-                    Ok(())
-                }
-                "renew" => {
-                    let resp = control::client_query(&socket, control::ControlCmd::CertRenew)
-                        .map_err(std::io::Error::other)?;
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
-                    } else if let control::ControlResponse::CertRenew {
-                        message,
-                        new_not_after,
-                        ..
-                    } = resp
-                    {
-                        println!("\x1b[1;32m✓\x1b[0m {message}");
-                        if let Some(na) = new_not_after {
-                            println!("  New Not After: {na}");
+                        if is_threshold_ca {
+                            println!(
+                                "  Renewal:           {}",
+                                if renewal_in_progress {
+                                    "in progress"
+                                } else {
+                                    "idle"
+                                }
+                            );
+                            println!("  Renewed:           {renewals} time(s) since start");
+                        }
+                        if let Some(e) = last_renewal_error {
+                            println!("  Last Renewal Error: {e}");
+                        }
+                        if let Some(e) = cert_save_error {
+                            println!("  Not Saved:         {e}");
                         }
                     } else if let control::ControlResponse::Err { error, .. } = resp {
                         eprintln!("\x1b[1;31m✗\x1b[0m Error: {error}");
                     }
                     Ok(())
                 }
+                "renew" => run_cert_renew(&socket, json),
                 other => {
                     eprintln!("Unknown cert action: {other}");
                     Err(std::io::Error::new(

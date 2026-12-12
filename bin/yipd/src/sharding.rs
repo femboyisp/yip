@@ -765,6 +765,11 @@ fn create_peer_manager(
     );
     manager.set_rdv_server_addr(rdv_server_addr);
     manager.set_has_membership(has_membership);
+    // Shard 0 holds the membership, so it alone renews the certificate.
+    if shard_id == 0 {
+        manager.set_threshold_ca_server(config.threshold_ca_server);
+        manager.set_cert_path(config.cert_path.clone());
+    }
     if let Some(allow) = config.allow_plaintext_gossip {
         manager.allow_plaintext_gossip = allow;
     }

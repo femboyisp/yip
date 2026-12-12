@@ -95,12 +95,15 @@ pub struct ScheduledDatagram {
     pub datagram: EgressDatagram,
 }
 
+mod cert_renewal;
 mod gossip;
 mod handshake;
 mod obf;
 mod rekey;
 mod relay;
 mod routing;
+
+pub use cert_renewal::RENEWAL_TIMEOUT;
 
 /// How long an in-flight initiator handshake waits before resending
 /// `[HandshakeInit]`.
@@ -630,8 +633,11 @@ pub struct PeerManager {
     pub threshold_ca_server: Option<SocketAddr>,
     /// Monotonic timestamp in milliseconds of the last certificate renewal check.
     last_cert_check_ms: u64,
-    /// Last automatic renewal error, so a failure is logged once, not every 5 s.
-    last_cert_renew_error: Option<String>,
+    /// Online certificate renewal, run off this thread (#422).
+    cert_renewal: cert_renewal::CertRenewal,
+    /// The `cert=` file a renewed certificate is saved to; `None` when the
+    /// certificate was given inline.
+    cert_path: Option<std::path::PathBuf>,
     /// Dynamic Reed-Solomon FEC runtime configuration (#181).
     pub fec_config: crate::control::FecConfig,
     /// Live DAITA traffic defense counters and telemetry (#182).
@@ -855,7 +861,8 @@ impl PeerManager {
             listen_port: 443,
             threshold_ca_server: None,
             last_cert_check_ms: 0,
-            last_cert_renew_error: None,
+            cert_renewal: cert_renewal::CertRenewal::default(),
+            cert_path: None,
             fec_config: crate::control::FecConfig::default(),
             daita_stats: DaitaStats::default(),
             split_tunnel: crate::control::SplitTunnelState::default(),
@@ -1864,36 +1871,114 @@ impl PeerManager {
         Some(elapsed.saturating_mul(10) >= total_ttl.saturating_mul(7))
     }
 
-    /// Renews the node's membership certificate against the online Threshold CA coordinator.
-    pub fn renew_cert(&mut self) -> Result<yip_membership::Cert, String> {
+    /// Sets the `cert=` file a renewed certificate is saved to.
+    pub fn set_cert_path(&mut self, path: Option<std::path::PathBuf>) {
+        self.cert_path = path;
+    }
+
+    /// Starts renewing this node's certificate with the online threshold CA,
+    /// on a thread of its own: the data plane keeps running while the CA
+    /// answers. [`poll_cert_renewal`](Self::poll_cert_renewal) installs the
+    /// result.
+    pub fn start_cert_renewal(&mut self) -> Result<(), String> {
         let ca_server = self
             .threshold_ca_server
             .ok_or_else(|| "no threshold CA server configured".to_string())?;
         let membership = self
             .membership
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| "membership directory is not enabled".to_string())?;
-
         let own_cert = membership.own_cert().clone();
         let signing_key = ed25519_dalek::SigningKey::from_bytes(membership.own_sign_priv());
-        // A renewal asks for exactly what the current cert holds (keys,
-        // network, tags, lifetime) and proves it holds that cert's key.
-        let request = yip_ca::enroll::CertRequest::renewal_of(&own_cert);
+        self.cert_renewal.start(ca_server, signing_key, own_cert)
+    }
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+    /// Installs a finished renewal, if one has finished; returns whether one
+    /// had. Never blocks. A failure schedules a retry after a jittered
+    /// back-off (5 s doubling to 5 min) and is logged once per distinct error.
+    pub fn poll_cert_renewal(&mut self, now_ms: u64) -> bool {
+        let Some(result) = self.cert_renewal.poll() else {
+            return false;
+        };
+        match result.and_then(|cert| self.install_renewed_cert(cert)) {
+            Ok(not_after) => {
+                let after_failures = self.cert_renewal.last_error.is_some();
+                self.cert_renewal.succeeded();
+                self.metrics.record_cert_renewal(not_after);
+                eprintln!(
+                    "yipd: certificate renewed, valid until {not_after} (unix){}",
+                    if after_failures {
+                        ", after earlier failures"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            Err(e) => self.note_cert_renewal_failure(now_ms, e),
+        }
+        true
+    }
 
-        let new_cert = rt.block_on(yip_ca::enroll::enroll_node(
-            ca_server,
-            &signing_key,
-            request,
-            yip_ca::enroll::EnrollAuth::Renewal(own_cert),
-        ))?;
+    fn note_cert_renewal_failure(&mut self, now_ms: u64, error: String) {
+        let jitter = self.junk_rng.gen_range(0, 200);
+        self.metrics.record_cert_renewal_failure();
+        if self.cert_renewal.failed(now_ms, error.clone(), jitter) {
+            eprintln!(
+                "yipd: certificate renewal failed (retrying in {} s): {error}",
+                self.cert_renewal.retry_in_ms(now_ms).div_ceil(1000)
+            );
+        }
+    }
 
-        let _rec = membership.update_own_cert(new_cert.clone());
-        Ok(new_cert)
+    /// Checks a certificate the CA returned, makes it this node's (a new
+    /// signed record, which gossip and rendezvous carry from here on) and
+    /// saves it to the `cert=` file. Returns its expiry.
+    fn install_renewed_cert(&mut self, cert: yip_membership::Cert) -> Result<u64, String> {
+        let membership = self
+            .membership
+            .as_mut()
+            .ok_or_else(|| "membership directory is not enabled".to_string())?;
+        let own = membership.own_cert();
+        // The connection to the CA is not authenticated: trust only what
+        // this node's CA keys sign, for this node, with the key its
+        // records are signed with.
+        let member = own.member_pubkey;
+        if cert.member_pubkey != member || cert.member_sign_pubkey != own.member_sign_pubkey {
+            return Err("the CA returned a certificate for other keys".into());
+        }
+        if !membership.verify_cert(&cert, &member, now_secs()) {
+            return Err("the CA returned a certificate that does not verify".into());
+        }
+        let not_after = cert.not_after;
+        let _record = membership.update_own_cert(cert.clone());
+        self.cert_renewal.last_save_error = match &self.cert_path {
+            Some(path) => match cert_renewal::save_cert(path, &cert) {
+                Ok(()) => None,
+                Err(e) => {
+                    let e = format!(
+                        "cannot save the renewed certificate to {}: {e}",
+                        path.display()
+                    );
+                    if self.cert_renewal.last_save_error.as_deref() != Some(e.as_str()) {
+                        eprintln!("yipd: {e}; it is in use until the daemon restarts");
+                    }
+                    Some(e)
+                }
+            },
+            None => None,
+        };
+        Ok(not_after)
+    }
+
+    /// The renewal state for `yipd cert status`: whether one is running,
+    /// how many were installed, the last error and the last save error.
+    pub fn cert_renewal_status(&self) -> (bool, u64, Option<String>, Option<String>) {
+        (
+            self.cert_renewal.in_progress(),
+            self.cert_renewal.renewals,
+            self.cert_renewal.last_error.clone(),
+            self.cert_renewal.last_save_error.clone(),
+        )
     }
 
     /// Set the RaptorQ symbol size passed to `DataPlane::new` at every
@@ -4152,26 +4237,16 @@ impl PeerManager {
             }
         }
 
-        // ── threshold CA certificate auto-renewal (70% TTL) ───────────────────
-        if self.threshold_ca_server.is_some()
-            && self.membership.is_some()
-            && now_ms.saturating_sub(self.last_cert_check_ms) >= 5000
-        {
+        // ── threshold CA certificate auto-renewal (70% TTL), off-thread ───────
+        self.poll_cert_renewal(now_ms);
+        if self.membership.is_some() && now_ms.saturating_sub(self.last_cert_check_ms) >= 5000 {
             self.last_cert_check_ms = now_ms;
-            let now_s = now_secs();
-            if self.check_cert_rotation(now_s) == Some(true) {
-                match self.renew_cert() {
-                    Ok(_) => {
-                        if self.last_cert_renew_error.take().is_some() {
-                            eprintln!("yipd: certificate renewed after earlier failures");
-                        }
-                    }
-                    Err(e) => {
-                        if self.last_cert_renew_error.as_deref() != Some(e.as_str()) {
-                            eprintln!("yipd: certificate renewal failed (retrying every 5 s): {e}");
-                            self.last_cert_renew_error = Some(e);
-                        }
-                    }
+            if let Some(m) = &self.membership {
+                self.metrics.set_cert_not_after(m.own_cert().not_after);
+            }
+            if self.cert_renewal.due(now_ms) && self.check_cert_rotation(now_secs()) == Some(true) {
+                if let Err(e) = self.start_cert_renewal() {
+                    self.note_cert_renewal_failure(now_ms, e);
                 }
             }
         }
