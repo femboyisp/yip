@@ -1893,10 +1893,18 @@ impl PeerManager {
         self.cert_renewal.start(ca_server, signing_key, own_cert)
     }
 
+    /// Whether a renewed certificate is still being saved to `cert=`;
+    /// `poll_cert_renewal` collects the result.
+    pub fn cert_save_in_progress(&self) -> bool {
+        self.cert_renewal.save_in_progress()
+    }
+
     /// Installs a finished renewal, if one has finished; returns whether one
     /// had. Never blocks. A failure schedules a retry after a jittered
     /// back-off (5 s doubling to 5 min) and is logged once per distinct error.
+    /// Also collects a finished save of an earlier renewal.
     pub fn poll_cert_renewal(&mut self, now_ms: u64) -> bool {
+        self.cert_renewal.poll_save();
         let Some(result) = self.cert_renewal.poll() else {
             return false;
         };
@@ -1975,22 +1983,9 @@ impl PeerManager {
         }
         let not_after = cert.not_after;
         let _record = membership.update_own_cert(cert.clone());
-        self.cert_renewal.last_save_error = match &self.cert_path {
-            Some(path) => match cert_renewal::save_cert(path, &cert) {
-                Ok(()) => None,
-                Err(e) => {
-                    let e = format!(
-                        "cannot save the renewed certificate to {}: {e}",
-                        path.display()
-                    );
-                    if self.cert_renewal.last_save_error.as_deref() != Some(e.as_str()) {
-                        eprintln!("yipd: {e}; it is in use until the daemon restarts");
-                    }
-                    Some(e)
-                }
-            },
-            None => None,
-        };
+        if let Some(path) = &self.cert_path {
+            self.cert_renewal.queue_save(path.clone(), cert);
+        }
         Ok(not_after)
     }
 
@@ -2569,6 +2564,16 @@ impl PeerManager {
         }
         if self.listen_port != 0 && new_config.listen.port() != self.listen_port {
             return Err("cannot change listen port via dynamic reload (restart required)".into());
+        }
+        // Only the manager holding the membership (shard 0) renews.
+        if self.membership.is_some()
+            && (new_config.cert_path != self.cert_path
+                || new_config.threshold_ca_server != self.threshold_ca_server)
+        {
+            return Err(
+                "cannot change cert or threshold_ca_server via dynamic reload (restart required)"
+                    .into(),
+            );
         }
 
         self.config_path = Some(path.clone());

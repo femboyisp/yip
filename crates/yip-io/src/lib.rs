@@ -708,6 +708,28 @@ pub fn pin_current_thread(core: usize) -> io::Result<()> {
     }
 }
 
+/// Let the calling thread run on any CPU the process may use: a thread
+/// spawned from a pinned one (a shard's busy-poll thread) inherits its pin.
+/// Every CPU is asked for; the kernel keeps only those the process's
+/// cpuset allows.
+pub fn unpin_current_thread() -> io::Result<()> {
+    // SAFETY: as in `pin_current_thread`: a fully-initialized local
+    // `cpu_set_t`, written within its bounds, passed with its own size.
+    let rc = unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        for cpu in 0..libc::CPU_SETSIZE as usize {
+            libc::CPU_SET(cpu, &mut set);
+        }
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw const set)
+    };
+    if rc != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 /// Choose the lowest-latency backend that initializes: io_uring if its ring
 /// builds on this kernel, else the portable plain-socket fallback.
 pub fn select_backend(socket: UdpSocket) -> Box<dyn DataPlaneIo> {
@@ -1038,6 +1060,43 @@ mod tests {
         // Core 0 is present on standard systems. Call pin_current_thread and verify
         // it returns Ok or an OS error without crashing or corrupting memory.
         let _ = pin_current_thread(0);
+    }
+
+    /// The CPUs the calling thread may run on.
+    fn allowed_cpus() -> usize {
+        // SAFETY: a zeroed local `cpu_set_t`, filled by the kernel within
+        // the size passed.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            assert_eq!(
+                libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw mut set),
+                0
+            );
+            libc::CPU_COUNT(&set) as usize
+        }
+    }
+
+    /// A thread spawned from a pinned one gets back every CPU the process
+    /// may use.
+    #[test]
+    fn unpin_restores_every_allowed_cpu() {
+        std::thread::spawn(|| {
+            let all = allowed_cpus();
+            pin_current_thread(0).unwrap_or(());
+            if all > 1 && allowed_cpus() == 1 {
+                std::thread::spawn(move || {
+                    assert_eq!(allowed_cpus(), 1, "inherits the pin");
+                    unpin_current_thread().unwrap();
+                    assert_eq!(allowed_cpus(), all);
+                })
+                .join()
+                .unwrap();
+            } else {
+                unpin_current_thread().unwrap();
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
