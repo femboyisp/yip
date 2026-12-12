@@ -317,6 +317,138 @@ fn print_cli_usage(subcmd: &str) {
     }
 }
 
+/// `yipd cert renew`: starts a renewal and follows it to its end.
+fn run_cert_renew(socket: &std::path::Path, json: bool) -> std::io::Result<()> {
+    cert_renew(
+        &mut |cmd| control::client_query(socket, cmd),
+        json,
+        std::time::Duration::from_millis(250),
+        CLI_RENEW_WAIT,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
+}
+
+/// How long `yipd cert renew` follows a renewal: the daemon's own limit
+/// (`RENEWAL_TIMEOUT`, 30 s) and a little for the result to reach
+/// `cert status`.
+const CLI_RENEW_WAIT: std::time::Duration = std::time::Duration::from_secs(35);
+
+/// What `yipd cert renew` does, with the daemon behind `query`: asks for a
+/// renewal, then polls `cert status` every `interval`, for at most `wait`,
+/// until none is running. An older daemon renews within the request and says so; an
+/// automatic renewal already running is followed instead.
+fn cert_renew(
+    query: &mut dyn FnMut(
+        yipd::control::ControlCmd,
+    ) -> Result<yipd::control::ControlResponse, String>,
+    json: bool,
+    interval: std::time::Duration,
+    wait: std::time::Duration,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    use yipd::control::{ControlCmd, ControlResponse};
+    let renewals_of = |resp: &ControlResponse| match resp {
+        ControlResponse::CertStatus { renewals, .. } => Some(*renewals),
+        _ => None,
+    };
+    let before = query(ControlCmd::CertStatus)
+        .ok()
+        .and_then(|r| renewals_of(&r))
+        .unwrap_or(0);
+    let resp = query(ControlCmd::CertRenew).map_err(std::io::Error::other)?;
+    match &resp {
+        ControlResponse::CertRenew {
+            renewed: true,
+            message,
+            new_not_after,
+            ..
+        } => {
+            if json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&resp).unwrap())?;
+            } else {
+                writeln!(out, "\x1b[1;32m✓\x1b[0m {message}")?;
+                if let Some(na) = new_not_after {
+                    writeln!(out, "  New Not After: {na}")?;
+                }
+            }
+            return Ok(());
+        }
+        ControlResponse::CertRenew { .. } => {}
+        // An automatic renewal is running: follow that one.
+        ControlResponse::Err { error, .. } if error.contains("already in progress") => {}
+        ControlResponse::Err { error, .. } => {
+            if json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&resp).unwrap())?;
+            } else {
+                writeln!(err, "\x1b[1;31m✗\x1b[0m Error: {error}")?;
+            }
+            return Err(std::io::Error::other(error.clone()));
+        }
+        other => {
+            return Err(std::io::Error::other(format!(
+                "unexpected reply: {other:?}"
+            )))
+        }
+    }
+    if !json {
+        writeln!(out, "Renewing with the threshold CA...")?;
+    }
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        std::thread::sleep(interval);
+        let status = query(ControlCmd::CertStatus).map_err(std::io::Error::other)?;
+        let ControlResponse::CertStatus {
+            renewal_in_progress,
+            renewals,
+            not_after,
+            ref last_renewal_error,
+            ref cert_save_error,
+            ..
+        } = status
+        else {
+            return Err(std::io::Error::other(format!(
+                "unexpected reply: {status:?}"
+            )));
+        };
+        if renewal_in_progress {
+            if deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .is_zero()
+            {
+                return Err(std::io::Error::other(
+                    "the renewal is still running; check `yipd cert status`",
+                ));
+            }
+            continue;
+        }
+        if json {
+            writeln!(out, "{}", serde_json::to_string_pretty(&status).unwrap())?;
+        }
+        if renewals > before {
+            if !json {
+                writeln!(out, "\x1b[1;32m✓\x1b[0m certificate renewed")?;
+                writeln!(out, "  New Not After: {not_after}")?;
+                if let Some(e) = cert_save_error {
+                    writeln!(out, "\x1b[1;33m!\x1b[0m {e}")?;
+                }
+            }
+            return Ok(());
+        }
+        let error = last_renewal_error
+            .clone()
+            .unwrap_or_else(|| "the renewal did not complete".into());
+        if !json {
+            writeln!(
+                err,
+                "\x1b[1;31m✗\x1b[0m certificate renewal failed: {error}"
+            )?;
+        }
+        return Err(std::io::Error::other(error));
+    }
+}
+
 fn run_client_subcommand(
     subcmd: &str,
     mut args: impl Iterator<Item = String>,
@@ -773,6 +905,10 @@ fn run_client_subcommand(
                         ttl_remaining_secs,
                         renewal_threshold_secs,
                         is_threshold_ca,
+                        renewal_in_progress,
+                        renewals,
+                        last_renewal_error,
+                        cert_save_error,
                         ..
                     } = resp
                     {
@@ -789,31 +925,29 @@ fn run_client_subcommand(
                                 "none (offline root CA)"
                             }
                         );
-                    } else if let control::ControlResponse::Err { error, .. } = resp {
-                        eprintln!("\x1b[1;31m✗\x1b[0m Error: {error}");
-                    }
-                    Ok(())
-                }
-                "renew" => {
-                    let resp = control::client_query(&socket, control::ControlCmd::CertRenew)
-                        .map_err(std::io::Error::other)?;
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
-                    } else if let control::ControlResponse::CertRenew {
-                        message,
-                        new_not_after,
-                        ..
-                    } = resp
-                    {
-                        println!("\x1b[1;32m✓\x1b[0m {message}");
-                        if let Some(na) = new_not_after {
-                            println!("  New Not After: {na}");
+                        if is_threshold_ca {
+                            println!(
+                                "  Renewal:           {}",
+                                if renewal_in_progress {
+                                    "in progress"
+                                } else {
+                                    "idle"
+                                }
+                            );
+                            println!("  Renewed:           {renewals} time(s) since start");
+                        }
+                        if let Some(e) = last_renewal_error {
+                            println!("  Last Renewal Error: {e}");
+                        }
+                        if let Some(e) = cert_save_error {
+                            println!("  Not Saved:         {e}");
                         }
                     } else if let control::ControlResponse::Err { error, .. } = resp {
                         eprintln!("\x1b[1;31m✗\x1b[0m Error: {error}");
                     }
                     Ok(())
                 }
+                "renew" => run_cert_renew(&socket, json),
                 other => {
                     eprintln!("Unknown cert action: {other}");
                     Err(std::io::Error::new(
@@ -1346,6 +1480,180 @@ fn main() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `yipd cert renew` against a scripted daemon: `renew` answers the
+    /// request; `statuses` answer `cert status` in turn, the last repeating.
+    /// Returns the result, stdout and stderr.
+    fn renew_against(
+        renew: &str,
+        statuses: &[&str],
+        json: bool,
+    ) -> (std::io::Result<()>, String, String) {
+        renew_waiting(renew, statuses, json, std::time::Duration::from_secs(5))
+    }
+
+    /// As `renew_against`, following the renewal for at most `wait`.
+    fn renew_waiting(
+        renew: &str,
+        statuses: &[&str],
+        json: bool,
+        wait: std::time::Duration,
+    ) -> (std::io::Result<()>, String, String) {
+        use yipd::control::{ControlCmd, ControlResponse};
+        let parse = |s: &str| serde_json::from_str::<ControlResponse>(s).unwrap();
+        let mut asked = 0;
+        let mut query = |cmd: ControlCmd| -> Result<ControlResponse, String> {
+            match cmd {
+                ControlCmd::CertRenew => Ok(parse(renew)),
+                ControlCmd::CertStatus => {
+                    let s = statuses[asked.min(statuses.len() - 1)];
+                    asked += 1;
+                    Ok(parse(s))
+                }
+                other => panic!("unexpected command {other:?}"),
+            }
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let result = cert_renew(
+            &mut query,
+            json,
+            std::time::Duration::from_millis(1),
+            wait,
+            &mut out,
+            &mut err,
+        );
+        (
+            result,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    fn status(renewals: u64, running: bool, not_after: u64, extra: &str) -> String {
+        format!(
+            r#"{{"ok":true,"not_before":1,"not_after":{not_after},"ttl_remaining_secs":50,"renewal_threshold_secs":70,"is_threshold_ca":true,"renewal_in_progress":{running},"renewals":{renewals}{extra}}}"#
+        )
+    }
+
+    const STARTED: &str = r#"{"ok":true,"renewed":false,"message":"certificate renewal started","new_not_after":null}"#;
+
+    #[test]
+    fn cert_renew_follows_the_renewal_to_success() {
+        let (before, running, after) = (
+            status(4, false, 100, ""),
+            status(4, true, 100, ""),
+            status(5, false, 4242, ""),
+        );
+        let (r, out, err) = renew_against(STARTED, &[&before, &running, &after], false);
+        assert!(r.is_ok(), "{err}");
+        assert!(out.contains("Renewing with the threshold CA"), "{out}");
+        assert!(out.contains("certificate renewed"), "{out}");
+        assert!(out.contains("New Not After: 4242"), "{out}");
+        assert!(err.is_empty(), "{err}");
+    }
+
+    #[test]
+    fn cert_renew_reports_a_failure_after_earlier_renewals() {
+        let (before, after) = (
+            status(5, false, 100, ""),
+            status(
+                5,
+                false,
+                100,
+                r#","last_renewal_error":"a signer refused: expired""#,
+            ),
+        );
+        let (r, out, err) = renew_against(STARTED, &[&before, &after], false);
+        assert_eq!(r.unwrap_err().to_string(), "a signer refused: expired");
+        assert!(
+            err.contains("certificate renewal failed: a signer refused: expired"),
+            "{err}"
+        );
+        assert!(!out.contains("certificate renewed"), "{out}");
+    }
+
+    #[test]
+    fn cert_renew_reports_a_save_error_and_json() {
+        let after = status(
+            1,
+            false,
+            7272,
+            r#","cert_save_error":"cannot save: read-only""#,
+        );
+        let (r, out, _) = renew_against(STARTED, &[&status(0, false, 1, ""), &after], false);
+        assert!(r.is_ok());
+        assert!(out.contains("cannot save: read-only"), "{out}");
+
+        let (r, out, err) = renew_against(STARTED, &[&status(0, false, 1, ""), &after], true);
+        assert!(r.is_ok());
+        assert!(err.is_empty());
+        let v: serde_json::Value = serde_json::from_str(&out).expect("only JSON on stdout");
+        assert_eq!(v["not_after"], 7272);
+    }
+
+    #[test]
+    fn cert_renew_json_failure_prints_only_json() {
+        let after = status(0, false, 1, r#","last_renewal_error":"refused""#);
+        let (r, out, err) = renew_against(STARTED, &[&status(0, false, 1, ""), &after], true);
+        assert!(r.is_err());
+        assert!(err.is_empty(), "{err}");
+        let v: serde_json::Value = serde_json::from_str(&out).expect("only JSON on stdout");
+        assert_eq!(v["last_renewal_error"], "refused");
+    }
+
+    /// A renewal already running is followed; any other refusal is final.
+    #[test]
+    fn cert_renew_follows_a_running_renewal_but_not_other_errors() {
+        let after = status(1, false, 5151, "");
+        let running = r#"{"ok":false,"error":"certificate renewal not started: a renewal is already in progress"}"#;
+        let (r, out, _) = renew_against(running, &[&status(0, false, 1, ""), &after], false);
+        assert!(r.is_ok());
+        assert!(out.contains("New Not After: 5151"), "{out}");
+
+        let refused = r#"{"ok":false,"error":"certificate renewal not started: no threshold CA server configured"}"#;
+        let (r, out, err) = renew_against(refused, &[&status(0, false, 1, ""), &after], false);
+        assert!(r.unwrap_err().to_string().contains("no threshold CA"));
+        assert!(err.contains("no threshold CA"), "{err}");
+        assert!(!out.contains("Renewing"), "{out}");
+    }
+
+    /// A renewal still running when the wait ends is reported as such,
+    /// not as done or failed.
+    #[test]
+    fn cert_renew_gives_up_on_a_renewal_that_runs_too_long() {
+        let running = status(0, true, 1, "");
+        let (r, out, _) = renew_waiting(
+            STARTED,
+            &[&status(0, false, 1, ""), &running],
+            false,
+            std::time::Duration::ZERO,
+        );
+        assert!(r.unwrap_err().to_string().contains("still running"));
+        assert!(!out.contains("certificate renewed"), "{out}");
+    }
+
+    /// The CLI waits a little longer than the daemon lets a renewal run.
+    #[test]
+    fn cert_renew_outwaits_the_daemons_limit() {
+        let margin = CLI_RENEW_WAIT
+            .checked_sub(yipd::peer_manager::RENEWAL_TIMEOUT)
+            .expect("the CLI must wait at least as long as a renewal may run");
+        assert!(!margin.is_zero());
+    }
+
+    /// A daemon from before 0.3.0 renews within the request.
+    #[test]
+    fn cert_renew_accepts_an_old_daemons_immediate_answer() {
+        let old = r#"{"ok":true,"renewed":true,"message":"certificate renewed successfully","new_not_after":777}"#;
+        let (r, out, _) = renew_against(old, &[&status(0, false, 1, "")], false);
+        assert!(r.is_ok());
+        assert!(out.contains("certificate renewed successfully"), "{out}");
+        assert!(out.contains("New Not After: 777"), "{out}");
+        let (r, out, _) = renew_against(old, &[&status(0, false, 1, "")], true);
+        assert!(r.is_ok());
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["new_not_after"], 777);
+    }
 
     #[test]
     fn banner_contains_name() {

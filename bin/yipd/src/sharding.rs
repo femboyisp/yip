@@ -765,28 +765,8 @@ fn create_peer_manager(
     );
     manager.set_rdv_server_addr(rdv_server_addr);
     manager.set_has_membership(has_membership);
-    if let Some(allow) = config.allow_plaintext_gossip {
-        manager.allow_plaintext_gossip = allow;
-    }
-    manager.set_obf_psk(config.obf_psk);
-    if !config.peer_allowed_ips.is_empty() {
-        manager.set_peer_allowed_ips(config.peer_allowed_ips.clone());
-    }
-    manager.set_peer_allowed_ips_v6(config.peer_allowed_ips_v6.clone());
-    let local_ipv4 = config
-        .node_ipv4
-        .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
-    manager.set_local_ipv4(local_ipv4);
-    manager.set_cover_traffic_ms(config.cover_traffic_ms);
-    manager.set_traffic_defense(config.traffic_defense.clone());
-    manager.set_config_path(config.config_path.clone());
-    if let Some(mtu) = config.mtu {
-        manager.set_mtu(mtu);
-    }
-    if let Some(fec) = config.fec {
-        manager.set_fec_config(fec);
-    }
-    manager.set_crypto_workers(config.crypto_workers);
+    // Shard 0 holds the membership, so it alone renews the certificate.
+    crate::tunnel::configure_manager(&mut manager, config, shard_id == 0);
     Ok(manager)
 }
 
@@ -2665,5 +2645,37 @@ mod tests {
             !mout1.iter().any(|d| d.dst == root_addr),
             "worker shard must not own membership gossip"
         );
+    }
+
+    /// Every shard takes the node's settings from the same function as the
+    /// single-shard path (#431): `kem=` reached no shard, and
+    /// `threshold_ca_server` not shard 0, so default multi-core mesh nodes
+    /// ignored the KEM choice and never renewed their certificate.
+    #[test]
+    fn every_shard_gets_the_configured_kem_and_shard_0_the_ca() {
+        let cfg = crate::config::Config::parse(
+            "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+             local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+             peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+             peer_endpoint=127.0.0.1:51820\n\
+             listen=127.0.0.1:51821\ndevice=yip0\n\
+             kem=mlkem1024\n\
+             threshold_ca_server=127.0.0.1:4443\n",
+        )
+        .expect("valid config");
+        let ca: std::net::SocketAddr = "127.0.0.1:4443".parse().unwrap();
+        for shard_id in 0..3 {
+            let m = create_peer_manager(&cfg, &cfg.peers, shard_id).expect("shard");
+            assert_eq!(
+                m.default_kem(),
+                yip_crypto::PqKemAlgorithm::MlKem1024,
+                "shard {shard_id} must use kem="
+            );
+            assert_eq!(
+                m.threshold_ca_server,
+                (shard_id == 0).then_some(ca),
+                "only shard 0 renews (shard {shard_id})"
+            );
+        }
     }
 }

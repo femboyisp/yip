@@ -127,6 +127,16 @@ fn test_cert_status_and_renewal_flow() {
         false,
     );
     pm.set_threshold_ca_server(Some(coord_addr));
+    let cert_dir = std::env::temp_dir().join(format!("yipd-renewal-test-{}", std::process::id()));
+    std::fs::create_dir_all(&cert_dir).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        &cert_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let cert_file = cert_dir.join("node.cert");
+    pm.set_cert_path(Some(cert_file.clone()));
 
     let start_time = Instant::now();
 
@@ -140,7 +150,15 @@ fn test_cert_status_and_renewal_flow() {
             ttl_remaining_secs,
             renewal_threshold_secs,
             is_threshold_ca,
+            renewal_in_progress,
+            renewals,
+            last_renewal_error,
+            cert_save_error,
         } => {
+            assert!(!renewal_in_progress);
+            assert_eq!(renewals, 0);
+            assert_eq!(last_renewal_error, None);
+            assert_eq!(cert_save_error, None);
             assert!(ok);
             assert_eq!(not_before, now);
             assert_eq!(not_after, now + 100);
@@ -168,7 +186,8 @@ fn test_cert_status_and_renewal_flow() {
         "90% elapsed must trigger renewal"
     );
 
-    // 3. Test ControlCmd::CertRenew (triggers threshold online renewal).
+    // 3. ControlCmd::CertRenew starts a renewal and answers at once: the
+    // CA round trip runs on its own thread (#422), and polling installs it.
     // Wait a little, so the renewed cert (same 100 s lifetime) ends later.
     std::thread::sleep(Duration::from_millis(1_100));
     let renew_resp = dispatch_cmd(&mut pm, ControlCmd::CertRenew, "yip0", start_time);
@@ -180,15 +199,46 @@ fn test_cert_status_and_renewal_flow() {
             ..
         } => {
             assert!(ok);
-            assert!(renewed);
-            assert!(new_not_after.is_some());
-            let updated_not_after = new_not_after.unwrap();
+            assert!(!renewed, "the renewal runs in the background");
+            assert_eq!(new_not_after, None);
+        }
+        other => panic!("expected CertRenew response, got: {other:?}"),
+    }
+    // A second request while one runs is refused, not queued.
+    match dispatch_cmd(&mut pm, ControlCmd::CertRenew, "yip0", start_time) {
+        ControlResponse::Err { error, .. } => assert!(error.contains("already in progress")),
+        other => panic!("expected a refusal, got: {other:?}"),
+    }
+    let deadline = Instant::now() + yipd::peer_manager::RENEWAL_TIMEOUT;
+    while !pm.poll_cert_renewal(0) {
+        assert!(Instant::now() < deadline, "renewal never finished");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The save runs on a thread of its own; the tick loop collects it.
+    while pm.cert_save_in_progress() {
+        assert!(Instant::now() < deadline, "save never finished");
+        pm.poll_cert_renewal(0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    match dispatch_cmd(&mut pm, ControlCmd::CertStatus, "yip0", start_time) {
+        ControlResponse::CertStatus {
+            not_after,
+            renewal_in_progress,
+            renewals,
+            last_renewal_error,
+            cert_save_error,
+            ..
+        } => {
+            assert_eq!(last_renewal_error, None);
+            assert_eq!(cert_save_error, None);
+            assert!(!renewal_in_progress);
+            assert_eq!(renewals, 1);
             assert!(
-                updated_not_after > now + 100,
+                not_after > now + 100,
                 "renewed cert must have extended validity"
             );
         }
-        other => panic!("expected CertRenew response, got: {other:?}"),
+        other => panic!("expected CertStatus response, got: {other:?}"),
     }
 
     // 4. Verify updated cert passes RootSet verification against root_pk
@@ -207,4 +257,17 @@ fn test_cert_status_and_renewal_flow() {
         Ok(()),
         "renewed cert must verify against threshold group public key!"
     );
+
+    // 5. The renewed cert was saved where `cert=` points, in its format.
+    let saved = std::fs::read_to_string(&cert_file).expect("renewed cert saved");
+    let hex = saved.trim();
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    assert_eq!(
+        &yip_membership::Cert::decode(&bytes).unwrap(),
+        pm.membership().unwrap().own_cert()
+    );
+    std::fs::remove_dir_all(&cert_dir).unwrap();
 }

@@ -394,6 +394,18 @@ pub enum ControlResponse {
         ttl_remaining_secs: u64,
         renewal_threshold_secs: u64,
         is_threshold_ca: bool,
+        /// An online renewal is running.
+        #[serde(default)]
+        renewal_in_progress: bool,
+        /// Online renewals installed since the daemon started.
+        #[serde(default)]
+        renewals: u64,
+        /// Why the last online renewal failed, until one succeeds.
+        #[serde(default)]
+        last_renewal_error: Option<String>,
+        /// Why the last renewed certificate was not saved to the `cert=` file.
+        #[serde(default)]
+        cert_save_error: Option<String>,
     },
     CertRenew {
         ok: bool,

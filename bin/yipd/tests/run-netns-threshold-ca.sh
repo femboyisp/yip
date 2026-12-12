@@ -213,7 +213,7 @@ echo "$STATUS_OUT" | grep -q "TTL Remaining:"
 # Query renew
 RENEW_OUT="$(ip netns exec "$NS_NODE" "$YIPD" cert renew -c "$TMPDIR/node.sock")"
 echo "$RENEW_OUT"
-echo "$RENEW_OUT" | grep -q "certificate renewed successfully"
+echo "$RENEW_OUT" | grep -q "certificate renewed"
 echo "$RENEW_OUT" | grep -q "New Not After:"
 
 echo "[SUCCESS] Decentralized Threshold CA netns test passed completely!"

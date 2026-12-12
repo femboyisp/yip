@@ -196,9 +196,11 @@ threshold_ca_server=198.51.100.10:4443
 ```
 
 When `threshold_ca_server` is present:
-- `yipd` periodically checks certificate validity.
-- At ≥ 70% elapsed TTL, `yipd` initiates a non-blocking background renewal directly with the coordinator.
-- Upon successful aggregation, the new certificate replaces the active certificate in memory and writes atomically to disk.
+- `yipd` checks its certificate every 5 s.
+- Once 70% of its lifetime has passed, `yipd` renews it with the coordinator on a thread of its own; the data plane keeps forwarding meanwhile. A renewal that fails (or takes over 30 s) is retried after 5 s, doubling to 5 min, with jitter, and each distinct error is logged once.
+- The connection to the CA is not authenticated, so `yipd` installs the new certificate only if it verifies against `ca_public` for this node's keys, keeps its tags, is newer than the current one and has not expired. It then saves it over the `cert=` file atomically (temporary file, fsync, rename, mode 0600); a symlinked `cert=` is written through to the file it names. `yipd` needs write access to that file and its directory: the shipped systemd unit and NixOS module allow `/etc/yip` (`ReadWritePaths`), so add any other directory the same way; if it cannot save, it keeps using the new certificate until it restarts and says why in `yipd cert status`. A certificate given inline (`cert=<hex>`) is not saved.
+- With more than one shard (the default for a mesh node on a multi-core host), shard 0 renews.
+- Metrics: `yip_cert_not_after_seconds`, `yip_cert_renewals_total` and `yip_cert_renewal_failures_total`.
 
 ---
 
@@ -207,21 +209,27 @@ When `threshold_ca_server` is present:
 You can inspect certificate status or trigger an immediate renewal through the UNIX domain control socket:
 
 ```bash
-# Query active certificate lifetime and renewal threshold
+# Query active certificate lifetime and renewal state
 sudo yipd cert status
 
 # Output:
 # Certificate Status:
-#   Valid:             true
-#   Remaining TTL:     604800s
+#   Not Before:        1797029303
+#   Not After:         1797634103
+#   TTL Remaining:     604800s
 #   Renewal Threshold: 423360s (70% TTL)
-#   Threshold CA:      true (198.51.100.10:4443)
+#   Threshold CA:      configured
+#   Renewal:           idle
+#   Renewed:           0 time(s) since start
+# (and "Last Renewal Error" / "Not Saved" lines when there is one)
 
-# Force an immediate threshold renewal
+# Renew now, whatever the lifetime left; waits for the result (at most ~35 s)
 sudo yipd cert renew
 
 # Output:
-# Certificate renewal requested successfully
+# Renewing with the threshold CA...
+# ✓ certificate renewed
+#   New Not After: 1797634160
 ```
 
 ---

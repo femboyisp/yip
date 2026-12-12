@@ -43,6 +43,10 @@ pub struct MetricsRegistry {
     split_bypassed_bytes: AtomicU64,
     split_overlay_packets: AtomicU64,
     split_overlay_bytes: AtomicU64,
+    // Membership certificate (#422)
+    cert_not_after: AtomicU64,
+    cert_renewals: AtomicU64,
+    cert_renewal_failures: AtomicU64,
 }
 
 impl Default for MetricsRegistry {
@@ -72,6 +76,9 @@ impl MetricsRegistry {
             handshakes_success: AtomicU64::new(0),
             handshakes_failure: AtomicU64::new(0),
             rekeys: AtomicU64::new(0),
+            cert_not_after: AtomicU64::new(0),
+            cert_renewals: AtomicU64::new(0),
+            cert_renewal_failures: AtomicU64::new(0),
             current_epoch: AtomicU64::new(1),
             split_bypassed_packets: AtomicU64::new(0),
             tun_link_scoped_dropped: AtomicU64::new(0),
@@ -170,6 +177,22 @@ impl MetricsRegistry {
     /// Record an epoch rekey event.
     pub fn record_rekey(&self) {
         self.rekeys.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Set this node's certificate expiry (unix seconds).
+    pub fn set_cert_not_after(&self, not_after: u64) {
+        self.cert_not_after.store(not_after, Ordering::Relaxed);
+    }
+
+    /// Record an installed certificate renewal and its new expiry.
+    pub fn record_cert_renewal(&self, not_after: u64) {
+        self.cert_renewals.fetch_add(1, Ordering::Relaxed);
+        self.set_cert_not_after(not_after);
+    }
+
+    /// Record a failed certificate renewal attempt.
+    pub fn record_cert_renewal_failure(&self) {
+        self.cert_renewal_failures.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Update the current active cryptographic epoch ID.
@@ -547,6 +570,31 @@ impl MetricsRegistry {
         out.push_str("# TYPE yip_crypto_rekeys_total counter\n");
         let _ = writeln!(out, "yip_crypto_rekeys_total {rekeys}");
 
+        let cert_not_after = self.cert_not_after.load(Ordering::Relaxed);
+        if cert_not_after > 0 {
+            out.push_str(
+                "# HELP yip_cert_not_after_seconds Expiry of this node's membership certificate (unix seconds)\n",
+            );
+            out.push_str("# TYPE yip_cert_not_after_seconds gauge\n");
+            let _ = writeln!(out, "yip_cert_not_after_seconds {cert_not_after}");
+        }
+        out.push_str("# HELP yip_cert_renewals_total Certificates renewed online and installed\n");
+        out.push_str("# TYPE yip_cert_renewals_total counter\n");
+        let _ = writeln!(
+            out,
+            "yip_cert_renewals_total {}",
+            self.cert_renewals.load(Ordering::Relaxed)
+        );
+        out.push_str(
+            "# HELP yip_cert_renewal_failures_total Failed online certificate renewal attempts\n",
+        );
+        out.push_str("# TYPE yip_cert_renewal_failures_total counter\n");
+        let _ = writeln!(
+            out,
+            "yip_cert_renewal_failures_total {}",
+            self.cert_renewal_failures.load(Ordering::Relaxed)
+        );
+
         out.push_str("# HELP yip_crypto_current_epoch Current active cryptographic epoch ID\n");
         out.push_str("# TYPE yip_crypto_current_epoch gauge\n");
         let _ = writeln!(out, "yip_crypto_current_epoch {current_epoch}");
@@ -839,6 +887,29 @@ mod tests {
         assert!(rendered.contains("yip_crypto_handshakes_total 1"));
         assert!(rendered.contains("yip_crypto_rekeys_total 1"));
         assert!(rendered.ends_with('\n'));
+    }
+
+    #[test]
+    fn certificate_renewal_metrics_render() {
+        let registry = MetricsRegistry::new();
+        let rendered = registry.render_prometheus(&[]);
+        assert!(
+            !rendered.contains("yip_cert_not_after_seconds"),
+            "unknown until set"
+        );
+        assert!(rendered.contains("yip_cert_renewals_total 0"));
+
+        registry.set_cert_not_after(1_000);
+        registry.record_cert_renewal_failure();
+        registry.record_cert_renewal_failure();
+        let rendered = registry.render_prometheus(&[]);
+        assert!(rendered.contains("yip_cert_not_after_seconds 1000"));
+        assert!(rendered.contains("yip_cert_renewal_failures_total 2"));
+
+        registry.record_cert_renewal(2_000);
+        let rendered = registry.render_prometheus(&[]);
+        assert!(rendered.contains("yip_cert_not_after_seconds 2000"));
+        assert!(rendered.contains("yip_cert_renewals_total 1"));
     }
 
     #[test]

@@ -6062,3 +6062,251 @@ fn install_shard_epoch_replicates_cert_routes_v4_to_worker_shard() {
         None
     );
 }
+
+/// A certificate the CA hands back is installed and saved only if this
+/// node's CA keys signed it, for this node's keys (#422): the connection to
+/// the CA is not authenticated.
+#[test]
+fn a_renewed_cert_is_installed_only_if_it_is_this_nodes_and_verifies() {
+    use ed25519_dalek::{Signer as _, SigningKey};
+    let ca = SigningKey::from_bytes(&[0x51; 32]);
+    let other_ca = SigningKey::from_bytes(&[0x53; 32]);
+    let local = generate_keypair();
+    let sign = SigningKey::from_bytes(&[0x52; 32]);
+    let sign_pub = sign.verifying_key().to_bytes();
+    let own = mk_cert(&ca, local.public, sign_pub);
+    let membership = Membership::new(
+        vec![ca.verifying_key().to_bytes()],
+        TEST_NET,
+        own.clone(),
+        sign.to_bytes(),
+        empty_roots(),
+        vec![],
+    );
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    let dir = std::env::temp_dir().join(format!("yipd-install-cert-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Another test may hold a strict umask while this runs (control socket
+    // binds use `yip_io::with_umask`); give the directory its mode outright.
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let path = dir.join("node.cert");
+    pm.set_cert_path(Some(path.clone()));
+
+    for (cert, why) in [
+        (
+            mk_cert(&other_ca, local.public, sign_pub),
+            "does not verify",
+        ),
+        (mk_cert(&ca, [9; 32], sign_pub), "other keys"),
+        (mk_cert(&ca, local.public, [8; 32]), "other keys"),
+    ] {
+        pm.cert_renewal.inject(Ok(cert));
+        assert!(pm.poll_cert_renewal(0));
+        let error = pm.cert_renewal.last_error.clone().unwrap();
+        assert!(error.contains(why), "{error}");
+        assert_eq!(pm.membership().unwrap().own_cert(), &own, "not installed");
+        assert!(!path.exists(), "not saved");
+    }
+    assert!(!pm.cert_renewal.due(4_000), "a failure backs off");
+
+    let mut renewed = own.clone();
+    renewed.not_before = 1_000;
+    renewed.ca_sig = ca
+        .sign(&yip_membership::cert::cert_signing_body(&renewed))
+        .to_bytes();
+    pm.cert_renewal.inject(Ok(renewed.clone()));
+    assert!(pm.poll_cert_renewal(10_000));
+    assert_eq!(pm.membership().unwrap().own_cert(), &renewed);
+    assert_eq!(pm.cert_renewal_status(), (false, 1, None, None));
+    assert!(pm.cert_renewal.due(10_000), "a success clears the back-off");
+    // Saved off the data-plane thread.
+    assert!(pm.cert_save_in_progress());
+    pm.cert_renewal.wait_for_save();
+    assert!(!pm.cert_save_in_progress());
+    assert!(std::fs::read_to_string(&path).unwrap().ends_with('\n'));
+
+    // The connection to the CA is not authenticated: the cert the node
+    // sent (or any not newer than its own), other tags, or one that has
+    // already expired, is not a renewal.
+    let resign = |mut c: yip_membership::Cert| {
+        c.ca_sig = ca
+            .sign(&yip_membership::cert::cert_signing_body(&c))
+            .to_bytes();
+        c
+    };
+    let mut tagged = renewed.clone();
+    tagged.not_before = 2_000;
+    tagged.tags = vec![(1, vec![10, 9, 9, 9])];
+    let mut expired = renewed.clone();
+    expired.not_before = 2_000;
+    expired.not_after = now_secs() - 10;
+    for (cert, why) in [
+        (renewed.clone(), "no newer"),
+        (resign(own.clone()), "no newer"),
+        (resign(tagged), "other tags"),
+        (resign(expired), "already expired"),
+    ] {
+        pm.cert_renewal.inject(Ok(cert));
+        assert!(pm.poll_cert_renewal(10_000));
+        let error = pm.cert_renewal.last_error.clone().unwrap();
+        assert!(error.contains(why), "{error}");
+        assert_eq!(
+            pm.membership().unwrap().own_cert(),
+            &renewed,
+            "not installed"
+        );
+    }
+    pm.cert_renewal.succeeded();
+
+    // A failed save keeps the certificate in use and reports why.
+    std::fs::remove_dir_all(&dir).unwrap();
+    let mut renewed = renewed.clone();
+    renewed.not_before = 3_000;
+    let renewed = resign(renewed);
+    pm.cert_renewal.inject(Ok(renewed.clone()));
+    assert!(pm.poll_cert_renewal(20_000));
+    pm.cert_renewal.wait_for_save();
+    let (_, renewals, error, save_error) = pm.cert_renewal_status();
+    assert_eq!((renewals, error), (3, None));
+    assert_eq!(pm.membership().unwrap().own_cert(), &renewed);
+    assert!(save_error.unwrap().contains("cannot save"));
+
+    // An error from the CA is reported as is.
+    pm.cert_renewal.inject(Err("refused".into()));
+    assert!(pm.poll_cert_renewal(30_000));
+    assert_eq!(pm.cert_renewal.last_error.as_deref(), Some("refused"));
+}
+
+/// `cert=` and `threshold_ca_server` are read at start only, so `reload`
+/// refuses to change them rather than renew to the old file or CA (#422).
+#[test]
+fn reload_refuses_to_change_where_the_cert_renews() {
+    use ed25519_dalek::SigningKey;
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let ca = SigningKey::from_bytes(&[0x61; 32]);
+    let local = generate_keypair();
+    let sign = SigningKey::from_bytes(&[0x62; 32]);
+    let own = mk_cert(&ca, local.public, sign.verifying_key().to_bytes());
+    let membership = Membership::new(
+        vec![ca.verifying_key().to_bytes()],
+        TEST_NET,
+        own,
+        sign.to_bytes(),
+        empty_roots(),
+        vec![],
+    );
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    let dir = std::env::temp_dir().join(format!("yipd-reload-cert-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let conf = dir.join("yipd.conf");
+    let base = format!(
+        "local_private={}\nlocal_public={}\n\
+         peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+         peer_endpoint=127.0.0.1:51820\nlisten=127.0.0.1:{}\ndevice=yip0\n",
+        hex(&local.private),
+        hex(&local.public),
+        pm.listen_port
+    );
+    let reload = |pm: &mut PeerManager, extra: &str| {
+        std::fs::write(&conf, format!("{base}{extra}")).unwrap();
+        pm.reload_config(Some(conf.to_str().unwrap()))
+    };
+
+    let ok = reload(&mut pm, "");
+    assert!(ok.is_ok(), "nothing changed: {ok:?}");
+    let error = reload(&mut pm, "threshold_ca_server=127.0.0.1:4443\n").unwrap_err();
+    assert!(error.contains("threshold_ca_server"), "{error}");
+
+    pm.set_cert_path(Some(dir.join("node.cert")));
+    let error = reload(&mut pm, "").unwrap_err();
+    assert!(error.contains("cert"), "{error}");
+
+    // A worker shard holds no membership, and so no renewal settings.
+    let mut worker = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    assert!(reload(&mut worker, "threshold_ca_server=127.0.0.1:4443\n").is_ok());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The tick starts a renewal once 70% of the cert's lifetime has passed,
+/// checking every 5 s, and only on the manager holding the membership.
+#[test]
+fn tick_starts_a_renewal_at_70_percent_every_5_s() {
+    use ed25519_dalek::{Signer as _, SigningKey};
+    let ca = SigningKey::from_bytes(&[0x71; 32]);
+    let sign = SigningKey::from_bytes(&[0x72; 32]);
+    let now = now_secs();
+    let manager = |not_before: u64, not_after: u64| {
+        let local = generate_keypair();
+        let mut cert = mk_cert(&ca, local.public, sign.verifying_key().to_bytes());
+        cert.not_before = not_before;
+        cert.not_after = not_after;
+        cert.ca_sig = ca
+            .sign(&yip_membership::cert::cert_signing_body(&cert))
+            .to_bytes();
+        let membership = Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            TEST_NET,
+            cert,
+            sign.to_bytes(),
+            empty_roots(),
+            vec![],
+        );
+        let mut pm = PeerManager::new(
+            local.private,
+            local.public,
+            &[],
+            TunnelMode::L3Tun,
+            None,
+            Some(membership),
+            false,
+        );
+        // Nothing listens there: the attempt fails, off the tick.
+        pm.set_threshold_ca_server(Some("127.0.0.1:1".parse().unwrap()));
+        pm
+    };
+
+    // 80% of the lifetime gone: renew, but not before the 5 s check.
+    let mut old = manager(now - 80, now + 20);
+    old.tick(1_000);
+    assert!(!old.cert_renewal.in_progress(), "checked every 5 s");
+    old.tick(5_000);
+    assert!(old.cert_renewal.in_progress(), "due at 70%");
+
+    // 20% gone: not yet.
+    let mut fresh = manager(now - 20, now + 80);
+    fresh.tick(5_000);
+    assert!(!fresh.cert_renewal.in_progress());
+
+    // Backing off after a failure: not yet either.
+    let mut backing_off = manager(now - 80, now + 20);
+    backing_off.cert_renewal.failed(5_000, "refused".into(), 0);
+    backing_off.tick(5_000);
+    assert!(!backing_off.cert_renewal.in_progress());
+}

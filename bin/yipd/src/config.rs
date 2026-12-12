@@ -224,6 +224,9 @@ pub struct Config {
     /// This node's CA-issued membership cert, decoded from the file named
     /// by `cert=<path>` (a hex-encoded `Cert::encode` blob, one line).
     pub cert: Option<Cert>,
+    /// The file `cert=` named, where a renewed certificate is saved; `None`
+    /// when the certificate was given inline.
+    pub cert_path: Option<std::path::PathBuf>,
     /// The CA-signed bootstrap root set, decoded from the file named by
     /// `roots=<path>` (a hex-encoded `RootSet::encode` blob, one line).
     pub roots: Option<RootSet>,
@@ -588,11 +591,16 @@ pub(crate) fn hex_decode_vec(hex: &str) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Whether a `cert=`/`roots=` value is the hex blob itself, not a path.
+fn is_inline_hex(val: &str) -> bool {
+    val.len() >= 64 && val.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 /// Load and decode a `cert=<path_or_hex>` value: either a path to a file
 /// containing a hex-encoded `Cert::encode` blob, or the hex-encoded blob inline.
 fn load_cert_file(val: &str) -> io::Result<Cert> {
     let clean = val.trim();
-    let bytes = if clean.len() >= 64 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
+    let bytes = if is_inline_hex(clean) {
         hex_decode_vec(clean)?
     } else {
         match std::fs::read_to_string(clean) {
@@ -905,6 +913,7 @@ impl Config {
         let mut rendezvous: Option<Rendezvous> = None;
         let mut ca_public: Vec<[u8; 32]> = Vec::new();
         let mut cert: Option<Cert> = None;
+        let mut cert_path: Option<std::path::PathBuf> = None;
         let mut roots: Option<RootSet> = None;
         let mut member_sign_private: Option<[u8; 32]> = None;
         let mut network_id: Option<[u8; 16]> = None;
@@ -1066,7 +1075,10 @@ impl Config {
                     });
                 }
                 "ca_public" => ca_public.push(hex_to_32(val)?),
-                "cert" => cert = Some(load_cert_file(val)?),
+                "cert" => {
+                    cert = Some(load_cert_file(val)?);
+                    cert_path = (!is_inline_hex(val.trim())).then(|| val.trim().into());
+                }
                 "roots" => roots = Some(load_roots_file(val)?),
                 "member_sign_private" => member_sign_private = Some(hex_to_32(val)?),
                 "network_id" => network_id = Some(parse_network_id(val)?),
@@ -1722,6 +1734,7 @@ impl Config {
             rendezvous,
             ca_public,
             cert,
+            cert_path,
             roots,
             member_sign_private,
             network_id,
@@ -2706,11 +2719,33 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
         assert_eq!(cfg.ca_public, vec![ca_pub_1, ca_pub_2]);
         assert_eq!(cfg.member_sign_private, Some(member_sign_priv));
         assert_eq!(cfg.network_id, Some(network_id));
-        assert_eq!(cfg.cert, Some(cert));
+        assert_eq!(cfg.cert, Some(cert.clone()));
         assert_eq!(cfg.roots, Some(roots));
+        // A cert loaded from a file is renewed into that file (#422).
+        assert_eq!(cfg.cert_path, Some(cert_path.clone()));
+
+        // Given inline, there is no file to save a renewal to.
+        let inline = text.replace(
+            &format!("cert={}\n", cert_path.display()),
+            &format!("cert={}\n", hex_encode_bytes(&cert_bytes)),
+        );
+        let cfg = Config::parse(&inline).expect("inline cert parses");
+        assert_eq!(cfg.cert, Some(cert));
+        assert_eq!(cfg.cert_path, None);
 
         let _ = std::fs::remove_file(&cert_path);
         let _ = std::fs::remove_file(&roots_path);
+    }
+
+    #[test]
+    fn inline_hex_is_64_or_more_hex_digits() {
+        assert!(is_inline_hex(&"ab".repeat(32)));
+        assert!(
+            !is_inline_hex(&"ab".repeat(31)),
+            "too short for a key or cert"
+        );
+        assert!(!is_inline_hex(&format!("{}/x", "ab".repeat(40))), "a path");
+        assert!(!is_inline_hex("/etc/yip/node.cert"));
     }
 
     #[test]

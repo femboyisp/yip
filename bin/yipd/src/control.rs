@@ -1335,6 +1335,8 @@ pub fn dispatch_cmd(
             let ttl_remaining = cert.not_after.saturating_sub(now);
             let total_ttl = cert.not_after.saturating_sub(cert.not_before);
             let renewal_threshold = (total_ttl * 7) / 10;
+            let (renewal_in_progress, renewals, last_renewal_error, cert_save_error) =
+                pm.cert_renewal_status();
             ControlResponse::CertStatus {
                 ok: true,
                 not_before: cert.not_before,
@@ -1342,16 +1344,23 @@ pub fn dispatch_cmd(
                 ttl_remaining_secs: ttl_remaining,
                 renewal_threshold_secs: renewal_threshold,
                 is_threshold_ca: pm.threshold_ca_server.is_some(),
+                renewal_in_progress,
+                renewals,
+                last_renewal_error,
+                cert_save_error,
             }
         }
-        ControlCmd::CertRenew => match pm.renew_cert() {
-            Ok(new_cert) => ControlResponse::CertRenew {
+        // Starts a renewal and answers at once (#422): the CA round trip
+        // runs off the data-plane thread. `yipd cert renew` then follows
+        // it through `CertStatus`.
+        ControlCmd::CertRenew => match pm.start_cert_renewal() {
+            Ok(()) => ControlResponse::CertRenew {
                 ok: true,
-                renewed: true,
-                message: "certificate renewed successfully".into(),
-                new_not_after: Some(new_cert.not_after),
+                renewed: false,
+                message: "certificate renewal started".into(),
+                new_not_after: None,
             },
-            Err(e) => ControlResponse::err(format!("certificate renewal failed: {e}")),
+            Err(e) => ControlResponse::err(format!("certificate renewal not started: {e}")),
         },
         ControlCmd::GetFecStatus => {
             let (
