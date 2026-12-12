@@ -630,6 +630,8 @@ pub struct PeerManager {
     pub threshold_ca_server: Option<SocketAddr>,
     /// Monotonic timestamp in milliseconds of the last certificate renewal check.
     last_cert_check_ms: u64,
+    /// Last automatic renewal error, so a failure is logged once, not every 5 s.
+    last_cert_renew_error: Option<String>,
     /// Dynamic Reed-Solomon FEC runtime configuration (#181).
     pub fec_config: crate::control::FecConfig,
     /// Live DAITA traffic defense counters and telemetry (#182).
@@ -853,6 +855,7 @@ impl PeerManager {
             listen_port: 443,
             threshold_ca_server: None,
             last_cert_check_ms: 0,
+            last_cert_renew_error: None,
             fec_config: crate::control::FecConfig::default(),
             daita_stats: DaitaStats::default(),
             split_tunnel: crate::control::SplitTunnelState::default(),
@@ -1872,34 +1875,22 @@ impl PeerManager {
             .ok_or_else(|| "membership directory is not enabled".to_string())?;
 
         let own_cert = membership.own_cert().clone();
-        let own_sign_priv = *membership.own_sign_priv();
-        let network_id = membership.network_id();
-        let member_pubkey = own_cert.member_pubkey;
-        let member_sign_pubkey = own_cert.member_sign_pubkey;
-
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&own_sign_priv);
-
-        let credential = yip_ca::rpc::EnrollmentCredential::RenewalCert {
-            existing_cert_bytes: Vec::new(),
-            renewal_signature: [0u8; 64],
-        };
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(membership.own_sign_priv());
+        // A renewal asks for exactly what the current cert holds (keys,
+        // network, tags, lifetime) and proves it holds that cert's key.
+        let request = yip_ca::enroll::CertRequest::renewal_of(&own_cert);
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
 
-        let new_cert = rt.block_on(async {
-            yip_ca::enroll::enroll_node(
-                ca_server,
-                &signing_key,
-                member_pubkey,
-                member_sign_pubkey,
-                network_id,
-                credential,
-            )
-            .await
-        })?;
+        let new_cert = rt.block_on(yip_ca::enroll::enroll_node(
+            ca_server,
+            &signing_key,
+            request,
+            yip_ca::enroll::EnrollAuth::Renewal(own_cert),
+        ))?;
 
         let _rec = membership.update_own_cert(new_cert.clone());
         Ok(new_cert)
@@ -4169,7 +4160,19 @@ impl PeerManager {
             self.last_cert_check_ms = now_ms;
             let now_s = now_secs();
             if self.check_cert_rotation(now_s) == Some(true) {
-                let _ = self.renew_cert();
+                match self.renew_cert() {
+                    Ok(_) => {
+                        if self.last_cert_renew_error.take().is_some() {
+                            eprintln!("yipd: certificate renewed after earlier failures");
+                        }
+                    }
+                    Err(e) => {
+                        if self.last_cert_renew_error.as_deref() != Some(e.as_str()) {
+                            eprintln!("yipd: certificate renewal failed (retrying every 5 s): {e}");
+                            self.last_cert_renew_error = Some(e);
+                        }
+                    }
+                }
             }
         }
 

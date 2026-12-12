@@ -46,56 +46,91 @@ fn test_ephemeral_nonce_vault_epoch_rejection() {
     );
 }
 
-#[test]
-fn test_signer_state_handle_sign_request() {
-    let (pubkey_package, key_packages) = dealer_generate(2, 3).unwrap();
-    let mut kp_iter = key_packages.values();
-    let kp = kp_iter.next().unwrap().clone();
-    let kp2 = kp_iter.next().unwrap().clone();
+/// A sign request for `cert_tbs` with `credential`, as a coordinator would
+/// send it, using one fresh commitment from `signer` and one from `kp2`.
+fn sign_request(
+    signer: &SignerState,
+    kp: &frost_ed25519::keys::KeyPackage,
+    kp2: &frost_ed25519::keys::KeyPackage,
+    cert_tbs: CertTbs,
+    credential: EnrollmentCredential,
+    pop_key: &ed25519_dalek::SigningKey,
+) -> SignCertRequestPayload {
+    use ed25519_dalek::Signer;
 
-    let signer = SignerState::new(kp.clone(), pubkey_package.clone(), SignerPolicy::default());
-
-    // Preprocess 1 commitment for signer 1
     let (slot, commitments) = {
         let mut vault = signer.vault.lock().unwrap();
         vault.preprocess_batch(kp.signing_share(), 1).pop().unwrap()
     };
-
-    // Preprocess 1 commitment for signer 2 (to satisfy threshold of 2)
     let mut rng = rand::rngs::OsRng;
     let (_nonces2, commitments2) = frost_ed25519::round1::commit(kp2.signing_share(), &mut rng);
-
-    let cert_tbs = CertTbs {
-        version: 1,
-        member_pubkey: [0x30; 32],
-        member_sign_pubkey: [0x40; 32],
-        network_id: [0x10; 16],
-        not_before: 1_700_000_000,
-        not_after: 1_700_086_400,
-        tags: Vec::new(),
-    };
-
     let msg = cert_tbs.to_canonical_bytes();
     let mut commitments_map = std::collections::BTreeMap::new();
     commitments_map.insert(*kp.identifier(), commitments);
     commitments_map.insert(*kp2.identifier(), commitments2);
     let signing_package = frost_ed25519::SigningPackage::new(commitments_map, &msg);
 
-    let req = SignCertRequestPayload {
+    let challenge_nonce = [0x5a; 32];
+    let mut pop_msg = yip_ca::rpc::ENROLL_POP_CONTEXT.to_vec();
+    pop_msg.extend_from_slice(&challenge_nonce);
+    pop_msg.extend_from_slice(&msg);
+    SignCertRequestPayload {
         session_id: 100,
         slot_id: slot,
         signing_package,
         cert_tbs,
-        credential: EnrollmentCredential::RenewalCert {
-            existing_cert_bytes: vec![1, 2, 3],
-            renewal_signature: [0u8; 64],
-        },
-        challenge_nonce: [0u8; 32],
-        pop_signature: [0u8; 64],
-    };
+        credential,
+        challenge_nonce,
+        pop_signature: pop_key.sign(&pop_msg).to_bytes(),
+    }
+}
 
-    let resp = signer.handle_sign_request(&req);
-    match resp {
+fn tbs_for(node_sign: &ed25519_dalek::SigningKey) -> CertTbs {
+    let now = yip_ca::policy::now_unix();
+    CertTbs {
+        version: 1,
+        member_pubkey: [0x30; 32],
+        member_sign_pubkey: node_sign.verifying_key().to_bytes(),
+        network_id: [0x10; 16],
+        not_before: now,
+        not_after: now + 86_400,
+        tags: Vec::new(),
+    }
+}
+
+#[test]
+fn a_signer_signs_a_request_with_a_valid_token() {
+    let (pubkey_package, key_packages) = dealer_generate(2, 3).unwrap();
+    let mut kp_iter = key_packages.values();
+    let kp = kp_iter.next().unwrap().clone();
+    let kp2 = kp_iter.next().unwrap().clone();
+    let admin = ed25519_dalek::SigningKey::from_bytes(&[0x21; 32]);
+    let policy = SignerPolicy {
+        admin_provisioning_pubkey: Some(admin.verifying_key()),
+        ..SignerPolicy::default()
+    };
+    let signer = SignerState::new(kp.clone(), pubkey_package, policy);
+    let node_sign = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+
+    let mut token = yip_ca::policy::BootstrapToken {
+        token_id: [1; 16],
+        network_id: [0x10; 16],
+        node_id: [0x30; 32],
+        node_sign_pubkey: node_sign.verifying_key().to_bytes(),
+        node_ipv4: None,
+        not_after_unix: yip_ca::policy::now_unix() + 600,
+        admin_signature: [0; 64],
+    };
+    token.sign(&admin);
+    let req = sign_request(
+        &signer,
+        &kp,
+        &kp2,
+        tbs_for(&node_sign),
+        EnrollmentCredential::BootstrapToken(token),
+        &node_sign,
+    );
+    match signer.handle_sign_request(&req) {
         QuorumRpcMessage::SignCertResponse(payload) => {
             assert_eq!(payload.session_id, 100);
             assert_eq!(payload.signer_id, *kp.identifier());
@@ -105,5 +140,109 @@ fn test_signer_state_handle_sign_request() {
             panic!("sign request rejected unexpectedly: {reason}");
         }
         _ => panic!("unexpected response variant"),
+    }
+}
+
+/// A signer checks the credential itself: a coordinator that forwards a
+/// request with a placeholder credential gets no signature share, and the
+/// signer's nonce is not spent.
+#[test]
+fn a_signer_refuses_a_placeholder_credential() {
+    let (pubkey_package, key_packages) = dealer_generate(2, 3).unwrap();
+    let mut kp_iter = key_packages.values();
+    let kp = kp_iter.next().unwrap().clone();
+    let kp2 = kp_iter.next().unwrap().clone();
+    let signer = SignerState::new(kp.clone(), pubkey_package, SignerPolicy::default());
+    let node_sign = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+
+    let req = sign_request(
+        &signer,
+        &kp,
+        &kp2,
+        tbs_for(&node_sign),
+        EnrollmentCredential::RenewalCert {
+            existing_cert_bytes: vec![1, 2, 3],
+            renewal_signature: [0u8; 64],
+        },
+        &node_sign,
+    );
+    match signer.handle_sign_request(&req) {
+        QuorumRpcMessage::SignCertReject {
+            reason,
+            replenish_commitment,
+            ..
+        } => {
+            assert!(reason.contains("existing certificate"), "{reason}");
+            let (fresh, _) = *replenish_commitment.expect("a refusal replaces the nonce");
+            assert_ne!(fresh, req.slot_id);
+            let mut vault = signer.vault.lock().unwrap();
+            assert_eq!(vault.len(), 1, "the named nonce is discarded and replaced");
+            assert!(
+                vault.take_once(&req.slot_id).is_none(),
+                "the named nonce is gone"
+            );
+        }
+        _ => panic!("a placeholder credential must be refused"),
+    }
+    // Refusing the same (now unknown) slot again adds nothing to the vault.
+    match signer.handle_sign_request(&req) {
+        QuorumRpcMessage::SignCertReject {
+            replenish_commitment,
+            ..
+        } => assert!(replenish_commitment.is_none()),
+        _ => panic!("still refused"),
+    }
+    assert_eq!(signer.vault.lock().unwrap().len(), 1);
+}
+
+/// A coordinator that wrongly lets through a token signed by another key, or
+/// a request too big to encode, still gets no share.
+#[test]
+fn a_signer_refuses_a_forged_token_and_an_oversized_request() {
+    let (pubkey_package, key_packages) = dealer_generate(2, 3).unwrap();
+    let mut kp_iter = key_packages.values();
+    let kp = kp_iter.next().unwrap().clone();
+    let kp2 = kp_iter.next().unwrap().clone();
+    let admin = ed25519_dalek::SigningKey::from_bytes(&[0x21; 32]);
+    let policy = SignerPolicy {
+        admin_provisioning_pubkey: Some(admin.verifying_key()),
+        ..SignerPolicy::default()
+    };
+    let signer = SignerState::new(kp.clone(), pubkey_package, policy);
+    let node_sign = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+
+    let mut token = yip_ca::policy::BootstrapToken {
+        token_id: [1; 16],
+        network_id: [0x10; 16],
+        node_id: [0x30; 32],
+        node_sign_pubkey: node_sign.verifying_key().to_bytes(),
+        node_ipv4: None,
+        not_after_unix: yip_ca::policy::now_unix() + 600,
+        admin_signature: [0; 64],
+    };
+    token.sign(&ed25519_dalek::SigningKey::from_bytes(&[0x22; 32]));
+    let req = sign_request(
+        &signer,
+        &kp,
+        &kp2,
+        tbs_for(&node_sign),
+        EnrollmentCredential::BootstrapToken(token.clone()),
+        &node_sign,
+    );
+    match signer.handle_sign_request(&req) {
+        QuorumRpcMessage::SignCertReject { reason, .. } => {
+            assert!(reason.contains("token signature"), "{reason}");
+        }
+        _ => panic!("a forged token must be refused"),
+    }
+
+    // Too big to encode: refused before the signer encodes it (no panic).
+    let mut req = req;
+    req.cert_tbs.tags = vec![(1, vec![0; 70_000])];
+    match signer.handle_sign_request(&req) {
+        QuorumRpcMessage::SignCertReject { reason, .. } => {
+            assert!(reason.contains("longer than"), "{reason}");
+        }
+        _ => panic!("an oversized request must be refused"),
     }
 }

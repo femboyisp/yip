@@ -106,10 +106,15 @@ setup_ns "$NS_NODE"  "$VETH_NODE_H"  "$VETH_NODE_N"  "$IP_NODE"
 ip netns exec "$NS_NODE" ping -c 1 -W 1 "$IP_COORD" >/dev/null
 
 echo "[3/6] Starting Coordinator and Signer daemons in namespaces..."
+# Administrator key: signs the bootstrap token for the node's first cert.
+ADMIN_GENKEY="$("$YIPCA" genkey)"
+ADMIN_PUB="$(echo "$ADMIN_GENKEY" | grep "^ca_public=" | cut -d= -f2)"
+
 ip netns exec "$NS_COORD" "$YIPCA" serve \
     --role coordinator \
     --bind "$IP_COORD:$CA_PORT" \
     --threshold 2 \
+    --admin-pubkey "$ADMIN_PUB" \
     --pubkey "$TMPDIR/keys/pubkey_package.json" > "$TMPDIR/coord.log" 2>&1 &
 PID_COORD=$!
 
@@ -119,6 +124,7 @@ ip netns exec "$NS_SIGN1" "$YIPCA" serve \
     --role signer \
     --coordinator "$IP_COORD:$CA_PORT" \
     --key "$TMPDIR/keys/signer_1.json" \
+    --admin-pubkey "$ADMIN_PUB" \
     --pubkey "$TMPDIR/keys/pubkey_package.json" > "$TMPDIR/signer1.log" 2>&1 &
 PID_SIGN1=$!
 
@@ -126,6 +132,7 @@ ip netns exec "$NS_SIGN2" "$YIPCA" serve \
     --role signer \
     --coordinator "$IP_COORD:$CA_PORT" \
     --key "$TMPDIR/keys/signer_2.json" \
+    --admin-pubkey "$ADMIN_PUB" \
     --pubkey "$TMPDIR/keys/pubkey_package.json" > "$TMPDIR/signer2.log" 2>&1 &
 PID_SIGN2=$!
 
@@ -134,19 +141,25 @@ sleep 1.0
 
 echo "[4/6] Enrolling node certificate via threshold CA..."
 NODE_GENKEY="$("$YIPD" --genkey)"
-NODE_PRIV="$(echo "$NODE_GENKEY" | grep "private=" | cut -d= -f2)"
-NODE_PUB="$(echo "$NODE_GENKEY" | grep "public=" | cut -d= -f2)"
+NODE_PRIV="$(echo "$NODE_GENKEY" | grep "^private=" | cut -d= -f2)"
+NODE_PUB="$(echo "$NODE_GENKEY" | grep "^public=" | cut -d= -f2)"
 
 NODE_SIGN_GENKEY="$("$YIPCA" genkey)"
-NODE_SIGN_PRIV="$(echo "$NODE_SIGN_GENKEY" | grep "ca_private=" | cut -d= -f2)"
-NODE_SIGN_PUB="$(echo "$NODE_SIGN_GENKEY" | grep "ca_public=" | cut -d= -f2)"
+NODE_SIGN_PRIV="$(echo "$NODE_SIGN_GENKEY" | grep "^ca_private=" | cut -d= -f2)"
+NODE_SIGN_PUB="$(echo "$NODE_SIGN_GENKEY" | grep "^ca_public=" | cut -d= -f2)"
+
+TOKEN="$(echo "$ADMIN_GENKEY" | "$YIPCA" issue-token \
+    --network "$NETWORK_ID" \
+    --node "$NODE_PUB" \
+    --node-sign "$NODE_SIGN_PUB" \
+    --valid-secs 600 | grep "^token=" | cut -d= -f2)"
 
 ip netns exec "$NS_NODE" "$YIPCA" enroll \
     --server "$IP_COORD:$CA_PORT" \
     --member "$NODE_PUB" \
-    --member-sign "$NODE_SIGN_PUB" \
     --network "$NETWORK_ID" \
     --client-key "$NODE_SIGN_PRIV" \
+    --token "$TOKEN" \
     --out "$TMPDIR/node.cert"
 
 if [ ! -s "$TMPDIR/node.cert" ]; then
@@ -163,8 +176,8 @@ echo "$ROOT_PUB 10.99.0.254:443" > "$TMPDIR/roots.txt"
 # Create rootset file
 # We create a dummy rootset hex by running yip-ca
 ROOT_GENKEY="$("$YIPCA" genkey)"
-ROOT_GEN_PRIV="$(echo "$ROOT_GENKEY" | grep "ca_private=" | cut -d= -f2)"
-ROOT_GEN_PUB="$(echo "$ROOT_GENKEY" | grep "ca_public=" | cut -d= -f2)"
+ROOT_GEN_PRIV="$(echo "$ROOT_GENKEY" | grep "^ca_private=" | cut -d= -f2)"
+ROOT_GEN_PUB="$(echo "$ROOT_GENKEY" | grep "^ca_public=" | cut -d= -f2)"
 "$YIPCA" sign-roots --roots "$TMPDIR/roots.txt" --version 1 --ca-private "$ROOT_GEN_PRIV" > "$TMPDIR/roots.signed"
 
 # Hex encode the cert binary for config cert=<path>

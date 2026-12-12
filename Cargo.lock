@@ -3158,6 +3158,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "yip-crypto",
  "yip-membership",
 ]
 

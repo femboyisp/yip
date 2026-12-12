@@ -928,7 +928,9 @@ yip-ca serve \
   --role coordinator \
   --bind <IP:port> \
   --threshold <T> \
-  --pubkey <path-to-pubkey_package.json>
+  --pubkey <path-to-pubkey_package.json> \
+  [--admin-pubkey <32-byte-hex>] \
+  [--max-ttl <secs>]
 
 # Run isolated signer daemon (nonce vault + local policy engine)
 yip-ca serve \
@@ -936,16 +938,37 @@ yip-ca serve \
   --coordinator <IP:port> \
   --key <path-to-signer_N.json> \
   --pubkey <path-to-pubkey_package.json> \
+  [--admin-pubkey <32-byte-hex>] \
   [--max-ttl <secs>]
 
-# Enroll client node directly over online RPC (1-RTT preprocessed nonces)
+# Issue a bootstrap token for one node's first certificate (admin key from stdin
+# or --admin-private)
+yip-ca issue-token \
+  --network <16-byte-hex> \
+  --node <32-byte-hex> \
+  --node-sign <32-byte-hex> \
+  [--node-ipv4 <ip/cidr>] \
+  [--valid-secs <secs>] \
+  [--admin-private <32-byte-hex>]
+
+# Enroll a node over online RPC: first certificate with a token, or renew a
+# still-valid certificate (same keys, network and tags)
 yip-ca enroll \
   --server <IP:port> \
+  --client-key <32-byte-hex> \
   --member <32-byte-hex> \
-  --member-sign <32-byte-hex> \
   --network <16-byte-hex> \
+  (--token <hex> [--pq-key <hex>] [--days <N> | --secs <N>] | --renew <cert-path>) \
   [--out <output-cert-path>]
 ```
+
+The coordinator and every signer check each request themselves: a first
+certificate needs a bootstrap token signed by the `--admin-pubkey` key (none
+configured: first enrolment is refused), and it carries only the token's
+address and the node's own post-quantum key. A renewal presents a still-valid
+certificate from this CA and keeps its tags. `--max-ttl` (default 30 days)
+caps every certificate's lifetime. Advertised routes are only issued offline,
+with `yip-ca sign-cert`.
 
 ---
 

@@ -771,8 +771,16 @@ yip-ca serve \
   --role coordinator \
   --bind 0.0.0.0:4443 \
   --threshold 2 \
-  --pubkey /etc/yip/ca-shares/pubkey_package.json
+  --pubkey /etc/yip/ca-shares/pubkey_package.json \
+  --admin-pubkey "$ADMIN_PUB" \
+  --max-ttl 2592000
 ```
+
+`--admin-pubkey` is the public half of the administrator key that signs
+bootstrap tokens (`ca_public=` from `yip-ca genkey`). Without it the CA renews
+certificates but refuses every first enrolment. Give the coordinator and every
+signer the same `--admin-pubkey` and `--max-ttl`: each signer checks every
+request on its own.
 
 On each of the three signer hosts (initiates an outbound persistent connection with preprocessed nonces):
 ```sh
@@ -781,20 +789,45 @@ yip-ca serve \
   --coordinator 198.51.100.10:4443 \
   --key /etc/yip/ca-shares/signer_1.json \
   --pubkey /etc/yip/ca-shares/pubkey_package.json \
+  --admin-pubkey "$ADMIN_PUB" \
   --max-ttl 2592000
 ```
 
 #### Step 3: Enroll Member Node Online (1-RTT)
 
-Request a signed certificate from the online coordinator in a single round-trip:
+On the machine that holds the administrator key, make a bootstrap token for
+the node. The token names the node's public key and its certificate signing
+key (`ca_public=` from the node's `yip-ca genkey`), the network and
+(optionally) its overlay address; it is signed by the administrator key and expires (here
+after an hour):
+```sh
+yip-ca genkey > /etc/yip/ca-admin.key        # once: ca_private= is the admin key, ca_public= goes to --admin-pubkey
+yip-ca issue-token \
+  --network f11a8e0df8fa6352eeb62192de7ece47 \
+  --node "$NODE_PUB" \
+  --node-sign "$SIGN_PUB" \
+  --node-ipv4 10.42.0.7/24 \
+  --valid-secs 3600 < /etc/yip/ca-admin.key
+```
+
+Then, on the node, request its certificate with the printed `token=` value:
 ```sh
 yip-ca enroll \
   --server 198.51.100.10:4443 \
+  --client-key "$SIGN_PRIV" \
   --member "$NODE_PUB" \
-  --member-sign "$SIGN_PUB" \
   --network f11a8e0df8fa6352eeb62192de7ece47 \
+  --token "$TOKEN" \
   --out /etc/yip/node.cert
 ```
+`--client-key` is the node's certificate signing key (`ca_private=` from the
+node's own `yip-ca genkey`). The certificate carries exactly the token's
+address. Renewal needs no token: `yipd` (or `yip-ca enroll --renew
+/etc/yip/node.cert`) presents the current, still-valid certificate, and the CA
+issues one with the same keys, address and routes (for at most the CA's
+`--max-ttl`). Only certificates the online CA issued renew online, and it
+never grants advertised routes: a certificate with routes comes from
+`yip-ca sign-cert` and is renewed the same way, offline.
 
 ---
 

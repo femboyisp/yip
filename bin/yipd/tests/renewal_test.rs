@@ -2,11 +2,13 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
+use yip_ca::enroll::{enroll_node, CertRequest, EnrollAuth};
+use yip_ca::policy::BootstrapToken;
 use yip_ca::serve::{run_coordinator, run_signer};
 use yip_ca::signer_daemon::SignerPolicy;
 use yip_ca::threshold::dealer_generate;
 use yip_membership::cert::verify_cert;
-use yip_membership::{Cert, RootSet};
+use yip_membership::RootSet;
 use yipd::control::{dispatch_cmd, ControlCmd, ControlResponse};
 use yipd::membership::Membership;
 use yipd::peer_manager::PeerManager;
@@ -25,21 +27,30 @@ fn test_cert_status_and_renewal_flow() {
         .try_into()
         .unwrap();
 
+    let admin = SigningKey::from_bytes(&[0x21; 32]);
+    let policy = SignerPolicy {
+        admin_provisioning_pubkey: Some(admin.verifying_key()),
+        ..SignerPolicy::default()
+    };
+
     let (coord_addr, _handles) = rt.block_on(async {
         let coord_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let coord_addr: SocketAddr = coord_listener.local_addr().unwrap();
 
         let coord_pk = pubkey_package.clone();
+        let coord_policy = policy.clone();
         let c_handle = tokio::spawn(async move {
-            let _ = run_coordinator(coord_listener, threshold as usize, coord_pk).await;
+            let _ =
+                run_coordinator(coord_listener, threshold as usize, coord_pk, coord_policy).await;
         });
 
         let mut signer_handles = Vec::new();
         let signers: Vec<_> = key_packages.values().take(2).cloned().collect();
         for kp in signers {
             let s_pk = pubkey_package.clone();
+            let s_policy = policy.clone();
             let h = tokio::spawn(async move {
-                if let Err(e) = run_signer(coord_addr, kp, s_pk, SignerPolicy::default()).await {
+                if let Err(e) = run_signer(coord_addr, kp, s_pk, s_policy).await {
                     eprintln!("run_signer error: {e}");
                 } else {
                     eprintln!("run_signer exited cleanly");
@@ -59,22 +70,37 @@ fn test_cert_status_and_renewal_flow() {
     let member_sign_pubkey = member_pubkey;
     let network_id = [0x55u8; 16];
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-
-    // Initial short-lived cert: valid for 100 seconds (not_before = now, not_after = now + 100)
-    let initial_cert = Cert {
-        version: 1,
-        member_pubkey,
-        member_sign_pubkey,
+    // Initial short-lived cert (100 s), enrolled with an administrator's
+    // bootstrap token: the CA renews only certificates it signed.
+    let mut token = BootstrapToken {
+        token_id: [1; 16],
         network_id,
-        not_before: now,
-        not_after: now + 100,
-        tags: Vec::new(),
-        ca_sig: [0u8; 64],
+        node_id: member_pubkey,
+        node_sign_pubkey: member_sign_pubkey,
+        node_ipv4: None,
+        not_after_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 600,
+        admin_signature: [0; 64],
     };
+    token.sign(&admin);
+    let initial_cert = rt
+        .block_on(enroll_node(
+            coord_addr,
+            &client_signing_key,
+            CertRequest {
+                member_pubkey,
+                network_id,
+                tags: Vec::new(),
+                ttl_secs: 100,
+            },
+            EnrollAuth::Token(token),
+        ))
+        .expect("token enrolment must succeed");
+    assert_eq!(initial_cert.member_sign_pubkey, member_sign_pubkey);
+    let now = initial_cert.not_before;
 
     let roots = RootSet {
         version: 1,
@@ -142,7 +168,9 @@ fn test_cert_status_and_renewal_flow() {
         "90% elapsed must trigger renewal"
     );
 
-    // 3. Test ControlCmd::CertRenew (triggers threshold online renewal)
+    // 3. Test ControlCmd::CertRenew (triggers threshold online renewal).
+    // Wait a little, so the renewed cert (same 100 s lifetime) ends later.
+    std::thread::sleep(Duration::from_millis(1_100));
     let renew_resp = dispatch_cmd(&mut pm, ControlCmd::CertRenew, "yip0", start_time);
     match renew_resp {
         ControlResponse::CertRenew {

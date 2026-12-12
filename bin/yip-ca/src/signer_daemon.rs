@@ -5,6 +5,7 @@ use frost_ed25519 as frost;
 use rand::rngs::OsRng;
 use rand::RngCore;
 
+use crate::policy::{authorize, check_size, now_unix, EnrollmentPolicy, EnrollmentRequest};
 use crate::rpc::{NonceSlotId, QuorumRpcMessage, SignCertRequestPayload, SignCertResponsePayload};
 
 /// Policy rules enforced independently by each signer before computing partial signatures.
@@ -13,6 +14,29 @@ pub struct SignerPolicy {
     pub max_ttl_secs: u64,
     pub admin_provisioning_pubkey: Option<ed25519_dalek::VerifyingKey>,
     pub ipv4_network_mask: Option<(u32, u32)>,
+}
+
+impl SignerPolicy {
+    /// The enrollment rules for a CA whose group public key is `ca_pubkey`.
+    pub fn enrollment_policy(&self, ca_pubkey: [u8; 32]) -> EnrollmentPolicy {
+        EnrollmentPolicy {
+            ca_pubkey,
+            admin_pubkey: self.admin_provisioning_pubkey,
+            max_ttl_secs: self.max_ttl_secs,
+            margin_secs: 0,
+        }
+    }
+}
+
+/// The group public key of `pubkey_package`, as certificates are verified against.
+pub fn group_pubkey(pubkey_package: &frost::keys::PublicKeyPackage) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    if let Ok(bytes) = pubkey_package.verifying_key().serialize() {
+        if bytes.len() == 32 {
+            out.copy_from_slice(&bytes);
+        }
+    }
+    out
 }
 
 impl Default for SignerPolicy {
@@ -129,25 +153,8 @@ impl SignerState {
         let signer_id = *self.key_package.identifier();
         let session_id = req.session_id;
 
-        // 1. Verify SigningPackage payload matches canonical CertTbs
-        let expected_msg = req.cert_tbs.to_canonical_bytes();
-        if req.signing_package.message() != expected_msg.as_slice() {
-            return QuorumRpcMessage::SignCertReject {
-                session_id,
-                signer_id,
-                reason: "SigningPackage payload mismatch with CertTbs".into(),
-            };
-        }
-
-        // 2. Policy bounds checks
-        if req.cert_tbs.not_after <= req.cert_tbs.not_before
-            || (req.cert_tbs.not_after - req.cert_tbs.not_before) > self.policy.max_ttl_secs
-        {
-            return QuorumRpcMessage::SignCertReject {
-                session_id,
-                signer_id,
-                reason: "Certificate TTL exceeds signer policy maximum".into(),
-            };
+        if let Err(reason) = self.check_request(req) {
+            return self.refuse(req, reason);
         }
 
         // 3. Atomically consume the one-time nonce under mutex lock and generate 1 replenishment
@@ -161,6 +168,7 @@ impl SignerState {
                     session_id,
                     signer_id,
                     reason: "NonceSlotId not found, already consumed, or stale boot epoch".into(),
+                    replenish_commitment: None,
                 };
             };
             let rep = vault
@@ -183,7 +191,52 @@ impl SignerState {
                 session_id,
                 signer_id,
                 reason: format!("FROST round2 sign error: {e}"),
+                replenish_commitment: replenish.map(Box::new),
             },
+        }
+    }
+
+    /// Everything checked before a nonce is spent: size, that the signing
+    /// package is this cert's canonical bytes, and (independently of the
+    /// coordinator) that the request may be signed at all.
+    fn check_request(&self, req: &SignCertRequestPayload) -> Result<(), String> {
+        check_size(&req.cert_tbs)?;
+        if req.signing_package.message() != req.cert_tbs.to_canonical_bytes().as_slice() {
+            return Err("SigningPackage payload mismatch with CertTbs".into());
+        }
+        let policy = self
+            .policy
+            .enrollment_policy(group_pubkey(&self.pubkey_package));
+        let request = EnrollmentRequest {
+            csr_tbs: &req.cert_tbs,
+            credential: &req.credential,
+            challenge_nonce: &req.challenge_nonce,
+            pop_signature: &req.pop_signature,
+        };
+        authorize(&policy, &request, now_unix())
+    }
+
+    /// Refuses `req`: discards the nonce it named, unused, and offers one
+    /// fresh commitment in its place. Only a nonce actually discarded is
+    /// replaced, so a coordinator cannot grow the vault with bogus slots.
+    fn refuse(&self, req: &SignCertRequestPayload, reason: String) -> QuorumRpcMessage {
+        let replenish_commitment = {
+            let mut vault = match self.vault.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            vault.take_once(&req.slot_id).and_then(|_| {
+                vault
+                    .preprocess_batch(self.key_package.signing_share(), 1)
+                    .pop()
+                    .map(Box::new)
+            })
+        };
+        QuorumRpcMessage::SignCertReject {
+            session_id: req.session_id,
+            signer_id: *self.key_package.identifier(),
+            reason,
+            replenish_commitment,
         }
     }
 }

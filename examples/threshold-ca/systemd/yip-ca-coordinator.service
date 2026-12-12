@@ -4,7 +4,9 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/yip-ca serve --role coordinator --bind 0.0.0.0:4443 --threshold 2 --pubkey /etc/yip/ca/pubkey_package.json
+# YIP_CA_ADMIN_PUBKEY=<ca_public= of the administrator key that signs bootstrap tokens>
+EnvironmentFile=/etc/yip/ca/admin.env
+ExecStart=/usr/local/bin/yip-ca serve --role coordinator --bind 0.0.0.0:4443 --threshold 2 --pubkey /etc/yip/ca/pubkey_package.json --admin-pubkey ${YIP_CA_ADMIN_PUBKEY} --max-ttl 2592000
 Restart=always
 RestartSec=5s
 LimitMEMLOCK=infinity

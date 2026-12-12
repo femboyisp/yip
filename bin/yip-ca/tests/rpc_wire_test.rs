@@ -30,12 +30,14 @@ fn test_rpc_message_serde_roundtrip() {
     let resp = ClientRpcResponse::Challenge {
         challenge_nonce: [0xaa; 32],
         expires_at_unix: 1_700_000_300,
+        max_ttl_secs: 86_400,
     };
     let encoded = postcard::to_allocvec(&resp).unwrap();
     let decoded: ClientRpcResponse = postcard::from_bytes(&encoded).unwrap();
     if let ClientRpcResponse::Challenge {
         challenge_nonce,
         expires_at_unix,
+        ..
     } = decoded
     {
         assert_eq!(challenge_nonce, [0xaa; 32]);
@@ -52,15 +54,15 @@ fn test_proof_of_possession_context() {
 
 #[test]
 fn test_enrollment_credential_roundtrip() {
-    let cred = EnrollmentCredential::BootstrapToken {
+    let cred = EnrollmentCredential::BootstrapToken(yip_ca::policy::BootstrapToken {
         token_id: [0x55; 16],
-        allowed_node_id: [0x66; 32],
-        assigned_ipv4: 0x0a000002,
-        assigned_ipv6: [0x20; 16],
-        allowed_flags: 1,
+        network_id: [0x10; 16],
+        node_id: [0x66; 32],
+        node_sign_pubkey: [0x67; 32],
+        node_ipv4: Some(([10, 0, 0, 2], 24)),
         not_after_unix: 1_700_086_400,
         admin_signature: [0x77; 64],
-    };
+    });
     let encoded = postcard::to_allocvec(&cred).unwrap();
     let decoded: EnrollmentCredential = postcard::from_bytes(&encoded).unwrap();
     assert_eq!(cred, decoded);

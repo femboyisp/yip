@@ -31,6 +31,7 @@ fn main() -> ExitCode {
         Some("dealer-gen") => cmd_dealer_gen(&rest),
         Some("serve") => cmd_serve(&rest),
         Some("enroll") => cmd_enroll(&rest),
+        Some("issue-token") => cmd_issue_token(&rest),
         _ => Err(usage()),
     };
 
@@ -44,21 +45,32 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> String {
-    "usage: yip-ca <genkey|sign-cert|sign-roots|dealer-gen|serve|enroll> [args]\n\
+    "usage: yip-ca <genkey|sign-cert|sign-roots|dealer-gen|serve|issue-token|enroll> [args]\n\
      \n\
      yip-ca genkey\n\
      yip-ca sign-cert --member <hex32> --member-sign <hex32> --network <hex16> (--days <N> | --secs <N>) [--ca-private <hex>] [--pq-key <hex>] [--node-ipv4 <ip/cidr>] [--ipv4-pool <net/cidr> [--pool-state <file>]] [--advertise-routes <cidr,...>]\n\
      yip-ca sign-roots --roots <file> --version <N> [--ca-private <hex>]\n\
      yip-ca dealer-gen --threshold <T> --signers <N> --out-dir <DIR>\n\
-     yip-ca serve --role <coordinator|signer> ...\n\
-     yip-ca enroll --server <ADDR> --member <hex32> --member-sign <hex32> --network <hex16> [--out <FILE>]\n\
+     yip-ca serve --role coordinator --bind <ADDR> --threshold <T> --pubkey <FILE> [--admin-pubkey <hex32>] [--max-ttl <SECS>]\n\
+     yip-ca serve --role signer --coordinator <ADDR> --key <FILE> --pubkey <FILE> [--admin-pubkey <hex32>] [--max-ttl <SECS>]\n\
+     yip-ca issue-token --network <hex16> --node <hex32> --node-sign <hex32> [--node-ipv4 <ip/cidr>] [--valid-secs <N>] [--admin-private <hex>]\n\
+     yip-ca enroll --server <ADDR> --client-key <hex32> --member <hex32> --network <hex16> (--token <hex> [--pq-key <hex>] [--days <N> | --secs <N>] | --renew <CERT_FILE>) [--out <FILE>]\n\
      \n\
      Exactly one of --days/--secs sets the cert's validity window: --days N\n\
      is N*86400 seconds, --secs N is exactly N seconds (overrides --days if\n\
      both are given). --secs is meant for minting short-lived certs in\n\
      revocation tests.\n\
      \n\
-     If --ca-private is omitted, the CA private key hex is read from stdin."
+     If --ca-private is omitted, the CA private key hex is read from stdin.\n\
+     \n\
+     The online CA signs a node's first certificate only with a bootstrap\n\
+     token from issue-token, signed by the key whose public half is given to\n\
+     serve as --admin-pubkey (make one with genkey; without it, first\n\
+     enrolment is refused). A renewal presents the node's current, still\n\
+     valid certificate and keeps its tags. --max-ttl (default 30 days)\n\
+     caps every certificate's lifetime; give the coordinator and all signers\n\
+     the same --admin-pubkey and --max-ttl.\n\
+     If --admin-private is omitted, issue-token reads the key hex from stdin."
         .to_string()
 }
 
@@ -118,12 +130,19 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 serde_json::from_str(&pubkey_str)
                     .map_err(|e| format!("failed to parse {pubkey_path}: {e}"))?;
 
+            let policy = parse_serve_policy(&flags)?;
+            if policy.admin_provisioning_pubkey.is_none() {
+                eprintln!(
+                    "warning: no --admin-pubkey: first enrolment is refused, only renewals are signed"
+                );
+            }
+
             rt.block_on(async {
                 let listener = tokio::net::TcpListener::bind(bind_addr)
                     .await
                     .map_err(|e| e.to_string())?;
                 println!("coordinator listening on {bind_addr} (threshold={threshold})");
-                yip_ca::serve::run_coordinator(listener, threshold, pubkey_package)
+                yip_ca::serve::run_coordinator(listener, threshold, pubkey_package, policy)
                     .await
                     .map_err(|e| e.to_string())
             })
@@ -145,14 +164,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 serde_json::from_str(&pubkey_str)
                     .map_err(|e| format!("failed to parse {pubkey_path}: {e}"))?;
 
-            let max_ttl_secs = flags
-                .get("max-ttl")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(86_400 * 30);
-            let policy = yip_ca::signer_daemon::SignerPolicy {
-                max_ttl_secs,
-                ..Default::default()
-            };
+            let policy = parse_serve_policy(&flags)?;
 
             rt.block_on(async {
                 println!("signer connecting to coordinator at {coord_addr}...");
@@ -170,39 +182,73 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
 // --- enroll -----------------------------------------------------------
 
 fn cmd_enroll(args: &[String]) -> Result<(), String> {
+    use yip_ca::enroll::{CertRequest, EnrollAuth};
+
     let flags = parse_flags(args)?;
     let server_addr: SocketAddr = require(&flags, "server")?
         .parse()
         .map_err(|e| format!("bad --server: {e}"))?;
+    let client_key = SigningKey::from_bytes(&fixed32(
+        &hex_decode(require(&flags, "client-key")?)?,
+        "client-key",
+    )?);
     let member_pubkey = fixed32(&hex_decode(require(&flags, "member")?)?, "member")?;
-    let member_sign_pubkey = fixed32(&hex_decode(require(&flags, "member-sign")?)?, "member-sign")?;
     let network_id = fixed16(&hex_decode(require(&flags, "network")?)?, "network")?;
 
-    let client_key = match flags.get("client-key") {
-        Some(hex) => {
-            let b = fixed32(&hex_decode(hex)?, "client-key")?;
-            SigningKey::from_bytes(&b)
+    let (request, auth) = match (flags.get("token"), flags.get("renew")) {
+        (Some(_), Some(_)) => return Err("give only one of --token and --renew".to_string()),
+        (None, None) => {
+            return Err("missing --token (first certificate) or --renew (renewal)".to_string())
         }
-        None => SigningKey::generate(&mut UnwrapErr(SysRng)),
-    };
-
-    let credential = yip_ca::rpc::EnrollmentCredential::RenewalCert {
-        existing_cert_bytes: Vec::new(),
-        renewal_signature: [0u8; 64],
+        (Some(token_hex), None) => {
+            let token: yip_ca::policy::BootstrapToken =
+                postcard::from_bytes(&hex_decode(token_hex.trim())?)
+                    .map_err(|e| format!("bad --token: {e}"))?;
+            let mut tags = Vec::new();
+            if let Some(pq_hex) = flags.get("pq-key") {
+                tags.push((yip_membership::cert::TAG_PQ_ENCAPS_KEY, hex_decode(pq_hex)?));
+            }
+            if let Some((octets, prefix)) = token.node_ipv4 {
+                let mut value = octets.to_vec();
+                value.push(prefix);
+                tags.push((yip_membership::cert::TAG_NODE_IPV4, value));
+            }
+            let ttl_secs = match (flags.get("secs"), flags.get("days")) {
+                (Some(secs), _) => secs.parse().map_err(|e| format!("bad --secs: {e}"))?,
+                (None, Some(days)) => days
+                    .parse::<u64>()
+                    .map_err(|e| format!("bad --days: {e}"))?
+                    .checked_mul(SECS_PER_DAY)
+                    .ok_or_else(|| "--days too large".to_string())?,
+                (None, None) => SECS_PER_DAY,
+            };
+            let request = CertRequest {
+                member_pubkey,
+                network_id,
+                tags,
+                ttl_secs,
+            };
+            (request, EnrollAuth::Token(token))
+        }
+        (None, Some(path)) => {
+            let existing = read_cert_file(path)?;
+            if existing.member_pubkey != member_pubkey || existing.network_id != network_id {
+                return Err(format!("{path} is for a different --member or --network"));
+            }
+            (
+                CertRequest::renewal_of(&existing),
+                EnrollAuth::Renewal(existing),
+            )
+        }
     };
 
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-    let cert = rt.block_on(async {
-        yip_ca::enroll::enroll_node(
-            server_addr,
-            &client_key,
-            member_pubkey,
-            member_sign_pubkey,
-            network_id,
-            credential,
-        )
-        .await
-    })?;
+    let cert = rt.block_on(yip_ca::enroll::enroll_node(
+        server_addr,
+        &client_key,
+        request,
+        auth,
+    ))?;
 
     let mut cert_bytes = Vec::new();
     cert.encode(&mut cert_bytes);
@@ -216,6 +262,87 @@ fn cmd_enroll(args: &[String]) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// Reads a certificate written by `enroll --out` (raw bytes) or printed by
+/// `sign-cert` / `enroll` (hex, optionally after `cert_hex=`).
+fn read_cert_file(path: &str) -> Result<Cert, String> {
+    let raw = std::fs::read(path).map_err(|e| format!("failed to read {path}: {e}"))?;
+    let from_hex = std::str::from_utf8(&raw)
+        .ok()
+        .map(|t| t.trim().trim_start_matches("cert_hex=").to_string())
+        .and_then(|t| hex_decode(&t).ok());
+    from_hex
+        .as_deref()
+        .and_then(Cert::decode)
+        .or_else(|| Cert::decode(&raw))
+        .ok_or_else(|| format!("{path} does not hold a certificate"))
+}
+
+// --- issue-token --------------------------------------------------------
+
+fn cmd_issue_token(args: &[String]) -> Result<(), String> {
+    let flags = parse_flags(args)?;
+    let network_id = fixed16(&hex_decode(require(&flags, "network")?)?, "network")?;
+    let node_id = fixed32(&hex_decode(require(&flags, "node")?)?, "node")?;
+    let node_sign_pubkey = fixed32(&hex_decode(require(&flags, "node-sign")?)?, "node-sign")?;
+    let node_ipv4 = match flags.get("node-ipv4") {
+        Some(raw) => {
+            let (ip, prefix) = parse_ipv4_cidr(raw)?;
+            Some((ip.octets(), prefix))
+        }
+        None => None,
+    };
+    let valid_secs: u64 = match flags.get("valid-secs") {
+        Some(v) => v.parse().map_err(|e| format!("bad --valid-secs: {e}"))?,
+        None => SECS_PER_DAY,
+    };
+    let not_after_unix = now_secs()?
+        .checked_add(valid_secs)
+        .ok_or_else(|| "--valid-secs too large".to_string())?;
+    let admin_key = load_ca_private(flags.get("admin-private").map(String::as_str))?;
+
+    let mut token_id = [0u8; 16];
+    rand_core::Rng::fill_bytes(&mut UnwrapErr(SysRng), &mut token_id);
+    let mut token = yip_ca::policy::BootstrapToken {
+        token_id,
+        network_id,
+        node_id,
+        node_sign_pubkey,
+        node_ipv4,
+        not_after_unix,
+        admin_signature: [0u8; 64],
+    };
+    token.sign(&admin_key);
+    let bytes = postcard::to_allocvec(&token).map_err(|e| format!("encode token: {e}"))?;
+    println!("token={}", hex_encode(&bytes));
+    Ok(())
+}
+
+/// `--admin-pubkey` and `--max-ttl` for `serve`, either role.
+fn parse_serve_policy(
+    flags: &BTreeMap<String, String>,
+) -> Result<yip_ca::signer_daemon::SignerPolicy, String> {
+    let max_ttl_secs = match flags.get("max-ttl") {
+        Some(v) => v.parse().map_err(|e| format!("bad --max-ttl: {e}"))?,
+        None => 30 * SECS_PER_DAY,
+    };
+    let admin_provisioning_pubkey = match flags.get("admin-pubkey") {
+        Some(hex) => {
+            let raw = hex.strip_prefix("ca_public=").unwrap_or(hex);
+            let bytes = fixed32(&hex_decode(raw)?, "admin-pubkey")?;
+            Some(
+                ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+                    .map_err(|e| format!("bad --admin-pubkey: {e}"))?,
+            )
+        }
+        None => None,
+    };
+    Ok(yip_ca::signer_daemon::SignerPolicy {
+        max_ttl_secs,
+        admin_provisioning_pubkey,
+        ..Default::default()
+    })
 }
 
 // --- genkey -----------------------------------------------------------
@@ -581,5 +708,38 @@ mod tests {
         assert!(err.contains("exhausted"));
 
         let _ = std::fs::remove_file(&dir);
+    }
+
+    fn flags(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn serve_policy_defaults_to_30_days_and_no_admin_key() {
+        let p = parse_serve_policy(&flags(&[])).unwrap();
+        assert_eq!(p.max_ttl_secs, 30 * 86_400);
+        assert!(p.admin_provisioning_pubkey.is_none());
+    }
+
+    #[test]
+    fn serve_policy_reads_max_ttl_and_admin_key() {
+        let admin = SigningKey::from_bytes(&[2; 32]).verifying_key();
+        let hex = hex_encode(admin.as_bytes());
+        let p = parse_serve_policy(&flags(&[("max-ttl", "3600"), ("admin-pubkey", &hex)])).unwrap();
+        assert_eq!(p.max_ttl_secs, 3_600);
+        assert_eq!(p.admin_provisioning_pubkey, Some(admin));
+        // genkey's `ca_public=` line works as-is.
+        let prefixed = format!("ca_public={hex}");
+        let p = parse_serve_policy(&flags(&[("admin-pubkey", &prefixed)])).unwrap();
+        assert_eq!(p.admin_provisioning_pubkey, Some(admin));
+    }
+
+    #[test]
+    fn serve_policy_rejects_bad_values() {
+        assert!(parse_serve_policy(&flags(&[("max-ttl", "abc")])).is_err());
+        assert!(parse_serve_policy(&flags(&[("admin-pubkey", "abcd")])).is_err());
     }
 }

@@ -10,12 +10,14 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
+use crate::policy::{
+    authorize, now_unix, EnrollmentPolicy, EnrollmentRequest, COORDINATOR_MARGIN_SECS,
+};
 use crate::roast_coordinator::RoastCoordinator;
 use crate::rpc::{
-    verify_enrollment_pop, CaWireMessage, ClientRpcRequest, ClientRpcResponse, QuorumRpcMessage,
-    SignCertRequestPayload,
+    CaWireMessage, ClientRpcRequest, ClientRpcResponse, QuorumRpcMessage, SignCertRequestPayload,
 };
-use crate::signer_daemon::{SignerPolicy, SignerState};
+use crate::signer_daemon::{group_pubkey, SignerPolicy, SignerState};
 use yip_membership::cert::Cert;
 
 /// Reads a length-prefixed postcard message from an async stream.
@@ -75,12 +77,20 @@ pub async fn run_coordinator(
     listener: TcpListener,
     threshold: usize,
     pubkey_package: frost::keys::PublicKeyPackage,
+    policy: SignerPolicy,
 ) -> Result<(), std::io::Error> {
+    // Stricter than the signers' checks, so what the coordinator accepts the
+    // signers accept too, even a moment later.
+    let enrollment_policy = Arc::new(EnrollmentPolicy {
+        margin_secs: COORDINATOR_MARGIN_SECS,
+        ..policy.enrollment_policy(group_pubkey(&pubkey_package))
+    });
     let state = Arc::new(Mutex::new(CoordinatorState::new(threshold, pubkey_package)));
 
     loop {
         let (mut socket, _) = listener.accept().await?;
         let state = Arc::clone(&state);
+        let enrollment_policy = Arc::clone(&enrollment_policy);
 
         tokio::spawn(async move {
             let first_msg: Result<CaWireMessage, _> = read_framed(&mut socket).await;
@@ -112,9 +122,23 @@ pub async fn run_coordinator(
                                         let mut s = state.lock().await;
                                         let _ = s.roast.receive_share(
                                             payload.session_id,
-                                            payload.signer_id,
+                                            signer_id,
                                             payload.signature_share,
                                             payload.replenish_commitment,
+                                        );
+                                    }
+                                    Ok(CaWireMessage::Quorum(QuorumRpcMessage::SignCertReject {
+                                        session_id,
+                                        reason,
+                                        replenish_commitment,
+                                        ..
+                                    })) => {
+                                        let mut s = state.lock().await;
+                                        s.roast.receive_refusal(
+                                            session_id,
+                                            signer_id,
+                                            reason,
+                                            replenish_commitment.map(|b| *b),
                                         );
                                     }
                                     _ => break,
@@ -125,6 +149,7 @@ pub async fn run_coordinator(
 
                     let mut s = state.lock().await;
                     s.signer_txs.remove(&signer_id);
+                    s.roast.signer_disconnected(signer_id);
                 }
                 Ok(CaWireMessage::ClientReq(ClientRpcRequest::GetChallenge)) => {
                     // Handle client enrollment challenge request
@@ -139,6 +164,7 @@ pub async fn run_coordinator(
                     let resp = CaWireMessage::ClientResp(ClientRpcResponse::Challenge {
                         challenge_nonce,
                         expires_at_unix,
+                        max_ttl_secs: enrollment_policy.max_ttl_secs,
                     });
                     if write_framed(&mut socket, &resp).await.is_err() {
                         return;
@@ -159,15 +185,14 @@ pub async fn run_coordinator(
                         return;
                     }
 
-                    if let Err(e) = verify_enrollment_pop(
-                        &payload.pop_signature,
-                        &payload.csr_tbs.member_sign_pubkey,
-                        &challenge_nonce,
-                        &payload.csr_tbs,
-                    ) {
-                        let rej = CaWireMessage::ClientResp(ClientRpcResponse::Rejected {
-                            reason: format!("PoP verification failed: {e}"),
-                        });
+                    let request = EnrollmentRequest {
+                        csr_tbs: &payload.csr_tbs,
+                        credential: &payload.credential,
+                        challenge_nonce: &challenge_nonce,
+                        pop_signature: &payload.pop_signature,
+                    };
+                    if let Err(reason) = authorize(&enrollment_policy, &request, now_unix()) {
+                        let rej = CaWireMessage::ClientResp(ClientRpcResponse::Rejected { reason });
                         let _ = write_framed(&mut socket, &rej).await;
                         return;
                     }
@@ -212,10 +237,15 @@ pub async fn run_coordinator(
 
                         // Wait for ROAST completion (polling shares)
                         let mut final_sig = None;
+                        let mut refusal = None;
                         for _ in 0..200 {
                             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                             let s = state.lock().await;
                             if let Some(session) = s.roast.active_sessions.get(&session_id) {
+                                if let Some(reason) = &session.refusal {
+                                    refusal = Some(reason.clone());
+                                    break;
+                                }
                                 if session.collected_shares.len() >= s.threshold {
                                     if let Ok(sig) = frost::aggregate(
                                         &session.signing_package,
@@ -227,6 +257,18 @@ pub async fn run_coordinator(
                                     }
                                 }
                             }
+                        }
+
+                        // The session is over either way; drop it so sessions
+                        // do not pile up for the coordinator's lifetime.
+                        state.lock().await.roast.end_session(session_id);
+
+                        if let Some(reason) = refusal {
+                            let rej = CaWireMessage::ClientResp(ClientRpcResponse::Rejected {
+                                reason: format!("a signer refused: {reason}"),
+                            });
+                            let _ = write_framed(&mut socket, &rej).await;
+                            return;
                         }
 
                         if let Some(sig) = final_sig {

@@ -1,4 +1,5 @@
 pub mod enroll;
+pub mod policy;
 pub mod roast_coordinator;
 pub mod rpc;
 pub mod serve;

@@ -64,18 +64,12 @@ impl CertTbs {
 /// Authorization proof presented by an enrolling or renewing node.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EnrollmentCredential {
-    /// One-time administrator provisioning token signed by the enrollment auth key.
-    BootstrapToken {
-        token_id: [u8; 16],
-        allowed_node_id: [u8; 32],
-        assigned_ipv4: u32,
-        assigned_ipv6: [u8; 16],
-        allowed_flags: u32,
-        not_after_unix: u64,
-        #[serde(with = "serde_bytes_64")]
-        admin_signature: [u8; 64],
-    },
-    /// Existing valid certificate presented for zero-touch rotation prior to expiry.
+    /// Administrator's permission for a node's first certificate
+    /// (see [`crate::policy::BootstrapToken`]).
+    BootstrapToken(crate::policy::BootstrapToken),
+    /// A still-valid certificate from this CA, for renewing it before it
+    /// expires. `renewal_signature` is the certificate's signing key over
+    /// [`crate::policy::renewal_signing_bytes`].
     RenewalCert {
         existing_cert_bytes: Vec<u8>,
         #[serde(with = "serde_bytes_64")]
@@ -106,6 +100,9 @@ pub enum ClientRpcResponse {
     Challenge {
         challenge_nonce: [u8; 32],
         expires_at_unix: u64,
+        /// Longest certificate lifetime the CA signs, so a renewal can ask
+        /// for no more.
+        max_ttl_secs: u64,
     },
     Enrolled {
         /// Complete serialized `yip_membership::Cert` including the 64-byte FROST signature.
@@ -165,6 +162,10 @@ pub enum QuorumRpcMessage {
         session_id: u128,
         signer_id: frost::Identifier,
         reason: String,
+        /// A fresh commitment replacing the one this request named, when the
+        /// signer discarded that nonce unused; keeps the coordinator's pool
+        /// full however many requests are refused.
+        replenish_commitment: Option<Box<(NonceSlotId, frost::round1::SigningCommitments)>>,
     },
 }
 

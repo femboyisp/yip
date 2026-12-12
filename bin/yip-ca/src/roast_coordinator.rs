@@ -10,6 +10,8 @@ pub struct RoastSession {
     pub participants: BTreeSet<frost::Identifier>,
     pub signing_package: frost::SigningPackage,
     pub collected_shares: BTreeMap<frost::Identifier, frost::round2::SignatureShare>,
+    /// Why a participant refused to sign; the session cannot complete then.
+    pub refusal: Option<String>,
 }
 
 /// ROAST Coordinator (Ruffing et al., CCS 2022) wrapping preprocessed FROST(Ed25519, SHA-512).
@@ -126,6 +128,7 @@ impl RoastCoordinator {
                 participants,
                 signing_package: signing_package.clone(),
                 collected_shares: BTreeMap::new(),
+                refusal: None,
             },
         );
 
@@ -144,7 +147,16 @@ impl RoastCoordinator {
     ) -> Result<Option<frost::Signature>, frost::Error> {
         let session = match self.active_sessions.get_mut(&session_id) {
             Some(s) => s,
-            None => return Ok(None),
+            None => {
+                // The session ended first; keep the signer's pool full.
+                if let Some(rep) = replenish {
+                    self.commitment_queues
+                        .entry(signer_id)
+                        .or_default()
+                        .push_back(rep);
+                }
+                return Ok(None);
+            }
         };
 
         if !session.participants.contains(&signer_id) {
@@ -192,5 +204,59 @@ impl RoastCoordinator {
         }
 
         Ok(None)
+    }
+
+    /// A participant refused to sign session `session_id` (its policy check
+    /// failed, or its nonce was gone). The session is marked refused, and the
+    /// signer goes back to the responsive pool: a refusal is an answer, not a
+    /// fault, and must not take the signer out of the quorum.
+    pub fn receive_refusal(
+        &mut self,
+        session_id: u128,
+        signer_id: frost::Identifier,
+        reason: String,
+        replenish: Option<(NonceSlotId, frost::round1::SigningCommitments)>,
+    ) {
+        if let Some(rep) = replenish {
+            self.commitment_queues
+                .entry(signer_id)
+                .or_default()
+                .push_back(rep);
+        }
+        if let Some(session) = self.active_sessions.get_mut(&session_id) {
+            if session.participants.contains(&signer_id) {
+                session.refusal.get_or_insert(reason);
+            }
+        }
+        self.release(signer_id, session_id);
+    }
+
+    /// Ends session `session_id`: drops it and returns every participant
+    /// still marked busy with it to the pool, so a reply that arrives after
+    /// the client got its answer does not leave its signer stuck.
+    pub fn end_session(&mut self, session_id: u128) {
+        if let Some(session) = self.active_sessions.remove(&session_id) {
+            for id in session.participants {
+                self.release(id, session_id);
+            }
+        }
+    }
+
+    /// Frees `signer_id` if it is busy with `session_id`.
+    fn release(&mut self, signer_id: frost::Identifier, session_id: u128) {
+        if self.signer_to_session.get(&signer_id) == Some(&session_id) {
+            self.signer_to_session.remove(&signer_id);
+            if !self.banished_signers.contains(&signer_id) {
+                self.responsive_signers.insert(signer_id);
+            }
+        }
+    }
+
+    /// A signer's connection closed: forget its state, so it rejoins cleanly
+    /// (with fresh commitments from its new boot epoch) when it reconnects.
+    pub fn signer_disconnected(&mut self, signer_id: frost::Identifier) {
+        self.responsive_signers.remove(&signer_id);
+        self.signer_to_session.remove(&signer_id);
+        self.commitment_queues.remove(&signer_id);
     }
 }

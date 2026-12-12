@@ -73,8 +73,16 @@ yip-ca serve \
   --role coordinator \
   --bind 0.0.0.0:4443 \
   --threshold 2 \
-  --pubkey /etc/yip/ca-shares/pubkey_package.json
+  --pubkey /etc/yip/ca-shares/pubkey_package.json \
+  --admin-pubkey "$ADMIN_PUB" \
+  --max-ttl 2592000
 ```
+
+`ADMIN_PUB` is `ca_public=` from `yip-ca genkey > /etc/yip/ca-admin.key`, run
+once on an administrator machine: that key signs the bootstrap tokens that let
+a node get its first certificate. Without `--admin-pubkey` the CA renews
+certificates but refuses first enrolments. Give every signer the same
+`--admin-pubkey` and `--max-ttl`.
 
 The coordinator will open a TCP socket, wait for signers to connect and register commitment pools, and serve incoming enrollment requests.
 
@@ -91,6 +99,7 @@ yip-ca serve \
   --coordinator 198.51.100.10:4443 \
   --key /etc/yip/ca-shares/signer_1.json \
   --pubkey /etc/yip/ca-shares/pubkey_package.json \
+  --admin-pubkey "$ADMIN_PUB" \
   --max-ttl 2592000
 
 # On Signer Host 2:
@@ -99,6 +108,7 @@ yip-ca serve \
   --coordinator 198.51.100.10:4443 \
   --key /etc/yip/ca-shares/signer_2.json \
   --pubkey /etc/yip/ca-shares/pubkey_package.json \
+  --admin-pubkey "$ADMIN_PUB" \
   --max-ttl 2592000
 
 # On Signer Host 3:
@@ -107,6 +117,7 @@ yip-ca serve \
   --coordinator 198.51.100.10:4443 \
   --key /etc/yip/ca-shares/signer_3.json \
   --pubkey /etc/yip/ca-shares/pubkey_package.json \
+  --admin-pubkey "$ADMIN_PUB" \
   --max-ttl 2592000
 ```
 
@@ -114,7 +125,24 @@ yip-ca serve \
 
 ## 4. Client Enrollment
 
-A new or existing node enrolls via `yip-ca enroll`:
+A new node needs a bootstrap token from the administrator.
+
+On the machine that holds the administrator key, make a bootstrap token for
+the node. The token names the node's public key and its certificate signing
+key (`ca_public=` from the node's `yip-ca genkey`), the network and
+(optionally) its overlay address; it is signed by the administrator key and expires (here
+after an hour):
+```sh
+yip-ca genkey > /etc/yip/ca-admin.key        # once: ca_private= is the admin key, ca_public= goes to --admin-pubkey
+yip-ca issue-token \
+  --network f11a8e0df8fa6352eeb62192de7ece47 \
+  --node "$NODE_PUB" \
+  --node-sign "$SIGN_PUB" \
+  --node-ipv4 10.42.0.7/24 \
+  --valid-secs 3600 < /etc/yip/ca-admin.key
+```
+
+On the node:
 
 ```bash
 # Generate node keys if not already created
@@ -122,16 +150,27 @@ yipd --genkey > /etc/yip/node.key
 yip-ca genkey > /etc/yip/member-sign.key
 
 NODE_PUB=$(grep '^public=' /etc/yip/node.key | cut -d= -f2)
-SIGN_PUB=$(grep '^ca_public=' /etc/yip/member-sign.key | cut -d= -f2)
+SIGN_PUB=$(grep '^ca_public=' /etc/yip/member-sign.key | cut -d= -f2)    # give this to the administrator for the token
+SIGN_PRIV=$(grep '^ca_private=' /etc/yip/member-sign.key | cut -d= -f2)
+TOKEN=...   # the token= value from issue-token
 
 # Request a signed certificate from the threshold quorum
 yip-ca enroll \
   --server 198.51.100.10:4443 \
+  --client-key "$SIGN_PRIV" \
   --member "$NODE_PUB" \
-  --member-sign "$SIGN_PUB" \
   --network f11a8e0df8fa6352eeb62192de7ece47 \
+  --token "$TOKEN" \
   --out /etc/yip/node.cert
 ```
+`--client-key` is the node's certificate signing key (`ca_private=` from the
+node's own `yip-ca genkey`). The certificate carries exactly the token's
+address. Renewal needs no token: `yipd` (or `yip-ca enroll --renew
+/etc/yip/node.cert`) presents the current, still-valid certificate, and the CA
+issues one with the same keys, address and routes (for at most the CA's
+`--max-ttl`). Only certificates the online CA issued renew online, and it
+never grants advertised routes: a certificate with routes comes from
+`yip-ca sign-cert` and is renewed the same way, offline.
 
 ---
 

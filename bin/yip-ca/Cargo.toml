@@ -44,5 +44,9 @@ thiserror = { workspace = true }
 # not a determinism-risking substitute.
 getrandom = { version = "0.4", features = ["sys_rng"] }
 
+[dev-dependencies]
+# Only to check that PQ_KEY_LENS matches the KEM yipd actually uses.
+yip-crypto = { workspace = true }
+
 [lints]
 workspace = true
