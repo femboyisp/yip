@@ -590,8 +590,18 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
             config.control_sign_private,
         ) {
             let sign_key = ed25519_dalek::SigningKey::from_bytes(&sign_priv);
+            let opts = crate::ctrl_client::CtrlOptions {
+                ca_file: config.control_ca.clone(),
+                insecure: config.control_insecure,
+            };
             match crate::ctrl_client::CtrlSyncClient::start(
-                url, mesh_id, node_id, sign_key, 0, None,
+                &url,
+                &opts,
+                mesh_id,
+                node_id,
+                sign_key,
+                0,
+                config.control_endpoint.clone(),
             ) {
                 Ok(client) => manager.set_ctrl_sync(Some(client)),
                 Err(e) => eprintln!("yipd: failed to start ctrl sync client: {e}"),

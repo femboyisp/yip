@@ -9,7 +9,6 @@
 //! bounded exponential backoff (1 s -> 30 s).
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -27,48 +26,8 @@ const SYNC_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum HTTP response body or single NDJSON frame accepted from `yip-ctrl` (16 MiB).
 const MAX_CTRL_BODY_BYTES: usize = 16 * 1024 * 1024;
 
-/// Parsed controller HTTP endpoint.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CtrlEndpoint {
-    pub host_port: String,
-    pub host_header: String,
-    pub base_path: String,
-}
-
-/// Parses a controller URL (`http://host:port[/prefix]` or bare `host:port`).
-pub fn parse_ctrl_url(raw: &str) -> Result<CtrlEndpoint, String> {
-    let trimmed = raw.trim();
-    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
-        r
-    } else if trimmed.starts_with("https://") {
-        return Err(
-            "https:// direct TLS requires a local TLS terminator or http:// upstream; \
-             use http://host:port"
-                .into(),
-        );
-    } else {
-        trimmed
-    };
-    let rest = rest.trim_end_matches('/');
-    let (authority, base_path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
-        None => (rest, String::new()),
-    };
-    if authority.is_empty() {
-        return Err(format!("invalid control URL '{raw}': missing host"));
-    }
-    let host_port =
-        if authority.contains(':') && (!authority.starts_with('[') || authority.contains("]:")) {
-            authority.to_string()
-        } else {
-            format!("{authority}:80")
-        };
-    Ok(CtrlEndpoint {
-        host_port,
-        host_header: authority.to_string(),
-        base_path,
-    })
-}
+pub use crate::ctrl_conn::{parse_ctrl_url, CtrlEndpoint, CtrlOptions};
+use crate::ctrl_conn::{read_line_bounded, read_response_head};
 
 fn now_unix() -> u64 {
     SystemTime::now()
@@ -98,10 +57,7 @@ fn http_request(
     auth: Option<&str>,
     body: &[u8],
 ) -> Result<(u16, Vec<u8>), String> {
-    let mut stream =
-        TcpStream::connect(&ep.host_port).map_err(|e| format!("connect {}: {e}", ep.host_port))?;
-    let _ = stream.set_read_timeout(Some(HTTP_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
+    let mut stream = ep.connect(HTTP_TIMEOUT)?;
     let full_target = format!("{}{}", ep.base_path, path_and_query);
 
     let mut req = format!(
@@ -124,44 +80,46 @@ fn http_request(
         .map_err(|e| format!("write request: {e}"))?;
 
     let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .map_err(|e| format!("read status: {e}"))?;
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .ok_or_else(|| format!("malformed HTTP status line: {status_line}"))?
-        .parse()
-        .map_err(|_| format!("invalid HTTP status code: {status_line}"))?;
-
-    let mut content_len = 0usize;
-    loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("read header: {e}"))?;
-        if n == 0 || line.trim_end_matches(['\r', '\n']).is_empty() {
-            break;
+    let head = read_response_head(&mut reader)?;
+    let resp_body = match head.header("content-length") {
+        Some(v) => {
+            let len = parse_content_length(v)?;
+            let mut buf = vec![0u8; len];
+            reader
+                .read_exact(&mut buf)
+                .map_err(|e| format!("read body: {e}"))?;
+            buf
         }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
+        // `Connection: close` without a length: read to EOF, bounded.
+        None => {
+            let mut buf = Vec::new();
+            reader
+                .take(MAX_CTRL_BODY_BYTES as u64 + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("read body: {e}"))?;
+            if buf.len() > MAX_CTRL_BODY_BYTES {
+                return Err(format!(
+                    "controller response body exceeds {MAX_CTRL_BODY_BYTES} bytes"
+                ));
             }
+            buf
         }
-    }
-    if content_len > MAX_CTRL_BODY_BYTES {
+    };
+    Ok((head.status, resp_body))
+}
+
+/// Parses a `Content-Length`, refusing junk and anything over the body cap.
+fn parse_content_length(v: &str) -> Result<usize, String> {
+    let len: usize = v
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid Content-Length '{v}'"))?;
+    if len > MAX_CTRL_BODY_BYTES {
         return Err(format!(
-            "controller response body too large ({content_len} > {MAX_CTRL_BODY_BYTES})"
+            "controller response body too large ({len} > {MAX_CTRL_BODY_BYTES})"
         ));
     }
-    let mut resp_body = vec![0u8; content_len];
-    if content_len > 0 {
-        reader
-            .read_exact(&mut resp_body)
-            .map_err(|e| format!("read body: {e}"))?;
-    }
-    Ok((status, resp_body))
+    Ok(len)
 }
 
 fn send_heartbeat(
@@ -181,28 +139,41 @@ fn send_heartbeat(
     let _ = http_request(ep, "POST", &hb_path, Some(&hb_auth), &hb_body);
 }
 
-/// Enrols this node with `yip-ctrl` using `ticket`.
+/// What a node sends to enrol with `yip-ctrl`.
+pub struct EnrollParams<'a> {
+    pub control_url: &'a str,
+    pub opts: &'a CtrlOptions,
+    pub ticket: &'a str,
+    pub public_key: [u8; 32],
+    pub sign_key: &'a SigningKey,
+    pub pq_public_key: Option<&'a [u8]>,
+    /// UDP endpoint to advertise (`ip:port`); `None` lets the controller use
+    /// the address it sees the request come from.
+    pub endpoint: Option<String>,
+    pub name: Option<String>,
+    /// The CA keys this node trusts, from its own configuration
+    /// (`ca_public=`). The controller's list is never trusted.
+    pub pinned_ca: &'a [[u8; 32]],
+}
+
+/// Enrols this node with `yip-ctrl`.
 ///
 /// If the controller responds with `ca_addr` + `bootstrap_token_hex`, obtains a
 /// FROST-signed `yip_membership::Cert` directly from `yip-ca` (the controller
-/// never holds the CA signing key) and uploads it to `yip-ctrl`.
+/// never holds the CA signing key), verifies it against `pinned_ca`, and
+/// uploads it to `yip-ctrl`. A CA-backed mesh needs `pinned_ca`: a node that
+/// took the controller's CA keys would trust whoever controls the controller.
 pub fn enroll_with_controller(
-    control_url: &str,
-    ticket: &str,
-    public_key: [u8; 32],
-    sign_key: &SigningKey,
-    pq_public_key: Option<&[u8]>,
-    endpoint: Option<String>,
-    name: Option<String>,
+    p: &EnrollParams<'_>,
 ) -> Result<(CtrlEnrollResponse, Option<yip_membership::Cert>), String> {
-    let ep = parse_ctrl_url(control_url)?;
+    let ep = parse_ctrl_url(p.control_url, p.opts)?;
     let req = CtrlEnrollRequest {
-        ticket: ticket.to_string(),
-        public_key: crate::config::hex_encode(&public_key),
-        sign_pubkey: crate::config::hex_encode(&sign_key.verifying_key().to_bytes()),
-        pq_public_key: pq_public_key.map(crate::config::hex_encode),
-        endpoint,
-        name,
+        ticket: p.ticket.to_string(),
+        public_key: crate::config::hex_encode(&p.public_key),
+        sign_pubkey: crate::config::hex_encode(&p.sign_key.verifying_key().to_bytes()),
+        pq_public_key: p.pq_public_key.map(crate::config::hex_encode),
+        endpoint: p.endpoint.clone(),
+        name: p.name.clone(),
     };
     let body = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
     let (status, resp_bytes) = http_request(&ep, "POST", "/v1/enroll", None, &body)?;
@@ -218,17 +189,20 @@ pub fn enroll_with_controller(
     // Optional yip-ca handoff when the mesh is CA-backed.
     let mut issued_cert = None;
     if let (Some(ca_addr_str), Some(bs_hex)) = (&resp.ca_addr, &resp.bootstrap_token_hex) {
+        if p.pinned_ca.is_empty() {
+            return Err(
+                "the controller's mesh is CA-backed, but this node pins no CA key: \
+                 set ca_public=<hex> (from your CA operator, not the controller) and retry"
+                    .into(),
+            );
+        }
         let ca_addr: std::net::SocketAddr = ca_addr_str
             .parse()
             .map_err(|e| format!("invalid ca_addr '{ca_addr_str}': {e}"))?;
         let bs_bytes = decode_hex_bytes(bs_hex)?;
         let bs_token: yip_ca::policy::BootstrapToken = serde_json::from_slice(&bs_bytes)
             .map_err(|e| format!("decode bootstrap token: {e}"))?;
-        let ca_pks: Vec<[u8; 32]> = resp
-            .ca_pubkeys
-            .iter()
-            .filter_map(|h| crate::config::hex_to_32(h).ok())
-            .collect();
+        let tags = token_cert_tags(&bs_token, p.pq_public_key);
         let net_id = bs_token.network_id;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -236,15 +210,15 @@ pub fn enroll_with_controller(
             .map_err(|e| format!("build tokio runtime for yip-ca enroll: {e}"))?;
         let cert = rt.block_on(yip_ca::enroll::enroll_node_for_ca(
             ca_addr,
-            sign_key,
+            p.sign_key,
             yip_ca::enroll::CertRequest {
-                member_pubkey: public_key,
+                member_pubkey: p.public_key,
                 network_id: net_id,
-                tags: Vec::new(),
+                tags,
                 ttl_secs: 7 * 86_400,
             },
             yip_ca::enroll::EnrollAuth::Token(bs_token),
-            &ca_pks,
+            p.pinned_ca,
         ))?;
 
         let mut cert_bytes = Vec::new();
@@ -255,7 +229,13 @@ pub fn enroll_with_controller(
         .map_err(|e| e.to_string())?;
         let path = format!("/v1/meshes/{}/cert", resp.mesh_id);
         let full_target = format!("{}{}", ep.base_path, path);
-        let auth = sign_auth(&resp.node_id, sign_key, "POST", &full_target, &upload_body);
+        let auth = sign_auth(
+            &resp.node_id,
+            p.sign_key,
+            "POST",
+            &full_target,
+            &upload_body,
+        );
         let (ust, uresp) = http_request(&ep, "POST", &path, Some(&auth), &upload_body)?;
         if ust != 200 {
             return Err(format!(
@@ -267,6 +247,25 @@ pub fn enroll_with_controller(
     }
 
     Ok((resp, issued_cert))
+}
+
+/// The tags a token-enrolled certificate carries: the token's IPv4 address
+/// (which peers then route to this node) and the node's post-quantum key.
+fn token_cert_tags(
+    token: &yip_ca::policy::BootstrapToken,
+    pq_public_key: Option<&[u8]>,
+) -> Vec<(u8, Vec<u8>)> {
+    let mut tags = Vec::new();
+    if let Some(pq) = pq_public_key {
+        tags.push((yip_membership::TAG_PQ_ENCAPS_KEY, pq.to_vec()));
+    }
+    if let Some((o, prefix)) = token.node_ipv4 {
+        tags.push((
+            yip_membership::TAG_NODE_IPV4,
+            vec![o[0], o[1], o[2], o[3], prefix],
+        ));
+    }
+    tags
 }
 
 fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
@@ -311,14 +310,15 @@ impl Drop for CtrlSyncClient {
 impl CtrlSyncClient {
     /// Spawns the unpinned background sync thread resuming from `initial_rev`.
     pub fn start(
-        control_url: String,
+        control_url: &str,
+        opts: &CtrlOptions,
         mesh_id: String,
         node_id: String,
         sign_key: SigningKey,
         initial_rev: u64,
         advertised_endpoint: Option<String>,
     ) -> Result<Self, String> {
-        let ep = parse_ctrl_url(&control_url)?;
+        let ep = parse_ctrl_url(control_url, opts)?;
         let (tx, rx) = mpsc::channel();
         let last_rev = Arc::new(AtomicU64::new(initial_rev));
         let stop = Arc::new(AtomicBool::new(false));
@@ -394,8 +394,11 @@ fn sync_loop(
             &stop,
             &tx,
         ) {
+            // The server ended the stream cleanly: reconnect after the
+            // minimum wait, never in a tight loop.
             Ok(()) => {
                 backoff_ms = MIN_RECONNECT_MS;
+                sleep_unless_stopped(&stop, MIN_RECONNECT_MS);
             }
             Err(e) => {
                 if stop.load(Ordering::Relaxed) {
@@ -405,15 +408,18 @@ fn sync_loop(
                     "yipd: ctrl sync disconnected (retrying in {} ms): {e}",
                     backoff_ms
                 );
-                let sleep_step = Duration::from_millis(100);
-                let mut slept = 0u64;
-                while slept < backoff_ms && !stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(sleep_step);
-                    slept += 100;
-                }
+                sleep_unless_stopped(&stop, backoff_ms);
                 backoff_ms = (backoff_ms * 2).min(MAX_RECONNECT_MS);
             }
         }
+    }
+}
+
+fn sleep_unless_stopped(stop: &AtomicBool, ms: u64) {
+    let mut slept = 0u64;
+    while slept < ms && !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(100));
+        slept += 100;
     }
 }
 
@@ -431,16 +437,15 @@ where
 {
     let mut line_buf: Vec<u8> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
-        let mut size_line = String::new();
-        let n = reader
-            .read_line(&mut size_line)
-            .map_err(|e| format!("read chunk size: {e}"))?;
-        if n == 0 {
-            return Err("sync stream closed by server".into());
-        }
+        let size_line = read_line_bounded(reader)
+            .map_err(|e| format!("read chunk size: {e}"))?
+            .ok_or_else(|| "sync stream closed by server".to_string())?;
         let size_str = size_line.trim().split(';').next().unwrap_or("").trim();
         if size_str.is_empty() {
             continue;
+        }
+        if size_str.len() > 8 {
+            return Err(format!("chunk size '{size_str}' is too long"));
         }
         let chunk_len = usize::from_str_radix(size_str, 16)
             .map_err(|e| format!("invalid chunk size '{size_str}': {e}"))?;
@@ -464,9 +469,14 @@ where
         reader
             .read_exact(&mut line_buf[start..])
             .map_err(|e| format!("read chunk body: {e}"))?;
-        // Consume trailing CRLF after chunk data.
+        // Each chunk's data ends with CRLF.
         let mut crlf = [0u8; 2];
-        let _ = reader.read_exact(&mut crlf);
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|e| format!("read chunk end: {e}"))?;
+        if &crlf != b"\r\n" {
+            return Err("malformed chunk: data not followed by CRLF".into());
+        }
 
         while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = line_buf.drain(..=nl).collect();
@@ -495,10 +505,7 @@ fn stream_sync_once(
     stop: &Arc<AtomicBool>,
     tx: &mpsc::Sender<NetmapDelta>,
 ) -> Result<(), String> {
-    let mut stream =
-        TcpStream::connect(&ep.host_port).map_err(|e| format!("connect {}: {e}", ep.host_port))?;
-    let _ = stream.set_read_timeout(Some(SYNC_READ_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
+    let mut stream = ep.connect(HTTP_TIMEOUT)?;
 
     let path = format!("/v1/meshes/{mesh_id}/sync?since={since_rev}");
     let full_target = format!("{}{}", ep.base_path, path);
@@ -513,23 +520,18 @@ fn stream_sync_once(
         .write_all(req.as_bytes())
         .and_then(|_| stream.flush())
         .map_err(|e| format!("write sync request: {e}"))?;
+    stream.set_read_timeout(SYNC_READ_TIMEOUT);
 
     let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .map_err(|e| format!("read sync status: {e}"))?;
-    if !status_line.contains(" 200 ") {
-        return Err(format!("sync HTTP error: {}", status_line.trim()));
+    let head = read_response_head(&mut reader).map_err(|e| format!("sync response: {e}"))?;
+    if head.status != 200 {
+        return Err(format!("sync HTTP error: {}", head.status));
     }
-    loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("read sync header: {e}"))?;
-        if n == 0 || line.trim_end_matches(['\r', '\n']).is_empty() {
-            break;
-        }
+    if !head
+        .header("transfer-encoding")
+        .is_some_and(|v| v.eq_ignore_ascii_case("chunked"))
+    {
+        return Err("sync response is not chunked".into());
     }
 
     // Read HTTP/1.1 chunked NDJSON frames until EOF or stop.
@@ -551,17 +553,116 @@ fn stream_sync_once(
 mod tests {
     use super::*;
 
+    fn read_all(wire: &[u8]) -> Result<Vec<NetmapDelta>, String> {
+        let mut cursor = std::io::Cursor::new(wire.to_vec());
+        let stop = AtomicBool::new(false);
+        let mut got = Vec::new();
+        read_chunked_ndjson(&mut cursor, &stop, |d| {
+            got.push(d);
+            true
+        })
+        .map(|()| got)
+    }
+
     #[test]
-    fn parse_ctrl_url_handles_http_ports_and_paths() {
-        let ep = parse_ctrl_url("http://127.0.0.1:8080").unwrap();
-        assert_eq!(ep.host_port, "127.0.0.1:8080");
-        assert_eq!(ep.base_path, "");
+    fn chunk_framing_is_checked_and_bounded() {
+        // Missing CRLF after the data.
+        let err = read_all(b"3\r\n{}\nXX0\r\n\r\n").unwrap_err();
+        assert!(err.contains("CRLF"), "{err}");
+        // A size line longer than 8 hex digits, even with leading zeros.
+        let err = read_all(b"000000003\r\n{}\n\r\n").unwrap_err();
+        assert!(err.contains("too long"), "{err}");
+        // A size over the frame cap is refused before any allocation.
+        let err = read_all(b"ffffffff\r\n").unwrap_err();
+        assert!(err.contains("byte limit"), "{err}");
+        // An unterminated, endless size line.
+        let mut endless = vec![b'1'; crate::ctrl_conn::MAX_LINE_BYTES + 10];
+        endless.extend_from_slice(b"\r\n");
+        let err = read_all(&endless).unwrap_err();
+        assert!(err.contains("longer than"), "{err}");
+        // A stream that ends without the terminal chunk is an error.
+        assert!(read_all(b"").is_err());
+    }
 
-        let ep2 = parse_ctrl_url("http://ctrl.example.com/api/").unwrap();
-        assert_eq!(ep2.host_port, "ctrl.example.com:80");
-        assert_eq!(ep2.base_path, "/api");
+    /// Serves one HTTPS request with a certificate for `localhost`.
+    fn one_shot_tls_server(
+        key: rcgen::KeyPair,
+        cert: rcgen::Certificate,
+    ) -> (u16, std::thread::JoinHandle<()>) {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert.der().to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .unwrap();
+        let cfg = Arc::new(cfg);
+        let h = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let conn = rustls::ServerConnection::new(cfg).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            let mut reader = BufReader::new(&mut tls);
+            // Read the request head; the client's failed handshake ends it.
+            while let Ok(Some(line)) = read_line_bounded(&mut reader) {
+                if line.is_empty() {
+                    let _ = reader
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                    let _ = reader.get_mut().flush();
+                    break;
+                }
+            }
+        });
+        (port, h)
+    }
 
-        assert!(parse_ctrl_url("http://").is_err());
+    #[test]
+    fn https_verifies_the_controller_against_the_pinned_ca() {
+        use crate::ctrl_conn::test_support;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let ca = test_support::file("pinned.pem", &test_support::pem(cert.der()));
+        let (port, h) = one_shot_tls_server(key, cert);
+        let opts = CtrlOptions {
+            ca_file: Some(ca.clone()),
+            insecure: false,
+        };
+        let ep = parse_ctrl_url(&format!("https://localhost:{port}"), &opts).unwrap();
+        let (status, body) = http_request(&ep, "GET", "/healthz", None, b"").unwrap();
+        assert_eq!((status, body.as_slice()), (200, &b"ok"[..]));
+        h.join().unwrap();
+
+        // A controller whose certificate the pinned CA did not sign is refused.
+        let other_key = rcgen::KeyPair::generate().unwrap();
+        let other = rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .self_signed(&other_key)
+            .unwrap();
+        let (port, h) = one_shot_tls_server(other_key, other);
+        let ep = parse_ctrl_url(&format!("https://localhost:{port}"), &opts).unwrap();
+        let err = http_request(&ep, "GET", "/healthz", None, b"").unwrap_err();
+        assert!(err.to_lowercase().contains("certificate"), "{err}");
+        h.join().unwrap();
+        let _ = std::fs::remove_file(ca);
+    }
+
+    #[test]
+    fn content_length_is_parsed_strictly() {
+        assert_eq!(parse_content_length(" 42 ").unwrap(), 42);
+        assert_eq!(
+            parse_content_length(&MAX_CTRL_BODY_BYTES.to_string()).unwrap(),
+            MAX_CTRL_BODY_BYTES
+        );
+        assert!(parse_content_length(&(MAX_CTRL_BODY_BYTES + 1).to_string()).is_err());
+        assert!(parse_content_length("ffffffffff").is_err());
+        assert!(parse_content_length("-1").is_err());
     }
 
     #[test]

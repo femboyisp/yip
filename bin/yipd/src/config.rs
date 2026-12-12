@@ -320,6 +320,34 @@ pub struct Config {
     pub control_node_id: Option<String>,
     /// Ed25519 signing private key used to authenticate `YipSig` requests to `yip-ctrl`.
     pub control_sign_private: Option<[u8; 32]>,
+    /// PEM CA bundle trusted for an `https://` controller (`control_ca=`).
+    pub control_ca: Option<std::path::PathBuf>,
+    /// Allow plain `http://` to a controller that is not loopback (`control_insecure=`).
+    pub control_insecure: bool,
+    /// UDP endpoint advertised to the controller (`control_endpoint=ip:port`).
+    pub control_endpoint: Option<String>,
+    /// Where the controller enrolment is kept (`control_state=`): identity,
+    /// certificate and the last network map, so later starts skip enrolment
+    /// and run while the controller is down.
+    pub control_state: Option<std::path::PathBuf>,
+    /// Accept routes from the controller that cover `0.0.0.0/0` or `::/0`
+    /// (exit nodes) (`control_allow_exit=`).
+    pub control_allow_exit: bool,
+}
+
+fn unquote(val: &str) -> &str {
+    val.trim().trim_matches(|c| c == '"' || c == '\'').trim()
+}
+
+fn parse_bool_key(key: &str, val: &str) -> io::Result<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid boolean value for {key}: {other}"),
+        )),
+    }
 }
 
 /// Parse an IPv4 CIDR string (`10.99.0.1/24` or `10.99.0.1`, defaulting to `/32`).
@@ -969,6 +997,11 @@ impl Config {
         > = std::collections::HashMap::new();
         let mut control_url: Option<String> = None;
         let mut control_ticket: Option<String> = None;
+        let mut control_ca: Option<std::path::PathBuf> = None;
+        let mut control_insecure = false;
+        let mut control_endpoint: Option<String> = None;
+        let mut control_state: Option<std::path::PathBuf> = None;
+        let mut control_allow_exit = false;
 
         for line in text.lines() {
             let line = line.trim();
@@ -1463,6 +1496,34 @@ impl Config {
                         control_ticket = Some(clean.to_string());
                     }
                 }
+                "control_ca" => {
+                    let clean = unquote(val);
+                    if !clean.is_empty() {
+                        control_ca = Some(std::path::PathBuf::from(clean));
+                    }
+                }
+                "control_state" => {
+                    let clean = unquote(val);
+                    if !clean.is_empty() {
+                        control_state = Some(std::path::PathBuf::from(clean));
+                    }
+                }
+                "control_endpoint" => {
+                    let clean = unquote(val);
+                    if !clean.is_empty() {
+                        clean.parse::<std::net::SocketAddr>().map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid control_endpoint '{clean}': {e}"),
+                            )
+                        })?;
+                        control_endpoint = Some(clean.to_string());
+                    }
+                }
+                "control_insecure" => control_insecure = parse_bool_key("control_insecure", val)?,
+                "control_allow_exit" => {
+                    control_allow_exit = parse_bool_key("control_allow_exit", val)?
+                }
                 "allowed_ips_v6" => {
                     let parsed = parse_ipv6_cidr_list(val)?;
                     if in_peer_block || cur_pk.is_some() {
@@ -1794,6 +1855,11 @@ impl Config {
             control_mesh_id: None,
             control_node_id: None,
             control_sign_private: None,
+            control_ca,
+            control_insecure,
+            control_endpoint,
+            control_state,
+            control_allow_exit,
         })
     }
 }

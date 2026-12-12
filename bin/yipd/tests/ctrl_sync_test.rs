@@ -11,7 +11,7 @@ use yip_ctrl::http::{serve_http, CtrlServerState};
 use yip_ctrl::presence::PresenceHub;
 use yip_ctrl::store::StoreHandle;
 use yip_proto::ctrl::{CreateMeshRequest, CreateTicketRequest};
-use yipd::ctrl_client::{enroll_with_controller, CtrlSyncClient};
+use yipd::ctrl_client::{enroll_with_controller, CtrlOptions, CtrlSyncClient, EnrollParams};
 use yipd::mode::TunnelMode;
 use yipd::peer_manager::PeerManager;
 
@@ -75,28 +75,32 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
     // 3. Enrol Node A and Node B.
     let kp_a = yip_crypto::generate_keypair();
     let sk_a = SigningKey::from_bytes(&[0x11; 32]);
-    let (enr_a, _) = enroll_with_controller(
-        &ctrl_url,
-        &ticket.ticket,
-        kp_a.public,
-        &sk_a,
-        None,
-        Some("127.0.0.1:41001".into()),
-        Some("node-a".into()),
-    )
+    let (enr_a, _) = enroll_with_controller(&EnrollParams {
+        control_url: &ctrl_url,
+        opts: &CtrlOptions::default(),
+        ticket: &ticket.ticket,
+        public_key: kp_a.public,
+        sign_key: &sk_a,
+        pq_public_key: None,
+        endpoint: Some("127.0.0.1:41001".into()),
+        name: Some("node-a".into()),
+        pinned_ca: &[],
+    })
     .expect("enrol A");
 
     let kp_b = yip_crypto::generate_keypair();
     let sk_b = SigningKey::from_bytes(&[0x22; 32]);
-    let (_enr_b, _) = enroll_with_controller(
-        &ctrl_url,
-        &ticket.ticket,
-        kp_b.public,
-        &sk_b,
-        None,
-        Some("127.0.0.1:41002".into()),
-        Some("node-b".into()),
-    )
+    let (_enr_b, _) = enroll_with_controller(&EnrollParams {
+        control_url: &ctrl_url,
+        opts: &CtrlOptions::default(),
+        ticket: &ticket.ticket,
+        public_key: kp_b.public,
+        sign_key: &sk_b,
+        pq_public_key: None,
+        endpoint: Some("127.0.0.1:41002".into()),
+        name: Some("node-b".into()),
+        pinned_ca: &[],
+    })
     .expect("enrol B");
 
     // 4. Attach CtrlSyncClient to Node A's PeerManager and verify Node B arrives live.
@@ -110,7 +114,8 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
         false,
     );
     let sync_client = CtrlSyncClient::start(
-        ctrl_url.clone(),
+        &ctrl_url,
+        &CtrlOptions::default(),
         mesh.mesh_id.clone(),
         enr_a.node_id.clone(),
         sk_a,
@@ -160,15 +165,17 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
 
     let kp_c = yip_crypto::generate_keypair();
     let sk_c = SigningKey::from_bytes(&[0x33; 32]);
-    let (_enr_c, _) = enroll_with_controller(
-        &ctrl_url,
-        &ticket.ticket,
-        kp_c.public,
-        &sk_c,
-        None,
-        Some("127.0.0.1:41003".into()),
-        Some("node-c".into()),
-    )
+    let (_enr_c, _) = enroll_with_controller(&EnrollParams {
+        control_url: &ctrl_url,
+        opts: &CtrlOptions::default(),
+        ticket: &ticket.ticket,
+        public_key: kp_c.public,
+        sign_key: &sk_c,
+        pq_public_key: None,
+        endpoint: Some("127.0.0.1:41003".into()),
+        name: Some("node-c".into()),
+        pinned_ca: &[],
+    })
     .expect("enrol C after restart");
 
     let deadline = Instant::now() + Duration::from_secs(6);

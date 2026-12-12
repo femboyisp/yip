@@ -1306,13 +1306,6 @@ fn wire_ctrl_enrollment(
         {
             config.threshold_ca_server = Some(ca_addr);
         }
-        for hex in &enrolled.ca_pubkeys {
-            if let Ok(pk) = config::hex_to_32(hex) {
-                if !config.ca_public.contains(&pk) {
-                    config.ca_public.push(pk);
-                }
-            }
-        }
     }
     eprintln!(
         "yipd: enrolled with controller (mesh={}, node={}, ipv4={:?}, ipv6={}, rev={})",
@@ -1479,16 +1472,20 @@ fn main() -> std::io::Result<()> {
                 .map_err(|e| std::io::Error::other(format!("os rng failed: {e}")))?;
             let sign_key = ed25519_dalek::SigningKey::from_bytes(&sign_priv);
 
-            let (enrolled, cert) = yipd::ctrl_client::enroll_with_controller(
-                &url,
-                &ticket,
-                kp.public,
-                &sign_key,
-                Some(pq_ek.as_bytes()),
-                None,
-                name,
-            )
-            .map_err(std::io::Error::other)?;
+            let opts = yipd::ctrl_client::CtrlOptions::default();
+            let (enrolled, cert) =
+                yipd::ctrl_client::enroll_with_controller(&yipd::ctrl_client::EnrollParams {
+                    control_url: &url,
+                    opts: &opts,
+                    ticket: &ticket,
+                    public_key: kp.public,
+                    sign_key: &sign_key,
+                    pq_public_key: Some(pq_ek.as_bytes()),
+                    endpoint: None,
+                    name,
+                    pinned_ca: &[],
+                })
+                .map_err(std::io::Error::other)?;
 
             let mut cfg_text = format!(
                 "device={device}\nlisten={listen}\nlocal_private={}\nlocal_public={}\ncontrol_url={url}\ncontrol_ticket={ticket}\n",
@@ -1596,14 +1593,22 @@ fn main() -> std::io::Result<()> {
                         }
                     };
                     let sign_key = ed25519_dalek::SigningKey::from_bytes(&sign_priv);
+                    let opts = yipd::ctrl_client::CtrlOptions {
+                        ca_file: config.control_ca.clone(),
+                        insecure: config.control_insecure,
+                    };
                     let (enrolled, cert) = yipd::ctrl_client::enroll_with_controller(
-                        &url,
-                        &ticket,
-                        config.local_public,
-                        &sign_key,
-                        Some(pq_ek.as_bytes()),
-                        None,
-                        None,
+                        &yipd::ctrl_client::EnrollParams {
+                            control_url: &url,
+                            opts: &opts,
+                            ticket: &ticket,
+                            public_key: config.local_public,
+                            sign_key: &sign_key,
+                            pq_public_key: Some(pq_ek.as_bytes()),
+                            endpoint: config.control_endpoint.clone(),
+                            name: None,
+                            pinned_ca: &config.ca_public,
+                        },
                     )
                     .map_err(std::io::Error::other)?;
                     wire_ctrl_enrollment(&mut config, enrolled, cert, sign_priv);
