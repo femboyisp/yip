@@ -120,6 +120,9 @@ in
           RuntimeDirectory = "yipd";
           RuntimeDirectoryMode = "0755";
           ConfigurationDirectory = "yip";
+          # ProtectSystem = "strict" leaves /etc/yip read-only; yipd saves a
+          # renewed certificate over its cert= file there.
+          ReadWritePaths = [ "/etc/yip" ];
         };
       };
     })

@@ -350,6 +350,8 @@ fn run_cert_renew(socket: &std::path::Path, json: bool) -> std::io::Result<()> {
             return Ok(());
         }
         ControlResponse::CertRenew { .. } => {}
+        // An automatic renewal is running: follow that one.
+        ControlResponse::Err { error, .. } if error.contains("already in progress") => {}
         ControlResponse::Err { error, .. } => {
             if json {
                 println!("{}", serde_json::to_string_pretty(&resp).unwrap());

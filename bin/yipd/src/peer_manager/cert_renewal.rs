@@ -36,6 +36,11 @@ pub(crate) struct CertRenewal {
     pub(crate) renewals: u64,
     /// Why the last renewed certificate could not be saved, if it could not.
     pub(crate) last_save_error: Option<String>,
+    /// The longest certificate lifetime this node has held since it
+    /// started; each renewal asks for it. Deriving it from the current
+    /// cert alone would let one short issue (a forged challenge limit, or a
+    /// lowered `--max-ttl` raised again later) shorten every later one.
+    pub(crate) lifetime_secs: u64,
 }
 
 impl CertRenewal {
@@ -60,11 +65,14 @@ impl CertRenewal {
         if self.in_flight.is_some() {
             return Err("a renewal is already in progress".into());
         }
+        let lifetime = own_cert.not_after.saturating_sub(own_cert.not_before);
+        self.lifetime_secs = self.lifetime_secs.max(lifetime).max(1);
+        let ttl_secs = self.lifetime_secs;
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("yipd-cert-renew".into())
             .spawn(move || {
-                let _ = tx.send(renew(ca, &signing_key, own_cert));
+                let _ = tx.send(renew(ca, &signing_key, own_cert, ttl_secs));
             })
             .map_err(|e| format!("cannot start the renewal thread: {e}"))?;
         self.in_flight = Some(rx);
@@ -130,14 +138,15 @@ pub(crate) fn backoff_ms(failures: u32, jitter_permille: u64) -> u64 {
 }
 
 /// One renewal round trip, on the calling (renewal) thread.
-fn renew(ca: SocketAddr, signing_key: &SigningKey, own_cert: Cert) -> RenewalResult {
+fn renew(ca: SocketAddr, signing_key: &SigningKey, own_cert: Cert, ttl_secs: u64) -> RenewalResult {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("cannot build the renewal runtime: {e}"))?;
-    // A renewal asks for exactly what the current cert holds (keys,
-    // network, tags, lifetime) and proves it holds that cert's key.
-    let request = yip_ca::enroll::CertRequest::renewal_of(&own_cert);
+    // A renewal asks for what the current cert holds (keys, network, tags)
+    // for `ttl_secs`, and proves it holds that cert's key.
+    let mut request = yip_ca::enroll::CertRequest::renewal_of(&own_cert);
+    request.ttl_secs = ttl_secs;
     rt.block_on(async {
         tokio::time::timeout(
             RENEWAL_TIMEOUT,
@@ -163,12 +172,16 @@ fn renew(ca: SocketAddr, signing_key: &SigningKey, own_cert: Cert) -> RenewalRes
 /// and renamed over it, so a crash leaves the old certificate or the new
 /// one, never a torn file. Mode 0600 on Unix.
 pub(crate) fn save_cert(path: &Path, cert: &Cert) -> io::Result<()> {
+    // Write through a symlinked `cert=` to the file it names: renaming over
+    // the link would replace it, leaving the target with the old cert.
+    let resolved = std::fs::canonicalize(path).or_else(|_| std::path::absolute(path))?;
+    let path = resolved.as_path();
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file path"))?;
     let mut tmp_name = std::ffi::OsString::from(".");
     tmp_name.push(name);
-    tmp_name.push(".renew.tmp");
+    tmp_name.push(format!(".renew.{}.tmp", std::process::id()));
     let tmp = path.with_file_name(tmp_name);
 
     let mut encoded = Vec::new();
@@ -181,9 +194,15 @@ pub(crate) fn save_cert(path: &Path, cert: &Cert) -> io::Result<()> {
 
     let written = (|| {
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        // A fresh file: a stale one left by a crash, or anything planted
+        // under the name, is removed first and never followed.
+        let _ = std::fs::remove_file(&tmp);
+        options.write(true).create_new(true);
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
         let mut file = options.open(&tmp)?;
         file.write_all(line.as_bytes())?;
         file.sync_all()?;
@@ -325,5 +344,55 @@ mod tests {
             .join("node.cert");
         assert!(save_cert(&missing, &test_cert(200)).is_err());
         assert!(save_cert(Path::new("/"), &test_cert(200)).is_err());
+    }
+
+    /// A symlinked `cert=` is written through, not replaced, and a stale
+    /// or planted temporary file is not followed.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_writes_through_a_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("yipd-save-link-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        for d in [dir.clone(), dir.join("real")] {
+            std::fs::set_permissions(&d, PermissionsExt::from_mode(0o700)).unwrap();
+        }
+        let target = dir.join("real").join("node.cert");
+        std::fs::write(&target, "old\n").unwrap();
+        let link = dir.join("node.cert");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // Something planted where the temporary file goes.
+        let decoy = dir.join("decoy");
+        std::fs::write(&decoy, "keep\n").unwrap();
+        let tmp = dir
+            .join("real")
+            .join(format!(".node.cert.renew.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&decoy, &tmp).unwrap();
+
+        save_cert(&link, &test_cert(200)).unwrap();
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(read_back(&target), test_cert(200));
+        assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "keep\n");
+        assert!(!tmp.exists() && std::fs::symlink_metadata(&tmp).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Each renewal asks for the longest lifetime the node has held, so one
+    /// short issue does not shorten every later one.
+    #[test]
+    fn renewals_ask_for_the_longest_lifetime_held() {
+        let ca: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let mut r = CertRenewal::default();
+        r.start(ca, key.clone(), test_cert(100 + 3_600)).unwrap();
+        assert_eq!(r.lifetime_secs, 3_600);
+        while r.poll().is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        r.start(ca, key, test_cert(100 + 60)).unwrap();
+        assert_eq!(r.lifetime_secs, 3_600, "a short cert does not lower it");
     }
 }
