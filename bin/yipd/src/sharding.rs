@@ -2671,4 +2671,28 @@ mod tests {
             "worker shard must not own membership gossip"
         );
     }
+
+    /// Shard 0 holds the membership, so it alone renews the certificate
+    /// (#422): sharded nodes never renewed before.
+    #[test]
+    fn only_shard_0_gets_the_threshold_ca() {
+        let cfg = crate::config::Config::parse(
+            "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+             local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+             peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+             peer_endpoint=127.0.0.1:51820\n\
+             listen=127.0.0.1:51821\ndevice=yip0\n\
+             threshold_ca_server=127.0.0.1:4443\n",
+        )
+        .expect("valid config");
+        let ca: std::net::SocketAddr = "127.0.0.1:4443".parse().unwrap();
+        for shard_id in 0..3 {
+            let m = create_peer_manager(&cfg, &cfg.peers, shard_id).expect("shard");
+            assert_eq!(
+                m.threshold_ca_server,
+                (shard_id == 0).then_some(ca),
+                "shard {shard_id}"
+            );
+        }
+    }
 }

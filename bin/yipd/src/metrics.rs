@@ -890,6 +890,29 @@ mod tests {
     }
 
     #[test]
+    fn certificate_renewal_metrics_render() {
+        let registry = MetricsRegistry::new();
+        let rendered = registry.render_prometheus(&[]);
+        assert!(
+            !rendered.contains("yip_cert_not_after_seconds"),
+            "unknown until set"
+        );
+        assert!(rendered.contains("yip_cert_renewals_total 0"));
+
+        registry.set_cert_not_after(1_000);
+        registry.record_cert_renewal_failure();
+        registry.record_cert_renewal_failure();
+        let rendered = registry.render_prometheus(&[]);
+        assert!(rendered.contains("yip_cert_not_after_seconds 1000"));
+        assert!(rendered.contains("yip_cert_renewal_failures_total 2"));
+
+        registry.record_cert_renewal(2_000);
+        let rendered = registry.render_prometheus(&[]);
+        assert!(rendered.contains("yip_cert_not_after_seconds 2000"));
+        assert!(rendered.contains("yip_cert_renewals_total 1"));
+    }
+
+    #[test]
     fn test_prometheus_exposition_spsc_queue_drops() {
         let registry = MetricsRegistry::new();
 

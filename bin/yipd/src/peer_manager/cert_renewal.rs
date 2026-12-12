@@ -194,8 +194,9 @@ pub(crate) fn save_cert(path: &Path, cert: &Cert) -> io::Result<()> {
         return written;
     }
     // Make the rename itself durable. Best effort: not every platform lets
-    // a directory be opened and synced.
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+    // a directory be opened and synced (and a bare file name has an empty
+    // parent, which fails to open).
+    if let Some(dir) = path.parent() {
         if let Ok(d) = std::fs::File::open(dir) {
             let _ = d.sync_all();
         }
