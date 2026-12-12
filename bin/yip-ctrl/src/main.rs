@@ -98,7 +98,23 @@ async fn main() {
                 let _ = shutdown_tx.send(true);
             });
 
+            let trusted_proxies = flags
+                .get("trusted-proxy")
+                .map(|s| {
+                    s.split(',')
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(|p| {
+                            p.parse::<std::net::IpAddr>().unwrap_or_else(|e| {
+                                eprintln!("error: invalid --trusted-proxy '{p}': {e}");
+                                std::process::exit(2);
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let state = CtrlServerState {
+                trusted_proxies: Arc::new(trusted_proxies),
                 store,
                 admin_token: Arc::new(admin_token),
             };

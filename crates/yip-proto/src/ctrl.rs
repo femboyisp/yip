@@ -66,6 +66,10 @@ pub struct CtrlEnrollRequest {
     /// Optional advertised UDP endpoint (`ip:port`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
+    /// The node's UDP listen port: without `endpoint`, the controller pairs
+    /// it with the address the request came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_port: Option<u16>,
     /// Optional human-readable node name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -109,6 +113,10 @@ pub struct CtrlHeartbeat {
     /// Optional updated UDP endpoint (`ip:port`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
+    /// The node's UDP listen port: without `endpoint`, the controller pairs
+    /// it with the address the request came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_port: Option<u16>,
 }
 
 /// One NDJSON frame emitted on `GET /v1/meshes/{mesh_id}/sync?since=<rev>`.

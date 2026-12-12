@@ -197,6 +197,7 @@ pub fn prepare(
         sign_key: &sign_key,
         pq_public_key: Some(pq_ek.as_bytes()),
         endpoint: config.control_endpoint.clone(),
+        listen_port: Some(config.listen.port()),
         name,
         pinned_ca: &config.ca_public,
     })

@@ -122,17 +122,28 @@ fn parse_content_length(v: &str) -> Result<usize, String> {
     Ok(len)
 }
 
+/// How a node tells the controller where to reach it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Advertise {
+    /// A stated endpoint (`control_endpoint=`).
+    pub endpoint: Option<String>,
+    /// The UDP listen port; without `endpoint` the controller pairs it with
+    /// the address it sees the request come from.
+    pub listen_port: Option<u16>,
+}
+
 fn send_heartbeat(
     ep: &CtrlEndpoint,
     mesh_id: &str,
     node_id: &str,
     sign_key: &SigningKey,
-    advertised_endpoint: Option<&str>,
+    advertise: &Advertise,
 ) {
     let hb_path = format!("/v1/meshes/{mesh_id}/heartbeat");
     let hb_full = format!("{}{}", ep.base_path, hb_path);
     let hb_body = serde_json::to_vec(&CtrlHeartbeat {
-        endpoint: advertised_endpoint.map(ToOwned::to_owned),
+        endpoint: advertise.endpoint.clone(),
+        listen_port: advertise.listen_port,
     })
     .unwrap_or_default();
     let hb_auth = sign_auth(node_id, sign_key, "POST", &hb_full, &hb_body);
@@ -150,6 +161,8 @@ pub struct EnrollParams<'a> {
     /// UDP endpoint to advertise (`ip:port`); `None` lets the controller use
     /// the address it sees the request come from.
     pub endpoint: Option<String>,
+    /// This node's UDP listen port, sent with or without `endpoint`.
+    pub listen_port: Option<u16>,
     pub name: Option<String>,
     /// The CA keys this node trusts, from its own configuration
     /// (`ca_public=`). The controller's list is never trusted.
@@ -173,6 +186,7 @@ pub fn enroll_with_controller(
         sign_pubkey: crate::config::hex_encode(&p.sign_key.verifying_key().to_bytes()),
         pq_public_key: p.pq_public_key.map(crate::config::hex_encode),
         endpoint: p.endpoint.clone(),
+        listen_port: p.listen_port,
         name: p.name.clone(),
     };
     let body = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
@@ -316,7 +330,7 @@ impl CtrlSyncClient {
         mesh_id: String,
         node_id: String,
         sign_key: SigningKey,
-        advertised_endpoint: Option<String>,
+        advertise: Advertise,
         cache_path: Option<std::path::PathBuf>,
     ) -> Result<Self, String> {
         let ep = parse_ctrl_url(control_url, opts)?;
@@ -346,15 +360,7 @@ impl CtrlSyncClient {
                     last_save: None,
                 };
                 sync_loop(
-                    ep,
-                    mesh_id,
-                    node_id,
-                    sign_key,
-                    advertised_endpoint,
-                    rev_bg,
-                    stop_bg,
-                    tx,
-                    &mut saver,
+                    ep, mesh_id, node_id, sign_key, advertise, rev_bg, stop_bg, tx, &mut saver,
                 );
                 saver.flush();
             })
@@ -420,7 +426,7 @@ fn sync_loop(
     mesh_id: String,
     node_id: String,
     sign_key: SigningKey,
-    advertised_endpoint: Option<String>,
+    advertise: Advertise,
     last_rev: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     tx: mpsc::Sender<NetmapDelta>,
@@ -429,26 +435,11 @@ fn sync_loop(
     let mut backoff_ms = MIN_RECONNECT_MS;
     while !stop.load(Ordering::Relaxed) {
         // Best-effort heartbeat before opening the sync stream.
-        send_heartbeat(
-            &ep,
-            &mesh_id,
-            &node_id,
-            &sign_key,
-            advertised_endpoint.as_deref(),
-        );
+        send_heartbeat(&ep, &mesh_id, &node_id, &sign_key, &advertise);
 
         let since = last_rev.load(Ordering::Relaxed);
         match stream_sync_once(
-            &ep,
-            &mesh_id,
-            &node_id,
-            &sign_key,
-            advertised_endpoint.as_deref(),
-            since,
-            &last_rev,
-            &stop,
-            &tx,
-            saver,
+            &ep, &mesh_id, &node_id, &sign_key, &advertise, since, &last_rev, &stop, &tx, saver,
         ) {
             // The server ended the stream cleanly: reconnect after the
             // minimum wait, never in a tight loop.
@@ -555,7 +546,7 @@ fn stream_sync_once(
     mesh_id: &str,
     node_id: &str,
     sign_key: &SigningKey,
-    advertised_endpoint: Option<&str>,
+    advertise: &Advertise,
     since_rev: u64,
     last_rev: &Arc<AtomicU64>,
     stop: &Arc<AtomicBool>,
@@ -599,7 +590,7 @@ fn stream_sync_once(
         if delta.keepalive {
             // Refresh controller presence lease on every 25 s server keepalive
             // (well inside the 90 s presence TTL).
-            send_heartbeat(ep, mesh_id, node_id, sign_key, advertised_endpoint);
+            send_heartbeat(ep, mesh_id, node_id, sign_key, advertise);
             saver.flush();
             return true;
         }
@@ -748,7 +739,7 @@ mod tests {
             "m".into(),
             "n".into(),
             SigningKey::from_bytes(&[1; 32]),
-            None,
+            Advertise::default(),
             Some(path.clone()),
         )
         .unwrap();

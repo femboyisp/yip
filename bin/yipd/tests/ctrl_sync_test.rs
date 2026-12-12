@@ -11,7 +11,9 @@ use yip_ctrl::http::{serve_http, CtrlServerState};
 use yip_ctrl::presence::PresenceHub;
 use yip_ctrl::store::StoreHandle;
 use yip_proto::ctrl::{CreateMeshRequest, CreateTicketRequest};
-use yipd::ctrl_client::{enroll_with_controller, CtrlOptions, CtrlSyncClient, EnrollParams};
+use yipd::ctrl_client::{
+    enroll_with_controller, Advertise, CtrlOptions, CtrlSyncClient, EnrollParams,
+};
 use yipd::mode::TunnelMode;
 use yipd::peer_manager::PeerManager;
 
@@ -35,6 +37,7 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = watch::channel(false);
         let state = CtrlServerState {
+            trusted_proxies: Default::default(),
             store: store.clone(),
             admin_token: Arc::new("admin-secret".into()),
         };
@@ -83,6 +86,7 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
         sign_key: &sk_a,
         pq_public_key: None,
         endpoint: Some("127.0.0.1:41001".into()),
+        listen_port: None,
         name: Some("node-a".into()),
         pinned_ca: &[],
     })
@@ -98,6 +102,7 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
         sign_key: &sk_b,
         pq_public_key: None,
         endpoint: Some("127.0.0.1:41002".into()),
+        listen_port: None,
         name: Some("node-b".into()),
         pinned_ca: &[],
     })
@@ -119,7 +124,10 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
         mesh.mesh_id.clone(),
         enr_a.node_id.clone(),
         sk_a,
-        Some("127.0.0.1:41001".into()),
+        Advertise {
+            endpoint: Some("127.0.0.1:41001".into()),
+            listen_port: None,
+        },
         None,
     )
     .expect("start sync");
@@ -154,6 +162,7 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
         let listener = TcpListener::bind(ctrl_addr).await.unwrap();
         let (tx, rx) = watch::channel(false);
         let state = CtrlServerState {
+            trusted_proxies: Default::default(),
             store: store.clone(),
             admin_token: Arc::new("admin-secret".into()),
         };
@@ -173,6 +182,7 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
         sign_key: &sk_c,
         pq_public_key: None,
         endpoint: Some("127.0.0.1:41003".into()),
+        listen_port: None,
         name: Some("node-c".into()),
         pinned_ca: &[],
     })

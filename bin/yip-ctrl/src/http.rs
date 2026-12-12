@@ -5,6 +5,7 @@
 //! headers and admin endpoints with a constant-time Bearer token check.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,6 +38,36 @@ const SYNC_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
 pub struct CtrlServerState {
     pub store: StoreHandle,
     pub admin_token: Arc<String>,
+    /// Reverse proxies whose `X-Forwarded-For` names the real client
+    /// (`--trusted-proxy`); from anyone else the header is ignored.
+    pub trusted_proxies: Arc<Vec<IpAddr>>,
+}
+
+/// The address a request really came from: the TCP peer, or, from a
+/// trusted proxy, the last `X-Forwarded-For` entry that proxy appended.
+pub fn client_ip(peer: IpAddr, forwarded_for: Option<&str>, trusted: &[IpAddr]) -> IpAddr {
+    if !trusted.contains(&peer) {
+        return peer;
+    }
+    forwarded_for
+        .and_then(|v| v.rsplit(',').next())
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        .unwrap_or(peer)
+}
+
+/// The endpoint to record for a node: the one it states, if valid; else
+/// its listen port at the address it connected from; else none.
+pub fn effective_endpoint(
+    stated: Option<String>,
+    listen_port: Option<u16>,
+    observed: IpAddr,
+) -> Option<String> {
+    if let Some(ep) = stated.and_then(|s| s.parse::<SocketAddr>().ok()) {
+        return Some(ep.to_string());
+    }
+    listen_port
+        .filter(|&p| p != 0)
+        .map(|p| SocketAddr::new(observed, p).to_string())
 }
 
 /// Runs the `yip-ctrl` HTTP/1.1 server until `shutdown` fires.
@@ -54,7 +85,7 @@ pub async fn serve_http(
                 }
             }
             accepted = listener.accept() => {
-                let (stream, _) = match accepted {
+                let (stream, peer) = match accepted {
                     Ok(pair) => pair,
                     Err(e) => {
                         // Transient OS accept errors (EMFILE/ENFILE/ECONNABORTED)
@@ -73,7 +104,7 @@ pub async fn serve_http(
                 let sd = shutdown.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = handle_connection(stream, st, sd).await;
+                    let _ = handle_connection(stream, peer, st, sd).await;
                 });
             }
         }
@@ -307,6 +338,7 @@ async fn write_ndjson_chunk(stream: &mut TcpStream, delta: &NetmapDelta) -> std:
 
 async fn handle_connection(
     mut stream: TcpStream,
+    peer: SocketAddr,
     state: CtrlServerState,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
@@ -314,6 +346,11 @@ async fn handle_connection(
         Ok(r) => r,
         Err((status, msg)) => return write_error(&mut stream, status, &msg).await,
     };
+    let observed = client_ip(
+        peer.ip(),
+        req.headers.get("x-forwarded-for").map(String::as_str),
+        &state.trusted_proxies,
+    );
 
     let (path, query) = req.target.split_once('?').unwrap_or((&req.target, ""));
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
@@ -322,12 +359,14 @@ async fn handle_connection(
         ("GET", ["healthz"]) => write_json(&mut stream, 200, r#"{"ok":true}"#).await,
 
         ("POST", ["v1", "enroll"]) => {
-            let enroll_req: CtrlEnrollRequest = match serde_json::from_slice(&req.body) {
+            let mut enroll_req: CtrlEnrollRequest = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(e) => {
                     return write_error(&mut stream, 400, &format!("invalid json: {e}")).await
                 }
             };
+            enroll_req.endpoint =
+                effective_endpoint(enroll_req.endpoint.take(), enroll_req.listen_port, observed);
             match state.store.enroll_node(enroll_req).await {
                 Ok(resp) => {
                     let body = serde_json::to_string(&resp).unwrap_or_default();
@@ -369,8 +408,11 @@ async fn handle_connection(
                 Ok(id) => id,
                 Err((st, m)) => return write_error(&mut stream, st, &m).await,
             };
-            let hb: CtrlHeartbeat = if req.body.is_empty() {
-                CtrlHeartbeat { endpoint: None }
+            let mut hb: CtrlHeartbeat = if req.body.is_empty() {
+                CtrlHeartbeat {
+                    endpoint: None,
+                    listen_port: None,
+                }
             } else {
                 match serde_json::from_slice(&req.body) {
                     Ok(v) => v,
@@ -379,6 +421,7 @@ async fn handle_connection(
                     }
                 }
             };
+            hb.endpoint = effective_endpoint(hb.endpoint.take(), hb.listen_port, observed);
             let changed =
                 state
                     .store
@@ -636,5 +679,46 @@ async fn handle_connection(
         }
 
         _ => write_error(&mut stream, 404, "not found").await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwarded_for_counts_only_from_a_trusted_proxy() {
+        let proxy: IpAddr = "10.0.0.1".parse().unwrap();
+        let other: IpAddr = "198.51.100.7".parse().unwrap();
+        let trusted = [proxy];
+        let xff = Some("203.0.113.9, 192.0.2.4");
+        // The proxy appended the last entry; anything before it is the client's claim.
+        assert_eq!(
+            client_ip(proxy, xff, &trusted),
+            "192.0.2.4".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(client_ip(other, xff, &trusted), other);
+        assert_eq!(client_ip(proxy, Some("junk"), &trusted), proxy);
+        assert_eq!(client_ip(proxy, None, &trusted), proxy);
+        assert_eq!(client_ip(proxy, xff, &[]), proxy);
+    }
+
+    #[test]
+    fn a_stated_endpoint_wins_else_the_observed_address_and_port() {
+        let seen: IpAddr = "203.0.113.9".parse().unwrap();
+        assert_eq!(
+            effective_endpoint(Some("198.51.100.1:443".into()), Some(51820), seen).as_deref(),
+            Some("198.51.100.1:443")
+        );
+        assert_eq!(
+            effective_endpoint(Some("not an endpoint".into()), Some(51820), seen).as_deref(),
+            Some("203.0.113.9:51820")
+        );
+        assert_eq!(
+            effective_endpoint(None, Some(51820), "2001:db8::9".parse().unwrap()).as_deref(),
+            Some("[2001:db8::9]:51820")
+        );
+        assert_eq!(effective_endpoint(None, Some(0), seen), None);
+        assert_eq!(effective_endpoint(None, None, seen), None);
     }
 }

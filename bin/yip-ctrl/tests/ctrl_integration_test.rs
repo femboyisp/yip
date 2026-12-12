@@ -39,6 +39,7 @@ async fn start_ctrl(db_path: &std::path::Path) -> (SocketAddr, watch::Sender<boo
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = watch::channel(false);
     let state = CtrlServerState {
+        trusted_proxies: Default::default(),
         store,
         admin_token: Arc::new(ADMIN_TOKEN.to_string()),
     };
@@ -201,6 +202,7 @@ async fn resumable_delta_sync_and_visibility_filtering() {
             let sk = SigningKey::from_bytes(&[seed; 32]);
             let pk = [seed.wrapping_add(100); 32];
             let req = CtrlEnrollRequest {
+                listen_port: None,
                 ticket: tkt,
                 public_key: hex_encode(&pk),
                 sign_pubkey: hex_encode(&sk.verifying_key().to_bytes()),
@@ -296,6 +298,7 @@ async fn resumable_delta_sync_and_visibility_filtering() {
     // 6. Heartbeat updates in-memory presence without touching SQLite.
     let hb_target = format!("/v1/meshes/{}/heartbeat", mesh.mesh_id);
     let hb_body = serde_json::to_string(&CtrlHeartbeat {
+        listen_port: None,
         endpoint: Some("203.0.113.10:443".into()),
     })
     .unwrap();
@@ -400,6 +403,7 @@ async fn thousand_nodes_enroll_and_sync_without_lock_errors() {
             let mut pk = [0u8; 32];
             pk[0..4].copy_from_slice(&(i + 10_000).to_le_bytes());
             let req = CtrlEnrollRequest {
+                listen_port: None,
                 ticket: tkt,
                 public_key: hex_encode(&pk),
                 sign_pubkey: hex_encode(&sk.verifying_key().to_bytes()),
@@ -557,6 +561,7 @@ async fn yip_ca_handoff_verifies_cert_without_ctrl_holding_ca_key() {
         "/v1/enroll",
         None,
         &serde_json::to_string(&CtrlEnrollRequest {
+            listen_port: None,
             ticket: ticket.ticket,
             public_key: hex_encode(&node_pk),
             sign_pubkey: hex_encode(&node_sk.verifying_key().to_bytes()),
@@ -708,6 +713,7 @@ async fn security_and_edge_case_regressions() {
     let sk_a = SigningKey::from_bytes(&[0x11; 32]);
     let pk_a = [0xA1; 32];
     let enroll_a = CtrlEnrollRequest {
+        listen_port: None,
         ticket: one_shot.ticket.clone(),
         public_key: hex_encode(&pk_a),
         sign_pubkey: hex_encode(&sk_a.verifying_key().to_bytes()),
@@ -740,6 +746,7 @@ async fn security_and_edge_case_regressions() {
     // Re-enrollment with a DIFFERENT sign_pubkey must be rejected (409 Conflict).
     let rogue_sk = SigningKey::from_bytes(&[0x99; 32]);
     let hijack = CtrlEnrollRequest {
+        listen_port: None,
         sign_pubkey: hex_encode(&rogue_sk.verifying_key().to_bytes()),
         ..enroll_a.clone()
     };
@@ -762,6 +769,7 @@ async fn security_and_edge_case_regressions() {
         "/v1/enroll",
         None,
         &serde_json::to_string(&CtrlEnrollRequest {
+            listen_port: None,
             ticket: one_shot.ticket.clone(),
             public_key: hex_encode(&pk_b),
             sign_pubkey: hex_encode(&sk_b.verifying_key().to_bytes()),
@@ -795,6 +803,7 @@ async fn security_and_edge_case_regressions() {
         "/v1/enroll",
         None,
         &serde_json::to_string(&CtrlEnrollRequest {
+            listen_port: None,
             ticket: ticket_b.ticket,
             public_key: hex_encode(&pk_b),
             sign_pubkey: hex_encode(&sk_b.verifying_key().to_bytes()),
@@ -879,6 +888,7 @@ async fn security_and_edge_case_regressions() {
     // Node B sends a heartbeat with a new roaming endpoint.
     let hb_target = format!("/v1/meshes/{}/heartbeat", mesh.mesh_id);
     let hb_body = serde_json::to_string(&CtrlHeartbeat {
+        listen_port: None,
         endpoint: Some("203.0.113.77:51820".into()),
     })
     .unwrap();
@@ -936,5 +946,91 @@ async fn security_and_edge_case_regressions() {
         "revoked peer in allow_all=false mesh must appear in remove_peers: {del_delta:?}"
     );
 
+    let _ = shutdown.send(true);
+}
+
+/// Creates a mesh and a 10-use ticket; returns (mesh_id, ticket).
+async fn mesh_and_ticket(addr: SocketAddr, allow_all: bool) -> (String, String) {
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+    let (st, body) = http_json(
+        addr,
+        "POST",
+        "/v1/admin/meshes",
+        Some(&bearer),
+        &serde_json::to_string(&CreateMeshRequest {
+            name: "m".into(),
+            ipv4_cidr: Some("10.42.0.0/16".into()),
+            ipv6_cidr: None,
+            ca_addr: None,
+            ca_pubkeys: Vec::new(),
+            allow_all,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 201, "{body}");
+    let mesh: CreateMeshResponse = serde_json::from_str(&body).unwrap();
+    let (st, body) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/admin/meshes/{}/tickets", mesh.mesh_id),
+        Some(&bearer),
+        &serde_json::to_string(&CreateTicketRequest {
+            max_uses: 10,
+            ttl_secs: 3_600,
+            bootstrap_token_hex: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 201, "{body}");
+    let ticket: CreateTicketResponse = serde_json::from_str(&body).unwrap();
+    (mesh.mesh_id, ticket.ticket)
+}
+
+async fn enroll_raw(
+    addr: SocketAddr,
+    ticket: &str,
+    seed: u8,
+    endpoint: Option<String>,
+    listen_port: Option<u16>,
+) -> CtrlEnrollResponse {
+    let sk = SigningKey::from_bytes(&[seed; 32]);
+    let (st, body) = http_json(
+        addr,
+        "POST",
+        "/v1/enroll",
+        None,
+        &serde_json::to_string(&CtrlEnrollRequest {
+            listen_port,
+            ticket: ticket.into(),
+            public_key: hex_encode(&[seed.wrapping_add(100); 32]),
+            sign_pubkey: hex_encode(&sk.verifying_key().to_bytes()),
+            pq_public_key: None,
+            endpoint,
+            name: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+#[tokio::test]
+async fn a_node_without_a_stated_endpoint_is_reached_where_it_connected_from() {
+    let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
+    let (mesh_id, ticket) = mesh_and_ticket(addr, true).await;
+    let _a = enroll_raw(addr, &ticket, 61, None, Some(41010)).await;
+    let b = enroll_raw(addr, &ticket, 62, None, None).await;
+    let sk_b = SigningKey::from_bytes(&[62; 32]);
+    let delta = read_first_sync_delta(addr, &mesh_id, &b.node_id, &sk_b, 0, "n-observed").await;
+    let a_pk = hex_encode(&[161; 32]);
+    let a = delta
+        .upsert_peers
+        .iter()
+        .find(|p| p.public_key == a_pk)
+        .expect("B learns A");
+    assert_eq!(a.endpoint.as_deref(), Some("127.0.0.1:41010"));
     let _ = shutdown.send(true);
 }

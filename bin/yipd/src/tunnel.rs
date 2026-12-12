@@ -601,7 +601,10 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
                 mesh_id,
                 node_id,
                 sign_key,
-                config.control_endpoint.clone(),
+                crate::ctrl_client::Advertise {
+                    endpoint: config.control_endpoint.clone(),
+                    listen_port: Some(config.listen.port()),
+                },
                 config
                     .control_state
                     .as_deref()
