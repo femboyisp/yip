@@ -254,6 +254,11 @@ pub fn prepare(
     })
     .map_err(io::Error::other)?;
 
+    if config.node_ipv4.is_none() {
+        if let Some(ip4) = &enrolled.ipv4 {
+            check_lease(ip4)?;
+        }
+    }
     ensure_parent(&path)?;
     if let Some(c) = &cert {
         crate::peer_manager::save_cert(&cert_path(&path), c)?;
@@ -280,12 +285,41 @@ pub fn prepare(
     apply_identity(config, &id, &path)
 }
 
+/// Checks the IPv4 lease (`ip/prefix`) the controller assigned. Its prefix
+/// becomes the mesh pool, which bounds the routes this node accepts and is
+/// put on the interface, so it must lie inside a private range (10/8,
+/// 172.16/12, 192.168/16, 100.64/10): a controller compromised before this
+/// node enrolled cannot hand out `128.0.0.5/1` to widen it.
+pub fn check_lease(lease: &str) -> io::Result<(std::net::Ipv4Addr, u8)> {
+    use crate::ctrl_policy::v4_covers;
+    let (ip, prefix) = crate::config::parse_ipv4_cidr(lease)?;
+    const PRIVATE: [((u8, u8, u8, u8), u8); 4] = [
+        ((10, 0, 0, 0), 8),
+        ((172, 16, 0, 0), 12),
+        ((192, 168, 0, 0), 16),
+        ((100, 64, 0, 0), 10),
+    ];
+    let inside = PRIVATE.iter().any(|&((a, b, c, d), p)| {
+        v4_covers((std::net::Ipv4Addr::new(a, b, c, d), p), (ip, prefix))
+    });
+    if !inside {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the controller assigned {lease}, which is not inside a private range \
+                 (10/8, 172.16/12, 192.168/16, 100.64/10); refusing it"
+            ),
+        ));
+    }
+    Ok((ip, prefix))
+}
+
 /// Fills `config` from a saved enrolment.
 pub fn apply_identity(config: &mut Config, id: &CtrlIdentity, state: &Path) -> io::Result<()> {
     let sign_priv = hex_to_32(&id.sign_private)?;
     if config.node_ipv4.is_none() {
         if let Some(ip4) = &id.ipv4 {
-            config.node_ipv4 = Some(crate::config::parse_ipv4_cidr(ip4)?);
+            config.node_ipv4 = Some(check_lease(ip4)?);
         }
     }
     let cert_file = cert_path(state);
@@ -391,7 +425,7 @@ pub fn cli_config(cli: &CliControl, enroll: EnrollFn<'_>) -> io::Result<Config> 
             (hex_to_32(&hex)?, hex_to_32(&id.local_public)?)
         }
         None => match load_pending(&state)?
-            .filter(|p| p.control_url == cli.url)
+            .filter(|p| p.control_url.trim_end_matches('/') == cli.url.trim_end_matches('/'))
             .and_then(|p| Some((p.local_private?, p.local_public)))
         {
             // An earlier attempt failed after it was sent: be that node again.
@@ -587,6 +621,31 @@ mod tests {
         assert_eq!(c2.control_sign_private, Some(sign));
         assert_eq!(c2.control_node_id.as_deref(), Some("n1"));
         assert_eq!(c2.node_ipv4, c.node_ipv4);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_lease_outside_the_private_ranges_is_refused() {
+        assert!(check_lease("10.42.0.5/16").is_ok());
+        assert!(check_lease("100.64.3.1/10").is_ok());
+        assert!(check_lease("172.20.0.9/24").is_ok());
+        assert!(check_lease("192.168.4.2/24").is_ok());
+        for bad in [
+            "128.0.0.5/1",
+            "10.0.0.5/0",
+            "10.0.0.5/7",
+            "8.8.8.8/32",
+            "172.15.0.1/24",
+        ] {
+            assert!(check_lease(bad).is_err(), "{bad}");
+        }
+
+        let dir = test_dir("lease");
+        let wide = |_: &EnrollParams<'_>| Ok((response(Some("128.0.0.5/1")), None));
+        let mut c = base_config(&dir);
+        let err = prepare(&mut c, None, false, &wide).unwrap_err();
+        assert!(err.to_string().contains("private range"), "{err}");
+        assert!(load_identity(&dir.join("yip.conf.ctrl")).unwrap().is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
