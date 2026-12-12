@@ -3,10 +3,12 @@ use std::net::SocketAddr;
 use ed25519_dalek::{Signer, SigningKey};
 use tokio::net::TcpStream;
 
-use crate::policy::{now_unix, renewal_signing_bytes, BootstrapToken, CERT_VERSION};
+use crate::policy::{
+    now_unix, renewal_signing_bytes, verify_signed_policy, BootstrapToken, CERT_VERSION,
+};
 use crate::rpc::{
     CaWireMessage, CertTbs, ClientRpcRequest, ClientRpcResponse, EnrollmentCredential,
-    SubmitEnrollmentPayload, ENROLL_POP_CONTEXT,
+    SignedPolicy, SubmitEnrollmentPayload, ENROLL_POP_CONTEXT,
 };
 use crate::serve::{read_frame_bytes, read_framed, write_framed};
 use yip_membership::cert::Cert;
@@ -55,6 +57,22 @@ pub async fn enroll_node(
     request: CertRequest,
     auth: EnrollAuth,
 ) -> Result<Cert, String> {
+    enroll_node_for_ca(server_addr, client_signing_key, request, auth, &[]).await
+}
+
+/// Like [`enroll_node`], but verifies the CA challenge's [`SignedPolicy`]
+/// against `ca_pubkeys` before trusting `max_ttl_secs` to shorten the
+/// requested lifetime (#433). When `ca_pubkeys` is non-empty, an invalid or
+/// expired policy signature fails enrollment, and a missing policy signature
+/// (legacy CA or stripped by an on-path attacker) is ignored (`u64::MAX`) so
+/// the request asks for its full `request.ttl_secs`.
+pub async fn enroll_node_for_ca(
+    server_addr: SocketAddr,
+    client_signing_key: &SigningKey,
+    request: CertRequest,
+    auth: EnrollAuth,
+    ca_pubkeys: &[[u8; 32]],
+) -> Result<Cert, String> {
     let mut stream = TcpStream::connect(server_addr)
         .await
         .map_err(|e| format!("connection error: {e}"))?;
@@ -68,10 +86,12 @@ pub async fn enroll_node(
     let frame = read_frame_bytes(&mut stream)
         .await
         .map_err(|e| format!("failed to read challenge: {e}"))?;
-    let (challenge_nonce, max_ttl_secs) = decode_challenge(&frame)?;
+    let (challenge_nonce, raw_max_ttl, signed_policy) = decode_challenge(&frame)?;
+    let now = now_unix();
+    let max_ttl_secs =
+        resolve_effective_max_ttl(raw_max_ttl, signed_policy.as_ref(), ca_pubkeys, now)?;
 
     // 2. Build CertTbs
-    let now = now_unix();
     let csr_tbs = CertTbs {
         version: CERT_VERSION,
         member_pubkey: request.member_pubkey,
@@ -168,29 +188,86 @@ enum LegacyResponse {
 #[derive(serde::Deserialize)]
 enum Never {}
 
-/// The challenge nonce and the CA's longest lifetime from a challenge
-/// frame. A CA older than 0.3.0 does not send its maximum (and enforces
-/// none for renewals): `u64::MAX` then, so the request asks for what it
-/// would have asked for before. This keeps the documented upgrade order,
-/// nodes before the CA, working.
-fn decode_challenge(frame: &[u8]) -> Result<([u8; 32], u64), String> {
+/// A pre-#433 0.3.x CA's challenge: has `max_ttl_secs`, without `signed_policy`.
+#[derive(serde::Deserialize)]
+enum PrePolicyWire {
+    Quorum(Never),
+    ClientReq(Never),
+    ClientResp(PrePolicyResponse),
+}
+
+#[derive(serde::Deserialize)]
+enum PrePolicyResponse {
+    Challenge {
+        challenge_nonce: [u8; 32],
+        #[expect(dead_code)]
+        expires_at_unix: u64,
+        max_ttl_secs: u64,
+    },
+}
+
+/// The challenge nonce, the CA's advertised maximum lifetime, and optional
+/// CA-signed policy statement from a challenge frame. Falls back cleanly to
+/// pre-#433 0.3.x and 0.2.x layouts so nodes can upgrade before the CA.
+fn decode_challenge(frame: &[u8]) -> Result<([u8; 32], u64, Option<SignedPolicy>), String> {
     match postcard::from_bytes::<CaWireMessage>(frame) {
         Ok(CaWireMessage::ClientResp(ClientRpcResponse::Challenge {
             challenge_nonce,
             max_ttl_secs,
+            signed_policy,
             ..
-        })) => Ok((challenge_nonce, max_ttl_secs)),
+        })) => Ok((challenge_nonce, max_ttl_secs, signed_policy)),
         Ok(CaWireMessage::ClientResp(ClientRpcResponse::Rejected { reason })) => {
             Err(format!("server rejected challenge request: {reason}"))
         }
         Ok(_) => Err("expected challenge response from server".into()),
-        Err(e) => match postcard::from_bytes::<LegacyWire>(frame) {
-            Ok(LegacyWire::ClientResp(LegacyResponse::Challenge {
-                challenge_nonce, ..
-            })) => Ok((challenge_nonce, u64::MAX)),
-            Err(_) => Err(format!("failed to read challenge: {e}")),
-        },
+        Err(e) => {
+            if let Ok(PrePolicyWire::ClientResp(PrePolicyResponse::Challenge {
+                challenge_nonce,
+                max_ttl_secs,
+                ..
+            })) = postcard::from_bytes::<PrePolicyWire>(frame)
+            {
+                return Ok((challenge_nonce, max_ttl_secs, None));
+            }
+            match postcard::from_bytes::<LegacyWire>(frame) {
+                Ok(LegacyWire::ClientResp(LegacyResponse::Challenge {
+                    challenge_nonce, ..
+                })) => Ok((challenge_nonce, u64::MAX, None)),
+                Err(_) => Err(format!("failed to read challenge: {e}")),
+            }
+        }
     }
+}
+
+/// Decides what `max_ttl_secs` cap the client should trust.
+///
+/// When `ca_pubkeys` is non-empty (renewal against a known CA), a `signed_policy`
+/// MUST match `advertised_max_ttl` and verify under one of `ca_pubkeys` at `now`;
+/// if no `signed_policy` is present (legacy CA or stripped by an on-path attacker),
+/// returns `u64::MAX` so an unauthenticated challenge can never shorten a renewal.
+pub(crate) fn resolve_effective_max_ttl(
+    advertised_max_ttl: u64,
+    signed_policy: Option<&SignedPolicy>,
+    ca_pubkeys: &[[u8; 32]],
+    now: u64,
+) -> Result<u64, String> {
+    if ca_pubkeys.is_empty() {
+        return Ok(advertised_max_ttl);
+    }
+    let Some(policy) = signed_policy else {
+        return Ok(u64::MAX);
+    };
+    if policy.max_ttl_secs != advertised_max_ttl {
+        return Err("CA challenge max_ttl_secs disagrees with signed policy".into());
+    }
+    let verified = ca_pubkeys
+        .iter()
+        .any(|pk| verify_signed_policy(pk, policy, now).is_ok());
+    if !verified {
+        return Err("CA challenge policy signature failed verification or expired".into());
+    }
+    Ok(policy.max_ttl_secs)
 }
 
 #[cfg(test)]
@@ -214,16 +291,85 @@ mod tests {
         },
     }
 
+    #[derive(serde::Serialize)]
+    enum PrePolicyOutWire {
+        #[expect(dead_code)]
+        Quorum(()),
+        #[expect(dead_code)]
+        ClientReq(()),
+        ClientResp(PrePolicyOutResponse),
+    }
+
+    #[derive(serde::Serialize)]
+    enum PrePolicyOutResponse {
+        Challenge {
+            challenge_nonce: [u8; 32],
+            expires_at_unix: u64,
+            max_ttl_secs: u64,
+        },
+    }
+
     #[test]
     fn a_challenge_from_this_version_carries_the_maximum() {
+        let ca_sk = SigningKey::from_bytes(&[0x42; 32]);
+        let ca_pk = ca_sk.verifying_key().to_bytes();
+        let sig = ca_sk
+            .sign(&crate::policy::policy_signing_bytes(3_600, 5_000))
+            .to_bytes();
+        let policy = SignedPolicy {
+            max_ttl_secs: 3_600,
+            valid_until_unix: 5_000,
+            signature: sig,
+        };
         let frame =
             postcard::to_allocvec(&CaWireMessage::ClientResp(ClientRpcResponse::Challenge {
                 challenge_nonce: [7; 32],
                 expires_at_unix: 1_000,
                 max_ttl_secs: 3_600,
+                signed_policy: Some(policy.clone()),
             }))
             .unwrap();
-        assert_eq!(decode_challenge(&frame).unwrap(), ([7; 32], 3_600));
+        let (nonce, ttl, sp) = decode_challenge(&frame).unwrap();
+        assert_eq!(nonce, [7; 32]);
+        assert_eq!(ttl, 3_600);
+        assert_eq!(sp.as_ref(), Some(&policy));
+
+        // Valid signed policy is accepted and caps to 3_600.
+        assert_eq!(
+            resolve_effective_max_ttl(ttl, sp.as_ref(), &[ca_pk], 4_999).unwrap(),
+            3_600
+        );
+        // Expired policy is rejected.
+        assert!(resolve_effective_max_ttl(ttl, sp.as_ref(), &[ca_pk], 5_000).is_err());
+        // Tampered advertised max_ttl_secs is rejected.
+        assert!(resolve_effective_max_ttl(60, sp.as_ref(), &[ca_pk], 4_000).is_err());
+        // Wrong CA key is rejected.
+        assert!(resolve_effective_max_ttl(ttl, sp.as_ref(), &[[0x99; 32]], 4_000).is_err());
+        // Stripped signed_policy cannot shorten TTL when CA pubkey is known.
+        assert_eq!(
+            resolve_effective_max_ttl(60, None, &[ca_pk], 4_000).unwrap(),
+            u64::MAX
+        );
+        // Without a known CA pubkey (bootstrap enroll), advertised TTL is used.
+        assert_eq!(
+            resolve_effective_max_ttl(3_600, None, &[], 4_000).unwrap(),
+            3_600
+        );
+    }
+
+    /// The bytes a pre-#433 0.3.x CA sends: max_ttl_secs without signed_policy.
+    #[test]
+    fn a_challenge_from_a_pre_policy_0_3_ca_decodes_without_signature() {
+        let frame = postcard::to_allocvec(&PrePolicyOutWire::ClientResp(
+            PrePolicyOutResponse::Challenge {
+                challenge_nonce: [8; 32],
+                expires_at_unix: 1_000,
+                max_ttl_secs: 3_600,
+            },
+        ))
+        .unwrap();
+        assert!(postcard::from_bytes::<CaWireMessage>(&frame).is_err());
+        assert_eq!(decode_challenge(&frame).unwrap(), ([8; 32], 3_600, None));
     }
 
     /// The bytes a 0.2.x CA sends: no maximum. Read, with no limit.
@@ -235,7 +381,7 @@ mod tests {
         }))
         .unwrap();
         assert!(postcard::from_bytes::<CaWireMessage>(&frame).is_err());
-        assert_eq!(decode_challenge(&frame).unwrap(), ([9; 32], u64::MAX));
+        assert_eq!(decode_challenge(&frame).unwrap(), ([9; 32], u64::MAX, None));
     }
 
     #[test]

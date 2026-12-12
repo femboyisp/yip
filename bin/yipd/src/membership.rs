@@ -221,6 +221,11 @@ impl Membership {
         self.own_node_id
     }
 
+    /// The CA public keys this node trusts for certificate and policy verification.
+    pub fn ca_pubkeys(&self) -> &[[u8; 32]] {
+        &self.ca_pubkeys
+    }
+
     /// Returns a reference to this node's own membership certificate.
     pub fn own_cert(&self) -> &Cert {
         &self.own_cert

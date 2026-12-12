@@ -5,6 +5,14 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+### Security
+- **Authenticated CA Renewal Policy & Renewal Validity-Extension Guard (`bin/yip-ca`, `bin/yipd`, #433).**
+  - `yip-ca` signers now threshold-sign a cached `SignedPolicy` (`CA_POLICY_CONTEXT`, `max_ttl_secs`, `valid_until_unix`) attached to `ClientRpcResponse::Challenge` (cached for 1 hour so `GetChallenge` cannot be used for pre-auth FROST nonce DoS).
+  - `yipd` verifies `SignedPolicy` against its trusted `ca_pubkeys` before trusting `max_ttl_secs` to cap renewal lifetime, rejecting tampered/expired policies and ignoring unauthenticated `max_ttl_secs` (preserving 0.2.x and pre-#433 0.3.x CA upgrade compatibility while defeating MITM stripping).
+  - `PeerManager::install_renewed_cert` now rejects any renewed certificate whose `not_after <= own.not_after`, preventing an on-path attacker from forcing premature expiration onto disk.
+  - `PeerManager::cert_renewal_status` now reports `renewal_in_progress = true` until the off-thread atomic `cert=` save completes (clearing stale `last_save_error` on new saves), closing the `yipd cert renew` status race.
+  - Fixed a `tokio::select!` cancel-safety bug in `yip-ca serve`'s signer connection loop by splitting read and write halves.
+
 ### Added
 - **Dual-Stack `allowed_ips` (IPv4 + IPv6) and `/128` Peer Routes (`bin/yipd`, #428).**
   - `[peer]` / `[[peer]]` `allowed_ips` now accepts mixed IPv4 and IPv6 CIDRs (plus `allowed_ips_v6`, mirroring `allowed_ips_v4`) with `RouteTableV6` longest-prefix matching, `verify_ingress_ipv6` RPF, `reload_config` updates, and `yipctl peers` reporting.

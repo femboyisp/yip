@@ -65,6 +65,7 @@ impl CertRenewal {
         ca: SocketAddr,
         signing_key: SigningKey,
         own_cert: Cert,
+        ca_pubkeys: Vec<[u8; 32]>,
     ) -> Result<(), String> {
         if self.in_flight.is_some() {
             return Err("a renewal is already in progress".into());
@@ -79,7 +80,7 @@ impl CertRenewal {
                 // Spawned from shard 0's thread, which may be pinned to a
                 // busy-polling core.
                 let _ = yip_io::unpin_current_thread();
-                let _ = tx.send(renew(ca, &signing_key, own_cert, ttl_secs));
+                let _ = tx.send(renew(ca, &signing_key, own_cert, ttl_secs, &ca_pubkeys));
             })
             .map_err(|e| format!("cannot start the renewal thread: {e}"))?;
         self.in_flight = Some(rx);
@@ -132,6 +133,7 @@ impl CertRenewal {
     /// fsyncs can take a while. Saves run one at a time, in order; one
     /// queued behind a running save replaces any earlier one still waiting.
     pub(crate) fn queue_save(&mut self, path: PathBuf, cert: Cert) {
+        self.last_save_error = None;
         self.pending_save = Some((path, cert));
         self.poll_save();
     }
@@ -225,7 +227,13 @@ pub(crate) fn shortened_warning(lifetime_secs: u64, asked_secs: u64) -> Option<S
 }
 
 /// One renewal round trip, on the calling (renewal) thread.
-fn renew(ca: SocketAddr, signing_key: &SigningKey, own_cert: Cert, ttl_secs: u64) -> RenewalResult {
+fn renew(
+    ca: SocketAddr,
+    signing_key: &SigningKey,
+    own_cert: Cert,
+    ttl_secs: u64,
+    ca_pubkeys: &[[u8; 32]],
+) -> RenewalResult {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -237,11 +245,12 @@ fn renew(ca: SocketAddr, signing_key: &SigningKey, own_cert: Cert, ttl_secs: u64
     rt.block_on(async {
         tokio::time::timeout(
             RENEWAL_TIMEOUT,
-            yip_ca::enroll::enroll_node(
+            yip_ca::enroll::enroll_node_for_ca(
                 ca,
                 signing_key,
                 request,
                 yip_ca::enroll::EnrollAuth::Renewal(own_cert),
+                ca_pubkeys,
             ),
         )
         .await
@@ -484,12 +493,13 @@ mod tests {
         let ca: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let key = SigningKey::from_bytes(&[7; 32]);
         let mut r = CertRenewal::default();
-        r.start(ca, key.clone(), test_cert(100 + 3_600)).unwrap();
+        r.start(ca, key.clone(), test_cert(100 + 3_600), vec![])
+            .unwrap();
         assert_eq!(r.lifetime_secs, 3_600);
         while r.poll().is_none() {
             std::thread::sleep(Duration::from_millis(10));
         }
-        r.start(ca, key, test_cert(100 + 60)).unwrap();
+        r.start(ca, key, test_cert(100 + 60), vec![]).unwrap();
         assert_eq!(r.lifetime_secs, 3_600, "a short cert does not lower it");
     }
 

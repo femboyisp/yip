@@ -31,6 +31,7 @@ fn test_rpc_message_serde_roundtrip() {
         challenge_nonce: [0xaa; 32],
         expires_at_unix: 1_700_000_300,
         max_ttl_secs: 86_400,
+        signed_policy: None,
     };
     let encoded = postcard::to_allocvec(&resp).unwrap();
     let decoded: ClientRpcResponse = postcard::from_bytes(&encoded).unwrap();

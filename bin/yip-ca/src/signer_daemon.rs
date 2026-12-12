@@ -5,8 +5,14 @@ use frost_ed25519 as frost;
 use rand::rngs::OsRng;
 use rand::RngCore;
 
-use crate::policy::{authorize, check_size, now_unix, EnrollmentPolicy, EnrollmentRequest};
-use crate::rpc::{NonceSlotId, QuorumRpcMessage, SignCertRequestPayload, SignCertResponsePayload};
+use crate::policy::{
+    authorize, check_size, now_unix, policy_signing_bytes, EnrollmentPolicy, EnrollmentRequest,
+    CLOCK_SKEW_SECS, POLICY_LIFETIME_SECS,
+};
+use crate::rpc::{
+    NonceSlotId, QuorumRpcMessage, SignCertRequestPayload, SignCertResponsePayload,
+    SignPolicyRequestPayload,
+};
 
 /// Policy rules enforced independently by each signer before computing partial signatures.
 #[derive(Clone, Debug)]
@@ -150,20 +156,56 @@ impl SignerState {
     /// Handles a sign request from the Coordinator: validates payload and policy,
     /// atomically consumes the nonce, generates a replenishment commitment, and emits the share.
     pub fn handle_sign_request(&self, req: &SignCertRequestPayload) -> QuorumRpcMessage {
-        let signer_id = *self.key_package.identifier();
-        let session_id = req.session_id;
-
         if let Err(reason) = self.check_request(req) {
-            return self.refuse(req, reason);
+            return self.refuse_slot(req.session_id, &req.slot_id, reason);
         }
+        self.sign_with_slot(req.session_id, &req.slot_id, &req.signing_package)
+    }
 
-        // 3. Atomically consume the one-time nonce under mutex lock and generate 1 replenishment
+    /// Handles a policy-signing request from the Coordinator (#433): verifies
+    /// that `max_ttl_secs` matches this signer's own policy, `valid_until_unix`
+    /// is bounded, and the signing package matches `policy_signing_bytes`.
+    pub fn handle_sign_policy_request(&self, req: &SignPolicyRequestPayload) -> QuorumRpcMessage {
+        if let Err(reason) = self.check_policy_request(req, now_unix()) {
+            return self.refuse_slot(req.session_id, &req.slot_id, reason);
+        }
+        self.sign_with_slot(req.session_id, &req.slot_id, &req.signing_package)
+    }
+
+    fn check_policy_request(&self, req: &SignPolicyRequestPayload, now: u64) -> Result<(), String> {
+        if req.max_ttl_secs != self.policy.max_ttl_secs {
+            return Err(format!(
+                "policy max_ttl_secs {} does not match signer policy {}",
+                req.max_ttl_secs, self.policy.max_ttl_secs
+            ));
+        }
+        let max_valid_until = now
+            .saturating_add(POLICY_LIFETIME_SECS)
+            .saturating_add(CLOCK_SKEW_SECS);
+        if req.valid_until_unix <= now || req.valid_until_unix > max_valid_until {
+            return Err("policy valid_until_unix out of range".into());
+        }
+        let expected = policy_signing_bytes(req.max_ttl_secs, req.valid_until_unix);
+        if req.signing_package.message() != expected.as_slice() {
+            return Err("SigningPackage payload mismatch with policy statement".into());
+        }
+        Ok(())
+    }
+
+    fn sign_with_slot(
+        &self,
+        session_id: u128,
+        slot_id: &NonceSlotId,
+        signing_package: &frost::SigningPackage,
+    ) -> QuorumRpcMessage {
+        let signer_id = *self.key_package.identifier();
+        // Atomically consume the one-time nonce under mutex lock and generate 1 replenishment
         let (nonces, replenish) = {
             let mut vault = match self.vault.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            let Some(n) = vault.take_once(&req.slot_id) else {
+            let Some(n) = vault.take_once(slot_id) else {
                 return QuorumRpcMessage::SignCertReject {
                     session_id,
                     signer_id,
@@ -177,8 +219,8 @@ impl SignerState {
             (n, rep)
         };
 
-        // 4. Compute FROST Round 2 partial signature; nonces auto-zeroized on drop
-        match frost::round2::sign(&req.signing_package, &nonces, &self.key_package) {
+        // Compute FROST Round 2 partial signature; nonces auto-zeroized on drop
+        match frost::round2::sign(signing_package, &nonces, &self.key_package) {
             Ok(signature_share) => {
                 QuorumRpcMessage::SignCertResponse(Box::new(SignCertResponsePayload {
                     session_id,
@@ -216,16 +258,21 @@ impl SignerState {
         authorize(&policy, &request, now_unix())
     }
 
-    /// Refuses `req`: discards the nonce it named, unused, and offers one
+    /// Refuses a signing request: discards the nonce it named, unused, and offers one
     /// fresh commitment in its place. Only a nonce actually discarded is
     /// replaced, so a coordinator cannot grow the vault with bogus slots.
-    fn refuse(&self, req: &SignCertRequestPayload, reason: String) -> QuorumRpcMessage {
+    fn refuse_slot(
+        &self,
+        session_id: u128,
+        slot_id: &NonceSlotId,
+        reason: String,
+    ) -> QuorumRpcMessage {
         let replenish_commitment = {
             let mut vault = match self.vault.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            vault.take_once(&req.slot_id).and_then(|_| {
+            vault.take_once(slot_id).and_then(|_| {
                 vault
                     .preprocess_batch(self.key_package.signing_share(), 1)
                     .pop()
@@ -233,10 +280,67 @@ impl SignerState {
             })
         };
         QuorumRpcMessage::SignCertReject {
-            session_id: req.session_id,
+            session_id,
             signer_id: *self.key_package.identifier(),
             reason,
             replenish_commitment,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::threshold::dealer_generate;
+
+    #[test]
+    fn check_policy_request_validates_ttl_window_and_message() {
+        let (pubkey_package, key_packages) = dealer_generate(2, 3).unwrap();
+        let kp = key_packages.values().next().unwrap().clone();
+        let policy = SignerPolicy {
+            max_ttl_secs: 3_600,
+            ..SignerPolicy::default()
+        };
+        let signer = SignerState::new(kp, pubkey_package, policy);
+        let now = 10_000;
+        let max_valid = now + POLICY_LIFETIME_SECS + CLOCK_SKEW_SECS;
+
+        let mk_req = |ttl: u64, valid_until: u64, msg: Vec<u8>| {
+            let pkg = frost::SigningPackage::new(BTreeMap::new(), &msg);
+            SignPolicyRequestPayload {
+                session_id: 1,
+                slot_id: NonceSlotId {
+                    boot_epoch_id: 1,
+                    sequence_idx: 1,
+                },
+                signing_package: pkg,
+                max_ttl_secs: ttl,
+                valid_until_unix: valid_until,
+            }
+        };
+
+        // Valid at exact upper bound.
+        let ok_req = mk_req(3_600, max_valid, policy_signing_bytes(3_600, max_valid));
+        assert!(signer.check_policy_request(&ok_req, now).is_ok());
+
+        // Exceeds upper bound by 1 s.
+        let too_long = mk_req(
+            3_600,
+            max_valid + 1,
+            policy_signing_bytes(3_600, max_valid + 1),
+        );
+        assert!(signer.check_policy_request(&too_long, now).is_err());
+
+        // Already expired (`valid_until == now`).
+        let expired = mk_req(3_600, now, policy_signing_bytes(3_600, now));
+        assert!(signer.check_policy_request(&expired, now).is_err());
+
+        // Wrong max_ttl_secs.
+        let wrong_ttl = mk_req(60, max_valid, policy_signing_bytes(60, max_valid));
+        assert!(signer.check_policy_request(&wrong_ttl, now).is_err());
+
+        // Message does not match policy_signing_bytes.
+        let wrong_msg = mk_req(3_600, max_valid, b"not-a-policy".to_vec());
+        assert!(signer.check_policy_request(&wrong_msg, now).is_err());
     }
 }

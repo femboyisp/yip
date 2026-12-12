@@ -22,7 +22,9 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use yip_membership::cert::{verify_cert, Cert, TAG_NODE_IPV4, TAG_PQ_ENCAPS_KEY};
 
-use crate::rpc::{serde_bytes_64, verify_enrollment_pop, CertTbs, EnrollmentCredential};
+use crate::rpc::{
+    serde_bytes_64, verify_enrollment_pop, CertTbs, EnrollmentCredential, SignedPolicy,
+};
 
 /// Domain separation for the administrator's signature over a bootstrap token.
 pub const BOOTSTRAP_TOKEN_CONTEXT: &[u8] = b"YIP-CA-BOOTSTRAP-TOKEN-V1";
@@ -30,6 +32,43 @@ pub const BOOTSTRAP_TOKEN_CONTEXT: &[u8] = b"YIP-CA-BOOTSTRAP-TOKEN-V1";
 /// Domain separation for a renewing node's signature over its old certificate
 /// and the new request.
 pub const RENEWAL_CONTEXT: &[u8] = b"YIP-CA-RENEWAL-V1";
+
+/// Domain separation for the CA's group signature over its published
+/// `max_ttl_secs` policy in enrollment challenges (#433).
+pub const CA_POLICY_CONTEXT: &[u8] = b"YIP-CA-POLICY-V1";
+
+/// How long a CA-signed policy statement stays valid.
+pub const POLICY_LIFETIME_SECS: u64 = 3_600;
+
+/// Refresh a cached signed policy when fewer than this many seconds remain.
+pub const POLICY_REFRESH_MARGIN_SECS: u64 = 300;
+
+/// Canonical bytes signed by the CA group key for a [`SignedPolicy`].
+pub fn policy_signing_bytes(max_ttl_secs: u64, valid_until_unix: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(CA_POLICY_CONTEXT.len() + 16);
+    out.extend_from_slice(CA_POLICY_CONTEXT);
+    out.extend_from_slice(&max_ttl_secs.to_le_bytes());
+    out.extend_from_slice(&valid_until_unix.to_le_bytes());
+    out
+}
+
+/// Verifies a [`SignedPolicy`] against `ca_pubkey` and checks that it has not
+/// expired at `now_unix`.
+pub fn verify_signed_policy(
+    ca_pubkey: &[u8; 32],
+    policy: &SignedPolicy,
+    now_unix: u64,
+) -> Result<(), String> {
+    if policy.valid_until_unix <= now_unix {
+        return Err("CA challenge policy has expired".into());
+    }
+    let vk = VerifyingKey::from_bytes(ca_pubkey)
+        .map_err(|_| "invalid CA public key for policy verification".to_string())?;
+    let sig = Signature::from_bytes(&policy.signature);
+    let msg = policy_signing_bytes(policy.max_ttl_secs, policy.valid_until_unix);
+    vk.verify_strict(&msg, &sig)
+        .map_err(|_| "CA challenge policy signature failed verification".to_string())
+}
 
 /// How far a request's `not_before` may sit from the CA's clock, and how much
 /// clock skew an old certificate's expiry is allowed.

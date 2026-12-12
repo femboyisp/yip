@@ -5,17 +5,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use frost_ed25519 as frost;
 use rand::RngCore;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
 use crate::policy::{
-    authorize, now_unix, EnrollmentPolicy, EnrollmentRequest, COORDINATOR_MARGIN_SECS,
+    authorize, now_unix, policy_signing_bytes, EnrollmentPolicy, EnrollmentRequest,
+    COORDINATOR_MARGIN_SECS, POLICY_LIFETIME_SECS, POLICY_REFRESH_MARGIN_SECS,
 };
 use crate::roast_coordinator::RoastCoordinator;
 use crate::rpc::{
     CaWireMessage, ClientRpcRequest, ClientRpcResponse, QuorumRpcMessage, SignCertRequestPayload,
+    SignPolicyRequestPayload, SignedPolicy,
 };
 use crate::signer_daemon::{group_pubkey, SignerPolicy, SignerState};
 use yip_membership::cert::Cert;
@@ -24,13 +26,25 @@ use yip_membership::cert::Cert;
 pub async fn read_framed<T: serde::de::DeserializeOwned>(
     stream: &mut TcpStream,
 ) -> Result<T, std::io::Error> {
-    let buf = read_frame_bytes(stream).await?;
+    read_framed_io(stream).await
+}
+
+async fn read_framed_io<T: serde::de::DeserializeOwned, R: AsyncRead + Unpin>(
+    stream: &mut R,
+) -> Result<T, std::io::Error> {
+    let buf = read_frame_bytes_io(stream).await?;
     postcard::from_bytes(&buf)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
 }
 
 /// Reads one length-prefixed frame without decoding it.
 pub async fn read_frame_bytes(stream: &mut TcpStream) -> Result<Vec<u8>, std::io::Error> {
+    read_frame_bytes_io(stream).await
+}
+
+async fn read_frame_bytes_io<R: AsyncRead + Unpin>(
+    stream: &mut R,
+) -> Result<Vec<u8>, std::io::Error> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
@@ -50,6 +64,13 @@ pub async fn write_framed<T: serde::Serialize>(
     stream: &mut TcpStream,
     msg: &T,
 ) -> Result<(), std::io::Error> {
+    write_framed_io(stream, msg).await
+}
+
+async fn write_framed_io<T: serde::Serialize, W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    msg: &T,
+) -> Result<(), std::io::Error> {
     let bytes = postcard::to_allocvec(msg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
     let len = bytes.len() as u32;
@@ -65,6 +86,9 @@ pub struct CoordinatorState {
     pub pubkey_package: frost::keys::PublicKeyPackage,
     pub signer_txs: BTreeMap<frost::Identifier, mpsc::Sender<QuorumRpcMessage>>,
     pub roast: RoastCoordinator,
+    /// Cached CA-signed `max_ttl_secs` policy statement (#433), refreshed at most
+    /// once per `POLICY_LIFETIME_SECS - POLICY_REFRESH_MARGIN_SECS`.
+    pub cached_policy: Option<SignedPolicy>,
 }
 
 impl CoordinatorState {
@@ -74,8 +98,107 @@ impl CoordinatorState {
             pubkey_package: pubkey_package.clone(),
             signer_txs: BTreeMap::new(),
             roast: RoastCoordinator::new(threshold, pubkey_package, Vec::new()),
+            cached_policy: None,
         }
     }
+}
+
+pub(crate) fn cached_policy_is_fresh(policy: &SignedPolicy, max_ttl_secs: u64, now: u64) -> bool {
+    policy.max_ttl_secs == max_ttl_secs
+        && policy.valid_until_unix > now.saturating_add(POLICY_REFRESH_MARGIN_SECS)
+}
+
+/// Returns a fresh CA-signed policy statement for `max_ttl_secs`, reusing the
+/// cached one when it still has more than `POLICY_REFRESH_MARGIN_SECS` left.
+/// Serialized by `policy_lock` so concurrent `GetChallenge` requests do not
+/// trigger duplicate FROST signing rounds.
+async fn ensure_signed_policy(
+    state: &Arc<Mutex<CoordinatorState>>,
+    policy_lock: &Arc<Mutex<()>>,
+    max_ttl_secs: u64,
+) -> Option<SignedPolicy> {
+    let _guard = policy_lock.lock().await;
+    let now = now_unix();
+    {
+        let s = state.lock().await;
+        if let Some(ref p) = s.cached_policy {
+            if cached_policy_is_fresh(p, max_ttl_secs, now) {
+                return Some(p.clone());
+            }
+        }
+    }
+
+    let valid_until_unix = now.saturating_add(POLICY_LIFETIME_SECS);
+    let msg = policy_signing_bytes(max_ttl_secs, valid_until_unix);
+
+    let mut session_info = None;
+    let mut signers_to_dispatch = Vec::new();
+    for _ in 0..40 {
+        let mut s = state.lock().await;
+        s.roast.message = msg.clone();
+        if let Some((session_id, pkg, slot_map)) = s.roast.try_spawn_session() {
+            session_info = Some(session_id);
+            for (id, slot) in slot_map {
+                if let Some(tx) = s.signer_txs.get(&id) {
+                    let req = SignPolicyRequestPayload {
+                        session_id,
+                        slot_id: slot,
+                        signing_package: pkg.clone(),
+                        max_ttl_secs,
+                        valid_until_unix,
+                    };
+                    signers_to_dispatch.push((tx.clone(), req));
+                }
+            }
+            break;
+        }
+        drop(s);
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let session_id = session_info?;
+    for (tx, req) in signers_to_dispatch {
+        let _ = tx
+            .send(QuorumRpcMessage::SignPolicyRequest(Box::new(req)))
+            .await;
+    }
+
+    let mut final_sig = None;
+    for _ in 0..120 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let s = state.lock().await;
+        if let Some(session) = s.roast.active_sessions.get(&session_id) {
+            if session.refusal.is_some() {
+                break;
+            }
+            if session.collected_shares.len() >= s.threshold {
+                if let Ok(sig) = frost::aggregate(
+                    &session.signing_package,
+                    &session.collected_shares,
+                    &s.pubkey_package,
+                ) {
+                    final_sig = Some(sig);
+                    break;
+                }
+            }
+        }
+    }
+    state.lock().await.roast.end_session(session_id);
+
+    let sig = final_sig?;
+    let sig_bytes = sig.serialize().ok()?;
+    let mut signature = [0u8; 64];
+    if sig_bytes.len() != 64 {
+        return None;
+    }
+    signature.copy_from_slice(&sig_bytes);
+    let signed = SignedPolicy {
+        max_ttl_secs,
+        valid_until_unix,
+        signature,
+    };
+    state.lock().await.cached_policy = Some(signed.clone());
+    Some(signed)
 }
 
 /// Runs the Coordinator daemon loop.
@@ -92,10 +215,12 @@ pub async fn run_coordinator(
         ..policy.enrollment_policy(group_pubkey(&pubkey_package))
     });
     let state = Arc::new(Mutex::new(CoordinatorState::new(threshold, pubkey_package)));
+    let policy_lock = Arc::new(Mutex::new(()));
 
     loop {
         let (mut socket, _) = listener.accept().await?;
         let state = Arc::clone(&state);
+        let policy_lock = Arc::clone(&policy_lock);
         let enrollment_policy = Arc::clone(&enrollment_policy);
 
         tokio::spawn(async move {
@@ -106,7 +231,9 @@ pub async fn run_coordinator(
                     commitments,
                     ..
                 })) => {
-                    // Handle persistent Signer connection
+                    // Handle persistent Signer connection: split read/write halves so
+                    // outbound writes never cancel an in-progress `read_framed` mid-frame.
+                    let (mut read_half, mut write_half) = socket.into_split();
                     let (tx, mut rx) = mpsc::channel::<QuorumRpcMessage>(32);
                     {
                         let mut s = state.lock().await;
@@ -114,45 +241,47 @@ pub async fn run_coordinator(
                         s.roast.register_commitments(signer_id, commitments);
                     }
 
+                    let writer_task = tokio::spawn(async move {
+                        while let Some(out_msg) = rx.recv().await {
+                            let wire_msg = CaWireMessage::Quorum(out_msg);
+                            if write_framed_io(&mut write_half, &wire_msg).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+
                     loop {
-                        tokio::select! {
-                            Some(out_msg) = rx.recv() => {
-                                let wire_msg = CaWireMessage::Quorum(out_msg);
-                                if write_framed(&mut socket, &wire_msg).await.is_err() {
-                                    break;
-                                }
+                        match read_framed_io::<CaWireMessage, _>(&mut read_half).await {
+                            Ok(CaWireMessage::Quorum(QuorumRpcMessage::SignCertResponse(
+                                payload,
+                            ))) => {
+                                let mut s = state.lock().await;
+                                let _ = s.roast.receive_share(
+                                    payload.session_id,
+                                    signer_id,
+                                    payload.signature_share,
+                                    payload.replenish_commitment,
+                                );
                             }
-                            in_msg = read_framed::<CaWireMessage>(&mut socket) => {
-                                match in_msg {
-                                    Ok(CaWireMessage::Quorum(QuorumRpcMessage::SignCertResponse(payload))) => {
-                                        let mut s = state.lock().await;
-                                        let _ = s.roast.receive_share(
-                                            payload.session_id,
-                                            signer_id,
-                                            payload.signature_share,
-                                            payload.replenish_commitment,
-                                        );
-                                    }
-                                    Ok(CaWireMessage::Quorum(QuorumRpcMessage::SignCertReject {
-                                        session_id,
-                                        reason,
-                                        replenish_commitment,
-                                        ..
-                                    })) => {
-                                        let mut s = state.lock().await;
-                                        s.roast.receive_refusal(
-                                            session_id,
-                                            signer_id,
-                                            reason,
-                                            replenish_commitment.map(|b| *b),
-                                        );
-                                    }
-                                    _ => break,
-                                }
+                            Ok(CaWireMessage::Quorum(QuorumRpcMessage::SignCertReject {
+                                session_id,
+                                reason,
+                                replenish_commitment,
+                                ..
+                            })) => {
+                                let mut s = state.lock().await;
+                                s.roast.receive_refusal(
+                                    session_id,
+                                    signer_id,
+                                    reason,
+                                    replenish_commitment.map(|b| *b),
+                                );
                             }
+                            _ => break,
                         }
                     }
 
+                    writer_task.abort();
                     let mut s = state.lock().await;
                     s.signer_txs.remove(&signer_id);
                     s.roast.signer_disconnected(signer_id);
@@ -167,10 +296,14 @@ pub async fn run_coordinator(
                         .as_secs()
                         + 300;
 
+                    let signed_policy =
+                        ensure_signed_policy(&state, &policy_lock, enrollment_policy.max_ttl_secs)
+                            .await;
                     let resp = CaWireMessage::ClientResp(ClientRpcResponse::Challenge {
                         challenge_nonce,
                         expires_at_unix,
                         max_ttl_secs: enrollment_policy.max_ttl_secs,
+                        signed_policy,
                     });
                     if write_framed(&mut socket, &resp).await.is_err() {
                         return;
@@ -353,11 +486,43 @@ pub async fn run_signer(
             Err(_) => break,
         };
 
-        if let CaWireMessage::Quorum(QuorumRpcMessage::SignCertRequest(req)) = msg {
-            let resp = signer.handle_sign_request(&req);
-            write_framed(&mut stream, &CaWireMessage::Quorum(resp)).await?;
+        match msg {
+            CaWireMessage::Quorum(QuorumRpcMessage::SignCertRequest(req)) => {
+                let resp = signer.handle_sign_request(&req);
+                write_framed(&mut stream, &CaWireMessage::Quorum(resp)).await?;
+            }
+            CaWireMessage::Quorum(QuorumRpcMessage::SignPolicyRequest(req)) => {
+                let resp = signer.handle_sign_policy_request(&req);
+                write_framed(&mut stream, &CaWireMessage::Quorum(resp)).await?;
+            }
+            _ => {}
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_policy_freshness_boundaries() {
+        let p = SignedPolicy {
+            max_ttl_secs: 3_600,
+            valid_until_unix: 10_000,
+            signature: [0u8; 64],
+        };
+        assert!(cached_policy_is_fresh(
+            &p,
+            3_600,
+            10_000 - POLICY_REFRESH_MARGIN_SECS - 1
+        ));
+        assert!(!cached_policy_is_fresh(
+            &p,
+            3_600,
+            10_000 - POLICY_REFRESH_MARGIN_SECS
+        ));
+        assert!(!cached_policy_is_fresh(&p, 7_200, 1_000));
+    }
 }
