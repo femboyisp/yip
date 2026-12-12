@@ -528,9 +528,10 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("cannot save"));
-        // A later save that works clears it.
+        // A later save clears the stale error immediately when queued.
         private_dir(&dir);
         r.queue_save(path.clone(), test_cert(600));
+        assert_eq!(r.last_save_error, None);
         r.wait_for_save();
         assert_eq!(r.last_save_error, None);
         std::fs::remove_dir_all(&dir).unwrap();

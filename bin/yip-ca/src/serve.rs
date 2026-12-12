@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use frost_ed25519 as frost;
 use rand::RngCore;
@@ -80,6 +80,11 @@ async fn write_framed_io<T: serde::Serialize, W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Cooldown after a failed policy-signing attempt so a quorum outage or signer
+/// policy mismatch does not allow unauthenticated `GetChallenge` requests to
+/// stall behind `policy_lock` or drain FROST commitments.
+const POLICY_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
+
 /// Shared coordinator state managing connected signers and ROAST coordination.
 pub struct CoordinatorState {
     pub threshold: usize,
@@ -89,6 +94,9 @@ pub struct CoordinatorState {
     /// Cached CA-signed `max_ttl_secs` policy statement (#433), refreshed at most
     /// once per `POLICY_LIFETIME_SECS - POLICY_REFRESH_MARGIN_SECS`.
     pub cached_policy: Option<SignedPolicy>,
+    /// Earliest instant at which another policy-signing round may be attempted
+    /// after a failure.
+    pub policy_retry_after: Option<Instant>,
 }
 
 impl CoordinatorState {
@@ -99,6 +107,7 @@ impl CoordinatorState {
             signer_txs: BTreeMap::new(),
             roast: RoastCoordinator::new(threshold, pubkey_package, Vec::new()),
             cached_policy: None,
+            policy_retry_after: None,
         }
     }
 }
@@ -108,10 +117,15 @@ pub(crate) fn cached_policy_is_fresh(policy: &SignedPolicy, max_ttl_secs: u64, n
         && policy.valid_until_unix > now.saturating_add(POLICY_REFRESH_MARGIN_SECS)
 }
 
+pub(crate) fn cached_policy_is_usable(policy: &SignedPolicy, max_ttl_secs: u64, now: u64) -> bool {
+    policy.max_ttl_secs == max_ttl_secs && policy.valid_until_unix > now
+}
+
 /// Returns a fresh CA-signed policy statement for `max_ttl_secs`, reusing the
 /// cached one when it still has more than `POLICY_REFRESH_MARGIN_SECS` left.
 /// Serialized by `policy_lock` so concurrent `GetChallenge` requests do not
-/// trigger duplicate FROST signing rounds.
+/// trigger duplicate FROST signing rounds; backs off for `POLICY_RETRY_COOLDOWN`
+/// on failure and falls back to any still-unexpired cached policy.
 async fn ensure_signed_policy(
     state: &Arc<Mutex<CoordinatorState>>,
     policy_lock: &Arc<Mutex<()>>,
@@ -119,14 +133,23 @@ async fn ensure_signed_policy(
 ) -> Option<SignedPolicy> {
     let _guard = policy_lock.lock().await;
     let now = now_unix();
-    {
+    let fallback = {
         let s = state.lock().await;
         if let Some(ref p) = s.cached_policy {
             if cached_policy_is_fresh(p, max_ttl_secs, now) {
                 return Some(p.clone());
             }
         }
-    }
+        let usable = s
+            .cached_policy
+            .as_ref()
+            .filter(|p| cached_policy_is_usable(p, max_ttl_secs, now))
+            .cloned();
+        if s.policy_retry_after.is_some_and(|t| Instant::now() < t) {
+            return usable;
+        }
+        usable
+    };
 
     let valid_until_unix = now.saturating_add(POLICY_LIFETIME_SECS);
     let msg = policy_signing_bytes(max_ttl_secs, valid_until_unix);
@@ -153,10 +176,13 @@ async fn ensure_signed_policy(
             break;
         }
         drop(s);
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
-    let session_id = session_info?;
+    let Some(session_id) = session_info else {
+        state.lock().await.policy_retry_after = Some(Instant::now() + POLICY_RETRY_COOLDOWN);
+        return fallback;
+    };
     for (tx, req) in signers_to_dispatch {
         let _ = tx
             .send(QuorumRpcMessage::SignPolicyRequest(Box::new(req)))
@@ -165,7 +191,7 @@ async fn ensure_signed_policy(
 
     let mut final_sig = None;
     for _ in 0..120 {
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
         let s = state.lock().await;
         if let Some(session) = s.roast.active_sessions.get(&session_id) {
             if session.refusal.is_some() {
@@ -185,11 +211,18 @@ async fn ensure_signed_policy(
     }
     state.lock().await.roast.end_session(session_id);
 
-    let sig = final_sig?;
-    let sig_bytes = sig.serialize().ok()?;
+    let Some(sig) = final_sig else {
+        state.lock().await.policy_retry_after = Some(Instant::now() + POLICY_RETRY_COOLDOWN);
+        return fallback;
+    };
+    let Ok(sig_bytes) = sig.serialize() else {
+        state.lock().await.policy_retry_after = Some(Instant::now() + POLICY_RETRY_COOLDOWN);
+        return fallback;
+    };
     let mut signature = [0u8; 64];
     if sig_bytes.len() != 64 {
-        return None;
+        state.lock().await.policy_retry_after = Some(Instant::now() + POLICY_RETRY_COOLDOWN);
+        return fallback;
     }
     signature.copy_from_slice(&sig_bytes);
     let signed = SignedPolicy {
@@ -197,7 +230,9 @@ async fn ensure_signed_policy(
         valid_until_unix,
         signature,
     };
-    state.lock().await.cached_policy = Some(signed.clone());
+    let mut s = state.lock().await;
+    s.cached_policy = Some(signed.clone());
+    s.policy_retry_after = None;
     Some(signed)
 }
 
@@ -235,13 +270,14 @@ pub async fn run_coordinator(
                     // outbound writes never cancel an in-progress `read_framed` mid-frame.
                     let (mut read_half, mut write_half) = socket.into_split();
                     let (tx, mut rx) = mpsc::channel::<QuorumRpcMessage>(32);
+                    let my_tx = tx.clone();
                     {
                         let mut s = state.lock().await;
                         s.signer_txs.insert(signer_id, tx);
                         s.roast.register_commitments(signer_id, commitments);
                     }
 
-                    let writer_task = tokio::spawn(async move {
+                    let mut writer_task = tokio::spawn(async move {
                         while let Some(out_msg) = rx.recv().await {
                             let wire_msg = CaWireMessage::Quorum(out_msg);
                             if write_framed_io(&mut write_half, &wire_msg).await.is_err() {
@@ -251,40 +287,52 @@ pub async fn run_coordinator(
                     });
 
                     loop {
-                        match read_framed_io::<CaWireMessage, _>(&mut read_half).await {
-                            Ok(CaWireMessage::Quorum(QuorumRpcMessage::SignCertResponse(
-                                payload,
-                            ))) => {
-                                let mut s = state.lock().await;
-                                let _ = s.roast.receive_share(
-                                    payload.session_id,
-                                    signer_id,
-                                    payload.signature_share,
-                                    payload.replenish_commitment,
-                                );
+                        tokio::select! {
+                            // If writer_task exits (broken pipe), tear down the connection
+                            // immediately (dropping read_half is cancel-safe).
+                            _ = &mut writer_task => break,
+                            in_msg = read_framed_io::<CaWireMessage, _>(&mut read_half) => {
+                                match in_msg {
+                                    Ok(CaWireMessage::Quorum(QuorumRpcMessage::SignCertResponse(
+                                        payload,
+                                    ))) => {
+                                        let mut s = state.lock().await;
+                                        let _ = s.roast.receive_share(
+                                            payload.session_id,
+                                            signer_id,
+                                            payload.signature_share,
+                                            payload.replenish_commitment,
+                                        );
+                                    }
+                                    Ok(CaWireMessage::Quorum(QuorumRpcMessage::SignCertReject {
+                                        session_id,
+                                        reason,
+                                        replenish_commitment,
+                                        ..
+                                    })) => {
+                                        let mut s = state.lock().await;
+                                        s.roast.receive_refusal(
+                                            session_id,
+                                            signer_id,
+                                            reason,
+                                            replenish_commitment.map(|b| *b),
+                                        );
+                                    }
+                                    _ => break,
+                                }
                             }
-                            Ok(CaWireMessage::Quorum(QuorumRpcMessage::SignCertReject {
-                                session_id,
-                                reason,
-                                replenish_commitment,
-                                ..
-                            })) => {
-                                let mut s = state.lock().await;
-                                s.roast.receive_refusal(
-                                    session_id,
-                                    signer_id,
-                                    reason,
-                                    replenish_commitment.map(|b| *b),
-                                );
-                            }
-                            _ => break,
                         }
                     }
 
                     writer_task.abort();
                     let mut s = state.lock().await;
-                    s.signer_txs.remove(&signer_id);
-                    s.roast.signer_disconnected(signer_id);
+                    if s.signer_txs
+                        .get(&signer_id)
+                        .is_some_and(|cur| cur.same_channel(&my_tx))
+                    {
+                        s.signer_txs.remove(&signer_id);
+                        s.roast.signer_disconnected(signer_id);
+                    }
                 }
                 Ok(CaWireMessage::ClientReq(ClientRpcRequest::GetChallenge)) => {
                     // Handle client enrollment challenge request
@@ -524,5 +572,8 @@ mod tests {
             10_000 - POLICY_REFRESH_MARGIN_SECS
         ));
         assert!(!cached_policy_is_fresh(&p, 7_200, 1_000));
+        assert!(cached_policy_is_usable(&p, 3_600, 9_999));
+        assert!(!cached_policy_is_usable(&p, 3_600, 10_000));
+        assert!(!cached_policy_is_usable(&p, 7_200, 1_000));
     }
 }

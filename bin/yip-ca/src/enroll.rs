@@ -222,19 +222,27 @@ fn decode_challenge(frame: &[u8]) -> Result<([u8; 32], u64, Option<SignedPolicy>
         }
         Ok(_) => Err("expected challenge response from server".into()),
         Err(e) => {
-            if let Ok(PrePolicyWire::ClientResp(PrePolicyResponse::Challenge {
-                challenge_nonce,
-                max_ttl_secs,
-                ..
-            })) = postcard::from_bytes::<PrePolicyWire>(frame)
+            if let Ok((
+                PrePolicyWire::ClientResp(PrePolicyResponse::Challenge {
+                    challenge_nonce,
+                    max_ttl_secs,
+                    ..
+                }),
+                rem,
+            )) = postcard::take_from_bytes::<PrePolicyWire>(frame)
             {
-                return Ok((challenge_nonce, max_ttl_secs, None));
+                if rem.is_empty() {
+                    return Ok((challenge_nonce, max_ttl_secs, None));
+                }
             }
-            match postcard::from_bytes::<LegacyWire>(frame) {
-                Ok(LegacyWire::ClientResp(LegacyResponse::Challenge {
-                    challenge_nonce, ..
-                })) => Ok((challenge_nonce, u64::MAX, None)),
-                Err(_) => Err(format!("failed to read challenge: {e}")),
+            match postcard::take_from_bytes::<LegacyWire>(frame) {
+                Ok((
+                    LegacyWire::ClientResp(LegacyResponse::Challenge {
+                        challenge_nonce, ..
+                    }),
+                    [],
+                )) => Ok((challenge_nonce, u64::MAX, None)),
+                _ => Err(format!("failed to read challenge: {e}")),
             }
         }
     }
@@ -333,6 +341,15 @@ mod tests {
         assert_eq!(nonce, [7; 32]);
         assert_eq!(ttl, 3_600);
         assert_eq!(sp.as_ref(), Some(&policy));
+
+        // Forward compatibility: 0.2.x (LegacyWire) and pre-#433 0.3.x (PrePolicyWire)
+        // clients ignore trailing bytes and still decode challenges from a #433 CA.
+        assert!(postcard::from_bytes::<LegacyWire>(&frame).is_ok());
+        assert!(postcard::from_bytes::<PrePolicyWire>(&frame).is_ok());
+
+        // Truncated signed_policy must fail rather than silently falling back to PrePolicyWire.
+        let truncated = &frame[..frame.len() - 10];
+        assert!(decode_challenge(truncated).is_err());
 
         // Valid signed policy is accepted and caps to 3_600.
         assert_eq!(

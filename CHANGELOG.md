@@ -7,7 +7,7 @@ All notable changes to this project are documented here, following
 
 ### Security
 - **Authenticated CA Renewal Policy & Renewal Validity-Extension Guard (`bin/yip-ca`, `bin/yipd`, #433).**
-  - `yip-ca` signers now threshold-sign a cached `SignedPolicy` (`CA_POLICY_CONTEXT`, `max_ttl_secs`, `valid_until_unix`) attached to `ClientRpcResponse::Challenge` (cached for 1 hour so `GetChallenge` cannot be used for pre-auth FROST nonce DoS).
+  - `yip-ca` signers now threshold-sign a cached `SignedPolicy` (`CA_POLICY_CONTEXT`, `max_ttl_secs`, `valid_until_unix`) attached to `ClientRpcResponse::Challenge` (cached for 1 hour with failure cooldown and unexpired-cache fallback so `GetChallenge` cannot be used for pre-auth FROST nonce DoS). When upgrading an online threshold CA, upgrade signers before the coordinator (and nodes before the CA).
   - `yipd` verifies `SignedPolicy` against its trusted `ca_pubkeys` before trusting `max_ttl_secs` to cap renewal lifetime, rejecting tampered/expired policies and ignoring unauthenticated `max_ttl_secs` (preserving 0.2.x and pre-#433 0.3.x CA upgrade compatibility while defeating MITM stripping).
   - `PeerManager::install_renewed_cert` now rejects any renewed certificate whose `not_after <= own.not_after`, preventing an on-path attacker from forcing premature expiration onto disk.
   - `PeerManager::cert_renewal_status` now reports `renewal_in_progress = true` until the off-thread atomic `cert=` save completes (clearing stale `last_save_error` on new saves), closing the `yipd cert renew` status race.

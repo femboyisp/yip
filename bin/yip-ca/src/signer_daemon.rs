@@ -342,5 +342,39 @@ mod tests {
         // Message does not match policy_signing_bytes.
         let wrong_msg = mk_req(3_600, max_valid, b"not-a-policy".to_vec());
         assert!(signer.check_policy_request(&wrong_msg, now).is_err());
+
+        // handle_sign_policy_request must refuse invalid requests, consume the slot,
+        // and return a replenishment commitment (kills deleting check_policy_request guard).
+        let (slot_id, _comm) = signer
+            .vault
+            .lock()
+            .unwrap()
+            .preprocess_batch(signer.key_package.signing_share(), 1)
+            .pop()
+            .unwrap();
+        let bad_valid = now_unix() + POLICY_LIFETIME_SECS;
+        let bad_pkg =
+            frost::SigningPackage::new(BTreeMap::new(), &policy_signing_bytes(60, bad_valid));
+        let bad_req = SignPolicyRequestPayload {
+            session_id: 7,
+            slot_id,
+            signing_package: bad_pkg,
+            max_ttl_secs: 60,
+            valid_until_unix: bad_valid,
+        };
+        match signer.handle_sign_policy_request(&bad_req) {
+            QuorumRpcMessage::SignCertReject {
+                session_id,
+                reason,
+                replenish_commitment,
+                ..
+            } => {
+                assert_eq!(session_id, 7);
+                assert!(reason.contains("does not match signer policy"), "{reason}");
+                assert!(replenish_commitment.is_some());
+            }
+            other => panic!("expected SignCertReject, got {other:?}"),
+        }
+        assert!(signer.vault.lock().unwrap().take_once(&slot_id).is_none());
     }
 }
