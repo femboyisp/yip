@@ -2719,11 +2719,33 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
         assert_eq!(cfg.ca_public, vec![ca_pub_1, ca_pub_2]);
         assert_eq!(cfg.member_sign_private, Some(member_sign_priv));
         assert_eq!(cfg.network_id, Some(network_id));
-        assert_eq!(cfg.cert, Some(cert));
+        assert_eq!(cfg.cert, Some(cert.clone()));
         assert_eq!(cfg.roots, Some(roots));
+        // A cert loaded from a file is renewed into that file (#422).
+        assert_eq!(cfg.cert_path, Some(cert_path.clone()));
+
+        // Given inline, there is no file to save a renewal to.
+        let inline = text.replace(
+            &format!("cert={}\n", cert_path.display()),
+            &format!("cert={}\n", hex_encode_bytes(&cert_bytes)),
+        );
+        let cfg = Config::parse(&inline).expect("inline cert parses");
+        assert_eq!(cfg.cert, Some(cert));
+        assert_eq!(cfg.cert_path, None);
 
         let _ = std::fs::remove_file(&cert_path);
         let _ = std::fs::remove_file(&roots_path);
+    }
+
+    #[test]
+    fn inline_hex_is_64_or_more_hex_digits() {
+        assert!(is_inline_hex(&"ab".repeat(32)));
+        assert!(
+            !is_inline_hex(&"ab".repeat(31)),
+            "too short for a key or cert"
+        );
+        assert!(!is_inline_hex(&format!("{}/x", "ab".repeat(40))), "a path");
+        assert!(!is_inline_hex("/etc/yip/node.cert"));
     }
 
     #[test]
