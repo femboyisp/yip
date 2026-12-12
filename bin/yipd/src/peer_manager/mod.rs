@@ -1118,6 +1118,11 @@ impl PeerManager {
         self.cover_traffic_ms = cover_traffic_ms;
     }
 
+    /// The post-quantum KEM used for peers without their own `kem`.
+    pub fn default_kem(&self) -> yip_crypto::PqKemAlgorithm {
+        self.default_kem
+    }
+
     /// Set default post-quantum KEM algorithm for this manager and update any non-overridden peers.
     pub fn set_kem(&mut self, kem: yip_crypto::PqKemAlgorithm) {
         self.default_kem = kem;

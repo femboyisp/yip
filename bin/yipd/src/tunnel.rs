@@ -297,36 +297,10 @@ pub fn run(config: Config) -> io::Result<()> {
         membership,
         relay_only,
     );
-    // Enable anti-DPI obfuscation (3a) when the network `obf_psk` is configured.
-    // `None` leaves the manager on the byte-identical 2a/2b/2c plaintext path.
-    manager.set_obf_psk(config.obf_psk);
-    if !config.peer_allowed_ips.is_empty() {
-        manager.set_peer_allowed_ips(config.peer_allowed_ips.clone());
-    }
-    manager.set_peer_allowed_ips_v6(config.peer_allowed_ips_v6.clone());
+    configure_manager(&mut manager, &config, true);
     let local_ipv4 = config
         .node_ipv4
         .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
-    manager.set_local_ipv4(local_ipv4);
-    // Opt-in idle cover traffic (3b Task 4): a no-op unless obf is also on
-    // (`PeerManager::tick_dispatch` gates cover emission on both).
-    if let Some(allow) = config.allow_plaintext_gossip {
-        manager.allow_plaintext_gossip = allow;
-    }
-    manager.set_cover_traffic_ms(config.cover_traffic_ms);
-    manager.set_kem(config.kem);
-    manager.set_traffic_defense(config.traffic_defense.clone());
-    manager.set_threshold_ca_server(config.threshold_ca_server);
-    manager.set_cert_path(config.cert_path.clone());
-    manager.set_listen_port(config.listen.port());
-    manager.set_config_path(config.config_path.clone());
-    if let Some(mtu) = config.mtu {
-        manager.set_mtu(mtu);
-    }
-    if let Some(fec) = config.fec {
-        manager.set_fec_config(fec);
-    }
-    manager.set_crypto_workers(config.crypto_workers);
     let control_handle = if let Some(ref path) = config.control_socket {
         Some(crate::control::ControlHandle::bind_configured(
             path,
@@ -578,6 +552,47 @@ pub fn run(config: Config) -> io::Result<()> {
             &mut manager,
         )
     }
+}
+
+/// Applies every per-node setting from `config` to a `PeerManager`. Both
+/// the single-shard path ([`run`]) and each shard of the sharded path
+/// (`sharding::create_peer_manager`) call this, so a setting cannot reach
+/// one and not the other (#431: `kem=` and `threshold_ca_server` used to
+/// skip sharded nodes). `owns_membership` is true for the manager holding
+/// the membership directory (shard 0): only it renews the certificate.
+pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns_membership: bool) {
+    // Enable anti-DPI obfuscation (3a) when the network `obf_psk` is configured.
+    // `None` leaves the manager on the byte-identical 2a/2b/2c plaintext path.
+    manager.set_obf_psk(config.obf_psk);
+    if !config.peer_allowed_ips.is_empty() {
+        manager.set_peer_allowed_ips(config.peer_allowed_ips.clone());
+    }
+    manager.set_peer_allowed_ips_v6(config.peer_allowed_ips_v6.clone());
+    let local_ipv4 = config
+        .node_ipv4
+        .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
+    manager.set_local_ipv4(local_ipv4);
+    // Opt-in idle cover traffic (3b Task 4): a no-op unless obf is also on
+    // (`PeerManager::tick_dispatch` gates cover emission on both).
+    if let Some(allow) = config.allow_plaintext_gossip {
+        manager.allow_plaintext_gossip = allow;
+    }
+    manager.set_cover_traffic_ms(config.cover_traffic_ms);
+    manager.set_kem(config.kem);
+    manager.set_traffic_defense(config.traffic_defense.clone());
+    if owns_membership {
+        manager.set_threshold_ca_server(config.threshold_ca_server);
+        manager.set_cert_path(config.cert_path.clone());
+    }
+    manager.set_listen_port(config.listen.port());
+    manager.set_config_path(config.config_path.clone());
+    if let Some(mtu) = config.mtu {
+        manager.set_mtu(mtu);
+    }
+    if let Some(fec) = config.fec {
+        manager.set_fec_config(fec);
+    }
+    manager.set_crypto_workers(config.crypto_workers);
 }
 
 /// Clamps the reactor poll timeout (in milliseconds) to the soonest scheduled micro-jitter
