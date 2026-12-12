@@ -7,7 +7,7 @@
 
 use std::io::{self, Write};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -41,6 +41,10 @@ pub(crate) struct CertRenewal {
     /// cert alone would let one short issue (a forged challenge limit, or a
     /// lowered `--max-ttl` raised again later) shorten every later one.
     pub(crate) lifetime_secs: u64,
+    /// The save running on its own thread, if one is.
+    saving: Option<Receiver<Result<(), String>>>,
+    /// A renewed certificate waiting for the running save to finish.
+    pending_save: Option<(PathBuf, Cert)>,
 }
 
 impl CertRenewal {
@@ -72,6 +76,9 @@ impl CertRenewal {
         std::thread::Builder::new()
             .name("yipd-cert-renew".into())
             .spawn(move || {
+                // Spawned from shard 0's thread, which may be pinned to a
+                // busy-polling core.
+                let _ = yip_io::unpin_current_thread();
                 let _ = tx.send(renew(ca, &signing_key, own_cert, ttl_secs));
             })
             .map_err(|e| format!("cannot start the renewal thread: {e}"))?;
@@ -119,6 +126,75 @@ impl CertRenewal {
         let (tx, rx) = mpsc::channel();
         tx.send(result).unwrap();
         self.in_flight = Some(rx);
+    }
+
+    /// Saves `cert` to `path` off the calling (data-plane) thread: two
+    /// fsyncs can take a while. Saves run one at a time, in order; one
+    /// queued behind a running save replaces any earlier one still waiting.
+    pub(crate) fn queue_save(&mut self, path: PathBuf, cert: Cert) {
+        self.pending_save = Some((path, cert));
+        self.poll_save();
+    }
+
+    /// Collects a finished save and starts a waiting one. Never blocks.
+    pub(crate) fn poll_save(&mut self) {
+        if let Some(rx) = &self.saving {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    Err("the save thread stopped without a result".into())
+                }
+            };
+            self.saving = None;
+            self.note_save(result);
+        }
+        let Some((path, cert)) = self.pending_save.take() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("yipd-cert-save".into())
+            .spawn(move || {
+                let _ = yip_io::unpin_current_thread();
+                let result = save_cert(&path, &cert).map_err(|e| {
+                    format!(
+                        "cannot save the renewed certificate to {}: {e}",
+                        path.display()
+                    )
+                });
+                let _ = tx.send(result);
+            });
+        match spawned {
+            Ok(_) => self.saving = Some(rx),
+            Err(e) => self.note_save(Err(format!("cannot start the save thread: {e}"))),
+        }
+    }
+
+    fn note_save(&mut self, result: Result<(), String>) {
+        self.last_save_error = match result {
+            Ok(()) => None,
+            Err(e) => {
+                if self.last_save_error.as_deref() != Some(e.as_str()) {
+                    eprintln!("yipd: {e}; it is in use until the daemon restarts");
+                }
+                Some(e)
+            }
+        };
+    }
+
+    /// Whether a save is running or waiting.
+    pub(crate) fn save_in_progress(&self) -> bool {
+        self.saving.is_some() || self.pending_save.is_some()
+    }
+
+    /// Waits until no save is running or waiting.
+    #[cfg(test)]
+    pub(crate) fn wait_for_save(&mut self) {
+        while self.saving.is_some() || self.pending_save.is_some() {
+            self.poll_save();
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Milliseconds until the next automatic attempt may start.
@@ -394,5 +470,41 @@ mod tests {
         }
         r.start(ca, key, test_cert(100 + 60)).unwrap();
         assert_eq!(r.lifetime_secs, 3_600, "a short cert does not lower it");
+    }
+
+    /// Saves run off the calling thread, one at a time; the last queued
+    /// certificate is the one left on disk, and a failure is reported.
+    #[test]
+    fn saves_run_in_order_off_the_calling_thread() {
+        let dir = std::env::temp_dir().join(format!("yipd-save-queue-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let path = dir.join("node.cert");
+        let mut r = CertRenewal::default();
+        r.queue_save(path.clone(), test_cert(200));
+        assert!(r.save_in_progress());
+        r.queue_save(path.clone(), test_cert(300));
+        r.queue_save(path.clone(), test_cert(400));
+        r.wait_for_save();
+        assert!(!r.save_in_progress());
+        assert_eq!(read_back(&path), test_cert(400));
+        assert_eq!(r.last_save_error, None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        r.queue_save(path.clone(), test_cert(500));
+        r.wait_for_save();
+        assert!(r
+            .last_save_error
+            .as_deref()
+            .unwrap()
+            .contains("cannot save"));
+        // A later save that works clears it.
+        std::fs::create_dir_all(&dir).unwrap();
+        r.queue_save(path.clone(), test_cert(600));
+        r.wait_for_save();
+        assert_eq!(r.last_save_error, None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

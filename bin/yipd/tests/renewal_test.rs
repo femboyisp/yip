@@ -214,6 +214,12 @@ fn test_cert_status_and_renewal_flow() {
         assert!(Instant::now() < deadline, "renewal never finished");
         std::thread::sleep(Duration::from_millis(20));
     }
+    // The save runs on a thread of its own; the tick loop collects it.
+    while pm.cert_save_in_progress() {
+        assert!(Instant::now() < deadline, "save never finished");
+        pm.poll_cert_renewal(0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
     match dispatch_cmd(&mut pm, ControlCmd::CertStatus, "yip0", start_time) {
         ControlResponse::CertStatus {
             not_after,

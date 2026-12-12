@@ -12,6 +12,16 @@ use std::process::Command;
 /// shows `renewals: 0`, the second a renewal in progress; the renew answer
 /// is `renew_reply`; every later status is `final_status`.
 fn fake_daemon(name: &str, renew_reply: &'static str, final_status: &'static str) -> PathBuf {
+    fake_daemon_from(name, 0, renew_reply, final_status)
+}
+
+/// As `fake_daemon`, with `before` renewals already done.
+fn fake_daemon_from(
+    name: &str,
+    before: u64,
+    renew_reply: &'static str,
+    final_status: &'static str,
+) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("yipd-cli-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("ctl.sock");
@@ -27,17 +37,15 @@ fn fake_daemon(name: &str, renew_reply: &'static str, final_status: &'static str
                 continue;
             }
             let reply = if line.contains("renew") {
-                renew_reply
+                renew_reply.to_string()
             } else {
                 statuses += 1;
                 match statuses {
-                    1 => {
-                        r#"{"ok":true,"not_before":1,"not_after":100,"ttl_remaining_secs":50,"renewal_threshold_secs":70,"is_threshold_ca":true,"renewal_in_progress":false,"renewals":0}"#
-                    }
-                    2 => {
-                        r#"{"ok":true,"not_before":1,"not_after":100,"ttl_remaining_secs":50,"renewal_threshold_secs":70,"is_threshold_ca":true,"renewal_in_progress":true,"renewals":0}"#
-                    }
-                    _ => final_status,
+                    1 | 2 => format!(
+                        r#"{{"ok":true,"not_before":1,"not_after":100,"ttl_remaining_secs":50,"renewal_threshold_secs":70,"is_threshold_ca":true,"renewal_in_progress":{},"renewals":{before}}}"#,
+                        statuses == 2
+                    ),
+                    _ => final_status.to_string(),
                 }
             };
             let mut w = stream;
@@ -48,9 +56,14 @@ fn fake_daemon(name: &str, renew_reply: &'static str, final_status: &'static str
 }
 
 fn run_renew(socket: &PathBuf) -> std::process::Output {
+    run_renew_with(socket, &[])
+}
+
+fn run_renew_with(socket: &PathBuf, extra: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_yipd"))
         .args(["cert", "renew", "-c"])
         .arg(socket)
+        .args(extra)
         .output()
         .expect("run yipd")
 }
@@ -72,21 +85,30 @@ fn renew_waits_for_the_background_renewal_and_reports_it() {
         "{stdout}{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert!(
+        stdout.contains("Renewing with the threshold CA"),
+        "{stdout}"
+    );
     assert!(stdout.contains("certificate renewed"), "{stdout}");
     assert!(stdout.contains("New Not After: 4242"), "{stdout}");
 }
 
 #[test]
 fn renew_fails_with_the_daemons_reason() {
-    let socket = fake_daemon(
+    // Five renewals before this one, and still five after: it failed.
+    let socket = fake_daemon_from(
         "fail",
+        5,
         STARTED,
-        r#"{"ok":true,"not_before":1,"not_after":100,"ttl_remaining_secs":50,"renewal_threshold_secs":70,"is_threshold_ca":true,"renewal_in_progress":false,"renewals":0,"last_renewal_error":"a signer refused: expired"}"#,
+        r#"{"ok":true,"not_before":1,"not_after":100,"ttl_remaining_secs":50,"renewal_threshold_secs":70,"is_threshold_ca":true,"renewal_in_progress":false,"renewals":5,"last_renewal_error":"a signer refused: expired"}"#,
     );
     let out = run_renew(&socket);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
-    assert!(stderr.contains("a signer refused: expired"), "{stderr}");
+    assert!(
+        stderr.contains("certificate renewal failed: a signer refused: expired"),
+        "{stderr}"
+    );
 }
 
 /// A daemon from before 0.3.0 renews within the request and says so.
@@ -123,4 +145,35 @@ fn renew_follows_a_renewal_already_running() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(stdout.contains("New Not After: 5151"), "{stdout}");
+}
+
+/// `--json` prints the final status as JSON and nothing else.
+#[test]
+fn renew_json_prints_the_final_status() {
+    let socket = fake_daemon_from(
+        "json",
+        2,
+        STARTED,
+        r#"{"ok":true,"not_before":2,"not_after":6262,"ttl_remaining_secs":4000,"renewal_threshold_secs":2968,"is_threshold_ca":true,"renewal_in_progress":false,"renewals":3,"cert_save_error":"cannot save: read-only"}"#,
+    );
+    let out = run_renew_with(&socket, &["--json"]);
+    assert!(out.status.success());
+    let status: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout is one JSON value");
+    assert_eq!(status["renewals"], 3);
+    assert_eq!(status["not_after"], 6262);
+}
+
+/// A renewal that worked but could not be saved says so.
+#[test]
+fn renew_reports_a_save_error() {
+    let socket = fake_daemon(
+        "save",
+        STARTED,
+        r#"{"ok":true,"not_before":2,"not_after":7272,"ttl_remaining_secs":4000,"renewal_threshold_secs":2968,"is_threshold_ca":true,"renewal_in_progress":false,"renewals":1,"cert_save_error":"cannot save: read-only"}"#,
+    );
+    let out = run_renew(&socket);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success());
+    assert!(stdout.contains("cannot save: read-only"), "{stdout}");
 }
