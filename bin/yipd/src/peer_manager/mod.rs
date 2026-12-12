@@ -1973,13 +1973,11 @@ impl PeerManager {
         if cert.not_after <= now {
             return Err("the CA returned a certificate that has already expired".into());
         }
-        let lifetime = cert.not_after.saturating_sub(cert.not_before);
-        let asked = self.cert_renewal.lifetime_secs;
-        if lifetime < asked {
-            eprintln!(
-                "yipd: the CA issued the certificate for {lifetime} s, shorter than the {asked} s asked; \
-                 later renewals keep asking for {asked} s"
-            );
+        if let Some(warning) = cert_renewal::shortened_warning(
+            cert.not_after.saturating_sub(cert.not_before),
+            self.cert_renewal.lifetime_secs,
+        ) {
+            eprintln!("yipd: {warning}");
         }
         let not_after = cert.not_after;
         let _record = membership.update_own_cert(cert.clone());
