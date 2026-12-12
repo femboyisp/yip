@@ -8,7 +8,7 @@ use crate::rpc::{
     CaWireMessage, CertTbs, ClientRpcRequest, ClientRpcResponse, EnrollmentCredential,
     SubmitEnrollmentPayload, ENROLL_POP_CONTEXT,
 };
-use crate::serve::{read_framed, write_framed};
+use crate::serve::{read_frame_bytes, read_framed, write_framed};
 use yip_membership::cert::Cert;
 
 /// What a node asks the CA to certify.
@@ -65,21 +65,10 @@ pub async fn enroll_node(
         .await
         .map_err(|e| format!("failed to send GetChallenge: {e}"))?;
 
-    let challenge_resp: CaWireMessage = read_framed(&mut stream)
+    let frame = read_frame_bytes(&mut stream)
         .await
         .map_err(|e| format!("failed to read challenge: {e}"))?;
-
-    let (challenge_nonce, max_ttl_secs) = match challenge_resp {
-        CaWireMessage::ClientResp(ClientRpcResponse::Challenge {
-            challenge_nonce,
-            max_ttl_secs,
-            ..
-        }) => (challenge_nonce, max_ttl_secs),
-        CaWireMessage::ClientResp(ClientRpcResponse::Rejected { reason }) => {
-            return Err(format!("server rejected challenge request: {reason}"));
-        }
-        _ => return Err("expected challenge response from server".into()),
-    };
+    let (challenge_nonce, max_ttl_secs) = decode_challenge(&frame)?;
 
     // 2. Build CertTbs
     let now = now_unix();
@@ -154,5 +143,110 @@ pub async fn enroll_node(
             Err(format!("enrollment rejected by CA: {reason}"))
         }
         _ => Err("unexpected enrollment response".into()),
+    }
+}
+
+/// A 0.2.x CA's challenge: today's without `max_ttl_secs`. Mirrors
+/// `CaWireMessage::ClientResp(ClientRpcResponse::Challenge { .. })` up to
+/// that variant, so postcard reads the same variant indices.
+#[derive(serde::Deserialize)]
+enum LegacyWire {
+    Quorum(Never),
+    ClientReq(Never),
+    ClientResp(LegacyResponse),
+}
+
+#[derive(serde::Deserialize)]
+enum LegacyResponse {
+    Challenge {
+        challenge_nonce: [u8; 32],
+        #[expect(dead_code)]
+        expires_at_unix: u64,
+    },
+}
+
+#[derive(serde::Deserialize)]
+enum Never {}
+
+/// The challenge nonce and the CA's longest lifetime from a challenge
+/// frame. A CA older than 0.3.0 does not send its maximum (and enforces
+/// none for renewals): `u64::MAX` then, so the request asks for what it
+/// would have asked for before. This keeps the documented upgrade order,
+/// nodes before the CA, working.
+fn decode_challenge(frame: &[u8]) -> Result<([u8; 32], u64), String> {
+    match postcard::from_bytes::<CaWireMessage>(frame) {
+        Ok(CaWireMessage::ClientResp(ClientRpcResponse::Challenge {
+            challenge_nonce,
+            max_ttl_secs,
+            ..
+        })) => Ok((challenge_nonce, max_ttl_secs)),
+        Ok(CaWireMessage::ClientResp(ClientRpcResponse::Rejected { reason })) => {
+            Err(format!("server rejected challenge request: {reason}"))
+        }
+        Ok(_) => Err("expected challenge response from server".into()),
+        Err(e) => match postcard::from_bytes::<LegacyWire>(frame) {
+            Ok(LegacyWire::ClientResp(LegacyResponse::Challenge {
+                challenge_nonce, ..
+            })) => Ok((challenge_nonce, u64::MAX)),
+            Err(_) => Err(format!("failed to read challenge: {e}")),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(serde::Serialize)]
+    enum OldWire {
+        #[expect(dead_code)]
+        Quorum(()),
+        #[expect(dead_code)]
+        ClientReq(()),
+        ClientResp(OldResponse),
+    }
+
+    #[derive(serde::Serialize)]
+    enum OldResponse {
+        Challenge {
+            challenge_nonce: [u8; 32],
+            expires_at_unix: u64,
+        },
+    }
+
+    #[test]
+    fn a_challenge_from_this_version_carries_the_maximum() {
+        let frame =
+            postcard::to_allocvec(&CaWireMessage::ClientResp(ClientRpcResponse::Challenge {
+                challenge_nonce: [7; 32],
+                expires_at_unix: 1_000,
+                max_ttl_secs: 3_600,
+            }))
+            .unwrap();
+        assert_eq!(decode_challenge(&frame).unwrap(), ([7; 32], 3_600));
+    }
+
+    /// The bytes a 0.2.x CA sends: no maximum. Read, with no limit.
+    #[test]
+    fn a_challenge_from_a_0_2_ca_is_read_with_no_maximum() {
+        let frame = postcard::to_allocvec(&OldWire::ClientResp(OldResponse::Challenge {
+            challenge_nonce: [9; 32],
+            expires_at_unix: 1_000,
+        }))
+        .unwrap();
+        assert!(postcard::from_bytes::<CaWireMessage>(&frame).is_err());
+        assert_eq!(decode_challenge(&frame).unwrap(), ([9; 32], u64::MAX));
+    }
+
+    #[test]
+    fn a_rejection_or_junk_is_an_error() {
+        let frame =
+            postcard::to_allocvec(&CaWireMessage::ClientResp(ClientRpcResponse::Rejected {
+                reason: "busy".into(),
+            }))
+            .unwrap();
+        assert!(decode_challenge(&frame).unwrap_err().contains("busy"));
+        assert!(decode_challenge(&[0xff, 0xff]).is_err());
+        assert!(decode_challenge(&[]).is_err());
     }
 }

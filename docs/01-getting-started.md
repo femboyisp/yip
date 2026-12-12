@@ -829,6 +829,11 @@ issues one with the same keys, address and routes (for at most the CA's
 never grants advertised routes: a certificate with routes comes from
 `yip-ca sign-cert` and is renewed the same way, offline.
 
+Upgrading an online CA from 0.2.x: upgrade the nodes first, then the
+coordinator and all signers together, and re-key if untrusted hosts could
+reach the coordinator. The steps are in
+[`examples/threshold-ca/README.md`](../examples/threshold-ca/README.md#7-upgrading-an-online-ca-from-02x).
+
 ---
 
 ### Step 5: Configure Mesh Node
