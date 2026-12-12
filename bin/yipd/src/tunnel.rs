@@ -554,9 +554,6 @@ pub fn run(config: Config) -> io::Result<()> {
     }
 }
 
-/// Clamps the reactor poll timeout (in milliseconds) to the soonest scheduled micro-jitter
-/// delivery time across all peers, ensuring the event loop wakes promptly (<= 2-4ms)
-/// rather than waiting for coarse cadence ticks (20-50ms).
 /// Applies every per-node setting from `config` to a `PeerManager`. Both
 /// the single-shard path ([`run`]) and each shard of the sharded path
 /// (`sharding::create_peer_manager`) call this, so a setting cannot reach
@@ -598,6 +595,9 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
     manager.set_crypto_workers(config.crypto_workers);
 }
 
+/// Clamps the reactor poll timeout (in milliseconds) to the soonest scheduled micro-jitter
+/// delivery time across all peers, ensuring the event loop wakes promptly (<= 2-4ms)
+/// rather than waiting for coarse cadence ticks (20-50ms).
 pub fn clamp_reactor_timeout_ms(
     default_timeout_ms: i32,
     next_scheduled_delay_ms: Option<u64>,

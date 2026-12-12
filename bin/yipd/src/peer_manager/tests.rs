@@ -6130,12 +6130,49 @@ fn a_renewed_cert_is_installed_only_if_it_is_this_nodes_and_verifies() {
     assert!(pm.cert_renewal.due(10_000), "a success clears the back-off");
     assert!(std::fs::read_to_string(&path).unwrap().ends_with('\n'));
 
+    // The connection to the CA is not authenticated: the cert the node
+    // sent (or any not newer than its own), other tags, or one that has
+    // already expired, is not a renewal.
+    let resign = |mut c: yip_membership::Cert| {
+        c.ca_sig = ca
+            .sign(&yip_membership::cert::cert_signing_body(&c))
+            .to_bytes();
+        c
+    };
+    let mut tagged = renewed.clone();
+    tagged.not_before = 2_000;
+    tagged.tags = vec![(1, vec![10, 9, 9, 9])];
+    let mut expired = renewed.clone();
+    expired.not_before = 2_000;
+    expired.not_after = now_secs() - 10;
+    for (cert, why) in [
+        (renewed.clone(), "no newer"),
+        (resign(own.clone()), "no newer"),
+        (resign(tagged), "other tags"),
+        (resign(expired), "already expired"),
+    ] {
+        pm.cert_renewal.inject(Ok(cert));
+        assert!(pm.poll_cert_renewal(10_000));
+        let error = pm.cert_renewal.last_error.clone().unwrap();
+        assert!(error.contains(why), "{error}");
+        assert_eq!(
+            pm.membership().unwrap().own_cert(),
+            &renewed,
+            "not installed"
+        );
+    }
+    pm.cert_renewal.succeeded();
+
     // A failed save keeps the certificate in use and reports why.
     std::fs::remove_dir_all(&dir).unwrap();
+    let mut renewed = renewed.clone();
+    renewed.not_before = 3_000;
+    let renewed = resign(renewed);
     pm.cert_renewal.inject(Ok(renewed.clone()));
     assert!(pm.poll_cert_renewal(20_000));
     let (_, renewals, error, save_error) = pm.cert_renewal_status();
-    assert_eq!((renewals, error), (2, None));
+    assert_eq!((renewals, error), (3, None));
+    assert_eq!(pm.membership().unwrap().own_cert(), &renewed);
     assert!(save_error.unwrap().contains("cannot save"));
 
     // An error from the CA is reported as is.

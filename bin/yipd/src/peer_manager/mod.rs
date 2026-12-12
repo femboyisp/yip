@@ -1951,8 +1951,32 @@ impl PeerManager {
         if cert.member_pubkey != member || cert.member_sign_pubkey != own.member_sign_pubkey {
             return Err("the CA returned a certificate for other keys".into());
         }
-        if !membership.verify_cert(&cert, &member, now_secs()) {
+        let now = now_secs();
+        if !membership.verify_cert(&cert, &member, now) {
             return Err("the CA returned a certificate that does not verify".into());
+        }
+        // A renewal is newly issued for what the current cert holds. Without
+        // this, anyone on the path could answer with the cert the node just
+        // sent, or an older one of its own, and it would count as renewed
+        // while the real one ran out.
+        if cert.not_before <= own.not_before {
+            return Err("the CA returned a certificate no newer than the current one".into());
+        }
+        if cert.tags != own.tags {
+            return Err("the CA returned a certificate with other tags".into());
+        }
+        // verify_cert allows clock skew; a renewal already expired here is
+        // of no use, and would be saved over a working one.
+        if cert.not_after <= now {
+            return Err("the CA returned a certificate that has already expired".into());
+        }
+        let lifetime = cert.not_after.saturating_sub(cert.not_before);
+        let asked = self.cert_renewal.lifetime_secs;
+        if lifetime < asked {
+            eprintln!(
+                "yipd: the CA issued the certificate for {lifetime} s, shorter than the {asked} s asked; \
+                 later renewals keep asking for {asked} s"
+            );
         }
         let not_after = cert.not_after;
         let _record = membership.update_own_cert(cert.clone());

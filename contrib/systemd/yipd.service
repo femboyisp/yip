@@ -36,6 +36,9 @@ RestrictNamespaces=false
 RuntimeDirectory=yipd
 RuntimeDirectoryMode=0755
 ConfigurationDirectory=yip
+# ProtectSystem=strict leaves the configuration directory read-only; yipd
+# saves a renewed certificate over its cert= file there.
+ReadWritePaths=/etc/yip
 
 [Install]
 WantedBy=multi-user.target

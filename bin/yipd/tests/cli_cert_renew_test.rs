@@ -106,3 +106,21 @@ fn renew_accepts_an_old_daemons_immediate_answer() {
     );
     assert!(stdout.contains("New Not After: 777"), "{stdout}");
 }
+
+/// A renewal the daemon started on its own is followed, not refused.
+#[test]
+fn renew_follows_a_renewal_already_running() {
+    let socket = fake_daemon(
+        "running",
+        r#"{"ok":false,"error":"certificate renewal not started: a renewal is already in progress"}"#,
+        r#"{"ok":true,"not_before":2,"not_after":5151,"ttl_remaining_secs":4000,"renewal_threshold_secs":2968,"is_threshold_ca":true,"renewal_in_progress":false,"renewals":1}"#,
+    );
+    let out = run_renew(&socket);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("New Not After: 5151"), "{stdout}");
+}
