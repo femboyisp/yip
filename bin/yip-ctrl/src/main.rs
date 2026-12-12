@@ -72,8 +72,9 @@ async fn main() {
                 .get("admin-token")
                 .cloned()
                 .or_else(|| std::env::var("YIP_CTRL_ADMIN_TOKEN").ok())
+                .filter(|t| !t.trim().is_empty())
                 .unwrap_or_else(|| {
-                    eprintln!("error: --admin-token or YIP_CTRL_ADMIN_TOKEN is required");
+                    eprintln!("error: non-empty --admin-token or YIP_CTRL_ADMIN_TOKEN is required");
                     std::process::exit(2);
                 });
 
@@ -160,14 +161,20 @@ async fn main() {
                 eprintln!("error: --mesh is required");
                 std::process::exit(2);
             });
-            let max_uses: u32 = flags
-                .get("max-uses")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(1);
-            let ttl_secs: u64 = flags
-                .get("ttl-secs")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(3_600);
+            let max_uses: u32 = match flags.get("max-uses") {
+                Some(s) => s.parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid --max-uses '{s}'");
+                    std::process::exit(2);
+                }),
+                None => 1,
+            };
+            let ttl_secs: u64 = match flags.get("ttl-secs") {
+                Some(s) => s.parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid --ttl-secs '{s}'");
+                    std::process::exit(2);
+                }),
+                None => 3_600,
+            };
             let store = StoreHandle::open(&db, Arc::new(PresenceHub::new())).unwrap_or_else(|e| {
                 eprintln!("error: failed to open database: {e}");
                 std::process::exit(1);

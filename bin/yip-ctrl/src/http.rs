@@ -11,19 +11,22 @@ use std::time::Duration;
 use ed25519_dalek::{Signature, VerifyingKey};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use yip_proto::ctrl::{
     ctrl_request_signing_bytes, parse_yip_sig_header, CreateMeshRequest, CreateTicketRequest,
     CtrlEnrollRequest, CtrlHeartbeat, CtrlUploadCertRequest, NetmapDelta, UpdateRoutesRequest,
     UpdateVisibilityRequest, CTRL_AUTH_SKEW_SECS,
 };
 
+use crate::presence::MeshEvent;
 use crate::store::{now_unix, StoreError, StoreHandle};
 
 /// Maximum HTTP request header block size (64 KiB).
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// Maximum HTTP request body size (1 MiB).
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum number of concurrent HTTP connections (streaming + short-lived).
+const MAX_CONCURRENT_CONNECTIONS: usize = 4096;
 /// Read timeout for non-streaming HTTP requests.
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Periodic keepalive interval on open `/sync` NDJSON streams.
@@ -42,6 +45,7 @@ pub async fn serve_http(
     state: CtrlServerState,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
+    let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
@@ -50,11 +54,25 @@ pub async fn serve_http(
                 }
             }
             accepted = listener.accept() => {
-                let (stream, _) = accepted?;
+                let (stream, _) = match accepted {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        // Transient OS accept errors (EMFILE/ENFILE/ECONNABORTED)
+                        // must not bring down the controller process.
+                        eprintln!("yip-ctrl: accept error: {e}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let _ = stream.set_nodelay(true);
                 let st = state.clone();
                 let sd = shutdown.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let _ = handle_connection(stream, st, sd).await;
                 });
             }
@@ -70,13 +88,31 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
+/// Reads a single `\n`-terminated line without allocating more than `max_bytes + 1` bytes.
+async fn read_bounded_line(
+    reader: &mut BufReader<&mut TcpStream>,
+    max_bytes: usize,
+    timeout_msg: &'static str,
+) -> Result<(usize, String), (u16, String)> {
+    let mut line = String::new();
+    let limit = (max_bytes + 1) as u64;
+    let n = tokio::time::timeout(
+        REQUEST_READ_TIMEOUT,
+        reader.take(limit).read_line(&mut line),
+    )
+    .await
+    .map_err(|_| (408, timeout_msg.into()))?
+    .map_err(|e| (400, format!("read error: {e}")))?;
+    if n > max_bytes {
+        return Err((431, "headers too large".into()));
+    }
+    Ok((n, line))
+}
+
 async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String)> {
     let mut reader = BufReader::new(stream);
-    let mut first_line = String::new();
-    let n = tokio::time::timeout(REQUEST_READ_TIMEOUT, reader.read_line(&mut first_line))
-        .await
-        .map_err(|_| (408, "request timeout".into()))?
-        .map_err(|e| (400, format!("read error: {e}")))?;
+    let (n, first_line) =
+        read_bounded_line(&mut reader, MAX_HEADER_BYTES, "request timeout").await?;
     if n == 0 {
         return Err((400, "empty request".into()));
     }
@@ -93,18 +129,15 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, 
     let mut headers = HashMap::new();
     let mut total_hdr = n;
     loop {
-        let mut line = String::new();
-        let read = tokio::time::timeout(REQUEST_READ_TIMEOUT, reader.read_line(&mut line))
-            .await
-            .map_err(|_| (408, "header timeout".into()))?
-            .map_err(|e| (400, format!("read header: {e}")))?;
+        let remaining = MAX_HEADER_BYTES.saturating_sub(total_hdr);
+        if remaining == 0 {
+            return Err((431, "headers too large".into()));
+        }
+        let (read, line) = read_bounded_line(&mut reader, remaining, "header timeout").await?;
         if read == 0 {
             break;
         }
         total_hdr += read;
-        if total_hdr > MAX_HEADER_BYTES {
-            return Err((431, "headers too large".into()));
-        }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
@@ -185,15 +218,19 @@ fn check_admin_auth(
     headers: &HashMap<String, String>,
     expected: &str,
 ) -> Result<(), (u16, String)> {
+    if expected.trim().is_empty() {
+        return Err((403, "admin API disabled: empty admin token".into()));
+    }
     let Some(hdr) = headers.get("authorization") else {
         return Err((401, "missing Authorization header".into()));
     };
     let Some(token) = hdr.strip_prefix("Bearer ") else {
         return Err((401, "expected Bearer token".into()));
     };
+    // `blake3::Hash::eq` performs a constant-time comparison over the 32-byte digest.
     let a = blake3::hash(token.trim().as_bytes());
     let b = blake3::hash(expected.as_bytes());
-    if a.as_bytes() != b.as_bytes() {
+    if a != b {
         return Err((403, "invalid admin token".into()));
     }
     Ok(())
@@ -244,17 +281,17 @@ async fn verify_node_auth(
     Ok(auth.node_id)
 }
 
-fn parse_since_query(query: &str) -> u64 {
+fn parse_since_query(query: &str) -> Result<u64, (u16, String)> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             if k == "since" {
-                if let Ok(rev) = v.parse::<u64>() {
-                    return rev;
-                }
+                return v
+                    .parse::<u64>()
+                    .map_err(|_| (400, format!("invalid since revision '{v}'")));
             }
         }
     }
-    0
+    Ok(0)
 }
 
 async fn write_ndjson_chunk(stream: &mut TcpStream, delta: &NetmapDelta) -> std::io::Result<()> {
@@ -348,7 +385,10 @@ async fn handle_connection(
                     .presence()
                     .record_heartbeat(mesh_id, &node_id, hb.endpoint, now_unix());
             if changed {
-                state.store.presence().notify_revision(mesh_id, 0);
+                state
+                    .store
+                    .presence()
+                    .notify_presence_endpoint(mesh_id, node_id);
             }
             write_json(&mut stream, 200, r#"{"ok":true}"#).await
         }
@@ -358,7 +398,10 @@ async fn handle_connection(
                 Ok(id) => id,
                 Err((st, m)) => return write_error(&mut stream, st, &m).await,
             };
-            let mut last_rev = parse_since_query(query);
+            let mut last_rev = match parse_since_query(query) {
+                Ok(r) => r,
+                Err((st, m)) => return write_error(&mut stream, st, &m).await,
+            };
             // Subscribe BEFORE reading initial deltas so no revision is missed in between.
             let mut rx = state.store.presence().subscribe(mesh_id);
 
@@ -412,7 +455,28 @@ async fn handle_connection(
                     }
                     notified = rx.recv() => {
                         match notified {
-                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            Ok(MeshEvent::PresenceEndpoint { node_id: target }) => {
+                                match state
+                                    .store
+                                    .build_presence_delta(
+                                        (*mesh_id).to_string(),
+                                        node_id.clone(),
+                                        target,
+                                        last_rev,
+                                    )
+                                    .await
+                                {
+                                    Ok(Some(delta)) => {
+                                        if write_ndjson_chunk(&mut stream, &delta).await.is_err() {
+                                            return Ok(());
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(_) => break,
+                                }
+                            }
+                            Ok(MeshEvent::Revision(_))
+                            | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                 match state
                                     .store
                                     .compute_sync_deltas((*mesh_id).to_string(), node_id.clone(), last_rev)

@@ -2024,6 +2024,10 @@ impl PeerManager {
         let count = deltas.len();
         for delta in deltas {
             self.apply_netmap_delta(&delta);
+            if self.shard_id == 0 && !delta.keepalive {
+                self.shard_msgs
+                    .push(crate::sharding::ShardMsg::NetmapDelta(Box::new(delta)));
+            }
         }
         count
     }
@@ -2092,6 +2096,12 @@ impl PeerManager {
                     if self.peers[idx].endpoint != Some(ep) {
                         self.set_endpoint(idx, Some(ep));
                     }
+                }
+                if let Some(ref alias) = peer.name {
+                    self.peers[idx].alias = Some(alias.clone());
+                }
+                if let Some(pq_pk) = pq_public_key {
+                    self.peers[idx].pq_public_key = Some(pq_pk);
                 }
             } else {
                 let _ = self.add_peer(PeerConfig {

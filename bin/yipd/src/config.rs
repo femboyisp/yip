@@ -323,7 +323,7 @@ pub struct Config {
 }
 
 /// Parse an IPv4 CIDR string (`10.99.0.1/24` or `10.99.0.1`, defaulting to `/32`).
-pub(crate) fn parse_ipv4_cidr(raw: &str) -> io::Result<(std::net::Ipv4Addr, u8)> {
+pub fn parse_ipv4_cidr(raw: &str) -> io::Result<(std::net::Ipv4Addr, u8)> {
     let clean = raw.trim().trim_matches('"').trim();
     if let Some((ip_str, prefix_str)) = clean.split_once('/') {
         let ip: std::net::Ipv4Addr = ip_str.trim().parse().map_err(|e| {

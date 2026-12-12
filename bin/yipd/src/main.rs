@@ -1280,6 +1280,49 @@ pub(crate) fn parse_daemon_flags(
     Ok(overrides)
 }
 
+/// Populates `config` with the identity, IPAM, and optional CA membership
+/// material returned by `yip-ctrl` during enrollment (#370).
+fn wire_ctrl_enrollment(
+    config: &mut Config,
+    enrolled: yip_proto::ctrl::CtrlEnrollResponse,
+    cert: Option<yip_membership::Cert>,
+    sign_priv: [u8; 32],
+) {
+    if config.node_ipv4.is_none() {
+        if let Some(ref ip4) = enrolled.ipv4 {
+            if let Ok(cidr) = config::parse_ipv4_cidr(ip4) {
+                config.node_ipv4 = Some(cidr);
+            }
+        }
+    }
+    if let Some(c) = cert {
+        config.network_id = Some(c.network_id);
+        config.cert = Some(c);
+        config.member_sign_private = Some(sign_priv);
+        if let Some(ca_addr) = enrolled
+            .ca_addr
+            .as_deref()
+            .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+        {
+            config.threshold_ca_server = Some(ca_addr);
+        }
+        for hex in &enrolled.ca_pubkeys {
+            if let Ok(pk) = config::hex_to_32(hex) {
+                if !config.ca_public.contains(&pk) {
+                    config.ca_public.push(pk);
+                }
+            }
+        }
+    }
+    eprintln!(
+        "yipd: enrolled with controller (mesh={}, node={}, ipv4={:?}, ipv6={}, rev={})",
+        enrolled.mesh_id, enrolled.node_id, enrolled.ipv4, enrolled.ipv6, enrolled.revision
+    );
+    config.control_mesh_id = Some(enrolled.mesh_id);
+    config.control_node_id = Some(enrolled.node_id);
+    config.control_sign_private = Some(sign_priv);
+}
+
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args();
     let prog_name = args.next();
@@ -1436,7 +1479,7 @@ fn main() -> std::io::Result<()> {
                 .map_err(|e| std::io::Error::other(format!("os rng failed: {e}")))?;
             let sign_key = ed25519_dalek::SigningKey::from_bytes(&sign_priv);
 
-            let (enrolled, _cert) = yipd::ctrl_client::enroll_with_controller(
+            let (enrolled, cert) = yipd::ctrl_client::enroll_with_controller(
                 &url,
                 &ticket,
                 kp.public,
@@ -1456,13 +1499,7 @@ fn main() -> std::io::Result<()> {
                 cfg_text.push_str(&format!("ipv4={ip4}\n"));
             }
             let mut config = config::Config::parse(&cfg_text)?;
-            config.control_mesh_id = Some(enrolled.mesh_id);
-            config.control_node_id = Some(enrolled.node_id);
-            config.control_sign_private = Some(sign_priv);
-            eprintln!(
-                "yipd: enrolled with {url} (ipv4={:?}, ipv6={}, rev={})",
-                enrolled.ipv4, enrolled.ipv6, enrolled.revision
-            );
+            wire_ctrl_enrollment(&mut config, enrolled, cert, sign_priv);
             tunnel::run(config)
         }
         Some("--genkey") => {
@@ -1540,6 +1577,37 @@ fn main() -> std::io::Result<()> {
             }
             if let Some(mode) = overrides.xdp_mode {
                 config.xdp_mode = Some(mode);
+            }
+            if let (Some(url), Some(ticket)) =
+                (config.control_url.clone(), config.control_ticket.clone())
+            {
+                if config.control_mesh_id.is_none() {
+                    let (pq_ek, _) =
+                        yip_crypto::derive_pq_keypair(&config.local_private, config.kem);
+                    let sign_priv = match config.control_sign_private.or(config.member_sign_private)
+                    {
+                        Some(sk) => sk,
+                        None => {
+                            let mut buf = [0u8; 32];
+                            getrandom::fill(&mut buf).map_err(|e| {
+                                std::io::Error::other(format!("os rng failed: {e}"))
+                            })?;
+                            buf
+                        }
+                    };
+                    let sign_key = ed25519_dalek::SigningKey::from_bytes(&sign_priv);
+                    let (enrolled, cert) = yipd::ctrl_client::enroll_with_controller(
+                        &url,
+                        &ticket,
+                        config.local_public,
+                        &sign_key,
+                        Some(pq_ek.as_bytes()),
+                        None,
+                        None,
+                    )
+                    .map_err(std::io::Error::other)?;
+                    wire_ctrl_enrollment(&mut config, enrolled, cert, sign_priv);
+                }
             }
             tunnel::run(config)
         }

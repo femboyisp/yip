@@ -107,6 +107,13 @@ enum StoreCmd {
         since_rev: u64,
         reply: oneshot::Sender<Result<Vec<NetmapDelta>, StoreError>>,
     },
+    BuildPresenceDelta {
+        mesh_id: String,
+        viewer_node_id: String,
+        target_node_id: String,
+        rev: u64,
+        reply: oneshot::Sender<Result<Option<NetmapDelta>, StoreError>>,
+    },
     ListNodes {
         mesh_id: String,
         reply: oneshot::Sender<Result<Vec<CtrlPeer>, StoreError>>,
@@ -266,6 +273,28 @@ impl StoreHandle {
                 mesh_id,
                 viewer_node_id,
                 since_rev,
+                reply,
+            })
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        rx.await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))?
+    }
+
+    pub async fn build_presence_delta(
+        &self,
+        mesh_id: String,
+        viewer_node_id: String,
+        target_node_id: String,
+        rev: u64,
+    ) -> Result<Option<NetmapDelta>, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::BuildPresenceDelta {
+                mesh_id,
+                viewer_node_id,
+                target_node_id,
+                rev,
                 reply,
             })
             .await
@@ -463,6 +492,22 @@ fn dispatch_cmd(conn: &Connection, presence: &PresenceHub, cmd: StoreCmd) {
                 &mesh_id,
                 &viewer_node_id,
                 since_rev,
+            ));
+        }
+        StoreCmd::BuildPresenceDelta {
+            mesh_id,
+            viewer_node_id,
+            target_node_id,
+            rev,
+            reply,
+        } => {
+            let _ = reply.send(op_build_presence_delta(
+                conn,
+                presence,
+                &mesh_id,
+                &viewer_node_id,
+                &target_node_id,
+                rev,
             ));
         }
         StoreCmd::ListNodes { mesh_id, reply } => {
@@ -685,11 +730,7 @@ fn op_enroll_node(
             "enrolment ticket has expired".into(),
         ));
     }
-    if used_count >= max_uses {
-        return Err(StoreError::Unauthorized(
-            "enrolment ticket has been exhausted".into(),
-        ));
-    }
+    let ticket_exhausted = used_count >= max_uses;
 
     let (ipv4_cidr, ipv6_cidr, ca_addr, ca_pubkeys_json): (
         Option<String>,
@@ -705,29 +746,36 @@ fn op_enroll_node(
         .map_err(|e| StoreError::Internal(format!("load mesh: {e}")))?;
     let ca_pubkeys: Vec<String> = serde_json::from_str(&ca_pubkeys_json).unwrap_or_default();
 
-    // Check if this node is already enrolled (idempotent re-enrol keeps its IP leases).
-    let existing: Option<(Option<String>, String)> = tx
+    // Check if this node is already enrolled: require matching sign_pubkey to
+    // prevent key-hijack via a multi-use ticket, and avoid double-charging used_count.
+    let existing: Option<(Option<String>, String, String)> = tx
         .query_row(
-            "SELECT ipv4, ipv6 FROM nodes WHERE mesh_id = ?1 AND node_id = ?2",
+            "SELECT ipv4, ipv6, sign_pubkey_hex FROM nodes WHERE mesh_id = ?1 AND node_id = ?2",
             params![mesh_id, node_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(|e| StoreError::Internal(e.to_string()))?;
 
-    let (ipv4_out, ipv6_out) = if let Some((v4, v6)) = existing {
+    let is_new_node = existing.is_none();
+    // Idempotent retries by an already-enrolled node (same sign_pubkey) do not
+    // consume a use, so only brand-new nodes are blocked by an exhausted ticket.
+    if is_new_node && ticket_exhausted {
+        return Err(StoreError::Unauthorized(
+            "enrolment ticket has been exhausted".into(),
+        ));
+    }
+    let (ipv4_out, ipv6_out) = if let Some((v4, v6, existing_sign_pk)) = existing {
+        if existing_sign_pk != sign_pubkey_hex {
+            return Err(StoreError::Conflict(
+                "node public_key is already registered with a different sign_pubkey".into(),
+            ));
+        }
         tx.execute(
-            "UPDATE nodes SET name = COALESCE(?3, name), sign_pubkey_hex = ?4,
-             pq_pubkey_hex = COALESCE(?5, pq_pubkey_hex), endpoint = COALESCE(?6, endpoint)
+            "UPDATE nodes SET name = COALESCE(?3, name),
+             pq_pubkey_hex = COALESCE(?4, pq_pubkey_hex), endpoint = COALESCE(?5, endpoint)
              WHERE mesh_id = ?1 AND node_id = ?2",
-            params![
-                mesh_id,
-                node_id,
-                req.name,
-                sign_pubkey_hex,
-                req.pq_public_key,
-                req.endpoint,
-            ],
+            params![mesh_id, node_id, req.name, req.pq_public_key, req.endpoint],
         )
         .map_err(|e| StoreError::Internal(format!("update node: {e}")))?;
         (v4, v6)
@@ -811,11 +859,13 @@ fn op_enroll_node(
         (ipv4_assigned, ipv6_assigned)
     };
 
-    tx.execute(
-        "UPDATE tickets SET used_count = used_count + 1 WHERE token_hash = ?1",
-        params![token_hash],
-    )
-    .map_err(|e| StoreError::Internal(format!("increment ticket: {e}")))?;
+    if is_new_node {
+        tx.execute(
+            "UPDATE tickets SET used_count = used_count + 1 WHERE token_hash = ?1",
+            params![token_hash],
+        )
+        .map_err(|e| StoreError::Internal(format!("increment ticket: {e}")))?;
+    }
 
     let revision = bump_revision(&tx, &mesh_id, "upsert", &node_id, &pubkey_hex)?;
     tx.commit()
@@ -885,9 +935,9 @@ fn op_upload_cert(
         ));
     }
     let net_id: [u8; 16] = decode_hex(mesh_id)
-        .ok()
-        .and_then(|b| b.try_into().ok())
-        .unwrap_or(cert.network_id);
+        .map_err(|_| StoreError::Internal("invalid mesh_id hex".into()))?
+        .try_into()
+        .map_err(|_| StoreError::Internal("mesh_id must be 16 bytes".into()))?;
     if verify_cert(
         &cert,
         &ca_pks,
@@ -1049,20 +1099,97 @@ fn op_list_nodes(
 ) -> Result<Vec<CtrlPeer>, StoreError> {
     let now = now_unix();
     let mut stmt = conn
-        .prepare("SELECT node_id FROM nodes WHERE mesh_id = ?1 ORDER BY created_at, node_id")
+        .prepare(
+            "SELECT node_id, name, pubkey_hex, sign_pubkey_hex, pq_pubkey_hex, cert_hex,
+                    ipv4, ipv6, routes_v4_json, routes_v6_json, endpoint
+             FROM nodes WHERE mesh_id = ?1 ORDER BY created_at, node_id",
+        )
         .map_err(|e| StoreError::Internal(e.to_string()))?;
-    let ids: Vec<String> = stmt
-        .query_map(params![mesh_id], |r| r.get::<_, String>(0))
-        .map_err(|e| StoreError::Internal(e.to_string()))?
-        .flatten()
-        .collect();
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Some(p) = load_node_peer(conn, presence, mesh_id, &id, now)? {
-            out.push(p);
-        }
+    let rows = stmt
+        .query_map(params![mesh_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, Option<String>>(10)?,
+            ))
+        })
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    let mut out = Vec::new();
+    for row in rows.flatten() {
+        let (
+            nid,
+            name,
+            public_key,
+            sign_pubkey,
+            pq_public_key,
+            cert_hex,
+            ipv4,
+            ipv6,
+            r4_json,
+            r6_json,
+            db_ep,
+        ) = row;
+        let (online, live_ep) = presence.get_presence(mesh_id, &nid, now);
+        let ipv4_host = ipv4.map(|s| {
+            if let Some((ip, _)) = s.split_once('/') {
+                format!("{ip}/32")
+            } else {
+                format!("{s}/32")
+            }
+        });
+        out.push(CtrlPeer {
+            node_id: nid,
+            name,
+            public_key,
+            sign_pubkey,
+            pq_public_key,
+            cert_hex,
+            endpoint: live_ep.or(db_ep),
+            ipv4: ipv4_host,
+            ipv6,
+            routes_v4: serde_json::from_str(&r4_json).unwrap_or_default(),
+            routes_v6: serde_json::from_str(&r6_json).unwrap_or_default(),
+            online,
+        });
     }
     Ok(out)
+}
+
+fn op_build_presence_delta(
+    conn: &Connection,
+    presence: &PresenceHub,
+    mesh_id: &str,
+    viewer_node_id: &str,
+    target_node_id: &str,
+    rev: u64,
+) -> Result<Option<NetmapDelta>, StoreError> {
+    if viewer_node_id == target_node_id {
+        return Ok(None);
+    }
+    let (allow_all, allowed_set) = load_visibility(conn, mesh_id, viewer_node_id)?;
+    if !allow_all && !allowed_set.contains(target_node_id) {
+        return Ok(None);
+    }
+    let Some(peer) = load_node_peer(conn, presence, mesh_id, target_node_id, now_unix())? else {
+        return Ok(None);
+    };
+    Ok(Some(NetmapDelta {
+        rev,
+        full_snapshot: false,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers: vec![peer],
+        remove_peers: Vec::new(),
+        keepalive: false,
+    }))
 }
 
 fn op_compute_sync_deltas(
@@ -1115,7 +1242,7 @@ fn op_compute_sync_deltas(
         false
     };
 
-    if since_rev == 0 || visibility_changed {
+    if since_rev == 0 || since_rev > current_rev || visibility_changed {
         let all = op_list_nodes(conn, presence, mesh_id)?;
         let visible: Vec<CtrlPeer> = all.into_iter().filter(|p| is_visible(&p.node_id)).collect();
         return Ok(vec![NetmapDelta {
@@ -1167,7 +1294,9 @@ fn op_compute_sync_deltas(
             }
             "remove" => {
                 upserted_ids.remove(&target_id);
-                if !pk_hex.is_empty() && (allow_all || allowed_set.contains(&target_id)) {
+                // Always propagate removals (clients ignore unknown pubkeys) so
+                // revoked peers are removed even after their visibility rows are deleted.
+                if !pk_hex.is_empty() {
                     removed_pks.insert(pk_hex);
                 }
             }

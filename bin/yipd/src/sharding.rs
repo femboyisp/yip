@@ -243,6 +243,8 @@ pub enum ShardMsg {
     ConfigReload(Option<String>),
     /// Dynamic config reload broadcast alias.
     ReloadConfig(Option<String>),
+    /// `yip-ctrl` netmap delta broadcast from Shard 0 to worker shards (#370).
+    NetmapDelta(Box<yip_proto::ctrl::NetmapDelta>),
 }
 
 /// Established session epoch parameters replicated across worker shards.
@@ -1523,6 +1525,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                         if let Err(e) = manager.reload_config(path.as_deref()) {
                                             eprintln!("worker shard reload_config error: {}", e);
                                         }
+                                    }
+                                    ShardMsg::NetmapDelta(delta) => {
+                                        manager.apply_netmap_delta(delta);
                                     }
                                 }
                             }

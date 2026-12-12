@@ -23,13 +23,22 @@ pub struct NodePresence {
     pub endpoint: Option<String>,
 }
 
+/// Event broadcast to active `/sync` subscribers on a mesh.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MeshEvent {
+    /// A durable SQLite mutation bumped the mesh revision to `rev`.
+    Revision(u64),
+    /// A node's ephemeral observed UDP endpoint changed via heartbeat.
+    PresenceEndpoint { node_id: String },
+}
+
 /// Shared in-memory hub for presence, per-mesh revision notifications, and
 /// `YipSig` request replay protection.
 pub struct PresenceHub {
     /// `mesh_id -> (node_id -> NodePresence)`
     presence: RwLock<HashMap<String, HashMap<String, NodePresence>>>,
-    /// `mesh_id -> broadcast::Sender<u64>` (carries new revision or 0 for presence update)
-    notifiers: RwLock<HashMap<String, broadcast::Sender<u64>>>,
+    /// `mesh_id -> broadcast::Sender<MeshEvent>`
+    notifiers: RwLock<HashMap<String, broadcast::Sender<MeshEvent>>>,
     /// `(node_id, nonce_hex) -> unix_secs` for replay detection within `CTRL_AUTH_SKEW_SECS`.
     seen_nonces: RwLock<HashMap<(String, String), u64>>,
 }
@@ -50,7 +59,7 @@ impl PresenceHub {
     }
 
     /// Subscribes to revision / presence notifications for `mesh_id`.
-    pub fn subscribe(&self, mesh_id: &str) -> broadcast::Receiver<u64> {
+    pub fn subscribe(&self, mesh_id: &str) -> broadcast::Receiver<MeshEvent> {
         {
             let map = self.notifiers.read().unwrap_or_else(|e| e.into_inner());
             if let Some(tx) = map.get(mesh_id) {
@@ -68,7 +77,16 @@ impl PresenceHub {
     pub fn notify_revision(&self, mesh_id: &str, rev: u64) {
         let map = self.notifiers.read().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = map.get(mesh_id) {
-            let _ = tx.send(rev);
+            let _ = tx.send(MeshEvent::Revision(rev));
+        }
+    }
+
+    /// Notifies all active sync subscribers on `mesh_id` that `node_id`'s
+    /// ephemeral endpoint changed.
+    pub fn notify_presence_endpoint(&self, mesh_id: &str, node_id: String) {
+        let map = self.notifiers.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = map.get(mesh_id) {
+            let _ = tx.send(MeshEvent::PresenceEndpoint { node_id });
         }
     }
 
@@ -146,6 +164,9 @@ impl PresenceHub {
         let cutoff = now_unix.saturating_sub(skew_secs);
         if map.len() >= MAX_REPLAY_ENTRIES {
             map.retain(|_, ts| *ts >= cutoff);
+            if map.len() >= MAX_REPLAY_ENTRIES {
+                return Err("nonce replay cache saturated");
+            }
         }
         let key = (node_id.to_string(), nonce_hex.to_string());
         if let Some(&prev_ts) = map.get(&key) {

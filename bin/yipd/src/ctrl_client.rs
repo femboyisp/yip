@@ -24,6 +24,8 @@ const MIN_RECONNECT_MS: u64 = 1_000;
 const MAX_RECONNECT_MS: u64 = 30_000;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const SYNC_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum HTTP response body or single NDJSON frame accepted from `yip-ctrl` (16 MiB).
+const MAX_CTRL_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Parsed controller HTTP endpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,6 +150,11 @@ fn http_request(
             }
         }
     }
+    if content_len > MAX_CTRL_BODY_BYTES {
+        return Err(format!(
+            "controller response body too large ({content_len} > {MAX_CTRL_BODY_BYTES})"
+        ));
+    }
     let mut resp_body = vec![0u8; content_len];
     if content_len > 0 {
         reader
@@ -155,6 +162,23 @@ fn http_request(
             .map_err(|e| format!("read body: {e}"))?;
     }
     Ok((status, resp_body))
+}
+
+fn send_heartbeat(
+    ep: &CtrlEndpoint,
+    mesh_id: &str,
+    node_id: &str,
+    sign_key: &SigningKey,
+    advertised_endpoint: Option<&str>,
+) {
+    let hb_path = format!("/v1/meshes/{mesh_id}/heartbeat");
+    let hb_full = format!("{}{}", ep.base_path, hb_path);
+    let hb_body = serde_json::to_vec(&CtrlHeartbeat {
+        endpoint: advertised_endpoint.map(ToOwned::to_owned),
+    })
+    .unwrap_or_default();
+    let hb_auth = sign_auth(node_id, sign_key, "POST", &hb_full, &hb_body);
+    let _ = http_request(ep, "POST", &hb_path, Some(&hb_auth), &hb_body);
 }
 
 /// Enrols this node with `yip-ctrl` using `ticket`.
@@ -350,18 +374,25 @@ fn sync_loop(
     let mut backoff_ms = MIN_RECONNECT_MS;
     while !stop.load(Ordering::Relaxed) {
         // Best-effort heartbeat before opening the sync stream.
-        let hb_path = format!("/v1/meshes/{mesh_id}/heartbeat");
-        let hb_full = format!("{}{}", ep.base_path, hb_path);
-        let hb_body = serde_json::to_vec(&CtrlHeartbeat {
-            endpoint: advertised_endpoint.clone(),
-        })
-        .unwrap_or_default();
-        let hb_auth = sign_auth(&node_id, &sign_key, "POST", &hb_full, &hb_body);
-        let _ = http_request(&ep, "POST", &hb_path, Some(&hb_auth), &hb_body);
+        send_heartbeat(
+            &ep,
+            &mesh_id,
+            &node_id,
+            &sign_key,
+            advertised_endpoint.as_deref(),
+        );
 
         let since = last_rev.load(Ordering::Relaxed);
         match stream_sync_once(
-            &ep, &mesh_id, &node_id, &sign_key, since, &last_rev, &stop, &tx,
+            &ep,
+            &mesh_id,
+            &node_id,
+            &sign_key,
+            advertised_endpoint.as_deref(),
+            since,
+            &last_rev,
+            &stop,
+            &tx,
         ) {
             Ok(()) => {
                 backoff_ms = MIN_RECONNECT_MS;
@@ -386,12 +417,79 @@ fn sync_loop(
     }
 }
 
+/// Reads HTTP/1.1 chunked NDJSON frames from `reader`, buffering across chunk
+/// boundaries so reverse proxies that split or coalesce chunks never break JSON
+/// decoding. Calls `on_delta` for each decoded [`NetmapDelta`]; returning
+/// `Ok(false)` from `on_delta` stops reading cleanly.
+fn read_chunked_ndjson<R: BufRead, F>(
+    reader: &mut R,
+    stop: &AtomicBool,
+    mut on_delta: F,
+) -> Result<(), String>
+where
+    F: FnMut(NetmapDelta) -> bool,
+{
+    let mut line_buf: Vec<u8> = Vec::new();
+    while !stop.load(Ordering::Relaxed) {
+        let mut size_line = String::new();
+        let n = reader
+            .read_line(&mut size_line)
+            .map_err(|e| format!("read chunk size: {e}"))?;
+        if n == 0 {
+            return Err("sync stream closed by server".into());
+        }
+        let size_str = size_line.trim().split(';').next().unwrap_or("").trim();
+        if size_str.is_empty() {
+            continue;
+        }
+        let chunk_len = usize::from_str_radix(size_str, 16)
+            .map_err(|e| format!("invalid chunk size '{size_str}': {e}"))?;
+        if chunk_len == 0 {
+            if line_buf.iter().any(|b| !b.is_ascii_whitespace()) {
+                let delta: NetmapDelta = serde_json::from_slice(&line_buf)
+                    .map_err(|e| format!("decode trailing NetmapDelta: {e}"))?;
+                let _ = on_delta(delta);
+            }
+            return Ok(());
+        }
+        if chunk_len > MAX_CTRL_BODY_BYTES
+            || line_buf.len().saturating_add(chunk_len) > MAX_CTRL_BODY_BYTES
+        {
+            return Err(format!(
+                "sync chunk/frame exceeds {MAX_CTRL_BODY_BYTES} byte limit"
+            ));
+        }
+        let start = line_buf.len();
+        line_buf.resize(start + chunk_len, 0);
+        reader
+            .read_exact(&mut line_buf[start..])
+            .map_err(|e| format!("read chunk body: {e}"))?;
+        // Consume trailing CRLF after chunk data.
+        let mut crlf = [0u8; 2];
+        let _ = reader.read_exact(&mut crlf);
+
+        while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = line_buf.drain(..=nl).collect();
+            if !line.iter().any(|b| !b.is_ascii_whitespace()) {
+                continue;
+            }
+            let delta: NetmapDelta =
+                serde_json::from_slice(&line).map_err(|e| format!("decode NetmapDelta: {e}"))?;
+            if !on_delta(delta) {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[expect(clippy::too_many_arguments)]
 fn stream_sync_once(
     ep: &CtrlEndpoint,
     mesh_id: &str,
     node_id: &str,
     sign_key: &SigningKey,
+    advertised_endpoint: Option<&str>,
     since_rev: u64,
     last_rev: &Arc<AtomicU64>,
     stop: &Arc<AtomicBool>,
@@ -435,41 +533,18 @@ fn stream_sync_once(
     }
 
     // Read HTTP/1.1 chunked NDJSON frames until EOF or stop.
-    while !stop.load(Ordering::Relaxed) {
-        let mut size_line = String::new();
-        let n = reader
-            .read_line(&mut size_line)
-            .map_err(|e| format!("read chunk size: {e}"))?;
-        if n == 0 {
-            return Err("sync stream closed by server".into());
-        }
-        let size_str = size_line.trim().split(';').next().unwrap_or("").trim();
-        if size_str.is_empty() {
-            continue;
-        }
-        let chunk_len = usize::from_str_radix(size_str, 16)
-            .map_err(|e| format!("invalid chunk size '{size_str}': {e}"))?;
-        if chunk_len == 0 {
-            return Ok(());
-        }
-        let mut chunk_buf = vec![0u8; chunk_len];
-        reader
-            .read_exact(&mut chunk_buf)
-            .map_err(|e| format!("read chunk body: {e}"))?;
-        // Consume trailing CRLF after chunk data.
-        let mut crlf = [0u8; 2];
-        let _ = reader.read_exact(&mut crlf);
-
-        let delta: NetmapDelta =
-            serde_json::from_slice(&chunk_buf).map_err(|e| format!("decode NetmapDelta: {e}"))?;
+    read_chunked_ndjson(&mut reader, stop, |delta| {
         if delta.rev > last_rev.load(Ordering::Relaxed) {
             last_rev.store(delta.rev, Ordering::Relaxed);
         }
-        if !delta.keepalive && tx.send(delta).is_err() {
-            return Ok(());
+        if delta.keepalive {
+            // Refresh controller presence lease on every 25 s server keepalive
+            // (well inside the 90 s presence TTL).
+            send_heartbeat(ep, mesh_id, node_id, sign_key, advertised_endpoint);
+            return true;
         }
-    }
-    Ok(())
+        tx.send(delta).is_ok()
+    })
 }
 
 #[cfg(test)]
@@ -487,5 +562,52 @@ mod tests {
         assert_eq!(ep2.base_path, "/api");
 
         assert!(parse_ctrl_url("http://").is_err());
+    }
+
+    #[test]
+    fn chunked_ndjson_handles_proxy_split_and_coalesced_chunks() {
+        let d1 = NetmapDelta {
+            rev: 1,
+            full_snapshot: true,
+            self_ipv4: None,
+            self_ipv6: None,
+            upsert_peers: Vec::new(),
+            remove_peers: Vec::new(),
+            keepalive: false,
+        };
+        let d2 = NetmapDelta {
+            rev: 2,
+            full_snapshot: false,
+            self_ipv4: None,
+            self_ipv6: None,
+            upsert_peers: Vec::new(),
+            remove_peers: vec!["aa".repeat(32)],
+            keepalive: false,
+        };
+        let s1 = format!("{}\n", serde_json::to_string(&d1).unwrap());
+        let s2 = format!("{}\n", serde_json::to_string(&d2).unwrap());
+
+        // Chunk 1: first half of d1
+        // Chunk 2: second half of d1 + all of d2 (coalesced)
+        // Chunk 3: terminal 0-length chunk
+        let split = s1.len() / 2;
+        let part1 = &s1[..split];
+        let part2 = format!("{}{}", &s1[split..], s2);
+        let wire = format!(
+            "{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            part1.len(),
+            part1,
+            part2.len(),
+            part2
+        );
+        let mut cursor = std::io::Cursor::new(wire.into_bytes());
+        let stop = AtomicBool::new(false);
+        let mut got = Vec::new();
+        read_chunked_ndjson(&mut cursor, &stop, |d| {
+            got.push(d);
+            true
+        })
+        .unwrap();
+        assert_eq!(got, vec![d1, d2]);
     }
 }
