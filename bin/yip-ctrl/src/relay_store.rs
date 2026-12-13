@@ -464,6 +464,19 @@ fn op_relay_by_token(conn: &Connection, token: &str) -> Result<Option<String>, S
     Ok(found)
 }
 
+/// A mesh's stored CA keys. Stored data that does not parse is an internal
+/// error, not "no keys".
+fn parse_ca_pubkeys(ca_json: &str) -> Result<Vec<[u8; 32]>, StoreError> {
+    let strs: Vec<String> = serde_json::from_str(ca_json)
+        .map_err(|e| StoreError::Internal(format!("stored ca_pubkeys are corrupt: {e}")))?;
+    strs.iter()
+        .map(|s| {
+            decode_hex_32(s)
+                .map_err(|e| StoreError::Internal(format!("stored ca_pubkey is corrupt: {e}")))
+        })
+        .collect()
+}
+
 fn chain_refused(id: &[u8; 16], e: ChainError) -> StoreError {
     StoreError::BadRequest(match e {
         ChainError::GenesisMismatch if is_self_certifying(id) => {
@@ -500,19 +513,10 @@ fn op_put_mesh_roots(
         .optional()
         .map_err(internal)?
         .ok_or_else(|| StoreError::NotFound(format!("mesh '{mesh_id}' not found")))?;
-    let ca_strs: Vec<String> = serde_json::from_str(&ca_json).unwrap_or_default();
-    let ca_pks: Vec<[u8; 32]> = ca_strs
-        .iter()
-        .filter_map(|s| decode_hex_32(s).ok())
-        .collect();
+    let ca_pks = parse_ca_pubkeys(&ca_json)?;
     if ca_pks.is_empty() {
         return Err(StoreError::BadRequest(
             "mesh has no configured ca_pubkeys; relays serve only meshes with a CA".into(),
-        ));
-    }
-    if !rs.verify_rootset(&ca_pks) {
-        return Err(StoreError::BadRequest(
-            "root set is not signed by any of the mesh's ca_pubkeys".into(),
         ));
     }
 
@@ -548,6 +552,13 @@ fn op_put_mesh_roots(
             Vec::new()
         }
     };
+    // The mesh's CA keys are those of its current root set (after the first
+    // upload), so this is also the chain rule: signed by the current keys.
+    if !rs.verify_rootset(&ca_pks) {
+        return Err(StoreError::BadRequest(
+            "root set is not signed by any of the mesh's ca_pubkeys".into(),
+        ));
+    }
     if chain_hex.len() >= MAX_ROOT_CHAIN {
         return Err(StoreError::BadRequest(format!(
             "the root set chain already has {MAX_ROOT_CHAIN} links, the most allowed; \
@@ -572,6 +583,7 @@ fn op_put_mesh_roots(
         }
     }
     let version = rs.version;
+    let new_cas: Vec<String> = rs.roots.iter().map(|(k, _)| hex_encode(k)).collect();
     chain.push(rs);
     verify_root_chain(&id, &chain).map_err(|e| chain_refused(&id, e))?;
     chain_hex.push(hex_encode(&rs_bytes));
@@ -585,6 +597,14 @@ fn op_put_mesh_roots(
             serde_json::to_string(&chain_hex).map_err(internal)?,
             now_unix() as i64,
         ],
+    )
+    .map_err(internal)?;
+    // A rotation replaces the mesh's CA keys: certs from the new CA upload,
+    // and the next root set must be signed by it. (CA key changes produce
+    // no node-visible delta; nodes get CA keys at enrolment.)
+    tx.execute(
+        "UPDATE meshes SET ca_pubkeys_json = ?2 WHERE id = ?1",
+        params![mesh_id, serde_json::to_string(&new_cas).map_err(internal)?],
     )
     .map_err(internal)?;
     tx.execute(
@@ -908,6 +928,14 @@ mod tests {
             .unwrap();
         assert_eq!(v, 2);
         assert_eq!(SCHEMA_VERSION, 2);
+        let idx: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'mesh_roots_network'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 1, "network ids are unique across meshes");
         for t in ["relays", "mesh_roots", "mesh_relays", "relay_manifest"] {
             let n: i64 = c
                 .query_row(
@@ -1083,21 +1111,19 @@ mod tests {
                 .0,
             2
         );
-        // Rotation signed by a stranger (a mesh CA, but not a key of root set 2).
+        // Rotation signed by a stranger (a mesh CA before genesis, but not a
+        // key of root set 2, which is now the mesh's CA).
         let msg = bad_request(op_put_mesh_roots(
             &c,
             MESH,
             roots(&id, rootset(&stranger, 3, &[pk(&g3)])),
         ));
-        assert!(
-            msg.contains("not signed by a key of the previous root set"),
-            "{msg}"
-        );
+        assert!(msg.contains("not signed by"), "{msg}");
         // A version that does not rise.
         let msg = bad_request(op_put_mesh_roots(
             &c,
             MESH,
-            roots(&id, rootset(&g, 2, &[pk(&g)])),
+            roots(&id, rootset(&g2, 2, &[pk(&g2)])),
         ));
         assert!(msg.contains("not higher than"), "{msg}");
         // Another network id for the same mesh.
@@ -1127,6 +1153,95 @@ mod tests {
             op_put_mesh_roots(&c, m2, roots(&id, rootset(&g, 1, &[pk(&g)]))),
             Err(StoreError::Conflict(_))
         ));
+    }
+
+    fn mesh_cas(c: &Connection) -> Vec<String> {
+        let j: String = c
+            .query_row(
+                "SELECT ca_pubkeys_json FROM meshes WHERE id = ?1",
+                params![MESH],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&j).unwrap()
+    }
+
+    #[test]
+    fn second_rotation_signed_by_the_rotated_key_is_accepted() {
+        let (g, g2, g3) = (key(1), key(2), key(3));
+        let c = mem_with_mesh(MESH, &[pk(&g)]);
+        let id = network_id_from_ca(&pk(&g));
+        op_put_mesh_roots(&c, MESH, roots(&id, rootset(&g, 1, &[pk(&g)]))).unwrap();
+        assert_eq!(mesh_cas(&c), vec![hex_encode(&pk(&g))]);
+        // G -> G2: the mesh's CA keys follow the effective root set.
+        op_put_mesh_roots(&c, MESH, roots(&id, rootset(&g, 2, &[pk(&g2)]))).unwrap();
+        assert_eq!(mesh_cas(&c), vec![hex_encode(&pk(&g2))]);
+
+        // A cert issued by G2 now uploads.
+        let member = key(20);
+        let member_sign = key(21);
+        c.execute(
+            "INSERT INTO nodes (mesh_id, node_id, pubkey_hex, sign_pubkey_hex, ipv6, created_at)
+             VALUES (?1, 'n1', ?2, ?3, 'fd00::1', 0)",
+            params![
+                MESH,
+                hex_encode(&pk(&member)),
+                hex_encode(&pk(&member_sign))
+            ],
+        )
+        .unwrap();
+        let now = now_unix();
+        let mut cert = Cert {
+            version: 1,
+            member_pubkey: pk(&member),
+            member_sign_pubkey: pk(&member_sign),
+            network_id: id,
+            not_before: now - 60,
+            not_after: now + 3600,
+            tags: vec![],
+            ca_sig: [0u8; 64],
+        };
+        cert.ca_sig = g2.sign(&cert_signing_body(&cert)).to_bytes();
+        let mut buf = Vec::new();
+        cert.encode(&mut buf);
+        op_upload_cert(&c, MESH, "n1", &hex_encode(&buf)).unwrap();
+
+        // G was dropped by the rotation: a set signed by G is refused.
+        let msg = bad_request(op_put_mesh_roots(
+            &c,
+            MESH,
+            roots(&id, rootset(&g, 3, &[pk(&g)])),
+        ));
+        assert!(msg.contains("not signed by"), "{msg}");
+        assert_eq!(
+            mesh_cas(&c),
+            vec![hex_encode(&pk(&g2))],
+            "a refusal changes nothing"
+        );
+        // G2 -> G3.
+        assert_eq!(
+            op_put_mesh_roots(&c, MESH, roots(&id, rootset(&g2, 3, &[pk(&g3)])))
+                .unwrap()
+                .0,
+            3
+        );
+        assert_eq!(mesh_cas(&c), vec![hex_encode(&pk(&g3))]);
+    }
+
+    #[test]
+    fn corrupt_stored_ca_keys_are_an_internal_error() {
+        let g = key(1);
+        let id = network_id_from_ca(&pk(&g));
+        for bad in ["not json", r#"["zz"]"#, r#"["0011"]"#] {
+            let c = mem_with_mesh(MESH, &[]);
+            c.execute(
+                "UPDATE meshes SET ca_pubkeys_json = ?2 WHERE id = ?1",
+                params![MESH, bad],
+            )
+            .unwrap();
+            let r = op_put_mesh_roots(&c, MESH, roots(&id, rootset(&g, 1, &[pk(&g)])));
+            assert!(matches!(r, Err(StoreError::Internal(_))), "{bad}: {r:?}");
+        }
     }
 
     #[test]

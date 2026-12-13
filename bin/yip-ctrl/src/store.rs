@@ -557,6 +557,7 @@ fn create_tables(conn: &Connection) -> Result<(), StoreError> {
             chain_json TEXT NOT NULL,
             updated_at INTEGER NOT NULL
         );
+        CREATE UNIQUE INDEX IF NOT EXISTS mesh_roots_network ON mesh_roots(network_id);
 
         CREATE TABLE IF NOT EXISTS mesh_relays (
             mesh_id TEXT PRIMARY KEY REFERENCES meshes(id) ON DELETE CASCADE,
