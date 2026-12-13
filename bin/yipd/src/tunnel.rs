@@ -72,6 +72,9 @@ fn pipeline_unsupported_reason(config: &Config) -> Option<&'static str> {
         Some("obf_psk")
     } else if config.rendezvous.is_some() {
         Some("rendezvous")
+    } else if config.control_url.is_some() && !config.ca_public.is_empty() {
+        // The controller may hand a CA-mesh node relays at any time (#386).
+        Some("controller-assigned relays")
     } else if config.cert.is_some() {
         Some("mesh membership")
     } else if config.cover_traffic_ms.is_some() {
@@ -912,6 +915,16 @@ mod tests {
         assert_eq!(reason(""), None);
         assert_eq!(reason(psk), Some("obf_psk"));
         assert_eq!(reason("rendezvous=127.0.0.1:51822\n"), Some("rendezvous"));
+        // A controller can assign relays (#386) to a node in a CA mesh, even
+        // one started without `rendezvous=`; meshes without a CA get none.
+        let mut ctrl = Config::parse(base).expect("valid config");
+        ctrl.control_url = Some("https://ctrl.example".into());
+        assert_eq!(pipeline_unsupported_reason(&ctrl), None);
+        ctrl.ca_public = vec![[9; 32]];
+        assert_eq!(
+            pipeline_unsupported_reason(&ctrl),
+            Some("controller-assigned relays")
+        );
         assert_eq!(reason("cover_traffic_ms=50\n"), Some("cover_traffic_ms"));
         let defense =
             Config::parse(&format!("{base}{psk}traffic_defense=balanced\n")).expect("valid config");
