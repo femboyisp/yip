@@ -1,0 +1,364 @@
+# Spreading networks across many relays (#386): design
+
+Status: draft for review. Stacked on #440 (`yip-ctrl`, #370).
+
+## Why
+
+One `yip-rendezvous` relay cannot hold every network. #386 sizes the target at
+100,000 networks × 5,000 nodes = 500M registrations. #387 measured about
+9,000–12,600 first registrations a second per core and about 0.73 KB per
+registration; #385's known-certificate path makes refreshes cheaper (one
+signature, not two). Either way that is hundreds to a thousand-plus relays,
+each owning a slice of the networks.
+
+Today each `yipd` has exactly one `rendezvous=`. A relay outage leaves a node
+unable to find new peers, and anything relayed through it stops.
+
+## Who it is for
+
+Both deployments, with one mechanism:
+
+- **Hosted fleet** (yipmesh.tech): many relays in several regions, run by one
+  operator behind one `yip-ctrl`.
+- **Self-hosters and enterprises**: their own relays, pinned to their own
+  networks, with or without `yip-ctrl`.
+
+## Decisions already made
+
+1. **`yipd` never hashes.** It consumes an explicit, ordered relay list
+   `[primary, secondary]` from `yip-ctrl` or `yipd.conf`.
+2. **`yip-ctrl` owns assignment.** Default: weighted rendezvous (HRW) hashing
+   over its relay pool. A pinned network skips the hash.
+3. **Register with both relays (option A).** Every node registers with every
+   relay in its list. Any two nodes with lists that share a relay can always
+   find each other; no relay-to-relay sync. Cost: 2× registrations.
+4. **Relays pull their `.roots` from `yip-ctrl`.** A newly booted relay
+   hydrates itself; `yip-ctrl` tracks no push retries.
+
+## Goals
+
+- A network is served by one or two relays; nodes fail over with no
+  partition.
+- A network moves between relays with no member losing reachability for more
+  than one refresh interval (20 s).
+- Relays in a pair sit in different regions and different networks (ASNs)
+  where the pool allows it.
+- Operators can pin a network to named relays, and drain a relay.
+- Works without `yip-ctrl`: a self-hoster lists 1–2 relays in config.
+
+## Non-goals (follow-up issues)
+
+| Follow-up | Why not here |
+|---|---|
+| Home relay for relayed traffic (lowest-RTT relay per node) | Changes the relay data path; own protocol work |
+| UDP primary paired with a REALITY secondary, with per-transport failover, MTU and FEC rules | Its own datapath design |
+| Bring-your-own relay pools, relay identity certificates, tenant isolation | Its own security design |
+| Load-bounded placement (capacity caps by node count, hysteresis) | Needs per-network node counts from relays |
+| Resumption tokens, compact registration slots, eBPF/io_uring receive paths | Performance work, judged against #387's benchmark |
+| Overload backpressure (`Overloaded`), `NetworkMoved` hints, per-network peer-cap overrides | Protocol additions that build on this |
+
+The structures below leave room for each; for example, a relay `pool` column
+can be added later without changing what existing rows mean.
+
+## Anti-goals
+
+- Client-side hashing or shipping the relay fleet list to nodes. A node only
+  ever learns its own network's 1–2 relays.
+- Relay-to-relay registration sync.
+- Any path where a relay accepts a `.roots` file it cannot attribute to
+  `yip-ctrl`. A relay trusts a `.roots` file only against the CA keys inside
+  that same file (`roots_dir.rs`), so whoever writes it decides who may
+  register in that network.
+- A move that replaces both relays of a network in one step.
+
+## Constraints from the code today
+
+- `yipd`: `PeerManager` holds `rendezvous: Option<Box<dyn Rendezvous>>`
+  (one). Rendezvous and membership run on shard 0 (#368/#314). Config
+  accepts UDP `ip:port`, `host:port`, `tls://` and `reality://` for one
+  `rendezvous=`.
+- Relay forwarding: `RelaySend` reaches only a destination registered on the
+  **same** relay (`server.rs`, `Message::RelaySend`).
+- A relay keeps a registration for `REG_TTL_MS` = 60 s; `yipd` refreshes
+  every 20 s.
+- `yip-rendezvous --roots-dir` rescans every 10 s (`ROOTS_RESCAN_INTERVAL`),
+  applies changed files, keeps a network's last good roots if its file stops
+  parsing, and drops a network only when its file is deleted. Writers must
+  write a temp file and `rename(2)` it in.
+- In-process API: `RendezvousServer::set_network_roots`, `remove_network`,
+  `registrations_in`.
+- `yip-ctrl` stores a mesh's `ca_pubkeys` but no signed `RootSet`.
+  `NetmapDelta` (NDJSON on `/v1/meshes/{id}/sync`) carries peers and
+  addresses, nothing about relays. `NetworkTicket` is only created and
+  displayed; nothing configures a running `yipd` from one.
+- The protocol has no registration ack: a relay answers `Register` /
+  `RegisterSigned` with nothing (`proto.rs`, `server.rs`).
+- A relay keys each signed registration by `record.cert.network_id`, which
+  `yip-ca` stamps from its `--network` flag. `RootSet` carries no network id.
+- `tls://` and `reality://` put a node in relay-only mode, fixed when
+  `PeerManager` is built: a relay thread owns registration and `Lookup` is
+  never sent (`rendezvous.rs`, `sharding.rs`).
+- A second `rendezvous=` line silently replaces the first (`config.rs`).
+- Limits (#385): `MAX_PER_NETWORK` 8,192, `MAX_NETWORKS` 100,000 per relay.
+
+## Approaches considered
+
+For registration, the core choice:
+
+| | How | Cost | Risk |
+|---|---|---|---|
+| **A. Both relays (chosen)** | Register with every relay in the list | 2× registration load and memory | None: lists that share a relay always connect; a move is one slot at a time |
+| B. Primary, secondary on failure | Register with primary; switch after missed refreshes | 1× | Nodes that fail over at different times are split for up to ~1 min; moves need all nodes to switch together |
+| C. Relay pairs sync | Relays copy registrations to each other | ~1× from clients, plus relay traffic | New protocol and consistency problems |
+
+For assignment: client-side hashing (rejected: ring drift across `yipd`
+versions, leaks the fleet), explicit map only (works, but every network needs
+a hand-made entry), **server-side HRW with pins (chosen)**. Among hash
+schemes, HRW over Maglev or AnchorHash: assignment runs at control-plane rate,
+HRW handles weights exactly, gives a full ranking to pick a second relay
+from, and moves the minimum number of networks when a relay comes or goes.
+
+## Design
+
+### 1. `yipd`: a relay list
+
+- **Scope:** UDP relay entries (`ip:port`, `host:port`). A node configured
+  with `tls://` or `reality://` keeps today's single relay and ignores a
+  controller list (logged once). *(Pending: see Open questions.)*
+- **Sources, in precedence order:** the controller's list (latest
+  `NetmapDelta` that carries one), else config. A node started with
+  `--control` and no `rendezvous=` builds its relay set from the first
+  delta that carries a list. *(Call: tickets are dropped as a source; no
+  join-from-ticket flow exists.)*
+- **Config:** new key `rendezvous_secondary=`, same syntax as
+  `rendezvous=`. It is a config error without `rendezvous=`. A repeated
+  `rendezvous=` keeps today's behaviour, so an existing config can't silently
+  become a two-relay config. *(Call.)*
+- **Registration:** one `Rendezvous` instance per list entry, all on shard 0.
+  Each refreshes on its own timer: 20 s ± 20% uniform jitter (16–24 s). When
+  the list changes, a new relay gets a registration immediately, not at the
+  next tick; a relay dropped from the list gets no more refreshes (its entry
+  expires after `REG_TTL_MS`).
+- **Lookup:** sent to every relay in the list. Every answer is kept: each
+  peer records the set of relays that answered "found" (a 2-bit set). The
+  first answer is used for hole punching at once; later answers only add to
+  the set.
+- **Liveness:** after each refresh, `yipd` sends a `Lookup` for its own node
+  id to that relay; a `PeerInfo` answer means the relay is alive and holds
+  the registration. No wire change, so it works against older relays.
+  *(Call.)*
+  - No answer within 2 s: retry twice, 2 s apart. Three misses in a row mark
+    the relay down; it is up again at its next answer.
+  - While a relay carries relayed traffic for this node, the self-lookup
+    also runs every 5 s, not only after refreshes. Detection is then at
+    most about 11 s; for an idle relay, at most one refresh plus 6 s (30 s).
+- **Relayed data:** `RelaySend` goes to a relay in the peer's "found" set,
+  preferring the primary. When that relay goes down, traffic moves at once
+  to the other relay in the set, with no new lookup.
+- **Persistence:** the latest controller list is saved with #440's state
+  cache (`ctrl_state.rs`), so a node restarting during a `yip-ctrl` outage
+  uses its last list, not a stale config entry from before a move.
+- **Backward compatibility:** a node with one relay behaves exactly as today.
+  An older `yipd` ignores the new `relays` field (serde default) and keeps
+  its configured relay.
+- **Visibility:** the control socket's status lists each relay with its
+  state (up or down, time of the last self-lookup answer).
+
+### 2. Wire and API additions (`yip-proto`)
+
+- `RelayEndpoint { id: String, uri: String }`. `uri` uses exactly
+  `yipd.conf`'s `rendezvous=` syntax, so `yipd` parses it with the existing
+  parser.
+- `NetmapDelta.relays: Option<Vec<RelayEndpoint>>` (1–2 entries).
+  `Some` replaces the node's list; `None` leaves it unchanged. Snapshots
+  always include it once the mesh has an assignment.
+
+### 3. `yip-ctrl`: relays and assignment
+
+**Store** (same SQLite style as #440's `store.rs`):
+
+- `relays`: `id`, `uri`, `region`, `asn`, `weight` (positive integer,
+  default 1), `status` (`active` | `draining` | `offline`),
+  `token_hash`, `applied_rev`, `last_seen`.
+- `mesh_relays`: `mesh_id`, current `[primary, secondary]`, an optional
+  in-progress move (`from`, `to`, `phase`, `phase_started`), and an optional
+  pin.
+- `mesh_roots`: `mesh_id`, the mesh's signed `RootSet` bytes, its
+  rendezvous network id (16 bytes).
+
+**Admin API** (admin auth as in #440):
+
+- `POST /v1/admin/relays`: add a relay; returns its pull token once.
+- `PATCH /v1/admin/relays/{id}`: change `status`, `weight`, `region`, `asn`.
+- `PUT /v1/admin/meshes/{id}/roots` (first upload or rotation): bumps the
+  manifest `rev` of every relay serving the mesh (both slots and any move
+  target), so they apply the new root set on their next long-poll return.
+  Upload the mesh's signed `RootSet`
+  **and its network id** (32 hex chars, the value the CA was started with
+  as `--network`). Refused unless the root set verifies against the mesh's
+  `ca_pubkeys`. When a node uploads its certificate (#440's cert upload),
+  `yip-ctrl` checks the certificate's `network_id` matches and refuses it
+  otherwise, so a wrong id shows up at once instead of as silently dropped
+  registrations. *(Call.)*
+- `PUT /v1/admin/meshes/{id}/relays`: pin to 1–2 relay ids, or clear the pin.
+- `GET /v1/admin/meshes/{id}/relays`: current pair and any move in progress.
+
+**Assignment:**
+
+- Score of relay `r` for mesh `m`: `-weight_r / ln(u)`, where `h` = the
+  first 8 bytes (little-endian `u64`) of BLAKE3 over `mesh_id`, a 0 byte and
+  `relay_id`, and `u = ((h >> 11) as f64 + 0.5) / (1u64 << 53) as f64`.
+  That keeps `u` strictly inside (0, 1): never `ln(0)` or a divide by
+  `ln(1) = 0`.
+- **Candidates** for a new slot: `active` relays that are also healthy. A
+  relay is unhealthy after a failed hydrate, or when its last pull is older
+  than 45 s (three long-poll timeouts); it is healthy again after its next
+  successful pull. Being unhealthy never moves existing assignments: only a
+  `status` change does, so a short controller-to-relay blip causes no
+  churn.
+- Primary: highest score. Secondary: highest score among relays with a
+  different `region` **and** different `asn`; if none, different `region`
+  or `asn`; if none, any other relay, with a warning in the log and the
+  admin view. One relay in the pool: a list of one.
+- **Sticky:** a mesh's pair is computed once and stored. It changes only
+  when a member relay leaves `active`, is deleted, or a pin changes.
+  Adding a relay to the pool moves nothing.
+- **One slot at a time:** when a slot must change, the surviving relay stays
+  and only the other slot is replaced. If both need replacing, the second
+  move starts only after the first finishes.
+- Pins skip the hash and are used as given.
+- **New meshes:** a mesh gets an assignment only once its root set is
+  uploaded. Its `relays` are published to nodes only after every assigned
+  relay has applied the roots, so no node registers on a relay that would
+  drop it.
+- The reconciler runs on relay or pin changes and every 10 s, and starts at
+  most a configurable number of moves at once (default 50), so draining a
+  big relay is paced.
+
+### 4. Relays pull their roots
+
+- New `yip-rendezvous` flags: `--ctrl-url`, `--relay-token-file`,
+  `--ctrl-pubkey <hex>`, with `--roots-dir` as the target directory.
+- `GET /v1/relays/roots?since=<rev>` (bearer token identifies the relay).
+  The response is signed by the controller's Ed25519 key over
+  `(relay_id, rev, full_snapshot, entries)`:
+  - `rev`: the relay's manifest revision, strictly increasing per relay.
+  - `full_snapshot`: `true` when `since=0` or older than the history
+    `yip-ctrl` keeps; `entries` is then the whole manifest.
+  - `entries`: upserts `(network_id, roots_hex)` and removals.
+
+  The relay checks the signature against `--ctrl-pubkey` and refuses a
+  response whose `relay_id` isn't its own or whose `rev` is below its
+  persisted `rev`, so a replayed old response can't revert a rotated root
+  set or bring back a removed network. Signing (not
+  only TLS) keeps it safe behind the proxies #440 already has to handle.
+- Apply: write `<network-id>.roots` to a temp name and `rename(2)` it in;
+  unlink removals; then apply in-process at once (`set_network_roots` /
+  `remove_network`) rather than waiting for the 10 s rescan. Only after
+  that does it persist the new `rev`. The scanner already ignores any name
+  that is not exactly `<hex32>.roots`, so temp files are never parsed.
+- Long poll, returning early on change; 15 s timeout. The `since` value on
+  the next request is the relay's acknowledgement: `yip-ctrl` stores it as
+  `applied_rev` and never lowers it (a relay asking `since=0` gets a full
+  snapshot; `applied_rev` rises when it next acknowledges).
+- A relay's manifest holds every mesh it is primary or secondary for, plus
+  any mesh being moved onto it.
+- **The relay owns `--roots-dir` in pull mode** and persists its `rev` in a
+  dotfile there (the scanner ignores dotfiles). On a
+  `full_snapshot` it deletes `.roots` files the snapshot doesn't list. Pull mode
+  and hand-placed files don't mix. *(Call.)*
+- **Controller outage:** keep serving from the files on disk (fail static).
+  Never accept a network that is not on disk. No expiry in this slice.
+
+### 5. Moving a network
+
+A move is one of three steps, each changing one slot:
+
+| Step | List change | Example |
+|---|---|---|
+| `add_slot` | one relay → two | `[A]` → `[B, A]` |
+| `replace_slot` | swap one of two | `[A, B]` → `[C, B]` |
+| `remove_slot` | two → one | `[B, A]` → `[B]` |
+
+`add_slot` and `replace_slot` run:
+
+1. **Hydrate:** add `m` to the new relay's manifest. Wait until its
+   `applied_rev` covers it. If not within 60 s, abandon the step and mark the
+   relay unhealthy (see Candidates), so the next reconcile picks another.
+2. **Switch:** publish the new list to `m`'s nodes. Online nodes register on
+   the new relay within a push plus one jittered refresh; the relay kept
+   from the old list carries every node meanwhile.
+3. **Dwell:** wait 2 × refresh + 10 s (50 s).
+4. **Clean up** (`replace_slot` only): remove `m` from the old relay's
+   manifest.
+
+`remove_slot` publishes the shorter list, dwells, then removes `m` from the
+dropped relay's manifest. It runs only after the `add_slot` before it has
+finished its dwell.
+
+Moving a one-relay mesh from A to B is `add_slot` then `remove_slot`:
+`[A]` → `[B, A]` → `[B]`.
+
+The refresh interval and the dwell are configurable, so tests can run moves
+in seconds.
+
+Every published list shares at least one relay with the one before. A node
+that was offline across two moves (`[A,B]` → `[C,B]` → `[C,D]`) comes back
+with a list that shares nothing; it gets the current list on its next sync
+with `yip-ctrl`. That is acceptable: such a node was unreachable anyway.
+
+Moves persist their phase, so a `yip-ctrl` restart resumes them.
+
+**Draining:** setting a relay to `draining` takes it out of the candidates and
+moves its meshes off it, paced as above. `offline` does the same, but skips
+the dwell before cleaning up the dead relay's manifest.
+
+The skipped dwell covers only that clean-up. If the mesh's other relay also
+has to move (say A went `offline` while B is `draining`), the move off B
+starts only after the new relay replacing A has finished its full dwell.
+
+## Acceptance test
+
+The #386 test, in the #440 integration style:
+
+- `yip-ctrl`, two `yip-rendezvous` relays in pull mode, two `yipd` nodes in
+  one mesh, with no direct path between the nodes, so traffic must relay.
+- Steps: assign `[A]`, then pin `[B]`. The controller runs
+  `[A]` → `[B, A]` → `[B]`.
+- Assert: a probe sent between the nodes every second is never unanswered
+  for more than 20 s; after the move, A holds no `.roots` file for the
+  network and no registrations for it.
+
+Further tests the plan must include:
+
+- A pair is never replaced in both slots at once (unit, reconciler).
+- Adding a relay moves no meshes (unit).
+- Anti-affinity fallback order (unit).
+- A relay refuses a manifest with a bad controller signature, and keeps
+  its files when `yip-ctrl` is unreachable.
+- `yipd` with two relays where one is blackholed still finds and reaches
+  peers.
+- A relay refuses a replayed manifest with a lower `rev`, and a
+  `full_snapshot` removes `.roots` files it doesn't list.
+- A relay that failed to hydrate is not picked again until it pulls
+  successfully (reconciler does not loop).
+- `offline` A with `draining` B: the move off B waits for the dwell of A's
+  replacement.
+- A root set rotation reaches every relay serving the mesh, including a move
+  target.
+
+## Open questions (for the user)
+
+1. Meshes without a CA (`ca_pubkeys` empty): nodes register unsigned and
+   every unsigned node on a relay shares one scope. Proposed: out of scope;
+   the reconciler skips them and the admin view says why.
+2. `tls://` / `reality://` relays: proposed: this slice covers UDP lists
+   only; TLS/REALITY failover joins the transport-diversity follow-up.
+
+## Left to the builder
+
+- Exact HRW hash input encoding and the (0, 1) mapping.
+- Store column types and migrations.
+- Whether the yipd relay list lives in `PeerManager` directly or behind a
+  small `RelaySet` type.
+- Log and metric names.
