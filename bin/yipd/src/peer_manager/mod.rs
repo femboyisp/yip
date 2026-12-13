@@ -136,7 +136,7 @@ const HANDSHAKE_TOTAL_MS: u64 = 90_000;
 /// How often (ms) we re-emit `register(local_node_id)` to the rendezvous
 /// server so it keeps our reflexive UDP binding fresh (only when a rendezvous
 /// server is configured).
-const REG_REFRESH_MS: u64 = 20_000;
+pub(crate) const REG_REFRESH_MS: u64 = 20_000;
 
 /// Minimum spacing (ms) between successive `lookup` datagrams for the same
 /// peer while it is still searching for a candidate — debounces the

@@ -26,6 +26,7 @@ pub mod pipeline_work;
 mod port;
 mod quic;
 mod relay_client;
+mod relay_set;
 mod rendezvous;
 pub mod sharding;
 pub mod ticket;
