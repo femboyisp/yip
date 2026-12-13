@@ -21,7 +21,7 @@ use boring::ssl::{SslConnector, SslMethod};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
 use yip_proto::ctrl::SignedRelayManifest;
-use yip_rendezvous::ctrl_pull::{self, Applied, PINS_DIR};
+use yip_rendezvous::ctrl_pull::{self, Applied, PullError, PINS_DIR};
 use yip_rendezvous::roots_dir::hex16;
 use yip_rendezvous::RendezvousServer;
 
@@ -32,6 +32,9 @@ pub(crate) const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 /// Longest wait for any single read from the controller. Above the
 /// controller's 15 s hold, so an idle long-poll is not cut short.
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(25);
+/// Longest a whole request may take (connect, handshake, head and body),
+/// on top of the per-read [`READ_TIMEOUT`].
+pub(crate) const REQUEST_DEADLINE: Duration = Duration::from_secs(120);
 /// Longest wait for the TCP connect and, separately, the TLS handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// First retry delay after an error; doubles up to [`BACKOFF_MAX`].
@@ -148,6 +151,28 @@ impl CtrlUrl {
             format!("{}:{}", self.host, self.port)
         }
     }
+}
+
+/// A startup warning for an `http://` controller that is not on loopback:
+/// the relay token then crosses the network in cleartext.
+pub(crate) fn cleartext_warning(url: &CtrlUrl) -> Option<String> {
+    let loopback = url.host.eq_ignore_ascii_case("localhost")
+        || url
+            .host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    (!url.tls && !loopback).then(|| {
+        format!(
+            "warning: --ctrl-url is http:// to {}: the relay token is sent in cleartext; use \
+             https:// unless the path is otherwise protected",
+            url.host_header()
+        )
+    })
+}
+
+/// RFC 7230 `tchar`: the bytes a header field name may contain.
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
 /// Parse `http(s)://host[:port][/path]`. No user info, query or fragment;
@@ -415,6 +440,10 @@ pub(crate) async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         let Some((name, value)) = line.split_once(':') else {
             return Err("malformed controller response header".to_string());
         };
+        // A non-empty token: no leading whitespace (obs-fold), no spaces.
+        if name.is_empty() || !name.bytes().all(is_tchar) {
+            return Err("malformed controller response header name".to_string());
+        }
         let value = value.trim();
         if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err("controller response uses a transfer encoding; not supported".to_string());
@@ -486,6 +515,8 @@ pub(crate) struct Puller {
     /// The rev to ask from: 0 after every start, then the last applied rev.
     since: u64,
     read_timeout: Duration,
+    /// Limit on a whole request ([`REQUEST_DEADLINE`]).
+    pub(crate) request_deadline: Duration,
     logged_refusals: HashSet<(String, String)>,
 }
 
@@ -503,6 +534,7 @@ impl Puller {
             gate,
             since: 0,
             read_timeout: READ_TIMEOUT,
+            request_deadline: REQUEST_DEADLINE,
             logged_refusals: HashSet::new(),
         }
     }
@@ -549,6 +581,17 @@ impl Puller {
     }
 
     async fn fetch(&self) -> Result<SignedRelayManifest, String> {
+        tokio::time::timeout(self.request_deadline, self.fetch_inner())
+            .await
+            .map_err(|_| {
+                format!(
+                    "controller request exceeded its {} s deadline",
+                    self.request_deadline.as_secs_f32()
+                )
+            })?
+    }
+
+    async fn fetch_inner(&self) -> Result<SignedRelayManifest, String> {
         let t = &self.target;
         let request = format!(
             "GET {}/v1/relays/roots?since={} HTTP/1.1\r\nHost: {}\r\n\
@@ -599,25 +642,37 @@ impl Puller {
         let dir = self.target.roots_dir.clone();
         let relay_id = self.target.relay_id.clone();
         let ctrl_pub = self.target.ctrl_pub;
-        let (rev, applied) = tokio::task::spawn_blocking(move || {
+        let (rev, have, applied) = tokio::task::spawn_blocking(move || {
             let have = ctrl_pull::load_rev(&dir, &relay_id);
-            let m = ctrl_pull::verify_manifest(&signed, &ctrl_pub, &relay_id, have)
-                .map_err(|e| format!("refused manifest: {e}"))?;
+            let m = ctrl_pull::verify_manifest(&signed, &ctrl_pub, &relay_id, have).map_err(
+                |e| match e {
+                    PullError::Replay { got, have } => format!(
+                        "yip-ctrl sent rev {got} but this relay already applied rev {have}; \
+                         refusing it as a replay. If yip-ctrl was restored from a backup, \
+                         delete {}/{} and restart.",
+                        dir.display(),
+                        ctrl_pull::REV_FILE
+                    ),
+                    e => format!("refused manifest: {e}"),
+                },
+            )?;
             let applied = ctrl_pull::apply_manifest(&dir, m)
                 .map_err(|e| format!("writing manifest rev {} to --roots-dir: {e}", m.rev))?;
-            Ok::<_, String>((m.rev, applied))
+            Ok::<_, String>((m.rev, have, applied))
         })
         .await
         .map_err(|e| format!("manifest apply task failed: {e}"))??;
 
         self.apply_in_process(&applied).await;
 
-        let dir = self.target.roots_dir.clone();
-        let relay_id = self.target.relay_id.clone();
-        tokio::task::spawn_blocking(move || ctrl_pull::save_rev(&dir, &relay_id, rev))
-            .await
-            .map_err(|e| format!("rev save task failed: {e}"))?
-            .map_err(|e| format!("saving rev {rev}: {e}"))?;
+        if rev != have {
+            let dir = self.target.roots_dir.clone();
+            let relay_id = self.target.relay_id.clone();
+            tokio::task::spawn_blocking(move || ctrl_pull::save_rev(&dir, &relay_id, rev))
+                .await
+                .map_err(|e| format!("rev save task failed: {e}"))?
+                .map_err(|e| format!("saving rev {rev}: {e}"))?;
+        }
         self.since = rev;
         Ok(())
     }
@@ -1139,6 +1194,127 @@ mod tests {
     }
 
     // --- the loop --------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_replay_names_the_ctrl_rev_remedy() {
+        let dir = temp_dir("replay");
+        let ctrl = key(1);
+        ctrl_pull::save_rev(&dir, RELAY, 9).unwrap();
+        let (port, _heads) =
+            fake_ctrl(vec![http_ok(&signed_manifest(&ctrl, 4, true, Vec::new()))]).await;
+        let server = new_server();
+        let mut p = puller(port, &dir, &ctrl, &server);
+        let err = p.pull_once().await.unwrap_err();
+        assert!(err.contains("sent rev 4"), "{err}");
+        assert!(err.contains("already applied rev 9"), "{err}");
+        assert!(
+            err.contains(&format!("delete {}/.ctrl-rev", dir.display())),
+            "{err}"
+        );
+        assert_eq!(ctrl_pull::load_rev(&dir, RELAY), 9);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unchanged_rev_is_not_saved_again() {
+        let dir = temp_dir("samerev");
+        let ctrl = key(1);
+        let (port, _heads) = fake_ctrl(vec![
+            http_ok(&signed_manifest(&ctrl, 6, true, Vec::new())),
+            http_ok(&signed_manifest(&ctrl, 6, false, Vec::new())),
+        ])
+        .await;
+        let server = new_server();
+        let mut p = puller(port, &dir, &ctrl, &server);
+        p.pull_once().await.unwrap();
+        let rev_file = dir.join(ctrl_pull::REV_FILE);
+        let ino = |p: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(p).unwrap().ino()
+        };
+        let before = ino(&rev_file);
+        p.pull_once().await.unwrap();
+        assert_eq!(ino(&rev_file), before, "the rev file was rewritten");
+        assert_eq!(p.since(), 6);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_whole_request_has_a_deadline() {
+        // A controller that trickles its head forever, each byte well inside
+        // the per-read timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_head_for_test(&mut s).await;
+            loop {
+                if s.write_all(b"X").await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let dir = temp_dir("deadline");
+        let server = new_server();
+        let mut p = puller(port, &dir, &key(1), &server);
+        p.request_deadline = Duration::from_millis(300);
+        let started = Instant::now();
+        let err = p.pull_once().await.unwrap_err();
+        assert!(err.contains("deadline"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(REQUEST_DEADLINE, Duration::from_secs(120));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cleartext_to_a_remote_controller_warns() {
+        for quiet in [
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "http://localhost:8080",
+            "https://ctrl.example",
+        ] {
+            assert!(
+                cleartext_warning(&parse_ctrl_url(quiet).unwrap()).is_none(),
+                "{quiet}"
+            );
+        }
+        let w = cleartext_warning(&parse_ctrl_url("http://ctrl.example:8080").unwrap()).unwrap();
+        assert!(w.contains("cleartext"), "{w}");
+        assert!(cleartext_warning(&parse_ctrl_url("http://192.0.2.1").unwrap()).is_some());
+    }
+
+    #[tokio::test]
+    async fn malformed_header_lines_are_refused() {
+        async fn run(resp: &[u8]) -> Result<Vec<u8>, String> {
+            let (mut client, mut server) = tokio::io::duplex(1 << 16);
+            let resp = resp.to_vec();
+            let srv = tokio::spawn(async move {
+                let _ = read_head_for_test(&mut server).await;
+                let _ = server.write_all(&resp).await;
+            });
+            let out = exchange(&mut client, b"GET / HTTP/1.1\r\n\r\n", READ_TIMEOUT).await;
+            srv.await.unwrap();
+            out
+        }
+        assert!(
+            run(b"HTTP/1.1 200 OK\r\nX-Ok_1: a\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .is_ok()
+        );
+        for bad in [
+            &b"HTTP/1.1 200 OK\r\n: empty\r\nContent-Length: 2\r\n\r\n{}"[..],
+            b"HTTP/1.1 200 OK\r\nBad Name: x\r\nContent-Length: 2\r\n\r\n{}",
+            b"HTTP/1.1 200 OK\r\nBad(name): x\r\nContent-Length: 2\r\n\r\n{}",
+            b"HTTP/1.1 200 OK\r\nX-A: a\r\n folded\r\nContent-Length: 2\r\n\r\n{}",
+            b"HTTP/1.1 200 OK\r\n\tX-A: a\r\nContent-Length: 2\r\n\r\n{}",
+            b"HTTP/1.1 200 OK\r\nContent-Length : 2\r\n\r\n{}",
+        ] {
+            assert!(run(bad).await.is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+    }
 
     #[tokio::test]
     async fn first_request_after_start_is_a_full_snapshot() {

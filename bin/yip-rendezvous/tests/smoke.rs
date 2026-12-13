@@ -354,6 +354,15 @@ fn unpin_runs_once_and_pull_flags_need_a_roots_dir() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stdout).contains("not pinned"));
 
+    // --unpin with a pull flag is a usage error.
+    let out = Command::new(bin)
+        .args(["--roots-dir", dir.to_str().unwrap(), "--unpin", id])
+        .args(["--ctrl-url", "http://127.0.0.1:1"])
+        .output()
+        .expect("run unpin");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--unpin"));
+
     let out = Command::new(bin)
         .args(["--unpin", id])
         .output()

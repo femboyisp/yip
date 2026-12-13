@@ -527,6 +527,22 @@ async fn main() -> std::io::Result<()> {
     // `--unpin <network-id>` is a one-shot maintenance command: drop the pin
     // and exit, without serving.
     if let Some(id) = unpin_id {
+        let ctrl_pull_loop::PullFlags {
+            ctrl_url,
+            relay_id,
+            token_file,
+            ctrl_pubkey,
+            ctrl_ca_file,
+        } = &pull_flags;
+        if [ctrl_url, relay_id, token_file, ctrl_pubkey, ctrl_ca_file]
+            .iter()
+            .any(|f| f.is_some())
+        {
+            eprintln!(
+                "--unpin runs once and exits; it cannot be combined with the --ctrl-* pull flags"
+            );
+            usage_exit();
+        }
         let Some(dir) = roots_dir_path.as_deref() else {
             eprintln!("--unpin requires --roots-dir");
             std::process::exit(2);
@@ -780,6 +796,9 @@ async fn main() -> std::io::Result<()> {
     let roots_gate = Arc::new(Mutex::new(()));
     if let Some(rd) = roots_dir {
         if let Some((settings, token, connector)) = pull {
+            if let Some(w) = ctrl_pull_loop::cleartext_warning(&settings.url) {
+                eprintln!("{w}");
+            }
             eprintln!(
                 "yip-rendezvous: pulling roots for relay {} from {}://{}{}",
                 settings.relay_id,
