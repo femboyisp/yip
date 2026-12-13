@@ -593,4 +593,17 @@ mod tests {
         assert!(json.contains("\"up\":false"), "{json}");
         assert!(set.get(0).is_some() && set.get(1).is_none());
     }
+
+    #[test]
+    fn replace_treats_a_relay_at_a_new_address_as_new() {
+        let mut set = RelaySet::new(vec![slot("a", 1000)]);
+        register_due(&mut set, 0);
+        assert!(set.due_registrations(1_000).is_empty());
+        set.replace(vec![slot("a", 1001)]);
+        assert_eq!(
+            set.due_registrations(1_000),
+            vec![0],
+            "no registration at the new address yet"
+        );
+    }
 }
