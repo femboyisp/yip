@@ -680,6 +680,9 @@ pub struct PeerManager {
     ctrl_desired_routes: std::collections::BTreeSet<crate::ctrl_routes::Route>,
     /// The controller's addresses the kernel routes were last built with.
     ctrl_controller_ips: Vec<std::net::IpAddr>,
+    /// A peer's endpoint address changed since the kernel routes were built
+    /// (an exit route pins endpoints outside the tunnel).
+    ctrl_underlay_dirty: bool,
 }
 
 /// Summary report returned after a dynamic configuration reload.
@@ -909,6 +912,7 @@ impl PeerManager {
             ctrl_accept_v6: Vec::new(),
             ctrl_desired_routes: std::collections::BTreeSet::new(),
             ctrl_controller_ips: Vec::new(),
+            ctrl_underlay_dirty: false,
         };
 
         // Roots are pre-vetted (CA-signed root set) and therefore always-admit,
@@ -2115,8 +2119,9 @@ impl PeerManager {
             Some(c) => (c.poll_deltas(), c.controller_ips()),
             None => return 0,
         };
-        if controller_ips != self.ctrl_controller_ips {
-            // An exit route must pin the controller outside the tunnel.
+        if controller_ips != self.ctrl_controller_ips || self.ctrl_underlay_dirty {
+            // An exit route must pin the controller and every peer endpoint
+            // outside the tunnel, wherever they move.
             self.ctrl_controller_ips = controller_ips;
             self.sync_ctrl_kernel_routes();
         }
@@ -2422,6 +2427,7 @@ impl PeerManager {
     /// are never deleted) to the route thread, if anything changed.
     fn sync_ctrl_kernel_routes(&mut self) {
         use crate::ctrl_routes::Route;
+        self.ctrl_underlay_dirty = false;
         let mut desired = std::collections::BTreeSet::new();
         for p in &self.peers {
             if self.ctrl_peers.contains(&p.pubkey) {
@@ -4187,6 +4193,9 @@ impl PeerManager {
     /// Set peer `i`'s endpoint, keeping `endpoint_index` current. Every
     /// production write of `Peer::endpoint` goes through here.
     pub(super) fn set_endpoint(&mut self, i: usize, endpoint: Option<SocketAddr>) {
+        if self.peers[i].endpoint.map(|e| e.ip()) != endpoint.map(|e| e.ip()) {
+            self.ctrl_underlay_dirty = true;
+        }
         if let Some(old) = self.peers[i].endpoint {
             if let Some(v) = self.endpoint_index.get_mut(&old) {
                 v.retain(|&j| j != i);

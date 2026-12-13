@@ -422,17 +422,28 @@ impl CacheSaver {
     const EVERY: Duration = Duration::from_secs(1);
 
     fn note(&mut self, d: &NetmapDelta) {
+        self.note_at(d, std::time::Instant::now());
+    }
+
+    fn note_at(&mut self, d: &NetmapDelta, now: std::time::Instant) {
         if self.path.is_none() || d.keepalive {
             return;
         }
         self.cache.merge(d);
         self.dirty = true;
-        if self.last_save.is_none_or(|t| t.elapsed() >= Self::EVERY) {
-            self.flush();
+        if self
+            .last_save
+            .is_none_or(|t| now.saturating_duration_since(t) >= Self::EVERY)
+        {
+            self.flush_at(now);
         }
     }
 
     fn flush(&mut self) {
+        self.flush_at(std::time::Instant::now());
+    }
+
+    fn flush_at(&mut self, now: std::time::Instant) {
         if !self.dirty {
             return;
         }
@@ -442,7 +453,7 @@ impl CacheSaver {
             }
         }
         self.dirty = false;
-        self.last_save = Some(std::time::Instant::now());
+        self.last_save = Some(now);
     }
 }
 
@@ -512,10 +523,10 @@ fn sleep_in_steps(stop: &AtomicBool, ms: u64, sleep: &mut dyn FnMut(Duration)) {
 /// from the old, higher one would skip everything in between (revocations
 /// included).
 fn next_rev(current: u64, delta: &NetmapDelta) -> u64 {
-    if delta.full_snapshot || delta.rev > current {
+    if delta.full_snapshot {
         delta.rev
     } else {
-        current
+        current.max(delta.rev)
     }
 }
 
@@ -663,6 +674,28 @@ mod tests {
             true
         })
         .map(|()| got)
+    }
+
+    fn chunk(data: &str) -> String {
+        format!("{:x}\r\n{data}\r\n", data.len())
+    }
+
+    #[test]
+    fn blank_lines_are_skipped_and_a_last_line_needs_no_newline() {
+        let d1 = serde_json::to_string(&delta(1, true)).unwrap();
+        let d2 = serde_json::to_string(&delta(2, false)).unwrap();
+        // A blank line between, and the last delta cut off without a newline.
+        let wire = format!(
+            "{}{}{}0\r\n\r\n",
+            chunk(&format!("{d1}\n")),
+            chunk("  \r\n"),
+            chunk(&d2)
+        );
+        let got = read_all(wire.as_bytes()).unwrap();
+        assert_eq!(got.iter().map(|d| d.rev).collect::<Vec<_>>(), vec![1, 2]);
+        // Trailing whitespace without a newline is nothing.
+        let wire = format!("{}{}0\r\n\r\n", chunk(&format!("{d1}\n")), chunk(" \t"));
+        assert_eq!(read_all(wire.as_bytes()).unwrap().len(), 1);
     }
 
     #[test]
@@ -1049,13 +1082,19 @@ mod tests {
         saver.note(&ka);
         assert!(!path.exists(), "keepalives and clean flushes write nothing");
 
-        saver.note(&delta(1, true));
+        let t0 = std::time::Instant::now();
+        let ms = Duration::from_millis;
+        saver.note_at(&delta(1, true), t0);
         let saved = |p: &std::path::Path| crate::ctrl_state::NetmapCache::load(p).rev;
         assert_eq!(saved(&path), 1, "the first change is saved at once");
-        saver.note(&delta(2, false));
+        saver.note_at(&delta(2, false), t0 + ms(999));
         assert_eq!(saved(&path), 1, "the next waits for the second to pass");
+        saver.note_at(&delta(3, false), t0 + ms(1000));
+        assert_eq!(saved(&path), 3, "a second later it is saved");
+        saver.note_at(&delta(4, false), t0 + ms(1500));
+        assert_eq!(saved(&path), 3);
         saver.flush();
-        assert_eq!(saved(&path), 2);
+        assert_eq!(saved(&path), 4, "a flush saves what waits");
 
         // No path: nothing is kept.
         let mut none = CacheSaver {

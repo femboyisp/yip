@@ -1507,13 +1507,13 @@ impl Config {
                     }
                 }
                 "control_url" => {
-                    let clean = val.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                    let clean = unquote(val);
                     if !clean.is_empty() {
                         control_url = Some(clean.to_string());
                     }
                 }
                 "control_ticket" => {
-                    let clean = val.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                    let clean = unquote(val);
                     if !clean.is_empty() {
                         control_ticket = Some(clean.to_string());
                     }

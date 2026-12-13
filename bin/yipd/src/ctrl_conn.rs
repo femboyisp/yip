@@ -7,7 +7,7 @@
 //! TLS terminator) or the operator opts in with `control_insecure=true`.
 
 use std::io::{self, BufRead, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,10 +52,11 @@ pub fn order_for_listen(addrs: &mut [SocketAddr], listen: Option<SocketAddr>) {
 /// `Some(true)` for an IPv4 listen address, `Some(false)` for a specific
 /// IPv6 one, `None` when either family will do.
 fn listen_wants_v4(listen: Option<SocketAddr>) -> Option<bool> {
-    match listen {
-        Some(SocketAddr::V4(_)) => Some(true),
-        Some(SocketAddr::V6(l)) if !l.ip().is_unspecified() => Some(false),
-        _ => None,
+    let ip = listen?.ip();
+    match ip.to_canonical() {
+        IpAddr::V4(_) => Some(true),
+        IpAddr::V6(_) if !ip.is_unspecified() => Some(false),
+        IpAddr::V6(_) => None,
     }
 }
 
@@ -119,6 +120,15 @@ impl CtrlEndpoint {
         Arc::clone(&self.resolved)
     }
 
+    /// [`family_mismatch_warning`] for `used`, the first time only.
+    fn family_warning_once(&self, used: SocketAddr) -> Option<String> {
+        let w = family_mismatch_warning(self.listen, used)?;
+        let first = !self
+            .warned_family
+            .swap(true, std::sync::atomic::Ordering::Relaxed);
+        first.then_some(w)
+    }
+
     pub fn connect(&self, timeout: Duration) -> Result<CtrlConn, String> {
         let mut addrs: Vec<SocketAddr> = (self.host.as_str(), self.port)
             .to_socket_addrs()
@@ -140,13 +150,8 @@ impl CtrlEndpoint {
         for a in &addrs {
             match TcpStream::connect_timeout(a, timeout) {
                 Ok(s) => {
-                    if let Some(w) = family_mismatch_warning(self.listen, *a) {
-                        if !self
-                            .warned_family
-                            .swap(true, std::sync::atomic::Ordering::Relaxed)
-                        {
-                            eprintln!("{w}");
-                        }
+                    if let Some(w) = self.family_warning_once(*a) {
+                        eprintln!("{w}");
                     }
                     tcp = Some(s);
                     break;
@@ -555,6 +560,21 @@ mod tests {
     }
 
     #[test]
+    fn the_family_warning_is_given_once() {
+        let opts = CtrlOptions {
+            listen: Some("0.0.0.0:51820".parse().unwrap()),
+            ..plain()
+        };
+        let ep = parse_ctrl_url("http://127.0.0.1:1", &opts).unwrap();
+        let v4: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let v6: SocketAddr = "[::1]:1".parse().unwrap();
+        assert_eq!(ep.family_warning_once(v4), None, "same family");
+        assert!(ep.family_warning_once(v6).is_some());
+        assert_eq!(ep.family_warning_once(v6), None, "already warned");
+        assert_eq!(ep.clone().family_warning_once(v6), None, "clones share it");
+    }
+
+    #[test]
     fn reaching_the_controller_over_the_other_family_is_flagged() {
         let v4: SocketAddr = "192.0.2.1:443".parse().unwrap();
         let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
@@ -576,6 +596,12 @@ mod tests {
             None
         );
         assert_eq!(family_mismatch_warning(None, v6), None);
+        let mapped: SocketAddr = "[::ffff:192.0.2.9]:51820".parse().unwrap();
+        assert_eq!(
+            family_mismatch_warning(Some(mapped), v4),
+            None,
+            "a mapped listen is IPv4"
+        );
     }
 
     #[test]

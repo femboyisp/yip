@@ -642,3 +642,32 @@ fn an_exit_route_pins_the_controller_once_it_is_resolved() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
+
+#[test]
+fn a_roaming_exit_peer_is_re_pinned_at_its_new_address() {
+    let dir = std::env::temp_dir().join(format!("yipd-pm-roam-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut pm = plain_pm();
+    pm.set_ctrl_allow_exit(true);
+    pm.set_ctrl_sync(Some(offline_client(None)));
+    let b = generate_keypair().public;
+    pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(b, Some("10.55.0.2/32"), &["0.0.0.0/0"])],
+        vec![],
+    ));
+    let old: std::net::IpAddr = "192.0.2.10".parse().unwrap();
+    let new: std::net::IpAddr = "203.0.113.5".parse().unwrap();
+    assert!(pm.ctrl_desired_routes().contains(&Route::Bypass(old)));
+    let idx = pm.index_of_pubkey(&b).unwrap();
+    // Same address, new port: nothing to re-pin.
+    pm.set_endpoint(idx, Some("192.0.2.10:999".parse().unwrap()));
+    assert!(!pm.ctrl_underlay_dirty);
+    pm.set_endpoint(idx, Some(std::net::SocketAddr::new(new, 443)));
+    pm.poll_ctrl_sync();
+    assert!(pm.ctrl_desired_routes().contains(&Route::Bypass(new)));
+    assert!(!pm.ctrl_desired_routes().contains(&Route::Bypass(old)));
+    assert!(!pm.ctrl_underlay_dirty);
+    let _ = std::fs::remove_dir_all(dir);
+}
