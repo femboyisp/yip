@@ -618,6 +618,9 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
     // Enable anti-DPI obfuscation (3a) when the network `obf_psk` is configured.
     // `None` leaves the manager on the byte-identical 2a/2b/2c plaintext path.
     manager.set_obf_psk(config.obf_psk);
+    // Controllers assign relays only in CA meshes (#386); a `--control`
+    // node has CA keys but no roots, hence no membership.
+    manager.set_ca_keys_configured(!config.ca_public.is_empty());
     if !config.peer_allowed_ips.is_empty() {
         manager.set_peer_allowed_ips(config.peer_allowed_ips.clone());
     }
@@ -925,6 +928,16 @@ mod tests {
             pipeline_unsupported_reason(&ctrl),
             Some("controller-assigned relays")
         );
+        // The same condition lets the manager take controller relays, on
+        // every shard.
+        for owns in [true, false] {
+            let mut pm = crate::peer_manager::testutil::test_peer_manager();
+            configure_manager(&mut pm, &ctrl, owns);
+            assert!(pm.ca_keys_configured(), "owns_membership={owns}");
+        }
+        let mut pm = crate::peer_manager::testutil::test_peer_manager();
+        configure_manager(&mut pm, &Config::parse(base).unwrap(), true);
+        assert!(!pm.ca_keys_configured());
         assert_eq!(reason("cover_traffic_ms=50\n"), Some("cover_traffic_ms"));
         let defense =
             Config::parse(&format!("{base}{psk}traffic_defense=balanced\n")).expect("valid config");

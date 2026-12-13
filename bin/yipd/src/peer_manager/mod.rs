@@ -506,7 +506,13 @@ pub struct PeerManager {
     /// warned about once.
     pub(super) relay_list_refused: Option<Vec<yip_proto::ctrl::RelayEndpoint>>,
     /// A relay-only node logged that it ignores controller relay lists.
-    pub(super) relay_list_ignored_logged: bool,
+    pub(super) relay_list_relay_only_logged: bool,
+    /// A node without CA keys logged that it ignores controller relay lists.
+    pub(super) relay_list_no_ca_logged: bool,
+    /// The config pins CA keys (`ca_public`): a CA mesh, the only kind a
+    /// controller assigns relays to (#386). Set on every shard; unlike
+    /// `has_membership` it needs no roots, which a `--control` node lacks.
+    ca_keys_configured: bool,
     /// `now_ms` of the latest tick: the clock relay status ages are read on.
     last_tick_ms: u64,
     /// The mesh membership directory (2c), or `None` for a pure-2a/2b
@@ -846,7 +852,9 @@ impl PeerManager {
             rdv_server_addrs: rendezvous.iter().map(|r| r.server_addr()).collect(),
             relay_rx_pending: None,
             relay_list_refused: None,
-            relay_list_ignored_logged: false,
+            relay_list_relay_only_logged: false,
+            relay_list_no_ca_logged: false,
+            ca_keys_configured: false,
             last_tick_ms: 0,
             has_membership: membership.is_some(),
             relays: RelaySet::new(
@@ -1166,17 +1174,19 @@ impl PeerManager {
         if self.shard_id != 0 {
             return;
         }
-        let ignore = if self.relay_only {
-            Some("this node relays over TLS/REALITY")
-        } else if !self.has_membership {
-            Some("this node has no CA keys")
-        } else {
-            None
-        };
-        if let Some(why) = ignore {
-            if !self.relay_list_ignored_logged {
-                self.relay_list_ignored_logged = true;
-                eprintln!("yipd: {why}; ignoring the controller's relay list");
+        if self.relay_only {
+            if !self.relay_list_relay_only_logged {
+                self.relay_list_relay_only_logged = true;
+                eprintln!(
+                    "yipd: this node relays over TLS/REALITY; ignoring the controller's relay list"
+                );
+            }
+            return;
+        }
+        if !self.ca_keys_configured {
+            if !self.relay_list_no_ca_logged {
+                self.relay_list_no_ca_logged = true;
+                eprintln!("yipd: this node has no CA keys (ca_public); ignoring the controller's relay list");
             }
             return;
         }
@@ -1246,6 +1256,17 @@ impl PeerManager {
         if let Some(idx) = self.index_of_pubkey(&peer_pk) {
             self.peers[idx].relay_track.via = Some(addr);
         }
+    }
+
+    /// Record whether the config pins CA keys (`ca_public`), on every shard:
+    /// only then are controller relay lists taken (#386).
+    pub fn set_ca_keys_configured(&mut self, configured: bool) {
+        self.ca_keys_configured = configured;
+    }
+
+    /// Whether the config pins CA keys (see [`Self::set_ca_keys_configured`]).
+    pub fn ca_keys_configured(&self) -> bool {
+        self.ca_keys_configured
     }
 
     /// Record whether mesh membership/discovery is enabled (even on worker shards
