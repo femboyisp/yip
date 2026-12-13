@@ -3271,6 +3271,7 @@ dependencies = [
  "ed25519-dalek",
  "rand 0.8.8",
  "rusqlite",
+ "serde",
  "serde_json",
  "tokio",
  "yip-ca",

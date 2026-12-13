@@ -6,4 +6,5 @@
 pub mod http;
 pub mod ipam;
 pub mod presence;
+pub mod relay_assign;
 pub mod store;
