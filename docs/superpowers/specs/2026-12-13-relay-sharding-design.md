@@ -69,6 +69,9 @@ can be added later without changing what existing rows mean.
   `yip-ctrl`. A relay trusts a `.roots` file only against the CA keys inside
   that same file (`roots_dir.rs`), so whoever writes it decides who may
   register in that network.
+- Letting the controller's signing key decide a network's CA. That key may
+  move networks between relays (an outage at worst); it must not be able to
+  let another CA's nodes into a network (see §6).
 - A move that replaces both relays of a network in one step.
 
 ## Constraints from the code today
@@ -317,6 +320,54 @@ The skipped dwell covers only that clean-up. If the mesh's other relay also
 has to move (say A went `offline` while B is `draining`), the move off B
 starts only after the new relay replacing A has finished its full dwell.
 
+### 6. Trust in roots: self-certifying network ids
+
+The controller key authenticates *delivery*. Which CA a network trusts is
+checked by the relay itself, from material the controller cannot forge.
+
+**Self-certifying ids (new networks).**
+`network_id = 0x59 || BLAKE3("yip network id v1" || G)[..15]`, where `G` is
+the network's genesis CA public key. The leading tag byte `0x59` ('Y') marks
+the id as derived. `yip-ca network-id --ca-public <hex32>` prints it; the
+operator passes that value as `--network` as today. No other `yip-ca`
+change.
+
+**Root set chains.** For each network, `yip-ctrl` keeps the chain of root
+sets uploaded for it, oldest first, and ships the whole chain in the
+manifest entry. A chain is valid when:
+
+1. the first root set lists `G` and is signed by `G`;
+2. each later root set has a higher `version` and verifies under a key of
+   the one before it (`RootSet::verify_rootset`);
+3. the effective root set is the last one.
+
+Rotating the CA is uploading a new root set signed by the current CA key.
+
+**Relay rules** (in `crates/yip-membership`, shared by relay and controller):
+
+- **Tagged id** (first byte `0x59`): the relay accepts the entry only if the
+  chain is valid and `derive(G)` equals the id. No first-sight trust, ever.
+  A compromised controller cannot plant another CA for such a network on
+  any relay, including one that has never seen it.
+- **Legacy id** (any other first byte): pin on first sight. The relay
+  stores the keys of the first effective root set it accepts in
+  `<roots-dir>/.pins/<network-id>`; afterwards it accepts a new effective
+  root set only if it equals the pinned one or verifies under a pinned key,
+  then re-pins. Pins survive the network's removal and full snapshots;
+  `yip-rendezvous --unpin <network-id>` drops one.
+- A refused entry is logged with the network id and reason, skipped, and
+  does not stop the rest of the manifest from applying.
+
+**Controller rules.** `PUT /v1/admin/meshes/{id}/roots` takes one root set
+and appends it to the chain; it refuses a root set that would make the chain
+invalid (wrong genesis for a tagged id, lower version, not signed by the
+previous keys). A legacy-id mesh whose id happens to start with `0x59` is
+refused with a message saying to use a derived id.
+
+**What remains trusted.** For legacy ids, the first time a given relay sees
+a network it trusts the controller. Moving a legacy network onto a new relay
+is that first sight; migrating to a derived id closes it.
+
 ## Acceptance test
 
 The #386 test, in the #440 integration style:
@@ -346,6 +397,13 @@ Further tests the plan must include:
   replacement.
 - A root set rotation reaches every relay serving the mesh, including a move
   target.
+- Tagged id: a chain whose genesis key doesn't derive the id, a chain link
+  not signed by the previous keys, and a lower version are each refused, on
+  a relay that has never seen the network.
+- Legacy id: first sight pins; a different CA's root set is then refused;
+  a rotation signed by the pinned key is accepted and re-pins; the pin
+  survives removal and a full snapshot.
+- `yip-ctrl` refuses a root set that breaks the chain.
 
 ## Open questions (for the user)
 
