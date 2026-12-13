@@ -238,7 +238,7 @@ const MAX_REGION_LEN: usize = 64;
 const MAX_URI_LEN: usize = 255;
 const RELAY_STATUSES: [&str; 3] = ["active", "draining", "offline"];
 
-fn internal(e: impl std::fmt::Display) -> StoreError {
+pub(crate) fn internal(e: impl std::fmt::Display) -> StoreError {
     StoreError::Internal(e.to_string())
 }
 
@@ -253,7 +253,7 @@ fn mesh_exists(conn: &Connection, mesh_id: &str) -> Result<(), StoreError> {
     .ok_or_else(|| StoreError::NotFound(format!("mesh '{mesh_id}' not found")))
 }
 
-fn relay_exists(conn: &Connection, relay_id: &str) -> Result<bool, StoreError> {
+pub(crate) fn relay_exists(conn: &Connection, relay_id: &str) -> Result<bool, StoreError> {
     Ok(conn
         .query_row(
             "SELECT 1 FROM relays WHERE id = ?1",
@@ -303,10 +303,6 @@ pub(crate) fn manifest_upsert(
 
 /// Remove `network_id` from `relay_id`'s manifest. Returns the relay's new
 /// manifest revision; notify the [`RelayHub`] after commit.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the relay reconciler (#386) removes entries")
-)]
 pub(crate) fn manifest_remove(
     conn: &Connection,
     relay_id: &str,
@@ -372,7 +368,7 @@ fn validate_weight(weight: u32) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn op_add_relay(
+pub(crate) fn op_add_relay(
     conn: &Connection,
     req: CreateRelayRequest,
 ) -> Result<CreateRelayResponse, StoreError> {
@@ -406,7 +402,11 @@ fn op_add_relay(
     Ok(CreateRelayResponse { id: req.id, token })
 }
 
-fn op_update_relay(conn: &Connection, id: &str, req: UpdateRelayRequest) -> Result<(), StoreError> {
+pub(crate) fn op_update_relay(
+    conn: &Connection,
+    id: &str,
+    req: UpdateRelayRequest,
+) -> Result<(), StoreError> {
     if let Some(ref s) = req.status {
         if !RELAY_STATUSES.contains(&s.as_str()) {
             return Err(StoreError::BadRequest(format!(
@@ -488,7 +488,7 @@ fn chain_refused(id: &[u8; 16], e: ChainError) -> StoreError {
 
 /// Append a root set to `mesh_id`'s chain. Returns the new effective root
 /// set's version and the `(relay, manifest_rev)` pairs bumped.
-fn op_put_mesh_roots(
+pub(crate) fn op_put_mesh_roots(
     conn: &Connection,
     mesh_id: &str,
     req: PutMeshRootsRequest,
@@ -658,7 +658,7 @@ fn op_put_mesh_roots(
     Ok((version, bumped))
 }
 
-fn op_pin_mesh_relays(
+pub(crate) fn op_pin_mesh_relays(
     conn: &Connection,
     mesh_id: &str,
     req: PinMeshRelaysRequest,
@@ -706,17 +706,21 @@ fn move_view(mv: PersistedMove) -> MoveView {
     }
 }
 
-fn op_mesh_relays(conn: &Connection, mesh_id: &str) -> Result<MeshRelaysResponse, StoreError> {
+pub(crate) fn op_mesh_relays(
+    conn: &Connection,
+    mesh_id: &str,
+) -> Result<MeshRelaysResponse, StoreError> {
     mesh_exists(conn, mesh_id)?;
-    let row: Option<(String, Option<String>, Option<String>)> = conn
+    type Row = (String, Option<String>, Option<String>, Option<String>);
+    let row: Option<Row> = conn
         .query_row(
-            "SELECT relays_json, pin_json, move_json FROM mesh_relays WHERE mesh_id = ?1",
+            "SELECT relays_json, pin_json, move_json, note FROM mesh_relays WHERE mesh_id = ?1",
             params![mesh_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .map_err(internal)?;
-    let Some((relays_json, pin_json, move_json)) = row else {
+    let Some((relays_json, pin_json, move_json, note)) = row else {
         return Ok(MeshRelaysResponse {
             relays: Vec::new(),
             pinned: false,
@@ -730,11 +734,12 @@ fn op_mesh_relays(conn: &Connection, mesh_id: &str) -> Result<MeshRelaysResponse
         moving: move_json
             .and_then(|j| serde_json::from_str::<PersistedMove>(&j).ok())
             .map(move_view),
-        note: None,
+        // Written by the reconciler: why no move could start.
+        note,
     })
 }
 
-fn op_relay_manifest(
+pub(crate) fn op_relay_manifest(
     conn: &Connection,
     relay_id: &str,
     since: u64,
@@ -794,7 +799,12 @@ fn op_relay_manifest(
     })
 }
 
-fn op_ack_relay(conn: &Connection, relay_id: &str, since: u64, now: u64) -> Result<(), StoreError> {
+pub(crate) fn op_ack_relay(
+    conn: &Connection,
+    relay_id: &str,
+    since: u64,
+    now: u64,
+) -> Result<(), StoreError> {
     let since = since.min(i64::MAX as u64) as i64;
     let now = now.min(i64::MAX as u64) as i64;
     let n = conn

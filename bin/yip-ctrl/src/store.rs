@@ -24,6 +24,7 @@ use yip_proto::ctrl::{
 use crate::ipam::{allocate_ipv6, Ipv4Pool, Ipv6Pool};
 use crate::presence::PresenceHub;
 use crate::relay_hub::RelayHub;
+use crate::relay_reconcile::{self, MoveTimings, ReconcileReport};
 use crate::relay_store::{self, RelayCmd};
 
 /// Maximum number of queued commands waiting for the SQLite writer thread.
@@ -139,6 +140,12 @@ enum StoreCmd {
     },
     /// Relays, root set chains and relay manifests (#386).
     Relay(RelayCmd),
+    /// One relay reconcile pass (#386).
+    Reconcile {
+        now: u64,
+        timings: MoveTimings,
+        reply: oneshot::Sender<Result<ReconcileReport, StoreError>>,
+    },
 }
 
 impl StoreHandle {
@@ -208,6 +215,26 @@ impl StoreHandle {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(StoreCmd::Relay(make(reply)))
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        rx.await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))?
+    }
+
+    /// Advance every mesh's relay move by one step at time `now`. Relays and
+    /// nodes are notified of each mesh's changes as soon as they commit.
+    pub async fn reconcile(
+        &self,
+        now: u64,
+        timings: MoveTimings,
+    ) -> Result<ReconcileReport, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::Reconcile {
+                now,
+                timings,
+                reply,
+            })
             .await
             .map_err(|_| StoreError::Internal("store writer closed".into()))?;
         rx.await
@@ -564,7 +591,8 @@ fn create_tables(conn: &Connection) -> Result<(), StoreError> {
             relays_json TEXT NOT NULL DEFAULT '[]',
             published INTEGER NOT NULL DEFAULT 0,
             pin_json TEXT,
-            move_json TEXT
+            move_json TEXT,
+            note TEXT
         );
 
         CREATE TABLE IF NOT EXISTS relay_manifest (
@@ -582,6 +610,15 @@ fn create_tables(conn: &Connection) -> Result<(), StoreError> {
 fn dispatch_cmd(conn: &Connection, presence: &PresenceHub, relay_hub: &RelayHub, cmd: StoreCmd) {
     match cmd {
         StoreCmd::Relay(cmd) => relay_store::dispatch(conn, relay_hub, cmd),
+        StoreCmd::Reconcile {
+            now,
+            timings,
+            reply,
+        } => {
+            let _ = reply.send(relay_reconcile::op_reconcile(
+                conn, presence, relay_hub, now, timings,
+            ));
+        }
         StoreCmd::CreateMesh { req, reply } => {
             let _ = reply.send(op_create_mesh(conn, req));
         }
@@ -730,7 +767,7 @@ fn log_gap(conn: &Connection, mesh_id: &str, since_rev: u64) -> Result<bool, Sto
     Ok(oldest.is_some_and(|o| (since_rev as i64).saturating_add(1) < o))
 }
 
-fn bump_revision(
+pub(crate) fn bump_revision(
     tx: &rusqlite::Transaction<'_>,
     mesh_id: &str,
     kind: &str,
@@ -1377,7 +1414,7 @@ fn op_build_presence_delta(
     }))
 }
 
-fn op_compute_sync_deltas(
+pub(crate) fn op_compute_sync_deltas(
     conn: &Connection,
     presence: &PresenceHub,
     mesh_id: &str,
@@ -1439,7 +1476,7 @@ fn op_compute_sync_deltas(
             upsert_peers: visible,
             remove_peers: Vec::new(),
             keepalive: false,
-            relays: None,
+            relays: relay_reconcile::published_relays(conn, mesh_id)?,
         }]);
     }
 
@@ -1470,6 +1507,7 @@ fn op_compute_sync_deltas(
     // Collapse multiple mutations to the same peer into a single compact delta at `current_rev`.
     let mut upserted_ids: HashMap<String, ()> = HashMap::new();
     let mut removed_pks: HashSet<String> = HashSet::new();
+    let relays_changed = rows.iter().any(|(_, kind, _, _)| kind == "relays");
     for (_rev, kind, target_id, pk_hex) in rows {
         if target_id == viewer_node_id {
             continue;
@@ -1507,7 +1545,13 @@ fn op_compute_sync_deltas(
         upsert_peers,
         remove_peers,
         keepalive: false,
-        relays: None,
+        // The current list (not each intermediate one) when any revision in
+        // range changed it.
+        relays: if relays_changed {
+            relay_reconcile::published_relays(conn, mesh_id)?
+        } else {
+            None
+        },
     }])
 }
 
