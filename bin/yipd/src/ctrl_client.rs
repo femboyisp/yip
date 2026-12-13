@@ -1094,6 +1094,17 @@ mod tests {
         saver.flush();
         assert_eq!(saved(&path), 4, "a flush saves what waits");
 
+        // note() uses the clock: a fresh saver writes its first change at once.
+        let path2 = dir.join("n.netmap");
+        let mut fresh = CacheSaver {
+            path: Some(path2.clone()),
+            cache: Default::default(),
+            dirty: false,
+            last_save: None,
+        };
+        fresh.note(&delta(7, true));
+        assert_eq!(saved(&path2), 7);
+
         // No path: nothing is kept.
         let mut none = CacheSaver {
             path: None,
