@@ -1146,3 +1146,37 @@ pub(super) fn answer_self_lookups(
         }
     }
 }
+
+/// Answer every `Lookup` for `node` in `out` that went to a relay in
+/// `holders` with a `PeerInfo` (reflexive port `port`), and every one that
+/// went to a relay in `not_holders` with a `NotFound`, as those relays would.
+pub(super) fn answer_peer_lookups(
+    pm: &mut PeerManager,
+    out: &[EgressDatagram],
+    node: NodeId,
+    holders: &[SocketAddr],
+    not_holders: &[SocketAddr],
+    now_ms: u64,
+) {
+    for d in out {
+        let Some(yip_rendezvous::Message::Lookup { node: n }) = yip_rendezvous::decode(&d.bytes)
+        else {
+            continue;
+        };
+        if n != node {
+            continue;
+        }
+        let answer = if holders.contains(&d.dst) {
+            yip_rendezvous::Message::PeerInfo {
+                node,
+                reflexive: "198.51.100.7:40007".parse().unwrap(),
+                record: None,
+            }
+        } else if not_holders.contains(&d.dst) {
+            yip_rendezvous::Message::NotFound { node }
+        } else {
+            continue;
+        };
+        let _ = pm.on_udp(d.dst, &rdv_bytes(&answer), now_ms);
+    }
+}

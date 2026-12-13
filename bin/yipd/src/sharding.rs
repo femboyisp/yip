@@ -777,6 +777,9 @@ fn create_peer_manager(
         relay_only,
     );
     if shard_id == 0 {
+        if let Some(primary) = &config.rendezvous {
+            manager.set_primary_relay_id(crate::tunnel::relay_id(primary));
+        }
         if let Some((id, rdv)) = secondary {
             manager.add_relay(id, rdv);
         }

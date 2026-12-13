@@ -378,16 +378,9 @@ struct Peer {
     /// When we last emitted a `lookup` for this peer (debounces `NeedLookup`);
     /// `None` until the first lookup is sent.
     last_lookup_ms: Option<u64>,
-    /// The relays known to hold this peer (#386): bit `i` is set when relay
-    /// slot `i` answers a lookup for it (`PeerCandidate`/`PunchTo`) or
-    /// delivers a `Relayed` datagram from it, and cleared by its `NotFound`.
-    /// `relay_wrap` picks from it. Keyed by slot index, so
-    /// [`PeerManager::replace_relays`] remaps it.
-    relay_found: u8,
-    /// The relay address this peer's relayed egress goes to. Shard 0: the
-    /// last one announced to worker shards (`ShardMsg::RelayVia`); a worker
-    /// shard: the last one announced to it (else the first relay address).
-    relay_via: Option<SocketAddr>,
+    /// Which relays hold this peer and which one its relayed egress uses
+    /// (#386); see [`relay::RelayTrack`].
+    relay_track: relay::RelayTrack,
     /// Per-peer session obfuscation key = `yip_obf::derive_key(&hp_key)`, set
     /// when the peer reaches `Established` *and* obfuscation is enabled
     /// (`PeerManager::obf_key.is_some()`); `None` otherwise. Used to wrap/unwrap
@@ -805,8 +798,7 @@ impl PeerManager {
                 path_kind: None,
                 relay: false,
                 last_lookup_ms: None,
-                relay_found: 0,
-                relay_via: None,
+                relay_track: relay::RelayTrack::default(),
                 session_obf_key: None,
                 last_activity_ms: 0,
                 next_idle_tick_ms: 0,
@@ -1043,8 +1035,7 @@ impl PeerManager {
             path_kind: None,
             relay: false,
             last_lookup_ms: None,
-            relay_found: 0,
-            relay_via: None,
+            relay_track: relay::RelayTrack::default(),
             session_obf_key: None,
             last_activity_ms: 0,
             next_idle_tick_ms: 0,
@@ -1086,6 +1077,12 @@ impl PeerManager {
         }
     }
 
+    /// Name the primary relay by its config value (as the secondary is
+    /// named), instead of the address [`PeerManager::new`] names it by.
+    pub fn set_primary_relay_id(&mut self, id: String) {
+        self.relays.set_id(0, id);
+    }
+
     /// Add a relay (the `rendezvous_secondary`, #386) after the one passed to
     /// [`PeerManager::new`]. Called before the event loop starts.
     pub fn add_relay(&mut self, id: String, rdv: Box<dyn Rendezvous>) {
@@ -1096,8 +1093,9 @@ impl PeerManager {
     /// Swap in a new relay list (#386, for the controller's lists). Relays
     /// whose id and address are unchanged keep their timers and liveness
     /// ([`RelaySet::replace`]); a slot index can shift, so each peer's
-    /// `relay_found` bits are remapped by relay id and address, and a bit for
-    /// a relay that left (or moved) is dropped. The carrying mask is
+    /// per-slot relay state (found bits, their ages, the relay it was last
+    /// heard through) is remapped by relay id and address, and state for a
+    /// relay that left (or moved) is dropped. The carrying mask is
     /// recomputed every tick and needs no remap; shard 0 announces any
     /// changed relay pick to worker shards on its next tick.
     pub fn replace_relays(&mut self, next: Vec<(String, Box<dyn Rendezvous>)>) {
@@ -1119,7 +1117,7 @@ impl PeerManager {
         self.relays.replace(next);
         self.rdv_server_addrs = self.relays.addrs();
         for p in &mut self.peers {
-            p.relay_found = remap_found(p.relay_found, &moved);
+            p.relay_track.remap(&moved);
         }
     }
 
@@ -1127,7 +1125,7 @@ impl PeerManager {
     /// at `addr` (shard 0's `ShardMsg::RelayVia`).
     pub fn set_relay_via(&mut self, peer_pk: [u8; 32], addr: SocketAddr) {
         if let Some(idx) = self.index_of_pubkey(&peer_pk) {
-            self.peers[idx].relay_via = Some(addr);
+            self.peers[idx].relay_track.via = Some(addr);
         }
     }
 
@@ -2979,8 +2977,7 @@ impl PeerManager {
             path_kind: None,
             relay: false,
             last_lookup_ms: None,
-            relay_found: 0,
-            relay_via: None,
+            relay_track: relay::RelayTrack::default(),
             session_obf_key: None,
             last_activity_ms: 0,
             next_idle_tick_ms: 0,
@@ -4296,7 +4293,7 @@ impl PeerManager {
         if self.relay_only {
             return;
         }
-        let carrying = self.relay_carrying_mask();
+        let carrying = self.relay_peer_pass(now_ms);
         for i in self.relays.due_self_lookups(now_ms, carrying) {
             if let Some(r) = self.relays.get(i) {
                 self.tick_egress.push(r.lookup(node));
@@ -4304,11 +4301,13 @@ impl PeerManager {
         }
     }
 
-    /// The relays that carry relayed traffic for us (bit `i` = slot `i`):
-    /// those `relay_wrap` picks for a relay-reached peer. Shard 0 of a sharded
-    /// node also announces each established relayed peer's changed pick to
-    /// the worker shards (`ShardMsg::RelayVia`), which send most of its data.
-    fn relay_carrying_mask(&mut self) -> u8 {
+    /// The per-tick pass over peers' relay state: ages out found bits, looks
+    /// established relayed peers up again once per refresh, and returns the
+    /// relays that carry relayed traffic for us (bit `i` = slot `i`: those
+    /// `relay_wrap` uses for a relay-reached peer). Shard 0 of a sharded node
+    /// also announces each established relayed peer's changed relay to the
+    /// worker shards (`ShardMsg::RelayVia`), which send most of its data.
+    fn relay_peer_pass(&mut self, now_ms: u64) -> u8 {
         let announce = self.num_shards > 1 && self.shard_id == 0;
         // Only shard 0 of a sharded node announces; skip the allocation
         // otherwise (this runs every tick).
@@ -4318,21 +4317,23 @@ impl PeerManager {
             Vec::new()
         };
         let mut carrying = 0u8;
-        for p in &mut self.peers {
-            if !p.relay {
+        for i in 0..self.peers.len() {
+            self.peers[i].relay_track.age(now_ms);
+            if !self.peers[i].relay {
                 continue;
             }
-            let slot = self.relays.pick(p.relay_found).unwrap_or(0);
+            let established = matches!(self.peers[i].state, PeerSessionState::Established(_));
+            if established {
+                self.maybe_relookup(i, now_ms);
+            }
+            let slot = self.relay_slot(i).unwrap_or(0);
             if slot < 8 {
                 carrying |= 1 << slot;
             }
             let addr = addrs.get(slot).copied();
-            if announce
-                && addr.is_some()
-                && p.relay_via != addr
-                && matches!(p.state, PeerSessionState::Established(_))
-            {
-                p.relay_via = addr;
+            let p = &mut self.peers[i];
+            if announce && established && addr.is_some() && p.relay_track.via != addr {
+                p.relay_track.via = addr;
                 if let Some(addr) = addr {
                     self.shard_msgs.push(crate::sharding::ShardMsg::RelayVia {
                         peer_pk: p.pubkey,
@@ -4891,18 +4892,6 @@ impl PeerManager {
 /// gossip debounce and must never be compared against a cert's validity
 /// window. A pre-1970 clock (impossible in practice) degrades to `0`, which
 /// simply fails every not-yet-valid cert closed — never panics.
-/// A peer's `relay_found` bits after a relay-list replace: bit `i` moves to
-/// `moved[i]` (the old slot's new index), or is dropped if `None`.
-fn remap_found(found: u8, moved: &[Option<usize>]) -> u8 {
-    moved
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| i < 8 && found & (1 << i) != 0)
-        .filter_map(|(_, to)| *to)
-        .filter(|&to| to < 8)
-        .fold(0, |acc, to| acc | (1 << to))
-}
-
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -8,6 +8,11 @@
 //! the registration. [`SELF_LOOKUP_MISSES_DOWN`] misses in a row mark it down;
 //! its next answer brings it back up.
 //!
+//! A node with a single relay keeps the self-lookup after each registration
+//! and its retries (they feed the relay's status on the control socket) but
+//! runs no [`ACTIVE_PROBE_MS`] carrying probes: with no other relay there is
+//! nothing to fail over to.
+//!
 //! Pure and clock-injected: no sockets. Callers pass `now_ms`, send the
 //! datagrams the `due_*` calls name, and report back (`registered`,
 //! `on_self_answer`).
@@ -22,12 +27,18 @@ use crate::rendezvous::Rendezvous;
 /// uniform (16–24 s), always on.
 pub const REG_JITTER_PCT: u64 = 20;
 /// How long a self-lookup waits for its answer before it counts as a miss
-/// (and, while the relay is still up, is retried).
+/// (and, while the relay is still up, is retried): jittered uniformly between
+/// [`SELF_LOOKUP_TIMEOUT_MIN_MS`] and this.
 pub const SELF_LOOKUP_TIMEOUT_MS: u64 = 2_000;
+/// The shortest self-lookup timeout (retry spacing) the jitter draws.
+pub const SELF_LOOKUP_TIMEOUT_MIN_MS: u64 = 1_500;
 /// Misses in a row that mark a relay down.
 pub const SELF_LOOKUP_MISSES_DOWN: u32 = 3;
-/// Self-lookup cadence for a relay that carries relayed traffic for us.
+/// Self-lookup cadence for a relay that carries relayed traffic for us:
+/// jittered uniformly between [`ACTIVE_PROBE_MIN_MS`] and this.
 pub const ACTIVE_PROBE_MS: u64 = 5_000;
+/// The shortest carrying-probe spacing the jitter draws.
+pub const ACTIVE_PROBE_MIN_MS: u64 = 4_000;
 /// The most relays a node uses (primary and secondary).
 pub const MAX_RELAYS: usize = 2;
 
@@ -47,11 +58,12 @@ struct Slot {
     next_reg_ms: Option<u64>,
     /// A self-lookup scheduled (by a registration) for this time.
     lookup_due_ms: Option<u64>,
-    /// When the unanswered self-lookup in flight was sent.
-    outstanding_ms: Option<u64>,
-    /// When the last probe round (not a retry) started; paces the
-    /// [`ACTIVE_PROBE_MS`] probes.
-    last_round_ms: Option<u64>,
+    /// When the unanswered self-lookup in flight times out (jittered
+    /// 1.5–2 s after it was sent).
+    outstanding_until_ms: Option<u64>,
+    /// When the next carrying probe round may start (jittered 4–5 s after
+    /// the last round began); `None` = at once.
+    next_round_ms: Option<u64>,
     misses: u32,
     up: bool,
     last_answer_ms: Option<u64>,
@@ -64,8 +76,8 @@ impl Slot {
             rdv,
             next_reg_ms: None,
             lookup_due_ms: None,
-            outstanding_ms: None,
-            last_round_ms: None,
+            outstanding_until_ms: None,
+            next_round_ms: None,
             misses: 0,
             up: true,
             last_answer_ms: None,
@@ -73,33 +85,30 @@ impl Slot {
     }
 
     /// Whether a self-lookup goes out at `now`; updates misses and the
-    /// in-flight state.
-    fn self_lookup_due(&mut self, now: u64, carrying: bool) -> bool {
-        if let Some(sent) = self.outstanding_ms {
-            if now < sent.saturating_add(SELF_LOOKUP_TIMEOUT_MS) {
+    /// in-flight state. `draw` feeds the timeout and probe jitter.
+    fn self_lookup_due(&mut self, now: u64, carrying: bool, draw: &mut dyn FnMut() -> u64) -> bool {
+        if let Some(until) = self.outstanding_until_ms {
+            if now < until {
                 return false;
             }
             self.misses = self.misses.saturating_add(1);
-            self.outstanding_ms = None;
+            self.outstanding_until_ms = None;
             if self.misses >= SELF_LOOKUP_MISSES_DOWN {
                 self.up = false;
             }
             if self.up {
                 // Retry.
-                self.outstanding_ms = Some(now);
+                self.outstanding_until_ms = Some(now.saturating_add(lookup_timeout_ms(draw())));
                 return true;
             }
             // Down: no retries; wait for the normal schedule.
         }
         let scheduled = self.lookup_due_ms.is_some_and(|t| now >= t);
-        let active = carrying
-            && self
-                .last_round_ms
-                .is_none_or(|t| now >= t.saturating_add(ACTIVE_PROBE_MS));
+        let active = carrying && self.next_round_ms.is_none_or(|t| now >= t);
         if scheduled || active {
             self.lookup_due_ms = None;
-            self.last_round_ms = Some(now);
-            self.outstanding_ms = Some(now);
+            self.next_round_ms = Some(now.saturating_add(probe_interval_ms(draw())));
+            self.outstanding_until_ms = Some(now.saturating_add(lookup_timeout_ms(draw())));
             return true;
         }
         false
@@ -118,6 +127,27 @@ fn jittered_refresh_ms(draw: u64) -> u64 {
     let spread = REG_REFRESH_MS * REG_JITTER_PCT / 100;
     let span = spread * 2 + 1;
     REG_REFRESH_MS - spread + draw % span
+}
+
+/// A registration-refresh interval (16–24 s) from the OS RNG, for timers
+/// that follow the refresh cadence outside a `RelaySet`.
+pub(crate) fn refresh_interval_ms() -> u64 {
+    jittered_refresh_ms(os_rng())
+}
+
+/// A value in `lo..=hi`, uniform over whole milliseconds, from one draw.
+fn uniform_ms(lo: u64, hi: u64, draw: u64) -> u64 {
+    lo + draw % (hi - lo + 1)
+}
+
+/// A self-lookup timeout: 1.5–2 s.
+fn lookup_timeout_ms(draw: u64) -> u64 {
+    uniform_ms(SELF_LOOKUP_TIMEOUT_MIN_MS, SELF_LOOKUP_TIMEOUT_MS, draw)
+}
+
+/// A carrying-probe spacing: 4–5 s.
+fn probe_interval_ms(draw: u64) -> u64 {
+    uniform_ms(ACTIVE_PROBE_MIN_MS, ACTIVE_PROBE_MS, draw)
 }
 
 /// The OS RNG (as `peer_manager::jitter_ms` uses); a failure falls back to
@@ -159,6 +189,13 @@ impl RelaySet {
         debug_assert!(self.slots.len() < MAX_RELAYS, "at most {MAX_RELAYS} relays");
         if self.slots.len() < MAX_RELAYS {
             self.slots.push(Slot::new(id, rdv));
+        }
+    }
+
+    /// Rename slot `i` (e.g. to its config value); its state is kept.
+    pub fn set_id(&mut self, i: usize, id: String) {
+        if let Some(s) = self.slots.get_mut(i) {
+            s.id = id;
         }
     }
 
@@ -207,16 +244,19 @@ impl RelaySet {
 
     /// Slots to send a self-lookup to now, each at most once: one scheduled
     /// by a registration; a retry of one unanswered for
-    /// [`SELF_LOOKUP_TIMEOUT_MS`] (each timeout counts a miss; a down slot is
-    /// not retried); and every [`ACTIVE_PROBE_MS`] for slots in the
-    /// `carrying` bit mask (bit `i` = slot `i`).
+    /// 1.5–2 s (each timeout counts a miss; a down slot is not retried); and
+    /// every 4–5 s for slots in the `carrying` bit mask (bit `i` = slot `i`)
+    /// — only with more than one relay: a single relay has no failover
+    /// target, so carrying probes would buy nothing.
     pub fn due_self_lookups(&mut self, now_ms: u64, carrying: u8) -> Vec<usize> {
+        let carrying = if self.slots.len() > 1 { carrying } else { 0 };
+        let rng = &mut self.rng;
         self.slots
             .iter_mut()
             .enumerate()
             .filter_map(|(i, s)| {
                 let carrying = i < 8 && carrying & (1u8 << i) != 0;
-                s.self_lookup_due(now_ms, carrying).then_some(i)
+                s.self_lookup_due(now_ms, carrying, rng).then_some(i)
             })
             .collect()
     }
@@ -226,7 +266,7 @@ impl RelaySet {
         if let Some(s) = self.slots.get_mut(i) {
             s.up = true;
             s.misses = 0;
-            s.outstanding_ms = None;
+            s.outstanding_until_ms = None;
             s.last_answer_ms = Some(now_ms);
         }
     }
@@ -239,11 +279,18 @@ impl RelaySet {
 
     /// The relay to send relayed data through for a peer whose "found" set
     /// is `found` (bit `i` = slot `i` answered): the lowest-index up slot in
-    /// it, else the lowest-index slot in it, else `None`.
+    /// it, else the lowest-index slot in it. Found nowhere (no bit names a
+    /// slot): the lowest-index up slot, else slot 0. `None` only when the set
+    /// is empty.
     pub fn pick(&self, found: u8) -> Option<usize> {
         let in_found = |i: &usize| *i < 8 && found & (1u8 << i) != 0;
         let mut candidates = (0..self.slots.len()).filter(in_found);
         let first = candidates.clone().next();
+        if first.is_none() {
+            return (0..self.slots.len())
+                .find(|&i| self.is_up(i))
+                .or((!self.slots.is_empty()).then_some(0));
+        }
         candidates.find(|&i| self.is_up(i)).or(first)
     }
 
@@ -331,8 +378,16 @@ mod tests {
         (id.to_string(), Box::new(FakeRdv(addr(port))))
     }
 
+    /// An RNG whose draws give the longest timeout (2 s) and probe spacing
+    /// (5 s): `501_500 % 501 == 500`, `501_500 % 1001 == 1000`.
+    const SLOWEST: u64 = 501_500;
+
+    fn slowest(slots: Vec<(String, Box<dyn Rendezvous>)>) -> RelaySet {
+        RelaySet::with_rng(slots, Box::new(|| SLOWEST))
+    }
+
     fn two() -> RelaySet {
-        RelaySet::new(vec![slot("a", 1000), slot("b", 2000)])
+        slowest(vec![slot("a", 1000), slot("b", 2000)])
     }
 
     /// Registers every due slot at `now`, as the caller would.
@@ -446,10 +501,21 @@ mod tests {
         assert_eq!(set.due_self_lookups(t + 9_000, 0), vec![1]);
         assert!(set.is_up(1), "two misses after an answer: still up");
 
-        // A down slot carrying traffic is probed every 5 s and comes back on an answer.
-        let mut set = RelaySet::new(vec![slot("a", 1000)]);
+        // A single relay gets no carrying probes: nothing to fail over to.
+        let mut set = slowest(vec![slot("a", 1000)]);
         register_due(&mut set, 0);
         assert_eq!(set.due_self_lookups(0, 1), vec![0]);
+        set.on_self_answer(0, 10);
+        assert!(
+            (10..15_000).all(|t| set.due_self_lookups(t, 1).is_empty()),
+            "no 5 s probes with one relay"
+        );
+
+        // A down slot carrying traffic is probed every 5 s and comes back on an answer.
+        let mut set = two();
+        register_due(&mut set, 0);
+        assert_eq!(set.due_self_lookups(0, 1), vec![0, 1]);
+        set.on_self_answer(1, 0);
         assert_eq!(set.due_self_lookups(2_000, 1), vec![0]);
         assert_eq!(set.due_self_lookups(4_000, 1), vec![0]);
         // Miss 3 marks it down; 5 s since the round began, so the regular
@@ -467,17 +533,26 @@ mod tests {
         assert!(set.is_up(0));
     }
 
-    /// Drives one slot on a 100 ms tick: registers when due, sends due
-    /// self-lookups, and answers them while `alive(t)`. Returns the first tick
-    /// at which the slot reads down.
-    fn time_to_down(carrying: u8, fail_after_first_answer_at: u64) -> (u64, u64) {
-        let mut set = RelaySet::new(vec![slot("a", 1000)]);
+    /// Drives two slots on a 100 ms tick: registers when due, sends due
+    /// self-lookups, and answers them (slot 1 always; slot 0 until it dies
+    /// right after its first answer at or after `fail_after_first_answer_at`).
+    /// Returns when slot 0 died and the first tick at which it reads down.
+    fn time_to_down(carrying: u8, fail_after_first_answer_at: u64, slow: bool) -> (u64, u64) {
+        let slots = vec![slot("a", 1000), slot("b", 2000)];
+        let mut set = if slow {
+            slowest(slots)
+        } else {
+            RelaySet::new(slots)
+        };
         let mut fail_at = None;
         let mut t = 0;
         while t < 200_000 {
             register_due(&mut set, t);
             let sent = set.due_self_lookups(t, carrying);
-            if !sent.is_empty() && fail_at.is_none() {
+            if sent.contains(&1) {
+                set.on_self_answer(1, t);
+            }
+            if sent.contains(&0) && fail_at.is_none() {
                 // The relay answers at once.
                 set.on_self_answer(0, t);
                 if t >= fail_after_first_answer_at {
@@ -498,22 +573,26 @@ mod tests {
     #[test]
     fn a_down_relay_is_detected_within_30s_idle_and_11s_carrying() {
         // Sweep where in the cycle the relay dies.
-        for start in (0..60_000).step_by(1_700) {
-            let (f, d) = time_to_down(0, start);
-            assert!(d - f <= 30_000, "idle: detected after {} ms", d - f);
-            let (f, d) = time_to_down(1, start);
-            assert!(d - f <= 11_000, "carrying: detected after {} ms", d - f);
+        // Both with random jitter and with the slowest timeouts and probes.
+        for slow in [false, true] {
+            for start in (0..60_000).step_by(1_700) {
+                let (f, d) = time_to_down(0, start, slow);
+                assert!(d - f <= 30_000, "idle: detected after {} ms", d - f);
+                let (f, d) = time_to_down(1, start, slow);
+                assert!(d - f <= 11_000, "carrying: detected after {} ms", d - f);
+            }
         }
     }
 
     #[test]
     fn pick_prefers_the_primary_then_any_up_relay_in_found() {
+        assert_eq!(RelaySet::new(Vec::new()).pick(0b00), None, "no relays");
         let mut set = two();
-        assert_eq!(set.pick(0b00), None);
+        assert_eq!(set.pick(0b00), Some(0), "found nowhere: the lowest up slot");
         assert_eq!(set.pick(0b11), Some(0), "both up: the primary");
         assert_eq!(set.pick(0b10), Some(1));
         assert_eq!(set.pick(0b01), Some(0));
-        assert_eq!(set.pick(0b100), None, "bits beyond the set are ignored");
+        assert_eq!(set.pick(0b100), Some(0), "bits beyond the set are ignored");
         // Take the primary down.
         register_due(&mut set, 0);
         set.due_self_lookups(0, 0);
@@ -532,6 +611,7 @@ mod tests {
             Some(0),
             "no up relay in found: still the one that found it"
         );
+        assert_eq!(set.pick(0), Some(1), "found nowhere: the lowest up slot");
         // Both down: lowest index in found.
         set.registered(1, 7_000);
         for t in [7_000, 9_000, 11_000, 13_000] {
@@ -540,6 +620,7 @@ mod tests {
         assert!(!set.is_up(1));
         assert_eq!(set.pick(0b11), Some(0));
         assert_eq!(set.pick(0b10), Some(1));
+        assert_eq!(set.pick(0), Some(0), "found nowhere, none up: slot 0");
     }
 
     #[test]

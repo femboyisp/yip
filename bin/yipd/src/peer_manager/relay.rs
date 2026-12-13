@@ -1,12 +1,100 @@
 //! Relay/rendezvous path: relay-wrapping egress, rendezvous events, relayed handshake/data handling.
 use super::gossip::seal_gossip_reply;
 use super::*;
+use crate::relay_set::MAX_RELAYS;
+
+/// What a peer's relays know of it (#386), per relay slot. Keyed by slot
+/// index, so [`PeerManager::replace_relays`] remaps it.
+#[derive(Debug, Default)]
+pub(super) struct RelayTrack {
+    /// Bit `i`: relay slot `i` holds the peer — it answered a lookup for it
+    /// (`PeerCandidate`/`PunchTo`) or delivered a `Relayed` from it within
+    /// the last [`REG_TTL_MS`]. A `NotFound` clears the bit at once.
+    pub(super) found: u8,
+    /// When each bit in `found` was last confirmed.
+    seen_ms: [u64; MAX_RELAYS],
+    /// The slot that most recently delivered a `Relayed` from the peer: its
+    /// relayed egress follows it while that relay is up.
+    rx_slot: Option<usize>,
+    /// When a relayed peer is next looked up again on every up relay (once
+    /// per registration refresh, so its bits stay confirmed).
+    relookup_ms: Option<u64>,
+    /// The relay whose answer drove punching in the current lookup round;
+    /// later answers from other relays only add to `found`.
+    answered_by: Option<usize>,
+    /// The relay address this peer's relayed egress goes to. Shard 0: the
+    /// last one announced to worker shards (`ShardMsg::RelayVia`); a worker
+    /// shard: the last one announced to it (else the first relay address).
+    pub(super) via: Option<SocketAddr>,
+}
+
+/// How long a relay's answer keeps it in a peer's found set: the relays'
+/// own registration lifetime.
+pub(super) const REG_TTL_MS: u64 = yip_rendezvous::server::REG_TTL_MS;
+
+impl RelayTrack {
+    /// Relay `slot` holds the peer, as of `now_ms`.
+    fn confirm(&mut self, slot: usize, now_ms: u64) {
+        if slot < MAX_RELAYS {
+            self.found |= 1 << slot;
+            self.seen_ms[slot] = now_ms;
+        }
+    }
+
+    /// Relay `slot` does not (or no longer) hold the peer.
+    fn forget(&mut self, slot: usize) {
+        if slot < MAX_RELAYS {
+            self.found &= !(1 << slot);
+            if self.rx_slot == Some(slot) {
+                self.rx_slot = None;
+            }
+        }
+    }
+
+    /// Clear bits not confirmed within [`REG_TTL_MS`].
+    pub(super) fn age(&mut self, now_ms: u64) {
+        for i in 0..MAX_RELAYS {
+            if self.found & (1 << i) != 0 && now_ms.saturating_sub(self.seen_ms[i]) > REG_TTL_MS {
+                self.forget(i);
+            }
+        }
+    }
+
+    /// After a relay-list replace: slot `i`'s state moves to `moved[i]`, or
+    /// is dropped if `None`.
+    pub(super) fn remap(&mut self, moved: &[Option<usize>]) {
+        let old = std::mem::take(self);
+        self.relookup_ms = old.relookup_ms;
+        self.via = old.via;
+        for (i, to) in moved.iter().enumerate().take(MAX_RELAYS) {
+            let Some(to) = *to else { continue };
+            if old.found & (1 << i) != 0 {
+                self.confirm(to, old.seen_ms[i]);
+            }
+            if old.rx_slot == Some(i) {
+                self.rx_slot = Some(to);
+            }
+            if old.answered_by == Some(i) {
+                self.answered_by = Some(to);
+            }
+        }
+    }
+}
 
 impl PeerManager {
+    /// The relay slot peer `idx`'s relayed egress uses: the slot that last
+    /// delivered a `Relayed` from it while that relay is up, else
+    /// [`RelaySet::pick`] over its found set. `None` without relay clients.
+    pub(super) fn relay_slot(&self, idx: usize) -> Option<usize> {
+        let t = &self.peers[idx].relay_track;
+        t.rx_slot
+            .filter(|&s| self.relays.is_up(s))
+            .or_else(|| self.relays.pick(t.found))
+    }
+
     /// Wrap a raw egress datagram destined for peer `idx` through a relay
-    /// (`relay(local, peer_node, raw)` → dst = that relay): the up relay in
-    /// the peer's found set, preferring the primary ([`RelaySet::pick`]),
-    /// else the primary. A worker shard (no relay clients) sends to the relay
+    /// (`relay(local, peer_node, raw)` → dst = that relay): the one
+    /// [`relay_slot`](Self::relay_slot) names. A worker shard (no relay clients) sends to the relay
     /// shard 0 announced for the peer, else the first relay address. Returns
     /// `None` if no relay is configured (should not happen for a peer marked
     /// `relay`).
@@ -14,11 +102,12 @@ impl PeerManager {
         let node = self.peers[idx].node;
         let local = self.local_node_id;
         if !self.relays.is_empty() {
-            let slot = self.relays.pick(self.peers[idx].relay_found).unwrap_or(0);
+            let slot = self.relay_slot(idx).unwrap_or(0);
             return self.relays.get(slot).map(|r| r.relay(local, node, &raw));
         }
         self.peers[idx]
-            .relay_via
+            .relay_track
+            .via
             .filter(|a| self.rdv_server_addrs.contains(a))
             .or_else(|| self.rdv_server_addrs.first().copied())
             .map(|s| crate::rendezvous::ConfiguredServerRendezvous::new(s).relay(local, node, &raw))
@@ -46,28 +135,47 @@ impl PeerManager {
         if !self.take_server_budget(idx, now_ms, false) {
             return None;
         }
+        let dgs = self.lookup_on_up_relays(idx);
+        self.peers[idx].last_lookup_ms = Some(now_ms);
+        self.peers[idx].relay_track.answered_by = None;
+        Some(dgs)
+    }
+
+    /// A `lookup` for peer `idx` to every up relay (every relay if none is
+    /// up). A relay down now is asked again in a later round.
+    fn lookup_on_up_relays(&mut self, idx: usize) -> Vec<EgressDatagram> {
         let node = self.peers[idx].node;
         let n = self.relays.len();
         let any_up = (0..n).any(|i| self.relays.is_up(i));
         let slots: Vec<usize> = (0..n)
             .filter(|&i| !any_up || self.relays.is_up(i))
             .collect();
-        let dgs: Vec<EgressDatagram> = slots
+        slots
             .into_iter()
             .filter_map(|i| self.relays.get(i).map(|r| r.lookup(node)))
-            .collect();
-        self.peers[idx].last_lookup_ms = Some(now_ms);
-        Some(dgs)
+            .collect()
     }
 
-    /// Record that relay `slot` holds peer `idx` (or, `found == false`, that
-    /// it said it does not).
-    fn note_relay_found(&mut self, idx: usize, slot: usize, found: bool) {
-        if slot < 8 {
-            let bit = 1u8 << slot;
-            let f = &mut self.peers[idx].relay_found;
-            *f = if found { *f | bit } else { *f & !bit };
+    /// A relayed peer is looked up again on every up relay once per
+    /// registration refresh (16–24 s), so the relays holding it stay
+    /// confirmed in its found set and one it left ages out. One server-budget
+    /// unit per round; a refused round stays due.
+    pub(super) fn maybe_relookup(&mut self, idx: usize, now_ms: u64) {
+        let due = match self.peers[idx].relay_track.relookup_ms {
+            None => {
+                self.peers[idx].relay_track.relookup_ms =
+                    Some(now_ms.saturating_add(crate::relay_set::refresh_interval_ms()));
+                false
+            }
+            Some(t) => now_ms >= t,
+        };
+        if !due || !self.take_server_budget(idx, now_ms, false) {
+            return;
         }
+        let dgs = self.lookup_on_up_relays(idx);
+        self.tick_egress.extend(dgs);
+        self.peers[idx].relay_track.relookup_ms =
+            Some(now_ms.saturating_add(crate::relay_set::refresh_interval_ms()));
     }
 
     /// Demux a datagram that arrived from the relay at `src`: parse it into
@@ -114,8 +222,14 @@ impl PeerManager {
                 };
                 if record_ok {
                     if let Some(&idx) = self.by_node.get(&node) {
-                        self.note_relay_found(idx, slot, true);
-                        if !matches!(self.peers[idx].state, PeerSessionState::Established(_)) {
+                        let track = &mut self.peers[idx].relay_track;
+                        track.confirm(slot, now_ms);
+                        // Within a lookup round the first relay to answer
+                        // drives punching; the others only add to `found`.
+                        let first = *track.answered_by.get_or_insert(slot) == slot;
+                        if first
+                            && !matches!(self.peers[idx].state, PeerSessionState::Established(_))
+                        {
                             match (self.membership.as_ref(), record.as_deref()) {
                                 (Some(_), Some(r)) => {
                                     self.peers[idx].path.on_peer_candidate(addr, now_ms);
@@ -151,7 +265,7 @@ impl PeerManager {
                         None => true,
                     };
                     if verified {
-                        self.note_relay_found(idx, slot, true);
+                        self.peers[idx].relay_track.confirm(slot, now_ms);
                         self.peers[idx].path.on_peer_candidate(addr, now_ms);
                         // Open our own binding toward `addr` immediately so the
                         // two NATs punch simultaneously — but only if we are not
@@ -169,13 +283,15 @@ impl PeerManager {
             }
             RdvEvent::Relayed { src, payload } => {
                 if let Some(&idx) = self.by_node.get(&src) {
-                    self.note_relay_found(idx, slot, true);
+                    let track = &mut self.peers[idx].relay_track;
+                    track.confirm(slot, now_ms);
+                    track.rx_slot = Some(slot);
                 }
                 self.on_relayed(src, &payload, now_ms)
             }
             RdvEvent::NotFound { node } => {
                 if let Some(&idx) = self.by_node.get(&node) {
-                    self.note_relay_found(idx, slot, false);
+                    self.peers[idx].relay_track.forget(slot);
                 }
                 DispatchOut::None
             }
