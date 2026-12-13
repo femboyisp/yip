@@ -266,14 +266,11 @@ fn read_pin(pins_dir: &Path, id_hex: &str) -> Result<Option<Pin>, String> {
     }
 }
 
-/// The hash of the root set pinned for `id` in `pins_dir`, if a valid pin
-/// exists. Lets the roots scanner load a rotated (not self-signed) set
-/// that this relay verified before writing it.
-pub(crate) fn pinned_set_hash(pins_dir: &Path, id: &[u8; 16]) -> Option<[u8; 32]> {
-    read_pin(pins_dir, &hex16(id))
-        .ok()
-        .flatten()
-        .map(|p| p.hash)
+/// The hash of the root set pinned for `id` in `pins_dir`: `Ok(None)` if
+/// there is no pin, `Err` if the pin is unreadable or corrupt. The roots
+/// scanner loads a pinned network only from exactly this set.
+pub(crate) fn pinned_set_hash(pins_dir: &Path, id: &[u8; 16]) -> Result<Option<[u8; 32]>, String> {
+    Ok(read_pin(pins_dir, &hex16(id))?.map(|p| p.hash))
 }
 
 /// Judge one manifest entry against the pins in `pins_dir` (the `.pins`
@@ -1347,6 +1344,30 @@ mod tests {
         let (diff, _) = RootsDir::new(&dir).scan().unwrap();
         assert!(diff.upsert.is_empty());
         assert_eq!(diff.errors.len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pinned_network_loads_only_its_pinned_set() {
+        let dir = temp_dir("pinned-only");
+        let (g, g2) = (key(), key());
+        let id = network_id_from_ca(&pk(&g));
+        let v1 = signed(&g, 1, &[pk(&g)]);
+        let v2 = signed(&g, 2, &[pk(&g2)]);
+        apply(&dir, vec![entry(&id, &[v1.clone(), v2])]);
+        // An older, self-signed set left on disk would roll the network back.
+        fs::write(roots_file(&dir, &id), format!("{}\n", rs_hex(&v1))).unwrap();
+        let (diff, _) = RootsDir::new(&dir).scan().unwrap();
+        assert!(diff.upsert.is_empty());
+        assert_eq!(diff.errors.len(), 1, "{:?}", diff.errors);
+        // A corrupt pin refuses too.
+        fs::write(pin_file(&dir, &id), "garbage\n").unwrap();
+        let (diff, _) = RootsDir::new(&dir).scan().unwrap();
+        assert!(diff.upsert.is_empty());
+        // Without a pin, a self-signed set loads as before.
+        fs::remove_file(pin_file(&dir, &id)).unwrap();
+        let (diff, _) = RootsDir::new(&dir).scan().unwrap();
+        assert_eq!(diff.upsert, vec![(id, vec![pk(&g)])]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
