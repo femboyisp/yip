@@ -112,6 +112,37 @@ fn should_use_pipeline(config: &Config, use_uring: bool) -> bool {
             None => true,
         }
 }
+/// The `rendezvous_secondary` relay client (#386), with its id (the config
+/// value), or `None` if none is configured. UDP entries only (config load
+/// rejects anything else); a `host:port` is resolved here, like `rendezvous=`.
+pub(crate) fn secondary_relay(
+    config: &Config,
+) -> io::Result<Option<(String, Box<dyn crate::rendezvous::Rendezvous>)>> {
+    let (id, addr) = match &config.rendezvous_secondary {
+        None
+        | Some(crate::config::Rendezvous::Tls { .. } | crate::config::Rendezvous::Reality { .. }) => {
+            return Ok(None)
+        }
+        Some(crate::config::Rendezvous::Udp(addr)) => (addr.to_string(), *addr),
+        Some(crate::config::Rendezvous::HostUdp { host, port }) => {
+            let addr = (host.as_str(), *port)
+                .to_socket_addrs()?
+                .next()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("rendezvous_secondary host {host}:{port} resolved to no addresses"),
+                    )
+                })?;
+            (format!("{host}:{port}"), addr)
+        }
+    };
+    Ok(Some((
+        id,
+        Box::new(crate::rendezvous::ConfiguredServerRendezvous::new(addr)),
+    )))
+}
+
 /// Run the tunnel event loop over `config`'s TUN/TAP device and selected
 /// I/O driver, handshaking lazily in-loop as [`PeerManager`] needs to.
 ///
@@ -297,6 +328,9 @@ pub fn run(config: Config) -> io::Result<()> {
         membership,
         relay_only,
     );
+    if let Some((id, rdv)) = secondary_relay(&config)? {
+        manager.add_relay(id, rdv);
+    }
     configure_manager(&mut manager, &config, true);
     let local_ipv4 = config
         .node_ipv4

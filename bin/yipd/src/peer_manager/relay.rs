@@ -3,23 +3,35 @@ use super::gossip::seal_gossip_reply;
 use super::*;
 
 impl PeerManager {
-    /// Wrap a raw egress datagram destined for peer `idx` through the relay
-    /// (`rendezvous.relay(local, peer_node, raw)` → dst = server). Returns
-    /// `None` if no rendezvous is configured (should not happen for a peer
-    /// marked `relay`).
+    /// Wrap a raw egress datagram destined for peer `idx` through a relay
+    /// (`relay(local, peer_node, raw)` → dst = that relay): the up relay in
+    /// the peer's found set, preferring the primary ([`RelaySet::pick`]),
+    /// else the primary. A worker shard (no relay clients) sends to the relay
+    /// shard 0 announced for the peer, else the first relay address. Returns
+    /// `None` if no relay is configured (should not happen for a peer marked
+    /// `relay`).
     pub(super) fn relay_wrap(&mut self, idx: usize, raw: Vec<u8>) -> Option<EgressDatagram> {
         let node = self.peers[idx].node;
         let local = self.local_node_id;
-        if let Some(r) = self.rendezvous.as_mut() {
-            return Some(r.relay(local, node, &raw));
+        if !self.relays.is_empty() {
+            let slot = self.relays.pick(self.peers[idx].relay_found).unwrap_or(0);
+            return self.relays.get(slot).map(|r| r.relay(local, node, &raw));
         }
-        self.rdv_server_addr
+        self.peers[idx]
+            .relay_via
+            .filter(|a| self.rdv_server_addrs.contains(a))
+            .or_else(|| self.rdv_server_addrs.first().copied())
             .map(|s| crate::rendezvous::ConfiguredServerRendezvous::new(s).relay(local, node, &raw))
     }
 
-    /// Emit a `lookup(peer_node)` for peer `idx`, debounced to at most one per
-    /// [`LOOKUP_INTERVAL_MS`]. Returns `None` if throttled or no rendezvous.
-    pub(super) fn maybe_lookup(&mut self, idx: usize, now_ms: u64) -> Option<EgressDatagram> {
+    /// Emit a `lookup(peer_node)` for peer `idx` to every up relay (every
+    /// relay if none is up), debounced to at most one round per
+    /// [`LOOKUP_INTERVAL_MS`] and one server-budget unit per round. Returns
+    /// `None` if throttled or no relay is configured.
+    pub(super) fn maybe_lookup(&mut self, idx: usize, now_ms: u64) -> Option<Vec<EgressDatagram>> {
+        if self.relays.is_empty() {
+            return None;
+        }
         let due = match self.peers[idx].last_lookup_ms {
             None => true,
             Some(t) => now_ms.saturating_sub(t) >= LOOKUP_INTERVAL_MS,
@@ -35,22 +47,50 @@ impl PeerManager {
             return None;
         }
         let node = self.peers[idx].node;
-        let dg = self.rendezvous.as_mut().map(|r| r.lookup(node))?;
+        let n = self.relays.len();
+        let any_up = (0..n).any(|i| self.relays.is_up(i));
+        let slots: Vec<usize> = (0..n)
+            .filter(|&i| !any_up || self.relays.is_up(i))
+            .collect();
+        let dgs: Vec<EgressDatagram> = slots
+            .into_iter()
+            .filter_map(|i| self.relays.get(i).map(|r| r.lookup(node)))
+            .collect();
         self.peers[idx].last_lookup_ms = Some(now_ms);
-        Some(dg)
+        Some(dgs)
     }
 
-    /// Demux a datagram that arrived from the rendezvous server: parse it into
+    /// Record that relay `slot` holds peer `idx` (or, `found == false`, that
+    /// it said it does not).
+    fn note_relay_found(&mut self, idx: usize, slot: usize, found: bool) {
+        if slot < 8 {
+            let bit = 1u8 << slot;
+            let f = &mut self.peers[idx].relay_found;
+            *f = if found { *f | bit } else { *f & !bit };
+        }
+    }
+
+    /// Demux a datagram that arrived from the relay at `src`: parse it into
     /// an [`RdvEvent`] and drive the path SM / relay path accordingly. Every
-    /// mutation is guarded to affect only a non-`Established` peer
+    /// path-SM mutation is guarded to affect only a non-`Established` peer
     /// (anti-hijack): a live session's committed egress target is never
-    /// redirected by an unauthenticated server message.
-    pub(super) fn on_rdv(&mut self, dg: &[u8], now_ms: u64) -> DispatchOut<'_> {
-        let ev = match self.rendezvous.as_ref() {
+    /// redirected by an unauthenticated server message. (The relay found set
+    /// is updated for any peer: it only chooses among our configured relays.)
+    /// An answer for our own node id is a self-lookup answer: it marks the
+    /// relay up and nothing else.
+    pub(super) fn on_rdv(&mut self, src: SocketAddr, dg: &[u8], now_ms: u64) -> DispatchOut<'_> {
+        let Some(slot) = self.relays.slot_of(src) else {
+            return DispatchOut::None;
+        };
+        let ev = match self.relays.get(slot) {
             Some(r) => r.parse(dg),
             None => return DispatchOut::None,
         };
         match ev {
+            RdvEvent::PeerCandidate { node, .. } if node == self.local_node_id => {
+                self.relays.on_self_answer(slot, now_ms);
+                DispatchOut::None
+            }
             RdvEvent::PeerCandidate { node, addr, record } => {
                 // Mesh mode (membership configured): a candidate carrying a
                 // record must verify against our roots before we act on it —
@@ -74,6 +114,7 @@ impl PeerManager {
                 };
                 if record_ok {
                     if let Some(&idx) = self.by_node.get(&node) {
+                        self.note_relay_found(idx, slot, true);
                         if !matches!(self.peers[idx].state, PeerSessionState::Established(_)) {
                             match (self.membership.as_ref(), record.as_deref()) {
                                 (Some(_), Some(r)) => {
@@ -110,6 +151,7 @@ impl PeerManager {
                         None => true,
                     };
                     if verified {
+                        self.note_relay_found(idx, slot, true);
                         self.peers[idx].path.on_peer_candidate(addr, now_ms);
                         // Open our own binding toward `addr` immediately so the
                         // two NATs punch simultaneously — but only if we are not
@@ -125,8 +167,19 @@ impl PeerManager {
                 }
                 DispatchOut::None
             }
-            RdvEvent::Relayed { src, payload } => self.on_relayed(src, &payload, now_ms),
-            RdvEvent::NotFound { .. } | RdvEvent::Ignored => DispatchOut::None,
+            RdvEvent::Relayed { src, payload } => {
+                if let Some(&idx) = self.by_node.get(&src) {
+                    self.note_relay_found(idx, slot, true);
+                }
+                self.on_relayed(src, &payload, now_ms)
+            }
+            RdvEvent::NotFound { node } => {
+                if let Some(&idx) = self.by_node.get(&node) {
+                    self.note_relay_found(idx, slot, false);
+                }
+                DispatchOut::None
+            }
+            RdvEvent::Ignored => DispatchOut::None,
         }
     }
 

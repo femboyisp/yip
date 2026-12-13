@@ -153,6 +153,15 @@ impl RelaySet {
         }
     }
 
+    /// Add a relay after the existing ones (the configured secondary); due a
+    /// registration at once. Ignored past [`MAX_RELAYS`].
+    pub fn push(&mut self, id: String, rdv: Box<dyn Rendezvous>) {
+        debug_assert!(self.slots.len() < MAX_RELAYS, "at most {MAX_RELAYS} relays");
+        if self.slots.len() < MAX_RELAYS {
+            self.slots.push(Slot::new(id, rdv));
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
@@ -592,6 +601,15 @@ mod tests {
         let json = serde_json::to_string(&set.status(6_600)).expect("serialize");
         assert!(json.contains("\"up\":false"), "{json}");
         assert!(set.get(0).is_some() && set.get(1).is_none());
+    }
+
+    #[test]
+    fn push_adds_a_secondary_due_at_once() {
+        let mut set = RelaySet::new(vec![slot("a", 1000)]);
+        register_due(&mut set, 0);
+        set.push("b".to_string(), Box::new(FakeRdv(addr(2000))));
+        assert_eq!(set.addrs(), vec![addr(1000), addr(2000)]);
+        assert_eq!(set.due_registrations(1), vec![1]);
     }
 
     #[test]
