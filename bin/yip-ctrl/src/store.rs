@@ -1280,6 +1280,7 @@ fn op_build_presence_delta(
         upsert_peers: vec![peer],
         remove_peers: Vec::new(),
         keepalive: false,
+        relays: None,
     }))
 }
 
@@ -1345,6 +1346,7 @@ fn op_compute_sync_deltas(
             upsert_peers: visible,
             remove_peers: Vec::new(),
             keepalive: false,
+            relays: None,
         }]);
     }
 
@@ -1412,6 +1414,7 @@ fn op_compute_sync_deltas(
         upsert_peers,
         remove_peers,
         keepalive: false,
+        relays: None,
     }])
 }
 

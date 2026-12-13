@@ -678,6 +678,7 @@ async fn handle_connection(
                             upsert_peers: Vec::new(),
                             remove_peers: Vec::new(),
                             keepalive: true,
+                            relays: None,
                         };
                         if write_ndjson_chunk(&mut stream, &ka).await.is_err() {
                             break;

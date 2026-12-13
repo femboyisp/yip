@@ -550,6 +550,7 @@ impl NetmapCache {
             upsert_peers: self.peers.values().cloned().collect(),
             remove_peers: Vec::new(),
             keepalive: false,
+            relays: None,
         }
     }
 
@@ -992,6 +993,7 @@ mod tests {
             upsert_peers: up.iter().map(|p| peer(p)).collect(),
             remove_peers: rm.iter().map(|s| s.to_string()).collect(),
             keepalive: false,
+            relays: None,
         }
     }
 

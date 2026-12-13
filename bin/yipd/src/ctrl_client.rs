@@ -810,6 +810,7 @@ mod tests {
             upsert_peers: Vec::new(),
             remove_peers: Vec::new(),
             keepalive: false,
+            relays: None,
         };
         let peer: yip_proto::ctrl::CtrlPeer = serde_json::from_str(&format!(
             r#"{{"node_id":"n","public_key":"{}","sign_pubkey":"{}","ipv6":"fd00::2/128"}}"#,
@@ -916,6 +917,7 @@ mod tests {
             upsert_peers: Vec::new(),
             remove_peers: Vec::new(),
             keepalive: false,
+            relays: None,
         }
     }
 
@@ -1212,6 +1214,7 @@ mod tests {
             upsert_peers: Vec::new(),
             remove_peers: Vec::new(),
             keepalive: false,
+            relays: None,
         };
         let d2 = NetmapDelta {
             rev: 2,
@@ -1221,6 +1224,7 @@ mod tests {
             upsert_peers: Vec::new(),
             remove_peers: vec!["aa".repeat(32)],
             keepalive: false,
+            relays: None,
         };
         let s1 = format!("{}\n", serde_json::to_string(&d1).unwrap());
         let s2 = format!("{}\n", serde_json::to_string(&d2).unwrap());

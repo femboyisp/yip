@@ -38,6 +38,7 @@ fn delta(full: bool, upsert: Vec<CtrlPeer>, remove: Vec<String>) -> NetmapDelta 
         upsert_peers: upsert,
         remove_peers: remove,
         keepalive: false,
+        relays: None,
     }
 }
 

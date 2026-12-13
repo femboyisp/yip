@@ -2171,6 +2171,7 @@ impl PeerManager {
             upsert_peers: Vec::new(),
             remove_peers: Vec::new(),
             keepalive: delta.keepalive,
+            relays: None,
         };
         if delta.keepalive {
             return out;

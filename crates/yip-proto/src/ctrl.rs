@@ -143,6 +143,152 @@ pub struct NetmapDelta {
     /// When `true`, this is a periodic keepalive with no state changes.
     #[serde(default)]
     pub keepalive: bool,
+    /// Relay endpoints this node should use for this mesh (#386). `None`
+    /// means "unchanged / not controller-managed".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relays: Option<Vec<RelayEndpoint>>,
+}
+
+/// A relay assigned to a mesh by the controller (#386).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayEndpoint {
+    /// Stable relay identifier.
+    pub id: String,
+    /// UDP endpoint (`ip:port` or `host:port`).
+    pub uri: String,
+}
+
+/// Request body to register a relay with the controller.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateRelayRequest {
+    pub id: String,
+    pub uri: String,
+    pub region: String,
+    pub asn: u32,
+    #[serde(default = "default_one")]
+    pub weight: u32,
+}
+
+/// Response to relay registration; `token` authenticates the relay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateRelayResponse {
+    pub id: String,
+    pub token: String,
+}
+
+/// Partial update of a relay's attributes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateRelayRequest {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub weight: Option<u32>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub asn: Option<u32>,
+}
+
+/// Set the trusted CA root chain for a mesh network.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutMeshRootsRequest {
+    pub network_id: String,
+    pub roots_hex: String,
+}
+
+/// Pin a mesh to explicit relay ids; `None` clears the pin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinMeshRelaysRequest {
+    pub relays: Option<Vec<String>>,
+}
+
+/// A relay-set change in progress for a mesh.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveView {
+    /// `add_slot`, `replace_slot` or `remove_slot`.
+    pub kind: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    /// `hydrate` or `dwell`.
+    pub phase: String,
+}
+
+/// A mesh's relay assignment as reported by the controller.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshRelaysResponse {
+    pub relays: Vec<String>,
+    pub pinned: bool,
+    pub moving: Option<MoveView>,
+    pub note: Option<String>,
+}
+
+/// Root chain for one network id as delivered to a relay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootsEntry {
+    pub network_id: String,
+    /// Chain links, oldest first.
+    pub chain_hex: Vec<String>,
+}
+
+/// Roots manifest the controller serves to one relay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayManifest {
+    pub relay_id: String,
+    pub rev: u64,
+    pub full_snapshot: bool,
+    pub upserts: Vec<RootsEntry>,
+    pub removals: Vec<String>,
+}
+
+/// A [`RelayManifest`] with the controller's ed25519 signature over
+/// [`manifest_signing_bytes`] (hex).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedRelayManifest {
+    pub manifest: RelayManifest,
+    pub sig_hex: String,
+}
+
+/// Domain separation prefix for relay manifest signatures.
+pub const RELAY_MANIFEST_CONTEXT: &[u8] = b"yip-ctrl relay manifest v1\0";
+
+/// Canonical bytes the controller signs and relays verify.
+///
+/// Every field is covered and every variable-length item is length-prefixed
+/// (ids `u16` BE, chain links `u32` BE, counts `u32`/`u16` BE), so distinct
+/// manifests cannot encode identically. Callers (controller before signing,
+/// relay before verifying) must validate that ids are <= `u16::MAX` bytes,
+/// chains <= `u16::MAX` links and links/counts fit `u32`; this function only
+/// `debug_assert`s the bounds and never silently truncates in release
+/// because validated input cannot exceed them.
+pub fn manifest_signing_bytes(m: &RelayManifest) -> Vec<u8> {
+    fn put_u16_str(out: &mut Vec<u8>, s: &str) {
+        debug_assert!(s.len() <= u16::MAX as usize);
+        out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(RELAY_MANIFEST_CONTEXT);
+    put_u16_str(&mut out, &m.relay_id);
+    out.extend_from_slice(&m.rev.to_be_bytes());
+    out.push(u8::from(m.full_snapshot));
+    debug_assert!(m.upserts.len() <= u32::MAX as usize);
+    out.extend_from_slice(&(m.upserts.len() as u32).to_be_bytes());
+    for u in &m.upserts {
+        put_u16_str(&mut out, &u.network_id);
+        debug_assert!(u.chain_hex.len() <= u16::MAX as usize);
+        out.extend_from_slice(&(u.chain_hex.len() as u16).to_be_bytes());
+        for link in &u.chain_hex {
+            debug_assert!(link.len() <= u32::MAX as usize);
+            out.extend_from_slice(&(link.len() as u32).to_be_bytes());
+            out.extend_from_slice(link.as_bytes());
+        }
+    }
+    debug_assert!(m.removals.len() <= u32::MAX as usize);
+    out.extend_from_slice(&(m.removals.len() as u32).to_be_bytes());
+    for r in &m.removals {
+        put_u16_str(&mut out, r);
+    }
+    out
 }
 
 /// Request body for `POST /v1/admin/meshes`.
@@ -405,9 +551,113 @@ mod tests {
             }],
             remove_peers: vec!["33".repeat(32)],
             keepalive: false,
+            relays: None,
         };
         let json = serde_json::to_string(&delta).unwrap();
         let back: NetmapDelta = serde_json::from_str(&json).unwrap();
         assert_eq!(back, delta);
+    }
+
+    #[test]
+    fn netmap_delta_without_relays_round_trips_and_omits_the_field() {
+        let d = NetmapDelta {
+            rev: 3,
+            full_snapshot: true,
+            self_ipv4: None,
+            self_ipv6: None,
+            upsert_peers: vec![],
+            remove_peers: vec![],
+            keepalive: false,
+            relays: None,
+        };
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(!json.contains("\"relays\""), "{json}");
+        let old = r#"{"rev":3,"full_snapshot":true}"#;
+        let back: NetmapDelta = serde_json::from_str(old).unwrap();
+        assert_eq!(back.relays, None);
+        let with = NetmapDelta {
+            relays: Some(vec![RelayEndpoint {
+                id: "r1".into(),
+                uri: "1.2.3.4:5".into(),
+            }]),
+            ..d
+        };
+        let rt: NetmapDelta = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(rt, with);
+    }
+
+    fn sample_manifest() -> RelayManifest {
+        RelayManifest {
+            relay_id: "r1".into(),
+            rev: 7,
+            full_snapshot: false,
+            upserts: vec![RootsEntry {
+                network_id: "net".into(),
+                chain_hex: vec!["aa".into(), "bb".into()],
+            }],
+            removals: vec!["gone".into()],
+        }
+    }
+
+    #[test]
+    fn manifest_signing_bytes_change_with_every_field() {
+        let base = manifest_signing_bytes(&sample_manifest());
+        let mut variants = Vec::new();
+        let mut m = sample_manifest();
+        m.relay_id = "r2".into();
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.rev = 8;
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.full_snapshot = true;
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.upserts[0].network_id = "nex".into();
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.upserts[0].chain_hex[1] = "bc".into();
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.upserts[0].chain_hex.push("cc".into());
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.upserts.clear();
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.removals[0] = "gonf".into();
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.removals.clear();
+        variants.push(m);
+        for (i, v) in variants.iter().enumerate() {
+            assert_ne!(manifest_signing_bytes(v), base, "variant {i}");
+        }
+        assert!(base.starts_with(b"yip-ctrl relay manifest v1\0"));
+    }
+
+    #[test]
+    fn manifest_signing_bytes_are_unambiguous() {
+        let mk = |net: &str, chain: &[&str]| RelayManifest {
+            relay_id: "r".into(),
+            rev: 1,
+            full_snapshot: true,
+            upserts: vec![RootsEntry {
+                network_id: net.into(),
+                chain_hex: chain.iter().map(|s| s.to_string()).collect(),
+            }],
+            removals: vec![],
+        };
+        assert_ne!(
+            manifest_signing_bytes(&mk("ab", &["c"])),
+            manifest_signing_bytes(&mk("a", &["bc"]))
+        );
+        // upsert vs removal with the same string must differ too.
+        let mut a = mk("x", &[]);
+        a.removals = vec![];
+        let mut b = mk("x", &[]);
+        b.upserts.clear();
+        b.removals = vec!["x".into()];
+        assert_ne!(manifest_signing_bytes(&a), manifest_signing_bytes(&b));
     }
 }
