@@ -78,7 +78,7 @@ jobs:
 
       - name: Install build prerequisites (BoringSSL cmake + bindgen clang)
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config binutils file
 
       - name: Set up musl cross-compilation toolchain

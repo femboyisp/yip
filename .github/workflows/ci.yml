@@ -86,7 +86,7 @@ jobs:
             ${{ runner.os }}-ci-build-test-
       - name: Install build prerequisites (BoringSSL needs cmake + libclang)
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config
       - name: Format check
         run: cargo fmt --all -- --check
