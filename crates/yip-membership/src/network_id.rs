@@ -16,6 +16,10 @@ pub const NETWORK_ID_TAG: u8 = 0x59;
 /// Domain separator for deriving a network id from a genesis CA key.
 const NETWORK_ID_DOMAIN: &[u8] = b"yip network id v1";
 
+/// Most root sets `verify_root_chain` accepts in one chain; longer chains
+/// are refused before any signature is checked.
+pub const MAX_ROOT_CHAIN: usize = 64;
+
 /// The self-certifying network id of the network whose genesis CA key is
 /// `genesis`: `0x59 || BLAKE3("yip network id v1" || genesis)[..15]`.
 pub fn network_id_from_ca(genesis: &[u8; 32]) -> [u8; 16] {
@@ -40,6 +44,8 @@ pub fn is_self_certifying(id: &[u8; 16]) -> bool {
 pub enum ChainError {
     /// The chain has no root sets.
     Empty,
+    /// The chain has more than `MAX_ROOT_CHAIN` root sets.
+    TooLong,
     /// No key in the first root set derives the (tagged) network id.
     GenesisMismatch,
     /// The root set at `index` is not signed by a key the one before it
@@ -55,6 +61,9 @@ impl fmt::Display for ChainError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ChainError::Empty => write!(f, "root set chain is empty"),
+            ChainError::TooLong => {
+                write!(f, "root set chain is longer than {MAX_ROOT_CHAIN} links")
+            }
             ChainError::GenesisMismatch => {
                 write!(f, "no key in the first root set derives the network id")
             }
@@ -88,6 +97,9 @@ pub fn verify_root_chain<'a>(
     chain: &'a [RootSet],
 ) -> Result<&'a RootSet, ChainError> {
     let first = chain.first().ok_or(ChainError::Empty)?;
+    if chain.len() > MAX_ROOT_CHAIN {
+        return Err(ChainError::TooLong);
+    }
     let head_ok = if is_self_certifying(id) {
         let mut genesis = first
             .roots
@@ -287,6 +299,33 @@ mod tests {
             verify_root_chain(&id, &bad_link),
             Err(ChainError::BadLink { index: 1 })
         );
+    }
+
+    #[test]
+    fn chain_longer_than_the_cap_is_refused() {
+        let g = key();
+        let id = network_id_from_ca(&pk(&g));
+        let mut chain: Vec<RootSet> = (1..=MAX_ROOT_CHAIN as u64)
+            .map(|v| signed(&g, v, &[pk(&g)]))
+            .collect();
+        assert_eq!(chain.len(), 64);
+        assert_eq!(verify_root_chain(&id, &chain).unwrap().version, 64);
+        chain.push(signed(&g, 65, &[pk(&g)]));
+        assert_eq!(verify_root_chain(&id, &chain), Err(ChainError::TooLong));
+        // Untagged ids are capped too.
+        assert_eq!(
+            verify_root_chain(&[0; 16], &chain),
+            Err(ChainError::TooLong)
+        );
+    }
+
+    #[test]
+    fn genesis_key_not_first_in_the_list_is_found() {
+        let g = key();
+        let other = key();
+        let id = network_id_from_ca(&pk(&g));
+        let chain = [signed(&g, 1, &[pk(&other), pk(&g)])];
+        assert_eq!(verify_root_chain(&id, &chain), Ok(&chain[0]));
     }
 
     #[test]
