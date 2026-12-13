@@ -12,6 +12,7 @@ pub struct RelayInfo {
     pub id: String,
     pub region: String,
     pub asn: u32,
+    /// Relative share of meshes. A relay with weight 0 never receives a new slot.
     pub weight: u32,
     /// May receive a new slot (active and healthy).
     pub eligible: bool,
@@ -38,8 +39,8 @@ pub struct Choice {
 /// Map a 64-bit hash to a float strictly inside (0, 1).
 pub(crate) fn u_from_hash(h: u64) -> f64 {
     let scale = (1u64 << 53) as f64;
-    // `(2^53 - 0.5)` is not representable and rounds up to exactly 1.0 for the top
-    // hash values, so clamp to the largest double below 1.
+    // Only `h >> 11 == 2^53 - 1` hits this: `2^53 - 0.5` is not representable and
+    // rounds to exactly 1.0, so clamp to the largest double below 1.
     (((h >> 11) as f64 + 0.5) / scale).min(1.0 - 1.0 / scale)
 }
 
@@ -69,6 +70,14 @@ fn diversity(a: &RelayInfo, b: &RelayInfo) -> u8 {
     u8::from(a.region != b.region) + u8::from(a.asn != b.asn)
 }
 
+/// Ordering of pick candidates (tier, score, id): higher tier, then higher score,
+/// then the lexicographically smaller id wins (`Greater` means `a` is preferred).
+pub(crate) fn cmp_candidates(a: (u8, f64, &str), b: (u8, f64, &str)) -> std::cmp::Ordering {
+    a.0.cmp(&b.0)
+        .then(a.1.total_cmp(&b.1))
+        .then_with(|| b.2.cmp(a.2))
+}
+
 /// Best eligible relay outside `current`, preferring diversity from `against`.
 fn pick<'a>(
     mesh_id: &str,
@@ -78,40 +87,28 @@ fn pick<'a>(
 ) -> Option<&'a RelayInfo> {
     relays
         .iter()
-        .filter(|r| r.eligible && !current.contains(&r.id))
-        .map(|r| {
-            (
-                against.map_or(0, |a| diversity(a, r)),
-                hrw_score(mesh_id, r),
-                r,
-            )
+        .filter(|r| r.eligible && r.weight > 0 && !current.contains(&r.id))
+        .max_by(|a, b| {
+            let key = |r: &RelayInfo| {
+                (
+                    against.map_or(0, |x| diversity(x, r)),
+                    hrw_score(mesh_id, r),
+                )
+            };
+            let (ka, kb) = (key(a), key(b));
+            cmp_candidates((ka.0, ka.1, &a.id), (kb.0, kb.1, &b.id))
         })
-        .max_by(|(ta, sa, ra), (tb, sb, rb)| {
-            ta.cmp(tb)
-                .then(sa.total_cmp(sb))
-                // smaller id wins ties
-                .then(rb.id.cmp(&ra.id))
-        })
-        .map(|(_, _, r)| r)
 }
 
-/// Degraded when the resulting set lacks a secondary that differs from the
-/// primary in both region and ASN. An empty set is not degraded.
-fn degraded_for(mesh_id: &str, result: &[String], relays: &[RelayInfo]) -> bool {
+/// Describes the resulting list: zero relays is not degraded, one relay is degraded,
+/// two relays are degraded unless they differ in both region and ASN.
+fn degraded_for(result: &[String], relays: &[RelayInfo]) -> bool {
     match result {
         [] => false,
-        [only] => match find(relays, only) {
-            Some(p) => !relays
-                .iter()
-                .any(|r| r.eligible && r.id != *only && diversity(p, r) == 2),
-            None => true,
-        },
+        [_] => true,
         [a, b, ..] => match (find(relays, a), find(relays, b)) {
             (Some(x), Some(y)) => diversity(x, y) != 2,
-            _ => {
-                let _ = mesh_id;
-                true
-            }
+            _ => true,
         },
     }
 }
@@ -130,7 +127,7 @@ pub fn next_step(
     };
     Choice {
         step,
-        degraded: degraded_for(mesh_id, &result, relays),
+        degraded: degraded_for(&result, relays),
     }
 }
 
@@ -164,6 +161,12 @@ fn choose(
         [] => pick(mesh_id, current, None, relays).map(|r| Step::AddSlot { to: r.id.clone() }),
         _ => {
             if let Some(bad) = current.iter().find(|c| !kept(c)) {
+                if current.len() == 1 {
+                    // Expand first so consecutive lists share a relay; the next tick
+                    // then removes the drained one while keeping the new one.
+                    return pick(mesh_id, current, find(relays, bad), relays)
+                        .map(|r| Step::AddSlot { to: r.id.clone() });
+                }
                 let survivor = current
                     .iter()
                     .find(|c| *c != bad)
@@ -287,7 +290,7 @@ mod tests {
         let relays = [
             relay("p", "eu", 1, 1),
             relay("same", "eu", 1, 1_000_000),
-            relay("region", "eu", 2, 1_000_000),
+            relay("asn_only", "eu", 2, 1_000_000),
             relay("both", "us", 2, 1),
         ];
         let c = next_step("m", &ids(&["p"]), None, &relays);
@@ -304,6 +307,23 @@ mod tests {
         ];
         let c = next_step("m", &ids(&["p"]), None, &relays);
         assert_eq!(c.step, Some(Step::AddSlot { to: "asn".into() }));
+        assert!(c.degraded);
+    }
+
+    #[test]
+    fn falls_back_to_region_only_difference() {
+        let relays = [
+            relay("p", "eu", 1, 1),
+            relay("same", "eu", 1, 1_000_000),
+            relay("region", "us", 1, 1),
+        ];
+        let c = next_step("m", &ids(&["p"]), None, &relays);
+        assert_eq!(
+            c.step,
+            Some(Step::AddSlot {
+                to: "region".into()
+            })
+        );
         assert!(c.degraded);
     }
 
@@ -325,14 +345,19 @@ mod tests {
         let pin = ids(&["b"]);
         let cur = ids(&["a"]);
         let c = next_step("m", &cur, Some(&pin), &relays);
+        assert!(!c.degraded, "resulting [b, a] differs in region and ASN");
         let step = c.step.unwrap();
         assert_eq!(step, Step::AddSlot { to: "b".into() });
         let cur = apply_step(&cur, &step, Some(&pin));
         assert_eq!(cur, ids(&["b", "a"]));
-        let step = next_step("m", &cur, Some(&pin), &relays).step.unwrap();
+        let c = next_step("m", &cur, Some(&pin), &relays);
+        assert!(c.degraded);
+        let step = c.step.unwrap();
         assert_eq!(step, Step::RemoveSlot { from: "a".into() });
         assert_eq!(apply_step(&cur, &step, Some(&pin)), ids(&["b"]));
-        assert_eq!(next_step("m", &ids(&["b"]), Some(&pin), &relays).step, None);
+        let done = next_step("m", &ids(&["b"]), Some(&pin), &relays);
+        assert_eq!(done.step, None);
+        assert!(done.degraded);
     }
 
     #[test]
@@ -400,11 +425,34 @@ mod tests {
 
     #[test]
     fn ties_break_by_smaller_id() {
-        // Identical hash inputs cannot occur, so exercise the comparator via equal tiers
-        // and verify determinism instead.
-        let relays = [relay("x", "eu", 1, 1), relay("y", "us", 2, 1)];
-        let a = next_step("m", &[], None, &relays);
-        let b = next_step("m", &[], None, &relays);
-        assert_eq!(a, b);
+        use std::cmp::Ordering::{Greater, Less};
+        assert_eq!(cmp_candidates((2, 1.5, "a"), (2, 1.5, "b")), Greater);
+        assert_eq!(cmp_candidates((2, 1.5, "b"), (2, 1.5, "a")), Less);
+        // Tier and score still outrank the id.
+        assert_eq!(cmp_candidates((1, 9.0, "a"), (2, 1.0, "z")), Less);
+        assert_eq!(cmp_candidates((2, 1.0, "z"), (2, 2.0, "a")), Less);
+    }
+
+    #[test]
+    fn zero_weight_relays_never_receive_a_slot() {
+        let relays = [relay("a", "eu", 1, 0), relay("b", "us", 2, 1)];
+        for i in 0..20 {
+            let c = next_step(&format!("m{i}"), &[], None, &relays);
+            assert_eq!(c.step, Some(Step::AddSlot { to: "b".into() }));
+        }
+    }
+
+    #[test]
+    fn a_single_drained_relay_expands_before_it_moves() {
+        let mut relays = vec![relay("a", "eu", 1, 1), relay("c", "us", 2, 1)];
+        relays[0].keep = false;
+        let cur = ids(&["a"]);
+        let step = next_step("m", &cur, None, &relays).step.unwrap();
+        assert_eq!(step, Step::AddSlot { to: "c".into() });
+        let cur = apply_step(&cur, &step, None);
+        assert_eq!(cur, ids(&["a", "c"]));
+        let next = next_step("m", &cur, None, &relays).step.unwrap();
+        assert_eq!(next, Step::RemoveSlot { from: "a".into() });
+        assert_eq!(apply_step(&cur, &next, None), ids(&["c"]));
     }
 }
