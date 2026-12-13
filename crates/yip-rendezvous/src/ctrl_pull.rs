@@ -291,6 +291,9 @@ fn judge(entry: &RootsEntry, pins_dir: &Path) -> Result<RootSet, String> {
     let effective = verify_root_chain(&id, &chain)
         .map_err(|e| e.to_string())?
         .clone();
+    if effective.roots.is_empty() {
+        return Err("effective root set lists no CA keys".to_string());
+    }
     let Some(pin) = read_pin(pins_dir, &hex16(&id))? else {
         return Ok(effective);
     };
@@ -1084,6 +1087,24 @@ mod tests {
         let mut want = applied.upserted.clone();
         want.sort();
         assert_eq!(diff.upsert, want);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn empty_effective_root_set_is_refused() {
+        // A CA-signed later link may list no keys; accepting it would serve
+        // the network with no trusted CA and write a pin that reads as corrupt.
+        let dir = temp_dir("empty");
+        let g = key();
+        for id in [network_id_from_ca(&pk(&g)), [0x42u8; 16]] {
+            let e = entry(&id, &[signed(&g, 1, &[pk(&g)]), signed(&g, 2, &[])]);
+            assert!(is_refused(&judge_entry(&e, &dir.join(PINS_DIR))));
+            let applied = apply(&dir, vec![e]);
+            assert!(applied.upserted.is_empty());
+            assert_eq!(applied.refused.len(), 1);
+            assert!(!roots_file(&dir, &id).exists());
+            assert!(!pin_file(&dir, &id).exists());
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
