@@ -355,7 +355,7 @@ impl CtrlSyncClient {
             .as_deref()
             .map(crate::ctrl_state::NetmapCache::load)
             .unwrap_or_default();
-        if !cache.peers.is_empty() {
+        if !cache.peers.is_empty() || cache.relays.is_some() {
             let _ = tx.send(cache.as_snapshot());
         }
         let last_rev = Arc::new(AtomicU64::new(cache.rev));
@@ -656,9 +656,49 @@ fn stream_sync_once(
             saver.flush();
             return true;
         }
+        let mut delta = delta;
+        resolve_relays(&mut delta);
         saver.note(&delta);
         tx.send(delta).is_ok()
     })
+}
+
+/// Rewrites each `host:port` relay in `delta`'s list to the `ip:port` it
+/// resolves to (#386), here on the sync thread: the event loop never waits
+/// on DNS. A name that does not resolve drops the delta's whole list (with a
+/// warning), so the node and the saved map keep the last good one. Entries
+/// that are not `host:port` are left for the node to refuse by name.
+fn resolve_relays(delta: &mut NetmapDelta) {
+    resolve_relays_with(delta, &|host: &str, port: u16| {
+        use std::net::ToSocketAddrs as _;
+        (host, port).to_socket_addrs().ok()?.next()
+    });
+}
+
+fn resolve_relays_with(
+    delta: &mut NetmapDelta,
+    resolve: &dyn Fn(&str, u16) -> Option<std::net::SocketAddr>,
+) {
+    let Some(list) = delta.relays.as_mut() else {
+        return;
+    };
+    for entry in list.iter_mut() {
+        if let Ok(crate::config::Rendezvous::HostUdp { host, port }) =
+            crate::config::parse_rendezvous(&entry.uri)
+        {
+            match resolve(&host, port) {
+                Some(addr) => entry.uri = addr.to_string(),
+                None => {
+                    eprintln!(
+                        "yipd: the controller's relay {} ({}) does not resolve; keeping the current relays",
+                        entry.id, entry.uri
+                    );
+                    delta.relays = None;
+                    return;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1251,5 +1291,35 @@ mod tests {
         })
         .unwrap();
         assert_eq!(got, vec![d1, d2]);
+    }
+
+    #[test]
+    fn ctrl_relay_hostnames_are_resolved_before_the_list_is_used() {
+        use yip_proto::ctrl::RelayEndpoint;
+        let ep = |uri: &str| RelayEndpoint {
+            id: "r".into(),
+            uri: uri.into(),
+        };
+        let resolver = |host: &str, port: u16| -> Option<std::net::SocketAddr> {
+            (host == "relay.example").then(|| std::net::SocketAddr::from(([198, 51, 100, 9], port)))
+        };
+        let mut d = delta(1, false);
+        d.relays = Some(vec![ep("relay.example:7000"), ep("198.51.100.1:7000")]);
+        resolve_relays_with(&mut d, &resolver);
+        let uris: Vec<_> = d.relays.unwrap().into_iter().map(|e| e.uri).collect();
+        assert_eq!(uris, vec!["198.51.100.9:7000", "198.51.100.1:7000"]);
+
+        // An unresolvable name drops the delta's list: the node keeps (and the
+        // cache keeps) the last good one.
+        let mut d = delta(2, false);
+        d.relays = Some(vec![ep("198.51.100.1:7000"), ep("relay.invalid:7000")]);
+        resolve_relays_with(&mut d, &resolver);
+        assert_eq!(d.relays, None);
+
+        // Anything else is left for the node to refuse, by name.
+        let mut d = delta(3, false);
+        d.relays = Some(vec![ep("tls://relay.example:443")]);
+        resolve_relays_with(&mut d, &resolver);
+        assert_eq!(d.relays.unwrap()[0].uri, "tls://relay.example:443");
     }
 }

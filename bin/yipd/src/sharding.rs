@@ -251,6 +251,10 @@ pub enum ShardMsg {
         peer_pk: [u8; 32],
         addr: std::net::SocketAddr,
     },
+    /// Shard 0's relay list changed (#386, the controller's list): worker
+    /// shards forward datagrams from these addresses to shard 0 and send
+    /// relayed egress to them. Sent before any `RelayVia` that names one.
+    RelayAddrs(Vec<std::net::SocketAddr>),
 }
 
 /// Established session epoch parameters replicated across worker shards.
@@ -1550,6 +1554,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     }
                                     ShardMsg::RelayVia { peer_pk, addr } => {
                                         manager.set_relay_via(*peer_pk, *addr);
+                                    }
+                                    ShardMsg::RelayAddrs(addrs) => {
+                                        manager.set_rdv_server_addrs(addrs.clone());
                                     }
                                 }
                             }

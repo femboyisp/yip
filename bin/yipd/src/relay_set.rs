@@ -18,8 +18,6 @@
 //! `on_self_answer`).
 use std::net::SocketAddr;
 
-use serde::Serialize;
-
 use crate::peer_manager::REG_REFRESH_MS;
 use crate::rendezvous::Rendezvous;
 
@@ -43,13 +41,7 @@ pub const ACTIVE_PROBE_MIN_MS: u64 = 4_000;
 pub const MAX_RELAYS: usize = 2;
 
 /// One relay's state, for the control socket's status.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RelayStatus {
-    pub id: String,
-    pub addr: SocketAddr,
-    pub up: bool,
-    pub last_answer_ms_ago: Option<u64>,
-}
+pub use yip_proto::control::RelayStatus;
 
 struct Slot {
     id: String,

@@ -10,6 +10,19 @@ pub use crate::metrics::SplitTunnelTelemetry;
 use crate::peer::PeerStats;
 use crate::ticket::NetworkTicket;
 
+/// One rendezvous relay's state, in [`ControlResponse::Status`] (#386).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayStatus {
+    /// The relay's id: its `rendezvous=` value, or the controller's entry.
+    pub id: String,
+    pub addr: std::net::SocketAddr,
+    /// Down after three self-lookups in a row went unanswered.
+    pub up: bool,
+    /// How long ago the relay last answered a self-lookup; `None` if never.
+    #[serde(default)]
+    pub last_answer_ms_ago: Option<u64>,
+}
+
 /// The newest control protocol version this build speaks.
 ///
 /// Version 0 is the unversioned protocol: a connection that never sends
@@ -382,6 +395,9 @@ pub enum ControlResponse {
         spsc_queue_drops: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mesh_ipv4: Option<String>,
+        /// The rendezvous relays this node uses (#386), primary first.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        relays: Vec<RelayStatus>,
     },
     ListPeers {
         ok: bool,

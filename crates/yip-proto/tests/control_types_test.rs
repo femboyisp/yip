@@ -192,6 +192,12 @@ fn test_all_existing_control_response_variants_round_trip() {
             ca_status: Some("valid".to_string()),
             spsc_queue_drops: 0,
             mesh_ipv4: Some("10.42.0.1/24".to_string()),
+            relays: vec![yip_proto::RelayStatus {
+                id: "198.51.100.1:7000".to_string(),
+                addr: "198.51.100.1:7000".parse().unwrap(),
+                up: true,
+                last_answer_ms_ago: Some(1_500),
+            }],
         },
         ControlResponse::ListPeers {
             ok: true,
