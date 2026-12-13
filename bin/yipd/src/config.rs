@@ -218,6 +218,9 @@ pub struct Config {
     /// bring-up in `PeerManager` via `ConfiguredServerRendezvous` (UDP form)
     /// or the TLS relay-dial client (3c.4, TLS form).
     pub rendezvous: Option<Rendezvous>,
+    /// Optional second UDP relay (`rendezvous_secondary=<ip:port|host:port>`).
+    /// Requires `rendezvous=` and both entries must be UDP.
+    pub rendezvous_secondary: Option<Rendezvous>,
     /// Mesh CA public key(s) trusted to sign member certs (repeatable
     /// `ca_public=<hex64>`). Empty when mesh mode is not configured.
     pub ca_public: Vec<[u8; 32]>,
@@ -716,6 +719,32 @@ fn hex_nibble(b: u8) -> io::Result<u8> {
     }
 }
 
+/// Parse a `rendezvous=` value: UDP `ip:port` / `host:port`, `tls://`, or
+/// `reality://`.
+pub fn parse_rendezvous(val: &str) -> io::Result<Rendezvous> {
+    Ok(if let Some(rest) = val.strip_prefix("reality://") {
+        parse_reality_rendezvous(rest)?
+    } else if let Some(rest) = val.strip_prefix("tls://") {
+        let (host, port_str) = parse_rendezvous_host_port(rest, "tls://")?;
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        Rendezvous::Tls { host, port }
+    } else if let Ok(sa) = val.parse::<SocketAddr>() {
+        Rendezvous::Udp(sa)
+    } else if let Ok((host, port_str)) = parse_rendezvous_host_port(val, "") {
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        Rendezvous::HostUdp { host, port }
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid rendezvous address: {val}"),
+        ));
+    })
+}
+
 // ── rendezvous host:port split (tls://, reality://) ─────────────────────────
 
 /// Split a scheme-stripped rendezvous value into `(host, port_str)`. Handles a
@@ -969,6 +998,7 @@ impl Config {
         let mut device: Option<String> = None;
         let mut device_kind = TunnelMode::default();
         let mut rendezvous: Option<Rendezvous> = None;
+        let mut rendezvous_secondary: Option<Rendezvous> = None;
         let mut ca_public: Vec<[u8; 32]> = Vec::new();
         let mut cert: Option<Cert> = None;
         let mut cert_path: Option<std::path::PathBuf> = None;
@@ -1119,28 +1149,9 @@ impl Config {
                 "device" => device = Some(val.trim_matches(|c| c == '"' || c == '\'').to_owned()),
                 "device_kind" => device_kind = TunnelMode::parse_device_kind(val)?,
                 "rendezvous" => {
-                    rendezvous = Some(if let Some(rest) = val.strip_prefix("reality://") {
-                        parse_reality_rendezvous(rest)?
-                    } else if let Some(rest) = val.strip_prefix("tls://") {
-                        let (host, port_str) = parse_rendezvous_host_port(rest, "tls://")?;
-                        let port = port_str.parse::<u16>().map_err(|e| {
-                            io::Error::new(io::ErrorKind::InvalidData, e.to_string())
-                        })?;
-                        Rendezvous::Tls { host, port }
-                    } else if let Ok(sa) = val.parse::<SocketAddr>() {
-                        Rendezvous::Udp(sa)
-                    } else if let Ok((host, port_str)) = parse_rendezvous_host_port(val, "") {
-                        let port = port_str.parse::<u16>().map_err(|e| {
-                            io::Error::new(io::ErrorKind::InvalidData, e.to_string())
-                        })?;
-                        Rendezvous::HostUdp { host, port }
-                    } else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("invalid rendezvous address: {val}"),
-                        ));
-                    });
+                    rendezvous = Some(parse_rendezvous(val)?);
                 }
+                "rendezvous_secondary" => rendezvous_secondary = Some(parse_rendezvous(val)?),
                 "ca_public" => ca_public.push(hex_to_32(val)?),
                 "cert" => {
                     cert = Some(load_cert_file(val)?);
@@ -1770,6 +1781,26 @@ impl Config {
             });
         }
 
+        // `rendezvous_secondary` is a second UDP relay for the same mesh: it
+        // needs a primary, and both entries must be UDP. Checked here, after
+        // every line is parsed, so config line order does not matter.
+        if let Some(secondary) = &rendezvous_secondary {
+            let Some(primary) = &rendezvous else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "rendezvous_secondary needs rendezvous",
+                ));
+            };
+            let is_udp =
+                |r: &Rendezvous| matches!(r, Rendezvous::Udp(_) | Rendezvous::HostUdp { .. });
+            if !is_udp(primary) || !is_udp(secondary) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "rendezvous_secondary needs UDP rendezvous entries",
+                ));
+            }
+        }
+
         // A TLS or REALITY rendezvous dial is only as unobservable as the
         // obfuscation wrapped around it — `obf_psk` is the relay's
         // discriminator (how it tells our TLS-mimicry handshake apart from
@@ -1844,6 +1875,7 @@ impl Config {
             device: device.ok_or_else(|| missing("device"))?,
             device_kind,
             rendezvous,
+            rendezvous_secondary,
             ca_public,
             cert,
             cert_path,
@@ -2395,6 +2427,100 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
         assert_eq!(
             cfg.peers[0].endpoint, None,
             "peer with no endpoint is rendezvous-only"
+        );
+    }
+
+    // ── rendezvous_secondary (#386) ─────────────────────────────────────
+
+    const SECONDARY_BASE: &str =
+        "local_private=0000000000000000000000000000000000000000000000000000000000000001\n\
+         local_public=0000000000000000000000000000000000000000000000000000000000000002\n\
+         listen=0.0.0.0:443\ndevice=yip0\nobf_psk=00000000000000000000000000000000000000000000000000000000000000aa\n";
+    const SECONDARY_PEER: &str =
+        "[peer]\npublic_key=0000000000000000000000000000000000000000000000000000000000000003\n";
+
+    /// Parse the shared fixture with `lines` appended, then a peer block (a
+    /// `[peer]` section must come last so it does not swallow the key lines).
+    fn parse_secondary(lines: &str) -> io::Result<Config> {
+        Config::parse(&format!("{SECONDARY_BASE}{lines}{SECONDARY_PEER}"))
+    }
+
+    #[test]
+    fn secondary_rendezvous_parses() {
+        // Order-independent: the secondary line may precede the primary.
+        let cfg = parse_secondary(
+            "rendezvous_secondary=203.0.113.2:51821\nrendezvous=203.0.113.1:51821\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.rendezvous,
+            Some(Rendezvous::Udp("203.0.113.1:51821".parse().unwrap()))
+        );
+        assert_eq!(
+            cfg.rendezvous_secondary,
+            Some(Rendezvous::Udp("203.0.113.2:51821".parse().unwrap()))
+        );
+        let cfg = parse_secondary("rendezvous=relay-a.example.com:51821\nrendezvous_secondary=relay-b.example.com:51821\n")
+        .unwrap();
+        assert!(matches!(
+            cfg.rendezvous_secondary,
+            Some(Rendezvous::HostUdp { .. })
+        ));
+        let cfg = parse_secondary("rendezvous=203.0.113.1:51821\n").unwrap();
+        assert_eq!(cfg.rendezvous_secondary, None);
+    }
+
+    #[test]
+    fn secondary_without_primary_is_an_error() {
+        let err = parse_secondary("rendezvous_secondary=203.0.113.2:51821\n").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err
+            .to_string()
+            .contains("rendezvous_secondary needs rendezvous"));
+    }
+
+    #[test]
+    fn secondary_with_tls_or_reality_is_an_error() {
+        let pbk = "00".repeat(32);
+        let reality = format!("reality://h.test:443?pbk={pbk}&sid=0011223344556677&sni=a.test");
+        let cases = [
+            (
+                "rendezvous=tls://r.test:443",
+                "rendezvous_secondary=203.0.113.2:51821",
+            ),
+            (
+                "rendezvous=203.0.113.1:51821",
+                "rendezvous_secondary=tls://r.test:443",
+            ),
+            (
+                &format!("rendezvous={reality}"),
+                "rendezvous_secondary=203.0.113.2:51821",
+            ),
+            (
+                "rendezvous=203.0.113.1:51821",
+                &format!("rendezvous_secondary={reality}"),
+            ),
+        ];
+        for (a, b) in cases {
+            for text in [format!("{a}\n{b}\n"), format!("{b}\n{a}\n")] {
+                let err = parse_secondary(&text).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{text}");
+                assert!(
+                    err.to_string()
+                        .contains("rendezvous_secondary needs UDP rendezvous entries"),
+                    "{text}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_rendezvous_still_replaces() {
+        let cfg = parse_secondary("rendezvous=203.0.113.1:51821\nrendezvous=203.0.113.9:51821\n")
+            .unwrap();
+        assert_eq!(
+            cfg.rendezvous,
+            Some(Rendezvous::Udp("203.0.113.9:51821".parse().unwrap()))
         );
     }
 
