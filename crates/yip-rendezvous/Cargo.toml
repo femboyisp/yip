@@ -14,7 +14,9 @@ description = "Blind rendezvous protocol, STUN NAT traversal classification, and
 [dependencies]
 blake3 = { workspace = true }
 subtle = "2.6.1"
+ed25519-dalek = { version = "3", default-features = false }
 yip-membership = { workspace = true }
+yip-proto = { workspace = true }
 
 [package.metadata.docs.rs]
 all-features = true

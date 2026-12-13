@@ -1,0 +1,1138 @@
+//! Relay side of controller-pulled roots (#386): verify a signed relay
+//! manifest, judge each network's root set chain against what this relay
+//! already trusts, and write the result into the roots directory.
+//!
+//! The controller key only authenticates *delivery*. Which CA a network
+//! trusts is decided here:
+//!
+//! - a **self-certifying** id (first byte `0x59`) is accepted only with a
+//!   chain that verifies from the genesis key the id commits to, so a
+//!   compromised controller cannot plant another CA, even on a relay that has
+//!   never seen the network;
+//! - a **legacy** id is pinned on first sight; afterwards a new effective
+//!   root set must equal the pin or be signed by a pinned key.
+//!
+//! Every accepted network (both kinds) is pinned in `<dir>/.pins/<id>`:
+//! first line `v <version>`, then one hex CA key per line. A new effective
+//! set with a lower version than the pin, or the same version and other
+//! keys, is refused (anti-rollback). Pins survive removals and full
+//! snapshots; [`unpin`] drops one.
+//!
+//! All writes go to a dotfile temp name, are fsynced and renamed into place,
+//! so [`crate::roots_dir::RootsDir`] never parses a half-written file.
+use std::collections::{BTreeSet, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::Path;
+
+use yip_membership::network_id::{
+    continues, is_self_certifying, verify_root_chain, MAX_ROOT_CHAIN,
+};
+use yip_membership::RootSet;
+use yip_proto::ctrl::{manifest_signing_bytes, RelayManifest, RootsEntry, SignedRelayManifest};
+
+use crate::roots_dir::{hex16, network_id_from_file_name, ROOTS_SUFFIX};
+
+/// Subdirectory of the roots directory holding pins.
+pub const PINS_DIR: &str = ".pins";
+/// Dotfile in the roots directory holding the last applied manifest rev.
+pub const REV_FILE: &str = ".ctrl-rev";
+
+/// Why a pulled manifest was refused as a whole.
+#[derive(Debug)]
+pub enum PullError {
+    /// The signature is missing, malformed or does not verify under the
+    /// controller key.
+    BadSignature,
+    /// A field is wider than the signing encoding's length prefix, so the
+    /// signed bytes would be ambiguous. Checked before any signature work.
+    Malformed(&'static str),
+    /// The manifest is for another relay.
+    WrongRelay,
+    /// The manifest is older than the one already applied.
+    Replay {
+        got: u64,
+        have: u64,
+    },
+    Io(io::Error),
+}
+
+impl std::fmt::Display for PullError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PullError::BadSignature => write!(f, "manifest signature does not verify"),
+            PullError::Malformed(what) => write!(f, "malformed manifest: {what}"),
+            PullError::WrongRelay => write!(f, "manifest is for another relay"),
+            PullError::Replay { got, have } => {
+                write!(f, "manifest rev {got} is older than applied rev {have}")
+            }
+            PullError::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for PullError {}
+
+impl From<io::Error> for PullError {
+    fn from(e: io::Error) -> Self {
+        PullError::Io(e)
+    }
+}
+
+/// Verdict on one manifest entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryVerdict {
+    /// The entry is trusted; this is its effective (last) root set.
+    Accept(RootSet),
+    /// The entry is refused, with the reason (for logs).
+    Refuse(String),
+}
+
+/// What [`apply_manifest`] changed, for the caller to apply in-process
+/// (`set_network_roots` / `remove_network`) and log.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Applied {
+    pub upserted: Vec<([u8; 16], Vec<[u8; 32]>)>,
+    pub removed: Vec<[u8; 16]>,
+    /// `(network id as received, reason)` for each refused entry.
+    pub refused: Vec<(String, String)>,
+}
+
+/// Longest hex a single root set can need: a `u16` count of roots, each a
+/// 32-byte key and an IPv6 address, plus the version, count and signature.
+/// Longer links are refused before they are decoded.
+const MAX_ROOT_SET_HEX: usize = 2 * (8 + 2 + (u16::MAX as usize) * (32 + 1 + 16 + 2) + 64);
+
+/// Longest network id kept verbatim in [`Applied::refused`] (log hygiene).
+const MAX_LOGGED_ID: usize = 64;
+
+/// Check `s` against the controller key `ctrl_pub` and this relay's
+/// `relay_id` and last applied `have_rev`, and return its manifest.
+///
+/// Fields wider than the signing encoding's length prefixes (ids over
+/// `u16::MAX` bytes, more than `u16::MAX` chain links, counts or links over
+/// `u32::MAX`) are [`PullError::Malformed`], refused before the signing bytes
+/// are built. The signature is checked with `verify_strict`. An equal `rev`
+/// is a re-delivery and is accepted; a lower one is [`PullError::Replay`].
+pub fn verify_manifest<'a>(
+    s: &'a SignedRelayManifest,
+    ctrl_pub: &[u8; 32],
+    relay_id: &str,
+    have_rev: u64,
+) -> Result<&'a RelayManifest, PullError> {
+    let m = &s.manifest;
+    check_widths(m)?;
+    let sig: [u8; 64] = decode_hex(&s.sig_hex)
+        .and_then(|b| b.try_into().ok())
+        .ok_or(PullError::BadSignature)?;
+    let key =
+        ed25519_dalek::VerifyingKey::from_bytes(ctrl_pub).map_err(|_| PullError::BadSignature)?;
+    key.verify_strict(
+        &manifest_signing_bytes(m),
+        &ed25519_dalek::Signature::from_bytes(&sig),
+    )
+    .map_err(|_| PullError::BadSignature)?;
+    if m.relay_id != relay_id {
+        return Err(PullError::WrongRelay);
+    }
+    if m.rev < have_rev {
+        return Err(PullError::Replay {
+            got: m.rev,
+            have: have_rev,
+        });
+    }
+    Ok(m)
+}
+
+fn check_widths(m: &RelayManifest) -> Result<(), PullError> {
+    let fits_u16 = |n: usize| u16::try_from(n).is_ok();
+    let fits_u32 = |n: usize| u32::try_from(n).is_ok();
+    if !fits_u16(m.relay_id.len()) {
+        return Err(PullError::Malformed("relay id longer than 65535 bytes"));
+    }
+    if !fits_u32(m.upserts.len()) {
+        return Err(PullError::Malformed("too many upserts"));
+    }
+    for u in &m.upserts {
+        if !fits_u16(u.network_id.len()) {
+            return Err(PullError::Malformed("network id longer than 65535 bytes"));
+        }
+        if !fits_u16(u.chain_hex.len()) {
+            return Err(PullError::Malformed("chain longer than 65535 links"));
+        }
+        if !u.chain_hex.iter().all(|l| fits_u32(l.len())) {
+            return Err(PullError::Malformed(
+                "chain link longer than u32::MAX bytes",
+            ));
+        }
+    }
+    if !fits_u32(m.removals.len()) {
+        return Err(PullError::Malformed("too many removals"));
+    }
+    if !m.removals.iter().all(|r| fits_u16(r.len())) {
+        return Err(PullError::Malformed("removal id longer than 65535 bytes"));
+    }
+    Ok(())
+}
+
+/// Parse a network id: exactly 32 hex digits, either case. Nothing else
+/// may ever reach a file name.
+fn parse_network_id(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    decode_hex(s)?.try_into().ok()
+}
+
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    s.as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            let hi = char::from(*pair.first()?).to_digit(16)?;
+            let lo = char::from(*pair.get(1)?).to_digit(16)?;
+            u8::try_from(hi * 16 + lo).ok()
+        })
+        .collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn keys_of(rs: &RootSet) -> Vec<[u8; 32]> {
+    rs.roots.iter().map(|(k, _)| *k).collect()
+}
+
+/// A pin: the version and CA keys of the last effective root set accepted.
+struct Pin {
+    version: u64,
+    keys: Vec<[u8; 32]>,
+}
+
+fn encode_pin(rs: &RootSet) -> String {
+    let mut out = format!("v {}\n", rs.version);
+    for k in keys_of(rs) {
+        out.push_str(&hex(&k));
+        out.push('\n');
+    }
+    out
+}
+
+fn parse_pin(contents: &str) -> Option<Pin> {
+    let mut lines = contents.lines();
+    let version = lines.next()?.strip_prefix("v ")?.parse().ok()?;
+    let keys = lines
+        .map(|l| decode_hex(l)?.try_into().ok())
+        .collect::<Option<Vec<[u8; 32]>>>()?;
+    if keys.is_empty() {
+        return None;
+    }
+    Some(Pin { version, keys })
+}
+
+/// `Ok(None)` only when there is no pin file; an unreadable or corrupt pin
+/// is an error, never "first sight".
+fn read_pin(pins_dir: &Path, id_hex: &str) -> Result<Option<Pin>, String> {
+    match fs::read_to_string(pins_dir.join(id_hex)) {
+        Ok(contents) => parse_pin(&contents)
+            .map(Some)
+            .ok_or_else(|| "pin file is corrupt".to_string()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read pin: {e}")),
+    }
+}
+
+fn same_keys(a: &[[u8; 32]], b: &[[u8; 32]]) -> bool {
+    a.iter().collect::<BTreeSet<_>>() == b.iter().collect::<BTreeSet<_>>()
+}
+
+/// Judge one manifest entry against the pins in `pins_dir` (the `.pins`
+/// subdirectory of the roots directory).
+///
+/// The id must be 32 hex digits and the chain at most `MAX_ROOT_CHAIN`
+/// links of decodable root sets that pass `verify_root_chain` (for a tagged
+/// id that means from the genesis key the id commits to). Then, if a pin
+/// exists, the effective set must not roll back: a lower version than the
+/// pin, or the same version with other keys, is refused. A legacy id must
+/// also equal the pinned keys or be signed by one of them (`continues`).
+pub fn judge_entry(entry: &RootsEntry, pins_dir: &Path) -> EntryVerdict {
+    match judge(entry, pins_dir) {
+        Ok(rs) => EntryVerdict::Accept(rs),
+        Err(why) => EntryVerdict::Refuse(why),
+    }
+}
+
+fn judge(entry: &RootsEntry, pins_dir: &Path) -> Result<RootSet, String> {
+    let id = parse_network_id(&entry.network_id)
+        .ok_or_else(|| "network id is not 32 hex digits".to_string())?;
+    // Bound the work before decoding anything.
+    if entry.chain_hex.len() > MAX_ROOT_CHAIN {
+        return Err(format!(
+            "root set chain is longer than {MAX_ROOT_CHAIN} links"
+        ));
+    }
+    let chain = entry
+        .chain_hex
+        .iter()
+        .enumerate()
+        .map(|(i, link)| {
+            if link.len() > MAX_ROOT_SET_HEX {
+                return Err(format!("root set {i} is too large"));
+            }
+            decode_hex(link)
+                .as_deref()
+                .and_then(RootSet::decode)
+                .ok_or_else(|| format!("root set {i} does not decode"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let effective = verify_root_chain(&id, &chain)
+        .map_err(|e| e.to_string())?
+        .clone();
+    let Some(pin) = read_pin(pins_dir, &hex16(&id))? else {
+        return Ok(effective);
+    };
+    let keys = keys_of(&effective);
+    if effective.version < pin.version {
+        return Err(format!(
+            "root set version {} is older than pinned version {}",
+            effective.version, pin.version
+        ));
+    }
+    let same = same_keys(&keys, &pin.keys);
+    if effective.version == pin.version && !same {
+        return Err(format!(
+            "root set version {} lists other keys than the pinned set of the same version",
+            effective.version
+        ));
+    }
+    if !is_self_certifying(&id) && !same && !continues(&pin.keys, &effective) {
+        return Err("root set is not signed by a pinned CA key".to_string());
+    }
+    Ok(effective)
+}
+
+/// Write `contents` to `dir/name` through `dir/.<name>.tmp`: write, fsync,
+/// rename. Skips the write when the file already holds `contents`. Returns
+/// whether it wrote. The caller fsyncs `dir` afterwards.
+fn write_atomic(dir: &Path, name: &str, contents: &str) -> io::Result<bool> {
+    let path = dir.join(name);
+    if fs::read(&path).is_ok_and(|old| old == contents.as_bytes()) {
+        return Ok(false);
+    }
+    let tmp = dir.join(format!(".{name}.tmp"));
+    let result = (|| {
+        let mut f = File::create(&tmp)?;
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, &path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map(|()| true)
+}
+
+/// Best-effort fsync of a directory, so renames and unlinks are durable.
+fn sync_dir(dir: &Path) {
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+fn remove_if_present(path: &Path) -> io::Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn logged_id(s: &str) -> String {
+    if s.len() <= MAX_LOGGED_ID {
+        return s.to_string();
+    }
+    let mut end = MAX_LOGGED_ID;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", s.get(..end).unwrap_or_default())
+}
+
+/// Apply a verified manifest to the roots directory `dir`.
+///
+/// Each accepted upsert is written to `<id>.roots` (hex of its effective
+/// root set and a newline) and pinned in `.pins/<id>`, both through a
+/// dotfile temp name, fsync and rename. A refused entry is reported and
+/// skipped; its existing file (if any) stays. Removals unlink `<id>.roots`
+/// and never touch pins. A `full_snapshot` also unlinks every
+/// `<hex32>.roots` whose network the snapshot does not list (a listed but
+/// refused network keeps its file); other names and `.pins/` are left
+/// alone. The caller applies the returned changes in-process.
+pub fn apply_manifest(dir: &Path, m: &RelayManifest) -> io::Result<Applied> {
+    let pins_dir = dir.join(PINS_DIR);
+    fs::create_dir_all(&pins_dir)?;
+    let mut applied = Applied::default();
+    let mut listed = HashSet::new();
+    for entry in &m.upserts {
+        let Some(id) = parse_network_id(&entry.network_id) else {
+            applied.refused.push((
+                logged_id(&entry.network_id),
+                "network id is not 32 hex digits".to_string(),
+            ));
+            continue;
+        };
+        listed.insert(id);
+        match judge_entry(entry, &pins_dir) {
+            EntryVerdict::Accept(rs) => {
+                let id_hex = hex16(&id);
+                let mut bytes = Vec::new();
+                rs.encode(&mut bytes);
+                write_atomic(
+                    dir,
+                    &format!("{id_hex}{ROOTS_SUFFIX}"),
+                    &format!("{}\n", hex(&bytes)),
+                )?;
+                write_atomic(&pins_dir, &id_hex, &encode_pin(&rs))?;
+                applied.upserted.push((id, keys_of(&rs)));
+            }
+            EntryVerdict::Refuse(why) => {
+                applied.refused.push((logged_id(&entry.network_id), why));
+            }
+        }
+    }
+    for removal in &m.removals {
+        let Some(id) = parse_network_id(removal) else {
+            applied.refused.push((
+                logged_id(removal),
+                "network id is not 32 hex digits".to_string(),
+            ));
+            continue;
+        };
+        remove_if_present(&dir.join(format!("{}{ROOTS_SUFFIX}", hex16(&id))))?;
+        if !applied.removed.contains(&id) {
+            applied.removed.push(id);
+        }
+    }
+    if m.full_snapshot {
+        for dirent in fs::read_dir(dir)? {
+            let dirent = dirent?;
+            let name = dirent.file_name();
+            let Some(id) = name.to_str().and_then(network_id_from_file_name) else {
+                continue;
+            };
+            if listed.contains(&id) || !dirent.file_type()?.is_file() {
+                continue;
+            }
+            remove_if_present(&dirent.path())?;
+            if !applied.removed.contains(&id) {
+                applied.removed.push(id);
+            }
+        }
+    }
+    sync_dir(&pins_dir);
+    sync_dir(dir);
+    Ok(applied)
+}
+
+/// The manifest rev last applied for `relay_id` (from `<dir>/.ctrl-rev`);
+/// 0 if missing, unreadable, malformed or written for another relay.
+pub fn load_rev(dir: &Path, relay_id: &str) -> u64 {
+    let Ok(contents) = fs::read_to_string(dir.join(REV_FILE)) else {
+        return 0;
+    };
+    contents
+        .strip_suffix('\n')
+        .and_then(|line| line.rsplit_once(' '))
+        .filter(|(id, _)| *id == relay_id)
+        .and_then(|(_, rev)| rev.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Persist `rev` as applied for `relay_id` (`"<relay_id> <rev>\n"` in
+/// `<dir>/.ctrl-rev`, atomically).
+pub fn save_rev(dir: &Path, relay_id: &str, rev: u64) -> io::Result<()> {
+    write_atomic(dir, REV_FILE, &format!("{relay_id} {rev}\n"))?;
+    sync_dir(dir);
+    Ok(())
+}
+
+/// Drop the pin of `network_id` (32 hex digits, either case) so its next
+/// entry is trusted on first sight again. Returns whether a pin existed.
+pub fn unpin(dir: &Path, network_id: &str) -> io::Result<bool> {
+    let id = parse_network_id(network_id).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "network id is not 32 hex digits",
+        )
+    })?;
+    let pins_dir = dir.join(PINS_DIR);
+    let existed = remove_if_present(&pins_dir.join(hex16(&id)))?;
+    if existed {
+        sync_dir(&pins_dir);
+    }
+    Ok(existed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::roots_dir::RootsDir;
+    use ed25519_dalek::{Signer, SigningKey};
+    use getrandom::SysRng;
+    use rand_core::UnwrapErr;
+    use std::path::PathBuf;
+    use yip_membership::cert::rootset_signing_body;
+    use yip_membership::network_id::network_id_from_ca;
+
+    const RELAY: &str = "relay-a";
+
+    fn key() -> SigningKey {
+        SigningKey::generate(&mut UnwrapErr(SysRng))
+    }
+
+    fn pk(k: &SigningKey) -> [u8; 32] {
+        k.verifying_key().to_bytes()
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// A root set at `version` listing `keys`, signed by `signer`.
+    fn signed(signer: &SigningKey, version: u64, keys: &[[u8; 32]]) -> RootSet {
+        let addr = "192.0.2.1:4000".parse().unwrap();
+        let mut rs = RootSet {
+            roots: keys.iter().map(|k| (*k, addr)).collect(),
+            version,
+            ca_sig: [0u8; 64],
+        };
+        rs.ca_sig = signer.sign(&rootset_signing_body(&rs)).to_bytes();
+        rs
+    }
+
+    fn rs_hex(rs: &RootSet) -> String {
+        let mut out = Vec::new();
+        rs.encode(&mut out);
+        hex(&out)
+    }
+
+    fn entry(id: &[u8; 16], chain: &[RootSet]) -> RootsEntry {
+        RootsEntry {
+            network_id: hex16(id),
+            chain_hex: chain.iter().map(rs_hex).collect(),
+        }
+    }
+
+    fn manifest(
+        rev: u64,
+        full: bool,
+        upserts: Vec<RootsEntry>,
+        removals: &[&str],
+    ) -> RelayManifest {
+        RelayManifest {
+            relay_id: RELAY.into(),
+            rev,
+            full_snapshot: full,
+            upserts,
+            removals: removals.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn sign(m: RelayManifest, ctrl: &SigningKey) -> SignedRelayManifest {
+        let sig = ctrl.sign(&manifest_signing_bytes(&m)).to_bytes();
+        SignedRelayManifest {
+            manifest: m,
+            sig_hex: hex(&sig),
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "yip-rdv-pull-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn roots_file(dir: &Path, id: &[u8; 16]) -> PathBuf {
+        dir.join(format!("{}.roots", hex16(id)))
+    }
+
+    fn pin_file(dir: &Path, id: &[u8; 16]) -> PathBuf {
+        dir.join(PINS_DIR).join(hex16(id))
+    }
+
+    fn apply(dir: &Path, upserts: Vec<RootsEntry>) -> Applied {
+        apply_manifest(dir, &manifest(1, false, upserts, &[])).unwrap()
+    }
+
+    fn names(dir: &Path) -> BTreeSet<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    fn is_refused(v: &EntryVerdict) -> bool {
+        matches!(v, EntryVerdict::Refuse(_))
+    }
+
+    #[test]
+    fn bad_signature_wrong_relay_and_replay_are_refused() {
+        let ctrl = key();
+        let m = manifest(7, false, vec![], &["aa".repeat(16).as_str()]);
+        let good = sign(m.clone(), &ctrl);
+        assert_eq!(verify_manifest(&good, &pk(&ctrl), RELAY, 0).unwrap(), &m);
+        // Equal rev is a re-delivery, not a replay.
+        assert!(verify_manifest(&good, &pk(&ctrl), RELAY, 7).is_ok());
+
+        let mut flipped = good.clone();
+        flipped.sig_hex.replace_range(0..2, "00");
+        if flipped.sig_hex == good.sig_hex {
+            flipped.sig_hex.replace_range(0..2, "01");
+        }
+        assert!(matches!(
+            verify_manifest(&flipped, &pk(&ctrl), RELAY, 0),
+            Err(PullError::BadSignature)
+        ));
+        for sig_hex in [
+            "",
+            "zz",
+            &good.sig_hex[..126],
+            &format!("{}00", good.sig_hex),
+        ] {
+            let mut bad = good.clone();
+            bad.sig_hex = sig_hex.to_string();
+            assert!(
+                matches!(
+                    verify_manifest(&bad, &pk(&ctrl), RELAY, 0),
+                    Err(PullError::BadSignature)
+                ),
+                "{sig_hex:?}"
+            );
+        }
+        // Another controller key.
+        assert!(matches!(
+            verify_manifest(&good, &pk(&key()), RELAY, 0),
+            Err(PullError::BadSignature)
+        ));
+        // Any field changed after signing.
+        let mut tampered = good.clone();
+        tampered.manifest.rev = 8;
+        assert!(matches!(
+            verify_manifest(&tampered, &pk(&ctrl), RELAY, 0),
+            Err(PullError::BadSignature)
+        ));
+        let mut tampered = good.clone();
+        tampered.manifest.full_snapshot = true;
+        assert!(matches!(
+            verify_manifest(&tampered, &pk(&ctrl), RELAY, 0),
+            Err(PullError::BadSignature)
+        ));
+
+        // Correctly signed, but for another relay.
+        assert!(matches!(
+            verify_manifest(&good, &pk(&ctrl), "relay-b", 0),
+            Err(PullError::WrongRelay)
+        ));
+        // Older than what is applied.
+        assert!(matches!(
+            verify_manifest(&good, &pk(&ctrl), RELAY, 8),
+            Err(PullError::Replay { got: 7, have: 8 })
+        ));
+    }
+
+    #[test]
+    fn fields_wider_than_the_signing_encoding_are_malformed() {
+        // `manifest_signing_bytes` would wrap these widths (and debug-assert),
+        // so they are refused before any signing bytes are computed.
+        let ctrl = key();
+        let unsigned = |m: RelayManifest| SignedRelayManifest {
+            manifest: m,
+            sig_hex: "00".repeat(64),
+        };
+        let wide = "a".repeat(usize::from(u16::MAX) + 1);
+        let mut m = manifest(1, false, vec![], &[]);
+        m.relay_id = wide.clone();
+        let cases = [
+            m,
+            manifest(
+                1,
+                false,
+                vec![RootsEntry {
+                    network_id: wide.clone(),
+                    chain_hex: vec![],
+                }],
+                &[],
+            ),
+            manifest(1, false, vec![], &[wide.as_str()]),
+            manifest(
+                1,
+                false,
+                vec![RootsEntry {
+                    network_id: "aa".repeat(16),
+                    chain_hex: vec![String::new(); usize::from(u16::MAX) + 1],
+                }],
+                &[],
+            ),
+        ];
+        for (i, m) in cases.into_iter().enumerate() {
+            let relay = m.relay_id.clone();
+            assert!(
+                matches!(
+                    verify_manifest(&unsigned(m), &pk(&ctrl), &relay, 0),
+                    Err(PullError::Malformed(_))
+                ),
+                "case {i}"
+            );
+        }
+
+        // Exactly at the limits is fine.
+        let at = "a".repeat(usize::from(u16::MAX));
+        let mut m = manifest(
+            1,
+            false,
+            vec![RootsEntry {
+                network_id: at.clone(),
+                chain_hex: vec![String::new(); usize::from(u16::MAX)],
+            }],
+            &[at.as_str()],
+        );
+        m.relay_id = at.clone();
+        let s = sign(m, &ctrl);
+        assert!(verify_manifest(&s, &pk(&ctrl), &at, 0).is_ok());
+    }
+
+    #[test]
+    fn tagged_network_refuses_a_foreign_genesis_on_first_sight() {
+        let dir = temp_dir("tag-foreign");
+        let g = key();
+        let attacker = key();
+        let id = network_id_from_ca(&pk(&g));
+        // A self-signed set from another CA.
+        let foreign = entry(&id, &[signed(&attacker, 1, &[pk(&attacker)])]);
+        // A set listing the genesis key but signed by the attacker.
+        let forged = entry(&id, &[signed(&attacker, 1, &[pk(&g), pk(&attacker)])]);
+        // A valid genesis followed by a link the genesis key did not sign.
+        let hijack = entry(
+            &id,
+            &[
+                signed(&g, 1, &[pk(&g)]),
+                signed(&attacker, 2, &[pk(&attacker)]),
+            ],
+        );
+        for e in [foreign, forged, hijack] {
+            assert!(is_refused(&judge_entry(&e, &dir.join(PINS_DIR))));
+            let applied = apply(&dir, vec![e]);
+            assert!(applied.upserted.is_empty());
+            assert_eq!(applied.refused.len(), 1);
+        }
+        assert!(!roots_file(&dir, &id).exists());
+        assert!(!pin_file(&dir, &id).exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tagged_network_accepts_a_valid_rotation_chain() {
+        let dir = temp_dir("tag-rotate");
+        let g = key();
+        let g2 = key();
+        let id = network_id_from_ca(&pk(&g));
+        let v1 = signed(&g, 1, &[pk(&g)]);
+        let v2 = signed(&g, 2, &[pk(&g2)]);
+        let e = entry(&id, &[v1.clone(), v2.clone()]);
+        assert_eq!(
+            judge_entry(&e, &dir.join(PINS_DIR)),
+            EntryVerdict::Accept(v2.clone())
+        );
+        let applied = apply(&dir, vec![e.clone()]);
+        assert_eq!(applied.upserted, vec![(id, vec![pk(&g2)])]);
+        assert!(applied.refused.is_empty());
+        assert_eq!(
+            fs::read_to_string(roots_file(&dir, &id)).unwrap(),
+            format!("{}\n", rs_hex(&v2))
+        );
+        assert_eq!(
+            fs::read_to_string(pin_file(&dir, &id)).unwrap(),
+            format!("v 2\n{}\n", hex(&pk(&g2)))
+        );
+
+        // A further rotation signed by g2 is accepted and re-pins.
+        let g3 = key();
+        let v3 = signed(&g2, 3, &[pk(&g3)]);
+        let applied = apply(&dir, vec![entry(&id, &[v1.clone(), v2.clone(), v3])]);
+        assert_eq!(applied.upserted, vec![(id, vec![pk(&g3)])]);
+        assert!(fs::read_to_string(pin_file(&dir, &id))
+            .unwrap()
+            .starts_with("v 3\n"));
+
+        // Replaying the older (still valid) chain is a rollback: refused.
+        let applied = apply(&dir, vec![e]);
+        assert!(applied.upserted.is_empty());
+        assert_eq!(applied.refused.len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_network_pins_on_first_sight_and_refuses_another_ca() {
+        let dir = temp_dir("legacy-pin");
+        let a = key();
+        let b = key();
+        let id = [0x42u8; 16];
+        assert!(!is_self_certifying(&id));
+        let set_a = signed(&a, 1, &[pk(&a)]);
+        let applied = apply(&dir, vec![entry(&id, std::slice::from_ref(&set_a))]);
+        assert_eq!(applied.upserted, vec![(id, vec![pk(&a)])]);
+        assert_eq!(
+            fs::read_to_string(pin_file(&dir, &id)).unwrap(),
+            format!("v 1\n{}\n", hex(&pk(&a)))
+        );
+        // Another CA, at the same or a higher version: refused.
+        for v in [1, 5] {
+            let applied = apply(&dir, vec![entry(&id, &[signed(&b, v, &[pk(&b)])])]);
+            assert!(applied.upserted.is_empty(), "version {v}");
+            assert_eq!(applied.refused.len(), 1);
+        }
+        // The file on disk still holds the pinned CA.
+        assert_eq!(
+            fs::read_to_string(roots_file(&dir, &id)).unwrap(),
+            format!("{}\n", rs_hex(&set_a))
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_rotation_signed_by_the_pin_is_accepted_and_repins() {
+        let dir = temp_dir("legacy-rotate");
+        let (a, b, c, d) = (key(), key(), key(), key());
+        let id = [0x42u8; 16];
+        let a1 = signed(&a, 1, &[pk(&a)]);
+        apply(&dir, vec![entry(&id, std::slice::from_ref(&a1))]);
+
+        let b2 = signed(&a, 2, &[pk(&b)]);
+        let applied = apply(&dir, vec![entry(&id, &[a1.clone(), b2.clone()])]);
+        assert_eq!(applied.upserted, vec![(id, vec![pk(&b)])]);
+        assert_eq!(
+            fs::read_to_string(pin_file(&dir, &id)).unwrap(),
+            format!("v 2\n{}\n", hex(&pk(&b)))
+        );
+
+        // Next rotation must be signed by the new pin (b)...
+        let c3 = signed(&b, 3, &[pk(&c)]);
+        let applied = apply(&dir, vec![entry(&id, &[a1.clone(), b2.clone(), c3])]);
+        assert_eq!(applied.upserted, vec![(id, vec![pk(&c)])]);
+        // ...and one signed by the old pin (a) no longer continues.
+        let d4 = signed(&a, 4, &[pk(&d)]);
+        let applied = apply(&dir, vec![entry(&id, &[a1, d4])]);
+        assert!(applied.upserted.is_empty());
+        assert_eq!(applied.refused.len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn version_rollback_is_refused_for_tagged_and_legacy_ids() {
+        let dir = temp_dir("rollback");
+        let g = key();
+        let g2 = key();
+        let tagged = network_id_from_ca(&pk(&g));
+        let legacy = [0x11u8; 16];
+        for id in [tagged, legacy] {
+            let v1 = signed(&g, 1, &[pk(&g)]);
+            let v2 = signed(&g, 2, &[pk(&g), pk(&g2)]);
+            let applied = apply(&dir, vec![entry(&id, &[v1.clone(), v2.clone()])]);
+            assert_eq!(applied.upserted.len(), 1);
+            // Lower version, same keys as an earlier pin: refused.
+            assert!(is_refused(&judge_entry(
+                &entry(&id, std::slice::from_ref(&v1)),
+                &dir.join(PINS_DIR)
+            )));
+            // Same version, other keys: refused (a fork at version 2).
+            let fork = signed(&g, 2, &[pk(&g)]);
+            assert!(is_refused(&judge_entry(
+                &entry(&id, &[v1.clone(), fork]),
+                &dir.join(PINS_DIR)
+            )));
+            // Same version, same keys (re-delivery, reordered): accepted.
+            let again = signed(&g, 2, &[pk(&g2), pk(&g)]);
+            assert!(!is_refused(&judge_entry(
+                &entry(&id, &[v1, again]),
+                &dir.join(PINS_DIR)
+            )));
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reapplying_the_same_entry_is_accepted() {
+        let dir = temp_dir("reapply");
+        let g = key();
+        let id = network_id_from_ca(&pk(&g));
+        let e = entry(&id, &[signed(&g, 1, &[pk(&g)])]);
+        for _ in 0..3 {
+            assert_eq!(
+                apply(&dir, vec![e.clone()]).upserted,
+                vec![(id, vec![pk(&g)])]
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_pin_refuses_instead_of_trusting_on_first_sight() {
+        let dir = temp_dir("corrupt-pin");
+        let id = [0x42u8; 16];
+        fs::create_dir_all(dir.join(PINS_DIR)).unwrap();
+        for garbage in ["", "garbage\n", "v x\naa\n", "v 1\n", "v 1\nzz\n"] {
+            fs::write(pin_file(&dir, &id), garbage).unwrap();
+            let a = key();
+            let applied = apply(&dir, vec![entry(&id, &[signed(&a, 1, &[pk(&a)])])]);
+            assert!(applied.upserted.is_empty(), "{garbage:?}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pins_survive_removal_and_full_snapshot() {
+        let dir = temp_dir("pins-survive");
+        let (a, b) = (key(), key());
+        let id = [0x42u8; 16];
+        let id_hex = hex16(&id);
+        apply(&dir, vec![entry(&id, &[signed(&a, 1, &[pk(&a)])])]);
+        let pin = fs::read_to_string(pin_file(&dir, &id)).unwrap();
+
+        let applied = apply_manifest(&dir, &manifest(2, false, vec![], &[&id_hex])).unwrap();
+        assert_eq!(applied.removed, vec![id]);
+        assert!(!roots_file(&dir, &id).exists());
+        assert_eq!(fs::read_to_string(pin_file(&dir, &id)).unwrap(), pin);
+
+        let applied = apply_manifest(&dir, &manifest(3, true, vec![], &[])).unwrap();
+        assert!(applied.upserted.is_empty());
+        assert_eq!(fs::read_to_string(pin_file(&dir, &id)).unwrap(), pin);
+
+        // Coming back with another CA is still refused.
+        let applied = apply(&dir, vec![entry(&id, &[signed(&b, 1, &[pk(&b)])])]);
+        assert!(applied.upserted.is_empty());
+        assert_eq!(applied.refused.len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn full_snapshot_removes_unlisted_roots_files_only() {
+        let dir = temp_dir("snapshot");
+        let (a, b, c, x) = (key(), key(), key(), key());
+        let (id_a, id_b, id_c, id_d) = ([0x0au8; 16], [0x0bu8; 16], [0x0cu8; 16], [0x0du8; 16]);
+        let set_c = signed(&c, 1, &[pk(&c)]);
+        apply(
+            &dir,
+            vec![
+                entry(&id_a, &[signed(&a, 1, &[pk(&a)])]),
+                entry(&id_b, &[signed(&b, 1, &[pk(&b)])]),
+                entry(&id_c, std::slice::from_ref(&set_c)),
+            ],
+        );
+        // A hand-placed file with an uppercase name, and other names the
+        // snapshot must not touch.
+        fs::write(
+            dir.join(format!("{}.roots", hex16(&id_d).to_uppercase())),
+            "ff\n",
+        )
+        .unwrap();
+        for other in ["notes.txt", ".ctrl-rev", ".x.roots.tmp", "abc.roots"] {
+            fs::write(dir.join(other), "keep").unwrap();
+        }
+
+        // Snapshot lists A, and C with a chain that is refused (another CA):
+        // C keeps its file (fail static), B and D go.
+        let snap = manifest(
+            9,
+            true,
+            vec![
+                entry(&id_a, &[signed(&a, 1, &[pk(&a)])]),
+                entry(&id_c, &[signed(&x, 1, &[pk(&x)])]),
+            ],
+            &[],
+        );
+        let applied = apply_manifest(&dir, &snap).unwrap();
+        assert_eq!(applied.upserted, vec![(id_a, vec![pk(&a)])]);
+        assert_eq!(applied.refused.len(), 1);
+        let removed: BTreeSet<_> = applied.removed.iter().copied().collect();
+        assert_eq!(removed, BTreeSet::from([id_b, id_d]));
+        let want: BTreeSet<String> = [
+            format!("{}.roots", hex16(&id_a)),
+            format!("{}.roots", hex16(&id_c)),
+            "notes.txt".into(),
+            ".ctrl-rev".into(),
+            ".x.roots.tmp".into(),
+            "abc.roots".into(),
+            PINS_DIR.into(),
+        ]
+        .into();
+        assert_eq!(names(&dir), want);
+        assert_eq!(
+            fs::read_to_string(roots_file(&dir, &id_c)).unwrap(),
+            format!("{}\n", rs_hex(&set_c))
+        );
+        // Pins of removed networks stay.
+        assert!(pin_file(&dir, &id_b).exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_refused_entry_does_not_block_the_others() {
+        let dir = temp_dir("refused");
+        let g = key();
+        let attacker = key();
+        let good_id = network_id_from_ca(&pk(&g));
+        let good = entry(&good_id, &[signed(&g, 1, &[pk(&g)])]);
+        let good_link = good.chain_hex[0].clone();
+        let bad = |network_id: &str, chain_hex: Vec<String>| RootsEntry {
+            network_id: network_id.into(),
+            chain_hex,
+        };
+        let upserts = vec![
+            bad("../../../../tmp/yip-pwn", vec![good_link.clone()]),
+            bad(&"a".repeat(31), vec![good_link.clone()]),
+            bad(&"a".repeat(33), vec![good_link.clone()]),
+            bad(&format!("{}/x", "a".repeat(30)), vec![good_link.clone()]),
+            bad(&"g".repeat(32), vec![good_link.clone()]),
+            good,
+            entry(&good_id, &[signed(&attacker, 2, &[pk(&attacker)])]),
+            bad(&hex16(&[0x33; 16]), vec!["zz".into()]),
+            bad(&hex16(&[0x34; 16]), vec![]),
+            bad(&hex16(&[0x35; 16]), vec!["zz".into(); MAX_ROOT_CHAIN + 1]),
+        ];
+        let n = upserts.len();
+        let applied =
+            apply_manifest(&dir, &manifest(1, false, upserts, &["../x", "short"])).unwrap();
+        assert_eq!(applied.upserted, vec![(good_id, vec![pk(&g)])]);
+        assert_eq!(applied.refused.len(), n - 1 + 2);
+        assert!(applied.removed.is_empty());
+        assert!(applied
+            .refused
+            .iter()
+            .any(|(id, why)| id == &hex16(&[0x35; 16]) && why.contains("long")));
+        assert_eq!(
+            names(&dir),
+            BTreeSet::from([format!("{}.roots", hex16(&good_id)), PINS_DIR.to_string()])
+        );
+        assert_eq!(
+            names(&dir.join(PINS_DIR)),
+            BTreeSet::from([hex16(&good_id)])
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn uppercase_ids_are_written_lowercase() {
+        let dir = temp_dir("upper");
+        let g = key();
+        let id = network_id_from_ca(&pk(&g));
+        let mut e = entry(&id, &[signed(&g, 1, &[pk(&g)])]);
+        e.network_id = e.network_id.to_uppercase();
+        let applied = apply(&dir, vec![e]);
+        assert_eq!(applied.upserted, vec![(id, vec![pk(&g)])]);
+        assert!(roots_file(&dir, &id).exists());
+        assert!(pin_file(&dir, &id).exists());
+        let applied = apply_manifest(
+            &dir,
+            &manifest(2, false, vec![], &[&hex16(&id).to_uppercase()]),
+        )
+        .unwrap();
+        assert_eq!(applied.removed, vec![id]);
+        assert!(!roots_file(&dir, &id).exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn temp_files_are_invisible_to_roots_dir_scan() {
+        let dir = temp_dir("scan");
+        let (a, g) = (key(), key());
+        let legacy = [0x42u8; 16];
+        let tagged = network_id_from_ca(&pk(&g));
+        let applied = apply(
+            &dir,
+            vec![
+                entry(&legacy, &[signed(&a, 1, &[pk(&a)])]),
+                entry(&tagged, &[signed(&g, 1, &[pk(&g)])]),
+            ],
+        );
+        // A stray temp file as a crash mid-write would leave.
+        fs::write(dir.join(format!(".{}.roots.tmp", hex16(&legacy))), "zz").unwrap();
+        // apply_manifest itself left no temp files behind.
+        for d in [dir.clone(), dir.join(PINS_DIR)] {
+            assert!(
+                names(&d)
+                    .iter()
+                    .all(|n| !n.ends_with(".tmp") || n.starts_with(".4242")),
+                "{:?}",
+                names(&d)
+            );
+        }
+        let mut rd = RootsDir::new(&dir);
+        let (diff, stats) = rd.scan().unwrap();
+        assert_eq!(stats.files, 2);
+        assert!(diff.errors.is_empty(), "{:?}", diff.errors);
+        let mut want = applied.upserted.clone();
+        want.sort();
+        assert_eq!(diff.upsert, want);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rev_round_trips_per_relay() {
+        let dir = temp_dir("rev");
+        assert_eq!(load_rev(&dir, RELAY), 0);
+        save_rev(&dir, RELAY, 42).unwrap();
+        assert_eq!(load_rev(&dir, RELAY), 42);
+        assert_eq!(
+            fs::read_to_string(dir.join(REV_FILE)).unwrap(),
+            "relay-a 42\n"
+        );
+        assert_eq!(load_rev(&dir, "relay-b"), 0);
+        assert_eq!(load_rev(&dir, "relay"), 0);
+        save_rev(&dir, "relay with spaces", 9).unwrap();
+        assert_eq!(load_rev(&dir, "relay with spaces"), 9);
+        for garbage in [
+            "",
+            "relay-a",
+            "relay-a x\n",
+            "relay-a -1\n",
+            "relay-a 1 2\n",
+        ] {
+            fs::write(dir.join(REV_FILE), garbage).unwrap();
+            assert_eq!(load_rev(&dir, RELAY), 0, "{garbage:?}");
+        }
+        assert!(!names(&dir).iter().any(|n| n.ends_with(".tmp")));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unpin_drops_a_pin_and_reopens_first_sight() {
+        let dir = temp_dir("unpin");
+        let (a, b) = (key(), key());
+        let id = [0x42u8; 16];
+        apply(&dir, vec![entry(&id, &[signed(&a, 1, &[pk(&a)])])]);
+        let other = entry(&id, &[signed(&b, 1, &[pk(&b)])]);
+        assert!(apply(&dir, vec![other.clone()]).upserted.is_empty());
+        assert!(unpin(&dir, &hex16(&id).to_uppercase()).unwrap());
+        assert!(!unpin(&dir, &hex16(&id)).unwrap());
+        assert_eq!(apply(&dir, vec![other]).upserted, vec![(id, vec![pk(&b)])]);
+        for bad in ["../x", "", &"a".repeat(31), &"a".repeat(33)] {
+            assert_eq!(
+                unpin(&dir, bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{bad:?}"
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
