@@ -17,7 +17,10 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use yip_ctrl::http::{serve_http, CtrlServerState};
 use yip_ctrl::presence::PresenceHub;
-use yip_ctrl::relay_http::{load_or_create_relay_key, spawn_relay_reconciler, RECONCILE_INTERVAL};
+use yip_ctrl::relay_http::{
+    load_or_create_relay_key, spawn_relay_reconciler, validate_timings, RECONCILE_INTERVAL,
+    RELAY_LONG_POLL_TIMEOUT,
+};
 use yip_ctrl::relay_hub::RelayHub;
 use yip_ctrl::relay_reconcile::MoveTimings;
 use yip_ctrl::store::StoreHandle;
@@ -63,8 +66,8 @@ fn relay_timings(flags: &HashMap<String, String>) -> MoveTimings {
         max_moves: num_flag(flags, "relay-max-moves", d.max_moves),
         unhealthy_hold_secs: num_flag(flags, "relay-unhealthy-hold-secs", d.unhealthy_hold_secs),
     };
-    if t.max_moves == 0 {
-        eprintln!("error: --relay-max-moves must be at least 1");
+    if let Err(e) = validate_timings(&t, RELAY_LONG_POLL_TIMEOUT) {
+        eprintln!("error: {e}");
         std::process::exit(2);
     }
     t
@@ -182,6 +185,7 @@ async fn main() {
                     store.clone(),
                     timings,
                     RECONCILE_INTERVAL,
+                    std::time::Duration::from_secs(timings.unhealthy_after_secs),
                     relay_nudge.clone(),
                     shutdown_rx.clone(),
                 );
@@ -193,6 +197,7 @@ async fn main() {
                 trusted_proxies: Arc::new(trusted_proxies),
                 relay_hub: store.relay_hub().clone(),
                 relay_nudge: relay_nudge.clone(),
+                relay_poll_hold: RELAY_LONG_POLL_TIMEOUT,
                 relay_key,
                 store,
                 admin_token: Arc::new(admin_token),

@@ -22,7 +22,7 @@ use crate::http::{
     write_no_content, CtrlServerState, HttpRequest,
 };
 use crate::relay_reconcile::MoveTimings;
-use crate::store::{decode_hex_32, hex_encode, now_unix, StoreError, StoreHandle};
+use crate::store::{decode_hex_32, hex_encode, now_unix, random_hex, StoreError, StoreHandle};
 
 /// How often the reconciler runs without a nudge.
 pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
@@ -35,12 +35,55 @@ const RELAY_AUTH_FAILED: &str = "relay authentication failed";
 // ── Signing key ─────────────────────────────────────────────────────────────
 
 /// Load the relay manifest signing key from `path`: a 32-byte seed as 64
-/// hex characters, optionally followed by one newline. A missing file is
-/// created (mode 0600, never replacing a file that appears meanwhile) with
-/// a fresh random seed. An existing file that is not a regular file, is
-/// accessible to group or others, or is malformed is refused.
+/// hex characters, optionally followed by one newline.
+///
+/// A missing file is created atomically: the seed is written and synced to
+/// a private (0600) temporary file in the same directory, which is then
+/// hard-linked into place, so `path` never exists half-written and an
+/// existing file (even one appearing meanwhile) is never replaced. An
+/// existing file that is not a regular file, is accessible to group or
+/// others, or is malformed is refused.
 pub fn load_or_create_relay_key(path: &Path) -> Result<SigningKey, String> {
     let shown = path.display();
+    if std::fs::symlink_metadata(path).is_ok() {
+        return read_relay_key(path);
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("relay signing key {shown} is not a file path"))?
+        .to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.tmp-{}", random_hex(8)));
+
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    let key = SigningKey::from_bytes(&seed);
+    let mut text = hex_encode(&seed);
+    seed.fill(0);
+    text.push('\n');
+    let written = write_private_new(&tmp, text.as_bytes());
+    // Best effort: overwrite the hex copy of the secret in place (same
+    // length, so no reallocation) before it is freed.
+    text.replace_range(.., &"0".repeat(text.len()));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write relay signing key {}: {e}", tmp.display()));
+    }
+    let linked = std::fs::hard_link(&tmp, path);
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => {
+            sync_parent(path);
+            Ok(key)
+        }
+        // Someone else's key won the race: use theirs, never replace it.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_relay_key(path),
+        Err(e) => Err(format!("create relay signing key {shown}: {e}")),
+    }
+}
+
+/// Create `path` (which must not exist) private to this user, write
+/// `bytes` and sync them to disk.
+fn write_private_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -48,24 +91,26 @@ pub fn load_or_create_relay_key(path: &Path) -> Result<SigningKey, String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    match opts.open(path) {
-        Ok(mut f) => {
-            let mut seed = [0u8; 32];
-            rand::rngs::OsRng.fill_bytes(&mut seed);
-            let key = SigningKey::from_bytes(&seed);
-            let mut text = hex_encode(&seed);
-            seed.fill(0);
-            text.push('\n');
-            let written = f.write_all(text.as_bytes()).and_then(|()| f.sync_all());
-            // Best effort: overwrite the hex copy of the secret in place
-            // (same length, so no reallocation) before it is freed.
-            text.replace_range(.., &"0".repeat(text.len()));
-            written.map_err(|e| format!("write relay signing key {shown}: {e}"))?;
-            Ok(key)
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+/// Best effort: persist a new directory entry for `path`.
+fn sync_parent(path: &Path) {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_relay_key(path),
-        Err(e) => Err(format!("create relay signing key {shown}: {e}")),
     }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 fn read_relay_key(path: &Path) -> Result<SigningKey, String> {
@@ -155,17 +200,62 @@ pub fn sign_manifest(
 
 // ── Reconciler ──────────────────────────────────────────────────────────────
 
-/// Run `store.reconcile` every `interval` (the first at once) and whenever
-/// `nudge` is notified, until `shutdown` fires. Nudges coalesce: any
-/// number arriving during a pass lead to one more.
+/// Check relay move timings against the long-poll hold: a dwell of zero
+/// would publish and clean up in the same pass, and a hydrate timeout no
+/// longer than `poll_hold` could abandon a move before a healthy relay's
+/// held pull has even returned.
+pub fn validate_timings(t: &MoveTimings, poll_hold: Duration) -> Result<(), String> {
+    if t.dwell_secs == 0 {
+        return Err("--relay-dwell-secs must be at least 1".into());
+    }
+    if t.hydrate_timeout_secs <= poll_hold.as_secs() {
+        return Err(format!(
+            "--relay-hydrate-timeout-secs must be more than {} (the relay long-poll hold)",
+            poll_hold.as_secs()
+        ));
+    }
+    if t.max_moves == 0 {
+        return Err("--relay-max-moves must be at least 1".into());
+    }
+    Ok(())
+}
+
+/// Run `store.reconcile` every `interval` and whenever `nudge` is
+/// notified, until `shutdown` fires. Nudges coalesce: any number arriving
+/// during a pass lead to one more.
+///
+/// No pass runs during the first `grace` after start (pass
+/// `timings.unhealthy_after_secs`): after a controller restart every
+/// relay's last pull looks old, and judging health before relays have had
+/// time to reconnect would move networks off healthy relays. Nudges
+/// during the grace are kept and run one pass when it ends.
 pub fn spawn_relay_reconciler(
     store: StoreHandle,
     timings: MoveTimings,
     interval: Duration,
+    grace: Duration,
     nudge: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        if !grace.is_zero() {
+            let end = tokio::time::sleep(grace);
+            tokio::pin!(end);
+            loop {
+                tokio::select! {
+                    () = &mut end => break,
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return;
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "yip-ctrl: relay startup grace of {}s ended; reconciling relay assignments",
+                grace.as_secs()
+            );
+        }
         let mut tick = tokio::time::interval(interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -396,9 +486,10 @@ async fn manifest_after(
         .map_err(relay_refusal)
 }
 
-/// `GET /v1/relays/roots?since=N`: acknowledge `since`, then answer with
-/// the signed manifest after it, waiting up to [`RELAY_LONG_POLL_TIMEOUT`]
-/// for a change when the relay is up to date.
+/// `GET /v1/relays/roots?since=N`: acknowledge `since` (if this
+/// controller issued it), then answer with the signed manifest after it,
+/// waiting up to `state.relay_poll_hold` ([`RELAY_LONG_POLL_TIMEOUT`] in
+/// production) for a change when the relay is up to date.
 pub(crate) async fn relay_roots(
     stream: &mut TcpStream,
     state: &CtrlServerState,
@@ -417,15 +508,6 @@ pub(crate) async fn relay_roots(
         Ok(s) => s,
         Err((st, m)) => return write_error(stream, st, &m).await,
     };
-    if let Err(e) = state
-        .store
-        .ack_relay(relay_id.clone(), since, now_unix())
-        .await
-    {
-        let (st, m) = relay_refusal(e);
-        return write_error(stream, st, &m).await;
-    }
-
     // The database decides; the hub only wakes us. `since != rev` also
     // covers a relay ahead of this controller (e.g. after a restore),
     // which gets a full snapshot at once.
@@ -433,6 +515,19 @@ pub(crate) async fn relay_roots(
         Ok(m) => m,
         Err((st, msg)) => return write_error(stream, st, &msg).await,
     };
+    // A `since` this controller never issued acknowledges nothing: the
+    // relay is not marked as having pulled (nor healthy) until it asks
+    // from a revision that exists.
+    if since <= m.rev {
+        if let Err(e) = state
+            .store
+            .ack_relay(relay_id.clone(), since, now_unix())
+            .await
+        {
+            let (st, msg) = relay_refusal(e);
+            return write_error(stream, st, &msg).await;
+        }
+    }
     if since != 0 && since == m.rev {
         // Subscribe only for an authenticated relay, then look again so a
         // change committed in between is not missed.
@@ -441,8 +536,8 @@ pub(crate) async fn relay_roots(
             Ok(m) => m,
             Err((st, msg)) => return write_error(stream, st, &msg).await,
         };
-        if since == m.rev {
-            let deadline = tokio::time::sleep(RELAY_LONG_POLL_TIMEOUT);
+        if since == m.rev && !*shutdown.borrow() {
+            let deadline = tokio::time::sleep(state.relay_poll_hold);
             tokio::pin!(deadline);
             loop {
                 tokio::select! {
@@ -582,6 +677,77 @@ mod tests {
         set_mode(&p, 0o400);
         assert!(load_or_create_relay_key(&p).is_ok());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Names in `dir` other than `keep`.
+    fn others(dir: &Path, keep: &[&str]) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| !keep.contains(&n.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn an_existing_key_file_is_never_replaced() {
+        let dir = tmp("keep");
+        // A valid key is used as is.
+        let p = dir.join("relay.key");
+        let text = format!("{}\n", hex_encode(&[5u8; 32]));
+        std::fs::write(&p, &text).unwrap();
+        #[cfg(unix)]
+        set_mode(&p, 0o600);
+        let k = load_or_create_relay_key(&p).unwrap();
+        assert_eq!(k.to_bytes(), [5u8; 32]);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+        // A bad one is refused, not overwritten with a fresh key.
+        let bad = dir.join("bad.key");
+        std::fs::write(&bad, "not a key").unwrap();
+        #[cfg(unix)]
+        set_mode(&bad, 0o600);
+        assert!(load_or_create_relay_key(&bad).is_err());
+        assert_eq!(std::fs::read_to_string(&bad).unwrap(), "not a key");
+        // Creating leaves no temporary file behind.
+        load_or_create_relay_key(&dir.join("new.key")).unwrap();
+        assert_eq!(
+            others(&dir, &["relay.key", "bad.key", "new.key"]),
+            Vec::<String>::new()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_create_leaves_nothing_behind() {
+        let dir = tmp("fail");
+        let ro = dir.join("ro");
+        std::fs::create_dir(&ro).unwrap();
+        set_mode(&ro, 0o500);
+        // Root ignores directory permissions; nothing to check then.
+        if std::fs::write(ro.join("probe"), "x").is_err() {
+            assert!(load_or_create_relay_key(&ro.join("relay.key")).is_err());
+            assert_eq!(others(&ro, &[]), Vec::<String>::new());
+        }
+        set_mode(&ro, 0o700);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn move_timings_must_outlast_the_long_poll() {
+        let hold = RELAY_LONG_POLL_TIMEOUT;
+        assert!(validate_timings(&MoveTimings::default(), hold).is_ok());
+        let t = |f: fn(&mut MoveTimings)| {
+            let mut t = MoveTimings::default();
+            f(&mut t);
+            validate_timings(&t, hold)
+        };
+        assert!(t(|t| t.dwell_secs = 0).unwrap_err().contains("dwell"));
+        assert!(t(|t| t.hydrate_timeout_secs = 15)
+            .unwrap_err()
+            .contains("more than 15"));
+        assert!(t(|t| t.hydrate_timeout_secs = 16).is_ok());
+        assert!(t(|t| t.max_moves = 0).unwrap_err().contains("max-moves"));
+        assert!(t(|t| t.dwell_secs = 1).is_ok());
     }
 
     fn manifest() -> RelayManifest {

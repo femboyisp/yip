@@ -52,6 +52,9 @@ pub struct CtrlServerState {
     pub relay_hub: Arc<RelayHub>,
     /// Wakes the relay reconciler after a relay, roots or pin change.
     pub relay_nudge: Arc<Notify>,
+    /// Longest an up-to-date relay's pull is held open
+    /// ([`crate::relay_http::RELAY_LONG_POLL_TIMEOUT`]).
+    pub relay_poll_hold: Duration,
 }
 
 /// Enrolment attempts allowed per client address per window.
