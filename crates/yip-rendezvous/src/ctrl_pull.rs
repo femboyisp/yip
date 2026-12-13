@@ -9,9 +9,11 @@
 //!   chain that verifies from the genesis key the id commits to, so a
 //!   compromised controller cannot plant another CA, even on a relay that has
 //!   never seen the network;
-//! - a **legacy** id is pinned on first sight; afterwards its chain must
-//!   pass through the pin (contain the pinned set, or a newer link signed
-//!   by a pinned key).
+//! - a **legacy** id is pinned on first sight.
+//!
+//! Once a network is pinned, a chain for either kind must pass through the
+//! pin (contain the pinned set, or a newer link signed by a pinned key), so
+//! a key rotated out before the pin cannot fork the chain.
 //!
 //! Every accepted network (both kinds) is pinned in `<dir>/.pins/<id>`:
 //! `v <version>`, `h <BLAKE3 hex of the encoded set>`, then one hex CA key
@@ -28,9 +30,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use yip_membership::network_id::{
-    continues, is_self_certifying, verify_root_chain, MAX_ROOT_CHAIN,
-};
+use yip_membership::network_id::{continues, verify_root_chain, MAX_ROOT_CHAIN};
 use yip_membership::RootSet;
 use yip_proto::ctrl::{manifest_signing_bytes, RelayManifest, RootsEntry, SignedRelayManifest};
 
@@ -284,13 +284,15 @@ pub(crate) fn pinned_set_hash(pins_dir: &Path, id: &[u8; 16]) -> Result<Option<[
 /// - at the pinned version, the effective set must be byte-identical to
 ///   the pinned one (same hash); anything else is a fork;
 /// - a lower version is a rollback;
-/// - for a legacy id, a higher version must come from a chain that passes
-///   through the pin: some link is the pinned set itself, or has a higher
-///   version than the pin and is signed by a pinned key. Every later link
-///   is already verified under its predecessor by `verify_root_chain`.
+/// - a higher version must come from a chain that passes through the pin:
+///   some link is the pinned set itself, or has a higher version than the
+///   pin and is signed by a pinned key. Every later link is already
+///   verified under its predecessor by `verify_root_chain`.
 ///
-/// A tagged id at a higher version needs nothing more: its chain verifies
-/// from the genesis key.
+/// The last rule holds for tagged ids too: their chain verifies from the
+/// genesis key, but a key rotated out before the pin could otherwise fork
+/// the chain below the pin at a higher version. The controller ships the
+/// whole chain from genesis, so the pinned set is in any honest chain.
 pub fn judge_entry(entry: &RootsEntry, pins_dir: &Path) -> EntryVerdict {
     match judge(entry, pins_dir) {
         Ok(rs) => EntryVerdict::Accept(rs),
@@ -348,7 +350,7 @@ fn judge(entry: &RootsEntry, pins_dir: &Path) -> Result<RootSet, String> {
     let through_pin = |link: &RootSet| {
         set_hash(link) == pin.hash || (link.version > pin.version && continues(&pin.keys, link))
     };
-    if !is_self_certifying(&id) && !chain.iter().any(through_pin) {
+    if !chain.iter().any(through_pin) {
         return Err("root set chain does not pass through the pinned set".to_string());
     }
     Ok(effective)
@@ -564,7 +566,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::path::PathBuf;
     use yip_membership::cert::rootset_signing_body;
-    use yip_membership::network_id::network_id_from_ca;
+    use yip_membership::network_id::{is_self_certifying, network_id_from_ca};
 
     const RELAY: &str = "relay-a";
 
@@ -1205,6 +1207,38 @@ mod tests {
             assert!(!roots_file(&dir, &id).exists());
             assert!(!pin_file(&dir, &id).exists());
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tagged_fork_by_a_rotated_out_key_is_refused() {
+        // The genesis key g is rotated out at v2. A holder of g forks the
+        // chain at v1 with a high-version link that skips the pinned set;
+        // the chain verifies from the genesis key, so only the pin stops it.
+        let dir = temp_dir("tag-fork");
+        let (g, g2, x, g3) = (key(), key(), key(), key());
+        let id = network_id_from_ca(&pk(&g));
+        let l1 = signed(&g, 1, &[pk(&g)]);
+        let l2 = signed(&g, 2, &[pk(&g2)]);
+        let applied = apply(&dir, vec![entry(&id, &[l1.clone(), l2.clone()])]);
+        assert_eq!(applied.upserted, vec![(id, vec![pk(&g2)])]);
+        let fork = entry(&id, &[l1.clone(), signed(&g, 1000, &[pk(&x)])]);
+        assert!(is_refused(&judge_entry(&fork, &dir.join(PINS_DIR))));
+        let applied = apply(&dir, vec![fork]);
+        assert!(applied.upserted.is_empty());
+        assert_eq!(applied.refused.len(), 1);
+        assert_eq!(
+            fs::read_to_string(pin_file(&dir, &id)).unwrap(),
+            pin_text(&l2)
+        );
+        // The legitimate continuation through the pinned set is accepted.
+        let l3 = signed(&g2, 3, &[pk(&g3)]);
+        let applied = apply(&dir, vec![entry(&id, &[l1, l2, l3.clone()])]);
+        assert_eq!(applied.upserted, vec![(id, vec![pk(&g3)])]);
+        assert_eq!(
+            fs::read_to_string(pin_file(&dir, &id)).unwrap(),
+            pin_text(&l3)
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
