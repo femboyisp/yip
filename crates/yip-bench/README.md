@@ -388,6 +388,51 @@ sudo PING_COUNT=1000 UDP_RATE=100M bash crates/yip-bench/tests/run-iperf-compare
 
 ---
 
+## Chaos degradation profiles (jitter, reordering, duplication, corruption, rate limits)
+
+`tests/run-chaos-compare.sh` (#278) goes past the plain loss + 5 ms delay of the
+other sweeps. Each named profile shapes both directions of a contender's underlay
+veth pair with `tc netem`, plus a `tbf` child qdisc for the rate-limited ones, in
+the spirit of [Comcast](https://github.com/tylertreat/comcast):
+
+| profile | netem (one-way) | tbf |
+|---|---|---|
+| `baseline` | `delay 5ms` | - |
+| `jitter-normal` | `delay 10ms 3ms distribution normal` | - |
+| `jitter-pareto` | `delay 10ms 5ms distribution pareto` | - |
+| `reorder` | `delay 10ms reorder 25% 50% gap 5` | - |
+| `duplicate` | `delay 5ms duplicate 2%` | - |
+| `corrupt` | `delay 5ms corrupt 0.3%` | - |
+| `rate-50mbit` | `delay 5ms` | `rate 50mbit burst 32kbit latency 50ms` |
+| `lte` | `delay 30ms 10ms distribution normal loss 0.5%` | `rate 40mbit burst 64kbit latency 60ms` |
+| `starlink` | `delay 20ms 6ms distribution normal loss 1% 25%` | `rate 100mbit burst 128kbit latency 50ms` |
+| `wifi-lossy` | `delay 4ms 3ms distribution normal loss 3% 25% duplicate 0.5% corrupt 0.1%` | `rate 20mbit burst 32kbit latency 40ms` |
+| `metro-congested` | `delay 15ms 8ms distribution pareto loss 0.5% reorder 2% 25%` | `rate 10mbit burst 16kbit latency 150ms` |
+
+The presets are representative shapes, not measurements of real links. Jitter
+without a rate also reorders packets, so the jitter profiles stress reordering
+too. Per profile and contender the script runs ping, `iperf3 -P 1/4/8` and an
+scp copy (checked byte for byte), and records per run the CPU time and RSS of the
+contender's daemons and, for yip, the deltas of `yipd metrics` counters (FEC
+symbols sent and recovered, unrecoverable bursts, ARQ retransmits, drops) read
+from each daemon's control socket. It prints a Markdown summary and writes JSON
+with `OUTPUT_JSON`. Throughput is reported, not asserted; the run fails only if
+yip does not start, tc rejects a profile, yip's scp copy times out, or a copy
+arrives corrupted.
+
+```sh
+# yip vs kernel WireGuard, all profiles (root required):
+sudo bash crates/yip-bench/tests/run-chaos-compare.sh ./target/release/yipd
+# Selected profiles and contenders, JSON + Markdown out:
+sudo PROFILES="lte wifi-lossy" CONTENDERS="yip wireguard nebula" STREAMS="1 8" SCP_SIZE_MB=50 \
+  OUTPUT_JSON=chaos.json OUTPUT_MD=chaos.md bash crates/yip-bench/tests/run-chaos-compare.sh ./target/release/yipd
+```
+
+CI: the `chaos-benchmark` workflow runs it weekly, on pull requests that touch
+the script or its libraries, and on demand (`workflow_dispatch` takes
+`profiles`, `contenders` and `scp_size_mb`), and uploads the `chaos-telemetry`
+artifact. It is not a required check.
+
 ## Real-world WAN benchmarks (Cloud / VPS Multi-Region)
 
 While the netem test suites evaluate performance under artificial kernel-injected loss and delay in isolated network namespaces, the WAN benchmark harness measures real-world inter-datacenter behavior over public internet paths across multiple cloud regions.
