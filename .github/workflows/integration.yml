@@ -224,7 +224,7 @@ jobs:
           missing=()
           for bin in wg wireguard-go awg amneziawg-go openvpn edge supernode zerotier-one \
                      tailscaled headscale netbird netbird-mgmt netbird-signal nebula nebula-cert \
-                     ziti ziti-edge-tunnel netmaker netclient speederv2 sshd scp; do
+                     ziti ziti-edge-tunnel netmaker netclient mosquitto speederv2 sshd scp; do
             command -v "$bin" >/dev/null 2>&1 || missing+=("$bin")
           done
           if [ "${#missing[@]}" -gt 0 ]; then
