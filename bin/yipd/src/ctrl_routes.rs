@@ -143,24 +143,19 @@ pub enum Pinned {
 /// The `via` and `dev` of one route description (`... via [inet6] GW dev DEV ...`).
 fn parse_via_dev(words: &[&str]) -> (Option<IpAddr>, Option<String>) {
     let (mut via, mut dev) = (None, None);
-    let mut i = 0;
-    while i < words.len() {
-        match words[i] {
+    let mut it = words.iter().copied();
+    while let Some(w) = it.next() {
+        match w {
             "via" => {
-                let mut j = i + 1;
-                if matches!(words.get(j), Some(&"inet") | Some(&"inet6")) {
-                    j += 1;
+                let mut gw = it.next();
+                if matches!(gw, Some("inet" | "inet6")) {
+                    gw = it.next();
                 }
-                via = words.get(j).and_then(|g| g.parse().ok());
-                i = j;
+                via = gw.and_then(|g| g.parse().ok());
             }
-            "dev" => {
-                dev = words.get(i + 1).map(|d| d.to_string());
-                i += 1;
-            }
+            "dev" => dev = it.next().map(String::from),
             _ => {}
         }
-        i += 1;
     }
     (via, dev)
 }
@@ -976,6 +971,43 @@ mod tests {
         ops.fail_pin.clear();
         apply(&mut ops, &mut k, &want);
         assert_eq!(k.routes, set(&[h1, h2, v6h, lan]));
+    }
+
+    #[test]
+    fn a_failed_ipv6_pin_holds_back_only_the_ipv6_halves() {
+        let x: IpAddr = "198.51.100.7".parse().unwrap();
+        let y: IpAddr = "2001:db8::7".parse().unwrap();
+        let [h1, h2] = halves4();
+        let v6h = Route::V6(Ipv6Addr::UNSPECIFIED, 1);
+        let mut ops = Fake {
+            fail_pin: [y].into(),
+            ..Default::default()
+        };
+        let mut k = Kernel::default();
+        apply(
+            &mut ops,
+            &mut k,
+            &set(&[h1, h2, v6h, Route::Bypass(x), Route::Bypass(y)]),
+        );
+        assert_eq!(k.routes, set(&[h1, h2]));
+    }
+
+    #[test]
+    fn via_and_dev_are_read_in_any_order() {
+        assert_eq!(
+            parse_via_dev(&["dev", "eth0", "proto", "x", "via", "inet6", "fe80::1"]),
+            (Some("fe80::1".parse().unwrap()), Some("eth0".into()))
+        );
+        assert_eq!(
+            parse_via_dev(&["via", "inet", "192.0.2.1"]),
+            (Some("192.0.2.1".parse().unwrap()), None)
+        );
+        assert_eq!(parse_via_dev(&["via"]), (None, None));
+        assert_eq!(parse_via_dev(&["via", "bogus", "dev"]), (None, None));
+        assert_eq!(
+            parse_via_dev(&["metric", "dev", "wg0", "via", "10.0.0.1"]),
+            (Some("10.0.0.1".parse().unwrap()), Some("wg0".into()))
+        );
     }
 
     #[test]

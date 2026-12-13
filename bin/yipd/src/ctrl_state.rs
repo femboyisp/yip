@@ -145,7 +145,8 @@ fn ensure_parent(path: &Path) -> io::Result<()> {
     };
     let missing: Vec<&Path> = dir
         .ancestors()
-        .take_while(|d| !d.as_os_str().is_empty() && !d.exists())
+        .take_while(|d| !d.exists())
+        .filter(|d| !d.as_os_str().is_empty())
         .collect();
     for d in missing.into_iter().rev() {
         match std::fs::create_dir(d) {
@@ -702,6 +703,19 @@ mod tests {
         // An existing parent, and a bare file name, are fine as they are.
         ensure_parent(&deep).unwrap();
         ensure_parent(Path::new("n.ctrl")).unwrap();
+        // A parent that is a file is an error.
+        let file = dir.join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(ensure_parent(&file.join("sub").join("n.ctrl")).is_err());
+        // A dangling symlink is not there to exists() but is to mkdir: left
+        // as it is, like a directory made at the same moment by someone else.
+        #[cfg(unix)]
+        {
+            let link = dir.join("dangling");
+            std::os::unix::fs::symlink(dir.join("nowhere"), &link).unwrap();
+            ensure_parent(&link.join("n.ctrl")).unwrap();
+            assert!(!dir.join("nowhere").exists());
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
