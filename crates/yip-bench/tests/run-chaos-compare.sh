@@ -43,27 +43,45 @@
 #   * jitter without a rate reorders packets: each one gets its own delay, so
 #     later packets overtake earlier ones. The jitter profiles therefore also
 #     exercise reordering, much more than `reorder` does at high packet rates.
-#   * `reorder 25% 50% gap 5` sends every 5th packet (and 25% of others,
-#     50% correlated) immediately and delays the rest by 10 ms.
+#   * `reorder 25% 50% gap 5` (tc-netem(8)): the first gap-1 = 4 packets of
+#     each cycle are delayed by 10 ms; after that each packet is sent
+#     immediately with probability 25% (50% correlated), else delayed. Without
+#     `gap`, iproute2 sets an implicit `gap 1`, so `reorder 2% 25%` in
+#     metro-congested sends 2% of all packets early.
 #     make_pair sets net.ipv4.tcp_reordering=20 in each netns.
 #   * `corrupt` flips one bit in the outer packet; both yip and WireGuard
 #     reject it on AEAD (or UDP checksum), so it reaches them as loss.
 #   * `loss X% 25%` is loss with 25% correlation (bursty).
+#   * tbf shapes wire bytes, so each tunnel's own overhead (headers, and FEC
+#     parity and retransmits for yip) counts against the rate. Bursts of
+#     16-32 kbit (2-4 KB) are only one to three MTU-sized packets.
+#   * `duplicate` with a child qdisc (wifi-lossy) depends on the kernel's
+#     netem duplication path, which has changed across kernel versions; if tc
+#     rejects it, the run fails rather than measuring a different profile.
 #   * the presets are representative shapes, not measurements of real links.
+#
+# ── Run hygiene ─────────────────────────────────────────────────────────────
+# Each contender's namespaces set net.ipv4.tcp_no_metrics_save=1, and each
+# profile starts with `ip tcp_metrics flush` and a short warm-up transfer, so
+# one profile's cwnd/ssthresh does not carry into the next. Each iperf3 cell
+# is the median of REPEATS runs (default 1: a single sample).
 #
 # ── Environment ─────────────────────────────────────────────────────────────
 #   CONTENDERS="yip wireguard"  any of the contenders-lib.sh names, or "all"
 #   PROFILES="<all of the above>"
 #   STREAMS="1 4 8"             iperf3 -P values
 #   IPERF_DURATION=10           seconds per iperf3 run
+#   REPEATS=1                   iperf3 runs per cell (median reported)
+#   WARMUP_SECONDS=2            warm-up transfer after applying a profile (0: none)
 #   TCP_CC=cubic
 #   SCP_SIZE_MB=20              0 disables the scp leg
 #   OUTPUT_JSON=""              write the JSON summary here
 #   OUTPUT_MD=""                write the Markdown summary here (also printed)
 #
-# Exit status: 1 if yip fails to start, tc rejects a profile, yip's scp copy
-# times out, or any copy arrives corrupted. Throughput is reported, never
-# asserted.
+# Exit status: 1 if yip fails to start or its metrics can't be read, a
+# contender named in CONTENDERS (anything but "all") fails to start, tc
+# rejects a profile, yip's scp copy times out, or any copy arrives corrupted.
+# Throughput is reported, never asserted.
 #
 # Usage: sudo run-chaos-compare.sh [<path-to-yipd>]
 set -euo pipefail
@@ -119,11 +137,17 @@ declare -A PROFILE_TBF=(
 # ── configuration ─────────────────────────────────────────────────────────────
 ALL_CONTENDERS="yip wireguard wireguard-go amneziawg openvpn n2n zerotier tailscale netbird nebula openziti netmaker"
 CONTENDERS="${CONTENDERS:-yip wireguard}"
-[ "$CONTENDERS" = "all" ] && CONTENDERS="$ALL_CONTENDERS"
+# Named contenders must start; with "all", absent ones are skipped.
+CONTENDERS_EXPLICIT=true
+if [ "$CONTENDERS" = "all" ]; then
+    CONTENDERS="$ALL_CONTENDERS"; CONTENDERS_EXPLICIT=false
+fi
 PROFILES="${PROFILES:-$ALL_PROFILES}"
 [ "$PROFILES" = "all" ] && PROFILES="$ALL_PROFILES"
 STREAMS="${STREAMS:-1 4 8}"
 IPERF_DURATION="${IPERF_DURATION:-10}"
+REPEATS="${REPEATS:-1}"
+WARMUP_SECONDS="${WARMUP_SECONDS:-2}"
 TCP_CC="${TCP_CC:-cubic}"
 IPERF_STREAMS=1
 SCP_SIZE_MB="${SCP_SIZE_MB:-20}"
@@ -262,13 +286,42 @@ yip_counters() {
 }
 
 RUN_PIDS=(); RUN_T0=0; RUN_TICKS0=0; RUN_CTR0=""
+YIP_METRICS_CHECKED=false
 run_begin() {
+    local pid
     mapfile -t RUN_PIDS < <(daemon_pids "$NS_A" "$NS_B")
+    # Reset each daemon's VmHWM to its current RSS, so "peak" is this run's.
+    for pid in "${RUN_PIDS[@]}"; do
+        echo 5 > "/proc/$pid/clear_refs" 2>/dev/null || true
+    done
     RUN_T0="$(date +%s.%N)"
     RUN_TICKS0="$(cpu_ticks "${RUN_PIDS[@]}")"
     RUN_CTR0=""
-    [ "$CONTENDER_CANONICAL" = "yip" ] && RUN_CTR0="$(yip_counters)"
+    if [ "$CONTENDER_CANONICAL" = "yip" ]; then
+        RUN_CTR0="$(yip_counters)"
+        if [ "$YIP_METRICS_CHECKED" = false ]; then
+            YIP_METRICS_CHECKED=true
+            if [ "${RUN_CTR0%% *}" = "N/A" ]; then
+                BENCH_FAILED=true; FAIL_REASONS+=("could not read yipd metrics from $YIP_CTL_A / $YIP_CTL_B")
+            fi
+        fi
+    fi
     return 0
+}
+
+# median of the numbers given (N/A if none)
+median() {
+    printf '%s\n' "$@" | grep -E '^[0-9.]+$' | sort -n | awk '{v[NR] = $1} END {
+        if (NR == 0) print "N/A"; else if (NR % 2) print v[(NR + 1) / 2]; else printf "%.1f\n", (v[NR / 2] + v[NR / 2 + 1]) / 2 }'
+}
+
+# prepare_profile: clear TCP metrics and run a short warm-up transfer.
+prepare_profile() {
+    ip netns exec "$NS_A" ip tcp_metrics flush 2>/dev/null || true
+    ip netns exec "$NS_B" ip tcp_metrics flush 2>/dev/null || true
+    if [ "$WARMUP_SECONDS" != "0" ]; then
+        IPERF_DURATION="$WARMUP_SECONDS" measure_iperf "$SRV_NS" "$SRV_IP" "$CLI_NS" 1 >/dev/null
+    fi
 }
 
 # run_end -> sets RUN_CPU (% of one core, all daemons), RUN_RSS_MB, RUN_HWM_MB,
@@ -336,14 +389,17 @@ for CONTENDER in $CONTENDERS; do
     if ! start_contender "$CONTENDER_CANONICAL"; then
         echo "[$CONTENDER_CANONICAL] SKIP: startup skipped or failed"
         stop_contender "$CONTENDER_CANONICAL" 2>/dev/null || true
-        if [ "$CONTENDER_CANONICAL" = "yip" ]; then
-            BENCH_FAILED=true; FAIL_REASONS+=("yip failed to start")
+        if [ "$CONTENDER_CANONICAL" = "yip" ] || [ "$CONTENDERS_EXPLICIT" = true ]; then
+            BENCH_FAILED=true; FAIL_REASONS+=("$CONTENDER_CANONICAL failed to start")
         fi
         continue
     fi
     STARTED["$CONTENDER_CANONICAL"]=1
     get_contender_info "$CONTENDER_CANONICAL"
     SRV_NS="$NS_A"; CLI_NS="$NS_B"; SRV_IP="$TUN_A_IP"
+    for ns in "$NS_A" "$NS_B"; do
+        ip netns exec "$ns" sysctl -qw net.ipv4.tcp_no_metrics_save=1 2>/dev/null || true
+    done
 
     for PROFILE in $PROFILES; do
         echo "[$CONTENDER_CANONICAL] profile=$PROFILE"
@@ -352,6 +408,7 @@ for CONTENDER in $CONTENDERS; do
             continue
         fi
         sleep 1
+        prepare_profile
 
         run_begin
         read -r P_LOSS P_RTT <<< "$(measure_ping "$CLI_NS" "$SRV_IP")"
@@ -361,8 +418,13 @@ for CONTENDER in $CONTENDERS; do
 
         for N in $STREAMS; do
             run_begin
-            read -r MBPS RETX <<< "$(measure_iperf "$SRV_NS" "$SRV_IP" "$CLI_NS" "$N")"
+            samples=(); retxs=()
+            for _ in $(seq 1 "$REPEATS"); do
+                read -r m r <<< "$(measure_iperf "$SRV_NS" "$SRV_IP" "$CLI_NS" "$N")"
+                samples+=("$m"); retxs+=("$r")
+            done
             run_end
+            MBPS="$(median "${samples[@]}")"; RETX="$(median "${retxs[@]}")"
             record "iperf-P$N" "$MBPS" "$RETX" "N/A" "N/A"
             echo "[$CONTENDER_CANONICAL] [$PROFILE] iperf3 -P $N: ${MBPS} Mbit/s retx=${RETX}% cpu=${RUN_CPU}% rss=${RUN_RSS_MB}MB fec_rec=${RUN_FEC_REC} unrec=${RUN_FEC_UNREC} arq=${RUN_ARQ}"
             sleep 0.5
@@ -452,7 +514,8 @@ render_md() {
     echo "### Daemon CPU, memory and yip FEC/ARQ counters per run"
     echo ""
     echo "CPU is the contender's daemons' CPU time over the run as % of one core (N/A: in-kernel, no daemon)."
-    echo "RSS is their resident memory at the end of the run; FEC/ARQ columns are yipd counter deltas over the run, both daemons summed."
+    echo "RSS is their resident memory at the end of the run, peak RSS the high-water mark during that run (reset before each run); FEC/ARQ columns are yipd counter deltas over the run, both daemons summed."
+    echo "Each iperf3 cell is the median of ${REPEATS} run(s); with 1 it is a single sample."
     echo ""
     echo "| contender | profile | test | Mbit/s | CPU % | RSS MB | peak RSS MB | FEC symbols tx | FEC recovered | FEC unrecoverable | ARQ retx | dropped |"
     echo "|---|---|---|---|---|---|---|---|---|---|---|---|"

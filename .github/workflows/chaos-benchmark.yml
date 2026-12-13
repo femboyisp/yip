@@ -44,8 +44,9 @@ jobs:
     name: chaos-netem
     runs-on: ubuntu-24.04
     environment: benchmark-approval
-    # About 35 minutes for all eleven profiles with yip and WireGuard.
-    timeout-minutes: 120
+    # About 20 minutes for all eleven profiles with yip and WireGuard; the
+    # full contender field (contenders: all) takes several times that.
+    timeout-minutes: 240
     env:
       PROFILES: ${{ inputs.profiles || 'all' }}
       CONTENDERS: ${{ inputs.contenders || 'yip wireguard' }}

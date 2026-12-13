@@ -409,16 +409,42 @@ the spirit of [Comcast](https://github.com/tylertreat/comcast):
 | `wifi-lossy` | `delay 4ms 3ms distribution normal loss 3% 25% duplicate 0.5% corrupt 0.1%` | `rate 20mbit burst 32kbit latency 40ms` |
 | `metro-congested` | `delay 15ms 8ms distribution pareto loss 0.5% reorder 2% 25%` | `rate 10mbit burst 16kbit latency 150ms` |
 
-The presets are representative shapes, not measurements of real links. Jitter
-without a rate also reorders packets, so the jitter profiles stress reordering
-too. Per profile and contender the script runs ping, `iperf3 -P 1/4/8` and an
-scp copy (checked byte for byte), and records per run the CPU time and RSS of the
-contender's daemons and, for yip, the deltas of `yipd metrics` counters (FEC
-symbols sent and recovered, unrecoverable bursts, ARQ retransmits, drops) read
-from each daemon's control socket. It prints a Markdown summary and writes JSON
-with `OUTPUT_JSON`. Throughput is reported, not asserted; the run fails only if
-yip does not start, tc rejects a profile, yip's scp copy times out, or a copy
-arrives corrupted.
+The presets are representative shapes, not measurements of real links. Notes:
+
+- Jitter without a rate also reorders packets, so the jitter profiles stress
+  reordering too. `reorder 25% 50% gap 5` delays the first four packets of each
+  cycle and then sends each packet early with probability 25%; without `gap`,
+  iproute2 implies `gap 1`, so `reorder 2% 25%` sends 2% of all packets early.
+- tbf shapes wire bytes, so each tunnel's own overhead (headers, and FEC parity
+  and retransmits for yip) counts against the rate. Bursts of 16-32 kbit
+  (2-4 KB) are only one to three MTU-sized packets.
+- `wifi-lossy` combines netem `duplicate` with a tbf child, which depends on
+  the kernel's netem duplication path; that path has changed across kernel
+  versions. If tc rejects it, the run fails instead of measuring something else.
+
+Per profile and contender the script runs ping, `iperf3 -P 1/4/8` and an scp
+copy (checked byte for byte). For each run it records:
+
+- the CPU time of the contender's daemons;
+- their RSS at the end of the run, and their peak RSS during that run (VmHWM,
+  reset through `/proc/<pid>/clear_refs` before each run);
+- for yip, the deltas of the `yipd metrics` counters read from each daemon's
+  control socket: FEC symbols sent and recovered, unrecoverable bursts, ARQ
+  retransmits and drops.
+
+Before each profile it flushes `ip tcp_metrics` (the namespaces also set
+`tcp_no_metrics_save=1`) and runs a short warm-up transfer, so one profile's
+congestion state doesn't carry into the next. Each iperf3 cell is the median
+of `REPEATS` runs (default 1, so by default every cell is a single sample).
+
+It prints a Markdown summary and writes JSON with `OUTPUT_JSON`. Throughput is
+reported, not asserted. The run fails only if:
+
+- yip does not start, or its metrics can't be read;
+- a contender named in `CONTENDERS` fails to start (`all` skips absent ones);
+- tc rejects a profile;
+- yip's scp copy times out;
+- a copy arrives corrupted.
 
 ```sh
 # yip vs kernel WireGuard, all profiles (root required):
