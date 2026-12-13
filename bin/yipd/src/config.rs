@@ -310,10 +310,52 @@ pub struct Config {
     pub peer_allowed_ips: std::collections::HashMap<[u8; 32], Vec<(std::net::Ipv4Addr, u8)>>,
     /// Static per-peer allowed IPv6 CIDRs (`allowed_ips` / `allowed_ips_v6` inside `[peer]` blocks).
     pub peer_allowed_ips_v6: std::collections::HashMap<[u8; 32], Vec<(std::net::Ipv6Addr, u8)>>,
+    /// Optional `yip-ctrl` coordination server URL (`control_url=` or `--control <url>`).
+    pub control_url: Option<String>,
+    /// Optional `yip-ctrl` enrolment ticket (`control_ticket=` or `--ticket <ticket>`).
+    pub control_ticket: Option<String>,
+    /// Enrolled mesh ID returned by `yip-ctrl` (set at runtime after enrolment).
+    pub control_mesh_id: Option<String>,
+    /// Enrolled node ID returned by `yip-ctrl` (set at runtime after enrolment).
+    pub control_node_id: Option<String>,
+    /// Ed25519 signing private key used to authenticate `YipSig` requests to `yip-ctrl`.
+    pub control_sign_private: Option<[u8; 32]>,
+    /// PEM CA bundle trusted for an `https://` controller (`control_ca=`).
+    pub control_ca: Option<std::path::PathBuf>,
+    /// Allow plain `http://` to a controller that is not loopback (`control_insecure=`).
+    pub control_insecure: bool,
+    /// UDP endpoint advertised to the controller (`control_endpoint=ip:port`).
+    pub control_endpoint: Option<String>,
+    /// Where the controller enrolment is kept (`control_state=`): identity,
+    /// certificate and the last network map, so later starts skip enrolment
+    /// and run while the controller is down.
+    pub control_state: Option<std::path::PathBuf>,
+    /// Accept routes from the controller that cover `0.0.0.0/0` or `::/0`
+    /// (exit nodes) (`control_allow_exit=`).
+    pub control_allow_exit: bool,
+    /// Prefixes outside the mesh pool accepted from the controller
+    /// (`control_accept_routes=`, IPv4 and IPv6 CIDRs).
+    pub control_accept_v4: Vec<(std::net::Ipv4Addr, u8)>,
+    pub control_accept_v6: Vec<(std::net::Ipv6Addr, u8)>,
+}
+
+fn unquote(val: &str) -> &str {
+    val.trim().trim_matches(|c| c == '"' || c == '\'').trim()
+}
+
+fn parse_bool_key(key: &str, val: &str) -> io::Result<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid boolean value for {key}: {other}"),
+        )),
+    }
 }
 
 /// Parse an IPv4 CIDR string (`10.99.0.1/24` or `10.99.0.1`, defaulting to `/32`).
-pub(crate) fn parse_ipv4_cidr(raw: &str) -> io::Result<(std::net::Ipv4Addr, u8)> {
+pub fn parse_ipv4_cidr(raw: &str) -> io::Result<(std::net::Ipv4Addr, u8)> {
     let clean = raw.trim().trim_matches('"').trim();
     if let Some((ip_str, prefix_str)) = clean.split_once('/') {
         let ip: std::net::Ipv4Addr = ip_str.trim().parse().map_err(|e| {
@@ -594,6 +636,22 @@ pub(crate) fn hex_decode_vec(hex: &str) -> io::Result<Vec<u8>> {
 /// Whether a `cert=`/`roots=` value is the hex blob itself, not a path.
 fn is_inline_hex(val: &str) -> bool {
     val.len() >= 64 && val.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Load a certificate file in the `cert=` format.
+pub(crate) fn load_cert_path(path: &std::path::Path) -> io::Result<Cert> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("failed to load cert from {}: {e}", path.display()),
+        )
+    })?;
+    Cert::decode(&hex_decode_vec(text.trim())?).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("failed to decode cert from {}", path.display()),
+        )
+    })
 }
 
 /// Load and decode a `cert=<path_or_hex>` value: either a path to a file
@@ -957,6 +1015,15 @@ impl Config {
             [u8; 32],
             Vec<(std::net::Ipv6Addr, u8)>,
         > = std::collections::HashMap::new();
+        let mut control_url: Option<String> = None;
+        let mut control_ticket: Option<String> = None;
+        let mut control_ca: Option<std::path::PathBuf> = None;
+        let mut control_insecure = false;
+        let mut control_endpoint: Option<String> = None;
+        let mut control_state: Option<std::path::PathBuf> = None;
+        let mut control_allow_exit = false;
+        let mut control_accept_v4 = Vec::new();
+        let mut control_accept_v6 = Vec::new();
 
         for line in text.lines() {
             let line = line.trim();
@@ -1439,6 +1506,51 @@ impl Config {
                         ));
                     }
                 }
+                "control_url" => {
+                    let clean = unquote(val);
+                    if !clean.is_empty() {
+                        control_url = Some(clean.to_string());
+                    }
+                }
+                "control_ticket" => {
+                    let clean = unquote(val);
+                    if !clean.is_empty() {
+                        control_ticket = Some(clean.to_string());
+                    }
+                }
+                "control_ca" => {
+                    let clean = unquote(val);
+                    if !clean.is_empty() {
+                        control_ca = Some(std::path::PathBuf::from(clean));
+                    }
+                }
+                "control_state" => {
+                    let clean = unquote(val);
+                    if !clean.is_empty() {
+                        control_state = Some(std::path::PathBuf::from(clean));
+                    }
+                }
+                "control_endpoint" => {
+                    let clean = unquote(val);
+                    if !clean.is_empty() {
+                        clean.parse::<std::net::SocketAddr>().map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid control_endpoint '{clean}': {e}"),
+                            )
+                        })?;
+                        control_endpoint = Some(clean.to_string());
+                    }
+                }
+                "control_insecure" => control_insecure = parse_bool_key("control_insecure", val)?,
+                "control_allow_exit" => {
+                    control_allow_exit = parse_bool_key("control_allow_exit", val)?
+                }
+                "control_accept_routes" => {
+                    let (v4, v6) = parse_mixed_cidr_list(val)?;
+                    control_accept_v4.extend(v4);
+                    control_accept_v6.extend(v6);
+                }
                 "allowed_ips_v6" => {
                     let parsed = parse_ipv6_cidr_list(val)?;
                     if in_peer_block || cur_pk.is_some() {
@@ -1503,7 +1615,7 @@ impl Config {
             && roots.is_some()
             && member_sign_private.is_some()
             && network_id.is_some();
-        if peers.is_empty() && !mesh_mode {
+        if peers.is_empty() && !mesh_mode && control_url.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "no peers configured (use [peer] blocks or legacy peer_public/peer_endpoint, \
@@ -1765,6 +1877,18 @@ impl Config {
             advertise_routes_v4,
             peer_allowed_ips,
             peer_allowed_ips_v6,
+            control_url,
+            control_ticket,
+            control_mesh_id: None,
+            control_node_id: None,
+            control_sign_private: None,
+            control_ca,
+            control_insecure,
+            control_endpoint,
+            control_state,
+            control_allow_exit,
+            control_accept_v4,
+            control_accept_v6,
         })
     }
 }
@@ -3290,6 +3414,142 @@ endpoint=10.0.0.3:443
         let cfg = Config::parse(text).unwrap();
         assert_eq!(cfg.transport, TransportMode::Tls);
         assert_eq!(cfg.peers.len(), 2);
+    }
+
+    const CTRL_BASE: &str = "\
+device=yip0
+listen=0.0.0.0:443
+local_private=0000000000000000000000000000000000000000000000000000000000000001
+local_public=0000000000000000000000000000000000000000000000000000000000000002
+";
+
+    #[test]
+    fn controller_keys_are_parsed_and_need_no_peers() {
+        let c = Config::parse(&format!(
+            "{CTRL_BASE}control_url = \"https://ctrl.example/\"\n\
+             control_ticket = 'yip-tkt-1'\n\
+             control_ca = \"/etc/yip/ca.pem\"\n\
+             control_state = '/var/lib/yip/n.ctrl'\n\
+             control_insecure = yes\n\
+             control_allow_exit = on\n\
+             control_endpoint = 198.51.100.1:443\n\
+             control_accept_routes = 192.168.0.0/16, fd12::/48\n\
+             control_accept_routes = 172.16.0.0/12\n"
+        ))
+        .unwrap();
+        assert_eq!(c.control_url.as_deref(), Some("https://ctrl.example/"));
+        assert_eq!(c.control_ticket.as_deref(), Some("yip-tkt-1"));
+        assert_eq!(
+            c.control_ca,
+            Some(std::path::PathBuf::from("/etc/yip/ca.pem"))
+        );
+        assert_eq!(
+            c.control_state,
+            Some(std::path::PathBuf::from("/var/lib/yip/n.ctrl"))
+        );
+        assert!(c.control_insecure && c.control_allow_exit);
+        assert_eq!(c.control_endpoint.as_deref(), Some("198.51.100.1:443"));
+        assert_eq!(
+            c.control_accept_v4,
+            vec![
+                ("192.168.0.0".parse().unwrap(), 16),
+                ("172.16.0.0".parse().unwrap(), 12)
+            ]
+        );
+        assert_eq!(c.control_accept_v6, vec![("fd12::".parse().unwrap(), 48)]);
+
+        // Empty values set nothing; booleans parse both ways.
+        let c = Config::parse(&format!(
+            "{CTRL_BASE}control_url=https://c\ncontrol_ticket=''\ncontrol_ca=\ncontrol_state=\"\"\n\
+             control_endpoint=\ncontrol_insecure=off\ncontrol_allow_exit=0\n"
+        ))
+        .unwrap();
+        assert_eq!(c.control_ticket, None);
+        assert_eq!(c.control_ca, None);
+        assert_eq!(c.control_state, None);
+        assert_eq!(c.control_endpoint, None);
+        assert!(!c.control_insecure && !c.control_allow_exit);
+
+        // An empty control_url is no controller, so there are no peers.
+        let err = Config::parse(&format!("{CTRL_BASE}control_url=\"\"\n")).unwrap_err();
+        assert!(err.to_string().contains("no peers configured"), "{err}");
+        for bad in [
+            "control_insecure=maybe",
+            "control_endpoint=nope",
+            "control_accept_routes=x",
+        ] {
+            assert!(
+                Config::parse(&format!("{CTRL_BASE}control_url=https://c\n{bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn mesh_mode_needs_every_field_network_id_included() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use yip_membership::cert::{cert_signing_body, rootset_signing_body};
+        let ca = SigningKey::from_bytes(&[9u8; 32]);
+        let mut cert = Cert {
+            version: 1,
+            member_pubkey: [2u8; 32],
+            member_sign_pubkey: [3u8; 32],
+            network_id: [4u8; 16],
+            not_before: 0,
+            not_after: 1_000_000,
+            tags: vec![],
+            ca_sig: [0u8; 64],
+        };
+        cert.ca_sig = ca.sign(&cert_signing_body(&cert)).to_bytes();
+        let mut cert_bytes = Vec::new();
+        cert.encode(&mut cert_bytes);
+        let mut roots = RootSet {
+            roots: vec![],
+            version: 1,
+            ca_sig: [0u8; 64],
+        };
+        roots.ca_sig = ca.sign(&rootset_signing_body(&roots)).to_bytes();
+        let mut roots_bytes = Vec::new();
+        roots.encode(&mut roots_bytes);
+        let dir = std::env::temp_dir();
+        let cert_path = dir.join(format!(
+            "yipd_test_meshmode_cert_{}.hex",
+            std::process::id()
+        ));
+        let roots_path = dir.join(format!(
+            "yipd_test_meshmode_roots_{}.hex",
+            std::process::id()
+        ));
+        std::fs::write(&cert_path, hex_encode_bytes(&cert_bytes)).unwrap();
+        std::fs::write(&roots_path, hex_encode_bytes(&roots_bytes)).unwrap();
+        let mesh = format!(
+            "{CTRL_BASE}ca_public={}\nmember_sign_private={}\ncert={}\nroots={}\n",
+            hex_encode_bytes(&ca.verifying_key().to_bytes()),
+            hex_encode_bytes(&[0x33u8; 32]),
+            cert_path.display(),
+            roots_path.display(),
+        );
+        let err = Config::parse(&mesh).unwrap_err();
+        assert!(err.to_string().contains("no peers configured"), "{err}");
+        let with_id = format!("{mesh}network_id={}\n", hex_encode_bytes(&[0x44u8; 16]));
+        Config::parse(&with_id).expect("a full mesh config needs no peers");
+        let _ = std::fs::remove_file(cert_path);
+        let _ = std::fs::remove_file(roots_path);
+    }
+
+    #[test]
+    fn values_are_unquoted_and_booleans_are_strict() {
+        assert_eq!(unquote(" \"a b\" "), "a b");
+        assert_eq!(unquote("'x'"), "x");
+        assert_eq!(unquote("\"'y'\""), "y");
+        for t in ["true", "1", "YES", " on "] {
+            assert!(parse_bool_key("k", t).unwrap(), "{t}");
+        }
+        for f in ["false", "0", "No", "off"] {
+            assert!(!parse_bool_key("k", f).unwrap(), "{f}");
+        }
+        let err = parse_bool_key("k", "2").unwrap_err();
+        assert!(err.to_string().contains("invalid boolean value for k"));
     }
 
     #[test]

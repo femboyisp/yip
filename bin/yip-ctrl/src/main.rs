@@ -1,0 +1,226 @@
+#![forbid(unsafe_code)]
+
+//! `yip-ctrl` CLI and coordination service entrypoint (#370).
+//!
+//! Subcommands:
+//! - `yip-ctrl serve --listen <addr> --db <path> --admin-token-file <path> [--trusted-proxy <ip,...>]`
+//! - `yip-ctrl mesh create --db <path> --name <name> [--ipv4-cidr <cidr>] [--ipv6-cidr <cidr>] [--ca-addr <addr>] [--ca-public <hex>]`
+//! - `yip-ctrl ticket create --db <path> --mesh <mesh_id> [--max-uses <n>] [--ttl-secs <secs>] [--bootstrap-token <hex>]`
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use yip_ctrl::http::{serve_http, CtrlServerState};
+use yip_ctrl::presence::PresenceHub;
+use yip_ctrl::store::StoreHandle;
+use yip_proto::ctrl::{CreateMeshRequest, CreateTicketRequest};
+
+fn parse_flags(args: &[String]) -> HashMap<String, String> {
+    let mut flags = HashMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(key) = args[i].strip_prefix("--") {
+            if let Some((k, v)) = key.split_once('=') {
+                flags.insert(k.to_string(), v.to_string());
+            } else if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                flags.insert(key.to_string(), args[i + 1].clone());
+                i += 1;
+            } else {
+                flags.insert(key.to_string(), "true".to_string());
+            }
+        }
+        i += 1;
+    }
+    flags
+}
+
+fn print_usage() {
+    eprintln!(
+        "yip-ctrl — self-hosted yip coordination service\n\n\
+         Usage:\n  \
+           yip-ctrl serve --listen <ip:port> --db <sqlite-path> --admin-token-file <path> [--trusted-proxy <ip,...>]\n  \
+           yip-ctrl mesh create --db <sqlite-path> --name <name> [--ipv4-cidr 10.42.0.0/16] [--ipv6-cidr <cidr>] [--ca-addr <ip:port>] [--ca-public <hex64>]\n  \
+           yip-ctrl ticket create --db <sqlite-path> --mesh <mesh_id> [--max-uses 1] [--ttl-secs 3600] [--bootstrap-token <hex>]"
+    );
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        print_usage();
+        return;
+    }
+
+    match args[0].as_str() {
+        "serve" => {
+            let flags = parse_flags(&args[1..]);
+            let listen = flags
+                .get("listen")
+                .cloned()
+                .unwrap_or_else(|| "127.0.0.1:8080".into());
+            let db = PathBuf::from(
+                flags
+                    .get("db")
+                    .cloned()
+                    .unwrap_or_else(|| "yip-ctrl.db".into()),
+            );
+            let admin_token = yip_ctrl::http::load_admin_token(
+                flags.get("admin-token").map(String::as_str),
+                flags.get("admin-token-file").map(String::as_str),
+                std::env::var("YIP_CTRL_ADMIN_TOKEN").ok(),
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            });
+            if flags.contains_key("admin-token") && !flags.contains_key("admin-token-file") {
+                eprintln!(
+                    "warning: --admin-token is visible to other local users in the process list; \
+                     prefer --admin-token-file or YIP_CTRL_ADMIN_TOKEN"
+                );
+            }
+
+            let presence = Arc::new(PresenceHub::new());
+            let store = StoreHandle::open(&db, presence).unwrap_or_else(|e| {
+                eprintln!("error: failed to open database {}: {e}", db.display());
+                std::process::exit(1);
+            });
+            let listener = TcpListener::bind(&listen).await.unwrap_or_else(|e| {
+                eprintln!("error: failed to bind {listen}: {e}");
+                std::process::exit(1);
+            });
+            eprintln!(
+                "yip-ctrl listening on http://{listen} (db: {})",
+                db.display()
+            );
+
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                let _ = shutdown_tx.send(true);
+            });
+
+            let trusted_proxies = flags
+                .get("trusted-proxy")
+                .map(|s| {
+                    s.split(',')
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(|p| {
+                            p.parse::<std::net::IpAddr>().unwrap_or_else(|e| {
+                                eprintln!("error: invalid --trusted-proxy '{p}': {e}");
+                                std::process::exit(2);
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let state = CtrlServerState {
+                enroll_limiter: Default::default(),
+                trusted_proxies: Arc::new(trusted_proxies),
+                store,
+                admin_token: Arc::new(admin_token),
+            };
+            if let Err(e) = serve_http(listener, state, shutdown_rx).await {
+                eprintln!("error: server exited with error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "mesh" if args.get(1).map(String::as_str) == Some("create") => {
+            let flags = parse_flags(&args[2..]);
+            let db = PathBuf::from(
+                flags
+                    .get("db")
+                    .cloned()
+                    .unwrap_or_else(|| "yip-ctrl.db".into()),
+            );
+            let name = flags.get("name").cloned().unwrap_or_else(|| {
+                eprintln!("error: --name is required");
+                std::process::exit(2);
+            });
+            let ca_pubkeys = flags
+                .get("ca-public")
+                .map(|s| {
+                    s.split(',')
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let allow_all = flags.get("allow-all").map(|s| s != "false").unwrap_or(true);
+            let store = StoreHandle::open(&db, Arc::new(PresenceHub::new())).unwrap_or_else(|e| {
+                eprintln!("error: failed to open database: {e}");
+                std::process::exit(1);
+            });
+            let resp = store
+                .create_mesh(CreateMeshRequest {
+                    name,
+                    ipv4_cidr: flags.get("ipv4-cidr").cloned(),
+                    ipv6_cidr: flags.get("ipv6-cidr").cloned(),
+                    ca_addr: flags.get("ca-addr").cloned(),
+                    ca_pubkeys,
+                    allow_all,
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    eprintln!("error: create mesh failed: {e}");
+                    std::process::exit(1);
+                });
+            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+        }
+        "ticket" if args.get(1).map(String::as_str) == Some("create") => {
+            let flags = parse_flags(&args[2..]);
+            let db = PathBuf::from(
+                flags
+                    .get("db")
+                    .cloned()
+                    .unwrap_or_else(|| "yip-ctrl.db".into()),
+            );
+            let mesh_id = flags.get("mesh").cloned().unwrap_or_else(|| {
+                eprintln!("error: --mesh is required");
+                std::process::exit(2);
+            });
+            let max_uses: u32 = match flags.get("max-uses") {
+                Some(s) => s.parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid --max-uses '{s}'");
+                    std::process::exit(2);
+                }),
+                None => 1,
+            };
+            let ttl_secs: u64 = match flags.get("ttl-secs") {
+                Some(s) => s.parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid --ttl-secs '{s}'");
+                    std::process::exit(2);
+                }),
+                None => 3_600,
+            };
+            let store = StoreHandle::open(&db, Arc::new(PresenceHub::new())).unwrap_or_else(|e| {
+                eprintln!("error: failed to open database: {e}");
+                std::process::exit(1);
+            });
+            let resp = store
+                .create_ticket(
+                    mesh_id,
+                    CreateTicketRequest {
+                        max_uses,
+                        ttl_secs,
+                        bootstrap_token_hex: flags.get("bootstrap-token").cloned(),
+                    },
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    eprintln!("error: create ticket failed: {e}");
+                    std::process::exit(1);
+                });
+            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+        }
+        _ => {
+            print_usage();
+            std::process::exit(2);
+        }
+    }
+}

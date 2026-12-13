@@ -130,6 +130,7 @@ The `yip` codebase is organized into modular Rust crates with strict interface b
 | [`crates/yip-utls`](../crates/yip-utls) | TLS 1.3 Chrome ClientHello mimicry, ML-KEM-768 hybrid KEX, and REALITY active-probe camouflage. | `#![forbid(unsafe_code)]` |
 | [`bin/yipd`](../bin/yipd) | Core routing daemon, CLI management, configuration parsing, multi-core worker thread sharding. | Application |
 | [`bin/yip-ca`](../bin/yip-ca) | Threshold (RFC 9591 FROST) & offline root CA daemon, ROAST consensus engine, and client enrollment CLI. | Application |
+| [`bin/yip-ctrl`](../bin/yip-ctrl) | Self-hosted coordination service: single-writer SQLite WAL store, in-memory presence, dual-stack IPAM, and resumable per-node NDJSON delta sync. | `#![forbid(unsafe_code)]` |
 | [`bin/yip-rendezvous`](../bin/yip-rendezvous) | Blind relay rendezvous daemon, authenticated relay Trojan front, and REALITY TCP splicing proxy. | Application |
 
 ---

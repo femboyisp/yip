@@ -95,9 +95,9 @@ Set up an encrypted, forward-error-corrected tunnel with post-quantum hybrid key
 
 ```bash
 # 1. Install binaries
-cargo install yipd yip-ca
+cargo install yipd yip-ca yip-ctrl
 # Or automated installer: curl -fsSL https://raw.githubusercontent.com/femboyisp/yip/main/install.sh | sh
-# Or pre-compiled binary: cargo binstall yipd yip-ca
+# Or pre-compiled binary: cargo binstall yipd yip-ca yip-ctrl
 
 # 2. Generate identity keypair (prints private=, public=, and pq_public=)
 #    and print the self-certifying overlay IPv6 address
@@ -219,6 +219,27 @@ sudo yipd cert renew
 ```
 
 **Complete deployment walk-through**: See the [Turnkey Threshold CA Tutorial & Systemd Units](examples/threshold-ca/README.md).
+
+### Mode 5: Self-Hosted Coordination Service (`yip-ctrl`)
+Join any node with a single ticket (`yipd --control <url> --ticket <ticket>`). `yip-ctrl` manages overlay IPAM (IPv4 + IPv6), per-node peer visibility, and resumable revisioned NDJSON delta sync over HTTP/1.1, without ever holding the mesh root CA key (`yip-ca` still issues certificates when configured):
+
+```bash
+# 1. On the controller host: a mesh, a ticket, and the server (behind a TLS proxy)
+yip-ctrl mesh create --db /var/lib/yip-ctrl/ctrl.db --name prod --ipv4-cidr 10.42.0.0/16
+yip-ctrl ticket create --db /var/lib/yip-ctrl/ctrl.db --mesh <mesh_id> --max-uses 10
+yip-ctrl serve --listen 127.0.0.1:8080 --db /var/lib/yip-ctrl/ctrl.db \
+  --admin-token-file /etc/yip-ctrl/admin-token --trusted-proxy 127.0.0.1
+
+# 2. On each node: enrol once, then live-sync peers and routes
+sudo yipd --control https://ctrl.example.net --ticket yip-tkt-... --device yip0 --listen 0.0.0.0:443
+```
+
+- **TLS:** `yipd` speaks plain `http://` only to a loopback controller (or with `--control-insecure`). Put `yip-ctrl` behind Caddy, Nginx or Traefik for `https://`; pin a private CA with `--control-ca <pem>`. Pass `--trusted-proxy` so the controller sees each node's real address.
+- **State:** the identity, certificate and last known map are saved (`/etc/yip/<device>.ctrl` by default), so a restart re-uses the enrolment and comes up on the saved map even while `yip-ctrl` is down.
+- **Endpoints:** peers are told the address each node connects from, with its listen port; set `control_endpoint=ip:port` when that is wrong (port forwards, split horizon).
+- **Trust:** `yipd` checks every peer and route the controller sends: in a CA mesh only addresses a valid certificate grants; otherwise only prefixes inside the mesh pool or `control_accept_routes`. Nothing wider (a default route, or one split into halves) without `control_allow_exit`, and never a prefix over the node's own address.
+
+Killing `yip-ctrl` leaves all existing tunnels and routes running undisturbed; when `yip-ctrl` restarts, nodes reconnect with `?since=<last_rev>` and receive only missed deltas.
 
 ---
 

@@ -50,6 +50,7 @@ zeroize = "1.8"
 
 [dev-dependencies]
 ed25519-dalek = { version = "3", default-features = false }
+yip-ctrl = { path = "../yip-ctrl" }
 yip-verify = { workspace = true }
 yip-crypto = { workspace = true, features = ["testutil"] }
 

@@ -583,6 +583,43 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
     if owns_membership {
         manager.set_threshold_ca_server(config.threshold_ca_server);
         manager.set_cert_path(config.cert_path.clone());
+        if let (Some(url), Some(mesh_id), Some(node_id), Some(sign_priv)) = (
+            config.control_url.clone(),
+            config.control_mesh_id.clone(),
+            config.control_node_id.clone(),
+            config.control_sign_private,
+        ) {
+            let sign_key = ed25519_dalek::SigningKey::from_bytes(&sign_priv);
+            manager.set_ctrl_allow_exit(config.control_allow_exit);
+            manager.set_ctrl_accept_routes(
+                config.control_accept_v4.clone(),
+                config.control_accept_v6.clone(),
+            );
+            manager.set_ctrl_route_device(Some(config.device.clone()));
+            let opts = crate::ctrl_client::CtrlOptions {
+                ca_file: config.control_ca.clone(),
+                insecure: config.control_insecure,
+                listen: Some(config.listen),
+            };
+            match crate::ctrl_client::CtrlSyncClient::start(
+                &url,
+                &opts,
+                mesh_id,
+                node_id,
+                sign_key,
+                crate::ctrl_client::Advertise {
+                    endpoint: config.control_endpoint.clone(),
+                    listen_port: Some(config.listen.port()),
+                },
+                config
+                    .control_state
+                    .as_deref()
+                    .map(crate::ctrl_state::netmap_path),
+            ) {
+                Ok(client) => manager.set_ctrl_sync(Some(client)),
+                Err(e) => eprintln!("yipd: failed to start ctrl sync client: {e}"),
+            }
+        }
     }
     manager.set_listen_port(config.listen.port());
     manager.set_config_path(config.config_path.clone());

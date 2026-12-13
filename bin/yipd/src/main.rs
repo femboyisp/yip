@@ -25,6 +25,7 @@ fn hex_decode_32(hex: &str) -> Result<[u8; 32], String> {
 
 fn print_daemon_usage() {
     println!("Usage: yipd <config-file> [OPTIONS]");
+    println!("       yipd --control <URL> --ticket <TICKET> [CONTROLLER OPTIONS]");
     println!("       yipd <COMMAND> [OPTIONS]");
     println!();
     println!("Commands:");
@@ -46,6 +47,26 @@ fn print_daemon_usage() {
     println!("      --xdp               Enable AF_XDP (XSK) zero-copy kernel bypass");
     println!("      --xdp-ifname <DEV>  Underlay network interface for AF_XDP binding");
     println!("      --xdp-mode <MODE>   XDP driver mode: auto, generic, native, offload");
+    println!();
+    println!("Controller options (yipd --control <URL>; the first start enrols with the ticket,");
+    println!("later starts reuse the saved enrolment and need no ticket or controller):");
+    println!("      --ticket <TICKET>   yip-ctrl enrolment ticket (first start only)");
+    println!(
+        "      --state <PATH>      Where the enrolment is kept (default: /etc/yip/<device>.ctrl)"
+    );
+    println!(
+        "      --control-ca <PEM>  CA bundle to verify an https:// controller (default: system)"
+    );
+    println!("      --control-insecure  Allow plain http:// to a controller that is not loopback");
+    println!(
+        "      --ca-public <HEX>   Pin a yip-ca key (needed for a CA-backed mesh; repeatable)"
+    );
+    println!(
+        "      --endpoint <IP:PORT> Endpoint to advertise (default: as the controller sees it)"
+    );
+    println!("      --allow-exit        Accept default routes (exit nodes) from the controller");
+    println!("      --accept-routes <cidrs> Accept these controller routes outside the mesh pool");
+    println!("      --device <NAME>, --listen <ADDR>, --name <NAME>");
     println!("      --genkey            Generate a fresh X25519 keypair");
     println!("      --addr <HEX-KEY>    Derive self-certifying mesh IPv6 address");
     println!("      --node-id <HEX-KEY> Derive rendezvous node ID");
@@ -1389,6 +1410,18 @@ fn main() -> std::io::Result<()> {
             print_daemon_usage();
             Ok(())
         }
+        Some("--control") => {
+            let url = args.next().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--control requires a controller URL (e.g. https://ctrl.example.com)",
+                )
+            })?;
+            let cli = yipd::ctrl_state::parse_cli_control(url, &mut args)?;
+            let config =
+                yipd::ctrl_state::cli_config(&cli, &yipd::ctrl_client::enroll_with_controller)?;
+            tunnel::run(config)
+        }
         Some("--genkey") => {
             let kp = yip_crypto::generate_keypair();
             let (pq_ek, _) =
@@ -1465,6 +1498,12 @@ fn main() -> std::io::Result<()> {
             if let Some(mode) = overrides.xdp_mode {
                 config.xdp_mode = Some(mode);
             }
+            yipd::ctrl_state::prepare(
+                &mut config,
+                None,
+                false,
+                &yipd::ctrl_client::enroll_with_controller,
+            )?;
             tunnel::run(config)
         }
         None => {

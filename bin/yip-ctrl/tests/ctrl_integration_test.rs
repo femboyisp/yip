@@ -1,0 +1,1178 @@
+//! Integration tests for `yip-ctrl` (#370):
+//! 1. Resumable per-node delta sync & peer-visibility filtering
+//! 2. 1,000 simulated nodes enrolling and syncing concurrently with zero lock errors
+//! 3. `yip-ca` threshold CA handoff (controller never holds CA root signing key)
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ed25519_dalek::{Signer, SigningKey};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use yip_ctrl::http::{serve_http, CtrlServerState};
+use yip_ctrl::presence::PresenceHub;
+use yip_ctrl::store::{now_unix, StoreHandle};
+use yip_proto::ctrl::{
+    ctrl_request_signing_bytes, format_yip_sig_header, CreateMeshRequest, CreateMeshResponse,
+    CreateTicketRequest, CreateTicketResponse, CtrlEnrollRequest, CtrlEnrollResponse,
+    CtrlHeartbeat, CtrlUploadCertRequest, NetmapDelta, UpdateRoutesRequest,
+    UpdateVisibilityRequest,
+};
+
+const ADMIN_TOKEN: &str = "test-admin-secret-token";
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+async fn start_ctrl(db_path: &std::path::Path) -> (SocketAddr, watch::Sender<bool>) {
+    let presence = Arc::new(PresenceHub::new());
+    let store = StoreHandle::open(db_path, presence).expect("open store");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = watch::channel(false);
+    let state = CtrlServerState {
+        enroll_limiter: Arc::new(yip_ctrl::http::EnrollLimiter::new(u32::MAX)),
+        trusted_proxies: Default::default(),
+        store,
+        admin_token: Arc::new(ADMIN_TOKEN.to_string()),
+    };
+    tokio::spawn(async move {
+        let _ = serve_http(listener, state, rx).await;
+    });
+    (addr, tx)
+}
+
+async fn http_json(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    auth_header: Option<&str>,
+    body: &str,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let mut req = format!(
+        "{method} {target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(auth) = auth_header {
+        req.push_str(&format!("Authorization: {auth}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).await.unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut content_len = 0usize;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut buf = vec![0u8; content_len];
+    reader.read_exact(&mut buf).await.unwrap();
+    (status, String::from_utf8(buf).unwrap())
+}
+
+fn sign_node_auth(
+    node_id: &str,
+    sk: &SigningKey,
+    method: &str,
+    target: &str,
+    nonce: &str,
+    body: &[u8],
+) -> String {
+    let ts = now_unix();
+    let msg = ctrl_request_signing_bytes(method, target, ts, nonce, body);
+    let sig = sk.sign(&msg).to_bytes();
+    format_yip_sig_header(node_id, ts, nonce, &sig)
+}
+
+async fn read_first_sync_delta(
+    addr: SocketAddr,
+    mesh_id: &str,
+    node_id: &str,
+    sk: &SigningKey,
+    since_rev: u64,
+    nonce: &str,
+) -> NetmapDelta {
+    let target = format!("/v1/meshes/{mesh_id}/sync?since={since_rev}");
+    let auth = sign_node_auth(node_id, sk, "GET", &target, nonce, b"");
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth}\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).await.unwrap();
+    assert!(
+        status_line.contains("200"),
+        "expected 200 OK on sync, got {status_line}"
+    );
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        if line.trim_end_matches(['\r', '\n']).is_empty() {
+            break;
+        }
+    }
+    // Read one chunked NDJSON frame: `<hex-len>\r\n<json>\n\r\n`
+    let mut size_line = String::new();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut size_line))
+        .await
+        .expect("timed out waiting for sync delta")
+        .unwrap();
+    let chunk_len = usize::from_str_radix(size_line.trim(), 16).unwrap();
+    let mut chunk_buf = vec![0u8; chunk_len];
+    reader.read_exact(&mut chunk_buf).await.unwrap();
+    serde_json::from_slice(&chunk_buf).unwrap()
+}
+
+#[tokio::test]
+async fn resumable_delta_sync_and_visibility_filtering() {
+    let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+
+    // 1. Create mesh with IPv4 pool.
+    let (st, body) = http_json(
+        addr,
+        "POST",
+        "/v1/admin/meshes",
+        Some(&bearer),
+        &serde_json::to_string(&CreateMeshRequest {
+            name: "test-mesh".into(),
+            ipv4_cidr: Some("10.42.0.0/16".into()),
+            ipv6_cidr: None,
+            ca_addr: None,
+            ca_pubkeys: Vec::new(),
+            allow_all: true,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 201, "{body}");
+    let mesh: CreateMeshResponse = serde_json::from_str(&body).unwrap();
+
+    // 2. Create multi-use ticket.
+    let (st, body) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/admin/meshes/{}/tickets", mesh.mesh_id),
+        Some(&bearer),
+        &serde_json::to_string(&CreateTicketRequest {
+            max_uses: 10,
+            ttl_secs: 3_600,
+            bootstrap_token_hex: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 201, "{body}");
+    let ticket: CreateTicketResponse = serde_json::from_str(&body).unwrap();
+
+    // 3. Enrol nodes A, B, C.
+    let enroll = |seed: u8, name: &str| {
+        let tkt = ticket.ticket.clone();
+        let name = name.to_string();
+        async move {
+            let sk = SigningKey::from_bytes(&[seed; 32]);
+            let pk = [seed.wrapping_add(100); 32];
+            let req = CtrlEnrollRequest {
+                listen_port: None,
+                ticket: tkt,
+                public_key: hex_encode(&pk),
+                sign_pubkey: hex_encode(&sk.verifying_key().to_bytes()),
+                pq_public_key: None,
+                endpoint: Some(format!("198.51.100.{seed}:443")),
+                name: Some(name),
+            };
+            let (st, b) = http_json(
+                addr,
+                "POST",
+                "/v1/enroll",
+                None,
+                &serde_json::to_string(&req).unwrap(),
+            )
+            .await;
+            assert_eq!(st, 200, "{b}");
+            let resp: CtrlEnrollResponse = serde_json::from_str(&b).unwrap();
+            (sk, hex_encode(&pk), resp)
+        }
+    };
+
+    let (sk_a, _pk_a, node_a) = enroll(1, "node-a").await;
+    let (_sk_b, pk_b, node_b) = enroll(2, "node-b").await;
+    let (_sk_c, pk_c, node_c) = enroll(3, "node-c").await;
+
+    // Initial full snapshot for Node A sees B and C (not itself).
+    let snap = read_first_sync_delta(addr, &mesh.mesh_id, &node_a.node_id, &sk_a, 0, "n1").await;
+    assert!(snap.full_snapshot);
+    assert_eq!(snap.upsert_peers.len(), 2);
+    let rev_after_abc = snap.rev;
+
+    // 4. Node A disconnects; while away, update B's routes, enrol D, and delete C.
+    let (st, _) = http_json(
+        addr,
+        "PUT",
+        &format!(
+            "/v1/admin/meshes/{}/nodes/{}/routes",
+            mesh.mesh_id, node_b.node_id
+        ),
+        Some(&bearer),
+        &serde_json::to_string(&UpdateRoutesRequest {
+            routes_v4: vec!["192.168.50.0/24".into()],
+            routes_v6: vec!["fdcd:edcb:d76f::/64".into()],
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let (_sk_d, pk_d, _node_d) = enroll(4, "node-d").await;
+
+    let (st, _) = http_json(
+        addr,
+        "DELETE",
+        &format!("/v1/admin/meshes/{}/nodes/{}", mesh.mesh_id, node_c.node_id),
+        Some(&bearer),
+        "",
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // 5. Node A reconnects with `since=rev_after_abc`: receives ONLY incremental delta!
+    let delta = read_first_sync_delta(
+        addr,
+        &mesh.mesh_id,
+        &node_a.node_id,
+        &sk_a,
+        rev_after_abc,
+        "n2",
+    )
+    .await;
+    assert!(
+        !delta.full_snapshot,
+        "resumed sync must send incremental delta"
+    );
+    assert!(delta.rev > rev_after_abc);
+    let upserted_pks: Vec<&str> = delta
+        .upsert_peers
+        .iter()
+        .map(|p| p.public_key.as_str())
+        .collect();
+    assert!(upserted_pks.contains(&pk_b.as_str()));
+    assert!(upserted_pks.contains(&pk_d.as_str()));
+    assert_eq!(delta.remove_peers, vec![pk_c]);
+    let peer_b = delta
+        .upsert_peers
+        .iter()
+        .find(|p| p.public_key == pk_b)
+        .unwrap();
+    assert_eq!(peer_b.routes_v4, vec!["192.168.50.0/24"]);
+    assert_eq!(peer_b.routes_v6, vec!["fdcd:edcb:d76f::/64"]);
+
+    // 6. Heartbeat updates in-memory presence without touching SQLite.
+    let hb_target = format!("/v1/meshes/{}/heartbeat", mesh.mesh_id);
+    let hb_body = serde_json::to_string(&CtrlHeartbeat {
+        listen_port: None,
+        endpoint: Some("203.0.113.10:443".into()),
+    })
+    .unwrap();
+    let hb_auth = sign_node_auth(
+        &node_a.node_id,
+        &sk_a,
+        "POST",
+        &hb_target,
+        "hb1",
+        hb_body.as_bytes(),
+    );
+    let (st, _) = http_json(addr, "POST", &hb_target, Some(&hb_auth), &hb_body).await;
+    assert_eq!(st, 200);
+    // Replaying the same nonce must be rejected (401).
+    let (st_replay, _) = http_json(addr, "POST", &hb_target, Some(&hb_auth), &hb_body).await;
+    assert_eq!(st_replay, 401);
+
+    // 7. Visibility filtering: restrict A to see ONLY B (hiding D).
+    let (st, _) = http_json(
+        addr,
+        "PUT",
+        &format!("/v1/admin/meshes/{}/visibility", mesh.mesh_id),
+        Some(&bearer),
+        &serde_json::to_string(&UpdateVisibilityRequest {
+            allow_all: false,
+            pairs: vec![(node_a.node_id.clone(), node_b.node_id.clone())],
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let filtered =
+        read_first_sync_delta(addr, &mesh.mesh_id, &node_a.node_id, &sk_a, delta.rev, "n3").await;
+    assert!(
+        filtered.full_snapshot,
+        "visibility change emits filtered snapshot"
+    );
+    assert_eq!(filtered.upsert_peers.len(), 1);
+    assert_eq!(filtered.upsert_peers[0].public_key, pk_b);
+
+    let _ = shutdown.send(true);
+}
+
+#[tokio::test]
+async fn thousand_nodes_enroll_and_sync_without_lock_errors() {
+    let dir = std::env::temp_dir().join(format!("yip-ctrl-1000-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("ctrl.db");
+
+    let (addr, shutdown) = start_ctrl(&db_path).await;
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+
+    let (st, body) = http_json(
+        addr,
+        "POST",
+        "/v1/admin/meshes",
+        Some(&bearer),
+        &serde_json::to_string(&CreateMeshRequest {
+            name: "scale-1000".into(),
+            ipv4_cidr: Some("10.100.0.0/16".into()),
+            ipv6_cidr: None,
+            ca_addr: None,
+            ca_pubkeys: Vec::new(),
+            allow_all: true,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let mesh: CreateMeshResponse = serde_json::from_str(&body).unwrap();
+
+    let (st, body) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/admin/meshes/{}/tickets", mesh.mesh_id),
+        Some(&bearer),
+        &serde_json::to_string(&CreateTicketRequest {
+            max_uses: 1_000,
+            ttl_secs: 3_600,
+            bootstrap_token_hex: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let ticket: CreateTicketResponse = serde_json::from_str(&body).unwrap();
+
+    // Enrol 1,000 simulated nodes concurrently (bounded to 64 in-flight TCP connections
+    // at a time so we don't hit per-process fd limits while stressing the single writer).
+    let sem = Arc::new(tokio::sync::Semaphore::new(64));
+    let mut handles = Vec::with_capacity(1_000);
+    for i in 0u32..1_000 {
+        let permit = Arc::clone(&sem).acquire_owned().await.unwrap();
+        let tkt = ticket.ticket.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            let mut seed = [0u8; 32];
+            seed[0..4].copy_from_slice(&i.to_le_bytes());
+            let sk = SigningKey::from_bytes(&seed);
+            let mut pk = [0u8; 32];
+            pk[0..4].copy_from_slice(&(i + 10_000).to_le_bytes());
+            let req = CtrlEnrollRequest {
+                listen_port: None,
+                ticket: tkt,
+                public_key: hex_encode(&pk),
+                sign_pubkey: hex_encode(&sk.verifying_key().to_bytes()),
+                pq_public_key: None,
+                endpoint: None,
+                name: Some(format!("node-{i}")),
+            };
+            let (st, b) = http_json(
+                addr,
+                "POST",
+                "/v1/enroll",
+                None,
+                &serde_json::to_string(&req).unwrap(),
+            )
+            .await;
+            assert_eq!(st, 200, "node {i} enroll failed: {b}");
+            let resp: CtrlEnrollResponse = serde_json::from_str(&b).unwrap();
+            (sk, resp)
+        }));
+    }
+
+    let mut enrolled = Vec::with_capacity(1_000);
+    let mut seen_ips = std::collections::HashSet::with_capacity(1_000);
+    for h in handles {
+        let (sk, resp) = h.await.unwrap();
+        assert!(
+            seen_ips.insert(resp.ipv4.clone().unwrap()),
+            "duplicate IPv4 lease allocated"
+        );
+        enrolled.push((sk, resp));
+    }
+    assert_eq!(enrolled.len(), 1_000);
+
+    // Spot-check 32 concurrent resumable /sync streams at once: each receives 999 peers at rev 1000.
+    let mut sync_handles = Vec::with_capacity(32);
+    for (idx, (sk, n)) in enrolled.iter().take(32).enumerate() {
+        let sk = sk.clone();
+        let node_id = n.node_id.clone();
+        let mesh_id = mesh.mesh_id.clone();
+        sync_handles.push(tokio::spawn(async move {
+            let snap =
+                read_first_sync_delta(addr, &mesh_id, &node_id, &sk, 0, &format!("sync{idx}"))
+                    .await;
+            assert_eq!(snap.rev, 1_000);
+            assert_eq!(snap.upsert_peers.len(), 999);
+        }));
+    }
+    for h in sync_handles {
+        h.await.unwrap();
+    }
+
+    let _ = shutdown.send(true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn yip_ca_handoff_verifies_cert_without_ctrl_holding_ca_key() {
+    use yip_ca::enroll::{enroll_node_for_ca, CertRequest, EnrollAuth};
+    use yip_ca::policy::BootstrapToken;
+    use yip_ca::serve::{run_coordinator, run_signer};
+    use yip_ca::signer_daemon::SignerPolicy;
+    use yip_ca::threshold::dealer_generate;
+
+    // 1. Start a real 2-of-3 FROST threshold CA.
+    let (pubkey_pkg, key_pkgs) = dealer_generate(2, 3).unwrap();
+    let ca_pub: [u8; 32] = pubkey_pkg
+        .verifying_key()
+        .serialize()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let admin_sk = SigningKey::from_bytes(&[0x55; 32]);
+    let policy = SignerPolicy {
+        admin_provisioning_pubkey: Some(admin_sk.verifying_key()),
+        ..SignerPolicy::default()
+    };
+    let ca_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ca_addr = ca_listener.local_addr().unwrap();
+    let coord_pk = pubkey_pkg.clone();
+    let coord_pol = policy.clone();
+    tokio::spawn(async move {
+        let _ = run_coordinator(ca_listener, 2, coord_pk, coord_pol).await;
+    });
+    for kp in key_pkgs.values().take(2).cloned() {
+        let spk = pubkey_pkg.clone();
+        let spol = policy.clone();
+        tokio::spawn(async move {
+            let _ = run_signer(ca_addr, kp, spk, spol).await;
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 2. Start yip-ctrl (it ONLY receives `ca_pub` — NEVER the CA signing shares!).
+    let (ctrl_addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+    let (st, body) = http_json(
+        ctrl_addr,
+        "POST",
+        "/v1/admin/meshes",
+        Some(&bearer),
+        &serde_json::to_string(&CreateMeshRequest {
+            name: "ca-mesh".into(),
+            ipv4_cidr: Some("10.77.0.0/24".into()),
+            ipv6_cidr: None,
+            ca_addr: Some(ca_addr.to_string()),
+            ca_pubkeys: vec![hex_encode(&ca_pub)],
+            allow_all: true,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let mesh: CreateMeshResponse = serde_json::from_str(&body).unwrap();
+    let net_id: [u8; 16] = (0..16)
+        .map(|i| u8::from_str_radix(&mesh.mesh_id[i * 2..i * 2 + 2], 16).unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+
+    // 3. Issue a yip-ca bootstrap token and attach it to a yip-ctrl ticket.
+    let node_sk = SigningKey::from_bytes(&[0x77; 32]);
+    let node_pk = [0x88; 32];
+    let mut bs_token = BootstrapToken {
+        token_id: [0x11; 16],
+        network_id: net_id,
+        node_id: node_pk,
+        node_sign_pubkey: node_sk.verifying_key().to_bytes(),
+        node_ipv4: None,
+        not_after_unix: now_unix() + 600,
+        admin_signature: [0u8; 64],
+    };
+    bs_token.admin_signature = admin_sk.sign(&bs_token.signing_bytes()).to_bytes();
+    let bs_hex = hex_encode(serde_json::to_string(&bs_token).unwrap().as_bytes());
+
+    let (st, body) = http_json(
+        ctrl_addr,
+        "POST",
+        &format!("/v1/admin/meshes/{}/tickets", mesh.mesh_id),
+        Some(&bearer),
+        &serde_json::to_string(&CreateTicketRequest {
+            max_uses: 1,
+            ttl_secs: 600,
+            bootstrap_token_hex: Some(bs_hex),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let ticket: CreateTicketResponse = serde_json::from_str(&body).unwrap();
+
+    // 4. Node enrols with yip-ctrl -> receives ca_addr + ca_pubkeys + bootstrap_token_hex.
+    let (st, body) = http_json(
+        ctrl_addr,
+        "POST",
+        "/v1/enroll",
+        None,
+        &serde_json::to_string(&CtrlEnrollRequest {
+            listen_port: None,
+            ticket: ticket.ticket,
+            public_key: hex_encode(&node_pk),
+            sign_pubkey: hex_encode(&node_sk.verifying_key().to_bytes()),
+            pq_public_key: None,
+            endpoint: None,
+            name: Some("ca-node".into()),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let enrolled: CtrlEnrollResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        enrolled.ca_addr.as_deref(),
+        Some(ca_addr.to_string().as_str())
+    );
+
+    // 5. Node obtains its FROST-signed Cert directly from yip-ca and uploads it to yip-ctrl.
+    let cert = enroll_node_for_ca(
+        ca_addr,
+        &node_sk,
+        CertRequest {
+            member_pubkey: node_pk,
+            network_id: net_id,
+            tags: Vec::new(),
+            ttl_secs: 3_600,
+        },
+        EnrollAuth::Token(bs_token),
+        &[ca_pub],
+    )
+    .await
+    .expect("yip-ca FROST enroll");
+
+    let mut cert_bytes = Vec::new();
+    cert.encode(&mut cert_bytes);
+    let upload_body = serde_json::to_string(&CtrlUploadCertRequest {
+        cert_hex: hex_encode(&cert_bytes),
+    })
+    .unwrap();
+    let target = format!("/v1/meshes/{}/cert", mesh.mesh_id);
+    let auth = sign_node_auth(
+        &enrolled.node_id,
+        &node_sk,
+        "POST",
+        &target,
+        "cert1",
+        upload_body.as_bytes(),
+    );
+    let (st, body) = http_json(ctrl_addr, "POST", &target, Some(&auth), &upload_body).await;
+    assert_eq!(st, 200, "valid yip-ca cert must be accepted: {body}");
+
+    // 6. Forged cert signed by a rogue key must be rejected (401).
+    let mut forged = cert.clone();
+    forged.ca_sig = [0x99; 64];
+    let mut forged_bytes = Vec::new();
+    forged.encode(&mut forged_bytes);
+    let bad_body = serde_json::to_string(&CtrlUploadCertRequest {
+        cert_hex: hex_encode(&forged_bytes),
+    })
+    .unwrap();
+    let bad_auth = sign_node_auth(
+        &enrolled.node_id,
+        &node_sk,
+        "POST",
+        &target,
+        "cert2",
+        bad_body.as_bytes(),
+    );
+    let (st_bad, _) = http_json(ctrl_addr, "POST", &target, Some(&bad_auth), &bad_body).await;
+    assert_eq!(st_bad, 401, "forged cert must be rejected");
+
+    let _ = shutdown.send(true);
+}
+
+#[tokio::test]
+async fn security_and_edge_case_regressions() {
+    let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+
+    // 1. Admin auth negative checks: missing header -> 401, wrong token -> 403.
+    let (st, _) = http_json(addr, "POST", "/v1/admin/meshes", None, "{}").await;
+    assert_eq!(st, 401);
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/v1/admin/meshes",
+        Some("Bearer wrong-token"),
+        "{}",
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    // 2. Oversized header without '\n' must return 431 without OOMing.
+    {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let big = vec![b'A'; 70 * 1024];
+        let _ = stream.write_all(&big).await;
+        let _ = stream.flush().await;
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut status_line))
+            .await
+            .expect("431 timeout")
+            .unwrap();
+        assert!(
+            status_line.contains("431"),
+            "expected 431 for oversized header without newline, got: {status_line}"
+        );
+    }
+
+    // 3. Create restricted (allow_all = false) mesh + single-use ticket.
+    let (st, body) = http_json(
+        addr,
+        "POST",
+        "/v1/admin/meshes",
+        Some(&bearer),
+        &serde_json::to_string(&CreateMeshRequest {
+            name: "restricted".into(),
+            ipv4_cidr: Some("10.90.0.0/24".into()),
+            ipv6_cidr: None,
+            ca_addr: None,
+            ca_pubkeys: Vec::new(),
+            allow_all: false,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let mesh: CreateMeshResponse = serde_json::from_str(&body).unwrap();
+
+    let (st, body) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/admin/meshes/{}/tickets", mesh.mesh_id),
+        Some(&bearer),
+        &serde_json::to_string(&CreateTicketRequest {
+            max_uses: 1,
+            ttl_secs: 600,
+            bootstrap_token_hex: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let one_shot: CreateTicketResponse = serde_json::from_str(&body).unwrap();
+
+    // 4. Node A enrols; idempotent retry with same sign_pubkey succeeds even though max_uses == 1;
+    //    impersonation with different sign_pubkey returns 409; different node hits 401 exhausted.
+    let sk_a = SigningKey::from_bytes(&[0x11; 32]);
+    let pk_a = [0xA1; 32];
+    let enroll_a = CtrlEnrollRequest {
+        listen_port: None,
+        ticket: one_shot.ticket.clone(),
+        public_key: hex_encode(&pk_a),
+        sign_pubkey: hex_encode(&sk_a.verifying_key().to_bytes()),
+        pq_public_key: None,
+        endpoint: Some("198.51.100.1:443".into()),
+        name: Some("a".into()),
+    };
+    let (st, body) = http_json(
+        addr,
+        "POST",
+        "/v1/enroll",
+        None,
+        &serde_json::to_string(&enroll_a).unwrap(),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let node_a: CtrlEnrollResponse = serde_json::from_str(&body).unwrap();
+
+    // Idempotent retry with the same sign_pubkey succeeds.
+    let (st_retry, _) = http_json(
+        addr,
+        "POST",
+        "/v1/enroll",
+        None,
+        &serde_json::to_string(&enroll_a).unwrap(),
+    )
+    .await;
+    assert_eq!(st_retry, 200, "idempotent retry must succeed");
+
+    // Re-enrollment with a DIFFERENT sign_pubkey must be rejected (409 Conflict).
+    let rogue_sk = SigningKey::from_bytes(&[0x99; 32]);
+    let hijack = CtrlEnrollRequest {
+        listen_port: None,
+        sign_pubkey: hex_encode(&rogue_sk.verifying_key().to_bytes()),
+        ..enroll_a.clone()
+    };
+    let (st_hijack, _) = http_json(
+        addr,
+        "POST",
+        "/v1/enroll",
+        None,
+        &serde_json::to_string(&hijack).unwrap(),
+    )
+    .await;
+    assert_eq!(st_hijack, 409, "sign_pubkey mismatch must return 409");
+
+    // Different node using the exhausted one-shot ticket must be rejected (401).
+    let sk_b = SigningKey::from_bytes(&[0x22; 32]);
+    let pk_b = [0xB2; 32];
+    let (st_exhausted, _) = http_json(
+        addr,
+        "POST",
+        "/v1/enroll",
+        None,
+        &serde_json::to_string(&CtrlEnrollRequest {
+            listen_port: None,
+            ticket: one_shot.ticket.clone(),
+            public_key: hex_encode(&pk_b),
+            sign_pubkey: hex_encode(&sk_b.verifying_key().to_bytes()),
+            pq_public_key: None,
+            endpoint: None,
+            name: Some("b".into()),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st_exhausted, 401, "exhausted ticket must return 401");
+
+    // Enrol Node B with a fresh ticket and allow A <-> B visibility.
+    let (_, tb) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/admin/meshes/{}/tickets", mesh.mesh_id),
+        Some(&bearer),
+        &serde_json::to_string(&CreateTicketRequest {
+            max_uses: 2,
+            ttl_secs: 600,
+            bootstrap_token_hex: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    let ticket_b: CreateTicketResponse = serde_json::from_str(&tb).unwrap();
+    let (st, bb) = http_json(
+        addr,
+        "POST",
+        "/v1/enroll",
+        None,
+        &serde_json::to_string(&CtrlEnrollRequest {
+            listen_port: None,
+            ticket: ticket_b.ticket,
+            public_key: hex_encode(&pk_b),
+            sign_pubkey: hex_encode(&sk_b.verifying_key().to_bytes()),
+            pq_public_key: None,
+            endpoint: Some("198.51.100.2:443".into()),
+            name: Some("b".into()),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let node_b: CtrlEnrollResponse = serde_json::from_str(&bb).unwrap();
+
+    let (st, _) = http_json(
+        addr,
+        "PUT",
+        &format!("/v1/admin/meshes/{}/visibility", mesh.mesh_id),
+        Some(&bearer),
+        &serde_json::to_string(&UpdateVisibilityRequest {
+            allow_all: false,
+            pairs: vec![(node_a.node_id.clone(), node_b.node_id.clone())],
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // 5. Negative YipSig checks: stale timestamp (> 300s skew) -> 401, bad signature -> 401,
+    //    and malformed `?since=abc` -> 400.
+    let sync_target = format!("/v1/meshes/{}/sync?since=0", mesh.mesh_id);
+    let stale_ts = now_unix().saturating_sub(600);
+    let stale_msg = ctrl_request_signing_bytes("GET", &sync_target, stale_ts, "stale1", b"");
+    let stale_sig = sk_a.sign(&stale_msg).to_bytes();
+    let stale_auth = format_yip_sig_header(&node_a.node_id, stale_ts, "stale1", &stale_sig);
+    let (st, _) = http_json(addr, "GET", &sync_target, Some(&stale_auth), "").await;
+    assert_eq!(st, 401, "stale YipSig must be rejected");
+
+    let bad_sig_auth = format_yip_sig_header(&node_a.node_id, now_unix(), "badsig1", &[0u8; 64]);
+    let (st, _) = http_json(addr, "GET", &sync_target, Some(&bad_sig_auth), "").await;
+    assert_eq!(st, 401, "bad Ed25519 signature must be rejected");
+
+    let bad_since = format!("/v1/meshes/{}/sync?since=notanumber", mesh.mesh_id);
+    let bad_since_auth = sign_node_auth(&node_a.node_id, &sk_a, "GET", &bad_since, "bs1", b"");
+    let (st, _) = http_json(addr, "GET", &bad_since, Some(&bad_since_auth), "").await;
+    assert_eq!(st, 400, "malformed since query must return 400");
+
+    // 6. Future `since` revision (`since > current_rev`) must send `full_snapshot: true`.
+    let future_snap =
+        read_first_sync_delta(addr, &mesh.mesh_id, &node_a.node_id, &sk_a, 999_999, "fut1").await;
+    assert!(
+        future_snap.full_snapshot,
+        "since > current_rev must trigger full_snapshot"
+    );
+
+    // 7. Live heartbeat endpoint update is pushed immediately over an open /sync stream.
+    let open_target = format!("/v1/meshes/{}/sync?since=0", mesh.mesh_id);
+    let open_auth = sign_node_auth(&node_a.node_id, &sk_a, "GET", &open_target, "live1", b"");
+    let mut live_stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET {open_target} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {open_auth}\r\n\r\n"
+    );
+    live_stream.write_all(req.as_bytes()).await.unwrap();
+    live_stream.flush().await.unwrap();
+    let mut reader = BufReader::new(live_stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(line.contains("200"));
+    loop {
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        if line.trim_end_matches(['\r', '\n']).is_empty() {
+            break;
+        }
+    }
+    // Consume initial snapshot chunk.
+    let mut sz = String::new();
+    reader.read_line(&mut sz).await.unwrap();
+    let len = usize::from_str_radix(sz.trim(), 16).unwrap();
+    let mut buf = vec![0u8; len + 2];
+    reader.read_exact(&mut buf).await.unwrap();
+
+    // Node B sends a heartbeat with a new roaming endpoint.
+    let hb_target = format!("/v1/meshes/{}/heartbeat", mesh.mesh_id);
+    let hb_body = serde_json::to_string(&CtrlHeartbeat {
+        listen_port: None,
+        endpoint: Some("203.0.113.77:51820".into()),
+    })
+    .unwrap();
+    let hb_auth = sign_node_auth(
+        &node_b.node_id,
+        &sk_b,
+        "POST",
+        &hb_target,
+        "roam1",
+        hb_body.as_bytes(),
+    );
+    let (st, _) = http_json(addr, "POST", &hb_target, Some(&hb_auth), &hb_body).await;
+    assert_eq!(st, 200);
+
+    // Node A's open /sync stream must immediately receive the presence endpoint delta!
+    sz.clear();
+    tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut sz))
+        .await
+        .expect("timed out waiting for live heartbeat endpoint delta")
+        .unwrap();
+    let len2 = usize::from_str_radix(sz.trim(), 16).unwrap();
+    let mut buf2 = vec![0u8; len2];
+    reader.read_exact(&mut buf2).await.unwrap();
+    let ep_delta: NetmapDelta = serde_json::from_slice(&buf2).unwrap();
+    assert_eq!(ep_delta.upsert_peers.len(), 1);
+    assert_eq!(
+        ep_delta.upsert_peers[0].endpoint.as_deref(),
+        Some("203.0.113.77:51820")
+    );
+    drop(reader);
+
+    // 8. Deleting Node B in an `allow_all = false` mesh must still deliver B's pubkey in remove_peers.
+    let rev_before_del = future_snap.rev;
+    let (st, _) = http_json(
+        addr,
+        "DELETE",
+        &format!("/v1/admin/meshes/{}/nodes/{}", mesh.mesh_id, node_b.node_id),
+        Some(&bearer),
+        "",
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let del_delta = read_first_sync_delta(
+        addr,
+        &mesh.mesh_id,
+        &node_a.node_id,
+        &sk_a,
+        rev_before_del,
+        "del1",
+    )
+    .await;
+    assert!(
+        del_delta.remove_peers.contains(&hex_encode(&pk_b)),
+        "revoked peer in allow_all=false mesh must appear in remove_peers: {del_delta:?}"
+    );
+
+    let _ = shutdown.send(true);
+}
+
+/// Creates a mesh and a 10-use ticket; returns (mesh_id, ticket).
+async fn mesh_and_ticket(addr: SocketAddr, allow_all: bool) -> (String, String) {
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+    let (st, body) = http_json(
+        addr,
+        "POST",
+        "/v1/admin/meshes",
+        Some(&bearer),
+        &serde_json::to_string(&CreateMeshRequest {
+            name: "m".into(),
+            ipv4_cidr: Some("10.42.0.0/16".into()),
+            ipv6_cidr: None,
+            ca_addr: None,
+            ca_pubkeys: Vec::new(),
+            allow_all,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 201, "{body}");
+    let mesh: CreateMeshResponse = serde_json::from_str(&body).unwrap();
+    let (st, body) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/admin/meshes/{}/tickets", mesh.mesh_id),
+        Some(&bearer),
+        &serde_json::to_string(&CreateTicketRequest {
+            max_uses: 10,
+            ttl_secs: 3_600,
+            bootstrap_token_hex: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 201, "{body}");
+    let ticket: CreateTicketResponse = serde_json::from_str(&body).unwrap();
+    (mesh.mesh_id, ticket.ticket)
+}
+
+async fn enroll_raw(
+    addr: SocketAddr,
+    ticket: &str,
+    seed: u8,
+    endpoint: Option<String>,
+    listen_port: Option<u16>,
+) -> CtrlEnrollResponse {
+    let sk = SigningKey::from_bytes(&[seed; 32]);
+    let (st, body) = http_json(
+        addr,
+        "POST",
+        "/v1/enroll",
+        None,
+        &serde_json::to_string(&CtrlEnrollRequest {
+            listen_port,
+            ticket: ticket.into(),
+            public_key: hex_encode(&[seed.wrapping_add(100); 32]),
+            sign_pubkey: hex_encode(&sk.verifying_key().to_bytes()),
+            pq_public_key: None,
+            endpoint,
+            name: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+#[tokio::test]
+async fn a_node_without_a_stated_endpoint_is_reached_where_it_connected_from() {
+    let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
+    let (mesh_id, ticket) = mesh_and_ticket(addr, true).await;
+    let _a = enroll_raw(addr, &ticket, 61, None, Some(41010)).await;
+    let b = enroll_raw(addr, &ticket, 62, None, None).await;
+    let sk_b = SigningKey::from_bytes(&[62; 32]);
+    let delta = read_first_sync_delta(addr, &mesh_id, &b.node_id, &sk_b, 0, "n-observed").await;
+    let a_pk = hex_encode(&[161; 32]);
+    let a = delta
+        .upsert_peers
+        .iter()
+        .find(|p| p.public_key == a_pk)
+        .expect("B learns A");
+    assert_eq!(a.endpoint.as_deref(), Some("127.0.0.1:41010"));
+    let _ = shutdown.send(true);
+}
+
+async fn sync_status(
+    addr: SocketAddr,
+    mesh_id: &str,
+    node_id: &str,
+    sk: &SigningKey,
+    nonce: &str,
+) -> u16 {
+    let target = format!("/v1/meshes/{mesh_id}/sync?since=0");
+    let auth = sign_node_auth(node_id, sk, "GET", &target, nonce, b"");
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth}\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).await.unwrap();
+    status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_removed_node_reaches_viewers_under_restricted_visibility() {
+    let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+    let (mesh_id, ticket) = mesh_and_ticket(addr, false).await;
+    let a = enroll_raw(addr, &ticket, 71, None, Some(1)).await;
+    let b = enroll_raw(addr, &ticket, 72, None, Some(1)).await;
+    let (st, body) = http_json(
+        addr,
+        "PUT",
+        &format!("/v1/admin/meshes/{mesh_id}/visibility"),
+        Some(&bearer),
+        &serde_json::to_string(&UpdateVisibilityRequest {
+            allow_all: false,
+            pairs: vec![(b.node_id.clone(), a.node_id.clone())],
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let sk_b = SigningKey::from_bytes(&[72; 32]);
+    let a_pk = hex_encode(&[171; 32]);
+    let first = read_first_sync_delta(addr, &mesh_id, &b.node_id, &sk_b, 0, "rv-1").await;
+    assert!(first.upsert_peers.iter().any(|p| p.public_key == a_pk));
+
+    // Removing A deletes its visibility rows; B must still be told.
+    let (st, body) = http_json(
+        addr,
+        "DELETE",
+        &format!("/v1/admin/meshes/{mesh_id}/nodes/{}", a.node_id),
+        Some(&bearer),
+        "",
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let next = read_first_sync_delta(addr, &mesh_id, &b.node_id, &sk_b, first.rev, "rv-2").await;
+    assert!(!next.full_snapshot);
+    assert_eq!(next.remove_peers, vec![a_pk]);
+
+    // And A, removed, can no longer sync.
+    let sk_a = SigningKey::from_bytes(&[71; 32]);
+    assert_eq!(
+        sync_status(addr, &mesh_id, &a.node_id, &sk_a, "rv-3").await,
+        401
+    );
+    let _ = shutdown.send(true);
+}
+
+#[tokio::test]
+async fn requests_without_the_right_credentials_are_refused() {
+    let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
+    let (mesh1, ticket1) = mesh_and_ticket(addr, true).await;
+    let (mesh2, _) = mesh_and_ticket(addr, true).await;
+    let n = enroll_raw(addr, &ticket1, 81, None, Some(1)).await;
+    let sk = SigningKey::from_bytes(&[81; 32]);
+
+    // A node of one mesh cannot read another's map.
+    assert_ne!(
+        sync_status(addr, &mesh2, &n.node_id, &sk, "na-1").await,
+        200
+    );
+    // Nor sign as another node.
+    let other = SigningKey::from_bytes(&[82; 32]);
+    assert_eq!(
+        sync_status(addr, &mesh1, &n.node_id, &other, "na-2").await,
+        401
+    );
+
+    // Admin endpoints need the exact token.
+    for auth in [
+        None,
+        Some("Bearer wrong-token-wrong-token"),
+        Some("Basic eA=="),
+    ] {
+        let (st, _) = http_json(
+            addr,
+            "GET",
+            &format!("/v1/admin/meshes/{mesh1}/nodes"),
+            auth,
+            "",
+        )
+        .await;
+        assert!(st == 401 || st == 403, "{auth:?}: {st}");
+    }
+
+    // An unknown ticket enrols nobody.
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/v1/enroll",
+        None,
+        &serde_json::to_string(&CtrlEnrollRequest {
+            listen_port: None,
+            ticket: "yip-tkt-not-a-real-ticket".into(),
+            public_key: hex_encode(&[1; 32]),
+            sign_pubkey: hex_encode(&SigningKey::from_bytes(&[83; 32]).verifying_key().to_bytes()),
+            pq_public_key: None,
+            endpoint: None,
+            name: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 401);
+
+    // A body over the limit is refused before it is read.
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"POST /v1/enroll HTTP/1.1\r\nHost: x\r\nContent-Length: 2000000\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).await.unwrap();
+    assert!(status_line.contains("413"), "{status_line}");
+    let _ = shutdown.send(true);
+}
