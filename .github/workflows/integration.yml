@@ -57,7 +57,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install BoringSSL build deps (cmake + libclang)
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config jq
       - uses: actions/cache@v4
         with:
@@ -173,7 +173,7 @@ jobs:
         # list iproute2/iputils-ping as Recommends. That is not a dependency, and
         # it stopped resolving: run 277 logs "Setting up iproute2"; run 290 — same
         # apt line, one day later — does not.
-        run: sudo apt-get update && sudo apt-get install -y iproute2 iputils-ping iperf3 wireguard-tools openvpn jq
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y iproute2 iputils-ping iperf3 wireguard-tools openvpn jq
       - name: Load wireguard kernel module
         run: |
           sudo modprobe wireguard || echo "[note] wireguard module unavailable; WG column will be skipped"
@@ -265,7 +265,7 @@ jobs:
       - run: chmod +x target/release/yipd target/debug/yipd target/debug/yip-rendezvous target/debug/yip-ca target/ci-bins/tunnel_netns target/ci-bins/control_protocol_test
       - name: Install netns tooling and tshark
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3 tcpdump iptables tshark
       - name: Run yipd netns tunnel tests under sudo (poll + pipeline + mimicry)
         run: |
@@ -317,7 +317,7 @@ jobs:
       - run: chmod +x target/release/yipd target/debug/yipd target/debug/yip-rendezvous target/debug/yip-ca target/ci-bins/tunnel_netns
       - name: Install netns tooling and tshark
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3 tcpdump iptables tshark
       - name: Run yipd netns tunnel tests under sudo (uring)
         run: |
@@ -351,7 +351,7 @@ jobs:
       - run: chmod +x target/release/yipd target/release/examples/rekey_epoch_witness target/debug/yip-rendezvous target/debug/yip-ca
       - name: Install netns tooling and tshark
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3 tcpdump iptables tshark
 
       - name: Run the 9a rekey money test under sudo (poll driver)
@@ -670,7 +670,7 @@ jobs:
           key: ndpi-${{ runner.os }}-6dcb2622360edb28304d76b2f6a25984b706c618
       - name: Install nDPI runtime/build dependencies
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
           sudo apt-get install -y libpcap-dev libjson-c-dev libgcrypt20-dev iproute2 iputils-ping tcpdump wireguard-tools
           if [ "${{ steps.cache-ndpi.outputs.cache-hit }}" != "true" ]; then
             sudo apt-get install -y autoconf automake libtool pkg-config gettext
