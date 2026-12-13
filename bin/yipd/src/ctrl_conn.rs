@@ -623,9 +623,7 @@ mod tests {
 
     #[test]
     fn the_ca_bundle_is_ssl_cert_file_or_the_first_that_exists() {
-        let dir = std::env::temp_dir().join(format!("yipd-ca-bundle-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::ctrl_state::test_dir("ca-bundle");
         let a = dir.join("a.pem");
         let b = dir.join("b.pem");
         std::fs::write(&b, b"x").unwrap();

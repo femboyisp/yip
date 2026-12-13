@@ -137,20 +137,46 @@ pub fn save_identity(path: &Path, id: &CtrlIdentity) -> io::Result<()> {
     crate::peer_manager::write_private_atomic(path, &json)
 }
 
+/// Creates `path`'s missing parent directories, each `0700` whatever the
+/// umask (a umask like `0177` would otherwise leave them unsearchable).
 fn ensure_parent(path: &Path) -> io::Result<()> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        if !dir.exists() {
-            let mut b = std::fs::DirBuilder::new();
-            b.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                b.mode(0o700);
-            }
-            b.create(dir)?;
+    let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let missing: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|d| !d.as_os_str().is_empty() && !d.exists())
+        .collect();
+    for d in missing.into_iter().rev() {
+        match std::fs::create_dir(d) {
+            Ok(()) => private_dir(d)?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(())
+}
+
+/// Sets `dir` to `0700`.
+fn private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// A fresh, empty, private test directory unique to this process and `tag`.
+#[cfg(test)]
+pub(crate) fn test_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("yipd-test-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    private_dir(&d).unwrap();
+    d
 }
 
 /// The enrolment call; [`crate::ctrl_client::enroll_with_controller`] in the daemon.
@@ -545,18 +571,6 @@ impl NetmapCache {
 mod tests {
     use super::*;
     use std::cell::Cell;
-
-    fn test_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("yipd-ctrl-state-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        d
-    }
 
     fn base_config(dir: &Path) -> Config {
         let kp = yip_crypto::generate_keypair();

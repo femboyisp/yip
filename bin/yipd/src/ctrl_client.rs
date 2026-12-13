@@ -1065,9 +1065,7 @@ mod tests {
 
     #[test]
     fn the_map_is_saved_at_most_once_a_second_and_flushed() {
-        let dir = std::env::temp_dir().join(format!("yipd-cache-saver-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::ctrl_state::test_dir("cache-saver");
         let path = dir.join("m.netmap");
         let mut saver = CacheSaver {
             path: Some(path.clone()),

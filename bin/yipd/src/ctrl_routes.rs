@@ -644,9 +644,7 @@ mod tests {
         fail_on: &str,
         fail_err: &str,
     ) -> (IpRoute, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("yipd-fake-ip-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::ctrl_state::test_dir(&format!("fake-ip-{tag}"));
         let log = dir.join("log");
         let script = dir.join("ip.sh");
         std::fs::write(

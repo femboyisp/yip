@@ -419,9 +419,7 @@ fn the_route_thread_starts_only_on_shard_0_with_a_device_and_a_client() {
 
 #[test]
 fn shard_0_forwards_what_it_vetted_and_workers_do_not() {
-    let dir = std::env::temp_dir().join(format!("yipd-pm-poll-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::ctrl_state::test_dir("pm-poll");
     let cache_path = dir.join("n.netmap");
     let b = generate_keypair().public;
     let mut cache = crate::ctrl_state::NetmapCache::default();
@@ -645,9 +643,6 @@ fn an_exit_route_pins_the_controller_once_it_is_resolved() {
 
 #[test]
 fn a_roaming_exit_peer_is_re_pinned_at_its_new_address() {
-    let dir = std::env::temp_dir().join(format!("yipd-pm-roam-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
     let mut pm = plain_pm();
     pm.set_ctrl_allow_exit(true);
     pm.set_ctrl_sync(Some(offline_client(None)));
@@ -669,5 +664,4 @@ fn a_roaming_exit_peer_is_re_pinned_at_its_new_address() {
     assert!(pm.ctrl_desired_routes().contains(&Route::Bypass(new)));
     assert!(!pm.ctrl_desired_routes().contains(&Route::Bypass(old)));
     assert!(!pm.ctrl_underlay_dirty);
-    let _ = std::fs::remove_dir_all(dir);
 }
