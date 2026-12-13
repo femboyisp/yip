@@ -151,7 +151,8 @@ On NixOS, the flake's module runs `yipd` (and optionally `yip-rendezvous`) with 
 
 A node that renews its certificate online (`threshold_ca_server=`) saves each renewed certificate over its `cert=` file, so that file must be one `yipd` can write. Don't manage it with `environment.etc`: that makes `/etc/yip/node.cert` a symlink into the read-only Nix store. Every save then fails, the renewed certificate is kept only in memory, a restart loads the old one again, and `yipd cert status` shows the save error. Keep it in the module's state directory instead, `/var/lib/yip`, which `yipd` can write: set `cert=/var/lib/yip/node.cert` in the config and put the first certificate there once, for example with `install -d -m 0700 /var/lib/yip` and then `yip-ca enroll --out /var/lib/yip/node.cert` (systemd creates the directory only when the unit first starts; see [examples/threshold-ca](../examples/threshold-ca/README.md)).
 
-The module has no option for the certificate path yet, so set `cert=` in your own config file. A `services.yip.certFile` option (passed to `yipd` as `--cert`) is planned in [#448](https://github.com/femboyisp/yip/issues/448).
+The module has no option for the certificate path yet, so set `cert=` in your own config file. A `services.yip.certFile` option, which would be passed to `yipd` as `--cert` (no such flag yet), is planned in [#448](https://github.com/femboyisp/yip/issues/448).
+
 ### OpenWrt
 
 Releases also carry OpenWrt packages, built in the OpenWrt SDK from the same static binaries: `.ipk` for OpenWrt 24.10 (opkg) and `.apk` for 25.12. There are two packages: `yip` (`yipd`, `yip-ca`, a procd init script and `/etc/config/yip`, depending on `kmod-tun`) and `yip-rendezvous`. Each is built for these package architectures:
