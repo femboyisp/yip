@@ -713,6 +713,7 @@ fn tick_out(pm: &mut PeerManager, now_ms: u64) -> Vec<EgressDatagram> {
 fn controller_relay_list_replaces_config() {
     let local = generate_keypair();
     let (mut pm, _sent) = pm_with_mock_rdv(&local, &[]);
+    pm.set_has_membership(true);
     let _ = tick_out(&mut pm, 100);
     let vetted = pm.apply_netmap_delta(&relays_delta(vec![
         ep("r-b", "198.51.100.20:7000"),
@@ -743,6 +744,7 @@ fn controller_relay_list_replaces_config() {
 fn workers_follow_the_controllers_relays() {
     let local = generate_keypair();
     let (mut pm, _sent) = pm_with_mock_rdv(&local, &[]);
+    pm.set_has_membership(true);
     pm.set_num_shards(2);
     pm.apply_netmap_delta(&relays_delta(vec![ep("r-b", "198.51.100.20:7000")]));
     let msgs: Vec<_> = pm.drain_shard_msgs().collect();
@@ -783,6 +785,7 @@ fn cached_list_is_used_after_restart() {
     // in it) replaces `rendezvous=` before the first registration.
     let local = generate_keypair();
     let (mut pm, _sent) = pm_with_mock_rdv(&local, &[]);
+    pm.set_has_membership(true);
     pm.set_ctrl_sync(Some(offline_client(Some(cache_path))));
     let out = tick_out(&mut pm, 100);
     assert_eq!(registered_at(&out), vec![sa("198.51.100.20:7000")]);
@@ -794,6 +797,8 @@ fn cached_list_is_used_after_restart() {
 fn invalid_lists_are_ignored() {
     let local = generate_keypair();
     let (mut pm, _sent) = pm_with_mock_rdv(&local, &[]);
+    pm.set_has_membership(true);
+    pm.set_listen_port(51820);
     for bad in [
         vec![],
         vec![
@@ -807,6 +812,14 @@ fn invalid_lists_are_ignored() {
         vec![ep("a", "relay.invalid:7000")],
         vec![ep("a", "not an address")],
         vec![ep("a", "198.51.100.1:7000"), ep("b", "198.51.100.1:7000")],
+        vec![ep("a", "0.0.0.0:7000")],
+        vec![ep("a", "[::]:7000")],
+        vec![ep("a", "198.51.100.1:0")],
+        vec![ep("a", "224.0.0.1:7000")],
+        vec![ep("a", "[ff02::1]:7000")],
+        vec![ep("a", "255.255.255.255:7000")],
+        // This node itself.
+        vec![ep("a", "127.0.0.1:51820")],
     ] {
         pm.apply_netmap_delta(&relays_delta(bad.clone()));
         assert_eq!(pm.relays.addrs(), vec![mock_server()], "{bad:?}");
@@ -846,6 +859,7 @@ fn control_node_without_rendezvous_starts_punching_when_relays_arrive() {
     pb.endpoint = None;
     let pc = ctrl_peer(c, Some("10.55.0.3/32"), &[]);
     pm.apply_netmap_delta(&delta(true, vec![pb, pc], vec![]));
+    pm.set_has_membership(true);
     let ib = pm.index_of_pubkey(&b).unwrap();
     let ic = pm.index_of_pubkey(&c).unwrap();
     assert_eq!(pm.peers[ib].path.stage(), crate::path::PathStage::Failed);
@@ -886,4 +900,69 @@ fn status_lists_each_relay() {
     assert_eq!(r0["up"], true);
     assert_eq!(r0["last_answer_ms_ago"], 500);
     assert!(r0["id"].is_string());
+    let text = crate::control::format_cli_status(&resp).unwrap();
+    assert!(
+        text.contains(&format!(
+            "Relays:     {} (up), secondary (up)",
+            relays[0].id
+        )),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_node_without_ca_keys_ignores_controller_lists() {
+    let local = generate_keypair();
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[]);
+    pm.apply_netmap_delta(&relays_delta(vec![ep("r-b", "198.51.100.20:7000")]));
+    assert_eq!(pm.relays.addrs(), vec![mock_server()]);
+    assert!(pm.relay_list_ignored_logged);
+}
+
+#[test]
+fn a_worker_that_missed_the_relay_addresses_converges_within_one_refresh() {
+    let local = generate_keypair();
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[]);
+    pm.set_has_membership(true);
+    pm.set_num_shards(2);
+    let mut worker = test_peer_manager();
+    worker.set_num_shards(2);
+    worker.set_shard_id(1);
+    worker.set_rdv_server_addrs(vec![mock_server()]);
+
+    pm.apply_netmap_delta(&relays_delta(vec![ep("r-b", "198.51.100.20:7000")]));
+    let _ = tick_out(&mut pm, 100);
+    // The worker's queue was full: everything so far is lost.
+    pm.drain_shard_msgs().for_each(drop);
+    assert!(!worker.is_shard0_control_datagram(sa("198.51.100.20:7000"), b"x"));
+
+    // The next registration refresh (16-24 s) sends the list again.
+    let _ = tick_out(&mut pm, 100 + 24_001);
+    for m in pm.drain_shard_msgs() {
+        if let crate::sharding::ShardMsg::RelayAddrs(a) = m {
+            worker.set_rdv_server_addrs(a);
+        }
+    }
+    assert!(worker.is_shard0_control_datagram(sa("198.51.100.20:7000"), b"x"));
+}
+
+#[test]
+fn a_configured_host_relay_keeps_its_state_when_the_controller_names_its_address() {
+    let local = generate_keypair();
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer_cfg(1, "192.0.2.1:51820")]);
+    pm.set_has_membership(true);
+    pm.set_primary_relay_id("relay.example:51821".into());
+    let out = tick_out(&mut pm, 1_000);
+    answer_self_lookups(&mut pm, &out, &[mock_server()], 1_000);
+    pm.peers[0].relay_track.found = 1;
+
+    pm.apply_netmap_delta(&relays_delta(vec![ep("r-a", &mock_server().to_string())]));
+    let _ = tick_out(&mut pm, 1_500);
+    let st = pm.relay_status();
+    assert_eq!(st.len(), 1);
+    assert_eq!(st[0].id, "relay.example:51821");
+    assert_eq!(st[0].last_answer_ms_ago, Some(500));
+    assert_eq!(pm.peers[0].relay_track.found, 1);
+    // Not re-registered: its refresh timer was kept.
+    assert!(!registered_at(&tick_out(&mut pm, 2_000)).contains(&mock_server()));
 }

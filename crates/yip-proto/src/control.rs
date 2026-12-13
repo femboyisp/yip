@@ -13,7 +13,10 @@ use crate::ticket::NetworkTicket;
 /// One rendezvous relay's state, in [`ControlResponse::Status`] (#386).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayStatus {
-    /// The relay's id: its `rendezvous=` value, or the controller's entry.
+    /// The relay's id: its `rendezvous=` / `rendezvous_secondary=` value
+    /// (e.g. `relay.example:7000`, `tls://relay.example:443`). A relay from
+    /// the controller's list shows its resolved `ip:port`, or the configured
+    /// relay's id when it is at the same address.
     pub id: String,
     pub addr: std::net::SocketAddr,
     /// Down after three self-lookups in a row went unanswered.

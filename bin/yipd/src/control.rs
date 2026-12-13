@@ -1838,8 +1838,7 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             ca_status,
             spsc_queue_drops,
             mesh_ipv4,
-            // Shown by `--json`; the text view names no relay.
-            relays: _,
+            relays,
         } => {
             if !ok {
                 return Err("daemon reported status error");
@@ -1867,6 +1866,13 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             let _ = writeln!(out, "  CA Gating:  \x1b[32m{ca_str}\x1b[0m");
             let _ = writeln!(out, "  Uptime:     {}", format_duration(*uptime_secs));
             let _ = writeln!(out, "  Peers:      {peers_count} configured");
+            if !relays.is_empty() {
+                let list: Vec<String> = relays
+                    .iter()
+                    .map(|r| format!("{} ({})", r.id, if r.up { "up" } else { "down" }))
+                    .collect();
+                let _ = writeln!(out, "  Relays:     {}", list.join(", "));
+            }
             if *spsc_queue_drops > 0 {
                 let _ = writeln!(out, "  Ring Drops: \x1b[31m{spsc_queue_drops}\x1b[0m");
             }

@@ -1083,9 +1083,11 @@ impl PeerManager {
     }
 
     /// Record the relay server addresses (used on worker shards, which hold
-    /// no relay clients). An empty list leaves them unchanged.
+    /// no relay clients). An empty or unchanged list leaves them as they are.
     pub fn set_rdv_server_addrs(&mut self, addrs: Vec<SocketAddr>) {
-        if !addrs.is_empty() {
+        // Shard 0 re-sends its list every registration refresh: an unchanged
+        // one changes nothing.
+        if !addrs.is_empty() && addrs != self.rdv_server_addrs {
             self.rdv_server_addrs = addrs;
             self.rdv_server_addrs.truncate(crate::relay_set::MAX_RELAYS);
         }
@@ -1148,29 +1150,38 @@ impl PeerManager {
         }
     }
 
-    /// Take the controller's relay list (#386). `list` must hold one or two
-    /// distinct UDP `ip:port` entries (the sync thread has resolved any
-    /// `host:port`); otherwise the current relays stay and the list is warned
-    /// about once. A relay-only node (`rendezvous=tls://` or `reality://`)
-    /// keeps its one relay and ignores controller lists. Each entry is named
-    /// by its `rendezvous=` form ([`crate::tunnel::relay_id`]), so one equal
-    /// to a configured relay keeps that relay's state. When the node had no
-    /// relay, peers not yet up restart their path search, so they punch
-    /// and relay instead of staying failed.
+    /// Take the controller's relay list (#386). The list must pass
+    /// [`crate::relay_set::check_relay_list`] (one or two distinct unicast
+    /// UDP `ip:port` entries; the sync thread has resolved any `host:port`
+    /// and already dropped lists that fail it); otherwise the current relays
+    /// stay and the list is warned about once. A relay-only node
+    /// (`rendezvous=tls://` or `reality://`) and a node without CA keys
+    /// (controllers assign relays only in CA meshes) ignore controller lists,
+    /// logged once. An entry at the address of a current relay keeps that
+    /// relay's id (e.g. a configured `host:port`), hence its state; a new one
+    /// is named by its `ip:port`. When the node had no relay, peers not yet
+    /// connecting (idle, or with a failed path search) start over, so they
+    /// punch and relay instead of staying failed.
     pub fn set_relay_list(&mut self, list: &[yip_proto::ctrl::RelayEndpoint], now_ms: u64) {
         if self.shard_id != 0 {
             return;
         }
-        if self.relay_only {
+        let ignore = if self.relay_only {
+            Some("this node relays over TLS/REALITY")
+        } else if !self.has_membership {
+            Some("this node has no CA keys")
+        } else {
+            None
+        };
+        if let Some(why) = ignore {
             if !self.relay_list_ignored_logged {
                 self.relay_list_ignored_logged = true;
-                eprintln!(
-                    "yipd: this node relays over TLS/REALITY; ignoring the controller's relay list"
-                );
+                eprintln!("yipd: {why}; ignoring the controller's relay list");
             }
             return;
         }
-        let next = match parse_relay_list(list) {
+        let own_port = (self.listen_port != 0).then_some(self.listen_port);
+        let mut next = match crate::relay_set::check_relay_list(list, own_port) {
             Ok(next) => next,
             Err(why) => {
                 if self.relay_list_refused.as_deref() != Some(list) {
@@ -1187,6 +1198,11 @@ impl PeerManager {
             .into_iter()
             .map(|s| (s.id, s.addr))
             .collect();
+        for (id, addr) in &mut next {
+            if let Some((cur_id, _)) = current.iter().find(|(_, a)| a == addr) {
+                id.clone_from(cur_id);
+            }
+        }
         if current == next {
             return;
         }
@@ -1202,7 +1218,12 @@ impl PeerManager {
         );
         if !had_relays {
             for p in &mut self.peers {
-                if matches!(p.state, PeerSessionState::Established(_)) {
+                let restart = match p.state {
+                    PeerSessionState::Idle => true,
+                    PeerSessionState::Established(_) => false,
+                    _ => p.path.stage() == crate::path::PathStage::Failed,
+                };
+                if !restart {
                     continue;
                 }
                 p.path = PathState::new(p.endpoint.is_some(), true, now_ms);
@@ -4373,7 +4394,16 @@ impl PeerManager {
     /// ~500 ms; `tick` runs every 10–50 ms.
     fn tick_relays(&mut self, now_ms: u64) {
         let node = self.local_node_id;
-        for i in self.relays.due_registrations(now_ms) {
+        let due = self.relays.due_registrations(now_ms);
+        if !due.is_empty() && self.num_shards > 1 && self.shard_id == 0 {
+            // Re-send the relay addresses with every registration refresh: a
+            // worker whose queue was full when they changed (the message is
+            // dropped, not retried) catches up within one refresh.
+            self.shard_msgs.push(crate::sharding::ShardMsg::RelayAddrs(
+                self.rdv_server_addrs.clone(),
+            ));
+        }
+        for i in due {
             // Mesh mode (membership configured): mint a fresh signed
             // registration record at the current `reg_seq` for every relay so
             // the server can verify authenticity instead of trusting an
@@ -5186,39 +5216,6 @@ pub(crate) fn jitter_ms(base: u64) -> u64 {
     let v = u64::from_le_bytes(b);
     let span = spread.saturating_mul(2).saturating_add(1);
     (base - spread) + (v % span)
-}
-
-/// A controller relay list as `(id, address)` per relay, or why it is
-/// refused: one or two distinct UDP `ip:port` entries only.
-fn parse_relay_list(
-    list: &[yip_proto::ctrl::RelayEndpoint],
-) -> Result<Vec<(String, SocketAddr)>, String> {
-    if list.is_empty() || list.len() > crate::relay_set::MAX_RELAYS {
-        return Err(format!(
-            "{} entries (1 to {} allowed)",
-            list.len(),
-            crate::relay_set::MAX_RELAYS
-        ));
-    }
-    let mut out: Vec<(String, SocketAddr)> = Vec::with_capacity(list.len());
-    for e in list {
-        let addr = match crate::config::parse_rendezvous(&e.uri) {
-            Ok(crate::config::Rendezvous::Udp(addr)) => addr,
-            Ok(crate::config::Rendezvous::HostUdp { .. }) => {
-                return Err(format!("relay {} ({}) did not resolve", e.id, e.uri))
-            }
-            Ok(_) => return Err(format!("relay {} ({}) is not a UDP relay", e.id, e.uri)),
-            Err(err) => return Err(format!("relay {} ({}): {err}", e.id, e.uri)),
-        };
-        if out.iter().any(|(_, a)| *a == addr) {
-            return Err(format!("relay {} ({}) is listed twice", e.id, e.uri));
-        }
-        out.push((
-            crate::tunnel::relay_id(&crate::config::Rendezvous::Udp(addr)),
-            addr,
-        ));
-    }
-    Ok(out)
 }
 
 fn now_wall_clock_ms() -> u64 {

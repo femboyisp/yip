@@ -40,6 +40,49 @@ pub const ACTIVE_PROBE_MIN_MS: u64 = 4_000;
 /// The most relays a node uses (primary and secondary).
 pub const MAX_RELAYS: usize = 2;
 
+/// A controller relay list (#386) as `(id, address)` per relay, or why it is
+/// refused: one or two distinct UDP `ip:port` entries (a `host:port` here is
+/// one that did not resolve), none unspecified, port 0, multicast,
+/// broadcast, or this node itself (loopback at `own_port`). The id is the
+/// entry's `rendezvous=` form, [`crate::tunnel::relay_id`].
+pub fn check_relay_list(
+    list: &[yip_proto::ctrl::RelayEndpoint],
+    own_port: Option<u16>,
+) -> Result<Vec<(String, SocketAddr)>, String> {
+    if list.is_empty() || list.len() > MAX_RELAYS {
+        return Err(format!(
+            "{} entries (1 to {MAX_RELAYS} allowed)",
+            list.len()
+        ));
+    }
+    let mut out: Vec<(String, SocketAddr)> = Vec::with_capacity(list.len());
+    for e in list {
+        let bad = |why: &str| format!("relay {} ({}) {why}", e.id, e.uri);
+        let addr = match crate::config::parse_rendezvous(&e.uri) {
+            Ok(crate::config::Rendezvous::Udp(addr)) => addr,
+            Ok(crate::config::Rendezvous::HostUdp { .. }) => return Err(bad("did not resolve")),
+            Ok(_) => return Err(bad("is not a UDP relay")),
+            Err(err) => return Err(bad(&format!("does not parse: {err}"))),
+        };
+        let ip = addr.ip();
+        let broadcast = matches!(ip, std::net::IpAddr::V4(v4) if v4.is_broadcast());
+        if ip.is_unspecified() || ip.is_multicast() || broadcast || addr.port() == 0 {
+            return Err(bad("is not a unicast address"));
+        }
+        if ip.is_loopback() && own_port.is_some_and(|p| p != 0 && p == addr.port()) {
+            return Err(bad("is this node"));
+        }
+        if out.iter().any(|(_, a)| *a == addr) {
+            return Err(bad("is listed twice"));
+        }
+        out.push((
+            crate::tunnel::relay_id(&crate::config::Rendezvous::Udp(addr)),
+            addr,
+        ));
+    }
+    Ok(out)
+}
+
 /// One relay's state, for the control socket's status.
 pub use yip_proto::control::RelayStatus;
 
