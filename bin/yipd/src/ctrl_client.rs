@@ -25,6 +25,9 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const SYNC_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum HTTP response body or single NDJSON frame accepted from `yip-ctrl` (16 MiB).
 const MAX_CTRL_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Lifetime requested for a certificate obtained through the controller's
+/// yip-ca handoff (7 days; renewal starts at 70%).
+const CA_CERT_TTL_SECS: u64 = 7 * 86_400;
 
 pub use crate::ctrl_conn::{parse_ctrl_url, CtrlEndpoint, CtrlOptions};
 use crate::ctrl_conn::{read_line_bounded, read_response_head};
@@ -229,7 +232,7 @@ pub fn enroll_with_controller(
                 member_pubkey: p.public_key,
                 network_id: net_id,
                 tags,
-                ttl_secs: 7 * 86_400,
+                ttl_secs: CA_CERT_TTL_SECS,
             },
             yip_ca::enroll::EnrollAuth::Token(bs_token),
             p.pinned_ca,
@@ -237,30 +240,36 @@ pub fn enroll_with_controller(
 
         let mut cert_bytes = Vec::new();
         cert.encode(&mut cert_bytes);
-        let upload_body = serde_json::to_vec(&CtrlUploadCertRequest {
-            cert_hex: crate::config::hex_encode(&cert_bytes),
-        })
-        .map_err(|e| e.to_string())?;
-        let path = format!("/v1/meshes/{}/cert", resp.mesh_id);
-        let full_target = format!("{}{}", ep.base_path, path);
-        let auth = sign_auth(
-            &resp.node_id,
-            p.sign_key,
-            "POST",
-            &full_target,
-            &upload_body,
-        );
-        let (ust, uresp) = http_request(&ep, "POST", &path, Some(&auth), &upload_body)?;
-        if ust != 200 {
-            return Err(format!(
-                "controller cert upload failed (HTTP {ust}): {}",
-                String::from_utf8_lossy(&uresp)
-            ));
-        }
+        upload_cert(&ep, &resp.mesh_id, &resp.node_id, p.sign_key, &cert_bytes)?;
         issued_cert = Some(cert);
     }
 
     Ok((resp, issued_cert))
+}
+
+/// Uploads this node's encoded certificate to the controller.
+fn upload_cert(
+    ep: &CtrlEndpoint,
+    mesh_id: &str,
+    node_id: &str,
+    sign_key: &SigningKey,
+    cert_bytes: &[u8],
+) -> Result<(), String> {
+    let upload_body = serde_json::to_vec(&CtrlUploadCertRequest {
+        cert_hex: crate::config::hex_encode(cert_bytes),
+    })
+    .map_err(|e| e.to_string())?;
+    let path = format!("/v1/meshes/{mesh_id}/cert");
+    let full_target = format!("{}{}", ep.base_path, path);
+    let auth = sign_auth(node_id, sign_key, "POST", &full_target, &upload_body);
+    let (ust, uresp) = http_request(ep, "POST", &path, Some(&auth), &upload_body)?;
+    if ust != 200 {
+        return Err(format!(
+            "controller cert upload failed (HTTP {ust}): {}",
+            String::from_utf8_lossy(&uresp)
+        ));
+    }
+    Ok(())
 }
 
 /// The tags a token-enrolled certificate carries: the token's IPv4 address
@@ -288,17 +297,20 @@ pub fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
     if !clean.len().is_multiple_of(2) {
         return Err("odd hex length".into());
     }
-    let mut out = Vec::with_capacity(clean.len() / 2);
-    for chunk in clean.as_bytes().as_chunks::<2>().0 {
-        let hi = (chunk[0] as char)
-            .to_digit(16)
-            .ok_or_else(|| "invalid hex".to_string())? as u8;
-        let lo = (chunk[1] as char)
-            .to_digit(16)
-            .ok_or_else(|| "invalid hex".to_string())? as u8;
-        out.push((hi << 4) | lo);
+    if !clean.is_ascii() {
+        return Err("invalid hex".into());
     }
-    Ok(out)
+    (0..clean.len())
+        .step_by(2)
+        .map(|i| {
+            let pair = &clean[i..i + 2];
+            // from_str_radix accepts a leading '+'; hex never has one.
+            if pair.starts_with('+') {
+                return Err("invalid hex".to_string());
+            }
+            u8::from_str_radix(pair, 16).map_err(|_| "invalid hex".to_string())
+        })
+        .collect()
 }
 
 /// Handle to the background resumable sync thread (`yipd-ctrl-sync`).
@@ -306,6 +318,7 @@ pub struct CtrlSyncClient {
     rx: mpsc::Receiver<NetmapDelta>,
     last_rev: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
+    controller: Arc<std::sync::Mutex<Vec<std::net::SocketAddr>>>,
 }
 
 impl std::fmt::Debug for CtrlSyncClient {
@@ -334,6 +347,7 @@ impl CtrlSyncClient {
         cache_path: Option<std::path::PathBuf>,
     ) -> Result<Self, String> {
         let ep = parse_ctrl_url(control_url, opts)?;
+        let controller = ep.resolved_handle();
         let (tx, rx) = mpsc::channel();
         // Start from the saved map: peers are up before (or without) the
         // controller, and the stream resumes after its revision.
@@ -366,7 +380,19 @@ impl CtrlSyncClient {
             })
             .map_err(|e| format!("spawn yipd-ctrl-sync thread: {e}"))?;
 
-        Ok(Self { rx, last_rev, stop })
+        Ok(Self {
+            rx,
+            last_rev,
+            stop,
+            controller,
+        })
+    }
+
+    /// The controller's addresses as last resolved (empty before the first
+    /// attempt).
+    pub fn controller_ips(&self) -> Vec<std::net::IpAddr> {
+        let g = self.controller.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter().map(|a| a.ip()).collect()
     }
 
     /// Last revision received from the controller.
@@ -456,17 +482,40 @@ fn sync_loop(
                     backoff_ms
                 );
                 sleep_unless_stopped(&stop, backoff_ms);
-                backoff_ms = (backoff_ms * 2).min(MAX_RECONNECT_MS);
+                backoff_ms = next_backoff(backoff_ms);
             }
         }
     }
 }
 
+/// The reconnect delay after `ms`: doubled, at most [`MAX_RECONNECT_MS`].
+fn next_backoff(ms: u64) -> u64 {
+    (ms * 2).min(MAX_RECONNECT_MS)
+}
+
 fn sleep_unless_stopped(stop: &AtomicBool, ms: u64) {
+    sleep_in_steps(stop, ms, &mut std::thread::sleep);
+}
+
+/// Sleeps `ms` in 100 ms steps through `sleep`, stopping early once `stop`
+/// is set.
+fn sleep_in_steps(stop: &AtomicBool, ms: u64, sleep: &mut dyn FnMut(Duration)) {
     let mut slept = 0u64;
     while slept < ms && !stop.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(100));
+        sleep(Duration::from_millis(100));
         slept += 100;
+    }
+}
+
+/// The revision to resume from after `delta`. A full snapshot sets it
+/// outright: after a controller restore it may go backwards, and resuming
+/// from the old, higher one would skip everything in between (revocations
+/// included).
+fn next_rev(current: u64, delta: &NetmapDelta) -> u64 {
+    if delta.full_snapshot || delta.rev > current {
+        delta.rev
+    } else {
+        current
     }
 }
 
@@ -488,8 +537,10 @@ where
             .map_err(|e| format!("read chunk size: {e}"))?
             .ok_or_else(|| "sync stream closed by server".to_string())?;
         let size_str = size_line.trim().split(';').next().unwrap_or("").trim();
+        // Chunk data is followed by exactly one CRLF (checked below), so a
+        // blank size line is malformed, not something to skip forever.
         if size_str.is_empty() {
-            continue;
+            return Err("malformed chunk: empty size line".into());
         }
         if size_str.len() > 8 {
             return Err(format!("chunk size '{size_str}' is too long"));
@@ -504,9 +555,8 @@ where
             }
             return Ok(());
         }
-        if chunk_len > MAX_CTRL_BODY_BYTES
-            || line_buf.len().saturating_add(chunk_len) > MAX_CTRL_BODY_BYTES
-        {
+        // Saturating: 8 hex digits can overflow a 32-bit usize sum.
+        if line_buf.len().saturating_add(chunk_len) > MAX_CTRL_BODY_BYTES {
             return Err(format!(
                 "sync chunk/frame exceeds {MAX_CTRL_BODY_BYTES} byte limit"
             ));
@@ -584,12 +634,10 @@ fn stream_sync_once(
 
     // Read HTTP/1.1 chunked NDJSON frames until EOF or stop.
     read_chunked_ndjson(&mut reader, stop, |delta| {
-        // A full snapshot sets the revision outright: after a controller
-        // restore it may go backwards, and resuming from the old, higher one
-        // would skip everything in between (revocations included).
-        if delta.full_snapshot || delta.rev > last_rev.load(Ordering::Relaxed) {
-            last_rev.store(delta.rev, Ordering::Relaxed);
-        }
+        last_rev.store(
+            next_rev(last_rev.load(Ordering::Relaxed), &delta),
+            Ordering::Relaxed,
+        );
         if delta.keepalive {
             // Refresh controller presence lease on every 25 s server keepalive
             // (well inside the 90 s presence TTL).
@@ -635,6 +683,9 @@ mod tests {
         assert!(err.contains("longer than"), "{err}");
         // A stream that ends without the terminal chunk is an error.
         assert!(read_all(b"").is_err());
+        // So is a blank size line.
+        let err = read_all(b"\r\n\r\n").unwrap_err();
+        assert!(err.contains("empty size line"), "{err}");
     }
 
     /// Serves one HTTPS request with a certificate for `localhost`.
@@ -754,6 +805,341 @@ mod tests {
         assert_eq!(got[0].upsert_peers[0].public_key, "ab".repeat(32));
         drop(client);
         let _ = std::fs::remove_file(path);
+    }
+
+    /// Serves one plain-HTTP request on loopback with `response`; the handle
+    /// returns the request it received (head and body).
+    #[test]
+    fn the_clock_and_nonces_are_real() {
+        let now = now_unix();
+        assert!(now > 1_700_000_000, "{now}");
+        let a = random_nonce_hex();
+        let b = random_nonce_hex();
+        assert_eq!(a.len(), 16);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()), "{a}");
+        assert_ne!(a, b);
+    }
+
+    fn one_shot_http(response: Vec<u8>) -> (String, std::thread::JoinHandle<Vec<u8>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            // Give up (empty request) if no client comes, so a test whose
+            // client never connects fails instead of hanging in accept.
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut tcp = loop {
+                match listener.accept() {
+                    Ok((t, _)) => break t,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() > deadline {
+                            return Vec::new();
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            };
+            tcp.set_nonblocking(false).unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = tcp.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text[..end]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if req.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+            }
+            tcp.write_all(&response).unwrap();
+            req
+        });
+        (url, h)
+    }
+
+    fn endpoint(url: &str) -> CtrlEndpoint {
+        parse_ctrl_url(url, &CtrlOptions::default()).unwrap()
+    }
+
+    fn delta(rev: u64, full: bool) -> NetmapDelta {
+        NetmapDelta {
+            rev,
+            full_snapshot: full,
+            self_ipv4: None,
+            self_ipv6: None,
+            upsert_peers: Vec::new(),
+            remove_peers: Vec::new(),
+            keepalive: false,
+        }
+    }
+
+    #[test]
+    fn the_limits_have_their_documented_values() {
+        assert_eq!(MAX_CTRL_BODY_BYTES, 16_777_216);
+        assert_eq!(CA_CERT_TTL_SECS, 604_800);
+        assert_eq!((MIN_RECONNECT_MS, MAX_RECONNECT_MS), (1_000, 30_000));
+    }
+
+    #[test]
+    fn a_body_without_a_length_is_read_to_the_cap_and_no_further() {
+        let head = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        let mut exact = head.clone();
+        exact.resize(head.len() + MAX_CTRL_BODY_BYTES, b'x');
+        let (url, h) = one_shot_http(exact);
+        let (st, body) = http_request(&endpoint(&url), "GET", "/x", None, b"").unwrap();
+        h.join().unwrap();
+        assert_eq!((st, body.len()), (200, MAX_CTRL_BODY_BYTES));
+
+        let mut over = head;
+        over.resize(over.len() + MAX_CTRL_BODY_BYTES + 1, b'x');
+        let (url, h) = one_shot_http(over);
+        let err = http_request(&endpoint(&url), "GET", "/x", None, b"").unwrap_err();
+        let _ = h.join();
+        assert!(err.contains("exceeds"), "{err}");
+    }
+
+    #[test]
+    fn a_heartbeat_carries_the_endpoint_and_listen_port() {
+        let (url, h) = one_shot_http(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec());
+        let adv = Advertise {
+            endpoint: Some("198.51.100.1:443".into()),
+            listen_port: Some(41000),
+        };
+        send_heartbeat(
+            &endpoint(&url),
+            "m1",
+            "n1",
+            &SigningKey::from_bytes(&[3; 32]),
+            &adv,
+        );
+        let req = String::from_utf8(h.join().unwrap()).unwrap();
+        assert!(
+            req.starts_with("POST /v1/meshes/m1/heartbeat HTTP/1.1"),
+            "{req}"
+        );
+        assert!(req.contains("Authorization: YipSig"), "{req}");
+        assert!(req.contains(r#""listen_port":41000"#), "{req}");
+        assert!(req.contains(r#""endpoint":"198.51.100.1:443""#), "{req}");
+    }
+
+    #[test]
+    fn a_refused_cert_upload_is_an_error() {
+        let sk = SigningKey::from_bytes(&[4; 32]);
+        let (url, h) =
+            one_shot_http(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\n\r\nnope".to_vec());
+        let err = upload_cert(&endpoint(&url), "m1", "n1", &sk, &[1, 2]).unwrap_err();
+        assert!(err.contains("403") && err.contains("nope"), "{err}");
+        let req = String::from_utf8(h.join().unwrap()).unwrap();
+        assert!(req.starts_with("POST /v1/meshes/m1/cert "), "{req}");
+        assert!(req.contains(r#""cert_hex":"0102""#), "{req}");
+
+        let (url, h) = one_shot_http(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec());
+        upload_cert(&endpoint(&url), "m1", "n1", &sk, &[1]).unwrap();
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn token_tags_carry_the_pq_key_and_the_tokens_ipv4() {
+        let mut tok = yip_ca::policy::BootstrapToken {
+            token_id: [0; 16],
+            network_id: [0; 16],
+            node_id: [0; 32],
+            node_sign_pubkey: [0; 32],
+            node_ipv4: Some(([10, 42, 0, 7], 16)),
+            not_after_unix: 0,
+            admin_signature: [0; 64],
+        };
+        assert_eq!(
+            token_cert_tags(&tok, Some(&[9, 8])),
+            vec![
+                (yip_membership::TAG_PQ_ENCAPS_KEY, vec![9, 8]),
+                (yip_membership::TAG_NODE_IPV4, vec![10, 42, 0, 7, 16]),
+            ]
+        );
+        tok.node_ipv4 = None;
+        assert!(token_cert_tags(&tok, None).is_empty());
+    }
+
+    #[test]
+    fn hex_decodes_both_cases_and_refuses_junk() {
+        assert_eq!(decode_hex("00ff7A").unwrap(), vec![0x00, 0xff, 0x7a]);
+        assert_eq!(decode_hex(" a5 ").unwrap(), vec![0xa5]);
+        assert_eq!(decode_hex("3c").unwrap(), vec![0x3c]);
+        assert!(decode_hex("abc").is_err());
+        assert!(decode_hex("zz").is_err());
+        assert!(decode_hex("+1").is_err());
+        assert!(decode_hex("é0").is_err());
+    }
+
+    #[test]
+    fn the_revision_follows_increments_and_resets_on_a_snapshot() {
+        assert_eq!(next_rev(5, &delta(7, false)), 7);
+        assert_eq!(next_rev(5, &delta(5, false)), 5);
+        assert_eq!(next_rev(5, &delta(3, false)), 5, "a stale increment");
+        assert_eq!(
+            next_rev(500, &delta(100, true)),
+            100,
+            "a restored controller"
+        );
+        assert_eq!(next_rev(5, &delta(9, true)), 9);
+    }
+
+    #[test]
+    fn reconnects_back_off_to_a_cap() {
+        assert_eq!(next_backoff(1_000), 2_000);
+        assert_eq!(next_backoff(16_000), 30_000);
+        assert_eq!(next_backoff(30_000), 30_000);
+    }
+
+    #[test]
+    fn sleeps_are_stepped_and_stop_early() {
+        let stop = AtomicBool::new(false);
+        let mut steps = 0;
+        sleep_in_steps(&stop, 300, &mut |d| {
+            assert_eq!(d, Duration::from_millis(100));
+            steps += 1;
+        });
+        assert_eq!(steps, 3);
+        let mut steps = 0;
+        sleep_in_steps(&stop, 250, &mut |_| steps += 1);
+        assert_eq!(steps, 3, "a partial step still sleeps");
+        let mut steps = 0;
+        sleep_in_steps(&stop, 0, &mut |_| steps += 1);
+        assert_eq!(steps, 0);
+        let mut steps = 0;
+        sleep_in_steps(&stop, 1_000, &mut |_| {
+            steps += 1;
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(steps, 1, "stops once asked");
+        let t = std::time::Instant::now();
+        sleep_unless_stopped(&AtomicBool::new(false), 200);
+        assert!(t.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[test]
+    fn the_map_is_saved_at_most_once_a_second_and_flushed() {
+        let dir = std::env::temp_dir().join(format!("yipd-cache-saver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.netmap");
+        let mut saver = CacheSaver {
+            path: Some(path.clone()),
+            cache: Default::default(),
+            dirty: false,
+            last_save: None,
+        };
+        // Nothing to save: no file.
+        saver.flush();
+        let mut ka = delta(9, false);
+        ka.keepalive = true;
+        saver.note(&ka);
+        assert!(!path.exists(), "keepalives and clean flushes write nothing");
+
+        saver.note(&delta(1, true));
+        let saved = |p: &std::path::Path| crate::ctrl_state::NetmapCache::load(p).rev;
+        assert_eq!(saved(&path), 1, "the first change is saved at once");
+        saver.note(&delta(2, false));
+        assert_eq!(saved(&path), 1, "the next waits for the second to pass");
+        saver.flush();
+        assert_eq!(saved(&path), 2);
+
+        // No path: nothing is kept.
+        let mut none = CacheSaver {
+            path: None,
+            cache: Default::default(),
+            dirty: false,
+            last_save: None,
+        };
+        none.note(&delta(3, true));
+        assert_eq!(none.cache.rev, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dropping_the_client_stops_its_thread_and_it_debugs_its_revision() {
+        let client = CtrlSyncClient::start(
+            "http://127.0.0.1:1",
+            &CtrlOptions::default(),
+            "m".into(),
+            "n".into(),
+            SigningKey::from_bytes(&[5; 32]),
+            Advertise::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(format!("{client:?}"), "CtrlSyncClient { last_rev: 0 }");
+        let stop = Arc::clone(&client.stop);
+        assert!(!stop.load(Ordering::Relaxed));
+        drop(client);
+        assert!(stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn chunk_sizes_and_frame_totals_are_bounded_exactly() {
+        // Eight hex digits are allowed.
+        let got = read_all(b"00000003\r\n{}\n\r\n0\r\n\r\n");
+        assert!(
+            got.is_err(),
+            "{{}} is not a delta, but the size was accepted"
+        );
+        assert!(got.unwrap_err().contains("decode"));
+        // A partial frame plus a chunk that takes the total past the cap.
+        let mut wire = b"5\r\n{\"rev\r\n".to_vec();
+        wire.extend_from_slice(format!("{:x}\r\n", MAX_CTRL_BODY_BYTES - 4).as_bytes());
+        let err = read_all(&wire).unwrap_err();
+        assert!(err.contains("byte limit"), "{err}");
+        // Exactly at the cap is fine (the read then fails for lack of data).
+        let mut wire = b"5\r\n{\"rev\r\n".to_vec();
+        wire.extend_from_slice(format!("{:x}\r\n", MAX_CTRL_BODY_BYTES - 5).as_bytes());
+        let err = read_all(&wire).unwrap_err();
+        assert!(err.contains("read chunk body"), "{err}");
+    }
+
+    #[test]
+    fn a_consumer_that_stops_ends_the_read() {
+        let one = serde_json::to_string(&delta(1, false)).unwrap();
+        let two = serde_json::to_string(&delta(2, false)).unwrap();
+        let body = format!("{one}\n{two}\n");
+        let wire = format!("{:x}\r\n{body}\r\n0\r\n\r\n", body.len());
+        let mut cursor = std::io::Cursor::new(wire.into_bytes());
+        let mut got = Vec::new();
+        read_chunked_ndjson(&mut cursor, &AtomicBool::new(false), |d| {
+            got.push(d.rev);
+            false
+        })
+        .unwrap();
+        assert_eq!(got, vec![1]);
+
+        // A stop requested before reading reads nothing.
+        let mut cursor = std::io::Cursor::new(b"garbage".to_vec());
+        read_chunked_ndjson(&mut cursor, &AtomicBool::new(true), |_| true).unwrap();
+        // ... and a running reader reads.
+        let wire = format!("{:x}\r\n{one}\n\r\n0\r\n\r\n", one.len() + 1);
+        let mut n = 0;
+        read_chunked_ndjson(
+            &mut std::io::Cursor::new(wire.into_bytes()),
+            &AtomicBool::new(false),
+            |_| {
+                n += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(n, 1);
     }
 
     #[test]

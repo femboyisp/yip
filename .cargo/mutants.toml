@@ -374,6 +374,13 @@ exclude_re = [
     # 51. Best-effort `Command::new("ip")` kernel address/route helpers in tunnel.rs:
     #     unobservable in unprivileged unit tests (covered by privileged netns tests).
     "bin/yipd/src/tunnel\\.rs:.*(in |replace )(assign_mesh_address_from_config|assign_mesh_address|assign_mesh_ipv4|install_peer_routes|install_peer_routes_if_shard0)",
+    # 52. yip-ctrl client (#370):
+    #     - `<impl Write for CtrlConn>::flush -> Ok(())`: equivalent. A plain
+    #       TcpStream's flush is a no-op, and rustls' StreamOwned::write already
+    #       pushes the TLS records out (complete_io), so nothing is left to flush.
+    #     - `print_daemon_usage -> ()`: only prints the --help text.
+    "bin/yipd/src/ctrl_conn\\.rs:.*replace <impl Write for CtrlConn>::flush -> io::Result<\\(\\)> with Ok\\(\\(\\)\\)",
+    "bin/yipd/src/main\\.rs:.*replace print_daemon_usage with \\(\\)",
 ]
 
 skip_calls = ["reserve"]

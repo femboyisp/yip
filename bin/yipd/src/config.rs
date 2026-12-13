@@ -3416,6 +3416,142 @@ endpoint=10.0.0.3:443
         assert_eq!(cfg.peers.len(), 2);
     }
 
+    const CTRL_BASE: &str = "\
+device=yip0
+listen=0.0.0.0:443
+local_private=0000000000000000000000000000000000000000000000000000000000000001
+local_public=0000000000000000000000000000000000000000000000000000000000000002
+";
+
+    #[test]
+    fn controller_keys_are_parsed_and_need_no_peers() {
+        let c = Config::parse(&format!(
+            "{CTRL_BASE}control_url = \"https://ctrl.example/\"\n\
+             control_ticket = 'yip-tkt-1'\n\
+             control_ca = \"/etc/yip/ca.pem\"\n\
+             control_state = '/var/lib/yip/n.ctrl'\n\
+             control_insecure = yes\n\
+             control_allow_exit = on\n\
+             control_endpoint = 198.51.100.1:443\n\
+             control_accept_routes = 192.168.0.0/16, fd12::/48\n\
+             control_accept_routes = 172.16.0.0/12\n"
+        ))
+        .unwrap();
+        assert_eq!(c.control_url.as_deref(), Some("https://ctrl.example/"));
+        assert_eq!(c.control_ticket.as_deref(), Some("yip-tkt-1"));
+        assert_eq!(
+            c.control_ca,
+            Some(std::path::PathBuf::from("/etc/yip/ca.pem"))
+        );
+        assert_eq!(
+            c.control_state,
+            Some(std::path::PathBuf::from("/var/lib/yip/n.ctrl"))
+        );
+        assert!(c.control_insecure && c.control_allow_exit);
+        assert_eq!(c.control_endpoint.as_deref(), Some("198.51.100.1:443"));
+        assert_eq!(
+            c.control_accept_v4,
+            vec![
+                ("192.168.0.0".parse().unwrap(), 16),
+                ("172.16.0.0".parse().unwrap(), 12)
+            ]
+        );
+        assert_eq!(c.control_accept_v6, vec![("fd12::".parse().unwrap(), 48)]);
+
+        // Empty values set nothing; booleans parse both ways.
+        let c = Config::parse(&format!(
+            "{CTRL_BASE}control_url=https://c\ncontrol_ticket=''\ncontrol_ca=\ncontrol_state=\"\"\n\
+             control_endpoint=\ncontrol_insecure=off\ncontrol_allow_exit=0\n"
+        ))
+        .unwrap();
+        assert_eq!(c.control_ticket, None);
+        assert_eq!(c.control_ca, None);
+        assert_eq!(c.control_state, None);
+        assert_eq!(c.control_endpoint, None);
+        assert!(!c.control_insecure && !c.control_allow_exit);
+
+        // An empty control_url is no controller, so there are no peers.
+        let err = Config::parse(&format!("{CTRL_BASE}control_url=\"\"\n")).unwrap_err();
+        assert!(err.to_string().contains("no peers configured"), "{err}");
+        for bad in [
+            "control_insecure=maybe",
+            "control_endpoint=nope",
+            "control_accept_routes=x",
+        ] {
+            assert!(
+                Config::parse(&format!("{CTRL_BASE}control_url=https://c\n{bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn mesh_mode_needs_every_field_network_id_included() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use yip_membership::cert::{cert_signing_body, rootset_signing_body};
+        let ca = SigningKey::from_bytes(&[9u8; 32]);
+        let mut cert = Cert {
+            version: 1,
+            member_pubkey: [2u8; 32],
+            member_sign_pubkey: [3u8; 32],
+            network_id: [4u8; 16],
+            not_before: 0,
+            not_after: 1_000_000,
+            tags: vec![],
+            ca_sig: [0u8; 64],
+        };
+        cert.ca_sig = ca.sign(&cert_signing_body(&cert)).to_bytes();
+        let mut cert_bytes = Vec::new();
+        cert.encode(&mut cert_bytes);
+        let mut roots = RootSet {
+            roots: vec![],
+            version: 1,
+            ca_sig: [0u8; 64],
+        };
+        roots.ca_sig = ca.sign(&rootset_signing_body(&roots)).to_bytes();
+        let mut roots_bytes = Vec::new();
+        roots.encode(&mut roots_bytes);
+        let dir = std::env::temp_dir();
+        let cert_path = dir.join(format!(
+            "yipd_test_meshmode_cert_{}.hex",
+            std::process::id()
+        ));
+        let roots_path = dir.join(format!(
+            "yipd_test_meshmode_roots_{}.hex",
+            std::process::id()
+        ));
+        std::fs::write(&cert_path, hex_encode_bytes(&cert_bytes)).unwrap();
+        std::fs::write(&roots_path, hex_encode_bytes(&roots_bytes)).unwrap();
+        let mesh = format!(
+            "{CTRL_BASE}ca_public={}\nmember_sign_private={}\ncert={}\nroots={}\n",
+            hex_encode_bytes(&ca.verifying_key().to_bytes()),
+            hex_encode_bytes(&[0x33u8; 32]),
+            cert_path.display(),
+            roots_path.display(),
+        );
+        let err = Config::parse(&mesh).unwrap_err();
+        assert!(err.to_string().contains("no peers configured"), "{err}");
+        let with_id = format!("{mesh}network_id={}\n", hex_encode_bytes(&[0x44u8; 16]));
+        Config::parse(&with_id).expect("a full mesh config needs no peers");
+        let _ = std::fs::remove_file(cert_path);
+        let _ = std::fs::remove_file(roots_path);
+    }
+
+    #[test]
+    fn values_are_unquoted_and_booleans_are_strict() {
+        assert_eq!(unquote(" \"a b\" "), "a b");
+        assert_eq!(unquote("'x'"), "x");
+        assert_eq!(unquote("\"'y'\""), "y");
+        for t in ["true", "1", "YES", " on "] {
+            assert!(parse_bool_key("k", t).unwrap(), "{t}");
+        }
+        for f in ["false", "0", "No", "off"] {
+            assert!(!parse_bool_key("k", f).unwrap(), "{f}");
+        }
+        let err = parse_bool_key("k", "2").unwrap_err();
+        assert!(err.to_string().contains("invalid boolean value for k"));
+    }
+
     #[test]
     fn zero_peers_without_mesh_config_is_parse_error() {
         let text = "\

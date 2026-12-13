@@ -44,12 +44,35 @@ pub struct CtrlOptions {
 /// unspecified IPv6 listen address (`[::]`, usually dual-stack) keeps the
 /// resolver's order.
 pub fn order_for_listen(addrs: &mut [SocketAddr], listen: Option<SocketAddr>) {
-    let want_v4 = match listen {
-        Some(SocketAddr::V4(_)) => true,
-        Some(SocketAddr::V6(l)) if !l.ip().is_unspecified() => false,
-        _ => return,
-    };
-    addrs.sort_by_key(|a| a.is_ipv4() != want_v4);
+    if let Some(want_v4) = listen_wants_v4(listen) {
+        addrs.sort_by_key(|a| a.is_ipv4() != want_v4);
+    }
+}
+
+/// `Some(true)` for an IPv4 listen address, `Some(false)` for a specific
+/// IPv6 one, `None` when either family will do.
+fn listen_wants_v4(listen: Option<SocketAddr>) -> Option<bool> {
+    match listen {
+        Some(SocketAddr::V4(_)) => Some(true),
+        Some(SocketAddr::V6(l)) if !l.ip().is_unspecified() => Some(false),
+        _ => None,
+    }
+}
+
+/// A warning when the controller was reached over the other family than
+/// the node listens on: the address the controller observes then is not
+/// one peers can reach.
+pub fn family_mismatch_warning(listen: Option<SocketAddr>, used: SocketAddr) -> Option<String> {
+    let want_v4 = listen_wants_v4(listen)?;
+    (used.is_ipv4() != want_v4).then(|| {
+        format!(
+            "yipd: ctrl: reached the controller over {} ({used}) but listening on {}; \
+             peers may get an unreachable endpoint - set control_endpoint= to the \
+             address peers should use",
+            if used.is_ipv4() { "IPv4" } else { "IPv6" },
+            listen.map(|l| l.to_string()).unwrap_or_default(),
+        )
+    })
 }
 
 /// A parsed controller URL, ready to connect.
@@ -65,6 +88,10 @@ pub struct CtrlEndpoint {
     tls: Option<Arc<rustls::ClientConfig>>,
     insecure: bool,
     listen: Option<SocketAddr>,
+    /// Set once the family-mismatch warning has been printed.
+    warned_family: Arc<std::sync::atomic::AtomicBool>,
+    /// The controller's addresses as last resolved, shared by clones.
+    resolved: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
 }
 
 impl std::fmt::Debug for CtrlEndpoint {
@@ -85,6 +112,13 @@ impl CtrlEndpoint {
     }
 
     /// Opens a connection with `timeout` on connect, read and write.
+    /// A handle to the controller's addresses as last resolved by this
+    /// endpoint or a clone, before connecting: an exit route pins them
+    /// outside the tunnel, so they must be known even if the attempt fails.
+    pub fn resolved_handle(&self) -> Arc<std::sync::Mutex<Vec<SocketAddr>>> {
+        Arc::clone(&self.resolved)
+    }
+
     pub fn connect(&self, timeout: Duration) -> Result<CtrlConn, String> {
         let mut addrs: Vec<SocketAddr> = (self.host.as_str(), self.port)
             .to_socket_addrs()
@@ -97,11 +131,23 @@ impl CtrlEndpoint {
             check_plaintext_allowed(&self.host, &addrs)?;
         }
         order_for_listen(&mut addrs, self.listen);
+        self.resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone_from(&addrs);
         let mut last_err = None;
         let mut tcp = None;
         for a in &addrs {
             match TcpStream::connect_timeout(a, timeout) {
                 Ok(s) => {
+                    if let Some(w) = family_mismatch_warning(self.listen, *a) {
+                        if !self
+                            .warned_family
+                            .swap(true, std::sync::atomic::Ordering::Relaxed)
+                        {
+                            eprintln!("{w}");
+                        }
+                    }
                     tcp = Some(s);
                     break;
                 }
@@ -227,6 +273,8 @@ pub fn parse_ctrl_url(raw: &str, opts: &CtrlOptions) -> Result<CtrlEndpoint, Str
         tls: tls_cfg,
         insecure: opts.insecure,
         listen: opts.listen,
+        warned_family: Default::default(),
+        resolved: Default::default(),
     })
 }
 
@@ -284,16 +332,16 @@ fn client_config(ca_file: Option<&Path>) -> Result<rustls::ClientConfig, String>
 }
 
 fn system_ca_bundle() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("SSL_CERT_FILE") {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            return Some(p);
-        }
+    first_bundle(std::env::var_os("SSL_CERT_FILE"), SYSTEM_CA_BUNDLES)
+}
+
+/// `SSL_CERT_FILE` if it names a file, else the first of `candidates` that
+/// exists.
+fn first_bundle(env: Option<std::ffi::OsString>, candidates: &[&str]) -> Option<PathBuf> {
+    if let Some(p) = env.map(PathBuf::from).filter(|p| p.is_file()) {
+        return Some(p);
     }
-    SYSTEM_CA_BUNDLES
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.is_file())
+    candidates.iter().map(PathBuf::from).find(|p| p.is_file())
 }
 
 /// Reads one CRLF/LF-terminated line of at most [`MAX_LINE_BYTES`].
@@ -504,6 +552,108 @@ mod tests {
         assert_eq!(b, vec![v4, v6], "dual-stack keeps the resolver's order");
         order_for_listen(&mut b, None);
         assert_eq!(b, vec![v4, v6]);
+    }
+
+    #[test]
+    fn reaching_the_controller_over_the_other_family_is_flagged() {
+        let v4: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let l4: SocketAddr = "0.0.0.0:51820".parse().unwrap();
+        let l6: SocketAddr = "[2001:db8::9]:51820".parse().unwrap();
+        let w = family_mismatch_warning(Some(l4), v6).unwrap();
+        assert!(
+            w.contains("over IPv6") && w.contains("0.0.0.0:51820"),
+            "{w}"
+        );
+        assert!(w.contains("control_endpoint="), "{w}");
+        assert!(family_mismatch_warning(Some(l6), v4)
+            .unwrap()
+            .contains("over IPv4"));
+        assert_eq!(family_mismatch_warning(Some(l4), v4), None);
+        assert_eq!(family_mismatch_warning(Some(l6), v6), None);
+        assert_eq!(
+            family_mismatch_warning(Some("[::]:1".parse().unwrap()), v4),
+            None
+        );
+        assert_eq!(family_mismatch_warning(None, v6), None);
+    }
+
+    #[test]
+    fn lines_are_bounded_exactly() {
+        let read = |b: &[u8]| read_line_bounded(&mut std::io::Cursor::new(b.to_vec()));
+        assert_eq!(read(b"abc\r\nrest").unwrap().as_deref(), Some("abc"));
+        assert_eq!(read(b"x\n").unwrap().as_deref(), Some("x"));
+        assert_eq!(read(b"").unwrap(), None);
+        let mut max = vec![b'a'; MAX_LINE_BYTES - 1];
+        max.push(b'\n');
+        assert_eq!(read(&max).unwrap().unwrap().len(), MAX_LINE_BYTES - 1);
+        // Exactly the limit without a newline: the stream ended, not too long.
+        let err = read(&vec![b'a'; MAX_LINE_BYTES]).unwrap_err();
+        assert!(err.contains("mid-line"), "{err}");
+        let err = read(&vec![b'a'; MAX_LINE_BYTES + 1]).unwrap_err();
+        assert!(err.contains("longer than"), "{err}");
+        assert_eq!(MAX_LINE_BYTES, 8_192);
+    }
+
+    #[test]
+    fn the_ca_bundle_is_ssl_cert_file_or_the_first_that_exists() {
+        let dir = std::env::temp_dir().join(format!("yipd-ca-bundle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.pem");
+        let b = dir.join("b.pem");
+        std::fs::write(&b, b"x").unwrap();
+        let (a_s, b_s) = (a.to_str().unwrap(), b.to_str().unwrap());
+        assert_eq!(first_bundle(None, &[a_s, b_s]), Some(b.clone()));
+        std::fs::write(&a, b"x").unwrap();
+        assert_eq!(first_bundle(None, &[a_s, b_s]), Some(a.clone()));
+        assert_eq!(
+            first_bundle(Some(b.clone().into()), &[a_s]),
+            Some(b.clone())
+        );
+        assert_eq!(
+            first_bundle(Some(dir.join("missing").into()), &[a_s]),
+            Some(a.clone()),
+            "an SSL_CERT_FILE that does not exist is skipped"
+        );
+        assert_eq!(
+            first_bundle(None, &[dir.join("none").to_str().unwrap()]),
+            None
+        );
+        assert_eq!(
+            system_ca_bundle(),
+            first_bundle(std::env::var_os("SSL_CERT_FILE"), SYSTEM_CA_BUNDLES)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_endpoint_debugs_without_its_tls_config() {
+        let ep = parse_ctrl_url("http://127.0.0.1:8080/ctl", &plain()).unwrap();
+        assert_eq!(
+            format!("{ep:?}"),
+            r#"CtrlEndpoint { host: "127.0.0.1", port: 8080, base_path: "/ctl", tls: false }"#
+        );
+    }
+
+    #[test]
+    fn the_read_timeout_can_be_shortened() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let ep = parse_ctrl_url(&url, &plain()).unwrap();
+        assert!(ep.resolved_handle().lock().unwrap().is_empty());
+        let mut conn = ep.connect(Duration::from_secs(20)).unwrap();
+        let _held = listener.accept().unwrap();
+        assert_eq!(
+            *ep.clone().resolved_handle().lock().unwrap(),
+            vec![listener.local_addr().unwrap()],
+            "the resolved addresses are recorded and shared with clones"
+        );
+        conn.set_read_timeout(Duration::from_millis(100));
+        let t = std::time::Instant::now();
+        let mut b = [0u8; 1];
+        assert!(conn.read(&mut b).is_err(), "nothing was sent");
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
     }
 
     #[test]

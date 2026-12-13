@@ -72,8 +72,22 @@ fn enroll_bucket(ip: IpAddr) -> IpAddr {
 /// per /64), so ticket guessing and hash work from one source stay bounded.
 pub struct EnrollLimiter {
     per_window: u32,
-    windows: std::sync::Mutex<HashMap<IpAddr, (u64, u32)>>,
+    max_addrs: usize,
+    inner: std::sync::Mutex<LimiterInner>,
 }
+
+#[derive(Default)]
+struct LimiterInner {
+    /// Bucket -> (window, attempts in it).
+    windows: HashMap<IpAddr, (u64, u32)>,
+    /// Every key of `windows` once, oldest first.
+    order: std::collections::VecDeque<IpAddr>,
+    /// The window stale buckets were last dropped in.
+    swept: Option<u64>,
+}
+
+/// Oldest buckets looked at, when full, for one that is not throttled.
+const EVICT_PROBES: usize = 8;
 
 impl Default for EnrollLimiter {
     fn default() -> Self {
@@ -84,33 +98,42 @@ impl Default for EnrollLimiter {
 impl EnrollLimiter {
     /// A limiter allowing `per_window` attempts per address per window.
     pub fn new(per_window: u32) -> Self {
+        Self::with_capacity(per_window, ENROLL_LIMITER_MAX_ADDRS)
+    }
+
+    fn with_capacity(per_window: u32, max_addrs: usize) -> Self {
         Self {
             per_window,
-            windows: Default::default(),
+            max_addrs: max_addrs.max(1),
+            inner: Default::default(),
         }
     }
 
     /// Records an attempt from `ip` at `now`; false if it is over the limit.
+    ///
+    /// When the table is full, a new bucket first drops stale windows (at
+    /// most once per window, so a flood of new addresses costs O(1) each),
+    /// then evicts the oldest bucket that is not throttled among the first
+    /// [`EVICT_PROBES`], or the oldest outright.
     pub fn allow(&self, ip: IpAddr, now: u64) -> bool {
         let ip = enroll_bucket(ip);
-        let mut map = self.windows.lock().unwrap_or_else(|e| e.into_inner());
         let window = now / ENROLL_WINDOW_SECS;
-        if map.len() >= ENROLL_LIMITER_MAX_ADDRS && !map.contains_key(&ip) {
-            map.retain(|_, (w, _)| *w == window);
-            if map.len() >= ENROLL_LIMITER_MAX_ADDRS {
-                // Evict a bucket that is not over its limit, if any, so the
-                // ones being throttled stay throttled.
-                let victim = map
-                    .iter()
-                    .find(|(_, (_, n))| *n < self.per_window)
-                    .or_else(|| map.iter().next())
-                    .map(|(k, _)| *k);
-                if let Some(k) = victim {
-                    map.remove(&k);
-                }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &mut *g;
+        if !inner.windows.contains_key(&ip) {
+            if inner.windows.len() >= self.max_addrs && inner.swept != Some(window) {
+                inner.swept = Some(window);
+                inner.windows.retain(|_, (w, _)| *w == window);
+                let windows = &inner.windows;
+                inner.order.retain(|k| windows.contains_key(k));
             }
+            if inner.windows.len() >= self.max_addrs {
+                self.evict_one(inner, window);
+            }
+            inner.windows.insert(ip, (window, 0));
+            inner.order.push_back(ip);
         }
-        let entry = map.entry(ip).or_insert((window, 0));
+        let entry = inner.windows.get_mut(&ip).expect("inserted above");
         if entry.0 != window {
             *entry = (window, 0);
         }
@@ -119,6 +142,34 @@ impl EnrollLimiter {
         }
         entry.1 += 1;
         true
+    }
+
+    fn evict_one(&self, inner: &mut LimiterInner, window: u64) {
+        for _ in 0..EVICT_PROBES.min(inner.order.len()) {
+            let Some(k) = inner.order.pop_front() else {
+                return;
+            };
+            let throttled = inner
+                .windows
+                .get(&k)
+                .is_some_and(|(w, n)| *w == window && *n >= self.per_window);
+            if throttled {
+                inner.order.push_back(k);
+            } else {
+                inner.windows.remove(&k);
+                return;
+            }
+        }
+        if let Some(k) = inner.order.pop_front() {
+            inner.windows.remove(&k);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        let g = self.inner.lock().unwrap();
+        assert_eq!(g.windows.len(), g.order.len());
+        g.windows.len()
     }
 }
 
@@ -886,6 +937,45 @@ mod tests {
         let fresh: IpAddr = "198.51.100.1".parse().unwrap();
         assert!(lim.allow(fresh, t), "a new node is not locked out");
         assert!(!lim.allow(fresh, t), "and is still limited");
+    }
+
+    fn v4n(i: u32) -> IpAddr {
+        IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i))
+    }
+
+    #[test]
+    fn a_full_limiter_drops_stale_windows_then_the_oldest_unthrottled() {
+        let t = 100 * ENROLL_WINDOW_SECS;
+        // Stale buckets go first.
+        let lim = EnrollLimiter::with_capacity(1, 4);
+        for i in 0..4 {
+            assert!(lim.allow(v4n(i), t));
+        }
+        let next = t + ENROLL_WINDOW_SECS;
+        assert!(lim.allow(v4n(10), next));
+        assert_eq!(lim.len(), 1, "the old window's buckets are gone");
+
+        // Within a window, throttled buckets stay and the oldest other goes.
+        let lim = EnrollLimiter::with_capacity(2, 4);
+        for i in 0..4 {
+            assert!(lim.allow(v4n(i), t));
+        }
+        assert!(lim.allow(v4n(0), t)); // 0 is now at its limit
+        assert!(!lim.allow(v4n(0), t));
+        assert!(lim.allow(v4n(20), t)); // evicts 1, not 0
+        assert_eq!(lim.len(), 4);
+        assert!(!lim.allow(v4n(0), t), "the throttled bucket kept its count");
+        assert!(lim.allow(v4n(1), t), "1 was evicted and starts over");
+
+        // All throttled: the oldest goes anyway; the table never grows.
+        let lim = EnrollLimiter::with_capacity(1, 3);
+        for i in 0..3 {
+            assert!(lim.allow(v4n(i), t));
+        }
+        assert!(lim.allow(v4n(30), t));
+        assert_eq!(lim.len(), 3);
+        assert!(lim.allow(v4n(0), t), "0 was the oldest");
+        assert_eq!(lim.len(), 3);
     }
 
     #[test]

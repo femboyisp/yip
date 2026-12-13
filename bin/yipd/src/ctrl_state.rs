@@ -650,6 +650,68 @@ mod tests {
     }
 
     #[test]
+    fn state_files_sit_beside_the_state_path() {
+        let st = Path::new("/var/lib/yip/n.ctrl");
+        assert_eq!(cert_path(st), PathBuf::from("/var/lib/yip/n.ctrl.cert"));
+        assert_eq!(netmap_path(st), PathBuf::from("/var/lib/yip/n.ctrl.netmap"));
+        assert_eq!(
+            pending_path(st),
+            PathBuf::from("/var/lib/yip/n.ctrl.pending")
+        );
+    }
+
+    #[test]
+    fn unreadable_state_is_an_error_not_a_fresh_start() {
+        let dir = test_dir("unreadable");
+        let st = dir.join("n.ctrl");
+        // A directory where a file should be: not "missing", so not None.
+        std::fs::create_dir_all(&st).unwrap();
+        std::fs::create_dir_all(pending_path(&st)).unwrap();
+        assert!(load_identity(&st).is_err());
+        assert!(load_pending(&st).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_parents_are_created_private() {
+        let dir = test_dir("parents");
+        let deep = dir.join("a").join("b").join("n.ctrl");
+        ensure_parent(&deep).unwrap();
+        let parent = deep.parent().unwrap();
+        assert!(parent.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(parent).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        // An existing parent, and a bare file name, are fine as they are.
+        ensure_parent(&deep).unwrap();
+        ensure_parent(Path::new("n.ctrl")).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn another_keys_pending_enrolment_is_not_reused() {
+        let dir = test_dir("pending-other");
+        let seen = std::cell::RefCell::new(Vec::new());
+        let fail = |p: &EnrollParams<'_>| -> Result<_, String> {
+            seen.borrow_mut().push(p.sign_key.to_bytes());
+            Err("down".into())
+        };
+        let mut a = base_config(&dir);
+        assert!(prepare(&mut a, None, false, &fail).is_err());
+        let mut b = base_config(&dir); // a new X25519 key, same controller and state
+        assert!(prepare(&mut b, None, false, &fail).is_err());
+        let keys = seen.borrow();
+        assert_ne!(
+            keys[0], keys[1],
+            "a different node gets its own signing key"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_failed_enrolment_is_retried_as_the_same_node() {
         let dir = test_dir("retry");
         let seen = std::cell::RefCell::new(Vec::new());
@@ -810,7 +872,10 @@ mod tests {
         assert_eq!(cli.endpoint.as_deref(), Some("198.51.100.1:51820"));
         assert!(cli.insecure && cli.allow_exit);
 
-        let d = parse_cli_control("u".into(), &mut args(&[])).unwrap();
+        let d =
+            parse_cli_control("u".into(), &mut args(&["--accept-routes", "10.9.0.0/16"])).unwrap();
+        assert_eq!(d.url, "u");
+        assert_eq!(d.accept_routes.as_deref(), Some("10.9.0.0/16"));
         assert_eq!(
             (d.device.as_str(), d.listen.as_str()),
             ("yip0", "0.0.0.0:443")

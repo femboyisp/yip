@@ -55,20 +55,16 @@ impl RouteLimits {
 }
 
 fn mask_v4(ip: Ipv4Addr, prefix: u8) -> u32 {
-    let bits = u32::from(ip);
-    match prefix {
+    match prefix.min(32) {
         0 => 0,
-        p if p >= 32 => bits,
-        p => bits & (u32::MAX << (32 - p)),
+        p => u32::from(ip) & (u32::MAX << (32 - p)),
     }
 }
 
 fn mask_v6(ip: Ipv6Addr, prefix: u8) -> u128 {
-    let bits = u128::from(ip);
-    match prefix {
+    match prefix.min(128) {
         0 => 0,
-        p if p >= 128 => bits,
-        p => bits & (u128::MAX << (128 - p)),
+        p => u128::from(ip) & (u128::MAX << (128 - p)),
     }
 }
 
@@ -259,6 +255,20 @@ mod tests {
             kept,
             vec![v4("128.0.0.0/1"), v4("64.0.0.0/2"), v4("192.168.1.0/24")]
         );
+    }
+
+    #[test]
+    fn masks_clamp_out_of_range_prefixes() {
+        let ip: Ipv4Addr = "10.1.2.3".parse().unwrap();
+        assert_eq!(mask_v4(ip, 32), u32::from(ip));
+        assert_eq!(mask_v4(ip, 40), u32::from(ip));
+        assert_eq!(mask_v4(ip, 8), 0x0a00_0000);
+        assert_eq!(mask_v4(ip, 0), 0);
+        let ip6: Ipv6Addr = "fd00::1".parse().unwrap();
+        assert_eq!(mask_v6(ip6, 128), u128::from(ip6));
+        assert_eq!(mask_v6(ip6, 200), u128::from(ip6));
+        assert_eq!(mask_v6(ip6, 8), 0xfd << 120);
+        assert_eq!(mask_v6(ip6, 0), 0);
     }
 
     #[test]

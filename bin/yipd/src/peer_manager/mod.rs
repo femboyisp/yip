@@ -678,6 +678,8 @@ pub struct PeerManager {
     ctrl_accept_v6: Vec<(Ipv6Addr, u8)>,
     /// The kernel routes last handed to `ctrl_route_sync`.
     ctrl_desired_routes: std::collections::BTreeSet<crate::ctrl_routes::Route>,
+    /// The controller's addresses the kernel routes were last built with.
+    ctrl_controller_ips: Vec<std::net::IpAddr>,
 }
 
 /// Summary report returned after a dynamic configuration reload.
@@ -906,6 +908,7 @@ impl PeerManager {
             ctrl_accept_v4: Vec::new(),
             ctrl_accept_v6: Vec::new(),
             ctrl_desired_routes: std::collections::BTreeSet::new(),
+            ctrl_controller_ips: Vec::new(),
         };
 
         // Roots are pre-vetted (CA-signed root set) and therefore always-admit,
@@ -2068,9 +2071,9 @@ impl PeerManager {
             .clone()
             .filter(|_| client.is_some() && self.shard_id == 0 && self.ctrl_route_sync.is_none())
         {
-            match crate::ctrl_routes::RouteSync::spawn(Box::new(crate::ctrl_routes::IpRoute {
+            match crate::ctrl_routes::RouteSync::spawn(Box::new(crate::ctrl_routes::IpRoute::new(
                 device,
-            })) {
+            ))) {
                 Ok(rs) => self.ctrl_route_sync = Some(rs),
                 Err(e) => eprintln!("yipd: {e}; controller routes will not reach the kernel"),
             }
@@ -2108,10 +2111,15 @@ impl PeerManager {
     /// Drains any pending [`yip_proto::ctrl::NetmapDelta`] updates from `yip-ctrl`
     /// and applies them live without restarting the tunnel. Never blocks.
     pub fn poll_ctrl_sync(&mut self) -> usize {
-        let deltas = match self.ctrl_sync.as_mut() {
-            Some(c) => c.poll_deltas(),
+        let (deltas, controller_ips) = match self.ctrl_sync.as_mut() {
+            Some(c) => (c.poll_deltas(), c.controller_ips()),
             None => return 0,
         };
+        if controller_ips != self.ctrl_controller_ips {
+            // An exit route must pin the controller outside the tunnel.
+            self.ctrl_controller_ips = controller_ips;
+            self.sync_ctrl_kernel_routes();
+        }
         let count = deltas.len();
         for delta in deltas {
             if delta.keepalive {
@@ -2432,6 +2440,13 @@ impl PeerManager {
         for &(ip, pfx) in self.static_allowed_v6.values().flatten() {
             desired.insert(Route::v6(ip, pfx));
         }
+        // Underlay addresses an exit route must not swallow.
+        let underlay = self
+            .peers
+            .iter()
+            .filter_map(|p| p.endpoint.map(|e| e.ip()))
+            .chain(self.ctrl_controller_ips.iter().copied());
+        let desired = crate::ctrl_routes::for_kernel(&desired, underlay);
         if desired == self.ctrl_desired_routes {
             return;
         }
