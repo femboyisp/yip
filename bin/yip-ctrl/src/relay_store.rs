@@ -1,0 +1,1424 @@
+//! Relays, mesh root set chains and per-relay roots manifests (#386).
+//!
+//! The `op_*` functions run on the store's single SQLite writer thread
+//! (see `store.rs`); [`dispatch`] notifies the [`RelayHub`] of every bumped
+//! relay manifest after the op's transaction has committed.
+
+use std::collections::BTreeSet;
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
+use yip_membership::cert::RootSet;
+use yip_membership::network_id::{
+    is_self_certifying, verify_root_chain, ChainError, MAX_ROOT_CHAIN,
+};
+use yip_proto::ctrl::{
+    CreateRelayRequest, CreateRelayResponse, MeshRelaysResponse, MoveView, PinMeshRelaysRequest,
+    PutMeshRootsRequest, RelayManifest, RootsEntry, UpdateRelayRequest,
+};
+
+use crate::relay_assign::Step;
+use crate::relay_hub::RelayHub;
+use crate::store::{
+    decode_hex, decode_hex_32, hex_encode, now_unix, random_hex, StoreError, StoreHandle,
+};
+
+type Reply<T> = oneshot::Sender<Result<T, StoreError>>;
+
+/// Relay commands for the store's writer thread.
+pub(crate) enum RelayCmd {
+    AddRelay {
+        req: CreateRelayRequest,
+        reply: Reply<CreateRelayResponse>,
+    },
+    UpdateRelay {
+        id: String,
+        req: UpdateRelayRequest,
+        reply: Reply<()>,
+    },
+    RelayByToken {
+        token: String,
+        reply: Reply<Option<String>>,
+    },
+    PutMeshRoots {
+        mesh_id: String,
+        req: PutMeshRootsRequest,
+        reply: Reply<u64>,
+    },
+    PinMeshRelays {
+        mesh_id: String,
+        req: PinMeshRelaysRequest,
+        reply: Reply<()>,
+    },
+    MeshRelays {
+        mesh_id: String,
+        reply: Reply<MeshRelaysResponse>,
+    },
+    RelayManifest {
+        relay_id: String,
+        since: u64,
+        reply: Reply<RelayManifest>,
+    },
+    AckRelay {
+        relay_id: String,
+        since: u64,
+        now: u64,
+        reply: Reply<()>,
+    },
+}
+
+impl StoreHandle {
+    /// Register a relay; the returned token is shown only this once.
+    pub async fn add_relay(
+        &self,
+        req: CreateRelayRequest,
+    ) -> Result<CreateRelayResponse, StoreError> {
+        self.relay_request(|reply| RelayCmd::AddRelay { req, reply })
+            .await
+    }
+
+    /// Change a relay's `status`, `weight`, `region` or `asn`.
+    pub async fn update_relay(
+        &self,
+        id: String,
+        req: UpdateRelayRequest,
+    ) -> Result<(), StoreError> {
+        self.relay_request(|reply| RelayCmd::UpdateRelay { id, req, reply })
+            .await
+    }
+
+    /// The id of the relay whose pull token is `token`, if any.
+    pub async fn relay_by_token(&self, token: String) -> Result<Option<String>, StoreError> {
+        self.relay_request(|reply| RelayCmd::RelayByToken { token, reply })
+            .await
+    }
+
+    /// Append a root set to a mesh's chain; returns the new effective root
+    /// set's version.
+    pub async fn put_mesh_roots(
+        &self,
+        mesh_id: String,
+        req: PutMeshRootsRequest,
+    ) -> Result<u64, StoreError> {
+        self.relay_request(|reply| RelayCmd::PutMeshRoots {
+            mesh_id,
+            req,
+            reply,
+        })
+        .await
+    }
+
+    /// Pin a mesh to 1–2 relays, or clear the pin.
+    pub async fn pin_mesh_relays(
+        &self,
+        mesh_id: String,
+        req: PinMeshRelaysRequest,
+    ) -> Result<(), StoreError> {
+        self.relay_request(|reply| RelayCmd::PinMeshRelays {
+            mesh_id,
+            req,
+            reply,
+        })
+        .await
+    }
+
+    /// A mesh's current relays, pin and move in progress.
+    pub async fn mesh_relays(&self, mesh_id: String) -> Result<MeshRelaysResponse, StoreError> {
+        self.relay_request(|reply| RelayCmd::MeshRelays { mesh_id, reply })
+            .await
+    }
+
+    /// A relay's roots manifest: a full snapshot for `since == 0`, else
+    /// the changes after `since`.
+    pub async fn relay_manifest(
+        &self,
+        relay_id: String,
+        since: u64,
+    ) -> Result<RelayManifest, StoreError> {
+        self.relay_request(|reply| RelayCmd::RelayManifest {
+            relay_id,
+            since,
+            reply,
+        })
+        .await
+    }
+
+    /// Record that a relay has applied its manifest up to `since` and
+    /// pulled at `now`.
+    pub async fn ack_relay(
+        &self,
+        relay_id: String,
+        since: u64,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        self.relay_request(|reply| RelayCmd::AckRelay {
+            relay_id,
+            since,
+            now,
+            reply,
+        })
+        .await
+    }
+}
+
+pub(crate) fn dispatch(conn: &Connection, hub: &RelayHub, cmd: RelayCmd) {
+    match cmd {
+        RelayCmd::AddRelay { req, reply } => {
+            let _ = reply.send(op_add_relay(conn, req));
+        }
+        RelayCmd::UpdateRelay { id, req, reply } => {
+            let _ = reply.send(op_update_relay(conn, &id, req));
+        }
+        RelayCmd::RelayByToken { token, reply } => {
+            let _ = reply.send(op_relay_by_token(conn, &token));
+        }
+        RelayCmd::PutMeshRoots {
+            mesh_id,
+            req,
+            reply,
+        } => {
+            let res = op_put_mesh_roots(conn, &mesh_id, req).map(|(version, bumped)| {
+                notify_all(hub, &bumped);
+                version
+            });
+            let _ = reply.send(res);
+        }
+        RelayCmd::PinMeshRelays {
+            mesh_id,
+            req,
+            reply,
+        } => {
+            let _ = reply.send(op_pin_mesh_relays(conn, &mesh_id, req));
+        }
+        RelayCmd::MeshRelays { mesh_id, reply } => {
+            let _ = reply.send(op_mesh_relays(conn, &mesh_id));
+        }
+        RelayCmd::RelayManifest {
+            relay_id,
+            since,
+            reply,
+        } => {
+            let _ = reply.send(op_relay_manifest(conn, &relay_id, since));
+        }
+        RelayCmd::AckRelay {
+            relay_id,
+            since,
+            now,
+            reply,
+        } => {
+            let _ = reply.send(op_ack_relay(conn, &relay_id, since, now));
+        }
+    }
+}
+
+/// Tell long-polling relays about manifest revisions committed by an op.
+pub(crate) fn notify_all(hub: &RelayHub, bumped: &[(String, u64)]) {
+    for (relay_id, rev) in bumped {
+        hub.notify(relay_id, *rev);
+    }
+}
+
+/// A move in progress, as persisted in `mesh_relays.move_json` (the
+/// reconciler owns its lifecycle).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PersistedMove {
+    pub step: Step,
+    /// `hydrate` or `dwell`.
+    pub phase: String,
+    pub started: u64,
+    pub target_rev: u64,
+    pub prev: Vec<String>,
+    pub cleaned: bool,
+}
+
+/// Most bytes in a relay's `region`.
+const MAX_REGION_LEN: usize = 64;
+/// Most bytes in a relay's `uri`.
+const MAX_URI_LEN: usize = 255;
+const RELAY_STATUSES: [&str; 3] = ["active", "draining", "offline"];
+
+fn internal(e: impl std::fmt::Display) -> StoreError {
+    StoreError::Internal(e.to_string())
+}
+
+fn mesh_exists(conn: &Connection, mesh_id: &str) -> Result<(), StoreError> {
+    conn.query_row(
+        "SELECT 1 FROM meshes WHERE id = ?1",
+        params![mesh_id],
+        |_| Ok(()),
+    )
+    .optional()
+    .map_err(internal)?
+    .ok_or_else(|| StoreError::NotFound(format!("mesh '{mesh_id}' not found")))
+}
+
+fn relay_exists(conn: &Connection, relay_id: &str) -> Result<bool, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM relays WHERE id = ?1",
+            params![relay_id],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(internal)?
+        .is_some())
+}
+
+/// Bump `relay_id`'s manifest revision and stamp the `(relay, network)`
+/// entry with it. Returns the new revision.
+fn manifest_stamp(
+    conn: &Connection,
+    relay_id: &str,
+    network_id: &str,
+    removed: bool,
+) -> Result<u64, StoreError> {
+    let rev: i64 = conn
+        .query_row(
+            "UPDATE relays SET manifest_rev = manifest_rev + 1 WHERE id = ?1 RETURNING manifest_rev",
+            params![relay_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(|| StoreError::NotFound(format!("relay '{relay_id}' not found")))?;
+    conn.execute(
+        "INSERT INTO relay_manifest (relay_id, network_id, rev, removed) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (relay_id, network_id) DO UPDATE SET rev = excluded.rev, removed = excluded.removed",
+        params![relay_id, network_id, rev, i64::from(removed)],
+    )
+    .map_err(internal)?;
+    Ok(rev as u64)
+}
+
+/// Add (or refresh) `network_id` in `relay_id`'s manifest. Returns the
+/// relay's new manifest revision; notify the [`RelayHub`] after commit.
+pub(crate) fn manifest_upsert(
+    conn: &Connection,
+    relay_id: &str,
+    network_id: &str,
+) -> Result<u64, StoreError> {
+    manifest_stamp(conn, relay_id, network_id, false)
+}
+
+/// Remove `network_id` from `relay_id`'s manifest. Returns the relay's new
+/// manifest revision; notify the [`RelayHub`] after commit.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the relay reconciler (#386) removes entries")
+)]
+pub(crate) fn manifest_remove(
+    conn: &Connection,
+    relay_id: &str,
+    network_id: &str,
+) -> Result<u64, StoreError> {
+    manifest_stamp(conn, relay_id, network_id, true)
+}
+
+fn validate_relay_id(id: &str) -> Result<(), StoreError> {
+    let ok = (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if ok {
+        Ok(())
+    } else {
+        Err(StoreError::BadRequest(
+            "relay id must be 1-64 characters of a-z, 0-9 and '-'".into(),
+        ))
+    }
+}
+
+/// A UDP relay endpoint: `ip:port`, `[v6]:port` or `host:port`. TLS and
+/// REALITY relays are not controller-managed.
+fn validate_relay_uri(uri: &str) -> Result<(), StoreError> {
+    let bad = |why: &str| Err(StoreError::BadRequest(format!("relay uri '{uri}': {why}")));
+    if uri.is_empty() || uri.len() > MAX_URI_LEN {
+        return bad("must be 1-255 bytes");
+    }
+    if uri.contains("://") {
+        return bad("only UDP relays (host:port) are supported");
+    }
+    if uri
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return bad("must not contain whitespace");
+    }
+    let Some((host, port)) = uri.rsplit_once(':') else {
+        return bad("expected host:port");
+    };
+    if host.is_empty() || !matches!(port.parse::<u16>(), Ok(p) if p != 0) {
+        return bad("expected host:port with a port in 1-65535");
+    }
+    Ok(())
+}
+
+fn validate_region(region: &str) -> Result<(), StoreError> {
+    if region.trim().is_empty() || region.len() > MAX_REGION_LEN {
+        return Err(StoreError::BadRequest(format!(
+            "relay region must be 1-{MAX_REGION_LEN} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_weight(weight: u32) -> Result<(), StoreError> {
+    if weight == 0 {
+        return Err(StoreError::BadRequest(
+            "relay weight must be at least 1".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn op_add_relay(
+    conn: &Connection,
+    req: CreateRelayRequest,
+) -> Result<CreateRelayResponse, StoreError> {
+    validate_relay_id(&req.id)?;
+    validate_relay_uri(&req.uri)?;
+    validate_region(&req.region)?;
+    validate_weight(req.weight)?;
+    if relay_exists(conn, &req.id)? {
+        return Err(StoreError::Conflict(format!(
+            "relay '{}' already exists",
+            req.id
+        )));
+    }
+    // A bearer secret: only its hash is stored.
+    let token = random_hex(32);
+    let token_hash = hex_encode(blake3::hash(token.as_bytes()).as_bytes());
+    conn.execute(
+        "INSERT INTO relays (id, uri, region, asn, weight, status, token_hash, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7)",
+        params![
+            req.id,
+            req.uri,
+            req.region.trim(),
+            i64::from(req.asn),
+            i64::from(req.weight),
+            token_hash,
+            now_unix() as i64,
+        ],
+    )
+    .map_err(|e| StoreError::Internal(format!("insert relay: {e}")))?;
+    Ok(CreateRelayResponse { id: req.id, token })
+}
+
+fn op_update_relay(conn: &Connection, id: &str, req: UpdateRelayRequest) -> Result<(), StoreError> {
+    if let Some(ref s) = req.status {
+        if !RELAY_STATUSES.contains(&s.as_str()) {
+            return Err(StoreError::BadRequest(format!(
+                "relay status must be one of {}",
+                RELAY_STATUSES.join(", ")
+            )));
+        }
+    }
+    if let Some(w) = req.weight {
+        validate_weight(w)?;
+    }
+    if let Some(ref r) = req.region {
+        validate_region(r)?;
+    }
+    let n = conn
+        .execute(
+            "UPDATE relays SET status = COALESCE(?2, status), weight = COALESCE(?3, weight),
+                 region = COALESCE(?4, region), asn = COALESCE(?5, asn)
+             WHERE id = ?1",
+            params![
+                id,
+                req.status,
+                req.weight.map(i64::from),
+                req.region.as_deref().map(str::trim),
+                req.asn.map(i64::from),
+            ],
+        )
+        .map_err(internal)?;
+    if n == 0 {
+        return Err(StoreError::NotFound(format!("relay '{id}' not found")));
+    }
+    Ok(())
+}
+
+fn op_relay_by_token(conn: &Connection, token: &str) -> Result<Option<String>, StoreError> {
+    let presented = blake3::hash(token.trim().as_bytes());
+    let mut stmt = conn
+        .prepare("SELECT id, token_hash FROM relays")
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(internal)?;
+    // Compare against every relay (no early exit); `blake3::Hash`
+    // equality is constant-time.
+    let mut found = None;
+    for row in rows {
+        let (id, stored) = row.map_err(internal)?;
+        let Ok(stored) = decode_hex_32(&stored) else {
+            continue;
+        };
+        if blake3::Hash::from_bytes(stored) == presented && found.is_none() {
+            found = Some(id);
+        }
+    }
+    Ok(found)
+}
+
+fn chain_refused(id: &[u8; 16], e: ChainError) -> StoreError {
+    StoreError::BadRequest(match e {
+        ChainError::GenesisMismatch if is_self_certifying(id) => {
+            "network id looks derived but does not match the CA key; use `yip-ca network-id`".into()
+        }
+        e => format!("root set refused: {e}"),
+    })
+}
+
+/// Append a root set to `mesh_id`'s chain. Returns the new effective root
+/// set's version and the `(relay, manifest_rev)` pairs bumped.
+fn op_put_mesh_roots(
+    conn: &Connection,
+    mesh_id: &str,
+    req: PutMeshRootsRequest,
+) -> Result<(u64, Vec<(String, u64)>), StoreError> {
+    let id: [u8; 16] = decode_hex(&req.network_id)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| StoreError::BadRequest("network_id must be 32 hex characters".into()))?;
+    let net = hex_encode(&id);
+    let rs_bytes = decode_hex(&req.roots_hex)
+        .map_err(|e| StoreError::BadRequest(format!("roots_hex: {e}")))?;
+    let rs = RootSet::decode(&rs_bytes)
+        .ok_or_else(|| StoreError::BadRequest("roots_hex is not an encoded root set".into()))?;
+
+    let tx = conn.unchecked_transaction().map_err(internal)?;
+    let ca_json: String = tx
+        .query_row(
+            "SELECT ca_pubkeys_json FROM meshes WHERE id = ?1",
+            params![mesh_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(|| StoreError::NotFound(format!("mesh '{mesh_id}' not found")))?;
+    let ca_strs: Vec<String> = serde_json::from_str(&ca_json).unwrap_or_default();
+    let ca_pks: Vec<[u8; 32]> = ca_strs
+        .iter()
+        .filter_map(|s| decode_hex_32(s).ok())
+        .collect();
+    if ca_pks.is_empty() {
+        return Err(StoreError::BadRequest(
+            "mesh has no configured ca_pubkeys; relays serve only meshes with a CA".into(),
+        ));
+    }
+    if !rs.verify_rootset(&ca_pks) {
+        return Err(StoreError::BadRequest(
+            "root set is not signed by any of the mesh's ca_pubkeys".into(),
+        ));
+    }
+
+    let existing: Option<(String, String)> = tx
+        .query_row(
+            "SELECT network_id, chain_json FROM mesh_roots WHERE mesh_id = ?1",
+            params![mesh_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let mut chain_hex: Vec<String> = match existing {
+        Some((stored, _)) if stored != net => {
+            return Err(StoreError::BadRequest(format!(
+                "mesh is network {stored}; root sets for network {net} cannot be added to it"
+            )));
+        }
+        Some((_, chain_json)) => serde_json::from_str(&chain_json).map_err(internal)?,
+        None => {
+            let taken: Option<String> = tx
+                .query_row(
+                    "SELECT mesh_id FROM mesh_roots WHERE network_id = ?1",
+                    params![net],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(internal)?;
+            if let Some(other) = taken {
+                return Err(StoreError::Conflict(format!(
+                    "network {net} already belongs to mesh {other}"
+                )));
+            }
+            Vec::new()
+        }
+    };
+    if chain_hex.len() >= MAX_ROOT_CHAIN {
+        return Err(StoreError::BadRequest(format!(
+            "the root set chain already has {MAX_ROOT_CHAIN} links, the most allowed; \
+             start a new network to rotate further"
+        )));
+    }
+    let mut chain: Vec<RootSet> = chain_hex
+        .iter()
+        .map(|h| {
+            decode_hex(h)
+                .ok()
+                .and_then(|b| RootSet::decode(&b))
+                .ok_or_else(|| StoreError::Internal("stored root set chain is corrupt".into()))
+        })
+        .collect::<Result<_, _>>()?;
+    if let Some(last) = chain.last() {
+        if rs.version <= last.version {
+            return Err(StoreError::BadRequest(format!(
+                "root set version {} is not higher than the current version {}",
+                rs.version, last.version
+            )));
+        }
+    }
+    let version = rs.version;
+    chain.push(rs);
+    verify_root_chain(&id, &chain).map_err(|e| chain_refused(&id, e))?;
+    chain_hex.push(hex_encode(&rs_bytes));
+
+    tx.execute(
+        "INSERT INTO mesh_roots (mesh_id, network_id, chain_json, updated_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (mesh_id) DO UPDATE SET chain_json = excluded.chain_json, updated_at = excluded.updated_at",
+        params![
+            mesh_id,
+            net,
+            serde_json::to_string(&chain_hex).map_err(internal)?,
+            now_unix() as i64,
+        ],
+    )
+    .map_err(internal)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO mesh_relays (mesh_id) VALUES (?1)",
+        params![mesh_id],
+    )
+    .map_err(internal)?;
+
+    // Every relay serving the network applies the new chain: both slots,
+    // the target of a move in progress, and any relay still holding it
+    // (e.g. the one being moved off during the dwell).
+    let mut serving: BTreeSet<String> = BTreeSet::new();
+    let slots: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT relays_json, move_json FROM mesh_relays WHERE mesh_id = ?1",
+            params![mesh_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    if let Some((relays_json, move_json)) = slots {
+        serving.extend(serde_json::from_str::<Vec<String>>(&relays_json).unwrap_or_default());
+        if let Some(mv) = move_json.and_then(|j| serde_json::from_str::<PersistedMove>(&j).ok()) {
+            match mv.step {
+                Step::AddSlot { to } | Step::ReplaceSlot { to, .. } => {
+                    serving.insert(to);
+                }
+                Step::RemoveSlot { .. } => {}
+            }
+        }
+    }
+    {
+        let mut stmt = tx
+            .prepare("SELECT relay_id FROM relay_manifest WHERE network_id = ?1 AND removed = 0")
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map(params![net], |r| r.get::<_, String>(0))
+            .map_err(internal)?;
+        for r in rows {
+            serving.insert(r.map_err(internal)?);
+        }
+    }
+    let mut bumped = Vec::new();
+    for relay_id in serving {
+        if relay_exists(&tx, &relay_id)? {
+            let rev = manifest_upsert(&tx, &relay_id, &net)?;
+            bumped.push((relay_id, rev));
+        }
+    }
+    tx.commit().map_err(internal)?;
+    Ok((version, bumped))
+}
+
+fn op_pin_mesh_relays(
+    conn: &Connection,
+    mesh_id: &str,
+    req: PinMeshRelaysRequest,
+) -> Result<(), StoreError> {
+    mesh_exists(conn, mesh_id)?;
+    let pin_json = match req.relays {
+        None => None,
+        Some(ids) => {
+            if !(1..=2).contains(&ids.len()) {
+                return Err(StoreError::BadRequest(
+                    "a pin lists 1 or 2 relay ids".into(),
+                ));
+            }
+            if ids.len() == 2 && ids[0] == ids[1] {
+                return Err(StoreError::BadRequest("pinned relays must differ".into()));
+            }
+            for id in &ids {
+                if !relay_exists(conn, id)? {
+                    return Err(StoreError::BadRequest(format!("unknown relay '{id}'")));
+                }
+            }
+            Some(serde_json::to_string(&ids).map_err(internal)?)
+        }
+    };
+    conn.execute(
+        "INSERT INTO mesh_relays (mesh_id, pin_json) VALUES (?1, ?2)
+         ON CONFLICT (mesh_id) DO UPDATE SET pin_json = excluded.pin_json",
+        params![mesh_id, pin_json],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+fn move_view(mv: PersistedMove) -> MoveView {
+    let (kind, from, to) = match mv.step {
+        Step::AddSlot { to } => ("add_slot", None, Some(to)),
+        Step::ReplaceSlot { from, to } => ("replace_slot", Some(from), Some(to)),
+        Step::RemoveSlot { from } => ("remove_slot", Some(from), None),
+    };
+    MoveView {
+        kind: kind.into(),
+        from,
+        to,
+        phase: mv.phase,
+    }
+}
+
+fn op_mesh_relays(conn: &Connection, mesh_id: &str) -> Result<MeshRelaysResponse, StoreError> {
+    mesh_exists(conn, mesh_id)?;
+    let row: Option<(String, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT relays_json, pin_json, move_json FROM mesh_relays WHERE mesh_id = ?1",
+            params![mesh_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((relays_json, pin_json, move_json)) = row else {
+        return Ok(MeshRelaysResponse {
+            relays: Vec::new(),
+            pinned: false,
+            moving: None,
+            note: None,
+        });
+    };
+    Ok(MeshRelaysResponse {
+        relays: serde_json::from_str(&relays_json).map_err(internal)?,
+        pinned: pin_json.is_some(),
+        moving: move_json
+            .and_then(|j| serde_json::from_str::<PersistedMove>(&j).ok())
+            .map(move_view),
+        note: None,
+    })
+}
+
+fn op_relay_manifest(
+    conn: &Connection,
+    relay_id: &str,
+    since: u64,
+) -> Result<RelayManifest, StoreError> {
+    let rev: i64 = conn
+        .query_row(
+            "SELECT manifest_rev FROM relays WHERE id = ?1",
+            params![relay_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(|| StoreError::NotFound(format!("relay '{relay_id}' not found")))?;
+    let rev = rev as u64;
+    // A relay claiming a revision this controller never issued (e.g. after
+    // a database restore) is resynchronised from scratch.
+    let full_snapshot = since == 0 || since > rev;
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.network_id, m.removed, r.chain_json
+             FROM relay_manifest m LEFT JOIN mesh_roots r ON r.network_id = m.network_id
+             WHERE m.relay_id = ?1 AND m.rev > ?2
+             ORDER BY m.network_id",
+        )
+        .map_err(internal)?;
+    let after = if full_snapshot { -1 } else { since as i64 };
+    let rows = stmt
+        .query_map(params![relay_id, after], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)? != 0,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(internal)?;
+    let mut upserts = Vec::new();
+    let mut removals = Vec::new();
+    for row in rows {
+        let (network_id, removed, chain_json) = row.map_err(internal)?;
+        match (removed, chain_json) {
+            (false, Some(chain_json)) => upserts.push(RootsEntry {
+                network_id,
+                chain_hex: serde_json::from_str(&chain_json).map_err(internal)?,
+            }),
+            // A snapshot lists live entries only; the relay drops the rest.
+            _ if full_snapshot => {}
+            // Removed, or its mesh's roots are gone.
+            _ => removals.push(network_id),
+        }
+    }
+    Ok(RelayManifest {
+        relay_id: relay_id.to_string(),
+        rev,
+        full_snapshot,
+        upserts,
+        removals,
+    })
+}
+
+fn op_ack_relay(conn: &Connection, relay_id: &str, since: u64, now: u64) -> Result<(), StoreError> {
+    let since = since.min(i64::MAX as u64) as i64;
+    let now = now.min(i64::MAX as u64) as i64;
+    let n = conn
+        .execute(
+            "UPDATE relays SET applied_rev = MAX(applied_rev, MIN(?2, manifest_rev)),
+                 last_seen = ?3, unhealthy = 0
+             WHERE id = ?1",
+            params![relay_id, since, now],
+        )
+        .map_err(internal)?;
+    if n == 0 {
+        return Err(StoreError::NotFound(format!(
+            "relay '{relay_id}' not found"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{init_schema, op_upload_cert, SCHEMA_VERSION};
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::net::SocketAddr;
+    use yip_membership::cert::{cert_signing_body, rootset_signing_body, Cert};
+    use yip_membership::network_id::network_id_from_ca;
+
+    const MESH: &str = "00112233445566778899aabbccddeeff";
+
+    fn key(n: u8) -> SigningKey {
+        SigningKey::from_bytes(&[n; 32])
+    }
+
+    fn pk(k: &SigningKey) -> [u8; 32] {
+        k.verifying_key().to_bytes()
+    }
+
+    /// A root set at `version` listing `keys`, signed by `signer`, as hex.
+    fn rootset(signer: &SigningKey, version: u64, keys: &[[u8; 32]]) -> String {
+        let addr: SocketAddr = "192.0.2.1:4000".parse().unwrap();
+        let mut rs = RootSet {
+            roots: keys.iter().map(|k| (*k, addr)).collect(),
+            version,
+            ca_sig: [0u8; 64],
+        };
+        rs.ca_sig = signer.sign(&rootset_signing_body(&rs)).to_bytes();
+        let mut buf = Vec::new();
+        rs.encode(&mut buf);
+        hex_encode(&buf)
+    }
+
+    /// An in-memory store with mesh `id` trusting `cas`.
+    fn mem_with_mesh(id: &str, cas: &[[u8; 32]]) -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        init_schema(&c).unwrap();
+        add_mesh(&c, id, cas);
+        c
+    }
+
+    fn add_mesh(c: &Connection, id: &str, cas: &[[u8; 32]]) {
+        let cas: Vec<String> = cas.iter().map(|k| hex_encode(k)).collect();
+        c.execute(
+            "INSERT INTO meshes (id, name, ca_pubkeys_json, created_at) VALUES (?1, 'm', ?2, 0)",
+            params![id, serde_json::to_string(&cas).unwrap()],
+        )
+        .unwrap();
+    }
+
+    fn relay(c: &Connection, id: &str) -> String {
+        op_add_relay(
+            c,
+            CreateRelayRequest {
+                id: id.into(),
+                uri: "192.0.2.9:4000".into(),
+                region: "eu".into(),
+                asn: 64500,
+                weight: 1,
+            },
+        )
+        .unwrap()
+        .token
+    }
+
+    fn manifest_rev(c: &Connection, id: &str) -> u64 {
+        c.query_row(
+            "SELECT manifest_rev FROM relays WHERE id = ?1",
+            params![id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap() as u64
+    }
+
+    fn roots(net: &[u8; 16], roots_hex: String) -> PutMeshRootsRequest {
+        PutMeshRootsRequest {
+            network_id: hex_encode(net),
+            roots_hex,
+        }
+    }
+
+    fn bad_request(r: Result<impl std::fmt::Debug, StoreError>) -> String {
+        match r {
+            Err(StoreError::BadRequest(m)) => m,
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_v1_database_upgrades_to_v2() {
+        let dir = std::env::temp_dir().join(format!("yip-ctrl-v1-upgrade-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ctrl.db");
+        {
+            // A v1 database: v1 tables only.
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch(
+                "CREATE TABLE meshes (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, ipv4_cidr TEXT, ipv6_cidr TEXT,
+                    ca_addr TEXT, ca_pubkeys_json TEXT NOT NULL DEFAULT '[]',
+                    allow_all INTEGER NOT NULL DEFAULT 1, revision INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL);
+                 INSERT INTO meshes (id, name, created_at) VALUES ('old', 'old', 0);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let c = Connection::open(&db).unwrap();
+        init_schema(&c).unwrap();
+        let v: i64 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 2);
+        assert_eq!(SCHEMA_VERSION, 2);
+        for t in ["relays", "mesh_roots", "mesh_relays", "relay_manifest"] {
+            let n: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    params![t],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "table {t}");
+        }
+        let kept: String = c
+            .query_row("SELECT name FROM meshes WHERE id = 'old'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, "old");
+        drop(c);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn relay_token_is_returned_once_and_authenticates() {
+        let c = mem_with_mesh(MESH, &[]);
+        let token = relay(&c, "relay-1");
+        assert_eq!(token.len(), 64);
+        assert!(decode_hex(&token).is_ok());
+        let stored: String = c
+            .query_row(
+                "SELECT token_hash FROM relays WHERE id = 'relay-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(stored, token, "only a hash of the token is kept");
+        assert_eq!(
+            stored,
+            hex_encode(blake3::hash(token.as_bytes()).as_bytes())
+        );
+        let other = relay(&c, "relay-2");
+        assert_ne!(other, token);
+
+        assert_eq!(
+            op_relay_by_token(&c, &token).unwrap().as_deref(),
+            Some("relay-1")
+        );
+        assert_eq!(
+            op_relay_by_token(&c, &other).unwrap().as_deref(),
+            Some("relay-2")
+        );
+        assert_eq!(op_relay_by_token(&c, &"0".repeat(64)).unwrap(), None);
+        assert_eq!(op_relay_by_token(&c, "").unwrap(), None);
+        assert_eq!(
+            op_relay_by_token(&c, &stored).unwrap(),
+            None,
+            "the hash is not a token"
+        );
+
+        // Duplicates conflict; ids, uris and weights are validated.
+        let mk = |id: &str, uri: &str, weight: u32| CreateRelayRequest {
+            id: id.into(),
+            uri: uri.into(),
+            region: "eu".into(),
+            asn: 1,
+            weight,
+        };
+        assert!(matches!(
+            op_add_relay(&c, mk("relay-1", "192.0.2.1:1", 1)),
+            Err(StoreError::Conflict(_))
+        ));
+        for id in ["", "Relay", "a_b", "a b", &"a".repeat(65)] {
+            bad_request(op_add_relay(&c, mk(id, "192.0.2.1:1", 1)));
+        }
+        for uri in [
+            "",
+            "tls://relay.example:443",
+            "reality://x:1",
+            "relay.example",
+            "x:0",
+            "x:99999",
+        ] {
+            bad_request(op_add_relay(&c, mk("ok", uri, 1)));
+        }
+        bad_request(op_add_relay(&c, mk("ok", "192.0.2.1:1", 0)));
+        op_add_relay(&c, mk("ok", "relay.example:4000", 3)).unwrap();
+
+        // Updates.
+        let upd = |status: Option<&str>, weight: Option<u32>| UpdateRelayRequest {
+            status: status.map(str::to_string),
+            weight,
+            region: None,
+            asn: None,
+        };
+        op_update_relay(&c, "ok", upd(Some("draining"), Some(5))).unwrap();
+        let (status, weight): (String, i64) = c
+            .query_row(
+                "SELECT status, weight FROM relays WHERE id = 'ok'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((status.as_str(), weight), ("draining", 5));
+        bad_request(op_update_relay(&c, "ok", upd(Some("gone"), None)));
+        bad_request(op_update_relay(&c, "ok", upd(None, Some(0))));
+        assert!(matches!(
+            op_update_relay(&c, "nope", upd(Some("offline"), None)),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn roots_for_a_mesh_without_ca_are_refused() {
+        let g = key(1);
+        let c = mem_with_mesh(MESH, &[]);
+        let id = network_id_from_ca(&pk(&g));
+        let msg = bad_request(op_put_mesh_roots(
+            &c,
+            MESH,
+            roots(&id, rootset(&g, 1, &[pk(&g)])),
+        ));
+        assert!(msg.contains("ca_pubkeys"), "{msg}");
+        assert!(matches!(
+            op_put_mesh_roots(&c, "nope", roots(&id, rootset(&g, 1, &[pk(&g)]))),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn derived_network_roots_chain_and_rotation() {
+        let (g, g2, g3, stranger) = (key(1), key(2), key(3), key(9));
+        // The stranger is a mesh CA too, so only the chain rule refuses it.
+        let c = mem_with_mesh(MESH, &[pk(&g), pk(&stranger)]);
+        let id = network_id_from_ca(&pk(&g));
+
+        // A tagged id that the genesis key does not derive.
+        let mut wrong = network_id_from_ca(&pk(&stranger));
+        wrong[5] ^= 1;
+        let msg = bad_request(op_put_mesh_roots(
+            &c,
+            MESH,
+            roots(&wrong, rootset(&g, 1, &[pk(&g)])),
+        ));
+        assert_eq!(
+            msg,
+            "network id looks derived but does not match the CA key; use `yip-ca network-id`"
+        );
+        // Not signed by any mesh CA.
+        bad_request(op_put_mesh_roots(
+            &c,
+            MESH,
+            roots(&id, rootset(&g2, 1, &[pk(&g)])),
+        ));
+        // Not valid hex / not a root set / wrong id length.
+        bad_request(op_put_mesh_roots(&c, MESH, roots(&id, "zz".into())));
+        bad_request(op_put_mesh_roots(&c, MESH, roots(&id, "00".into())));
+        bad_request(op_put_mesh_roots(
+            &c,
+            MESH,
+            PutMeshRootsRequest {
+                network_id: "59".into(),
+                roots_hex: rootset(&g, 1, &[pk(&g)]),
+            },
+        ));
+
+        // Genesis.
+        assert_eq!(
+            op_put_mesh_roots(&c, MESH, roots(&id, rootset(&g, 1, &[pk(&g)])))
+                .unwrap()
+                .0,
+            1
+        );
+        // Rotation signed by G.
+        assert_eq!(
+            op_put_mesh_roots(&c, MESH, roots(&id, rootset(&g, 2, &[pk(&g2)])))
+                .unwrap()
+                .0,
+            2
+        );
+        // Rotation signed by a stranger (a mesh CA, but not a key of root set 2).
+        let msg = bad_request(op_put_mesh_roots(
+            &c,
+            MESH,
+            roots(&id, rootset(&stranger, 3, &[pk(&g3)])),
+        ));
+        assert!(
+            msg.contains("not signed by a key of the previous root set"),
+            "{msg}"
+        );
+        // A version that does not rise.
+        let msg = bad_request(op_put_mesh_roots(
+            &c,
+            MESH,
+            roots(&id, rootset(&g, 2, &[pk(&g)])),
+        ));
+        assert!(msg.contains("not higher than"), "{msg}");
+        // Another network id for the same mesh.
+        let other = network_id_from_ca(&pk(&stranger));
+        let msg = bad_request(op_put_mesh_roots(
+            &c,
+            MESH,
+            roots(&other, rootset(&stranger, 3, &[pk(&stranger)])),
+        ));
+        assert!(msg.contains(&hex_encode(&id)), "{msg}");
+
+        let chain: Vec<String> = serde_json::from_str(
+            &c.query_row(
+                "SELECT chain_json FROM mesh_roots WHERE mesh_id = ?1",
+                params![MESH],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(chain.len(), 2, "refused uploads leave the chain alone");
+
+        // The same network id cannot belong to a second mesh.
+        let m2 = "ffeeddccbbaa99887766554433221100";
+        add_mesh(&c, m2, &[pk(&g)]);
+        assert!(matches!(
+            op_put_mesh_roots(&c, m2, roots(&id, rootset(&g, 1, &[pk(&g)]))),
+            Err(StoreError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn roots_chain_is_capped() {
+        let g = key(1);
+        let c = mem_with_mesh(MESH, &[pk(&g)]);
+        let id = network_id_from_ca(&pk(&g));
+        let full: Vec<String> = vec!["00".into(); MAX_ROOT_CHAIN];
+        c.execute(
+            "INSERT INTO mesh_roots (mesh_id, network_id, chain_json, updated_at) VALUES (?1, ?2, ?3, 0)",
+            params![MESH, hex_encode(&id), serde_json::to_string(&full).unwrap()],
+        )
+        .unwrap();
+        let msg = bad_request(op_put_mesh_roots(
+            &c,
+            MESH,
+            roots(&id, rootset(&g, 99, &[pk(&g)])),
+        ));
+        assert!(msg.contains(&MAX_ROOT_CHAIN.to_string()), "{msg}");
+    }
+
+    #[test]
+    fn a_legacy_network_id_uses_a_self_signed_first_root_set() {
+        let g = key(1);
+        let c = mem_with_mesh(MESH, &[pk(&g)]);
+        let legacy = [7u8; 16];
+        op_put_mesh_roots(&c, MESH, roots(&legacy, rootset(&g, 1, &[pk(&g)]))).unwrap();
+    }
+
+    #[test]
+    fn roots_rotation_bumps_every_serving_relay() {
+        let g = key(1);
+        let c = mem_with_mesh(MESH, &[pk(&g)]);
+        let id = network_id_from_ca(&pk(&g));
+        let net = hex_encode(&id);
+        for r in ["a", "b", "c", "idle"] {
+            relay(&c, r);
+        }
+        op_put_mesh_roots(&c, MESH, roots(&id, rootset(&g, 1, &[pk(&g)]))).unwrap();
+        // Serving: slots a and b, and c as the target of a move off b.
+        let mv = PersistedMove {
+            step: Step::ReplaceSlot {
+                from: "b".into(),
+                to: "c".into(),
+            },
+            phase: "hydrate".into(),
+            started: 0,
+            target_rev: 0,
+            prev: vec!["a".into(), "b".into()],
+            cleaned: false,
+        };
+        c.execute(
+            "UPDATE mesh_relays SET relays_json = '[\"a\",\"b\"]', move_json = ?2 WHERE mesh_id = ?1",
+            params![MESH, serde_json::to_string(&mv).unwrap()],
+        )
+        .unwrap();
+        for r in ["a", "b"] {
+            manifest_upsert(&c, r, &net).unwrap();
+        }
+        let before: Vec<u64> = ["a", "b", "c", "idle"]
+            .iter()
+            .map(|r| manifest_rev(&c, r))
+            .collect();
+
+        let hub = RelayHub::new();
+        let (reply, mut rx) = oneshot::channel();
+        dispatch(
+            &c,
+            &hub,
+            RelayCmd::PutMeshRoots {
+                mesh_id: MESH.into(),
+                req: roots(&id, rootset(&g, 2, &[pk(&g)])),
+                reply,
+            },
+        );
+        assert_eq!(rx.try_recv().unwrap().unwrap(), 2);
+
+        for (i, r) in ["a", "b", "c"].iter().enumerate() {
+            let now = manifest_rev(&c, r);
+            assert!(now > before[i], "{r}: {now} <= {}", before[i]);
+            assert_eq!(*hub.subscribe(r).borrow(), now, "{r} notified");
+            let m = op_relay_manifest(&c, r, before[i]).unwrap();
+            assert_eq!(m.upserts.len(), 1, "{r}");
+            assert_eq!(m.upserts[0].chain_hex.len(), 2, "{r} gets the whole chain");
+        }
+        assert_eq!(manifest_rev(&c, "idle"), before[3]);
+        assert_eq!(*hub.subscribe("idle").borrow(), 0);
+    }
+
+    #[test]
+    fn manifest_snapshot_then_delta_then_removal() {
+        let g = key(1);
+        let c = mem_with_mesh(MESH, &[pk(&g)]);
+        let m2 = "ffeeddccbbaa99887766554433221100";
+        add_mesh(&c, m2, &[pk(&g)]);
+        let n1 = [1u8; 16];
+        let n2 = [2u8; 16];
+        op_put_mesh_roots(&c, MESH, roots(&n1, rootset(&g, 1, &[pk(&g)]))).unwrap();
+        op_put_mesh_roots(&c, m2, roots(&n2, rootset(&g, 1, &[pk(&g)]))).unwrap();
+        relay(&c, "a");
+        let empty = op_relay_manifest(&c, "a", 0).unwrap();
+        assert!(empty.full_snapshot && empty.upserts.is_empty() && empty.rev == 0);
+
+        assert_eq!(manifest_upsert(&c, "a", &hex_encode(&n1)).unwrap(), 1);
+        let snap = op_relay_manifest(&c, "a", 0).unwrap();
+        assert_eq!(snap.relay_id, "a");
+        assert_eq!(snap.rev, 1);
+        assert!(snap.full_snapshot);
+        assert_eq!(snap.upserts.len(), 1);
+        assert_eq!(snap.upserts[0].network_id, hex_encode(&n1));
+        assert_eq!(snap.upserts[0].chain_hex, vec![rootset(&g, 1, &[pk(&g)])]);
+        assert!(snap.removals.is_empty());
+        let none = op_relay_manifest(&c, "a", 1).unwrap();
+        assert!(!none.full_snapshot && none.upserts.is_empty() && none.removals.is_empty());
+        assert_eq!(none.rev, 1);
+
+        assert_eq!(manifest_upsert(&c, "a", &hex_encode(&n2)).unwrap(), 2);
+        let delta = op_relay_manifest(&c, "a", 1).unwrap();
+        assert!(!delta.full_snapshot);
+        assert_eq!(delta.rev, 2);
+        let ids: Vec<&str> = delta
+            .upserts
+            .iter()
+            .map(|e| e.network_id.as_str())
+            .collect();
+        assert_eq!(ids, vec![hex_encode(&n2)]);
+
+        assert_eq!(manifest_remove(&c, "a", &hex_encode(&n1)).unwrap(), 3);
+        let rm = op_relay_manifest(&c, "a", 2).unwrap();
+        assert_eq!(rm.rev, 3);
+        assert!(rm.upserts.is_empty());
+        assert_eq!(rm.removals, vec![hex_encode(&n1)]);
+        let snap = op_relay_manifest(&c, "a", 0).unwrap();
+        assert!(snap.full_snapshot && snap.removals.is_empty());
+        let ids: Vec<&str> = snap.upserts.iter().map(|e| e.network_id.as_str()).collect();
+        assert_eq!(ids, vec![hex_encode(&n2)]);
+        // A relay ahead of the controller (e.g. a restored database) gets
+        // a full snapshot rather than an empty delta.
+        assert!(op_relay_manifest(&c, "a", 99).unwrap().full_snapshot);
+
+        assert!(matches!(
+            op_relay_manifest(&c, "nope", 0),
+            Err(StoreError::NotFound(_))
+        ));
+        assert!(matches!(
+            manifest_upsert(&c, "nope", "x"),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn ack_never_lowers_applied_rev() {
+        let c = mem_with_mesh(MESH, &[]);
+        relay(&c, "a");
+        for n in 0..7u8 {
+            manifest_upsert(&c, "a", &format!("{n:032x}")).unwrap();
+        }
+        c.execute("UPDATE relays SET unhealthy = 1 WHERE id = 'a'", [])
+            .unwrap();
+        let state = |c: &Connection| -> (i64, i64, i64) {
+            c.query_row(
+                "SELECT applied_rev, last_seen, unhealthy FROM relays WHERE id = 'a'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        op_ack_relay(&c, "a", 5, 100).unwrap();
+        assert_eq!(state(&c), (5, 100, 0));
+        op_ack_relay(&c, "a", 0, 200).unwrap();
+        assert_eq!(state(&c), (5, 200, 0));
+        op_ack_relay(&c, "a", u64::MAX, 300).unwrap();
+        assert_eq!(state(&c), (7, 300, 0), "never past the manifest's rev");
+        assert!(matches!(
+            op_ack_relay(&c, "nope", 1, 1),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn pins_take_one_or_two_known_relays() {
+        let c = mem_with_mesh(MESH, &[]);
+        relay(&c, "a");
+        relay(&c, "b");
+        let pin = |ids: Option<&[&str]>| PinMeshRelaysRequest {
+            relays: ids.map(|v| v.iter().map(|s| s.to_string()).collect()),
+        };
+        let view = op_mesh_relays(&c, MESH).unwrap();
+        assert_eq!(view.relays, Vec::<String>::new());
+        assert!(!view.pinned && view.moving.is_none());
+
+        bad_request(op_pin_mesh_relays(&c, MESH, pin(Some(&[]))));
+        bad_request(op_pin_mesh_relays(&c, MESH, pin(Some(&["a", "b", "a"]))));
+        bad_request(op_pin_mesh_relays(&c, MESH, pin(Some(&["a", "a"]))));
+        let msg = bad_request(op_pin_mesh_relays(&c, MESH, pin(Some(&["a", "ghost"]))));
+        assert!(msg.contains("ghost"), "{msg}");
+        assert!(matches!(
+            op_pin_mesh_relays(&c, "nope", pin(Some(&["a"]))),
+            Err(StoreError::NotFound(_))
+        ));
+
+        op_pin_mesh_relays(&c, MESH, pin(Some(&["b", "a"]))).unwrap();
+        assert!(op_mesh_relays(&c, MESH).unwrap().pinned);
+        let stored: String = c
+            .query_row(
+                "SELECT pin_json FROM mesh_relays WHERE mesh_id = ?1",
+                params![MESH],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, r#"["b","a"]"#);
+        op_pin_mesh_relays(&c, MESH, pin(None)).unwrap();
+        assert!(!op_mesh_relays(&c, MESH).unwrap().pinned);
+
+        // A move in progress shows in the view.
+        let mv = PersistedMove {
+            step: Step::AddSlot { to: "b".into() },
+            phase: "hydrate".into(),
+            started: 0,
+            target_rev: 1,
+            prev: vec!["a".into()],
+            cleaned: false,
+        };
+        c.execute(
+            "UPDATE mesh_relays SET relays_json = '[\"a\"]', move_json = ?2 WHERE mesh_id = ?1",
+            params![MESH, serde_json::to_string(&mv).unwrap()],
+        )
+        .unwrap();
+        let view = op_mesh_relays(&c, MESH).unwrap();
+        assert_eq!(view.relays, vec!["a".to_string()]);
+        assert_eq!(
+            view.moving,
+            Some(MoveView {
+                kind: "add_slot".into(),
+                from: None,
+                to: Some("b".into()),
+                phase: "hydrate".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn cert_for_another_network_is_refused_once_roots_exist() {
+        let g = key(1);
+        let c = mem_with_mesh(MESH, &[pk(&g)]);
+        let member = key(20);
+        let member_sign = key(21);
+        let node_id = "n1";
+        c.execute(
+            "INSERT INTO nodes (mesh_id, node_id, pubkey_hex, sign_pubkey_hex, ipv6, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'fd00::1', 0)",
+            params![
+                MESH,
+                node_id,
+                hex_encode(&pk(&member)),
+                hex_encode(&pk(&member_sign))
+            ],
+        )
+        .unwrap();
+        let cert_for = |net: [u8; 16]| -> String {
+            let now = now_unix();
+            let mut cert = Cert {
+                version: 1,
+                member_pubkey: pk(&member),
+                member_sign_pubkey: pk(&member_sign),
+                network_id: net,
+                not_before: now - 60,
+                not_after: now + 3600,
+                tags: vec![],
+                ca_sig: [0u8; 64],
+            };
+            cert.ca_sig = g.sign(&cert_signing_body(&cert)).to_bytes();
+            let mut buf = Vec::new();
+            cert.encode(&mut buf);
+            hex_encode(&buf)
+        };
+        let id = network_id_from_ca(&pk(&g));
+        let mesh_net: [u8; 16] = decode_hex(MESH).unwrap().try_into().unwrap();
+        // Before roots: the mesh id is the network id, as in #440.
+        op_upload_cert(&c, MESH, node_id, &cert_for(mesh_net)).unwrap();
+
+        op_put_mesh_roots(&c, MESH, roots(&id, rootset(&g, 1, &[pk(&g)]))).unwrap();
+        let msg = bad_request(op_upload_cert(&c, MESH, node_id, &cert_for(mesh_net)));
+        assert_eq!(
+            msg,
+            format!(
+                "certificate is for network {}, mesh is network {}",
+                hex_encode(&mesh_net),
+                hex_encode(&id)
+            )
+        );
+        // A cert for the roots' network is accepted.
+        op_upload_cert(&c, MESH, node_id, &cert_for(id)).unwrap();
+    }
+}

@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use yip_ctrl::http::{serve_http, CtrlServerState};
 use yip_ctrl::presence::PresenceHub;
+use yip_ctrl::relay_hub::RelayHub;
 use yip_ctrl::store::StoreHandle;
 use yip_proto::ctrl::{CreateMeshRequest, CreateTicketRequest};
 
@@ -85,10 +86,11 @@ async fn main() {
             }
 
             let presence = Arc::new(PresenceHub::new());
-            let store = StoreHandle::open(&db, presence).unwrap_or_else(|e| {
-                eprintln!("error: failed to open database {}: {e}", db.display());
-                std::process::exit(1);
-            });
+            let store =
+                StoreHandle::open(&db, presence, Arc::new(RelayHub::new())).unwrap_or_else(|e| {
+                    eprintln!("error: failed to open database {}: {e}", db.display());
+                    std::process::exit(1);
+                });
             let listener = TcpListener::bind(&listen).await.unwrap_or_else(|e| {
                 eprintln!("error: failed to bind {listen}: {e}");
                 std::process::exit(1);
@@ -152,10 +154,12 @@ async fn main() {
                 })
                 .unwrap_or_default();
             let allow_all = flags.get("allow-all").map(|s| s != "false").unwrap_or(true);
-            let store = StoreHandle::open(&db, Arc::new(PresenceHub::new())).unwrap_or_else(|e| {
-                eprintln!("error: failed to open database: {e}");
-                std::process::exit(1);
-            });
+            let store =
+                StoreHandle::open(&db, Arc::new(PresenceHub::new()), Arc::new(RelayHub::new()))
+                    .unwrap_or_else(|e| {
+                        eprintln!("error: failed to open database: {e}");
+                        std::process::exit(1);
+                    });
             let resp = store
                 .create_mesh(CreateMeshRequest {
                     name,
@@ -198,10 +202,12 @@ async fn main() {
                 }),
                 None => 3_600,
             };
-            let store = StoreHandle::open(&db, Arc::new(PresenceHub::new())).unwrap_or_else(|e| {
-                eprintln!("error: failed to open database: {e}");
-                std::process::exit(1);
-            });
+            let store =
+                StoreHandle::open(&db, Arc::new(PresenceHub::new()), Arc::new(RelayHub::new()))
+                    .unwrap_or_else(|e| {
+                        eprintln!("error: failed to open database: {e}");
+                        std::process::exit(1);
+                    });
             let resp = store
                 .create_ticket(
                     mesh_id,

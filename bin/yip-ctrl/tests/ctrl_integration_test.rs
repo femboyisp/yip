@@ -13,6 +13,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use yip_ctrl::http::{serve_http, CtrlServerState};
 use yip_ctrl::presence::PresenceHub;
+use yip_ctrl::relay_hub::RelayHub;
 use yip_ctrl::store::{now_unix, StoreHandle};
 use yip_proto::ctrl::{
     ctrl_request_signing_bytes, format_yip_sig_header, CreateMeshRequest, CreateMeshResponse,
@@ -34,7 +35,8 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 async fn start_ctrl(db_path: &std::path::Path) -> (SocketAddr, watch::Sender<bool>) {
     let presence = Arc::new(PresenceHub::new());
-    let store = StoreHandle::open(db_path, presence).expect("open store");
+    let store =
+        StoreHandle::open(db_path, presence, Arc::new(RelayHub::new())).expect("open store");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = watch::channel(false);
