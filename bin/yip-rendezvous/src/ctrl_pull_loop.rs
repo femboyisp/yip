@@ -330,6 +330,16 @@ pub(crate) fn next_backoff(d: Duration) -> Duration {
     d.saturating_mul(2).min(BACKOFF_MAX)
 }
 
+/// The pause before the next request after a successful answer to
+/// `sent_since` that carried `got_rev`. The controller holds a request only
+/// when the relay is up to date and `since != 0`, and not while it shuts
+/// down; a relay with nothing assigned yet (rev 0) is answered at once on
+/// every `since=0`. An answer that does not advance `since` therefore waits
+/// [`BACKOFF_MIN`] rather than asking again at once.
+pub(crate) fn pause_after(sent_since: u64, got_rev: u64) -> Option<Duration> {
+    (got_rev == sent_since).then_some(BACKOFF_MIN)
+}
+
 /// Rate limit for error logs: each distinct message at most once per
 /// [`ERROR_LOG_INTERVAL`].
 #[derive(Default)]
@@ -504,7 +514,8 @@ impl Puller {
 
     /// Sweep orphan temp files, then pull forever. Errors back off from
     /// 1 s, doubling to 30 s; a success resets the backoff and the next
-    /// request goes out at once (the controller's hold paces the loop).
+    /// request goes out at once (the controller's hold paces the loop),
+    /// unless it did not advance `since` ([`pause_after`]).
     pub(crate) async fn run(mut self) {
         {
             let _gate = self.gate.lock().await;
@@ -518,8 +529,14 @@ impl Puller {
         let mut backoff = BACKOFF_MIN;
         let mut errors = ErrorLog::default();
         loop {
+            let sent = self.since;
             match self.pull_once().await {
-                Ok(()) => backoff = BACKOFF_MIN,
+                Ok(()) => {
+                    backoff = BACKOFF_MIN;
+                    if let Some(pause) = pause_after(sent, self.since) {
+                        tokio::time::sleep(pause).await;
+                    }
+                }
                 Err(e) => {
                     if errors.should_log(&e, Instant::now()) {
                         eprintln!("warning: yip-ctrl roots pull: {e}; retrying");
@@ -995,6 +1012,17 @@ mod tests {
         assert_eq!(secs, [1, 2, 4, 8, 16, 30, 30, 30]);
         assert_eq!(MAX_MANIFEST_BYTES, 64 * 1024 * 1024);
         assert_eq!(READ_TIMEOUT, Duration::from_secs(25));
+    }
+
+    /// The controller answers `since=0` at once even when the relay's rev is
+    /// still 0 (no assignment yet), and skips its hold while shutting down:
+    /// an answer that does not advance `since` must not be re-asked at once.
+    #[test]
+    fn an_answer_that_does_not_advance_pauses_the_loop() {
+        assert_eq!(pause_after(0, 0), Some(BACKOFF_MIN));
+        assert_eq!(pause_after(7, 7), Some(BACKOFF_MIN));
+        assert_eq!(pause_after(0, 3), None);
+        assert_eq!(pause_after(3, 4), None);
     }
 
     #[test]
