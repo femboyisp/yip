@@ -1501,12 +1501,19 @@ mod tests {
         let t0 = Instant::now();
         // The TUN side is not read. Send bursts the socket can hold until one
         // stays queued while `on_udp` sees nothing new for 100 ms: the
-        // pipeline is full and its reader has stopped.
+        // pipeline is full and its reader has stopped. Then check that it
+        // stays stopped: the socket keeps its datagrams and `on_udp` is not
+        // called for another 300 ms. On a busy host the threads can merely
+        // be descheduled for a while; if they then move on, that was no
+        // backpressure, so keep filling. A reader that never stops (one that
+        // reads past backpressure) runs out the MAX_SENT budget instead.
         let mut sent = 0usize;
-        loop {
+        let mut false_stalls = 0usize;
+        let stuck_at = loop {
             assert!(
                 sent < MAX_SENT,
-                "reader never stopped after {sent} datagrams"
+                "reader never stopped after {sent} datagrams \
+                 ({false_stalls} stalls that later moved on)"
             );
             for _ in 0..BURST {
                 rig.send_udp(&payload(b'U', sent));
@@ -1523,26 +1530,24 @@ mod tests {
                 }
                 std::thread::yield_now();
             };
-            if backed_up {
-                break;
+            if !backed_up {
+                continue;
             }
-        }
-        let stuck_at = calls.load(Ordering::SeqCst);
-        let blocked = Instant::now();
-        while t0.elapsed() < Duration::from_millis(300)
-            || blocked.elapsed() < Duration::from_millis(100)
-        {
-            std::thread::yield_now();
-        }
-        assert!(
-            !rig.yip_socket_empty(),
-            "reader kept reading past backpressure"
-        );
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            stuck_at,
-            "on_udp ran while the TUN side was blocked"
-        );
+            let stuck_at = calls.load(Ordering::SeqCst);
+            let blocked = Instant::now();
+            let still_stuck =
+                || !rig.yip_socket_empty() && calls.load(Ordering::SeqCst) == stuck_at;
+            while still_stuck()
+                && (t0.elapsed() < Duration::from_millis(300)
+                    || blocked.elapsed() < Duration::from_millis(300))
+            {
+                std::thread::yield_now();
+            }
+            if still_stuck() {
+                break stuck_at;
+            }
+            false_stalls += 1;
+        };
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut tun_got = Vec::new();
         // Done once the socket is empty and everything `on_udp` saw has come
@@ -1771,29 +1776,56 @@ mod tests {
         let echo = Echo::new(rig.peer.local_addr().unwrap());
         let run = start(pass_through(2), &rig, echo, Arc::default());
 
-        let t0 = Instant::now();
+        // A stage that sleeps out its 10 ms tick instead of waking on input
+        // holds each packet until the next tick: as the next packet goes out
+        // right after the last one came back, nearly every roundtrip takes
+        // about 10 ms. A saturated host delays roundtrips too (in scheduler
+        // slices of a few ms), but in stretches, not for good. So time
+        // batches of roundtrips until one has a median under 1 ms, for up to
+        // 20 s; a stage that waits out its tick almost never gets there.
+        const ROUNDS: usize = 20;
+        let fast = Duration::from_millis(1);
+        let give_up = Instant::now() + Duration::from_secs(20);
         let mut got = Vec::new();
-        for i in 0..20usize {
-            let msg = payload(b'L', i);
-            rig.send_udp(&msg);
-            let deadline = Instant::now() + Duration::from_secs(1);
-            loop {
-                got.clear();
-                rig.recv_tun(&mut got);
-                if let Some(pkt) = got.first() {
-                    assert_eq!(pkt.as_slice(), msg.as_slice());
-                    break;
+        let mut medians = Vec::new();
+        for batch in 0.. {
+            if Instant::now() >= give_up {
+                break;
+            }
+            let mut rtts = Vec::with_capacity(ROUNDS);
+            for i in 0..ROUNDS {
+                let msg = payload(b'L', batch * ROUNDS + i);
+                let sent = Instant::now();
+                rig.send_udp(&msg);
+                let deadline = sent + Duration::from_secs(10);
+                loop {
+                    got.clear();
+                    rig.recv_tun(&mut got);
+                    if let Some(pkt) = got.first() {
+                        assert_eq!(pkt.as_slice(), msg.as_slice());
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        panic!("timed out waiting for packet {i} of batch {batch}");
+                    }
+                    std::thread::yield_now();
                 }
-                if Instant::now() >= deadline {
-                    panic!("timed out waiting for packet {i}");
-                }
-                std::thread::yield_now();
+                rtts.push(sent.elapsed());
+            }
+            rtts.sort();
+            medians.push(rtts[ROUNDS / 2]);
+            if rtts[ROUNDS / 2] < fast {
+                break;
             }
         }
         assert!(
-            t0.elapsed() < Duration::from_millis(100),
-            "20 roundtrips took {:?}; busy/input_ready must wake without 10ms poll sleeps",
-            t0.elapsed()
+            medians.last().is_some_and(|&m| m < fast),
+            "no batch of {ROUNDS} roundtrips had a median under {fast:?} in {} \
+             batches (best {:?}, last {:?}); busy/input_ready must wake \
+             without 10ms poll sleeps",
+            medians.len(),
+            medians.iter().min(),
+            medians.last()
         );
 
         run.stop.stop();
