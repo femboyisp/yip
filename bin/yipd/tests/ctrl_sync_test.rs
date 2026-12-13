@@ -40,6 +40,9 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
         let state = CtrlServerState {
             enroll_limiter: Arc::new(yip_ctrl::http::EnrollLimiter::new(u32::MAX)),
             trusted_proxies: Default::default(),
+            relay_key: None,
+            relay_hub: store.relay_hub().clone(),
+            relay_nudge: Default::default(),
             store: store.clone(),
             admin_token: Arc::new("admin-secret".into()),
         };
@@ -171,6 +174,9 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
         let state = CtrlServerState {
             enroll_limiter: Arc::new(yip_ctrl::http::EnrollLimiter::new(u32::MAX)),
             trusted_proxies: Default::default(),
+            relay_key: None,
+            relay_hub: store.relay_hub().clone(),
+            relay_nudge: Default::default(),
             store: store.clone(),
             admin_token: Arc::new("admin-secret".into()),
         };

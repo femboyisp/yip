@@ -9,10 +9,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, Notify, Semaphore};
 use yip_proto::ctrl::{
     ctrl_request_signing_bytes, parse_yip_sig_header, CreateMeshRequest, CreateTicketRequest,
     CtrlEnrollRequest, CtrlHeartbeat, CtrlUploadCertRequest, NetmapDelta, UpdateRoutesRequest,
@@ -20,6 +20,8 @@ use yip_proto::ctrl::{
 };
 
 use crate::presence::MeshEvent;
+use crate::relay_http;
+use crate::relay_hub::RelayHub;
 use crate::store::{now_unix, StoreError, StoreHandle};
 
 /// Maximum HTTP request header block size (64 KiB).
@@ -43,6 +45,13 @@ pub struct CtrlServerState {
     pub trusted_proxies: Arc<Vec<IpAddr>>,
     /// Caps enrolment attempts per client address.
     pub enroll_limiter: Arc<EnrollLimiter>,
+    /// Signs relay roots manifests (`--relay-signing-key`); `None` turns
+    /// the relay API off (its routes answer 404).
+    pub relay_key: Option<Arc<SigningKey>>,
+    /// The store's relay manifest notifications (`StoreHandle::relay_hub`).
+    pub relay_hub: Arc<RelayHub>,
+    /// Wakes the relay reconciler after a relay, roots or pin change.
+    pub relay_nudge: Arc<Notify>,
 }
 
 /// Enrolment attempts allowed per client address per window.
@@ -284,11 +293,11 @@ pub async fn serve_http(
     Ok(())
 }
 
-struct HttpRequest {
-    method: String,
-    target: String,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
+pub(crate) struct HttpRequest {
+    pub(crate) method: String,
+    pub(crate) target: String,
+    pub(crate) headers: HashMap<String, String>,
+    pub(crate) body: Vec<u8>,
 }
 
 /// Reads a single `\n`-terminated line without allocating more than `max_bytes + 1` bytes.
@@ -376,10 +385,15 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, 
     })
 }
 
-async fn write_json(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
+pub(crate) async fn write_json(
+    stream: &mut TcpStream,
+    status: u16,
+    body: &str,
+) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         201 => "Created",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -403,12 +417,24 @@ async fn write_json(stream: &mut TcpStream, status: u16, body: &str) -> std::io:
     stream.flush().await
 }
 
-async fn write_error(stream: &mut TcpStream, status: u16, msg: &str) -> std::io::Result<()> {
+/// A `204 No Content` reply: no body, so no `Content-Length` or `Content-Type`.
+pub(crate) async fn write_no_content(stream: &mut TcpStream) -> std::io::Result<()> {
+    stream
+        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+        .await?;
+    stream.flush().await
+}
+
+pub(crate) async fn write_error(
+    stream: &mut TcpStream,
+    status: u16,
+    msg: &str,
+) -> std::io::Result<()> {
     let json = serde_json::json!({ "error": msg }).to_string();
     write_json(stream, status, &json).await
 }
 
-fn map_store_error(err: StoreError) -> (u16, String) {
+pub(crate) fn map_store_error(err: StoreError) -> (u16, String) {
     match err {
         StoreError::BadRequest(s) => (400, s),
         StoreError::Unauthorized(s) => (401, s),
@@ -418,7 +444,7 @@ fn map_store_error(err: StoreError) -> (u16, String) {
     }
 }
 
-fn check_admin_auth(
+pub(crate) fn check_admin_auth(
     headers: &HashMap<String, String>,
     expected: &str,
 ) -> Result<(), (u16, String)> {
@@ -485,7 +511,7 @@ async fn verify_node_auth(
     Ok(auth.node_id)
 }
 
-fn parse_since_query(query: &str) -> Result<u64, (u16, String)> {
+pub(crate) fn parse_since_query(query: &str) -> Result<u64, (u16, String)> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             if k == "since" {
@@ -864,6 +890,29 @@ async fn handle_connection(
                     write_error(&mut stream, st, &m).await
                 }
             }
+        }
+
+        // ── Relays (#386); 404 unless `--relay-signing-key` is set ──────────
+        ("POST", ["v1", "admin", "relays"]) => {
+            relay_http::create_relay(&mut stream, &state, &req).await
+        }
+        ("PATCH", ["v1", "admin", "relays", relay_id]) => {
+            relay_http::update_relay(&mut stream, &state, &req, relay_id).await
+        }
+        ("PUT", ["v1", "admin", "meshes", mesh_id, "roots"]) => {
+            relay_http::put_mesh_roots(&mut stream, &state, &req, mesh_id).await
+        }
+        ("PUT", ["v1", "admin", "meshes", mesh_id, "relays"]) => {
+            relay_http::pin_mesh_relays(&mut stream, &state, &req, mesh_id).await
+        }
+        ("GET", ["v1", "admin", "meshes", mesh_id, "relays"]) => {
+            relay_http::mesh_relays(&mut stream, &state, &req, mesh_id).await
+        }
+        ("GET", ["v1", "admin", "relay-key"]) => {
+            relay_http::relay_key(&mut stream, &state, &req).await
+        }
+        ("GET", ["v1", "relays", "roots"]) => {
+            relay_http::relay_roots(&mut stream, &state, &req, query, shutdown).await
         }
 
         _ => write_error(&mut stream, 404, "not found").await,
