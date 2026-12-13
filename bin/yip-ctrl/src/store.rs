@@ -574,7 +574,8 @@ fn create_tables(conn: &Connection) -> Result<(), StoreError> {
             manifest_rev INTEGER NOT NULL DEFAULT 0,
             applied_rev INTEGER NOT NULL DEFAULT 0,
             last_seen INTEGER NOT NULL DEFAULT 0,
-            unhealthy INTEGER NOT NULL DEFAULT 0,
+            -- A failed hydrate holds the relay out of new slots until then.
+            unhealthy_until INTEGER NOT NULL DEFAULT 0,
             created_at INTEGER NOT NULL
         );
 

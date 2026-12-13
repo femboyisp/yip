@@ -810,7 +810,8 @@ pub(crate) fn op_ack_relay(
     let n = conn
         .execute(
             "UPDATE relays SET applied_rev = MAX(applied_rev, MIN(?2, manifest_rev)),
-                 last_seen = ?3, unhealthy = 0
+                 last_seen = ?3,
+                 unhealthy_until = CASE WHEN ?3 >= unhealthy_until THEN 0 ELSE unhealthy_until END
              WHERE id = ?1",
             params![relay_id, since, now],
         )
@@ -1409,18 +1410,18 @@ mod tests {
         for n in 0..7u8 {
             manifest_upsert(&c, "a", &format!("{n:032x}")).unwrap();
         }
-        c.execute("UPDATE relays SET unhealthy = 1 WHERE id = 'a'", [])
+        c.execute("UPDATE relays SET unhealthy_until = 150 WHERE id = 'a'", [])
             .unwrap();
         let state = |c: &Connection| -> (i64, i64, i64) {
             c.query_row(
-                "SELECT applied_rev, last_seen, unhealthy FROM relays WHERE id = 'a'",
+                "SELECT applied_rev, last_seen, unhealthy_until FROM relays WHERE id = 'a'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap()
         };
         op_ack_relay(&c, "a", 5, 100).unwrap();
-        assert_eq!(state(&c), (5, 100, 0));
+        assert_eq!(state(&c), (5, 100, 150), "a pull during the hold keeps it");
         op_ack_relay(&c, "a", 0, 200).unwrap();
         assert_eq!(state(&c), (5, 200, 0));
         op_ack_relay(&c, "a", u64::MAX, 300).unwrap();
