@@ -9,21 +9,24 @@
 //!   chain that verifies from the genesis key the id commits to, so a
 //!   compromised controller cannot plant another CA, even on a relay that has
 //!   never seen the network;
-//! - a **legacy** id is pinned on first sight; afterwards a new effective
-//!   root set must equal the pin or be signed by a pinned key.
+//! - a **legacy** id is pinned on first sight; afterwards its chain must
+//!   pass through the pin (contain the pinned set, or a newer link signed
+//!   by a pinned key).
 //!
 //! Every accepted network (both kinds) is pinned in `<dir>/.pins/<id>`:
-//! first line `v <version>`, then one hex CA key per line. A new effective
-//! set with a lower version than the pin, or the same version and other
-//! keys, is refused (anti-rollback). Pins survive removals and full
-//! snapshots; [`unpin`] drops one.
+//! `v <version>`, `h <BLAKE3 hex of the encoded set>`, then one hex CA key
+//! per line. A new effective set with a lower version than the pin, or the
+//! same version and other bytes, is refused (anti-rollback). Pins survive
+//! removals and full snapshots; [`unpin`] drops one.
 //!
-//! All writes go to a dotfile temp name, are fsynced and renamed into place,
+//! All writes go to a fresh dotfile temp name, are fsynced and renamed into place,
 //! so [`crate::roots_dir::RootsDir`] never parses a half-written file.
-use std::collections::{BTreeSet, HashSet};
-use std::fs::{self, File};
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use yip_membership::network_id::{
     continues, is_self_certifying, verify_root_chain, MAX_ROOT_CHAIN,
@@ -206,14 +209,25 @@ fn keys_of(rs: &RootSet) -> Vec<[u8; 32]> {
     rs.roots.iter().map(|(k, _)| *k).collect()
 }
 
-/// A pin: the version and CA keys of the last effective root set accepted.
+/// A pin: the last effective root set accepted for a network.
 struct Pin {
     version: u64,
+    /// BLAKE3 of the encoded set.
+    hash: [u8; 32],
     keys: Vec<[u8; 32]>,
 }
 
+/// BLAKE3 of `rs`'s encoding: identifies the exact pinned set.
+fn set_hash(rs: &RootSet) -> [u8; 32] {
+    let mut bytes = Vec::new();
+    rs.encode(&mut bytes);
+    *blake3::hash(&bytes).as_bytes()
+}
+
+/// `v <version>`, `h <blake3 hex of the encoded set>`, then one hex key
+/// per line.
 fn encode_pin(rs: &RootSet) -> String {
-    let mut out = format!("v {}\n", rs.version);
+    let mut out = format!("v {}\nh {}\n", rs.version, hex(&set_hash(rs)));
     for k in keys_of(rs) {
         out.push_str(&hex(&k));
         out.push('\n');
@@ -224,13 +238,20 @@ fn encode_pin(rs: &RootSet) -> String {
 fn parse_pin(contents: &str) -> Option<Pin> {
     let mut lines = contents.lines();
     let version = lines.next()?.strip_prefix("v ")?.parse().ok()?;
+    let hash = decode_hex(lines.next()?.strip_prefix("h ")?)?
+        .try_into()
+        .ok()?;
     let keys = lines
         .map(|l| decode_hex(l)?.try_into().ok())
         .collect::<Option<Vec<[u8; 32]>>>()?;
     if keys.is_empty() {
         return None;
     }
-    Some(Pin { version, keys })
+    Some(Pin {
+        version,
+        hash,
+        keys,
+    })
 }
 
 /// `Ok(None)` only when there is no pin file; an unreadable or corrupt pin
@@ -245,8 +266,14 @@ fn read_pin(pins_dir: &Path, id_hex: &str) -> Result<Option<Pin>, String> {
     }
 }
 
-fn same_keys(a: &[[u8; 32]], b: &[[u8; 32]]) -> bool {
-    a.iter().collect::<BTreeSet<_>>() == b.iter().collect::<BTreeSet<_>>()
+/// The hash of the root set pinned for `id` in `pins_dir`, if a valid pin
+/// exists. Lets the roots scanner load a rotated (not self-signed) set
+/// that this relay verified before writing it.
+pub(crate) fn pinned_set_hash(pins_dir: &Path, id: &[u8; 16]) -> Option<[u8; 32]> {
+    read_pin(pins_dir, &hex16(id))
+        .ok()
+        .flatten()
+        .map(|p| p.hash)
 }
 
 /// Judge one manifest entry against the pins in `pins_dir` (the `.pins`
@@ -254,10 +281,19 @@ fn same_keys(a: &[[u8; 32]], b: &[[u8; 32]]) -> bool {
 ///
 /// The id must be 32 hex digits and the chain at most `MAX_ROOT_CHAIN`
 /// links of decodable root sets that pass `verify_root_chain` (for a tagged
-/// id that means from the genesis key the id commits to). Then, if a pin
-/// exists, the effective set must not roll back: a lower version than the
-/// pin, or the same version with other keys, is refused. A legacy id must
-/// also equal the pinned keys or be signed by one of them (`continues`).
+/// id that means from the genesis key the id commits to), and the effective
+/// set must list at least one key. Then, if a pin exists:
+///
+/// - at the pinned version, the effective set must be byte-identical to
+///   the pinned one (same hash); anything else is a fork;
+/// - a lower version is a rollback;
+/// - for a legacy id, a higher version must come from a chain that passes
+///   through the pin: some link is the pinned set itself, or has a higher
+///   version than the pin and is signed by a pinned key. Every later link
+///   is already verified under its predecessor by `verify_root_chain`.
+///
+/// A tagged id at a higher version needs nothing more: its chain verifies
+/// from the genesis key.
 pub fn judge_entry(entry: &RootsEntry, pins_dir: &Path) -> EntryVerdict {
     match judge(entry, pins_dir) {
         Ok(rs) => EntryVerdict::Accept(rs),
@@ -297,42 +333,69 @@ fn judge(entry: &RootsEntry, pins_dir: &Path) -> Result<RootSet, String> {
     let Some(pin) = read_pin(pins_dir, &hex16(&id))? else {
         return Ok(effective);
     };
-    let keys = keys_of(&effective);
+    if effective.version == pin.version {
+        if set_hash(&effective) == pin.hash {
+            return Ok(effective);
+        }
+        return Err(format!(
+            "root set version {} differs from the pinned set of the same version",
+            effective.version
+        ));
+    }
     if effective.version < pin.version {
         return Err(format!(
             "root set version {} is older than pinned version {}",
             effective.version, pin.version
         ));
     }
-    let same = same_keys(&keys, &pin.keys);
-    if effective.version == pin.version && !same {
-        return Err(format!(
-            "root set version {} lists other keys than the pinned set of the same version",
-            effective.version
-        ));
-    }
-    if !is_self_certifying(&id) && !same && !continues(&pin.keys, &effective) {
-        return Err("root set is not signed by a pinned CA key".to_string());
+    let through_pin = |link: &RootSet| {
+        set_hash(link) == pin.hash || (link.version > pin.version && continues(&pin.keys, link))
+    };
+    if !is_self_certifying(&id) && !chain.iter().any(through_pin) {
+        return Err("root set chain does not pass through the pinned set".to_string());
     }
     Ok(effective)
 }
 
-/// Write `contents` to `dir/name` through `dir/.<name>.tmp`: write, fsync,
-/// rename. Skips the write when the file already holds `contents`. Returns
-/// whether it wrote. The caller fsyncs `dir` afterwards.
+/// A temp-file suffix unique within this host: process id, time and a
+/// counter, hashed.
+fn unique_suffix() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut h = blake3::Hasher::new();
+    h.update(&std::process::id().to_le_bytes());
+    h.update(&COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    h.update(&nanos.to_le_bytes());
+    hex(h.finalize().as_bytes().get(..8).unwrap_or_default())
+}
+
+/// Write `contents` to `dir/name` through a fresh dotfile temp name: create
+/// it with `create_new`, write, fsync, rename. Skips the write when `name`
+/// is already a regular file holding `contents`. Returns whether it wrote.
+/// The caller fsyncs `dir` afterwards.
+///
+/// `create_new` is `O_CREAT | O_EXCL`, which fails on any existing path,
+/// a symlink included (POSIX: the link is not followed), so a pre-placed
+/// symlink cannot redirect the write; `rename` replaces a symlink at `name`
+/// itself rather than its target. (`O_NOFOLLOW` would add nothing on top of
+/// `O_EXCL`, and its value is not portable without `libc`.)
 fn write_atomic(dir: &Path, name: &str, contents: &str) -> io::Result<bool> {
     let path = dir.join(name);
-    if fs::read(&path).is_ok_and(|old| old == contents.as_bytes()) {
+    let is_file = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file());
+    if is_file && fs::read(&path).is_ok_and(|old| old == contents.as_bytes()) {
         return Ok(false);
     }
-    let tmp = dir.join(format!(".{name}.tmp"));
+    let tmp = dir.join(format!(".{name}.{}.tmp", unique_suffix()));
+    let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let result = (|| {
-        let mut f = File::create(&tmp)?;
         f.write_all(contents.as_bytes())?;
         f.sync_all()?;
-        drop(f);
         fs::rename(&tmp, &path)
     })();
+    drop(f);
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -367,19 +430,21 @@ fn logged_id(s: &str) -> String {
 
 /// Apply a verified manifest to the roots directory `dir`.
 ///
-/// Each accepted upsert is written to `<id>.roots` (hex of its effective
-/// root set and a newline) and pinned in `.pins/<id>`, both through a
-/// dotfile temp name, fsync and rename. A refused entry is reported and
+/// Each accepted upsert is pinned in `.pins/<id>` and then written to
+/// `<id>.roots` (hex of its effective root set and a newline), both through
+/// a fresh dotfile temp name, fsync and rename. A refused entry is reported and
 /// skipped; its existing file (if any) stays. Removals unlink `<id>.roots`
 /// and never touch pins. A `full_snapshot` also unlinks every
 /// `<hex32>.roots` whose network the snapshot does not list (a listed but
-/// refused network keeps its file); other names and `.pins/` are left
-/// alone. The caller applies the returned changes in-process.
+/// refused network keeps its file), and an accepted network's file under
+/// another-case name; other names and `.pins/` are left alone. The caller
+/// applies the returned changes in-process.
 pub fn apply_manifest(dir: &Path, m: &RelayManifest) -> io::Result<Applied> {
     let pins_dir = dir.join(PINS_DIR);
     fs::create_dir_all(&pins_dir)?;
     let mut applied = Applied::default();
     let mut listed = HashSet::new();
+    let mut accepted = HashSet::new();
     for entry in &m.upserts {
         let Some(id) = parse_network_id(&entry.network_id) else {
             applied.refused.push((
@@ -394,12 +459,15 @@ pub fn apply_manifest(dir: &Path, m: &RelayManifest) -> io::Result<Applied> {
                 let id_hex = hex16(&id);
                 let mut bytes = Vec::new();
                 rs.encode(&mut bytes);
+                // Pin first: if the roots write then fails, the old file
+                // stays and the next pull repairs it.
+                write_atomic(&pins_dir, &id_hex, &encode_pin(&rs))?;
                 write_atomic(
                     dir,
                     &format!("{id_hex}{ROOTS_SUFFIX}"),
                     &format!("{}\n", hex(&bytes)),
                 )?;
-                write_atomic(&pins_dir, &id_hex, &encode_pin(&rs))?;
+                accepted.insert(id);
                 applied.upserted.push((id, keys_of(&rs)));
             }
             EntryVerdict::Refuse(why) => {
@@ -427,7 +495,16 @@ pub fn apply_manifest(dir: &Path, m: &RelayManifest) -> io::Result<Applied> {
             let Some(id) = name.to_str().and_then(network_id_from_file_name) else {
                 continue;
             };
-            if listed.contains(&id) || !dirent.file_type()?.is_file() {
+            if !dirent.file_type()?.is_file() {
+                continue;
+            }
+            if listed.contains(&id) {
+                // One file per network: an accepted network's other-case
+                // file goes; its lowercase file was just written.
+                let canonical = format!("{}{ROOTS_SUFFIX}", hex16(&id));
+                if accepted.contains(&id) && name.to_str() != Some(canonical.as_str()) {
+                    remove_if_present(&dirent.path())?;
+                }
                 continue;
             }
             remove_if_present(&dirent.path())?;
@@ -487,6 +564,7 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
     use getrandom::SysRng;
     use rand_core::UnwrapErr;
+    use std::collections::BTreeSet;
     use std::path::PathBuf;
     use yip_membership::cert::rootset_signing_body;
     use yip_membership::network_id::network_id_from_ca;
@@ -583,6 +661,19 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect()
+    }
+
+    /// Expected pin contents for `rs`: version, BLAKE3 of the encoded set,
+    /// then its keys.
+    fn pin_text(rs: &RootSet) -> String {
+        let mut bytes = Vec::new();
+        rs.encode(&mut bytes);
+        let mut out = format!("v {}\nh {}\n", rs.version, blake3::hash(&bytes).to_hex());
+        for (k, _) in &rs.roots {
+            out.push_str(&hex(k));
+            out.push('\n');
+        }
+        out
     }
 
     fn is_refused(v: &EntryVerdict) -> bool {
@@ -766,7 +857,7 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(pin_file(&dir, &id)).unwrap(),
-            format!("v 2\n{}\n", hex(&pk(&g2)))
+            pin_text(&v2)
         );
 
         // A further rotation signed by g2 is accepted and re-pins.
@@ -797,7 +888,7 @@ mod tests {
         assert_eq!(applied.upserted, vec![(id, vec![pk(&a)])]);
         assert_eq!(
             fs::read_to_string(pin_file(&dir, &id)).unwrap(),
-            format!("v 1\n{}\n", hex(&pk(&a)))
+            pin_text(&set_a)
         );
         // Another CA, at the same or a higher version: refused.
         for v in [1, 5] {
@@ -826,7 +917,7 @@ mod tests {
         assert_eq!(applied.upserted, vec![(id, vec![pk(&b)])]);
         assert_eq!(
             fs::read_to_string(pin_file(&dir, &id)).unwrap(),
-            format!("v 2\n{}\n", hex(&pk(&b)))
+            pin_text(&b2)
         );
 
         // Next rotation must be signed by the new pin (b)...
@@ -864,10 +955,9 @@ mod tests {
                 &entry(&id, &[v1.clone(), fork]),
                 &dir.join(PINS_DIR)
             )));
-            // Same version, same keys (re-delivery, reordered): accepted.
-            let again = signed(&g, 2, &[pk(&g2), pk(&g)]);
+            // Re-delivery of the exact pinned set: accepted.
             assert!(!is_refused(&judge_entry(
-                &entry(&id, &[v1, again]),
+                &entry(&id, &[v1, v2]),
                 &dir.join(PINS_DIR)
             )));
         }
@@ -894,8 +984,21 @@ mod tests {
         let dir = temp_dir("corrupt-pin");
         let id = [0x42u8; 16];
         fs::create_dir_all(dir.join(PINS_DIR)).unwrap();
-        for garbage in ["", "garbage\n", "v x\naa\n", "v 1\n", "v 1\nzz\n"] {
-            fs::write(pin_file(&dir, &id), garbage).unwrap();
+        let some_key = hex(&[7u8; 32]);
+        let some_hash = hex(&[9u8; 32]);
+        for garbage in [
+            String::new(),
+            "garbage\n".into(),
+            "v x\naa\n".into(),
+            "v 1\n".into(),
+            "v 1\nzz\n".into(),
+            // The keys-only form (no hash line) is not accepted.
+            format!("v 1\n{some_key}\n"),
+            format!("v 1\nh zz\n{some_key}\n"),
+            format!("v 1\nh {some_hash}\n"),
+            format!("h {some_hash}\nv 1\n{some_key}\n"),
+        ] {
+            fs::write(pin_file(&dir, &id), &garbage).unwrap();
             let a = key();
             let applied = apply(&dir, vec![entry(&id, &[signed(&a, 1, &[pk(&a)])])]);
             assert!(applied.upserted.is_empty(), "{garbage:?}");
@@ -1105,6 +1208,202 @@ mod tests {
             assert!(!roots_file(&dir, &id).exists());
             assert!(!pin_file(&dir, &id).exists());
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn forged_legacy_chain_cannot_raise_the_pin() {
+        // A compromised controller tries to bump the pin's version with a
+        // self-signed head from its own key x and a link listing the pinned
+        // key a, so that a genuine later rotation would look like a rollback.
+        let dir = temp_dir("forge");
+        let (a, b, x) = (key(), key(), key());
+        let id = [0x42u8; 16];
+        let a1 = signed(&a, 1, &[pk(&a)]);
+        apply(&dir, vec![entry(&id, std::slice::from_ref(&a1))]);
+        let forged = entry(&id, &[signed(&x, 1, &[pk(&x)]), signed(&x, 99, &[pk(&a)])]);
+        let applied = apply(&dir, vec![forged]);
+        assert!(applied.upserted.is_empty());
+        assert_eq!(applied.refused.len(), 1);
+        assert_eq!(
+            fs::read_to_string(pin_file(&dir, &id)).unwrap(),
+            pin_text(&a1)
+        );
+        // A genuine rotation signed by a is still accepted.
+        let b2 = signed(&a, 2, &[pk(&b)]);
+        let applied = apply(&dir, vec![entry(&id, &[a1, b2.clone()])]);
+        assert_eq!(applied.upserted, vec![(id, vec![pk(&b)])]);
+        assert_eq!(
+            fs::read_to_string(pin_file(&dir, &id)).unwrap(),
+            pin_text(&b2)
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_relay_that_missed_two_rotations_catches_up() {
+        let dir = temp_dir("catch-up");
+        let (a, b, c) = (key(), key(), key());
+        let id = [0x42u8; 16];
+        let a1 = signed(&a, 1, &[pk(&a)]);
+        apply(&dir, vec![entry(&id, std::slice::from_ref(&a1))]);
+        // c3 is signed by b, not by the pinned a, but the chain passes
+        // through the pinned a1.
+        let b2 = signed(&a, 2, &[pk(&b)]);
+        let c3 = signed(&b, 3, &[pk(&c)]);
+        let applied = apply(
+            &dir,
+            vec![entry(&id, &[a1.clone(), b2.clone(), c3.clone()])],
+        );
+        assert_eq!(applied.upserted, vec![(id, vec![pk(&c)])]);
+        assert_eq!(
+            fs::read_to_string(pin_file(&dir, &id)).unwrap(),
+            pin_text(&c3)
+        );
+
+        // A chain whose link continues the pin (signed by a pinned key) but
+        // does not contain the pinned set itself also catches up.
+        let dir2 = temp_dir("catch-up-2");
+        apply(&dir2, vec![entry(&id, std::slice::from_ref(&a1))]);
+        let a_and_b = signed(&a, 2, &[pk(&a), pk(&b)]);
+        let c3b = signed(&b, 3, &[pk(&c)]);
+        let applied = apply(
+            &dir2,
+            vec![entry(
+                &id,
+                &[signed(&b, 1, &[pk(&b)]), signed(&b, 2, &[pk(&b)]), c3b],
+            )],
+        );
+        // That chain never passes through a pinned key: refused.
+        assert!(applied.upserted.is_empty());
+        let applied = apply(
+            &dir2,
+            vec![entry(&id, &[a_and_b, signed(&b, 3, &[pk(&c)])])],
+        );
+        assert_eq!(applied.upserted, vec![(id, vec![pk(&c)])]);
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir2).unwrap();
+    }
+
+    #[test]
+    fn equal_version_with_different_bytes_is_a_fork() {
+        let dir = temp_dir("fork");
+        let (g, g2) = (key(), key());
+        for id in [network_id_from_ca(&pk(&g)), [0x42u8; 16]] {
+            let v1 = signed(&g, 1, &[pk(&g)]);
+            let v2 = signed(&g, 2, &[pk(&g), pk(&g2)]);
+            apply(&dir, vec![entry(&id, &[v1.clone(), v2])]);
+            // Same version and key set, other order: different bytes.
+            let reordered = signed(&g, 2, &[pk(&g2), pk(&g)]);
+            // Same keys, other address.
+            let mut moved = signed(&g, 2, &[pk(&g), pk(&g2)]);
+            moved.roots[0].1 = "192.0.2.9:4000".parse().unwrap();
+            moved.ca_sig = g.sign(&rootset_signing_body(&moved)).to_bytes();
+            for fork in [reordered, moved] {
+                let applied = apply(&dir, vec![entry(&id, &[v1.clone(), fork])]);
+                assert!(applied.upserted.is_empty());
+                assert_eq!(applied.refused.len(), 1);
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pin_is_written_before_the_roots_file() {
+        let dir = temp_dir("pin-first");
+        let g = key();
+        let id = network_id_from_ca(&pk(&g));
+        let v1 = signed(&g, 1, &[pk(&g)]);
+        // Make the roots write fail: its path is a non-empty directory.
+        fs::create_dir_all(roots_file(&dir, &id).join("x")).unwrap();
+        assert!(apply_manifest(
+            &dir,
+            &manifest(1, false, vec![entry(&id, std::slice::from_ref(&v1))], &[])
+        )
+        .is_err());
+        assert_eq!(
+            fs::read_to_string(pin_file(&dir, &id)).unwrap(),
+            pin_text(&v1)
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rotated_set_loads_from_disk_through_its_pin() {
+        let dir = temp_dir("rotated-scan");
+        let (g, g2, g3) = (key(), key(), key());
+        let id = network_id_from_ca(&pk(&g));
+        let v1 = signed(&g, 1, &[pk(&g)]);
+        let v2 = signed(&g, 2, &[pk(&g2)]);
+        apply(&dir, vec![entry(&id, &[v1, v2])]);
+        // A fresh scanner (as after a restart) loads the rotated set.
+        let (diff, _) = RootsDir::new(&dir).scan().unwrap();
+        assert!(diff.errors.is_empty(), "{:?}", diff.errors);
+        assert_eq!(diff.upsert, vec![(id, vec![pk(&g2)])]);
+        // Other bytes that are not self-signed are refused, even if signed
+        // by a key that once was trusted.
+        let tampered = signed(&g, 2, &[pk(&g3)]);
+        fs::write(roots_file(&dir, &id), format!("{}\n", rs_hex(&tampered))).unwrap();
+        let (diff, _) = RootsDir::new(&dir).scan().unwrap();
+        assert!(diff.upsert.is_empty());
+        assert_eq!(diff.errors.len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_never_follow_symlinks() {
+        let dir = temp_dir("symlink");
+        let outside = temp_dir("symlink-outside");
+        let victim = outside.join("victim");
+        fs::write(&victim, "precious").unwrap();
+        let g = key();
+        let id = network_id_from_ca(&pk(&g));
+        let name = format!("{}.roots", hex16(&id));
+        fs::create_dir_all(dir.join(PINS_DIR)).unwrap();
+        for link in [
+            dir.join(format!(".{name}.tmp")),
+            dir.join(&name),
+            dir.join(PINS_DIR).join(format!(".{}.tmp", hex16(&id))),
+            dir.join(PINS_DIR).join(hex16(&id)),
+        ] {
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+        }
+        // The pin is a symlink to a non-pin file: corrupt, refused.
+        assert!(apply(&dir, vec![entry(&id, &[signed(&g, 1, &[pk(&g)])])])
+            .upserted
+            .is_empty());
+        fs::remove_file(dir.join(PINS_DIR).join(hex16(&id))).unwrap();
+        let applied = apply(&dir, vec![entry(&id, &[signed(&g, 1, &[pk(&g)])])]);
+        assert_eq!(applied.upserted.len(), 1);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
+        assert!(fs::symlink_metadata(dir.join(&name))
+            .unwrap()
+            .file_type()
+            .is_file());
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn full_snapshot_keeps_one_file_per_network() {
+        let dir = temp_dir("one-file");
+        let g = key();
+        let id = network_id_from_ca(&pk(&g));
+        let v1 = signed(&g, 1, &[pk(&g)]);
+        let upper = format!("{}.roots", hex16(&id).to_uppercase());
+        fs::write(dir.join(&upper), format!("{}\n", rs_hex(&v1))).unwrap();
+        let applied = apply_manifest(
+            &dir,
+            &manifest(1, true, vec![entry(&id, std::slice::from_ref(&v1))], &[]),
+        )
+        .unwrap();
+        assert_eq!(applied.upserted, vec![(id, vec![pk(&g)])]);
+        assert!(applied.removed.is_empty());
+        assert_eq!(
+            names(&dir),
+            BTreeSet::from([format!("{}.roots", hex16(&id)), PINS_DIR.to_string()])
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 

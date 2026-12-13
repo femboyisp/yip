@@ -2,7 +2,10 @@
 //!
 //! The directory holds one file per network, named `<network-id-hex32>.roots`
 //! and containing the hex-encoded signed `RootSet` (the same artifact as
-//! `--roots`). [`RootsDir::scan`] reports what changed since the last scan,
+//! `--roots`). A set must be signed by one of its own keys, or be exactly the
+//! set pinned for its network in `.pins/` (a CA rotation written by
+//! [`crate::ctrl_pull::apply_manifest`]). [`RootsDir::scan`] reports what
+//! changed since the last scan,
 //! cheaply enough to run every few seconds with 100,000 networks:
 //!
 //! - an unchanged directory (same directory mtime/size/inode) costs one
@@ -43,11 +46,36 @@ pub fn network_id_from_file_name(file_name: &str) -> Option<[u8; 16]> {
 /// Decode a root-set file: hex `RootSet::encode` bytes whose signature
 /// verifies against its own CA keys. Returns those CA keys.
 pub fn parse_roots_file(contents: &str) -> Result<Vec<[u8; 32]>, String> {
+    parse_roots_file_or_pinned(contents, |_| false)
+}
+
+/// Like [`parse_roots_file`], but also accept a set that is not signed by
+/// its own keys (a CA rotation link) when it is byte-identical to the set
+/// pinned for `network_id` in `pins_dir` (`.pins/<id>`, written by
+/// [`crate::ctrl_pull::apply_manifest`] after verifying its chain).
+pub fn parse_roots_file_with_pin(
+    contents: &str,
+    pins_dir: &Path,
+    network_id: &[u8; 16],
+) -> Result<Vec<[u8; 32]>, String> {
+    parse_roots_file_or_pinned(contents, |bytes| {
+        crate::ctrl_pull::pinned_set_hash(pins_dir, network_id)
+            .is_some_and(|h| h == *blake3::hash(bytes).as_bytes())
+    })
+}
+
+fn parse_roots_file_or_pinned(
+    contents: &str,
+    pinned: impl FnOnce(&[u8]) -> bool,
+) -> Result<Vec<[u8; 32]>, String> {
     let bytes = decode_hex(contents.trim()).ok_or_else(|| "not a hex root set".to_string())?;
     let roots = RootSet::decode(&bytes).ok_or_else(|| "failed to decode root set".to_string())?;
     let ca_pubkeys: Vec<[u8; 32]> = roots.roots.iter().map(|(pk, _)| *pk).collect();
-    if !roots.verify_rootset(&ca_pubkeys) {
-        return Err("root set signature does not verify against its own CA keys".to_string());
+    if !roots.verify_rootset(&ca_pubkeys) && !pinned(&bytes) {
+        return Err(
+            "root set signature does not verify against its own CA keys, and it is not the pinned set"
+                .to_string(),
+        );
     }
     Ok(ca_pubkeys)
 }
@@ -164,9 +192,12 @@ impl RootsDir {
         &self.applied
     }
 
-    /// Scan the directory with the production parser.
+    /// Scan the directory with the production parser: a self-signed set,
+    /// or the exact set pinned in `.pins/` (see
+    /// [`parse_roots_file_with_pin`]).
     pub fn scan(&mut self) -> std::io::Result<(RootsDiff, ScanStats)> {
-        self.scan_with(|contents, _| parse_roots_file(contents))
+        let pins_dir = self.dir.join(crate::ctrl_pull::PINS_DIR);
+        self.scan_with(|contents, id| parse_roots_file_with_pin(contents, &pins_dir, id))
     }
 
     /// Scan with a custom parser (`parse(contents, network_id)`), for tests.
