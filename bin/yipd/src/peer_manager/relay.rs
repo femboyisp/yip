@@ -82,6 +82,17 @@ impl RelayTrack {
 }
 
 impl PeerManager {
+    /// A relayed datagram from peer `idx` opened (authenticated): the relay
+    /// that delivered it holds the peer, and the peer's relayed egress
+    /// follows it.
+    pub(super) fn note_relayed_ok(&mut self, idx: usize, now_ms: u64) {
+        if let Some(slot) = self.relay_rx_pending {
+            let track = &mut self.peers[idx].relay_track;
+            track.confirm(slot, now_ms);
+            track.rx_slot = Some(slot);
+        }
+    }
+
     /// The relay slot peer `idx`'s relayed egress uses: the slot that last
     /// delivered a `Relayed` from it while that relay is up, else
     /// [`RelaySet::pick`] over its found set. `None` without relay clients.
@@ -264,8 +275,13 @@ impl PeerManager {
                         }
                         None => true,
                     };
+                    let track = &mut self.peers[idx].relay_track;
                     if verified {
-                        self.peers[idx].relay_track.confirm(slot, now_ms);
+                        track.confirm(slot, now_ms);
+                    }
+                    // As for a lookup answer: the first relay to hint in a
+                    // round drives punching; the others only add to `found`.
+                    if verified && *track.answered_by.get_or_insert(slot) == slot {
                         self.peers[idx].path.on_peer_candidate(addr, now_ms);
                         // Open our own binding toward `addr` immediately so the
                         // two NATs punch simultaneously — but only if we are not
@@ -282,11 +298,12 @@ impl PeerManager {
                 DispatchOut::None
             }
             RdvEvent::Relayed { src, payload } => {
-                if let Some(&idx) = self.by_node.get(&src) {
-                    let track = &mut self.peers[idx].relay_track;
-                    track.confirm(slot, now_ms);
-                    track.rx_slot = Some(slot);
-                }
+                // The relay counts as the peer's only once the payload opens
+                // (`note_relayed_ok`): a relay cannot claim a peer, nor pull
+                // its egress, with a datagram it made up.
+                // Only this arm reaches the relayed handlers, and it always
+                // sets the delivering slot first, so no reset is needed.
+                self.relay_rx_pending = Some(slot);
                 self.on_relayed(src, &payload, now_ms)
             }
             RdvEvent::NotFound { node } => {
@@ -547,6 +564,7 @@ impl PeerManager {
                 self.peers[idx].path.committed(PathKind::Relayed);
                 self.peers[idx].path_kind = Some(PathKind::Relayed);
                 self.by_tag.insert(dp.conn_tag(), idx);
+                self.note_relayed_ok(idx, now_ms);
 
                 self.egress.clear();
                 if let Some(d) = self.relay_wrap(idx, resp_pkt) {
@@ -641,6 +659,7 @@ impl PeerManager {
                 self.peers[idx].relay = true;
                 self.peers[idx].path.committed(PathKind::Relayed);
                 self.peers[idx].path_kind = Some(PathKind::Relayed);
+                self.note_relayed_ok(idx, now_ms);
                 self.peers[idx].rtt_ms =
                     Some(now_ms.saturating_sub(handshaking.last_sent_ms) as u32);
 
@@ -692,7 +711,7 @@ impl PeerManager {
             self.peers[idx].last_activity_ms = now_ms;
             self.wake_peer(idx);
         }
-        let ((tun, tun_batch, udp), promoted_epoch, desync) = {
+        let ((tun, tun_batch, udp), promoted_epoch, desync, authentic) = {
             let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
                 return DispatchOut::None;
             };
@@ -700,6 +719,7 @@ impl PeerManager {
             let prev_burst = epochs.fec_unrecoverable_count();
             let prev_epoch = epochs.epoch();
             let opened = epochs.inbound_open(dg, now_ms);
+            let authentic = !matches!(opened, crate::epoch::EpochInbound::None);
             // The relay delivers only this peer's packets, as the peer's own
             // address does on the direct path: count what fails to open.
             epochs.count_failed_open(now_ms);
@@ -776,8 +796,11 @@ impl PeerManager {
                     }
                 }
             };
-            (res, promoted_epoch, desync)
+            (res, promoted_epoch, desync, authentic)
         };
+        if authentic {
+            self.note_relayed_ok(idx, now_ms);
+        }
         if desync {
             self.rekey_desynced(idx);
         }

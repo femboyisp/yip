@@ -499,6 +499,9 @@ pub struct PeerManager {
     /// relay clients, so they forward relay replies to shard 0 and wrap
     /// relayed egress).
     rdv_server_addrs: Vec<SocketAddr>,
+    /// The relay slot delivering the `Relayed` datagram being handled; the
+    /// relayed handlers credit it (`note_relayed_ok`) once the payload opens.
+    relay_rx_pending: Option<usize>,
     /// The mesh membership directory (2c), or `None` for a pure-2a/2b
     /// deployment. When `None`, every membership branch is skipped and the
     /// manager behaves byte-identically to 2a/2b: no cert is presented or
@@ -834,6 +837,7 @@ impl PeerManager {
             lookup_cursor: 0,
             lookup_refused_at: None,
             rdv_server_addrs: rendezvous.iter().map(|r| r.server_addr()).collect(),
+            relay_rx_pending: None,
             has_membership: membership.is_some(),
             relays: RelaySet::new(
                 rendezvous
@@ -4301,8 +4305,8 @@ impl PeerManager {
         }
     }
 
-    /// The per-tick pass over peers' relay state: ages out found bits, looks
-    /// established relayed peers up again once per refresh, and returns the
+    /// The per-tick pass over peers' relay state: ages out found bits and
+    /// returns the
     /// relays that carry relayed traffic for us (bit `i` = slot `i`: those
     /// `relay_wrap` uses for a relay-reached peer). Shard 0 of a sharded node
     /// also announces each established relayed peer's changed relay to the
@@ -4323,9 +4327,6 @@ impl PeerManager {
                 continue;
             }
             let established = matches!(self.peers[i].state, PeerSessionState::Established(_));
-            if established {
-                self.maybe_relookup(i, now_ms);
-            }
             let slot = self.relay_slot(i).unwrap_or(0);
             if slot < 8 {
                 carrying |= 1 << slot;
@@ -4678,6 +4679,19 @@ impl PeerManager {
             }
             if let Some(i) = self.lookup_refused_at {
                 self.lookup_cursor = i;
+            }
+            // With two relays, established relayed peers are looked up again
+            // once per refresh so their found sets stay current (#386) —
+            // after the pass above, so unreached peers' first lookups get
+            // the server budget first. One relay has no failover to feed.
+            if self.relays.len() > 1 && !self.relay_only {
+                for i in 0..n {
+                    if self.peers[i].relay
+                        && matches!(self.peers[i].state, PeerSessionState::Established(_))
+                    {
+                        self.maybe_relookup(i, now_ms);
+                    }
+                }
             }
         }
 
