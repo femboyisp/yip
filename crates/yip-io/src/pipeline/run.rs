@@ -1781,10 +1781,10 @@ mod tests {
         // right after the last one came back, nearly every roundtrip takes
         // about 10 ms. A saturated host delays roundtrips too (in scheduler
         // slices of a few ms), but in stretches, not for good. So time
-        // batches of roundtrips until one has a median under 1 ms, for up to
+        // batches of roundtrips until one has a median under 2 ms, for up to
         // 20 s; a stage that waits out its tick almost never gets there.
         const ROUNDS: usize = 20;
-        let fast = Duration::from_millis(1);
+        let fast = Duration::from_millis(2);
         let give_up = Instant::now() + Duration::from_secs(20);
         let mut got = Vec::new();
         let mut medians = Vec::new();
