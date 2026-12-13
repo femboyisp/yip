@@ -6,6 +6,7 @@
 pub mod cert;
 pub mod gossip;
 pub mod ids;
+pub mod network_id;
 pub mod record;
 
 pub use cert::{
