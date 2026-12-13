@@ -292,7 +292,9 @@ run_begin() {
     mapfile -t RUN_PIDS < <(daemon_pids "$NS_A" "$NS_B")
     # Reset each daemon's VmHWM to its current RSS, so "peak" is this run's.
     for pid in "${RUN_PIDS[@]}"; do
-        echo 5 > "/proc/$pid/clear_refs" 2>/dev/null || true
+        if ! echo 5 2>/dev/null > "/proc/$pid/clear_refs"; then
+            echo "[warn] could not reset VmHWM of pid $pid; its peak RSS is the lifetime peak" >&2
+        fi
     done
     RUN_T0="$(date +%s.%N)"
     RUN_TICKS0="$(cpu_ticks "${RUN_PIDS[@]}")"
@@ -311,7 +313,7 @@ run_begin() {
 
 # median of the numbers given (N/A if none)
 median() {
-    printf '%s\n' "$@" | grep -E '^[0-9.]+$' | sort -n | awk '{v[NR] = $1} END {
+    printf '%s\n' "$@" | { grep -E '^[0-9.]+$' || true; } | sort -n | awk '{v[NR] = $1} END {
         if (NR == 0) print "N/A"; else if (NR % 2) print v[(NR + 1) / 2]; else printf "%.1f\n", (v[NR / 2] + v[NR / 2 + 1]) / 2 }'
 }
 
