@@ -46,7 +46,7 @@ jobs:
             ${{ runner.os }}-bench-yipd-
       - name: Install BoringSSL build prerequisites
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config
       - name: Build yipd release
         run: cargo build --release -p yipd
@@ -136,7 +136,7 @@ jobs:
           cache: false
       - name: Install networking tools
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
           sudo apt-get install -y --no-install-recommends iproute2 iputils-ping iperf3 wireguard-tools openvpn jq n2n
       - name: Load kernel modules & disable restrictive AppArmor profiles
         run: |
@@ -205,7 +205,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install networking tools
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
           sudo apt-get install -y --no-install-recommends iproute2 iputils-ping iperf3 jq ethtool
       - name: Load BBR and raise socket buffer limits
         run: |
@@ -262,7 +262,7 @@ jobs:
           cache: false
       - name: Install OpenSSH, OpenVPN & networking tools
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
           sudo apt-get install -y --no-install-recommends iproute2 iputils-ping openssh-client openssh-server wireguard-tools openvpn jq n2n
       - name: Load wireguard kernel module & disable restrictive AppArmor profiles
         run: |
@@ -322,7 +322,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install networking tools
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
           sudo apt-get install -y --no-install-recommends iproute2 iputils-ping iperf3 jq
       - name: Download prebuilt yipd release binary
         uses: actions/download-artifact@v4
@@ -372,7 +372,7 @@ jobs:
           cache: false
       - name: Install networking tools
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
           sudo apt-get install -y --no-install-recommends iproute2 iputils-ping iperf3 wireguard-tools openvpn jq n2n python3
       - name: Load kernel modules & disable restrictive AppArmor profiles
         run: |
