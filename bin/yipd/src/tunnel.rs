@@ -904,6 +904,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn relay_ids_are_the_config_form() {
+        use crate::config::Rendezvous;
+        assert_eq!(
+            relay_id(&Rendezvous::Udp("192.0.2.1:4000".parse().unwrap())),
+            "192.0.2.1:4000"
+        );
+        assert_eq!(
+            relay_id(&Rendezvous::HostUdp {
+                host: "relay.example".into(),
+                port: 4000
+            }),
+            "relay.example:4000"
+        );
+        assert_eq!(
+            relay_id(&Rendezvous::Tls {
+                host: "relay.example".into(),
+                port: 443
+            }),
+            "tls://relay.example:443"
+        );
+    }
+
+    #[test]
     fn pipeline_falls_back_for_control_plane_and_defense_features() {
         let base =
             "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\

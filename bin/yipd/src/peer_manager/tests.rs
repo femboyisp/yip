@@ -7240,3 +7240,150 @@ fn the_first_relay_to_hint_drives_punching() {
     assert_eq!(pm.peers[0].path.candidate(), Some(first));
     assert_eq!(pm.peers[0].relay_track.found, 0b11);
 }
+
+// ── Relay sharding boundaries (mutation tests, #386) ───────────────────
+
+/// A node with no relay, `peers` configured, CA keys present (so it takes
+/// a controller relay list).
+fn pm_without_relays(peers: &[PeerConfig]) -> PeerManager {
+    let local = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        peers,
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    pm.ca_keys_configured = true;
+    pm
+}
+
+fn one_relay_list() -> Vec<yip_proto::ctrl::RelayEndpoint> {
+    vec![yip_proto::ctrl::RelayEndpoint {
+        id: "r1".into(),
+        uri: "192.0.2.90:4000".into(),
+    }]
+}
+
+#[test]
+fn an_admitted_member_starts_on_the_path_it_can_use() {
+    use crate::path::PathStage;
+    let local = generate_keypair();
+    let (mut pm, _a, _b) = pm_with_two_mock_rdvs(&local, &[]);
+    let stage_of = |pm: &PeerManager| pm.peers.last().unwrap().path.stage();
+    pm.admit_member([0x51; 32], vec![], 0);
+    assert_eq!(
+        stage_of(&pm),
+        PathStage::Punching,
+        "no endpoint, relays: punch"
+    );
+    pm.admit_member(
+        [0x52; 32],
+        vec![
+            "0.0.0.0:1000".parse().unwrap(),
+            "10.0.0.52:0".parse().unwrap(),
+        ],
+        0,
+    );
+    assert_eq!(
+        stage_of(&pm),
+        PathStage::Punching,
+        "unusable endpoints are dropped"
+    );
+    pm.admit_member([0x53; 32], vec!["10.0.0.53:1000".parse().unwrap()], 0);
+    assert_eq!(stage_of(&pm), PathStage::Direct);
+    let mut bare = pm_without_relays(&[]);
+    bare.admit_member([0x54; 32], vec![], 0);
+    assert_eq!(stage_of(&bare), PathStage::Failed, "no endpoint, no relay");
+}
+
+#[test]
+fn an_empty_relay_address_list_keeps_the_current_one() {
+    let mut pm = pm_without_relays(&[]);
+    let a: SocketAddr = "192.0.2.91:4000".parse().unwrap();
+    pm.set_rdv_server_addrs(vec![a]);
+    assert_eq!(pm.rdv_server_addrs, vec![a]);
+    pm.set_rdv_server_addrs(Vec::new());
+    assert_eq!(pm.rdv_server_addrs, vec![a]);
+}
+
+#[test]
+fn a_single_shard_node_announces_nothing_to_workers() {
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    let out = pm
+        .tick(0)
+        .map(<[EgressDatagram]>::to_vec)
+        .unwrap_or_default();
+    answer_self_lookups(&mut pm, &out, &[mock_server(), mock_server2()], 0);
+    pm.replace_relays(vec![(
+        "secondary".to_string(),
+        Box::new(MockRdv {
+            server: mock_server2(),
+            sent: SentLog::default(),
+        }),
+    )]);
+    let _ = pm.tick(100);
+    let msgs: Vec<_> = pm.drain_shard_msgs().collect();
+    assert!(msgs.is_empty(), "{} shard messages", msgs.len());
+}
+
+#[test]
+fn shard0_resends_relay_addresses_only_with_a_registration() {
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    pm.set_num_shards(2);
+    pm.set_shard_id(0);
+    let addrs = |pm: &mut PeerManager| {
+        pm.drain_shard_msgs()
+            .filter(|m| matches!(m, ShardMsg::RelayAddrs(_)))
+            .count()
+    };
+    let out = pm
+        .tick(0)
+        .map(<[EgressDatagram]>::to_vec)
+        .unwrap_or_default();
+    answer_self_lookups(&mut pm, &out, &[mock_server(), mock_server2()], 0);
+    assert_eq!(addrs(&mut pm), 1, "registrations due: resent");
+    let _ = pm.tick(100);
+    assert_eq!(addrs(&mut pm), 0, "none due: not resent");
+}
+
+#[test]
+fn a_first_relay_list_restarts_only_peers_not_connecting() {
+    use crate::path::PathStage;
+    // An established peer is left alone, even on a failed path.
+    let mut pm = pm_without_relays(&[peer_cfg(0x61, "10.0.0.61:1000")]);
+    let dp = fake_established_dataplane(0x77, "10.0.0.61:1000".parse().unwrap());
+    pm.peers[0].state =
+        PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp), 0)));
+    pm.peers[0].path = PathState::new(false, false, 0);
+    pm.set_relay_list(&one_relay_list(), 10);
+    assert!(!pm.relays.is_empty());
+    assert_eq!(pm.peers[0].path.stage(), PathStage::Failed);
+
+    // An idle peer starts over, now with a relay to fall back on.
+    let mut pm = pm_without_relays(&[peer_cfg(0x62, "10.0.0.62:1000")]);
+    pm.peers[0].path = PathState::new(true, false, 0);
+    pm.set_relay_list(&one_relay_list(), 10);
+    assert!(pm.peers[0].path.has_rendezvous());
+
+    // A handshaking peer starts over only from a failed path search.
+    let mut pm = pm_without_relays(&[peer_cfg(0x63, "10.0.0.63:1000")]);
+    let _ = pm.on_tun(&dummy_tun_pkt(), 0).to_vec();
+    assert!(matches!(
+        pm.peers[0].state,
+        PeerSessionState::Handshaking(_)
+    ));
+    pm.peers[0].path = PathState::new(false, false, 0);
+    pm.set_relay_list(&one_relay_list(), 10);
+    assert_eq!(pm.peers[0].path.stage(), PathStage::Direct);
+    let mut pm = pm_without_relays(&[peer_cfg(0x64, "10.0.0.64:1000")]);
+    let _ = pm.on_tun(&dummy_tun_pkt(), 0).to_vec();
+    pm.peers[0].path = PathState::new(true, false, 0);
+    pm.set_relay_list(&one_relay_list(), 10);
+    assert!(
+        !pm.peers[0].path.has_rendezvous(),
+        "a live path search is not restarted"
+    );
+}

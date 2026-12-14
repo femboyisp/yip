@@ -146,6 +146,32 @@ pub fn continues(pinned_keys: &[[u8; 32]], next: &RootSet) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chain_errors_read_as_documented() {
+        let cases = [
+            (ChainError::Empty, "root set chain is empty".to_string()),
+            (
+                ChainError::TooLong,
+                format!("root set chain is longer than {MAX_ROOT_CHAIN} links"),
+            ),
+            (
+                ChainError::GenesisMismatch,
+                "no key in the first root set derives the network id".to_string(),
+            ),
+            (
+                ChainError::BadLink { index: 3 },
+                "root set 3 is not signed by a key of the previous root set".to_string(),
+            ),
+            (
+                ChainError::VersionNotIncreasing { index: 4 },
+                "root set 4 does not have a higher version than the previous one".to_string(),
+            ),
+        ];
+        for (e, want) in cases {
+            assert_eq!(e.to_string(), want);
+        }
+    }
+
     use super::*;
     use crate::cert::rootset_signing_body;
     use ed25519_dalek::{Signer, SigningKey};
