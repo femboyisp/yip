@@ -169,6 +169,11 @@ from, and moves the minimum number of networks when a relay comes or goes.
 - **Backward compatibility:** a node with one relay behaves exactly as today.
   An older `yipd` ignores the new `relays` field (serde default) and keeps
   its configured relay.
+  *(Implemented as: not exactly as today. A single-relay node now always
+  jitters its registration refresh (16–24 s instead of a fixed interval)
+  and, after each registration, looks itself up at the relay with retries
+  (2 s timeout, 2 retries) for its status row; it runs no 5 s carrying
+  probes, since it has nothing to fail over to.)*
 - **Visibility:** the control socket's status lists each relay with its
   state (up or down, time of the last self-lookup answer).
 

@@ -688,7 +688,7 @@ A relay normally reads `<network-id>.roots` files from `--roots-dir`. In **pull 
 | `--relay-id <id>` | *None* | The id this relay was registered under (`POST /v1/admin/relays`). |
 | `--relay-token-file <path>` | *None* | File holding the relay's pull token. Must be a regular file with mode `0600` (not accessible to group or others). |
 | `--ctrl-pubkey <hex64>` | *None* | The controller's manifest signing key (printed as `relay manifest key:` at `yip-ctrl serve` start, or `GET /v1/admin/relay-key`). |
-| `--ctrl-ca-file <pem>` | System bundle (`SSL_CERT_FILE`, then the usual `/etc/ssl` paths) | CA certificates trusted for an `https://` controller instead of the system bundle. |
+| `--ctrl-ca-file <pem>` | System bundle (`SSL_CERT_FILE`, then the usual `/etc/ssl` paths) | CA certificates trusted for an `https://` controller instead of the system bundle. Refused with an `http://` `--ctrl-url`. |
 | `--roots-dir <dir>` | *None* | Where roots are kept. **In pull mode the relay owns this directory**: it deletes files a full snapshot does not list, and hand-placed files do not mix with it. |
 | `--unpin <network-id>` | *None* | One-shot maintenance: drop the pinned root set of a network in `--roots-dir` and exit. Cannot be combined with the `--ctrl-*` flags. |
 | `--max-networks <n>` | `100000` | As before. A pulled network over the limit is not loaded, and is reported to the controller as failed. |
