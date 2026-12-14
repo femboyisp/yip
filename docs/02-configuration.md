@@ -27,6 +27,7 @@ A baseline commented configuration file is maintained at [`example.config`](../e
   - [Forward Error Correction (`[fec]`)](#forward-error-correction-fec)
   - [Anti-DPI Obfuscation & Traffic Defense (`[obfuscation]`)](#anti-dpi-obfuscation--traffic-defense-obfuscation)
   - [Rendezvous, Relays & Mesh Discovery (`[rendezvous]`)](#rendezvous-relays--mesh-discovery-rendezvous)
+  - [Relay Sharding with `yip-ctrl` (two relays per network)](#relay-sharding-with-yip-ctrl-two-relays-per-network)
   - [Peer Declarations (`[peer]`)](#peer-declarations-peer)
 - [4. Configuration Validation & Hot-Reloading](#4-configuration-validation--hot-reloading)
   - [Configuration Validation & Safety Checks](#configuration-validation--safety-checks)
@@ -564,7 +565,7 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 | `shards`<br/>*(Alias: `threads`)* | Integer / String | `auto` | `1` to `N`, or `auto` | Number of worker execution threads. `auto` selects `1` for single-peer configs (allowing `pipeline = auto`) and `min(CPUs, 8)` for multi-peer or `cert` mesh configs. Values > 1 allocate `IFF_MULTI_QUEUE` descriptors, pin workers to discrete cores, and force `crypto_workers = 0`. |
 | `shard_cpu_offset` | Integer | `0` | `0` to `N` | First CPU core for worker shards: shard `k` is pinned to core `(offset + k) % cores`. Give two daemons on one machine different offsets so their shards do not share cores. |
 | `driver` | String (Env) | `epoll` | `epoll`, `io_uring`, `af_xdp` | Datapath socket engine. Configured via runtime environment variables (`YIP_USE_URING=1`, `YIP_URING_BUSYPOLL=1`). |
-| `pipeline` | String | `auto` | `off`, `on`, `auto` | Runs the raw-UDP data plane as a threaded pipeline: reader and writer threads for the UDP socket and the TUN device, and `pipeline_workers` worker threads offloading per-packet AEAD seal/open, FEC, and framing. `auto` enables the pipeline on raw-UDP, epoll, single-shard daemons without `obf_psk`, `cover_traffic_ms`, `traffic_defense`, `rendezvous`, `cert` mesh, `transport=quic`/`tls`, or `shards > 1`, and otherwise runs the usual loop. |
+| `pipeline` | String | `auto` | `off`, `on`, `auto` | Runs the raw-UDP data plane as a threaded pipeline: reader and writer threads for the UDP socket and the TUN device, and `pipeline_workers` worker threads offloading per-packet AEAD seal/open, FEC, and framing. `auto` enables the pipeline on raw-UDP, epoll, single-shard daemons without `obf_psk`, `cover_traffic_ms`, `traffic_defense`, `rendezvous`, `cert` mesh, `transport=quic`/`tls`, or `shards > 1`, and otherwise runs the usual loop. A CA-mesh node run with `--control` / `control_url=` but no `rendezvous=` also takes the usual loop, because the controller may assign it relays at any time (a mesh without `ca_public` never gets relays, so it keeps the pipeline). |
 | `pipeline_workers` | Integer | `auto` | `1` to `64`, or `auto` | Worker threads for `pipeline = on` / `auto`; `auto` is the CPU count minus 4, clamped to 1-4. Ignored unless the pipeline runs. |
 
 ---
@@ -641,6 +642,7 @@ Parameters governing NAT traversal, blind relays, and decentralized cryptographi
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
 | `rendezvous`<br/>*(TOML: `server`)* | String | *None* (Optional) | `IP:port`, `tls://...`, `reality://...` | Coordinator address. Supports plain UDP (`IP:port`), TLS relay (`tls://host:port`), and REALITY relay dial (`reality://...`). |
+| `rendezvous_secondary` | String | *None* (Optional) | UDP `IP:port` or `host:port` (never `tls://` / `reality://`) | A second relay for the same network. The node registers with, and looks peers up at, both relays, and fails over between them. Needs `rendezvous=`, and both must be UDP, or the config is refused. A restart applies a change (SIGHUP keeps the running relays). See [Relay Sharding](#relay-sharding-with-yip-ctrl-two-relays-per-network). |
 | `ca_public` | String (Hex) | *None* (Repeatable) | 64 hex characters (32 bytes) | Trusted root CA Ed25519 public key(s). Used to verify membership certificates and the network root set. For a threshold CA, set to group verifying key from `dealer-gen`. |
 | `cert` | String (Path) | *None* | Filesystem path | Path to file containing this node's CA-signed membership certificate blob. |
 | `roots` | String (Path) | *None* | Filesystem path | Path to file containing the CA-signed root set. Verified against `ca_public` at boot. |
@@ -652,6 +654,127 @@ Parameters governing NAT traversal, blind relays, and decentralized cryptographi
 - **Plain UDP**: `rendezvous=198.51.100.5:51821`
 - **TLS Relay Dial**: `rendezvous=tls://relay.example.com:443` *(Requires `obf_psk`)*
 - **REALITY Relay Dial**: `rendezvous=reality://relay.example.com:443?pbk=<hex64>&sid=<hex16>&sni=<domain>&verify=<on|off>` *(Requires `obf_psk`)*
+
+### Relay Sharding with `yip-ctrl` (two relays per network)
+
+One `yip-rendezvous` relay cannot hold every network, and a single relay is a single point of failure for finding peers and for relayed traffic. With relay sharding each network is served by **one or two UDP relays**; `yipd` registers with every relay on its list and fails over between them, and `yip-ctrl` (optionally) decides which relays a network uses and moves networks between relays without a gap. It works two ways:
+
+- **Self-hosted, no controller:** list one or two relays in `yipd.conf` (`rendezvous=` and `rendezvous_secondary=`) and run the relays as before (`--roots-dir` or `--allow-unsigned`).
+- **Hosted fleet, with `yip-ctrl`:** register each relay with the controller; the controller assigns each CA mesh a primary and a secondary, relays pull the roots of the networks they serve from the controller, and nodes receive their two relays in the same sync stream as their peers.
+
+`yipd` never hashes or sees the fleet; a node learns only its own network's one or two relays. Only UDP relays (`ip:port` or `host:port`) are managed. A node on `rendezvous=tls://` or `reality://` keeps its single relay and ignores controller lists. A mesh without CA keys (`ca_public`) is never assigned relays.
+
+#### `yipd`: two relays and controller lists
+
+| Directive | Default | What it does |
+| :--- | :--- | :--- |
+| `rendezvous_secondary` | *None* | The second relay, same syntax as a UDP `rendezvous=`. Refused without `rendezvous=`, or when either entry is `tls://` / `reality://`. A repeated `rendezvous=` still replaces the first one, so an existing config never silently becomes a two-relay config. |
+
+- **Registration:** the node registers with every relay on its list. Each relay has its own refresh timer, 20 s with +/-20% uniform jitter (16 to 24 s), always on. When the list changes, a new relay is registered with at once, and a dropped relay is no longer refreshed (its entry expires after 60 s).
+- **Lookup:** sent to every relay; each peer remembers which relays answered "found". The first answer is used for hole punching at once; later answers only add to the set. Relayed data goes to a relay in the peer's set, the primary first, and moves to the other relay at once when the first goes down, with no new lookup.
+- **Liveness:** relays send no registration acknowledgement, so after each registration the node looks *itself* up at that relay. An answer means the relay is alive and holds the registration. A lookup waits about 2 s (1.5 to 2 s), is retried twice, and three misses in a row mark the relay down; the next answer brings it back up. While a relay carries relayed traffic for the node, the self-lookup also runs every 4 to 5 s, so a dead relay is detected within about 11 s. An idle relay is checked after each refresh, so detection takes up to one refresh plus a few seconds (about 30 s). A node with a single relay keeps the self-lookup for its status but runs no carrying probes, since it has nothing to fail over to. It needs no relay change: it works against older relays.
+- **Controller lists:** with `--control` / `control_url=` in a CA mesh (`ca_public` set), the controller's list in the sync stream replaces `rendezvous=` / `rendezvous_secondary=`; a node started with `--control` and no `rendezvous=` takes its relays from the first list that arrives. The list must be one or two distinct UDP unicast `ip:port` entries (a `host:port` is resolved first); anything else, including an **empty list**, is refused with a warning and the node **keeps its last good list**, so a controller can never leave a node with zero relays. Controller lists are ignored (logged once) on a `rendezvous=tls://` / `reality://` node and in a mesh without `ca_public`. The latest accepted list is saved with the controller state (`<control_state>.netmap`), so a node restarting during a controller outage uses its last list rather than an older `rendezvous=`.
+- **Compatibility:** an older `yipd` ignores the new `relays` field and keeps its configured relay.
+- **Data plane:** a CA-mesh `--control` node without `rendezvous=` runs the usual poll loop under `pipeline = auto` (see `pipeline` above).
+- **Status:** `yipctl status` prints a `Relays:` row (`<id> (up|down)`, primary first); `yipctl status --json` carries `relays: [{"id", "addr", "up", "last_answer_ms_ago"}]` (`last_answer_ms_ago` is `null` until the first answer). A relay from the controller's list is named by its resolved `ip:port`, or by the configured id when it is at the same address.
+
+#### `yip-rendezvous`: pulling roots from `yip-ctrl`
+
+A relay normally reads `<network-id>.roots` files from `--roots-dir`. In **pull mode** it keeps that directory in step with the controller instead, so a newly booted relay hydrates itself. All four of `--ctrl-url`, `--relay-id`, `--relay-token-file` and `--ctrl-pubkey` are required together, need `--roots-dir`, and cannot be combined with `--roots` / `--network-id`.
+
+| Flag | Default | Meaning |
+| :--- | :--- | :--- |
+| `--ctrl-url <url>` | *None* | `http(s)://host[:port][/prefix]` of `yip-ctrl` (no user info or query). A non-loopback `http://` URL works but warns that the token crosses the network in clear. |
+| `--relay-id <id>` | *None* | The id this relay was registered under (`POST /v1/admin/relays`). |
+| `--relay-token-file <path>` | *None* | File holding the relay's pull token. Must be a regular file with mode `0600` (not accessible to group or others). |
+| `--ctrl-pubkey <hex64>` | *None* | The controller's manifest signing key (printed as `relay manifest key:` at `yip-ctrl serve` start, or `GET /v1/admin/relay-key`). |
+| `--ctrl-ca-file <pem>` | System bundle (`SSL_CERT_FILE`, then the usual `/etc/ssl` paths) | CA certificates trusted for an `https://` controller instead of the system bundle. |
+| `--roots-dir <dir>` | *None* | Where roots are kept. **In pull mode the relay owns this directory**: it deletes files a full snapshot does not list, and hand-placed files do not mix with it. |
+| `--unpin <network-id>` | *None* | One-shot maintenance: drop the pinned root set of a network in `--roots-dir` and exit. Cannot be combined with the `--ctrl-*` flags. |
+| `--max-networks <n>` | `100000` | As before. A pulled network over the limit is not loaded, and is reported to the controller as failed. |
+
+```sh
+yip-rendezvous 0.0.0.0:51821 \
+  --roots-dir /var/lib/yip-rendezvous/roots \
+  --ctrl-url https://ctrl.example.net --relay-id eu-1 \
+  --relay-token-file /etc/yip-rendezvous/token \
+  --ctrl-pubkey <hex64 from yip-ctrl>
+```
+
+The pull protocol, for operators and proxy authors: `GET /v1/relays/roots?since=<rev>[&failed=<hex ids>][&failed_more=1]` with `Authorization: Bearer <relay token>`. The controller holds an up-to-date request up to 15 s (long poll) and answers at once when the relay is behind or asks `since=0` (a full snapshot). The answer is signed (Ed25519, domain `yip-ctrl relay manifest v1`) over the relay id, `rev`, `full_snapshot`, the upserted networks (each with its whole root set chain) and the removals, so it stays safe behind proxies. The relay checks the signature against `--ctrl-pubkey`, refuses a manifest for another relay, and refuses any `rev` below the one it last applied (see replay below). It writes each accepted network to `<roots-dir>/<network-id>.roots` (temp file, `fsync`, `rename`), applies it to the running server at once instead of waiting for the 10 s rescan, and only then saves the new `rev` in `<roots-dir>/.ctrl-rev`. Its next request's `since` is the acknowledgement. The first request after every start asks from 0.
+
+*Failure reports.* A relay that refused a network (pin conflict, bad chain) or could not load it (over `--max-networks`) lists its ids in `failed=` on every request until the network applies or leaves its manifest. At most **64 ids** go in one request; with more failures the relay sends a rotating window of 64 and adds `failed_more=1`. A truncated report means the controller cannot trust that relay's acknowledgements, so it treats the relay as not serving and gives it **no new slots until a complete report arrives**.
+
+If the controller is unreachable, the relay keeps serving from the files on disk (it fails static) and retries with backoff (1 s doubling to 30 s). It never accepts a network that is not on disk.
+
+#### `yip-ctrl`: relays, assignment and moves
+
+The relay API is **off** unless `yip-ctrl serve` gets `--relay-signing-key`; its routes then answer 404 and no reconciler runs.
+
+| Flag (`yip-ctrl serve`) | Default | Meaning |
+| :--- | :--- | :--- |
+| `--relay-signing-key <path>` | *None* (relay API off) | The Ed25519 key that signs relay manifests, 64 hex characters. Created (mode `0600`) if missing; refused if it is not a regular file, or is accessible to group or others. The public key is printed at start (`relay manifest key: <hex>`). Back it up: relays are configured with its public half (`--ctrl-pubkey`). |
+| `--relay-dwell-secs <s>` | `50` | How long a published list is left before the next step or clean-up: two refresh intervals plus 10 s. At least 1. |
+| `--relay-hydrate-timeout-secs <s>` | `60` | How long a new relay has to apply a network before the step is abandoned. Must exceed the relay's 15 s long-poll hold. |
+| `--relay-max-moves <n>` | `50` | Most moves in progress across the fleet, so draining a big relay is paced. At least 1. |
+| `--relay-unhealthy-hold-secs <s>` | `600` | How long a relay that failed to apply a network gets no new slot (see below). |
+
+**Admin API** (all with `Authorization: Bearer <admin token>`):
+
+| Request | Body / result |
+| :--- | :--- |
+| `POST /v1/admin/relays` | `{"id","uri","region","asn","weight"}` registers a relay; `id` is 1-64 characters of `a-z`, `0-9`, `-`, `uri` a UDP `host:port`, `region` 1-64 bytes, `weight` a positive integer (default 1). Returns `{"id","token"}`: **the pull token is shown once**, only its hash is stored. `409` if the id exists. |
+| `PATCH /v1/admin/relays/{id}` | Any of `status` (`active`, `draining`, `offline`), `weight` (at least 1; the API refuses 0), `region`, `asn`. `204`. |
+| `PUT /v1/admin/meshes/{id}/roots` | `{"network_id": "<hex32>", "roots_hex": "<signed root set>"}`: appends one root set to the mesh's chain and returns `{"revision": <root set version>}`. See network ids below. Every relay serving the mesh (both slots, a move target, a relay still holding the network) gets a new manifest revision, so it applies the rotation on its next long-poll return. |
+| `PUT /v1/admin/meshes/{id}/relays` | `{"relays": ["eu-1","us-1"]}` pins the mesh to one or two relays (a pin skips the hash and must name registered relays), `{"relays": null}` clears the pin. `204`. |
+| `GET /v1/admin/meshes/{id}/relays` | `{"relays": [...], "pinned": bool, "moving": {"kind","from","to","phase"} or null, "note": string or null}`. |
+| `GET /v1/admin/relay-key` | `{"public_key": "<hex64>"}`, the value for `--ctrl-pubkey`. |
+
+**Assignment.** A mesh gets relays only once its roots are uploaded and its CA keys are known. The primary is the active, healthy relay with the highest weighted rendezvous score (BLAKE3 of the mesh id and relay id, scaled by `weight`; a heavier relay wins proportionally more meshes). The secondary is the best-scoring relay in a **different region and different ASN**; if none, a different region or ASN; if none, any other relay, noted as degraded. With one relay the list has one entry. The pair is **sticky**: adding a relay to the pool moves nothing; a pair changes only when a member leaves `active` or a pin changes. A mesh's first list is published only after its first relay has applied the roots, so no node is told to register where it would be dropped.
+
+**Status and health.** `active` relays take new slots. `draining` takes a relay out of the candidates and moves its meshes off it, paced by `--relay-max-moves`; `offline` does the same but skips the dwell before the dead relay's manifest is cleaned. A relay is a candidate only while its last pull is under **45 s** old (three long-poll timeouts), it is not held out, and its failure report is complete. Being late never moves a network that is already placed; only a status change does, so a short controller-to-relay blip causes no churn. After a restart the controller waits 45 s (the same startup grace) before it judges anyone, so relays that are still reconnecting are not mistaken for dead ones.
+
+**Moves.** A network changes one slot at a time, in three steps: `add_slot` (`[A]` to `[B, A]`), `replace_slot` (`[A, B]` to `[C, B]`) and `remove_slot` (`[B, A]` to `[B]`); moving a one-relay mesh from A to B is `add_slot` then `remove_slot`. Each runs:
+
+1. **hydrate:** the new relay's manifest gains the network. The controller waits until the relay has pulled and applied it. If the relay has not applied it within `--relay-hydrate-timeout-secs`, the step is abandoned and the relay gets **no new slots for `--relay-unhealthy-hold-secs` (600 s)**; the next pass picks another relay.
+2. **switch:** the new list is sent to the mesh's nodes. The relay kept from the old list carries every node while they register on the new one.
+3. **dwell** (`--relay-dwell-secs`, 50 s): wait for every node to refresh.
+4. **clean-up** (`replace_slot` and `remove_slot`): the old relay's manifest drops the network, and it evicts the registrations.
+
+Every published list shares a relay with the one before it, so nodes stay reachable. A move's phase is stored, so a `yip-ctrl` restart resumes it. A node that was offline across two moves comes back with a list that shares nothing and gets the current one at its next sync.
+
+If a relay acknowledges the manifest but reports the network refused or not loaded, the controller treats the hydrate as failed, takes the network back and holds *that relay out of that network* for another 600 s (a per-network hold; the relay keeps its other networks). A relay that reports a network as failed after it was placed is replaced in that slot, unless the network is pinned.
+
+**What an operator sees.** `GET /v1/admin/meshes/{id}/relays` shows the current pair, `pinned`, and `moving` (`kind` of `add_slot`, `replace_slot` or `remove_slot`; `phase` of `hydrate` or `dwell`). `note` says why nothing is moving:
+
+| `note` | Meaning |
+| :--- | :--- |
+| `no healthy active relay` | A mesh with roots has no relay to start on: none active and healthy and not held out. |
+| `no secondary relay in a different region and ASN` | The pair is degraded: the pool lacks a relay with different region and ASN (or has one relay). |
+| `pinned relay <id> is not available` | A pinned relay is not active, healthy and eligible. |
+| `pinned relay <id> refused or could not load the network` | A pinned relay reported the network failed. A pin is never overridden. |
+| `<ids> does not serve the network yet; keeping <id>` | The controller will not publish a list that serves nobody. |
+
+The controller log also records `relay <id> did not apply mesh <mesh> within <n> s; no new slots for it for <n> s`, `relay <id> refused or could not load mesh <mesh>; no slot for it in this mesh for <n> s`, and `relay reconcile skipped <n> mesh(es) on errors`.
+
+#### Network ids, certificates and roots trust
+
+The controller key authenticates *delivery* of roots; **which CA a network trusts is checked by the relay itself**, from material the controller cannot forge.
+
+- **Self-certifying ids (new networks).** A network id of `0x59 || BLAKE3("yip network id v1" || G)[..15]`, where `G` is the network's genesis CA public key, commits to the CA. Print it with `yip-ca network-id --ca-public <hex32>` and use the result as `--network` when you issue certificates (and as `network_id` in the roots upload). A relay accepts a tagged id only with a root set chain whose first set lists `G` and is signed by it, each later set having a higher `version` and being signed by a key of the one before it. No first-sight trust: a compromised controller cannot plant another CA on any relay, even one that has never seen the network. Rotating the CA means uploading a new root set signed by the current CA key.
+- **Legacy ids** (any other first byte) are **pinned on first sight**: the relay stores the keys of the first root set it accepts in `<roots-dir>/.pins/<network-id>` and afterwards accepts only a root set equal to the pinned one or a newer one signed by a pinned key. Moving a legacy network onto a *new* relay is that relay's first sight, so it trusts the controller once; migrating to a derived id closes that. Every accepted network is pinned, and a new effective root set with a lower version than the pin, or the same version and different bytes, is refused (anti-rollback). Pins survive a network's removal and full snapshots; `yip-rendezvous --roots-dir <dir> --unpin <network-id>` drops one.
+- A refused entry is logged (`warning: yip-ctrl: refused roots for network <id>: <reason>`), skipped, and reported in `failed=`; the rest of the manifest still applies. `yip-ctrl` also refuses a root set that breaks the chain (wrong genesis for a tagged id, lower version, not signed by the previous keys), and a legacy id that merely starts with `0x59`.
+- **Certificates must carry the roots' network id.** Once a mesh has uploaded roots, the controller refuses a node certificate (the cert upload) whose `network_id` differs, instead of leaving it as silently dropped registrations at the relays. **A mesh that was certified under its mesh id as network id (the previous default) must have its node certificates reissued with the roots' network id** (`yip-ca sign-cert --network <id>`, or `yip-ca enroll --network <id>` for a threshold CA) before you upload its roots; the relays drop registrations from a certificate for any other network.
+
+**Bringing up a hosted mesh**, in order: derive the id (`yip-ca network-id --ca-public <CA>`), issue certificates with `--network <id>`, create the mesh with `yip-ctrl mesh create ... --ca-public <CA>`, sign a root set (`yip-ca sign-roots`), and `PUT` it to `/v1/admin/meshes/{id}/roots` with that `network_id`. The reconciler then picks the relays; the nodes receive them in their next sync.
+
+#### Operating relays
+
+- **Replay defence.** A relay refuses a manifest whose `rev` is below the one saved in `<roots-dir>/.ctrl-rev`, so an old response cannot revert a rotated root set or bring back a removed network. It logs the cause once a minute: `yip-ctrl sent rev N but this relay already applied rev M; refusing it as a replay. If yip-ctrl was restored from a backup, delete <roots-dir>/.ctrl-rev and restart.` After **restoring `yip-ctrl` from a backup**, delete `<roots-dir>/.ctrl-rev` on every relay and restart it (the relay asks from `since=0` again and applies a full snapshot).
+- **Keeping the signing key.** A new `--relay-signing-key` is a new `--ctrl-pubkey` for every relay. Restore the key with the database.
+- **Weights and drains.** Use `weight` to bias placement and `status=draining` to empty a relay for maintenance; set `offline` for a dead one. A drain is paced, so check the pair with the `GET .../relays` view.
+- **A node is never left with zero relays.** The controller cannot withdraw all relays from a node: the list it publishes is always one or two relays, and a node that receives an empty or otherwise invalid list refuses it and keeps its last good one (see the controller-list rules under `yipd` above).
+- **Pin conflicts.** A legacy network refused for a pin conflict stays refused until you either upload a chain through the pinned key or run `--unpin <network-id>` on that relay (this restores trust-on-first-use for that network there).
 
 ---
 
@@ -748,6 +871,7 @@ sudo kill -HUP $(pgrep yipd)
 - Primary TUN device name (`device`) and encapsulation mode (`device_kind`).
 - Worker shard count (`shards`).
 - Local listening socket (`listen`).
+- The second relay (`rendezvous_secondary`): a SIGHUP that changes it logs `restart required` and keeps the running relays.
 
 ### Runtime Socket Management (`yipctl`)
 

@@ -2,6 +2,11 @@
 
 Status: draft for review. Stacked on #440 (`yip-ctrl`, #370).
 
+> **Task 15 (docs) update:** §3, §4 and §6 now match the implementation on the
+> branch. Changed passages are marked *(Implemented as: ...)*. Where the spec
+> and the code differed, the code is what the operator documentation
+> (`docs/02-configuration.md`) describes.
+
 ## Why
 
 One `yip-rendezvous` relay cannot hold every network. #386 sizes the target at
@@ -183,17 +188,27 @@ from, and moves the minimum number of networks when a relay comes or goes.
 - `relays`: `id`, `uri`, `region`, `asn`, `weight` (positive integer,
   default 1), `status` (`active` | `draining` | `offline`),
   `token_hash`, `applied_rev`, `last_seen`.
+  *(Implemented as: the same, plus `manifest_rev`, `unhealthy_until` and
+  `report_truncated`; side tables `relay_manifest` (per relay and network:
+  upserted or removed), `relay_failures` (networks a relay reported failed)
+  and `relay_holds` (a relay held out of one network). `weight` must be at
+  least 1: the API refuses 0.)*
 - `mesh_relays`: `mesh_id`, current `[primary, secondary]`, an optional
   in-progress move (`from`, `to`, `phase`, `phase_started`), and an optional
   pin.
 - `mesh_roots`: `mesh_id`, the mesh's signed `RootSet` bytes, its
   rendezvous network id (16 bytes).
+  *(Implemented as: `mesh_roots` holds the mesh's network id and its root set
+  **chain** (§6), oldest first, not one root set.)*
 
 **Admin API** (admin auth as in #440):
 
 - `POST /v1/admin/relays`: add a relay; returns its pull token once.
 - `PATCH /v1/admin/relays/{id}`: change `status`, `weight`, `region`, `asn`.
-- `PUT /v1/admin/meshes/{id}/roots` (first upload or rotation): bumps the
+- `PUT /v1/admin/meshes/{id}/roots` (first upload or rotation; body
+  `{"network_id": "<hex32>", "roots_hex": "<one signed RootSet>"}`, answer
+  `{"revision": <root set version>}`; *(Implemented as: each call appends one
+  root set to the chain; see §6)*): bumps the
   manifest `rev` of every relay serving the mesh (both slots and any move
   target), so they apply the new root set on their next long-poll return.
   Upload the mesh's signed `RootSet`
@@ -202,9 +217,16 @@ from, and moves the minimum number of networks when a relay comes or goes.
   `ca_pubkeys`. When a node uploads its certificate (#440's cert upload),
   `yip-ctrl` checks the certificate's `network_id` matches and refuses it
   otherwise, so a wrong id shows up at once instead of as silently dropped
-  registrations. *(Call.)*
+  registrations. *(Call.)* *(Implemented as: once a mesh has roots, a mesh
+  certified under its mesh id as network id must have its certificates
+  reissued with the roots' network id.)*
 - `PUT /v1/admin/meshes/{id}/relays`: pin to 1–2 relay ids, or clear the pin.
 - `GET /v1/admin/meshes/{id}/relays`: current pair and any move in progress.
+  *(Implemented as: `{relays, pinned, moving: {kind, from, to, phase} | null,
+  note}`, `phase` being `hydrate` or `dwell` and `note` the reason nothing is
+  moving. Also `GET /v1/admin/relay-key`, returning the manifest signing
+  key's public half. The relay API is off (404) unless `yip-ctrl serve` has
+  `--relay-signing-key`. There is no relay delete.)*
 
 **Assignment:**
 
@@ -218,7 +240,14 @@ from, and moves the minimum number of networks when a relay comes or goes.
   than 45 s (three long-poll timeouts); it is healthy again after its next
   successful pull. Being unhealthy never moves existing assignments: only a
   `status` change does, so a short controller-to-relay blip causes no
-  churn.
+  churn. *(Implemented as: a hydrate that times out holds the relay out of
+  new slots for `--relay-unhealthy-hold-secs` (600 s), and only a pull after
+  the hold clears it. A relay that acks a manifest but reports the network
+  refused or not loaded is held out of **that network** for the same 600 s,
+  and is replaced in that slot unless the network is pinned. A relay whose
+  failure report was truncated gets no new slots until a complete report.
+  After a controller restart no pass runs for the first 45 s, so relays that
+  are still reconnecting are not judged.)*
 - Primary: highest score. Secondary: highest score among relays with a
   different `region` **and** different `asn`; if none, different `region`
   or `asn`; if none, any other relay, with a warning in the log and the
@@ -236,24 +265,45 @@ from, and moves the minimum number of networks when a relay comes or goes.
   drop it.
 - The reconciler runs on relay or pin changes and every 10 s, and starts at
   most a configurable number of moves at once (default 50), so draining a
-  big relay is paced.
+  big relay is paced. *(Implemented as: `--relay-max-moves`,
+  `--relay-dwell-secs` (50), `--relay-hydrate-timeout-secs` (60, must exceed
+  the 15 s long-poll hold) and `--relay-unhealthy-hold-secs` (600).)*
 
 ### 4. Relays pull their roots
 
-- New `yip-rendezvous` flags: `--ctrl-url`, `--relay-token-file`,
-  `--ctrl-pubkey <hex>`, with `--roots-dir` as the target directory.
-- `GET /v1/relays/roots?since=<rev>` (bearer token identifies the relay).
+- New `yip-rendezvous` flags: `--ctrl-url`, `--relay-id`,
+  `--relay-token-file` (mode 0600), `--ctrl-pubkey <hex>` and
+  `--ctrl-ca-file <pem>` (https only), with `--roots-dir` as the target
+  directory; the first four come together, and exclude `--roots`. Also
+  `--unpin <network-id>` (§6). *(Implemented as stated; `--relay-id` and
+  `--ctrl-ca-file` are additions.)*
+- `GET /v1/relays/roots?since=<rev>[&failed=<hex ids>][&failed_more=1]`
+  (bearer token identifies the relay).
   The response is signed by the controller's Ed25519 key over
-  `(relay_id, rev, full_snapshot, entries)`:
+  `(relay_id, rev, full_snapshot, upserts, removals)` with domain
+  `yip-ctrl relay manifest v1\0`:
   - `rev`: the relay's manifest revision, strictly increasing per relay.
-  - `full_snapshot`: `true` when `since=0` or older than the history
-    `yip-ctrl` keeps; `entries` is then the whole manifest.
-  - `entries`: upserts `(network_id, roots_hex)` and removals.
+  - `full_snapshot`: `true` when `since=0` or the relay is ahead of the
+    controller (e.g. after a restore); `upserts` is then the whole manifest.
+  - `upserts`: `(network_id, chain_hex[])`, the whole root set chain of each
+    network (§6), and `removals`.
+  - `failed`: the networks the relay refused or could not load (pin
+    conflict, bad chain, over `--max-networks`), reported on every request
+    until they apply or leave its manifest, and acknowledged at the rev
+    they failed at. At most 64 ids (`MAX_REPORTED_FAILURES`) per request;
+    with more, the relay sends a rotating window of 64 and `failed_more=1`.
+    A truncated report makes the controller treat that relay as not serving
+    (it trusts none of its acks, and gives it no new slots) until a
+    complete report arrives. Ids past 64 in one request are ignored and
+    count as truncated.
 
   The relay checks the signature against `--ctrl-pubkey` and refuses a
   response whose `relay_id` isn't its own or whose `rev` is below its
   persisted `rev`, so a replayed old response can't revert a rotated root
-  set or bring back a removed network. Signing (not
+  set or bring back a removed network. *(Implemented as: an equal `rev` is a
+  re-delivery and accepted. A refusal logs, at most once a minute, that if
+  `yip-ctrl` was restored from a backup the operator must delete
+  `<roots-dir>/.ctrl-rev` on each relay and restart it.)* Signing (not
   only TLS) keeps it safe behind the proxies #440 already has to handle.
 - Apply: write `<network-id>.roots` to a temp name and `rename(2)` it in;
   unlink removals; then apply in-process at once (`set_network_roots` /
@@ -263,11 +313,13 @@ from, and moves the minimum number of networks when a relay comes or goes.
 - Long poll, returning early on change; 15 s timeout. The `since` value on
   the next request is the relay's acknowledgement: `yip-ctrl` stores it as
   `applied_rev` and never lowers it (a relay asking `since=0` gets a full
-  snapshot; `applied_rev` rises when it next acknowledges).
+  snapshot; `applied_rev` rises when it next acknowledges). *(Implemented
+  as: a `since` the controller never issued acknowledges nothing. The
+  relay's first request after every start asks from 0.)*
 - A relay's manifest holds every mesh it is primary or secondary for, plus
   any mesh being moved onto it.
 - **The relay owns `--roots-dir` in pull mode** and persists its `rev` in a
-  dotfile there (the scanner ignores dotfiles). On a
+  dotfile there, `.ctrl-rev` (the scanner ignores dotfiles). On a
   `full_snapshot` it deletes `.roots` files the snapshot doesn't list. Pull mode
   and hand-placed files don't mix. *(Call.)*
 - **Controller outage:** keep serving from the files on disk (fail static).
@@ -354,7 +406,12 @@ Rotating the CA is uploading a new root set signed by the current CA key.
   `<roots-dir>/.pins/<network-id>`; afterwards it accepts a new effective
   root set only if it equals the pinned one or verifies under a pinned key,
   then re-pins. Pins survive the network's removal and full snapshots;
-  `yip-rendezvous --unpin <network-id>` drops one.
+  `yip-rendezvous --unpin <network-id>` drops one. *(Implemented as: every
+  accepted network, tagged or not, is pinned (version, BLAKE3 of the set and
+  its keys). A new effective set with a lower version than the pin, or the
+  same version and other bytes, is refused (anti-rollback); a higher one
+  must come from a chain that passes through the pin. The `--roots-dir`
+  rescan loads a pinned network only from exactly the pinned set.)*
 - A refused entry is logged with the network id and reason, skipped, and
   does not stop the rest of the manifest from applying.
 
