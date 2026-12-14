@@ -292,8 +292,9 @@ from, and moves the minimum number of networks when a relay comes or goes.
   - `rev`: the relay's manifest revision, strictly increasing per relay.
   - `rev_tag` *(added)*: 128 random bits the controller draws each time it
     issues a rev for a relay (32 lowercase hex; empty at rev 0).
-  - `full_snapshot`: `true` when `since=0` or the relay is ahead of the
-    controller (e.g. after a restore); `upserts` is then the whole manifest.
+  - `full_snapshot`: `true` when `since=0`, the relay is ahead of the
+    controller (e.g. after a restore), or `since` without its tag;
+    `upserts` is then the whole manifest.
   - `upserts`: `(network_id, chain_hex[])`, the whole root set chain of each
     network (§6), and `removals`.
   - `failed`: the networks the relay refused or could not load (pin

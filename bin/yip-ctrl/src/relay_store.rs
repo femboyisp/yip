@@ -307,8 +307,10 @@ pub(crate) fn relay_exists(conn: &Connection, relay_id: &str) -> Result<bool, St
 /// `applied_rev` up is kept; this many more cover a relay whose ack is
 /// still in flight. A pull from a pruned rev gets a full snapshot.
 pub(crate) const REV_TAGS_KEPT: u64 = 64;
-/// Most revision tags kept for a relay that stopped acknowledging (down,
-/// or refusing every manifest): it gets a full snapshot when it is back.
+/// Most revision tags kept per relay, counted back from its newest rev,
+/// whatever its `applied_rev`: a relay more than this many revs behind
+/// (down, refusing every manifest, or just far behind a burst) gets one
+/// full snapshot, then acknowledges normally.
 pub(crate) const REV_TAGS_CAP: u64 = 4_096;
 
 /// Draw the tag of `relay_id`'s new revision `rev` and prune old ones

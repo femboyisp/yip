@@ -594,8 +594,8 @@ pub(crate) async fn relay_roots(
     let trusted = since == asked;
     if !trusted && state.relay_hub.first_untrusted_since(&relay_id, asked) {
         eprintln!(
-            "yip-ctrl: relay {relay_id}'s revision {asked} is not one this controller \
-             issued; sending a full snapshot"
+            "yip-ctrl: relay {relay_id} asked for revision {asked} without this \
+             controller's tag for it; sending a full snapshot"
         );
     }
     // The database decides; the hub only wakes us.

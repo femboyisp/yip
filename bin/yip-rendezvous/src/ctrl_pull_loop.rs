@@ -683,6 +683,7 @@ impl Puller {
                     PullError::Replay { got, have } => Refusal::Replay(format!(
                         "yip-ctrl sent rev {got} but this relay already applied rev {have}; \
                          refusing it as a replay. If yip-ctrl was restored from a backup, \
+                         this heals once its rev reaches {have}; to heal at once, \
                          delete {}/{} and restart.",
                         dir.display(),
                         ctrl_pull::REV_FILE
