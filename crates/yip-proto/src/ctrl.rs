@@ -297,7 +297,7 @@ pub fn is_rev_tag(s: &str) -> bool {
 }
 
 /// Domain separation prefix for relay manifest signatures.
-pub const RELAY_MANIFEST_CONTEXT: &[u8] = b"yip-ctrl relay manifest v1\0";
+pub const RELAY_MANIFEST_CONTEXT: &[u8] = b"yip-ctrl relay manifest v2\0";
 
 /// Canonical bytes the controller signs and relays verify.
 ///
@@ -571,7 +571,7 @@ mod tests {
             }],
             removals: vec!["cd".into()],
         };
-        let mut want: Vec<u8> = b"yip-ctrl relay manifest v1\0".to_vec();
+        let mut want: Vec<u8> = b"yip-ctrl relay manifest v2\0".to_vec();
         for part in [
             &b"\x00\x02r1"[..],                               // relay id
             &b"\x01\x02\x03\x04\x05\x06\x07\x08"[..],         // rev
@@ -604,7 +604,7 @@ mod tests {
             upserts: Vec::new(),
             removals: Vec::new(),
         };
-        let mut want: Vec<u8> = b"yip-ctrl relay manifest v1\0".to_vec();
+        let mut want: Vec<u8> = b"yip-ctrl relay manifest v2\0".to_vec();
         want.extend_from_slice(&[0; 2 + 8 + 2 + 8 + 2 + 1 + 2 + 1 + 4 + 4]);
         assert_eq!(manifest_signing_bytes(&empty), want);
     }
@@ -816,7 +816,7 @@ mod tests {
         for (i, v) in variants.iter().enumerate() {
             assert_ne!(manifest_signing_bytes(v), base, "variant {i}");
         }
-        assert!(base.starts_with(b"yip-ctrl relay manifest v1\0"));
+        assert!(base.starts_with(b"yip-ctrl relay manifest v2\0"));
     }
 
     #[test]

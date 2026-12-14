@@ -686,18 +686,16 @@ impl Puller {
         // What this request asks from: a delta must be built on exactly it,
         // a snapshot page must continue exactly the cursor.
         let asked = self.state.asked();
-        let (asked_since, asked_tag, asked_after) = (
+        let (asked_since, asked_tag, asked_after, asked_snap) = (
             asked.since,
             asked.tag.map(str::to_string),
             asked.after.map(str::to_string),
+            asked.snap.map(|(rev, tag)| (rev, tag.to_string())),
         );
         let page_floor = self.state.page_floor();
         let earlier = self.state.earlier_pages();
         let signed = match self.fetch(&query).await {
-            Ok(s) => {
-                self.page_errors = 0;
-                s
-            }
+            Ok(s) => s,
             Err(e) if self.state.paging() => {
                 // A cursor the controller refuses (4xx) never gets better,
                 // and a page that keeps failing may not either: start the
@@ -723,6 +721,7 @@ impl Puller {
                 since: asked_since,
                 tag: asked_tag.as_deref(),
                 after: asked_after.as_deref(),
+                snap: asked_snap.as_ref().map(|(rev, tag)| (*rev, tag.as_str())),
             };
             let m = ctrl_pull::verify_manifest(&signed, &ctrl_pub, &relay_id, have, asked)
                 .map_err(|e| match e {
@@ -772,9 +771,23 @@ impl Puller {
                 self.state.set_since(0, None);
                 return Err(e);
             }
-            Err(Refusal::Other(e)) => return Err(e),
+            Err(Refusal::Other(e)) => {
+                // A page that keeps failing verification or its write counts
+                // toward starting the snapshot over, like a failing fetch.
+                if self.state.paging() {
+                    self.page_errors += 1;
+                    if self.page_errors >= PAGE_RETRIES {
+                        self.page_errors = 0;
+                        self.state.restart_snapshot();
+                        return Err(format!("{e}; starting the snapshot over"));
+                    }
+                }
+                return Err(e);
+            }
         };
 
+        // The page applied: failures toward a restart start over.
+        self.page_errors = 0;
         let (rev, tag) = if m.full_snapshot {
             match self.state.snapshot_page(&m) {
                 // More pages follow: nothing is saved until the last.
@@ -1555,19 +1568,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A snapshot page at `rev`; a later page (`after` set) names the
+    /// snapshot's first page, at rev `first`, as its base.
     fn signed_page(
         ctrl: &SigningKey,
         rev: u64,
+        first: u64,
         after: &str,
         more: bool,
         upserts: Vec<RootsEntry>,
     ) -> String {
+        let (base_rev, base_tag) = if after.is_empty() {
+            (0, String::new())
+        } else {
+            (first, tag_of(first))
+        };
         let m = RelayManifest {
             relay_id: RELAY.into(),
             rev,
             rev_tag: tag_of(rev),
-            base_rev: 0,
-            base_tag: String::new(),
+            base_rev,
+            base_tag,
             full_snapshot: true,
             page_after: after.into(),
             more,
@@ -1593,11 +1614,11 @@ mod tests {
         let e = |id: &[u8; 16]| entry(id, &[signed_set(&ca, 1, &[pk(&ca)])]);
         std::fs::write(dir.join(format!("{}.roots", hex16(&stale))), "00\n").unwrap();
         let (port, mut heads) = fake_ctrl(vec![
-            http_ok(&signed_page(&ctrl, 5, "", true, vec![e(&a)])),
+            http_ok(&signed_page(&ctrl, 5, 5, "", true, vec![e(&a)])),
             // A page older than the first: start over.
-            http_ok(&signed_page(&ctrl, 4, &hex16(&a), false, vec![e(&b)])),
-            http_ok(&signed_page(&ctrl, 6, "", true, vec![e(&a)])),
-            http_ok(&signed_page(&ctrl, 7, &hex16(&a), false, vec![e(&b)])),
+            http_ok(&signed_page(&ctrl, 4, 5, &hex16(&a), false, vec![e(&b)])),
+            http_ok(&signed_page(&ctrl, 6, 6, "", true, vec![e(&a)])),
+            http_ok(&signed_page(&ctrl, 7, 6, &hex16(&a), false, vec![e(&b)])),
         ])
         .await;
         let server = new_server();
@@ -1615,7 +1636,11 @@ mod tests {
         assert!(err.contains("older than its first page"), "{err}");
         assert_eq!(
             request_line(&heads.recv().await.unwrap()),
-            format!("GET /v1/relays/roots?since=0&after={} HTTP/1.1", hex16(&a))
+            format!(
+                "GET /v1/relays/roots?since=0&after={}&snap=5&tag={} HTTP/1.1",
+                hex16(&a),
+                tag_of(5)
+            )
         );
         assert!(!p.state.paging());
         p.pull_once().await.unwrap();
@@ -1649,9 +1674,9 @@ mod tests {
         let refused = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_vec();
         let failing = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec();
         let mut answers = vec![
-            http_ok(&signed_page(&ctrl, 5, "", true, vec![e.clone()])),
+            http_ok(&signed_page(&ctrl, 5, 5, "", true, vec![e.clone()])),
             refused,
-            http_ok(&signed_page(&ctrl, 5, "", true, vec![e])),
+            http_ok(&signed_page(&ctrl, 5, 5, "", true, vec![e])),
         ];
         for _ in 0..PAGE_RETRIES {
             answers.push(failing.clone());
@@ -1677,6 +1702,59 @@ mod tests {
             heads.recv().await.unwrap();
             assert_eq!(p.state.paging(), i < PAGE_RETRIES, "{i}: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_page_of_another_snapshot_or_a_failing_page_restarts_the_snapshot() {
+        // Review of #463: a later page must name this snapshot's first page
+        // as its base; a page of another snapshot (same cursor) is refused
+        // and the snapshot starts over at once. A page that fails
+        // verification otherwise (here: signed by another key) counts
+        // toward PAGE_RETRIES, like a failing fetch.
+        let dir = temp_dir("page-other");
+        let ctrl = key(1);
+        let stranger = key(9);
+        let ca = key(2);
+        let (a, b) = ([0x0au8; 16], [0x0bu8; 16]);
+        let e = |id: &[u8; 16]| entry(id, &[signed_set(&ca, 1, &[pk(&ca)])]);
+        let first = http_ok(&signed_page(&ctrl, 5, 5, "", true, vec![e(&a)]));
+        let mut answers = vec![
+            first.clone(),
+            // Continues the snapshot whose first page was at rev 4.
+            http_ok(&signed_page(&ctrl, 6, 4, &hex16(&a), false, vec![e(&b)])),
+            first,
+        ];
+        for _ in 0..PAGE_RETRIES {
+            answers.push(http_ok(&signed_page(
+                &stranger,
+                6,
+                5,
+                &hex16(&a),
+                false,
+                vec![e(&b)],
+            )));
+        }
+        let (port, mut heads) = fake_ctrl(answers).await;
+        let server = new_server();
+        let mut p = puller(port, &dir, &ctrl, &server);
+        p.pull_once().await.unwrap();
+        heads.recv().await.unwrap();
+        let err = p.pull_once().await.unwrap_err();
+        assert!(err.contains("built on another revision"), "{err}");
+        heads.recv().await.unwrap();
+        assert!(!p.state.paging(), "started over at once");
+        p.pull_once().await.unwrap();
+        assert_eq!(
+            request_line(&heads.recv().await.unwrap()),
+            "GET /v1/relays/roots?since=0 HTTP/1.1"
+        );
+        for i in 1..=PAGE_RETRIES {
+            let err = p.pull_once().await.unwrap_err();
+            heads.recv().await.unwrap();
+            assert_eq!(p.state.paging(), i < PAGE_RETRIES, "{i}: {err}");
+        }
+        assert!(server.lock().await.network_roots(&b).is_none());
+        assert_eq!(ctrl_pull::load_rev(&dir, RELAY), 0);
     }
 
     #[tokio::test]

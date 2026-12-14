@@ -59,7 +59,7 @@ pub(crate) enum RelayCmd {
     RelayManifest {
         relay_id: String,
         since: u64,
-        after: Option<String>,
+        page: Option<SnapshotPage>,
         reply: Reply<RelayManifest>,
     },
     AckRelay {
@@ -78,7 +78,7 @@ pub(crate) enum RelayCmd {
     RaiseManifestRev {
         relay_id: String,
         since: u64,
-        reply: Reply<Option<u64>>,
+        reply: Reply<Raise>,
     },
     NormalizeTimes {
         now: u64,
@@ -152,19 +152,19 @@ impl StoreHandle {
             .await
     }
 
-    /// A relay's roots manifest: a full snapshot (the page after `after`)
+    /// A relay's roots manifest: a full snapshot (the next `page` of one)
     /// for `since == 0`, else the changes after `since` (see
     /// [`op_relay_manifest_page`]).
     pub async fn relay_manifest(
         &self,
         relay_id: String,
         since: u64,
-        after: Option<String>,
+        page: Option<SnapshotPage>,
     ) -> Result<RelayManifest, StoreError> {
         self.relay_request(|reply| RelayCmd::RelayManifest {
             relay_id,
             since,
-            after,
+            page,
             reply,
         })
         .await
@@ -208,13 +208,12 @@ impl StoreHandle {
     }
 
     /// Raise `relay_id`'s manifest rev to `since` when the relay is ahead
-    /// of this controller (see [`op_raise_manifest_rev`]); `Some(since)`
-    /// if it did.
+    /// of this controller (see [`op_raise_manifest_rev`]).
     pub async fn raise_manifest_rev(
         &self,
         relay_id: String,
         since: u64,
-    ) -> Result<Option<u64>, StoreError> {
+    ) -> Result<Raise, StoreError> {
         self.relay_request(|reply| RelayCmd::RaiseManifestRev {
             relay_id,
             since,
@@ -276,14 +275,14 @@ pub(crate) fn dispatch(conn: &Connection, hub: &RelayHub, cmd: RelayCmd) {
         RelayCmd::RelayManifest {
             relay_id,
             since,
-            after,
+            page,
             reply,
         } => {
             let _ = reply.send(op_relay_manifest_page(
                 conn,
                 &relay_id,
                 since,
-                after.as_deref(),
+                page.as_ref(),
                 SNAPSHOT_PAGE_BYTES,
             ));
         }
@@ -319,7 +318,7 @@ pub(crate) fn dispatch(conn: &Connection, hub: &RelayHub, cmd: RelayCmd) {
             reply,
         } => {
             let res = op_raise_manifest_rev(conn, &relay_id, since);
-            if let Ok(Some(rev)) = res {
+            if let Ok(Raise::Raised(rev)) = res {
                 hub.notify(&relay_id, rev);
             }
             let _ = reply.send(res);
@@ -915,6 +914,28 @@ pub(crate) fn op_mesh_relays(
     })
 }
 
+/// The tag this controller drew for `relay_id`'s rev `rev`, if it still
+/// has it. Read only: never draws one.
+fn issued_tag(conn: &Connection, relay_id: &str, rev: u64) -> Result<Option<String>, StoreError> {
+    conn.prepare_cached("SELECT tag FROM relay_rev_tags WHERE relay_id = ?1 AND rev = ?2")
+        .map_err(internal)?
+        .query_row(params![relay_id, rev.min(i64::MAX as u64) as i64], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(internal)
+}
+
+/// A request for the next page of a full snapshot (#453): the last
+/// network id the relay got, and the rev and tag of the snapshot's first
+/// page, which bind every page to that one snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotPage {
+    pub after: String,
+    pub rev: u64,
+    pub tag: String,
+}
+
 /// The tag of `relay_id`'s rev `rev` (empty at rev 0). A rev issued
 /// before tags existed (or whose tag is gone) gets one now, so its relay
 /// can acknowledge it from its next pull.
@@ -988,6 +1009,22 @@ pub(crate) fn op_acked_since(
 /// ([`op_raise_manifest_rev`]): far above any rev a controller issues,
 /// far below `i64::MAX`, so the rev keeps room to grow.
 pub(crate) const MAX_RAISED_REV: u64 = 1 << 53;
+/// Furthest a raise may move a relay's rev past its current one: a backup
+/// is never that far behind, so one bogus `since` (a corrupt `.ctrl-rev`)
+/// cannot use up the room [`MAX_RAISED_REV`] leaves for later raises.
+pub(crate) const MAX_RAISE_STEP: u64 = 1 << 32;
+
+/// What [`op_raise_manifest_rev`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Raise {
+    /// The relay is not ahead of this controller.
+    NotAhead,
+    /// Raised to this rev.
+    Raised(u64),
+    /// Ahead by more than [`MAX_RAISE_STEP`] (or past [`MAX_RAISED_REV`]):
+    /// not raised; the controller's rev is this.
+    TooFar(u64),
+}
 
 /// A relay asking `since > manifest_rev` is ahead of this controller: it
 /// applied revs on a timeline this database lost (a restore from a
@@ -999,12 +1036,13 @@ pub(crate) const MAX_RAISED_REV: u64 = 1 << 53;
 /// No downgrade: the raise only moves the rev up, in the same database
 /// that serves every later rev, so a snapshot signed at the raised rev is
 /// this controller's state at that rev, and every change after it has a
-/// higher rev. Nothing above [`MAX_RAISED_REV`] is taken.
+/// higher rev. Nothing above [`MAX_RAISED_REV`], nor more than
+/// [`MAX_RAISE_STEP`] past the current rev, is taken.
 pub(crate) fn op_raise_manifest_rev(
     conn: &Connection,
     relay_id: &str,
     since: u64,
-) -> Result<Option<u64>, StoreError> {
+) -> Result<Raise, StoreError> {
     let tx = conn.unchecked_transaction().map_err(internal)?;
     let manifest_rev: i64 = tx
         .query_row(
@@ -1015,8 +1053,12 @@ pub(crate) fn op_raise_manifest_rev(
         .optional()
         .map_err(internal)?
         .ok_or_else(|| StoreError::NotFound(format!("relay '{relay_id}' not found")))?;
-    if since <= manifest_rev.max(0) as u64 || since > MAX_RAISED_REV {
-        return Ok(None);
+    let current = manifest_rev.max(0) as u64;
+    if since <= current {
+        return Ok(Raise::NotAhead);
+    }
+    if since > MAX_RAISED_REV || since - current > MAX_RAISE_STEP {
+        return Ok(Raise::TooFar(current));
     }
     tx.execute(
         "UPDATE relays SET manifest_rev = ?2 WHERE id = ?1",
@@ -1025,7 +1067,7 @@ pub(crate) fn op_raise_manifest_rev(
     .map_err(internal)?;
     stamp_rev_tag(&tx, relay_id, since as i64)?;
     tx.commit().map_err(internal)?;
-    Ok(Some(since))
+    Ok(Raise::Raised(since))
 }
 
 /// [`op_relay_manifest_page`]: the first page, with the production page
@@ -1052,7 +1094,7 @@ pub(crate) fn op_relay_manifest_page(
     conn: &Connection,
     relay_id: &str,
     since: u64,
-    after: Option<&str>,
+    page: Option<&SnapshotPage>,
     page_bytes: usize,
 ) -> Result<RelayManifest, StoreError> {
     let rev: i64 = conn
@@ -1068,7 +1110,15 @@ pub(crate) fn op_relay_manifest_page(
     let tag = rev_tag(conn, relay_id, rev)?;
     // A relay claiming a revision this controller never issued (e.g. after
     // a database restore) is resynchronised from scratch.
-    if since != 0 && since <= rev {
+    // A delta is served only on a base whose tag this controller still
+    // has (read, never drawn here): a base pruned meanwhile (a long hold,
+    // a big raise) gets a full snapshot instead.
+    let delta_base = if since != 0 && since <= rev {
+        issued_tag(conn, relay_id, since)?
+    } else {
+        None
+    };
+    if let Some(base_tag) = delta_base {
         let mut stmt = conn
             .prepare(
                 "SELECT m.network_id, m.removed, r.chain_json
@@ -1117,7 +1167,7 @@ pub(crate) fn op_relay_manifest_page(
                 rev,
                 rev_tag: tag,
                 base_rev: since,
-                base_tag: rev_tag(conn, relay_id, since)?,
+                base_tag,
                 full_snapshot: false,
                 page_after: String::new(),
                 more: false,
@@ -1126,7 +1176,23 @@ pub(crate) fn op_relay_manifest_page(
             });
         }
     }
-    let after = if since == 0 { after.unwrap_or("") } else { "" };
+    // A continuation page must belong to a snapshot this controller
+    // served: its first page's rev and tag, which it signs as this page's
+    // base, so a relay never mixes pages of two snapshots.
+    let page = if since == 0 { page } else { None };
+    let (after, base_rev, base_tag) = match page {
+        Some(p) => {
+            let issued = p.rev <= rev
+                && issued_tag(conn, relay_id, p.rev)?.as_deref() == Some(p.tag.as_str());
+            if !issued {
+                return Err(StoreError::Conflict(
+                    "the snapshot being paged is no longer served; start it over".into(),
+                ));
+            }
+            (p.after.as_str(), p.rev, p.tag.clone())
+        }
+        None => ("", 0, String::new()),
+    };
     let mut stmt = conn
         .prepare(
             "SELECT m.network_id, r.chain_json
@@ -1161,8 +1227,8 @@ pub(crate) fn op_relay_manifest_page(
         relay_id: relay_id.to_string(),
         rev,
         rev_tag: tag,
-        base_rev: 0,
-        base_tag: String::new(),
+        base_rev,
+        base_tag,
         full_snapshot: true,
         page_after: after.to_string(),
         more,
@@ -1206,6 +1272,14 @@ fn truncated_report_cycle(
         )
         .map_err(internal)?;
     let mut full = full;
+    // A relay that restarts mid-cycle starts its windows over from the
+    // first id (its cursor is in memory only), which reads here as a new
+    // cycle. If the cycle that "ended" began at the first id, rows not yet
+    // reported again are dropped although the relay may still fail them;
+    // its next windows add them back within one cycle. Meanwhile the relay
+    // stays truncated, so none of its acks counts as serving and it gets no
+    // new slots: the gap only lets a stale slot be kept a little longer,
+    // never a failing network be counted as served.
     if cursor.is_some_and(|c| first.as_str() <= c.as_str()) {
         if full {
             tx.execute(
@@ -1895,13 +1969,27 @@ mod tests {
         let mut got = Vec::new();
         let mut after: Option<String> = None;
         let mut pages = 0;
+        let mut first: Option<(u64, String)> = None;
         loop {
-            let m = op_relay_manifest_page(&c, "a", 0, after.as_deref(), page).unwrap();
+            let ask = after.clone().map(|after| {
+                let (rev, tag) = first.clone().unwrap();
+                SnapshotPage { after, rev, tag }
+            });
+            let m = op_relay_manifest_page(&c, "a", 0, ask.as_ref(), page).unwrap();
             pages += 1;
             assert!(m.full_snapshot && m.removals.is_empty());
             assert_eq!(m.page_after, after.clone().unwrap_or_default());
             assert_eq!(m.rev, 41);
             assert!(m.upserts.len() <= 7 && !m.upserts.is_empty());
+            // A continuation is bound to its snapshot: it signs the first
+            // page's rev and tag as its base.
+            match &first {
+                None => {
+                    assert_eq!((m.base_rev, m.base_tag.as_str()), (0, ""));
+                    first = Some((m.rev, m.rev_tag.clone()));
+                }
+                Some((rev, tag)) => assert_eq!((m.base_rev, &m.base_tag), (*rev, tag)),
+            }
             got.extend(m.upserts.iter().map(|e| e.network_id.clone()));
             if !m.more {
                 break;
@@ -1913,15 +2001,55 @@ mod tests {
         // A single network larger than the page still goes, alone.
         let m = op_relay_manifest_page(&c, "a", 0, None, 1).unwrap();
         assert_eq!((m.upserts.len(), m.more), (1, true));
+        assert!(first.is_some());
 
         // A delta that fits is a delta; one that does not is a first page.
         let small = op_relay_manifest_page(&c, "a", 39, None, page).unwrap();
         assert!(!small.full_snapshot && !small.more);
         assert_eq!(small.upserts.len() + small.removals.len(), 2);
-        let big = op_relay_manifest_page(&c, "a", 1, Some(&ids[30]), page).unwrap();
+        let (rev, tag) = first.unwrap();
+        let cont = |rev: u64, tag: &str| SnapshotPage {
+            after: ids[30].clone(),
+            rev,
+            tag: tag.into(),
+        };
+        let big = op_relay_manifest_page(&c, "a", 1, Some(&cont(rev, &tag)), page).unwrap();
         assert!(big.full_snapshot && big.more);
         assert_eq!(big.page_after, "", "a cursor only continues a snapshot");
         assert_eq!(big.upserts[0].network_id, live[0]);
+        // A continuation of a snapshot this controller did not serve: no
+        // such tag at that rev, or a rev it has not reached.
+        for bad in [
+            cont(rev, &"ab".repeat(16)),
+            cont(rev - 1, &tag),
+            cont(rev + 1, &tag),
+        ] {
+            assert!(
+                matches!(
+                    op_relay_manifest_page(&c, "a", 0, Some(&bad), page),
+                    Err(StoreError::Conflict(_))
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_delta_whose_base_tag_is_gone_is_a_full_snapshot_and_draws_no_tag() {
+        // #457 review: serving a delta never mints a tag for its base.
+        let c = mem_with_mesh(MESH, &[]);
+        relay(&c, "a");
+        for n in 1..=3u64 {
+            manifest_upsert(&c, "a", &format!("{n:032x}")).unwrap();
+        }
+        c.execute("DELETE FROM relay_rev_tags WHERE rev = 2", [])
+            .unwrap();
+        let m = op_relay_manifest(&c, "a", 2).unwrap();
+        assert!(m.full_snapshot, "{m:?}");
+        assert_eq!(tag_at(&c, "a", 2), None, "no tag drawn for the base");
+        let d = op_relay_manifest(&c, "a", 1).unwrap();
+        assert!(!d.full_snapshot);
+        assert_eq!(Some(d.base_tag), tag_at(&c, "a", 1));
     }
 
     #[test]
@@ -2181,11 +2309,11 @@ mod tests {
         assert_eq!(manifest_rev(&c, "a"), 3);
         assert_eq!(
             op_raise_manifest_rev(&c, "a", 3).unwrap(),
-            None,
+            Raise::NotAhead,
             "not ahead"
         );
-        assert_eq!(op_raise_manifest_rev(&c, "a", 2).unwrap(), None);
-        assert_eq!(op_raise_manifest_rev(&c, "a", 9).unwrap(), Some(9));
+        assert_eq!(op_raise_manifest_rev(&c, "a", 2).unwrap(), Raise::NotAhead);
+        assert_eq!(op_raise_manifest_rev(&c, "a", 9).unwrap(), Raise::Raised(9));
         assert_eq!(manifest_rev(&c, "a"), 9);
         let tag = tag_at(&c, "a", 9).expect("a fresh tag for the raised rev");
         assert!(yip_proto::ctrl::is_rev_tag(&tag));
@@ -2204,12 +2332,19 @@ mod tests {
         );
         // Never past the ceiling (the rev must keep room to grow), and
         // never for an unknown relay.
-        assert_eq!(
-            op_raise_manifest_rev(&c, "a", MAX_RAISED_REV + 1).unwrap(),
-            None
-        );
-        assert_eq!(op_raise_manifest_rev(&c, "a", u64::MAX).unwrap(), None);
+        for bogus in [10 + MAX_RAISE_STEP + 1, MAX_RAISED_REV + 1, u64::MAX] {
+            assert_eq!(
+                op_raise_manifest_rev(&c, "a", bogus).unwrap(),
+                Raise::TooFar(10),
+                "{bogus}"
+            );
+        }
         assert_eq!(manifest_rev(&c, "a"), 10);
+        // One bogus `since` never uses up the room for a later real raise.
+        assert_eq!(
+            op_raise_manifest_rev(&c, "a", 10 + MAX_RAISE_STEP).unwrap(),
+            Raise::Raised(10 + MAX_RAISE_STEP)
+        );
         assert!(matches!(
             op_raise_manifest_rev(&c, "nope", 5),
             Err(StoreError::NotFound(_))

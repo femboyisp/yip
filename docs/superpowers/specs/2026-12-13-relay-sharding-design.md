@@ -293,7 +293,7 @@ from, and moves the minimum number of networks when a relay comes or goes.
   (bearer token identifies the relay).
   The response is signed by the controller's Ed25519 key over
   `(relay_id, rev, rev_tag, full_snapshot, upserts, removals)` with domain
-  `yip-ctrl relay manifest v1\0`:
+  `yip-ctrl relay manifest v2\0`:
   - `rev`: the relay's manifest revision, strictly increasing per relay.
   - `rev_tag` *(added)*: 128 random bits the controller draws each time it
     issues a rev for a relay (32 lowercase hex; empty at rev 0).

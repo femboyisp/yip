@@ -24,7 +24,7 @@ use crate::http::{
     write_no_content, CtrlServerState, HttpRequest,
 };
 use crate::relay_reconcile::MoveTimings;
-use crate::relay_store::FailureReport;
+use crate::relay_store::{FailureReport, Raise, SnapshotPage};
 use crate::store::{decode_hex_32, hex_encode, random_hex, StoreError, StoreHandle};
 
 /// How often the reconciler runs without a nudge.
@@ -549,35 +549,57 @@ pub(crate) fn parse_tag_query(query: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The `after=` of a full snapshot page request (#453): the last network
-/// id of the page before, exactly 32 lowercase hex digits. `Ok(None)`
-/// without one; `Err` for a malformed one or one with `since > 0`.
-pub(crate) fn parse_after_query(query: &str, since: u64) -> Result<Option<String>, String> {
-    let Some((_, v)) = query
-        .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .find(|(k, _)| *k == "after")
-    else {
+/// The `after=`, `snap=` and `tag=` of a request for the next page of a
+/// full snapshot (#453): the last network id of the page before (exactly
+/// 32 lowercase hex digits), and the rev (decimal) and tag of the
+/// snapshot's first page, which bind the page to that snapshot. `Ok(None)`
+/// without `after=`; `Err` for a malformed or missing part, or with
+/// `since > 0`.
+pub(crate) fn parse_page_query(query: &str, since: u64) -> Result<Option<SnapshotPage>, String> {
+    let first = |key: &str| {
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v)
+    };
+    let Some(after) = first("after") else {
         return Ok(None);
     };
     if since != 0 {
         return Err("after= continues a full snapshot: only with since=0".into());
     }
-    if !(v.len() == 32 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))) {
+    if !(after.len() == 32
+        && after
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    {
         return Err("after= must be a network id (32 lowercase hex digits)".into());
     }
-    Ok(Some(v.to_string()))
+    let rev = first("snap")
+        .filter(|v| !v.is_empty() && v.len() <= 20 && v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|r| *r > 0)
+        .ok_or("after= needs snap=<the first page's rev>")?;
+    let tag = first("tag")
+        .filter(|t| is_rev_tag(t))
+        .ok_or("after= needs tag=<the first page's rev tag>")?;
+    Ok(Some(SnapshotPage {
+        after: after.to_string(),
+        rev,
+        tag: tag.to_string(),
+    }))
 }
 
 async fn manifest_after(
     state: &CtrlServerState,
     relay_id: &str,
     since: u64,
-    after: Option<String>,
+    page: Option<SnapshotPage>,
 ) -> Result<RelayManifest, (u16, String)> {
     state
         .store
-        .relay_manifest(relay_id.to_string(), since, after)
+        .relay_manifest(relay_id.to_string(), since, page)
         .await
         .map_err(relay_refusal)
 }
@@ -615,8 +637,8 @@ pub(crate) async fn relay_roots(
     // gets a full snapshot, and the pull acknowledges nothing: the relay is
     // not marked as having pulled (nor healthy), and its failure report is
     // not recorded.
-    let after = match parse_after_query(query, since) {
-        Ok(a) => a,
+    let page = match parse_page_query(query, since) {
+        Ok(p) => p,
         Err(m) => return write_error(stream, 400, &m).await,
     };
     let asked = since;
@@ -659,8 +681,8 @@ pub(crate) async fn relay_roots(
     // restore from a backup lost) has its rev raised to its own, and is
     // answered a full snapshot at that rev with a fresh tag, so it heals at
     // once instead of refusing replays until the rev catches up (#457).
-    let raised = if trusted {
-        None
+    let raise = if trusted {
+        Raise::NotAhead
     } else {
         match state
             .store
@@ -674,7 +696,16 @@ pub(crate) async fn relay_roots(
             }
         }
     };
-    if raised.is_some() {
+    if let Raise::TooFar(have) = raise {
+        if state.relay_hub.first_untrusted_since(&relay_id, asked) {
+            eprintln!(
+                "yip-ctrl: WARNING: relay {relay_id} asked for revision {asked}, far past this \
+                 controller's {have} for it (a backup is never that far behind); not raising \
+                 it. Its saved revision looks corrupt: delete <roots-dir>/.ctrl-rev on that \
+                 relay and restart it. Sending a full snapshot."
+            );
+        }
+    } else if matches!(raise, Raise::Raised(_)) {
         eprintln!(
             "yip-ctrl: relay {relay_id} asked for revision {asked}, ahead of this \
              controller (restored from a backup?); raised its revision to {asked} and \
@@ -690,8 +721,8 @@ pub(crate) async fn relay_roots(
     // A relay with nothing ever issued to it (rev 0) asking from 0 is up
     // to date too: hold it like any other, instead of answering at once
     // and having it ask again every second (#456).
-    let idle = since == 0 && after.is_none();
-    let mut m = match manifest_after(state, &relay_id, since, after).await {
+    let idle = since == 0 && page.is_none();
+    let mut m = match manifest_after(state, &relay_id, since, page).await {
         Ok(m) => m,
         Err((st, msg)) => return write_error(stream, st, &msg).await,
     };
@@ -973,19 +1004,30 @@ mod tests {
     }
 
     #[test]
-    fn a_page_cursor_is_a_network_id_and_only_with_since_zero() {
+    fn a_page_request_is_a_network_id_bound_to_its_snapshot() {
         let id = "0123456789abcdef0123456789abcdef";
-        assert_eq!(parse_after_query("since=0", 0), Ok(None));
+        let t = "00112233445566778899aabbccddeeff";
+        assert_eq!(parse_page_query("since=0", 0), Ok(None));
         assert_eq!(
-            parse_after_query(&format!("since=0&after={id}"), 0),
-            Ok(Some(id.into()))
+            parse_page_query(&format!("since=0&after={id}&snap=7&tag={t}"), 0),
+            Ok(Some(SnapshotPage {
+                after: id.into(),
+                rev: 7,
+                tag: t.into()
+            }))
         );
-        assert!(parse_after_query(&format!("since=3&after={id}"), 3).is_err());
-        for bad in [&id.to_uppercase()[..], &id[1..], "", "x"] {
-            assert!(
-                parse_after_query(&format!("after={bad}"), 0).is_err(),
-                "{bad}"
-            );
+        for q in [
+            format!("since=3&after={id}&snap=7&tag={t}"),
+            format!("after={}&snap=7&tag={t}", id.to_uppercase()),
+            format!("after={}&snap=7&tag={t}", &id[1..]),
+            format!("after={id}&tag={t}"),
+            format!("after={id}&snap=0&tag={t}"),
+            format!("after={id}&snap=+7&tag={t}"),
+            format!("after={id}&snap=7"),
+            format!("after={id}&snap=7&tag={}", t.to_uppercase()),
+        ] {
+            let since = if q.starts_with("since=3") { 3 } else { 0 };
+            assert!(parse_page_query(&q, since).is_err(), "{q}");
         }
     }
 

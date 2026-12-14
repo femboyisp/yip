@@ -2105,23 +2105,43 @@ async fn unacknowledged_pulls_are_paced_per_relay() {
 
 #[tokio::test]
 async fn a_snapshot_page_is_asked_for_by_cursor() {
-    // #453: `since=0&after=<id>` continues a full snapshot after that id.
+    // #453: `since=0&after=<id>&snap=<rev>&tag=<tag>` continues the full
+    // snapshot whose first page was at `rev` with `tag`, after that id.
     let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
     let (token, _, net, _, first) = relay_serving_a_mesh(addr).await;
     assert!(first.manifest.full_snapshot && !first.manifest.more);
     assert_eq!(first.manifest.page_after, "");
+    let snap = format!("snap={}&tag={}", first.manifest.rev, first.manifest.rev_tag);
     let before = format!("{:032x}", 0);
-    let page = pull_query(addr, &token, &format!("since=0&after={before}")).await;
+    let page = pull_query(addr, &token, &format!("since=0&after={before}&{snap}")).await;
     assert_eq!(page.manifest.page_after, before);
+    assert_eq!(
+        (page.manifest.base_rev, &page.manifest.base_tag),
+        (first.manifest.rev, &first.manifest.rev_tag),
+        "bound to its snapshot"
+    );
     assert!(chain_of(&page, &net).is_some());
-    let past = pull_query(addr, &token, &format!("since=0&after={net}")).await;
+    let past = pull_query(addr, &token, &format!("since=0&after={net}&{snap}")).await;
     assert_eq!(past.manifest.page_after, net);
     assert!(past.manifest.upserts.is_empty() && !past.manifest.more);
     let auth = format!("Bearer {token}");
-    for q in [
-        format!("since={}&after={net}", first.manifest.rev),
-        format!("since=0&after={}", net.to_uppercase()),
-        "since=0&after=x".to_string(),
+    for (q, want) in [
+        (
+            format!("since={}&after={net}&{snap}", first.manifest.rev),
+            400,
+        ),
+        (format!("since=0&after={}&{snap}", net.to_uppercase()), 400),
+        ("since=0&after=x".to_string(), 400),
+        (format!("since=0&after={net}"), 400),
+        // A snapshot this controller did not serve.
+        (
+            format!(
+                "since=0&after={net}&snap={}&tag={}",
+                first.manifest.rev,
+                "ab".repeat(16)
+            ),
+            409,
+        ),
     ] {
         let (st, body) = http_json(
             addr,
@@ -2131,7 +2151,7 @@ async fn a_snapshot_page_is_asked_for_by_cursor() {
             "",
         )
         .await;
-        assert_eq!(st, 400, "{q}: {body}");
+        assert_eq!(st, want, "{q}: {body}");
     }
     let _ = shutdown.send(true);
 }

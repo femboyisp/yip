@@ -130,6 +130,9 @@ pub struct Asked<'a> {
     pub tag: Option<&'a str>,
     /// The last network id of the snapshot page before (#453).
     pub after: Option<&'a str>,
+    /// With `after`: the rev and tag of the snapshot's first page, which
+    /// every later page must name as its base.
+    pub snap: Option<(u64, &'a str)>,
 }
 
 /// Check `s` against the controller key `ctrl_pub`, this relay's
@@ -175,12 +178,20 @@ pub fn verify_manifest<'a>(
         });
     }
     if m.full_snapshot {
-        if m.base_rev != 0 || !m.base_tag.is_empty() {
-            return Err(PullError::Malformed("a full snapshot with a base"));
-        }
-        // A page answers exactly the cursor asked for, and one with more
-        // after it names where to continue.
+        // A page answers exactly the cursor asked for. A first page has no
+        // base; a later one names its snapshot's first page (rev and tag)
+        // as its base, so pages of two snapshots are never mixed.
         if m.page_after != asked.after.unwrap_or("") {
+            return Err(PullError::BaseMismatch);
+        }
+        if m.page_after.is_empty() {
+            if m.base_rev != 0 || !m.base_tag.is_empty() {
+                return Err(PullError::Malformed("a first snapshot page with a base"));
+            }
+            if m.more && !is_rev_tag(&m.rev_tag) {
+                return Err(PullError::Malformed("a paged snapshot without a rev tag"));
+            }
+        } else if asked.snap != Some((m.base_rev, m.base_tag.as_str())) {
             return Err(PullError::BaseMismatch);
         }
         if m.more && m.upserts.is_empty() {
@@ -747,10 +758,11 @@ pub struct PullState {
 /// A paged full snapshot in progress.
 #[derive(Debug)]
 struct Paging {
-    /// The first page's rev and tag: saved once the last page applies, so
-    /// the next request asks for every change after the first page.
+    /// The first page's rev and tag: sent with every later request (which
+    /// binds its page to this snapshot), and saved once the last page
+    /// applies, so the next request asks for every change after the first.
     first_rev: u64,
-    first_tag: Option<String>,
+    first_tag: String,
     /// The last network id of the last page applied.
     after: String,
     /// Every network the pages so far listed.
@@ -801,11 +813,13 @@ impl PullState {
                 since: 0,
                 tag: None,
                 after: Some(&p.after),
+                snap: Some((p.first_rev, &p.first_tag)),
             },
             None => Asked {
                 since: self.since,
                 tag: self.tag.as_deref(),
                 after: None,
+                snap: None,
             },
         }
     }
@@ -836,7 +850,7 @@ impl PullState {
     /// page's) and every network the snapshot listed.
     pub fn snapshot_page(&mut self, m: &RelayManifest) -> Option<SnapshotDone> {
         let (first_rev, first_tag, mut listed) = match self.paging.take() {
-            Some(p) if !m.page_after.is_empty() => (p.first_rev, p.first_tag, p.listed),
+            Some(p) if !m.page_after.is_empty() => (p.first_rev, Some(p.first_tag), p.listed),
             _ => (m.rev, manifest_tag(m), HashSet::new()),
         };
         listed.extend(
@@ -853,6 +867,8 @@ impl PullState {
                 .last()
                 .and_then(|e| parse_network_id(&e.network_id))
                 .map(|id| hex16(&id))?;
+            // A first page with more always has a tag ([`verify_manifest`]).
+            let first_tag = first_tag?;
             self.paging = Some(Paging {
                 first_rev,
                 first_tag,
@@ -878,7 +894,10 @@ impl PullState {
     /// [`next_failed_query`](Self::next_failed_query)).
     pub fn query(&mut self) -> String {
         if let Some(p) = &self.paging {
-            return format!("since=0&after={}", p.after);
+            return format!(
+                "since=0&after={}&snap={}&tag={}",
+                p.after, p.first_rev, p.first_tag
+            );
         }
         let tag = self
             .tag
@@ -1106,6 +1125,7 @@ mod tests {
             since: m.base_rev,
             tag: (!m.base_tag.is_empty()).then_some(m.base_tag.as_str()),
             after: (!m.page_after.is_empty()).then_some(m.page_after.as_str()),
+            snap: (!m.page_after.is_empty()).then_some((m.base_rev, m.base_tag.as_str())),
         }
     }
 
@@ -1274,6 +1294,7 @@ mod tests {
                     since,
                     tag,
                     after: None,
+                    snap: None,
                 },
             )
         };
@@ -1310,6 +1331,7 @@ mod tests {
                 since: 9,
                 tag: Some(&t4),
                 after: None,
+                snap: None,
             }
         )
         .is_ok());
@@ -1342,6 +1364,11 @@ mod tests {
         );
         m.page_after = after.into();
         m.more = more;
+        // The tests' paged snapshots all start with a page at rev 5.
+        if !after.is_empty() {
+            m.base_rev = 5;
+            m.base_tag = tag_of(5);
+        }
         m
     }
 
@@ -1354,8 +1381,10 @@ mod tests {
         let p2 = sign(page(6, &hex16(&a), false, &[b], &ca), &ctrl);
         let first = Asked::default();
         let ha = hex16(&a);
+        let t5 = tag_of(5);
         let next = Asked {
             after: Some(&ha),
+            snap: Some((5, &t5)),
             ..Asked::default()
         };
         assert!(verify_manifest(&p1, &pk(&ctrl), RELAY, 0, first).is_ok());
@@ -1366,6 +1395,22 @@ mod tests {
                 verify_manifest(s, &pk(&ctrl), RELAY, 0, asked),
                 Err(PullError::BaseMismatch)
             ));
+        }
+        // A page of another snapshot (same cursor, another first page).
+        let t6 = tag_of(6);
+        for snap in [Some((6, t5.as_str())), Some((5, t6.as_str())), None] {
+            let other = Asked {
+                after: Some(&ha),
+                snap,
+                ..Asked::default()
+            };
+            assert!(
+                matches!(
+                    verify_manifest(&p2, &pk(&ctrl), RELAY, 0, other),
+                    Err(PullError::BaseMismatch)
+                ),
+                "{snap:?}"
+            );
         }
         // An empty page with more would never end; a delta is never paged.
         let empty = sign(page(5, "", true, &[], &ca), &ctrl);
@@ -1391,8 +1436,10 @@ mod tests {
         let (a, b) = ([0x0au8; 16], [0x0bu8; 16]);
         let first = Asked::default();
         let ha = hex16(&a);
+        let t5 = tag_of(5);
         let next = Asked {
             after: Some(&ha),
+            snap: Some((5, &t5)),
             ..Asked::default()
         };
         let bad = |m: RelayManifest, asked: Asked<'_>| {
@@ -1426,7 +1473,10 @@ mod tests {
         // The cursor taken is the relay's own formatting of the last id.
         let mut st = PullState::new();
         assert_eq!(st.snapshot_page(&page(5, "", true, &[a, b], &ca)), None);
-        assert_eq!(st.query(), format!("since=0&after={}", hex16(&b)));
+        assert_eq!(
+            st.query(),
+            format!("since=0&after={}&snap=5&tag={}", hex16(&b), tag_of(5))
+        );
     }
 
     #[test]
@@ -1448,8 +1498,12 @@ mod tests {
         assert_eq!(st.snapshot_page(&p1), None);
         assert!(st.paging());
         assert_eq!(st.page_floor(), Some(5));
-        assert_eq!(st.query(), format!("since=0&after={}", hex16(&a)));
+        assert_eq!(
+            st.query(),
+            format!("since=0&after={}&snap=5&tag={}", hex16(&a), tag_of(5))
+        );
         assert_eq!(st.asked().after, Some(hex16(&a).as_str()));
+        assert_eq!(st.asked().snap, Some((5, tag_of(5).as_str())));
 
         let p2 = page(7, &hex16(&a), false, &[b], &ca);
         let applied = apply_manifest_page(&dir, &p2, &st.earlier_pages()).unwrap();
@@ -1476,7 +1530,8 @@ mod tests {
             Asked {
                 since: 5,
                 tag: Some(&tag_of(5)),
-                after: None
+                after: None,
+                snap: None,
             }
         );
         fs::remove_dir_all(&dir).unwrap();

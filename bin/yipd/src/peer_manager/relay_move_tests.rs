@@ -416,6 +416,7 @@ impl SimRelay {
             since: self.state.since(),
             tag: asked_tag.as_deref(),
             after: None,
+            snap: None,
         };
         let query = self.state.query();
         if let Some(i) = query.find("&failed=") {
