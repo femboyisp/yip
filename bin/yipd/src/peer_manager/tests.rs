@@ -6305,6 +6305,10 @@ fn reload_keeps_the_cert_flag_override() {
     );
     let dir = std::env::temp_dir().join(format!("yipd-reload-cert-flag-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    // A racing `with_umask` test can leave the new directory without its
+    // execute bit; set the mode explicitly.
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     let flag_cert = dir.join("state.cert");
     let other_cert = dir.join("etc.cert");
     std::fs::write(&flag_cert, hex(&cert_bytes)).unwrap();

@@ -4124,6 +4124,11 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
     fn cert_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("yipd-cert-flag-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // A racing `with_umask` test can leave the directory without its
+        // execute bit; set the mode explicitly.
+        #[cfg(unix)]
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
         dir
     }
 
