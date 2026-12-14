@@ -554,7 +554,9 @@ pub(crate) async fn relay_roots(
     };
     // A `since` this controller never issued acknowledges nothing: the
     // relay is not marked as having pulled (nor healthy) until it asks
-    // from a revision that exists.
+    // from a revision that exists. A relay refusing a restored
+    // controller's manifests as replays asks `since=0` from then on, so
+    // it stays fresh (alive) without acknowledging anything.
     if since <= m.rev {
         if let Err(e) = state
             .store

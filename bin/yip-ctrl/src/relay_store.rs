@@ -1499,6 +1499,38 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_relay_refusing_every_manifest_still_looks_alive() {
+        // After refusing a replay a relay asks `since=0` until a full
+        // snapshot applies: each such pull keeps it fresh (and ends an
+        // expired unhealthy hold) but acknowledges nothing.
+        let c = mem_with_mesh(MESH, &[]);
+        relay(&c, "a");
+        let net = format!("{:032x}", 1);
+        manifest_upsert(&c, "a", &net).unwrap();
+        manifest_upsert(&c, "a", &format!("{:032x}", 2)).unwrap();
+        let report = FailureReport {
+            ids: vec![net.clone()],
+            truncated: false,
+        };
+        op_ack_relay_report(&c, "a", 1, 100, &report).unwrap();
+        c.execute("UPDATE relays SET unhealthy_until = 250 WHERE id = 'a'", [])
+            .unwrap();
+        let state = |c: &Connection| -> (i64, i64, i64) {
+            c.query_row(
+                "SELECT applied_rev, last_seen, unhealthy_until FROM relays WHERE id = 'a'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        for (now, hold) in [(200, 250), (300, 0), (400, 0)] {
+            op_ack_relay_report(&c, "a", 0, now, &FailureReport::default()).unwrap();
+            assert_eq!(state(&c), (1, now as i64, hold), "at {now}");
+            assert_eq!(failures(&c, "a"), vec![(net.clone(), 1)], "at {now}");
+        }
+    }
+
     fn failures(c: &Connection, relay: &str) -> Vec<(String, i64)> {
         let mut stmt = c
             .prepare(
