@@ -368,11 +368,19 @@ struct SimRelay {
 
 impl SimRelay {
     fn new(id: &'static str, addr: SocketAddr, token: String, limits: Limits) -> Self {
+        let dir = crate::ctrl_state::test_dir(&format!("relay-move-{id}-{}", unique()));
+        // Another test may hold a strict umask while the pull creates the pin
+        // directory (control socket binds use `yip_io::with_umask`), which
+        // would leave it untraversable: make it now, with its mode outright.
+        let pins = dir.join(yip_rendezvous::ctrl_pull::PINS_DIR);
+        std::fs::create_dir_all(&pins).unwrap();
+        std::fs::set_permissions(&pins, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
         Self {
             id,
             addr,
             token,
-            dir: crate::ctrl_state::test_dir(&format!("relay-move-{id}-{}", unique())),
+            dir,
             server: RendezvousServer::new_multi_network(0, HashMap::new(), false)
                 .with_limits(limits),
             state: PullState::new(),

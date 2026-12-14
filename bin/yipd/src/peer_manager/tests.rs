@@ -6245,6 +6245,10 @@ fn reload_flags_a_changed_secondary_relay_as_restart_required() {
     let dir =
         TempDir(std::env::temp_dir().join(format!("yipd-reload-secondary-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
+    // Another test may hold a strict umask while this runs (control socket
+    // binds use `yip_io::with_umask`); give the directory its mode outright.
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir.0, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     let conf = dir.0.join("yipd.conf");
     let base = format!(
         "local_private={}\nlocal_public={}\n\
