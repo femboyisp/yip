@@ -512,23 +512,34 @@ fn bind_private(path: &Path) -> std::io::Result<UnixListener> {
                 path.display()
             )))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e);
+            }
+        }
     }
-    bind_via_private_dir(path)
+    bind_via_private_dir(path, &mut random_dir_name)
+}
+
+/// A fresh name for the temporary directory: `.yc` and 64 random bits.
+fn random_dir_name() -> std::io::Result<String> {
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).map_err(|e| std::io::Error::other(format!("os rng: {e}")))?;
+    Ok(format!(".yc{:016x}", u64::from_le_bytes(rnd)))
 }
 
 /// The bind itself, see [`bind_private`]: the temporary directory is
 /// `.yc` and 16 hex digits, the socket in it `s`.
-fn bind_via_private_dir(path: &Path) -> std::io::Result<UnixListener> {
+fn bind_via_private_dir(
+    path: &Path,
+    next_name: &mut dyn FnMut() -> std::io::Result<String>,
+) -> std::io::Result<UnixListener> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     /// `sun_path` is 108 bytes, with the terminating NUL.
     const SUN_PATH_MAX: usize = 107;
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
+    // Empty for a bare file name, which joins to a relative path.
+    let parent = path.parent().unwrap_or(Path::new(""));
     if path.file_name().is_none() {
         return Err(std::io::Error::other(format!(
             "control socket path {} has no file name",
@@ -537,9 +548,7 @@ fn bind_via_private_dir(path: &Path) -> std::io::Result<UnixListener> {
     }
     let mut created = None;
     for _ in 0..8 {
-        let mut rnd = [0u8; 8];
-        getrandom::fill(&mut rnd).map_err(|e| std::io::Error::other(format!("os rng: {e}")))?;
-        let dir = parent.join(format!(".yc{:016x}", u64::from_le_bytes(rnd)));
+        let dir = parent.join(next_name()?);
         let tmp = dir.join("s");
         if tmp.as_os_str().as_bytes().len() > SUN_PATH_MAX {
             return Err(std::io::Error::other(format!(
@@ -3685,6 +3694,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A temporary path of exactly 107 bytes binds; one more is refused.
+    #[test]
+    fn bind_private_accepts_the_longest_socket_path_that_fits() {
+        let dir = scratch("bp-edge");
+        // tmp = parent + "/" + ".yc" + 16 hex + "/s" = parent + 22 bytes.
+        let base = dir.as_os_str().len();
+        let pad = |total: usize| dir.join("p".repeat(total - base - 1));
+        let ok = pad(107 - 22);
+        std::fs::create_dir(&ok).unwrap();
+        assert!(bind_private(&ok.join("ctl")).is_ok());
+        let over = pad(107 - 22 + 1);
+        std::fs::create_dir(&over).unwrap();
+        let err = bind_private(&over.join("ctl")).unwrap_err().to_string();
+        assert!(err.contains("too long"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A name that is taken is retried; any other failure stops at once.
+    #[test]
+    fn bind_private_retries_only_a_taken_directory_name() {
+        let dir = scratch("bp-retry");
+        std::fs::create_dir(dir.join(".ycfirst")).unwrap();
+        let mut names = vec![".ycsecond".to_string(), ".ycfirst".to_string()];
+        let l = bind_via_private_dir(&dir.join("ctl"), &mut || Ok(names.pop().unwrap()));
+        assert!(l.is_ok(), "{:?}", l.err());
+        assert!(names.is_empty());
+
+        let mut calls = 0;
+        let missing = dir.join("no-such-dir").join("ctl");
+        let err = bind_via_private_dir(&missing, &mut || {
+            calls += 1;
+            Ok(format!(".ycx{calls}"))
+        });
+        assert_eq!(err.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(calls, 1, "no retry on another error");
+
+        // A bare file name works too: its parent is the empty path.
+        let mut n = 0;
+        let rel = bind_via_private_dir(Path::new("yip-bp-rel.sock"), &mut || {
+            n += 1;
+            Ok(format!(".ycrel{n}"))
+        });
+        let _ = std::fs::remove_file("yip-bp-rel.sock");
+        assert!(rel.is_ok(), "{:?}", rel.err());
+
+        // A parent that is a file is an error, not a missing socket.
+        let f = dir.join("f");
+        std::fs::write(&f, b"x").unwrap();
+        assert!(bind_private(&f.join("ctl")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A bind that fails after the temporary directory exists removes it.
     #[test]
     fn a_failed_bind_leaves_no_temp_dir() {
@@ -3693,7 +3754,7 @@ mod tests {
         std::fs::create_dir(&target).unwrap();
         std::fs::write(target.join("occupied"), b"x").unwrap();
         // The socket cannot be renamed over a non-empty directory.
-        assert!(bind_via_private_dir(&target).is_err());
+        assert!(bind_via_private_dir(&target, &mut random_dir_name).is_err());
         assert!(no_temp_dirs(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
