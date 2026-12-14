@@ -1595,6 +1595,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn a_full_failure_report_keeps_the_request_line_short() {
+        // Many failures (a relay restarted with a smaller --max-networks):
+        // the report is capped, flags the rest, and the request line stays
+        // well under the 8 KB line limit of common reverse proxies.
+        let dir = temp_dir("report-cap");
+        let mut p = puller(1, &dir, &key(1), &new_server());
+        p.since = u64::MAX;
+        for n in 0..1_000u32 {
+            let mut id = [0u8; 16];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            p.failed.insert(id, Failure::Refused);
+        }
+        let q = p.failed_query();
+        assert!(q.ends_with("&failed_more=1"), "{q}");
+        assert_eq!(q.matches(',').count() + 1, MAX_REPORTED_FAILURES);
+        let line = format!("GET /v1/relays/roots?since={}{q} HTTP/1.1", p.since);
+        assert!(line.len() < 4096, "{} bytes", line.len());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn a_refused_manifest_changes_nothing() {
         let dir = temp_dir("refused");
