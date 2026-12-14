@@ -10,7 +10,8 @@
 //!
 //! Networks the relay refused (pin conflict, bad chain) or could not load
 //! (`--max-networks`) are reported on the next request
-//! (`&failed=<id>,…`, at most [`MAX_REPORTED_FAILURES`]), which also
+//! (`&failed=<id>,…`, at most [`yip_proto::ctrl::MAX_REPORTED_FAILURES`];
+//! [`PullState`] keeps the books), which also
 //! acknowledges the rev they failed at, until they apply or leave the
 //! manifest: the controller must not count the ack as serving them.
 //!
@@ -18,8 +19,7 @@
 //! pull. Both hold one gate while they touch the directory and the server,
 //! so a rescan that read the directory before a pull cannot apply its stale
 //! view after it.
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Bound;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 use boring::ssl::{SslConnector, SslMethod};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
-use yip_proto::ctrl::{SignedRelayManifest, MAX_REPORTED_FAILURES};
-use yip_rendezvous::ctrl_pull::{self, Applied, PullError, PINS_DIR};
+use yip_proto::ctrl::SignedRelayManifest;
+use yip_rendezvous::ctrl_pull::{self, Applied, PullError, PullState, PINS_DIR};
 use yip_rendezvous::roots_dir::hex16;
 use yip_rendezvous::RendezvousServer;
 
@@ -519,28 +519,12 @@ pub(crate) struct Puller {
     /// Held while the roots directory and the server are being changed;
     /// shared with the `--roots-dir` rescan.
     gate: Arc<Mutex<()>>,
-    /// The rev to ask from: 0 after every start, then the last applied rev.
-    since: u64,
+    /// The rev to ask from and the networks to report failed.
+    state: PullState,
     read_timeout: Duration,
     /// Limit on a whole request ([`REQUEST_DEADLINE`]).
     pub(crate) request_deadline: Duration,
     logged_refusals: HashSet<(String, String)>,
-    /// Networks this relay's manifest lists that it refused or could not
-    /// load, reported on every request until they apply or leave.
-    failed: BTreeMap<[u8; 16], Failure>,
-    /// The last id of the previous truncated report: the next one starts
-    /// after it.
-    report_after: Option<[u8; 16]>,
-}
-
-/// Why a pulled network is not served.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Failure {
-    /// Its chain was refused (pin conflict, bad chain).
-    Refused,
-    /// Accepted, but `--max-networks` was reached; retried with these keys
-    /// when a removal makes room.
-    NotLoaded(Vec<[u8; 32]>),
 }
 
 /// A network id: exactly 32 hex digits, either case.
@@ -567,54 +551,16 @@ impl Puller {
             server,
             routes,
             gate,
-            since: 0,
+            state: PullState::new(),
             read_timeout: READ_TIMEOUT,
             request_deadline: REQUEST_DEADLINE,
             logged_refusals: HashSet::new(),
-            failed: BTreeMap::new(),
-            report_after: None,
         }
-    }
-
-    /// The `&failed=…` query suffix for the next request: empty for
-    /// `since=0` (nothing applied yet) or when nothing failed. With more
-    /// than [`MAX_REPORTED_FAILURES`] failures the report is truncated
-    /// (`failed_more=1`) and each call reports the next window after the
-    /// last id reported, wrapping, so the controller's records eventually
-    /// cover every failure.
-    fn next_failed_query(&mut self) -> String {
-        if self.since == 0 || self.failed.is_empty() {
-            self.report_after = None;
-            return String::new();
-        }
-        if self.failed.len() <= MAX_REPORTED_FAILURES {
-            self.report_after = None;
-            let ids: Vec<String> = self.failed.keys().map(hex16).collect();
-            return format!("&failed={}", ids.join(","));
-        }
-        let window: Vec<[u8; 16]> = match self.report_after {
-            Some(after) => self
-                .failed
-                .range((Bound::Excluded(after), Bound::Unbounded))
-                .chain(self.failed.range(..=after))
-                .map(|(id, _)| *id)
-                .take(MAX_REPORTED_FAILURES)
-                .collect(),
-            None => self
-                .failed
-                .keys()
-                .copied()
-                .take(MAX_REPORTED_FAILURES)
-                .collect(),
-        };
-        self.report_after = window.last().copied();
-        let ids: Vec<String> = window.iter().map(hex16).collect();
-        format!("&failed={}&failed_more=1", ids.join(","))
     }
 
     #[cfg(test)]
     pub(crate) fn since(&self) -> u64 {
-        self.since
+        self.state.since()
     }
 
     /// Sweep orphan temp files, then pull forever. Errors back off from
@@ -634,11 +580,11 @@ impl Puller {
         let mut backoff = BACKOFF_MIN;
         let mut errors = ErrorLog::default();
         loop {
-            let sent = self.since;
+            let sent = self.state.since();
             match self.pull_once().await {
                 Ok(()) => {
                     backoff = BACKOFF_MIN;
-                    if let Some(pause) = pause_after(sent, self.since) {
+                    if let Some(pause) = pause_after(sent, self.state.since()) {
                         tokio::time::sleep(pause).await;
                     }
                 }
@@ -673,7 +619,7 @@ impl Puller {
              Authorization: Bearer {}\r\nAccept: application/json\r\n\
              Connection: close\r\n\r\n",
             t.url.base_path,
-            self.since,
+            self.state.since(),
             failed,
             t.url.host_header(),
             t.token
@@ -712,7 +658,7 @@ impl Puller {
     /// On any error nothing is saved and the next request repeats `since`
     /// (a failed write may be partial; the next answer repairs it).
     pub(crate) async fn pull_once(&mut self) -> Result<(), String> {
-        let failed = self.next_failed_query();
+        let failed = self.state.next_failed_query();
         let signed = self.fetch(&failed).await?;
         let gate = Arc::clone(&self.gate);
         let _gate = gate.lock().await;
@@ -747,10 +693,7 @@ impl Puller {
         .await
         .map_err(|e| format!("manifest apply task failed: {e}"))??;
 
-        self.apply_in_process(&applied).await;
-        if let Some(listed) = listed {
-            self.failed.retain(|id, _| listed.contains(id));
-        }
+        self.apply_in_process(&applied, listed.as_ref()).await;
 
         if rev != have {
             let dir = self.target.roots_dir.clone();
@@ -760,72 +703,38 @@ impl Puller {
                 .map_err(|e| format!("rev save task failed: {e}"))?
                 .map_err(|e| format!("saving rev {rev}: {e}"))?;
         }
-        self.since = rev;
+        self.state.set_since(rev);
         Ok(())
     }
 
-    /// Apply what `apply_manifest` changed to the running server: upserts
-    /// with their effective root set, removals (closing their TLS tunnels).
-    /// Each refused entry is logged once. Tracks what failed for the next
-    /// request's report: refused entries, and upserts over `--max-networks`
-    /// (retried once removals have made room).
-    async fn apply_in_process(&mut self, applied: &Applied) {
-        let mut over_limit = 0usize;
+    /// Apply what `apply_manifest` changed to the running server
+    /// ([`PullState::apply`], which also tracks what failed for the next
+    /// request's report), close removed networks' TLS tunnels, and log the
+    /// changes and each refused entry (once).
+    async fn apply_in_process(&mut self, applied: &Applied, listed: Option<&HashSet<[u8; 16]>>) {
         {
             let mut srv = self.server.lock().await;
-            for (id, keys) in &applied.upserted {
-                let current = srv.network_roots(id);
-                if current == Some(keys.as_slice()) {
-                    self.failed.remove(id);
-                    continue;
-                }
-                let verb = if current.is_some() {
-                    "updated"
-                } else {
-                    "added"
-                };
-                if srv.set_network_roots(*id, keys.clone()) {
-                    eprintln!("yip-rendezvous: {verb} network {} (yip-ctrl)", hex16(id));
-                    self.failed.remove(id);
-                } else {
-                    over_limit += 1;
-                    self.failed.insert(*id, Failure::NotLoaded(keys.clone()));
-                }
+            let changes = self.state.apply(&mut srv, applied, listed);
+            for id in &changes.added {
+                eprintln!("yip-rendezvous: added network {} (yip-ctrl)", hex16(id));
             }
-            for id in &applied.removed {
-                self.failed.remove(id);
-                if srv.network_roots(id).is_none() {
-                    continue;
-                }
-                let evicted = srv.remove_network(id);
+            for id in &changes.updated {
+                eprintln!("yip-rendezvous: updated network {} (yip-ctrl)", hex16(id));
+            }
+            for (id, evicted) in &changes.removed {
                 eprintln!(
                     "yip-rendezvous: removed network {} (yip-ctrl; {evicted} registration{} evicted)",
                     hex16(id),
-                    if evicted == 1 { "" } else { "s" }
+                    if *evicted == 1 { "" } else { "s" }
                 );
             }
-            // Removals may have made room for networks that did not fit;
-            // and the --roots-dir rescan may have loaded some meanwhile.
-            self.failed.retain(|id, why| match why {
-                Failure::Refused => true,
-                Failure::NotLoaded(keys) => {
-                    if srv.network_roots(id) == Some(keys.as_slice()) {
-                        return false;
-                    }
-                    if srv.set_network_roots(*id, keys.clone()) {
-                        eprintln!("yip-rendezvous: added network {} (yip-ctrl)", hex16(id));
-                        over_limit = over_limit.saturating_sub(1);
-                        return false;
-                    }
-                    true
-                }
-            });
-            if over_limit > 0 {
+            if changes.over_limit > 0 {
                 eprintln!(
-                    "warning: --max-networks ({}) reached: {over_limit} pulled network{} not \
+                    "warning: --max-networks ({}) reached: {} pulled network{} not \
                      loaded; the --roots-dir rescan retries",
                     srv.limits().max_networks,
-                    if over_limit == 1 { "" } else { "s" }
+                    changes.over_limit,
+                    if changes.over_limit == 1 { "" } else { "s" }
                 );
             }
         }
@@ -836,9 +745,6 @@ impl Puller {
                 .retain(|key, _| key.0.is_none_or(|n| !applied.removed.contains(&n)));
         }
         for refusal in &applied.refused {
-            if let Some(id) = parse_id(&refusal.0) {
-                self.failed.insert(id, Failure::Refused);
-            }
             if self.logged_refusals.contains(refusal) {
                 continue;
             }
@@ -1616,60 +1522,6 @@ mod tests {
             request_line(&heads.recv().await.unwrap()),
             "GET /v1/relays/roots?since=2 HTTP/1.1"
         );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_full_failure_report_keeps_the_request_line_short() {
-        // Many failures (a relay restarted with a smaller --max-networks):
-        // the report is capped, flags the rest, and the request line stays
-        // well under the 8 KB line limit of common reverse proxies.
-        let dir = temp_dir("report-cap");
-        let mut p = puller(1, &dir, &key(1), &new_server());
-        p.since = u64::MAX;
-        for n in 0..1_000u32 {
-            let mut id = [0u8; 16];
-            id[..4].copy_from_slice(&n.to_be_bytes());
-            p.failed.insert(id, Failure::Refused);
-        }
-        let q = p.next_failed_query();
-        assert!(q.ends_with("&failed_more=1"), "{q}");
-        assert_eq!(q.matches(',').count() + 1, MAX_REPORTED_FAILURES);
-        let line = format!("GET /v1/relays/roots?since={}{q} HTTP/1.1", p.since);
-        assert!(line.len() < 4096, "{} bytes", line.len());
-
-        // Successive reports rotate through every failure, wrapping.
-        let ids_of = |q: &str| -> Vec<String> {
-            q.trim_start_matches("&failed=")
-                .trim_end_matches("&failed_more=1")
-                .split(',')
-                .map(str::to_string)
-                .collect()
-        };
-        let mut seen: HashSet<String> = ids_of(&q).into_iter().collect();
-        let rounds = 1_000usize.div_ceil(MAX_REPORTED_FAILURES);
-        for _ in 1..rounds {
-            seen.extend(ids_of(&p.next_failed_query()));
-        }
-        assert_eq!(
-            seen.len(),
-            1_000,
-            "every failure reported within {rounds} pulls"
-        );
-        let wrapped = ids_of(&p.next_failed_query());
-        assert_eq!(wrapped.len(), MAX_REPORTED_FAILURES);
-        // 16 windows of 64 cover 1024 slots: the last one wrapped past the
-        // end, so the next starts at the 25th id (1024 - 1000 = 24).
-        let mut id24 = [0u8; 16];
-        id24[..4].copy_from_slice(&24u32.to_be_bytes());
-        assert_eq!(wrapped[0], hex16(&id24), "continues cyclically");
-
-        // Back under the cap: one complete report.
-        let keep: Vec<[u8; 16]> = p.failed.keys().copied().take(3).collect();
-        p.failed.retain(|id, _| keep.contains(id));
-        let q = p.next_failed_query();
-        assert!(!q.contains("failed_more"), "{q}");
-        assert_eq!(ids_of(&q).len(), 3);
         let _ = std::fs::remove_dir_all(dir);
     }
 

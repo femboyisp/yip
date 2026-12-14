@@ -23,18 +23,22 @@
 //!
 //! All writes go to a fresh dotfile temp name, are fsynced and renamed into place,
 //! so [`crate::roots_dir::RootsDir`] never parses a half-written file.
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::ops::Bound;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use yip_membership::network_id::{continues, verify_root_chain, MAX_ROOT_CHAIN};
 use yip_membership::RootSet;
-use yip_proto::ctrl::{manifest_signing_bytes, RelayManifest, RootsEntry, SignedRelayManifest};
+use yip_proto::ctrl::{
+    manifest_signing_bytes, RelayManifest, RootsEntry, SignedRelayManifest, MAX_REPORTED_FAILURES,
+};
 
 use crate::roots_dir::{hex16, network_id_from_file_name, ROOTS_SUFFIX};
+use crate::server::RendezvousServer;
 
 /// Subdirectory of the roots directory holding pins.
 pub const PINS_DIR: &str = ".pins";
@@ -554,6 +558,176 @@ pub fn unpin(dir: &Path, network_id: &str) -> io::Result<bool> {
         sync_dir(&pins_dir);
     }
     Ok(existed)
+}
+
+/// Why a pulled network is not served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// Its chain was refused (pin conflict, bad chain).
+    Refused,
+    /// Accepted, but `--max-networks` was reached; retried with these keys
+    /// when a removal makes room.
+    NotLoaded(Vec<[u8; 32]>),
+}
+
+/// What [`PullState::apply`] changed in the running server, for the caller
+/// to log.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ServerChanges {
+    /// Networks loaded for the first time.
+    pub added: Vec<[u8; 16]>,
+    /// Networks whose CA keys changed.
+    pub updated: Vec<[u8; 16]>,
+    /// Networks removed, each with the registrations it evicted.
+    pub removed: Vec<([u8; 16], usize)>,
+    /// Upserts left unloaded because `--max-networks` was reached.
+    pub over_limit: usize,
+}
+
+/// The relay's side of the pull protocol, without I/O: the rev to ask
+/// from, and the networks this relay's manifest lists that it refused or
+/// could not load, reported on every request (`&failed=<id>,…`) until they
+/// apply or leave the manifest, so the controller never counts an ack as
+/// serving them.
+///
+/// Per pull: [`next_failed_query`](Self::next_failed_query) for the request,
+/// then (after [`verify_manifest`] and [`apply_manifest`])
+/// [`apply`](Self::apply) to the server, then, once the rev is saved,
+/// [`set_since`](Self::set_since).
+#[derive(Debug, Default)]
+pub struct PullState {
+    /// The rev to ask from: 0 after every start, then the last applied rev.
+    since: u64,
+    failed: BTreeMap<[u8; 16], Failure>,
+    /// The last id of the previous truncated report: the next one starts
+    /// after it.
+    report_after: Option<[u8; 16]>,
+}
+
+impl PullState {
+    /// A fresh state: the first request asks from 0 (a full snapshot).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The rev the next request asks from.
+    pub fn since(&self) -> u64 {
+        self.since
+    }
+
+    /// Ask from `rev` next: call once it has been applied and saved.
+    pub fn set_since(&mut self, rev: u64) {
+        self.since = rev;
+    }
+
+    /// The networks currently reported as failed, and why.
+    pub fn failed(&self) -> &BTreeMap<[u8; 16], Failure> {
+        &self.failed
+    }
+
+    /// The `&failed=…` query suffix for the next request: empty for
+    /// `since=0` (nothing applied yet) or when nothing failed. With more
+    /// than [`MAX_REPORTED_FAILURES`] failures the report is truncated
+    /// (`failed_more=1`) and each call reports the next window after the
+    /// last id reported, wrapping, so the controller's records eventually
+    /// cover every failure.
+    pub fn next_failed_query(&mut self) -> String {
+        if self.since == 0 || self.failed.is_empty() {
+            self.report_after = None;
+            return String::new();
+        }
+        if self.failed.len() <= MAX_REPORTED_FAILURES {
+            self.report_after = None;
+            let ids: Vec<String> = self.failed.keys().map(hex16).collect();
+            return format!("&failed={}", ids.join(","));
+        }
+        let window: Vec<[u8; 16]> = match self.report_after {
+            Some(after) => self
+                .failed
+                .range((Bound::Excluded(after), Bound::Unbounded))
+                .chain(self.failed.range(..=after))
+                .map(|(id, _)| *id)
+                .take(MAX_REPORTED_FAILURES)
+                .collect(),
+            None => self
+                .failed
+                .keys()
+                .copied()
+                .take(MAX_REPORTED_FAILURES)
+                .collect(),
+        };
+        self.report_after = window.last().copied();
+        let ids: Vec<String> = window.iter().map(hex16).collect();
+        format!("&failed={}&failed_more=1", ids.join(","))
+    }
+
+    /// Apply what [`apply_manifest`] changed to the running server:
+    /// upserts with their effective root set, removals. Tracks what failed
+    /// for the next request's report: refused entries, and upserts over
+    /// `--max-networks` (retried once removals have made room, or loaded
+    /// meanwhile by the `--roots-dir` rescan). `listed` is the set of
+    /// networks a full snapshot lists (`None` for an incremental
+    /// manifest): failures of networks it does not list are dropped.
+    pub fn apply(
+        &mut self,
+        srv: &mut RendezvousServer,
+        applied: &Applied,
+        listed: Option<&HashSet<[u8; 16]>>,
+    ) -> ServerChanges {
+        let mut changes = ServerChanges::default();
+        for (id, keys) in &applied.upserted {
+            let current = srv.network_roots(id);
+            if current == Some(keys.as_slice()) {
+                self.failed.remove(id);
+                continue;
+            }
+            let existed = current.is_some();
+            if srv.set_network_roots(*id, keys.clone()) {
+                if existed {
+                    changes.updated.push(*id);
+                } else {
+                    changes.added.push(*id);
+                }
+                self.failed.remove(id);
+            } else {
+                changes.over_limit += 1;
+                self.failed.insert(*id, Failure::NotLoaded(keys.clone()));
+            }
+        }
+        for id in &applied.removed {
+            self.failed.remove(id);
+            if srv.network_roots(id).is_none() {
+                continue;
+            }
+            let evicted = srv.remove_network(id);
+            changes.removed.push((*id, evicted));
+        }
+        // Removals may have made room for networks that did not fit;
+        // and the --roots-dir rescan may have loaded some meanwhile.
+        self.failed.retain(|id, why| match why {
+            Failure::Refused => true,
+            Failure::NotLoaded(keys) => {
+                if srv.network_roots(id) == Some(keys.as_slice()) {
+                    return false;
+                }
+                if srv.set_network_roots(*id, keys.clone()) {
+                    changes.added.push(*id);
+                    changes.over_limit = changes.over_limit.saturating_sub(1);
+                    return false;
+                }
+                true
+            }
+        });
+        for (id, _) in &applied.refused {
+            if let Some(id) = parse_network_id(id) {
+                self.failed.insert(id, Failure::Refused);
+            }
+        }
+        if let Some(listed) = listed {
+            self.failed.retain(|id, _| listed.contains(id));
+        }
+        changes
+    }
 }
 
 #[cfg(test)]
@@ -1509,5 +1683,57 @@ mod tests {
             );
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_full_failure_report_keeps_the_request_line_short() {
+        // Many failures (a relay restarted with a smaller --max-networks):
+        // the report is capped, flags the rest, and the request line stays
+        // well under the 8 KB line limit of common reverse proxies.
+        let mut p = PullState::new();
+        p.set_since(u64::MAX);
+        for n in 0..1_000u32 {
+            let mut id = [0u8; 16];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            p.failed.insert(id, Failure::Refused);
+        }
+        let q = p.next_failed_query();
+        assert!(q.ends_with("&failed_more=1"), "{q}");
+        assert_eq!(q.matches(',').count() + 1, MAX_REPORTED_FAILURES);
+        let line = format!("GET /v1/relays/roots?since={}{q} HTTP/1.1", p.since());
+        assert!(line.len() < 4096, "{} bytes", line.len());
+
+        // Successive reports rotate through every failure, wrapping.
+        let ids_of = |q: &str| -> Vec<String> {
+            q.trim_start_matches("&failed=")
+                .trim_end_matches("&failed_more=1")
+                .split(',')
+                .map(str::to_string)
+                .collect()
+        };
+        let mut seen: HashSet<String> = ids_of(&q).into_iter().collect();
+        let rounds = 1_000usize.div_ceil(MAX_REPORTED_FAILURES);
+        for _ in 1..rounds {
+            seen.extend(ids_of(&p.next_failed_query()));
+        }
+        assert_eq!(
+            seen.len(),
+            1_000,
+            "every failure reported within {rounds} pulls"
+        );
+        let wrapped = ids_of(&p.next_failed_query());
+        assert_eq!(wrapped.len(), MAX_REPORTED_FAILURES);
+        // 16 windows of 64 cover 1024 slots: the last one wrapped past the
+        // end, so the next starts at the 25th id (1024 - 1000 = 24).
+        let mut id24 = [0u8; 16];
+        id24[..4].copy_from_slice(&24u32.to_be_bytes());
+        assert_eq!(wrapped[0], hex16(&id24), "continues cyclically");
+
+        // Back under the cap: one complete report.
+        let keep: Vec<[u8; 16]> = p.failed.keys().copied().take(3).collect();
+        p.failed.retain(|id, _| keep.contains(id));
+        let q = p.next_failed_query();
+        assert!(!q.contains("failed_more"), "{q}");
+        assert_eq!(ids_of(&q).len(), 3);
     }
 }
