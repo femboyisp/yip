@@ -227,6 +227,8 @@ pub struct Config {
     /// The file `cert=` named, where a renewed certificate is saved; `None`
     /// when the certificate was given inline.
     pub cert_path: Option<std::path::PathBuf>,
+    /// The command line's `--cert`, kept so `reload` applies it again.
+    pub cert_override: Option<std::path::PathBuf>,
     /// The CA-signed bootstrap root set, decoded from the file named by
     /// `roots=<path>` (a hex-encoded `RootSet::encode` blob, one line).
     pub roots: Option<RootSet>,
@@ -1881,6 +1883,7 @@ impl Config {
             ca_public,
             cert,
             cert_path,
+            cert_override: cert_override.map(std::path::Path::to_path_buf),
             roots,
             member_sign_private,
             network_id,

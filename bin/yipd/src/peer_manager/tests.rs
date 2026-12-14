@@ -6273,6 +6273,76 @@ fn reload_refuses_to_change_where_the_cert_renews() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// With `--cert`, reload re-applies the override: a config without `cert=`
+/// still parses, and one naming another `cert=` does not trip the
+/// where-the-cert-renews check (#448).
+#[test]
+fn reload_keeps_the_cert_flag_override() {
+    use ed25519_dalek::SigningKey;
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let ca = SigningKey::from_bytes(&[0x63; 32]);
+    let local = generate_keypair();
+    let sign = SigningKey::from_bytes(&[0x64; 32]);
+    let own = mk_cert(&ca, local.public, sign.verifying_key().to_bytes());
+    let mut cert_bytes = Vec::new();
+    own.encode(&mut cert_bytes);
+    let membership = Membership::new(
+        vec![ca.verifying_key().to_bytes()],
+        TEST_NET,
+        own,
+        sign.to_bytes(),
+        empty_roots(),
+        vec![],
+    );
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    let dir = std::env::temp_dir().join(format!("yipd-reload-cert-flag-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let flag_cert = dir.join("state.cert");
+    let other_cert = dir.join("etc.cert");
+    std::fs::write(&flag_cert, hex(&cert_bytes)).unwrap();
+    std::fs::write(&other_cert, hex(&cert_bytes)).unwrap();
+    pm.set_cert_path(Some(flag_cert.clone()));
+    pm.set_cert_override(Some(flag_cert.clone()));
+    let conf = dir.join("yipd.conf");
+    let base = format!(
+        "local_private={}
+local_public={}
+         peer_public=0303030303030303030303030303030303030303030303030303030303030303
+         peer_endpoint=127.0.0.1:51820
+listen=127.0.0.1:{}
+device=yip0
+",
+        hex(&local.private),
+        hex(&local.public),
+        pm.listen_port
+    );
+    let reload = |pm: &mut PeerManager, extra: &str| {
+        std::fs::write(&conf, format!("{base}{extra}")).unwrap();
+        pm.reload_config(Some(conf.to_str().unwrap()))
+    };
+    let ok = reload(&mut pm, "");
+    assert!(ok.is_ok(), "no cert= in the config: {ok:?}");
+    let ok = reload(
+        &mut pm,
+        &format!(
+            "cert={}
+",
+            other_cert.display()
+        ),
+    );
+    assert!(ok.is_ok(), "a different cert= loses to --cert: {ok:?}");
+    assert_eq!(pm.cert_path, Some(flag_cert));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The tick starts a renewal once 70% of the cert's lifetime has passed,
 /// checking every 5 s, and only on the manager holding the membership.
 #[test]

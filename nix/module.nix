@@ -5,6 +5,7 @@ self:
   config,
   lib,
   pkgs,
+  utils,
   ...
 }:
 
@@ -50,7 +51,9 @@ in
         `environment.etc` is a link into the read-only Nix store, where every
         save fails and a restart loads the old certificate. Put the first
         certificate there once (`yip-ca enroll --out /var/lib/yip/node.cert`).
-        The file must exist when yipd starts. With `null` (the default) the
+        The file must exist when yipd starts. With a coordination service
+        (`control_url=` in the config), `--cert` wins over a certificate saved
+        by enrolment, so put the certificate there first. With `null` (the default) the
         config's `cert=` is used unchanged.
       '';
     };
@@ -101,7 +104,7 @@ in
         wantedBy = [ "multi-user.target" ];
         serviceConfig = {
           Type = "simple";
-          ExecStart = lib.escapeShellArgs (
+          ExecStart = utils.escapeSystemdExecArgs (
             [
               (lib.getExe' cfg.package "yipd")
               cfg.configFile

@@ -155,7 +155,7 @@ A node that renews its certificate online (`threshold_ca_server=`) saves each re
 services.yip.certFile = "/var/lib/yip/node.cert";
 ```
 
-Put the first certificate there once, for example `install -d -m 0700 /var/lib/yip` and then `yip-ca enroll --out /var/lib/yip/node.cert` (systemd creates the directory only when the unit first starts; see [examples/threshold-ca](../examples/threshold-ca/README.md)). The file must exist when `yipd` starts. `certFile` defaults to `null`: no `--cert` is passed and the config's `cert=` is used as before.
+Put the first certificate there once, for example `install -d -m 0700 /var/lib/yip` and then `yip-ca enroll --out /var/lib/yip/node.cert` (systemd creates the directory only when the unit first starts; see [examples/threshold-ca](../examples/threshold-ca/README.md)). The file must exist when `yipd` starts. With a coordination service (`control_url=`), `--cert` also wins over a certificate saved by enrolment, so the file must hold the node's certificate first. `certFile` defaults to `null`: no `--cert` is passed and the config's `cert=` is used as before.
 
 Without the module (or with a `certFile` of `null`), do the same by hand: point `cert=` in your own config at a writable file such as `/var/lib/yip/node.cert`, or start `yipd` with `--cert <path>`.
 

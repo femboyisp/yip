@@ -51,9 +51,12 @@
             noCert = unitWith { };
           in
           pkgs.runCommand "yip-module-cert-file" { } ''
-            grep -E '^ExecStart=.*yipd /etc/yip/yipd.conf --cert /var/lib/yip/node.cert$' ${withCert}/yipd.service
-            grep -E '^ExecStart=.*yipd /etc/yip/yipd.conf$' ${noCert}/yipd.service
-            ! grep -e '--cert' ${noCert}/yipd.service
+            grep -E '^ExecStart=.*yipd" "/etc/yip/yipd.conf" "--cert" "/var/lib/yip/node.cert"$' ${withCert}/yipd.service
+            grep -E '^ExecStart=.*yipd" "/etc/yip/yipd.conf"$' ${noCert}/yipd.service
+            if grep -q -e '--cert' ${noCert}/yipd.service; then
+              echo "unexpected --cert in the default unit"
+              exit 1
+            fi
             grep -E '^StateDirectory=yip$' ${noCert}/yipd.service
             touch $out
           '';
