@@ -6219,8 +6219,9 @@ fn a_renewed_cert_is_installed_only_if_it_is_this_nodes_and_verifies() {
     assert_eq!(pm.cert_renewal.last_error.as_deref(), Some("refused"));
 }
 
-/// `cert=` and `threshold_ca_server` are read at start only, so `reload`
-/// refuses to change them rather than renew to the old file or CA (#422).
+/// The relays are bound at start, so a reload that changes
+/// `rendezvous_secondary` keeps the running ones and reports the key as
+/// needing a restart (#386).
 #[test]
 fn reload_flags_a_changed_secondary_relay_as_restart_required() {
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
@@ -6234,9 +6235,17 @@ fn reload_flags_a_changed_secondary_relay_as_restart_required() {
         None,
         false,
     );
-    let dir = std::env::temp_dir().join(format!("yipd-reload-secondary-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let conf = dir.join("yipd.conf");
+    /// Removes the temp dir however the test ends.
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir =
+        TempDir(std::env::temp_dir().join(format!("yipd-reload-secondary-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let conf = dir.0.join("yipd.conf");
     let base = format!(
         "local_private={}\nlocal_public={}\n\
          peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
@@ -6275,9 +6284,10 @@ fn reload_flags_a_changed_secondary_relay_as_restart_required() {
         "rendezvous_secondary=203.0.113.3:51821\n"
     )));
     assert!(flagged(&reload(&mut pm, "")));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// `cert=` and `threshold_ca_server` are read at start only, so `reload`
+/// refuses to change them rather than renew to the old file or CA (#422).
 #[test]
 fn reload_refuses_to_change_where_the_cert_renews() {
     use ed25519_dalek::SigningKey;

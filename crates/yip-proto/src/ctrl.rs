@@ -250,8 +250,10 @@ pub struct SignedRelayManifest {
 
 /// Most network ids a relay reports as failed on one pull
 /// (`GET /v1/relays/roots?since=N&failed=<id>,<id>…`, #386): ids it refused
-/// or could not load as of rev `N`. A relay with more sends the first ones
-/// and `failed_more=1`; the controller ignores ids past this many. Small
+/// or could not load as of rev `N`. A relay with more sends this many,
+/// rotating through them from pull to pull, and `failed_more=1`; the
+/// controller ignores ids past this many and, while reports are
+/// truncated, trusts none of that relay's acks. Small
 /// enough (about 2.1 KB of ids) that the request line passes reverse
 /// proxies with an 8 KB line limit.
 pub const MAX_REPORTED_FAILURES: usize = 64;

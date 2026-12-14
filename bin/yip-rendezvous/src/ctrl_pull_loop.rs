@@ -19,6 +19,7 @@
 //! so a rescan that read the directory before a pull cannot apply its stale
 //! view after it.
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -527,6 +528,9 @@ pub(crate) struct Puller {
     /// Networks this relay's manifest lists that it refused or could not
     /// load, reported on every request until they apply or leave.
     failed: BTreeMap<[u8; 16], Failure>,
+    /// The last id of the previous truncated report: the next one starts
+    /// after it.
+    report_after: Option<[u8; 16]>,
 }
 
 /// Why a pulled network is not served.
@@ -568,27 +572,44 @@ impl Puller {
             request_deadline: REQUEST_DEADLINE,
             logged_refusals: HashSet::new(),
             failed: BTreeMap::new(),
+            report_after: None,
         }
     }
 
     /// The `&failed=…` query suffix for the next request: empty for
-    /// `since=0` (nothing applied yet) or when nothing failed.
-    fn failed_query(&self) -> String {
+    /// `since=0` (nothing applied yet) or when nothing failed. With more
+    /// than [`MAX_REPORTED_FAILURES`] failures the report is truncated
+    /// (`failed_more=1`) and each call reports the next window after the
+    /// last id reported, wrapping, so the controller's records eventually
+    /// cover every failure.
+    fn next_failed_query(&mut self) -> String {
         if self.since == 0 || self.failed.is_empty() {
+            self.report_after = None;
             return String::new();
         }
-        let ids: Vec<String> = self
-            .failed
-            .keys()
-            .take(MAX_REPORTED_FAILURES)
-            .map(hex16)
-            .collect();
-        let more = if self.failed.len() > MAX_REPORTED_FAILURES {
-            "&failed_more=1"
-        } else {
-            ""
+        if self.failed.len() <= MAX_REPORTED_FAILURES {
+            self.report_after = None;
+            let ids: Vec<String> = self.failed.keys().map(hex16).collect();
+            return format!("&failed={}", ids.join(","));
+        }
+        let window: Vec<[u8; 16]> = match self.report_after {
+            Some(after) => self
+                .failed
+                .range((Bound::Excluded(after), Bound::Unbounded))
+                .chain(self.failed.range(..=after))
+                .map(|(id, _)| *id)
+                .take(MAX_REPORTED_FAILURES)
+                .collect(),
+            None => self
+                .failed
+                .keys()
+                .copied()
+                .take(MAX_REPORTED_FAILURES)
+                .collect(),
         };
-        format!("&failed={}{more}", ids.join(","))
+        self.report_after = window.last().copied();
+        let ids: Vec<String> = window.iter().map(hex16).collect();
+        format!("&failed={}&failed_more=1", ids.join(","))
     }
 
     #[cfg(test)]
@@ -632,8 +653,10 @@ impl Puller {
         }
     }
 
-    async fn fetch(&self) -> Result<SignedRelayManifest, String> {
-        tokio::time::timeout(self.request_deadline, self.fetch_inner())
+    /// Fetch the manifest after `since`; `failed` is the query suffix
+    /// reporting failures ([`Puller::next_failed_query`]).
+    async fn fetch(&self, failed: &str) -> Result<SignedRelayManifest, String> {
+        tokio::time::timeout(self.request_deadline, self.fetch_inner(failed))
             .await
             .map_err(|_| {
                 format!(
@@ -643,7 +666,7 @@ impl Puller {
             })?
     }
 
-    async fn fetch_inner(&self) -> Result<SignedRelayManifest, String> {
+    async fn fetch_inner(&self, failed: &str) -> Result<SignedRelayManifest, String> {
         let t = &self.target;
         let request = format!(
             "GET {}/v1/relays/roots?since={}{} HTTP/1.1\r\nHost: {}\r\n\
@@ -651,7 +674,7 @@ impl Puller {
              Connection: close\r\n\r\n",
             t.url.base_path,
             self.since,
-            self.failed_query(),
+            failed,
             t.url.host_header(),
             t.token
         );
@@ -689,7 +712,8 @@ impl Puller {
     /// On any error nothing is saved and the next request repeats `since`
     /// (a failed write may be partial; the next answer repairs it).
     pub(crate) async fn pull_once(&mut self) -> Result<(), String> {
-        let signed = self.fetch().await?;
+        let failed = self.next_failed_query();
+        let signed = self.fetch(&failed).await?;
         let gate = Arc::clone(&self.gate);
         let _gate = gate.lock().await;
         let dir = self.target.roots_dir.clone();
@@ -1608,11 +1632,44 @@ mod tests {
             id[..4].copy_from_slice(&n.to_be_bytes());
             p.failed.insert(id, Failure::Refused);
         }
-        let q = p.failed_query();
+        let q = p.next_failed_query();
         assert!(q.ends_with("&failed_more=1"), "{q}");
         assert_eq!(q.matches(',').count() + 1, MAX_REPORTED_FAILURES);
         let line = format!("GET /v1/relays/roots?since={}{q} HTTP/1.1", p.since);
         assert!(line.len() < 4096, "{} bytes", line.len());
+
+        // Successive reports rotate through every failure, wrapping.
+        let ids_of = |q: &str| -> Vec<String> {
+            q.trim_start_matches("&failed=")
+                .trim_end_matches("&failed_more=1")
+                .split(',')
+                .map(str::to_string)
+                .collect()
+        };
+        let mut seen: HashSet<String> = ids_of(&q).into_iter().collect();
+        let rounds = 1_000usize.div_ceil(MAX_REPORTED_FAILURES);
+        for _ in 1..rounds {
+            seen.extend(ids_of(&p.next_failed_query()));
+        }
+        assert_eq!(
+            seen.len(),
+            1_000,
+            "every failure reported within {rounds} pulls"
+        );
+        let wrapped = ids_of(&p.next_failed_query());
+        assert_eq!(wrapped.len(), MAX_REPORTED_FAILURES);
+        // 16 windows of 64 cover 1024 slots: the last one wrapped past the
+        // end, so the next starts at the 25th id (1024 - 1000 = 24).
+        let mut id24 = [0u8; 16];
+        id24[..4].copy_from_slice(&24u32.to_be_bytes());
+        assert_eq!(wrapped[0], hex16(&id24), "continues cyclically");
+
+        // Back under the cap: one complete report.
+        let keep: Vec<[u8; 16]> = p.failed.keys().copied().take(3).collect();
+        p.failed.retain(|id, _| keep.contains(id));
+        let q = p.next_failed_query();
+        assert!(!q.contains("failed_more"), "{q}");
+        assert_eq!(ids_of(&q).len(), 3);
         let _ = std::fs::remove_dir_all(dir);
     }
 

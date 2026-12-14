@@ -72,12 +72,16 @@ struct Relay {
     info: RelayInfo,
     status: String,
     applied_rev: u64,
+    /// Its last failure report was truncated: none of its acks proves it
+    /// serves a network.
+    truncated: bool,
 }
 
 fn load_relays(conn: &Connection, now: u64, t: MoveTimings) -> Result<Vec<Relay>, StoreError> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, region, asn, weight, status, unhealthy_until, last_seen, applied_rev
+            "SELECT id, region, asn, weight, status, unhealthy_until, last_seen, applied_rev,
+                    report_truncated
              FROM relays ORDER BY id",
         )
         .map_err(internal)?;
@@ -92,12 +96,13 @@ fn load_relays(conn: &Connection, now: u64, t: MoveTimings) -> Result<Vec<Relay>
                 r.get::<_, i64>(5)?,
                 r.get::<_, i64>(6)?,
                 r.get::<_, i64>(7)?,
+                r.get::<_, bool>(8)?,
             ))
         })
         .map_err(internal)?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, region, asn, weight, status, unhealthy_until, last_seen, applied_rev) =
+        let (id, region, asn, weight, status, unhealthy_until, last_seen, applied_rev, truncated) =
             row.map_err(internal)?;
         let active = status == "active";
         let fresh = now.saturating_sub(last_seen.max(0) as u64) <= t.unhealthy_after_secs;
@@ -107,11 +112,12 @@ fn load_relays(conn: &Connection, now: u64, t: MoveTimings) -> Result<Vec<Relay>
                 region,
                 asn: u32::try_from(asn).unwrap_or(0),
                 weight: u32::try_from(weight).unwrap_or(0),
-                eligible: active && now >= unhealthy_until.max(0) as u64 && fresh,
+                eligible: active && now >= unhealthy_until.max(0) as u64 && fresh && !truncated,
                 keep: active,
             },
             status,
             applied_rev: applied_rev.max(0) as u64,
+            truncated,
         });
     }
     Ok(out)
@@ -343,13 +349,26 @@ fn barred_for(conn: &Connection, network_id: &str, now: u64) -> Result<Vec<Strin
     rows.collect::<Result<_, _>>().map_err(internal)
 }
 
+/// Relays currently reporting `network_id` refused or not loaded.
+fn failing_for(conn: &Connection, network_id: &str) -> Result<Vec<String>, StoreError> {
+    let mut stmt = conn
+        .prepare("SELECT relay_id FROM relay_failures WHERE network_id = ?1")
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map(params![network_id], |r| r.get(0))
+        .map_err(internal)?;
+    rows.collect::<Result<_, _>>().map_err(internal)
+}
+
 /// Relays known to serve `network_id`: it is live in their manifest, they
-/// have acked its rev, and they do not report it failed.
+/// have acked its rev with a complete failure report, and they do not
+/// report it failed.
 fn serving(conn: &Connection, network_id: &str) -> Result<Vec<String>, StoreError> {
     let mut stmt = conn
         .prepare(
             "SELECT m.relay_id FROM relay_manifest m JOIN relays r ON r.id = m.relay_id
              WHERE m.network_id = ?1 AND m.removed = 0 AND r.applied_rev >= m.rev
+               AND r.report_truncated = 0
                AND NOT EXISTS (SELECT 1 FROM relay_failures f
                                WHERE f.relay_id = m.relay_id AND f.network_id = m.network_id)",
         )
@@ -593,7 +612,9 @@ fn advance(
             out.moves = -1;
             return Ok(());
         }
-        if target.applied_rev >= mv.target_rev {
+        // A truncated failure report may have left this network out: such
+        // an ack proves nothing, and the hydrate runs into its timeout.
+        if target.applied_rev >= mv.target_rev && !target.truncated {
             let pin = row.pin.as_deref().filter(|p| !p.is_empty());
             let list = apply_step(&row.current, &mv.step, pin);
             publish(tx, mesh_id, &list, out)?;
@@ -638,6 +659,23 @@ fn advance(
     if now.saturating_sub(mv.started) >= t.dwell_secs {
         if let (Some(from), false) = (step_from(&mv.step), mv.cleaned) {
             let from = from.to_string();
+            // Before the old relay drops the network: if no listed relay
+            // serves it (one failed during the dwell) and the old one
+            // still does, put the previous list back (it shares the
+            // listed relays) instead.
+            let serving = serving(tx, &row.network_id)?;
+            if !row.current.iter().any(|id| serving.contains(id)) && serving.contains(&from) {
+                eprintln!(
+                    "yip-ctrl: no relay in mesh {mesh_id}'s new list serves its network; \
+                     restoring {}",
+                    mv.prev.join(", ")
+                );
+                publish(tx, mesh_id, &mv.prev, out)?;
+                save_move(tx, mesh_id, None)?;
+                out.report.abandoned += 1;
+                out.moves = -1;
+                return Ok(());
+            }
             clean_up(tx, &from, &row.network_id, out)?;
         }
         save_move(tx, mesh_id, None)?;
@@ -664,20 +702,28 @@ fn plan_start(
     relays: &[Relay],
     now: u64,
 ) -> Result<StartPlan, StoreError> {
+    let pin = row.pin.as_deref().filter(|p| !p.is_empty());
     // A relay held out of this network, or reporting it failed, takes no
-    // new slot in it.
+    // new slot in it; one reporting it failed is not kept in it either, so
+    // a listed one is replaced (its replacement's hydrate goes through the
+    // failure check). A pin overrides that: a pinned relay stays, noted.
     let barred = barred_for(conn, &row.network_id, now)?;
+    let failing = failing_for(conn, &row.network_id)?;
     let relays: Vec<Relay> = relays
         .iter()
         .map(|r| {
             let mut r = r.clone();
             r.info.eligible &= !barred.contains(&r.info.id);
+            r.info.keep &= !failing.contains(&r.info.id);
             r
         })
         .collect();
     let relays = relays.as_slice();
     let infos: Vec<RelayInfo> = relays.iter().map(|r| r.info.clone()).collect();
-    let pin = row.pin.as_deref().filter(|p| !p.is_empty());
+    let pinned_failing = pin.and_then(|p| {
+        p.iter()
+            .find(|id| row.current.contains(id) && failing.contains(id))
+    });
     // `next_step` replaces the first non-kept slot it finds: offer it the
     // offline ones first, so a dead relay is replaced before a draining one.
     // Steps still apply to the real list.
@@ -685,6 +731,11 @@ fn plan_start(
     ordered.sort_by_key(|id| !find(relays, id).is_some_and(|r| r.status == "offline"));
     let choice = next_step(mesh_id, &ordered, pin, &infos);
     let Some(step) = choice.step else {
+        if let Some(id) = pinned_failing {
+            return Ok(StartPlan::Idle(Some(format!(
+                "pinned relay {id} refused or could not load the network"
+            ))));
+        }
         let note = if row.current.is_empty() {
             Some(NOTE_NO_RELAY)
         } else {
@@ -702,12 +753,11 @@ fn plan_start(
         }
     }
     if let Step::RemoveSlot { from } = &step {
-        // Never drop the last relay known to serve the network (an offline
-        // one serves nobody anyway).
-        let from_offline = find(relays, from).is_some_and(|r| r.status == "offline");
+        // Never publish a list without a relay known to serve the network,
+        // even to drop an offline relay: that list would serve nobody.
         let left = apply_step(&row.current, &step, pin);
         let serving = serving(conn, &row.network_id)?;
-        if !from_offline && !left.iter().any(|id| serving.contains(id)) {
+        if !left.iter().any(|id| serving.contains(id)) {
             return Ok(StartPlan::Idle(Some(format!(
                 "{} does not serve the network yet; keeping {from}",
                 left.join(", ")
@@ -1201,6 +1251,192 @@ mod tests {
             tick(&f, now, T);
         }
         assert_eq!(view(&f.c, &m).relays, ids(&["b"]));
+    }
+
+    /// `passes` reconcile passes 10 s apart: every relay pulls and applies
+    /// all, and each `(relay, net)` in `failing` reports `net` failed (a
+    /// full report). Returns every list `mesh` published, in order.
+    fn run_failing(
+        f: &Fx,
+        now: &mut u64,
+        mesh: &str,
+        passes: usize,
+        failing: &[(&str, &str)],
+    ) -> Vec<Vec<String>> {
+        let mut lists = vec![view(&f.c, mesh).relays];
+        for _ in 0..passes {
+            *now += 10;
+            for id in relay_ids(&f.c) {
+                let nets: Vec<&str> = failing
+                    .iter()
+                    .filter(|(r, _)| *r == id)
+                    .map(|(_, n)| *n)
+                    .collect();
+                ack_failed(&f.c, &id, *now, &nets);
+            }
+            tick(f, *now, T);
+            let list = view(&f.c, mesh).relays;
+            if lists.last() != Some(&list) {
+                lists.push(list);
+            }
+        }
+        lists
+    }
+
+    /// A settled two-relay mesh on `a` (eu) and `b` (us).
+    fn settled_pair(f: &Fx, now: &mut u64) -> (String, String) {
+        let (m, net) = mesh(&f.c, 1);
+        relay(&f.c, "a", "eu", 1);
+        relay(&f.c, "b", "us", 2);
+        settle(f, now, T, &mut HashMap::new());
+        let mut list = view(&f.c, &m).relays;
+        list.sort();
+        assert_eq!(list, ids(&["a", "b"]));
+        (m, net)
+    }
+
+    #[test]
+    fn a_truncated_report_is_never_taken_as_applied() {
+        // The relay has more failures than one report carries: the
+        // target's network may be among those left out, so its ack proves
+        // nothing until a complete report arrives.
+        let f = fx();
+        let mut now = 1_000;
+        let (m, net) = hydrating_to_b(&f, &mut now);
+        let truncated = FailureReport {
+            ids: vec![format!("{:032x}", 0xdead)],
+            truncated: true,
+        };
+        for _ in 0..8 {
+            now += 10;
+            ack(&f.c, "a", now);
+            op_ack_relay_report(&f.c, "b", manifest_rev(&f.c, "b"), now, &truncated).unwrap();
+            let r = tick(&f, now, T);
+            assert_eq!(r.published, 0);
+            assert_eq!(view(&f.c, &m).relays, ids(&["a"]));
+        }
+        // The hydrate timed out: abandoned, the network taken back from b.
+        assert!(moving(&f.c, &m).is_none());
+        assert!(removed_from(&f.c, "b", &net));
+        // A complete report clears the flag: b is trusted again.
+        now += T.unhealthy_hold_secs;
+        ack_all(&f.c, now);
+        assert_eq!(tick(&f, now, T).started, 1);
+        now += 5;
+        ack_all(&f.c, now);
+        assert_eq!(tick(&f, now, T).published, 1);
+        assert_eq!(view(&f.c, &m).relays, ids(&["b", "a"]));
+    }
+
+    #[test]
+    fn a_target_over_its_network_limit_is_abandoned_for_that_network_only() {
+        // b serves mesh 2 but is full: it reports mesh 1's network as not
+        // loaded. Mesh 1's move to b is abandoned; mesh 2 keeps b.
+        let f = fx();
+        let mut now = 1_000;
+        let (m2, net2) = mesh(&f.c, 2);
+        relay(&f.c, "b", "us", 2);
+        settle(&f, &mut now, T, &mut HashMap::new());
+        assert_eq!(view(&f.c, &m2).relays, ids(&["b"]));
+        let (m1, net1) = mesh(&f.c, 1);
+        pin(&f.c, &m1, Some(&["b"]));
+        ack_all(&f.c, now);
+        assert_eq!(tick(&f, now, T).started, 1);
+        now += 5;
+        ack_failed(&f.c, "b", now, &[&net1]);
+        let r = tick(&f, now, T);
+        assert_eq!((r.abandoned, r.published), (1, 0));
+        assert!(held(&f.c, "b", &net1));
+        assert!(!held(&f.c, "b", &net2));
+        assert_eq!(view(&f.c, &m2).relays, ids(&["b"]));
+        assert!(!removed_from(&f.c, "b", &net2));
+    }
+
+    #[test]
+    fn a_listed_relay_that_fails_the_network_is_replaced() {
+        let f = fx();
+        let mut now = 1_000;
+        let (m, net) = settled_pair(&f, &mut now);
+        relay(&f.c, "c", "ap", 3);
+        let lists = run_failing(&f, &mut now, &m, 40, &[("b", &net)]);
+        let last = lists.last().unwrap();
+        assert!(!last.contains(&"b".to_string()), "{lists:?}");
+        assert!(last.contains(&"a".to_string()) && last.contains(&"c".to_string()));
+        assert!(
+            lists.iter().all(|l| l.contains(&"a".to_string())),
+            "a, which serves, stays throughout: {lists:?}"
+        );
+    }
+
+    #[test]
+    fn a_failing_relay_is_dropped_when_there_is_no_replacement() {
+        let f = fx();
+        let mut now = 1_000;
+        let (m, net) = settled_pair(&f, &mut now);
+        let lists = run_failing(&f, &mut now, &m, 20, &[("b", &net)]);
+        assert_eq!(lists.last().unwrap(), &ids(&["a"]), "{lists:?}");
+    }
+
+    #[test]
+    fn a_single_failing_relay_is_replaced_through_a_pair() {
+        let f = fx();
+        let mut now = 1_000;
+        let (m, net) = mesh(&f.c, 1);
+        relay(&f.c, "b", "us", 2);
+        settle(&f, &mut now, T, &mut HashMap::new());
+        assert_eq!(view(&f.c, &m).relays, ids(&["b"]));
+        relay(&f.c, "c", "ap", 3);
+        let lists = run_failing(&f, &mut now, &m, 40, &[("b", &net)]);
+        assert_eq!(lists.last().unwrap(), &ids(&["c"]), "{lists:?}");
+        assert!(lists
+            .windows(2)
+            .all(|w| w[0].iter().any(|x| w[1].contains(x))));
+    }
+
+    #[test]
+    fn an_offline_relay_is_not_dropped_for_a_failing_one() {
+        // [a, b] with a offline and b failing: removing a would publish
+        // [b] alone, which serves nobody either way; keep a until a
+        // relay that serves is in the list.
+        let f = fx();
+        let mut now = 1_000;
+        let (m, net) = settled_pair(&f, &mut now);
+        set_status(&f.c, "a", "offline");
+        let lists = run_failing(&f, &mut now, &m, 20, &[("b", &net)]);
+        assert!(lists.iter().all(|l| l != &ids(&["b"])), "{lists:?}");
+        // A healthy relay arrives: it replaces both in turn.
+        relay(&f.c, "c", "ap", 3);
+        let lists = run_failing(&f, &mut now, &m, 40, &[("b", &net)]);
+        assert_eq!(lists.last().unwrap(), &ids(&["c"]), "{lists:?}");
+    }
+
+    #[test]
+    fn a_relay_failing_during_the_dwell_brings_the_old_one_back() {
+        // remove_slot published [b]; b then reports the network failed
+        // before the dwell ends: the old relay a is not cleaned up but put
+        // back, so the mesh is never left on a relay that serves nobody.
+        let f = fx();
+        let mut now = 1_000;
+        let (m, net) = hydrating_to_b(&f, &mut now);
+        now += 5;
+        ack_all(&f.c, now);
+        tick(&f, now, T);
+        now += T.dwell_secs;
+        ack_all(&f.c, now);
+        tick(&f, now, T);
+        now += 10;
+        ack_all(&f.c, now);
+        tick(&f, now, T);
+        assert_eq!(view(&f.c, &m).relays, ids(&["b"]));
+        assert_eq!(moving(&f.c, &m).unwrap().kind, "remove_slot");
+        now += T.dwell_secs;
+        ack(&f.c, "a", now);
+        ack_failed(&f.c, "b", now, &[&net]);
+        let r = tick(&f, now, T);
+        assert_eq!(r.abandoned, 1);
+        assert_eq!(view(&f.c, &m).relays, ids(&["b", "a"]));
+        assert!(!removed_from(&f.c, "a", &net));
+        assert!(moving(&f.c, &m).is_none());
     }
 
     #[test]

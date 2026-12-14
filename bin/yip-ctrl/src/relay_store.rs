@@ -834,7 +834,9 @@ pub(crate) fn op_ack_relay(
 /// restarted relay) has applied nothing yet. Then the report replaces the
 /// relay's recorded failures (a truncated one only adds): a network no
 /// longer reported has been applied. Only networks live in the relay's
-/// manifest are recorded, each with `rev = since`.
+/// manifest are recorded, each with `rev = since`. The relay's
+/// `report_truncated` flag is set to whether the report was truncated:
+/// while set, the reconciler trusts none of its acks.
 pub(crate) fn op_ack_relay_report(
     conn: &Connection,
     relay_id: &str,
@@ -854,6 +856,11 @@ pub(crate) fn op_ack_relay_report(
         .optional()
         .map_err(internal)?;
     if manifest_rev.is_some_and(|rev| since > 0 && since <= rev) {
+        tx.execute(
+            "UPDATE relays SET report_truncated = ?2 WHERE id = ?1",
+            params![relay_id, failed.truncated],
+        )
+        .map_err(internal)?;
         if !failed.truncated {
             tx.execute(
                 "DELETE FROM relay_failures WHERE relay_id = ?1",
