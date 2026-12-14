@@ -24,6 +24,39 @@
       };
 
       checks = forAllSystems (pkgs: {
+        # services.yip.certFile reaches yipd as `--cert`, and is absent by
+        # default.
+        module-cert-file =
+          let
+            unitWith =
+              extra:
+              (nixpkgs.lib.nixosSystem {
+                inherit (pkgs.stdenv.hostPlatform) system;
+                modules = [
+                  self.nixosModules.default
+                  extra
+                  {
+                    services.yip.enable = true;
+                    services.yip.configFile = "/etc/yip/yipd.conf";
+                    boot.loader.grub.enable = false;
+                    fileSystems."/" = {
+                      device = "none";
+                      fsType = "tmpfs";
+                    };
+                    system.stateVersion = "25.11";
+                  }
+                ];
+              }).config.systemd.units."yipd.service".unit;
+            withCert = unitWith { services.yip.certFile = "/var/lib/yip/node.cert"; };
+            noCert = unitWith { };
+          in
+          pkgs.runCommand "yip-module-cert-file" { } ''
+            grep -E '^ExecStart=.*yipd /etc/yip/yipd.conf --cert /var/lib/yip/node.cert$' ${withCert}/yipd.service
+            grep -E '^ExecStart=.*yipd /etc/yip/yipd.conf$' ${noCert}/yipd.service
+            ! grep -e '--cert' ${noCert}/yipd.service
+            grep -E '^StateDirectory=yip$' ${noCert}/yipd.service
+            touch $out
+          '';
         package = self.packages.${pkgs.stdenv.hostPlatform.system}.yip;
         # The module evaluates and renders a yipd unit with the hardening and
         # capabilities of contrib/systemd/yipd.service.

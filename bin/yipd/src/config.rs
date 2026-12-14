@@ -951,6 +951,20 @@ impl Config {
     /// Also supports legacy single `peer_public`+`peer_endpoint` fields.
     /// Returns an `io::Error` for any missing or malformed fields.
     pub fn parse(text: &str) -> io::Result<Config> {
+        Self::parse_with_cert(text, None, &mut |_| {})
+    }
+
+    /// [`Config::parse`] with the command line's `--cert` applied: when
+    /// `cert_override` is set, the certificate is loaded from that file (and
+    /// a renewed one is saved there) instead of from the config's `cert=`,
+    /// which is then not read at all. `notice` gets the one line to log when
+    /// the config also set `cert=`.
+    pub fn parse_with_cert(
+        text: &str,
+        cert_override: Option<&std::path::Path>,
+        notice: &mut dyn FnMut(String),
+    ) -> io::Result<Config> {
+        let mut config_cert: Option<String> = None;
         let mut local_private: Option<[u8; 32]> = None;
         let mut local_public: Option<[u8; 32]> = None;
         let mut peers: Vec<PeerConfig> = Vec::new();
@@ -1142,6 +1156,13 @@ impl Config {
                     });
                 }
                 "ca_public" => ca_public.push(hex_to_32(val)?),
+                "cert" if cert_override.is_some() => {
+                    config_cert = Some(if is_inline_hex(val.trim()) {
+                        "an inline certificate".to_string()
+                    } else {
+                        val.trim().to_string()
+                    });
+                }
                 "cert" => {
                     cert = Some(load_cert_file(val)?);
                     cert_path = (!is_inline_hex(val.trim())).then(|| val.trim().into());
@@ -1599,6 +1620,19 @@ impl Config {
                     kem: global_kem,
                     pq_public_key: legacy_pq_public,
                 });
+            }
+        }
+
+        if let Some(path) = cert_override {
+            cert = Some(load_cert_path(path)?);
+            cert_path = Some(path.to_path_buf());
+            if let Some(configured) = config_cert {
+                notice(format!(
+                    "--cert {} overrides the config's cert= ({configured}); \
+                     renewed certificates are saved to {}",
+                    path.display(),
+                    path.display()
+                ));
             }
         }
 
@@ -4059,5 +4093,114 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         assert_eq!(auto_pipeline_workers_for(6), 2);
         assert_eq!(auto_pipeline_workers_for(8), 4);
         assert_eq!(auto_pipeline_workers_for(16), 4);
+    }
+
+    // ── `--cert` override ─────────────────────────────────────────────────────
+
+    fn cert_with_not_after(not_after: u64) -> Cert {
+        Cert {
+            version: 1,
+            member_pubkey: [1; 32],
+            member_sign_pubkey: [2; 32],
+            network_id: [3; 16],
+            not_before: 100,
+            not_after,
+            tags: Vec::new(),
+            ca_sig: [4; 64],
+        }
+    }
+
+    fn write_cert_file(dir: &std::path::Path, name: &str, not_after: u64) -> std::path::PathBuf {
+        let mut bytes = Vec::new();
+        cert_with_not_after(not_after).encode(&mut bytes);
+        let path = dir.join(name);
+        std::fs::write(&path, hex_encode(&bytes)).unwrap();
+        path
+    }
+
+    fn cert_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("yipd-cert-flag-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cert_flag_beats_the_configs_cert_and_logs_both_paths_once() {
+        let dir = cert_dir("beats");
+        let from_config = write_cert_file(&dir, "etc.cert", 1000);
+        let from_flag = write_cert_file(&dir, "state.cert", 2000);
+        let text = format!("{BASE_CFG}cert={}\n", from_config.display());
+
+        let mut notices = Vec::new();
+        let c = Config::parse_with_cert(&text, Some(&from_flag), &mut |m| notices.push(m)).unwrap();
+        assert_eq!(c.cert.unwrap().not_after, 2000);
+        assert_eq!(c.cert_path, Some(from_flag.clone()));
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains(&from_flag.display().to_string()));
+        assert!(notices[0].contains(&from_config.display().to_string()));
+    }
+
+    #[test]
+    fn cert_flag_does_not_read_the_configs_cert_file() {
+        // The configured file may be a store link, or absent where the flag
+        // is used: it is not read at all.
+        let dir = cert_dir("unread");
+        let from_flag = write_cert_file(&dir, "state.cert", 2000);
+        let text = format!("{BASE_CFG}cert={}/missing.cert\n", dir.display());
+        let c = Config::parse_with_cert(&text, Some(&from_flag), &mut |_| {}).unwrap();
+        assert_eq!(c.cert_path, Some(from_flag));
+    }
+
+    #[test]
+    fn config_cert_is_used_without_the_flag_and_logs_nothing() {
+        let dir = cert_dir("noflag");
+        let from_config = write_cert_file(&dir, "etc.cert", 1000);
+        let text = format!("{BASE_CFG}cert={}\n", from_config.display());
+        let mut notices = Vec::new();
+        let c = Config::parse_with_cert(&text, None, &mut |m| notices.push(m)).unwrap();
+        assert_eq!(c.cert.unwrap().not_after, 1000);
+        assert_eq!(c.cert_path, Some(from_config));
+        assert!(notices.is_empty());
+    }
+
+    #[test]
+    fn cert_flag_without_a_config_cert_logs_nothing() {
+        let dir = cert_dir("nocfg");
+        let from_flag = write_cert_file(&dir, "state.cert", 2000);
+        let mut notices = Vec::new();
+        let c =
+            Config::parse_with_cert(BASE_CFG, Some(&from_flag), &mut |m| notices.push(m)).unwrap();
+        assert_eq!(c.cert_path, Some(from_flag));
+        assert!(notices.is_empty());
+    }
+
+    #[test]
+    fn cert_flag_overriding_an_inline_cert_logs_once_and_missing_file_errors() {
+        let dir = cert_dir("inline");
+        let from_flag = write_cert_file(&dir, "state.cert", 2000);
+        let mut bytes = Vec::new();
+        cert_with_not_after(1000).encode(&mut bytes);
+        let text = format!("{BASE_CFG}cert={}\n", hex_encode(&bytes));
+        let mut notices = Vec::new();
+        Config::parse_with_cert(&text, Some(&from_flag), &mut |m| notices.push(m)).unwrap();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("inline"));
+
+        let err =
+            Config::parse_with_cert(BASE_CFG, Some(&dir.join("absent")), &mut |_| {}).unwrap_err();
+        assert!(err.to_string().contains("failed to load cert"), "{err}");
+    }
+
+    #[test]
+    fn a_renewal_saves_to_the_flags_path_not_the_configs() {
+        let dir = cert_dir("save");
+        let from_config = write_cert_file(&dir, "etc.cert", 1000);
+        let from_flag = write_cert_file(&dir, "state.cert", 2000);
+        let text = format!("{BASE_CFG}cert={}\n", from_config.display());
+        let c = Config::parse_with_cert(&text, Some(&from_flag), &mut |_| {}).unwrap();
+        // `tunnel` hands `config.cert_path` to the manager, which saves there.
+        crate::peer_manager::save_cert(&c.cert_path.unwrap(), &cert_with_not_after(3000)).unwrap();
+        assert_eq!(load_cert_path(&from_flag).unwrap().not_after, 3000);
+        assert_eq!(load_cert_path(&from_config).unwrap().not_after, 1000);
     }
 }

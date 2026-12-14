@@ -38,6 +38,23 @@ in
       '';
     };
 
+    certFile = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "/var/lib/yip/node.cert";
+      description = ''
+        File holding this node's certificate, passed to yipd as `--cert`, which
+        overrides the config's `cert=`. A node that renews its certificate
+        online saves each renewal over this file, so it must be writable:
+        `/var/lib/yip` (the unit's `StateDirectory`) is, while a file from
+        `environment.etc` is a link into the read-only Nix store, where every
+        save fails and a restart loads the old certificate. Put the first
+        certificate there once (`yip-ca enroll --out /var/lib/yip/node.cert`).
+        The file must exist when yipd starts. With `null` (the default) the
+        config's `cert=` is used unchanged.
+      '';
+    };
+
     rendezvous = {
       enable = mkEnableOption "the yip rendezvous and relay server (yip-rendezvous)";
       extraArgs = mkOption {
@@ -84,7 +101,16 @@ in
         wantedBy = [ "multi-user.target" ];
         serviceConfig = {
           Type = "simple";
-          ExecStart = "${lib.getExe' cfg.package "yipd"} ${cfg.configFile}";
+          ExecStart = lib.escapeShellArgs (
+            [
+              (lib.getExe' cfg.package "yipd")
+              cfg.configFile
+            ]
+            ++ lib.optionals (cfg.certFile != null) [
+              "--cert"
+              cfg.certFile
+            ]
+          );
           Restart = "always";
           RestartSec = "3s";
 
@@ -123,6 +149,10 @@ in
           # ProtectSystem = "strict" leaves /etc/yip read-only; yipd saves a
           # renewed certificate over its cert= file there.
           ReadWritePaths = [ "/etc/yip" ];
+          # /var/lib/yip, writable: the place for a renewing node's certFile
+          # when /etc/yip comes from environment.etc (read-only store links).
+          StateDirectory = "yip";
+          StateDirectoryMode = "0700";
         };
       };
     })

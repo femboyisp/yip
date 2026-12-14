@@ -14,6 +14,7 @@ All notable changes to this project are documented here, following
   - Fixed a `tokio::select!` cancel-safety bug in `yip-ca serve`'s signer connection loop by splitting read and write halves.
 
 ### Added
+- **`yipd --cert <path>` and `services.yip.certFile` (`bin/yipd`, `nix`, #448).** `--cert` overrides the config's `cert=`: the certificate is loaded from, and every renewal saved to, that file (the config's `cert=` is not read; one startup line names both paths when the config set one). The NixOS module gains `services.yip.certFile` (default `null`: no flag, behaviour unchanged), passed as `--cert`, so a renewing NixOS node can keep its certificate in the writable `/var/lib/yip` (`StateDirectory=yip`, also added to `contrib/systemd/yipd.service`) instead of a read-only `environment.etc` link.
 - **Self-Hosted Coordination Service (`bin/yip-ctrl`, `crates/yip-proto`, `bin/yipd`, #370).**
   - New `bin/yip-ctrl` binary backed by a single-writer SQLite WAL store (`meshes`, `nodes`, `ip_leases`, `tickets`, `peer_visibility`, `revision_log`) and separate in-memory presence/heartbeats + `YipSig` Ed25519 request authentication with replay protection.
   - Monotonically revisioned, resumable per-node delta sync over HTTP/1.1 chunked NDJSON (`GET /v1/meshes/{id}/sync?since=<rev>`) with per-node peer-visibility filtering and dual-stack overlay IPAM (IPv4 `/32` pools + cryptographic or pooled IPv6 `/128`).
