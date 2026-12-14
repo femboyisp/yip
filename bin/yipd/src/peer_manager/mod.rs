@@ -3011,7 +3011,9 @@ impl PeerManager {
         let mut new_config = crate::config::Config::parse(&text)
             .map_err(|e| format!("failed to parse config file: {e}"))?;
         // Startup points the certificate at the controller state's `.cert`;
-        // the same here, or a node with no `cert=` is refused.
+        // the same here, or a node with no `cert=` is refused. The state is
+        // found from the path the node started with, as at startup.
+        new_config.config_path = self.config_path.clone();
         crate::ctrl_state::reapply(&mut new_config)
             .map_err(|e| format!("failed to read the controller enrolment: {e}"))?;
 

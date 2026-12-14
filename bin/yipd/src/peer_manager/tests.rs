@@ -6335,6 +6335,17 @@ fn tick_starts_a_renewal_at_70_percent_every_5_s() {
 /// `reload` of the same config must not call that a change (#459).
 #[test]
 fn reload_keeps_the_controller_states_cert_and_ca() {
+    reload_with_controller_state(true);
+}
+
+/// The same with no `control_state=`: the state is `<config>.ctrl`, found
+/// from the config path the node started with.
+#[test]
+fn reload_finds_the_controller_state_beside_the_config() {
+    reload_with_controller_state(false);
+}
+
+fn reload_with_controller_state(explicit_state: bool) {
     use ed25519_dalek::SigningKey;
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let ca = SigningKey::from_bytes(&[0x61; 32]);
@@ -6358,11 +6369,24 @@ fn reload_keeps_the_controller_states_cert_and_ca() {
         Some(membership),
         false,
     );
-    let dir = std::env::temp_dir().join(format!("yipd-reload-ctrl-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "yipd-reload-ctrl-{}-{explicit_state}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     #[cfg(unix)]
     std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    let state = dir.join("n.ctrl");
+    let conf = dir.join("yipd.conf");
+    let state = if explicit_state {
+        dir.join("n.ctrl")
+    } else {
+        dir.join("yipd.conf.ctrl")
+    };
+    let state_line = if explicit_state {
+        format!("control_state={}\n", state.display())
+    } else {
+        String::new()
+    };
     let ca_addr = "127.0.0.1:4443";
     crate::ctrl_state::save_identity(
         &state,
@@ -6385,16 +6409,15 @@ fn reload_keeps_the_controller_states_cert_and_ca() {
     pm.set_cert_path(Some(cert_file));
     pm.set_threshold_ca_server(Some(ca_addr.parse().unwrap()));
 
-    let conf = dir.join("yipd.conf");
+    pm.set_config_path(Some(conf.clone()));
     let text = format!(
         "local_private={}\nlocal_public={}\n\
          peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
          peer_endpoint=127.0.0.1:51820\nlisten=127.0.0.1:{}\ndevice=yip0\n\
-         control_url=https://ctrl.example\ncontrol_state={}\n",
+         control_url=https://ctrl.example\n{state_line}",
         hex(&local.private),
         hex(&local.public),
         pm.listen_port,
-        state.display()
     );
     std::fs::write(&conf, &text).unwrap();
     let ok = pm.reload_config(Some(conf.to_str().unwrap()));

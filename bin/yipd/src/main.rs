@@ -278,7 +278,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(out)?;
             writeln!(out, "Commands:")?;
-            writeln!(out, "  create [--name <NAME>] [--route-mode <MODE>] [--endpoint <EP>]  Generate new ticket")?;
+            writeln!(out, "  create [--name <NAME>] [--route-mode <MODE>] [--endpoint <EP>]  Generate new ticket (needs the admin role)")?;
             writeln!(out, "  show   <TICKET_OR_URI>                                          Display existing ticket")?;
             writeln!(out)?;
             writeln!(out, "Options:")?;
@@ -1759,7 +1759,8 @@ fn run() -> std::io::Result<()> {
         Some(name @ "--addr") => print_addr(name, args.next(), &mut out),
         Some(name @ "--node-id") => print_node_id(name, args.next(), &mut out),
         Some(arg) if arg.starts_with('-') => {
-            write_daemon_usage(&mut out)?;
+            // A closed stdout must not hide the real error below.
+            let _ = write_daemon_usage(&mut out);
             Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("unrecognized option: {arg}"),
@@ -1810,7 +1811,7 @@ fn run() -> std::io::Result<()> {
             tunnel::run(config)
         }
         None => {
-            write_daemon_usage(&mut out)?;
+            let _ = write_daemon_usage(&mut out);
             Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "no config file specified",

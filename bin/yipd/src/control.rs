@@ -1877,6 +1877,7 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
 /// Why a CLI helper failed: a message, or a write to the terminal that
 /// did, with its `io::ErrorKind` kept so a closed pipe can be told apart.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum CliError {
     Msg(String),
     Write(std::io::Error),

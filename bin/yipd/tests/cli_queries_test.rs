@@ -2924,3 +2924,22 @@ fn a_closed_stdout_exits_zero_quietly_whichever_command_writes() {
         assert_eq!(String::from_utf8(out.stderr).unwrap(), "", "{name}");
     }
 }
+
+#[test]
+fn a_closed_stdout_does_not_hide_an_unrecognized_option() {
+    // The usage goes to a closed stdout, but the error still reaches stderr.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_yipd"));
+    cmd.arg("--bogus");
+    let out = with_closed_stdout(cmd);
+    assert!(!out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "Error: Custom { kind: InvalidInput, error: \"unrecognized option: --bogus\" }\n"
+    );
+    let out = with_closed_stdout(Command::new(env!("CARGO_BIN_EXE_yipd")));
+    assert!(!out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "Error: Custom { kind: InvalidInput, error: \"no config file specified\" }\n"
+    );
+}
