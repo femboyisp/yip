@@ -18,13 +18,14 @@ use yip_proto::ctrl::{
     MAX_REPORTED_FAILURES,
 };
 
+use crate::clock::CtrlClock;
 use crate::http::{
     check_admin_auth, map_store_error, parse_since_query, write_error, write_json,
     write_no_content, CtrlServerState, HttpRequest,
 };
 use crate::relay_reconcile::MoveTimings;
 use crate::relay_store::FailureReport;
-use crate::store::{decode_hex_32, hex_encode, now_unix, random_hex, StoreError, StoreHandle};
+use crate::store::{decode_hex_32, hex_encode, random_hex, StoreError, StoreHandle};
 
 /// How often the reconciler runs without a nudge.
 pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
@@ -232,6 +233,11 @@ pub fn validate_timings(t: &MoveTimings, poll_hold: Duration) -> Result<(), Stri
 /// notified, until `shutdown` fires. Nudges coalesce: any number arriving
 /// during a pass lead to one more.
 ///
+/// Passes run on `clock` ([`CtrlClock::monotonic`] in production; the
+/// relay pull stamps acks with the same clock). Before anything else,
+/// persisted relay times are normalized
+/// ([`StoreHandle::normalize_relay_times`]).
+///
 /// No pass runs during the first `grace` after start (pass
 /// `timings.unhealthy_after_secs`): after a controller restart every
 /// relay's last pull looks old, and judging health before relays have had
@@ -239,6 +245,7 @@ pub fn validate_timings(t: &MoveTimings, poll_hold: Duration) -> Result<(), Stri
 /// during the grace are kept and run one pass when it ends.
 pub fn spawn_relay_reconciler(
     store: StoreHandle,
+    clock: CtrlClock,
     timings: MoveTimings,
     interval: Duration,
     grace: Duration,
@@ -246,6 +253,10 @@ pub fn spawn_relay_reconciler(
     mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        // Times persisted by an earlier run may sit across a clock step.
+        if let Err(e) = store.normalize_relay_times(clock.now(), timings).await {
+            eprintln!("yip-ctrl: normalizing relay times failed: {e}");
+        }
         if !grace.is_zero() {
             let end = tokio::time::sleep(grace);
             tokio::pin!(end);
@@ -277,7 +288,7 @@ pub fn spawn_relay_reconciler(
                 _ = tick.tick() => {}
                 () = nudge.notified() => {}
             }
-            match store.reconcile(now_unix(), timings).await {
+            match store.reconcile(clock.now(), timings).await {
                 Ok(report) if report.failed > 0 => {
                     eprintln!(
                         "yip-ctrl: relay reconcile skipped {} mesh(es) on errors",
@@ -654,7 +665,7 @@ pub(crate) async fn relay_roots(
             .ack_relay(
                 relay_id.clone(),
                 since,
-                now_unix(),
+                state.relay_clock.now(),
                 parse_failed_query(query),
             )
             .await

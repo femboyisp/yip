@@ -44,6 +44,7 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
             relay_hub: store.relay_hub().clone(),
             relay_nudge: Default::default(),
             relay_poll_hold: yip_ctrl::relay_http::RELAY_LONG_POLL_TIMEOUT,
+            relay_clock: Default::default(),
             store: store.clone(),
             admin_token: Arc::new("admin-secret".into()),
         };
@@ -179,6 +180,7 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
             relay_hub: store.relay_hub().clone(),
             relay_nudge: Default::default(),
             relay_poll_hold: yip_ctrl::relay_http::RELAY_LONG_POLL_TIMEOUT,
+            relay_clock: Default::default(),
             store: store.clone(),
             admin_token: Arc::new("admin-secret".into()),
         };

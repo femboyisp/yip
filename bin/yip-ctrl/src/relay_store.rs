@@ -78,6 +78,11 @@ pub(crate) enum RelayCmd {
         since: u64,
         reply: Reply<Option<u64>>,
     },
+    NormalizeTimes {
+        now: u64,
+        timings: crate::relay_reconcile::MoveTimings,
+        reply: Reply<()>,
+    },
 }
 
 impl StoreHandle {
@@ -210,6 +215,23 @@ impl StoreHandle {
     }
 }
 
+impl StoreHandle {
+    /// Clamp persisted relay times and restart move timers at `now`, once
+    /// at startup (see `relay_reconcile::op_normalize_relay_times`).
+    pub async fn normalize_relay_times(
+        &self,
+        now: u64,
+        timings: crate::relay_reconcile::MoveTimings,
+    ) -> Result<(), StoreError> {
+        self.relay_request(|reply| RelayCmd::NormalizeTimes {
+            now,
+            timings,
+            reply,
+        })
+        .await
+    }
+}
+
 pub(crate) fn dispatch(conn: &Connection, hub: &RelayHub, cmd: RelayCmd) {
     match cmd {
         RelayCmd::AddRelay { req, reply } => {
@@ -265,6 +287,15 @@ pub(crate) fn dispatch(conn: &Connection, hub: &RelayHub, cmd: RelayCmd) {
             reply,
         } => {
             let _ = reply.send(op_acked_since(conn, &relay_id, since, tag.as_deref()));
+        }
+        RelayCmd::NormalizeTimes {
+            now,
+            timings,
+            reply,
+        } => {
+            let _ = reply.send(crate::relay_reconcile::op_normalize_relay_times(
+                conn, now, timings,
+            ));
         }
         RelayCmd::RaiseManifestRev {
             relay_id,

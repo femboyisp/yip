@@ -11,8 +11,9 @@
 //! Deterministic: one fake millisecond clock drives the nodes, the relays and
 //! the reconciler, and datagrams travel through an in-memory network instead
 //! of UDP sockets. Wall-clock time is used only where the code under test
-//! reads it itself: registration records' sequence numbers and freshness,
-//! and the controller stamping a relay's pull.
+//! reads it itself: registration records' sequence numbers and freshness.
+//! The controller's relay clock (pull stamps and the reconciler) is the
+//! test's clock.
 
 use std::collections::VecDeque;
 use std::io::{Read as _, Write as _};
@@ -22,6 +23,7 @@ use std::time::Duration;
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use tokio::sync::watch;
+use yip_ctrl::clock::CtrlClock;
 use yip_ctrl::http::{serve_http, CtrlServerState, EnrollLimiter};
 use yip_ctrl::presence::PresenceHub;
 use yip_ctrl::relay_hub::RelayHub;
@@ -64,14 +66,13 @@ fn sa(s: &str) -> SocketAddr {
     s.parse().unwrap()
 }
 
-/// The timings the brief names; a relay counts as fresh for an hour, since
-/// the controller stamps pulls with the wall clock while the reconciler runs
-/// on the test's clock, which runs ahead of it.
+/// The timings the brief names, with the production health window: the
+/// controller stamps pulls with the same (test) clock the reconciler runs
+/// on (#454).
 fn timings() -> MoveTimings {
     MoveTimings {
         dwell_secs: 3,
         hydrate_timeout_secs: 5,
-        unhealthy_after_secs: 3_600,
         ..MoveTimings::default()
     }
 }
@@ -175,6 +176,8 @@ struct Ctrl {
     _shutdown: watch::Sender<bool>,
     /// Wall-clock seconds when the test clock read 0.
     base_secs: u64,
+    /// The controller's relay clock, set from the test clock.
+    clock: CtrlClock,
 }
 
 impl Ctrl {
@@ -185,7 +188,10 @@ impl Ctrl {
             .build()
             .unwrap();
         let key = SigningKey::from_bytes(&[0xC7; 32]);
+        let base_secs = now_unix();
+        let clock = CtrlClock::manual(base_secs);
         let (store, addr, shutdown) = rt.block_on(async {
+            let clock = clock.clone();
             let store = StoreHandle::open(
                 std::path::Path::new(":memory:"),
                 Arc::new(PresenceHub::new()),
@@ -206,6 +212,7 @@ impl Ctrl {
                 // An up-to-date relay is answered at once instead of held:
                 // the test paces the pulls.
                 relay_poll_hold: Duration::ZERO,
+                relay_clock: clock.clone(),
             };
             tokio::spawn(async move {
                 let _ = serve_http(listener, state, rx).await;
@@ -218,7 +225,8 @@ impl Ctrl {
             addr,
             key,
             _shutdown: shutdown,
-            base_secs: now_unix(),
+            base_secs,
+            clock,
         }
     }
 
@@ -364,6 +372,8 @@ struct SimRelay {
     blackholed: bool,
     /// `RelaySend`s that reached it.
     relay_sends: u64,
+    /// Does not pull from the controller (cut off from it).
+    silent: bool,
 }
 
 impl SimRelay {
@@ -387,6 +397,7 @@ impl SimRelay {
             reports: Vec::new(),
             blackholed: false,
             relay_sends: 0,
+            silent: false,
         }
     }
 
@@ -547,7 +558,8 @@ impl World {
     }
 
     fn pull_all(&mut self) {
-        for r in &mut self.relays {
+        self.ctrl.clock.set(self.ctrl_now());
+        for r in self.relays.iter_mut().filter(|r| !r.silent) {
             r.pull(&self.ctrl);
         }
     }
@@ -558,7 +570,7 @@ impl World {
         self.pull_all();
         let report = self
             .ctrl
-            .block(self.ctrl.store.reconcile(self.ctrl_now(), timings()))
+            .block(self.ctrl.store.reconcile(self.ctrl.clock.now(), timings()))
             .unwrap();
         assert_eq!(report.failed, 0, "reconcile errors: {report:?}");
         self.pull_all();
@@ -826,6 +838,37 @@ fn network_moves_between_two_relays_without_losing_reachability() {
     w.run_for(5_000);
     assert_eq!(w.relay(RELAY_A).relay_sends, sends_a);
     assert!(w.relay(RELAY_B).relay_sends > sends_b);
+    assert!(w.probes_flowing());
+}
+
+// ── the health gate ────────────────────────────────────────────────────────
+
+#[test]
+fn a_relay_that_stops_pulling_gets_no_new_slot_until_it_pulls_again() {
+    // #454: pulls are stamped on the reconciler's clock, so the 45 s
+    // health window holds in the harness too.
+    let ca = SigningKey::from_bytes(&[0xCA; 32]);
+    let mut w = World::new(&ca, Limits::default());
+    w.start_on_a();
+    w.relay_mut(RELAY_B).silent = true;
+    w.run_for((timings().unhealthy_after_secs + 5) * 1_000);
+
+    w.ctrl.pin(&w.mesh_id, &[RELAY_A, RELAY_B]);
+    w.run_for(20_000);
+    let m = w.ctrl.mesh_relays(&w.mesh_id);
+    assert_eq!(m.relays, vec![RELAY_A.to_string()], "{m:?}");
+    assert!(m.moving.is_none(), "{m:?}");
+    assert!(
+        m.note.as_deref().is_some_and(|n| n.contains(RELAY_B)),
+        "{:?}",
+        m.note
+    );
+
+    // It pulls again: fresh, and the pinned slot is filled.
+    w.relay_mut(RELAY_B).silent = false;
+    w.run_until(60_000, "relay B to join the mesh", |w| {
+        w.settled_on(&[RELAY_A, RELAY_B])
+    });
     assert!(w.probes_flowing());
 }
 

@@ -92,6 +92,7 @@ async fn start_ctrl_with(db_path: &std::path::Path, opts: Opts) -> Ctrl {
     if relay_key.is_some() {
         spawn_relay_reconciler(
             store.clone(),
+            Default::default(),
             MoveTimings::default(),
             Duration::from_secs(3_600),
             grace,
@@ -106,6 +107,7 @@ async fn start_ctrl_with(db_path: &std::path::Path, opts: Opts) -> Ctrl {
         relay_hub: store.relay_hub().clone(),
         relay_nudge: nudge,
         relay_poll_hold: hold,
+        relay_clock: Default::default(),
         store,
         admin_token: Arc::new(ADMIN_TOKEN.to_string()),
     };

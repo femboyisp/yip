@@ -256,7 +256,10 @@ from, and moves the minimum number of networks when a relay comes or goes.
   and is replaced in that slot unless the network is pinned. A relay whose
   failure report was truncated gets no new slots until a complete report.
   After a controller restart no pass runs for the first 45 s, so relays that
-  are still reconnecting are not judged.)*
+  are still reconnecting are not judged. All these durations run on a
+  monotonic clock in-process (#454); saved times are clamped at startup
+  (none in the future, holds at most one hold long) and moves in progress
+  restart their phase.)*
 - Primary: highest score. Secondary: highest score among relays with a
   different `region` **and** different `asn`; if none, different `region`
   or `asn`; if none, any other relay, with a warning in the log and the

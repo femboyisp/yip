@@ -854,6 +854,62 @@ pub(crate) fn published_relays(
     Ok(Some(out))
 }
 
+/// Make the persisted relay times sane for a controller that just started
+/// (#454). Times are kept as Unix seconds but measured in-process on a
+/// monotonic clock ([`crate::clock::CtrlClock`]); a wall-clock step while
+/// the controller was down cannot be told from real downtime, so:
+///
+/// - `last_seen` and any time in the future (the clock stepped back) are
+///   clamped to `now`; health is judged only after the startup grace anyway;
+/// - unhealthy and per-network holds end at most `unhealthy_hold_secs`
+///   from now;
+/// - every move in progress restarts its phase timer at `now`: a hydrate
+///   gets a whole timeout after the restart (relays are still
+///   reconnecting), and a dwell lasts at least its length again (longer is
+///   always safe).
+pub(crate) fn op_normalize_relay_times(
+    conn: &Connection,
+    now: u64,
+    t: MoveTimings,
+) -> Result<(), StoreError> {
+    let now_sql = now.min(i64::MAX as u64) as i64;
+    let hold_end = now
+        .saturating_add(t.unhealthy_hold_secs)
+        .min(i64::MAX as u64) as i64;
+    let tx = conn.unchecked_transaction().map_err(internal)?;
+    tx.execute(
+        "UPDATE relays SET last_seen = MIN(last_seen, ?1),
+             unhealthy_until = MIN(unhealthy_until, ?2)",
+        params![now_sql, hold_end],
+    )
+    .map_err(internal)?;
+    tx.execute(
+        "UPDATE relay_holds SET until = MIN(until, ?1)",
+        params![hold_end],
+    )
+    .map_err(internal)?;
+    let moves: Vec<(String, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT mesh_id, move_json FROM mesh_relays WHERE move_json IS NOT NULL")
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(internal)?;
+        rows.collect::<Result<_, _>>().map_err(internal)?
+    };
+    for (mesh_id, json) in moves {
+        // A corrupt move is the reconciler's to report; leave it.
+        let Ok(mut mv) = serde_json::from_str::<PersistedMove>(&json) else {
+            continue;
+        };
+        if mv.started != now {
+            mv.started = now;
+            save_move(&tx, &mesh_id, Some(&mv))?;
+        }
+    }
+    tx.commit().map_err(internal)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -994,6 +1050,75 @@ mod tests {
     /// The relay pulls but has applied nothing new.
     fn pull_stuck(c: &Connection, id: &str, since: u64, now: u64) {
         op_ack_relay(c, id, since, now).unwrap();
+    }
+
+    #[test]
+    fn a_restart_clamps_relay_times_and_restarts_move_timers() {
+        let f = fx();
+        let (m, net) = mesh(&f.c, 1);
+        relay(&f.c, "a", "eu", 1);
+        relay(&f.c, "b", "us", 2);
+        let now = 10_000u64;
+        // Written before a backward clock step: all in the future.
+        f.c.execute(
+            "UPDATE relays SET last_seen = ?1, unhealthy_until = ?2 WHERE id = 'a'",
+            params![now as i64 + 3_000, now as i64 + 9_000],
+        )
+        .unwrap();
+        f.c.execute(
+            "UPDATE relays SET last_seen = ?1, unhealthy_until = ?2 WHERE id = 'b'",
+            params![now as i64 - 20, now as i64 + 100],
+        )
+        .unwrap();
+        f.c.execute(
+            "INSERT INTO relay_holds (relay_id, network_id, until) VALUES ('a', ?1, ?2), ('b', ?1, ?3)",
+            params![net, now as i64 + 50_000, now as i64 + 10],
+        )
+        .unwrap();
+        let mv = PersistedMove {
+            step: Step::AddSlot { to: "b".into() },
+            phase: PHASE_HYDRATE.into(),
+            started: now - 5_000,
+            target_rev: 1,
+            prev: vec!["a".into()],
+            cleaned: false,
+        };
+        f.c.execute(
+            "INSERT OR REPLACE INTO mesh_relays (mesh_id, relays_json, move_json) VALUES (?1, '[\"a\"]', ?2)",
+            params![m, serde_json::to_string(&mv).unwrap()],
+        )
+        .unwrap();
+
+        op_normalize_relay_times(&f.c, now, T).unwrap();
+        let times = |id: &str| -> (i64, i64) {
+            f.c.query_row(
+                "SELECT last_seen, unhealthy_until FROM relays WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        let hold_end = (now + T.unhealthy_hold_secs) as i64;
+        assert_eq!(times("a"), (now as i64, hold_end), "clamped");
+        assert_eq!(times("b"), (now as i64 - 20, now as i64 + 100), "kept");
+        let holds: Vec<(String, i64)> = {
+            let mut stmt =
+                f.c.prepare("SELECT relay_id, until FROM relay_holds ORDER BY relay_id")
+                    .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(
+            holds,
+            vec![("a".into(), hold_end), ("b".into(), now as i64 + 10)]
+        );
+        let row = read_mesh(&f.c, &m).unwrap();
+        assert_eq!(row.mv.unwrap().started, now, "the hydrate timer restarts");
+        // So the hydrate does not time out on the first pass after it.
+        let r = tick(&f, now + 1, T);
+        assert_eq!(r.abandoned, 0);
     }
 
     fn relay_ids(c: &Connection) -> Vec<String> {
