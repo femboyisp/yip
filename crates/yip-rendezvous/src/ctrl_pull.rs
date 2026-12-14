@@ -1303,6 +1303,8 @@ mod tests {
             (4, Some("ab".repeat(16))),
             (4, None),
             (3, Some(t3.clone())),
+            // The base's tag, but another rev: the rev alone refuses it.
+            (3, Some(t4.clone())),
             (0, None),
         ] {
             assert!(
