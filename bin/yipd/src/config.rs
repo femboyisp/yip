@@ -1799,6 +1799,22 @@ impl Config {
                     "rendezvous_secondary needs UDP rendezvous entries",
                 ));
             }
+            // The same endpoint twice is one relay, not two: refuse it
+            // rather than register twice and fail over to itself.
+            let same = match (primary, secondary) {
+                (Rendezvous::Udp(a), Rendezvous::Udp(b)) => a == b,
+                (
+                    Rendezvous::HostUdp { host: a, port: pa },
+                    Rendezvous::HostUdp { host: b, port: pb },
+                ) => pa == pb && a.eq_ignore_ascii_case(b),
+                _ => false,
+            };
+            if same {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "rendezvous_secondary is the same relay as rendezvous",
+                ));
+            }
         }
 
         // A TLS or REALITY rendezvous dial is only as unobservable as the
@@ -2512,6 +2528,30 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
                 );
             }
         }
+    }
+
+    #[test]
+    fn secondary_equal_to_primary_is_an_error() {
+        for (a, b) in [
+            ("203.0.113.1:51821", "203.0.113.1:51821"),
+            ("relay.example.com:51821", "relay.example.com:51821"),
+            ("relay.example.com:51821", "Relay.Example.COM:51821"),
+            ("[2001:db8::1]:51821", "[2001:db8:0::1]:51821"),
+        ] {
+            let err = parse_secondary(&format!("rendezvous={a}\nrendezvous_secondary={b}\n"))
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{a} {b}");
+            assert!(
+                err.to_string()
+                    .contains("rendezvous_secondary is the same relay as rendezvous"),
+                "{a} {b}: {err}"
+            );
+        }
+        // Same host, another port: a different relay.
+        parse_secondary(
+            "rendezvous=relay.example.com:51821\nrendezvous_secondary=relay.example.com:51822\n",
+        )
+        .unwrap();
     }
 
     #[test]

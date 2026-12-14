@@ -642,7 +642,7 @@ Parameters governing NAT traversal, blind relays, and decentralized cryptographi
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
 | `rendezvous`<br/>*(TOML: `server`)* | String | *None* (Optional) | `IP:port`, `tls://...`, `reality://...` | Coordinator address. Supports plain UDP (`IP:port`), TLS relay (`tls://host:port`), and REALITY relay dial (`reality://...`). |
-| `rendezvous_secondary` | String | *None* (Optional) | UDP `IP:port` or `host:port` (never `tls://` / `reality://`) | A second relay for the same network. The node registers with, and looks peers up at, both relays, and fails over between them. Needs `rendezvous=`, and both must be UDP, or the config is refused. A restart applies a change (SIGHUP keeps the running relays). See [Relay Sharding](#relay-sharding-with-yip-ctrl-two-relays-per-network). |
+| `rendezvous_secondary` | String | *None* (Optional) | UDP `IP:port` or `host:port` (never `tls://` / `reality://`) | A second relay for the same network. The node registers with, and looks peers up at, both relays, and fails over between them. Needs `rendezvous=`, both must be UDP, and it must name a different endpoint, or the config is refused. A restart applies a change (SIGHUP keeps the running relays). See [Relay Sharding](#relay-sharding-with-yip-ctrl-two-relays-per-network). |
 | `ca_public` | String (Hex) | *None* (Repeatable) | 64 hex characters (32 bytes) | Trusted root CA Ed25519 public key(s). Used to verify membership certificates and the network root set. For a threshold CA, set to group verifying key from `dealer-gen`. |
 | `cert` | String (Path) | *None* | Filesystem path | Path to file containing this node's CA-signed membership certificate blob. |
 | `roots` | String (Path) | *None* | Filesystem path | Path to file containing the CA-signed root set. Verified against `ca_public` at boot. |
@@ -668,7 +668,7 @@ One `yip-rendezvous` relay cannot hold every network, and a single relay is a si
 
 | Directive | Default | What it does |
 | :--- | :--- | :--- |
-| `rendezvous_secondary` | *None* | The second relay, same syntax as a UDP `rendezvous=`. Refused without `rendezvous=`, or when either entry is `tls://` / `reality://`. A repeated `rendezvous=` still replaces the first one, so an existing config never silently becomes a two-relay config. |
+| `rendezvous_secondary` | *None* | The second relay, same syntax as a UDP `rendezvous=`. Refused without `rendezvous=`, when either entry is `tls://` / `reality://`, or when it names the same endpoint as `rendezvous=`. A repeated `rendezvous=` still replaces the first one, so an existing config never silently becomes a two-relay config. |
 
 - **Registration:** the node registers with every relay on its list. Each relay has its own refresh timer, 20 s with +/-20% uniform jitter (16 to 24 s), always on. When the list changes, a new relay is registered with at once, and a dropped relay is no longer refreshed (its entry expires after 60 s).
 - **Lookup:** sent to every relay; each peer remembers which relays answered "found". The first answer is used for hole punching at once; later answers only add to the set. Relayed data goes to a relay in the peer's set, the primary first, and moves to the other relay at once when the first goes down, with no new lookup.
