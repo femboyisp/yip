@@ -163,6 +163,9 @@ yip-ca enroll \
   --token "$TOKEN" \
   --out /etc/yip/node.cert
 ```
+On NixOS, write it to `/var/lib/yip/node.cert` instead (and point `cert=` there),
+after `install -d -m 0700 /var/lib/yip` if the service has not run yet: see section 5 for why a renewing node's certificate cannot live in `environment.etc`.
+
 `--client-key` is the node's certificate signing key (`ca_private=` from the
 node's own `yip-ca genkey`). The certificate carries exactly the token's
 address. Renewal needs no token: `yipd` (or `yip-ca enroll --renew
@@ -198,7 +201,8 @@ threshold_ca_server=198.51.100.10:4443
 When `threshold_ca_server` is present:
 - `yipd` checks its certificate every 5 s.
 - Once 70% of its lifetime has passed, `yipd` renews it with the coordinator on a thread of its own; the data plane keeps forwarding meanwhile. A renewal that fails (or takes over 30 s) is retried after 5 s, doubling to 5 min, with jitter, and each distinct error is logged once.
-- The connection to the CA is not authenticated, so `yipd` installs the new certificate only if it verifies against `ca_public` for this node's keys, keeps its tags, is newer than the current one and has not expired. It then saves it over the `cert=` file atomically (temporary file, fsync, rename, mode 0600); a symlinked `cert=` is written through to the file it names. `yipd` needs write access to that file and its directory: the shipped systemd unit and NixOS module allow `/etc/yip` (`ReadWritePaths`), so add any other directory the same way; if it cannot save, it keeps using the new certificate until it restarts and says why in `yipd cert status`. A certificate given inline (`cert=<hex>`) is not saved.
+- The connection to the CA is not authenticated, so `yipd` installs the new certificate only if it verifies against `ca_public` for this node's keys, keeps its tags, is newer than the current one and has not expired. It then saves it over the `cert=` file atomically (temporary file, fsync, rename, mode 0600); a symlinked `cert=` is written through to the file it names. `yipd` needs write access to that file and its directory: the shipped systemd unit and NixOS module allow `/etc/yip` (`ReadWritePaths`) and the state directory `/var/lib/yip` (`StateDirectory=yip`), so add any other directory the same way; if it cannot save, it keeps using the new certificate until it restarts and says why in `yipd cert status`. A certificate given inline (`cert=<hex>`) is not saved.
+- So `cert=` must be a writable file, not one a configuration manager owns. On NixOS, a `/etc/yip/node.cert` from `environment.etc` is a symlink into the read-only Nix store: every save fails, the renewed certificate is kept only in memory, and a restart loads the old one again. Use `cert=/var/lib/yip/node.cert` there, and put the first certificate in it once (`install -d -m 0700 /var/lib/yip`, then `yip-ca enroll --out /var/lib/yip/node.cert`).
 - With more than one shard (the default for a mesh node on a multi-core host), shard 0 renews.
 - Metrics: `yip_cert_not_after_seconds`, `yip_cert_renewals_total` and `yip_cert_renewal_failures_total`.
 
