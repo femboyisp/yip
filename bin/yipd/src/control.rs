@@ -1874,20 +1874,88 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
     }
 }
 
+/// Why a CLI helper failed: a message, or a write to the terminal that
+/// did, with its `io::ErrorKind` kept so a closed pipe can be told apart.
+#[derive(Debug)]
+pub enum CliError {
+    Msg(String),
+    Write(std::io::Error),
+}
+
+impl From<String> for CliError {
+    fn from(m: String) -> Self {
+        CliError::Msg(m)
+    }
+}
+
+impl From<&str> for CliError {
+    fn from(m: &str) -> Self {
+        CliError::Msg(m.to_string())
+    }
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CliError::Msg(m) => f.write_str(m),
+            CliError::Write(e) => write!(f, "cannot write output: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for CliError {}
+
+impl From<CliError> for String {
+    fn from(e: CliError) -> Self {
+        e.to_string()
+    }
+}
+
+/// A write that failed, as the `io::Error` payload made from
+/// [`CliError::Write`].
+#[derive(Debug)]
+struct WriteFailed(String);
+
+impl std::fmt::Display for WriteFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WriteFailed {}
+
+impl From<CliError> for std::io::Error {
+    fn from(e: CliError) -> Self {
+        match e {
+            CliError::Msg(m) => std::io::Error::other(m),
+            // The kind survives: a closed pipe is still `BrokenPipe`.
+            CliError::Write(w) => {
+                let kind = w.kind();
+                std::io::Error::new(kind, WriteFailed(format!("cannot write output: {w}")))
+            }
+        }
+    }
+}
+
+/// Whether `e` is a failed write to the terminal, see [`CliError::Write`].
+pub fn is_write_failure(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<WriteFailed>())
+}
+
 /// A CLI write's result as the CLI's error type: a closed stdout is an
 /// error, not a panic as with `println!`.
-fn wr(r: std::io::Result<()>) -> Result<(), String> {
-    r.map_err(|e| e.to_string())
+fn wr(r: std::io::Result<()>) -> Result<(), CliError> {
+    r.map_err(CliError::Write)
 }
 
 /// `resp` as `--json` prints it.
-fn print_json(resp: &ControlResponse, out: &mut dyn Write) -> Result<(), String> {
+fn print_json(resp: &ControlResponse, out: &mut dyn Write) -> Result<(), CliError> {
     let text = serde_json::to_string_pretty(resp).map_err(|e| e.to_string())?;
     wr(writeln!(out, "{text}"))
 }
 
 /// Query and display daemon status.
-pub fn run_cli_status(socket_path: &Path, json: bool) -> Result<(), String> {
+pub fn run_cli_status(socket_path: &Path, json: bool) -> Result<(), CliError> {
     show_status(
         &mut |cmd| client_query(socket_path, cmd),
         json,
@@ -1896,7 +1964,7 @@ pub fn run_cli_status(socket_path: &Path, json: bool) -> Result<(), String> {
 }
 
 /// [`run_cli_status`] with the daemon behind `query`, printing to `out`.
-pub fn show_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Result<(), String> {
+pub fn show_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Result<(), CliError> {
     let resp = query(ControlCmd::Status)?;
     if json {
         return print_json(&resp, out);
@@ -1906,7 +1974,7 @@ pub fn show_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Re
 }
 
 /// Query and display peer table.
-pub fn run_cli_peers(socket_path: &Path, json: bool) -> Result<(), String> {
+pub fn run_cli_peers(socket_path: &Path, json: bool) -> Result<(), CliError> {
     show_peers(
         &mut |cmd| client_query(socket_path, cmd),
         json,
@@ -1915,7 +1983,7 @@ pub fn run_cli_peers(socket_path: &Path, json: bool) -> Result<(), String> {
 }
 
 /// [`run_cli_peers`] with the daemon behind `query`, printing to `out`.
-pub fn show_peers(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Result<(), String> {
+pub fn show_peers(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Result<(), CliError> {
     let resp = query(ControlCmd::ListPeers)?;
     if json {
         return print_json(&resp, out);
@@ -1986,7 +2054,7 @@ pub fn show_peers(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
             }
             Ok(())
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
@@ -2002,7 +2070,7 @@ pub fn run_cli_ping(
     count: u32,
     timeout_ms: u64,
     json: bool,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     ping(
         &mut |cmd| client_query(socket_path, cmd),
         target,
@@ -2024,7 +2092,7 @@ pub fn ping(
     json: bool,
     out: &mut dyn Write,
     err: &mut dyn Write,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     let resp = query(ControlCmd::PingPeer {
         peer_node_id: target.to_string(),
         count,
@@ -2098,14 +2166,14 @@ pub fn ping(
         }
         ControlResponse::Err { error, .. } => {
             wr(writeln!(err, "\x1b[1;31m✗\x1b[0m Error: {error}"))?;
-            Err(error)
+            Err(error.into())
         }
         _ => Err("unexpected response format from daemon".into()),
     }
 }
 
 /// Trace the multi-hop path and segment latencies across the mesh (#187).
-pub fn run_cli_trace(socket_path: &Path, target: &str, json: bool) -> Result<(), String> {
+pub fn run_cli_trace(socket_path: &Path, target: &str, json: bool) -> Result<(), CliError> {
     trace(
         &mut |cmd| client_query(socket_path, cmd),
         target,
@@ -2123,7 +2191,7 @@ pub fn trace(
     json: bool,
     out: &mut dyn Write,
     err: &mut dyn Write,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     let resp = query(ControlCmd::TracePath {
         peer_node_id: target.to_string(),
     })?;
@@ -2176,7 +2244,7 @@ pub fn trace(
         }
         ControlResponse::Err { error, .. } => {
             wr(writeln!(err, "\x1b[1;31m✗\x1b[0m Error: {error}"))?;
-            Err(error)
+            Err(error.into())
         }
         _ => Err("unexpected response format from daemon".into()),
     }
@@ -2194,7 +2262,7 @@ pub fn run_cli_peer_add(
     endpoint: Option<&str>,
     transport: Option<&str>,
     alias: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     peer_add(
         &mut |cmd| client_query(socket_path, cmd),
         public_key,
@@ -2213,7 +2281,7 @@ pub fn peer_add(
     transport: Option<&str>,
     alias: Option<&str>,
     out: &mut dyn Write,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     let cmd = ControlCmd::AddPeer {
         public_key: public_key.into(),
         endpoint: endpoint.map(|s| s.into()),
@@ -2223,9 +2291,9 @@ pub fn peer_add(
     };
     match query(cmd)? {
         ControlResponse::Ack { message, .. } => {
-            writeln!(out, "\x1b[1;32m✓\x1b[0m {message}").map_err(|e| e.to_string())
+            writeln!(out, "\x1b[1;32m✓\x1b[0m {message}").map_err(CliError::Write)
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
@@ -2238,7 +2306,7 @@ pub fn run_cli_ticket_create(
     endpoint: Option<String>,
     no_qr: bool,
     json: bool,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     ticket_create(
         &mut |cmd| client_query(socket_path, cmd),
         name,
@@ -2260,7 +2328,7 @@ pub fn ticket_create(
     no_qr: bool,
     json: bool,
     out: &mut dyn Write,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     let resp = query(ControlCmd::CreateTicket {
         name,
         route_mode,
@@ -2282,7 +2350,7 @@ pub fn ticket_create(
             let qr = if no_qr { "" } else { qr_terminal.as_str() };
             wr(print_ticket(&ticket, &uri, qr, out))
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
@@ -2325,7 +2393,7 @@ fn print_ticket(
 }
 
 /// Inspect and display a ticket or URI.
-pub fn run_cli_ticket_show(raw_ticket: &str, no_qr: bool, json: bool) -> Result<(), String> {
+pub fn run_cli_ticket_show(raw_ticket: &str, no_qr: bool, json: bool) -> Result<(), CliError> {
     ticket_show(raw_ticket, no_qr, json, &mut std::io::stdout())
 }
 
@@ -2335,7 +2403,7 @@ pub fn ticket_show(
     no_qr: bool,
     json: bool,
     out: &mut dyn Write,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     let ticket = crate::ticket::NetworkTicket::parse(raw_ticket)?;
     if json {
         let text = serde_json::to_string_pretty(&ticket).map_err(|e| e.to_string())?;
@@ -2351,7 +2419,7 @@ pub fn ticket_show(
 }
 
 /// Query and display Reed-Solomon dynamic FEC status.
-pub fn run_cli_fec_status(socket_path: &Path, json: bool) -> Result<(), String> {
+pub fn run_cli_fec_status(socket_path: &Path, json: bool) -> Result<(), CliError> {
     fec_status(
         &mut |cmd| client_query(socket_path, cmd),
         json,
@@ -2360,11 +2428,11 @@ pub fn run_cli_fec_status(socket_path: &Path, json: bool) -> Result<(), String> 
 }
 
 /// [`run_cli_fec_status`] with the daemon behind `query`, printing to `out`.
-pub fn fec_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Result<(), String> {
+pub fn fec_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Result<(), CliError> {
     let resp = query(ControlCmd::GetFecStatus)?;
     if json {
         let text = serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?;
-        return writeln!(out, "{text}").map_err(|e| e.to_string());
+        return writeln!(out, "{text}").map_err(CliError::Write);
     }
     match resp {
         ControlResponse::FecStatus {
@@ -2414,9 +2482,9 @@ pub fn fec_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                     "  Loss Recovery Rate:  \x1b[1;38;5;48m{loss_recovery_rate_pct:.1}%\x1b[0m"
                 )
             };
-            print().map_err(|e| e.to_string())
+            print().map_err(CliError::Write)
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
@@ -2428,7 +2496,7 @@ pub fn run_cli_fec_set(
     redundancy_pct: Option<u8>,
     data_shards: Option<usize>,
     parity_shards: Option<usize>,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     fec_set(
         &mut |cmd| client_query(socket_path, cmd),
         preset,
@@ -2447,7 +2515,7 @@ pub fn fec_set(
     data_shards: Option<usize>,
     parity_shards: Option<usize>,
     out: &mut dyn Write,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     let resp = query(ControlCmd::SetFecConfig {
         preset,
         redundancy_pct,
@@ -2456,15 +2524,15 @@ pub fn fec_set(
     })?;
     match resp {
         ControlResponse::Ack { message, .. } => {
-            writeln!(out, "\x1b[1;32m✓\x1b[0m {message}").map_err(|e| e.to_string())
+            writeln!(out, "\x1b[1;32m✓\x1b[0m {message}").map_err(CliError::Write)
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
 
 /// Query and display DAITA traffic defense status.
-pub fn run_cli_daita_status(socket_path: &Path, json: bool) -> Result<(), String> {
+pub fn run_cli_daita_status(socket_path: &Path, json: bool) -> Result<(), CliError> {
     daita_status(
         &mut |cmd| client_query(socket_path, cmd),
         json,
@@ -2474,7 +2542,11 @@ pub fn run_cli_daita_status(socket_path: &Path, json: bool) -> Result<(), String
 
 /// [`run_cli_daita_status`] with the daemon behind `query`, printing to
 /// `out`.
-pub fn daita_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Result<(), String> {
+pub fn daita_status(
+    query: &mut Query<'_>,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
     let resp = query(ControlCmd::GetDaitaStatus)?;
     if json {
         return print_json(&resp, out);
@@ -2546,16 +2618,16 @@ pub fn daita_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> R
             };
             wr(print())
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
 
 /// A daemon's reply to a change: its `Ack` as a green tick, or its error.
-fn print_change(resp: ControlResponse, out: &mut dyn Write) -> Result<(), String> {
+fn print_change(resp: ControlResponse, out: &mut dyn Write) -> Result<(), CliError> {
     match resp {
         ControlResponse::Ack { message, .. } => wr(writeln!(out, "\x1b[1;32m✓\x1b[0m {message}")),
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
@@ -2568,7 +2640,7 @@ pub fn run_cli_daita_set(
     cover_interval_ms: Option<u64>,
     cover_burst_max: Option<u64>,
     jitter_max_ms: Option<u64>,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     daita_set(
         &mut |cmd| client_query(socket_path, cmd),
         preset,
@@ -2589,7 +2661,7 @@ pub fn daita_set(
     cover_burst_max: Option<u64>,
     jitter_max_ms: Option<u64>,
     out: &mut dyn Write,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     let resp = query(ControlCmd::SetDaitaConfig {
         preset,
         buckets,
@@ -2601,7 +2673,7 @@ pub fn daita_set(
 }
 
 /// Query and display the live mesh overlay routing table (#183).
-pub fn run_cli_routes(socket_path: &Path, json: bool) -> Result<(), String> {
+pub fn run_cli_routes(socket_path: &Path, json: bool) -> Result<(), CliError> {
     show_routes(
         &mut |cmd| client_query(socket_path, cmd),
         json,
@@ -2610,7 +2682,7 @@ pub fn run_cli_routes(socket_path: &Path, json: bool) -> Result<(), String> {
 }
 
 /// [`run_cli_routes`] with the daemon behind `query`, printing to `out`.
-pub fn show_routes(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Result<(), String> {
+pub fn show_routes(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Result<(), CliError> {
     let resp = query(ControlCmd::GetRoutes)?;
     if json {
         return print_json(&resp, out);
@@ -2651,13 +2723,13 @@ pub fn show_routes(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Re
             };
             wr(print())
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
 
 /// Query and display the projected mesh topology graph (#183).
-pub fn run_cli_topology(socket_path: &Path, json: bool) -> Result<(), String> {
+pub fn run_cli_topology(socket_path: &Path, json: bool) -> Result<(), CliError> {
     show_topology(
         &mut |cmd| client_query(socket_path, cmd),
         json,
@@ -2666,7 +2738,11 @@ pub fn run_cli_topology(socket_path: &Path, json: bool) -> Result<(), String> {
 }
 
 /// [`run_cli_topology`] with the daemon behind `query`, printing to `out`.
-pub fn show_topology(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Result<(), String> {
+pub fn show_topology(
+    query: &mut Query<'_>,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
     let resp = query(ControlCmd::GetTopology)?;
     if json {
         return print_json(&resp, out);
@@ -2722,13 +2798,13 @@ pub fn show_topology(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> 
             };
             wr(print())
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
 
 /// Query and display split-tunnel route and application bypass status (#184).
-pub fn run_cli_split_status(socket_path: &Path, json: bool) -> Result<(), String> {
+pub fn run_cli_split_status(socket_path: &Path, json: bool) -> Result<(), CliError> {
     split_status(
         &mut |cmd| client_query(socket_path, cmd),
         json,
@@ -2738,7 +2814,11 @@ pub fn run_cli_split_status(socket_path: &Path, json: bool) -> Result<(), String
 
 /// [`run_cli_split_status`] with the daemon behind `query`, printing to
 /// `out`.
-pub fn split_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Result<(), String> {
+pub fn split_status(
+    query: &mut Query<'_>,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
     let resp = query(ControlCmd::GetSplitTunnelStatus)?;
     if json {
         return print_json(&resp, out);
@@ -2813,7 +2893,7 @@ pub fn split_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> R
             };
             wr(print())
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
@@ -2826,7 +2906,7 @@ pub fn run_cli_split_set(
     cidrs: Option<Vec<String>>,
     domains: Option<Vec<String>>,
     apps: Option<Vec<String>>,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     split_set(
         &mut |cmd| client_query(socket_path, cmd),
         enabled,
@@ -2847,7 +2927,7 @@ pub fn split_set(
     domains: Option<Vec<String>>,
     apps: Option<Vec<String>>,
     out: &mut dyn Write,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     let resp = query(ControlCmd::SetSplitTunnelConfig {
         enabled,
         mode,
@@ -2859,7 +2939,7 @@ pub fn split_set(
 }
 
 /// Query and display telemetry metrics.
-pub fn run_cli_metrics(socket_path: &Path, json: bool) -> Result<(), String> {
+pub fn run_cli_metrics(socket_path: &Path, json: bool) -> Result<(), CliError> {
     show_metrics(
         &mut |cmd| client_query(socket_path, cmd),
         json,
@@ -2868,7 +2948,11 @@ pub fn run_cli_metrics(socket_path: &Path, json: bool) -> Result<(), String> {
 }
 
 /// [`run_cli_metrics`] with the daemon behind `query`, printing to `out`.
-pub fn show_metrics(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Result<(), String> {
+pub fn show_metrics(
+    query: &mut Query<'_>,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
     let resp = query(ControlCmd::GetMetrics { peer: None })?;
     match resp {
         ControlResponse::Metrics {
@@ -2888,16 +2972,16 @@ pub fn show_metrics(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> R
                 wr(writeln!(out, "{prometheus}"))
             }
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
 
 /// `--json` output of a reply whose error is also the command's error.
-fn print_json_or_err(resp: ControlResponse, out: &mut dyn Write) -> Result<(), String> {
+fn print_json_or_err(resp: ControlResponse, out: &mut dyn Write) -> Result<(), CliError> {
     print_json(&resp, out)?;
     match resp {
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Ok(()),
     }
 }
@@ -2907,7 +2991,7 @@ pub fn run_cli_crypto_status(
     socket_path: &Path,
     target: Option<&str>,
     json: bool,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     crypto_status(
         &mut |cmd| client_query(socket_path, cmd),
         target,
@@ -2923,7 +3007,7 @@ pub fn crypto_status(
     target: Option<&str>,
     json: bool,
     out: &mut dyn Write,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     let resp = query(ControlCmd::GetCryptoStatus {
         peer: target.map(|s| s.to_string()),
     })?;
@@ -2994,13 +3078,13 @@ pub fn crypto_status(
             };
             wr(print())
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
 
 /// Trigger on-demand session rekeying for a target peer (#185).
-pub fn run_cli_trigger_rekey(socket_path: &Path, target: &str, json: bool) -> Result<(), String> {
+pub fn run_cli_trigger_rekey(socket_path: &Path, target: &str, json: bool) -> Result<(), CliError> {
     trigger_rekey(
         &mut |cmd| client_query(socket_path, cmd),
         target,
@@ -3016,7 +3100,7 @@ pub fn trigger_rekey(
     target: &str,
     json: bool,
     out: &mut dyn Write,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     let resp = query(ControlCmd::TriggerRekey {
         peer: target.to_string(),
     })?;
@@ -3027,7 +3111,7 @@ pub fn trigger_rekey(
 }
 
 /// Query live eBPF XDP zero-copy packet telemetry and driver status (#186).
-pub fn run_cli_xdp_status(socket_path: &Path, json: bool) -> Result<(), String> {
+pub fn run_cli_xdp_status(socket_path: &Path, json: bool) -> Result<(), CliError> {
     xdp_status(
         &mut |cmd| client_query(socket_path, cmd),
         json,
@@ -3036,7 +3120,7 @@ pub fn run_cli_xdp_status(socket_path: &Path, json: bool) -> Result<(), String> 
 }
 
 /// [`run_cli_xdp_status`] with the daemon behind `query`, printing to `out`.
-pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Result<(), String> {
+pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Result<(), CliError> {
     let resp = query(ControlCmd::GetXdpStatus)?;
     if json {
         return print_json_or_err(resp, out);
@@ -3137,13 +3221,13 @@ pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
             };
             wr(print())
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
 
 /// Set or update eBPF XDP hardware offload and attachment mode (#186).
-pub fn run_cli_xdp_set(socket_path: &Path, mode: &str, json: bool) -> Result<(), String> {
+pub fn run_cli_xdp_set(socket_path: &Path, mode: &str, json: bool) -> Result<(), CliError> {
     xdp_set(
         &mut |cmd| client_query(socket_path, cmd),
         mode,
@@ -3158,7 +3242,7 @@ pub fn xdp_set(
     mode: &str,
     json: bool,
     out: &mut dyn Write,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     let resp = query(ControlCmd::SetXdpMode {
         mode: mode.to_string(),
     })?;
@@ -3306,7 +3390,7 @@ pub fn render_top_dashboard(
 }
 
 /// Run real-time ANSI terminal top dashboard.
-pub fn run_cli_top(socket_path: &Path, interval_ms: u64) -> Result<(), String> {
+pub fn run_cli_top(socket_path: &Path, interval_ms: u64) -> Result<(), CliError> {
     top(
         &mut |cmd| client_query(socket_path, cmd),
         interval_ms,
@@ -3327,7 +3411,7 @@ pub fn top(
     interval_ms: u64,
     out: &mut dyn Write,
     pause: &mut dyn FnMut(Duration) -> bool,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     let result = top_frames(query, interval_ms, out, pause);
     let _ = writeln!(out, "\x1b[?25h\x1b[0m");
     let _ = out.flush();
@@ -5382,10 +5466,10 @@ mod tests {
         let path = Path::new(&sock_path);
 
         let err = run_cli_metrics(path, false).unwrap_err();
-        assert_eq!(err, "internal daemon error");
+        assert_eq!(err.to_string(), "internal daemon error");
 
         let err_json = run_cli_metrics(path, true).unwrap_err();
-        assert_eq!(err_json, "internal daemon error");
+        assert_eq!(err_json.to_string(), "internal daemon error");
 
         running.store(false, Ordering::Relaxed);
         let _ = srv.join();
@@ -5539,16 +5623,16 @@ mod tests {
         let path = Path::new(&sock_path);
 
         let err_status = run_cli_crypto_status(path, None, false).unwrap_err();
-        assert_eq!(err_status, "internal daemon error");
+        assert_eq!(err_status.to_string(), "internal daemon error");
 
         let err_status_json = run_cli_crypto_status(path, None, true).unwrap_err();
-        assert_eq!(err_status_json, "internal daemon error");
+        assert_eq!(err_status_json.to_string(), "internal daemon error");
 
         let err_rekey = run_cli_trigger_rekey(path, "peer1", false).unwrap_err();
-        assert_eq!(err_rekey, "internal daemon error");
+        assert_eq!(err_rekey.to_string(), "internal daemon error");
 
         let err_rekey_json = run_cli_trigger_rekey(path, "peer1", true).unwrap_err();
-        assert_eq!(err_rekey_json, "internal daemon error");
+        assert_eq!(err_rekey_json.to_string(), "internal daemon error");
 
         running.store(false, Ordering::Relaxed);
         let _ = srv.join();
