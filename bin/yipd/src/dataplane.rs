@@ -944,6 +944,7 @@ impl DataPlane {
                 self.consecutive_blackhole_intervals = 0;
                 self.rtt.reset();
                 self.detector.set_retry_ms(NACK_RETRY_DEFAULT_MS);
+                self.detector.set_round_trip(None, None);
             }
             self.peer_addr = addr;
         }
@@ -2731,13 +2732,18 @@ impl DataPlane {
         counter % stride == self.session.send_counter() % stride
     }
 
-    /// Take a round-trip sample, then retune the NACK retry timer and whether
-    /// to protect bulk traffic ahead of loss.
+    /// Take a round-trip sample, then retune the NACK retry timer, the loss
+    /// detector's reordering grace and whether to protect bulk traffic ahead
+    /// of loss.
     fn on_feedback_rtt(&mut self, high_counter: u64, now_ms: u64) {
         self.rtt.on_feedback(high_counter, now_ms);
         if let Some(upper) = self.rtt.upper_ms() {
             self.detector.set_retry_ms(upper.max(NACK_RETRY_MIN_MS));
         }
+        // Tells a reordered packet from a repair, so the detector can widen
+        // its grace instead of NACKing packets that were only overtaken.
+        self.detector
+            .set_round_trip(self.rtt.min_ms(), self.rtt.srtt_ms());
         let long_path = self.rtt.min_ms().is_some_and(|m| m >= PROACTIVE_MIN_RTT_MS);
         self.transport
             .set_proactive(long_path && self.rtt.has_headroom());
