@@ -2398,6 +2398,9 @@ mod tests {
         assert_eq!(t.found, 0b11, "exactly REG_TTL_MS old: kept");
         t.age(1_001 + REG_TTL_MS);
         assert_eq!(t.found, 0b10, "older: gone");
+        // Slot 1 ages out too, one millisecond later.
+        t.age(1_002 + REG_TTL_MS);
+        assert_eq!(t.found, 0, "slot 1 ages out as well");
         // A slot whose bit is not set is left alone, its rx_slot included.
         let mut t = RelayTrack::default();
         t.confirm(0, 10_000_000);
