@@ -396,7 +396,9 @@ impl SimRelay {
 
     /// One pull, as `Puller::pull_once` makes it: fetch (reporting
     /// failures), verify against the saved rev, write the roots directory,
-    /// apply in-process, save the rev.
+    /// apply in-process, save the rev. These scenarios never replay, so a
+    /// refused manifest fails the test here instead of taking
+    /// [`PullState::refused_replay`].
     fn pull(&mut self, ctrl: &Ctrl) {
         let failed = self.state.next_failed_query();
         if !failed.is_empty() {

@@ -593,7 +593,8 @@ pub struct ServerChanges {
 /// Per pull: [`next_failed_query`](Self::next_failed_query) for the request,
 /// then (after [`verify_manifest`] and [`apply_manifest`])
 /// [`apply`](Self::apply) to the server, then, once the rev is saved,
-/// [`set_since`](Self::set_since).
+/// [`set_since`](Self::set_since); on a refused replay,
+/// [`refused_replay`](Self::refused_replay).
 #[derive(Debug, Default)]
 pub struct PullState {
     /// The rev to ask from: 0 after every start, then the last applied rev.
@@ -618,6 +619,16 @@ impl PullState {
     /// Ask from `rev` next: call once it has been applied and saved.
     pub fn set_since(&mut self, rev: u64) {
         self.since = rev;
+    }
+
+    /// A manifest was refused as a replay ([`PullError::Replay`]): ask for
+    /// full snapshots (`since=0`) until one applies. A `since` at the saved
+    /// rev would count as an ack once a restored controller's rev caught
+    /// up, and it would then send only its rows after that rev, silently
+    /// losing its earlier changes; a `since=0` request never acks, and the
+    /// first full snapshot at or past the saved rev applies whole.
+    pub fn refused_replay(&mut self) {
+        self.since = 0;
     }
 
     /// The networks currently reported as failed, and why.

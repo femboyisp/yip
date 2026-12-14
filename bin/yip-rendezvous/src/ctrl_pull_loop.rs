@@ -708,13 +708,7 @@ impl Puller {
         let (rev, have, applied, listed) = match verdict {
             Ok(v) => v,
             Err(Refusal::Replay(e)) => {
-                // Ask for full snapshots from now on: a `since` at the saved
-                // rev would count as an ack once a restored controller's rev
-                // catches up, and it would send only its rows after that rev,
-                // silently losing its earlier changes. A `since=0` request
-                // never acks, and the first full snapshot at or past the
-                // saved rev applies whole.
-                self.state.set_since(0);
+                self.state.refused_replay();
                 return Err(e);
             }
             Err(Refusal::Other(e)) => return Err(e),
@@ -1297,10 +1291,13 @@ mod tests {
         // A refused replay asks for a full snapshot next, never `since=9`:
         // the restored controller would count that as an ack and send only
         // its rows after 9, losing its earlier changes.
-        for _ in 0..2 {
+        for sent in [9, 0] {
             let err = p.pull_once().await.unwrap_err();
             assert!(err.contains("already applied rev 9"), "{err}");
-            heads.recv().await.unwrap();
+            assert_eq!(
+                request_line(&heads.recv().await.unwrap()),
+                format!("GET /v1/relays/roots?since={sent} HTTP/1.1")
+            );
             assert_eq!(p.since(), 0);
             assert_eq!(ctrl_pull::load_rev(&dir, RELAY), 9);
         }
