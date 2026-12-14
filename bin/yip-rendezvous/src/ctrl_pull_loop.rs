@@ -1,11 +1,14 @@
 //! Pull this relay's roots from `yip-ctrl` (#386).
 //!
-//! [`Puller::run`] long-polls `GET /v1/relays/roots?since=N` (bearer token;
-//! the controller holds a request up to 15 s and answers at once when the
-//! relay is behind or `since == 0`). Each answer is verified
+//! [`Puller::run`] long-polls `GET /v1/relays/roots?since=N&tag=T` (bearer
+//! token; the controller holds a request up to 15 s and answers at once
+//! when the relay is behind or `since == 0`). `T` is the tag the controller
+//! drew for rev `N`: a controller restored from a backup never drew it, so
+//! it answers with a full snapshot instead of taking `N` as an
+//! acknowledgement of its own rev `N`. Each answer is verified
 //! ([`ctrl_pull::verify_manifest`], against the rev saved on disk), written
 //! to the roots directory ([`ctrl_pull::apply_manifest`]), applied to the
-//! running server, and only then is its rev saved. The first request after
+//! running server, and only then are its rev and tag saved. The first request after
 //! every start asks from 0, so a restarted relay always gets a full snapshot.
 //!
 //! Networks the relay refused (pin conflict, bad chain) or could not load
@@ -606,10 +609,10 @@ impl Puller {
         }
     }
 
-    /// Fetch the manifest after `since`; `failed` is the query suffix
-    /// reporting failures ([`Puller::next_failed_query`]).
-    async fn fetch(&self, failed: &str) -> Result<SignedRelayManifest, String> {
-        tokio::time::timeout(self.request_deadline, self.fetch_inner(failed))
+    /// Fetch the manifest after `since`; `query` is the request's query
+    /// string ([`PullState::query`]: `since`, its tag, the failure report).
+    async fn fetch(&self, query: &str) -> Result<SignedRelayManifest, String> {
+        tokio::time::timeout(self.request_deadline, self.fetch_inner(query))
             .await
             .map_err(|_| {
                 format!(
@@ -619,15 +622,14 @@ impl Puller {
             })?
     }
 
-    async fn fetch_inner(&self, failed: &str) -> Result<SignedRelayManifest, String> {
+    async fn fetch_inner(&self, query: &str) -> Result<SignedRelayManifest, String> {
         let t = &self.target;
         let request = format!(
-            "GET {}/v1/relays/roots?since={}{} HTTP/1.1\r\nHost: {}\r\n\
+            "GET {}/v1/relays/roots?{} HTTP/1.1\r\nHost: {}\r\n\
              Authorization: Bearer {}\r\nAccept: application/json\r\n\
              Connection: close\r\n\r\n",
             t.url.base_path,
-            self.state.since(),
-            failed,
+            query,
             t.url.host_header(),
             t.token
         );
@@ -667,15 +669,15 @@ impl Puller {
     /// a refused replay, after which requests ask from 0 (full snapshots)
     /// until one applies.
     pub(crate) async fn pull_once(&mut self) -> Result<(), String> {
-        let failed = self.state.next_failed_query();
-        let signed = self.fetch(&failed).await?;
+        let query = self.state.query();
+        let signed = self.fetch(&query).await?;
         let gate = Arc::clone(&self.gate);
         let _gate = gate.lock().await;
         let dir = self.target.roots_dir.clone();
         let relay_id = self.target.relay_id.clone();
         let ctrl_pub = self.target.ctrl_pub;
         let verdict = tokio::task::spawn_blocking(move || {
-            let have = ctrl_pull::load_rev(&dir, &relay_id);
+            let (have, have_tag) = ctrl_pull::load_saved(&dir, &relay_id);
             let m = ctrl_pull::verify_manifest(&signed, &ctrl_pub, &relay_id, have).map_err(
                 |e| match e {
                     PullError::Replay { got, have } => Refusal::Replay(format!(
@@ -701,11 +703,12 @@ impl Puller {
                     .filter_map(|e| parse_id(&e.network_id))
                     .collect()
             });
-            Ok::<_, Refusal>((m.rev, have, applied, listed))
+            let saved = (have, have_tag);
+            Ok::<_, Refusal>((m.rev, ctrl_pull::manifest_tag(m), saved, applied, listed))
         })
         .await
         .map_err(|e| format!("manifest apply task failed: {e}"))?;
-        let (rev, have, applied, listed) = match verdict {
+        let (rev, tag, saved, applied, listed) = match verdict {
             Ok(v) => v,
             Err(Refusal::Replay(e)) => {
                 self.state.refused_replay();
@@ -716,15 +719,20 @@ impl Puller {
 
         self.apply_in_process(&applied, listed.as_ref()).await;
 
-        if rev != have {
+        // An equal rev with a new tag is a restored controller's revision
+        // (a full snapshot): save the tag even though the rev is unchanged.
+        if (rev, &tag) != (saved.0, &saved.1) {
             let dir = self.target.roots_dir.clone();
             let relay_id = self.target.relay_id.clone();
-            tokio::task::spawn_blocking(move || ctrl_pull::save_rev(&dir, &relay_id, rev))
-                .await
-                .map_err(|e| format!("rev save task failed: {e}"))?
-                .map_err(|e| format!("saving rev {rev}: {e}"))?;
+            let save_tag = tag.clone();
+            tokio::task::spawn_blocking(move || {
+                ctrl_pull::save_rev(&dir, &relay_id, rev, save_tag.as_deref())
+            })
+            .await
+            .map_err(|e| format!("rev save task failed: {e}"))?
+            .map_err(|e| format!("saving rev {rev}: {e}"))?;
         }
-        self.state.set_since(rev);
+        self.state.set_since(rev, tag);
         Ok(())
     }
 
@@ -858,10 +866,21 @@ mod tests {
         upserts: Vec<RootsEntry>,
         removals: Vec<String>,
     ) -> String {
+        signed_manifest_tagged(ctrl, rev, &tag_of(rev), full, upserts, removals)
+    }
+
+    fn signed_manifest_tagged(
+        ctrl: &SigningKey,
+        rev: u64,
+        tag: &str,
+        full: bool,
+        upserts: Vec<RootsEntry>,
+        removals: Vec<String>,
+    ) -> String {
         let m = RelayManifest {
             relay_id: RELAY.into(),
             rev,
-            rev_tag: tag_of(rev),
+            rev_tag: tag.into(),
             full_snapshot: full,
             upserts,
             removals,
@@ -1258,7 +1277,7 @@ mod tests {
     async fn a_replay_names_the_ctrl_rev_remedy() {
         let dir = temp_dir("replay");
         let ctrl = key(1);
-        ctrl_pull::save_rev(&dir, RELAY, 9).unwrap();
+        ctrl_pull::save_rev(&dir, RELAY, 9, None).unwrap();
         let (port, _heads) =
             fake_ctrl(vec![http_ok(&signed_manifest(&ctrl, 4, true, Vec::new()))]).await;
         let server = new_server();
@@ -1301,7 +1320,7 @@ mod tests {
         // A refused replay asks for a full snapshot next, never `since=9`:
         // the restored controller would count that as an ack and send only
         // its rows after 9, losing its earlier changes.
-        for sent in [9, 0] {
+        for sent in [format!("9&tag={}", tag_of(9)), "0".to_string()] {
             let err = p.pull_once().await.unwrap_err();
             assert!(err.contains("already applied rev 9"), "{err}");
             assert_eq!(
@@ -1324,6 +1343,69 @@ mod tests {
             "the full snapshot drops what the restored controller lost"
         );
         drop(srv);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A controller restored from a backup whose rev for this relay is
+    /// back at exactly the relay's rev, on another timeline: its tag for
+    /// that rev differs, so it answered `since=9&tag=A` with a full
+    /// snapshot at rev 9. The equal rev is accepted (a re-delivery), applies
+    /// whole, and its tag is saved and sent from then on.
+    #[tokio::test]
+    async fn a_full_snapshot_at_the_same_rev_with_a_new_tag_is_saved() {
+        let dir = temp_dir("retag");
+        let ctrl = key(1);
+        let ca = key(2);
+        let (old_net, new_net) = ([0x31u8; 16], [0x32u8; 16]);
+        let old = entry(&old_net, &[signed_set(&ca, 1, &[pk(&ca)])]);
+        let new = entry(&new_net, &[signed_set(&ca, 1, &[pk(&ca)])]);
+        let restored_tag = "ffeeddccbbaa99887766554433221100";
+        let (port, mut heads) = fake_ctrl(vec![
+            http_ok(&signed_manifest(&ctrl, 9, true, vec![old])),
+            http_ok(&signed_manifest_tagged(
+                &ctrl,
+                9,
+                restored_tag,
+                true,
+                vec![new],
+                Vec::new(),
+            )),
+            http_ok(&signed_manifest_tagged(
+                &ctrl,
+                9,
+                restored_tag,
+                false,
+                Vec::new(),
+                Vec::new(),
+            )),
+        ])
+        .await;
+        let server = new_server();
+        let mut p = puller(port, &dir, &ctrl, &server);
+        p.pull_once().await.unwrap();
+        heads.recv().await.unwrap();
+        assert_eq!(ctrl_pull::load_saved(&dir, RELAY), (9, Some(tag_of(9))));
+
+        p.pull_once().await.unwrap();
+        assert_eq!(
+            request_line(&heads.recv().await.unwrap()),
+            format!("GET /v1/relays/roots?since=9&tag={} HTTP/1.1", tag_of(9))
+        );
+        assert_eq!(
+            ctrl_pull::load_saved(&dir, RELAY),
+            (9, Some(restored_tag.to_string())),
+            "the new tag is saved although the rev did not change"
+        );
+        {
+            let srv = server.lock().await;
+            assert!(srv.network_roots(&new_net).is_some());
+            assert!(srv.network_roots(&old_net).is_none());
+        }
+        p.pull_once().await.unwrap();
+        assert_eq!(
+            request_line(&heads.recv().await.unwrap()),
+            format!("GET /v1/relays/roots?since=9&tag={restored_tag} HTTP/1.1")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1433,7 +1515,7 @@ mod tests {
         let dir = temp_dir("first");
         let ctrl = key(1);
         // A previous run applied rev 5; this start still asks from 0.
-        ctrl_pull::save_rev(&dir, RELAY, 5).unwrap();
+        ctrl_pull::save_rev(&dir, RELAY, 5, None).unwrap();
         let (port, mut heads) = fake_ctrl(vec![
             http_ok(&signed_manifest(&ctrl, 7, true, Vec::new())),
             http_ok(&signed_manifest(&ctrl, 7, false, Vec::new())),
@@ -1458,7 +1540,10 @@ mod tests {
         // Afterwards it asks from the applied rev.
         p.pull_once().await.unwrap();
         let head = heads.recv().await.unwrap();
-        assert_eq!(request_line(&head), "GET /v1/relays/roots?since=7 HTTP/1.1");
+        assert_eq!(
+            request_line(&head),
+            format!("GET /v1/relays/roots?since=7&tag={} HTTP/1.1", tag_of(7))
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1489,7 +1574,7 @@ mod tests {
         assert!(p.pull_once().await.is_err());
         assert_eq!(
             request_line(&heads.recv().await.unwrap()),
-            "GET /v1/relays/roots?since=3 HTTP/1.1"
+            format!("GET /v1/relays/roots?since=3&tag={} HTTP/1.1", tag_of(3))
         );
         assert_eq!((p.since(), ctrl_pull::load_rev(&dir, RELAY)), (3, 3));
 
@@ -1498,7 +1583,7 @@ mod tests {
         p.pull_once().await.unwrap();
         assert_eq!(
             request_line(&heads.recv().await.unwrap()),
-            "GET /v1/relays/roots?since=3 HTTP/1.1"
+            format!("GET /v1/relays/roots?since=3&tag={} HTTP/1.1", tag_of(3))
         );
         assert_eq!((p.since(), ctrl_pull::load_rev(&dir, RELAY)), (4, 4));
         assert!(server.lock().await.network_roots(&net).is_some());
@@ -1544,7 +1629,8 @@ mod tests {
         assert_eq!(
             request_line(&heads.recv().await.unwrap()),
             format!(
-                "GET /v1/relays/roots?since=3&failed={} HTTP/1.1",
+                "GET /v1/relays/roots?since=3&tag={}&failed={} HTTP/1.1",
+                tag_of(3),
                 hex16(&net)
             )
         );
@@ -1553,7 +1639,7 @@ mod tests {
         p.pull_once().await.unwrap();
         assert_eq!(
             request_line(&heads.recv().await.unwrap()),
-            "GET /v1/relays/roots?since=4 HTTP/1.1"
+            format!("GET /v1/relays/roots?since=4&tag={} HTTP/1.1", tag_of(4))
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1596,7 +1682,8 @@ mod tests {
         assert_eq!(
             request_line(&heads.recv().await.unwrap()),
             format!(
-                "GET /v1/relays/roots?since=1&failed={} HTTP/1.1",
+                "GET /v1/relays/roots?since=1&tag={}&failed={} HTTP/1.1",
+                tag_of(1),
                 hex16(&n2)
             )
         );
@@ -1605,7 +1692,7 @@ mod tests {
         p.pull_once().await.unwrap();
         assert_eq!(
             request_line(&heads.recv().await.unwrap()),
-            "GET /v1/relays/roots?since=2 HTTP/1.1"
+            format!("GET /v1/relays/roots?since=2&tag={} HTTP/1.1", tag_of(2))
         );
         let _ = std::fs::remove_dir_all(dir);
     }

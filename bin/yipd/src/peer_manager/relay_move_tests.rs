@@ -36,7 +36,7 @@ use yip_proto::ctrl::{
     SignedRelayManifest,
 };
 use yip_rendezvous::ctrl_pull::{
-    apply_manifest, load_rev, save_rev, verify_manifest, Failure, PullState,
+    apply_manifest, load_saved, manifest_tag, save_rev, verify_manifest, Failure, PullState,
 };
 use yip_rendezvous::roots_dir::{hex16, ROOTS_SUFFIX};
 use yip_rendezvous::server::{Limits, REG_TTL_MS as RELAY_REG_TTL_MS};
@@ -400,17 +400,14 @@ impl SimRelay {
     /// refused manifest fails the test here instead of taking
     /// [`PullState::refused_replay`].
     fn pull(&mut self, ctrl: &Ctrl) {
-        let failed = self.state.next_failed_query();
-        if !failed.is_empty() {
-            self.reports.push(failed.clone());
+        let query = self.state.query();
+        if let Some(i) = query.find("&failed=") {
+            self.reports.push(query[i..].to_string());
         }
-        let (status, body) = ctrl.get(
-            &format!("/v1/relays/roots?since={}{failed}", self.state.since()),
-            &self.token,
-        );
+        let (status, body) = ctrl.get(&format!("/v1/relays/roots?{query}"), &self.token);
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
         let signed: SignedRelayManifest = serde_json::from_slice(&body).unwrap();
-        let have = load_rev(&self.dir, self.id);
+        let (have, have_tag) = load_saved(&self.dir, self.id);
         let m = verify_manifest(&signed, &ctrl.pubkey(), self.id, have)
             .expect("the controller's manifest verifies");
         let applied = apply_manifest(&self.dir, m).unwrap();
@@ -425,10 +422,11 @@ impl SimRelay {
         });
         self.state
             .apply(&mut self.server, &applied, listed.as_ref());
-        if m.rev != have {
-            save_rev(&self.dir, self.id, m.rev).unwrap();
+        let tag = manifest_tag(m);
+        if (m.rev, &tag) != (have, &have_tag) {
+            save_rev(&self.dir, self.id, m.rev, tag.as_deref()).unwrap();
         }
-        self.state.set_since(m.rev);
+        self.state.set_since(m.rev, tag);
     }
 }
 

@@ -532,23 +532,59 @@ pub fn apply_manifest(dir: &Path, m: &RelayManifest) -> io::Result<Applied> {
 /// The manifest rev last applied for `relay_id` (from `<dir>/.ctrl-rev`);
 /// 0 if missing, unreadable, malformed or written for another relay.
 pub fn load_rev(dir: &Path, relay_id: &str) -> u64 {
+    load_saved(dir, relay_id).0
+}
+
+/// The manifest rev last applied for `relay_id` and its rev tag
+/// ([`RelayManifest::rev_tag`]), from `<dir>/.ctrl-rev`: `(0, None)` if
+/// missing, unreadable, malformed or written for another relay; no tag
+/// for a file written without one (rev only, as before tags).
+///
+/// The line is `"<relay_id> <rev>[ <tag>]\n"`. A relay id may contain
+/// spaces, so the tag is recognised by its form (32 lowercase hex); a
+/// decimal `u64` is at most 20 digits, so a rev is never taken for one.
+pub fn load_saved(dir: &Path, relay_id: &str) -> (u64, Option<String>) {
     let Ok(contents) = fs::read_to_string(dir.join(REV_FILE)) else {
-        return 0;
+        return (0, None);
+    };
+    let parse = |line: &str| -> Option<(u64, Option<String>)> {
+        let (rest, last) = line.rsplit_once(' ')?;
+        let (rest, rev, tag) = if is_rev_tag(last) {
+            let (rest, rev) = rest.rsplit_once(' ')?;
+            (rest, rev, Some(last.to_string()))
+        } else {
+            (rest, last, None)
+        };
+        (rest == relay_id).then_some(())?;
+        // Digits only: `u64::from_str` would also take a leading `+`.
+        if !rev.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some((rev.parse().ok()?, tag))
     };
     contents
         .strip_suffix('\n')
-        .and_then(|line| line.rsplit_once(' '))
-        .filter(|(id, _)| *id == relay_id)
-        .and_then(|(_, rev)| rev.parse().ok())
-        .unwrap_or(0)
+        .and_then(parse)
+        .unwrap_or((0, None))
 }
 
-/// Persist `rev` as applied for `relay_id` (`"<relay_id> <rev>\n"` in
-/// `<dir>/.ctrl-rev`, atomically).
-pub fn save_rev(dir: &Path, relay_id: &str, rev: u64) -> io::Result<()> {
-    write_atomic(dir, REV_FILE, &format!("{relay_id} {rev}\n"))?;
+/// Persist `rev` (and its tag, if the manifest carried one) as applied for
+/// `relay_id` (`"<relay_id> <rev>[ <tag>]\n"` in `<dir>/.ctrl-rev`,
+/// atomically). A tag that is not [`is_rev_tag`] is not written.
+pub fn save_rev(dir: &Path, relay_id: &str, rev: u64, tag: Option<&str>) -> io::Result<()> {
+    let line = match tag.filter(|t| is_rev_tag(t)) {
+        Some(tag) => format!("{relay_id} {rev} {tag}\n"),
+        None => format!("{relay_id} {rev}\n"),
+    };
+    write_atomic(dir, REV_FILE, &line)?;
     sync_dir(dir);
     Ok(())
+}
+
+/// The tag a relay sends back with `since = m.rev`: the manifest's
+/// [`RelayManifest::rev_tag`], if it has one.
+pub fn manifest_tag(m: &RelayManifest) -> Option<String> {
+    is_rev_tag(&m.rev_tag).then(|| m.rev_tag.clone())
 }
 
 /// Drop the pin of `network_id` (32 hex digits, either case) so its next
@@ -598,8 +634,9 @@ pub struct ServerChanges {
 /// apply or leave the manifest, so the controller never counts an ack as
 /// serving them.
 ///
-/// Per pull: [`next_failed_query`](Self::next_failed_query) for the request,
-/// then (after [`verify_manifest`] and [`apply_manifest`])
+/// Per pull: [`query`](Self::query) for the request (`since=N&tag=T`,
+/// then the failure report), then (after [`verify_manifest`] and
+/// [`apply_manifest`])
 /// [`apply`](Self::apply) to the server, then, once the rev is saved,
 /// [`set_since`](Self::set_since); on a refused replay,
 /// [`refused_replay`](Self::refused_replay).
@@ -607,6 +644,13 @@ pub struct ServerChanges {
 pub struct PullState {
     /// The rev to ask from: 0 after every start, then the last applied rev.
     since: u64,
+    /// The controller's tag for `since` (`None` at 0, or when the manifest
+    /// carried none). The controller takes `since` as an acknowledgement
+    /// only with the tag it drew for that rev, so a controller restored
+    /// from a backup, whose rev for this relay has caught up with `since`
+    /// on another timeline, answers with a full snapshot instead of the
+    /// changes after `since`.
+    tag: Option<String>,
     failed: BTreeMap<[u8; 16], Failure>,
     /// The last id of the previous truncated report: the next one starts
     /// after it.
@@ -624,9 +668,29 @@ impl PullState {
         self.since
     }
 
-    /// Ask from `rev` next: call once it has been applied and saved.
-    pub fn set_since(&mut self, rev: u64) {
+    /// The tag sent with [`since`](Self::since).
+    pub fn tag(&self) -> Option<&str> {
+        self.tag.as_deref()
+    }
+
+    /// Ask from `rev`, with its manifest's tag ([`manifest_tag`]), next:
+    /// call once it has been applied and saved.
+    pub fn set_since(&mut self, rev: u64, tag: Option<String>) {
         self.since = rev;
+        self.tag = tag.filter(|t| rev != 0 && is_rev_tag(t));
+    }
+
+    /// The query string of the next request:
+    /// `since=N[&tag=T][&failed=…[&failed_more=1]]` (see
+    /// [`next_failed_query`](Self::next_failed_query)).
+    pub fn query(&mut self) -> String {
+        let tag = self
+            .tag
+            .as_deref()
+            .map(|t| format!("&tag={t}"))
+            .unwrap_or_default();
+        let failed = self.next_failed_query();
+        format!("since={}{tag}{failed}", self.since)
     }
 
     /// A manifest was refused as a replay ([`PullError::Replay`]): ask for
@@ -637,6 +701,7 @@ impl PullState {
     /// first full snapshot at or past the saved rev applies whole.
     pub fn refused_replay(&mut self) {
         self.since = 0;
+        self.tag = None;
     }
 
     /// The networks currently reported as failed, and why.
@@ -1696,25 +1761,45 @@ mod tests {
     fn rev_round_trips_per_relay() {
         let dir = temp_dir("rev");
         assert_eq!(load_rev(&dir, RELAY), 0);
-        save_rev(&dir, RELAY, 42).unwrap();
+        assert_eq!(load_saved(&dir, RELAY), (0, None));
+        save_rev(&dir, RELAY, 42, None).unwrap();
         assert_eq!(load_rev(&dir, RELAY), 42);
         assert_eq!(
             fs::read_to_string(dir.join(REV_FILE)).unwrap(),
             "relay-a 42\n"
         );
+        assert_eq!(load_saved(&dir, RELAY), (42, None), "rev only: no tag");
+        let tag = tag_of(43);
+        save_rev(&dir, RELAY, 43, Some(&tag)).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join(REV_FILE)).unwrap(),
+            format!("relay-a 43 {tag}\n")
+        );
+        assert_eq!(load_saved(&dir, RELAY), (43, Some(tag.clone())));
+        assert_eq!(load_rev(&dir, RELAY), 43);
         assert_eq!(load_rev(&dir, "relay-b"), 0);
         assert_eq!(load_rev(&dir, "relay"), 0);
-        save_rev(&dir, "relay with spaces", 9).unwrap();
+        save_rev(&dir, "relay with spaces", 9, None).unwrap();
         assert_eq!(load_rev(&dir, "relay with spaces"), 9);
+        save_rev(&dir, "relay with spaces", 10, Some(&tag)).unwrap();
+        assert_eq!(
+            load_saved(&dir, "relay with spaces"),
+            (10, Some(tag.clone()))
+        );
+        // A tag is never mistaken for a rev, nor a rev for a tag.
+        assert_eq!(load_saved(&dir, "relay with spaces 10"), (0, None));
         for garbage in [
-            "",
-            "relay-a",
-            "relay-a x\n",
-            "relay-a -1\n",
-            "relay-a 1 2\n",
+            "".to_string(),
+            "relay-a".to_string(),
+            "relay-a x\n".to_string(),
+            "relay-a -1\n".to_string(),
+            "relay-a 1 2\n".to_string(),
+            format!("relay-a {tag}\n"),
+            format!("relay-a x {tag}\n"),
+            format!("relay-a 1 {}\n", tag.to_uppercase()),
         ] {
-            fs::write(dir.join(REV_FILE), garbage).unwrap();
-            assert_eq!(load_rev(&dir, RELAY), 0, "{garbage:?}");
+            fs::write(dir.join(REV_FILE), &garbage).unwrap();
+            assert_eq!(load_saved(&dir, RELAY), (0, None), "{garbage:?}");
         }
         assert!(!names(&dir).iter().any(|n| n.ends_with(".tmp")));
         fs::remove_dir_all(&dir).unwrap();
@@ -1742,22 +1827,51 @@ mod tests {
     }
 
     #[test]
+    fn the_query_carries_the_tag_of_the_rev_it_acknowledges() {
+        let mut p = PullState::new();
+        assert_eq!(p.query(), "since=0");
+        p.set_since(5, Some(tag_of(5)));
+        assert_eq!(p.tag(), Some(tag_of(5).as_str()));
+        assert_eq!(p.query(), format!("since=5&tag={}", tag_of(5)));
+        let id = [0x11u8; 16];
+        p.failed.insert(id, Failure::Refused);
+        assert_eq!(
+            p.query(),
+            format!("since=5&tag={}&failed={}", tag_of(5), hex16(&id))
+        );
+        // A manifest without a tag: ask from its rev without one (the
+        // controller then answers with a full snapshot and takes no ack).
+        p.set_since(6, None);
+        assert_eq!(p.query(), format!("since=6&failed={}", hex16(&id)));
+        // A refused replay forgets the tag with the rev.
+        p.set_since(7, Some(tag_of(7)));
+        p.refused_replay();
+        assert_eq!((p.since(), p.tag()), (0, None));
+        assert_eq!(p.query(), "since=0");
+    }
+
+    #[test]
     fn a_full_failure_report_keeps_the_request_line_short() {
         // Many failures (a relay restarted with a smaller --max-networks):
         // the report is capped, flags the rest, and the request line stays
         // well under the 8 KB line limit of common reverse proxies.
         let mut p = PullState::new();
-        p.set_since(u64::MAX);
+        p.set_since(u64::MAX, Some(tag_of(u64::MAX)));
         for n in 0..1_000u32 {
             let mut id = [0u8; 16];
             id[..4].copy_from_slice(&n.to_be_bytes());
             p.failed.insert(id, Failure::Refused);
         }
-        let q = p.next_failed_query();
+        let query = p.query();
+        let line = format!("GET /v1/relays/roots?{query} HTTP/1.1");
+        assert!(line.len() < 4096, "{} bytes", line.len());
+        let prefix = format!("since={}&tag={}", u64::MAX, tag_of(u64::MAX));
+        let q = query
+            .strip_prefix(&prefix)
+            .expect("since, then tag")
+            .to_string();
         assert!(q.ends_with("&failed_more=1"), "{q}");
         assert_eq!(q.matches(',').count() + 1, MAX_REPORTED_FAILURES);
-        let line = format!("GET /v1/relays/roots?since={}{q} HTTP/1.1", p.since());
-        assert!(line.len() < 4096, "{} bytes", line.len());
 
         // Successive reports rotate through every failure, wrapping.
         let ids_of = |q: &str| -> Vec<String> {
