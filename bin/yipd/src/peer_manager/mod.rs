@@ -1272,6 +1272,14 @@ impl PeerManager {
         }
     }
 
+    /// Shard 0: a worker queue dropped the `ShardMsg::RelayVia` for
+    /// `peer_pk`, so forget the announcement; the next tick makes it again.
+    pub fn relay_via_lost(&mut self, peer_pk: &[u8; 32]) {
+        if let Some(idx) = self.index_of_pubkey(peer_pk) {
+            self.peers[idx].relay_track.via = None;
+        }
+    }
+
     /// Record whether the config pins CA keys (`ca_public`), on every shard:
     /// only then are controller relay lists taken (#386).
     pub fn set_ca_keys_configured(&mut self, configured: bool) {

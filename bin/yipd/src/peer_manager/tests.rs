@@ -6902,6 +6902,105 @@ fn worker_shards_relay_through_the_relay_shard0_picks() {
     );
 }
 
+#[test]
+fn a_relay_via_lost_on_a_full_worker_queue_is_announced_again() {
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    pm.set_num_shards(2);
+    pm.set_shard_id(0);
+    let pk = pm.peers[0].pubkey;
+    let (tx, rx) = yip_io::spsc::spsc_channel::<ShardMsg, 4>();
+    let tx = [Some(tx)];
+    let out = pm
+        .tick(0)
+        .map(<[EgressDatagram]>::to_vec)
+        .unwrap_or_default();
+    answer_self_lookups(&mut pm, &out, &[mock_server(), mock_server2()], 0);
+    crate::sharding::share_with_shards(&mut pm, &tx);
+    let mut worker_msgs = Vec::new();
+    while let Some(m) = rx.pop() {
+        worker_msgs.push(m);
+    }
+    assert!(worker_msgs.iter().any(
+        |m| matches!(m, ShardMsg::RelayVia { peer_pk, addr } if *peer_pk == pk && *addr == mock_server())
+    ));
+
+    // The worker's queue fills up; then the primary dies and the switch to
+    // the secondary is announced into the full queue, and lost.
+    while tx[0]
+        .as_ref()
+        .unwrap()
+        .push(ShardMsg::SessionDropped([0; 32]))
+        .is_ok()
+    {}
+    let mut t = 100;
+    while pm.relay_wrap(0, vec![0xAA]).map(|d| d.dst) != Some(mock_server2()) {
+        assert!(t < 30_000, "the primary is never declared down");
+        let out = pm
+            .tick(t)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        answer_self_lookups(&mut pm, &out, &[mock_server2()], t);
+        crate::sharding::share_with_shards(&mut pm, &tx);
+        t += 100;
+    }
+    let step = |pm: &mut PeerManager, t: u64| {
+        let out = pm
+            .tick(t)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        answer_self_lookups(pm, &out, &[mock_server2()], t);
+        crate::sharding::share_with_shards(pm, &tx);
+    };
+    for _ in 0..3 {
+        step(&mut pm, t);
+        t += 100;
+    }
+    while let Some(m) = rx.pop() {
+        assert!(
+            matches!(m, ShardMsg::SessionDropped(_)),
+            "the queue was full: {m:?}"
+        );
+    }
+
+    // The queue drains; the switch reaches the worker on a later tick
+    // (well within one registration refresh).
+    let mut got = None;
+    for t in (t..t + 16_000).step_by(100) {
+        step(&mut pm, t);
+        while let Some(m) = rx.pop() {
+            if let ShardMsg::RelayVia { peer_pk, addr } = m {
+                if peer_pk == pk {
+                    got = Some(addr);
+                }
+            }
+        }
+        if got.is_some() {
+            break;
+        }
+    }
+    assert_eq!(got, Some(mock_server2()), "the lost switch is re-announced");
+
+    // A worker following it sends the peer's relayed data to the secondary.
+    let local = generate_keypair();
+    let peer_kp = generate_keypair();
+    let mut worker = PeerManager::new(
+        local.private,
+        local.public,
+        &[rdv_only_peer(&peer_kp)],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    worker.set_rdv_server_addrs(vec![mock_server(), mock_server2()]);
+    worker.peers[0].relay = true;
+    worker.set_relay_via(peer_kp.public, got.unwrap());
+    assert_eq!(
+        worker.relay_wrap(0, vec![1]).map(|d| d.dst),
+        Some(mock_server2())
+    );
+}
+
 /// A datagram from the peer `node` relayed by the relay that sends it.
 fn relayed_from(node: NodeId) -> Vec<u8> {
     rdv_bytes(&yip_rendezvous::Message::RelayDeliver {
