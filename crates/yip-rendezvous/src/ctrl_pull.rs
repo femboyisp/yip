@@ -1480,6 +1480,30 @@ mod tests {
     }
 
     #[test]
+    fn a_new_first_page_starts_a_new_snapshot_mid_paging() {
+        // A first page (no cursor) arriving while paging starts over: its
+        // rev and tag become the snapshot's, and the earlier pages' list
+        // is dropped. Only a continuation carries the old snapshot on.
+        let ca = key();
+        let (a, b, c) = ([0x0au8; 16], [0x0bu8; 16], [0x0cu8; 16]);
+        let mut st = PullState::new();
+        assert_eq!(st.snapshot_page(&page(5, "", true, &[a], &ca)), None);
+        assert_eq!(st.page_floor(), Some(5));
+        let fresh = page(9, "", true, &[b], &ca);
+        assert_eq!(st.snapshot_page(&fresh), None);
+        assert_eq!(st.page_floor(), Some(9), "the new first page's rev");
+        assert_eq!(st.earlier_pages(), [b].into_iter().collect());
+        assert_eq!(st.asked().snap, Some((9, tag_of(9).as_str())));
+        // A continuation keeps the snapshot (first rev, its list) going.
+        let mut cont = page(10, &hex16(&b), false, &[c], &ca);
+        cont.base_rev = 9;
+        cont.base_tag = tag_of(9);
+        let done = st.snapshot_page(&cont).unwrap();
+        assert_eq!((done.rev, done.tag), (9, Some(tag_of(9))));
+        assert_eq!(done.listed, [b, c].into_iter().collect());
+    }
+
+    #[test]
     fn a_paged_snapshot_removes_unlisted_files_only_after_its_last_page() {
         let dir = temp_dir("pages");
         let ca = key();
