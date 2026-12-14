@@ -23,7 +23,7 @@
 //!   NACK that the sender's bounded `RetxBuffer` / TTL drops with zero side effects.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{LossReport, MAX_NACK};
 
@@ -155,8 +155,20 @@ struct Nacked {
 /// Either way the grace grows to a quarter more than the packet was overtaken
 /// by, up to the smoothed round trip (RACK's bound) and never past
 /// [`MAX_REORDER_GRACE_MS`]. Not the minimum: jitter wide enough to reorder
-/// also drags the minimum far below the typical round trip. Without either sign it shrinks back by an eighth of its excess
-/// every [`REORDER_DECAY_MS`].
+/// also drags the minimum far below the typical round trip. While the smoothed
+/// round trip is unknown the grace stays at its base. Without either sign it
+/// shrinks back by an eighth of its excess every [`REORDER_DECAY_MS`], steps
+/// missed while no report ran included.
+///
+/// The grace jumps to the observed displacement rather than creeping up to
+/// it: under heavy jitter the minimum round trip is a few ms, so a step sized
+/// from it would take hundreds of events to cover a 40 ms displacement, and
+/// every one of them is a spurious retransmission. The cost is the worst case
+/// an on-path party can cause by holding back one packet per decay interval:
+/// the grace pinned at `min(srtt, 100 ms)`, so real losses are NACKed that
+/// much later (and the repair hold, which includes the excess, grows to
+/// match). It cannot push the grace past one smoothed round trip, and it
+/// could delay or drop the traffic outright anyway.
 #[derive(Debug, Clone)]
 struct StreamState {
     high_counter: u64,
@@ -216,6 +228,10 @@ pub struct LossDetector {
     /// [`Self::has_expired_pending`], which runs per packet, skip scanning a
     /// pending set that a wide grace keeps full.
     earliest_pending_ms: Option<u64>,
+    /// Pending counters implied by a later counter and not seen themselves.
+    /// Only these, when they turn up, are a gap being filled; a pending
+    /// counter seen before may get more symbols of its object at any time.
+    implied: BTreeSet<u64>,
 }
 
 impl LossDetector {
@@ -245,6 +261,7 @@ impl LossDetector {
             nacked: BTreeMap::new(),
             next_retry_ms: u64::MAX,
             earliest_pending_ms: None,
+            implied: BTreeSet::new(),
         }
     }
 
@@ -267,6 +284,29 @@ impl LossDetector {
         self.reorder_ms
     }
 
+    /// How far observed reordering has widened the grace past its base.
+    pub fn excess_grace_ms(&self) -> u64 {
+        self.reorder_ms - self.base_grace_ms
+    }
+
+    /// Forget the path: the grace returns to its base and the round trip to
+    /// unknown, so it stays there until the new path's round trip is measured.
+    pub fn reset_reorder(&mut self) {
+        self.reorder_ms = self.base_grace_ms;
+        self.reorder_decay_at_ms = 0;
+        self.min_rtt_ms = None;
+        self.srtt_ms = None;
+    }
+
+    /// Take over the reordering grace and round trip `old` learned on the same
+    /// path (a rekey starts a new detector for the new counters).
+    pub fn adopt_reorder_from(&mut self, old: &Self) {
+        self.reorder_ms = old.reorder_ms.max(self.base_grace_ms);
+        self.reorder_decay_at_ms = old.reorder_decay_at_ms;
+        self.min_rtt_ms = old.min_rtt_ms;
+        self.srtt_ms = old.srtt_ms;
+    }
+
     /// `counter`, already reported missing, has arrived at `now_ms`. If no
     /// repair could have arrived by now, widen the grace to cover how long the
     /// packet was overtaken.
@@ -287,8 +327,7 @@ impl LossDetector {
     /// A pending `counter` has arrived at `now_ms` behind later ones: if it
     /// came late in the grace, widen the grace.
     fn on_gap_filled(&mut self, counter: u64, now_ms: u64) {
-        let s = self.stream_idx(counter);
-        if counter >= self.streams[s].high_counter {
+        if !self.implied.remove(&counter) {
             return;
         }
         let Some(&opened_ms) = self.pending.get(&counter) else {
@@ -304,21 +343,30 @@ impl LossDetector {
     fn widen_reorder(&mut self, late: u64, now_ms: u64) {
         let cap = self
             .srtt_ms
-            .map_or(MAX_REORDER_GRACE_MS, |rtt| rtt.min(MAX_REORDER_GRACE_MS))
+            .map_or(self.base_grace_ms, |rtt| rtt.min(MAX_REORDER_GRACE_MS))
             .max(self.base_grace_ms);
         let want = late.saturating_add(late / 4).saturating_add(1);
         self.reorder_ms = self.reorder_ms.max(want).min(cap);
         self.reorder_decay_at_ms = now_ms.saturating_add(REORDER_DECAY_MS);
     }
 
-    /// Shrink the grace toward its base after a quiet [`REORDER_DECAY_MS`].
+    /// Shrink the grace toward its base by a step per quiet
+    /// [`REORDER_DECAY_MS`], counting intervals that passed with no report.
     fn decay_reorder(&mut self, now_ms: u64) {
         if now_ms < self.reorder_decay_at_ms {
             return;
         }
-        self.reorder_decay_at_ms = now_ms.saturating_add(REORDER_DECAY_MS);
-        let excess = self.reorder_ms.saturating_sub(self.base_grace_ms);
-        self.reorder_ms -= excess.div_ceil(8);
+        let steps = (now_ms - self.reorder_decay_at_ms) / REORDER_DECAY_MS + 1;
+        self.reorder_decay_at_ms = self
+            .reorder_decay_at_ms
+            .saturating_add(steps.saturating_mul(REORDER_DECAY_MS));
+        for _ in 0..steps {
+            let excess = self.reorder_ms - self.base_grace_ms;
+            if excess == 0 {
+                break;
+            }
+            self.reorder_ms -= excess.div_ceil(8);
+        }
     }
 
     /// Whether any counter is still awaiting delivery or repair.
@@ -457,8 +505,9 @@ impl LossDetector {
             let stride = self.stride;
             let mut c = stream.high_counter.saturating_add(stride);
             while c < counter {
-                if !self.resolved_set.contains_key(&c) {
-                    self.pending.entry(c).or_insert(now_ms);
+                if !self.resolved_set.contains_key(&c) && !self.pending.contains_key(&c) {
+                    self.pending.insert(c, now_ms);
+                    self.implied.insert(c);
                 }
                 c = c.saturating_add(stride);
             }
@@ -481,9 +530,10 @@ impl LossDetector {
     /// popping an already-empty map.
     fn enforce_window(&mut self) {
         while self.pending.len() > self.window {
-            if self.pending.pop_first().is_none() {
+            let Some((c, _)) = self.pending.pop_first() else {
                 break;
-            }
+            };
+            self.implied.remove(&c);
         }
     }
 
@@ -494,6 +544,7 @@ impl LossDetector {
     /// and increments the per-window delivered count.
     pub fn on_delivered(&mut self, counter: u64) {
         self.pending.remove(&counter);
+        self.implied.remove(&counter);
         self.nacked.remove(&counter);
         self.mark_resolved(counter);
         self.delivered = self.delivered.saturating_add(1);
@@ -574,6 +625,7 @@ impl LossDetector {
 
         for (c, opened_ms) in promoted {
             self.pending.remove(&c);
+            self.implied.remove(&c);
             self.mark_resolved(c);
             missing.push(c);
             if self.retry_ms > 0 {
@@ -1264,8 +1316,9 @@ mod tests {
         let mut d = LossDetector::new(5, 1024);
         arrive(&mut d, 0, 0);
         arrive(&mut d, 2, 0); // gap 1 opens at 0
+        arrive(&mut d, 1, 3); // filled early in the grace: no widening
         arrive(&mut d, 4, 3); // gap 3 opens at 3
-        arrive(&mut d, 1, 2);
+        assert_eq!(d.grace_ms(), 5);
         assert!(!d.has_expired_pending(6), "1 filled; 3 is 3 ms old");
         assert!(d.has_expired_pending(8));
         arrive(&mut d, 3, 8);
@@ -1310,10 +1363,10 @@ mod tests {
     }
 
     /// A gap filled late in the grace means reordering reaches its limit: the
-    /// grace grows, round trip or not.
+    /// grace grows.
     #[test]
     fn gap_filled_late_in_the_grace_widens_it() {
-        let mut d = adaptive(None);
+        let mut d = adaptive(Some(50));
         arrive(&mut d, 0, 0);
         arrive(&mut d, 2, 0);
         arrive(&mut d, 1, 4); // 4 of 5 ms
@@ -1327,7 +1380,7 @@ mod tests {
     /// Reordering well inside the grace leaves it alone.
     #[test]
     fn gap_filled_early_in_the_grace_leaves_it() {
-        let mut d = adaptive(None);
+        let mut d = adaptive(Some(50));
         arrive(&mut d, 0, 0);
         arrive(&mut d, 2, 0);
         arrive(&mut d, 1, 3); // 3 of 5 ms: under 80%
@@ -1337,7 +1390,7 @@ mod tests {
     /// Later symbols of the newest object are not a filled gap.
     #[test]
     fn newest_counter_seen_again_is_not_a_filled_gap() {
-        let mut d = adaptive(None);
+        let mut d = adaptive(Some(50));
         arrive(&mut d, 0, 0);
         d.on_seen(1, 0);
         d.on_seen(1, 4);
@@ -1362,19 +1415,125 @@ mod tests {
         assert_eq!(d.grace_ms(), 60);
     }
 
-    /// While the round trip is unknown the grace stops at its ceiling.
-    #[test]
-    fn grace_without_a_round_trip_stops_at_the_ceiling() {
-        let mut d = adaptive(None);
-        let mut c = 0;
-        let mut now = 0;
-        for _ in 0..40 {
-            arrive(&mut d, c, now);
-            arrive(&mut d, c + 2, now);
+    /// Drive `rounds` gaps each filled one ms before the grace runs out.
+    fn fill_late(d: &mut LossDetector, rounds: u64, start: u64) -> u64 {
+        let mut c = start;
+        let mut now = start;
+        for _ in 0..rounds {
+            arrive(d, c, now);
+            arrive(d, c + 2, now);
             now += d.grace_ms() - 1;
-            arrive(&mut d, c + 1, now);
+            arrive(d, c + 1, now);
             c += 3;
         }
-        assert_eq!(d.grace_ms(), MAX_REORDER_GRACE_MS);
+        now
+    }
+
+    /// While the smoothed round trip is unknown (a new path, or just after the
+    /// address changed) nothing bounds the grace, so it stays at its base.
+    #[test]
+    fn grace_without_a_round_trip_stays_at_its_base() {
+        let mut d = adaptive(None);
+        fill_late(&mut d, 40, 0);
+        assert_eq!(d.grace_ms(), 5);
+    }
+
+    /// A round trip shorter than the base grace never pulls the grace below it.
+    #[test]
+    fn round_trip_below_the_base_keeps_the_base() {
+        let mut d = adaptive(Some(2));
+        fill_late(&mut d, 40, 0);
+        assert_eq!(d.grace_ms(), 5);
+    }
+
+    /// The grace shrinks exactly one step a full quiet interval after the last
+    /// widening, and not a millisecond before.
+    #[test]
+    fn decay_steps_on_the_interval_boundary() {
+        let mut d = adaptive(Some(50));
+        nack_one(&mut d);
+        arrive(&mut d, 1, 29); // widened at t=29 to 37
+        assert_eq!(d.grace_ms(), 37);
+        let _ = d.report(29 + REORDER_DECAY_MS - 1);
+        assert_eq!(d.grace_ms(), 37, "one ms short of a quiet interval");
+        let _ = d.report(29 + REORDER_DECAY_MS);
+        assert_eq!(d.grace_ms(), 37 - 32_u64.div_ceil(8));
+    }
+
+    /// Reports that stop for a while (an idle tunnel) do not freeze a wide
+    /// grace: the steps missed in between are taken at the next report.
+    #[test]
+    fn decay_catches_up_on_missed_intervals() {
+        let mut d = adaptive(Some(50));
+        nack_one(&mut d);
+        arrive(&mut d, 1, 29);
+        let _ = d.report(29 + 3 * REORDER_DECAY_MS);
+        // 37 -> 33 -> 29 -> 26
+        assert_eq!(d.grace_ms(), 26);
+        let _ = d.report(29 + 4 * REORDER_DECAY_MS - 1);
+        assert_eq!(d.grace_ms(), 26, "the cadence is kept, not restarted");
+        let _ = d.report(29 + 4 * REORDER_DECAY_MS);
+        assert_eq!(d.grace_ms(), 23);
+        let _ = d.report(10 * 60 * REORDER_DECAY_MS);
+        assert_eq!(d.grace_ms(), 5);
+    }
+
+    /// A new path starts from the base grace.
+    #[test]
+    fn reset_returns_the_grace_to_its_base() {
+        let mut d = adaptive(Some(50));
+        nack_one(&mut d);
+        arrive(&mut d, 1, 29);
+        assert_eq!(d.grace_ms(), 37);
+        assert_eq!(d.excess_grace_ms(), 32);
+        d.reset_reorder();
+        assert_eq!(d.grace_ms(), 5);
+        assert_eq!(d.excess_grace_ms(), 0);
+        // The round trip is forgotten with it: no widening until it is measured.
+        fill_late(&mut d, 10, 100);
+        assert_eq!(d.grace_ms(), 5);
+    }
+
+    /// A rekey keeps the path, so the new epoch's detector starts with what
+    /// the old one learned.
+    #[test]
+    fn adopted_detector_keeps_the_grace_and_round_trip() {
+        let mut old = adaptive(Some(50));
+        nack_one(&mut old);
+        arrive(&mut old, 1, 29);
+        let mut new = LossDetector::new(5, 1024);
+        new.adopt_reorder_from(&old);
+        assert_eq!(new.grace_ms(), 37);
+        // The round trip came along: it can widen further, up to 50.
+        fill_late(&mut new, 20, 1_000);
+        assert_eq!(new.grace_ms(), 50);
+        // And the decay cadence came along too.
+        let mut quiet = LossDetector::new(5, 1024);
+        quiet.adopt_reorder_from(&old);
+        let _ = quiet.report(29 + REORDER_DECAY_MS - 1);
+        assert_eq!(quiet.grace_ms(), 37);
+    }
+
+    /// A counter resolved before the stream reached it is not reopened as a
+    /// gap when a later counter passes it.
+    #[test]
+    fn counter_resolved_ahead_of_the_stream_is_not_a_gap() {
+        let mut d = adaptive(Some(50));
+        arrive(&mut d, 0, 0);
+        d.on_delivered(2);
+        arrive(&mut d, 3, 1);
+        assert_eq!(d.report(20).missing, vec![1]);
+    }
+
+    /// Several symbols of one object share its counter. A later symbol of an
+    /// object already seen, arriving after the next object started, is not a
+    /// gap being filled and says nothing about reordering.
+    #[test]
+    fn later_symbol_of_an_earlier_object_is_not_a_filled_gap() {
+        let mut d = adaptive(Some(50));
+        d.on_seen(0, 0); // symbol 0 of object 0
+        d.on_seen(1, 0); // object 1 starts
+        d.on_seen(0, 4); // symbol 1 of object 0, 4 of 5 ms on
+        assert_eq!(d.grace_ms(), 5);
     }
 }
