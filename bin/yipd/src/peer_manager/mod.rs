@@ -5304,3 +5304,6 @@ mod tests;
 
 #[cfg(test)]
 mod ctrl_tests;
+
+#[cfg(test)]
+mod relay_move_tests;
