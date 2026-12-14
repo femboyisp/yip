@@ -1475,6 +1475,42 @@ mod tests {
     }
 
     #[test]
+    fn a_v2_database_from_before_the_report_columns_gets_them() {
+        // #456 added columns to v2 tables a development database may
+        // already have without them.
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE relays (id TEXT PRIMARY KEY, uri TEXT NOT NULL, region TEXT NOT NULL,
+                 asn INTEGER NOT NULL, weight INTEGER NOT NULL DEFAULT 1,
+                 status TEXT NOT NULL DEFAULT 'active', token_hash TEXT NOT NULL,
+                 manifest_rev INTEGER NOT NULL DEFAULT 0, applied_rev INTEGER NOT NULL DEFAULT 0,
+                 last_seen INTEGER NOT NULL DEFAULT 0, unhealthy_until INTEGER NOT NULL DEFAULT 0,
+                 report_truncated INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+             CREATE TABLE relay_failures (relay_id TEXT NOT NULL, network_id TEXT NOT NULL,
+                 rev INTEGER NOT NULL, PRIMARY KEY (relay_id, network_id));
+             INSERT INTO relays (id, uri, region, asn, token_hash, created_at)
+                 VALUES ('a', 'x:1', 'eu', 1, 'h', 0);
+             INSERT INTO relay_failures VALUES ('a', 'n', 1);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        init_schema(&c).unwrap();
+        let (cursor, full): (Option<String>, i64) = c
+            .query_row(
+                "SELECT report_cursor, report_cycle_full FROM relays WHERE id = 'a'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((cursor, full), (None, 0));
+        let seen: i64 = c
+            .query_row("SELECT seen FROM relay_failures", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seen, 1);
+        init_schema(&c).unwrap();
+    }
+
+    #[test]
     fn relay_token_is_returned_once_and_authenticates() {
         let c = mem_with_mesh(MESH, &[]);
         let token = relay(&c, "relay-1");
@@ -2294,6 +2330,17 @@ mod tests {
         }
         assert!(tag_at(&c, "a", 2).is_none());
         assert_eq!(removed_rows(&c), 0);
+        // The prune reads only removed rows, through their index.
+        let plan: String = c
+            .query_row(
+                "EXPLAIN QUERY PLAN DELETE FROM relay_manifest
+                 WHERE relay_id = 'a' AND removed = 1
+                   AND rev <= (SELECT MIN(rev) FROM relay_rev_tags WHERE relay_id = 'a')",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("relay_manifest_removed"), "{plan}");
         // A full snapshot never listed it anyway.
         assert!(!op_relay_manifest(&c, "a", 0)
             .unwrap()
