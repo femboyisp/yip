@@ -6423,6 +6423,16 @@ fn reload_with_controller_state(explicit_state: bool) {
     let ok = pm.reload_config(Some(conf.to_str().unwrap()));
     assert!(ok.is_ok(), "nothing changed: {ok:?}");
 
+    // `reload OTHER-FILE` does not move the node's own config path, so a
+    // plain `reload` after it still finds the state.
+    let other = dir.join("other.conf");
+    std::fs::write(&other, &text).unwrap();
+    let ok = pm.reload_config(Some(other.to_str().unwrap()));
+    assert!(ok.is_ok(), "other file: {ok:?}");
+    let ok = pm.reload_config(None);
+    assert!(ok.is_ok(), "plain reload after it: {ok:?}");
+    assert_eq!(pm.config_path(), Some(conf.as_path()));
+
     // A state for another controller is an error, not a silent skip.
     std::fs::write(&conf, text.replace("ctrl.example", "other.example")).unwrap();
     let error = pm.reload_config(Some(conf.to_str().unwrap())).unwrap_err();
