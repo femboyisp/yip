@@ -208,7 +208,8 @@ impl PeerManager {
         };
         match ev {
             RdvEvent::PeerCandidate { node, .. } if node == self.local_node_id => {
-                self.relays.on_self_answer(slot, now_ms);
+                // Ignored unless a self-lookup to that relay is in flight.
+                let _ = self.relays.on_self_answer(slot, now_ms);
                 DispatchOut::None
             }
             RdvEvent::PeerCandidate { node, addr, record } => {

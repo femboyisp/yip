@@ -6672,8 +6672,21 @@ fn a_self_answer_marks_the_relay_up_and_is_not_a_peer() {
         answer_self_lookups(&mut pm, &out, &[mock_server()], t);
     }
     assert!(!pm.relays.is_up(1));
+    // Unsolicited (no self-lookup to it in flight): ignored.
     let _ = pm.on_udp(mock_server2(), &peer_info(me), 6_100);
-    assert!(pm.relays.is_up(1), "its answer brings it back up");
+    assert!(!pm.relays.is_up(1), "an unsolicited answer is ignored");
+    // The answer to its next self-lookup (after its next registration)
+    // brings it back up.
+    let mut t = 6_100;
+    while !pm.relays.is_up(1) {
+        t += 50;
+        assert!(t < 40_000, "no self-lookup to the secondary");
+        let out = pm
+            .tick(t)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        answer_self_lookups(&mut pm, &out, &[mock_server(), mock_server2()], t);
+    }
     assert_eq!(pm.peers.len(), n, "we are never our own peer");
     assert!(!pm.by_node.contains_key(&me));
 }
