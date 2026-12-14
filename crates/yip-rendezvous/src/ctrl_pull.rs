@@ -34,7 +34,8 @@ use std::time::SystemTime;
 use yip_membership::network_id::{continues, verify_root_chain, MAX_ROOT_CHAIN};
 use yip_membership::RootSet;
 use yip_proto::ctrl::{
-    manifest_signing_bytes, RelayManifest, RootsEntry, SignedRelayManifest, MAX_REPORTED_FAILURES,
+    is_rev_tag, manifest_signing_bytes, RelayManifest, RootsEntry, SignedRelayManifest,
+    MAX_REPORTED_FAILURES,
 };
 
 use crate::roots_dir::{hex16, network_id_from_file_name, ROOTS_SUFFIX};
@@ -156,6 +157,13 @@ fn check_widths(m: &RelayManifest) -> Result<(), PullError> {
     let fits_u32 = |n: usize| u32::try_from(n).is_ok();
     if !fits_u16(m.relay_id.len()) {
         return Err(PullError::Malformed("relay id longer than 65535 bytes"));
+    }
+    // The tag goes back to the controller verbatim in the next request
+    // line: only the exact form it issues passes.
+    if !(m.rev_tag.is_empty() || is_rev_tag(&m.rev_tag)) {
+        return Err(PullError::Malformed(
+            "rev tag is not 32 lowercase hex digits",
+        ));
     }
     if !fits_u32(m.upserts.len()) {
         return Err(PullError::Malformed("too many upserts"));
@@ -792,6 +800,15 @@ mod tests {
         }
     }
 
+    /// A well-formed rev tag, distinct per rev (empty at rev 0).
+    fn tag_of(rev: u64) -> String {
+        if rev == 0 {
+            String::new()
+        } else {
+            format!("{rev:032x}")
+        }
+    }
+
     fn manifest(
         rev: u64,
         full: bool,
@@ -801,6 +818,7 @@ mod tests {
         RelayManifest {
             relay_id: RELAY.into(),
             rev,
+            rev_tag: tag_of(rev),
             full_snapshot: full,
             upserts,
             removals: removals.iter().map(|s| s.to_string()).collect(),
@@ -988,6 +1006,33 @@ mod tests {
         m.relay_id = at.clone();
         let s = sign(m, &ctrl);
         assert!(verify_manifest(&s, &pk(&ctrl), &at, 0).is_ok());
+    }
+
+    #[test]
+    fn a_rev_tag_must_be_empty_or_32_lowercase_hex() {
+        // Even signed: the tag goes back verbatim in the next request line.
+        let ctrl = key();
+        for bad in [
+            "0123456789ABCDEF0123456789abcdef",
+            "abc",
+            "0123456789abcdef0123456789abcdef&x=1",
+            "0123456789abcdef 123456789abcdef",
+        ] {
+            let mut m = manifest(1, false, vec![], &[]);
+            m.rev_tag = bad.into();
+            assert!(
+                matches!(
+                    verify_manifest(&sign(m, &ctrl), &pk(&ctrl), RELAY, 0),
+                    Err(PullError::Malformed(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        let mut m = manifest(1, false, vec![], &[]);
+        m.rev_tag.clear();
+        assert!(verify_manifest(&sign(m, &ctrl), &pk(&ctrl), RELAY, 0).is_ok());
+        let m = manifest(1, false, vec![], &[]);
+        assert!(verify_manifest(&sign(m, &ctrl), &pk(&ctrl), RELAY, 0).is_ok());
     }
 
     #[test]

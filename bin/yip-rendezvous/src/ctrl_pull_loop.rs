@@ -842,6 +842,15 @@ mod tests {
         signed_manifest_with(ctrl, rev, full, upserts, Vec::new())
     }
 
+    /// A well-formed rev tag, distinct per rev (empty at rev 0).
+    fn tag_of(rev: u64) -> String {
+        if rev == 0 {
+            String::new()
+        } else {
+            format!("{rev:032x}")
+        }
+    }
+
     fn signed_manifest_with(
         ctrl: &SigningKey,
         rev: u64,
@@ -852,6 +861,7 @@ mod tests {
         let m = RelayManifest {
             relay_id: RELAY.into(),
             rev,
+            rev_tag: tag_of(rev),
             full_snapshot: full,
             upserts,
             removals,
@@ -1508,6 +1518,7 @@ mod tests {
             &RelayManifest {
                 relay_id: RELAY.into(),
                 rev: 1,
+                rev_tag: tag_of(1),
                 full_snapshot: false,
                 upserts: vec![good.clone()],
                 removals: Vec::new(),

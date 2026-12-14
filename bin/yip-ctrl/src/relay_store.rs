@@ -787,6 +787,7 @@ pub(crate) fn op_relay_manifest(
     Ok(RelayManifest {
         relay_id: relay_id.to_string(),
         rev,
+        rev_tag: String::new(),
         full_snapshot,
         upserts,
         removals,

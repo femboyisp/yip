@@ -906,6 +906,7 @@ fn a_move_onto_a_relay_with_a_conflicting_pin_keeps_the_old_relay() {
     let earlier = RelayManifest {
         relay_id: RELAY_B.into(),
         rev: 0,
+        rev_tag: String::new(),
         full_snapshot: false,
         upserts: vec![RootsEntry {
             network_id: hex(&w.net),
@@ -1009,6 +1010,7 @@ fn a_compromised_controller_cannot_plant_a_ca_on_a_new_relay() {
         let manifest = RelayManifest {
             relay_id: relay.into(),
             rev,
+            rev_tag: format!("{rev:032x}"),
             full_snapshot: false,
             upserts: vec![RootsEntry {
                 network_id: hex(&net),

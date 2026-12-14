@@ -13,8 +13,9 @@ use rand::RngCore;
 use tokio::net::TcpStream;
 use tokio::sync::{watch, Notify};
 use yip_proto::ctrl::{
-    manifest_signing_bytes, CreateRelayRequest, PinMeshRelaysRequest, PutMeshRootsRequest,
-    RelayManifest, SignedRelayManifest, UpdateRelayRequest, MAX_REPORTED_FAILURES,
+    is_rev_tag, manifest_signing_bytes, CreateRelayRequest, PinMeshRelaysRequest,
+    PutMeshRootsRequest, RelayManifest, SignedRelayManifest, UpdateRelayRequest,
+    MAX_REPORTED_FAILURES,
 };
 
 use crate::http::{
@@ -164,6 +165,9 @@ pub fn validate_manifest_encoding(m: &RelayManifest) -> Result<(), String> {
     let id_ok = |s: &str| s.len() <= u16::MAX as usize;
     if !id_ok(&m.relay_id) {
         return Err("relay id longer than 65535 bytes".into());
+    }
+    if !(m.rev_tag.is_empty() || is_rev_tag(&m.rev_tag)) {
+        return Err("rev tag is not 32 lowercase hex digits".into());
     }
     if m.upserts.len() > u32::MAX as usize || m.removals.len() > u32::MAX as usize {
         return Err("too many manifest entries".into());
@@ -821,6 +825,7 @@ mod tests {
         RelayManifest {
             relay_id: "r1".into(),
             rev: 3,
+            rev_tag: "00112233445566778899aabbccddeeff".into(),
             full_snapshot: false,
             upserts: vec![RootsEntry {
                 network_id: "ab".repeat(16),
@@ -859,6 +864,15 @@ mod tests {
         let mut m = manifest();
         m.relay_id = long.clone();
         assert!(sign_manifest(&key, m).is_err());
+        let mut m = manifest();
+        m.rev_tag = "00112233445566778899AABBCCDDEEFF".into();
+        assert!(
+            sign_manifest(&key, m).is_err(),
+            "a tag the relay would refuse"
+        );
+        let mut m = manifest();
+        m.rev_tag.clear();
+        assert!(sign_manifest(&key, m).is_ok(), "rev 0 has no tag");
         let mut m = manifest();
         m.upserts[0].network_id = long.clone();
         assert!(sign_manifest(&key, m).is_err());

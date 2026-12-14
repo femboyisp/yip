@@ -235,6 +235,12 @@ pub struct RootsEntry {
 pub struct RelayManifest {
     pub relay_id: String,
     pub rev: u64,
+    /// The random tag the controller drew when it issued `rev` for this
+    /// relay ([`is_rev_tag`]), or empty at rev 0. The relay sends it back
+    /// with `since=rev` (`&tag=…`); a controller restored from a backup
+    /// never drew it, so it answers with a full snapshot instead of taking
+    /// `since` as an acknowledgement of its own, different, revision.
+    pub rev_tag: String,
     pub full_snapshot: bool,
     pub upserts: Vec<RootsEntry>,
     pub removals: Vec<String>,
@@ -258,16 +264,24 @@ pub struct SignedRelayManifest {
 /// proxies with an 8 KB line limit.
 pub const MAX_REPORTED_FAILURES: usize = 64;
 
+/// Whether `s` is a well-formed [`RelayManifest::rev_tag`]: exactly 32
+/// lowercase hex digits (128 random bits).
+pub fn is_rev_tag(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Domain separation prefix for relay manifest signatures.
 pub const RELAY_MANIFEST_CONTEXT: &[u8] = b"yip-ctrl relay manifest v1\0";
 
 /// Canonical bytes the controller signs and relays verify.
 ///
-/// Every field is covered and every variable-length item is length-prefixed
-/// (ids `u16` BE, chain links `u32` BE, counts `u32`/`u16` BE), so distinct
-/// manifests cannot encode identically. Callers (controller before signing,
-/// relay before verifying) must validate that ids are <= `u16::MAX` bytes,
-/// chains <= `u16::MAX` links and links/counts fit `u32`, and both do.
+/// Every field is covered (`rev_tag` right after `rev`) and every
+/// variable-length item is length-prefixed (ids and the rev tag `u16` BE,
+/// chain links `u32` BE, counts `u32`/`u16` BE), so distinct manifests
+/// cannot encode identically. Callers (controller before signing, relay
+/// before verifying) must validate that ids are <= `u16::MAX` bytes, chains
+/// <= `u16::MAX` links and links/counts fit `u32`, and the rev tag is empty
+/// or [`is_rev_tag`], and both do.
 ///
 /// # Panics
 ///
@@ -294,6 +308,7 @@ pub fn manifest_signing_bytes(m: &RelayManifest) -> Vec<u8> {
     out.extend_from_slice(RELAY_MANIFEST_CONTEXT);
     put_u16_str(&mut out, &m.relay_id);
     out.extend_from_slice(&m.rev.to_be_bytes());
+    put_u16_str(&mut out, &m.rev_tag);
     out.push(u8::from(m.full_snapshot));
     out.extend_from_slice(&u32_len(m.upserts.len()));
     for u in &m.upserts {
@@ -513,6 +528,7 @@ mod tests {
         let m = RelayManifest {
             relay_id: "r1".into(),
             rev: 0x0102_0304_0506_0708,
+            rev_tag: "00112233445566778899aabbccddeeff".into(),
             full_snapshot: true,
             upserts: vec![RootsEntry {
                 network_id: "ab".into(),
@@ -522,12 +538,13 @@ mod tests {
         };
         let mut want: Vec<u8> = b"yip-ctrl relay manifest v1\0".to_vec();
         for part in [
-            &b"\x00\x02r1"[..],                       // relay id
-            &b"\x01\x02\x03\x04\x05\x06\x07\x08"[..], // rev
-            &b"\x01"[..],                             // full snapshot
-            &b"\x00\x00\x00\x01"[..],                 // 1 upsert
-            &b"\x00\x02ab"[..],                       // network id
-            &b"\x00\x02"[..],                         // 2 links
+            &b"\x00\x02r1"[..],                               // relay id
+            &b"\x01\x02\x03\x04\x05\x06\x07\x08"[..],         // rev
+            &b"\x00\x2000112233445566778899aabbccddeeff"[..], // rev tag
+            &b"\x01"[..],                                     // full snapshot
+            &b"\x00\x00\x00\x01"[..],                         // 1 upsert
+            &b"\x00\x02ab"[..],                               // network id
+            &b"\x00\x02"[..],                                 // 2 links
             &b"\x00\x00\x00\x04c0ff"[..],
             &b"\x00\x00\x00\x01e"[..],
             &b"\x00\x00\x00\x01"[..], // 1 removal
@@ -539,13 +556,30 @@ mod tests {
         let empty = RelayManifest {
             relay_id: String::new(),
             rev: 0,
+            rev_tag: String::new(),
             full_snapshot: false,
             upserts: Vec::new(),
             removals: Vec::new(),
         };
         let mut want: Vec<u8> = b"yip-ctrl relay manifest v1\0".to_vec();
-        want.extend_from_slice(&[0; 2 + 8 + 1 + 4 + 4]);
+        want.extend_from_slice(&[0; 2 + 8 + 2 + 1 + 4 + 4]);
         assert_eq!(manifest_signing_bytes(&empty), want);
+    }
+
+    #[test]
+    fn rev_tags_are_exactly_32_lowercase_hex() {
+        assert!(is_rev_tag("0123456789abcdef0123456789abcdef"));
+        for bad in [
+            "",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0",
+            "0123456789ABCDEF0123456789abcdef",
+            "0123456789abcdeg0123456789abcdef",
+            "0123456789abcdef 123456789abcdef",
+            "0123456789abcdef0123456789abcd\u{e9}",
+        ] {
+            assert!(!is_rev_tag(bad), "{bad:?}");
+        }
     }
 
     #[test]
@@ -554,6 +588,7 @@ mod tests {
         let m = RelayManifest {
             relay_id: "r".repeat(usize::from(u16::MAX) + 1),
             rev: 0,
+            rev_tag: String::new(),
             full_snapshot: false,
             upserts: Vec::new(),
             removals: Vec::new(),
@@ -665,6 +700,7 @@ mod tests {
         RelayManifest {
             relay_id: "r1".into(),
             rev: 7,
+            rev_tag: "0123456789abcdef0123456789abcdef".into(),
             full_snapshot: false,
             upserts: vec![RootsEntry {
                 network_id: "net".into(),
@@ -683,6 +719,12 @@ mod tests {
         variants.push(m);
         let mut m = sample_manifest();
         m.rev = 8;
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.rev_tag = "f123456789abcdef0123456789abcdef".into();
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.rev_tag.clear();
         variants.push(m);
         let mut m = sample_manifest();
         m.full_snapshot = true;
@@ -716,6 +758,7 @@ mod tests {
         let mk = |net: &str, chain: &[&str]| RelayManifest {
             relay_id: "r".into(),
             rev: 1,
+            rev_tag: String::new(),
             full_snapshot: true,
             upserts: vec![RootsEntry {
                 network_id: net.into(),
