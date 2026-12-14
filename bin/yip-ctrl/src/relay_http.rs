@@ -14,7 +14,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{watch, Notify};
 use yip_proto::ctrl::{
     manifest_signing_bytes, CreateRelayRequest, PinMeshRelaysRequest, PutMeshRootsRequest,
-    RelayManifest, SignedRelayManifest, UpdateRelayRequest,
+    RelayManifest, SignedRelayManifest, UpdateRelayRequest, MAX_REPORTED_FAILURES,
 };
 
 use crate::http::{
@@ -22,6 +22,7 @@ use crate::http::{
     write_no_content, CtrlServerState, HttpRequest,
 };
 use crate::relay_reconcile::MoveTimings;
+use crate::relay_store::FailureReport;
 use crate::store::{decode_hex_32, hex_encode, now_unix, random_hex, StoreError, StoreHandle};
 
 /// How often the reconciler runs without a nudge.
@@ -474,6 +475,41 @@ async fn authenticate_relay(
     }
 }
 
+/// The networks a relay reports as failed on its pull: `failed=<id>,<id>…`
+/// (and `failed_more=1` when it left some out). Untrusted input: only ids
+/// of exactly 32 lowercase hex digits count, duplicates once; past
+/// [`MAX_REPORTED_FAILURES`] ids are ignored and the report counts as
+/// truncated (it then clears nothing).
+pub(crate) fn parse_failed_query(query: &str) -> FailureReport {
+    let mut report = FailureReport::default();
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        match k {
+            "failed_more" => report.truncated |= v == "1",
+            "failed" => {
+                for id in v.split(',') {
+                    let valid = id.len() == 32
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+                    if !valid || report.ids.iter().any(|x| x == id) {
+                        continue;
+                    }
+                    if report.ids.len() >= MAX_REPORTED_FAILURES {
+                        report.truncated = true;
+                        break;
+                    }
+                    report.ids.push(id.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    report
+}
+
 async fn manifest_after(
     state: &CtrlServerState,
     relay_id: &str,
@@ -486,8 +522,9 @@ async fn manifest_after(
         .map_err(relay_refusal)
 }
 
-/// `GET /v1/relays/roots?since=N`: acknowledge `since` (if this
-/// controller issued it), then answer with the signed manifest after it,
+/// `GET /v1/relays/roots?since=N[&failed=<id>,…]`: acknowledge `since` (if
+/// this controller issued it) with the networks the relay failed as of it
+/// ([`parse_failed_query`]), then answer with the signed manifest after it,
 /// waiting up to `state.relay_poll_hold` ([`RELAY_LONG_POLL_TIMEOUT`] in
 /// production) for a change when the relay is up to date.
 pub(crate) async fn relay_roots(
@@ -521,7 +558,12 @@ pub(crate) async fn relay_roots(
     if since <= m.rev {
         if let Err(e) = state
             .store
-            .ack_relay(relay_id.clone(), since, now_unix())
+            .ack_relay(
+                relay_id.clone(),
+                since,
+                now_unix(),
+                parse_failed_query(query),
+            )
             .await
         {
             let (st, msg) = relay_refusal(e);
@@ -748,6 +790,29 @@ mod tests {
         assert!(t(|t| t.hydrate_timeout_secs = 16).is_ok());
         assert!(t(|t| t.max_moves = 0).unwrap_err().contains("max-moves"));
         assert!(t(|t| t.dwell_secs = 1).is_ok());
+    }
+
+    #[test]
+    fn failure_reports_are_bounded_and_validated() {
+        let id = |n: usize| format!("{n:032x}");
+        let r = parse_failed_query("since=3");
+        assert_eq!(r, FailureReport::default());
+        let q = format!(
+            "since=3&failed={},{},ZZ,{},{}",
+            id(1),
+            id(2),
+            id(1),
+            id(0xab).to_uppercase()
+        );
+        let r = parse_failed_query(&q);
+        assert_eq!(r.ids, vec![id(1), id(2)], "valid, lowercase, deduplicated");
+        assert!(!r.truncated);
+        assert!(parse_failed_query(&format!("failed={}&failed_more=1", id(1))).truncated);
+        // Past the cap: ignored, and the report counts as truncated.
+        let many: Vec<String> = (0..MAX_REPORTED_FAILURES + 10).map(id).collect();
+        let r = parse_failed_query(&format!("since=3&failed={}", many.join(",")));
+        assert_eq!(r.ids.len(), MAX_REPORTED_FAILURES);
+        assert!(r.truncated);
     }
 
     fn manifest() -> RelayManifest {

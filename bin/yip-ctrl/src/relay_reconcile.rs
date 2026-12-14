@@ -67,6 +67,7 @@ const PHASE_HYDRATE: &str = "hydrate";
 const PHASE_DWELL: &str = "dwell";
 
 /// A relay as the reconciler sees it in one pass.
+#[derive(Clone)]
 struct Relay {
     info: RelayInfo,
     status: String,
@@ -228,7 +229,7 @@ pub(crate) fn op_reconcile_chunk(
     let mut total = ReconcileReport::default();
     for mesh_id in meshes {
         let can_start = in_progress < t.max_moves;
-        let res = needs_work(conn, &mesh_id, &relays, can_start).and_then(|work| {
+        let res = needs_work(conn, &mesh_id, &relays, can_start, now).and_then(|work| {
             if !work {
                 return Ok(MeshOutcome::default());
             }
@@ -268,6 +269,7 @@ fn needs_work(
     mesh_id: &str,
     relays: &[Relay],
     can_start: bool,
+    now: u64,
 ) -> Result<bool, StoreError> {
     let row = read_mesh(conn, mesh_id)?;
     if row.mv.is_some() {
@@ -276,10 +278,86 @@ fn needs_work(
     if !can_start {
         return Ok(false);
     }
-    Ok(match plan_start(mesh_id, &row, relays) {
+    Ok(match plan_start(conn, mesh_id, &row, relays, now)? {
         StartPlan::Begin(_) => true,
         StartPlan::Idle(note) => note.as_deref() != row.note.as_deref(),
     })
+}
+
+/// The rev as of which `relay_id` reported `network_id` refused or not
+/// loaded, if it currently does.
+fn failed_since(
+    conn: &Connection,
+    relay_id: &str,
+    network_id: &str,
+) -> Result<Option<u64>, StoreError> {
+    conn.query_row(
+        "SELECT rev FROM relay_failures WHERE relay_id = ?1 AND network_id = ?2",
+        params![relay_id, network_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .map_err(internal)
+    .map(|rev| rev.map(|r| r.max(0) as u64))
+}
+
+/// Hold `relay_id` out of `network_id`'s slots for
+/// [`MoveTimings::unhealthy_hold_secs`] (expired holds are dropped).
+fn hold(
+    tx: &Transaction<'_>,
+    relay_id: &str,
+    network_id: &str,
+    now: u64,
+    t: MoveTimings,
+) -> Result<(), StoreError> {
+    let now_sql = now.min(i64::MAX as u64) as i64;
+    let until = now
+        .saturating_add(t.unhealthy_hold_secs)
+        .min(i64::MAX as u64) as i64;
+    tx.execute(
+        "DELETE FROM relay_holds WHERE until <= ?1",
+        params![now_sql],
+    )
+    .map_err(internal)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO relay_holds (relay_id, network_id, until) VALUES (?1, ?2, ?3)",
+        params![relay_id, network_id, until],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+/// Relays that may not take a new slot for `network_id`: held out after a
+/// failed hydrate, or currently reporting the network failed.
+fn barred_for(conn: &Connection, network_id: &str, now: u64) -> Result<Vec<String>, StoreError> {
+    let now = now.min(i64::MAX as u64) as i64;
+    let mut stmt = conn
+        .prepare(
+            "SELECT relay_id FROM relay_holds WHERE network_id = ?1 AND until > ?2
+             UNION SELECT relay_id FROM relay_failures WHERE network_id = ?1",
+        )
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map(params![network_id, now], |r| r.get(0))
+        .map_err(internal)?;
+    rows.collect::<Result<_, _>>().map_err(internal)
+}
+
+/// Relays known to serve `network_id`: it is live in their manifest, they
+/// have acked its rev, and they do not report it failed.
+fn serving(conn: &Connection, network_id: &str) -> Result<Vec<String>, StoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.relay_id FROM relay_manifest m JOIN relays r ON r.id = m.relay_id
+             WHERE m.network_id = ?1 AND m.removed = 0 AND r.applied_rev >= m.rev
+               AND NOT EXISTS (SELECT 1 FROM relay_failures f
+                               WHERE f.relay_id = m.relay_id AND f.network_id = m.network_id)",
+        )
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map(params![network_id], |r| r.get(0))
+        .map_err(internal)?;
+    rows.collect::<Result<_, _>>().map_err(internal)
 }
 
 /// A mesh's relay row.
@@ -497,6 +575,24 @@ fn advance(
             out.moves = -1;
             return Ok(());
         }
+        if target.applied_rev >= mv.target_rev
+            && failed_since(tx, &to, &row.network_id)?.is_some_and(|rev| rev >= mv.target_rev)
+        {
+            // The relay acked the rev but refused the network or could not
+            // load it: a failed hydrate. Take the network back and hold the
+            // relay out of this network's slots.
+            clean_up(tx, &to, &row.network_id, out)?;
+            hold(tx, &to, &row.network_id, now, t)?;
+            eprintln!(
+                "yip-ctrl: relay {to} refused or could not load mesh {mesh_id}; \
+                 no slot for it in this mesh for {} s",
+                t.unhealthy_hold_secs
+            );
+            save_move(tx, mesh_id, None)?;
+            out.report.abandoned += 1;
+            out.moves = -1;
+            return Ok(());
+        }
         if target.applied_rev >= mv.target_rev {
             let pin = row.pin.as_deref().filter(|p| !p.is_empty());
             let list = apply_step(&row.current, &mv.step, pin);
@@ -561,7 +657,25 @@ enum StartPlan {
     Begin(Step),
 }
 
-fn plan_start(mesh_id: &str, row: &MeshRow, relays: &[Relay]) -> StartPlan {
+fn plan_start(
+    conn: &Connection,
+    mesh_id: &str,
+    row: &MeshRow,
+    relays: &[Relay],
+    now: u64,
+) -> Result<StartPlan, StoreError> {
+    // A relay held out of this network, or reporting it failed, takes no
+    // new slot in it.
+    let barred = barred_for(conn, &row.network_id, now)?;
+    let relays: Vec<Relay> = relays
+        .iter()
+        .map(|r| {
+            let mut r = r.clone();
+            r.info.eligible &= !barred.contains(&r.info.id);
+            r
+        })
+        .collect();
+    let relays = relays.as_slice();
     let infos: Vec<RelayInfo> = relays.iter().map(|r| r.info.clone()).collect();
     let pin = row.pin.as_deref().filter(|p| !p.is_empty());
     // `next_step` replaces the first non-kept slot it finds: offer it the
@@ -576,18 +690,31 @@ fn plan_start(mesh_id: &str, row: &MeshRow, relays: &[Relay]) -> StartPlan {
         } else {
             choice.degraded.then_some(NOTE_DEGRADED)
         };
-        return StartPlan::Idle(note.map(str::to_string));
+        return Ok(StartPlan::Idle(note.map(str::to_string)));
     };
     if let Some(to) = step_to(&step) {
         // Unpinned picks are always eligible; a pin may name any relay.
         if !find(relays, to).is_some_and(|r| r.info.eligible) {
-            return StartPlan::Idle(Some(match pin {
+            return Ok(StartPlan::Idle(Some(match pin {
                 Some(_) => format!("pinned relay {to} is not available"),
                 None => NOTE_NO_RELAY.to_string(),
-            }));
+            })));
         }
     }
-    StartPlan::Begin(step)
+    if let Step::RemoveSlot { from } = &step {
+        // Never drop the last relay known to serve the network (an offline
+        // one serves nobody anyway).
+        let from_offline = find(relays, from).is_some_and(|r| r.status == "offline");
+        let left = apply_step(&row.current, &step, pin);
+        let serving = serving(conn, &row.network_id)?;
+        if !from_offline && !left.iter().any(|id| serving.contains(id)) {
+            return Ok(StartPlan::Idle(Some(format!(
+                "{} does not serve the network yet; keeping {from}",
+                left.join(", ")
+            ))));
+        }
+    }
+    Ok(StartPlan::Begin(step))
 }
 
 fn start(
@@ -599,7 +726,7 @@ fn start(
     out: &mut MeshOutcome,
 ) -> Result<(), StoreError> {
     let pin = row.pin.as_deref().filter(|p| !p.is_empty());
-    let step = match plan_start(mesh_id, row, relays) {
+    let step = match plan_start(tx, mesh_id, row, relays, now)? {
         StartPlan::Idle(note) => return set_note(tx, mesh_id, row, note.as_deref()),
         StartPlan::Begin(step) => step,
     };
@@ -686,8 +813,8 @@ mod tests {
     };
 
     use crate::relay_store::{
-        op_ack_relay, op_add_relay, op_mesh_relays, op_pin_mesh_relays, op_put_mesh_roots,
-        op_relay_manifest, op_update_relay,
+        op_ack_relay, op_ack_relay_report, op_add_relay, op_mesh_relays, op_pin_mesh_relays,
+        op_put_mesh_roots, op_relay_manifest, op_update_relay, FailureReport,
     };
     use crate::store::{bump_revision, hex_encode, init_schema, op_compute_sync_deltas};
 
@@ -976,6 +1103,104 @@ mod tests {
         let man = op_relay_manifest(&f.c, "a", a_rev).unwrap();
         assert_eq!(man.removals, vec![net.clone()]);
         assert_eq!(*f.hub.subscribe("a").borrow(), manifest_rev(&f.c, "a"));
+    }
+
+    /// The relay pulls, has applied everything so far, and reports `nets`
+    /// as refused or not loaded.
+    fn ack_failed(c: &Connection, id: &str, now: u64, nets: &[&str]) {
+        let report = FailureReport {
+            ids: nets.iter().map(|s| (*s).to_string()).collect(),
+            truncated: false,
+        };
+        op_ack_relay_report(c, id, manifest_rev(c, id), now, &report).unwrap();
+    }
+
+    fn held(c: &Connection, relay: &str, net: &str) -> bool {
+        c.query_row(
+            "SELECT COUNT(*) FROM relay_holds WHERE relay_id = ?1 AND network_id = ?2",
+            params![relay, net],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+            > 0
+    }
+
+    /// `[a]` with `b` pinned: the add_slot to `b` is hydrating.
+    fn hydrating_to_b(f: &Fx, now: &mut u64) -> (String, String) {
+        let (m, net) = mesh(&f.c, 1);
+        relay(&f.c, "a", "eu", 1);
+        settle(f, now, T, &mut HashMap::new());
+        relay(&f.c, "b", "us", 2);
+        pin(&f.c, &m, Some(&["b"]));
+        ack_all(&f.c, *now);
+        assert_eq!(tick(f, *now, T).started, 1);
+        assert_eq!(moving(&f.c, &m).unwrap().phase, "hydrate");
+        (m, net)
+    }
+
+    #[test]
+    fn a_target_that_acks_with_the_network_refused_is_abandoned_and_held_out() {
+        // Pin conflict, bad chain or over --max-networks: the relay acks the
+        // rev but reports the network as failed. That is a failed hydrate,
+        // not an applied one.
+        let f = fx();
+        let mut now = 1_000;
+        let (m, net) = hydrating_to_b(&f, &mut now);
+        now += 5;
+        ack(&f.c, "a", now);
+        ack_failed(&f.c, "b", now, &[&net]);
+        let r = tick(&f, now, T);
+        assert_eq!((r.abandoned, r.published), (1, 0));
+        assert_eq!(view(&f.c, &m).relays, ids(&["a"]));
+        assert!(moving(&f.c, &m).is_none());
+        assert!(removed_from(&f.c, "b", &net), "the network is taken back");
+        assert!(held(&f.c, "b", &net));
+        // Held out for this network: no new move to b, a stays.
+        for _ in 0..20 {
+            now += 10;
+            ack_all(&f.c, now);
+            let r = tick(&f, now, T);
+            assert_eq!((r.started, r.published), (0, 0));
+            assert_eq!(view(&f.c, &m).relays, ids(&["a"]));
+        }
+        assert_eq!(
+            view(&f.c, &m).note.as_deref(),
+            Some("pinned relay b is not available")
+        );
+        // After the hold the move is tried again.
+        now += T.unhealthy_hold_secs;
+        ack_all(&f.c, now);
+        assert_eq!(tick(&f, now, T).started, 1);
+    }
+
+    #[test]
+    fn a_target_whose_failure_comes_later_never_becomes_the_only_relay() {
+        // b applies the network, [b, a] is published, then b reports it
+        // failed (it restarted over --max-networks, say): the remove_slot
+        // of a must not leave the mesh on b alone.
+        let f = fx();
+        let mut now = 1_000;
+        let (m, net) = hydrating_to_b(&f, &mut now);
+        now += 5;
+        ack_all(&f.c, now);
+        assert_eq!(tick(&f, now, T).published, 1);
+        assert_eq!(view(&f.c, &m).relays, ids(&["b", "a"]));
+        for _ in 0..30 {
+            now += 10;
+            ack(&f.c, "a", now);
+            ack_failed(&f.c, "b", now, &[&net]);
+            tick(&f, now, T);
+            let relays = view(&f.c, &m).relays;
+            assert!(relays.contains(&"a".to_string()), "{relays:?}");
+        }
+        assert!(!removed_from(&f.c, "a", &net));
+        // Once b serves the network, the move completes.
+        for _ in 0..20 {
+            now += 10;
+            ack_all(&f.c, now);
+            tick(&f, now, T);
+        }
+        assert_eq!(view(&f.c, &m).relays, ids(&["b"]));
     }
 
     #[test]
@@ -1516,7 +1741,9 @@ mod tests {
         })
         .await
         .unwrap();
-        s.ack_relay("a".into(), 0, 1_000).await.unwrap();
+        s.ack_relay("a".into(), 0, 1_000, FailureReport::default())
+            .await
+            .unwrap();
         // Two meshes per writer command: three commands cover all five.
         let r = s.reconcile_in_chunks(1_000, T, 2).await.unwrap();
         assert_eq!(r.started, 5);
@@ -1579,7 +1806,9 @@ mod tests {
             async move {
                 for id in ["a", "b"] {
                     let rev = s.relay_manifest(id.into(), 0).await.unwrap().rev;
-                    s.ack_relay(id.into(), rev, now).await.unwrap();
+                    s.ack_relay(id.into(), rev, now, FailureReport::default())
+                        .await
+                        .unwrap();
                 }
             }
         };

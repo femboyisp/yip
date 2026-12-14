@@ -64,6 +64,7 @@ pub(crate) enum RelayCmd {
         relay_id: String,
         since: u64,
         now: u64,
+        failed: FailureReport,
         reply: Reply<()>,
     },
 }
@@ -144,18 +145,21 @@ impl StoreHandle {
         .await
     }
 
-    /// Record that a relay has applied its manifest up to `since` and
-    /// pulled at `now`.
+    /// Record that a relay has applied its manifest up to `since`, pulled
+    /// at `now`, and failed the networks in `failed` (see
+    /// [`op_ack_relay_report`]).
     pub async fn ack_relay(
         &self,
         relay_id: String,
         since: u64,
         now: u64,
+        failed: FailureReport,
     ) -> Result<(), StoreError> {
         self.relay_request(|reply| RelayCmd::AckRelay {
             relay_id,
             since,
             now,
+            failed,
             reply,
         })
         .await
@@ -205,9 +209,10 @@ pub(crate) fn dispatch(conn: &Connection, hub: &RelayHub, cmd: RelayCmd) {
             relay_id,
             since,
             now,
+            failed,
             reply,
         } => {
-            let _ = reply.send(op_ack_relay(conn, &relay_id, since, now));
+            let _ = reply.send(op_ack_relay_report(conn, &relay_id, since, now, &failed));
         }
     }
 }
@@ -799,15 +804,74 @@ pub(crate) fn op_relay_manifest(
     })
 }
 
+/// The networks a relay reported, on one pull, as refused or not loaded
+/// as of the rev it acknowledges (#386). Ids are already validated (32
+/// lowercase hex) and capped by the HTTP layer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FailureReport {
+    pub ids: Vec<String>,
+    /// The relay (or the cap) left ids out: record these, clear nothing.
+    pub truncated: bool,
+}
+
+/// A pull that reported no failures.
+#[cfg(test)]
 pub(crate) fn op_ack_relay(
     conn: &Connection,
     relay_id: &str,
     since: u64,
     now: u64,
 ) -> Result<(), StoreError> {
+    op_ack_relay_report(conn, relay_id, since, now, &FailureReport::default())
+}
+
+/// Record a relay's pull at `now` acknowledging `since`, and with it the
+/// networks it failed as of `since`, in one transaction, so its applied
+/// rev never advances without its failures.
+///
+/// Failures are recorded only for an acknowledgement of a rev this
+/// controller issued (`0 < since <= manifest_rev`): a `since=0` pull (a
+/// restarted relay) has applied nothing yet. Then the report replaces the
+/// relay's recorded failures (a truncated one only adds): a network no
+/// longer reported has been applied. Only networks live in the relay's
+/// manifest are recorded, each with `rev = since`.
+pub(crate) fn op_ack_relay_report(
+    conn: &Connection,
+    relay_id: &str,
+    since: u64,
+    now: u64,
+    failed: &FailureReport,
+) -> Result<(), StoreError> {
     let since = since.min(i64::MAX as u64) as i64;
     let now = now.min(i64::MAX as u64) as i64;
-    let n = conn
+    let tx = conn.unchecked_transaction().map_err(internal)?;
+    let manifest_rev: Option<i64> = tx
+        .query_row(
+            "SELECT manifest_rev FROM relays WHERE id = ?1",
+            params![relay_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    if manifest_rev.is_some_and(|rev| since > 0 && since <= rev) {
+        if !failed.truncated {
+            tx.execute(
+                "DELETE FROM relay_failures WHERE relay_id = ?1",
+                params![relay_id],
+            )
+            .map_err(internal)?;
+        }
+        for network_id in &failed.ids {
+            tx.execute(
+                "INSERT OR REPLACE INTO relay_failures (relay_id, network_id, rev)
+                 SELECT relay_id, network_id, ?3 FROM relay_manifest
+                 WHERE relay_id = ?1 AND network_id = ?2 AND removed = 0",
+                params![relay_id, network_id, since],
+            )
+            .map_err(internal)?;
+        }
+    }
+    let n = tx
         .execute(
             "UPDATE relays SET applied_rev = MAX(applied_rev, MIN(?2, manifest_rev)),
                  last_seen = ?3,
@@ -821,7 +885,7 @@ pub(crate) fn op_ack_relay(
             "relay '{relay_id}' not found"
         )));
     }
-    Ok(())
+    tx.commit().map_err(internal)
 }
 
 #[cfg(test)]
@@ -1430,6 +1494,56 @@ mod tests {
             op_ack_relay(&c, "nope", 1, 1),
             Err(StoreError::NotFound(_))
         ));
+    }
+
+    fn failures(c: &Connection, relay: &str) -> Vec<(String, i64)> {
+        let mut stmt = c
+            .prepare(
+                "SELECT network_id, rev FROM relay_failures WHERE relay_id = ?1
+                 ORDER BY network_id",
+            )
+            .unwrap();
+        stmt.query_map(params![relay], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn ack_records_reported_failures_until_a_clean_report() {
+        let c = mem_with_mesh(MESH, &[]);
+        relay(&c, "a");
+        let (n1, n2, n3) = (
+            format!("{:032x}", 1),
+            format!("{:032x}", 2),
+            format!("{:032x}", 3),
+        );
+        manifest_upsert(&c, "a", &n1).unwrap();
+        manifest_upsert(&c, "a", &n2).unwrap();
+        let report = |ids: &[&str], truncated: bool| FailureReport {
+            ids: ids.iter().map(|s| (*s).to_string()).collect(),
+            truncated,
+        };
+        // Only ids in the relay's live manifest count: not n3, not junk.
+        op_ack_relay_report(&c, "a", 2, 100, &report(&[&n1, &n3, "zz"], false)).unwrap();
+        assert_eq!(failures(&c, "a"), vec![(n1.clone(), 2)]);
+        // A `since=0` pull (a restarted relay) knows nothing yet: kept.
+        op_ack_relay_report(&c, "a", 0, 110, &report(&[], false)).unwrap();
+        assert_eq!(failures(&c, "a"), vec![(n1.clone(), 2)]);
+        // A truncated report only adds.
+        op_ack_relay_report(&c, "a", 2, 120, &report(&[&n2], true)).unwrap();
+        assert_eq!(failures(&c, "a"), vec![(n1.clone(), 2), (n2.clone(), 2)]);
+        // A full report replaces: n1 now applied.
+        op_ack_relay_report(&c, "a", 2, 130, &report(&[&n2], false)).unwrap();
+        assert_eq!(failures(&c, "a"), vec![(n2.clone(), 2)]);
+        // A removed network's failure is not recorded.
+        manifest_remove(&c, "a", &n2).unwrap();
+        op_ack_relay_report(&c, "a", 3, 140, &report(&[&n2], false)).unwrap();
+        assert_eq!(failures(&c, "a"), vec![]);
+        // A plain ack is a report of no failures.
+        op_ack_relay_report(&c, "a", 3, 150, &report(&[&n1], false)).unwrap();
+        op_ack_relay(&c, "a", 3, 160).unwrap();
+        assert_eq!(failures(&c, "a"), vec![]);
     }
 
     #[test]

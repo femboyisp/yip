@@ -8,11 +8,17 @@
 //! running server, and only then is its rev saved. The first request after
 //! every start asks from 0, so a restarted relay always gets a full snapshot.
 //!
+//! Networks the relay refused (pin conflict, bad chain) or could not load
+//! (`--max-networks`) are reported on the next request
+//! (`&failed=<id>,…`, at most [`MAX_REPORTED_FAILURES`]), which also
+//! acknowledges the rev they failed at, until they apply or leave the
+//! manifest: the controller must not count the ack as serving them.
+//!
 //! The `--roots-dir` rescan reads the same files, so it agrees with the
 //! pull. Both hold one gate while they touch the directory and the server,
 //! so a rescan that read the directory before a pull cannot apply its stale
 //! view after it.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,7 +26,7 @@ use std::time::{Duration, Instant};
 use boring::ssl::{SslConnector, SslMethod};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
-use yip_proto::ctrl::SignedRelayManifest;
+use yip_proto::ctrl::{SignedRelayManifest, MAX_REPORTED_FAILURES};
 use yip_rendezvous::ctrl_pull::{self, Applied, PullError, PINS_DIR};
 use yip_rendezvous::roots_dir::hex16;
 use yip_rendezvous::RendezvousServer;
@@ -518,6 +524,31 @@ pub(crate) struct Puller {
     /// Limit on a whole request ([`REQUEST_DEADLINE`]).
     pub(crate) request_deadline: Duration,
     logged_refusals: HashSet<(String, String)>,
+    /// Networks this relay's manifest lists that it refused or could not
+    /// load, reported on every request until they apply or leave.
+    failed: BTreeMap<[u8; 16], Failure>,
+}
+
+/// Why a pulled network is not served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Failure {
+    /// Its chain was refused (pin conflict, bad chain).
+    Refused,
+    /// Accepted, but `--max-networks` was reached; retried with these keys
+    /// when a removal makes room.
+    NotLoaded(Vec<[u8; 32]>),
+}
+
+/// A network id: exactly 32 hex digits, either case.
+fn parse_id(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
 }
 
 impl Puller {
@@ -536,7 +567,28 @@ impl Puller {
             read_timeout: READ_TIMEOUT,
             request_deadline: REQUEST_DEADLINE,
             logged_refusals: HashSet::new(),
+            failed: BTreeMap::new(),
         }
+    }
+
+    /// The `&failed=…` query suffix for the next request: empty for
+    /// `since=0` (nothing applied yet) or when nothing failed.
+    fn failed_query(&self) -> String {
+        if self.since == 0 || self.failed.is_empty() {
+            return String::new();
+        }
+        let ids: Vec<String> = self
+            .failed
+            .keys()
+            .take(MAX_REPORTED_FAILURES)
+            .map(hex16)
+            .collect();
+        let more = if self.failed.len() > MAX_REPORTED_FAILURES {
+            "&failed_more=1"
+        } else {
+            ""
+        };
+        format!("&failed={}{more}", ids.join(","))
     }
 
     #[cfg(test)]
@@ -594,11 +646,12 @@ impl Puller {
     async fn fetch_inner(&self) -> Result<SignedRelayManifest, String> {
         let t = &self.target;
         let request = format!(
-            "GET {}/v1/relays/roots?since={} HTTP/1.1\r\nHost: {}\r\n\
+            "GET {}/v1/relays/roots?since={}{} HTTP/1.1\r\nHost: {}\r\n\
              Authorization: Bearer {}\r\nAccept: application/json\r\n\
              Connection: close\r\n\r\n",
             t.url.base_path,
             self.since,
+            self.failed_query(),
             t.url.host_header(),
             t.token
         );
@@ -642,7 +695,7 @@ impl Puller {
         let dir = self.target.roots_dir.clone();
         let relay_id = self.target.relay_id.clone();
         let ctrl_pub = self.target.ctrl_pub;
-        let (rev, have, applied) = tokio::task::spawn_blocking(move || {
+        let (rev, have, applied, listed) = tokio::task::spawn_blocking(move || {
             let have = ctrl_pull::load_rev(&dir, &relay_id);
             let m = ctrl_pull::verify_manifest(&signed, &ctrl_pub, &relay_id, have).map_err(
                 |e| match e {
@@ -658,12 +711,22 @@ impl Puller {
             )?;
             let applied = ctrl_pull::apply_manifest(&dir, m)
                 .map_err(|e| format!("writing manifest rev {} to --roots-dir: {e}", m.rev))?;
-            Ok::<_, String>((m.rev, have, applied))
+            // A full snapshot lists every network this relay should serve.
+            let listed: Option<HashSet<[u8; 16]>> = m.full_snapshot.then(|| {
+                m.upserts
+                    .iter()
+                    .filter_map(|e| parse_id(&e.network_id))
+                    .collect()
+            });
+            Ok::<_, String>((m.rev, have, applied, listed))
         })
         .await
         .map_err(|e| format!("manifest apply task failed: {e}"))??;
 
         self.apply_in_process(&applied).await;
+        if let Some(listed) = listed {
+            self.failed.retain(|id, _| listed.contains(id));
+        }
 
         if rev != have {
             let dir = self.target.roots_dir.clone();
@@ -679,7 +742,9 @@ impl Puller {
 
     /// Apply what `apply_manifest` changed to the running server: upserts
     /// with their effective root set, removals (closing their TLS tunnels).
-    /// Each refused entry is logged once.
+    /// Each refused entry is logged once. Tracks what failed for the next
+    /// request's report: refused entries, and upserts over `--max-networks`
+    /// (retried once removals have made room).
     async fn apply_in_process(&mut self, applied: &Applied) {
         let mut over_limit = 0usize;
         {
@@ -687,6 +752,7 @@ impl Puller {
             for (id, keys) in &applied.upserted {
                 let current = srv.network_roots(id);
                 if current == Some(keys.as_slice()) {
+                    self.failed.remove(id);
                     continue;
                 }
                 let verb = if current.is_some() {
@@ -696,11 +762,14 @@ impl Puller {
                 };
                 if srv.set_network_roots(*id, keys.clone()) {
                     eprintln!("yip-rendezvous: {verb} network {} (yip-ctrl)", hex16(id));
+                    self.failed.remove(id);
                 } else {
                     over_limit += 1;
+                    self.failed.insert(*id, Failure::NotLoaded(keys.clone()));
                 }
             }
             for id in &applied.removed {
+                self.failed.remove(id);
                 if srv.network_roots(id).is_none() {
                     continue;
                 }
@@ -711,6 +780,22 @@ impl Puller {
                     if evicted == 1 { "" } else { "s" }
                 );
             }
+            // Removals may have made room for networks that did not fit;
+            // and the --roots-dir rescan may have loaded some meanwhile.
+            self.failed.retain(|id, why| match why {
+                Failure::Refused => true,
+                Failure::NotLoaded(keys) => {
+                    if srv.network_roots(id) == Some(keys.as_slice()) {
+                        return false;
+                    }
+                    if srv.set_network_roots(*id, keys.clone()) {
+                        eprintln!("yip-rendezvous: added network {} (yip-ctrl)", hex16(id));
+                        over_limit = over_limit.saturating_sub(1);
+                        return false;
+                    }
+                    true
+                }
+            });
             if over_limit > 0 {
                 eprintln!(
                     "warning: --max-networks ({}) reached: {over_limit} pulled network{} not \
@@ -727,6 +812,9 @@ impl Puller {
                 .retain(|key, _| key.0.is_none_or(|n| !applied.removed.contains(&n)));
         }
         for refusal in &applied.refused {
+            if let Some(id) = parse_id(&refusal.0) {
+                self.failed.insert(id, Failure::Refused);
+            }
             if self.logged_refusals.contains(refusal) {
                 continue;
             }
@@ -800,12 +888,22 @@ mod tests {
         full: bool,
         upserts: Vec<RootsEntry>,
     ) -> String {
+        signed_manifest_with(ctrl, rev, full, upserts, Vec::new())
+    }
+
+    fn signed_manifest_with(
+        ctrl: &SigningKey,
+        rev: u64,
+        full: bool,
+        upserts: Vec<RootsEntry>,
+        removals: Vec<String>,
+    ) -> String {
         let m = RelayManifest {
             relay_id: RELAY.into(),
             rev,
             full_snapshot: full,
             upserts,
-            removals: Vec::new(),
+            removals,
         };
         let sig = ctrl.sign(&manifest_signing_bytes(&m)).to_bytes();
         serde_json::to_string(&SignedRelayManifest {
@@ -1390,6 +1488,110 @@ mod tests {
         );
         assert_eq!((p.since(), ctrl_pull::load_rev(&dir, RELAY)), (4, 4));
         assert!(server.lock().await.network_roots(&net).is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_refused_network_is_reported_until_it_applies() {
+        let dir = temp_dir("report-refused");
+        let ctrl = key(1);
+        let (a, b) = (key(2), key(3));
+        let net = [0x21u8; 16];
+        let good = entry(&net, &[signed_set(&a, 1, &[pk(&a)])]);
+        // An earlier pull pinned the network to CA a.
+        ctrl_pull::apply_manifest(
+            &dir,
+            &RelayManifest {
+                relay_id: RELAY.into(),
+                rev: 1,
+                full_snapshot: false,
+                upserts: vec![good.clone()],
+                removals: Vec::new(),
+            },
+        )
+        .unwrap();
+        let conflict = entry(&net, &[signed_set(&b, 1, &[pk(&b)])]);
+        let (port, mut heads) = fake_ctrl(vec![
+            http_ok(&signed_manifest(&ctrl, 3, true, vec![conflict])),
+            http_ok(&signed_manifest(&ctrl, 4, false, vec![good])),
+            http_ok(&signed_manifest(&ctrl, 4, false, Vec::new())),
+        ])
+        .await;
+        let server = new_server();
+        let mut p = puller(port, &dir, &ctrl, &server);
+        p.pull_once().await.unwrap();
+        assert_eq!(
+            request_line(&heads.recv().await.unwrap()),
+            "GET /v1/relays/roots?since=0 HTTP/1.1"
+        );
+        // The refused network is reported with the rev that refused it.
+        p.pull_once().await.unwrap();
+        assert_eq!(
+            request_line(&heads.recv().await.unwrap()),
+            format!(
+                "GET /v1/relays/roots?since=3&failed={} HTTP/1.1",
+                hex16(&net)
+            )
+        );
+        assert!(server.lock().await.network_roots(&net).is_some());
+        // Applied: no longer reported.
+        p.pull_once().await.unwrap();
+        assert_eq!(
+            request_line(&heads.recv().await.unwrap()),
+            "GET /v1/relays/roots?since=4 HTTP/1.1"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_network_over_max_networks_is_reported_until_it_loads() {
+        let dir = temp_dir("report-full");
+        let ctrl = key(1);
+        let (a, b) = (key(2), key(3));
+        let (n1, n2) = ([0x31u8; 16], [0x32u8; 16]);
+        let (e1, e2) = (
+            entry(&n1, &[signed_set(&a, 1, &[pk(&a)])]),
+            entry(&n2, &[signed_set(&b, 1, &[pk(&b)])]),
+        );
+        let (port, mut heads) = fake_ctrl(vec![
+            http_ok(&signed_manifest(&ctrl, 1, true, vec![e1, e2])),
+            http_ok(&signed_manifest_with(
+                &ctrl,
+                2,
+                false,
+                Vec::new(),
+                vec![hex16(&n1)],
+            )),
+            http_ok(&signed_manifest(&ctrl, 2, false, Vec::new())),
+        ])
+        .await;
+        let server = Arc::new(Mutex::new(
+            RendezvousServer::new_multi_network(0, HashMap::new(), false).with_limits(
+                yip_rendezvous::server::Limits {
+                    max_networks: 1,
+                    ..Default::default()
+                },
+            ),
+        ));
+        let mut p = puller(port, &dir, &ctrl, &server);
+        p.pull_once().await.unwrap();
+        heads.recv().await.unwrap();
+        assert!(server.lock().await.network_roots(&n2).is_none());
+        p.pull_once().await.unwrap();
+        assert_eq!(
+            request_line(&heads.recv().await.unwrap()),
+            format!(
+                "GET /v1/relays/roots?since=1&failed={} HTTP/1.1",
+                hex16(&n2)
+            )
+        );
+        // n1's removal made room: n2 loads at once and is no longer reported.
+        assert!(server.lock().await.network_roots(&n2).is_some());
+        p.pull_once().await.unwrap();
+        assert_eq!(
+            request_line(&heads.recv().await.unwrap()),
+            "GET /v1/relays/roots?since=2 HTTP/1.1"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

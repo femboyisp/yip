@@ -632,6 +632,26 @@ fn create_tables(conn: &Connection) -> Result<(), StoreError> {
             removed INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (relay_id, network_id)
         );
+        CREATE INDEX IF NOT EXISTS relay_manifest_network ON relay_manifest(network_id);
+
+        -- Networks a relay reported refused or not loaded, as of `rev`.
+        CREATE TABLE IF NOT EXISTS relay_failures (
+            relay_id TEXT NOT NULL REFERENCES relays(id) ON DELETE CASCADE,
+            network_id TEXT NOT NULL,
+            rev INTEGER NOT NULL,
+            PRIMARY KEY (relay_id, network_id)
+        );
+        CREATE INDEX IF NOT EXISTS relay_failures_network ON relay_failures(network_id);
+
+        -- A relay that failed a hydrate gets no new slot for that network
+        -- until `until`.
+        CREATE TABLE IF NOT EXISTS relay_holds (
+            relay_id TEXT NOT NULL REFERENCES relays(id) ON DELETE CASCADE,
+            network_id TEXT NOT NULL,
+            until INTEGER NOT NULL,
+            PRIMARY KEY (relay_id, network_id)
+        );
+        CREATE INDEX IF NOT EXISTS relay_holds_network ON relay_holds(network_id);
         ",
     )
     .map_err(|e| StoreError::Internal(format!("init schema: {e}")))

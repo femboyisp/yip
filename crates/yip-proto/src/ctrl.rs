@@ -248,6 +248,12 @@ pub struct SignedRelayManifest {
     pub sig_hex: String,
 }
 
+/// Most network ids a relay reports as failed on one pull
+/// (`GET /v1/relays/roots?since=N&failed=<id>,<id>…`, #386): ids it refused
+/// or could not load as of rev `N`. A relay with more sends the first ones
+/// and `failed_more=1`; the controller ignores ids past this many.
+pub const MAX_REPORTED_FAILURES: usize = 256;
+
 /// Domain separation prefix for relay manifest signatures.
 pub const RELAY_MANIFEST_CONTEXT: &[u8] = b"yip-ctrl relay manifest v1\0";
 
