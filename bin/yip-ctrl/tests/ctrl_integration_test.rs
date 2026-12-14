@@ -55,6 +55,8 @@ struct Opts {
     grace: Duration,
     /// Relay long-poll hold.
     hold: Duration,
+    /// First pause between unacknowledged relay pulls (zero: none).
+    untrusted_backoff: Duration,
 }
 
 impl Default for Opts {
@@ -63,6 +65,7 @@ impl Default for Opts {
             relay_key: Some(relay_signing_key()),
             grace: Duration::ZERO,
             hold: yip_ctrl::relay_http::RELAY_LONG_POLL_TIMEOUT,
+            untrusted_backoff: yip_ctrl::relay_hub::UNTRUSTED_BACKOFF_MIN,
         }
     }
 }
@@ -74,10 +77,14 @@ async fn start_ctrl_with(db_path: &std::path::Path, opts: Opts) -> Ctrl {
         relay_key,
         grace,
         hold,
+        untrusted_backoff,
     } = opts;
     let presence = Arc::new(PresenceHub::new());
-    let store =
-        StoreHandle::open(db_path, presence, Arc::new(RelayHub::new())).expect("open store");
+    let hub = RelayHub::with_untrusted_backoff(
+        untrusted_backoff,
+        yip_ctrl::relay_hub::UNTRUSTED_BACKOFF_MAX,
+    );
+    let store = StoreHandle::open(db_path, presence, Arc::new(hub)).expect("open store");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = watch::channel(false);
@@ -1770,10 +1777,13 @@ async fn relay_reconcile_waits_out_the_startup_grace() {
 async fn relay_pull_from_an_unissued_revision_is_not_an_ack() {
     let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
     let token = create_relay(addr, "relay-a").await;
-    // Ahead of the controller: a full snapshot, but no ack (not healthy).
+    // Ahead of the controller (#457): its rev is raised to the relay's,
+    // and it gets a full snapshot at that rev with a fresh tag, but no ack
+    // (not healthy).
     let m = pull_ok(addr, &token, 5).await;
     assert!(m.manifest.full_snapshot);
-    assert_eq!(m.manifest.rev, 0);
+    assert_eq!(m.manifest.rev, 5);
+    assert!(yip_proto::ctrl::is_rev_tag(&m.manifest.rev_tag));
     let mesh = ca_mesh_with_roots(addr).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let v = loop {
@@ -1786,8 +1796,11 @@ async fn relay_pull_from_an_unissued_revision_is_not_an_ack() {
     };
     assert!(v.moving.is_none(), "an unacked relay gets no slot: {v:?}");
 
-    // A real pull acks; the next pass (nudged by the pin) starts on it.
+    // A pull from 0 acknowledges nothing at rev 5: still no slot.
     pull_ok(addr, &token, 0).await;
+    // The pull from the raised rev with its tag acks; the next pass
+    // (nudged by the weight change) starts on it.
+    pull_after(addr, &token, &m).await;
     let (st, body) = http_json(
         addr,
         "PATCH",
@@ -1962,6 +1975,8 @@ async fn a_pull_without_its_revs_tag_gets_a_full_snapshot_and_acks_nothing() {
         &db,
         Opts {
             hold: Duration::from_secs(2),
+            // Every malformed tag in a row is answered (no pacing here).
+            untrusted_backoff: Duration::ZERO,
             ..Opts::default()
         },
     )
@@ -2001,6 +2016,45 @@ async fn a_pull_without_its_revs_tag_gets_a_full_snapshot_and_acks_nothing() {
     assert!(!got.manifest.full_snapshot);
     assert_eq!(got.manifest.rev_tag, tag);
     assert_eq!(relay_acks(&db, "relay-a"), (rev as i64, 1));
+    let _ = c.shutdown.send(true);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn unacknowledged_pulls_are_paced_per_relay() {
+    // #457: a relay that never sends this controller's tag gets a full
+    // snapshot for its first such pull, then 429 until a pause has passed;
+    // an acknowledging pull starts the pacing over.
+    let dir = db_dir("pacing");
+    let db = dir.join("ctrl.db");
+    let c = start_ctrl_with(
+        &db,
+        Opts {
+            hold: Duration::from_millis(100),
+            untrusted_backoff: Duration::from_millis(400),
+            ..Opts::default()
+        },
+    )
+    .await;
+    let (token, _, _, _, m) = relay_serving_a_mesh(c.addr).await;
+    let untagged = format!("/v1/relays/roots?since={}", m.manifest.rev);
+    let auth = format!("Bearer {token}");
+    let first = pull_query(c.addr, &token, &format!("since={}", m.manifest.rev)).await;
+    assert!(first.manifest.full_snapshot);
+    let (st, body) = http_json(c.addr, "GET", &untagged, Some(&auth), "").await;
+    assert_eq!(st, 429, "{body}");
+    assert!(body.contains("retry in 1 s"), "{body}");
+    // A pull from 0 is never paced (a restarted relay), and acks nothing.
+    pull_query(c.addr, &token, "since=0").await;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    pull_query(c.addr, &token, &format!("since={}", m.manifest.rev)).await;
+    let (st, _) = http_json(c.addr, "GET", &untagged, Some(&auth), "").await;
+    assert_eq!(st, 429, "the pause doubled");
+    // Acknowledging (with the tag) starts it over.
+    pull_after(c.addr, &token, &m).await;
+    pull_query(c.addr, &token, &format!("since={}", m.manifest.rev)).await;
+    let (st, _) = http_json(c.addr, "GET", &untagged, Some(&auth), "").await;
+    assert_eq!(st, 429);
     let _ = c.shutdown.send(true);
     let _ = std::fs::remove_dir_all(dir);
 }

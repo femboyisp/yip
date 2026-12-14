@@ -247,7 +247,9 @@ from, and moves the minimum number of networks when a relay comes or goes.
   than 45 s (three long-poll timeouts); it is healthy again after its next
   successful pull. Being unhealthy never moves existing assignments: only a
   `status` change does, so a short controller-to-relay blip causes no
-  churn. *(Implemented as: a hydrate that times out holds the relay out of
+  churn. *(Implemented as: only an acknowledging pull counts as one (a
+  `since` with its tag, or `since=0` while nothing was issued to the relay),
+  so a relay refusing every manifest goes stale (#457). A hydrate that times out holds the relay out of
   new slots for `--relay-unhealthy-hold-secs` (600 s), and only a pull after
   the hold clears it. A relay that acks a manifest but reports the network
   refused or not loaded is held out of **that network** for the same 600 s,
@@ -311,17 +313,20 @@ from, and moves the minimum number of networks when a relay comes or goes.
   response whose `relay_id` isn't its own or whose `rev` is below its
   persisted `rev`, so a replayed old response can't revert a rotated root
   set or bring back a removed network. *(Implemented as: an equal `rev` is a
-  re-delivery and accepted. A refusal logs, at most once a minute, that if
-  `yip-ctrl` was restored from a backup the operator must delete
-  `<roots-dir>/.ctrl-rev` on each relay and restart it. While refusing, the
-  relay asks with `since=0`, which never counts as an acknowledgement, so a
-  restored controller whose rev catches up cannot take the saved rev as an
-  ack and send only later rows; the first full snapshot at or past the saved
-  rev applies whole. A running relay that does not pull between the restore
-  and the catch-up is covered by `rev_tag`: it sends `since=S&tag=T`, the
-  restored controller never drew `T` for `S`, so it answers with a full
-  snapshot and records no ack. No manual step is needed after a restore;
-  deleting `.ctrl-rev` only heals a refusing relay sooner.)* Signing (not
+  re-delivery and accepted. The manifest also signs its base `(base_rev,
+  base_tag)`, the `since` and tag a delta was built from (`(0, "")` for a
+  full snapshot), and a relay applies a delta only on exactly that state
+  (#457), so a delta from a lost timeline cannot be replayed onto it. A
+  refused replay is logged at most once a minute; the relay then asks from
+  its saved rev and tag. A controller whose rev for the relay is below that
+  `since` (restored from a backup) raises it to `since`, draws a fresh tag
+  and answers a full snapshot at that rev, which the relay applies at once.
+  One whose rev has caught up on another timeline never drew the relay's
+  tag, so it answers a full snapshot and records no ack. No manual step is
+  needed after a restore; deleting `.ctrl-rev` forces a full resync.
+  Pulls with `since > 0` that acknowledge nothing are paced per relay
+  (answered at once, then `429` until a pause doubling from 1 s to 30 s,
+  reset by an acknowledging pull).)* Signing (not
   only TLS) keeps it safe behind the proxies #440 already has to handle.
 - Apply: write `<network-id>.roots` to a temp name and `rename(2)` it in;
   unlink removals; then apply in-process at once (`set_network_roots` /

@@ -62,6 +62,10 @@ pub enum PullError {
         got: u64,
         have: u64,
     },
+    /// A delta built on another state than the `since` and tag this relay
+    /// asked from (#457): replayed from another timeline, or crossed with
+    /// another request.
+    BaseMismatch,
     Io(io::Error),
 }
 
@@ -74,6 +78,10 @@ impl std::fmt::Display for PullError {
             PullError::Replay { got, have } => {
                 write!(f, "manifest rev {got} is older than applied rev {have}")
             }
+            PullError::BaseMismatch => write!(
+                f,
+                "manifest is a delta built on another revision than this relay asked from"
+            ),
             PullError::Io(e) => write!(f, "{e}"),
         }
     }
@@ -114,19 +122,33 @@ const MAX_ROOT_SET_HEX: usize = 2 * (8 + 2 + (u16::MAX as usize) * (32 + 1 + 16 
 /// Longest network id kept verbatim in [`Applied::refused`] (log hygiene).
 const MAX_LOGGED_ID: usize = 64;
 
-/// Check `s` against the controller key `ctrl_pub` and this relay's
-/// `relay_id` and last applied `have_rev`, and return its manifest.
+/// What a pull asked from: the `since` and `tag` of its request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Asked<'a> {
+    pub since: u64,
+    pub tag: Option<&'a str>,
+}
+
+/// Check `s` against the controller key `ctrl_pub`, this relay's
+/// `relay_id` and last applied `have_rev`, and what the request `asked`
+/// from, and return its manifest.
 ///
 /// Fields wider than the signing encoding's length prefixes (ids over
 /// `u16::MAX` bytes, more than `u16::MAX` chain links, counts or links over
 /// `u32::MAX`) are [`PullError::Malformed`], refused before the signing bytes
 /// are built. The signature is checked with `verify_strict`. An equal `rev`
 /// is a re-delivery and is accepted; a lower one is [`PullError::Replay`].
+///
+/// A full snapshot's signed base must be `(0, "")`. A delta's must be
+/// exactly the `since > 0` and tag the request asked with (#457), else
+/// [`PullError::BaseMismatch`]: a delta is only ever applied on the state
+/// it was built on.
 pub fn verify_manifest<'a>(
     s: &'a SignedRelayManifest,
     ctrl_pub: &[u8; 32],
     relay_id: &str,
     have_rev: u64,
+    asked: Asked<'_>,
 ) -> Result<&'a RelayManifest, PullError> {
     let m = &s.manifest;
     check_widths(m)?;
@@ -149,6 +171,16 @@ pub fn verify_manifest<'a>(
             have: have_rev,
         });
     }
+    if m.full_snapshot {
+        if m.base_rev != 0 || !m.base_tag.is_empty() {
+            return Err(PullError::Malformed("a full snapshot with a base"));
+        }
+    } else if asked.since == 0
+        || m.base_rev != asked.since
+        || asked.tag != Some(m.base_tag.as_str())
+    {
+        return Err(PullError::BaseMismatch);
+    }
     Ok(m)
 }
 
@@ -163,6 +195,11 @@ fn check_widths(m: &RelayManifest) -> Result<(), PullError> {
     if !(m.rev_tag.is_empty() || is_rev_tag(&m.rev_tag)) {
         return Err(PullError::Malformed(
             "rev tag is not 32 lowercase hex digits",
+        ));
+    }
+    if !(m.base_tag.is_empty() || is_rev_tag(&m.base_tag)) {
+        return Err(PullError::Malformed(
+            "base tag is not 32 lowercase hex digits",
         ));
     }
     if !fits_u32(m.upserts.len()) {
@@ -693,15 +730,16 @@ impl PullState {
         format!("since={}{tag}{failed}", self.since)
     }
 
-    /// A manifest was refused as a replay ([`PullError::Replay`]): ask for
-    /// full snapshots (`since=0`) until one applies. A `since` at the saved
-    /// rev would count as an ack once a restored controller's rev caught
-    /// up, and it would then send only its rows after that rev, silently
-    /// losing its earlier changes; a `since=0` request never acks, and the
-    /// first full snapshot at or past the saved rev applies whole.
-    pub fn refused_replay(&mut self) {
-        self.since = 0;
-        self.tag = None;
+    /// A manifest was refused as a replay ([`PullError::Replay`]): ask from
+    /// the rev and tag saved on disk (`saved`, `saved_tag`) next. A
+    /// controller behind that rev (restored from a backup) raises its rev
+    /// for this relay to it and answers a full snapshot at it, which
+    /// applies (#457). One whose rev has caught up on another timeline
+    /// never drew `saved_tag` for it, so it answers a full snapshot too and
+    /// takes no ack; asking from 0 instead would never heal a relay ahead
+    /// of a controller with nothing to change for it.
+    pub fn refused_replay(&mut self, saved: u64, saved_tag: Option<String>) {
+        self.set_since(saved, saved_tag);
     }
 
     /// The networks currently reported as failed, and why.
@@ -880,13 +918,26 @@ mod tests {
         upserts: Vec<RootsEntry>,
         removals: &[&str],
     ) -> RelayManifest {
+        // A delta is built on the rev before it.
+        let base_rev = if full { 0 } else { rev.saturating_sub(1) };
         RelayManifest {
             relay_id: RELAY.into(),
             rev,
             rev_tag: tag_of(rev),
+            base_rev,
+            base_tag: tag_of(base_rev),
             full_snapshot: full,
             upserts,
             removals: removals.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// What a request that this manifest answers asked from: its base.
+    fn asked_for(s: &SignedRelayManifest) -> Asked<'_> {
+        let m = &s.manifest;
+        Asked {
+            since: m.base_rev,
+            tag: (!m.base_tag.is_empty()).then_some(m.base_tag.as_str()),
         }
     }
 
@@ -952,9 +1003,12 @@ mod tests {
         let ctrl = key();
         let m = manifest(7, false, vec![], &["aa".repeat(16).as_str()]);
         let good = sign(m.clone(), &ctrl);
-        assert_eq!(verify_manifest(&good, &pk(&ctrl), RELAY, 0).unwrap(), &m);
+        assert_eq!(
+            verify_manifest(&good, &pk(&ctrl), RELAY, 0, asked_for(&good)).unwrap(),
+            &m
+        );
         // Equal rev is a re-delivery, not a replay.
-        assert!(verify_manifest(&good, &pk(&ctrl), RELAY, 7).is_ok());
+        assert!(verify_manifest(&good, &pk(&ctrl), RELAY, 7, asked_for(&good)).is_ok());
 
         let mut flipped = good.clone();
         flipped.sig_hex.replace_range(0..2, "00");
@@ -962,7 +1016,7 @@ mod tests {
             flipped.sig_hex.replace_range(0..2, "01");
         }
         assert!(matches!(
-            verify_manifest(&flipped, &pk(&ctrl), RELAY, 0),
+            verify_manifest(&flipped, &pk(&ctrl), RELAY, 0, asked_for(&flipped)),
             Err(PullError::BadSignature)
         ));
         for sig_hex in [
@@ -975,7 +1029,7 @@ mod tests {
             bad.sig_hex = sig_hex.to_string();
             assert!(
                 matches!(
-                    verify_manifest(&bad, &pk(&ctrl), RELAY, 0),
+                    verify_manifest(&bad, &pk(&ctrl), RELAY, 0, asked_for(&bad)),
                     Err(PullError::BadSignature)
                 ),
                 "{sig_hex:?}"
@@ -983,32 +1037,98 @@ mod tests {
         }
         // Another controller key.
         assert!(matches!(
-            verify_manifest(&good, &pk(&key()), RELAY, 0),
+            verify_manifest(&good, &pk(&key()), RELAY, 0, asked_for(&good)),
             Err(PullError::BadSignature)
         ));
         // Any field changed after signing.
         let mut tampered = good.clone();
         tampered.manifest.rev = 8;
         assert!(matches!(
-            verify_manifest(&tampered, &pk(&ctrl), RELAY, 0),
+            verify_manifest(&tampered, &pk(&ctrl), RELAY, 0, asked_for(&tampered)),
             Err(PullError::BadSignature)
         ));
         let mut tampered = good.clone();
         tampered.manifest.full_snapshot = true;
         assert!(matches!(
-            verify_manifest(&tampered, &pk(&ctrl), RELAY, 0),
+            verify_manifest(&tampered, &pk(&ctrl), RELAY, 0, asked_for(&tampered)),
             Err(PullError::BadSignature)
         ));
 
         // Correctly signed, but for another relay.
         assert!(matches!(
-            verify_manifest(&good, &pk(&ctrl), "relay-b", 0),
+            verify_manifest(&good, &pk(&ctrl), "relay-b", 0, asked_for(&good)),
             Err(PullError::WrongRelay)
         ));
         // Older than what is applied.
         assert!(matches!(
-            verify_manifest(&good, &pk(&ctrl), RELAY, 8),
+            verify_manifest(&good, &pk(&ctrl), RELAY, 8, asked_for(&good)),
             Err(PullError::Replay { got: 7, have: 8 })
+        ));
+    }
+
+    #[test]
+    fn a_delta_applies_only_on_the_state_it_was_built_on() {
+        // #457: a delta signs the `(since, tag)` it was built from; the
+        // relay takes it only as the answer to exactly that request.
+        let ctrl = key();
+        let d = sign(manifest(5, false, vec![], &[]), &ctrl);
+        let (t4, t3) = (tag_of(4), tag_of(3));
+        let asked = |since, tag: Option<&str>| {
+            verify_manifest(&d, &pk(&ctrl), RELAY, 4, Asked { since, tag })
+        };
+        assert!(asked(4, Some(&t4)).is_ok());
+        for (since, tag) in [
+            (4, Some("ab".repeat(16))),
+            (4, None),
+            (3, Some(t3.clone())),
+            (0, None),
+        ] {
+            assert!(
+                matches!(asked(since, tag.as_deref()), Err(PullError::BaseMismatch)),
+                "{since} {tag:?}"
+            );
+        }
+        // A delta claiming base 0 matches no request.
+        let mut m = manifest(5, false, vec![], &[]);
+        m.base_rev = 0;
+        m.base_tag.clear();
+        let z = sign(m, &ctrl);
+        let none = Asked {
+            since: 0,
+            tag: None,
+        };
+        assert!(matches!(
+            verify_manifest(&z, &pk(&ctrl), RELAY, 0, none),
+            Err(PullError::BaseMismatch)
+        ));
+        // A full snapshot carries no base, and answers any request.
+        let f = sign(manifest(5, true, vec![], &[]), &ctrl);
+        assert!(verify_manifest(
+            &f,
+            &pk(&ctrl),
+            RELAY,
+            5,
+            Asked {
+                since: 9,
+                tag: Some(&t4)
+            }
+        )
+        .is_ok());
+        let mut m = manifest(5, true, vec![], &[]);
+        m.base_rev = 4;
+        m.base_tag = t4.clone();
+        let fb = sign(m, &ctrl);
+        assert!(matches!(
+            verify_manifest(&fb, &pk(&ctrl), RELAY, 0, none),
+            Err(PullError::Malformed(_))
+        ));
+        // A malformed base tag is refused before anything else.
+        let mut m = manifest(5, false, vec![], &[]);
+        m.base_tag = "AB".repeat(16);
+        let bad = sign(m, &ctrl);
+        assert!(matches!(
+            verify_manifest(&bad, &pk(&ctrl), RELAY, 0, asked_for(&bad)),
+            Err(PullError::Malformed(_))
         ));
     }
 
@@ -1050,7 +1170,10 @@ mod tests {
             let relay = m.relay_id.clone();
             assert!(
                 matches!(
-                    verify_manifest(&unsigned(m), &pk(&ctrl), &relay, 0),
+                    {
+                        let u = unsigned(m);
+                        verify_manifest(&u, &pk(&ctrl), &relay, 0, asked_for(&u)).map(|_| ())
+                    },
                     Err(PullError::Malformed(_))
                 ),
                 "case {i}"
@@ -1060,7 +1183,7 @@ mod tests {
         // Exactly at the limits is fine.
         let at = "a".repeat(usize::from(u16::MAX));
         let mut m = manifest(
-            1,
+            2,
             false,
             vec![RootsEntry {
                 network_id: at.clone(),
@@ -1070,7 +1193,7 @@ mod tests {
         );
         m.relay_id = at.clone();
         let s = sign(m, &ctrl);
-        assert!(verify_manifest(&s, &pk(&ctrl), &at, 0).is_ok());
+        assert!(verify_manifest(&s, &pk(&ctrl), &at, 0, asked_for(&s)).is_ok());
     }
 
     #[test]
@@ -1087,17 +1210,22 @@ mod tests {
             m.rev_tag = bad.into();
             assert!(
                 matches!(
-                    verify_manifest(&sign(m, &ctrl), &pk(&ctrl), RELAY, 0),
+                    {
+                        let s = sign(m, &ctrl);
+                        verify_manifest(&s, &pk(&ctrl), RELAY, 0, asked_for(&s)).map(|_| ())
+                    },
                     Err(PullError::Malformed(_))
                 ),
                 "{bad:?}"
             );
         }
-        let mut m = manifest(1, false, vec![], &[]);
+        let mut m = manifest(1, true, vec![], &[]);
         m.rev_tag.clear();
-        assert!(verify_manifest(&sign(m, &ctrl), &pk(&ctrl), RELAY, 0).is_ok());
-        let m = manifest(1, false, vec![], &[]);
-        assert!(verify_manifest(&sign(m, &ctrl), &pk(&ctrl), RELAY, 0).is_ok());
+        let s = sign(m, &ctrl);
+        assert!(verify_manifest(&s, &pk(&ctrl), RELAY, 0, asked_for(&s)).is_ok());
+        let m = manifest(2, false, vec![], &[]);
+        let s = sign(m, &ctrl);
+        assert!(verify_manifest(&s, &pk(&ctrl), RELAY, 0, asked_for(&s)).is_ok());
     }
 
     #[test]
@@ -1843,11 +1971,15 @@ mod tests {
         // controller then answers with a full snapshot and takes no ack).
         p.set_since(6, None);
         assert_eq!(p.query(), format!("since=6&failed={}", hex16(&id)));
-        // A refused replay forgets the tag with the rev.
-        p.set_since(7, Some(tag_of(7)));
-        p.refused_replay();
-        assert_eq!((p.since(), p.tag()), (0, None));
-        assert_eq!(p.query(), "since=0");
+        // A refused replay asks from the rev (and tag) saved on disk, so a
+        // controller that is behind raises its rev to it (#457).
+        p.set_since(0, None);
+        p.failed.clear();
+        p.refused_replay(9, Some(tag_of(9)));
+        assert_eq!((p.since(), p.tag()), (9, Some(tag_of(9).as_str())));
+        assert_eq!(p.query(), format!("since=9&tag={}", tag_of(9)));
+        p.refused_replay(9, None);
+        assert_eq!(p.query(), "since=9");
     }
 
     #[test]

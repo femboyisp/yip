@@ -533,8 +533,12 @@ pub(crate) struct Puller {
 /// A network id: exactly 32 hex digits, either case.
 /// Why a fetched manifest was not applied.
 enum Refusal {
-    /// Older than the rev this relay already applied.
-    Replay(String),
+    /// Older than the rev this relay already applied: the message, and
+    /// the rev and tag saved on disk.
+    Replay(String, u64, Option<String>),
+    /// A delta not built on what this relay asked from: ask for a full
+    /// snapshot next.
+    Resync(String),
     Other(String),
 }
 
@@ -571,6 +575,11 @@ impl Puller {
     #[cfg(test)]
     pub(crate) fn since(&self) -> u64 {
         self.state.since()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tag(&self) -> Option<&str> {
+        self.state.tag()
     }
 
     /// Sweep orphan temp files, then pull forever. Errors back off from
@@ -670,6 +679,8 @@ impl Puller {
     /// until one applies.
     pub(crate) async fn pull_once(&mut self) -> Result<(), String> {
         let query = self.state.query();
+        // What this request asks from: a delta must be built on exactly it.
+        let (asked_since, asked_tag) = (self.state.since(), self.state.tag().map(str::to_string));
         let signed = self.fetch(&query).await?;
         let gate = Arc::clone(&self.gate);
         let _gate = gate.lock().await;
@@ -678,19 +689,30 @@ impl Puller {
         let ctrl_pub = self.target.ctrl_pub;
         let verdict = tokio::task::spawn_blocking(move || {
             let (have, have_tag) = ctrl_pull::load_saved(&dir, &relay_id);
-            let m = ctrl_pull::verify_manifest(&signed, &ctrl_pub, &relay_id, have).map_err(
-                |e| match e {
-                    PullError::Replay { got, have } => Refusal::Replay(format!(
-                        "yip-ctrl sent rev {got} but this relay already applied rev {have}; \
-                         refusing it as a replay. If yip-ctrl was restored from a backup, \
-                         this heals once its rev reaches {have}; to heal at once, \
-                         delete {}/{} and restart.",
-                        dir.display(),
-                        ctrl_pull::REV_FILE
+            let asked = ctrl_pull::Asked {
+                since: asked_since,
+                tag: asked_tag.as_deref(),
+            };
+            let m = ctrl_pull::verify_manifest(&signed, &ctrl_pub, &relay_id, have, asked)
+                .map_err(|e| match e {
+                    PullError::BaseMismatch => Refusal::Resync(format!(
+                        "refused manifest: {}; asking for a full snapshot",
+                        PullError::BaseMismatch
                     )),
+                    PullError::Replay { got, have } => Refusal::Replay(
+                        format!(
+                            "yip-ctrl sent rev {got} but this relay already applied rev {have}; \
+                             refusing it as a replay and asking from rev {have} (a controller \
+                             restored from a backup then raises its rev to it). To force a \
+                             full resync, delete {}/{} and restart.",
+                            dir.display(),
+                            ctrl_pull::REV_FILE
+                        ),
+                        have,
+                        have_tag.clone(),
+                    ),
                     e => Refusal::Other(format!("refused manifest: {e}")),
-                },
-            )?;
+                })?;
             let applied = ctrl_pull::apply_manifest(&dir, m).map_err(|e| {
                 Refusal::Other(format!(
                     "writing manifest rev {} to --roots-dir: {e}",
@@ -711,8 +733,12 @@ impl Puller {
         .map_err(|e| format!("manifest apply task failed: {e}"))?;
         let (rev, tag, saved, applied, listed) = match verdict {
             Ok(v) => v,
-            Err(Refusal::Replay(e)) => {
-                self.state.refused_replay();
+            Err(Refusal::Replay(e, saved, saved_tag)) => {
+                self.state.refused_replay(saved, saved_tag);
+                return Err(e);
+            }
+            Err(Refusal::Resync(e)) => {
+                self.state.set_since(0, None);
                 return Err(e);
             }
             Err(Refusal::Other(e)) => return Err(e),
@@ -870,6 +896,27 @@ mod tests {
         signed_manifest_tagged(ctrl, rev, &tag_of(rev), full, upserts, removals)
     }
 
+    /// The answer to `since=rev&tag=tag` when nothing changed: a delta at
+    /// `rev`, built on `(rev, tag)`.
+    fn signed_unchanged(ctrl: &SigningKey, rev: u64, tag: &str) -> String {
+        let m = RelayManifest {
+            relay_id: RELAY.into(),
+            rev,
+            rev_tag: tag.into(),
+            base_rev: rev,
+            base_tag: tag.into(),
+            full_snapshot: false,
+            upserts: Vec::new(),
+            removals: Vec::new(),
+        };
+        let sig = ctrl.sign(&manifest_signing_bytes(&m)).to_bytes();
+        serde_json::to_string(&SignedRelayManifest {
+            manifest: m,
+            sig_hex: hex(&sig),
+        })
+        .unwrap()
+    }
+
     fn signed_manifest_tagged(
         ctrl: &SigningKey,
         rev: u64,
@@ -878,10 +925,14 @@ mod tests {
         upserts: Vec<RootsEntry>,
         removals: Vec<String>,
     ) -> String {
+        // A delta is built on the rev before it, with that rev's tag.
+        let base_rev = if full { 0 } else { rev.saturating_sub(1) };
         let m = RelayManifest {
             relay_id: RELAY.into(),
             rev,
             rev_tag: tag.into(),
+            base_rev,
+            base_tag: tag_of(base_rev),
             full_snapshot: full,
             upserts,
             removals,
@@ -1295,7 +1346,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_restored_controller_gets_full_snapshot_requests_until_it_catches_up() {
+    async fn a_relay_ahead_of_a_restored_controller_asks_from_its_saved_rev() {
         let dir = temp_dir("restored");
         let ctrl = key(1);
         let ca = key(2);
@@ -1305,11 +1356,19 @@ mod tests {
         let (port, mut heads) = fake_ctrl(vec![
             // The original timeline: rev 9.
             http_ok(&signed_manifest(&ctrl, 9, true, vec![old])),
-            // Restored from a backup at rev 4: refused, twice.
+            // Restored from a backup at rev 4 (an older controller that
+            // does not raise its rev): refused, twice.
             http_ok(&signed_manifest(&ctrl, 4, true, vec![new.clone()])),
             http_ok(&signed_manifest(&ctrl, 6, true, vec![new.clone()])),
-            // Caught up past 9: the full snapshot applies.
-            http_ok(&signed_manifest(&ctrl, 11, true, vec![new])),
+            // Raised to the relay's rev 9, with a fresh tag: applies.
+            http_ok(&signed_manifest_tagged(
+                &ctrl,
+                9,
+                &"ab".repeat(16),
+                true,
+                vec![new],
+                Vec::new(),
+            )),
         ])
         .await;
         let server = new_server();
@@ -1318,25 +1377,26 @@ mod tests {
         heads.recv().await.unwrap();
         assert_eq!(p.since(), 9);
 
-        // A refused replay asks for a full snapshot next, never `since=9`:
-        // the restored controller would count that as an ack and send only
-        // its rows after 9, losing its earlier changes.
-        for sent in [format!("9&tag={}", tag_of(9)), "0".to_string()] {
+        // A refused replay asks from the saved rev and tag next (#457), so
+        // a controller behind it raises its rev and answers at that rev.
+        for _ in 0..2 {
             let err = p.pull_once().await.unwrap_err();
             assert!(err.contains("already applied rev 9"), "{err}");
-            assert_eq!(
-                request_line(&heads.recv().await.unwrap()),
-                format!("GET /v1/relays/roots?since={sent} HTTP/1.1")
-            );
-            assert_eq!(p.since(), 0);
+            assert!(err.contains("asking from rev 9"), "{err}");
+            heads.recv().await.unwrap();
+            assert_eq!((p.since(), p.tag()), (9, Some(tag_of(9).as_str())));
             assert_eq!(ctrl_pull::load_rev(&dir, RELAY), 9);
         }
         p.pull_once().await.unwrap();
         assert_eq!(
             request_line(&heads.recv().await.unwrap()),
-            "GET /v1/relays/roots?since=0 HTTP/1.1"
+            format!("GET /v1/relays/roots?since=9&tag={} HTTP/1.1", tag_of(9))
         );
-        assert_eq!((p.since(), ctrl_pull::load_rev(&dir, RELAY)), (11, 11));
+        assert_eq!((p.since(), p.tag()), (9, Some("ab".repeat(16).as_str())));
+        assert_eq!(
+            ctrl_pull::load_saved(&dir, RELAY),
+            (9, Some("ab".repeat(16)))
+        );
         let srv = server.lock().await;
         assert!(srv.network_roots(&new_net).is_some());
         assert!(
@@ -1371,14 +1431,7 @@ mod tests {
                 vec![new],
                 Vec::new(),
             )),
-            http_ok(&signed_manifest_tagged(
-                &ctrl,
-                9,
-                restored_tag,
-                false,
-                Vec::new(),
-                Vec::new(),
-            )),
+            http_ok(&signed_unchanged(&ctrl, 9, restored_tag)),
         ])
         .await;
         let server = new_server();
@@ -1410,6 +1463,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn a_delta_built_on_another_state_is_refused_and_resyncs() {
+        // #457: a delta captured on another timeline (built on rev 5 with
+        // another tag) changes nothing, and the relay asks for a full
+        // snapshot next.
+        let dir = temp_dir("base");
+        let ctrl = key(1);
+        let (port, mut heads) = fake_ctrl(vec![
+            http_ok(&signed_manifest(&ctrl, 5, true, Vec::new())),
+            http_ok(&signed_unchanged(&ctrl, 5, &"cd".repeat(16))),
+            http_ok(&signed_manifest(&ctrl, 6, true, Vec::new())),
+        ])
+        .await;
+        let server = new_server();
+        let mut p = puller(port, &dir, &ctrl, &server);
+        p.pull_once().await.unwrap();
+        heads.recv().await.unwrap();
+        let err = p.pull_once().await.unwrap_err();
+        assert!(err.contains("built on another revision"), "{err}");
+        heads.recv().await.unwrap();
+        assert_eq!(ctrl_pull::load_saved(&dir, RELAY), (5, Some(tag_of(5))));
+        assert_eq!(p.since(), 0, "a full snapshot next");
+        p.pull_once().await.unwrap();
+        assert_eq!(
+            request_line(&heads.recv().await.unwrap()),
+            "GET /v1/relays/roots?since=0 HTTP/1.1"
+        );
+        assert_eq!(p.since(), 6);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn an_unchanged_rev_is_not_saved_again() {
@@ -1417,7 +1501,7 @@ mod tests {
         let ctrl = key(1);
         let (port, _heads) = fake_ctrl(vec![
             http_ok(&signed_manifest(&ctrl, 6, true, Vec::new())),
-            http_ok(&signed_manifest(&ctrl, 6, false, Vec::new())),
+            http_ok(&signed_unchanged(&ctrl, 6, &tag_of(6))),
         ])
         .await;
         let server = new_server();
@@ -1519,7 +1603,7 @@ mod tests {
         ctrl_pull::save_rev(&dir, RELAY, 5, None).unwrap();
         let (port, mut heads) = fake_ctrl(vec![
             http_ok(&signed_manifest(&ctrl, 7, true, Vec::new())),
-            http_ok(&signed_manifest(&ctrl, 7, false, Vec::new())),
+            http_ok(&signed_unchanged(&ctrl, 7, &tag_of(7))),
         ])
         .await;
         let server = new_server();
@@ -1605,6 +1689,8 @@ mod tests {
                 relay_id: RELAY.into(),
                 rev: 1,
                 rev_tag: tag_of(1),
+                base_rev: 0,
+                base_tag: String::new(),
                 full_snapshot: false,
                 upserts: vec![good.clone()],
                 removals: Vec::new(),
@@ -1615,7 +1701,7 @@ mod tests {
         let (port, mut heads) = fake_ctrl(vec![
             http_ok(&signed_manifest(&ctrl, 3, true, vec![conflict])),
             http_ok(&signed_manifest(&ctrl, 4, false, vec![good])),
-            http_ok(&signed_manifest(&ctrl, 4, false, Vec::new())),
+            http_ok(&signed_unchanged(&ctrl, 4, &tag_of(4))),
         ])
         .await;
         let server = new_server();
@@ -1664,7 +1750,7 @@ mod tests {
                 Vec::new(),
                 vec![hex16(&n1)],
             )),
-            http_ok(&signed_manifest(&ctrl, 2, false, Vec::new())),
+            http_ok(&signed_unchanged(&ctrl, 2, &tag_of(2))),
         ])
         .await;
         let server = Arc::new(Mutex::new(

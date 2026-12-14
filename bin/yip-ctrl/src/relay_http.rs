@@ -169,6 +169,9 @@ pub fn validate_manifest_encoding(m: &RelayManifest) -> Result<(), String> {
     if !(m.rev_tag.is_empty() || is_rev_tag(&m.rev_tag)) {
         return Err("rev tag is not 32 lowercase hex digits".into());
     }
+    if !(m.base_tag.is_empty() || is_rev_tag(&m.base_tag)) {
+        return Err("base tag is not 32 lowercase hex digits".into());
+    }
     if m.upserts.len() > u32::MAX as usize || m.removals.len() > u32::MAX as usize {
         return Err("too many manifest entries".into());
     }
@@ -572,9 +575,7 @@ pub(crate) async fn relay_roots(
     // reached again on another timeline, a pruned rev, no tag) the relay
     // gets a full snapshot, and the pull acknowledges nothing: the relay is
     // not marked as having pulled (nor healthy), and its failure report is
-    // not recorded. A relay refusing a restored controller's manifests as
-    // replays asks `since=0` from then on, so it stays fresh (alive)
-    // without acknowledging anything.
+    // not recorded.
     let asked = since;
     let since = if asked == 0 {
         0
@@ -592,7 +593,51 @@ pub(crate) async fn relay_roots(
         }
     };
     let trusted = since == asked;
-    if !trusted && state.relay_hub.first_untrusted_since(&relay_id, asked) {
+    if asked > 0 {
+        if trusted {
+            state.relay_hub.trusted_pull(&relay_id);
+        } else if let Err(wait) = state
+            .relay_hub
+            .untrusted_pull(&relay_id, std::time::Instant::now())
+        {
+            // A relay that never acknowledges (no tag, or one this
+            // controller did not draw) would otherwise get a full snapshot
+            // at once on every pull (#457).
+            let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+            return write_error(
+                stream,
+                429,
+                &format!("pull without this controller's tag for its rev; retry in {secs} s"),
+            )
+            .await;
+        }
+    }
+    // A relay ahead of this controller (it applied revs on a timeline a
+    // restore from a backup lost) has its rev raised to its own, and is
+    // answered a full snapshot at that rev with a fresh tag, so it heals at
+    // once instead of refusing replays until the rev catches up (#457).
+    let raised = if trusted {
+        None
+    } else {
+        match state
+            .store
+            .raise_manifest_rev(relay_id.clone(), asked)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let (st, msg) = relay_refusal(e);
+                return write_error(stream, st, &msg).await;
+            }
+        }
+    };
+    if raised.is_some() {
+        eprintln!(
+            "yip-ctrl: relay {relay_id} asked for revision {asked}, ahead of this \
+             controller (restored from a backup?); raised its revision to {asked} and \
+             sending a full snapshot"
+        );
+    } else if !trusted && state.relay_hub.first_untrusted_since(&relay_id, asked) {
         eprintln!(
             "yip-ctrl: relay {relay_id} asked for revision {asked} without this \
              controller's tag for it; sending a full snapshot"
@@ -889,6 +934,8 @@ mod tests {
             relay_id: "r1".into(),
             rev: 3,
             rev_tag: "00112233445566778899aabbccddeeff".into(),
+            base_rev: 2,
+            base_tag: "ffeeddccbbaa99887766554433221100".into(),
             full_snapshot: false,
             upserts: vec![RootsEntry {
                 network_id: "ab".repeat(16),
@@ -936,6 +983,12 @@ mod tests {
         let mut m = manifest();
         m.rev_tag.clear();
         assert!(sign_manifest(&key, m).is_ok(), "rev 0 has no tag");
+        let mut m = manifest();
+        m.base_tag = "x".into();
+        assert!(
+            sign_manifest(&key, m).is_err(),
+            "a base tag the relay would refuse"
+        );
         let mut m = manifest();
         m.upserts[0].network_id = long.clone();
         assert!(sign_manifest(&key, m).is_err());

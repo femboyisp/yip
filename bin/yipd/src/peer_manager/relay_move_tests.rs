@@ -36,7 +36,7 @@ use yip_proto::ctrl::{
     SignedRelayManifest,
 };
 use yip_rendezvous::ctrl_pull::{
-    apply_manifest, load_saved, manifest_tag, save_rev, verify_manifest, Failure, PullState,
+    apply_manifest, load_saved, manifest_tag, save_rev, verify_manifest, Asked, Failure, PullState,
 };
 use yip_rendezvous::roots_dir::{hex16, ROOTS_SUFFIX};
 use yip_rendezvous::server::{Limits, REG_TTL_MS as RELAY_REG_TTL_MS};
@@ -400,6 +400,11 @@ impl SimRelay {
     /// refused manifest fails the test here instead of taking
     /// [`PullState::refused_replay`].
     fn pull(&mut self, ctrl: &Ctrl) {
+        let asked_tag = self.state.tag().map(str::to_string);
+        let asked = Asked {
+            since: self.state.since(),
+            tag: asked_tag.as_deref(),
+        };
         let query = self.state.query();
         if let Some(i) = query.find("&failed=") {
             self.reports.push(query[i..].to_string());
@@ -408,7 +413,7 @@ impl SimRelay {
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
         let signed: SignedRelayManifest = serde_json::from_slice(&body).unwrap();
         let (have, have_tag) = load_saved(&self.dir, self.id);
-        let m = verify_manifest(&signed, &ctrl.pubkey(), self.id, have)
+        let m = verify_manifest(&signed, &ctrl.pubkey(), self.id, have, asked)
             .expect("the controller's manifest verifies");
         let applied = apply_manifest(&self.dir, m).unwrap();
         let listed: Option<HashSet<[u8; 16]>> = m.full_snapshot.then(|| {
@@ -905,6 +910,8 @@ fn a_move_onto_a_relay_with_a_conflicting_pin_keeps_the_old_relay() {
         relay_id: RELAY_B.into(),
         rev: 0,
         rev_tag: String::new(),
+        base_rev: 0,
+        base_tag: String::new(),
         full_snapshot: false,
         upserts: vec![RootsEntry {
             network_id: hex(&w.net),
@@ -1009,7 +1016,10 @@ fn a_compromised_controller_cannot_plant_a_ca_on_a_new_relay() {
             relay_id: relay.into(),
             rev,
             rev_tag: format!("{rev:032x}"),
-            full_snapshot: false,
+            base_rev: 0,
+            base_tag: String::new(),
+            // A full snapshot: valid as the answer to any request.
+            full_snapshot: true,
             upserts: vec![RootsEntry {
                 network_id: hex(&net),
                 chain_hex: vec![rs_hex(&root_set(&attacker, &attacker, 1))],
@@ -1022,8 +1032,18 @@ fn a_compromised_controller_cannot_plant_a_ca_on_a_new_relay() {
     // A relay that has never seen the network.
     let signed = planted(RELAY_B, 1);
     let b = w.relay_mut(RELAY_B);
-    let m = verify_manifest(&signed, &ctrl_key.verifying_key().to_bytes(), RELAY_B, 0)
-        .expect("the controller's signature is genuine");
+    let fresh = Asked {
+        since: 0,
+        tag: None,
+    };
+    let m = verify_manifest(
+        &signed,
+        &ctrl_key.verifying_key().to_bytes(),
+        RELAY_B,
+        0,
+        fresh,
+    )
+    .expect("the controller's signature is genuine");
     let applied = apply_manifest(&b.dir, m).unwrap();
     assert!(applied.upserted.is_empty());
     assert_eq!(applied.refused.len(), 1, "{applied:?}");
@@ -1053,6 +1073,7 @@ fn a_compromised_controller_cannot_plant_a_ca_on_a_new_relay() {
         &ctrl_key.verifying_key().to_bytes(),
         RELAY_A,
         a.state.since(),
+        fresh,
     )
     .unwrap();
     let applied = apply_manifest(&a.dir, m).unwrap();

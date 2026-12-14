@@ -73,6 +73,11 @@ pub(crate) enum RelayCmd {
         tag: Option<String>,
         reply: Reply<u64>,
     },
+    RaiseManifestRev {
+        relay_id: String,
+        since: u64,
+        reply: Reply<Option<u64>>,
+    },
 }
 
 impl StoreHandle {
@@ -187,6 +192,22 @@ impl StoreHandle {
         })
         .await
     }
+
+    /// Raise `relay_id`'s manifest rev to `since` when the relay is ahead
+    /// of this controller (see [`op_raise_manifest_rev`]); `Some(since)`
+    /// if it did.
+    pub async fn raise_manifest_rev(
+        &self,
+        relay_id: String,
+        since: u64,
+    ) -> Result<Option<u64>, StoreError> {
+        self.relay_request(|reply| RelayCmd::RaiseManifestRev {
+            relay_id,
+            since,
+            reply,
+        })
+        .await
+    }
 }
 
 pub(crate) fn dispatch(conn: &Connection, hub: &RelayHub, cmd: RelayCmd) {
@@ -244,6 +265,17 @@ pub(crate) fn dispatch(conn: &Connection, hub: &RelayHub, cmd: RelayCmd) {
             reply,
         } => {
             let _ = reply.send(op_acked_since(conn, &relay_id, since, tag.as_deref()));
+        }
+        RelayCmd::RaiseManifestRev {
+            relay_id,
+            since,
+            reply,
+        } => {
+            let res = op_raise_manifest_rev(conn, &relay_id, since);
+            if let Ok(Some(rev)) = res {
+                hub.notify(&relay_id, rev);
+            }
+            let _ = reply.send(res);
         }
     }
 }
@@ -857,6 +889,50 @@ pub(crate) fn op_acked_since(
     })
 }
 
+/// Highest rev a relay's `since` can raise its manifest rev to
+/// ([`op_raise_manifest_rev`]): far above any rev a controller issues,
+/// far below `i64::MAX`, so the rev keeps room to grow.
+pub(crate) const MAX_RAISED_REV: u64 = 1 << 53;
+
+/// A relay asking `since > manifest_rev` is ahead of this controller: it
+/// applied revs on a timeline this database lost (a restore from a
+/// backup). Raise its `manifest_rev` to `since` and draw a fresh tag for
+/// it, so the pull is answered with a full snapshot at the relay's own rev
+/// (which it accepts: not older than what it applied), and later changes
+/// follow from `since + 1`. Returns `Some(since)` if it raised.
+///
+/// No downgrade: the raise only moves the rev up, in the same database
+/// that serves every later rev, so a snapshot signed at the raised rev is
+/// this controller's state at that rev, and every change after it has a
+/// higher rev. Nothing above [`MAX_RAISED_REV`] is taken.
+pub(crate) fn op_raise_manifest_rev(
+    conn: &Connection,
+    relay_id: &str,
+    since: u64,
+) -> Result<Option<u64>, StoreError> {
+    let tx = conn.unchecked_transaction().map_err(internal)?;
+    let manifest_rev: i64 = tx
+        .query_row(
+            "SELECT manifest_rev FROM relays WHERE id = ?1",
+            params![relay_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(|| StoreError::NotFound(format!("relay '{relay_id}' not found")))?;
+    if since <= manifest_rev.max(0) as u64 || since > MAX_RAISED_REV {
+        return Ok(None);
+    }
+    tx.execute(
+        "UPDATE relays SET manifest_rev = ?2 WHERE id = ?1",
+        params![relay_id, since as i64],
+    )
+    .map_err(internal)?;
+    stamp_rev_tag(&tx, relay_id, since as i64)?;
+    tx.commit().map_err(internal)?;
+    Ok(Some(since))
+}
+
 pub(crate) fn op_relay_manifest(
     conn: &Connection,
     relay_id: &str,
@@ -908,10 +984,19 @@ pub(crate) fn op_relay_manifest(
             _ => removals.push(network_id),
         }
     }
+    // A delta names the state it is built on: `since` and its tag (the
+    // pull was acknowledged with it), so a relay applies it only there.
+    let (base_rev, base_tag) = if full_snapshot {
+        (0, String::new())
+    } else {
+        (since, rev_tag(conn, relay_id, since)?)
+    };
     Ok(RelayManifest {
         relay_id: relay_id.to_string(),
         rev,
         rev_tag: rev_tag(conn, relay_id, rev)?,
+        base_rev,
+        base_tag,
         full_snapshot,
         upserts,
         removals,
@@ -1581,6 +1666,13 @@ mod tests {
         let delta = op_relay_manifest(&c, "a", 1).unwrap();
         assert!(!delta.full_snapshot);
         assert_eq!(delta.rev, 2);
+        // A delta signs the state it is built on; a snapshot has no base.
+        assert_eq!(
+            (delta.base_rev, Some(delta.base_tag.clone())),
+            (1, tag_at(&c, "a", 1))
+        );
+        let snap0 = op_relay_manifest(&c, "a", 0).unwrap();
+        assert_eq!((snap0.base_rev, snap0.base_tag.as_str()), (0, ""));
         let ids: Vec<&str> = delta
             .upserts
             .iter()
@@ -1679,6 +1771,54 @@ mod tests {
         assert_eq!(acked(u64::MAX, Some(&t3)), 0);
         assert!(matches!(
             op_acked_since(&c, "nope", 1, Some(&t3)),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn a_relay_ahead_of_the_controller_raises_its_rev() {
+        // A controller restored from a backup is at rev 2 for relay a, which
+        // applied rev 9 on the lost timeline.
+        let c = mem_with_mesh(MESH, &[]);
+        relay(&c, "a");
+        let net = format!("{:032x}", 1);
+        manifest_upsert(&c, "a", &net).unwrap();
+        manifest_upsert(&c, "a", &format!("{:032x}", 2)).unwrap();
+        manifest_remove(&c, "a", &format!("{:032x}", 2)).unwrap();
+        assert_eq!(manifest_rev(&c, "a"), 3);
+        assert_eq!(
+            op_raise_manifest_rev(&c, "a", 3).unwrap(),
+            None,
+            "not ahead"
+        );
+        assert_eq!(op_raise_manifest_rev(&c, "a", 2).unwrap(), None);
+        assert_eq!(op_raise_manifest_rev(&c, "a", 9).unwrap(), Some(9));
+        assert_eq!(manifest_rev(&c, "a"), 9);
+        let tag = tag_at(&c, "a", 9).expect("a fresh tag for the raised rev");
+        assert!(yip_proto::ctrl::is_rev_tag(&tag));
+        // The answer: a full snapshot at the relay's own rev.
+        let m = op_relay_manifest(&c, "a", 0).unwrap();
+        assert!(m.full_snapshot && m.removals.is_empty());
+        assert_eq!((m.rev, m.rev_tag.as_str()), (9, tag.as_str()));
+        // Its next pull, with that tag, acknowledges 9; nothing after it.
+        assert_eq!(op_acked_since(&c, "a", 9, Some(&tag)).unwrap(), 9);
+        let d = op_relay_manifest(&c, "a", 9).unwrap();
+        assert!(!d.full_snapshot && d.upserts.is_empty() && d.removals.is_empty());
+        // Later changes follow from 10.
+        assert_eq!(
+            manifest_upsert(&c, "a", &format!("{:032x}", 3)).unwrap(),
+            10
+        );
+        // Never past the ceiling (the rev must keep room to grow), and
+        // never for an unknown relay.
+        assert_eq!(
+            op_raise_manifest_rev(&c, "a", MAX_RAISED_REV + 1).unwrap(),
+            None
+        );
+        assert_eq!(op_raise_manifest_rev(&c, "a", u64::MAX).unwrap(), None);
+        assert_eq!(manifest_rev(&c, "a"), 10);
+        assert!(matches!(
+            op_raise_manifest_rev(&c, "nope", 5),
             Err(StoreError::NotFound(_))
         ));
     }
