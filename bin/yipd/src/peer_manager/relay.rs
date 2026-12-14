@@ -2364,4 +2364,160 @@ mod tests {
             "spoofed IPv6 packet in relayed TunThenSend must drop TUN and only send feedback"
         );
     }
+
+    // ── RelayTrack and per-peer relay lookups (mutation tests, #386) ───
+
+    #[test]
+    fn a_track_ignores_slots_past_max_relays() {
+        let mut t = RelayTrack::default();
+        t.confirm(MAX_RELAYS, 5);
+        assert_eq!(t.found, 0);
+        t.rx_slot = Some(MAX_RELAYS);
+        t.forget(MAX_RELAYS);
+        assert_eq!(t.rx_slot, Some(MAX_RELAYS), "out of range: untouched");
+    }
+
+    #[test]
+    fn forgetting_a_relay_drops_its_bit_and_only_its_rx_slot() {
+        let mut t = RelayTrack::default();
+        t.confirm(0, 1);
+        t.confirm(1, 1);
+        t.rx_slot = Some(1);
+        t.forget(0);
+        assert_eq!((t.found, t.rx_slot), (0b10, Some(1)));
+        t.forget(1);
+        assert_eq!((t.found, t.rx_slot), (0, None));
+    }
+
+    #[test]
+    fn found_bits_age_out_just_after_reg_ttl() {
+        let mut t = RelayTrack::default();
+        t.confirm(0, 1_000);
+        t.confirm(1, 1_001);
+        t.age(1_000 + REG_TTL_MS);
+        assert_eq!(t.found, 0b11, "exactly REG_TTL_MS old: kept");
+        t.age(1_001 + REG_TTL_MS);
+        assert_eq!(t.found, 0b10, "older: gone");
+        // A slot whose bit is not set is left alone, its rx_slot included.
+        let mut t = RelayTrack::default();
+        t.confirm(0, 10_000_000);
+        t.rx_slot = Some(1);
+        t.age(10_000_000);
+        assert_eq!((t.found, t.rx_slot), (0b01, Some(1)));
+    }
+
+    #[test]
+    fn remap_moves_each_slots_state_with_its_relay() {
+        let via: SocketAddr = "192.0.2.77:4000".parse().unwrap();
+        let mut t = RelayTrack::default();
+        t.confirm(0, 7);
+        t.rx_slot = Some(0);
+        t.answered_by = Some(1);
+        t.relookup_ms = Some(9);
+        t.via = Some(via);
+        // The two relays swap slots.
+        t.remap(&[Some(1), Some(0)]);
+        assert_eq!(t.found, 0b10, "only the set bit moves");
+        assert_eq!(t.seen_ms[1], 7);
+        assert_eq!(t.rx_slot, Some(1));
+        assert_eq!(t.answered_by, Some(0));
+        assert_eq!((t.relookup_ms, t.via), (Some(9), Some(via)));
+        // A dropped relay takes its state with it.
+        t.remap(&[None, None]);
+        assert_eq!((t.found, t.rx_slot, t.answered_by), (0, None, None));
+    }
+
+    #[test]
+    fn a_peer_is_looked_up_on_up_relays_only() {
+        let local = generate_keypair();
+        let (mut pm, _a, _b) = pm_with_two_mock_rdvs(&local, &[peer_cfg(0x41, "10.0.0.41:1000")]);
+        let dsts = |pm: &mut PeerManager| -> Vec<SocketAddr> {
+            pm.lookup_on_up_relays(0).iter().map(|d| d.dst).collect()
+        };
+        assert_eq!(dsts(&mut pm), vec![mock_server(), mock_server2()]);
+        // The secondary goes down (three silent self-lookups).
+        let _ = pm.tick(0);
+        for t in [2_000, 4_000, 6_000] {
+            let out = pm
+                .tick(t)
+                .map(<[EgressDatagram]>::to_vec)
+                .unwrap_or_default();
+            answer_self_lookups(&mut pm, &out, &[mock_server()], t);
+        }
+        assert!(!pm.relays.is_up(1));
+        assert_eq!(dsts(&mut pm), vec![mock_server()]);
+    }
+
+    #[test]
+    fn relookups_wait_for_their_time_then_reschedule() {
+        let local = generate_keypair();
+        let (mut pm, _a, _b) = pm_with_two_mock_rdvs(&local, &[peer_cfg(0x42, "10.0.0.42:1000")]);
+        pm.tick_egress.clear();
+        pm.maybe_relookup(0, 0);
+        assert!(pm.tick_egress.is_empty(), "the first call only schedules");
+        let due = pm.peers[0].relay_track.relookup_ms.expect("scheduled");
+        assert!((16_000..=24_000).contains(&due), "{due}");
+        pm.maybe_relookup(0, due - 1);
+        assert!(pm.tick_egress.is_empty(), "not yet");
+        pm.maybe_relookup(0, due);
+        let dsts: Vec<SocketAddr> = pm.tick_egress.iter().map(|d| d.dst).collect();
+        assert_eq!(dsts, vec![mock_server(), mock_server2()]);
+        let next = pm.peers[0].relay_track.relookup_ms.expect("rescheduled");
+        assert!((due + 16_000..=due + 24_000).contains(&next), "{next}");
+    }
+
+    /// An established relayed peer found on both relays of a two-relay node.
+    fn relayed_peer_two_relays() -> PeerManager {
+        let (mut pm, _local, peer_kp, _tag) = established_relay_pm(u64::MAX / 4);
+        let _ = add_mock_secondary(&mut pm);
+        let node = node_id(&peer_kp.public);
+        let info = rdv_bytes(&yip_rendezvous::Message::PeerInfo {
+            node,
+            reflexive: "198.51.100.7:40007".parse().unwrap(),
+            record: None,
+        });
+        let _ = pm.on_udp(mock_server(), &info, 0);
+        let _ = pm.on_udp(mock_server2(), &info, 0);
+        pm
+    }
+
+    #[test]
+    fn a_relayed_peer_on_the_secondary_makes_it_carrying() {
+        let mut pm = relayed_peer_two_relays();
+        let me = pm.local_node_id;
+        let both = [mock_server(), mock_server2()];
+        let out = pm
+            .tick(0)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        answer_self_lookups(&mut pm, &out, &both, 0);
+        // Its relayed egress goes through slot 1.
+        pm.peers[0].relay_track.found = 0b10;
+        pm.peers[0].relay_track.rx_slot = None;
+        assert_eq!(pm.relay_slot(0), Some(1));
+        let mut probes = 0;
+        for t in (1_000..=15_000).step_by(100) {
+            let out = pm
+                .tick(t)
+                .map(<[EgressDatagram]>::to_vec)
+                .unwrap_or_default();
+            probes += rdv_msgs_to(&out, mock_server2())
+                .iter()
+                .filter(|m| matches!(m, yip_rendezvous::Message::Lookup { node } if *node == me))
+                .count();
+            answer_self_lookups(&mut pm, &out, &both, t);
+        }
+        assert!(probes >= 2, "carrying probes to the secondary: {probes}");
+    }
+
+    #[test]
+    fn only_established_relayed_peers_are_looked_up_again() {
+        let local = generate_keypair();
+        let (mut pm, _a, _b) = pm_with_two_mock_rdvs(&local, &[peer_cfg(0x43, "10.0.0.43:1000")]);
+        // Relayed but not established: no re-lookup schedule.
+        pm.peers[0].relay = true;
+        let _ = pm.tick(0);
+        let _ = pm.tick(100);
+        assert_eq!(pm.peers[0].relay_track.relookup_ms, None);
+    }
 }

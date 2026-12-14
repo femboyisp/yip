@@ -1305,6 +1305,26 @@ mod tests {
     }
 
     #[test]
+    fn vet_relays_drops_a_list_the_node_would_refuse() {
+        use yip_proto::ctrl::RelayEndpoint;
+        let mut d = delta(1, false);
+        d.relays = Some(vec![RelayEndpoint {
+            id: "m".into(),
+            uri: "224.0.0.1:7000".into(),
+        }]);
+        vet_relays(&mut d, None);
+        assert_eq!(d.relays, None, "multicast is refused");
+        let mut d = delta(2, false);
+        let good = vec![RelayEndpoint {
+            id: "g".into(),
+            uri: "198.51.100.1:7000".into(),
+        }];
+        d.relays = Some(good.clone());
+        vet_relays(&mut d, None);
+        assert_eq!(d.relays, Some(good));
+    }
+
+    #[test]
     fn ctrl_relay_hostnames_are_resolved_before_the_list_is_used() {
         use yip_proto::ctrl::RelayEndpoint;
         let ep = |uri: &str| RelayEndpoint {

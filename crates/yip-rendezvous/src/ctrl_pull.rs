@@ -1906,4 +1906,280 @@ mod tests {
         assert!(!q.contains("failed_more"), "{q}");
         assert_eq!(ids_of(&q).len(), 3);
     }
+
+    // ── Boundaries and exact values (mutation tests, #386) ─────────────
+
+    #[test]
+    fn pull_errors_read_as_documented() {
+        assert_eq!(
+            PullError::BadSignature.to_string(),
+            "manifest signature does not verify"
+        );
+        assert_eq!(
+            PullError::Malformed("x").to_string(),
+            "malformed manifest: x"
+        );
+        assert_eq!(
+            PullError::WrongRelay.to_string(),
+            "manifest is for another relay"
+        );
+        assert_eq!(
+            PullError::Replay { got: 1, have: 2 }.to_string(),
+            "manifest rev 1 is older than applied rev 2"
+        );
+        assert_eq!(PullError::Io(io::Error::other("boom")).to_string(), "boom");
+    }
+
+    #[test]
+    fn a_root_set_link_may_be_exactly_the_largest_root_set() {
+        // 2 * (version 8 + count 2 + 65535 * (key 32 + tag 1 + addr 16 +
+        // port 2) + sig 64) hex digits.
+        assert_eq!(MAX_ROOT_SET_HEX, 6_684_718);
+        let pins = temp_dir("maxhex").join(PINS_DIR);
+        let id = [0x31u8; 16];
+        let at = |len: usize| match judge_entry(
+            &RootsEntry {
+                network_id: hex16(&id),
+                chain_hex: vec!["0".repeat(len)],
+            },
+            &pins,
+        ) {
+            EntryVerdict::Refuse(why) => why,
+            EntryVerdict::Accept(_) => panic!("{len} zeros accepted"),
+        };
+        assert_eq!(at(MAX_ROOT_SET_HEX), "root set 0 does not decode");
+        assert_eq!(at(MAX_ROOT_SET_HEX + 1), "root set 0 is too large");
+    }
+
+    #[test]
+    fn a_chain_may_have_exactly_max_root_chain_links() {
+        let pins = temp_dir("maxchain").join(PINS_DIR);
+        let id = [0x32u8; 16];
+        let at = |links: usize| match judge_entry(
+            &RootsEntry {
+                network_id: hex16(&id),
+                chain_hex: vec!["zz".into(); links],
+            },
+            &pins,
+        ) {
+            EntryVerdict::Refuse(why) => why,
+            EntryVerdict::Accept(_) => panic!("accepted"),
+        };
+        assert_eq!(at(MAX_ROOT_CHAIN), "root set 0 does not decode");
+        assert_eq!(
+            at(MAX_ROOT_CHAIN + 1),
+            format!("root set chain is longer than {MAX_ROOT_CHAIN} links")
+        );
+    }
+
+    #[test]
+    fn an_unreadable_pin_refuses_instead_of_trusting_on_first_sight() {
+        let dir = temp_dir("pindir");
+        let g = key();
+        let id = [0x33u8; 16];
+        // The pin path is a directory: reading it fails, which is not
+        // "no pin".
+        fs::create_dir_all(dir.join(PINS_DIR).join(hex16(&id))).unwrap();
+        let v = judge_entry(
+            &entry(&id, &[signed(&g, 1, &[pk(&g)])]),
+            &dir.join(PINS_DIR),
+        );
+        match v {
+            EntryVerdict::Refuse(why) => assert!(why.starts_with("cannot read pin"), "{why}"),
+            EntryVerdict::Accept(_) => panic!("an unreadable pin was taken as none"),
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_rollback_is_named_as_one() {
+        let dir = temp_dir("rollback-msg");
+        let g = key();
+        let id = [0x34u8; 16];
+        let v1 = signed(&g, 1, &[pk(&g)]);
+        let v2 = signed(&g, 2, &[pk(&g)]);
+        apply(&dir, vec![entry(&id, &[v1.clone(), v2])]);
+        assert_eq!(
+            judge_entry(&entry(&id, &[v1]), &dir.join(PINS_DIR)),
+            EntryVerdict::Refuse("root set version 1 is older than pinned version 2".into())
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_equal_version_fork_signed_by_the_pin_cannot_carry_a_newer_chain() {
+        // Pinned: version 2, keys {g}. A fork at version 2 (other keys,
+        // signed by g) then a version 3 signed by the fork's key: no link
+        // is the pinned set, and the only link newer than the pin is not
+        // signed by a pinned key, so the chain does not pass through it.
+        let dir = temp_dir("eqfork");
+        let (g, f, n) = (key(), key(), key());
+        let id = [0x35u8; 16];
+        let v1 = signed(&g, 1, &[pk(&g)]);
+        let v2 = signed(&g, 2, &[pk(&g)]);
+        assert_eq!(
+            apply(&dir, vec![entry(&id, &[v1.clone(), v2])])
+                .upserted
+                .len(),
+            1
+        );
+        let fork = signed(&g, 2, &[pk(&f)]);
+        let v3 = signed(&f, 3, &[pk(&n)]);
+        assert!(is_refused(&judge_entry(
+            &entry(&id, &[v1, fork, v3]),
+            &dir.join(PINS_DIR)
+        )));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn temp_suffixes_are_16_hex_digits_and_never_repeat() {
+        let a = unique_suffix();
+        let b = unique_suffix();
+        assert_ne!(a, b);
+        for s in [&a, &b] {
+            assert_eq!(s.len(), 16, "{s}");
+            assert!(s.bytes().all(|c| c.is_ascii_hexdigit()), "{s}");
+        }
+    }
+
+    #[test]
+    fn removing_a_path_that_cannot_be_removed_is_an_error() {
+        let dir = temp_dir("rmdir");
+        assert!(!remove_if_present(&dir.join("missing")).unwrap());
+        fs::write(dir.join("f"), "x").unwrap();
+        assert!(remove_if_present(&dir.join("f")).unwrap());
+        // A directory is not removed by remove_file: an error, not "absent".
+        fs::create_dir(dir.join("d")).unwrap();
+        assert!(remove_if_present(&dir.join("d")).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn logged_ids_are_cut_at_a_char_boundary() {
+        let short = "a".repeat(MAX_LOGGED_ID);
+        assert_eq!(logged_id(&short), short);
+        // A 2-byte char straddles byte 64: cut before it.
+        let long = format!("{}\u{e9}tail", "a".repeat(MAX_LOGGED_ID - 1));
+        assert_eq!(
+            logged_id(&long),
+            format!("{}...", "a".repeat(MAX_LOGGED_ID - 1))
+        );
+        let ascii = "b".repeat(MAX_LOGGED_ID + 5);
+        assert_eq!(
+            logged_id(&ascii),
+            format!("{}...", "b".repeat(MAX_LOGGED_ID))
+        );
+    }
+
+    #[test]
+    fn a_manifest_tag_is_its_well_formed_rev_tag() {
+        let mut m = manifest(5, false, vec![], &[]);
+        assert_eq!(manifest_tag(&m), Some(tag_of(5)));
+        m.rev_tag.clear();
+        assert_eq!(manifest_tag(&m), None);
+        m.rev_tag = "ABC".into();
+        assert_eq!(manifest_tag(&m), None);
+    }
+
+    #[test]
+    fn since_and_its_tag_are_kept_together() {
+        let mut p = PullState::new();
+        p.set_since(5, Some(tag_of(5)));
+        assert_eq!((p.since(), p.tag()), (5, Some(tag_of(5).as_str())));
+        // Rev 0 has no tag, whatever is passed.
+        p.set_since(0, Some(tag_of(5)));
+        assert_eq!((p.since(), p.tag()), (0, None));
+        // A malformed tag is not kept.
+        p.set_since(6, Some("ABC".into()));
+        assert_eq!((p.since(), p.tag()), (6, None));
+    }
+
+    #[test]
+    fn pull_state_applies_to_the_server_and_tracks_what_failed() {
+        use crate::server::Limits;
+        use std::collections::HashMap;
+        let mut srv =
+            RendezvousServer::new_multi_network(0, HashMap::new(), false).with_limits(Limits {
+                max_networks: 1,
+                ..Limits::default()
+            });
+        let mut p = PullState::new();
+        let (a, b, c) = ([1u8; 16], [2u8; 16], [3u8; 16]);
+        let (ka, kb) = (vec![[0xA1u8; 32]], vec![[0xB1u8; 32]]);
+
+        // a loads, b is over --max-networks, c was refused.
+        let ch = p.apply(
+            &mut srv,
+            &Applied {
+                upserted: vec![(a, ka.clone()), (b, kb.clone())],
+                removed: vec![],
+                refused: vec![(hex16(&c), "bad chain".into())],
+            },
+            None,
+        );
+        assert_eq!(
+            ch,
+            ServerChanges {
+                added: vec![a],
+                updated: vec![],
+                removed: vec![],
+                over_limit: 1,
+            }
+        );
+        assert_eq!(srv.network_roots(&a), Some(ka.as_slice()));
+        assert_eq!(srv.network_roots(&b), None);
+        let failed: Vec<_> = p.failed().iter().map(|(k, v)| (*k, v.clone())).collect();
+        assert_eq!(
+            failed,
+            vec![(b, Failure::NotLoaded(kb.clone())), (c, Failure::Refused)]
+        );
+
+        // The same keys again change nothing.
+        let same = Applied {
+            upserted: vec![(a, ka.clone())],
+            ..Applied::default()
+        };
+        assert_eq!(p.apply(&mut srv, &same, None), ServerChanges::default());
+
+        // New keys update it.
+        let ka2 = vec![[0xA2u8; 32]];
+        let ch = p.apply(
+            &mut srv,
+            &Applied {
+                upserted: vec![(a, ka2.clone())],
+                ..Applied::default()
+            },
+            None,
+        );
+        assert_eq!(ch.updated, vec![a]);
+        assert!(ch.added.is_empty());
+        assert_eq!(srv.network_roots(&a), Some(ka2.as_slice()));
+
+        // Removing a makes room: b, waiting in the failed list, loads.
+        let ch = p.apply(
+            &mut srv,
+            &Applied {
+                removed: vec![a],
+                ..Applied::default()
+            },
+            None,
+        );
+        assert_eq!(
+            ch,
+            ServerChanges {
+                added: vec![b],
+                updated: vec![],
+                removed: vec![(a, 0)],
+                over_limit: 0,
+            }
+        );
+        assert_eq!(srv.network_roots(&b), Some(kb.as_slice()));
+        assert_eq!(p.failed().keys().copied().collect::<Vec<_>>(), vec![c]);
+
+        // A full snapshot listing only b drops c's failure.
+        let listed = HashSet::from([b]);
+        p.apply(&mut srv, &Applied::default(), Some(&listed));
+        assert!(p.failed().is_empty());
+    }
 }

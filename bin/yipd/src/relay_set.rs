@@ -782,6 +782,71 @@ mod tests {
     }
 
     #[test]
+    fn early_registrations_are_spaced_by_the_shortest_refresh() {
+        assert_eq!(EARLY_REG_MIN_GAP_MS, 16_000);
+        let mut set = two();
+        register_due(&mut set, 0);
+        set.due_self_lookups(0, 0);
+        assert!(set.on_self_not_found(0, 100));
+        // Another lookup in flight just before the gap ends, and at it.
+        let t = 100 + EARLY_REG_MIN_GAP_MS;
+        set.registered(0, t - 10);
+        assert!(set.due_self_lookups(t - 10, 0).contains(&0));
+        assert!(!set.on_self_not_found(0, t - 1), "inside the gap");
+        assert!(set.on_self_not_found(0, t), "exactly the gap later");
+    }
+
+    #[test]
+    fn os_rng_draws_differ_and_refresh_intervals_stay_in_the_window() {
+        assert_ne!(os_rng(), os_rng());
+        for _ in 0..200 {
+            let r = refresh_interval_ms();
+            assert!((16_000..=24_000).contains(&r), "{r}");
+        }
+    }
+
+    #[test]
+    fn only_loopback_at_our_own_port_is_this_node() {
+        let e = |uri: &str| yip_proto::ctrl::RelayEndpoint {
+            id: uri.into(),
+            uri: uri.into(),
+        };
+        assert!(
+            check_relay_list(&[e("192.0.2.1:5000")], Some(5000)).is_ok(),
+            "another host at our port"
+        );
+        assert!(
+            check_relay_list(&[e("127.0.0.1:6000")], Some(5000)).is_ok(),
+            "loopback at another port"
+        );
+        assert!(
+            check_relay_list(&[e("127.0.0.1:5000")], Some(0)).is_ok(),
+            "port 0: our port is unknown"
+        );
+        assert!(check_relay_list(&[e("127.0.0.1:5000")], Some(5000))
+            .unwrap_err()
+            .contains("is this node"));
+    }
+
+    #[test]
+    fn carrying_probes_go_to_the_slots_in_the_carrying_mask() {
+        let mut set = two();
+        register_due(&mut set, 0);
+        for i in set.due_self_lookups(0, 0) {
+            assert!(set.on_self_answer(i, 10));
+        }
+        // Slot 1 carries; slot 0 waits for its next refresh (over 16 s).
+        let mut probed = [0usize; 2];
+        for t in (100..=15_000).step_by(100) {
+            for i in set.due_self_lookups(t, 0b10) {
+                probed[i] += 1;
+                set.on_self_answer(i, t + 1);
+            }
+        }
+        assert_eq!(probed, [0, 3], "every 5 s on slot 1 only");
+    }
+
+    #[test]
     fn push_adds_a_secondary_due_at_once() {
         let mut set = RelaySet::new(vec![slot("a", 1000)]);
         register_due(&mut set, 0);
