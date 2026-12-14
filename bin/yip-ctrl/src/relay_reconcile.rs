@@ -135,9 +135,13 @@ struct MeshOutcome {
     moves: isize,
 }
 
-/// Advance every mesh with roots by at most one transition. Each mesh runs in
-/// its own transaction: an error is logged and counted, and the other meshes
-/// still run.
+/// Most meshes one reconcile writer command handles; a pass is a series of
+/// such commands, so other writer commands run between chunks.
+pub const RECONCILE_CHUNK: usize = 256;
+
+/// Advance every mesh with roots by at most one transition, in chunks of
+/// [`RECONCILE_CHUNK`] meshes (tests; the store sends one command per chunk).
+#[cfg(test)]
 pub(crate) fn op_reconcile(
     conn: &Connection,
     presence: &PresenceHub,
@@ -145,14 +149,72 @@ pub(crate) fn op_reconcile(
     now: u64,
     t: MoveTimings,
 ) -> Result<ReconcileReport, StoreError> {
+    let mut total = ReconcileReport::default();
+    let mut after: Option<String> = None;
+    loop {
+        let (r, next) = op_reconcile_chunk(
+            conn,
+            presence,
+            hub,
+            now,
+            t,
+            after.as_deref(),
+            RECONCILE_CHUNK,
+        )?;
+        total.add(&r);
+        match next {
+            Some(n) => after = Some(n),
+            None => return Ok(total),
+        }
+    }
+}
+
+impl ReconcileReport {
+    /// Add `other`'s counts to these.
+    pub fn add(&mut self, other: &ReconcileReport) {
+        self.started += other.started;
+        self.published += other.published;
+        self.finished += other.finished;
+        self.abandoned += other.abandoned;
+        self.failed += other.failed;
+    }
+}
+
+/// Advance up to `limit` meshes with roots, in mesh id order after `after`,
+/// by at most one transition each. Returns what it did and the cursor to
+/// continue from (`None` once every mesh has been seen).
+///
+/// A mesh is first judged read-only: one with no move in progress, no step
+/// to start and an unchanged note is skipped without a transaction or a
+/// write. Each other mesh runs in its own transaction: an error is logged
+/// and counted, and the other meshes still run. Relays and nodes are
+/// notified of a mesh's changes after it commits.
+pub(crate) fn op_reconcile_chunk(
+    conn: &Connection,
+    presence: &PresenceHub,
+    hub: &RelayHub,
+    now: u64,
+    t: MoveTimings,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<(ReconcileReport, Option<String>), StoreError> {
     let mut relays = load_relays(conn, now, t)?;
+    let limit_sql = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
     let meshes: Vec<String> = {
         let mut stmt = conn
-            .prepare("SELECT mesh_id FROM mesh_roots ORDER BY mesh_id")
+            .prepare(
+                "SELECT mesh_id FROM mesh_roots WHERE ?1 IS NULL OR mesh_id > ?1
+                 ORDER BY mesh_id LIMIT ?2",
+            )
             .map_err(internal)?;
-        let rows = stmt.query_map([], |r| r.get(0)).map_err(internal)?;
+        let rows = stmt
+            .query_map(params![after, limit_sql], |r| r.get(0))
+            .map_err(internal)?;
         rows.collect::<Result<_, _>>().map_err(internal)?
     };
+    let next = (meshes.len() >= limit.max(1))
+        .then(|| meshes.last().cloned())
+        .flatten();
     let mut in_progress: usize = conn
         .query_row(
             "SELECT COUNT(*) FROM mesh_relays
@@ -166,14 +228,15 @@ pub(crate) fn op_reconcile(
     let mut total = ReconcileReport::default();
     for mesh_id in meshes {
         let can_start = in_progress < t.max_moves;
-        let res = conn
-            .unchecked_transaction()
-            .map_err(internal)
-            .and_then(|tx| {
-                let out = reconcile_mesh(&tx, &mesh_id, now, t, &relays, can_start)?;
-                tx.commit().map_err(internal)?;
-                Ok(out)
-            });
+        let res = needs_work(conn, &mesh_id, &relays, can_start).and_then(|work| {
+            if !work {
+                return Ok(MeshOutcome::default());
+            }
+            let tx = conn.unchecked_transaction().map_err(internal)?;
+            let out = reconcile_mesh(&tx, &mesh_id, now, t, &relays, can_start)?;
+            tx.commit().map_err(internal)?;
+            Ok(out)
+        });
         let out = match res {
             Ok(out) => out,
             Err(e) => {
@@ -192,12 +255,31 @@ pub(crate) fn op_reconcile(
             }
         }
         in_progress = in_progress.saturating_add_signed(out.moves);
-        total.started += out.report.started;
-        total.published += out.report.published;
-        total.finished += out.report.finished;
-        total.abandoned += out.report.abandoned;
+        total.add(&out.report);
     }
-    Ok(total)
+    Ok((total, next))
+}
+
+/// Whether `mesh_id` has anything for this pass to do: a move in progress,
+/// or (when a move may start) a step to start or a note to change. Reads
+/// only.
+fn needs_work(
+    conn: &Connection,
+    mesh_id: &str,
+    relays: &[Relay],
+    can_start: bool,
+) -> Result<bool, StoreError> {
+    let row = read_mesh(conn, mesh_id)?;
+    if row.mv.is_some() {
+        return Ok(true);
+    }
+    if !can_start {
+        return Ok(false);
+    }
+    Ok(match plan_start(mesh_id, &row, relays) {
+        StartPlan::Begin(_) => true,
+        StartPlan::Idle(note) => note.as_deref() != row.note.as_deref(),
+    })
 }
 
 /// A mesh's relay row.
@@ -206,6 +288,7 @@ struct MeshRow {
     current: Vec<String>,
     pin: Option<Vec<String>>,
     mv: Option<PersistedMove>,
+    note: Option<String>,
 }
 
 fn load_mesh(tx: &Transaction<'_>, mesh_id: &str) -> Result<MeshRow, StoreError> {
@@ -214,20 +297,28 @@ fn load_mesh(tx: &Transaction<'_>, mesh_id: &str) -> Result<MeshRow, StoreError>
         params![mesh_id],
     )
     .map_err(internal)?;
-    let (network_id, relays_json, pin_json, move_json): (
-        String,
+    read_mesh(tx, mesh_id)
+}
+
+/// A mesh's relay row without creating it: a mesh with no `mesh_relays`
+/// row reads as one with the column defaults.
+fn read_mesh(conn: &Connection, mesh_id: &str) -> Result<MeshRow, StoreError> {
+    let (network_id, relays_json, pin_json, move_json, note): (
         String,
         Option<String>,
         Option<String>,
-    ) = tx
+        Option<String>,
+        Option<String>,
+    ) = conn
         .query_row(
-            "SELECT r.network_id, m.relays_json, m.pin_json, m.move_json
-             FROM mesh_roots r JOIN mesh_relays m ON m.mesh_id = r.mesh_id
+            "SELECT r.network_id, m.relays_json, m.pin_json, m.move_json, m.note
+             FROM mesh_roots r LEFT JOIN mesh_relays m ON m.mesh_id = r.mesh_id
              WHERE r.mesh_id = ?1",
             params![mesh_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .map_err(internal)?;
+    let relays_json = relays_json.unwrap_or_else(|| "[]".to_string());
     let corrupt = |what: &str, e: serde_json::Error| {
         StoreError::Internal(format!("stored {what} for mesh {mesh_id} is corrupt: {e}"))
     };
@@ -240,6 +331,7 @@ fn load_mesh(tx: &Transaction<'_>, mesh_id: &str) -> Result<MeshRow, StoreError>
         mv: move_json
             .map(|j| serde_json::from_str(&j).map_err(|e| corrupt("move", e)))
             .transpose()?,
+        note,
     })
 }
 
@@ -278,7 +370,16 @@ fn save_move(
     Ok(())
 }
 
-fn set_note(tx: &Transaction<'_>, mesh_id: &str, note: Option<&str>) -> Result<(), StoreError> {
+/// Set the mesh's admin-view note, writing only when it changes.
+fn set_note(
+    tx: &Transaction<'_>,
+    mesh_id: &str,
+    row: &MeshRow,
+    note: Option<&str>,
+) -> Result<(), StoreError> {
+    if row.note.as_deref() == note {
+        return Ok(());
+    }
     tx.execute(
         "UPDATE mesh_relays SET note = ?2 WHERE mesh_id = ?1",
         params![mesh_id, note],
@@ -452,14 +553,15 @@ fn advance(
     Ok(())
 }
 
-fn start(
-    tx: &Transaction<'_>,
-    mesh_id: &str,
-    row: &MeshRow,
-    now: u64,
-    relays: &[Relay],
-    out: &mut MeshOutcome,
-) -> Result<(), StoreError> {
+/// What [`start`] would do for a mesh with no move in progress.
+enum StartPlan {
+    /// Nothing to start; the mesh's note should read this.
+    Idle(Option<String>),
+    /// Start this step.
+    Begin(Step),
+}
+
+fn plan_start(mesh_id: &str, row: &MeshRow, relays: &[Relay]) -> StartPlan {
     let infos: Vec<RelayInfo> = relays.iter().map(|r| r.info.clone()).collect();
     let pin = row.pin.as_deref().filter(|p| !p.is_empty());
     // `next_step` replaces the first non-kept slot it finds: offer it the
@@ -474,18 +576,35 @@ fn start(
         } else {
             choice.degraded.then_some(NOTE_DEGRADED)
         };
-        return set_note(tx, mesh_id, note);
+        return StartPlan::Idle(note.map(str::to_string));
+    };
+    if let Some(to) = step_to(&step) {
+        // Unpinned picks are always eligible; a pin may name any relay.
+        if !find(relays, to).is_some_and(|r| r.info.eligible) {
+            return StartPlan::Idle(Some(match pin {
+                Some(_) => format!("pinned relay {to} is not available"),
+                None => NOTE_NO_RELAY.to_string(),
+            }));
+        }
+    }
+    StartPlan::Begin(step)
+}
+
+fn start(
+    tx: &Transaction<'_>,
+    mesh_id: &str,
+    row: &MeshRow,
+    now: u64,
+    relays: &[Relay],
+    out: &mut MeshOutcome,
+) -> Result<(), StoreError> {
+    let pin = row.pin.as_deref().filter(|p| !p.is_empty());
+    let step = match plan_start(mesh_id, row, relays) {
+        StartPlan::Idle(note) => return set_note(tx, mesh_id, row, note.as_deref()),
+        StartPlan::Begin(step) => step,
     };
     match step_to(&step) {
         Some(to) => {
-            // Unpinned picks are always eligible; a pin may name any relay.
-            if !find(relays, to).is_some_and(|r| r.info.eligible) {
-                let note = match pin {
-                    Some(_) => format!("pinned relay {to} is not available"),
-                    None => NOTE_NO_RELAY.to_string(),
-                };
-                return set_note(tx, mesh_id, Some(&note));
-            }
             let rev = manifest_upsert(tx, to, &row.network_id)?;
             out.bumped.push((to.to_string(), rev));
             let mv = PersistedMove {
@@ -514,7 +633,7 @@ fn start(
             save_move(tx, mesh_id, Some(&mv))?;
         }
     }
-    set_note(tx, mesh_id, None)?;
+    set_note(tx, mesh_id, row, None)?;
     out.report.started += 1;
     out.moves = 1;
     Ok(())
@@ -1273,6 +1392,137 @@ mod tests {
         bump_revision(&tx, &m, "upsert", "other", "cc").unwrap();
         tx.commit().unwrap();
         assert_eq!(snap(rev_ab)[0].relays, None);
+    }
+
+    #[test]
+    fn a_pass_with_no_work_writes_nothing() {
+        let f = fx();
+        for n in 1..=5 {
+            mesh(&f.c, n);
+        }
+        relay(&f.c, "a", "eu", 1);
+        relay(&f.c, "b", "eu", 1);
+        let mut now = 1_000;
+        settle(&f, &mut now, T, &mut HashMap::new());
+        // Settled: every mesh holds both relays, with the degraded note.
+        for m in mesh_ids(&f.c) {
+            let v = view(&f.c, &m);
+            assert_eq!(
+                (v.relays.len(), v.note.as_deref()),
+                (2, Some(NOTE_DEGRADED))
+            );
+        }
+        ack_all(&f.c, now);
+        let before = f.c.total_changes();
+        assert_eq!(tick(&f, now, T), ReconcileReport::default());
+        assert_eq!(
+            f.c.total_changes(),
+            before,
+            "a pass with no work writes nothing"
+        );
+
+        // A mesh with no relay to start on gets its note once.
+        let f = fx();
+        let (m, _) = mesh(&f.c, 1);
+        assert_eq!(tick(&f, 1_000, T), ReconcileReport::default());
+        assert_eq!(view(&f.c, &m).note.as_deref(), Some(NOTE_NO_RELAY));
+        let before = f.c.total_changes();
+        tick(&f, 1_010, T);
+        assert_eq!(
+            f.c.total_changes(),
+            before,
+            "an unchanged note is not rewritten"
+        );
+    }
+
+    #[test]
+    fn a_pass_runs_in_chunks_that_resume_after_a_cursor() {
+        let f = fx();
+        for n in 1..=5 {
+            mesh(&f.c, n);
+        }
+        relay(&f.c, "a", "eu", 1);
+        ack(&f.c, "a", 1_000);
+        let ids = mesh_ids(&f.c);
+        let (r, next) = op_reconcile_chunk(&f.c, &f.presence, &f.hub, 1_000, T, None, 2).unwrap();
+        assert_eq!((r.started, next.as_deref()), (2, Some(ids[1].as_str())));
+        assert!(moving(&f.c, &ids[0]).is_some() && moving(&f.c, &ids[1]).is_some());
+        assert!(moving(&f.c, &ids[2]).is_none(), "past the chunk: untouched");
+        let (r, next) =
+            op_reconcile_chunk(&f.c, &f.presence, &f.hub, 1_000, T, next.as_deref(), 2).unwrap();
+        assert_eq!((r.started, next.as_deref()), (2, Some(ids[3].as_str())));
+        let (r, next) =
+            op_reconcile_chunk(&f.c, &f.presence, &f.hub, 1_000, T, next.as_deref(), 2).unwrap();
+        assert_eq!((r.started, next), (1, None));
+        // Pacing spans chunks: the in-progress count is read per chunk.
+        let f = fx();
+        for n in 1..=5 {
+            mesh(&f.c, n);
+        }
+        relay(&f.c, "a", "eu", 1);
+        ack(&f.c, "a", 1_000);
+        let t = MoveTimings { max_moves: 3, ..T };
+        let (r1, next) = op_reconcile_chunk(&f.c, &f.presence, &f.hub, 1_000, t, None, 2).unwrap();
+        let (r2, _) =
+            op_reconcile_chunk(&f.c, &f.presence, &f.hub, 1_000, t, next.as_deref(), 2).unwrap();
+        assert_eq!(r1.started + r2.started, 3);
+    }
+
+    #[tokio::test]
+    async fn the_store_runs_a_pass_as_several_writer_commands() {
+        use crate::store::StoreHandle;
+        use std::sync::Arc;
+        use yip_proto::ctrl::CreateMeshRequest;
+
+        let s = StoreHandle::open(
+            std::path::Path::new(":memory:"),
+            Arc::new(PresenceHub::new()),
+            Arc::new(RelayHub::new()),
+        )
+        .unwrap();
+        let mut meshes = Vec::new();
+        for n in 20..25u8 {
+            let k = key(n);
+            let pk = k.verifying_key().to_bytes();
+            let m = s
+                .create_mesh(CreateMeshRequest {
+                    name: format!("m{n}"),
+                    ipv4_cidr: None,
+                    ipv6_cidr: None,
+                    ca_addr: None,
+                    ca_pubkeys: vec![hex_encode(&pk)],
+                    allow_all: true,
+                })
+                .await
+                .unwrap()
+                .mesh_id;
+            s.put_mesh_roots(
+                m.clone(),
+                PutMeshRootsRequest {
+                    network_id: hex_encode(&network_id_from_ca(&pk)),
+                    roots_hex: rootset_hex(&k),
+                },
+            )
+            .await
+            .unwrap();
+            meshes.push(m);
+        }
+        s.add_relay(CreateRelayRequest {
+            id: "a".into(),
+            uri: "a.example:4000".into(),
+            region: "eu".into(),
+            asn: 1,
+            weight: 1,
+        })
+        .await
+        .unwrap();
+        s.ack_relay("a".into(), 0, 1_000).await.unwrap();
+        // Two meshes per writer command: three commands cover all five.
+        let r = s.reconcile_in_chunks(1_000, T, 2).await.unwrap();
+        assert_eq!(r.started, 5);
+        for m in meshes {
+            assert!(s.mesh_relays(m).await.unwrap().moving.is_some());
+        }
     }
 
     #[tokio::test]

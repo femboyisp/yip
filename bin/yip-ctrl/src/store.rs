@@ -140,11 +140,14 @@ enum StoreCmd {
     },
     /// Relays, root set chains and relay manifests (#386).
     Relay(RelayCmd),
-    /// One relay reconcile pass (#386).
+    /// One chunk of a relay reconcile pass (#386): up to `limit` meshes
+    /// after `after`; replies with the cursor to continue from.
     Reconcile {
         now: u64,
         timings: MoveTimings,
-        reply: oneshot::Sender<Result<ReconcileReport, StoreError>>,
+        after: Option<String>,
+        limit: usize,
+        reply: oneshot::Sender<Result<(ReconcileReport, Option<String>), StoreError>>,
     },
 }
 
@@ -223,22 +226,48 @@ impl StoreHandle {
 
     /// Advance every mesh's relay move by one step at time `now`. Relays and
     /// nodes are notified of each mesh's changes as soon as they commit.
+    /// The pass is sent as one writer command per
+    /// [`relay_reconcile::RECONCILE_CHUNK`] meshes, so other writer commands
+    /// queue for at most one chunk.
     pub async fn reconcile(
         &self,
         now: u64,
         timings: MoveTimings,
     ) -> Result<ReconcileReport, StoreError> {
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::Reconcile {
-                now,
-                timings,
-                reply,
-            })
+        self.reconcile_in_chunks(now, timings, relay_reconcile::RECONCILE_CHUNK)
             .await
-            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
-        rx.await
-            .map_err(|_| StoreError::Internal("store writer dropped".into()))?
+    }
+
+    /// [`StoreHandle::reconcile`] with `limit` meshes per writer command.
+    pub(crate) async fn reconcile_in_chunks(
+        &self,
+        now: u64,
+        timings: MoveTimings,
+        limit: usize,
+    ) -> Result<ReconcileReport, StoreError> {
+        let mut total = ReconcileReport::default();
+        let mut after = None;
+        loop {
+            let (reply, rx) = oneshot::channel();
+            self.tx
+                .send(StoreCmd::Reconcile {
+                    now,
+                    timings,
+                    after: after.take(),
+                    limit,
+                    reply,
+                })
+                .await
+                .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+            let (report, next) = rx
+                .await
+                .map_err(|_| StoreError::Internal("store writer dropped".into()))??;
+            total.add(&report);
+            match next {
+                Some(n) => after = Some(n),
+                None => return Ok(total),
+            }
+        }
     }
 
     /// Whether the writer thread is still running.
@@ -614,10 +643,18 @@ fn dispatch_cmd(conn: &Connection, presence: &PresenceHub, relay_hub: &RelayHub,
         StoreCmd::Reconcile {
             now,
             timings,
+            after,
+            limit,
             reply,
         } => {
-            let _ = reply.send(relay_reconcile::op_reconcile(
-                conn, presence, relay_hub, now, timings,
+            let _ = reply.send(relay_reconcile::op_reconcile_chunk(
+                conn,
+                presence,
+                relay_hub,
+                now,
+                timings,
+                after.as_deref(),
+                limit,
             ));
         }
         StoreCmd::CreateMesh { req, reply } => {
