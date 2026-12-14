@@ -1480,6 +1480,28 @@ mod tests {
     }
 
     #[test]
+    fn a_first_snapshot_page_with_either_half_of_a_base_is_malformed() {
+        // A first page has no base: a base rev alone, or a base tag alone,
+        // is each refused.
+        let ctrl = key();
+        let ca = key();
+        let a = [0x0au8; 16];
+        for (rev, tag) in [(4, String::new()), (0, tag_of(4))] {
+            let mut m = page(5, "", true, &[a], &ca);
+            m.base_rev = rev;
+            m.base_tag = tag.clone();
+            let s = sign(m, &ctrl);
+            assert!(
+                matches!(
+                    verify_manifest(&s, &pk(&ctrl), RELAY, 0, Asked::default()),
+                    Err(PullError::Malformed(_))
+                ),
+                "base ({rev}, {tag:?})"
+            );
+        }
+    }
+
+    #[test]
     fn a_new_first_page_starts_a_new_snapshot_mid_paging() {
         // A first page (no cursor) arriving while paging starts over: its
         // rev and tag become the snapshot's, and the earlier pages' list
