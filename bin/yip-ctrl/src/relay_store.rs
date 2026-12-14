@@ -951,6 +951,11 @@ pub(crate) fn op_ack_relay(
 /// manifest are recorded, each with `rev = since`. The relay's
 /// `report_truncated` flag is set to whether the report was truncated:
 /// while set, the reconciler trusts none of its acks.
+///
+/// The pull counts as fresh (`last_seen = now`, an expired unhealthy hold
+/// ends, `applied_rev` rises) only for such an acknowledgement, or for
+/// `since=0` while `manifest_rev == 0` (nothing issued yet): a relay asking
+/// from 0 again and again, refusing every manifest, goes stale.
 pub(crate) fn op_ack_relay_report(
     conn: &Connection,
     relay_id: &str,
@@ -992,19 +997,24 @@ pub(crate) fn op_ack_relay_report(
             .map_err(internal)?;
         }
     }
-    let n = tx
-        .execute(
-            "UPDATE relays SET applied_rev = MAX(applied_rev, MIN(?2, manifest_rev)),
+    let Some(manifest_rev) = manifest_rev else {
+        return Err(StoreError::NotFound(format!(
+            "relay '{relay_id}' not found"
+        )));
+    };
+    // Fresh only when the pull acknowledges a rev this controller issued,
+    // or asks from 0 with nothing issued yet (#457): a relay that refuses
+    // every manifest and asks from 0 again and again proves nothing.
+    let fresh = (since > 0 && since <= manifest_rev) || (since == 0 && manifest_rev == 0);
+    if fresh {
+        tx.execute(
+            "UPDATE relays SET applied_rev = MAX(applied_rev, ?2),
                  last_seen = ?3,
                  unhealthy_until = CASE WHEN ?3 >= unhealthy_until THEN 0 ELSE unhealthy_until END
              WHERE id = ?1",
             params![relay_id, since, now],
         )
         .map_err(internal)?;
-    if n == 0 {
-        return Err(StoreError::NotFound(format!(
-            "relay '{relay_id}' not found"
-        )));
     }
     tx.commit().map_err(internal)
 }
@@ -1771,9 +1781,11 @@ mod tests {
         op_ack_relay(&c, "a", 5, 100).unwrap();
         assert_eq!(state(&c), (5, 100, 150), "a pull during the hold keeps it");
         op_ack_relay(&c, "a", 0, 200).unwrap();
-        assert_eq!(state(&c), (5, 200, 0));
+        assert_eq!(state(&c), (5, 100, 150), "since=0 at rev 7 is not fresh");
+        op_ack_relay(&c, "a", 6, 200).unwrap();
+        assert_eq!(state(&c), (6, 200, 0));
         op_ack_relay(&c, "a", u64::MAX, 300).unwrap();
-        assert_eq!(state(&c), (7, 300, 0), "never past the manifest's rev");
+        assert_eq!(state(&c), (6, 200, 0), "past the manifest: not an ack");
         assert!(matches!(
             op_ack_relay(&c, "nope", 1, 1),
             Err(StoreError::NotFound(_))
@@ -1781,10 +1793,10 @@ mod tests {
     }
 
     #[test]
-    fn a_relay_refusing_every_manifest_still_looks_alive() {
-        // After refusing a replay a relay asks `since=0` until a full
-        // snapshot applies: each such pull keeps it fresh (and ends an
-        // expired unhealthy hold) but acknowledges nothing.
+    fn a_relay_refusing_every_manifest_goes_stale() {
+        // A relay asking `since=0` again and again (it refuses every
+        // manifest) acknowledges nothing: it is not fresh, and it cannot end
+        // its own unhealthy hold.
         let c = mem_with_mesh(MESH, &[]);
         relay(&c, "a");
         let net = format!("{:032x}", 1);
@@ -1805,11 +1817,28 @@ mod tests {
             )
             .unwrap()
         };
-        for (now, hold) in [(200, 250), (300, 0), (400, 0)] {
+        for now in [200, 300, 400] {
             op_ack_relay_report(&c, "a", 0, now, &FailureReport::default()).unwrap();
-            assert_eq!(state(&c), (1, now as i64, hold), "at {now}");
+            assert_eq!(state(&c), (1, 100, 250), "at {now}");
             assert_eq!(failures(&c, "a"), vec![(net.clone(), 1)], "at {now}");
         }
+        // An acknowledgement of a rev it was issued is fresh and ends the
+        // expired hold.
+        op_ack_relay_report(&c, "a", 2, 500, &FailureReport::default()).unwrap();
+        assert_eq!(state(&c), (2, 500, 0));
+    }
+
+    #[test]
+    fn a_relay_with_nothing_assigned_is_fresh_at_since_zero() {
+        let c = mem_with_mesh(MESH, &[]);
+        relay(&c, "a");
+        op_ack_relay(&c, "a", 0, 100).unwrap();
+        let seen: i64 = c
+            .query_row("SELECT last_seen FROM relays WHERE id = 'a'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(seen, 100, "rev 0: since=0 is up to date");
     }
 
     fn failures(c: &Connection, relay: &str) -> Vec<(String, i64)> {

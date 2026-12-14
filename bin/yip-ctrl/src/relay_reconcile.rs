@@ -1601,7 +1601,13 @@ mod tests {
         assert!(!eligible(now), "held out until the hold ends");
         now = abandoned_at + T.unhealthy_hold_secs;
         pull_stuck(&f.c, &c, stuck_at, now);
-        assert!(eligible(now), "eligible again after the hold and a pull");
+        assert!(
+            !eligible(now),
+            "a pull from 0 acknowledges nothing: not fresh, the hold stays"
+        );
+        // It applies its manifest (the removal) and acknowledges it.
+        pull_stuck(&f.c, &c, manifest_rev(&f.c, &c), now);
+        assert!(eligible(now), "eligible again after the hold and an ack");
         let until: i64 =
             f.c.query_row(
                 "SELECT unhealthy_until FROM relays WHERE id = ?1",
