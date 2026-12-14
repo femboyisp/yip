@@ -2943,3 +2943,19 @@ fn a_closed_stdout_does_not_hide_an_unrecognized_option() {
         "Error: Custom { kind: InvalidInput, error: \"no config file specified\" }\n"
     );
 }
+
+#[test]
+fn a_first_argument_without_a_dash_is_a_config_path() {
+    // Not an unrecognized option: the file is read, and a missing one says so.
+    let out = Command::new(env!("CARGO_BIN_EXE_yipd"))
+        .arg("/nonexistent-yipd-dir/yipd.conf")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(out.stdout, b"");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        err.starts_with("Error: Os { code: 2, kind: NotFound"),
+        "{err}"
+    );
+}

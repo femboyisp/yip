@@ -3058,7 +3058,7 @@ impl PeerManager {
 
         // Keep the node's own config path when another file was named: the
         // controller state is found from it.
-        if custom_path.is_none() || self.config_path.is_none() {
+        if self.config_path.is_none() {
             self.config_path = Some(path.clone());
         }
         self.default_kem = new_config.kem;

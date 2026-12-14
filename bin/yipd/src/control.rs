@@ -3625,6 +3625,19 @@ pub fn show_config(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> st
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cli_error_converts_to_its_message() {
+        use super::CliError;
+        assert_eq!(
+            String::from(CliError::Msg("no such peer".into())),
+            "no such peer"
+        );
+        let w = CliError::Write(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        let text = String::from(w);
+        assert!(text.starts_with("cannot write output: "), "{text}");
+        assert!(text.contains("roken pipe"), "{text}");
+    }
+
     fn cred(uid: u32, gid: u32, groups: &[u32]) -> yip_io::PeerCred {
         yip_io::PeerCred {
             uid,

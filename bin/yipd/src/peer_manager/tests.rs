@@ -6439,3 +6439,53 @@ fn reload_with_controller_state(explicit_state: bool) {
     assert!(error.contains("enrolment"), "{error}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// With no config path from startup, the file `reload` was given becomes it;
+/// with one, it stays.
+#[test]
+fn reload_adopts_a_config_path_only_when_it_has_none() {
+    let local = generate_keypair();
+    let dir = std::env::temp_dir().join(format!("yipd-reload-adopt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let port = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    )
+    .listen_port;
+    let text = format!(
+        "local_private={}\nlocal_public={}\n\
+         peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+         peer_endpoint=127.0.0.1:51820\nlisten=127.0.0.1:{}\ndevice=yip0\n",
+        hex(&local.private),
+        hex(&local.public),
+        port,
+    );
+    let (a, b) = (dir.join("a.conf"), dir.join("b.conf"));
+    std::fs::write(&a, &text).unwrap();
+    std::fs::write(&b, &text).unwrap();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    assert_eq!(pm.config_path(), None);
+    pm.reload_config(Some(a.to_str().unwrap())).unwrap();
+    assert_eq!(pm.config_path(), Some(a.as_path()));
+    pm.reload_config(Some(b.to_str().unwrap())).unwrap();
+    assert_eq!(pm.config_path(), Some(a.as_path()));
+    pm.reload_config(None).unwrap();
+    assert_eq!(pm.config_path(), Some(a.as_path()));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
