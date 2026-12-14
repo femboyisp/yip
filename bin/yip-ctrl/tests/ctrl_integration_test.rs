@@ -1919,13 +1919,12 @@ async fn a_restored_controller_answers_a_lost_timelines_rev_with_a_full_snapshot
         s.manifest.rev
     );
 
-    // The relay asks from S with S's tag, reporting a failure as of S: a
-    // full snapshot at once, no ack, the report not recorded.
+    // The relay asks from S with S's tag, reporting the network (live in
+    // its manifest) failed as of S: a full snapshot at once, no ack, the
+    // report not recorded.
     let q = format!(
-        "since={}&tag={}&failed={}",
-        s.manifest.rev,
-        s.manifest.rev_tag,
-        "ab".repeat(16)
+        "since={}&tag={}&failed={net}",
+        s.manifest.rev, s.manifest.rev_tag
     );
     let started = tokio::time::Instant::now();
     let m = pull_query(r.addr, &token, &q).await;
@@ -1962,7 +1961,7 @@ async fn a_pull_without_its_revs_tag_gets_a_full_snapshot_and_acks_nothing() {
     let c = start_ctrl_with(
         &db,
         Opts {
-            hold: Duration::from_millis(300),
+            hold: Duration::from_secs(2),
             ..Opts::default()
         },
     )
@@ -1972,7 +1971,9 @@ async fn a_pull_without_its_revs_tag_gets_a_full_snapshot_and_acks_nothing() {
     let tag = m.manifest.rev_tag.clone();
     assert!(yip_proto::ctrl::is_rev_tag(&tag), "{tag:?}");
     let before = relay_acks(&db, "relay-a");
-    let failed = format!("&failed={}", "cd".repeat(16));
+    // The network is live in the relay's manifest, so a trusted report of
+    // it is recorded (checked last).
+    let failed = format!("&failed={net}");
     for query in [
         format!("since={rev}{failed}"),
         format!("since={rev}&tag={}{failed}", tag.to_uppercase()),
@@ -1984,21 +1985,22 @@ async fn a_pull_without_its_revs_tag_gets_a_full_snapshot_and_acks_nothing() {
         let started = tokio::time::Instant::now();
         let got = pull_query(c.addr, &token, &query).await;
         assert!(
-            started.elapsed() < Duration::from_millis(250),
-            "{query}: answered at once"
+            started.elapsed() < Duration::from_secs(1),
+            "{query}: answered at once, not held"
         );
         assert!(got.manifest.full_snapshot, "{query}");
         assert!(chain_of(&got, &net).is_some(), "{query}");
         assert_eq!(relay_acks(&db, "relay-a"), before, "{query}");
     }
 
-    // The right tag: held (up to date), not a snapshot, acknowledged.
+    // The right tag: held (up to date), not a snapshot, acknowledged with
+    // its failure report.
     let started = tokio::time::Instant::now();
     let got = pull_query(c.addr, &token, &format!("since={rev}&tag={tag}{failed}")).await;
-    assert!(started.elapsed() >= Duration::from_millis(250));
+    assert!(started.elapsed() >= Duration::from_millis(1_800));
     assert!(!got.manifest.full_snapshot);
     assert_eq!(got.manifest.rev_tag, tag);
-    assert_eq!(relay_acks(&db, "relay-a").0 as u64, rev);
+    assert_eq!(relay_acks(&db, "relay-a"), (rev as i64, 1));
     let _ = c.shutdown.send(true);
     let _ = std::fs::remove_dir_all(dir);
 }
