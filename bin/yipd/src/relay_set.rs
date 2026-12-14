@@ -303,13 +303,21 @@ impl RelaySet {
     }
 
     /// Slot `i` answered a self-lookup: it is up and its misses reset.
-    pub fn on_self_answer(&mut self, i: usize, now_ms: u64) {
-        if let Some(s) = self.slots.get_mut(i) {
-            s.up = true;
-            s.misses = 0;
-            s.outstanding_until_ms = None;
-            s.last_answer_ms = Some(now_ms);
+    /// Acts only while a self-lookup to it is in flight (and consumes it),
+    /// like [`RelaySet::on_self_not_found`], so an unsolicited or replayed
+    /// answer cannot hold a dead relay up. Returns whether it acted.
+    pub fn on_self_answer(&mut self, i: usize, now_ms: u64) -> bool {
+        let Some(s) = self.slots.get_mut(i) else {
+            return false;
+        };
+        if s.outstanding_until_ms.is_none() {
+            return false;
         }
+        s.up = true;
+        s.misses = 0;
+        s.outstanding_until_ms = None;
+        s.last_answer_ms = Some(now_ms);
+        true
     }
 
     /// Slot `i` answered our self-lookup `NotFound` at `now_ms`: it is
@@ -748,6 +756,29 @@ mod tests {
         let json = serde_json::to_string(&set.status(6_600)).expect("serialize");
         assert!(json.contains("\"up\":false"), "{json}");
         assert!(set.get(0).is_some() && set.get(1).is_none());
+    }
+
+    #[test]
+    fn only_an_answer_to_a_self_lookup_in_flight_counts() {
+        let mut set = two();
+        register_due(&mut set, 0);
+        set.due_self_lookups(0, 0);
+        for t in [2_000, 4_000, 6_000] {
+            set.due_self_lookups(t, 0);
+        }
+        assert!(!set.is_up(0), "three misses: down");
+        // An unsolicited answer (none in flight) is ignored: it neither
+        // brings the slot up nor counts as its last answer.
+        assert!(!set.on_self_answer(0, 6_100));
+        assert!(!set.is_up(0));
+        assert_eq!(set.status(6_100)[0].last_answer_ms_ago, None);
+        // The next lookup's answer does, once.
+        let at = next_registration(&mut set, 0, 6_100);
+        set.registered(0, at);
+        assert!(set.due_self_lookups(at, 0).contains(&0));
+        assert!(set.on_self_answer(0, at + 10));
+        assert!(set.is_up(0));
+        assert!(!set.on_self_answer(0, at + 20), "consumed");
     }
 
     #[test]

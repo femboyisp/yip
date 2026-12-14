@@ -923,17 +923,24 @@ fn rev_tag(conn: &Connection, relay_id: &str, rev: u64) -> Result<String, StoreE
         return Ok(String::new());
     }
     let rev = rev.min(i64::MAX as u64) as i64;
+    // Read first: every pull serves a manifest, and almost always the tag
+    // is there, so that is a read, not a write.
+    let existing: Option<String> = conn
+        .prepare_cached("SELECT tag FROM relay_rev_tags WHERE relay_id = ?1 AND rev = ?2")
+        .map_err(internal)?
+        .query_row(params![relay_id, rev], |r| r.get(0))
+        .optional()
+        .map_err(internal)?;
+    if let Some(tag) = existing {
+        return Ok(tag);
+    }
+    let tag = random_hex(16);
     conn.execute(
-        "INSERT OR IGNORE INTO relay_rev_tags (relay_id, rev, tag) VALUES (?1, ?2, ?3)",
-        params![relay_id, rev, random_hex(16)],
+        "INSERT INTO relay_rev_tags (relay_id, rev, tag) VALUES (?1, ?2, ?3)",
+        params![relay_id, rev, tag],
     )
     .map_err(internal)?;
-    conn.query_row(
-        "SELECT tag FROM relay_rev_tags WHERE relay_id = ?1 AND rev = ?2",
-        params![relay_id, rev],
-        |r| r.get(0),
-    )
-    .map_err(internal)
+    Ok(tag)
 }
 
 /// The rev a relay's pull from `since` with `tag` acknowledges: `since`
@@ -2171,6 +2178,32 @@ mod tests {
             op_raise_manifest_rev(&c, "nope", 5),
             Err(StoreError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn serving_a_manifest_whose_tag_exists_writes_nothing() {
+        // Every relay pull reads its manifest: with the tag already there,
+        // that must not be a write (a read-only connection refuses any).
+        let dir = std::env::temp_dir().join(format!(
+            "yip-ctrl-revtag-ro-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ctrl.db");
+        let c = Connection::open(&db).unwrap();
+        init_schema(&c).unwrap();
+        add_mesh(&c, MESH, &[]);
+        relay(&c, "a");
+        manifest_upsert(&c, "a", &format!("{:032x}", 1)).unwrap();
+        let rw = op_relay_manifest(&c, "a", 0).unwrap();
+        let ro =
+            Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let m = op_relay_manifest(&ro, "a", 0).expect("a read, not a write");
+        assert_eq!(m.rev_tag, rw.rev_tag);
+        drop((c, ro));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
