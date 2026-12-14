@@ -514,6 +514,20 @@ pub(crate) fn parse_failed_query(query: &str) -> FailureReport {
     report
 }
 
+/// The `tag=` of a relay's pull: the controller's tag for the rev it asks
+/// from ([`RelayManifest::rev_tag`]). Untrusted input: the first `tag`
+/// counts, and only as exactly 32 lowercase hex digits; anything else is
+/// no tag (a full snapshot, nothing acknowledged).
+pub(crate) fn parse_tag_query(query: &str) -> Option<String> {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| *k == "tag")
+        .map(|(_, v)| v)
+        .filter(|v| is_rev_tag(v))
+        .map(str::to_string)
+}
+
 async fn manifest_after(
     state: &CtrlServerState,
     relay_id: &str,
@@ -526,11 +540,14 @@ async fn manifest_after(
         .map_err(relay_refusal)
 }
 
-/// `GET /v1/relays/roots?since=N[&failed=<id>,…]`: acknowledge `since` (if
-/// this controller issued it) with the networks the relay failed as of it
-/// ([`parse_failed_query`]), then answer with the signed manifest after it,
-/// waiting up to `state.relay_poll_hold` ([`RELAY_LONG_POLL_TIMEOUT`] in
-/// production) for a change when the relay is up to date.
+/// `GET /v1/relays/roots?since=N[&tag=T][&failed=<id>,…]`: acknowledge
+/// `since` (if this controller issued it, with tag `T`) with the networks
+/// the relay failed as of it ([`parse_failed_query`]), then answer with
+/// the signed manifest after it, waiting up to `state.relay_poll_hold`
+/// ([`RELAY_LONG_POLL_TIMEOUT`] in production) for a change when the relay
+/// is up to date. Any other `since > 0` (no tag, a tag this controller
+/// never drew for it, e.g. after a restore from a backup) is answered as
+/// `since=0`, a full snapshot, and acknowledges nothing.
 pub(crate) async fn relay_roots(
     stream: &mut TcpStream,
     state: &CtrlServerState,
@@ -549,19 +566,44 @@ pub(crate) async fn relay_roots(
         Ok(s) => s,
         Err((st, m)) => return write_error(stream, st, &m).await,
     };
-    // The database decides; the hub only wakes us. `since != rev` also
-    // covers a relay ahead of this controller (e.g. after a restore),
-    // which gets a full snapshot at once.
+    // A `since` counts only with the tag this controller drew when it
+    // issued that rev for this relay. Otherwise (a relay ahead of a
+    // restored controller, or one whose rev a restored controller has
+    // reached again on another timeline, a pruned rev, no tag) the relay
+    // gets a full snapshot, and the pull acknowledges nothing: the relay is
+    // not marked as having pulled (nor healthy), and its failure report is
+    // not recorded. A relay refusing a restored controller's manifests as
+    // replays asks `since=0` from then on, so it stays fresh (alive)
+    // without acknowledging anything.
+    let asked = since;
+    let since = if asked == 0 {
+        0
+    } else {
+        match state
+            .store
+            .acked_since(relay_id.clone(), asked, parse_tag_query(query))
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                let (st, msg) = relay_refusal(e);
+                return write_error(stream, st, &msg).await;
+            }
+        }
+    };
+    let trusted = since == asked;
+    if !trusted && state.relay_hub.first_untrusted_since(&relay_id, asked) {
+        eprintln!(
+            "yip-ctrl: relay {relay_id}'s revision {asked} is not one this controller \
+             issued; sending a full snapshot"
+        );
+    }
+    // The database decides; the hub only wakes us.
     let mut m = match manifest_after(state, &relay_id, since).await {
         Ok(m) => m,
         Err((st, msg)) => return write_error(stream, st, &msg).await,
     };
-    // A `since` this controller never issued acknowledges nothing: the
-    // relay is not marked as having pulled (nor healthy) until it asks
-    // from a revision that exists. A relay refusing a restored
-    // controller's manifests as replays asks `since=0` from then on, so
-    // it stays fresh (alive) without acknowledging anything.
-    if since <= m.rev {
+    if trusted && since <= m.rev {
         if let Err(e) = state
             .store
             .ack_relay(
@@ -796,6 +838,27 @@ mod tests {
         assert!(t(|t| t.hydrate_timeout_secs = 16).is_ok());
         assert!(t(|t| t.max_moves = 0).unwrap_err().contains("max-moves"));
         assert!(t(|t| t.dwell_secs = 1).is_ok());
+    }
+
+    #[test]
+    fn only_a_well_formed_first_tag_counts() {
+        let t = "0123456789abcdef0123456789abcdef";
+        assert_eq!(parse_tag_query(&format!("since=3&tag={t}")), Some(t.into()));
+        assert_eq!(
+            parse_tag_query(&format!("tag={t}&since=3&tag=x")),
+            Some(t.into())
+        );
+        for q in [
+            "since=3".to_string(),
+            format!("since=3&tag={}", t.to_uppercase()),
+            format!("since=3&tag={}", &t[1..]),
+            format!("since=3&tag={t}0"),
+            format!("since=3&tag=x&tag={t}"),
+            format!("since=3&tags={t}"),
+            "since=3&tag".to_string(),
+        ] {
+            assert_eq!(parse_tag_query(&q), None, "{q}");
+        }
     }
 
     #[test]

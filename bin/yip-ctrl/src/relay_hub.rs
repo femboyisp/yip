@@ -13,6 +13,8 @@ use tokio::sync::watch;
 #[derive(Default)]
 pub struct RelayHub {
     senders: Mutex<HashMap<String, watch::Sender<u64>>>,
+    /// Per relay, the last `since` logged as not issued by this controller.
+    untrusted_logged: Mutex<HashMap<String, u64>>,
 }
 
 impl RelayHub {
@@ -40,6 +42,17 @@ impl RelayHub {
         });
     }
 
+    /// Whether a pull from `since` that this controller did not issue
+    /// (see `op_acked_since`) should be logged: once per relay per `since`,
+    /// not on every retry.
+    pub fn first_untrusted_since(&self, relay_id: &str, since: u64) -> bool {
+        let mut map = self
+            .untrusted_logged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert(relay_id.to_string(), since) != Some(since)
+    }
+
     /// Watch `relay_id`'s manifest revision.
     pub fn subscribe(&self, relay_id: &str) -> watch::Receiver<u64> {
         self.sender(relay_id).subscribe()
@@ -62,5 +75,18 @@ mod tests {
         rx.changed().await.unwrap();
         assert_eq!(*rx.borrow(), 7);
         assert_eq!(*hub.subscribe("r2").borrow(), 0);
+    }
+
+    #[test]
+    fn an_untrusted_since_is_logged_once_per_relay_and_rev() {
+        let hub = RelayHub::new();
+        assert!(hub.first_untrusted_since("r1", 9));
+        assert!(!hub.first_untrusted_since("r1", 9));
+        assert!(hub.first_untrusted_since("r2", 9));
+        assert!(hub.first_untrusted_since("r1", 11));
+        assert!(
+            hub.first_untrusted_since("r1", 9),
+            "a new mismatch logs again"
+        );
     }
 }

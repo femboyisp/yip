@@ -67,6 +67,12 @@ pub(crate) enum RelayCmd {
         failed: FailureReport,
         reply: Reply<()>,
     },
+    AckedSince {
+        relay_id: String,
+        since: u64,
+        tag: Option<String>,
+        reply: Reply<u64>,
+    },
 }
 
 impl StoreHandle {
@@ -164,6 +170,23 @@ impl StoreHandle {
         })
         .await
     }
+
+    /// The rev a pull from `since` with `tag` acknowledges: `since` if this
+    /// controller issued it with that tag, else 0 (see [`op_acked_since`]).
+    pub async fn acked_since(
+        &self,
+        relay_id: String,
+        since: u64,
+        tag: Option<String>,
+    ) -> Result<u64, StoreError> {
+        self.relay_request(|reply| RelayCmd::AckedSince {
+            relay_id,
+            since,
+            tag,
+            reply,
+        })
+        .await
+    }
 }
 
 pub(crate) fn dispatch(conn: &Connection, hub: &RelayHub, cmd: RelayCmd) {
@@ -213,6 +236,14 @@ pub(crate) fn dispatch(conn: &Connection, hub: &RelayHub, cmd: RelayCmd) {
             reply,
         } => {
             let _ = reply.send(op_ack_relay_report(conn, &relay_id, since, now, &failed));
+        }
+        RelayCmd::AckedSince {
+            relay_id,
+            since,
+            tag,
+            reply,
+        } => {
+            let _ = reply.send(op_acked_since(conn, &relay_id, since, tag.as_deref()));
         }
     }
 }
@@ -270,8 +301,36 @@ pub(crate) fn relay_exists(conn: &Connection, relay_id: &str) -> Result<bool, St
         .is_some())
 }
 
-/// Bump `relay_id`'s manifest revision and stamp the `(relay, network)`
-/// entry with it. Returns the new revision.
+/// Revision tags kept per relay below its `applied_rev` (the newest
+/// ones). A relay is never below its last acknowledged rev except after a
+/// restart or a refused replay, when it asks from 0, so every tag from
+/// `applied_rev` up is kept; this many more cover a relay whose ack is
+/// still in flight. A pull from a pruned rev gets a full snapshot.
+pub(crate) const REV_TAGS_KEPT: u64 = 64;
+/// Most revision tags kept for a relay that stopped acknowledging (down,
+/// or refusing every manifest): it gets a full snapshot when it is back.
+pub(crate) const REV_TAGS_CAP: u64 = 4_096;
+
+/// Draw the tag of `relay_id`'s new revision `rev` and prune old ones
+/// (see [`REV_TAGS_KEPT`], [`REV_TAGS_CAP`]).
+fn stamp_rev_tag(conn: &Connection, relay_id: &str, rev: i64) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT OR REPLACE INTO relay_rev_tags (relay_id, rev, tag) VALUES (?1, ?2, ?3)",
+        params![relay_id, rev, random_hex(16)],
+    )
+    .map_err(internal)?;
+    conn.execute(
+        "DELETE FROM relay_rev_tags
+         WHERE relay_id = ?1 AND rev <= ?2 - ?3
+           AND (rev < (SELECT applied_rev FROM relays WHERE id = ?1) OR rev <= ?2 - ?4)",
+        params![relay_id, rev, REV_TAGS_KEPT as i64, REV_TAGS_CAP as i64],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+/// Bump `relay_id`'s manifest revision, draw its tag, and stamp the
+/// `(relay, network)` entry with it. Returns the new revision.
 fn manifest_stamp(
     conn: &Connection,
     relay_id: &str,
@@ -287,6 +346,7 @@ fn manifest_stamp(
         .optional()
         .map_err(internal)?
         .ok_or_else(|| StoreError::NotFound(format!("relay '{relay_id}' not found")))?;
+    stamp_rev_tag(conn, relay_id, rev)?;
     conn.execute(
         "INSERT INTO relay_manifest (relay_id, network_id, rev, removed) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (relay_id, network_id) DO UPDATE SET rev = excluded.rev, removed = excluded.removed",
@@ -733,6 +793,68 @@ pub(crate) fn op_mesh_relays(
     })
 }
 
+/// The tag of `relay_id`'s rev `rev` (empty at rev 0). A rev issued
+/// before tags existed (or whose tag is gone) gets one now, so its relay
+/// can acknowledge it from its next pull.
+fn rev_tag(conn: &Connection, relay_id: &str, rev: u64) -> Result<String, StoreError> {
+    if rev == 0 {
+        return Ok(String::new());
+    }
+    let rev = rev.min(i64::MAX as u64) as i64;
+    conn.execute(
+        "INSERT OR IGNORE INTO relay_rev_tags (relay_id, rev, tag) VALUES (?1, ?2, ?3)",
+        params![relay_id, rev, random_hex(16)],
+    )
+    .map_err(internal)?;
+    conn.query_row(
+        "SELECT tag FROM relay_rev_tags WHERE relay_id = ?1 AND rev = ?2",
+        params![relay_id, rev],
+        |r| r.get(0),
+    )
+    .map_err(internal)
+}
+
+/// The rev a relay's pull from `since` with `tag` acknowledges: `since`
+/// when `0 < since <= manifest_rev` and `tag` is the one drawn when this
+/// controller issued `since` for this relay; otherwise 0, and the pull is
+/// answered as `since=0` (a full snapshot, nothing acknowledged). A
+/// relay's rev from a timeline this database has lost (it was restored
+/// from a backup) never matches, even once its `manifest_rev` has caught
+/// up; nor does a pruned rev, or a pull without a tag.
+pub(crate) fn op_acked_since(
+    conn: &Connection,
+    relay_id: &str,
+    since: u64,
+    tag: Option<&str>,
+) -> Result<u64, StoreError> {
+    let manifest_rev: i64 = conn
+        .query_row(
+            "SELECT manifest_rev FROM relays WHERE id = ?1",
+            params![relay_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(|| StoreError::NotFound(format!("relay '{relay_id}' not found")))?;
+    let Some(tag) = tag else { return Ok(0) };
+    if since == 0 || since > manifest_rev as u64 {
+        return Ok(0);
+    }
+    let issued: Option<String> = conn
+        .query_row(
+            "SELECT tag FROM relay_rev_tags WHERE relay_id = ?1 AND rev = ?2",
+            params![relay_id, since as i64],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    Ok(if issued.as_deref() == Some(tag) {
+        since
+    } else {
+        0
+    })
+}
+
 pub(crate) fn op_relay_manifest(
     conn: &Connection,
     relay_id: &str,
@@ -787,7 +909,7 @@ pub(crate) fn op_relay_manifest(
     Ok(RelayManifest {
         relay_id: relay_id.to_string(),
         rev,
-        rev_tag: String::new(),
+        rev_tag: rev_tag(conn, relay_id, rev)?,
         full_snapshot,
         upserts,
         removals,
@@ -1008,7 +1130,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(idx, 1, "network ids are unique across meshes");
-        for t in ["relays", "mesh_roots", "mesh_relays", "relay_manifest"] {
+        for t in [
+            "relays",
+            "mesh_roots",
+            "mesh_relays",
+            "relay_manifest",
+            "relay_rev_tags",
+        ] {
             let n: i64 = c
                 .query_row(
                     "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -1469,6 +1597,156 @@ mod tests {
             manifest_upsert(&c, "nope", "x"),
             Err(StoreError::NotFound(_))
         ));
+    }
+
+    fn tag_at(c: &Connection, relay: &str, rev: u64) -> Option<String> {
+        c.query_row(
+            "SELECT tag FROM relay_rev_tags WHERE relay_id = ?1 AND rev = ?2",
+            params![relay, rev as i64],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    fn tagged_revs(c: &Connection, relay: &str) -> Vec<u64> {
+        let mut stmt = c
+            .prepare("SELECT rev FROM relay_rev_tags WHERE relay_id = ?1 ORDER BY rev")
+            .unwrap();
+        stmt.query_map(params![relay], |r| r.get::<_, i64>(0))
+            .unwrap()
+            .map(|r| r.unwrap() as u64)
+            .collect()
+    }
+
+    #[test]
+    fn every_rev_gets_its_own_random_tag_and_the_manifest_carries_it() {
+        let c = mem_with_mesh(MESH, &[]);
+        relay(&c, "a");
+        relay(&c, "b");
+        assert_eq!(op_relay_manifest(&c, "a", 0).unwrap().rev_tag, "");
+        let mut seen = BTreeSet::new();
+        for n in 1..=5u64 {
+            assert_eq!(manifest_upsert(&c, "a", &format!("{n:032x}")).unwrap(), n);
+            manifest_upsert(&c, "b", &format!("{n:032x}")).unwrap();
+            let tag = tag_at(&c, "a", n).expect("a tag per rev");
+            assert!(yip_proto::ctrl::is_rev_tag(&tag), "{tag}");
+            assert!(seen.insert(tag.clone()), "tags never repeat");
+            assert!(
+                seen.insert(tag_at(&c, "b", n).unwrap()),
+                "nor across relays"
+            );
+            for since in [0, n - 1, n] {
+                let m = op_relay_manifest(&c, "a", since).unwrap();
+                assert_eq!((m.rev, m.rev_tag), (n, tag.clone()), "since {since}");
+            }
+        }
+    }
+
+    #[test]
+    fn since_counts_only_with_the_tag_this_controller_drew_for_it() {
+        let c = mem_with_mesh(MESH, &[]);
+        relay(&c, "a");
+        relay(&c, "b");
+        for n in 1..=3u64 {
+            manifest_upsert(&c, "a", &format!("{n:032x}")).unwrap();
+            manifest_upsert(&c, "b", &format!("{n:032x}")).unwrap();
+        }
+        let t2 = tag_at(&c, "a", 2).unwrap();
+        let t3 = tag_at(&c, "a", 3).unwrap();
+        let acked = |since: u64, tag: Option<&str>| op_acked_since(&c, "a", since, tag).unwrap();
+        assert_eq!(acked(3, Some(&t3)), 3);
+        assert_eq!(acked(2, Some(&t2)), 2, "an older rev still counts");
+        assert_eq!(acked(0, None), 0);
+        assert_eq!(acked(0, Some(&t3)), 0);
+        assert_eq!(acked(3, None), 0, "no tag");
+        assert_eq!(acked(3, Some(&t2)), 0, "another rev's tag");
+        let b3 = tag_at(&c, "b", 3).unwrap();
+        assert_eq!(acked(3, Some(&b3)), 0, "another relay's tag");
+        assert_eq!(acked(4, Some(&t3)), 0, "past the manifest");
+        assert_eq!(acked(u64::MAX, Some(&t3)), 0);
+        assert!(matches!(
+            op_acked_since(&c, "nope", 1, Some(&t3)),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn a_rev_issued_before_tags_gets_one_when_served() {
+        // A database whose relays were stamped before tags existed.
+        let c = mem_with_mesh(MESH, &[]);
+        relay(&c, "a");
+        manifest_upsert(&c, "a", &format!("{:032x}", 1)).unwrap();
+        manifest_upsert(&c, "a", &format!("{:032x}", 2)).unwrap();
+        c.execute("DELETE FROM relay_rev_tags", []).unwrap();
+        assert_eq!(op_acked_since(&c, "a", 2, None).unwrap(), 0);
+        let m = op_relay_manifest(&c, "a", 2).unwrap();
+        assert!(yip_proto::ctrl::is_rev_tag(&m.rev_tag), "{m:?}");
+        assert_eq!(op_relay_manifest(&c, "a", 0).unwrap().rev_tag, m.rev_tag);
+        assert_eq!(op_acked_since(&c, "a", 2, Some(&m.rev_tag)).unwrap(), 2);
+        assert_eq!(tag_at(&c, "a", 1), None, "only the current rev");
+    }
+
+    #[test]
+    fn tags_are_kept_from_the_applied_rev_up() {
+        let c = mem_with_mesh(MESH, &[]);
+        relay(&c, "a");
+        let stamp = |n: u64| manifest_upsert(&c, "a", &format!("{:032x}", n % 7)).unwrap();
+        for n in 1..=10 {
+            stamp(n);
+        }
+        op_ack_relay(&c, "a", 10, 1).unwrap();
+        // A burst far past the window: the relay is still at 10, so every
+        // tag from 10 up stays.
+        for n in 11..=10 + 3 * REV_TAGS_KEPT {
+            stamp(n);
+        }
+        let top = 10 + 3 * REV_TAGS_KEPT;
+        let revs = tagged_revs(&c, "a");
+        assert_eq!(
+            revs.first(),
+            Some(&10),
+            "nothing at or above applied_rev goes"
+        );
+        assert_eq!(revs.len() as u64, top - 10 + 1);
+        let t10 = tag_at(&c, "a", 10).unwrap();
+        assert_eq!(op_acked_since(&c, "a", 10, Some(&t10)).unwrap(), 10);
+
+        // Once it acks the top, older tags go except the last REV_TAGS_KEPT.
+        op_ack_relay(&c, "a", top, 2).unwrap();
+        stamp(top + 1);
+        let revs = tagged_revs(&c, "a");
+        assert_eq!(revs.first(), Some(&(top + 2 - REV_TAGS_KEPT)));
+        assert_eq!(revs.len() as u64, REV_TAGS_KEPT);
+        assert_eq!(revs.last(), Some(&(top + 1)));
+        assert_eq!(
+            op_acked_since(&c, "a", 10, Some(&t10)).unwrap(),
+            0,
+            "a pruned rev gets a full snapshot"
+        );
+    }
+
+    #[test]
+    fn a_relay_that_never_acks_keeps_a_bounded_window() {
+        let c = mem_with_mesh(MESH, &[]);
+        relay(&c, "a");
+        c.execute(
+            "UPDATE relays SET manifest_rev = ?1 WHERE id = 'a'",
+            params![(REV_TAGS_CAP + 5) as i64],
+        )
+        .unwrap();
+        // Tags it could have had at every rev so far.
+        for rev in 1..=REV_TAGS_CAP + 5 {
+            c.execute(
+                "INSERT INTO relay_rev_tags (relay_id, rev, tag) VALUES ('a', ?1, 'x')",
+                params![rev as i64],
+            )
+            .unwrap();
+        }
+        let top = manifest_upsert(&c, "a", &format!("{:032x}", 1)).unwrap();
+        let revs = tagged_revs(&c, "a");
+        assert_eq!(revs.first(), Some(&(top - REV_TAGS_CAP + 1)));
+        assert_eq!(revs.len() as u64, REV_TAGS_CAP);
     }
 
     #[test]

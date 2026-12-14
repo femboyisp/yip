@@ -637,6 +637,16 @@ fn create_tables(conn: &Connection) -> Result<(), StoreError> {
         );
         CREATE INDEX IF NOT EXISTS relay_manifest_network ON relay_manifest(network_id);
 
+        -- The random tag drawn when a relay's manifest rev was issued: a
+        -- pull's `since` acknowledges only with it, so a database restored
+        -- from a backup never takes a rev from a lost timeline as an ack.
+        CREATE TABLE IF NOT EXISTS relay_rev_tags (
+            relay_id TEXT NOT NULL REFERENCES relays(id) ON DELETE CASCADE,
+            rev INTEGER NOT NULL,
+            tag TEXT NOT NULL,
+            PRIMARY KEY (relay_id, rev)
+        );
+
         -- Networks a relay reported refused or not loaded, as of `rev`.
         CREATE TABLE IF NOT EXISTS relay_failures (
             relay_id TEXT NOT NULL REFERENCES relays(id) ON DELETE CASCADE,

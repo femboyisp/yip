@@ -1282,10 +1282,14 @@ async fn create_relay(addr: SocketAddr, id: &str) -> String {
 }
 
 async fn pull(addr: SocketAddr, token: &str, since: u64) -> (u16, String) {
+    pull_q(addr, token, &format!("since={since}")).await
+}
+
+async fn pull_q(addr: SocketAddr, token: &str, query: &str) -> (u16, String) {
     http_json(
         addr,
         "GET",
-        &format!("/v1/relays/roots?since={since}"),
+        &format!("/v1/relays/roots?{query}"),
         Some(&format!("Bearer {token}")),
         "",
     )
@@ -1465,7 +1469,8 @@ async fn relay_long_poll_returns_early_on_change() {
     // Up to date: the pull waits.
     let started = tokio::time::Instant::now();
     let t = token.clone();
-    let poll = tokio::spawn(async move { pull(addr, &t, rev).await });
+    let q = format!("since={rev}&tag={}", signed.manifest.rev_tag);
+    let poll = tokio::spawn(async move { pull_q(addr, &t, &q).await });
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
         !poll.is_finished(),
@@ -1633,7 +1638,7 @@ async fn relay_long_poll_times_out_with_no_entries_at_the_same_rev() {
     let (token, _, _, _, signed) = relay_serving_a_mesh(c.addr).await;
     let rev = signed.manifest.rev;
     let started = tokio::time::Instant::now();
-    let m = pull_ok(c.addr, &token, rev).await;
+    let m = pull_after(c.addr, &token, &signed).await;
     let took = started.elapsed();
     assert!(
         took >= Duration::from_millis(350),
@@ -1660,7 +1665,8 @@ async fn relay_long_poll_ends_on_shutdown() {
     let (token, _, _, _, signed) = relay_serving_a_mesh(c.addr).await;
     let rev = signed.manifest.rev;
     let addr = c.addr;
-    let poll = tokio::spawn(async move { pull(addr, &token, rev).await });
+    let q = format!("since={rev}&tag={}", signed.manifest.rev_tag);
+    let poll = tokio::spawn(async move { pull_q(addr, &token, &q).await });
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!poll.is_finished());
     let _ = c.shutdown.send(true);
@@ -1803,4 +1809,196 @@ async fn relay_pull_from_an_unissued_revision_is_not_an_ack() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let _ = shutdown.send(true);
+}
+
+// ── Restore-safe pulls: per-revision tags (#386) ─────────────────────────
+
+/// A fresh directory for a test's database files.
+fn db_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("yip-ctrl-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// `GET /v1/relays/roots?<query>` as `token`'s relay.
+async fn pull_query(addr: SocketAddr, token: &str, query: &str) -> SignedRelayManifest {
+    let (st, body) = http_json(
+        addr,
+        "GET",
+        &format!("/v1/relays/roots?{query}"),
+        Some(&format!("Bearer {token}")),
+        "",
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+/// A pull from `m`'s rev with its tag, as a relay that applied `m` sends.
+async fn pull_after(addr: SocketAddr, token: &str, m: &SignedRelayManifest) -> SignedRelayManifest {
+    let q = format!("since={}&tag={}", m.manifest.rev, m.manifest.rev_tag);
+    pull_query(addr, token, &q).await
+}
+
+/// `(applied_rev, recorded failures)` of relay `id`, read from the database.
+fn relay_acks(db: &std::path::Path, id: &str) -> (i64, i64) {
+    let c = rusqlite::Connection::open(db).unwrap();
+    c.query_row(
+        "SELECT applied_rev, (SELECT COUNT(*) FROM relay_failures WHERE relay_id = ?1)
+         FROM relays WHERE id = ?1",
+        rusqlite::params![id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap()
+}
+
+fn chain_of<'a>(m: &'a SignedRelayManifest, net: &str) -> Option<&'a Vec<String>> {
+    m.manifest
+        .upserts
+        .iter()
+        .find(|u| u.network_id == net)
+        .map(|u| &u.chain_hex)
+}
+
+#[tokio::test]
+async fn a_restored_controller_answers_a_lost_timelines_rev_with_a_full_snapshot() {
+    let dir = db_dir("restore");
+    let db = dir.join("ctrl.db");
+    let backup = dir.join("backup.db");
+    let c = start_ctrl_with(
+        &db,
+        Opts {
+            hold: Duration::from_millis(100),
+            ..Opts::default()
+        },
+    )
+    .await;
+    let (token, mesh, net, ca, first) = relay_serving_a_mesh(c.addr).await;
+    let acked = pull_after(c.addr, &token, &first).await;
+    assert_eq!(acked.manifest.rev, first.manifest.rev);
+    assert_eq!(relay_acks(&db, "relay-a").0 as u64, first.manifest.rev);
+
+    // The backup, taken here.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "VACUUM INTO ?1",
+            rusqlite::params![backup.to_str().unwrap()],
+        )
+        .unwrap();
+
+    // The original timeline goes on: a rotation to version 2, which the
+    // relay applies and acknowledges at S.
+    let (st, body) = put_roots(c.addr, &mesh, &net, rootset_hex(&ca, 2)).await;
+    assert_eq!(st, 200, "{body}");
+    let s = pull_after(c.addr, &token, &acked).await;
+    assert!(!s.manifest.full_snapshot);
+    assert_eq!(chain_of(&s, &net).unwrap().len(), 2);
+    let _ = c.shutdown.send(true);
+
+    // Restored from the backup: its rev for the relay is below S, and it
+    // rotates to version 3 instead, reaching S on another timeline, before
+    // the relay's next pull.
+    let r = start_ctrl_with(
+        &backup,
+        Opts {
+            hold: Duration::from_millis(100),
+            ..Opts::default()
+        },
+    )
+    .await;
+    let (before, _) = relay_acks(&backup, "relay-a");
+    let (st, body) = put_roots(r.addr, &mesh, &net, rootset_hex(&ca, 3)).await;
+    assert_eq!(st, 200, "{body}");
+    let restored_now = pull_query(r.addr, &token, "since=0").await;
+    assert!(
+        restored_now.manifest.rev >= s.manifest.rev,
+        "caught up: {} < {}",
+        restored_now.manifest.rev,
+        s.manifest.rev
+    );
+
+    // The relay asks from S with S's tag, reporting a failure as of S: a
+    // full snapshot at once, no ack, the report not recorded.
+    let q = format!(
+        "since={}&tag={}&failed={}",
+        s.manifest.rev,
+        s.manifest.rev_tag,
+        "ab".repeat(16)
+    );
+    let started = tokio::time::Instant::now();
+    let m = pull_query(r.addr, &token, &q).await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(m.manifest.full_snapshot, "{m:?}");
+    assert_ne!(m.manifest.rev_tag, s.manifest.rev_tag);
+    assert_eq!(
+        chain_of(&m, &net),
+        chain_of(&restored_now, &net),
+        "exactly the restored controller's set"
+    );
+    assert_eq!(
+        chain_of(&m, &net).unwrap().last().unwrap(),
+        &rootset_hex(&ca, 3)
+    );
+    assert_eq!(
+        relay_acks(&backup, "relay-a"),
+        (before, 0),
+        "nothing acknowledged"
+    );
+
+    // From the restored controller's own rev and tag: a delta, acknowledged.
+    let next = pull_after(r.addr, &token, &m).await;
+    assert!(!next.manifest.full_snapshot);
+    assert_eq!(relay_acks(&backup, "relay-a").0 as u64, m.manifest.rev);
+    let _ = r.shutdown.send(true);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_pull_without_its_revs_tag_gets_a_full_snapshot_and_acks_nothing() {
+    let dir = db_dir("tagless");
+    let db = dir.join("ctrl.db");
+    let c = start_ctrl_with(
+        &db,
+        Opts {
+            hold: Duration::from_millis(300),
+            ..Opts::default()
+        },
+    )
+    .await;
+    let (token, _, net, _, m) = relay_serving_a_mesh(c.addr).await;
+    let rev = m.manifest.rev;
+    let tag = m.manifest.rev_tag.clone();
+    assert!(yip_proto::ctrl::is_rev_tag(&tag), "{tag:?}");
+    let before = relay_acks(&db, "relay-a");
+    let failed = format!("&failed={}", "cd".repeat(16));
+    for query in [
+        format!("since={rev}{failed}"),
+        format!("since={rev}&tag={}{failed}", tag.to_uppercase()),
+        format!("since={rev}&tag={}{failed}", &tag[..31]),
+        format!("since={rev}&tag={tag}0{failed}"),
+        format!("since={rev}&tag={}{failed}", "0".repeat(32)),
+        format!("since={rev}&tag=%30{}{failed}", &tag[1..]),
+    ] {
+        let started = tokio::time::Instant::now();
+        let got = pull_query(c.addr, &token, &query).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "{query}: answered at once"
+        );
+        assert!(got.manifest.full_snapshot, "{query}");
+        assert!(chain_of(&got, &net).is_some(), "{query}");
+        assert_eq!(relay_acks(&db, "relay-a"), before, "{query}");
+    }
+
+    // The right tag: held (up to date), not a snapshot, acknowledged.
+    let started = tokio::time::Instant::now();
+    let got = pull_query(c.addr, &token, &format!("since={rev}&tag={tag}{failed}")).await;
+    assert!(started.elapsed() >= Duration::from_millis(250));
+    assert!(!got.manifest.full_snapshot);
+    assert_eq!(got.manifest.rev_tag, tag);
+    assert_eq!(relay_acks(&db, "relay-a").0 as u64, rev);
+    let _ = c.shutdown.send(true);
+    let _ = std::fs::remove_dir_all(dir);
 }
