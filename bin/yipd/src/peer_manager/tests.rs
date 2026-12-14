@@ -6329,3 +6329,80 @@ fn tick_starts_a_renewal_at_70_percent_every_5_s() {
     backing_off.tick(5_000);
     assert!(!backing_off.cert_renewal.in_progress());
 }
+
+/// A node run from the controller keeps its certificate in the state's
+/// `.cert`, with no `cert=` line: startup points `cert_path` there, so
+/// `reload` of the same config must not call that a change (#459).
+#[test]
+fn reload_keeps_the_controller_states_cert_and_ca() {
+    use ed25519_dalek::SigningKey;
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let ca = SigningKey::from_bytes(&[0x61; 32]);
+    let local = generate_keypair();
+    let sign = SigningKey::from_bytes(&[0x62; 32]);
+    let own = mk_cert(&ca, local.public, sign.verifying_key().to_bytes());
+    let membership = Membership::new(
+        vec![ca.verifying_key().to_bytes()],
+        TEST_NET,
+        own.clone(),
+        sign.to_bytes(),
+        empty_roots(),
+        vec![],
+    );
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    let dir = std::env::temp_dir().join(format!("yipd-reload-ctrl-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let state = dir.join("n.ctrl");
+    let ca_addr = "127.0.0.1:4443";
+    crate::ctrl_state::save_identity(
+        &state,
+        &crate::ctrl_state::CtrlIdentity {
+            version: 1,
+            control_url: "https://ctrl.example".into(),
+            mesh_id: "m1".into(),
+            node_id: "n1".into(),
+            local_public: hex(&local.public),
+            local_private: None,
+            sign_private: hex(&sign.to_bytes()),
+            ipv4: None,
+            ca_addr: Some(ca_addr.into()),
+        },
+    )
+    .unwrap();
+    let cert_file = crate::ctrl_state::cert_path(&state);
+    save_cert(&cert_file, &own).unwrap();
+    // As startup left it: certificate file and CA from the state.
+    pm.set_cert_path(Some(cert_file));
+    pm.set_threshold_ca_server(Some(ca_addr.parse().unwrap()));
+
+    let conf = dir.join("yipd.conf");
+    let text = format!(
+        "local_private={}\nlocal_public={}\n\
+         peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+         peer_endpoint=127.0.0.1:51820\nlisten=127.0.0.1:{}\ndevice=yip0\n\
+         control_url=https://ctrl.example\ncontrol_state={}\n",
+        hex(&local.private),
+        hex(&local.public),
+        pm.listen_port,
+        state.display()
+    );
+    std::fs::write(&conf, &text).unwrap();
+    let ok = pm.reload_config(Some(conf.to_str().unwrap()));
+    assert!(ok.is_ok(), "nothing changed: {ok:?}");
+
+    // A state for another controller is an error, not a silent skip.
+    std::fs::write(&conf, text.replace("ctrl.example", "other.example")).unwrap();
+    let error = pm.reload_config(Some(conf.to_str().unwrap())).unwrap_err();
+    assert!(error.contains("enrolment"), "{error}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

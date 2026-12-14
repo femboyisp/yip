@@ -3008,8 +3008,12 @@ impl PeerManager {
 
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("failed to read config file {}: {e}", path.display()))?;
-        let new_config = crate::config::Config::parse(&text)
+        let mut new_config = crate::config::Config::parse(&text)
             .map_err(|e| format!("failed to parse config file: {e}"))?;
+        // Startup points the certificate at the controller state's `.cert`;
+        // the same here, or a node with no `cert=` is refused.
+        crate::ctrl_state::reapply(&mut new_config)
+            .map_err(|e| format!("failed to read the controller enrolment: {e}"))?;
 
         if new_config.local_public != self.local_pub {
             return Err(

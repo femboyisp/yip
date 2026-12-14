@@ -201,22 +201,9 @@ pub fn prepare(
     };
     let path = state_path(config)?;
     let local_public = hex_encode(&config.local_public);
-    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
 
     if let Some(id) = load_identity(&path)? {
-        if id.control_url.trim_end_matches('/') != url.trim_end_matches('/') {
-            return Err(invalid(format!(
-                "{} is an enrolment with {}, not {url}; remove it to enrol again",
-                path.display(),
-                id.control_url
-            )));
-        }
-        if id.local_public != local_public {
-            return Err(invalid(format!(
-                "{} is an enrolment for another key; remove it to enrol again",
-                path.display()
-            )));
-        }
+        check_saved(&id, &url, &local_public, &path)?;
         return apply_identity(config, &id, &path);
     }
 
@@ -310,6 +297,42 @@ pub fn prepare(
         path.display()
     );
     apply_identity(config, &id, &path)
+}
+
+/// Refuses a saved enrolment made with another controller or for another key.
+fn check_saved(id: &CtrlIdentity, url: &str, local_public: &str, path: &Path) -> io::Result<()> {
+    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
+    if id.control_url.trim_end_matches('/') != url.trim_end_matches('/') {
+        return Err(invalid(format!(
+            "{} is an enrolment with {}, not {url}; remove it to enrol again",
+            path.display(),
+            id.control_url
+        )));
+    }
+    if id.local_public != local_public {
+        return Err(invalid(format!(
+            "{} is an enrolment for another key; remove it to enrol again",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// What [`prepare`] does to a config read again (`reload`): applies the
+/// saved enrolment, so the certificate file and CA address come out as at
+/// startup. Never enrols; a node with no saved enrolment is left as parsed.
+pub fn reapply(config: &mut Config) -> io::Result<()> {
+    let Some(url) = config.control_url.clone() else {
+        return Ok(());
+    };
+    let path = state_path(config)?;
+    match load_identity(&path)? {
+        Some(id) => {
+            check_saved(&id, &url, &hex_encode(&config.local_public), &path)?;
+            apply_identity(config, &id, &path)
+        }
+        None => Ok(()),
+    }
 }
 
 /// Checks the IPv4 lease (`ip/prefix`) the controller assigned. Its prefix
