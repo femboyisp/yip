@@ -627,6 +627,10 @@ fn create_tables(conn: &Connection) -> Result<(), StoreError> {
             move_json TEXT,
             note TEXT
         );
+        -- The reconciler counts moves in progress every chunk: only the
+        -- few meshes that are moving.
+        CREATE INDEX IF NOT EXISTS mesh_relays_moving ON mesh_relays(mesh_id)
+            WHERE move_json IS NOT NULL;
 
         CREATE TABLE IF NOT EXISTS relay_manifest (
             relay_id TEXT NOT NULL REFERENCES relays(id) ON DELETE CASCADE,

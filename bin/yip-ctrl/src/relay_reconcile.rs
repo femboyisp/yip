@@ -5,6 +5,9 @@
 //! lose reachability. A move's phase is persisted in `mesh_relays.move_json`,
 //! so a restart resumes it.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use yip_proto::ctrl::RelayEndpoint;
 
@@ -123,8 +126,40 @@ fn load_relays(conn: &Connection, now: u64, t: MoveTimings) -> Result<Vec<Relay>
     Ok(out)
 }
 
-fn find<'a>(relays: &'a [Relay], id: &str) -> Option<&'a Relay> {
-    relays.iter().find(|r| r.info.id == id)
+/// The relays of one pass, indexed by id, with their assignment view.
+struct Fleet {
+    relays: Vec<Relay>,
+    /// `relays[i].info`, in the same order, for the assigner.
+    infos: Vec<RelayInfo>,
+    index: HashMap<String, usize>,
+}
+
+impl Fleet {
+    fn new(relays: Vec<Relay>) -> Self {
+        let infos = relays.iter().map(|r| r.info.clone()).collect();
+        let index = relays
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.info.id.clone(), i))
+            .collect();
+        Self {
+            relays,
+            infos,
+            index,
+        }
+    }
+
+    fn find(&self, id: &str) -> Option<&Relay> {
+        self.index.get(id).map(|&i| &self.relays[i])
+    }
+
+    /// No new slots for `id` for the rest of this pass.
+    fn mark_ineligible(&mut self, id: &str) {
+        if let Some(&i) = self.index.get(id) {
+            self.relays[i].info.eligible = false;
+            self.infos[i].eligible = false;
+        }
+    }
 }
 
 /// What one mesh's pass changed, applied to the totals and announced only
@@ -205,42 +240,42 @@ pub(crate) fn op_reconcile_chunk(
     after: Option<&str>,
     limit: usize,
 ) -> Result<(ReconcileReport, Option<String>), StoreError> {
-    let mut relays = load_relays(conn, now, t)?;
+    let mut fleet = Fleet::new(load_relays(conn, now, t)?);
     let limit_sql = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
-    let meshes: Vec<String> = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT mesh_id FROM mesh_roots WHERE ?1 IS NULL OR mesh_id > ?1
-                 ORDER BY mesh_id LIMIT ?2",
-            )
-            .map_err(internal)?;
-        let rows = stmt
-            .query_map(params![after, limit_sql], |r| r.get(0))
-            .map_err(internal)?;
-        rows.collect::<Result<_, _>>().map_err(internal)?
-    };
+    // The chunk's rows, holds and failures in one query each: per-mesh
+    // queries cost more than everything else a settled mesh needs. A mesh's
+    // transaction changes only its own row and its own network's holds, and
+    // failures change only between chunks, so these stay true for the chunk.
+    let meshes = load_chunk(conn, after, limit_sql)?;
     let next = (meshes.len() >= limit.max(1))
-        .then(|| meshes.last().cloned())
+        .then(|| meshes.last().map(|m| m.mesh_id.clone()))
         .flatten();
+    let bars = match (meshes.first(), meshes.last()) {
+        (Some(lo), Some(hi)) => ChunkBars::load(conn, &lo.mesh_id, &hi.mesh_id, now)?,
+        _ => ChunkBars::default(),
+    };
+    // Uses the partial index on moving meshes: a few rows, not every mesh.
     let mut in_progress: usize = conn
-        .query_row(
-            "SELECT COUNT(*) FROM mesh_relays
-             WHERE move_json IS NOT NULL AND mesh_id IN (SELECT mesh_id FROM mesh_roots)",
-            [],
-            |r| r.get::<_, i64>(0),
+        .prepare_cached(
+            "SELECT COUNT(*) FROM mesh_relays m
+             WHERE m.move_json IS NOT NULL
+               AND EXISTS (SELECT 1 FROM mesh_roots r WHERE r.mesh_id = m.mesh_id)",
         )
+        .map_err(internal)?
+        .query_row([], |r| r.get::<_, i64>(0))
         .map_err(internal)?
         .max(0) as usize;
 
     let mut total = ReconcileReport::default();
-    for mesh_id in meshes {
+    for raw in meshes {
+        let mesh_id = raw.mesh_id.clone();
         let can_start = in_progress < t.max_moves;
-        let res = needs_work(conn, &mesh_id, &relays, can_start, now).and_then(|work| {
-            if !work {
+        let res = needs_work(conn, raw, &fleet, &bars, can_start).and_then(|work| {
+            let Some(work) = work else {
                 return Ok(MeshOutcome::default());
-            }
+            };
             let tx = conn.unchecked_transaction().map_err(internal)?;
-            let out = reconcile_mesh(&tx, &mesh_id, now, t, &relays, can_start)?;
+            let out = reconcile_mesh(&tx, &mesh_id, now, t, &fleet, work)?;
             tx.commit().map_err(internal)?;
             Ok(out)
         });
@@ -257,9 +292,7 @@ pub(crate) fn op_reconcile_chunk(
             presence.notify_revision(&mesh_id, rev);
         }
         if let Some(id) = out.unhealthy {
-            if let Some(r) = relays.iter_mut().find(|r| r.info.id == id) {
-                r.info.eligible = false;
-            }
+            fleet.mark_ineligible(&id);
         }
         in_progress = in_progress.saturating_add_signed(out.moves);
         total.add(&out.report);
@@ -267,26 +300,45 @@ pub(crate) fn op_reconcile_chunk(
     Ok((total, next))
 }
 
-/// Whether `mesh_id` has anything for this pass to do: a move in progress,
+/// What a mesh has for this pass to do.
+enum Work {
+    /// Advance its move in progress.
+    Advance,
+    /// Start a step or change its note (planned by [`plan_start`]; nothing
+    /// is written between the plan and the transaction that carries it out,
+    /// since every write runs on this one writer thread).
+    Start(StartPlan),
+}
+
+/// What a mesh has for this pass to do, if anything: a move in progress,
 /// or (when a move may start) a step to start or a note to change. Reads
 /// only.
 fn needs_work(
     conn: &Connection,
-    mesh_id: &str,
-    relays: &[Relay],
+    raw: RawMesh,
+    fleet: &Fleet,
+    bars: &ChunkBars,
     can_start: bool,
-    now: u64,
-) -> Result<bool, StoreError> {
-    let row = read_mesh(conn, mesh_id)?;
+) -> Result<Option<Work>, StoreError> {
+    let mesh_id = raw.mesh_id.clone();
+    let row = raw.parse()?;
     if row.mv.is_some() {
-        return Ok(true);
+        return Ok(Some(Work::Advance));
     }
     if !can_start {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(match plan_start(conn, mesh_id, &row, relays, now)? {
-        StartPlan::Begin(_) => true,
-        StartPlan::Idle(note) => note.as_deref() != row.note.as_deref(),
+    let plan = plan_start(
+        conn,
+        &mesh_id,
+        &row,
+        fleet,
+        bars.barred(&row.network_id),
+        bars.failing(&row.network_id),
+    )?;
+    Ok(match &plan {
+        StartPlan::Idle(note) if note.as_deref() == row.note.as_deref() => None,
+        _ => Some(Work::Start(plan)),
     })
 }
 
@@ -297,14 +349,12 @@ fn failed_since(
     relay_id: &str,
     network_id: &str,
 ) -> Result<Option<u64>, StoreError> {
-    conn.query_row(
-        "SELECT rev FROM relay_failures WHERE relay_id = ?1 AND network_id = ?2",
-        params![relay_id, network_id],
-        |r| r.get::<_, i64>(0),
-    )
-    .optional()
-    .map_err(internal)
-    .map(|rev| rev.map(|r| r.max(0) as u64))
+    conn.prepare_cached("SELECT rev FROM relay_failures WHERE relay_id = ?1 AND network_id = ?2")
+        .map_err(internal)?
+        .query_row(params![relay_id, network_id], |r| r.get::<_, i64>(0))
+        .optional()
+        .map_err(internal)
+        .map(|rev| rev.map(|r| r.max(0) as u64))
 }
 
 /// Hold `relay_id` out of `network_id`'s slots for
@@ -333,31 +383,62 @@ fn hold(
     Ok(())
 }
 
-/// Relays that may not take a new slot for `network_id`: held out after a
-/// failed hydrate, or currently reporting the network failed.
-fn barred_for(conn: &Connection, network_id: &str, now: u64) -> Result<Vec<String>, StoreError> {
-    let now = now.min(i64::MAX as u64) as i64;
-    let mut stmt = conn
-        .prepare(
-            "SELECT relay_id FROM relay_holds WHERE network_id = ?1 AND until > ?2
-             UNION SELECT relay_id FROM relay_failures WHERE network_id = ?1",
-        )
-        .map_err(internal)?;
-    let rows = stmt
-        .query_map(params![network_id, now], |r| r.get(0))
-        .map_err(internal)?;
-    rows.collect::<Result<_, _>>().map_err(internal)
+/// For one chunk's networks: the relays held out of each (after a failed
+/// hydrate, until the hold ends) and those reporting it failed.
+#[derive(Default)]
+struct ChunkBars {
+    held: HashMap<String, Vec<String>>,
+    failing: HashMap<String, Vec<String>>,
 }
 
-/// Relays currently reporting `network_id` refused or not loaded.
-fn failing_for(conn: &Connection, network_id: &str) -> Result<Vec<String>, StoreError> {
-    let mut stmt = conn
-        .prepare("SELECT relay_id FROM relay_failures WHERE network_id = ?1")
-        .map_err(internal)?;
-    let rows = stmt
-        .query_map(params![network_id], |r| r.get(0))
-        .map_err(internal)?;
-    rows.collect::<Result<_, _>>().map_err(internal)
+impl ChunkBars {
+    /// Holds and failures of the networks of meshes `lo..=hi`.
+    fn load(conn: &Connection, lo: &str, hi: &str, now: u64) -> Result<Self, StoreError> {
+        let now = now.min(i64::MAX as u64) as i64;
+        let collect = |sql: &str, p: &[&dyn rusqlite::ToSql]| {
+            let mut stmt = conn.prepare_cached(sql).map_err(internal)?;
+            let rows = stmt
+                .query_map(p, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(internal)?;
+            let mut map: HashMap<String, Vec<String>> = HashMap::new();
+            for row in rows {
+                let (net, relay) = row.map_err(internal)?;
+                map.entry(net).or_default().push(relay);
+            }
+            Ok::<_, StoreError>(map)
+        };
+        Ok(Self {
+            held: collect(
+                "SELECT h.network_id, h.relay_id FROM mesh_roots r
+                 JOIN relay_holds h ON h.network_id = r.network_id
+                 WHERE r.mesh_id BETWEEN ?1 AND ?2 AND h.until > ?3",
+                &[&lo, &hi, &now],
+            )?,
+            failing: collect(
+                "SELECT f.network_id, f.relay_id FROM mesh_roots r
+                 JOIN relay_failures f ON f.network_id = r.network_id
+                 WHERE r.mesh_id BETWEEN ?1 AND ?2",
+                &[&lo, &hi],
+            )?,
+        })
+    }
+
+    /// Relays that may not take a new slot for `network_id`: held out, or
+    /// reporting it failed.
+    fn barred(&self, network_id: &str) -> Vec<String> {
+        let mut out: Vec<String> = self.held.get(network_id).cloned().unwrap_or_default();
+        for id in self.failing(network_id) {
+            if !out.contains(id) {
+                out.push(id.clone());
+            }
+        }
+        out
+    }
+
+    /// Relays currently reporting `network_id` refused or not loaded.
+    fn failing(&self, network_id: &str) -> &[String] {
+        self.failing.get(network_id).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// Relays known to serve `network_id`: it is live in their manifest, they
@@ -365,7 +446,7 @@ fn failing_for(conn: &Connection, network_id: &str) -> Result<Vec<String>, Store
 /// report it failed.
 fn serving(conn: &Connection, network_id: &str) -> Result<Vec<String>, StoreError> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT m.relay_id FROM relay_manifest m JOIN relays r ON r.id = m.relay_id
              WHERE m.network_id = ?1 AND m.removed = 0 AND r.applied_rev >= m.rev
                AND r.report_truncated = 0
@@ -397,39 +478,87 @@ fn load_mesh(tx: &Transaction<'_>, mesh_id: &str) -> Result<MeshRow, StoreError>
     read_mesh(tx, mesh_id)
 }
 
-/// A mesh's relay row without creating it: a mesh with no `mesh_relays`
-/// row reads as one with the column defaults.
-fn read_mesh(conn: &Connection, mesh_id: &str) -> Result<MeshRow, StoreError> {
-    let (network_id, relays_json, pin_json, move_json, note): (
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    ) = conn
-        .query_row(
-            "SELECT r.network_id, m.relays_json, m.pin_json, m.move_json, m.note
-             FROM mesh_roots r LEFT JOIN mesh_relays m ON m.mesh_id = r.mesh_id
-             WHERE r.mesh_id = ?1",
-            params![mesh_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-        .map_err(internal)?;
-    let relays_json = relays_json.unwrap_or_else(|| "[]".to_string());
-    let corrupt = |what: &str, e: serde_json::Error| {
-        StoreError::Internal(format!("stored {what} for mesh {mesh_id} is corrupt: {e}"))
-    };
-    Ok(MeshRow {
-        network_id,
-        current: serde_json::from_str(&relays_json).map_err(|e| corrupt("relays", e))?,
-        pin: pin_json
-            .map(|j| serde_json::from_str(&j).map_err(|e| corrupt("pin", e)))
-            .transpose()?,
-        mv: move_json
-            .map(|j| serde_json::from_str(&j).map_err(|e| corrupt("move", e)))
-            .transpose()?,
-        note,
+/// A mesh's relay row as stored, before its JSON is parsed. A mesh with
+/// no `mesh_relays` row reads as one with the column defaults.
+struct RawMesh {
+    mesh_id: String,
+    network_id: String,
+    relays_json: Option<String>,
+    pin_json: Option<String>,
+    move_json: Option<String>,
+    note: Option<String>,
+}
+
+const MESH_COLUMNS: &str = "r.mesh_id, r.network_id, m.relays_json, m.pin_json, m.move_json, m.note
+     FROM mesh_roots r LEFT JOIN mesh_relays m ON m.mesh_id = r.mesh_id";
+
+fn raw_mesh(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawMesh> {
+    Ok(RawMesh {
+        mesh_id: r.get(0)?,
+        network_id: r.get(1)?,
+        relays_json: r.get(2)?,
+        pin_json: r.get(3)?,
+        move_json: r.get(4)?,
+        note: r.get(5)?,
     })
+}
+
+impl RawMesh {
+    fn parse(self) -> Result<MeshRow, StoreError> {
+        let mesh_id = &self.mesh_id;
+        let corrupt = |what: &str, e: serde_json::Error| {
+            StoreError::Internal(format!("stored {what} for mesh {mesh_id} is corrupt: {e}"))
+        };
+        Ok(MeshRow {
+            current: match &self.relays_json {
+                Some(j) => serde_json::from_str(j).map_err(|e| corrupt("relays", e))?,
+                None => Vec::new(),
+            },
+            pin: self
+                .pin_json
+                .as_deref()
+                .map(|j| serde_json::from_str(j).map_err(|e| corrupt("pin", e)))
+                .transpose()?,
+            mv: self
+                .move_json
+                .as_deref()
+                .map(|j| serde_json::from_str(j).map_err(|e| corrupt("move", e)))
+                .transpose()?,
+            network_id: self.network_id,
+            note: self.note,
+        })
+    }
+}
+
+/// Up to `limit` meshes with roots after `after`, in mesh id order.
+fn load_chunk(
+    conn: &Connection,
+    after: Option<&str>,
+    limit: i64,
+) -> Result<Vec<RawMesh>, StoreError> {
+    // Two statements, not `?1 IS NULL OR r.mesh_id > ?1`: the `OR` keeps
+    // SQLite from seeking the primary key, so every chunk would scan and
+    // sort every mesh.
+    let sql = match after {
+        Some(_) => {
+            format!("SELECT {MESH_COLUMNS} WHERE r.mesh_id > ?1 ORDER BY r.mesh_id LIMIT ?2")
+        }
+        None => format!("SELECT {MESH_COLUMNS} WHERE ?1 IS NULL ORDER BY r.mesh_id LIMIT ?2"),
+    };
+    let mut stmt = conn.prepare_cached(&sql).map_err(internal)?;
+    let rows = stmt
+        .query_map(params![after, limit], raw_mesh)
+        .map_err(internal)?;
+    rows.collect::<Result<_, _>>().map_err(internal)
+}
+
+/// A mesh's relay row without creating it.
+fn read_mesh(conn: &Connection, mesh_id: &str) -> Result<MeshRow, StoreError> {
+    conn.prepare_cached(&format!("SELECT {MESH_COLUMNS} WHERE r.mesh_id = ?1"))
+        .map_err(internal)?
+        .query_row(params![mesh_id], raw_mesh)
+        .map_err(internal)?
+        .parse()
 }
 
 fn reconcile_mesh(
@@ -437,15 +566,15 @@ fn reconcile_mesh(
     mesh_id: &str,
     now: u64,
     t: MoveTimings,
-    relays: &[Relay],
-    can_start: bool,
+    fleet: &Fleet,
+    work: Work,
 ) -> Result<MeshOutcome, StoreError> {
     let row = load_mesh(tx, mesh_id)?;
     let mut out = MeshOutcome::default();
-    match row.mv.clone() {
-        Some(mv) => advance(tx, mesh_id, &row, mv, now, t, relays, &mut out)?,
-        None if can_start => start(tx, mesh_id, &row, now, relays, &mut out)?,
-        None => {}
+    match (row.mv.clone(), work) {
+        (Some(mv), _) => advance(tx, mesh_id, &row, mv, now, t, fleet, &mut out)?,
+        (None, Work::Start(plan)) => start(tx, mesh_id, &row, now, fleet, plan, &mut out)?,
+        (None, Work::Advance) => {}
     }
     Ok(out)
 }
@@ -536,7 +665,7 @@ fn clean_up_offline(
     tx: &Transaction<'_>,
     row: &MeshRow,
     mv: &mut PersistedMove,
-    relays: &[Relay],
+    fleet: &Fleet,
     out: &mut MeshOutcome,
 ) -> Result<(), StoreError> {
     let Some(from) = step_from(&mv.step) else {
@@ -545,7 +674,7 @@ fn clean_up_offline(
     if mv.cleaned {
         return Ok(());
     }
-    match find(relays, from) {
+    match fleet.find(from) {
         Some(r) if r.status == "offline" => {
             let from = from.to_string();
             clean_up(tx, &from, &row.network_id, out)?;
@@ -569,7 +698,7 @@ fn advance(
     mut mv: PersistedMove,
     now: u64,
     t: MoveTimings,
-    relays: &[Relay],
+    fleet: &Fleet,
     out: &mut MeshOutcome,
 ) -> Result<(), StoreError> {
     if mv.phase == PHASE_HYDRATE {
@@ -578,7 +707,7 @@ fn advance(
                 "mesh {mesh_id}: a remove_slot move cannot hydrate"
             )));
         };
-        let Some(target) = find(relays, &to) else {
+        let Some(target) = fleet.find(&to) else {
             // The target left the fleet: drop the move; the next pass picks again.
             save_move(tx, mesh_id, None)?;
             out.report.abandoned += 1;
@@ -627,7 +756,7 @@ fn advance(
             }
             mv.phase = PHASE_DWELL.into();
             mv.started = now;
-            clean_up_offline(tx, row, &mut mv, relays, out)?;
+            clean_up_offline(tx, row, &mut mv, fleet, out)?;
             return save_move(tx, mesh_id, Some(&mv));
         }
         if now.saturating_sub(mv.started) > t.hydrate_timeout_secs {
@@ -655,7 +784,7 @@ fn advance(
 
     // Dwell.
     let was_cleaned = mv.cleaned;
-    clean_up_offline(tx, row, &mut mv, relays, out)?;
+    clean_up_offline(tx, row, &mut mv, fleet, out)?;
     if now.saturating_sub(mv.started) >= t.dwell_secs {
         if let (Some(from), false) = (step_from(&mv.step), mv.cleaned) {
             let from = from.to_string();
@@ -704,27 +833,35 @@ fn plan_start(
     conn: &Connection,
     mesh_id: &str,
     row: &MeshRow,
-    relays: &[Relay],
-    now: u64,
+    fleet: &Fleet,
+    barred: Vec<String>,
+    failing: &[String],
 ) -> Result<StartPlan, StoreError> {
     let pin = row.pin.as_deref().filter(|p| !p.is_empty());
     // A relay held out of this network, or reporting it failed, takes no
     // new slot in it; one reporting it failed is not kept in it either, so
     // a listed one is replaced (its replacement's hydrate goes through the
     // failure check). A pin overrides that: a pinned relay stays, noted.
-    let barred = barred_for(conn, &row.network_id, now)?;
-    let failing = failing_for(conn, &row.network_id)?;
-    let relays: Vec<Relay> = relays
-        .iter()
-        .map(|r| {
-            let mut r = r.clone();
-            r.info.eligible &= !barred.contains(&r.info.id);
-            r.info.keep &= !failing.contains(&r.info.id);
-            r
-        })
-        .collect();
-    let relays = relays.as_slice();
-    let infos: Vec<RelayInfo> = relays.iter().map(|r| r.info.clone()).collect();
+    // Almost every mesh has neither: it borrows the pass's view as is.
+    let infos: Cow<'_, [RelayInfo]> = if barred.is_empty() && failing.is_empty() {
+        Cow::Borrowed(&fleet.infos)
+    } else {
+        Cow::Owned(
+            fleet
+                .infos
+                .iter()
+                .map(|r| {
+                    let mut r = r.clone();
+                    r.eligible &= !barred.contains(&r.id);
+                    r.keep &= !failing.contains(&r.id);
+                    r
+                })
+                .collect(),
+        )
+    };
+    let eligible = |id: &str| {
+        fleet.find(id).is_some_and(|r| r.info.eligible) && !barred.iter().any(|b| b == id)
+    };
     let pinned_failing = pin.and_then(|p| {
         p.iter()
             .find(|id| row.current.contains(id) && failing.contains(id))
@@ -733,7 +870,7 @@ fn plan_start(
     // offline ones first, so a dead relay is replaced before a draining one.
     // Steps still apply to the real list.
     let mut ordered = row.current.clone();
-    ordered.sort_by_key(|id| !find(relays, id).is_some_and(|r| r.status == "offline"));
+    ordered.sort_by_key(|id| !fleet.find(id).is_some_and(|r| r.status == "offline"));
     let choice = next_step(mesh_id, &ordered, pin, &infos);
     let Some(step) = choice.step else {
         if let Some(id) = pinned_failing {
@@ -750,7 +887,7 @@ fn plan_start(
     };
     if let Some(to) = step_to(&step) {
         // Unpinned picks are always eligible; a pin may name any relay.
-        if !find(relays, to).is_some_and(|r| r.info.eligible) {
+        if !eligible(to) {
             return Ok(StartPlan::Idle(Some(match pin {
                 Some(_) => format!("pinned relay {to} is not available"),
                 None => NOTE_NO_RELAY.to_string(),
@@ -777,11 +914,12 @@ fn start(
     mesh_id: &str,
     row: &MeshRow,
     now: u64,
-    relays: &[Relay],
+    fleet: &Fleet,
+    plan: StartPlan,
     out: &mut MeshOutcome,
 ) -> Result<(), StoreError> {
     let pin = row.pin.as_deref().filter(|p| !p.is_empty());
-    let step = match plan_start(tx, mesh_id, row, relays, now)? {
+    let step = match plan {
         StartPlan::Idle(note) => return set_note(tx, mesh_id, row, note.as_deref()),
         StartPlan::Begin(step) => step,
     };
@@ -811,7 +949,7 @@ fn start(
                 prev: row.current.clone(),
                 cleaned: false,
             };
-            clean_up_offline(tx, row, &mut mv, relays, out)?;
+            clean_up_offline(tx, row, &mut mv, fleet, out)?;
             save_move(tx, mesh_id, Some(&mv))?;
         }
     }
@@ -2143,5 +2281,97 @@ mod tests {
         }
         drop(s);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `meshes` settled meshes (two listed relays, each pair differing in
+    /// region and ASN, nothing to do) over `relays` fresh active relays,
+    /// written straight into the tables.
+    fn settled_fleet(meshes: usize, relays: usize) -> Fx {
+        let f = fx();
+        let tx = f.c.unchecked_transaction().unwrap();
+        {
+            let mut add = tx
+                .prepare(
+                    "INSERT INTO relays (id, uri, region, asn, weight, status, token_hash,
+                                         last_seen, applied_rev, created_at)
+                     VALUES (?1, '192.0.2.9:4000', ?2, ?3, 1, 'active', ?1, ?4, 0, 0)",
+                )
+                .unwrap();
+            for i in 0..relays {
+                add.execute(params![
+                    format!("r{i:05}"),
+                    format!("region{}", i % 10),
+                    64_500 + (i % 7) as i64,
+                    1_000i64
+                ])
+                .unwrap();
+            }
+            let mut mesh = tx
+                .prepare(
+                    "INSERT INTO meshes (id, name, ca_pubkeys_json, created_at)
+                     VALUES (?1, 'm', '[]', 0)",
+                )
+                .unwrap();
+            let mut roots = tx
+                .prepare(
+                    "INSERT INTO mesh_roots (mesh_id, network_id, chain_json, updated_at)
+                     VALUES (?1, ?2, '[]', 0)",
+                )
+                .unwrap();
+            let mut list = tx
+                .prepare(
+                    "INSERT INTO mesh_relays (mesh_id, relays_json, published)
+                     VALUES (?1, ?2, 1)",
+                )
+                .unwrap();
+            for m in 0..meshes {
+                let id = format!("{m:032x}");
+                mesh.execute(params![id]).unwrap();
+                roots.execute(params![id, format!("f{m:031x}")]).unwrap();
+                let a = m % relays;
+                let b = (a + 1) % relays;
+                let pair =
+                    serde_json::to_string(&[format!("r{a:05}"), format!("r{b:05}")]).unwrap();
+                list.execute(params![id, pair]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        f
+    }
+
+    /// One whole pass over a settled fleet: nothing to do, and how long it took.
+    fn timed_pass(f: &Fx) -> std::time::Duration {
+        let started = std::time::Instant::now();
+        let r = tick(f, 1_000, T);
+        let took = started.elapsed();
+        assert_eq!(
+            r,
+            ReconcileReport::default(),
+            "a settled fleet has nothing to do"
+        );
+        took
+    }
+
+    #[test]
+    fn a_pass_over_a_settled_fleet_is_quick() {
+        // 10,000 meshes over 500 relays; scaled down from the target
+        // (100,000 meshes, see the ignored test below) so it runs on every
+        // build. A pass must finish well inside RECONCILE_INTERVAL even
+        // unoptimised and under load.
+        let f = settled_fleet(10_000, 500);
+        let took = timed_pass(&f);
+        eprintln!("settled pass: 10,000 meshes x 500 relays in {took:?}");
+        assert!(took < crate::relay_http::RECONCILE_INTERVAL / 4, "{took:?}");
+    }
+
+    /// The target scale. Run with
+    /// `cargo test --release -p yip-ctrl a_pass_at_full_scale -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "slow: 100,000 meshes"]
+    fn a_pass_at_full_scale_fits_the_interval() {
+        let f = settled_fleet(100_000, 500);
+        let took = timed_pass(&f);
+        eprintln!("settled pass: 100,000 meshes x 500 relays in {took:?}");
+        assert!(took < crate::relay_http::RECONCILE_INTERVAL / 4, "{took:?}");
     }
 }
