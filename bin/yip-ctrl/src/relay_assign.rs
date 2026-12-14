@@ -443,6 +443,29 @@ mod tests {
     }
 
     #[test]
+    fn zero_weight_relays_keep_the_meshes_they_serve() {
+        let relays = [
+            relay("a", "eu", 1, 0),
+            relay("b", "us", 2, 1),
+            relay("c", "ap", 3, 1),
+        ];
+        // Two kept relays, one at weight 0: nothing moves.
+        let cur = ids(&["a", "b"]);
+        assert_eq!(next_step("m", &cur, None, &relays).step, None);
+        // A lone weight-0 primary stays; only a secondary is added.
+        let cur = ids(&["a"]);
+        let step = next_step("m", &cur, None, &relays).step.unwrap();
+        assert!(matches!(step, Step::AddSlot { ref to } if to != "a"));
+        assert_eq!(apply_step(&cur, &step, None)[0], "a");
+        // A pin may name a weight-0 relay: pins skip pick.
+        let pin = ids(&["a"]);
+        assert_eq!(
+            next_step("m", &[], Some(&pin), &relays).step,
+            Some(Step::AddSlot { to: "a".into() })
+        );
+    }
+
+    #[test]
     fn a_single_drained_relay_expands_before_it_moves() {
         let mut relays = vec![relay("a", "eu", 1, 1), relay("c", "us", 2, 1)];
         relays[0].keep = false;

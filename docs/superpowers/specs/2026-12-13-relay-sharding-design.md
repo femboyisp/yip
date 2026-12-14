@@ -191,8 +191,10 @@ from, and moves the minimum number of networks when a relay comes or goes.
   *(Implemented as: the same, plus `manifest_rev`, `unhealthy_until` and
   `report_truncated`; side tables `relay_manifest` (per relay and network:
   upserted or removed), `relay_failures` (networks a relay reported failed)
-  and `relay_holds` (a relay held out of one network). `weight` must be at
-  least 1: the API refuses 0.)*
+  and `relay_holds` (a relay held out of one network). `weight` is a
+  non-negative integer: 0 means the relay keeps the slots it already holds
+  but takes no new ones (not a drain); a pin may still name a weight-0 relay,
+  since pins bypass the scored pick.)*
 - `mesh_relays`: `mesh_id`, current `[primary, secondary]`, an optional
   in-progress move (`from`, `to`, `phase`, `phase_started`), and an optional
   pin.

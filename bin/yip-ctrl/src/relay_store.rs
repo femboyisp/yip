@@ -364,15 +364,6 @@ fn validate_region(region: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn validate_weight(weight: u32) -> Result<(), StoreError> {
-    if weight == 0 {
-        return Err(StoreError::BadRequest(
-            "relay weight must be at least 1".into(),
-        ));
-    }
-    Ok(())
-}
-
 pub(crate) fn op_add_relay(
     conn: &Connection,
     req: CreateRelayRequest,
@@ -380,7 +371,8 @@ pub(crate) fn op_add_relay(
     validate_relay_id(&req.id)?;
     validate_relay_uri(&req.uri)?;
     validate_region(&req.region)?;
-    validate_weight(req.weight)?;
+    // Any weight is valid: 0 keeps the relay's current slots but gives it no new
+    // ones (not a drain; a pin may still name it).
     if relay_exists(conn, &req.id)? {
         return Err(StoreError::Conflict(format!(
             "relay '{}' already exists",
@@ -419,9 +411,6 @@ pub(crate) fn op_update_relay(
                 RELAY_STATUSES.join(", ")
             )));
         }
-    }
-    if let Some(w) = req.weight {
-        validate_weight(w)?;
     }
     if let Some(ref r) = req.region {
         validate_region(r)?;
@@ -1073,7 +1062,7 @@ mod tests {
             "the hash is not a token"
         );
 
-        // Duplicates conflict; ids, uris and weights are validated.
+        // Duplicates conflict; ids and uris are validated.
         let mk = |id: &str, uri: &str, weight: u32| CreateRelayRequest {
             id: id.into(),
             uri: uri.into(),
@@ -1098,7 +1087,8 @@ mod tests {
         ] {
             bad_request(op_add_relay(&c, mk("ok", uri, 1)));
         }
-        bad_request(op_add_relay(&c, mk("ok", "192.0.2.1:1", 0)));
+        // Weight 0 = keep current slots, take no new ones.
+        op_add_relay(&c, mk("zero", "192.0.2.9:1", 0)).unwrap();
         op_add_relay(&c, mk("ok", "relay.example:4000", 3)).unwrap();
 
         // Updates.
@@ -1118,7 +1108,13 @@ mod tests {
             .unwrap();
         assert_eq!((status.as_str(), weight), ("draining", 5));
         bad_request(op_update_relay(&c, "ok", upd(Some("gone"), None)));
-        bad_request(op_update_relay(&c, "ok", upd(None, Some(0))));
+        op_update_relay(&c, "ok", upd(None, Some(0))).unwrap();
+        let weight: i64 = c
+            .query_row("SELECT weight FROM relays WHERE id = 'ok'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(weight, 0, "weight 0 is accepted on PATCH");
         assert!(matches!(
             op_update_relay(&c, "nope", upd(Some("offline"), None)),
             Err(StoreError::NotFound(_))
