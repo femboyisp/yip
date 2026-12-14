@@ -195,8 +195,9 @@ impl PeerManager {
     /// (anti-hijack): a live session's committed egress target is never
     /// redirected by an unauthenticated server message. (The relay found set
     /// is updated for any peer: it only chooses among our configured relays.)
-    /// An answer for our own node id is a self-lookup answer: it marks the
-    /// relay up and nothing else.
+    /// An answer for our own node id is a self-lookup answer: a `PeerInfo`
+    /// marks the relay up and nothing else; a `NotFound` makes its
+    /// registration due at once.
     pub(super) fn on_rdv(&mut self, src: SocketAddr, dg: &[u8], now_ms: u64) -> DispatchOut<'_> {
         let Some(slot) = self.relays.slot_of(src) else {
             return DispatchOut::None;
@@ -305,6 +306,11 @@ impl PeerManager {
                 // sets the delivering slot first, so no reset is needed.
                 self.relay_rx_pending = Some(slot);
                 self.on_relayed(src, &payload, now_ms)
+            }
+            RdvEvent::NotFound { node } if node == self.local_node_id => {
+                // The relay lost our registration: register again now.
+                self.relays.on_self_not_found(slot);
+                DispatchOut::None
             }
             RdvEvent::NotFound { node } => {
                 if let Some(&idx) = self.by_node.get(&node) {

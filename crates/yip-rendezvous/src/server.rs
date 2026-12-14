@@ -708,14 +708,18 @@ impl RendezvousServer {
                                 record: reg.record.as_deref().cloned(),
                             },
                         )];
-                        // Tell the looked-up peer to punch back toward the requester.
-                        out.push((
-                            peer_addr,
-                            Message::PunchHint {
-                                node,
-                                reflexive: src,
-                            },
-                        ));
+                        // Tell the looked-up peer to punch back toward the
+                        // requester, unless the requester is that peer (a
+                        // node checking its own registration).
+                        if peer_addr != src {
+                            out.push((
+                                peer_addr,
+                                Message::PunchHint {
+                                    node,
+                                    reflexive: src,
+                                },
+                            ));
+                        }
                         out
                     }
                     _ => vec![(src, Message::NotFound { node })],
@@ -816,6 +820,27 @@ mod tests {
             && matches!(m, Message::PeerInfo { node, reflexive, .. } if *node == a && *reflexive == addr("198.51.100.7:41000"))));
         assert!(out.iter().any(|(d, m)| *d == addr("198.51.100.7:41000")
             && matches!(m, Message::PunchHint { reflexive, .. } if *reflexive == addr("203.0.113.9:52000"))));
+    }
+
+    #[test]
+    fn self_lookup_gets_peer_info_and_no_punch_hint() {
+        // A node probing its own registration (#386 self-lookup) must not
+        // be told to punch toward itself.
+        let mut s = RendezvousServer::new_unsigned(0);
+        let a = node_id(&[1u8; 32]);
+        let src = addr("198.51.100.7:41000");
+        s.handle(
+            src,
+            Message::Register {
+                node: a,
+                counter: 1,
+            },
+            0,
+            now_secs(0),
+        );
+        let out = s.handle(src, Message::Lookup { node: a }, 10, now_secs(10));
+        assert_eq!(out.len(), 1, "only PeerInfo: {out:?}");
+        assert!(matches!(&out[0], (d, Message::PeerInfo { node, .. }) if *d == src && *node == a));
     }
 
     #[test]

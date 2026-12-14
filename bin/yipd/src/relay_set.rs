@@ -15,7 +15,7 @@
 //!
 //! Pure and clock-injected: no sockets. Callers pass `now_ms`, send the
 //! datagrams the `due_*` calls name, and report back (`registered`,
-//! `on_self_answer`).
+//! `on_self_answer`, `on_self_not_found`).
 use std::net::SocketAddr;
 
 use crate::peer_manager::REG_REFRESH_MS;
@@ -304,6 +304,23 @@ impl RelaySet {
             s.outstanding_until_ms = None;
             s.last_answer_ms = Some(now_ms);
         }
+    }
+
+    /// Slot `i` answered our self-lookup `NotFound`: it is reachable but
+    /// does not hold our registration (it restarted, or just took our
+    /// network). Make its registration due at once rather than at the next
+    /// 16-24 s refresh. Acts only while a self-lookup to it is in flight (and
+    /// consumes it), so an unsolicited or repeated `NotFound` cannot drive
+    /// registrations. Returns whether it acted.
+    pub fn on_self_not_found(&mut self, i: usize) -> bool {
+        let Some(s) = self.slots.get_mut(i) else {
+            return false;
+        };
+        if s.outstanding_until_ms.take().is_none() {
+            return false;
+        }
+        s.next_reg_ms = None;
+        true
     }
 
     /// Whether slot `i` is up (a slot starts up; it is down after

@@ -6608,6 +6608,45 @@ fn a_self_answer_marks_the_relay_up_and_is_not_a_peer() {
 }
 
 #[test]
+fn a_self_lookup_not_found_re_registers_with_that_relay_at_once() {
+    // A relay that lost our registration (restarted, or it just took our
+    // network) answers our self-lookup `NotFound`: register again on the
+    // next tick instead of after the 16-24 s refresh.
+    let local = generate_keypair();
+    let (mut pm, _a, _b) = pm_with_two_mock_rdvs(&local, &[]);
+    let me = pm.local_node_id;
+    let out = pm
+        .tick(0)
+        .map(<[EgressDatagram]>::to_vec)
+        .unwrap_or_default();
+    assert!(rdv_msgs_to(&out, mock_server2()).iter().any(is_register));
+    let not_found = rdv_bytes(&yip_rendezvous::Message::NotFound { node: me });
+    let _ = pm.on_udp(mock_server2(), &not_found, 100);
+    let out = pm
+        .tick(110)
+        .map(<[EgressDatagram]>::to_vec)
+        .unwrap_or_default();
+    assert!(
+        rdv_msgs_to(&out, mock_server2()).iter().any(is_register),
+        "re-registered with the relay that answered NotFound"
+    );
+    assert!(
+        !rdv_msgs_to(&out, mock_server()).iter().any(is_register),
+        "the other relay keeps its schedule"
+    );
+    // An unsolicited `NotFound` (no self-lookup in flight) does nothing, so
+    // a spoofed stream cannot drive registrations.
+    let _ = pm.on_udp(mock_server2(), &peer_info(me), 150);
+    let _ = pm.on_udp(mock_server2(), &not_found, 160);
+    let _ = pm.on_udp(mock_server2(), &not_found, 170);
+    let out = pm
+        .tick(180)
+        .map(<[EgressDatagram]>::to_vec)
+        .unwrap_or_default();
+    assert!(!rdv_msgs_to(&out, mock_server2()).iter().any(is_register));
+}
+
+#[test]
 fn obf_wraps_rendezvous_traffic_to_and_from_either_relay() {
     let psk = [5u8; 32];
     let key = yip_obf::derive_key(&psk);
