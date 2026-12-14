@@ -389,9 +389,7 @@ impl ControlHandle {
             let _ = std::fs::create_dir_all(parent);
         }
 
-        // Bind owner-only, so the socket is never open wider than its final
-        // mode, even for a moment before the chmod below.
-        let listener = yip_io::with_umask(0o177, || UnixListener::bind(&path))?;
+        let listener = bind_private(&path)?;
         listener.set_nonblocking(false)?;
         // What was bound, so nothing put in its place (a symlink, another
         // file) is chowned or chmodded below.
@@ -498,6 +496,44 @@ impl Drop for ControlHandle {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.socket_path);
     }
+}
+
+/// Bind a Unix socket at `path` that is owner-only (0600) from the moment it
+/// appears there, without touching the process umask (which other threads
+/// share). It is bound inside a fresh 0700 directory next to `path`, so no
+/// other user can reach it while it still has its default mode, then
+/// chmodded and renamed into place; the rename is atomic.
+fn bind_private(path: &Path) -> std::io::Result<UnixListener> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if path.file_name().is_none() {
+        return Err(std::io::Error::other(
+            "control socket path has no file name",
+        ));
+    }
+    // A short name: a socket path is limited to about 100 bytes.
+    let dir = parent.join(format!(
+        ".yc{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    // The mode is subject to the umask, which only ever removes bits, so
+    // set it outright afterwards.
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let result = (|| {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        let tmp = dir.join("s");
+        let listener = UnixListener::bind(&tmp)?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&tmp, path)?;
+        Ok(listener)
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
 }
 
 /// The device and inode of the socket at `path`, without following a
@@ -3550,6 +3586,60 @@ mod tests {
             let err = frame.write_to(&mut Full).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
         }
+    }
+
+    /// Binding the control socket leaves the process umask alone, so files
+    /// and directories other threads create at the same time keep their
+    /// mode, and the socket is owner-only.
+    #[test]
+    fn bind_private_leaves_the_umask_alone_and_the_socket_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("yip-bindpriv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let baseline = dir.join("baseline");
+        std::fs::create_dir(&baseline).unwrap();
+        let want = mode(&baseline);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let maker = {
+            let (dir, stop) = (dir.clone(), stop.clone());
+            thread::spawn(move || {
+                let mut bad = Vec::new();
+                let mut n = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    let d = dir.join(format!("made-{n}"));
+                    n += 1;
+                    std::fs::create_dir(&d).unwrap();
+                    let m = mode(&d);
+                    if m != want {
+                        bad.push(m);
+                    }
+                }
+                (n, bad)
+            })
+        };
+        for i in 0..200 {
+            let sock = dir.join(format!("ctl-{i}"));
+            let l = bind_private(&sock).unwrap();
+            assert_eq!(mode(&sock), 0o600);
+            drop(l);
+        }
+        stop.store(true, Ordering::Relaxed);
+        let (n, bad) = maker.join().unwrap();
+        assert!(n > 0);
+        assert!(
+            bad.is_empty(),
+            "{} of {n} directories lost permission bits",
+            bad.len()
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".yc"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp dir left behind");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Only the bound socket itself is set up: not a symlink to it, not a

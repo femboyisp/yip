@@ -383,9 +383,7 @@ mod tests {
         assert!(!r.in_progress());
     }
 
-    /// A fresh directory with mode 0700, whatever umask another test holds
-    /// at the time (control socket binds use `yip_io::with_umask(0o177)`,
-    /// which leaves a new directory without search permission).
+    /// A fresh directory with mode 0700.
     pub(crate) fn private_dir(path: &Path) {
         let _ = std::fs::remove_dir_all(path);
         std::fs::create_dir(path).unwrap();
