@@ -81,6 +81,8 @@ All notable changes to this project are documented here, following
 - **Jittered Idle Keepalives (`bin/yipd`).** With obfuscation on, an idle session's keepalives are now 20-25 s apart, drawn afresh after each one, instead of exactly every 25 s, so they carry no fixed period for traffic analysis to match. They never go past 25 s, to stay inside common 30 s NAT timeouts. Without obfuscation they stay exactly 25 s apart.
 
 ### Changed
+- **Required `netem-comparison` Check Compares All 12 Contenders (CI, #354).**
+  - `netem-comparison` now sets up Go, the `n2n` package, the IPv6 sysctls and `setup-contenders.sh --all`, as the `benchmarks` workflow's contender jobs do, so its iperf and scp comparisons measure nebula, n2n, NetBird, Netmaker, OpenZiti, Tailscale, wireguard-go and ZeroTier too instead of skipping them. A step now fails the job if any contender's binaries are missing after setup, and writes the `--check` summary to the job summary. Its scp comparison copies 10 MB, as the `benchmarks` workflow's does, instead of 100 MB, which every no-FEC contender timed out on at 10% loss. The job has a 120-minute timeout.
 - **Control Socket Follow-ups (`yip-proto`, `yipd`, `yip-io`, #413).**
   - **Breaking for `yip-proto` users:** `ControlResponse::Err` carries `code` and `supported`, and `ErrorCode` is now `#[non_exhaustive]`: match it with a `_` arm. The next crates.io release of `yip-proto` is 0.3.0. `yip_proto::control::COMMAND_NAMES` lists every command's wire name.
   - Role names resolve through the system's user and group databases (NSS on glibc; on the musl release builds `/etc/passwd`, `/etc/group` and nscd), so LDAP and SSSD accounts work where those reach them in `control_read`/`control_operate`/`control_admin`.
