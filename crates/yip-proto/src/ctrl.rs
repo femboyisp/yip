@@ -267,13 +267,27 @@ pub const RELAY_MANIFEST_CONTEXT: &[u8] = b"yip-ctrl relay manifest v1\0";
 /// (ids `u16` BE, chain links `u32` BE, counts `u32`/`u16` BE), so distinct
 /// manifests cannot encode identically. Callers (controller before signing,
 /// relay before verifying) must validate that ids are <= `u16::MAX` bytes,
-/// chains <= `u16::MAX` links and links/counts fit `u32`; this function only
-/// `debug_assert`s the bounds and never silently truncates in release
-/// because validated input cannot exceed them.
+/// chains <= `u16::MAX` links and links/counts fit `u32`, and both do.
+///
+/// # Panics
+///
+/// If a width does not fit (unvalidated input): it never truncates.
 pub fn manifest_signing_bytes(m: &RelayManifest) -> Vec<u8> {
+    // Widths are validated before signing and before verifying, so these
+    // never fire; a truncating cast here would let two manifests share
+    // signing bytes.
+    fn u16_len(n: usize) -> [u8; 2] {
+        u16::try_from(n)
+            .expect("manifest field validated to fit u16")
+            .to_be_bytes()
+    }
+    fn u32_len(n: usize) -> [u8; 4] {
+        u32::try_from(n)
+            .expect("manifest field validated to fit u32")
+            .to_be_bytes()
+    }
     fn put_u16_str(out: &mut Vec<u8>, s: &str) {
-        debug_assert!(s.len() <= u16::MAX as usize);
-        out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+        out.extend_from_slice(&u16_len(s.len()));
         out.extend_from_slice(s.as_bytes());
     }
     let mut out = Vec::new();
@@ -281,20 +295,16 @@ pub fn manifest_signing_bytes(m: &RelayManifest) -> Vec<u8> {
     put_u16_str(&mut out, &m.relay_id);
     out.extend_from_slice(&m.rev.to_be_bytes());
     out.push(u8::from(m.full_snapshot));
-    debug_assert!(m.upserts.len() <= u32::MAX as usize);
-    out.extend_from_slice(&(m.upserts.len() as u32).to_be_bytes());
+    out.extend_from_slice(&u32_len(m.upserts.len()));
     for u in &m.upserts {
         put_u16_str(&mut out, &u.network_id);
-        debug_assert!(u.chain_hex.len() <= u16::MAX as usize);
-        out.extend_from_slice(&(u.chain_hex.len() as u16).to_be_bytes());
+        out.extend_from_slice(&u16_len(u.chain_hex.len()));
         for link in &u.chain_hex {
-            debug_assert!(link.len() <= u32::MAX as usize);
-            out.extend_from_slice(&(link.len() as u32).to_be_bytes());
+            out.extend_from_slice(&u32_len(link.len()));
             out.extend_from_slice(link.as_bytes());
         }
     }
-    debug_assert!(m.removals.len() <= u32::MAX as usize);
-    out.extend_from_slice(&(m.removals.len() as u32).to_be_bytes());
+    out.extend_from_slice(&u32_len(m.removals.len()));
     for r in &m.removals {
         put_u16_str(&mut out, r);
     }
@@ -495,6 +505,61 @@ fn hex_nibble(b: u8) -> Result<u8, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fixed input, exact bytes: a relay and a controller upgraded
+    /// separately must keep signing and verifying the same encoding.
+    #[test]
+    fn manifest_signing_bytes_golden_vector() {
+        let m = RelayManifest {
+            relay_id: "r1".into(),
+            rev: 0x0102_0304_0506_0708,
+            full_snapshot: true,
+            upserts: vec![RootsEntry {
+                network_id: "ab".into(),
+                chain_hex: vec!["c0ff".into(), "e".into()],
+            }],
+            removals: vec!["cd".into()],
+        };
+        let mut want: Vec<u8> = b"yip-ctrl relay manifest v1\0".to_vec();
+        for part in [
+            &b"\x00\x02r1"[..],                       // relay id
+            &b"\x01\x02\x03\x04\x05\x06\x07\x08"[..], // rev
+            &b"\x01"[..],                             // full snapshot
+            &b"\x00\x00\x00\x01"[..],                 // 1 upsert
+            &b"\x00\x02ab"[..],                       // network id
+            &b"\x00\x02"[..],                         // 2 links
+            &b"\x00\x00\x00\x04c0ff"[..],
+            &b"\x00\x00\x00\x01e"[..],
+            &b"\x00\x00\x00\x01"[..], // 1 removal
+            &b"\x00\x02cd"[..],
+        ] {
+            want.extend_from_slice(part);
+        }
+        assert_eq!(manifest_signing_bytes(&m), want);
+        let empty = RelayManifest {
+            relay_id: String::new(),
+            rev: 0,
+            full_snapshot: false,
+            upserts: Vec::new(),
+            removals: Vec::new(),
+        };
+        let mut want: Vec<u8> = b"yip-ctrl relay manifest v1\0".to_vec();
+        want.extend_from_slice(&[0; 2 + 8 + 1 + 4 + 4]);
+        assert_eq!(manifest_signing_bytes(&empty), want);
+    }
+
+    #[test]
+    #[should_panic(expected = "validated to fit u16")]
+    fn manifest_signing_bytes_never_truncates_an_oversized_id() {
+        let m = RelayManifest {
+            relay_id: "r".repeat(usize::from(u16::MAX) + 1),
+            rev: 0,
+            full_snapshot: false,
+            upserts: Vec::new(),
+            removals: Vec::new(),
+        };
+        let _ = manifest_signing_bytes(&m);
+    }
 
     #[test]
     fn yip_sig_header_roundtrips_and_rejects_malformed() {
