@@ -212,6 +212,10 @@ pub struct LossDetector {
     nacked: BTreeMap<u64, Nacked>,
     /// Earliest `next_ms` in `nacked`.
     next_retry_ms: u64,
+    /// No pending entry was opened before this, if any is pending. Lets
+    /// [`Self::has_expired_pending`], which runs per packet, skip scanning a
+    /// pending set that a wide grace keeps full.
+    earliest_pending_ms: Option<u64>,
 }
 
 impl LossDetector {
@@ -240,6 +244,7 @@ impl LossDetector {
             retry_ms: 0,
             nacked: BTreeMap::new(),
             next_retry_ms: u64::MAX,
+            earliest_pending_ms: None,
         }
     }
 
@@ -433,6 +438,8 @@ impl LossDetector {
         self.on_gap_filled(counter, now_ms);
 
         let s = self.stream_idx(counter);
+        // Whatever is added below is added at `now_ms`.
+        self.earliest_pending_ms = Some(self.earliest_pending_ms.map_or(now_ms, |e| e.min(now_ms)));
         let stream = &mut self.streams[s];
 
         if !stream.seen_any {
@@ -494,13 +501,20 @@ impl LossDetector {
 
     /// Return whether [`Self::report`] has something to say: a pending counter
     /// past its grace period, or a NACK due to be repeated.
-    pub fn has_expired_pending(&self, now_ms: u64) -> bool {
+    pub fn has_expired_pending(&mut self, now_ms: u64) -> bool {
         if now_ms >= self.next_retry_ms {
             return true;
         }
-        self.pending
-            .values()
-            .any(|&first_ms| now_ms.saturating_sub(first_ms) >= self.reorder_ms)
+        let Some(earliest) = self.earliest_pending_ms else {
+            return false;
+        };
+        if now_ms.saturating_sub(earliest) < self.reorder_ms {
+            return false;
+        }
+        // The bound has passed; it may be an entry since delivered. Look.
+        self.earliest_pending_ms = self.pending.values().copied().min();
+        self.earliest_pending_ms
+            .is_some_and(|first_ms| now_ms.saturating_sub(first_ms) >= self.reorder_ms)
     }
 
     /// Counters whose NACK is due again, at most `room`; gives up on those
@@ -1241,6 +1255,21 @@ mod tests {
             last = d.grace_ms();
         }
         assert_eq!(d.grace_ms(), 5, "back to the base after a minute of quiet");
+    }
+
+    /// The expiry check skips its scan by keeping a bound on the oldest entry;
+    /// once that entry is delivered the bound must not report expiry early.
+    #[test]
+    fn expiry_check_follows_the_oldest_entry_still_pending() {
+        let mut d = LossDetector::new(5, 1024);
+        arrive(&mut d, 0, 0);
+        arrive(&mut d, 2, 0); // gap 1 opens at 0
+        arrive(&mut d, 4, 3); // gap 3 opens at 3
+        arrive(&mut d, 1, 2);
+        assert!(!d.has_expired_pending(6), "1 filled; 3 is 3 ms old");
+        assert!(d.has_expired_pending(8));
+        arrive(&mut d, 3, 8);
+        assert!(!d.has_expired_pending(100), "nothing pending");
     }
 
     /// A pending counter is only "expired" once the widened grace has passed.
