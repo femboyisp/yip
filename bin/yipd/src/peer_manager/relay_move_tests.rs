@@ -14,7 +14,7 @@
 //! reads it itself: registration records' sequence numbers and freshness,
 //! and the controller stamping a relay's pull.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -35,7 +35,9 @@ use yip_proto::ctrl::{
     MeshRelaysResponse, PinMeshRelaysRequest, PutMeshRootsRequest, RelayManifest, RootsEntry,
     SignedRelayManifest,
 };
-use yip_rendezvous::ctrl_pull::{apply_manifest, load_rev, save_rev, verify_manifest, Applied};
+use yip_rendezvous::ctrl_pull::{
+    apply_manifest, load_rev, save_rev, verify_manifest, Failure, PullState,
+};
 use yip_rendezvous::roots_dir::{hex16, ROOTS_SUFFIX};
 use yip_rendezvous::server::{Limits, REG_TTL_MS as RELAY_REG_TTL_MS};
 use yip_rendezvous::{Message, RendezvousServer};
@@ -51,6 +53,8 @@ const STEP_MS: u64 = 50;
 const ROUND_MS: u64 = 1_000;
 /// The spec's bound on an unanswered probe: one registration refresh.
 const MAX_PROBE_GAP_MS: u64 = REG_REFRESH_MS;
+/// What the harness achieves: no probe lost at all (one ping a round).
+const NO_LOSS_GAP_MS: u64 = 2 * ROUND_MS;
 
 fn hex(b: &[u8]) -> String {
     crate::config::hex_encode(b)
@@ -344,23 +348,16 @@ impl Ctrl {
 
 // ── a relay ────────────────────────────────────────────────────────────────
 
-/// Why a pulled network is not served (as `yip-rendezvous` tracks it).
-#[derive(Debug)]
-enum Failure {
-    Refused,
-    NotLoaded(Vec<[u8; 32]>),
-}
-
-/// A relay: the real server, a roots directory, and the pull loop's
-/// bookkeeping (`bin/yip-rendezvous/src/ctrl_pull_loop.rs`, `Puller`).
+/// A relay: the real server, a roots directory, and the pull loop's state
+/// machine ([`PullState`], which `yip-rendezvous`'s `Puller` wraps with I/O
+/// and logging).
 struct SimRelay {
     id: &'static str,
     addr: SocketAddr,
     token: String,
     dir: PathBuf,
     server: RendezvousServer,
-    since: u64,
-    failed: BTreeMap<[u8; 16], Failure>,
+    state: PullState,
     /// Every non-empty failure report sent on a pull.
     reports: Vec<String>,
     /// Drops every datagram sent to it.
@@ -378,8 +375,7 @@ impl SimRelay {
             dir: crate::ctrl_state::test_dir(&format!("relay-move-{id}-{}", unique())),
             server: RendezvousServer::new_multi_network(0, HashMap::new(), false)
                 .with_limits(limits),
-            since: 0,
-            failed: BTreeMap::new(),
+            state: PullState::new(),
             reports: Vec::new(),
             blackholed: false,
             relay_sends: 0,
@@ -390,25 +386,16 @@ impl SimRelay {
         self.dir.join(format!("{}{ROOTS_SUFFIX}", hex16(net)))
     }
 
-    /// The `&failed=…` suffix (`Puller::next_failed_query`; the tests stay
-    /// under its 64-id cap).
-    fn failed_query(&self) -> String {
-        if self.since == 0 || self.failed.is_empty() {
-            return String::new();
-        }
-        let ids: Vec<String> = self.failed.keys().map(hex16).collect();
-        format!("&failed={}", ids.join(","))
-    }
-
-    /// One pull (`Puller::pull_once`): fetch, verify against the saved rev,
-    /// write the roots directory, apply in-process, save the rev.
+    /// One pull, as `Puller::pull_once` makes it: fetch (reporting
+    /// failures), verify against the saved rev, write the roots directory,
+    /// apply in-process, save the rev.
     fn pull(&mut self, ctrl: &Ctrl) {
-        let failed = self.failed_query();
+        let failed = self.state.next_failed_query();
         if !failed.is_empty() {
             self.reports.push(failed.clone());
         }
         let (status, body) = ctrl.get(
-            &format!("/v1/relays/roots?since={}{failed}", self.since),
+            &format!("/v1/relays/roots?since={}{failed}", self.state.since()),
             &self.token,
         );
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
@@ -417,51 +404,21 @@ impl SimRelay {
         let m = verify_manifest(&signed, &ctrl.pubkey(), self.id, have)
             .expect("the controller's manifest verifies");
         let applied = apply_manifest(&self.dir, m).unwrap();
-        self.apply_in_process(&applied);
-        if m.full_snapshot {
-            let listed: Vec<String> = m.upserts.iter().map(|e| e.network_id.clone()).collect();
-            self.failed.retain(|id, _| listed.contains(&hex16(id)));
-        }
+        let listed: Option<HashSet<[u8; 16]>> = m.full_snapshot.then(|| {
+            m.upserts
+                .iter()
+                .map(|e| {
+                    let b = crate::config::hex_decode_vec(&e.network_id).unwrap();
+                    b.try_into().unwrap()
+                })
+                .collect()
+        });
+        self.state
+            .apply(&mut self.server, &applied, listed.as_ref());
         if m.rev != have {
             save_rev(&self.dir, self.id, m.rev).unwrap();
         }
-        self.since = m.rev;
-    }
-
-    /// `Puller::apply_in_process`, without the logging and TLS routes.
-    fn apply_in_process(&mut self, applied: &Applied) {
-        let srv = &mut self.server;
-        for (id, keys) in &applied.upserted {
-            if srv.network_roots(id) == Some(keys.as_slice()) {
-                self.failed.remove(id);
-                continue;
-            }
-            if srv.set_network_roots(*id, keys.clone()) {
-                self.failed.remove(id);
-            } else {
-                self.failed.insert(*id, Failure::NotLoaded(keys.clone()));
-            }
-        }
-        for id in &applied.removed {
-            self.failed.remove(id);
-            if srv.network_roots(id).is_some() {
-                srv.remove_network(id);
-            }
-        }
-        self.failed.retain(|id, why| match why {
-            Failure::Refused => true,
-            Failure::NotLoaded(keys) => {
-                srv.network_roots(id) != Some(keys.as_slice())
-                    && !srv.set_network_roots(*id, keys.clone())
-            }
-        });
-        for (id, _why) in &applied.refused {
-            let mut bytes = [0u8; 16];
-            for (i, b) in bytes.iter_mut().enumerate() {
-                *b = u8::from_str_radix(&id[2 * i..2 * i + 2], 16).unwrap();
-            }
-            self.failed.insert(bytes, Failure::Refused);
-        }
+        self.state.set_since(m.rev);
     }
 }
 
@@ -598,10 +555,10 @@ impl World {
         }
     }
 
-    /// Each node takes the controller's deltas since its last sync and, like
-    /// `apply_netmap_delta`, the relay list they carry.
+    /// Each node takes the controller's deltas since its last sync
+    /// (`apply_netmap_delta`, as the sync client delivers them).
     fn sync_nodes(&mut self) {
-        let now = self.now_ms;
+        let keys: Vec<String> = self.nodes.iter().map(|n| hex(&n.pubkey)).collect();
         for n in &mut self.nodes {
             let deltas = self
                 .ctrl
@@ -611,15 +568,18 @@ impl World {
                     n.since,
                 ))
                 .unwrap();
-            for d in deltas {
+            for mut d in deltas {
                 n.since = d.rev;
                 if let Some(list) = &d.relays {
                     let ids: Vec<String> = list.iter().map(|e| e.id.clone()).collect();
                     if self.published.last() != Some(&ids) {
                         self.published.push(ids);
                     }
-                    n.pm.set_relay_list(list, now);
                 }
+                // The mesh's nodes are each other's static peers here,
+                // which the controller may not override.
+                d.upsert_peers.retain(|p| !keys.contains(&p.public_key));
+                n.pm.apply_netmap_delta(&d);
             }
             let addrs = n.pm.relays.addrs();
             if n.lists.last() != Some(&addrs) {
@@ -830,10 +790,13 @@ fn network_moves_between_two_relays_without_losing_reachability() {
             vec![vec![addr_a], vec![addr_b, addr_a], vec![addr_b]]
         );
     }
+    // The spec allows one refresh interval (MAX_PROBE_GAP_MS) without an
+    // answer; in fact no probe is lost.
     let gap = w.worst_probe_gap();
     assert!(
-        gap <= MAX_PROBE_GAP_MS,
-        "a probe went unanswered for {gap} ms (bound {MAX_PROBE_GAP_MS} ms)"
+        gap <= NO_LOSS_GAP_MS,
+        "a probe went unanswered for {gap} ms (no loss: {NO_LOSS_GAP_MS} ms; \
+         spec bound {MAX_PROBE_GAP_MS} ms)"
     );
     assert!(w.probes_flowing());
 
@@ -1054,10 +1017,10 @@ fn a_compromised_controller_cannot_plant_a_ca_on_a_new_relay() {
     let applied = apply_manifest(&b.dir, m).unwrap();
     assert!(applied.upserted.is_empty());
     assert_eq!(applied.refused.len(), 1, "{applied:?}");
-    b.apply_in_process(&applied);
+    b.state.apply(&mut b.server, &applied, None);
     assert!(!b.roots_file(&net).exists());
     assert!(b.server.network_roots(&net).is_none());
-    assert!(matches!(b.failed.get(&net), Some(Failure::Refused)));
+    assert!(matches!(b.state.failed().get(&net), Some(Failure::Refused)));
     let wall = now_unix();
     let evil = sa("198.51.100.66:51820");
     let reg = registration(&attacker, net, 0x66, evil);
@@ -1073,18 +1036,18 @@ fn a_compromised_controller_cannot_plant_a_ca_on_a_new_relay() {
     let genuine = vec![ca.verifying_key().to_bytes()];
     assert_eq!(a.server.network_roots(&net), Some(genuine.as_slice()));
     let file = std::fs::read_to_string(a.roots_file(&net)).unwrap();
-    let rev = a.since + 1;
+    let rev = a.state.since() + 1;
     let signed = planted(RELAY_A, rev);
     let m = verify_manifest(
         &signed,
         &ctrl_key.verifying_key().to_bytes(),
         RELAY_A,
-        a.since,
+        a.state.since(),
     )
     .unwrap();
     let applied = apply_manifest(&a.dir, m).unwrap();
     assert_eq!(applied.refused.len(), 1, "{applied:?}");
-    a.apply_in_process(&applied);
+    a.state.apply(&mut a.server, &applied, None);
     assert_eq!(a.server.network_roots(&net), Some(genuine.as_slice()));
     assert_eq!(std::fs::read_to_string(a.roots_file(&net)).unwrap(), file);
     let reg = registration(&attacker, net, 0x67, evil);
