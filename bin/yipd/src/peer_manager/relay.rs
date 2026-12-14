@@ -309,7 +309,7 @@ impl PeerManager {
             }
             RdvEvent::NotFound { node } if node == self.local_node_id => {
                 // The relay lost our registration: register again now.
-                self.relays.on_self_not_found(slot);
+                self.relays.on_self_not_found(slot, now_ms);
                 DispatchOut::None
             }
             RdvEvent::NotFound { node } => {

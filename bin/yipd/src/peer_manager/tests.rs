@@ -6704,6 +6704,39 @@ fn a_self_lookup_not_found_re_registers_with_that_relay_at_once() {
 }
 
 #[test]
+fn a_relay_that_always_answers_not_found_gets_one_early_registration_per_cycle() {
+    // A relay that never holds our registration (no roots for our network,
+    // or it refuses our record) must not drive a register / lookup /
+    // NotFound loop at tick rate; it is marked down like a silent one.
+    let local = generate_keypair();
+    let (mut pm, _a, _b) = pm_with_two_mock_rdvs(&local, &[]);
+    let me = pm.local_node_id;
+    let not_found = rdv_bytes(&yip_rendezvous::Message::NotFound { node: me });
+    let mut registers = 0;
+    let mut down_by_12s = false;
+    for t in (0..30_000u64).step_by(50) {
+        let out = pm
+            .tick(t)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        let to_b = rdv_msgs_to(&out, mock_server2());
+        registers += to_b.iter().filter(|m| is_register(m)).count();
+        answer_self_lookups(&mut pm, &out, &[mock_server()], t);
+        let self_lookup = |m: &yip_rendezvous::Message| matches!(m, yip_rendezvous::Message::Lookup { node } if *node == me);
+        if to_b.iter().any(self_lookup) {
+            let _ = pm.on_udp(mock_server2(), &not_found, t + 1);
+        }
+        if t == 12_000 {
+            down_by_12s = !pm.relays.is_up(1);
+        }
+    }
+    // The first registration, one early re-registration, then the normal
+    // 16-24 s refresh and at most one early one after it.
+    assert!(registers <= 4, "{registers} registrations in 30 s");
+    assert!(down_by_12s, "misses still mark the relay down");
+}
+
+#[test]
 fn obf_wraps_rendezvous_traffic_to_and_from_either_relay() {
     let psk = [5u8; 32];
     let key = yip_obf::derive_key(&psk);

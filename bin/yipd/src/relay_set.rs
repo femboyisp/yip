@@ -37,6 +37,9 @@ pub const SELF_LOOKUP_MISSES_DOWN: u32 = 3;
 pub const ACTIVE_PROBE_MS: u64 = 5_000;
 /// The shortest carrying-probe spacing the jitter draws.
 pub const ACTIVE_PROBE_MIN_MS: u64 = 4_000;
+/// Least time between two early re-registrations of one relay
+/// ([`RelaySet::on_self_not_found`]): the shortest jittered refresh.
+pub const EARLY_REG_MIN_GAP_MS: u64 = REG_REFRESH_MS - REG_REFRESH_MS * REG_JITTER_PCT / 100;
 /// The most relays a node uses (primary and secondary).
 pub const MAX_RELAYS: usize = 2;
 
@@ -102,6 +105,8 @@ struct Slot {
     misses: u32,
     up: bool,
     last_answer_ms: Option<u64>,
+    /// When a self-lookup `NotFound` last made the registration due early.
+    early_reg_ms: Option<u64>,
 }
 
 impl Slot {
@@ -116,6 +121,7 @@ impl Slot {
             misses: 0,
             up: true,
             last_answer_ms: None,
+            early_reg_ms: None,
         }
     }
 
@@ -306,20 +312,28 @@ impl RelaySet {
         }
     }
 
-    /// Slot `i` answered our self-lookup `NotFound`: it is reachable but
-    /// does not hold our registration (it restarted, or just took our
-    /// network). Make its registration due at once rather than at the next
-    /// 16-24 s refresh. Acts only while a self-lookup to it is in flight (and
-    /// consumes it), so an unsolicited or repeated `NotFound` cannot drive
-    /// registrations. Returns whether it acted.
-    pub fn on_self_not_found(&mut self, i: usize) -> bool {
+    /// Slot `i` answered our self-lookup `NotFound` at `now_ms`: it is
+    /// reachable but does not hold our registration (it restarted, or just
+    /// took our network). Make its registration due at once rather than at
+    /// the next 16-24 s refresh, at most once per [`EARLY_REG_MIN_GAP_MS`]
+    /// (the shortest refresh). Acts only while a self-lookup to it is in
+    /// flight (and consumes it), so an unsolicited or repeated `NotFound`
+    /// cannot drive registrations. Otherwise the `NotFound` is ignored: the
+    /// lookup times out as a miss, so a relay that never holds our
+    /// registration goes down like a silent one. Returns whether it acted.
+    pub fn on_self_not_found(&mut self, i: usize, now_ms: u64) -> bool {
         let Some(s) = self.slots.get_mut(i) else {
             return false;
         };
-        if s.outstanding_until_ms.take().is_none() {
+        let recent = s
+            .early_reg_ms
+            .is_some_and(|t| now_ms < t.saturating_add(EARLY_REG_MIN_GAP_MS));
+        if recent || s.outstanding_until_ms.is_none() {
             return false;
         }
+        s.outstanding_until_ms = None;
         s.next_reg_ms = None;
+        s.early_reg_ms = Some(now_ms);
         true
     }
 
