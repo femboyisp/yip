@@ -528,6 +528,13 @@ pub(crate) struct Puller {
 }
 
 /// A network id: exactly 32 hex digits, either case.
+/// Why a fetched manifest was not applied.
+enum Refusal {
+    /// Older than the rev this relay already applied.
+    Replay(String),
+    Other(String),
+}
+
 fn parse_id(s: &str) -> Option<[u8; 16]> {
     if s.len() != 32 {
         return None;
@@ -656,7 +663,9 @@ impl Puller {
     /// One request: fetch, verify against the saved rev, write to the roots
     /// directory, apply in-process, then save the rev and ask from it next.
     /// On any error nothing is saved and the next request repeats `since`
-    /// (a failed write may be partial; the next answer repairs it).
+    /// (a failed write may be partial; the next answer repairs it), except
+    /// a refused replay, after which requests ask from 0 (full snapshots)
+    /// until one applies.
     pub(crate) async fn pull_once(&mut self) -> Result<(), String> {
         let failed = self.state.next_failed_query();
         let signed = self.fetch(&failed).await?;
@@ -665,22 +674,26 @@ impl Puller {
         let dir = self.target.roots_dir.clone();
         let relay_id = self.target.relay_id.clone();
         let ctrl_pub = self.target.ctrl_pub;
-        let (rev, have, applied, listed) = tokio::task::spawn_blocking(move || {
+        let verdict = tokio::task::spawn_blocking(move || {
             let have = ctrl_pull::load_rev(&dir, &relay_id);
             let m = ctrl_pull::verify_manifest(&signed, &ctrl_pub, &relay_id, have).map_err(
                 |e| match e {
-                    PullError::Replay { got, have } => format!(
+                    PullError::Replay { got, have } => Refusal::Replay(format!(
                         "yip-ctrl sent rev {got} but this relay already applied rev {have}; \
                          refusing it as a replay. If yip-ctrl was restored from a backup, \
                          delete {}/{} and restart.",
                         dir.display(),
                         ctrl_pull::REV_FILE
-                    ),
-                    e => format!("refused manifest: {e}"),
+                    )),
+                    e => Refusal::Other(format!("refused manifest: {e}")),
                 },
             )?;
-            let applied = ctrl_pull::apply_manifest(&dir, m)
-                .map_err(|e| format!("writing manifest rev {} to --roots-dir: {e}", m.rev))?;
+            let applied = ctrl_pull::apply_manifest(&dir, m).map_err(|e| {
+                Refusal::Other(format!(
+                    "writing manifest rev {} to --roots-dir: {e}",
+                    m.rev
+                ))
+            })?;
             // A full snapshot lists every network this relay should serve.
             let listed: Option<HashSet<[u8; 16]>> = m.full_snapshot.then(|| {
                 m.upserts
@@ -688,10 +701,24 @@ impl Puller {
                     .filter_map(|e| parse_id(&e.network_id))
                     .collect()
             });
-            Ok::<_, String>((m.rev, have, applied, listed))
+            Ok::<_, Refusal>((m.rev, have, applied, listed))
         })
         .await
-        .map_err(|e| format!("manifest apply task failed: {e}"))??;
+        .map_err(|e| format!("manifest apply task failed: {e}"))?;
+        let (rev, have, applied, listed) = match verdict {
+            Ok(v) => v,
+            Err(Refusal::Replay(e)) => {
+                // Ask for full snapshots from now on: a `since` at the saved
+                // rev would count as an ack once a restored controller's rev
+                // catches up, and it would send only its rows after that rev,
+                // silently losing its earlier changes. A `since=0` request
+                // never acks, and the first full snapshot at or past the
+                // saved rev applies whole.
+                self.state.set_since(0);
+                return Err(e);
+            }
+            Err(Refusal::Other(e)) => return Err(e),
+        };
 
         self.apply_in_process(&applied, listed.as_ref()).await;
 
@@ -1240,6 +1267,56 @@ mod tests {
             "{err}"
         );
         assert_eq!(ctrl_pull::load_rev(&dir, RELAY), 9);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_restored_controller_gets_full_snapshot_requests_until_it_catches_up() {
+        let dir = temp_dir("restored");
+        let ctrl = key(1);
+        let ca = key(2);
+        let (old_net, new_net) = ([0x21u8; 16], [0x22u8; 16]);
+        let old = entry(&old_net, &[signed_set(&ca, 1, &[pk(&ca)])]);
+        let new = entry(&new_net, &[signed_set(&ca, 1, &[pk(&ca)])]);
+        let (port, mut heads) = fake_ctrl(vec![
+            // The original timeline: rev 9.
+            http_ok(&signed_manifest(&ctrl, 9, true, vec![old])),
+            // Restored from a backup at rev 4: refused, twice.
+            http_ok(&signed_manifest(&ctrl, 4, true, vec![new.clone()])),
+            http_ok(&signed_manifest(&ctrl, 6, true, vec![new.clone()])),
+            // Caught up past 9: the full snapshot applies.
+            http_ok(&signed_manifest(&ctrl, 11, true, vec![new])),
+        ])
+        .await;
+        let server = new_server();
+        let mut p = puller(port, &dir, &ctrl, &server);
+        p.pull_once().await.unwrap();
+        heads.recv().await.unwrap();
+        assert_eq!(p.since(), 9);
+
+        // A refused replay asks for a full snapshot next, never `since=9`:
+        // the restored controller would count that as an ack and send only
+        // its rows after 9, losing its earlier changes.
+        for _ in 0..2 {
+            let err = p.pull_once().await.unwrap_err();
+            assert!(err.contains("already applied rev 9"), "{err}");
+            heads.recv().await.unwrap();
+            assert_eq!(p.since(), 0);
+            assert_eq!(ctrl_pull::load_rev(&dir, RELAY), 9);
+        }
+        p.pull_once().await.unwrap();
+        assert_eq!(
+            request_line(&heads.recv().await.unwrap()),
+            "GET /v1/relays/roots?since=0 HTTP/1.1"
+        );
+        assert_eq!((p.since(), ctrl_pull::load_rev(&dir, RELAY)), (11, 11));
+        let srv = server.lock().await;
+        assert!(srv.network_roots(&new_net).is_some());
+        assert!(
+            srv.network_roots(&old_net).is_none(),
+            "the full snapshot drops what the restored controller lost"
+        );
+        drop(srv);
         let _ = std::fs::remove_dir_all(dir);
     }
 

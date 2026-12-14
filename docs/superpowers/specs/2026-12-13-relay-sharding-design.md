@@ -305,7 +305,11 @@ from, and moves the minimum number of networks when a relay comes or goes.
   set or bring back a removed network. *(Implemented as: an equal `rev` is a
   re-delivery and accepted. A refusal logs, at most once a minute, that if
   `yip-ctrl` was restored from a backup the operator must delete
-  `<roots-dir>/.ctrl-rev` on each relay and restart it.)* Signing (not
+  `<roots-dir>/.ctrl-rev` on each relay and restart it. While refusing, the
+  relay asks with `since=0`, which never counts as an acknowledgement, so a
+  restored controller whose rev catches up cannot take the saved rev as an
+  ack and send only later rows; the first full snapshot at or past the saved
+  rev applies whole.)* Signing (not
   only TLS) keeps it safe behind the proxies #440 already has to handle.
 - Apply: write `<network-id>.roots` to a temp name and `rename(2)` it in;
   unlink removals; then apply in-process at once (`set_network_roots` /
