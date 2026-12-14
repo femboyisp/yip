@@ -123,6 +123,10 @@ in
           # ProtectSystem = "strict" leaves /etc/yip read-only; yipd saves a
           # renewed certificate over its cert= file there.
           ReadWritePaths = [ "/etc/yip" ];
+          # /var/lib/yip, writable: the place for a renewing node's cert= when
+          # /etc/yip comes from environment.etc (read-only store links).
+          StateDirectory = "yip";
+          StateDirectoryMode = "0700";
         };
       };
     })
