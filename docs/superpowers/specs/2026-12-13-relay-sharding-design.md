@@ -302,6 +302,12 @@ from, and moves the minimum number of networks when a relay comes or goes.
     `upserts` is then the whole manifest.
   - `upserts`: `(network_id, chain_hex[])`, the whole root set chain of each
     network (§6), and `removals`.
+    *(Implemented as: a full snapshot is paged (#453): `page_after` (the
+    cursor a page starts after) and `more` are signed too; a page holds up
+    to 4 MiB of chains, a network's chain is capped at 1 MiB at upload, and
+    a delta larger than a page is answered as a snapshot's first page. The
+    relay saves the first page's rev and tag after the last page, so it then
+    catches up on every change made while it paged.)*
   - `failed`: the networks the relay refused or could not load (pin
     conflict, bad chain, over `--max-networks`), reported on every request
     until they apply or leave its manifest, and acknowledged at the rev

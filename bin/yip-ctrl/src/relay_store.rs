@@ -15,7 +15,8 @@ use yip_membership::network_id::{
 };
 use yip_proto::ctrl::{
     CreateRelayRequest, CreateRelayResponse, MeshRelaysResponse, MoveView, PinMeshRelaysRequest,
-    PutMeshRootsRequest, RelayManifest, RootsEntry, UpdateRelayRequest,
+    PutMeshRootsRequest, RelayManifest, RootsEntry, UpdateRelayRequest, MAX_NETWORK_CHAIN_BYTES,
+    SNAPSHOT_PAGE_BYTES,
 };
 
 use crate::relay_assign::Step;
@@ -58,6 +59,7 @@ pub(crate) enum RelayCmd {
     RelayManifest {
         relay_id: String,
         since: u64,
+        after: Option<String>,
         reply: Reply<RelayManifest>,
     },
     AckRelay {
@@ -146,16 +148,19 @@ impl StoreHandle {
             .await
     }
 
-    /// A relay's roots manifest: a full snapshot for `since == 0`, else
-    /// the changes after `since`.
+    /// A relay's roots manifest: a full snapshot (the page after `after`)
+    /// for `since == 0`, else the changes after `since` (see
+    /// [`op_relay_manifest_page`]).
     pub async fn relay_manifest(
         &self,
         relay_id: String,
         since: u64,
+        after: Option<String>,
     ) -> Result<RelayManifest, StoreError> {
         self.relay_request(|reply| RelayCmd::RelayManifest {
             relay_id,
             since,
+            after,
             reply,
         })
         .await
@@ -267,9 +272,16 @@ pub(crate) fn dispatch(conn: &Connection, hub: &RelayHub, cmd: RelayCmd) {
         RelayCmd::RelayManifest {
             relay_id,
             since,
+            after,
             reply,
         } => {
-            let _ = reply.send(op_relay_manifest(conn, &relay_id, since));
+            let _ = reply.send(op_relay_manifest_page(
+                conn,
+                &relay_id,
+                since,
+                after.as_deref(),
+                SNAPSHOT_PAGE_BYTES,
+            ));
         }
         RelayCmd::AckRelay {
             relay_id,
@@ -706,6 +718,16 @@ pub(crate) fn op_put_mesh_roots(
     chain.push(rs);
     verify_root_chain(&id, &chain).map_err(|e| chain_refused(&id, e))?;
     chain_hex.push(hex_encode(&rs_bytes));
+    let chain_json = serde_json::to_string(&chain_hex).map_err(internal)?;
+    // Every relay serving the network ships this chain in its snapshot
+    // pages: one network must fit a page with room to spare (#453).
+    if chain_json.len() > MAX_NETWORK_CHAIN_BYTES {
+        return Err(StoreError::BadRequest(format!(
+            "the root set chain would be {} bytes, more than the {MAX_NETWORK_CHAIN_BYTES} allowed; \
+             use fewer roots per set, or start a new network",
+            chain_json.len()
+        )));
+    }
 
     tx.execute(
         "INSERT INTO mesh_roots (mesh_id, network_id, chain_json, updated_at) VALUES (?1, ?2, ?3, ?4)
@@ -713,7 +735,7 @@ pub(crate) fn op_put_mesh_roots(
         params![
             mesh_id,
             net,
-            serde_json::to_string(&chain_hex).map_err(internal)?,
+            chain_json,
             now_unix() as i64,
         ],
     )
@@ -964,10 +986,32 @@ pub(crate) fn op_raise_manifest_rev(
     Ok(Some(since))
 }
 
+/// [`op_relay_manifest_page`]: the first page, with the production page
+/// size.
+#[cfg(test)]
 pub(crate) fn op_relay_manifest(
     conn: &Connection,
     relay_id: &str,
     since: u64,
+) -> Result<RelayManifest, StoreError> {
+    op_relay_manifest_page(conn, relay_id, since, None, SNAPSHOT_PAGE_BYTES)
+}
+
+/// A relay's roots manifest after `since`: the changes after it, or a
+/// full snapshot for `since == 0` or a `since` this controller is behind.
+///
+/// A full snapshot comes in pages (#453), in network id order: each lists
+/// the live networks after `after` until their chains would pass
+/// `page_bytes` (always at least one), with `more` set when some are left;
+/// the relay asks for the next page with the last id it got. A delta whose
+/// chains would pass `page_bytes` is answered as the first page of a full
+/// snapshot instead, so no answer is ever larger than about one page.
+pub(crate) fn op_relay_manifest_page(
+    conn: &Connection,
+    relay_id: &str,
+    since: u64,
+    after: Option<&str>,
+    page_bytes: usize,
 ) -> Result<RelayManifest, StoreError> {
     let rev: i64 = conn
         .query_row(
@@ -979,58 +1023,109 @@ pub(crate) fn op_relay_manifest(
         .map_err(internal)?
         .ok_or_else(|| StoreError::NotFound(format!("relay '{relay_id}' not found")))?;
     let rev = rev as u64;
+    let tag = rev_tag(conn, relay_id, rev)?;
     // A relay claiming a revision this controller never issued (e.g. after
     // a database restore) is resynchronised from scratch.
-    let full_snapshot = since == 0 || since > rev;
+    if since != 0 && since <= rev {
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.network_id, m.removed, r.chain_json
+                 FROM relay_manifest m LEFT JOIN mesh_roots r ON r.network_id = m.network_id
+                 WHERE m.relay_id = ?1 AND m.rev > ?2
+                 ORDER BY m.network_id",
+            )
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map(params![relay_id, since as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? != 0,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(internal)?;
+        let mut upserts = Vec::new();
+        let mut removals = Vec::new();
+        let mut bytes = 0usize;
+        let mut too_big = false;
+        for row in rows {
+            let (network_id, removed, chain_json) = row.map_err(internal)?;
+            bytes = bytes
+                .saturating_add(network_id.len())
+                .saturating_add(chain_json.as_ref().map_or(0, String::len));
+            if bytes > page_bytes {
+                too_big = true;
+                break;
+            }
+            match (removed, chain_json) {
+                (false, Some(chain_json)) => upserts.push(RootsEntry {
+                    network_id,
+                    chain_hex: serde_json::from_str(&chain_json).map_err(internal)?,
+                }),
+                // Removed, or its mesh's roots are gone.
+                _ => removals.push(network_id),
+            }
+        }
+        if !too_big {
+            // A delta names the state it is built on: `since` and its tag
+            // (the pull was acknowledged with it), so a relay applies it
+            // only there.
+            return Ok(RelayManifest {
+                relay_id: relay_id.to_string(),
+                rev,
+                rev_tag: tag,
+                base_rev: since,
+                base_tag: rev_tag(conn, relay_id, since)?,
+                full_snapshot: false,
+                page_after: String::new(),
+                more: false,
+                upserts,
+                removals,
+            });
+        }
+    }
+    let after = if since == 0 { after.unwrap_or("") } else { "" };
     let mut stmt = conn
         .prepare(
-            "SELECT m.network_id, m.removed, r.chain_json
-             FROM relay_manifest m LEFT JOIN mesh_roots r ON r.network_id = m.network_id
-             WHERE m.relay_id = ?1 AND m.rev > ?2
+            "SELECT m.network_id, r.chain_json
+             FROM relay_manifest m JOIN mesh_roots r ON r.network_id = m.network_id
+             WHERE m.relay_id = ?1 AND m.removed = 0 AND m.network_id > ?2
              ORDER BY m.network_id",
         )
         .map_err(internal)?;
-    let after = if full_snapshot { -1 } else { since as i64 };
     let rows = stmt
         .query_map(params![relay_id, after], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)? != 0,
-                r.get::<_, Option<String>>(2)?,
-            ))
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })
         .map_err(internal)?;
     let mut upserts = Vec::new();
-    let mut removals = Vec::new();
+    let mut bytes = 0usize;
+    let mut more = false;
     for row in rows {
-        let (network_id, removed, chain_json) = row.map_err(internal)?;
-        match (removed, chain_json) {
-            (false, Some(chain_json)) => upserts.push(RootsEntry {
-                network_id,
-                chain_hex: serde_json::from_str(&chain_json).map_err(internal)?,
-            }),
-            // A snapshot lists live entries only; the relay drops the rest.
-            _ if full_snapshot => {}
-            // Removed, or its mesh's roots are gone.
-            _ => removals.push(network_id),
+        let (network_id, chain_json) = row.map_err(internal)?;
+        bytes = bytes
+            .saturating_add(network_id.len())
+            .saturating_add(chain_json.len());
+        if bytes > page_bytes && !upserts.is_empty() {
+            more = true;
+            break;
         }
+        upserts.push(RootsEntry {
+            network_id,
+            chain_hex: serde_json::from_str(&chain_json).map_err(internal)?,
+        });
     }
-    // A delta names the state it is built on: `since` and its tag (the
-    // pull was acknowledged with it), so a relay applies it only there.
-    let (base_rev, base_tag) = if full_snapshot {
-        (0, String::new())
-    } else {
-        (since, rev_tag(conn, relay_id, since)?)
-    };
     Ok(RelayManifest {
         relay_id: relay_id.to_string(),
         rev,
-        rev_tag: rev_tag(conn, relay_id, rev)?,
-        base_rev,
-        base_tag,
-        full_snapshot,
+        rev_tag: tag,
+        base_rev: 0,
+        base_tag: String::new(),
+        full_snapshot: true,
+        page_after: after.to_string(),
+        more,
         upserts,
-        removals,
+        removals: Vec::new(),
     })
 }
 
@@ -1596,6 +1691,87 @@ mod tests {
             roots(&id, rootset(&g, 99, &[pk(&g)])),
         ));
         assert!(msg.contains(&MAX_ROOT_CHAIN.to_string()), "{msg}");
+    }
+
+    #[test]
+    fn a_root_set_chain_larger_than_a_snapshot_page_allows_is_refused() {
+        let g = key(1);
+        let c = mem_with_mesh(MESH, &[pk(&g)]);
+        let id = [7u8; 16];
+        // Over 1 MiB of hex: 15k roots of ~39 bytes each.
+        let many: Vec<[u8; 32]> = std::iter::once(pk(&g))
+            .chain((0..15_000u32).map(|i| {
+                let mut k = [0u8; 32];
+                k[..4].copy_from_slice(&i.to_be_bytes());
+                k
+            }))
+            .collect();
+        let msg = bad_request(op_put_mesh_roots(
+            &c,
+            MESH,
+            roots(&id, rootset(&g, 1, &many)),
+        ));
+        assert!(msg.contains("more than the 1048576 allowed"), "{msg}");
+        let stored: i64 = c
+            .query_row("SELECT COUNT(*) FROM mesh_roots", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, 0);
+        op_put_mesh_roots(&c, MESH, roots(&id, rootset(&g, 1, &many[..100]))).unwrap();
+    }
+
+    #[test]
+    fn a_full_snapshot_comes_in_pages_and_a_big_delta_becomes_one() {
+        let c = mem_with_mesh(MESH, &[]);
+        relay(&c, "a");
+        // 40 networks with roots, each chain the same size.
+        let chain = serde_json::to_string(&vec!["ab".repeat(50)]).unwrap();
+        let mut ids = Vec::new();
+        for n in 0..40u32 {
+            let mesh = format!("{:032x}", 0xff00 + n);
+            let net = format!("{n:032x}");
+            add_mesh(&c, &mesh, &[]);
+            c.execute(
+                "INSERT INTO mesh_roots (mesh_id, network_id, chain_json, updated_at) VALUES (?1, ?2, ?3, 0)",
+                params![mesh, net, chain],
+            )
+            .unwrap();
+            manifest_upsert(&c, "a", &net).unwrap();
+            ids.push(net);
+        }
+        manifest_remove(&c, "a", &ids[3]).unwrap();
+        let live: Vec<String> = ids.iter().filter(|i| *i != &ids[3]).cloned().collect();
+        // Room for 7 networks per page.
+        let page = 7 * (32 + chain.len()) + 10;
+        let mut got = Vec::new();
+        let mut after: Option<String> = None;
+        let mut pages = 0;
+        loop {
+            let m = op_relay_manifest_page(&c, "a", 0, after.as_deref(), page).unwrap();
+            pages += 1;
+            assert!(m.full_snapshot && m.removals.is_empty());
+            assert_eq!(m.page_after, after.clone().unwrap_or_default());
+            assert_eq!(m.rev, 41);
+            assert!(m.upserts.len() <= 7 && !m.upserts.is_empty());
+            got.extend(m.upserts.iter().map(|e| e.network_id.clone()));
+            if !m.more {
+                break;
+            }
+            after = got.last().cloned();
+        }
+        assert_eq!(got, live, "every live network once, in order");
+        assert_eq!(pages, 39usize.div_ceil(7));
+        // A single network larger than the page still goes, alone.
+        let m = op_relay_manifest_page(&c, "a", 0, None, 1).unwrap();
+        assert_eq!((m.upserts.len(), m.more), (1, true));
+
+        // A delta that fits is a delta; one that does not is a first page.
+        let small = op_relay_manifest_page(&c, "a", 39, None, page).unwrap();
+        assert!(!small.full_snapshot && !small.more);
+        assert_eq!(small.upserts.len() + small.removals.len(), 2);
+        let big = op_relay_manifest_page(&c, "a", 1, Some(&ids[30]), page).unwrap();
+        assert!(big.full_snapshot && big.more);
+        assert_eq!(big.page_after, "", "a cursor only continues a snapshot");
+        assert_eq!(big.upserts[0].network_id, live[0]);
     }
 
     #[test]

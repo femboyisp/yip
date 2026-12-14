@@ -250,6 +250,13 @@ pub struct RelayManifest {
     /// See [`base_rev`](Self::base_rev): empty, or [`is_rev_tag`].
     pub base_tag: String,
     pub full_snapshot: bool,
+    /// A full snapshot comes in pages (#453): this page lists the networks
+    /// after this id (32 lowercase hex), in id order; empty for the first
+    /// page and for a delta.
+    pub page_after: String,
+    /// More pages of this full snapshot follow (ask `since=0&after=<last
+    /// id listed>`); always `false` for a delta.
+    pub more: bool,
     pub upserts: Vec<RootsEntry>,
     pub removals: Vec<String>,
 }
@@ -272,6 +279,17 @@ pub struct SignedRelayManifest {
 /// proxies with an 8 KB line limit.
 pub const MAX_REPORTED_FAILURES: usize = 64;
 
+/// Most bytes of root set chains (the JSON of their hex links) in one page
+/// of a relay's full snapshot (#453): a page holds networks until the next
+/// would pass this, and always at least one. With
+/// [`MAX_NETWORK_CHAIN_BYTES`] a page stays far below a relay's 64 MiB
+/// body cap however many networks the relay serves.
+pub const SNAPSHOT_PAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Most bytes of one network's root set chain (the JSON of its hex links)
+/// the controller accepts (#453).
+pub const MAX_NETWORK_CHAIN_BYTES: usize = 1024 * 1024;
+
 /// Whether `s` is a well-formed [`RelayManifest::rev_tag`]: exactly 32
 /// lowercase hex digits (128 random bits).
 pub fn is_rev_tag(s: &str) -> bool {
@@ -284,7 +302,7 @@ pub const RELAY_MANIFEST_CONTEXT: &[u8] = b"yip-ctrl relay manifest v1\0";
 /// Canonical bytes the controller signs and relays verify.
 ///
 /// Every field is covered (`rev_tag` right after `rev`, then `base_rev`
-/// and `base_tag`) and every
+/// and `base_tag`; `page_after` and `more` after `full_snapshot`) and every
 /// variable-length item is length-prefixed (ids and the rev tag `u16` BE,
 /// chain links `u32` BE, counts `u32`/`u16` BE), so distinct manifests
 /// cannot encode identically. Callers (controller before signing, relay
@@ -321,6 +339,8 @@ pub fn manifest_signing_bytes(m: &RelayManifest) -> Vec<u8> {
     out.extend_from_slice(&m.base_rev.to_be_bytes());
     put_u16_str(&mut out, &m.base_tag);
     out.push(u8::from(m.full_snapshot));
+    put_u16_str(&mut out, &m.page_after);
+    out.push(u8::from(m.more));
     out.extend_from_slice(&u32_len(m.upserts.len()));
     for u in &m.upserts {
         put_u16_str(&mut out, &u.network_id);
@@ -543,6 +563,8 @@ mod tests {
             base_rev: 0x1112_1314_1516_1718,
             base_tag: "ffeeddccbbaa99887766554433221100".into(),
             full_snapshot: true,
+            page_after: "01".into(),
+            more: true,
             upserts: vec![RootsEntry {
                 network_id: "ab".into(),
                 chain_hex: vec!["c0ff".into(), "e".into()],
@@ -557,6 +579,8 @@ mod tests {
             &b"\x11\x12\x13\x14\x15\x16\x17\x18"[..],         // base rev
             &b"\x00\x20ffeeddccbbaa99887766554433221100"[..], // base tag
             &b"\x01"[..],                                     // full snapshot
+            &b"\x00\x0201"[..],                               // page after
+            &b"\x01"[..],                                     // more
             &b"\x00\x00\x00\x01"[..],                         // 1 upsert
             &b"\x00\x02ab"[..],                               // network id
             &b"\x00\x02"[..],                                 // 2 links
@@ -575,11 +599,13 @@ mod tests {
             base_rev: 0,
             base_tag: String::new(),
             full_snapshot: false,
+            page_after: String::new(),
+            more: false,
             upserts: Vec::new(),
             removals: Vec::new(),
         };
         let mut want: Vec<u8> = b"yip-ctrl relay manifest v1\0".to_vec();
-        want.extend_from_slice(&[0; 2 + 8 + 2 + 8 + 2 + 1 + 4 + 4]);
+        want.extend_from_slice(&[0; 2 + 8 + 2 + 8 + 2 + 1 + 2 + 1 + 4 + 4]);
         assert_eq!(manifest_signing_bytes(&empty), want);
     }
 
@@ -609,6 +635,8 @@ mod tests {
             base_rev: 0,
             base_tag: String::new(),
             full_snapshot: false,
+            page_after: String::new(),
+            more: false,
             upserts: Vec::new(),
             removals: Vec::new(),
         };
@@ -723,6 +751,8 @@ mod tests {
             base_rev: 6,
             base_tag: "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0".into(),
             full_snapshot: false,
+            page_after: String::new(),
+            more: false,
             upserts: vec![RootsEntry {
                 network_id: "net".into(),
                 chain_hex: vec!["aa".into(), "bb".into()],
@@ -760,6 +790,12 @@ mod tests {
         m.full_snapshot = true;
         variants.push(m);
         let mut m = sample_manifest();
+        m.page_after = "00".repeat(16);
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.more = true;
+        variants.push(m);
+        let mut m = sample_manifest();
         m.upserts[0].network_id = "nex".into();
         variants.push(m);
         let mut m = sample_manifest();
@@ -792,6 +828,8 @@ mod tests {
             base_rev: 0,
             base_tag: String::new(),
             full_snapshot: true,
+            page_after: String::new(),
+            more: false,
             upserts: vec![RootsEntry {
                 network_id: net.into(),
                 chain_hex: chain.iter().map(|s| s.to_string()).collect(),

@@ -542,14 +542,35 @@ pub(crate) fn parse_tag_query(query: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The `after=` of a full snapshot page request (#453): the last network
+/// id of the page before, exactly 32 lowercase hex digits. `Ok(None)`
+/// without one; `Err` for a malformed one or one with `since > 0`.
+pub(crate) fn parse_after_query(query: &str, since: u64) -> Result<Option<String>, String> {
+    let Some((_, v)) = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| *k == "after")
+    else {
+        return Ok(None);
+    };
+    if since != 0 {
+        return Err("after= continues a full snapshot: only with since=0".into());
+    }
+    if !(v.len() == 32 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))) {
+        return Err("after= must be a network id (32 lowercase hex digits)".into());
+    }
+    Ok(Some(v.to_string()))
+}
+
 async fn manifest_after(
     state: &CtrlServerState,
     relay_id: &str,
     since: u64,
+    after: Option<String>,
 ) -> Result<RelayManifest, (u16, String)> {
     state
         .store
-        .relay_manifest(relay_id.to_string(), since)
+        .relay_manifest(relay_id.to_string(), since, after)
         .await
         .map_err(relay_refusal)
 }
@@ -587,6 +608,10 @@ pub(crate) async fn relay_roots(
     // gets a full snapshot, and the pull acknowledges nothing: the relay is
     // not marked as having pulled (nor healthy), and its failure report is
     // not recorded.
+    let after = match parse_after_query(query, since) {
+        Ok(a) => a,
+        Err(m) => return write_error(stream, 400, &m).await,
+    };
     let asked = since;
     let since = if asked == 0 {
         0
@@ -655,7 +680,7 @@ pub(crate) async fn relay_roots(
         );
     }
     // The database decides; the hub only wakes us.
-    let mut m = match manifest_after(state, &relay_id, since).await {
+    let mut m = match manifest_after(state, &relay_id, since, after).await {
         Ok(m) => m,
         Err((st, msg)) => return write_error(stream, st, &msg).await,
     };
@@ -678,7 +703,7 @@ pub(crate) async fn relay_roots(
         // Subscribe only for an authenticated relay, then look again so a
         // change committed in between is not missed.
         let mut rx = state.relay_hub.subscribe(&relay_id);
-        m = match manifest_after(state, &relay_id, since).await {
+        m = match manifest_after(state, &relay_id, since, None).await {
             Ok(m) => m,
             Err((st, msg)) => return write_error(stream, st, &msg).await,
         };
@@ -700,7 +725,7 @@ pub(crate) async fn relay_roots(
                     }
                 }
             }
-            m = match manifest_after(state, &relay_id, since).await {
+            m = match manifest_after(state, &relay_id, since, None).await {
                 Ok(m) => m,
                 Err((st, msg)) => return write_error(stream, st, &msg).await,
             };
@@ -897,6 +922,23 @@ mod tests {
     }
 
     #[test]
+    fn a_page_cursor_is_a_network_id_and_only_with_since_zero() {
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(parse_after_query("since=0", 0), Ok(None));
+        assert_eq!(
+            parse_after_query(&format!("since=0&after={id}"), 0),
+            Ok(Some(id.into()))
+        );
+        assert!(parse_after_query(&format!("since=3&after={id}"), 3).is_err());
+        for bad in [&id.to_uppercase()[..], &id[1..], "", "x"] {
+            assert!(
+                parse_after_query(&format!("after={bad}"), 0).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn only_a_well_formed_first_tag_counts() {
         let t = "0123456789abcdef0123456789abcdef";
         assert_eq!(parse_tag_query(&format!("since=3&tag={t}")), Some(t.into()));
@@ -948,6 +990,8 @@ mod tests {
             base_rev: 2,
             base_tag: "ffeeddccbbaa99887766554433221100".into(),
             full_snapshot: false,
+            page_after: String::new(),
+            more: false,
             upserts: vec![RootsEntry {
                 network_id: "ab".repeat(16),
                 chain_hex: vec!["00".into(), "11".into()],

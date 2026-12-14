@@ -122,11 +122,14 @@ const MAX_ROOT_SET_HEX: usize = 2 * (8 + 2 + (u16::MAX as usize) * (32 + 1 + 16 
 /// Longest network id kept verbatim in [`Applied::refused`] (log hygiene).
 const MAX_LOGGED_ID: usize = 64;
 
-/// What a pull asked from: the `since` and `tag` of its request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a pull asked from: the `since`, `tag` and page cursor `after` of
+/// its request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Asked<'a> {
     pub since: u64,
     pub tag: Option<&'a str>,
+    /// The last network id of the snapshot page before (#453).
+    pub after: Option<&'a str>,
 }
 
 /// Check `s` against the controller key `ctrl_pub`, this relay's
@@ -175,6 +178,16 @@ pub fn verify_manifest<'a>(
         if m.base_rev != 0 || !m.base_tag.is_empty() {
             return Err(PullError::Malformed("a full snapshot with a base"));
         }
+        // A page answers exactly the cursor asked for, and one with more
+        // after it names where to continue.
+        if m.page_after != asked.after.unwrap_or("") {
+            return Err(PullError::BaseMismatch);
+        }
+        if m.more && m.upserts.is_empty() {
+            return Err(PullError::Malformed("an empty snapshot page with more"));
+        }
+    } else if !m.page_after.is_empty() || m.more {
+        return Err(PullError::Malformed("a delta in pages"));
     } else if asked.since == 0
         || m.base_rev != asked.since
         || asked.tag != Some(m.base_tag.as_str())
@@ -201,6 +214,9 @@ fn check_widths(m: &RelayManifest) -> Result<(), PullError> {
         return Err(PullError::Malformed(
             "base tag is not 32 lowercase hex digits",
         ));
+    }
+    if !(m.page_after.is_empty() || parse_network_id(&m.page_after).is_some()) {
+        return Err(PullError::Malformed("page cursor is not a network id"));
     }
     if !fits_u32(m.upserts.len()) {
         return Err(PullError::Malformed("too many upserts"));
@@ -488,10 +504,21 @@ fn logged_id(s: &str) -> String {
 /// another-case name; other names and `.pins/` are left alone. The caller
 /// applies the returned changes in-process.
 pub fn apply_manifest(dir: &Path, m: &RelayManifest) -> io::Result<Applied> {
+    apply_manifest_page(dir, m, &HashSet::new())
+}
+
+/// [`apply_manifest`] for one page of a full snapshot (#453): `earlier`
+/// holds the networks the snapshot's earlier pages listed. Only the last
+/// page (`more` unset) removes the files of networks no page listed.
+pub fn apply_manifest_page(
+    dir: &Path,
+    m: &RelayManifest,
+    earlier: &HashSet<[u8; 16]>,
+) -> io::Result<Applied> {
     let pins_dir = dir.join(PINS_DIR);
     fs::create_dir_all(&pins_dir)?;
     let mut applied = Applied::default();
-    let mut listed = HashSet::new();
+    let mut listed = earlier.clone();
     let mut accepted = HashSet::new();
     for entry in &m.upserts {
         let Some(id) = parse_network_id(&entry.network_id) else {
@@ -536,7 +563,7 @@ pub fn apply_manifest(dir: &Path, m: &RelayManifest) -> io::Result<Applied> {
             applied.removed.push(id);
         }
     }
-    if m.full_snapshot {
+    if m.full_snapshot && !m.more {
         for dirent in fs::read_dir(dir)? {
             let dirent = dirent?;
             let name = dirent.file_name();
@@ -692,6 +719,30 @@ pub struct PullState {
     /// The last id of the previous truncated report: the next one starts
     /// after it.
     report_after: Option<[u8; 16]>,
+    /// A full snapshot being fetched in pages (#453).
+    paging: Option<Paging>,
+}
+
+/// A paged full snapshot in progress.
+#[derive(Debug)]
+struct Paging {
+    /// The first page's rev and tag: saved once the last page applies, so
+    /// the next request asks for every change after the first page.
+    first_rev: u64,
+    first_tag: Option<String>,
+    /// The last network id of the last page applied.
+    after: String,
+    /// Every network the pages so far listed.
+    listed: HashSet<[u8; 16]>,
+}
+
+/// A full snapshot whose last page has applied: save `rev` and `tag`, and
+/// `listed` holds every network it listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotDone {
+    pub rev: u64,
+    pub tag: Option<String>,
+    pub listed: HashSet<[u8; 16]>,
 }
 
 impl PullState {
@@ -711,16 +762,97 @@ impl PullState {
     }
 
     /// Ask from `rev`, with its manifest's tag ([`manifest_tag`]), next:
-    /// call once it has been applied and saved.
+    /// call once it has been applied and saved. Ends any paged snapshot.
     pub fn set_since(&mut self, rev: u64, tag: Option<String>) {
         self.since = rev;
         self.tag = tag.filter(|t| rev != 0 && is_rev_tag(t));
+        self.paging = None;
+    }
+
+    /// What the next request asks from ([`verify_manifest`] checks the
+    /// answer against it).
+    pub fn asked(&self) -> Asked<'_> {
+        match &self.paging {
+            Some(p) => Asked {
+                since: 0,
+                tag: None,
+                after: Some(&p.after),
+            },
+            None => Asked {
+                since: self.since,
+                tag: self.tag.as_deref(),
+                after: None,
+            },
+        }
+    }
+
+    /// Whether a paged full snapshot is in progress: the next request asks
+    /// for its next page, at once.
+    pub fn paging(&self) -> bool {
+        self.paging.is_some()
+    }
+
+    /// The lowest rev a page may have: the first page's (later pages are
+    /// never older), if paging.
+    pub fn page_floor(&self) -> Option<u64> {
+        self.paging.as_ref().map(|p| p.first_rev)
+    }
+
+    /// The networks the earlier pages of the snapshot in progress listed.
+    pub fn earlier_pages(&self) -> HashSet<[u8; 16]> {
+        self.paging
+            .as_ref()
+            .map(|p| p.listed.clone())
+            .unwrap_or_default()
+    }
+
+    /// A full snapshot page `m` was verified and written: record it. With
+    /// more pages to come, returns `None` and the next request asks for the
+    /// next one; after the last, the rev and tag to save (the first
+    /// page's) and every network the snapshot listed.
+    pub fn snapshot_page(&mut self, m: &RelayManifest) -> Option<SnapshotDone> {
+        let (first_rev, first_tag, mut listed) = match self.paging.take() {
+            Some(p) if !m.page_after.is_empty() => (p.first_rev, p.first_tag, p.listed),
+            _ => (m.rev, manifest_tag(m), HashSet::new()),
+        };
+        listed.extend(
+            m.upserts
+                .iter()
+                .filter_map(|e| parse_network_id(&e.network_id)),
+        );
+        if m.more {
+            let after = m
+                .upserts
+                .last()
+                .map(|e| e.network_id.to_ascii_lowercase())
+                .unwrap_or_default();
+            self.paging = Some(Paging {
+                first_rev,
+                first_tag,
+                after,
+                listed,
+            });
+            return None;
+        }
+        Some(SnapshotDone {
+            rev: first_rev,
+            tag: first_tag,
+            listed,
+        })
+    }
+
+    /// Give up a paged snapshot (a page was refused): start over.
+    pub fn restart_snapshot(&mut self) {
+        self.paging = None;
     }
 
     /// The query string of the next request:
     /// `since=N[&tag=T][&failed=…[&failed_more=1]]` (see
     /// [`next_failed_query`](Self::next_failed_query)).
     pub fn query(&mut self) -> String {
+        if let Some(p) = &self.paging {
+            return format!("since=0&after={}", p.after);
+        }
         let tag = self
             .tag
             .as_deref()
@@ -927,6 +1059,8 @@ mod tests {
             base_rev,
             base_tag: tag_of(base_rev),
             full_snapshot: full,
+            page_after: String::new(),
+            more: false,
             upserts,
             removals: removals.iter().map(|s| s.to_string()).collect(),
         }
@@ -938,6 +1072,7 @@ mod tests {
         Asked {
             since: m.base_rev,
             tag: (!m.base_tag.is_empty()).then_some(m.base_tag.as_str()),
+            after: (!m.page_after.is_empty()).then_some(m.page_after.as_str()),
         }
     }
 
@@ -1074,7 +1209,17 @@ mod tests {
         let d = sign(manifest(5, false, vec![], &[]), &ctrl);
         let (t4, t3) = (tag_of(4), tag_of(3));
         let asked = |since, tag: Option<&str>| {
-            verify_manifest(&d, &pk(&ctrl), RELAY, 4, Asked { since, tag })
+            verify_manifest(
+                &d,
+                &pk(&ctrl),
+                RELAY,
+                4,
+                Asked {
+                    since,
+                    tag,
+                    after: None,
+                },
+            )
         };
         assert!(asked(4, Some(&t4)).is_ok());
         for (since, tag) in [
@@ -1093,10 +1238,7 @@ mod tests {
         m.base_rev = 0;
         m.base_tag.clear();
         let z = sign(m, &ctrl);
-        let none = Asked {
-            since: 0,
-            tag: None,
-        };
+        let none = Asked::default();
         assert!(matches!(
             verify_manifest(&z, &pk(&ctrl), RELAY, 0, none),
             Err(PullError::BaseMismatch)
@@ -1110,7 +1252,8 @@ mod tests {
             5,
             Asked {
                 since: 9,
-                tag: Some(&t4)
+                tag: Some(&t4),
+                after: None,
             }
         )
         .is_ok());
@@ -1130,6 +1273,110 @@ mod tests {
             verify_manifest(&bad, &pk(&ctrl), RELAY, 0, asked_for(&bad)),
             Err(PullError::Malformed(_))
         ));
+    }
+
+    fn page(rev: u64, after: &str, more: bool, ids: &[[u8; 16]], ca: &SigningKey) -> RelayManifest {
+        let mut m = manifest(
+            rev,
+            true,
+            ids.iter()
+                .map(|id| entry(id, &[signed(ca, 1, &[pk(ca)])]))
+                .collect(),
+            &[],
+        );
+        m.page_after = after.into();
+        m.more = more;
+        m
+    }
+
+    #[test]
+    fn a_snapshot_page_answers_only_the_cursor_asked_for() {
+        let ctrl = key();
+        let ca = key();
+        let (a, b) = ([0x0au8; 16], [0x0bu8; 16]);
+        let p1 = sign(page(5, "", true, &[a], &ca), &ctrl);
+        let p2 = sign(page(6, &hex16(&a), false, &[b], &ca), &ctrl);
+        let first = Asked::default();
+        let ha = hex16(&a);
+        let next = Asked {
+            after: Some(&ha),
+            ..Asked::default()
+        };
+        assert!(verify_manifest(&p1, &pk(&ctrl), RELAY, 0, first).is_ok());
+        assert!(verify_manifest(&p2, &pk(&ctrl), RELAY, 0, next).is_ok());
+        // A page for another cursor (skipping networks, or restarting).
+        for (s, asked) in [(&p2, first), (&p1, next)] {
+            assert!(matches!(
+                verify_manifest(s, &pk(&ctrl), RELAY, 0, asked),
+                Err(PullError::BaseMismatch)
+            ));
+        }
+        // An empty page with more would never end; a delta is never paged.
+        let empty = sign(page(5, "", true, &[], &ca), &ctrl);
+        assert!(matches!(
+            verify_manifest(&empty, &pk(&ctrl), RELAY, 0, first),
+            Err(PullError::Malformed(_))
+        ));
+        let mut d = manifest(5, false, vec![], &[]);
+        d.more = true;
+        let d = sign(d, &ctrl);
+        assert!(matches!(
+            verify_manifest(&d, &pk(&ctrl), RELAY, 0, asked_for(&d)),
+            Err(PullError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn a_paged_snapshot_removes_unlisted_files_only_after_its_last_page() {
+        let dir = temp_dir("pages");
+        let ca = key();
+        let (a, b, stale) = ([0x0au8; 16], [0x0bu8; 16], [0x0cu8; 16]);
+        apply_manifest(&dir, &page(1, "", false, &[stale], &ca)).unwrap();
+        let mut st = PullState::new();
+        assert_eq!(st.query(), "since=0");
+
+        let p1 = page(5, "", true, &[a], &ca);
+        let applied = apply_manifest_page(&dir, &p1, &st.earlier_pages()).unwrap();
+        assert!(applied.removed.is_empty());
+        assert!(
+            roots_file(&dir, &stale).exists(),
+            "not before the last page"
+        );
+        assert_eq!(st.snapshot_page(&p1), None);
+        assert!(st.paging());
+        assert_eq!(st.page_floor(), Some(5));
+        assert_eq!(st.query(), format!("since=0&after={}", hex16(&a)));
+        assert_eq!(st.asked().after, Some(hex16(&a).as_str()));
+
+        let p2 = page(7, &hex16(&a), false, &[b], &ca);
+        let applied = apply_manifest_page(&dir, &p2, &st.earlier_pages()).unwrap();
+        assert_eq!(applied.removed, vec![stale]);
+        assert!(roots_file(&dir, &a).exists() && roots_file(&dir, &b).exists());
+        let done = st.snapshot_page(&p2).unwrap();
+        assert_eq!(
+            (done.rev, done.tag.clone()),
+            (5, Some(tag_of(5))),
+            "the first page's rev: the next request asks for every change after it"
+        );
+        assert_eq!(done.listed, [a, b].into_iter().collect());
+        st.set_since(done.rev, done.tag);
+        assert!(!st.paging());
+        assert_eq!(st.query(), format!("since=5&tag={}", tag_of(5)));
+
+        // A one-page snapshot is done at once; a refused page starts over.
+        let one = page(9, "", false, &[a], &ca);
+        assert_eq!(st.snapshot_page(&one).unwrap().rev, 9);
+        st.snapshot_page(&page(9, "", true, &[a], &ca));
+        st.restart_snapshot();
+        assert_eq!(
+            st.asked(),
+            Asked {
+                since: 5,
+                tag: Some(&tag_of(5)),
+                after: None
+            }
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -415,6 +415,7 @@ impl SimRelay {
         let asked = Asked {
             since: self.state.since(),
             tag: asked_tag.as_deref(),
+            after: None,
         };
         let query = self.state.query();
         if let Some(i) = query.find("&failed=") {
@@ -426,6 +427,7 @@ impl SimRelay {
         let (have, have_tag) = load_saved(&self.dir, self.id);
         let m = verify_manifest(&signed, &ctrl.pubkey(), self.id, have, asked)
             .expect("the controller's manifest verifies");
+        assert!(!m.more, "a handful of networks fits one snapshot page");
         let applied = apply_manifest(&self.dir, m).unwrap();
         let listed: Option<HashSet<[u8; 16]>> = m.full_snapshot.then(|| {
             m.upserts
@@ -956,6 +958,8 @@ fn a_move_onto_a_relay_with_a_conflicting_pin_keeps_the_old_relay() {
         base_rev: 0,
         base_tag: String::new(),
         full_snapshot: false,
+        page_after: String::new(),
+        more: false,
         upserts: vec![RootsEntry {
             network_id: hex(&w.net),
             chain_hex: vec![rs_hex(&root_set(&ca, &ca, 1)), rs_hex(&rotated)],
@@ -1063,6 +1067,8 @@ fn a_compromised_controller_cannot_plant_a_ca_on_a_new_relay() {
             base_tag: String::new(),
             // A full snapshot: valid as the answer to any request.
             full_snapshot: true,
+            page_after: String::new(),
+            more: false,
             upserts: vec![RootsEntry {
                 network_id: hex(&net),
                 chain_hex: vec![rs_hex(&root_set(&attacker, &attacker, 1))],
@@ -1075,10 +1081,7 @@ fn a_compromised_controller_cannot_plant_a_ca_on_a_new_relay() {
     // A relay that has never seen the network.
     let signed = planted(RELAY_B, 1);
     let b = w.relay_mut(RELAY_B);
-    let fresh = Asked {
-        since: 0,
-        tag: None,
-    };
+    let fresh = Asked::default();
     let m = verify_manifest(
         &signed,
         &ctrl_key.verifying_key().to_bytes(),

@@ -530,7 +530,6 @@ pub(crate) struct Puller {
     logged_refusals: HashSet<(String, String)>,
 }
 
-/// A network id: exactly 32 hex digits, either case.
 /// Why a fetched manifest was not applied.
 enum Refusal {
     /// Older than the rev this relay already applied: the message, and
@@ -540,17 +539,6 @@ enum Refusal {
     /// snapshot next.
     Resync(String),
     Other(String),
-}
-
-fn parse_id(s: &str) -> Option<[u8; 16]> {
-    if s.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
-    }
-    Some(out)
 }
 
 impl Puller {
@@ -603,6 +591,10 @@ impl Puller {
             match self.pull_once().await {
                 Ok(()) => {
                     backoff = BACKOFF_MIN;
+                    // The next page of a snapshot is asked for at once.
+                    if self.state.paging() {
+                        continue;
+                    }
                     if let Some(pause) = pause_after(sent, self.state.since()) {
                         tokio::time::sleep(pause).await;
                     }
@@ -679,8 +671,16 @@ impl Puller {
     /// until one applies.
     pub(crate) async fn pull_once(&mut self) -> Result<(), String> {
         let query = self.state.query();
-        // What this request asks from: a delta must be built on exactly it.
-        let (asked_since, asked_tag) = (self.state.since(), self.state.tag().map(str::to_string));
+        // What this request asks from: a delta must be built on exactly it,
+        // a snapshot page must continue exactly the cursor.
+        let asked = self.state.asked();
+        let (asked_since, asked_tag, asked_after) = (
+            asked.since,
+            asked.tag.map(str::to_string),
+            asked.after.map(str::to_string),
+        );
+        let page_floor = self.state.page_floor();
+        let earlier = self.state.earlier_pages();
         let signed = self.fetch(&query).await?;
         let gate = Arc::clone(&self.gate);
         let _gate = gate.lock().await;
@@ -692,6 +692,7 @@ impl Puller {
             let asked = ctrl_pull::Asked {
                 since: asked_since,
                 tag: asked_tag.as_deref(),
+                after: asked_after.as_deref(),
             };
             let m = ctrl_pull::verify_manifest(&signed, &ctrl_pub, &relay_id, have, asked)
                 .map_err(|e| match e {
@@ -713,25 +714,25 @@ impl Puller {
                     ),
                     e => Refusal::Other(format!("refused manifest: {e}")),
                 })?;
-            let applied = ctrl_pull::apply_manifest(&dir, m).map_err(|e| {
+            // A later page of a snapshot is never older than its first.
+            if page_floor.is_some_and(|floor| m.rev < floor) {
+                return Err(Refusal::Resync(format!(
+                    "refused snapshot page: rev {} is older than its first page; \
+                     starting the snapshot over",
+                    m.rev
+                )));
+            }
+            let applied = ctrl_pull::apply_manifest_page(&dir, m, &earlier).map_err(|e| {
                 Refusal::Other(format!(
                     "writing manifest rev {} to --roots-dir: {e}",
                     m.rev
                 ))
             })?;
-            // A full snapshot lists every network this relay should serve.
-            let listed: Option<HashSet<[u8; 16]>> = m.full_snapshot.then(|| {
-                m.upserts
-                    .iter()
-                    .filter_map(|e| parse_id(&e.network_id))
-                    .collect()
-            });
-            let saved = (have, have_tag);
-            Ok::<_, Refusal>((m.rev, ctrl_pull::manifest_tag(m), saved, applied, listed))
+            Ok::<_, Refusal>((signed.manifest, (have, have_tag), applied))
         })
         .await
         .map_err(|e| format!("manifest apply task failed: {e}"))?;
-        let (rev, tag, saved, applied, listed) = match verdict {
+        let (m, saved, applied) = match verdict {
             Ok(v) => v,
             Err(Refusal::Replay(e, saved, saved_tag)) => {
                 self.state.refused_replay(saved, saved_tag);
@@ -744,7 +745,24 @@ impl Puller {
             Err(Refusal::Other(e)) => return Err(e),
         };
 
-        self.apply_in_process(&applied, listed.as_ref()).await;
+        let (rev, tag) = if m.full_snapshot {
+            match self.state.snapshot_page(&m) {
+                // More pages follow: nothing is saved until the last.
+                None => {
+                    self.apply_in_process(&applied, None).await;
+                    return Ok(());
+                }
+                // A full snapshot lists every network this relay should
+                // serve.
+                Some(done) => {
+                    self.apply_in_process(&applied, Some(&done.listed)).await;
+                    (done.rev, done.tag)
+                }
+            }
+        } else {
+            self.apply_in_process(&applied, None).await;
+            (m.rev, ctrl_pull::manifest_tag(&m))
+        };
 
         // An equal rev with a new tag is a restored controller's revision
         // (a full snapshot): save the tag even though the rev is unchanged.
@@ -906,6 +924,8 @@ mod tests {
             base_rev: rev,
             base_tag: tag.into(),
             full_snapshot: false,
+            page_after: String::new(),
+            more: false,
             upserts: Vec::new(),
             removals: Vec::new(),
         };
@@ -934,6 +954,8 @@ mod tests {
             base_rev,
             base_tag: tag_of(base_rev),
             full_snapshot: full,
+            page_after: String::new(),
+            more: false,
             upserts,
             removals,
         };
@@ -1463,6 +1485,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    fn signed_page(
+        ctrl: &SigningKey,
+        rev: u64,
+        after: &str,
+        more: bool,
+        upserts: Vec<RootsEntry>,
+    ) -> String {
+        let m = RelayManifest {
+            relay_id: RELAY.into(),
+            rev,
+            rev_tag: tag_of(rev),
+            base_rev: 0,
+            base_tag: String::new(),
+            full_snapshot: true,
+            page_after: after.into(),
+            more,
+            upserts,
+            removals: Vec::new(),
+        };
+        let sig = ctrl.sign(&manifest_signing_bytes(&m)).to_bytes();
+        serde_json::to_string(&SignedRelayManifest {
+            manifest: m,
+            sig_hex: hex(&sig),
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_paged_snapshot_is_fetched_page_by_page_and_saved_at_its_first_rev() {
+        // #453: pages at rising revs; the rev saved is the first page's, so
+        // the next request asks for every change after it.
+        let dir = temp_dir("paged");
+        let ctrl = key(1);
+        let ca = key(2);
+        let (a, b, stale) = ([0x0au8; 16], [0x0bu8; 16], [0x0cu8; 16]);
+        let e = |id: &[u8; 16]| entry(id, &[signed_set(&ca, 1, &[pk(&ca)])]);
+        std::fs::write(dir.join(format!("{}.roots", hex16(&stale))), "00\n").unwrap();
+        let (port, mut heads) = fake_ctrl(vec![
+            http_ok(&signed_page(&ctrl, 5, "", true, vec![e(&a)])),
+            // A page older than the first: start over.
+            http_ok(&signed_page(&ctrl, 4, &hex16(&a), false, vec![e(&b)])),
+            http_ok(&signed_page(&ctrl, 6, "", true, vec![e(&a)])),
+            http_ok(&signed_page(&ctrl, 7, &hex16(&a), false, vec![e(&b)])),
+        ])
+        .await;
+        let server = new_server();
+        let mut p = puller(port, &dir, &ctrl, &server);
+        p.pull_once().await.unwrap();
+        heads.recv().await.unwrap();
+        assert!(p.state.paging());
+        assert_eq!(
+            ctrl_pull::load_rev(&dir, RELAY),
+            0,
+            "nothing saved mid-snapshot"
+        );
+        assert!(server.lock().await.network_roots(&a).is_some());
+        let err = p.pull_once().await.unwrap_err();
+        assert!(err.contains("older than its first page"), "{err}");
+        assert_eq!(
+            request_line(&heads.recv().await.unwrap()),
+            format!("GET /v1/relays/roots?since=0&after={} HTTP/1.1", hex16(&a))
+        );
+        assert!(!p.state.paging());
+        p.pull_once().await.unwrap();
+        assert_eq!(
+            request_line(&heads.recv().await.unwrap()),
+            "GET /v1/relays/roots?since=0 HTTP/1.1"
+        );
+        assert!(dir.join(format!("{}.roots", hex16(&stale))).exists());
+        p.pull_once().await.unwrap();
+        heads.recv().await.unwrap();
+        assert!(!p.state.paging());
+        assert_eq!(ctrl_pull::load_saved(&dir, RELAY), (6, Some(tag_of(6))));
+        assert_eq!((p.since(), p.tag()), (6, Some(tag_of(6).as_str())));
+        assert!(!dir.join(format!("{}.roots", hex16(&stale))).exists());
+        let srv = server.lock().await;
+        assert!(srv.network_roots(&a).is_some() && srv.network_roots(&b).is_some());
+        drop(srv);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn a_delta_built_on_another_state_is_refused_and_resyncs() {
         // #457: a delta captured on another timeline (built on rev 5 with
@@ -1692,6 +1795,8 @@ mod tests {
                 base_rev: 0,
                 base_tag: String::new(),
                 full_snapshot: false,
+                page_after: String::new(),
+                more: false,
                 upserts: vec![good.clone()],
                 removals: Vec::new(),
             },

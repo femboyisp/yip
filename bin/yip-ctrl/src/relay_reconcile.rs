@@ -2218,7 +2218,7 @@ mod tests {
             let s = s.clone();
             async move {
                 for id in ["a", "b"] {
-                    let rev = s.relay_manifest(id.into(), 0).await.unwrap().rev;
+                    let rev = s.relay_manifest(id.into(), 0, None).await.unwrap().rev;
                     s.ack_relay(id.into(), rev, now, FailureReport::default())
                         .await
                         .unwrap();
@@ -2245,7 +2245,7 @@ mod tests {
         let revs: Vec<u64> = {
             let mut v = Vec::new();
             for id in ["a", "b"] {
-                v.push(s.relay_manifest(id.into(), 0).await.unwrap().rev);
+                v.push(s.relay_manifest(id.into(), 0, None).await.unwrap().rev);
             }
             v
         };
@@ -2269,7 +2269,7 @@ mod tests {
         let v = s.mesh_relays(m.clone()).await.unwrap();
         assert_eq!((v.relays, v.moving), (before.relays, None));
         for (id, rev) in ["a", "b"].iter().zip(revs) {
-            let now_rev = s.relay_manifest((*id).into(), 0).await.unwrap().rev;
+            let now_rev = s.relay_manifest((*id).into(), 0, None).await.unwrap().rev;
             assert_eq!(now_rev, rev, "{id}: no re-hydrate");
         }
         drop(s);

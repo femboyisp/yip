@@ -2060,3 +2060,36 @@ async fn unacknowledged_pulls_are_paced_per_relay() {
     let _ = c.shutdown.send(true);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn a_snapshot_page_is_asked_for_by_cursor() {
+    // #453: `since=0&after=<id>` continues a full snapshot after that id.
+    let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
+    let (token, _, net, _, first) = relay_serving_a_mesh(addr).await;
+    assert!(first.manifest.full_snapshot && !first.manifest.more);
+    assert_eq!(first.manifest.page_after, "");
+    let before = format!("{:032x}", 0);
+    let page = pull_query(addr, &token, &format!("since=0&after={before}")).await;
+    assert_eq!(page.manifest.page_after, before);
+    assert!(chain_of(&page, &net).is_some());
+    let past = pull_query(addr, &token, &format!("since=0&after={net}")).await;
+    assert_eq!(past.manifest.page_after, net);
+    assert!(past.manifest.upserts.is_empty() && !past.manifest.more);
+    let auth = format!("Bearer {token}");
+    for q in [
+        format!("since={}&after={net}", first.manifest.rev),
+        format!("since=0&after={}", net.to_uppercase()),
+        "since=0&after=x".to_string(),
+    ] {
+        let (st, body) = http_json(
+            addr,
+            "GET",
+            &format!("/v1/relays/roots?{q}"),
+            Some(&auth),
+            "",
+        )
+        .await;
+        assert_eq!(st, 400, "{q}: {body}");
+    }
+    let _ = shutdown.send(true);
+}
