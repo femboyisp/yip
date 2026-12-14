@@ -284,12 +284,14 @@ from, and moves the minimum number of networks when a relay comes or goes.
   directory; the first four come together, and exclude `--roots`. Also
   `--unpin <network-id>` (§6). *(Implemented as stated; `--relay-id` and
   `--ctrl-ca-file` are additions.)*
-- `GET /v1/relays/roots?since=<rev>[&failed=<hex ids>][&failed_more=1]`
+- `GET /v1/relays/roots?since=<rev>[&tag=<hex>][&failed=<hex ids>][&failed_more=1]`
   (bearer token identifies the relay).
   The response is signed by the controller's Ed25519 key over
-  `(relay_id, rev, full_snapshot, upserts, removals)` with domain
+  `(relay_id, rev, rev_tag, full_snapshot, upserts, removals)` with domain
   `yip-ctrl relay manifest v1\0`:
   - `rev`: the relay's manifest revision, strictly increasing per relay.
+  - `rev_tag` *(added)*: 128 random bits the controller draws each time it
+    issues a rev for a relay (32 lowercase hex; empty at rev 0).
   - `full_snapshot`: `true` when `since=0` or the relay is ahead of the
     controller (e.g. after a restore); `upserts` is then the whole manifest.
   - `upserts`: `(network_id, chain_hex[])`, the whole root set chain of each
@@ -314,7 +316,11 @@ from, and moves the minimum number of networks when a relay comes or goes.
   relay asks with `since=0`, which never counts as an acknowledgement, so a
   restored controller whose rev catches up cannot take the saved rev as an
   ack and send only later rows; the first full snapshot at or past the saved
-  rev applies whole.)* Signing (not
+  rev applies whole. A running relay that does not pull between the restore
+  and the catch-up is covered by `rev_tag`: it sends `since=S&tag=T`, the
+  restored controller never drew `T` for `S`, so it answers with a full
+  snapshot and records no ack. No manual step is needed after a restore;
+  deleting `.ctrl-rev` only heals a refusing relay sooner.)* Signing (not
   only TLS) keeps it safe behind the proxies #440 already has to handle.
 - Apply: write `<network-id>.roots` to a temp name and `rename(2)` it in;
   unlink removals; then apply in-process at once (`set_network_roots` /
@@ -325,8 +331,14 @@ from, and moves the minimum number of networks when a relay comes or goes.
   the next request is the relay's acknowledgement: `yip-ctrl` stores it as
   `applied_rev` and never lowers it (a relay asking `since=0` gets a full
   snapshot; `applied_rev` rises when it next acknowledges). *(Implemented
-  as: a `since` the controller never issued acknowledges nothing. The
-  relay's first request after every start asks from 0.)*
+  as: `since` acknowledges only with the `tag` the controller drew for that
+  rev; anything else (a rev it never issued, one issued again after a
+  restore, a pruned one, no or a malformed tag) is answered as `since=0`
+  and acknowledges nothing, failure report included, logged once per relay
+  and rev. Tags are kept from the relay's `applied_rev` up, plus the last
+  64, at most 4096; a rev issued before tags existed gets one when served.
+  The relay saves `<id> <rev> <tag>` in `.ctrl-rev`, and saves a new tag at
+  an unchanged rev. Its first request after every start asks from 0.)*
 - A relay's manifest holds every mesh it is primary or secondary for, plus
   any mesh being moved onto it.
 - **The relay owns `--roots-dir` in pull mode** and persists its `rev` in a
