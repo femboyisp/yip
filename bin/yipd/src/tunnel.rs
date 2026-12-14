@@ -351,6 +351,7 @@ pub fn run(config: Config) -> io::Result<()> {
     if let Some((id, rdv)) = secondary_relay(&config)? {
         manager.add_relay(id, rdv);
     }
+    manager.set_configured_secondary(config.rendezvous_secondary.clone());
     configure_manager(&mut manager, &config, true);
     let local_ipv4 = config
         .node_ipv4

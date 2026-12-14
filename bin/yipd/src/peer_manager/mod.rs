@@ -649,6 +649,9 @@ pub struct PeerManager {
     /// The `cert=` file a renewed certificate is saved to; `None` when the
     /// certificate was given inline.
     cert_path: Option<std::path::PathBuf>,
+    /// The `rendezvous_secondary` this node started with (shard 0 only): a
+    /// reload that changes it is reported as needing a restart.
+    configured_secondary: Option<crate::config::Rendezvous>,
     /// Dynamic Reed-Solomon FEC runtime configuration (#181).
     pub fec_config: crate::control::FecConfig,
     /// Live DAITA traffic defense counters and telemetry (#182).
@@ -703,17 +706,27 @@ pub struct ReloadReport {
     pub removed_peers: usize,
     pub updated_peers: usize,
     pub preserved_peers: usize,
+    /// Config keys whose change this reload left alone: they take effect
+    /// only after a restart.
+    pub restart_required: Vec<&'static str>,
 }
 
 impl ReloadReport {
     pub fn summary(&self) -> String {
-        format!(
+        let summary = format!(
             "configuration reloaded from {}: {} peers added, {} peers removed, {} peers updated, {} sessions preserved",
             self.path.display(),
             self.added_peers,
             self.removed_peers,
             self.updated_peers,
             self.preserved_peers,
+        );
+        if self.restart_required.is_empty() {
+            return summary;
+        }
+        format!(
+            "{summary}; {} changed (restart required)",
+            self.restart_required.join(", ")
         )
     }
 }
@@ -908,6 +921,7 @@ impl PeerManager {
             last_cert_check_ms: 0,
             cert_renewal: cert_renewal::CertRenewal::default(),
             cert_path: None,
+            configured_secondary: None,
             fec_config: crate::control::FecConfig::default(),
             daita_stats: DaitaStats::default(),
             split_tunnel: crate::control::SplitTunnelState::default(),
@@ -2127,6 +2141,11 @@ impl PeerManager {
         Some(elapsed.saturating_mul(10) >= total_ttl.saturating_mul(7))
     }
 
+    /// Records the `rendezvous_secondary` this node started with.
+    pub fn set_configured_secondary(&mut self, secondary: Option<crate::config::Rendezvous>) {
+        self.configured_secondary = secondary;
+    }
+
     /// Sets the `cert=` file a renewed certificate is saved to.
     pub fn set_cert_path(&mut self, path: Option<std::path::PathBuf>) {
         self.cert_path = path;
@@ -3243,6 +3262,16 @@ impl PeerManager {
             );
         }
 
+        // The relays are bound at start (shard 0 holds them); a changed
+        // secondary is logged and left alone, like the primary.
+        let mut restart_required = Vec::new();
+        if self.shard_id == 0 && new_config.rendezvous_secondary != self.configured_secondary {
+            eprintln!(
+                "reload_config: rendezvous_secondary changed; the running relays are kept (restart required)"
+            );
+            restart_required.push("rendezvous_secondary");
+        }
+
         self.config_path = Some(path.clone());
         self.default_kem = new_config.kem;
 
@@ -3399,6 +3428,7 @@ impl PeerManager {
             removed_peers,
             updated_peers,
             preserved_peers,
+            restart_required,
         })
     }
 

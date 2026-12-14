@@ -6222,6 +6222,63 @@ fn a_renewed_cert_is_installed_only_if_it_is_this_nodes_and_verifies() {
 /// `cert=` and `threshold_ca_server` are read at start only, so `reload`
 /// refuses to change them rather than renew to the old file or CA (#422).
 #[test]
+fn reload_flags_a_changed_secondary_relay_as_restart_required() {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let local = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    let dir = std::env::temp_dir().join(format!("yipd-reload-secondary-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let conf = dir.join("yipd.conf");
+    let base = format!(
+        "local_private={}\nlocal_public={}\n\
+         peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+         peer_endpoint=127.0.0.1:51820\nlisten=127.0.0.1:{}\ndevice=yip0\n\
+         rendezvous=203.0.113.1:51821\n",
+        hex(&local.private),
+        hex(&local.public),
+        pm.listen_port
+    );
+    let reload = |pm: &mut PeerManager, extra: &str| {
+        std::fs::write(&conf, format!("{base}{extra}")).unwrap();
+        pm.reload_config(Some(conf.to_str().unwrap())).unwrap()
+    };
+    let flagged = |r: &ReloadReport| r.restart_required.contains(&"rendezvous_secondary");
+
+    // None configured at start: unchanged is quiet, an added one is flagged.
+    assert!(!flagged(&reload(&mut pm, "")));
+    let added = reload(&mut pm, "rendezvous_secondary=203.0.113.2:51821\n");
+    assert!(flagged(&added), "{added:?}");
+    assert!(
+        added.summary().contains("restart required"),
+        "{}",
+        added.summary()
+    );
+
+    // Configured at start: the same value is quiet, another one or none is flagged.
+    pm.set_configured_secondary(Some(crate::config::Rendezvous::Udp(
+        "203.0.113.2:51821".parse().unwrap(),
+    )));
+    assert!(!flagged(&reload(
+        &mut pm,
+        "rendezvous_secondary=203.0.113.2:51821\n"
+    )));
+    assert!(flagged(&reload(
+        &mut pm,
+        "rendezvous_secondary=203.0.113.3:51821\n"
+    )));
+    assert!(flagged(&reload(&mut pm, "")));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn reload_refuses_to_change_where_the_cert_renews() {
     use ed25519_dalek::SigningKey;
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
