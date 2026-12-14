@@ -186,6 +186,24 @@ pub fn verify_manifest<'a>(
         if m.more && m.upserts.is_empty() {
             return Err(PullError::Malformed("an empty snapshot page with more"));
         }
+        // A paged snapshot's ids are its cursor: in a page that continues
+        // one or is continued, each must be a canonical (lowercase) id,
+        // strictly ascending and past the cursor, so the next cursor is
+        // always a well-formed id past this one and paging always ends.
+        if m.more || !m.page_after.is_empty() {
+            let mut prev = m.page_after.as_str();
+            for e in &m.upserts {
+                let canonical = parse_network_id(&e.network_id).map(|id| hex16(&id));
+                if canonical.as_deref() != Some(e.network_id.as_str())
+                    || e.network_id.as_str() <= prev
+                {
+                    return Err(PullError::Malformed(
+                        "snapshot page ids are not canonical, ascending ids past its cursor",
+                    ));
+                }
+                prev = &e.network_id;
+            }
+        }
     } else if !m.page_after.is_empty() || m.more {
         return Err(PullError::Malformed("a delta in pages"));
     } else if asked.since == 0
@@ -827,11 +845,14 @@ impl PullState {
                 .filter_map(|e| parse_network_id(&e.network_id)),
         );
         if m.more {
+            // Only ever an id this relay formats itself: never the raw
+            // string from the manifest ([`verify_manifest`] has checked
+            // it parses, but the request line takes nothing on trust).
             let after = m
                 .upserts
                 .last()
-                .map(|e| e.network_id.to_ascii_lowercase())
-                .unwrap_or_default();
+                .and_then(|e| parse_network_id(&e.network_id))
+                .map(|id| hex16(&id))?;
             self.paging = Some(Paging {
                 first_rev,
                 first_tag,
@@ -1359,6 +1380,53 @@ mod tests {
             verify_manifest(&d, &pk(&ctrl), RELAY, 0, asked_for(&d)),
             Err(PullError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn a_snapshot_page_cursor_is_only_ever_a_canonical_id_past_the_last() {
+        // Security review: the cursor goes into the next request line, so a
+        // page's ids must be canonical, ascending and past its cursor.
+        let ctrl = key();
+        let ca = key();
+        let (a, b) = ([0x0au8; 16], [0x0bu8; 16]);
+        let first = Asked::default();
+        let ha = hex16(&a);
+        let next = Asked {
+            after: Some(&ha),
+            ..Asked::default()
+        };
+        let bad = |m: RelayManifest, asked: Asked<'_>| {
+            let s = sign(m, &ctrl);
+            matches!(
+                verify_manifest(&s, &pk(&ctrl), RELAY, 0, asked),
+                Err(PullError::Malformed(_))
+            )
+        };
+        // Not ascending, repeated, not past the cursor.
+        assert!(bad(page(5, "", true, &[b, a], &ca), first));
+        assert!(bad(page(5, "", true, &[a, a], &ca), first));
+        assert!(bad(page(5, &ha, false, &[a], &ca), next));
+        // Not canonical: upper case, or not an id at all.
+        for id in [
+            ha.to_uppercase(),
+            format!("{ha}\r\nX: y"),
+            "a&b=c".into(),
+            " ".repeat(32),
+        ] {
+            let mut m = page(5, "", true, &[a], &ca);
+            m.upserts[0].network_id = id.clone();
+            assert!(bad(m, first), "{id:?}");
+        }
+        // A complete one-page snapshot is not a cursor: any id is judged
+        // per entry there (and refused by `apply_manifest`).
+        let mut one = page(5, "", false, &[a], &ca);
+        one.upserts[0].network_id = ha.to_uppercase();
+        let s = sign(one, &ctrl);
+        assert!(verify_manifest(&s, &pk(&ctrl), RELAY, 0, first).is_ok());
+        // The cursor taken is the relay's own formatting of the last id.
+        let mut st = PullState::new();
+        assert_eq!(st.snapshot_page(&page(5, "", true, &[a, b], &ca)), None);
+        assert_eq!(st.query(), format!("since=0&after={}", hex16(&b)));
     }
 
     #[test]

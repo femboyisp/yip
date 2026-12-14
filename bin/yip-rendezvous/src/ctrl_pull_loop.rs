@@ -56,6 +56,9 @@ const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 /// Longest token file read (the token is far shorter).
 const MAX_TOKEN_FILE_BYTES: u64 = 4096;
+/// Failed requests in a row for one snapshot page before the snapshot
+/// starts over from its first page.
+const PAGE_RETRIES: u32 = 3;
 /// Distinct refused entries remembered so each is logged once.
 const MAX_LOGGED_REFUSALS: usize = 10_000;
 /// System CA bundles tried for `https://` without `--ctrl-ca-file`
@@ -534,6 +537,8 @@ pub(crate) struct Puller {
     /// Limit on a whole request ([`REQUEST_DEADLINE`]).
     pub(crate) request_deadline: Duration,
     logged_refusals: HashSet<(String, String)>,
+    /// Failed requests in a row for the current snapshot page.
+    page_errors: u32,
 }
 
 /// Why a fetched manifest was not applied.
@@ -563,6 +568,7 @@ impl Puller {
             read_timeout: READ_TIMEOUT,
             request_deadline: REQUEST_DEADLINE,
             logged_refusals: HashSet::new(),
+            page_errors: 0,
         }
     }
 
@@ -687,7 +693,25 @@ impl Puller {
         );
         let page_floor = self.state.page_floor();
         let earlier = self.state.earlier_pages();
-        let signed = self.fetch(&query).await?;
+        let signed = match self.fetch(&query).await {
+            Ok(s) => {
+                self.page_errors = 0;
+                s
+            }
+            Err(e) if self.state.paging() => {
+                // A cursor the controller refuses (4xx) never gets better,
+                // and a page that keeps failing may not either: start the
+                // snapshot over rather than stay stuck mid-way.
+                self.page_errors += 1;
+                if e.starts_with("controller answered 4") || self.page_errors >= PAGE_RETRIES {
+                    self.page_errors = 0;
+                    self.state.restart_snapshot();
+                    return Err(format!("{e}; starting the snapshot over"));
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         let gate = Arc::clone(&self.gate);
         let _gate = gate.lock().await;
         let dir = self.target.roots_dir.clone();
@@ -1610,6 +1634,49 @@ mod tests {
         assert!(srv.network_roots(&a).is_some() && srv.network_roots(&b).is_some());
         drop(srv);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_page_the_controller_refuses_starts_the_snapshot_over() {
+        // Security review: a 4xx while paging (a cursor the controller
+        // will never take) starts over at once; other errors after
+        // PAGE_RETRIES in a row.
+        let dir = temp_dir("page-errors");
+        let ctrl = key(1);
+        let ca = key(2);
+        let a = [0x0au8; 16];
+        let e = entry(&a, &[signed_set(&ca, 1, &[pk(&ca)])]);
+        let refused = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_vec();
+        let failing = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec();
+        let mut answers = vec![
+            http_ok(&signed_page(&ctrl, 5, "", true, vec![e.clone()])),
+            refused,
+            http_ok(&signed_page(&ctrl, 5, "", true, vec![e])),
+        ];
+        for _ in 0..PAGE_RETRIES {
+            answers.push(failing.clone());
+        }
+        let (port, mut heads) = fake_ctrl(answers).await;
+        let server = new_server();
+        let mut p = puller(port, &dir, &ctrl, &server);
+        p.pull_once().await.unwrap();
+        heads.recv().await.unwrap();
+        assert!(p.state.paging());
+        let err = p.pull_once().await.unwrap_err();
+        assert!(err.contains("starting the snapshot over"), "{err}");
+        heads.recv().await.unwrap();
+        assert!(!p.state.paging());
+        p.pull_once().await.unwrap();
+        assert_eq!(
+            request_line(&heads.recv().await.unwrap()),
+            "GET /v1/relays/roots?since=0 HTTP/1.1"
+        );
+        assert!(p.state.paging());
+        for i in 1..=PAGE_RETRIES {
+            let err = p.pull_once().await.unwrap_err();
+            heads.recv().await.unwrap();
+            assert_eq!(p.state.paging(), i < PAGE_RETRIES, "{i}: {err}");
+        }
     }
 
     #[tokio::test]
