@@ -671,6 +671,11 @@ fn advance(
                     mv.prev.join(", ")
                 );
                 publish(tx, mesh_id, &mv.prev, out)?;
+                // The abandoned target is in no list now: take the network
+                // back from it, as an abandoned hydrate does.
+                if let Some(to) = step_to(&mv.step).filter(|to| !mv.prev.iter().any(|p| p == to)) {
+                    clean_up(tx, to, &row.network_id, out)?;
+                }
                 save_move(tx, mesh_id, None)?;
                 out.report.abandoned += 1;
                 out.moves = -1;
@@ -1436,6 +1441,47 @@ mod tests {
         assert_eq!(r.abandoned, 1);
         assert_eq!(view(&f.c, &m).relays, ids(&["b", "a"]));
         assert!(!removed_from(&f.c, "a", &net));
+        assert!(moving(&f.c, &m).is_none());
+    }
+
+    #[test]
+    fn a_restore_during_the_dwell_takes_the_network_back_from_the_target() {
+        // [a, b], a draining: replaced by c. During the dwell c and b both
+        // report the network failed while a still serves it, so [a, b] is
+        // put back, and c (in no list now) must drop the network.
+        let f = fx();
+        let mut now = 1_000;
+        let (m, net) = settled_pair(&f, &mut now);
+        relay(&f.c, "c", "ap", 3);
+        set_status(&f.c, "a", "draining");
+        ack_all(&f.c, now);
+        assert_eq!(tick(&f, now, T).started, 1);
+        let mv = moving(&f.c, &m).unwrap();
+        assert_eq!(
+            (mv.kind.as_str(), mv.to.as_deref()),
+            ("replace_slot", Some("c"))
+        );
+        now += 5;
+        ack_all(&f.c, now);
+        tick(&f, now, T);
+        let mut list = view(&f.c, &m).relays;
+        list.sort();
+        assert_eq!(list, ids(&["b", "c"]));
+        assert_eq!(moving(&f.c, &m).unwrap().phase, "dwell");
+        now += T.dwell_secs;
+        ack(&f.c, "a", now);
+        ack_failed(&f.c, "b", now, &[&net]);
+        ack_failed(&f.c, "c", now, &[&net]);
+        let r = tick(&f, now, T);
+        assert_eq!(r.abandoned, 1);
+        let mut list = view(&f.c, &m).relays;
+        list.sort();
+        assert_eq!(list, ids(&["a", "b"]));
+        assert!(!removed_from(&f.c, "a", &net));
+        assert!(
+            removed_from(&f.c, "c", &net),
+            "the abandoned target drops the network"
+        );
         assert!(moving(&f.c, &m).is_none());
     }
 
