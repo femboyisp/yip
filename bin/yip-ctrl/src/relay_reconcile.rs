@@ -60,6 +60,9 @@ pub struct ReconcileReport {
 
 /// Admin-view note for a mesh with roots that has no relay to start on.
 pub(crate) const NOTE_NO_RELAY: &str = "no healthy active relay";
+/// Admin-view note for a mesh with a step to start while `--relay-max-moves`
+/// moves are already in progress.
+pub(crate) const NOTE_WAITING: &str = "waiting for a move slot (--relay-max-moves)";
 /// Admin-view note for a pair without region and ASN diversity (or a single relay).
 pub(crate) const NOTE_DEGRADED: &str = "no secondary relay in a different region and ASN";
 
@@ -281,13 +284,21 @@ fn needs_work(
     if row.mv.is_some() {
         return Ok(true);
     }
-    if !can_start {
-        return Ok(false);
-    }
-    Ok(match plan_start(conn, mesh_id, &row, relays, now)? {
-        StartPlan::Begin(_) => true,
-        StartPlan::Idle(note) => note.as_deref() != row.note.as_deref(),
+    let plan = plan_start(conn, mesh_id, &row, relays, now)?;
+    Ok(match plan {
+        StartPlan::Begin(_) if can_start => true,
+        plan => idle_note(&plan).as_deref() != row.note.as_deref(),
     })
+}
+
+/// The admin-view note of a mesh with no move in progress after this
+/// pass: why nothing starts, or (no move may start now) that it waits for
+/// one, so a note never goes stale while moves are paced (#456).
+fn idle_note(plan: &StartPlan) -> Option<String> {
+    match plan {
+        StartPlan::Idle(note) => note.clone(),
+        StartPlan::Begin(_) => Some(NOTE_WAITING.to_string()),
+    }
 }
 
 /// The rev as of which `relay_id` reported `network_id` refused or not
@@ -379,6 +390,35 @@ fn serving(conn: &Connection, network_id: &str) -> Result<Vec<String>, StoreErro
     rows.collect::<Result<_, _>>().map_err(internal)
 }
 
+/// The relays of `among` that hold `network_id` live in their manifest,
+/// report no failure for it, but have not acknowledged its rev yet: not
+/// known to serve it, nor to fail it.
+fn pending(
+    conn: &Connection,
+    network_id: &str,
+    among: &[String],
+) -> Result<Vec<String>, StoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.relay_id FROM relay_manifest m JOIN relays r ON r.id = m.relay_id
+             WHERE m.network_id = ?1 AND m.removed = 0 AND r.applied_rev < m.rev
+               AND NOT EXISTS (SELECT 1 FROM relay_failures f
+                               WHERE f.relay_id = m.relay_id AND f.network_id = m.network_id)",
+        )
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map(params![network_id], |r| r.get::<_, String>(0))
+        .map_err(internal)?;
+    let mut out = Vec::new();
+    for r in rows {
+        let id = r.map_err(internal)?;
+        if among.contains(&id) {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
 /// A mesh's relay row.
 struct MeshRow {
     network_id: String,
@@ -445,7 +485,10 @@ fn reconcile_mesh(
     match row.mv.clone() {
         Some(mv) => advance(tx, mesh_id, &row, mv, now, t, relays, &mut out)?,
         None if can_start => start(tx, mesh_id, &row, now, relays, &mut out)?,
-        None => {}
+        None => {
+            let plan = plan_start(tx, mesh_id, &row, relays, now)?;
+            set_note(tx, mesh_id, &row, idle_note(&plan).as_deref())?;
+        }
     }
     Ok(out)
 }
@@ -664,7 +707,22 @@ fn advance(
             // still does, put the previous list back (it shares the
             // listed relays) instead.
             let serving = serving(tx, &row.network_id)?;
-            if !row.current.iter().any(|id| serving.contains(id)) && serving.contains(&from) {
+            let none_serves = !row.current.iter().any(|id| serving.contains(id));
+            // A listed relay that has not acknowledged its latest rev (a
+            // roots rotation during the dwell) and reports no failure is
+            // not known to fail: wait for it rather than restore (#456),
+            // up to one hydrate timeout past the dwell.
+            if none_serves
+                && now.saturating_sub(mv.started)
+                    <= t.dwell_secs.saturating_add(t.hydrate_timeout_secs)
+                && !pending(tx, &row.network_id, &row.current)?.is_empty()
+            {
+                if mv.cleaned != was_cleaned {
+                    save_move(tx, mesh_id, Some(&mv))?;
+                }
+                return Ok(());
+            }
+            if none_serves && serving.contains(&from) {
                 eprintln!(
                     "yip-ctrl: no relay in mesh {mesh_id}'s new list serves its network; \
                      restoring {}",
@@ -732,8 +790,13 @@ fn plan_start(
     // `next_step` replaces the first non-kept slot it finds: offer it the
     // offline ones first, so a dead relay is replaced before a draining one.
     // Steps still apply to the real list.
+    // A failing relay goes with the offline ones (#456): in a
+    // `[draining a, failing b]` mesh with no spare relay, the step must
+    // drop `b` (keeping `a`, which still serves) rather than offer `a`.
     let mut ordered = row.current.clone();
-    ordered.sort_by_key(|id| !find(relays, id).is_some_and(|r| r.status == "offline"));
+    ordered.sort_by_key(|id| {
+        !(failing.contains(id) || find(relays, id).is_some_and(|r| r.status == "offline"))
+    });
     let choice = next_step(mesh_id, &ordered, pin, &infos);
     let Some(step) = choice.step else {
         if let Some(id) = pinned_failing {
@@ -1050,6 +1113,36 @@ mod tests {
     /// The relay pulls but has applied nothing new.
     fn pull_stuck(c: &Connection, id: &str, since: u64, now: u64) {
         op_ack_relay(c, id, since, now).unwrap();
+    }
+
+    #[test]
+    fn a_failing_relay_is_dropped_before_a_draining_one() {
+        // #456: `[draining a, failing b]` and no spare relay: drop b.
+        let f = fx();
+        let (m, net) = settled_pair(&f, &mut 1_000);
+        let mut now = 2_000;
+        let list = view(&f.c, &m).relays;
+        let (a, b) = (list[0].clone(), list[1].clone());
+        set_status(&f.c, &a, "draining");
+        ack(&f.c, &a, now);
+        let report = FailureReport {
+            ids: vec![net.clone()],
+            truncated: false,
+        };
+        op_ack_relay_report(&f.c, &b, manifest_rev(&f.c, &b), now, &report).unwrap();
+        now += 1;
+        let r = tick(&f, now, T);
+        assert_eq!(r.started, 1, "{:?}", view(&f.c, &m));
+        assert_eq!(
+            moving(&f.c, &m),
+            Some(MoveView {
+                kind: "remove_slot".into(),
+                from: Some(b.clone()),
+                to: None,
+                phase: "dwell".into(),
+            })
+        );
+        assert_eq!(view(&f.c, &m).relays, vec![a]);
     }
 
     #[test]
@@ -1611,6 +1704,57 @@ mod tests {
     }
 
     #[test]
+    fn a_rotation_during_the_dwell_does_not_restore_the_old_list() {
+        // #456: [a, b], a draining, replaced by c. A roots rotation during
+        // the dwell bumps b and c; neither has acknowledged it when the
+        // dwell ends. Not known to fail: wait, then finish normally.
+        let f = fx();
+        let mut now = 1_000;
+        let (m, net) = settled_pair(&f, &mut now);
+        relay(&f.c, "c", "ap", 3);
+        set_status(&f.c, "a", "draining");
+        ack_all(&f.c, now);
+        assert_eq!(tick(&f, now, T).started, 1);
+        now += 5;
+        ack_all(&f.c, now);
+        tick(&f, now, T);
+        assert_eq!(moving(&f.c, &m).unwrap().phase, "dwell");
+        // The rotation (version 2, signed by the mesh's CA key(1)).
+        let k = key(1);
+        let addr = "192.0.2.1:4000".parse().unwrap();
+        let mut rs = RootSet {
+            roots: vec![(k.verifying_key().to_bytes(), addr)],
+            version: 2,
+            ca_sig: [0u8; 64],
+        };
+        rs.ca_sig = k.sign(&rootset_signing_body(&rs)).to_bytes();
+        let mut buf = Vec::new();
+        rs.encode(&mut buf);
+        op_put_mesh_roots(
+            &f.c,
+            &m,
+            PutMeshRootsRequest {
+                network_id: net.clone(),
+                roots_hex: hex_encode(&buf),
+            },
+        )
+        .unwrap();
+        now += T.dwell_secs;
+        ack(&f.c, "a", now);
+        let r = tick(&f, now, T);
+        assert_eq!((r.abandoned, r.finished), (0, 0), "waiting");
+        let mut list = view(&f.c, &m).relays;
+        list.sort();
+        assert_eq!(list, ids(&["b", "c"]));
+        assert!(!removed_from(&f.c, "a", &net), "a is kept meanwhile");
+        now += 5;
+        ack_all(&f.c, now);
+        let r = tick(&f, now, T);
+        assert_eq!(r.finished, 1);
+        assert!(removed_from(&f.c, "a", &net));
+    }
+
+    #[test]
     fn published_lists_always_share_a_relay() {
         let f = fx();
         for n in 1..=6 {
@@ -1978,6 +2122,12 @@ mod tests {
         let r = tick(&f, now, paced);
         assert_eq!(r.started, 2);
         assert_eq!(moves_in_progress(&f.c), 2);
+        // The meshes left waiting say so (#456), not a stale reason.
+        let waiting = mesh_ids(&f.c)
+            .iter()
+            .filter(|m| view(&f.c, m).note.as_deref() == Some(NOTE_WAITING))
+            .count();
+        assert_eq!(waiting, 3);
         now += 10;
         ack_all(&f.c, now);
         tick(&f, now, paced);

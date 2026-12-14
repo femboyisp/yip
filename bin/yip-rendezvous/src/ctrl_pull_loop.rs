@@ -243,6 +243,12 @@ pub(crate) fn parse_ctrl_url(s: &str) -> Result<CtrlUrl, String> {
 /// header). The token itself is never logged.
 pub(crate) fn read_token_file(path: &Path) -> Result<String, String> {
     let shown = path.display();
+    // Checked before opening too: opening a FIFO for reading blocks until
+    // a writer comes, which would hang startup (#456).
+    let pre = std::fs::metadata(path).map_err(|e| format!("stat relay token {shown}: {e}"))?;
+    if !pre.is_file() {
+        return Err(format!("relay token {shown} is not a regular file"));
+    }
     let f = std::fs::File::open(path).map_err(|e| format!("open relay token {shown}: {e}"))?;
     // Checked on the opened file, so it is the file that is read.
     let meta = f
@@ -967,7 +973,30 @@ mod tests {
         .unwrap()
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    /// A test directory, removed when dropped, so a failing test leaves
+    /// nothing behind either (#456).
+    struct TestDir(std::path::PathBuf);
+
+    impl std::ops::Deref for TestDir {
+        type Target = std::path::PathBuf;
+        fn deref(&self) -> &std::path::PathBuf {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for TestDir {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(tag: &str) -> TestDir {
         let dir = std::env::temp_dir().join(format!(
             "yip-rdv-pull-loop-{tag}-{}-{}",
             std::process::id(),
@@ -977,7 +1006,7 @@ mod tests {
                 .unwrap_or(0)
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        TestDir(dir)
     }
 
     fn http_ok(body: &str) -> Vec<u8> {
@@ -1206,6 +1235,23 @@ mod tests {
     }
 
     // --- loop pieces -----------------------------------------------------
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_token_file_is_refused_without_blocking() {
+        // #456: opening a FIFO for reading would wait for a writer.
+        let dir = temp_dir("fifo");
+        let fifo = dir.join("token");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            return; // no mkfifo here
+        }
+        let err = read_token_file(&fifo).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+    }
 
     #[test]
     fn backoff_doubles_from_one_second_to_thirty() {
@@ -1995,7 +2041,7 @@ mod tests {
             Arc::clone(&routes),
             Arc::clone(&gate),
         );
-        let mut rd = RootsDir::new(&dir);
+        let mut rd = RootsDir::new(dir.as_path());
         rd.full_every = 1;
         let mut last_errors = Vec::new();
 
@@ -2117,6 +2163,31 @@ mod tests {
         let mut p = make(port);
         let err = p.pull_once().await.unwrap_err();
         assert!(err.to_lowercase().contains("certificate"), "{err}");
+
+        // A certificate the pinned CA did sign, but for another host name
+        // (#456): refused too.
+        let elsewhere =
+            rcgen::generate_simple_self_signed(vec!["ctrl.example".to_owned()]).unwrap();
+        let ca2 = dir.join("ca2.pem");
+        std::fs::write(&ca2, elsewhere.cert.pem()).unwrap();
+        let pinned_elsewhere = Arc::new(build_connector(Some(&ca2)).unwrap());
+        let port = one_shot_tls(&elsewhere, signed_manifest(&ctrl, 1, true, Vec::new())).await;
+        let mut p = Puller::new(
+            PullTarget {
+                url: parse_ctrl_url(&format!("https://localhost:{port}")).unwrap(),
+                relay_id: RELAY.into(),
+                token: TOKEN.into(),
+                ctrl_pub: pk(&ctrl),
+                roots_dir: dir.to_path_buf(),
+                connector: Some(pinned_elsewhere),
+            },
+            Arc::clone(&server),
+            new_routes(),
+            Arc::new(Mutex::new(())),
+        );
+        let err = p.pull_once().await.unwrap_err();
+        assert!(err.contains("TLS handshake"), "{err}");
+        assert_eq!(p.since(), 0, "nothing was applied");
 
         // A CA file without certificates is refused up front.
         let empty = dir.join("empty.pem");

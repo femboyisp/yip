@@ -118,6 +118,13 @@ fn sync_parent(path: &Path) {
 
 fn read_relay_key(path: &Path) -> Result<SigningKey, String> {
     let shown = path.display();
+    // Checked before opening too: opening a FIFO for reading blocks until
+    // a writer comes, which would hang startup (#456).
+    let pre =
+        std::fs::metadata(path).map_err(|e| format!("stat relay signing key {shown}: {e}"))?;
+    if !pre.is_file() {
+        return Err(format!("relay signing key {shown} is not a regular file"));
+    }
     let mut f =
         std::fs::File::open(path).map_err(|e| format!("open relay signing key {shown}: {e}"))?;
     // Checked on the opened file, so it is the file that is read.
@@ -680,6 +687,10 @@ pub(crate) async fn relay_roots(
         );
     }
     // The database decides; the hub only wakes us.
+    // A relay with nothing ever issued to it (rev 0) asking from 0 is up
+    // to date too: hold it like any other, instead of answering at once
+    // and having it ask again every second (#456).
+    let idle = since == 0 && after.is_none();
     let mut m = match manifest_after(state, &relay_id, since, after).await {
         Ok(m) => m,
         Err((st, msg)) => return write_error(stream, st, &msg).await,
@@ -699,7 +710,7 @@ pub(crate) async fn relay_roots(
             return write_error(stream, st, &msg).await;
         }
     }
-    if since != 0 && since == m.rev {
+    if since == m.rev && (since != 0 || idle) {
         // Subscribe only for an authenticated relay, then look again so a
         // change committed in between is not missed.
         let mut rx = state.relay_hub.subscribe(&relay_id);
@@ -750,12 +761,35 @@ mod tests {
     use ed25519_dalek::Verifier;
     use yip_proto::ctrl::RootsEntry;
 
-    fn tmp(name: &str) -> std::path::PathBuf {
+    /// A test directory, removed when dropped, so a failing test leaves
+    /// nothing behind either (#456).
+    struct TestDir(std::path::PathBuf);
+
+    impl std::ops::Deref for TestDir {
+        type Target = std::path::PathBuf;
+        fn deref(&self) -> &std::path::PathBuf {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for TestDir {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tmp(name: &str) -> TestDir {
         let dir =
             std::env::temp_dir().join(format!("yip-ctrl-relay-key-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        TestDir(dir)
     }
 
     #[cfg(unix)]
@@ -901,6 +935,23 @@ mod tests {
         }
         set_mode(&ro, 0o700);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_key_file_is_refused_without_blocking() {
+        // #456: opening a FIFO for reading would wait for a writer.
+        let dir = tmp("fifo");
+        let fifo = dir.join("relay.key");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            return; // no mkfifo here
+        }
+        let err = load_or_create_relay_key(&fifo).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
     }
 
     #[test]

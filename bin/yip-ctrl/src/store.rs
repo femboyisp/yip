@@ -608,8 +608,15 @@ fn create_tables(conn: &Connection) -> Result<(), StoreError> {
             -- The relay's last failure report left ids out: its acks prove
             -- nothing about any network until a complete report.
             report_truncated INTEGER NOT NULL DEFAULT 0,
+            -- Truncated reports (#456): the last id of the last window, and
+            -- whether the current cycle of windows began at the first id.
+            report_cursor TEXT,
+            report_cycle_full INTEGER NOT NULL DEFAULT 0,
             created_at INTEGER NOT NULL
         );
+
+        -- A relay's bearer token is looked up by its hash (#456): no scan.
+        CREATE UNIQUE INDEX IF NOT EXISTS relays_token ON relays(token_hash);
 
         CREATE TABLE IF NOT EXISTS mesh_roots (
             mesh_id TEXT PRIMARY KEY REFERENCES meshes(id) ON DELETE CASCADE,
@@ -652,6 +659,8 @@ fn create_tables(conn: &Connection) -> Result<(), StoreError> {
             relay_id TEXT NOT NULL REFERENCES relays(id) ON DELETE CASCADE,
             network_id TEXT NOT NULL,
             rev INTEGER NOT NULL,
+            -- Reported during the current cycle of truncated reports.
+            seen INTEGER NOT NULL DEFAULT 1,
             PRIMARY KEY (relay_id, network_id)
         );
         CREATE INDEX IF NOT EXISTS relay_failures_network ON relay_failures(network_id);

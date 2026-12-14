@@ -317,6 +317,10 @@ from, and moves the minimum number of networks when a relay comes or goes.
     (it trusts none of its acks, and gives it no new slots) until a
     complete report arrives. Ids past 64 in one request are ignored and
     count as truncated.
+    *(Implemented as: windows go in id order and never wrap; a window
+    whose first id is not past the previous window's last starts a new
+    cycle, and the controller then drops failure rows a whole cycle did not
+    report (#456). A failed request repeats its window.)*
 
   The relay checks the signature against `--ctrl-pubkey` and refuses a
   response whose `relay_id` isn't its own or whose `rev` is below its

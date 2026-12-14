@@ -39,7 +39,7 @@ pub(crate) enum RelayCmd {
         reply: Reply<()>,
     },
     RelayByToken {
-        token: String,
+        token_hash: String,
         reply: Reply<Option<String>>,
     },
     PutMeshRoots {
@@ -107,9 +107,13 @@ impl StoreHandle {
             .await
     }
 
-    /// The id of the relay whose pull token is `token`, if any.
+    /// The id of the relay whose pull token is `token`, if any. The token
+    /// is hashed here, off the writer thread; the writer looks the hash up
+    /// in an index (#456), so a flood of bogus tokens costs one indexed
+    /// read each, not a scan of every relay.
     pub async fn relay_by_token(&self, token: String) -> Result<Option<String>, StoreError> {
-        self.relay_request(|reply| RelayCmd::RelayByToken { token, reply })
+        let token_hash = token_hash(&token);
+        self.relay_request(|reply| RelayCmd::RelayByToken { token_hash, reply })
             .await
     }
 
@@ -245,8 +249,8 @@ pub(crate) fn dispatch(conn: &Connection, hub: &RelayHub, cmd: RelayCmd) {
         RelayCmd::UpdateRelay { id, req, reply } => {
             let _ = reply.send(op_update_relay(conn, &id, req));
         }
-        RelayCmd::RelayByToken { token, reply } => {
-            let _ = reply.send(op_relay_by_token(conn, &token));
+        RelayCmd::RelayByToken { token_hash, reply } => {
+            let _ = reply.send(op_relay_by_token_hash(conn, &token_hash));
         }
         RelayCmd::PutMeshRoots {
             mesh_id,
@@ -403,6 +407,16 @@ fn stamp_rev_tag(conn: &Connection, relay_id: &str, rev: i64) -> Result<(), Stor
         params![relay_id, rev, REV_TAGS_KEPT as i64, REV_TAGS_CAP as i64],
     )
     .map_err(internal)?;
+    // A removal only matters to a delta from before it, and a delta is
+    // only served from a tagged rev: removals at or below the oldest tag
+    // can never be sent again (#456). (A full snapshot lists live entries.)
+    conn.execute(
+        "DELETE FROM relay_manifest
+         WHERE relay_id = ?1 AND removed = 1
+           AND rev <= (SELECT MIN(rev) FROM relay_rev_tags WHERE relay_id = ?1)",
+        params![relay_id],
+    )
+    .map_err(internal)?;
     Ok(())
 }
 
@@ -518,7 +532,7 @@ pub(crate) fn op_add_relay(
     }
     // A bearer secret: only its hash is stored.
     let token = random_hex(32);
-    let token_hash = hex_encode(blake3::hash(token.as_bytes()).as_bytes());
+    let token_hash = token_hash(&token);
     conn.execute(
         "INSERT INTO relays (id, uri, region, asn, weight, status, token_hash, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7)",
@@ -572,27 +586,29 @@ pub(crate) fn op_update_relay(
     Ok(())
 }
 
+/// The stored form of a relay bearer token: BLAKE3, lowercase hex.
+fn token_hash(token: &str) -> String {
+    hex_encode(blake3::hash(token.trim().as_bytes()).as_bytes())
+}
+
+/// The relay whose token hashes to `token_hash`: one indexed lookup. (The
+/// hash of a random 256-bit token leaks nothing about it through timing.)
+fn op_relay_by_token_hash(
+    conn: &Connection,
+    token_hash: &str,
+) -> Result<Option<String>, StoreError> {
+    conn.query_row(
+        "SELECT id FROM relays WHERE token_hash = ?1",
+        params![token_hash],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(internal)
+}
+
+#[cfg(test)]
 fn op_relay_by_token(conn: &Connection, token: &str) -> Result<Option<String>, StoreError> {
-    let presented = blake3::hash(token.trim().as_bytes());
-    let mut stmt = conn
-        .prepare("SELECT id, token_hash FROM relays")
-        .map_err(internal)?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .map_err(internal)?;
-    // Compare against every relay (no early exit); `blake3::Hash`
-    // equality is constant-time.
-    let mut found = None;
-    for row in rows {
-        let (id, stored) = row.map_err(internal)?;
-        let Ok(stored) = decode_hex_32(&stored) else {
-            continue;
-        };
-        if blake3::Hash::from_bytes(stored) == presented && found.is_none() {
-            found = Some(id);
-        }
-    }
-    Ok(found)
+    op_relay_by_token_hash(conn, &token_hash(token))
 }
 
 /// A mesh's stored CA keys. Stored data that does not parse is an internal
@@ -758,6 +774,7 @@ pub(crate) fn op_put_mesh_roots(
     // the target of a move in progress, and any relay still holding it
     // (e.g. the one being moved off during the dwell).
     let mut serving: BTreeSet<String> = BTreeSet::new();
+    let mut moving: Option<PersistedMove> = None;
     let slots: Option<(String, Option<String>)> = tx
         .query_row(
             "SELECT relays_json, move_json FROM mesh_relays WHERE mesh_id = ?1",
@@ -769,12 +786,13 @@ pub(crate) fn op_put_mesh_roots(
     if let Some((relays_json, move_json)) = slots {
         serving.extend(serde_json::from_str::<Vec<String>>(&relays_json).unwrap_or_default());
         if let Some(mv) = move_json.and_then(|j| serde_json::from_str::<PersistedMove>(&j).ok()) {
-            match mv.step {
+            match &mv.step {
                 Step::AddSlot { to } | Step::ReplaceSlot { to, .. } => {
-                    serving.insert(to);
+                    serving.insert(to.clone());
                 }
                 Step::RemoveSlot { .. } => {}
             }
+            moving = Some(mv);
         }
     }
     {
@@ -793,6 +811,23 @@ pub(crate) fn op_put_mesh_roots(
         if relay_exists(&tx, &relay_id)? {
             let rev = manifest_upsert(&tx, &relay_id, &net)?;
             bumped.push((relay_id, rev));
+        }
+    }
+    // A hydrating target must apply the new chain too before the move
+    // publishes it (#456): its refusal of the rotation is then a failed
+    // hydrate, not a failure found after the switch.
+    if let Some(mut mv) = moving.filter(|mv| mv.phase == "hydrate") {
+        let target = match &mv.step {
+            Step::AddSlot { to } | Step::ReplaceSlot { to, .. } => Some(to.clone()),
+            Step::RemoveSlot { .. } => None,
+        };
+        if let Some((_, rev)) = bumped.iter().find(|(id, _)| Some(id) == target.as_ref()) {
+            mv.target_rev = *rev;
+            tx.execute(
+                "UPDATE mesh_relays SET move_json = ?2 WHERE mesh_id = ?1",
+                params![mesh_id, serde_json::to_string(&mv).map_err(internal)?],
+            )
+            .map_err(internal)?;
         }
     }
     tx.commit().map_err(internal)?;
@@ -1139,6 +1174,54 @@ pub struct FailureReport {
     pub truncated: bool,
 }
 
+/// Book-keeping of truncated failure reports (#456). A relay with more
+/// failures than fit one report sends them in windows, in id order, each
+/// after the last id of the one before, starting over from the first id
+/// after the last (its windows never wrap). A window whose first id is not
+/// past the previous window's last starts a new cycle: rows not reported
+/// during the cycle that just ended are dropped, if that cycle began at
+/// the first id (the relay then reported every failure it has), so a
+/// relay's stale failures do not keep it out of meshes while its reports
+/// stay truncated. Called before the window's ids are recorded as seen.
+fn truncated_report_cycle(
+    tx: &Connection,
+    relay_id: &str,
+    ids: &[String],
+) -> Result<(), StoreError> {
+    let Some(first) = ids.first() else {
+        return Ok(());
+    };
+    let (cursor, full): (Option<String>, bool) = tx
+        .query_row(
+            "SELECT report_cursor, report_cycle_full FROM relays WHERE id = ?1",
+            params![relay_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(internal)?;
+    let mut full = full;
+    if cursor.is_some_and(|c| first.as_str() <= c.as_str()) {
+        if full {
+            tx.execute(
+                "DELETE FROM relay_failures WHERE relay_id = ?1 AND seen = 0",
+                params![relay_id],
+            )
+            .map_err(internal)?;
+        }
+        tx.execute(
+            "UPDATE relay_failures SET seen = 0 WHERE relay_id = ?1",
+            params![relay_id],
+        )
+        .map_err(internal)?;
+        full = true;
+    }
+    tx.execute(
+        "UPDATE relays SET report_cursor = ?2, report_cycle_full = ?3 WHERE id = ?1",
+        params![relay_id, ids.last(), full],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
 /// A pull that reported no failures.
 #[cfg(test)]
 pub(crate) fn op_ack_relay(
@@ -1191,17 +1274,24 @@ pub(crate) fn op_ack_relay_report(
             params![relay_id, failed.truncated],
         )
         .map_err(internal)?;
-        if !failed.truncated {
+        if failed.truncated {
+            truncated_report_cycle(&tx, relay_id, &failed.ids)?;
+        } else {
             tx.execute(
                 "DELETE FROM relay_failures WHERE relay_id = ?1",
+                params![relay_id],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "UPDATE relays SET report_cursor = NULL, report_cycle_full = 0 WHERE id = ?1",
                 params![relay_id],
             )
             .map_err(internal)?;
         }
         for network_id in &failed.ids {
             tx.execute(
-                "INSERT OR REPLACE INTO relay_failures (relay_id, network_id, rev)
-                 SELECT relay_id, network_id, ?3 FROM relay_manifest
+                "INSERT OR REPLACE INTO relay_failures (relay_id, network_id, rev, seen)
+                 SELECT relay_id, network_id, ?3, 1 FROM relay_manifest
                  WHERE relay_id = ?1 AND network_id = ?2 AND removed = 0",
                 params![relay_id, network_id, since],
             )
@@ -1413,6 +1503,15 @@ mod tests {
             None,
             "the hash is not a token"
         );
+        // A pull's token is found through the index, never by a scan.
+        let plan: String = c
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT id FROM relays WHERE token_hash = ?1",
+                params![stored],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("relays_token"), "{plan}");
 
         // Duplicates conflict; ids and uris are validated.
         let mk = |id: &str, uri: &str, weight: u32| CreateRelayRequest {
@@ -1478,12 +1577,20 @@ mod tests {
         let g = key(1);
         let c = mem_with_mesh(MESH, &[]);
         let id = network_id_from_ca(&pk(&g));
+        relay(&c, "a");
         let msg = bad_request(op_put_mesh_roots(
             &c,
             MESH,
             roots(&id, rootset(&g, 1, &[pk(&g)])),
         ));
         assert!(msg.contains("ca_pubkeys"), "{msg}");
+        // The refusal changed nothing (#456): no roots, no relay row for
+        // the mesh, no manifest revision.
+        let count = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM mesh_roots"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM mesh_relays"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM relay_manifest"), 0);
+        assert_eq!(manifest_rev(&c, "a"), 0);
         assert!(matches!(
             op_put_mesh_roots(&c, "nope", roots(&id, rootset(&g, 1, &[pk(&g)]))),
             Err(StoreError::NotFound(_))
@@ -1840,6 +1947,17 @@ mod tests {
         }
         assert_eq!(manifest_rev(&c, "idle"), before[3]);
         assert_eq!(*hub.subscribe("idle").borrow(), 0);
+        // The hydrating move now waits for c to apply the rotation (#456).
+        let mv: PersistedMove = serde_json::from_str(
+            &c.query_row(
+                "SELECT move_json FROM mesh_relays WHERE mesh_id = ?1",
+                params![MESH],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mv.target_rev, manifest_rev(&c, "c"));
     }
 
     #[test]
@@ -1908,6 +2026,31 @@ mod tests {
             manifest_upsert(&c, "nope", "x"),
             Err(StoreError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn a_delta_removes_a_network_whose_roots_are_gone() {
+        // #456: the "roots gone" branch: a network still live in the
+        // relay's manifest whose mesh roots row has vanished is sent as a
+        // removal in a delta, and left out of a snapshot.
+        let g = key(1);
+        let c = mem_with_mesh(MESH, &[pk(&g)]);
+        let n1 = [1u8; 16];
+        op_put_mesh_roots(&c, MESH, roots(&n1, rootset(&g, 1, &[pk(&g)]))).unwrap();
+        relay(&c, "a");
+        let net = hex_encode(&n1);
+        manifest_upsert(&c, "a", &net).unwrap();
+        c.execute("DELETE FROM mesh_roots WHERE mesh_id = ?1", params![MESH])
+            .unwrap();
+        // Another change moves the relay past rev 1, restamping the
+        // entry (as a roots-gone network would be).
+        manifest_upsert(&c, "a", &net).unwrap();
+        let d = op_relay_manifest(&c, "a", 1).unwrap();
+        assert!(!d.full_snapshot);
+        assert!(d.upserts.is_empty());
+        assert_eq!(d.removals, vec![net.clone()]);
+        let snap = op_relay_manifest(&c, "a", 0).unwrap();
+        assert!(snap.upserts.is_empty() && snap.removals.is_empty());
     }
 
     fn tag_at(c: &Connection, relay: &str, rev: u64) -> Option<String> {
@@ -2086,6 +2229,47 @@ mod tests {
     }
 
     #[test]
+    fn removals_no_delta_can_need_are_pruned() {
+        let c = mem_with_mesh(MESH, &[]);
+        relay(&c, "a");
+        let gone = format!("{:032x}", 1);
+        manifest_upsert(&c, "a", &gone).unwrap();
+        manifest_remove(&c, "a", &gone).unwrap(); // rev 2
+        let removed_rows = |c: &Connection| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM relay_manifest WHERE relay_id = 'a' AND removed = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(removed_rows(&c), 1);
+        // While a delta from rev 1 (tagged) can be asked for, it stays.
+        let t1 = tag_at(&c, "a", 1).unwrap();
+        for n in 2..=REV_TAGS_KEPT + 1 {
+            manifest_upsert(&c, "a", &format!("{:032x}", 100 + n)).unwrap();
+        }
+        assert_eq!(removed_rows(&c), 1);
+        let d = op_relay_manifest(&c, "a", 1).unwrap();
+        assert_eq!(op_acked_since(&c, "a", 1, Some(&t1)).unwrap(), 1);
+        assert!(d.removals.contains(&gone), "{d:?}");
+        // Acked far past it, the old tags go, and the removal with them.
+        let top = manifest_rev(&c, "a");
+        op_ack_relay(&c, "a", top, 1).unwrap();
+        for n in 0..REV_TAGS_KEPT {
+            manifest_upsert(&c, "a", &format!("{:032x}", 1000 + n)).unwrap();
+        }
+        assert!(tag_at(&c, "a", 2).is_none());
+        assert_eq!(removed_rows(&c), 0);
+        // A full snapshot never listed it anyway.
+        assert!(!op_relay_manifest(&c, "a", 0)
+            .unwrap()
+            .upserts
+            .iter()
+            .any(|e| e.network_id == gone));
+    }
+
+    #[test]
     fn a_relay_that_never_acks_keeps_a_bounded_window() {
         let c = mem_with_mesh(MESH, &[]);
         relay(&c, "a");
@@ -2236,6 +2420,57 @@ mod tests {
         op_ack_relay_report(&c, "a", 3, 150, &report(&[&n1], false)).unwrap();
         op_ack_relay(&c, "a", 3, 160).unwrap();
         assert_eq!(failures(&c, "a"), vec![]);
+    }
+
+    #[test]
+    fn truncated_reports_drop_failures_a_whole_cycle_left_out() {
+        // #456: failures 1..4, reported two at a time. After a full cycle
+        // that no longer lists 2, it is dropped; none is dropped after the
+        // first cycle, which may have started midway.
+        let c = mem_with_mesh(MESH, &[]);
+        relay(&c, "a");
+        let n: Vec<String> = (1..=4).map(|i| format!("{i:032x}")).collect();
+        for id in &n {
+            manifest_upsert(&c, "a", id).unwrap();
+        }
+        let rev = manifest_rev(&c, "a");
+        let report = |ids: &[usize]| FailureReport {
+            ids: ids.iter().map(|i| n[i - 1].clone()).collect(),
+            truncated: true,
+        };
+        let ids = |c: &Connection| -> Vec<String> {
+            failures(c, "a").into_iter().map(|(id, _)| id).collect()
+        };
+        for window in [&[1, 2][..], &[3, 4]] {
+            op_ack_relay_report(&c, "a", rev, 100, &report(window)).unwrap();
+        }
+        assert_eq!(ids(&c), n);
+        for (i, window) in [&[1, 3][..], &[4]].iter().enumerate() {
+            op_ack_relay_report(&c, "a", rev, 100, &report(window)).unwrap();
+            assert_eq!(ids(&c), n, "window {i}: nothing dropped yet");
+        }
+        // The cycle [1, 3], [4] (complete) left 2 out.
+        op_ack_relay_report(&c, "a", rev, 100, &report(&[1, 3])).unwrap();
+        assert_eq!(ids(&c), vec![n[0].clone(), n[2].clone(), n[3].clone()]);
+        // A complete report replaces everything and resets the cycle.
+        op_ack_relay_report(
+            &c,
+            "a",
+            rev,
+            100,
+            &FailureReport {
+                ids: vec![n[3].clone()],
+                truncated: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(ids(&c), vec![n[3].clone()]);
+        let cursor: Option<String> = c
+            .query_row("SELECT report_cursor FROM relays WHERE id = 'a'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(cursor, None);
     }
 
     #[test]

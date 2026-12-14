@@ -719,6 +719,9 @@ pub struct PullState {
     /// The last id of the previous truncated report: the next one starts
     /// after it.
     report_after: Option<[u8; 16]>,
+    /// The `report_after` of the request in flight: it takes effect when
+    /// the pull succeeds.
+    report_next: Option<Option<[u8; 16]>>,
     /// A full snapshot being fetched in pages (#453).
     paging: Option<Paging>,
 }
@@ -767,6 +770,9 @@ impl PullState {
         self.since = rev;
         self.tag = tag.filter(|t| rev != 0 && is_rev_tag(t));
         self.paging = None;
+        if let Some(next) = self.report_next.take() {
+            self.report_after = next;
+        }
     }
 
     /// What the next request asks from ([`verify_manifest`] checks the
@@ -871,6 +877,7 @@ impl PullState {
     /// takes no ack; asking from 0 instead would never heal a relay ahead
     /// of a controller with nothing to change for it.
     pub fn refused_replay(&mut self, saved: u64, saved_tag: Option<String>) {
+        self.report_next = None;
         self.set_since(saved, saved_tag);
     }
 
@@ -882,35 +889,40 @@ impl PullState {
     /// The `&failed=…` query suffix for the next request: empty for
     /// `since=0` (nothing applied yet) or when nothing failed. With more
     /// than [`MAX_REPORTED_FAILURES`] failures the report is truncated
-    /// (`failed_more=1`) and each call reports the next window after the
-    /// last id reported, wrapping, so the controller's records eventually
-    /// cover every failure.
+    /// (`failed_more=1`): each report is the next window of up to that many
+    /// ids in id order, after the last id of the previous one, and a window
+    /// never wraps: after the last id the next window starts from the
+    /// first (the controller tells a new cycle by its lower first id). The
+    /// window moves on only once a pull succeeds
+    /// ([`set_since`](Self::set_since)), so a failed request does not skip
+    /// one (#456).
     pub fn next_failed_query(&mut self) -> String {
         if self.since == 0 || self.failed.is_empty() {
-            self.report_after = None;
+            self.report_next = Some(None);
             return String::new();
         }
         if self.failed.len() <= MAX_REPORTED_FAILURES {
-            self.report_after = None;
+            self.report_next = Some(None);
             let ids: Vec<String> = self.failed.keys().map(hex16).collect();
             return format!("&failed={}", ids.join(","));
         }
-        let window: Vec<[u8; 16]> = match self.report_after {
-            Some(after) => self
-                .failed
-                .range((Bound::Excluded(after), Bound::Unbounded))
-                .chain(self.failed.range(..=after))
+        let after = |from: Option<[u8; 16]>| -> Vec<[u8; 16]> {
+            let range = match from {
+                Some(after) => self
+                    .failed
+                    .range((Bound::Excluded(after), Bound::Unbounded)),
+                None => self.failed.range::<[u8; 16], _>(..),
+            };
+            range
                 .map(|(id, _)| *id)
                 .take(MAX_REPORTED_FAILURES)
-                .collect(),
-            None => self
-                .failed
-                .keys()
-                .copied()
-                .take(MAX_REPORTED_FAILURES)
-                .collect(),
+                .collect()
         };
-        self.report_after = window.last().copied();
+        let mut window = after(self.report_after);
+        if window.is_empty() {
+            window = after(None);
+        }
+        self.report_next = Some(window.last().copied());
         let ids: Vec<String> = window.iter().map(hex16).collect();
         format!("&failed={}&failed_more=1", ids.join(","))
     }
@@ -1084,7 +1096,30 @@ mod tests {
         }
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    /// A test directory, removed when dropped, so a failing test leaves
+    /// nothing behind either (#456).
+    struct TestDir(std::path::PathBuf);
+
+    impl std::ops::Deref for TestDir {
+        type Target = std::path::PathBuf;
+        fn deref(&self) -> &std::path::PathBuf {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for TestDir {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(tag: &str) -> TestDir {
         let dir = std::env::temp_dir().join(format!(
             "yip-rdv-pull-{tag}-{}-{}",
             std::process::id(),
@@ -1094,7 +1129,7 @@ mod tests {
                 .unwrap_or(0)
         ));
         fs::create_dir_all(&dir).unwrap();
-        dir
+        TestDir(dir)
     }
 
     fn roots_file(dir: &Path, id: &[u8; 16]) -> PathBuf {
@@ -1852,7 +1887,7 @@ mod tests {
                 names(&d)
             );
         }
-        let mut rd = RootsDir::new(&dir);
+        let mut rd = RootsDir::new(dir.as_path());
         let (diff, stats) = rd.scan().unwrap();
         assert_eq!(stats.files, 2);
         assert!(diff.errors.is_empty(), "{:?}", diff.errors);
@@ -2038,14 +2073,14 @@ mod tests {
         let v2 = signed(&g, 2, &[pk(&g2)]);
         apply(&dir, vec![entry(&id, &[v1, v2])]);
         // A fresh scanner (as after a restart) loads the rotated set.
-        let (diff, _) = RootsDir::new(&dir).scan().unwrap();
+        let (diff, _) = RootsDir::new(dir.as_path()).scan().unwrap();
         assert!(diff.errors.is_empty(), "{:?}", diff.errors);
         assert_eq!(diff.upsert, vec![(id, vec![pk(&g2)])]);
         // Other bytes that are not self-signed are refused, even if signed
         // by a key that once was trusted.
         let tampered = signed(&g, 2, &[pk(&g3)]);
         fs::write(roots_file(&dir, &id), format!("{}\n", rs_hex(&tampered))).unwrap();
-        let (diff, _) = RootsDir::new(&dir).scan().unwrap();
+        let (diff, _) = RootsDir::new(dir.as_path()).scan().unwrap();
         assert!(diff.upsert.is_empty());
         assert_eq!(diff.errors.len(), 1);
         fs::remove_dir_all(&dir).unwrap();
@@ -2061,16 +2096,16 @@ mod tests {
         apply(&dir, vec![entry(&id, &[v1.clone(), v2])]);
         // An older, self-signed set left on disk would roll the network back.
         fs::write(roots_file(&dir, &id), format!("{}\n", rs_hex(&v1))).unwrap();
-        let (diff, _) = RootsDir::new(&dir).scan().unwrap();
+        let (diff, _) = RootsDir::new(dir.as_path()).scan().unwrap();
         assert!(diff.upsert.is_empty());
         assert_eq!(diff.errors.len(), 1, "{:?}", diff.errors);
         // A corrupt pin refuses too.
         fs::write(pin_file(&dir, &id), "garbage\n").unwrap();
-        let (diff, _) = RootsDir::new(&dir).scan().unwrap();
+        let (diff, _) = RootsDir::new(dir.as_path()).scan().unwrap();
         assert!(diff.upsert.is_empty());
         // Without a pin, a self-signed set loads as before.
         fs::remove_file(pin_file(&dir, &id)).unwrap();
-        let (diff, _) = RootsDir::new(&dir).scan().unwrap();
+        let (diff, _) = RootsDir::new(dir.as_path()).scan().unwrap();
         assert_eq!(diff.upsert, vec![(id, vec![pk(&g)])]);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -2086,26 +2121,35 @@ mod tests {
         let id = network_id_from_ca(&pk(&g));
         let name = format!("{}.roots", hex16(&id));
         fs::create_dir_all(dir.join(PINS_DIR)).unwrap();
-        for link in [
-            dir.join(format!(".{name}.tmp")),
-            dir.join(&name),
-            dir.join(PINS_DIR).join(format!(".{}.tmp", hex16(&id))),
-            dir.join(PINS_DIR).join(hex16(&id)),
-        ] {
+        // Symlinks at the two names a write ends at: the roots file and
+        // the pin. (Temp names carry a fresh random suffix and are created
+        // with `create_new`, so no link can be placed there beforehand.)
+        let pin = dir.join(PINS_DIR).join(hex16(&id));
+        for link in [dir.join(&name), pin.clone()] {
             std::os::unix::fs::symlink(&victim, &link).unwrap();
         }
-        // The pin is a symlink to a non-pin file: corrupt, refused.
+        // A pin that is a symlink to a non-pin file reads as corrupt: the
+        // entry is refused, and nothing is written anywhere.
         assert!(apply(&dir, vec![entry(&id, &[signed(&g, 1, &[pk(&g)])])])
             .upserted
             .is_empty());
-        fs::remove_file(dir.join(PINS_DIR).join(hex16(&id))).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
+        // Without it, the write renames over the roots-file symlink: the
+        // link is replaced by a regular file, its target is untouched.
+        fs::remove_file(&pin).unwrap();
         let applied = apply(&dir, vec![entry(&id, &[signed(&g, 1, &[pk(&g)])])]);
         assert_eq!(applied.upserted.len(), 1);
         assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
-        assert!(fs::symlink_metadata(dir.join(&name))
-            .unwrap()
-            .file_type()
-            .is_file());
+        for written in [dir.join(&name), pin] {
+            assert!(
+                fs::symlink_metadata(&written)
+                    .unwrap()
+                    .file_type()
+                    .is_file(),
+                "{}",
+                written.display()
+            );
+        }
         fs::remove_dir_all(&dir).unwrap();
         fs::remove_dir_all(&outside).unwrap();
     }
@@ -2252,7 +2296,11 @@ mod tests {
         assert!(q.ends_with("&failed_more=1"), "{q}");
         assert_eq!(q.matches(',').count() + 1, MAX_REPORTED_FAILURES);
 
-        // Successive reports rotate through every failure, wrapping.
+        // Not yet answered: the same window again (#456).
+        assert_eq!(p.next_failed_query(), q);
+        // Each answered pull moves to the next window, in id order; the
+        // last window ends at the last id (1000 = 15 * 64 + 40), and the
+        // one after starts over from the first.
         let ids_of = |q: &str| -> Vec<String> {
             q.trim_start_matches("&failed=")
                 .trim_end_matches("&failed_more=1")
@@ -2260,23 +2308,19 @@ mod tests {
                 .map(str::to_string)
                 .collect()
         };
-        let mut seen: HashSet<String> = ids_of(&q).into_iter().collect();
+        let first = ids_of(&q);
+        let mut seen: Vec<String> = Vec::new();
         let rounds = 1_000usize.div_ceil(MAX_REPORTED_FAILURES);
-        for _ in 1..rounds {
-            seen.extend(ids_of(&p.next_failed_query()));
+        let mut last = Vec::new();
+        for _ in 0..rounds {
+            last = ids_of(&p.next_failed_query());
+            seen.extend(last.iter().cloned());
+            p.set_since(u64::MAX, Some(tag_of(u64::MAX)));
         }
-        assert_eq!(
-            seen.len(),
-            1_000,
-            "every failure reported within {rounds} pulls"
-        );
-        let wrapped = ids_of(&p.next_failed_query());
-        assert_eq!(wrapped.len(), MAX_REPORTED_FAILURES);
-        // 16 windows of 64 cover 1024 slots: the last one wrapped past the
-        // end, so the next starts at the 25th id (1024 - 1000 = 24).
-        let mut id24 = [0u8; 16];
-        id24[..4].copy_from_slice(&24u32.to_be_bytes());
-        assert_eq!(wrapped[0], hex16(&id24), "continues cyclically");
+        assert_eq!(seen.len(), 1_000, "every failure once per cycle");
+        assert!(seen.windows(2).all(|w| w[0] < w[1]), "ascending");
+        assert_eq!(last.len(), 1_000 % MAX_REPORTED_FAILURES);
+        assert_eq!(ids_of(&p.next_failed_query()), first, "a new cycle");
 
         // Back under the cap: one complete report.
         let keep: Vec<[u8; 16]> = p.failed.keys().copied().take(3).collect();

@@ -64,7 +64,8 @@ impl Default for Opts {
         Self {
             relay_key: Some(relay_signing_key()),
             grace: Duration::ZERO,
-            hold: yip_ctrl::relay_http::RELAY_LONG_POLL_TIMEOUT,
+            // Short: a relay with nothing assigned is held too (#456).
+            hold: Duration::from_millis(500),
             untrusted_backoff: yip_ctrl::relay_hub::UNTRUSTED_BACKOFF_MIN,
         }
     }
@@ -1352,19 +1353,29 @@ async fn relay_serving_a_mesh(
     assert_eq!(st, 201, "{body}");
     let mesh: CreateMeshResponse = serde_json::from_str(&body).unwrap();
     let token = create_relay(addr, "relay-a").await;
-    // A relay that has never pulled is not healthy enough for a slot.
-    let first = pull_ok(addr, &token, 0).await;
-    assert_eq!(first.manifest.relay_id, "relay-a");
+    // A relay that has never pulled is not healthy enough for a slot. With
+    // nothing assigned its pull is held (#456), but acknowledged at once.
+    let t = token.clone();
+    let mut first = Some(tokio::spawn(async move { pull_ok(addr, &t, 0).await }));
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
     let net = hex_encode(&yip_membership::network_id::network_id_from_ca(&ca_pk));
     let (st, body) = put_roots(addr, &mesh.mesh_id, &net, rootset_hex(&ca, 1)).await;
     assert_eq!(st, 200, "{body}");
     assert_eq!(body, r#"{"revision":1}"#);
 
-    // The roots change nudges the reconciler, which puts the network on the relay.
+    // The roots change nudges the reconciler, which puts the network on
+    // the relay, and wakes the held pull.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let m = pull_ok(addr, &token, 0).await;
+        let m = match first.take() {
+            Some(h) => tokio::time::timeout(Duration::from_secs(5), h)
+                .await
+                .expect("the held pull wakes when the network is placed")
+                .unwrap(),
+            None => pull_ok(addr, &token, 0).await,
+        };
+        assert_eq!(m.manifest.relay_id, "relay-a");
         if m.manifest.upserts.iter().any(|u| u.network_id == net) {
             return (token, mesh.mesh_id, net, ca, m);
         }
@@ -1470,7 +1481,15 @@ async fn relay_manifest_is_signed_by_the_logged_key() {
 
 #[tokio::test]
 async fn relay_long_poll_returns_early_on_change() {
-    let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
+    let c = start_ctrl_with(
+        std::path::Path::new(":memory:"),
+        Opts {
+            hold: yip_ctrl::relay_http::RELAY_LONG_POLL_TIMEOUT,
+            ..Opts::default()
+        },
+    )
+    .await;
+    let (addr, shutdown) = (c.addr, c.shutdown);
     let (token, mesh, net, ca, signed) = relay_serving_a_mesh(addr).await;
     let rev = signed.manifest.rev;
     assert!(rev >= 1);
@@ -1828,12 +1847,35 @@ async fn relay_pull_from_an_unissued_revision_is_not_an_ack() {
 
 // ── Restore-safe pulls: per-revision tags (#386) ─────────────────────────
 
+/// A test directory, removed when dropped, so a failing test leaves
+/// nothing behind either (#456).
+struct TestDir(std::path::PathBuf);
+
+impl std::ops::Deref for TestDir {
+    type Target = std::path::PathBuf;
+    fn deref(&self) -> &std::path::PathBuf {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TestDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A fresh directory for a test's database files.
-fn db_dir(name: &str) -> std::path::PathBuf {
+fn db_dir(name: &str) -> TestDir {
     let dir = std::env::temp_dir().join(format!("yip-ctrl-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    TestDir(dir)
 }
 
 /// `GET /v1/relays/roots?<query>` as `token`'s relay.
@@ -2092,4 +2134,27 @@ async fn a_snapshot_page_is_asked_for_by_cursor() {
         assert_eq!(st, 400, "{q}: {body}");
     }
     let _ = shutdown.send(true);
+}
+
+#[tokio::test]
+async fn a_relay_with_nothing_assigned_is_held_until_something_is() {
+    // #456: rev 0 and `since=0` is up to date: the pull is held, and
+    // returns early once the relay gets its first network.
+    let dir = db_dir("idle");
+    let db = dir.join("ctrl.db");
+    let c = start_ctrl_with(
+        &db,
+        Opts {
+            hold: Duration::from_millis(400),
+            ..Opts::default()
+        },
+    )
+    .await;
+    let token = create_relay(c.addr, "relay-a").await;
+    let started = tokio::time::Instant::now();
+    let m = pull_query(c.addr, &token, "since=0").await;
+    assert!(started.elapsed() >= Duration::from_millis(350), "held");
+    assert_eq!(m.manifest.rev, 0);
+    let _ = c.shutdown.send(true);
+    let _ = std::fs::remove_dir_all(dir);
 }
