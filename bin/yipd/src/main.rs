@@ -38,6 +38,7 @@ fn print_daemon_usage() {
     println!();
     println!("Options:");
     println!("  -c, --control <SOCKET>  UNIX domain control socket path");
+    println!("      --cert <PATH>       Node certificate file, overriding the config's cert= (renewals are saved there)");
     println!("      --kem <ALGO>        Post-quantum KEM algorithm: mlkem768, mlkem1024, mlkem512 (default: mlkem768)");
     println!("      --mtu <BYTES>       TUN device MTU (576-65535, default: 1400)");
     println!("      --metrics-listen <ADDR> Prometheus/OTEL HTTP metrics listen address (e.g. 127.0.0.1:9184)");
@@ -1139,6 +1140,7 @@ fn print_cert_status(
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct DaemonOverrides {
     pub control: Option<std::path::PathBuf>,
+    pub cert: Option<std::path::PathBuf>,
     pub kem: Option<yip_crypto::PqKemAlgorithm>,
     pub mtu: Option<u32>,
     pub metrics_listen: Option<std::net::SocketAddr>,
@@ -1163,6 +1165,14 @@ pub(crate) fn parse_daemon_flags(
                 )
             })?;
             overrides.control = Some(std::path::PathBuf::from(cpath));
+        } else if arg == "--cert" {
+            let cpath = args.next().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--cert requires a certificate file path argument",
+                )
+            })?;
+            overrides.cert = Some(std::path::PathBuf::from(cpath));
         } else if arg == "--kem" {
             let kstr = args.next().ok_or_else(|| {
                 std::io::Error::new(
@@ -1497,7 +1507,10 @@ fn main() -> std::io::Result<()> {
             let overrides = parse_daemon_flags(&mut args)?;
 
             let text = std::fs::read_to_string(path)?;
-            let mut config = Config::parse(&text)?;
+            let mut config =
+                Config::parse_with_cert(&text, overrides.cert.as_deref(), &mut |notice| {
+                    eprintln!("yipd: {notice}")
+                })?;
             config.config_path = Some(std::path::PathBuf::from(path));
             if let Some(sock_path) = overrides.control {
                 config.control_socket = Some(sock_path);
@@ -2291,6 +2304,20 @@ mod tests {
 
         let invalid_addr = vec!["--metrics-listen".to_string(), "not-an-ip-addr".to_string()];
         assert!(parse_daemon_flags(&mut invalid_addr.into_iter()).is_err());
+    }
+
+    #[test]
+    fn test_parse_daemon_flags_cert() {
+        let args = vec!["--cert".to_string(), "/var/lib/yip/node.cert".to_string()];
+        let o = parse_daemon_flags(&mut args.into_iter()).unwrap();
+        assert_eq!(o.cert, Some("/var/lib/yip/node.cert".into()));
+
+        let none = parse_daemon_flags(&mut Vec::<String>::new().into_iter()).unwrap();
+        assert_eq!(none.cert, None);
+
+        let missing = vec!["--cert".to_string()];
+        let err = parse_daemon_flags(&mut missing.into_iter()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[test]
