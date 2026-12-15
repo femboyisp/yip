@@ -652,6 +652,9 @@ pub struct PeerManager {
     /// The `rendezvous_secondary` this node started with (shard 0 only): a
     /// reload that changes it is reported as needing a restart.
     configured_secondary: Option<crate::config::Rendezvous>,
+    /// The command line's `--cert`, which `reload` applies again to the
+    /// config it re-reads; `None` without the flag.
+    cert_override: Option<std::path::PathBuf>,
     /// Dynamic Reed-Solomon FEC runtime configuration (#181).
     pub fec_config: crate::control::FecConfig,
     /// Live DAITA traffic defense counters and telemetry (#182).
@@ -922,6 +925,7 @@ impl PeerManager {
             cert_renewal: cert_renewal::CertRenewal::default(),
             cert_path: None,
             configured_secondary: None,
+            cert_override: None,
             fec_config: crate::control::FecConfig::default(),
             daita_stats: DaitaStats::default(),
             split_tunnel: crate::control::SplitTunnelState::default(),
@@ -2154,6 +2158,11 @@ impl PeerManager {
         self.configured_secondary = secondary;
     }
 
+    /// Sets the `--cert` file that overrides the config's `cert=` on reload.
+    pub fn set_cert_override(&mut self, path: Option<std::path::PathBuf>) {
+        self.cert_override = path;
+    }
+
     /// Sets the `cert=` file a renewed certificate is saved to.
     pub fn set_cert_path(&mut self, path: Option<std::path::PathBuf>) {
         self.cert_path = path;
@@ -3228,8 +3237,12 @@ impl PeerManager {
 
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("failed to read config file {}: {e}", path.display()))?;
-        let new_config = crate::config::Config::parse(&text)
-            .map_err(|e| format!("failed to parse config file: {e}"))?;
+        let new_config = crate::config::Config::parse_with_cert(
+            &text,
+            self.cert_override.as_deref(),
+            &mut |_| {},
+        )
+        .map_err(|e| format!("failed to parse config file: {e}"))?;
 
         if new_config.local_public != self.local_pub {
             return Err(
