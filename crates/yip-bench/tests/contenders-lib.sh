@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # contenders-lib.sh — Shared contender definitions, topology, and lifecycles
-# for the YIP benchmark suite (run-iperf-compare.sh and run-scp-compare.sh).
+# for the YIP benchmark suite (run-iperf-compare.sh, run-scp-compare.sh and
+# run-chaos-compare.sh).
 #
 # Supported Contenders (10):
 #   1. yip          — Multi-queue TUN, post-quantum ML-KEM-768/X25519, ChaCha20-Poly1305, zero-copy sharding
@@ -16,7 +17,7 @@
 #  11. openziti     — Zero-trust overlay mesh (OpenZiti controller/router + ziti-edge-tunnel)
 #  12. netmaker     — WireGuard-based mesh with centralized REST/MQTT control plane (netmaker + netclient)
 #
-# Sourced by run-iperf-compare.sh and run-scp-compare.sh.
+# Sourced by run-iperf-compare.sh, run-scp-compare.sh and run-chaos-compare.sh.
 set -euo pipefail
 
 TMPDIR_TEST="${TMPDIR_TEST:-$(mktemp -d /dev/shm/yip-bench.XXXXXX 2>/dev/null || mktemp -d /tmp/yip-bench.XXXXXX)}"
@@ -38,6 +39,11 @@ TUN_YA_IP="${TUN_YA_IP:-10.11.0.1}"; TUN_YB_IP="${TUN_YB_IP:-10.11.0.2}"
 TUN_YA_IP6="${TUN_YA_IP6:-fd00:11::1}"; TUN_YB_IP6="${TUN_YB_IP6:-fd00:11::2}"
 YPORT_A="443"; YPORT_B="443"; YIP_TUN_DEV="yip0"; YIP_MTU="${YIP_MTU:-1420}"; YIP_SHARDS="${YIP_SHARDS:-auto}"
 PID_YA=""; PID_YB=""
+# Opt-in: YIP_CONTROL_SOCKETS=true gives each daemon its own control socket
+# (YIP_CTL_A / YIP_CTL_B) so a script can read `yipd metrics` from it. Off by
+# default, so the daemons run exactly as before.
+YIP_CONTROL_SOCKETS="${YIP_CONTROL_SOCKETS:-false}"
+YIP_CTL_A="$TMPDIR_TEST/yipA.sock"; YIP_CTL_B="$TMPDIR_TEST/yipB.sock"
 
 # ── 2. WireGuard (Kernel) ─────────────────────────────────────────────────────
 NS_WA="${NS_WA:-ipfWA}"; NS_WB="${NS_WB:-ipfWB}"; VWA="${VWA:-ipfvWA}"; VWB="${VWB:-ipfvWB}"
@@ -476,6 +482,11 @@ initiate=true
 shards=${YIP_SHARDS}
 EOF
 
+    if [ "$YIP_CONTROL_SOCKETS" = "true" ]; then
+        echo "control_socket=${YIP_CTL_A}" >> "$CFG_A"
+        echo "control_socket=${YIP_CTL_B}" >> "$CFG_B"
+    fi
+
     make_pair "$NS_YA" "$NS_YB" "$VYA" "$VYB" "$VYA_IP" "$VYB_IP"
 
     LOG_A="$TMPDIR_TEST/yipA.log"
@@ -528,7 +539,7 @@ stop_yip() {
     reap_pids "$PID_YA" "$PID_YB"
     PID_YA=""; PID_YB=""
     clean_netns "$NS_YA" "$NS_YB"
-    rm -f "$TMPDIR_TEST/yipA.conf" "$TMPDIR_TEST/yipB.conf" "$TMPDIR_TEST/yipA.log" "$TMPDIR_TEST/yipB.log" 2>/dev/null || true
+    rm -f "$TMPDIR_TEST/yipA.conf" "$TMPDIR_TEST/yipB.conf" "$TMPDIR_TEST/yipA.log" "$TMPDIR_TEST/yipB.log" "$YIP_CTL_A" "$YIP_CTL_B" 2>/dev/null || true
 }
 
 # ── 2. WireGuard ──────────────────────────────────────────────────────────────

@@ -5,6 +5,7 @@ self:
   config,
   lib,
   pkgs,
+  utils,
   ...
 }:
 
@@ -35,6 +36,25 @@ in
         Path to the yipd config. It holds the node's private key, so keep it out
         of the Nix store: point at a file managed outside Nix (or by a secrets
         tool). The package ships an example at share/yip/example.config.
+      '';
+    };
+
+    certFile = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "/var/lib/yip/node.cert";
+      description = ''
+        File holding this node's certificate, passed to yipd as `--cert`, which
+        overrides the config's `cert=`. A node that renews its certificate
+        online saves each renewal over this file, so it must be writable:
+        `/var/lib/yip` (the unit's `StateDirectory`) is, while a file from
+        `environment.etc` is a link into the read-only Nix store, where every
+        save fails and a restart loads the old certificate. Put the first
+        certificate there once (`yip-ca enroll --out /var/lib/yip/node.cert`).
+        The file must exist when yipd starts. With a coordination service
+        (`control_url=` in the config), `--cert` wins over a certificate saved
+        by enrolment, so put the certificate there first. With `null` (the default) the
+        config's `cert=` is used unchanged.
       '';
     };
 
@@ -84,7 +104,16 @@ in
         wantedBy = [ "multi-user.target" ];
         serviceConfig = {
           Type = "simple";
-          ExecStart = "${lib.getExe' cfg.package "yipd"} ${cfg.configFile}";
+          ExecStart = utils.escapeSystemdExecArgs (
+            [
+              (lib.getExe' cfg.package "yipd")
+              cfg.configFile
+            ]
+            ++ lib.optionals (cfg.certFile != null) [
+              "--cert"
+              cfg.certFile
+            ]
+          );
           Restart = "always";
           RestartSec = "3s";
 
@@ -123,6 +152,10 @@ in
           # ProtectSystem = "strict" leaves /etc/yip read-only; yipd saves a
           # renewed certificate over its cert= file there.
           ReadWritePaths = [ "/etc/yip" ];
+          # /var/lib/yip, writable: the place for a renewing node's certFile
+          # when /etc/yip comes from environment.etc (read-only store links).
+          StateDirectory = "yip";
+          StateDirectoryMode = "0700";
         };
       };
     })
