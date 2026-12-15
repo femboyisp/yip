@@ -60,6 +60,9 @@ chmod 777 "$TMPDIR_TEST"
 # Source unified contender definitions, topology, and lifecycles
 # shellcheck source=./contenders-lib.sh
 source "$SCRIPT_DIR/contenders-lib.sh"
+# Shared ping / iperf3 / sshd helpers (start_sshd, stop_sshd).
+# shellcheck source=./measure-lib.sh
+source "$SCRIPT_DIR/measure-lib.sh"
 
 # ── cleanup ───────────────────────────────────────────────────────────────────
 cleanup() {
@@ -85,62 +88,7 @@ trap cleanup EXIT INT TERM HUP
 # Pre-sweep: clean any leftover namespaces or orphaned processes from previous runs
 clean_netns "${ALL_NETNS_LIST[@]}"
 
-echo "[ssh] generating host and client keys"
-ssh-keygen -t ed25519 -f "$TMPDIR_TEST/host" -N '' -q
-ssh-keygen -t ed25519 -f "$TMPDIR_TEST/client" -N '' -q
-cat "$TMPDIR_TEST/client.pub" > "$TMPDIR_TEST/authkeys"
-chmod 600 "$TMPDIR_TEST/authkeys" "$TMPDIR_TEST/host"
-
-# ── Helper: sshd lifecycle ────────────────────────────────────────────────────
-start_sshd() {
-    local ns="$1"
-    local pidfile="$2"
-    local logfile="$3"
-    rm -f "$pidfile"
-    mkdir -p /run/sshd && chmod 0755 /run/sshd
-    local rc=0
-    ip netns exec "$ns" /usr/sbin/sshd -p "$SSH_PORT" -h "$TMPDIR_TEST/host" \
-        -o "PidFile=$pidfile" \
-        -o "AuthorizedKeysFile=$TMPDIR_TEST/authkeys" \
-        -o "UsePAM=no" \
-        -o "PasswordAuthentication=no" \
-        -o "StrictModes=no" \
-        -o "PermitRootLogin=yes" \
-        -E "$logfile" || rc=$?
-    if [ "$rc" -ne 0 ]; then
-        echo "[error] sshd failed to start in netns $ns (exit $rc)" >&2
-        [ -s "$logfile" ] && cat "$logfile" >&2
-        return "$rc"
-    fi
-    local wait=0
-    while [ ! -f "$pidfile" ] && [ "$wait" -lt 50 ]; do
-        sleep 0.1
-        wait=$((wait + 1))
-    done
-    if [ ! -f "$pidfile" ]; then
-        echo "[error] sshd failed to create pidfile within 5s" >&2
-        return 1
-    fi
-}
-
-stop_sshd() {
-    local pidfile="$1"
-    if [ -f "$pidfile" ]; then
-        local pid
-        pid="$(cat "$pidfile" 2>/dev/null || true)"
-        if [ -n "$pid" ]; then
-            pkill -P "$pid" 2>/dev/null || true
-            kill "$pid" 2>/dev/null || true
-            for _ in $(seq 1 10); do
-                kill -0 "$pid" 2>/dev/null || break
-                sleep 0.05
-            done
-            kill -9 "$pid" 2>/dev/null || true
-            pkill -9 -P "$pid" 2>/dev/null || true
-        fi
-        rm -f "$pidfile"
-    fi
-}
+gen_ssh_keys
 
 # ── Benchmark execution loop ──────────────────────────────────────────────────
 declare -A RESULT_TIME
@@ -198,13 +146,7 @@ for CONTENDER in $CONTENDERS; do
             echo "[$CONTENDER_CANONICAL] transferring ${SIZE_MB}MB via scp (timeout: ${TIMEOUT_SEC}s)..."
             t_start=$(date +%s.%N)
             transfer_ok=0
-            if ip netns exec "$CLI_NS" timeout "$TIMEOUT_SEC" scp -q -P "$SSH_PORT" \
-                -i "$TMPDIR_TEST/client" \
-                -o BatchMode=yes \
-                -o StrictHostKeyChecking=no \
-                -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=10 \
-                "$PAYLOAD" "root@${SRV_IP}:${REMOTE_DEST}"; then
+            if scp_copy "$CLI_NS" "$SRV_IP" "$PAYLOAD" "$REMOTE_DEST" "$TIMEOUT_SEC"; then
                 transfer_ok=1
             fi
             t_end=$(date +%s.%N)

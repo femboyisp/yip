@@ -14,6 +14,11 @@ All notable changes to this project are documented here, following
   - Fixed a `tokio::select!` cancel-safety bug in `yip-ca serve`'s signer connection loop by splitting read and write halves.
 
 ### Added
+- **Chaos Degradation Benchmark (`crates/yip-bench`, CI, #278).**
+  - `tests/run-chaos-compare.sh` sweeps named `tc netem`/`tbf` profiles (normal and Pareto jitter, reordering, duplication, corruption, a 50 Mbit/s token bucket, and LTE, Starlink, lossy-WiFi and congested-metro presets) over yip and WireGuard, or any contender via `CONTENDERS`. Per profile it flushes TCP metrics and runs a short warm-up, then ping, `iperf3 -P 1/4/8` (median of `REPEATS` runs, default 1) and an scp copy, and records per run the daemons' CPU, RSS and peak RSS and yipd's FEC/ARQ counter deltas, in Markdown and JSON.
+  - It fails only if yip doesn't start or its metrics can't be read, a contender named in `CONTENDERS` doesn't start, tc rejects a profile, yip's scp copy times out, or a copy arrives corrupted. Throughput is reported, not asserted.
+  - The new `chaos-benchmark` workflow runs it weekly, on pull requests that touch it, and on demand, and uploads the results. It is not a required check.
+  - The ping, iperf3 TCP and sshd/scp helpers moved from `run-iperf-compare.sh` and `run-scp-compare.sh` into `tests/measure-lib.sh`, which all three scripts source. `contenders-lib.sh` gives each yipd its own control socket when `YIP_CONTROL_SOCKETS=true`.
 - **Self-Hosted Coordination Service (`bin/yip-ctrl`, `crates/yip-proto`, `bin/yipd`, #370).**
   - New `bin/yip-ctrl` binary backed by a single-writer SQLite WAL store (`meshes`, `nodes`, `ip_leases`, `tickets`, `peer_visibility`, `revision_log`) and separate in-memory presence/heartbeats + `YipSig` Ed25519 request authentication with replay protection.
   - Monotonically revisioned, resumable per-node delta sync over HTTP/1.1 chunked NDJSON (`GET /v1/meshes/{id}/sync?since=<rev>`) with per-node peer-visibility filtering and dual-stack overlay IPAM (IPv4 `/32` pools + cryptographic or pooled IPv6 `/128`).
