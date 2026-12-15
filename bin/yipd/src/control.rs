@@ -382,16 +382,11 @@ impl ControlHandle {
     ) -> std::io::Result<Self> {
         use std::os::unix::fs::PermissionsExt;
         let path = path.as_ref().to_path_buf();
-        if path.exists() {
-            let _ = std::fs::remove_file(&path);
-        }
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
 
-        // Bind owner-only, so the socket is never open wider than its final
-        // mode, even for a moment before the chmod below.
-        let listener = yip_io::with_umask(0o177, || UnixListener::bind(&path))?;
+        let listener = bind_private(&path)?;
         listener.set_nonblocking(false)?;
         // What was bound, so nothing put in its place (a symlink, another
         // file) is chowned or chmodded below.
@@ -498,6 +493,93 @@ impl Drop for ControlHandle {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.socket_path);
     }
+}
+
+/// Bind a Unix socket at `path` that is owner-only (0600) from the moment it
+/// appears there, without touching the process umask (which other threads
+/// share). It is bound inside a fresh 0700 directory next to `path`, so no
+/// other user can reach it while it still has its default mode, then
+/// chmodded and renamed into place; the rename is atomic.
+fn bind_private(path: &Path) -> std::io::Result<UnixListener> {
+    use std::os::unix::fs::FileTypeExt;
+    // Only a stale socket may be replaced: never a file, a symlink (even a
+    // dangling one) or a directory somebody put there.
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(path)?,
+        Ok(_) => {
+            return Err(std::io::Error::other(format!(
+                "control socket path {} exists and is not a socket; not replacing it",
+                path.display()
+            )))
+        }
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e);
+            }
+        }
+    }
+    bind_via_private_dir(path, &mut random_dir_name)
+}
+
+/// A fresh name for the temporary directory: `.yc` and 64 random bits.
+fn random_dir_name() -> std::io::Result<String> {
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).map_err(|e| std::io::Error::other(format!("os rng: {e}")))?;
+    Ok(format!(".yc{:016x}", u64::from_le_bytes(rnd)))
+}
+
+/// The bind itself, see [`bind_private`]: the temporary directory is
+/// `.yc` and 16 hex digits, the socket in it `s`.
+fn bind_via_private_dir(
+    path: &Path,
+    next_name: &mut dyn FnMut() -> std::io::Result<String>,
+) -> std::io::Result<UnixListener> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    /// `sun_path` is 108 bytes, with the terminating NUL.
+    const SUN_PATH_MAX: usize = 107;
+    // Empty for a bare file name, which joins to a relative path.
+    let parent = path.parent().unwrap_or(Path::new(""));
+    if path.file_name().is_none() {
+        return Err(std::io::Error::other(format!(
+            "control socket path {} has no file name",
+            path.display()
+        )));
+    }
+    let mut created = None;
+    for _ in 0..8 {
+        let dir = parent.join(next_name()?);
+        let tmp = dir.join("s");
+        if tmp.as_os_str().as_bytes().len() > SUN_PATH_MAX {
+            return Err(std::io::Error::other(format!(
+                "control socket path too long (temporary bind path {} is {} bytes, limit {SUN_PATH_MAX})",
+                tmp.display(),
+                tmp.as_os_str().as_bytes().len()
+            )));
+        }
+        // The mode is subject to the umask, which only ever removes bits,
+        // so set it outright afterwards.
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                created = Some((dir, tmp));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (dir, tmp) = created.ok_or_else(|| {
+        std::io::Error::other("could not create a private directory for the control socket")
+    })?;
+    let result = (|| {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        let listener = UnixListener::bind(&tmp)?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&tmp, path)?;
+        Ok(listener)
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
 }
 
 /// The device and inode of the socket at `path`, without following a
@@ -3923,6 +4005,185 @@ mod tests {
             let err = frame.write_to(&mut Full).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
         }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("yip-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn no_temp_dirs(dir: &Path) -> bool {
+        !std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().starts_with(".yc"))
+    }
+
+    #[test]
+    fn bind_private_replaces_a_stale_socket_only() {
+        let dir = scratch("bp-stale");
+        let sock = dir.join("ctl");
+        drop(bind_private(&sock).unwrap());
+        // The first listener is gone but its socket file stays: stale.
+        assert!(bind_private(&sock).is_ok(), "stale socket replaced");
+
+        let file = dir.join("file");
+        std::fs::write(&file, b"keep").unwrap();
+        let err = bind_private(&file).unwrap_err().to_string();
+        assert!(
+            err.contains("file") && err.contains("not a socket"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(dir.join("nowhere"), &link).unwrap();
+        assert!(bind_private(&link).is_err(), "dangling symlink refused");
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+        assert!(!dir.join("nowhere").exists());
+
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(bind_private(&sub).is_err(), "directory refused");
+        assert!(no_temp_dirs(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_private_names_are_random_and_a_long_path_is_refused() {
+        let dir = scratch("bp-long");
+        let long = dir.join("x".repeat(90)).join("ctl");
+        std::fs::create_dir_all(long.parent().unwrap()).unwrap();
+        let err = bind_private(&long).unwrap_err().to_string();
+        assert!(
+            err.contains("too long") && err.contains("limit 107"),
+            "{err}"
+        );
+        assert!(no_temp_dirs(long.parent().unwrap()));
+        let err = bind_private(Path::new("/")).unwrap_err().to_string();
+        assert!(err.contains('/'), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A temporary path of exactly 107 bytes binds; one more is refused.
+    #[test]
+    fn bind_private_accepts_the_longest_socket_path_that_fits() {
+        let dir = scratch("bp-edge");
+        // tmp = parent + "/" + ".yc" + 16 hex + "/s" = parent + 22 bytes.
+        let base = dir.as_os_str().len();
+        let pad = |total: usize| dir.join("p".repeat(total - base - 1));
+        let ok = pad(107 - 22);
+        std::fs::create_dir(&ok).unwrap();
+        assert!(bind_private(&ok.join("ctl")).is_ok());
+        let over = pad(107 - 22 + 1);
+        std::fs::create_dir(&over).unwrap();
+        let err = bind_private(&over.join("ctl")).unwrap_err().to_string();
+        assert!(err.contains("too long"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A name that is taken is retried; any other failure stops at once.
+    #[test]
+    fn bind_private_retries_only_a_taken_directory_name() {
+        let dir = scratch("bp-retry");
+        std::fs::create_dir(dir.join(".ycfirst")).unwrap();
+        let mut names = vec![".ycsecond".to_string(), ".ycfirst".to_string()];
+        let l = bind_via_private_dir(&dir.join("ctl"), &mut || Ok(names.pop().unwrap()));
+        assert!(l.is_ok(), "{:?}", l.err());
+        assert!(names.is_empty());
+
+        let mut calls = 0;
+        let missing = dir.join("no-such-dir").join("ctl");
+        let err = bind_via_private_dir(&missing, &mut || {
+            calls += 1;
+            Ok(format!(".ycx{calls}"))
+        });
+        assert_eq!(err.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(calls, 1, "no retry on another error");
+
+        // A bare file name works too: its parent is the empty path.
+        let mut n = 0;
+        let rel = bind_via_private_dir(Path::new("yip-bp-rel.sock"), &mut || {
+            n += 1;
+            Ok(format!(".ycrel{n}"))
+        });
+        let _ = std::fs::remove_file("yip-bp-rel.sock");
+        assert!(rel.is_ok(), "{:?}", rel.err());
+
+        // A parent that is a file is an error, not a missing socket.
+        let f = dir.join("f");
+        std::fs::write(&f, b"x").unwrap();
+        assert!(bind_private(&f.join("ctl")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bind that fails after the temporary directory exists removes it.
+    #[test]
+    fn a_failed_bind_leaves_no_temp_dir() {
+        let dir = scratch("bp-fail");
+        let target = dir.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("occupied"), b"x").unwrap();
+        // The socket cannot be renamed over a non-empty directory.
+        assert!(bind_via_private_dir(&target, &mut random_dir_name).is_err());
+        assert!(no_temp_dirs(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Binding the control socket leaves the process umask alone, so files
+    /// and directories other threads create at the same time keep their
+    /// mode, and the socket is owner-only.
+    #[test]
+    fn bind_private_leaves_the_umask_alone_and_the_socket_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("yip-bindpriv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let baseline = dir.join("baseline");
+        std::fs::create_dir(&baseline).unwrap();
+        let want = mode(&baseline);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let maker = {
+            let (dir, stop) = (dir.clone(), stop.clone());
+            thread::spawn(move || {
+                let mut bad = Vec::new();
+                let mut n = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    let d = dir.join(format!("made-{n}"));
+                    n += 1;
+                    std::fs::create_dir(&d).unwrap();
+                    let m = mode(&d);
+                    if m != want {
+                        bad.push(m);
+                    }
+                }
+                (n, bad)
+            })
+        };
+        for i in 0..200 {
+            let sock = dir.join(format!("ctl-{i}"));
+            let l = bind_private(&sock).unwrap();
+            assert_eq!(mode(&sock), 0o600);
+            drop(l);
+        }
+        stop.store(true, Ordering::Relaxed);
+        let (n, bad) = maker.join().unwrap();
+        assert!(n > 0);
+        assert!(
+            bad.is_empty(),
+            "{} of {n} directories lost permission bits",
+            bad.len()
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".yc"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp dir left behind");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Only the bound socket itself is set up: not a symlink to it, not a
