@@ -6112,10 +6112,6 @@ fn a_renewed_cert_is_installed_only_if_it_is_this_nodes_and_verifies() {
     );
     let dir = std::env::temp_dir().join(format!("yipd-install-cert-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    // Another test may hold a strict umask while this runs (control socket
-    // binds use `yip_io::with_umask`); give the directory its mode outright.
-    #[cfg(unix)]
-    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     let path = dir.join("node.cert");
     pm.set_cert_path(Some(path.clone()));
     assert_eq!(
