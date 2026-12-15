@@ -395,6 +395,14 @@ exclude_re = [
     # Equivalent: at most MAX_RELAYS (2) slots, so `i < 8` and `i <= 8` agree.
     "bin/yipd/src/relay_set\\.rs:.*replace < with <= in RelaySet::(due_self_lookups|pick)",
     "bin/yipd/src/peer_manager/mod\\.rs:.*replace < with <= in PeerManager::relay_peer_pass",
+    # 53. `run_cli_top` only hands `top` the control socket, stdout and a
+    #     pause that sleeps and always goes on, so it returns only on a write
+    #     error and no test can wait for it. `top` itself is tested (#437).
+    #     `print_cli_usage -> ()` in main.rs: like `print_daemon_usage` (52), it
+    #     only puts yipctl's --help, which `write_cli_usage` writes and is
+    #     tested, on stdout for `main`.
+    "bin/yipd/src/control\\.rs:.*replace run_cli_top -> Result<\\(\\), String> with ",
+    "bin/yipd/src/main\\.rs:.*replace print_cli_usage with \\(\\)",
 ]
 
 skip_calls = ["reserve"]
