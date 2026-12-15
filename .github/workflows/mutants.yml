@@ -58,6 +58,12 @@ jobs:
         run: |
           command -v cargo-mutants >/dev/null 2>&1 || cargo install cargo-mutants --locked
           command -v cargo-nextest >/dev/null 2>&1 || cargo install cargo-nextest --locked
+      # Only tests that run the mutated code in process kill its mutants. A
+      # test that starts the yipd binary (CARGO_BIN_EXE_yipd) runs one without
+      # the mutant. So CLI code in bin/yipd/src/main.rs takes an injected
+      # query and out/err writers, and is unit-tested in main.rs: see
+      # `client_subcommand` and `cert_renew`, and "Tests are part of the
+      # change" in CONTRIBUTING.md (#437).
       - name: Diff-scoped mutation test on PR
         if: github.event_name == 'pull_request'
         run: |

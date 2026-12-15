@@ -338,17 +338,8 @@ fn print_cli_usage(subcmd: &str) {
     }
 }
 
-/// `yipd cert renew`: starts a renewal and follows it to its end.
-fn run_cert_renew(socket: &std::path::Path, json: bool) -> std::io::Result<()> {
-    cert_renew(
-        &mut |cmd| control::client_query(socket, cmd),
-        json,
-        std::time::Duration::from_millis(250),
-        CLI_RENEW_WAIT,
-        &mut std::io::stdout(),
-        &mut std::io::stderr(),
-    )
-}
+/// How often `yipd cert renew` polls `cert status` while a renewal runs.
+const CLI_RENEW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How long `yipd cert renew` follows a renewal: the daemon's own limit
 /// (`RENEWAL_TIMEOUT`, 30 s) and a little for the result to reach
@@ -470,9 +461,34 @@ fn cert_renew(
     }
 }
 
-fn run_client_subcommand(
+/// A CLI subcommand against the real control socket, printing to the
+/// terminal.
+fn run_client_subcommand(subcmd: &str, args: impl Iterator<Item = String>) -> std::io::Result<()> {
+    client_subcommand(
+        subcmd,
+        args,
+        &mut control::client_query,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
+}
+
+/// The daemon behind a socket path: [`control::client_query`] in
+/// production, a script in tests.
+type SocketQuery<'a> = dyn FnMut(&std::path::Path, control::ControlCmd) -> Result<control::ControlResponse, String>
+    + 'a;
+
+/// What `run_client_subcommand` does, with the daemon behind `query` and
+/// output to `out` and `err`, so it can be tested in process (cargo-mutants
+/// does not see a binary started by a test). The `peer`, `cert` and `fec`
+/// subcommands go through `query`, `out` and `err`; the others still open
+/// the socket and print themselves (#437).
+fn client_subcommand(
     subcmd: &str,
     mut args: impl Iterator<Item = String>,
+    query: &mut SocketQuery<'_>,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
 ) -> std::io::Result<()> {
     let mut control_path = None;
     let mut json = false;
@@ -788,6 +804,7 @@ fn run_client_subcommand(
     }
 
     let socket = control::resolve_control_socket(control_path.as_deref());
+    let mut ask = |cmd| query(&socket, cmd);
 
     match subcmd {
         "status" => control::run_cli_status(&socket, json).map_err(std::io::Error::other),
@@ -810,7 +827,10 @@ fn run_client_subcommand(
             match positional[0].as_str() {
                 "add" => {
                     if positional.len() < 2 {
-                        eprintln!("Usage: yipctl peer add <PUBLIC_KEY> [ENDPOINT] [TRANSPORT]");
+                        writeln!(
+                            err,
+                            "Usage: yipctl peer add <PUBLIC_KEY> [ENDPOINT] [TRANSPORT]"
+                        )?;
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
                             "missing public key",
@@ -819,54 +839,43 @@ fn run_client_subcommand(
                     let pk = &positional[1];
                     let ep = positional.get(2).map(|s| s.as_str());
                     let tr = positional.get(3).map(|s| s.as_str());
-                    control::run_cli_peer_add(&socket, pk, ep, tr, alias.as_deref())
+                    control::peer_add(&mut ask, pk, ep, tr, alias.as_deref(), out)
                         .map_err(std::io::Error::other)
                 }
                 "rm" => {
                     if positional.len() < 2 {
-                        eprintln!("Usage: yipctl peer rm <PUBLIC_KEY>");
+                        writeln!(err, "Usage: yipctl peer rm <PUBLIC_KEY>")?;
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
                             "missing public key",
                         ));
                     }
-                    control::client_query(
-                        &socket,
-                        control::ControlCmd::RemovePeer {
-                            public_key: positional[1].clone(),
-                        },
-                    )
-                    .map(|resp| {
-                        if let control::ControlResponse::Ack { message, .. } = resp {
-                            println!("\x1b[1;32m✓\x1b[0m {message}");
-                        }
+                    let resp = ask(control::ControlCmd::RemovePeer {
+                        public_key: positional[1].clone(),
                     })
-                    .map_err(std::io::Error::other)
+                    .map_err(std::io::Error::other)?;
+                    print_ack(&resp, out)
                 }
                 "set-transport" => {
                     if positional.len() < 3 {
-                        eprintln!("Usage: yipctl peer set-transport <PUBLIC_KEY> <TRANSPORT>");
+                        writeln!(
+                            err,
+                            "Usage: yipctl peer set-transport <PUBLIC_KEY> <TRANSPORT>"
+                        )?;
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
                             "missing parameters",
                         ));
                     }
-                    control::client_query(
-                        &socket,
-                        control::ControlCmd::SetTransport {
-                            public_key: positional[1].clone(),
-                            transport: positional[2..].join(" "),
-                        },
-                    )
-                    .map(|resp| {
-                        if let control::ControlResponse::Ack { message, .. } = resp {
-                            println!("\x1b[1;32m✓\x1b[0m {message}");
-                        }
+                    let resp = ask(control::ControlCmd::SetTransport {
+                        public_key: positional[1].clone(),
+                        transport: positional[2..].join(" "),
                     })
-                    .map_err(std::io::Error::other)
+                    .map_err(std::io::Error::other)?;
+                    print_ack(&resp, out)
                 }
                 other => {
-                    eprintln!("Unknown peer action: {other}");
+                    writeln!(err, "Unknown peer action: {other}")?;
                     Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         "unknown peer action",
@@ -911,66 +920,18 @@ fn run_client_subcommand(
         }
         "cert" => {
             if positional.is_empty() {
-                println!("Usage: yipd cert <status|renew>");
+                writeln!(out, "Usage: yipd cert <status|renew>")?;
                 return Ok(());
             }
             match positional[0].as_str() {
                 "status" => {
-                    let resp = control::client_query(&socket, control::ControlCmd::CertStatus)
-                        .map_err(std::io::Error::other)?;
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
-                    } else if let control::ControlResponse::CertStatus {
-                        not_before,
-                        not_after,
-                        ttl_remaining_secs,
-                        renewal_threshold_secs,
-                        is_threshold_ca,
-                        renewal_in_progress,
-                        renewals,
-                        last_renewal_error,
-                        cert_save_error,
-                        ..
-                    } = resp
-                    {
-                        println!("Certificate Status:");
-                        println!("  Not Before:        {not_before}");
-                        println!("  Not After:         {not_after}");
-                        println!("  TTL Remaining:     {ttl_remaining_secs}s");
-                        println!("  Renewal Threshold: {renewal_threshold_secs}s (70% TTL)");
-                        println!(
-                            "  Threshold CA:      {}",
-                            if is_threshold_ca {
-                                "configured"
-                            } else {
-                                "none (offline root CA)"
-                            }
-                        );
-                        if is_threshold_ca {
-                            println!(
-                                "  Renewal:           {}",
-                                if renewal_in_progress {
-                                    "in progress"
-                                } else {
-                                    "idle"
-                                }
-                            );
-                            println!("  Renewed:           {renewals} time(s) since start");
-                        }
-                        if let Some(e) = last_renewal_error {
-                            println!("  Last Renewal Error: {e}");
-                        }
-                        if let Some(e) = cert_save_error {
-                            println!("  Not Saved:         {e}");
-                        }
-                    } else if let control::ControlResponse::Err { error, .. } = resp {
-                        eprintln!("\x1b[1;31m✗\x1b[0m Error: {error}");
-                    }
-                    Ok(())
+                    let resp =
+                        ask(control::ControlCmd::CertStatus).map_err(std::io::Error::other)?;
+                    print_cert_status(&resp, json, out, err)
                 }
-                "renew" => run_cert_renew(&socket, json),
+                "renew" => cert_renew(&mut ask, json, CLI_RENEW_INTERVAL, CLI_RENEW_WAIT, out, err),
                 other => {
-                    eprintln!("Unknown cert action: {other}");
+                    writeln!(err, "Unknown cert action: {other}")?;
                     Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         "unknown cert action",
@@ -981,13 +942,11 @@ fn run_client_subcommand(
         "fec" => {
             let action = positional.first().map(|s| s.as_str()).unwrap_or("status");
             match action {
-                "status" => {
-                    control::run_cli_fec_status(&socket, json).map_err(std::io::Error::other)
-                }
-                "set" => control::run_cli_fec_set(&socket, preset, redundancy, k_shards, m_shards)
+                "status" => control::fec_status(&mut ask, json, out).map_err(std::io::Error::other),
+                "set" => control::fec_set(&mut ask, preset, redundancy, k_shards, m_shards, out)
                     .map_err(std::io::Error::other),
                 other => {
-                    eprintln!("Unknown fec action: {other}");
+                    writeln!(err, "Unknown fec action: {other}")?;
                     Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         format!("unknown fec action: {other}"),
@@ -1103,6 +1062,78 @@ fn run_client_subcommand(
             format!("unknown subcommand: {subcmd}"),
         )),
     }
+}
+
+/// A daemon's `Ack` as a green tick and its message; any other reply
+/// prints nothing.
+fn print_ack(resp: &control::ControlResponse, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    if let control::ControlResponse::Ack { message, .. } = resp {
+        writeln!(out, "\x1b[1;32m✓\x1b[0m {message}")?;
+    }
+    Ok(())
+}
+
+/// `yipd cert status`: the reply as JSON, as a table, or its error on `err`.
+fn print_cert_status(
+    resp: &control::ControlResponse,
+    json: bool,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    if json {
+        writeln!(out, "{}", serde_json::to_string_pretty(resp).unwrap())?;
+    } else if let control::ControlResponse::CertStatus {
+        not_before,
+        not_after,
+        ttl_remaining_secs,
+        renewal_threshold_secs,
+        is_threshold_ca,
+        renewal_in_progress,
+        renewals,
+        last_renewal_error,
+        cert_save_error,
+        ..
+    } = resp
+    {
+        writeln!(out, "Certificate Status:")?;
+        writeln!(out, "  Not Before:        {not_before}")?;
+        writeln!(out, "  Not After:         {not_after}")?;
+        writeln!(out, "  TTL Remaining:     {ttl_remaining_secs}s")?;
+        writeln!(
+            out,
+            "  Renewal Threshold: {renewal_threshold_secs}s (70% TTL)"
+        )?;
+        writeln!(
+            out,
+            "  Threshold CA:      {}",
+            if *is_threshold_ca {
+                "configured"
+            } else {
+                "none (offline root CA)"
+            }
+        )?;
+        if *is_threshold_ca {
+            writeln!(
+                out,
+                "  Renewal:           {}",
+                if *renewal_in_progress {
+                    "in progress"
+                } else {
+                    "idle"
+                }
+            )?;
+            writeln!(out, "  Renewed:           {renewals} time(s) since start")?;
+        }
+        if let Some(e) = last_renewal_error {
+            writeln!(out, "  Last Renewal Error: {e}")?;
+        }
+        if let Some(e) = cert_save_error {
+            writeln!(out, "  Not Saved:         {e}")?;
+        }
+    } else if let control::ControlResponse::Err { error, .. } = resp {
+        writeln!(err, "\x1b[1;31m✗\x1b[0m Error: {error}")?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1692,6 +1723,488 @@ mod tests {
         assert!(r.is_ok());
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["new_not_after"], 777);
+    }
+
+    /// What a CLI subcommand did in process: its result, each request with
+    /// the socket it went to, stdout and stderr.
+    struct Cli {
+        result: std::io::Result<()>,
+        asked: Vec<(std::path::PathBuf, control::ControlCmd)>,
+        out: String,
+        err: String,
+    }
+
+    impl Cli {
+        fn err_text(&self) -> String {
+            self.result.as_ref().unwrap_err().to_string()
+        }
+
+        fn err_kind(&self) -> std::io::ErrorKind {
+            self.result.as_ref().unwrap_err().kind()
+        }
+
+        /// The commands sent, all of which went to `/test/ctl.sock`.
+        fn cmds(&self) -> Vec<control::ControlCmd> {
+            for (socket, _) in &self.asked {
+                assert_eq!(socket, std::path::Path::new(SOCK));
+            }
+            self.asked.iter().map(|(_, c)| c.clone()).collect()
+        }
+    }
+
+    const SOCK: &str = "/test/ctl.sock";
+
+    /// Runs `yipd SUBCMD ARGS` in process against a daemon that answers
+    /// every request with `reply` (JSON), or fails to connect if `reply` is
+    /// `None`.
+    fn cli(subcmd: &str, args: &[&str], reply: Option<&str>) -> Cli {
+        let mut asked = Vec::new();
+        let mut query = |socket: &std::path::Path, cmd: control::ControlCmd| {
+            asked.push((socket.to_path_buf(), cmd));
+            match reply {
+                Some(r) => Ok(serde_json::from_str(r).unwrap()),
+                None => Err("cannot connect".to_string()),
+            }
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let result = client_subcommand(
+            subcmd,
+            args.iter().map(|s| s.to_string()),
+            &mut query,
+            &mut out,
+            &mut err,
+        );
+        Cli {
+            result,
+            asked,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+        }
+    }
+
+    /// As `cli`, with `-c /test/ctl.sock` added.
+    fn cli_at(subcmd: &str, args: &[&str], reply: Option<&str>) -> Cli {
+        let mut all = vec!["-c", SOCK];
+        all.extend_from_slice(args);
+        cli(subcmd, &all, reply)
+    }
+
+    const ACK: &str = r#"{"ok":true,"message":"done it"}"#;
+    const DAEMON_ERR: &str = r#"{"ok":false,"error":"no such peer","code":"failed"}"#;
+    const TICK_DONE: &str = "\x1b[1;32m✓\x1b[0m done it\n";
+    const PK: &str = "0404040404040404040404040404040404040404040404040404040404040404";
+
+    #[test]
+    fn peer_add_sends_every_field_and_prints_the_ack() {
+        let r = cli_at(
+            "peer",
+            &["add", PK, "192.0.2.1:51820", "tls", "--alias", "pal"],
+            Some(ACK),
+        );
+        r.result.as_ref().unwrap();
+        assert_eq!(
+            r.cmds(),
+            [control::ControlCmd::AddPeer {
+                public_key: PK.into(),
+                endpoint: Some("192.0.2.1:51820".into()),
+                transport: Some("tls".into()),
+                alias: Some("pal".into()),
+                pq_public_key: None,
+            }]
+        );
+        assert_eq!(r.out, TICK_DONE);
+        assert_eq!(r.err, "");
+    }
+
+    #[test]
+    fn peer_add_needs_only_the_key() {
+        let r = cli_at("peer", &["add", PK], Some(ACK));
+        r.result.as_ref().unwrap();
+        assert_eq!(
+            r.cmds(),
+            [control::ControlCmd::AddPeer {
+                public_key: PK.into(),
+                endpoint: None,
+                transport: None,
+                alias: None,
+                pq_public_key: None,
+            }]
+        );
+        assert_eq!(r.out, TICK_DONE);
+    }
+
+    #[test]
+    fn peer_add_fails_with_the_daemons_error() {
+        let r = cli_at("peer", &["add", PK], Some(DAEMON_ERR));
+        assert_eq!(r.err_text(), "no such peer");
+        assert_eq!(r.err_kind(), std::io::ErrorKind::Other);
+        assert_eq!((r.out.as_str(), r.err.as_str()), ("", ""));
+        let r = cli_at(
+            "peer",
+            &["add", PK],
+            Some(
+                r#"{"ok":true,"preset":"x","redundancy_pct":1,"data_shards":1,"parity_shards":1,"total_symbols_tx":0,"recovered_symbols_rx":0,"unrecoverable_burst_drops":0,"loss_recovery_rate_pct":0.0}"#,
+            ),
+        );
+        assert_eq!(r.err_text(), "unexpected response format from daemon");
+        let r = cli_at("peer", &["add", PK], None);
+        assert_eq!(r.err_text(), "cannot connect");
+    }
+
+    #[test]
+    fn peer_usage_errors_ask_nothing() {
+        for (args, usage, error) in [
+            (
+                &["add"][..],
+                "Usage: yipctl peer add <PUBLIC_KEY> [ENDPOINT] [TRANSPORT]\n",
+                "missing public key",
+            ),
+            (
+                &["rm"][..],
+                "Usage: yipctl peer rm <PUBLIC_KEY>\n",
+                "missing public key",
+            ),
+            (
+                &["set-transport", PK][..],
+                "Usage: yipctl peer set-transport <PUBLIC_KEY> <TRANSPORT>\n",
+                "missing parameters",
+            ),
+            (
+                &["bogus"][..],
+                "Unknown peer action: bogus\n",
+                "unknown peer action",
+            ),
+        ] {
+            let r = cli_at("peer", args, Some(ACK));
+            assert!(r.asked.is_empty(), "{args:?}");
+            assert_eq!(r.err, usage, "{args:?}");
+            assert_eq!(r.err_text(), error, "{args:?}");
+            assert_eq!(r.err_kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(r.out, "");
+        }
+        // Bare `peer` prints its usage (to the terminal) and succeeds.
+        let r = cli_at("peer", &[], Some(ACK));
+        r.result.as_ref().unwrap();
+        assert!(r.asked.is_empty());
+    }
+
+    #[test]
+    fn peer_rm_prints_an_ack_and_ignores_an_error_reply() {
+        let r = cli_at("peer", &["rm", PK], Some(ACK));
+        r.result.as_ref().unwrap();
+        assert_eq!(
+            r.cmds(),
+            [control::ControlCmd::RemovePeer {
+                public_key: PK.into()
+            }]
+        );
+        assert_eq!(r.out, TICK_DONE);
+        let r = cli_at("peer", &["rm", PK], Some(DAEMON_ERR));
+        r.result.as_ref().unwrap();
+        assert_eq!((r.out.as_str(), r.err.as_str()), ("", ""));
+        let r = cli_at("peer", &["rm", PK], None);
+        assert_eq!(r.err_text(), "cannot connect");
+    }
+
+    #[test]
+    fn peer_set_transport_joins_the_rest_of_the_line() {
+        let r = cli_at("peer", &["set-transport", PK, "tls"], Some(ACK));
+        r.result.as_ref().unwrap();
+        assert_eq!(
+            r.cmds(),
+            [control::ControlCmd::SetTransport {
+                public_key: PK.into(),
+                transport: "tls".into()
+            }]
+        );
+        assert_eq!(r.out, TICK_DONE);
+        let r = cli_at(
+            "peer",
+            &["set-transport", PK, "tls", "sni=example.org"],
+            Some(DAEMON_ERR),
+        );
+        r.result.as_ref().unwrap();
+        assert_eq!(
+            r.cmds(),
+            [control::ControlCmd::SetTransport {
+                public_key: PK.into(),
+                transport: "tls sni=example.org".into()
+            }]
+        );
+        assert_eq!(r.out, "");
+        let r = cli_at("peer", &["set-transport", PK, "tls"], None);
+        assert_eq!(r.err_text(), "cannot connect");
+    }
+
+    #[test]
+    fn without_control_the_default_socket_is_asked() {
+        let r = cli("peer", &["rm", PK], Some(ACK));
+        r.result.as_ref().unwrap();
+        assert_eq!(r.asked.len(), 1);
+        assert_eq!(r.asked[0].0, control::resolve_control_socket(None));
+    }
+
+    fn cert_status_json(threshold: bool, running: bool, extra: &str) -> String {
+        format!(
+            r#"{{"ok":true,"not_before":10,"not_after":4242,"ttl_remaining_secs":4000,"renewal_threshold_secs":2968,"is_threshold_ca":{threshold},"renewal_in_progress":{running},"renewals":3{extra}}}"#
+        )
+    }
+
+    const CERT_HEAD: &str = "Certificate Status:\n  Not Before:        10\n  Not After:         4242\n  TTL Remaining:     4000s\n  Renewal Threshold: 2968s (70% TTL)\n";
+
+    #[test]
+    fn cert_status_prints_every_field() {
+        let reply = cert_status_json(
+            true,
+            true,
+            r#","last_renewal_error":"CA unreachable","cert_save_error":"read-only file system""#,
+        );
+        let r = cli_at("cert", &["status"], Some(&reply));
+        r.result.as_ref().unwrap();
+        assert_eq!(r.cmds(), [control::ControlCmd::CertStatus]);
+        assert_eq!(
+            r.out,
+            format!(
+                "{CERT_HEAD}  Threshold CA:      configured\n  Renewal:           in progress\n  Renewed:           3 time(s) since start\n  Last Renewal Error: CA unreachable\n  Not Saved:         read-only file system\n"
+            )
+        );
+        assert_eq!(r.err, "");
+    }
+
+    #[test]
+    fn cert_status_idle_and_without_a_threshold_ca() {
+        let r = cli_at(
+            "cert",
+            &["status"],
+            Some(&cert_status_json(true, false, "")),
+        );
+        assert_eq!(
+            r.out,
+            format!(
+                "{CERT_HEAD}  Threshold CA:      configured\n  Renewal:           idle\n  Renewed:           3 time(s) since start\n"
+            )
+        );
+        let r = cli_at(
+            "cert",
+            &["status"],
+            Some(&cert_status_json(false, true, "")),
+        );
+        assert_eq!(
+            r.out,
+            format!("{CERT_HEAD}  Threshold CA:      none (offline root CA)\n")
+        );
+    }
+
+    #[test]
+    fn cert_status_json_errors_and_usage() {
+        let reply = cert_status_json(true, false, "");
+        let r = cli_at("cert", &["status", "--json"], Some(&reply));
+        r.result.as_ref().unwrap();
+        let resp: control::ControlResponse = serde_json::from_str(&reply).unwrap();
+        assert_eq!(
+            r.out,
+            format!("{}\n", serde_json::to_string_pretty(&resp).unwrap())
+        );
+        let r = cli_at("cert", &["status"], Some(DAEMON_ERR));
+        r.result.as_ref().unwrap();
+        assert_eq!(r.out, "");
+        assert_eq!(r.err, "\x1b[1;31m✗\x1b[0m Error: no such peer\n");
+        let r = cli_at("cert", &["status"], None);
+        assert_eq!(r.err_text(), "cannot connect");
+        let r = cli_at("cert", &[], Some(ACK));
+        r.result.as_ref().unwrap();
+        assert!(r.asked.is_empty());
+        assert_eq!(r.out, "Usage: yipd cert <status|renew>\n");
+        let r = cli_at("cert", &["bogus"], Some(ACK));
+        assert!(r.asked.is_empty());
+        assert_eq!(r.err, "Unknown cert action: bogus\n");
+        assert_eq!(r.err_text(), "unknown cert action");
+        assert_eq!(r.err_kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn cert_renew_goes_through_the_same_daemon() {
+        let r = cli_at(
+            "cert",
+            &["renew"],
+            Some(
+                r#"{"ok":true,"renewed":true,"message":"certificate renewed successfully","new_not_after":777}"#,
+            ),
+        );
+        r.result.as_ref().unwrap();
+        assert_eq!(
+            r.cmds(),
+            [
+                control::ControlCmd::CertStatus,
+                control::ControlCmd::CertRenew
+            ]
+        );
+        assert_eq!(
+            r.out,
+            "\x1b[1;32m✓\x1b[0m certificate renewed successfully\n  New Not After: 777\n"
+        );
+    }
+
+    const FEC: &str = r#"{"ok":true,"preset":"adaptive","redundancy_pct":25,"data_shards":8,"parity_shards":2,"total_symbols_tx":1000,"recovered_symbols_rx":12,"unrecoverable_burst_drops":3,"loss_recovery_rate_pct":97.5}"#;
+
+    fn fec_text(drops: &str) -> String {
+        format!(
+            "\x1b[1;38;5;208m●\x1b[0m \x1b[1mReed-Solomon FEC Controller\x1b[0m\n  Preset:              \x1b[1;36madaptive\x1b[0m\n  Redundancy Ratio:    \x1b[1;32m25%\x1b[0m\n  Shards (K/M):        \x1b[1m8\x1b[0m data / \x1b[1m2\x1b[0m parity\n  Symbols Transmitted: 1000\n  Symbols Recovered:   \x1b[1;32m12\x1b[0m\n  Unrecoverable Drops: {drops}\n  Loss Recovery Rate:  \x1b[1;38;5;48m97.5%\x1b[0m\n"
+        )
+    }
+
+    #[test]
+    fn fec_status_is_the_default_and_prints_every_field() {
+        for args in [&[][..], &["status"][..]] {
+            let r = cli_at("fec", args, Some(FEC));
+            r.result.as_ref().unwrap();
+            assert_eq!(r.cmds(), [control::ControlCmd::GetFecStatus]);
+            assert_eq!(r.out, fec_text("\x1b[1;31m3\x1b[0m"));
+            assert_eq!(r.err, "");
+        }
+        let no_drops = FEC.replace(
+            r#""unrecoverable_burst_drops":3"#,
+            r#""unrecoverable_burst_drops":0"#,
+        );
+        let r = cli_at("fec", &[], Some(&no_drops));
+        assert_eq!(r.out, fec_text("\x1b[1;32m0\x1b[0m"));
+    }
+
+    #[test]
+    fn fec_status_json_and_errors() {
+        let r = cli_at("fec", &["status", "--json"], Some(FEC));
+        r.result.as_ref().unwrap();
+        let resp: control::ControlResponse = serde_json::from_str(FEC).unwrap();
+        assert_eq!(
+            r.out,
+            format!("{}\n", serde_json::to_string_pretty(&resp).unwrap())
+        );
+        let not_ok = FEC.replace(r#""ok":true"#, r#""ok":false"#);
+        let r = cli_at("fec", &[], Some(&not_ok));
+        assert_eq!(r.err_text(), "daemon reported FEC status error");
+        assert_eq!(r.out, "");
+        let r = cli_at("fec", &[], Some(DAEMON_ERR));
+        assert_eq!(r.err_text(), "no such peer");
+        let r = cli_at("fec", &[], Some(ACK));
+        assert_eq!(r.err_text(), "unexpected response format from daemon");
+        let r = cli_at("fec", &[], None);
+        assert_eq!(r.err_text(), "cannot connect");
+        let r = cli_at("fec", &["bogus"], Some(FEC));
+        assert!(r.asked.is_empty());
+        assert_eq!(r.err, "Unknown fec action: bogus\n");
+        assert_eq!(r.err_text(), "unknown fec action: bogus");
+        assert_eq!(r.err_kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn fec_set_sends_every_option_and_prints_the_ack() {
+        for args in [
+            &[
+                "set",
+                "--preset",
+                "hostile",
+                "--redundancy",
+                "30",
+                "--k",
+                "10",
+                "--m",
+                "4",
+            ][..],
+            &["set", "-p", "hostile", "-r", "30", "--k", "10", "--m", "4"][..],
+        ] {
+            let r = cli_at("fec", args, Some(ACK));
+            r.result.as_ref().unwrap();
+            assert_eq!(
+                r.cmds(),
+                [control::ControlCmd::SetFecConfig {
+                    preset: Some("hostile".into()),
+                    redundancy_pct: Some(30),
+                    data_shards: Some(10),
+                    parity_shards: Some(4),
+                }]
+            );
+            assert_eq!(r.out, TICK_DONE);
+        }
+        let r = cli_at("fec", &["set"], Some(DAEMON_ERR));
+        assert_eq!(
+            r.cmds(),
+            [control::ControlCmd::SetFecConfig {
+                preset: None,
+                redundancy_pct: None,
+                data_shards: None,
+                parity_shards: None,
+            }]
+        );
+        assert_eq!(r.err_text(), "no such peer");
+        assert_eq!(r.out, "");
+        let r = cli_at("fec", &["set"], Some(FEC));
+        assert_eq!(r.err_text(), "unexpected response format from daemon");
+    }
+
+    #[test]
+    fn run_client_subcommand_asks_the_socket_given() {
+        let e = run_client_subcommand(
+            "fec",
+            ["-c", "/nonexistent/yipd-test.sock"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap_err();
+        assert!(
+            e.to_string().starts_with(
+                "failed to connect to yipd control socket at /nonexistent/yipd-test.sock"
+            ),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn bad_options_fail_before_asking() {
+        for (args, error) in [
+            (&["--control"][..], "--control requires a socket path"),
+            (
+                &["--preset"][..],
+                "--preset requires a preset name (off, low, adaptive, hostile)",
+            ),
+            (
+                &["--redundancy"][..],
+                "--redundancy requires a percentage (0..100)",
+            ),
+            (
+                &["-r", "lots"][..],
+                "invalid redundancy percentage: invalid digit found in string",
+            ),
+            (
+                &["-r", "300"][..],
+                "invalid redundancy percentage: number too large to fit in target type",
+            ),
+            (&["--k"][..], "--k requires data shards count"),
+            (
+                &["--k", "x"][..],
+                "invalid data shards: invalid digit found in string",
+            ),
+            (&["--m"][..], "--m requires parity shards count"),
+            (
+                &["--m", "x"][..],
+                "invalid parity shards: invalid digit found in string",
+            ),
+            (&["--alias"][..], "--alias requires a peer nickname/alias"),
+            (&["--bogus"][..], "unrecognized option: --bogus"),
+        ] {
+            let r = cli("fec", args, Some(ACK));
+            assert!(r.asked.is_empty(), "{args:?}");
+            assert_eq!(r.err_text(), error, "{args:?}");
+            assert_eq!(r.err_kind(), std::io::ErrorKind::InvalidInput, "{args:?}");
+            assert_eq!((r.out.as_str(), r.err.as_str()), ("", ""), "{args:?}");
+        }
+        // `--help` prints usage (to the terminal) before anything is asked,
+        // even ahead of a bad option.
+        let r = cli("fec", &["--help", "--bogus"], Some(ACK));
+        r.result.as_ref().unwrap();
+        assert!(r.asked.is_empty());
+        let r = cli("cert", &["-h"], Some(ACK));
+        r.result.as_ref().unwrap();
+        assert!(r.asked.is_empty());
     }
 
     #[test]
