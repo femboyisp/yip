@@ -200,20 +200,6 @@ pub fn get_current_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// Run `f` with the process's file-creation mask set to `mask`, then put
-/// the old mask back. The mask is process-wide, so files other threads
-/// create meanwhile get it too: use it around a single short call.
-#[cfg(unix)]
-pub fn with_umask<T>(mask: u32, f: impl FnOnce() -> T) -> T {
-    let mask = libc::mode_t::try_from(mask & 0o777).unwrap_or(0o777);
-    // SAFETY: umask only swaps the process's file-creation mask.
-    let old = unsafe { libc::umask(mask) };
-    let out = f();
-    // SAFETY: as above, putting the previous mask back.
-    unsafe { libc::umask(old) };
-    out
-}
-
 /// Call `lookup` with a buffer of `start` bytes, four times bigger after
 /// each `ERANGE` up to `max`: the `get*nam_r` calls need room for the
 /// entry's strings. `lookup` returns the call's code and its answer.
@@ -1403,34 +1389,5 @@ mod name_lookup_tests {
             super::with_growing_buffer(8, 64, |_| (0, None::<u32>)),
             None
         );
-    }
-}
-
-#[cfg(all(test, unix))]
-mod umask_tests {
-    use std::os::unix::fs::PermissionsExt;
-
-    /// The mask applies inside the call and the old one comes back after.
-    #[test]
-    fn with_umask_masks_files_made_inside_and_restores_the_old_mask() {
-        let dir = std::env::temp_dir().join(format!("yip-umask-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let make = |name: &str| {
-            let p = dir.join(name);
-            let _ = std::fs::remove_file(&p);
-            std::fs::write(&p, b"x").expect("write");
-            std::fs::metadata(&p).expect("meta").permissions().mode() & 0o777
-        };
-        let before = super::with_umask(0o022, || make("before"));
-        assert_eq!(before, 0o644);
-        assert_eq!(super::with_umask(0o177, || make("inside")), 0o600);
-        assert_eq!(super::with_umask(0o077, || 7), 7, "returns f's value");
-        // The mask set by the outer call is back once the inner one ends.
-        let after = super::with_umask(0o002, || {
-            super::with_umask(0o177, || ());
-            make("after")
-        });
-        assert_eq!(after, 0o664);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
