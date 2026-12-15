@@ -2192,6 +2192,11 @@ pub fn run_cli_trace(socket_path: &Path, target: &str, json: bool) -> Result<(),
     }
 }
 
+/// The daemon as a CLI command sees it: one request, one reply. In
+/// production it is [`client_query`] on the control socket; tests pass a
+/// script, so the CLI code runs in process where cargo-mutants sees it.
+pub type Query<'a> = dyn FnMut(ControlCmd) -> Result<ControlResponse, String> + 'a;
+
 /// Dynamically add a new remote peer.
 pub fn run_cli_peer_add(
     socket_path: &Path,
@@ -2200,6 +2205,25 @@ pub fn run_cli_peer_add(
     transport: Option<&str>,
     alias: Option<&str>,
 ) -> Result<(), String> {
+    peer_add(
+        &mut |cmd| client_query(socket_path, cmd),
+        public_key,
+        endpoint,
+        transport,
+        alias,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run_cli_peer_add`] with the daemon behind `query`, printing to `out`.
+pub fn peer_add(
+    query: &mut Query<'_>,
+    public_key: &str,
+    endpoint: Option<&str>,
+    transport: Option<&str>,
+    alias: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
     let cmd = ControlCmd::AddPeer {
         public_key: public_key.into(),
         endpoint: endpoint.map(|s| s.into()),
@@ -2207,10 +2231,9 @@ pub fn run_cli_peer_add(
         alias: alias.map(|s| s.into()),
         pq_public_key: None,
     };
-    match client_query(socket_path, cmd)? {
+    match query(cmd)? {
         ControlResponse::Ack { message, .. } => {
-            println!("\x1b[1;32m✓\x1b[0m {message}");
-            Ok(())
+            writeln!(out, "\x1b[1;32m✓\x1b[0m {message}").map_err(|e| e.to_string())
         }
         ControlResponse::Err { error, .. } => Err(error),
         _ => Err("unexpected response format from daemon".into()),
@@ -2303,11 +2326,19 @@ pub fn run_cli_ticket_show(raw_ticket: &str, no_qr: bool, json: bool) -> Result<
 
 /// Query and display Reed-Solomon dynamic FEC status.
 pub fn run_cli_fec_status(socket_path: &Path, json: bool) -> Result<(), String> {
-    let resp = client_query(socket_path, ControlCmd::GetFecStatus)?;
+    fec_status(
+        &mut |cmd| client_query(socket_path, cmd),
+        json,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run_cli_fec_status`] with the daemon behind `query`, printing to `out`.
+pub fn fec_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Result<(), String> {
+    let resp = query(ControlCmd::GetFecStatus)?;
     if json {
         let text = serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?;
-        println!("{text}");
-        return Ok(());
+        return writeln!(out, "{text}").map_err(|e| e.to_string());
     }
     match resp {
         ControlResponse::FecStatus {
@@ -2324,24 +2355,40 @@ pub fn run_cli_fec_status(socket_path: &Path, json: bool) -> Result<(), String> 
             if !ok {
                 return Err("daemon reported FEC status error".into());
             }
-            println!("\x1b[1;38;5;208m●\x1b[0m \x1b[1mReed-Solomon FEC Controller\x1b[0m");
-            println!("  Preset:              \x1b[1;36m{preset}\x1b[0m");
-            println!("  Redundancy Ratio:    \x1b[1;32m{redundancy_pct}%\x1b[0m");
-            println!(
-                "  Shards (K/M):        \x1b[1m{data_shards}\x1b[0m data / \x1b[1m{parity_shards}\x1b[0m parity"
-            );
-            println!("  Symbols Transmitted: {total_symbols_tx}");
-            println!("  Symbols Recovered:   \x1b[1;32m{recovered_symbols_rx}\x1b[0m");
-            println!(
-                "  Unrecoverable Drops: {}",
-                if unrecoverable_burst_drops > 0 {
-                    format!("\x1b[1;31m{unrecoverable_burst_drops}\x1b[0m")
-                } else {
-                    "\x1b[1;32m0\x1b[0m".to_string()
-                }
-            );
-            println!("  Loss Recovery Rate:  \x1b[1;38;5;48m{loss_recovery_rate_pct:.1}%\x1b[0m");
-            Ok(())
+            let mut print = || -> std::io::Result<()> {
+                writeln!(
+                    out,
+                    "\x1b[1;38;5;208m●\x1b[0m \x1b[1mReed-Solomon FEC Controller\x1b[0m"
+                )?;
+                writeln!(out, "  Preset:              \x1b[1;36m{preset}\x1b[0m")?;
+                writeln!(
+                    out,
+                    "  Redundancy Ratio:    \x1b[1;32m{redundancy_pct}%\x1b[0m"
+                )?;
+                writeln!(
+                    out,
+                    "  Shards (K/M):        \x1b[1m{data_shards}\x1b[0m data / \x1b[1m{parity_shards}\x1b[0m parity"
+                )?;
+                writeln!(out, "  Symbols Transmitted: {total_symbols_tx}")?;
+                writeln!(
+                    out,
+                    "  Symbols Recovered:   \x1b[1;32m{recovered_symbols_rx}\x1b[0m"
+                )?;
+                writeln!(
+                    out,
+                    "  Unrecoverable Drops: {}",
+                    if unrecoverable_burst_drops > 0 {
+                        format!("\x1b[1;31m{unrecoverable_burst_drops}\x1b[0m")
+                    } else {
+                        "\x1b[1;32m0\x1b[0m".to_string()
+                    }
+                )?;
+                writeln!(
+                    out,
+                    "  Loss Recovery Rate:  \x1b[1;38;5;48m{loss_recovery_rate_pct:.1}%\x1b[0m"
+                )
+            };
+            print().map_err(|e| e.to_string())
         }
         ControlResponse::Err { error, .. } => Err(error),
         _ => Err("unexpected response format from daemon".into()),
@@ -2356,19 +2403,34 @@ pub fn run_cli_fec_set(
     data_shards: Option<usize>,
     parity_shards: Option<usize>,
 ) -> Result<(), String> {
-    let resp = client_query(
-        socket_path,
-        ControlCmd::SetFecConfig {
-            preset,
-            redundancy_pct,
-            data_shards,
-            parity_shards,
-        },
-    )?;
+    fec_set(
+        &mut |cmd| client_query(socket_path, cmd),
+        preset,
+        redundancy_pct,
+        data_shards,
+        parity_shards,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run_cli_fec_set`] with the daemon behind `query`, printing to `out`.
+pub fn fec_set(
+    query: &mut Query<'_>,
+    preset: Option<String>,
+    redundancy_pct: Option<u8>,
+    data_shards: Option<usize>,
+    parity_shards: Option<usize>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let resp = query(ControlCmd::SetFecConfig {
+        preset,
+        redundancy_pct,
+        data_shards,
+        parity_shards,
+    })?;
     match resp {
         ControlResponse::Ack { message, .. } => {
-            println!("\x1b[1;32m✓\x1b[0m {message}");
-            Ok(())
+            writeln!(out, "\x1b[1;32m✓\x1b[0m {message}").map_err(|e| e.to_string())
         }
         ControlResponse::Err { error, .. } => Err(error),
         _ => Err("unexpected response format from daemon".into()),
@@ -4622,6 +4684,10 @@ mod tests {
         assert!(run_cli_ticket_show(sample_ticket, true, false).is_ok());
         assert!(run_cli_ticket_show("not-a-ticket@@@", false, false).is_err());
         assert!(run_cli_ticket_show("not-a-ticket@@@", true, false).is_err());
+        let nowhere = Path::new("/tmp/nonexistent_status_12345.sock");
+        assert!(run_cli_fec_status(nowhere, false).is_err());
+        assert!(run_cli_fec_set(nowhere, None, None, None, None).is_err());
+        assert!(run_cli_peer_add(nowhere, &"04".repeat(32), None, None, None).is_err());
         assert!(run_cli_fec_status(path, false).is_ok());
         assert!(run_cli_fec_status(path, true).is_ok());
         assert!(run_cli_fec_set(path, Some("hostile".into()), Some(30), Some(10), Some(4)).is_ok());

@@ -58,6 +58,16 @@ guidelines](https://github.com/mullvad/mullvadvpn-app/blob/main/CODING_GUIDELINE
 - New behavior needs a test that would fail without it. Boundary conditions especially —
   the mutation-testing job (`cargo-mutants`) will find a `<` that should be `<=` that no test
   distinguishes.
+- cargo-mutants only sees tests that run the mutated code **in process**. A test that starts
+  the `yipd` binary (`CARGO_BIN_EXE_yipd`) runs a binary without the mutant, so it kills
+  nothing in `bin/yipd/src/main.rs`. Code there that talks to the daemon or prints takes an
+  injected query and `out`/`err` writers. `run_client_subcommand` passes
+  `control::client_query`, stdout and stderr to `client_subcommand`. Unit tests in `main.rs`
+  pass a scripted query and `Vec<u8>` buffers, then check the requests and the exact bytes
+  (see `cert_renew` and `cli_at`). Keep a binary-level test, such as
+  `bin/yipd/tests/cli_subcommands_test.rs`, to pin the output of the real binary. The
+  `peer`, `cert` and `fec` subcommands work this way already. Move any other subcommand
+  over when you change it (#437).
 - Don't weaken or delete an existing test to make a change pass.
 - Integration ("money") tests should carry a *positive* witness of the property under test,
   not just "nothing crashed."
