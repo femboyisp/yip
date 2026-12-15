@@ -155,7 +155,10 @@ const MAX_SEAL_WAIT: std::time::Duration = std::time::Duration::from_millis(100)
 
 // Longest a TCP gap is held open for repair, whatever the round trip.
 const MAX_REPAIR_HOLD_MS: u64 = 1_000;
-// Detection grace plus feedback pacing, added to the repair round trips.
+// Base detection grace plus feedback pacing, added to the repair round trips.
+// The detector's grace beyond its base (widened by observed reordering) is
+// added on top: a gap is declared lost, and its repair asked for, that much
+// later.
 const REPAIR_HOLD_SLACK_MS: u64 = 30;
 
 // How often (in milliseconds of elapsed tunnel time) the ingress side emits
@@ -944,6 +947,7 @@ impl DataPlane {
                 self.consecutive_blackhole_intervals = 0;
                 self.rtt.reset();
                 self.detector.set_retry_ms(NACK_RETRY_DEFAULT_MS);
+                self.detector.reset_reorder();
             }
             self.peer_addr = addr;
         }
@@ -1055,6 +1059,7 @@ impl DataPlane {
         self.inherit_peer_shards(old);
         std::mem::swap(&mut self.reorder_buffer, &mut old.reorder_buffer);
         self.rtt = old.rtt.for_new_counters();
+        self.detector.adopt_reorder_from(&old.detector);
         self.transport.adopt_controllers_from(&old.transport);
         self.gap_feedback_interval_ms = old.gap_feedback_interval_ms;
         self.last_loss_seen_ms = old.last_loss_seen_ms;
@@ -2704,6 +2709,7 @@ impl DataPlane {
             (Some(srtt), Some(upper)) => srtt
                 .saturating_add(upper.max(NACK_RETRY_MIN_MS).saturating_mul(2))
                 .saturating_add(REPAIR_HOLD_SLACK_MS)
+                .saturating_add(self.detector.excess_grace_ms())
                 .clamp(floor, MAX_REPAIR_HOLD_MS),
             _ => floor,
         }
@@ -2731,13 +2737,18 @@ impl DataPlane {
         counter % stride == self.session.send_counter() % stride
     }
 
-    /// Take a round-trip sample, then retune the NACK retry timer and whether
-    /// to protect bulk traffic ahead of loss.
+    /// Take a round-trip sample, then retune the NACK retry timer, the loss
+    /// detector's reordering grace and whether to protect bulk traffic ahead
+    /// of loss.
     fn on_feedback_rtt(&mut self, high_counter: u64, now_ms: u64) {
         self.rtt.on_feedback(high_counter, now_ms);
         if let Some(upper) = self.rtt.upper_ms() {
             self.detector.set_retry_ms(upper.max(NACK_RETRY_MIN_MS));
         }
+        // Tells a reordered packet from a repair, so the detector can widen
+        // its grace instead of NACKing packets that were only overtaken.
+        self.detector
+            .set_round_trip(self.rtt.min_ms(), self.rtt.srtt_ms());
         let long_path = self.rtt.min_ms().is_some_and(|m| m >= PROACTIVE_MIN_RTT_MS);
         self.transport
             .set_proactive(long_path && self.rtt.has_headroom());
@@ -4198,6 +4209,62 @@ mod tests {
         new.adopt_path_state(&mut old);
         assert!((new.transport.bulk_repair_ratio() - old_ratio).abs() < 1e-6);
         assert_eq!(new.gap_feedback_interval_ms, 42);
+    }
+
+    /// Widen `dp`'s loss detector grace by filling a gap 30 ms late, leaving
+    /// counter 101's object outstanding.
+    fn widen_grace(dp: &mut DataPlane, at_ms: u64) {
+        dp.detector.on_seen(100, at_ms);
+        dp.detector.on_seen(102, at_ms);
+        dp.detector.on_seen(101, at_ms + 30);
+    }
+
+    /// A gap is only declared lost after the detector's grace, so a repair
+    /// comes that much later: the hold covers the widened part too.
+    #[test]
+    fn reorder_hold_includes_the_widened_grace() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.rtt.on_send(1, 0);
+        feed_report(&mut a, &mut b, 1, vec![], 50);
+        widen_grace(&mut a, 100);
+        let excess = a.detector.excess_grace_ms();
+        assert!(excess > 0, "the detector widened");
+        a.refresh_reorder_hold();
+        assert_eq!(
+            a.reorder_buffer.deadline_ms(),
+            350 + REPAIR_HOLD_SLACK_MS + excess
+        );
+    }
+
+    /// A new address is a new path: what the old one taught about reordering
+    /// does not apply, and the grace stays at its base until the new round trip
+    /// is measured.
+    #[test]
+    fn address_change_resets_the_reordering_grace() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.rtt.on_send(1, 0);
+        feed_report(&mut a, &mut b, 1, vec![], 50);
+        widen_grace(&mut a, 100);
+        assert!(a.detector.grace_ms() > 5);
+        a.set_peer_addr("203.0.113.99:51820".parse().unwrap());
+        assert_eq!(a.detector.excess_grace_ms(), 0);
+        widen_grace(&mut a, 200);
+        assert_eq!(a.detector.excess_grace_ms(), 0, "no round trip yet");
+    }
+
+    /// A rekey keeps the path, so the new epoch keeps the grace the old one
+    /// learned instead of NACKing the same reordering all over again.
+    #[test]
+    fn adopted_epoch_keeps_the_reordering_grace() {
+        let (mut old, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        old.rtt.on_send(1, 0);
+        feed_report(&mut old, &mut b, 1, vec![], 50);
+        widen_grace(&mut old, 100);
+        let grace = old.detector.grace_ms();
+        assert!(grace > 5);
+        let (mut new, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        new.adopt_path_state(&mut old);
+        assert_eq!(new.detector.grace_ms(), grace);
     }
 
     /// The hold is capped, and not applied at all past the longest round trip
