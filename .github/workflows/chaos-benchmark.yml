@@ -1,0 +1,123 @@
+---
+# Chaos degradation benchmark (#278): yip vs WireGuard (or more contenders)
+# under compound tc netem/tbf profiles — jitter, reordering, duplication,
+# corruption, rate limits and LTE/Starlink/WiFi/metro presets. iperf3 -P 1/4/8
+# and an scp copy per profile, with yipd CPU, memory and FEC/ARQ counters.
+# Reports only; not a required check.
+name: chaos-benchmark
+on:
+  pull_request:
+    paths:
+      - 'crates/yip-bench/tests/run-chaos-compare.sh'
+      - 'crates/yip-bench/tests/contenders-lib.sh'
+      - 'crates/yip-bench/tests/measure-lib.sh'
+      - '.github/workflows/chaos-benchmark.yml'
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      profiles:
+        description: 'Space-separated profiles, or "all" (see run-chaos-compare.sh)'
+        required: false
+        type: string
+        default: 'all'
+      contenders:
+        description: 'Space-separated contenders, or "all" (anything beyond yip/wireguard runs setup-contenders.sh --all)'
+        required: false
+        type: string
+        default: 'yip wireguard'
+      scp_size_mb:
+        description: 'scp payload in MB (0 disables the scp leg)'
+        required: false
+        type: string
+        default: '20'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chaos-benchmark-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  chaos:
+    name: chaos-netem
+    runs-on: ubuntu-24.04
+    environment: benchmark-approval
+    # About 20 minutes for all eleven profiles with yip and WireGuard; the
+    # full contender field (contenders: all) takes several times that.
+    timeout-minutes: 240
+    env:
+      PROFILES: ${{ inputs.profiles || 'all' }}
+      CONTENDERS: ${{ inputs.contenders || 'yip wireguard' }}
+      SCP_SIZE_MB: ${{ inputs.scp_size_mb || '20' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-bench-yipd-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bench-yipd-
+      - name: Install build prerequisites and networking tools
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config \
+            iproute2 iputils-ping iperf3 psmisc jq openssh-client openssh-server wireguard-tools openvpn n2n
+      - name: Build yipd release
+        run: cargo build --release -p yipd
+      - name: Load kernel modules & disable restrictive AppArmor profiles
+        run: |
+          sudo modprobe wireguard 2>/dev/null || echo "[note] wireguard module unavailable"
+          sudo apparmor_parser -R /etc/apparmor.d/wg 2>/dev/null || true
+          sudo apparmor_parser -R /etc/apparmor.d/usr.bin.wg 2>/dev/null || true
+          sudo apparmor_parser -R /etc/apparmor.d/wg-quick 2>/dev/null || true
+          sudo apparmor_parser -R /etc/apparmor.d/usr.bin.wg-quick 2>/dev/null || true
+      - name: Configure kernel sysctls for IPv6 and netem
+        run: |
+          sudo sysctl -w net.ipv6.conf.all.accept_dad=0
+          sudo sysctl -w net.ipv6.conf.default.accept_dad=0
+          sudo sysctl -w net.ipv6.conf.all.forwarding=1
+          sudo sysctl -w net.core.rmem_max=67108864 net.core.wmem_max=67108864
+      - uses: actions/setup-go@v5
+        if: env.CONTENDERS != 'yip wireguard'
+        with:
+          go-version: '>=1.22'
+          # No go.sum in this repo, so there is nothing to key a cache on.
+          cache: false
+      - name: Set up the other contenders
+        if: env.CONTENDERS != 'yip wireguard'
+        run: |
+          sudo env "PATH=$PATH" ./crates/yip-bench/setup-contenders.sh --all || echo "[note] some contender setup steps non-fatal"
+          ./crates/yip-bench/setup-contenders.sh --check
+      - name: Run chaos profiles
+        run: |
+          set -o pipefail
+          sudo env "PATH=$PATH" \
+            PROFILES="$PROFILES" \
+            CONTENDERS="$CONTENDERS" \
+            SCP_SIZE_MB="$SCP_SIZE_MB" \
+            OUTPUT_JSON="chaos-results.json" \
+            OUTPUT_MD="chaos-results.md" \
+            bash crates/yip-bench/tests/run-chaos-compare.sh ./target/release/yipd | tee chaos-results.txt
+      - name: Upload chaos telemetry artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-telemetry
+          path: |
+            chaos-results.txt
+            chaos-results.md
+            chaos-results.json
+      - name: Publish chaos results to Step Summary
+        if: always()
+        run: |
+          if [ -f chaos-results.md ]; then
+            cat chaos-results.md >> "$GITHUB_STEP_SUMMARY"
+          fi
