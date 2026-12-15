@@ -39,6 +39,9 @@ ConfigurationDirectory=yip
 # ProtectSystem=strict leaves the configuration directory read-only; yipd
 # saves a renewed certificate over its cert= file there.
 ReadWritePaths=/etc/yip
+# /var/lib/yip, also writable: another place for a renewing node's cert=.
+StateDirectory=yip
+StateDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target
