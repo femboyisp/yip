@@ -660,6 +660,19 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
                 insecure: config.control_insecure,
                 listen: Some(config.listen),
             };
+            // The saved map is sealed to this node's static key (#371).
+            let netmap =
+                config
+                    .control_state
+                    .as_deref()
+                    .map(|state| crate::ctrl_state::NetmapFile {
+                        path: crate::ctrl_state::netmap_path(state),
+                        seal: crate::ctrl_state::NetmapSeal::new(
+                            &config.local_private,
+                            &mesh_id,
+                            &node_id,
+                        ),
+                    });
             match crate::ctrl_client::CtrlSyncClient::start(
                 &url,
                 &opts,
@@ -670,10 +683,7 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
                     endpoint: config.control_endpoint.clone(),
                     listen_port: Some(config.listen.port()),
                 },
-                config
-                    .control_state
-                    .as_deref()
-                    .map(crate::ctrl_state::netmap_path),
+                netmap,
             ) {
                 Ok(client) => manager.set_ctrl_sync(Some(client)),
                 Err(e) => eprintln!("yipd: failed to start ctrl sync client: {e}"),
