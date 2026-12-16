@@ -66,7 +66,9 @@ fn sockaddr_ip(sa: *const libc::sockaddr) -> Option<IpAddr> {
         return None;
     }
     // SAFETY: a non-null `ifa_addr` points at a sockaddr that starts with its
-    // family; `read_unaligned` reads just that field.
+    // family; `read_unaligned` reads just that field. (The BSDs' `sa_len` is
+    // not consulted: the family alone fixes the length of an AF_INET or
+    // AF_INET6 address, and the kernel always fills it whole.)
     let family = i32::from(unsafe { std::ptr::read_unaligned(&raw const (*sa).sa_family) });
     let len = match family {
         libc::AF_INET => std::mem::size_of::<libc::sockaddr_in>(),
@@ -98,23 +100,36 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_list_has_loopback_and_every_ipv6_address_the_kernel_lists() {
-        let addrs = local_interface_addrs().unwrap();
+        let v6_of = |addrs: &[IpAddr]| {
+            let mut v: Vec<IpAddr> = addrs.iter().copied().filter(IpAddr::is_ipv6).collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        // /proc/net/if_inet6 lists the IPv6 addresses (none with IPv6 off).
+        let kernel_v6 = || {
+            let mut v: Vec<IpAddr> = std::fs::read_to_string("/proc/net/if_inet6")
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.split_whitespace().next())
+                .map(|hex| IpAddr::from(u128::from_str_radix(hex, 16).unwrap().to_be_bytes()))
+                .collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        // Addresses can change between the two reads (SLAAC, DHCPv6,
+        // privacy addresses): one retry.
+        let mut addrs = local_interface_addrs().unwrap();
+        let mut want = kernel_v6();
+        if v6_of(&addrs) != want {
+            addrs = local_interface_addrs().unwrap();
+            want = kernel_v6();
+        }
         assert!(
             addrs.contains(&IpAddr::from([127, 0, 0, 1])),
             "no 127.0.0.1 in {addrs:?}"
         );
-        // /proc/net/if_inet6 lists the IPv6 addresses (none with IPv6 off).
-        let mut want: Vec<IpAddr> = std::fs::read_to_string("/proc/net/if_inet6")
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.split_whitespace().next())
-            .map(|hex| IpAddr::from(u128::from_str_radix(hex, 16).unwrap().to_be_bytes()))
-            .collect();
-        let mut got: Vec<IpAddr> = addrs.iter().copied().filter(IpAddr::is_ipv6).collect();
-        want.sort();
-        got.sort();
-        got.dedup();
-        want.dedup();
-        assert_eq!(got, want);
+        assert_eq!(v6_of(&addrs), want);
     }
 }

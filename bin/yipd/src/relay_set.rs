@@ -101,9 +101,15 @@ pub fn check_relay_list(
 /// Whether `addr` is this node, listening at `listen` (#455, #467): the
 /// same port, at the listen IP or at loopback, or (a wildcard listen) at
 /// any of `local_ips`, the host's interface addresses. `0.0.0.0` listens on
-/// IPv4 only, so it matches only their IPv4 addresses; `[::]` matches all
-/// (yipd's IPv6 sockets are dual-stack). IPv4-mapped IPv6 addresses count
-/// as the IPv4 address they map. Port 0 (not yet known) matches nothing.
+/// IPv4 only, so it matches only their IPv4 addresses; `[::]` matches all.
+/// That assumes the `[::]` socket is dual-stack: yipd does not set
+/// `IPV6_V6ONLY`, so it follows `net.ipv6.bindv6only` (0, dual-stack, by
+/// default). On a host where it is 1 an IPv4 address is wrongly taken as
+/// this node, which errs toward refusing a relay, the safe side.
+/// IPv4-mapped IPv6 addresses count as the IPv4 address they map. Only
+/// addresses on the host's interfaces count: a NAT or 1:1 public address
+/// in front of the node is not known here. Port 0 (not yet known) matches
+/// nothing.
 fn is_own_addr(addr: SocketAddr, listen: SocketAddr, local_ips: &[IpAddr]) -> bool {
     let ip = addr.ip().to_canonical();
     let listen_ip = listen.ip().to_canonical();
@@ -962,12 +968,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_hosts_interface_addresses_include_loopback() {
-        assert!(interface_ips().contains(&IpAddr::from([127, 0, 0, 1])));
-    }
-
     #[test]
     fn only_a_wildcard_bind_reads_the_interface_list() {
         fn one() -> Vec<IpAddr> {
@@ -980,6 +980,14 @@ mod tests {
         assert!(own_ips(own("192.0.2.9:443"), one).is_empty());
         assert!(own_ips(own("[2001:db8::9]:443"), one).is_empty());
         assert!(own_ips(None, one).is_empty());
+    }
+
+    #[test]
+    fn the_interface_list_is_the_hosts() {
+        // Whatever the host has (yip-io tests the list itself): a host
+        // with any address gets a non-empty list.
+        let host = yip_io::local_interface_addrs().unwrap_or_default();
+        assert_eq!(interface_ips().is_empty(), host.is_empty());
     }
 
     #[test]

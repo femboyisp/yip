@@ -659,7 +659,12 @@ pub struct PeerManager {
     device_name: String,
     /// Loop start time for uptime reporting.
     start_time: std::time::Instant,
+    /// The port the data-plane socket is bound to (#467: after the
+    /// `listen_port_auto` 8443 fallback or for port 0, not the configured
+    /// one); status and the own-address check use it.
     listen_port: u16,
+    /// The `listen=` port from the config, which `reload` may not change.
+    configured_listen_port: u16,
     /// The IP the data-plane socket listens on (unspecified: every
     /// address, or not yet known); with `listen_port`, the address
     /// controller relay lists may not name (#455).
@@ -948,6 +953,7 @@ impl PeerManager {
             device_name: "yip0".into(),
             start_time: std::time::Instant::now(),
             listen_port: 443,
+            configured_listen_port: 443,
             listen_ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
             threshold_ca_server: None,
             last_cert_check_ms: 0,
@@ -1235,8 +1241,9 @@ impl PeerManager {
             return;
         }
         let own = SocketAddr::new(self.listen_ip, self.listen_port);
-        // Read now, not cached: addresses come and go (DHCP, roaming), and
-        // lists arrive seldom (#467).
+        // Read now, not cached: addresses come and go (DHCP, roaming). This
+        // runs getifaddrs on the event loop, but only once per relay list
+        // (seldom), and only on a wildcard bind (#467).
         let local_ips = crate::relay_set::own_ips(Some(own), self.local_ips);
         let next = match crate::relay_set::check_relay_list(list, Some(own), &local_ips) {
             Ok(next) => next,
@@ -2078,14 +2085,26 @@ impl PeerManager {
         self.listen_port
     }
 
-    /// Set the active UDP listen port.
+    /// Set the UDP listen port, as configured and as bound.
     pub fn set_listen_port(&mut self, port: u16) {
         self.listen_port = port;
+        self.configured_listen_port = port;
     }
 
-    /// The data-plane listen address: its port ([`Self::set_listen_port`])
-    /// and its IP, which controller relay lists may not name.
+    /// The configured data-plane listen address (`listen=`), taken as the
+    /// bound one too until [`Self::set_bound_listen_addr`]: its port
+    /// ([`Self::set_listen_port`]) and its IP, which controller relay lists
+    /// may not name.
     pub fn set_listen_addr(&mut self, addr: SocketAddr) {
+        self.set_listen_port(addr.port());
+        self.listen_ip = addr.ip();
+    }
+
+    /// The address the data-plane socket is bound to (#467), which can
+    /// differ from the configured one in its port (the 8443 fallback, or
+    /// port 0). Status and the own-address check use it; `reload` still
+    /// compares against the configured port.
+    pub fn set_bound_listen_addr(&mut self, addr: SocketAddr) {
         self.listen_port = addr.port();
         self.listen_ip = addr.ip();
     }
@@ -3315,7 +3334,9 @@ impl PeerManager {
                 "cannot change device interface via dynamic reload (restart required)".into(),
             );
         }
-        if self.listen_port != 0 && new_config.listen.port() != self.listen_port {
+        if self.configured_listen_port != 0
+            && new_config.listen.port() != self.configured_listen_port
+        {
             return Err("cannot change listen port via dynamic reload (restart required)".into());
         }
         // Only the manager holding the membership (shard 0) renews.

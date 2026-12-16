@@ -7888,6 +7888,67 @@ fn a_controller_relay_at_an_interface_address_of_a_wildcard_bind_is_refused() {
     assert_eq!(pm.relays.addrs(), vec!["192.0.2.90:4000".parse().unwrap()]);
 }
 
+/// `reload` of `listen` against a node whose socket is bound at `bound`
+/// after starting from a config with `configured` (#467).
+fn reload_listen(configured: &str, bound: &str, reloaded: &str) -> Result<(), String> {
+    let kp = generate_keypair();
+    let mut pm = PeerManager::new(
+        kp.private,
+        kp.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    pm.set_listen_addr(configured.parse().unwrap());
+    pm.set_bound_listen_addr(bound.parse().unwrap());
+    let dir = crate::ctrl_state::test_dir(&format!("reload-listen-{bound}-{reloaded}"));
+    let conf = dir.join("yipd.conf");
+    let hex = |b: &[u8; 32]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    std::fs::write(
+        &conf,
+        format!(
+            "local_private={}\nlocal_public={}\nlisten={reloaded}\n\
+             peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+             peer_endpoint=127.0.0.1:51820\ndevice=yip0\n",
+            hex(&kp.private),
+            hex(&kp.public)
+        ),
+    )
+    .unwrap();
+    let got = pm.reload_config(Some(conf.to_str().unwrap())).map(|_| ());
+    let _ = std::fs::remove_dir_all(&dir);
+    got
+}
+
+#[test]
+fn reload_compares_the_configured_listen_port_not_the_bound_one() {
+    // The 443 -> 8443 fallback: the config still says 443.
+    assert_eq!(
+        reload_listen("0.0.0.0:443", "0.0.0.0:8443", "0.0.0.0:443"),
+        Ok(())
+    );
+    // An ephemeral port: the config still says 0.
+    assert_eq!(
+        reload_listen("0.0.0.0:0", "0.0.0.0:40123", "0.0.0.0:0"),
+        Ok(())
+    );
+    // A changed port is still refused.
+    let err = reload_listen("0.0.0.0:443", "0.0.0.0:8443", "0.0.0.0:8443").unwrap_err();
+    assert!(err.contains("listen port"), "{err}");
+}
+
+#[test]
+fn the_bound_listen_address_is_what_the_own_address_check_and_status_use() {
+    let mut pm = pm_without_relays(&[]);
+    pm.set_listen_addr("0.0.0.0:443".parse().unwrap());
+    pm.set_bound_listen_addr("192.0.2.90:4000".parse().unwrap());
+    assert_eq!(pm.listen_port(), 4000);
+    pm.set_relay_list(&one_relay_list(), 10);
+    assert!(pm.relays.is_empty(), "192.0.2.90:4000 is this node");
+}
+
 #[test]
 fn two_relayed_peers_on_one_relay_keep_its_carrying_bit() {
     let (mut pm, _node) = relayed_peer_on_two_relays();

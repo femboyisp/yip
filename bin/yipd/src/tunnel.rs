@@ -746,7 +746,7 @@ pub fn clamp_reactor_timeout_ms(
 /// at this node is recognised by the port it actually listens on (#467).
 fn bind_dataplane_udp(config: &Config, manager: &mut PeerManager) -> io::Result<UdpSocket> {
     let sock = crate::port::bind_udp(config.listen, config.listen_port_auto)?;
-    manager.set_listen_addr(sock.local_addr()?);
+    manager.set_bound_listen_addr(sock.local_addr()?);
     set_socket_buffers(&sock, yip_io::DEFAULT_SOCKET_BUFFER_BYTES)?;
     sock.set_nonblocking(true)?;
     Ok(sock)
