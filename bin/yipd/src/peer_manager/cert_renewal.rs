@@ -278,11 +278,22 @@ pub(crate) fn save_cert(path: &Path, cert: &Cert) -> io::Result<()> {
 
 /// Replaces `path` with `contents` atomically: a temporary file beside it,
 /// written, synced and renamed over it, so a crash leaves the old contents
-/// or the new, never a torn file. Mode 0600 on Unix. A symlinked `path` is
-/// written through to the file it names.
+/// or the new, never a torn file. Mode 0600 on Unix.
+///
+/// A symlinked `path` is written through to the file it names, but on Unix
+/// only through links the operator made (see [`resolve_destination`]):
+/// every symlink met while resolving the path, the file's own and any
+/// directory's, is checked. Otherwise the save fails with an error naming
+/// the path and nothing is written, so someone who can write to a shared
+/// state directory cannot plant `<state> -> /etc/shadow` and have a root
+/// yipd overwrite the target. On Windows any link is followed, as before.
 pub(crate) fn write_private_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     // Renaming over a symlink would replace the link, leaving its target
-    // with the old contents.
+    // with the old contents, so the path is resolved first: on Unix once,
+    // checking each link on the way, and the result is what is written.
+    #[cfg(unix)]
+    let resolved = resolve_destination(path)?;
+    #[cfg(not(unix))]
     let resolved = std::fs::canonicalize(path).or_else(|_| std::path::absolute(path))?;
     let path = resolved.as_path();
     let name = path
@@ -322,6 +333,149 @@ pub(crate) fn write_private_atomic(path: &Path, contents: &[u8]) -> io::Result<(
         }
     }
     Ok(())
+}
+
+/// The most links followed while resolving a save's path, like the
+/// kernel's own limit on a path walk.
+#[cfg(unix)]
+const MAX_LINK_HOPS: usize = 40;
+
+/// Resolves a save's `path` to the physical file it names, refusing a
+/// path that leads through a symlink the operator may not have made. The
+/// path is walked one component at a time, the way the kernel resolves it
+/// (a `..` after a link climbs from the link's target), and every symlink
+/// met, the file's own or a directory's, including those inside a link's
+/// target, must pass [`link_may_be_followed`] for its owner and for the
+/// owner and mode of the directory holding it. The first component that
+/// is not there (a file not saved yet) ends the walk: it and the rest are
+/// appended as given, refused if the rest holds a `..`. Any other error
+/// reading a component is returned. The save writes the path returned, so the path is
+/// resolved only once: a link planted at the file's name afterwards is
+/// replaced by the rename, never followed.
+///
+/// Limits, on purpose:
+/// - Only the directory holding each link is checked, not its ancestors,
+///   and POSIX ACLs are not read: a directory's mode bits are taken as
+///   who can change it.
+/// - The directories of the returned path are not held open, so whoever
+///   can write to one of their parents could still swap one before the
+///   write; that is the ancestor check left out above.
+/// - Under a root yipd, a link into a single-user Nix store (owned by an
+///   ordinary user) is refused: that user can change the link.
+#[cfg(unix)]
+fn resolve_destination(path: &Path) -> io::Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+    let euid = yip_io::get_current_uid();
+    // Components still to resolve, the next one last.
+    let mut todo: Vec<std::ffi::OsString> = Vec::new();
+    let push = |todo: &mut Vec<std::ffi::OsString>, p: &Path| {
+        todo.extend(p.components().rev().map(|c| c.as_os_str().to_owned()));
+    };
+    push(&mut todo, &std::path::absolute(path)?);
+    // The directory reached so far: real, no links left in it.
+    let mut resolved = PathBuf::from("/");
+    let mut hops_left = MAX_LINK_HOPS;
+    while let Some(part) = todo.pop() {
+        match Path::new(&part).components().next() {
+            Some(Component::RootDir) => resolved = PathBuf::from("/"),
+            Some(Component::ParentDir) => {
+                resolved.pop();
+            }
+            Some(Component::Normal(name)) => {
+                let next = resolved.join(name);
+                let meta = match std::fs::symlink_metadata(&next) {
+                    Ok(meta) => meta,
+                    // Not there (yet): nothing further to follow, but a
+                    // `..` below it could not be resolved, so it is refused.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        let climbs = todo.iter().any(|p| {
+                            Path::new(p).components().next() == Some(Component::ParentDir)
+                        });
+                        if climbs {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!(
+                                    "{}: `..` below {}, which does not exist",
+                                    path.display(),
+                                    next.display()
+                                ),
+                            ));
+                        }
+                        let mut rest = next;
+                        rest.extend(todo.iter().rev());
+                        return Ok(rest);
+                    }
+                    Err(e) => {
+                        return Err(io::Error::new(
+                            e.kind(),
+                            format!("{}: cannot read {}: {e}", path.display(), next.display()),
+                        ))
+                    }
+                };
+                if !meta.file_type().is_symlink() {
+                    resolved = next;
+                    continue;
+                }
+                hops_left = hops_left.checked_sub(1).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "{}: more than {MAX_LINK_HOPS} symlinks to follow",
+                            path.display()
+                        ),
+                    )
+                })?;
+                let refuse = |why: String| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "{}: refusing to write through the symlink {} ({why}); make it a \
+                             plain file, or have yipd's user or root own the link and its \
+                             directory, writable by no one else",
+                            path.display(),
+                            next.display(),
+                        ),
+                    )
+                };
+                let dir = std::fs::symlink_metadata(&resolved)
+                    .map_err(|e| refuse(format!("cannot read {}: {e}", resolved.display())))?;
+                if !link_may_be_followed(meta.uid(), dir.uid(), dir.mode(), euid) {
+                    return Err(refuse(format!(
+                        "owned by uid {}, in {} owned by uid {} with mode {:o}",
+                        meta.uid(),
+                        resolved.display(),
+                        dir.uid(),
+                        dir.mode() & 0o7777,
+                    )));
+                }
+                let target = std::fs::read_link(&next).map_err(|e| refuse(e.to_string()))?;
+                // Resolved from the link's directory; an absolute target
+                // starts again from `/`.
+                push(&mut todo, &target);
+            }
+            // `.` (only ever leading a link's target) changes nothing.
+            _ => {}
+        }
+    }
+    Ok(resolved)
+}
+
+/// Whether a save may follow a symlink owned by `link_uid`, in a directory
+/// owned by `dir_uid` with mode `dir_mode`, when yipd runs as `euid`. Like
+/// `fs.protected_symlinks` and sshd's StrictModes, both the link and its
+/// directory must belong to yipd's euid or root, so nobody else made the
+/// link or can swap it; and the directory must not be writable by group
+/// or others, unless it is sticky: then only the link's owner, the
+/// directory's owner or root can replace the link, all of them trusted.
+#[cfg(unix)]
+fn link_may_be_followed(link_uid: u32, dir_uid: u32, dir_mode: u32, euid: u32) -> bool {
+    const GROUP_OR_OTHER_WRITE: u32 = 0o022;
+    const STICKY: u32 = 0o1000;
+    let trusted = |uid: u32| uid == euid || uid == 0;
+    let only_owner_writes = dir_mode & GROUP_OR_OTHER_WRITE == 0;
+    let sticky = dir_mode & STICKY != 0;
+    trusted(link_uid) && trusted(dir_uid) && (only_owner_writes || sticky)
 }
 
 #[cfg(test)]
@@ -486,6 +640,355 @@ mod tests {
         assert_eq!(read_back(&target), test_cert(200));
         assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "keep\n");
         assert!(!tmp.exists() && std::fs::symlink_metadata(&tmp).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A link is followed only when yipd or root owns it and its directory,
+    /// and nobody else can swap it: each case turns on one owner or one bit.
+    #[cfg(unix)]
+    #[test]
+    fn only_an_operators_link_may_be_followed() {
+        let (me, other) = (1000, 1001);
+        // Link and directory owned by yipd's euid or root, private dir.
+        assert!(link_may_be_followed(me, me, 0o700, me));
+        assert!(link_may_be_followed(me, 0, 0o755, me));
+        assert!(link_may_be_followed(0, me, 0o700, me));
+        assert!(link_may_be_followed(0, 0, 0o755, me));
+        assert!(link_may_be_followed(0, 0, 0o700, 0));
+        // Another user's link.
+        assert!(!link_may_be_followed(other, other, 0o700, me));
+        assert!(!link_may_be_followed(other, me, 0o700, me));
+        assert!(!link_may_be_followed(other, 0, 0o755, me));
+        // A link in another user's directory: its owner could swap it.
+        assert!(!link_may_be_followed(0, other, 0o755, me));
+        assert!(!link_may_be_followed(me, other, 0o700, me));
+        // Group or others can write the directory: refused.
+        assert!(!link_may_be_followed(me, me, 0o720, me));
+        assert!(!link_may_be_followed(me, me, 0o702, me));
+        assert!(!link_may_be_followed(me, me, 0o777, me));
+        assert!(!link_may_be_followed(0, 0, 0o775, me));
+        // Sticky (like /tmp): only trusted users can replace the link.
+        assert!(link_may_be_followed(me, 0, 0o1777, me));
+        assert!(link_may_be_followed(0, 0, 0o1777, me));
+        assert!(link_may_be_followed(0, me, 0o1777, me));
+        assert!(!link_may_be_followed(me, other, 0o1777, me));
+        assert!(!link_may_be_followed(0, other, 0o1777, me));
+        assert!(!link_may_be_followed(other, 0, 0o1777, me));
+        // Sticky alone does not make another user's link trusted.
+        assert!(!link_may_be_followed(other, other, 0o1700, me));
+    }
+
+    /// A symlink in a directory others can write (`<state> -> /etc/shadow`
+    /// planted in a shared state directory) is refused, naming the path,
+    /// and its target is left as it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_refuses_a_link_others_could_have_planted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("yipd-save-planted-{}", std::process::id()));
+        private_dir(&dir);
+        private_dir(&dir.join("real"));
+        let target = dir.join("real").join("shadow");
+        std::fs::write(&target, "old\n").unwrap();
+        for mode in [0o770, 0o707, 0o777] {
+            let shared = dir.join(format!("shared-{mode:o}"));
+            std::fs::create_dir(&shared).unwrap();
+            std::fs::set_permissions(&shared, PermissionsExt::from_mode(mode)).unwrap();
+            let link = shared.join("node.cert");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+
+            let err = save_cert(&link, &test_cert(200)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{mode:o}");
+            assert!(
+                err.to_string().contains(&link.display().to_string()),
+                "{err}"
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "old\n");
+            assert!(std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            let names: Vec<_> = std::fs::read_dir(&shared)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names, vec![std::ffi::OsString::from("node.cert")]);
+        }
+        let names: Vec<_> = std::fs::read_dir(dir.join("real"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from("shadow")],
+            "no temp file"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every link in a chain is checked: the operator's own link does not
+    /// vouch for one it leads to in a shared directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_checks_each_link_in_a_chain() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("yipd-save-chain-{}", std::process::id()));
+        private_dir(&dir);
+        private_dir(&dir.join("real"));
+        let target = dir.join("real").join("shadow");
+        std::fs::write(&target, "old\n").unwrap();
+        let shared = dir.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, PermissionsExt::from_mode(0o777)).unwrap();
+        std::os::unix::fs::symlink(&target, shared.join("hop")).unwrap();
+        let link = dir.join("node.cert");
+        // Relative, so it resolves against the link's own directory.
+        std::os::unix::fs::symlink("shared/hop", &link).unwrap();
+
+        // An absolute target leads to the same link.
+        let absolute = dir.join("abs.cert");
+        std::os::unix::fs::symlink(shared.join("hop"), &absolute).unwrap();
+
+        for start in [&link, &absolute] {
+            let err = save_cert(start, &test_cert(200)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert!(err.to_string().contains("shared/hop"), "{err}");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "old\n");
+        }
+
+        // The same chain through private directories is written through.
+        std::fs::set_permissions(&shared, PermissionsExt::from_mode(0o700)).unwrap();
+        save_cert(&link, &test_cert(200)).unwrap();
+        assert_eq!(read_back(&target), test_cert(200));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A directory link is checked like a file's: `shared/sub -> <elsewhere>`
+    /// planted in a group-writable directory is refused for
+    /// `shared/sub/node.cert`, and the file it leads to is untouched.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_refuses_a_planted_directory_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("yipd-save-dirlink-{}", std::process::id()));
+        private_dir(&dir);
+        private_dir(&dir.join("elsewhere"));
+        let target = dir.join("elsewhere").join("node.cert");
+        std::fs::write(&target, "old\n").unwrap();
+        let shared = dir.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, PermissionsExt::from_mode(0o770)).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), shared.join("sub")).unwrap();
+
+        let err = save_cert(&shared.join("sub").join("node.cert"), &test_cert(200)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            err.to_string()
+                .contains(&shared.join("sub").display().to_string()),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old\n");
+        let names: Vec<_> = std::fs::read_dir(dir.join("elsewhere"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("node.cert")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The operator's own directory link, in a private directory, is
+    /// followed; a `..` after it climbs from the link's target, as the
+    /// kernel resolves it, so a link found up there is checked too.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_follows_an_operators_directory_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("yipd-save-oplink-{}", std::process::id()));
+        private_dir(&dir);
+        private_dir(&dir.join("real"));
+        private_dir(&dir.join("real").join("sub"));
+        std::os::unix::fs::symlink("real/sub", dir.join("certs")).unwrap();
+
+        let path = dir.join("certs").join("node.cert");
+        save_cert(&path, &test_cert(200)).unwrap();
+        assert_eq!(read_back(&dir.join("real/sub/node.cert")), test_cert(200));
+
+        // `certs/../node.cert` is `real/node.cert`, here a link in a
+        // directory others can write: refused, never written through.
+        let elsewhere = dir.join("elsewhere");
+        std::fs::write(&elsewhere, "old\n").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join("real/node.cert")).unwrap();
+        std::fs::set_permissions(dir.join("real"), PermissionsExt::from_mode(0o770)).unwrap();
+        let up = dir.join("certs").join("..").join("node.cert");
+        let err = save_cert(&up, &test_cert(300)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("real/node.cert"), "{err}");
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "old\n");
+
+        // Made private again, the same path is written through.
+        std::fs::set_permissions(dir.join("real"), PermissionsExt::from_mode(0o700)).unwrap();
+        save_cert(&up, &test_cert(300)).unwrap();
+        assert_eq!(read_back(&elsewhere), test_cert(300));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Up to 40 links are followed, as by the kernel; the 41st is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_follows_at_most_40_links() {
+        let dir = std::env::temp_dir().join(format!("yipd-save-hops-{}", std::process::id()));
+        private_dir(&dir);
+        let target = dir.join("node.cert");
+        std::fs::write(&target, "old\n").unwrap();
+        // l1 -> node.cert, l2 -> l1, ..., l41 -> l40.
+        let mut prev = target.clone();
+        for i in 1..=41 {
+            let link = dir.join(format!("l{i}"));
+            std::os::unix::fs::symlink(&prev, &link).unwrap();
+            prev = link;
+        }
+        save_cert(&dir.join("l40"), &test_cert(200)).unwrap();
+        assert_eq!(read_back(&target), test_cert(200));
+        let err = save_cert(&dir.join("l41"), &test_cert(300)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("more than 40 symlinks"), "{err}");
+        assert_eq!(read_back(&target), test_cert(200));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The path a save writes is resolved once, here: through an
+    /// operator's links it is the physical file, as `canonicalize` gives;
+    /// a file not there yet is its resolved directory plus the name, and
+    /// below a missing directory the rest is kept as given.
+    #[cfg(unix)]
+    #[test]
+    fn the_destination_is_resolved_to_the_physical_path() {
+        let dir = std::env::temp_dir().join(format!("yipd-save-resolve-{}", std::process::id()));
+        private_dir(&dir);
+        private_dir(&dir.join("real"));
+        std::os::unix::fs::symlink("real", dir.join("certs")).unwrap();
+        std::fs::write(dir.join("real/node.cert"), "old\n").unwrap();
+        std::os::unix::fs::symlink("certs/node.cert", dir.join("link.cert")).unwrap();
+        let real = std::fs::canonicalize(dir.join("real")).unwrap();
+
+        for existing in [dir.join("certs/node.cert"), dir.join("link.cert")] {
+            assert_eq!(
+                resolve_destination(&existing).unwrap(),
+                std::fs::canonicalize(&existing).unwrap()
+            );
+        }
+        assert_eq!(
+            resolve_destination(&dir.join("certs/new.cert")).unwrap(),
+            real.join("new.cert")
+        );
+        assert_eq!(
+            resolve_destination(&dir.join("certs/missing/x/new.cert")).unwrap(),
+            real.join("missing/x/new.cert")
+        );
+        // A plain path with no links is itself.
+        assert_eq!(
+            resolve_destination(&real.join("node.cert")).unwrap(),
+            real.join("node.cert")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An operator's dangling link is written through: it stays a link and
+    /// the file it names is created. A dangling link planted where others
+    /// can write is still refused, and nothing is created.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_writes_through_an_operators_dangling_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("yipd-save-dangling-{}", std::process::id()));
+        private_dir(&dir);
+        private_dir(&dir.join("real"));
+        let target = dir.join("real").join("node.cert");
+        let link = dir.join("node.cert");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        save_cert(&link, &test_cert(200)).unwrap();
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(read_back(&target), test_cert(200));
+
+        let shared = dir.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, PermissionsExt::from_mode(0o770)).unwrap();
+        let planted_target = dir.join("real").join("planted");
+        let planted = shared.join("node.cert");
+        std::os::unix::fs::symlink(&planted_target, &planted).unwrap();
+        let err = save_cert(&planted, &test_cert(300)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(std::fs::symlink_metadata(&planted_target).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A `..` below a missing directory cannot be resolved, so it is
+    /// refused; a path through a plain file fails rather than counting as
+    /// missing.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_refuses_what_it_cannot_resolve() {
+        let dir = std::env::temp_dir().join(format!("yipd-save-unres-{}", std::process::id()));
+        private_dir(&dir);
+        let up = dir.join("missing").join("..").join("node.cert");
+        let err = resolve_destination(&up).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains(&up.display().to_string()), "{err}");
+        assert!(save_cert(&up, &test_cert(200)).is_err());
+        assert!(std::fs::symlink_metadata(dir.join("node.cert")).is_err());
+
+        std::fs::write(dir.join("file"), "x").unwrap();
+        let through = dir.join("file").join("node.cert");
+        let err = resolve_destination(&through).unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            err.to_string().contains(&through.display().to_string()),
+            "{err}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A link loop is refused rather than walked for ever.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_refuses_a_link_loop() {
+        let dir = std::env::temp_dir().join(format!("yipd-save-loop-{}", std::process::id()));
+        private_dir(&dir);
+        std::os::unix::fs::symlink(dir.join("b"), dir.join("a")).unwrap();
+        std::os::unix::fs::symlink(dir.join("a"), dir.join("b")).unwrap();
+        let err = save_cert(&dir.join("a"), &test_cert(200)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("more than 40 symlinks"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// In a sticky directory (like `/tmp`) yipd's own link is still
+    /// written through: only its owner or root could replace it.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_writes_through_its_own_link_in_a_sticky_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("yipd-save-sticky-{}", std::process::id()));
+        private_dir(&dir);
+        private_dir(&dir.join("real"));
+        let target = dir.join("real").join("node.cert");
+        std::fs::write(&target, "old\n").unwrap();
+        let sticky = dir.join("sticky");
+        std::fs::create_dir(&sticky).unwrap();
+        std::fs::set_permissions(&sticky, PermissionsExt::from_mode(0o1777)).unwrap();
+        let link = sticky.join("node.cert");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        save_cert(&link, &test_cert(200)).unwrap();
+        assert_eq!(read_back(&target), test_cert(200));
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
