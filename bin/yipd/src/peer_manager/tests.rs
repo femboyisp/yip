@@ -7843,3 +7843,16 @@ fn relookups_still_run_after_the_idle_lookup_loop() {
     }
     assert_eq!(pm.peers[0].relay_track.relookup_ms, Some(32_000));
 }
+
+#[test]
+fn a_controller_relay_at_our_listen_address_is_refused() {
+    let mut pm = pm_without_relays(&[]);
+    pm.set_listen_addr("192.0.2.90:4000".parse().unwrap());
+    assert_eq!(pm.listen_port(), 4000);
+    pm.set_relay_list(&one_relay_list(), 10);
+    assert!(pm.relays.is_empty(), "192.0.2.90:4000 is this node");
+    // Bound elsewhere, the same list is taken.
+    pm.set_listen_addr("192.0.2.91:4000".parse().unwrap());
+    pm.set_relay_list(&one_relay_list(), 20);
+    assert_eq!(pm.relays.addrs(), vec!["192.0.2.90:4000".parse().unwrap()]);
+}

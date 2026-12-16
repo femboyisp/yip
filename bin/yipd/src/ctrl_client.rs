@@ -133,6 +133,20 @@ pub struct Advertise {
     /// The UDP listen port; without `endpoint` the controller pairs it with
     /// the address it sees the request come from.
     pub listen_port: Option<u16>,
+    /// The UDP listen address (not sent): a controller relay list naming
+    /// this node is refused (#455).
+    pub listen_addr: Option<std::net::SocketAddr>,
+}
+
+impl Advertise {
+    /// This node's address for the relay-list check: the listen address,
+    /// else the listen port on every address.
+    fn own_addr(&self) -> Option<std::net::SocketAddr> {
+        self.listen_addr.or_else(|| {
+            self.listen_port
+                .map(|p| std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, p)))
+        })
+    }
 }
 
 fn send_heartbeat(
@@ -657,7 +671,7 @@ fn stream_sync_once(
             return true;
         }
         let mut delta = delta;
-        vet_relays(&mut delta, advertise.listen_port);
+        vet_relays(&mut delta, advertise.own_addr());
         saver.note(&delta);
         tx.send(delta).is_ok()
     })
@@ -669,22 +683,22 @@ fn stream_sync_once(
 /// list must then pass [`crate::relay_set::check_relay_list`]. A name that
 /// does not resolve, or a list the node would refuse, drops the delta's
 /// list (with a warning), so the node and the saved map keep the last good
-/// one. `own_port`: this node's UDP listen port.
-fn vet_relays(delta: &mut NetmapDelta, own_port: Option<u16>) {
+/// one. `own`: this node's UDP listen address.
+fn vet_relays(delta: &mut NetmapDelta, own: Option<std::net::SocketAddr>) {
     vet_relays_with(
         delta,
         &|host: &str, port: u16| {
             use std::net::ToSocketAddrs as _;
             (host, port).to_socket_addrs().ok()?.next()
         },
-        own_port,
+        own,
     );
 }
 
 fn vet_relays_with(
     delta: &mut NetmapDelta,
     resolve: &dyn Fn(&str, u16) -> Option<std::net::SocketAddr>,
-    own_port: Option<u16>,
+    own: Option<std::net::SocketAddr>,
 ) {
     let Some(list) = delta.relays.as_mut() else {
         return;
@@ -706,7 +720,7 @@ fn vet_relays_with(
             }
         }
     }
-    if let Err(why) = crate::relay_set::check_relay_list(list, own_port) {
+    if let Err(why) = crate::relay_set::check_relay_list(list, own) {
         eprintln!("yipd: refusing the controller's relay list: {why}; keeping the current relays");
         delta.relays = None;
     }
@@ -1003,6 +1017,7 @@ mod tests {
         let adv = Advertise {
             endpoint: Some("198.51.100.1:443".into()),
             listen_port: Some(41000),
+            listen_addr: None,
         };
         send_heartbeat(
             &endpoint(&url),
@@ -1356,6 +1371,22 @@ mod tests {
     }
 
     #[test]
+    fn the_own_address_is_the_listen_address_else_the_port() {
+        let a = Advertise {
+            listen_addr: Some("192.0.2.5:4000".parse().unwrap()),
+            listen_port: Some(4000),
+            ..Advertise::default()
+        };
+        assert_eq!(a.own_addr(), Some("192.0.2.5:4000".parse().unwrap()));
+        let a = Advertise {
+            listen_port: Some(4000),
+            ..Advertise::default()
+        };
+        assert_eq!(a.own_addr(), Some("0.0.0.0:4000".parse().unwrap()));
+        assert_eq!(Advertise::default().own_addr(), None);
+    }
+
+    #[test]
     fn ctrl_a_refused_relay_list_is_not_cached() {
         use yip_proto::ctrl::RelayEndpoint;
         let ep = |uri: &str| RelayEndpoint {
@@ -1374,7 +1405,7 @@ mod tests {
         let good = vec![ep("198.51.100.1:7000")];
         let mut d = delta(1, true);
         d.relays = Some(good.clone());
-        vet_relays_with(&mut d, &no_dns, Some(51820));
+        vet_relays_with(&mut d, &no_dns, Some("0.0.0.0:51820".parse().unwrap()));
         assert_eq!(d.relays.as_ref(), Some(&good));
         saver.note(&d);
         for bad in [
@@ -1391,7 +1422,7 @@ mod tests {
         ] {
             let mut d = delta(2, false);
             d.relays = Some(bad.clone());
-            vet_relays_with(&mut d, &no_dns, Some(51820));
+            vet_relays_with(&mut d, &no_dns, Some("0.0.0.0:51820".parse().unwrap()));
             assert_eq!(d.relays, None, "{bad:?}");
             saver.note(&d);
         }

@@ -999,7 +999,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 let mut manager = create_peer_manager(&cfg, &peers, shard_id, &relay_addrs)?;
                 manager.set_num_shards(num_shards);
                 manager.set_shard_id(shard_id);
-                manager.set_listen_port(cfg.listen.port());
+                manager.set_listen_addr(cfg.listen);
                 if shard_id == 0 {
                     let control_handle = if let Some(ref path) = cfg.control_socket {
                         Some(crate::control::ControlHandle::bind_configured(path, &cfg.control_roles)?)

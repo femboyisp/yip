@@ -654,6 +654,10 @@ pub struct PeerManager {
     /// Loop start time for uptime reporting.
     start_time: std::time::Instant,
     listen_port: u16,
+    /// The IP the data-plane socket listens on (unspecified: every
+    /// address, or not yet known); with `listen_port`, the address
+    /// controller relay lists may not name (#455).
+    listen_ip: std::net::IpAddr,
     /// Optional online Threshold CA coordinator address for automated 70% TTL certificate rotation.
     pub threshold_ca_server: Option<SocketAddr>,
     /// Monotonic timestamp in milliseconds of the last certificate renewal check.
@@ -936,6 +940,7 @@ impl PeerManager {
             device_name: "yip0".into(),
             start_time: std::time::Instant::now(),
             listen_port: 443,
+            listen_ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
             threshold_ca_server: None,
             last_cert_check_ms: 0,
             cert_renewal: cert_renewal::CertRenewal::default(),
@@ -1226,8 +1231,8 @@ impl PeerManager {
             }
             return;
         }
-        let own_port = (self.listen_port != 0).then_some(self.listen_port);
-        let mut next = match crate::relay_set::check_relay_list(list, own_port) {
+        let own = SocketAddr::new(self.listen_ip, self.listen_port);
+        let mut next = match crate::relay_set::check_relay_list(list, Some(own)) {
             Ok(next) => next,
             Err(why) => {
                 if self.relay_list_refused.as_deref() != Some(list) {
@@ -2066,6 +2071,13 @@ impl PeerManager {
     /// Set the active UDP listen port.
     pub fn set_listen_port(&mut self, port: u16) {
         self.listen_port = port;
+    }
+
+    /// The data-plane listen address: its port ([`Self::set_listen_port`])
+    /// and its IP, which controller relay lists may not name.
+    pub fn set_listen_addr(&mut self, addr: SocketAddr) {
+        self.listen_port = addr.port();
+        self.listen_ip = addr.ip();
     }
 
     /// Set the path to the daemon configuration file.

@@ -46,11 +46,12 @@ pub const MAX_RELAYS: usize = 2;
 /// A controller relay list (#386) as `(id, address)` per relay, or why it is
 /// refused: one or two distinct UDP `ip:port` entries (a `host:port` here is
 /// one that did not resolve), none unspecified, port 0, multicast,
-/// broadcast, or this node itself (loopback at `own_port`). The id is the
-/// entry's `rendezvous=` form, [`crate::tunnel::relay_id`].
+/// broadcast, or this node itself ([`is_own_addr`] of `own`, the node's
+/// listen address). The id is the entry's `rendezvous=` form,
+/// [`crate::tunnel::relay_id`].
 pub fn check_relay_list(
     list: &[yip_proto::ctrl::RelayEndpoint],
-    own_port: Option<u16>,
+    own: Option<SocketAddr>,
 ) -> Result<Vec<(String, SocketAddr)>, String> {
     if list.is_empty() || list.len() > MAX_RELAYS {
         return Err(format!(
@@ -72,7 +73,7 @@ pub fn check_relay_list(
         if ip.is_unspecified() || ip.is_multicast() || broadcast || addr.port() == 0 {
             return Err(bad("is not a unicast address"));
         }
-        if ip.is_loopback() && own_port.is_some_and(|p| p != 0 && p == addr.port()) {
+        if own.is_some_and(|own| is_own_addr(addr, own)) {
             return Err(bad("is this node"));
         }
         if out.iter().any(|(_, a)| *a == addr) {
@@ -84,6 +85,16 @@ pub fn check_relay_list(
         ));
     }
     Ok(out)
+}
+
+/// Whether `addr` is this node, listening at `listen` (#455): the same
+/// port, at the listen IP or at loopback. A wildcard listen matches only
+/// loopback (yipd keeps no list of the host's interface addresses), and
+/// port 0 (not yet known) matches nothing.
+fn is_own_addr(addr: SocketAddr, listen: SocketAddr) -> bool {
+    listen.port() != 0
+        && addr.port() == listen.port()
+        && (addr.ip().is_loopback() || addr.ip() == listen.ip())
 }
 
 /// One relay's state, for the control socket's status.
@@ -827,26 +838,41 @@ mod tests {
     }
 
     #[test]
-    fn only_loopback_at_our_own_port_is_this_node() {
+    fn a_relay_at_our_own_listen_address_is_this_node() {
         let e = |uri: &str| yip_proto::ctrl::RelayEndpoint {
             id: uri.into(),
             uri: uri.into(),
         };
+        let own = |s: &str| Some(s.parse::<SocketAddr>().unwrap());
+        let is_us =
+            |uri: &str, listen: Option<SocketAddr>| match check_relay_list(&[e(uri)], listen) {
+                Ok(_) => false,
+                Err(why) => {
+                    assert!(why.contains("is this node"), "{why}");
+                    true
+                }
+            };
+        // The explicit listen address, either family.
+        assert!(is_us("192.0.2.1:5000", own("192.0.2.1:5000")));
+        assert!(is_us("[2001:db8::1]:5000", own("[2001:db8::1]:5000")));
         assert!(
-            check_relay_list(&[e("192.0.2.1:5000")], Some(5000)).is_ok(),
-            "another host at our port"
+            !is_us("192.0.2.1:5000", own("192.0.2.2:5000")),
+            "another host"
         );
         assert!(
-            check_relay_list(&[e("127.0.0.1:6000")], Some(5000)).is_ok(),
-            "loopback at another port"
+            !is_us("192.0.2.1:5001", own("192.0.2.1:5000")),
+            "another port"
         );
-        assert!(
-            check_relay_list(&[e("127.0.0.1:5000")], Some(0)).is_ok(),
-            "port 0: our port is unknown"
-        );
-        assert!(check_relay_list(&[e("127.0.0.1:5000")], Some(5000))
-            .unwrap_err()
-            .contains("is this node"));
+        // Loopback at our port, whatever we bound.
+        assert!(is_us("127.0.0.1:5000", own("0.0.0.0:5000")));
+        assert!(is_us("[::1]:5000", own("[::]:5000")));
+        assert!(is_us("127.0.0.1:5000", own("192.0.2.1:5000")));
+        assert!(!is_us("127.0.0.1:6000", own("0.0.0.0:5000")));
+        // A wildcard bind matches no other address (no interface list).
+        assert!(!is_us("192.0.2.1:5000", own("0.0.0.0:5000")));
+        // Port 0 or no address: our address is unknown.
+        assert!(!is_us("127.0.0.1:5000", own("127.0.0.1:0")));
+        assert!(!is_us("127.0.0.1:5000", None));
     }
 
     #[test]

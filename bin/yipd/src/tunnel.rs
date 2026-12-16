@@ -679,6 +679,7 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
                 crate::ctrl_client::Advertise {
                     endpoint: config.control_endpoint.clone(),
                     listen_port: Some(config.listen.port()),
+                    listen_addr: Some(config.listen),
                 },
                 config
                     .control_state
@@ -690,7 +691,7 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
             }
         }
     }
-    manager.set_listen_port(config.listen.port());
+    manager.set_listen_addr(config.listen);
     manager.set_config_path(config.config_path.clone());
     if let Some(mtu) = config.mtu {
         manager.set_mtu(mtu);
