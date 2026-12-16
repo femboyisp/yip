@@ -1290,11 +1290,20 @@ impl PeerManager {
     }
 
     /// Shard 0: a worker queue dropped the `ShardMsg::RelayVia` for
-    /// `peer_pk`, so forget the announcement; the next tick makes it again.
+    /// `peer_pk`, so forget the announcement and rerun the relay peer pass
+    /// on the next tick, which makes it again.
     pub fn relay_via_lost(&mut self, peer_pk: &[u8; 32]) {
         if let Some(idx) = self.index_of_pubkey(peer_pk) {
             self.peers[idx].relay_track.via = None;
+            self.rerun_relay_pass();
         }
+    }
+
+    /// Run the relay peer pass on the next tick rather than up to
+    /// [`RELAY_PEER_PASS_MS`] later: a peer's relay, or whether it has a
+    /// session to announce, changed, and worker shards should hear at once.
+    pub(super) fn rerun_relay_pass(&mut self) {
+        self.relay_pass_ms = None;
     }
 
     /// Record whether the config pins CA keys (`ca_public`), on every shard:

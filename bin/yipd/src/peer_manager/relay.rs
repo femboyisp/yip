@@ -93,7 +93,11 @@ impl PeerManager {
         if let Some(slot) = self.relay_rx_pending {
             let track = &mut self.peers[idx].relay_track;
             track.confirm(slot, now_ms);
-            track.rx_slot = Some(slot);
+            if track.rx_slot != Some(slot) {
+                track.rx_slot = Some(slot);
+                // A new session, or a switch: tell worker shards now.
+                self.rerun_relay_pass();
+            }
         }
     }
 

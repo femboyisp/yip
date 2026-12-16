@@ -7861,3 +7861,59 @@ fn a_controller_relay_at_our_listen_address_is_refused() {
     pm.set_relay_list(&one_relay_list(), 20);
     assert_eq!(pm.relays.addrs(), vec!["192.0.2.90:4000".parse().unwrap()]);
 }
+
+#[test]
+fn two_relayed_peers_on_one_relay_keep_its_carrying_bit() {
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    // A second relayed peer, found nowhere: the primary carries it too.
+    pm.admit_member([0x52; 32], vec![], 0);
+    pm.peers[1].relay = true;
+    assert_eq!(pm.relay_slot(1), Some(0));
+    assert_eq!(pm.relay_carrying_mask(0), 0b01, "or, not xor");
+}
+
+#[test]
+fn a_switched_relay_is_announced_on_the_next_tick() {
+    let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
+    pm.set_num_shards(2);
+    pm.set_shard_id(0);
+    let vias = |pm: &mut PeerManager| -> Vec<SocketAddr> {
+        pm.drain_shard_msgs()
+            .filter_map(|m| match m {
+                ShardMsg::RelayVia { addr, .. } => Some(addr),
+                _ => None,
+            })
+            .collect()
+    };
+    let _ = pm.tick(0);
+    assert_eq!(vias(&mut pm), vec![mock_server()]);
+    // The peer's traffic arrives through the secondary: its egress moves
+    // there, and the workers hear of it on the next tick, not 250 ms on.
+    let dg = genuine_relayed(&mut pm_b, node, 10);
+    let _ = pm.on_udp(mock_server2(), &dg, 10);
+    assert_eq!(pm.relay_pass_ms, None, "the pass is due at once");
+    let _ = pm.tick(20);
+    assert_eq!(vias(&mut pm), vec![mock_server2()]);
+    // More through the same relay changes nothing: no extra pass.
+    let dg = genuine_relayed(&mut pm_b, node, 30);
+    let _ = pm.on_udp(mock_server2(), &dg, 30);
+    assert_eq!(pm.relay_pass_ms, Some(20));
+}
+
+#[test]
+fn a_dropped_session_or_a_lost_announcement_reruns_the_pass() {
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    let pk = pm.peers[0].pubkey;
+    let _ = pm.tick(0);
+    assert_eq!(pm.relay_pass_ms, Some(0));
+    pm.relay_via_lost(&pk);
+    assert_eq!(pm.relay_pass_ms, None, "a lost RelayVia");
+    let _ = pm.tick(10);
+    assert_eq!(pm.relay_pass_ms, Some(10));
+    pm.drop_session(0, 20);
+    assert_eq!(pm.relay_pass_ms, None, "a dropped session");
+    // An unknown key changes nothing.
+    let _ = pm.tick(30);
+    pm.relay_via_lost(&[0xEE; 32]);
+    assert_eq!(pm.relay_pass_ms, Some(30));
+}

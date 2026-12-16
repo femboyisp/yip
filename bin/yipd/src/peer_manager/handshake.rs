@@ -216,8 +216,10 @@ impl PeerManager {
     /// the next packet to the peer would wait forever.
     pub(super) fn drop_session(&mut self, idx: usize, now_ms: u64) {
         self.wake_peer(idx);
-        // Re-announce the peer's relay to worker shards once it is back (#386).
+        // Re-announce the peer's relay to worker shards once it is back (#386),
+        // and recompute the carrying mask without it (#455).
         self.peers[idx].relay_track.via = None;
+        self.rerun_relay_pass();
         let tags: Vec<u64> = if let PeerSessionState::Established(epochs) = &self.peers[idx].state {
             let mut t = vec![epochs.current.conn_tag()];
             if let Some(n) = epochs.next.as_ref() {
