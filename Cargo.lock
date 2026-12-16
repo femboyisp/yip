@@ -3448,6 +3448,7 @@ dependencies = [
  "libc",
  "quinn-proto",
  "rcgen",
+ "ring",
  "rustc-hash 2.1.3",
  "rustls",
  "serde",

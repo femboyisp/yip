@@ -344,16 +344,16 @@ impl CtrlSyncClient {
         node_id: String,
         sign_key: SigningKey,
         advertise: Advertise,
-        cache_path: Option<std::path::PathBuf>,
+        cache_file: Option<crate::ctrl_state::NetmapFile>,
     ) -> Result<Self, String> {
         let ep = parse_ctrl_url(control_url, opts)?;
         let controller = ep.resolved_handle();
         let (tx, rx) = mpsc::channel();
         // Start from the saved map: peers are up before (or without) the
         // controller, and the stream resumes after its revision.
-        let cache = cache_path
-            .as_deref()
-            .map(crate::ctrl_state::NetmapCache::load)
+        let cache = cache_file
+            .as_ref()
+            .map(|f| crate::ctrl_state::NetmapCache::load(&f.path, &f.seal))
             .unwrap_or_default();
         if !cache.peers.is_empty() || cache.relays.is_some() {
             let _ = tx.send(cache.as_snapshot());
@@ -368,7 +368,7 @@ impl CtrlSyncClient {
             .spawn(move || {
                 let _ = yip_io::unpin_current_thread();
                 let mut saver = CacheSaver {
-                    path: cache_path,
+                    file: cache_file,
                     cache,
                     dirty: false,
                     last_save: None,
@@ -412,7 +412,7 @@ impl CtrlSyncClient {
 
 /// Keeps the controller's map on disk, at most once a second.
 struct CacheSaver {
-    path: Option<std::path::PathBuf>,
+    file: Option<crate::ctrl_state::NetmapFile>,
     cache: crate::ctrl_state::NetmapCache,
     dirty: bool,
     last_save: Option<std::time::Instant>,
@@ -426,7 +426,7 @@ impl CacheSaver {
     }
 
     fn note_at(&mut self, d: &NetmapDelta, now: std::time::Instant) {
-        if self.path.is_none() || d.keepalive {
+        if self.file.is_none() || d.keepalive {
             return;
         }
         self.cache.merge(d);
@@ -447,9 +447,12 @@ impl CacheSaver {
         if !self.dirty {
             return;
         }
-        if let Some(p) = &self.path {
-            if let Err(e) = self.cache.save(p) {
-                eprintln!("yipd: saving the controller's map to {}: {e}", p.display());
+        if let Some(f) = &self.file {
+            if let Err(e) = self.cache.save(&f.path, &f.seal) {
+                eprintln!(
+                    "yipd: saving the controller's map to {}: {e}",
+                    f.path.display()
+                );
             }
         }
         self.dirty = false;
@@ -871,7 +874,8 @@ mod tests {
         .unwrap();
         d.upsert_peers.push(peer);
         cache.merge(&d);
-        cache.save(&path).unwrap();
+        let seal = || crate::ctrl_state::NetmapSeal::new(&[2; 32], "m", "n");
+        cache.save(&path, &seal()).unwrap();
 
         let mut client = CtrlSyncClient::start(
             &format!("http://127.0.0.1:{port}"),
@@ -880,7 +884,10 @@ mod tests {
             "n".into(),
             SigningKey::from_bytes(&[1; 32]),
             Advertise::default(),
-            Some(path.clone()),
+            Some(crate::ctrl_state::NetmapFile {
+                path: path.clone(),
+                seal: seal(),
+            }),
         )
         .unwrap();
         assert_eq!(client.last_rev(), 41, "resumes after the saved revision");
@@ -1120,8 +1127,12 @@ mod tests {
     fn the_map_is_saved_at_most_once_a_second_and_flushed() {
         let dir = crate::ctrl_state::test_dir("cache-saver");
         let path = dir.join("m.netmap");
+        let file = |p: &std::path::Path| crate::ctrl_state::NetmapFile {
+            path: p.to_path_buf(),
+            seal: crate::ctrl_state::NetmapSeal::new(&[3; 32], "m", "n"),
+        };
         let mut saver = CacheSaver {
-            path: Some(path.clone()),
+            file: Some(file(&path)),
             cache: Default::default(),
             dirty: false,
             last_save: None,
@@ -1136,7 +1147,10 @@ mod tests {
         let t0 = std::time::Instant::now();
         let ms = Duration::from_millis;
         saver.note_at(&delta(1, true), t0);
-        let saved = |p: &std::path::Path| crate::ctrl_state::NetmapCache::load(p).rev;
+        let saved = |p: &std::path::Path| {
+            let f = file(p);
+            crate::ctrl_state::NetmapCache::load(&f.path, &f.seal).rev
+        };
         assert_eq!(saved(&path), 1, "the first change is saved at once");
         saver.note_at(&delta(2, false), t0 + ms(999));
         assert_eq!(saved(&path), 1, "the next waits for the second to pass");
@@ -1150,7 +1164,7 @@ mod tests {
         // note() uses the clock: a fresh saver writes its first change at once.
         let path2 = dir.join("n.netmap");
         let mut fresh = CacheSaver {
-            path: Some(path2.clone()),
+            file: Some(file(&path2)),
             cache: Default::default(),
             dirty: false,
             last_save: None,
@@ -1160,7 +1174,7 @@ mod tests {
 
         // No path: nothing is kept.
         let mut none = CacheSaver {
-            path: None,
+            file: None,
             cache: Default::default(),
             dirty: false,
             last_save: None,
@@ -1365,8 +1379,12 @@ mod tests {
         let no_dns = |_: &str, _: u16| -> Option<std::net::SocketAddr> { None };
         let dir = crate::ctrl_state::test_dir("ctrl-refused-relays");
         let path = dir.join("n.netmap");
+        let seal = || crate::ctrl_state::NetmapSeal::new(&[4; 32], "m", "n");
         let mut saver = CacheSaver {
-            path: Some(path.clone()),
+            file: Some(crate::ctrl_state::NetmapFile {
+                path: path.clone(),
+                seal: seal(),
+            }),
             cache: crate::ctrl_state::NetmapCache::default(),
             dirty: false,
             last_save: None,
@@ -1397,7 +1415,7 @@ mod tests {
         }
         saver.flush();
         // A restart uses the last good list.
-        let back = crate::ctrl_state::NetmapCache::load(&path);
+        let back = crate::ctrl_state::NetmapCache::load(&path, &seal());
         assert_eq!(back.as_snapshot().relays, Some(good));
         let _ = std::fs::remove_dir_all(dir);
     }
