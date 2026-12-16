@@ -646,6 +646,9 @@ pub struct PeerManager {
     /// Reads how long the system has spent suspended: [`yip_io::clock::suspended_ms`],
     /// or a stand-in in tests.
     pub(crate) suspend_clock: fn() -> u64,
+    /// The host's interface addresses, read for each controller relay list
+    /// when the listen address is a wildcard (#467); a seam for tests.
+    pub(crate) local_ips: fn() -> Vec<std::net::IpAddr>,
     /// Peer removals queued for cross-shard broadcast.
     peer_removals: Vec<[u8; 32]>,
     /// Dynamic config reloads queued for cross-shard broadcast.
@@ -938,6 +941,7 @@ impl PeerManager {
             shard_msgs: Vec::new(),
             clock_offset_ms: 0,
             suspend_clock: yip_io::clock::suspended_ms,
+            local_ips: crate::relay_set::interface_ips,
             peer_removals: Vec::new(),
             config_reloads: Vec::new(),
             control: None,
@@ -1231,7 +1235,10 @@ impl PeerManager {
             return;
         }
         let own = SocketAddr::new(self.listen_ip, self.listen_port);
-        let next = match crate::relay_set::check_relay_list(list, Some(own)) {
+        // Read now, not cached: addresses come and go (DHCP, roaming), and
+        // lists arrive seldom (#467).
+        let local_ips = crate::relay_set::own_ips(Some(own), self.local_ips);
+        let next = match crate::relay_set::check_relay_list(list, Some(own), &local_ips) {
             Ok(next) => next,
             Err(why) => {
                 if self.relay_list_refused.as_deref() != Some(list) {

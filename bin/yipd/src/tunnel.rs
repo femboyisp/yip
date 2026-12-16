@@ -465,7 +465,7 @@ pub fn run(config: Config) -> io::Result<()> {
             .filter_map(|p| p.endpoint.map(|ep| (p.public_key, ep)))
             .collect();
         note_pipeline_unsupported(&config, "transport=quic", "the QUIC loop");
-        let sock = bind_dataplane_udp(&config)?;
+        let sock = bind_dataplane_udp(&config, &mut manager)?;
         return crate::quic::run_quic(sock, tun_fd, &mut manager, config.local_public, &quic_peers);
     }
 
@@ -585,7 +585,7 @@ pub fn run(config: Config) -> io::Result<()> {
     // the workspace's only `unsafe`, so it is opt-in via `YIP_USE_URING=1` for
     // A/B work until it beats epoll (SQPOLL / working GSO batching) and
     // re-benchmarks favourably. See crates/yip-bench/README.md "io_uring Phase B".
-    let sock = bind_dataplane_udp(&config)?;
+    let sock = bind_dataplane_udp(&config, &mut manager)?;
     let udp_fd = sock.as_raw_fd();
     // `sock` is held on the stack until `run()` returns, so `udp_fd` stays valid
     // for the whole driver loop below (which only returns on a fatal I/O error).
@@ -740,8 +740,13 @@ pub fn clamp_reactor_timeout_ms(
 /// (poll.rs) or recvmsg/sendmsg (uring.rs) and carry the peer address on every
 /// datagram; `PeerManager` routes by that address (and, once established, by the
 /// per-peer `DataPlane`'s own stamped `dst`) instead of a fixed connected peer.
-fn bind_dataplane_udp(config: &Config) -> io::Result<UdpSocket> {
+///
+/// The manager learns the bound address: with `listen_port_auto` the port
+/// may be the 8443 fallback, not the configured one, and a controller relay
+/// at this node is recognised by the port it actually listens on (#467).
+fn bind_dataplane_udp(config: &Config, manager: &mut PeerManager) -> io::Result<UdpSocket> {
     let sock = crate::port::bind_udp(config.listen, config.listen_port_auto)?;
+    manager.set_listen_addr(sock.local_addr()?);
     set_socket_buffers(&sock, yip_io::DEFAULT_SOCKET_BUFFER_BYTES)?;
     sock.set_nonblocking(true)?;
     Ok(sock)

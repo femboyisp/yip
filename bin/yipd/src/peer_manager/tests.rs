@@ -7863,6 +7863,32 @@ fn a_controller_relay_at_our_listen_address_is_refused() {
 }
 
 #[test]
+fn a_controller_relay_at_an_interface_address_of_a_wildcard_bind_is_refused() {
+    // The relay list's 192.0.2.90:4000 is one of this host's addresses.
+    fn ifaces() -> Vec<std::net::IpAddr> {
+        vec!["192.0.2.90".parse().unwrap()]
+    }
+    fn no_ifaces() -> Vec<std::net::IpAddr> {
+        Vec::new()
+    }
+    let mut pm = pm_without_relays(&[]);
+    pm.local_ips = ifaces;
+    pm.set_listen_addr("[::]:4000".parse().unwrap());
+    pm.set_relay_list(&one_relay_list(), 10);
+    assert!(pm.relays.is_empty(), "192.0.2.90:4000 is this node");
+    // The interface list is read again for each list: the address is gone.
+    pm.local_ips = no_ifaces;
+    pm.set_relay_list(&one_relay_list(), 20);
+    assert_eq!(pm.relays.addrs(), vec!["192.0.2.90:4000".parse().unwrap()]);
+    // An explicit bind is that address alone, whatever the interfaces.
+    let mut pm = pm_without_relays(&[]);
+    pm.local_ips = ifaces;
+    pm.set_listen_addr("192.0.2.91:4000".parse().unwrap());
+    pm.set_relay_list(&one_relay_list(), 10);
+    assert_eq!(pm.relays.addrs(), vec!["192.0.2.90:4000".parse().unwrap()]);
+}
+
+#[test]
 fn two_relayed_peers_on_one_relay_keep_its_carrying_bit() {
     let (mut pm, _node) = relayed_peer_on_two_relays();
     // A second relayed peer, found nowhere: the primary carries it too.
