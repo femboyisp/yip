@@ -84,7 +84,11 @@ impl RelayTrack {
 impl PeerManager {
     /// A relayed datagram from peer `idx` opened (authenticated): the relay
     /// that delivered it holds the peer, and the peer's relayed egress
-    /// follows it.
+    /// follows it. Every authenticated relayed packet counts (#455): a
+    /// handshake, data, or an encrypted control frame (gossip and the rest),
+    /// so an idle peer that only sends control traffic keeps its found bit.
+    /// Plaintext `[Gossip]` does not: it is not tied to the peer's session,
+    /// so a relay could make one up.
     pub(super) fn note_relayed_ok(&mut self, idx: usize, now_ms: u64) {
         if let Some(slot) = self.relay_rx_pending {
             let track = &mut self.peers[idx].relay_track;
@@ -855,7 +859,7 @@ impl PeerManager {
         if !matches!(self.peers[idx].state, PeerSessionState::Established(_)) {
             return DispatchOut::None;
         }
-        self.process_encrypted_control(idx, payload, now_ms)
+        self.process_encrypted_control(idx, payload, now_ms, true)
     }
 
     /// Relay-path counterpart of `on_gossip`: handle an inbound relayed `[Gossip]`

@@ -7121,6 +7121,90 @@ fn genuine_relayed(pm_b: &mut PeerManager, node_b: NodeId, now_ms: u64) -> Vec<u
     })
 }
 
+/// A genuine encrypted control frame from `pm_b` to its peer (inner type
+/// `inner`), unwrapped: what `pm_b` would send on a direct path.
+fn genuine_control(pm_b: &mut PeerManager, inner: u8) -> Vec<u8> {
+    let est = pm_b.peers[0]
+        .state
+        .as_established_mut()
+        .expect("pm_b is established");
+    let nonce = est.ctrl_send_nonce();
+    est.set_ctrl_send_nonce(nonce + 1);
+    est.ctrl_codec().seal(nonce, inner, b"x", OBF_MTU_BUDGET)
+}
+
+/// [`genuine_control`] as a relay delivers it.
+fn genuine_relayed_control(pm_b: &mut PeerManager, node_b: NodeId, inner: u8) -> Vec<u8> {
+    rdv_bytes(&yip_rendezvous::Message::RelayDeliver {
+        src: node_b,
+        payload: genuine_control(pm_b, inner),
+    })
+}
+
+/// A control frame "from" `node_b` that does not open.
+fn forged_relayed_control(node_b: NodeId) -> Vec<u8> {
+    let mut payload = vec![PacketType::EncryptedControl as u8];
+    payload.extend_from_slice(&[0x5A; 80]);
+    rdv_bytes(&yip_rendezvous::Message::RelayDeliver {
+        src: node_b,
+        payload,
+    })
+}
+
+#[test]
+fn an_authenticated_relayed_control_frame_credits_its_relay() {
+    let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
+    let dst = |pm: &mut PeerManager| pm.relay_wrap(0, vec![1]).map(|d| d.dst);
+    assert_eq!(dst(&mut pm), Some(mock_server()));
+    // A forged control frame through the secondary credits nothing.
+    let _ = pm.on_udp(mock_server2(), &forged_relayed_control(node), 5);
+    assert_eq!(dst(&mut pm), Some(mock_server()), "forgery: no switch");
+    // A genuine one does, whatever its inner type (not only gossip).
+    let dg = genuine_relayed_control(&mut pm_b, node, 0x7E);
+    let _ = pm.on_udp(mock_server2(), &dg, 10);
+    assert_eq!(
+        dst(&mut pm),
+        Some(mock_server2()),
+        "egress follows the relay that delivered the control frame"
+    );
+    let dg = genuine_relayed_control(&mut pm_b, node, crate::control_codec::INNER_TYPE_GOSSIP);
+    let _ = pm.on_udp(mock_server(), &dg, 20);
+    assert_eq!(dst(&mut pm), Some(mock_server()), "gossip credits too");
+}
+
+#[test]
+fn an_idle_peers_control_frames_keep_its_found_bit() {
+    let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
+    // Only control frames arrive, through the secondary, every 30 s: the
+    // secondary's bit never ages out (the primary's, unconfirmed, does).
+    let mut t = 0;
+    while t <= 3 * super::relay::REG_TTL_MS {
+        let dg = genuine_relayed_control(&mut pm_b, node, 0x7E);
+        let _ = pm.on_udp(mock_server2(), &dg, t);
+        pm.peers[0].relay_track.age(t + 1);
+        assert_ne!(pm.peers[0].relay_track.found & 0b10, 0, "at {t} ms");
+        t += 30_000;
+    }
+    assert_eq!(pm.peers[0].relay_track.found, 0b10);
+}
+
+#[test]
+fn a_direct_control_frame_after_a_forged_relayed_one_credits_no_relay() {
+    let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
+    let ep_b: SocketAddr = "10.0.0.2:2000".parse().unwrap();
+    assert_eq!(pm.peers[0].endpoint, Some(ep_b));
+    // A forged frame leaves the secondary as the delivering relay...
+    let _ = pm.on_udp(mock_server2(), &forged_relayed_control(node), 5);
+    // ...and a genuine frame then arrives directly: no relay delivered it.
+    let dg = genuine_control(&mut pm_b, 0x7E);
+    let _ = pm.on_udp(ep_b, &dg, 10);
+    assert_eq!(
+        pm.relay_wrap(0, vec![1]).map(|d| d.dst),
+        Some(mock_server()),
+        "the secondary is not credited"
+    );
+}
+
 #[test]
 fn relayed_egress_follows_the_relay_the_peer_uses() {
     let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
