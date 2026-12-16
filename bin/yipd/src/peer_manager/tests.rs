@@ -7701,3 +7701,112 @@ fn reload_adopts_a_config_path_only_when_it_has_none() {
     assert_eq!(pm.config_path(), Some(a.as_path()));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+// ── relay peer pass cadence (#455) ────────────────────────────────────
+
+#[test]
+fn the_relay_peer_pass_runs_every_250_ms_not_every_tick() {
+    assert_eq!(RELAY_PEER_PASS_MS, 250);
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    // Both found bits were confirmed at 0; nobody confirms them again.
+    let _ = pm.tick(59_900);
+    assert_eq!(pm.peers[0].relay_track.found, 0b11, "within the TTL");
+    // Past the TTL, but the next pass is not due until 59_900 + 250.
+    let _ = pm.tick(60_100);
+    let _ = pm.tick(60_149);
+    assert_eq!(
+        pm.peers[0].relay_track.found, 0b11,
+        "no pass between two passes"
+    );
+    let _ = pm.tick(60_150);
+    assert_eq!(pm.peers[0].relay_track.found, 0, "the pass at +250 ms ages");
+}
+
+#[test]
+fn the_first_tick_runs_the_relay_peer_pass() {
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    pm.peers[0].relay_track.found = 0b10;
+    let _ = pm.tick(5);
+    assert_eq!(pm.relay_carrying, 0b10, "carrying computed at once");
+}
+
+#[test]
+fn the_carrying_mask_names_the_slots_relayed_peers_use() {
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    assert_eq!(pm.relay_carrying_mask(0), 0b01, "both found: the primary");
+    pm.peers[0].relay_track.found = 0b10;
+    assert_eq!(pm.relay_carrying_mask(0), 0b10);
+    // A peer that is not relayed carries nothing.
+    pm.peers[0].relay = false;
+    assert_eq!(pm.relay_carrying_mask(0), 0);
+    // Computing the mask announces nothing, even on shard 0 of many.
+    pm.peers[0].relay = true;
+    pm.set_num_shards(2);
+    pm.set_shard_id(0);
+    let _ = pm.relay_carrying_mask(0);
+    assert_eq!(pm.drain_shard_msgs().count(), 0);
+    assert_eq!(pm.peers[0].relay_track.via, None);
+}
+
+#[test]
+fn announcing_tells_workers_each_changed_relay_once() {
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    let vias = |pm: &mut PeerManager| -> Vec<SocketAddr> {
+        pm.drain_shard_msgs()
+            .filter_map(|m| match m {
+                ShardMsg::RelayVia { addr, .. } => Some(addr),
+                _ => None,
+            })
+            .collect()
+    };
+    // A single-shard node announces nothing.
+    pm.announce_relay_vias();
+    assert!(vias(&mut pm).is_empty());
+    pm.set_num_shards(2);
+    // A worker shard announces nothing either.
+    pm.set_shard_id(1);
+    pm.announce_relay_vias();
+    assert!(vias(&mut pm).is_empty());
+    pm.set_shard_id(0);
+    pm.announce_relay_vias();
+    assert_eq!(vias(&mut pm), vec![mock_server()]);
+    pm.announce_relay_vias();
+    assert!(vias(&mut pm).is_empty(), "unchanged: not again");
+    pm.peers[0].relay_track.found = 0b10;
+    pm.announce_relay_vias();
+    assert_eq!(vias(&mut pm), vec![mock_server2()]);
+    // Not established: not announced.
+    pm.peers[0].relay_track.found = 0b01;
+    pm.peers[0].state = PeerSessionState::Idle;
+    pm.announce_relay_vias();
+    assert!(vias(&mut pm).is_empty());
+}
+
+#[test]
+fn a_relay_replace_reruns_the_pass_on_the_next_tick() {
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    pm.set_num_shards(2);
+    pm.set_shard_id(0);
+    let _ = pm.tick(0);
+    let _ = pm.drain_shard_msgs().count();
+    assert_eq!(pm.relay_carrying, 0b01);
+    // The primary leaves: the secondary is now slot 0.
+    pm.replace_relays(vec![(
+        mock_server2().to_string(),
+        Box::new(MockRdv {
+            server: mock_server2(),
+            sent: SentLog::default(),
+        }),
+    )]);
+    let _ = pm.drain_shard_msgs().count();
+    let _ = pm.tick(1);
+    assert_eq!(pm.relay_carrying, 0b01, "recomputed over the new slots");
+    let vias: Vec<SocketAddr> = pm
+        .drain_shard_msgs()
+        .filter_map(|m| match m {
+            ShardMsg::RelayVia { addr, .. } => Some(addr),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(vias, vec![mock_server2()], "re-announced 1 ms later");
+}

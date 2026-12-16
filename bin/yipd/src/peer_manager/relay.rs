@@ -18,7 +18,7 @@ pub(super) struct RelayTrack {
     rx_slot: Option<usize>,
     /// When a relayed peer is next looked up again on every up relay (once
     /// per registration refresh, so its bits stay confirmed).
-    relookup_ms: Option<u64>,
+    pub(super) relookup_ms: Option<u64>,
     /// The relay whose answer drove punching in the current lookup round;
     /// later answers from other relays only add to `found`.
     answered_by: Option<usize>,
