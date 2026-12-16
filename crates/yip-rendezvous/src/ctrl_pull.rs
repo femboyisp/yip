@@ -514,10 +514,12 @@ fn logged_id(s: &str) -> String {
     if s.len() <= MAX_LOGGED_ID {
         return s.to_string();
     }
-    let mut end = MAX_LOGGED_ID;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
+    // The last char boundary at or before MAX_LOGGED_ID: a bounded search
+    // (0 is always a boundary), never a loop that could fail to end.
+    let end = (0..=MAX_LOGGED_ID)
+        .rev()
+        .find(|&i| s.is_char_boundary(i))
+        .unwrap_or(0);
     format!("{}...", s.get(..end).unwrap_or_default())
 }
 

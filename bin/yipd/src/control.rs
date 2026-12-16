@@ -382,16 +382,11 @@ impl ControlHandle {
     ) -> std::io::Result<Self> {
         use std::os::unix::fs::PermissionsExt;
         let path = path.as_ref().to_path_buf();
-        if path.exists() {
-            let _ = std::fs::remove_file(&path);
-        }
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
 
-        // Bind owner-only, so the socket is never open wider than its final
-        // mode, even for a moment before the chmod below.
-        let listener = yip_io::with_umask(0o177, || UnixListener::bind(&path))?;
+        let listener = bind_private(&path)?;
         listener.set_nonblocking(false)?;
         // What was bound, so nothing put in its place (a symlink, another
         // file) is chowned or chmodded below.
@@ -498,6 +493,93 @@ impl Drop for ControlHandle {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.socket_path);
     }
+}
+
+/// Bind a Unix socket at `path` that is owner-only (0600) from the moment it
+/// appears there, without touching the process umask (which other threads
+/// share). It is bound inside a fresh 0700 directory next to `path`, so no
+/// other user can reach it while it still has its default mode, then
+/// chmodded and renamed into place; the rename is atomic.
+fn bind_private(path: &Path) -> std::io::Result<UnixListener> {
+    use std::os::unix::fs::FileTypeExt;
+    // Only a stale socket may be replaced: never a file, a symlink (even a
+    // dangling one) or a directory somebody put there.
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(path)?,
+        Ok(_) => {
+            return Err(std::io::Error::other(format!(
+                "control socket path {} exists and is not a socket; not replacing it",
+                path.display()
+            )))
+        }
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e);
+            }
+        }
+    }
+    bind_via_private_dir(path, &mut random_dir_name)
+}
+
+/// A fresh name for the temporary directory: `.yc` and 64 random bits.
+fn random_dir_name() -> std::io::Result<String> {
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).map_err(|e| std::io::Error::other(format!("os rng: {e}")))?;
+    Ok(format!(".yc{:016x}", u64::from_le_bytes(rnd)))
+}
+
+/// The bind itself, see [`bind_private`]: the temporary directory is
+/// `.yc` and 16 hex digits, the socket in it `s`.
+fn bind_via_private_dir(
+    path: &Path,
+    next_name: &mut dyn FnMut() -> std::io::Result<String>,
+) -> std::io::Result<UnixListener> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    /// `sun_path` is 108 bytes, with the terminating NUL.
+    const SUN_PATH_MAX: usize = 107;
+    // Empty for a bare file name, which joins to a relative path.
+    let parent = path.parent().unwrap_or(Path::new(""));
+    if path.file_name().is_none() {
+        return Err(std::io::Error::other(format!(
+            "control socket path {} has no file name",
+            path.display()
+        )));
+    }
+    let mut created = None;
+    for _ in 0..8 {
+        let dir = parent.join(next_name()?);
+        let tmp = dir.join("s");
+        if tmp.as_os_str().as_bytes().len() > SUN_PATH_MAX {
+            return Err(std::io::Error::other(format!(
+                "control socket path too long (temporary bind path {} is {} bytes, limit {SUN_PATH_MAX})",
+                tmp.display(),
+                tmp.as_os_str().as_bytes().len()
+            )));
+        }
+        // The mode is subject to the umask, which only ever removes bits,
+        // so set it outright afterwards.
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                created = Some((dir, tmp));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (dir, tmp) = created.ok_or_else(|| {
+        std::io::Error::other("could not create a private directory for the control socket")
+    })?;
+    let result = (|| {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        let listener = UnixListener::bind(&tmp)?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&tmp, path)?;
+        Ok(listener)
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
 }
 
 /// The device and inode of the socket at `path`, without following a
@@ -1883,26 +1965,120 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
     }
 }
 
+/// Why a CLI helper failed: a message, or a write to the terminal that
+/// did, with its `io::ErrorKind` kept so a closed pipe can be told apart.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum CliError {
+    Msg(String),
+    Write(std::io::Error),
+}
+
+impl From<String> for CliError {
+    fn from(m: String) -> Self {
+        CliError::Msg(m)
+    }
+}
+
+impl From<&str> for CliError {
+    fn from(m: &str) -> Self {
+        CliError::Msg(m.to_string())
+    }
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CliError::Msg(m) => f.write_str(m),
+            CliError::Write(e) => write!(f, "cannot write output: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for CliError {}
+
+impl From<CliError> for String {
+    fn from(e: CliError) -> Self {
+        e.to_string()
+    }
+}
+
+/// A write that failed, as the `io::Error` payload made from
+/// [`CliError::Write`].
+#[derive(Debug)]
+struct WriteFailed(String);
+
+impl std::fmt::Display for WriteFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WriteFailed {}
+
+impl From<CliError> for std::io::Error {
+    fn from(e: CliError) -> Self {
+        match e {
+            CliError::Msg(m) => std::io::Error::other(m),
+            // The kind survives: a closed pipe is still `BrokenPipe`.
+            CliError::Write(w) => {
+                let kind = w.kind();
+                std::io::Error::new(kind, WriteFailed(format!("cannot write output: {w}")))
+            }
+        }
+    }
+}
+
+/// Whether `e` is a failed write to the terminal, see [`CliError::Write`].
+pub fn is_write_failure(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<WriteFailed>())
+}
+
+/// A CLI write's result as the CLI's error type: a closed stdout is an
+/// error, not a panic as with `println!`.
+fn wr(r: std::io::Result<()>) -> Result<(), CliError> {
+    r.map_err(CliError::Write)
+}
+
+/// `resp` as `--json` prints it.
+fn print_json(resp: &ControlResponse, out: &mut dyn Write) -> Result<(), CliError> {
+    let text = serde_json::to_string_pretty(resp).map_err(|e| e.to_string())?;
+    wr(writeln!(out, "{text}"))
+}
+
 /// Query and display daemon status.
-pub fn run_cli_status(socket_path: &Path, json: bool) -> Result<(), String> {
-    let resp = client_query(socket_path, ControlCmd::Status)?;
+pub fn run_cli_status(socket_path: &Path, json: bool) -> Result<(), CliError> {
+    show_status(
+        &mut |cmd| client_query(socket_path, cmd),
+        json,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run_cli_status`] with the daemon behind `query`, printing to `out`.
+pub fn show_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Result<(), CliError> {
+    let resp = query(ControlCmd::Status)?;
     if json {
-        let text = serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?;
-        println!("{text}");
-        return Ok(());
+        return print_json(&resp, out);
     }
     let text = format_cli_status(&resp).map_err(|e| e.to_string())?;
-    print!("{text}");
-    Ok(())
+    wr(write!(out, "{text}"))
 }
 
 /// Query and display peer table.
-pub fn run_cli_peers(socket_path: &Path, json: bool) -> Result<(), String> {
-    let resp = client_query(socket_path, ControlCmd::ListPeers)?;
+pub fn run_cli_peers(socket_path: &Path, json: bool) -> Result<(), CliError> {
+    show_peers(
+        &mut |cmd| client_query(socket_path, cmd),
+        json,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run_cli_peers`] with the daemon behind `query`, printing to `out`.
+pub fn show_peers(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Result<(), CliError> {
+    let resp = query(ControlCmd::ListPeers)?;
     if json {
-        let text = serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?;
-        println!("{text}");
-        return Ok(());
+        return print_json(&resp, out);
     }
     match resp {
         ControlResponse::ListPeers { ok, peers } => {
@@ -1910,10 +2086,10 @@ pub fn run_cli_peers(socket_path: &Path, json: bool) -> Result<(), String> {
                 return Err("daemon reported error listing peers".into());
             }
             if peers.is_empty() {
-                println!("No peers currently configured.");
-                return Ok(());
+                return wr(writeln!(out, "No peers currently configured."));
             }
-            println!(
+            wr(writeln!(
+                out,
                 "\x1b[1;4m{:<39} {:<22} {:<8} {:<13} {:<16} {:<10} {:<24} {:<10} {:<12}\x1b[0m",
                 "PEER",
                 "ENDPOINT",
@@ -1924,7 +2100,7 @@ pub fn run_cli_peers(socket_path: &Path, json: bool) -> Result<(), String> {
                 "TX / RX",
                 "FEC PARITY",
                 "FEC RECOVERED"
-            );
+            ))?;
             for p in peers {
                 let ep_str = p
                     .endpoint
@@ -1951,7 +2127,8 @@ pub fn run_cli_peers(socket_path: &Path, json: bool) -> Result<(), String> {
                     Some(alias) if !alias.is_empty() => format!("{} ({alias})", p.node_addr),
                     _ => p.node_addr.to_string(),
                 };
-                println!(
+                wr(writeln!(
+                    out,
                     "{:<39} {:<22} {:<8} {:<22} {:<16} {:<19} {:<24} {:<10} {:<12}",
                     peer_str,
                     ep_str,
@@ -1962,14 +2139,14 @@ pub fn run_cli_peers(socket_path: &Path, json: bool) -> Result<(), String> {
                     traffic,
                     parity,
                     rec
-                );
+                ))?;
                 if !p.allowed_ips.is_empty() {
-                    println!("  allowed_ips: {}", p.allowed_ips.join(", "));
+                    wr(writeln!(out, "  allowed_ips: {}", p.allowed_ips.join(", ")))?;
                 }
             }
             Ok(())
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
@@ -1985,21 +2162,36 @@ pub fn run_cli_ping(
     count: u32,
     timeout_ms: u64,
     json: bool,
-) -> Result<(), String> {
-    let resp = client_query(
-        socket_path,
-        ControlCmd::PingPeer {
-            peer_node_id: target.to_string(),
-            count,
-            timeout_ms,
-        },
-    )?;
+) -> Result<(), CliError> {
+    ping(
+        &mut |cmd| client_query(socket_path, cmd),
+        target,
+        count,
+        timeout_ms,
+        json,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
+}
+
+/// [`run_cli_ping`] with the daemon behind `query`, printing to `out` and
+/// the daemon's error to `err`.
+pub fn ping(
+    query: &mut Query<'_>,
+    target: &str,
+    count: u32,
+    timeout_ms: u64,
+    json: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), CliError> {
+    let resp = query(ControlCmd::PingPeer {
+        peer_node_id: target.to_string(),
+        count,
+        timeout_ms,
+    })?;
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
-        );
-        return Ok(());
+        return print_json(&resp, out);
     }
     match resp {
         ControlResponse::PingPeer {
@@ -2015,70 +2207,88 @@ pub fn run_cli_ping(
             samples,
             ..
         } => {
-            let ep_str = endpoint.as_deref().unwrap_or("overlay-mesh");
-            println!(
-                "\x1b[1mPING\x1b[0m \x1b[36m{}\x1b[0m ({}): 56 data bytes",
-                target, ep_str
-            );
-            if samples.is_empty() {
-                for seq in 1..=sent {
-                    println!("Request timeout for seq {}", seq);
+            let mut print = || -> std::io::Result<()> {
+                let ep_str = endpoint.as_deref().unwrap_or("overlay-mesh");
+                writeln!(
+                    out,
+                    "\x1b[1mPING\x1b[0m \x1b[36m{}\x1b[0m ({}): 56 data bytes",
+                    target, ep_str
+                )?;
+                if samples.is_empty() {
+                    for seq in 1..=sent {
+                        writeln!(out, "Request timeout for seq {}", seq)?;
+                    }
+                } else {
+                    for (seq, sample) in samples.iter().enumerate() {
+                        writeln!(
+                            out,
+                            "64 bytes from {}: seq={} time={:.2} ms",
+                            target,
+                            seq + 1,
+                            sample
+                        )?;
+                    }
                 }
-            } else {
-                for (seq, sample) in samples.iter().enumerate() {
-                    println!(
-                        "64 bytes from {}: seq={} time={:.2} ms",
-                        target,
-                        seq + 1,
-                        sample
-                    );
+                writeln!(out)?;
+                writeln!(out, "--- {} ping statistics ---", target)?;
+                let loss_color = if packet_loss_pct == 0.0 {
+                    "\x1b[32m"
+                } else if packet_loss_pct < 20.0 {
+                    "\x1b[33m"
+                } else {
+                    "\x1b[31m"
+                };
+                writeln!(
+                    out,
+                    "{} packets transmitted, {} received, {}{:.1}% packet loss\x1b[0m",
+                    sent, received, loss_color, packet_loss_pct
+                )?;
+                if let (Some(min), Some(avg), Some(max), Some(stddev)) =
+                    (min_rtt_ms, avg_rtt_ms, max_rtt_ms, stddev_rtt_ms)
+                {
+                    writeln!(
+                        out,
+                        "rtt min/avg/max/stddev = {:.2}/{:.2}/{:.2}/{:.2} ms",
+                        min, avg, max, stddev
+                    )?;
                 }
-            }
-            println!();
-            println!("--- {} ping statistics ---", target);
-            let loss_color = if packet_loss_pct == 0.0 {
-                "\x1b[32m"
-            } else if packet_loss_pct < 20.0 {
-                "\x1b[33m"
-            } else {
-                "\x1b[31m"
+                Ok(())
             };
-            println!(
-                "{} packets transmitted, {} received, {}{:.1}% packet loss\x1b[0m",
-                sent, received, loss_color, packet_loss_pct
-            );
-            if let (Some(min), Some(avg), Some(max), Some(stddev)) =
-                (min_rtt_ms, avg_rtt_ms, max_rtt_ms, stddev_rtt_ms)
-            {
-                println!(
-                    "rtt min/avg/max/stddev = {:.2}/{:.2}/{:.2}/{:.2} ms",
-                    min, avg, max, stddev
-                );
-            }
-            Ok(())
+            wr(print())
         }
         ControlResponse::Err { error, .. } => {
-            eprintln!("\x1b[1;31m✗\x1b[0m Error: {error}");
-            Err(error)
+            wr(writeln!(err, "\x1b[1;31m✗\x1b[0m Error: {error}"))?;
+            Err(error.into())
         }
         _ => Err("unexpected response format from daemon".into()),
     }
 }
 
 /// Trace the multi-hop path and segment latencies across the mesh (#187).
-pub fn run_cli_trace(socket_path: &Path, target: &str, json: bool) -> Result<(), String> {
-    let resp = client_query(
-        socket_path,
-        ControlCmd::TracePath {
-            peer_node_id: target.to_string(),
-        },
-    )?;
+pub fn run_cli_trace(socket_path: &Path, target: &str, json: bool) -> Result<(), CliError> {
+    trace(
+        &mut |cmd| client_query(socket_path, cmd),
+        target,
+        json,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
+}
+
+/// [`run_cli_trace`] with the daemon behind `query`, printing to `out` and
+/// the daemon's error to `err`.
+pub fn trace(
+    query: &mut Query<'_>,
+    target: &str,
+    json: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), CliError> {
+    let resp = query(ControlCmd::TracePath {
+        peer_node_id: target.to_string(),
+    })?;
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
-        );
-        return Ok(());
+        return print_json(&resp, out);
     }
     match resp {
         ControlResponse::TracePath {
@@ -2088,36 +2298,54 @@ pub fn run_cli_trace(socket_path: &Path, target: &str, json: bool) -> Result<(),
             total_rtt_ms,
             ..
         } => {
-            println!("traceroute to {} ({} hops max):", target, hops.len().max(1));
-            if !reachable {
-                println!("  \x1b[1;31m* * * Destination unreachable (session not established or peer offline)\x1b[0m");
-                return Ok(());
-            }
-            for hop in &hops {
-                let ep_display = hop.endpoint.as_deref().unwrap_or("overlay-internal");
-                let direct_badge = if hop.is_direct {
-                    "\x1b[32m[DIRECT]\x1b[0m"
-                } else {
-                    "\x1b[33m[RELAYED]\x1b[0m"
-                };
-                println!(
-                    " {:>2}  {:<16} ({})  {:.2} ms  {} via \x1b[1;34m{}\x1b[0m",
-                    hop.hop_index, hop.node_id, ep_display, hop.rtt_ms, direct_badge, hop.transport
-                );
-            }
-            println!(
-                "Trace complete: {:.2} ms total circuit latency",
-                total_rtt_ms
-            );
-            Ok(())
+            let mut print = || -> std::io::Result<()> {
+                writeln!(
+                    out,
+                    "traceroute to {} ({} hops max):",
+                    target,
+                    hops.len().max(1)
+                )?;
+                if !reachable {
+                    return writeln!(out, "  \x1b[1;31m* * * Destination unreachable (session not established or peer offline)\x1b[0m");
+                }
+                for hop in &hops {
+                    let ep_display = hop.endpoint.as_deref().unwrap_or("overlay-internal");
+                    let direct_badge = if hop.is_direct {
+                        "\x1b[32m[DIRECT]\x1b[0m"
+                    } else {
+                        "\x1b[33m[RELAYED]\x1b[0m"
+                    };
+                    writeln!(
+                        out,
+                        " {:>2}  {:<16} ({})  {:.2} ms  {} via \x1b[1;34m{}\x1b[0m",
+                        hop.hop_index,
+                        hop.node_id,
+                        ep_display,
+                        hop.rtt_ms,
+                        direct_badge,
+                        hop.transport
+                    )?;
+                }
+                writeln!(
+                    out,
+                    "Trace complete: {:.2} ms total circuit latency",
+                    total_rtt_ms
+                )
+            };
+            wr(print())
         }
         ControlResponse::Err { error, .. } => {
-            eprintln!("\x1b[1;31m✗\x1b[0m Error: {error}");
-            Err(error)
+            wr(writeln!(err, "\x1b[1;31m✗\x1b[0m Error: {error}"))?;
+            Err(error.into())
         }
         _ => Err("unexpected response format from daemon".into()),
     }
 }
+
+/// The daemon as a CLI command sees it: one request, one reply. In
+/// production it is [`client_query`] on the control socket; tests pass a
+/// script, so the CLI code runs in process where cargo-mutants sees it.
+pub type Query<'a> = dyn FnMut(ControlCmd) -> Result<ControlResponse, String> + 'a;
 
 /// Dynamically add a new remote peer.
 pub fn run_cli_peer_add(
@@ -2126,7 +2354,26 @@ pub fn run_cli_peer_add(
     endpoint: Option<&str>,
     transport: Option<&str>,
     alias: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
+    peer_add(
+        &mut |cmd| client_query(socket_path, cmd),
+        public_key,
+        endpoint,
+        transport,
+        alias,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run_cli_peer_add`] with the daemon behind `query`, printing to `out`.
+pub fn peer_add(
+    query: &mut Query<'_>,
+    public_key: &str,
+    endpoint: Option<&str>,
+    transport: Option<&str>,
+    alias: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
     let cmd = ControlCmd::AddPeer {
         public_key: public_key.into(),
         endpoint: endpoint.map(|s| s.into()),
@@ -2134,12 +2381,11 @@ pub fn run_cli_peer_add(
         alias: alias.map(|s| s.into()),
         pq_public_key: None,
     };
-    match client_query(socket_path, cmd)? {
+    match query(cmd)? {
         ControlResponse::Ack { message, .. } => {
-            println!("\x1b[1;32m✓\x1b[0m {message}");
-            Ok(())
+            writeln!(out, "\x1b[1;32m✓\x1b[0m {message}").map_err(CliError::Write)
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
@@ -2152,21 +2398,36 @@ pub fn run_cli_ticket_create(
     endpoint: Option<String>,
     no_qr: bool,
     json: bool,
-) -> Result<(), String> {
-    let resp = client_query(
-        socket_path,
-        ControlCmd::CreateTicket {
-            name,
-            route_mode,
-            endpoint,
-        },
-    )?;
+) -> Result<(), CliError> {
+    ticket_create(
+        &mut |cmd| client_query(socket_path, cmd),
+        name,
+        route_mode,
+        endpoint,
+        no_qr,
+        json,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run_cli_ticket_create`] with the daemon behind `query`, printing to
+/// `out`.
+pub fn ticket_create(
+    query: &mut Query<'_>,
+    name: Option<String>,
+    route_mode: Option<String>,
+    endpoint: Option<String>,
+    no_qr: bool,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let resp = query(ControlCmd::CreateTicket {
+        name,
+        route_mode,
+        endpoint,
+    })?;
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
-        );
-        return Ok(());
+        return print_json(&resp, out);
     }
     match resp {
         ControlResponse::Ticket {
@@ -2178,33 +2439,67 @@ pub fn run_cli_ticket_create(
             if !ok {
                 return Err("daemon reported error creating ticket".into());
             }
-            if !no_qr && !qr_terminal.is_empty() {
-                println!("{qr_terminal}\n");
-            }
-            println!("\x1b[1;38;5;208m●\x1b[0m \x1b[1mYip Network Invitation Ticket\x1b[0m");
-            println!("  Network Name:  \x1b[1m{}\x1b[0m", ticket.name);
-            println!("  Network ID:    \x1b[1;36m{}\x1b[0m", ticket.network_id);
-            println!("  Route Mode:    \x1b[1;32m{}\x1b[0m", ticket.route_mode);
-            if let Some(ep) = &ticket.endpoint {
-                println!("  Endpoint:      {ep}");
-            }
-            println!("\n\x1b[1mInvitation URI:\x1b[0m\n  \x1b[4;34m{uri}\x1b[0m\n");
-            let b64 = ticket.to_base64().unwrap_or_default();
-            println!("\x1b[1mBase64 Payload:\x1b[0m\n  {b64}");
-            Ok(())
+            let qr = if no_qr { "" } else { qr_terminal.as_str() };
+            wr(print_ticket(&ticket, &uri, qr, out))
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
 
+/// A ticket as `ticket create` and `ticket show` print it, after its QR
+/// code unless `qr` is empty.
+fn print_ticket(
+    ticket: &crate::ticket::NetworkTicket,
+    uri: &str,
+    qr: &str,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    if !qr.is_empty() {
+        writeln!(out, "{qr}\n")?;
+    }
+    writeln!(
+        out,
+        "\x1b[1;38;5;208m●\x1b[0m \x1b[1mYip Network Invitation Ticket\x1b[0m"
+    )?;
+    writeln!(out, "  Network Name:  \x1b[1m{}\x1b[0m", ticket.name)?;
+    writeln!(
+        out,
+        "  Network ID:    \x1b[1;36m{}\x1b[0m",
+        ticket.network_id
+    )?;
+    writeln!(
+        out,
+        "  Route Mode:    \x1b[1;32m{}\x1b[0m",
+        ticket.route_mode
+    )?;
+    if let Some(ep) = &ticket.endpoint {
+        writeln!(out, "  Endpoint:      {ep}")?;
+    }
+    writeln!(
+        out,
+        "\n\x1b[1mInvitation URI:\x1b[0m\n  \x1b[4;34m{uri}\x1b[0m\n"
+    )?;
+    let b64 = ticket.to_base64().unwrap_or_default();
+    writeln!(out, "\x1b[1mBase64 Payload:\x1b[0m\n  {b64}")
+}
+
 /// Inspect and display a ticket or URI.
-pub fn run_cli_ticket_show(raw_ticket: &str, no_qr: bool, json: bool) -> Result<(), String> {
+pub fn run_cli_ticket_show(raw_ticket: &str, no_qr: bool, json: bool) -> Result<(), CliError> {
+    ticket_show(raw_ticket, no_qr, json, &mut std::io::stdout())
+}
+
+/// [`run_cli_ticket_show`], printing to `out`.
+pub fn ticket_show(
+    raw_ticket: &str,
+    no_qr: bool,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
     let ticket = crate::ticket::NetworkTicket::parse(raw_ticket)?;
     if json {
         let text = serde_json::to_string_pretty(&ticket).map_err(|e| e.to_string())?;
-        println!("{text}");
-        return Ok(());
+        return wr(writeln!(out, "{text}"));
     }
     let uri = ticket.to_uri()?;
     let qr = if !no_qr {
@@ -2212,29 +2507,24 @@ pub fn run_cli_ticket_show(raw_ticket: &str, no_qr: bool, json: bool) -> Result<
     } else {
         String::new()
     };
-    if !qr.is_empty() {
-        println!("{qr}\n");
-    }
-    println!("\x1b[1;38;5;208m●\x1b[0m \x1b[1mYip Network Invitation Ticket\x1b[0m");
-    println!("  Network Name:  \x1b[1m{}\x1b[0m", ticket.name);
-    println!("  Network ID:    \x1b[1;36m{}\x1b[0m", ticket.network_id);
-    println!("  Route Mode:    \x1b[1;32m{}\x1b[0m", ticket.route_mode);
-    if let Some(ep) = &ticket.endpoint {
-        println!("  Endpoint:      {ep}");
-    }
-    println!("\n\x1b[1mInvitation URI:\x1b[0m\n  \x1b[4;34m{uri}\x1b[0m\n");
-    let b64 = ticket.to_base64().unwrap_or_default();
-    println!("\x1b[1mBase64 Payload:\x1b[0m\n  {b64}");
-    Ok(())
+    wr(print_ticket(&ticket, &uri, &qr, out))
 }
 
 /// Query and display Reed-Solomon dynamic FEC status.
-pub fn run_cli_fec_status(socket_path: &Path, json: bool) -> Result<(), String> {
-    let resp = client_query(socket_path, ControlCmd::GetFecStatus)?;
+pub fn run_cli_fec_status(socket_path: &Path, json: bool) -> Result<(), CliError> {
+    fec_status(
+        &mut |cmd| client_query(socket_path, cmd),
+        json,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run_cli_fec_status`] with the daemon behind `query`, printing to `out`.
+pub fn fec_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Result<(), CliError> {
+    let resp = query(ControlCmd::GetFecStatus)?;
     if json {
         let text = serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?;
-        println!("{text}");
-        return Ok(());
+        return writeln!(out, "{text}").map_err(CliError::Write);
     }
     match resp {
         ControlResponse::FecStatus {
@@ -2251,26 +2541,42 @@ pub fn run_cli_fec_status(socket_path: &Path, json: bool) -> Result<(), String> 
             if !ok {
                 return Err("daemon reported FEC status error".into());
             }
-            println!("\x1b[1;38;5;208m●\x1b[0m \x1b[1mReed-Solomon FEC Controller\x1b[0m");
-            println!("  Preset:              \x1b[1;36m{preset}\x1b[0m");
-            println!("  Redundancy Ratio:    \x1b[1;32m{redundancy_pct}%\x1b[0m");
-            println!(
-                "  Shards (K/M):        \x1b[1m{data_shards}\x1b[0m data / \x1b[1m{parity_shards}\x1b[0m parity"
-            );
-            println!("  Symbols Transmitted: {total_symbols_tx}");
-            println!("  Symbols Recovered:   \x1b[1;32m{recovered_symbols_rx}\x1b[0m");
-            println!(
-                "  Unrecoverable Drops: {}",
-                if unrecoverable_burst_drops > 0 {
-                    format!("\x1b[1;31m{unrecoverable_burst_drops}\x1b[0m")
-                } else {
-                    "\x1b[1;32m0\x1b[0m".to_string()
-                }
-            );
-            println!("  Loss Recovery Rate:  \x1b[1;38;5;48m{loss_recovery_rate_pct:.1}%\x1b[0m");
-            Ok(())
+            let mut print = || -> std::io::Result<()> {
+                writeln!(
+                    out,
+                    "\x1b[1;38;5;208m●\x1b[0m \x1b[1mReed-Solomon FEC Controller\x1b[0m"
+                )?;
+                writeln!(out, "  Preset:              \x1b[1;36m{preset}\x1b[0m")?;
+                writeln!(
+                    out,
+                    "  Redundancy Ratio:    \x1b[1;32m{redundancy_pct}%\x1b[0m"
+                )?;
+                writeln!(
+                    out,
+                    "  Shards (K/M):        \x1b[1m{data_shards}\x1b[0m data / \x1b[1m{parity_shards}\x1b[0m parity"
+                )?;
+                writeln!(out, "  Symbols Transmitted: {total_symbols_tx}")?;
+                writeln!(
+                    out,
+                    "  Symbols Recovered:   \x1b[1;32m{recovered_symbols_rx}\x1b[0m"
+                )?;
+                writeln!(
+                    out,
+                    "  Unrecoverable Drops: {}",
+                    if unrecoverable_burst_drops > 0 {
+                        format!("\x1b[1;31m{unrecoverable_burst_drops}\x1b[0m")
+                    } else {
+                        "\x1b[1;32m0\x1b[0m".to_string()
+                    }
+                )?;
+                writeln!(
+                    out,
+                    "  Loss Recovery Rate:  \x1b[1;38;5;48m{loss_recovery_rate_pct:.1}%\x1b[0m"
+                )
+            };
+            print().map_err(CliError::Write)
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
@@ -2282,33 +2588,60 @@ pub fn run_cli_fec_set(
     redundancy_pct: Option<u8>,
     data_shards: Option<usize>,
     parity_shards: Option<usize>,
-) -> Result<(), String> {
-    let resp = client_query(
-        socket_path,
-        ControlCmd::SetFecConfig {
-            preset,
-            redundancy_pct,
-            data_shards,
-            parity_shards,
-        },
-    )?;
+) -> Result<(), CliError> {
+    fec_set(
+        &mut |cmd| client_query(socket_path, cmd),
+        preset,
+        redundancy_pct,
+        data_shards,
+        parity_shards,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run_cli_fec_set`] with the daemon behind `query`, printing to `out`.
+pub fn fec_set(
+    query: &mut Query<'_>,
+    preset: Option<String>,
+    redundancy_pct: Option<u8>,
+    data_shards: Option<usize>,
+    parity_shards: Option<usize>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let resp = query(ControlCmd::SetFecConfig {
+        preset,
+        redundancy_pct,
+        data_shards,
+        parity_shards,
+    })?;
     match resp {
         ControlResponse::Ack { message, .. } => {
-            println!("\x1b[1;32m✓\x1b[0m {message}");
-            Ok(())
+            writeln!(out, "\x1b[1;32m✓\x1b[0m {message}").map_err(CliError::Write)
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
 
 /// Query and display DAITA traffic defense status.
-pub fn run_cli_daita_status(socket_path: &Path, json: bool) -> Result<(), String> {
-    let resp = client_query(socket_path, ControlCmd::GetDaitaStatus)?;
+pub fn run_cli_daita_status(socket_path: &Path, json: bool) -> Result<(), CliError> {
+    daita_status(
+        &mut |cmd| client_query(socket_path, cmd),
+        json,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run_cli_daita_status`] with the daemon behind `query`, printing to
+/// `out`.
+pub fn daita_status(
+    query: &mut Query<'_>,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let resp = query(ControlCmd::GetDaitaStatus)?;
     if json {
-        let text = serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?;
-        println!("{text}");
-        return Ok(());
+        return print_json(&resp, out);
     }
     match resp {
         ControlResponse::DaitaStatus {
@@ -2327,42 +2660,66 @@ pub fn run_cli_daita_status(socket_path: &Path, json: bool) -> Result<(), String
             if !ok {
                 return Err("daemon reported DAITA status error".into());
             }
-            println!("\x1b[1;38;5;208m●\x1b[0m \x1b[1mDAITA Traffic Defense Controller\x1b[0m");
-            println!("  Preset:              \x1b[1;36m{preset}\x1b[0m");
-            let buckets_str = if buckets.is_empty() {
-                "none (raw wire size)".to_string()
-            } else {
-                buckets
-                    .iter()
-                    .map(|b| format!("{b}B"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+            let mut print = || -> std::io::Result<()> {
+                writeln!(
+                    out,
+                    "\x1b[1;38;5;208m●\x1b[0m \x1b[1mDAITA Traffic Defense Controller\x1b[0m"
+                )?;
+                writeln!(out, "  Preset:              \x1b[1;36m{preset}\x1b[0m")?;
+                let buckets_str = if buckets.is_empty() {
+                    "none (raw wire size)".to_string()
+                } else {
+                    buckets
+                        .iter()
+                        .map(|b| format!("{b}B"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                writeln!(
+                    out,
+                    "  Quantization Buckets: \x1b[1;32m{buckets_str}\x1b[0m"
+                )?;
+                writeln!(
+                    out,
+                    "  Cover Interval:      {}",
+                    cover_interval_ms
+                        .map(|ms| format!("{ms} ms"))
+                        .unwrap_or_else(|| "disabled".into())
+                )?;
+                writeln!(out, "  Burst Ceiling:       {cover_burst_max} pkts")?;
+                writeln!(out, "  Max Egress Jitter:   {jitter_max_ms} ms")?;
+                writeln!(
+                    out,
+                    "  Authentic Data:      {} ({authentic_bytes_tx} B)",
+                    format_bytes(authentic_bytes_tx)
+                )?;
+                writeln!(
+                    out,
+                    "  Padding Overhead:    {} ({padding_bytes_tx} B)",
+                    format_bytes(padding_bytes_tx)
+                )?;
+                writeln!(
+                    out,
+                    "  Decoy Cover Bursts:  {decoy_packets_tx} pkts / {} ({decoy_bytes_tx} B)",
+                    format_bytes(decoy_bytes_tx)
+                )?;
+                writeln!(
+                    out,
+                    "  Padding Ratio:       \x1b[1;38;5;48m{padding_ratio_pct:.1}%\x1b[0m"
+                )
             };
-            println!("  Quantization Buckets: \x1b[1;32m{buckets_str}\x1b[0m");
-            println!(
-                "  Cover Interval:      {}",
-                cover_interval_ms
-                    .map(|ms| format!("{ms} ms"))
-                    .unwrap_or_else(|| "disabled".into())
-            );
-            println!("  Burst Ceiling:       {cover_burst_max} pkts");
-            println!("  Max Egress Jitter:   {jitter_max_ms} ms");
-            println!(
-                "  Authentic Data:      {} ({authentic_bytes_tx} B)",
-                format_bytes(authentic_bytes_tx)
-            );
-            println!(
-                "  Padding Overhead:    {} ({padding_bytes_tx} B)",
-                format_bytes(padding_bytes_tx)
-            );
-            println!(
-                "  Decoy Cover Bursts:  {decoy_packets_tx} pkts / {} ({decoy_bytes_tx} B)",
-                format_bytes(decoy_bytes_tx)
-            );
-            println!("  Padding Ratio:       \x1b[1;38;5;48m{padding_ratio_pct:.1}%\x1b[0m");
-            Ok(())
+            wr(print())
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
+        _ => Err("unexpected response format from daemon".into()),
+    }
+}
+
+/// A daemon's reply to a change: its `Ack` as a green tick, or its error.
+fn print_change(resp: ControlResponse, out: &mut dyn Write) -> Result<(), CliError> {
+    match resp {
+        ControlResponse::Ack { message, .. } => wr(writeln!(out, "\x1b[1;32m✓\x1b[0m {message}")),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
@@ -2375,136 +2732,188 @@ pub fn run_cli_daita_set(
     cover_interval_ms: Option<u64>,
     cover_burst_max: Option<u64>,
     jitter_max_ms: Option<u64>,
-) -> Result<(), String> {
-    let resp = client_query(
-        socket_path,
-        ControlCmd::SetDaitaConfig {
-            preset,
-            buckets,
-            cover_interval_ms,
-            cover_burst_max,
-            jitter_max_ms,
-        },
-    )?;
-    match resp {
-        ControlResponse::Ack { message, .. } => {
-            println!("\x1b[1;32m✓\x1b[0m {message}");
-            Ok(())
-        }
-        ControlResponse::Err { error, .. } => Err(error),
-        _ => Err("unexpected response format from daemon".into()),
-    }
+) -> Result<(), CliError> {
+    daita_set(
+        &mut |cmd| client_query(socket_path, cmd),
+        preset,
+        buckets,
+        cover_interval_ms,
+        cover_burst_max,
+        jitter_max_ms,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run_cli_daita_set`] with the daemon behind `query`, printing to `out`.
+pub fn daita_set(
+    query: &mut Query<'_>,
+    preset: Option<String>,
+    buckets: Option<Vec<usize>>,
+    cover_interval_ms: Option<u64>,
+    cover_burst_max: Option<u64>,
+    jitter_max_ms: Option<u64>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let resp = query(ControlCmd::SetDaitaConfig {
+        preset,
+        buckets,
+        cover_interval_ms,
+        cover_burst_max,
+        jitter_max_ms,
+    })?;
+    print_change(resp, out)
 }
 
 /// Query and display the live mesh overlay routing table (#183).
-pub fn run_cli_routes(socket_path: &Path, json: bool) -> Result<(), String> {
-    let resp = client_query(socket_path, ControlCmd::GetRoutes)?;
+pub fn run_cli_routes(socket_path: &Path, json: bool) -> Result<(), CliError> {
+    show_routes(
+        &mut |cmd| client_query(socket_path, cmd),
+        json,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run_cli_routes`] with the daemon behind `query`, printing to `out`.
+pub fn show_routes(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Result<(), CliError> {
+    let resp = query(ControlCmd::GetRoutes)?;
     if json {
-        let text = serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?;
-        println!("{text}");
-        return Ok(());
+        return print_json(&resp, out);
     }
     match resp {
         ControlResponse::Routes { ok, routes } => {
             if !ok {
                 return Err("daemon reported routes error".into());
             }
-            println!(
-                "\x1b[1;38;5;208m●\x1b[0m \x1b[1mActive Overlay Routing Table\x1b[0m ({} routes)",
-                routes.len()
-            );
-            if routes.is_empty() {
-                println!("  No active routes established.");
-                return Ok(());
-            }
-            println!(
-                "  {:<36} {:<24} {:<18} {:<8} {:<6} {:<8} {:<6}",
-                "PREFIX", "NEXT_HOP", "PEER", "KIND", "MTU", "MARGIN", "METRIC"
-            );
-            println!("  {}", "-".repeat(112));
-            for r in routes {
-                let kind_str = if r.direct {
-                    "\x1b[1;32mDirect\x1b[0m"
-                } else {
-                    "\x1b[1;33mRelayed\x1b[0m"
-                };
-                println!(
+            let mut print = || -> std::io::Result<()> {
+                writeln!(
+                    out,
+                    "\x1b[1;38;5;208m●\x1b[0m \x1b[1mActive Overlay Routing Table\x1b[0m ({} routes)",
+                    routes.len()
+                )?;
+                if routes.is_empty() {
+                    return writeln!(out, "  No active routes established.");
+                }
+                writeln!(
+                    out,
                     "  {:<36} {:<24} {:<18} {:<8} {:<6} {:<8} {:<6}",
-                    r.prefix, r.next_hop, r.peer_name, kind_str, r.mtu, r.margin, r.metric
-                );
-            }
-            Ok(())
+                    "PREFIX", "NEXT_HOP", "PEER", "KIND", "MTU", "MARGIN", "METRIC"
+                )?;
+                writeln!(out, "  {}", "-".repeat(112))?;
+                for r in &routes {
+                    let kind_str = if r.direct {
+                        "\x1b[1;32mDirect\x1b[0m"
+                    } else {
+                        "\x1b[1;33mRelayed\x1b[0m"
+                    };
+                    writeln!(
+                        out,
+                        "  {:<36} {:<24} {:<18} {:<8} {:<6} {:<8} {:<6}",
+                        r.prefix, r.next_hop, r.peer_name, kind_str, r.mtu, r.margin, r.metric
+                    )?;
+                }
+                Ok(())
+            };
+            wr(print())
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
 
 /// Query and display the projected mesh topology graph (#183).
-pub fn run_cli_topology(socket_path: &Path, json: bool) -> Result<(), String> {
-    let resp = client_query(socket_path, ControlCmd::GetTopology)?;
+pub fn run_cli_topology(socket_path: &Path, json: bool) -> Result<(), CliError> {
+    show_topology(
+        &mut |cmd| client_query(socket_path, cmd),
+        json,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run_cli_topology`] with the daemon behind `query`, printing to `out`.
+pub fn show_topology(
+    query: &mut Query<'_>,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let resp = query(ControlCmd::GetTopology)?;
     if json {
-        let text = serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?;
-        println!("{text}");
-        return Ok(());
+        return print_json(&resp, out);
     }
     match resp {
         ControlResponse::Topology { ok, topology } => {
             if !ok {
                 return Err("daemon reported topology error".into());
             }
-            println!(
-                "\x1b[1;38;5;208m●\x1b[0m \x1b[1mMesh Topology Graph\x1b[0m ({} peers: {} direct, {} relayed, avg {:.1}ms RTT)",
-                topology.total_peers, topology.direct_peers, topology.relay_peers, topology.avg_rtt_ms
-            );
-            println!("\n  \x1b[1mNodes:\x1b[0m");
-            for n in &topology.nodes {
-                let role = if n.is_self {
-                    "\x1b[1;32m[SELF]\x1b[0m"
-                } else if n.is_relay {
-                    "\x1b[1;33m[RELAY]\x1b[0m"
-                } else {
-                    "\x1b[1;36m[PEER]\x1b[0m"
-                };
-                let rtt_str = if n.is_self {
-                    "local".to_string()
-                } else {
-                    format!("{:.1}ms", n.rtt_ms)
-                };
-                println!(
-                    "    {:<8} {:<20} {:<36} {:<12} {}",
-                    role, n.label, n.ip, n.kem_algo, rtt_str
-                );
-            }
-            if !topology.links.is_empty() {
-                println!("\n  \x1b[1mLinks:\x1b[0m");
-                for l in &topology.links {
-                    let direct_str = if l.direct { "Direct P2P" } else { "Relayed" };
-                    let cat_color = match l.latency_category {
-                        LatencyCategory::Optimal => "\x1b[1;32mOptimal\x1b[0m",
-                        LatencyCategory::Normal => "\x1b[1;36mNormal\x1b[0m",
-                        LatencyCategory::Elevated => "\x1b[1;31mElevated\x1b[0m",
+            let mut print = || -> std::io::Result<()> {
+                writeln!(
+                    out,
+                    "\x1b[1;38;5;208m●\x1b[0m \x1b[1mMesh Topology Graph\x1b[0m ({} peers: {} direct, {} relayed, avg {:.1}ms RTT)",
+                    topology.total_peers, topology.direct_peers, topology.relay_peers, topology.avg_rtt_ms
+                )?;
+                writeln!(out, "\n  \x1b[1mNodes:\x1b[0m")?;
+                for n in &topology.nodes {
+                    let role = if n.is_self {
+                        "\x1b[1;32m[SELF]\x1b[0m"
+                    } else if n.is_relay {
+                        "\x1b[1;33m[RELAY]\x1b[0m"
+                    } else {
+                        "\x1b[1;36m[PEER]\x1b[0m"
                     };
-                    println!(
-                        "    {} -> {} ({}, {:.1}ms, metric {}, category: {})",
-                        l.source, l.target, direct_str, l.rtt_ms, l.metric, cat_color
-                    );
+                    let rtt_str = if n.is_self {
+                        "local".to_string()
+                    } else {
+                        format!("{:.1}ms", n.rtt_ms)
+                    };
+                    writeln!(
+                        out,
+                        "    {:<8} {:<20} {:<36} {:<12} {}",
+                        role, n.label, n.ip, n.kem_algo, rtt_str
+                    )?;
                 }
-            }
-            Ok(())
+                if !topology.links.is_empty() {
+                    writeln!(out, "\n  \x1b[1mLinks:\x1b[0m")?;
+                    for l in &topology.links {
+                        let direct_str = if l.direct { "Direct P2P" } else { "Relayed" };
+                        let cat_color = match l.latency_category {
+                            LatencyCategory::Optimal => "\x1b[1;32mOptimal\x1b[0m",
+                            LatencyCategory::Normal => "\x1b[1;36mNormal\x1b[0m",
+                            LatencyCategory::Elevated => "\x1b[1;31mElevated\x1b[0m",
+                        };
+                        writeln!(
+                            out,
+                            "    {} -> {} ({}, {:.1}ms, metric {}, category: {})",
+                            l.source, l.target, direct_str, l.rtt_ms, l.metric, cat_color
+                        )?;
+                    }
+                }
+                Ok(())
+            };
+            wr(print())
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
 
 /// Query and display split-tunnel route and application bypass status (#184).
-pub fn run_cli_split_status(socket_path: &Path, json: bool) -> Result<(), String> {
-    let resp = client_query(socket_path, ControlCmd::GetSplitTunnelStatus)?;
+pub fn run_cli_split_status(socket_path: &Path, json: bool) -> Result<(), CliError> {
+    split_status(
+        &mut |cmd| client_query(socket_path, cmd),
+        json,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run_cli_split_status`] with the daemon behind `query`, printing to
+/// `out`.
+pub fn split_status(
+    query: &mut Query<'_>,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let resp = query(ControlCmd::GetSplitTunnelStatus)?;
     if json {
-        let text = serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?;
-        println!("{text}");
-        return Ok(());
+        return print_json(&resp, out);
     }
     match resp {
         ControlResponse::SplitTunnelStatus {
@@ -2522,59 +2931,61 @@ pub fn run_cli_split_status(socket_path: &Path, json: bool) -> Result<(), String
             if !ok {
                 return Err("daemon reported split tunnel error".into());
             }
-            println!("\x1b[1;38;5;208m●\x1b[0m \x1b[1mSplit-Tunnel Policy Controller\x1b[0m");
-            println!(
-                "  Status:              {}",
-                if enabled {
-                    "\x1b[1;32mENABLED\x1b[0m"
+            let list = |items: &[String]| {
+                if items.is_empty() {
+                    "none".to_string()
                 } else {
-                    "\x1b[1;31mDISABLED\x1b[0m"
+                    items.join(", ")
                 }
-            );
-            println!(
-                "  Policy Mode:         \x1b[1;36m{}\x1b[0m",
-                mode.to_uppercase()
-            );
-            println!(
-                "  Bypass CIDRs ({}):     {}",
-                cidrs.len(),
-                if cidrs.is_empty() {
-                    "none".into()
-                } else {
-                    cidrs.join(", ")
-                }
-            );
-            println!(
-                "  Bypass Domains ({}):   {}",
-                domains.len(),
-                if domains.is_empty() {
-                    "none".into()
-                } else {
-                    domains.join(", ")
-                }
-            );
-            println!(
-                "  Bypass Apps ({}):      {}",
-                apps.len(),
-                if apps.is_empty() {
-                    "none".into()
-                } else {
-                    apps.join(", ")
-                }
-            );
-            println!(
-                "  Bypassed Traffic:    {} pkts / {} ({bypassed_bytes} B)",
-                bypassed_packets,
-                format_bytes(bypassed_bytes)
-            );
-            println!(
-                "  Overlay Traffic:     {} pkts / {} ({overlay_bytes} B)",
-                overlay_packets,
-                format_bytes(overlay_bytes)
-            );
-            Ok(())
+            };
+            let mut print = || -> std::io::Result<()> {
+                writeln!(
+                    out,
+                    "\x1b[1;38;5;208m●\x1b[0m \x1b[1mSplit-Tunnel Policy Controller\x1b[0m"
+                )?;
+                writeln!(
+                    out,
+                    "  Status:              {}",
+                    if enabled {
+                        "\x1b[1;32mENABLED\x1b[0m"
+                    } else {
+                        "\x1b[1;31mDISABLED\x1b[0m"
+                    }
+                )?;
+                writeln!(
+                    out,
+                    "  Policy Mode:         \x1b[1;36m{}\x1b[0m",
+                    mode.to_uppercase()
+                )?;
+                writeln!(
+                    out,
+                    "  Bypass CIDRs ({}):     {}",
+                    cidrs.len(),
+                    list(&cidrs)
+                )?;
+                writeln!(
+                    out,
+                    "  Bypass Domains ({}):   {}",
+                    domains.len(),
+                    list(&domains)
+                )?;
+                writeln!(out, "  Bypass Apps ({}):      {}", apps.len(), list(&apps))?;
+                writeln!(
+                    out,
+                    "  Bypassed Traffic:    {} pkts / {} ({bypassed_bytes} B)",
+                    bypassed_packets,
+                    format_bytes(bypassed_bytes)
+                )?;
+                writeln!(
+                    out,
+                    "  Overlay Traffic:     {} pkts / {} ({overlay_bytes} B)",
+                    overlay_packets,
+                    format_bytes(overlay_bytes)
+                )
+            };
+            wr(print())
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
@@ -2587,30 +2998,54 @@ pub fn run_cli_split_set(
     cidrs: Option<Vec<String>>,
     domains: Option<Vec<String>>,
     apps: Option<Vec<String>>,
-) -> Result<(), String> {
-    let resp = client_query(
-        socket_path,
-        ControlCmd::SetSplitTunnelConfig {
-            enabled,
-            mode,
-            cidrs,
-            domains,
-            apps,
-        },
-    )?;
-    match resp {
-        ControlResponse::Ack { message, .. } => {
-            println!("\x1b[1;32m✓\x1b[0m {message}");
-            Ok(())
-        }
-        ControlResponse::Err { error, .. } => Err(error),
-        _ => Err("unexpected response format from daemon".into()),
-    }
+) -> Result<(), CliError> {
+    split_set(
+        &mut |cmd| client_query(socket_path, cmd),
+        enabled,
+        mode,
+        cidrs,
+        domains,
+        apps,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run_cli_split_set`] with the daemon behind `query`, printing to `out`.
+pub fn split_set(
+    query: &mut Query<'_>,
+    enabled: Option<bool>,
+    mode: Option<String>,
+    cidrs: Option<Vec<String>>,
+    domains: Option<Vec<String>>,
+    apps: Option<Vec<String>>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let resp = query(ControlCmd::SetSplitTunnelConfig {
+        enabled,
+        mode,
+        cidrs,
+        domains,
+        apps,
+    })?;
+    print_change(resp, out)
 }
 
 /// Query and display telemetry metrics.
-pub fn run_cli_metrics(socket_path: &Path, json: bool) -> Result<(), String> {
-    let resp = client_query(socket_path, ControlCmd::GetMetrics { peer: None })?;
+pub fn run_cli_metrics(socket_path: &Path, json: bool) -> Result<(), CliError> {
+    show_metrics(
+        &mut |cmd| client_query(socket_path, cmd),
+        json,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run_cli_metrics`] with the daemon behind `query`, printing to `out`.
+pub fn show_metrics(
+    query: &mut Query<'_>,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let resp = query(ControlCmd::GetMetrics { peer: None })?;
     match resp {
         ControlResponse::Metrics {
             ok,
@@ -2622,16 +3057,24 @@ pub fn run_cli_metrics(socket_path: &Path, json: bool) -> Result<(), String> {
             }
             if json {
                 let text = serde_json::to_string_pretty(&metrics).map_err(|e| e.to_string())?;
-                println!("{text}");
+                wr(writeln!(out, "{text}"))
             } else if prometheus.ends_with('\n') {
-                print!("{prometheus}");
+                wr(write!(out, "{prometheus}"))
             } else {
-                println!("{prometheus}");
+                wr(writeln!(out, "{prometheus}"))
             }
-            Ok(())
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
+    }
+}
+
+/// `--json` output of a reply whose error is also the command's error.
+fn print_json_or_err(resp: ControlResponse, out: &mut dyn Write) -> Result<(), CliError> {
+    print_json(&resp, out)?;
+    match resp {
+        ControlResponse::Err { error, .. } => Err(error.into()),
+        _ => Ok(()),
     }
 }
 
@@ -2640,20 +3083,28 @@ pub fn run_cli_crypto_status(
     socket_path: &Path,
     target: Option<&str>,
     json: bool,
-) -> Result<(), String> {
-    let resp = client_query(
-        socket_path,
-        ControlCmd::GetCryptoStatus {
-            peer: target.map(|s| s.to_string()),
-        },
-    )?;
+) -> Result<(), CliError> {
+    crypto_status(
+        &mut |cmd| client_query(socket_path, cmd),
+        target,
+        json,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run_cli_crypto_status`] with the daemon behind `query`, printing to
+/// `out`.
+pub fn crypto_status(
+    query: &mut Query<'_>,
+    target: Option<&str>,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let resp = query(ControlCmd::GetCryptoStatus {
+        peer: target.map(|s| s.to_string()),
+    })?;
     if json {
-        let text = serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?;
-        println!("{text}");
-        if let ControlResponse::Err { error, .. } = resp {
-            return Err(error);
-        }
-        return Ok(());
+        return print_json_or_err(resp, out);
     }
     match resp {
         ControlResponse::CryptoStatus { ok, sessions } => {
@@ -2661,95 +3112,110 @@ pub fn run_cli_crypto_status(
                 return Err("daemon reported error querying crypto status".into());
             }
             if sessions.is_empty() {
-                println!("No active crypto sessions found.");
-                return Ok(());
+                return wr(writeln!(out, "No active crypto sessions found."));
             }
-            println!(
-                "\x1b[1;4m{:<20} {:<13} {:<7} {:<8} {:<10} {:<14} {:<18}\x1b[0m",
-                "PEER", "STATE", "EPOCH", "AGE", "REKEY", "TX COUNTER", "REPLAY WINDOW"
-            );
-            for s in &sessions {
-                let short_peer = if s.peer.len() > 16 {
-                    format!("{}...", &s.peer[..16])
-                } else {
-                    s.peer.clone()
-                };
-                let state_colored = match s.session_state.as_str() {
-                    "Established" => format!("\x1b[32m{}\x1b[0m", s.session_state),
-                    "Handshaking" => format!("\x1b[33m{}\x1b[0m", s.session_state),
-                    _ => format!("\x1b[90m{}\x1b[0m", s.session_state),
-                };
-                let epoch_str = match (s.current_epoch, s.next_epoch) {
-                    (Some(curr), Some(next)) => format!("{curr} (->{next})"),
-                    (Some(curr), None) => format!("{curr}"),
-                    _ => "--".to_string(),
-                };
-                let age_str = s
-                    .current_epoch_age_secs
-                    .map(|secs| format!("{secs}s"))
-                    .unwrap_or_else(|| "--".into());
-                let rekey_str = if s.rekey_in_flight {
-                    "\x1b[33min-flight\x1b[0m".to_string()
-                } else {
-                    "\x1b[90midle\x1b[0m".to_string()
-                };
-                let tx_str = s
-                    .send_counter
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "--".into());
-                let replay_str = match (s.replay_floor, s.replay_latest) {
-                    (Some(floor), Some(latest)) => format!("{floor}..{latest}"),
-                    _ => "--".to_string(),
-                };
+            let mut print = || -> std::io::Result<()> {
+                writeln!(
+                    out,
+                    "\x1b[1;4m{:<20} {:<13} {:<7} {:<8} {:<10} {:<14} {:<18}\x1b[0m",
+                    "PEER", "STATE", "EPOCH", "AGE", "REKEY", "TX COUNTER", "REPLAY WINDOW"
+                )?;
+                for s in &sessions {
+                    let short_peer = if s.peer.len() > 16 {
+                        format!("{}...", &s.peer[..16])
+                    } else {
+                        s.peer.clone()
+                    };
+                    let state_colored = match s.session_state.as_str() {
+                        "Established" => format!("\x1b[32m{}\x1b[0m", s.session_state),
+                        "Handshaking" => format!("\x1b[33m{}\x1b[0m", s.session_state),
+                        _ => format!("\x1b[90m{}\x1b[0m", s.session_state),
+                    };
+                    let epoch_str = match (s.current_epoch, s.next_epoch) {
+                        (Some(curr), Some(next)) => format!("{curr} (->{next})"),
+                        (Some(curr), None) => format!("{curr}"),
+                        _ => "--".to_string(),
+                    };
+                    let age_str = s
+                        .current_epoch_age_secs
+                        .map(|secs| format!("{secs}s"))
+                        .unwrap_or_else(|| "--".into());
+                    let rekey_str = if s.rekey_in_flight {
+                        "\x1b[33min-flight\x1b[0m".to_string()
+                    } else {
+                        "\x1b[90midle\x1b[0m".to_string()
+                    };
+                    let tx_str = s
+                        .send_counter
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "--".into());
+                    let replay_str = match (s.replay_floor, s.replay_latest) {
+                        (Some(floor), Some(latest)) => format!("{floor}..{latest}"),
+                        _ => "--".to_string(),
+                    };
 
-                println!(
-                    "{:<20} {:<22} {:<7} {:<8} {:<19} {:<14} {:<18}",
-                    short_peer, state_colored, epoch_str, age_str, rekey_str, tx_str, replay_str
-                );
-            }
-            Ok(())
+                    writeln!(
+                        out,
+                        "{:<20} {:<22} {:<7} {:<8} {:<19} {:<14} {:<18}",
+                        short_peer,
+                        state_colored,
+                        epoch_str,
+                        age_str,
+                        rekey_str,
+                        tx_str,
+                        replay_str
+                    )?;
+                }
+                Ok(())
+            };
+            wr(print())
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
 
 /// Trigger on-demand session rekeying for a target peer (#185).
-pub fn run_cli_trigger_rekey(socket_path: &Path, target: &str, json: bool) -> Result<(), String> {
-    let resp = client_query(
-        socket_path,
-        ControlCmd::TriggerRekey {
-            peer: target.to_string(),
-        },
-    )?;
+pub fn run_cli_trigger_rekey(socket_path: &Path, target: &str, json: bool) -> Result<(), CliError> {
+    trigger_rekey(
+        &mut |cmd| client_query(socket_path, cmd),
+        target,
+        json,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run_cli_trigger_rekey`] with the daemon behind `query`, printing to
+/// `out`.
+pub fn trigger_rekey(
+    query: &mut Query<'_>,
+    target: &str,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let resp = query(ControlCmd::TriggerRekey {
+        peer: target.to_string(),
+    })?;
     if json {
-        let text = serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?;
-        println!("{text}");
-        if let ControlResponse::Err { error, .. } = resp {
-            return Err(error);
-        }
-        return Ok(());
+        return print_json_or_err(resp, out);
     }
-    match resp {
-        ControlResponse::Ack { message, .. } => {
-            println!("\x1b[1;32m✓\x1b[0m {message}");
-            Ok(())
-        }
-        ControlResponse::Err { error, .. } => Err(error),
-        _ => Err("unexpected response format from daemon".into()),
-    }
+    print_change(resp, out)
 }
 
 /// Query live eBPF XDP zero-copy packet telemetry and driver status (#186).
-pub fn run_cli_xdp_status(socket_path: &Path, json: bool) -> Result<(), String> {
-    let resp = client_query(socket_path, ControlCmd::GetXdpStatus)?;
+pub fn run_cli_xdp_status(socket_path: &Path, json: bool) -> Result<(), CliError> {
+    xdp_status(
+        &mut |cmd| client_query(socket_path, cmd),
+        json,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run_cli_xdp_status`] with the daemon behind `query`, printing to `out`.
+pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Result<(), CliError> {
+    let resp = query(ControlCmd::GetXdpStatus)?;
     if json {
-        let text = serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?;
-        println!("{text}");
-        if let ControlResponse::Err { error, .. } = resp {
-            return Err(error);
-        }
-        return Ok(());
+        return print_json_or_err(resp, out);
     }
     match resp {
         ControlResponse::XdpStatus {
@@ -2778,102 +3244,104 @@ pub fn run_cli_xdp_status(socket_path: &Path, json: bool) -> Result<(), String> 
             if !ok {
                 return Err("daemon reported error querying XDP status".into());
             }
-            println!("\x1b[1;36meBPF XDP & Zero-Copy Packet Telemetry\x1b[0m");
-            println!(
-                "  {:<24} {}",
-                "Interface:",
-                interface.unwrap_or_else(|| "none (unbound)".to_string())
-            );
-            println!("  {:<24} {}", "Configured Mode:", mode);
-            println!("  {:<24} {}", "Bound Mode:", bound_mode);
-            let prog_str = prog_id
-                .map(|id| format!(" (prog id: {id})"))
-                .unwrap_or_default();
-            println!(
-                "  {:<24} {}{}",
-                "Attached BPF Mode:", attached_mode, prog_str
-            );
-            let zc_str = if zero_copy_supported {
-                "\x1b[32msupported (hardware zero-copy enabled)\x1b[0m"
-            } else {
-                "\x1b[33munsupported (using skb copy or fallback)\x1b[0m"
+            let print = || -> std::io::Result<()> {
+                writeln!(
+                    out,
+                    "\x1b[1;36meBPF XDP & Zero-Copy Packet Telemetry\x1b[0m"
+                )?;
+                writeln!(
+                    out,
+                    "  {:<24} {}",
+                    "Interface:",
+                    interface.unwrap_or_else(|| "none (unbound)".to_string())
+                )?;
+                writeln!(out, "  {:<24} {}", "Configured Mode:", mode)?;
+                writeln!(out, "  {:<24} {}", "Bound Mode:", bound_mode)?;
+                let prog_str = prog_id
+                    .map(|id| format!(" (prog id: {id})"))
+                    .unwrap_or_default();
+                writeln!(
+                    out,
+                    "  {:<24} {}{}",
+                    "Attached BPF Mode:", attached_mode, prog_str
+                )?;
+                let zc_str = if zero_copy_supported {
+                    "\x1b[32msupported (hardware zero-copy enabled)\x1b[0m"
+                } else {
+                    "\x1b[33munsupported (using skb copy or fallback)\x1b[0m"
+                };
+                writeln!(out, "  {:<24} {}", "Zero-Copy:", zc_str)?;
+                let hw_queues_str = if hardware_offload_queues.is_empty() {
+                    "none".to_string()
+                } else {
+                    format!("{:?}", hardware_offload_queues)
+                };
+                writeln!(
+                    out,
+                    "  {:<24} {} (offloaded queues: {})",
+                    "Queues:", queues_count, hw_queues_str
+                )?;
+                writeln!(out)?;
+                writeln!(out, "\x1b[1mUMEM Shared Memory Pool:\x1b[0m")?;
+                writeln!(out, "  {:<24} {}", "Slabs:", umem_slabs)?;
+                writeln!(out, "  {:<24} {} B", "Chunk Size:", umem_chunk_size)?;
+                writeln!(out, "  {:<24} {}", "Total Chunks:", umem_total_chunks)?;
+                let avail_pct = if umem_total_chunks > 0 {
+                    (umem_free_chunks as f64 / umem_total_chunks as f64) * 100.0
+                } else {
+                    0.0
+                };
+                writeln!(
+                    out,
+                    "  {:<24} {} ({:.1}% available)",
+                    "Free Chunks:", umem_free_chunks, avail_pct
+                )?;
+                writeln!(out)?;
+                writeln!(out, "\x1b[1mRing Drop Counters:\x1b[0m")?;
+                writeln!(out, "  {:<24} {}", "Fill Ring Drops:", fill_ring_drops)?;
+                writeln!(out, "  {:<24} {}", "RX Ring Drops:", rx_ring_drops)?;
+                writeln!(out, "  {:<24} {}", "TX Ring Drops:", tx_ring_drops)?;
+                writeln!(
+                    out,
+                    "  {:<24} {}",
+                    "Completion Ring Drops:", completion_ring_drops
+                )?;
+                writeln!(out)?;
+                writeln!(out, "\x1b[1mTraffic Counters:\x1b[0m")?;
+                writeln!(out, "  {:<24} {} pkts ({} B)", "RX:", rx_packets, rx_bytes)?;
+                writeln!(out, "  {:<24} {} pkts ({} B)", "TX:", tx_packets, tx_bytes)
             };
-            println!("  {:<24} {}", "Zero-Copy:", zc_str);
-            let hw_queues_str = if hardware_offload_queues.is_empty() {
-                "none".to_string()
-            } else {
-                format!("{:?}", hardware_offload_queues)
-            };
-            println!(
-                "  {:<24} {} (offloaded queues: {})",
-                "Queues:", queues_count, hw_queues_str
-            );
-            println!();
-            println!("\x1b[1mUMEM Shared Memory Pool:\x1b[0m");
-            println!("  {:<24} {}", "Slabs:", umem_slabs);
-            println!("  {:<24} {} B", "Chunk Size:", umem_chunk_size);
-            println!("  {:<24} {}", "Total Chunks:", umem_total_chunks);
-            let avail_pct = if umem_total_chunks > 0 {
-                (umem_free_chunks as f64 / umem_total_chunks as f64) * 100.0
-            } else {
-                0.0
-            };
-            println!(
-                "  {:<24} {} ({:.1}% available)",
-                "Free Chunks:", umem_free_chunks, avail_pct
-            );
-            println!();
-            println!("\x1b[1mRing Drop Counters:\x1b[0m");
-            println!("  {:<24} {}", "Fill Ring Drops:", fill_ring_drops);
-            println!("  {:<24} {}", "RX Ring Drops:", rx_ring_drops);
-            println!("  {:<24} {}", "TX Ring Drops:", tx_ring_drops);
-            println!(
-                "  {:<24} {}",
-                "Completion Ring Drops:", completion_ring_drops
-            );
-            println!();
-            println!("\x1b[1mTraffic Counters:\x1b[0m");
-            println!("  {:<24} {} pkts ({} B)", "RX:", rx_packets, rx_bytes);
-            println!("  {:<24} {} pkts ({} B)", "TX:", tx_packets, tx_bytes);
-            Ok(())
+            wr(print())
         }
-        ControlResponse::Err { error, .. } => Err(error),
+        ControlResponse::Err { error, .. } => Err(error.into()),
         _ => Err("unexpected response format from daemon".into()),
     }
 }
 
 /// Set or update eBPF XDP hardware offload and attachment mode (#186).
-pub fn run_cli_xdp_set(socket_path: &Path, mode: &str, json: bool) -> Result<(), String> {
-    let resp = client_query(
-        socket_path,
-        ControlCmd::SetXdpMode {
-            mode: mode.to_string(),
-        },
-    )?;
-    if json {
-        let text = serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?;
-        println!("{text}");
-        if let ControlResponse::Err { error, .. } = resp {
-            return Err(error);
-        }
-        return Ok(());
-    }
-    match resp {
-        ControlResponse::Ack { message, .. } => {
-            println!("\x1b[1;32m✓\x1b[0m {message}");
-            Ok(())
-        }
-        ControlResponse::Err { error, .. } => Err(error),
-        _ => Err("unexpected response format from daemon".into()),
-    }
+pub fn run_cli_xdp_set(socket_path: &Path, mode: &str, json: bool) -> Result<(), CliError> {
+    xdp_set(
+        &mut |cmd| client_query(socket_path, cmd),
+        mode,
+        json,
+        &mut std::io::stdout(),
+    )
 }
 
-struct CursorGuard;
-impl Drop for CursorGuard {
-    fn drop(&mut self) {
-        println!("\x1b[?25h\x1b[0m");
-        let _ = std::io::stdout().flush();
+/// [`run_cli_xdp_set`] with the daemon behind `query`, printing to `out`.
+pub fn xdp_set(
+    query: &mut Query<'_>,
+    mode: &str,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let resp = query(ControlCmd::SetXdpMode {
+        mode: mode.to_string(),
+    })?;
+    if json {
+        return print_json_or_err(resp, out);
     }
+    print_change(resp, out)
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -3014,26 +3482,58 @@ pub fn render_top_dashboard(
 }
 
 /// Run real-time ANSI terminal top dashboard.
-pub fn run_cli_top(socket_path: &Path, interval_ms: u64) -> Result<(), String> {
-    let _guard = CursorGuard;
+pub fn run_cli_top(socket_path: &Path, interval_ms: u64) -> Result<(), CliError> {
+    top(
+        &mut |cmd| client_query(socket_path, cmd),
+        interval_ms,
+        &mut std::io::stdout(),
+        &mut |interval| {
+            std::thread::sleep(interval);
+            true
+        },
+    )
+}
+
+/// [`run_cli_top`] with the daemon behind `query`, drawing to `out`.
+/// Between frames `pause` waits out the interval and says whether to draw
+/// another; [`run_cli_top`]'s always does, so it runs until it is killed or
+/// a write fails. The cursor is shown again when it stops.
+pub fn top(
+    query: &mut Query<'_>,
+    interval_ms: u64,
+    out: &mut dyn Write,
+    pause: &mut dyn FnMut(Duration) -> bool,
+) -> Result<(), CliError> {
+    let result = top_frames(query, interval_ms, out, pause);
+    let _ = writeln!(out, "\x1b[?25h\x1b[0m");
+    let _ = out.flush();
+    wr(result)
+}
+
+fn top_frames(
+    query: &mut Query<'_>,
+    interval_ms: u64,
+    out: &mut dyn Write,
+    pause: &mut dyn FnMut(Duration) -> bool,
+) -> std::io::Result<()> {
     let mut rate_history: Vec<f64> = Vec::with_capacity(20);
     let mut last_tx = 0u64;
     let mut last_rx = 0u64;
     let mut last_time = Instant::now();
     let mut first_tick = true;
 
-    print!("\x1b[?25l");
-    let _ = std::io::stdout().flush();
+    write!(out, "\x1b[?25l")?;
+    let _ = out.flush();
 
     loop {
-        let status_resp = client_query(socket_path, ControlCmd::Status);
-        let peers_resp = client_query(socket_path, ControlCmd::ListPeers);
+        let status_resp = query(ControlCmd::Status);
+        let peers_resp = query(ControlCmd::ListPeers);
 
         let now = Instant::now();
         let elapsed_secs = last_time.elapsed().as_secs_f64().max(0.001);
         last_time = now;
 
-        print!("\x1b[2J\x1b[H");
+        write!(out, "\x1b[2J\x1b[H")?;
 
         match (status_resp, peers_resp) {
             (
@@ -3060,19 +3560,28 @@ pub fn run_cli_top(socket_path: &Path, interval_ms: u64) -> Result<(), String> {
                     &mut first_tick,
                     elapsed_secs,
                 );
-                print!("{dashboard}");
+                write!(out, "{dashboard}")?;
             }
             (Err(e), _) | (_, Err(e)) => {
-                println!("\x1b[1;31mError connecting to yipd control socket:\x1b[0m {e}");
-                println!("Retrying in {}ms... (press Ctrl+C to exit)", interval_ms);
+                writeln!(
+                    out,
+                    "\x1b[1;31mError connecting to yipd control socket:\x1b[0m {e}"
+                )?;
+                writeln!(
+                    out,
+                    "Retrying in {}ms... (press Ctrl+C to exit)",
+                    interval_ms
+                )?;
             }
             _ => {
-                println!("Waiting for daemon telemetry...");
+                writeln!(out, "Waiting for daemon telemetry...")?;
             }
         }
 
-        let _ = std::io::stdout().flush();
-        std::thread::sleep(std::time::Duration::from_millis(interval_ms));
+        let _ = out.flush();
+        if !pause(Duration::from_millis(interval_ms)) {
+            return Ok(());
+        }
     }
 }
 
@@ -3082,26 +3591,43 @@ pub fn run_cli_reload(
     custom_path: Option<&str>,
     json: bool,
 ) -> std::io::Result<()> {
+    reload(
+        &mut |cmd| client_query(socket_path, cmd),
+        custom_path,
+        json,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
+}
+
+/// [`run_cli_reload`] with the daemon behind `query`, printing to `out`
+/// and the deprecation notice to `err`.
+pub fn reload(
+    query: &mut Query<'_>,
+    custom_path: Option<&str>,
+    json: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> std::io::Result<()> {
     if custom_path.is_some() {
-        eprintln!(
+        writeln!(
+            err,
             "yipctl: reload CONFIG_FILE is deprecated: only root and the daemon's user may \
              pass one, and a later version drops it. Edit the daemon's config file instead."
-        );
+        )?;
     }
     let cmd = ControlCmd::Reload {
         path: custom_path.map(|s| s.to_string()),
     };
-    let resp = client_query(socket_path, cmd).map_err(std::io::Error::other)?;
+    let resp = query(cmd).map_err(std::io::Error::other)?;
     if json {
         let text = serde_json::to_string_pretty(&resp).map_err(std::io::Error::other)?;
-        println!("{text}");
-        return Ok(());
+        return writeln!(out, "{text}");
     }
     match resp {
         ControlResponse::Reload { ok, message, .. } => {
             if ok {
-                println!("{message}");
-                Ok(())
+                writeln!(out, "{message}")
             } else {
                 Err(std::io::Error::other(message))
             }
@@ -3115,55 +3641,69 @@ pub fn run_cli_reload(
 
 /// Inspect active running daemon configuration.
 pub fn run_cli_config(socket_path: &Path, json: bool) -> std::io::Result<()> {
-    let resp = client_query(socket_path, ControlCmd::GetConfig).map_err(std::io::Error::other)?;
+    show_config(
+        &mut |cmd| client_query(socket_path, cmd),
+        json,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run_cli_config`] with the daemon behind `query`, printing to `out`.
+pub fn show_config(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> std::io::Result<()> {
+    let resp = query(ControlCmd::GetConfig).map_err(std::io::Error::other)?;
     if json {
         let text = serde_json::to_string_pretty(&resp).map_err(std::io::Error::other)?;
-        println!("{text}");
-        return Ok(());
+        return writeln!(out, "{text}");
     }
     match resp {
         ControlResponse::Config { ok, config } => {
             if !ok {
                 return Err(std::io::Error::other("failed to retrieve daemon config"));
             }
-            println!("\x1b[1;32m●\x1b[0m \x1b[1mActive Daemon Configuration\x1b[0m");
-            println!("  Device:     \x1b[1m{}\x1b[0m", config.device);
+            writeln!(
+                out,
+                "\x1b[1;32m●\x1b[0m \x1b[1mActive Daemon Configuration\x1b[0m"
+            )?;
+            writeln!(out, "  Device:     \x1b[1m{}\x1b[0m", config.device)?;
             if let Some(ref pk) = config.public_key {
-                println!("  Public Key: \x1b[33m{}\x1b[0m", pk);
+                writeln!(out, "  Public Key: \x1b[33m{}\x1b[0m", pk)?;
             }
             if let Some(ref l) = config.listen {
-                println!("  Listen:     {}", l);
+                writeln!(out, "  Listen:     {}", l)?;
             }
             if let Some(ref rdv) = config.rendezvous {
-                println!("  Rendezvous: {}", rdv);
+                writeln!(out, "  Rendezvous: {}", rdv)?;
             }
             if let Some(ref nid) = config.network_id {
-                println!("  Network ID: {}", nid);
+                writeln!(out, "  Network ID: {}", nid)?;
             }
             if let Some(ref fec) = config.fec {
-                println!(
+                writeln!(
+                    out,
                     "  FEC:        preset={} redundancy={}% shards={}+{}",
                     fec.preset, fec.redundancy_pct, fec.data_shards, fec.parity_shards
-                );
+                )?;
             }
             if let Some(ref daita) = config.daita {
-                println!(
+                writeln!(
+                    out,
                     "  DAITA:      preset={} buckets={:?} burst_max={} jitter={}ms",
                     daita.preset, daita.buckets, daita.cover_burst_max, daita.jitter_max_ms
-                );
+                )?;
             }
             if let Some(ref st) = config.split_tunnel {
-                println!("  Split:      enabled={} mode={}", st.enabled, st.mode);
+                writeln!(out, "  Split:      enabled={} mode={}", st.enabled, st.mode)?;
             }
-            println!("  Peers ({}):", config.peers.len());
+            writeln!(out, "  Peers ({}):", config.peers.len())?;
             for p in &config.peers {
                 let alias = p.alias.as_deref().unwrap_or("-");
                 let ep = p.endpoint.as_deref().unwrap_or("-");
                 let tr = p.transport.as_deref().unwrap_or("-");
-                println!(
+                writeln!(
+                    out,
                     "    • {} alias={} endpoint={} transport={}",
                     p.public_key, alias, ep, tr
-                );
+                )?;
             }
             Ok(())
         }
@@ -3176,6 +3716,19 @@ pub fn run_cli_config(socket_path: &Path, json: bool) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cli_error_converts_to_its_message() {
+        use super::CliError;
+        assert_eq!(
+            String::from(CliError::Msg("no such peer".into())),
+            "no such peer"
+        );
+        let w = CliError::Write(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        let text = String::from(w);
+        assert!(text.starts_with("cannot write output: "), "{text}");
+        assert!(text.contains("roken pipe"), "{text}");
+    }
+
     fn cred(uid: u32, gid: u32, groups: &[u32]) -> yip_io::PeerCred {
         yip_io::PeerCred {
             uid,
@@ -3559,6 +4112,185 @@ mod tests {
             let err = frame.write_to(&mut Full).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
         }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("yip-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn no_temp_dirs(dir: &Path) -> bool {
+        !std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().starts_with(".yc"))
+    }
+
+    #[test]
+    fn bind_private_replaces_a_stale_socket_only() {
+        let dir = scratch("bp-stale");
+        let sock = dir.join("ctl");
+        drop(bind_private(&sock).unwrap());
+        // The first listener is gone but its socket file stays: stale.
+        assert!(bind_private(&sock).is_ok(), "stale socket replaced");
+
+        let file = dir.join("file");
+        std::fs::write(&file, b"keep").unwrap();
+        let err = bind_private(&file).unwrap_err().to_string();
+        assert!(
+            err.contains("file") && err.contains("not a socket"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(dir.join("nowhere"), &link).unwrap();
+        assert!(bind_private(&link).is_err(), "dangling symlink refused");
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+        assert!(!dir.join("nowhere").exists());
+
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(bind_private(&sub).is_err(), "directory refused");
+        assert!(no_temp_dirs(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_private_names_are_random_and_a_long_path_is_refused() {
+        let dir = scratch("bp-long");
+        let long = dir.join("x".repeat(90)).join("ctl");
+        std::fs::create_dir_all(long.parent().unwrap()).unwrap();
+        let err = bind_private(&long).unwrap_err().to_string();
+        assert!(
+            err.contains("too long") && err.contains("limit 107"),
+            "{err}"
+        );
+        assert!(no_temp_dirs(long.parent().unwrap()));
+        let err = bind_private(Path::new("/")).unwrap_err().to_string();
+        assert!(err.contains('/'), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A temporary path of exactly 107 bytes binds; one more is refused.
+    #[test]
+    fn bind_private_accepts_the_longest_socket_path_that_fits() {
+        let dir = scratch("bp-edge");
+        // tmp = parent + "/" + ".yc" + 16 hex + "/s" = parent + 22 bytes.
+        let base = dir.as_os_str().len();
+        let pad = |total: usize| dir.join("p".repeat(total - base - 1));
+        let ok = pad(107 - 22);
+        std::fs::create_dir(&ok).unwrap();
+        assert!(bind_private(&ok.join("ctl")).is_ok());
+        let over = pad(107 - 22 + 1);
+        std::fs::create_dir(&over).unwrap();
+        let err = bind_private(&over.join("ctl")).unwrap_err().to_string();
+        assert!(err.contains("too long"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A name that is taken is retried; any other failure stops at once.
+    #[test]
+    fn bind_private_retries_only_a_taken_directory_name() {
+        let dir = scratch("bp-retry");
+        std::fs::create_dir(dir.join(".ycfirst")).unwrap();
+        let mut names = vec![".ycsecond".to_string(), ".ycfirst".to_string()];
+        let l = bind_via_private_dir(&dir.join("ctl"), &mut || Ok(names.pop().unwrap()));
+        assert!(l.is_ok(), "{:?}", l.err());
+        assert!(names.is_empty());
+
+        let mut calls = 0;
+        let missing = dir.join("no-such-dir").join("ctl");
+        let err = bind_via_private_dir(&missing, &mut || {
+            calls += 1;
+            Ok(format!(".ycx{calls}"))
+        });
+        assert_eq!(err.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(calls, 1, "no retry on another error");
+
+        // A bare file name works too: its parent is the empty path.
+        let mut n = 0;
+        let rel = bind_via_private_dir(Path::new("yip-bp-rel.sock"), &mut || {
+            n += 1;
+            Ok(format!(".ycrel{n}"))
+        });
+        let _ = std::fs::remove_file("yip-bp-rel.sock");
+        assert!(rel.is_ok(), "{:?}", rel.err());
+
+        // A parent that is a file is an error, not a missing socket.
+        let f = dir.join("f");
+        std::fs::write(&f, b"x").unwrap();
+        assert!(bind_private(&f.join("ctl")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bind that fails after the temporary directory exists removes it.
+    #[test]
+    fn a_failed_bind_leaves_no_temp_dir() {
+        let dir = scratch("bp-fail");
+        let target = dir.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("occupied"), b"x").unwrap();
+        // The socket cannot be renamed over a non-empty directory.
+        assert!(bind_via_private_dir(&target, &mut random_dir_name).is_err());
+        assert!(no_temp_dirs(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Binding the control socket leaves the process umask alone, so files
+    /// and directories other threads create at the same time keep their
+    /// mode, and the socket is owner-only.
+    #[test]
+    fn bind_private_leaves_the_umask_alone_and_the_socket_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("yip-bindpriv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let baseline = dir.join("baseline");
+        std::fs::create_dir(&baseline).unwrap();
+        let want = mode(&baseline);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let maker = {
+            let (dir, stop) = (dir.clone(), stop.clone());
+            thread::spawn(move || {
+                let mut bad = Vec::new();
+                let mut n = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    let d = dir.join(format!("made-{n}"));
+                    n += 1;
+                    std::fs::create_dir(&d).unwrap();
+                    let m = mode(&d);
+                    if m != want {
+                        bad.push(m);
+                    }
+                }
+                (n, bad)
+            })
+        };
+        for i in 0..200 {
+            let sock = dir.join(format!("ctl-{i}"));
+            let l = bind_private(&sock).unwrap();
+            assert_eq!(mode(&sock), 0o600);
+            drop(l);
+        }
+        stop.store(true, Ordering::Relaxed);
+        let (n, bad) = maker.join().unwrap();
+        assert!(n > 0);
+        assert!(
+            bad.is_empty(),
+            "{} of {n} directories lost permission bits",
+            bad.len()
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".yc"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp dir left behind");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Only the bound socket itself is set up: not a symlink to it, not a
@@ -4373,6 +5105,28 @@ mod tests {
         assert!(run_cli_ticket_show(sample_ticket, true, false).is_ok());
         assert!(run_cli_ticket_show("not-a-ticket@@@", false, false).is_err());
         assert!(run_cli_ticket_show("not-a-ticket@@@", true, false).is_err());
+        let nowhere = Path::new("/tmp/nonexistent_status_12345.sock");
+        assert!(run_cli_fec_status(nowhere, false).is_err());
+        assert!(run_cli_fec_set(nowhere, None, None, None, None).is_err());
+        assert!(run_cli_peer_add(nowhere, &"04".repeat(32), None, None, None).is_err());
+        // Each runner asks the socket it is given.
+        assert!(run_cli_peers(nowhere, false).is_err());
+        assert!(run_cli_ping(nowhere, "x", 1, 1, false).is_err());
+        assert!(run_cli_trace(nowhere, "x", false).is_err());
+        assert!(run_cli_ticket_create(nowhere, None, None, None, true, false).is_err());
+        assert!(run_cli_daita_status(nowhere, false).is_err());
+        assert!(run_cli_daita_set(nowhere, None, None, None, None, None).is_err());
+        assert!(run_cli_routes(nowhere, false).is_err());
+        assert!(run_cli_topology(nowhere, false).is_err());
+        assert!(run_cli_split_status(nowhere, false).is_err());
+        assert!(run_cli_split_set(nowhere, None, None, None, None, None).is_err());
+        assert!(run_cli_metrics(nowhere, false).is_err());
+        assert!(run_cli_crypto_status(nowhere, None, false).is_err());
+        assert!(run_cli_trigger_rekey(nowhere, "x", false).is_err());
+        assert!(run_cli_xdp_status(nowhere, false).is_err());
+        assert!(run_cli_xdp_set(nowhere, "auto", false).is_err());
+        assert!(run_cli_reload(nowhere, None, false).is_err());
+        assert!(run_cli_config(nowhere, false).is_err());
         assert!(run_cli_fec_status(path, false).is_ok());
         assert!(run_cli_fec_status(path, true).is_ok());
         assert!(run_cli_fec_set(path, Some("hostile".into()), Some(30), Some(10), Some(4)).is_ok());
@@ -4999,10 +5753,10 @@ mod tests {
         let path = Path::new(&sock_path);
 
         let err = run_cli_metrics(path, false).unwrap_err();
-        assert_eq!(err, "internal daemon error");
+        assert_eq!(err.to_string(), "internal daemon error");
 
         let err_json = run_cli_metrics(path, true).unwrap_err();
-        assert_eq!(err_json, "internal daemon error");
+        assert_eq!(err_json.to_string(), "internal daemon error");
 
         running.store(false, Ordering::Relaxed);
         let _ = srv.join();
@@ -5156,16 +5910,16 @@ mod tests {
         let path = Path::new(&sock_path);
 
         let err_status = run_cli_crypto_status(path, None, false).unwrap_err();
-        assert_eq!(err_status, "internal daemon error");
+        assert_eq!(err_status.to_string(), "internal daemon error");
 
         let err_status_json = run_cli_crypto_status(path, None, true).unwrap_err();
-        assert_eq!(err_status_json, "internal daemon error");
+        assert_eq!(err_status_json.to_string(), "internal daemon error");
 
         let err_rekey = run_cli_trigger_rekey(path, "peer1", false).unwrap_err();
-        assert_eq!(err_rekey, "internal daemon error");
+        assert_eq!(err_rekey.to_string(), "internal daemon error");
 
         let err_rekey_json = run_cli_trigger_rekey(path, "peer1", true).unwrap_err();
-        assert_eq!(err_rekey_json, "internal daemon error");
+        assert_eq!(err_rekey_json.to_string(), "internal daemon error");
 
         running.store(false, Ordering::Relaxed);
         let _ = srv.join();

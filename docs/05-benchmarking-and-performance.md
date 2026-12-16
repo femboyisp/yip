@@ -307,6 +307,10 @@ Layer-7 file transfers (10 MB payload) across isolated network namespaces measur
 
 ---
 
+### Compound Degradation ("Chaos") Profiles
+
+`crates/yip-bench/tests/run-chaos-compare.sh` runs yip against WireGuard (or any of the contenders above, via `CONTENDERS`) under named `tc netem`/`tbf` profiles: normal and Pareto jitter, reordering, duplication, bit corruption, a 50 Mbit/s token bucket, and LTE, Starlink, lossy-WiFi and congested-metro presets. Each profile gets ping, `iperf3 -P 1/4/8` and an scp copy, with daemon CPU and RSS and yipd's FEC/ARQ counters per run. The exact parameters and usage are in [`crates/yip-bench/README.md`](../crates/yip-bench/README.md#chaos-degradation-profiles-jitter-reordering-duplication-corruption-rate-limits); the `chaos-benchmark` workflow runs it weekly and on demand.
+
 ## 3. Hardware Testbed Methodologies & Architectures
 
 To ensure rigorous, reproducible results free from benchmark gaming, `yip` is evaluated across three distinct physical and virtual testbed environments:

@@ -23,332 +23,598 @@ fn hex_decode_32(hex: &str) -> Result<[u8; 32], String> {
     config::hex_to_32(hex).map_err(|e| e.to_string())
 }
 
-fn print_daemon_usage() {
-    println!("Usage: yipd <config-file> [OPTIONS]");
-    println!("       yipd --control <URL> --ticket <TICKET> [CONTROLLER OPTIONS]");
-    println!("       yipd <COMMAND> [OPTIONS]");
-    println!();
-    println!("Commands:");
-    println!("  status       Display daemon status and summary");
-    println!("  peers        List connected peers and statistics");
-    println!("  ticket       Generate or inspect network invitation tickets and QR codes");
-    println!("  crypto       Inspect active cryptographic session states or trigger rekeying");
-    println!("  metrics      Display runtime metrics and telemetry");
-    println!("  top          Real-time ANSI telemetry dashboard");
-    println!();
-    println!("Options:");
-    println!("  -c, --control <SOCKET>  UNIX domain control socket path");
-    println!("      --kem <ALGO>        Post-quantum KEM algorithm: mlkem768, mlkem1024, mlkem512 (default: mlkem768)");
-    println!("      --mtu <BYTES>       TUN device MTU (576-65535, default: 1400)");
-    println!("      --metrics-listen <ADDR> Prometheus/OTEL HTTP metrics listen address (e.g. 127.0.0.1:9184)");
-    println!("      --shards <N|auto>   Worker shards for multi-core scaling (default: 1)");
-    println!("      --crypto-workers <N|auto> Dedicated crypto workers (default: 0)");
-    println!("      --driver <DRIVER>   I/O engine driver: epoll, uring, xdp");
-    println!("      --xdp               Enable AF_XDP (XSK) zero-copy kernel bypass");
-    println!("      --xdp-ifname <DEV>  Underlay network interface for AF_XDP binding");
-    println!("      --xdp-mode <MODE>   XDP driver mode: auto, generic, native, offload");
-    println!();
-    println!("Controller options (yipd --control <URL>; the first start enrols with the ticket,");
-    println!("later starts reuse the saved enrolment and need no ticket or controller):");
-    println!("      --ticket <TICKET>   yip-ctrl enrolment ticket (first start only)");
-    println!(
+/// The daemon's `--help`.
+fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    writeln!(out, "Usage: yipd <config-file> [OPTIONS]")?;
+    writeln!(
+        out,
+        "       yipd --control <URL> --ticket <TICKET> [CONTROLLER OPTIONS]"
+    )?;
+    writeln!(out, "       yipd <COMMAND> [OPTIONS]")?;
+    writeln!(out)?;
+    writeln!(out, "Commands:")?;
+    writeln!(out, "  status       Display daemon status and summary")?;
+    writeln!(out, "  peers        List connected peers and statistics")?;
+    writeln!(
+        out,
+        "  ticket       Generate or inspect network invitation tickets and QR codes"
+    )?;
+    writeln!(
+        out,
+        "  crypto       Inspect active cryptographic session states or trigger rekeying"
+    )?;
+    writeln!(out, "  metrics      Display runtime metrics and telemetry")?;
+    writeln!(out, "  top          Real-time ANSI telemetry dashboard")?;
+    writeln!(out)?;
+    writeln!(out, "Options:")?;
+    writeln!(
+        out,
+        "  -c, --control <SOCKET>  UNIX domain control socket path"
+    )?;
+    writeln!(out, "      --cert <PATH>       Node certificate file, overriding the config's cert= (renewals are saved there)")?;
+    writeln!(out, "      --kem <ALGO>        Post-quantum KEM algorithm: mlkem768, mlkem1024, mlkem512 (default: mlkem768)")?;
+    writeln!(
+        out,
+        "      --mtu <BYTES>       TUN device MTU (576-65535, default: 1400)"
+    )?;
+    writeln!(out, "      --metrics-listen <ADDR> Prometheus/OTEL HTTP metrics listen address (e.g. 127.0.0.1:9184)")?;
+    writeln!(
+        out,
+        "      --shards <N|auto>   Worker shards for multi-core scaling (default: 1)"
+    )?;
+    writeln!(
+        out,
+        "      --crypto-workers <N|auto> Dedicated crypto workers (default: 0)"
+    )?;
+    writeln!(
+        out,
+        "      --driver <DRIVER>   I/O engine driver: epoll, uring, xdp"
+    )?;
+    writeln!(
+        out,
+        "      --xdp               Enable AF_XDP (XSK) zero-copy kernel bypass"
+    )?;
+    writeln!(
+        out,
+        "      --xdp-ifname <DEV>  Underlay network interface for AF_XDP binding"
+    )?;
+    writeln!(
+        out,
+        "      --xdp-mode <MODE>   XDP driver mode: auto, generic, native, offload"
+    )?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        "Controller options (yipd --control <URL>; the first start enrols with the ticket,"
+    )?;
+    writeln!(
+        out,
+        "later starts reuse the saved enrolment and need no ticket or controller):"
+    )?;
+    writeln!(
+        out,
+        "      --ticket <TICKET>   yip-ctrl enrolment ticket (first start only)"
+    )?;
+    writeln!(
+        out,
         "      --state <PATH>      Where the enrolment is kept (default: /etc/yip/<device>.ctrl)"
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "      --control-ca <PEM>  CA bundle to verify an https:// controller (default: system)"
-    );
-    println!("      --control-insecure  Allow plain http:// to a controller that is not loopback");
-    println!(
+    )?;
+    writeln!(
+        out,
+        "      --control-insecure  Allow plain http:// to a controller that is not loopback"
+    )?;
+    writeln!(
+        out,
         "      --ca-public <HEX>   Pin a yip-ca key (needed for a CA-backed mesh; repeatable)"
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "      --endpoint <IP:PORT> Endpoint to advertise (default: as the controller sees it)"
-    );
-    println!("      --allow-exit        Accept default routes (exit nodes) from the controller");
-    println!("      --accept-routes <cidrs> Accept these controller routes outside the mesh pool");
-    println!("      --device <NAME>, --listen <ADDR>, --name <NAME>");
-    println!("      --genkey            Generate a fresh X25519 keypair");
-    println!("      --addr <HEX-KEY>    Derive self-certifying mesh IPv6 address");
-    println!("      --node-id <HEX-KEY> Derive rendezvous node ID");
-    println!("  -V, --version           Print version");
-    println!("  -h, --help              Print help");
+    )?;
+    writeln!(
+        out,
+        "      --allow-exit        Accept default routes (exit nodes) from the controller"
+    )?;
+    writeln!(
+        out,
+        "      --accept-routes <cidrs> Accept these controller routes outside the mesh pool"
+    )?;
+    writeln!(out, "      --device <NAME>, --listen <ADDR>, --name <NAME>")?;
+    writeln!(
+        out,
+        "      --genkey            Generate a fresh X25519 keypair"
+    )?;
+    writeln!(
+        out,
+        "      --addr <HEX-KEY>    Derive self-certifying mesh IPv6 address"
+    )?;
+    writeln!(out, "      --node-id <HEX-KEY> Derive rendezvous node ID")?;
+    writeln!(out, "  -V, --version           Print version")?;
+    writeln!(out, "  -h, --help              Print help")
 }
 
-fn print_cli_usage(subcmd: &str) {
+/// A subcommand's `--help`, or yipctl's for any other `subcmd`.
+fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Result<()> {
     match subcmd {
         "status" => {
-            println!("Usage: yipctl status [OPTIONS]");
-            println!();
-            println!("Display status and summary telemetry of the local yipd daemon.");
-            println!();
-            println!("Options:");
-            println!("  -c, --control <SOCKET>  Path to yipd UNIX control socket");
-            println!("      --json              Output raw JSON");
-            println!("  -h, --help              Print help");
+            writeln!(out, "Usage: yipctl status [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Display status and summary telemetry of the local yipd daemon."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
         }
         "peers" => {
-            println!("Usage: yipctl peers [OPTIONS]");
-            println!();
-            println!("List peers and transport telemetry from the local yipd daemon.");
-            println!();
-            println!("Options:");
-            println!("  -c, --control <SOCKET>  Path to yipd UNIX control socket");
-            println!("      --json              Output raw JSON");
-            println!("  -h, --help              Print help");
+            writeln!(out, "Usage: yipctl peers [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "List peers and transport telemetry from the local yipd daemon."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
         }
         "metrics" => {
-            println!("Usage: yipctl metrics [OPTIONS]");
-            println!();
-            println!("Display system, transport, crypto, and peer metrics.");
-            println!();
-            println!("Options:");
-            println!("  -c, --control <SOCKET>  Path to yipd UNIX control socket");
-            println!("      --json              Output raw JSON");
-            println!("  -h, --help              Print help");
+            writeln!(out, "Usage: yipctl metrics [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(out, "Display system, transport, crypto, and peer metrics.")?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
         }
         "top" => {
-            println!("Usage: yipctl top [OPTIONS]");
-            println!();
-            println!("Real-time terminal dashboard of daemon throughput, loss & FEC recovery.");
-            println!();
-            println!("Options:");
-            println!("  -c, --control <SOCKET>   Path to yipd UNIX control socket");
-            println!("  -i, --interval <MILLIS>  Refresh interval in milliseconds [default: 500]");
-            println!("  -h, --help               Print help");
+            writeln!(out, "Usage: yipctl top [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Real-time terminal dashboard of daemon throughput, loss & FEC recovery."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>   Path to yipd UNIX control socket"
+            )?;
+            writeln!(
+                out,
+                "  -i, --interval <MILLIS>  Refresh interval in milliseconds [default: 500]"
+            )?;
+            writeln!(out, "  -h, --help               Print help")?;
         }
         "ping" => {
-            println!("Usage: yipctl ping <PEER> [OPTIONS]");
-            println!();
-            println!("Send latency probes to a mesh peer through the active transport.");
-            println!();
-            println!("Options:");
-            println!("  -c, --control <SOCKET>  Path to yipd UNIX control socket");
-            println!("  -n, --count <COUNT>     Number of probes to transmit [default: 4]");
-            println!(
+            writeln!(out, "Usage: yipctl ping <PEER> [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Send latency probes to a mesh peer through the active transport."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(
+                out,
+                "  -n, --count <COUNT>     Number of probes to transmit [default: 4]"
+            )?;
+            writeln!(
+                out,
                 "  -W, --timeout <MILLIS>  Probe response timeout in milliseconds [default: 2000]"
-            );
-            println!("      --json              Output raw JSON");
-            println!("  -h, --help              Print help");
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
         }
         "trace" | "traceroute" => {
-            println!("Usage: yipctl trace <PEER> [OPTIONS]");
-            println!();
-            println!("Trace the multi-hop path and segment latencies across the mesh.");
-            println!();
-            println!("Options:");
-            println!("  -c, --control <SOCKET>  Path to yipd UNIX control socket");
-            println!("      --json              Output raw JSON");
-            println!("  -h, --help              Print help");
+            writeln!(out, "Usage: yipctl trace <PEER> [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Trace the multi-hop path and segment latencies across the mesh."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
         }
         "peer" => {
-            println!("Usage: yipctl peer <add|rm> [ARGS] [OPTIONS]");
-            println!();
-            println!("Dynamically manage mesh peers at runtime.");
-            println!();
-            println!("Commands:");
-            println!("  add <PUBLIC_KEY> [ENDPOINT] [TRANSPORT]  Add peer dynamically");
-            println!("  rm  <PUBLIC_KEY>                         Remove peer");
-            println!();
-            println!("Options:");
-            println!("  -c, --control <SOCKET>  Path to yipd UNIX control socket");
-            println!("      --alias <ALIAS>     Human-readable nickname/alias for peer");
-            println!("  -h, --help              Print help");
+            writeln!(out, "Usage: yipctl peer <add|rm> [ARGS] [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(out, "Dynamically manage mesh peers at runtime.")?;
+            writeln!(out)?;
+            writeln!(out, "Commands:")?;
+            writeln!(
+                out,
+                "  add <PUBLIC_KEY> [ENDPOINT] [TRANSPORT]  Add peer dynamically"
+            )?;
+            writeln!(
+                out,
+                "  rm  <PUBLIC_KEY>                         Remove peer"
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(
+                out,
+                "      --alias <ALIAS>     Human-readable nickname/alias for peer"
+            )?;
+            writeln!(out, "  -h, --help              Print help")?;
         }
         "ticket" => {
-            println!("Usage: yipctl ticket <create|show> [ARGS] [OPTIONS]");
-            println!();
-            println!("Generate or inspect network onboarding tickets and terminal QR codes.");
-            println!();
-            println!("Commands:");
-            println!("  create [--name <NAME>] [--route-mode <MODE>] [--endpoint <EP>]  Generate new ticket");
-            println!("  show   <TICKET_OR_URI>                                          Display existing ticket");
-            println!();
-            println!("Options:");
-            println!("  -c, --control <SOCKET>    Path to yipd UNIX control socket");
-            println!("      --name <NAME>         Network human-readable name");
-            println!("  -m, --route-mode <MODE>   Routing mode (MeshOnly, ExitNode, SplitTunnel)");
-            println!("  -e, --endpoint <ADDR>     External endpoint (e.g. 203.0.113.1:51820)");
-            println!("      --no-qr               Omit rendering terminal QR code");
-            println!("      --json                Output raw JSON");
-            println!("  -h, --help                Print help");
+            writeln!(out, "Usage: yipctl ticket <create|show> [ARGS] [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Generate or inspect network onboarding tickets and terminal QR codes."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Commands:")?;
+            writeln!(out, "  create [--name <NAME>] [--route-mode <MODE>] [--endpoint <EP>]  Generate new ticket (needs the admin role)")?;
+            writeln!(out, "  show   <TICKET_OR_URI>                                          Display existing ticket")?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>    Path to yipd UNIX control socket"
+            )?;
+            writeln!(
+                out,
+                "      --name <NAME>         Network human-readable name"
+            )?;
+            writeln!(
+                out,
+                "  -m, --route-mode <MODE>   Routing mode (MeshOnly, ExitNode, SplitTunnel)"
+            )?;
+            writeln!(
+                out,
+                "  -e, --endpoint <ADDR>     External endpoint (e.g. 203.0.113.1:51820)"
+            )?;
+            writeln!(
+                out,
+                "      --no-qr               Omit rendering terminal QR code"
+            )?;
+            writeln!(out, "      --json                Output raw JSON")?;
+            writeln!(out, "  -h, --help                Print help")?;
         }
         "fec" => {
-            println!("Usage: yipctl fec <status|set> [OPTIONS]");
-            println!();
-            println!("Inspect or dynamically tune Reed-Solomon Forward Error Correction (FEC).");
-            println!();
-            println!("Commands:");
-            println!("  status                               Query FEC recovery telemetry");
-            println!("  set [--preset P] [--redundancy PCT]  Update redundancy ratio & shards");
-            println!();
-            println!("Options:");
-            println!("  -c, --control <SOCKET>    Path to yipd UNIX control socket");
-            println!("  -p, --preset <PRESET>     Preset (off, low, adaptive, hostile, custom)");
-            println!("  -r, --redundancy <PCT>    Redundancy percentage (0..100)");
-            println!("      --k <SHARDS>          Data shards count (K >= 1)");
-            println!("      --m <SHARDS>          Parity shards count (M)");
-            println!("      --json                Output raw JSON");
-            println!("  -h, --help                Print help");
+            writeln!(out, "Usage: yipctl fec <status|set> [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Inspect or dynamically tune Reed-Solomon Forward Error Correction (FEC)."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Commands:")?;
+            writeln!(
+                out,
+                "  status                               Query FEC recovery telemetry"
+            )?;
+            writeln!(
+                out,
+                "  set [--preset P] [--redundancy PCT]  Update redundancy ratio & shards"
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>    Path to yipd UNIX control socket"
+            )?;
+            writeln!(
+                out,
+                "  -p, --preset <PRESET>     Preset (off, low, adaptive, hostile, custom)"
+            )?;
+            writeln!(
+                out,
+                "  -r, --redundancy <PCT>    Redundancy percentage (0..100)"
+            )?;
+            writeln!(
+                out,
+                "      --k <SHARDS>          Data shards count (K >= 1)"
+            )?;
+            writeln!(out, "      --m <SHARDS>          Parity shards count (M)")?;
+            writeln!(out, "      --json                Output raw JSON")?;
+            writeln!(out, "  -h, --help                Print help")?;
         }
         "daita" => {
-            println!("Usage: yipctl daita <status|set> [OPTIONS]");
-            println!();
-            println!("Inspect or dynamically tune DAITA traffic analysis defenses.");
-            println!();
-            println!("Commands:");
-            println!(
+            writeln!(out, "Usage: yipctl daita <status|set> [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Inspect or dynamically tune DAITA traffic analysis defenses."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Commands:")?;
+            writeln!(
+                out,
                 "  status                               Query padding & decoy burst telemetry"
-            );
-            println!("  set [--preset P] [--buckets B1,B2]   Update quantization & cover bursts");
-            println!();
-            println!("Options:");
-            println!("  -c, --control <SOCKET>          Path to yipd UNIX control socket");
-            println!(
+            )?;
+            writeln!(
+                out,
+                "  set [--preset P] [--buckets B1,B2]   Update quantization & cover bursts"
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>          Path to yipd UNIX control socket"
+            )?;
+            writeln!(
+                out,
                 "  -p, --preset <PRESET>           Preset (off, low, balanced, max, paranoid)"
-            );
-            println!("      --buckets <B1,B2,...>       Quantization buckets in bytes (e.g. 256,512,1024,1420)");
-            println!("      --cover-interval <MILLIS>   Decoy burst interval in ms (0 to disable)");
-            println!("      --burst <COUNT>             Decoy burst packet ceiling");
-            println!("      --jitter <MILLIS>           Maximum egress micro-jitter delay in ms");
-            println!("      --json                      Output raw JSON");
-            println!("  -h, --help                      Print help");
+            )?;
+            writeln!(out, "      --buckets <B1,B2,...>       Quantization buckets in bytes (e.g. 256,512,1024,1420)")?;
+            writeln!(
+                out,
+                "      --cover-interval <MILLIS>   Decoy burst interval in ms (0 to disable)"
+            )?;
+            writeln!(
+                out,
+                "      --burst <COUNT>             Decoy burst packet ceiling"
+            )?;
+            writeln!(
+                out,
+                "      --jitter <MILLIS>           Maximum egress micro-jitter delay in ms"
+            )?;
+            writeln!(out, "      --json                      Output raw JSON")?;
+            writeln!(out, "  -h, --help                      Print help")?;
         }
         "routes" => {
-            println!("Usage: yipctl routes [OPTIONS]");
-            println!();
-            println!("Display the live mesh overlay routing table and next-hop metrics.");
-            println!();
-            println!("Options:");
-            println!("  -c, --control <SOCKET>  Path to yipd UNIX control socket");
-            println!("      --json              Output raw JSON");
-            println!("  -h, --help              Print help");
+            writeln!(out, "Usage: yipctl routes [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Display the live mesh overlay routing table and next-hop metrics."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
         }
         "topology" => {
-            println!("Usage: yipctl topology [OPTIONS]");
-            println!();
-            println!("Display the interactive mesh topology graph with nodes and link categories.");
-            println!();
-            println!("Options:");
-            println!("  -c, --control <SOCKET>  Path to yipd UNIX control socket");
-            println!("      --json              Output raw JSON");
-            println!("  -h, --help              Print help");
+            writeln!(out, "Usage: yipctl topology [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Display the interactive mesh topology graph with nodes and link categories."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
         }
         "split" | "split-tunnel" => {
-            println!("Usage: yipctl split <status|set> [OPTIONS]");
-            println!();
-            println!("Inspect or dynamically tune split-tunnel routing and traffic bypass rules.");
-            println!();
-            println!("Commands:");
-            println!(
+            writeln!(out, "Usage: yipctl split <status|set> [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Inspect or dynamically tune split-tunnel routing and traffic bypass rules."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Commands:")?;
+            writeln!(
+                out,
                 "  status                               Query split-tunnel policy & telemetry"
-            );
-            println!("  set [--enable|--disable] [--mode M]  Update bypass rules & subnets");
-            println!();
-            println!("Options:");
-            println!("  -c, --control <SOCKET>          Path to yipd UNIX control socket");
-            println!("      --enable                    Enable split-tunnel policy enforcement");
-            println!("      --disable                   Disable split-tunnel policy enforcement");
-            println!("  -m, --mode <MODE>               Policy mode (exclude, include)");
-            println!("      --cidrs <C1,C2,...>         Comma-separated subnets (e.g. 10.0.0.0/8)");
-            println!("      --domains <D1,D2,...>       Comma-separated domain suffixes");
-            println!("      --apps <A1,A2,...>          Comma-separated application names");
-            println!("      --json                      Output raw JSON");
-            println!("  -h, --help                      Print help");
+            )?;
+            writeln!(
+                out,
+                "  set [--enable|--disable] [--mode M]  Update bypass rules & subnets"
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>          Path to yipd UNIX control socket"
+            )?;
+            writeln!(
+                out,
+                "      --enable                    Enable split-tunnel policy enforcement"
+            )?;
+            writeln!(
+                out,
+                "      --disable                   Disable split-tunnel policy enforcement"
+            )?;
+            writeln!(
+                out,
+                "  -m, --mode <MODE>               Policy mode (exclude, include)"
+            )?;
+            writeln!(
+                out,
+                "      --cidrs <C1,C2,...>         Comma-separated subnets (e.g. 10.0.0.0/8)"
+            )?;
+            writeln!(
+                out,
+                "      --domains <D1,D2,...>       Comma-separated domain suffixes"
+            )?;
+            writeln!(
+                out,
+                "      --apps <A1,A2,...>          Comma-separated application names"
+            )?;
+            writeln!(out, "      --json                      Output raw JSON")?;
+            writeln!(out, "  -h, --help                      Print help")?;
         }
         "crypto" => {
-            println!("Usage: yipctl crypto <status|rekey> [ARGS] [OPTIONS]");
-            println!();
-            println!("Inspect active cryptographic session states or trigger on-demand rekeying.");
-            println!();
-            println!("Commands:");
-            println!("  status [PEER]  Display session epoch, handshake params, and replay floors");
-            println!("  rekey <PEER>   Trigger immediate on-demand session rekeying");
-            println!();
-            println!("Options:");
-            println!("  -c, --control <SOCKET>  Path to yipd UNIX control socket");
-            println!("      --json              Output raw JSON");
-            println!("  -h, --help              Print help");
+            writeln!(out, "Usage: yipctl crypto <status|rekey> [ARGS] [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Inspect active cryptographic session states or trigger on-demand rekeying."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Commands:")?;
+            writeln!(
+                out,
+                "  status [PEER]  Display session epoch, handshake params, and replay floors"
+            )?;
+            writeln!(
+                out,
+                "  rekey <PEER>   Trigger immediate on-demand session rekeying"
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
         }
         "xdp" => {
-            println!("Usage: yipctl xdp <status|set> [OPTIONS]");
-            println!();
-            println!("Inspect eBPF XDP zero-copy telemetry or tune hardware offload driver modes.");
-            println!();
-            println!("Commands:");
-            println!(
+            writeln!(out, "Usage: yipctl xdp <status|set> [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Inspect eBPF XDP zero-copy telemetry or tune hardware offload driver modes."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Commands:")?;
+            writeln!(
+                out,
                 "  status                       Query XDP driver mode, ring drops, and telemetry"
-            );
-            println!("  set [--mode <M>] [M]         Set XDP attachment mode (auto, generic, native, offload)");
-            println!();
-            println!("Options:");
-            println!("  -c, --control <SOCKET>  Path to yipd UNIX control socket");
-            println!(
+            )?;
+            writeln!(out, "  set [--mode <M>] [M]         Set XDP attachment mode (auto, generic, native, offload)")?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(
+                out,
                 "  -m, --mode <MODE>       XDP attachment mode (auto, generic, native, offload)"
-            );
-            println!("      --json              Output raw JSON");
-            println!("  -h, --help              Print help");
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
         }
         "reload" => {
-            println!("Usage: yipctl reload [CONFIG_FILE] [OPTIONS]");
-            println!();
-            println!("Dynamically reload daemon configuration from disk without network downtime.");
-            println!();
-            println!("Options:");
-            println!("  -c, --control <SOCKET>  Path to yipd UNIX control socket");
-            println!("      --json              Output raw JSON");
-            println!("  -h, --help              Print help");
+            writeln!(out, "Usage: yipctl reload [CONFIG_FILE] [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Dynamically reload daemon configuration from disk without network downtime."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
         }
         "config" => {
-            println!("Usage: yipctl config [get] [OPTIONS]");
-            println!();
-            println!("Inspect active running daemon configuration.");
-            println!();
-            println!("Options:");
-            println!("  -c, --control <SOCKET>  Path to yipd UNIX control socket");
-            println!("      --json              Output raw JSON");
-            println!("  -h, --help              Print help");
+            writeln!(out, "Usage: yipctl config [get] [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(out, "Inspect active running daemon configuration.")?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
         }
         _ => {
-            println!("Usage: yipctl <COMMAND> [OPTIONS]");
-            println!();
-            println!("Commands:");
-            println!("  status    Display daemon status and summary");
-            println!("  peers     List connected peers and statistics");
-            println!("  config    Inspect active running daemon configuration");
-            println!("  reload    Reload daemon configuration dynamically from file");
-            println!("  crypto    Inspect active crypto session states or trigger rekeying");
-            println!("  xdp       Inspect eBPF XDP telemetry or configure hardware offload mode");
-            println!("  metrics   Display runtime metrics and telemetry");
-            println!("  routes    Display live mesh overlay routing table");
-            println!("  topology  Display mesh topology graph projection");
-            println!("  split     Inspect or configure split-tunnel bypass rules");
-            println!("  top       Real-time ANSI telemetry dashboard");
-            println!("  ping      Probe round-trip latency to a peer");
-            println!("  trace     Trace multi-hop path and segment latencies across mesh");
-            println!("  peer      Dynamically add or remove peers");
-            println!("  ticket    Generate or inspect network onboarding tickets and QR codes");
-            println!("  fec       Query or configure dynamic Reed-Solomon FEC");
-            println!("  daita     Query or configure dynamic DAITA traffic defense");
-            println!("  cert      Display certificate status or trigger manual renewal");
-            println!();
-            println!("Options:");
-            println!("  -V, --version  Print version");
-            println!("  -h, --help     Print help");
+            writeln!(out, "Usage: yipctl <COMMAND> [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(out, "Commands:")?;
+            writeln!(out, "  status    Display daemon status and summary")?;
+            writeln!(out, "  peers     List connected peers and statistics")?;
+            writeln!(
+                out,
+                "  config    Inspect active running daemon configuration"
+            )?;
+            writeln!(
+                out,
+                "  reload    Reload daemon configuration dynamically from file"
+            )?;
+            writeln!(
+                out,
+                "  crypto    Inspect active crypto session states or trigger rekeying"
+            )?;
+            writeln!(
+                out,
+                "  xdp       Inspect eBPF XDP telemetry or configure hardware offload mode"
+            )?;
+            writeln!(out, "  metrics   Display runtime metrics and telemetry")?;
+            writeln!(out, "  routes    Display live mesh overlay routing table")?;
+            writeln!(out, "  topology  Display mesh topology graph projection")?;
+            writeln!(
+                out,
+                "  split     Inspect or configure split-tunnel bypass rules"
+            )?;
+            writeln!(out, "  top       Real-time ANSI telemetry dashboard")?;
+            writeln!(out, "  ping      Probe round-trip latency to a peer")?;
+            writeln!(
+                out,
+                "  trace     Trace multi-hop path and segment latencies across mesh"
+            )?;
+            writeln!(out, "  peer      Dynamically add or remove peers")?;
+            writeln!(
+                out,
+                "  ticket    Generate or inspect network onboarding tickets and QR codes"
+            )?;
+            writeln!(
+                out,
+                "  fec       Query or configure dynamic Reed-Solomon FEC"
+            )?;
+            writeln!(
+                out,
+                "  daita     Query or configure dynamic DAITA traffic defense"
+            )?;
+            writeln!(
+                out,
+                "  cert      Display certificate status or trigger manual renewal"
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(out, "  -V, --version  Print version")?;
+            writeln!(out, "  -h, --help     Print help")?;
         }
     }
+    Ok(())
 }
 
-/// `yipd cert renew`: starts a renewal and follows it to its end.
-fn run_cert_renew(socket: &std::path::Path, json: bool) -> std::io::Result<()> {
-    cert_renew(
-        &mut |cmd| control::client_query(socket, cmd),
-        json,
-        std::time::Duration::from_millis(250),
-        CLI_RENEW_WAIT,
-        &mut std::io::stdout(),
-        &mut std::io::stderr(),
-    )
-}
+/// How often `yipd cert renew` polls `cert status` while a renewal runs.
+const CLI_RENEW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How long `yipd cert renew` follows a renewal: the daemon's own limit
 /// (`RENEWAL_TIMEOUT`, 30 s) and a little for the result to reach
@@ -378,7 +644,7 @@ fn cert_renew(
         .ok()
         .and_then(|r| renewals_of(&r))
         .unwrap_or(0);
-    let resp = query(ControlCmd::CertRenew).map_err(std::io::Error::other)?;
+    let resp = query(ControlCmd::CertRenew).map_err(cli_io)?;
     match &resp {
         ControlResponse::CertRenew {
             renewed: true,
@@ -419,7 +685,7 @@ fn cert_renew(
     let deadline = std::time::Instant::now() + wait;
     loop {
         std::thread::sleep(interval);
-        let status = query(ControlCmd::CertStatus).map_err(std::io::Error::other)?;
+        let status = query(ControlCmd::CertStatus).map_err(cli_io)?;
         let ControlResponse::CertStatus {
             renewal_in_progress,
             renewals,
@@ -470,9 +736,38 @@ fn cert_renew(
     }
 }
 
-fn run_client_subcommand(
+/// A CLI subcommand against the real control socket, printing to the
+/// terminal.
+fn run_client_subcommand(subcmd: &str, args: impl Iterator<Item = String>) -> std::io::Result<()> {
+    client_subcommand(
+        subcmd,
+        args,
+        &mut control::client_query,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+        &mut |interval| {
+            std::thread::sleep(interval);
+            true
+        },
+    )
+}
+
+/// The daemon behind a socket path: [`control::client_query`] in
+/// production, a script in tests.
+type SocketQuery<'a> = dyn FnMut(&std::path::Path, control::ControlCmd) -> Result<control::ControlResponse, String>
+    + 'a;
+
+/// What `run_client_subcommand` does, with the daemon behind `query` and
+/// output to `out` and `err`, so it can be tested in process (cargo-mutants
+/// does not see a binary started by a test, #437). `top` waits between
+/// frames with `pause`, which says whether to draw another.
+fn client_subcommand(
     subcmd: &str,
     mut args: impl Iterator<Item = String>,
+    query: &mut SocketQuery<'_>,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+    pause: &mut dyn FnMut(std::time::Duration) -> bool,
 ) -> std::io::Result<()> {
     let mut control_path = None;
     let mut json = false;
@@ -772,8 +1067,7 @@ fn run_client_subcommand(
                 no_qr = true;
             }
             "--help" | "-h" => {
-                print_cli_usage(subcmd);
-                return Ok(());
+                return write_cli_usage(subcmd, out);
             }
             other if !other.starts_with('-') => {
                 positional.push(other.to_string());
@@ -788,29 +1082,32 @@ fn run_client_subcommand(
     }
 
     let socket = control::resolve_control_socket(control_path.as_deref());
+    let mut ask = |cmd| query(&socket, cmd);
 
     match subcmd {
-        "status" => control::run_cli_status(&socket, json).map_err(std::io::Error::other),
-        "peers" => control::run_cli_peers(&socket, json).map_err(std::io::Error::other),
-        "top" => control::run_cli_top(&socket, interval_ms).map_err(std::io::Error::other),
+        "status" => control::show_status(&mut ask, json, out).map_err(cli_io),
+        "peers" => control::show_peers(&mut ask, json, out).map_err(cli_io),
+        "top" => control::top(&mut ask, interval_ms, out, pause).map_err(cli_io),
         "ping" => {
             let target = positional.first().map(|s| s.as_str()).unwrap_or("");
-            control::run_cli_ping(&socket, target, ping_count, ping_timeout, json)
-                .map_err(std::io::Error::other)
+            control::ping(&mut ask, target, ping_count, ping_timeout, json, out, err)
+                .map_err(cli_io)
         }
         "trace" | "traceroute" => {
             let target = positional.first().map(|s| s.as_str()).unwrap_or("");
-            control::run_cli_trace(&socket, target, json).map_err(std::io::Error::other)
+            control::trace(&mut ask, target, json, out, err).map_err(cli_io)
         }
         "peer" => {
             if positional.is_empty() {
-                print_cli_usage("peer");
-                return Ok(());
+                return write_cli_usage("peer", out);
             }
             match positional[0].as_str() {
                 "add" => {
                     if positional.len() < 2 {
-                        eprintln!("Usage: yipctl peer add <PUBLIC_KEY> [ENDPOINT] [TRANSPORT]");
+                        writeln!(
+                            err,
+                            "Usage: yipctl peer add <PUBLIC_KEY> [ENDPOINT] [TRANSPORT]"
+                        )?;
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
                             "missing public key",
@@ -819,54 +1116,42 @@ fn run_client_subcommand(
                     let pk = &positional[1];
                     let ep = positional.get(2).map(|s| s.as_str());
                     let tr = positional.get(3).map(|s| s.as_str());
-                    control::run_cli_peer_add(&socket, pk, ep, tr, alias.as_deref())
-                        .map_err(std::io::Error::other)
+                    control::peer_add(&mut ask, pk, ep, tr, alias.as_deref(), out).map_err(cli_io)
                 }
                 "rm" => {
                     if positional.len() < 2 {
-                        eprintln!("Usage: yipctl peer rm <PUBLIC_KEY>");
+                        writeln!(err, "Usage: yipctl peer rm <PUBLIC_KEY>")?;
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
                             "missing public key",
                         ));
                     }
-                    control::client_query(
-                        &socket,
-                        control::ControlCmd::RemovePeer {
-                            public_key: positional[1].clone(),
-                        },
-                    )
-                    .map(|resp| {
-                        if let control::ControlResponse::Ack { message, .. } = resp {
-                            println!("\x1b[1;32m✓\x1b[0m {message}");
-                        }
+                    let resp = ask(control::ControlCmd::RemovePeer {
+                        public_key: positional[1].clone(),
                     })
-                    .map_err(std::io::Error::other)
+                    .map_err(cli_io)?;
+                    print_ack(&resp, out)
                 }
                 "set-transport" => {
                     if positional.len() < 3 {
-                        eprintln!("Usage: yipctl peer set-transport <PUBLIC_KEY> <TRANSPORT>");
+                        writeln!(
+                            err,
+                            "Usage: yipctl peer set-transport <PUBLIC_KEY> <TRANSPORT>"
+                        )?;
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
                             "missing parameters",
                         ));
                     }
-                    control::client_query(
-                        &socket,
-                        control::ControlCmd::SetTransport {
-                            public_key: positional[1].clone(),
-                            transport: positional[2..].join(" "),
-                        },
-                    )
-                    .map(|resp| {
-                        if let control::ControlResponse::Ack { message, .. } = resp {
-                            println!("\x1b[1;32m✓\x1b[0m {message}");
-                        }
+                    let resp = ask(control::ControlCmd::SetTransport {
+                        public_key: positional[1].clone(),
+                        transport: positional[2..].join(" "),
                     })
-                    .map_err(std::io::Error::other)
+                    .map_err(cli_io)?;
+                    print_ack(&resp, out)
                 }
                 other => {
-                    eprintln!("Unknown peer action: {other}");
+                    writeln!(err, "Unknown peer action: {other}")?;
                     Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         "unknown peer action",
@@ -876,32 +1161,32 @@ fn run_client_subcommand(
         }
         "ticket" => {
             if positional.is_empty() {
-                print_cli_usage("ticket");
-                return Ok(());
+                return write_cli_usage("ticket", out);
             }
             match positional[0].as_str() {
-                "create" => control::run_cli_ticket_create(
-                    &socket,
+                "create" => control::ticket_create(
+                    &mut ask,
                     ticket_name,
                     mode,
                     ticket_endpoint,
                     no_qr,
                     json,
+                    out,
                 )
-                .map_err(std::io::Error::other),
+                .map_err(cli_io),
                 "show" => {
                     if positional.len() < 2 {
-                        eprintln!("Usage: yipctl ticket show <TICKET_OR_URI> [OPTIONS]");
+                        writeln!(err, "Usage: yipctl ticket show <TICKET_OR_URI> [OPTIONS]")?;
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
                             "missing ticket or URI payload",
                         ));
                     }
                     let raw = &positional[1];
-                    control::run_cli_ticket_show(raw, no_qr, json).map_err(std::io::Error::other)
+                    control::ticket_show(raw, no_qr, json, out).map_err(cli_io)
                 }
                 other => {
-                    eprintln!("Unknown ticket action: {other}");
+                    writeln!(err, "Unknown ticket action: {other}")?;
                     Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         "unknown ticket action (expected 'create' or 'show')",
@@ -911,66 +1196,17 @@ fn run_client_subcommand(
         }
         "cert" => {
             if positional.is_empty() {
-                println!("Usage: yipd cert <status|renew>");
+                writeln!(out, "Usage: yipd cert <status|renew>")?;
                 return Ok(());
             }
             match positional[0].as_str() {
                 "status" => {
-                    let resp = control::client_query(&socket, control::ControlCmd::CertStatus)
-                        .map_err(std::io::Error::other)?;
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
-                    } else if let control::ControlResponse::CertStatus {
-                        not_before,
-                        not_after,
-                        ttl_remaining_secs,
-                        renewal_threshold_secs,
-                        is_threshold_ca,
-                        renewal_in_progress,
-                        renewals,
-                        last_renewal_error,
-                        cert_save_error,
-                        ..
-                    } = resp
-                    {
-                        println!("Certificate Status:");
-                        println!("  Not Before:        {not_before}");
-                        println!("  Not After:         {not_after}");
-                        println!("  TTL Remaining:     {ttl_remaining_secs}s");
-                        println!("  Renewal Threshold: {renewal_threshold_secs}s (70% TTL)");
-                        println!(
-                            "  Threshold CA:      {}",
-                            if is_threshold_ca {
-                                "configured"
-                            } else {
-                                "none (offline root CA)"
-                            }
-                        );
-                        if is_threshold_ca {
-                            println!(
-                                "  Renewal:           {}",
-                                if renewal_in_progress {
-                                    "in progress"
-                                } else {
-                                    "idle"
-                                }
-                            );
-                            println!("  Renewed:           {renewals} time(s) since start");
-                        }
-                        if let Some(e) = last_renewal_error {
-                            println!("  Last Renewal Error: {e}");
-                        }
-                        if let Some(e) = cert_save_error {
-                            println!("  Not Saved:         {e}");
-                        }
-                    } else if let control::ControlResponse::Err { error, .. } = resp {
-                        eprintln!("\x1b[1;31m✗\x1b[0m Error: {error}");
-                    }
-                    Ok(())
+                    let resp = ask(control::ControlCmd::CertStatus).map_err(cli_io)?;
+                    print_cert_status(&resp, json, out, err)
                 }
-                "renew" => run_cert_renew(&socket, json),
+                "renew" => cert_renew(&mut ask, json, CLI_RENEW_INTERVAL, CLI_RENEW_WAIT, out, err),
                 other => {
-                    eprintln!("Unknown cert action: {other}");
+                    writeln!(err, "Unknown cert action: {other}")?;
                     Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         "unknown cert action",
@@ -981,13 +1217,11 @@ fn run_client_subcommand(
         "fec" => {
             let action = positional.first().map(|s| s.as_str()).unwrap_or("status");
             match action {
-                "status" => {
-                    control::run_cli_fec_status(&socket, json).map_err(std::io::Error::other)
-                }
-                "set" => control::run_cli_fec_set(&socket, preset, redundancy, k_shards, m_shards)
-                    .map_err(std::io::Error::other),
+                "status" => control::fec_status(&mut ask, json, out).map_err(cli_io),
+                "set" => control::fec_set(&mut ask, preset, redundancy, k_shards, m_shards, out)
+                    .map_err(cli_io),
                 other => {
-                    eprintln!("Unknown fec action: {other}");
+                    writeln!(err, "Unknown fec action: {other}")?;
                     Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         format!("unknown fec action: {other}"),
@@ -998,20 +1232,19 @@ fn run_client_subcommand(
         "daita" => {
             let action = positional.first().map(|s| s.as_str()).unwrap_or("status");
             match action {
-                "status" => {
-                    control::run_cli_daita_status(&socket, json).map_err(std::io::Error::other)
-                }
-                "set" => control::run_cli_daita_set(
-                    &socket,
+                "status" => control::daita_status(&mut ask, json, out).map_err(cli_io),
+                "set" => control::daita_set(
+                    &mut ask,
                     preset,
                     buckets,
                     cover_interval,
                     cover_burst,
                     jitter,
+                    out,
                 )
-                .map_err(std::io::Error::other),
+                .map_err(cli_io),
                 other => {
-                    eprintln!("Unknown daita action: {other}");
+                    writeln!(err, "Unknown daita action: {other}")?;
                     Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         format!("unknown daita action: {other}"),
@@ -1019,20 +1252,18 @@ fn run_client_subcommand(
                 }
             }
         }
-        "routes" => control::run_cli_routes(&socket, json).map_err(std::io::Error::other),
-        "topology" => control::run_cli_topology(&socket, json).map_err(std::io::Error::other),
+        "routes" => control::show_routes(&mut ask, json, out).map_err(cli_io),
+        "topology" => control::show_topology(&mut ask, json, out).map_err(cli_io),
         "split" | "split-tunnel" => {
             let action = positional.first().map(|s| s.as_str()).unwrap_or("status");
             match action {
-                "status" => {
-                    control::run_cli_split_status(&socket, json).map_err(std::io::Error::other)
-                }
+                "status" => control::split_status(&mut ask, json, out).map_err(cli_io),
                 "set" => {
-                    control::run_cli_split_set(&socket, split_enabled, mode, cidrs, domains, apps)
-                        .map_err(std::io::Error::other)
+                    control::split_set(&mut ask, split_enabled, mode, cidrs, domains, apps, out)
+                        .map_err(cli_io)
                 }
                 other => {
-                    eprintln!("Unknown split action: {other}");
+                    writeln!(err, "Unknown split action: {other}")?;
                     Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         format!("unknown split action: {other}"),
@@ -1040,13 +1271,11 @@ fn run_client_subcommand(
                 }
             }
         }
-        "metrics" => control::run_cli_metrics(&socket, json).map_err(std::io::Error::other),
+        "metrics" => control::show_metrics(&mut ask, json, out).map_err(cli_io),
         "xdp" => {
             let action = positional.first().map(|s| s.as_str()).unwrap_or("status");
             match action {
-                "status" => {
-                    control::run_cli_xdp_status(&socket, json).map_err(std::io::Error::other)
-                }
+                "status" => control::xdp_status(&mut ask, json, out).map_err(cli_io),
                 "set" => {
                     let chosen_mode = mode.or_else(|| positional.get(1).cloned()).ok_or_else(|| {
                         std::io::Error::new(
@@ -1054,11 +1283,10 @@ fn run_client_subcommand(
                             "xdp set requires --mode <auto|generic|native|offload> or positional mode",
                         )
                     })?;
-                    control::run_cli_xdp_set(&socket, &chosen_mode, json)
-                        .map_err(std::io::Error::other)
+                    control::xdp_set(&mut ask, &chosen_mode, json, out).map_err(cli_io)
                 }
                 other => {
-                    eprintln!("Unknown xdp action: {other}");
+                    writeln!(err, "Unknown xdp action: {other}")?;
                     Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         format!("unknown xdp action: {other} (valid: status, set)"),
@@ -1071,8 +1299,8 @@ fn run_client_subcommand(
             match action {
                 "status" => {
                     let peer_target = positional.get(1).cloned();
-                    control::run_cli_crypto_status(&socket, peer_target.as_deref(), json)
-                        .map_err(std::io::Error::other)
+                    control::crypto_status(&mut ask, peer_target.as_deref(), json, out)
+                        .map_err(cli_io)
                 }
                 "rekey" => {
                     let peer_target = positional.get(1).cloned().ok_or_else(|| {
@@ -1081,11 +1309,10 @@ fn run_client_subcommand(
                             "crypto rekey requires a <PEER> argument",
                         )
                     })?;
-                    control::run_cli_trigger_rekey(&socket, &peer_target, json)
-                        .map_err(std::io::Error::other)
+                    control::trigger_rekey(&mut ask, &peer_target, json, out).map_err(cli_io)
                 }
                 other => {
-                    eprintln!("Unknown crypto action: {other}");
+                    writeln!(err, "Unknown crypto action: {other}")?;
                     Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         format!("unknown crypto action: {other} (valid: status, rekey)"),
@@ -1095,9 +1322,9 @@ fn run_client_subcommand(
         }
         "reload" => {
             let custom_path = positional.first().map(|s| s.as_str());
-            control::run_cli_reload(&socket, custom_path, json)
+            control::reload(&mut ask, custom_path, json, out, err)
         }
-        "config" => control::run_cli_config(&socket, json),
+        "config" => control::show_config(&mut ask, json, out),
         _ => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("unknown subcommand: {subcmd}"),
@@ -1105,9 +1332,82 @@ fn run_client_subcommand(
     }
 }
 
+/// A daemon's `Ack` as a green tick and its message; any other reply
+/// prints nothing.
+fn print_ack(resp: &control::ControlResponse, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    if let control::ControlResponse::Ack { message, .. } = resp {
+        writeln!(out, "\x1b[1;32m✓\x1b[0m {message}")?;
+    }
+    Ok(())
+}
+
+/// `yipd cert status`: the reply as JSON, as a table, or its error on `err`.
+fn print_cert_status(
+    resp: &control::ControlResponse,
+    json: bool,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    if json {
+        writeln!(out, "{}", serde_json::to_string_pretty(resp).unwrap())?;
+    } else if let control::ControlResponse::CertStatus {
+        not_before,
+        not_after,
+        ttl_remaining_secs,
+        renewal_threshold_secs,
+        is_threshold_ca,
+        renewal_in_progress,
+        renewals,
+        last_renewal_error,
+        cert_save_error,
+        ..
+    } = resp
+    {
+        writeln!(out, "Certificate Status:")?;
+        writeln!(out, "  Not Before:        {not_before}")?;
+        writeln!(out, "  Not After:         {not_after}")?;
+        writeln!(out, "  TTL Remaining:     {ttl_remaining_secs}s")?;
+        writeln!(
+            out,
+            "  Renewal Threshold: {renewal_threshold_secs}s (70% TTL)"
+        )?;
+        writeln!(
+            out,
+            "  Threshold CA:      {}",
+            if *is_threshold_ca {
+                "configured"
+            } else {
+                "none (offline root CA)"
+            }
+        )?;
+        if *is_threshold_ca {
+            writeln!(
+                out,
+                "  Renewal:           {}",
+                if *renewal_in_progress {
+                    "in progress"
+                } else {
+                    "idle"
+                }
+            )?;
+            writeln!(out, "  Renewed:           {renewals} time(s) since start")?;
+        }
+        if let Some(e) = last_renewal_error {
+            writeln!(out, "  Last Renewal Error: {e}")?;
+        }
+        if let Some(e) = cert_save_error {
+            writeln!(out, "  Not Saved:         {e}")?;
+        }
+    } else if let control::ControlResponse::Err { error, .. } = resp {
+        writeln!(err, "\x1b[1;31m✗\x1b[0m Error: {error}")?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct DaemonOverrides {
     pub control: Option<std::path::PathBuf>,
+    pub cert: Option<std::path::PathBuf>,
     pub kem: Option<yip_crypto::PqKemAlgorithm>,
     pub mtu: Option<u32>,
     pub metrics_listen: Option<std::net::SocketAddr>,
@@ -1132,6 +1432,14 @@ pub(crate) fn parse_daemon_flags(
                 )
             })?;
             overrides.control = Some(std::path::PathBuf::from(cpath));
+        } else if arg == "--cert" {
+            let cpath = args.next().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--cert requires a certificate file path argument",
+                )
+            })?;
+            overrides.cert = Some(std::path::PathBuf::from(cpath));
         } else if arg == "--kem" {
             let kstr = args.next().ok_or_else(|| {
                 std::io::Error::new(
@@ -1301,7 +1609,82 @@ pub(crate) fn parse_daemon_flags(
     Ok(overrides)
 }
 
-fn main() -> std::io::Result<()> {
+/// A helper's error as the CLI's `io::Error`, keeping a failed write's kind.
+fn cli_io(e: impl Into<control::CliError>) -> std::io::Error {
+    e.into().into()
+}
+
+/// `yipd --genkey`, `yipctl genkey`: a new key pair on `out`.
+fn genkey(out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    let kp = yip_crypto::generate_keypair();
+    let (pq_ek, _) =
+        yip_crypto::derive_pq_keypair(&kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+    writeln!(out, "private={}", hex_encode(&kp.private))?;
+    writeln!(out, "public={}", hex_encode(&kp.public))?;
+    writeln!(out, "pq_public={}", hex_encode(pq_ek.as_bytes()))
+}
+
+/// The public key `name` (`addr`, `--node-id`, ...) was given, decoded.
+fn pubkey_arg(name: &str, hex: Option<String>) -> std::io::Result<[u8; 32]> {
+    let hex = hex.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{name} requires a 64-char hex pubkey argument"),
+        )
+    })?;
+    hex_decode_32(&hex).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+}
+
+/// `addr <PUBKEY>`: the mesh address of a public key, on `out`.
+fn print_addr(
+    name: &str,
+    hex: Option<String>,
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    let pubkey = pubkey_arg(name, hex)?;
+    writeln!(out, "{}", addr::node_addr(&pubkey))
+}
+
+/// `node-id <PUBKEY>`: the membership node id of a public key, on `out`.
+fn print_node_id(
+    name: &str,
+    hex: Option<String>,
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    let pubkey = pubkey_arg(name, hex)?;
+    writeln!(out, "{}", hex_encode(&yip_membership::node_id(&pubkey)))
+}
+
+/// `--version` on `out`.
+fn print_version(out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    writeln!(out, "{}", banner())
+}
+
+/// The exit status for the CLI's result; an error is reported on stderr.
+fn exit_code(result: std::io::Result<()>, err: &mut dyn std::io::Write) -> std::process::ExitCode {
+    use std::process::ExitCode;
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        // The reader went away (`yipctl status | head`): not an error, as
+        // for any other Unix tool.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) if control::is_write_failure(&e) => {
+            let _ = writeln!(err, "yipd: {e}");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            let _ = writeln!(err, "Error: {e:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    exit_code(run(), &mut std::io::stderr())
+}
+
+fn run() -> std::io::Result<()> {
+    let mut out = std::io::stdout();
     let mut args = std::env::args();
     let prog_name = args.next();
 
@@ -1313,20 +1696,15 @@ fn main() -> std::io::Result<()> {
 
     if is_yipctl {
         match args.next().as_deref() {
-            Some("--version") | Some("-V") => {
-                println!("{}", banner());
-                return Ok(());
-            }
-            Some("--help") | Some("-h") | None => {
-                print_cli_usage("");
-                return Ok(());
-            }
+            Some("--version") | Some("-V") => return print_version(&mut out),
+            Some("--help") | Some("-h") | None => return write_cli_usage("", &mut out),
             Some("status") => return run_client_subcommand("status", args),
             Some("peers") => return run_client_subcommand("peers", args),
             Some("top") => return run_client_subcommand("top", args),
             Some("ping") => return run_client_subcommand("ping", args),
             Some("trace") | Some("traceroute") => return run_client_subcommand("trace", args),
             Some("peer") => return run_client_subcommand("peer", args),
+            Some("ticket") => return run_client_subcommand("ticket", args),
             Some("fec") => return run_client_subcommand("fec", args),
             Some("daita") => return run_client_subcommand("daita", args),
             Some("cert") => return run_client_subcommand("cert", args),
@@ -1338,40 +1716,10 @@ fn main() -> std::io::Result<()> {
             Some("xdp") => return run_client_subcommand("xdp", args),
             Some("reload") => return run_client_subcommand("reload", args),
             Some("config") => return run_client_subcommand("config", args),
-            Some("genkey") | Some("--genkey") => {
-                let kp = yip_crypto::generate_keypair();
-                let (pq_ek, _) = yip_crypto::derive_pq_keypair(
-                    &kp.private,
-                    yip_crypto::PqKemAlgorithm::MlKem768,
-                );
-                println!("private={}", hex_encode(&kp.private));
-                println!("public={}", hex_encode(&kp.public));
-                println!("pq_public={}", hex_encode(pq_ek.as_bytes()));
-                return Ok(());
-            }
-            Some("addr") | Some("--addr") => {
-                let hex = args.next().ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "addr requires a 64-char hex pubkey argument",
-                    )
-                })?;
-                let pubkey = hex_decode_32(&hex)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-                println!("{}", addr::node_addr(&pubkey));
-                return Ok(());
-            }
-            Some("node-id") | Some("--node-id") => {
-                let hex = args.next().ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "node-id requires a 64-char hex pubkey argument",
-                    )
-                })?;
-                let pubkey = hex_decode_32(&hex)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-                println!("{}", hex_encode(&yip_membership::node_id(&pubkey)));
-                return Ok(());
+            Some("genkey") | Some("--genkey") => return genkey(&mut out),
+            Some(name @ ("addr" | "--addr")) => return print_addr(name, args.next(), &mut out),
+            Some(name @ ("node-id" | "--node-id")) => {
+                return print_node_id(name, args.next(), &mut out)
             }
             Some(unknown) => {
                 eprintln!("yipctl: unknown command '{unknown}'");
@@ -1391,6 +1739,7 @@ fn main() -> std::io::Result<()> {
         Some("ping") => run_client_subcommand("ping", args),
         Some("trace") | Some("traceroute") => run_client_subcommand("trace", args),
         Some("peer") => run_client_subcommand("peer", args),
+        Some("ticket") => run_client_subcommand("ticket", args),
         Some("fec") => run_client_subcommand("fec", args),
         Some("daita") => run_client_subcommand("daita", args),
         Some("cert") => run_client_subcommand("cert", args),
@@ -1402,14 +1751,8 @@ fn main() -> std::io::Result<()> {
         Some("xdp") => run_client_subcommand("xdp", args),
         Some("reload") => run_client_subcommand("reload", args),
         Some("config") => run_client_subcommand("config", args),
-        Some("--version") | Some("-V") => {
-            println!("{}", banner());
-            Ok(())
-        }
-        Some("--help") | Some("-h") => {
-            print_daemon_usage();
-            Ok(())
-        }
+        Some("--version") | Some("-V") => print_version(&mut out),
+        Some("--help") | Some("-h") => write_daemon_usage(&mut out),
         Some("--control") => {
             let url = args.next().ok_or_else(|| {
                 std::io::Error::new(
@@ -1422,41 +1765,12 @@ fn main() -> std::io::Result<()> {
                 yipd::ctrl_state::cli_config(&cli, &yipd::ctrl_client::enroll_with_controller)?;
             tunnel::run(config)
         }
-        Some("--genkey") => {
-            let kp = yip_crypto::generate_keypair();
-            let (pq_ek, _) =
-                yip_crypto::derive_pq_keypair(&kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
-            println!("private={}", hex_encode(&kp.private));
-            println!("public={}", hex_encode(&kp.public));
-            println!("pq_public={}", hex_encode(pq_ek.as_bytes()));
-            Ok(())
-        }
-        Some("--addr") => {
-            let hex = args.next().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "--addr requires a 64-char hex pubkey argument",
-                )
-            })?;
-            let pubkey = hex_decode_32(&hex)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-            println!("{}", addr::node_addr(&pubkey));
-            Ok(())
-        }
-        Some("--node-id") => {
-            let hex = args.next().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "--node-id requires a 64-char hex pubkey argument",
-                )
-            })?;
-            let pubkey = hex_decode_32(&hex)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-            println!("{}", hex_encode(&yip_membership::node_id(&pubkey)));
-            Ok(())
-        }
+        Some("--genkey") => genkey(&mut out),
+        Some(name @ "--addr") => print_addr(name, args.next(), &mut out),
+        Some(name @ "--node-id") => print_node_id(name, args.next(), &mut out),
         Some(arg) if arg.starts_with('-') => {
-            print_daemon_usage();
+            // A closed stdout must not hide the real error below.
+            let _ = write_daemon_usage(&mut out);
             Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("unrecognized option: {arg}"),
@@ -1466,7 +1780,10 @@ fn main() -> std::io::Result<()> {
             let overrides = parse_daemon_flags(&mut args)?;
 
             let text = std::fs::read_to_string(path)?;
-            let mut config = Config::parse(&text)?;
+            let mut config =
+                Config::parse_with_cert(&text, overrides.cert.as_deref(), &mut |notice| {
+                    eprintln!("yipd: {notice}")
+                })?;
             config.config_path = Some(std::path::PathBuf::from(path));
             if let Some(sock_path) = overrides.control {
                 config.control_socket = Some(sock_path);
@@ -1507,7 +1824,7 @@ fn main() -> std::io::Result<()> {
             tunnel::run(config)
         }
         None => {
-            print_daemon_usage();
+            let _ = write_daemon_usage(&mut out);
             Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "no config file specified",
@@ -1694,6 +2011,660 @@ mod tests {
         assert_eq!(v["new_not_after"], 777);
     }
 
+    /// What a CLI subcommand did in process: its result, each request with
+    /// the socket it went to, stdout and stderr.
+    struct Cli {
+        result: std::io::Result<()>,
+        asked: Vec<(std::path::PathBuf, control::ControlCmd)>,
+        out: String,
+        err: String,
+    }
+
+    impl Cli {
+        fn err_text(&self) -> String {
+            self.result.as_ref().unwrap_err().to_string()
+        }
+
+        fn err_kind(&self) -> std::io::ErrorKind {
+            self.result.as_ref().unwrap_err().kind()
+        }
+
+        /// The commands sent, all of which went to `/test/ctl.sock`.
+        fn cmds(&self) -> Vec<control::ControlCmd> {
+            for (socket, _) in &self.asked {
+                assert_eq!(socket, std::path::Path::new(SOCK));
+            }
+            self.asked.iter().map(|(_, c)| c.clone()).collect()
+        }
+    }
+
+    const SOCK: &str = "/test/ctl.sock";
+
+    /// Runs `yipd SUBCMD ARGS` in process against a daemon that answers
+    /// every request with `reply` (JSON), or fails to connect if `reply` is
+    /// `None`.
+    fn cli(subcmd: &str, args: &[&str], reply: Option<&str>) -> Cli {
+        cli_by(
+            subcmd,
+            args,
+            |_| match reply {
+                Some(r) => Ok(serde_json::from_str(r).unwrap()),
+                None => Err("cannot connect".to_string()),
+            },
+            0,
+            &mut Vec::new(),
+        )
+    }
+
+    /// As `cli`, with the daemon answering by `answer`, and `top` drawing
+    /// `frames` frames; each pause between them is pushed to `pauses`. A
+    /// pause after the last frame fails the test, so a loop that does not
+    /// stop cannot hang it.
+    fn cli_by(
+        subcmd: &str,
+        args: &[&str],
+        answer: impl Fn(&control::ControlCmd) -> Result<control::ControlResponse, String>,
+        frames: usize,
+        pauses: &mut Vec<std::time::Duration>,
+    ) -> Cli {
+        let mut asked = Vec::new();
+        let mut query = |socket: &std::path::Path, cmd: control::ControlCmd| {
+            let reply = answer(&cmd);
+            asked.push((socket.to_path_buf(), cmd));
+            reply
+        };
+        let mut pause = |interval| {
+            pauses.push(interval);
+            assert!(pauses.len() <= frames, "paused after the last frame");
+            pauses.len() < frames
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let result = client_subcommand(
+            subcmd,
+            args.iter().map(|s| s.to_string()),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        );
+        Cli {
+            result,
+            asked,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+        }
+    }
+
+    /// As `cli`, with `-c /test/ctl.sock` added.
+    fn cli_at(subcmd: &str, args: &[&str], reply: Option<&str>) -> Cli {
+        let mut all = vec!["-c", SOCK];
+        all.extend_from_slice(args);
+        cli(subcmd, &all, reply)
+    }
+
+    const ACK: &str = r#"{"ok":true,"message":"done it"}"#;
+    const DAEMON_ERR: &str = r#"{"ok":false,"error":"no such peer","code":"failed"}"#;
+    const TICK_DONE: &str = "\x1b[1;32m✓\x1b[0m done it\n";
+    const PK: &str = "0404040404040404040404040404040404040404040404040404040404040404";
+
+    #[test]
+    fn peer_add_sends_every_field_and_prints_the_ack() {
+        let r = cli_at(
+            "peer",
+            &["add", PK, "192.0.2.1:51820", "tls", "--alias", "pal"],
+            Some(ACK),
+        );
+        r.result.as_ref().unwrap();
+        assert_eq!(
+            r.cmds(),
+            [control::ControlCmd::AddPeer {
+                public_key: PK.into(),
+                endpoint: Some("192.0.2.1:51820".into()),
+                transport: Some("tls".into()),
+                alias: Some("pal".into()),
+                pq_public_key: None,
+            }]
+        );
+        assert_eq!(r.out, TICK_DONE);
+        assert_eq!(r.err, "");
+    }
+
+    #[test]
+    fn peer_add_needs_only_the_key() {
+        let r = cli_at("peer", &["add", PK], Some(ACK));
+        r.result.as_ref().unwrap();
+        assert_eq!(
+            r.cmds(),
+            [control::ControlCmd::AddPeer {
+                public_key: PK.into(),
+                endpoint: None,
+                transport: None,
+                alias: None,
+                pq_public_key: None,
+            }]
+        );
+        assert_eq!(r.out, TICK_DONE);
+    }
+
+    #[test]
+    fn peer_add_fails_with_the_daemons_error() {
+        let r = cli_at("peer", &["add", PK], Some(DAEMON_ERR));
+        assert_eq!(r.err_text(), "no such peer");
+        assert_eq!(r.err_kind(), std::io::ErrorKind::Other);
+        assert_eq!((r.out.as_str(), r.err.as_str()), ("", ""));
+        let r = cli_at(
+            "peer",
+            &["add", PK],
+            Some(
+                r#"{"ok":true,"preset":"x","redundancy_pct":1,"data_shards":1,"parity_shards":1,"total_symbols_tx":0,"recovered_symbols_rx":0,"unrecoverable_burst_drops":0,"loss_recovery_rate_pct":0.0}"#,
+            ),
+        );
+        assert_eq!(r.err_text(), "unexpected response format from daemon");
+        let r = cli_at("peer", &["add", PK], None);
+        assert_eq!(r.err_text(), "cannot connect");
+    }
+
+    #[test]
+    fn peer_usage_errors_ask_nothing() {
+        for (args, usage, error) in [
+            (
+                &["add"][..],
+                "Usage: yipctl peer add <PUBLIC_KEY> [ENDPOINT] [TRANSPORT]\n",
+                "missing public key",
+            ),
+            (
+                &["rm"][..],
+                "Usage: yipctl peer rm <PUBLIC_KEY>\n",
+                "missing public key",
+            ),
+            (
+                &["set-transport", PK][..],
+                "Usage: yipctl peer set-transport <PUBLIC_KEY> <TRANSPORT>\n",
+                "missing parameters",
+            ),
+            (
+                &["bogus"][..],
+                "Unknown peer action: bogus\n",
+                "unknown peer action",
+            ),
+        ] {
+            let r = cli_at("peer", args, Some(ACK));
+            assert!(r.asked.is_empty(), "{args:?}");
+            assert_eq!(r.err, usage, "{args:?}");
+            assert_eq!(r.err_text(), error, "{args:?}");
+            assert_eq!(r.err_kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(r.out, "");
+        }
+        // Bare `peer` prints its usage (to the terminal) and succeeds.
+        let r = cli_at("peer", &[], Some(ACK));
+        r.result.as_ref().unwrap();
+        assert!(r.asked.is_empty());
+    }
+
+    #[test]
+    fn peer_rm_prints_an_ack_and_ignores_an_error_reply() {
+        let r = cli_at("peer", &["rm", PK], Some(ACK));
+        r.result.as_ref().unwrap();
+        assert_eq!(
+            r.cmds(),
+            [control::ControlCmd::RemovePeer {
+                public_key: PK.into()
+            }]
+        );
+        assert_eq!(r.out, TICK_DONE);
+        let r = cli_at("peer", &["rm", PK], Some(DAEMON_ERR));
+        r.result.as_ref().unwrap();
+        assert_eq!((r.out.as_str(), r.err.as_str()), ("", ""));
+        let r = cli_at("peer", &["rm", PK], None);
+        assert_eq!(r.err_text(), "cannot connect");
+    }
+
+    #[test]
+    fn peer_set_transport_joins_the_rest_of_the_line() {
+        let r = cli_at("peer", &["set-transport", PK, "tls"], Some(ACK));
+        r.result.as_ref().unwrap();
+        assert_eq!(
+            r.cmds(),
+            [control::ControlCmd::SetTransport {
+                public_key: PK.into(),
+                transport: "tls".into()
+            }]
+        );
+        assert_eq!(r.out, TICK_DONE);
+        let r = cli_at(
+            "peer",
+            &["set-transport", PK, "tls", "sni=example.org"],
+            Some(DAEMON_ERR),
+        );
+        r.result.as_ref().unwrap();
+        assert_eq!(
+            r.cmds(),
+            [control::ControlCmd::SetTransport {
+                public_key: PK.into(),
+                transport: "tls sni=example.org".into()
+            }]
+        );
+        assert_eq!(r.out, "");
+        let r = cli_at("peer", &["set-transport", PK, "tls"], None);
+        assert_eq!(r.err_text(), "cannot connect");
+    }
+
+    #[test]
+    fn without_control_the_default_socket_is_asked() {
+        let r = cli("peer", &["rm", PK], Some(ACK));
+        r.result.as_ref().unwrap();
+        assert_eq!(r.asked.len(), 1);
+        assert_eq!(r.asked[0].0, control::resolve_control_socket(None));
+    }
+
+    fn cert_status_json(threshold: bool, running: bool, extra: &str) -> String {
+        format!(
+            r#"{{"ok":true,"not_before":10,"not_after":4242,"ttl_remaining_secs":4000,"renewal_threshold_secs":2968,"is_threshold_ca":{threshold},"renewal_in_progress":{running},"renewals":3{extra}}}"#
+        )
+    }
+
+    const CERT_HEAD: &str = "Certificate Status:\n  Not Before:        10\n  Not After:         4242\n  TTL Remaining:     4000s\n  Renewal Threshold: 2968s (70% TTL)\n";
+
+    #[test]
+    fn cert_status_prints_every_field() {
+        let reply = cert_status_json(
+            true,
+            true,
+            r#","last_renewal_error":"CA unreachable","cert_save_error":"read-only file system""#,
+        );
+        let r = cli_at("cert", &["status"], Some(&reply));
+        r.result.as_ref().unwrap();
+        assert_eq!(r.cmds(), [control::ControlCmd::CertStatus]);
+        assert_eq!(
+            r.out,
+            format!(
+                "{CERT_HEAD}  Threshold CA:      configured\n  Renewal:           in progress\n  Renewed:           3 time(s) since start\n  Last Renewal Error: CA unreachable\n  Not Saved:         read-only file system\n"
+            )
+        );
+        assert_eq!(r.err, "");
+    }
+
+    #[test]
+    fn cert_status_idle_and_without_a_threshold_ca() {
+        let r = cli_at(
+            "cert",
+            &["status"],
+            Some(&cert_status_json(true, false, "")),
+        );
+        assert_eq!(
+            r.out,
+            format!(
+                "{CERT_HEAD}  Threshold CA:      configured\n  Renewal:           idle\n  Renewed:           3 time(s) since start\n"
+            )
+        );
+        let r = cli_at(
+            "cert",
+            &["status"],
+            Some(&cert_status_json(false, true, "")),
+        );
+        assert_eq!(
+            r.out,
+            format!("{CERT_HEAD}  Threshold CA:      none (offline root CA)\n")
+        );
+    }
+
+    #[test]
+    fn cert_status_json_errors_and_usage() {
+        let reply = cert_status_json(true, false, "");
+        let r = cli_at("cert", &["status", "--json"], Some(&reply));
+        r.result.as_ref().unwrap();
+        let resp: control::ControlResponse = serde_json::from_str(&reply).unwrap();
+        assert_eq!(
+            r.out,
+            format!("{}\n", serde_json::to_string_pretty(&resp).unwrap())
+        );
+        let r = cli_at("cert", &["status"], Some(DAEMON_ERR));
+        r.result.as_ref().unwrap();
+        assert_eq!(r.out, "");
+        assert_eq!(r.err, "\x1b[1;31m✗\x1b[0m Error: no such peer\n");
+        let r = cli_at("cert", &["status"], None);
+        assert_eq!(r.err_text(), "cannot connect");
+        let r = cli_at("cert", &[], Some(ACK));
+        r.result.as_ref().unwrap();
+        assert!(r.asked.is_empty());
+        assert_eq!(r.out, "Usage: yipd cert <status|renew>\n");
+        let r = cli_at("cert", &["bogus"], Some(ACK));
+        assert!(r.asked.is_empty());
+        assert_eq!(r.err, "Unknown cert action: bogus\n");
+        assert_eq!(r.err_text(), "unknown cert action");
+        assert_eq!(r.err_kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn cert_renew_goes_through_the_same_daemon() {
+        let r = cli_at(
+            "cert",
+            &["renew"],
+            Some(
+                r#"{"ok":true,"renewed":true,"message":"certificate renewed successfully","new_not_after":777}"#,
+            ),
+        );
+        r.result.as_ref().unwrap();
+        assert_eq!(
+            r.cmds(),
+            [
+                control::ControlCmd::CertStatus,
+                control::ControlCmd::CertRenew
+            ]
+        );
+        assert_eq!(
+            r.out,
+            "\x1b[1;32m✓\x1b[0m certificate renewed successfully\n  New Not After: 777\n"
+        );
+    }
+
+    const FEC: &str = r#"{"ok":true,"preset":"adaptive","redundancy_pct":25,"data_shards":8,"parity_shards":2,"total_symbols_tx":1000,"recovered_symbols_rx":12,"unrecoverable_burst_drops":3,"loss_recovery_rate_pct":97.5}"#;
+
+    fn fec_text(drops: &str) -> String {
+        format!(
+            "\x1b[1;38;5;208m●\x1b[0m \x1b[1mReed-Solomon FEC Controller\x1b[0m\n  Preset:              \x1b[1;36madaptive\x1b[0m\n  Redundancy Ratio:    \x1b[1;32m25%\x1b[0m\n  Shards (K/M):        \x1b[1m8\x1b[0m data / \x1b[1m2\x1b[0m parity\n  Symbols Transmitted: 1000\n  Symbols Recovered:   \x1b[1;32m12\x1b[0m\n  Unrecoverable Drops: {drops}\n  Loss Recovery Rate:  \x1b[1;38;5;48m97.5%\x1b[0m\n"
+        )
+    }
+
+    #[test]
+    fn fec_status_is_the_default_and_prints_every_field() {
+        for args in [&[][..], &["status"][..]] {
+            let r = cli_at("fec", args, Some(FEC));
+            r.result.as_ref().unwrap();
+            assert_eq!(r.cmds(), [control::ControlCmd::GetFecStatus]);
+            assert_eq!(r.out, fec_text("\x1b[1;31m3\x1b[0m"));
+            assert_eq!(r.err, "");
+        }
+        let no_drops = FEC.replace(
+            r#""unrecoverable_burst_drops":3"#,
+            r#""unrecoverable_burst_drops":0"#,
+        );
+        let r = cli_at("fec", &[], Some(&no_drops));
+        assert_eq!(r.out, fec_text("\x1b[1;32m0\x1b[0m"));
+    }
+
+    #[test]
+    fn fec_status_json_and_errors() {
+        let r = cli_at("fec", &["status", "--json"], Some(FEC));
+        r.result.as_ref().unwrap();
+        let resp: control::ControlResponse = serde_json::from_str(FEC).unwrap();
+        assert_eq!(
+            r.out,
+            format!("{}\n", serde_json::to_string_pretty(&resp).unwrap())
+        );
+        let not_ok = FEC.replace(r#""ok":true"#, r#""ok":false"#);
+        let r = cli_at("fec", &[], Some(&not_ok));
+        assert_eq!(r.err_text(), "daemon reported FEC status error");
+        assert_eq!(r.out, "");
+        let r = cli_at("fec", &[], Some(DAEMON_ERR));
+        assert_eq!(r.err_text(), "no such peer");
+        let r = cli_at("fec", &[], Some(ACK));
+        assert_eq!(r.err_text(), "unexpected response format from daemon");
+        let r = cli_at("fec", &[], None);
+        assert_eq!(r.err_text(), "cannot connect");
+        let r = cli_at("fec", &["bogus"], Some(FEC));
+        assert!(r.asked.is_empty());
+        assert_eq!(r.err, "Unknown fec action: bogus\n");
+        assert_eq!(r.err_text(), "unknown fec action: bogus");
+        assert_eq!(r.err_kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn fec_set_sends_every_option_and_prints_the_ack() {
+        for args in [
+            &[
+                "set",
+                "--preset",
+                "hostile",
+                "--redundancy",
+                "30",
+                "--k",
+                "10",
+                "--m",
+                "4",
+            ][..],
+            &["set", "-p", "hostile", "-r", "30", "--k", "10", "--m", "4"][..],
+        ] {
+            let r = cli_at("fec", args, Some(ACK));
+            r.result.as_ref().unwrap();
+            assert_eq!(
+                r.cmds(),
+                [control::ControlCmd::SetFecConfig {
+                    preset: Some("hostile".into()),
+                    redundancy_pct: Some(30),
+                    data_shards: Some(10),
+                    parity_shards: Some(4),
+                }]
+            );
+            assert_eq!(r.out, TICK_DONE);
+        }
+        let r = cli_at("fec", &["set"], Some(DAEMON_ERR));
+        assert_eq!(
+            r.cmds(),
+            [control::ControlCmd::SetFecConfig {
+                preset: None,
+                redundancy_pct: None,
+                data_shards: None,
+                parity_shards: None,
+            }]
+        );
+        assert_eq!(r.err_text(), "no such peer");
+        assert_eq!(r.out, "");
+        let r = cli_at("fec", &["set"], Some(FEC));
+        assert_eq!(r.err_text(), "unexpected response format from daemon");
+    }
+
+    #[test]
+    fn run_client_subcommand_asks_the_socket_given() {
+        let e = run_client_subcommand(
+            "fec",
+            ["-c", "/nonexistent/yipd-test.sock"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap_err();
+        assert!(
+            e.to_string().starts_with(
+                "failed to connect to yipd control socket at /nonexistent/yipd-test.sock"
+            ),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn bad_options_fail_before_asking() {
+        for (args, error) in [
+            (&["--control"][..], "--control requires a socket path"),
+            (
+                &["--preset"][..],
+                "--preset requires a preset name (off, low, adaptive, hostile)",
+            ),
+            (
+                &["--redundancy"][..],
+                "--redundancy requires a percentage (0..100)",
+            ),
+            (
+                &["-r", "lots"][..],
+                "invalid redundancy percentage: invalid digit found in string",
+            ),
+            (
+                &["-r", "300"][..],
+                "invalid redundancy percentage: number too large to fit in target type",
+            ),
+            (&["--k"][..], "--k requires data shards count"),
+            (
+                &["--k", "x"][..],
+                "invalid data shards: invalid digit found in string",
+            ),
+            (&["--m"][..], "--m requires parity shards count"),
+            (
+                &["--m", "x"][..],
+                "invalid parity shards: invalid digit found in string",
+            ),
+            (&["--alias"][..], "--alias requires a peer nickname/alias"),
+            (&["--bogus"][..], "unrecognized option: --bogus"),
+        ] {
+            let r = cli("fec", args, Some(ACK));
+            assert!(r.asked.is_empty(), "{args:?}");
+            assert_eq!(r.err_text(), error, "{args:?}");
+            assert_eq!(r.err_kind(), std::io::ErrorKind::InvalidInput, "{args:?}");
+            assert_eq!((r.out.as_str(), r.err.as_str()), ("", ""), "{args:?}");
+        }
+        // `--help` prints usage before anything is asked, even ahead of a
+        // bad option.
+        let r = cli("fec", &["--help", "--bogus"], Some(ACK));
+        r.result.as_ref().unwrap();
+        assert!(r.asked.is_empty());
+        assert!(r.out.starts_with("Usage: yipctl fec <status|set>"));
+        let r = cli("cert", &["-h"], Some(ACK));
+        r.result.as_ref().unwrap();
+        assert!(r.asked.is_empty());
+        assert!(r.out.starts_with("Usage: yipctl <COMMAND>"));
+    }
+
+    #[test]
+    fn a_closed_stdout_is_a_closed_pipe_through_every_helper() {
+        // The helpers return a `String`-like error; the kind of a failed
+        // write must survive to `main` (#459).
+        for args in [
+            &["status"][..],
+            &["peers"],
+            &["routes", "--json"],
+            &["ticket", "create"],
+            &["config"],
+            &["reload"],
+        ] {
+            let e = closed(args[0], &args[1..]).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{args:?}: {e}");
+        }
+        let e = closed("status", &[]).unwrap_err();
+        assert!(yipd::control::is_write_failure(&e), "{e}");
+    }
+
+    /// A stdout that fails for some other reason.
+    struct Full;
+
+    impl std::io::Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from_raw_os_error(28))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn exit(r: std::io::Result<()>) -> (std::process::ExitCode, String) {
+        let mut err = Vec::new();
+        let code = exit_code(r, &mut err);
+        (code, String::from_utf8(err).unwrap())
+    }
+
+    #[test]
+    fn a_closed_pipe_exits_quietly_and_other_write_errors_exit_one_readably() {
+        use std::process::ExitCode;
+        let (code, err) = exit(closed("status", &[]));
+        assert_eq!((code, err.as_str()), (ExitCode::SUCCESS, ""));
+        let (code, err) = exit(Ok(()));
+        assert_eq!((code, err.as_str()), (ExitCode::SUCCESS, ""));
+
+        let full = client_subcommand(
+            "status",
+            ["-c", SOCK].into_iter().map(String::from),
+            &mut |_, cmd| daemon_reply("full", &cmd_name(&cmd)),
+            &mut Full,
+            &mut Vec::new(),
+            &mut |_| false,
+        );
+        let (code, err) = exit(full);
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(err.starts_with("yipd: cannot write output: "), "{err}");
+        assert!(!err.contains("Custom"), "{err}");
+        assert_eq!(err.lines().count(), 1);
+
+        // Anything else keeps the Debug text the CLI always printed.
+        let (code, err) = exit(Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "nope",
+        )));
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(
+            err,
+            "Error: Custom { kind: InvalidInput, error: \"nope\" }\n"
+        );
+    }
+
+    #[test]
+    fn the_tool_commands_write_to_the_given_output() {
+        let mut out = Vec::new();
+        genkey(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        for (line, key) in lines.iter().zip(["private=", "public=", "pq_public="]) {
+            assert!(line.starts_with(key), "{line}");
+        }
+        assert_eq!(lines[0].len(), "private=".len() + 64);
+        assert_eq!(lines[1].len(), "public=".len() + 64);
+
+        let hex = "01".repeat(32);
+        let pubkey = [1u8; 32];
+        let mut out = Vec::new();
+        print_addr("addr", Some(hex.clone()), &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("{}\n", addr::node_addr(&pubkey))
+        );
+        let mut out = Vec::new();
+        print_node_id("node-id", Some(hex.clone()), &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("{}\n", hex_encode(&yip_membership::node_id(&pubkey)))
+        );
+        let mut out = Vec::new();
+        print_version(&mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), format!("{}\n", banner()));
+    }
+
+    #[test]
+    fn the_tool_commands_name_what_is_missing_or_wrong() {
+        let e = print_addr("--addr", None, &mut Vec::new()).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            e.to_string(),
+            "--addr requires a 64-char hex pubkey argument"
+        );
+        let e = print_node_id("node-id", None, &mut Vec::new()).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "node-id requires a 64-char hex pubkey argument"
+        );
+        let e = print_addr("addr", Some("zz".into()), &mut Vec::new()).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn the_tool_commands_report_a_closed_stdout_instead_of_panicking() {
+        let hex = || Some("01".repeat(32));
+        let kind = std::io::ErrorKind::BrokenPipe;
+        assert_eq!(genkey(&mut Closed).unwrap_err().kind(), kind);
+        assert_eq!(
+            print_addr("addr", hex(), &mut Closed).unwrap_err().kind(),
+            kind
+        );
+        assert_eq!(
+            print_node_id("node-id", hex(), &mut Closed)
+                .unwrap_err()
+                .kind(),
+            kind
+        );
+        assert_eq!(print_version(&mut Closed).unwrap_err().kind(), kind);
+        assert_eq!(write_daemon_usage(&mut Closed).unwrap_err().kind(), kind);
+        assert_eq!(write_cli_usage("", &mut Closed).unwrap_err().kind(), kind);
+        let (code, err) = exit(genkey(&mut Closed));
+        assert_eq!((code, err.as_str()), (std::process::ExitCode::SUCCESS, ""));
+    }
+
     #[test]
     fn banner_contains_name() {
         assert!(banner().starts_with("yipd "));
@@ -1781,6 +2752,20 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_daemon_flags_cert() {
+        let args = vec!["--cert".to_string(), "/var/lib/yip/node.cert".to_string()];
+        let o = parse_daemon_flags(&mut args.into_iter()).unwrap();
+        assert_eq!(o.cert, Some("/var/lib/yip/node.cert".into()));
+
+        let none = parse_daemon_flags(&mut Vec::<String>::new().into_iter()).unwrap();
+        assert_eq!(none.cert, None);
+
+        let missing = vec!["--cert".to_string()];
+        let err = parse_daemon_flags(&mut missing.into_iter()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
     fn test_parse_daemon_flags_kem() {
         let args_768 = vec!["--kem".to_string(), "mlkem768".to_string()];
         let o_768 = parse_daemon_flags(&mut args_768.into_iter()).unwrap();
@@ -1799,9 +2784,1835 @@ mod tests {
     }
 
     #[test]
-    fn test_print_cli_usage_metrics() {
-        print_cli_usage("metrics");
-        print_cli_usage("");
-        print_daemon_usage();
+    fn write_cli_usage_has_a_text_per_subcommand() {
+        let usage = |subcmd| {
+            let mut out = Vec::new();
+            write_cli_usage(subcmd, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        for (subcmd, first) in [
+            ("status", "Usage: yipctl status [OPTIONS]"),
+            ("peers", "Usage: yipctl peers [OPTIONS]"),
+            ("metrics", "Usage: yipctl metrics [OPTIONS]"),
+            ("top", "Usage: yipctl top [OPTIONS]"),
+            ("ping", "Usage: yipctl ping <PEER> [OPTIONS]"),
+            ("trace", "Usage: yipctl trace <PEER> [OPTIONS]"),
+            ("traceroute", "Usage: yipctl trace <PEER> [OPTIONS]"),
+            ("peer", "Usage: yipctl peer <add|rm> [ARGS] [OPTIONS]"),
+            (
+                "ticket",
+                "Usage: yipctl ticket <create|show> [ARGS] [OPTIONS]",
+            ),
+            ("fec", "Usage: yipctl fec <status|set> [OPTIONS]"),
+            ("daita", "Usage: yipctl daita <status|set> [OPTIONS]"),
+            ("routes", "Usage: yipctl routes [OPTIONS]"),
+            ("topology", "Usage: yipctl topology [OPTIONS]"),
+            ("split", "Usage: yipctl split <status|set> [OPTIONS]"),
+            ("split-tunnel", "Usage: yipctl split <status|set> [OPTIONS]"),
+            (
+                "crypto",
+                "Usage: yipctl crypto <status|rekey> [ARGS] [OPTIONS]",
+            ),
+            ("xdp", "Usage: yipctl xdp <status|set> [OPTIONS]"),
+            ("reload", "Usage: yipctl reload [CONFIG_FILE] [OPTIONS]"),
+            ("config", "Usage: yipctl config [get] [OPTIONS]"),
+            ("cert", "Usage: yipctl <COMMAND> [OPTIONS]"),
+            ("", "Usage: yipctl <COMMAND> [OPTIONS]"),
+        ] {
+            let text = usage(subcmd);
+            assert_eq!(text.lines().next(), Some(first), "{subcmd:?}");
+            assert!(text.ends_with("Print help\n"), "{subcmd:?}");
+        }
+        let mut full = Vec::new();
+        write_cli_usage("", &mut full).unwrap();
+        assert_eq!(String::from_utf8(full).unwrap().lines().count(), 25);
+        let mut out = Vec::new();
+        write_daemon_usage(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("Usage: yipd <config-file> [OPTIONS]\n"));
+        assert!(text.ends_with("  -h, --help              Print help\n"));
+        // A closed stdout is an error, not a panic.
+        assert!(write_cli_usage("status", &mut Closed).is_err());
+        assert!(write_daemon_usage(&mut Closed).is_err());
     }
+
+    /// A stdout that has been closed.
+    struct Closed;
+
+    impl std::io::Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    /// One of [`QUERY_CASES`].
+    struct QueryCase {
+        name: &'static str,
+        args: &'static [&'static str],
+        daemon: &'static str,
+        sent: &'static [&'static str],
+        fails: Option<(std::io::ErrorKind, &'static str)>,
+        out: Option<&'static str>,
+        err: &'static str,
+    }
+
+    fn cmd_name(cmd: &control::ControlCmd) -> String {
+        serde_json::to_value(cmd).unwrap()["cmd"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// What the daemon `daemon` of `tests/cli_queries_test.rs` answers to
+    /// `cmd`.
+    fn daemon_reply(daemon: &str, cmd: &str) -> Result<control::ControlResponse, String> {
+        let json = match daemon {
+            "acks" => ACK.to_string(),
+            "errs" => DAEMON_ERR.to_string(),
+            "odd" => ODD.to_string(),
+            "silent" => return Err("empty response received from yipd daemon".into()),
+            "not_ok" => fixture("full", cmd).replacen(r#""ok":true"#, r#""ok":false"#, 1),
+            kind => fixture(kind, cmd).to_string(),
+        };
+        Ok(serde_json::from_str(&json).unwrap())
+    }
+
+    fn pretty(resp: &control::ControlResponse) -> String {
+        format!("{}\n", serde_json::to_string_pretty(resp).unwrap())
+    }
+
+    #[test]
+    fn the_cli_prints_what_the_binary_does() {
+        for c in QUERY_CASES {
+            // As the binary test runs it: `-c SOCKET` last.
+            let mut args = c.args[1..].to_vec();
+            args.extend(["-c", SOCK]);
+            let r = cli_by(
+                c.args[0],
+                &args,
+                |cmd| daemon_reply(c.daemon, &cmd_name(cmd)),
+                0,
+                &mut Vec::new(),
+            );
+            let sent: Vec<serde_json::Value> = r
+                .cmds()
+                .iter()
+                .map(|cmd| serde_json::to_value(cmd).unwrap())
+                .collect();
+            let want: Vec<serde_json::Value> = c
+                .sent
+                .iter()
+                .map(|s| serde_json::from_str(s).unwrap())
+                .collect();
+            assert_eq!(sent, want, "{}: requests", c.name);
+            match c.fails {
+                None => assert!(r.result.is_ok(), "{}: {:?}", c.name, r.result),
+                Some((kind, text)) => {
+                    assert_eq!(r.err_kind(), kind, "{}", c.name);
+                    assert_eq!(r.err_text(), text, "{}", c.name);
+                }
+            }
+            let out = match c.out {
+                Some(out) => out.to_string(),
+                None => pretty(&daemon_reply(c.daemon, &cmd_name(&r.cmds()[0])).unwrap()),
+            };
+            assert_eq!(r.out, out, "{}: stdout", c.name);
+            assert_eq!(r.err, c.err, "{}: stderr", c.name);
+        }
+    }
+
+    /// `ping` against a reply with `loss` percent lost.
+    fn ping_loss(loss: f64) -> Cli {
+        cli_at(
+            "ping",
+            &["x"],
+            Some(&format!(
+                r#"{{"ok":true,"target":"x","endpoint":null,"sent":2,"received":1,"packet_loss_pct":{loss:?},"min_rtt_ms":null,"avg_rtt_ms":null,"max_rtt_ms":null,"stddev_rtt_ms":null,"samples":[1.0]}}"#
+            )),
+        )
+    }
+
+    #[test]
+    fn ping_colours_the_loss_by_how_much() {
+        for (loss, line) in [
+            (0.0, "\x1b[32m0.0% packet loss"),
+            (0.5, "\x1b[33m0.5% packet loss"),
+            (19.9, "\x1b[33m19.9% packet loss"),
+            (20.0, "\x1b[31m20.0% packet loss"),
+            (50.0, "\x1b[31m50.0% packet loss"),
+        ] {
+            let r = ping_loss(loss);
+            r.result.as_ref().unwrap();
+            assert!(
+                r.out.contains(&format!(
+                    "2 packets transmitted, 1 received, {line}\x1b[0m\n"
+                )),
+                "{loss}: {}",
+                r.out
+            );
+        }
+    }
+
+    #[test]
+    fn crypto_shortens_only_peers_longer_than_16() {
+        let reply = |peer: &str| {
+            format!(
+                r#"{{"ok":true,"sessions":[{{"peer":"{peer}","node_addr":"","endpoint":null,"session_state":"x","cipher_suite":"","current_epoch":null,"current_epoch_age_secs":null,"next_epoch":null,"previous_epoch":null,"rekey_in_flight":false,"send_counter":null,"replay_floor":null,"replay_latest":null,"last_accepted_init_tai64n":null}}]}}"#
+            )
+        };
+        let r = cli_at("crypto", &[], Some(&reply("0123456789abcdefg")));
+        assert!(r.out.contains("\n0123456789abcdef... "), "{}", r.out);
+        let r = cli_at("crypto", &[], Some(&reply("0123456789abcdef")));
+        assert!(r.out.contains("\n0123456789abcdef     "), "{}", r.out);
+    }
+
+    #[test]
+    fn top_draws_a_frame_per_pause_until_told_to_stop() {
+        let mut pauses = Vec::new();
+        let r = cli_by(
+            "top",
+            &["-c", SOCK, "-i", "70"],
+            |cmd| daemon_reply("full", &cmd_name(cmd)),
+            2,
+            &mut pauses,
+        );
+        r.result.as_ref().unwrap();
+        assert_eq!(pauses, [std::time::Duration::from_millis(70); 2]);
+        assert_eq!(
+            r.cmds(),
+            [
+                control::ControlCmd::Status,
+                control::ControlCmd::ListPeers,
+                control::ControlCmd::Status,
+                control::ControlCmd::ListPeers,
+            ]
+        );
+        assert_eq!(r.out, format!("{TOP_FRAMES}\x1b[?25h\x1b[0m\n"));
+        assert_eq!(r.err, "");
+    }
+
+    #[test]
+    fn top_shows_errors_and_odd_replies() {
+        let mut pauses = Vec::new();
+        let r = cli_by("top", &["-c", SOCK], |_| Err("down".into()), 1, &mut pauses);
+        r.result.as_ref().unwrap();
+        assert_eq!(pauses, [std::time::Duration::from_millis(500)]);
+        assert_eq!(
+            r.out,
+            "\x1b[?25l\x1b[2J\x1b[H\x1b[1;31mError connecting to yipd control socket:\x1b[0m down\n\
+             Retrying in 500ms... (press Ctrl+C to exit)\n\x1b[?25h\x1b[0m\n"
+        );
+        // Either reply failing is shown.
+        for failing in [control::ControlCmd::Status, control::ControlCmd::ListPeers] {
+            let r = cli_by(
+                "top",
+                &["-c", SOCK],
+                |cmd| {
+                    if *cmd == failing {
+                        Err("down".into())
+                    } else {
+                        daemon_reply("full", &cmd_name(cmd))
+                    }
+                },
+                1,
+                &mut Vec::new(),
+            );
+            assert!(r.out.contains("socket:\x1b[0m down\n"), "{failing:?}");
+        }
+        let r = cli_by(
+            "top",
+            &["-c", SOCK, "--interval", "50"],
+            |cmd| daemon_reply("odd", &cmd_name(cmd)),
+            1,
+            &mut Vec::new(),
+        );
+        assert_eq!(r.out, format!("{TOP_ODD}\x1b[?25h\x1b[0m\n"));
+        // A status with an odd peer list is odd too.
+        let r = cli_by(
+            "top",
+            &["-c", SOCK],
+            |cmd| match cmd {
+                control::ControlCmd::Status => daemon_reply("full", "status"),
+                _ => daemon_reply("odd", ""),
+            },
+            1,
+            &mut Vec::new(),
+        );
+        assert!(
+            r.out.contains("Waiting for daemon telemetry...\n"),
+            "{}",
+            r.out
+        );
+    }
+
+    /// Runs `yipd SUBCMD ARGS -c SOCKET` with stdout and stderr closed,
+    /// every reply `full`, and `top` stopping after a frame.
+    fn closed(subcmd: &str, args: &[&str]) -> std::io::Result<()> {
+        let mut all = args.to_vec();
+        all.extend(["-c", SOCK]);
+        client_subcommand(
+            subcmd,
+            all.iter().map(|s| s.to_string()),
+            &mut |_, cmd| daemon_reply("full", &cmd_name(&cmd)),
+            &mut Closed,
+            &mut Closed,
+            &mut |_| false,
+        )
+    }
+
+    #[test]
+    fn a_closed_stdout_is_an_error_not_a_panic() {
+        for args in [
+            &["status"][..],
+            &["status", "--json"],
+            &["peers"],
+            &["top"],
+            &["ping", "x"],
+            &["trace", "x"],
+            &["ticket", "create"],
+            &["ticket", "create", "--no-qr"],
+            &["ticket"],
+            &["daita"],
+            &["daita", "set"],
+            &["routes"],
+            &["topology"],
+            &["split"],
+            &["split", "set"],
+            &["metrics"],
+            &["metrics", "--json"],
+            &["crypto"],
+            &["crypto", "--json"],
+            &["crypto", "rekey", "x"],
+            &["xdp"],
+            &["xdp", "set", "auto"],
+            &["reload"],
+            &["reload", "--json"],
+            &["config"],
+            &["config", "--json"],
+            &["status", "--help"],
+        ] {
+            let e = closed(args[0], &args[1..]).unwrap_err();
+            assert!(e.to_string().contains("broken pipe"), "{args:?}: {e}");
+        }
+        // The daemon's error is written to stderr first.
+        let r = client_subcommand(
+            "ping",
+            ["x", "-c", SOCK].into_iter().map(String::from),
+            &mut |_, _| Ok(serde_json::from_str(DAEMON_ERR).unwrap()),
+            &mut Vec::new(),
+            &mut Closed,
+            &mut |_| false,
+        );
+        assert!(r.unwrap_err().to_string().contains("broken pipe"));
+        let r = client_subcommand(
+            "reload",
+            ["/etc/yip.conf", "-c", SOCK].into_iter().map(String::from),
+            &mut |_, _| Ok(serde_json::from_str(ACK).unwrap()),
+            &mut Vec::new(),
+            &mut Closed,
+            &mut |_| false,
+        );
+        assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    fn ticket_reply(ok: bool, endpoint: bool, qr: &str) -> String {
+        let ep = if endpoint {
+            r#","endpoint":"203.0.113.1:51820""#
+        } else {
+            ""
+        };
+        format!(
+            r#"{{"ok":{ok},"ticket":{{"v":1,"name":"Office Mesh","network_id":"aabbccddeeff0011","route_mode":"ExitNode"{ep}}},"uri":"yip://join?ticket=abc","qr_terminal":"{qr}"}}"#
+        )
+    }
+
+    fn ticket_card(t: &yipd::ticket::NetworkTicket, uri: &str) -> String {
+        let endpoint = match &t.endpoint {
+            Some(ep) => format!("  Endpoint:      {ep}\n"),
+            None => String::new(),
+        };
+        format!(
+            "\x1b[1;38;5;208m●\x1b[0m \x1b[1mYip Network Invitation Ticket\x1b[0m\n\
+             \x20 Network Name:  \x1b[1m{}\x1b[0m\n\
+             \x20 Network ID:    \x1b[1;36m{}\x1b[0m\n\
+             \x20 Route Mode:    \x1b[1;32m{}\x1b[0m\n\
+             {endpoint}\
+             \n\x1b[1mInvitation URI:\x1b[0m\n  \x1b[4;34m{uri}\x1b[0m\n\n\
+             \x1b[1mBase64 Payload:\x1b[0m\n  {}\n",
+            t.name,
+            t.network_id,
+            t.route_mode,
+            t.to_base64().unwrap()
+        )
+    }
+
+    #[test]
+    fn ticket_create_sends_every_option_and_prints_the_ticket() {
+        let reply = ticket_reply(true, true, "QR-ART");
+        let r = cli_at(
+            "ticket",
+            &[
+                "create",
+                "--name",
+                "Office Mesh",
+                "--route-mode",
+                "ExitNode",
+                "-e",
+                "203.0.113.1:51820",
+            ],
+            Some(&reply),
+        );
+        r.result.as_ref().unwrap();
+        assert_eq!(
+            r.cmds(),
+            [control::ControlCmd::CreateTicket {
+                name: Some("Office Mesh".into()),
+                route_mode: Some("ExitNode".into()),
+                endpoint: Some("203.0.113.1:51820".into()),
+            }]
+        );
+        let control::ControlResponse::Ticket { ticket, .. } = serde_json::from_str(&reply).unwrap()
+        else {
+            unreachable!()
+        };
+        let card = ticket_card(&ticket, "yip://join?ticket=abc");
+        assert_eq!(r.out, format!("QR-ART\n\n{card}"));
+        assert_eq!(r.err, "");
+        let r = cli_at("ticket", &["create", "--no-qr"], Some(&reply));
+        assert_eq!(r.out, card);
+        let bare = ticket_reply(true, false, "");
+        let r = cli_at("ticket", &["create", "-m", "MeshOnly"], Some(&bare));
+        let control::ControlResponse::Ticket { ticket, .. } = serde_json::from_str(&bare).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(r.out, ticket_card(&ticket, "yip://join?ticket=abc"));
+        let r = cli_at("ticket", &["create", "--json"], Some(&reply));
+        assert_eq!(r.out, pretty(&serde_json::from_str(&reply).unwrap()));
+    }
+
+    #[test]
+    fn ticket_create_errors() {
+        let r = cli_at("ticket", &["create"], Some(&ticket_reply(false, true, "")));
+        assert_eq!(r.err_text(), "daemon reported error creating ticket");
+        assert_eq!(r.out, "");
+        let r = cli_at("ticket", &["create"], Some(DAEMON_ERR));
+        assert_eq!(r.err_text(), "no such peer");
+        let r = cli_at("ticket", &["create"], Some(ODD));
+        assert_eq!(r.err_text(), "unexpected response format from daemon");
+        let r = cli_at("ticket", &["create"], None);
+        assert_eq!(r.err_text(), "cannot connect");
+    }
+
+    #[test]
+    fn ticket_show_reads_a_ticket_without_asking() {
+        let mut t = yipd::ticket::NetworkTicket::new("Office Mesh", "aabbccddeeff0011", "ExitNode");
+        t.endpoint = Some("203.0.113.1:51820".into());
+        let uri = t.to_uri().unwrap();
+        let card = ticket_card(&t, &uri);
+        let qr = t.render_qr_terminal().unwrap();
+        let r = cli_at("ticket", &["show", &uri], Some(ACK));
+        r.result.as_ref().unwrap();
+        assert!(r.asked.is_empty());
+        assert_eq!(r.out, format!("{qr}\n\n{card}"));
+        let r = cli_at(
+            "ticket",
+            &["show", &t.to_base64().unwrap(), "--no-qr"],
+            None,
+        );
+        assert_eq!(r.out, card);
+        let r = cli_at("ticket", &["show", &uri, "--json"], None);
+        assert_eq!(
+            r.out,
+            format!("{}\n", serde_json::to_string_pretty(&t).unwrap())
+        );
+        let r = cli_at("ticket", &["show", "not-a-ticket@@@"], None);
+        assert!(r.result.is_err());
+        assert_eq!(r.out, "");
+    }
+
+    #[test]
+    fn ticket_usage_and_unknown_actions() {
+        let r = cli_at("ticket", &[], Some(ACK));
+        r.result.as_ref().unwrap();
+        assert!(r.asked.is_empty());
+        assert!(r.out.starts_with("Usage: yipctl ticket <create|show>"));
+        let r = cli_at("ticket", &["show"], Some(ACK));
+        assert_eq!(r.err_kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(r.err_text(), "missing ticket or URI payload");
+        assert_eq!(
+            r.err,
+            "Usage: yipctl ticket show <TICKET_OR_URI> [OPTIONS]\n"
+        );
+        let r = cli_at("ticket", &["bogus"], Some(ACK));
+        assert!(r.asked.is_empty());
+        assert_eq!(r.err_kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            r.err_text(),
+            "unknown ticket action (expected 'create' or 'show')"
+        );
+        assert_eq!(r.err, "Unknown ticket action: bogus\n");
+    }
+
+    #[test]
+    fn an_unknown_subcommand_asks_nothing() {
+        let r = cli_at("bogus", &[], Some(ACK));
+        assert!(r.asked.is_empty());
+        assert_eq!(r.err_kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(r.err_text(), "unknown subcommand: bogus");
+    }
+
+    /// The binary's cases in `tests/cli_queries_test.rs`, run in process:
+    /// name, subcommand and arguments, the daemon's replies, the requests,
+    /// the error (kind and text), stdout (`None`: the reply as JSON) and
+    /// stderr.
+    #[rustfmt::skip]
+    const QUERY_CASES: &[QueryCase] = &[
+        QueryCase {
+            name: "status-full",
+            args: &["status"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"status"}"#],
+            fails: None,
+            out: Some("\x1b[1;32m●\x1b[0m \x1b[1myipd\x1b[0m v9.9.9\n\
+             \x20 Device:     \x1b[1myip0\x1b[0m\n\
+             \x20 Mesh IPv6:  \x1b[36mfd00::1\x1b[0m\n\
+             \x20 Mesh IPv4:  \x1b[36m100.64.0.1\x1b[0m\n\
+             \x20 Public Key: \x1b[33mabcd\x1b[0m\n\
+             \x20 Listen:     :51820\n\
+             \x20 Network ID: net-1\n\
+             \x20 CA Gating:  \x1b[32mThreshold CA\x1b[0m\n\
+             \x20 Uptime:     1h 2m 5s\n\
+             \x20 Peers:      3 configured\n\
+             \x20 Ring Drops: \x1b[31m7\x1b[0m\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "status-bare",
+            args: &["status"],
+            daemon: "bare",
+            sent: &[r#"{"cmd":"status"}"#],
+            fails: None,
+            out: Some("\x1b[1;32m●\x1b[0m \x1b[1myipd\x1b[0m v9.9.9\n\
+             \x20 Device:     \x1b[1myip0\x1b[0m\n\
+             \x20 Mesh IPv6:  \x1b[36mfd00::1\x1b[0m\n\
+             \x20 CA Gating:  \x1b[32mEnforced (Root Ed25519) — Zero-Trust Admission\x1b[0m\n\
+             \x20 Uptime:     5s\n\
+             \x20 Peers:      0 configured\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "status-json",
+            args: &["status", "--json"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"status"}"#],
+            fails: None,
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            name: "status-err",
+            args: &["status"],
+            daemon: "errs",
+            sent: &[r#"{"cmd":"status"}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "status-not-ok",
+            args: &["status"],
+            daemon: "not_ok",
+            sent: &[r#"{"cmd":"status"}"#],
+            fails: Some((std::io::ErrorKind::Other, "daemon reported status error")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "status-odd",
+            args: &["status"],
+            daemon: "odd",
+            sent: &[r#"{"cmd":"status"}"#],
+            fails: Some((std::io::ErrorKind::Other, "unexpected response format from daemon")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "status-silent",
+            args: &["status"],
+            daemon: "silent",
+            sent: &[r#"{"cmd":"status"}"#],
+            fails: Some((std::io::ErrorKind::Other, "empty response received from yipd daemon")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "peers-full",
+            args: &["peers"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"list_peers"}"#],
+            fails: None,
+            out: Some("\x1b[1;4mPEER                                    ENDPOINT               RTT      STATE         TRANSPORT        CERT       TX / RX                  FEC PARITY FEC RECOVERED\x1b[0m\n\
+             fd00::1 (pal)                           192.0.2.1:51820        12 ms    \x1b[32mestablished\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   2.0 KiB / 3.00 MiB       25%        1 pkts      \n\
+             \x20 allowed_ips: 10.0.0.0/24, 10.1.0.0/24\n\
+             fd00::2                                 none                   --       \x1b[33mhandshaking\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   4.0 KiB / 3.00 MiB       25%        2 pkts      \n\
+             fd00::3                                 192.0.2.3:51820        12 ms    \x1b[90midle\x1b[0m          udp              \x1b[32mCA Valid\x1b[0m   6.0 KiB / 3.00 MiB       25%        3 pkts      \n"),
+            err: "",
+        },
+        QueryCase {
+            name: "peers-empty",
+            args: &["peers"],
+            daemon: "bare",
+            sent: &[r#"{"cmd":"list_peers"}"#],
+            fails: None,
+            out: Some("No peers currently configured.\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "peers-json",
+            args: &["peers", "--json"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"list_peers"}"#],
+            fails: None,
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            name: "peers-err",
+            args: &["peers"],
+            daemon: "errs",
+            sent: &[r#"{"cmd":"list_peers"}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "peers-not-ok",
+            args: &["peers"],
+            daemon: "not_ok",
+            sent: &[r#"{"cmd":"list_peers"}"#],
+            fails: Some((std::io::ErrorKind::Other, "daemon reported error listing peers")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "peers-odd",
+            args: &["peers"],
+            daemon: "odd",
+            sent: &[r#"{"cmd":"list_peers"}"#],
+            fails: Some((std::io::ErrorKind::Other, "unexpected response format from daemon")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "ping-full",
+            args: &["ping", "fd00::2", "-n", "3", "-W", "500"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"ping_peer","count":3,"peer_node_id":"fd00::2","timeout_ms":500}"#],
+            fails: None,
+            out: Some("\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (192.0.2.2:51820): 56 data bytes\n\
+             64 bytes from fd00::2: seq=1 time=1.25 ms\n\
+             64 bytes from fd00::2: seq=2 time=3.75 ms\n\
+             \n\
+             --- fd00::2 ping statistics ---\n\
+             3 packets transmitted, 2 received, \x1b[31m33.3% packet loss\x1b[0m\n\
+             rtt min/avg/max/stddev = 1.25/2.50/3.75/0.50 ms\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "ping-timeouts",
+            args: &["ping", "fd00::2", "--count", "2", "--timeout", "100"],
+            daemon: "bare",
+            sent: &[r#"{"cmd":"ping_peer","count":2,"peer_node_id":"fd00::2","timeout_ms":100}"#],
+            fails: None,
+            out: Some("\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (overlay-mesh): 56 data bytes\n\
+             Request timeout for seq 1\n\
+             Request timeout for seq 2\n\
+             \n\
+             --- fd00::2 ping statistics ---\n\
+             2 packets transmitted, 0 received, \x1b[31m100.0% packet loss\x1b[0m\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "ping-defaults",
+            args: &["ping"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"ping_peer","count":4,"peer_node_id":"","timeout_ms":2000}"#],
+            fails: None,
+            out: Some("\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (192.0.2.2:51820): 56 data bytes\n\
+             64 bytes from fd00::2: seq=1 time=1.25 ms\n\
+             64 bytes from fd00::2: seq=2 time=3.75 ms\n\
+             \n\
+             --- fd00::2 ping statistics ---\n\
+             3 packets transmitted, 2 received, \x1b[31m33.3% packet loss\x1b[0m\n\
+             rtt min/avg/max/stddev = 1.25/2.50/3.75/0.50 ms\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "ping-json",
+            args: &["ping", "fd00::2", "--json"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"ping_peer","count":4,"peer_node_id":"fd00::2","timeout_ms":2000}"#],
+            fails: None,
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            name: "ping-err",
+            args: &["ping", "fd00::2"],
+            daemon: "errs",
+            sent: &[r#"{"cmd":"ping_peer","count":4,"peer_node_id":"fd00::2","timeout_ms":2000}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: Some(""),
+            err: "\x1b[1;31m✗\x1b[0m Error: no such peer\n",
+        },
+        QueryCase {
+            name: "ping-odd",
+            args: &["ping", "fd00::2"],
+            daemon: "odd",
+            sent: &[r#"{"cmd":"ping_peer","count":4,"peer_node_id":"fd00::2","timeout_ms":2000}"#],
+            fails: Some((std::io::ErrorKind::Other, "unexpected response format from daemon")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "trace-full",
+            args: &["trace", "fd00::3"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"trace_path","peer_node_id":"fd00::3"}"#],
+            fails: None,
+            out: Some("traceroute to fd00::3 (2 hops max):\n\
+             \x20 1  relay-a          (192.0.2.9:51820)  4.50 ms  \x1b[33m[RELAYED]\x1b[0m via \x1b[1;34mtls\x1b[0m\n\
+             \x20 2  fd00::3          (overlay-internal)  9.25 ms  \x1b[32m[DIRECT]\x1b[0m via \x1b[1;34mudp\x1b[0m\n\
+             Trace complete: 13.75 ms total circuit latency\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "trace-unreachable",
+            args: &["trace", "fd00::3"],
+            daemon: "bare",
+            sent: &[r#"{"cmd":"trace_path","peer_node_id":"fd00::3"}"#],
+            fails: None,
+            out: Some("traceroute to fd00::3 (1 hops max):\n\
+             \x20 \x1b[1;31m* * * Destination unreachable (session not established or peer offline)\x1b[0m\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "trace-json",
+            args: &["trace", "fd00::3", "--json"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"trace_path","peer_node_id":"fd00::3"}"#],
+            fails: None,
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            name: "trace-err",
+            args: &["trace", "fd00::3"],
+            daemon: "errs",
+            sent: &[r#"{"cmd":"trace_path","peer_node_id":"fd00::3"}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: Some(""),
+            err: "\x1b[1;31m✗\x1b[0m Error: no such peer\n",
+        },
+        QueryCase {
+            name: "trace-odd",
+            args: &["trace"],
+            daemon: "odd",
+            sent: &[r#"{"cmd":"trace_path","peer_node_id":""}"#],
+            fails: Some((std::io::ErrorKind::Other, "unexpected response format from daemon")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "daita-status",
+            args: &["daita"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"get_daita_status"}"#],
+            fails: None,
+            out: Some("\x1b[1;38;5;208m●\x1b[0m \x1b[1mDAITA Traffic Defense Controller\x1b[0m\n\
+             \x20 Preset:              \x1b[1;36mbalanced\x1b[0m\n\
+             \x20 Quantization Buckets: \x1b[1;32m256B, 512B, 1420B\x1b[0m\n\
+             \x20 Cover Interval:      250 ms\n\
+             \x20 Burst Ceiling:       4 pkts\n\
+             \x20 Max Egress Jitter:   2 ms\n\
+             \x20 Authentic Data:      5.00 MiB (5242880 B)\n\
+             \x20 Padding Overhead:    300 B (300 B)\n\
+             \x20 Decoy Cover Bursts:  9 pkts / 4.0 KiB (4096 B)\n\
+             \x20 Padding Ratio:       \x1b[1;38;5;48m12.2%\x1b[0m\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "daita-status-bare",
+            args: &["daita", "status"],
+            daemon: "bare",
+            sent: &[r#"{"cmd":"get_daita_status"}"#],
+            fails: None,
+            out: Some("\x1b[1;38;5;208m●\x1b[0m \x1b[1mDAITA Traffic Defense Controller\x1b[0m\n\
+             \x20 Preset:              \x1b[1;36moff\x1b[0m\n\
+             \x20 Quantization Buckets: \x1b[1;32mnone (raw wire size)\x1b[0m\n\
+             \x20 Cover Interval:      disabled\n\
+             \x20 Burst Ceiling:       0 pkts\n\
+             \x20 Max Egress Jitter:   0 ms\n\
+             \x20 Authentic Data:      0 B (0 B)\n\
+             \x20 Padding Overhead:    0 B (0 B)\n\
+             \x20 Decoy Cover Bursts:  0 pkts / 0 B (0 B)\n\
+             \x20 Padding Ratio:       \x1b[1;38;5;48m0.0%\x1b[0m\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "daita-status-json",
+            args: &["daita", "status", "--json"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"get_daita_status"}"#],
+            fails: None,
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            name: "daita-status-err",
+            args: &["daita"],
+            daemon: "errs",
+            sent: &[r#"{"cmd":"get_daita_status"}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "daita-status-not-ok",
+            args: &["daita"],
+            daemon: "not_ok",
+            sent: &[r#"{"cmd":"get_daita_status"}"#],
+            fails: Some((std::io::ErrorKind::Other, "daemon reported DAITA status error")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "daita-status-odd",
+            args: &["daita"],
+            daemon: "odd",
+            sent: &[r#"{"cmd":"get_daita_status"}"#],
+            fails: Some((std::io::ErrorKind::Other, "unexpected response format from daemon")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "daita-set",
+            args: &["daita", "set", "-p", "max", "--buckets", "256, 512,,1420", "--cover-interval", "250", "--burst", "4", "--jitter", "2"],
+            daemon: "acks",
+            sent: &[r#"{"buckets":[256,512,1420],"cmd":"set_daita_config","cover_burst_max":4,"cover_interval_ms":250,"jitter_max_ms":2,"preset":"max"}"#],
+            fails: None,
+            out: Some("\x1b[1;32m✓\x1b[0m done it\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "daita-set-none",
+            args: &["daita", "set", "--cover-burst", "1"],
+            daemon: "acks",
+            sent: &[r#"{"buckets":null,"cmd":"set_daita_config","cover_burst_max":1,"cover_interval_ms":null,"jitter_max_ms":null,"preset":null}"#],
+            fails: None,
+            out: Some("\x1b[1;32m✓\x1b[0m done it\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "daita-set-err",
+            args: &["daita", "set"],
+            daemon: "errs",
+            sent: &[r#"{"buckets":null,"cmd":"set_daita_config","cover_burst_max":null,"cover_interval_ms":null,"jitter_max_ms":null,"preset":null}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "daita-set-odd",
+            args: &["daita", "set"],
+            daemon: "odd",
+            sent: &[r#"{"buckets":null,"cmd":"set_daita_config","cover_burst_max":null,"cover_interval_ms":null,"jitter_max_ms":null,"preset":null}"#],
+            fails: Some((std::io::ErrorKind::Other, "unexpected response format from daemon")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "daita-bogus",
+            args: &["daita", "bogus"],
+            daemon: "acks",
+            sent: &[],
+            fails: Some((std::io::ErrorKind::InvalidInput, "unknown daita action: bogus")),
+            out: Some(""),
+            err: "Unknown daita action: bogus\n",
+        },
+        QueryCase {
+            name: "routes",
+            args: &["routes"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"get_routes"}"#],
+            fails: None,
+            out: Some("\x1b[1;38;5;208m●\x1b[0m \x1b[1mActive Overlay Routing Table\x1b[0m (2 routes)\n\
+             \x20 PREFIX                               NEXT_HOP                 PEER               KIND     MTU    MARGIN   METRIC\n\
+             \x20 ----------------------------------------------------------------------------------------------------------------\n\
+             \x20 fd00::2/128                          fd00::2                  pal                \x1b[1;32mDirect\x1b[0m 1400   80       1     \n\
+             \x20 10.9.0.0/16                          fd00::3                  far                \x1b[1;33mRelayed\x1b[0m 1280   120      5     \n"),
+            err: "",
+        },
+        QueryCase {
+            name: "routes-empty",
+            args: &["routes"],
+            daemon: "bare",
+            sent: &[r#"{"cmd":"get_routes"}"#],
+            fails: None,
+            out: Some("\x1b[1;38;5;208m●\x1b[0m \x1b[1mActive Overlay Routing Table\x1b[0m (0 routes)\n\
+             \x20 No active routes established.\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "routes-json",
+            args: &["routes", "--json"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"get_routes"}"#],
+            fails: None,
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            name: "routes-err",
+            args: &["routes"],
+            daemon: "errs",
+            sent: &[r#"{"cmd":"get_routes"}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "routes-not-ok",
+            args: &["routes"],
+            daemon: "not_ok",
+            sent: &[r#"{"cmd":"get_routes"}"#],
+            fails: Some((std::io::ErrorKind::Other, "daemon reported routes error")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "topology",
+            args: &["topology"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"get_topology"}"#],
+            fails: None,
+            out: Some("\x1b[1;38;5;208m●\x1b[0m \x1b[1mMesh Topology Graph\x1b[0m (2 peers: 1 direct, 1 relayed, avg 17.4ms RTT)\n\
+             \n\
+             \x20 \x1b[1mNodes:\x1b[0m\n\
+             \x20   \x1b[1;32m[SELF]\x1b[0m me                   fd00::1                              mlkem768     local\n\
+             \x20   \x1b[1;33m[RELAY]\x1b[0m relay                fd00::2                              mlkem1024    4.2ms\n\
+             \x20   \x1b[1;36m[PEER]\x1b[0m pal                  fd00::3                              none         30.5ms\n\
+             \n\
+             \x20 \x1b[1mLinks:\x1b[0m\n\
+             \x20   a -> b (Direct P2P, 4.2ms, metric 1, category: \x1b[1;32mOptimal\x1b[0m)\n\
+             \x20   b -> c (Relayed, 26.2ms, metric 3, category: \x1b[1;36mNormal\x1b[0m)\n\
+             \x20   a -> c (Relayed, 300.0ms, metric 9, category: \x1b[1;31mElevated\x1b[0m)\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "topology-bare",
+            args: &["topology"],
+            daemon: "bare",
+            sent: &[r#"{"cmd":"get_topology"}"#],
+            fails: None,
+            out: Some("\x1b[1;38;5;208m●\x1b[0m \x1b[1mMesh Topology Graph\x1b[0m (0 peers: 0 direct, 0 relayed, avg 0.0ms RTT)\n\
+             \n\
+             \x20 \x1b[1mNodes:\x1b[0m\n\
+             \x20   \x1b[1;32m[SELF]\x1b[0m me                   fd00::1                                           local\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "topology-json",
+            args: &["topology", "--json"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"get_topology"}"#],
+            fails: None,
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            name: "topology-err",
+            args: &["topology"],
+            daemon: "errs",
+            sent: &[r#"{"cmd":"get_topology"}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "topology-not-ok",
+            args: &["topology"],
+            daemon: "not_ok",
+            sent: &[r#"{"cmd":"get_topology"}"#],
+            fails: Some((std::io::ErrorKind::Other, "daemon reported topology error")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "topology-odd",
+            args: &["topology"],
+            daemon: "odd",
+            sent: &[r#"{"cmd":"get_topology"}"#],
+            fails: Some((std::io::ErrorKind::Other, "unexpected response format from daemon")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "split-status",
+            args: &["split"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"get_split_tunnel"}"#],
+            fails: None,
+            out: Some("\x1b[1;38;5;208m●\x1b[0m \x1b[1mSplit-Tunnel Policy Controller\x1b[0m\n\
+             \x20 Status:              \x1b[1;32mENABLED\x1b[0m\n\
+             \x20 Policy Mode:         \x1b[1;36mINCLUDE\x1b[0m\n\
+             \x20 Bypass CIDRs (2):     10.0.0.0/8, 192.168.0.0/16\n\
+             \x20 Bypass Domains (1):   example.org\n\
+             \x20 Bypass Apps (2):      firefox, curl\n\
+             \x20 Bypassed Traffic:    11 pkts / 2.0 KiB (2048 B)\n\
+             \x20 Overlay Traffic:     22 pkts / 3.00 MiB (3145728 B)\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "split-status-bare",
+            args: &["split", "status"],
+            daemon: "bare",
+            sent: &[r#"{"cmd":"get_split_tunnel"}"#],
+            fails: None,
+            out: Some("\x1b[1;38;5;208m●\x1b[0m \x1b[1mSplit-Tunnel Policy Controller\x1b[0m\n\
+             \x20 Status:              \x1b[1;31mDISABLED\x1b[0m\n\
+             \x20 Policy Mode:         \x1b[1;36mEXCLUDE\x1b[0m\n\
+             \x20 Bypass CIDRs (0):     none\n\
+             \x20 Bypass Domains (0):   none\n\
+             \x20 Bypass Apps (0):      none\n\
+             \x20 Bypassed Traffic:    0 pkts / 0 B (0 B)\n\
+             \x20 Overlay Traffic:     0 pkts / 0 B (0 B)\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "split-status-json",
+            args: &["split", "--json"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"get_split_tunnel"}"#],
+            fails: None,
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            name: "split-status-err",
+            args: &["split"],
+            daemon: "errs",
+            sent: &[r#"{"cmd":"get_split_tunnel"}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "split-status-not-ok",
+            args: &["split"],
+            daemon: "not_ok",
+            sent: &[r#"{"cmd":"get_split_tunnel"}"#],
+            fails: Some((std::io::ErrorKind::Other, "daemon reported split tunnel error")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "split-status-odd",
+            args: &["split"],
+            daemon: "odd",
+            sent: &[r#"{"cmd":"get_split_tunnel"}"#],
+            fails: Some((std::io::ErrorKind::Other, "unexpected response format from daemon")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "split-set",
+            args: &["split", "set", "--enable", "--mode", "include", "--cidrs", "10.0.0.0/8, ,192.168.0.0/16", "--domains", "example.org,", "--apps", " firefox ,curl"],
+            daemon: "acks",
+            sent: &[r#"{"apps":["firefox","curl"],"cidrs":["10.0.0.0/8","192.168.0.0/16"],"cmd":"set_split_tunnel","domains":["example.org"],"enabled":true,"mode":"include"}"#],
+            fails: None,
+            out: Some("\x1b[1;32m✓\x1b[0m done it\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "split-set-disable",
+            args: &["split", "set", "--disable"],
+            daemon: "acks",
+            sent: &[r#"{"apps":null,"cidrs":null,"cmd":"set_split_tunnel","domains":null,"enabled":false,"mode":null}"#],
+            fails: None,
+            out: Some("\x1b[1;32m✓\x1b[0m done it\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "split-set-none",
+            args: &["split", "set"],
+            daemon: "acks",
+            sent: &[r#"{"apps":null,"cidrs":null,"cmd":"set_split_tunnel","domains":null,"enabled":null,"mode":null}"#],
+            fails: None,
+            out: Some("\x1b[1;32m✓\x1b[0m done it\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "split-set-err",
+            args: &["split", "set"],
+            daemon: "errs",
+            sent: &[r#"{"apps":null,"cidrs":null,"cmd":"set_split_tunnel","domains":null,"enabled":null,"mode":null}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "split-set-odd",
+            args: &["split", "set"],
+            daemon: "odd",
+            sent: &[r#"{"apps":null,"cidrs":null,"cmd":"set_split_tunnel","domains":null,"enabled":null,"mode":null}"#],
+            fails: Some((std::io::ErrorKind::Other, "unexpected response format from daemon")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "split-bogus",
+            args: &["split", "bogus"],
+            daemon: "acks",
+            sent: &[],
+            fails: Some((std::io::ErrorKind::InvalidInput, "unknown split action: bogus")),
+            out: Some(""),
+            err: "Unknown split action: bogus\n",
+        },
+        QueryCase {
+            name: "metrics",
+            args: &["metrics"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"get_metrics","peer":null}"#],
+            fails: None,
+            out: Some("yip_up 1\n\
+             yip_peers 2\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "metrics-no-newline",
+            args: &["metrics"],
+            daemon: "bare",
+            sent: &[r#"{"cmd":"get_metrics","peer":null}"#],
+            fails: None,
+            out: Some("yip_up 1\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "metrics-json",
+            args: &["metrics", "--json"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"get_metrics","peer":null}"#],
+            fails: None,
+            out: Some("{\n\
+             \x20 \"uptime_seconds\": 61,\n\
+             \x20 \"traffic\": {\n\
+             \x20   \"tx_bytes\": 1,\n\
+             \x20   \"rx_bytes\": 2,\n\
+             \x20   \"tx_packets\": 3,\n\
+             \x20   \"rx_packets\": 4,\n\
+             \x20   \"dropped_packets\": 5\n\
+             \x20 },\n\
+             \x20 \"fec\": {\n\
+             \x20   \"symbols_tx\": 6,\n\
+             \x20   \"recovered_symbols\": 7,\n\
+             \x20   \"unrecoverable_bursts\": 8,\n\
+             \x20   \"recovery_rate_ratio\": 0.5\n\
+             \x20 },\n\
+             \x20 \"daita\": {\n\
+             \x20   \"padding_bytes\": 9,\n\
+             \x20   \"decoy_packets\": 10,\n\
+             \x20   \"decoy_bytes\": 11,\n\
+             \x20   \"padding_ratio\": 0.25\n\
+             \x20 },\n\
+             \x20 \"crypto\": {\n\
+             \x20   \"handshakes\": 12,\n\
+             \x20   \"handshake_failures\": 13,\n\
+             \x20   \"rekeys\": 14,\n\
+             \x20   \"current_epoch\": 15\n\
+             \x20 },\n\
+             \x20 \"split_tunnel\": {\n\
+             \x20   \"bypassed_packets\": 16,\n\
+             \x20   \"bypassed_bytes\": 17,\n\
+             \x20   \"overlay_packets\": 18,\n\
+             \x20   \"overlay_bytes\": 19\n\
+             \x20 },\n\
+             \x20 \"peers\": {\n\
+             \x20   \"active\": 1,\n\
+             \x20   \"total\": 2,\n\
+             \x20   \"list\": []\n\
+             \x20 }\n\
+             }\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "metrics-err",
+            args: &["metrics"],
+            daemon: "errs",
+            sent: &[r#"{"cmd":"get_metrics","peer":null}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "metrics-err-json",
+            args: &["metrics", "--json"],
+            daemon: "errs",
+            sent: &[r#"{"cmd":"get_metrics","peer":null}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "metrics-not-ok",
+            args: &["metrics"],
+            daemon: "not_ok",
+            sent: &[r#"{"cmd":"get_metrics","peer":null}"#],
+            fails: Some((std::io::ErrorKind::Other, "daemon reported metrics error")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "metrics-odd",
+            args: &["metrics"],
+            daemon: "odd",
+            sent: &[r#"{"cmd":"get_metrics","peer":null}"#],
+            fails: Some((std::io::ErrorKind::Other, "unexpected response format from daemon")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "xdp-status",
+            args: &["xdp"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"get_xdp_status"}"#],
+            fails: None,
+            out: Some("\x1b[1;36meBPF XDP & Zero-Copy Packet Telemetry\x1b[0m\n\
+             \x20 Interface:               eth0\n\
+             \x20 Configured Mode:         native\n\
+             \x20 Bound Mode:              native\n\
+             \x20 Attached BPF Mode:       drv (prog id: 42)\n\
+             \x20 Zero-Copy:               \x1b[32msupported (hardware zero-copy enabled)\x1b[0m\n\
+             \x20 Queues:                  4 (offloaded queues: [0, 2])\n\
+             \n\
+             \x1b[1mUMEM Shared Memory Pool:\x1b[0m\n\
+             \x20 Slabs:                   2\n\
+             \x20 Chunk Size:              2048 B\n\
+             \x20 Total Chunks:            400\n\
+             \x20 Free Chunks:             300 (75.0% available)\n\
+             \n\
+             \x1b[1mRing Drop Counters:\x1b[0m\n\
+             \x20 Fill Ring Drops:         1\n\
+             \x20 RX Ring Drops:           2\n\
+             \x20 TX Ring Drops:           3\n\
+             \x20 Completion Ring Drops:   4\n\
+             \n\
+             \x1b[1mTraffic Counters:\x1b[0m\n\
+             \x20 RX:                      5 pkts (7 B)\n\
+             \x20 TX:                      6 pkts (8 B)\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "xdp-status-bare",
+            args: &["xdp", "status"],
+            daemon: "bare",
+            sent: &[r#"{"cmd":"get_xdp_status"}"#],
+            fails: None,
+            out: Some("\x1b[1;36meBPF XDP & Zero-Copy Packet Telemetry\x1b[0m\n\
+             \x20 Interface:               none (unbound)\n\
+             \x20 Configured Mode:         auto\n\
+             \x20 Bound Mode:              generic\n\
+             \x20 Attached BPF Mode:       skb\n\
+             \x20 Zero-Copy:               \x1b[33munsupported (using skb copy or fallback)\x1b[0m\n\
+             \x20 Queues:                  1 (offloaded queues: none)\n\
+             \n\
+             \x1b[1mUMEM Shared Memory Pool:\x1b[0m\n\
+             \x20 Slabs:                   0\n\
+             \x20 Chunk Size:              0 B\n\
+             \x20 Total Chunks:            0\n\
+             \x20 Free Chunks:             0 (0.0% available)\n\
+             \n\
+             \x1b[1mRing Drop Counters:\x1b[0m\n\
+             \x20 Fill Ring Drops:         0\n\
+             \x20 RX Ring Drops:           0\n\
+             \x20 TX Ring Drops:           0\n\
+             \x20 Completion Ring Drops:   0\n\
+             \n\
+             \x1b[1mTraffic Counters:\x1b[0m\n\
+             \x20 RX:                      0 pkts (0 B)\n\
+             \x20 TX:                      0 pkts (0 B)\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "xdp-status-json",
+            args: &["xdp", "--json"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"get_xdp_status"}"#],
+            fails: None,
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            name: "xdp-status-err",
+            args: &["xdp"],
+            daemon: "errs",
+            sent: &[r#"{"cmd":"get_xdp_status"}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "xdp-status-err-json",
+            args: &["xdp", "--json"],
+            daemon: "errs",
+            sent: &[r#"{"cmd":"get_xdp_status"}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            name: "xdp-status-not-ok",
+            args: &["xdp"],
+            daemon: "not_ok",
+            sent: &[r#"{"cmd":"get_xdp_status"}"#],
+            fails: Some((std::io::ErrorKind::Other, "daemon reported error querying XDP status")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "xdp-status-odd",
+            args: &["xdp"],
+            daemon: "odd",
+            sent: &[r#"{"cmd":"get_xdp_status"}"#],
+            fails: Some((std::io::ErrorKind::Other, "unexpected response format from daemon")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "xdp-set-mode",
+            args: &["xdp", "set", "--mode", "generic"],
+            daemon: "acks",
+            sent: &[r#"{"cmd":"set_xdp_mode","mode":"generic"}"#],
+            fails: None,
+            out: Some("\x1b[1;32m✓\x1b[0m done it\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "xdp-set-positional",
+            args: &["xdp", "set", "native"],
+            daemon: "acks",
+            sent: &[r#"{"cmd":"set_xdp_mode","mode":"native"}"#],
+            fails: None,
+            out: Some("\x1b[1;32m✓\x1b[0m done it\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "xdp-set-both",
+            args: &["xdp", "set", "native", "-m", "offload"],
+            daemon: "acks",
+            sent: &[r#"{"cmd":"set_xdp_mode","mode":"offload"}"#],
+            fails: None,
+            out: Some("\x1b[1;32m✓\x1b[0m done it\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "xdp-set-json",
+            args: &["xdp", "set", "native", "--json"],
+            daemon: "acks",
+            sent: &[r#"{"cmd":"set_xdp_mode","mode":"native"}"#],
+            fails: None,
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            name: "xdp-set-err",
+            args: &["xdp", "set", "native"],
+            daemon: "errs",
+            sent: &[r#"{"cmd":"set_xdp_mode","mode":"native"}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "xdp-set-err-json",
+            args: &["xdp", "set", "native", "--json"],
+            daemon: "errs",
+            sent: &[r#"{"cmd":"set_xdp_mode","mode":"native"}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            name: "xdp-set-odd",
+            args: &["xdp", "set", "native"],
+            daemon: "odd",
+            sent: &[r#"{"cmd":"set_xdp_mode","mode":"native"}"#],
+            fails: Some((std::io::ErrorKind::Other, "unexpected response format from daemon")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "xdp-set-missing",
+            args: &["xdp", "set"],
+            daemon: "acks",
+            sent: &[],
+            fails: Some((std::io::ErrorKind::InvalidInput, "xdp set requires --mode <auto|generic|native|offload> or positional mode")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "xdp-bogus",
+            args: &["xdp", "bogus"],
+            daemon: "acks",
+            sent: &[],
+            fails: Some((std::io::ErrorKind::InvalidInput, "unknown xdp action: bogus (valid: status, set)")),
+            out: Some(""),
+            err: "Unknown xdp action: bogus\n",
+        },
+        QueryCase {
+            name: "crypto-status",
+            args: &["crypto"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"get_crypto_status","peer":null}"#],
+            fails: None,
+            out: Some("\x1b[1;4mPEER                 STATE         EPOCH   AGE      REKEY      TX COUNTER     REPLAY WINDOW     \x1b[0m\n\
+             0123456789abcdef...  \x1b[32mEstablished\x1b[0m   4 (->5) 30s      \x1b[33min-flight\x1b[0m  99             10..20            \n\
+             0123456789abcdef     \x1b[33mHandshaking\x1b[0m   1       --       \x1b[90midle\x1b[0m       --             --                \n\
+             short                \x1b[90mClosed\x1b[0m        --      --       \x1b[90midle\x1b[0m       --             --                \n"),
+            err: "",
+        },
+        QueryCase {
+            name: "crypto-status-peer",
+            args: &["crypto", "status", "fd00::2"],
+            daemon: "bare",
+            sent: &[r#"{"cmd":"get_crypto_status","peer":"fd00::2"}"#],
+            fails: None,
+            out: Some("No active crypto sessions found.\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "crypto-status-json",
+            args: &["crypto", "--json"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"get_crypto_status","peer":null}"#],
+            fails: None,
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            name: "crypto-status-err",
+            args: &["crypto"],
+            daemon: "errs",
+            sent: &[r#"{"cmd":"get_crypto_status","peer":null}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "crypto-status-err-json",
+            args: &["crypto", "--json"],
+            daemon: "errs",
+            sent: &[r#"{"cmd":"get_crypto_status","peer":null}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            name: "crypto-status-not-ok",
+            args: &["crypto"],
+            daemon: "not_ok",
+            sent: &[r#"{"cmd":"get_crypto_status","peer":null}"#],
+            fails: Some((std::io::ErrorKind::Other, "daemon reported error querying crypto status")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "crypto-status-odd",
+            args: &["crypto"],
+            daemon: "odd",
+            sent: &[r#"{"cmd":"get_crypto_status","peer":null}"#],
+            fails: Some((std::io::ErrorKind::Other, "unexpected response format from daemon")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "crypto-rekey",
+            args: &["crypto", "rekey", "fd00::2"],
+            daemon: "acks",
+            sent: &[r#"{"cmd":"trigger_rekey","peer":"fd00::2"}"#],
+            fails: None,
+            out: Some("\x1b[1;32m✓\x1b[0m done it\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "crypto-rekey-json",
+            args: &["crypto", "rekey", "fd00::2", "--json"],
+            daemon: "acks",
+            sent: &[r#"{"cmd":"trigger_rekey","peer":"fd00::2"}"#],
+            fails: None,
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            name: "crypto-rekey-err",
+            args: &["crypto", "rekey", "fd00::2"],
+            daemon: "errs",
+            sent: &[r#"{"cmd":"trigger_rekey","peer":"fd00::2"}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "crypto-rekey-err-json",
+            args: &["crypto", "rekey", "fd00::2", "--json"],
+            daemon: "errs",
+            sent: &[r#"{"cmd":"trigger_rekey","peer":"fd00::2"}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            name: "crypto-rekey-odd",
+            args: &["crypto", "rekey", "fd00::2"],
+            daemon: "odd",
+            sent: &[r#"{"cmd":"trigger_rekey","peer":"fd00::2"}"#],
+            fails: Some((std::io::ErrorKind::Other, "unexpected response format from daemon")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "crypto-rekey-missing",
+            args: &["crypto", "rekey"],
+            daemon: "acks",
+            sent: &[],
+            fails: Some((std::io::ErrorKind::InvalidInput, "crypto rekey requires a <PEER> argument")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "crypto-bogus",
+            args: &["crypto", "bogus"],
+            daemon: "acks",
+            sent: &[],
+            fails: Some((std::io::ErrorKind::InvalidInput, "unknown crypto action: bogus (valid: status, rekey)")),
+            out: Some(""),
+            err: "Unknown crypto action: bogus\n",
+        },
+        QueryCase {
+            name: "reload",
+            args: &["reload"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"reload"}"#],
+            fails: None,
+            out: Some("reloaded 2 peers\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "reload-path",
+            args: &["reload", "/etc/yip/yip0.conf"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"reload","path":"/etc/yip/yip0.conf"}"#],
+            fails: None,
+            out: Some("reloaded 2 peers\n"),
+            err: "yipctl: reload CONFIG_FILE is deprecated: only root and the daemon's user may pass one, and a later version drops it. Edit the daemon's config file instead.\n",
+        },
+        QueryCase {
+            name: "reload-json",
+            args: &["reload", "--json"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"reload"}"#],
+            fails: None,
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            name: "reload-failed",
+            args: &["reload"],
+            daemon: "bare",
+            sent: &[r#"{"cmd":"reload"}"#],
+            fails: Some((std::io::ErrorKind::Other, "config file has an error")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "reload-err",
+            args: &["reload"],
+            daemon: "errs",
+            sent: &[r#"{"cmd":"reload"}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "reload-odd",
+            args: &["reload"],
+            daemon: "odd",
+            sent: &[r#"{"cmd":"reload"}"#],
+            fails: Some((std::io::ErrorKind::Other, "unexpected response: Routes { ok: true, routes: [] }")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "reload-silent",
+            args: &["reload"],
+            daemon: "silent",
+            sent: &[r#"{"cmd":"reload"}"#],
+            fails: Some((std::io::ErrorKind::Other, "empty response received from yipd daemon")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "config",
+            args: &["config"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"get_config"}"#],
+            fails: None,
+            out: Some("\x1b[1;32m●\x1b[0m \x1b[1mActive Daemon Configuration\x1b[0m\n\
+             \x20 Device:     \x1b[1myip0\x1b[0m\n\
+             \x20 Public Key: \x1b[33mabcd\x1b[0m\n\
+             \x20 Listen:     0.0.0.0:51820\n\
+             \x20 Rendezvous: rdv.example:443\n\
+             \x20 Network ID: net-1\n\
+             \x20 FEC:        preset=hostile redundancy=30% shards=10+4\n\
+             \x20 DAITA:      preset=max buckets=[256, 512] burst_max=3 jitter=2ms\n\
+             \x20 Split:      enabled=true mode=exclude\n\
+             \x20 Peers (2):\n\
+             \x20   • k1 alias=pal endpoint=192.0.2.1:51820 transport=tls\n\
+             \x20   • k2 alias=- endpoint=- transport=-\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "config-bare",
+            args: &["config", "get"],
+            daemon: "bare",
+            sent: &[r#"{"cmd":"get_config"}"#],
+            fails: None,
+            out: Some("\x1b[1;32m●\x1b[0m \x1b[1mActive Daemon Configuration\x1b[0m\n\
+             \x20 Device:     \x1b[1myip0\x1b[0m\n\
+             \x20 Peers (0):\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "config-json",
+            args: &["config", "--json"],
+            daemon: "full",
+            sent: &[r#"{"cmd":"get_config"}"#],
+            fails: None,
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            name: "config-err",
+            args: &["config"],
+            daemon: "errs",
+            sent: &[r#"{"cmd":"get_config"}"#],
+            fails: Some((std::io::ErrorKind::Other, "no such peer")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "config-not-ok",
+            args: &["config"],
+            daemon: "not_ok",
+            sent: &[r#"{"cmd":"get_config"}"#],
+            fails: Some((std::io::ErrorKind::Other, "failed to retrieve daemon config")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "config-odd",
+            args: &["config"],
+            daemon: "odd",
+            sent: &[r#"{"cmd":"get_config"}"#],
+            fails: Some((std::io::ErrorKind::Other, "unexpected response: Routes { ok: true, routes: [] }")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "bad-interval",
+            args: &["top", "-i", "soon"],
+            daemon: "acks",
+            sent: &[],
+            fails: Some((std::io::ErrorKind::InvalidInput, "invalid digit found in string")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "bad-interval-missing",
+            args: &["top", "--interval"],
+            daemon: "acks",
+            sent: &[],
+            fails: Some((std::io::ErrorKind::InvalidInput, "invalid digit found in string")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "bad-count",
+            args: &["ping", "x", "-n", "-1"],
+            daemon: "acks",
+            sent: &[],
+            fails: Some((std::io::ErrorKind::InvalidInput, "invalid count: invalid digit found in string")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "bad-timeout",
+            args: &["ping", "x", "-W", "x"],
+            daemon: "acks",
+            sent: &[],
+            fails: Some((std::io::ErrorKind::InvalidInput, "invalid timeout: invalid digit found in string")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "bad-bucket",
+            args: &["daita", "set", "--buckets", "1,x"],
+            daemon: "acks",
+            sent: &[],
+            fails: Some((std::io::ErrorKind::InvalidInput, "invalid bucket size 'x': invalid digit found in string")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "bad-cover",
+            args: &["daita", "set", "--cover-interval", "x"],
+            daemon: "acks",
+            sent: &[],
+            fails: Some((std::io::ErrorKind::InvalidInput, "invalid cover interval: invalid digit found in string")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "bad-burst",
+            args: &["daita", "set", "--burst", "x"],
+            daemon: "acks",
+            sent: &[],
+            fails: Some((std::io::ErrorKind::InvalidInput, "invalid burst count: invalid digit found in string")),
+            out: Some(""),
+            err: "",
+        },
+        QueryCase {
+            name: "bad-jitter",
+            args: &["daita", "set", "--jitter", "x"],
+            daemon: "acks",
+            sent: &[],
+            fails: Some((std::io::ErrorKind::InvalidInput, "invalid jitter: invalid digit found in string")),
+            out: Some(""),
+            err: "",
+        },
+    ];
+
+    /// The replies the binary's daemon gives in `tests/cli_queries_test.rs`,
+    /// by command, with every optional part (`full`) or none (`bare`).
+    fn fixture(kind: &str, cmd: &str) -> &'static str {
+        match (kind, cmd) {
+            ("full", "status") => {
+                r#"{"ok":true,"version":"9.9.9","node_addr":"fd00::1","device":"yip0","public_key":"abcd","listen_port":51820,"network_id":"net-1","peers_count":3,"uptime_secs":3725,"ca_status":"Threshold CA","spsc_queue_drops":7,"mesh_ipv4":"100.64.0.1"}"#
+            }
+            ("bare", "status") => {
+                r#"{"ok":true,"version":"9.9.9","node_addr":"fd00::1","device":"yip0","public_key":"","listen_port":0,"network_id":"","peers_count":0,"uptime_secs":5,"ca_status":null,"spsc_queue_drops":0}"#
+            }
+            ("full", "list_peers") => {
+                r#"{"ok":true,"peers":[{"public_key":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"alias":"pal","endpoint":"192.0.2.1:51820","node_addr":"fd00::1","state":"established","last_activity_ms":5,"tx_bytes":2048,"rx_bytes":3145728,"tx_packets":10,"rx_packets":20,"fec_recovered":1,"transport":"udp","rtt_ms":12,"fec_ratio_pct":25,"cert_status":"CA Valid","allowed_ips":["10.0.0.0/24","10.1.0.0/24"]},{"public_key":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"alias":"","endpoint":null,"node_addr":"fd00::2","state":"handshaking","last_activity_ms":5,"tx_bytes":4096,"rx_bytes":3145728,"tx_packets":10,"rx_packets":20,"fec_recovered":2,"transport":"udp","rtt_ms":null,"fec_ratio_pct":25,"cert_status":"CA Valid"},{"public_key":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],"endpoint":"192.0.2.3:51820","node_addr":"fd00::3","state":"idle","last_activity_ms":5,"tx_bytes":6144,"rx_bytes":3145728,"tx_packets":10,"rx_packets":20,"fec_recovered":3,"transport":"udp","rtt_ms":12,"fec_ratio_pct":25,"cert_status":"CA Valid"}]}"#
+            }
+            ("bare", "list_peers") => r#"{"ok":true,"peers":[]}"#,
+            ("full", "ping_peer") => {
+                r#"{"ok":true,"target":"fd00::2","endpoint":"192.0.2.2:51820","sent":3,"received":2,"packet_loss_pct":33.3,"min_rtt_ms":1.25,"avg_rtt_ms":2.5,"max_rtt_ms":3.75,"stddev_rtt_ms":0.5,"samples":[1.25,3.75]}"#
+            }
+            ("bare", "ping_peer") => {
+                r#"{"ok":true,"target":"fd00::2","endpoint":null,"sent":2,"received":0,"packet_loss_pct":100.0,"min_rtt_ms":null,"avg_rtt_ms":null,"max_rtt_ms":null,"stddev_rtt_ms":null,"samples":[]}"#
+            }
+            ("full", "trace_path") => {
+                r#"{"ok":true,"target":"fd00::3","reachable":true,"hops":[{"hop_index":1,"node_id":"relay-a","endpoint":"192.0.2.9:51820","rtt_ms":4.5,"is_direct":false,"transport":"tls"},{"hop_index":2,"node_id":"fd00::3","endpoint":null,"rtt_ms":9.25,"is_direct":true,"transport":"udp"}],"total_rtt_ms":13.75}"#
+            }
+            ("bare", "trace_path") => {
+                r#"{"ok":true,"target":"fd00::3","reachable":false,"hops":[],"total_rtt_ms":0.0}"#
+            }
+            ("full", "create_ticket") => {
+                r#"{"ok":true,"ticket":{"v":1,"name":"Office Mesh","network_id":"aabbccddeeff0011","route_mode":"ExitNode","endpoint":"203.0.113.1:51820"},"uri":"yip://join?ticket=abc","qr_terminal":"QR-ART"}"#
+            }
+            ("bare", "create_ticket") => {
+                r#"{"ok":true,"ticket":{"v":1,"name":"Office Mesh","network_id":"aabbccddeeff0011","route_mode":"ExitNode"},"uri":"yip://join?ticket=abc","qr_terminal":""}"#
+            }
+            ("full", "get_daita_status") => {
+                r#"{"ok":true,"preset":"balanced","buckets":[256,512,1420],"cover_interval_ms":250,"cover_burst_max":4,"jitter_max_ms":2,"authentic_bytes_tx":5242880,"padding_bytes_tx":300,"decoy_packets_tx":9,"decoy_bytes_tx":4096,"padding_ratio_pct":12.25}"#
+            }
+            ("bare", "get_daita_status") => {
+                r#"{"ok":true,"preset":"off","buckets":[],"cover_interval_ms":null,"cover_burst_max":0,"jitter_max_ms":0,"authentic_bytes_tx":0,"padding_bytes_tx":0,"decoy_packets_tx":0,"decoy_bytes_tx":0,"padding_ratio_pct":0.0}"#
+            }
+            ("full", "get_routes") => {
+                r#"{"ok":true,"routes":[{"prefix":"fd00::2/128","next_hop":"fd00::2","peer_name":"pal","direct":true,"mtu":1400,"margin":80,"metric":1},{"prefix":"10.9.0.0/16","next_hop":"fd00::3","peer_name":"far","direct":false,"mtu":1280,"margin":120,"metric":5}]}"#
+            }
+            ("bare", "get_routes") => r#"{"ok":true,"routes":[]}"#,
+            ("full", "get_topology") => {
+                r#"{"ok":true,"topology":{"nodes":[{"id":"a","label":"me","ip":"fd00::1","is_self":true,"is_relay":true,"rtt_ms":0.0,"kem_algo":"mlkem768","rx_bytes":0,"tx_bytes":0},{"id":"b","label":"relay","ip":"fd00::2","is_self":false,"is_relay":true,"rtt_ms":4.25,"kem_algo":"mlkem1024","rx_bytes":1,"tx_bytes":2},{"id":"c","label":"pal","ip":"fd00::3","is_self":false,"is_relay":false,"rtt_ms":30.5,"kem_algo":"none","rx_bytes":1,"tx_bytes":2}],"links":[{"source":"a","target":"b","direct":true,"rtt_ms":4.25,"metric":1,"latency_category":"Optimal"},{"source":"b","target":"c","direct":false,"rtt_ms":26.25,"metric":3,"latency_category":"Normal"},{"source":"a","target":"c","direct":false,"rtt_ms":300.0,"metric":9,"latency_category":"Elevated"}],"total_peers":2,"direct_peers":1,"relay_peers":1,"avg_rtt_ms":17.375}}"#
+            }
+            ("bare", "get_topology") => {
+                r#"{"ok":true,"topology":{"nodes":[{"id":"","label":"me","ip":"fd00::1","is_self":true,"is_relay":false,"rtt_ms":0.0,"kem_algo":"","rx_bytes":0,"tx_bytes":0}],"links":[],"total_peers":0,"direct_peers":0,"relay_peers":0,"avg_rtt_ms":0.0}}"#
+            }
+            ("full", "get_split_tunnel") => {
+                r#"{"ok":true,"enabled":true,"mode":"include","cidrs":["10.0.0.0/8","192.168.0.0/16"],"domains":["example.org"],"apps":["firefox","curl"],"bypassed_packets":11,"bypassed_bytes":2048,"overlay_packets":22,"overlay_bytes":3145728}"#
+            }
+            ("bare", "get_split_tunnel") => {
+                r#"{"ok":true,"enabled":false,"mode":"exclude","cidrs":[],"domains":[],"apps":[],"bypassed_packets":0,"bypassed_bytes":0,"overlay_packets":0,"overlay_bytes":0}"#
+            }
+            ("full", "get_metrics") => {
+                r#"{"ok":true,"metrics":{"uptime_seconds":61,"traffic":{"tx_bytes":1,"rx_bytes":2,"tx_packets":3,"rx_packets":4,"dropped_packets":5},"fec":{"symbols_tx":6,"recovered_symbols":7,"unrecoverable_bursts":8,"recovery_rate_ratio":0.5},"daita":{"padding_bytes":9,"decoy_packets":10,"decoy_bytes":11,"padding_ratio":0.25},"crypto":{"handshakes":12,"handshake_failures":13,"rekeys":14,"current_epoch":15},"split_tunnel":{"bypassed_packets":16,"bypassed_bytes":17,"overlay_packets":18,"overlay_bytes":19},"peers":{"active":1,"total":2,"list":[]}},"prometheus":"yip_up 1\nyip_peers 2\n"}"#
+            }
+            ("bare", "get_metrics") => {
+                r#"{"ok":true,"metrics":{"uptime_seconds":61,"traffic":{"tx_bytes":1,"rx_bytes":2,"tx_packets":3,"rx_packets":4,"dropped_packets":5},"fec":{"symbols_tx":6,"recovered_symbols":7,"unrecoverable_bursts":8,"recovery_rate_ratio":0.5},"daita":{"padding_bytes":9,"decoy_packets":10,"decoy_bytes":11,"padding_ratio":0.25},"crypto":{"handshakes":12,"handshake_failures":13,"rekeys":14,"current_epoch":15},"split_tunnel":{"bypassed_packets":16,"bypassed_bytes":17,"overlay_packets":18,"overlay_bytes":19},"peers":{"active":1,"total":2,"list":[]}},"prometheus":"yip_up 1"}"#
+            }
+            ("full", "get_crypto_status") => {
+                r#"{"ok":true,"sessions":[{"peer":"0123456789abcdef0123","node_addr":"fd00::2","endpoint":null,"session_state":"Established","cipher_suite":"chacha","current_epoch":4,"current_epoch_age_secs":30,"next_epoch":5,"previous_epoch":null,"rekey_in_flight":true,"send_counter":99,"replay_floor":10,"replay_latest":20,"last_accepted_init_tai64n":null},{"peer":"0123456789abcdef","node_addr":"","endpoint":null,"session_state":"Handshaking","cipher_suite":"","current_epoch":1,"current_epoch_age_secs":null,"next_epoch":null,"previous_epoch":null,"rekey_in_flight":false,"send_counter":null,"replay_floor":3,"replay_latest":null,"last_accepted_init_tai64n":null},{"peer":"short","node_addr":"","endpoint":null,"session_state":"Closed","cipher_suite":"","current_epoch":null,"current_epoch_age_secs":null,"next_epoch":null,"previous_epoch":null,"rekey_in_flight":false,"send_counter":null,"replay_floor":null,"replay_latest":null,"last_accepted_init_tai64n":null}]}"#
+            }
+            ("bare", "get_crypto_status") => r#"{"ok":true,"sessions":[]}"#,
+            ("full", "get_xdp_status") => {
+                r#"{"ok":true,"interface":"eth0","mode":"native","bound_mode":"native","attached_mode":"drv","zero_copy_supported":true,"prog_id":42,"queues_count":4,"hardware_offload_queues":[0,2],"umem_slabs":2,"umem_chunk_size":2048,"umem_total_chunks":400,"umem_free_chunks":300,"fill_ring_drops":1,"rx_ring_drops":2,"tx_ring_drops":3,"completion_ring_drops":4,"rx_packets":5,"tx_packets":6,"rx_bytes":7,"tx_bytes":8}"#
+            }
+            ("bare", "get_xdp_status") => {
+                r#"{"ok":true,"interface":null,"mode":"auto","bound_mode":"generic","attached_mode":"skb","zero_copy_supported":false,"prog_id":null,"queues_count":1,"hardware_offload_queues":[],"umem_slabs":0,"umem_chunk_size":0,"umem_total_chunks":0,"umem_free_chunks":0,"fill_ring_drops":0,"rx_ring_drops":0,"tx_ring_drops":0,"completion_ring_drops":0,"rx_packets":0,"tx_packets":0,"rx_bytes":0,"tx_bytes":0}"#
+            }
+            ("full", "get_config") => {
+                r#"{"ok":true,"config":{"device":"yip0","listen":"0.0.0.0:51820","public_key":"abcd","rendezvous":"rdv.example:443","network_id":"net-1","peers":[{"public_key":"k1","endpoint":"192.0.2.1:51820","alias":"pal","transport":"tls"},{"public_key":"k2"}],"fec":{"preset":"hostile","redundancy_pct":30,"data_shards":10,"parity_shards":4},"daita":{"preset":"max","buckets":[256,512],"cover_burst_max":3,"jitter_max_ms":2},"split_tunnel":{"enabled":true,"mode":"exclude","cidrs":[],"domains":[],"apps":[]}}}"#
+            }
+            ("bare", "get_config") => r#"{"ok":true,"config":{"device":"yip0","peers":[]}}"#,
+            ("full", "reload") => r#"{"ok":true,"message":"reloaded 2 peers","reloaded":true}"#,
+            ("bare", "reload") => {
+                r#"{"ok":false,"message":"config file has an error","reloaded":false}"#
+            }
+            _ => ACK,
+        }
+    }
+
+    const ODD: &str = r#"{"ok":true,"routes":[]}"#;
+
+    const TOP_FRAMES: &str = "\x1b[?25l\x1b[2J\x1b[H\x1b[1;36myipctl top\x1b[0m — \x1b[1myipd\x1b[0m v9.9.9 (Uptime: 1h 2m 5s)\n\
+        Device: \x1b[1myip0\x1b[0m  Node: \x1b[36mfd00::1\x1b[0m  Peers: \x1b[1;32m3\x1b[0m  CA: \x1b[32mEnforced (Zero-Trust)\x1b[0m  Total Healed: \x1b[1;32m6 pkts\x1b[0m\n\
+        Throughput:  \x1b[34mTX:\x1b[0m [\x1b[34m░░░░░░░░░░░░░░░░░░░░\x1b[0m]      0 bps (Total: 12.0 KiB)\n\
+        \x20            \x1b[35mRX:\x1b[0m [\x1b[35m░░░░░░░░░░░░░░░░░░░░\x1b[0m]      0 bps (Total: 9.00 MiB)\n\
+        ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
+        \x1b[1;4mPEER                                    ENDPOINT               RTT      STATE         TRANSPORT        CERT       TX / RX                  FEC PARITY FEC RECOVERED\x1b[0m\n\
+        fd00::1                                 192.0.2.1:51820        12 ms    \x1b[32mestablished\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   2.0 KiB / 3.00 MiB       25%        1 pkts      \n\
+        fd00::2                                 none                   --       \x1b[33mhandshaking\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   4.0 KiB / 3.00 MiB       25%        2 pkts      \n\
+        fd00::3                                 192.0.2.3:51820        12 ms    \x1b[90midle\x1b[0m          udp              \x1b[32mCA Valid\x1b[0m   6.0 KiB / 3.00 MiB       25%        3 pkts      \n\
+        ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
+        \x1b[1m[● MESH HEALTHY]\x1b[0m  Zero TCP Retransmissions  |  Reed-Solomon FEC: \x1b[1;32mActive (100% loss concealment)\x1b[0m\n\
+        \x1b[2J\x1b[H\x1b[1;36myipctl top\x1b[0m — \x1b[1myipd\x1b[0m v9.9.9 (Uptime: 1h 2m 5s)\n\
+        Device: \x1b[1myip0\x1b[0m  Node: \x1b[36mfd00::1\x1b[0m  Peers: \x1b[1;32m3\x1b[0m  CA: \x1b[32mEnforced (Zero-Trust)\x1b[0m  Total Healed: \x1b[1;32m6 pkts\x1b[0m\n\
+        Throughput:  \x1b[34mTX:\x1b[0m [\x1b[34m░░░░░░░░░░░░░░░░░░░░\x1b[0m]      0 bps (Total: 12.0 KiB)\n\
+        \x20            \x1b[35mRX:\x1b[0m [\x1b[35m░░░░░░░░░░░░░░░░░░░░\x1b[0m]      0 bps (Total: 9.00 MiB)\n\
+        ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
+        \x1b[1;4mPEER                                    ENDPOINT               RTT      STATE         TRANSPORT        CERT       TX / RX                  FEC PARITY FEC RECOVERED\x1b[0m\n\
+        fd00::1                                 192.0.2.1:51820        12 ms    \x1b[32mestablished\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   2.0 KiB / 3.00 MiB       25%        1 pkts      \n\
+        fd00::2                                 none                   --       \x1b[33mhandshaking\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   4.0 KiB / 3.00 MiB       25%        2 pkts      \n\
+        fd00::3                                 192.0.2.3:51820        12 ms    \x1b[90midle\x1b[0m          udp              \x1b[32mCA Valid\x1b[0m   6.0 KiB / 3.00 MiB       25%        3 pkts      \n\
+        ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
+        \x1b[1m[● MESH HEALTHY]\x1b[0m  Zero TCP Retransmissions  |  Reed-Solomon FEC: \x1b[1;32mActive (100% loss concealment)\x1b[0m\n";
+
+    const TOP_ODD: &str = "\x1b[?25l\x1b[2J\x1b[HWaiting for daemon telemetry...\n";
 }
