@@ -18,13 +18,14 @@ use yip_proto::ctrl::{
     MAX_REPORTED_FAILURES,
 };
 
+use crate::clock::CtrlClock;
 use crate::http::{
     check_admin_auth, map_store_error, parse_since_query, write_error, write_json,
     write_no_content, CtrlServerState, HttpRequest,
 };
 use crate::relay_reconcile::MoveTimings;
-use crate::relay_store::FailureReport;
-use crate::store::{decode_hex_32, hex_encode, now_unix, random_hex, StoreError, StoreHandle};
+use crate::relay_store::{FailureReport, Raise, SnapshotPage};
+use crate::store::{decode_hex_32, hex_encode, random_hex, StoreError, StoreHandle};
 
 /// How often the reconciler runs without a nudge.
 pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
@@ -117,6 +118,13 @@ fn sync_parent(path: &Path) {
 
 fn read_relay_key(path: &Path) -> Result<SigningKey, String> {
     let shown = path.display();
+    // Checked before opening too: opening a FIFO for reading blocks until
+    // a writer comes, which would hang startup (#456).
+    let pre =
+        std::fs::metadata(path).map_err(|e| format!("stat relay signing key {shown}: {e}"))?;
+    if !pre.is_file() {
+        return Err(format!("relay signing key {shown} is not a regular file"));
+    }
     let mut f =
         std::fs::File::open(path).map_err(|e| format!("open relay signing key {shown}: {e}"))?;
     // Checked on the opened file, so it is the file that is read.
@@ -168,6 +176,9 @@ pub fn validate_manifest_encoding(m: &RelayManifest) -> Result<(), String> {
     }
     if !(m.rev_tag.is_empty() || is_rev_tag(&m.rev_tag)) {
         return Err("rev tag is not 32 lowercase hex digits".into());
+    }
+    if !(m.base_tag.is_empty() || is_rev_tag(&m.base_tag)) {
+        return Err("base tag is not 32 lowercase hex digits".into());
     }
     if m.upserts.len() > u32::MAX as usize || m.removals.len() > u32::MAX as usize {
         return Err("too many manifest entries".into());
@@ -229,6 +240,11 @@ pub fn validate_timings(t: &MoveTimings, poll_hold: Duration) -> Result<(), Stri
 /// notified, until `shutdown` fires. Nudges coalesce: any number arriving
 /// during a pass lead to one more.
 ///
+/// Passes run on `clock` ([`CtrlClock::monotonic`] in production; the
+/// relay pull stamps acks with the same clock). Before anything else,
+/// persisted relay times are normalized
+/// ([`StoreHandle::normalize_relay_times`]).
+///
 /// No pass runs during the first `grace` after start (pass
 /// `timings.unhealthy_after_secs`): after a controller restart every
 /// relay's last pull looks old, and judging health before relays have had
@@ -236,6 +252,7 @@ pub fn validate_timings(t: &MoveTimings, poll_hold: Duration) -> Result<(), Stri
 /// during the grace are kept and run one pass when it ends.
 pub fn spawn_relay_reconciler(
     store: StoreHandle,
+    clock: CtrlClock,
     timings: MoveTimings,
     interval: Duration,
     grace: Duration,
@@ -243,6 +260,10 @@ pub fn spawn_relay_reconciler(
     mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        // Times persisted by an earlier run may sit across a clock step.
+        if let Err(e) = store.normalize_relay_times(clock.now(), timings).await {
+            eprintln!("yip-ctrl: normalizing relay times failed: {e}");
+        }
         if !grace.is_zero() {
             let end = tokio::time::sleep(grace);
             tokio::pin!(end);
@@ -274,7 +295,7 @@ pub fn spawn_relay_reconciler(
                 _ = tick.tick() => {}
                 () = nudge.notified() => {}
             }
-            match store.reconcile(now_unix(), timings).await {
+            match store.reconcile(clock.now(), timings).await {
                 Ok(report) if report.failed > 0 => {
                     eprintln!(
                         "yip-ctrl: relay reconcile skipped {} mesh(es) on errors",
@@ -528,14 +549,57 @@ pub(crate) fn parse_tag_query(query: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The `after=`, `snap=` and `tag=` of a request for the next page of a
+/// full snapshot (#453): the last network id of the page before (exactly
+/// 32 lowercase hex digits), and the rev (decimal) and tag of the
+/// snapshot's first page, which bind the page to that snapshot. `Ok(None)`
+/// without `after=`; `Err` for a malformed or missing part, or with
+/// `since > 0`.
+pub(crate) fn parse_page_query(query: &str, since: u64) -> Result<Option<SnapshotPage>, String> {
+    let first = |key: &str| {
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v)
+    };
+    let Some(after) = first("after") else {
+        return Ok(None);
+    };
+    if since != 0 {
+        return Err("after= continues a full snapshot: only with since=0".into());
+    }
+    if !(after.len() == 32
+        && after
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    {
+        return Err("after= must be a network id (32 lowercase hex digits)".into());
+    }
+    let rev = first("snap")
+        .filter(|v| !v.is_empty() && v.len() <= 20 && v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|r| *r > 0)
+        .ok_or("after= needs snap=<the first page's rev>")?;
+    let tag = first("tag")
+        .filter(|t| is_rev_tag(t))
+        .ok_or("after= needs tag=<the first page's rev tag>")?;
+    Ok(Some(SnapshotPage {
+        after: after.to_string(),
+        rev,
+        tag: tag.to_string(),
+    }))
+}
+
 async fn manifest_after(
     state: &CtrlServerState,
     relay_id: &str,
     since: u64,
+    page: Option<SnapshotPage>,
 ) -> Result<RelayManifest, (u16, String)> {
     state
         .store
-        .relay_manifest(relay_id.to_string(), since)
+        .relay_manifest(relay_id.to_string(), since, page)
         .await
         .map_err(relay_refusal)
 }
@@ -572,9 +636,11 @@ pub(crate) async fn relay_roots(
     // reached again on another timeline, a pruned rev, no tag) the relay
     // gets a full snapshot, and the pull acknowledges nothing: the relay is
     // not marked as having pulled (nor healthy), and its failure report is
-    // not recorded. A relay refusing a restored controller's manifests as
-    // replays asks `since=0` from then on, so it stays fresh (alive)
-    // without acknowledging anything.
+    // not recorded.
+    let page = match parse_page_query(query, since) {
+        Ok(p) => p,
+        Err(m) => return write_error(stream, 400, &m).await,
+    };
     let asked = since;
     let since = if asked == 0 {
         0
@@ -592,14 +658,71 @@ pub(crate) async fn relay_roots(
         }
     };
     let trusted = since == asked;
-    if !trusted && state.relay_hub.first_untrusted_since(&relay_id, asked) {
+    if asked > 0 {
+        if trusted {
+            state.relay_hub.trusted_pull(&relay_id);
+        } else if let Err(wait) = state
+            .relay_hub
+            .untrusted_pull(&relay_id, std::time::Instant::now())
+        {
+            // A relay that never acknowledges (no tag, or one this
+            // controller did not draw) would otherwise get a full snapshot
+            // at once on every pull (#457).
+            let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+            return write_error(
+                stream,
+                429,
+                &format!("pull without this controller's tag for its rev; retry in {secs} s"),
+            )
+            .await;
+        }
+    }
+    // A relay ahead of this controller (it applied revs on a timeline a
+    // restore from a backup lost) has its rev raised to its own, and is
+    // answered a full snapshot at that rev with a fresh tag, so it heals at
+    // once instead of refusing replays until the rev catches up (#457).
+    let raise = if trusted {
+        Raise::NotAhead
+    } else {
+        match state
+            .store
+            .raise_manifest_rev(relay_id.clone(), asked)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let (st, msg) = relay_refusal(e);
+                return write_error(stream, st, &msg).await;
+            }
+        }
+    };
+    if let Raise::TooFar(have) = raise {
+        if state.relay_hub.first_untrusted_since(&relay_id, asked) {
+            eprintln!(
+                "yip-ctrl: WARNING: relay {relay_id} asked for revision {asked}, far past this \
+                 controller's {have} for it (a backup is never that far behind); not raising \
+                 it. Its saved revision looks corrupt: delete <roots-dir>/.ctrl-rev on that \
+                 relay and restart it. Sending a full snapshot."
+            );
+        }
+    } else if matches!(raise, Raise::Raised(_)) {
+        eprintln!(
+            "yip-ctrl: relay {relay_id} asked for revision {asked}, ahead of this \
+             controller (restored from a backup?); raised its revision to {asked} and \
+             sending a full snapshot"
+        );
+    } else if !trusted && state.relay_hub.first_untrusted_since(&relay_id, asked) {
         eprintln!(
             "yip-ctrl: relay {relay_id} asked for revision {asked} without this \
              controller's tag for it; sending a full snapshot"
         );
     }
     // The database decides; the hub only wakes us.
-    let mut m = match manifest_after(state, &relay_id, since).await {
+    // A relay with nothing ever issued to it (rev 0) asking from 0 is up
+    // to date too: hold it like any other, instead of answering at once
+    // and having it ask again every second (#456).
+    let idle = since == 0 && page.is_none();
+    let mut m = match manifest_after(state, &relay_id, since, page).await {
         Ok(m) => m,
         Err((st, msg)) => return write_error(stream, st, &msg).await,
     };
@@ -609,7 +732,7 @@ pub(crate) async fn relay_roots(
             .ack_relay(
                 relay_id.clone(),
                 since,
-                now_unix(),
+                state.relay_clock.now(),
                 parse_failed_query(query),
             )
             .await
@@ -618,11 +741,11 @@ pub(crate) async fn relay_roots(
             return write_error(stream, st, &msg).await;
         }
     }
-    if since != 0 && since == m.rev {
+    if since == m.rev && (since != 0 || idle) {
         // Subscribe only for an authenticated relay, then look again so a
         // change committed in between is not missed.
         let mut rx = state.relay_hub.subscribe(&relay_id);
-        m = match manifest_after(state, &relay_id, since).await {
+        m = match manifest_after(state, &relay_id, since, None).await {
             Ok(m) => m,
             Err((st, msg)) => return write_error(stream, st, &msg).await,
         };
@@ -644,7 +767,7 @@ pub(crate) async fn relay_roots(
                     }
                 }
             }
-            m = match manifest_after(state, &relay_id, since).await {
+            m = match manifest_after(state, &relay_id, since, None).await {
                 Ok(m) => m,
                 Err((st, msg)) => return write_error(stream, st, &msg).await,
             };
@@ -669,12 +792,35 @@ mod tests {
     use ed25519_dalek::Verifier;
     use yip_proto::ctrl::RootsEntry;
 
-    fn tmp(name: &str) -> std::path::PathBuf {
+    /// A test directory, removed when dropped, so a failing test leaves
+    /// nothing behind either (#456).
+    struct TestDir(std::path::PathBuf);
+
+    impl std::ops::Deref for TestDir {
+        type Target = std::path::PathBuf;
+        fn deref(&self) -> &std::path::PathBuf {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for TestDir {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tmp(name: &str) -> TestDir {
         let dir =
             std::env::temp_dir().join(format!("yip-ctrl-relay-key-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        TestDir(dir)
     }
 
     #[cfg(unix)]
@@ -822,6 +968,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_key_file_is_refused_without_blocking() {
+        // #456: opening a FIFO for reading would wait for a writer.
+        let dir = tmp("fifo");
+        let fifo = dir.join("relay.key");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            return; // no mkfifo here
+        }
+        let err = load_or_create_relay_key(&fifo).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+    }
+
     #[test]
     fn move_timings_must_outlast_the_long_poll() {
         let hold = RELAY_LONG_POLL_TIMEOUT;
@@ -838,6 +1001,34 @@ mod tests {
         assert!(t(|t| t.hydrate_timeout_secs = 16).is_ok());
         assert!(t(|t| t.max_moves = 0).unwrap_err().contains("max-moves"));
         assert!(t(|t| t.dwell_secs = 1).is_ok());
+    }
+
+    #[test]
+    fn a_page_request_is_a_network_id_bound_to_its_snapshot() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let t = "00112233445566778899aabbccddeeff";
+        assert_eq!(parse_page_query("since=0", 0), Ok(None));
+        assert_eq!(
+            parse_page_query(&format!("since=0&after={id}&snap=7&tag={t}"), 0),
+            Ok(Some(SnapshotPage {
+                after: id.into(),
+                rev: 7,
+                tag: t.into()
+            }))
+        );
+        for q in [
+            format!("since=3&after={id}&snap=7&tag={t}"),
+            format!("after={}&snap=7&tag={t}", id.to_uppercase()),
+            format!("after={}&snap=7&tag={t}", &id[1..]),
+            format!("after={id}&tag={t}"),
+            format!("after={id}&snap=0&tag={t}"),
+            format!("after={id}&snap=+7&tag={t}"),
+            format!("after={id}&snap=7"),
+            format!("after={id}&snap=7&tag={}", t.to_uppercase()),
+        ] {
+            let since = if q.starts_with("since=3") { 3 } else { 0 };
+            assert!(parse_page_query(&q, since).is_err(), "{q}");
+        }
     }
 
     #[test]
@@ -889,7 +1080,11 @@ mod tests {
             relay_id: "r1".into(),
             rev: 3,
             rev_tag: "00112233445566778899aabbccddeeff".into(),
+            base_rev: 2,
+            base_tag: "ffeeddccbbaa99887766554433221100".into(),
             full_snapshot: false,
+            page_after: String::new(),
+            more: false,
             upserts: vec![RootsEntry {
                 network_id: "ab".repeat(16),
                 chain_hex: vec!["00".into(), "11".into()],
@@ -936,6 +1131,12 @@ mod tests {
         let mut m = manifest();
         m.rev_tag.clear();
         assert!(sign_manifest(&key, m).is_ok(), "rev 0 has no tag");
+        let mut m = manifest();
+        m.base_tag = "x".into();
+        assert!(
+            sign_manifest(&key, m).is_err(),
+            "a base tag the relay would refuse"
+        );
         let mut m = manifest();
         m.upserts[0].network_id = long.clone();
         assert!(sign_manifest(&key, m).is_err());
