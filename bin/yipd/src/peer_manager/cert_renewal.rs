@@ -348,7 +348,8 @@ const MAX_LINK_HOPS: usize = 40;
 /// target, must pass [`link_may_be_followed`] for its owner and for the
 /// owner and mode of the directory holding it. The first component that
 /// is not there (a file not saved yet) ends the walk: it and the rest are
-/// appended as given. The save writes the path returned, so the path is
+/// appended as given, refused if the rest holds a `..`. Any other error
+/// reading a component is returned. The save writes the path returned, so the path is
 /// resolved only once: a link planted at the file's name afterwards is
 /// replaced by the rename, never followed.
 ///
@@ -383,12 +384,34 @@ fn resolve_destination(path: &Path) -> io::Result<PathBuf> {
             }
             Some(Component::Normal(name)) => {
                 let next = resolved.join(name);
-                // Not there (yet), or not a link: nothing to follow here.
-                // Any other error shows up again when the file is written.
-                let Ok(meta) = std::fs::symlink_metadata(&next) else {
-                    let mut rest = next;
-                    rest.extend(todo.iter().rev());
-                    return Ok(rest);
+                let meta = match std::fs::symlink_metadata(&next) {
+                    Ok(meta) => meta,
+                    // Not there (yet): nothing further to follow, but a
+                    // `..` below it could not be resolved, so it is refused.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        let climbs = todo.iter().any(|p| {
+                            Path::new(p).components().next() == Some(Component::ParentDir)
+                        });
+                        if climbs {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!(
+                                    "{}: `..` below {}, which does not exist",
+                                    path.display(),
+                                    next.display()
+                                ),
+                            ));
+                        }
+                        let mut rest = next;
+                        rest.extend(todo.iter().rev());
+                        return Ok(rest);
+                    }
+                    Err(e) => {
+                        return Err(io::Error::new(
+                            e.kind(),
+                            format!("{}: cannot read {}: {e}", path.display(), next.display()),
+                        ))
+                    }
                 };
                 if !meta.file_type().is_symlink() {
                     resolved = next;
@@ -866,6 +889,65 @@ mod tests {
         assert_eq!(
             resolve_destination(&real.join("node.cert")).unwrap(),
             real.join("node.cert")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An operator's dangling link is written through: it stays a link and
+    /// the file it names is created. A dangling link planted where others
+    /// can write is still refused, and nothing is created.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_writes_through_an_operators_dangling_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("yipd-save-dangling-{}", std::process::id()));
+        private_dir(&dir);
+        private_dir(&dir.join("real"));
+        let target = dir.join("real").join("node.cert");
+        let link = dir.join("node.cert");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        save_cert(&link, &test_cert(200)).unwrap();
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(read_back(&target), test_cert(200));
+
+        let shared = dir.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, PermissionsExt::from_mode(0o770)).unwrap();
+        let planted_target = dir.join("real").join("planted");
+        let planted = shared.join("node.cert");
+        std::os::unix::fs::symlink(&planted_target, &planted).unwrap();
+        let err = save_cert(&planted, &test_cert(300)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(std::fs::symlink_metadata(&planted_target).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A `..` below a missing directory cannot be resolved, so it is
+    /// refused; a path through a plain file fails rather than counting as
+    /// missing.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_refuses_what_it_cannot_resolve() {
+        let dir = std::env::temp_dir().join(format!("yipd-save-unres-{}", std::process::id()));
+        private_dir(&dir);
+        let up = dir.join("missing").join("..").join("node.cert");
+        let err = resolve_destination(&up).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains(&up.display().to_string()), "{err}");
+        assert!(save_cert(&up, &test_cert(200)).is_err());
+        assert!(std::fs::symlink_metadata(dir.join("node.cert")).is_err());
+
+        std::fs::write(dir.join("file"), "x").unwrap();
+        let through = dir.join("file").join("node.cert");
+        let err = resolve_destination(&through).unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            err.to_string().contains(&through.display().to_string()),
+            "{err}"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
