@@ -132,8 +132,19 @@ EOF
     ip netns exec "$NS_B" ip link set "$TUN_DEV" up
     sleep 0.5
 
-    # Warm up handshake with a quick ping.
-    ip netns exec "$NS_B" ping -c 3 -i 0.2 -W 2 "$TUN_A_IP" >/dev/null
+    # Warm up the handshake: ping until the tunnel answers. Under netem loss a
+    # handshake fragment can be lost and the retransmit takes a moment, so a
+    # fixed three pings sometimes all failed and set -e ended the run silently.
+    local warm=0
+    until ip netns exec "$NS_B" ping -c 1 -W 1 "$TUN_A_IP" >/dev/null 2>&1; do
+        warm=$((warm + 1))
+        if [ "$warm" -ge 20 ]; then
+            echo "ERROR: tunnel did not answer a ping within 20 tries ($mode, loss=$loss)"
+            cat "$TMP/a-${mode}-${loss}.log" "$TMP/b-${mode}-${loss}.log"
+            exit 1
+        fi
+        sleep 0.25
+    done
 
     # Verify the requested dataplane driver actually started.
     if [ "$mode" = "on" ]; then
