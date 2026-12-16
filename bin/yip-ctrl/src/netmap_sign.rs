@@ -78,6 +78,58 @@ pub fn load_netmap_signer(key: &Path, previous: Option<&Path>) -> Result<NetmapS
     NetmapSigner::new(current, previous.as_ref())
 }
 
+/// [`load_netmap_signer`], checked against the key recorded in the
+/// database at `db`, which its enrolled nodes pinned: a key file that is
+/// missing or holds another key is refused (it would cut every node off
+/// with no way to rotate), unless `previous` is that recorded key (a
+/// rotation) or `new_key` is set (start over). The key used is recorded.
+pub fn load_checked_netmap_signer(
+    db: &Path,
+    key: &Path,
+    previous: Option<&Path>,
+    new_key: bool,
+) -> Result<NetmapSigner, String> {
+    let (recorded, nodes) = crate::store::netmap_key_record(db).map_err(|e| e.to_string())?;
+    let pinned = match &recorded {
+        Some(k) if nodes > 0 && !new_key => Some(k.as_str()),
+        _ => None,
+    };
+    if let Some(k) = pinned {
+        // Refused before a missing file is created in its place.
+        if previous.is_none() && std::fs::symlink_metadata(key).is_err() {
+            return Err(lost_key(key, "is missing", k, nodes));
+        }
+    }
+    let signer = load_netmap_signer(key, previous)?;
+    let current = signer.public_hex();
+    if let Some(k) = pinned {
+        let handed_over = signer.rotation.as_ref().map(|r| r.from.as_str());
+        if k != current && Some(k) != handed_over {
+            return Err(lost_key(key, "holds another key", k, nodes));
+        }
+    }
+    if let Some(old) = recorded.as_deref().filter(|old| *old != current) {
+        eprintln!(
+            "yip-ctrl: the network map key is now {current} (it was {old}); nodes pinned to \
+             {old} follow only with --netmap-previous-key, others need control_public={current}"
+        );
+    }
+    if recorded.as_deref() != Some(current.as_str()) {
+        crate::store::record_netmap_key(db, &current).map_err(|e| e.to_string())?;
+    }
+    Ok(signer)
+}
+
+fn lost_key(key: &Path, what: &str, recorded: &str, nodes: u64) -> String {
+    format!(
+        "the network map key {} {what}, but this database's {nodes} enrolled node(s) pinned \
+         {recorded}: restore that key file from backup (back it up with the database); or pass \
+         --netmap-previous-key <the old key file> to rotate to a new key; or --netmap-new-key to \
+         start over, after which every node must be re-pinned with control_public=",
+        key.display()
+    )
+}
+
 /// Numbers and signs the frames of one sync stream.
 pub struct StreamSigner<'a> {
     signer: Option<&'a NetmapSigner>,
@@ -262,6 +314,132 @@ mod tests {
         let r = rotating.rotation.clone().unwrap();
         assert_eq!((r.from, r.to), (made.public_hex(), first.public_hex()));
         assert!(load_netmap_signer(&key, Some(&key)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A database with `nodes` enrolled nodes.
+    fn db_with_nodes(dir: &Path, nodes: usize) -> PathBuf {
+        let db = dir.join("ctrl.db");
+        crate::store::netmap_key_record(&db).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO meshes (id, name, created_at) VALUES ('m', 'm', 0)",
+            [],
+        )
+        .unwrap();
+        for i in 0..nodes {
+            conn.execute(
+                "INSERT INTO nodes (mesh_id, node_id, pubkey_hex, sign_pubkey_hex, ipv6, created_at)
+                 VALUES ('m', ?1, '', '', '', 0)",
+                [format!("n{i}")],
+            )
+            .unwrap();
+        }
+        db
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "yip-ctrl-netmap-check-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_key_nodes_pinned_is_recorded_and_a_lost_one_is_refused() {
+        let dir = test_dir("lost");
+        let db = db_with_nodes(&dir, 2);
+        let key = dir.join("k");
+        let first = load_checked_netmap_signer(&db, &key, None, false).unwrap();
+        let recorded = crate::store::netmap_key_record(&db).unwrap();
+        assert_eq!(recorded, (Some(first.public_hex()), 2));
+        // Restarts with the same key are fine.
+        let again = load_checked_netmap_signer(&db, &key, None, false).unwrap();
+        assert_eq!(again.public_hex(), first.public_hex());
+
+        // The key file lost (a restored database, a fresh volume): refused,
+        // and no new key is made in its place.
+        std::fs::remove_file(&key).unwrap();
+        let err = load_checked_netmap_signer(&db, &key, None, false).unwrap_err();
+        assert!(err.contains("is missing"), "{err}");
+        assert!(err.contains("restore that key file from backup"), "{err}");
+        assert!(err.contains(&first.public_hex()), "{err}");
+        assert!(err.contains("2 enrolled"), "{err}");
+        assert!(!key.exists());
+
+        // Another key in its place: refused too.
+        let other = load_netmap_signer(&key, None).unwrap();
+        let err = load_checked_netmap_signer(&db, &key, None, false).unwrap_err();
+        assert!(err.contains("holds another key"), "{err}");
+        assert_eq!(
+            crate::store::netmap_key_record(&db).unwrap().0,
+            Some(first.public_hex()),
+            "the record is kept"
+        );
+
+        // --netmap-new-key starts over with it, and records it.
+        let fresh = load_checked_netmap_signer(&db, &key, None, true).unwrap();
+        assert_eq!(fresh.public_hex(), other.public_hex());
+        assert_eq!(
+            crate::store::netmap_key_record(&db).unwrap().0,
+            Some(other.public_hex())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rotation_from_the_recorded_key_is_accepted_and_recorded() {
+        let dir = test_dir("rotate");
+        let db = db_with_nodes(&dir, 1);
+        let old = dir.join("old");
+        let first = load_checked_netmap_signer(&db, &old, None, false).unwrap();
+        // A new key file, with the recorded one as --netmap-previous-key.
+        let key = dir.join("new");
+        let rotating = load_checked_netmap_signer(&db, &key, Some(&old), false).unwrap();
+        let r = rotating.rotation.clone().unwrap();
+        assert_eq!(r.from, first.public_hex());
+        assert_eq!(
+            crate::store::netmap_key_record(&db).unwrap().0,
+            Some(rotating.public_hex())
+        );
+        // Handing over from a key the nodes never pinned is refused.
+        let stray = dir.join("stray");
+        load_netmap_signer(&stray, None).unwrap();
+        let third = dir.join("third");
+        let err = load_checked_netmap_signer(&db, &third, Some(&stray), false).unwrap_err();
+        assert!(err.contains("holds another key"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_enrolled_nodes_or_a_record_any_key_is_taken() {
+        // No node has pinned anything: a new key is just recorded.
+        let dir = test_dir("empty");
+        let db = db_with_nodes(&dir, 0);
+        let key = dir.join("k");
+        let first = load_checked_netmap_signer(&db, &key, None, false).unwrap();
+        std::fs::remove_file(&key).unwrap();
+        let second = load_checked_netmap_signer(&db, &key, None, false).unwrap();
+        assert_ne!(second.public_hex(), first.public_hex());
+        assert_eq!(
+            crate::store::netmap_key_record(&db).unwrap().0,
+            Some(second.public_hex())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A database from before #464 (nodes, no record): they pinned
+        // nothing, so the key is created and recorded.
+        let dir = test_dir("legacy");
+        let db = db_with_nodes(&dir, 3);
+        let key = dir.join("k");
+        let k = load_checked_netmap_signer(&db, &key, None, false).unwrap();
+        assert_eq!(
+            crate::store::netmap_key_record(&db).unwrap(),
+            (Some(k.public_hex()), 3)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -4,7 +4,7 @@
 //!
 //! Subcommands:
 //! - `yip-ctrl serve --listen <addr> --db <path> --admin-token-file <path> [--trusted-proxy <ip,...>]
-//!   [--netmap-signing-key <path>] [--netmap-previous-key <path>] [--relay-signing-key <path> [--relay-dwell-secs <s>] [--relay-hydrate-timeout-secs <s>]
+//!   [--netmap-signing-key <path>] [--netmap-previous-key <path>] [--netmap-new-key] [--relay-signing-key <path> [--relay-dwell-secs <s>] [--relay-hydrate-timeout-secs <s>]
 //!   [--relay-max-moves <n>] [--relay-unhealthy-hold-secs <s>]]`
 //! - `yip-ctrl mesh create --db <path> --name <name> [--ipv4-cidr <cidr>] [--ipv6-cidr <cidr>] [--ca-addr <addr>] [--ca-public <hex>]`
 //! - `yip-ctrl ticket create --db <path> --mesh <mesh_id> [--max-uses <n>] [--ttl-secs <secs>] [--bootstrap-token <hex>]`
@@ -16,7 +16,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use yip_ctrl::http::{serve_http, CtrlServerState};
-use yip_ctrl::netmap_sign::{default_key_path, load_netmap_signer, NetmapSigner};
+use yip_ctrl::netmap_sign::{default_key_path, load_checked_netmap_signer, NetmapSigner};
 use yip_ctrl::presence::PresenceHub;
 use yip_ctrl::relay_http::{
     load_or_create_relay_key, spawn_relay_reconciler, validate_timings, RECONCILE_INTERVAL,
@@ -69,14 +69,16 @@ fn path_flag(flags: &HashMap<String, String>, name: &str) -> Option<PathBuf> {
 }
 
 /// The network map signing key (#464): `--netmap-signing-key`, else
-/// `<db>.netmap-key` ([`load_netmap_signer`]). Exits on an error.
-fn netmap_signer(flags: &HashMap<String, String>, db: &std::path::Path) -> NetmapSigner {
+/// `<db>.netmap-key`, checked against the key the database's nodes pinned
+/// ([`load_checked_netmap_signer`]).
+fn netmap_signer(
+    flags: &HashMap<String, String>,
+    db: &std::path::Path,
+) -> Result<NetmapSigner, String> {
     let key = path_flag(flags, "netmap-signing-key").unwrap_or_else(|| default_key_path(db));
     let previous = path_flag(flags, "netmap-previous-key");
-    load_netmap_signer(&key, previous.as_deref()).unwrap_or_else(|e| {
-        eprintln!("error: {e}");
-        std::process::exit(2);
-    })
+    let new_key = flags.contains_key("netmap-new-key");
+    load_checked_netmap_signer(db, &key, previous.as_deref(), new_key)
 }
 
 /// The relay move timings from the `--relay-*` flags (spec defaults).
@@ -101,7 +103,7 @@ fn print_usage() {
         "yip-ctrl — self-hosted yip coordination service\n\n\
          Usage:\n  \
            yip-ctrl serve --listen <ip:port> --db <sqlite-path> --admin-token-file <path> [--trusted-proxy <ip,...>]\n      \
-             [--netmap-signing-key <path> (default <db>.netmap-key)] [--netmap-previous-key <path>]\n      \
+             [--netmap-signing-key <path> (default <db>.netmap-key)] [--netmap-previous-key <path>] [--netmap-new-key]\n      \
              [--relay-signing-key <path> [--relay-dwell-secs 50] [--relay-hydrate-timeout-secs 60]\n      \
              [--relay-max-moves 50] [--relay-unhealthy-hold-secs 600]]\n  \
            yip-ctrl mesh create --db <sqlite-path> --name <name> [--ipv4-cidr 10.42.0.0/16] [--ipv6-cidr <cidr>] [--ca-addr <ip:port>] [--ca-public <hex64>]\n  \
@@ -166,7 +168,10 @@ async fn main() {
                 Arc::new(key)
             });
             let timings = relay_timings(&flags);
-            let netmap_key = netmap_signer(&flags, &db);
+            let netmap_key = netmap_signer(&flags, &db).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            });
             // Nodes pin this (`control_public=` on a node enrolled earlier).
             eprintln!("netmap signing key: {}", netmap_key.public_hex());
 
@@ -380,18 +385,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("ctrl.db");
+        // One enrolled node, so the recorded key is enforced.
+        yip_ctrl::store::netmap_key_record(&db).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "INSERT INTO meshes (id, name, created_at) VALUES ('m', 'm', 0);
+             INSERT INTO nodes (mesh_id, node_id, pubkey_hex, sign_pubkey_hex, ipv6, created_at)
+             VALUES ('m', 'n', '', '', '', 0);",
+        )
+        .unwrap();
 
-        let default = netmap_signer(&flags(&[]), &db);
+        let default = netmap_signer(&flags(&[]), &db).unwrap();
         assert!(dir.join("ctrl.db.netmap-key").exists());
         assert_eq!(rotation_of(&default), None);
 
+        // Another key file, missing: refused, not created.
         let other = dir.join("other.key");
-        let chosen = netmap_signer(
+        let err = netmap_signer(
             &flags(&["--netmap-signing-key", other.to_str().unwrap()]),
             &db,
-        );
-        assert!(other.exists());
-        assert_ne!(chosen.public_hex(), default.public_hex());
+        )
+        .unwrap_err();
+        assert!(err.contains("is missing"), "{err}");
+        assert!(!other.exists());
 
         // The default key retired in favour of `other`.
         let rotating = netmap_signer(
@@ -402,12 +418,20 @@ mod tests {
                 dir.join("ctrl.db.netmap-key").to_str().unwrap(),
             ]),
             &db,
-        );
-        assert_eq!(rotating.public_hex(), chosen.public_hex());
+        )
+        .unwrap();
+        assert_ne!(rotating.public_hex(), default.public_hex());
         assert_eq!(
             rotation_of(&rotating),
-            Some((default.public_hex(), chosen.public_hex()))
+            Some((default.public_hex(), rotating.public_hex()))
         );
+
+        // Starting over with a third key needs --netmap-new-key.
+        let third = dir.join("third.key");
+        let args = ["--netmap-signing-key", third.to_str().unwrap()];
+        assert!(netmap_signer(&flags(&args), &db).is_err());
+        let fresh = netmap_signer(&flags(&[args[0], args[1], "--netmap-new-key"]), &db).unwrap();
+        assert_eq!(rotation_of(&fresh), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

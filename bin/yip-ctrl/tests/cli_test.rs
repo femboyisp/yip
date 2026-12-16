@@ -17,6 +17,7 @@ fn usage_names_the_netmap_key_flags() {
     assert!(text.contains("yip-ctrl serve"), "{text}");
     assert!(text.contains("--netmap-signing-key"), "{text}");
     assert!(text.contains("--netmap-previous-key"), "{text}");
+    assert!(text.contains("--netmap-new-key"), "{text}");
 }
 
 #[test]

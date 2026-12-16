@@ -478,6 +478,47 @@ impl StoreHandle {
     }
 }
 
+/// Opens the database at `db_path` outside the writer thread, creating it
+/// (0600) and its tables as [`StoreHandle::open`] does.
+fn open_direct(db_path: &Path) -> Result<Connection, StoreError> {
+    make_private(db_path).map_err(|e| StoreError::Internal(format!("db file mode: {e}")))?;
+    let conn =
+        Connection::open(db_path).map_err(|e| StoreError::Internal(format!("open sqlite: {e}")))?;
+    init_schema(&conn)?;
+    Ok(conn)
+}
+
+/// The network map public key recorded in the database (#464), and how
+/// many nodes are enrolled (they pinned it).
+pub fn netmap_key_record(db_path: &Path) -> Result<(Option<String>, u64), StoreError> {
+    let conn = open_direct(db_path)?;
+    let err = |e: rusqlite::Error| StoreError::Internal(format!("read netmap key: {e}"));
+    let recorded = conn
+        .query_row(
+            "SELECT public_hex FROM ctrl_keys WHERE name = 'netmap'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(err)?;
+    let nodes: i64 = conn
+        .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
+        .map_err(err)?;
+    Ok((recorded, u64::try_from(nodes).unwrap_or(0)))
+}
+
+/// Records `public_hex` as the network map key nodes pin (#464).
+pub fn record_netmap_key(db_path: &Path, public_hex: &str) -> Result<(), StoreError> {
+    open_direct(db_path)?
+        .execute(
+            "INSERT INTO ctrl_keys (name, public_hex) VALUES ('netmap', ?1)
+             ON CONFLICT(name) DO UPDATE SET public_hex = excluded.public_hex",
+            [public_hex],
+        )
+        .map(|_| ())
+        .map_err(|e| StoreError::Internal(format!("record netmap key: {e}")))
+}
+
 /// Schema version kept in `PRAGMA user_version`.
 pub const SCHEMA_VERSION: i64 = 2;
 
@@ -711,6 +752,14 @@ fn create_tables(conn: &Connection) -> Result<(), StoreError> {
             PRIMARY KEY (relay_id, network_id)
         );
         CREATE INDEX IF NOT EXISTS relay_holds_network ON relay_holds(network_id);
+
+        -- The public half of the controller's keys nodes pin, by name
+        -- (`netmap`: the network map key, #464), so a lost key file is
+        -- noticed instead of silently replaced.
+        CREATE TABLE IF NOT EXISTS ctrl_keys (
+            name TEXT PRIMARY KEY,
+            public_hex TEXT NOT NULL
+        );
         ",
     )
     .map_err(|e| StoreError::Internal(format!("init schema: {e}")))
