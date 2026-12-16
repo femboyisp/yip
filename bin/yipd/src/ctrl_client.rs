@@ -352,6 +352,9 @@ pub struct NetmapPin {
     pub key: Option<[u8; 32]>,
     /// The enrolment state file (`control_state`).
     pub state: Option<std::path::PathBuf>,
+    /// With no `key`, refuse the map rather than take it unverified
+    /// (`control_require_signed_map=`).
+    pub require: bool,
 }
 
 /// Handle to the background resumable sync thread (`yipd-ctrl-sync`).
@@ -433,6 +436,7 @@ impl CtrlSyncClient {
                 .map_err(|_| {
                     "the controller's network map key is not an Ed25519 key".to_string()
                 })?,
+            require_signed: pin.require,
         };
         let (tx, rx) = mpsc::channel();
         // Start from the saved map: peers are up before (or without) the
@@ -966,10 +970,12 @@ fn stream_sync_once(
         return Err("sync response is not chunked".into());
     }
 
-    if sync.trust.pin.is_none() {
+    if sync.trust.pin.is_none() && !sync.trust.require_signed {
         eprintln!(
             "yipd: warning: the controller's network map is not verified: this enrolment \
-             pinned no controller key; set control_public= to the key yip-ctrl prints at startup"
+             pinned no controller key; set control_public= to the key yip-ctrl serve prints \
+             at startup (`netmap signing key: <hex>`). From 0.4.0 an unverified map is \
+             refused by default (control_require_signed_map=true)"
         );
     }
 
@@ -1370,6 +1376,7 @@ mod tests {
             mesh_id: "m".into(),
             node_id: "n".into(),
             pin: None,
+            require_signed: false,
         }
     }
 
@@ -2378,6 +2385,17 @@ mod tests {
         state: Option<std::path::PathBuf>,
         frames: impl FnOnce(u64, &str) -> Vec<NetmapFrame> + Send + 'static,
     ) -> Run {
+        run_stream_with(pin, false, rev, state, frames)
+    }
+
+    /// [`run_stream`], with `control_require_signed_map` as `require`.
+    fn run_stream_with(
+        pin: Option<u8>,
+        require: bool,
+        rev: u64,
+        state: Option<std::path::PathBuf>,
+        frames: impl FnOnce(u64, &str) -> Vec<NetmapFrame> + Send + 'static,
+    ) -> Run {
         let (url, h) = fake_ctrl(frames);
         let ep = parse_ctrl_url(&url, &CtrlOptions::default()).unwrap();
         let (tx, rx) = mpsc::channel();
@@ -2386,6 +2404,7 @@ mod tests {
         let mut sync = SyncState {
             trust: NetmapTrust {
                 pin: pin.map(|n| key(n).verifying_key()),
+                require_signed: require,
                 ..unpinned()
             },
             state,
@@ -2516,6 +2535,31 @@ mod tests {
             )]
         });
         assert!(r.result.unwrap_err().contains("out of order"));
+    }
+
+    #[test]
+    fn ctrl_with_require_signed_an_unpinned_node_refuses_the_map_and_keeps_its_own() {
+        let r = run_stream_with(None, true, 7, None, |_, _| {
+            vec![unsigned(with_peer(delta(8, true), "evil"))]
+        });
+        let err = r.result.unwrap_err();
+        assert!(err.contains("control_require_signed_map"), "{err}");
+        assert!(r.delivered.is_empty());
+        assert_eq!(r.last_rev, 7, "state unchanged");
+        assert!(r.saver.cache.frames.is_empty());
+        // A pinned node is unaffected by the switch.
+        let r = run_stream_with(Some(1), true, 0, None, |since, nonce| {
+            vec![signed(
+                &key(1),
+                ("m", "n", nonce),
+                0,
+                since,
+                with_peer(delta(3, true), "a"),
+            )]
+        });
+        assert_eq!(r.result, Ok(()));
+        assert_eq!(r.delivered.len(), 1);
+        assert_eq!(r.last_rev, 3);
     }
 
     #[test]

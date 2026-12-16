@@ -21,6 +21,8 @@ use crate::ctrl_client::decode_hex;
 pub enum Refusal {
     /// No signature, from a node that pinned a key.
     Unsigned,
+    /// No key pinned to verify with, and `control_require_signed_map=true`.
+    NoPin,
     /// A signature that is malformed or does not verify under the pinned
     /// key (for another key, mesh, node or stream, or over other contents).
     BadSignature,
@@ -42,6 +44,11 @@ impl std::fmt::Display for Refusal {
             Self::Unsigned => {
                 f.write_str("unsigned frame (a controller older than this node must be upgraded)")
             }
+            Self::NoPin => f.write_str(
+                "no controller key is pinned to verify it, and control_require_signed_map=true: \
+                 set control_public=<hex> to the key yip-ctrl serve prints at startup \
+                 (`netmap signing key: <hex>`)",
+            ),
             Self::BadSignature => f.write_str("signature does not verify under the pinned key"),
             Self::BadRotation => f.write_str("key rotation does not verify under the pinned key"),
             Self::OutOfOrder { want, got } => write!(f, "frame {got} out of order (want {want})"),
@@ -62,6 +69,9 @@ pub struct NetmapTrust {
     /// The controller's key; `None` accepts every frame unverified (a node
     /// enrolled before #464 that has not pinned one).
     pub pin: Option<VerifyingKey>,
+    /// With no `pin`, refuse every frame instead of accepting it unverified
+    /// (`control_require_signed_map=true`).
+    pub require_signed: bool,
 }
 
 impl NetmapTrust {
@@ -74,7 +84,11 @@ impl NetmapTrust {
         frame: &NetmapFrame,
     ) -> Result<Option<VerifyingKey>, Refusal> {
         let Some(pin) = self.pin else {
-            return Ok(None);
+            return if self.require_signed {
+                Err(Refusal::NoPin)
+            } else {
+                Ok(None)
+            };
         };
         let sig = frame.sig.as_deref().ok_or(Refusal::Unsigned)?;
         let sig = parse_sig(sig).ok_or(Refusal::BadSignature)?;
@@ -249,6 +263,7 @@ mod tests {
             mesh_id: "mesh".into(),
             node_id: "node".into(),
             pin: pin.map(|n| key(n).verifying_key()),
+            require_signed: false,
         }
     }
 
@@ -397,6 +412,31 @@ mod tests {
             trust(Some(3)).check("nonce", 0, 0, &f),
             Err(Refusal::BadSignature)
         );
+    }
+
+    #[test]
+    fn with_require_signed_an_unpinned_node_refuses_every_frame() {
+        let strict = NetmapTrust {
+            require_signed: true,
+            ..trust(None)
+        };
+        let unsigned_frame = unsigned(delta(3, true));
+        assert_eq!(
+            strict.check("nonce", 0, 0, &unsigned_frame),
+            Err(Refusal::NoPin)
+        );
+        // Signed is no better: there is nothing to verify it with.
+        let f = signed(&key(1), IDS, 0, 0, delta(3, true));
+        assert_eq!(strict.check("nonce", 0, 0, &f), Err(Refusal::NoPin));
+        assert!(Refusal::NoPin.to_string().contains("control_public="));
+        // A pinned node is unaffected.
+        let pinned = NetmapTrust {
+            require_signed: true,
+            ..trust(Some(1))
+        };
+        assert_eq!(pinned.check("nonce", 0, 0, &f), Ok(None));
+        // Without the switch, an unpinned node takes it unverified.
+        assert_eq!(trust(None).check("nonce", 0, 0, &unsigned_frame), Ok(None));
     }
 
     #[test]

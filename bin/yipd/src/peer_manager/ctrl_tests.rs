@@ -408,6 +408,7 @@ fn offline_client_pinned(
         crate::ctrl_client::NetmapPin {
             key: pin,
             state: None,
+            require: false,
         },
     )
     .unwrap()
@@ -826,6 +827,7 @@ fn two_nodes_restart_from_their_sealed_maps_and_reconnect_while_the_controller_i
         mesh_id: "m".into(),
         node_id: "n".into(),
         pin: Some(ctrl_key().verifying_key()),
+        require_signed: false,
     };
     assert_eq!(
         NetmapCache::read(&tampered, &a_seal, &trust),

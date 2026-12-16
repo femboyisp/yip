@@ -336,6 +336,10 @@ pub struct Config {
     /// Enrol with a controller that does not sign its map, so with no key
     /// to verify it (`control_allow_unsigned_map=`, #464).
     pub control_allow_unsigned_map: bool,
+    /// Refuse the controller's map unless it verifies under a pinned key,
+    /// on a node with no pin too (`control_require_signed_map=`, #464).
+    /// Off by default for now; the default becomes `true` in 0.4.0.
+    pub control_require_signed_map: bool,
     /// UDP endpoint advertised to the controller (`control_endpoint=ip:port`).
     pub control_endpoint: Option<String>,
     /// Where the controller enrolment is kept (`control_state=`): identity,
@@ -1074,6 +1078,7 @@ impl Config {
         let mut control_insecure = false;
         let mut control_public: Option<[u8; 32]> = None;
         let mut control_allow_unsigned_map = false;
+        let mut control_require_signed_map = false;
         let mut control_endpoint: Option<String> = None;
         let mut control_state: Option<std::path::PathBuf> = None;
         let mut control_allow_exit = false;
@@ -1597,6 +1602,9 @@ impl Config {
                 "control_allow_unsigned_map" => {
                     control_allow_unsigned_map = parse_bool_key("control_allow_unsigned_map", val)?
                 }
+                "control_require_signed_map" => {
+                    control_require_signed_map = parse_bool_key("control_require_signed_map", val)?
+                }
                 "control_allow_exit" => {
                     control_allow_exit = parse_bool_key("control_allow_exit", val)?
                 }
@@ -1991,6 +1999,7 @@ impl Config {
             control_insecure,
             control_public,
             control_allow_unsigned_map,
+            control_require_signed_map,
             control_endpoint,
             control_state,
             control_allow_exit,
@@ -3659,6 +3668,7 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
              control_allow_exit = on\n\
              control_public = \"0101010101010101010101010101010101010101010101010101010101010101\"\n\
              control_allow_unsigned_map = true\n\
+             control_require_signed_map = true\n\
              control_endpoint = 198.51.100.1:443\n\
              control_accept_routes = 192.168.0.0/16, fd12::/48\n\
              control_accept_routes = 172.16.0.0/12\n"
@@ -3677,6 +3687,7 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         assert!(c.control_insecure && c.control_allow_exit);
         assert_eq!(c.control_public, Some([1; 32]));
         assert!(c.control_allow_unsigned_map);
+        assert!(c.control_require_signed_map);
         assert_eq!(c.control_endpoint.as_deref(), Some("198.51.100.1:443"));
         assert_eq!(
             c.control_accept_v4,
@@ -3700,6 +3711,7 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         assert!(!c.control_insecure && !c.control_allow_exit);
         assert_eq!(c.control_public, None);
         assert!(!c.control_allow_unsigned_map);
+        assert!(!c.control_require_signed_map, "off by default until 0.4.0");
 
         // An empty control_url is no controller, so there are no peers.
         let err = Config::parse(&format!("{CTRL_BASE}control_url=\"\"\n")).unwrap_err();
@@ -3709,6 +3721,7 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
             "control_endpoint=nope",
             "control_accept_routes=x",
             "control_public=abcd",
+            "control_require_signed_map=perhaps",
             "control_public=zz01010101010101010101010101010101010101010101010101010101010101",
             "control_allow_unsigned_map=perhaps",
         ] {

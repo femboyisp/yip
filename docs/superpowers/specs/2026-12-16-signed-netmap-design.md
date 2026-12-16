@@ -132,7 +132,8 @@ so using it would add a dependency to `yip-ctrl` for no gain.
   a node enrolled before this change keeps working until it re-pins, and
   refusing would cut every existing node off its controller on upgrade.
   These nodes never pin a key taken from the stream: a path attacker would
-  pin their own.
+  pin their own. `control_require_signed_map=true` makes them refuse
+  instead; it becomes the default in 0.4.0, which ends unsigned acceptance.
 - **New enrolments refuse by default.** A node that never pinned a key gets
   no protection. Enrolment is the one moment a pin can be taken, so the safe
   default is to stop and say so. Upgrade `yip-ctrl` first, or opt out with

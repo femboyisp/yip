@@ -699,6 +699,7 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
                 crate::ctrl_client::NetmapPin {
                     key: config.control_public,
                     state: config.control_state.clone(),
+                    require: config.control_require_signed_map,
                 },
             ) {
                 Ok(client) => manager.set_ctrl_sync(Some(client)),

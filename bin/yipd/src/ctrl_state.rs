@@ -347,6 +347,11 @@ fn enrolment_pin(config: &Config, offered: Option<&str>) -> io::Result<Option<[u
                 .into(),
         )),
         (_, Some(got)) => Ok(Some(got)),
+        (None, None) if config.control_require_signed_map => Err(invalid(
+            "the controller does not sign its network map, and \
+             control_require_signed_map=true: upgrade yip-ctrl"
+                .into(),
+        )),
         (None, None) if config.control_allow_unsigned_map => {
             eprintln!(
                 "yipd: warning: the controller does not sign its network map; enrolling \
@@ -508,6 +513,8 @@ pub struct CliControl {
     pub control_public: Option<String>,
     /// Enrol with a controller that does not sign its map.
     pub allow_unsigned_map: bool,
+    /// Refuse a map that is not verified, with no key pinned too.
+    pub require_signed_map: bool,
     pub endpoint: Option<String>,
     pub allow_exit: bool,
     /// `control_accept_routes=` (comma-separated CIDRs).
@@ -541,6 +548,7 @@ pub fn parse_cli_control(
             "--ca-public" => cli.ca_public.push(value()?),
             "--control-public" => cli.control_public = Some(value()?),
             "--control-allow-unsigned-map" => cli.allow_unsigned_map = true,
+            "--control-require-signed-map" => cli.require_signed_map = true,
             "--endpoint" => cli.endpoint = Some(value()?),
             "--control-insecure" => cli.insecure = true,
             "--allow-exit" => cli.allow_exit = true,
@@ -617,6 +625,9 @@ pub fn cli_config(cli: &CliControl, enroll: EnrollFn<'_>) -> io::Result<Config> 
     }
     if cli.allow_unsigned_map {
         push("control_allow_unsigned_map", "true");
+    }
+    if cli.require_signed_map {
+        push("control_require_signed_map", "true");
     }
     if cli.allow_exit {
         push("control_allow_exit", "true");
@@ -1198,6 +1209,16 @@ mod tests {
         assert!(load_identity(&dir.join("yip.conf.ctrl")).unwrap().is_none());
         let _ = std::fs::remove_dir_all(dir);
 
+        // Requiring a signed map refuses a controller that offers no key,
+        // even with control_allow_unsigned_map.
+        let (r, dir2) = enrol_offered("require-none", None, |c| {
+            c.control_require_signed_map = true;
+            c.control_allow_unsigned_map = true;
+        });
+        let err = r.unwrap_err().to_string();
+        assert!(err.contains("control_require_signed_map=true"), "{err}");
+        let _ = std::fs::remove_dir_all(dir2);
+
         // No key in the response: refused even with the switch.
         let (r, dir) = enrol_offered("prepinned-none", None, |c| {
             c.control_public = Some(ctrl_pub());
@@ -1566,6 +1587,7 @@ mod tests {
                 "--control-public",
                 "cd",
                 "--control-allow-unsigned-map",
+                "--control-require-signed-map",
             ]),
         )
         .unwrap();
@@ -1582,6 +1604,7 @@ mod tests {
         assert!(cli.insecure && cli.allow_exit);
         assert_eq!(cli.control_public.as_deref(), Some("cd"));
         assert!(cli.allow_unsigned_map);
+        assert!(cli.require_signed_map);
 
         let d =
             parse_cli_control("u".into(), &mut args(&["--accept-routes", "10.9.0.0/16"])).unwrap();
@@ -1594,6 +1617,7 @@ mod tests {
         assert!(!d.insecure && !d.allow_exit);
         assert_eq!(d.control_public, None);
         assert!(!d.allow_unsigned_map);
+        assert!(!d.require_signed_map);
         assert!(parse_cli_control("u".into(), &mut args(&["--ticket"])).is_err());
         assert!(parse_cli_control("u".into(), &mut args(&["--bogus"])).is_err());
     }
@@ -1666,6 +1690,19 @@ mod tests {
         let c = cli_config(&cli, &|_: &EnrollParams<'_>| Ok((response(None), None))).unwrap();
         assert_eq!(c.control_public, Some(ctrl_pub()));
         assert!(!c.control_allow_unsigned_map);
+        assert!(!c.control_require_signed_map);
+
+        let cli = CliControl {
+            url: "http://127.0.0.1:1".into(),
+            ticket: Some("t1".into()),
+            device: "yip9".into(),
+            listen: "0.0.0.0:51820".into(),
+            state: Some(dir.join("c.ctrl")),
+            require_signed_map: true,
+            ..CliControl::default()
+        };
+        let c = cli_config(&cli, &|_: &EnrollParams<'_>| Ok((response(None), None))).unwrap();
+        assert!(c.control_require_signed_map);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1723,6 +1760,7 @@ mod tests {
             mesh_id: "m1".into(),
             node_id: "n1".into(),
             pin: None,
+            require_signed: false,
         }
     }
 
@@ -2358,6 +2396,25 @@ mod tests {
         assert!(rec(&mut m, d(2, true, &["c"], &[])));
         assert_eq!(m.frames.len(), 1);
         assert_eq!(m.peers.keys().collect::<Vec<_>>(), vec!["c"]);
+    }
+
+    #[test]
+    fn with_require_signed_an_unpinned_node_does_not_load_its_saved_map() {
+        let dir = test_dir("netmap-require");
+        let m = sample_map();
+        let path = netmap_path(&dir.join("s"));
+        let seal = seal_for(7, "m1", "n1");
+        m.save(&path, &seal).unwrap();
+        let strict = NetmapTrust {
+            require_signed: true,
+            ..unpinned()
+        };
+        assert_eq!(
+            NetmapCache::read(&path, &seal, &strict),
+            Err(NetmapReject::Refused(Refusal::NoPin))
+        );
+        assert_eq!(NetmapCache::read(&path, &seal, &unpinned()), Ok(m));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
