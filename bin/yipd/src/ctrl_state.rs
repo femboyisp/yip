@@ -10,7 +10,8 @@
 //! - `<state>`: [`CtrlIdentity`] as JSON;
 //! - `<state>.cert`: the CA certificate in the `cert=` format, which
 //!   certificate renewal keeps up to date;
-//! - `<state>.netmap`: the controller's last network map ([`NetmapCache`]).
+//! - `<state>.netmap`: the controller's last network map ([`NetmapCache`]),
+//!   sealed to the node's static key, mesh and node id ([`NetmapSeal`]).
 
 use std::collections::BTreeMap;
 use std::io;
@@ -576,18 +577,169 @@ impl NetmapCache {
         }
     }
 
-    /// Reads a saved map; a missing or unreadable one is an empty map (the
-    /// controller sends everything again from rev 0).
-    pub fn load(path: &Path) -> Self {
-        std::fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    /// Reads a saved map. One that is missing, unreadable, unsealed, or not
+    /// sealed by this node for this mesh is an empty map (the controller
+    /// sends everything again from rev 0), and the next save replaces it.
+    /// Every case but a missing file is logged once.
+    pub fn load(path: &Path, seal: &NetmapSeal) -> Self {
+        Self::read(path, seal).unwrap_or_else(|why| {
+            if let Some(line) = why.message(path) {
+                eprintln!("{line}");
+            }
+            Self::default()
+        })
     }
 
-    pub fn save(&self, path: &Path) -> io::Result<()> {
+    /// Reads and opens a saved map, saying why one is not used.
+    pub fn read(path: &Path, seal: &NetmapSeal) -> Result<Self, NetmapReject> {
+        let file = std::fs::read(path).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => NetmapReject::Missing,
+            k => NetmapReject::Unreadable(k),
+        })?;
+        let json = seal.open(&file)?;
+        serde_json::from_slice(&json).map_err(|_| NetmapReject::BadContents)
+    }
+
+    /// Saves the map sealed (mode 0600, atomically).
+    pub fn save(&self, path: &Path, seal: &NetmapSeal) -> io::Result<()> {
         let json = serde_json::to_vec(self).map_err(io::Error::other)?;
-        crate::peer_manager::write_private_atomic(path, &json)
+        crate::peer_manager::write_private_atomic(path, &seal.seal(&json)?)
+    }
+}
+
+/// The saved map's file and the key it is sealed under (#371).
+#[derive(Debug)]
+pub struct NetmapFile {
+    pub path: PathBuf,
+    pub seal: NetmapSeal,
+}
+
+const NETMAP_MAGIC: &[u8; 8] = b"YIPNMC1\0";
+const NETMAP_NONCE_LEN: usize = 12;
+const NETMAP_TAG_LEN: usize = 16;
+const NETMAP_KEY_INFO: &[u8] = b"yipd netmap cache v1";
+
+/// Seals the saved network map to one node of one mesh (#371), so a map
+/// written or edited by anyone without the node's static key, or copied
+/// from another node or mesh, is not used.
+///
+/// File: `"YIPNMC1\0"`, a random 12-byte nonce, then the map's JSON under
+/// ChaCha20-Poly1305. The key is HKDF-SHA256 (empty salt, info
+/// `"yipd netmap cache v1"`) of the node's X25519 private key; the AAD is
+/// the magic, then the mesh id and the node id, each after its length as a
+/// big-endian `u32`. The key stays inside `ring`: it is never logged or
+/// saved.
+pub struct NetmapSeal {
+    key: ring::aead::LessSafeKey,
+    aad: Vec<u8>,
+}
+
+impl std::fmt::Debug for NetmapSeal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NetmapSeal(..)")
+    }
+}
+
+/// Why a saved map was not used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetmapReject {
+    Missing,
+    Unreadable(io::ErrorKind),
+    Legacy,
+    BadMagic,
+    TooShort,
+    AuthFailed,
+    BadContents,
+}
+
+impl NetmapReject {
+    /// The line logged for a map that is not used (`None`: say nothing).
+    /// It names the file and the class of failure, never its contents.
+    pub fn message(&self, path: &Path) -> Option<String> {
+        let class = match self {
+            Self::Missing => return None,
+            Self::Legacy => {
+                return Some(format!(
+                    "yipd: note: {}: ignoring an unsealed network map from an older \
+                     yipd; the controller sends a fresh one",
+                    path.display()
+                ))
+            }
+            Self::Unreadable(k) => format!("unreadable: {k}"),
+            Self::BadMagic => "bad magic".into(),
+            Self::TooShort => "too short".into(),
+            Self::AuthFailed => "failed authentication".into(),
+            Self::BadContents => "not a network map".into(),
+        };
+        Some(format!(
+            "yipd: warning: {}: saved network map rejected ({class}); starting without it",
+            path.display()
+        ))
+    }
+}
+
+impl NetmapSeal {
+    pub fn new(local_private: &[u8; 32], mesh_id: &str, node_id: &str) -> Self {
+        use ring::{aead, hkdf};
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(local_private);
+        let okm = prk
+            .expand(&[NETMAP_KEY_INFO], &aead::CHACHA20_POLY1305)
+            .expect("a 32-byte key is a valid HKDF-SHA256 output length");
+        let mut aad = NETMAP_MAGIC.to_vec();
+        for id in [mesh_id, node_id] {
+            aad.extend_from_slice(&(id.len() as u32).to_be_bytes());
+            aad.extend_from_slice(id.as_bytes());
+        }
+        Self {
+            key: aead::LessSafeKey::new(aead::UnboundKey::from(okm)),
+            aad,
+        }
+    }
+
+    /// Seals `plain` under a fresh random nonce.
+    pub fn seal(&self, plain: &[u8]) -> io::Result<Vec<u8>> {
+        let mut nonce = [0u8; NETMAP_NONCE_LEN];
+        getrandom::fill(&mut nonce).map_err(|e| io::Error::other(format!("os rng: {e}")))?;
+        Ok(self.seal_with_nonce(plain, nonce))
+    }
+
+    fn seal_with_nonce(&self, plain: &[u8], nonce: [u8; NETMAP_NONCE_LEN]) -> Vec<u8> {
+        use ring::aead::{Aad, Nonce};
+        let mut out = NETMAP_MAGIC.to_vec();
+        out.extend_from_slice(&nonce);
+        let mut body = plain.to_vec();
+        self.key
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(&self.aad),
+                &mut body,
+            )
+            .expect("a network map is far below ChaCha20-Poly1305's length limit");
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// Opens a sealed file, or says why it is not one of this node's.
+    pub fn open(&self, file: &[u8]) -> Result<Vec<u8>, NetmapReject> {
+        use ring::aead::{Aad, Nonce};
+        let Some(rest) = file.strip_prefix(NETMAP_MAGIC) else {
+            return Err(if serde_json::from_slice::<NetmapCache>(file).is_ok() {
+                NetmapReject::Legacy
+            } else {
+                NetmapReject::BadMagic
+            });
+        };
+        if rest.len() < NETMAP_NONCE_LEN + NETMAP_TAG_LEN {
+            return Err(NetmapReject::TooShort);
+        }
+        let (nonce, sealed) = rest.split_at(NETMAP_NONCE_LEN);
+        let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| NetmapReject::TooShort)?;
+        let mut body = sealed.to_vec();
+        let plain = self
+            .key
+            .open_in_place(nonce, Aad::from(&self.aad), &mut body)
+            .map_err(|_| NetmapReject::AuthFailed)?;
+        Ok(plain.to_vec())
     }
 }
 
@@ -1034,8 +1186,9 @@ mod tests {
         assert_eq!(m.rev, 6, "keepalives change nothing");
 
         let path = netmap_path(&dir.join("s"));
-        m.save(&path).unwrap();
-        let back = NetmapCache::load(&path);
+        let seal = seal_for(7, "m1", "n1");
+        m.save(&path, &seal).unwrap();
+        let back = NetmapCache::load(&path, &seal);
         assert_eq!(back, m);
         let snap = back.as_snapshot();
         assert!(snap.full_snapshot);
@@ -1051,7 +1204,258 @@ mod tests {
         assert_eq!(m.rev, 3, "an older increment never lowers it");
 
         std::fs::write(&path, b"junk").unwrap();
-        assert_eq!(NetmapCache::load(&path), NetmapCache::default());
+        assert_eq!(NetmapCache::load(&path, &seal), NetmapCache::default());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ── #371: the saved map is sealed to the node ──────────────────────
+
+    fn seal_for(key: u8, mesh: &str, node: &str) -> NetmapSeal {
+        NetmapSeal::new(&[key; 32], mesh, node)
+    }
+
+    fn sample_map() -> NetmapCache {
+        let mut m = NetmapCache::default();
+        m.merge(&d(4, true, &["a", "b"], &[]));
+        m.self_ipv4 = Some("10.55.0.7/16".into());
+        m
+    }
+
+    /// A sealed file of `sample_map()` under `seal_for(7, "m1", "n1")`.
+    fn sealed_sample(dir: &Path) -> (PathBuf, Vec<u8>) {
+        let path = netmap_path(&dir.join("s"));
+        sample_map().save(&path, &seal_for(7, "m1", "n1")).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    }
+
+    fn read_bytes(
+        dir: &Path,
+        bytes: &[u8],
+        seal: &NetmapSeal,
+    ) -> Result<NetmapCache, NetmapReject> {
+        let path = dir.join("probe.netmap");
+        std::fs::write(&path, bytes).unwrap();
+        let r = NetmapCache::read(&path, seal);
+        if r.is_err() {
+            assert_eq!(
+                NetmapCache::load(&path, seal),
+                NetmapCache::default(),
+                "a rejected map is an empty one"
+            );
+        }
+        r
+    }
+
+    #[test]
+    fn a_sealed_map_round_trips_and_hides_its_contents() {
+        let dir = test_dir("seal-rt");
+        let (path, bytes) = sealed_sample(&dir);
+        let seal = seal_for(7, "m1", "n1");
+        assert_eq!(NetmapCache::read(&path, &seal), Ok(sample_map()));
+        assert_eq!(NetmapCache::load(&path, &seal), sample_map());
+        assert_eq!(&bytes[..8], b"YIPNMC1\0");
+        let json = serde_json::to_vec(&sample_map()).unwrap();
+        // magic + nonce + ciphertext of the JSON + tag
+        assert_eq!(bytes.len(), 8 + 12 + json.len() + 16);
+        assert!(
+            !bytes.windows(6).any(|w| w == b"10.55." || w == b"\"rev\":"),
+            "no plaintext on disk"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_seal_matches_an_independent_implementation() {
+        // Python `cryptography`: HKDF-SHA256(ikm=[7;32], salt="", info=
+        // "yipd netmap cache v1") -> ChaCha20-Poly1305, nonce [9;12], AAD
+        // magic || be32(len) mesh || be32(len) node.
+        let want = "5949504e4d4331000909090909090909090909090f9a90f097100ce94873d3a0\
+                    2adf7d0aa6e2662a994b432689dd946900e200a8264bbd93";
+        let seal = seal_for(7, "m1", "n1");
+        let plain = br#"{"rev":1,"peers":{}}"#;
+        let got = seal.seal_with_nonce(plain, [9; 12]);
+        assert_eq!(hex_encode(&got), want);
+        assert_eq!(seal.open(&got).as_deref(), Ok(&plain[..]));
+    }
+
+    #[test]
+    fn every_save_uses_a_fresh_nonce() {
+        let seal = seal_for(7, "m1", "n1");
+        let a = seal.seal(b"same").unwrap();
+        let b = seal.seal(b"same").unwrap();
+        assert_ne!(a[8..20], b[8..20]);
+        assert_eq!(seal.open(&a).as_deref(), Ok(&b"same"[..]));
+        assert_eq!(seal.open(&b).as_deref(), Ok(&b"same"[..]));
+    }
+
+    #[test]
+    fn a_flipped_byte_anywhere_is_rejected() {
+        let dir = test_dir("seal-flip");
+        let (_, good) = sealed_sample(&dir);
+        let seal = seal_for(7, "m1", "n1");
+        let n = good.len();
+        // magic, nonce, ciphertext, tag
+        for (at, want) in [
+            (0, NetmapReject::BadMagic),
+            (7, NetmapReject::BadMagic),
+            (8, NetmapReject::AuthFailed),
+            (19, NetmapReject::AuthFailed),
+            (20, NetmapReject::AuthFailed),
+            (n - 17, NetmapReject::AuthFailed),
+            (n - 16, NetmapReject::AuthFailed),
+            (n - 1, NetmapReject::AuthFailed),
+        ] {
+            let mut bad = good.clone();
+            bad[at] ^= 0x01;
+            assert_eq!(read_bytes(&dir, &bad, &seal), Err(want), "byte {at}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_truncated_map_is_rejected() {
+        let dir = test_dir("seal-trunc");
+        let (_, good) = sealed_sample(&dir);
+        let seal = seal_for(7, "m1", "n1");
+        for (len, want) in [
+            (0, NetmapReject::BadMagic),
+            (4, NetmapReject::BadMagic),
+            (8, NetmapReject::TooShort),
+            (35, NetmapReject::TooShort),
+            (36, NetmapReject::AuthFailed),
+            (good.len() - 1, NetmapReject::AuthFailed),
+        ] {
+            assert_eq!(
+                read_bytes(&dir, &good[..len], &seal),
+                Err(want),
+                "{len} bytes"
+            );
+        }
+        // The shortest sealed file (empty plaintext) is 36 bytes and opens.
+        let empty = seal.seal(b"").unwrap();
+        assert_eq!(empty.len(), 36);
+        assert_eq!(seal.open(&empty), Ok(Vec::new()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_map_sealed_for_another_node_or_mesh_is_rejected() {
+        let dir = test_dir("seal-other");
+        let (_, good) = sealed_sample(&dir);
+        for other in [
+            seal_for(8, "m1", "n1"),
+            seal_for(7, "m2", "n1"),
+            seal_for(7, "m1", "n2"),
+            seal_for(7, "n1", "m1"),
+        ] {
+            assert_eq!(
+                read_bytes(&dir, &good, &other),
+                Err(NetmapReject::AuthFailed),
+                "{other:?}"
+            );
+        }
+        // The ids are length-prefixed: moving a byte from one to the other
+        // is a different binding.
+        let ab_c = seal_for(7, "ab", "c").seal(b"x").unwrap();
+        assert_eq!(
+            seal_for(7, "a", "bc").open(&ab_c),
+            Err(NetmapReject::AuthFailed)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_unsealed_map_from_an_older_yipd_is_ignored() {
+        let dir = test_dir("seal-legacy");
+        let seal = seal_for(7, "m1", "n1");
+        let legacy = serde_json::to_vec(&sample_map()).unwrap();
+        assert_eq!(read_bytes(&dir, &legacy, &seal), Err(NetmapReject::Legacy));
+        assert_eq!(
+            read_bytes(&dir, b"junk", &seal),
+            Err(NetmapReject::BadMagic)
+        );
+        assert_eq!(
+            read_bytes(&dir, b"{\"not\":\"a map\"}", &seal),
+            Err(NetmapReject::BadMagic)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_authentic_file_that_is_not_a_map_is_rejected() {
+        let dir = test_dir("seal-contents");
+        let seal = seal_for(7, "m1", "n1");
+        let sealed = seal.seal(b"not json").unwrap();
+        assert_eq!(
+            read_bytes(&dir, &sealed, &seal),
+            Err(NetmapReject::BadContents)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_missing_map_is_empty_and_an_unreadable_one_is_rejected() {
+        let dir = test_dir("seal-missing");
+        let seal = seal_for(7, "m1", "n1");
+        let path = dir.join("none.netmap");
+        assert_eq!(NetmapCache::read(&path, &seal), Err(NetmapReject::Missing));
+        assert_eq!(NetmapCache::load(&path, &seal), NetmapCache::default());
+        // A directory where the file should be.
+        assert!(matches!(
+            NetmapCache::read(&dir, &seal),
+            Err(NetmapReject::Unreadable(k)) if k != io::ErrorKind::NotFound
+        ));
+        assert_eq!(NetmapCache::load(&dir, &seal), NetmapCache::default());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn each_rejection_is_logged_once_by_class_and_path_and_a_missing_map_is_not() {
+        let p = Path::new("/var/lib/yip/n.ctrl.netmap");
+        assert_eq!(NetmapReject::Missing.message(p), None);
+        let warn = |class: &str| {
+            Some(format!(
+                "yipd: warning: /var/lib/yip/n.ctrl.netmap: saved network map rejected \
+                 ({class}); starting without it"
+            ))
+        };
+        assert_eq!(NetmapReject::BadMagic.message(p), warn("bad magic"));
+        assert_eq!(NetmapReject::TooShort.message(p), warn("too short"));
+        assert_eq!(
+            NetmapReject::AuthFailed.message(p),
+            warn("failed authentication")
+        );
+        assert_eq!(
+            NetmapReject::BadContents.message(p),
+            warn("not a network map")
+        );
+        assert_eq!(
+            NetmapReject::Unreadable(io::ErrorKind::PermissionDenied).message(p),
+            warn("unreadable: permission denied")
+        );
+        assert_eq!(
+            NetmapReject::Legacy.message(p),
+            Some(
+                "yipd: note: /var/lib/yip/n.ctrl.netmap: ignoring an unsealed network map \
+                 from an older yipd; the controller sends a fresh one"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_saved_map_is_private_and_a_save_replaces_a_rejected_one() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = test_dir("seal-mode");
+        let seal = seal_for(7, "m1", "n1");
+        let path = dir.join("m.netmap");
+        std::fs::write(&path, b"{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        sample_map().save(&path, &seal).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(NetmapCache::read(&path, &seal), Ok(sample_map()));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
