@@ -626,13 +626,7 @@ impl CacheSaver {
             return None;
         }
         let list = self.cache.relays.clone()?;
-        let names_a_host = list.iter().any(|e| {
-            matches!(
-                crate::config::parse_rendezvous(&e.uri),
-                Ok(crate::config::Rendezvous::HostUdp { .. })
-            )
-        });
-        if !names_a_host {
+        if !list.iter().any(|e| crate::ctrl_state::names_a_host(&e.uri)) {
             return None;
         }
         self.last_resolve = Some(now);
@@ -642,7 +636,9 @@ impl CacheSaver {
             if d.relays.is_none() {
                 // Refused once resolved (it names this node, or a relay
                 // twice): drop it for the relays in use, so it is neither
-                // resolved nor warned about again.
+                // resolved nor warned about again while yipd runs (a
+                // restart, which trusts only a list a frame carried, goes
+                // back to the frames' list).
                 self.cache.relays = self.cache.relay_addrs.clone();
                 self.dirty = true;
             }
@@ -1969,6 +1965,28 @@ mod tests {
         let first = client.poll_deltas().into_iter().next().expect("snapshot");
         assert_eq!(first.relays, None);
         drop(client);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ctrl_a_start_never_uses_saved_addresses_no_frame_vouches_for() {
+        let dir = crate::ctrl_state::test_dir("ctrl-fabricated-addrs");
+        let path = dir.join("n.netmap");
+        let good = vec![rep("r1", "198.51.100.3:7000")];
+        let made_up = vec![rep("r1", "203.0.113.66:7000")];
+        let mut cache = crate::ctrl_state::NetmapCache::default();
+        let mut d = delta(9, true);
+        d.relays = Some(good.clone());
+        cache.record("x", unsigned(d));
+        cache.relay_addrs = Some(made_up.clone());
+        cache.save(&path, &offline_seal()).unwrap();
+        let back = crate::ctrl_state::NetmapCache::load(&path, &offline_seal(), &unpinned());
+        assert_eq!(cached_relays(&back, None, &[]), Some(good));
+        // Nor a list in use that only vouches for itself.
+        cache.relays = Some(made_up.clone());
+        cache.save(&path, &offline_seal()).unwrap();
+        let back = crate::ctrl_state::NetmapCache::load(&path, &offline_seal(), &unpinned());
+        assert_ne!(cached_relays(&back, None, &[]), Some(made_up));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -664,7 +664,8 @@ pub const MAX_LOG_BYTES: usize = 32 << 20;
 /// when loaded, and the node's own view of the relay list: the list in use
 /// (`relays`: a refused list is kept in its frame, as signed, but never
 /// used) and its resolution. Both are the node's own data, under the seal
-/// like the frames.
+/// like the frames, and each is used only if the frames vouch for it (see
+/// [`NetmapCache::read`]).
 #[derive(Serialize)]
 struct NetmapLogOut<'a> {
     frames: &'a [CachedFrame],
@@ -865,20 +866,26 @@ impl NetmapCache {
         })?;
         let mut m = Self::replay(log.frames, trust)?;
         // The relay list in use, not one a later frame sent and the node
-        // refused: only a list a verified frame carried, or the resolved
-        // list in use (a hostname list refused once resolved is dropped for
-        // it). Any other is ignored, and the frames' own list stands.
+        // refused: only a list a verified frame carried. Any other is
+        // ignored, and the frames' own list stands, with no addresses: the
+        // node resolves it afresh or waits for the controller. Its resolved
+        // copy is kept only beside a list so carried, and for a list naming
+        // no host (which resolves to itself) only if it is that list.
         let carried = |l: &Vec<RelayEndpoint>| {
             m.frames
                 .iter()
                 .any(|cf| cf.frame.delta.relays.as_ref() == Some(l))
-                || (!m.frames.is_empty() && log.relay_addrs.as_ref() == Some(l))
         };
         match log.relays {
             Some(l) if !carried(&l) => {}
-            relays => m.relays = relays,
+            Some(l) => {
+                m.relay_addrs = log
+                    .relay_addrs
+                    .filter(|a| a == &l || l.iter().any(|e| names_a_host(&e.uri)));
+                m.relays = Some(l);
+            }
+            None => m.relays = None,
         }
-        m.relay_addrs = log.relay_addrs;
         Ok(m)
     }
 
@@ -886,6 +893,15 @@ impl NetmapCache {
     pub fn save(&self, path: &Path, seal: &NetmapSeal) -> io::Result<()> {
         crate::peer_manager::write_private_atomic(path, &seal.seal(&self.to_json()?)?)
     }
+}
+
+/// Whether a relay entry names a host to resolve (a UDP `host:port`), not
+/// an address the entry already is.
+pub(crate) fn names_a_host(uri: &str) -> bool {
+    matches!(
+        crate::config::parse_rendezvous(uri),
+        Ok(crate::config::Rendezvous::HostUdp { .. })
+    )
 }
 
 /// Serialises `value` as JSON into one buffer, wiped when dropped, that
@@ -2320,6 +2336,128 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    fn relay(id: &str, uri: &str) -> RelayEndpoint {
+        RelayEndpoint {
+            id: id.into(),
+            uri: uri.into(),
+        }
+    }
+
+    /// A snapshot signed by key 1 carrying `carried`, saved with `saved`
+    /// and `addrs` as the relay list in use and its resolution (by someone
+    /// holding the seal key), then read back under key 1.
+    fn relays_read_back(
+        tag: &str,
+        carried: Option<Vec<RelayEndpoint>>,
+        saved: Option<Vec<RelayEndpoint>>,
+        addrs: Option<Vec<RelayEndpoint>>,
+    ) -> NetmapCache {
+        let dir = test_dir(tag);
+        let mut snap = d(4, true, &["a"], &[]);
+        snap.relays = carried;
+        let mut m = NetmapCache::default();
+        rec_signed(
+            &mut m,
+            "s1",
+            signed(&key(1), ("m1", "n1", "s1"), 0, 2, snap),
+        );
+        m.relays = saved;
+        m.relay_addrs = addrs;
+        let path = dir.join("relays.netmap");
+        let seal = seal_for(7, "m1", "n1");
+        m.save(&path, &seal).unwrap();
+        let back = NetmapCache::read(&path, &seal, &pinned(1)).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        back
+    }
+
+    #[test]
+    fn saved_relay_addresses_no_signed_list_vouches_for_are_dropped() {
+        let good = vec![relay("r1", "198.51.100.1:7000")];
+        let made_up = vec![relay("r1", "203.0.113.66:7000")];
+        // Beside a signed list of addresses: they must be that list.
+        let m = relays_read_back(
+            "relays-fabricated",
+            Some(good.clone()),
+            Some(good.clone()),
+            Some(made_up.clone()),
+        );
+        assert_eq!(m.relays, Some(good.clone()));
+        assert_eq!(m.relay_addrs, None);
+        // One more relay than was signed.
+        let mut more = good.clone();
+        more.push(relay("r2", "203.0.113.67:7000"));
+        let m = relays_read_back(
+            "relays-extra",
+            Some(good.clone()),
+            Some(good.clone()),
+            Some(more),
+        );
+        assert_eq!(m.relay_addrs, None);
+        // With no list signed at all.
+        let m = relays_read_back("relays-none-signed", None, None, Some(made_up.clone()));
+        assert_eq!((m.relays, m.relay_addrs), (None, None));
+    }
+
+    #[test]
+    fn a_saved_relay_list_vouches_for_nothing_by_itself() {
+        let made_up = vec![relay("r1", "203.0.113.66:7000")];
+        // The list in use and its addresses agree, but no frame sent them.
+        let m = relays_read_back(
+            "relays-self-vouched",
+            None,
+            Some(made_up.clone()),
+            Some(made_up.clone()),
+        );
+        assert_eq!((m.relays, m.relay_addrs), (None, None));
+        // The frames' own list stands, without addresses.
+        let signed_list = vec![relay("r1", "198.51.100.1:7000")];
+        let m = relays_read_back(
+            "relays-self-vouched-signed",
+            Some(signed_list.clone()),
+            Some(made_up.clone()),
+            Some(made_up),
+        );
+        assert_eq!((m.relays, m.relay_addrs), (Some(signed_list), None));
+    }
+
+    #[test]
+    fn a_signed_relay_list_keeps_its_resolution() {
+        let good = vec![relay("r1", "198.51.100.1:7000")];
+        let m = relays_read_back(
+            "relays-matching",
+            Some(good.clone()),
+            Some(good.clone()),
+            Some(good.clone()),
+        );
+        assert_eq!((m.relays, m.relay_addrs), (Some(good.clone()), Some(good)));
+        // A list naming a host keeps its resolution: it cannot be checked
+        // without DNS.
+        let named = vec![
+            relay("r1", "198.51.100.1:7000"),
+            relay("r2", "relay.example:7000"),
+        ];
+        let addrs = vec![
+            relay("r1", "198.51.100.1:7000"),
+            relay("r2", "198.51.100.9:7000"),
+        ];
+        let m = relays_read_back(
+            "relays-named",
+            Some(named.clone()),
+            Some(named.clone()),
+            Some(addrs.clone()),
+        );
+        assert_eq!((m.relays, m.relay_addrs), (Some(named), Some(addrs)));
+        // No list in use (every signed one was refused): no addresses.
+        let m = relays_read_back(
+            "relays-refused",
+            Some(vec![relay("r1", "198.51.100.1:7000")]),
+            None,
+            Some(vec![relay("r1", "198.51.100.1:7000")]),
+        );
+        assert_eq!((m.relays, m.relay_addrs), (None, None));
+    }
+
     #[test]
     fn a_saved_map_under_another_key_is_refused() {
         let dir = test_dir("netmap-other-key");
@@ -2456,14 +2594,20 @@ mod tests {
         rec(&mut m, d(5, false, &["b"], &[]));
         m.relay_addrs = Some(resolved.clone());
 
-        // A list a frame carried is used (the last good one after a refusal).
-        assert_eq!(read(&m).relays, Some(good.clone()));
-        // So is the resolved list in use (a hostname list refused once
-        // resolved is dropped for it).
+        // A list a frame carried is used (the last good one after a
+        // refusal), with its resolution.
+        let back = read(&m);
+        assert_eq!(back.relays, Some(good.clone()));
+        assert_eq!(back.relay_addrs, Some(resolved.clone()));
+        // The resolved list in use vouches for nothing by itself (a
+        // hostname list refused once resolved is dropped for it until a
+        // restart): the frames' own list is used, resolved afresh.
         m.relays = Some(resolved.clone());
-        assert_eq!(read(&m).relays, Some(resolved.clone()));
+        let back = read(&m);
+        assert_eq!(back.relays, Some(good.clone()));
+        assert_eq!(back.relay_addrs, None);
         // A list no frame carried (written by whoever holds the seal key)
-        // is not: the frames' own list is used.
+        // is not used either.
         m.relays = Some(vec![ep("evil", "203.0.113.66:7000")]);
         assert_eq!(read(&m).relays, Some(good.clone()));
         // No list is fine.
