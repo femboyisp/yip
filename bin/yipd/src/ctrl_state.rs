@@ -1280,6 +1280,12 @@ mod tests {
     }
 
     #[test]
+    fn a_seal_debugs_without_its_key() {
+        let seal = seal_for(7, "m1", "n1");
+        assert_eq!(format!("{seal:?}"), "NetmapSeal(..)");
+    }
+
+    #[test]
     fn every_save_uses_a_fresh_nonce() {
         let seal = seal_for(7, "m1", "n1");
         let a = seal.seal(b"same").unwrap();
