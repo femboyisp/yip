@@ -139,6 +139,7 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
         Advertise {
             endpoint: Some("127.0.0.1:41001".into()),
             listen_port: None,
+            listen_addr: None,
         },
         None,
     )

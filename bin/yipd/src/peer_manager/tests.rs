@@ -6862,7 +6862,7 @@ fn obf_wraps_rendezvous_traffic_to_and_from_either_relay() {
 }
 
 #[test]
-fn replacing_the_relays_remaps_found_bits_by_relay_id() {
+fn replacing_the_relays_remaps_found_bits_by_relay_address() {
     let (mut pm, node) = relayed_peer_on_two_relays();
     let s3: SocketAddr = "203.0.113.3:51821".parse().unwrap();
     let primary_id = mock_server().to_string();
@@ -6880,7 +6880,7 @@ fn replacing_the_relays_remaps_found_bits_by_relay_id() {
     ]);
     assert_eq!(
         pm.peers[0].relay_track.found, 0b01,
-        "bit follows the relay's id"
+        "bit follows the relay's address"
     );
     assert_eq!(
         pm.relay_wrap(0, vec![1]).map(|d| d.dst),
@@ -6890,12 +6890,17 @@ fn replacing_the_relays_remaps_found_bits_by_relay_id() {
     assert!(!pm.is_shard0_control_datagram(mock_server(), &[0xFF]));
 
     // A relay that keeps its id but moves is new: its bit is dropped.
+    let s4: SocketAddr = "203.0.113.4:51821".parse().unwrap();
     pm.peers[0].relay_track.found = 0b11;
     pm.replace_relays(vec![
-        ("secondary".to_string(), mock(s3)),
+        ("secondary".to_string(), mock(s4)),
         ("third".to_string(), mock(s3)),
     ]);
     assert_eq!(pm.peers[0].relay_track.found, 0b10);
+    // A relay renamed at the same address is the same relay (#455).
+    pm.replace_relays(vec![("renamed".to_string(), mock(s3))]);
+    assert_eq!(pm.peers[0].relay_track.found, 0b01, "bit kept");
+    assert_eq!(pm.relay_status()[0].id, "renamed");
 
     // A dropped relay's bit goes; found nowhere falls back to slot 0.
     pm.replace_relays(vec![(primary_id, mock(mock_server()))]);
@@ -7119,6 +7124,90 @@ fn genuine_relayed(pm_b: &mut PeerManager, node_b: NodeId, now_ms: u64) -> Vec<u
         src: node_b,
         payload,
     })
+}
+
+/// A genuine encrypted control frame from `pm_b` to its peer (inner type
+/// `inner`), unwrapped: what `pm_b` would send on a direct path.
+fn genuine_control(pm_b: &mut PeerManager, inner: u8) -> Vec<u8> {
+    let est = pm_b.peers[0]
+        .state
+        .as_established_mut()
+        .expect("pm_b is established");
+    let nonce = est.ctrl_send_nonce();
+    est.set_ctrl_send_nonce(nonce + 1);
+    est.ctrl_codec().seal(nonce, inner, b"x", OBF_MTU_BUDGET)
+}
+
+/// [`genuine_control`] as a relay delivers it.
+fn genuine_relayed_control(pm_b: &mut PeerManager, node_b: NodeId, inner: u8) -> Vec<u8> {
+    rdv_bytes(&yip_rendezvous::Message::RelayDeliver {
+        src: node_b,
+        payload: genuine_control(pm_b, inner),
+    })
+}
+
+/// A control frame "from" `node_b` that does not open.
+fn forged_relayed_control(node_b: NodeId) -> Vec<u8> {
+    let mut payload = vec![PacketType::EncryptedControl as u8];
+    payload.extend_from_slice(&[0x5A; 80]);
+    rdv_bytes(&yip_rendezvous::Message::RelayDeliver {
+        src: node_b,
+        payload,
+    })
+}
+
+#[test]
+fn an_authenticated_relayed_control_frame_credits_its_relay() {
+    let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
+    let dst = |pm: &mut PeerManager| pm.relay_wrap(0, vec![1]).map(|d| d.dst);
+    assert_eq!(dst(&mut pm), Some(mock_server()));
+    // A forged control frame through the secondary credits nothing.
+    let _ = pm.on_udp(mock_server2(), &forged_relayed_control(node), 5);
+    assert_eq!(dst(&mut pm), Some(mock_server()), "forgery: no switch");
+    // A genuine one does, whatever its inner type (not only gossip).
+    let dg = genuine_relayed_control(&mut pm_b, node, 0x7E);
+    let _ = pm.on_udp(mock_server2(), &dg, 10);
+    assert_eq!(
+        dst(&mut pm),
+        Some(mock_server2()),
+        "egress follows the relay that delivered the control frame"
+    );
+    let dg = genuine_relayed_control(&mut pm_b, node, crate::control_codec::INNER_TYPE_GOSSIP);
+    let _ = pm.on_udp(mock_server(), &dg, 20);
+    assert_eq!(dst(&mut pm), Some(mock_server()), "gossip credits too");
+}
+
+#[test]
+fn an_idle_peers_control_frames_keep_its_found_bit() {
+    let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
+    // Only control frames arrive, through the secondary, every 30 s: the
+    // secondary's bit never ages out (the primary's, unconfirmed, does).
+    let mut t = 0;
+    while t <= 3 * super::relay::REG_TTL_MS {
+        let dg = genuine_relayed_control(&mut pm_b, node, 0x7E);
+        let _ = pm.on_udp(mock_server2(), &dg, t);
+        pm.peers[0].relay_track.age(t + 1);
+        assert_ne!(pm.peers[0].relay_track.found & 0b10, 0, "at {t} ms");
+        t += 30_000;
+    }
+    assert_eq!(pm.peers[0].relay_track.found, 0b10);
+}
+
+#[test]
+fn a_direct_control_frame_after_a_forged_relayed_one_credits_no_relay() {
+    let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
+    let ep_b: SocketAddr = "10.0.0.2:2000".parse().unwrap();
+    assert_eq!(pm.peers[0].endpoint, Some(ep_b));
+    // A forged frame leaves the secondary as the delivering relay...
+    let _ = pm.on_udp(mock_server2(), &forged_relayed_control(node), 5);
+    // ...and a genuine frame then arrives directly: no relay delivered it.
+    let dg = genuine_control(&mut pm_b, 0x7E);
+    let _ = pm.on_udp(ep_b, &dg, 10);
+    assert_eq!(
+        pm.relay_wrap(0, vec![1]).map(|d| d.dst),
+        Some(mock_server()),
+        "the secondary is not credited"
+    );
 }
 
 #[test]
@@ -7616,4 +7705,389 @@ fn reload_adopts_a_config_path_only_when_it_has_none() {
     pm.reload_config(None).unwrap();
     assert_eq!(pm.config_path(), Some(a.as_path()));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// ── relay peer pass cadence (#455) ────────────────────────────────────
+
+#[test]
+fn the_relay_peer_pass_runs_every_250_ms_not_every_tick() {
+    assert_eq!(RELAY_PEER_PASS_MS, 250);
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    // Both found bits were confirmed at 0; nobody confirms them again.
+    let _ = pm.tick(59_900);
+    assert_eq!(pm.peers[0].relay_track.found, 0b11, "within the TTL");
+    // Past the TTL, but the next pass is not due until 59_900 + 250.
+    let _ = pm.tick(60_100);
+    let _ = pm.tick(60_149);
+    assert_eq!(
+        pm.peers[0].relay_track.found, 0b11,
+        "no pass between two passes"
+    );
+    let _ = pm.tick(60_150);
+    assert_eq!(pm.peers[0].relay_track.found, 0, "the pass at +250 ms ages");
+}
+
+#[test]
+fn the_first_tick_runs_the_relay_peer_pass() {
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    pm.peers[0].relay_track.found = 0b10;
+    let _ = pm.tick(5);
+    assert_eq!(pm.relay_carrying, 0b10, "carrying computed at once");
+}
+
+#[test]
+fn the_carrying_mask_names_the_slots_relayed_peers_use() {
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    assert_eq!(pm.relay_carrying_mask(0), 0b01, "both found: the primary");
+    pm.peers[0].relay_track.found = 0b10;
+    assert_eq!(pm.relay_carrying_mask(0), 0b10);
+    // A peer that is not relayed carries nothing.
+    pm.peers[0].relay = false;
+    assert_eq!(pm.relay_carrying_mask(0), 0);
+    // Computing the mask announces nothing, even on shard 0 of many.
+    pm.peers[0].relay = true;
+    pm.set_num_shards(2);
+    pm.set_shard_id(0);
+    let _ = pm.relay_carrying_mask(0);
+    assert_eq!(pm.drain_shard_msgs().count(), 0);
+    assert_eq!(pm.peers[0].relay_track.via, None);
+}
+
+#[test]
+fn announcing_tells_workers_each_changed_relay_once() {
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    let vias = |pm: &mut PeerManager| -> Vec<SocketAddr> {
+        pm.drain_shard_msgs()
+            .filter_map(|m| match m {
+                ShardMsg::RelayVia { addr, .. } => Some(addr),
+                _ => None,
+            })
+            .collect()
+    };
+    // A single-shard node announces nothing.
+    pm.announce_relay_vias();
+    assert!(vias(&mut pm).is_empty());
+    pm.set_num_shards(2);
+    // A worker shard announces nothing either.
+    pm.set_shard_id(1);
+    pm.announce_relay_vias();
+    assert!(vias(&mut pm).is_empty());
+    pm.set_shard_id(0);
+    pm.announce_relay_vias();
+    assert_eq!(vias(&mut pm), vec![mock_server()]);
+    pm.announce_relay_vias();
+    assert!(vias(&mut pm).is_empty(), "unchanged: not again");
+    pm.peers[0].relay_track.found = 0b10;
+    pm.announce_relay_vias();
+    assert_eq!(vias(&mut pm), vec![mock_server2()]);
+    // Not established: not announced.
+    pm.peers[0].relay_track.found = 0b01;
+    pm.peers[0].state = PeerSessionState::Idle;
+    pm.announce_relay_vias();
+    assert!(vias(&mut pm).is_empty());
+}
+
+#[test]
+fn a_relay_replace_reruns_the_pass_on_the_next_tick() {
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    pm.set_num_shards(2);
+    pm.set_shard_id(0);
+    let _ = pm.tick(0);
+    let _ = pm.drain_shard_msgs().count();
+    assert_eq!(pm.relay_carrying, 0b01);
+    // The primary leaves: the secondary is now slot 0.
+    pm.replace_relays(vec![(
+        mock_server2().to_string(),
+        Box::new(MockRdv {
+            server: mock_server2(),
+            sent: SentLog::default(),
+        }),
+    )]);
+    let _ = pm.drain_shard_msgs().count();
+    let _ = pm.tick(1);
+    assert_eq!(pm.relay_carrying, 0b01, "recomputed over the new slots");
+    let vias: Vec<SocketAddr> = pm
+        .drain_shard_msgs()
+        .filter_map(|m| match m {
+            ShardMsg::RelayVia { addr, .. } => Some(addr),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(vias, vec![mock_server2()], "re-announced 1 ms later");
+}
+
+#[test]
+fn relookups_still_run_after_the_idle_lookup_loop() {
+    let (mut pm, node) = relayed_peer_on_two_relays();
+    pm.relays.set_rng(Box::new(|| 0));
+    let both = [mock_server(), mock_server2()];
+    // The first pass schedules the relayed peer's re-lookup at 16 s.
+    let out = pm
+        .tick(0)
+        .map(<[EgressDatagram]>::to_vec)
+        .unwrap_or_default();
+    answer_self_lookups(&mut pm, &out, &both, 0);
+    assert_eq!(pm.peers[0].relay_track.relookup_ms, Some(16_000));
+    // An idle peer to look up arrives: the idle loop runs first, then the
+    // re-lookups, in the same tick.
+    pm.admit_member([0x51; 32], vec![], 16_000);
+    let idle_node = pm.peers[1].node;
+    assert!(matches!(pm.peers[1].state, PeerSessionState::Idle));
+    let out = pm
+        .tick(16_000)
+        .map(<[EgressDatagram]>::to_vec)
+        .unwrap_or_default();
+    for relay in both {
+        let msgs = rdv_msgs_to(&out, relay);
+        let looked_up = |n: NodeId| {
+            msgs.iter()
+                .any(|m| matches!(m, yip_rendezvous::Message::Lookup { node: x } if *x == n))
+        };
+        assert!(looked_up(idle_node), "idle peer looked up at {relay}");
+        assert!(looked_up(node), "relayed peer re-looked up at {relay}");
+    }
+    assert_eq!(pm.peers[0].relay_track.relookup_ms, Some(32_000));
+}
+
+#[test]
+fn a_controller_relay_at_our_listen_address_is_refused() {
+    let mut pm = pm_without_relays(&[]);
+    pm.set_listen_addr("192.0.2.90:4000".parse().unwrap());
+    assert_eq!(pm.listen_port(), 4000);
+    pm.set_relay_list(&one_relay_list(), 10);
+    assert!(pm.relays.is_empty(), "192.0.2.90:4000 is this node");
+    // Bound elsewhere, the same list is taken.
+    pm.set_listen_addr("192.0.2.91:4000".parse().unwrap());
+    pm.set_relay_list(&one_relay_list(), 20);
+    assert_eq!(pm.relays.addrs(), vec!["192.0.2.90:4000".parse().unwrap()]);
+}
+
+#[test]
+fn two_relayed_peers_on_one_relay_keep_its_carrying_bit() {
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    // A second relayed peer, found nowhere: the primary carries it too.
+    pm.admit_member([0x52; 32], vec![], 0);
+    pm.peers[1].relay = true;
+    assert_eq!(pm.relay_slot(1), Some(0));
+    assert_eq!(pm.relay_carrying_mask(0), 0b01, "or, not xor");
+}
+
+#[test]
+fn a_switched_relay_is_announced_on_the_next_tick() {
+    let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
+    pm.set_num_shards(2);
+    pm.set_shard_id(0);
+    let vias = |pm: &mut PeerManager| -> Vec<SocketAddr> {
+        pm.drain_shard_msgs()
+            .filter_map(|m| match m {
+                ShardMsg::RelayVia { addr, .. } => Some(addr),
+                _ => None,
+            })
+            .collect()
+    };
+    let _ = pm.tick(0);
+    assert_eq!(vias(&mut pm), vec![mock_server()]);
+    // The peer's traffic arrives through the secondary: its egress moves
+    // there, and the workers hear of it on the next tick, not 250 ms on.
+    let dg = genuine_relayed(&mut pm_b, node, 10);
+    let _ = pm.on_udp(mock_server2(), &dg, 10);
+    assert_eq!(pm.relay_pass_ms, None, "the pass is due at once");
+    let _ = pm.tick(20);
+    assert_eq!(vias(&mut pm), vec![mock_server2()]);
+    // More through the same relay changes nothing: no extra pass.
+    let dg = genuine_relayed(&mut pm_b, node, 30);
+    let _ = pm.on_udp(mock_server2(), &dg, 30);
+    assert_eq!(pm.relay_pass_ms, Some(20));
+}
+
+#[test]
+fn a_dropped_session_or_a_lost_announcement_reruns_the_pass() {
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    let pk = pm.peers[0].pubkey;
+    let _ = pm.tick(0);
+    assert_eq!(pm.relay_pass_ms, Some(0));
+    pm.relay_via_lost(&pk);
+    assert_eq!(pm.relay_pass_ms, None, "a lost RelayVia");
+    let _ = pm.tick(10);
+    assert_eq!(pm.relay_pass_ms, Some(10));
+    pm.drop_session(0, 20);
+    assert_eq!(pm.relay_pass_ms, None, "a dropped session");
+    // An unknown key changes nothing.
+    let _ = pm.tick(30);
+    pm.relay_via_lost(&[0xEE; 32]);
+    assert_eq!(pm.relay_pass_ms, Some(30));
+}
+
+#[test]
+fn traffic_over_a_relay_that_carries_nothing_forces_the_pass() {
+    // A single-shard node, the same relay throughout: no switch, nothing
+    // to announce; only the empty carrying bit forces.
+    let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
+    let _ = pm.tick(0);
+    let dg = genuine_relayed(&mut pm_b, node, 10);
+    let _ = pm.on_udp(mock_server(), &dg, 10);
+    let _ = pm.tick(11);
+    assert_eq!(pm.relay_pass_ms, Some(11));
+    // Its bit aged out (say): within 250 ms of the last forced pass the
+    // traffic waits; after them it forces.
+    pm.relay_carrying = 0b10;
+    let dg = genuine_relayed(&mut pm_b, node, 259);
+    let _ = pm.on_udp(mock_server(), &dg, 259);
+    assert_eq!(pm.relay_pass_ms, Some(11), "rate limited");
+    let dg = genuine_relayed(&mut pm_b, node, 260);
+    let _ = pm.on_udp(mock_server(), &dg, 260);
+    assert_eq!(pm.relay_pass_ms, None);
+    // Carrying again: the same traffic forces nothing.
+    let _ = pm.tick(261);
+    pm.relay_carrying = 0b01;
+    let dg = genuine_relayed(&mut pm_b, node, 600);
+    let _ = pm.on_udp(mock_server(), &dg, 600);
+    assert_eq!(pm.relay_pass_ms, Some(261));
+}
+
+#[test]
+fn a_peer_never_announced_does_not_force_a_pass_every_tick() {
+    // Shard 0 of a sharded node; the peer is not on the relay path, so
+    // `announce_relay_vias` never gives it a `via`. Its relayed traffic,
+    // every tick, must not count as a new session each time.
+    let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
+    pm.set_num_shards(2);
+    pm.set_shard_id(0);
+    pm.peers[0].relay = false;
+    let _ = pm.tick(0);
+    let mut forced = Vec::new();
+    for t in (10..=600).step_by(10) {
+        let dg = genuine_relayed(&mut pm_b, node, t);
+        let _ = pm.on_udp(mock_server(), &dg, t);
+        if pm.relay_pass_ms.is_none() {
+            forced.push(t);
+        }
+        let _ = pm.tick(t + 1);
+    }
+    assert!(!pm.peers[0].relay);
+    assert_eq!(pm.peers[0].relay_track.via, None);
+    // Only the first delivery (the peer's first relay) forces.
+    assert_eq!(forced, vec![10]);
+}
+
+#[test]
+fn a_peer_off_the_relay_path_on_an_unused_relay_does_not_force_every_tick() {
+    // The secondary carries nothing (no relay-path peer uses it), and this
+    // peer, not on the relay path, sends through it every tick: its traffic
+    // never sets the carrying bit, so it must not force a pass each time.
+    let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
+    pm.peers[0].relay = false;
+    let _ = pm.tick(0);
+    let mut forced = Vec::new();
+    for t in (10..=600).step_by(10) {
+        let dg = genuine_relayed(&mut pm_b, node, t);
+        let _ = pm.on_udp(mock_server2(), &dg, t);
+        if pm.relay_pass_ms.is_none() {
+            forced.push(t);
+        }
+        let _ = pm.tick(t + 1);
+        assert_eq!(pm.relay_carrying & 0b10, 0);
+    }
+    assert_eq!(forced, vec![10], "only its first relay forces");
+}
+
+#[test]
+fn traffic_over_a_relay_that_is_down_does_not_force_a_pass() {
+    // A relay that forwards but no longer answers lookups is down, so it
+    // never carries: traffic through it must not force passes.
+    let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
+    let _ = pm.tick(100);
+    for t in [2_100, 4_100, 6_100] {
+        let out = pm
+            .tick(t)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        answer_self_lookups(&mut pm, &out, &[mock_server()], t);
+    }
+    assert!(!pm.relays.is_up(1));
+    // The switch onto it forces once.
+    let dg = genuine_relayed(&mut pm_b, node, 6_200);
+    let _ = pm.on_udp(mock_server2(), &dg, 6_200);
+    assert_eq!(pm.relay_pass_ms, None);
+    let _ = pm.tick(6_201);
+    assert_eq!(pm.relay_carrying & 0b10, 0, "a down relay carries nothing");
+    // Later traffic through it, past the 250 ms limit, does not.
+    let dg = genuine_relayed(&mut pm_b, node, 6_500);
+    let _ = pm.on_udp(mock_server2(), &dg, 6_500);
+    assert_eq!(pm.relay_pass_ms, Some(6_201));
+}
+
+#[test]
+fn a_second_relay_switch_within_250_ms_forces_no_pass() {
+    // A single-shard node: nothing to announce, only switches force.
+    let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
+    let _ = pm.tick(0);
+    pm.relay_carrying = 0b11;
+    let deliver = |pm: &mut PeerManager, pm_b: &mut PeerManager, relay, t| {
+        let dg = genuine_relayed(pm_b, node, t);
+        let _ = pm.on_udp(relay, &dg, t);
+    };
+    // The first switch forces the pass.
+    deliver(&mut pm, &mut pm_b, mock_server2(), 10);
+    assert_eq!(pm.relay_pass_ms, None, "first switch");
+    let _ = pm.tick(11);
+    // Both relays still carry (another peer, say); the pass just cleared
+    // the one this peer left.
+    pm.relay_carrying = 0b11;
+    // Switching back and forth within 250 ms of it does not.
+    deliver(&mut pm, &mut pm_b, mock_server(), 20);
+    deliver(&mut pm, &mut pm_b, mock_server2(), 259);
+    assert_eq!(pm.relay_pass_ms, Some(11), "rate limited");
+    assert_eq!(
+        pm.relay_wrap(0, vec![1]).map(|d| d.dst),
+        Some(mock_server2()),
+        "the egress still follows"
+    );
+    // 250 ms after the forced one, a switch forces again.
+    deliver(&mut pm, &mut pm_b, mock_server(), 260);
+    assert_eq!(pm.relay_pass_ms, None, "250 ms on");
+    // The same relay again is no switch.
+    let _ = pm.tick(261);
+    pm.relay_carrying = 0b11;
+    deliver(&mut pm, &mut pm_b, mock_server(), 600);
+    assert_eq!(pm.relay_pass_ms, Some(261));
+}
+
+#[test]
+fn a_new_session_on_a_carrying_relay_is_announced_on_the_next_tick() {
+    let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
+    pm.set_num_shards(2);
+    pm.set_shard_id(0);
+    let _ = pm.tick(0);
+    let _ = pm.drain_shard_msgs().count();
+    // The peer already arrives through the carrying secondary, a switch
+    // just forced a pass, and its announcement was lost (as after
+    // `drop_session` and a new session).
+    pm.relay_carrying = 0b11;
+    let dg = genuine_relayed(&mut pm_b, node, 5);
+    let _ = pm.on_udp(mock_server2(), &dg, 5);
+    let _ = pm.tick(6);
+    let _ = pm.drain_shard_msgs().count();
+    pm.peers[0].relay_track.via = None;
+    // Within 250 ms of the last forced pass: it waits.
+    let dg = genuine_relayed(&mut pm_b, node, 10);
+    let _ = pm.on_udp(mock_server2(), &dg, 10);
+    assert_eq!(pm.relay_pass_ms, Some(6), "rate limited");
+    // 250 ms after it: unannounced, so due at once.
+    let dg = genuine_relayed(&mut pm_b, node, 255);
+    let _ = pm.on_udp(mock_server2(), &dg, 255);
+    assert_eq!(pm.relay_pass_ms, None, "unannounced: due at once");
+    let _ = pm.tick(256);
+    let vias: Vec<SocketAddr> = pm
+        .drain_shard_msgs()
+        .filter_map(|m| match m {
+            ShardMsg::RelayVia { addr, .. } => Some(addr),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(vias, vec![mock_server2()]);
+    // Announced now: more traffic forces nothing.
+    let dg = genuine_relayed(&mut pm_b, node, 600);
+    let _ = pm.on_udp(mock_server2(), &dg, 600);
+    assert_eq!(pm.relay_pass_ms, Some(256));
 }
