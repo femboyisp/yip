@@ -48,9 +48,11 @@ pub enum ChainError {
     TooLong,
     /// No key in the first root set derives the (tagged) network id.
     GenesisMismatch,
+    /// The first root set lists the genesis key the (tagged) network id
+    /// derives from, but is not signed by it.
+    GenesisUnsigned,
     /// The root set at `index` is not signed by a key the one before it
-    /// lists (for `index` 0: by the genesis key, or for an untagged id by
-    /// one of its own keys).
+    /// lists; for `index` 0 (an untagged id only): by one of its own keys.
     BadLink { index: usize },
     /// The root set at `index` does not have a higher version than the
     /// one before it.
@@ -66,6 +68,13 @@ impl fmt::Display for ChainError {
             }
             ChainError::GenesisMismatch => {
                 write!(f, "no key in the first root set derives the network id")
+            }
+            ChainError::GenesisUnsigned => write!(
+                f,
+                "the first root set is not signed by the key the network id derives from"
+            ),
+            ChainError::BadLink { index: 0 } => {
+                write!(f, "root set 0 is not signed by one of its own keys")
             }
             ChainError::BadLink { index } => write!(
                 f,
@@ -100,7 +109,7 @@ pub fn verify_root_chain<'a>(
     if chain.len() > MAX_ROOT_CHAIN {
         return Err(ChainError::TooLong);
     }
-    let head_ok = if is_self_certifying(id) {
+    if is_self_certifying(id) {
         let mut genesis = first
             .roots
             .iter()
@@ -110,11 +119,10 @@ pub fn verify_root_chain<'a>(
         if genesis.peek().is_none() {
             return Err(ChainError::GenesisMismatch);
         }
-        genesis.any(|g| first.verify_rootset(&[*g]))
-    } else {
-        first.verify_rootset(&keys_of(first))
-    };
-    if !head_ok {
+        if !genesis.any(|g| first.verify_rootset(&[*g])) {
+            return Err(ChainError::GenesisUnsigned);
+        }
+    } else if !first.verify_rootset(&keys_of(first)) {
         return Err(ChainError::BadLink { index: 0 });
     }
     for (i, pair) in chain.windows(2).enumerate() {
@@ -235,8 +243,22 @@ mod tests {
         let chain = [signed(&attacker, 1, &[pk(&g), pk(&attacker)])];
         assert_eq!(
             verify_root_chain(&id, &chain),
-            Err(ChainError::BadLink { index: 0 })
+            Err(ChainError::GenesisUnsigned)
         );
+    }
+
+    #[test]
+    fn chain_errors_say_which_rule_failed() {
+        // #456: index 0 reads differently for tagged and untagged ids.
+        assert!(ChainError::GenesisUnsigned
+            .to_string()
+            .contains("the key the network id derives from"));
+        assert!(ChainError::BadLink { index: 0 }
+            .to_string()
+            .contains("one of its own keys"));
+        assert!(ChainError::BadLink { index: 2 }
+            .to_string()
+            .contains("of the previous root set"));
     }
 
     #[test]

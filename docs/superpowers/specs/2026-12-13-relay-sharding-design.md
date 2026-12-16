@@ -247,14 +247,19 @@ from, and moves the minimum number of networks when a relay comes or goes.
   than 45 s (three long-poll timeouts); it is healthy again after its next
   successful pull. Being unhealthy never moves existing assignments: only a
   `status` change does, so a short controller-to-relay blip causes no
-  churn. *(Implemented as: a hydrate that times out holds the relay out of
+  churn. *(Implemented as: only an acknowledging pull counts as one (a
+  `since` with its tag, or `since=0` while nothing was issued to the relay),
+  so a relay refusing every manifest goes stale (#457). A hydrate that times out holds the relay out of
   new slots for `--relay-unhealthy-hold-secs` (600 s), and only a pull after
   the hold clears it. A relay that acks a manifest but reports the network
   refused or not loaded is held out of **that network** for the same 600 s,
   and is replaced in that slot unless the network is pinned. A relay whose
   failure report was truncated gets no new slots until a complete report.
   After a controller restart no pass runs for the first 45 s, so relays that
-  are still reconnecting are not judged.)*
+  are still reconnecting are not judged. All these durations run on a
+  monotonic clock in-process (#454); saved times are clamped at startup
+  (none in the future, holds at most one hold long) and moves in progress
+  restart their phase.)*
 - Primary: highest score. Secondary: highest score among relays with a
   different `region` **and** different `asn`; if none, different `region`
   or `asn`; if none, any other relay, with a warning in the log and the
@@ -288,7 +293,7 @@ from, and moves the minimum number of networks when a relay comes or goes.
   (bearer token identifies the relay).
   The response is signed by the controller's Ed25519 key over
   `(relay_id, rev, rev_tag, full_snapshot, upserts, removals)` with domain
-  `yip-ctrl relay manifest v1\0`:
+  `yip-ctrl relay manifest v2\0`:
   - `rev`: the relay's manifest revision, strictly increasing per relay.
   - `rev_tag` *(added)*: 128 random bits the controller draws each time it
     issues a rev for a relay (32 lowercase hex; empty at rev 0).
@@ -297,6 +302,12 @@ from, and moves the minimum number of networks when a relay comes or goes.
     `upserts` is then the whole manifest.
   - `upserts`: `(network_id, chain_hex[])`, the whole root set chain of each
     network (§6), and `removals`.
+    *(Implemented as: a full snapshot is paged (#453): `page_after` (the
+    cursor a page starts after) and `more` are signed too; a page holds up
+    to 4 MiB of chains, a network's chain is capped at 1 MiB at upload, and
+    a delta larger than a page is answered as a snapshot's first page. The
+    relay saves the first page's rev and tag after the last page, so it then
+    catches up on every change made while it paged.)*
   - `failed`: the networks the relay refused or could not load (pin
     conflict, bad chain, over `--max-networks`), reported on every request
     until they apply or leave its manifest, and acknowledged at the rev
@@ -306,22 +317,29 @@ from, and moves the minimum number of networks when a relay comes or goes.
     (it trusts none of its acks, and gives it no new slots) until a
     complete report arrives. Ids past 64 in one request are ignored and
     count as truncated.
+    *(Implemented as: windows go in id order and never wrap; a window
+    whose first id is not past the previous window's last starts a new
+    cycle, and the controller then drops failure rows a whole cycle did not
+    report (#456). A failed request repeats its window.)*
 
   The relay checks the signature against `--ctrl-pubkey` and refuses a
   response whose `relay_id` isn't its own or whose `rev` is below its
   persisted `rev`, so a replayed old response can't revert a rotated root
   set or bring back a removed network. *(Implemented as: an equal `rev` is a
-  re-delivery and accepted. A refusal logs, at most once a minute, that if
-  `yip-ctrl` was restored from a backup the operator must delete
-  `<roots-dir>/.ctrl-rev` on each relay and restart it. While refusing, the
-  relay asks with `since=0`, which never counts as an acknowledgement, so a
-  restored controller whose rev catches up cannot take the saved rev as an
-  ack and send only later rows; the first full snapshot at or past the saved
-  rev applies whole. A running relay that does not pull between the restore
-  and the catch-up is covered by `rev_tag`: it sends `since=S&tag=T`, the
-  restored controller never drew `T` for `S`, so it answers with a full
-  snapshot and records no ack. No manual step is needed after a restore;
-  deleting `.ctrl-rev` only heals a refusing relay sooner.)* Signing (not
+  re-delivery and accepted. The manifest also signs its base `(base_rev,
+  base_tag)`, the `since` and tag a delta was built from (`(0, "")` for a
+  full snapshot), and a relay applies a delta only on exactly that state
+  (#457), so a delta from a lost timeline cannot be replayed onto it. A
+  refused replay is logged at most once a minute; the relay then asks from
+  its saved rev and tag. A controller whose rev for the relay is below that
+  `since` (restored from a backup) raises it to `since`, draws a fresh tag
+  and answers a full snapshot at that rev, which the relay applies at once.
+  One whose rev has caught up on another timeline never drew the relay's
+  tag, so it answers a full snapshot and records no ack. No manual step is
+  needed after a restore; deleting `.ctrl-rev` forces a full resync.
+  Pulls with `since > 0` that acknowledge nothing are paced per relay
+  (answered at once, then `429` until a pause doubling from 1 s to 30 s,
+  reset by an acknowledging pull).)* Signing (not
   only TLS) keeps it safe behind the proxies #440 already has to handle.
 - Apply: write `<network-id>.roots` to a temp name and `rename(2)` it in;
   unlink removals; then apply in-process at once (`set_network_roots` /

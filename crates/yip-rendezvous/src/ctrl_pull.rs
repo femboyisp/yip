@@ -62,6 +62,10 @@ pub enum PullError {
         got: u64,
         have: u64,
     },
+    /// A delta built on another state than the `since` and tag this relay
+    /// asked from (#457): replayed from another timeline, or crossed with
+    /// another request.
+    BaseMismatch,
     Io(io::Error),
 }
 
@@ -74,6 +78,10 @@ impl std::fmt::Display for PullError {
             PullError::Replay { got, have } => {
                 write!(f, "manifest rev {got} is older than applied rev {have}")
             }
+            PullError::BaseMismatch => write!(
+                f,
+                "manifest is a delta built on another revision than this relay asked from"
+            ),
             PullError::Io(e) => write!(f, "{e}"),
         }
     }
@@ -114,19 +122,39 @@ const MAX_ROOT_SET_HEX: usize = 2 * (8 + 2 + (u16::MAX as usize) * (32 + 1 + 16 
 /// Longest network id kept verbatim in [`Applied::refused`] (log hygiene).
 const MAX_LOGGED_ID: usize = 64;
 
-/// Check `s` against the controller key `ctrl_pub` and this relay's
-/// `relay_id` and last applied `have_rev`, and return its manifest.
+/// What a pull asked from: the `since`, `tag` and page cursor `after` of
+/// its request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Asked<'a> {
+    pub since: u64,
+    pub tag: Option<&'a str>,
+    /// The last network id of the snapshot page before (#453).
+    pub after: Option<&'a str>,
+    /// With `after`: the rev and tag of the snapshot's first page, which
+    /// every later page must name as its base.
+    pub snap: Option<(u64, &'a str)>,
+}
+
+/// Check `s` against the controller key `ctrl_pub`, this relay's
+/// `relay_id` and last applied `have_rev`, and what the request `asked`
+/// from, and return its manifest.
 ///
 /// Fields wider than the signing encoding's length prefixes (ids over
 /// `u16::MAX` bytes, more than `u16::MAX` chain links, counts or links over
 /// `u32::MAX`) are [`PullError::Malformed`], refused before the signing bytes
 /// are built. The signature is checked with `verify_strict`. An equal `rev`
 /// is a re-delivery and is accepted; a lower one is [`PullError::Replay`].
+///
+/// A full snapshot's signed base must be `(0, "")`. A delta's must be
+/// exactly the `since > 0` and tag the request asked with (#457), else
+/// [`PullError::BaseMismatch`]: a delta is only ever applied on the state
+/// it was built on.
 pub fn verify_manifest<'a>(
     s: &'a SignedRelayManifest,
     ctrl_pub: &[u8; 32],
     relay_id: &str,
     have_rev: u64,
+    asked: Asked<'_>,
 ) -> Result<&'a RelayManifest, PullError> {
     let m = &s.manifest;
     check_widths(m)?;
@@ -149,6 +177,52 @@ pub fn verify_manifest<'a>(
             have: have_rev,
         });
     }
+    if m.full_snapshot {
+        // A page answers exactly the cursor asked for. A first page has no
+        // base; a later one names its snapshot's first page (rev and tag)
+        // as its base, so pages of two snapshots are never mixed.
+        if m.page_after != asked.after.unwrap_or("") {
+            return Err(PullError::BaseMismatch);
+        }
+        if m.page_after.is_empty() {
+            if m.base_rev != 0 || !m.base_tag.is_empty() {
+                return Err(PullError::Malformed("a first snapshot page with a base"));
+            }
+            if m.more && !is_rev_tag(&m.rev_tag) {
+                return Err(PullError::Malformed("a paged snapshot without a rev tag"));
+            }
+        } else if asked.snap != Some((m.base_rev, m.base_tag.as_str())) {
+            return Err(PullError::BaseMismatch);
+        }
+        if m.more && m.upserts.is_empty() {
+            return Err(PullError::Malformed("an empty snapshot page with more"));
+        }
+        // A paged snapshot's ids are its cursor: in a page that continues
+        // one or is continued, each must be a canonical (lowercase) id,
+        // strictly ascending and past the cursor, so the next cursor is
+        // always a well-formed id past this one and paging always ends.
+        if m.more || !m.page_after.is_empty() {
+            let mut prev = m.page_after.as_str();
+            for e in &m.upserts {
+                let canonical = parse_network_id(&e.network_id).map(|id| hex16(&id));
+                if canonical.as_deref() != Some(e.network_id.as_str())
+                    || e.network_id.as_str() <= prev
+                {
+                    return Err(PullError::Malformed(
+                        "snapshot page ids are not canonical, ascending ids past its cursor",
+                    ));
+                }
+                prev = &e.network_id;
+            }
+        }
+    } else if !m.page_after.is_empty() || m.more {
+        return Err(PullError::Malformed("a delta in pages"));
+    } else if asked.since == 0
+        || m.base_rev != asked.since
+        || asked.tag != Some(m.base_tag.as_str())
+    {
+        return Err(PullError::BaseMismatch);
+    }
     Ok(m)
 }
 
@@ -164,6 +238,14 @@ fn check_widths(m: &RelayManifest) -> Result<(), PullError> {
         return Err(PullError::Malformed(
             "rev tag is not 32 lowercase hex digits",
         ));
+    }
+    if !(m.base_tag.is_empty() || is_rev_tag(&m.base_tag)) {
+        return Err(PullError::Malformed(
+            "base tag is not 32 lowercase hex digits",
+        ));
+    }
+    if !(m.page_after.is_empty() || parse_network_id(&m.page_after).is_some()) {
+        return Err(PullError::Malformed("page cursor is not a network id"));
     }
     if !fits_u32(m.upserts.len()) {
         return Err(PullError::Malformed("too many upserts"));
@@ -453,10 +535,21 @@ fn logged_id(s: &str) -> String {
 /// another-case name; other names and `.pins/` are left alone. The caller
 /// applies the returned changes in-process.
 pub fn apply_manifest(dir: &Path, m: &RelayManifest) -> io::Result<Applied> {
+    apply_manifest_page(dir, m, &HashSet::new())
+}
+
+/// [`apply_manifest`] for one page of a full snapshot (#453): `earlier`
+/// holds the networks the snapshot's earlier pages listed. Only the last
+/// page (`more` unset) removes the files of networks no page listed.
+pub fn apply_manifest_page(
+    dir: &Path,
+    m: &RelayManifest,
+    earlier: &HashSet<[u8; 16]>,
+) -> io::Result<Applied> {
     let pins_dir = dir.join(PINS_DIR);
     fs::create_dir_all(&pins_dir)?;
     let mut applied = Applied::default();
-    let mut listed = HashSet::new();
+    let mut listed = earlier.clone();
     let mut accepted = HashSet::new();
     for entry in &m.upserts {
         let Some(id) = parse_network_id(&entry.network_id) else {
@@ -501,7 +594,7 @@ pub fn apply_manifest(dir: &Path, m: &RelayManifest) -> io::Result<Applied> {
             applied.removed.push(id);
         }
     }
-    if m.full_snapshot {
+    if m.full_snapshot && !m.more {
         for dirent in fs::read_dir(dir)? {
             let dirent = dirent?;
             let name = dirent.file_name();
@@ -657,6 +750,34 @@ pub struct PullState {
     /// The last id of the previous truncated report: the next one starts
     /// after it.
     report_after: Option<[u8; 16]>,
+    /// The `report_after` of the request in flight: it takes effect when
+    /// the pull succeeds.
+    report_next: Option<Option<[u8; 16]>>,
+    /// A full snapshot being fetched in pages (#453).
+    paging: Option<Paging>,
+}
+
+/// A paged full snapshot in progress.
+#[derive(Debug)]
+struct Paging {
+    /// The first page's rev and tag: sent with every later request (which
+    /// binds its page to this snapshot), and saved once the last page
+    /// applies, so the next request asks for every change after the first.
+    first_rev: u64,
+    first_tag: String,
+    /// The last network id of the last page applied.
+    after: String,
+    /// Every network the pages so far listed.
+    listed: HashSet<[u8; 16]>,
+}
+
+/// A full snapshot whose last page has applied: save `rev` and `tag`, and
+/// `listed` holds every network it listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotDone {
+    pub rev: u64,
+    pub tag: Option<String>,
+    pub listed: HashSet<[u8; 16]>,
 }
 
 impl PullState {
@@ -676,16 +797,110 @@ impl PullState {
     }
 
     /// Ask from `rev`, with its manifest's tag ([`manifest_tag`]), next:
-    /// call once it has been applied and saved.
+    /// call once it has been applied and saved. Ends any paged snapshot.
     pub fn set_since(&mut self, rev: u64, tag: Option<String>) {
         self.since = rev;
         self.tag = tag.filter(|t| rev != 0 && is_rev_tag(t));
+        self.paging = None;
+        if let Some(next) = self.report_next.take() {
+            self.report_after = next;
+        }
+    }
+
+    /// What the next request asks from ([`verify_manifest`] checks the
+    /// answer against it).
+    pub fn asked(&self) -> Asked<'_> {
+        match &self.paging {
+            Some(p) => Asked {
+                since: 0,
+                tag: None,
+                after: Some(&p.after),
+                snap: Some((p.first_rev, &p.first_tag)),
+            },
+            None => Asked {
+                since: self.since,
+                tag: self.tag.as_deref(),
+                after: None,
+                snap: None,
+            },
+        }
+    }
+
+    /// Whether a paged full snapshot is in progress: the next request asks
+    /// for its next page, at once.
+    pub fn paging(&self) -> bool {
+        self.paging.is_some()
+    }
+
+    /// The lowest rev a page may have: the first page's (later pages are
+    /// never older), if paging.
+    pub fn page_floor(&self) -> Option<u64> {
+        self.paging.as_ref().map(|p| p.first_rev)
+    }
+
+    /// The networks the earlier pages of the snapshot in progress listed.
+    pub fn earlier_pages(&self) -> HashSet<[u8; 16]> {
+        self.paging
+            .as_ref()
+            .map(|p| p.listed.clone())
+            .unwrap_or_default()
+    }
+
+    /// A full snapshot page `m` was verified and written: record it. With
+    /// more pages to come, returns `None` and the next request asks for the
+    /// next one; after the last, the rev and tag to save (the first
+    /// page's) and every network the snapshot listed.
+    pub fn snapshot_page(&mut self, m: &RelayManifest) -> Option<SnapshotDone> {
+        let (first_rev, first_tag, mut listed) = match self.paging.take() {
+            Some(p) if !m.page_after.is_empty() => (p.first_rev, Some(p.first_tag), p.listed),
+            _ => (m.rev, manifest_tag(m), HashSet::new()),
+        };
+        listed.extend(
+            m.upserts
+                .iter()
+                .filter_map(|e| parse_network_id(&e.network_id)),
+        );
+        if m.more {
+            // Only ever an id this relay formats itself: never the raw
+            // string from the manifest ([`verify_manifest`] has checked
+            // it parses, but the request line takes nothing on trust).
+            let after = m
+                .upserts
+                .last()
+                .and_then(|e| parse_network_id(&e.network_id))
+                .map(|id| hex16(&id))?;
+            // A first page with more always has a tag ([`verify_manifest`]).
+            let first_tag = first_tag?;
+            self.paging = Some(Paging {
+                first_rev,
+                first_tag,
+                after,
+                listed,
+            });
+            return None;
+        }
+        Some(SnapshotDone {
+            rev: first_rev,
+            tag: first_tag,
+            listed,
+        })
+    }
+
+    /// Give up a paged snapshot (a page was refused): start over.
+    pub fn restart_snapshot(&mut self) {
+        self.paging = None;
     }
 
     /// The query string of the next request:
     /// `since=N[&tag=T][&failed=…[&failed_more=1]]` (see
     /// [`next_failed_query`](Self::next_failed_query)).
     pub fn query(&mut self) -> String {
+        if let Some(p) = &self.paging {
+            return format!(
+                "since=0&after={}&snap={}&tag={}",
+                p.after, p.first_rev, p.first_tag
+            );
+        }
         let tag = self
             .tag
             .as_deref()
@@ -695,15 +910,17 @@ impl PullState {
         format!("since={}{tag}{failed}", self.since)
     }
 
-    /// A manifest was refused as a replay ([`PullError::Replay`]): ask for
-    /// full snapshots (`since=0`) until one applies. A `since` at the saved
-    /// rev would count as an ack once a restored controller's rev caught
-    /// up, and it would then send only its rows after that rev, silently
-    /// losing its earlier changes; a `since=0` request never acks, and the
-    /// first full snapshot at or past the saved rev applies whole.
-    pub fn refused_replay(&mut self) {
-        self.since = 0;
-        self.tag = None;
+    /// A manifest was refused as a replay ([`PullError::Replay`]): ask from
+    /// the rev and tag saved on disk (`saved`, `saved_tag`) next. A
+    /// controller behind that rev (restored from a backup) raises its rev
+    /// for this relay to it and answers a full snapshot at it, which
+    /// applies (#457). One whose rev has caught up on another timeline
+    /// never drew `saved_tag` for it, so it answers a full snapshot too and
+    /// takes no ack; asking from 0 instead would never heal a relay ahead
+    /// of a controller with nothing to change for it.
+    pub fn refused_replay(&mut self, saved: u64, saved_tag: Option<String>) {
+        self.report_next = None;
+        self.set_since(saved, saved_tag);
     }
 
     /// The networks currently reported as failed, and why.
@@ -714,35 +931,40 @@ impl PullState {
     /// The `&failed=…` query suffix for the next request: empty for
     /// `since=0` (nothing applied yet) or when nothing failed. With more
     /// than [`MAX_REPORTED_FAILURES`] failures the report is truncated
-    /// (`failed_more=1`) and each call reports the next window after the
-    /// last id reported, wrapping, so the controller's records eventually
-    /// cover every failure.
+    /// (`failed_more=1`): each report is the next window of up to that many
+    /// ids in id order, after the last id of the previous one, and a window
+    /// never wraps: after the last id the next window starts from the
+    /// first (the controller tells a new cycle by its lower first id). The
+    /// window moves on only once a pull succeeds
+    /// ([`set_since`](Self::set_since)), so a failed request does not skip
+    /// one (#456).
     pub fn next_failed_query(&mut self) -> String {
         if self.since == 0 || self.failed.is_empty() {
-            self.report_after = None;
+            self.report_next = Some(None);
             return String::new();
         }
         if self.failed.len() <= MAX_REPORTED_FAILURES {
-            self.report_after = None;
+            self.report_next = Some(None);
             let ids: Vec<String> = self.failed.keys().map(hex16).collect();
             return format!("&failed={}", ids.join(","));
         }
-        let window: Vec<[u8; 16]> = match self.report_after {
-            Some(after) => self
-                .failed
-                .range((Bound::Excluded(after), Bound::Unbounded))
-                .chain(self.failed.range(..=after))
+        let after = |from: Option<[u8; 16]>| -> Vec<[u8; 16]> {
+            let range = match from {
+                Some(after) => self
+                    .failed
+                    .range((Bound::Excluded(after), Bound::Unbounded)),
+                None => self.failed.range::<[u8; 16], _>(..),
+            };
+            range
                 .map(|(id, _)| *id)
                 .take(MAX_REPORTED_FAILURES)
-                .collect(),
-            None => self
-                .failed
-                .keys()
-                .copied()
-                .take(MAX_REPORTED_FAILURES)
-                .collect(),
+                .collect()
         };
-        self.report_after = window.last().copied();
+        let mut window = after(self.report_after);
+        if window.is_empty() {
+            window = after(None);
+        }
+        self.report_next = Some(window.last().copied());
         let ids: Vec<String> = window.iter().map(hex16).collect();
         format!("&failed={}&failed_more=1", ids.join(","))
     }
@@ -882,13 +1104,30 @@ mod tests {
         upserts: Vec<RootsEntry>,
         removals: &[&str],
     ) -> RelayManifest {
+        // A delta is built on the rev before it.
+        let base_rev = if full { 0 } else { rev.saturating_sub(1) };
         RelayManifest {
             relay_id: RELAY.into(),
             rev,
             rev_tag: tag_of(rev),
+            base_rev,
+            base_tag: tag_of(base_rev),
             full_snapshot: full,
+            page_after: String::new(),
+            more: false,
             upserts,
             removals: removals.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// What a request that this manifest answers asked from: its base.
+    fn asked_for(s: &SignedRelayManifest) -> Asked<'_> {
+        let m = &s.manifest;
+        Asked {
+            since: m.base_rev,
+            tag: (!m.base_tag.is_empty()).then_some(m.base_tag.as_str()),
+            after: (!m.page_after.is_empty()).then_some(m.page_after.as_str()),
+            snap: (!m.page_after.is_empty()).then_some((m.base_rev, m.base_tag.as_str())),
         }
     }
 
@@ -900,7 +1139,30 @@ mod tests {
         }
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    /// A test directory, removed when dropped, so a failing test leaves
+    /// nothing behind either (#456).
+    struct TestDir(std::path::PathBuf);
+
+    impl std::ops::Deref for TestDir {
+        type Target = std::path::PathBuf;
+        fn deref(&self) -> &std::path::PathBuf {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for TestDir {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(tag: &str) -> TestDir {
         let dir = std::env::temp_dir().join(format!(
             "yip-rdv-pull-{tag}-{}-{}",
             std::process::id(),
@@ -910,7 +1172,7 @@ mod tests {
                 .unwrap_or(0)
         ));
         fs::create_dir_all(&dir).unwrap();
-        dir
+        TestDir(dir)
     }
 
     fn roots_file(dir: &Path, id: &[u8; 16]) -> PathBuf {
@@ -954,9 +1216,12 @@ mod tests {
         let ctrl = key();
         let m = manifest(7, false, vec![], &["aa".repeat(16).as_str()]);
         let good = sign(m.clone(), &ctrl);
-        assert_eq!(verify_manifest(&good, &pk(&ctrl), RELAY, 0).unwrap(), &m);
+        assert_eq!(
+            verify_manifest(&good, &pk(&ctrl), RELAY, 0, asked_for(&good)).unwrap(),
+            &m
+        );
         // Equal rev is a re-delivery, not a replay.
-        assert!(verify_manifest(&good, &pk(&ctrl), RELAY, 7).is_ok());
+        assert!(verify_manifest(&good, &pk(&ctrl), RELAY, 7, asked_for(&good)).is_ok());
 
         let mut flipped = good.clone();
         flipped.sig_hex.replace_range(0..2, "00");
@@ -964,7 +1229,7 @@ mod tests {
             flipped.sig_hex.replace_range(0..2, "01");
         }
         assert!(matches!(
-            verify_manifest(&flipped, &pk(&ctrl), RELAY, 0),
+            verify_manifest(&flipped, &pk(&ctrl), RELAY, 0, asked_for(&flipped)),
             Err(PullError::BadSignature)
         ));
         for sig_hex in [
@@ -977,7 +1242,7 @@ mod tests {
             bad.sig_hex = sig_hex.to_string();
             assert!(
                 matches!(
-                    verify_manifest(&bad, &pk(&ctrl), RELAY, 0),
+                    verify_manifest(&bad, &pk(&ctrl), RELAY, 0, asked_for(&bad)),
                     Err(PullError::BadSignature)
                 ),
                 "{sig_hex:?}"
@@ -985,33 +1250,341 @@ mod tests {
         }
         // Another controller key.
         assert!(matches!(
-            verify_manifest(&good, &pk(&key()), RELAY, 0),
+            verify_manifest(&good, &pk(&key()), RELAY, 0, asked_for(&good)),
             Err(PullError::BadSignature)
         ));
         // Any field changed after signing.
         let mut tampered = good.clone();
         tampered.manifest.rev = 8;
         assert!(matches!(
-            verify_manifest(&tampered, &pk(&ctrl), RELAY, 0),
+            verify_manifest(&tampered, &pk(&ctrl), RELAY, 0, asked_for(&tampered)),
             Err(PullError::BadSignature)
         ));
         let mut tampered = good.clone();
         tampered.manifest.full_snapshot = true;
         assert!(matches!(
-            verify_manifest(&tampered, &pk(&ctrl), RELAY, 0),
+            verify_manifest(&tampered, &pk(&ctrl), RELAY, 0, asked_for(&tampered)),
             Err(PullError::BadSignature)
         ));
 
         // Correctly signed, but for another relay.
         assert!(matches!(
-            verify_manifest(&good, &pk(&ctrl), "relay-b", 0),
+            verify_manifest(&good, &pk(&ctrl), "relay-b", 0, asked_for(&good)),
             Err(PullError::WrongRelay)
         ));
         // Older than what is applied.
         assert!(matches!(
-            verify_manifest(&good, &pk(&ctrl), RELAY, 8),
+            verify_manifest(&good, &pk(&ctrl), RELAY, 8, asked_for(&good)),
             Err(PullError::Replay { got: 7, have: 8 })
         ));
+    }
+
+    #[test]
+    fn a_delta_applies_only_on_the_state_it_was_built_on() {
+        // #457: a delta signs the `(since, tag)` it was built from; the
+        // relay takes it only as the answer to exactly that request.
+        let ctrl = key();
+        let d = sign(manifest(5, false, vec![], &[]), &ctrl);
+        let (t4, t3) = (tag_of(4), tag_of(3));
+        let asked = |since, tag: Option<&str>| {
+            verify_manifest(
+                &d,
+                &pk(&ctrl),
+                RELAY,
+                4,
+                Asked {
+                    since,
+                    tag,
+                    after: None,
+                    snap: None,
+                },
+            )
+        };
+        assert!(asked(4, Some(&t4)).is_ok());
+        for (since, tag) in [
+            (4, Some("ab".repeat(16))),
+            (4, None),
+            (3, Some(t3.clone())),
+            // The base's tag, but another rev: the rev alone refuses it.
+            (3, Some(t4.clone())),
+            (0, None),
+        ] {
+            assert!(
+                matches!(asked(since, tag.as_deref()), Err(PullError::BaseMismatch)),
+                "{since} {tag:?}"
+            );
+        }
+        // A delta claiming base 0 matches no request.
+        let mut m = manifest(5, false, vec![], &[]);
+        m.base_rev = 0;
+        m.base_tag.clear();
+        let z = sign(m, &ctrl);
+        let none = Asked::default();
+        assert!(matches!(
+            verify_manifest(&z, &pk(&ctrl), RELAY, 0, none),
+            Err(PullError::BaseMismatch)
+        ));
+        // A full snapshot carries no base, and answers any request.
+        let f = sign(manifest(5, true, vec![], &[]), &ctrl);
+        assert!(verify_manifest(
+            &f,
+            &pk(&ctrl),
+            RELAY,
+            5,
+            Asked {
+                since: 9,
+                tag: Some(&t4),
+                after: None,
+                snap: None,
+            }
+        )
+        .is_ok());
+        let mut m = manifest(5, true, vec![], &[]);
+        m.base_rev = 4;
+        m.base_tag = t4.clone();
+        let fb = sign(m, &ctrl);
+        assert!(matches!(
+            verify_manifest(&fb, &pk(&ctrl), RELAY, 0, none),
+            Err(PullError::Malformed(_))
+        ));
+        // A malformed base tag is refused before anything else.
+        let mut m = manifest(5, false, vec![], &[]);
+        m.base_tag = "AB".repeat(16);
+        let bad = sign(m, &ctrl);
+        assert!(matches!(
+            verify_manifest(&bad, &pk(&ctrl), RELAY, 0, asked_for(&bad)),
+            Err(PullError::Malformed(_))
+        ));
+    }
+
+    fn page(rev: u64, after: &str, more: bool, ids: &[[u8; 16]], ca: &SigningKey) -> RelayManifest {
+        let mut m = manifest(
+            rev,
+            true,
+            ids.iter()
+                .map(|id| entry(id, &[signed(ca, 1, &[pk(ca)])]))
+                .collect(),
+            &[],
+        );
+        m.page_after = after.into();
+        m.more = more;
+        // The tests' paged snapshots all start with a page at rev 5.
+        if !after.is_empty() {
+            m.base_rev = 5;
+            m.base_tag = tag_of(5);
+        }
+        m
+    }
+
+    #[test]
+    fn a_snapshot_page_answers_only_the_cursor_asked_for() {
+        let ctrl = key();
+        let ca = key();
+        let (a, b) = ([0x0au8; 16], [0x0bu8; 16]);
+        let p1 = sign(page(5, "", true, &[a], &ca), &ctrl);
+        let p2 = sign(page(6, &hex16(&a), false, &[b], &ca), &ctrl);
+        let first = Asked::default();
+        let ha = hex16(&a);
+        let t5 = tag_of(5);
+        let next = Asked {
+            after: Some(&ha),
+            snap: Some((5, &t5)),
+            ..Asked::default()
+        };
+        assert!(verify_manifest(&p1, &pk(&ctrl), RELAY, 0, first).is_ok());
+        assert!(verify_manifest(&p2, &pk(&ctrl), RELAY, 0, next).is_ok());
+        // A page for another cursor (skipping networks, or restarting).
+        for (s, asked) in [(&p2, first), (&p1, next)] {
+            assert!(matches!(
+                verify_manifest(s, &pk(&ctrl), RELAY, 0, asked),
+                Err(PullError::BaseMismatch)
+            ));
+        }
+        // A page of another snapshot (same cursor, another first page).
+        let t6 = tag_of(6);
+        for snap in [Some((6, t5.as_str())), Some((5, t6.as_str())), None] {
+            let other = Asked {
+                after: Some(&ha),
+                snap,
+                ..Asked::default()
+            };
+            assert!(
+                matches!(
+                    verify_manifest(&p2, &pk(&ctrl), RELAY, 0, other),
+                    Err(PullError::BaseMismatch)
+                ),
+                "{snap:?}"
+            );
+        }
+        // An empty page with more would never end; a delta is never paged.
+        let empty = sign(page(5, "", true, &[], &ca), &ctrl);
+        assert!(matches!(
+            verify_manifest(&empty, &pk(&ctrl), RELAY, 0, first),
+            Err(PullError::Malformed(_))
+        ));
+        let mut d = manifest(5, false, vec![], &[]);
+        d.more = true;
+        let d = sign(d, &ctrl);
+        assert!(matches!(
+            verify_manifest(&d, &pk(&ctrl), RELAY, 0, asked_for(&d)),
+            Err(PullError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn a_snapshot_page_cursor_is_only_ever_a_canonical_id_past_the_last() {
+        // Security review: the cursor goes into the next request line, so a
+        // page's ids must be canonical, ascending and past its cursor.
+        let ctrl = key();
+        let ca = key();
+        let (a, b) = ([0x0au8; 16], [0x0bu8; 16]);
+        let first = Asked::default();
+        let ha = hex16(&a);
+        let t5 = tag_of(5);
+        let next = Asked {
+            after: Some(&ha),
+            snap: Some((5, &t5)),
+            ..Asked::default()
+        };
+        let bad = |m: RelayManifest, asked: Asked<'_>| {
+            let s = sign(m, &ctrl);
+            matches!(
+                verify_manifest(&s, &pk(&ctrl), RELAY, 0, asked),
+                Err(PullError::Malformed(_))
+            )
+        };
+        // Not ascending, repeated, not past the cursor.
+        assert!(bad(page(5, "", true, &[b, a], &ca), first));
+        assert!(bad(page(5, "", true, &[a, a], &ca), first));
+        assert!(bad(page(5, &ha, false, &[a], &ca), next));
+        // Not canonical: upper case, or not an id at all.
+        for id in [
+            ha.to_uppercase(),
+            format!("{ha}\r\nX: y"),
+            "a&b=c".into(),
+            " ".repeat(32),
+        ] {
+            let mut m = page(5, "", true, &[a], &ca);
+            m.upserts[0].network_id = id.clone();
+            assert!(bad(m, first), "{id:?}");
+        }
+        // A complete one-page snapshot is not a cursor: any id is judged
+        // per entry there (and refused by `apply_manifest`).
+        let mut one = page(5, "", false, &[a], &ca);
+        one.upserts[0].network_id = ha.to_uppercase();
+        let s = sign(one, &ctrl);
+        assert!(verify_manifest(&s, &pk(&ctrl), RELAY, 0, first).is_ok());
+        // The cursor taken is the relay's own formatting of the last id.
+        let mut st = PullState::new();
+        assert_eq!(st.snapshot_page(&page(5, "", true, &[a, b], &ca)), None);
+        assert_eq!(
+            st.query(),
+            format!("since=0&after={}&snap=5&tag={}", hex16(&b), tag_of(5))
+        );
+    }
+
+    #[test]
+    fn a_first_snapshot_page_with_either_half_of_a_base_is_malformed() {
+        // A first page has no base: a base rev alone, or a base tag alone,
+        // is each refused.
+        let ctrl = key();
+        let ca = key();
+        let a = [0x0au8; 16];
+        for (rev, tag) in [(4, String::new()), (0, tag_of(4))] {
+            let mut m = page(5, "", true, &[a], &ca);
+            m.base_rev = rev;
+            m.base_tag = tag.clone();
+            let s = sign(m, &ctrl);
+            assert!(
+                matches!(
+                    verify_manifest(&s, &pk(&ctrl), RELAY, 0, Asked::default()),
+                    Err(PullError::Malformed(_))
+                ),
+                "base ({rev}, {tag:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_first_page_starts_a_new_snapshot_mid_paging() {
+        // A first page (no cursor) arriving while paging starts over: its
+        // rev and tag become the snapshot's, and the earlier pages' list
+        // is dropped. Only a continuation carries the old snapshot on.
+        let ca = key();
+        let (a, b, c) = ([0x0au8; 16], [0x0bu8; 16], [0x0cu8; 16]);
+        let mut st = PullState::new();
+        assert_eq!(st.snapshot_page(&page(5, "", true, &[a], &ca)), None);
+        assert_eq!(st.page_floor(), Some(5));
+        let fresh = page(9, "", true, &[b], &ca);
+        assert_eq!(st.snapshot_page(&fresh), None);
+        assert_eq!(st.page_floor(), Some(9), "the new first page's rev");
+        assert_eq!(st.earlier_pages(), [b].into_iter().collect());
+        assert_eq!(st.asked().snap, Some((9, tag_of(9).as_str())));
+        // A continuation keeps the snapshot (first rev, its list) going.
+        let mut cont = page(10, &hex16(&b), false, &[c], &ca);
+        cont.base_rev = 9;
+        cont.base_tag = tag_of(9);
+        let done = st.snapshot_page(&cont).unwrap();
+        assert_eq!((done.rev, done.tag), (9, Some(tag_of(9))));
+        assert_eq!(done.listed, [b, c].into_iter().collect());
+    }
+
+    #[test]
+    fn a_paged_snapshot_removes_unlisted_files_only_after_its_last_page() {
+        let dir = temp_dir("pages");
+        let ca = key();
+        let (a, b, stale) = ([0x0au8; 16], [0x0bu8; 16], [0x0cu8; 16]);
+        apply_manifest(&dir, &page(1, "", false, &[stale], &ca)).unwrap();
+        let mut st = PullState::new();
+        assert_eq!(st.query(), "since=0");
+
+        let p1 = page(5, "", true, &[a], &ca);
+        let applied = apply_manifest_page(&dir, &p1, &st.earlier_pages()).unwrap();
+        assert!(applied.removed.is_empty());
+        assert!(
+            roots_file(&dir, &stale).exists(),
+            "not before the last page"
+        );
+        assert_eq!(st.snapshot_page(&p1), None);
+        assert!(st.paging());
+        assert_eq!(st.page_floor(), Some(5));
+        assert_eq!(
+            st.query(),
+            format!("since=0&after={}&snap=5&tag={}", hex16(&a), tag_of(5))
+        );
+        assert_eq!(st.asked().after, Some(hex16(&a).as_str()));
+        assert_eq!(st.asked().snap, Some((5, tag_of(5).as_str())));
+
+        let p2 = page(7, &hex16(&a), false, &[b], &ca);
+        let applied = apply_manifest_page(&dir, &p2, &st.earlier_pages()).unwrap();
+        assert_eq!(applied.removed, vec![stale]);
+        assert!(roots_file(&dir, &a).exists() && roots_file(&dir, &b).exists());
+        let done = st.snapshot_page(&p2).unwrap();
+        assert_eq!(
+            (done.rev, done.tag.clone()),
+            (5, Some(tag_of(5))),
+            "the first page's rev: the next request asks for every change after it"
+        );
+        assert_eq!(done.listed, [a, b].into_iter().collect());
+        st.set_since(done.rev, done.tag);
+        assert!(!st.paging());
+        assert_eq!(st.query(), format!("since=5&tag={}", tag_of(5)));
+
+        // A one-page snapshot is done at once; a refused page starts over.
+        let one = page(9, "", false, &[a], &ca);
+        assert_eq!(st.snapshot_page(&one).unwrap().rev, 9);
+        st.snapshot_page(&page(9, "", true, &[a], &ca));
+        st.restart_snapshot();
+        assert_eq!(
+            st.asked(),
+            Asked {
+                since: 5,
+                tag: Some(&tag_of(5)),
+                after: None,
+                snap: None,
+            }
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1052,7 +1625,10 @@ mod tests {
             let relay = m.relay_id.clone();
             assert!(
                 matches!(
-                    verify_manifest(&unsigned(m), &pk(&ctrl), &relay, 0),
+                    {
+                        let u = unsigned(m);
+                        verify_manifest(&u, &pk(&ctrl), &relay, 0, asked_for(&u)).map(|_| ())
+                    },
                     Err(PullError::Malformed(_))
                 ),
                 "case {i}"
@@ -1062,7 +1638,7 @@ mod tests {
         // Exactly at the limits is fine.
         let at = "a".repeat(usize::from(u16::MAX));
         let mut m = manifest(
-            1,
+            2,
             false,
             vec![RootsEntry {
                 network_id: at.clone(),
@@ -1072,7 +1648,7 @@ mod tests {
         );
         m.relay_id = at.clone();
         let s = sign(m, &ctrl);
-        assert!(verify_manifest(&s, &pk(&ctrl), &at, 0).is_ok());
+        assert!(verify_manifest(&s, &pk(&ctrl), &at, 0, asked_for(&s)).is_ok());
     }
 
     #[test]
@@ -1089,17 +1665,22 @@ mod tests {
             m.rev_tag = bad.into();
             assert!(
                 matches!(
-                    verify_manifest(&sign(m, &ctrl), &pk(&ctrl), RELAY, 0),
+                    {
+                        let s = sign(m, &ctrl);
+                        verify_manifest(&s, &pk(&ctrl), RELAY, 0, asked_for(&s)).map(|_| ())
+                    },
                     Err(PullError::Malformed(_))
                 ),
                 "{bad:?}"
             );
         }
-        let mut m = manifest(1, false, vec![], &[]);
+        let mut m = manifest(1, true, vec![], &[]);
         m.rev_tag.clear();
-        assert!(verify_manifest(&sign(m, &ctrl), &pk(&ctrl), RELAY, 0).is_ok());
-        let m = manifest(1, false, vec![], &[]);
-        assert!(verify_manifest(&sign(m, &ctrl), &pk(&ctrl), RELAY, 0).is_ok());
+        let s = sign(m, &ctrl);
+        assert!(verify_manifest(&s, &pk(&ctrl), RELAY, 0, asked_for(&s)).is_ok());
+        let m = manifest(2, false, vec![], &[]);
+        let s = sign(m, &ctrl);
+        assert!(verify_manifest(&s, &pk(&ctrl), RELAY, 0, asked_for(&s)).is_ok());
     }
 
     #[test]
@@ -1479,7 +2060,7 @@ mod tests {
                 names(&d)
             );
         }
-        let mut rd = RootsDir::new(&dir);
+        let mut rd = RootsDir::new(dir.as_path());
         let (diff, stats) = rd.scan().unwrap();
         assert_eq!(stats.files, 2);
         assert!(diff.errors.is_empty(), "{:?}", diff.errors);
@@ -1665,14 +2246,14 @@ mod tests {
         let v2 = signed(&g, 2, &[pk(&g2)]);
         apply(&dir, vec![entry(&id, &[v1, v2])]);
         // A fresh scanner (as after a restart) loads the rotated set.
-        let (diff, _) = RootsDir::new(&dir).scan().unwrap();
+        let (diff, _) = RootsDir::new(dir.as_path()).scan().unwrap();
         assert!(diff.errors.is_empty(), "{:?}", diff.errors);
         assert_eq!(diff.upsert, vec![(id, vec![pk(&g2)])]);
         // Other bytes that are not self-signed are refused, even if signed
         // by a key that once was trusted.
         let tampered = signed(&g, 2, &[pk(&g3)]);
         fs::write(roots_file(&dir, &id), format!("{}\n", rs_hex(&tampered))).unwrap();
-        let (diff, _) = RootsDir::new(&dir).scan().unwrap();
+        let (diff, _) = RootsDir::new(dir.as_path()).scan().unwrap();
         assert!(diff.upsert.is_empty());
         assert_eq!(diff.errors.len(), 1);
         fs::remove_dir_all(&dir).unwrap();
@@ -1688,16 +2269,16 @@ mod tests {
         apply(&dir, vec![entry(&id, &[v1.clone(), v2])]);
         // An older, self-signed set left on disk would roll the network back.
         fs::write(roots_file(&dir, &id), format!("{}\n", rs_hex(&v1))).unwrap();
-        let (diff, _) = RootsDir::new(&dir).scan().unwrap();
+        let (diff, _) = RootsDir::new(dir.as_path()).scan().unwrap();
         assert!(diff.upsert.is_empty());
         assert_eq!(diff.errors.len(), 1, "{:?}", diff.errors);
         // A corrupt pin refuses too.
         fs::write(pin_file(&dir, &id), "garbage\n").unwrap();
-        let (diff, _) = RootsDir::new(&dir).scan().unwrap();
+        let (diff, _) = RootsDir::new(dir.as_path()).scan().unwrap();
         assert!(diff.upsert.is_empty());
         // Without a pin, a self-signed set loads as before.
         fs::remove_file(pin_file(&dir, &id)).unwrap();
-        let (diff, _) = RootsDir::new(&dir).scan().unwrap();
+        let (diff, _) = RootsDir::new(dir.as_path()).scan().unwrap();
         assert_eq!(diff.upsert, vec![(id, vec![pk(&g)])]);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1713,26 +2294,35 @@ mod tests {
         let id = network_id_from_ca(&pk(&g));
         let name = format!("{}.roots", hex16(&id));
         fs::create_dir_all(dir.join(PINS_DIR)).unwrap();
-        for link in [
-            dir.join(format!(".{name}.tmp")),
-            dir.join(&name),
-            dir.join(PINS_DIR).join(format!(".{}.tmp", hex16(&id))),
-            dir.join(PINS_DIR).join(hex16(&id)),
-        ] {
+        // Symlinks at the two names a write ends at: the roots file and
+        // the pin. (Temp names carry a fresh random suffix and are created
+        // with `create_new`, so no link can be placed there beforehand.)
+        let pin = dir.join(PINS_DIR).join(hex16(&id));
+        for link in [dir.join(&name), pin.clone()] {
             std::os::unix::fs::symlink(&victim, &link).unwrap();
         }
-        // The pin is a symlink to a non-pin file: corrupt, refused.
+        // A pin that is a symlink to a non-pin file reads as corrupt: the
+        // entry is refused, and nothing is written anywhere.
         assert!(apply(&dir, vec![entry(&id, &[signed(&g, 1, &[pk(&g)])])])
             .upserted
             .is_empty());
-        fs::remove_file(dir.join(PINS_DIR).join(hex16(&id))).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
+        // Without it, the write renames over the roots-file symlink: the
+        // link is replaced by a regular file, its target is untouched.
+        fs::remove_file(&pin).unwrap();
         let applied = apply(&dir, vec![entry(&id, &[signed(&g, 1, &[pk(&g)])])]);
         assert_eq!(applied.upserted.len(), 1);
         assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
-        assert!(fs::symlink_metadata(dir.join(&name))
-            .unwrap()
-            .file_type()
-            .is_file());
+        for written in [dir.join(&name), pin] {
+            assert!(
+                fs::symlink_metadata(&written)
+                    .unwrap()
+                    .file_type()
+                    .is_file(),
+                "{}",
+                written.display()
+            );
+        }
         fs::remove_dir_all(&dir).unwrap();
         fs::remove_dir_all(&outside).unwrap();
     }
@@ -1845,11 +2435,15 @@ mod tests {
         // controller then answers with a full snapshot and takes no ack).
         p.set_since(6, None);
         assert_eq!(p.query(), format!("since=6&failed={}", hex16(&id)));
-        // A refused replay forgets the tag with the rev.
-        p.set_since(7, Some(tag_of(7)));
-        p.refused_replay();
-        assert_eq!((p.since(), p.tag()), (0, None));
-        assert_eq!(p.query(), "since=0");
+        // A refused replay asks from the rev (and tag) saved on disk, so a
+        // controller that is behind raises its rev to it (#457).
+        p.set_since(0, None);
+        p.failed.clear();
+        p.refused_replay(9, Some(tag_of(9)));
+        assert_eq!((p.since(), p.tag()), (9, Some(tag_of(9).as_str())));
+        assert_eq!(p.query(), format!("since=9&tag={}", tag_of(9)));
+        p.refused_replay(9, None);
+        assert_eq!(p.query(), "since=9");
     }
 
     #[test]
@@ -1875,7 +2469,11 @@ mod tests {
         assert!(q.ends_with("&failed_more=1"), "{q}");
         assert_eq!(q.matches(',').count() + 1, MAX_REPORTED_FAILURES);
 
-        // Successive reports rotate through every failure, wrapping.
+        // Not yet answered: the same window again (#456).
+        assert_eq!(p.next_failed_query(), q);
+        // Each answered pull moves to the next window, in id order; the
+        // last window ends at the last id (1000 = 15 * 64 + 40), and the
+        // one after starts over from the first.
         let ids_of = |q: &str| -> Vec<String> {
             q.trim_start_matches("&failed=")
                 .trim_end_matches("&failed_more=1")
@@ -1883,23 +2481,19 @@ mod tests {
                 .map(str::to_string)
                 .collect()
         };
-        let mut seen: HashSet<String> = ids_of(&q).into_iter().collect();
+        let first = ids_of(&q);
+        let mut seen: Vec<String> = Vec::new();
         let rounds = 1_000usize.div_ceil(MAX_REPORTED_FAILURES);
-        for _ in 1..rounds {
-            seen.extend(ids_of(&p.next_failed_query()));
+        let mut last = Vec::new();
+        for _ in 0..rounds {
+            last = ids_of(&p.next_failed_query());
+            seen.extend(last.iter().cloned());
+            p.set_since(u64::MAX, Some(tag_of(u64::MAX)));
         }
-        assert_eq!(
-            seen.len(),
-            1_000,
-            "every failure reported within {rounds} pulls"
-        );
-        let wrapped = ids_of(&p.next_failed_query());
-        assert_eq!(wrapped.len(), MAX_REPORTED_FAILURES);
-        // 16 windows of 64 cover 1024 slots: the last one wrapped past the
-        // end, so the next starts at the 25th id (1024 - 1000 = 24).
-        let mut id24 = [0u8; 16];
-        id24[..4].copy_from_slice(&24u32.to_be_bytes());
-        assert_eq!(wrapped[0], hex16(&id24), "continues cyclically");
+        assert_eq!(seen.len(), 1_000, "every failure once per cycle");
+        assert!(seen.windows(2).all(|w| w[0] < w[1]), "ascending");
+        assert_eq!(last.len(), 1_000 % MAX_REPORTED_FAILURES);
+        assert_eq!(ids_of(&p.next_failed_query()), first, "a new cycle");
 
         // Back under the cap: one complete report.
         let keep: Vec<[u8; 16]> = p.failed.keys().copied().take(3).collect();
