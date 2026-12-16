@@ -6,6 +6,7 @@
 pub mod clock;
 pub mod http;
 pub mod ipam;
+pub mod netmap_sign;
 pub mod presence;
 pub mod relay_assign;
 pub mod relay_http;

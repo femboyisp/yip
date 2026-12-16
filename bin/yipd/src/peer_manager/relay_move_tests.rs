@@ -207,6 +207,7 @@ impl Ctrl {
                 trusted_proxies: Default::default(),
                 enroll_limiter: Arc::new(EnrollLimiter::new(u32::MAX)),
                 relay_key: Some(Arc::new(key.clone())),
+                netmap_key: None,
                 relay_hub: store.relay_hub().clone(),
                 relay_nudge: Default::default(),
                 // An up-to-date relay is answered at once instead of held:

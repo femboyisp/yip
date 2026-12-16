@@ -791,6 +791,7 @@ mod tests {
             ca_addr: None,
             bootstrap_token_hex: None,
             ca_pubkeys: Vec::new(),
+            netmap_pubkey: None,
         }
     }
 

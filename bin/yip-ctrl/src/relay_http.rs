@@ -37,8 +37,15 @@ const RELAY_AUTH_FAILED: &str = "relay authentication failed";
 
 // ── Signing key ─────────────────────────────────────────────────────────────
 
-/// Load the relay manifest signing key from `path`: a 32-byte seed as 64
-/// hex characters, optionally followed by one newline.
+/// Load the relay manifest signing key from `path`
+/// ([`load_or_create_signing_key`]).
+pub fn load_or_create_relay_key(path: &Path) -> Result<SigningKey, String> {
+    load_or_create_signing_key(path, "relay signing key")
+}
+
+/// Load an Ed25519 signing key from `path`: a 32-byte seed as 64 hex
+/// characters, optionally followed by one newline. `what` names the key in
+/// errors.
 ///
 /// A missing file is created atomically: the seed is written and synced to
 /// a private (0600) temporary file in the same directory, which is then
@@ -46,14 +53,14 @@ const RELAY_AUTH_FAILED: &str = "relay authentication failed";
 /// existing file (even one appearing meanwhile) is never replaced. An
 /// existing file that is not a regular file, is accessible to group or
 /// others, or is malformed is refused.
-pub fn load_or_create_relay_key(path: &Path) -> Result<SigningKey, String> {
+pub fn load_or_create_signing_key(path: &Path, what: &str) -> Result<SigningKey, String> {
     let shown = path.display();
     if std::fs::symlink_metadata(path).is_ok() {
-        return read_relay_key(path);
+        return read_signing_key(path, what);
     }
     let name = path
         .file_name()
-        .ok_or_else(|| format!("relay signing key {shown} is not a file path"))?
+        .ok_or_else(|| format!("{what} {shown} is not a file path"))?
         .to_string_lossy();
     let tmp = path.with_file_name(format!(".{name}.tmp-{}", random_hex(8)));
 
@@ -69,7 +76,7 @@ pub fn load_or_create_relay_key(path: &Path) -> Result<SigningKey, String> {
     text.replace_range(.., &"0".repeat(text.len()));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("write relay signing key {}: {e}", tmp.display()));
+        return Err(format!("write {what} {}: {e}", tmp.display()));
     }
     let linked = std::fs::hard_link(&tmp, path);
     let _ = std::fs::remove_file(&tmp);
@@ -79,8 +86,8 @@ pub fn load_or_create_relay_key(path: &Path) -> Result<SigningKey, String> {
             Ok(key)
         }
         // Someone else's key won the race: use theirs, never replace it.
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_relay_key(path),
-        Err(e) => Err(format!("create relay signing key {shown}: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_signing_key(path, what),
+        Err(e) => Err(format!("create {what} {shown}: {e}")),
     }
 }
 
@@ -116,23 +123,22 @@ fn sync_parent(path: &Path) {
     let _ = path;
 }
 
-fn read_relay_key(path: &Path) -> Result<SigningKey, String> {
+/// Read an existing signing key (see [`load_or_create_signing_key`]).
+pub fn read_signing_key(path: &Path, what: &str) -> Result<SigningKey, String> {
     let shown = path.display();
     // Checked before opening too: opening a FIFO for reading blocks until
     // a writer comes, which would hang startup (#456).
-    let pre =
-        std::fs::metadata(path).map_err(|e| format!("stat relay signing key {shown}: {e}"))?;
+    let pre = std::fs::metadata(path).map_err(|e| format!("stat {what} {shown}: {e}"))?;
     if !pre.is_file() {
-        return Err(format!("relay signing key {shown} is not a regular file"));
+        return Err(format!("{what} {shown} is not a regular file"));
     }
-    let mut f =
-        std::fs::File::open(path).map_err(|e| format!("open relay signing key {shown}: {e}"))?;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("open {what} {shown}: {e}"))?;
     // Checked on the opened file, so it is the file that is read.
     let meta = f
         .metadata()
-        .map_err(|e| format!("stat relay signing key {shown}: {e}"))?;
+        .map_err(|e| format!("stat {what} {shown}: {e}"))?;
     if !meta.is_file() {
-        return Err(format!("relay signing key {shown} is not a regular file"));
+        return Err(format!("{what} {shown} is not a regular file"));
     }
     #[cfg(unix)]
     {
@@ -140,7 +146,7 @@ fn read_relay_key(path: &Path) -> Result<SigningKey, String> {
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
             return Err(format!(
-                "relay signing key {shown} has mode {mode:03o}; it must not be accessible \
+                "{what} {shown} has mode {mode:03o}; it must not be accessible \
                  to group or others (chmod 600)"
             ));
         }
@@ -151,15 +157,15 @@ fn read_relay_key(path: &Path) -> Result<SigningKey, String> {
     (&mut f)
         .take(66)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("read relay signing key {shown}: {e}"))?;
+        .map_err(|e| format!("read {what} {shown}: {e}"))?;
     let hex = buf.strip_suffix(b"\n").unwrap_or(&buf);
     let parsed = std::str::from_utf8(hex)
         .ok()
         .filter(|h| h.len() == 64)
         .and_then(|h| decode_hex_32(h).ok());
     buf.fill(0);
-    let mut seed = parsed
-        .ok_or_else(|| format!("relay signing key {shown} must hold exactly 64 hex characters"))?;
+    let mut seed =
+        parsed.ok_or_else(|| format!("{what} {shown} must hold exactly 64 hex characters"))?;
     let key = SigningKey::from_bytes(&seed);
     seed.fill(0);
     Ok(key)

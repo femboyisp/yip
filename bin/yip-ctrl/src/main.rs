@@ -4,7 +4,7 @@
 //!
 //! Subcommands:
 //! - `yip-ctrl serve --listen <addr> --db <path> --admin-token-file <path> [--trusted-proxy <ip,...>]
-//!   [--relay-signing-key <path> [--relay-dwell-secs <s>] [--relay-hydrate-timeout-secs <s>]
+//!   [--netmap-signing-key <path>] [--netmap-previous-key <path>] [--relay-signing-key <path> [--relay-dwell-secs <s>] [--relay-hydrate-timeout-secs <s>]
 //!   [--relay-max-moves <n>] [--relay-unhealthy-hold-secs <s>]]`
 //! - `yip-ctrl mesh create --db <path> --name <name> [--ipv4-cidr <cidr>] [--ipv6-cidr <cidr>] [--ca-addr <addr>] [--ca-public <hex>]`
 //! - `yip-ctrl ticket create --db <path> --mesh <mesh_id> [--max-uses <n>] [--ttl-secs <secs>] [--bootstrap-token <hex>]`
@@ -16,6 +16,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use yip_ctrl::http::{serve_http, CtrlServerState};
+use yip_ctrl::netmap_sign::{default_key_path, load_netmap_signer, NetmapSigner};
 use yip_ctrl::presence::PresenceHub;
 use yip_ctrl::relay_http::{
     load_or_create_relay_key, spawn_relay_reconciler, validate_timings, RECONCILE_INTERVAL,
@@ -56,6 +57,28 @@ fn num_flag<T: std::str::FromStr>(flags: &HashMap<String, String>, name: &str, d
     }
 }
 
+/// A `--flag <path>`'s path, `None` when absent; exits when it has none.
+fn path_flag(flags: &HashMap<String, String>, name: &str) -> Option<PathBuf> {
+    flags.get(name).map(|p| {
+        if p == "true" {
+            eprintln!("error: --{name} needs a path");
+            std::process::exit(2);
+        }
+        PathBuf::from(p)
+    })
+}
+
+/// The network map signing key (#464): `--netmap-signing-key`, else
+/// `<db>.netmap-key` ([`load_netmap_signer`]). Exits on an error.
+fn netmap_signer(flags: &HashMap<String, String>, db: &std::path::Path) -> NetmapSigner {
+    let key = path_flag(flags, "netmap-signing-key").unwrap_or_else(|| default_key_path(db));
+    let previous = path_flag(flags, "netmap-previous-key");
+    load_netmap_signer(&key, previous.as_deref()).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    })
+}
+
 /// The relay move timings from the `--relay-*` flags (spec defaults).
 fn relay_timings(flags: &HashMap<String, String>) -> MoveTimings {
     let d = MoveTimings::default();
@@ -78,6 +101,7 @@ fn print_usage() {
         "yip-ctrl — self-hosted yip coordination service\n\n\
          Usage:\n  \
            yip-ctrl serve --listen <ip:port> --db <sqlite-path> --admin-token-file <path> [--trusted-proxy <ip,...>]\n      \
+             [--netmap-signing-key <path> (default <db>.netmap-key)] [--netmap-previous-key <path>]\n      \
              [--relay-signing-key <path> [--relay-dwell-secs 50] [--relay-hydrate-timeout-secs 60]\n      \
              [--relay-max-moves 50] [--relay-unhealthy-hold-secs 600]]\n  \
            yip-ctrl mesh create --db <sqlite-path> --name <name> [--ipv4-cidr 10.42.0.0/16] [--ipv6-cidr <cidr>] [--ca-addr <ip:port>] [--ca-public <hex64>]\n  \
@@ -142,6 +166,9 @@ async fn main() {
                 Arc::new(key)
             });
             let timings = relay_timings(&flags);
+            let netmap_key = netmap_signer(&flags, &db);
+            // Nodes pin this (`control_public=` on a node enrolled earlier).
+            eprintln!("netmap signing key: {}", netmap_key.public_hex());
 
             let presence = Arc::new(PresenceHub::new());
             let store =
@@ -202,6 +229,7 @@ async fn main() {
                 relay_poll_hold: RELAY_LONG_POLL_TIMEOUT,
                 relay_clock,
                 relay_key,
+                netmap_key: Some(Arc::new(netmap_key)),
                 store,
                 admin_token: Arc::new(admin_token),
             };

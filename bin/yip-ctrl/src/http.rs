@@ -15,10 +15,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Notify, Semaphore};
 use yip_proto::ctrl::{
     ctrl_request_signing_bytes, parse_yip_sig_header, CreateMeshRequest, CreateTicketRequest,
-    CtrlEnrollRequest, CtrlHeartbeat, CtrlUploadCertRequest, NetmapDelta, UpdateRoutesRequest,
-    UpdateVisibilityRequest, CTRL_AUTH_SKEW_SECS,
+    CtrlEnrollRequest, CtrlHeartbeat, CtrlUploadCertRequest, NetmapDelta, NetmapFrame,
+    UpdateRoutesRequest, UpdateVisibilityRequest, CTRL_AUTH_SKEW_SECS,
 };
 
+use crate::netmap_sign::{NetmapSigner, StreamSigner};
 use crate::presence::MeshEvent;
 use crate::relay_http;
 use crate::relay_hub::RelayHub;
@@ -48,6 +49,10 @@ pub struct CtrlServerState {
     /// Signs relay roots manifests (`--relay-signing-key`); `None` turns
     /// the relay API off (its routes answer 404).
     pub relay_key: Option<Arc<SigningKey>>,
+    /// Signs every frame of a node's sync stream (#464); its public key is
+    /// in every enrolment response. `yip-ctrl serve` always sets it; `None`
+    /// sends unsigned frames, as a controller from before #464 did.
+    pub netmap_key: Option<Arc<NetmapSigner>>,
     /// The store's relay manifest notifications (`StoreHandle::relay_hub`).
     pub relay_hub: Arc<RelayHub>,
     /// Wakes the relay reconciler after a relay, roots or pin change.
@@ -471,11 +476,12 @@ pub(crate) fn check_admin_auth(
     Ok(())
 }
 
+/// Checks a node's `YipSig`; returns its node id and the request nonce.
 async fn verify_node_auth(
     state: &CtrlServerState,
     mesh_id: &str,
     req: &HttpRequest,
-) -> Result<String, (u16, String)> {
+) -> Result<(String, String), (u16, String)> {
     let hdr = req
         .headers
         .get("authorization")
@@ -513,7 +519,7 @@ async fn verify_node_auth(
         .check_and_record_nonce(&parsed.node_id, &parsed.nonce_hex, now, CTRL_AUTH_SKEW_SECS)
         .map_err(|e| (401, e.to_string()))?;
 
-    Ok(auth.node_id)
+    Ok((auth.node_id, parsed.nonce_hex))
 }
 
 pub(crate) fn parse_since_query(query: &str) -> Result<u64, (u16, String)> {
@@ -529,8 +535,8 @@ pub(crate) fn parse_since_query(query: &str) -> Result<u64, (u16, String)> {
     Ok(0)
 }
 
-async fn write_ndjson_chunk(stream: &mut TcpStream, delta: &NetmapDelta) -> std::io::Result<()> {
-    let mut line = serde_json::to_string(delta)
+async fn write_ndjson_chunk(stream: &mut TcpStream, frame: &NetmapFrame) -> std::io::Result<()> {
+    let mut line = serde_json::to_string(frame)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     line.push('\n');
     let chunk_hdr = format!("{:x}\r\n", line.len());
@@ -586,7 +592,8 @@ async fn handle_connection(
             enroll_req.endpoint =
                 effective_endpoint(enroll_req.endpoint.take(), enroll_req.listen_port, observed);
             match state.store.enroll_node(enroll_req).await {
-                Ok(resp) => {
+                Ok(mut resp) => {
+                    resp.netmap_pubkey = state.netmap_key.as_deref().map(NetmapSigner::public_hex);
                     let body = serde_json::to_string(&resp).unwrap_or_default();
                     write_json(&mut stream, 200, &body).await
                 }
@@ -598,7 +605,7 @@ async fn handle_connection(
         }
 
         ("POST", ["v1", "meshes", mesh_id, "cert"]) => {
-            let node_id = match verify_node_auth(&state, mesh_id, &req).await {
+            let (node_id, _) = match verify_node_auth(&state, mesh_id, &req).await {
                 Ok(id) => id,
                 Err((st, m)) => return write_error(&mut stream, st, &m).await,
             };
@@ -622,7 +629,7 @@ async fn handle_connection(
         }
 
         ("POST", ["v1", "meshes", mesh_id, "heartbeat"]) => {
-            let node_id = match verify_node_auth(&state, mesh_id, &req).await {
+            let (node_id, _) = match verify_node_auth(&state, mesh_id, &req).await {
                 Ok(id) => id,
                 Err((st, m)) => return write_error(&mut stream, st, &m).await,
             };
@@ -655,7 +662,7 @@ async fn handle_connection(
         }
 
         ("GET", ["v1", "meshes", mesh_id, "sync"]) => {
-            let node_id = match verify_node_auth(&state, mesh_id, &req).await {
+            let (node_id, nonce) = match verify_node_auth(&state, mesh_id, &req).await {
                 Ok(id) => id,
                 Err((st, m)) => return write_error(&mut stream, st, &m).await,
             };
@@ -663,6 +670,14 @@ async fn handle_connection(
                 Ok(r) => r,
                 Err((st, m)) => return write_error(&mut stream, st, &m).await,
             };
+            // Every frame is signed for this node and this request (#464).
+            let mut signer = StreamSigner::new(
+                state.netmap_key.as_deref(),
+                mesh_id,
+                &node_id,
+                &nonce,
+                last_rev,
+            );
             // Subscribe BEFORE reading initial deltas so no revision is missed in between.
             let mut rx = state.store.presence().subscribe(mesh_id);
 
@@ -687,7 +702,7 @@ async fn handle_connection(
 
             for delta in initial {
                 last_rev = delta.rev;
-                write_ndjson_chunk(&mut stream, &delta).await?;
+                write_ndjson_chunk(&mut stream, &signer.frame(delta)).await?;
             }
 
             let mut keepalive = tokio::time::interval(SYNC_KEEPALIVE_INTERVAL);
@@ -711,7 +726,7 @@ async fn handle_connection(
                             keepalive: true,
                             relays: None,
                         };
-                        if write_ndjson_chunk(&mut stream, &ka).await.is_err() {
+                        if write_ndjson_chunk(&mut stream, &signer.frame(ka)).await.is_err() {
                             break;
                         }
                     }
@@ -729,7 +744,7 @@ async fn handle_connection(
                                     .await
                                 {
                                     Ok(Some(delta)) => {
-                                        if write_ndjson_chunk(&mut stream, &delta).await.is_err() {
+                                        if write_ndjson_chunk(&mut stream, &signer.frame(delta)).await.is_err() {
                                             return Ok(());
                                         }
                                     }
@@ -747,7 +762,7 @@ async fn handle_connection(
                                     Ok(deltas) => {
                                         for delta in deltas {
                                             last_rev = delta.rev;
-                                            if write_ndjson_chunk(&mut stream, &delta).await.is_err() {
+                                            if write_ndjson_chunk(&mut stream, &signer.frame(delta)).await.is_err() {
                                                 return Ok(());
                                             }
                                         }

@@ -1198,6 +1198,8 @@ fn op_enroll_node(
         ca_addr,
         ca_pubkeys,
         bootstrap_token_hex,
+        // Filled in by the HTTP layer, which holds the key.
+        netmap_pubkey: None,
     })
 }
 

@@ -98,6 +98,11 @@ pub struct CtrlEnrollResponse {
     /// Optional `yip-ca` bootstrap token (hex) attached to the ticket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap_token_hex: Option<String>,
+    /// The controller's network map signing key (Ed25519, 64 hex chars,
+    /// #464): the node pins it and verifies every [`NetmapFrame`] with it.
+    /// `None` from a controller that does not sign.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub netmap_pubkey: Option<String>,
 }
 
 /// Request body for `POST /v1/meshes/{mesh_id}/cert`.
@@ -147,6 +152,175 @@ pub struct NetmapDelta {
     /// means "unchanged / not controller-managed".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relays: Option<Vec<RelayEndpoint>>,
+}
+
+/// One NDJSON line of a node's sync stream (#464): a [`NetmapDelta`] (its
+/// fields flattened, so a reader that knows only `NetmapDelta` decodes the
+/// same line) and the controller's signature over [`netmap_signing_bytes`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetmapFrame {
+    #[serde(flatten)]
+    pub delta: NetmapDelta,
+    /// Position in this stream: 0 for the first frame, then one more each.
+    #[serde(default)]
+    pub seq: u64,
+    /// The revision the frame was built on: the `since` the node asked
+    /// with, then the `rev` of the frame before.
+    #[serde(default)]
+    pub base_rev: u64,
+    /// Ed25519 signature (128 hex chars); `None` from a controller that
+    /// does not sign.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig: Option<String>,
+    /// A key rotation, on the first frame of a stream while the controller
+    /// has a previous key; the frame itself is signed by `rotate.to`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate: Option<CtrlKeyRotation>,
+}
+
+/// The controller's statement that its network map key moved from `from`
+/// to `to`, signed by `from` over [`rotation_signing_bytes`] (#464).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CtrlKeyRotation {
+    /// The previous public key (64 hex chars).
+    pub from: String,
+    /// The new public key (64 hex chars).
+    pub to: String,
+    /// `from`'s signature (128 hex chars).
+    pub sig: String,
+}
+
+/// Domain separation prefix for network map frame signatures.
+pub const NETMAP_FRAME_CONTEXT: &[u8] = b"yip-ctrl netmap frame v1\0";
+
+/// Domain separation prefix for network map key rotations.
+pub const NETMAP_ROTATION_CONTEXT: &[u8] = b"yip-ctrl netmap key rotation v1\0";
+
+/// Canonical bytes the controller signs, and the node verifies, for one
+/// frame of the sync stream for `node_id` in `mesh_id` opened with the
+/// request nonce `stream_nonce` (#464).
+///
+/// Every field of the delta is covered, in declaration order, each string
+/// after its length as a `u32` BE, each list after its count as a `u32` BE,
+/// each `Option` after a tag byte (0 none, 1 some), so distinct frames
+/// cannot encode identically. The delta and its peers are destructured in
+/// full: a field added to either fails to compile here instead of going
+/// out unsigned. `sig` and `rotate` are not covered (`rotate` carries its
+/// own signature).
+///
+/// # Panics
+///
+/// If a string or list is longer than `u32::MAX` (it never truncates). A
+/// node never reads a frame above 16 MiB.
+pub fn netmap_signing_bytes(
+    mesh_id: &str,
+    node_id: &str,
+    stream_nonce: &str,
+    frame: &NetmapFrame,
+) -> Vec<u8> {
+    fn len32(n: usize) -> [u8; 4] {
+        u32::try_from(n)
+            .expect("netmap field fits u32")
+            .to_be_bytes()
+    }
+    fn put_str(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&len32(s.len()));
+        out.extend_from_slice(s.as_bytes());
+    }
+    fn put_opt(out: &mut Vec<u8>, s: &Option<String>) {
+        match s {
+            None => out.push(0),
+            Some(s) => {
+                out.push(1);
+                put_str(out, s);
+            }
+        }
+    }
+    fn put_list(out: &mut Vec<u8>, l: &[String]) {
+        out.extend_from_slice(&len32(l.len()));
+        for s in l {
+            put_str(out, s);
+        }
+    }
+    let NetmapFrame {
+        delta,
+        seq,
+        base_rev,
+        sig: _,
+        rotate: _,
+    } = frame;
+    let NetmapDelta {
+        rev,
+        full_snapshot,
+        self_ipv4,
+        self_ipv6,
+        upsert_peers,
+        remove_peers,
+        keepalive,
+        relays,
+    } = delta;
+    let mut out = Vec::new();
+    out.extend_from_slice(NETMAP_FRAME_CONTEXT);
+    put_str(&mut out, mesh_id);
+    put_str(&mut out, node_id);
+    put_str(&mut out, stream_nonce);
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(&base_rev.to_be_bytes());
+    out.extend_from_slice(&rev.to_be_bytes());
+    out.push(u8::from(*full_snapshot));
+    out.push(u8::from(*keepalive));
+    put_opt(&mut out, self_ipv4);
+    put_opt(&mut out, self_ipv6);
+    out.extend_from_slice(&len32(upsert_peers.len()));
+    for p in upsert_peers {
+        let CtrlPeer {
+            node_id,
+            name,
+            public_key,
+            sign_pubkey,
+            pq_public_key,
+            cert_hex,
+            endpoint,
+            ipv4,
+            ipv6,
+            routes_v4,
+            routes_v6,
+            online,
+        } = p;
+        put_str(&mut out, node_id);
+        put_opt(&mut out, name);
+        put_str(&mut out, public_key);
+        put_str(&mut out, sign_pubkey);
+        put_opt(&mut out, pq_public_key);
+        put_opt(&mut out, cert_hex);
+        put_opt(&mut out, endpoint);
+        put_opt(&mut out, ipv4);
+        put_str(&mut out, ipv6);
+        put_list(&mut out, routes_v4);
+        put_list(&mut out, routes_v6);
+        out.push(u8::from(*online));
+    }
+    put_list(&mut out, remove_peers);
+    match relays {
+        None => out.push(0),
+        Some(list) => {
+            out.push(1);
+            out.extend_from_slice(&len32(list.len()));
+            for RelayEndpoint { id, uri } in list {
+                put_str(&mut out, id);
+                put_str(&mut out, uri);
+            }
+        }
+    }
+    out
+}
+
+/// Canonical bytes the previous key signs to hand over to the next one.
+pub fn rotation_signing_bytes(from: &[u8; 32], to: &[u8; 32]) -> Vec<u8> {
+    let mut out = NETMAP_ROTATION_CONTEXT.to_vec();
+    out.extend_from_slice(from);
+    out.extend_from_slice(to);
+    out
 }
 
 /// A relay assigned to a mesh by the controller (#386).
@@ -741,6 +915,239 @@ mod tests {
         };
         let rt: NetmapDelta = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
         assert_eq!(rt, with);
+    }
+
+    fn sample_peer() -> CtrlPeer {
+        CtrlPeer {
+            node_id: "n".into(),
+            name: Some("nm".into()),
+            public_key: "pk".into(),
+            sign_pubkey: "sk".into(),
+            pq_public_key: Some("pq".into()),
+            cert_hex: Some("c".into()),
+            endpoint: Some("e".into()),
+            ipv4: Some("4".into()),
+            ipv6: "6".into(),
+            routes_v4: vec!["r4".into()],
+            routes_v6: vec!["r6".into()],
+            online: true,
+        }
+    }
+
+    fn sample_frame() -> NetmapFrame {
+        NetmapFrame {
+            delta: NetmapDelta {
+                rev: 7,
+                full_snapshot: false,
+                self_ipv4: Some("a".into()),
+                self_ipv6: Some("b".into()),
+                upsert_peers: vec![sample_peer()],
+                remove_peers: vec!["gone".into()],
+                keepalive: false,
+                relays: Some(vec![RelayEndpoint {
+                    id: "r".into(),
+                    uri: "u".into(),
+                }]),
+            },
+            seq: 3,
+            base_rev: 6,
+            sig: None,
+            rotate: None,
+        }
+    }
+
+    /// Fixed input, exact bytes: a node and a controller upgraded
+    /// separately must keep signing and verifying the same encoding.
+    #[test]
+    fn netmap_signing_bytes_golden_vector() {
+        let mut f = sample_frame();
+        f.delta.rev = 0x0102_0304_0506_0708;
+        f.delta.full_snapshot = true;
+        f.delta.keepalive = true;
+        f.delta.self_ipv6 = None;
+        f.seq = 0x1112_1314_1516_1718;
+        f.base_rev = 0x2122_2324_2526_2728;
+        f.delta.upsert_peers[0].name = None;
+        f.delta.upsert_peers[0].online = false;
+        let mut want: Vec<u8> = b"yip-ctrl netmap frame v1\0".to_vec();
+        for part in [
+            &b"\x00\x00\x00\x02m1"[..],               // mesh id
+            &b"\x00\x00\x00\x02n1"[..],               // node id
+            &b"\x00\x00\x00\x03abc"[..],              // stream nonce
+            &b"\x11\x12\x13\x14\x15\x16\x17\x18"[..], // seq
+            &b"\x21\x22\x23\x24\x25\x26\x27\x28"[..], // base rev
+            &b"\x01\x02\x03\x04\x05\x06\x07\x08"[..], // rev
+            &b"\x01\x01"[..],                         // full snapshot, keepalive
+            &b"\x01\x00\x00\x00\x01a"[..],            // self ipv4
+            &b"\x00"[..],                             // self ipv6: none
+            &b"\x00\x00\x00\x01"[..],                 // 1 peer
+            &b"\x00\x00\x00\x01n"[..],                // node id
+            &b"\x00"[..],                             // name: none
+            &b"\x00\x00\x00\x02pk"[..],
+            &b"\x00\x00\x00\x02sk"[..],
+            &b"\x01\x00\x00\x00\x02pq"[..],
+            &b"\x01\x00\x00\x00\x01c"[..],
+            &b"\x01\x00\x00\x00\x01e"[..],
+            &b"\x01\x00\x00\x00\x014"[..],
+            &b"\x00\x00\x00\x016"[..],
+            &b"\x00\x00\x00\x01\x00\x00\x00\x02r4"[..],
+            &b"\x00\x00\x00\x01\x00\x00\x00\x02r6"[..],
+            &b"\x00"[..],                                  // offline
+            &b"\x00\x00\x00\x01\x00\x00\x00\x04gone"[..],  // removals
+            &b"\x01\x00\x00\x00\x01\x00\x00\x00\x01r"[..], // relays: 1, id
+            &b"\x00\x00\x00\x01u"[..],                     // uri
+        ] {
+            want.extend_from_slice(part);
+        }
+        assert_eq!(netmap_signing_bytes("m1", "n1", "abc", &f), want);
+
+        let empty = NetmapFrame {
+            delta: NetmapDelta {
+                rev: 0,
+                full_snapshot: false,
+                self_ipv4: None,
+                self_ipv6: None,
+                upsert_peers: vec![],
+                remove_peers: vec![],
+                keepalive: false,
+                relays: None,
+            },
+            seq: 0,
+            base_rev: 0,
+            sig: None,
+            rotate: None,
+        };
+        let mut want: Vec<u8> = b"yip-ctrl netmap frame v1\0".to_vec();
+        want.extend_from_slice(&[0; 4 * 3 + 8 * 3 + 2 + 1 + 1 + 4 + 4 + 1]);
+        assert_eq!(netmap_signing_bytes("", "", "", &empty), want);
+    }
+
+    #[test]
+    fn netmap_signing_bytes_change_with_every_field_but_the_signature() {
+        let base = netmap_signing_bytes("m", "n", "x", &sample_frame());
+        assert!(base.starts_with(NETMAP_FRAME_CONTEXT));
+        assert_ne!(base, netmap_signing_bytes("m2", "n", "x", &sample_frame()));
+        assert_ne!(base, netmap_signing_bytes("m", "n2", "x", &sample_frame()));
+        assert_ne!(base, netmap_signing_bytes("m", "n", "y", &sample_frame()));
+        let edits: Vec<fn(&mut NetmapFrame)> = vec![
+            |f| f.seq += 1,
+            |f| f.base_rev += 1,
+            |f| f.delta.rev += 1,
+            |f| f.delta.full_snapshot = true,
+            |f| f.delta.keepalive = true,
+            |f| f.delta.self_ipv4 = None,
+            |f| f.delta.self_ipv4 = Some("c".into()),
+            |f| f.delta.self_ipv6 = None,
+            |f| f.delta.self_ipv6 = Some("c".into()),
+            |f| f.delta.upsert_peers.clear(),
+            |f| f.delta.upsert_peers.push(sample_peer()),
+            |f| f.delta.upsert_peers[0].node_id = "o".into(),
+            |f| f.delta.upsert_peers[0].name = None,
+            |f| f.delta.upsert_peers[0].name = Some("nn".into()),
+            |f| f.delta.upsert_peers[0].public_key = "pl".into(),
+            |f| f.delta.upsert_peers[0].sign_pubkey = "sl".into(),
+            |f| f.delta.upsert_peers[0].pq_public_key = None,
+            |f| f.delta.upsert_peers[0].cert_hex = None,
+            |f| f.delta.upsert_peers[0].endpoint = None,
+            |f| f.delta.upsert_peers[0].ipv4 = None,
+            |f| f.delta.upsert_peers[0].ipv6 = "7".into(),
+            |f| f.delta.upsert_peers[0].routes_v4.clear(),
+            |f| f.delta.upsert_peers[0].routes_v4[0] = "r5".into(),
+            |f| f.delta.upsert_peers[0].routes_v6.clear(),
+            |f| f.delta.upsert_peers[0].routes_v6[0] = "r7".into(),
+            |f| f.delta.upsert_peers[0].online = false,
+            |f| f.delta.remove_peers.clear(),
+            |f| f.delta.remove_peers[0] = "gonf".into(),
+            |f| f.delta.relays = None,
+            |f| f.delta.relays = Some(vec![]),
+            |f| f.delta.relays.as_mut().unwrap()[0].id = "s".into(),
+            |f| f.delta.relays.as_mut().unwrap()[0].uri = "v".into(),
+        ];
+        for (i, edit) in edits.iter().enumerate() {
+            let mut f = sample_frame();
+            edit(&mut f);
+            assert_ne!(netmap_signing_bytes("m", "n", "x", &f), base, "edit {i}");
+        }
+        let mut f = sample_frame();
+        f.sig = Some("ab".repeat(64));
+        f.rotate = Some(CtrlKeyRotation {
+            from: "a".into(),
+            to: "b".into(),
+            sig: "c".into(),
+        });
+        assert_eq!(netmap_signing_bytes("m", "n", "x", &f), base);
+    }
+
+    #[test]
+    fn netmap_signing_bytes_are_unambiguous() {
+        // Bytes moved across a string boundary.
+        assert_ne!(
+            netmap_signing_bytes("ab", "c", "x", &sample_frame()),
+            netmap_signing_bytes("a", "bc", "x", &sample_frame())
+        );
+        // A route in v4 vs the same route in v6.
+        let mut a = sample_frame();
+        a.delta.upsert_peers[0].routes_v4 = vec!["x".into()];
+        a.delta.upsert_peers[0].routes_v6 = vec![];
+        let mut b = sample_frame();
+        b.delta.upsert_peers[0].routes_v4 = vec![];
+        b.delta.upsert_peers[0].routes_v6 = vec!["x".into()];
+        assert_ne!(
+            netmap_signing_bytes("m", "n", "x", &a),
+            netmap_signing_bytes("m", "n", "x", &b)
+        );
+        // `None` vs `Some("")`.
+        let mut c = sample_frame();
+        c.delta.self_ipv4 = Some(String::new());
+        let mut d = sample_frame();
+        d.delta.self_ipv4 = None;
+        assert_ne!(
+            netmap_signing_bytes("m", "n", "x", &c),
+            netmap_signing_bytes("m", "n", "x", &d)
+        );
+    }
+
+    #[test]
+    fn rotation_signing_bytes_are_domain_separated_and_ordered() {
+        let b = rotation_signing_bytes(&[1; 32], &[2; 32]);
+        let mut want = b"yip-ctrl netmap key rotation v1\0".to_vec();
+        want.extend_from_slice(&[1; 32]);
+        want.extend_from_slice(&[2; 32]);
+        assert_eq!(b, want);
+        assert_ne!(b, rotation_signing_bytes(&[2; 32], &[1; 32]));
+    }
+
+    /// A `yipd` that knows only `NetmapDelta` reads a signed frame, and a
+    /// frame from a controller that does not sign reads with no signature.
+    #[test]
+    fn a_frame_reads_as_a_delta_and_an_unsigned_delta_reads_as_a_frame() {
+        let mut f = sample_frame();
+        f.sig = Some("ab".repeat(64));
+        f.rotate = Some(CtrlKeyRotation {
+            from: "a".into(),
+            to: "b".into(),
+            sig: "c".into(),
+        });
+        let json = serde_json::to_string(&f).unwrap();
+        let old: NetmapDelta = serde_json::from_str(&json).unwrap();
+        assert_eq!(old, f.delta);
+        let back: NetmapFrame = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, f);
+
+        let unsigned = serde_json::to_string(&f.delta).unwrap();
+        let read: NetmapFrame = serde_json::from_str(&unsigned).unwrap();
+        assert_eq!(read.delta, f.delta);
+        assert_eq!((read.seq, read.base_rev), (0, 0));
+        assert_eq!(read.sig, None);
+        assert_eq!(read.rotate, None);
+        assert!(!unsigned.contains("\"sig\""));
+    }
+
+    #[test]
+    fn an_enrol_response_without_a_netmap_key_still_reads() {
+        let old = r#"{"mesh_id":"m","node_id":"n","ipv6":"fd00::1/128","revision":1}"#;
+        let r: CtrlEnrollResponse = serde_json::from_str(old).unwrap();
+        assert_eq!(r.netmap_pubkey, None);
     }
 
     fn sample_manifest() -> RelayManifest {
