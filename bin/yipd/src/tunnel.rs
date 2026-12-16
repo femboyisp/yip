@@ -72,6 +72,9 @@ fn pipeline_unsupported_reason(config: &Config) -> Option<&'static str> {
         Some("obf_psk")
     } else if config.rendezvous.is_some() {
         Some("rendezvous")
+    } else if config.control_url.is_some() && !config.ca_public.is_empty() {
+        // The controller may hand a CA-mesh node relays at any time (#386).
+        Some("controller-assigned relays")
     } else if config.cert.is_some() {
         Some("mesh membership")
     } else if config.cover_traffic_ms.is_some() {
@@ -112,6 +115,51 @@ fn should_use_pipeline(config: &Config, use_uring: bool) -> bool {
             None => true,
         }
 }
+/// A configured relay's id (#386): its config value (`ip:port`,
+/// `host:port`, `tls://host:port`, `reality://host:port`), the same form for
+/// the primary and the secondary.
+pub(crate) fn relay_id(r: &crate::config::Rendezvous) -> String {
+    match r {
+        crate::config::Rendezvous::Udp(addr) => addr.to_string(),
+        crate::config::Rendezvous::HostUdp { host, port } => format!("{host}:{port}"),
+        crate::config::Rendezvous::Tls { host, port } => format!("tls://{host}:{port}"),
+        crate::config::Rendezvous::Reality { host, port, .. } => {
+            format!("reality://{host}:{port}")
+        }
+    }
+}
+
+/// The `rendezvous_secondary` relay client (#386), with its id (the config
+/// value, [`relay_id`]), or `None` if none is configured. UDP entries only
+/// (config load rejects anything else); a `host:port` is resolved here, like
+/// `rendezvous=`.
+pub(crate) fn secondary_relay(
+    config: &Config,
+) -> io::Result<Option<(String, Box<dyn crate::rendezvous::Rendezvous>)>> {
+    let Some(secondary) = &config.rendezvous_secondary else {
+        return Ok(None);
+    };
+    let addr = match secondary {
+        crate::config::Rendezvous::Tls { .. } | crate::config::Rendezvous::Reality { .. } => {
+            return Ok(None)
+        }
+        crate::config::Rendezvous::Udp(addr) => *addr,
+        crate::config::Rendezvous::HostUdp { host, port } => (host.as_str(), *port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("rendezvous_secondary host {host}:{port} resolved to no addresses"),
+                )
+            })?,
+    };
+    Ok(Some((
+        relay_id(secondary),
+        Box::new(crate::rendezvous::ConfiguredServerRendezvous::new(addr)),
+    )))
+}
+
 /// Run the tunnel event loop over `config`'s TUN/TAP device and selected
 /// I/O driver, handshaking lazily in-loop as [`PeerManager`] needs to.
 ///
@@ -297,6 +345,13 @@ pub fn run(config: Config) -> io::Result<()> {
         membership,
         relay_only,
     );
+    if let Some(primary) = &config.rendezvous {
+        manager.set_primary_relay_id(relay_id(primary));
+    }
+    if let Some((id, rdv)) = secondary_relay(&config)? {
+        manager.add_relay(id, rdv);
+    }
+    manager.set_configured_secondary(config.rendezvous_secondary.clone());
     configure_manager(&mut manager, &config, true);
     let local_ipv4 = config
         .node_ipv4
@@ -564,6 +619,9 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
     // Enable anti-DPI obfuscation (3a) when the network `obf_psk` is configured.
     // `None` leaves the manager on the byte-identical 2a/2b/2c plaintext path.
     manager.set_obf_psk(config.obf_psk);
+    // Controllers assign relays only in CA meshes (#386); a `--control`
+    // node has CA keys but no roots, hence no membership.
+    manager.set_ca_keys_configured(!config.ca_public.is_empty());
     if !config.peer_allowed_ips.is_empty() {
         manager.set_peer_allowed_ips(config.peer_allowed_ips.clone());
     }
@@ -857,6 +915,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn relay_ids_are_the_config_form() {
+        use crate::config::Rendezvous;
+        assert_eq!(
+            relay_id(&Rendezvous::Udp("192.0.2.1:4000".parse().unwrap())),
+            "192.0.2.1:4000"
+        );
+        assert_eq!(
+            relay_id(&Rendezvous::HostUdp {
+                host: "relay.example".into(),
+                port: 4000
+            }),
+            "relay.example:4000"
+        );
+        assert_eq!(
+            relay_id(&Rendezvous::Tls {
+                host: "relay.example".into(),
+                port: 443
+            }),
+            "tls://relay.example:443"
+        );
+    }
+
+    #[test]
     fn pipeline_falls_back_for_control_plane_and_defense_features() {
         let base =
             "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
@@ -872,6 +953,26 @@ mod tests {
         assert_eq!(reason(""), None);
         assert_eq!(reason(psk), Some("obf_psk"));
         assert_eq!(reason("rendezvous=127.0.0.1:51822\n"), Some("rendezvous"));
+        // A controller can assign relays (#386) to a node in a CA mesh, even
+        // one started without `rendezvous=`; meshes without a CA get none.
+        let mut ctrl = Config::parse(base).expect("valid config");
+        ctrl.control_url = Some("https://ctrl.example".into());
+        assert_eq!(pipeline_unsupported_reason(&ctrl), None);
+        ctrl.ca_public = vec![[9; 32]];
+        assert_eq!(
+            pipeline_unsupported_reason(&ctrl),
+            Some("controller-assigned relays")
+        );
+        // The same condition lets the manager take controller relays, on
+        // every shard.
+        for owns in [true, false] {
+            let mut pm = crate::peer_manager::testutil::test_peer_manager();
+            configure_manager(&mut pm, &ctrl, owns);
+            assert!(pm.ca_keys_configured(), "owns_membership={owns}");
+        }
+        let mut pm = crate::peer_manager::testutil::test_peer_manager();
+        configure_manager(&mut pm, &Config::parse(base).unwrap(), true);
+        assert!(!pm.ca_keys_configured());
         assert_eq!(reason("cover_traffic_ms=50\n"), Some("cover_traffic_ms"));
         let defense =
             Config::parse(&format!("{base}{psk}traffic_defense=balanced\n")).expect("valid config");

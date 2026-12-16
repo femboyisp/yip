@@ -85,6 +85,7 @@ use crate::handshake::{Established, HandshakeState, PacketType};
 use crate::membership::Membership;
 use crate::mode::TunnelMode;
 use crate::path::{PathAction, PathKind, PathStage, PathState};
+use crate::relay_set::RelaySet;
 use crate::rendezvous::{RdvEvent, Rendezvous};
 
 pub const MAX_JITTER_QUEUE: usize = 1024;
@@ -136,7 +137,7 @@ const HANDSHAKE_TOTAL_MS: u64 = 90_000;
 /// How often (ms) we re-emit `register(local_node_id)` to the rendezvous
 /// server so it keeps our reflexive UDP binding fresh (only when a rendezvous
 /// server is configured).
-const REG_REFRESH_MS: u64 = 20_000;
+pub(crate) const REG_REFRESH_MS: u64 = 20_000;
 
 /// Minimum spacing (ms) between successive `lookup` datagrams for the same
 /// peer while it is still searching for a candidate — debounces the
@@ -377,6 +378,9 @@ struct Peer {
     /// When we last emitted a `lookup` for this peer (debounces `NeedLookup`);
     /// `None` until the first lookup is sent.
     last_lookup_ms: Option<u64>,
+    /// Which relays hold this peer and which one its relayed egress uses
+    /// (#386); see [`relay::RelayTrack`].
+    relay_track: relay::RelayTrack,
     /// Per-peer session obfuscation key = `yip_obf::derive_key(&hp_key)`, set
     /// when the peer reaches `Established` *and* obfuscation is enabled
     /// (`PeerManager::obf_key.is_some()`); `None` otherwise. Used to wrap/unwrap
@@ -485,13 +489,32 @@ pub struct PeerManager {
     /// budget turned away, so every peer gets its turn.
     lookup_cursor: usize,
     lookup_refused_at: Option<usize>,
-    /// The configured rendezvous+relay client, or `None` for a pure-2a
-    /// (direct-only) deployment. When `None`, `on_udp`/`on_tun`/`tick` never
-    /// consult the path SM and behave byte-identically to 2a.
-    rendezvous: Option<Box<dyn Rendezvous>>,
-    /// Rendezvous server address (kept on worker shards so they can forward
-    /// rendezvous replies to shard 0 and wrap relayed egress).
-    rdv_server_addr: Option<SocketAddr>,
+    /// The configured rendezvous+relay clients (one or two, #386), each with
+    /// its own registration timer and liveness; empty for a pure-2a
+    /// (direct-only) deployment and on worker shards. When empty,
+    /// `on_udp`/`on_tun`/`tick` never consult the path SM and behave
+    /// byte-identically to 2a.
+    pub(super) relays: RelaySet,
+    /// The relay server addresses (also kept on worker shards, which hold no
+    /// relay clients, so they forward relay replies to shard 0 and wrap
+    /// relayed egress).
+    rdv_server_addrs: Vec<SocketAddr>,
+    /// The relay slot delivering the `Relayed` datagram being handled; the
+    /// relayed handlers credit it (`note_relayed_ok`) once the payload opens.
+    relay_rx_pending: Option<usize>,
+    /// The last controller relay list refused (#386), so each bad list is
+    /// warned about once.
+    pub(super) relay_list_refused: Option<Vec<yip_proto::ctrl::RelayEndpoint>>,
+    /// A relay-only node logged that it ignores controller relay lists.
+    pub(super) relay_list_relay_only_logged: bool,
+    /// A node without CA keys logged that it ignores controller relay lists.
+    pub(super) relay_list_no_ca_logged: bool,
+    /// The config pins CA keys (`ca_public`): a CA mesh, the only kind a
+    /// controller assigns relays to (#386). Set on every shard; unlike
+    /// `has_membership` it needs no roots, which a `--control` node lacks.
+    ca_keys_configured: bool,
+    /// `now_ms` of the latest tick: the clock relay status ages are read on.
+    last_tick_ms: u64,
     /// The mesh membership directory (2c), or `None` for a pure-2a/2b
     /// deployment. When `None`, every membership branch is skipped and the
     /// manager behaves byte-identically to 2a/2b: no cert is presented or
@@ -506,19 +529,6 @@ pub struct PeerManager {
     default_kem: yip_crypto::PqKemAlgorithm,
     /// Handshake fragment reassembler for incoming fragmented flights.
     handshake_reassembler: yip_wire::fragment::HandshakeReassembler,
-    /// When we last emitted `register(local_node_id)` (see [`REG_REFRESH_MS`]).
-    last_register_ms: u64,
-    /// The registration-refresh spacing to apply the NEXT time
-    /// `last_register_ms` is checked against `now_ms`. `REG_REFRESH_MS`
-    /// exactly when obfuscation is off (byte-identical timing); re-rolled via
-    /// `jitter_ms(REG_REFRESH_MS)` after every register fire when
-    /// `obf_key.is_some()` (3a) — stored and compared, never re-derived
-    /// per-tick.
-    reg_refresh_ms: u64,
-    /// Whether we have registered at least once (so the first `tick` registers
-    /// promptly rather than waiting a full [`REG_REFRESH_MS`] interval — the
-    /// loop clock starts at 0).
-    registered_once: bool,
     /// Monotonic freshness counter for signed registrations (#37 Task 5):
     /// bumped every time `tick_dispatch` emits a registration, and passed to
     /// `Membership::sign_registration` when membership is configured. Never
@@ -639,6 +649,9 @@ pub struct PeerManager {
     /// The `cert=` file a renewed certificate is saved to; `None` when the
     /// certificate was given inline.
     cert_path: Option<std::path::PathBuf>,
+    /// The `rendezvous_secondary` this node started with (shard 0 only): a
+    /// reload that changes it is reported as needing a restart.
+    configured_secondary: Option<crate::config::Rendezvous>,
     /// The command line's `--cert`, which `reload` applies again to the
     /// config it re-reads; `None` without the flag.
     cert_override: Option<std::path::PathBuf>,
@@ -696,17 +709,27 @@ pub struct ReloadReport {
     pub removed_peers: usize,
     pub updated_peers: usize,
     pub preserved_peers: usize,
+    /// Config keys whose change this reload left alone: they take effect
+    /// only after a restart.
+    pub restart_required: Vec<&'static str>,
 }
 
 impl ReloadReport {
     pub fn summary(&self) -> String {
-        format!(
+        let summary = format!(
             "configuration reloaded from {}: {} peers added, {} peers removed, {} peers updated, {} sessions preserved",
             self.path.display(),
             self.added_peers,
             self.removed_peers,
             self.updated_peers,
             self.preserved_peers,
+        );
+        if self.restart_required.is_empty() {
+            return summary;
+        }
+        format!(
+            "{summary}; {} changed (restart required)",
+            self.restart_required.join(", ")
         )
     }
 }
@@ -807,6 +830,7 @@ impl PeerManager {
                 path_kind: None,
                 relay: false,
                 last_lookup_ms: None,
+                relay_track: relay::RelayTrack::default(),
                 session_obf_key: None,
                 last_activity_ms: 0,
                 next_idle_tick_ms: 0,
@@ -841,16 +865,23 @@ impl PeerManager {
             server_retries_in_window: 0,
             lookup_cursor: 0,
             lookup_refused_at: None,
-            rdv_server_addr: rendezvous.as_ref().map(|r| r.server_addr()),
+            rdv_server_addrs: rendezvous.iter().map(|r| r.server_addr()).collect(),
+            relay_rx_pending: None,
+            relay_list_refused: None,
+            relay_list_relay_only_logged: false,
+            relay_list_no_ca_logged: false,
+            ca_keys_configured: false,
+            last_tick_ms: 0,
             has_membership: membership.is_some(),
-            rendezvous,
+            relays: RelaySet::new(
+                rendezvous
+                    .map(|r| vec![(r.server_addr().to_string(), r)])
+                    .unwrap_or_default(),
+            ),
             membership,
             local_node_id: node_id(&local_pub),
             default_kem: yip_crypto::PqKemAlgorithm::MlKem768,
             handshake_reassembler: yip_wire::fragment::HandshakeReassembler::new(),
-            last_register_ms: 0,
-            reg_refresh_ms: REG_REFRESH_MS,
-            registered_once: false,
             reg_seq: now_wall_clock_ms(),
             egress: Vec::new(),
             tick_egress: Vec::new(),
@@ -893,6 +924,7 @@ impl PeerManager {
             last_cert_check_ms: 0,
             cert_renewal: cert_renewal::CertRenewal::default(),
             cert_path: None,
+            configured_secondary: None,
             cert_override: None,
             fec_config: crate::control::FecConfig::default(),
             daita_stats: DaitaStats::default(),
@@ -1013,7 +1045,7 @@ impl PeerManager {
         let mut path = if self.relay_only {
             PathState::relay_only(now_ms)
         } else {
-            PathState::new(!endpoints.is_empty(), self.rendezvous.is_some(), now_ms)
+            PathState::new(!endpoints.is_empty(), !self.relays.is_empty(), now_ms)
         };
         for ep in &endpoints {
             path.on_direct_addr(*ep);
@@ -1043,6 +1075,7 @@ impl PeerManager {
             path_kind: None,
             relay: false,
             last_lookup_ms: None,
+            relay_track: relay::RelayTrack::default(),
             session_obf_key: None,
             last_activity_ms: 0,
             next_idle_tick_ms: 0,
@@ -1075,12 +1108,191 @@ impl PeerManager {
         self.obf_key = obf_psk.map(|p| yip_obf::derive_key(&p));
     }
 
-    /// Record the rendezvous server address (used on worker shards where
-    /// `self.rendezvous` is `None`).
-    pub fn set_rdv_server_addr(&mut self, addr: Option<SocketAddr>) {
-        if addr.is_some() {
-            self.rdv_server_addr = addr;
+    /// Record the relay server addresses (used on worker shards, which hold
+    /// no relay clients). An empty or unchanged list leaves them as they are.
+    pub fn set_rdv_server_addrs(&mut self, addrs: Vec<SocketAddr>) {
+        // Shard 0 re-sends its list every registration refresh: an unchanged
+        // one changes nothing.
+        if !addrs.is_empty() && addrs != self.rdv_server_addrs {
+            self.rdv_server_addrs = addrs;
+            self.rdv_server_addrs.truncate(crate::relay_set::MAX_RELAYS);
         }
+    }
+
+    /// Name the primary relay by its config value (as the secondary is
+    /// named), instead of the address [`PeerManager::new`] names it by.
+    pub fn set_primary_relay_id(&mut self, id: String) {
+        self.relays.set_id(0, id);
+    }
+
+    /// Add a relay (the `rendezvous_secondary`, #386) after the one passed to
+    /// [`PeerManager::new`]. Called before the event loop starts.
+    pub fn add_relay(&mut self, id: String, rdv: Box<dyn Rendezvous>) {
+        self.relays.push(id, rdv);
+        self.rdv_server_addrs = self.relays.addrs();
+    }
+
+    /// Swap in a new relay list (#386, for the controller's lists). Relays
+    /// whose id and address are unchanged keep their timers and liveness
+    /// ([`RelaySet::replace`]); a slot index can shift, so each peer's
+    /// per-slot relay state (found bits, their ages, the relay it was last
+    /// heard through) is remapped by relay id and address, and state for a
+    /// relay that left (or moved) is dropped. The carrying mask is
+    /// recomputed every tick and needs no remap; shard 0 announces any
+    /// changed relay pick to worker shards on its next tick.
+    pub fn replace_relays(&mut self, next: Vec<(String, Box<dyn Rendezvous>)>) {
+        let old: Vec<(String, SocketAddr)> = self
+            .relays
+            .status(0)
+            .into_iter()
+            .map(|s| (s.id, s.addr))
+            .collect();
+        let new_keys: Vec<(String, SocketAddr)> = next
+            .iter()
+            .take(crate::relay_set::MAX_RELAYS)
+            .map(|(id, r)| (id.clone(), r.server_addr()))
+            .collect();
+        let moved: Vec<Option<usize>> = old
+            .iter()
+            .map(|k| new_keys.iter().position(|n| n == k))
+            .collect();
+        self.relays.replace(next);
+        self.rdv_server_addrs = self.relays.addrs();
+        let announce = self.num_shards > 1 && self.shard_id == 0;
+        if announce {
+            // Worker shards learn the new addresses (so a new relay's
+            // datagrams still reach shard 0 and relayed egress may go to it)
+            // before any `RelayVia` naming one: same channel, in order.
+            self.shard_msgs.push(crate::sharding::ShardMsg::RelayAddrs(
+                self.rdv_server_addrs.clone(),
+            ));
+        }
+        for p in &mut self.peers {
+            p.relay_track.remap(&moved);
+            if announce {
+                // Re-announce every relayed peer's relay on the next tick.
+                p.relay_track.via = None;
+            }
+        }
+    }
+
+    /// Take the controller's relay list (#386). The list must pass
+    /// [`crate::relay_set::check_relay_list`] (one or two distinct unicast
+    /// UDP `ip:port` entries; the sync thread has resolved any `host:port`
+    /// and already dropped lists that fail it); otherwise the current relays
+    /// stay and the list is warned about once. A relay-only node
+    /// (`rendezvous=tls://` or `reality://`) and a node without CA keys
+    /// (controllers assign relays only in CA meshes) ignore controller lists,
+    /// logged once. An entry at the address of a current relay keeps that
+    /// relay's id (e.g. a configured `host:port`), hence its state; a new one
+    /// is named by its `ip:port`. When the node had no relay, peers not yet
+    /// connecting (idle, or with a failed path search) start over, so they
+    /// punch and relay instead of staying failed.
+    pub fn set_relay_list(&mut self, list: &[yip_proto::ctrl::RelayEndpoint], now_ms: u64) {
+        if self.shard_id != 0 {
+            return;
+        }
+        if self.relay_only {
+            if !self.relay_list_relay_only_logged {
+                self.relay_list_relay_only_logged = true;
+                eprintln!(
+                    "yipd: this node relays over TLS/REALITY; ignoring the controller's relay list"
+                );
+            }
+            return;
+        }
+        if !self.ca_keys_configured {
+            if !self.relay_list_no_ca_logged {
+                self.relay_list_no_ca_logged = true;
+                eprintln!("yipd: this node has no CA keys (ca_public); ignoring the controller's relay list");
+            }
+            return;
+        }
+        let own_port = (self.listen_port != 0).then_some(self.listen_port);
+        let mut next = match crate::relay_set::check_relay_list(list, own_port) {
+            Ok(next) => next,
+            Err(why) => {
+                if self.relay_list_refused.as_deref() != Some(list) {
+                    eprintln!("yipd: refusing the controller's relay list: {why}; keeping the current relays");
+                    self.relay_list_refused = Some(list.to_vec());
+                }
+                return;
+            }
+        };
+        self.relay_list_refused = None;
+        let current: Vec<(String, SocketAddr)> = self
+            .relays
+            .status(now_ms)
+            .into_iter()
+            .map(|s| (s.id, s.addr))
+            .collect();
+        for (id, addr) in &mut next {
+            if let Some((cur_id, _)) = current.iter().find(|(_, a)| a == addr) {
+                id.clone_from(cur_id);
+            }
+        }
+        if current == next {
+            return;
+        }
+        let had_relays = !self.relays.is_empty();
+        self.replace_relays(
+            next.into_iter()
+                .map(|(id, addr)| {
+                    let rdv: Box<dyn Rendezvous> =
+                        Box::new(crate::rendezvous::ConfiguredServerRendezvous::new(addr));
+                    (id, rdv)
+                })
+                .collect(),
+        );
+        if !had_relays {
+            for p in &mut self.peers {
+                let restart = match p.state {
+                    PeerSessionState::Idle => true,
+                    PeerSessionState::Established(_) => false,
+                    _ => p.path.stage() == crate::path::PathStage::Failed,
+                };
+                if !restart {
+                    continue;
+                }
+                p.path = PathState::new(p.endpoint.is_some(), true, now_ms);
+                if let Some(ep) = p.endpoint {
+                    p.path.on_direct_addr(ep);
+                }
+            }
+        }
+    }
+
+    /// Each relay's state for the control socket's status, as of the latest
+    /// tick.
+    pub fn relay_status(&self) -> Vec<crate::relay_set::RelayStatus> {
+        self.relays.status(self.last_tick_ms)
+    }
+
+    /// Worker shards: relayed egress for the peer `peer_pk` goes to the relay
+    /// at `addr` (shard 0's `ShardMsg::RelayVia`).
+    pub fn set_relay_via(&mut self, peer_pk: [u8; 32], addr: SocketAddr) {
+        if let Some(idx) = self.index_of_pubkey(&peer_pk) {
+            self.peers[idx].relay_track.via = Some(addr);
+        }
+    }
+
+    /// Shard 0: a worker queue dropped the `ShardMsg::RelayVia` for
+    /// `peer_pk`, so forget the announcement; the next tick makes it again.
+    pub fn relay_via_lost(&mut self, peer_pk: &[u8; 32]) {
+        if let Some(idx) = self.index_of_pubkey(peer_pk) {
+            self.peers[idx].relay_track.via = None;
+        }
+    }
+
+    /// Record whether the config pins CA keys (`ca_public`), on every shard:
+    /// only then are controller relay lists taken (#386).
+    pub fn set_ca_keys_configured(&mut self, configured: bool) {
+        self.ca_keys_configured = configured;
+    }
+
+    /// Whether the config pins CA keys (see [`Self::set_ca_keys_configured`]).
+    pub fn ca_keys_configured(&self) -> bool {
+        self.ca_keys_configured
     }
 
     /// Record whether mesh membership/discovery is enabled (even on worker shards
@@ -1097,7 +1309,7 @@ impl PeerManager {
         // large multi-peer meshes cannot trigger unbounded O(N_peers) work.
         const MAX_ROAM_PEEK_KEYS: usize = 64;
 
-        if self.rdv_server_addr == Some(src) {
+        if self.rdv_server_addrs.contains(&src) {
             return true;
         }
         let Some(net_key) = self.obf_key else {
@@ -1642,10 +1854,7 @@ impl PeerManager {
             };
             (true, vec![hop], total_rtt)
         } else {
-            let relay_ep = self
-                .rendezvous
-                .as_ref()
-                .map(|r| r.server_addr().to_string());
+            let relay_ep = self.rdv_server_addrs.first().map(ToString::to_string);
             let relay_rtt = (total_rtt * 0.42).max(4.0);
             let hop1 = crate::control::HopTrace {
                 hop_index: 1,
@@ -1944,6 +2153,11 @@ impl PeerManager {
         Some(elapsed.saturating_mul(10) >= total_ttl.saturating_mul(7))
     }
 
+    /// Records the `rendezvous_secondary` this node started with.
+    pub fn set_configured_secondary(&mut self, secondary: Option<crate::config::Rendezvous>) {
+        self.configured_secondary = secondary;
+    }
+
     /// Sets the `--cert` file that overrides the config's `cert=` on reload.
     pub fn set_cert_override(&mut self, path: Option<std::path::PathBuf>) {
         self.cert_override = path;
@@ -2160,6 +2374,9 @@ impl PeerManager {
     ) -> yip_proto::ctrl::NetmapDelta {
         let vetted = self.vet_netmap_delta(delta);
         self.apply_vetted_netmap_delta(&vetted);
+        if let Some(list) = &vetted.relays {
+            self.set_relay_list(list, self.last_tick_ms);
+        }
         vetted
     }
 
@@ -2180,6 +2397,8 @@ impl PeerManager {
             upsert_peers: Vec::new(),
             remove_peers: Vec::new(),
             keepalive: delta.keepalive,
+            // Checked where it is used (`set_relay_list`); workers ignore it.
+            relays: delta.relays.clone(),
         };
         if delta.keepalive {
             return out;
@@ -2904,7 +3123,7 @@ impl PeerManager {
         let mut path = if self.relay_only {
             PathState::relay_only(0)
         } else {
-            PathState::new(cfg.endpoint.is_some(), self.rendezvous.is_some(), 0)
+            PathState::new(cfg.endpoint.is_some(), !self.relays.is_empty(), 0)
         };
         if let Some(ep) = cfg.endpoint {
             path.on_direct_addr(ep);
@@ -2938,6 +3157,7 @@ impl PeerManager {
             path_kind: None,
             relay: false,
             last_lookup_ms: None,
+            relay_track: relay::RelayTrack::default(),
             session_obf_key: None,
             last_activity_ms: 0,
             next_idle_tick_ms: 0,
@@ -3067,6 +3287,16 @@ impl PeerManager {
                 "cannot change cert or threshold_ca_server via dynamic reload (restart required)"
                     .into(),
             );
+        }
+
+        // The relays are bound at start (shard 0 holds them); a changed
+        // secondary is logged and left alone, like the primary.
+        let mut restart_required = Vec::new();
+        if self.shard_id == 0 && new_config.rendezvous_secondary != self.configured_secondary {
+            eprintln!(
+                "reload_config: rendezvous_secondary changed; the running relays are kept (restart required)"
+            );
+            restart_required.push("rendezvous_secondary");
         }
 
         // Keep the node's own config path when another file was named: the
@@ -3229,6 +3459,7 @@ impl PeerManager {
             removed_peers,
             updated_peers,
             preserved_peers,
+            restart_required,
         })
     }
 
@@ -3261,10 +3492,7 @@ impl PeerManager {
             jitter_max_ms: self.traffic_defense.jitter_max_ms,
         });
 
-        let rendezvous = self
-            .rendezvous
-            .as_ref()
-            .map(|r| r.server_addr().to_string());
+        let rendezvous = self.rdv_server_addrs.first().map(ToString::to_string);
 
         let net_id = self.network_id_hex();
         let network_id = if net_id.is_empty() {
@@ -3388,12 +3616,14 @@ impl PeerManager {
 
     // ── rendezvous / path helpers ─────────────────────────────────────────
 
-    /// The configured rendezvous server address (only meaningful when a
-    /// rendezvous is configured; falls back to the unspecified address).
+    /// The primary relay's address: the nominal target and `peer_addr` of a
+    /// relayed peer (only meaningful when a relay is configured; falls back to
+    /// the unspecified address). Where relayed egress really goes is
+    /// `relay_wrap`'s choice.
     fn server_addr(&self) -> SocketAddr {
-        self.rendezvous
-            .as_ref()
-            .map(|r| r.server_addr())
+        self.rdv_server_addrs
+            .first()
+            .copied()
             .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)))
     }
 
@@ -3773,12 +4003,7 @@ impl PeerManager {
         // unwrap it before handing the plaintext `yip_rendezvous::Message`
         // bytes to `on_rdv`, then wrap only the peer-directed egress it
         // yields. Wrong key / wrong ptype ⇒ drop (fail-closed), never a panic.
-        let server = self
-            .rendezvous
-            .as_ref()
-            .map(|r| r.server_addr())
-            .or(self.rdv_server_addr);
-        if Some(src) == server {
+        if self.rdv_server_addrs.contains(&src) {
             let Some(key) = self.obf_key else {
                 return DispatchOut::None;
             };
@@ -3788,7 +4013,7 @@ impl PeerManager {
             if ptype != yip_obf::RDV_TYPE {
                 return DispatchOut::None;
             }
-            let (tun, tun_batch, udp) = own_dispatch(self.on_rdv(&body, now_ms));
+            let (tun, tun_batch, udp) = own_dispatch(self.on_rdv(src, &body, now_ms));
             return self.finish_wrapped(tun, tun_batch, udp, now_ms);
         }
         let Some(plain) = self.deobf_ingress_at(src, dg, now_ms) else {
@@ -3904,10 +4129,8 @@ impl PeerManager {
         // Rendezvous-server demux: a datagram from the configured server is a
         // control/relay message, not peer traffic. Skipped entirely when no
         // rendezvous is configured (pure-2a: no server-addr check at all).
-        if let Some(server) = self.rendezvous.as_ref().map(|r| r.server_addr()) {
-            if src == server {
-                return self.on_rdv(dg, now_ms);
-            }
+        if self.relays.slot_of(src).is_some() {
+            return self.on_rdv(src, dg, now_ms);
         }
         if dg[0] == PacketType::HandshakeInit as u8 {
             self.handle_handshake_init(src, dg, now_ms)
@@ -4142,7 +4365,7 @@ impl PeerManager {
         // configured endpoint if there is one (else the peer is unreachable and
         // the packet stays buffered). With a rendezvous configured, ask the
         // path SM which candidate/action to take.
-        let action = if self.rendezvous.is_some() {
+        let action = if !self.relays.is_empty() {
             self.peers[idx].path.advance(now_ms)
         } else {
             match self.peers[idx].endpoint {
@@ -4156,7 +4379,7 @@ impl PeerManager {
                 let server = self.server_addr();
                 self.begin_handshake(idx, server, true, now_ms)
             }
-            PathAction::NeedLookup => self.maybe_lookup(idx, now_ms).map(|d| vec![d]),
+            PathAction::NeedLookup => self.maybe_lookup(idx, now_ms),
             PathAction::Idle | PathAction::Failed => None,
         };
         if let Some(dgs) = dgs {
@@ -4246,6 +4469,93 @@ impl PeerManager {
         }
     }
 
+    /// Registration refresh and liveness for every relay (#386): register
+    /// with each relay whose jittered (16–24 s) timer is due, then send the
+    /// self-lookups [`RelaySet::due_self_lookups`] names. The bounds there
+    /// (down within 30 s idle, 11 s carrying) assume this runs at least every
+    /// ~500 ms; `tick` runs every 10–50 ms.
+    fn tick_relays(&mut self, now_ms: u64) {
+        let node = self.local_node_id;
+        let due = self.relays.due_registrations(now_ms);
+        if !due.is_empty() && self.num_shards > 1 && self.shard_id == 0 {
+            // Re-send the relay addresses with every registration refresh: a
+            // worker whose queue was full when they changed (the message is
+            // dropped, not retried) catches up within one refresh.
+            self.shard_msgs.push(crate::sharding::ShardMsg::RelayAddrs(
+                self.rdv_server_addrs.clone(),
+            ));
+        }
+        for i in due {
+            // Mesh mode (membership configured): mint a fresh signed
+            // registration record at the current `reg_seq` for every relay so
+            // the server can verify authenticity instead of trusting an
+            // unauthenticated `counter` (#37 Task 5). Non-mesh keeps the
+            // legacy `Register`.
+            let wall_ms = now_wall_clock_ms();
+            self.reg_seq = self.reg_seq.max(wall_ms).saturating_add(1);
+            let signed = self
+                .membership
+                .as_ref()
+                .map(|m| m.sign_registration(self.reg_seq));
+            if let Some(dg) = self.relays.get(i).and_then(|r| r.register(node, signed)) {
+                self.tick_egress.push(dg);
+            }
+            self.relays.registered(i, now_ms);
+        }
+        // TLS/REALITY relay-dial nodes send no `Lookup` (the relay only
+        // relays), so they have no liveness signal: their one relay stays up.
+        if self.relay_only {
+            return;
+        }
+        let carrying = self.relay_peer_pass(now_ms);
+        for i in self.relays.due_self_lookups(now_ms, carrying) {
+            if let Some(r) = self.relays.get(i) {
+                self.tick_egress.push(r.lookup(node));
+            }
+        }
+    }
+
+    /// The per-tick pass over peers' relay state: ages out found bits and
+    /// returns the
+    /// relays that carry relayed traffic for us (bit `i` = slot `i`: those
+    /// `relay_wrap` uses for a relay-reached peer). Shard 0 of a sharded node
+    /// also announces each established relayed peer's changed relay to the
+    /// worker shards (`ShardMsg::RelayVia`), which send most of its data.
+    fn relay_peer_pass(&mut self, now_ms: u64) -> u8 {
+        let announce = self.num_shards > 1 && self.shard_id == 0;
+        // Only shard 0 of a sharded node announces; skip the allocation
+        // otherwise (this runs every tick).
+        let addrs = if announce {
+            self.relays.addrs()
+        } else {
+            Vec::new()
+        };
+        let mut carrying = 0u8;
+        for i in 0..self.peers.len() {
+            self.peers[i].relay_track.age(now_ms);
+            if !self.peers[i].relay {
+                continue;
+            }
+            let established = matches!(self.peers[i].state, PeerSessionState::Established(_));
+            let slot = self.relay_slot(i).unwrap_or(0);
+            if slot < 8 {
+                carrying |= 1 << slot;
+            }
+            let addr = addrs.get(slot).copied();
+            let p = &mut self.peers[i];
+            if announce && established && addr.is_some() && p.relay_track.via != addr {
+                p.relay_track.via = addr;
+                if let Some(addr) = addr {
+                    self.shard_msgs.push(crate::sharding::ShardMsg::RelayVia {
+                        peer_pk: p.pubkey,
+                        addr,
+                    });
+                }
+            }
+        }
+        carrying
+    }
+
     /// Whether peer `i` must be ticked on this pass. Everything but an idle
     /// established peer is ticked every pass; an idle established peer (no
     /// data within the feedback linger, no rekey, no previous epoch, no cover
@@ -4286,6 +4596,7 @@ impl PeerManager {
 
     fn tick_dispatch(&mut self, now_ms: u64) -> Option<&[EgressDatagram]> {
         self.tick_egress.clear();
+        self.last_tick_ms = now_ms;
 
         // In multi-core sharded mode, non-zero worker shards ONLY drive DataPlane
         // session ticks (ARQ feedback / cover) for established sessions. Handshake initiation,
@@ -4355,35 +4666,17 @@ impl PeerManager {
             self.metrics.update_peer_stats(self.list_peers());
         }
 
-        // ── registration refresh ──────────────────────────────────────────
-        // Keep our reflexive binding fresh on the server so peers can find us.
-        if self.rendezvous.is_some()
-            && (!self.registered_once
-                || now_ms.saturating_sub(self.last_register_ms) >= self.reg_refresh_ms)
-        {
-            let node = self.local_node_id;
-            // Mesh mode (membership configured): mint a fresh signed
-            // registration record at the current `reg_seq` so the server can
-            // verify authenticity instead of trusting an unauthenticated
-            // `counter` (#37 Task 5). Non-mesh keeps the legacy `Register`.
-            let wall_ms = now_wall_clock_ms();
-            self.reg_seq = self.reg_seq.max(wall_ms).saturating_add(1);
-            let signed = self
-                .membership
-                .as_ref()
-                .map(|m| m.sign_registration(self.reg_seq));
-            if let Some(r) = self.rendezvous.as_mut() {
-                if let Some(dg) = r.register(node, signed) {
-                    self.tick_egress.push(dg);
-                }
-            }
-            self.last_register_ms = now_ms;
-            self.reg_refresh_ms = if self.obf_key.is_some() {
-                jitter_ms(REG_REFRESH_MS)
-            } else {
-                REG_REFRESH_MS
-            };
-            self.registered_once = true;
+        // ── yip-ctrl live netmap delta sync (#370), off-thread ────────────────
+        // Before the relays' turn: the controller's relay list (on a restart,
+        // the cached one) replaces `rendezvous=` before its first
+        // registration (#386).
+        self.poll_ctrl_sync();
+
+        // ── registration refresh and relay liveness (#386) ────────────────
+        // Keep our reflexive binding fresh on every relay so peers can find
+        // us, and look ourselves up there to learn whether each relay is up.
+        if !self.relays.is_empty() {
+            self.tick_relays(now_ms);
         }
 
         for i in 0..self.peers.len() {
@@ -4407,7 +4700,7 @@ impl PeerManager {
             // `via_relay` instead makes the escalation redraw a FRESH ephemeral
             // regardless of when `relay` flipped, while a Relay Init (via_relay)
             // is still left to the retransmit arm (no ephemeral-churn loop).
-            if self.rendezvous.is_some()
+            if !self.relays.is_empty()
                 && matches!(self.peers[i].state, PeerSessionState::Handshaking(ref h) if !h.via_relay)
             {
                 let target = match &self.peers[i].state {
@@ -4484,8 +4777,8 @@ impl PeerManager {
                         // candidate arrives (`on_rdv` -> `on_peer_candidate`), a
                         // later tick's `advance` returns `Probe(candidate)`,
                         // which the `addr != target` arm above re-targets to.
-                        if let Some(dg) = self.maybe_lookup(i, now_ms) {
-                            self.tick_egress.push(dg);
+                        if let Some(dgs) = self.maybe_lookup(i, now_ms) {
+                            self.tick_egress.extend(dgs);
                         }
                     }
                     // Same target / Idle / Failed: leave the in-flight
@@ -4592,7 +4885,7 @@ impl PeerManager {
         // learned candidate, request a lookup, or escalate to relay — this is
         // what brings up a rendezvous-only (endpoint:None) peer, and keeps
         // hole-punching proactive rather than waiting on TUN traffic.
-        if self.rendezvous.is_some() {
+        if !self.relays.is_empty() {
             let n = self.peers.len();
             self.lookup_refused_at = None;
             for k in 0..n {
@@ -4603,6 +4896,19 @@ impl PeerManager {
             }
             if let Some(i) = self.lookup_refused_at {
                 self.lookup_cursor = i;
+            }
+            // With two relays, established relayed peers are looked up again
+            // once per refresh so their found sets stay current (#386) —
+            // after the pass above, so unreached peers' first lookups get
+            // the server budget first. One relay has no failover to feed.
+            if self.relays.len() > 1 && !self.relay_only {
+                for i in 0..n {
+                    if self.peers[i].relay
+                        && matches!(self.peers[i].state, PeerSessionState::Established(_))
+                    {
+                        self.maybe_relookup(i, now_ms);
+                    }
+                }
             }
         }
 
@@ -4765,9 +5071,6 @@ impl PeerManager {
                 self.drop_session(i, now_ms);
             }
         }
-
-        // ── yip-ctrl live netmap delta sync (#370), off-thread ────────────────
-        self.poll_ctrl_sync();
 
         // ── threshold CA certificate auto-renewal (70% TTL), off-thread ───────
         self.poll_cert_renewal(now_ms);
@@ -5032,3 +5335,6 @@ mod tests;
 
 #[cfg(test)]
 mod ctrl_tests;
+
+#[cfg(test)]
+mod relay_move_tests;

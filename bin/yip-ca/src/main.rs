@@ -32,6 +32,7 @@ fn main() -> ExitCode {
         Some("serve") => cmd_serve(&rest),
         Some("enroll") => cmd_enroll(&rest),
         Some("issue-token") => cmd_issue_token(&rest),
+        Some("network-id") => cmd_network_id(&rest).map(|id| println!("{id}")),
         _ => Err(usage()),
     };
 
@@ -45,7 +46,7 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> String {
-    "usage: yip-ca <genkey|sign-cert|sign-roots|dealer-gen|serve|issue-token|enroll> [args]\n\
+    "usage: yip-ca <genkey|sign-cert|sign-roots|dealer-gen|serve|issue-token|enroll|network-id> [args]\n\
      \n\
      yip-ca genkey\n\
      yip-ca sign-cert --member <hex32> --member-sign <hex32> --network <hex16> (--days <N> | --secs <N>) [--ca-private <hex>] [--pq-key <hex>] [--node-ipv4 <ip/cidr>] [--ipv4-pool <net/cidr> [--pool-state <file>]] [--advertise-routes <cidr,...>]\n\
@@ -55,6 +56,9 @@ fn usage() -> String {
      yip-ca serve --role signer --coordinator <ADDR> --key <FILE> --pubkey <FILE> [--admin-pubkey <hex32>] [--max-ttl <SECS>]\n\
      yip-ca issue-token --network <hex16> --node <hex32> --node-sign <hex32> [--node-ipv4 <ip/cidr>] [--valid-secs <N>] [--admin-private <hex>]\n\
      yip-ca enroll --server <ADDR> --client-key <hex32> --member <hex32> --network <hex16> (--token <hex> [--pq-key <hex>] [--days <N> | --secs <N>] | --renew <CERT_FILE>) [--out <FILE>]\n\
+     yip-ca network-id --ca-public <hex32>\n\
+     \n\
+     network-id: derive a self-certifying network id from the CA's public key; pass it as --network.\n\
      \n\
      Exactly one of --days/--secs sets the cert's validity window: --days N\n\
      is N*86400 seconds, --secs N is exactly N seconds (overrides --days if\n\
@@ -353,6 +357,18 @@ fn cmd_genkey() -> Result<(), String> {
     println!("ca_private={}", hex_encode(&signing_key.to_bytes()));
     println!("ca_public={}", hex_encode(verifying_key.as_bytes()));
     Ok(())
+}
+
+// --- network-id ---------------------------------------------------------
+
+fn cmd_network_id(args: &[String]) -> Result<String, String> {
+    let flags = parse_flags(args)?;
+    let raw = require(&flags, "ca-public")?;
+    let bytes = hex_decode(raw).map_err(|e| format!("--ca-public: {e}"))?;
+    let ca_public = fixed32(&bytes, "ca-public")?;
+    Ok(hex_encode(&yip_membership::network_id::network_id_from_ca(
+        &ca_public,
+    )))
 }
 
 // --- sign-cert ----------------------------------------------------------
@@ -715,6 +731,20 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect()
+    }
+
+    #[test]
+    fn network_id_prints_the_derived_id() {
+        let args = |k: String| vec!["--ca-public".to_string(), k];
+        let got = cmd_network_id(&args(hex_encode(&[7u8; 32]))).unwrap();
+        let want = hex_encode(&yip_membership::network_id::network_id_from_ca(&[7u8; 32]));
+        assert_eq!(got, want);
+        assert_eq!(got.len(), 32);
+        let err = cmd_network_id(&args("a".repeat(63))).unwrap_err();
+        assert!(err.contains("--ca-public"), "{err}");
+        let err = cmd_network_id(&args("ab".repeat(31))).unwrap_err();
+        assert!(err.contains("--ca-public"), "{err}");
+        assert!(cmd_network_id(&[]).unwrap_err().contains("--ca-public"));
     }
 
     #[test]

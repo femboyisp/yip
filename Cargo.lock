@@ -3271,6 +3271,7 @@ dependencies = [
  "ed25519-dalek",
  "rand 0.8.8",
  "rusqlite",
+ "serde",
  "serde_json",
  "tokio",
  "yip-ca",
@@ -3357,6 +3358,7 @@ dependencies = [
  "rand_core 0.10.1",
  "subtle",
  "yip-membership",
+ "yip-proto",
 ]
 
 [[package]]
@@ -3364,9 +3366,11 @@ name = "yip-rendezvous-bin"
 version = "0.2.1"
 dependencies = [
  "boring",
+ "ed25519-dalek",
  "getrandom 0.4.3",
  "p256",
  "rcgen",
+ "serde_json",
  "time",
  "tokio",
  "tokio-boring",
@@ -3375,6 +3379,7 @@ dependencies = [
  "yip-io",
  "yip-membership",
  "yip-obf",
+ "yip-proto",
  "yip-rendezvous",
  "yip-utls",
 ]

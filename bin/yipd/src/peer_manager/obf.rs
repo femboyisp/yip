@@ -213,7 +213,7 @@ impl PeerManager {
 
     /// Wrap every egress datagram in `dgs` in place via `yip_obf::obfuscate`
     /// (masked type + random padding), so the `PacketType` byte never appears on
-    /// the wire. Datagrams addressed to the rendezvous server carry a plaintext
+    /// the wire. Datagrams addressed to a relay server carry a plaintext
     /// `yip_rendezvous::Message` rather than a `[PacketType][…]` tunnel
     /// datagram, so they are wrapped whole (no leading byte stripped) under the
     /// dedicated `yip_obf::RDV_TYPE` and the network `obf_key` (the server is
@@ -228,11 +228,12 @@ impl PeerManager {
     /// already keeps every gossip datagram well under this cap, so in
     /// practice this is defense-in-depth, not the expected path.
     pub(super) fn obf_egress(&mut self, dgs: &mut Vec<EgressDatagram>) {
-        let server = self
-            .rendezvous
-            .as_ref()
-            .map(|r| r.server_addr())
-            .or(self.rdv_server_addr);
+        // At most two relays (#386); copied out so the closure below does not
+        // borrow `self` whole, and without allocating on this hot path.
+        let servers = [
+            self.rdv_server_addrs.first().copied(),
+            self.rdv_server_addrs.get(1).copied(),
+        ];
         let defense_active = self.traffic_defense.preset != yip_obf::TrafficDefensePreset::Off
             && !self.traffic_defense.buckets.is_empty();
         let max_budget = 1420.max(OBF_MTU_BUDGET);
@@ -241,7 +242,7 @@ impl PeerManager {
             if d.bytes.is_empty() {
                 return true;
             }
-            if Some(d.dst) == server {
+            if servers.contains(&Some(d.dst)) {
                 let Some(key) = self.obf_key else {
                     return true;
                 };

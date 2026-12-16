@@ -23,6 +23,9 @@ use yip_proto::ctrl::{
 
 use crate::ipam::{allocate_ipv6, Ipv4Pool, Ipv6Pool};
 use crate::presence::PresenceHub;
+use crate::relay_hub::RelayHub;
+use crate::relay_reconcile::{self, MoveTimings, ReconcileReport};
+use crate::relay_store::{self, RelayCmd};
 
 /// Maximum number of queued commands waiting for the SQLite writer thread.
 const WRITER_QUEUE_CAP: usize = 4096;
@@ -74,6 +77,7 @@ pub struct NodeAuthInfo {
 pub struct StoreHandle {
     tx: mpsc::Sender<StoreCmd>,
     presence: Arc<PresenceHub>,
+    relay_hub: Arc<RelayHub>,
 }
 
 enum StoreCmd {
@@ -134,12 +138,27 @@ enum StoreCmd {
         req: UpdateVisibilityRequest,
         reply: oneshot::Sender<Result<u64, StoreError>>,
     },
+    /// Relays, root set chains and relay manifests (#386).
+    Relay(RelayCmd),
+    /// One chunk of a relay reconcile pass (#386): up to `limit` meshes
+    /// after `after`; replies with the cursor to continue from.
+    Reconcile {
+        now: u64,
+        timings: MoveTimings,
+        after: Option<String>,
+        limit: usize,
+        reply: oneshot::Sender<Result<(ReconcileReport, Option<String>), StoreError>>,
+    },
 }
 
 impl StoreHandle {
     /// Opens (or creates) the SQLite database at `db_path` (use `":memory:"`
     /// for in-memory tests) and spawns the single writer thread.
-    pub fn open(db_path: &Path, presence: Arc<PresenceHub>) -> Result<Self, StoreError> {
+    pub fn open(
+        db_path: &Path,
+        presence: Arc<PresenceHub>,
+        relay_hub: Arc<RelayHub>,
+    ) -> Result<Self, StoreError> {
         let conn = if db_path == Path::new(":memory:") {
             Connection::open_in_memory()
         } else {
@@ -159,6 +178,7 @@ impl StoreHandle {
 
         let (tx, mut rx) = mpsc::channel::<StoreCmd>(WRITER_QUEUE_CAP);
         let presence_thread = Arc::clone(&presence);
+        let relay_hub_thread = Arc::clone(&relay_hub);
         std::thread::Builder::new()
             .name("yip-ctrl-sqlite".into())
             .spawn(move || {
@@ -166,7 +186,7 @@ impl StoreHandle {
                     // A panic in one command drops its reply (the caller gets
                     // an error) without taking the writer down for everyone.
                     let run = std::panic::AssertUnwindSafe(|| {
-                        dispatch_cmd(&conn, &presence_thread, cmd);
+                        dispatch_cmd(&conn, &presence_thread, &relay_hub_thread, cmd);
                     });
                     if std::panic::catch_unwind(run).is_err() {
                         eprintln!("yip-ctrl: a store command panicked; continuing");
@@ -175,11 +195,79 @@ impl StoreHandle {
             })
             .map_err(|e| StoreError::Internal(format!("spawn sqlite writer: {e}")))?;
 
-        Ok(Self { tx, presence })
+        Ok(Self {
+            tx,
+            presence,
+            relay_hub,
+        })
     }
 
     pub fn presence(&self) -> &Arc<PresenceHub> {
         &self.presence
+    }
+
+    pub fn relay_hub(&self) -> &Arc<RelayHub> {
+        &self.relay_hub
+    }
+
+    /// Send a relay command to the writer thread and wait for its reply.
+    pub(crate) async fn relay_request<T>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<Result<T, StoreError>>) -> RelayCmd,
+    ) -> Result<T, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::Relay(make(reply)))
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        rx.await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))?
+    }
+
+    /// Advance every mesh's relay move by one step at time `now`. Relays and
+    /// nodes are notified of each mesh's changes as soon as they commit.
+    /// The pass is sent as one writer command per
+    /// [`relay_reconcile::RECONCILE_CHUNK`] meshes, so other writer commands
+    /// queue for at most one chunk.
+    pub async fn reconcile(
+        &self,
+        now: u64,
+        timings: MoveTimings,
+    ) -> Result<ReconcileReport, StoreError> {
+        self.reconcile_in_chunks(now, timings, relay_reconcile::RECONCILE_CHUNK)
+            .await
+    }
+
+    /// [`StoreHandle::reconcile`] with `limit` meshes per writer command.
+    pub(crate) async fn reconcile_in_chunks(
+        &self,
+        now: u64,
+        timings: MoveTimings,
+        limit: usize,
+    ) -> Result<ReconcileReport, StoreError> {
+        let mut total = ReconcileReport::default();
+        let mut after = None;
+        loop {
+            let (reply, rx) = oneshot::channel();
+            self.tx
+                .send(StoreCmd::Reconcile {
+                    now,
+                    timings,
+                    after: after.take(),
+                    limit,
+                    reply,
+                })
+                .await
+                .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+            let (report, next) = rx
+                .await
+                .map_err(|_| StoreError::Internal("store writer dropped".into()))??;
+            total.add(&report);
+            match next {
+                Some(n) => after = Some(n),
+                None => return Ok(total),
+            }
+        }
     }
 
     /// Whether the writer thread is still running.
@@ -391,7 +479,7 @@ impl StoreHandle {
 }
 
 /// Schema version kept in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// The database holds bootstrap tokens and ticket hashes: create it, and
 /// tighten an existing one (with its WAL and shared-memory files, whose mode
@@ -419,7 +507,7 @@ fn make_private(db_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn init_schema(conn: &Connection) -> Result<(), StoreError> {
+pub(crate) fn init_schema(conn: &Connection) -> Result<(), StoreError> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| StoreError::Internal(format!("read schema version: {e}")))?;
@@ -502,13 +590,110 @@ fn create_tables(conn: &Connection) -> Result<(), StoreError> {
             pubkey_hex TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (mesh_id, rev)
         );
+
+        -- v2 (#386): relays, root set chains, relay assignment, manifests.
+        CREATE TABLE IF NOT EXISTS relays (
+            id TEXT PRIMARY KEY,
+            uri TEXT NOT NULL,
+            region TEXT NOT NULL,
+            asn INTEGER NOT NULL,
+            weight INTEGER NOT NULL DEFAULT 1,
+            status TEXT NOT NULL DEFAULT 'active',
+            token_hash TEXT NOT NULL,
+            manifest_rev INTEGER NOT NULL DEFAULT 0,
+            applied_rev INTEGER NOT NULL DEFAULT 0,
+            last_seen INTEGER NOT NULL DEFAULT 0,
+            -- A failed hydrate holds the relay out of new slots until then.
+            unhealthy_until INTEGER NOT NULL DEFAULT 0,
+            -- The relay's last failure report left ids out: its acks prove
+            -- nothing about any network until a complete report.
+            report_truncated INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS mesh_roots (
+            mesh_id TEXT PRIMARY KEY REFERENCES meshes(id) ON DELETE CASCADE,
+            network_id TEXT NOT NULL,
+            chain_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS mesh_roots_network ON mesh_roots(network_id);
+
+        CREATE TABLE IF NOT EXISTS mesh_relays (
+            mesh_id TEXT PRIMARY KEY REFERENCES meshes(id) ON DELETE CASCADE,
+            relays_json TEXT NOT NULL DEFAULT '[]',
+            published INTEGER NOT NULL DEFAULT 0,
+            pin_json TEXT,
+            move_json TEXT,
+            note TEXT
+        );
+        -- The reconciler counts moves in progress every chunk: only the
+        -- few meshes that are moving.
+        CREATE INDEX IF NOT EXISTS mesh_relays_moving ON mesh_relays(mesh_id)
+            WHERE move_json IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS relay_manifest (
+            relay_id TEXT NOT NULL REFERENCES relays(id) ON DELETE CASCADE,
+            network_id TEXT NOT NULL,
+            rev INTEGER NOT NULL,
+            removed INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (relay_id, network_id)
+        );
+        CREATE INDEX IF NOT EXISTS relay_manifest_network ON relay_manifest(network_id);
+
+        -- The random tag drawn when a relay's manifest rev was issued: a
+        -- pull's `since` acknowledges only with it, so a database restored
+        -- from a backup never takes a rev from a lost timeline as an ack.
+        CREATE TABLE IF NOT EXISTS relay_rev_tags (
+            relay_id TEXT NOT NULL REFERENCES relays(id) ON DELETE CASCADE,
+            rev INTEGER NOT NULL,
+            tag TEXT NOT NULL,
+            PRIMARY KEY (relay_id, rev)
+        );
+
+        -- Networks a relay reported refused or not loaded, as of `rev`.
+        CREATE TABLE IF NOT EXISTS relay_failures (
+            relay_id TEXT NOT NULL REFERENCES relays(id) ON DELETE CASCADE,
+            network_id TEXT NOT NULL,
+            rev INTEGER NOT NULL,
+            PRIMARY KEY (relay_id, network_id)
+        );
+        CREATE INDEX IF NOT EXISTS relay_failures_network ON relay_failures(network_id);
+
+        -- A relay that failed a hydrate gets no new slot for that network
+        -- until `until`.
+        CREATE TABLE IF NOT EXISTS relay_holds (
+            relay_id TEXT NOT NULL REFERENCES relays(id) ON DELETE CASCADE,
+            network_id TEXT NOT NULL,
+            until INTEGER NOT NULL,
+            PRIMARY KEY (relay_id, network_id)
+        );
+        CREATE INDEX IF NOT EXISTS relay_holds_network ON relay_holds(network_id);
         ",
     )
     .map_err(|e| StoreError::Internal(format!("init schema: {e}")))
 }
 
-fn dispatch_cmd(conn: &Connection, presence: &PresenceHub, cmd: StoreCmd) {
+fn dispatch_cmd(conn: &Connection, presence: &PresenceHub, relay_hub: &RelayHub, cmd: StoreCmd) {
     match cmd {
+        StoreCmd::Relay(cmd) => relay_store::dispatch(conn, relay_hub, cmd),
+        StoreCmd::Reconcile {
+            now,
+            timings,
+            after,
+            limit,
+            reply,
+        } => {
+            let _ = reply.send(relay_reconcile::op_reconcile_chunk(
+                conn,
+                presence,
+                relay_hub,
+                now,
+                timings,
+                after.as_deref(),
+                limit,
+            ));
+        }
         StoreCmd::CreateMesh { req, reply } => {
             let _ = reply.send(op_create_mesh(conn, req));
         }
@@ -595,7 +780,7 @@ fn dispatch_cmd(conn: &Connection, presence: &PresenceHub, cmd: StoreCmd) {
     }
 }
 
-fn random_hex(len_bytes: usize) -> String {
+pub(crate) fn random_hex(len_bytes: usize) -> String {
     let mut buf = vec![0u8; len_bytes];
     rand::rngs::OsRng.fill_bytes(&mut buf);
     hex_encode(&buf)
@@ -657,7 +842,7 @@ fn log_gap(conn: &Connection, mesh_id: &str, since_rev: u64) -> Result<bool, Sto
     Ok(oldest.is_some_and(|o| (since_rev as i64).saturating_add(1) < o))
 }
 
-fn bump_revision(
+pub(crate) fn bump_revision(
     tx: &rusqlite::Transaction<'_>,
     mesh_id: &str,
     kind: &str,
@@ -974,7 +1159,7 @@ fn op_enroll_node(
     })
 }
 
-fn op_upload_cert(
+pub(crate) fn op_upload_cert(
     conn: &Connection,
     mesh_id: &str,
     node_id: &str,
@@ -1025,10 +1210,30 @@ fn op_upload_cert(
             "certificate keys do not match registered node".into(),
         ));
     }
-    let net_id: [u8; 16] = decode_hex(mesh_id)
-        .map_err(|_| StoreError::Internal("invalid mesh_id hex".into()))?
+    // Once the mesh has root sets, its network id is the one they were
+    // uploaded for (#386); a cert for any other network would be silently
+    // dropped by the relays, so refuse it here.
+    let roots_net: Option<String> = tx
+        .query_row(
+            "SELECT network_id FROM mesh_roots WHERE mesh_id = ?1",
+            params![mesh_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    if let Some(ref net) = roots_net {
+        let cert_net = hex_encode(&cert.network_id);
+        if cert_net != *net {
+            return Err(StoreError::BadRequest(format!(
+                "certificate is for network {cert_net}, mesh is network {net}"
+            )));
+        }
+    }
+    let net_hex = roots_net.unwrap_or_else(|| mesh_id.to_string());
+    let net_id: [u8; 16] = decode_hex(&net_hex)
+        .map_err(|_| StoreError::Internal("invalid network id hex".into()))?
         .try_into()
-        .map_err(|_| StoreError::Internal("mesh_id must be 16 bytes".into()))?;
+        .map_err(|_| StoreError::Internal("network id must be 16 bytes".into()))?;
     if verify_cert(
         &cert,
         &ca_pks,
@@ -1280,10 +1485,11 @@ fn op_build_presence_delta(
         upsert_peers: vec![peer],
         remove_peers: Vec::new(),
         keepalive: false,
+        relays: None,
     }))
 }
 
-fn op_compute_sync_deltas(
+pub(crate) fn op_compute_sync_deltas(
     conn: &Connection,
     presence: &PresenceHub,
     mesh_id: &str,
@@ -1345,6 +1551,7 @@ fn op_compute_sync_deltas(
             upsert_peers: visible,
             remove_peers: Vec::new(),
             keepalive: false,
+            relays: relay_reconcile::published_relays(conn, mesh_id)?,
         }]);
     }
 
@@ -1375,6 +1582,7 @@ fn op_compute_sync_deltas(
     // Collapse multiple mutations to the same peer into a single compact delta at `current_rev`.
     let mut upserted_ids: HashMap<String, ()> = HashMap::new();
     let mut removed_pks: HashSet<String> = HashSet::new();
+    let relays_changed = rows.iter().any(|(_, kind, _, _)| kind == "relays");
     for (_rev, kind, target_id, pk_hex) in rows {
         if target_id == viewer_node_id {
             continue;
@@ -1412,6 +1620,13 @@ fn op_compute_sync_deltas(
         upsert_peers,
         remove_peers,
         keepalive: false,
+        // The current list (not each intermediate one) when any revision in
+        // range changed it.
+        relays: if relays_changed {
+            relay_reconcile::published_relays(conn, mesh_id)?
+        } else {
+            None
+        },
     }])
 }
 

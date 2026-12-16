@@ -87,6 +87,12 @@ impl PathState {
         self.stage
     }
 
+    /// Whether this path may use a rendezvous (punch, then relay).
+    #[cfg(test)]
+    pub(crate) fn has_rendezvous(&self) -> bool {
+        self.has_rendezvous
+    }
+
     #[cfg_attr(
         not(test),
         expect(

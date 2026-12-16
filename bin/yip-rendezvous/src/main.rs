@@ -5,6 +5,7 @@
 
 mod conn;
 mod conn_tunnel;
+mod ctrl_pull_loop;
 mod reality;
 mod reality_cert;
 mod reality_io;
@@ -290,6 +291,10 @@ async fn main() -> std::io::Result<()> {
     // Capacity limits (#385); each refuses only NEW registrations/networks.
     let mut limits = Limits::default();
     let mut allow_unsigned = false;
+    // Controller-pulled roots (#386): all four of --ctrl-url, --relay-id,
+    // --relay-token-file and --ctrl-pubkey, with --roots-dir.
+    let mut pull_flags = ctrl_pull_loop::PullFlags::default();
+    let mut unpin_id: Option<String> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -303,7 +308,10 @@ async fn main() -> std::io::Result<()> {
                      [--reality-replay-max-bucket <n>] [--reality-max-inflight <n>]]] \
                      [--roots <path> --network-id <hex32> | --roots-dir <dir> [--allow-unsigned] \
                      | --allow-unsigned] [--max-registrations <n>] [--max-peers-per-network <n>] \
-                     [--max-unsigned <n>] [--max-networks <n>]\n\
+                     [--max-unsigned <n>] [--max-networks <n>] \
+                     [--ctrl-url <http(s)://host:port> --relay-id <id> --relay-token-file <path> \
+                     --ctrl-pubkey <hex64> [--ctrl-ca-file <pem>]] | --roots-dir <dir> \
+                     --unpin <network-id>\n\
                      (--reality-dest supersedes --decoy when both are set; --tls-cert/--tls-key are \
                      optional when --reality-dest is set — REALITY forges its own per-SNI cert; \
                      --roots/--network-id are both-or-neither and switch the server into mesh mode, \
@@ -314,7 +322,10 @@ async fn main() -> std::io::Result<()> {
                      limits (defaults 65536 / 8192 / 65536 / 100000) only ever refuse new node ids or \
                      networks; without them, \
                      UDP registrations are refused unless --allow-unsigned accepts unsigned ones, \
-                     in which anyone can claim any node id)\n\
+                     in which anyone can claim any node id; --ctrl-url, --relay-id, \
+                     --relay-token-file (mode 600) and --ctrl-pubkey come together with --roots-dir \
+                     and keep it in step with yip-ctrl's signed manifests; --unpin drops a \
+                     network's root set pin in --roots-dir and exits)\n\
                      e.g. 0.0.0.0:51821"
                 );
                 return Ok(());
@@ -489,12 +500,62 @@ async fn main() -> std::io::Result<()> {
                 };
                 network_id_hex = Some(v);
             }
+            "--ctrl-url" | "--relay-id" | "--relay-token-file" | "--ctrl-pubkey"
+            | "--ctrl-ca-file" | "--unpin" => {
+                let Some(v) = args.next() else {
+                    eprintln!("{arg} requires an argument");
+                    std::process::exit(2);
+                };
+                let slot = match arg.as_str() {
+                    "--ctrl-url" => &mut pull_flags.ctrl_url,
+                    "--relay-id" => &mut pull_flags.relay_id,
+                    "--relay-token-file" => &mut pull_flags.token_file,
+                    "--ctrl-pubkey" => &mut pull_flags.ctrl_pubkey,
+                    "--ctrl-ca-file" => &mut pull_flags.ctrl_ca_file,
+                    _ => &mut unpin_id,
+                };
+                *slot = Some(v);
+            }
             _ if listen.is_none() => listen = Some(arg),
             other => {
                 eprintln!("unexpected argument: {other}");
                 usage_exit();
             }
         }
+    }
+
+    // `--unpin <network-id>` is a one-shot maintenance command: drop the pin
+    // and exit, without serving.
+    if let Some(id) = unpin_id {
+        let ctrl_pull_loop::PullFlags {
+            ctrl_url,
+            relay_id,
+            token_file,
+            ctrl_pubkey,
+            ctrl_ca_file,
+        } = &pull_flags;
+        if [ctrl_url, relay_id, token_file, ctrl_pubkey, ctrl_ca_file]
+            .iter()
+            .any(|f| f.is_some())
+        {
+            eprintln!(
+                "--unpin runs once and exits; it cannot be combined with the --ctrl-* pull flags"
+            );
+            usage_exit();
+        }
+        let Some(dir) = roots_dir_path.as_deref() else {
+            eprintln!("--unpin requires --roots-dir");
+            std::process::exit(2);
+        };
+        match yip_rendezvous::ctrl_pull::unpin(std::path::Path::new(dir), &id) {
+            Ok(true) => println!("unpinned network {id}"),
+            Ok(false) => println!("network {id} was not pinned"),
+            Err(e) => {
+                eprintln!("--unpin {id}: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
     }
 
     let listen = listen.unwrap_or_else(|| usage_exit());
@@ -596,6 +657,32 @@ async fn main() -> std::io::Result<()> {
         eprintln!("--roots-dir replaces --roots/--network-id; pass one or the other");
         std::process::exit(2);
     }
+    let pull = ctrl_pull_loop::validate_pull_flags(
+        pull_flags,
+        roots_dir_path.is_some(),
+        roots_path.is_some() || network_id_hex.is_some(),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    // Read the token and build the TLS connector now, so a bad file fails
+    // before serving.
+    let pull = pull.map(|settings| {
+        let token = ctrl_pull_loop::read_token_file(&settings.token_file).unwrap_or_else(|e| {
+            eprintln!("fatal: --relay-token-file: {e}");
+            std::process::exit(2);
+        });
+        let connector = settings.url.tls.then(|| {
+            Arc::new(
+                ctrl_pull_loop::build_connector(settings.ca_file.as_deref()).unwrap_or_else(|e| {
+                    eprintln!("fatal: --ctrl-url: {e}");
+                    std::process::exit(2);
+                }),
+            )
+        });
+        (settings, token, connector)
+    });
     let multi_roots: Option<RootsDir> = roots_dir_path.map(RootsDir::new);
     let mesh_cfg: Option<(Vec<[u8; 32]>, [u8; 16])> = match (roots_path, network_id_hex) {
         (Some(path), Some(net_hex)) => {
@@ -704,11 +791,41 @@ async fn main() -> std::io::Result<()> {
         None => None,
     };
     let server = Arc::new(Mutex::new(server));
+    // Held by the rescan and the pull while they change the roots directory
+    // and the server, so neither applies a view older than the other's.
+    let roots_gate = Arc::new(Mutex::new(()));
     if let Some(rd) = roots_dir {
+        if let Some((settings, token, connector)) = pull {
+            if let Some(w) = ctrl_pull_loop::cleartext_warning(&settings.url) {
+                eprintln!("{w}");
+            }
+            eprintln!(
+                "yip-rendezvous: pulling roots for relay {} from {}://{}{}",
+                settings.relay_id,
+                if settings.url.tls { "https" } else { "http" },
+                settings.url.host_header(),
+                settings.url.base_path,
+            );
+            let puller = ctrl_pull_loop::Puller::new(
+                ctrl_pull_loop::PullTarget {
+                    url: settings.url,
+                    relay_id: settings.relay_id,
+                    token,
+                    ctrl_pub: settings.ctrl_pub,
+                    roots_dir: rd.path().to_path_buf(),
+                    connector,
+                },
+                Arc::clone(&server),
+                Arc::clone(&routes),
+                Arc::clone(&roots_gate),
+            );
+            tokio::spawn(puller.run());
+        }
         tokio::spawn(rescan_roots_dir(
             rd,
             Arc::clone(&server),
             Arc::clone(&routes),
+            roots_gate,
         ));
     }
 
@@ -781,7 +898,12 @@ fn apply_roots_diff(
 ) -> std::collections::HashSet<[u8; 16]> {
     let mut refused = std::collections::HashSet::new();
     for (network_id, keys) in &diff.upsert {
-        let existed = srv.network_roots(network_id).is_some();
+        let current = srv.network_roots(network_id);
+        // Already applied (by the yip-ctrl pull, which wrote this file).
+        if current == Some(keys.as_slice()) {
+            continue;
+        }
+        let existed = current.is_some();
         if srv.set_network_roots(*network_id, keys.clone()) {
             if !startup {
                 let verb = if existed { "updated" } else { "added" };
@@ -803,6 +925,10 @@ fn apply_roots_diff(
         );
     }
     for network_id in &diff.remove {
+        // Already removed (by the yip-ctrl pull).
+        if srv.network_roots(network_id).is_none() {
+            continue;
+        }
         let evicted = srv.remove_network(network_id);
         eprintln!(
             "yip-rendezvous: removed network {} ({evicted} registration{} evicted)",
@@ -819,14 +945,13 @@ fn apply_roots_diff(
     refused
 }
 
-/// Rescan `--roots-dir` every [`ROOTS_RESCAN_INTERVAL`]. Reading and
-/// verifying happen on a blocking thread with no lock held; an unchanged
-/// directory costs one `stat` and never touches the server lock. Removing a
-/// network evicts its registrations and closes its TLS tunnels.
+/// Rescan `--roots-dir` every [`ROOTS_RESCAN_INTERVAL`] (see
+/// [`rescan_once`]).
 async fn rescan_roots_dir(
     mut rd: RootsDir,
     server: Arc<Mutex<RendezvousServer>>,
     routes: tls_front::Routes,
+    gate: Arc<Mutex<()>>,
 ) {
     let mut tick = tokio::time::interval_at(
         tokio::time::Instant::now() + ROOTS_RESCAN_INTERVAL,
@@ -835,44 +960,65 @@ async fn rescan_roots_dir(
     let mut last_errors: Vec<String> = Vec::new();
     loop {
         tick.tick().await;
-        let scanned = tokio::task::spawn_blocking(move || {
-            let res = rd.scan();
-            (rd, res)
-        })
-        .await;
-        let Ok((back, res)) = scanned else {
+        let Some(back) = rescan_once(rd, &server, &routes, &gate, &mut last_errors).await else {
             eprintln!("warning: --roots-dir rescan task failed; stopping rescans");
             return;
         };
         rd = back;
-        let diff = match res {
-            Ok((diff, _)) => diff,
-            Err(e) => {
-                eprintln!(
-                    "warning: --roots-dir rescan of {} failed: {e}; keeping current networks",
-                    rd.path().display()
-                );
-                continue;
-            }
-        };
-        if diff.upsert.is_empty() && diff.remove.is_empty() {
-            if diff.errors != last_errors {
-                apply_roots_diff(&mut *server.lock().await, &diff, &mut last_errors, false);
-            }
-            continue;
-        }
-        let refused = {
-            let mut srv = server.lock().await;
-            apply_roots_diff(&mut srv, &diff, &mut last_errors, false)
-        };
-        rd.commit(&diff, &refused);
-        if !diff.remove.is_empty() {
-            routes
-                .lock()
-                .await
-                .retain(|key, _| key.0.is_none_or(|n| !diff.remove.contains(&n)));
-        }
     }
+}
+
+/// One `--roots-dir` rescan. Reading and verifying happen on a blocking
+/// thread without the server lock; an unchanged directory costs one `stat`
+/// and never touches the server lock. Removing a network evicts its
+/// registrations and closes its TLS tunnels. `gate` is held throughout, so
+/// a yip-ctrl pull cannot land between this scan and its apply. `None`:
+/// the scan task failed and the scanner is lost.
+async fn rescan_once(
+    rd: RootsDir,
+    server: &Arc<Mutex<RendezvousServer>>,
+    routes: &tls_front::Routes,
+    gate: &Arc<Mutex<()>>,
+    last_errors: &mut Vec<String>,
+) -> Option<RootsDir> {
+    let _gate = gate.lock().await;
+    let scanned = tokio::task::spawn_blocking(move || {
+        let mut rd = rd;
+        let res = rd.scan();
+        (rd, res)
+    })
+    .await;
+    let Ok((mut rd, res)) = scanned else {
+        return None;
+    };
+    let diff = match res {
+        Ok((diff, _)) => diff,
+        Err(e) => {
+            eprintln!(
+                "warning: --roots-dir rescan of {} failed: {e}; keeping current networks",
+                rd.path().display()
+            );
+            return Some(rd);
+        }
+    };
+    if diff.upsert.is_empty() && diff.remove.is_empty() {
+        if diff.errors != *last_errors {
+            apply_roots_diff(&mut *server.lock().await, &diff, last_errors, false);
+        }
+        return Some(rd);
+    }
+    let refused = {
+        let mut srv = server.lock().await;
+        apply_roots_diff(&mut srv, &diff, last_errors, false)
+    };
+    rd.commit(&diff, &refused);
+    if !diff.remove.is_empty() {
+        routes
+            .lock()
+            .await
+            .retain(|key, _| key.0.is_none_or(|n| !diff.remove.contains(&n)));
+    }
+    Some(rd)
 }
 
 /// Have `sock` report the local address of each datagram (Linux).

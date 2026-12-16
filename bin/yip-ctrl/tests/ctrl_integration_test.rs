@@ -13,12 +13,19 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use yip_ctrl::http::{serve_http, CtrlServerState};
 use yip_ctrl::presence::PresenceHub;
+use yip_ctrl::relay_http::spawn_relay_reconciler;
+use yip_ctrl::relay_hub::RelayHub;
+use yip_ctrl::relay_reconcile::MoveTimings;
 use yip_ctrl::store::{now_unix, StoreHandle};
 use yip_proto::ctrl::{
     ctrl_request_signing_bytes, format_yip_sig_header, CreateMeshRequest, CreateMeshResponse,
     CreateTicketRequest, CreateTicketResponse, CtrlEnrollRequest, CtrlEnrollResponse,
     CtrlHeartbeat, CtrlUploadCertRequest, NetmapDelta, UpdateRoutesRequest,
     UpdateVisibilityRequest,
+};
+use yip_proto::ctrl::{
+    manifest_signing_bytes, CreateRelayRequest, CreateRelayResponse, MeshRelaysResponse,
+    PinMeshRelaysRequest, PutMeshRootsRequest, SignedRelayManifest, UpdateRelayRequest,
 };
 
 const ADMIN_TOKEN: &str = "test-admin-secret-token";
@@ -32,22 +39,78 @@ fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
-async fn start_ctrl(db_path: &std::path::Path) -> (SocketAddr, watch::Sender<bool>) {
+/// The relay manifest signing key every test controller uses.
+fn relay_signing_key() -> SigningKey {
+    SigningKey::from_bytes(&[0x52; 32])
+}
+
+struct Ctrl {
+    addr: SocketAddr,
+    shutdown: watch::Sender<bool>,
+}
+
+struct Opts {
+    relay_key: Option<SigningKey>,
+    /// Reconciler startup grace.
+    grace: Duration,
+    /// Relay long-poll hold.
+    hold: Duration,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Self {
+            relay_key: Some(relay_signing_key()),
+            grace: Duration::ZERO,
+            hold: yip_ctrl::relay_http::RELAY_LONG_POLL_TIMEOUT,
+        }
+    }
+}
+
+/// A controller; with `relay_key`, the relay API is on and the reconciler
+/// runs (its timer effectively off, so only nudges drive it).
+async fn start_ctrl_with(db_path: &std::path::Path, opts: Opts) -> Ctrl {
+    let Opts {
+        relay_key,
+        grace,
+        hold,
+    } = opts;
     let presence = Arc::new(PresenceHub::new());
-    let store = StoreHandle::open(db_path, presence).expect("open store");
+    let store =
+        StoreHandle::open(db_path, presence, Arc::new(RelayHub::new())).expect("open store");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = watch::channel(false);
+    let nudge = Arc::new(tokio::sync::Notify::new());
+    if relay_key.is_some() {
+        spawn_relay_reconciler(
+            store.clone(),
+            MoveTimings::default(),
+            Duration::from_secs(3_600),
+            grace,
+            nudge.clone(),
+            rx.clone(),
+        );
+    }
     let state = CtrlServerState {
         enroll_limiter: Arc::new(yip_ctrl::http::EnrollLimiter::new(u32::MAX)),
         trusted_proxies: Default::default(),
+        relay_key: relay_key.map(Arc::new),
+        relay_hub: store.relay_hub().clone(),
+        relay_nudge: nudge,
+        relay_poll_hold: hold,
         store,
         admin_token: Arc::new(ADMIN_TOKEN.to_string()),
     };
     tokio::spawn(async move {
         let _ = serve_http(listener, state, rx).await;
     });
-    (addr, tx)
+    Ctrl { addr, shutdown: tx }
+}
+
+async fn start_ctrl(db_path: &std::path::Path) -> (SocketAddr, watch::Sender<bool>) {
+    let c = start_ctrl_with(db_path, Opts::default()).await;
+    (c.addr, c.shutdown)
 }
 
 async fn http_json(
@@ -1175,4 +1238,769 @@ async fn requests_without_the_right_credentials_are_refused() {
     reader.read_line(&mut status_line).await.unwrap();
     assert!(status_line.contains("413"), "{status_line}");
     let _ = shutdown.send(true);
+}
+
+// ── Relay API (#386) ─────────────────────────────────────────────────────
+
+/// A root set at `version` listing `ca`, signed by `ca`, as hex.
+fn rootset_hex(ca: &SigningKey, version: u64) -> String {
+    use yip_membership::cert::{rootset_signing_body, RootSet};
+    let mut rs = RootSet {
+        roots: vec![(
+            ca.verifying_key().to_bytes(),
+            "192.0.2.1:4000".parse().unwrap(),
+        )],
+        version,
+        ca_sig: [0u8; 64],
+    };
+    rs.ca_sig = ca.sign(&rootset_signing_body(&rs)).to_bytes();
+    let mut buf = Vec::new();
+    rs.encode(&mut buf);
+    hex_encode(&buf)
+}
+
+async fn create_relay(addr: SocketAddr, id: &str) -> String {
+    let (st, body) = http_json(
+        addr,
+        "POST",
+        "/v1/admin/relays",
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        &serde_json::to_string(&CreateRelayRequest {
+            id: id.into(),
+            uri: format!("{id}.example:4000"),
+            region: "eu".into(),
+            asn: 64500,
+            weight: 1,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let resp: CreateRelayResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(resp.id, id);
+    resp.token
+}
+
+async fn pull(addr: SocketAddr, token: &str, since: u64) -> (u16, String) {
+    pull_q(addr, token, &format!("since={since}")).await
+}
+
+async fn pull_q(addr: SocketAddr, token: &str, query: &str) -> (u16, String) {
+    http_json(
+        addr,
+        "GET",
+        &format!("/v1/relays/roots?{query}"),
+        Some(&format!("Bearer {token}")),
+        "",
+    )
+    .await
+}
+
+async fn pull_ok(addr: SocketAddr, token: &str, since: u64) -> SignedRelayManifest {
+    let (st, body) = pull(addr, token, since).await;
+    assert_eq!(st, 200, "{body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+async fn put_roots(addr: SocketAddr, mesh: &str, net: &str, roots_hex: String) -> (u16, String) {
+    http_json(
+        addr,
+        "PUT",
+        &format!("/v1/admin/meshes/{mesh}/roots"),
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        &serde_json::to_string(&PutMeshRootsRequest {
+            network_id: net.into(),
+            roots_hex,
+        })
+        .unwrap(),
+    )
+    .await
+}
+
+/// A relay serving one CA mesh: `(token, mesh_id, network_id, ca, manifest)`
+/// where `manifest` is the relay's snapshot once the network is on it.
+async fn relay_serving_a_mesh(
+    addr: SocketAddr,
+) -> (String, String, String, SigningKey, SignedRelayManifest) {
+    let ca = SigningKey::from_bytes(&[0x61; 32]);
+    let ca_pk = ca.verifying_key().to_bytes();
+    let (st, body) = http_json(
+        addr,
+        "POST",
+        "/v1/admin/meshes",
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        &serde_json::to_string(&CreateMeshRequest {
+            name: "relay-mesh".into(),
+            ipv4_cidr: None,
+            ipv6_cidr: None,
+            ca_addr: None,
+            ca_pubkeys: vec![hex_encode(&ca_pk)],
+            allow_all: true,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 201, "{body}");
+    let mesh: CreateMeshResponse = serde_json::from_str(&body).unwrap();
+    let token = create_relay(addr, "relay-a").await;
+    // A relay that has never pulled is not healthy enough for a slot.
+    let first = pull_ok(addr, &token, 0).await;
+    assert_eq!(first.manifest.relay_id, "relay-a");
+
+    let net = hex_encode(&yip_membership::network_id::network_id_from_ca(&ca_pk));
+    let (st, body) = put_roots(addr, &mesh.mesh_id, &net, rootset_hex(&ca, 1)).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body, r#"{"revision":1}"#);
+
+    // The roots change nudges the reconciler, which puts the network on the relay.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let m = pull_ok(addr, &token, 0).await;
+        if m.manifest.upserts.iter().any(|u| u.network_id == net) {
+            return (token, mesh.mesh_id, net, ca, m);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the network never reached the relay: {m:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn relay_pull_requires_its_token() {
+    let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
+    let token_a = create_relay(addr, "relay-a").await;
+    let token_b = create_relay(addr, "relay-b").await;
+
+    let mut bodies = Vec::new();
+    for auth in [
+        None,
+        Some("Bearer ".to_string() + &"0".repeat(64)),
+        Some(format!("Bearer {ADMIN_TOKEN}")),
+        Some(format!("Basic {token_a}")),
+        Some(format!("Bearer {token_a}x")),
+    ] {
+        let (st, body) =
+            http_json(addr, "GET", "/v1/relays/roots?since=0", auth.as_deref(), "").await;
+        assert_eq!(st, 401, "{auth:?}: {body}");
+        bodies.push(body);
+    }
+    bodies.dedup();
+    assert_eq!(bodies.len(), 1, "every refusal reads the same: {bodies:?}");
+
+    // The token names the relay.
+    assert_eq!(
+        pull_ok(addr, &token_a, 0).await.manifest.relay_id,
+        "relay-a"
+    );
+    assert_eq!(
+        pull_ok(addr, &token_b, 0).await.manifest.relay_id,
+        "relay-b"
+    );
+
+    // A bad `since` is refused, but only once the token checks out.
+    let (st, _) = http_json(addr, "GET", "/v1/relays/roots?since=x", None, "").await;
+    assert_eq!(st, 401);
+    let (st, body) = http_json(
+        addr,
+        "GET",
+        "/v1/relays/roots?since=-1",
+        Some(&format!("Bearer {token_a}")),
+        "",
+    )
+    .await;
+    assert_eq!(st, 400, "{body}");
+    let _ = shutdown.send(true);
+}
+
+#[tokio::test]
+async fn relay_manifest_is_signed_by_the_logged_key() {
+    let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
+    let (st, body) = http_json(
+        addr,
+        "GET",
+        "/v1/admin/relay-key",
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        "",
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let pk_hex = v["public_key"].as_str().unwrap().to_string();
+    assert_eq!(
+        pk_hex,
+        hex_encode(&relay_signing_key().verifying_key().to_bytes())
+    );
+    let mut pk = [0u8; 32];
+    for (i, b) in pk.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&pk_hex[2 * i..2 * i + 2], 16).unwrap();
+    }
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&pk).unwrap();
+
+    let (_, _, net, _, signed) = relay_serving_a_mesh(addr).await;
+    assert!(signed.manifest.full_snapshot);
+    assert!(signed.manifest.upserts.iter().any(|u| u.network_id == net));
+    assert_eq!(signed.sig_hex.len(), 128);
+    let mut sig = [0u8; 64];
+    for (i, b) in sig.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&signed.sig_hex[2 * i..2 * i + 2], 16).unwrap();
+    }
+    let sig = ed25519_dalek::Signature::from_bytes(&sig);
+    vk.verify_strict(&manifest_signing_bytes(&signed.manifest), &sig)
+        .expect("the manifest verifies under the controller's relay key");
+
+    // The signature covers the contents.
+    let mut forged = signed.manifest.clone();
+    forged.rev += 1;
+    assert!(vk
+        .verify_strict(&manifest_signing_bytes(&forged), &sig)
+        .is_err());
+    let _ = shutdown.send(true);
+}
+
+#[tokio::test]
+async fn relay_long_poll_returns_early_on_change() {
+    let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
+    let (token, mesh, net, ca, signed) = relay_serving_a_mesh(addr).await;
+    let rev = signed.manifest.rev;
+    assert!(rev >= 1);
+
+    // Up to date: the pull waits.
+    let started = tokio::time::Instant::now();
+    let t = token.clone();
+    let q = format!("since={rev}&tag={}", signed.manifest.rev_tag);
+    let poll = tokio::spawn(async move { pull_q(addr, &t, &q).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !poll.is_finished(),
+        "an up-to-date relay's pull is held open"
+    );
+
+    // A rotation wakes it with the new chain.
+    let (st, body) = put_roots(addr, &mesh, &net, rootset_hex(&ca, 2)).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body, r#"{"revision":2}"#);
+    let (st, body) = tokio::time::timeout(Duration::from_secs(5), poll)
+        .await
+        .expect("the pull returns early on a change")
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(st, 200, "{body}");
+    let m: SignedRelayManifest = serde_json::from_str(&body).unwrap();
+    assert!(m.manifest.rev > rev);
+    assert!(!m.manifest.full_snapshot);
+    let entry = m
+        .manifest
+        .upserts
+        .iter()
+        .find(|u| u.network_id == net)
+        .expect("the rotated network is upserted");
+    assert_eq!(entry.chain_hex.len(), 2);
+
+    // A revision this controller never issued (e.g. after a restore) gets
+    // a full snapshot at once.
+    let started = tokio::time::Instant::now();
+    let m = pull_ok(addr, &token, m.manifest.rev + 100).await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(m.manifest.full_snapshot);
+    assert!(m.manifest.upserts.iter().any(|u| u.network_id == net));
+    let _ = shutdown.send(true);
+}
+
+#[tokio::test]
+async fn admin_relay_routes_require_admin_token() {
+    let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
+    let (mesh, _) = mesh_and_ticket(addr, true).await;
+    create_relay(addr, "relay-a").await;
+    let create = serde_json::to_string(&CreateRelayRequest {
+        id: "relay-x".into(),
+        uri: "relay-x.example:4000".into(),
+        region: "eu".into(),
+        asn: 1,
+        weight: 1,
+    })
+    .unwrap();
+    let update = serde_json::to_string(&UpdateRelayRequest {
+        status: Some("draining".into()),
+        weight: None,
+        region: None,
+        asn: None,
+    })
+    .unwrap();
+    let pin = serde_json::to_string(&PinMeshRelaysRequest {
+        relays: Some(vec!["relay-a".into()]),
+    })
+    .unwrap();
+    let roots = serde_json::to_string(&PutMeshRootsRequest {
+        network_id: "00".repeat(16),
+        roots_hex: "00".into(),
+    })
+    .unwrap();
+    let routes = [
+        ("POST", "/v1/admin/relays".to_string(), create.clone()),
+        (
+            "PATCH",
+            "/v1/admin/relays/relay-a".to_string(),
+            update.clone(),
+        ),
+        ("PUT", format!("/v1/admin/meshes/{mesh}/roots"), roots),
+        (
+            "PUT",
+            format!("/v1/admin/meshes/{mesh}/relays"),
+            pin.clone(),
+        ),
+        (
+            "GET",
+            format!("/v1/admin/meshes/{mesh}/relays"),
+            String::new(),
+        ),
+        ("GET", "/v1/admin/relay-key".to_string(), String::new()),
+    ];
+    for (method, target, body) in &routes {
+        for auth in [
+            None,
+            Some("Bearer wrong-token-wrong-token"),
+            Some("Basic eA=="),
+        ] {
+            let (st, resp) = http_json(addr, method, target, auth, body).await;
+            assert!(
+                st == 401 || st == 403,
+                "{method} {target} {auth:?}: {st} {resp}"
+            );
+        }
+    }
+
+    // With the token: nothing above changed anything, and the routes work.
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+    let (st, body) = http_json(addr, "PUT", &routes[3].1, Some(&bearer), &pin).await;
+    assert_eq!(st, 204, "{body}");
+    let (st, body) = http_json(addr, "GET", &routes[4].1, Some(&bearer), "").await;
+    assert_eq!(st, 200, "{body}");
+    let view: MeshRelaysResponse = serde_json::from_str(&body).unwrap();
+    assert!(view.pinned);
+    let (st, body) = http_json(addr, "PATCH", &routes[1].1, Some(&bearer), &update).await;
+    assert_eq!(st, 204, "{body}");
+    let (st, _) = http_json(
+        addr,
+        "PATCH",
+        "/v1/admin/relays/no-such-relay",
+        Some(&bearer),
+        &update,
+    )
+    .await;
+    assert_eq!(st, 404);
+    let (st, body) = http_json(addr, "POST", &routes[0].1, Some(&bearer), &create).await;
+    assert_eq!(
+        st, 200,
+        "relay-x was not created by the refused requests: {body}"
+    );
+    let _ = shutdown.send(true);
+}
+
+#[tokio::test]
+async fn relay_routes_are_off_without_a_signing_key() {
+    let c = start_ctrl_with(
+        std::path::Path::new(":memory:"),
+        Opts {
+            relay_key: None,
+            ..Opts::default()
+        },
+    )
+    .await;
+    let (mesh, _) = mesh_and_ticket(c.addr, true).await;
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+    for (method, target) in [
+        ("POST", "/v1/admin/relays".to_string()),
+        ("PATCH", "/v1/admin/relays/relay-a".to_string()),
+        ("PUT", format!("/v1/admin/meshes/{mesh}/roots")),
+        ("PUT", format!("/v1/admin/meshes/{mesh}/relays")),
+        ("GET", format!("/v1/admin/meshes/{mesh}/relays")),
+        ("GET", "/v1/admin/relay-key".to_string()),
+        ("GET", "/v1/relays/roots?since=0".to_string()),
+    ] {
+        let (st, body) = http_json(c.addr, method, &target, Some(&bearer), "{}").await;
+        assert_eq!(st, 404, "{method} {target}: {body}");
+    }
+    let _ = c.shutdown.send(true);
+}
+
+#[tokio::test]
+async fn relay_long_poll_times_out_with_no_entries_at_the_same_rev() {
+    let c = start_ctrl_with(
+        std::path::Path::new(":memory:"),
+        Opts {
+            hold: Duration::from_millis(400),
+            ..Opts::default()
+        },
+    )
+    .await;
+    let (token, _, _, _, signed) = relay_serving_a_mesh(c.addr).await;
+    let rev = signed.manifest.rev;
+    let started = tokio::time::Instant::now();
+    let m = pull_after(c.addr, &token, &signed).await;
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(350),
+        "held for the hold: {took:?}"
+    );
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(m.manifest.rev, rev);
+    assert!(!m.manifest.full_snapshot);
+    assert!(m.manifest.upserts.is_empty());
+    assert!(m.manifest.removals.is_empty());
+    let _ = c.shutdown.send(true);
+}
+
+#[tokio::test]
+async fn relay_long_poll_ends_on_shutdown() {
+    let c = start_ctrl_with(
+        std::path::Path::new(":memory:"),
+        Opts {
+            hold: Duration::from_secs(3_600),
+            ..Opts::default()
+        },
+    )
+    .await;
+    let (token, _, _, _, signed) = relay_serving_a_mesh(c.addr).await;
+    let rev = signed.manifest.rev;
+    let addr = c.addr;
+    let q = format!("since={rev}&tag={}", signed.manifest.rev_tag);
+    let poll = tokio::spawn(async move { pull_q(addr, &token, &q).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!poll.is_finished());
+    let _ = c.shutdown.send(true);
+    let (st, body) = tokio::time::timeout(Duration::from_secs(5), poll)
+        .await
+        .expect("shutdown ends a held pull")
+        .unwrap();
+    assert_eq!(st, 200, "{body}");
+    let m: SignedRelayManifest = serde_json::from_str(&body).unwrap();
+    assert_eq!(m.manifest.rev, rev);
+    assert!(m.manifest.upserts.is_empty());
+}
+
+async fn mesh_view(addr: SocketAddr, mesh: &str) -> MeshRelaysResponse {
+    let (st, body) = http_json(
+        addr,
+        "GET",
+        &format!("/v1/admin/meshes/{mesh}/relays"),
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        "",
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+/// A CA mesh with its roots uploaded; returns the mesh id.
+async fn ca_mesh_with_roots(addr: SocketAddr) -> String {
+    let ca = SigningKey::from_bytes(&[0x62; 32]);
+    let ca_pk = ca.verifying_key().to_bytes();
+    let (st, body) = http_json(
+        addr,
+        "POST",
+        "/v1/admin/meshes",
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        &serde_json::to_string(&CreateMeshRequest {
+            name: "grace-mesh".into(),
+            ipv4_cidr: None,
+            ipv6_cidr: None,
+            ca_addr: None,
+            ca_pubkeys: vec![hex_encode(&ca_pk)],
+            allow_all: true,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 201, "{body}");
+    let mesh: CreateMeshResponse = serde_json::from_str(&body).unwrap();
+    let net = hex_encode(&yip_membership::network_id::network_id_from_ca(&ca_pk));
+    let (st, body) = put_roots(addr, &mesh.mesh_id, &net, rootset_hex(&ca, 1)).await;
+    assert_eq!(st, 200, "{body}");
+    mesh.mesh_id
+}
+
+#[tokio::test]
+async fn relay_reconcile_waits_out_the_startup_grace() {
+    let grace = Duration::from_millis(1_500);
+    let c = start_ctrl_with(
+        std::path::Path::new(":memory:"),
+        Opts {
+            grace,
+            ..Opts::default()
+        },
+    )
+    .await;
+    let started = tokio::time::Instant::now();
+    // Two relays whose last pull is long past (never); one reconnects
+    // during the grace. Every change below nudges the reconciler.
+    let token_a = create_relay(c.addr, "relay-a").await;
+    create_relay(c.addr, "relay-b").await;
+    pull_ok(c.addr, &token_a, 0).await;
+    let mesh = ca_mesh_with_roots(c.addr).await;
+
+    while started.elapsed() + Duration::from_millis(300) < grace {
+        let v = mesh_view(c.addr, &mesh).await;
+        assert!(
+            v.relays.is_empty() && v.moving.is_none() && v.note.is_none(),
+            "no pass runs during the grace: {v:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // After it, the kept nudge runs a pass that starts on the relay that pulled.
+    let deadline = started + grace + Duration::from_secs(5);
+    loop {
+        let v = mesh_view(c.addr, &mesh).await;
+        if let Some(mv) = &v.moving {
+            assert_eq!(mv.to.as_deref(), Some("relay-a"), "{v:?}");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no move after the grace: {v:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = c.shutdown.send(true);
+}
+
+#[tokio::test]
+async fn relay_pull_from_an_unissued_revision_is_not_an_ack() {
+    let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
+    let token = create_relay(addr, "relay-a").await;
+    // Ahead of the controller: a full snapshot, but no ack (not healthy).
+    let m = pull_ok(addr, &token, 5).await;
+    assert!(m.manifest.full_snapshot);
+    assert_eq!(m.manifest.rev, 0);
+    let mesh = ca_mesh_with_roots(addr).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let v = loop {
+        let v = mesh_view(addr, &mesh).await;
+        if v.note.is_some() || v.moving.is_some() {
+            break v;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{v:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(v.moving.is_none(), "an unacked relay gets no slot: {v:?}");
+
+    // A real pull acks; the next pass (nudged by the pin) starts on it.
+    pull_ok(addr, &token, 0).await;
+    let (st, body) = http_json(
+        addr,
+        "PATCH",
+        "/v1/admin/relays/relay-a",
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        r#"{"weight":2}"#,
+    )
+    .await;
+    assert_eq!(st, 204, "{body}");
+    loop {
+        let v = mesh_view(addr, &mesh).await;
+        if v.moving.is_some() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline + Duration::from_secs(5),
+            "{v:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = shutdown.send(true);
+}
+
+// ── Restore-safe pulls: per-revision tags (#386) ─────────────────────────
+
+/// A fresh directory for a test's database files.
+fn db_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("yip-ctrl-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// `GET /v1/relays/roots?<query>` as `token`'s relay.
+async fn pull_query(addr: SocketAddr, token: &str, query: &str) -> SignedRelayManifest {
+    let (st, body) = http_json(
+        addr,
+        "GET",
+        &format!("/v1/relays/roots?{query}"),
+        Some(&format!("Bearer {token}")),
+        "",
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+/// A pull from `m`'s rev with its tag, as a relay that applied `m` sends.
+async fn pull_after(addr: SocketAddr, token: &str, m: &SignedRelayManifest) -> SignedRelayManifest {
+    let q = format!("since={}&tag={}", m.manifest.rev, m.manifest.rev_tag);
+    pull_query(addr, token, &q).await
+}
+
+/// `(applied_rev, recorded failures)` of relay `id`, read from the database.
+fn relay_acks(db: &std::path::Path, id: &str) -> (i64, i64) {
+    let c = rusqlite::Connection::open(db).unwrap();
+    c.query_row(
+        "SELECT applied_rev, (SELECT COUNT(*) FROM relay_failures WHERE relay_id = ?1)
+         FROM relays WHERE id = ?1",
+        rusqlite::params![id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap()
+}
+
+fn chain_of<'a>(m: &'a SignedRelayManifest, net: &str) -> Option<&'a Vec<String>> {
+    m.manifest
+        .upserts
+        .iter()
+        .find(|u| u.network_id == net)
+        .map(|u| &u.chain_hex)
+}
+
+#[tokio::test]
+async fn a_restored_controller_answers_a_lost_timelines_rev_with_a_full_snapshot() {
+    let dir = db_dir("restore");
+    let db = dir.join("ctrl.db");
+    let backup = dir.join("backup.db");
+    let c = start_ctrl_with(
+        &db,
+        Opts {
+            hold: Duration::from_millis(100),
+            ..Opts::default()
+        },
+    )
+    .await;
+    let (token, mesh, net, ca, first) = relay_serving_a_mesh(c.addr).await;
+    let acked = pull_after(c.addr, &token, &first).await;
+    assert_eq!(acked.manifest.rev, first.manifest.rev);
+    assert_eq!(relay_acks(&db, "relay-a").0 as u64, first.manifest.rev);
+
+    // The backup, taken here.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "VACUUM INTO ?1",
+            rusqlite::params![backup.to_str().unwrap()],
+        )
+        .unwrap();
+
+    // The original timeline goes on: a rotation to version 2, which the
+    // relay applies and acknowledges at S.
+    let (st, body) = put_roots(c.addr, &mesh, &net, rootset_hex(&ca, 2)).await;
+    assert_eq!(st, 200, "{body}");
+    let s = pull_after(c.addr, &token, &acked).await;
+    assert!(!s.manifest.full_snapshot);
+    assert_eq!(chain_of(&s, &net).unwrap().len(), 2);
+    let _ = c.shutdown.send(true);
+
+    // Restored from the backup: its rev for the relay is below S, and it
+    // rotates to version 3 instead, reaching S on another timeline, before
+    // the relay's next pull.
+    let r = start_ctrl_with(
+        &backup,
+        Opts {
+            hold: Duration::from_millis(100),
+            ..Opts::default()
+        },
+    )
+    .await;
+    let (before, _) = relay_acks(&backup, "relay-a");
+    let (st, body) = put_roots(r.addr, &mesh, &net, rootset_hex(&ca, 3)).await;
+    assert_eq!(st, 200, "{body}");
+    let restored_now = pull_query(r.addr, &token, "since=0").await;
+    assert!(
+        restored_now.manifest.rev >= s.manifest.rev,
+        "caught up: {} < {}",
+        restored_now.manifest.rev,
+        s.manifest.rev
+    );
+
+    // The relay asks from S with S's tag, reporting the network (live in
+    // its manifest) failed as of S: a full snapshot at once, no ack, the
+    // report not recorded.
+    let q = format!(
+        "since={}&tag={}&failed={net}",
+        s.manifest.rev, s.manifest.rev_tag
+    );
+    let started = tokio::time::Instant::now();
+    let m = pull_query(r.addr, &token, &q).await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(m.manifest.full_snapshot, "{m:?}");
+    assert_ne!(m.manifest.rev_tag, s.manifest.rev_tag);
+    assert_eq!(
+        chain_of(&m, &net),
+        chain_of(&restored_now, &net),
+        "exactly the restored controller's set"
+    );
+    assert_eq!(
+        chain_of(&m, &net).unwrap().last().unwrap(),
+        &rootset_hex(&ca, 3)
+    );
+    assert_eq!(
+        relay_acks(&backup, "relay-a"),
+        (before, 0),
+        "nothing acknowledged"
+    );
+
+    // From the restored controller's own rev and tag: a delta, acknowledged.
+    let next = pull_after(r.addr, &token, &m).await;
+    assert!(!next.manifest.full_snapshot);
+    assert_eq!(relay_acks(&backup, "relay-a").0 as u64, m.manifest.rev);
+    let _ = r.shutdown.send(true);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_pull_without_its_revs_tag_gets_a_full_snapshot_and_acks_nothing() {
+    let dir = db_dir("tagless");
+    let db = dir.join("ctrl.db");
+    let c = start_ctrl_with(
+        &db,
+        Opts {
+            hold: Duration::from_secs(2),
+            ..Opts::default()
+        },
+    )
+    .await;
+    let (token, _, net, _, m) = relay_serving_a_mesh(c.addr).await;
+    let rev = m.manifest.rev;
+    let tag = m.manifest.rev_tag.clone();
+    assert!(yip_proto::ctrl::is_rev_tag(&tag), "{tag:?}");
+    let before = relay_acks(&db, "relay-a");
+    // The network is live in the relay's manifest, so a trusted report of
+    // it is recorded (checked last).
+    let failed = format!("&failed={net}");
+    for query in [
+        format!("since={rev}{failed}"),
+        format!("since={rev}&tag={}{failed}", tag.to_uppercase()),
+        format!("since={rev}&tag={}{failed}", &tag[..31]),
+        format!("since={rev}&tag={tag}0{failed}"),
+        format!("since={rev}&tag={}{failed}", "0".repeat(32)),
+        format!("since={rev}&tag=%30{}{failed}", &tag[1..]),
+    ] {
+        let started = tokio::time::Instant::now();
+        let got = pull_query(c.addr, &token, &query).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{query}: answered at once, not held"
+        );
+        assert!(got.manifest.full_snapshot, "{query}");
+        assert!(chain_of(&got, &net).is_some(), "{query}");
+        assert_eq!(relay_acks(&db, "relay-a"), before, "{query}");
+    }
+
+    // The right tag: held (up to date), not a snapshot, acknowledged with
+    // its failure report.
+    let started = tokio::time::Instant::now();
+    let got = pull_query(c.addr, &token, &format!("since={rev}&tag={tag}{failed}")).await;
+    assert!(started.elapsed() >= Duration::from_millis(1_800));
+    assert!(!got.manifest.full_snapshot);
+    assert_eq!(got.manifest.rev_tag, tag);
+    assert_eq!(relay_acks(&db, "relay-a"), (rev as i64, 1));
+    let _ = c.shutdown.send(true);
+    let _ = std::fs::remove_dir_all(dir);
 }

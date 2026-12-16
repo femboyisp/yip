@@ -32,6 +32,9 @@ yip-membership = { workspace = true }
 yip-obf = { workspace = true }
 yip-utls = { workspace = true }
 getrandom = "0.4"
+# #386: pull signed roots manifests from yip-ctrl (`ctrl_pull_loop`).
+yip-proto = { workspace = true }
+serde_json = "1.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }
 # 3c.3 TCP/TLS Trojan front: real-cert TLS termination on the rendezvous
 # binary (nginx-like config), matching `yipd`'s 3c.2 TLS-mimicry costume.
@@ -71,6 +74,10 @@ p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 # so a server bound to 0.0.0.0 answers from the address it was sent to.
 [target.'cfg(target_os = "linux")'.dependencies]
 yip-io = { workspace = true }
+
+[dev-dependencies]
+# #386: tests sign relay manifests and root sets like yip-ctrl does.
+ed25519-dalek = { version = "3" }
 
 [lints]
 workspace = true
