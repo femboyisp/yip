@@ -120,7 +120,7 @@ EOF
         kill -0 "$PID_A" 2>/dev/null || { echo "ERROR: A died ($mode, loss=$loss)"; cat "$TMP/a-${mode}-${loss}.log"; exit 1; }
         kill -0 "$PID_B" 2>/dev/null || { echo "ERROR: B died ($mode, loss=$loss)"; cat "$TMP/b-${mode}-${loss}.log"; exit 1; }
         elapsed=$(awk "BEGIN{print $elapsed+0.25}")
-        awk "BEGIN{exit ($elapsed>=20)?0:1}" && { echo "ERROR: tun timeout"; exit 1; }
+        awk "BEGIN{exit ($elapsed>=20)?0:1}" && { echo "ERROR: tun timeout"; cat "$TMP/a-${mode}-${loss}.log" "$TMP/b-${mode}-${loss}.log"; exit 1; }
         sleep 0.25
     done
 
@@ -143,7 +143,7 @@ EOF
             cat "$TMP/a-${mode}-${loss}.log" "$TMP/b-${mode}-${loss}.log"
             exit 1
         fi
-        sleep 0.25
+        sleep 1
     done
 
     # Verify the requested dataplane driver actually started.
