@@ -763,6 +763,28 @@ fn two_nodes_restart_from_their_sealed_maps_and_reconnect_while_the_controller_i
     assert_eq!(thief.poll_ctrl_sync(), 0);
     assert!(!thief.is_ctrl_peer(&kp_a.public) && !thief.is_ctrl_peer(&kp_b.public));
 
+    // Nor is A's own map with one byte flipped.
+    let tampered = dir.join("a-tampered.netmap");
+    let mut bytes = std::fs::read(dir.join("a.netmap")).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x01;
+    std::fs::write(&tampered, &bytes).unwrap();
+    let a_seal = NetmapSeal::new(&kp_a.private, "mesh", "a");
+    assert_eq!(
+        NetmapCache::read(&tampered, &a_seal),
+        Err(crate::ctrl_state::NetmapReject::AuthFailed)
+    );
+    let mut edited = restarted(
+        &kp_a,
+        "10.55.0.1/24",
+        NetmapFile {
+            path: tampered,
+            seal: a_seal,
+        },
+    );
+    assert_eq!(edited.poll_ctrl_sync(), 0);
+    assert!(!edited.is_ctrl_peer(&kp_b.public));
+
     // Both restart; yip-ctrl is unreachable (127.0.0.1:1).
     let mut a = restarted(&kp_a, "10.55.0.1/24", file(&kp_a, "a"));
     let mut b = restarted(&kp_b, "10.55.0.2/24", file(&kp_b, "b"));
@@ -772,13 +794,14 @@ fn two_nodes_restart_from_their_sealed_maps_and_reconnect_while_the_controller_i
 
     // Deterministic time: A has a packet for B at t=0; datagrams cross the
     // wire every 10 ms. The tunnel is back once B hands that packet to its
-    // TUN, and that must happen within 5 s.
+    // TUN, and that must happen within 5 s (the loop runs to 10 s so a
+    // slower reconnect is measured, not cut off).
     let pkt = ipv6_pkt_to(node_addr(&kp_b.public));
     let mut to_b: Vec<Vec<u8>> = a.on_tun(&pkt, 0).iter().map(|d| d.bytes.clone()).collect();
     let mut to_a: Vec<Vec<u8>> = Vec::new();
     let mut delivered_at = None;
     let mut t = 0u64;
-    while t <= 5_000 && delivered_at.is_none() {
+    while t <= 10_000 && delivered_at.is_none() {
         for dg in std::mem::take(&mut to_b) {
             let (tun, out) = split_out(b.on_udp(ep_a, &dg, t));
             to_a.extend(out);
@@ -805,8 +828,8 @@ fn two_nodes_restart_from_their_sealed_maps_and_reconnect_while_the_controller_i
                 .unwrap_or_default(),
         );
     }
-    let at = delivered_at.expect("the tunnel is back within 5 s");
-    assert!(at <= 5_000, "{at} ms");
+    let at = delivered_at.expect("the tunnel is back within 10 s");
+    assert!(at <= 5_000, "the tunnel took {at} ms, over 5 s");
     assert!(established_tag(&a, 0).is_some());
     assert_eq!(established_tag(&a, 0), established_tag(&b, 0));
     for pm in [&a, &b] {

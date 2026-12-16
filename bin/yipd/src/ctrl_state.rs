@@ -602,7 +602,7 @@ impl NetmapCache {
 
     /// Saves the map sealed (mode 0600, atomically).
     pub fn save(&self, path: &Path, seal: &NetmapSeal) -> io::Result<()> {
-        let json = serde_json::to_vec(self).map_err(io::Error::other)?;
+        let json = zeroize::Zeroizing::new(serde_json::to_vec(self).map_err(io::Error::other)?);
         crate::peer_manager::write_private_atomic(path, &seal.seal(&json)?)
     }
 }
@@ -645,7 +645,7 @@ impl std::fmt::Debug for NetmapSeal {
 pub enum NetmapReject {
     Missing,
     Unreadable(io::ErrorKind),
-    Legacy,
+    Unsealed,
     BadMagic,
     TooShort,
     AuthFailed,
@@ -658,13 +658,9 @@ impl NetmapReject {
     pub fn message(&self, path: &Path) -> Option<String> {
         let class = match self {
             Self::Missing => return None,
-            Self::Legacy => {
-                return Some(format!(
-                    "yipd: note: {}: ignoring an unsealed network map from an older \
-                     yipd; the controller sends a fresh one",
-                    path.display()
-                ))
-            }
+            // An older yipd wrote these, but so can anyone who can write
+            // the file: not trusted, and said so.
+            Self::Unsealed => "unsealed: written by an older yipd or edited".into(),
             Self::Unreadable(k) => format!("unreadable: {k}"),
             Self::BadMagic => "bad magic".into(),
             Self::TooShort => "too short".into(),
@@ -705,26 +701,29 @@ impl NetmapSeal {
 
     fn seal_with_nonce(&self, plain: &[u8], nonce: [u8; NETMAP_NONCE_LEN]) -> Vec<u8> {
         use ring::aead::{Aad, Nonce};
+        // Encrypted in place in the output, so no plaintext copy is left.
         let mut out = NETMAP_MAGIC.to_vec();
         out.extend_from_slice(&nonce);
-        let mut body = plain.to_vec();
-        self.key
-            .seal_in_place_append_tag(
+        let header = out.len();
+        out.extend_from_slice(plain);
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(
                 Nonce::assume_unique_for_key(nonce),
                 Aad::from(&self.aad),
-                &mut body,
+                &mut out[header..],
             )
             .expect("a network map is far below ChaCha20-Poly1305's length limit");
-        out.extend_from_slice(&body);
+        out.extend_from_slice(tag.as_ref());
         out
     }
 
     /// Opens a sealed file, or says why it is not one of this node's.
-    pub fn open(&self, file: &[u8]) -> Result<Vec<u8>, NetmapReject> {
+    pub fn open(&self, file: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, NetmapReject> {
         use ring::aead::{Aad, Nonce};
         let Some(rest) = file.strip_prefix(NETMAP_MAGIC) else {
             return Err(if serde_json::from_slice::<NetmapCache>(file).is_ok() {
-                NetmapReject::Legacy
+                NetmapReject::Unsealed
             } else {
                 NetmapReject::BadMagic
             });
@@ -734,12 +733,15 @@ impl NetmapSeal {
         }
         let (nonce, sealed) = rest.split_at(NETMAP_NONCE_LEN);
         let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| NetmapReject::TooShort)?;
-        let mut body = sealed.to_vec();
-        let plain = self
+        let mut body = zeroize::Zeroizing::new(sealed.to_vec());
+        let len = self
             .key
             .open_in_place(nonce, Aad::from(&self.aad), &mut body)
-            .map_err(|_| NetmapReject::AuthFailed)?;
-        Ok(plain.to_vec())
+            .map_err(|_| NetmapReject::AuthFailed)?
+            .len();
+        // Zeroizing a Vec clears its whole capacity, the cut tag included.
+        body.truncate(len);
+        Ok(body)
     }
 }
 
@@ -1276,7 +1278,7 @@ mod tests {
         let plain = br#"{"rev":1,"peers":{}}"#;
         let got = seal.seal_with_nonce(plain, [9; 12]);
         assert_eq!(hex_encode(&got), want);
-        assert_eq!(seal.open(&got).as_deref(), Ok(&plain[..]));
+        assert_eq!(seal.open(&got).map(|p| p.to_vec()), Ok(plain.to_vec()));
     }
 
     #[test]
@@ -1291,8 +1293,8 @@ mod tests {
         let a = seal.seal(b"same").unwrap();
         let b = seal.seal(b"same").unwrap();
         assert_ne!(a[8..20], b[8..20]);
-        assert_eq!(seal.open(&a).as_deref(), Ok(&b"same"[..]));
-        assert_eq!(seal.open(&b).as_deref(), Ok(&b"same"[..]));
+        assert_eq!(seal.open(&a).map(|p| p.to_vec()), Ok(b"same".to_vec()));
+        assert_eq!(seal.open(&b).map(|p| p.to_vec()), Ok(b"same".to_vec()));
     }
 
     #[test]
@@ -1341,7 +1343,7 @@ mod tests {
         // The shortest sealed file (empty plaintext) is 36 bytes and opens.
         let empty = seal.seal(b"").unwrap();
         assert_eq!(empty.len(), 36);
-        assert_eq!(seal.open(&empty), Ok(Vec::new()));
+        assert_eq!(seal.open(&empty).map(|p| p.to_vec()), Ok(Vec::new()));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1376,7 +1378,10 @@ mod tests {
         let dir = test_dir("seal-legacy");
         let seal = seal_for(7, "m1", "n1");
         let legacy = serde_json::to_vec(&sample_map()).unwrap();
-        assert_eq!(read_bytes(&dir, &legacy, &seal), Err(NetmapReject::Legacy));
+        assert_eq!(
+            read_bytes(&dir, &legacy, &seal),
+            Err(NetmapReject::Unsealed)
+        );
         assert_eq!(
             read_bytes(&dir, b"junk", &seal),
             Err(NetmapReject::BadMagic)
@@ -1441,12 +1446,8 @@ mod tests {
             warn("unreadable: permission denied")
         );
         assert_eq!(
-            NetmapReject::Legacy.message(p),
-            Some(
-                "yipd: note: /var/lib/yip/n.ctrl.netmap: ignoring an unsealed network map \
-                 from an older yipd; the controller sends a fresh one"
-                    .into()
-            )
+            NetmapReject::Unsealed.message(p),
+            warn("unsealed: written by an older yipd or edited")
         );
     }
 
@@ -1456,9 +1457,15 @@ mod tests {
         let dir = test_dir("seal-mode");
         let seal = seal_for(7, "m1", "n1");
         let path = dir.join("m.netmap");
-        std::fs::write(&path, b"{}").unwrap();
+        // A map sealed under another key (a rotated static key) ...
+        sample_map().save(&path, &seal_for(8, "m1", "n1")).unwrap();
+        assert_eq!(
+            NetmapCache::read(&path, &seal),
+            Err(NetmapReject::AuthFailed)
+        );
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         sample_map().save(&path, &seal).unwrap();
+        // ... is replaced by the next save, at 0600.
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(NetmapCache::read(&path, &seal), Ok(sample_map()));
