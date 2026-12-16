@@ -7618,6 +7618,7 @@ fn reload_with_controller_state(explicit_state: bool) {
             ipv4: None,
             ca_addr: Some(ca_addr.into()),
             ctrl_public: None,
+            ctrl_rotated_from: None,
         },
     )
     .unwrap();

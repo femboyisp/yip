@@ -79,8 +79,13 @@ impl NetmapTrust {
         let sig = frame.sig.as_deref().ok_or(Refusal::Unsigned)?;
         let sig = parse_sig(sig).ok_or(Refusal::BadSignature)?;
         let next = match &frame.rotate {
-            Some(r) if r.from == hex_encode(pin.as_bytes()) => Some(check_rotation(&pin, r)?),
-            // A rotation from any other key says nothing to this node.
+            // Only on a stream's first frame (`seq` is signed), where the
+            // controller puts it.
+            Some(r) if frame.seq == 0 && r.from == hex_encode(pin.as_bytes()) => {
+                Some(check_rotation(&pin, r)?)
+            }
+            // A rotation from any other key, or later in a stream, says
+            // nothing to this node.
             _ => None,
         };
         let key = next.unwrap_or(pin);
@@ -390,6 +395,22 @@ mod tests {
         // A node pinned to a third key refuses the frame.
         assert_eq!(
             trust(Some(3)).check("nonce", 0, 0, &f),
+            Err(Refusal::BadSignature)
+        );
+    }
+
+    #[test]
+    fn a_rotation_counts_only_on_the_first_frame_of_a_stream() {
+        let (old, new) = (key(1), key(2));
+        let mut f = NetmapFrame {
+            rotate: Some(rotation(&old, &new)),
+            ..signed(&new, IDS, 1, 3, delta(3, false))
+        };
+        sign(&new, IDS, &mut f);
+        // Frame 1 carrying a hand-over: ignored, so it must verify under
+        // the pinned key, which it does not.
+        assert_eq!(
+            trust(Some(1)).check("nonce", 1, 3, &f),
             Err(Refusal::BadSignature)
         );
     }

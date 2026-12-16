@@ -2341,6 +2341,16 @@ impl PeerManager {
         self.ctrl_sync = client;
     }
 
+    /// For `status` (#464): with a controller, the key its map is verified
+    /// against (hex), or `unverified`; `None` without one.
+    pub fn netmap_key_status(&self) -> Option<String> {
+        let client = self.ctrl_sync.as_ref()?;
+        Some(match client.netmap_key() {
+            Some(k) => crate::config::hex_encode(&k),
+            None => "unverified".into(),
+        })
+    }
+
     /// The interface controller routes are installed on (`ip route ... dev`).
     pub fn set_ctrl_route_device(&mut self, device: Option<String>) {
         self.ctrl_route_device = device.filter(|d| !d.is_empty());

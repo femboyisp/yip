@@ -360,7 +360,12 @@ pub struct CtrlSyncClient {
     last_rev: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     controller: Arc<std::sync::Mutex<Vec<std::net::SocketAddr>>>,
+    /// The key frames are verified against now (it moves on a rotation).
+    pin: SharedPin,
 }
+
+/// The pinned key, as the sync thread holds it (#464).
+type SharedPin = Arc<std::sync::Mutex<Option<[u8; 32]>>>;
 
 impl std::fmt::Debug for CtrlSyncClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -448,6 +453,8 @@ impl CtrlSyncClient {
         }
         let last_rev = Arc::new(AtomicU64::new(cache.rev));
         let stop = Arc::new(AtomicBool::new(false));
+        let shown: SharedPin = Arc::new(std::sync::Mutex::new(pin.key));
+        let shown_bg = Arc::clone(&shown);
         let rev_bg = Arc::clone(&last_rev);
         let stop_bg = Arc::clone(&stop);
 
@@ -461,6 +468,7 @@ impl CtrlSyncClient {
                     trust,
                     state: pin.state,
                     resync: false,
+                    shown: shown_bg,
                 };
                 sync_loop(
                     ep, node_id, sign_key, advertise, rev_bg, stop_bg, tx, &mut saver, &mut sync,
@@ -474,7 +482,15 @@ impl CtrlSyncClient {
             last_rev,
             stop,
             controller,
+            pin: shown,
         })
+    }
+
+    /// The controller key the map is verified against (#464): pinned at
+    /// enrolment or by `control_public=`, moved by a rotation. `None`: the
+    /// map is not verified (an enrolment from before #464).
+    pub fn netmap_key(&self) -> Option<[u8; 32]> {
+        *self.pin.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The controller's addresses as last resolved (empty before the first
@@ -705,6 +721,8 @@ struct SyncState {
     /// Ask for a full snapshot (`since=0`) next: after a key rotation (the
     /// saved frames are the old key's) or when the saved log is full.
     resync: bool,
+    /// The pinned key, for status ([`CtrlSyncClient::netmap_key`]).
+    shown: SharedPin,
 }
 
 impl SyncState {
@@ -713,20 +731,36 @@ impl SyncState {
     /// from the controller's next stream).
     fn repin(&mut self, key: VerifyingKey) {
         let hex = crate::config::hex_encode(key.as_bytes());
-        self.trust.pin = Some(key);
+        let from = self
+            .trust
+            .pin
+            .replace(key)
+            .map(|k| crate::config::hex_encode(k.as_bytes()));
+        *self.shown.lock().unwrap_or_else(|e| e.into_inner()) = Some(key.to_bytes());
         eprintln!(
             "yipd: the controller moved its network map key to {hex}; pinned \
              (update control_public= if it is set)"
         );
         let Some(path) = &self.state else {
+            eprintln!(
+                "yipd: warning: no control_state to save the new key in; pinned until restart"
+            );
             return;
         };
         let saved = crate::ctrl_state::load_identity(path).and_then(|id| match id {
             Some(mut id) => {
                 id.ctrl_public = Some(hex);
+                id.ctrl_rotated_from = from;
                 crate::ctrl_state::save_identity(path, &id)
             }
-            None => Ok(()),
+            None => {
+                eprintln!(
+                    "yipd: warning: {} holds no enrolment to save the new key in; pinned \
+                     until restart",
+                    path.display()
+                );
+                Ok(())
+            }
         });
         if let Err(e) = saved {
             eprintln!(
@@ -960,8 +994,9 @@ fn stream_sync_once(
         }
         if let Some(key) = rotated {
             sync.repin(key);
-            // The saved frames are the old key's: start them again.
-            sync.resync = true;
+            // The saved frames are the old key's: start them again, unless
+            // this frame is a snapshot, which does.
+            sync.resync = !frame.delta.full_snapshot;
         }
         if frame.delta.keepalive {
             // Refresh controller presence lease on every 25 s server keepalive
@@ -2141,6 +2176,64 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_a_refused_relay_list_taken_from_the_stream_is_not_restored_on_restart() {
+        // Through `take_frame`, as the sync thread does: the frame is kept
+        // as signed, but the list in use stays the last good one, on disk
+        // too, so a restart neither resurrects the refused list nor loses
+        // the good one (hostnames and all).
+        use yip_proto::ctrl::RelayEndpoint;
+        let ep = |id: &str, uri: &str| RelayEndpoint {
+            id: id.into(),
+            uri: uri.into(),
+        };
+        let dir = crate::ctrl_state::test_dir("ctrl-refused-restart");
+        let path = dir.join("n.netmap");
+        let seal = || crate::ctrl_state::NetmapSeal::new(&[4; 32], "m", "n");
+        let resolve: Resolver = Arc::new(|host: &str, port: u16| {
+            (host == "relay.example").then(|| std::net::SocketAddr::from(([198, 51, 100, 9], port)))
+        });
+        let mut saver = CacheSaver::new(
+            Some(crate::ctrl_state::NetmapFile {
+                path: path.clone(),
+                seal: seal(),
+            }),
+            crate::ctrl_state::NetmapCache::default(),
+            resolve,
+            None,
+        );
+        let good = vec![ep("r1", "relay.example:7000")];
+        let mut snap = delta(1, true);
+        snap.relays = Some(good.clone());
+        let (d, _) = saver.take_frame("s", unsigned(snap));
+        assert_eq!(d.relays, Some(vec![ep("r1", "198.51.100.9:7000")]));
+        // Three relays: refused.
+        let bad = vec![
+            ep("r1", "198.51.100.1:7000"),
+            ep("r2", "198.51.100.2:7000"),
+            ep("r3", "198.51.100.3:7000"),
+        ];
+        let mut next = delta(2, false);
+        next.relays = Some(bad);
+        let mut f = unsigned(next);
+        f.base_rev = 1;
+        let (d, _) = saver.take_frame("s", f);
+        assert_eq!(d.relays, None, "refused");
+        assert_eq!(saver.cache.relays, Some(good.clone()));
+        assert_eq!(saver.cache.frames.len(), 2, "the frame is kept as signed");
+        saver.flush();
+
+        let back = crate::ctrl_state::NetmapCache::load(&path, &seal(), &unpinned());
+        assert_eq!(
+            back.relays,
+            Some(good),
+            "the last good list, hostnames and all"
+        );
+        assert_eq!(back.relay_addrs, Some(vec![ep("r1", "198.51.100.9:7000")]));
+        assert_eq!(back.frames.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn ctrl_a_refused_relay_list_is_not_cached() {
         use yip_proto::ctrl::RelayEndpoint;
         let ep = |uri: &str| RelayEndpoint {
@@ -2297,6 +2390,7 @@ mod tests {
             },
             state,
             resync: false,
+            shown: Default::default(),
         };
         let result = stream_sync_once(
             &ep,
@@ -2451,6 +2545,7 @@ mod tests {
             ipv4: None,
             ca_addr: None,
             ctrl_public: Some(crate::config::hex_encode(key(1).verifying_key().as_bytes())),
+            ctrl_rotated_from: None,
         };
         crate::ctrl_state::save_identity(&state, &id).unwrap();
         let r = run_stream(Some(1), 5, Some(state.clone()), |since, nonce| {
@@ -2472,6 +2567,11 @@ mod tests {
         assert_eq!(
             saved.ctrl_public,
             Some(crate::config::hex_encode(key(2).verifying_key().as_bytes()))
+        );
+        assert_eq!(
+            saved.ctrl_rotated_from,
+            Some(crate::config::hex_encode(key(1).verifying_key().as_bytes())),
+            "a control_public= still naming the old key is known stale"
         );
         // A fresh snapshot (since=0) clears the flag.
         let mut sync = r.sync;
@@ -2508,6 +2608,25 @@ mod tests {
         assert_eq!(r.sync.trust.pin, Some(key(2).verifying_key()));
         assert!(!dir.join("none.ctrl").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ctrl_a_rotation_on_a_snapshot_needs_no_second_snapshot() {
+        let r = run_stream(Some(1), 5, None, |since, nonce| {
+            let ids = ("m", "n", nonce);
+            let mut first = signed(&key(2), ids, 0, since, with_peer(delta(6, true), "a"));
+            first.rotate = Some(rotation(&key(1), &key(2)));
+            sign(&key(2), ids, &mut first);
+            vec![
+                first,
+                signed(&key(2), ids, 1, 6, with_peer(delta(7, false), "b")),
+            ]
+        });
+        assert_eq!(r.result, Ok(()));
+        assert_eq!(r.sync.trust.pin, Some(key(2).verifying_key()));
+        assert!(!r.sync.resync, "the snapshot is under the new key already");
+        assert_eq!(r.delivered.len(), 2, "the stream goes on");
+        assert_eq!(r.last_rev, 7);
     }
 
     #[test]
@@ -2561,6 +2680,7 @@ mod tests {
             trust: unpinned(),
             state: None,
             resync: true,
+            shown: Default::default(),
         };
         let stopper = Arc::clone(&stop);
         let t = std::thread::spawn(move || {

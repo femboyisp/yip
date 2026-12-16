@@ -401,6 +401,11 @@ pub enum ControlResponse {
         /// The rendezvous relays this node uses (#386), primary first.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         relays: Vec<RelayStatus>,
+        /// With a controller (#464): the pinned key (hex) every network map
+        /// frame is verified against, or `unverified` for a node enrolled
+        /// before the map was signed that pinned none. Absent otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        netmap_key: Option<String>,
     },
     ListPeers {
         ok: bool,

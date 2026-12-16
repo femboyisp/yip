@@ -1117,6 +1117,22 @@ fn control_node_without_rendezvous_starts_punching_when_relays_arrive() {
 }
 
 #[test]
+fn status_says_whether_the_controller_map_is_verified() {
+    let status =
+        |pm: &mut PeerManager| match pm.handle_control_cmd(crate::control::ControlCmd::Status) {
+            crate::control::ControlResponse::Status { netmap_key, .. } => netmap_key,
+            other => panic!("expected Status, got {other:?}"),
+        };
+    let mut pm = plain_pm();
+    assert_eq!(status(&mut pm), None, "no controller");
+    let pin = ctrl_key().verifying_key().to_bytes();
+    pm.set_ctrl_sync(Some(offline_client_pinned(None, Some(pin))));
+    assert_eq!(status(&mut pm), Some(crate::config::hex_encode(&pin)));
+    pm.set_ctrl_sync(Some(offline_client(None)));
+    assert_eq!(status(&mut pm).as_deref(), Some("unverified"));
+}
+
+#[test]
 fn status_lists_each_relay() {
     let local = generate_keypair();
     let (mut pm, _a, _b) = pm_with_two_mock_rdvs(&local, &[]);

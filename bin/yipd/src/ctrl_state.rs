@@ -49,6 +49,11 @@ pub struct CtrlIdentity {
     /// or by `control_public=`. Absent from enrolments made before #464.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ctrl_public: Option<String>,
+    /// The key the controller rotated away from (hex), when `ctrl_public`
+    /// came from a signed rotation: a `control_public=` still naming it is
+    /// stale and does not undo the rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctrl_rotated_from: Option<String>,
 }
 
 /// Where a node keeps its enrolment: `control_state=`, else beside the
@@ -280,7 +285,16 @@ pub fn prepare(
             check_lease(ip4)?;
         }
     }
-    let pin = enrolment_pin(config, enrolled.netmap_pubkey.as_deref())?;
+    let pin = enrolment_pin(config, enrolled.netmap_pubkey.as_deref()).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "{e}. The ticket may be used, but this node's keys are kept in {}: a retry \
+                 with the same ticket enrols as this same node",
+                pending_path(&path).display()
+            ),
+        )
+    })?;
     ensure_parent(&path)?;
     if let Some(c) = &cert {
         crate::peer_manager::save_cert(&cert_path(&path), c)?;
@@ -296,6 +310,7 @@ pub fn prepare(
         ipv4: enrolled.ipv4,
         ca_addr: enrolled.ca_addr,
         ctrl_public: pin.map(|k| hex_encode(&k)),
+        ctrl_rotated_from: None,
     };
     save_identity(&path, &id)?;
     let _ = std::fs::remove_file(pending_path(&path));
@@ -422,6 +437,16 @@ pub fn apply_identity(config: &mut Config, id: &CtrlIdentity, state: &Path) -> i
     let sign_priv = hex_to_32(&id.sign_private)?;
     let saved = id.ctrl_public.as_deref().map(hex_to_32).transpose()?;
     match config.control_public {
+        Some(set) if saved.is_some() && id.ctrl_rotated_from == Some(hex_encode(&set)) => {
+            // The configured key handed over to the saved one: keep that.
+            let now = saved.map(|k| hex_encode(&k)).unwrap_or_default();
+            eprintln!(
+                "yipd: warning: control_public={} is the key the controller rotated away from; \
+                 keeping {now}: update control_public= to it",
+                hex_encode(&set)
+            );
+            config.control_public = saved;
+        }
         Some(set) if saved != Some(set) => {
             eprintln!(
                 "yipd: pinning the controller's network map key {} from control_public={}",
@@ -432,6 +457,7 @@ pub fn apply_identity(config: &mut Config, id: &CtrlIdentity, state: &Path) -> i
             );
             let mut pinned = id.clone();
             pinned.ctrl_public = Some(hex_encode(&set));
+            pinned.ctrl_rotated_from = None;
             save_identity(state, &pinned)?;
         }
         Some(_) => {}
@@ -612,15 +638,25 @@ pub struct CachedFrame {
     pub frame: NetmapFrame,
 }
 
-/// Most frames kept after the last snapshot. Past it, the sync client asks
-/// for a fresh snapshot (`since=0`), which starts the log again.
+/// Most frames kept, the last snapshot included. Past it (or past
+/// [`MAX_LOG_BYTES`]), the sync client asks for a fresh snapshot
+/// (`since=0`), which starts the log again.
 pub const MAX_LOG_FRAMES: usize = 1024;
 
+/// Most JSON bytes of frames kept, the last snapshot included (see
+/// [`MAX_LOG_FRAMES`]).
+pub const MAX_LOG_BYTES: usize = 32 << 20;
+
 /// What a saved map holds (#464): the frames, so they are verified again
-/// when loaded, and the node's own resolution of the relay list.
+/// when loaded, and the node's own view of the relay list: the list in use
+/// (`relays`: a refused list is kept in its frame, as signed, but never
+/// used) and its resolution. Both are the node's own data, under the seal
+/// like the frames.
 #[derive(Serialize)]
 struct NetmapLogOut<'a> {
     frames: &'a [CachedFrame],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relays: &'a Option<Vec<RelayEndpoint>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     relay_addrs: &'a Option<Vec<RelayEndpoint>>,
 }
@@ -628,6 +664,8 @@ struct NetmapLogOut<'a> {
 #[derive(Deserialize)]
 struct NetmapLogIn {
     frames: Vec<CachedFrame>,
+    #[serde(default)]
+    relays: Option<Vec<RelayEndpoint>>,
     #[serde(default)]
     relay_addrs: Option<Vec<RelayEndpoint>>,
 }
@@ -663,6 +701,8 @@ pub struct NetmapCache {
     /// verified (#464). They are what is saved, and they are verified again
     /// when loaded: the merged map above is rebuilt from them.
     pub frames: Vec<CachedFrame>,
+    /// The JSON size of `frames`, for [`MAX_LOG_BYTES`].
+    pub log_bytes: usize,
 }
 
 impl NetmapCache {
@@ -699,21 +739,32 @@ impl NetmapCache {
     }
 
     /// Merges one frame verified on the stream opened with `nonce`, and
-    /// keeps it for the saved map. `false`: more than [`MAX_LOG_FRAMES`]
-    /// since the last snapshot; the caller asks for a new one.
+    /// keeps it for the saved map. `false`: the log holds more than
+    /// [`MAX_LOG_FRAMES`] frames or [`MAX_LOG_BYTES`], the last snapshot
+    /// included; the caller asks for a new one.
     pub fn record(&mut self, nonce: &str, frame: NetmapFrame) -> bool {
         if frame.delta.keepalive {
             return true;
         }
-        if frame.delta.full_snapshot {
-            self.frames.clear();
-        }
-        self.merge(&frame.delta);
-        self.frames.push(CachedFrame {
+        self.push(CachedFrame {
             nonce: nonce.to_string(),
             frame,
         });
-        self.frames.len() <= MAX_LOG_FRAMES
+        self.frames.len() <= MAX_LOG_FRAMES && self.log_bytes <= MAX_LOG_BYTES
+    }
+
+    /// Merges and keeps one frame; a snapshot starts the log again.
+    fn push(&mut self, cf: CachedFrame) {
+        if cf.frame.delta.full_snapshot {
+            self.frames.clear();
+            self.log_bytes = 0;
+        }
+        self.merge(&cf.frame.delta);
+        let mut len = ByteCount(0);
+        // A frame that read from JSON writes as JSON.
+        let _ = serde_json::to_writer(&mut len, &cf);
+        self.log_bytes += len.0;
+        self.frames.push(cf);
     }
 
     /// Rebuilds a map from saved frames, verifying each under `trust`: the
@@ -726,12 +777,15 @@ impl NetmapCache {
             if i == 0 && !f.delta.full_snapshot {
                 return Err(NetmapReject::Refused(Refusal::NoSnapshot));
             }
+            // A rotation in the log is honoured only from the key pinned
+            // now, which signed it after the rotation: so a log saved under
+            // the old key fails closed here (and the node, which resynced
+            // after the rotation, replaced it).
             trust.verify(&cf.nonce, f).map_err(NetmapReject::Refused)?;
             if i > 0 && trust.pin.is_some() {
                 follows(m.rev, f).map_err(NetmapReject::Refused)?;
             }
-            m.merge(&f.delta);
-            m.frames.push(cf);
+            m.push(cf);
         }
         Ok(m)
     }
@@ -740,6 +794,7 @@ impl NetmapCache {
     fn to_json(&self) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
         let out = NetmapLogOut {
             frames: &self.frames,
+            relays: &self.relays,
             relay_addrs: &self.relay_addrs,
         };
         to_json_wiped(&out)
@@ -792,6 +847,9 @@ impl NetmapCache {
             }
         })?;
         let mut m = Self::replay(log.frames, trust)?;
+        // The relay list in use, not one a later frame sent and the node
+        // refused.
+        m.relays = log.relays;
         m.relay_addrs = log.relay_addrs;
         Ok(m)
     }
@@ -1105,6 +1163,13 @@ mod tests {
             err.to_string().contains("control_allow_unsigned_map=true"),
             "{err}"
         );
+        // The controller has enrolled the node: say that a retry reuses it.
+        assert!(
+            err.to_string().contains("enrols as this same node"),
+            "{err}"
+        );
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(load_pending(&dir.join("yip.conf.ctrl")).unwrap().is_some());
         assert!(load_identity(&dir.join("yip.conf.ctrl")).unwrap().is_none());
         let _ = std::fs::remove_dir_all(dir);
 
@@ -1172,6 +1237,7 @@ mod tests {
             ipv4: None,
             ca_addr: None,
             ctrl_public: None,
+            ctrl_rotated_from: None,
         };
         save_identity(&state, &id).unwrap();
         // An enrolment from before #464 (no `ctrl_public` field at all) reads.
@@ -1215,6 +1281,34 @@ mod tests {
         // A new one is, so there the error shows.
         c.control_public = Some([6; 32]);
         assert!(apply_identity(&mut c, &after, &unwritable).is_err());
+
+        // A pin the controller rotated to: a control_public= still naming
+        // the key it rotated away from is stale, and does not undo it.
+        let rotated = CtrlIdentity {
+            ctrl_public: Some(hex_encode(&ctrl_pub())),
+            ctrl_rotated_from: Some(hex_encode(&[5; 32])),
+            ..after.clone()
+        };
+        save_identity(&state, &rotated).unwrap();
+        let before = std::fs::read(&state).unwrap();
+        let mut c = base_config(&dir);
+        c.control_public = Some([5; 32]);
+        apply_identity(&mut c, &rotated, &state).unwrap();
+        assert_eq!(
+            c.control_public,
+            Some(ctrl_pub()),
+            "the rotated pin is kept"
+        );
+        assert_eq!(std::fs::read(&state).unwrap(), before);
+        // Any other control_public= still replaces it, and is no longer
+        // a rotation.
+        let mut c = base_config(&dir);
+        c.control_public = Some([6; 32]);
+        apply_identity(&mut c, &rotated, &state).unwrap();
+        assert_eq!(c.control_public, Some([6; 32]));
+        let now = load_identity(&state).unwrap().unwrap();
+        assert_eq!(now.ctrl_public, Some(hex_encode(&[6; 32])));
+        assert_eq!(now.ctrl_rotated_from, None);
 
         // A malformed saved pin is an error, not an unverified start.
         let mut bad = after.clone();
@@ -1702,6 +1796,7 @@ mod tests {
         let json = map.to_json().unwrap();
         let log = NetmapLogOut {
             frames: &map.frames,
+            relays: &map.relays,
             relay_addrs: &map.relay_addrs,
         };
         let expected = serde_json::to_vec(&log).unwrap();
@@ -2263,5 +2358,32 @@ mod tests {
         assert!(rec(&mut m, d(2, true, &["c"], &[])));
         assert_eq!(m.frames.len(), 1);
         assert_eq!(m.peers.keys().collect::<Vec<_>>(), vec!["c"]);
+    }
+
+    #[test]
+    fn the_saved_log_is_bounded_in_bytes_too() {
+        let one = |m: &NetmapCache| {
+            let mut n = ByteCount(0);
+            serde_json::to_writer(&mut n, &m.frames[0]).unwrap();
+            n.0
+        };
+        let mut m = NetmapCache::default();
+        rec(&mut m, d(1, true, &["a"], &[]));
+        assert_eq!(m.log_bytes, one(&m));
+        // A peer list that fills the cap at once.
+        let mut big = d(2, false, &["b"], &[]);
+        big.upsert_peers[0].routes_v4 = vec!["10.0.0.0/8".into(); MAX_LOG_BYTES / 12];
+        assert!(!rec(&mut m, big), "past the byte cap: ask for a snapshot");
+        assert!(m.log_bytes > MAX_LOG_BYTES);
+        // A snapshot starts the count again; the saved log counts the same.
+        assert!(rec(&mut m, d(3, true, &["c"], &[])));
+        assert_eq!(m.log_bytes, one(&m));
+        let dir = test_dir("netmap-bytes");
+        let path = netmap_path(&dir.join("s"));
+        let seal = seal_for(7, "m1", "n1");
+        rec(&mut m, d(4, false, &["d"], &[]));
+        m.save(&path, &seal).unwrap();
+        assert_eq!(NetmapCache::read(&path, &seal, &unpinned()), Ok(m));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

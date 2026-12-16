@@ -1295,6 +1295,7 @@ pub fn dispatch_cmd(
                 spsc_queue_drops: spsc_drops,
                 mesh_ipv4: pm.local_ipv4().map(|(ip, prefix)| format!("{ip}/{prefix}")),
                 relays: pm.relay_status(),
+                netmap_key: pm.netmap_key_status(),
             }
         }
         ControlCmd::ListPeers => {
@@ -1921,6 +1922,7 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             spsc_queue_drops,
             mesh_ipv4,
             relays,
+            netmap_key,
         } => {
             if !ok {
                 return Err("daemon reported status error");
@@ -1954,6 +1956,18 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
                     .map(|r| format!("{} ({})", r.id, if r.up { "up" } else { "down" }))
                     .collect();
                 let _ = writeln!(out, "  Relays:     {}", list.join(", "));
+            }
+            match netmap_key.as_deref() {
+                None => {}
+                Some("unverified") => {
+                    let _ = writeln!(
+                        out,
+                        "  Netmap:     \x1b[33munverified\x1b[0m (no controller key pinned; set control_public=)"
+                    );
+                }
+                Some(key) => {
+                    let _ = writeln!(out, "  Netmap:     \x1b[32mverified\x1b[0m (key {key})");
+                }
             }
             if *spsc_queue_drops > 0 {
                 let _ = writeln!(out, "  Ring Drops: \x1b[31m{spsc_queue_drops}\x1b[0m");
@@ -4390,6 +4404,7 @@ mod tests {
             spsc_queue_drops: 0,
             mesh_ipv4: None,
             relays: Vec::new(),
+            netmap_key: None,
         };
         let text_zero = format_cli_status(&resp_zero).unwrap();
         assert!(!text_zero.contains("Ring Drops"));
@@ -4412,6 +4427,7 @@ mod tests {
             spsc_queue_drops: 42,
             mesh_ipv4: None,
             relays: Vec::new(),
+            netmap_key: None,
         };
         let text_nonzero = format_cli_status(&resp_nonzero).unwrap();
         assert!(text_nonzero.contains("Ring Drops: \x1b[31m42\x1b[0m\n"));
@@ -4446,11 +4462,44 @@ mod tests {
             spsc_queue_drops: 0,
             mesh_ipv4: None,
             relays: Vec::new(),
+            netmap_key: None,
         };
         assert_eq!(
             format_cli_status(&resp_not_ok),
             Err("daemon reported status error")
         );
+    }
+
+    #[test]
+    fn status_shows_whether_the_controller_map_is_verified() {
+        let with = |netmap_key: Option<String>| {
+            format_cli_status(&ControlResponse::Status {
+                ok: true,
+                version: "0.1.0".into(),
+                node_addr: "fd00::1".into(),
+                device: "yip0".into(),
+                public_key: "".into(),
+                listen_port: 0,
+                network_id: "".into(),
+                peers_count: 0,
+                uptime_secs: 1,
+                ca_status: None,
+                spsc_queue_drops: 0,
+                mesh_ipv4: None,
+                relays: Vec::new(),
+                netmap_key,
+            })
+            .unwrap()
+        };
+        assert!(!with(None).contains("Netmap:"));
+        let key = "ab".repeat(32);
+        let text = with(Some(key.clone()));
+        assert!(text.contains("Netmap:"), "{text}");
+        assert!(text.contains("verified"), "{text}");
+        assert!(text.contains(&key), "{text}");
+        let text = with(Some("unverified".into()));
+        assert!(text.contains("unverified"), "{text}");
+        assert!(text.contains("control_public="), "{text}");
     }
 
     #[test]
