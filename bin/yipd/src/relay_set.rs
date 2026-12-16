@@ -398,7 +398,11 @@ impl RelaySet {
 
     /// Swap in a new relay list. A slot whose address is unchanged is the
     /// same relay: it keeps its timers and liveness and takes its new id; a
-    /// new one is due a registration at once.
+    /// new one is due a registration at once. A different relay put at a
+    /// reused `ip:port` therefore inherits the old one's state (and peers
+    /// their found bits for it) until its first `NotFound` (a self-lookup's
+    /// makes it register at once) or until those bits age out after
+    /// `REG_TTL_MS`.
     pub fn replace(&mut self, next: Vec<(String, Box<dyn Rendezvous>)>) {
         debug_assert!(next.len() <= MAX_RELAYS, "at most {MAX_RELAYS} relays");
         let mut old = std::mem::take(&mut self.slots);
