@@ -16,7 +16,7 @@
 //! Pure and clock-injected: no sockets. Callers pass `now_ms`, send the
 //! datagrams the `due_*` calls name, and report back (`registered`,
 //! `on_self_answer`, `on_self_not_found`).
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use crate::peer_manager::REG_REFRESH_MS;
 use crate::rendezvous::Rendezvous;
@@ -51,12 +51,13 @@ pub const MAX_RELAY_ID_LEN: usize = 64;
 /// refused: one or two distinct UDP `ip:port` entries (a `host:port` here is
 /// one that did not resolve), none unspecified, port 0, multicast,
 /// broadcast, or this node itself ([`is_own_addr`] of `own`, the node's
-/// listen address). The id is the controller's relay id (#455), or the
+/// listen address, and `local_ips`, the host's interface addresses). The id is the controller's relay id (#455), or the
 /// address (as [`crate::tunnel::relay_id`] forms it) when that id is unfit
 /// for status (see [`MAX_RELAY_ID_LEN`]).
 pub fn check_relay_list(
     list: &[yip_proto::ctrl::RelayEndpoint],
     own: Option<SocketAddr>,
+    local_ips: &[IpAddr],
 ) -> Result<Vec<(String, SocketAddr)>, String> {
     if list.is_empty() || list.len() > MAX_RELAYS {
         return Err(format!(
@@ -78,7 +79,7 @@ pub fn check_relay_list(
         if ip.is_unspecified() || ip.is_multicast() || broadcast || addr.port() == 0 {
             return Err(bad("is not a unicast address"));
         }
-        if own.is_some_and(|own| is_own_addr(addr, own)) {
+        if own.is_some_and(|own| is_own_addr(addr, own, local_ips)) {
             return Err(bad("is this node"));
         }
         if out.iter().any(|(_, a)| *a == addr) {
@@ -97,14 +98,45 @@ pub fn check_relay_list(
     Ok(out)
 }
 
-/// Whether `addr` is this node, listening at `listen` (#455): the same
-/// port, at the listen IP or at loopback. A wildcard listen matches only
-/// loopback (yipd keeps no list of the host's interface addresses), and
-/// port 0 (not yet known) matches nothing.
-fn is_own_addr(addr: SocketAddr, listen: SocketAddr) -> bool {
+/// Whether `addr` is this node, listening at `listen` (#455, #467): the
+/// same port, at the listen IP or at loopback, or (a wildcard listen) at
+/// any of `local_ips`, the host's interface addresses. `0.0.0.0` listens on
+/// IPv4 only, so it matches only their IPv4 addresses; `[::]` matches all.
+/// That assumes the `[::]` socket is dual-stack: yipd does not set
+/// `IPV6_V6ONLY`, so it follows `net.ipv6.bindv6only` (0, dual-stack, by
+/// default). On a host where it is 1 an IPv4 address is wrongly taken as
+/// this node, which errs toward refusing a relay, the safe side.
+/// IPv4-mapped IPv6 addresses count as the IPv4 address they map. Only
+/// addresses on the host's interfaces count: a NAT or 1:1 public address
+/// in front of the node is not known here. Port 0 (not yet known) matches
+/// nothing.
+fn is_own_addr(addr: SocketAddr, listen: SocketAddr, local_ips: &[IpAddr]) -> bool {
+    let ip = addr.ip().to_canonical();
+    let listen_ip = listen.ip().to_canonical();
+    let on_iface = || {
+        listen_ip.is_unspecified()
+            && (listen.is_ipv6() || ip.is_ipv4())
+            && local_ips.iter().any(|l| l.to_canonical() == ip)
+    };
     listen.port() != 0
         && addr.port() == listen.port()
-        && (addr.ip().is_loopback() || addr.ip() == listen.ip())
+        && (ip.is_loopback() || ip == listen_ip || on_iface())
+}
+
+/// The host's interface addresses for [`check_relay_list`] (#467): none if
+/// they cannot be listed, leaving loopback and the listen address.
+pub fn interface_ips() -> Vec<IpAddr> {
+    yip_io::local_interface_addrs().unwrap_or_default()
+}
+
+/// The interface addresses `own` needs checked against (#467): `list()`
+/// when it is a wildcard address, else none (its own IP is checked).
+pub fn own_ips(own: Option<SocketAddr>, list: fn() -> Vec<IpAddr>) -> Vec<IpAddr> {
+    if own.is_some_and(|o| o.ip().to_canonical().is_unspecified()) {
+        list()
+    } else {
+        Vec::new()
+    }
 }
 
 /// One relay's state, for the control socket's status.
@@ -857,14 +889,17 @@ mod tests {
             uri: uri.into(),
         };
         let own = |s: &str| Some(s.parse::<SocketAddr>().unwrap());
-        let is_us =
-            |uri: &str, listen: Option<SocketAddr>| match check_relay_list(&[e(uri)], listen) {
-                Ok(_) => false,
-                Err(why) => {
-                    assert!(why.contains("is this node"), "{why}");
-                    true
-                }
-            };
+        let is_us = |uri: &str, listen: Option<SocketAddr>| match check_relay_list(
+            &[e(uri)],
+            listen,
+            &[],
+        ) {
+            Ok(_) => false,
+            Err(why) => {
+                assert!(why.contains("is this node"), "{why}");
+                true
+            }
+        };
         // The explicit listen address, either family.
         assert!(is_us("192.0.2.1:5000", own("192.0.2.1:5000")));
         assert!(is_us("[2001:db8::1]:5000", own("[2001:db8::1]:5000")));
@@ -881,11 +916,78 @@ mod tests {
         assert!(is_us("[::1]:5000", own("[::]:5000")));
         assert!(is_us("127.0.0.1:5000", own("192.0.2.1:5000")));
         assert!(!is_us("127.0.0.1:6000", own("0.0.0.0:5000")));
-        // A wildcard bind matches no other address (no interface list).
+        // A wildcard bind with no interface list matches no other address.
         assert!(!is_us("192.0.2.1:5000", own("0.0.0.0:5000")));
         // Port 0 or no address: our address is unknown.
         assert!(!is_us("127.0.0.1:5000", own("127.0.0.1:0")));
         assert!(!is_us("127.0.0.1:5000", None));
+    }
+
+    #[test]
+    fn a_wildcard_bind_is_every_interface_address_at_its_port() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let ifaces = [ip("127.0.0.1"), ip("192.0.2.7"), ip("2001:db8::7")];
+        let us = |relay: &str, listen: &str| is_own_addr(addr_of(relay), addr_of(listen), &ifaces);
+        // Dual-stack `[::]`: every interface address, in either form.
+        assert!(us("192.0.2.7:443", "[::]:443"));
+        assert!(us("[::ffff:192.0.2.7]:443", "[::]:443"), "IPv4-mapped");
+        assert!(us("[2001:db8::7]:443", "[::]:443"));
+        assert!(!us("192.0.2.8:443", "[::]:443"), "not ours");
+        assert!(!us("192.0.2.7:444", "[::]:443"), "another port");
+        // `0.0.0.0` listens on IPv4 only: an IPv6 interface address at our
+        // port is another socket.
+        assert!(us("192.0.2.7:443", "0.0.0.0:443"));
+        assert!(us("[::ffff:192.0.2.7]:443", "0.0.0.0:443"), "IPv4-mapped");
+        assert!(!us("[2001:db8::7]:443", "0.0.0.0:443"));
+        // An explicit bind is that address alone.
+        assert!(!us("192.0.2.7:443", "192.0.2.9:443"));
+        assert!(!us("[2001:db8::7]:443", "[2001:db8::9]:443"));
+        // An IPv4-mapped listen or loopback is the same address.
+        assert!(us("192.0.2.9:443", "[::ffff:192.0.2.9]:443"));
+        assert!(us("[::ffff:192.0.2.9]:443", "192.0.2.9:443"));
+        assert!(
+            us("[::ffff:127.0.0.1]:443", "192.0.2.9:443"),
+            "mapped loopback"
+        );
+        // Port 0: our address is unknown.
+        assert!(!is_own_addr(
+            addr_of("192.0.2.7:0"),
+            addr_of("[::]:0"),
+            &ifaces
+        ));
+        // Through `check_relay_list`.
+        let e = |uri: &str| yip_proto::ctrl::RelayEndpoint {
+            id: uri.into(),
+            uri: uri.into(),
+        };
+        let why = check_relay_list(&[e("192.0.2.7:443")], Some(addr_of("[::]:443")), &ifaces)
+            .unwrap_err();
+        assert!(why.contains("is this node"), "{why}");
+        assert!(
+            check_relay_list(&[e("192.0.2.8:443")], Some(addr_of("[::]:443")), &ifaces).is_ok()
+        );
+    }
+
+    #[test]
+    fn only_a_wildcard_bind_reads_the_interface_list() {
+        fn one() -> Vec<IpAddr> {
+            vec![IpAddr::from([192, 0, 2, 7])]
+        }
+        let own = |s: &str| Some(addr_of(s));
+        assert_eq!(own_ips(own("0.0.0.0:443"), one), one());
+        assert_eq!(own_ips(own("[::]:443"), one), one());
+        assert_eq!(own_ips(own("[::ffff:0.0.0.0]:443"), one), one());
+        assert!(own_ips(own("192.0.2.9:443"), one).is_empty());
+        assert!(own_ips(own("[2001:db8::9]:443"), one).is_empty());
+        assert!(own_ips(None, one).is_empty());
+    }
+
+    #[test]
+    fn the_interface_list_is_the_hosts() {
+        // Whatever the host has (yip-io tests the list itself): a host
+        // with any address gets a non-empty list.
+        let host = yip_io::local_interface_addrs().unwrap_or_default();
+        assert_eq!(interface_ips().is_empty(), host.is_empty());
     }
 
     #[test]
@@ -924,6 +1026,7 @@ mod tests {
         let got = check_relay_list(
             &[e("r-a", "192.0.2.1:5000"), e("r-b", "192.0.2.2:5000")],
             None,
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -940,11 +1043,11 @@ mod tests {
             "x".repeat(MAX_RELAY_ID_LEN + 1),
             "a\nb".into(),
         ] {
-            let got = check_relay_list(&[e(&bad, "192.0.2.1:5000")], None).unwrap();
+            let got = check_relay_list(&[e(&bad, "192.0.2.1:5000")], None, &[]).unwrap();
             assert_eq!(got[0].0, "192.0.2.1:5000", "{bad:?}");
         }
         let longest = "x".repeat(MAX_RELAY_ID_LEN);
-        let got = check_relay_list(&[e(&longest, "192.0.2.1:5000")], None).unwrap();
+        let got = check_relay_list(&[e(&longest, "192.0.2.1:5000")], None, &[]).unwrap();
         assert_eq!(got[0].0, longest);
     }
 

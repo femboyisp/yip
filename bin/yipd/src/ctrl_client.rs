@@ -454,7 +454,9 @@ impl CtrlSyncClient {
             // or leave the node without the controller's relays. The sync
             // thread resolves the hostnames again and sends any change.
             let mut snapshot = cache.as_snapshot();
-            snapshot.relays = cached_relays(&cache, advertise.own_addr());
+            let own = advertise.own_addr();
+            let local_ips = crate::relay_set::own_ips(own, crate::relay_set::interface_ips);
+            snapshot.relays = cached_relays(&cache, own, &local_ips);
             let _ = tx.send(snapshot);
         }
         let last_rev = Arc::new(AtomicU64::new(cache.rev));
@@ -555,6 +557,9 @@ struct CacheSaver {
     resolve: Resolver,
     /// This node's UDP listen address, which a relay list may not name.
     own: Option<std::net::SocketAddr>,
+    /// The host's interface addresses, read for each relay list it vets
+    /// when `own` is a wildcard (#467); a seam for tests.
+    local_ips: fn() -> Vec<std::net::IpAddr>,
     /// When the relay hostnames were last resolved again.
     last_resolve: Option<std::time::Instant>,
 }
@@ -575,6 +580,7 @@ impl CacheSaver {
             last_save: None,
             resolve,
             own,
+            local_ips: crate::relay_set::interface_ips,
             last_resolve: None,
         }
     }
@@ -586,7 +592,8 @@ impl CacheSaver {
     /// saved log is full; ask for a fresh snapshot.
     fn take_frame(&mut self, nonce: &str, frame: NetmapFrame) -> (NetmapDelta, bool) {
         let mut d = frame.delta.clone();
-        let resolved = vet_relays_with(&mut d, &*self.resolve, self.own);
+        let local_ips = crate::relay_set::own_ips(self.own, self.local_ips);
+        let resolved = vet_relays_with(&mut d, &*self.resolve, self.own, &local_ips);
         let fits = self.note_frame_at(
             nonce,
             frame,
@@ -630,7 +637,8 @@ impl CacheSaver {
         }
         self.last_resolve = Some(now);
         let mut d = relays_only(self.cache.rev, list);
-        let Some(resolved) = vet_relays_with(&mut d, &*self.resolve, self.own) else {
+        let local_ips = crate::relay_set::own_ips(self.own, self.local_ips);
+        let Some(resolved) = vet_relays_with(&mut d, &*self.resolve, self.own, &local_ips) else {
             if d.relays.is_none() {
                 // Refused once resolved (it names this node, or a relay
                 // twice): drop it for the relays in use, so it is neither
@@ -1060,18 +1068,21 @@ fn stream_sync_once(
 /// its current relays) but stays in `delta`, so it is cached as the current
 /// list and resolved again later ([`CacheSaver::refresh_relays_at`]) — if
 /// the rest of it would pass: one or two entries, each UDP, the `ip:port`
-/// ones acceptable. `own`: this node's UDP listen address.
+/// ones acceptable. `own`: this node's UDP listen address; `local_ips`:
+/// the host's interface addresses ([`crate::relay_set::own_ips`]).
 fn vet_relays(
     delta: &mut NetmapDelta,
     own: Option<std::net::SocketAddr>,
+    local_ips: &[std::net::IpAddr],
 ) -> Option<Vec<yip_proto::ctrl::RelayEndpoint>> {
-    vet_relays_with(delta, &*system_resolver(), own)
+    vet_relays_with(delta, &*system_resolver(), own, local_ips)
 }
 
 fn vet_relays_with(
     delta: &mut NetmapDelta,
     resolve: &dyn Fn(&str, u16) -> Option<std::net::SocketAddr>,
     own: Option<std::net::SocketAddr>,
+    local_ips: &[std::net::IpAddr],
 ) -> Option<Vec<yip_proto::ctrl::RelayEndpoint>> {
     let mut list = delta.relays.clone()?;
     let mut unresolved: Option<String> = None;
@@ -1091,7 +1102,8 @@ fn vet_relays_with(
     if let Some(name) = unresolved {
         // Check what can be checked without the missing addresses.
         let fits = (1..=crate::relay_set::MAX_RELAYS).contains(&list.len())
-            && (known.is_empty() || crate::relay_set::check_relay_list(&known, own).is_ok());
+            && (known.is_empty()
+                || crate::relay_set::check_relay_list(&known, own, local_ips).is_ok());
         if fits {
             eprintln!(
                 "yipd: the controller's relay {name} does not resolve yet; keeping the current relays and trying again"
@@ -1102,7 +1114,7 @@ fn vet_relays_with(
         }
         return None;
     }
-    if let Err(why) = crate::relay_set::check_relay_list(&list, own) {
+    if let Err(why) = crate::relay_set::check_relay_list(&list, own, local_ips) {
         eprintln!("yipd: refusing the controller's relay list: {why}; keeping the current relays");
         delta.relays = None;
         return None;
@@ -1130,9 +1142,15 @@ fn relays_only(rev: u64, relays: Vec<yip_proto::ctrl::RelayEndpoint>) -> NetmapD
 fn cached_relays(
     cache: &crate::ctrl_state::NetmapCache,
     own: Option<std::net::SocketAddr>,
+    local_ips: &[std::net::IpAddr],
 ) -> Option<Vec<yip_proto::ctrl::RelayEndpoint>> {
     let list = cache.relay_addrs.clone().or_else(|| cache.relays.clone())?;
-    vet_relays_with(&mut relays_only(cache.rev, list), &|_, _| None, own)
+    vet_relays_with(
+        &mut relays_only(cache.rev, list),
+        &|_, _| None,
+        own,
+        local_ips,
+    )
 }
 
 #[cfg(test)]
@@ -1747,7 +1765,7 @@ mod tests {
             id: "m".into(),
             uri: "224.0.0.1:7000".into(),
         }]);
-        assert_eq!(vet_relays(&mut d, None), None);
+        assert_eq!(vet_relays(&mut d, None, &[]), None);
         assert_eq!(d.relays, None, "multicast is refused, and not cached");
         let mut d = delta(2, false);
         let good = vec![RelayEndpoint {
@@ -1755,11 +1773,11 @@ mod tests {
             uri: "198.51.100.1:7000".into(),
         }];
         d.relays = Some(good.clone());
-        assert_eq!(vet_relays(&mut d, None), Some(good.clone()));
+        assert_eq!(vet_relays(&mut d, None, &[]), Some(good.clone()));
         assert_eq!(d.relays, Some(good));
         // No list: nothing to vet.
         let mut d = delta(3, false);
-        assert_eq!(vet_relays(&mut d, None), None);
+        assert_eq!(vet_relays(&mut d, None, &[]), None);
         assert_eq!(d.relays, None);
     }
 
@@ -1779,7 +1797,7 @@ mod tests {
             ep("r-b", "198.51.100.1:7000"),
         ];
         d.relays = Some(sent.clone());
-        let used = vet_relays_with(&mut d, &resolver, None);
+        let used = vet_relays_with(&mut d, &resolver, None, &[]);
         assert_eq!(
             used,
             Some(vec![
@@ -1795,14 +1813,14 @@ mod tests {
         let mut d = delta(2, false);
         let pending = vec![ep("r", "198.51.100.1:7000"), ep("r2", "relay.invalid:7000")];
         d.relays = Some(pending.clone());
-        assert_eq!(vet_relays_with(&mut d, &resolver, None), None);
+        assert_eq!(vet_relays_with(&mut d, &resolver, None, &[]), None);
         assert_eq!(d.relays, Some(pending));
 
         // A list the node would refuse is dropped here too, so it is never
         // cached.
         let mut d = delta(3, false);
         d.relays = Some(vec![ep("r", "tls://relay.example:443")]);
-        assert_eq!(vet_relays_with(&mut d, &resolver, None), None);
+        assert_eq!(vet_relays_with(&mut d, &resolver, None, &[]), None);
         assert_eq!(d.relays, None);
     }
 
@@ -2098,6 +2116,46 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_a_wildcard_bound_node_refuses_a_list_at_its_interface_address() {
+        fn ifaces() -> Vec<std::net::IpAddr> {
+            vec!["198.51.100.9".parse().unwrap()]
+        }
+        fn no_ifaces() -> Vec<std::net::IpAddr> {
+            Vec::new()
+        }
+        let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut saver = CacheSaver::new(
+            None,
+            Default::default(),
+            switchable(&up),
+            Some("[::]:7000".parse().unwrap()),
+        );
+        saver.local_ips = ifaces;
+        // relay-a.example resolves to 198.51.100.9:7000, this host.
+        let mut d = delta(1, true);
+        d.relays = Some(vec![rep("r-a", "relay-a.example:7000")]);
+        assert_eq!(saver.take(d).relays, None, "it names this node");
+        assert_eq!(saver.cache.relays, None, "and is not cached");
+        // Once the address has left the host, the same list is taken.
+        saver.local_ips = no_ifaces;
+        let mut d = delta(2, false);
+        d.relays = Some(vec![rep("r-a", "relay-a.example:7000")]);
+        assert_eq!(
+            saver.take(d).relays,
+            Some(vec![rep("r-a", "198.51.100.9:7000")])
+        );
+        // The re-resolve reads the interfaces again: the address is back,
+        // so the list is dropped for the relays in use.
+        saver.local_ips = ifaces;
+        let t0 = std::time::Instant::now();
+        assert_eq!(saver.refresh_relays_at(t0), None);
+        assert_eq!(
+            saver.cache.relays,
+            Some(vec![rep("r-a", "198.51.100.9:7000")])
+        );
+    }
+
+    #[test]
     fn ctrl_a_list_refused_on_its_known_entries_is_never_cached() {
         let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let mut saver = CacheSaver::new(None, Default::default(), switchable(&up), None);
@@ -2280,7 +2338,7 @@ mod tests {
         let good = vec![ep("198.51.100.1:7000")];
         let mut d = delta(1, true);
         d.relays = Some(good.clone());
-        let _ = vet_relays_with(&mut d, &no_dns, Some("0.0.0.0:51820".parse().unwrap()));
+        let _ = vet_relays_with(&mut d, &no_dns, Some("0.0.0.0:51820".parse().unwrap()), &[]);
         assert_eq!(d.relays.as_ref(), Some(&good));
         saver.note(&d);
         for bad in [
@@ -2298,7 +2356,7 @@ mod tests {
             let mut d = delta(2, false);
             d.relays = Some(bad.clone());
             assert_eq!(
-                vet_relays_with(&mut d, &no_dns, Some("0.0.0.0:51820".parse().unwrap())),
+                vet_relays_with(&mut d, &no_dns, Some("0.0.0.0:51820".parse().unwrap()), &[]),
                 None
             );
             assert_eq!(d.relays, None, "{bad:?}");
