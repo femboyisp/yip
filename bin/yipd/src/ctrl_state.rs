@@ -665,14 +665,15 @@ pub const MAX_LOG_BYTES: usize = 32 << 20;
 /// (`relays`: a refused list is kept in its frame, as signed, but never
 /// used) and its resolution. Both are the node's own data, under the seal
 /// like the frames, and each is used only if the frames vouch for it (see
-/// [`NetmapCache::read`]).
+/// [`NetmapCache::read`]). The resolution is saved only if it is `relays`'
+/// own (not the last list's, kept in use while a new one waits for DNS).
 #[derive(Serialize)]
 struct NetmapLogOut<'a> {
     frames: &'a [CachedFrame],
     #[serde(skip_serializing_if = "Option::is_none")]
     relays: &'a Option<Vec<RelayEndpoint>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    relay_addrs: &'a Option<Vec<RelayEndpoint>>,
+    relay_addrs: Option<&'a Vec<RelayEndpoint>>,
 }
 
 #[derive(Deserialize)]
@@ -809,7 +810,10 @@ impl NetmapCache {
         let out = NetmapLogOut {
             frames: &self.frames,
             relays: &self.relays,
-            relay_addrs: &self.relay_addrs,
+            relay_addrs: self
+                .relay_addrs
+                .as_ref()
+                .filter(|a| self.relays.as_ref().is_some_and(|l| resolves_to(l, a))),
         };
         to_json_wiped(&out)
     }
@@ -869,8 +873,8 @@ impl NetmapCache {
         // refused: only a list a verified frame carried. Any other is
         // ignored, and the frames' own list stands, with no addresses: the
         // node resolves it afresh or waits for the controller. Its resolved
-        // copy is kept only beside a list so carried, and for a list naming
-        // no host (which resolves to itself) only if it is that list.
+        // copy is kept only beside a list so carried, and only if it can be
+        // that list's (see [`resolves_to`]).
         let carried = |l: &Vec<RelayEndpoint>| {
             m.frames
                 .iter()
@@ -879,9 +883,7 @@ impl NetmapCache {
         match log.relays {
             Some(l) if !carried(&l) => {}
             Some(l) => {
-                m.relay_addrs = log
-                    .relay_addrs
-                    .filter(|a| a == &l || l.iter().any(|e| names_a_host(&e.uri)));
+                m.relay_addrs = log.relay_addrs.filter(|a| resolves_to(&l, a));
                 m.relays = Some(l);
             }
             None => m.relays = None,
@@ -902,6 +904,23 @@ pub(crate) fn names_a_host(uri: &str) -> bool {
         crate::config::parse_rendezvous(uri),
         Ok(crate::config::Rendezvous::HostUdp { .. })
     )
+}
+
+/// Whether `addrs` can be `list` as resolved (the sync client's
+/// `vet_relays_with`, which keeps order and ids and rewrites only entries
+/// naming a host): entry for entry, with the same id, each entry naming an
+/// address identical, and each naming a host now an address. Which address
+/// a host resolved to cannot be checked without DNS.
+fn resolves_to(list: &[RelayEndpoint], addrs: &[RelayEndpoint]) -> bool {
+    list.len() == addrs.len()
+        && list.iter().zip(addrs).all(|(l, a)| {
+            l.id == a.id
+                && if names_a_host(&l.uri) {
+                    a.uri.parse::<std::net::SocketAddr>().is_ok()
+                } else {
+                    l.uri == a.uri
+                }
+        })
 }
 
 /// Serialises `value` as JSON into one buffer, wiped when dropped, that
@@ -1868,7 +1887,7 @@ mod tests {
         let log = NetmapLogOut {
             frames: &map.frames,
             relays: &map.relays,
-            relay_addrs: &map.relay_addrs,
+            relay_addrs: map.relay_addrs.as_ref(),
         };
         let expected = serde_json::to_vec(&log).unwrap();
         assert_eq!(*json, expected);
@@ -2419,6 +2438,67 @@ mod tests {
             Some(made_up),
         );
         assert_eq!((m.relays, m.relay_addrs), (Some(signed_list), None));
+    }
+
+    #[test]
+    fn saved_relay_addresses_are_checked_entry_by_entry() {
+        let named = vec![
+            relay("r1", "198.51.100.1:7000"),
+            relay("r2", "relay.example:7000"),
+        ];
+        let read = |tag: &str, addrs: Vec<RelayEndpoint>| {
+            relays_read_back(tag, Some(named.clone()), Some(named.clone()), Some(addrs)).relay_addrs
+        };
+        // The address entry swapped, beside a host that resolved.
+        let swapped = vec![
+            relay("r1", "203.0.113.66:7000"),
+            relay("r2", "198.51.100.9:7000"),
+        ];
+        assert_eq!(read("relays-mixed-swapped", swapped), None);
+        // An extra entry.
+        let extra = vec![
+            relay("r1", "198.51.100.1:7000"),
+            relay("r2", "198.51.100.9:7000"),
+            relay("r3", "203.0.113.66:7000"),
+        ];
+        assert_eq!(read("relays-mixed-extra", extra), None);
+        // One entry short.
+        assert_eq!(
+            read("relays-mixed-short", vec![relay("r1", "198.51.100.1:7000")]),
+            None
+        );
+        // Another id (the addresses of a list from before).
+        let other_id = vec![
+            relay("r1", "198.51.100.1:7000"),
+            relay("r-old", "198.51.100.9:7000"),
+        ];
+        assert_eq!(read("relays-mixed-id", other_id), None);
+        // A host "resolved" to anything but an address.
+        let not_addr = vec![
+            relay("r1", "198.51.100.1:7000"),
+            relay("r2", "elsewhere.example:7000"),
+        ];
+        assert_eq!(read("relays-mixed-not-addr", not_addr), None);
+    }
+
+    #[test]
+    fn addresses_of_another_list_are_not_saved_with_it() {
+        let mut m = NetmapCache::default();
+        let mut snap = d(4, true, &["a"], &[]);
+        snap.relays = Some(vec![relay("r-b", "relay-b.example:7000")]);
+        rec(&mut m, snap);
+        let json = |m: &NetmapCache| {
+            serde_json::from_slice::<serde_json::Value>(&m.to_json().unwrap()).unwrap()
+        };
+        // Still the previous list's addresses (B waits for DNS).
+        m.relay_addrs = Some(vec![relay("r-a", "198.51.100.9:7000")]);
+        assert_eq!(json(&m).get("relay_addrs"), None);
+        // B's own are saved.
+        m.relay_addrs = Some(vec![relay("r-b", "198.51.100.20:7000")]);
+        assert_eq!(
+            json(&m)["relay_addrs"][0]["uri"],
+            serde_json::json!("198.51.100.20:7000")
+        );
     }
 
     #[test]

@@ -1981,12 +1981,13 @@ mod tests {
         cache.relay_addrs = Some(made_up.clone());
         cache.save(&path, &offline_seal()).unwrap();
         let back = crate::ctrl_state::NetmapCache::load(&path, &offline_seal(), &unpinned());
-        assert_eq!(cached_relays(&back, None, &[]), Some(good));
-        // Nor a list in use that only vouches for itself.
+        assert_eq!(cached_relays(&back, None, &[]), Some(good.clone()));
+        // Nor a list in use that only vouches for itself: the frames' list
+        // is used.
         cache.relays = Some(made_up.clone());
         cache.save(&path, &offline_seal()).unwrap();
         let back = crate::ctrl_state::NetmapCache::load(&path, &offline_seal(), &unpinned());
-        assert_ne!(cached_relays(&back, None, &[]), Some(made_up));
+        assert_eq!(cached_relays(&back, None, &[]), Some(good));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2096,6 +2097,32 @@ mod tests {
         assert_eq!(got.relays, Some(on_b.clone()));
         assert_eq!(saver.cache.relay_addrs, Some(on_b));
         assert_eq!(saver.cache.relays, Some(to_b));
+    }
+
+    #[test]
+    fn ctrl_a_list_waiting_for_dns_is_saved_without_the_old_addresses() {
+        let dir = crate::ctrl_state::test_dir("ctrl-waiting-saved");
+        let path = dir.join("n.netmap");
+        let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut saver = CacheSaver::new(None, Default::default(), switchable(&up), None);
+        let mut d = delta(1, true);
+        d.relays = Some(vec![rep("r-a", "relay-a.example:7000")]);
+        let _ = saver.take(d);
+        up.store(false, Ordering::Relaxed);
+        let mut d = delta(2, false);
+        let to_b = vec![rep("r-b", "relay-b.example:7000")];
+        d.relays = Some(to_b.clone());
+        let _ = saver.take(d);
+        // A's addresses stay in use while yipd runs, but are not saved as
+        // B's.
+        assert_eq!(
+            saver.cache.relay_addrs,
+            Some(vec![rep("r-a", "198.51.100.9:7000")])
+        );
+        saver.cache.save(&path, &offline_seal()).unwrap();
+        let back = crate::ctrl_state::NetmapCache::load(&path, &offline_seal(), &unpinned());
+        assert_eq!((back.relays, back.relay_addrs), (Some(to_b), None));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
