@@ -538,6 +538,11 @@ pub struct NetmapCache {
     /// resolves and uses it, not a `rendezvous=` from before a move.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relays: Option<Vec<RelayEndpoint>>,
+    /// `relays` as last resolved (`ip:port` entries), so a restart starts
+    /// on them without waiting on DNS (#455). `None`: never resolved, or
+    /// `relays` changed since; a cache without it loads as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_addrs: Option<Vec<RelayEndpoint>>,
 }
 
 impl NetmapCache {
@@ -564,6 +569,8 @@ impl NetmapCache {
         // `None` leaves the list as it was, on a snapshot too.
         if d.relays.is_some() {
             self.relays = d.relays.clone();
+            // The resolved copy named the old list.
+            self.relay_addrs = None;
         }
         // A snapshot sets the revision outright (see the sync client).
         self.rev = if d.full_snapshot {
@@ -1103,6 +1110,34 @@ mod tests {
     }
 
     #[test]
+    fn a_new_relay_list_drops_the_old_resolved_copy() {
+        use yip_proto::ctrl::RelayEndpoint;
+        let ep = |uri: &str| RelayEndpoint {
+            id: "r".into(),
+            uri: uri.into(),
+        };
+        let mut m = NetmapCache {
+            relays: Some(vec![ep("relay.example:7000")]),
+            relay_addrs: Some(vec![ep("198.51.100.9:7000")]),
+            ..NetmapCache::default()
+        };
+        // A delta without a list keeps both.
+        m.merge(&d(2, false, &[], &[]));
+        assert_eq!(m.relay_addrs, Some(vec![ep("198.51.100.9:7000")]));
+        let mut next = d(3, false, &[], &[]);
+        next.relays = Some(vec![ep("other.example:7000")]);
+        m.merge(&next);
+        assert_eq!(m.relay_addrs, None, "it named the old list");
+        // Saved and loaded with its resolved copy.
+        let dir = test_dir("netmap-relay-addrs");
+        let path = netmap_path(&dir.join("s"));
+        m.relay_addrs = Some(vec![ep("198.51.100.8:7000")]);
+        m.save(&path).unwrap();
+        assert_eq!(NetmapCache::load(&path), m);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_cache_with_a_resolved_relay_list_still_loads() {
         // Written before #455, when the list was cached resolved.
         let dir = test_dir("netmap-relays-resolved");
@@ -1114,6 +1149,7 @@ mod tests {
         .unwrap();
         let back = NetmapCache::load(&path);
         assert_eq!(back.rev, 9);
+        assert_eq!(back.relay_addrs, None);
         assert_eq!(
             back.relays,
             Some(vec![yip_proto::ctrl::RelayEndpoint {
