@@ -516,9 +516,39 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StoreError> {
             "database schema {version} is newer than this yip-ctrl ({SCHEMA_VERSION}); upgrade yip-ctrl"
         )));
     }
+    add_missing_columns(conn)?;
     create_tables(conn)?;
     conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
         .map_err(|e| StoreError::Internal(format!("set schema version: {e}")))
+}
+
+/// Columns added to v2 tables after they first shipped on a development
+/// branch (#456): `CREATE TABLE IF NOT EXISTS` leaves an existing table as
+/// it is, so a database created before them gets them here.
+const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("relays", "report_cursor", "TEXT"),
+    ("relays", "report_cycle_full", "INTEGER NOT NULL DEFAULT 0"),
+    ("relay_failures", "seen", "INTEGER NOT NULL DEFAULT 1"),
+];
+
+fn add_missing_columns(conn: &Connection) -> Result<(), StoreError> {
+    let err = |e: rusqlite::Error| StoreError::Internal(format!("upgrade schema: {e}"));
+    for (table, column, decl) in ADDED_COLUMNS {
+        let mut stmt = conn
+            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .map_err(err)?;
+        let names: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(err)?
+            .collect::<Result<_, _>>()
+            .map_err(err)?;
+        // A table not created yet gets every column from `create_tables`.
+        if !names.is_empty() && !names.iter().any(|n| n == column) {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))
+                .map_err(err)?;
+        }
+    }
+    Ok(())
 }
 
 fn create_tables(conn: &Connection) -> Result<(), StoreError> {
@@ -608,8 +638,15 @@ fn create_tables(conn: &Connection) -> Result<(), StoreError> {
             -- The relay's last failure report left ids out: its acks prove
             -- nothing about any network until a complete report.
             report_truncated INTEGER NOT NULL DEFAULT 0,
+            -- Truncated reports (#456): the last id of the last window, and
+            -- whether the current cycle of windows began at the first id.
+            report_cursor TEXT,
+            report_cycle_full INTEGER NOT NULL DEFAULT 0,
             created_at INTEGER NOT NULL
         );
+
+        -- A relay's bearer token is looked up by its hash (#456): no scan.
+        CREATE UNIQUE INDEX IF NOT EXISTS relays_token ON relays(token_hash);
 
         CREATE TABLE IF NOT EXISTS mesh_roots (
             mesh_id TEXT PRIMARY KEY REFERENCES meshes(id) ON DELETE CASCADE,
@@ -640,6 +677,9 @@ fn create_tables(conn: &Connection) -> Result<(), StoreError> {
             PRIMARY KEY (relay_id, network_id)
         );
         CREATE INDEX IF NOT EXISTS relay_manifest_network ON relay_manifest(network_id);
+        -- Pruning removals no delta can need (#456) reads only these.
+        CREATE INDEX IF NOT EXISTS relay_manifest_removed ON relay_manifest(relay_id, rev)
+            WHERE removed = 1;
 
         -- The random tag drawn when a relay's manifest rev was issued: a
         -- pull's `since` acknowledges only with it, so a database restored
@@ -656,6 +696,8 @@ fn create_tables(conn: &Connection) -> Result<(), StoreError> {
             relay_id TEXT NOT NULL REFERENCES relays(id) ON DELETE CASCADE,
             network_id TEXT NOT NULL,
             rev INTEGER NOT NULL,
+            -- Reported during the current cycle of truncated reports.
+            seen INTEGER NOT NULL DEFAULT 1,
             PRIMARY KEY (relay_id, network_id)
         );
         CREATE INDEX IF NOT EXISTS relay_failures_network ON relay_failures(network_id);
