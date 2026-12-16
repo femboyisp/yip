@@ -987,8 +987,52 @@ mod tests {
         if !made {
             return; // no mkfifo here
         }
-        let err = load_or_create_relay_key(&fifo).unwrap_err();
+        // On a thread, so a regression fails the test instead of hanging it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(load_or_create_relay_key(&path));
+        });
+        let err = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("opening a FIFO blocked")
+            .unwrap_err();
         assert!(err.contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn a_key_created_by_a_racing_start_is_used_not_replaced() {
+        // Starts racing to create one key all end up with the same key.
+        for round in 0..20 {
+            let dir = tmp(&format!("race-{round}"));
+            let path = dir.join("k");
+            let gate = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let keys: Vec<_> = (0..8)
+                .map(|_| {
+                    let (gate, path) = (gate.clone(), path.clone());
+                    std::thread::spawn(move || {
+                        gate.wait();
+                        load_or_create_signing_key(&path, "k").map(|k| k.to_bytes())
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|t| t.join().unwrap().unwrap())
+                .collect();
+            assert!(keys.iter().all(|k| *k == keys[0]), "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_linked_into_place_is_an_error() {
+        // A path with a trailing slash: the temporary file is written, but
+        // linking it to `path/` fails with something other than "exists".
+        let dir = tmp("trailing-slash");
+        let path = std::path::PathBuf::from(format!("{}/k/", dir.display()));
+        let err = load_or_create_signing_key(&path, "the key").unwrap_err();
+        assert!(err.starts_with("create the key "), "{err}");
+        let left: Vec<_> = std::fs::read_dir(&dir.0).unwrap().collect();
+        assert!(left.is_empty(), "the temporary file is removed");
     }
 
     #[test]

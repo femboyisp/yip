@@ -336,3 +336,78 @@ async fn main() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yip_ctrl::netmap_sign::StreamSigner;
+    use yip_proto::ctrl::NetmapDelta;
+
+    fn flags(args: &[&str]) -> HashMap<String, String> {
+        parse_flags(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    fn rotation_of(signer: &NetmapSigner) -> Option<(String, String)> {
+        let delta = NetmapDelta {
+            rev: 1,
+            full_snapshot: true,
+            self_ipv4: None,
+            self_ipv6: None,
+            upsert_peers: vec![],
+            remove_peers: vec![],
+            keepalive: false,
+            relays: None,
+        };
+        StreamSigner::new(Some(signer), "m", "n", "s", 0)
+            .frame(delta)
+            .rotate
+            .map(|r| (r.from, r.to))
+    }
+
+    #[test]
+    fn path_flags_are_read_when_given() {
+        let f = flags(&["--netmap-signing-key", "/k", "--other", "x"]);
+        assert_eq!(
+            path_flag(&f, "netmap-signing-key"),
+            Some(PathBuf::from("/k"))
+        );
+        assert_eq!(path_flag(&f, "netmap-previous-key"), None);
+    }
+
+    #[test]
+    fn the_netmap_key_defaults_beside_the_database_and_flags_choose_others() {
+        let dir = std::env::temp_dir().join(format!("yip-ctrl-main-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ctrl.db");
+
+        let default = netmap_signer(&flags(&[]), &db);
+        assert!(dir.join("ctrl.db.netmap-key").exists());
+        assert_eq!(rotation_of(&default), None);
+
+        let other = dir.join("other.key");
+        let chosen = netmap_signer(
+            &flags(&["--netmap-signing-key", other.to_str().unwrap()]),
+            &db,
+        );
+        assert!(other.exists());
+        assert_ne!(chosen.public_hex(), default.public_hex());
+
+        // The default key retired in favour of `other`.
+        let rotating = netmap_signer(
+            &flags(&[
+                "--netmap-signing-key",
+                other.to_str().unwrap(),
+                "--netmap-previous-key",
+                dir.join("ctrl.db.netmap-key").to_str().unwrap(),
+            ]),
+            &db,
+        );
+        assert_eq!(rotating.public_hex(), chosen.public_hex());
+        assert_eq!(
+            rotation_of(&rotating),
+            Some((default.public_hex(), chosen.public_hex()))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

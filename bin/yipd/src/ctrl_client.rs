@@ -2206,14 +2206,31 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let h = std::thread::spawn(move || {
-            // Heartbeats are answered; the sync request is served.
+            // Heartbeats are answered; the sync request is served. With no
+            // sync request in 10 s, `u64::MAX`: the test fails, not hangs.
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
             let (tcp, head) = loop {
-                let (mut tcp, _) = listener.accept().unwrap();
+                let mut tcp = match listener.accept() {
+                    Ok((t, _)) => t,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() > deadline {
+                            return u64::MAX;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                };
+                tcp.set_nonblocking(false).unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut reader = BufReader::new(tcp.try_clone().unwrap());
                 let mut head = String::new();
                 loop {
                     let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
+                    if reader.read_line(&mut line).is_err() {
+                        return u64::MAX;
+                    }
                     if line == "\r\n" || line.is_empty() {
                         break;
                     }

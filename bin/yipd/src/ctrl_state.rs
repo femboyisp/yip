@@ -1158,12 +1158,16 @@ mod tests {
         let after = load_identity(&state).unwrap().unwrap();
         assert_eq!(after.ctrl_public, Some(hex_encode(&[5; 32])));
 
-        // The same one changes nothing on disk.
-        let before = std::fs::read(&state).unwrap();
+        // The same one is not saved again (a path that cannot be written
+        // shows it).
         let mut c = base_config(&dir);
         c.control_public = Some([5; 32]);
-        apply_identity(&mut c, &after, &state).unwrap();
-        assert_eq!(std::fs::read(&state).unwrap(), before);
+        let unwritable = state.join("not-a-dir");
+        apply_identity(&mut c, &after, &unwritable).unwrap();
+        assert_eq!(c.control_public, Some([5; 32]));
+        // A new one is, so there the error shows.
+        c.control_public = Some([6; 32]);
+        assert!(apply_identity(&mut c, &after, &unwritable).is_err());
 
         // A malformed saved pin is an error, not an unverified start.
         let mut bad = after.clone();
@@ -2015,10 +2019,12 @@ mod tests {
     fn signed_map() -> NetmapCache {
         let mut m = NetmapCache::default();
         let ids = ("m1", "n1", "s1");
+        // A snapshot answering `since=2` (the node was at 2, and the
+        // controller resent everything): it starts the log on any base.
         rec_signed(
             &mut m,
             "s1",
-            signed(&key(1), ids, 0, 0, d(4, true, &["a"], &[])),
+            signed(&key(1), ids, 0, 2, d(4, true, &["a"], &[])),
         );
         rec_signed(
             &mut m,
