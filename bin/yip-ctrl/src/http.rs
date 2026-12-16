@@ -55,6 +55,8 @@ pub struct CtrlServerState {
     /// Longest an up-to-date relay's pull is held open
     /// ([`crate::relay_http::RELAY_LONG_POLL_TIMEOUT`]).
     pub relay_poll_hold: Duration,
+    /// Stamps relay pulls; the reconciler reads the same clock (#454).
+    pub relay_clock: crate::clock::CtrlClock,
 }
 
 /// Enrolment attempts allowed per client address per window.

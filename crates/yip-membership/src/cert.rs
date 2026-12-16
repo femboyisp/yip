@@ -288,16 +288,27 @@ pub(crate) fn take_addr(buf: &[u8]) -> Option<(SocketAddr, usize)> {
 
 /// Canonical bytes the CA signs for a `RootSet`: `version`, then each
 /// root's `(pubkey, encoded SocketAddr)`.
+///
+/// # Panics
+///
+/// With more than `u16::MAX` roots, which no encoding holds (a decoded set
+/// never has them); [`try_rootset_signing_body`] returns `None` instead.
 pub fn rootset_signing_body(r: &RootSet) -> Vec<u8> {
+    try_rootset_signing_body(r).expect("roots fit in u16")
+}
+
+/// [`rootset_signing_body`], or `None` for a set with more than
+/// `u16::MAX` roots.
+pub fn try_rootset_signing_body(r: &RootSet) -> Option<Vec<u8>> {
+    let count = u16::try_from(r.roots.len()).ok()?;
     let mut out = Vec::new();
     out.extend_from_slice(&r.version.to_be_bytes());
-    let count = u16::try_from(r.roots.len()).expect("roots fit in u16");
     out.extend_from_slice(&count.to_be_bytes());
     for (pk, addr) in &r.roots {
         out.extend_from_slice(pk);
         put_addr(&mut out, addr);
     }
-    out
+    Some(out)
 }
 
 impl RootSet {
@@ -338,8 +349,11 @@ impl RootSet {
 
     /// Verify `ca_sig` over `rootset_signing_body` against any of
     /// `ca_pubkeys`.
+    ///
+    /// A set too large to encode (over `u16::MAX` roots) never verifies.
     pub fn verify_rootset(&self, ca_pubkeys: &[[u8; 32]]) -> bool {
-        verify_any(&rootset_signing_body(self), &self.ca_sig, ca_pubkeys)
+        try_rootset_signing_body(self)
+            .is_some_and(|body| verify_any(&body, &self.ca_sig, ca_pubkeys))
     }
 }
 
@@ -352,6 +366,23 @@ mod tests {
 
     fn ca() -> SigningKey {
         SigningKey::generate(&mut UnwrapErr(SysRng))
+    }
+
+    #[test]
+    fn a_root_set_too_large_to_encode_never_verifies_and_never_panics() {
+        // #456: more than u16::MAX roots.
+        let k = ca();
+        let addr: SocketAddr = "192.0.2.1:4000".parse().unwrap();
+        let rs = RootSet {
+            roots: vec![(k.verifying_key().to_bytes(), addr); usize::from(u16::MAX) + 1],
+            version: 1,
+            ca_sig: [0u8; 64],
+        };
+        assert!(try_rootset_signing_body(&rs).is_none());
+        assert!(!rs.verify_rootset(&[k.verifying_key().to_bytes()]));
+        let mut ok = rs.clone();
+        ok.roots.truncate(usize::from(u16::MAX));
+        assert!(try_rootset_signing_body(&ok).is_some());
     }
 
     fn make_cert(ca: &SigningKey, member: [u8; 32], net: [u8; 16], nb: u64, na: u64) -> Cert {

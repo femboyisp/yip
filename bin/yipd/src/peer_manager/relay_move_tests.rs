@@ -11,8 +11,9 @@
 //! Deterministic: one fake millisecond clock drives the nodes, the relays and
 //! the reconciler, and datagrams travel through an in-memory network instead
 //! of UDP sockets. Wall-clock time is used only where the code under test
-//! reads it itself: registration records' sequence numbers and freshness,
-//! and the controller stamping a relay's pull.
+//! reads it itself: registration records' sequence numbers and freshness.
+//! The controller's relay clock (pull stamps and the reconciler) is the
+//! test's clock.
 
 use std::collections::VecDeque;
 use std::io::{Read as _, Write as _};
@@ -22,6 +23,7 @@ use std::time::Duration;
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use tokio::sync::watch;
+use yip_ctrl::clock::CtrlClock;
 use yip_ctrl::http::{serve_http, CtrlServerState, EnrollLimiter};
 use yip_ctrl::presence::PresenceHub;
 use yip_ctrl::relay_hub::RelayHub;
@@ -36,7 +38,7 @@ use yip_proto::ctrl::{
     SignedRelayManifest,
 };
 use yip_rendezvous::ctrl_pull::{
-    apply_manifest, load_saved, manifest_tag, save_rev, verify_manifest, Failure, PullState,
+    apply_manifest, load_saved, manifest_tag, save_rev, verify_manifest, Asked, Failure, PullState,
 };
 use yip_rendezvous::roots_dir::{hex16, ROOTS_SUFFIX};
 use yip_rendezvous::server::{Limits, REG_TTL_MS as RELAY_REG_TTL_MS};
@@ -64,14 +66,13 @@ fn sa(s: &str) -> SocketAddr {
     s.parse().unwrap()
 }
 
-/// The timings the brief names; a relay counts as fresh for an hour, since
-/// the controller stamps pulls with the wall clock while the reconciler runs
-/// on the test's clock, which runs ahead of it.
+/// The timings the brief names, with the production health window: the
+/// controller stamps pulls with the same (test) clock the reconciler runs
+/// on (#454).
 fn timings() -> MoveTimings {
     MoveTimings {
         dwell_secs: 3,
         hydrate_timeout_secs: 5,
-        unhealthy_after_secs: 3_600,
         ..MoveTimings::default()
     }
 }
@@ -175,6 +176,8 @@ struct Ctrl {
     _shutdown: watch::Sender<bool>,
     /// Wall-clock seconds when the test clock read 0.
     base_secs: u64,
+    /// The controller's relay clock, set from the test clock.
+    clock: CtrlClock,
 }
 
 impl Ctrl {
@@ -185,7 +188,10 @@ impl Ctrl {
             .build()
             .unwrap();
         let key = SigningKey::from_bytes(&[0xC7; 32]);
+        let base_secs = now_unix();
+        let clock = CtrlClock::manual(base_secs);
         let (store, addr, shutdown) = rt.block_on(async {
+            let clock = clock.clone();
             let store = StoreHandle::open(
                 std::path::Path::new(":memory:"),
                 Arc::new(PresenceHub::new()),
@@ -206,6 +212,7 @@ impl Ctrl {
                 // An up-to-date relay is answered at once instead of held:
                 // the test paces the pulls.
                 relay_poll_hold: Duration::ZERO,
+                relay_clock: clock.clone(),
             };
             tokio::spawn(async move {
                 let _ = serve_http(listener, state, rx).await;
@@ -218,7 +225,8 @@ impl Ctrl {
             addr,
             key,
             _shutdown: shutdown,
-            base_secs: now_unix(),
+            base_secs,
+            clock,
         }
     }
 
@@ -364,6 +372,8 @@ struct SimRelay {
     blackholed: bool,
     /// `RelaySend`s that reached it.
     relay_sends: u64,
+    /// Does not pull from the controller (cut off from it).
+    silent: bool,
 }
 
 impl SimRelay {
@@ -387,6 +397,7 @@ impl SimRelay {
             reports: Vec::new(),
             blackholed: false,
             relay_sends: 0,
+            silent: false,
         }
     }
 
@@ -400,6 +411,13 @@ impl SimRelay {
     /// refused manifest fails the test here instead of taking
     /// [`PullState::refused_replay`].
     fn pull(&mut self, ctrl: &Ctrl) {
+        let asked_tag = self.state.tag().map(str::to_string);
+        let asked = Asked {
+            since: self.state.since(),
+            tag: asked_tag.as_deref(),
+            after: None,
+            snap: None,
+        };
         let query = self.state.query();
         if let Some(i) = query.find("&failed=") {
             self.reports.push(query[i..].to_string());
@@ -408,8 +426,9 @@ impl SimRelay {
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
         let signed: SignedRelayManifest = serde_json::from_slice(&body).unwrap();
         let (have, have_tag) = load_saved(&self.dir, self.id);
-        let m = verify_manifest(&signed, &ctrl.pubkey(), self.id, have)
+        let m = verify_manifest(&signed, &ctrl.pubkey(), self.id, have, asked)
             .expect("the controller's manifest verifies");
+        assert!(!m.more, "a handful of networks fits one snapshot page");
         let applied = apply_manifest(&self.dir, m).unwrap();
         let listed: Option<HashSet<[u8; 16]>> = m.full_snapshot.then(|| {
             m.upserts
@@ -542,7 +561,8 @@ impl World {
     }
 
     fn pull_all(&mut self) {
-        for r in &mut self.relays {
+        self.ctrl.clock.set(self.ctrl_now());
+        for r in self.relays.iter_mut().filter(|r| !r.silent) {
             r.pull(&self.ctrl);
         }
     }
@@ -553,7 +573,7 @@ impl World {
         self.pull_all();
         let report = self
             .ctrl
-            .block(self.ctrl.store.reconcile(self.ctrl_now(), timings()))
+            .block(self.ctrl.store.reconcile(self.ctrl.clock.now(), timings()))
             .unwrap();
         assert_eq!(report.failed, 0, "reconcile errors: {report:?}");
         self.pull_all();
@@ -824,6 +844,37 @@ fn network_moves_between_two_relays_without_losing_reachability() {
     assert!(w.probes_flowing());
 }
 
+// ── the health gate ────────────────────────────────────────────────────────
+
+#[test]
+fn a_relay_that_stops_pulling_gets_no_new_slot_until_it_pulls_again() {
+    // #454: pulls are stamped on the reconciler's clock, so the 45 s
+    // health window holds in the harness too.
+    let ca = SigningKey::from_bytes(&[0xCA; 32]);
+    let mut w = World::new(&ca, Limits::default());
+    w.start_on_a();
+    w.relay_mut(RELAY_B).silent = true;
+    w.run_for((timings().unhealthy_after_secs + 5) * 1_000);
+
+    w.ctrl.pin(&w.mesh_id, &[RELAY_A, RELAY_B]);
+    w.run_for(20_000);
+    let m = w.ctrl.mesh_relays(&w.mesh_id);
+    assert_eq!(m.relays, vec![RELAY_A.to_string()], "{m:?}");
+    assert!(m.moving.is_none(), "{m:?}");
+    assert!(
+        m.note.as_deref().is_some_and(|n| n.contains(RELAY_B)),
+        "{:?}",
+        m.note
+    );
+
+    // It pulls again: fresh, and the pinned slot is filled.
+    w.relay_mut(RELAY_B).silent = false;
+    w.run_until(60_000, "relay B to join the mesh", |w| {
+        w.settled_on(&[RELAY_A, RELAY_B])
+    });
+    assert!(w.probes_flowing());
+}
+
 // ── a move onto a relay that refuses the network ───────────────────────────
 
 /// Pin the mesh from `[A]` to `[B]` where B refuses or cannot load the
@@ -905,7 +956,11 @@ fn a_move_onto_a_relay_with_a_conflicting_pin_keeps_the_old_relay() {
         relay_id: RELAY_B.into(),
         rev: 0,
         rev_tag: String::new(),
+        base_rev: 0,
+        base_tag: String::new(),
         full_snapshot: false,
+        page_after: String::new(),
+        more: false,
         upserts: vec![RootsEntry {
             network_id: hex(&w.net),
             chain_hex: vec![rs_hex(&root_set(&ca, &ca, 1)), rs_hex(&rotated)],
@@ -1009,7 +1064,12 @@ fn a_compromised_controller_cannot_plant_a_ca_on_a_new_relay() {
             relay_id: relay.into(),
             rev,
             rev_tag: format!("{rev:032x}"),
-            full_snapshot: false,
+            base_rev: 0,
+            base_tag: String::new(),
+            // A full snapshot: valid as the answer to any request.
+            full_snapshot: true,
+            page_after: String::new(),
+            more: false,
             upserts: vec![RootsEntry {
                 network_id: hex(&net),
                 chain_hex: vec![rs_hex(&root_set(&attacker, &attacker, 1))],
@@ -1022,8 +1082,15 @@ fn a_compromised_controller_cannot_plant_a_ca_on_a_new_relay() {
     // A relay that has never seen the network.
     let signed = planted(RELAY_B, 1);
     let b = w.relay_mut(RELAY_B);
-    let m = verify_manifest(&signed, &ctrl_key.verifying_key().to_bytes(), RELAY_B, 0)
-        .expect("the controller's signature is genuine");
+    let fresh = Asked::default();
+    let m = verify_manifest(
+        &signed,
+        &ctrl_key.verifying_key().to_bytes(),
+        RELAY_B,
+        0,
+        fresh,
+    )
+    .expect("the controller's signature is genuine");
     let applied = apply_manifest(&b.dir, m).unwrap();
     assert!(applied.upserted.is_empty());
     assert_eq!(applied.refused.len(), 1, "{applied:?}");
@@ -1053,6 +1120,7 @@ fn a_compromised_controller_cannot_plant_a_ca_on_a_new_relay() {
         &ctrl_key.verifying_key().to_bytes(),
         RELAY_A,
         a.state.since(),
+        fresh,
     )
     .unwrap();
     let applied = apply_manifest(&a.dir, m).unwrap();

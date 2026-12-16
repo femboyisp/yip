@@ -15,7 +15,8 @@ use yip_membership::network_id::{
 };
 use yip_proto::ctrl::{
     CreateRelayRequest, CreateRelayResponse, MeshRelaysResponse, MoveView, PinMeshRelaysRequest,
-    PutMeshRootsRequest, RelayManifest, RootsEntry, UpdateRelayRequest,
+    PutMeshRootsRequest, RelayManifest, RootsEntry, UpdateRelayRequest, MAX_NETWORK_CHAIN_BYTES,
+    SNAPSHOT_PAGE_BYTES,
 };
 
 use crate::relay_assign::Step;
@@ -38,7 +39,7 @@ pub(crate) enum RelayCmd {
         reply: Reply<()>,
     },
     RelayByToken {
-        token: String,
+        token_hash: String,
         reply: Reply<Option<String>>,
     },
     PutMeshRoots {
@@ -58,6 +59,7 @@ pub(crate) enum RelayCmd {
     RelayManifest {
         relay_id: String,
         since: u64,
+        page: Option<SnapshotPage>,
         reply: Reply<RelayManifest>,
     },
     AckRelay {
@@ -72,6 +74,16 @@ pub(crate) enum RelayCmd {
         since: u64,
         tag: Option<String>,
         reply: Reply<u64>,
+    },
+    RaiseManifestRev {
+        relay_id: String,
+        since: u64,
+        reply: Reply<Raise>,
+    },
+    NormalizeTimes {
+        now: u64,
+        timings: crate::relay_reconcile::MoveTimings,
+        reply: Reply<()>,
     },
 }
 
@@ -95,9 +107,13 @@ impl StoreHandle {
             .await
     }
 
-    /// The id of the relay whose pull token is `token`, if any.
+    /// The id of the relay whose pull token is `token`, if any. The token
+    /// is hashed here, off the writer thread; the writer looks the hash up
+    /// in an index (#456), so a flood of bogus tokens costs one indexed
+    /// read each, not a scan of every relay.
     pub async fn relay_by_token(&self, token: String) -> Result<Option<String>, StoreError> {
-        self.relay_request(|reply| RelayCmd::RelayByToken { token, reply })
+        let token_hash = token_hash(&token);
+        self.relay_request(|reply| RelayCmd::RelayByToken { token_hash, reply })
             .await
     }
 
@@ -136,16 +152,19 @@ impl StoreHandle {
             .await
     }
 
-    /// A relay's roots manifest: a full snapshot for `since == 0`, else
-    /// the changes after `since`.
+    /// A relay's roots manifest: a full snapshot (the next `page` of one)
+    /// for `since == 0`, else the changes after `since` (see
+    /// [`op_relay_manifest_page`]).
     pub async fn relay_manifest(
         &self,
         relay_id: String,
         since: u64,
+        page: Option<SnapshotPage>,
     ) -> Result<RelayManifest, StoreError> {
         self.relay_request(|reply| RelayCmd::RelayManifest {
             relay_id,
             since,
+            page,
             reply,
         })
         .await
@@ -187,6 +206,38 @@ impl StoreHandle {
         })
         .await
     }
+
+    /// Raise `relay_id`'s manifest rev to `since` when the relay is ahead
+    /// of this controller (see [`op_raise_manifest_rev`]).
+    pub async fn raise_manifest_rev(
+        &self,
+        relay_id: String,
+        since: u64,
+    ) -> Result<Raise, StoreError> {
+        self.relay_request(|reply| RelayCmd::RaiseManifestRev {
+            relay_id,
+            since,
+            reply,
+        })
+        .await
+    }
+}
+
+impl StoreHandle {
+    /// Clamp persisted relay times and restart move timers at `now`, once
+    /// at startup (see `relay_reconcile::op_normalize_relay_times`).
+    pub async fn normalize_relay_times(
+        &self,
+        now: u64,
+        timings: crate::relay_reconcile::MoveTimings,
+    ) -> Result<(), StoreError> {
+        self.relay_request(|reply| RelayCmd::NormalizeTimes {
+            now,
+            timings,
+            reply,
+        })
+        .await
+    }
 }
 
 pub(crate) fn dispatch(conn: &Connection, hub: &RelayHub, cmd: RelayCmd) {
@@ -197,8 +248,8 @@ pub(crate) fn dispatch(conn: &Connection, hub: &RelayHub, cmd: RelayCmd) {
         RelayCmd::UpdateRelay { id, req, reply } => {
             let _ = reply.send(op_update_relay(conn, &id, req));
         }
-        RelayCmd::RelayByToken { token, reply } => {
-            let _ = reply.send(op_relay_by_token(conn, &token));
+        RelayCmd::RelayByToken { token_hash, reply } => {
+            let _ = reply.send(op_relay_by_token_hash(conn, &token_hash));
         }
         RelayCmd::PutMeshRoots {
             mesh_id,
@@ -224,9 +275,16 @@ pub(crate) fn dispatch(conn: &Connection, hub: &RelayHub, cmd: RelayCmd) {
         RelayCmd::RelayManifest {
             relay_id,
             since,
+            page,
             reply,
         } => {
-            let _ = reply.send(op_relay_manifest(conn, &relay_id, since));
+            let _ = reply.send(op_relay_manifest_page(
+                conn,
+                &relay_id,
+                since,
+                page.as_ref(),
+                SNAPSHOT_PAGE_BYTES,
+            ));
         }
         RelayCmd::AckRelay {
             relay_id,
@@ -244,6 +302,26 @@ pub(crate) fn dispatch(conn: &Connection, hub: &RelayHub, cmd: RelayCmd) {
             reply,
         } => {
             let _ = reply.send(op_acked_since(conn, &relay_id, since, tag.as_deref()));
+        }
+        RelayCmd::NormalizeTimes {
+            now,
+            timings,
+            reply,
+        } => {
+            let _ = reply.send(crate::relay_reconcile::op_normalize_relay_times(
+                conn, now, timings,
+            ));
+        }
+        RelayCmd::RaiseManifestRev {
+            relay_id,
+            since,
+            reply,
+        } => {
+            let res = op_raise_manifest_rev(conn, &relay_id, since);
+            if let Ok(Raise::Raised(rev)) = res {
+                hub.notify(&relay_id, rev);
+            }
+            let _ = reply.send(res);
         }
     }
 }
@@ -326,6 +404,16 @@ fn stamp_rev_tag(conn: &Connection, relay_id: &str, rev: i64) -> Result<(), Stor
          WHERE relay_id = ?1 AND rev <= ?2 - ?3
            AND (rev < (SELECT applied_rev FROM relays WHERE id = ?1) OR rev <= ?2 - ?4)",
         params![relay_id, rev, REV_TAGS_KEPT as i64, REV_TAGS_CAP as i64],
+    )
+    .map_err(internal)?;
+    // A removal only matters to a delta from before it, and a delta is
+    // only served from a tagged rev: removals at or below the oldest tag
+    // can never be sent again (#456). (A full snapshot lists live entries.)
+    conn.execute(
+        "DELETE FROM relay_manifest
+         WHERE relay_id = ?1 AND removed = 1
+           AND rev <= (SELECT MIN(rev) FROM relay_rev_tags WHERE relay_id = ?1)",
+        params![relay_id],
     )
     .map_err(internal)?;
     Ok(())
@@ -443,7 +531,7 @@ pub(crate) fn op_add_relay(
     }
     // A bearer secret: only its hash is stored.
     let token = random_hex(32);
-    let token_hash = hex_encode(blake3::hash(token.as_bytes()).as_bytes());
+    let token_hash = token_hash(&token);
     conn.execute(
         "INSERT INTO relays (id, uri, region, asn, weight, status, token_hash, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7)",
@@ -497,27 +585,29 @@ pub(crate) fn op_update_relay(
     Ok(())
 }
 
+/// The stored form of a relay bearer token: BLAKE3, lowercase hex.
+fn token_hash(token: &str) -> String {
+    hex_encode(blake3::hash(token.trim().as_bytes()).as_bytes())
+}
+
+/// The relay whose token hashes to `token_hash`: one indexed lookup. (The
+/// hash of a random 256-bit token leaks nothing about it through timing.)
+fn op_relay_by_token_hash(
+    conn: &Connection,
+    token_hash: &str,
+) -> Result<Option<String>, StoreError> {
+    conn.query_row(
+        "SELECT id FROM relays WHERE token_hash = ?1",
+        params![token_hash],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(internal)
+}
+
+#[cfg(test)]
 fn op_relay_by_token(conn: &Connection, token: &str) -> Result<Option<String>, StoreError> {
-    let presented = blake3::hash(token.trim().as_bytes());
-    let mut stmt = conn
-        .prepare("SELECT id, token_hash FROM relays")
-        .map_err(internal)?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .map_err(internal)?;
-    // Compare against every relay (no early exit); `blake3::Hash`
-    // equality is constant-time.
-    let mut found = None;
-    for row in rows {
-        let (id, stored) = row.map_err(internal)?;
-        let Ok(stored) = decode_hex_32(&stored) else {
-            continue;
-        };
-        if blake3::Hash::from_bytes(stored) == presented && found.is_none() {
-            found = Some(id);
-        }
-    }
-    Ok(found)
+    op_relay_by_token_hash(conn, &token_hash(token))
 }
 
 /// A mesh's stored CA keys. Stored data that does not parse is an internal
@@ -643,6 +733,16 @@ pub(crate) fn op_put_mesh_roots(
     chain.push(rs);
     verify_root_chain(&id, &chain).map_err(|e| chain_refused(&id, e))?;
     chain_hex.push(hex_encode(&rs_bytes));
+    let chain_json = serde_json::to_string(&chain_hex).map_err(internal)?;
+    // Every relay serving the network ships this chain in its snapshot
+    // pages: one network must fit a page with room to spare (#453).
+    if chain_json.len() > MAX_NETWORK_CHAIN_BYTES {
+        return Err(StoreError::BadRequest(format!(
+            "the root set chain would be {} bytes, more than the {MAX_NETWORK_CHAIN_BYTES} allowed; \
+             use fewer roots per set, or start a new network",
+            chain_json.len()
+        )));
+    }
 
     tx.execute(
         "INSERT INTO mesh_roots (mesh_id, network_id, chain_json, updated_at) VALUES (?1, ?2, ?3, ?4)
@@ -650,7 +750,7 @@ pub(crate) fn op_put_mesh_roots(
         params![
             mesh_id,
             net,
-            serde_json::to_string(&chain_hex).map_err(internal)?,
+            chain_json,
             now_unix() as i64,
         ],
     )
@@ -673,6 +773,7 @@ pub(crate) fn op_put_mesh_roots(
     // the target of a move in progress, and any relay still holding it
     // (e.g. the one being moved off during the dwell).
     let mut serving: BTreeSet<String> = BTreeSet::new();
+    let mut moving: Option<PersistedMove> = None;
     let slots: Option<(String, Option<String>)> = tx
         .query_row(
             "SELECT relays_json, move_json FROM mesh_relays WHERE mesh_id = ?1",
@@ -684,12 +785,13 @@ pub(crate) fn op_put_mesh_roots(
     if let Some((relays_json, move_json)) = slots {
         serving.extend(serde_json::from_str::<Vec<String>>(&relays_json).unwrap_or_default());
         if let Some(mv) = move_json.and_then(|j| serde_json::from_str::<PersistedMove>(&j).ok()) {
-            match mv.step {
+            match &mv.step {
                 Step::AddSlot { to } | Step::ReplaceSlot { to, .. } => {
-                    serving.insert(to);
+                    serving.insert(to.clone());
                 }
                 Step::RemoveSlot { .. } => {}
             }
+            moving = Some(mv);
         }
     }
     {
@@ -708,6 +810,23 @@ pub(crate) fn op_put_mesh_roots(
         if relay_exists(&tx, &relay_id)? {
             let rev = manifest_upsert(&tx, &relay_id, &net)?;
             bumped.push((relay_id, rev));
+        }
+    }
+    // A hydrating target must apply the new chain too before the move
+    // publishes it (#456): its refusal of the rotation is then a failed
+    // hydrate, not a failure found after the switch.
+    if let Some(mut mv) = moving.filter(|mv| mv.phase == "hydrate") {
+        let target = match &mv.step {
+            Step::AddSlot { to } | Step::ReplaceSlot { to, .. } => Some(to.clone()),
+            Step::RemoveSlot { .. } => None,
+        };
+        if let Some((_, rev)) = bumped.iter().find(|(id, _)| Some(id) == target.as_ref()) {
+            mv.target_rev = *rev;
+            tx.execute(
+                "UPDATE mesh_relays SET move_json = ?2 WHERE mesh_id = ?1",
+                params![mesh_id, serde_json::to_string(&mv).map_err(internal)?],
+            )
+            .map_err(internal)?;
         }
     }
     tx.commit().map_err(internal)?;
@@ -795,6 +914,28 @@ pub(crate) fn op_mesh_relays(
     })
 }
 
+/// The tag this controller drew for `relay_id`'s rev `rev`, if it still
+/// has it. Read only: never draws one.
+fn issued_tag(conn: &Connection, relay_id: &str, rev: u64) -> Result<Option<String>, StoreError> {
+    conn.prepare_cached("SELECT tag FROM relay_rev_tags WHERE relay_id = ?1 AND rev = ?2")
+        .map_err(internal)?
+        .query_row(params![relay_id, rev.min(i64::MAX as u64) as i64], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(internal)
+}
+
+/// A request for the next page of a full snapshot (#453): the last
+/// network id the relay got, and the rev and tag of the snapshot's first
+/// page, which bind every page to that one snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotPage {
+    pub after: String,
+    pub rev: u64,
+    pub tag: String,
+}
+
 /// The tag of `relay_id`'s rev `rev` (empty at rev 0). A rev issued
 /// before tags existed (or whose tag is gone) gets one now, so its relay
 /// can acknowledge it from its next pull.
@@ -864,10 +1005,97 @@ pub(crate) fn op_acked_since(
     })
 }
 
+/// Highest rev a relay's `since` can raise its manifest rev to
+/// ([`op_raise_manifest_rev`]): far above any rev a controller issues,
+/// far below `i64::MAX`, so the rev keeps room to grow.
+pub(crate) const MAX_RAISED_REV: u64 = 1 << 53;
+/// Furthest a raise may move a relay's rev past its current one: a backup
+/// is never that far behind, so one bogus `since` (a corrupt `.ctrl-rev`)
+/// cannot use up the room [`MAX_RAISED_REV`] leaves for later raises.
+pub(crate) const MAX_RAISE_STEP: u64 = 1 << 32;
+
+/// What [`op_raise_manifest_rev`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Raise {
+    /// The relay is not ahead of this controller.
+    NotAhead,
+    /// Raised to this rev.
+    Raised(u64),
+    /// Ahead by more than [`MAX_RAISE_STEP`] (or past [`MAX_RAISED_REV`]):
+    /// not raised; the controller's rev is this.
+    TooFar(u64),
+}
+
+/// A relay asking `since > manifest_rev` is ahead of this controller: it
+/// applied revs on a timeline this database lost (a restore from a
+/// backup). Raise its `manifest_rev` to `since` and draw a fresh tag for
+/// it, so the pull is answered with a full snapshot at the relay's own rev
+/// (which it accepts: not older than what it applied), and later changes
+/// follow from `since + 1`. Returns `Some(since)` if it raised.
+///
+/// No downgrade: the raise only moves the rev up, in the same database
+/// that serves every later rev, so a snapshot signed at the raised rev is
+/// this controller's state at that rev, and every change after it has a
+/// higher rev. Nothing above [`MAX_RAISED_REV`], nor more than
+/// [`MAX_RAISE_STEP`] past the current rev, is taken.
+pub(crate) fn op_raise_manifest_rev(
+    conn: &Connection,
+    relay_id: &str,
+    since: u64,
+) -> Result<Raise, StoreError> {
+    let tx = conn.unchecked_transaction().map_err(internal)?;
+    let manifest_rev: i64 = tx
+        .query_row(
+            "SELECT manifest_rev FROM relays WHERE id = ?1",
+            params![relay_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(|| StoreError::NotFound(format!("relay '{relay_id}' not found")))?;
+    let current = manifest_rev.max(0) as u64;
+    if since <= current {
+        return Ok(Raise::NotAhead);
+    }
+    if since > MAX_RAISED_REV || since - current > MAX_RAISE_STEP {
+        return Ok(Raise::TooFar(current));
+    }
+    tx.execute(
+        "UPDATE relays SET manifest_rev = ?2 WHERE id = ?1",
+        params![relay_id, since as i64],
+    )
+    .map_err(internal)?;
+    stamp_rev_tag(&tx, relay_id, since as i64)?;
+    tx.commit().map_err(internal)?;
+    Ok(Raise::Raised(since))
+}
+
+/// [`op_relay_manifest_page`]: the first page, with the production page
+/// size.
+#[cfg(test)]
 pub(crate) fn op_relay_manifest(
     conn: &Connection,
     relay_id: &str,
     since: u64,
+) -> Result<RelayManifest, StoreError> {
+    op_relay_manifest_page(conn, relay_id, since, None, SNAPSHOT_PAGE_BYTES)
+}
+
+/// A relay's roots manifest after `since`: the changes after it, or a
+/// full snapshot for `since == 0` or a `since` this controller is behind.
+///
+/// A full snapshot comes in pages (#453), in network id order: each lists
+/// the live networks after `after` until their chains would pass
+/// `page_bytes` (always at least one), with `more` set when some are left;
+/// the relay asks for the next page with the last id it got. A delta whose
+/// chains would pass `page_bytes` is answered as the first page of a full
+/// snapshot instead, so no answer is ever larger than about one page.
+pub(crate) fn op_relay_manifest_page(
+    conn: &Connection,
+    relay_id: &str,
+    since: u64,
+    page: Option<&SnapshotPage>,
+    page_bytes: usize,
 ) -> Result<RelayManifest, StoreError> {
     let rev: i64 = conn
         .query_row(
@@ -879,49 +1107,133 @@ pub(crate) fn op_relay_manifest(
         .map_err(internal)?
         .ok_or_else(|| StoreError::NotFound(format!("relay '{relay_id}' not found")))?;
     let rev = rev as u64;
+    let tag = rev_tag(conn, relay_id, rev)?;
     // A relay claiming a revision this controller never issued (e.g. after
     // a database restore) is resynchronised from scratch.
-    let full_snapshot = since == 0 || since > rev;
+    // A delta is served only on a base whose tag this controller still
+    // has (read, never drawn here): a base pruned meanwhile (a long hold,
+    // a big raise) gets a full snapshot instead.
+    let delta_base = if since != 0 && since <= rev {
+        issued_tag(conn, relay_id, since)?
+    } else {
+        None
+    };
+    if let Some(base_tag) = delta_base {
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.network_id, m.removed, r.chain_json
+                 FROM relay_manifest m LEFT JOIN mesh_roots r ON r.network_id = m.network_id
+                 WHERE m.relay_id = ?1 AND m.rev > ?2
+                 ORDER BY m.network_id",
+            )
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map(params![relay_id, since as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? != 0,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(internal)?;
+        let mut upserts = Vec::new();
+        let mut removals = Vec::new();
+        let mut bytes = 0usize;
+        let mut too_big = false;
+        for row in rows {
+            let (network_id, removed, chain_json) = row.map_err(internal)?;
+            bytes = bytes
+                .saturating_add(network_id.len())
+                .saturating_add(chain_json.as_ref().map_or(0, String::len));
+            if bytes > page_bytes {
+                too_big = true;
+                break;
+            }
+            match (removed, chain_json) {
+                (false, Some(chain_json)) => upserts.push(RootsEntry {
+                    network_id,
+                    chain_hex: serde_json::from_str(&chain_json).map_err(internal)?,
+                }),
+                // Removed, or its mesh's roots are gone.
+                _ => removals.push(network_id),
+            }
+        }
+        if !too_big {
+            // A delta names the state it is built on: `since` and its tag
+            // (the pull was acknowledged with it), so a relay applies it
+            // only there.
+            return Ok(RelayManifest {
+                relay_id: relay_id.to_string(),
+                rev,
+                rev_tag: tag,
+                base_rev: since,
+                base_tag,
+                full_snapshot: false,
+                page_after: String::new(),
+                more: false,
+                upserts,
+                removals,
+            });
+        }
+    }
+    // A continuation page must belong to a snapshot this controller
+    // served: its first page's rev and tag, which it signs as this page's
+    // base, so a relay never mixes pages of two snapshots.
+    let page = if since == 0 { page } else { None };
+    let (after, base_rev, base_tag) = match page {
+        Some(p) => {
+            let issued = p.rev <= rev
+                && issued_tag(conn, relay_id, p.rev)?.as_deref() == Some(p.tag.as_str());
+            if !issued {
+                return Err(StoreError::Conflict(
+                    "the snapshot being paged is no longer served; start it over".into(),
+                ));
+            }
+            (p.after.as_str(), p.rev, p.tag.clone())
+        }
+        None => ("", 0, String::new()),
+    };
     let mut stmt = conn
         .prepare(
-            "SELECT m.network_id, m.removed, r.chain_json
-             FROM relay_manifest m LEFT JOIN mesh_roots r ON r.network_id = m.network_id
-             WHERE m.relay_id = ?1 AND m.rev > ?2
+            "SELECT m.network_id, r.chain_json
+             FROM relay_manifest m JOIN mesh_roots r ON r.network_id = m.network_id
+             WHERE m.relay_id = ?1 AND m.removed = 0 AND m.network_id > ?2
              ORDER BY m.network_id",
         )
         .map_err(internal)?;
-    let after = if full_snapshot { -1 } else { since as i64 };
     let rows = stmt
         .query_map(params![relay_id, after], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)? != 0,
-                r.get::<_, Option<String>>(2)?,
-            ))
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })
         .map_err(internal)?;
     let mut upserts = Vec::new();
-    let mut removals = Vec::new();
+    let mut bytes = 0usize;
+    let mut more = false;
     for row in rows {
-        let (network_id, removed, chain_json) = row.map_err(internal)?;
-        match (removed, chain_json) {
-            (false, Some(chain_json)) => upserts.push(RootsEntry {
-                network_id,
-                chain_hex: serde_json::from_str(&chain_json).map_err(internal)?,
-            }),
-            // A snapshot lists live entries only; the relay drops the rest.
-            _ if full_snapshot => {}
-            // Removed, or its mesh's roots are gone.
-            _ => removals.push(network_id),
+        let (network_id, chain_json) = row.map_err(internal)?;
+        bytes = bytes
+            .saturating_add(network_id.len())
+            .saturating_add(chain_json.len());
+        if bytes > page_bytes && !upserts.is_empty() {
+            more = true;
+            break;
         }
+        upserts.push(RootsEntry {
+            network_id,
+            chain_hex: serde_json::from_str(&chain_json).map_err(internal)?,
+        });
     }
     Ok(RelayManifest {
         relay_id: relay_id.to_string(),
         rev,
-        rev_tag: rev_tag(conn, relay_id, rev)?,
-        full_snapshot,
+        rev_tag: tag,
+        base_rev,
+        base_tag,
+        full_snapshot: true,
+        page_after: after.to_string(),
+        more,
         upserts,
-        removals,
+        removals: Vec::new(),
     })
 }
 
@@ -933,6 +1245,62 @@ pub struct FailureReport {
     pub ids: Vec<String>,
     /// The relay (or the cap) left ids out: record these, clear nothing.
     pub truncated: bool,
+}
+
+/// Book-keeping of truncated failure reports (#456). A relay with more
+/// failures than fit one report sends them in windows, in id order, each
+/// after the last id of the one before, starting over from the first id
+/// after the last (its windows never wrap). A window whose first id is not
+/// past the previous window's last starts a new cycle: rows not reported
+/// during the cycle that just ended are dropped, if that cycle began at
+/// the first id (the relay then reported every failure it has), so a
+/// relay's stale failures do not keep it out of meshes while its reports
+/// stay truncated. Called before the window's ids are recorded as seen.
+fn truncated_report_cycle(
+    tx: &Connection,
+    relay_id: &str,
+    ids: &[String],
+) -> Result<(), StoreError> {
+    let Some(first) = ids.first() else {
+        return Ok(());
+    };
+    let (cursor, full): (Option<String>, bool) = tx
+        .query_row(
+            "SELECT report_cursor, report_cycle_full FROM relays WHERE id = ?1",
+            params![relay_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(internal)?;
+    let mut full = full;
+    // A relay that restarts mid-cycle starts its windows over from the
+    // first id (its cursor is in memory only), which reads here as a new
+    // cycle. If the cycle that "ended" began at the first id, rows not yet
+    // reported again are dropped although the relay may still fail them;
+    // its next windows add them back within one cycle. Meanwhile the relay
+    // stays truncated, so none of its acks counts as serving and it gets no
+    // new slots: the gap only lets a stale slot be kept a little longer,
+    // never a failing network be counted as served.
+    if cursor.is_some_and(|c| first.as_str() <= c.as_str()) {
+        if full {
+            tx.execute(
+                "DELETE FROM relay_failures WHERE relay_id = ?1 AND seen = 0",
+                params![relay_id],
+            )
+            .map_err(internal)?;
+        }
+        tx.execute(
+            "UPDATE relay_failures SET seen = 0 WHERE relay_id = ?1",
+            params![relay_id],
+        )
+        .map_err(internal)?;
+        full = true;
+    }
+    tx.execute(
+        "UPDATE relays SET report_cursor = ?2, report_cycle_full = ?3 WHERE id = ?1",
+        params![relay_id, ids.last(), full],
+    )
+    .map_err(internal)?;
+    Ok(())
 }
 
 /// A pull that reported no failures.
@@ -958,6 +1326,11 @@ pub(crate) fn op_ack_relay(
 /// manifest are recorded, each with `rev = since`. The relay's
 /// `report_truncated` flag is set to whether the report was truncated:
 /// while set, the reconciler trusts none of its acks.
+///
+/// The pull counts as fresh (`last_seen = now`, an expired unhealthy hold
+/// ends, `applied_rev` rises) only for such an acknowledgement, or for
+/// `since=0` while `manifest_rev == 0` (nothing issued yet): a relay asking
+/// from 0 again and again, refusing every manifest, goes stale.
 pub(crate) fn op_ack_relay_report(
     conn: &Connection,
     relay_id: &str,
@@ -982,36 +1355,48 @@ pub(crate) fn op_ack_relay_report(
             params![relay_id, failed.truncated],
         )
         .map_err(internal)?;
-        if !failed.truncated {
+        if failed.truncated {
+            truncated_report_cycle(&tx, relay_id, &failed.ids)?;
+        } else {
             tx.execute(
                 "DELETE FROM relay_failures WHERE relay_id = ?1",
+                params![relay_id],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "UPDATE relays SET report_cursor = NULL, report_cycle_full = 0 WHERE id = ?1",
                 params![relay_id],
             )
             .map_err(internal)?;
         }
         for network_id in &failed.ids {
             tx.execute(
-                "INSERT OR REPLACE INTO relay_failures (relay_id, network_id, rev)
-                 SELECT relay_id, network_id, ?3 FROM relay_manifest
+                "INSERT OR REPLACE INTO relay_failures (relay_id, network_id, rev, seen)
+                 SELECT relay_id, network_id, ?3, 1 FROM relay_manifest
                  WHERE relay_id = ?1 AND network_id = ?2 AND removed = 0",
                 params![relay_id, network_id, since],
             )
             .map_err(internal)?;
         }
     }
-    let n = tx
-        .execute(
-            "UPDATE relays SET applied_rev = MAX(applied_rev, MIN(?2, manifest_rev)),
+    let Some(manifest_rev) = manifest_rev else {
+        return Err(StoreError::NotFound(format!(
+            "relay '{relay_id}' not found"
+        )));
+    };
+    // Fresh only when the pull acknowledges a rev this controller issued,
+    // or asks from 0 with nothing issued yet (#457): a relay that refuses
+    // every manifest and asks from 0 again and again proves nothing.
+    let fresh = (since > 0 && since <= manifest_rev) || (since == 0 && manifest_rev == 0);
+    if fresh {
+        tx.execute(
+            "UPDATE relays SET applied_rev = MAX(applied_rev, ?2),
                  last_seen = ?3,
                  unhealthy_until = CASE WHEN ?3 >= unhealthy_until THEN 0 ELSE unhealthy_until END
              WHERE id = ?1",
             params![relay_id, since, now],
         )
         .map_err(internal)?;
-    if n == 0 {
-        return Err(StoreError::NotFound(format!(
-            "relay '{relay_id}' not found"
-        )));
     }
     tx.commit().map_err(internal)
 }
@@ -1164,6 +1549,42 @@ mod tests {
     }
 
     #[test]
+    fn a_v2_database_from_before_the_report_columns_gets_them() {
+        // #456 added columns to v2 tables a development database may
+        // already have without them.
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE relays (id TEXT PRIMARY KEY, uri TEXT NOT NULL, region TEXT NOT NULL,
+                 asn INTEGER NOT NULL, weight INTEGER NOT NULL DEFAULT 1,
+                 status TEXT NOT NULL DEFAULT 'active', token_hash TEXT NOT NULL,
+                 manifest_rev INTEGER NOT NULL DEFAULT 0, applied_rev INTEGER NOT NULL DEFAULT 0,
+                 last_seen INTEGER NOT NULL DEFAULT 0, unhealthy_until INTEGER NOT NULL DEFAULT 0,
+                 report_truncated INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+             CREATE TABLE relay_failures (relay_id TEXT NOT NULL, network_id TEXT NOT NULL,
+                 rev INTEGER NOT NULL, PRIMARY KEY (relay_id, network_id));
+             INSERT INTO relays (id, uri, region, asn, token_hash, created_at)
+                 VALUES ('a', 'x:1', 'eu', 1, 'h', 0);
+             INSERT INTO relay_failures VALUES ('a', 'n', 1);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        init_schema(&c).unwrap();
+        let (cursor, full): (Option<String>, i64) = c
+            .query_row(
+                "SELECT report_cursor, report_cycle_full FROM relays WHERE id = 'a'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((cursor, full), (None, 0));
+        let seen: i64 = c
+            .query_row("SELECT seen FROM relay_failures", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seen, 1);
+        init_schema(&c).unwrap();
+    }
+
+    #[test]
     fn relay_token_is_returned_once_and_authenticates() {
         let c = mem_with_mesh(MESH, &[]);
         let token = relay(&c, "relay-1");
@@ -1199,6 +1620,15 @@ mod tests {
             None,
             "the hash is not a token"
         );
+        // A pull's token is found through the index, never by a scan.
+        let plan: String = c
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT id FROM relays WHERE token_hash = ?1",
+                params![stored],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("relays_token"), "{plan}");
 
         // Duplicates conflict; ids and uris are validated.
         let mk = |id: &str, uri: &str, weight: u32| CreateRelayRequest {
@@ -1264,12 +1694,20 @@ mod tests {
         let g = key(1);
         let c = mem_with_mesh(MESH, &[]);
         let id = network_id_from_ca(&pk(&g));
+        relay(&c, "a");
         let msg = bad_request(op_put_mesh_roots(
             &c,
             MESH,
             roots(&id, rootset(&g, 1, &[pk(&g)])),
         ));
         assert!(msg.contains("ca_pubkeys"), "{msg}");
+        // The refusal changed nothing (#456): no roots, no relay row for
+        // the mesh, no manifest revision.
+        let count = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM mesh_roots"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM mesh_relays"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM relay_manifest"), 0);
+        assert_eq!(manifest_rev(&c, "a"), 0);
         assert!(matches!(
             op_put_mesh_roots(&c, "nope", roots(&id, rootset(&g, 1, &[pk(&g)]))),
             Err(StoreError::NotFound(_))
@@ -1480,6 +1918,141 @@ mod tests {
     }
 
     #[test]
+    fn a_root_set_chain_larger_than_a_snapshot_page_allows_is_refused() {
+        let g = key(1);
+        let c = mem_with_mesh(MESH, &[pk(&g)]);
+        let id = [7u8; 16];
+        // Over 1 MiB of hex: 15k roots of ~39 bytes each.
+        let many: Vec<[u8; 32]> = std::iter::once(pk(&g))
+            .chain((0..15_000u32).map(|i| {
+                let mut k = [0u8; 32];
+                k[..4].copy_from_slice(&i.to_be_bytes());
+                k
+            }))
+            .collect();
+        let msg = bad_request(op_put_mesh_roots(
+            &c,
+            MESH,
+            roots(&id, rootset(&g, 1, &many)),
+        ));
+        assert!(msg.contains("more than the 1048576 allowed"), "{msg}");
+        let stored: i64 = c
+            .query_row("SELECT COUNT(*) FROM mesh_roots", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, 0);
+        op_put_mesh_roots(&c, MESH, roots(&id, rootset(&g, 1, &many[..100]))).unwrap();
+    }
+
+    #[test]
+    fn a_full_snapshot_comes_in_pages_and_a_big_delta_becomes_one() {
+        let c = mem_with_mesh(MESH, &[]);
+        relay(&c, "a");
+        // 40 networks with roots, each chain the same size.
+        let chain = serde_json::to_string(&vec!["ab".repeat(50)]).unwrap();
+        let mut ids = Vec::new();
+        for n in 0..40u32 {
+            let mesh = format!("{:032x}", 0xff00 + n);
+            let net = format!("{n:032x}");
+            add_mesh(&c, &mesh, &[]);
+            c.execute(
+                "INSERT INTO mesh_roots (mesh_id, network_id, chain_json, updated_at) VALUES (?1, ?2, ?3, 0)",
+                params![mesh, net, chain],
+            )
+            .unwrap();
+            manifest_upsert(&c, "a", &net).unwrap();
+            ids.push(net);
+        }
+        manifest_remove(&c, "a", &ids[3]).unwrap();
+        let live: Vec<String> = ids.iter().filter(|i| *i != &ids[3]).cloned().collect();
+        // Room for 7 networks per page.
+        let page = 7 * (32 + chain.len()) + 10;
+        let mut got = Vec::new();
+        let mut after: Option<String> = None;
+        let mut pages = 0;
+        let mut first: Option<(u64, String)> = None;
+        loop {
+            let ask = after.clone().map(|after| {
+                let (rev, tag) = first.clone().unwrap();
+                SnapshotPage { after, rev, tag }
+            });
+            let m = op_relay_manifest_page(&c, "a", 0, ask.as_ref(), page).unwrap();
+            pages += 1;
+            assert!(m.full_snapshot && m.removals.is_empty());
+            assert_eq!(m.page_after, after.clone().unwrap_or_default());
+            assert_eq!(m.rev, 41);
+            assert!(m.upserts.len() <= 7 && !m.upserts.is_empty());
+            // A continuation is bound to its snapshot: it signs the first
+            // page's rev and tag as its base.
+            match &first {
+                None => {
+                    assert_eq!((m.base_rev, m.base_tag.as_str()), (0, ""));
+                    first = Some((m.rev, m.rev_tag.clone()));
+                }
+                Some((rev, tag)) => assert_eq!((m.base_rev, &m.base_tag), (*rev, tag)),
+            }
+            got.extend(m.upserts.iter().map(|e| e.network_id.clone()));
+            if !m.more {
+                break;
+            }
+            after = got.last().cloned();
+        }
+        assert_eq!(got, live, "every live network once, in order");
+        assert_eq!(pages, 39usize.div_ceil(7));
+        // A single network larger than the page still goes, alone.
+        let m = op_relay_manifest_page(&c, "a", 0, None, 1).unwrap();
+        assert_eq!((m.upserts.len(), m.more), (1, true));
+        assert!(first.is_some());
+
+        // A delta that fits is a delta; one that does not is a first page.
+        let small = op_relay_manifest_page(&c, "a", 39, None, page).unwrap();
+        assert!(!small.full_snapshot && !small.more);
+        assert_eq!(small.upserts.len() + small.removals.len(), 2);
+        let (rev, tag) = first.unwrap();
+        let cont = |rev: u64, tag: &str| SnapshotPage {
+            after: ids[30].clone(),
+            rev,
+            tag: tag.into(),
+        };
+        let big = op_relay_manifest_page(&c, "a", 1, Some(&cont(rev, &tag)), page).unwrap();
+        assert!(big.full_snapshot && big.more);
+        assert_eq!(big.page_after, "", "a cursor only continues a snapshot");
+        assert_eq!(big.upserts[0].network_id, live[0]);
+        // A continuation of a snapshot this controller did not serve: no
+        // such tag at that rev, or a rev it has not reached.
+        for bad in [
+            cont(rev, &"ab".repeat(16)),
+            cont(rev - 1, &tag),
+            cont(rev + 1, &tag),
+        ] {
+            assert!(
+                matches!(
+                    op_relay_manifest_page(&c, "a", 0, Some(&bad), page),
+                    Err(StoreError::Conflict(_))
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_delta_whose_base_tag_is_gone_is_a_full_snapshot_and_draws_no_tag() {
+        // #457 review: serving a delta never mints a tag for its base.
+        let c = mem_with_mesh(MESH, &[]);
+        relay(&c, "a");
+        for n in 1..=3u64 {
+            manifest_upsert(&c, "a", &format!("{n:032x}")).unwrap();
+        }
+        c.execute("DELETE FROM relay_rev_tags WHERE rev = 2", [])
+            .unwrap();
+        let m = op_relay_manifest(&c, "a", 2).unwrap();
+        assert!(m.full_snapshot, "{m:?}");
+        assert_eq!(tag_at(&c, "a", 2), None, "no tag drawn for the base");
+        let d = op_relay_manifest(&c, "a", 1).unwrap();
+        assert!(!d.full_snapshot);
+        assert_eq!(Some(d.base_tag), tag_at(&c, "a", 1));
+    }
+
+    #[test]
     fn a_legacy_network_id_uses_a_self_signed_first_root_set() {
         let g = key(1);
         let c = mem_with_mesh(MESH, &[pk(&g)]);
@@ -1545,6 +2118,17 @@ mod tests {
         }
         assert_eq!(manifest_rev(&c, "idle"), before[3]);
         assert_eq!(*hub.subscribe("idle").borrow(), 0);
+        // The hydrating move now waits for c to apply the rotation (#456).
+        let mv: PersistedMove = serde_json::from_str(
+            &c.query_row(
+                "SELECT move_json FROM mesh_relays WHERE mesh_id = ?1",
+                params![MESH],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mv.target_rev, manifest_rev(&c, "c"));
     }
 
     #[test]
@@ -1578,6 +2162,13 @@ mod tests {
         let delta = op_relay_manifest(&c, "a", 1).unwrap();
         assert!(!delta.full_snapshot);
         assert_eq!(delta.rev, 2);
+        // A delta signs the state it is built on; a snapshot has no base.
+        assert_eq!(
+            (delta.base_rev, Some(delta.base_tag.clone())),
+            (1, tag_at(&c, "a", 1))
+        );
+        let snap0 = op_relay_manifest(&c, "a", 0).unwrap();
+        assert_eq!((snap0.base_rev, snap0.base_tag.as_str()), (0, ""));
         let ids: Vec<&str> = delta
             .upserts
             .iter()
@@ -1606,6 +2197,31 @@ mod tests {
             manifest_upsert(&c, "nope", "x"),
             Err(StoreError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn a_delta_removes_a_network_whose_roots_are_gone() {
+        // #456: the "roots gone" branch: a network still live in the
+        // relay's manifest whose mesh roots row has vanished is sent as a
+        // removal in a delta, and left out of a snapshot.
+        let g = key(1);
+        let c = mem_with_mesh(MESH, &[pk(&g)]);
+        let n1 = [1u8; 16];
+        op_put_mesh_roots(&c, MESH, roots(&n1, rootset(&g, 1, &[pk(&g)]))).unwrap();
+        relay(&c, "a");
+        let net = hex_encode(&n1);
+        manifest_upsert(&c, "a", &net).unwrap();
+        c.execute("DELETE FROM mesh_roots WHERE mesh_id = ?1", params![MESH])
+            .unwrap();
+        // Another change moves the relay past rev 1, restamping the
+        // entry (as a roots-gone network would be).
+        manifest_upsert(&c, "a", &net).unwrap();
+        let d = op_relay_manifest(&c, "a", 1).unwrap();
+        assert!(!d.full_snapshot);
+        assert!(d.upserts.is_empty());
+        assert_eq!(d.removals, vec![net.clone()]);
+        let snap = op_relay_manifest(&c, "a", 0).unwrap();
+        assert!(snap.upserts.is_empty() && snap.removals.is_empty());
     }
 
     fn tag_at(c: &Connection, relay: &str, rev: u64) -> Option<String> {
@@ -1676,6 +2292,61 @@ mod tests {
         assert_eq!(acked(u64::MAX, Some(&t3)), 0);
         assert!(matches!(
             op_acked_since(&c, "nope", 1, Some(&t3)),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn a_relay_ahead_of_the_controller_raises_its_rev() {
+        // A controller restored from a backup is at rev 2 for relay a, which
+        // applied rev 9 on the lost timeline.
+        let c = mem_with_mesh(MESH, &[]);
+        relay(&c, "a");
+        let net = format!("{:032x}", 1);
+        manifest_upsert(&c, "a", &net).unwrap();
+        manifest_upsert(&c, "a", &format!("{:032x}", 2)).unwrap();
+        manifest_remove(&c, "a", &format!("{:032x}", 2)).unwrap();
+        assert_eq!(manifest_rev(&c, "a"), 3);
+        assert_eq!(
+            op_raise_manifest_rev(&c, "a", 3).unwrap(),
+            Raise::NotAhead,
+            "not ahead"
+        );
+        assert_eq!(op_raise_manifest_rev(&c, "a", 2).unwrap(), Raise::NotAhead);
+        assert_eq!(op_raise_manifest_rev(&c, "a", 9).unwrap(), Raise::Raised(9));
+        assert_eq!(manifest_rev(&c, "a"), 9);
+        let tag = tag_at(&c, "a", 9).expect("a fresh tag for the raised rev");
+        assert!(yip_proto::ctrl::is_rev_tag(&tag));
+        // The answer: a full snapshot at the relay's own rev.
+        let m = op_relay_manifest(&c, "a", 0).unwrap();
+        assert!(m.full_snapshot && m.removals.is_empty());
+        assert_eq!((m.rev, m.rev_tag.as_str()), (9, tag.as_str()));
+        // Its next pull, with that tag, acknowledges 9; nothing after it.
+        assert_eq!(op_acked_since(&c, "a", 9, Some(&tag)).unwrap(), 9);
+        let d = op_relay_manifest(&c, "a", 9).unwrap();
+        assert!(!d.full_snapshot && d.upserts.is_empty() && d.removals.is_empty());
+        // Later changes follow from 10.
+        assert_eq!(
+            manifest_upsert(&c, "a", &format!("{:032x}", 3)).unwrap(),
+            10
+        );
+        // Never past the ceiling (the rev must keep room to grow), and
+        // never for an unknown relay.
+        for bogus in [10 + MAX_RAISE_STEP + 1, MAX_RAISED_REV + 1, u64::MAX] {
+            assert_eq!(
+                op_raise_manifest_rev(&c, "a", bogus).unwrap(),
+                Raise::TooFar(10),
+                "{bogus}"
+            );
+        }
+        assert_eq!(manifest_rev(&c, "a"), 10);
+        // One bogus `since` never uses up the room for a later real raise.
+        assert_eq!(
+            op_raise_manifest_rev(&c, "a", 10 + MAX_RAISE_STEP).unwrap(),
+            Raise::Raised(10 + MAX_RAISE_STEP)
+        );
+        assert!(matches!(
+            op_raise_manifest_rev(&c, "nope", 5),
             Err(StoreError::NotFound(_))
         ));
     }
@@ -1762,6 +2433,58 @@ mod tests {
     }
 
     #[test]
+    fn removals_no_delta_can_need_are_pruned() {
+        let c = mem_with_mesh(MESH, &[]);
+        relay(&c, "a");
+        let gone = format!("{:032x}", 1);
+        manifest_upsert(&c, "a", &gone).unwrap();
+        manifest_remove(&c, "a", &gone).unwrap(); // rev 2
+        let removed_rows = |c: &Connection| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM relay_manifest WHERE relay_id = 'a' AND removed = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(removed_rows(&c), 1);
+        // While a delta from rev 1 (tagged) can be asked for, it stays.
+        let t1 = tag_at(&c, "a", 1).unwrap();
+        for n in 2..=REV_TAGS_KEPT + 1 {
+            manifest_upsert(&c, "a", &format!("{:032x}", 100 + n)).unwrap();
+        }
+        assert_eq!(removed_rows(&c), 1);
+        let d = op_relay_manifest(&c, "a", 1).unwrap();
+        assert_eq!(op_acked_since(&c, "a", 1, Some(&t1)).unwrap(), 1);
+        assert!(d.removals.contains(&gone), "{d:?}");
+        // Acked far past it, the old tags go, and the removal with them.
+        let top = manifest_rev(&c, "a");
+        op_ack_relay(&c, "a", top, 1).unwrap();
+        for n in 0..REV_TAGS_KEPT {
+            manifest_upsert(&c, "a", &format!("{:032x}", 1000 + n)).unwrap();
+        }
+        assert!(tag_at(&c, "a", 2).is_none());
+        assert_eq!(removed_rows(&c), 0);
+        // The prune reads only removed rows, through their index.
+        let plan: String = c
+            .query_row(
+                "EXPLAIN QUERY PLAN DELETE FROM relay_manifest
+                 WHERE relay_id = 'a' AND removed = 1
+                   AND rev <= (SELECT MIN(rev) FROM relay_rev_tags WHERE relay_id = 'a')",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("relay_manifest_removed"), "{plan}");
+        // A full snapshot never listed it anyway.
+        assert!(!op_relay_manifest(&c, "a", 0)
+            .unwrap()
+            .upserts
+            .iter()
+            .any(|e| e.network_id == gone));
+    }
+
+    #[test]
     fn a_relay_that_never_acks_keeps_a_bounded_window() {
         let c = mem_with_mesh(MESH, &[]);
         relay(&c, "a");
@@ -1804,9 +2527,11 @@ mod tests {
         op_ack_relay(&c, "a", 5, 100).unwrap();
         assert_eq!(state(&c), (5, 100, 150), "a pull during the hold keeps it");
         op_ack_relay(&c, "a", 0, 200).unwrap();
-        assert_eq!(state(&c), (5, 200, 0));
+        assert_eq!(state(&c), (5, 100, 150), "since=0 at rev 7 is not fresh");
+        op_ack_relay(&c, "a", 6, 200).unwrap();
+        assert_eq!(state(&c), (6, 200, 0));
         op_ack_relay(&c, "a", u64::MAX, 300).unwrap();
-        assert_eq!(state(&c), (7, 300, 0), "never past the manifest's rev");
+        assert_eq!(state(&c), (6, 200, 0), "past the manifest: not an ack");
         assert!(matches!(
             op_ack_relay(&c, "nope", 1, 1),
             Err(StoreError::NotFound(_))
@@ -1814,10 +2539,10 @@ mod tests {
     }
 
     #[test]
-    fn a_relay_refusing_every_manifest_still_looks_alive() {
-        // After refusing a replay a relay asks `since=0` until a full
-        // snapshot applies: each such pull keeps it fresh (and ends an
-        // expired unhealthy hold) but acknowledges nothing.
+    fn a_relay_refusing_every_manifest_goes_stale() {
+        // A relay asking `since=0` again and again (it refuses every
+        // manifest) acknowledges nothing: it is not fresh, and it cannot end
+        // its own unhealthy hold.
         let c = mem_with_mesh(MESH, &[]);
         relay(&c, "a");
         let net = format!("{:032x}", 1);
@@ -1838,11 +2563,28 @@ mod tests {
             )
             .unwrap()
         };
-        for (now, hold) in [(200, 250), (300, 0), (400, 0)] {
+        for now in [200, 300, 400] {
             op_ack_relay_report(&c, "a", 0, now, &FailureReport::default()).unwrap();
-            assert_eq!(state(&c), (1, now as i64, hold), "at {now}");
+            assert_eq!(state(&c), (1, 100, 250), "at {now}");
             assert_eq!(failures(&c, "a"), vec![(net.clone(), 1)], "at {now}");
         }
+        // An acknowledgement of a rev it was issued is fresh and ends the
+        // expired hold.
+        op_ack_relay_report(&c, "a", 2, 500, &FailureReport::default()).unwrap();
+        assert_eq!(state(&c), (2, 500, 0));
+    }
+
+    #[test]
+    fn a_relay_with_nothing_assigned_is_fresh_at_since_zero() {
+        let c = mem_with_mesh(MESH, &[]);
+        relay(&c, "a");
+        op_ack_relay(&c, "a", 0, 100).unwrap();
+        let seen: i64 = c
+            .query_row("SELECT last_seen FROM relays WHERE id = 'a'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(seen, 100, "rev 0: since=0 is up to date");
     }
 
     fn failures(c: &Connection, relay: &str) -> Vec<(String, i64)> {
@@ -1893,6 +2635,57 @@ mod tests {
         op_ack_relay_report(&c, "a", 3, 150, &report(&[&n1], false)).unwrap();
         op_ack_relay(&c, "a", 3, 160).unwrap();
         assert_eq!(failures(&c, "a"), vec![]);
+    }
+
+    #[test]
+    fn truncated_reports_drop_failures_a_whole_cycle_left_out() {
+        // #456: failures 1..4, reported two at a time. After a full cycle
+        // that no longer lists 2, it is dropped; none is dropped after the
+        // first cycle, which may have started midway.
+        let c = mem_with_mesh(MESH, &[]);
+        relay(&c, "a");
+        let n: Vec<String> = (1..=4).map(|i| format!("{i:032x}")).collect();
+        for id in &n {
+            manifest_upsert(&c, "a", id).unwrap();
+        }
+        let rev = manifest_rev(&c, "a");
+        let report = |ids: &[usize]| FailureReport {
+            ids: ids.iter().map(|i| n[i - 1].clone()).collect(),
+            truncated: true,
+        };
+        let ids = |c: &Connection| -> Vec<String> {
+            failures(c, "a").into_iter().map(|(id, _)| id).collect()
+        };
+        for window in [&[1, 2][..], &[3, 4]] {
+            op_ack_relay_report(&c, "a", rev, 100, &report(window)).unwrap();
+        }
+        assert_eq!(ids(&c), n);
+        for (i, window) in [&[1, 3][..], &[4]].iter().enumerate() {
+            op_ack_relay_report(&c, "a", rev, 100, &report(window)).unwrap();
+            assert_eq!(ids(&c), n, "window {i}: nothing dropped yet");
+        }
+        // The cycle [1, 3], [4] (complete) left 2 out.
+        op_ack_relay_report(&c, "a", rev, 100, &report(&[1, 3])).unwrap();
+        assert_eq!(ids(&c), vec![n[0].clone(), n[2].clone(), n[3].clone()]);
+        // A complete report replaces everything and resets the cycle.
+        op_ack_relay_report(
+            &c,
+            "a",
+            rev,
+            100,
+            &FailureReport {
+                ids: vec![n[3].clone()],
+                truncated: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(ids(&c), vec![n[3].clone()]);
+        let cursor: Option<String> = c
+            .query_row("SELECT report_cursor FROM relays WHERE id = 'a'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(cursor, None);
     }
 
     #[test]

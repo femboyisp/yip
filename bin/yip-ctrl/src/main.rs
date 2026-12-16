@@ -180,9 +180,11 @@ async fn main() {
                 })
                 .unwrap_or_default();
             let relay_nudge = Arc::new(tokio::sync::Notify::new());
+            let relay_clock = yip_ctrl::clock::CtrlClock::monotonic();
             if relay_key.is_some() {
                 spawn_relay_reconciler(
                     store.clone(),
+                    relay_clock.clone(),
                     timings,
                     RECONCILE_INTERVAL,
                     std::time::Duration::from_secs(timings.unhealthy_after_secs),
@@ -198,6 +200,7 @@ async fn main() {
                 relay_hub: store.relay_hub().clone(),
                 relay_nudge: relay_nudge.clone(),
                 relay_poll_hold: RELAY_LONG_POLL_TIMEOUT,
+                relay_clock,
                 relay_key,
                 store,
                 admin_token: Arc::new(admin_token),
