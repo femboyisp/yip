@@ -515,7 +515,9 @@ impl CacheSaver {
     /// [`RELAY_RESOLVE_EVERY`]. Returns a relays-only delta for the event
     /// loop when they now resolve to other addresses than it was last
     /// given; `None` when nothing is due, nothing names a host, a name does
-    /// not resolve (the last addresses stay), or nothing changed.
+    /// not resolve (the last addresses stay), nothing changed, or the list
+    /// is refused once resolved (it is then dropped from the cache for the
+    /// addresses in use).
     fn refresh_relays_at(&mut self, now: std::time::Instant) -> Option<NetmapDelta> {
         if self
             .last_resolve
@@ -535,7 +537,16 @@ impl CacheSaver {
         }
         self.last_resolve = Some(now);
         let mut d = relays_only(self.cache.rev, list);
-        let resolved = vet_relays_with(&mut d, &*self.resolve, self.own)?;
+        let Some(resolved) = vet_relays_with(&mut d, &*self.resolve, self.own) else {
+            if d.relays.is_none() {
+                // Refused once resolved (it names this node, or a relay
+                // twice): drop it for the relays in use, so it is neither
+                // resolved nor warned about again.
+                self.cache.relays = self.cache.relay_addrs.clone();
+                self.dirty = true;
+            }
+            return None;
+        };
         if self.cache.relay_addrs.as_ref() == Some(&resolved) {
             return None;
         }
@@ -574,9 +585,10 @@ impl CacheSaver {
         if d.keepalive {
             return;
         }
-        let in_use = self.cache.relay_addrs.take();
         self.cache.merge(d);
-        self.cache.relay_addrs = addrs.or(in_use);
+        if addrs.is_some() {
+            self.cache.relay_addrs = addrs;
+        }
         self.dirty = true;
         if self
             .last_save
@@ -1793,6 +1805,41 @@ mod tests {
         assert_eq!(got.relays, Some(on_b.clone()));
         assert_eq!(saver.cache.relay_addrs, Some(on_b));
         assert_eq!(saver.cache.relays, Some(to_b));
+    }
+
+    #[test]
+    fn ctrl_a_waiting_list_refused_once_resolved_is_dropped_and_logged_once() {
+        let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut saver = CacheSaver::new(
+            None,
+            Default::default(),
+            switchable(&up),
+            Some("198.51.100.20:7000".parse().unwrap()),
+        );
+        let mut d = delta(1, true);
+        d.relays = Some(vec![rep("r-a", "relay-a.example:7000")]);
+        let _ = saver.take(d);
+        let on_a = vec![rep("r-a", "198.51.100.9:7000")];
+        // A list naming this node (relay-b resolves to our own address)
+        // arrives while DNS is down: it waits.
+        up.store(false, Ordering::Relaxed);
+        let mut d = delta(2, false);
+        d.relays = Some(vec![rep("r-b", "relay-b.example:7000")]);
+        let _ = saver.take(d);
+        assert_eq!(
+            saver.cache.relays,
+            Some(vec![rep("r-b", "relay-b.example:7000")])
+        );
+        // It resolves, and is refused: dropped, the relays in use stay and
+        // become the cached list, so it is not resolved (or logged) again.
+        up.store(true, Ordering::Relaxed);
+        let t0 = std::time::Instant::now();
+        assert_eq!(saver.refresh_relays_at(t0), None);
+        assert_eq!(saver.cache.relays, Some(on_a.clone()));
+        assert_eq!(saver.cache.relay_addrs, Some(on_a));
+        assert!(saver.dirty);
+        assert_eq!(saver.refresh_relays_at(t0 + RELAY_RESOLVE_EVERY), None);
+        assert_eq!(saver.last_resolve, Some(t0), "nothing left to resolve");
     }
 
     #[test]
