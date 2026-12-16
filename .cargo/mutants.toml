@@ -392,7 +392,6 @@ exclude_re = [
     "bin/yipd/src/relay_set\\.rs:.*replace < with <= in RelaySet::push",
     # Equivalent: at most MAX_RELAYS (2) slots, so `i < 8` and `i <= 8` agree.
     "bin/yipd/src/relay_set\\.rs:.*replace < with <= in RelaySet::(due_self_lookups|pick)",
-    "bin/yipd/src/peer_manager/mod\\.rs:.*replace < with <= in PeerManager::relay_peer_pass",
     # 53. `run_cli_top` only hands `top` the control socket, stdout and a
     #     pause that sleeps and always goes on, so it returns only on a write
     #     error and no test can wait for it. `top` itself is tested (#437).

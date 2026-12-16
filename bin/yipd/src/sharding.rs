@@ -184,7 +184,6 @@ pub fn forward_peer_datagram_to_shard0(
 }
 
 use std::io;
-use std::net::ToSocketAddrs;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -695,59 +694,15 @@ fn dst_for_packet(pkt: &[u8], is_tap: bool) -> Option<Ipv6Addr> {
     }
 }
 
+/// `relay_addrs`: `config`'s relays as resolved once for every shard
+/// ([`crate::tunnel::resolve_relays`]).
 fn create_peer_manager(
     config: &Config,
     peers: &[crate::config::PeerConfig],
     shard_id: usize,
+    relay_addrs: &crate::tunnel::RelayAddrs,
 ) -> io::Result<crate::peer_manager::PeerManager> {
-    let rendezvous: Option<Box<dyn crate::rendezvous::Rendezvous>> = match &config.rendezvous {
-        None => None,
-        Some(crate::config::Rendezvous::Udp(addr)) => Some(Box::new(
-            crate::rendezvous::ConfiguredServerRendezvous::new(*addr),
-        )),
-        Some(crate::config::Rendezvous::HostUdp { host, port }) => {
-            let addr = (host.as_str(), *port)
-                .to_socket_addrs()?
-                .next()
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("rendezvous host {host}:{port} resolved to no addresses"),
-                    )
-                })?;
-            Some(Box::new(
-                crate::rendezvous::ConfiguredServerRendezvous::new(addr),
-            ))
-        }
-        Some(crate::config::Rendezvous::Tls { host, port }) => {
-            let relay_addr = (host.as_str(), *port)
-                .to_socket_addrs()?
-                .next()
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("rendezvous relay {host}:{port} resolved to no addresses"),
-                    )
-                })?;
-            Some(Box::new(crate::rendezvous::TlsRelayRendezvous::new(
-                relay_addr,
-            )))
-        }
-        Some(crate::config::Rendezvous::Reality { host, port, .. }) => {
-            let relay_addr = (host.as_str(), *port)
-                .to_socket_addrs()?
-                .next()
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("rendezvous relay {host}:{port} resolved to no addresses"),
-                    )
-                })?;
-            Some(Box::new(crate::rendezvous::TlsRelayRendezvous::new(
-                relay_addr,
-            )))
-        }
-    };
+    let rendezvous = crate::tunnel::primary_relay(config, relay_addrs);
 
     let membership = match (
         &config.cert,
@@ -777,7 +732,7 @@ fn create_peer_manager(
 
     // The secondary relay (#386, UDP only): shard 0 registers with and
     // relays through both; every shard learns both addresses.
-    let secondary = crate::tunnel::secondary_relay(config)?;
+    let secondary = crate::tunnel::secondary_relay(config, relay_addrs);
     let mut rdv_server_addrs: Vec<std::net::SocketAddr> =
         rendezvous.iter().map(|r| r.server_addr()).collect();
     rdv_server_addrs.extend(secondary.iter().map(|(_, r)| r.server_addr()));
@@ -912,6 +867,10 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
 
     // Configure all peers in all shard managers so IP routing tables are valid on all workers.
     let all_peers = config.peers.clone();
+    // Resolve the relays once, for every shard (#455): a shard resolving
+    // on its own could get another address from round-robin DNS than
+    // shard 0, which owns the relay clients.
+    let relay_addrs = crate::tunnel::resolve_relays(&config)?;
 
     struct ShutdownGuard;
     impl Drop for ShutdownGuard {
@@ -1015,6 +974,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
         let rx_channels = std::mem::take(&mut rx_matrix[shard_id]);
         let peers = all_peers.clone();
         let cfg = config.clone();
+        let relay_addrs = relay_addrs.clone();
         let mut xsk_sock = xsk_sockets.remove(0);
         let mut slab = slabs.as_mut().and_then(|s| {
             if !s.is_empty() {
@@ -1036,10 +996,10 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     );
                 }
 
-                let mut manager = create_peer_manager(&cfg, &peers, shard_id)?;
+                let mut manager = create_peer_manager(&cfg, &peers, shard_id, &relay_addrs)?;
                 manager.set_num_shards(num_shards);
                 manager.set_shard_id(shard_id);
-                manager.set_listen_port(cfg.listen.port());
+                manager.set_listen_addr(cfg.listen);
                 if shard_id == 0 {
                     let control_handle = if let Some(ref path) = cfg.control_socket {
                         Some(crate::control::ControlHandle::bind_configured(path, &cfg.control_roles)?)
@@ -2559,6 +2519,47 @@ mod tests {
         assert_ne!(base, diff_routes);
     }
 
+    /// `cfg`'s relay addresses (`ip:port` entries only: no DNS).
+    fn resolved(cfg: &crate::config::Config) -> crate::tunnel::RelayAddrs {
+        crate::tunnel::resolve_relays(cfg).expect("ip:port relays")
+    }
+
+    #[test]
+    fn every_shard_gets_the_addresses_resolved_once() {
+        let cfg = crate::config::Config::parse(
+            "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+             local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+             peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+             peer_endpoint=127.0.0.1:51820\n\
+             listen=127.0.0.1:51821\ndevice=yip0\n\
+             rendezvous=relay-a.test:51822\n\
+             rendezvous_secondary=relay-b.test:51824\n",
+        )
+        .expect("valid config");
+        // Resolved once, for every shard: no shard does its own lookup.
+        let addrs = crate::tunnel::RelayAddrs {
+            primary: Some("192.0.2.31:51822".parse().unwrap()),
+            secondary: Some("192.0.2.32:51824".parse().unwrap()),
+        };
+        let mut m0 = create_peer_manager(&cfg, &cfg.peers, 0, &addrs).expect("shard 0");
+        let m1 = create_peer_manager(&cfg, &cfg.peers, 1, &addrs).expect("shard 1");
+        let out0 = m0.tick(0).map(<[_]>::to_vec).unwrap_or_default();
+        let junk = [0xFFu8, 0, 1];
+        for relay in [addrs.primary.unwrap(), addrs.secondary.unwrap()] {
+            assert!(
+                out0.iter().any(|d| d.dst == relay),
+                "shard 0 registers with {relay}"
+            );
+            assert!(
+                should_forward_to_shard0(1, &m1, relay, &junk),
+                "the worker knows {relay}"
+            );
+        }
+        let status = m0.relay_status();
+        assert_eq!(status[0].id, "relay-a.test:51822");
+        assert_eq!(status[1].id, "relay-b.test:51824");
+    }
+
     #[test]
     fn create_peer_manager_wires_the_secondary_relay() {
         let cfg = crate::config::Config::parse(
@@ -2573,8 +2574,8 @@ mod tests {
         .expect("valid config");
         let primary: std::net::SocketAddr = "127.0.0.1:51822".parse().unwrap();
         let secondary: std::net::SocketAddr = "127.0.0.1:51824".parse().unwrap();
-        let mut m0 = create_peer_manager(&cfg, &cfg.peers, 0).expect("shard 0");
-        let mut m1 = create_peer_manager(&cfg, &cfg.peers, 1).expect("shard 1");
+        let mut m0 = create_peer_manager(&cfg, &cfg.peers, 0, &resolved(&cfg)).expect("shard 0");
+        let mut m1 = create_peer_manager(&cfg, &cfg.peers, 1, &resolved(&cfg)).expect("shard 1");
         let out0 = m0.tick(0).map(<[_]>::to_vec).unwrap_or_default();
         let out1 = m1.tick(0).map(<[_]>::to_vec).unwrap_or_default();
         for relay in [primary, secondary] {
@@ -2616,8 +2617,8 @@ mod tests {
         cfg.peer_allowed_ips
             .insert(peer_pk, vec![(std::net::Ipv4Addr::new(10, 99, 0, 2), 32)]);
 
-        let mut m0 = create_peer_manager(&cfg, &cfg.peers, 0).expect("shard 0");
-        let mut m1 = create_peer_manager(&cfg, &cfg.peers, 1).expect("shard 1");
+        let mut m0 = create_peer_manager(&cfg, &cfg.peers, 0, &resolved(&cfg)).expect("shard 0");
+        let mut m1 = create_peer_manager(&cfg, &cfg.peers, 1, &resolved(&cfg)).expect("shard 1");
         let rdv_addr: std::net::SocketAddr = "127.0.0.1:51822".parse().unwrap();
         let out0 = m0.tick(1000).unwrap_or(&[]);
         let out1 = m1.tick(1000).unwrap_or(&[]);
@@ -2655,7 +2656,8 @@ mod tests {
             .insert(peer2_pk, vec![(std::net::Ipv4Addr::new(10, 99, 0, 22), 32)]);
         cfg.peer_allowed_ips_v6
             .insert(peer2_pk, vec![("fdcd:edcb:d76f::".parse().unwrap(), 64)]);
-        let mut m2 = create_peer_manager(&cfg, &two_peers, 0).expect("2-peer shard 0");
+        let mut m2 =
+            create_peer_manager(&cfg, &two_peers, 0, &resolved(&cfg)).expect("2-peer shard 0");
         let mut pkt_to_peer2 = vec![0x45, 0x00, 0x00, 0x28];
         pkt_to_peer2.extend_from_slice(&[0u8; 12]);
         pkt_to_peer2.extend_from_slice(&[10, 99, 0, 22]);
@@ -2664,7 +2666,8 @@ mod tests {
             !m2.on_tun(&pkt_to_peer2, 1000).is_empty(),
             "IPv4 packet matching peer 1's allowed_ips must route and trigger HandshakeInit"
         );
-        let mut m2_v6 = create_peer_manager(&cfg, &two_peers, 0).expect("2-peer shard 0 v6");
+        let mut m2_v6 =
+            create_peer_manager(&cfg, &two_peers, 0, &resolved(&cfg)).expect("2-peer shard 0 v6");
         let mut pkt6_to_peer2 = vec![0u8; 40];
         pkt6_to_peer2[0] = 0x60;
         pkt6_to_peer2[24..40]
@@ -2714,8 +2717,10 @@ mod tests {
         cfg.network_id = Some(net_id);
         cfg.cert = Some(cert);
         cfg.roots = Some(roots);
-        let mut mm0 = create_peer_manager(&cfg, &cfg.peers, 0).expect("shard 0 mesh");
-        let mut mm1 = create_peer_manager(&cfg, &cfg.peers, 1).expect("shard 1 mesh");
+        let mut mm0 =
+            create_peer_manager(&cfg, &cfg.peers, 0, &resolved(&cfg)).expect("shard 0 mesh");
+        let mut mm1 =
+            create_peer_manager(&cfg, &cfg.peers, 1, &resolved(&cfg)).expect("shard 1 mesh");
         let mout0 = mm0.tick(1000).unwrap_or(&[]);
         let mout1 = mm1.tick(1000).unwrap_or(&[]);
         assert!(
@@ -2746,7 +2751,8 @@ mod tests {
         .expect("valid config");
         let ca: std::net::SocketAddr = "127.0.0.1:4443".parse().unwrap();
         for shard_id in 0..3 {
-            let m = create_peer_manager(&cfg, &cfg.peers, shard_id).expect("shard");
+            let m =
+                create_peer_manager(&cfg, &cfg.peers, shard_id, &resolved(&cfg)).expect("shard");
             assert_eq!(
                 m.default_kem(),
                 yip_crypto::PqKemAlgorithm::MlKem1024,

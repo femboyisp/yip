@@ -533,11 +533,19 @@ pub struct NetmapCache {
     pub self_ipv6: Option<String>,
     /// By public key (hex).
     pub peers: BTreeMap<String, CtrlPeer>,
-    /// The controller's latest relay list (#386), hostnames already
-    /// resolved: a restart without the controller uses it, not a
-    /// `rendezvous=` from before a move.
+    /// The controller's latest relay list (#386), as the controller sent
+    /// it (hostnames kept, #455; caches from before that hold `ip:port`
+    /// entries, which load the same): a restart without the controller
+    /// resolves and uses it, not a `rendezvous=` from before a move.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relays: Option<Vec<RelayEndpoint>>,
+    /// The relays in use (`ip:port` entries): the last list that resolved
+    /// and passed the checks, so a restart starts on them without waiting
+    /// on DNS (#455). It lags `relays` while a new list waits for DNS, and
+    /// [`Self::merge`] leaves it alone (the sync client sets it). `None`:
+    /// no list resolved yet; a cache without it loads as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_addrs: Option<Vec<RelayEndpoint>>,
 }
 
 impl NetmapCache {
@@ -607,13 +615,62 @@ impl NetmapCache {
             k => NetmapReject::Unreadable(k),
         })?;
         let json = seal.open(&file)?;
+        // The opened JSON is wiped when dropped. The map parsed from it is
+        // not: it is the node's live state, kept and used for as long as
+        // yipd runs, and it holds peers' public keys and addresses, not
+        // secrets.
         serde_json::from_slice(&json).map_err(|_| NetmapReject::BadContents)
     }
 
     /// Saves the map sealed (mode 0600, atomically).
     pub fn save(&self, path: &Path, seal: &NetmapSeal) -> io::Result<()> {
-        let json = zeroize::Zeroizing::new(serde_json::to_vec(self).map_err(io::Error::other)?);
+        let json = to_json_wiped(self)?;
         crate::peer_manager::write_private_atomic(path, &seal.seal(&json)?)
+    }
+}
+
+/// Serialises `value` as JSON into one buffer, wiped when dropped, that
+/// never reallocates (#469): `serde_json::to_vec` grows its buffer as it
+/// goes, and each buffer it outgrows is freed holding part of the
+/// plaintext. Here the JSON is first only counted, then written into a
+/// buffer allocated at exactly that size, which refuses to grow.
+fn to_json_wiped<T: Serialize>(value: &T) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    let mut len = ByteCount(0);
+    serde_json::to_writer(&mut len, value).map_err(io::Error::other)?;
+    let mut json = zeroize::Zeroizing::new(Vec::with_capacity(len.0));
+    serde_json::to_writer(FixedBuf(&mut json), value).map_err(io::Error::other)?;
+    Ok(json)
+}
+
+/// A writer that only counts the bytes written to it.
+struct ByteCount(usize);
+
+impl io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A writer that appends to a `Vec` within its capacity, and fails rather
+/// than let it reallocate.
+struct FixedBuf<'a>(&'a mut Vec<u8>);
+
+impl io::Write for FixedBuf<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.0.len() + buf.len() > self.0.capacity() {
+            return Err(io::Error::other("JSON outgrew its buffer"));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -1227,6 +1284,42 @@ mod tests {
         NetmapSeal::new(&[key; 32], mesh, node)
     }
 
+    /// The saved map's JSON is the same as `serde_json::to_vec`, written
+    /// into one buffer of exactly its size: counted first, so nothing
+    /// reallocates and leaves a copy of the plaintext behind (#469).
+    #[test]
+    fn netmap_json_is_written_into_one_exact_buffer() {
+        let map = sample_map();
+        let json = to_json_wiped(&map).unwrap();
+        let expected = serde_json::to_vec(&map).unwrap();
+        assert_eq!(*json, expected);
+        assert_eq!(json.capacity(), json.len());
+
+        let mut count = ByteCount(0);
+        serde_json::to_writer(&mut count, &map).unwrap();
+        assert_eq!(count.0, expected.len());
+        io::Write::flush(&mut count).unwrap();
+    }
+
+    /// The buffer refuses to grow: a write past its capacity fails and
+    /// leaves it as it was, while one that fills it exactly succeeds.
+    #[test]
+    fn a_fixed_buffer_never_reallocates() {
+        use std::io::Write;
+        let mut v = Vec::with_capacity(4);
+        let cap = v.capacity();
+        let ptr = v.as_ptr();
+        let mut w = FixedBuf(&mut v);
+        assert_eq!(w.write(b"ab").unwrap(), 2);
+        assert!(w.write(b"cde").is_err());
+        assert_eq!(w.write(&b"cdef"[..cap - 2]).unwrap(), cap - 2);
+        assert!(w.write(b"x").is_err());
+        w.flush().unwrap();
+        assert_eq!(&v[..2], b"ab");
+        assert_eq!(v.len(), cap);
+        assert_eq!((v.capacity(), v.as_ptr()), (cap, ptr));
+    }
+
     fn sample_map() -> NetmapCache {
         let mut m = NetmapCache::default();
         m.merge(&d(4, true, &["a", "b"], &[]));
@@ -1516,6 +1609,56 @@ mod tests {
         std::fs::write(&path, seal.seal(br#"{"rev":7,"peers":{}}"#).unwrap()).unwrap();
         let old = NetmapCache::load(&path, &seal);
         assert_eq!((old.rev, old.relays), (7, None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_new_relay_list_leaves_the_addresses_in_use() {
+        use yip_proto::ctrl::RelayEndpoint;
+        let ep = |uri: &str| RelayEndpoint {
+            id: "r".into(),
+            uri: uri.into(),
+        };
+        let mut m = NetmapCache {
+            relays: Some(vec![ep("relay.example:7000")]),
+            relay_addrs: Some(vec![ep("198.51.100.9:7000")]),
+            ..NetmapCache::default()
+        };
+        // The relays in use change only once a list resolves (the sync
+        // client records that), not when one arrives.
+        let mut next = d(3, false, &[], &[]);
+        next.relays = Some(vec![ep("other.example:7000")]);
+        m.merge(&next);
+        assert_eq!(m.relays, Some(vec![ep("other.example:7000")]));
+        assert_eq!(m.relay_addrs, Some(vec![ep("198.51.100.9:7000")]));
+        // Saved and loaded with them.
+        let dir = test_dir("netmap-relay-addrs");
+        let path = netmap_path(&dir.join("s"));
+        let seal = seal_for(7, "m1", "n1");
+        m.save(&path, &seal).unwrap();
+        assert_eq!(NetmapCache::load(&path, &seal), m);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cache_with_a_resolved_relay_list_still_loads() {
+        // Written before #455, when the list was cached resolved (sealed
+        // as #465 writes it).
+        let dir = test_dir("netmap-relays-resolved");
+        let path = netmap_path(&dir.join("s"));
+        let seal = seal_for(7, "m1", "n1");
+        let json = br#"{"rev":9,"peers":{},"relays":[{"id":"r1","uri":"198.51.100.3:7000"}]}"#;
+        std::fs::write(&path, seal.seal(json).unwrap()).unwrap();
+        let back = NetmapCache::load(&path, &seal);
+        assert_eq!(back.rev, 9);
+        assert_eq!(back.relay_addrs, None);
+        assert_eq!(
+            back.relays,
+            Some(vec![yip_proto::ctrl::RelayEndpoint {
+                id: "r1".into(),
+                uri: "198.51.100.3:7000".into(),
+            }])
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
