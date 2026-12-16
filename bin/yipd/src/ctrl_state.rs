@@ -607,13 +607,62 @@ impl NetmapCache {
             k => NetmapReject::Unreadable(k),
         })?;
         let json = seal.open(&file)?;
+        // The opened JSON is wiped when dropped. The map parsed from it is
+        // not: it is the node's live state, kept and used for as long as
+        // yipd runs, and it holds peers' public keys and addresses, not
+        // secrets.
         serde_json::from_slice(&json).map_err(|_| NetmapReject::BadContents)
     }
 
     /// Saves the map sealed (mode 0600, atomically).
     pub fn save(&self, path: &Path, seal: &NetmapSeal) -> io::Result<()> {
-        let json = zeroize::Zeroizing::new(serde_json::to_vec(self).map_err(io::Error::other)?);
+        let json = to_json_wiped(self)?;
         crate::peer_manager::write_private_atomic(path, &seal.seal(&json)?)
+    }
+}
+
+/// Serialises `value` as JSON into one buffer, wiped when dropped, that
+/// never reallocates (#469): `serde_json::to_vec` grows its buffer as it
+/// goes, and each buffer it outgrows is freed holding part of the
+/// plaintext. Here the JSON is first only counted, then written into a
+/// buffer allocated at exactly that size, which refuses to grow.
+fn to_json_wiped<T: Serialize>(value: &T) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    let mut len = ByteCount(0);
+    serde_json::to_writer(&mut len, value).map_err(io::Error::other)?;
+    let mut json = zeroize::Zeroizing::new(Vec::with_capacity(len.0));
+    serde_json::to_writer(FixedBuf(&mut json), value).map_err(io::Error::other)?;
+    Ok(json)
+}
+
+/// A writer that only counts the bytes written to it.
+struct ByteCount(usize);
+
+impl io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A writer that appends to a `Vec` within its capacity, and fails rather
+/// than let it reallocate.
+struct FixedBuf<'a>(&'a mut Vec<u8>);
+
+impl io::Write for FixedBuf<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.0.len() + buf.len() > self.0.capacity() {
+            return Err(io::Error::other("JSON outgrew its buffer"));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -1225,6 +1274,42 @@ mod tests {
 
     fn seal_for(key: u8, mesh: &str, node: &str) -> NetmapSeal {
         NetmapSeal::new(&[key; 32], mesh, node)
+    }
+
+    /// The saved map's JSON is the same as `serde_json::to_vec`, written
+    /// into one buffer of exactly its size: counted first, so nothing
+    /// reallocates and leaves a copy of the plaintext behind (#469).
+    #[test]
+    fn netmap_json_is_written_into_one_exact_buffer() {
+        let map = sample_map();
+        let json = to_json_wiped(&map).unwrap();
+        let expected = serde_json::to_vec(&map).unwrap();
+        assert_eq!(*json, expected);
+        assert_eq!(json.capacity(), json.len());
+
+        let mut count = ByteCount(0);
+        serde_json::to_writer(&mut count, &map).unwrap();
+        assert_eq!(count.0, expected.len());
+        io::Write::flush(&mut count).unwrap();
+    }
+
+    /// The buffer refuses to grow: a write past its capacity fails and
+    /// leaves it as it was, while one that fills it exactly succeeds.
+    #[test]
+    fn a_fixed_buffer_never_reallocates() {
+        use std::io::Write;
+        let mut v = Vec::with_capacity(4);
+        let cap = v.capacity();
+        let ptr = v.as_ptr();
+        let mut w = FixedBuf(&mut v);
+        assert_eq!(w.write(b"ab").unwrap(), 2);
+        assert!(w.write(b"cde").is_err());
+        assert_eq!(w.write(&b"cdef"[..cap - 2]).unwrap(), cap - 2);
+        assert!(w.write(b"x").is_err());
+        w.flush().unwrap();
+        assert_eq!(&v[..2], b"ab");
+        assert_eq!(v.len(), cap);
+        assert_eq!((v.capacity(), v.as_ptr()), (cap, ptr));
     }
 
     fn sample_map() -> NetmapCache {
