@@ -18,7 +18,7 @@ pub(super) struct RelayTrack {
     rx_slot: Option<usize>,
     /// When a relayed peer is next looked up again on every up relay (once
     /// per registration refresh, so its bits stay confirmed).
-    relookup_ms: Option<u64>,
+    pub(super) relookup_ms: Option<u64>,
     /// The relay whose answer drove punching in the current lookup round;
     /// later answers from other relays only add to `found`.
     answered_by: Option<usize>,
@@ -84,12 +84,38 @@ impl RelayTrack {
 impl PeerManager {
     /// A relayed datagram from peer `idx` opened (authenticated): the relay
     /// that delivered it holds the peer, and the peer's relayed egress
-    /// follows it.
+    /// follows it. Every authenticated relayed packet counts (#455): a
+    /// handshake, data, or an encrypted control frame (gossip and the rest),
+    /// so an idle peer that only sends control traffic keeps its found bit.
+    /// Plaintext `[Gossip]` does not: it is not tied to the peer's session,
+    /// so a relay could make one up.
     pub(super) fn note_relayed_ok(&mut self, idx: usize, now_ms: u64) {
         if let Some(slot) = self.relay_rx_pending {
+            let announces =
+                self.num_shards > 1 && self.shard_id == 0 && self.relay_via_announced_for(idx);
             let track = &mut self.peers[idx].relay_track;
             track.confirm(slot, now_ms);
+            let switched = track.rx_slot != Some(slot);
             track.rx_slot = Some(slot);
+            // Rerun the pass now, so carrying probes start and worker shards
+            // (which send through the first relay until told) hear at once,
+            // when a relay-path peer's relay is up but carried nothing (the
+            // pass would set its bit), the peer switched relays, or it awaits
+            // its worker announcement (a new session, or one after
+            // `drop_session`). At most one forced pass per 250 ms: the regular
+            // pass already bounds the delay, and a remote peer must not
+            // force one every tick. The last peer leaving a relay waits.
+            let unannounced = announces && track.via.is_none();
+            let new_carrier = self.peers[idx].relay
+                && self.relays.is_up(slot)
+                && self.relay_carrying & (1u8 << slot) == 0;
+            let limit_ok = self
+                .relay_forced_ms
+                .is_none_or(|t| now_ms >= t.saturating_add(RELAY_PEER_PASS_MS));
+            if limit_ok && (new_carrier || switched || unannounced) {
+                self.relay_forced_ms = Some(now_ms);
+                self.rerun_relay_pass();
+            }
         }
     }
 
@@ -175,7 +201,7 @@ impl PeerManager {
         let due = match self.peers[idx].relay_track.relookup_ms {
             None => {
                 self.peers[idx].relay_track.relookup_ms =
-                    Some(now_ms.saturating_add(crate::relay_set::refresh_interval_ms()));
+                    Some(now_ms.saturating_add(self.relays.refresh_interval_ms()));
                 false
             }
             Some(t) => now_ms >= t,
@@ -186,7 +212,7 @@ impl PeerManager {
         let dgs = self.lookup_on_up_relays(idx);
         self.tick_egress.extend(dgs);
         self.peers[idx].relay_track.relookup_ms =
-            Some(now_ms.saturating_add(crate::relay_set::refresh_interval_ms()));
+            Some(now_ms.saturating_add(self.relays.refresh_interval_ms()));
     }
 
     /// Demux a datagram that arrived from the relay at `src`: parse it into
@@ -855,7 +881,7 @@ impl PeerManager {
         if !matches!(self.peers[idx].state, PeerSessionState::Established(_)) {
             return DispatchOut::None;
         }
-        self.process_encrypted_control(idx, payload, now_ms)
+        self.process_encrypted_control(idx, payload, now_ms, true)
     }
 
     /// Relay-path counterpart of `on_gossip`: handle an inbound relayed `[Gossip]`
@@ -2455,18 +2481,23 @@ mod tests {
     fn relookups_wait_for_their_time_then_reschedule() {
         let local = generate_keypair();
         let (mut pm, _a, _b) = pm_with_two_mock_rdvs(&local, &[peer_cfg(0x42, "10.0.0.42:1000")]);
+        // The relays' injected RNG draws the jitter: the shortest, then
+        // the longest refresh.
+        let mut draws = [0u64, 8_000].into_iter().cycle();
+        pm.relays
+            .set_rng(Box::new(move || draws.next().unwrap_or(0)));
         pm.tick_egress.clear();
-        pm.maybe_relookup(0, 0);
+        pm.maybe_relookup(0, 100);
         assert!(pm.tick_egress.is_empty(), "the first call only schedules");
         let due = pm.peers[0].relay_track.relookup_ms.expect("scheduled");
-        assert!((16_000..=24_000).contains(&due), "{due}");
+        assert_eq!(due, 16_100);
         pm.maybe_relookup(0, due - 1);
         assert!(pm.tick_egress.is_empty(), "not yet");
         pm.maybe_relookup(0, due);
         let dsts: Vec<SocketAddr> = pm.tick_egress.iter().map(|d| d.dst).collect();
         assert_eq!(dsts, vec![mock_server(), mock_server2()]);
         let next = pm.peers[0].relay_track.relookup_ms.expect("rescheduled");
-        assert!((due + 16_000..=due + 24_000).contains(&next), "{next}");
+        assert_eq!(next, due + 24_000);
     }
 
     /// An established relayed peer found on both relays of a two-relay node.

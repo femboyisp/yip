@@ -533,11 +533,19 @@ pub struct NetmapCache {
     pub self_ipv6: Option<String>,
     /// By public key (hex).
     pub peers: BTreeMap<String, CtrlPeer>,
-    /// The controller's latest relay list (#386), hostnames already
-    /// resolved: a restart without the controller uses it, not a
-    /// `rendezvous=` from before a move.
+    /// The controller's latest relay list (#386), as the controller sent
+    /// it (hostnames kept, #455; caches from before that hold `ip:port`
+    /// entries, which load the same): a restart without the controller
+    /// resolves and uses it, not a `rendezvous=` from before a move.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relays: Option<Vec<RelayEndpoint>>,
+    /// The relays in use (`ip:port` entries): the last list that resolved
+    /// and passed the checks, so a restart starts on them without waiting
+    /// on DNS (#455). It lags `relays` while a new list waits for DNS, and
+    /// [`Self::merge`] leaves it alone (the sync client sets it). `None`:
+    /// no list resolved yet; a cache without it loads as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_addrs: Option<Vec<RelayEndpoint>>,
 }
 
 impl NetmapCache {
@@ -1601,6 +1609,56 @@ mod tests {
         std::fs::write(&path, seal.seal(br#"{"rev":7,"peers":{}}"#).unwrap()).unwrap();
         let old = NetmapCache::load(&path, &seal);
         assert_eq!((old.rev, old.relays), (7, None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_new_relay_list_leaves_the_addresses_in_use() {
+        use yip_proto::ctrl::RelayEndpoint;
+        let ep = |uri: &str| RelayEndpoint {
+            id: "r".into(),
+            uri: uri.into(),
+        };
+        let mut m = NetmapCache {
+            relays: Some(vec![ep("relay.example:7000")]),
+            relay_addrs: Some(vec![ep("198.51.100.9:7000")]),
+            ..NetmapCache::default()
+        };
+        // The relays in use change only once a list resolves (the sync
+        // client records that), not when one arrives.
+        let mut next = d(3, false, &[], &[]);
+        next.relays = Some(vec![ep("other.example:7000")]);
+        m.merge(&next);
+        assert_eq!(m.relays, Some(vec![ep("other.example:7000")]));
+        assert_eq!(m.relay_addrs, Some(vec![ep("198.51.100.9:7000")]));
+        // Saved and loaded with them.
+        let dir = test_dir("netmap-relay-addrs");
+        let path = netmap_path(&dir.join("s"));
+        let seal = seal_for(7, "m1", "n1");
+        m.save(&path, &seal).unwrap();
+        assert_eq!(NetmapCache::load(&path, &seal), m);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cache_with_a_resolved_relay_list_still_loads() {
+        // Written before #455, when the list was cached resolved (sealed
+        // as #465 writes it).
+        let dir = test_dir("netmap-relays-resolved");
+        let path = netmap_path(&dir.join("s"));
+        let seal = seal_for(7, "m1", "n1");
+        let json = br#"{"rev":9,"peers":{},"relays":[{"id":"r1","uri":"198.51.100.3:7000"}]}"#;
+        std::fs::write(&path, seal.seal(json).unwrap()).unwrap();
+        let back = NetmapCache::load(&path, &seal);
+        assert_eq!(back.rev, 9);
+        assert_eq!(back.relay_addrs, None);
+        assert_eq!(
+            back.relays,
+            Some(vec![yip_proto::ctrl::RelayEndpoint {
+                id: "r1".into(),
+                uri: "198.51.100.3:7000".into(),
+            }])
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
