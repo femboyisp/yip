@@ -129,35 +129,86 @@ pub(crate) fn relay_id(r: &crate::config::Rendezvous) -> String {
     }
 }
 
-/// The `rendezvous_secondary` relay client (#386), with its id (the config
-/// value, [`relay_id`]), or `None` if none is configured. UDP entries only
-/// (config load rejects anything else); a `host:port` is resolved here, like
-/// `rendezvous=`.
+/// The addresses `rendezvous=` and `rendezvous_secondary=` resolve to
+/// (#455). Resolved once at start ([`resolve_relays`]) and handed to every
+/// shard, so round-robin DNS cannot give two shards different relays.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RelayAddrs {
+    pub primary: Option<std::net::SocketAddr>,
+    pub secondary: Option<std::net::SocketAddr>,
+}
+
+/// [`resolve_relays_with`] over the system resolver (its first address).
+pub(crate) fn resolve_relays(config: &Config) -> io::Result<RelayAddrs> {
+    resolve_relays_with(config, &|host: &str, port: u16| {
+        Ok((host, port).to_socket_addrs()?.next())
+    })
+}
+
+/// Resolve `config`'s relays, each `host:port` once with `resolve` (`None`:
+/// no address, an error). `ip:port` entries need no lookup.
+pub(crate) fn resolve_relays_with(
+    config: &Config,
+    resolve: &dyn Fn(&str, u16) -> io::Result<Option<std::net::SocketAddr>>,
+) -> io::Result<RelayAddrs> {
+    use crate::config::Rendezvous;
+    let lookup = |what: &str, host: &str, port: u16| -> io::Result<std::net::SocketAddr> {
+        resolve(host, port)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{what} {host}:{port} resolved to no addresses"),
+            )
+        })
+    };
+    let primary = match &config.rendezvous {
+        None => None,
+        Some(Rendezvous::Udp(addr)) => Some(*addr),
+        Some(Rendezvous::HostUdp { host, port }) => Some(lookup("rendezvous host", host, *port)?),
+        Some(Rendezvous::Tls { host, port } | Rendezvous::Reality { host, port, .. }) => {
+            Some(lookup("rendezvous relay", host, *port)?)
+        }
+    };
+    // The secondary is UDP only (config load rejects anything else).
+    let secondary = match &config.rendezvous_secondary {
+        Some(Rendezvous::Udp(addr)) => Some(*addr),
+        Some(Rendezvous::HostUdp { host, port }) => {
+            Some(lookup("rendezvous_secondary host", host, *port)?)
+        }
+        _ => None,
+    };
+    Ok(RelayAddrs { primary, secondary })
+}
+
+/// The `rendezvous=` relay client at its resolved address, or `None` if
+/// none is configured: a UDP client, or a TLS/REALITY relay-dial one.
+pub(crate) fn primary_relay(
+    config: &Config,
+    addrs: &RelayAddrs,
+) -> Option<Box<dyn crate::rendezvous::Rendezvous>> {
+    let addr = addrs.primary?;
+    match config.rendezvous.as_ref()? {
+        crate::config::Rendezvous::Udp(_) | crate::config::Rendezvous::HostUdp { .. } => Some(
+            Box::new(crate::rendezvous::ConfiguredServerRendezvous::new(addr)),
+        ),
+        crate::config::Rendezvous::Tls { .. } | crate::config::Rendezvous::Reality { .. } => {
+            Some(Box::new(crate::rendezvous::TlsRelayRendezvous::new(addr)))
+        }
+    }
+}
+
+/// The `rendezvous_secondary` relay client (#386) at its resolved address,
+/// with its id (the config value, [`relay_id`]), or `None` if none is
+/// configured.
 pub(crate) fn secondary_relay(
     config: &Config,
-) -> io::Result<Option<(String, Box<dyn crate::rendezvous::Rendezvous>)>> {
-    let Some(secondary) = &config.rendezvous_secondary else {
-        return Ok(None);
-    };
-    let addr = match secondary {
-        crate::config::Rendezvous::Tls { .. } | crate::config::Rendezvous::Reality { .. } => {
-            return Ok(None)
-        }
-        crate::config::Rendezvous::Udp(addr) => *addr,
-        crate::config::Rendezvous::HostUdp { host, port } => (host.as_str(), *port)
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("rendezvous_secondary host {host}:{port} resolved to no addresses"),
-                )
-            })?,
-    };
-    Ok(Some((
+    addrs: &RelayAddrs,
+) -> Option<(String, Box<dyn crate::rendezvous::Rendezvous>)> {
+    let addr = addrs.secondary?;
+    let secondary = config.rendezvous_secondary.as_ref()?;
+    Some((
         relay_id(secondary),
         Box::new(crate::rendezvous::ConfiguredServerRendezvous::new(addr)),
-    )))
+    ))
 }
 
 /// Run the tunnel event loop over `config`'s TUN/TAP device and selected
@@ -233,79 +284,38 @@ pub fn run(config: Config) -> io::Result<()> {
         std::net::SocketAddr,
     );
     let mut relay_reality: Option<RelayRealityParams> = None;
-    let rendezvous: Option<Box<dyn crate::rendezvous::Rendezvous>> = match &config.rendezvous {
-        None => None,
-        Some(crate::config::Rendezvous::Udp(addr)) => Some(Box::new(
-            crate::rendezvous::ConfiguredServerRendezvous::new(*addr),
-        )
-            as Box<dyn crate::rendezvous::Rendezvous>),
-        Some(crate::config::Rendezvous::HostUdp { host, port }) => {
-            let addr = (host.as_str(), *port)
-                .to_socket_addrs()?
-                .next()
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("rendezvous host {host}:{port} resolved to no addresses"),
-                    )
-                })?;
-            Some(
-                Box::new(crate::rendezvous::ConfiguredServerRendezvous::new(addr))
-                    as Box<dyn crate::rendezvous::Rendezvous>,
-            )
+    let relay_addrs = resolve_relays(&config)?;
+    if let Some(relay_addr) = relay_addrs.primary {
+        match &config.rendezvous {
+            Some(crate::config::Rendezvous::Tls { host, port }) => {
+                relay_tls = Some((host.clone(), *port, relay_addr));
+            }
+            // `Rendezvous::Reality` (REALITY.4a, rendezvous=reality://...):
+            // the `Tls` shape plus the pinned relay pubkey/short_id and the
+            // borrowed SNI, for `relay_client::spawn_reality` below.
+            Some(crate::config::Rendezvous::Reality {
+                host,
+                port,
+                pubkey,
+                short_id,
+                sni,
+                verify,
+            }) => {
+                relay_reality = Some((
+                    host.clone(),
+                    *port,
+                    *pubkey,
+                    *short_id,
+                    sni.clone(),
+                    *verify,
+                    relay_addr,
+                ));
+            }
+            Some(crate::config::Rendezvous::Udp(_) | crate::config::Rendezvous::HostUdp { .. })
+            | None => {}
         }
-        Some(crate::config::Rendezvous::Tls { host, port }) => {
-            let relay_addr = (host.as_str(), *port)
-                .to_socket_addrs()?
-                .next()
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("rendezvous relay {host}:{port} resolved to no addresses"),
-                    )
-                })?;
-            relay_tls = Some((host.clone(), *port, relay_addr));
-            Some(
-                Box::new(crate::rendezvous::TlsRelayRendezvous::new(relay_addr))
-                    as Box<dyn crate::rendezvous::Rendezvous>,
-            )
-        }
-        // `Rendezvous::Reality` (REALITY.4a, rendezvous=reality://...): same
-        // shape as the `Tls` arm above, plus the pinned relay pubkey/short_id
-        // and the borrowed SNI, all carried forward in `relay_reality` for
-        // `relay_client::spawn_reality` below.
-        Some(crate::config::Rendezvous::Reality {
-            host,
-            port,
-            pubkey,
-            short_id,
-            sni,
-            verify,
-        }) => {
-            let relay_addr = (host.as_str(), *port)
-                .to_socket_addrs()?
-                .next()
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("rendezvous relay {host}:{port} resolved to no addresses"),
-                    )
-                })?;
-            relay_reality = Some((
-                host.clone(),
-                *port,
-                *pubkey,
-                *short_id,
-                sni.clone(),
-                *verify,
-                relay_addr,
-            ));
-            Some(
-                Box::new(crate::rendezvous::TlsRelayRendezvous::new(relay_addr))
-                    as Box<dyn crate::rendezvous::Rendezvous>,
-            )
-        }
-    };
+    }
+    let rendezvous = primary_relay(&config, &relay_addrs);
     // Build the mesh membership directory (2c) only when the full mesh config is
     // present (a trusted CA set, our cert, the signed root set, our record-
     // signing key, and the network id). Absent any of these, membership is
@@ -348,7 +358,7 @@ pub fn run(config: Config) -> io::Result<()> {
     if let Some(primary) = &config.rendezvous {
         manager.set_primary_relay_id(relay_id(primary));
     }
-    if let Some((id, rdv)) = secondary_relay(&config)? {
+    if let Some((id, rdv)) = secondary_relay(&config, &relay_addrs) {
         manager.add_relay(id, rdv);
     }
     manager.set_configured_secondary(config.rendezvous_secondary.clone());
@@ -682,6 +692,7 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
                 crate::ctrl_client::Advertise {
                     endpoint: config.control_endpoint.clone(),
                     listen_port: Some(config.listen.port()),
+                    listen_addr: Some(config.listen),
                 },
                 netmap,
             ) {
@@ -690,7 +701,7 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
             }
         }
     }
-    manager.set_listen_port(config.listen.port());
+    manager.set_listen_addr(config.listen);
     manager.set_config_path(config.config_path.clone());
     if let Some(mtu) = config.mtu {
         manager.set_mtu(mtu);
@@ -913,6 +924,117 @@ pub(crate) fn assign_mesh_ipv4(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A resolver that answers each lookup with a new address (round-robin
+    /// DNS at its worst) and logs the names it was asked for.
+    fn rotating(
+        log: &std::cell::RefCell<Vec<String>>,
+    ) -> impl Fn(&str, u16) -> io::Result<Option<std::net::SocketAddr>> + '_ {
+        move |host: &str, port: u16| {
+            let mut l = log.borrow_mut();
+            l.push(format!("{host}:{port}"));
+            let n = u8::try_from(l.len()).unwrap();
+            Ok((host != "nx.test").then(|| std::net::SocketAddr::from(([192, 0, 2, n], port))))
+        }
+    }
+
+    fn cfg_with(lines: &str) -> Config {
+        Config::parse(&format!(
+            "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+             local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+             peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+             peer_endpoint=127.0.0.1:51820\n\
+             listen=127.0.0.1:51821\ndevice=yip0\n{lines}"
+        ))
+        .expect("valid config")
+    }
+
+    #[test]
+    fn relay_hosts_are_resolved_once_each() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let cfg =
+            cfg_with("rendezvous=relay-a.test:7000\nrendezvous_secondary=relay-b.test:7001\n");
+        let got = resolve_relays_with(&cfg, &rotating(&log)).unwrap();
+        assert_eq!(
+            got,
+            RelayAddrs {
+                primary: Some("192.0.2.1:7000".parse().unwrap()),
+                secondary: Some("192.0.2.2:7001".parse().unwrap()),
+            }
+        );
+        assert_eq!(
+            *log.borrow(),
+            vec!["relay-a.test:7000", "relay-b.test:7001"]
+        );
+
+        // `ip:port` entries need no lookup.
+        let log = std::cell::RefCell::new(Vec::new());
+        let cfg =
+            cfg_with("rendezvous=198.51.100.1:7000\nrendezvous_secondary=198.51.100.2:7000\n");
+        let got = resolve_relays_with(&cfg, &rotating(&log)).unwrap();
+        assert_eq!(got.primary, Some("198.51.100.1:7000".parse().unwrap()));
+        assert_eq!(got.secondary, Some("198.51.100.2:7000".parse().unwrap()));
+        assert!(log.borrow().is_empty());
+
+        // No relay: nothing.
+        let got = resolve_relays_with(&cfg_with(""), &rotating(&log)).unwrap();
+        assert_eq!(got, RelayAddrs::default());
+
+        // A TLS relay resolves its host too.
+        let log = std::cell::RefCell::new(Vec::new());
+        let cfg = cfg_with(&format!(
+            "rendezvous=tls://relay.test:443\nobf_psk={}\n",
+            "ab".repeat(32)
+        ));
+        let got = resolve_relays_with(&cfg, &rotating(&log)).unwrap();
+        assert_eq!(got.primary, Some("192.0.2.1:443".parse().unwrap()));
+        assert_eq!(got.secondary, None);
+    }
+
+    #[test]
+    fn a_relay_host_that_resolves_to_nothing_is_an_error() {
+        let log = std::cell::RefCell::new(Vec::new());
+        for (lines, want) in [
+            ("rendezvous=nx.test:7000\n", "rendezvous host nx.test:7000"),
+            (
+                "rendezvous=tls://nx.test:443\n\
+                 obf_psk=abababababababababababababababababababababababababababababababab\n",
+                "rendezvous relay nx.test:443",
+            ),
+            (
+                "rendezvous=198.51.100.1:7000\nrendezvous_secondary=nx.test:7000\n",
+                "rendezvous_secondary host nx.test:7000",
+            ),
+        ] {
+            let err = resolve_relays_with(&cfg_with(lines), &rotating(&log)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+            assert!(err.to_string().contains(want), "{err}");
+        }
+        // A resolver error is passed on as it is.
+        let failing = |_: &str, _: u16| -> io::Result<Option<std::net::SocketAddr>> {
+            Err(io::Error::other("dns down"))
+        };
+        let err =
+            resolve_relays_with(&cfg_with("rendezvous=relay-a.test:7000\n"), &failing).unwrap_err();
+        assert_eq!(err.to_string(), "dns down");
+    }
+
+    #[test]
+    fn the_relay_clients_use_the_resolved_addresses() {
+        let cfg =
+            cfg_with("rendezvous=relay-a.test:7000\nrendezvous_secondary=relay-b.test:7001\n");
+        let addrs = RelayAddrs {
+            primary: Some("192.0.2.7:7000".parse().unwrap()),
+            secondary: Some("192.0.2.8:7001".parse().unwrap()),
+        };
+        let primary = primary_relay(&cfg, &addrs).expect("primary");
+        assert_eq!(primary.server_addr(), addrs.primary.unwrap());
+        let (id, secondary) = secondary_relay(&cfg, &addrs).expect("secondary");
+        assert_eq!(id, "relay-b.test:7001");
+        assert_eq!(secondary.server_addr(), addrs.secondary.unwrap());
+        assert!(primary_relay(&cfg_with(""), &RelayAddrs::default()).is_none());
+        assert!(secondary_relay(&cfg_with(""), &RelayAddrs::default()).is_none());
+    }
 
     #[test]
     fn relay_ids_are_the_config_form() {

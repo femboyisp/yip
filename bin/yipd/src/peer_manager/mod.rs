@@ -114,6 +114,15 @@ const HANDSHAKE_RETRY_MS: u64 = 1_000;
 /// ticked at most this often, instead of on every event-loop pass. Its timers
 /// (keepalive, rekey schedule, MTU probes) run on second-scale deadlines.
 const IDLE_PEER_TICK_MS: u64 = 1_000;
+/// How often the relay peer pass ([`PeerManager::relay_carrying_mask`] and
+/// [`PeerManager::announce_relay_vias`]) walks every peer (#455). `tick`
+/// runs every 10-50 ms; the pass needs far less: found bits live for
+/// `REG_TTL_MS` (60 s), carrying probes are 4-5 s apart and self-lookup
+/// timeouts at least 1.5 s, so a mask up to 250 ms old changes no probe
+/// meaningfully, and a worker shard learns a changed relay within 250 ms
+/// (the dead relay it replaces was already 4.5-11 s in going down). At
+/// 5,000 peers this is 4 walks a second instead of up to 100.
+pub(crate) const RELAY_PEER_PASS_MS: u64 = 250;
 /// After a session is established or dropped, the cached peer stats are
 /// rebuilt at most this soon (building them visits every peer).
 const PEER_STATS_DIRTY_MS: u64 = 100;
@@ -502,6 +511,14 @@ pub struct PeerManager {
     /// The relay slot delivering the `Relayed` datagram being handled; the
     /// relayed handlers credit it (`note_relayed_ok`) once the payload opens.
     relay_rx_pending: Option<usize>,
+    /// The relays carrying relayed traffic for us (bit `i` = slot `i`), as
+    /// of the last relay peer pass.
+    pub(super) relay_carrying: u8,
+    /// When the relay peer pass last ran; `None` = due at once.
+    relay_pass_ms: Option<u64>,
+    /// When a relayed delivery last forced the pass (`note_relayed_ok`);
+    /// relay switches force at most one per [`RELAY_PEER_PASS_MS`].
+    relay_forced_ms: Option<u64>,
     /// The last controller relay list refused (#386), so each bad list is
     /// warned about once.
     pub(super) relay_list_refused: Option<Vec<yip_proto::ctrl::RelayEndpoint>>,
@@ -640,6 +657,10 @@ pub struct PeerManager {
     /// Loop start time for uptime reporting.
     start_time: std::time::Instant,
     listen_port: u16,
+    /// The IP the data-plane socket listens on (unspecified: every
+    /// address, or not yet known); with `listen_port`, the address
+    /// controller relay lists may not name (#455).
+    listen_ip: std::net::IpAddr,
     /// Optional online Threshold CA coordinator address for automated 70% TTL certificate rotation.
     pub threshold_ca_server: Option<SocketAddr>,
     /// Monotonic timestamp in milliseconds of the last certificate renewal check.
@@ -867,6 +888,9 @@ impl PeerManager {
             lookup_refused_at: None,
             rdv_server_addrs: rendezvous.iter().map(|r| r.server_addr()).collect(),
             relay_rx_pending: None,
+            relay_carrying: 0,
+            relay_pass_ms: None,
+            relay_forced_ms: None,
             relay_list_refused: None,
             relay_list_relay_only_logged: false,
             relay_list_no_ca_logged: false,
@@ -920,6 +944,7 @@ impl PeerManager {
             device_name: "yip0".into(),
             start_time: std::time::Instant::now(),
             listen_port: 443,
+            listen_ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
             threshold_ca_server: None,
             last_cert_check_ms: 0,
             cert_renewal: cert_renewal::CertRenewal::default(),
@@ -1133,24 +1158,19 @@ impl PeerManager {
     }
 
     /// Swap in a new relay list (#386, for the controller's lists). Relays
-    /// whose id and address are unchanged keep their timers and liveness
-    /// ([`RelaySet::replace`]); a slot index can shift, so each peer's
-    /// per-slot relay state (found bits, their ages, the relay it was last
-    /// heard through) is remapped by relay id and address, and state for a
-    /// relay that left (or moved) is dropped. The carrying mask is
-    /// recomputed every tick and needs no remap; shard 0 announces any
-    /// changed relay pick to worker shards on its next tick.
+    /// whose address is unchanged keep their timers and liveness
+    /// ([`RelaySet::replace`]), under their new ids; a slot index can shift,
+    /// so each peer's per-slot relay state (found bits, their ages, the
+    /// relay it was last heard through) is remapped by relay address, and
+    /// state for a relay that left (or moved) is dropped. The carrying mask is not
+    /// remapped: the relay peer pass recomputes it on the next tick, and
+    /// shard 0 announces any changed relay pick to worker shards then.
     pub fn replace_relays(&mut self, next: Vec<(String, Box<dyn Rendezvous>)>) {
-        let old: Vec<(String, SocketAddr)> = self
-            .relays
-            .status(0)
-            .into_iter()
-            .map(|s| (s.id, s.addr))
-            .collect();
-        let new_keys: Vec<(String, SocketAddr)> = next
+        let old = self.relays.addrs();
+        let new_keys: Vec<SocketAddr> = next
             .iter()
             .take(crate::relay_set::MAX_RELAYS)
-            .map(|(id, r)| (id.clone(), r.server_addr()))
+            .map(|(_, r)| r.server_addr())
             .collect();
         let moved: Vec<Option<usize>> = old
             .iter()
@@ -1158,6 +1178,8 @@ impl PeerManager {
             .collect();
         self.relays.replace(next);
         self.rdv_server_addrs = self.relays.addrs();
+        // Slot indices may have shifted: rerun the relay peer pass at once.
+        self.relay_pass_ms = None;
         let announce = self.num_shards > 1 && self.shard_id == 0;
         if announce {
             // Worker shards learn the new addresses (so a new relay's
@@ -1183,9 +1205,9 @@ impl PeerManager {
     /// stay and the list is warned about once. A relay-only node
     /// (`rendezvous=tls://` or `reality://`) and a node without CA keys
     /// (controllers assign relays only in CA meshes) ignore controller lists,
-    /// logged once. An entry at the address of a current relay keeps that
-    /// relay's id (e.g. a configured `host:port`), hence its state; a new one
-    /// is named by its `ip:port`. When the node had no relay, peers not yet
+    /// logged once. Relays are named by the controller's relay ids (#455);
+    /// an entry at the address of a current relay keeps that relay's state.
+    /// When the node had no relay, peers not yet
     /// connecting (idle, or with a failed path search) start over, so they
     /// punch and relay instead of staying failed.
     pub fn set_relay_list(&mut self, list: &[yip_proto::ctrl::RelayEndpoint], now_ms: u64) {
@@ -1208,8 +1230,8 @@ impl PeerManager {
             }
             return;
         }
-        let own_port = (self.listen_port != 0).then_some(self.listen_port);
-        let mut next = match crate::relay_set::check_relay_list(list, own_port) {
+        let own = SocketAddr::new(self.listen_ip, self.listen_port);
+        let next = match crate::relay_set::check_relay_list(list, Some(own)) {
             Ok(next) => next,
             Err(why) => {
                 if self.relay_list_refused.as_deref() != Some(list) {
@@ -1226,11 +1248,6 @@ impl PeerManager {
             .into_iter()
             .map(|s| (s.id, s.addr))
             .collect();
-        for (id, addr) in &mut next {
-            if let Some((cur_id, _)) = current.iter().find(|(_, a)| a == addr) {
-                id.clone_from(cur_id);
-            }
-        }
         if current == next {
             return;
         }
@@ -1277,11 +1294,20 @@ impl PeerManager {
     }
 
     /// Shard 0: a worker queue dropped the `ShardMsg::RelayVia` for
-    /// `peer_pk`, so forget the announcement; the next tick makes it again.
+    /// `peer_pk`, so forget the announcement and rerun the relay peer pass
+    /// on the next tick, which makes it again.
     pub fn relay_via_lost(&mut self, peer_pk: &[u8; 32]) {
         if let Some(idx) = self.index_of_pubkey(peer_pk) {
             self.peers[idx].relay_track.via = None;
+            self.rerun_relay_pass();
         }
+    }
+
+    /// Run the relay peer pass on the next tick rather than up to
+    /// [`RELAY_PEER_PASS_MS`] later: a peer's relay, or whether it has a
+    /// session to announce, changed, and worker shards should hear at once.
+    pub(super) fn rerun_relay_pass(&mut self) {
+        self.relay_pass_ms = None;
     }
 
     /// Record whether the config pins CA keys (`ca_public`), on every shard:
@@ -2048,6 +2074,13 @@ impl PeerManager {
     /// Set the active UDP listen port.
     pub fn set_listen_port(&mut self, port: u16) {
         self.listen_port = port;
+    }
+
+    /// The data-plane listen address: its port ([`Self::set_listen_port`])
+    /// and its IP, which controller relay lists may not name.
+    pub fn set_listen_addr(&mut self, addr: SocketAddr) {
+        self.listen_port = addr.port();
+        self.listen_ip = addr.ip();
     }
 
     /// Set the path to the daemon configuration file.
@@ -4473,7 +4506,9 @@ impl PeerManager {
     /// with each relay whose jittered (16–24 s) timer is due, then send the
     /// self-lookups [`RelaySet::due_self_lookups`] names. The bounds there
     /// (down within 30 s idle, 11 s carrying) assume this runs at least every
-    /// ~500 ms; `tick` runs every 10–50 ms.
+    /// ~500 ms; `tick` runs every 10–50 ms. The relay peer pass over every
+    /// peer runs only every [`RELAY_PEER_PASS_MS`]; the self-lookups in
+    /// between use the carrying mask it last computed.
     fn tick_relays(&mut self, now_ms: u64) {
         let node = self.local_node_id;
         let due = self.relays.due_registrations(now_ms);
@@ -4507,53 +4542,69 @@ impl PeerManager {
         if self.relay_only {
             return;
         }
-        let carrying = self.relay_peer_pass(now_ms);
-        for i in self.relays.due_self_lookups(now_ms, carrying) {
+        if self
+            .relay_pass_ms
+            .is_none_or(|t| now_ms >= t.saturating_add(RELAY_PEER_PASS_MS))
+        {
+            self.relay_pass_ms = Some(now_ms);
+            self.relay_carrying = self.relay_carrying_mask(now_ms);
+            self.announce_relay_vias();
+        }
+        for i in self.relays.due_self_lookups(now_ms, self.relay_carrying) {
             if let Some(r) = self.relays.get(i) {
                 self.tick_egress.push(r.lookup(node));
             }
         }
     }
 
-    /// The per-tick pass over peers' relay state: ages out found bits and
-    /// returns the
-    /// relays that carry relayed traffic for us (bit `i` = slot `i`: those
-    /// `relay_wrap` uses for a relay-reached peer). Shard 0 of a sharded node
-    /// also announces each established relayed peer's changed relay to the
-    /// worker shards (`ShardMsg::RelayVia`), which send most of its data.
-    fn relay_peer_pass(&mut self, now_ms: u64) -> u8 {
-        let announce = self.num_shards > 1 && self.shard_id == 0;
-        // Only shard 0 of a sharded node announces; skip the allocation
-        // otherwise (this runs every tick).
-        let addrs = if announce {
-            self.relays.addrs()
-        } else {
-            Vec::new()
-        };
+    /// Ages out every peer's relay found bits and returns the relays that
+    /// carry relayed traffic for us (bit `i` = slot `i`: those `relay_wrap`
+    /// uses for a relay-reached peer). Announces nothing
+    /// ([`PeerManager::announce_relay_vias`] does).
+    pub(super) fn relay_carrying_mask(&mut self, now_ms: u64) -> u8 {
         let mut carrying = 0u8;
         for i in 0..self.peers.len() {
             self.peers[i].relay_track.age(now_ms);
             if !self.peers[i].relay {
                 continue;
             }
-            let established = matches!(self.peers[i].state, PeerSessionState::Established(_));
-            let slot = self.relay_slot(i).unwrap_or(0);
-            if slot < 8 {
-                carrying |= 1 << slot;
-            }
-            let addr = addrs.get(slot).copied();
-            let p = &mut self.peers[i];
-            if announce && established && addr.is_some() && p.relay_track.via != addr {
-                p.relay_track.via = addr;
-                if let Some(addr) = addr {
-                    self.shard_msgs.push(crate::sharding::ShardMsg::RelayVia {
-                        peer_pk: p.pubkey,
-                        addr,
-                    });
-                }
-            }
+            // `relay_slot` names a slot of the set: below `MAX_RELAYS` (2).
+            carrying |= 1u8 << self.relay_slot(i).unwrap_or(0);
         }
         carrying
+    }
+
+    /// Whether [`Self::announce_relay_vias`] announces peer `idx`'s relay:
+    /// it is on the relay path and has a session.
+    pub(super) fn relay_via_announced_for(&self, idx: usize) -> bool {
+        self.peers[idx].relay && matches!(self.peers[idx].state, PeerSessionState::Established(_))
+    }
+
+    /// Shard 0 of a sharded node: tell the worker shards, which send most
+    /// of a peer's data, each established relayed peer's relay when it
+    /// changed since the last announcement (`ShardMsg::RelayVia`). Does
+    /// nothing elsewhere.
+    pub(super) fn announce_relay_vias(&mut self) {
+        if self.num_shards <= 1 || self.shard_id != 0 {
+            return;
+        }
+        let addrs = self.relays.addrs();
+        for i in 0..self.peers.len() {
+            if !self.relay_via_announced_for(i) {
+                continue;
+            }
+            let Some(addr) = addrs.get(self.relay_slot(i).unwrap_or(0)).copied() else {
+                continue;
+            };
+            let p = &mut self.peers[i];
+            if p.relay_track.via != Some(addr) {
+                p.relay_track.via = Some(addr);
+                self.shard_msgs.push(crate::sharding::ShardMsg::RelayVia {
+                    peer_pk: p.pubkey,
+                    addr,
+                });
+            }
+        }
     }
 
     /// Whether peer `i` must be ticked on this pass. Everything but an idle

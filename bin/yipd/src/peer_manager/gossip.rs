@@ -42,12 +42,15 @@ impl PeerManager {
     /// against `ctrl_codec` and anti-replay sliding window `ctrl_replay`, validates that the
     /// inner payload type is `INNER_TYPE_GOSSIP`, decodes `GossipMsg`, passes it to
     /// `Membership::on_gossip`, and emits replies sealed as `PacketType::EncryptedControl`
-    /// uniformly padded to `OBF_MTU_BUDGET`.
+    /// uniformly padded to `OBF_MTU_BUDGET`. `relayed`: a relay delivered it
+    /// (`relay_rx_pending` names that relay); once the frame opens, that
+    /// relay is credited as holding the peer (`note_relayed_ok`).
     pub(super) fn process_encrypted_control(
         &mut self,
         peer_idx: usize,
         dg: &[u8],
         now_ms: u64,
+        relayed: bool,
     ) -> DispatchOut<'_> {
         let (inner_type, payload) = {
             let (opened, promoted) = {
@@ -73,6 +76,11 @@ impl PeerManager {
                 Err(_) => return DispatchOut::None,
             }
         };
+        // Authenticated: a relay that delivered it holds the peer (#455),
+        // whatever the inner type, so an idle peer's found bit stays fresh.
+        if relayed {
+            self.note_relayed_ok(peer_idx, now_ms);
+        }
 
         if inner_type != crate::control_codec::INNER_TYPE_GOSSIP {
             return DispatchOut::None;
@@ -136,7 +144,7 @@ impl PeerManager {
             return DispatchOut::None;
         };
 
-        self.process_encrypted_control(peer_idx, dg, _now_ms)
+        self.process_encrypted_control(peer_idx, dg, _now_ms, false)
     }
 
     /// Handle an inbound `[Gossip]` datagram from `src`: decode the
