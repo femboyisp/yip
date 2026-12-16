@@ -170,12 +170,6 @@ fn jittered_refresh_ms(draw: u64) -> u64 {
     REG_REFRESH_MS - spread + draw % span
 }
 
-/// A registration-refresh interval (16–24 s) from the OS RNG, for timers
-/// that follow the refresh cadence outside a `RelaySet`.
-pub(crate) fn refresh_interval_ms() -> u64 {
-    jittered_refresh_ms(os_rng())
-}
-
 /// A value in `lo..=hi`, uniform over whole milliseconds, from one draw.
 fn uniform_ms(lo: u64, hi: u64, draw: u64) -> u64 {
     lo + draw % (hi - lo + 1)
@@ -222,6 +216,19 @@ impl RelaySet {
                 .collect(),
             rng,
         }
+    }
+
+    /// A registration-refresh interval (16–24 s) from this set's RNG, for
+    /// timers that follow the refresh cadence outside the set (peers'
+    /// re-lookups).
+    pub fn refresh_interval_ms(&mut self) -> u64 {
+        jittered_refresh_ms((self.rng)())
+    }
+
+    /// Swap the RNG that jitters this set's timers (tests pin draws).
+    #[cfg(test)]
+    pub fn set_rng(&mut self, rng: Box<dyn FnMut() -> u64>) {
+        self.rng = rng;
     }
 
     /// Add a relay after the existing ones (the configured secondary); due a
@@ -797,12 +804,26 @@ mod tests {
     }
 
     #[test]
-    fn os_rng_draws_differ_and_refresh_intervals_stay_in_the_window() {
+    fn os_rng_draws_differ() {
         assert_ne!(os_rng(), os_rng());
-        for _ in 0..200 {
-            let r = refresh_interval_ms();
-            assert!((16_000..=24_000).contains(&r), "{r}");
-        }
+    }
+
+    #[test]
+    fn refresh_intervals_come_from_the_injected_rng() {
+        let draws = std::cell::Cell::new(0u64);
+        let seq = [0u64, 8_000, 8_001, 4_000];
+        let mut set = RelaySet::with_rng(
+            vec![slot("a", 1000)],
+            Box::new(move || {
+                let v = seq[usize::try_from(draws.get()).unwrap() % seq.len()];
+                draws.set(draws.get() + 1);
+                v
+            }),
+        );
+        assert_eq!(set.refresh_interval_ms(), 16_000, "draw 0: the shortest");
+        assert_eq!(set.refresh_interval_ms(), 24_000, "draw 8000: the longest");
+        assert_eq!(set.refresh_interval_ms(), 16_000, "draw 8001 wraps");
+        assert_eq!(set.refresh_interval_ms(), 20_000, "one draw per call");
     }
 
     #[test]

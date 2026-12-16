@@ -179,7 +179,7 @@ impl PeerManager {
         let due = match self.peers[idx].relay_track.relookup_ms {
             None => {
                 self.peers[idx].relay_track.relookup_ms =
-                    Some(now_ms.saturating_add(crate::relay_set::refresh_interval_ms()));
+                    Some(now_ms.saturating_add(self.relays.refresh_interval_ms()));
                 false
             }
             Some(t) => now_ms >= t,
@@ -190,7 +190,7 @@ impl PeerManager {
         let dgs = self.lookup_on_up_relays(idx);
         self.tick_egress.extend(dgs);
         self.peers[idx].relay_track.relookup_ms =
-            Some(now_ms.saturating_add(crate::relay_set::refresh_interval_ms()));
+            Some(now_ms.saturating_add(self.relays.refresh_interval_ms()));
     }
 
     /// Demux a datagram that arrived from the relay at `src`: parse it into
@@ -2459,18 +2459,23 @@ mod tests {
     fn relookups_wait_for_their_time_then_reschedule() {
         let local = generate_keypair();
         let (mut pm, _a, _b) = pm_with_two_mock_rdvs(&local, &[peer_cfg(0x42, "10.0.0.42:1000")]);
+        // The relays' injected RNG draws the jitter: the shortest, then
+        // the longest refresh.
+        let mut draws = [0u64, 8_000].into_iter().cycle();
+        pm.relays
+            .set_rng(Box::new(move || draws.next().unwrap_or(0)));
         pm.tick_egress.clear();
-        pm.maybe_relookup(0, 0);
+        pm.maybe_relookup(0, 100);
         assert!(pm.tick_egress.is_empty(), "the first call only schedules");
         let due = pm.peers[0].relay_track.relookup_ms.expect("scheduled");
-        assert!((16_000..=24_000).contains(&due), "{due}");
+        assert_eq!(due, 16_100);
         pm.maybe_relookup(0, due - 1);
         assert!(pm.tick_egress.is_empty(), "not yet");
         pm.maybe_relookup(0, due);
         let dsts: Vec<SocketAddr> = pm.tick_egress.iter().map(|d| d.dst).collect();
         assert_eq!(dsts, vec![mock_server(), mock_server2()]);
         let next = pm.peers[0].relay_track.relookup_ms.expect("rescheduled");
-        assert!((due + 16_000..=due + 24_000).contains(&next), "{next}");
+        assert_eq!(next, due + 24_000);
     }
 
     /// An established relayed peer found on both relays of a two-relay node.
