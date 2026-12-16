@@ -7810,3 +7810,36 @@ fn a_relay_replace_reruns_the_pass_on_the_next_tick() {
         .collect();
     assert_eq!(vias, vec![mock_server2()], "re-announced 1 ms later");
 }
+
+#[test]
+fn relookups_still_run_after_the_idle_lookup_loop() {
+    let (mut pm, node) = relayed_peer_on_two_relays();
+    pm.relays.set_rng(Box::new(|| 0));
+    let both = [mock_server(), mock_server2()];
+    // The first pass schedules the relayed peer's re-lookup at 16 s.
+    let out = pm
+        .tick(0)
+        .map(<[EgressDatagram]>::to_vec)
+        .unwrap_or_default();
+    answer_self_lookups(&mut pm, &out, &both, 0);
+    assert_eq!(pm.peers[0].relay_track.relookup_ms, Some(16_000));
+    // An idle peer to look up arrives: the idle loop runs first, then the
+    // re-lookups, in the same tick.
+    pm.admit_member([0x51; 32], vec![], 16_000);
+    let idle_node = pm.peers[1].node;
+    assert!(matches!(pm.peers[1].state, PeerSessionState::Idle));
+    let out = pm
+        .tick(16_000)
+        .map(<[EgressDatagram]>::to_vec)
+        .unwrap_or_default();
+    for relay in both {
+        let msgs = rdv_msgs_to(&out, relay);
+        let looked_up = |n: NodeId| {
+            msgs.iter()
+                .any(|m| matches!(m, yip_rendezvous::Message::Lookup { node: x } if *x == n))
+        };
+        assert!(looked_up(idle_node), "idle peer looked up at {relay}");
+        assert!(looked_up(node), "relayed peer re-looked up at {relay}");
+    }
+    assert_eq!(pm.peers[0].relay_track.relookup_ms, Some(32_000));
+}
