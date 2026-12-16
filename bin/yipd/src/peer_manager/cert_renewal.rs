@@ -281,17 +281,19 @@ pub(crate) fn save_cert(path: &Path, cert: &Cert) -> io::Result<()> {
 /// or the new, never a torn file. Mode 0600 on Unix.
 ///
 /// A symlinked `path` is written through to the file it names, but on Unix
-/// only through links the operator made (see [`check_destination_links`]):
+/// only through links the operator made (see [`resolve_destination`]):
 /// every symlink met while resolving the path, the file's own and any
 /// directory's, is checked. Otherwise the save fails with an error naming
 /// the path and nothing is written, so someone who can write to a shared
 /// state directory cannot plant `<state> -> /etc/shadow` and have a root
 /// yipd overwrite the target. On Windows any link is followed, as before.
 pub(crate) fn write_private_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
-    #[cfg(unix)]
-    check_destination_links(path)?;
     // Renaming over a symlink would replace the link, leaving its target
-    // with the old contents.
+    // with the old contents, so the path is resolved first: on Unix once,
+    // checking each link on the way, and the result is what is written.
+    #[cfg(unix)]
+    let resolved = resolve_destination(path)?;
+    #[cfg(not(unix))]
     let resolved = std::fs::canonicalize(path).or_else(|_| std::path::absolute(path))?;
     let path = resolved.as_path();
     let name = path
@@ -338,25 +340,29 @@ pub(crate) fn write_private_atomic(path: &Path, contents: &[u8]) -> io::Result<(
 #[cfg(unix)]
 const MAX_LINK_HOPS: usize = 40;
 
-/// Refuses a save whose path resolves through a symlink the operator may
-/// not have made. The path is walked one component at a time, the way the
-/// kernel resolves it (a `..` after a link climbs from the link's target),
-/// and every symlink met, the file's own or a directory's, including those
-/// inside a link's target, must pass [`link_may_be_followed`] for its
-/// owner and for the owner and mode of the directory holding it. A path
-/// with no links (a plain file, or none yet) passes untouched.
+/// Resolves a save's `path` to the physical file it names, refusing a
+/// path that leads through a symlink the operator may not have made. The
+/// path is walked one component at a time, the way the kernel resolves it
+/// (a `..` after a link climbs from the link's target), and every symlink
+/// met, the file's own or a directory's, including those inside a link's
+/// target, must pass [`link_may_be_followed`] for its owner and for the
+/// owner and mode of the directory holding it. The first component that
+/// is not there (a file not saved yet) ends the walk: it and the rest are
+/// appended as given. The save writes the path returned, so the path is
+/// resolved only once: a link planted at the file's name afterwards is
+/// replaced by the rename, never followed.
 ///
 /// Limits, on purpose:
 /// - Only the directory holding each link is checked, not its ancestors,
 ///   and POSIX ACLs are not read: a directory's mode bits are taken as
 ///   who can change it.
-/// - The links are checked, then `canonicalize` resolves the path again,
-///   so the window between the two remains. Closing it would need an
-///   `openat` walk; anyone who could use the window is someone who could
-///   change a directory the checked links sit in, and those are refused
-///   unless only yipd or root can write them.
+/// - The directories of the returned path are not held open, so whoever
+///   can write to one of their parents could still swap one before the
+///   write; that is the ancestor check left out above.
+/// - Under a root yipd, a link into a single-user Nix store (owned by an
+///   ordinary user) is refused: that user can change the link.
 #[cfg(unix)]
-fn check_destination_links(path: &Path) -> io::Result<()> {
+fn resolve_destination(path: &Path) -> io::Result<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     use std::path::Component;
     let euid = yip_io::get_current_uid();
@@ -380,7 +386,9 @@ fn check_destination_links(path: &Path) -> io::Result<()> {
                 // Not there (yet), or not a link: nothing to follow here.
                 // Any other error shows up again when the file is written.
                 let Ok(meta) = std::fs::symlink_metadata(&next) else {
-                    return Ok(());
+                    let mut rest = next;
+                    rest.extend(todo.iter().rev());
+                    return Ok(rest);
                 };
                 if !meta.file_type().is_symlink() {
                     resolved = next;
@@ -427,7 +435,7 @@ fn check_destination_links(path: &Path) -> io::Result<()> {
             _ => {}
         }
     }
-    Ok(())
+    Ok(resolved)
 }
 
 /// Whether a save may follow a symlink owned by `link_uid`, in a directory
@@ -822,6 +830,43 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("more than 40 symlinks"), "{err}");
         assert_eq!(read_back(&target), test_cert(200));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The path a save writes is resolved once, here: through an
+    /// operator's links it is the physical file, as `canonicalize` gives;
+    /// a file not there yet is its resolved directory plus the name, and
+    /// below a missing directory the rest is kept as given.
+    #[cfg(unix)]
+    #[test]
+    fn the_destination_is_resolved_to_the_physical_path() {
+        let dir = std::env::temp_dir().join(format!("yipd-save-resolve-{}", std::process::id()));
+        private_dir(&dir);
+        private_dir(&dir.join("real"));
+        std::os::unix::fs::symlink("real", dir.join("certs")).unwrap();
+        std::fs::write(dir.join("real/node.cert"), "old\n").unwrap();
+        std::os::unix::fs::symlink("certs/node.cert", dir.join("link.cert")).unwrap();
+        let real = std::fs::canonicalize(dir.join("real")).unwrap();
+
+        for existing in [dir.join("certs/node.cert"), dir.join("link.cert")] {
+            assert_eq!(
+                resolve_destination(&existing).unwrap(),
+                std::fs::canonicalize(&existing).unwrap()
+            );
+        }
+        assert_eq!(
+            resolve_destination(&dir.join("certs/new.cert")).unwrap(),
+            real.join("new.cert")
+        );
+        assert_eq!(
+            resolve_destination(&dir.join("certs/missing/x/new.cert")).unwrap(),
+            real.join("missing/x/new.cert")
+        );
+        // A plain path with no links is itself.
+        assert_eq!(
+            resolve_destination(&real.join("node.cert")).unwrap(),
+            real.join("node.cert")
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
