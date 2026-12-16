@@ -728,10 +728,16 @@ fn controller_relay_list_replaces_config() {
         pm.relays.addrs(),
         vec![sa("198.51.100.20:7000"), mock_server()]
     );
-    // The new relay registers at once; the configured one, kept (same id),
-    // keeps its refresh timer.
+    // The new relay registers at once; the configured one, kept (same
+    // address), keeps its refresh timer, under the controller's id.
     let out = tick_out(&mut pm, 200);
     assert_eq!(registered_at(&out), vec![sa("198.51.100.20:7000")]);
+    let ids: Vec<String> = pm.relay_status().into_iter().map(|s| s.id).collect();
+    assert_eq!(
+        ids,
+        vec!["r-b", "r-a"],
+        "status names the controller's relays"
+    );
 
     // A later list without the configured relay drops it.
     pm.apply_netmap_delta(&relays_delta(vec![ep("r-b", "198.51.100.20:7000")]));
@@ -979,7 +985,7 @@ fn a_configured_host_relay_keeps_its_state_when_the_controller_names_its_address
     let _ = tick_out(&mut pm, 1_500);
     let st = pm.relay_status();
     assert_eq!(st.len(), 1);
-    assert_eq!(st[0].id, "relay.example:51821");
+    assert_eq!(st[0].id, "r-a", "named by the controller now");
     assert_eq!(st[0].last_answer_ms_ago, Some(500));
     assert_eq!(pm.peers[0].relay_track.found, 1);
     // Not re-registered: its refresh timer was kept.

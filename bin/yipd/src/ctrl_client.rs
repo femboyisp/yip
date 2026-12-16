@@ -370,7 +370,13 @@ impl CtrlSyncClient {
             .map(crate::ctrl_state::NetmapCache::load)
             .unwrap_or_default();
         if !cache.peers.is_empty() || cache.relays.is_some() {
-            let _ = tx.send(cache.as_snapshot());
+            // The cache keeps relay hostnames (#455): resolve them now, as
+            // `rendezvous=` is at start. One that no longer resolves (or a
+            // list now refused) leaves the configured relays; the cache
+            // keeps the list for the next start.
+            let mut snapshot = cache.as_snapshot();
+            snapshot.relays = vet_relays(&mut snapshot, advertise.own_addr());
+            let _ = tx.send(snapshot);
         }
         let last_rev = Arc::new(AtomicU64::new(cache.rev));
         let stop = Arc::new(AtomicBool::new(false));
@@ -671,20 +677,27 @@ fn stream_sync_once(
             return true;
         }
         let mut delta = delta;
-        vet_relays(&mut delta, advertise.own_addr());
+        // Cache the list as sent (hostnames), use it resolved.
+        let resolved = vet_relays(&mut delta, advertise.own_addr());
         saver.note(&delta);
+        delta.relays = resolved;
         tx.send(delta).is_ok()
     })
 }
 
 /// Readies `delta`'s relay list (#386) here on the sync thread, before it is
-/// cached or handed to the event loop: each `host:port` is rewritten to the
-/// `ip:port` it resolves to (the event loop never waits on DNS), and the
-/// list must then pass [`crate::relay_set::check_relay_list`]. A name that
-/// does not resolve, or a list the node would refuse, drops the delta's
-/// list (with a warning), so the node and the saved map keep the last good
-/// one. `own`: this node's UDP listen address.
-fn vet_relays(delta: &mut NetmapDelta, own: Option<std::net::SocketAddr>) {
+/// cached or handed to the event loop. Returns the list for the event loop:
+/// each `host:port` replaced by the `ip:port` it resolves to (the event
+/// loop never waits on DNS). `delta` keeps the list as the controller sent
+/// it, hostnames included, for the cache (#455), so a restart resolves the
+/// names again. The list must pass [`crate::relay_set::check_relay_list`].
+/// A name that does not resolve, or a list the node would refuse, drops
+/// the list from `delta` too (with a warning), so the node and the saved
+/// map keep the last good one. `own`: this node's UDP listen address.
+fn vet_relays(
+    delta: &mut NetmapDelta,
+    own: Option<std::net::SocketAddr>,
+) -> Option<Vec<yip_proto::ctrl::RelayEndpoint>> {
     vet_relays_with(
         delta,
         &|host: &str, port: u16| {
@@ -692,18 +705,16 @@ fn vet_relays(delta: &mut NetmapDelta, own: Option<std::net::SocketAddr>) {
             (host, port).to_socket_addrs().ok()?.next()
         },
         own,
-    );
+    )
 }
 
 fn vet_relays_with(
     delta: &mut NetmapDelta,
     resolve: &dyn Fn(&str, u16) -> Option<std::net::SocketAddr>,
     own: Option<std::net::SocketAddr>,
-) {
-    let Some(list) = delta.relays.as_mut() else {
-        return;
-    };
-    for entry in list.iter_mut() {
+) -> Option<Vec<yip_proto::ctrl::RelayEndpoint>> {
+    let mut list = delta.relays.clone()?;
+    for entry in &mut list {
         if let Ok(crate::config::Rendezvous::HostUdp { host, port }) =
             crate::config::parse_rendezvous(&entry.uri)
         {
@@ -715,15 +726,17 @@ fn vet_relays_with(
                         entry.id, entry.uri
                     );
                     delta.relays = None;
-                    return;
+                    return None;
                 }
             }
         }
     }
-    if let Err(why) = crate::relay_set::check_relay_list(list, own) {
+    if let Err(why) = crate::relay_set::check_relay_list(&list, own) {
         eprintln!("yipd: refusing the controller's relay list: {why}; keeping the current relays");
         delta.relays = None;
+        return None;
     }
+    Some(list)
 }
 
 #[cfg(test)]
@@ -1327,47 +1340,108 @@ mod tests {
             id: "m".into(),
             uri: "224.0.0.1:7000".into(),
         }]);
-        vet_relays(&mut d, None);
-        assert_eq!(d.relays, None, "multicast is refused");
+        assert_eq!(vet_relays(&mut d, None), None);
+        assert_eq!(d.relays, None, "multicast is refused, and not cached");
         let mut d = delta(2, false);
         let good = vec![RelayEndpoint {
             id: "g".into(),
             uri: "198.51.100.1:7000".into(),
         }];
         d.relays = Some(good.clone());
-        vet_relays(&mut d, None);
+        assert_eq!(vet_relays(&mut d, None), Some(good.clone()));
         assert_eq!(d.relays, Some(good));
+        // No list: nothing to vet.
+        let mut d = delta(3, false);
+        assert_eq!(vet_relays(&mut d, None), None);
+        assert_eq!(d.relays, None);
     }
 
     #[test]
-    fn ctrl_relay_hostnames_are_resolved_before_the_list_is_used() {
+    fn ctrl_relay_hostnames_are_resolved_for_use_and_kept_for_the_cache() {
         use yip_proto::ctrl::RelayEndpoint;
-        let ep = |uri: &str| RelayEndpoint {
-            id: "r".into(),
+        let ep = |id: &str, uri: &str| RelayEndpoint {
+            id: id.into(),
             uri: uri.into(),
         };
         let resolver = |host: &str, port: u16| -> Option<std::net::SocketAddr> {
             (host == "relay.example").then(|| std::net::SocketAddr::from(([198, 51, 100, 9], port)))
         };
         let mut d = delta(1, false);
-        d.relays = Some(vec![ep("relay.example:7000"), ep("198.51.100.1:7000")]);
-        vet_relays_with(&mut d, &resolver, None);
-        let uris: Vec<_> = d.relays.unwrap().into_iter().map(|e| e.uri).collect();
-        assert_eq!(uris, vec!["198.51.100.9:7000", "198.51.100.1:7000"]);
+        let sent = vec![
+            ep("r-a", "relay.example:7000"),
+            ep("r-b", "198.51.100.1:7000"),
+        ];
+        d.relays = Some(sent.clone());
+        let used = vet_relays_with(&mut d, &resolver, None);
+        assert_eq!(
+            used,
+            Some(vec![
+                ep("r-a", "198.51.100.9:7000"),
+                ep("r-b", "198.51.100.1:7000")
+            ]),
+            "the event loop gets addresses"
+        );
+        assert_eq!(d.relays, Some(sent), "the cache keeps the hostname");
 
         // An unresolvable name drops the delta's list: the node keeps (and the
         // cache keeps) the last good one.
         let mut d = delta(2, false);
-        d.relays = Some(vec![ep("198.51.100.1:7000"), ep("relay.invalid:7000")]);
-        vet_relays_with(&mut d, &resolver, None);
+        d.relays = Some(vec![
+            ep("r", "198.51.100.1:7000"),
+            ep("r2", "relay.invalid:7000"),
+        ]);
+        assert_eq!(vet_relays_with(&mut d, &resolver, None), None);
         assert_eq!(d.relays, None);
 
         // A list the node would refuse is dropped here too, so it is never
         // cached.
         let mut d = delta(3, false);
-        d.relays = Some(vec![ep("tls://relay.example:443")]);
-        vet_relays_with(&mut d, &resolver, None);
+        d.relays = Some(vec![ep("r", "tls://relay.example:443")]);
+        assert_eq!(vet_relays_with(&mut d, &resolver, None), None);
         assert_eq!(d.relays, None);
+    }
+
+    #[test]
+    fn ctrl_a_cached_relay_hostname_is_resolved_at_start() {
+        use yip_proto::ctrl::RelayEndpoint;
+        let dir = crate::ctrl_state::test_dir("ctrl-cached-hostname");
+        let path = dir.join("n.netmap");
+        let mut cache = crate::ctrl_state::NetmapCache::default();
+        let sent = vec![RelayEndpoint {
+            id: "r-a".into(),
+            uri: "localhost:7000".into(),
+        }];
+        let mut d = delta(1, true);
+        d.relays = Some(sent.clone());
+        cache.merge(&d);
+        cache.save(&path).unwrap();
+        let mut client = CtrlSyncClient::start(
+            "http://127.0.0.1:1",
+            &CtrlOptions::default(),
+            "m".into(),
+            "n".into(),
+            SigningKey::from_bytes(&[7; 32]),
+            Advertise::default(),
+            Some(path.clone()),
+        )
+        .unwrap();
+        let first = client
+            .poll_deltas()
+            .into_iter()
+            .next()
+            .expect("the snapshot");
+        let used = first.relays.expect("the cached list");
+        assert_eq!(used.len(), 1);
+        assert_eq!(used[0].id, "r-a");
+        let addr: std::net::SocketAddr = used[0].uri.parse().expect("resolved");
+        assert!(addr.ip().is_loopback() && addr.port() == 7000, "{addr}");
+        drop(client);
+        // The saved map still names the host.
+        assert_eq!(
+            crate::ctrl_state::NetmapCache::load(&path).relays,
+            Some(sent)
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1405,7 +1479,7 @@ mod tests {
         let good = vec![ep("198.51.100.1:7000")];
         let mut d = delta(1, true);
         d.relays = Some(good.clone());
-        vet_relays_with(&mut d, &no_dns, Some("0.0.0.0:51820".parse().unwrap()));
+        let _ = vet_relays_with(&mut d, &no_dns, Some("0.0.0.0:51820".parse().unwrap()));
         assert_eq!(d.relays.as_ref(), Some(&good));
         saver.note(&d);
         for bad in [
@@ -1422,7 +1496,10 @@ mod tests {
         ] {
             let mut d = delta(2, false);
             d.relays = Some(bad.clone());
-            vet_relays_with(&mut d, &no_dns, Some("0.0.0.0:51820".parse().unwrap()));
+            assert_eq!(
+                vet_relays_with(&mut d, &no_dns, Some("0.0.0.0:51820".parse().unwrap())),
+                None
+            );
             assert_eq!(d.relays, None, "{bad:?}");
             saver.note(&d);
         }

@@ -6862,7 +6862,7 @@ fn obf_wraps_rendezvous_traffic_to_and_from_either_relay() {
 }
 
 #[test]
-fn replacing_the_relays_remaps_found_bits_by_relay_id() {
+fn replacing_the_relays_remaps_found_bits_by_relay_address() {
     let (mut pm, node) = relayed_peer_on_two_relays();
     let s3: SocketAddr = "203.0.113.3:51821".parse().unwrap();
     let primary_id = mock_server().to_string();
@@ -6880,7 +6880,7 @@ fn replacing_the_relays_remaps_found_bits_by_relay_id() {
     ]);
     assert_eq!(
         pm.peers[0].relay_track.found, 0b01,
-        "bit follows the relay's id"
+        "bit follows the relay's address"
     );
     assert_eq!(
         pm.relay_wrap(0, vec![1]).map(|d| d.dst),
@@ -6890,12 +6890,17 @@ fn replacing_the_relays_remaps_found_bits_by_relay_id() {
     assert!(!pm.is_shard0_control_datagram(mock_server(), &[0xFF]));
 
     // A relay that keeps its id but moves is new: its bit is dropped.
+    let s4: SocketAddr = "203.0.113.4:51821".parse().unwrap();
     pm.peers[0].relay_track.found = 0b11;
     pm.replace_relays(vec![
-        ("secondary".to_string(), mock(s3)),
+        ("secondary".to_string(), mock(s4)),
         ("third".to_string(), mock(s3)),
     ]);
     assert_eq!(pm.peers[0].relay_track.found, 0b10);
+    // A relay renamed at the same address is the same relay (#455).
+    pm.replace_relays(vec![("renamed".to_string(), mock(s3))]);
+    assert_eq!(pm.peers[0].relay_track.found, 0b01, "bit kept");
+    assert_eq!(pm.relay_status()[0].id, "renamed");
 
     // A dropped relay's bit goes; found nowhere falls back to slot 0.
     pm.replace_relays(vec![(primary_id, mock(mock_server()))]);

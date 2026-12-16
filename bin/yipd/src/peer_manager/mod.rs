@@ -1154,24 +1154,19 @@ impl PeerManager {
     }
 
     /// Swap in a new relay list (#386, for the controller's lists). Relays
-    /// whose id and address are unchanged keep their timers and liveness
-    /// ([`RelaySet::replace`]); a slot index can shift, so each peer's
-    /// per-slot relay state (found bits, their ages, the relay it was last
-    /// heard through) is remapped by relay id and address, and state for a
-    /// relay that left (or moved) is dropped. The carrying mask is not
+    /// whose address is unchanged keep their timers and liveness
+    /// ([`RelaySet::replace`]), under their new ids; a slot index can shift,
+    /// so each peer's per-slot relay state (found bits, their ages, the
+    /// relay it was last heard through) is remapped by relay address, and
+    /// state for a relay that left (or moved) is dropped. The carrying mask is not
     /// remapped: the relay peer pass recomputes it on the next tick, and
     /// shard 0 announces any changed relay pick to worker shards then.
     pub fn replace_relays(&mut self, next: Vec<(String, Box<dyn Rendezvous>)>) {
-        let old: Vec<(String, SocketAddr)> = self
-            .relays
-            .status(0)
-            .into_iter()
-            .map(|s| (s.id, s.addr))
-            .collect();
-        let new_keys: Vec<(String, SocketAddr)> = next
+        let old = self.relays.addrs();
+        let new_keys: Vec<SocketAddr> = next
             .iter()
             .take(crate::relay_set::MAX_RELAYS)
-            .map(|(id, r)| (id.clone(), r.server_addr()))
+            .map(|(_, r)| r.server_addr())
             .collect();
         let moved: Vec<Option<usize>> = old
             .iter()
@@ -1206,9 +1201,9 @@ impl PeerManager {
     /// stay and the list is warned about once. A relay-only node
     /// (`rendezvous=tls://` or `reality://`) and a node without CA keys
     /// (controllers assign relays only in CA meshes) ignore controller lists,
-    /// logged once. An entry at the address of a current relay keeps that
-    /// relay's id (e.g. a configured `host:port`), hence its state; a new one
-    /// is named by its `ip:port`. When the node had no relay, peers not yet
+    /// logged once. Relays are named by the controller's relay ids (#455);
+    /// an entry at the address of a current relay keeps that relay's state.
+    /// When the node had no relay, peers not yet
     /// connecting (idle, or with a failed path search) start over, so they
     /// punch and relay instead of staying failed.
     pub fn set_relay_list(&mut self, list: &[yip_proto::ctrl::RelayEndpoint], now_ms: u64) {
@@ -1232,7 +1227,7 @@ impl PeerManager {
             return;
         }
         let own = SocketAddr::new(self.listen_ip, self.listen_port);
-        let mut next = match crate::relay_set::check_relay_list(list, Some(own)) {
+        let next = match crate::relay_set::check_relay_list(list, Some(own)) {
             Ok(next) => next,
             Err(why) => {
                 if self.relay_list_refused.as_deref() != Some(list) {
@@ -1249,11 +1244,6 @@ impl PeerManager {
             .into_iter()
             .map(|s| (s.id, s.addr))
             .collect();
-        for (id, addr) in &mut next {
-            if let Some((cur_id, _)) = current.iter().find(|(_, a)| a == addr) {
-                id.clone_from(cur_id);
-            }
-        }
         if current == next {
             return;
         }

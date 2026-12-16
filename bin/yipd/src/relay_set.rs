@@ -43,12 +43,17 @@ pub const EARLY_REG_MIN_GAP_MS: u64 = REG_REFRESH_MS - REG_REFRESH_MS * REG_JITT
 /// The most relays a node uses (primary and secondary).
 pub const MAX_RELAYS: usize = 2;
 
+/// The longest controller relay id shown as is; a longer, empty or
+/// control-character id is shown as the relay's address instead.
+pub const MAX_RELAY_ID_LEN: usize = 64;
+
 /// A controller relay list (#386) as `(id, address)` per relay, or why it is
 /// refused: one or two distinct UDP `ip:port` entries (a `host:port` here is
 /// one that did not resolve), none unspecified, port 0, multicast,
 /// broadcast, or this node itself ([`is_own_addr`] of `own`, the node's
-/// listen address). The id is the entry's `rendezvous=` form,
-/// [`crate::tunnel::relay_id`].
+/// listen address). The id is the controller's relay id (#455), or the
+/// address (as [`crate::tunnel::relay_id`] forms it) when that id is unfit
+/// for status (see [`MAX_RELAY_ID_LEN`]).
 pub fn check_relay_list(
     list: &[yip_proto::ctrl::RelayEndpoint],
     own: Option<SocketAddr>,
@@ -79,10 +84,15 @@ pub fn check_relay_list(
         if out.iter().any(|(_, a)| *a == addr) {
             return Err(bad("is listed twice"));
         }
-        out.push((
-            crate::tunnel::relay_id(&crate::config::Rendezvous::Udp(addr)),
-            addr,
-        ));
+        let fit = !e.id.is_empty()
+            && e.id.len() <= MAX_RELAY_ID_LEN
+            && !e.id.chars().any(char::is_control);
+        let id = if fit {
+            e.id.clone()
+        } else {
+            crate::tunnel::relay_id(&crate::config::Rendezvous::Udp(addr))
+        };
+        out.push((id, addr));
     }
     Ok(out)
 }
@@ -386,8 +396,9 @@ impl RelaySet {
         candidates.find(|&i| self.is_up(i)).or(first)
     }
 
-    /// Swap in a new relay list. A slot whose id (and address) is unchanged
-    /// keeps its timers and liveness; a new one is due a registration at once.
+    /// Swap in a new relay list. A slot whose address is unchanged is the
+    /// same relay: it keeps its timers and liveness and takes its new id; a
+    /// new one is due a registration at once.
     pub fn replace(&mut self, next: Vec<(String, Box<dyn Rendezvous>)>) {
         debug_assert!(next.len() <= MAX_RELAYS, "at most {MAX_RELAYS} relays");
         let mut old = std::mem::take(&mut self.slots);
@@ -396,12 +407,10 @@ impl RelaySet {
             .take(MAX_RELAYS)
             .map(|(id, rdv)| {
                 let addr = rdv.server_addr();
-                match old
-                    .iter()
-                    .position(|s| s.id == id && s.rdv.server_addr() == addr)
-                {
+                match old.iter().position(|s| s.rdv.server_addr() == addr) {
                     Some(k) => {
                         let mut kept = old.swap_remove(k);
+                        kept.id = id;
                         kept.rdv = rdv;
                         kept
                     }
@@ -900,6 +909,55 @@ mod tests {
         set.push("b".to_string(), Box::new(FakeRdv(addr(2000))));
         assert_eq!(set.addrs(), vec![addr(1000), addr(2000)]);
         assert_eq!(set.due_registrations(1), vec![1]);
+    }
+
+    #[test]
+    fn a_relay_list_keeps_the_controllers_ids() {
+        let e = |id: &str, uri: &str| yip_proto::ctrl::RelayEndpoint {
+            id: id.into(),
+            uri: uri.into(),
+        };
+        let got = check_relay_list(
+            &[e("r-a", "192.0.2.1:5000"), e("r-b", "192.0.2.2:5000")],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                ("r-a".to_string(), addr_of("192.0.2.1:5000")),
+                ("r-b".to_string(), addr_of("192.0.2.2:5000")),
+            ]
+        );
+        // An id unfit for status (empty, too long, control characters) is
+        // replaced by the address.
+        for bad in [
+            String::new(),
+            "x".repeat(MAX_RELAY_ID_LEN + 1),
+            "a\nb".into(),
+        ] {
+            let got = check_relay_list(&[e(&bad, "192.0.2.1:5000")], None).unwrap();
+            assert_eq!(got[0].0, "192.0.2.1:5000", "{bad:?}");
+        }
+        let longest = "x".repeat(MAX_RELAY_ID_LEN);
+        let got = check_relay_list(&[e(&longest, "192.0.2.1:5000")], None).unwrap();
+        assert_eq!(got[0].0, longest);
+    }
+
+    fn addr_of(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn replace_keeps_a_relay_at_the_same_address_under_its_new_id() {
+        let mut set = RelaySet::new(vec![slot("a", 1000)]);
+        register_due(&mut set, 0);
+        set.replace(vec![slot("r-a", 1000)]);
+        assert!(
+            set.due_registrations(1_000).is_empty(),
+            "same relay: refresh timer kept"
+        );
+        assert_eq!(set.status(1_000)[0].id, "r-a");
     }
 
     #[test]
