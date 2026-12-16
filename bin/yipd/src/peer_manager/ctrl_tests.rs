@@ -377,7 +377,17 @@ fn v6(s: &str) -> (Ipv6Addr, u8) {
     crate::config::parse_ipv6_cidr(s).unwrap()
 }
 
-fn offline_client(cache: Option<std::path::PathBuf>) -> crate::ctrl_client::CtrlSyncClient {
+/// The saved map at `path`, sealed as `offline_client`'s node ("m"/"n").
+fn sealed_file(path: &std::path::Path) -> crate::ctrl_state::NetmapFile {
+    crate::ctrl_state::NetmapFile {
+        path: path.to_path_buf(),
+        seal: crate::ctrl_state::NetmapSeal::new(&[7; 32], "m", "n"),
+    }
+}
+
+fn offline_client(
+    cache: Option<crate::ctrl_state::NetmapFile>,
+) -> crate::ctrl_client::CtrlSyncClient {
     crate::ctrl_client::CtrlSyncClient::start(
         "http://127.0.0.1:1",
         &crate::ctrl_client::CtrlOptions::default(),
@@ -429,12 +439,13 @@ fn shard_0_forwards_what_it_vetted_and_workers_do_not() {
         vec![ctrl_peer(b, Some("10.55.0.2/32"), &[])],
         vec![],
     ));
-    cache.save(&cache_path).unwrap();
+    let file = sealed_file(&cache_path);
+    cache.save(&file.path, &file.seal).unwrap();
 
     for (shard, forwards) in [(0, true), (1, false)] {
         let mut pm = plain_pm();
         pm.set_shard_id(shard);
-        pm.set_ctrl_sync(Some(offline_client(Some(cache_path.clone()))));
+        pm.set_ctrl_sync(Some(offline_client(Some(sealed_file(&cache_path)))));
         assert_eq!(pm.poll_ctrl_sync(), 1);
         assert!(pm.is_ctrl_peer(&b));
         let sent = pm
@@ -667,6 +678,168 @@ fn a_roaming_exit_peer_is_re_pinned_at_its_new_address() {
     assert!(!pm.ctrl_underlay_dirty);
 }
 
+// ── #371: restarting from the sealed map while yip-ctrl is down ────────
+
+/// What `node` sends for `out`: a TUN write (if any) and its datagrams.
+fn split_out(out: DispatchOut<'_>) -> (Option<Vec<u8>>, Vec<Vec<u8>>) {
+    let dgs = |d: &[yip_io::poll::EgressDatagram]| d.iter().map(|d| d.bytes.clone()).collect();
+    match out {
+        DispatchOut::Tun(t) => (Some(t.to_vec()), Vec::new()),
+        DispatchOut::Udp(d) => (None, dgs(d)),
+        DispatchOut::Both(t, d) => (Some(t.to_vec()), dgs(d)),
+        DispatchOut::TunBatch(ts) => (ts.first().cloned(), Vec::new()),
+        DispatchOut::TunBatchThenUdp(ts, d) => (ts.first().cloned(), dgs(d)),
+        _ => (None, Vec::new()),
+    }
+}
+
+/// A node as the controller lists it: endpoint, lease, PQ key.
+fn listed(kp: &yip_crypto::Keypair, ep: SocketAddr, lease: &str) -> CtrlPeer {
+    let (ek, _) = yip_crypto::derive_pq_keypair(&kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+    let mut p = ctrl_peer(kp.public, Some(lease), &[]);
+    p.endpoint = Some(ep.to_string());
+    p.pq_public_key = Some(hex(ek.as_bytes()));
+    p
+}
+
+/// A node restarted with no static peers, its sync client unable to reach
+/// the controller, and `file` as its saved map.
+fn restarted(
+    kp: &yip_crypto::Keypair,
+    lease: &str,
+    file: crate::ctrl_state::NetmapFile,
+) -> PeerManager {
+    let mut pm = PeerManager::new(
+        kp.private,
+        kp.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    pm.set_local_ipv4(Some(v4(lease)));
+    pm.set_ctrl_sync(Some(offline_client(Some(file))));
+    pm
+}
+
+#[test]
+fn two_nodes_restart_from_their_sealed_maps_and_reconnect_while_the_controller_is_down() {
+    use crate::ctrl_state::{NetmapCache, NetmapFile, NetmapSeal};
+    let dir = crate::ctrl_state::test_dir("sealed-restart");
+    let (kp_a, kp_b) = (generate_keypair(), generate_keypair());
+    let ep_a: SocketAddr = "10.0.0.1:1000".parse().unwrap();
+    let ep_b: SocketAddr = "10.0.0.2:2000".parse().unwrap();
+    for kp in [&kp_a, &kp_b] {
+        peer_test_key_registry()
+            .lock()
+            .unwrap()
+            .insert(kp.public, (kp.private, [0xAB; 32]));
+    }
+    let file = |kp: &yip_crypto::Keypair, node: &str| NetmapFile {
+        path: dir.join(format!("{node}.netmap")),
+        seal: NetmapSeal::new(&kp.private, "mesh", node),
+    };
+
+    // Before the restart each node saved the map the controller sent it.
+    for (kp, node, other) in [
+        (&kp_a, "a", listed(&kp_b, ep_b, "10.55.0.2/32")),
+        (&kp_b, "b", listed(&kp_a, ep_a, "10.55.0.1/32")),
+    ] {
+        let mut m = NetmapCache::default();
+        m.merge(&NetmapDelta {
+            rev: 12,
+            ..delta(true, vec![other], vec![])
+        });
+        let f = file(kp, node);
+        m.save(&f.path, &f.seal).unwrap();
+    }
+
+    // A map sealed by another node is not used: no peer, no tunnel.
+    let stolen = NetmapFile {
+        path: dir.join("b.netmap"),
+        seal: NetmapSeal::new(&kp_a.private, "mesh", "a"),
+    };
+    let mut thief = restarted(&kp_a, "10.55.0.1/24", stolen);
+    assert_eq!(thief.poll_ctrl_sync(), 0);
+    assert!(!thief.is_ctrl_peer(&kp_a.public) && !thief.is_ctrl_peer(&kp_b.public));
+
+    // Nor is A's own map with one byte flipped.
+    let tampered = dir.join("a-tampered.netmap");
+    let mut bytes = std::fs::read(dir.join("a.netmap")).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x01;
+    std::fs::write(&tampered, &bytes).unwrap();
+    let a_seal = NetmapSeal::new(&kp_a.private, "mesh", "a");
+    assert_eq!(
+        NetmapCache::read(&tampered, &a_seal),
+        Err(crate::ctrl_state::NetmapReject::AuthFailed)
+    );
+    let mut edited = restarted(
+        &kp_a,
+        "10.55.0.1/24",
+        NetmapFile {
+            path: tampered,
+            seal: a_seal,
+        },
+    );
+    assert_eq!(edited.poll_ctrl_sync(), 0);
+    assert!(!edited.is_ctrl_peer(&kp_b.public));
+
+    // Both restart; yip-ctrl is unreachable (127.0.0.1:1).
+    let mut a = restarted(&kp_a, "10.55.0.1/24", file(&kp_a, "a"));
+    let mut b = restarted(&kp_b, "10.55.0.2/24", file(&kp_b, "b"));
+    assert_eq!(a.poll_ctrl_sync(), 1, "a's saved map");
+    assert_eq!(b.poll_ctrl_sync(), 1, "b's saved map");
+    assert!(a.is_ctrl_peer(&kp_b.public) && b.is_ctrl_peer(&kp_a.public));
+
+    // Deterministic time: A has a packet for B at t=0; datagrams cross the
+    // wire every 10 ms. The tunnel is back once B hands that packet to its
+    // TUN, and that must happen within 5 s (the loop runs to 10 s so a
+    // slower reconnect is measured, not cut off).
+    let pkt = ipv6_pkt_to(node_addr(&kp_b.public));
+    let mut to_b: Vec<Vec<u8>> = a.on_tun(&pkt, 0).iter().map(|d| d.bytes.clone()).collect();
+    let mut to_a: Vec<Vec<u8>> = Vec::new();
+    let mut delivered_at = None;
+    let mut t = 0u64;
+    while t <= 10_000 && delivered_at.is_none() {
+        for dg in std::mem::take(&mut to_b) {
+            let (tun, out) = split_out(b.on_udp(ep_a, &dg, t));
+            to_a.extend(out);
+            if tun.as_deref() == Some(&pkt[..]) {
+                delivered_at = Some(t);
+            }
+        }
+        for dg in std::mem::take(&mut to_a) {
+            let (_, out) = split_out(a.on_udp(ep_b, &dg, t));
+            to_b.extend(out);
+        }
+        if established_tag(&a, 0).is_some() && delivered_at.is_none() {
+            to_b.extend(a.on_tun(&pkt, t).iter().map(|d| d.bytes.clone()));
+        }
+        t += 10;
+        to_b.extend(
+            a.tick(t)
+                .map(|o| o.iter().map(|d| d.bytes.clone()).collect::<Vec<_>>())
+                .unwrap_or_default(),
+        );
+        to_a.extend(
+            b.tick(t)
+                .map(|o| o.iter().map(|d| d.bytes.clone()).collect::<Vec<_>>())
+                .unwrap_or_default(),
+        );
+    }
+    let at = delivered_at.expect("the tunnel is back within 10 s");
+    assert!(at <= 5_000, "the tunnel took {at} ms, over 5 s");
+    assert!(established_tag(&a, 0).is_some());
+    assert_eq!(established_tag(&a, 0), established_tag(&b, 0));
+    for pm in [&a, &b] {
+        let c = pm.ctrl_sync.as_ref().unwrap();
+        assert_eq!(c.last_rev(), 12, "everything came from the saved map");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 // ── #386: the controller's relay list ──────────────────────────────────
 
 fn ep(id: &str, uri: &str) -> yip_proto::ctrl::RelayEndpoint {
@@ -785,14 +958,15 @@ fn cached_list_is_used_after_restart() {
     let cache_path = dir.join("n.netmap");
     let mut cache = crate::ctrl_state::NetmapCache::default();
     cache.merge(&relays_delta(vec![ep("r-b", "198.51.100.20:7000")]));
-    cache.save(&cache_path).unwrap();
+    let file = sealed_file(&cache_path);
+    cache.save(&file.path, &file.seal).unwrap();
 
     // A restart with the controller unreachable: the cached list (no peers
     // in it) replaces `rendezvous=` before the first registration.
     let local = generate_keypair();
     let (mut pm, _sent) = pm_with_mock_rdv(&local, &[]);
     pm.set_ca_keys_configured(true);
-    pm.set_ctrl_sync(Some(offline_client(Some(cache_path))));
+    pm.set_ctrl_sync(Some(offline_client(Some(sealed_file(&cache_path)))));
     let out = tick_out(&mut pm, 100);
     assert_eq!(registered_at(&out), vec![sa("198.51.100.20:7000")]);
     assert_eq!(pm.relays.addrs(), vec![sa("198.51.100.20:7000")]);

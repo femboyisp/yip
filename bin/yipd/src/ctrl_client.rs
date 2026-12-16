@@ -358,7 +358,7 @@ impl CtrlSyncClient {
         node_id: String,
         sign_key: SigningKey,
         advertise: Advertise,
-        cache_path: Option<std::path::PathBuf>,
+        cache_file: Option<crate::ctrl_state::NetmapFile>,
     ) -> Result<Self, String> {
         Self::start_with(
             control_url,
@@ -367,7 +367,7 @@ impl CtrlSyncClient {
             node_id,
             sign_key,
             advertise,
-            cache_path,
+            cache_file,
             system_resolver(),
         )
     }
@@ -382,7 +382,7 @@ impl CtrlSyncClient {
         node_id: String,
         sign_key: SigningKey,
         advertise: Advertise,
-        cache_path: Option<std::path::PathBuf>,
+        cache_file: Option<crate::ctrl_state::NetmapFile>,
         resolve: Resolver,
     ) -> Result<Self, String> {
         let ep = parse_ctrl_url(control_url, opts)?;
@@ -390,9 +390,9 @@ impl CtrlSyncClient {
         let (tx, rx) = mpsc::channel();
         // Start from the saved map: peers are up before (or without) the
         // controller, and the stream resumes after its revision.
-        let cache = cache_path
-            .as_deref()
-            .map(crate::ctrl_state::NetmapCache::load)
+        let cache = cache_file
+            .as_ref()
+            .map(|f| crate::ctrl_state::NetmapCache::load(&f.path, &f.seal))
             .unwrap_or_default();
         if !cache.peers.is_empty() || cache.relays.is_some() {
             // The relay list as last resolved, with no DNS lookup here
@@ -413,7 +413,7 @@ impl CtrlSyncClient {
             .spawn(move || {
                 let _ = yip_io::unpin_current_thread();
                 let own = advertise.own_addr();
-                let mut saver = CacheSaver::new(cache_path, cache, resolve, own);
+                let mut saver = CacheSaver::new(cache_file, cache, resolve, own);
                 sync_loop(
                     ep, mesh_id, node_id, sign_key, advertise, rev_bg, stop_bg, tx, &mut saver,
                 );
@@ -470,7 +470,7 @@ const RELAY_RESOLVE_EVERY: Duration = Duration::from_secs(60);
 /// Keeps the controller's map on disk, at most once a second, and readies
 /// its relay list for the event loop (resolved on this thread).
 struct CacheSaver {
-    path: Option<std::path::PathBuf>,
+    file: Option<crate::ctrl_state::NetmapFile>,
     cache: crate::ctrl_state::NetmapCache,
     dirty: bool,
     last_save: Option<std::time::Instant>,
@@ -485,13 +485,13 @@ impl CacheSaver {
     const EVERY: Duration = Duration::from_secs(1);
 
     fn new(
-        path: Option<std::path::PathBuf>,
+        file: Option<crate::ctrl_state::NetmapFile>,
         cache: crate::ctrl_state::NetmapCache,
         resolve: Resolver,
         own: Option<std::net::SocketAddr>,
     ) -> Self {
         Self {
-            path,
+            file,
             cache,
             dirty: false,
             last_save: None,
@@ -606,9 +606,12 @@ impl CacheSaver {
         if !self.dirty {
             return;
         }
-        if let Some(p) = &self.path {
-            if let Err(e) = self.cache.save(p) {
-                eprintln!("yipd: saving the controller's map to {}: {e}", p.display());
+        if let Some(f) = &self.file {
+            if let Err(e) = self.cache.save(&f.path, &f.seal) {
+                eprintln!(
+                    "yipd: saving the controller's map to {}: {e}",
+                    f.path.display()
+                );
             }
         }
         self.dirty = false;
@@ -1071,7 +1074,8 @@ mod tests {
         .unwrap();
         d.upsert_peers.push(peer);
         cache.merge(&d);
-        cache.save(&path).unwrap();
+        let seal = || crate::ctrl_state::NetmapSeal::new(&[2; 32], "m", "n");
+        cache.save(&path, &seal()).unwrap();
 
         let mut client = CtrlSyncClient::start(
             &format!("http://127.0.0.1:{port}"),
@@ -1080,7 +1084,10 @@ mod tests {
             "n".into(),
             SigningKey::from_bytes(&[1; 32]),
             Advertise::default(),
-            Some(path.clone()),
+            Some(crate::ctrl_state::NetmapFile {
+                path: path.clone(),
+                seal: seal(),
+            }),
         )
         .unwrap();
         assert_eq!(client.last_rev(), 41, "resumes after the saved revision");
@@ -1321,8 +1328,11 @@ mod tests {
     fn the_map_is_saved_at_most_once_a_second_and_flushed() {
         let dir = crate::ctrl_state::test_dir("cache-saver");
         let path = dir.join("m.netmap");
-        let mut saver =
-            CacheSaver::new(Some(path.clone()), Default::default(), no_resolver(), None);
+        let file = |p: &std::path::Path| crate::ctrl_state::NetmapFile {
+            path: p.to_path_buf(),
+            seal: crate::ctrl_state::NetmapSeal::new(&[3; 32], "m", "n"),
+        };
+        let mut saver = CacheSaver::new(Some(file(&path)), Default::default(), no_resolver(), None);
         // Nothing to save: no file.
         saver.flush();
         let mut ka = delta(9, false);
@@ -1333,7 +1343,10 @@ mod tests {
         let t0 = std::time::Instant::now();
         let ms = Duration::from_millis;
         saver.note_at(&delta(1, true), t0);
-        let saved = |p: &std::path::Path| crate::ctrl_state::NetmapCache::load(p).rev;
+        let saved = |p: &std::path::Path| {
+            let f = file(p);
+            crate::ctrl_state::NetmapCache::load(&f.path, &f.seal).rev
+        };
         assert_eq!(saved(&path), 1, "the first change is saved at once");
         saver.note_at(&delta(2, false), t0 + ms(999));
         assert_eq!(saved(&path), 1, "the next waits for the second to pass");
@@ -1347,7 +1360,7 @@ mod tests {
         // note() uses the clock: a fresh saver writes its first change at once.
         let path2 = dir.join("n.netmap");
         let mut fresh =
-            CacheSaver::new(Some(path2.clone()), Default::default(), no_resolver(), None);
+            CacheSaver::new(Some(file(&path2)), Default::default(), no_resolver(), None);
         fresh.note(&delta(7, true));
         assert_eq!(saved(&path2), 7);
 
@@ -1581,7 +1594,12 @@ mod tests {
         d.relays = Some(vec![rep("r-a", "relay.example:7000")]);
         cache.merge(&d);
         cache.relay_addrs = resolved.map(|a| vec![rep("r-a", a)]);
-        cache.save(path).unwrap();
+        cache.save(path, &offline_seal()).unwrap();
+    }
+
+    /// The seal of the maps [`start_offline`] loads.
+    fn offline_seal() -> crate::ctrl_state::NetmapSeal {
+        crate::ctrl_state::NetmapSeal::new(&[7; 32], "m", "n")
     }
 
     /// Starts an offline sync client (the controller is unreachable) on
@@ -1594,7 +1612,10 @@ mod tests {
             "n".into(),
             SigningKey::from_bytes(&[7; 32]),
             Advertise::default(),
-            Some(path.to_path_buf()),
+            Some(crate::ctrl_state::NetmapFile {
+                path: path.to_path_buf(),
+                seal: offline_seal(),
+            }),
             resolve,
         )
         .unwrap()
@@ -1678,14 +1699,12 @@ mod tests {
 
     #[test]
     fn ctrl_a_cache_of_addresses_only_starts_as_before() {
-        // As #386 saved it: `ip:port` entries, no resolved copy.
+        // As #386 saved it (sealed as #465 writes it): `ip:port` entries,
+        // no resolved copy.
         let dir = crate::ctrl_state::test_dir("ctrl-ip-cache");
         let path = dir.join("n.netmap");
-        std::fs::write(
-            &path,
-            br#"{"rev":9,"peers":{},"relays":[{"id":"r1","uri":"198.51.100.3:7000"}]}"#,
-        )
-        .unwrap();
+        let json = br#"{"rev":9,"peers":{},"relays":[{"id":"r1","uri":"198.51.100.3:7000"}]}"#;
+        std::fs::write(&path, offline_seal().seal(json).unwrap()).unwrap();
         let mut client = start_offline(&path, no_resolver());
         let first = client.poll_deltas().into_iter().next().expect("snapshot");
         assert_eq!(first.relays, Some(vec![rep("r1", "198.51.100.3:7000")]));
@@ -1896,7 +1915,11 @@ mod tests {
         let resolve: Resolver = Arc::new(|host: &str, port: u16| {
             (host == "relay.example").then(|| std::net::SocketAddr::from(([198, 51, 100, 9], port)))
         });
-        let mut saver = CacheSaver::new(Some(path.clone()), Default::default(), resolve, None);
+        let file = crate::ctrl_state::NetmapFile {
+            path: path.clone(),
+            seal: offline_seal(),
+        };
+        let mut saver = CacheSaver::new(Some(file), Default::default(), resolve, None);
         let mut d = delta(1, true);
         d.relays = Some(vec![rep("r-a", "relay.example:7000")]);
         let used = saver.take(d);
@@ -1950,8 +1973,12 @@ mod tests {
         let no_dns = |_: &str, _: u16| -> Option<std::net::SocketAddr> { None };
         let dir = crate::ctrl_state::test_dir("ctrl-refused-relays");
         let path = dir.join("n.netmap");
+        let seal = || crate::ctrl_state::NetmapSeal::new(&[4; 32], "m", "n");
         let mut saver = CacheSaver::new(
-            Some(path.clone()),
+            Some(crate::ctrl_state::NetmapFile {
+                path: path.clone(),
+                seal: seal(),
+            }),
             crate::ctrl_state::NetmapCache::default(),
             no_resolver(),
             None,
@@ -1985,7 +2012,7 @@ mod tests {
         }
         saver.flush();
         // A restart uses the last good list.
-        let back = crate::ctrl_state::NetmapCache::load(&path);
+        let back = crate::ctrl_state::NetmapCache::load(&path, &seal());
         assert_eq!(back.as_snapshot().relays, Some(good));
         let _ = std::fs::remove_dir_all(dir);
     }

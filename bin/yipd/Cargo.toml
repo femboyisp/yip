@@ -48,6 +48,7 @@ yip-ca = { workspace = true }
 ed25519-dalek = { version = "3" }
 rustc-hash = "2"
 zeroize = "1.8"
+ring = "0.17"
 
 [dev-dependencies]
 ed25519-dalek = { version = "3", default-features = false }
