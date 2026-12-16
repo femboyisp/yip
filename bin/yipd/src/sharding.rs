@@ -838,6 +838,11 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
 
     let mut sockets =
         crate::port::bind_udp_reuseport(config.listen, config.listen_port_auto, num_shards)?;
+    // The bound address from here on (the 8443 fallback, #467): shard 0's
+    // controller client and every shard's own-address check use it.
+    let configured_listen = config.listen;
+    let mut config = config;
+    config.listen = sockets[0].local_addr()?;
     if let Err(e) = yip_io::reuseport::steer_by_counter(
         &sockets[0],
         crate::handshake::PacketType::SteeredData as u8,
@@ -999,7 +1004,10 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 let mut manager = create_peer_manager(&cfg, &peers, shard_id, &relay_addrs)?;
                 manager.set_num_shards(num_shards);
                 manager.set_shard_id(shard_id);
-                manager.set_listen_addr(cfg.listen);
+                // `reload` compares the configured port; the rest uses
+                // the bound one (#467).
+                manager.set_listen_addr(configured_listen);
+                manager.set_bound_listen_addr(cfg.listen);
                 if shard_id == 0 {
                     let control_handle = if let Some(ref path) = cfg.control_socket {
                         Some(crate::control::ControlHandle::bind_configured(path, &cfg.control_roles)?)
