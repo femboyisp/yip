@@ -3,7 +3,9 @@
 //! `yip-ctrl` CLI and coordination service entrypoint (#370).
 //!
 //! Subcommands:
-//! - `yip-ctrl serve --listen <addr> --db <path> --admin-token-file <path> [--trusted-proxy <ip,...>]`
+//! - `yip-ctrl serve --listen <addr> --db <path> --admin-token-file <path> [--trusted-proxy <ip,...>]
+//!   [--relay-signing-key <path> [--relay-dwell-secs <s>] [--relay-hydrate-timeout-secs <s>]
+//!   [--relay-max-moves <n>] [--relay-unhealthy-hold-secs <s>]]`
 //! - `yip-ctrl mesh create --db <path> --name <name> [--ipv4-cidr <cidr>] [--ipv6-cidr <cidr>] [--ca-addr <addr>] [--ca-public <hex>]`
 //! - `yip-ctrl ticket create --db <path> --mesh <mesh_id> [--max-uses <n>] [--ttl-secs <secs>] [--bootstrap-token <hex>]`
 
@@ -15,6 +17,12 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use yip_ctrl::http::{serve_http, CtrlServerState};
 use yip_ctrl::presence::PresenceHub;
+use yip_ctrl::relay_http::{
+    load_or_create_relay_key, spawn_relay_reconciler, validate_timings, RECONCILE_INTERVAL,
+    RELAY_LONG_POLL_TIMEOUT,
+};
+use yip_ctrl::relay_hub::RelayHub;
+use yip_ctrl::relay_reconcile::MoveTimings;
 use yip_ctrl::store::StoreHandle;
 use yip_proto::ctrl::{CreateMeshRequest, CreateTicketRequest};
 
@@ -37,11 +45,41 @@ fn parse_flags(args: &[String]) -> HashMap<String, String> {
     flags
 }
 
+/// A numeric `--flag`, or `default` when absent; exits on a bad value.
+fn num_flag<T: std::str::FromStr>(flags: &HashMap<String, String>, name: &str, default: T) -> T {
+    match flags.get(name) {
+        None => default,
+        Some(s) => s.parse().unwrap_or_else(|_| {
+            eprintln!("error: invalid --{name} '{s}'");
+            std::process::exit(2);
+        }),
+    }
+}
+
+/// The relay move timings from the `--relay-*` flags (spec defaults).
+fn relay_timings(flags: &HashMap<String, String>) -> MoveTimings {
+    let d = MoveTimings::default();
+    let t = MoveTimings {
+        dwell_secs: num_flag(flags, "relay-dwell-secs", d.dwell_secs),
+        hydrate_timeout_secs: num_flag(flags, "relay-hydrate-timeout-secs", d.hydrate_timeout_secs),
+        unhealthy_after_secs: d.unhealthy_after_secs,
+        max_moves: num_flag(flags, "relay-max-moves", d.max_moves),
+        unhealthy_hold_secs: num_flag(flags, "relay-unhealthy-hold-secs", d.unhealthy_hold_secs),
+    };
+    if let Err(e) = validate_timings(&t, RELAY_LONG_POLL_TIMEOUT) {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
+    t
+}
+
 fn print_usage() {
     eprintln!(
         "yip-ctrl — self-hosted yip coordination service\n\n\
          Usage:\n  \
-           yip-ctrl serve --listen <ip:port> --db <sqlite-path> --admin-token-file <path> [--trusted-proxy <ip,...>]\n  \
+           yip-ctrl serve --listen <ip:port> --db <sqlite-path> --admin-token-file <path> [--trusted-proxy <ip,...>]\n      \
+             [--relay-signing-key <path> [--relay-dwell-secs 50] [--relay-hydrate-timeout-secs 60]\n      \
+             [--relay-max-moves 50] [--relay-unhealthy-hold-secs 600]]\n  \
            yip-ctrl mesh create --db <sqlite-path> --name <name> [--ipv4-cidr 10.42.0.0/16] [--ipv6-cidr <cidr>] [--ca-addr <ip:port>] [--ca-public <hex64>]\n  \
            yip-ctrl ticket create --db <sqlite-path> --mesh <mesh_id> [--max-uses 1] [--ttl-secs 3600] [--bootstrap-token <hex>]"
     );
@@ -84,11 +122,33 @@ async fn main() {
                 );
             }
 
-            let presence = Arc::new(PresenceHub::new());
-            let store = StoreHandle::open(&db, presence).unwrap_or_else(|e| {
-                eprintln!("error: failed to open database {}: {e}", db.display());
-                std::process::exit(1);
+            let relay_key = flags.get("relay-signing-key").map(|path| {
+                if path == "true" {
+                    eprintln!("error: --relay-signing-key needs a path");
+                    std::process::exit(2);
+                }
+                let key =
+                    load_or_create_relay_key(std::path::Path::new(path)).unwrap_or_else(|e| {
+                        eprintln!("error: {e}");
+                        std::process::exit(2);
+                    });
+                let pk: String = key
+                    .verifying_key()
+                    .to_bytes()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                eprintln!("relay manifest key: {pk}");
+                Arc::new(key)
             });
+            let timings = relay_timings(&flags);
+
+            let presence = Arc::new(PresenceHub::new());
+            let store =
+                StoreHandle::open(&db, presence, Arc::new(RelayHub::new())).unwrap_or_else(|e| {
+                    eprintln!("error: failed to open database {}: {e}", db.display());
+                    std::process::exit(1);
+                });
             let listener = TcpListener::bind(&listen).await.unwrap_or_else(|e| {
                 eprintln!("error: failed to bind {listen}: {e}");
                 std::process::exit(1);
@@ -119,9 +179,26 @@ async fn main() {
                         .collect()
                 })
                 .unwrap_or_default();
+            let relay_nudge = Arc::new(tokio::sync::Notify::new());
+            if relay_key.is_some() {
+                spawn_relay_reconciler(
+                    store.clone(),
+                    timings,
+                    RECONCILE_INTERVAL,
+                    std::time::Duration::from_secs(timings.unhealthy_after_secs),
+                    relay_nudge.clone(),
+                    shutdown_rx.clone(),
+                );
+            } else {
+                eprintln!("relay API off: no --relay-signing-key");
+            }
             let state = CtrlServerState {
                 enroll_limiter: Default::default(),
                 trusted_proxies: Arc::new(trusted_proxies),
+                relay_hub: store.relay_hub().clone(),
+                relay_nudge: relay_nudge.clone(),
+                relay_poll_hold: RELAY_LONG_POLL_TIMEOUT,
+                relay_key,
                 store,
                 admin_token: Arc::new(admin_token),
             };
@@ -152,10 +229,12 @@ async fn main() {
                 })
                 .unwrap_or_default();
             let allow_all = flags.get("allow-all").map(|s| s != "false").unwrap_or(true);
-            let store = StoreHandle::open(&db, Arc::new(PresenceHub::new())).unwrap_or_else(|e| {
-                eprintln!("error: failed to open database: {e}");
-                std::process::exit(1);
-            });
+            let store =
+                StoreHandle::open(&db, Arc::new(PresenceHub::new()), Arc::new(RelayHub::new()))
+                    .unwrap_or_else(|e| {
+                        eprintln!("error: failed to open database: {e}");
+                        std::process::exit(1);
+                    });
             let resp = store
                 .create_mesh(CreateMeshRequest {
                     name,
@@ -198,10 +277,12 @@ async fn main() {
                 }),
                 None => 3_600,
             };
-            let store = StoreHandle::open(&db, Arc::new(PresenceHub::new())).unwrap_or_else(|e| {
-                eprintln!("error: failed to open database: {e}");
-                std::process::exit(1);
-            });
+            let store =
+                StoreHandle::open(&db, Arc::new(PresenceHub::new()), Arc::new(RelayHub::new()))
+                    .unwrap_or_else(|e| {
+                        eprintln!("error: failed to open database: {e}");
+                        std::process::exit(1);
+                    });
             let resp = store
                 .create_ticket(
                     mesh_id,

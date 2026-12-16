@@ -1294,6 +1294,7 @@ pub fn dispatch_cmd(
                 ca_status: Some("Enforced (Root Ed25519) — Zero-Trust Admission".into()),
                 spsc_queue_drops: spsc_drops,
                 mesh_ipv4: pm.local_ipv4().map(|(ip, prefix)| format!("{ip}/{prefix}")),
+                relays: pm.relay_status(),
             }
         }
         ControlCmd::ListPeers => {
@@ -1919,6 +1920,7 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             ca_status,
             spsc_queue_drops,
             mesh_ipv4,
+            relays,
         } => {
             if !ok {
                 return Err("daemon reported status error");
@@ -1946,6 +1948,13 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             let _ = writeln!(out, "  CA Gating:  \x1b[32m{ca_str}\x1b[0m");
             let _ = writeln!(out, "  Uptime:     {}", format_duration(*uptime_secs));
             let _ = writeln!(out, "  Peers:      {peers_count} configured");
+            if !relays.is_empty() {
+                let list: Vec<String> = relays
+                    .iter()
+                    .map(|r| format!("{} ({})", r.id, if r.up { "up" } else { "down" }))
+                    .collect();
+                let _ = writeln!(out, "  Relays:     {}", list.join(", "));
+            }
             if *spsc_queue_drops > 0 {
                 let _ = writeln!(out, "  Ring Drops: \x1b[31m{spsc_queue_drops}\x1b[0m");
             }
@@ -4380,6 +4389,7 @@ mod tests {
             ca_status: None,
             spsc_queue_drops: 0,
             mesh_ipv4: None,
+            relays: Vec::new(),
         };
         let text_zero = format_cli_status(&resp_zero).unwrap();
         assert!(!text_zero.contains("Ring Drops"));
@@ -4401,6 +4411,7 @@ mod tests {
             ca_status: None,
             spsc_queue_drops: 42,
             mesh_ipv4: None,
+            relays: Vec::new(),
         };
         let text_nonzero = format_cli_status(&resp_nonzero).unwrap();
         assert!(text_nonzero.contains("Ring Drops: \x1b[31m42\x1b[0m\n"));
@@ -4434,6 +4445,7 @@ mod tests {
             ca_status: None,
             spsc_queue_drops: 0,
             mesh_ipv4: None,
+            relays: Vec::new(),
         };
         assert_eq!(
             format_cli_status(&resp_not_ok),

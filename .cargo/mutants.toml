@@ -379,6 +379,20 @@ exclude_re = [
     #       TcpStream's flush is a no-op, and rustls' StreamOwned::write already
     #       pushes the TLS records out (complete_io), so nothing is left to flush.
     "bin/yipd/src/ctrl_conn\\.rs:.*replace <impl Write for CtrlConn>::flush -> io::Result<\\(\\)> with Ok\\(\\(\\)\\)",
+    # #386 relay pull. Equivalent: decode_hex (ASCII hex only) and the
+    # [u8; 16] conversion reject every id the length/hex check would.
+    "crates/yip-rendezvous/src/ctrl_pull\\.rs:.*replace \\|\\| with && in parse_network_id",
+    # Equivalent: equal versions return earlier in judge, so < and <= agree.
+    "crates/yip-rendezvous/src/ctrl_pull\\.rs:.*replace < with <= in judge",
+    # Untestable: a best-effort directory fsync, for durability across a crash.
+    "crates/yip-rendezvous/src/ctrl_pull\\.rs:.*replace sync_dir with \\(\\)",
+    # #386 relay set. Untestable: the fallback when the OS RNG fails.
+    "bin/yipd/src/relay_set\\.rs:.*replace (/|\\*) with .* in os_rng",
+    # Equivalent in test builds: the debug_assert above it fires first.
+    "bin/yipd/src/relay_set\\.rs:.*replace < with <= in RelaySet::push",
+    # Equivalent: at most MAX_RELAYS (2) slots, so `i < 8` and `i <= 8` agree.
+    "bin/yipd/src/relay_set\\.rs:.*replace < with <= in RelaySet::(due_self_lookups|pick)",
+    "bin/yipd/src/peer_manager/mod\\.rs:.*replace < with <= in PeerManager::relay_peer_pass",
     # 53. `run_cli_top` only hands `top` the control socket, stdout and a
     #     pause that sleeps and always goes on, so it returns only on a write
     #     error and no test can wait for it. `top` itself is tested (#437).

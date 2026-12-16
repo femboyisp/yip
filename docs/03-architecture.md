@@ -21,6 +21,7 @@ For automated benchmarks, performance analysis, and tuning, see [testing-and-ben
   - [Handshake Wire Message Breakdown](#handshake-wire-message-breakdown)
   - [120-Second Epoch Ratchet & Rekey Overlap Window](#120-second-epoch-ratchet--rekey-overlap-window)
   - [Topology Orchestration & Blind Relay Signaling](#topology-orchestration--blind-relay-signaling)
+  - [Relay Assignment, Moves & Roots Trust (`yip-ctrl`)](#relay-assignment-moves--roots-trust-yip-ctrl)
 - [3. Cryptographic Self-Certifying IPv6 Addressing](#3-cryptographic-self-certifying-ipv6-addressing)
   - [Overlay Addressing in `fd00::/8` (RFC 4193 ULA)](#overlay-addressing-in-fd008-rfc-4193-ula)
   - [Derivation Algorithm & Byte-Level Layout](#derivation-algorithm--byte-level-layout)
@@ -254,6 +255,16 @@ When peers cannot achieve direct point-to-point UDP connectivity due to asymmetr
 - **STUN & Port Prediction**: Probes external mapping via rendezvous servers to detect port-preservation or sequential port allocations.
 - **Blind DERP Relaying**: If direct hole punching fails, traffic falls back to an authenticated, end-to-end encrypted relay server ([`crates/yip-rendezvous`](../crates/yip-rendezvous)). Relays forward opaque encrypted datagrams without possessing decryption keys.
 - **Dynamic Roaming**: When a mobile peer switches network paths (e.g., Wi-Fi to cellular), the data plane validates the peer's authenticating tag and automatically updates the remote endpoint mapping without renegotiating the Noise session.
+
+### Relay Assignment, Moves & Roots Trust (`yip-ctrl`)
+
+One relay cannot hold every network, so a network is served by **one or two UDP relays**, and `yipd` registers with both. Three pieces fit together (operator reference: [Relay Sharding with `yip-ctrl`](02-configuration.md#relay-sharding-with-yip-ctrl-two-relays-per-network)).
+
+- **Assignment lives in `yip-ctrl`, never in `yipd`.** The controller scores its relay pool with weighted rendezvous (HRW) hashing, takes the best relay as primary and the best one in a different region and ASN as secondary, and stores the pair, so adding a relay moves nothing. A node receives only its own network's list in the `relays` field of its sync stream (`NetmapDelta`), checks it, and caches it with its controller state. Self-lookups at each relay give liveness, so failover needs no relay change.
+- **Moves change one slot at a time**: hydrate the new relay (it pulls the network's roots and the controller waits for its acknowledgement), publish the new list, dwell for two refresh intervals plus 10 s while the kept relay carries every node, then remove the network from the old relay. Every published list shares a relay with the one before, and a move's phase is persisted, so a controller restart resumes it. A relay that does not apply a network in time gets no new slots for 10 minutes.
+- **Relays pull their roots and verify them themselves.** A relay long-polls `GET /v1/relays/roots`; the answer is signed by the controller key (replay-guarded by a saved revision), but that key only authenticates delivery. The CA a network trusts is checked at the relay: a *self-certifying* network id (`0x59 || BLAKE3("yip network id v1" || genesis CA key)[..15]`) is accepted only with a root set chain that starts at the genesis key the id commits to, so a compromised controller can move networks between relays (an outage at worst) but cannot let another CA's nodes into a network. A legacy id is pinned on first sight. A relay whose controller is unreachable keeps serving from disk.
+
+Relay-to-relay sync is deliberately absent: lists that share a relay always connect, so a move is one slot at a time and nothing is copied between relays.
 
 ---
 

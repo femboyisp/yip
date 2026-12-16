@@ -241,6 +241,8 @@ sudo yipd --control https://ctrl.example.net --ticket yip-tkt-... --device yip0 
 
 Killing `yip-ctrl` leaves all existing tunnels and routes running undisturbed; when `yip-ctrl` restarts, nodes reconnect with `?since=<last_rev>` and receive only missed deltas.
 
+**Relay sharding.** Give `yipd` two relays (`rendezvous=` plus `rendezvous_secondary=`) for failover, or let `yip-ctrl` assign each CA mesh a primary and a secondary relay (`yip-ctrl serve --relay-signing-key <path>`); relays pull their networks' roots from the controller (`yip-rendezvous --ctrl-url ...`) and verify each network's CA themselves. See [Relay Sharding with `yip-ctrl`](docs/02-configuration.md#relay-sharding-with-yip-ctrl-two-relays-per-network).
+
 ---
 
 ## Comprehensive 6-Pillar Feature Showcase

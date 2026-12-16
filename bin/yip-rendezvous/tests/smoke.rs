@@ -329,3 +329,53 @@ fn server_refuses_to_start_without_roots_unless_unsigned_is_allowed() {
         );
     }
 }
+
+/// #386: `--unpin` drops a pin and exits without serving; the pull flags are
+/// refused without `--roots-dir`.
+#[test]
+fn unpin_runs_once_and_pull_flags_need_a_roots_dir() {
+    let dir = std::env::temp_dir().join(format!("yip-rdv-smoke-unpin-{}", std::process::id()));
+    let pins = dir.join(".pins");
+    std::fs::create_dir_all(&pins).unwrap();
+    let id = "0123456789abcdef0123456789abcdef";
+    std::fs::write(pins.join(id), "v 1\n").unwrap();
+    let bin = env!("CARGO_BIN_EXE_yip-rendezvous");
+    let unpin = || {
+        Command::new(bin)
+            .args(["--roots-dir", dir.to_str().unwrap(), "--unpin", id])
+            .output()
+            .expect("run unpin")
+    };
+    let out = unpin();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("unpinned"));
+    assert!(!pins.join(id).exists());
+    let out = unpin();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("not pinned"));
+
+    // --unpin with a pull flag is a usage error.
+    let out = Command::new(bin)
+        .args(["--roots-dir", dir.to_str().unwrap(), "--unpin", id])
+        .args(["--ctrl-url", "http://127.0.0.1:1"])
+        .output()
+        .expect("run unpin");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--unpin"));
+
+    let out = Command::new(bin)
+        .args(["--unpin", id])
+        .output()
+        .expect("run unpin");
+    assert_eq!(out.status.code(), Some(2));
+
+    let out = Command::new(bin)
+        .args(["127.0.0.1:0", "--ctrl-url", "http://127.0.0.1:1"])
+        .args(["--relay-id", "r1", "--relay-token-file", "/nonexistent"])
+        .args(["--ctrl-pubkey", &"ab".repeat(32)])
+        .output()
+        .expect("run server");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--roots-dir"));
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -1071,3 +1071,112 @@ pub(super) fn expired_cert_bytes(pm: &PeerManager, idx: usize) -> Vec<u8> {
     cert.encode(&mut bytes);
     bytes
 }
+
+// ── #386: two relays ────────────────────────────────────────────────────
+
+/// The secondary relay's address in the two-relay tests.
+pub(super) fn mock_server2() -> SocketAddr {
+    "203.0.113.2:51821".parse().unwrap()
+}
+
+/// The messages a `MockRdv` was asked to send.
+pub(super) type SentLog = std::rc::Rc<std::cell::RefCell<Vec<yip_rendezvous::Message>>>;
+
+/// `pm_with_mock_rdv` plus a second `MockRdv` relay at [`mock_server2`].
+/// Returns the manager and each relay's sent log (primary, secondary).
+pub(super) fn pm_with_two_mock_rdvs(
+    local: &yip_crypto::Keypair,
+    peers: &[PeerConfig],
+) -> (PeerManager, SentLog, SentLog) {
+    let (mut pm, sent_a) = pm_with_mock_rdv(local, peers);
+    let sent_b = add_mock_secondary(&mut pm);
+    (pm, sent_a, sent_b)
+}
+
+/// Add a `MockRdv` secondary relay at [`mock_server2`] to `pm`.
+pub(super) fn add_mock_secondary(pm: &mut PeerManager) -> SentLog {
+    let sent = SentLog::default();
+    pm.add_relay(
+        "secondary".to_string(),
+        Box::new(MockRdv {
+            server: mock_server2(),
+            sent: sent.clone(),
+        }),
+    );
+    sent
+}
+
+/// A rendezvous `Message` as the server would put it on the wire.
+pub(super) fn rdv_bytes(msg: &yip_rendezvous::Message) -> Vec<u8> {
+    let mut buf = Vec::new();
+    yip_rendezvous::encode(msg, &mut buf);
+    buf
+}
+
+/// The rendezvous messages in `out` sent to `dst`.
+pub(super) fn rdv_msgs_to(out: &[EgressDatagram], dst: SocketAddr) -> Vec<yip_rendezvous::Message> {
+    out.iter()
+        .filter(|d| d.dst == dst)
+        .filter_map(|d| yip_rendezvous::decode(&d.bytes))
+        .collect()
+}
+
+/// Answer every self-`Lookup` in `out` that went to a relay in `alive`,
+/// as that relay would (a `PeerInfo` for our own node id).
+pub(super) fn answer_self_lookups(
+    pm: &mut PeerManager,
+    out: &[EgressDatagram],
+    alive: &[SocketAddr],
+    now_ms: u64,
+) {
+    let me = pm.local_node_id;
+    for d in out {
+        if !alive.contains(&d.dst) {
+            continue;
+        }
+        if let Some(yip_rendezvous::Message::Lookup { node }) = yip_rendezvous::decode(&d.bytes) {
+            if node == me {
+                let answer = rdv_bytes(&yip_rendezvous::Message::PeerInfo {
+                    node: me,
+                    reflexive: "198.51.100.1:40000".parse().unwrap(),
+                    record: None,
+                });
+                let _ = pm.on_udp(d.dst, &answer, now_ms);
+            }
+        }
+    }
+}
+
+/// Answer every `Lookup` for `node` in `out` that went to a relay in
+/// `holders` with a `PeerInfo` (reflexive port `port`), and every one that
+/// went to a relay in `not_holders` with a `NotFound`, as those relays would.
+pub(super) fn answer_peer_lookups(
+    pm: &mut PeerManager,
+    out: &[EgressDatagram],
+    node: NodeId,
+    holders: &[SocketAddr],
+    not_holders: &[SocketAddr],
+    now_ms: u64,
+) {
+    for d in out {
+        let Some(yip_rendezvous::Message::Lookup { node: n }) = yip_rendezvous::decode(&d.bytes)
+        else {
+            continue;
+        };
+        if n != node {
+            continue;
+        }
+        let answer = if holders.contains(&d.dst) {
+            yip_rendezvous::Message::PeerInfo {
+                node,
+                reflexive: "198.51.100.7:40007".parse().unwrap(),
+                record: None,
+            }
+        } else if not_holders.contains(&d.dst) {
+            yip_rendezvous::Message::NotFound { node }
+        } else {
+            continue;
+        };
+        let _ = pm.on_udp(d.dst, &rdv_bytes(&answer), now_ms);
+    }
+}

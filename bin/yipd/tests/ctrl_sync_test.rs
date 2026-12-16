@@ -9,6 +9,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use yip_ctrl::http::{serve_http, CtrlServerState};
 use yip_ctrl::presence::PresenceHub;
+use yip_ctrl::relay_hub::RelayHub;
 use yip_ctrl::store::StoreHandle;
 use yip_proto::ctrl::{CreateMeshRequest, CreateTicketRequest};
 use yipd::ctrl_client::{
@@ -32,13 +33,17 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
     // 1. Start yip-ctrl backed by an on-disk SQLite DB.
     let (ctrl_addr, store, shutdown1) = rt.block_on(async {
         let presence = Arc::new(PresenceHub::new());
-        let store = StoreHandle::open(&db_path, presence).unwrap();
+        let store = StoreHandle::open(&db_path, presence, Arc::new(RelayHub::new())).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = watch::channel(false);
         let state = CtrlServerState {
             enroll_limiter: Arc::new(yip_ctrl::http::EnrollLimiter::new(u32::MAX)),
             trusted_proxies: Default::default(),
+            relay_key: None,
+            relay_hub: store.relay_hub().clone(),
+            relay_nudge: Default::default(),
+            relay_poll_hold: yip_ctrl::relay_http::RELAY_LONG_POLL_TIMEOUT,
             store: store.clone(),
             admin_token: Arc::new("admin-secret".into()),
         };
@@ -164,12 +169,16 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
     //    Node A reconnects and receives Node C via incremental delta without losing B.
     let (store2, shutdown2) = rt.block_on(async {
         let presence = Arc::new(PresenceHub::new());
-        let store = StoreHandle::open(&db_path, presence).unwrap();
+        let store = StoreHandle::open(&db_path, presence, Arc::new(RelayHub::new())).unwrap();
         let listener = TcpListener::bind(ctrl_addr).await.unwrap();
         let (tx, rx) = watch::channel(false);
         let state = CtrlServerState {
             enroll_limiter: Arc::new(yip_ctrl::http::EnrollLimiter::new(u32::MAX)),
             trusted_proxies: Default::default(),
+            relay_key: None,
+            relay_hub: store.relay_hub().clone(),
+            relay_nudge: Default::default(),
+            relay_poll_hold: yip_ctrl::relay_http::RELAY_LONG_POLL_TIMEOUT,
             store: store.clone(),
             admin_token: Arc::new("admin-secret".into()),
         };

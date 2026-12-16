@@ -17,7 +17,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use yip_proto::ctrl::{CtrlEnrollResponse, CtrlPeer, NetmapDelta};
+use yip_proto::ctrl::{CtrlEnrollResponse, CtrlPeer, NetmapDelta, RelayEndpoint};
 
 use crate::config::{hex_encode, hex_to_32, Config};
 use crate::ctrl_client::{CtrlOptions, EnrollParams};
@@ -532,6 +532,11 @@ pub struct NetmapCache {
     pub self_ipv6: Option<String>,
     /// By public key (hex).
     pub peers: BTreeMap<String, CtrlPeer>,
+    /// The controller's latest relay list (#386), hostnames already
+    /// resolved: a restart without the controller uses it, not a
+    /// `rendezvous=` from before a move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relays: Option<Vec<RelayEndpoint>>,
 }
 
 impl NetmapCache {
@@ -555,6 +560,10 @@ impl NetmapCache {
         if d.self_ipv6.is_some() {
             self.self_ipv6 = d.self_ipv6.clone();
         }
+        // `None` leaves the list as it was, on a snapshot too.
+        if d.relays.is_some() {
+            self.relays = d.relays.clone();
+        }
         // A snapshot sets the revision outright (see the sync client).
         self.rev = if d.full_snapshot {
             d.rev
@@ -573,6 +582,7 @@ impl NetmapCache {
             upsert_peers: self.peers.values().cloned().collect(),
             remove_peers: Vec::new(),
             keepalive: false,
+            relays: self.relays.clone(),
         }
     }
 
@@ -1015,6 +1025,7 @@ mod tests {
             upsert_peers: up.iter().map(|p| peer(p)).collect(),
             remove_peers: rm.iter().map(|s| s.to_string()).collect(),
             keepalive: false,
+            relays: None,
         }
     }
 
@@ -1052,6 +1063,41 @@ mod tests {
 
         std::fs::write(&path, b"junk").unwrap();
         assert_eq!(NetmapCache::load(&path), NetmapCache::default());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_cached_relay_list_follows_the_controller_and_survives_a_restart() {
+        use yip_proto::ctrl::RelayEndpoint;
+        let dir = test_dir("netmap-relays");
+        let list = |uri: &str| {
+            Some(vec![RelayEndpoint {
+                id: "r".into(),
+                uri: uri.into(),
+            }])
+        };
+        let mut m = NetmapCache::default();
+        m.merge(&d(1, true, &["a"], &[]));
+        assert_eq!(m.relays, None);
+        let mut with = d(2, false, &[], &[]);
+        with.relays = list("198.51.100.1:7000");
+        m.merge(&with);
+        // No list: unchanged, even on a full snapshot.
+        m.merge(&d(3, true, &["a"], &[]));
+        assert_eq!(m.relays, list("198.51.100.1:7000"));
+        let mut next = d(4, false, &[], &[]);
+        next.relays = list("198.51.100.2:7000");
+        m.merge(&next);
+
+        let path = netmap_path(&dir.join("s"));
+        m.save(&path).unwrap();
+        let back = NetmapCache::load(&path);
+        assert_eq!(back.relays, list("198.51.100.2:7000"));
+        assert_eq!(back.as_snapshot().relays, list("198.51.100.2:7000"));
+        // A cache from before #386 has no list, and still loads.
+        std::fs::write(&path, br#"{"rev":7,"peers":{}}"#).unwrap();
+        let old = NetmapCache::load(&path);
+        assert_eq!((old.rev, old.relays), (7, None));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

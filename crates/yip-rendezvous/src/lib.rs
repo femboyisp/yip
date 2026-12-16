@@ -3,6 +3,7 @@
 //! the pure server state machine.
 #![forbid(unsafe_code)]
 
+pub mod ctrl_pull;
 pub mod proto;
 pub mod roots_dir;
 pub mod server;

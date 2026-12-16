@@ -845,19 +845,20 @@ mod tests {
         // needs a configured `Rendezvous` to succeed. Wire up the same
         // `MockRdv` the rendezvous-wiring tests use.
         let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        pm.rendezvous = Some(Box::new(MockRdv {
-            server: mock_server(),
-            sent,
-        }));
-        // Pre-mark registration done, and push its refresh interval out
-        // past this test's horizon, so `tick_dispatch`'s periodic
-        // registration refresh (a `Register` datagram, wire tag 0 — the same
-        // numeric value as `PacketType::HandshakeInit`) never fires and
-        // confounds the `has_handshake_init`/`has_relayed_handshake_init`
-        // assertions below.
-        pm.registered_once = true;
-        pm.last_register_ms = 150;
-        pm.reg_refresh_ms = u64::MAX;
+        pm.add_relay(
+            mock_server().to_string(),
+            Box::new(MockRdv {
+                server: mock_server(),
+                sent,
+            }),
+        );
+        // Pre-mark registration done (and its self-lookup sent), so
+        // `tick_dispatch`'s registration refresh (a `Register` datagram,
+        // wire tag 0 — the same numeric value as `PacketType::HandshakeInit`)
+        // does not fire within this test's horizon and confound the
+        // `has_handshake_init`/`has_relayed_handshake_init` assertions below.
+        pm.relays.registered(0, 150);
+        let _ = pm.relays.due_self_lookups(150, 0);
 
         // Past the interval (age 150 >= 100): a relay peer now rekeys here,
         // just like a direct peer (see

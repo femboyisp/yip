@@ -1958,7 +1958,8 @@ fn jitter_ms_within_bounds_and_not_constant() {
 /// `if obf_key.is_some() { jitter_ms(base) } else { base }`. With obf off
 /// (`obf_key: None`) that expression must yield exactly `base` every
 /// time — never a jittered value — so a timer built from it fires at
-/// exactly the base interval, byte-identical to pre-3a timing.
+/// exactly the base interval, byte-identical to pre-3a timing. (The
+/// registration refresh is the exception: jittered 16-24 s always, #386.)
 #[test]
 fn obf_off_gating_yields_exact_base_interval() {
     let obf_key: Option<[u8; 16]> = None;
@@ -1968,13 +1969,23 @@ fn obf_off_gating_yields_exact_base_interval() {
         } else {
             HANDSHAKE_RETRY_MS
         };
-        let reg_ms = if obf_key.is_some() {
-            jitter_ms(REG_REFRESH_MS)
-        } else {
-            REG_REFRESH_MS
-        };
         assert_eq!(retry_ms, HANDSHAKE_RETRY_MS);
-        assert_eq!(reg_ms, REG_REFRESH_MS);
+    }
+    // The registration refresh is jittered 16-24 s whatever `obf_key` is (#386).
+    let local = generate_keypair();
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[]);
+    for round in 0..8u64 {
+        let t = round * 100_000;
+        pm.relays.registered(0, t);
+        assert!(
+            pm.relays.due_registrations(t + 15_999).is_empty(),
+            "no refresh before 16 s"
+        );
+        assert_eq!(
+            pm.relays.due_registrations(t + 24_000),
+            vec![0],
+            "a refresh by 24 s"
+        );
     }
 }
 
@@ -4093,6 +4104,7 @@ fn rendezvous_traffic_is_paced_and_reaches_every_peer() {
     let wanted: std::collections::HashSet<_> =
         peers.iter().map(|p| node_id(&p.public_key)).collect();
     let (mut pm, _sent) = pm_with_mock_rdv(&local, &peers);
+    let me = pm.local_node_id;
 
     let mut reached = std::collections::HashSet::new();
     let mut to_server = std::collections::BTreeMap::<u64, usize>::new();
@@ -4105,7 +4117,8 @@ fn rendezvous_traffic_is_paced_and_reaches_every_peer() {
                 }
                 *to_server.entry(now / 1_000).or_default() += 1;
                 match yip_rendezvous::decode(&d.bytes) {
-                    Some(yip_rendezvous::Message::Lookup { node }) => {
+                    // Our own node: a self-lookup (#386), not a peer.
+                    Some(yip_rendezvous::Message::Lookup { node }) if node != me => {
                         reached.insert(node);
                     }
                     Some(yip_rendezvous::Message::RelaySend { dst, .. }) => {
@@ -4117,7 +4130,8 @@ fn rendezvous_traffic_is_paced_and_reaches_every_peer() {
         }
         now += 10;
     }
-    // Registration refreshes (one per 20 s) ride on top of the budget.
+    // Registration refreshes (one per 16-24 s) and the self-lookups (one per
+    // 2 s at most) ride on top of the budget.
     let limit = super::SERVER_SEND_BUDGET_PER_SEC as usize + 2;
     let worst = to_server.values().copied().max().unwrap_or(0);
     assert!(
@@ -5695,7 +5709,7 @@ fn route_tun_index_ipv4_single_peer_with_membership_and_no_v4_routes() {
 fn is_shard0_control_datagram_obf_types_rdv_and_roam_budget() {
     let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], 100);
     let rdv: SocketAddr = "10.0.0.99:51821".parse().unwrap();
-    pm.set_rdv_server_addr(Some(rdv));
+    pm.set_rdv_server_addrs(vec![rdv]);
     assert!(pm.is_shard0_control_datagram(rdv, &[0xFF, 0, 1]));
 
     let psk = [0x55u8; 32];
@@ -6201,6 +6215,77 @@ fn a_renewed_cert_is_installed_only_if_it_is_this_nodes_and_verifies() {
     assert_eq!(pm.cert_renewal.last_error.as_deref(), Some("refused"));
 }
 
+/// The relays are bound at start, so a reload that changes
+/// `rendezvous_secondary` keeps the running ones and reports the key as
+/// needing a restart (#386).
+#[test]
+fn reload_flags_a_changed_secondary_relay_as_restart_required() {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let local = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    /// Removes the temp dir however the test ends.
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir =
+        TempDir(std::env::temp_dir().join(format!("yipd-reload-secondary-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    // Another test may hold a strict umask while this runs (control socket
+    // binds use `yip_io::with_umask`); give the directory its mode outright.
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir.0, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let conf = dir.0.join("yipd.conf");
+    let base = format!(
+        "local_private={}\nlocal_public={}\n\
+         peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+         peer_endpoint=127.0.0.1:51820\nlisten=127.0.0.1:{}\ndevice=yip0\n\
+         rendezvous=203.0.113.1:51821\n",
+        hex(&local.private),
+        hex(&local.public),
+        pm.listen_port
+    );
+    let reload = |pm: &mut PeerManager, extra: &str| {
+        std::fs::write(&conf, format!("{base}{extra}")).unwrap();
+        pm.reload_config(Some(conf.to_str().unwrap())).unwrap()
+    };
+    let flagged = |r: &ReloadReport| r.restart_required.contains(&"rendezvous_secondary");
+
+    // None configured at start: unchanged is quiet, an added one is flagged.
+    assert!(!flagged(&reload(&mut pm, "")));
+    let added = reload(&mut pm, "rendezvous_secondary=203.0.113.2:51821\n");
+    assert!(flagged(&added), "{added:?}");
+    assert!(
+        added.summary().contains("restart required"),
+        "{}",
+        added.summary()
+    );
+
+    // Configured at start: the same value is quiet, another one or none is flagged.
+    pm.set_configured_secondary(Some(crate::config::Rendezvous::Udp(
+        "203.0.113.2:51821".parse().unwrap(),
+    )));
+    assert!(!flagged(&reload(
+        &mut pm,
+        "rendezvous_secondary=203.0.113.2:51821\n"
+    )));
+    assert!(flagged(&reload(
+        &mut pm,
+        "rendezvous_secondary=203.0.113.3:51821\n"
+    )));
+    assert!(flagged(&reload(&mut pm, "")));
+}
+
 /// `cert=` and `threshold_ca_server` are read at start only, so `reload`
 /// refuses to change them rather than renew to the old file or CA (#422).
 #[test]
@@ -6398,6 +6483,979 @@ fn tick_starts_a_renewal_at_70_percent_every_5_s() {
     backing_off.cert_renewal.failed(5_000, "refused".into(), 0);
     backing_off.tick(5_000);
     assert!(!backing_off.cert_renewal.in_progress());
+}
+
+// ── #386: one or two relays ─────────────────────────────────────────────
+
+/// A rendezvous-only peer (no endpoint): reached only through a relay.
+fn rdv_only_peer(kp: &yip_crypto::Keypair) -> PeerConfig {
+    PeerConfig {
+        public_key: kp.public,
+        endpoint: None,
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    }
+}
+
+fn peer_info(node: NodeId) -> Vec<u8> {
+    rdv_bytes(&yip_rendezvous::Message::PeerInfo {
+        node,
+        reflexive: "198.51.100.7:40007".parse().unwrap(),
+        record: None,
+    })
+}
+
+fn is_register(m: &yip_rendezvous::Message) -> bool {
+    matches!(
+        m,
+        yip_rendezvous::Message::Register { .. } | yip_rendezvous::Message::RegisterSigned { .. }
+    )
+}
+
+#[test]
+fn registers_with_both_relays() {
+    let local = generate_keypair();
+    let (mut pm, _a, _b) = pm_with_two_mock_rdvs(&local, &[]);
+    let me = pm.local_node_id;
+    let both = [mock_server(), mock_server2()];
+    let mut regs = [0usize; 2];
+    let mut self_lookups = [0usize; 2];
+    let mut t = 0;
+    while t <= 30_000 {
+        let out = pm
+            .tick(t)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        for (k, server) in both.iter().enumerate() {
+            for m in rdv_msgs_to(&out, *server) {
+                if is_register(&m) {
+                    regs[k] += 1;
+                    if t == 0 {
+                        // Registered at once, then looked itself up there.
+                        assert!(rdv_msgs_to(&out, *server).iter().any(
+                            |m| matches!(m, yip_rendezvous::Message::Lookup { node } if *node == me)
+                        ));
+                    }
+                }
+                if matches!(m, yip_rendezvous::Message::Lookup { node } if node == me) {
+                    self_lookups[k] += 1;
+                }
+            }
+        }
+        answer_self_lookups(&mut pm, &out, &both, t);
+        if t == 0 {
+            assert_eq!(regs, [1, 1], "both relays get a registration at once");
+        }
+        t += 100;
+    }
+    // 30 s: the first registration plus one or two jittered (16-24 s) refreshes.
+    for k in 0..2 {
+        assert!(
+            (2..=3).contains(&regs[k]),
+            "relay {k}: {} registrations in 30 s",
+            regs[k]
+        );
+        assert_eq!(
+            self_lookups[k], regs[k],
+            "relay {k}: one self-lookup per registration while it answers"
+        );
+    }
+    assert!(pm.relays.is_up(0) && pm.relays.is_up(1));
+}
+
+#[test]
+fn a_peer_found_on_the_secondary_is_relayed_there() {
+    let local = generate_keypair();
+    let peer_kp = generate_keypair();
+    let (mut pm, sent_a, sent_b) = pm_with_two_mock_rdvs(&local, &[rdv_only_peer(&peer_kp)]);
+    let peer_node = node_id(&peer_kp.public);
+    let both = [mock_server(), mock_server2()];
+
+    let out = pm
+        .tick(0)
+        .map(<[EgressDatagram]>::to_vec)
+        .unwrap_or_default();
+    for server in both {
+        assert!(
+            rdv_msgs_to(&out, server).iter().any(
+                |m| matches!(m, yip_rendezvous::Message::Lookup { node } if *node == peer_node)
+            ),
+            "the peer is looked up at {server}"
+        );
+    }
+    answer_self_lookups(&mut pm, &out, &both, 0);
+    // Only the secondary holds the peer.
+    let not_found = rdv_bytes(&yip_rendezvous::Message::NotFound { node: peer_node });
+    let _ = pm.on_udp(mock_server(), &not_found, 1);
+    let _ = pm.on_udp(mock_server2(), &peer_info(peer_node), 1);
+    assert_eq!(pm.peers[0].relay_track.found, 0b10);
+
+    // Punch fails (nobody answers); the peer escalates to the relay.
+    let mut relayed_at = None;
+    let mut t = 100;
+    while t <= 60_000 {
+        let out = pm
+            .tick(t)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        answer_self_lookups(&mut pm, &out, &both, t);
+        assert!(
+            rdv_msgs_to(&out, mock_server())
+                .iter()
+                .all(|m| !matches!(m, yip_rendezvous::Message::RelaySend { .. })),
+            "nothing is relayed through the primary"
+        );
+        if rdv_msgs_to(&out, mock_server2()).iter().any(
+            |m| matches!(m, yip_rendezvous::Message::RelaySend { dst, .. } if *dst == peer_node),
+        ) {
+            relayed_at = Some(t);
+            break;
+        }
+        t += 100;
+    }
+    assert!(
+        relayed_at.is_some(),
+        "the relayed handshake goes to the secondary"
+    );
+    assert!(
+        pm.relays.is_up(0),
+        "the primary is up: the choice came from found"
+    );
+    assert!(sent_a
+        .borrow()
+        .iter()
+        .all(|m| !matches!(m, yip_rendezvous::Message::RelaySend { .. })));
+    assert!(sent_b
+        .borrow()
+        .iter()
+        .any(|m| matches!(m, yip_rendezvous::Message::RelaySend { .. })));
+}
+
+/// An established relayed peer, found on both relays.
+fn relayed_peer_on_two_relays() -> (PeerManager, NodeId) {
+    let (mut pm, _local, peer_kp, _tag) = established_relay_pm(u64::MAX / 4);
+    let _ = add_mock_secondary(&mut pm);
+    let node = node_id(&peer_kp.public);
+    let _ = pm.on_udp(mock_server(), &peer_info(node), 0);
+    let _ = pm.on_udp(mock_server2(), &peer_info(node), 0);
+    assert_eq!(pm.peers[0].relay_track.found, 0b11);
+    (pm, node)
+}
+
+#[test]
+fn relayed_traffic_moves_to_the_other_relay_when_the_primary_goes_down() {
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    let both = [mock_server(), mock_server2()];
+    // Steady state, both relays answering.
+    let mut t = 0;
+    while t < 40_000 {
+        let out = pm
+            .tick(t)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        answer_self_lookups(&mut pm, &out, &both, t);
+        assert_eq!(
+            pm.relay_wrap(0, vec![0xAA]).map(|d| d.dst),
+            Some(mock_server()),
+            "both up: the primary"
+        );
+        t += 100;
+    }
+    // The primary dies.
+    let died = t;
+    let mut moved = None;
+    while t < died + 30_000 {
+        let out = pm
+            .tick(t)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        answer_self_lookups(&mut pm, &out, &[mock_server2()], t);
+        if pm.relay_wrap(0, vec![0xAA]).map(|d| d.dst) == Some(mock_server2()) {
+            moved = Some(t);
+            break;
+        }
+        t += 100;
+    }
+    let moved = moved.expect("relayed traffic moves to the secondary");
+    assert!(
+        moved - died <= 11_000,
+        "moved {} ms after the primary died",
+        moved - died
+    );
+    // And back once the primary answers again.
+    let mut back = false;
+    while t < moved + 60_000 {
+        let out = pm
+            .tick(t)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        answer_self_lookups(&mut pm, &out, &both, t);
+        if pm.relay_wrap(0, vec![0xAA]).map(|d| d.dst) == Some(mock_server()) {
+            back = true;
+            break;
+        }
+        t += 100;
+    }
+    assert!(
+        back,
+        "the primary takes the traffic back once it is up again"
+    );
+}
+
+#[test]
+fn datagrams_from_either_relay_are_shard0_control() {
+    // A worker shard: no relay clients, only their addresses.
+    let mut worker = test_peer_manager();
+    worker.set_rdv_server_addrs(vec![mock_server(), mock_server2()]);
+    let junk = [0xFFu8, 1, 2, 3];
+    assert!(worker.is_shard0_control_datagram(mock_server(), &junk));
+    assert!(worker.is_shard0_control_datagram(mock_server2(), &junk));
+    assert!(!worker.is_shard0_control_datagram("203.0.113.3:51821".parse().unwrap(), &junk));
+
+    // Shard 0 demuxes either relay's datagrams as rendezvous traffic.
+    let local = generate_keypair();
+    let peer_kp = generate_keypair();
+    let (mut pm, _a, _b) = pm_with_two_mock_rdvs(&local, &[rdv_only_peer(&peer_kp)]);
+    assert!(pm.is_shard0_control_datagram(mock_server2(), &junk));
+    let _ = pm.on_udp(mock_server2(), &peer_info(node_id(&peer_kp.public)), 0);
+    assert_eq!(
+        pm.peers[0].path.candidate(),
+        Some("198.51.100.7:40007".parse().unwrap()),
+        "a PeerInfo from the secondary is a candidate"
+    );
+}
+
+#[test]
+fn a_self_answer_marks_the_relay_up_and_is_not_a_peer() {
+    let local = generate_keypair();
+    let (mut pm, _a, _b) = pm_with_two_mock_rdvs(&local, &[]);
+    let me = pm.local_node_id;
+    let n = pm.peers.len();
+    let _ = pm.tick(0);
+    // Silence on the secondary: three misses.
+    for t in [2_000, 4_000, 6_000] {
+        let out = pm
+            .tick(t)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        answer_self_lookups(&mut pm, &out, &[mock_server()], t);
+    }
+    assert!(!pm.relays.is_up(1));
+    // Unsolicited (no self-lookup to it in flight): ignored.
+    let _ = pm.on_udp(mock_server2(), &peer_info(me), 6_100);
+    assert!(!pm.relays.is_up(1), "an unsolicited answer is ignored");
+    // The answer to its next self-lookup (after its next registration)
+    // brings it back up.
+    let mut t = 6_100;
+    while !pm.relays.is_up(1) {
+        t += 50;
+        assert!(t < 40_000, "no self-lookup to the secondary");
+        let out = pm
+            .tick(t)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        answer_self_lookups(&mut pm, &out, &[mock_server(), mock_server2()], t);
+    }
+    assert_eq!(pm.peers.len(), n, "we are never our own peer");
+    assert!(!pm.by_node.contains_key(&me));
+}
+
+#[test]
+fn a_self_lookup_not_found_re_registers_with_that_relay_at_once() {
+    // A relay that lost our registration (restarted, or it just took our
+    // network) answers our self-lookup `NotFound`: register again on the
+    // next tick instead of after the 16-24 s refresh.
+    let local = generate_keypair();
+    let (mut pm, _a, _b) = pm_with_two_mock_rdvs(&local, &[]);
+    let me = pm.local_node_id;
+    let out = pm
+        .tick(0)
+        .map(<[EgressDatagram]>::to_vec)
+        .unwrap_or_default();
+    assert!(rdv_msgs_to(&out, mock_server2()).iter().any(is_register));
+    let not_found = rdv_bytes(&yip_rendezvous::Message::NotFound { node: me });
+    let _ = pm.on_udp(mock_server2(), &not_found, 100);
+    let out = pm
+        .tick(110)
+        .map(<[EgressDatagram]>::to_vec)
+        .unwrap_or_default();
+    assert!(
+        rdv_msgs_to(&out, mock_server2()).iter().any(is_register),
+        "re-registered with the relay that answered NotFound"
+    );
+    assert!(
+        !rdv_msgs_to(&out, mock_server()).iter().any(is_register),
+        "the other relay keeps its schedule"
+    );
+    // An unsolicited `NotFound` (no self-lookup in flight) does nothing, so
+    // a spoofed stream cannot drive registrations.
+    let _ = pm.on_udp(mock_server2(), &peer_info(me), 150);
+    let _ = pm.on_udp(mock_server2(), &not_found, 160);
+    let _ = pm.on_udp(mock_server2(), &not_found, 170);
+    let out = pm
+        .tick(180)
+        .map(<[EgressDatagram]>::to_vec)
+        .unwrap_or_default();
+    assert!(!rdv_msgs_to(&out, mock_server2()).iter().any(is_register));
+}
+
+#[test]
+fn a_relay_that_always_answers_not_found_gets_one_early_registration_per_cycle() {
+    // A relay that never holds our registration (no roots for our network,
+    // or it refuses our record) must not drive a register / lookup /
+    // NotFound loop at tick rate; it is marked down like a silent one.
+    let local = generate_keypair();
+    let (mut pm, _a, _b) = pm_with_two_mock_rdvs(&local, &[]);
+    let me = pm.local_node_id;
+    let not_found = rdv_bytes(&yip_rendezvous::Message::NotFound { node: me });
+    let mut registers = 0;
+    let mut down_by_12s = false;
+    for t in (0..30_000u64).step_by(50) {
+        let out = pm
+            .tick(t)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        let to_b = rdv_msgs_to(&out, mock_server2());
+        registers += to_b.iter().filter(|m| is_register(m)).count();
+        answer_self_lookups(&mut pm, &out, &[mock_server()], t);
+        let self_lookup = |m: &yip_rendezvous::Message| matches!(m, yip_rendezvous::Message::Lookup { node } if *node == me);
+        if to_b.iter().any(self_lookup) {
+            let _ = pm.on_udp(mock_server2(), &not_found, t + 1);
+        }
+        if t == 12_000 {
+            down_by_12s = !pm.relays.is_up(1);
+        }
+    }
+    // The first registration, one early re-registration, then the normal
+    // 16-24 s refresh and at most one early one after it.
+    assert!(registers <= 4, "{registers} registrations in 30 s");
+    assert!(down_by_12s, "misses still mark the relay down");
+}
+
+#[test]
+fn obf_wraps_rendezvous_traffic_to_and_from_either_relay() {
+    let psk = [5u8; 32];
+    let key = yip_obf::derive_key(&psk);
+    let (mut pm, node) = relayed_peer_on_two_relays();
+    pm.set_obf_psk(Some(psk));
+    pm.peers[0].relay_track.found = 0b10;
+    let mut out = vec![pm.relay_wrap(0, vec![0xAA]).expect("relay_wrap")];
+    assert_eq!(out[0].dst, mock_server2());
+    pm.obf_egress(&mut out);
+    let (ptype, body) = yip_obf::deobfuscate(&key, &out[0].bytes).expect("obfuscated");
+    assert_eq!(
+        ptype,
+        yip_obf::RDV_TYPE,
+        "wrapped whole as rendezvous traffic"
+    );
+    assert!(matches!(
+        yip_rendezvous::decode(&body),
+        Some(yip_rendezvous::Message::RelaySend { dst, .. }) if dst == node
+    ));
+
+    // Ingress from the secondary is unwrapped as rendezvous traffic too.
+    pm.peers[0].relay_track.found = 0;
+    let wire = yip_obf::obfuscate(&key, yip_obf::RDV_TYPE, &peer_info(node), 0).expect("obf");
+    let _ = pm.on_udp(mock_server2(), &wire, 1);
+    assert_eq!(pm.peers[0].relay_track.found, 0b10);
+}
+
+#[test]
+fn replacing_the_relays_remaps_found_bits_by_relay_id() {
+    let (mut pm, node) = relayed_peer_on_two_relays();
+    let s3: SocketAddr = "203.0.113.3:51821".parse().unwrap();
+    let primary_id = mock_server().to_string();
+    let mock = |server| -> Box<dyn Rendezvous> {
+        Box::new(MockRdv {
+            server,
+            sent: SentLog::default(),
+        })
+    };
+    pm.peers[0].relay_track.found = 0b10; // found on the secondary only
+                                          // The secondary becomes the primary; a new relay joins.
+    pm.replace_relays(vec![
+        ("secondary".to_string(), mock(mock_server2())),
+        ("third".to_string(), mock(s3)),
+    ]);
+    assert_eq!(
+        pm.peers[0].relay_track.found, 0b01,
+        "bit follows the relay's id"
+    );
+    assert_eq!(
+        pm.relay_wrap(0, vec![1]).map(|d| d.dst),
+        Some(mock_server2())
+    );
+    assert!(pm.is_shard0_control_datagram(s3, &[0xFF]));
+    assert!(!pm.is_shard0_control_datagram(mock_server(), &[0xFF]));
+
+    // A relay that keeps its id but moves is new: its bit is dropped.
+    pm.peers[0].relay_track.found = 0b11;
+    pm.replace_relays(vec![
+        ("secondary".to_string(), mock(s3)),
+        ("third".to_string(), mock(s3)),
+    ]);
+    assert_eq!(pm.peers[0].relay_track.found, 0b10);
+
+    // A dropped relay's bit goes; found nowhere falls back to slot 0.
+    pm.replace_relays(vec![(primary_id, mock(mock_server()))]);
+    assert_eq!(pm.peers[0].relay_track.found, 0);
+    let _ = node;
+    assert_eq!(
+        pm.relay_wrap(0, vec![1]).map(|d| d.dst),
+        Some(mock_server())
+    );
+}
+
+#[test]
+fn worker_shards_relay_through_the_relay_shard0_picks() {
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    pm.set_num_shards(2);
+    pm.set_shard_id(0);
+    let pk = pm.peers[0].pubkey;
+    let via = |pm: &mut PeerManager| -> Vec<SocketAddr> {
+        pm.drain_shard_msgs()
+            .filter_map(|m| match m {
+                ShardMsg::RelayVia { peer_pk, addr } if peer_pk == pk => Some(addr),
+                _ => None,
+            })
+            .collect()
+    };
+    let out = pm
+        .tick(0)
+        .map(<[EgressDatagram]>::to_vec)
+        .unwrap_or_default();
+    answer_self_lookups(&mut pm, &out, &[mock_server(), mock_server2()], 0);
+    assert_eq!(
+        via(&mut pm),
+        vec![mock_server()],
+        "the first pick is announced"
+    );
+    let _ = pm.tick(100);
+    assert!(via(&mut pm).is_empty(), "only changes are announced");
+    // The primary dies.
+    let mut seen = Vec::new();
+    for t in (200..20_000).step_by(100) {
+        let out = pm
+            .tick(t)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        answer_self_lookups(&mut pm, &out, &[mock_server2()], t);
+        seen.extend(via(&mut pm));
+    }
+    assert_eq!(seen, vec![mock_server2()]);
+
+    // A dropped session forgets the announcement, so the re-established
+    // peer is announced again (a worker may have recreated it).
+    let tag = 0x1234_5678_9abc_def0;
+    pm.drop_session(0, 20_000);
+    assert_eq!(pm.peers[0].relay_track.via, None);
+    pm.peers[0].state = PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(
+        Box::new(fake_established_dataplane(tag, mock_server())),
+        0,
+    )));
+    pm.peers[0].relay = true;
+    let _ = pm.drain_shard_msgs().count();
+    let _ = pm.tick(20_100);
+    assert_eq!(via(&mut pm), vec![mock_server2()], "re-announced");
+
+    // A worker follows the announcement.
+    let local = generate_keypair();
+    let peer_kp = generate_keypair();
+    let mut worker = PeerManager::new(
+        local.private,
+        local.public,
+        &[rdv_only_peer(&peer_kp)],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    worker.set_rdv_server_addrs(vec![mock_server(), mock_server2()]);
+    worker.peers[0].relay = true;
+    assert_eq!(
+        worker.relay_wrap(0, vec![1]).map(|d| d.dst),
+        Some(mock_server()),
+        "before any announcement: the primary"
+    );
+    worker.set_relay_via(peer_kp.public, mock_server2());
+    assert_eq!(
+        worker.relay_wrap(0, vec![1]).map(|d| d.dst),
+        Some(mock_server2())
+    );
+}
+
+#[test]
+fn a_relay_via_lost_on_a_full_worker_queue_is_announced_again() {
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    pm.set_num_shards(2);
+    pm.set_shard_id(0);
+    let pk = pm.peers[0].pubkey;
+    let (tx, rx) = yip_io::spsc::spsc_channel::<ShardMsg, 4>();
+    let tx = [Some(tx)];
+    let out = pm
+        .tick(0)
+        .map(<[EgressDatagram]>::to_vec)
+        .unwrap_or_default();
+    answer_self_lookups(&mut pm, &out, &[mock_server(), mock_server2()], 0);
+    crate::sharding::share_with_shards(&mut pm, &tx);
+    let mut worker_msgs = Vec::new();
+    while let Some(m) = rx.pop() {
+        worker_msgs.push(m);
+    }
+    assert!(worker_msgs.iter().any(
+        |m| matches!(m, ShardMsg::RelayVia { peer_pk, addr } if *peer_pk == pk && *addr == mock_server())
+    ));
+
+    // The worker's queue fills up; then the primary dies and the switch to
+    // the secondary is announced into the full queue, and lost.
+    while tx[0]
+        .as_ref()
+        .unwrap()
+        .push(ShardMsg::SessionDropped([0; 32]))
+        .is_ok()
+    {}
+    let mut t = 100;
+    while pm.relay_wrap(0, vec![0xAA]).map(|d| d.dst) != Some(mock_server2()) {
+        assert!(t < 30_000, "the primary is never declared down");
+        let out = pm
+            .tick(t)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        answer_self_lookups(&mut pm, &out, &[mock_server2()], t);
+        crate::sharding::share_with_shards(&mut pm, &tx);
+        t += 100;
+    }
+    let step = |pm: &mut PeerManager, t: u64| {
+        let out = pm
+            .tick(t)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        answer_self_lookups(pm, &out, &[mock_server2()], t);
+        crate::sharding::share_with_shards(pm, &tx);
+    };
+    for _ in 0..3 {
+        step(&mut pm, t);
+        t += 100;
+    }
+    while let Some(m) = rx.pop() {
+        assert!(
+            matches!(m, ShardMsg::SessionDropped(_)),
+            "the queue was full: {m:?}"
+        );
+    }
+
+    // The queue drains; the switch reaches the worker on a later tick
+    // (well within one registration refresh).
+    let mut got = None;
+    for t in (t..t + 16_000).step_by(100) {
+        step(&mut pm, t);
+        while let Some(m) = rx.pop() {
+            if let ShardMsg::RelayVia { peer_pk, addr } = m {
+                if peer_pk == pk {
+                    got = Some(addr);
+                }
+            }
+        }
+        if got.is_some() {
+            break;
+        }
+    }
+    assert_eq!(got, Some(mock_server2()), "the lost switch is re-announced");
+
+    // A worker following it sends the peer's relayed data to the secondary.
+    let local = generate_keypair();
+    let peer_kp = generate_keypair();
+    let mut worker = PeerManager::new(
+        local.private,
+        local.public,
+        &[rdv_only_peer(&peer_kp)],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    worker.set_rdv_server_addrs(vec![mock_server(), mock_server2()]);
+    worker.peers[0].relay = true;
+    worker.set_relay_via(peer_kp.public, got.unwrap());
+    assert_eq!(
+        worker.relay_wrap(0, vec![1]).map(|d| d.dst),
+        Some(mock_server2())
+    );
+}
+
+/// A datagram from the peer `node` relayed by the relay that sends it.
+fn relayed_from(node: NodeId) -> Vec<u8> {
+    rdv_bytes(&yip_rendezvous::Message::RelayDeliver {
+        src: node,
+        payload: vec![PacketType::Data as u8, 0, 0, 0, 0, 0, 0, 0, 0],
+    })
+}
+
+/// A relayed peer pair: `pm_a` reaches `pm_b` through two mock relays
+/// (found on both), over a real session, so `pm_b`'s packets open at `pm_a`.
+fn relayed_pair_on_two_relays() -> (PeerManager, PeerManager, NodeId) {
+    let (mut pm_a, pm_b, _ep_a, _ep_b, _kp_a, kp_b) = established_pm_pair(u64::MAX / 4);
+    pm_a.add_relay(
+        mock_server().to_string(),
+        Box::new(MockRdv {
+            server: mock_server(),
+            sent: SentLog::default(),
+        }),
+    );
+    let _ = add_mock_secondary(&mut pm_a);
+    pm_a.peers[0].relay = true;
+    let node_b = node_id(&kp_b.public);
+    let _ = pm_a.on_udp(mock_server(), &peer_info(node_b), 0);
+    let _ = pm_a.on_udp(mock_server2(), &peer_info(node_b), 0);
+    assert_eq!(pm_a.peers[0].relay_track.found, 0b11);
+    (pm_a, pm_b, node_b)
+}
+
+/// A genuine data packet from `pm_b` to its peer, as a relay delivers it.
+fn genuine_relayed(pm_b: &mut PeerManager, node_b: NodeId, now_ms: u64) -> Vec<u8> {
+    let payload = pm_b.on_tun(&dummy_tun_pkt(), now_ms)[0].bytes.clone();
+    rdv_bytes(&yip_rendezvous::Message::RelayDeliver {
+        src: node_b,
+        payload,
+    })
+}
+
+#[test]
+fn relayed_egress_follows_the_relay_the_peer_uses() {
+    let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
+    let dst = |pm: &mut PeerManager| pm.relay_wrap(0, vec![1]).map(|d| d.dst);
+    assert_eq!(dst(&mut pm), Some(mock_server()));
+    // A datagram that does not open, "from" the peer through the secondary,
+    // neither claims the peer for that relay nor moves its egress.
+    let _ = pm.on_udp(mock_server2(), &relayed_from(node), 5);
+    assert_eq!(
+        dst(&mut pm),
+        Some(mock_server()),
+        "garbage does not switch egress"
+    );
+    // The peer's traffic now arrives only through the secondary.
+    let dg = genuine_relayed(&mut pm_b, node, 10);
+    let _ = pm.on_udp(mock_server2(), &dg, 10);
+    assert_eq!(
+        dst(&mut pm),
+        Some(mock_server2()),
+        "egress follows the relay the peer uses"
+    );
+    let dg = genuine_relayed(&mut pm_b, node, 20);
+    let _ = pm.on_udp(mock_server(), &dg, 20);
+    assert_eq!(dst(&mut pm), Some(mock_server()));
+    // A relay that delivered last but is down is not used.
+    let dg = genuine_relayed(&mut pm_b, node, 30);
+    let _ = pm.on_udp(mock_server2(), &dg, 30);
+    assert_eq!(dst(&mut pm), Some(mock_server2()));
+    let _ = pm.tick(100);
+    for t in [2_100, 4_100, 6_100] {
+        let out = pm
+            .tick(t)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        answer_self_lookups(&mut pm, &out, &[mock_server()], t);
+    }
+    assert!(!pm.relays.is_up(1));
+    assert_eq!(dst(&mut pm), Some(mock_server()));
+}
+
+#[test]
+fn a_relay_the_peer_left_ages_out_of_its_found_set() {
+    let (mut pm, node) = relayed_peer_on_two_relays();
+    let both = [mock_server(), mock_server2()];
+    // The peer left the primary: it stays up but stops confirming the peer;
+    // the secondary keeps answering lookups for it.
+    let mut relookups = [0usize; 2];
+    let mut moved = None;
+    let mut t = 100;
+    while t <= 90_000 {
+        let out = pm
+            .tick(t)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        for (k, s) in both.iter().enumerate() {
+            relookups[k] += rdv_msgs_to(&out, *s)
+                .iter()
+                .filter(|m| matches!(m, yip_rendezvous::Message::Lookup { node: n } if *n == node))
+                .count();
+        }
+        answer_self_lookups(&mut pm, &out, &both, t);
+        answer_peer_lookups(&mut pm, &out, node, &[mock_server2()], &[], t);
+        if pm.relay_wrap(0, vec![1]).map(|d| d.dst) == Some(mock_server2()) {
+            moved = Some(t);
+            break;
+        }
+        t += 100;
+    }
+    let moved = moved.expect("egress leaves the relay that stopped confirming the peer");
+    assert!(
+        moved <= super::relay::REG_TTL_MS + 100,
+        "moved at {moved} ms, past the 60000 ms TTL"
+    );
+    assert!(pm.relays.is_up(0), "the primary stayed up throughout");
+    assert!(
+        relookups[0] >= 2 && relookups[1] >= 2,
+        "a relayed peer is looked up again on every up relay: {relookups:?}"
+    );
+
+    // The primary holds the peer again: it re-enters the found set at the
+    // next lookup round, and the primary is preferred again.
+    let mut back = false;
+    while t <= moved + 30_000 {
+        let out = pm
+            .tick(t)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        answer_self_lookups(&mut pm, &out, &both, t);
+        answer_peer_lookups(&mut pm, &out, node, &both, &[], t);
+        if pm.relay_wrap(0, vec![1]).map(|d| d.dst) == Some(mock_server()) {
+            back = true;
+            break;
+        }
+        t += 100;
+    }
+    assert!(back, "a relay that holds the peer again is used again");
+
+    // A NotFound clears the bit at once.
+    let not_found = rdv_bytes(&yip_rendezvous::Message::NotFound { node });
+    let _ = pm.on_udp(mock_server(), &not_found, t + 1);
+    assert_eq!(pm.peers[0].relay_track.found, 0b10);
+    assert_eq!(
+        pm.relay_wrap(0, vec![1]).map(|d| d.dst),
+        Some(mock_server2())
+    );
+}
+
+#[test]
+fn the_first_relay_to_answer_drives_punching() {
+    let local = generate_keypair();
+    let peer_kp = generate_keypair();
+    let (mut pm, _a, _b) = pm_with_two_mock_rdvs(&local, &[rdv_only_peer(&peer_kp)]);
+    let node = node_id(&peer_kp.public);
+    let _ = pm.tick(0);
+    let info = |port: u16| {
+        rdv_bytes(&yip_rendezvous::Message::PeerInfo {
+            node,
+            reflexive: SocketAddr::from(([198, 51, 100, 7], port)),
+            record: None,
+        })
+    };
+    let _ = pm.on_udp(mock_server2(), &info(40_001), 1);
+    let _ = pm.on_udp(mock_server(), &info(40_002), 2);
+    assert_eq!(
+        pm.peers[0].path.candidate(),
+        Some(SocketAddr::from(([198, 51, 100, 7], 40_001))),
+        "the first answer is the punch target"
+    );
+    assert_eq!(
+        pm.peers[0].relay_track.found, 0b11,
+        "the later answer still counts"
+    );
+}
+
+#[test]
+fn a_single_relay_gets_no_carrying_probes() {
+    let (mut pm, _local, _peer, _tag) = established_relay_pm(u64::MAX / 4);
+    let me = pm.local_node_id;
+    let (mut regs, mut self_lookups, mut peer_lookups) = (0usize, 0usize, 0usize);
+    assert!(matches!(pm.peers[0].state, PeerSessionState::Established(_)) && pm.peers[0].relay);
+    let mut t = 0;
+    while t <= 60_000 {
+        let out = pm
+            .tick(t)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        for m in rdv_msgs_to(&out, mock_server()) {
+            match m {
+                yip_rendezvous::Message::Register { .. } => regs += 1,
+                yip_rendezvous::Message::Lookup { node } if node == me => self_lookups += 1,
+                yip_rendezvous::Message::Lookup { .. } => peer_lookups += 1,
+                _ => {}
+            }
+        }
+        answer_self_lookups(&mut pm, &out, &[mock_server()], t);
+        t += 100;
+    }
+    assert!(regs >= 3);
+    assert_eq!(
+        self_lookups, regs,
+        "one self-lookup per registration, no 5 s probes"
+    );
+    assert_eq!(
+        peer_lookups, 0,
+        "no periodic re-lookups of an established relayed peer with one relay"
+    );
+}
+
+#[test]
+fn the_first_relay_to_hint_drives_punching() {
+    let local = generate_keypair();
+    let peer_kp = generate_keypair();
+    let (mut pm, _a, _b) = pm_with_two_mock_rdvs(&local, &[rdv_only_peer(&peer_kp)]);
+    let node = node_id(&peer_kp.public);
+    let _ = pm.tick(0);
+    let hint = |port: u16| {
+        rdv_bytes(&yip_rendezvous::Message::PunchHint {
+            node,
+            reflexive: SocketAddr::from(([198, 51, 100, 9], port)),
+        })
+    };
+    let first = SocketAddr::from(([198, 51, 100, 9], 40_011));
+    let out = udp_of(pm.on_udp(mock_server2(), &hint(40_011), 1));
+    assert!(out.iter().any(|d| d.dst == first), "the first hint punches");
+    let out = udp_of(pm.on_udp(mock_server(), &hint(40_012), 2));
+    assert!(out.is_empty(), "a later hint from another relay does not");
+    assert_eq!(pm.peers[0].path.candidate(), Some(first));
+    assert_eq!(pm.peers[0].relay_track.found, 0b11);
+}
+
+// ── Relay sharding boundaries (mutation tests, #386) ───────────────────
+
+/// A node with no relay, `peers` configured, CA keys present (so it takes
+/// a controller relay list).
+fn pm_without_relays(peers: &[PeerConfig]) -> PeerManager {
+    let local = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        peers,
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    pm.ca_keys_configured = true;
+    pm
+}
+
+fn one_relay_list() -> Vec<yip_proto::ctrl::RelayEndpoint> {
+    vec![yip_proto::ctrl::RelayEndpoint {
+        id: "r1".into(),
+        uri: "192.0.2.90:4000".into(),
+    }]
+}
+
+#[test]
+fn an_admitted_member_starts_on_the_path_it_can_use() {
+    use crate::path::PathStage;
+    let local = generate_keypair();
+    let (mut pm, _a, _b) = pm_with_two_mock_rdvs(&local, &[]);
+    let stage_of = |pm: &PeerManager| pm.peers.last().unwrap().path.stage();
+    pm.admit_member([0x51; 32], vec![], 0);
+    assert_eq!(
+        stage_of(&pm),
+        PathStage::Punching,
+        "no endpoint, relays: punch"
+    );
+    pm.admit_member(
+        [0x52; 32],
+        vec![
+            "0.0.0.0:1000".parse().unwrap(),
+            "10.0.0.52:0".parse().unwrap(),
+        ],
+        0,
+    );
+    assert_eq!(
+        stage_of(&pm),
+        PathStage::Punching,
+        "unusable endpoints are dropped"
+    );
+    pm.admit_member([0x53; 32], vec!["10.0.0.53:1000".parse().unwrap()], 0);
+    assert_eq!(stage_of(&pm), PathStage::Direct);
+    let mut bare = pm_without_relays(&[]);
+    bare.admit_member([0x54; 32], vec![], 0);
+    assert_eq!(stage_of(&bare), PathStage::Failed, "no endpoint, no relay");
+}
+
+#[test]
+fn an_empty_relay_address_list_keeps_the_current_one() {
+    let mut pm = pm_without_relays(&[]);
+    let a: SocketAddr = "192.0.2.91:4000".parse().unwrap();
+    pm.set_rdv_server_addrs(vec![a]);
+    assert_eq!(pm.rdv_server_addrs, vec![a]);
+    pm.set_rdv_server_addrs(Vec::new());
+    assert_eq!(pm.rdv_server_addrs, vec![a]);
+}
+
+#[test]
+fn a_single_shard_node_announces_nothing_to_workers() {
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    let out = pm
+        .tick(0)
+        .map(<[EgressDatagram]>::to_vec)
+        .unwrap_or_default();
+    answer_self_lookups(&mut pm, &out, &[mock_server(), mock_server2()], 0);
+    pm.replace_relays(vec![(
+        "secondary".to_string(),
+        Box::new(MockRdv {
+            server: mock_server2(),
+            sent: SentLog::default(),
+        }),
+    )]);
+    let _ = pm.tick(100);
+    let msgs: Vec<_> = pm.drain_shard_msgs().collect();
+    assert!(msgs.is_empty(), "{} shard messages", msgs.len());
+}
+
+#[test]
+fn shard0_resends_relay_addresses_only_with_a_registration() {
+    let (mut pm, _node) = relayed_peer_on_two_relays();
+    pm.set_num_shards(2);
+    pm.set_shard_id(0);
+    let addrs = |pm: &mut PeerManager| {
+        pm.drain_shard_msgs()
+            .filter(|m| matches!(m, ShardMsg::RelayAddrs(_)))
+            .count()
+    };
+    let out = pm
+        .tick(0)
+        .map(<[EgressDatagram]>::to_vec)
+        .unwrap_or_default();
+    answer_self_lookups(&mut pm, &out, &[mock_server(), mock_server2()], 0);
+    assert_eq!(addrs(&mut pm), 1, "registrations due: resent");
+    let _ = pm.tick(100);
+    assert_eq!(addrs(&mut pm), 0, "none due: not resent");
+}
+
+#[test]
+fn a_first_relay_list_restarts_only_peers_not_connecting() {
+    use crate::path::PathStage;
+    // An established peer is left alone, even on a failed path.
+    let mut pm = pm_without_relays(&[peer_cfg(0x61, "10.0.0.61:1000")]);
+    let dp = fake_established_dataplane(0x77, "10.0.0.61:1000".parse().unwrap());
+    pm.peers[0].state =
+        PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp), 0)));
+    pm.peers[0].path = PathState::new(false, false, 0);
+    pm.set_relay_list(&one_relay_list(), 10);
+    assert!(!pm.relays.is_empty());
+    assert_eq!(pm.peers[0].path.stage(), PathStage::Failed);
+
+    // An idle peer starts over, now with a relay to fall back on.
+    let mut pm = pm_without_relays(&[peer_cfg(0x62, "10.0.0.62:1000")]);
+    pm.peers[0].path = PathState::new(true, false, 0);
+    pm.set_relay_list(&one_relay_list(), 10);
+    assert!(pm.peers[0].path.has_rendezvous());
+
+    // A handshaking peer starts over only from a failed path search.
+    let mut pm = pm_without_relays(&[peer_cfg(0x63, "10.0.0.63:1000")]);
+    let _ = pm.on_tun(&dummy_tun_pkt(), 0).to_vec();
+    assert!(matches!(
+        pm.peers[0].state,
+        PeerSessionState::Handshaking(_)
+    ));
+    pm.peers[0].path = PathState::new(false, false, 0);
+    pm.set_relay_list(&one_relay_list(), 10);
+    assert_eq!(pm.peers[0].path.stage(), PathStage::Direct);
+    let mut pm = pm_without_relays(&[peer_cfg(0x64, "10.0.0.64:1000")]);
+    let _ = pm.on_tun(&dummy_tun_pkt(), 0).to_vec();
+    pm.peers[0].path = PathState::new(true, false, 0);
+    pm.set_relay_list(&one_relay_list(), 10);
+    assert!(
+        !pm.peers[0].path.has_rendezvous(),
+        "a live path search is not restarted"
+    );
 }
 
 /// A node run from the controller keeps its certificate in the state's

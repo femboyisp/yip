@@ -245,6 +245,16 @@ pub enum ShardMsg {
     ReloadConfig(Option<String>),
     /// `yip-ctrl` netmap delta broadcast from Shard 0 to worker shards (#370).
     NetmapDelta(Box<yip_proto::ctrl::NetmapDelta>),
+    /// Shard 0 picked the relay at `addr` for the relayed peer `peer_pk`
+    /// (#386): worker shards send its relayed egress there.
+    RelayVia {
+        peer_pk: [u8; 32],
+        addr: std::net::SocketAddr,
+    },
+    /// Shard 0's relay list changed (#386, the controller's list): worker
+    /// shards forward datagrams from these addresses to shard 0 and send
+    /// relayed egress to them. Sent before any `RelayVia` that names one.
+    RelayAddrs(Vec<std::net::SocketAddr>),
 }
 
 /// Established session epoch parameters replicated across worker shards.
@@ -532,14 +542,28 @@ pub fn reset_shutdown() {
 
 #[inline]
 /// Send what `manager` has for the other shards to each of them.
-fn share_with_shards<const CAP: usize>(
+///
+/// A `RelayVia` that a full worker queue drops is handed back to `manager`
+/// ([`PeerManager::relay_via_lost`](crate::peer_manager::PeerManager::relay_via_lost)),
+/// so the next tick announces it again instead of leaving that worker
+/// sending to the old relay.
+pub(crate) fn share_with_shards<const CAP: usize>(
     manager: &mut crate::peer_manager::PeerManager,
     tx_channels: &[Option<yip_io::spsc::SpscProducer<OutboundPacket, CAP>>],
 ) {
+    // Allocates only when a `RelayVia` is dropped.
+    let mut lost: Vec<[u8; 32]> = Vec::new();
     for msg in manager.drain_shard_msgs() {
+        let mut delivered = true;
         for tx in tx_channels.iter().flatten() {
-            push_spsc(tx, msg.clone());
+            delivered &= push_spsc(tx, msg.clone());
         }
+        if let (false, ShardMsg::RelayVia { peer_pk, .. }) = (delivered, &msg) {
+            lost.push(*peer_pk);
+        }
+    }
+    for peer_pk in lost {
+        manager.relay_via_lost(&peer_pk);
     }
 }
 
@@ -751,7 +775,12 @@ fn create_peer_manager(
         Some(crate::config::Rendezvous::Tls { .. } | crate::config::Rendezvous::Reality { .. })
     );
 
-    let rdv_server_addr = rendezvous.as_ref().map(|r| r.server_addr());
+    // The secondary relay (#386, UDP only): shard 0 registers with and
+    // relays through both; every shard learns both addresses.
+    let secondary = crate::tunnel::secondary_relay(config)?;
+    let mut rdv_server_addrs: Vec<std::net::SocketAddr> =
+        rendezvous.iter().map(|r| r.server_addr()).collect();
+    rdv_server_addrs.extend(secondary.iter().map(|(_, r)| r.server_addr()));
     let has_membership = membership.is_some();
     let shard_rendezvous = if shard_id == 0 { rendezvous } else { None };
     let shard_membership = if shard_id == 0 { membership } else { None };
@@ -765,7 +794,16 @@ fn create_peer_manager(
         shard_membership,
         relay_only,
     );
-    manager.set_rdv_server_addr(rdv_server_addr);
+    if shard_id == 0 {
+        if let Some(primary) = &config.rendezvous {
+            manager.set_primary_relay_id(crate::tunnel::relay_id(primary));
+        }
+        if let Some((id, rdv)) = secondary {
+            manager.add_relay(id, rdv);
+        }
+        manager.set_configured_secondary(config.rendezvous_secondary.clone());
+    }
+    manager.set_rdv_server_addrs(rdv_server_addrs);
     manager.set_has_membership(has_membership);
     // Shard 0 holds the membership, so it alone renews the certificate.
     crate::tunnel::configure_manager(&mut manager, config, shard_id == 0);
@@ -1528,6 +1566,12 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     }
                                     ShardMsg::NetmapDelta(delta) => {
                                         manager.apply_vetted_netmap_delta(delta);
+                                    }
+                                    ShardMsg::RelayVia { peer_pk, addr } => {
+                                        manager.set_relay_via(*peer_pk, *addr);
+                                    }
+                                    ShardMsg::RelayAddrs(addrs) => {
+                                        manager.set_rdv_server_addrs(addrs.clone());
                                     }
                                 }
                             }
@@ -2513,6 +2557,38 @@ mod tests {
             .cert_routes_v4
             .push((std::net::Ipv4Addr::new(10, 42, 0, 2), 32));
         assert_ne!(base, diff_routes);
+    }
+
+    #[test]
+    fn create_peer_manager_wires_the_secondary_relay() {
+        let cfg = crate::config::Config::parse(
+            "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+             local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+             peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+             peer_endpoint=127.0.0.1:51820\n\
+             listen=127.0.0.1:51821\ndevice=yip0\n\
+             rendezvous=127.0.0.1:51822\n\
+             rendezvous_secondary=127.0.0.1:51824\n",
+        )
+        .expect("valid config");
+        let primary: std::net::SocketAddr = "127.0.0.1:51822".parse().unwrap();
+        let secondary: std::net::SocketAddr = "127.0.0.1:51824".parse().unwrap();
+        let mut m0 = create_peer_manager(&cfg, &cfg.peers, 0).expect("shard 0");
+        let mut m1 = create_peer_manager(&cfg, &cfg.peers, 1).expect("shard 1");
+        let out0 = m0.tick(0).map(<[_]>::to_vec).unwrap_or_default();
+        let out1 = m1.tick(0).map(<[_]>::to_vec).unwrap_or_default();
+        for relay in [primary, secondary] {
+            assert!(
+                out0.iter().any(|d| d.dst == relay),
+                "shard 0 registers with {relay}"
+            );
+            assert!(
+                !out1.iter().any(|d| d.dst == relay),
+                "worker: no relay client"
+            );
+            let junk = [0xFFu8, 0, 1];
+            assert!(should_forward_to_shard0(1, &m1, relay, &junk));
+        }
     }
 
     #[test]

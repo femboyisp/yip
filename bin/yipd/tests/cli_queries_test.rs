@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use yipd::control::{
     ControlResponse, DaemonConfig, HopTrace, LatencyCategory, MeshTopologyGraph, PeerConfigEntry,
-    PeerCryptoStatus, RouteEntry, TopologyLink, TopologyNode,
+    PeerCryptoStatus, RelayStatus, RouteEntry, TopologyLink, TopologyNode,
 };
 use yipd::ticket::NetworkTicket;
 
@@ -246,6 +246,20 @@ fn full(cmd: &str) -> Option<ControlResponse> {
             ca_status: Some("Threshold CA".into()),
             spsc_queue_drops: 7,
             mesh_ipv4: Some("100.64.0.1".into()),
+            relays: vec![
+                RelayStatus {
+                    id: "relay.example:7000".into(),
+                    addr: "192.0.2.7:7000".parse().unwrap(),
+                    up: true,
+                    last_answer_ms_ago: Some(1500),
+                },
+                RelayStatus {
+                    id: "tls://relay2.example:443".into(),
+                    addr: "192.0.2.8:443".parse().unwrap(),
+                    up: false,
+                    last_answer_ms_ago: None,
+                },
+            ],
         },
         "list_peers" => ControlResponse::ListPeers {
             ok: true,
@@ -547,6 +561,7 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             ca_status: None,
             spsc_queue_drops: 0,
             mesh_ipv4: None,
+            relays: vec![],
         },
         "list_peers" => ControlResponse::ListPeers {
             ok: true,
@@ -729,6 +744,7 @@ fn status() {
              \x20 CA Gating:  \x1b[32mThreshold CA\x1b[0m\n\
              \x20 Uptime:     1h 2m 5s\n\
              \x20 Peers:      3 configured\n\
+             \x20 Relays:     relay.example:7000 (up), tls://relay2.example:443 (down)\n\
              \x20 Ring Drops: \x1b[31m7\x1b[0m\n",
             stderr: "",
         },

@@ -143,6 +143,187 @@ pub struct NetmapDelta {
     /// When `true`, this is a periodic keepalive with no state changes.
     #[serde(default)]
     pub keepalive: bool,
+    /// Relay endpoints this node should use for this mesh (#386). `None`
+    /// means "unchanged / not controller-managed".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relays: Option<Vec<RelayEndpoint>>,
+}
+
+/// A relay assigned to a mesh by the controller (#386).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayEndpoint {
+    /// Stable relay identifier.
+    pub id: String,
+    /// UDP endpoint (`ip:port` or `host:port`).
+    pub uri: String,
+}
+
+/// Request body to register a relay with the controller.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateRelayRequest {
+    pub id: String,
+    pub uri: String,
+    pub region: String,
+    pub asn: u32,
+    #[serde(default = "default_one")]
+    pub weight: u32,
+}
+
+/// Response to relay registration; `token` authenticates the relay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateRelayResponse {
+    pub id: String,
+    pub token: String,
+}
+
+/// Partial update of a relay's attributes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateRelayRequest {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub weight: Option<u32>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub asn: Option<u32>,
+}
+
+/// Set the trusted CA root chain for a mesh network.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutMeshRootsRequest {
+    pub network_id: String,
+    pub roots_hex: String,
+}
+
+/// Pin a mesh to explicit relay ids; `None` clears the pin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinMeshRelaysRequest {
+    pub relays: Option<Vec<String>>,
+}
+
+/// A relay-set change in progress for a mesh.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveView {
+    /// `add_slot`, `replace_slot` or `remove_slot`.
+    pub kind: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    /// `hydrate` or `dwell`.
+    pub phase: String,
+}
+
+/// A mesh's relay assignment as reported by the controller.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshRelaysResponse {
+    pub relays: Vec<String>,
+    pub pinned: bool,
+    pub moving: Option<MoveView>,
+    pub note: Option<String>,
+}
+
+/// Root chain for one network id as delivered to a relay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootsEntry {
+    pub network_id: String,
+    /// Chain links, oldest first.
+    pub chain_hex: Vec<String>,
+}
+
+/// Roots manifest the controller serves to one relay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayManifest {
+    pub relay_id: String,
+    pub rev: u64,
+    /// The random tag the controller drew when it issued `rev` for this
+    /// relay ([`is_rev_tag`]), or empty at rev 0. The relay sends it back
+    /// with `since=rev` (`&tag=…`); a controller restored from a backup
+    /// never drew it, so it answers with a full snapshot instead of taking
+    /// `since` as an acknowledgement of its own, different, revision.
+    pub rev_tag: String,
+    pub full_snapshot: bool,
+    pub upserts: Vec<RootsEntry>,
+    pub removals: Vec<String>,
+}
+
+/// A [`RelayManifest`] with the controller's ed25519 signature over
+/// [`manifest_signing_bytes`] (hex).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedRelayManifest {
+    pub manifest: RelayManifest,
+    pub sig_hex: String,
+}
+
+/// Most network ids a relay reports as failed on one pull
+/// (`GET /v1/relays/roots?since=N&failed=<id>,<id>…`, #386): ids it refused
+/// or could not load as of rev `N`. A relay with more sends this many,
+/// rotating through them from pull to pull, and `failed_more=1`; the
+/// controller ignores ids past this many and, while reports are
+/// truncated, trusts none of that relay's acks. Small
+/// enough (about 2.1 KB of ids) that the request line passes reverse
+/// proxies with an 8 KB line limit.
+pub const MAX_REPORTED_FAILURES: usize = 64;
+
+/// Whether `s` is a well-formed [`RelayManifest::rev_tag`]: exactly 32
+/// lowercase hex digits (128 random bits).
+pub fn is_rev_tag(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Domain separation prefix for relay manifest signatures.
+pub const RELAY_MANIFEST_CONTEXT: &[u8] = b"yip-ctrl relay manifest v1\0";
+
+/// Canonical bytes the controller signs and relays verify.
+///
+/// Every field is covered (`rev_tag` right after `rev`) and every
+/// variable-length item is length-prefixed (ids and the rev tag `u16` BE,
+/// chain links `u32` BE, counts `u32`/`u16` BE), so distinct manifests
+/// cannot encode identically. Callers (controller before signing, relay
+/// before verifying) must validate that ids are <= `u16::MAX` bytes, chains
+/// <= `u16::MAX` links and links/counts fit `u32`, and the rev tag is empty
+/// or [`is_rev_tag`], and both do.
+///
+/// # Panics
+///
+/// If a width does not fit (unvalidated input): it never truncates.
+pub fn manifest_signing_bytes(m: &RelayManifest) -> Vec<u8> {
+    // Widths are validated before signing and before verifying, so these
+    // never fire; a truncating cast here would let two manifests share
+    // signing bytes.
+    fn u16_len(n: usize) -> [u8; 2] {
+        u16::try_from(n)
+            .expect("manifest field validated to fit u16")
+            .to_be_bytes()
+    }
+    fn u32_len(n: usize) -> [u8; 4] {
+        u32::try_from(n)
+            .expect("manifest field validated to fit u32")
+            .to_be_bytes()
+    }
+    fn put_u16_str(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&u16_len(s.len()));
+        out.extend_from_slice(s.as_bytes());
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(RELAY_MANIFEST_CONTEXT);
+    put_u16_str(&mut out, &m.relay_id);
+    out.extend_from_slice(&m.rev.to_be_bytes());
+    put_u16_str(&mut out, &m.rev_tag);
+    out.push(u8::from(m.full_snapshot));
+    out.extend_from_slice(&u32_len(m.upserts.len()));
+    for u in &m.upserts {
+        put_u16_str(&mut out, &u.network_id);
+        out.extend_from_slice(&u16_len(u.chain_hex.len()));
+        for link in &u.chain_hex {
+            out.extend_from_slice(&u32_len(link.len()));
+            out.extend_from_slice(link.as_bytes());
+        }
+    }
+    out.extend_from_slice(&u32_len(m.removals.len()));
+    for r in &m.removals {
+        put_u16_str(&mut out, r);
+    }
+    out
 }
 
 /// Request body for `POST /v1/admin/meshes`.
@@ -340,6 +521,81 @@ fn hex_nibble(b: u8) -> Result<u8, &'static str> {
 mod tests {
     use super::*;
 
+    /// Fixed input, exact bytes: a relay and a controller upgraded
+    /// separately must keep signing and verifying the same encoding.
+    #[test]
+    fn manifest_signing_bytes_golden_vector() {
+        let m = RelayManifest {
+            relay_id: "r1".into(),
+            rev: 0x0102_0304_0506_0708,
+            rev_tag: "00112233445566778899aabbccddeeff".into(),
+            full_snapshot: true,
+            upserts: vec![RootsEntry {
+                network_id: "ab".into(),
+                chain_hex: vec!["c0ff".into(), "e".into()],
+            }],
+            removals: vec!["cd".into()],
+        };
+        let mut want: Vec<u8> = b"yip-ctrl relay manifest v1\0".to_vec();
+        for part in [
+            &b"\x00\x02r1"[..],                               // relay id
+            &b"\x01\x02\x03\x04\x05\x06\x07\x08"[..],         // rev
+            &b"\x00\x2000112233445566778899aabbccddeeff"[..], // rev tag
+            &b"\x01"[..],                                     // full snapshot
+            &b"\x00\x00\x00\x01"[..],                         // 1 upsert
+            &b"\x00\x02ab"[..],                               // network id
+            &b"\x00\x02"[..],                                 // 2 links
+            &b"\x00\x00\x00\x04c0ff"[..],
+            &b"\x00\x00\x00\x01e"[..],
+            &b"\x00\x00\x00\x01"[..], // 1 removal
+            &b"\x00\x02cd"[..],
+        ] {
+            want.extend_from_slice(part);
+        }
+        assert_eq!(manifest_signing_bytes(&m), want);
+        let empty = RelayManifest {
+            relay_id: String::new(),
+            rev: 0,
+            rev_tag: String::new(),
+            full_snapshot: false,
+            upserts: Vec::new(),
+            removals: Vec::new(),
+        };
+        let mut want: Vec<u8> = b"yip-ctrl relay manifest v1\0".to_vec();
+        want.extend_from_slice(&[0; 2 + 8 + 2 + 1 + 4 + 4]);
+        assert_eq!(manifest_signing_bytes(&empty), want);
+    }
+
+    #[test]
+    fn rev_tags_are_exactly_32_lowercase_hex() {
+        assert!(is_rev_tag("0123456789abcdef0123456789abcdef"));
+        for bad in [
+            "",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0",
+            "0123456789ABCDEF0123456789abcdef",
+            "0123456789abcdeg0123456789abcdef",
+            "0123456789abcdef 123456789abcdef",
+            "0123456789abcdef0123456789abcd\u{e9}",
+        ] {
+            assert!(!is_rev_tag(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "validated to fit u16")]
+    fn manifest_signing_bytes_never_truncates_an_oversized_id() {
+        let m = RelayManifest {
+            relay_id: "r".repeat(usize::from(u16::MAX) + 1),
+            rev: 0,
+            rev_tag: String::new(),
+            full_snapshot: false,
+            upserts: Vec::new(),
+            removals: Vec::new(),
+        };
+        let _ = manifest_signing_bytes(&m);
+    }
+
     #[test]
     fn yip_sig_header_roundtrips_and_rejects_malformed() {
         let sig = [0xab; 64];
@@ -405,9 +661,121 @@ mod tests {
             }],
             remove_peers: vec!["33".repeat(32)],
             keepalive: false,
+            relays: None,
         };
         let json = serde_json::to_string(&delta).unwrap();
         let back: NetmapDelta = serde_json::from_str(&json).unwrap();
         assert_eq!(back, delta);
+    }
+
+    #[test]
+    fn netmap_delta_without_relays_round_trips_and_omits_the_field() {
+        let d = NetmapDelta {
+            rev: 3,
+            full_snapshot: true,
+            self_ipv4: None,
+            self_ipv6: None,
+            upsert_peers: vec![],
+            remove_peers: vec![],
+            keepalive: false,
+            relays: None,
+        };
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(!json.contains("\"relays\""), "{json}");
+        let old = r#"{"rev":3,"full_snapshot":true}"#;
+        let back: NetmapDelta = serde_json::from_str(old).unwrap();
+        assert_eq!(back.relays, None);
+        let with = NetmapDelta {
+            relays: Some(vec![RelayEndpoint {
+                id: "r1".into(),
+                uri: "1.2.3.4:5".into(),
+            }]),
+            ..d
+        };
+        let rt: NetmapDelta = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(rt, with);
+    }
+
+    fn sample_manifest() -> RelayManifest {
+        RelayManifest {
+            relay_id: "r1".into(),
+            rev: 7,
+            rev_tag: "0123456789abcdef0123456789abcdef".into(),
+            full_snapshot: false,
+            upserts: vec![RootsEntry {
+                network_id: "net".into(),
+                chain_hex: vec!["aa".into(), "bb".into()],
+            }],
+            removals: vec!["gone".into()],
+        }
+    }
+
+    #[test]
+    fn manifest_signing_bytes_change_with_every_field() {
+        let base = manifest_signing_bytes(&sample_manifest());
+        let mut variants = Vec::new();
+        let mut m = sample_manifest();
+        m.relay_id = "r2".into();
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.rev = 8;
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.rev_tag = "f123456789abcdef0123456789abcdef".into();
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.rev_tag.clear();
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.full_snapshot = true;
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.upserts[0].network_id = "nex".into();
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.upserts[0].chain_hex[1] = "bc".into();
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.upserts[0].chain_hex.push("cc".into());
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.upserts.clear();
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.removals[0] = "gonf".into();
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.removals.clear();
+        variants.push(m);
+        for (i, v) in variants.iter().enumerate() {
+            assert_ne!(manifest_signing_bytes(v), base, "variant {i}");
+        }
+        assert!(base.starts_with(b"yip-ctrl relay manifest v1\0"));
+    }
+
+    #[test]
+    fn manifest_signing_bytes_are_unambiguous() {
+        let mk = |net: &str, chain: &[&str]| RelayManifest {
+            relay_id: "r".into(),
+            rev: 1,
+            rev_tag: String::new(),
+            full_snapshot: true,
+            upserts: vec![RootsEntry {
+                network_id: net.into(),
+                chain_hex: chain.iter().map(|s| s.to_string()).collect(),
+            }],
+            removals: vec![],
+        };
+        assert_ne!(
+            manifest_signing_bytes(&mk("ab", &["c"])),
+            manifest_signing_bytes(&mk("a", &["bc"]))
+        );
+        // upsert vs removal with the same string must differ too.
+        let mut a = mk("x", &[]);
+        a.removals = vec![];
+        let mut b = mk("x", &[]);
+        b.upserts.clear();
+        b.removals = vec!["x".into()];
+        assert_ne!(manifest_signing_bytes(&a), manifest_signing_bytes(&b));
     }
 }

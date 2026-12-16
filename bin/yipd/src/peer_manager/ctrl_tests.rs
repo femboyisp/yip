@@ -38,6 +38,7 @@ fn delta(full: bool, upsert: Vec<CtrlPeer>, remove: Vec<String>) -> NetmapDelta 
         upsert_peers: upsert,
         remove_peers: remove,
         keepalive: false,
+        relays: None,
     }
 }
 
@@ -664,4 +665,323 @@ fn a_roaming_exit_peer_is_re_pinned_at_its_new_address() {
     assert!(pm.ctrl_desired_routes().contains(&Route::Bypass(new)));
     assert!(!pm.ctrl_desired_routes().contains(&Route::Bypass(old)));
     assert!(!pm.ctrl_underlay_dirty);
+}
+
+// ── #386: the controller's relay list ──────────────────────────────────
+
+fn ep(id: &str, uri: &str) -> yip_proto::ctrl::RelayEndpoint {
+    yip_proto::ctrl::RelayEndpoint {
+        id: id.into(),
+        uri: uri.into(),
+    }
+}
+
+fn relays_delta(list: Vec<yip_proto::ctrl::RelayEndpoint>) -> NetmapDelta {
+    let mut d = delta(false, vec![], vec![]);
+    d.relays = Some(list);
+    d
+}
+
+fn sa(s: &str) -> SocketAddr {
+    s.parse().unwrap()
+}
+
+/// The relays `out` registered with.
+fn registered_at(out: &[EgressDatagram]) -> Vec<SocketAddr> {
+    let mut at: Vec<SocketAddr> = out
+        .iter()
+        .filter(|d| {
+            matches!(
+                yip_rendezvous::decode(&d.bytes),
+                Some(
+                    yip_rendezvous::Message::Register { .. }
+                        | yip_rendezvous::Message::RegisterSigned { .. }
+                )
+            )
+        })
+        .map(|d| d.dst)
+        .collect();
+    at.dedup();
+    at
+}
+
+fn tick_out(pm: &mut PeerManager, now_ms: u64) -> Vec<EgressDatagram> {
+    pm.tick(now_ms).map(<[_]>::to_vec).unwrap_or_default()
+}
+
+#[test]
+fn controller_relay_list_replaces_config() {
+    let local = generate_keypair();
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[]);
+    pm.set_ca_keys_configured(true);
+    let _ = tick_out(&mut pm, 100);
+    let vetted = pm.apply_netmap_delta(&relays_delta(vec![
+        ep("r-b", "198.51.100.20:7000"),
+        ep("r-a", &mock_server().to_string()),
+    ]));
+    assert_eq!(
+        vetted.relays.as_ref().map(Vec::len),
+        Some(2),
+        "workers get the list too"
+    );
+    assert_eq!(
+        pm.relays.addrs(),
+        vec![sa("198.51.100.20:7000"), mock_server()]
+    );
+    // The new relay registers at once; the configured one, kept (same id),
+    // keeps its refresh timer.
+    let out = tick_out(&mut pm, 200);
+    assert_eq!(registered_at(&out), vec![sa("198.51.100.20:7000")]);
+
+    // A later list without the configured relay drops it.
+    pm.apply_netmap_delta(&relays_delta(vec![ep("r-b", "198.51.100.20:7000")]));
+    assert_eq!(pm.relays.addrs(), vec![sa("198.51.100.20:7000")]);
+    let out = tick_out(&mut pm, 60_000);
+    assert!(!registered_at(&out).contains(&mock_server()));
+}
+
+#[test]
+fn workers_follow_the_controllers_relays() {
+    let local = generate_keypair();
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[]);
+    pm.set_ca_keys_configured(true);
+    pm.set_num_shards(2);
+    pm.apply_netmap_delta(&relays_delta(vec![ep("r-b", "198.51.100.20:7000")]));
+    let msgs: Vec<_> = pm.drain_shard_msgs().collect();
+    let addrs = msgs.iter().find_map(|m| match m {
+        crate::sharding::ShardMsg::RelayAddrs(a) => Some(a.clone()),
+        _ => None,
+    });
+    assert_eq!(addrs, Some(vec![sa("198.51.100.20:7000")]));
+
+    // A worker takes the new addresses: their datagrams go to shard 0.
+    let mut worker = test_peer_manager();
+    worker.set_num_shards(2);
+    worker.set_shard_id(1);
+    worker.set_rdv_server_addrs(vec![mock_server()]);
+    for m in &msgs {
+        if let crate::sharding::ShardMsg::RelayAddrs(a) = m {
+            worker.set_rdv_server_addrs(a.clone());
+        }
+    }
+    assert!(worker.is_shard0_control_datagram(sa("198.51.100.20:7000"), b"x"));
+
+    // The same list again changes nothing and tells the workers nothing.
+    pm.apply_netmap_delta(&relays_delta(vec![ep("r-b", "198.51.100.20:7000")]));
+    assert!(!pm
+        .drain_shard_msgs()
+        .any(|m| matches!(m, crate::sharding::ShardMsg::RelayAddrs(_))));
+}
+
+#[test]
+fn cached_list_is_used_after_restart() {
+    let dir = crate::ctrl_state::test_dir("pm-relays");
+    let cache_path = dir.join("n.netmap");
+    let mut cache = crate::ctrl_state::NetmapCache::default();
+    cache.merge(&relays_delta(vec![ep("r-b", "198.51.100.20:7000")]));
+    cache.save(&cache_path).unwrap();
+
+    // A restart with the controller unreachable: the cached list (no peers
+    // in it) replaces `rendezvous=` before the first registration.
+    let local = generate_keypair();
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[]);
+    pm.set_ca_keys_configured(true);
+    pm.set_ctrl_sync(Some(offline_client(Some(cache_path))));
+    let out = tick_out(&mut pm, 100);
+    assert_eq!(registered_at(&out), vec![sa("198.51.100.20:7000")]);
+    assert_eq!(pm.relays.addrs(), vec![sa("198.51.100.20:7000")]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn invalid_lists_are_ignored() {
+    let local = generate_keypair();
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[]);
+    pm.set_ca_keys_configured(true);
+    pm.set_listen_port(51820);
+    for bad in [
+        vec![],
+        vec![
+            ep("a", "198.51.100.1:7000"),
+            ep("b", "198.51.100.2:7000"),
+            ep("c", "198.51.100.3:7000"),
+        ],
+        vec![ep("a", "tls://relay.example:443")],
+        vec![ep("a", "198.51.100.1:7000"), ep("b", "reality://x:443")],
+        // The sync thread resolves names; one left here did not resolve.
+        vec![ep("a", "relay.invalid:7000")],
+        vec![ep("a", "not an address")],
+        vec![ep("a", "198.51.100.1:7000"), ep("b", "198.51.100.1:7000")],
+        vec![ep("a", "0.0.0.0:7000")],
+        vec![ep("a", "[::]:7000")],
+        vec![ep("a", "198.51.100.1:0")],
+        vec![ep("a", "224.0.0.1:7000")],
+        vec![ep("a", "[ff02::1]:7000")],
+        vec![ep("a", "255.255.255.255:7000")],
+        // This node itself.
+        vec![ep("a", "127.0.0.1:51820")],
+    ] {
+        pm.apply_netmap_delta(&relays_delta(bad.clone()));
+        assert_eq!(pm.relays.addrs(), vec![mock_server()], "{bad:?}");
+        // Warned once per distinct list.
+        assert_eq!(pm.relay_list_refused.as_ref(), Some(&bad));
+    }
+}
+
+#[test]
+fn relay_only_node_ignores_controller_list() {
+    let local = generate_keypair();
+    let sent = SentLog::default();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        Some(Box::new(MockRdv {
+            server: mock_server(),
+            sent,
+        })),
+        None,
+        true,
+    );
+    pm.apply_netmap_delta(&relays_delta(vec![ep("r-b", "198.51.100.20:7000")]));
+    assert_eq!(pm.relays.addrs(), vec![mock_server()]);
+    assert!(pm.relay_list_relay_only_logged);
+    assert!(!pm.relay_list_no_ca_logged);
+}
+
+#[test]
+fn control_node_without_rendezvous_starts_punching_when_relays_arrive() {
+    let mut pm = plain_pm();
+    assert!(pm.relays.is_empty());
+    let b = generate_keypair().public;
+    let c = generate_keypair().public;
+    let mut pb = ctrl_peer(b, Some("10.55.0.2/32"), &[]);
+    pb.endpoint = None;
+    let pc = ctrl_peer(c, Some("10.55.0.3/32"), &[]);
+    pm.apply_netmap_delta(&delta(true, vec![pb, pc], vec![]));
+    pm.set_ca_keys_configured(true);
+    let ib = pm.index_of_pubkey(&b).unwrap();
+    let ic = pm.index_of_pubkey(&c).unwrap();
+    assert_eq!(pm.peers[ib].path.stage(), crate::path::PathStage::Failed);
+
+    pm.apply_netmap_delta(&relays_delta(vec![ep("r-b", "198.51.100.20:7000")]));
+    assert_eq!(pm.relays.addrs(), vec![sa("198.51.100.20:7000")]);
+    assert_eq!(pm.peers[ib].path.stage(), crate::path::PathStage::Punching);
+    assert_eq!(pm.peers[ic].path.stage(), crate::path::PathStage::Direct);
+    assert_eq!(pm.peers[ic].path.candidate(), Some(sa("192.0.2.10:443")));
+
+    // Traffic for the endpoint-less peer now looks it up at the relay.
+    let dgs = pm.on_tun(&ipv6_pkt_to(node_addr(&b)), 1_000).to_vec();
+    assert!(rdv_msgs_to(&dgs, sa("198.51.100.20:7000"))
+        .iter()
+        .any(|m| matches!(m, yip_rendezvous::Message::Lookup { .. })));
+}
+
+#[test]
+fn status_lists_each_relay() {
+    let local = generate_keypair();
+    let (mut pm, _a, _b) = pm_with_two_mock_rdvs(&local, &[]);
+    let out = tick_out(&mut pm, 1_000);
+    answer_self_lookups(&mut pm, &out, &[mock_server()], 1_000);
+    let _ = tick_out(&mut pm, 1_500);
+    let resp = pm.handle_control_cmd(crate::control::ControlCmd::Status);
+    let crate::control::ControlResponse::Status { relays, .. } = &resp else {
+        panic!("expected Status, got {resp:?}");
+    };
+    assert_eq!(relays.len(), 2);
+    assert_eq!(relays[0].addr, mock_server());
+    assert!(relays[0].up);
+    assert_eq!(relays[0].last_answer_ms_ago, Some(500));
+    assert_eq!(relays[1].id, "secondary");
+    assert_eq!(relays[1].last_answer_ms_ago, None);
+    let json = serde_json::to_value(&resp).unwrap();
+    let r0 = &json["relays"][0];
+    assert_eq!(r0["addr"], mock_server().to_string());
+    assert_eq!(r0["up"], true);
+    assert_eq!(r0["last_answer_ms_ago"], 500);
+    assert!(r0["id"].is_string());
+    let text = crate::control::format_cli_status(&resp).unwrap();
+    assert!(
+        text.contains(&format!(
+            "Relays:     {} (up), secondary (up)",
+            relays[0].id
+        )),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_node_without_ca_keys_ignores_controller_lists() {
+    let local = generate_keypair();
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[]);
+    pm.set_ca_keys_configured(false);
+    pm.apply_netmap_delta(&relays_delta(vec![ep("r-b", "198.51.100.20:7000")]));
+    assert_eq!(pm.relays.addrs(), vec![mock_server()]);
+    assert!(pm.relay_list_no_ca_logged);
+    assert!(!pm.relay_list_relay_only_logged);
+    // With CA keys the same list is taken.
+    pm.set_ca_keys_configured(true);
+    pm.apply_netmap_delta(&relays_delta(vec![ep("r-b", "198.51.100.20:7000")]));
+    assert_eq!(pm.relays.addrs(), vec![sa("198.51.100.20:7000")]);
+}
+
+#[test]
+fn a_ca_mesh_node_without_membership_takes_controller_lists() {
+    // A `--control` node in a CA mesh has CA keys but no roots, hence no
+    // membership; the controller's relays still apply.
+    let local = generate_keypair();
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[]);
+    pm.set_has_membership(false);
+    pm.set_ca_keys_configured(true);
+    pm.apply_netmap_delta(&relays_delta(vec![ep("r-b", "198.51.100.20:7000")]));
+    assert_eq!(pm.relays.addrs(), vec![sa("198.51.100.20:7000")]);
+}
+
+#[test]
+fn a_worker_that_missed_the_relay_addresses_converges_within_one_refresh() {
+    let local = generate_keypair();
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[]);
+    pm.set_ca_keys_configured(true);
+    pm.set_num_shards(2);
+    let mut worker = test_peer_manager();
+    worker.set_num_shards(2);
+    worker.set_shard_id(1);
+    worker.set_rdv_server_addrs(vec![mock_server()]);
+
+    pm.apply_netmap_delta(&relays_delta(vec![ep("r-b", "198.51.100.20:7000")]));
+    let _ = tick_out(&mut pm, 100);
+    // The worker's queue was full: everything so far is lost.
+    pm.drain_shard_msgs().for_each(drop);
+    assert!(!worker.is_shard0_control_datagram(sa("198.51.100.20:7000"), b"x"));
+
+    // The next registration refresh (16-24 s) sends the list again.
+    let _ = tick_out(&mut pm, 100 + 24_001);
+    for m in pm.drain_shard_msgs() {
+        if let crate::sharding::ShardMsg::RelayAddrs(a) = m {
+            worker.set_rdv_server_addrs(a);
+        }
+    }
+    assert!(worker.is_shard0_control_datagram(sa("198.51.100.20:7000"), b"x"));
+}
+
+#[test]
+fn a_configured_host_relay_keeps_its_state_when_the_controller_names_its_address() {
+    let local = generate_keypair();
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer_cfg(1, "192.0.2.1:51820")]);
+    pm.set_ca_keys_configured(true);
+    pm.set_primary_relay_id("relay.example:51821".into());
+    let out = tick_out(&mut pm, 1_000);
+    answer_self_lookups(&mut pm, &out, &[mock_server()], 1_000);
+    pm.peers[0].relay_track.found = 1;
+
+    pm.apply_netmap_delta(&relays_delta(vec![ep("r-a", &mock_server().to_string())]));
+    let _ = tick_out(&mut pm, 1_500);
+    let st = pm.relay_status();
+    assert_eq!(st.len(), 1);
+    assert_eq!(st[0].id, "relay.example:51821");
+    assert_eq!(st[0].last_answer_ms_ago, Some(500));
+    assert_eq!(pm.peers[0].relay_track.found, 1);
+    // Not re-registered: its refresh timer was kept.
+    assert!(!registered_at(&tick_out(&mut pm, 2_000)).contains(&mock_server()));
 }

@@ -261,8 +261,8 @@ impl PeerManager {
                 }
             }
             PathAction::NeedLookup => {
-                if let Some(dg) = self.maybe_lookup(idx, now_ms) {
-                    self.tick_egress.push(dg);
+                if let Some(dgs) = self.maybe_lookup(idx, now_ms) {
+                    self.tick_egress.extend(dgs);
                 }
             }
             PathAction::Idle | PathAction::Failed => {}
