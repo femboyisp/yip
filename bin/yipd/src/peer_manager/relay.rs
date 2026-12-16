@@ -91,15 +91,25 @@ impl PeerManager {
     /// so a relay could make one up.
     pub(super) fn note_relayed_ok(&mut self, idx: usize, now_ms: u64) {
         if let Some(slot) = self.relay_rx_pending {
+            let announces = self.num_shards > 1 && self.shard_id == 0;
             let track = &mut self.peers[idx].relay_track;
             track.confirm(slot, now_ms);
+            let switched = track.rx_slot != Some(slot);
             track.rx_slot = Some(slot);
-            // The first peer on a relay that carried nothing: rerun the
-            // pass now, so carrying probes start and worker shards hear of
-            // it at once. Other switches (also a peer alternating between
-            // two carrying relays) wait for the next 250 ms pass, as does
-            // the last peer leaving a relay (its bit clears then).
-            if self.relay_carrying & (1u8 << slot) == 0 {
+            // Rerun the pass now, so carrying probes start and worker shards
+            // (which send through the first relay until told) hear at once,
+            // when the relay carried nothing, or the peer has no worker
+            // announcement (a new session, or one after `drop_session`).
+            // A switch between carrying relays forces at most one pass per
+            // 250 ms, so a peer alternating between them cannot force one
+            // every tick; the last peer leaving a relay waits too.
+            let unannounced = announces && track.via.is_none();
+            let switch_due = switched
+                && self
+                    .relay_forced_ms
+                    .is_none_or(|t| now_ms >= t.saturating_add(RELAY_PEER_PASS_MS));
+            if self.relay_carrying & (1u8 << slot) == 0 || unannounced || switch_due {
+                self.relay_forced_ms = Some(now_ms);
                 self.rerun_relay_pass();
             }
         }

@@ -7919,23 +7919,94 @@ fn a_dropped_session_or_a_lost_announcement_reruns_the_pass() {
 }
 
 #[test]
-fn traffic_alternating_between_carrying_relays_forces_no_pass() {
+fn traffic_over_a_relay_that_carries_nothing_forces_the_pass() {
+    // A single-shard node, the same relay throughout: no switch, nothing
+    // to announce; only the empty carrying bit forces.
     let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
     let _ = pm.tick(0);
-    // Both relays already carry relayed traffic.
+    let dg = genuine_relayed(&mut pm_b, node, 10);
+    let _ = pm.on_udp(mock_server(), &dg, 10);
+    let _ = pm.tick(11);
+    assert_eq!(pm.relay_pass_ms, Some(11));
+    // Its bit aged out (say); traffic within 250 ms of the last force.
+    pm.relay_carrying = 0b10;
+    let dg = genuine_relayed(&mut pm_b, node, 20);
+    let _ = pm.on_udp(mock_server(), &dg, 20);
+    assert_eq!(pm.relay_pass_ms, None);
+    // Carrying again: the same traffic forces nothing.
+    let _ = pm.tick(21);
+    pm.relay_carrying = 0b01;
+    let dg = genuine_relayed(&mut pm_b, node, 30);
+    let _ = pm.on_udp(mock_server(), &dg, 30);
+    assert_eq!(pm.relay_pass_ms, Some(21));
+}
+
+#[test]
+fn a_second_relay_switch_within_250_ms_forces_no_pass() {
+    // A single-shard node: nothing to announce, only switches force.
+    let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
+    let _ = pm.tick(0);
     pm.relay_carrying = 0b11;
-    for (t, relay) in [
-        (10, mock_server2()),
-        (20, mock_server()),
-        (30, mock_server2()),
-    ] {
-        let dg = genuine_relayed(&mut pm_b, node, t);
+    let deliver = |pm: &mut PeerManager, pm_b: &mut PeerManager, relay, t| {
+        let dg = genuine_relayed(pm_b, node, t);
         let _ = pm.on_udp(relay, &dg, t);
-        assert_eq!(pm.relay_pass_ms, Some(0), "no mask bit flips at {t}");
-    }
+    };
+    // The first switch forces the pass.
+    deliver(&mut pm, &mut pm_b, mock_server2(), 10);
+    assert_eq!(pm.relay_pass_ms, None, "first switch");
+    let _ = pm.tick(11);
+    // Both relays still carry (another peer, say); the pass just cleared
+    // the one this peer left.
+    pm.relay_carrying = 0b11;
+    // Switching back and forth within 250 ms of it does not.
+    deliver(&mut pm, &mut pm_b, mock_server(), 20);
+    deliver(&mut pm, &mut pm_b, mock_server2(), 259);
+    assert_eq!(pm.relay_pass_ms, Some(11), "rate limited");
     assert_eq!(
         pm.relay_wrap(0, vec![1]).map(|d| d.dst),
         Some(mock_server2()),
         "the egress still follows"
     );
+    // 250 ms after the forced one, a switch forces again.
+    deliver(&mut pm, &mut pm_b, mock_server(), 260);
+    assert_eq!(pm.relay_pass_ms, None, "250 ms on");
+    // The same relay again is no switch.
+    let _ = pm.tick(261);
+    pm.relay_carrying = 0b11;
+    deliver(&mut pm, &mut pm_b, mock_server(), 600);
+    assert_eq!(pm.relay_pass_ms, Some(261));
+}
+
+#[test]
+fn a_new_session_on_a_carrying_relay_is_announced_on_the_next_tick() {
+    let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
+    pm.set_num_shards(2);
+    pm.set_shard_id(0);
+    let _ = pm.tick(0);
+    let _ = pm.drain_shard_msgs().count();
+    // The peer already arrives through the carrying secondary, a switch
+    // just forced a pass, and its announcement was lost (as after
+    // `drop_session` and a new session).
+    pm.relay_carrying = 0b11;
+    let dg = genuine_relayed(&mut pm_b, node, 5);
+    let _ = pm.on_udp(mock_server2(), &dg, 5);
+    let _ = pm.tick(6);
+    let _ = pm.drain_shard_msgs().count();
+    pm.peers[0].relay_track.via = None;
+    let dg = genuine_relayed(&mut pm_b, node, 10);
+    let _ = pm.on_udp(mock_server2(), &dg, 10);
+    assert_eq!(pm.relay_pass_ms, None, "unannounced: due at once");
+    let _ = pm.tick(11);
+    let vias: Vec<SocketAddr> = pm
+        .drain_shard_msgs()
+        .filter_map(|m| match m {
+            ShardMsg::RelayVia { addr, .. } => Some(addr),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(vias, vec![mock_server2()]);
+    // Announced now: more traffic forces nothing.
+    let dg = genuine_relayed(&mut pm_b, node, 20);
+    let _ = pm.on_udp(mock_server2(), &dg, 20);
+    assert_eq!(pm.relay_pass_ms, Some(11));
 }

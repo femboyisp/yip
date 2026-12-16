@@ -516,6 +516,9 @@ pub struct PeerManager {
     pub(super) relay_carrying: u8,
     /// When the relay peer pass last ran; `None` = due at once.
     relay_pass_ms: Option<u64>,
+    /// When a relayed delivery last forced the pass (`note_relayed_ok`);
+    /// relay switches force at most one per [`RELAY_PEER_PASS_MS`].
+    relay_forced_ms: Option<u64>,
     /// The last controller relay list refused (#386), so each bad list is
     /// warned about once.
     pub(super) relay_list_refused: Option<Vec<yip_proto::ctrl::RelayEndpoint>>,
@@ -887,6 +890,7 @@ impl PeerManager {
             relay_rx_pending: None,
             relay_carrying: 0,
             relay_pass_ms: None,
+            relay_forced_ms: None,
             relay_list_refused: None,
             relay_list_relay_only_logged: false,
             relay_list_no_ca_logged: false,
