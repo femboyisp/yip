@@ -7928,17 +7928,21 @@ fn traffic_over_a_relay_that_carries_nothing_forces_the_pass() {
     let _ = pm.on_udp(mock_server(), &dg, 10);
     let _ = pm.tick(11);
     assert_eq!(pm.relay_pass_ms, Some(11));
-    // Its bit aged out (say); traffic within 250 ms of the last force.
+    // Its bit aged out (say): within 250 ms of the last forced pass the
+    // traffic waits; after them it forces.
     pm.relay_carrying = 0b10;
-    let dg = genuine_relayed(&mut pm_b, node, 20);
-    let _ = pm.on_udp(mock_server(), &dg, 20);
+    let dg = genuine_relayed(&mut pm_b, node, 259);
+    let _ = pm.on_udp(mock_server(), &dg, 259);
+    assert_eq!(pm.relay_pass_ms, Some(11), "rate limited");
+    let dg = genuine_relayed(&mut pm_b, node, 260);
+    let _ = pm.on_udp(mock_server(), &dg, 260);
     assert_eq!(pm.relay_pass_ms, None);
     // Carrying again: the same traffic forces nothing.
-    let _ = pm.tick(21);
+    let _ = pm.tick(261);
     pm.relay_carrying = 0b01;
-    let dg = genuine_relayed(&mut pm_b, node, 30);
-    let _ = pm.on_udp(mock_server(), &dg, 30);
-    assert_eq!(pm.relay_pass_ms, Some(21));
+    let dg = genuine_relayed(&mut pm_b, node, 600);
+    let _ = pm.on_udp(mock_server(), &dg, 600);
+    assert_eq!(pm.relay_pass_ms, Some(261));
 }
 
 #[test]
@@ -7951,7 +7955,6 @@ fn a_peer_never_announced_does_not_force_a_pass_every_tick() {
     pm.set_shard_id(0);
     pm.peers[0].relay = false;
     let _ = pm.tick(0);
-    pm.relay_carrying = 0b11;
     let mut forced = Vec::new();
     for t in (10..=600).step_by(10) {
         let dg = genuine_relayed(&mut pm_b, node, t);
@@ -7960,12 +7963,58 @@ fn a_peer_never_announced_does_not_force_a_pass_every_tick() {
             forced.push(t);
         }
         let _ = pm.tick(t + 1);
-        pm.relay_carrying = 0b11;
     }
     assert!(!pm.peers[0].relay);
     assert_eq!(pm.peers[0].relay_track.via, None);
     // Only the first delivery (the peer's first relay) forces.
     assert_eq!(forced, vec![10]);
+}
+
+#[test]
+fn a_peer_off_the_relay_path_on_an_unused_relay_does_not_force_every_tick() {
+    // The secondary carries nothing (no relay-path peer uses it), and this
+    // peer, not on the relay path, sends through it every tick: its traffic
+    // never sets the carrying bit, so it must not force a pass each time.
+    let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
+    pm.peers[0].relay = false;
+    let _ = pm.tick(0);
+    let mut forced = Vec::new();
+    for t in (10..=600).step_by(10) {
+        let dg = genuine_relayed(&mut pm_b, node, t);
+        let _ = pm.on_udp(mock_server2(), &dg, t);
+        if pm.relay_pass_ms.is_none() {
+            forced.push(t);
+        }
+        let _ = pm.tick(t + 1);
+        assert_eq!(pm.relay_carrying & 0b10, 0);
+    }
+    assert_eq!(forced, vec![10], "only its first relay forces");
+}
+
+#[test]
+fn traffic_over_a_relay_that_is_down_does_not_force_a_pass() {
+    // A relay that forwards but no longer answers lookups is down, so it
+    // never carries: traffic through it must not force passes.
+    let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
+    let _ = pm.tick(100);
+    for t in [2_100, 4_100, 6_100] {
+        let out = pm
+            .tick(t)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        answer_self_lookups(&mut pm, &out, &[mock_server()], t);
+    }
+    assert!(!pm.relays.is_up(1));
+    // The switch onto it forces once.
+    let dg = genuine_relayed(&mut pm_b, node, 6_200);
+    let _ = pm.on_udp(mock_server2(), &dg, 6_200);
+    assert_eq!(pm.relay_pass_ms, None);
+    let _ = pm.tick(6_201);
+    assert_eq!(pm.relay_carrying & 0b10, 0, "a down relay carries nothing");
+    // Later traffic through it, past the 250 ms limit, does not.
+    let dg = genuine_relayed(&mut pm_b, node, 6_500);
+    let _ = pm.on_udp(mock_server2(), &dg, 6_500);
+    assert_eq!(pm.relay_pass_ms, Some(6_201));
 }
 
 #[test]

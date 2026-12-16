@@ -99,17 +99,20 @@ impl PeerManager {
             track.rx_slot = Some(slot);
             // Rerun the pass now, so carrying probes start and worker shards
             // (which send through the first relay until told) hear at once,
-            // when the relay carried nothing; or when the peer switched
-            // relays or awaits its worker announcement (a new session, or
-            // one after `drop_session`), at most once per 250 ms, so a peer
-            // alternating between relays, or one never announced, cannot
-            // force a pass every tick. The last peer leaving a relay waits.
+            // when a relay-path peer's relay is up but carried nothing (the
+            // pass would set its bit), the peer switched relays, or it awaits
+            // its worker announcement (a new session, or one after
+            // `drop_session`). At most one forced pass per 250 ms: the regular
+            // pass already bounds the delay, and a remote peer must not
+            // force one every tick. The last peer leaving a relay waits.
             let unannounced = announces && track.via.is_none();
+            let new_carrier = self.peers[idx].relay
+                && self.relays.is_up(slot)
+                && self.relay_carrying & (1u8 << slot) == 0;
             let limit_ok = self
                 .relay_forced_ms
                 .is_none_or(|t| now_ms >= t.saturating_add(RELAY_PEER_PASS_MS));
-            let new_carrier = self.relay_carrying & (1u8 << slot) == 0;
-            if new_carrier || ((switched || unannounced) && limit_ok) {
+            if limit_ok && (new_carrier || switched || unannounced) {
                 self.relay_forced_ms = Some(now_ms);
                 self.rerun_relay_pass();
             }
