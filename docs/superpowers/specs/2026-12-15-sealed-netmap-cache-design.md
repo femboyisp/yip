@@ -18,6 +18,10 @@ sends a fresh one.
 
 - Checking that the map really came from the controller (a signature over the
   map by `yip-ctrl`): #464. The seal proves only that this node wrote the file.
+- Rollback. Anyone who can write the state directory can set the current
+  `.netmap` aside and put it back later. It still authenticates, so a node
+  restarting while `yip-ctrl` is down brings up the stale (possibly revoked)
+  peers it lists. Freshness needs the controller to sign the map: #464.
 - Caching a compiled packet filter next to the map: #374. No filter exists yet.
 
 ## Format
@@ -42,7 +46,7 @@ sends a fresh one.
 |------------------------------------|-----------|---------------------------------------|
 | missing                            | empty map | none                                  |
 | opens and parses                   | the map   | none                                  |
-| unsealed JSON from an older `yipd` | empty map | one `note:` line                      |
+| unsealed JSON (older `yipd`, or edited) | empty map | one `warning:` line, "unsealed: written by an older yipd or edited" |
 | wrong magic                        | empty map | one `warning:` line, "bad magic"      |
 | shorter than 36 bytes              | empty map | one `warning:` line, "too short"      |
 | AEAD check fails                   | empty map | one `warning:` line, "failed authentication" |
@@ -51,13 +55,15 @@ sends a fresh one.
 
 Each line names the path and the class only, never contents or key material.
 The next save overwrites the rejected file. `yipd` has no logging crate; the
-levels are its usual `yipd: warning:` / `yipd: note:` stderr prefixes.
+level is its usual `yipd: warning:` stderr prefix. The JSON plaintext is held
+in zeroizing buffers while it is saved and opened.
 
 ## Legacy caches are rejected
 
-An unsealed cache written by an older `yipd` is ignored, not migrated.
-Accepting unsealed files would let anyone who can write the file bypass the
-seal by writing plain JSON.
+An unsealed cache written by an older `yipd` is ignored, not migrated, and
+logged as a warning: an older `yipd` wrote it, but so could anyone who can
+write the file. Accepting unsealed files would let them bypass the seal by
+writing plain JSON.
 
 Cost: the first start after the upgrade has no cached peers. If `yip-ctrl` is
 reachable this changes nothing (it sends the full map). If `yip-ctrl` is down
@@ -70,8 +76,10 @@ at that moment, the node has no controller peers until it comes back. Static
 implementation (Python `cryptography`); a fresh nonce per save; a flipped byte
 in the magic, nonce, ciphertext and tag; truncation at each boundary; another
 node's key, mesh id or node id, and swapped id bytes; legacy JSON; authentic
-non-JSON; missing and unreadable files; each log line; mode 0600.
+non-JSON; missing and unreadable files; each log line; mode 0600, replacing
+a map sealed under another key.
 
 `peer_manager::ctrl_tests`: two nodes restart from their sealed maps with the
 controller unreachable and re-establish their tunnel, a packet crossing it,
-within 5 s of deterministic time; a map sealed by the other node is not used.
+within 5 s of deterministic time; a map sealed by the other node, or the
+node's own map with a byte flipped, is not used.
