@@ -3237,12 +3237,18 @@ impl PeerManager {
 
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("failed to read config file {}: {e}", path.display()))?;
-        let new_config = crate::config::Config::parse_with_cert(
+        let mut new_config = crate::config::Config::parse_with_cert(
             &text,
             self.cert_override.as_deref(),
             &mut |_| {},
         )
         .map_err(|e| format!("failed to parse config file: {e}"))?;
+        // Startup points the certificate at the controller state's `.cert`;
+        // the same here, or a node with no `cert=` is refused. The state is
+        // found from the path the node started with, as at startup.
+        new_config.config_path = self.config_path.clone();
+        crate::ctrl_state::reapply(&mut new_config)
+            .map_err(|e| format!("failed to read the controller enrolment: {e}"))?;
 
         if new_config.local_public != self.local_pub {
             return Err(
@@ -3293,7 +3299,11 @@ impl PeerManager {
             restart_required.push("rendezvous_secondary");
         }
 
-        self.config_path = Some(path.clone());
+        // Keep the node's own config path when another file was named: the
+        // controller state is found from it.
+        if self.config_path.is_none() {
+            self.config_path = Some(path.clone());
+        }
         self.default_kem = new_config.kem;
 
         let mut preserved_peers = 0;
