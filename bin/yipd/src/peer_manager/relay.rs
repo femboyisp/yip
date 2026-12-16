@@ -93,9 +93,13 @@ impl PeerManager {
         if let Some(slot) = self.relay_rx_pending {
             let track = &mut self.peers[idx].relay_track;
             track.confirm(slot, now_ms);
-            if track.rx_slot != Some(slot) {
-                track.rx_slot = Some(slot);
-                // A new session, or a switch: tell worker shards now.
+            track.rx_slot = Some(slot);
+            // The first peer on a relay that carried nothing: rerun the
+            // pass now, so carrying probes start and worker shards hear of
+            // it at once. Other switches (also a peer alternating between
+            // two carrying relays) wait for the next 250 ms pass, as does
+            // the last peer leaving a relay (its bit clears then).
+            if self.relay_carrying & (1u8 << slot) == 0 {
                 self.rerun_relay_pass();
             }
         }

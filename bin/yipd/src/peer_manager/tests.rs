@@ -7917,3 +7917,25 @@ fn a_dropped_session_or_a_lost_announcement_reruns_the_pass() {
     pm.relay_via_lost(&[0xEE; 32]);
     assert_eq!(pm.relay_pass_ms, Some(30));
 }
+
+#[test]
+fn traffic_alternating_between_carrying_relays_forces_no_pass() {
+    let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
+    let _ = pm.tick(0);
+    // Both relays already carry relayed traffic.
+    pm.relay_carrying = 0b11;
+    for (t, relay) in [
+        (10, mock_server2()),
+        (20, mock_server()),
+        (30, mock_server2()),
+    ] {
+        let dg = genuine_relayed(&mut pm_b, node, t);
+        let _ = pm.on_udp(relay, &dg, t);
+        assert_eq!(pm.relay_pass_ms, Some(0), "no mask bit flips at {t}");
+    }
+    assert_eq!(
+        pm.relay_wrap(0, vec![1]).map(|d| d.dst),
+        Some(mock_server2()),
+        "the egress still follows"
+    );
+}
