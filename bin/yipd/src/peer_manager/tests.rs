@@ -7942,6 +7942,33 @@ fn traffic_over_a_relay_that_carries_nothing_forces_the_pass() {
 }
 
 #[test]
+fn a_peer_never_announced_does_not_force_a_pass_every_tick() {
+    // Shard 0 of a sharded node; the peer is not on the relay path, so
+    // `announce_relay_vias` never gives it a `via`. Its relayed traffic,
+    // every tick, must not count as a new session each time.
+    let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
+    pm.set_num_shards(2);
+    pm.set_shard_id(0);
+    pm.peers[0].relay = false;
+    let _ = pm.tick(0);
+    pm.relay_carrying = 0b11;
+    let mut forced = Vec::new();
+    for t in (10..=600).step_by(10) {
+        let dg = genuine_relayed(&mut pm_b, node, t);
+        let _ = pm.on_udp(mock_server(), &dg, t);
+        if pm.relay_pass_ms.is_none() {
+            forced.push(t);
+        }
+        let _ = pm.tick(t + 1);
+        pm.relay_carrying = 0b11;
+    }
+    assert!(!pm.peers[0].relay);
+    assert_eq!(pm.peers[0].relay_track.via, None);
+    // Only the first delivery (the peer's first relay) forces.
+    assert_eq!(forced, vec![10]);
+}
+
+#[test]
 fn a_second_relay_switch_within_250_ms_forces_no_pass() {
     // A single-shard node: nothing to announce, only switches force.
     let (mut pm, mut pm_b, node) = relayed_pair_on_two_relays();
@@ -7993,10 +8020,15 @@ fn a_new_session_on_a_carrying_relay_is_announced_on_the_next_tick() {
     let _ = pm.tick(6);
     let _ = pm.drain_shard_msgs().count();
     pm.peers[0].relay_track.via = None;
+    // Within 250 ms of the last forced pass: it waits.
     let dg = genuine_relayed(&mut pm_b, node, 10);
     let _ = pm.on_udp(mock_server2(), &dg, 10);
+    assert_eq!(pm.relay_pass_ms, Some(6), "rate limited");
+    // 250 ms after it: unannounced, so due at once.
+    let dg = genuine_relayed(&mut pm_b, node, 255);
+    let _ = pm.on_udp(mock_server2(), &dg, 255);
     assert_eq!(pm.relay_pass_ms, None, "unannounced: due at once");
-    let _ = pm.tick(11);
+    let _ = pm.tick(256);
     let vias: Vec<SocketAddr> = pm
         .drain_shard_msgs()
         .filter_map(|m| match m {
@@ -8006,7 +8038,7 @@ fn a_new_session_on_a_carrying_relay_is_announced_on_the_next_tick() {
         .collect();
     assert_eq!(vias, vec![mock_server2()]);
     // Announced now: more traffic forces nothing.
-    let dg = genuine_relayed(&mut pm_b, node, 20);
-    let _ = pm.on_udp(mock_server2(), &dg, 20);
-    assert_eq!(pm.relay_pass_ms, Some(11));
+    let dg = genuine_relayed(&mut pm_b, node, 600);
+    let _ = pm.on_udp(mock_server2(), &dg, 600);
+    assert_eq!(pm.relay_pass_ms, Some(256));
 }

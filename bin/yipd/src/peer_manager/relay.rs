@@ -91,24 +91,25 @@ impl PeerManager {
     /// so a relay could make one up.
     pub(super) fn note_relayed_ok(&mut self, idx: usize, now_ms: u64) {
         if let Some(slot) = self.relay_rx_pending {
-            let announces = self.num_shards > 1 && self.shard_id == 0;
+            let announces =
+                self.num_shards > 1 && self.shard_id == 0 && self.relay_via_announced_for(idx);
             let track = &mut self.peers[idx].relay_track;
             track.confirm(slot, now_ms);
             let switched = track.rx_slot != Some(slot);
             track.rx_slot = Some(slot);
             // Rerun the pass now, so carrying probes start and worker shards
             // (which send through the first relay until told) hear at once,
-            // when the relay carried nothing, or the peer has no worker
-            // announcement (a new session, or one after `drop_session`).
-            // A switch between carrying relays forces at most one pass per
-            // 250 ms, so a peer alternating between them cannot force one
-            // every tick; the last peer leaving a relay waits too.
+            // when the relay carried nothing; or when the peer switched
+            // relays or awaits its worker announcement (a new session, or
+            // one after `drop_session`), at most once per 250 ms, so a peer
+            // alternating between relays, or one never announced, cannot
+            // force a pass every tick. The last peer leaving a relay waits.
             let unannounced = announces && track.via.is_none();
-            let switch_due = switched
-                && self
-                    .relay_forced_ms
-                    .is_none_or(|t| now_ms >= t.saturating_add(RELAY_PEER_PASS_MS));
-            if self.relay_carrying & (1u8 << slot) == 0 || unannounced || switch_due {
+            let limit_ok = self
+                .relay_forced_ms
+                .is_none_or(|t| now_ms >= t.saturating_add(RELAY_PEER_PASS_MS));
+            let new_carrier = self.relay_carrying & (1u8 << slot) == 0;
+            if new_carrier || ((switched || unannounced) && limit_ok) {
                 self.relay_forced_ms = Some(now_ms);
                 self.rerun_relay_pass();
             }

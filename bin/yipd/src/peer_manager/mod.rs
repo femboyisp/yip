@@ -4574,6 +4574,12 @@ impl PeerManager {
         carrying
     }
 
+    /// Whether [`Self::announce_relay_vias`] announces peer `idx`'s relay:
+    /// it is on the relay path and has a session.
+    pub(super) fn relay_via_announced_for(&self, idx: usize) -> bool {
+        self.peers[idx].relay && matches!(self.peers[idx].state, PeerSessionState::Established(_))
+    }
+
     /// Shard 0 of a sharded node: tell the worker shards, which send most
     /// of a peer's data, each established relayed peer's relay when it
     /// changed since the last announcement (`ShardMsg::RelayVia`). Does
@@ -4584,9 +4590,7 @@ impl PeerManager {
         }
         let addrs = self.relays.addrs();
         for i in 0..self.peers.len() {
-            if !self.peers[i].relay
-                || !matches!(self.peers[i].state, PeerSessionState::Established(_))
-            {
+            if !self.relay_via_announced_for(i) {
                 continue;
             }
             let Some(addr) = addrs.get(self.relay_slot(i).unwrap_or(0)).copied() else {
