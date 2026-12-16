@@ -1959,6 +1959,12 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             }
             match netmap_key.as_deref() {
                 None => {}
+                Some("refused") => {
+                    let _ = writeln!(
+                        out,
+                        "  Netmap:     \x1b[31mrefused\x1b[0m (no pin: set control_public=)"
+                    );
+                }
                 Some("unverified") => {
                     let _ = writeln!(
                         out,
@@ -4500,6 +4506,10 @@ mod tests {
         let text = with(Some("unverified".into()));
         assert!(text.contains("unverified"), "{text}");
         assert!(text.contains("control_public="), "{text}");
+        let text = with(Some("refused".into()));
+        assert!(text.contains("refused"), "{text}");
+        assert!(text.contains("(no pin: set control_public=)"), "{text}");
+        assert!(!text.contains("verified"), "{text}");
     }
 
     #[test]

@@ -402,8 +402,9 @@ pub enum ControlResponse {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         relays: Vec<RelayStatus>,
         /// With a controller (#464): the pinned key (hex) every network map
-        /// frame is verified against, or `unverified` for a node enrolled
-        /// before the map was signed that pinned none. Absent otherwise.
+        /// frame is verified against; for a node enrolled before the map was
+        /// signed that pinned none, `unverified`, or `refused` under
+        /// `control_require_signed_map`. Absent otherwise.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         netmap_key: Option<String>,
     },

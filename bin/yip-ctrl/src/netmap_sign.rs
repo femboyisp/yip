@@ -95,9 +95,16 @@ pub fn load_checked_netmap_signer(
         _ => None,
     };
     if let Some(k) = pinned {
-        // Refused before a missing file is created in its place.
-        if previous.is_none() && std::fs::symlink_metadata(key).is_err() {
-            return Err(lost_key(key, "is missing", k, nodes));
+        // A missing key file is created only for a hand-over from the key
+        // the nodes pinned; otherwise it is refused before any file is made.
+        if std::fs::symlink_metadata(key).is_err() {
+            let from = previous
+                .map(|p| read_signing_key(p, "previous netmap key"))
+                .transpose()?
+                .map(|old| hex_encode(&old.verifying_key().to_bytes()));
+            if from.as_deref() != Some(k) {
+                return Err(lost_key(key, "is missing", k, nodes));
+            }
         }
     }
     let signer = load_netmap_signer(key, previous)?;
@@ -410,6 +417,11 @@ mod tests {
         let stray = dir.join("stray");
         load_netmap_signer(&stray, None).unwrap();
         let third = dir.join("third");
+        let err = load_checked_netmap_signer(&db, &third, Some(&stray), false).unwrap_err();
+        assert!(err.contains("is missing"), "{err}");
+        assert!(!third.exists(), "refused before the new key file is made");
+        // With the new key file already there, it is refused the same.
+        load_netmap_signer(&third, None).unwrap();
         let err = load_checked_netmap_signer(&db, &third, Some(&stray), false).unwrap_err();
         assert!(err.contains("holds another key"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);

@@ -447,7 +447,9 @@ pub fn apply_identity(config: &mut Config, id: &CtrlIdentity, state: &Path) -> i
             let now = saved.map(|k| hex_encode(&k)).unwrap_or_default();
             eprintln!(
                 "yipd: warning: control_public={} is the key the controller rotated away from; \
-                 keeping {now}: update control_public= to it",
+                 keeping the rotated key {now}. Confirm it is the key yip-ctrl serve prints \
+                 (`netmap signing key: <hex>`). If it is not, the old key may be compromised: \
+                 set control_public= to the controller's current key",
                 hex_encode(&set)
             );
             config.control_public = saved;
@@ -845,6 +847,10 @@ impl NetmapCache {
             io::ErrorKind::NotFound => NetmapReject::Missing,
             k => NetmapReject::Unreadable(k),
         })?;
+        if trust.pin.is_none() && trust.require_signed {
+            // Nothing in it could be verified, an empty log included.
+            return Err(NetmapReject::Refused(Refusal::NoPin));
+        }
         let json = seal.open(&file)?;
         // The opened JSON is wiped when dropped. The map parsed from it is
         // not: it is the node's live state, kept and used for as long as
@@ -859,8 +865,19 @@ impl NetmapCache {
         })?;
         let mut m = Self::replay(log.frames, trust)?;
         // The relay list in use, not one a later frame sent and the node
-        // refused.
-        m.relays = log.relays;
+        // refused: only a list a verified frame carried, or the resolved
+        // list in use (a hostname list refused once resolved is dropped for
+        // it). Any other is ignored, and the frames' own list stands.
+        let carried = |l: &Vec<RelayEndpoint>| {
+            m.frames
+                .iter()
+                .any(|cf| cf.frame.delta.relays.as_ref() == Some(l))
+                || (!m.frames.is_empty() && log.relay_addrs.as_ref() == Some(l))
+        };
+        match log.relays {
+            Some(l) if !carried(&l) => {}
+            relays => m.relays = relays,
+        }
         m.relay_addrs = log.relay_addrs;
         Ok(m)
     }
@@ -2414,6 +2431,69 @@ mod tests {
             Err(NetmapReject::Refused(Refusal::NoPin))
         );
         assert_eq!(NetmapCache::read(&path, &seal, &unpinned()), Ok(m));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_saved_relay_list_no_verified_frame_carried_is_not_used() {
+        let ep = |id: &str, uri: &str| RelayEndpoint {
+            id: id.into(),
+            uri: uri.into(),
+        };
+        let good = vec![ep("r1", "relay.example:7000")];
+        let resolved = vec![ep("r1", "198.51.100.9:7000")];
+        let dir = test_dir("netmap-relays-local");
+        let path = netmap_path(&dir.join("s"));
+        let seal = seal_for(7, "m1", "n1");
+        let read = |m: &NetmapCache| {
+            m.save(&path, &seal).unwrap();
+            NetmapCache::read(&path, &seal, &unpinned()).unwrap()
+        };
+        let mut snap = d(4, true, &["a"], &[]);
+        snap.relays = Some(good.clone());
+        let mut m = NetmapCache::default();
+        rec(&mut m, snap);
+        rec(&mut m, d(5, false, &["b"], &[]));
+        m.relay_addrs = Some(resolved.clone());
+
+        // A list a frame carried is used (the last good one after a refusal).
+        assert_eq!(read(&m).relays, Some(good.clone()));
+        // So is the resolved list in use (a hostname list refused once
+        // resolved is dropped for it).
+        m.relays = Some(resolved.clone());
+        assert_eq!(read(&m).relays, Some(resolved.clone()));
+        // A list no frame carried (written by whoever holds the seal key)
+        // is not: the frames' own list is used.
+        m.relays = Some(vec![ep("evil", "203.0.113.66:7000")]);
+        assert_eq!(read(&m).relays, Some(good.clone()));
+        // No list is fine.
+        m.relays = None;
+        assert_eq!(read(&m).relays, None);
+
+        // A log with no frames vouches for no list at all.
+        let empty = NetmapCache {
+            relays: Some(resolved.clone()),
+            relay_addrs: Some(resolved.clone()),
+            ..NetmapCache::default()
+        };
+        assert_eq!(read(&empty).relays, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn with_require_signed_and_no_pin_even_an_empty_saved_map_is_refused() {
+        let dir = test_dir("netmap-require-empty");
+        let path = netmap_path(&dir.join("s"));
+        let seal = seal_for(7, "m1", "n1");
+        NetmapCache::default().save(&path, &seal).unwrap();
+        let strict = NetmapTrust {
+            require_signed: true,
+            ..unpinned()
+        };
+        assert_eq!(
+            NetmapCache::read(&path, &seal, &strict),
+            Err(NetmapReject::Refused(Refusal::NoPin))
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

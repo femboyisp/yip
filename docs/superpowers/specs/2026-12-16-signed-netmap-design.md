@@ -100,7 +100,9 @@ so using it would add a dependency to `yip-ctrl` for no gain.
     rebuilds it under the new one. A saved log with frames under the old
     key fails closed on load, since they are checked against the new pin.
   - A `control_public=` still naming `from` is stale: it is logged and does
-    not undo the rotation. Operators should update it to the new key.
+    not undo the rotation. Operators should update it to the new key. Only
+    one hop is remembered: after K1 to K2 to K3, a `control_public=` naming
+    K1 overrides the pin, and the node refuses every frame until fixed.
   - A node pinned to anything older (offline through more than one rotation)
     refuses, and must be re-pinned with `control_public=`.
   - A replicated controller (#379) shares the key, or extends this to a
@@ -168,7 +170,11 @@ hostnames, is kept beside the frames as unsigned local data inside the seal.
 - **The relay list in use** is saved beside the frames too. A frame whose
   relay list the node refused stays in the log as it was signed, but the
   list is never used: after a restart the node keeps its last good list,
-  hostnames and all, instead of the refused one.
+  hostnames and all, instead of the refused one. On load, the saved list is
+  used only if a verified frame in the log carried it (or it is the
+  resolved list in use); any other is ignored. With
+  `control_require_signed_map` and no pin, the saved map is refused before
+  it is read.
 - **Upgrade cost:** the same as #465's. The first restart after the upgrade
   has no cached controller peers until `yip-ctrl` answers.
 

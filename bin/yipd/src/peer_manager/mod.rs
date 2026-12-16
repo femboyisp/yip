@@ -2342,11 +2342,13 @@ impl PeerManager {
     }
 
     /// For `status` (#464): with a controller, the key its map is verified
-    /// against (hex), or `unverified`; `None` without one.
+    /// against (hex); with no key, `unverified`, or `refused` under
+    /// `control_require_signed_map`; `None` without a controller.
     pub fn netmap_key_status(&self) -> Option<String> {
         let client = self.ctrl_sync.as_ref()?;
         Some(match client.netmap_key() {
             Some(k) => crate::config::hex_encode(&k),
+            None if client.requires_signed_map() => "refused".into(),
             None => "unverified".into(),
         })
     }

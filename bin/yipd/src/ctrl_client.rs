@@ -365,6 +365,8 @@ pub struct CtrlSyncClient {
     controller: Arc<std::sync::Mutex<Vec<std::net::SocketAddr>>>,
     /// The key frames are verified against now (it moves on a rotation).
     pin: SharedPin,
+    /// `control_require_signed_map`: with no pin, the map is refused.
+    require: bool,
 }
 
 /// The pinned key, as the sync thread holds it (#464).
@@ -458,6 +460,7 @@ impl CtrlSyncClient {
         let last_rev = Arc::new(AtomicU64::new(cache.rev));
         let stop = Arc::new(AtomicBool::new(false));
         let shown: SharedPin = Arc::new(std::sync::Mutex::new(pin.key));
+        let pin_require = pin.require;
         let shown_bg = Arc::clone(&shown);
         let rev_bg = Arc::clone(&last_rev);
         let stop_bg = Arc::clone(&stop);
@@ -487,6 +490,7 @@ impl CtrlSyncClient {
             stop,
             controller,
             pin: shown,
+            require: pin_require,
         })
     }
 
@@ -495,6 +499,12 @@ impl CtrlSyncClient {
     /// map is not verified (an enrolment from before #464).
     pub fn netmap_key(&self) -> Option<[u8; 32]> {
         *self.pin.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `control_require_signed_map`: with no [`Self::netmap_key`], the
+    /// controller's map is refused rather than taken unverified.
+    pub fn requires_signed_map(&self) -> bool {
+        self.require
     }
 
     /// The controller's addresses as last resolved (empty before the first

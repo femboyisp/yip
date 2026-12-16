@@ -397,6 +397,15 @@ fn offline_client_pinned(
     cache: Option<crate::ctrl_state::NetmapFile>,
     pin: Option<[u8; 32]>,
 ) -> crate::ctrl_client::CtrlSyncClient {
+    offline_client_with(cache, pin, false)
+}
+
+/// [`offline_client_pinned`] with `control_require_signed_map` as `require`.
+fn offline_client_with(
+    cache: Option<crate::ctrl_state::NetmapFile>,
+    pin: Option<[u8; 32]>,
+    require: bool,
+) -> crate::ctrl_client::CtrlSyncClient {
     crate::ctrl_client::CtrlSyncClient::start(
         "http://127.0.0.1:1",
         &crate::ctrl_client::CtrlOptions::default(),
@@ -408,7 +417,7 @@ fn offline_client_pinned(
         crate::ctrl_client::NetmapPin {
             key: pin,
             state: None,
-            require: false,
+            require,
         },
     )
     .unwrap()
@@ -1132,6 +1141,12 @@ fn status_says_whether_the_controller_map_is_verified() {
     assert_eq!(status(&mut pm), Some(crate::config::hex_encode(&pin)));
     pm.set_ctrl_sync(Some(offline_client(None)));
     assert_eq!(status(&mut pm).as_deref(), Some("unverified"));
+    // Unpinned under control_require_signed_map: the map is refused.
+    pm.set_ctrl_sync(Some(offline_client_with(None, None, true)));
+    assert_eq!(status(&mut pm).as_deref(), Some("refused"));
+    // Pinned, the switch changes nothing.
+    pm.set_ctrl_sync(Some(offline_client_with(None, Some(pin), true)));
+    assert_eq!(status(&mut pm), Some(crate::config::hex_encode(&pin)));
 }
 
 #[test]
