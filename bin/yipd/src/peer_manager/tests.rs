@@ -6399,3 +6399,163 @@ fn tick_starts_a_renewal_at_70_percent_every_5_s() {
     backing_off.tick(5_000);
     assert!(!backing_off.cert_renewal.in_progress());
 }
+
+/// A node run from the controller keeps its certificate in the state's
+/// `.cert`, with no `cert=` line: startup points `cert_path` there, so
+/// `reload` of the same config must not call that a change (#459).
+#[test]
+fn reload_keeps_the_controller_states_cert_and_ca() {
+    reload_with_controller_state(true);
+}
+
+/// The same with no `control_state=`: the state is `<config>.ctrl`, found
+/// from the config path the node started with.
+#[test]
+fn reload_finds_the_controller_state_beside_the_config() {
+    reload_with_controller_state(false);
+}
+
+fn reload_with_controller_state(explicit_state: bool) {
+    use ed25519_dalek::SigningKey;
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let ca = SigningKey::from_bytes(&[0x61; 32]);
+    let local = generate_keypair();
+    let sign = SigningKey::from_bytes(&[0x62; 32]);
+    let own = mk_cert(&ca, local.public, sign.verifying_key().to_bytes());
+    let membership = Membership::new(
+        vec![ca.verifying_key().to_bytes()],
+        TEST_NET,
+        own.clone(),
+        sign.to_bytes(),
+        empty_roots(),
+        vec![],
+    );
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    let dir = std::env::temp_dir().join(format!(
+        "yipd-reload-ctrl-{}-{explicit_state}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let conf = dir.join("yipd.conf");
+    let state = if explicit_state {
+        dir.join("n.ctrl")
+    } else {
+        dir.join("yipd.conf.ctrl")
+    };
+    let state_line = if explicit_state {
+        format!("control_state={}\n", state.display())
+    } else {
+        String::new()
+    };
+    let ca_addr = "127.0.0.1:4443";
+    crate::ctrl_state::save_identity(
+        &state,
+        &crate::ctrl_state::CtrlIdentity {
+            version: 1,
+            control_url: "https://ctrl.example".into(),
+            mesh_id: "m1".into(),
+            node_id: "n1".into(),
+            local_public: hex(&local.public),
+            local_private: None,
+            sign_private: hex(&sign.to_bytes()),
+            ipv4: None,
+            ca_addr: Some(ca_addr.into()),
+        },
+    )
+    .unwrap();
+    let cert_file = crate::ctrl_state::cert_path(&state);
+    save_cert(&cert_file, &own).unwrap();
+    // As startup left it: certificate file and CA from the state.
+    pm.set_cert_path(Some(cert_file));
+    pm.set_threshold_ca_server(Some(ca_addr.parse().unwrap()));
+
+    pm.set_config_path(Some(conf.clone()));
+    let text = format!(
+        "local_private={}\nlocal_public={}\n\
+         peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+         peer_endpoint=127.0.0.1:51820\nlisten=127.0.0.1:{}\ndevice=yip0\n\
+         control_url=https://ctrl.example\n{state_line}",
+        hex(&local.private),
+        hex(&local.public),
+        pm.listen_port,
+    );
+    std::fs::write(&conf, &text).unwrap();
+    let ok = pm.reload_config(Some(conf.to_str().unwrap()));
+    assert!(ok.is_ok(), "nothing changed: {ok:?}");
+
+    // `reload OTHER-FILE` does not move the node's own config path, so a
+    // plain `reload` after it still finds the state.
+    let other = dir.join("other.conf");
+    std::fs::write(&other, &text).unwrap();
+    let ok = pm.reload_config(Some(other.to_str().unwrap()));
+    assert!(ok.is_ok(), "other file: {ok:?}");
+    let ok = pm.reload_config(None);
+    assert!(ok.is_ok(), "plain reload after it: {ok:?}");
+    assert_eq!(pm.config_path(), Some(conf.as_path()));
+
+    // A state for another controller is an error, not a silent skip.
+    std::fs::write(&conf, text.replace("ctrl.example", "other.example")).unwrap();
+    let error = pm.reload_config(Some(conf.to_str().unwrap())).unwrap_err();
+    assert!(error.contains("enrolment"), "{error}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// With no config path from startup, the file `reload` was given becomes it;
+/// with one, it stays.
+#[test]
+fn reload_adopts_a_config_path_only_when_it_has_none() {
+    let local = generate_keypair();
+    let dir = std::env::temp_dir().join(format!("yipd-reload-adopt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let port = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    )
+    .listen_port;
+    let text = format!(
+        "local_private={}\nlocal_public={}\n\
+         peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+         peer_endpoint=127.0.0.1:51820\nlisten=127.0.0.1:{}\ndevice=yip0\n",
+        hex(&local.private),
+        hex(&local.public),
+        port,
+    );
+    let (a, b) = (dir.join("a.conf"), dir.join("b.conf"));
+    std::fs::write(&a, &text).unwrap();
+    std::fs::write(&b, &text).unwrap();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    assert_eq!(pm.config_path(), None);
+    pm.reload_config(Some(a.to_str().unwrap())).unwrap();
+    assert_eq!(pm.config_path(), Some(a.as_path()));
+    pm.reload_config(Some(b.to_str().unwrap())).unwrap();
+    assert_eq!(pm.config_path(), Some(a.as_path()));
+    pm.reload_config(None).unwrap();
+    assert_eq!(pm.config_path(), Some(a.as_path()));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -23,15 +23,6 @@ fn hex_decode_32(hex: &str) -> Result<[u8; 32], String> {
     config::hex_to_32(hex).map_err(|e| e.to_string())
 }
 
-/// The daemon's `--help` on stdout; a closed stdout panics, as with
-/// `println!`. Only `main` calls it, so only a test that starts the binary
-/// can see it: the text is [`write_daemon_usage`].
-fn print_daemon_usage() {
-    if let Err(e) = write_daemon_usage(&mut std::io::stdout()) {
-        panic!("failed printing to stdout: {e}");
-    }
-}
-
 /// The daemon's `--help`.
 fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     writeln!(out, "Usage: yipd <config-file> [OPTIONS]")?;
@@ -144,14 +135,6 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     writeln!(out, "      --node-id <HEX-KEY> Derive rendezvous node ID")?;
     writeln!(out, "  -V, --version           Print version")?;
     writeln!(out, "  -h, --help              Print help")
-}
-
-/// [`write_cli_usage`] on stdout, for yipctl's `--help` in `main`; a
-/// closed stdout panics, as with `println!`.
-fn print_cli_usage(subcmd: &str) {
-    if let Err(e) = write_cli_usage(subcmd, &mut std::io::stdout()) {
-        panic!("failed printing to stdout: {e}");
-    }
 }
 
 /// A subcommand's `--help`, or yipctl's for any other `subcmd`.
@@ -296,7 +279,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(out)?;
             writeln!(out, "Commands:")?;
-            writeln!(out, "  create [--name <NAME>] [--route-mode <MODE>] [--endpoint <EP>]  Generate new ticket")?;
+            writeln!(out, "  create [--name <NAME>] [--route-mode <MODE>] [--endpoint <EP>]  Generate new ticket (needs the admin role)")?;
             writeln!(out, "  show   <TICKET_OR_URI>                                          Display existing ticket")?;
             writeln!(out)?;
             writeln!(out, "Options:")?;
@@ -661,7 +644,7 @@ fn cert_renew(
         .ok()
         .and_then(|r| renewals_of(&r))
         .unwrap_or(0);
-    let resp = query(ControlCmd::CertRenew).map_err(std::io::Error::other)?;
+    let resp = query(ControlCmd::CertRenew).map_err(cli_io)?;
     match &resp {
         ControlResponse::CertRenew {
             renewed: true,
@@ -702,7 +685,7 @@ fn cert_renew(
     let deadline = std::time::Instant::now() + wait;
     loop {
         std::thread::sleep(interval);
-        let status = query(ControlCmd::CertStatus).map_err(std::io::Error::other)?;
+        let status = query(ControlCmd::CertStatus).map_err(cli_io)?;
         let ControlResponse::CertStatus {
             renewal_in_progress,
             renewals,
@@ -1102,17 +1085,17 @@ fn client_subcommand(
     let mut ask = |cmd| query(&socket, cmd);
 
     match subcmd {
-        "status" => control::show_status(&mut ask, json, out).map_err(std::io::Error::other),
-        "peers" => control::show_peers(&mut ask, json, out).map_err(std::io::Error::other),
-        "top" => control::top(&mut ask, interval_ms, out, pause).map_err(std::io::Error::other),
+        "status" => control::show_status(&mut ask, json, out).map_err(cli_io),
+        "peers" => control::show_peers(&mut ask, json, out).map_err(cli_io),
+        "top" => control::top(&mut ask, interval_ms, out, pause).map_err(cli_io),
         "ping" => {
             let target = positional.first().map(|s| s.as_str()).unwrap_or("");
             control::ping(&mut ask, target, ping_count, ping_timeout, json, out, err)
-                .map_err(std::io::Error::other)
+                .map_err(cli_io)
         }
         "trace" | "traceroute" => {
             let target = positional.first().map(|s| s.as_str()).unwrap_or("");
-            control::trace(&mut ask, target, json, out, err).map_err(std::io::Error::other)
+            control::trace(&mut ask, target, json, out, err).map_err(cli_io)
         }
         "peer" => {
             if positional.is_empty() {
@@ -1133,8 +1116,7 @@ fn client_subcommand(
                     let pk = &positional[1];
                     let ep = positional.get(2).map(|s| s.as_str());
                     let tr = positional.get(3).map(|s| s.as_str());
-                    control::peer_add(&mut ask, pk, ep, tr, alias.as_deref(), out)
-                        .map_err(std::io::Error::other)
+                    control::peer_add(&mut ask, pk, ep, tr, alias.as_deref(), out).map_err(cli_io)
                 }
                 "rm" => {
                     if positional.len() < 2 {
@@ -1147,7 +1129,7 @@ fn client_subcommand(
                     let resp = ask(control::ControlCmd::RemovePeer {
                         public_key: positional[1].clone(),
                     })
-                    .map_err(std::io::Error::other)?;
+                    .map_err(cli_io)?;
                     print_ack(&resp, out)
                 }
                 "set-transport" => {
@@ -1165,7 +1147,7 @@ fn client_subcommand(
                         public_key: positional[1].clone(),
                         transport: positional[2..].join(" "),
                     })
-                    .map_err(std::io::Error::other)?;
+                    .map_err(cli_io)?;
                     print_ack(&resp, out)
                 }
                 other => {
@@ -1191,7 +1173,7 @@ fn client_subcommand(
                     json,
                     out,
                 )
-                .map_err(std::io::Error::other),
+                .map_err(cli_io),
                 "show" => {
                     if positional.len() < 2 {
                         writeln!(err, "Usage: yipctl ticket show <TICKET_OR_URI> [OPTIONS]")?;
@@ -1201,7 +1183,7 @@ fn client_subcommand(
                         ));
                     }
                     let raw = &positional[1];
-                    control::ticket_show(raw, no_qr, json, out).map_err(std::io::Error::other)
+                    control::ticket_show(raw, no_qr, json, out).map_err(cli_io)
                 }
                 other => {
                     writeln!(err, "Unknown ticket action: {other}")?;
@@ -1219,8 +1201,7 @@ fn client_subcommand(
             }
             match positional[0].as_str() {
                 "status" => {
-                    let resp =
-                        ask(control::ControlCmd::CertStatus).map_err(std::io::Error::other)?;
+                    let resp = ask(control::ControlCmd::CertStatus).map_err(cli_io)?;
                     print_cert_status(&resp, json, out, err)
                 }
                 "renew" => cert_renew(&mut ask, json, CLI_RENEW_INTERVAL, CLI_RENEW_WAIT, out, err),
@@ -1236,9 +1217,9 @@ fn client_subcommand(
         "fec" => {
             let action = positional.first().map(|s| s.as_str()).unwrap_or("status");
             match action {
-                "status" => control::fec_status(&mut ask, json, out).map_err(std::io::Error::other),
+                "status" => control::fec_status(&mut ask, json, out).map_err(cli_io),
                 "set" => control::fec_set(&mut ask, preset, redundancy, k_shards, m_shards, out)
-                    .map_err(std::io::Error::other),
+                    .map_err(cli_io),
                 other => {
                     writeln!(err, "Unknown fec action: {other}")?;
                     Err(std::io::Error::new(
@@ -1251,9 +1232,7 @@ fn client_subcommand(
         "daita" => {
             let action = positional.first().map(|s| s.as_str()).unwrap_or("status");
             match action {
-                "status" => {
-                    control::daita_status(&mut ask, json, out).map_err(std::io::Error::other)
-                }
+                "status" => control::daita_status(&mut ask, json, out).map_err(cli_io),
                 "set" => control::daita_set(
                     &mut ask,
                     preset,
@@ -1263,7 +1242,7 @@ fn client_subcommand(
                     jitter,
                     out,
                 )
-                .map_err(std::io::Error::other),
+                .map_err(cli_io),
                 other => {
                     writeln!(err, "Unknown daita action: {other}")?;
                     Err(std::io::Error::new(
@@ -1273,17 +1252,15 @@ fn client_subcommand(
                 }
             }
         }
-        "routes" => control::show_routes(&mut ask, json, out).map_err(std::io::Error::other),
-        "topology" => control::show_topology(&mut ask, json, out).map_err(std::io::Error::other),
+        "routes" => control::show_routes(&mut ask, json, out).map_err(cli_io),
+        "topology" => control::show_topology(&mut ask, json, out).map_err(cli_io),
         "split" | "split-tunnel" => {
             let action = positional.first().map(|s| s.as_str()).unwrap_or("status");
             match action {
-                "status" => {
-                    control::split_status(&mut ask, json, out).map_err(std::io::Error::other)
-                }
+                "status" => control::split_status(&mut ask, json, out).map_err(cli_io),
                 "set" => {
                     control::split_set(&mut ask, split_enabled, mode, cidrs, domains, apps, out)
-                        .map_err(std::io::Error::other)
+                        .map_err(cli_io)
                 }
                 other => {
                     writeln!(err, "Unknown split action: {other}")?;
@@ -1294,11 +1271,11 @@ fn client_subcommand(
                 }
             }
         }
-        "metrics" => control::show_metrics(&mut ask, json, out).map_err(std::io::Error::other),
+        "metrics" => control::show_metrics(&mut ask, json, out).map_err(cli_io),
         "xdp" => {
             let action = positional.first().map(|s| s.as_str()).unwrap_or("status");
             match action {
-                "status" => control::xdp_status(&mut ask, json, out).map_err(std::io::Error::other),
+                "status" => control::xdp_status(&mut ask, json, out).map_err(cli_io),
                 "set" => {
                     let chosen_mode = mode.or_else(|| positional.get(1).cloned()).ok_or_else(|| {
                         std::io::Error::new(
@@ -1306,8 +1283,7 @@ fn client_subcommand(
                             "xdp set requires --mode <auto|generic|native|offload> or positional mode",
                         )
                     })?;
-                    control::xdp_set(&mut ask, &chosen_mode, json, out)
-                        .map_err(std::io::Error::other)
+                    control::xdp_set(&mut ask, &chosen_mode, json, out).map_err(cli_io)
                 }
                 other => {
                     writeln!(err, "Unknown xdp action: {other}")?;
@@ -1324,7 +1300,7 @@ fn client_subcommand(
                 "status" => {
                     let peer_target = positional.get(1).cloned();
                     control::crypto_status(&mut ask, peer_target.as_deref(), json, out)
-                        .map_err(std::io::Error::other)
+                        .map_err(cli_io)
                 }
                 "rekey" => {
                     let peer_target = positional.get(1).cloned().ok_or_else(|| {
@@ -1333,8 +1309,7 @@ fn client_subcommand(
                             "crypto rekey requires a <PEER> argument",
                         )
                     })?;
-                    control::trigger_rekey(&mut ask, &peer_target, json, out)
-                        .map_err(std::io::Error::other)
+                    control::trigger_rekey(&mut ask, &peer_target, json, out).map_err(cli_io)
                 }
                 other => {
                     writeln!(err, "Unknown crypto action: {other}")?;
@@ -1634,7 +1609,82 @@ pub(crate) fn parse_daemon_flags(
     Ok(overrides)
 }
 
-fn main() -> std::io::Result<()> {
+/// A helper's error as the CLI's `io::Error`, keeping a failed write's kind.
+fn cli_io(e: impl Into<control::CliError>) -> std::io::Error {
+    e.into().into()
+}
+
+/// `yipd --genkey`, `yipctl genkey`: a new key pair on `out`.
+fn genkey(out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    let kp = yip_crypto::generate_keypair();
+    let (pq_ek, _) =
+        yip_crypto::derive_pq_keypair(&kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+    writeln!(out, "private={}", hex_encode(&kp.private))?;
+    writeln!(out, "public={}", hex_encode(&kp.public))?;
+    writeln!(out, "pq_public={}", hex_encode(pq_ek.as_bytes()))
+}
+
+/// The public key `name` (`addr`, `--node-id`, ...) was given, decoded.
+fn pubkey_arg(name: &str, hex: Option<String>) -> std::io::Result<[u8; 32]> {
+    let hex = hex.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{name} requires a 64-char hex pubkey argument"),
+        )
+    })?;
+    hex_decode_32(&hex).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+}
+
+/// `addr <PUBKEY>`: the mesh address of a public key, on `out`.
+fn print_addr(
+    name: &str,
+    hex: Option<String>,
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    let pubkey = pubkey_arg(name, hex)?;
+    writeln!(out, "{}", addr::node_addr(&pubkey))
+}
+
+/// `node-id <PUBKEY>`: the membership node id of a public key, on `out`.
+fn print_node_id(
+    name: &str,
+    hex: Option<String>,
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    let pubkey = pubkey_arg(name, hex)?;
+    writeln!(out, "{}", hex_encode(&yip_membership::node_id(&pubkey)))
+}
+
+/// `--version` on `out`.
+fn print_version(out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    writeln!(out, "{}", banner())
+}
+
+/// The exit status for the CLI's result; an error is reported on stderr.
+fn exit_code(result: std::io::Result<()>, err: &mut dyn std::io::Write) -> std::process::ExitCode {
+    use std::process::ExitCode;
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        // The reader went away (`yipctl status | head`): not an error, as
+        // for any other Unix tool.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) if control::is_write_failure(&e) => {
+            let _ = writeln!(err, "yipd: {e}");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            let _ = writeln!(err, "Error: {e:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    exit_code(run(), &mut std::io::stderr())
+}
+
+fn run() -> std::io::Result<()> {
+    let mut out = std::io::stdout();
     let mut args = std::env::args();
     let prog_name = args.next();
 
@@ -1646,20 +1696,15 @@ fn main() -> std::io::Result<()> {
 
     if is_yipctl {
         match args.next().as_deref() {
-            Some("--version") | Some("-V") => {
-                println!("{}", banner());
-                return Ok(());
-            }
-            Some("--help") | Some("-h") | None => {
-                print_cli_usage("");
-                return Ok(());
-            }
+            Some("--version") | Some("-V") => return print_version(&mut out),
+            Some("--help") | Some("-h") | None => return write_cli_usage("", &mut out),
             Some("status") => return run_client_subcommand("status", args),
             Some("peers") => return run_client_subcommand("peers", args),
             Some("top") => return run_client_subcommand("top", args),
             Some("ping") => return run_client_subcommand("ping", args),
             Some("trace") | Some("traceroute") => return run_client_subcommand("trace", args),
             Some("peer") => return run_client_subcommand("peer", args),
+            Some("ticket") => return run_client_subcommand("ticket", args),
             Some("fec") => return run_client_subcommand("fec", args),
             Some("daita") => return run_client_subcommand("daita", args),
             Some("cert") => return run_client_subcommand("cert", args),
@@ -1671,40 +1716,10 @@ fn main() -> std::io::Result<()> {
             Some("xdp") => return run_client_subcommand("xdp", args),
             Some("reload") => return run_client_subcommand("reload", args),
             Some("config") => return run_client_subcommand("config", args),
-            Some("genkey") | Some("--genkey") => {
-                let kp = yip_crypto::generate_keypair();
-                let (pq_ek, _) = yip_crypto::derive_pq_keypair(
-                    &kp.private,
-                    yip_crypto::PqKemAlgorithm::MlKem768,
-                );
-                println!("private={}", hex_encode(&kp.private));
-                println!("public={}", hex_encode(&kp.public));
-                println!("pq_public={}", hex_encode(pq_ek.as_bytes()));
-                return Ok(());
-            }
-            Some("addr") | Some("--addr") => {
-                let hex = args.next().ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "addr requires a 64-char hex pubkey argument",
-                    )
-                })?;
-                let pubkey = hex_decode_32(&hex)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-                println!("{}", addr::node_addr(&pubkey));
-                return Ok(());
-            }
-            Some("node-id") | Some("--node-id") => {
-                let hex = args.next().ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "node-id requires a 64-char hex pubkey argument",
-                    )
-                })?;
-                let pubkey = hex_decode_32(&hex)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-                println!("{}", hex_encode(&yip_membership::node_id(&pubkey)));
-                return Ok(());
+            Some("genkey") | Some("--genkey") => return genkey(&mut out),
+            Some(name @ ("addr" | "--addr")) => return print_addr(name, args.next(), &mut out),
+            Some(name @ ("node-id" | "--node-id")) => {
+                return print_node_id(name, args.next(), &mut out)
             }
             Some(unknown) => {
                 eprintln!("yipctl: unknown command '{unknown}'");
@@ -1724,6 +1739,7 @@ fn main() -> std::io::Result<()> {
         Some("ping") => run_client_subcommand("ping", args),
         Some("trace") | Some("traceroute") => run_client_subcommand("trace", args),
         Some("peer") => run_client_subcommand("peer", args),
+        Some("ticket") => run_client_subcommand("ticket", args),
         Some("fec") => run_client_subcommand("fec", args),
         Some("daita") => run_client_subcommand("daita", args),
         Some("cert") => run_client_subcommand("cert", args),
@@ -1735,14 +1751,8 @@ fn main() -> std::io::Result<()> {
         Some("xdp") => run_client_subcommand("xdp", args),
         Some("reload") => run_client_subcommand("reload", args),
         Some("config") => run_client_subcommand("config", args),
-        Some("--version") | Some("-V") => {
-            println!("{}", banner());
-            Ok(())
-        }
-        Some("--help") | Some("-h") => {
-            print_daemon_usage();
-            Ok(())
-        }
+        Some("--version") | Some("-V") => print_version(&mut out),
+        Some("--help") | Some("-h") => write_daemon_usage(&mut out),
         Some("--control") => {
             let url = args.next().ok_or_else(|| {
                 std::io::Error::new(
@@ -1755,41 +1765,12 @@ fn main() -> std::io::Result<()> {
                 yipd::ctrl_state::cli_config(&cli, &yipd::ctrl_client::enroll_with_controller)?;
             tunnel::run(config)
         }
-        Some("--genkey") => {
-            let kp = yip_crypto::generate_keypair();
-            let (pq_ek, _) =
-                yip_crypto::derive_pq_keypair(&kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
-            println!("private={}", hex_encode(&kp.private));
-            println!("public={}", hex_encode(&kp.public));
-            println!("pq_public={}", hex_encode(pq_ek.as_bytes()));
-            Ok(())
-        }
-        Some("--addr") => {
-            let hex = args.next().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "--addr requires a 64-char hex pubkey argument",
-                )
-            })?;
-            let pubkey = hex_decode_32(&hex)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-            println!("{}", addr::node_addr(&pubkey));
-            Ok(())
-        }
-        Some("--node-id") => {
-            let hex = args.next().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "--node-id requires a 64-char hex pubkey argument",
-                )
-            })?;
-            let pubkey = hex_decode_32(&hex)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-            println!("{}", hex_encode(&yip_membership::node_id(&pubkey)));
-            Ok(())
-        }
+        Some("--genkey") => genkey(&mut out),
+        Some(name @ "--addr") => print_addr(name, args.next(), &mut out),
+        Some(name @ "--node-id") => print_node_id(name, args.next(), &mut out),
         Some(arg) if arg.starts_with('-') => {
-            print_daemon_usage();
+            // A closed stdout must not hide the real error below.
+            let _ = write_daemon_usage(&mut out);
             Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("unrecognized option: {arg}"),
@@ -1843,7 +1824,7 @@ fn main() -> std::io::Result<()> {
             tunnel::run(config)
         }
         None => {
-            print_daemon_usage();
+            let _ = write_daemon_usage(&mut out);
             Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "no config file specified",
@@ -2539,6 +2520,149 @@ mod tests {
         r.result.as_ref().unwrap();
         assert!(r.asked.is_empty());
         assert!(r.out.starts_with("Usage: yipctl <COMMAND>"));
+    }
+
+    #[test]
+    fn a_closed_stdout_is_a_closed_pipe_through_every_helper() {
+        // The helpers return a `String`-like error; the kind of a failed
+        // write must survive to `main` (#459).
+        for args in [
+            &["status"][..],
+            &["peers"],
+            &["routes", "--json"],
+            &["ticket", "create"],
+            &["config"],
+            &["reload"],
+        ] {
+            let e = closed(args[0], &args[1..]).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{args:?}: {e}");
+        }
+        let e = closed("status", &[]).unwrap_err();
+        assert!(yipd::control::is_write_failure(&e), "{e}");
+    }
+
+    /// A stdout that fails for some other reason.
+    struct Full;
+
+    impl std::io::Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from_raw_os_error(28))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn exit(r: std::io::Result<()>) -> (std::process::ExitCode, String) {
+        let mut err = Vec::new();
+        let code = exit_code(r, &mut err);
+        (code, String::from_utf8(err).unwrap())
+    }
+
+    #[test]
+    fn a_closed_pipe_exits_quietly_and_other_write_errors_exit_one_readably() {
+        use std::process::ExitCode;
+        let (code, err) = exit(closed("status", &[]));
+        assert_eq!((code, err.as_str()), (ExitCode::SUCCESS, ""));
+        let (code, err) = exit(Ok(()));
+        assert_eq!((code, err.as_str()), (ExitCode::SUCCESS, ""));
+
+        let full = client_subcommand(
+            "status",
+            ["-c", SOCK].into_iter().map(String::from),
+            &mut |_, cmd| daemon_reply("full", &cmd_name(&cmd)),
+            &mut Full,
+            &mut Vec::new(),
+            &mut |_| false,
+        );
+        let (code, err) = exit(full);
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(err.starts_with("yipd: cannot write output: "), "{err}");
+        assert!(!err.contains("Custom"), "{err}");
+        assert_eq!(err.lines().count(), 1);
+
+        // Anything else keeps the Debug text the CLI always printed.
+        let (code, err) = exit(Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "nope",
+        )));
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(
+            err,
+            "Error: Custom { kind: InvalidInput, error: \"nope\" }\n"
+        );
+    }
+
+    #[test]
+    fn the_tool_commands_write_to_the_given_output() {
+        let mut out = Vec::new();
+        genkey(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        for (line, key) in lines.iter().zip(["private=", "public=", "pq_public="]) {
+            assert!(line.starts_with(key), "{line}");
+        }
+        assert_eq!(lines[0].len(), "private=".len() + 64);
+        assert_eq!(lines[1].len(), "public=".len() + 64);
+
+        let hex = "01".repeat(32);
+        let pubkey = [1u8; 32];
+        let mut out = Vec::new();
+        print_addr("addr", Some(hex.clone()), &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("{}\n", addr::node_addr(&pubkey))
+        );
+        let mut out = Vec::new();
+        print_node_id("node-id", Some(hex.clone()), &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("{}\n", hex_encode(&yip_membership::node_id(&pubkey)))
+        );
+        let mut out = Vec::new();
+        print_version(&mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), format!("{}\n", banner()));
+    }
+
+    #[test]
+    fn the_tool_commands_name_what_is_missing_or_wrong() {
+        let e = print_addr("--addr", None, &mut Vec::new()).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            e.to_string(),
+            "--addr requires a 64-char hex pubkey argument"
+        );
+        let e = print_node_id("node-id", None, &mut Vec::new()).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "node-id requires a 64-char hex pubkey argument"
+        );
+        let e = print_addr("addr", Some("zz".into()), &mut Vec::new()).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn the_tool_commands_report_a_closed_stdout_instead_of_panicking() {
+        let hex = || Some("01".repeat(32));
+        let kind = std::io::ErrorKind::BrokenPipe;
+        assert_eq!(genkey(&mut Closed).unwrap_err().kind(), kind);
+        assert_eq!(
+            print_addr("addr", hex(), &mut Closed).unwrap_err().kind(),
+            kind
+        );
+        assert_eq!(
+            print_node_id("node-id", hex(), &mut Closed)
+                .unwrap_err()
+                .kind(),
+            kind
+        );
+        assert_eq!(print_version(&mut Closed).unwrap_err().kind(), kind);
+        assert_eq!(write_daemon_usage(&mut Closed).unwrap_err().kind(), kind);
+        assert_eq!(write_cli_usage("", &mut Closed).unwrap_err().kind(), kind);
+        let (code, err) = exit(genkey(&mut Closed));
+        assert_eq!((code, err.as_str()), (std::process::ExitCode::SUCCESS, ""));
     }
 
     #[test]

@@ -142,7 +142,9 @@ impl Harness {
 
         client_thread.join().expect("client thread join failed");
         self.refresh_cached_stats();
-        result.ok_or_else(|| "timed out waiting for response".to_string())?
+        result
+            .ok_or_else(|| "timed out waiting for response".to_string())?
+            .map_err(|e| e.to_string())
     }
 }
 

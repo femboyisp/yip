@@ -1137,44 +1137,129 @@ fn trace() {
     );
 }
 
+/// The card `ticket create` and `ticket show` print, with no QR code.
+fn ticket_card(t: &NetworkTicket, uri: &str) -> String {
+    let endpoint = match &t.endpoint {
+        Some(ep) => format!("  Endpoint:      {ep}\n"),
+        None => String::new(),
+    };
+    format!(
+        "\x1b[1;38;5;208m●\x1b[0m \x1b[1mYip Network Invitation Ticket\x1b[0m\n\
+         \x20 Network Name:  \x1b[1m{}\x1b[0m\n\
+         \x20 Network ID:    \x1b[1;36m{}\x1b[0m\n\
+         \x20 Route Mode:    \x1b[1;32m{}\x1b[0m\n\
+         {endpoint}\
+         \n\x1b[1mInvitation URI:\x1b[0m\n  \x1b[4;34m{uri}\x1b[0m\n\n\
+         \x1b[1mBase64 Payload:\x1b[0m\n  {}\n",
+        t.name,
+        t.network_id,
+        t.route_mode,
+        t.to_base64().unwrap()
+    )
+}
+
+const TICKET_USAGE: &str = "Usage: yipctl ticket <create|show> [ARGS] [OPTIONS]\n";
+
 #[test]
-fn ticket_is_not_a_subcommand_of_the_binary() {
-    // `client_subcommand` has a `ticket` arm, but neither `yipd` nor
-    // `yipctl` dispatches to it: `yipd ticket` reads as a daemon start and
-    // `yipctl ticket` as an unknown command. The arm is unit-tested in
-    // process.
+fn ticket_is_a_subcommand_of_both_binaries() {
+    let card = ticket_card(&ticket(), "yip://join?ticket=abc");
+    // `yipd ticket create` asks the daemon for a ticket and prints it.
     check(
         "ticket-create",
         &["ticket", "create", "--no-qr"],
         full,
         Want {
-            requests: &[],
-            success: false,
-            stdout: "",
-            stderr:
-                "Error: Custom { kind: InvalidInput, error: \"unrecognized option: create\" }\n",
+            requests: &[r#"{"cmd":"create_ticket","name":null,"route_mode":null,"endpoint":null}"#],
+            success: true,
+            stdout: &card,
+            stderr: "",
         },
     );
     check(
-        "ticket-help",
-        &["ticket", "--help"],
+        "ticket-create-qr",
+        &[
+            "ticket",
+            "create",
+            "--name",
+            "N",
+            "-m",
+            "ExitNode",
+            "-e",
+            "1.2.3.4:5",
+        ],
         full,
         Want {
-            requests: &[],
-            success: false,
-            stdout: "",
-            stderr:
-                "Error: Custom { kind: InvalidInput, error: \"unrecognized option: --help\" }\n",
+            requests: &[
+                r#"{"cmd":"create_ticket","name":"N","route_mode":"ExitNode","endpoint":"1.2.3.4:5"}"#,
+            ],
+            success: true,
+            stdout: &format!("QR-ART\n\n{card}"),
+            stderr: "",
         },
     );
-    let out = yipctl(&["ticket", "create"]);
+    // `yipd ticket show` reads a ticket without a daemon.
+    let t = ticket();
+    let uri = t.to_uri().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_yipd"))
+        .args(["ticket", "show", &uri, "--no-qr"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stderr, b"");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        ticket_card(&t, &uri)
+    );
+    // `--help` is the subcommand's, not an unrecognised daemon option.
+    let out = Command::new(env!("CARGO_BIN_EXE_yipd"))
+        .args(["ticket", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .starts_with(TICKET_USAGE));
+    // yipctl reaches the same code.
+    let d = FakeDaemon::start("yipctl-ticket", full);
+    let out = Command::new(env!("CARGO_BIN_EXE_yipd"))
+        .arg0("yipctl")
+        .args(["ticket", "create", "--no-qr", "-c"])
+        .arg(&d.path)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stderr, b"");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), card);
+    assert_eq!(d.requests().len(), 1);
+    let out = yipctl(&["ticket", "show", &uri, "--no-qr"]);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        ticket_card(&t, &uri)
+    );
+    let out = yipctl(&["ticket", "--help"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .starts_with(TICKET_USAGE));
+}
+
+#[test]
+fn ticket_errors_reach_the_binary_as_they_do_in_process() {
+    let out = yipctl(&["ticket", "bogus"]);
     assert!(!out.status.success());
     assert_eq!(out.stdout, b"");
     assert_eq!(
         String::from_utf8(out.stderr).unwrap(),
-        "yipctl: unknown command 'ticket'\n\
-         See 'yipctl --help' for available commands.\n\
-         Error: Custom { kind: InvalidInput, error: \"unknown command: ticket\" }\n"
+        "Unknown ticket action: bogus\n\
+         Error: Custom { kind: InvalidInput, error: \"unknown ticket action (expected 'create' or 'show')\" }\n"
+    );
+    let out = yipctl(&["ticket", "show"]);
+    assert!(!out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "Usage: yipctl ticket show <TICKET_OR_URI> [OPTIONS]\n\
+         Error: Custom { kind: InvalidInput, error: \"missing ticket or URI payload\" }\n"
     );
 }
 
@@ -2799,3 +2884,78 @@ const HELP: &[(&str, &str)] = &[
          \x20     --json              Output raw JSON\n\
          \x20 -h, --help              Print help\n"),
 ];
+
+/// Runs `cmd` with its stdout's reader already gone, as in `yipctl ... | head`.
+fn with_closed_stdout(mut cmd: Command) -> std::process::Output {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn a_closed_stdout_exits_zero_quietly_whichever_command_writes() {
+    let d = FakeDaemon::start("closed-stdout", full);
+    let mut status = Command::new(env!("CARGO_BIN_EXE_yipd"));
+    status.arg0("yipctl").args(["status", "-c"]).arg(&d.path);
+    let mut genkey = Command::new(env!("CARGO_BIN_EXE_yipd"));
+    genkey.arg0("yipctl").arg("genkey");
+    let mut addr = Command::new(env!("CARGO_BIN_EXE_yipd"));
+    addr.arg0("yipctl").args(["addr", &"01".repeat(32)]);
+    let mut version = Command::new(env!("CARGO_BIN_EXE_yipd"));
+    version.arg("--version");
+    let mut help = Command::new(env!("CARGO_BIN_EXE_yipd"));
+    help.arg("--help");
+    let mut daemon_genkey = Command::new(env!("CARGO_BIN_EXE_yipd"));
+    daemon_genkey.arg("--genkey");
+    for (name, cmd) in [
+        ("status", status),
+        ("genkey", genkey),
+        ("addr", addr),
+        ("version", version),
+        ("help", help),
+        ("--genkey", daemon_genkey),
+    ] {
+        let out = with_closed_stdout(cmd);
+        assert!(out.status.success(), "{name}: {:?}", out.status);
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), "", "{name}");
+    }
+}
+
+#[test]
+fn a_closed_stdout_does_not_hide_an_unrecognized_option() {
+    // The usage goes to a closed stdout, but the error still reaches stderr.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_yipd"));
+    cmd.arg("--bogus");
+    let out = with_closed_stdout(cmd);
+    assert!(!out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "Error: Custom { kind: InvalidInput, error: \"unrecognized option: --bogus\" }\n"
+    );
+    let out = with_closed_stdout(Command::new(env!("CARGO_BIN_EXE_yipd")));
+    assert!(!out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "Error: Custom { kind: InvalidInput, error: \"no config file specified\" }\n"
+    );
+}
+
+#[test]
+fn a_first_argument_without_a_dash_is_a_config_path() {
+    // Not an unrecognized option: the file is read, and a missing one says so.
+    let out = Command::new(env!("CARGO_BIN_EXE_yipd"))
+        .arg("/nonexistent-yipd-dir/yipd.conf")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(out.stdout, b"");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        err.starts_with("Error: Os { code: 2, kind: NotFound"),
+        "{err}"
+    );
+}
