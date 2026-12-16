@@ -3,6 +3,7 @@
 use super::testutil::*;
 use super::*;
 use crate::ctrl_routes::Route;
+use crate::ctrl_verify::testkit::unsigned;
 use ed25519_dalek::{Signer as _, SigningKey};
 use yip_crypto::generate_keypair;
 use yip_membership::cert::cert_signing_body;
@@ -388,6 +389,14 @@ fn sealed_file(path: &std::path::Path) -> crate::ctrl_state::NetmapFile {
 fn offline_client(
     cache: Option<crate::ctrl_state::NetmapFile>,
 ) -> crate::ctrl_client::CtrlSyncClient {
+    offline_client_pinned(cache, None)
+}
+
+/// [`offline_client`] for a node that pinned the controller key `pin`.
+fn offline_client_pinned(
+    cache: Option<crate::ctrl_state::NetmapFile>,
+    pin: Option<[u8; 32]>,
+) -> crate::ctrl_client::CtrlSyncClient {
     crate::ctrl_client::CtrlSyncClient::start(
         "http://127.0.0.1:1",
         &crate::ctrl_client::CtrlOptions::default(),
@@ -396,6 +405,10 @@ fn offline_client(
         SigningKey::from_bytes(&[7; 32]),
         crate::ctrl_client::Advertise::default(),
         cache,
+        crate::ctrl_client::NetmapPin {
+            key: pin,
+            state: None,
+        },
     )
     .unwrap()
 }
@@ -434,11 +447,14 @@ fn shard_0_forwards_what_it_vetted_and_workers_do_not() {
     let cache_path = dir.join("n.netmap");
     let b = generate_keypair().public;
     let mut cache = crate::ctrl_state::NetmapCache::default();
-    cache.merge(&delta(
-        true,
-        vec![ctrl_peer(b, Some("10.55.0.2/32"), &[])],
-        vec![],
-    ));
+    cache.record(
+        "x",
+        unsigned(delta(
+            true,
+            vec![ctrl_peer(b, Some("10.55.0.2/32"), &[])],
+            vec![],
+        )),
+    );
     let file = sealed_file(&cache_path);
     cache.save(&file.path, &file.seal).unwrap();
 
@@ -638,6 +654,7 @@ fn an_exit_route_pins_the_controller_once_it_is_resolved() {
         SigningKey::from_bytes(&[7; 32]),
         crate::ctrl_client::Advertise::default(),
         None,
+        crate::ctrl_client::NetmapPin::default(),
     )
     .unwrap();
     pm.set_ctrl_sync(Some(client));
@@ -704,6 +721,11 @@ fn listed(kp: &yip_crypto::Keypair, ep: SocketAddr, lease: &str) -> CtrlPeer {
 
 /// A node restarted with no static peers, its sync client unable to reach
 /// the controller, and `file` as its saved map.
+/// The controller key the restarted nodes pinned (#464).
+fn ctrl_key() -> SigningKey {
+    crate::ctrl_verify::testkit::key(0x4e)
+}
+
 fn restarted(
     kp: &yip_crypto::Keypair,
     lease: &str,
@@ -719,7 +741,10 @@ fn restarted(
         false,
     );
     pm.set_local_ipv4(Some(v4(lease)));
-    pm.set_ctrl_sync(Some(offline_client(Some(file))));
+    pm.set_ctrl_sync(Some(offline_client_pinned(
+        Some(file),
+        Some(ctrl_key().verifying_key().to_bytes()),
+    )));
     pm
 }
 
@@ -741,19 +766,45 @@ fn two_nodes_restart_from_their_sealed_maps_and_reconnect_while_the_controller_i
         seal: NetmapSeal::new(&kp.private, "mesh", node),
     };
 
-    // Before the restart each node saved the map the controller sent it.
+    // Before the restart each node saved the map the controller sent it,
+    // signed by the controller's key (#464).
+    let snapshot = |other: CtrlPeer, by: &SigningKey| {
+        crate::ctrl_verify::testkit::signed(
+            by,
+            ("m", "n", "s"),
+            0,
+            0,
+            NetmapDelta {
+                rev: 12,
+                ..delta(true, vec![other], vec![])
+            },
+        )
+    };
     for (kp, node, other) in [
         (&kp_a, "a", listed(&kp_b, ep_b, "10.55.0.2/32")),
         (&kp_b, "b", listed(&kp_a, ep_a, "10.55.0.1/32")),
     ] {
         let mut m = NetmapCache::default();
-        m.merge(&NetmapDelta {
-            rev: 12,
-            ..delta(true, vec![other], vec![])
-        });
+        m.record("s", snapshot(other, &ctrl_key()));
         let f = file(kp, node);
         m.save(&f.path, &f.seal).unwrap();
     }
+
+    // A map A sealed itself, but signed by another key, is not used.
+    let forged = NetmapFile {
+        path: dir.join("forged.netmap"),
+        seal: NetmapSeal::new(&kp_a.private, "mesh", "a"),
+    };
+    let mut m = NetmapCache::default();
+    let other_key = crate::ctrl_verify::testkit::key(0x4f);
+    m.record(
+        "s",
+        snapshot(listed(&kp_b, ep_b, "10.55.0.2/32"), &other_key),
+    );
+    m.save(&forged.path, &forged.seal).unwrap();
+    let mut fooled = restarted(&kp_a, "10.55.0.1/24", forged);
+    assert_eq!(fooled.poll_ctrl_sync(), 0);
+    assert!(!fooled.is_ctrl_peer(&kp_b.public));
 
     // A map sealed by another node is not used: no peer, no tunnel.
     let stolen = NetmapFile {
@@ -771,8 +822,13 @@ fn two_nodes_restart_from_their_sealed_maps_and_reconnect_while_the_controller_i
     bytes[mid] ^= 0x01;
     std::fs::write(&tampered, &bytes).unwrap();
     let a_seal = NetmapSeal::new(&kp_a.private, "mesh", "a");
+    let trust = crate::ctrl_verify::NetmapTrust {
+        mesh_id: "m".into(),
+        node_id: "n".into(),
+        pin: Some(ctrl_key().verifying_key()),
+    };
     assert_eq!(
-        NetmapCache::read(&tampered, &a_seal),
+        NetmapCache::read(&tampered, &a_seal, &trust),
         Err(crate::ctrl_state::NetmapReject::AuthFailed)
     );
     let mut edited = restarted(
@@ -957,7 +1013,9 @@ fn cached_list_is_used_after_restart() {
     let dir = crate::ctrl_state::test_dir("pm-relays");
     let cache_path = dir.join("n.netmap");
     let mut cache = crate::ctrl_state::NetmapCache::default();
-    cache.merge(&relays_delta(vec![ep("r-b", "198.51.100.20:7000")]));
+    let mut snapshot = relays_delta(vec![ep("r-b", "198.51.100.20:7000")]);
+    snapshot.full_snapshot = true;
+    cache.record("x", unsigned(snapshot));
     let file = sealed_file(&cache_path);
     cache.save(&file.path, &file.seal).unwrap();
 

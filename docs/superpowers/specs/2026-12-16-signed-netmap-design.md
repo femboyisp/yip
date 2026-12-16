@@ -147,9 +147,9 @@ hostnames, is kept beside the frames as unsigned local data inside the seal.
     by another key, an unsigned frame while pinned, a broken chain, and the
     #465 merged-map format.
   - An unpinned node accepts unsigned frames here too.
-- **On save,** a new snapshot replaces the log. Past 1024 frames or 32 MiB
-  after the snapshot, the node reconnects with `since=0`, and the fresh
-  snapshot compacts the log.
+- **On save,** a new snapshot replaces the log. Past 1024 frames after the
+  snapshot, the node reconnects with `since=0`, and the fresh snapshot
+  compacts the log. Each frame is already bounded at 16 MiB.
 - **Upgrade cost:** the same as #465's. The first restart after the upgrade
   has no cached controller peers until `yip-ctrl` answers.
 

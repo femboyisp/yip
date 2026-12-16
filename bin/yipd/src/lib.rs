@@ -12,6 +12,7 @@ pub mod ctrl_conn;
 pub mod ctrl_policy;
 pub mod ctrl_routes;
 pub mod ctrl_state;
+pub mod ctrl_verify;
 pub mod dataplane;
 mod epoch;
 pub mod flow;
