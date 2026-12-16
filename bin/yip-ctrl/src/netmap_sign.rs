@@ -108,13 +108,14 @@ pub fn load_checked_netmap_signer(
             return Err(lost_key(key, "holds another key", k, nodes));
         }
     }
-    if let Some(old) = recorded.as_deref().filter(|old| *old != current) {
-        eprintln!(
-            "yip-ctrl: the network map key is now {current} (it was {old}); nodes pinned to \
-             {old} follow only with --netmap-previous-key, others need control_public={current}"
-        );
-    }
     if recorded.as_deref() != Some(current.as_str()) {
+        if let Some(old) = &recorded {
+            eprintln!(
+                "yip-ctrl: the network map key is now {current} (it was {old}); nodes pinned \
+                 to {old} follow only with --netmap-previous-key, others need \
+                 control_public={current}"
+            );
+        }
         crate::store::record_netmap_key(db, &current).map_err(|e| e.to_string())?;
     }
     Ok(signer)

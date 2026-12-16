@@ -717,6 +717,18 @@ impl CacheSaver {
 #[cfg(test)]
 use crate::ctrl_verify::testkit::unsigned;
 
+/// The line an unpinned node logs on each connection, taking the map
+/// unverified; `None` when frames are verified, or refused for want of a
+/// pin (`control_require_signed_map=true`, which says so itself).
+fn unverified_warning(trust: &NetmapTrust) -> Option<&'static str> {
+    (trust.pin.is_none() && !trust.require_signed).then_some(
+        "yipd: warning: the controller's network map is not verified: this enrolment \
+         pinned no controller key; set control_public= to the key yip-ctrl serve prints at \
+         startup (`netmap signing key: <hex>`). From 0.4.0 an unverified map is refused by \
+         default (control_require_signed_map=true)",
+    )
+}
+
 /// What the sync thread checks frames against, and what it learnt.
 struct SyncState {
     trust: NetmapTrust,
@@ -970,13 +982,8 @@ fn stream_sync_once(
         return Err("sync response is not chunked".into());
     }
 
-    if sync.trust.pin.is_none() && !sync.trust.require_signed {
-        eprintln!(
-            "yipd: warning: the controller's network map is not verified: this enrolment \
-             pinned no controller key; set control_public= to the key yip-ctrl serve prints \
-             at startup (`netmap signing key: <hex>`). From 0.4.0 an unverified map is \
-             refused by default (control_require_signed_map=true)"
-        );
+    if let Some(warning) = unverified_warning(&sync.trust) {
+        eprintln!("{warning}");
     }
 
     // Read HTTP/1.1 chunked NDJSON frames until EOF or stop. Each is
@@ -2560,6 +2567,23 @@ mod tests {
         assert_eq!(r.result, Ok(()));
         assert_eq!(r.delivered.len(), 1);
         assert_eq!(r.last_rev, 3);
+    }
+
+    #[test]
+    fn ctrl_only_a_node_taking_the_map_unverified_is_warned() {
+        let w = unverified_warning(&unpinned()).expect("unpinned: warned");
+        assert!(w.contains("control_public="), "{w}");
+        assert!(w.contains("0.4.0"), "{w}");
+        let strict = NetmapTrust {
+            require_signed: true,
+            ..unpinned()
+        };
+        assert_eq!(unverified_warning(&strict), None, "refused, not warned");
+        let pinned = NetmapTrust {
+            pin: Some(key(1).verifying_key()),
+            ..unpinned()
+        };
+        assert_eq!(unverified_warning(&pinned), None);
     }
 
     #[test]
