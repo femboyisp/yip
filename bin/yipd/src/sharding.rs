@@ -1212,50 +1212,40 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     if (desc.len as usize) <= s.chunk_size() {
                                         let payload =
                                             s.chunk_slice(desc.addr, desc.len as usize);
-                                        match manager.on_udp_for_shard(
-                                            shard_id,
-                                            cfg.listen,
-                                            payload,
-                                            cached_now_ms,
-                                        ) {
-                                            crate::peer_manager::ShardUdpOutcome::ForwardToShard0 => {
-                                                if let Some(Some(ref tx)) = tx_channels.first() {
-                                                    push_spsc(
-                                                        tx,
-                                                        ShardMsg::PeerDatagram(
-                                                            payload.to_vec(),
-                                                            cfg.listen,
-                                                        ),
-                                                    );
-                                                }
-                                            }
-                                            crate::peer_manager::ShardUdpOutcome::Local(out) => {
-                                                handle_dispatch_out(
-                                                    out,
-                                                    tun_fd,
-                                                    vnet_len > 0,
-                                                    &mut coalescer,
-                                                    sock_fd,
-                                                    &mut gso,
-                                                    &mut udp_scratch,
-                                                );
-                                                if shard_id == 0 {
-                                                    for epoch in manager.drain_new_epochs() {
-                                                        for k in 1..num_shards {
-                                                            if let Some(Some(ref tx)) =
-                                                                tx_channels.get(k)
-                                                            {
-                                                                push_spsc(
-                                                                    tx,
-                                                                    ShardMsg::SessionEpoch(
-                                                                        epoch.clone(),
-                                                                    ),
-                                                                );
-                                                            }
+                                        if let crate::peer_manager::ShardUdpOutcome::Local(out) =
+                                            manager.on_udp_for_shard(
+                                                shard_id,
+                                                cfg.listen,
+                                                payload,
+                                                cached_now_ms,
+                                            )
+                                        {
+                                            handle_dispatch_out(
+                                                out,
+                                                tun_fd,
+                                                vnet_len > 0,
+                                                &mut coalescer,
+                                                sock_fd,
+                                                &mut gso,
+                                                &mut udp_scratch,
+                                            );
+                                            if shard_id == 0 {
+                                                for epoch in manager.drain_new_epochs() {
+                                                    for k in 1..num_shards {
+                                                        if let Some(Some(ref tx)) = tx_channels.get(k) {
+                                                            push_spsc(tx, ShardMsg::SessionEpoch(epoch.clone()));
                                                         }
                                                     }
                                                 }
                                             }
+                                        } else if let Some(Some(ref tx)) = tx_channels.first() {
+                                            push_spsc(
+                                                tx,
+                                                ShardMsg::PeerDatagram(
+                                                    payload.to_vec(),
+                                                    cfg.listen,
+                                                ),
+                                            );
                                         }
                                     }
                                     if !fill_ring.produce(desc.addr) {

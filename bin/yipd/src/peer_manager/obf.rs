@@ -1634,5 +1634,29 @@ mod tests {
             pm_b.on_udp_for_shard(0, ep_a, &init_obf, 101),
             ShardUdpOutcome::Local(_)
         ));
+
+        // 4. Short datagrams (< MIN_ENVELOPE) short-circuit without burning roam_budget (#481).
+        let stranger: SocketAddr = "198.51.100.99:40000".parse().unwrap();
+        let mut budget = 64u32;
+        assert!(matches!(
+            pm_b.read_envelope(stranger, &[0u8; 5], &mut budget),
+            Reading::NoMatch
+        ));
+        assert_eq!(
+            budget, 64,
+            "sub-envelope datagram must not debit roam_budget"
+        );
+
+        // 5. Exact MIN_ENVELOPE (11-byte) valid envelope is still accepted (kills `<` -> `<=`).
+        let min_junk = yip_obf::obfuscate(&net_key, yip_obf::JUNK_TYPE, &[], 0)
+            .expect("obfuscate min envelope");
+        assert_eq!(min_junk.len(), yip_obf::MIN_ENVELOPE);
+        assert!(matches!(
+            pm_b.read_envelope(stranger, &min_junk, &mut budget),
+            Reading::Network {
+                ptype: yip_obf::JUNK_TYPE,
+                ..
+            }
+        ));
     }
 }
