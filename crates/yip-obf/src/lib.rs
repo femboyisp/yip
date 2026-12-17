@@ -135,7 +135,7 @@ fn random_nonce() -> [u8; NONCE_LEN] {
 /// buffer `out`, reusing its allocated capacity without fresh heap allocations.
 ///
 /// The padding is zeros before masking, so it looks random on the wire and
-/// unmasks to zeros under the right key. [`deobfuscate_strict`] relies on
+/// unmasks to zeros under the right key. [`peek_strict`] relies on
 /// this to tell the right key from a wrong one: keep it zeros.
 ///
 /// Returns `false` — instead of panicking — when `body.len()` exceeds `u16::MAX`
@@ -229,32 +229,31 @@ pub fn deobfuscate(key: &[u8; 16], dg: &[u8]) -> Option<(u8, Vec<u8>)> {
     Some((ptype, body))
 }
 
-/// [`deobfuscate`], but also `None` unless every byte after the body (the
+/// [`peek_header`], but also `None` unless every byte after the body (the
 /// padding) unmasks to zero, and with the padding length as the third value.
+/// Only the header's and the padding's keystream is computed.
 ///
 /// The envelope has no integrity check, so a wrong key yields a plausible type
 /// and length now and then. Its implied padding, though, is random bytes, and
 /// all-zero only by chance: one in 256 per byte. A padding length of 0 is
 /// therefore no evidence for the key.
-pub fn deobfuscate_strict(key: &[u8; 16], dg: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
-    if dg.len() < MIN_ENVELOPE {
-        return None;
-    }
-    let nonce: [u8; NONCE_LEN] = dg[..NONCE_LEN].try_into().ok()?;
-    let masked = &dg[NONCE_LEN..];
-    let ks = keystream(key, &nonce, masked.len());
-    let ptype = masked[0] ^ ks[0];
-    let body_len = usize::from(u16::from_be_bytes([masked[1] ^ ks[1], masked[2] ^ ks[2]]));
+pub fn peek_strict(key: &[u8; 16], dg: &[u8]) -> Option<(u8, usize, usize)> {
+    let (ptype, body_len) = peek_header(key, dg)?;
+    let (nonce, region) = dg.split_first_chunk::<NONCE_LEN>()?;
     let end = 3 + body_len;
-    if end > masked.len() || masked[end..] != ks[end..] {
-        return None;
-    }
-    let body = masked[3..end]
-        .iter()
-        .zip(&ks[3..end])
-        .map(|(b, k)| b ^ k)
-        .collect();
-    Some((ptype, body, masked.len() - end))
+    // The block the padding starts in, and where in it.
+    let (first, skip) = (end / 8, end % 8);
+    let clear = (first as u64..)
+        .zip(region[first * 8..].chunks(8))
+        .flat_map(|(counter, chunk)| {
+            let mut h = SipHasher24::new_with_key(key);
+            h.write(nonce);
+            h.write(&counter.to_be_bytes());
+            chunk.iter().copied().zip(h.finish().to_be_bytes())
+        })
+        .skip(skip)
+        .all(|(b, k)| b == k);
+    clear.then_some((ptype, body_len, region.len() - end))
 }
 
 /// Presets configuring packet length quantization (DAITA) and cover traffic.
@@ -357,48 +356,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strict_unmask_needs_zero_padding() {
+    fn strict_peek_needs_zero_padding() {
         let key = derive_key(&[5u8; 32]);
-        let body = [0xabu8; 40];
-        for pad in [0usize, 1, 9, 300] {
-            let dg = obfuscate(&key, 4, &body, pad).unwrap();
-            assert_eq!(
-                deobfuscate_strict(&key, &dg),
-                Some((4, body.to_vec(), pad)),
-                "pad {pad}"
-            );
-            if pad > 0 {
+        // Body lengths that start the padding at every offset in a block.
+        for body_len in 37..46usize {
+            for pad in [0usize, 1, 9, 300] {
+                let dg = obfuscate(&key, 4, &vec![0xab; body_len], pad).unwrap();
+                let want = Some((4, body_len, pad));
+                assert_eq!(peek_strict(&key, &dg), want);
                 // Any padding byte that does not unmask to zero is refused.
-                for i in [dg.len() - pad, dg.len() - 1] {
+                for i in dg.len() - pad..dg.len() {
                     let mut bad = dg.clone();
                     bad[i] ^= 0x01;
-                    assert_eq!(deobfuscate_strict(&key, &bad), None, "pad {pad} byte {i}");
+                    assert_eq!(peek_strict(&key, &bad), None, "{body_len}+{pad}, byte {i}");
                     assert!(deobfuscate(&key, &bad).is_some());
                 }
+                // The last body byte is not padding.
+                let mut flipped = dg.clone();
+                flipped[dg.len() - pad - 1] ^= 0x01;
+                assert_eq!(peek_strict(&key, &flipped), want);
             }
-            // A changed body byte is not the padding: still accepted.
-            let mut flipped = dg.clone();
-            flipped[NONCE_LEN + 3] ^= 0x01;
-            assert!(deobfuscate_strict(&key, &flipped).is_some());
         }
         // Short or length-inconsistent: refused, like `deobfuscate`.
-        assert_eq!(deobfuscate_strict(&key, &[0u8; MIN_ENVELOPE - 1]), None);
+        assert_eq!(peek_strict(&key, &[0u8; MIN_ENVELOPE - 1]), None);
         let dg = obfuscate(&key, 4, &[], 0).unwrap();
-        assert_eq!(deobfuscate_strict(&key, &dg), Some((4, Vec::new(), 0)));
+        assert_eq!(peek_strict(&key, &dg), Some((4, 0, 0)));
         let dg = obfuscate(&key, 4, &[1, 2, 3], 0).unwrap();
-        assert_eq!(deobfuscate_strict(&key, &dg[..dg.len() - 1]), None);
+        assert_eq!(peek_strict(&key, &dg[..dg.len() - 1]), None);
     }
 
     /// A wrong key's implied padding is almost never all zeros.
     #[test]
-    fn strict_unmask_refuses_most_wrong_key_readings() {
+    fn strict_peek_refuses_most_wrong_key_readings() {
         let key = derive_key(&[5u8; 32]);
         let wrong = derive_key(&[6u8; 32]);
         let (mut plausible, mut strict) = (0, 0);
         for _ in 0..20_000 {
             let dg = obfuscate(&key, 4, &[0u8; 600], 20).unwrap();
-            plausible += usize::from(deobfuscate(&wrong, &dg).is_some());
-            strict += usize::from(deobfuscate_strict(&wrong, &dg).is_some());
+            plausible += usize::from(peek_header(&wrong, &dg).is_some());
+            strict += usize::from(peek_strict(&wrong, &dg).is_some());
         }
         assert!(plausible > 50, "{plausible}");
         assert!(strict * 20 < plausible, "{strict} of {plausible}");

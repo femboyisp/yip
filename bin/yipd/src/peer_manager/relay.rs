@@ -354,7 +354,7 @@ impl PeerManager {
     /// produces must go back out through the relay (dst = server). Mirrors the
     /// direct `on_udp` demux but relay-wraps replies and commits `Relayed`.
     fn on_relayed(&mut self, src_node: NodeId, payload: &[u8], now_ms: u64) -> DispatchOut<'_> {
-        if payload.is_empty() {
+        if payload.is_empty() || self.worker_refuses_handshake(payload[0]) {
             return DispatchOut::None;
         }
         let Some(&idx) = self.by_node.get(&src_node) else {

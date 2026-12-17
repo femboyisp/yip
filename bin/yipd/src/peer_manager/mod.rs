@@ -1347,83 +1347,22 @@ impl PeerManager {
     pub fn is_shard0_control_datagram(&self, src: SocketAddr, dg: &[u8]) -> bool {
         // Bound the roaming header-peek scan so unauthenticated UDP floods on
         // large multi-peer meshes cannot trigger unbounded O(N_peers) work.
-        const MAX_ROAM_PEEK_KEYS: usize = 64;
+        const MAX_ROAM_PEEK_KEYS: u32 = 64;
 
         if self.rdv_server_addrs.contains(&src) {
             return true;
         }
-        let Some(net_key) = self.obf_key else {
+        if self.obf_key.is_none() {
             return crate::sharding::is_peer_control(dg);
-        };
-        let is_session_ctrl = |ptype: u8| {
-            ptype == PacketType::EncryptedControl as u8 || ptype == PacketType::Gossip as u8
-        };
-        let check_peer = |idx: usize, budget: &mut usize| -> Option<bool> {
-            let PeerSessionState::Established(ref epochs) = self.peers[idx].state else {
-                return None;
-            };
-            let mut keys = epochs.candidate_obf_keys();
-            if keys.is_empty() {
-                if let Some(k) = self.peers[idx].session_obf_key {
-                    keys.push(k);
-                }
-            }
-            for key in keys {
-                if *budget == 0 {
-                    return None;
-                }
-                *budget -= 1;
-                // `peek_header` decrypts only the 1-block SipHash header,
-                // avoiding double full-payload deobfuscation on the worker hot path.
-                let Some((ptype, _)) = yip_obf::peek_header(&key, dg) else {
-                    continue;
-                };
-                if ptype == yip_obf::JUNK_TYPE {
-                    return Some(false);
-                }
-                if is_session_ctrl(ptype) {
-                    return Some(true);
-                }
-                if ptype == PacketType::Data as u8
-                    || ptype == PacketType::SteeredData as u8
-                    || ptype == PacketType::Control as u8
-                {
-                    return Some(false);
-                }
-            }
-            None
-        };
-        // (a) Known established peer at `src` (checks current + previous epoch obf keys).
-        let known = self.established_at(src);
-        if let Some(idx) = known {
-            let mut direct_budget = usize::MAX;
-            if let Some(is_ctrl) = check_peer(idx, &mut direct_budget) {
-                return is_ctrl;
-            }
         }
-        // (b) Pre-session network key (handshakes / rendezvous).
-        if let Some((ptype, _)) = yip_obf::peek_header(&net_key, dg) {
-            if ptype == yip_obf::JUNK_TYPE {
-                return false;
+        // The receive path's own reading, so a worker never keeps a datagram
+        // it would then unmask to a handshake (#472).
+        match self.read_envelope(src, dg, &mut { MAX_ROAM_PEEK_KEYS }) {
+            obf::Reading::Session { ptype, .. } | obf::Reading::Network { ptype, .. } => {
+                crate::sharding::is_peer_control(&[ptype])
             }
-            if crate::sharding::is_peer_control(&[ptype]) {
-                return true;
-            }
+            obf::Reading::NoMatch | obf::Reading::OverBudget => false,
         }
-        // (a') Bounded roaming scan for peers whose endpoint has not updated on this shard yet.
-        let mut roam_budget = MAX_ROAM_PEEK_KEYS;
-        for idx in 0..self.peers.len() {
-            if roam_budget == 0 {
-                break;
-            }
-            if Some(idx) == known {
-                continue;
-            }
-            if let Some(is_ctrl) = check_peer(idx, &mut roam_budget) {
-                return is_ctrl;
-            }
-        }
-        false
     }
 
     /// Enable (or disable) opt-in idle cover traffic (3b Task 4) from the
@@ -4204,6 +4143,9 @@ impl PeerManager {
         // rendezvous is configured (pure-2a: no server-addr check at all).
         if self.relays.slot_of(src).is_some() {
             return self.on_rdv(src, dg, now_ms);
+        }
+        if self.worker_refuses_handshake(dg[0]) {
+            return DispatchOut::None;
         }
         if dg[0] == PacketType::HandshakeInit as u8 {
             self.handle_handshake_init(src, dg, now_ms)

@@ -47,8 +47,8 @@ fn decode_inbound(obf_key: Option<&[u8; 16]>, dg: &[u8]) -> Option<Message> {
 }
 
 /// Serialize a reply for the wire. Obf on: wrap the encoded `Message` in an
-/// `obf_key`-keyed envelope under `yip_obf::RDV_TYPE` with random padding. Obf
-/// off: the plain encoding, byte-identical to before Task 4.
+/// `obf_key`-keyed envelope under `yip_obf::RDV_TYPE` with random-length zero
+/// padding. Obf off: the plain encoding, byte-identical to before Task 4.
 fn wrap_reply(obf_key: Option<&[u8; 16]>, reply: &Message) -> Vec<u8> {
     let mut out = Vec::new();
     encode(reply, &mut out);
