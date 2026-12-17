@@ -163,8 +163,8 @@ impl NetmapSigner {
 }
 
 /// While `signer` hands over from a previous key, reads the enrolled
-/// nodes through the serving `store` and summarises which have not opened
-/// a stream since this start ([`NetmapSigner::rotation_summary`]).
+/// nodes through the serving `store` and summarises which have not been
+/// sent the hand-over since this start ([`NetmapSigner::rotation_summary`]).
 pub async fn rotation_report(
     store: &StoreHandle,
     signer: &NetmapSigner,
@@ -178,8 +178,8 @@ pub async fn rotation_report(
 }
 
 /// While `signer` hands over from a previous key, logs through `log`
-/// every `every`, from one `every` on, which enrolled nodes have not
-/// opened a stream since this start ([`rotation_report`]; `serve` reports
+/// every `every`, from one `every` on, which enrolled nodes have not been
+/// sent the hand-over since this start ([`rotation_report`]; `serve` reports
 /// once itself before serving). Without a rotation the task ends.
 pub fn spawn_rotation_reports(
     store: StoreHandle,

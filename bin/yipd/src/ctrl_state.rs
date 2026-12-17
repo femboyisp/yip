@@ -27,6 +27,9 @@ use crate::ctrl_verify::{follows, NetmapTrust, Refusal};
 
 const STATE_VERSION: u32 = 1;
 
+/// A private key in hex, wiped when dropped (#478).
+pub type SecretHex = zeroize::Zeroizing<String>;
+
 /// What the controller knows this node by.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CtrlIdentity {
@@ -38,9 +41,9 @@ pub struct CtrlIdentity {
     pub local_public: String,
     /// The X25519 private key (hex), only for keys `yipd --control` made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_private: Option<String>,
+    pub local_private: Option<SecretHex>,
     /// The Ed25519 key requests to the controller are signed with (hex).
-    pub sign_private: String,
+    pub sign_private: SecretHex,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv4: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,13 +104,13 @@ pub struct PendingEnrolment {
     pub control_url: String,
     pub local_public: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_private: Option<String>,
-    pub sign_private: String,
+    pub local_private: Option<SecretHex>,
+    pub sign_private: SecretHex,
 }
 
 /// Reads the pending enrolment, `None` if there is none.
 pub fn load_pending(state: &Path) -> io::Result<Option<PendingEnrolment>> {
-    match std::fs::read(pending_path(state)) {
+    match std::fs::read(pending_path(state)).map(zeroize::Zeroizing::new) {
         Ok(b) => serde_json::from_slice(&b)
             .map(Some)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
@@ -118,12 +121,13 @@ pub fn load_pending(state: &Path) -> io::Result<Option<PendingEnrolment>> {
 
 /// Reads the saved identity, `None` if there is none.
 pub fn load_identity(path: &Path) -> io::Result<Option<CtrlIdentity>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
+    // Read into a buffer wiped when dropped: it holds the private keys.
+    let text = match std::fs::read(path) {
+        Ok(t) => zeroize::Zeroizing::new(t),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let id: CtrlIdentity = serde_json::from_str(&text).map_err(|e| {
+    let id: CtrlIdentity = serde_json::from_slice(&text).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{}: {e}", path.display()),
@@ -152,6 +156,11 @@ pub fn save_identity(path: &Path, id: &CtrlIdentity) -> io::Result<()> {
 /// private keys (#478, as #469 for the saved map).
 fn identity_json(id: &CtrlIdentity) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
     to_json_wiped(id)
+}
+
+/// The pending enrolment's JSON, the same way: it holds the private keys.
+fn pending_json(pend: &PendingEnrolment) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    to_json_wiped(pend)
 }
 
 /// Creates `path`'s missing parent directories, each `0700` whatever the
@@ -256,11 +265,11 @@ pub fn prepare(
     let pend = PendingEnrolment {
         control_url: url.clone(),
         local_public: local_public.clone(),
-        local_private: save_private.then(|| hex_encode(&config.local_private)),
-        sign_private: hex_encode(&sign_priv),
+        local_private: save_private.then(|| hex_encode(&config.local_private).into()),
+        sign_private: hex_encode(&sign_priv).into(),
     };
     ensure_parent(&path)?;
-    crate::peer_manager::write_private_atomic(&pending_path(&path), &to_json_wiped(&pend)?)?;
+    crate::peer_manager::write_private_atomic(&pending_path(&path), &pending_json(&pend)?)?;
     let sign_key = ed25519_dalek::SigningKey::from_bytes(&sign_priv);
     let (pq_ek, _) = yip_crypto::derive_pq_keypair(&config.local_private, config.kem);
     let opts = CtrlOptions {
@@ -307,8 +316,8 @@ pub fn prepare(
         mesh_id: enrolled.mesh_id,
         node_id: enrolled.node_id,
         local_public,
-        local_private: save_private.then(|| hex_encode(&config.local_private)),
-        sign_private: hex_encode(&sign_priv),
+        local_private: save_private.then(|| hex_encode(&config.local_private).into()),
+        sign_private: hex_encode(&sign_priv).into(),
         ipv4: enrolled.ipv4,
         ca_addr: enrolled.ca_addr,
         ctrl_public: pin.map(|k| hex_encode(&k)),
@@ -1313,7 +1322,7 @@ mod tests {
             node_id: "n1".into(),
             local_public: String::new(),
             local_private: None,
-            sign_private: hex_encode(&[3; 32]),
+            sign_private: hex_encode(&[3; 32]).into(),
             ipv4: None,
             ca_addr: None,
             ctrl_public: None,
@@ -1608,8 +1617,8 @@ mod tests {
         };
         prepare(&mut c, Some("n".into()), true, &enroll).unwrap();
         let id = load_identity(&state_path(&c).unwrap()).unwrap().unwrap();
-        assert_eq!(id.local_private, Some(hex_encode(&c.local_private)));
-        assert_eq!(id.sign_private, hex_encode(&[5; 32]));
+        assert_eq!(id.local_private, Some(hex_encode(&c.local_private).into()));
+        assert_eq!(id.sign_private, hex_encode(&[5; 32]).into());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1922,6 +1931,9 @@ mod tests {
         }
     }
 
+    /// Only compiles for a type that wipes itself when dropped.
+    fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+
     /// The identity, with its private keys, is written the same way as the
     /// saved map: into one buffer of exactly its size (#478).
     #[test]
@@ -1932,8 +1944,8 @@ mod tests {
             mesh_id: "m1".into(),
             node_id: "n1".into(),
             local_public: hex_encode(&[1; 32]),
-            local_private: Some(hex_encode(&[2; 32])),
-            sign_private: hex_encode(&[3; 32]),
+            local_private: Some(hex_encode(&[2; 32]).into()),
+            sign_private: hex_encode(&[3; 32]).into(),
             ipv4: Some("100.64.0.2".into()),
             ca_addr: None,
             ctrl_public: Some(hex_encode(&[4; 32])),
@@ -1942,6 +1954,24 @@ mod tests {
         let json = identity_json(&id).unwrap();
         assert_eq!(*json, serde_json::to_vec(&id).unwrap());
         assert_eq!(json.capacity(), json.len());
+
+        // The private keys are wiped when the identity is dropped, so a
+        // load-then-save (`repin`) frees no plaintext copy (#478).
+        wiped_on_drop(&id.sign_private);
+        wiped_on_drop(id.local_private.as_ref().unwrap());
+
+        // The pending enrolment too, written and held.
+        let pend = PendingEnrolment {
+            control_url: "http://127.0.0.1:1".into(),
+            local_public: hex_encode(&[1; 32]),
+            local_private: Some(hex_encode(&[2; 32]).into()),
+            sign_private: hex_encode(&[3; 32]).into(),
+        };
+        let json = pending_json(&pend).unwrap();
+        assert_eq!(*json, serde_json::to_vec(&pend).unwrap());
+        assert_eq!(json.capacity(), json.len());
+        wiped_on_drop(&pend.sign_private);
+        wiped_on_drop(pend.local_private.as_ref().unwrap());
 
         // What is saved is that JSON, and reads back.
         let dir = test_dir("identity-json");

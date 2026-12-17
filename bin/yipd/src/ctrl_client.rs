@@ -2722,7 +2722,7 @@ mod tests {
             node_id: "n".into(),
             local_public: String::new(),
             local_private: None,
-            sign_private: crate::config::hex_encode(&[3; 32]),
+            sign_private: crate::config::hex_encode(&[3; 32]).into(),
             ipv4: None,
             ca_addr: None,
             ctrl_public: Some(crate::config::hex_encode(key(1).verifying_key().as_bytes())),
