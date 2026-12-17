@@ -30,8 +30,11 @@ const STATE_VERSION: u32 = 1;
 /// A private key in hex, wiped when dropped (#478).
 pub type SecretHex = zeroize::Zeroizing<String>;
 
+/// Shown by `Debug` in place of a private key.
+const REDACTED: &str = "<redacted>";
+
 /// What the controller knows this node by.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CtrlIdentity {
     pub version: u32,
     pub control_url: String,
@@ -57,6 +60,27 @@ pub struct CtrlIdentity {
     /// stale and does not undo the rotation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ctrl_rotated_from: Option<String>,
+}
+
+impl std::fmt::Debug for CtrlIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CtrlIdentity")
+            .field("version", &self.version)
+            .field("control_url", &self.control_url)
+            .field("mesh_id", &self.mesh_id)
+            .field("node_id", &self.node_id)
+            .field("local_public", &self.local_public)
+            .field(
+                "local_private",
+                &self.local_private.as_ref().map(|_| REDACTED),
+            )
+            .field("sign_private", &REDACTED)
+            .field("ipv4", &self.ipv4)
+            .field("ca_addr", &self.ca_addr)
+            .field("ctrl_public", &self.ctrl_public)
+            .field("ctrl_rotated_from", &self.ctrl_rotated_from)
+            .finish()
+    }
 }
 
 /// Where a node keeps its enrolment: `control_state=`, else beside the
@@ -99,13 +123,27 @@ pub fn pending_path(state: &Path) -> PathBuf {
 /// retry after a failure (CA unreachable, no `ca_public`, unwritable state)
 /// is the same node: the controller answers it idempotently instead of
 /// refusing a new signing key or spending another ticket use.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PendingEnrolment {
     pub control_url: String,
     pub local_public: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_private: Option<SecretHex>,
     pub sign_private: SecretHex,
+}
+
+impl std::fmt::Debug for PendingEnrolment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingEnrolment")
+            .field("control_url", &self.control_url)
+            .field("local_public", &self.local_public)
+            .field(
+                "local_private",
+                &self.local_private.as_ref().map(|_| REDACTED),
+            )
+            .field("sign_private", &REDACTED)
+            .finish()
+    }
 }
 
 /// Reads the pending enrolment, `None` if there is none.
@@ -577,6 +615,19 @@ pub fn parse_cli_control(
     Ok(cli)
 }
 
+/// `key=value` lines as config text, in one buffer of exactly their size,
+/// wiped when dropped: one of them is the private key (#478).
+fn config_text(lines: &[(&str, &str)]) -> zeroize::Zeroizing<String> {
+    let len = lines.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
+    let mut text = zeroize::Zeroizing::new(String::with_capacity(len));
+    for (k, v) in lines {
+        for part in [k, "=", v, "\n"] {
+            text.push_str(part);
+        }
+    }
+    text
+}
+
 /// Builds the daemon config for `yipd --control`: the saved key and
 /// enrolment if there are any, else a new key and one enrolment.
 pub fn cli_config(cli: &CliControl, enroll: EnrollFn<'_>) -> io::Result<Config> {
@@ -609,46 +660,46 @@ pub fn cli_config(cli: &CliControl, enroll: EnrollFn<'_>) -> io::Result<Config> 
             }
         },
     };
-    let mut text = format!(
-        "device={}\nlisten={}\nlocal_private={}\nlocal_public={}\ncontrol_url={}\n",
-        cli.device,
-        cli.listen,
-        hex_encode(&private),
-        hex_encode(&public),
-        cli.url,
-    );
-    let mut push = |k: &str, v: &str| text.push_str(&format!("{k}={v}\n"));
+    let (private, public): (SecretHex, _) = (hex_encode(&private).into(), hex_encode(&public));
+    let ca_file = cli.ca_file.as_ref().map(|ca| ca.display().to_string());
+    let mut lines = vec![
+        ("device", cli.device.as_str()),
+        ("listen", &cli.listen),
+        ("local_private", &private),
+        ("local_public", &public),
+        ("control_url", &cli.url),
+    ];
     if let Some(t) = &cli.ticket {
-        push("control_ticket", t);
+        lines.push(("control_ticket", t));
     }
-    if let Some(ca) = &cli.ca_file {
-        push("control_ca", &ca.display().to_string());
+    if let Some(ca) = &ca_file {
+        lines.push(("control_ca", ca));
     }
     if let Some(ep) = &cli.endpoint {
-        push("control_endpoint", ep);
+        lines.push(("control_endpoint", ep));
     }
     for k in &cli.ca_public {
-        push("ca_public", k);
+        lines.push(("ca_public", k));
     }
     if cli.insecure {
-        push("control_insecure", "true");
+        lines.push(("control_insecure", "true"));
     }
     if let Some(k) = &cli.control_public {
-        push("control_public", k);
+        lines.push(("control_public", k));
     }
     if cli.allow_unsigned_map {
-        push("control_allow_unsigned_map", "true");
+        lines.push(("control_allow_unsigned_map", "true"));
     }
     if cli.require_signed_map {
-        push("control_require_signed_map", "true");
+        lines.push(("control_require_signed_map", "true"));
     }
     if cli.allow_exit {
-        push("control_allow_exit", "true");
+        lines.push(("control_allow_exit", "true"));
     }
     if let Some(r) = &cli.accept_routes {
-        push("control_accept_routes", r);
+        lines.push(("control_accept_routes", r));
     }
-    let mut config = Config::parse(&text)?;
+    let mut config = Config::parse(&config_text(&lines))?;
     config.control_state = Some(state);
     prepare(&mut config, cli.name.clone(), true, enroll)?;
     Ok(config)
@@ -1248,7 +1299,13 @@ mod tests {
             "{err}"
         );
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(load_pending(&dir.join("yip.conf.ctrl")).unwrap().is_some());
+        // What `prepare` wrote is the JSON of the one wiped buffer (#478).
+        let state = dir.join("yip.conf.ctrl");
+        let pend = load_pending(&state).unwrap().unwrap();
+        assert_eq!(
+            std::fs::read(pending_path(&state)).unwrap(),
+            *pending_json(&pend).unwrap()
+        );
         assert!(load_identity(&dir.join("yip.conf.ctrl")).unwrap().is_none());
         let _ = std::fs::remove_dir_all(dir);
 
@@ -1980,6 +2037,51 @@ mod tests {
         assert_eq!(std::fs::read(&state).unwrap(), *identity_json(&id).unwrap());
         assert_eq!(load_identity(&state).unwrap(), Some(id));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Debug output names the node and leaves its private keys out (#478).
+    #[test]
+    fn the_enrolment_debugs_without_its_private_keys() {
+        let (local, sign) = (hex_encode(&[2; 32]), hex_encode(&[3; 32]));
+        let pend = PendingEnrolment {
+            control_url: "http://ctrl".into(),
+            local_public: hex_encode(&[1; 32]),
+            local_private: Some(local.clone().into()),
+            sign_private: sign.clone().into(),
+        };
+        let id = CtrlIdentity {
+            version: STATE_VERSION,
+            control_url: "http://ctrl".into(),
+            mesh_id: "m1".into(),
+            node_id: "n1".into(),
+            local_public: hex_encode(&[1; 32]),
+            local_private: pend.local_private.clone(),
+            sign_private: pend.sign_private.clone(),
+            ipv4: None,
+            ca_addr: None,
+            ctrl_public: None,
+            ctrl_rotated_from: None,
+        };
+        for shown in [format!("{pend:?}"), format!("{id:?}")] {
+            assert!(!shown.contains(&local), "{shown}");
+            assert!(!shown.contains(&sign), "{shown}");
+            assert!(shown.contains("http://ctrl"), "{shown}");
+            assert!(shown.contains("redacted"), "{shown}");
+        }
+        let none = PendingEnrolment {
+            local_private: None,
+            ..pend
+        };
+        assert!(format!("{none:?}").contains("local_private: None"));
+    }
+
+    /// The config text, which holds the private key, is built in one
+    /// buffer of exactly its size (#478).
+    #[test]
+    fn config_text_is_written_into_one_exact_buffer() {
+        let text = config_text(&[("device", "yip0"), ("local_private", "ab"), ("x", "")]);
+        assert_eq!(*text, "device=yip0\nlocal_private=ab\nx=\n");
+        assert_eq!(text.capacity(), text.len());
     }
 
     /// The buffer refuses to grow: a write past its capacity fails and

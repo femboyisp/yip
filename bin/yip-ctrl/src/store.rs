@@ -596,8 +596,10 @@ fn make_private(db_path: &Path) -> std::io::Result<()> {
             create(false)?;
         }
         std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600))?;
+        // SQLite follows a link and keeps these files beside its target.
+        let real = std::fs::canonicalize(db_path)?;
         for suffix in ["-wal", "-shm"] {
-            let mut p = db_path.as_os_str().to_owned();
+            let mut p = real.as_os_str().to_owned();
             p.push(suffix);
             // Not checked first: SQLite removes these files when a
             // connection closes, at any moment.
@@ -2076,6 +2078,21 @@ mod tests {
         make_private(&link).unwrap();
         let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        // SQLite keeps the WAL files beside the target, not beside the
+        // link: those are the ones tightened (#478).
+        let conn = Connection::open(&link).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (x);")
+            .unwrap();
+        let beside = ["target.db-wal", "target.db-shm"].map(|n| dir.join(n));
+        for p in &beside {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        make_private(&link).unwrap();
+        for p in &beside {
+            let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", p.display());
+        }
+        drop(conn);
         // A path that is not a file is refused.
         assert!(make_private(&dir.join("no/such/dir/db")).is_err());
         // A WAL file that cannot be reached is an error; one that is gone

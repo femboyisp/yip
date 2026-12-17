@@ -318,7 +318,8 @@ impl KeyRecord {
             lines.push(format!(
                 "warning: --netmap-new-key: started over with the network map key {current}; \
                  remove --netmap-new-key: while it stays set, the next start is refused \
-                 (there is nothing to start over from)"
+                 (there is nothing to start over from), and a lost key file is replaced \
+                 without a check"
             ));
         }
         Ok(lines)
@@ -665,7 +666,8 @@ mod tests {
         assert!(lines[1].starts_with("warning: "), "{lines:?}");
         assert!(
             lines[1].contains("remove --netmap-new-key")
-                && lines[1].contains("the next start is refused"),
+                && lines[1].contains("the next start is refused")
+                && lines[1].contains("a lost key file is replaced without a check"),
             "{lines:?}"
         );
         assert_eq!(recorded_key(&db).await, Some(other.public_hex()));
@@ -674,6 +676,11 @@ mod tests {
         let err = load(&db, &key, None, true).await.unwrap_err();
         assert!(err.contains("nothing to start over from"), "{err}");
         assert!(err.contains("remove --netmap-new-key"), "{err}");
+        // But with the key file lost too, a new key is made unchecked, as
+        // the warning says.
+        std::fs::remove_file(&key).unwrap();
+        let (replaced, _) = load(&db, &key, None, true).await.unwrap();
+        assert_ne!(replaced.public_hex(), other.public_hex());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
