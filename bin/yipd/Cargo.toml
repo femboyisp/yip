@@ -51,6 +51,7 @@ zeroize = { version = "1.8", features = ["serde"] }
 ring = "0.17"
 
 [dev-dependencies]
+siphasher = "1.0.3"
 ed25519-dalek = { version = "3", default-features = false }
 yip-ctrl = { path = "../yip-ctrl" }
 yip-verify = { workspace = true }

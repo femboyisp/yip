@@ -99,6 +99,18 @@ pub(super) fn fake_established_dataplane_with_obf(
     peer_addr: SocketAddr,
     obf_on: bool,
 ) -> DataPlane {
+    fake_established_dataplane_with_hp_key(conn_tag, peer_addr, obf_on, None)
+}
+
+/// [`fake_established_dataplane_with_obf`] with the header-protection key set
+/// to `hp_key`, so the session obfuscation key derived from it is the same on
+/// every run.
+pub(super) fn fake_established_dataplane_with_hp_key(
+    conn_tag: u64,
+    peer_addr: SocketAddr,
+    obf_on: bool,
+    hp_key: Option<[u8; 16]>,
+) -> DataPlane {
     let resp_kp = generate_keypair();
     let init_kp = generate_keypair();
     let mut ini = Handshake::initiator(&init_kp.private, &resp_kp.public).unwrap();
@@ -108,7 +120,8 @@ pub(super) fn fake_established_dataplane_with_obf(
     let m2 = res.write_message(&[]).unwrap();
     let _ = ini.read_message(&m2).unwrap();
     let cb = ini.channel_binding();
-    let (auth_key, hp_key) = derive_wire_keys(&cb);
+    let (auth_key, derived_hp_key) = derive_wire_keys(&cb);
+    let hp_key = hp_key.unwrap_or(derived_hp_key);
     let (ini_send_k, ini_recv_k) = ini.raw_split_keys();
     let (init_ctrl, resp_ctrl) = crate::control_codec::derive_control_keys(&auth_key);
     let established = Established {

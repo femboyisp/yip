@@ -131,8 +131,12 @@ fn random_nonce() -> [u8; NONCE_LEN] {
     n
 }
 
-/// Wrap `(ptype, body)` with `pad_len` random trailing padding bytes into the provided
+/// Wrap `(ptype, body)` with `pad_len` trailing padding bytes into the provided
 /// buffer `out`, reusing its allocated capacity without fresh heap allocations.
+///
+/// The padding is zeros before masking, so it looks random on the wire and
+/// unmasks to zeros under the right key. [`peek_strict`] relies on
+/// this to tell the right key from a wrong one: keep it zeros.
 ///
 /// Returns `false` — instead of panicking — when `body.len()` exceeds `u16::MAX`
 /// and so cannot fit the envelope's `body_len` field (#44 fail-soft).
@@ -171,7 +175,8 @@ pub fn obfuscate_into(
     true
 }
 
-/// Wrap `(ptype, body)` with `pad_len` random trailing padding bytes.
+/// Wrap `(ptype, body)` with `pad_len` trailing padding bytes (zeros before
+/// masking, see [`obfuscate_into`]).
 ///
 /// Returns `None` — instead of panicking — when `body.len()` exceeds
 /// `u16::MAX` and so cannot fit the envelope's `body_len` field (#44: a
@@ -222,6 +227,33 @@ pub fn deobfuscate(key: &[u8; 16], dg: &[u8]) -> Option<(u8, Vec<u8>)> {
     let body_len = usize::from(u16::from_be_bytes(region.get(1..3)?.try_into().ok()?));
     let body = region.get(3..3 + body_len)?.to_vec();
     Some((ptype, body))
+}
+
+/// [`peek_header`], but also `None` unless every byte after the body (the
+/// padding) unmasks to zero, and with the padding length as the third value.
+/// Only the header's and the padding's keystream is computed.
+///
+/// The envelope has no integrity check, so a wrong key yields a plausible type
+/// and length now and then. Its implied padding, though, is random bytes, and
+/// all-zero only by chance: one in 256 per byte. A padding length of 0 is
+/// therefore no evidence for the key.
+pub fn peek_strict(key: &[u8; 16], dg: &[u8]) -> Option<(u8, usize, usize)> {
+    let (ptype, body_len) = peek_header(key, dg)?;
+    let (nonce, region) = dg.split_first_chunk::<NONCE_LEN>()?;
+    let end = 3 + body_len;
+    // The block the padding starts in, and where in it.
+    let (first, skip) = (end / 8, end % 8);
+    let clear = (first as u64..)
+        .zip(region[first * 8..].chunks(8))
+        .flat_map(|(counter, chunk)| {
+            let mut h = SipHasher24::new_with_key(key);
+            h.write(nonce);
+            h.write(&counter.to_be_bytes());
+            chunk.iter().copied().zip(h.finish().to_be_bytes())
+        })
+        .skip(skip)
+        .all(|(b, k)| b == k);
+    clear.then_some((ptype, body_len, region.len() - end))
 }
 
 /// Presets configuring packet length quantization (DAITA) and cover traffic.
@@ -322,6 +354,51 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn strict_peek_needs_zero_padding() {
+        let key = derive_key(&[5u8; 32]);
+        // Body lengths that start the padding at every offset in a block.
+        for body_len in 37..46usize {
+            for pad in [0usize, 1, 9, 300] {
+                let dg = obfuscate(&key, 4, &vec![0xab; body_len], pad).unwrap();
+                let want = Some((4, body_len, pad));
+                assert_eq!(peek_strict(&key, &dg), want);
+                // Any padding byte that does not unmask to zero is refused.
+                for i in dg.len() - pad..dg.len() {
+                    let mut bad = dg.clone();
+                    bad[i] ^= 0x01;
+                    assert_eq!(peek_strict(&key, &bad), None, "{body_len}+{pad}, byte {i}");
+                    assert!(deobfuscate(&key, &bad).is_some());
+                }
+                // The last body byte is not padding.
+                let mut flipped = dg.clone();
+                flipped[dg.len() - pad - 1] ^= 0x01;
+                assert_eq!(peek_strict(&key, &flipped), want);
+            }
+        }
+        // Short or length-inconsistent: refused, like `deobfuscate`.
+        assert_eq!(peek_strict(&key, &[0u8; MIN_ENVELOPE - 1]), None);
+        let dg = obfuscate(&key, 4, &[], 0).unwrap();
+        assert_eq!(peek_strict(&key, &dg), Some((4, 0, 0)));
+        let dg = obfuscate(&key, 4, &[1, 2, 3], 0).unwrap();
+        assert_eq!(peek_strict(&key, &dg[..dg.len() - 1]), None);
+    }
+
+    /// A wrong key's implied padding is almost never all zeros.
+    #[test]
+    fn strict_peek_refuses_most_wrong_key_readings() {
+        let key = derive_key(&[5u8; 32]);
+        let wrong = derive_key(&[6u8; 32]);
+        let (mut plausible, mut strict) = (0, 0);
+        for _ in 0..20_000 {
+            let dg = obfuscate(&key, 4, &[0u8; 600], 20).unwrap();
+            plausible += usize::from(peek_header(&wrong, &dg).is_some());
+            strict += usize::from(peek_strict(&wrong, &dg).is_some());
+        }
+        assert!(plausible > 50, "{plausible}");
+        assert!(strict * 20 < plausible, "{strict} of {plausible}");
+    }
 
     #[test]
     fn round_trips_type_and_body() {
