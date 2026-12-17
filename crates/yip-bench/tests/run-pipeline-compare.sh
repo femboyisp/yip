@@ -15,6 +15,9 @@
 #   OUTPUT_JSON=...     write machine-readable JSON summary to this path
 set -euo pipefail
 
+# shellcheck source=./warmup-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/warmup-lib.sh"
+
 YIPD="${1:?usage: run-pipeline-compare.sh <path-to-yipd>}"
 DURATION="${DURATION:-8}"
 OUTPUT_JSON="${OUTPUT_JSON:-}"
@@ -31,8 +34,8 @@ NS_A="pipcmpA"; NS_B="pipcmpB"; VA="pipvA"; VB="pipvB"
 VA_IP="10.22.0.1"; VB_IP="10.22.0.2"
 TUN_A_IP="10.23.0.1"; TUN_B_IP="10.23.0.2"
 PORT_A="51880"; PORT_B="51881"; TUN_DEV="yip0"; YIP_MTU=1184
-PID_A=""; PID_B=""
-TMP="$(mktemp -d /tmp/yip-pipeline-cmp.XXXXXX)"
+PID_A=""; PID_B=""; LOG_A=""; LOG_B=""; PAIR=""
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/yip-pipeline-cmp.XXXXXX")"
 
 cleanup_pair() {
     if [ -n "$PID_A" ]; then
@@ -67,6 +70,8 @@ PQ_PUB_B="$(echo "$GB" | grep '^pq_public=' | cut -d= -f2)"
 start_pair() {
     local mode="$1" loss="$2" delay="$3"
     cleanup_pair
+    PAIR="pipeline=$mode, loss=$loss%"
+    LOG_A="$TMP/a-${mode}-${loss}.log"; LOG_B="$TMP/b-${mode}-${loss}.log"
 
     cat > "$TMP/a.conf" <<EOF
 local_private=${PRIV_A}
@@ -132,19 +137,7 @@ EOF
     ip netns exec "$NS_B" ip link set "$TUN_DEV" up
     sleep 0.5
 
-    # Warm up the handshake: ping until the tunnel answers. Under netem loss a
-    # handshake fragment can be lost and the retransmit takes a moment, so a
-    # fixed three pings sometimes all failed and set -e ended the run silently.
-    local warm=0
-    until ip netns exec "$NS_B" ping -c 1 -W 1 "$TUN_A_IP" >/dev/null 2>&1; do
-        warm=$((warm + 1))
-        if [ "$warm" -ge 20 ]; then
-            echo "ERROR: tunnel did not answer a ping within 20 tries ($mode, loss=$loss)"
-            cat "$TMP/a-${mode}-${loss}.log" "$TMP/b-${mode}-${loss}.log"
-            exit 1
-        fi
-        sleep 1
-    done
+    warm_tunnel "$PAIR" "$NS_B" "$TUN_A_IP" "$LOG_A" "$LOG_B" || exit 1
 
     # Verify the requested dataplane driver actually started.
     if [ "$mode" = "on" ]; then
@@ -161,40 +154,63 @@ EOF
     fi
 }
 
+# The measure_* functions run inside $(...), where set -e does not apply, so each
+# checks its own steps and returns 1, with the reason on stderr, when it has no
+# result. Call them through `measure`, which ends the run then.
 measure_ping() {
-    local out avg mdev
-    out="$(ip netns exec "$NS_B" ping -c 20 -i 0.05 -W 2 "$TUN_A_IP" | tail -n 1)"
-    # rtt min/avg/max/mdev = 0.234/0.312/0.456/0.045 ms
-    avg="$(echo "$out" | awk -F'[=/ ]+' '{print $(NF-3)}')"
-    mdev="$(echo "$out" | awk -F'[=/ ]+' '{print $(NF-1)}')"
-    echo "${avg} ${mdev}"
+    local out stats
+    out="$(ip netns exec "$NS_B" ping -c 20 -i 0.05 -W 2 "$TUN_A_IP")" || { echo "$out" >&2; return 1; }
+    # rtt min/avg/max/mdev = 0.234/0.312/0.456/0.045 ms[, pipe 2]
+    stats="$(sed -nE 's#^rtt min/avg/max/mdev = [0-9.]+/([0-9.]+)/[0-9.]+/([0-9.]+) ms.*#\1 \2#p' <<<"$out")"
+    [ -n "$stats" ] || { echo "$out" >&2; return 1; }
+    echo "$stats"
 }
 
-measure_tcp() {
-    local streams="$1"
+# iperf_client <iperf3 args>: one run against a fresh server; prints its JSON.
+iperf_client() {
     ip netns exec "$NS_A" iperf3 -s -1 -B "$TUN_A_IP" >/dev/null 2>&1 &
     local spid=$!
     sleep 0.3
     local json
-    json="$(ip netns exec "$NS_B" iperf3 -c "$TUN_A_IP" -t "$DURATION" -O 1 -P "$streams" -J)"
+    if ! json="$(ip netns exec "$NS_B" iperf3 -c "$TUN_A_IP" -t "$DURATION" -O 1 -J "$@")"; then
+        echo "iperf3: $(jq -r '.error // "no error given"' <<<"$json" 2>/dev/null)" >&2
+        # The server may still be waiting for its one client.
+        kill "$spid" 2>/dev/null || true
+        return 1
+    fi
     wait "$spid" 2>/dev/null || true
-    local mbps retx
-    mbps="$(echo "$json" | jq -r '(.end.sum_received.bits_per_second // 0) / 1e6')"
-    retx="$(echo "$json" | jq -r '.end.sum_sent.retransmits // 0')"
+    echo "$json"
+}
+
+# json_number <json> <filter>: the number the filter gives, or fail.
+json_number() {
+    jq -er "($2) | numbers" <<<"$1" || { echo "iperf3: no $2 in its output" >&2; return 1; }
+}
+
+measure_tcp() {
+    local json mbps retx
+    json="$(iperf_client -P "$1")" || return 1
+    mbps="$(json_number "$json" '.end.sum_received.bits_per_second | select(. > 0) / 1e6')" || return 1
+    retx="$(json_number "$json" '.end.sum_sent.retransmits')" || return 1
     printf "%.1f %s" "$mbps" "$retx"
 }
 
 measure_udp() {
-    ip netns exec "$NS_A" iperf3 -s -1 -B "$TUN_A_IP" >/dev/null 2>&1 &
-    local spid=$!
-    sleep 0.3
-    local json
-    json="$(ip netns exec "$NS_B" iperf3 -c "$TUN_A_IP" -u -b 0 -l 1100 -t "$DURATION" -O 1 -J)"
-    wait "$spid" 2>/dev/null || true
-    local mbps loss
-    mbps="$(echo "$json" | jq -r '(.end.sum_received.bits_per_second // .end.sum.bits_per_second // 0) / 1e6')"
-    loss="$(echo "$json" | jq -r '.end.sum.lost_percent // 0')"
+    local json mbps loss
+    json="$(iperf_client -u -b 0 -l 1100)" || return 1
+    mbps="$(json_number "$json" '.end.sum_received.bits_per_second // .end.sum.bits_per_second | select(. > 0) / 1e6')" || return 1
+    loss="$(json_number "$json" '.end.sum.lost_percent')" || return 1
     printf "%.1f %.2f" "$mbps" "$loss"
+}
+
+# measure <measure_* function> [args]: sets MEASURED to its output, or prints
+# both daemons' logs and ends the run.
+measure() {
+    if ! MEASURED="$("$@")"; then
+        echo "ERROR: measurement failed: $* ($PAIR)" >&2
+        cat "$LOG_A" "$LOG_B" >&2 || true
+        exit 1
+    fi
 }
 
 pct_delta() {
@@ -214,10 +230,10 @@ declare -A RES
 for mode in off on; do
     echo "=== Measuring pipeline=${mode} (0% loss, 0ms delay) ===" >&2
     start_pair "$mode" 0 0
-    read -r p_avg p_mdev <<<"$(measure_ping)"
-    read -r t1_mbps t1_retx <<<"$(measure_tcp 1)"
-    read -r t4_mbps t4_retx <<<"$(measure_tcp 4)"
-    read -r u_mbps u_loss <<<"$(measure_udp)"
+    measure measure_ping; read -r p_avg p_mdev <<<"$MEASURED"
+    measure measure_tcp 1; read -r t1_mbps t1_retx <<<"$MEASURED"
+    measure measure_tcp 4; read -r t4_mbps t4_retx <<<"$MEASURED"
+    measure measure_udp; read -r u_mbps u_loss <<<"$MEASURED"
     RES["${mode}_0_ping_avg"]="$p_avg"
     RES["${mode}_0_ping_mdev"]="$p_mdev"
     RES["${mode}_0_tcp1_mbps"]="$t1_mbps"
@@ -229,9 +245,9 @@ for mode in off on; do
 
     echo "=== Measuring pipeline=${mode} (5% loss, 5ms delay) ===" >&2
     start_pair "$mode" 5 5
-    read -r lp_avg lp_mdev <<<"$(measure_ping)"
-    read -r lt1_mbps lt1_retx <<<"$(measure_tcp 1)"
-    read -r lt4_mbps lt4_retx <<<"$(measure_tcp 4)"
+    measure measure_ping; read -r lp_avg lp_mdev <<<"$MEASURED"
+    measure measure_tcp 1; read -r lt1_mbps lt1_retx <<<"$MEASURED"
+    measure measure_tcp 4; read -r lt4_mbps lt4_retx <<<"$MEASURED"
     RES["${mode}_5_ping_avg"]="$lp_avg"
     RES["${mode}_5_ping_mdev"]="$lp_mdev"
     RES["${mode}_5_tcp1_mbps"]="$lt1_mbps"

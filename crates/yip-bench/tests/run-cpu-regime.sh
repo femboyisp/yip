@@ -20,6 +20,9 @@
 # Usage: sudo run-cpu-regime.sh [path-to-yipd-binary]
 set -euo pipefail
 
+# shellcheck source=./warmup-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/warmup-lib.sh"
+
 if [ $# -ge 1 ] && [ -n "${1:-}" ]; then
     YIPD="$1"
 else
@@ -139,7 +142,7 @@ ip netns exec "$NS_B" ip addr add "${TUN_B_IP}/24" dev "$TUN_DEV"
 ip netns exec "$NS_A" ip link set "$TUN_DEV" mtu "$TUN_MTU" up
 ip netns exec "$NS_B" ip link set "$TUN_DEV" mtu "$TUN_MTU" up
 sleep 0.5
-ip netns exec "$NS_B" ping -c 3 -W 5 "$TUN_A_IP" >/dev/null || { echo "[error] baseline ping failed"; cat "$LOG_A" "$LOG_B"; exit 1; }
+warm_tunnel "yip" "$NS_B" "$TUN_A_IP" "$LOG_A" "$LOG_B" || exit 1
 
 # read total CPU ticks (utime+stime) for a pid
 cpu_ticks() { awk '{print $14+$15}' "/proc/$1/stat" 2>/dev/null || echo 0; }

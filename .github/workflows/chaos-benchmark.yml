@@ -11,6 +11,7 @@ on:
       - 'crates/yip-bench/tests/run-chaos-compare.sh'
       - 'crates/yip-bench/tests/contenders-lib.sh'
       - 'crates/yip-bench/tests/measure-lib.sh'
+      - 'crates/yip-bench/tests/warmup-lib.sh'
       - '.github/workflows/chaos-benchmark.yml'
   schedule:
     - cron: '23 4 * * 1'

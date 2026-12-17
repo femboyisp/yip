@@ -19,6 +19,9 @@
 # Usage: run-quic-vs-raw.sh [<path-to-release-yipd>]
 set -euo pipefail
 
+# shellcheck source=./warmup-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/warmup-lib.sh"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 BENCH_DIR="$WORKSPACE_ROOT/crates/yip-bench"
@@ -73,13 +76,15 @@ cleanup() {
 trap cleanup EXIT
 
 # measure_mode <mode: raw|quic> -> prints "RTT_MS TCP_MBPS" on stdout (last line)
+# Runs inside $(...), where a failed command does not stop it and `exit 1` only
+# leaves the subshell: callers must check its status.
 measure_mode() {
     local mode="$1"
 
     cleanup
     trap cleanup EXIT
 
-    TMPDIR_TEST="$(mktemp -d /tmp/yip-quic-vs-raw.XXXXXX)"
+    TMPDIR_TEST="$(mktemp -d "${TMPDIR:-/tmp}/yip-quic-vs-raw.XXXXXX")"
     PID_A=""
     PID_B=""
 
@@ -161,6 +166,7 @@ EOF
         elapsed=$(awk "BEGIN {print $elapsed + 0.25}")
         if awk "BEGIN {exit ($elapsed >= $tun_wait) ? 0 : 1}"; then
             echo "[error] TUN timeout mode=$mode" >&2
+            cat "$LOG_A" "$LOG_B" >&2 || true
             exit 1
         fi
         sleep 0.25
@@ -171,20 +177,19 @@ EOF
     sleep 1
 
     # Baseline connectivity + handshake warm-up before the timed measurement
-    # (mirrors run-netns-quic.sh's generous ping budget for the two-layer
-    # QUIC bring-up; harmless extra warm-up for the raw path).
-    if ! ip netns exec "$NS_B" ping -c 10 -W 2 "$TUN_A_IP" >/dev/null 2>&1; then
-        echo "[error] baseline ping failed in mode=$mode" >&2
-        cat "$LOG_A" "$LOG_B" >&2 || true
-        exit 1
-    fi
+    # (a generous budget, for the two-layer QUIC bring-up).
+    WARMUP_WAIT=2 warm_tunnel "mode=$mode" "$NS_B" "$TUN_A_IP" "$LOG_A" "$LOG_B" || exit 1
 
     # ── RTT: ping -c 100 -i 0.02 (matches run-driver-ab-rtt.sh) ──────────────
     local ping_out rtt_avg
     ping_out="$(ip netns exec "$NS_B" ping -c 100 -i 0.02 -W 1 "$TUN_A_IP" 2>&1)" || true
     rtt_avg="$(echo "$ping_out" | grep -oP 'rtt min/avg/max/mdev = [0-9./]+ ms' \
         | cut -d= -f2 | tr '/' ' ' | awk '{print $2}' || echo "N/A")"
-    [ -z "$rtt_avg" ] && rtt_avg="N/A"
+    if [ -z "$rtt_avg" ] || [ "$rtt_avg" = "N/A" ]; then
+        echo "[error] RTT measurement failed in mode=$mode" >&2
+        cat "$LOG_A" "$LOG_B" >&2 || true
+        exit 1
+    fi
 
     # ── throughput: iperf3 TCP -t 8 (matches run-iperf-compare.sh) ───────────
     local mbps="N/A"
@@ -198,7 +203,11 @@ EOF
         else
             mbps="$(echo "$mbps" | grep -oP '[0-9.]+' | head -1)"
         fi
-        [ -z "$mbps" ] && mbps="N/A"
+        if [ -z "$mbps" ]; then
+            echo "[error] iperf3 measurement failed in mode=$mode" >&2
+            cat "$LOG_A" "$LOG_B" >&2 || true
+            exit 1
+        fi
     fi
 
     echo "[result] mode=${mode} rtt_avg_ms=${rtt_avg} tcp_mbps=${mbps}" >&2
@@ -210,8 +219,10 @@ echo "  QUIC-vs-raw benchmark (3c.1 Task 7)"
 echo "  RTT: ping -c 100 -i 0.02 -W 1; throughput: iperf3 -t 8"
 echo "=========================================================="
 
-read -r RAW_RTT RAW_MBPS <<< "$(measure_mode raw)"
-read -r QUIC_RTT QUIC_MBPS <<< "$(measure_mode quic)"
+RAW="$(measure_mode raw)" || { echo "[error] mode=raw failed, no results written" >&2; exit 1; }
+QUIC="$(measure_mode quic)" || { echo "[error] mode=quic failed, no results written" >&2; exit 1; }
+read -r RAW_RTT RAW_MBPS <<< "$RAW"
+read -r QUIC_RTT QUIC_MBPS <<< "$QUIC"
 
 echo ""
 echo "| transport | rtt_avg_ms | tcp_Mbit/s |"

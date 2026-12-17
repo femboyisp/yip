@@ -215,7 +215,7 @@ measure_ping() {
     echo "$loss $rtt"
 }
 
-# ── iperf3 TCP measurement helper ─────────────────────────────────────────────
+# ── iperf3 TCP measurement helper (returns 1, printing nothing, if every attempt fails)
 measure_iperf_tcp() {
     local ns_srv="$1" srv_ip="$2" ns_cli="$3" streams="${4:-$IPERF_STREAMS}" v6_flag="" srv_pid out mbps loss retransmits bytes
     if [ -z "$srv_ip" ]; then
@@ -272,10 +272,10 @@ measure_iperf_tcp() {
         fi
         sleep 0.3
     done
-    echo "0.0 100.0"
+    return 1
 }
 
-# ── iperf3 UDP measurement helper ─────────────────────────────────────────────
+# ── iperf3 UDP measurement helper (returns 1, printing nothing, if every attempt fails)
 measure_iperf_udp() {
     local ns_srv="$1" srv_ip="$2" ns_cli="$3" v6_flag="" srv_pid out mbps loss cpu_pct cpu_eff
     if [ -z "$srv_ip" ]; then
@@ -334,7 +334,7 @@ measure_iperf_udp() {
         fi
         sleep 0.3
     done
-    echo "0.0 100.0 N/A N/A"
+    return 1
 }
 
 # ── Launch yipd with driver & shard parameters ────────────────────────────────
@@ -454,11 +454,7 @@ EOF
     ip netns exec "$NS_DB" ip link set dev "$TUN_DEV" txqueuelen 10000 2>/dev/null || true
 
     sleep 0.5
-    if ! ip netns exec "$NS_DB" ping -c 3 -W 1 "$TUN_DA_IP" >/dev/null 2>&1; then
-        echo "[error] initial overlay ping failed for driver=${driver} shards=${shards}" >&2
-        cat "$log_a" "$log_b" || true
-        return 1
-    fi
+    warm_tunnel "driver=${driver} shards=${shards}" "$NS_DB" "$TUN_DA_IP" "$log_a" "$log_b" || return 1
     echo "[start] yipd tunnel active"
     return 0
 }
@@ -470,6 +466,14 @@ stop_yip_driver() {
     PID_DB=""
     clean_netns "$NS_DA" "$NS_DB"
     verify_isolation "yip-driver"
+}
+
+# A measurement with no result fails the run and is reported as N/A, not as a
+# number; the rest of the matrix still runs.
+measurement_failed() {
+    echo "[error] $1 measurement failed: driver=${DRIVER} shards=${SHARDS} loss=${LOSS}%" >&2
+    cat "$TMPDIR_TEST/yipA-${DRIVER}-${SHARDS}.log" "$TMPDIR_TEST/yipB-${DRIVER}-${SHARDS}.log" >&2 || true
+    BENCH_FAILED=true
 }
 
 # ── Data plane driver matrix execution ────────────────────────────────────────
@@ -507,10 +511,18 @@ for DRIVER in $DRIVERS; do
             read -r p_loss p_rtt <<< "$(measure_ping "$NS_DB" "$TUN_DA_IP")"
 
             # TCP throughput and retransmit loss
-            read -r tcp_mbps tcp_loss <<< "$(measure_iperf_tcp "$NS_DA" "$TUN_DA_IP" "$NS_DB" "$IPERF_STREAMS")"
+            if ! measured="$(measure_iperf_tcp "$NS_DA" "$TUN_DA_IP" "$NS_DB" "$IPERF_STREAMS")"; then
+                measurement_failed "iperf3 TCP"
+                measured="N/A N/A"
+            fi
+            read -r tcp_mbps tcp_loss <<< "$measured"
 
             # UDP throughput, loss, and CPU utilization
-            read -r udp_mbps udp_loss cpu_pct cpu_eff <<< "$(measure_iperf_udp "$NS_DA" "$TUN_DA_IP" "$NS_DB")"
+            if ! measured="$(measure_iperf_udp "$NS_DA" "$TUN_DA_IP" "$NS_DB")"; then
+                measurement_failed "iperf3 UDP"
+                measured="N/A N/A N/A N/A"
+            fi
+            read -r udp_mbps udp_loss cpu_pct cpu_eff <<< "$measured"
 
             # Peak RAM footprint and efficiency
             ram_mb="$(get_ns_ram_mb "$NS_DA")"
@@ -636,7 +648,7 @@ EOF
 fi
 
 if [ "$BENCH_FAILED" = true ]; then
-    echo "[fail] driver matrix benchmark failed: throughput violation or driver startup failure" >&2
+    echo "[fail] driver matrix benchmark failed: throughput violation, failed measurement or driver startup failure" >&2
     exit 1
 fi
 

@@ -20,6 +20,9 @@
 # Sourced by run-iperf-compare.sh, run-scp-compare.sh and run-chaos-compare.sh.
 set -euo pipefail
 
+# shellcheck source=./warmup-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/warmup-lib.sh"
+
 TMPDIR_TEST="${TMPDIR_TEST:-$(mktemp -d /dev/shm/yip-bench.XXXXXX 2>/dev/null || mktemp -d /tmp/yip-bench.XXXXXX)}"
 mkdir -p "$TMPDIR_TEST"
 YIPD="${YIPD:-yipd}"
@@ -529,8 +532,10 @@ EOF
     ip netns exec "$NS_YB" ip link set "$YIP_TUN_DEV" up
 
     sleep 0.5
-    ip netns exec "$NS_YB" ping -c 3 -W 5 "$TUN_YA_IP" >/dev/null 2>&1
-    ip netns exec "$NS_YB" ping -6 -c 3 -W 5 "$TUN_YA_IP6" >/dev/null 2>&1
+    warm_tunnel "yip" "$NS_YB" "$TUN_YA_IP" "$LOG_A" "$LOG_B" || return 1
+    # Not fatal: a host without IPv6 can still run the IPv4 legs, and a sweep
+    # that measures IPv6 reports the failure itself.
+    WARMUP_TRIES=5 warm_tunnel "yip (IPv6)" "$NS_YB" "$TUN_YA_IP6" "$LOG_A" "$LOG_B" || true
     return 0
 }
 
@@ -580,8 +585,9 @@ start_wg() {
 
     WG_AVAILABLE=true
     sleep 0.5
-    ip netns exec "$NS_WB" ping -c 3 -W 5 "$TUN_WA_IP" >/dev/null 2>&1
-    ip netns exec "$NS_WB" ping -6 -c 3 -W 5 "$TUN_WA_IP6" >/dev/null 2>&1
+    # Never fatal: an unreachable WireGuard is measured, and reported, as such.
+    warm_tunnel "wg" "$NS_WB" "$TUN_WA_IP" || true
+    WARMUP_TRIES=5 warm_tunnel "wg (IPv6)" "$NS_WB" "$TUN_WA_IP6" || true
     return 0
 }
 
@@ -696,13 +702,13 @@ start_wireguard_go() {
     fi
 
     sleep 0.5
-    if ! ip netns exec "$NS_GGB" ping -c 3 -W 5 "$TUN_GGA_IP" >/dev/null 2>&1; then
+    if ! warm_tunnel "wggo" "$NS_GGB" "$TUN_GGA_IP" "$TMPDIR_TEST/wggo-a.log" "$TMPDIR_TEST/wggo-b.log"; then
         echo "[wggo] SKIP: baseline IPv4 ping failed"
         stop_wireguard_go
         WGGO_AVAILABLE=false
         return 1
     fi
-    if ! ip netns exec "$NS_GGB" ping -6 -c 3 -W 5 "$TUN_GGA_IP6" >/dev/null 2>&1; then
+    if ! warm_tunnel "wggo (IPv6)" "$NS_GGB" "$TUN_GGA_IP6" "$TMPDIR_TEST/wggo-a.log" "$TMPDIR_TEST/wggo-b.log"; then
         echo "[wggo] SKIP: baseline IPv6 ping failed"
         stop_wireguard_go
         WGGO_AVAILABLE=false
@@ -790,7 +796,7 @@ start_ovpn() {
     ip netns exec "$NS_OB" ip link set dev tun0 txqueuelen 10000 2>/dev/null || true
 
     sleep 0.5
-    ip netns exec "$NS_OB" ping -6 -c 3 -W 5 "$TUN_OA_IP6" >/dev/null 2>&1 || true
+    WARMUP_TRIES=5 warm_tunnel "ovpn (IPv6)" "$NS_OB" "$TUN_OA_IP6" "$TMPDIR_TEST/ovpn-a.log" "$TMPDIR_TEST/ovpn-b.log" || true
 
     echo "[ovpn] tunnel up"
     OVPN_AVAILABLE=true
@@ -847,7 +853,7 @@ start_n2n() {
     ip netns exec "$NS_NB" ip link set dev n2n0 txqueuelen 10000 2>/dev/null || true
 
     sleep 0.5
-    ip netns exec "$NS_NB" ping -6 -c 3 -W 5 "$OVL_NA_IP6" >/dev/null 2>&1 || true
+    WARMUP_TRIES=5 warm_tunnel "n2n (IPv6)" "$NS_NB" "$OVL_NA_IP6" "$TMPDIR_TEST/n2n_ea.log" "$TMPDIR_TEST/n2n_eb.log" || true
 
     echo "[n2n] network up"
     N2N_AVAILABLE=true
@@ -976,13 +982,13 @@ start_awg() {
     fi
 
     sleep 0.5
-    if ! ip netns exec "$NS_AB" ping -c 3 -W 5 "$TUN_AA_IP" >/dev/null 2>&1; then
+    if ! warm_tunnel "awg" "$NS_AB" "$TUN_AA_IP" "$TMPDIR_TEST/awg-go-a.log" "$TMPDIR_TEST/awg-go-b.log"; then
         echo "[awg] SKIP: baseline IPv4 ping failed"
         stop_awg
         AWG_AVAILABLE=false
         return 1
     fi
-    if ! ip netns exec "$NS_AB" ping -6 -c 3 -W 5 "$TUN_AA_IP6" >/dev/null 2>&1; then
+    if ! warm_tunnel "awg (IPv6)" "$NS_AB" "$TUN_AA_IP6" "$TMPDIR_TEST/awg-go-a.log" "$TMPDIR_TEST/awg-go-b.log"; then
         echo "[awg] SKIP: baseline IPv6 ping failed"
         stop_awg
         AWG_AVAILABLE=false
