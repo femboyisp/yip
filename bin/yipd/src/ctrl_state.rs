@@ -2079,8 +2079,8 @@ mod tests {
     /// buffer of exactly its size (#478).
     #[test]
     fn config_text_is_written_into_one_exact_buffer() {
-        let text = config_text(&[("device", "yip0"), ("local_private", "ab"), ("x", "")]);
-        assert_eq!(*text, "device=yip0\nlocal_private=ab\nx=\n");
+        let text = config_text(&[("device", "yip0"), ("local_private", "abcdef"), ("x", "")]);
+        assert_eq!(*text, "device=yip0\nlocal_private=abcdef\nx=\n");
         assert_eq!(text.capacity(), text.len());
     }
 
