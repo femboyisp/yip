@@ -2825,6 +2825,9 @@ mod tests {
             ]
         });
         assert_eq!(r.result, Ok(()));
+        // The hand-over counts on a keepalive: yip-ctrl sends one at once
+        // to a node with nothing new while rotating (#478).
+        assert_eq!(r.sync.trust.pin, Some(key(2).verifying_key()));
         assert!(r.sync.resync);
         assert!(r.delivered.is_empty(), "the frame after it is not read");
     }
