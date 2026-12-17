@@ -695,6 +695,12 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
                     listen_addr: Some(config.listen),
                 },
                 netmap,
+                // The map is checked against the controller's key (#464).
+                crate::ctrl_client::NetmapPin {
+                    key: config.control_public,
+                    state: config.control_state.clone(),
+                    require: config.control_require_signed_map,
+                },
             ) {
                 Ok(client) => manager.set_ctrl_sync(Some(client)),
                 Err(e) => eprintln!("yipd: failed to start ctrl sync client: {e}"),

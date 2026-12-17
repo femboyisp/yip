@@ -11,17 +11,19 @@
 //! - `<state>.cert`: the CA certificate in the `cert=` format, which
 //!   certificate renewal keeps up to date;
 //! - `<state>.netmap`: the controller's last network map ([`NetmapCache`]),
-//!   sealed to the node's static key, mesh and node id ([`NetmapSeal`]).
+//!   as the signed frames it was built from (#464), sealed to the node's
+//!   static key, mesh and node id ([`NetmapSeal`]).
 
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use yip_proto::ctrl::{CtrlEnrollResponse, CtrlPeer, NetmapDelta, RelayEndpoint};
+use yip_proto::ctrl::{CtrlEnrollResponse, CtrlPeer, NetmapDelta, NetmapFrame, RelayEndpoint};
 
 use crate::config::{hex_encode, hex_to_32, Config};
 use crate::ctrl_client::{CtrlOptions, EnrollParams};
+use crate::ctrl_verify::{follows, NetmapTrust, Refusal};
 
 const STATE_VERSION: u32 = 1;
 
@@ -43,6 +45,15 @@ pub struct CtrlIdentity {
     pub ipv4: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_addr: Option<String>,
+    /// The controller's network map key (hex, #464), pinned at enrolment
+    /// or by `control_public=`. Absent from enrolments made before #464.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctrl_public: Option<String>,
+    /// The key the controller rotated away from (hex), when `ctrl_public`
+    /// came from a signed rotation: a `control_public=` still naming it is
+    /// stale and does not undo the rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctrl_rotated_from: Option<String>,
 }
 
 /// Where a node keeps its enrolment: `control_state=`, else beside the
@@ -274,6 +285,16 @@ pub fn prepare(
             check_lease(ip4)?;
         }
     }
+    let pin = enrolment_pin(config, enrolled.netmap_pubkey.as_deref()).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "{e}. The ticket may be used, but this node's keys are kept in {}: a retry \
+                 with the same ticket enrols as this same node",
+                pending_path(&path).display()
+            ),
+        )
+    })?;
     ensure_parent(&path)?;
     if let Some(c) = &cert {
         crate::peer_manager::save_cert(&cert_path(&path), c)?;
@@ -288,6 +309,8 @@ pub fn prepare(
         sign_private: hex_encode(&sign_priv),
         ipv4: enrolled.ipv4,
         ca_addr: enrolled.ca_addr,
+        ctrl_public: pin.map(|k| hex_encode(&k)),
+        ctrl_rotated_from: None,
     };
     save_identity(&path, &id)?;
     let _ = std::fs::remove_file(pending_path(&path));
@@ -298,6 +321,51 @@ pub fn prepare(
         path.display()
     );
     apply_identity(config, &id, &path)
+}
+
+/// The controller key to pin from an enrolment response (#464): the one it
+/// offers, which must be `control_public=` if that is set. A controller
+/// that offers none (older than #464) is refused unless
+/// `control_allow_unsigned_map=true`: enrolment is the one moment a key can
+/// be pinned, and a node without one never verifies its map.
+fn enrolment_pin(config: &Config, offered: Option<&str>) -> io::Result<Option<[u8; 32]>> {
+    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
+    let offered = offered.map(hex_to_32).transpose().map_err(|e| {
+        invalid(format!(
+            "the controller's network map key is malformed: {e}"
+        ))
+    })?;
+    match (config.control_public, offered) {
+        (Some(want), Some(got)) if want != got => Err(invalid(format!(
+            "the controller's network map key {} is not control_public={}; refusing to enrol",
+            hex_encode(&got),
+            hex_encode(&want)
+        ))),
+        (Some(_), None) => Err(invalid(
+            "control_public= is set, but the controller does not sign its network map; \
+             upgrade yip-ctrl"
+                .into(),
+        )),
+        (_, Some(got)) => Ok(Some(got)),
+        (None, None) if config.control_require_signed_map => Err(invalid(
+            "the controller does not sign its network map, and \
+             control_require_signed_map=true: upgrade yip-ctrl"
+                .into(),
+        )),
+        (None, None) if config.control_allow_unsigned_map => {
+            eprintln!(
+                "yipd: warning: the controller does not sign its network map; enrolling \
+                 without verifying it (control_allow_unsigned_map=true)"
+            );
+            Ok(None)
+        }
+        (None, None) => Err(invalid(
+            "the controller does not sign its network map (yip-ctrl is older than this \
+             yipd): upgrade it, or set control_allow_unsigned_map=true to enrol without \
+             verifying the map"
+                .into(),
+        )),
+    }
 }
 
 /// Refuses a saved enrolment made with another controller or for another key.
@@ -366,8 +434,42 @@ pub fn check_lease(lease: &str) -> io::Result<(std::net::Ipv4Addr, u8)> {
 }
 
 /// Fills `config` from a saved enrolment.
+///
+/// The controller key (#464): `control_public=` pins it, and is saved if
+/// the enrolment holds another key or none (an enrolment from before #464,
+/// or one that missed a key rotation); otherwise the saved one is used.
 pub fn apply_identity(config: &mut Config, id: &CtrlIdentity, state: &Path) -> io::Result<()> {
     let sign_priv = hex_to_32(&id.sign_private)?;
+    let saved = id.ctrl_public.as_deref().map(hex_to_32).transpose()?;
+    match config.control_public {
+        Some(set) if saved.is_some() && id.ctrl_rotated_from == Some(hex_encode(&set)) => {
+            // The configured key handed over to the saved one: keep that.
+            let now = saved.map(|k| hex_encode(&k)).unwrap_or_default();
+            eprintln!(
+                "yipd: warning: control_public={} is the key the controller rotated away from; \
+                 keeping the rotated key {now}. Confirm it is the key yip-ctrl serve prints \
+                 (`netmap signing key: <hex>`). If it is not, the old key may be compromised: \
+                 set control_public= to the controller's current key",
+                hex_encode(&set)
+            );
+            config.control_public = saved;
+        }
+        Some(set) if saved != Some(set) => {
+            eprintln!(
+                "yipd: pinning the controller's network map key {} from control_public={}",
+                hex_encode(&set),
+                saved
+                    .map(|k| format!(" (replacing {})", hex_encode(&k)))
+                    .unwrap_or_default()
+            );
+            let mut pinned = id.clone();
+            pinned.ctrl_public = Some(hex_encode(&set));
+            pinned.ctrl_rotated_from = None;
+            save_identity(state, &pinned)?;
+        }
+        Some(_) => {}
+        None => config.control_public = saved,
+    }
     if config.node_ipv4.is_none() {
         if let Some(ip4) = &id.ipv4 {
             config.node_ipv4 = Some(check_lease(ip4)?);
@@ -409,6 +511,12 @@ pub struct CliControl {
     pub insecure: bool,
     /// CA keys (hex) to pin for a CA-backed mesh.
     pub ca_public: Vec<String>,
+    /// The controller's network map key (hex) to pin (#464).
+    pub control_public: Option<String>,
+    /// Enrol with a controller that does not sign its map.
+    pub allow_unsigned_map: bool,
+    /// Refuse a map that is not verified, with no key pinned too.
+    pub require_signed_map: bool,
     pub endpoint: Option<String>,
     pub allow_exit: bool,
     /// `control_accept_routes=` (comma-separated CIDRs).
@@ -440,6 +548,9 @@ pub fn parse_cli_control(
             "--state" => cli.state = Some(PathBuf::from(value()?)),
             "--control-ca" => cli.ca_file = Some(PathBuf::from(value()?)),
             "--ca-public" => cli.ca_public.push(value()?),
+            "--control-public" => cli.control_public = Some(value()?),
+            "--control-allow-unsigned-map" => cli.allow_unsigned_map = true,
+            "--control-require-signed-map" => cli.require_signed_map = true,
             "--endpoint" => cli.endpoint = Some(value()?),
             "--control-insecure" => cli.insecure = true,
             "--allow-exit" => cli.allow_exit = true,
@@ -511,6 +622,15 @@ pub fn cli_config(cli: &CliControl, enroll: EnrollFn<'_>) -> io::Result<Config> 
     if cli.insecure {
         push("control_insecure", "true");
     }
+    if let Some(k) = &cli.control_public {
+        push("control_public", k);
+    }
+    if cli.allow_unsigned_map {
+        push("control_allow_unsigned_map", "true");
+    }
+    if cli.require_signed_map {
+        push("control_require_signed_map", "true");
+    }
     if cli.allow_exit {
         push("control_allow_exit", "true");
     }
@@ -523,13 +643,61 @@ pub fn cli_config(cli: &CliControl, enroll: EnrollFn<'_>) -> io::Result<Config> 
     Ok(config)
 }
 
+/// One frame as received from the controller and verified, with the nonce
+/// of the stream it came on (#464).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedFrame {
+    pub nonce: String,
+    pub frame: NetmapFrame,
+}
+
+/// Most frames kept, the last snapshot included. Past it (or past
+/// [`MAX_LOG_BYTES`]), the sync client asks for a fresh snapshot
+/// (`since=0`), which starts the log again.
+pub const MAX_LOG_FRAMES: usize = 1024;
+
+/// Most JSON bytes of frames kept, the last snapshot included (see
+/// [`MAX_LOG_FRAMES`]).
+pub const MAX_LOG_BYTES: usize = 32 << 20;
+
+/// What a saved map holds (#464): the frames, so they are verified again
+/// when loaded, and the node's own view of the relay list: the list in use
+/// (`relays`: a refused list is kept in its frame, as signed, but never
+/// used) and its resolution. Both are the node's own data, under the seal
+/// like the frames, and each is used only if the frames vouch for it (see
+/// [`NetmapCache::read`]). The resolution is saved only if it is `relays`'
+/// own (not the last list's, kept in use while a new one waits for DNS).
+#[derive(Serialize)]
+struct NetmapLogOut<'a> {
+    frames: &'a [CachedFrame],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relays: &'a Option<Vec<RelayEndpoint>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relay_addrs: Option<&'a Vec<RelayEndpoint>>,
+}
+
+#[derive(Deserialize)]
+struct NetmapLogIn {
+    frames: Vec<CachedFrame>,
+    #[serde(default)]
+    relays: Option<Vec<RelayEndpoint>>,
+    #[serde(default)]
+    relay_addrs: Option<Vec<RelayEndpoint>>,
+}
+
+/// A map saved before #464: merged, so it cannot be verified.
+#[derive(Deserialize)]
+#[expect(dead_code, reason = "only recognised, never used")]
+struct LegacyMap {
+    rev: u64,
+    peers: BTreeMap<String, CtrlPeer>,
+}
+
 /// The controller's network map as last received, merged from its deltas.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NetmapCache {
     pub rev: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_ipv4: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_ipv6: Option<String>,
     /// By public key (hex).
     pub peers: BTreeMap<String, CtrlPeer>,
@@ -537,15 +705,19 @@ pub struct NetmapCache {
     /// it (hostnames kept, #455; caches from before that hold `ip:port`
     /// entries, which load the same): a restart without the controller
     /// resolves and uses it, not a `rendezvous=` from before a move.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relays: Option<Vec<RelayEndpoint>>,
     /// The relays in use (`ip:port` entries): the last list that resolved
     /// and passed the checks, so a restart starts on them without waiting
     /// on DNS (#455). It lags `relays` while a new list waits for DNS, and
     /// [`Self::merge`] leaves it alone (the sync client sets it). `None`:
     /// no list resolved yet; a cache without it loads as `None`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_addrs: Option<Vec<RelayEndpoint>>,
+    /// The last full snapshot and every frame since (keepalives aside), as
+    /// verified (#464). They are what is saved, and they are verified again
+    /// when loaded: the merged map above is rebuilt from them.
+    pub frames: Vec<CachedFrame>,
+    /// The JSON size of `frames`, for [`MAX_LOG_BYTES`].
+    pub log_bytes: usize,
 }
 
 impl NetmapCache {
@@ -581,6 +753,76 @@ impl NetmapCache {
         };
     }
 
+    /// Merges one frame verified on the stream opened with `nonce`, and
+    /// keeps it for the saved map. `false`: the log holds more than
+    /// [`MAX_LOG_FRAMES`] frames or [`MAX_LOG_BYTES`], the last snapshot
+    /// included; the caller asks for a new one.
+    pub fn record(&mut self, nonce: &str, frame: NetmapFrame) -> bool {
+        if frame.delta.keepalive {
+            return true;
+        }
+        self.push(CachedFrame {
+            nonce: nonce.to_string(),
+            frame,
+        });
+        self.frames.len() <= MAX_LOG_FRAMES && self.log_bytes <= MAX_LOG_BYTES
+    }
+
+    /// Merges and keeps one frame; a snapshot starts the log again.
+    fn push(&mut self, cf: CachedFrame) {
+        if cf.frame.delta.full_snapshot {
+            self.frames.clear();
+            self.log_bytes = 0;
+        }
+        self.merge(&cf.frame.delta);
+        let mut len = ByteCount(0);
+        // A frame that read from JSON writes as JSON.
+        let _ = serde_json::to_writer(&mut len, &cf);
+        self.log_bytes += len.0;
+        self.frames.push(cf);
+    }
+
+    /// Rebuilds a map from saved frames, verifying each under `trust`: the
+    /// first must be a full snapshot, and (with a pinned key) each must be
+    /// signed by it and follow on from the one before.
+    fn replay(frames: Vec<CachedFrame>, trust: &NetmapTrust) -> Result<Self, NetmapReject> {
+        let mut m = Self::default();
+        for (i, cf) in frames.into_iter().enumerate() {
+            let f = &cf.frame;
+            if i == 0 && !f.delta.full_snapshot {
+                return Err(NetmapReject::Refused(Refusal::NoSnapshot));
+            }
+            // A rotation in the log is honoured only from the key pinned
+            // now, which signed it after the rotation: so a log saved under
+            // the old key fails closed here (and the node, which resynced
+            // after the rotation, replaced it).
+            trust.verify(&cf.nonce, f).map_err(NetmapReject::Refused)?;
+            if i > 0 && trust.pin.is_some() {
+                follows(m.rev, f).map_err(NetmapReject::Refused)?;
+            }
+            m.push(cf);
+        }
+        Ok(m)
+    }
+
+    /// What is saved: the frames, the relay list in use, and its
+    /// resolution only if it is that list's.
+    fn log_out(&self) -> NetmapLogOut<'_> {
+        NetmapLogOut {
+            frames: &self.frames,
+            relays: &self.relays,
+            relay_addrs: self
+                .relay_addrs
+                .as_ref()
+                .filter(|a| self.relays.as_ref().is_some_and(|l| resolves_to(l, a))),
+        }
+    }
+
+    /// The JSON that is sealed and saved.
+    fn to_json(&self) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
+        to_json_wiped(&self.log_out())
+    }
+
     /// The whole map as one full-snapshot delta.
     pub fn as_snapshot(&self) -> NetmapDelta {
         NetmapDelta {
@@ -595,12 +837,13 @@ impl NetmapCache {
         }
     }
 
-    /// Reads a saved map. One that is missing, unreadable, unsealed, or not
-    /// sealed by this node for this mesh is an empty map (the controller
-    /// sends everything again from rev 0), and the next save replaces it.
-    /// Every case but a missing file is logged once.
-    pub fn load(path: &Path, seal: &NetmapSeal) -> Self {
-        Self::read(path, seal).unwrap_or_else(|why| {
+    /// Reads a saved map. One that is missing, unreadable, unsealed, not
+    /// sealed by this node for this mesh, or whose frames do not verify
+    /// under `trust` is an empty map (the controller sends everything again
+    /// from rev 0), and the next save replaces it. Every case but a missing
+    /// file is logged once.
+    pub fn load(path: &Path, seal: &NetmapSeal, trust: &NetmapTrust) -> Self {
+        Self::read(path, seal, trust).unwrap_or_else(|why| {
             if let Some(line) = why.message(path) {
                 eprintln!("{line}");
             }
@@ -608,25 +851,81 @@ impl NetmapCache {
         })
     }
 
-    /// Reads and opens a saved map, saying why one is not used.
-    pub fn read(path: &Path, seal: &NetmapSeal) -> Result<Self, NetmapReject> {
+    /// Reads, opens and verifies a saved map, saying why one is not used.
+    pub fn read(path: &Path, seal: &NetmapSeal, trust: &NetmapTrust) -> Result<Self, NetmapReject> {
         let file = std::fs::read(path).map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => NetmapReject::Missing,
             k => NetmapReject::Unreadable(k),
         })?;
+        if trust.pin.is_none() && trust.require_signed {
+            // Nothing in it could be verified, an empty log included.
+            return Err(NetmapReject::Refused(Refusal::NoPin));
+        }
         let json = seal.open(&file)?;
         // The opened JSON is wiped when dropped. The map parsed from it is
         // not: it is the node's live state, kept and used for as long as
         // yipd runs, and it holds peers' public keys and addresses, not
         // secrets.
-        serde_json::from_slice(&json).map_err(|_| NetmapReject::BadContents)
+        let log: NetmapLogIn = serde_json::from_slice(&json).map_err(|_| {
+            if serde_json::from_slice::<LegacyMap>(&json).is_ok() {
+                NetmapReject::Unverified
+            } else {
+                NetmapReject::BadContents
+            }
+        })?;
+        let mut m = Self::replay(log.frames, trust)?;
+        // The relay list in use, not one a later frame sent and the node
+        // refused: only a list a verified frame carried. Any other is
+        // ignored, and the frames' own list stands, with no addresses: the
+        // node resolves it afresh or waits for the controller. Its resolved
+        // copy is kept only beside a list so carried, and only if it can be
+        // that list's (see [`resolves_to`]).
+        let carried = |l: &Vec<RelayEndpoint>| {
+            m.frames
+                .iter()
+                .any(|cf| cf.frame.delta.relays.as_ref() == Some(l))
+        };
+        match log.relays {
+            Some(l) if !carried(&l) => {}
+            Some(l) => {
+                m.relay_addrs = log.relay_addrs.filter(|a| resolves_to(&l, a));
+                m.relays = Some(l);
+            }
+            None => m.relays = None,
+        }
+        Ok(m)
     }
 
     /// Saves the map sealed (mode 0600, atomically).
     pub fn save(&self, path: &Path, seal: &NetmapSeal) -> io::Result<()> {
-        let json = to_json_wiped(self)?;
-        crate::peer_manager::write_private_atomic(path, &seal.seal(&json)?)
+        crate::peer_manager::write_private_atomic(path, &seal.seal(&self.to_json()?)?)
     }
+}
+
+/// Whether a relay entry names a host to resolve (a UDP `host:port`), not
+/// an address the entry already is.
+pub(crate) fn names_a_host(uri: &str) -> bool {
+    matches!(
+        crate::config::parse_rendezvous(uri),
+        Ok(crate::config::Rendezvous::HostUdp { .. })
+    )
+}
+
+/// Whether `addrs` can be `list` as resolved (the sync client's
+/// `vet_relays_with`, which keeps order and ids and rewrites only entries
+/// naming a host): entry for entry, with the same id, each entry naming an
+/// address identical, and each naming a host now an address. Which address
+/// a host resolved to cannot be checked without DNS.
+fn resolves_to(list: &[RelayEndpoint], addrs: &[RelayEndpoint]) -> bool {
+    list.len() == addrs.len()
+        && list.iter().zip(addrs).all(|(l, a)| {
+            l.id == a.id
+                && if names_a_host(&l.uri) {
+                    a.uri.parse::<std::net::SocketAddr>().is_ok()
+                } else {
+                    l.uri == a.uri
+                }
+        })
 }
 
 /// Serialises `value` as JSON into one buffer, wiped when dropped, that
@@ -717,6 +1016,10 @@ pub enum NetmapReject {
     TooShort,
     AuthFailed,
     BadContents,
+    /// A merged map from before #464, with no frames to verify.
+    Unverified,
+    /// A frame that does not verify under the controller's key (#464).
+    Refused(Refusal),
 }
 
 impl NetmapReject {
@@ -733,6 +1036,8 @@ impl NetmapReject {
             Self::TooShort => "too short".into(),
             Self::AuthFailed => "failed authentication".into(),
             Self::BadContents => "not a network map".into(),
+            Self::Unverified => "not verified: written by an older yipd".into(),
+            Self::Refused(why) => format!("a frame is refused: {why}"),
         };
         Some(format!(
             "yipd: warning: {}: saved network map rejected ({class}); starting without it",
@@ -789,11 +1094,15 @@ impl NetmapSeal {
     pub fn open(&self, file: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, NetmapReject> {
         use ring::aead::{Aad, Nonce};
         let Some(rest) = file.strip_prefix(NETMAP_MAGIC) else {
-            return Err(if serde_json::from_slice::<NetmapCache>(file).is_ok() {
-                NetmapReject::Unsealed
-            } else {
-                NetmapReject::BadMagic
-            });
+            return Err(
+                if serde_json::from_slice::<LegacyMap>(file).is_ok()
+                    || serde_json::from_slice::<NetmapLogIn>(file).is_ok()
+                {
+                    NetmapReject::Unsealed
+                } else {
+                    NetmapReject::BadMagic
+                },
+            );
         };
         if rest.len() < NETMAP_NONCE_LEN + NETMAP_TAG_LEN {
             return Err(NetmapReject::TooShort);
@@ -840,7 +1149,15 @@ mod tests {
             ca_addr: None,
             bootstrap_token_hex: None,
             ca_pubkeys: Vec::new(),
+            netmap_pubkey: Some(hex_encode(&ctrl_pub())),
         }
+    }
+
+    /// The test controller's network map key.
+    fn ctrl_pub() -> [u8; 32] {
+        crate::ctrl_verify::testkit::key(0x4e)
+            .verifying_key()
+            .to_bytes()
     }
 
     #[test]
@@ -869,6 +1186,9 @@ mod tests {
         }
         let id = load_identity(&state).unwrap().unwrap();
         assert_eq!(id.local_private, None, "a config file's key stays there");
+        // The controller's key is pinned at enrolment (#464).
+        assert_eq!(id.ctrl_public, Some(hex_encode(&ctrl_pub())));
+        assert_eq!(c.control_public, Some(ctrl_pub()));
 
         // Restart: same config, no enrolment, same identity, no ticket needed.
         let mut c2 = base_config(&dir);
@@ -880,6 +1200,198 @@ mod tests {
         assert_eq!(c2.control_sign_private, Some(sign));
         assert_eq!(c2.control_node_id.as_deref(), Some("n1"));
         assert_eq!(c2.node_ipv4, c.node_ipv4);
+        assert_eq!(c2.control_public, Some(ctrl_pub()), "the pin is read back");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Enrols a fresh node of `base_config` with `edit` applied, against a
+    /// controller that offers `offered`.
+    fn enrol_offered(
+        tag: &str,
+        offered: Option<[u8; 32]>,
+        edit: impl FnOnce(&mut Config),
+    ) -> (io::Result<Config>, PathBuf) {
+        let dir = test_dir(tag);
+        let enroll = |_: &EnrollParams<'_>| {
+            let mut r = response(None);
+            r.netmap_pubkey = offered.map(|k| hex_encode(&k));
+            Ok((r, None))
+        };
+        let mut c = base_config(&dir);
+        edit(&mut c);
+        let r = prepare(&mut c, None, false, &enroll).map(|()| c);
+        (r, dir)
+    }
+
+    #[test]
+    fn a_controller_that_does_not_sign_is_refused_at_enrolment_unless_allowed() {
+        let (r, dir) = enrol_offered("unsigned-ctrl", None, |_| {});
+        let err = r.unwrap_err();
+        assert!(
+            err.to_string().contains("control_allow_unsigned_map=true"),
+            "{err}"
+        );
+        // The controller has enrolled the node: say that a retry reuses it.
+        assert!(
+            err.to_string().contains("enrols as this same node"),
+            "{err}"
+        );
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(load_pending(&dir.join("yip.conf.ctrl")).unwrap().is_some());
+        assert!(load_identity(&dir.join("yip.conf.ctrl")).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (r, dir) = enrol_offered("unsigned-ok", None, |c| c.control_allow_unsigned_map = true);
+        assert_eq!(r.unwrap().control_public, None);
+        let id = load_identity(&dir.join("yip.conf.ctrl")).unwrap().unwrap();
+        assert_eq!(id.ctrl_public, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_key_set_before_enrolment_must_be_the_one_the_controller_offers() {
+        let (r, dir) = enrol_offered("prepinned", Some(ctrl_pub()), |c| {
+            c.control_public = Some(ctrl_pub())
+        });
+        assert_eq!(r.unwrap().control_public, Some(ctrl_pub()));
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Another key in the response (a forged enrolment): refused.
+        let (r, dir) = enrol_offered("prepinned-other", Some([9; 32]), |c| {
+            c.control_public = Some(ctrl_pub())
+        });
+        let err = r.unwrap_err().to_string();
+        assert!(err.contains("is not control_public="), "{err}");
+        assert!(err.contains(&hex_encode(&[9; 32])), "{err}");
+        assert!(load_identity(&dir.join("yip.conf.ctrl")).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Requiring a signed map refuses a controller that offers no key,
+        // even with control_allow_unsigned_map.
+        let (r, dir2) = enrol_offered("require-none", None, |c| {
+            c.control_require_signed_map = true;
+            c.control_allow_unsigned_map = true;
+        });
+        let err = r.unwrap_err().to_string();
+        assert!(err.contains("control_require_signed_map=true"), "{err}");
+        let _ = std::fs::remove_dir_all(dir2);
+
+        // No key in the response: refused even with the switch.
+        let (r, dir) = enrol_offered("prepinned-none", None, |c| {
+            c.control_public = Some(ctrl_pub());
+            c.control_allow_unsigned_map = true;
+        });
+        let err = r.unwrap_err().to_string();
+        assert!(err.contains("does not sign"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_malformed_key_in_the_enrolment_response_is_refused() {
+        let dir = test_dir("bad-offer");
+        let enroll = |_: &EnrollParams<'_>| {
+            let mut r = response(None);
+            r.netmap_pubkey = Some("zz".into());
+            Ok((r, None))
+        };
+        let mut c = base_config(&dir);
+        let err = prepare(&mut c, None, false, &enroll).unwrap_err();
+        assert!(err.to_string().contains("malformed"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn control_public_pins_a_node_enrolled_before_464_and_replaces_a_stale_pin() {
+        let dir = test_dir("repin");
+        let state = dir.join("yip.conf.ctrl");
+        let mut id = CtrlIdentity {
+            version: STATE_VERSION,
+            control_url: "http://127.0.0.1:1".into(),
+            mesh_id: "m1".into(),
+            node_id: "n1".into(),
+            local_public: String::new(),
+            local_private: None,
+            sign_private: hex_encode(&[3; 32]),
+            ipv4: None,
+            ca_addr: None,
+            ctrl_public: None,
+            ctrl_rotated_from: None,
+        };
+        save_identity(&state, &id).unwrap();
+        // An enrolment from before #464 (no `ctrl_public` field at all) reads.
+        let json = std::fs::read_to_string(&state).unwrap();
+        assert!(!json.contains("ctrl_public"), "{json}");
+
+        // No pin anywhere: the map is not verified.
+        let mut c = base_config(&dir);
+        apply_identity(&mut c, &id, &state).unwrap();
+        assert_eq!(c.control_public, None);
+
+        // control_public= pins it, and the pin is saved.
+        let mut c = base_config(&dir);
+        c.control_public = Some(ctrl_pub());
+        apply_identity(&mut c, &id, &state).unwrap();
+        assert_eq!(c.control_public, Some(ctrl_pub()));
+        id = load_identity(&state).unwrap().unwrap();
+        assert_eq!(id.ctrl_public, Some(hex_encode(&ctrl_pub())));
+
+        // Later starts without it use the saved pin.
+        let mut c = base_config(&dir);
+        apply_identity(&mut c, &id, &state).unwrap();
+        assert_eq!(c.control_public, Some(ctrl_pub()));
+
+        // Another control_public= replaces the saved pin (a missed
+        // rotation, re-pinned by hand).
+        let mut c = base_config(&dir);
+        c.control_public = Some([5; 32]);
+        apply_identity(&mut c, &id, &state).unwrap();
+        assert_eq!(c.control_public, Some([5; 32]));
+        let after = load_identity(&state).unwrap().unwrap();
+        assert_eq!(after.ctrl_public, Some(hex_encode(&[5; 32])));
+
+        // The same one is not saved again (a path that cannot be written
+        // shows it).
+        let mut c = base_config(&dir);
+        c.control_public = Some([5; 32]);
+        let unwritable = state.join("not-a-dir");
+        apply_identity(&mut c, &after, &unwritable).unwrap();
+        assert_eq!(c.control_public, Some([5; 32]));
+        // A new one is, so there the error shows.
+        c.control_public = Some([6; 32]);
+        assert!(apply_identity(&mut c, &after, &unwritable).is_err());
+
+        // A pin the controller rotated to: a control_public= still naming
+        // the key it rotated away from is stale, and does not undo it.
+        let rotated = CtrlIdentity {
+            ctrl_public: Some(hex_encode(&ctrl_pub())),
+            ctrl_rotated_from: Some(hex_encode(&[5; 32])),
+            ..after.clone()
+        };
+        save_identity(&state, &rotated).unwrap();
+        let before = std::fs::read(&state).unwrap();
+        let mut c = base_config(&dir);
+        c.control_public = Some([5; 32]);
+        apply_identity(&mut c, &rotated, &state).unwrap();
+        assert_eq!(
+            c.control_public,
+            Some(ctrl_pub()),
+            "the rotated pin is kept"
+        );
+        assert_eq!(std::fs::read(&state).unwrap(), before);
+        // Any other control_public= still replaces it, and is no longer
+        // a rotation.
+        let mut c = base_config(&dir);
+        c.control_public = Some([6; 32]);
+        apply_identity(&mut c, &rotated, &state).unwrap();
+        assert_eq!(c.control_public, Some([6; 32]));
+        let now = load_identity(&state).unwrap().unwrap();
+        assert_eq!(now.ctrl_public, Some(hex_encode(&[6; 32])));
+        assert_eq!(now.ctrl_rotated_from, None);
+
+        // A malformed saved pin is an error, not an unverified start.
+        let mut bad = after.clone();
+        bad.ctrl_public = Some("zz".into());
+        assert!(apply_identity(&mut base_config(&dir), &bad, &state).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1129,6 +1641,10 @@ mod tests {
                 "198.51.100.1:51820",
                 "--control-insecure",
                 "--allow-exit",
+                "--control-public",
+                "cd",
+                "--control-allow-unsigned-map",
+                "--control-require-signed-map",
             ]),
         )
         .unwrap();
@@ -1143,6 +1659,9 @@ mod tests {
         assert_eq!(cli.ca_public, vec!["ab"]);
         assert_eq!(cli.endpoint.as_deref(), Some("198.51.100.1:51820"));
         assert!(cli.insecure && cli.allow_exit);
+        assert_eq!(cli.control_public.as_deref(), Some("cd"));
+        assert!(cli.allow_unsigned_map);
+        assert!(cli.require_signed_map);
 
         let d =
             parse_cli_control("u".into(), &mut args(&["--accept-routes", "10.9.0.0/16"])).unwrap();
@@ -1153,6 +1672,9 @@ mod tests {
             ("yip0", "0.0.0.0:443")
         );
         assert!(!d.insecure && !d.allow_exit);
+        assert_eq!(d.control_public, None);
+        assert!(!d.allow_unsigned_map);
+        assert!(!d.require_signed_map);
         assert!(parse_cli_control("u".into(), &mut args(&["--ticket"])).is_err());
         assert!(parse_cli_control("u".into(), &mut args(&["--bogus"])).is_err());
     }
@@ -1189,6 +1711,55 @@ mod tests {
         assert_eq!(c2.local_public, c1.local_public);
         assert_eq!(c2.local_private, c1.local_private);
         assert_eq!(c2.control_node_id, c1.control_node_id);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cli_controller_key_options_reach_the_config() {
+        let dir = test_dir("cli-pin");
+        let unsigned_ctrl = |_: &EnrollParams<'_>| {
+            let mut r = response(None);
+            r.netmap_pubkey = None;
+            Ok((r, None))
+        };
+        let cli = CliControl {
+            url: "http://127.0.0.1:1".into(),
+            ticket: Some("t1".into()),
+            device: "yip9".into(),
+            listen: "0.0.0.0:51820".into(),
+            state: Some(dir.join("a.ctrl")),
+            allow_unsigned_map: true,
+            ..CliControl::default()
+        };
+        let c = cli_config(&cli, &unsigned_ctrl).unwrap();
+        assert!(c.control_allow_unsigned_map);
+        assert_eq!(c.control_public, None);
+
+        let cli = CliControl {
+            url: "http://127.0.0.1:1".into(),
+            ticket: Some("t1".into()),
+            device: "yip9".into(),
+            listen: "0.0.0.0:51820".into(),
+            state: Some(dir.join("b.ctrl")),
+            control_public: Some(hex_encode(&ctrl_pub())),
+            ..CliControl::default()
+        };
+        let c = cli_config(&cli, &|_: &EnrollParams<'_>| Ok((response(None), None))).unwrap();
+        assert_eq!(c.control_public, Some(ctrl_pub()));
+        assert!(!c.control_allow_unsigned_map);
+        assert!(!c.control_require_signed_map);
+
+        let cli = CliControl {
+            url: "http://127.0.0.1:1".into(),
+            ticket: Some("t1".into()),
+            device: "yip9".into(),
+            listen: "0.0.0.0:51820".into(),
+            state: Some(dir.join("c.ctrl")),
+            require_signed_map: true,
+            ..CliControl::default()
+        };
+        let c = cli_config(&cli, &|_: &EnrollParams<'_>| Ok((response(None), None))).unwrap();
+        assert!(c.control_require_signed_map);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1240,25 +1811,49 @@ mod tests {
         }
     }
 
+    /// An enrolment from before #464: frames are not verified.
+    fn unpinned() -> NetmapTrust {
+        NetmapTrust {
+            mesh_id: "m1".into(),
+            node_id: "n1".into(),
+            pin: None,
+            require_signed: false,
+        }
+    }
+
+    fn pinned(n: u8) -> NetmapTrust {
+        NetmapTrust {
+            pin: Some(crate::ctrl_verify::testkit::key(n).verifying_key()),
+            ..unpinned()
+        }
+    }
+
+    /// Records `d` as an unsigned frame.
+    fn rec(m: &mut NetmapCache, d: NetmapDelta) -> bool {
+        m.record("x", crate::ctrl_verify::testkit::unsigned(d))
+    }
+
     #[test]
     fn the_netmap_cache_follows_the_controller_and_survives_a_restart() {
         let dir = test_dir("netmap");
         let mut m = NetmapCache::default();
-        m.merge(&d(5, true, &["a", "b"], &[]));
-        m.merge(&d(6, false, &["c"], &["a"]));
+        rec(&mut m, d(5, true, &["a", "b"], &[]));
+        rec(&mut m, d(6, false, &["c"], &["a"]));
         // A presence update can arrive without a new revision.
-        m.merge(&d(6, false, &["b"], &[]));
+        rec(&mut m, d(6, false, &["b"], &[]));
         assert_eq!(m.rev, 6);
         assert_eq!(m.peers.keys().collect::<Vec<_>>(), vec!["b", "c"]);
         let mut ka = d(9, false, &["z"], &[]);
         ka.keepalive = true;
         m.merge(&ka);
+        assert!(rec(&mut m, ka));
         assert_eq!(m.rev, 6, "keepalives change nothing");
+        assert_eq!(m.frames.len(), 3, "and are not kept");
 
         let path = netmap_path(&dir.join("s"));
         let seal = seal_for(7, "m1", "n1");
         m.save(&path, &seal).unwrap();
-        let back = NetmapCache::load(&path, &seal);
+        let back = NetmapCache::load(&path, &seal, &unpinned());
         assert_eq!(back, m);
         let snap = back.as_snapshot();
         assert!(snap.full_snapshot);
@@ -1274,7 +1869,10 @@ mod tests {
         assert_eq!(m.rev, 3, "an older increment never lowers it");
 
         std::fs::write(&path, b"junk").unwrap();
-        assert_eq!(NetmapCache::load(&path, &seal), NetmapCache::default());
+        assert_eq!(
+            NetmapCache::load(&path, &seal, &unpinned()),
+            NetmapCache::default()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1289,16 +1887,37 @@ mod tests {
     /// reallocates and leaves a copy of the plaintext behind (#469).
     #[test]
     fn netmap_json_is_written_into_one_exact_buffer() {
-        let map = sample_map();
-        let json = to_json_wiped(&map).unwrap();
-        let expected = serde_json::to_vec(&map).unwrap();
-        assert_eq!(*json, expected);
-        assert_eq!(json.capacity(), json.len());
+        let named = vec![RelayEndpoint {
+            id: "r-b".into(),
+            uri: "relay-b.example:7000".into(),
+        }];
+        let resolved = |id: &str| {
+            Some(vec![RelayEndpoint {
+                id: id.into(),
+                uri: "198.51.100.9:7000".into(),
+            }])
+        };
+        let mut matching = sample_map();
+        matching.relays = Some(named.clone());
+        matching.relay_addrs = resolved("r-b");
+        // Another list's addresses: left out of what is saved.
+        let mut stale = matching.clone();
+        stale.relay_addrs = resolved("r-a");
+        for (map, has_addrs) in [(sample_map(), false), (matching, true), (stale, false)] {
+            let json = map.to_json().unwrap();
+            let log = map.log_out();
+            assert_eq!(log.relay_addrs.is_some(), has_addrs);
+            let expected = serde_json::to_vec(&log).unwrap();
+            assert_eq!(*json, expected);
+            assert_eq!(json.capacity(), json.len());
+            let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            assert_eq!(value.get("relay_addrs").is_some(), has_addrs);
 
-        let mut count = ByteCount(0);
-        serde_json::to_writer(&mut count, &map).unwrap();
-        assert_eq!(count.0, expected.len());
-        io::Write::flush(&mut count).unwrap();
+            let mut count = ByteCount(0);
+            serde_json::to_writer(&mut count, &log).unwrap();
+            assert_eq!(count.0, expected.len());
+            io::Write::flush(&mut count).unwrap();
+        }
     }
 
     /// The buffer refuses to grow: a write past its capacity fails and
@@ -1322,8 +1941,9 @@ mod tests {
 
     fn sample_map() -> NetmapCache {
         let mut m = NetmapCache::default();
-        m.merge(&d(4, true, &["a", "b"], &[]));
-        m.self_ipv4 = Some("10.55.0.7/16".into());
+        let mut snap = d(4, true, &["a", "b"], &[]);
+        snap.self_ipv4 = Some("10.55.0.7/16".into());
+        rec(&mut m, snap);
         m
     }
 
@@ -1342,10 +1962,10 @@ mod tests {
     ) -> Result<NetmapCache, NetmapReject> {
         let path = dir.join("probe.netmap");
         std::fs::write(&path, bytes).unwrap();
-        let r = NetmapCache::read(&path, seal);
+        let r = NetmapCache::read(&path, seal, &unpinned());
         if r.is_err() {
             assert_eq!(
-                NetmapCache::load(&path, seal),
+                NetmapCache::load(&path, seal, &unpinned()),
                 NetmapCache::default(),
                 "a rejected map is an empty one"
             );
@@ -1358,10 +1978,13 @@ mod tests {
         let dir = test_dir("seal-rt");
         let (path, bytes) = sealed_sample(&dir);
         let seal = seal_for(7, "m1", "n1");
-        assert_eq!(NetmapCache::read(&path, &seal), Ok(sample_map()));
-        assert_eq!(NetmapCache::load(&path, &seal), sample_map());
+        assert_eq!(
+            NetmapCache::read(&path, &seal, &unpinned()),
+            Ok(sample_map())
+        );
+        assert_eq!(NetmapCache::load(&path, &seal, &unpinned()), sample_map());
         assert_eq!(&bytes[..8], b"YIPNMC1\0");
-        let json = serde_json::to_vec(&sample_map()).unwrap();
+        let json = sample_map().to_json().unwrap();
         // magic + nonce + ciphertext of the JSON + tag
         assert_eq!(bytes.len(), 8 + 12 + json.len() + 16);
         assert!(
@@ -1481,11 +2104,11 @@ mod tests {
     fn an_unsealed_map_from_an_older_yipd_is_ignored() {
         let dir = test_dir("seal-legacy");
         let seal = seal_for(7, "m1", "n1");
-        let legacy = serde_json::to_vec(&sample_map()).unwrap();
-        assert_eq!(
-            read_bytes(&dir, &legacy, &seal),
-            Err(NetmapReject::Unsealed)
-        );
+        let plain = sample_map().to_json().unwrap();
+        assert_eq!(read_bytes(&dir, &plain, &seal), Err(NetmapReject::Unsealed));
+        // As written before #464, too.
+        let legacy = br#"{"rev":4,"peers":{}}"#;
+        assert_eq!(read_bytes(&dir, legacy, &seal), Err(NetmapReject::Unsealed));
         assert_eq!(
             read_bytes(&dir, b"junk", &seal),
             Err(NetmapReject::BadMagic)
@@ -1514,14 +2137,23 @@ mod tests {
         let dir = test_dir("seal-missing");
         let seal = seal_for(7, "m1", "n1");
         let path = dir.join("none.netmap");
-        assert_eq!(NetmapCache::read(&path, &seal), Err(NetmapReject::Missing));
-        assert_eq!(NetmapCache::load(&path, &seal), NetmapCache::default());
+        assert_eq!(
+            NetmapCache::read(&path, &seal, &unpinned()),
+            Err(NetmapReject::Missing)
+        );
+        assert_eq!(
+            NetmapCache::load(&path, &seal, &unpinned()),
+            NetmapCache::default()
+        );
         // A directory where the file should be.
         assert!(matches!(
-            NetmapCache::read(&dir, &seal),
+            NetmapCache::read(&dir, &seal, &unpinned()),
             Err(NetmapReject::Unreadable(k)) if k != io::ErrorKind::NotFound
         ));
-        assert_eq!(NetmapCache::load(&dir, &seal), NetmapCache::default());
+        assert_eq!(
+            NetmapCache::load(&dir, &seal, &unpinned()),
+            NetmapCache::default()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1553,6 +2185,14 @@ mod tests {
             NetmapReject::Unsealed.message(p),
             warn("unsealed: written by an older yipd or edited")
         );
+        assert_eq!(
+            NetmapReject::Unverified.message(p),
+            warn("not verified: written by an older yipd")
+        );
+        assert_eq!(
+            NetmapReject::Refused(Refusal::NoSnapshot).message(p),
+            warn("a frame is refused: does not start with a full snapshot")
+        );
     }
 
     #[test]
@@ -1564,7 +2204,7 @@ mod tests {
         // A map sealed under another key (a rotated static key) ...
         sample_map().save(&path, &seal_for(8, "m1", "n1")).unwrap();
         assert_eq!(
-            NetmapCache::read(&path, &seal),
+            NetmapCache::read(&path, &seal, &unpinned()),
             Err(NetmapReject::AuthFailed)
         );
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -1572,7 +2212,10 @@ mod tests {
         // ... is replaced by the next save, at 0600.
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-        assert_eq!(NetmapCache::read(&path, &seal), Ok(sample_map()));
+        assert_eq!(
+            NetmapCache::read(&path, &seal, &unpinned()),
+            Ok(sample_map())
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1587,7 +2230,7 @@ mod tests {
             }])
         };
         let mut m = NetmapCache::default();
-        m.merge(&d(1, true, &["a"], &[]));
+        rec(&mut m, d(1, true, &["a"], &[]));
         assert_eq!(m.relays, None);
         let mut with = d(2, false, &[], &[]);
         with.relays = list("198.51.100.1:7000");
@@ -1597,18 +2240,14 @@ mod tests {
         assert_eq!(m.relays, list("198.51.100.1:7000"));
         let mut next = d(4, false, &[], &[]);
         next.relays = list("198.51.100.2:7000");
-        m.merge(&next);
+        rec(&mut m, next);
 
         let path = netmap_path(&dir.join("s"));
         let seal = seal_for(7, "m1", "n1");
         m.save(&path, &seal).unwrap();
-        let back = NetmapCache::load(&path, &seal);
+        let back = NetmapCache::load(&path, &seal, &unpinned());
         assert_eq!(back.relays, list("198.51.100.2:7000"));
         assert_eq!(back.as_snapshot().relays, list("198.51.100.2:7000"));
-        // A map without a list (as before #386) still loads.
-        std::fs::write(&path, seal.seal(br#"{"rev":7,"peers":{}}"#).unwrap()).unwrap();
-        let old = NetmapCache::load(&path, &seal);
-        assert_eq!((old.rev, old.relays), (7, None));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1619,16 +2258,16 @@ mod tests {
             id: "r".into(),
             uri: uri.into(),
         };
-        let mut m = NetmapCache {
-            relays: Some(vec![ep("relay.example:7000")]),
-            relay_addrs: Some(vec![ep("198.51.100.9:7000")]),
-            ..NetmapCache::default()
-        };
+        let mut m = NetmapCache::default();
+        let mut snap = d(2, true, &[], &[]);
+        snap.relays = Some(vec![ep("relay.example:7000")]);
+        rec(&mut m, snap);
+        m.relay_addrs = Some(vec![ep("198.51.100.9:7000")]);
         // The relays in use change only once a list resolves (the sync
         // client records that), not when one arrives.
         let mut next = d(3, false, &[], &[]);
         next.relays = Some(vec![ep("other.example:7000")]);
-        m.merge(&next);
+        rec(&mut m, next);
         assert_eq!(m.relays, Some(vec![ep("other.example:7000")]));
         assert_eq!(m.relay_addrs, Some(vec![ep("198.51.100.9:7000")]));
         // Saved and loaded with them.
@@ -1636,29 +2275,497 @@ mod tests {
         let path = netmap_path(&dir.join("s"));
         let seal = seal_for(7, "m1", "n1");
         m.save(&path, &seal).unwrap();
-        assert_eq!(NetmapCache::load(&path, &seal), m);
+        assert_eq!(NetmapCache::load(&path, &seal, &unpinned()), m);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn a_cache_with_a_resolved_relay_list_still_loads() {
-        // Written before #455, when the list was cached resolved (sealed
-        // as #465 writes it).
-        let dir = test_dir("netmap-relays-resolved");
+    fn a_merged_map_from_before_the_map_was_signed_is_not_used() {
+        // Sealed as #465 writes it: merged, so nothing in it can be
+        // verified, even by a node that pinned no key.
+        let dir = test_dir("netmap-legacy-merged");
+        let seal = seal_for(7, "m1", "n1");
+        for json in [
+            &br#"{"rev":9,"peers":{}}"#[..],
+            br#"{"rev":9,"peers":{},"relays":[{"id":"r1","uri":"198.51.100.3:7000"}]}"#,
+        ] {
+            let sealed = seal.seal(json).unwrap();
+            assert_eq!(
+                read_bytes(&dir, &sealed, &seal),
+                Err(NetmapReject::Unverified)
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ── #464: the saved map is verified again under the pinned key ─────
+
+    use crate::ctrl_verify::testkit::{key, sign, signed};
+
+    /// Records `f`, signed for `(m1, n1, nonce)`.
+    fn rec_signed(m: &mut NetmapCache, nonce: &str, f: NetmapFrame) {
+        assert!(m.record(nonce, f));
+    }
+
+    /// Two streams' frames signed by key 1: a snapshot at 4, a delta to 6,
+    /// then (after a reconnect) a presence update at 6.
+    fn signed_map() -> NetmapCache {
+        let mut m = NetmapCache::default();
+        let ids = ("m1", "n1", "s1");
+        // A snapshot answering `since=2` (the node was at 2, and the
+        // controller resent everything): it starts the log on any base.
+        rec_signed(
+            &mut m,
+            "s1",
+            signed(&key(1), ids, 0, 2, d(4, true, &["a"], &[])),
+        );
+        rec_signed(
+            &mut m,
+            "s1",
+            signed(&key(1), ids, 1, 4, d(6, false, &["b"], &["a"])),
+        );
+        let ids = ("m1", "n1", "s2");
+        rec_signed(
+            &mut m,
+            "s2",
+            signed(&key(1), ids, 0, 6, d(6, false, &["c"], &[])),
+        );
+        m
+    }
+
+    /// `m`'s frames sealed as a saved map, with `edit` applied to them
+    /// first (by someone holding the seal key).
+    fn tampered(dir: &Path, m: &NetmapCache, edit: impl FnOnce(&mut Vec<CachedFrame>)) -> Vec<u8> {
+        let mut frames = m.frames.clone();
+        edit(&mut frames);
+        let forged = NetmapCache {
+            frames,
+            ..NetmapCache::default()
+        };
+        let path = dir.join("forged.netmap");
+        forged.save(&path, &seal_for(7, "m1", "n1")).unwrap();
+        std::fs::read(&path).unwrap()
+    }
+
+    fn read_pinned(dir: &Path, bytes: &[u8], pin: u8) -> Result<NetmapCache, NetmapReject> {
+        let path = dir.join("probe.netmap");
+        std::fs::write(&path, bytes).unwrap();
+        let r = NetmapCache::read(&path, &seal_for(7, "m1", "n1"), &pinned(pin));
+        if r.is_err() {
+            let empty = NetmapCache::load(&path, &seal_for(7, "m1", "n1"), &pinned(pin));
+            assert_eq!(
+                empty,
+                NetmapCache::default(),
+                "a rejected map is an empty one"
+            );
+        }
+        r
+    }
+
+    #[test]
+    fn a_saved_map_of_signed_frames_loads_under_the_pinned_key() {
+        let dir = test_dir("netmap-signed");
+        let m = signed_map();
+        assert_eq!(m.rev, 6);
+        assert_eq!(m.peers.keys().collect::<Vec<_>>(), vec!["b", "c"]);
         let path = netmap_path(&dir.join("s"));
         let seal = seal_for(7, "m1", "n1");
-        let json = br#"{"rev":9,"peers":{},"relays":[{"id":"r1","uri":"198.51.100.3:7000"}]}"#;
-        std::fs::write(&path, seal.seal(json).unwrap()).unwrap();
-        let back = NetmapCache::load(&path, &seal);
-        assert_eq!(back.rev, 9);
-        assert_eq!(back.relay_addrs, None);
-        assert_eq!(
-            back.relays,
-            Some(vec![yip_proto::ctrl::RelayEndpoint {
-                id: "r1".into(),
-                uri: "198.51.100.3:7000".into(),
-            }])
+        m.save(&path, &seal).unwrap();
+        assert_eq!(NetmapCache::read(&path, &seal, &pinned(1)), Ok(m.clone()));
+        assert_eq!(NetmapCache::read(&path, &seal, &unpinned()), Ok(m));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn relay(id: &str, uri: &str) -> RelayEndpoint {
+        RelayEndpoint {
+            id: id.into(),
+            uri: uri.into(),
+        }
+    }
+
+    /// A snapshot signed by key 1 carrying `carried`, saved with `saved`
+    /// and `addrs` as the relay list in use and its resolution (by someone
+    /// holding the seal key), then read back under key 1.
+    fn relays_read_back(
+        tag: &str,
+        carried: Option<Vec<RelayEndpoint>>,
+        saved: Option<Vec<RelayEndpoint>>,
+        addrs: Option<Vec<RelayEndpoint>>,
+    ) -> NetmapCache {
+        let dir = test_dir(tag);
+        let mut snap = d(4, true, &["a"], &[]);
+        snap.relays = carried;
+        let mut m = NetmapCache::default();
+        rec_signed(
+            &mut m,
+            "s1",
+            signed(&key(1), ("m1", "n1", "s1"), 0, 2, snap),
         );
+        m.relays = saved;
+        m.relay_addrs = addrs;
+        let path = dir.join("relays.netmap");
+        let seal = seal_for(7, "m1", "n1");
+        m.save(&path, &seal).unwrap();
+        let back = NetmapCache::read(&path, &seal, &pinned(1)).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        back
+    }
+
+    #[test]
+    fn saved_relay_addresses_no_signed_list_vouches_for_are_dropped() {
+        let good = vec![relay("r1", "198.51.100.1:7000")];
+        let made_up = vec![relay("r1", "203.0.113.66:7000")];
+        // Beside a signed list of addresses: they must be that list.
+        let m = relays_read_back(
+            "relays-fabricated",
+            Some(good.clone()),
+            Some(good.clone()),
+            Some(made_up.clone()),
+        );
+        assert_eq!(m.relays, Some(good.clone()));
+        assert_eq!(m.relay_addrs, None);
+        // One more relay than was signed.
+        let mut more = good.clone();
+        more.push(relay("r2", "203.0.113.67:7000"));
+        let m = relays_read_back(
+            "relays-extra",
+            Some(good.clone()),
+            Some(good.clone()),
+            Some(more),
+        );
+        assert_eq!(m.relay_addrs, None);
+        // With no list signed at all.
+        let m = relays_read_back("relays-none-signed", None, None, Some(made_up.clone()));
+        assert_eq!((m.relays, m.relay_addrs), (None, None));
+    }
+
+    #[test]
+    fn a_saved_relay_list_vouches_for_nothing_by_itself() {
+        let made_up = vec![relay("r1", "203.0.113.66:7000")];
+        // The list in use and its addresses agree, but no frame sent them.
+        let m = relays_read_back(
+            "relays-self-vouched",
+            None,
+            Some(made_up.clone()),
+            Some(made_up.clone()),
+        );
+        assert_eq!((m.relays, m.relay_addrs), (None, None));
+        // The frames' own list stands, without addresses.
+        let signed_list = vec![relay("r1", "198.51.100.1:7000")];
+        let m = relays_read_back(
+            "relays-self-vouched-signed",
+            Some(signed_list.clone()),
+            Some(made_up.clone()),
+            Some(made_up),
+        );
+        assert_eq!((m.relays, m.relay_addrs), (Some(signed_list), None));
+    }
+
+    #[test]
+    fn saved_relay_addresses_are_checked_entry_by_entry() {
+        let named = vec![
+            relay("r1", "198.51.100.1:7000"),
+            relay("r2", "relay.example:7000"),
+        ];
+        let read = |tag: &str, addrs: Vec<RelayEndpoint>| {
+            relays_read_back(tag, Some(named.clone()), Some(named.clone()), Some(addrs)).relay_addrs
+        };
+        // The address entry swapped, beside a host that resolved.
+        let swapped = vec![
+            relay("r1", "203.0.113.66:7000"),
+            relay("r2", "198.51.100.9:7000"),
+        ];
+        assert_eq!(read("relays-mixed-swapped", swapped), None);
+        // An extra entry.
+        let extra = vec![
+            relay("r1", "198.51.100.1:7000"),
+            relay("r2", "198.51.100.9:7000"),
+            relay("r3", "203.0.113.66:7000"),
+        ];
+        assert_eq!(read("relays-mixed-extra", extra), None);
+        // One entry short.
+        assert_eq!(
+            read("relays-mixed-short", vec![relay("r1", "198.51.100.1:7000")]),
+            None
+        );
+        // Another id (the addresses of a list from before).
+        let other_id = vec![
+            relay("r1", "198.51.100.1:7000"),
+            relay("r-old", "198.51.100.9:7000"),
+        ];
+        assert_eq!(read("relays-mixed-id", other_id), None);
+        // A host "resolved" to anything but an address.
+        let not_addr = vec![
+            relay("r1", "198.51.100.1:7000"),
+            relay("r2", "elsewhere.example:7000"),
+        ];
+        assert_eq!(read("relays-mixed-not-addr", not_addr), None);
+    }
+
+    #[test]
+    fn addresses_of_another_list_are_not_saved_with_it() {
+        let mut m = NetmapCache::default();
+        let mut snap = d(4, true, &["a"], &[]);
+        snap.relays = Some(vec![relay("r-b", "relay-b.example:7000")]);
+        rec(&mut m, snap);
+        let json = |m: &NetmapCache| {
+            serde_json::from_slice::<serde_json::Value>(&m.to_json().unwrap()).unwrap()
+        };
+        // Still the previous list's addresses (B waits for DNS).
+        m.relay_addrs = Some(vec![relay("r-a", "198.51.100.9:7000")]);
+        assert_eq!(json(&m).get("relay_addrs"), None);
+        // B's own are saved.
+        m.relay_addrs = Some(vec![relay("r-b", "198.51.100.20:7000")]);
+        assert_eq!(
+            json(&m)["relay_addrs"][0]["uri"],
+            serde_json::json!("198.51.100.20:7000")
+        );
+    }
+
+    #[test]
+    fn a_signed_relay_list_keeps_its_resolution() {
+        let good = vec![relay("r1", "198.51.100.1:7000")];
+        let m = relays_read_back(
+            "relays-matching",
+            Some(good.clone()),
+            Some(good.clone()),
+            Some(good.clone()),
+        );
+        assert_eq!((m.relays, m.relay_addrs), (Some(good.clone()), Some(good)));
+        // A list naming a host keeps its resolution: it cannot be checked
+        // without DNS.
+        let named = vec![
+            relay("r1", "198.51.100.1:7000"),
+            relay("r2", "relay.example:7000"),
+        ];
+        let addrs = vec![
+            relay("r1", "198.51.100.1:7000"),
+            relay("r2", "198.51.100.9:7000"),
+        ];
+        let m = relays_read_back(
+            "relays-named",
+            Some(named.clone()),
+            Some(named.clone()),
+            Some(addrs.clone()),
+        );
+        assert_eq!((m.relays, m.relay_addrs), (Some(named), Some(addrs)));
+        // No list in use (every signed one was refused): no addresses.
+        let m = relays_read_back(
+            "relays-refused",
+            Some(vec![relay("r1", "198.51.100.1:7000")]),
+            None,
+            Some(vec![relay("r1", "198.51.100.1:7000")]),
+        );
+        assert_eq!((m.relays, m.relay_addrs), (None, None));
+    }
+
+    #[test]
+    fn a_saved_map_under_another_key_is_refused() {
+        let dir = test_dir("netmap-other-key");
+        let bytes = tampered(&dir, &signed_map(), |_| {});
+        assert_eq!(
+            read_pinned(&dir, &bytes, 2),
+            Err(NetmapReject::Refused(Refusal::BadSignature))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_tampered_saved_map_is_refused() {
+        let dir = test_dir("netmap-tampered");
+        let m = signed_map();
+        // A peer slipped into a signed frame.
+        let bytes = tampered(&dir, &m, |f| {
+            f[1].frame.delta.upsert_peers.push(peer("evil"))
+        });
+        assert_eq!(
+            read_pinned(&dir, &bytes, 1),
+            Err(NetmapReject::Refused(Refusal::BadSignature))
+        );
+        // A frame moved to another stream.
+        let bytes = tampered(&dir, &m, |f| f[2].nonce = "s1".into());
+        assert_eq!(
+            read_pinned(&dir, &bytes, 1),
+            Err(NetmapReject::Refused(Refusal::BadSignature))
+        );
+        // A signature stripped.
+        let bytes = tampered(&dir, &m, |f| f[1].frame.sig = None);
+        assert_eq!(
+            read_pinned(&dir, &bytes, 1),
+            Err(NetmapReject::Refused(Refusal::Unsigned))
+        );
+        // A revoking delta dropped: the next frame no longer follows on.
+        let bytes = tampered(&dir, &m, |f| {
+            f.remove(1);
+        });
+        assert_eq!(
+            read_pinned(&dir, &bytes, 1),
+            Err(NetmapReject::Refused(Refusal::WrongBase {
+                want: 4,
+                got: 6
+            }))
+        );
+        // The snapshot dropped.
+        let bytes = tampered(&dir, &m, |f| {
+            f.remove(0);
+        });
+        assert_eq!(
+            read_pinned(&dir, &bytes, 1),
+            Err(NetmapReject::Refused(Refusal::NoSnapshot))
+        );
+        // Re-signed by another key, the chain intact.
+        let bytes = tampered(&dir, &m, |f| {
+            for cf in f.iter_mut() {
+                let nonce = cf.nonce.clone();
+                sign(&key(2), ("m1", "n1", &nonce), &mut cf.frame);
+            }
+        });
+        assert_eq!(
+            read_pinned(&dir, &bytes, 1),
+            Err(NetmapReject::Refused(Refusal::BadSignature))
+        );
+        // Unpinned nodes do not check, but still need a snapshot first.
+        let bytes = tampered(&dir, &m, |f| {
+            f.remove(0);
+        });
+        let path = dir.join("probe.netmap");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            NetmapCache::read(&path, &seal_for(7, "m1", "n1"), &unpinned()),
+            Err(NetmapReject::Refused(Refusal::NoSnapshot))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_saved_log_restarts_at_each_snapshot_and_is_bounded() {
+        let mut m = NetmapCache::default();
+        assert!(rec(&mut m, d(1, true, &["a"], &[])));
+        for i in 1..MAX_LOG_FRAMES {
+            assert!(rec(&mut m, d(1, false, &["a"], &[])), "{i}");
+        }
+        assert_eq!(m.frames.len(), MAX_LOG_FRAMES);
+        assert!(
+            !rec(&mut m, d(1, false, &["b"], &[])),
+            "full: ask for a snapshot"
+        );
+        assert!(rec(&mut m, d(2, true, &["c"], &[])));
+        assert_eq!(m.frames.len(), 1);
+        assert_eq!(m.peers.keys().collect::<Vec<_>>(), vec!["c"]);
+    }
+
+    #[test]
+    fn with_require_signed_an_unpinned_node_does_not_load_its_saved_map() {
+        let dir = test_dir("netmap-require");
+        let m = sample_map();
+        let path = netmap_path(&dir.join("s"));
+        let seal = seal_for(7, "m1", "n1");
+        m.save(&path, &seal).unwrap();
+        let strict = NetmapTrust {
+            require_signed: true,
+            ..unpinned()
+        };
+        assert_eq!(
+            NetmapCache::read(&path, &seal, &strict),
+            Err(NetmapReject::Refused(Refusal::NoPin))
+        );
+        assert_eq!(NetmapCache::read(&path, &seal, &unpinned()), Ok(m));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_saved_relay_list_no_verified_frame_carried_is_not_used() {
+        let ep = |id: &str, uri: &str| RelayEndpoint {
+            id: id.into(),
+            uri: uri.into(),
+        };
+        let good = vec![ep("r1", "relay.example:7000")];
+        let resolved = vec![ep("r1", "198.51.100.9:7000")];
+        let dir = test_dir("netmap-relays-local");
+        let path = netmap_path(&dir.join("s"));
+        let seal = seal_for(7, "m1", "n1");
+        let read = |m: &NetmapCache| {
+            m.save(&path, &seal).unwrap();
+            NetmapCache::read(&path, &seal, &unpinned()).unwrap()
+        };
+        let mut snap = d(4, true, &["a"], &[]);
+        snap.relays = Some(good.clone());
+        let mut m = NetmapCache::default();
+        rec(&mut m, snap);
+        rec(&mut m, d(5, false, &["b"], &[]));
+        m.relay_addrs = Some(resolved.clone());
+
+        // A list a frame carried is used (the last good one after a
+        // refusal), with its resolution.
+        let back = read(&m);
+        assert_eq!(back.relays, Some(good.clone()));
+        assert_eq!(back.relay_addrs, Some(resolved.clone()));
+        // The resolved list in use vouches for nothing by itself (a
+        // hostname list refused once resolved is dropped for it until a
+        // restart): the frames' own list is used, resolved afresh.
+        m.relays = Some(resolved.clone());
+        let back = read(&m);
+        assert_eq!(back.relays, Some(good.clone()));
+        assert_eq!(back.relay_addrs, None);
+        // A list no frame carried (written by whoever holds the seal key)
+        // is not used either.
+        m.relays = Some(vec![ep("evil", "203.0.113.66:7000")]);
+        assert_eq!(read(&m).relays, Some(good.clone()));
+        // No list is fine.
+        m.relays = None;
+        assert_eq!(read(&m).relays, None);
+
+        // A log with no frames vouches for no list at all.
+        let empty = NetmapCache {
+            relays: Some(resolved.clone()),
+            relay_addrs: Some(resolved.clone()),
+            ..NetmapCache::default()
+        };
+        assert_eq!(read(&empty).relays, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn with_require_signed_and_no_pin_even_an_empty_saved_map_is_refused() {
+        let dir = test_dir("netmap-require-empty");
+        let path = netmap_path(&dir.join("s"));
+        let seal = seal_for(7, "m1", "n1");
+        NetmapCache::default().save(&path, &seal).unwrap();
+        let strict = NetmapTrust {
+            require_signed: true,
+            ..unpinned()
+        };
+        assert_eq!(
+            NetmapCache::read(&path, &seal, &strict),
+            Err(NetmapReject::Refused(Refusal::NoPin))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_saved_log_is_bounded_in_bytes_too() {
+        let one = |m: &NetmapCache| {
+            let mut n = ByteCount(0);
+            serde_json::to_writer(&mut n, &m.frames[0]).unwrap();
+            n.0
+        };
+        let mut m = NetmapCache::default();
+        rec(&mut m, d(1, true, &["a"], &[]));
+        assert_eq!(m.log_bytes, one(&m));
+        // A peer list that fills the cap at once.
+        let mut big = d(2, false, &["b"], &[]);
+        big.upsert_peers[0].routes_v4 = vec!["10.0.0.0/8".into(); MAX_LOG_BYTES / 12];
+        assert!(!rec(&mut m, big), "past the byte cap: ask for a snapshot");
+        assert!(m.log_bytes > MAX_LOG_BYTES);
+        // A snapshot starts the count again; the saved log counts the same.
+        assert!(rec(&mut m, d(3, true, &["c"], &[])));
+        assert_eq!(m.log_bytes, one(&m));
+        let dir = test_dir("netmap-bytes");
+        let path = netmap_path(&dir.join("s"));
+        let seal = seal_for(7, "m1", "n1");
+        rec(&mut m, d(4, false, &["d"], &[]));
+        m.save(&path, &seal).unwrap();
+        assert_eq!(NetmapCache::read(&path, &seal, &unpinned()), Ok(m));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,4 +1,5 @@
-//! End-to-end `yipd` <-> `yip-ctrl` resumable sync & controller-kill resilience test (#370).
+//! End-to-end `yipd` <-> `yip-ctrl` resumable sync & controller-kill resilience test (#370),
+//! with the map signed by the controller and checked by the node (#464).
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -8,13 +9,21 @@ use ed25519_dalek::SigningKey;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use yip_ctrl::http::{serve_http, CtrlServerState};
+use yip_ctrl::netmap_sign::NetmapSigner;
 use yip_ctrl::presence::PresenceHub;
 use yip_ctrl::relay_hub::RelayHub;
 use yip_ctrl::store::StoreHandle;
 use yip_proto::ctrl::{CreateMeshRequest, CreateTicketRequest};
 use yipd::ctrl_client::{
-    enroll_with_controller, Advertise, CtrlOptions, CtrlSyncClient, EnrollParams,
+    enroll_with_controller, Advertise, CtrlOptions, CtrlSyncClient, EnrollParams, NetmapPin,
 };
+
+/// The controller's network map key; it survives the restart.
+fn netmap_key() -> Option<Arc<NetmapSigner>> {
+    Some(Arc::new(
+        NetmapSigner::new(SigningKey::from_bytes(&[0x4e; 32]), None).unwrap(),
+    ))
+}
 use yipd::mode::TunnelMode;
 use yipd::peer_manager::PeerManager;
 
@@ -41,6 +50,7 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
             enroll_limiter: Arc::new(yip_ctrl::http::EnrollLimiter::new(u32::MAX)),
             trusted_proxies: Default::default(),
             relay_key: None,
+            netmap_key: netmap_key(),
             relay_hub: store.relay_hub().clone(),
             relay_nudge: Default::default(),
             relay_poll_hold: yip_ctrl::relay_http::RELAY_LONG_POLL_TIMEOUT,
@@ -130,20 +140,55 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
     let lease = enr_a.ipv4.as_deref().expect("A has an IPv4 lease");
     let (ip, pfx) = lease.split_once('/').unwrap();
     pm_a.set_local_ipv4(Some((ip.parse().unwrap(), pfx.parse().unwrap())));
-    let sync_client = CtrlSyncClient::start(
-        &ctrl_url,
-        &CtrlOptions::default(),
-        mesh.mesh_id.clone(),
-        enr_a.node_id.clone(),
-        sk_a,
-        Advertise {
-            endpoint: Some("127.0.0.1:41001".into()),
-            listen_port: None,
-            listen_addr: None,
-        },
-        None,
-    )
-    .expect("start sync");
+    // A pins the key its enrolment named, and checks every frame with it.
+    let pinned: [u8; 32] = yipd::ctrl_client::decode_hex(enr_a.netmap_pubkey.as_deref().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        pinned,
+        SigningKey::from_bytes(&[0x4e; 32])
+            .verifying_key()
+            .to_bytes()
+    );
+    let start = |pin: [u8; 32], sk: SigningKey| {
+        CtrlSyncClient::start(
+            &ctrl_url,
+            &CtrlOptions::default(),
+            mesh.mesh_id.clone(),
+            enr_a.node_id.clone(),
+            sk,
+            Advertise {
+                endpoint: Some("127.0.0.1:41001".into()),
+                listen_port: None,
+                listen_addr: None,
+            },
+            None,
+            NetmapPin {
+                key: Some(pin),
+                state: None,
+                require: false,
+            },
+        )
+        .expect("start sync")
+    };
+
+    // Pinned to any other key, A refuses every frame and learns nothing.
+    let mut wrong = start(
+        SigningKey::from_bytes(&[0x4f; 32])
+            .verifying_key()
+            .to_bytes(),
+        sk_a.clone(),
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        wrong.poll_deltas().is_empty(),
+        "a map under another key is refused"
+    );
+    assert_eq!(wrong.last_rev(), 0);
+    drop(wrong);
+
+    let sync_client = start(pinned, sk_a);
     pm_a.set_ctrl_sync(Some(sync_client));
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -178,6 +223,7 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
             enroll_limiter: Arc::new(yip_ctrl::http::EnrollLimiter::new(u32::MAX)),
             trusted_proxies: Default::default(),
             relay_key: None,
+            netmap_key: netmap_key(),
             relay_hub: store.relay_hub().clone(),
             relay_nudge: Default::default(),
             relay_poll_hold: yip_ctrl::relay_http::RELAY_LONG_POLL_TIMEOUT,

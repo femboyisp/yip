@@ -7617,6 +7617,8 @@ fn reload_with_controller_state(explicit_state: bool) {
             sign_private: hex(&sign.to_bytes()),
             ipv4: None,
             ca_addr: Some(ca_addr.into()),
+            ctrl_public: None,
+            ctrl_rotated_from: None,
         },
     )
     .unwrap();

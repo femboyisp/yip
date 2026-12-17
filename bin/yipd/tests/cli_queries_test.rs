@@ -260,6 +260,7 @@ fn full(cmd: &str) -> Option<ControlResponse> {
                     last_answer_ms_ago: None,
                 },
             ],
+            netmap_key: Some("ab".repeat(32)),
         },
         "list_peers" => ControlResponse::ListPeers {
             ok: true,
@@ -562,6 +563,7 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             spsc_queue_drops: 0,
             mesh_ipv4: None,
             relays: vec![],
+            netmap_key: None,
         },
         "list_peers" => ControlResponse::ListPeers {
             ok: true,
@@ -745,6 +747,7 @@ fn status() {
              \x20 Uptime:     1h 2m 5s\n\
              \x20 Peers:      3 configured\n\
              \x20 Relays:     relay.example:7000 (up), tls://relay2.example:443 (down)\n\
+             \x20 Netmap:     \x1b[32mverified\x1b[0m (key abababababababababababababababababababababababababababababababab)\n\
              \x20 Ring Drops: \x1b[31m7\x1b[0m\n",
             stderr: "",
         },

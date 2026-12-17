@@ -7,17 +7,23 @@
 //! If `yip-ctrl` is unreachable or killed, existing tunnels keep running
 //! undisturbed and the sync thread reconnects with `?since=<last_rev>` using
 //! bounded exponential backoff (1 s -> 30 s).
+//!
+//! Every frame is checked against the controller's pinned key before it is
+//! acted on (#464, [`crate::ctrl_verify`]); a frame that fails is logged,
+//! the stream dropped, and the node keeps its current map.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use yip_proto::ctrl::{
     ctrl_request_signing_bytes, format_yip_sig_header, CtrlEnrollRequest, CtrlEnrollResponse,
-    CtrlHeartbeat, CtrlUploadCertRequest, NetmapDelta,
+    CtrlHeartbeat, CtrlUploadCertRequest, NetmapDelta, NetmapFrame,
 };
+
+use crate::ctrl_verify::NetmapTrust;
 
 const MIN_RECONNECT_MS: u64 = 1_000;
 const MAX_RECONNECT_MS: u64 = 30_000;
@@ -39,18 +45,27 @@ fn now_unix() -> u64 {
         .as_secs()
 }
 
-fn random_nonce_hex() -> String {
-    let mut buf = [0u8; 8];
-    let _ = getrandom::fill(&mut buf);
-    crate::config::hex_encode(&buf)
+/// 128 random bits as hex: a request nonce. A sync stream's frames are
+/// signed for it (#464), so it must never repeat: no randomness, no request.
+fn random_nonce_hex() -> Result<String, String> {
+    let mut buf = [0u8; 16];
+    getrandom::fill(&mut buf).map_err(|e| format!("os rng: {e}"))?;
+    Ok(crate::config::hex_encode(&buf))
 }
 
-fn sign_auth(node_id: &str, sk: &SigningKey, method: &str, target: &str, body: &[u8]) -> String {
+/// The `Authorization` header for a request, and its nonce.
+fn sign_auth(
+    node_id: &str,
+    sk: &SigningKey,
+    method: &str,
+    target: &str,
+    body: &[u8],
+) -> Result<(String, String), String> {
     let ts = now_unix();
-    let nonce = random_nonce_hex();
+    let nonce = random_nonce_hex()?;
     let msg = ctrl_request_signing_bytes(method, target, ts, &nonce, body);
     let sig = sk.sign(&msg).to_bytes();
-    format_yip_sig_header(node_id, ts, &nonce, &sig)
+    Ok((format_yip_sig_header(node_id, ts, &nonce, &sig), nonce))
 }
 
 fn http_request(
@@ -163,7 +178,9 @@ fn send_heartbeat(
         listen_port: advertise.listen_port,
     })
     .unwrap_or_default();
-    let hb_auth = sign_auth(node_id, sign_key, "POST", &hb_full, &hb_body);
+    let Ok((hb_auth, _)) = sign_auth(node_id, sign_key, "POST", &hb_full, &hb_body) else {
+        return;
+    };
     let _ = http_request(ep, "POST", &hb_path, Some(&hb_auth), &hb_body);
 }
 
@@ -275,7 +292,7 @@ fn upload_cert(
     .map_err(|e| e.to_string())?;
     let path = format!("/v1/meshes/{mesh_id}/cert");
     let full_target = format!("{}{}", ep.base_path, path);
-    let auth = sign_auth(node_id, sign_key, "POST", &full_target, &upload_body);
+    let (auth, _) = sign_auth(node_id, sign_key, "POST", &full_target, &upload_body)?;
     let (ust, uresp) = http_request(ep, "POST", &path, Some(&auth), &upload_body)?;
     if ust != 200 {
         return Err(format!(
@@ -327,13 +344,33 @@ pub fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
+/// The controller key a node checks its map with (#464), and the enrolment
+/// to save a new one in after a key rotation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NetmapPin {
+    /// `None`: the map is not verified (an enrolment from before #464).
+    pub key: Option<[u8; 32]>,
+    /// The enrolment state file (`control_state`).
+    pub state: Option<std::path::PathBuf>,
+    /// With no `key`, refuse the map rather than take it unverified
+    /// (`control_require_signed_map=`).
+    pub require: bool,
+}
+
 /// Handle to the background resumable sync thread (`yipd-ctrl-sync`).
 pub struct CtrlSyncClient {
     rx: mpsc::Receiver<NetmapDelta>,
     last_rev: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     controller: Arc<std::sync::Mutex<Vec<std::net::SocketAddr>>>,
+    /// The key frames are verified against now (it moves on a rotation).
+    pin: SharedPin,
+    /// `control_require_signed_map`: with no pin, the map is refused.
+    require: bool,
 }
+
+/// The pinned key, as the sync thread holds it (#464).
+type SharedPin = Arc<std::sync::Mutex<Option<[u8; 32]>>>;
 
 impl std::fmt::Debug for CtrlSyncClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -351,6 +388,7 @@ impl Drop for CtrlSyncClient {
 
 impl CtrlSyncClient {
     /// Spawns the unpinned background sync thread resuming from `initial_rev`.
+    #[expect(clippy::too_many_arguments)]
     pub fn start(
         control_url: &str,
         opts: &CtrlOptions,
@@ -359,6 +397,7 @@ impl CtrlSyncClient {
         sign_key: SigningKey,
         advertise: Advertise,
         cache_file: Option<crate::ctrl_state::NetmapFile>,
+        pin: NetmapPin,
     ) -> Result<Self, String> {
         Self::start_with(
             control_url,
@@ -368,6 +407,7 @@ impl CtrlSyncClient {
             sign_key,
             advertise,
             cache_file,
+            pin,
             system_resolver(),
         )
     }
@@ -383,16 +423,30 @@ impl CtrlSyncClient {
         sign_key: SigningKey,
         advertise: Advertise,
         cache_file: Option<crate::ctrl_state::NetmapFile>,
+        pin: NetmapPin,
         resolve: Resolver,
     ) -> Result<Self, String> {
         let ep = parse_ctrl_url(control_url, opts)?;
         let controller = ep.resolved_handle();
+        let trust = NetmapTrust {
+            mesh_id: mesh_id.clone(),
+            node_id: node_id.clone(),
+            pin: pin
+                .key
+                .map(|k| VerifyingKey::from_bytes(&k))
+                .transpose()
+                .map_err(|_| {
+                    "the controller's network map key is not an Ed25519 key".to_string()
+                })?,
+            require_signed: pin.require,
+        };
         let (tx, rx) = mpsc::channel();
         // Start from the saved map: peers are up before (or without) the
-        // controller, and the stream resumes after its revision.
+        // controller, and the stream resumes after its revision. Its frames
+        // are verified again under the pinned key (#464).
         let cache = cache_file
             .as_ref()
-            .map(|f| crate::ctrl_state::NetmapCache::load(&f.path, &f.seal))
+            .map(|f| crate::ctrl_state::NetmapCache::load(&f.path, &f.seal, &trust))
             .unwrap_or_default();
         if !cache.peers.is_empty() || cache.relays.is_some() {
             // The relay list as last resolved, with no DNS lookup here
@@ -407,6 +461,9 @@ impl CtrlSyncClient {
         }
         let last_rev = Arc::new(AtomicU64::new(cache.rev));
         let stop = Arc::new(AtomicBool::new(false));
+        let shown: SharedPin = Arc::new(std::sync::Mutex::new(pin.key));
+        let pin_require = pin.require;
+        let shown_bg = Arc::clone(&shown);
         let rev_bg = Arc::clone(&last_rev);
         let stop_bg = Arc::clone(&stop);
 
@@ -416,8 +473,14 @@ impl CtrlSyncClient {
                 let _ = yip_io::unpin_current_thread();
                 let own = advertise.own_addr();
                 let mut saver = CacheSaver::new(cache_file, cache, resolve, own);
+                let mut sync = SyncState {
+                    trust,
+                    state: pin.state,
+                    resync: false,
+                    shown: shown_bg,
+                };
                 sync_loop(
-                    ep, mesh_id, node_id, sign_key, advertise, rev_bg, stop_bg, tx, &mut saver,
+                    ep, node_id, sign_key, advertise, rev_bg, stop_bg, tx, &mut saver, &mut sync,
                 );
                 saver.flush();
             })
@@ -428,7 +491,22 @@ impl CtrlSyncClient {
             last_rev,
             stop,
             controller,
+            pin: shown,
+            require: pin_require,
         })
+    }
+
+    /// The controller key the map is verified against (#464): pinned at
+    /// enrolment or by `control_public=`, moved by a rotation. `None`: the
+    /// map is not verified (an enrolment from before #464).
+    pub fn netmap_key(&self) -> Option<[u8; 32]> {
+        *self.pin.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `control_require_signed_map`: with no [`Self::netmap_key`], the
+    /// controller's map is refused rather than taken unverified.
+    pub fn requires_signed_map(&self) -> bool {
+        self.require
     }
 
     /// The controller's addresses as last resolved (empty before the first
@@ -507,15 +585,30 @@ impl CacheSaver {
         }
     }
 
-    /// Readies one delta from the controller: caches it with its relay
-    /// list as sent (hostnames) and that list's resolved copy, and returns
-    /// it with the resolved list for the event loop ([`vet_relays_with`]).
-    fn take(&mut self, mut d: NetmapDelta) -> NetmapDelta {
+    /// Readies one verified frame from the stream opened with `nonce`:
+    /// caches it as received (its relay list as sent, hostnames and all),
+    /// with that list's resolved copy, and returns its delta with the
+    /// resolved list for the event loop ([`vet_relays_with`]). `false`: the
+    /// saved log is full; ask for a fresh snapshot.
+    fn take_frame(&mut self, nonce: &str, frame: NetmapFrame) -> (NetmapDelta, bool) {
+        let mut d = frame.delta.clone();
         let local_ips = crate::relay_set::own_ips(self.own, self.local_ips);
         let resolved = vet_relays_with(&mut d, &*self.resolve, self.own, &local_ips);
-        self.note_with_addrs_at(&d, resolved.clone(), std::time::Instant::now());
+        let fits = self.note_frame_at(
+            nonce,
+            frame,
+            d.relays.is_some(),
+            resolved.clone(),
+            std::time::Instant::now(),
+        );
         d.relays = resolved;
-        d
+        (d, fits)
+    }
+
+    /// [`Self::take_frame`] for an unsigned delta.
+    #[cfg(test)]
+    fn take(&mut self, d: NetmapDelta) -> NetmapDelta {
+        self.take_frame("", unsigned(d)).0
     }
 
     /// Resolves the cached relay hostnames again, at most once per
@@ -533,13 +626,7 @@ impl CacheSaver {
             return None;
         }
         let list = self.cache.relays.clone()?;
-        let names_a_host = list.iter().any(|e| {
-            matches!(
-                crate::config::parse_rendezvous(&e.uri),
-                Ok(crate::config::Rendezvous::HostUdp { .. })
-            )
-        });
-        if !names_a_host {
+        if !list.iter().any(|e| crate::ctrl_state::names_a_host(&e.uri)) {
             return None;
         }
         self.last_resolve = Some(now);
@@ -549,7 +636,9 @@ impl CacheSaver {
             if d.relays.is_none() {
                 // Refused once resolved (it names this node, or a relay
                 // twice): drop it for the relays in use, so it is neither
-                // resolved nor warned about again.
+                // resolved nor warned about again while yipd runs (a
+                // restart, which trusts only a list a frame carried, goes
+                // back to the frames' list).
                 self.cache.relays = self.cache.relay_addrs.clone();
                 self.dirty = true;
             }
@@ -571,29 +660,40 @@ impl CacheSaver {
         }
     }
 
+    #[cfg(test)]
     fn note(&mut self, d: &NetmapDelta) {
         self.note_at(d, std::time::Instant::now());
     }
 
+    #[cfg(test)]
     fn note_at(&mut self, d: &NetmapDelta, now: std::time::Instant) {
-        self.note_with_addrs_at(d, None, now);
+        self.note_frame_at("", unsigned(d.clone()), true, None, now);
     }
 
-    /// Merges `d` into the map; `addrs`: the resolved copy of its relay
-    /// list, `None` if it has none yet (a list waiting for DNS), in which
-    /// case the addresses in use stay recorded. Without a `control_state`
-    /// path the map is kept in memory only (its relay names are still
-    /// resolved again from it) and never written.
-    fn note_with_addrs_at(
+    /// Records `frame` in the map; `keep_relays`: take its relay list
+    /// (`false`: the list was refused, and the map keeps its last good
+    /// one); `addrs`: the resolved copy of the list, `None` if it has none
+    /// yet (a list waiting for DNS), in which case the addresses in use
+    /// stay recorded. Without a `control_state` path the map is kept in
+    /// memory only (its relay names are still resolved again from it) and
+    /// never written. Returns [`crate::ctrl_state::NetmapCache::record`]'s
+    /// answer.
+    fn note_frame_at(
         &mut self,
-        d: &NetmapDelta,
+        nonce: &str,
+        frame: NetmapFrame,
+        keep_relays: bool,
         addrs: Option<Vec<yip_proto::ctrl::RelayEndpoint>>,
         now: std::time::Instant,
-    ) {
-        if d.keepalive {
-            return;
+    ) -> bool {
+        if frame.delta.keepalive {
+            return true;
         }
-        self.cache.merge(d);
+        let before = self.cache.relays.clone();
+        let fits = self.cache.record(nonce, frame);
+        if !keep_relays {
+            self.cache.relays = before;
+        }
         if addrs.is_some() {
             self.cache.relay_addrs = addrs;
         }
@@ -604,6 +704,7 @@ impl CacheSaver {
         {
             self.flush_at(now);
         }
+        fits
     }
 
     fn flush(&mut self) {
@@ -627,10 +728,82 @@ impl CacheSaver {
     }
 }
 
+#[cfg(test)]
+use crate::ctrl_verify::testkit::unsigned;
+
+/// The line an unpinned node logs on each connection, taking the map
+/// unverified; `None` when frames are verified, or refused for want of a
+/// pin (`control_require_signed_map=true`, which says so itself).
+fn unverified_warning(trust: &NetmapTrust) -> Option<&'static str> {
+    (trust.pin.is_none() && !trust.require_signed).then_some(
+        "yipd: warning: the controller's network map is not verified: this enrolment \
+         pinned no controller key; set control_public= to the key yip-ctrl serve prints at \
+         startup (`netmap signing key: <hex>`). From 0.4.0 an unverified map is refused by \
+         default (control_require_signed_map=true)",
+    )
+}
+
+/// What the sync thread checks frames against, and what it learnt.
+struct SyncState {
+    trust: NetmapTrust,
+    /// The enrolment, to save a rotated key in.
+    state: Option<std::path::PathBuf>,
+    /// Ask for a full snapshot (`since=0`) next: after a key rotation (the
+    /// saved frames are the old key's) or when the saved log is full.
+    resync: bool,
+    /// The pinned key, for status ([`CtrlSyncClient::netmap_key`]).
+    shown: SharedPin,
+}
+
+impl SyncState {
+    /// Pins `key`, which the pinned key handed over to, and saves it in
+    /// the enrolment (a failure to save is logged; the node pins it again
+    /// from the controller's next stream).
+    fn repin(&mut self, key: VerifyingKey) {
+        let hex = crate::config::hex_encode(key.as_bytes());
+        let from = self
+            .trust
+            .pin
+            .replace(key)
+            .map(|k| crate::config::hex_encode(k.as_bytes()));
+        *self.shown.lock().unwrap_or_else(|e| e.into_inner()) = Some(key.to_bytes());
+        eprintln!(
+            "yipd: the controller moved its network map key to {hex}; pinned \
+             (update control_public= if it is set)"
+        );
+        let Some(path) = &self.state else {
+            eprintln!(
+                "yipd: warning: no control_state to save the new key in; pinned until restart"
+            );
+            return;
+        };
+        let saved = crate::ctrl_state::load_identity(path).and_then(|id| match id {
+            Some(mut id) => {
+                id.ctrl_public = Some(hex);
+                id.ctrl_rotated_from = from;
+                crate::ctrl_state::save_identity(path, &id)
+            }
+            None => {
+                eprintln!(
+                    "yipd: warning: {} holds no enrolment to save the new key in; pinned \
+                     until restart",
+                    path.display()
+                );
+                Ok(())
+            }
+        });
+        if let Err(e) = saved {
+            eprintln!(
+                "yipd: warning: saving the controller's new key in {}: {e}",
+                path.display()
+            );
+        }
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 fn sync_loop(
     ep: CtrlEndpoint,
-    mesh_id: String,
     node_id: String,
     sign_key: SigningKey,
     advertise: Advertise,
@@ -638,8 +811,10 @@ fn sync_loop(
     stop: Arc<AtomicBool>,
     tx: mpsc::Sender<NetmapDelta>,
     saver: &mut CacheSaver,
+    sync: &mut SyncState,
 ) {
     let mut backoff_ms = MIN_RECONNECT_MS;
+    let mesh_id = sync.trust.mesh_id.clone();
     while !stop.load(Ordering::Relaxed) {
         // The relay hostnames, again (due at once on the first pass): this
         // runs while the controller is unreachable, too.
@@ -647,9 +822,13 @@ fn sync_loop(
         // Best-effort heartbeat before opening the sync stream.
         send_heartbeat(&ep, &mesh_id, &node_id, &sign_key, &advertise);
 
-        let since = last_rev.load(Ordering::Relaxed);
+        let since = if sync.resync {
+            0
+        } else {
+            last_rev.load(Ordering::Relaxed)
+        };
         match stream_sync_once(
-            &ep, &mesh_id, &node_id, &sign_key, &advertise, since, &last_rev, &stop, &tx, saver,
+            &ep, &node_id, &sign_key, &advertise, since, &last_rev, &stop, &tx, saver, sync,
         ) {
             // The server ended the stream cleanly: reconnect after the
             // minimum wait, never in a tight loop.
@@ -705,7 +884,7 @@ fn next_rev(current: u64, delta: &NetmapDelta) -> u64 {
 
 /// Reads HTTP/1.1 chunked NDJSON frames from `reader`, buffering across chunk
 /// boundaries so reverse proxies that split or coalesce chunks never break JSON
-/// decoding. Calls `on_delta` for each decoded [`NetmapDelta`]; returning
+/// decoding. Calls `on_delta` for each decoded [`NetmapFrame`]; returning
 /// `Ok(false)` from `on_delta` stops reading cleanly.
 fn read_chunked_ndjson<R: BufRead, F>(
     reader: &mut R,
@@ -713,7 +892,7 @@ fn read_chunked_ndjson<R: BufRead, F>(
     mut on_delta: F,
 ) -> Result<(), String>
 where
-    F: FnMut(NetmapDelta) -> bool,
+    F: FnMut(NetmapFrame) -> bool,
 {
     let mut line_buf: Vec<u8> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
@@ -733,7 +912,7 @@ where
             .map_err(|e| format!("invalid chunk size '{size_str}': {e}"))?;
         if chunk_len == 0 {
             if line_buf.iter().any(|b| !b.is_ascii_whitespace()) {
-                let delta: NetmapDelta = serde_json::from_slice(&line_buf)
+                let delta: NetmapFrame = serde_json::from_slice(&line_buf)
                     .map_err(|e| format!("decode trailing NetmapDelta: {e}"))?;
                 let _ = on_delta(delta);
             }
@@ -764,7 +943,7 @@ where
             if !line.iter().any(|b| !b.is_ascii_whitespace()) {
                 continue;
             }
-            let delta: NetmapDelta =
+            let delta: NetmapFrame =
                 serde_json::from_slice(&line).map_err(|e| format!("decode NetmapDelta: {e}"))?;
             if !on_delta(delta) {
                 return Ok(());
@@ -777,7 +956,6 @@ where
 #[expect(clippy::too_many_arguments)]
 fn stream_sync_once(
     ep: &CtrlEndpoint,
-    mesh_id: &str,
     node_id: &str,
     sign_key: &SigningKey,
     advertise: &Advertise,
@@ -786,12 +964,14 @@ fn stream_sync_once(
     stop: &Arc<AtomicBool>,
     tx: &mpsc::Sender<NetmapDelta>,
     saver: &mut CacheSaver,
+    sync: &mut SyncState,
 ) -> Result<(), String> {
-    let mut stream = ep.connect(HTTP_TIMEOUT)?;
-
+    let mesh_id = sync.trust.mesh_id.clone();
     let path = format!("/v1/meshes/{mesh_id}/sync?since={since_rev}");
     let full_target = format!("{}{}", ep.base_path, path);
-    let auth = sign_auth(node_id, sign_key, "GET", &full_target, b"");
+    // The controller signs this stream's frames for this nonce (#464).
+    let (auth, nonce) = sign_auth(node_id, sign_key, "GET", &full_target, b"")?;
+    let mut stream = ep.connect(HTTP_TIMEOUT)?;
     let req = format!(
         "GET {full_target} HTTP/1.1\r\n\
          Host: {}\r\n\
@@ -816,23 +996,59 @@ fn stream_sync_once(
         return Err("sync response is not chunked".into());
     }
 
-    // Read HTTP/1.1 chunked NDJSON frames until EOF or stop.
-    read_chunked_ndjson(&mut reader, stop, |delta| {
-        last_rev.store(
-            next_rev(last_rev.load(Ordering::Relaxed), &delta),
-            Ordering::Relaxed,
-        );
-        if delta.keepalive {
+    if let Some(warning) = unverified_warning(&sync.trust) {
+        eprintln!("{warning}");
+    }
+
+    // Read HTTP/1.1 chunked NDJSON frames until EOF or stop. Each is
+    // checked before anything is done with it, the revision included.
+    let mut seq = 0u64;
+    let mut rev = since_rev;
+    let mut refused = None;
+    read_chunked_ndjson(&mut reader, stop, |frame| {
+        let rotated = match sync.trust.check(&nonce, seq, rev, &frame) {
+            Ok(r) => r,
+            Err(why) => {
+                refused = Some(why);
+                return false;
+            }
+        };
+        seq += 1;
+        rev = next_rev(rev, &frame.delta);
+        last_rev.store(rev, Ordering::Relaxed);
+        if frame.delta.full_snapshot {
+            sync.resync = false;
+        }
+        if let Some(key) = rotated {
+            sync.repin(key);
+            // The saved frames are the old key's: start them again, unless
+            // this frame is a snapshot, which does.
+            sync.resync = !frame.delta.full_snapshot;
+        }
+        if frame.delta.keepalive {
             // Refresh controller presence lease on every 25 s server keepalive
             // (well inside the 90 s presence TTL).
-            send_heartbeat(ep, mesh_id, node_id, sign_key, advertise);
+            send_heartbeat(ep, &mesh_id, node_id, sign_key, advertise);
             saver.refresh_relays(tx);
             saver.flush();
-            return true;
+            return !sync.resync;
         }
-        // Cache the list as sent (hostnames), use it resolved.
-        tx.send(saver.take(delta)).is_ok()
-    })
+        // Cache the frame as sent (relay hostnames), use it resolved.
+        let (delta, fits) = saver.take_frame(&nonce, frame);
+        if !fits {
+            sync.resync = true;
+        }
+        tx.send(delta).is_ok() && !sync.resync
+    })?;
+    match refused {
+        Some(why) => {
+            eprintln!(
+                "yipd: refusing the controller's network map: {why}; keeping the current map"
+            );
+            Err(format!("refused a frame: {why}"))
+        }
+        None => Ok(()),
+    }
 }
 
 /// Readies `delta`'s relay list (#386) here on the sync thread, before it is
@@ -941,8 +1157,8 @@ mod tests {
         let mut cursor = std::io::Cursor::new(wire.to_vec());
         let stop = AtomicBool::new(false);
         let mut got = Vec::new();
-        read_chunked_ndjson(&mut cursor, &stop, |d| {
-            got.push(d);
+        read_chunked_ndjson(&mut cursor, &stop, |f| {
+            got.push(f.delta);
             true
         })
         .map(|()| got)
@@ -1091,7 +1307,7 @@ mod tests {
         ))
         .unwrap();
         d.upsert_peers.push(peer);
-        cache.merge(&d);
+        cache.record("x", unsigned(d));
         let seal = || crate::ctrl_state::NetmapSeal::new(&[2; 32], "m", "n");
         cache.save(&path, &seal()).unwrap();
 
@@ -1106,6 +1322,7 @@ mod tests {
                 path: path.clone(),
                 seal: seal(),
             }),
+            NetmapPin::default(),
         )
         .unwrap();
         assert_eq!(client.last_rev(), 41, "resumes after the saved revision");
@@ -1123,9 +1340,9 @@ mod tests {
     fn the_clock_and_nonces_are_real() {
         let now = now_unix();
         assert!(now > 1_700_000_000, "{now}");
-        let a = random_nonce_hex();
-        let b = random_nonce_hex();
-        assert_eq!(a.len(), 16);
+        let a = random_nonce_hex().unwrap();
+        let b = random_nonce_hex().unwrap();
+        assert_eq!(a.len(), 32, "128 bits");
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()), "{a}");
         assert_ne!(a, b);
     }
@@ -1182,6 +1399,16 @@ mod tests {
 
     fn endpoint(url: &str) -> CtrlEndpoint {
         parse_ctrl_url(url, &CtrlOptions::default()).unwrap()
+    }
+
+    /// A node that pinned no key, in mesh `m` as node `n`.
+    fn unpinned() -> NetmapTrust {
+        NetmapTrust {
+            mesh_id: "m".into(),
+            node_id: "n".into(),
+            pin: None,
+            require_signed: false,
+        }
     }
 
     fn delta(rev: u64, full: bool) -> NetmapDelta {
@@ -1363,7 +1590,7 @@ mod tests {
         saver.note_at(&delta(1, true), t0);
         let saved = |p: &std::path::Path| {
             let f = file(p);
-            crate::ctrl_state::NetmapCache::load(&f.path, &f.seal).rev
+            crate::ctrl_state::NetmapCache::load(&f.path, &f.seal, &unpinned()).rev
         };
         assert_eq!(saved(&path), 1, "the first change is saved at once");
         saver.note_at(&delta(2, false), t0 + ms(999));
@@ -1401,6 +1628,7 @@ mod tests {
             SigningKey::from_bytes(&[5; 32]),
             Advertise::default(),
             None,
+            NetmapPin::default(),
         )
         .unwrap();
         assert_eq!(format!("{client:?}"), "CtrlSyncClient { last_rev: 0 }");
@@ -1439,8 +1667,8 @@ mod tests {
         let wire = format!("{:x}\r\n{body}\r\n0\r\n\r\n", body.len());
         let mut cursor = std::io::Cursor::new(wire.into_bytes());
         let mut got = Vec::new();
-        read_chunked_ndjson(&mut cursor, &AtomicBool::new(false), |d| {
-            got.push(d.rev);
+        read_chunked_ndjson(&mut cursor, &AtomicBool::new(false), |f| {
+            got.push(f.delta.rev);
             false
         })
         .unwrap();
@@ -1517,8 +1745,8 @@ mod tests {
         let mut cursor = std::io::Cursor::new(wire.into_bytes());
         let stop = AtomicBool::new(false);
         let mut got = Vec::new();
-        read_chunked_ndjson(&mut cursor, &stop, |d| {
-            got.push(d);
+        read_chunked_ndjson(&mut cursor, &stop, |f| {
+            got.push(f.delta);
             true
         })
         .unwrap();
@@ -1610,7 +1838,7 @@ mod tests {
         let mut cache = crate::ctrl_state::NetmapCache::default();
         let mut d = delta(1, true);
         d.relays = Some(vec![rep("r-a", "relay.example:7000")]);
-        cache.merge(&d);
+        cache.record("x", unsigned(d));
         cache.relay_addrs = resolved.map(|a| vec![rep("r-a", a)]);
         cache.save(path, &offline_seal()).unwrap();
     }
@@ -1634,6 +1862,7 @@ mod tests {
                 path: path.to_path_buf(),
                 seal: offline_seal(),
             }),
+            NetmapPin::default(),
             resolve,
         )
         .unwrap()
@@ -1717,12 +1946,15 @@ mod tests {
 
     #[test]
     fn ctrl_a_cache_of_addresses_only_starts_as_before() {
-        // As #386 saved it (sealed as #465 writes it): `ip:port` entries,
-        // no resolved copy.
+        // A list of `ip:port` entries with no resolved copy (as #386 saved
+        // it): nothing to resolve, so the node starts on it.
         let dir = crate::ctrl_state::test_dir("ctrl-ip-cache");
         let path = dir.join("n.netmap");
-        let json = br#"{"rev":9,"peers":{},"relays":[{"id":"r1","uri":"198.51.100.3:7000"}]}"#;
-        std::fs::write(&path, offline_seal().seal(json).unwrap()).unwrap();
+        let mut cache = crate::ctrl_state::NetmapCache::default();
+        let mut d = delta(9, true);
+        d.relays = Some(vec![rep("r1", "198.51.100.3:7000")]);
+        cache.record("x", unsigned(d));
+        cache.save(&path, &offline_seal()).unwrap();
         let mut client = start_offline(&path, no_resolver());
         let first = client.poll_deltas().into_iter().next().expect("snapshot");
         assert_eq!(first.relays, Some(vec![rep("r1", "198.51.100.3:7000")]));
@@ -1733,6 +1965,29 @@ mod tests {
         let first = client.poll_deltas().into_iter().next().expect("snapshot");
         assert_eq!(first.relays, None);
         drop(client);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ctrl_a_start_never_uses_saved_addresses_no_frame_vouches_for() {
+        let dir = crate::ctrl_state::test_dir("ctrl-fabricated-addrs");
+        let path = dir.join("n.netmap");
+        let good = vec![rep("r1", "198.51.100.3:7000")];
+        let made_up = vec![rep("r1", "203.0.113.66:7000")];
+        let mut cache = crate::ctrl_state::NetmapCache::default();
+        let mut d = delta(9, true);
+        d.relays = Some(good.clone());
+        cache.record("x", unsigned(d));
+        cache.relay_addrs = Some(made_up.clone());
+        cache.save(&path, &offline_seal()).unwrap();
+        let back = crate::ctrl_state::NetmapCache::load(&path, &offline_seal(), &unpinned());
+        assert_eq!(cached_relays(&back, None, &[]), Some(good.clone()));
+        // Nor a list in use that only vouches for itself: the frames' list
+        // is used.
+        cache.relays = Some(made_up.clone());
+        cache.save(&path, &offline_seal()).unwrap();
+        let back = crate::ctrl_state::NetmapCache::load(&path, &offline_seal(), &unpinned());
+        assert_eq!(cached_relays(&back, None, &[]), Some(good));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1842,6 +2097,32 @@ mod tests {
         assert_eq!(got.relays, Some(on_b.clone()));
         assert_eq!(saver.cache.relay_addrs, Some(on_b));
         assert_eq!(saver.cache.relays, Some(to_b));
+    }
+
+    #[test]
+    fn ctrl_a_list_waiting_for_dns_is_saved_without_the_old_addresses() {
+        let dir = crate::ctrl_state::test_dir("ctrl-waiting-saved");
+        let path = dir.join("n.netmap");
+        let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut saver = CacheSaver::new(None, Default::default(), switchable(&up), None);
+        let mut d = delta(1, true);
+        d.relays = Some(vec![rep("r-a", "relay-a.example:7000")]);
+        let _ = saver.take(d);
+        up.store(false, Ordering::Relaxed);
+        let mut d = delta(2, false);
+        let to_b = vec![rep("r-b", "relay-b.example:7000")];
+        d.relays = Some(to_b.clone());
+        let _ = saver.take(d);
+        // A's addresses stay in use while yipd runs, but are not saved as
+        // B's.
+        assert_eq!(
+            saver.cache.relay_addrs,
+            Some(vec![rep("r-a", "198.51.100.9:7000")])
+        );
+        saver.cache.save(&path, &offline_seal()).unwrap();
+        let back = crate::ctrl_state::NetmapCache::load(&path, &offline_seal(), &unpinned());
+        assert_eq!((back.relays, back.relay_addrs), (Some(to_b), None));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2022,6 +2303,64 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_a_refused_relay_list_taken_from_the_stream_is_not_restored_on_restart() {
+        // Through `take_frame`, as the sync thread does: the frame is kept
+        // as signed, but the list in use stays the last good one, on disk
+        // too, so a restart neither resurrects the refused list nor loses
+        // the good one (hostnames and all).
+        use yip_proto::ctrl::RelayEndpoint;
+        let ep = |id: &str, uri: &str| RelayEndpoint {
+            id: id.into(),
+            uri: uri.into(),
+        };
+        let dir = crate::ctrl_state::test_dir("ctrl-refused-restart");
+        let path = dir.join("n.netmap");
+        let seal = || crate::ctrl_state::NetmapSeal::new(&[4; 32], "m", "n");
+        let resolve: Resolver = Arc::new(|host: &str, port: u16| {
+            (host == "relay.example").then(|| std::net::SocketAddr::from(([198, 51, 100, 9], port)))
+        });
+        let mut saver = CacheSaver::new(
+            Some(crate::ctrl_state::NetmapFile {
+                path: path.clone(),
+                seal: seal(),
+            }),
+            crate::ctrl_state::NetmapCache::default(),
+            resolve,
+            None,
+        );
+        let good = vec![ep("r1", "relay.example:7000")];
+        let mut snap = delta(1, true);
+        snap.relays = Some(good.clone());
+        let (d, _) = saver.take_frame("s", unsigned(snap));
+        assert_eq!(d.relays, Some(vec![ep("r1", "198.51.100.9:7000")]));
+        // Three relays: refused.
+        let bad = vec![
+            ep("r1", "198.51.100.1:7000"),
+            ep("r2", "198.51.100.2:7000"),
+            ep("r3", "198.51.100.3:7000"),
+        ];
+        let mut next = delta(2, false);
+        next.relays = Some(bad);
+        let mut f = unsigned(next);
+        f.base_rev = 1;
+        let (d, _) = saver.take_frame("s", f);
+        assert_eq!(d.relays, None, "refused");
+        assert_eq!(saver.cache.relays, Some(good.clone()));
+        assert_eq!(saver.cache.frames.len(), 2, "the frame is kept as signed");
+        saver.flush();
+
+        let back = crate::ctrl_state::NetmapCache::load(&path, &seal(), &unpinned());
+        assert_eq!(
+            back.relays,
+            Some(good),
+            "the last good list, hostnames and all"
+        );
+        assert_eq!(back.relay_addrs, Some(vec![ep("r1", "198.51.100.9:7000")]));
+        assert_eq!(back.frames.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn ctrl_a_refused_relay_list_is_not_cached() {
         use yip_proto::ctrl::RelayEndpoint;
         let ep = |uri: &str| RelayEndpoint {
@@ -2070,8 +2409,477 @@ mod tests {
         }
         saver.flush();
         // A restart uses the last good list.
-        let back = crate::ctrl_state::NetmapCache::load(&path, &seal());
+        let back = crate::ctrl_state::NetmapCache::load(&path, &seal(), &unpinned());
         assert_eq!(back.as_snapshot().relays, Some(good));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ── #464: frames are checked before they are acted on ──────────────
+
+    use crate::ctrl_verify::testkit::{key, rotation, sign, signed};
+
+    /// A controller answering one sync request with `frames(since, nonce)`
+    /// as chunked NDJSON; the handle returns the `since` it was asked.
+    fn fake_ctrl(
+        frames: impl FnOnce(u64, &str) -> Vec<NetmapFrame> + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<u64>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            // Heartbeats are answered; the sync request is served. With no
+            // sync request in 10 s, `u64::MAX`: the test fails, not hangs.
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let (tcp, head) = loop {
+                let mut tcp = match listener.accept() {
+                    Ok((t, _)) => t,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() > deadline {
+                            return u64::MAX;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                };
+                tcp.set_nonblocking(false).unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(tcp.try_clone().unwrap());
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() {
+                        return u64::MAX;
+                    }
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    head.push_str(&line);
+                }
+                if head.contains("/sync?") {
+                    break (tcp, head);
+                }
+                let _ = tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            };
+            let since: u64 = head
+                .split("since=")
+                .nth(1)
+                .and_then(|r| r.split(' ').next())
+                .unwrap()
+                .parse()
+                .unwrap();
+            let auth = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Authorization: "))
+                .unwrap();
+            let nonce = yip_proto::ctrl::parse_yip_sig_header(auth)
+                .unwrap()
+                .nonce_hex;
+            let mut out = tcp;
+            let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            for f in frames(since, &nonce) {
+                let line = format!("{}\n", serde_json::to_string(&f).unwrap());
+                wire.extend_from_slice(format!("{:x}\r\n{line}\r\n", line.len()).as_bytes());
+            }
+            wire.extend_from_slice(b"0\r\n\r\n");
+            let _ = out.write_all(&wire);
+            since
+        });
+        (url, h)
+    }
+
+    struct Run {
+        result: Result<(), String>,
+        delivered: Vec<NetmapDelta>,
+        last_rev: u64,
+        since: u64,
+        saver: CacheSaver,
+        sync: SyncState,
+    }
+
+    /// One stream from a controller serving `frames`, for a node at `rev`
+    /// that pinned `pin` (key number), with its enrolment at `state`.
+    fn run_stream(
+        pin: Option<u8>,
+        rev: u64,
+        state: Option<std::path::PathBuf>,
+        frames: impl FnOnce(u64, &str) -> Vec<NetmapFrame> + Send + 'static,
+    ) -> Run {
+        run_stream_with(pin, false, rev, state, frames)
+    }
+
+    /// [`run_stream`], with `control_require_signed_map` as `require`.
+    fn run_stream_with(
+        pin: Option<u8>,
+        require: bool,
+        rev: u64,
+        state: Option<std::path::PathBuf>,
+        frames: impl FnOnce(u64, &str) -> Vec<NetmapFrame> + Send + 'static,
+    ) -> Run {
+        let (url, h) = fake_ctrl(frames);
+        let ep = parse_ctrl_url(&url, &CtrlOptions::default()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let last_rev = Arc::new(AtomicU64::new(rev));
+        let mut saver = CacheSaver::new(None, Default::default(), no_resolver(), None);
+        let mut sync = SyncState {
+            trust: NetmapTrust {
+                pin: pin.map(|n| key(n).verifying_key()),
+                require_signed: require,
+                ..unpinned()
+            },
+            state,
+            resync: false,
+            shown: Default::default(),
+        };
+        let result = stream_sync_once(
+            &ep,
+            "n",
+            &SigningKey::from_bytes(&[1; 32]),
+            &Advertise::default(),
+            rev,
+            &last_rev,
+            &Arc::new(AtomicBool::new(false)),
+            &tx,
+            &mut saver,
+            &mut sync,
+        );
+        let since = h.join().unwrap();
+        Run {
+            result,
+            delivered: rx.try_iter().collect(),
+            last_rev: last_rev.load(Ordering::Relaxed),
+            since,
+            saver,
+            sync,
+        }
+    }
+
+    fn with_peer(mut d: NetmapDelta, pk: &str) -> NetmapDelta {
+        d.upsert_peers.push(
+            serde_json::from_str(&format!(
+                r#"{{"node_id":"{pk}","public_key":"{pk}","sign_pubkey":"","ipv6":""}}"#
+            ))
+            .unwrap(),
+        );
+        d
+    }
+
+    #[test]
+    fn ctrl_signed_frames_are_acted_on_in_order() {
+        let r = run_stream(Some(1), 0, None, |since, nonce| {
+            let ids = ("m", "n", nonce);
+            let mut ka = delta(3, false);
+            ka.keepalive = true;
+            vec![
+                signed(&key(1), ids, 0, since, with_peer(delta(3, true), "a")),
+                signed(&key(1), ids, 1, 3, with_peer(delta(3, false), "b")),
+                signed(&key(1), ids, 2, 3, ka),
+                signed(&key(1), ids, 3, 3, with_peer(delta(4, false), "c")),
+            ]
+        });
+        assert_eq!(r.result, Ok(()));
+        assert_eq!(r.since, 0);
+        assert_eq!(r.delivered.len(), 3, "the keepalive is not delivered");
+        assert_eq!(r.last_rev, 4);
+        assert_eq!(r.saver.cache.frames.len(), 3);
+        assert_eq!(r.saver.cache.peers.len(), 3);
+        assert!(!r.sync.resync);
+    }
+
+    #[test]
+    fn ctrl_a_forged_frame_ends_the_stream_and_the_map_stays() {
+        let r = run_stream(Some(1), 0, None, |since, nonce| {
+            let ids = ("m", "n", nonce);
+            let mut forged = signed(&key(1), ids, 1, 3, with_peer(delta(4, false), "evil"));
+            forged.delta.upsert_peers[0].public_key = "evil2".into();
+            vec![
+                signed(&key(1), ids, 0, since, with_peer(delta(3, true), "a")),
+                forged,
+                signed(&key(1), ids, 2, 4, with_peer(delta(5, false), "c")),
+            ]
+        });
+        let err = r.result.unwrap_err();
+        assert!(err.contains("does not verify"), "{err}");
+        assert_eq!(r.delivered.len(), 1, "nothing after the forged frame");
+        assert_eq!(r.last_rev, 3, "the node stays on the last good revision");
+        assert_eq!(r.saver.cache.peers.keys().collect::<Vec<_>>(), vec!["a"]);
+    }
+
+    #[test]
+    fn ctrl_unsigned_or_foreign_frames_are_refused_by_a_pinned_node() {
+        // A controller older than #464.
+        let r = run_stream(Some(1), 7, None, |since, _| {
+            let mut f = unsigned(delta(8, false));
+            f.base_rev = since;
+            vec![f]
+        });
+        assert!(r.result.unwrap_err().contains("unsigned"));
+        assert!(r.delivered.is_empty());
+        assert_eq!(r.last_rev, 7);
+        // Signed by another key, for another node, or for another request.
+        for (k, ids) in [
+            (2, ("m", "n", None)),
+            (1, ("m", "other", None)),
+            (1, ("other", "n", None)),
+            (1, ("m", "n", Some("an-older-request"))),
+        ] {
+            let r = run_stream(Some(1), 7, None, move |since, nonce| {
+                let ids = (ids.0, ids.1, ids.2.unwrap_or(nonce));
+                vec![signed(
+                    &key(k),
+                    ids,
+                    0,
+                    since,
+                    with_peer(delta(8, false), "x"),
+                )]
+            });
+            assert!(
+                r.result.unwrap_err().contains("does not verify"),
+                "{k} {ids:?}"
+            );
+            assert!(r.delivered.is_empty());
+            assert_eq!(r.last_rev, 7);
+        }
+        // Built on another revision; and frame 1 first.
+        let r = run_stream(Some(1), 7, None, |_, nonce| {
+            vec![signed(&key(1), ("m", "n", nonce), 0, 6, delta(8, false))]
+        });
+        assert!(r.result.unwrap_err().contains("built on revision 6"));
+        let r = run_stream(Some(1), 7, None, |since, nonce| {
+            vec![signed(
+                &key(1),
+                ("m", "n", nonce),
+                1,
+                since,
+                delta(8, false),
+            )]
+        });
+        assert!(r.result.unwrap_err().contains("out of order"));
+    }
+
+    #[test]
+    fn ctrl_with_require_signed_an_unpinned_node_refuses_the_map_and_keeps_its_own() {
+        let r = run_stream_with(None, true, 7, None, |_, _| {
+            vec![unsigned(with_peer(delta(8, true), "evil"))]
+        });
+        let err = r.result.unwrap_err();
+        assert!(err.contains("control_require_signed_map"), "{err}");
+        assert!(r.delivered.is_empty());
+        assert_eq!(r.last_rev, 7, "state unchanged");
+        assert!(r.saver.cache.frames.is_empty());
+        // A pinned node is unaffected by the switch.
+        let r = run_stream_with(Some(1), true, 0, None, |since, nonce| {
+            vec![signed(
+                &key(1),
+                ("m", "n", nonce),
+                0,
+                since,
+                with_peer(delta(3, true), "a"),
+            )]
+        });
+        assert_eq!(r.result, Ok(()));
+        assert_eq!(r.delivered.len(), 1);
+        assert_eq!(r.last_rev, 3);
+    }
+
+    #[test]
+    fn ctrl_only_a_node_taking_the_map_unverified_is_warned() {
+        let w = unverified_warning(&unpinned()).expect("unpinned: warned");
+        assert!(w.contains("control_public="), "{w}");
+        assert!(w.contains("0.4.0"), "{w}");
+        let strict = NetmapTrust {
+            require_signed: true,
+            ..unpinned()
+        };
+        assert_eq!(unverified_warning(&strict), None, "refused, not warned");
+        let pinned = NetmapTrust {
+            pin: Some(key(1).verifying_key()),
+            ..unpinned()
+        };
+        assert_eq!(unverified_warning(&pinned), None);
+    }
+
+    #[test]
+    fn ctrl_an_unpinned_node_takes_unsigned_frames_as_before() {
+        let r = run_stream(None, 0, None, |_, _| {
+            let mut ka = delta(3, false);
+            ka.keepalive = true;
+            vec![unsigned(with_peer(delta(3, true), "a")), unsigned(ka)]
+        });
+        assert_eq!(r.result, Ok(()));
+        assert_eq!(r.delivered.len(), 1);
+        assert_eq!(r.last_rev, 3);
+    }
+
+    #[test]
+    fn ctrl_a_key_rotation_repins_saves_and_asks_for_a_fresh_snapshot() {
+        let dir = crate::ctrl_state::test_dir("ctrl-rotation");
+        let state = dir.join("n.ctrl");
+        let id = crate::ctrl_state::CtrlIdentity {
+            version: 1,
+            control_url: "http://127.0.0.1:1".into(),
+            mesh_id: "m".into(),
+            node_id: "n".into(),
+            local_public: String::new(),
+            local_private: None,
+            sign_private: crate::config::hex_encode(&[3; 32]),
+            ipv4: None,
+            ca_addr: None,
+            ctrl_public: Some(crate::config::hex_encode(key(1).verifying_key().as_bytes())),
+            ctrl_rotated_from: None,
+        };
+        crate::ctrl_state::save_identity(&state, &id).unwrap();
+        let r = run_stream(Some(1), 5, Some(state.clone()), |since, nonce| {
+            let ids = ("m", "n", nonce);
+            let mut first = signed(&key(2), ids, 0, since, with_peer(delta(6, false), "a"));
+            first.rotate = Some(rotation(&key(1), &key(2)));
+            sign(&key(2), ids, &mut first);
+            // Never read: the stream ends after the rotation.
+            vec![
+                first,
+                signed(&key(2), ids, 1, 6, with_peer(delta(7, false), "b")),
+            ]
+        });
+        assert_eq!(r.result, Ok(()));
+        assert_eq!(r.sync.trust.pin, Some(key(2).verifying_key()));
+        assert!(r.sync.resync, "the saved frames are the old key's");
+        assert_eq!(r.delivered.len(), 1);
+        let saved = crate::ctrl_state::load_identity(&state).unwrap().unwrap();
+        assert_eq!(
+            saved.ctrl_public,
+            Some(crate::config::hex_encode(key(2).verifying_key().as_bytes()))
+        );
+        assert_eq!(
+            saved.ctrl_rotated_from,
+            Some(crate::config::hex_encode(key(1).verifying_key().as_bytes())),
+            "a control_public= still naming the old key is known stale"
+        );
+        // A fresh snapshot (since=0) clears the flag.
+        let mut sync = r.sync;
+        let ep_frames = |since: u64, nonce: &str| {
+            vec![signed(&key(2), ("m", "n", nonce), 0, since, delta(7, true))]
+        };
+        let (url, h) = fake_ctrl(ep_frames);
+        let ep = parse_ctrl_url(&url, &CtrlOptions::default()).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut saver = r.saver;
+        stream_sync_once(
+            &ep,
+            "n",
+            &SigningKey::from_bytes(&[1; 32]),
+            &Advertise::default(),
+            0,
+            &Arc::new(AtomicU64::new(6)),
+            &Arc::new(AtomicBool::new(false)),
+            &tx,
+            &mut saver,
+            &mut sync,
+        )
+        .unwrap();
+        assert_eq!(h.join().unwrap(), 0);
+        assert!(!sync.resync);
+        // Without an enrolment file the pin still moves.
+        let r = run_stream(Some(1), 5, Some(dir.join("none.ctrl")), |since, nonce| {
+            let ids = ("m", "n", nonce);
+            let mut first = signed(&key(2), ids, 0, since, delta(6, false));
+            first.rotate = Some(rotation(&key(1), &key(2)));
+            sign(&key(2), ids, &mut first);
+            vec![first]
+        });
+        assert_eq!(r.sync.trust.pin, Some(key(2).verifying_key()));
+        assert!(!dir.join("none.ctrl").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ctrl_a_rotation_on_a_snapshot_needs_no_second_snapshot() {
+        let r = run_stream(Some(1), 5, None, |since, nonce| {
+            let ids = ("m", "n", nonce);
+            let mut first = signed(&key(2), ids, 0, since, with_peer(delta(6, true), "a"));
+            first.rotate = Some(rotation(&key(1), &key(2)));
+            sign(&key(2), ids, &mut first);
+            vec![
+                first,
+                signed(&key(2), ids, 1, 6, with_peer(delta(7, false), "b")),
+            ]
+        });
+        assert_eq!(r.result, Ok(()));
+        assert_eq!(r.sync.trust.pin, Some(key(2).verifying_key()));
+        assert!(!r.sync.resync, "the snapshot is under the new key already");
+        assert_eq!(r.delivered.len(), 2, "the stream goes on");
+        assert_eq!(r.last_rev, 7);
+    }
+
+    #[test]
+    fn ctrl_a_rotation_on_a_keepalive_ends_the_stream_too() {
+        let r = run_stream(Some(1), 5, None, |since, nonce| {
+            let ids = ("m", "n", nonce);
+            let mut ka = delta(5, false);
+            ka.keepalive = true;
+            let mut first = signed(&key(2), ids, 0, since, ka);
+            first.rotate = Some(rotation(&key(1), &key(2)));
+            sign(&key(2), ids, &mut first);
+            vec![
+                first,
+                signed(&key(2), ids, 1, 5, with_peer(delta(6, false), "b")),
+            ]
+        });
+        assert_eq!(r.result, Ok(()));
+        assert!(r.sync.resync);
+        assert!(r.delivered.is_empty(), "the frame after it is not read");
+    }
+
+    #[test]
+    fn ctrl_a_full_saved_log_asks_for_a_fresh_snapshot() {
+        let n = crate::ctrl_state::MAX_LOG_FRAMES;
+        let r = run_stream(Some(1), 0, None, move |since, nonce| {
+            let ids = ("m", "n", nonce);
+            let mut v = vec![signed(&key(1), ids, 0, since, delta(1, true))];
+            for i in 1..=n as u64 + 1 {
+                v.push(signed(&key(1), ids, i, 1, delta(1, false)));
+            }
+            v
+        });
+        assert_eq!(r.result, Ok(()));
+        assert!(r.sync.resync);
+        assert_eq!(
+            r.delivered.len(),
+            n + 1,
+            "the stream ends at the frame that fills it"
+        );
+    }
+
+    #[test]
+    fn ctrl_a_resync_asks_since_zero() {
+        // sync_loop asks `since=0` while `resync` is set.
+        let (url, h) = fake_ctrl(|_, _| Vec::new());
+        let ep = parse_ctrl_url(&url, &CtrlOptions::default()).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut saver = CacheSaver::new(None, Default::default(), no_resolver(), None);
+        let mut sync = SyncState {
+            trust: unpinned(),
+            state: None,
+            resync: true,
+            shown: Default::default(),
+        };
+        let stopper = Arc::clone(&stop);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            stopper.store(true, Ordering::Relaxed);
+        });
+        sync_loop(
+            ep,
+            "n".into(),
+            SigningKey::from_bytes(&[1; 32]),
+            Advertise::default(),
+            Arc::new(AtomicU64::new(9)),
+            stop,
+            tx,
+            &mut saver,
+            &mut sync,
+        );
+        t.join().unwrap();
+        assert_eq!(h.join().unwrap(), 0);
     }
 }

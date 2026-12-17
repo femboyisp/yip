@@ -113,6 +113,18 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     )?;
     writeln!(
         out,
+        "      --control-public <HEX> Pin the controller's network map key (default: from enrolment)"
+    )?;
+    writeln!(
+        out,
+        "      --control-allow-unsigned-map Enrol with a controller that does not sign its map"
+    )?;
+    writeln!(
+        out,
+        "      --control-require-signed-map Refuse a map no pinned key verifies (default from 0.4.0)"
+    )?;
+    writeln!(
+        out,
         "      --endpoint <IP:PORT> Endpoint to advertise (default: as the controller sees it)"
     )?;
     writeln!(

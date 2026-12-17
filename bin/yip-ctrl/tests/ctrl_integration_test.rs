@@ -12,6 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use yip_ctrl::http::{serve_http, CtrlServerState};
+use yip_ctrl::netmap_sign::NetmapSigner;
 use yip_ctrl::presence::PresenceHub;
 use yip_ctrl::relay_http::spawn_relay_reconciler;
 use yip_ctrl::relay_hub::RelayHub;
@@ -20,12 +21,13 @@ use yip_ctrl::store::{now_unix, StoreHandle};
 use yip_proto::ctrl::{
     ctrl_request_signing_bytes, format_yip_sig_header, CreateMeshRequest, CreateMeshResponse,
     CreateTicketRequest, CreateTicketResponse, CtrlEnrollRequest, CtrlEnrollResponse,
-    CtrlHeartbeat, CtrlUploadCertRequest, NetmapDelta, UpdateRoutesRequest,
+    CtrlHeartbeat, CtrlUploadCertRequest, NetmapDelta, NetmapFrame, UpdateRoutesRequest,
     UpdateVisibilityRequest,
 };
 use yip_proto::ctrl::{
-    manifest_signing_bytes, CreateRelayRequest, CreateRelayResponse, MeshRelaysResponse,
-    PinMeshRelaysRequest, PutMeshRootsRequest, SignedRelayManifest, UpdateRelayRequest,
+    manifest_signing_bytes, netmap_signing_bytes, CreateRelayRequest, CreateRelayResponse,
+    MeshRelaysResponse, PinMeshRelaysRequest, PutMeshRootsRequest, SignedRelayManifest,
+    UpdateRelayRequest,
 };
 
 const ADMIN_TOKEN: &str = "test-admin-secret-token";
@@ -42,6 +44,11 @@ fn hex_encode(bytes: &[u8]) -> String {
 /// The relay manifest signing key every test controller uses.
 fn relay_signing_key() -> SigningKey {
     SigningKey::from_bytes(&[0x52; 32])
+}
+
+/// The test controller's network map key (#464).
+fn netmap_signing_key() -> SigningKey {
+    SigningKey::from_bytes(&[0x4e; 32])
 }
 
 struct Ctrl {
@@ -105,6 +112,9 @@ async fn start_ctrl_with(db_path: &std::path::Path, opts: Opts) -> Ctrl {
         enroll_limiter: Arc::new(yip_ctrl::http::EnrollLimiter::new(u32::MAX)),
         trusted_proxies: Default::default(),
         relay_key: relay_key.map(Arc::new),
+        netmap_key: Some(Arc::new(
+            NetmapSigner::new(netmap_signing_key(), None).unwrap(),
+        )),
         relay_hub: store.relay_hub().clone(),
         relay_nudge: nudge,
         relay_poll_hold: hold,
@@ -223,7 +233,31 @@ async fn read_first_sync_delta(
     let chunk_len = usize::from_str_radix(size_line.trim(), 16).unwrap();
     let mut chunk_buf = vec![0u8; chunk_len];
     reader.read_exact(&mut chunk_buf).await.unwrap();
-    serde_json::from_slice(&chunk_buf).unwrap()
+    // The first frame of the stream, built on `since`, signed for this
+    // node and this request (#464).
+    let frame: NetmapFrame = serde_json::from_slice(&chunk_buf).unwrap();
+    assert_eq!((frame.seq, frame.base_rev), (0, since_rev));
+    let sig: [u8; 64] = hex_decode(frame.sig.as_deref().expect("signed frame"))
+        .try_into()
+        .unwrap();
+    let msg = netmap_signing_bytes(mesh_id, node_id, nonce, &frame);
+    netmap_signing_key()
+        .verifying_key()
+        .verify_strict(&msg, &ed25519_dalek::Signature::from_bytes(&sig))
+        .expect("frame verifies under the controller's netmap key");
+    let other = netmap_signing_bytes(mesh_id, node_id, "another-nonce", &frame);
+    assert!(netmap_signing_key()
+        .verifying_key()
+        .verify_strict(&other, &ed25519_dalek::Signature::from_bytes(&sig))
+        .is_err());
+    frame.delta
+}
+
+fn hex_decode(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
 }
 
 #[tokio::test]
@@ -1088,7 +1122,13 @@ async fn enroll_raw(
     )
     .await;
     assert_eq!(st, 200, "{body}");
-    serde_json::from_str(&body).unwrap()
+    let resp: CtrlEnrollResponse = serde_json::from_str(&body).unwrap();
+    // Every enrolment names the key the node pins (#464).
+    assert_eq!(
+        resp.netmap_pubkey.as_deref(),
+        Some(hex_encode(&netmap_signing_key().verifying_key().to_bytes()).as_str())
+    );
+    resp
 }
 
 #[tokio::test]
