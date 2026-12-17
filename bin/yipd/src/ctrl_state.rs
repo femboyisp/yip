@@ -805,17 +805,22 @@ impl NetmapCache {
         Ok(m)
     }
 
-    /// The JSON that is sealed and saved.
-    fn to_json(&self) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
-        let out = NetmapLogOut {
+    /// What is saved: the frames, the relay list in use, and its
+    /// resolution only if it is that list's.
+    fn log_out(&self) -> NetmapLogOut<'_> {
+        NetmapLogOut {
             frames: &self.frames,
             relays: &self.relays,
             relay_addrs: self
                 .relay_addrs
                 .as_ref()
                 .filter(|a| self.relays.as_ref().is_some_and(|l| resolves_to(l, a))),
-        };
-        to_json_wiped(&out)
+        }
+    }
+
+    /// The JSON that is sealed and saved.
+    fn to_json(&self) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
+        to_json_wiped(&self.log_out())
     }
 
     /// The whole map as one full-snapshot delta.
@@ -1882,21 +1887,37 @@ mod tests {
     /// reallocates and leaves a copy of the plaintext behind (#469).
     #[test]
     fn netmap_json_is_written_into_one_exact_buffer() {
-        let map = sample_map();
-        let json = map.to_json().unwrap();
-        let log = NetmapLogOut {
-            frames: &map.frames,
-            relays: &map.relays,
-            relay_addrs: map.relay_addrs.as_ref(),
+        let named = vec![RelayEndpoint {
+            id: "r-b".into(),
+            uri: "relay-b.example:7000".into(),
+        }];
+        let resolved = |id: &str| {
+            Some(vec![RelayEndpoint {
+                id: id.into(),
+                uri: "198.51.100.9:7000".into(),
+            }])
         };
-        let expected = serde_json::to_vec(&log).unwrap();
-        assert_eq!(*json, expected);
-        assert_eq!(json.capacity(), json.len());
+        let mut matching = sample_map();
+        matching.relays = Some(named.clone());
+        matching.relay_addrs = resolved("r-b");
+        // Another list's addresses: left out of what is saved.
+        let mut stale = matching.clone();
+        stale.relay_addrs = resolved("r-a");
+        for (map, has_addrs) in [(sample_map(), false), (matching, true), (stale, false)] {
+            let json = map.to_json().unwrap();
+            let log = map.log_out();
+            assert_eq!(log.relay_addrs.is_some(), has_addrs);
+            let expected = serde_json::to_vec(&log).unwrap();
+            assert_eq!(*json, expected);
+            assert_eq!(json.capacity(), json.len());
+            let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            assert_eq!(value.get("relay_addrs").is_some(), has_addrs);
 
-        let mut count = ByteCount(0);
-        serde_json::to_writer(&mut count, &log).unwrap();
-        assert_eq!(count.0, expected.len());
-        io::Write::flush(&mut count).unwrap();
+            let mut count = ByteCount(0);
+            serde_json::to_writer(&mut count, &log).unwrap();
+            assert_eq!(count.0, expected.len());
+            io::Write::flush(&mut count).unwrap();
+        }
     }
 
     /// The buffer refuses to grow: a write past its capacity fails and
