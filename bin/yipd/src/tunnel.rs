@@ -215,7 +215,7 @@ pub(crate) fn secondary_relay(
 /// I/O driver, handshaking lazily in-loop as [`PeerManager`] needs to.
 ///
 /// Only returns on a fatal I/O error.
-pub fn run(config: Config) -> io::Result<()> {
+pub fn run(mut config: Config) -> io::Result<()> {
     // Regime B single-peer multi-core throughput scaling & AF_XDP kernel bypass:
     // When shards > 1 or AF_XDP kernel bypass is enabled on raw UDP (without TLS/REALITY relay-dial),
     // delegate to the sharded event loop which provides symmetric flow pinning (guaranteeing zero TCP
@@ -316,11 +316,28 @@ pub fn run(config: Config) -> io::Result<()> {
         }
     }
     let rendezvous = primary_relay(&config, &relay_addrs);
+    // `relay_only` (rendezvous=tls:// or rendezvous=reality://) starts every
+    // peer straight in Relaying and skips Direct/UDP-punch, since UDP is
+    // blocked on that path.
+    let relay_only = relay_tls.is_some() || relay_reality.is_some();
+    // Bind the data-plane UDP socket before building membership self-cert
+    // addresses and starting the controller sync client (#474), so when the
+    // 443 -> 8443 fallback fires (or port 0 is used), heartbeat `listen_port`,
+    // `listen_addr`, and self-cert addresses advertise the actual bound port.
+    // TLS-only and TLS/REALITY relay-dial paths never bind UDP (3d, I1).
+    let configured_listen = config.listen;
+    let mut udp_sock = if needs_dataplane_udp(config.transport, relay_only) {
+        let sock = bind_dataplane_udp(&config)?;
+        config.listen = sock.local_addr()?;
+        Some(sock)
+    } else {
+        None
+    };
     // Build the mesh membership directory (2c) only when the full mesh config is
     // present (a trusted CA set, our cert, the signed root set, our record-
     // signing key, and the network id). Absent any of these, membership is
     // `None` and `PeerManager` is pure-2a/2b. `own_endpoints` seeds our own
-    // gossip record with our bind address.
+    // gossip record with our bound address.
     let membership = match (
         &config.cert,
         &config.roots,
@@ -341,10 +358,6 @@ pub fn run(config: Config) -> io::Result<()> {
         }
         _ => None,
     };
-    // `relay_only` (rendezvous=tls:// or rendezvous=reality://) starts every
-    // peer straight in Relaying and skips Direct/UDP-punch, since UDP is
-    // blocked on that path.
-    let relay_only = relay_tls.is_some() || relay_reality.is_some();
     let signer = membership.as_ref().map(|m| m.registration_signer());
     let mut manager = PeerManager::new(
         config.local_private,
@@ -363,6 +376,10 @@ pub fn run(config: Config) -> io::Result<()> {
     }
     manager.set_configured_secondary(config.rendezvous_secondary.clone());
     configure_manager(&mut manager, &config, true);
+    // `reload` compares the configured port; status, heartbeat, self-cert
+    // addresses, and the own-address check use the bound one (#467, #474).
+    manager.set_listen_addr(configured_listen);
+    manager.set_bound_listen_addr(config.listen);
     let local_ipv4 = config
         .node_ipv4
         .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
@@ -465,7 +482,9 @@ pub fn run(config: Config) -> io::Result<()> {
             .filter_map(|p| p.endpoint.map(|ep| (p.public_key, ep)))
             .collect();
         note_pipeline_unsupported(&config, "transport=quic", "the QUIC loop");
-        let sock = bind_dataplane_udp(&config, &mut manager)?;
+        let sock = udp_sock
+            .take()
+            .expect("UDP socket bound up front for QUIC transport");
         return crate::quic::run_quic(sock, tun_fd, &mut manager, config.local_public, &quic_peers);
     }
 
@@ -585,7 +604,9 @@ pub fn run(config: Config) -> io::Result<()> {
     // the workspace's only `unsafe`, so it is opt-in via `YIP_USE_URING=1` for
     // A/B work until it beats epoll (SQPOLL / working GSO batching) and
     // re-benchmarks favourably. See crates/yip-bench/README.md "io_uring Phase B".
-    let sock = bind_dataplane_udp(&config, &mut manager)?;
+    let sock = udp_sock
+        .take()
+        .expect("UDP socket bound up front for raw UDP transport");
     let udp_fd = sock.as_raw_fd();
     // `sock` is held on the stack until `run()` returns, so `udp_fd` stays valid
     // for the whole driver loop below (which only returns on a fatal I/O error).
@@ -750,9 +771,19 @@ pub fn clamp_reactor_timeout_ms(
 /// The manager learns the bound address: with `listen_port_auto` the port
 /// may be the 8443 fallback, not the configured one, and a controller relay
 /// at this node is recognised by the port it actually listens on (#467).
-fn bind_dataplane_udp(config: &Config, manager: &mut PeerManager) -> io::Result<UdpSocket> {
+/// Returns whether the single-shard event loop needs a data-plane UDP socket.
+/// Raw UDP and QUIC bind UDP; TLS-only (`transport=tls`) and TLS/REALITY
+/// relay-dial paths open their own TCP sockets and must never bind UDP (#474).
+pub(crate) fn needs_dataplane_udp(
+    transport: crate::config::TransportMode,
+    relay_only: bool,
+) -> bool {
+    transport == crate::config::TransportMode::Quic
+        || (transport != crate::config::TransportMode::Tls && !relay_only)
+}
+
+fn bind_dataplane_udp(config: &Config) -> io::Result<UdpSocket> {
     let sock = crate::port::bind_udp(config.listen, config.listen_port_auto)?;
-    manager.set_bound_listen_addr(sock.local_addr()?);
     set_socket_buffers(&sock, yip_io::DEFAULT_SOCKET_BUFFER_BYTES)?;
     sock.set_nonblocking(true)?;
     Ok(sock)
@@ -1272,5 +1303,36 @@ device=yip0
             ca_sig: [0u8; 64],
         });
         assert!(should_install_mesh_prefix(&with_cert));
+    }
+
+    #[test]
+    fn needs_dataplane_udp_skips_tls_and_relay_only_paths() {
+        use crate::config::TransportMode;
+        assert!(needs_dataplane_udp(TransportMode::RawUdp, false));
+        assert!(needs_dataplane_udp(TransportMode::Quic, false));
+        assert!(needs_dataplane_udp(TransportMode::Quic, true));
+        assert!(!needs_dataplane_udp(TransportMode::Tls, false));
+        assert!(!needs_dataplane_udp(TransportMode::Tls, true));
+        assert!(!needs_dataplane_udp(TransportMode::RawUdp, true));
+    }
+
+    #[test]
+    fn bind_dataplane_udp_returns_bound_non_zero_port() {
+        let raw = "\
+local_private=0101010101010101010101010101010101010101010101010101010101010101
+local_public=0202020202020202020202020202020202020202020202020202020202020202
+peer_public=0303030303030303030303030303030303030303030303030303030303030303
+peer_endpoint=127.0.0.1:51820
+listen=127.0.0.1:0
+device=yip0
+";
+        let cfg = Config::parse(raw).expect("valid config");
+        let sock = bind_dataplane_udp(&cfg).expect("bind UDP");
+        let bound = sock.local_addr().expect("local_addr");
+        assert_ne!(bound.port(), 0);
+        assert_eq!(
+            bound.ip(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        );
     }
 }
