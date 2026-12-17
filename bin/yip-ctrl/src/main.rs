@@ -16,7 +16,9 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use yip_ctrl::http::{serve_http, CtrlServerState};
-use yip_ctrl::netmap_sign::{default_key_path, load_checked_netmap_signer, NetmapSigner};
+use yip_ctrl::netmap_sign::{
+    default_key_path, load_checked_netmap_signer, KeyRecord, NetmapSigner,
+};
 use yip_ctrl::presence::PresenceHub;
 use yip_ctrl::relay_http::{
     load_or_create_relay_key, spawn_relay_reconciler, validate_timings, RECONCILE_INTERVAL,
@@ -70,11 +72,11 @@ fn path_flag(flags: &HashMap<String, String>, name: &str) -> Option<PathBuf> {
 
 /// The network map signing key (#464): `--netmap-signing-key`, else
 /// `<db>.netmap-key`, checked against the key the database's nodes pinned
-/// ([`load_checked_netmap_signer`]).
+/// ([`load_checked_netmap_signer`]), and the record to make once serving.
 fn netmap_signer(
     flags: &HashMap<String, String>,
     db: &std::path::Path,
-) -> Result<NetmapSigner, String> {
+) -> Result<(NetmapSigner, KeyRecord), String> {
     let key = path_flag(flags, "netmap-signing-key").unwrap_or_else(|| default_key_path(db));
     let previous = path_flag(flags, "netmap-previous-key");
     let new_key = flags.contains_key("netmap-new-key");
@@ -168,10 +170,13 @@ async fn main() {
                 Arc::new(key)
             });
             let timings = relay_timings(&flags);
-            let netmap_key = netmap_signer(&flags, &db).unwrap_or_else(|e| {
+            let (netmap_key, key_record) = netmap_signer(&flags, &db).unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 std::process::exit(2);
             });
+            if let Some(w) = key_record.warning() {
+                eprintln!("{w}");
+            }
             // Nodes pin this (`control_public=` on a node enrolled earlier).
             eprintln!("netmap signing key: {}", netmap_key.public_hex());
 
@@ -238,6 +243,16 @@ async fn main() {
                 store,
                 admin_token: Arc::new(admin_token),
             };
+            // Recorded only now, with the listener bound (#478): a start
+            // that failed before this leaves the recorded key as it was.
+            match key_record.commit() {
+                Ok(Some(line)) => eprintln!("{line}"),
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("error: recording the network map key: {e}");
+                    std::process::exit(1);
+                }
+            }
             if let Err(e) = serve_http(listener, state, shutdown_rx).await {
                 eprintln!("error: server exited with error: {e}");
                 std::process::exit(1);
@@ -395,7 +410,8 @@ mod tests {
         )
         .unwrap();
 
-        let default = netmap_signer(&flags(&[]), &db).unwrap();
+        let (default, record) = netmap_signer(&flags(&[]), &db).unwrap();
+        record.commit().unwrap();
         assert!(dir.join("ctrl.db.netmap-key").exists());
         assert_eq!(rotation_of(&default), None);
 
@@ -410,7 +426,7 @@ mod tests {
         assert!(!other.exists());
 
         // The default key retired in favour of `other`.
-        let rotating = netmap_signer(
+        let (rotating, record) = netmap_signer(
             &flags(&[
                 "--netmap-signing-key",
                 other.to_str().unwrap(),
@@ -420,6 +436,7 @@ mod tests {
             &db,
         )
         .unwrap();
+        record.commit().unwrap();
         assert_ne!(rotating.public_hex(), default.public_hex());
         assert_eq!(
             rotation_of(&rotating),
@@ -430,8 +447,10 @@ mod tests {
         let third = dir.join("third.key");
         let args = ["--netmap-signing-key", third.to_str().unwrap()];
         assert!(netmap_signer(&flags(&args), &db).is_err());
-        let fresh = netmap_signer(&flags(&[args[0], args[1], "--netmap-new-key"]), &db).unwrap();
+        let (fresh, record) =
+            netmap_signer(&flags(&[args[0], args[1], "--netmap-new-key"]), &db).unwrap();
         assert_eq!(rotation_of(&fresh), None);
+        assert!(record.warning().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

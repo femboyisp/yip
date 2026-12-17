@@ -82,13 +82,18 @@ pub fn load_netmap_signer(key: &Path, previous: Option<&Path>) -> Result<NetmapS
 /// database at `db`, which its enrolled nodes pinned: a key file that is
 /// missing or holds another key is refused (it would cut every node off
 /// with no way to rotate), unless `previous` is that recorded key (a
-/// rotation) or `new_key` is set (start over). The key used is recorded.
+/// rotation) or `new_key` is set (start over). `new_key` with the recorded
+/// key itself is refused: there is nothing to start over from.
+///
+/// Nothing is recorded here: the key used is recorded by
+/// [`KeyRecord::commit`], once the controller is about to serve (#478),
+/// so a start that fails before then leaves the record as it was.
 pub fn load_checked_netmap_signer(
     db: &Path,
     key: &Path,
     previous: Option<&Path>,
     new_key: bool,
-) -> Result<NetmapSigner, String> {
+) -> Result<(NetmapSigner, KeyRecord), String> {
     let (recorded, nodes) = crate::store::netmap_key_record(db).map_err(|e| e.to_string())?;
     let pinned = match &recorded {
         Some(k) if nodes > 0 && !new_key => Some(k.as_str()),
@@ -112,20 +117,74 @@ pub fn load_checked_netmap_signer(
     if let Some(k) = pinned {
         let handed_over = signer.rotation.as_ref().map(|r| r.from.as_str());
         if k != current && Some(k) != handed_over {
-            return Err(lost_key(key, "holds another key", k, nodes));
+            return Err(format!(
+                "{}. If a key rotation was attempted, the recorded key may be its new key: \
+                 pass that key's file as --netmap-previous-key to hand over from it",
+                lost_key(key, "holds another key", k, nodes)
+            ));
         }
     }
-    if recorded.as_deref() != Some(current.as_str()) {
-        if let Some(old) = &recorded {
-            eprintln!(
+    if new_key && recorded.as_deref() == Some(current.as_str()) {
+        return Err(format!(
+            "--netmap-new-key: the network map key {} is the key already recorded ({current}), \
+             so there is nothing to start over from; remove --netmap-new-key",
+            key.display()
+        ));
+    }
+    let record = KeyRecord {
+        db: db.to_path_buf(),
+        changed: recorded.as_deref() != Some(current.as_str()),
+        started_over: new_key && recorded.is_some(),
+        was: recorded,
+        now: current,
+    };
+    Ok((signer, record))
+}
+
+/// The key a start is to record, once it serves ([`load_checked_netmap_signer`]).
+#[derive(Debug)]
+pub struct KeyRecord {
+    db: PathBuf,
+    /// The key recorded before, if any.
+    was: Option<String>,
+    now: String,
+    /// `now` is not the recorded key.
+    changed: bool,
+    /// `--netmap-new-key` replaced a recorded key.
+    started_over: bool,
+}
+
+impl KeyRecord {
+    /// The line to log at start when `--netmap-new-key` replaced the
+    /// recorded key: left in place, the flag would let a lost key file be
+    /// replaced without a word at a later restart.
+    pub fn warning(&self) -> Option<String> {
+        self.started_over.then(|| {
+            format!(
+                "warning: --netmap-new-key: starting over with the network map key {}; \
+                 remove --netmap-new-key before the next restart, or a lost key file will be \
+                 replaced without a check",
+                self.now
+            )
+        })
+    }
+
+    /// Records the key in the database; returns the line to log when it
+    /// replaced another.
+    pub fn commit(self) -> Result<Option<String>, String> {
+        if !self.changed {
+            return Ok(None);
+        }
+        crate::store::record_netmap_key(&self.db, &self.now).map_err(|e| e.to_string())?;
+        Ok(self.was.map(|old| {
+            let current = &self.now;
+            format!(
                 "yip-ctrl: the network map key is now {current} (it was {old}); nodes pinned \
                  to {old} follow only with --netmap-previous-key, others need \
                  control_public={current}"
-            );
-        }
-        crate::store::record_netmap_key(db, &current).map_err(|e| e.to_string())?;
+            )
+        }))
     }
-    Ok(signer)
 }
 
 fn lost_key(key: &Path, what: &str, recorded: &str, nodes: u64) -> String {
@@ -133,7 +192,7 @@ fn lost_key(key: &Path, what: &str, recorded: &str, nodes: u64) -> String {
         "the network map key {} {what}, but this database's {nodes} enrolled node(s) pinned \
          {recorded}: restore that key file from backup (back it up with the database); or pass \
          --netmap-previous-key <the old key file> to rotate to a new key; or --netmap-new-key to \
-         start over, after which every node must be re-pinned with control_public=",
+         start over, after which every node must be re-pinned with control_public=<the new key>",
         key.display()
     )
 }
@@ -356,17 +415,30 @@ mod tests {
         dir
     }
 
+    /// Loads and, as a start that got as far as serving does, records.
+    fn start(db: &Path, key: &Path, previous: Option<&Path>, new_key: bool) -> NetmapSigner {
+        let (signer, record) = load_checked_netmap_signer(db, key, previous, new_key).unwrap();
+        record.commit().unwrap();
+        signer
+    }
+
+    fn recorded_key(db: &Path) -> Option<String> {
+        crate::store::netmap_key_record(db).unwrap().0
+    }
+
     #[test]
     fn the_key_nodes_pinned_is_recorded_and_a_lost_one_is_refused() {
         let dir = test_dir("lost");
         let db = db_with_nodes(&dir, 2);
         let key = dir.join("k");
-        let first = load_checked_netmap_signer(&db, &key, None, false).unwrap();
+        let first = start(&db, &key, None, false);
         let recorded = crate::store::netmap_key_record(&db).unwrap();
         assert_eq!(recorded, (Some(first.public_hex()), 2));
-        // Restarts with the same key are fine.
-        let again = load_checked_netmap_signer(&db, &key, None, false).unwrap();
+        // Restarts with the same key are fine, and have nothing to record.
+        let (again, record) = load_checked_netmap_signer(&db, &key, None, false).unwrap();
         assert_eq!(again.public_hex(), first.public_hex());
+        assert_eq!(record.warning(), None);
+        assert_eq!(record.commit().unwrap(), None);
 
         // The key file lost (a restored database, a fresh volume): refused,
         // and no new key is made in its place.
@@ -378,23 +450,79 @@ mod tests {
         assert!(err.contains("2 enrolled"), "{err}");
         assert!(!key.exists());
 
-        // Another key in its place: refused too.
+        // Another key in its place: refused too, saying how to recover if
+        // the recorded key came from a rotation.
         let other = load_netmap_signer(&key, None).unwrap();
         let err = load_checked_netmap_signer(&db, &key, None, false).unwrap_err();
         assert!(err.contains("holds another key"), "{err}");
+        assert!(
+            err.contains("If a key rotation was attempted")
+                && err.contains("pass that key's file as --netmap-previous-key"),
+            "{err}"
+        );
         assert_eq!(
-            crate::store::netmap_key_record(&db).unwrap().0,
+            recorded_key(&db),
             Some(first.public_hex()),
             "the record is kept"
         );
 
-        // --netmap-new-key starts over with it, and records it.
-        let fresh = load_checked_netmap_signer(&db, &key, None, true).unwrap();
+        // --netmap-new-key starts over with it, warns to drop the flag,
+        // and records it once serving.
+        let (fresh, record) = load_checked_netmap_signer(&db, &key, None, true).unwrap();
         assert_eq!(fresh.public_hex(), other.public_hex());
-        assert_eq!(
-            crate::store::netmap_key_record(&db).unwrap().0,
-            Some(other.public_hex())
+        let warning = record.warning().unwrap();
+        assert!(warning.starts_with("warning: "), "{warning}");
+        assert!(
+            warning.contains("remove --netmap-new-key before the next restart"),
+            "{warning}"
         );
+        assert_eq!(recorded_key(&db), Some(first.public_hex()));
+        let line = record.commit().unwrap().unwrap();
+        assert!(line.contains(&other.public_hex()), "{line}");
+        assert!(line.contains(&first.public_hex()), "{line}");
+        assert_eq!(recorded_key(&db), Some(other.public_hex()));
+
+        // The flag left in place: there is nothing to start over from.
+        let err = load_checked_netmap_signer(&db, &key, None, true).unwrap_err();
+        assert!(err.contains("nothing to start over from"), "{err}");
+        assert!(err.contains("remove --netmap-new-key"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_new_key_flag_is_refused_on_the_recorded_key_even_without_nodes() {
+        let dir = test_dir("new-key-same");
+        let db = db_with_nodes(&dir, 0);
+        let key = dir.join("k");
+        // Nothing recorded yet: the flag has nothing to refuse.
+        let k = start(&db, &key, None, true);
+        assert_eq!(recorded_key(&db), Some(k.public_hex()));
+        let err = load_checked_netmap_signer(&db, &key, None, true).unwrap_err();
+        assert!(err.contains("nothing to start over from"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_start_that_fails_before_serving_records_nothing() {
+        let dir = test_dir("unrecorded");
+        let db = db_with_nodes(&dir, 1);
+        let old = dir.join("old");
+        let first = start(&db, &old, None, false);
+        // A rotation that stops before serving (port in use): its record
+        // is dropped, not committed.
+        let key = dir.join("new");
+        let (rotating, record) = load_checked_netmap_signer(&db, &key, Some(&old), false).unwrap();
+        assert_eq!(record.warning(), None);
+        drop(record);
+        assert_ne!(rotating.public_hex(), first.public_hex());
+        assert_eq!(recorded_key(&db), Some(first.public_hex()));
+        // So the old key still starts on its own.
+        let back = start(&db, &old, None, false);
+        assert_eq!(back.public_hex(), first.public_hex());
+        // And a start over that fails is not recorded either.
+        let (_, record) = load_checked_netmap_signer(&db, &key, None, true).unwrap();
+        drop(record);
+        assert_eq!(recorded_key(&db), Some(first.public_hex()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -403,16 +531,13 @@ mod tests {
         let dir = test_dir("rotate");
         let db = db_with_nodes(&dir, 1);
         let old = dir.join("old");
-        let first = load_checked_netmap_signer(&db, &old, None, false).unwrap();
+        let first = start(&db, &old, None, false);
         // A new key file, with the recorded one as --netmap-previous-key.
         let key = dir.join("new");
-        let rotating = load_checked_netmap_signer(&db, &key, Some(&old), false).unwrap();
+        let rotating = start(&db, &key, Some(&old), false);
         let r = rotating.rotation.clone().unwrap();
         assert_eq!(r.from, first.public_hex());
-        assert_eq!(
-            crate::store::netmap_key_record(&db).unwrap().0,
-            Some(rotating.public_hex())
-        );
+        assert_eq!(recorded_key(&db), Some(rotating.public_hex()));
         // Handing over from a key the nodes never pinned is refused.
         let stray = dir.join("stray");
         load_netmap_signer(&stray, None).unwrap();
@@ -424,6 +549,10 @@ mod tests {
         load_netmap_signer(&third, None).unwrap();
         let err = load_checked_netmap_signer(&db, &third, Some(&stray), false).unwrap_err();
         assert!(err.contains("holds another key"), "{err}");
+        // Going back to the old key: refused, and the hint recovers it.
+        assert!(load_checked_netmap_signer(&db, &old, None, false).is_err());
+        let back = start(&db, &old, Some(&key), false);
+        assert_eq!(back.public_hex(), first.public_hex());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -433,22 +562,28 @@ mod tests {
         let dir = test_dir("empty");
         let db = db_with_nodes(&dir, 0);
         let key = dir.join("k");
-        let first = load_checked_netmap_signer(&db, &key, None, false).unwrap();
+        let first = start(&db, &key, None, false);
         std::fs::remove_file(&key).unwrap();
-        let second = load_checked_netmap_signer(&db, &key, None, false).unwrap();
+        let (second, record) = load_checked_netmap_signer(&db, &key, None, false).unwrap();
         assert_ne!(second.public_hex(), first.public_hex());
         assert_eq!(
-            crate::store::netmap_key_record(&db).unwrap().0,
-            Some(second.public_hex())
+            record.warning(),
+            None,
+            "not a start over: no node pinned it"
         );
+        record.commit().unwrap();
+        assert_eq!(recorded_key(&db), Some(second.public_hex()));
         let _ = std::fs::remove_dir_all(&dir);
 
         // A database from before #464 (nodes, no record): they pinned
-        // nothing, so the key is created and recorded.
+        // nothing, so the key is created and recorded, without a line
+        // about a key it replaces.
         let dir = test_dir("legacy");
         let db = db_with_nodes(&dir, 3);
         let key = dir.join("k");
-        let k = load_checked_netmap_signer(&db, &key, None, false).unwrap();
+        let (k, record) = load_checked_netmap_signer(&db, &key, None, false).unwrap();
+        assert_eq!(crate::store::netmap_key_record(&db).unwrap(), (None, 3));
+        assert_eq!(record.commit().unwrap(), None);
         assert_eq!(
             crate::store::netmap_key_record(&db).unwrap(),
             (Some(k.public_hex()), 3)
