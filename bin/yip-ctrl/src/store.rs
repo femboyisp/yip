@@ -586,20 +586,14 @@ fn make_private(db_path: &Path) -> std::io::Result<()> {
         // Created only when missing. An existing file is never opened here:
         // closing another descriptor on it would drop the POSIX locks a
         // connection holds on it (#478).
-        match create(true) {
-            Ok(_) => {}
-            // A link to a missing file: create that file, 0600, rather than
-            // leave SQLite to create it with the umask's mode. It is new, so
-            // no connection holds it.
-            Err(e)
-                if e.kind() == std::io::ErrorKind::AlreadyExists
-                    && std::fs::metadata(db_path)
-                        .is_err_and(|m| m.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                create(false)?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
+        // If that fails and there is still no file, the path may be a link
+        // to a missing one: create that file, 0600, rather than leave SQLite
+        // to create it with the umask's mode. It is new, so no connection
+        // holds it. Any other failure shows here or when the mode is set.
+        let missing =
+            || std::fs::metadata(db_path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if create(true).is_err() && missing() {
+            create(false)?;
         }
         std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600))?;
         for suffix in ["-wal", "-shm"] {
