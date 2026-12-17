@@ -6,11 +6,21 @@ use super::*;
 /// A header check is one SipHash, so this bounds that work to a few ms/s.
 pub(super) const ROAM_TRIAL_KEYS_PER_SEC: u32 = 200_000;
 
-/// Outcome of trying one peer's session keys on an obfuscated datagram.
-enum SessionUnmask {
-    Accepted(Vec<u8>),
-    Junk,
+/// The key that wrapped an obfuscated datagram, and the type it reads, as
+/// judged by [`PeerManager::read_envelope`].
+pub(super) enum Reading {
+    /// Peer `idx`'s session key: a session type or junk.
+    Session {
+        idx: usize,
+        key: [u8; 16],
+        ptype: u8,
+    },
+    /// The network key: a handshake type or junk.
+    Network { key: [u8; 16], ptype: u8 },
+    /// No key gives a type that belongs under it.
     NoMatch,
+    /// The roaming trial ran out of budget before every peer was tried.
+    OverBudget,
 }
 
 /// Types an established session sends under its session obfuscation key.
@@ -49,123 +59,171 @@ impl PeerManager {
         self.deobf_ingress_at(src, dg, 0)
     }
 
-    /// [`deobf_ingress`](Self::deobf_ingress) at `now_ms`.
+    /// [`deobf_ingress`](Self::deobf_ingress) at `now_ms`: unmask `dg` with
+    /// the key [`read_envelope`](Self::read_envelope) picks. Junk is dropped.
     ///
-    /// Order:
-    /// (a) If `src` is a known `Established` peer, try that peer's session
-    ///     keys; accept only `Data`/`Control`/`EncryptedControl`/`Gossip`.
-    /// (b) Otherwise, or if (a) did not yield one of those, try the network
-    ///     `obf_key`; accept only handshakes, whole or fragmented. This covers
-    ///     a brand-new peer's `Init` and a re-handshake from a known source.
-    /// (a') Otherwise the sender may be an `Established` peer that roamed to
-    ///     a new source: trial every `Established` peer's session keys.
-    ///
-    /// The envelope has no integrity check, so a wrong key "succeeds" now and
-    /// then (a plausible type byte and length). Trying the network key BEFORE
-    /// the roaming trial is what keeps a new peer's handshake from being
-    /// claimed by some established peer's key; with thousands of peers that
-    /// happened to a large share of handshakes. The roaming trial costs one
-    /// key check per established peer, so it first checks only the header
-    /// ([`yip_obf::peek_header`], one SipHash) and is capped at
-    /// [`ROAM_TRIAL_KEYS_PER_SEC`] key checks per second: unmatched datagrams
-    /// cannot cost O(peers) work without bound, and a roamed peer that misses
-    /// the budget gets through on a later packet, keepalive or re-handshake.
-    /// A mis-claimed datagram is still safe: the inner AEAD rejects it.
+    /// The roaming trial costs up to one key check per established peer, so it
+    /// is capped at [`ROAM_TRIAL_KEYS_PER_SEC`] key checks per second:
+    /// unmatched datagrams cannot cost O(peers) work without bound, and a
+    /// roamed peer that misses the budget gets through on a later packet,
+    /// keepalive or re-handshake.
     pub(super) fn deobf_ingress_at(
         &mut self,
         src: SocketAddr,
         dg: &[u8],
         now_ms: u64,
     ) -> Option<Vec<u8>> {
-        // (a) established peer whose endpoint matches src.
-        let known = self.established_at(src);
-        if let Some(idx) = known {
-            match self.try_session_keys(idx, dg, false) {
-                SessionUnmask::Accepted(plain) => return Some(plain),
-                SessionUnmask::Junk => return None,
-                SessionUnmask::NoMatch => {}
-            }
-        }
-        // (b) pre-session network key → handshakes only.
-        if let Some(key) = self.obf_key {
-            if let Some((ptype, body)) = yip_obf::deobfuscate(&key, dg) {
-                if ptype == yip_obf::JUNK_TYPE {
-                    return None; // idle-cover decoy: inert, dropped, no fall-through
-                }
-                if is_handshake_type(ptype) {
-                    return Some(reassemble(ptype, &body));
-                }
-            }
-        }
-        // (a') roaming fallback, header-checked and budgeted.
         if now_ms.saturating_sub(self.roam_window_start_ms) >= 1_000 {
             self.roam_window_start_ms = now_ms;
             self.roam_keys_tried = 0;
         }
-        for idx in 0..self.peers.len() {
-            if Some(idx) == known
-                || !matches!(self.peers[idx].state, PeerSessionState::Established(_))
-            {
-                continue;
+        let mut budget = ROAM_TRIAL_KEYS_PER_SEC.saturating_sub(self.roam_keys_tried);
+        let reading = self.read_envelope(src, dg, &mut budget);
+        self.roam_keys_tried = ROAM_TRIAL_KEYS_PER_SEC - budget;
+        let (key, ptype) = match reading {
+            Reading::Session { idx, key, ptype } => {
+                self.note_session_recv(idx, ptype);
+                (key, ptype)
             }
-            if self.roam_keys_tried >= ROAM_TRIAL_KEYS_PER_SEC {
+            Reading::Network { key, ptype } => (key, ptype),
+            Reading::NoMatch => return None,
+            Reading::OverBudget => {
                 self.metrics.record_drop(1);
                 return None;
             }
-            match self.try_session_keys(idx, dg, true) {
-                SessionUnmask::Accepted(plain) => return Some(plain),
-                SessionUnmask::Junk => return None,
-                SessionUnmask::NoMatch => {}
-            }
+        };
+        if ptype == yip_obf::JUNK_TYPE {
+            return None; // idle-cover decoy: inert, dropped
         }
-        None
+        let (ptype, body) = yip_obf::deobfuscate(&key, dg)?;
+        Some(reassemble(ptype, &body))
     }
 
-    /// Try peer `idx`'s session obfuscation keys on `dg`. With `budgeted`,
-    /// each key costs one unit of the roaming budget and is header-checked
-    /// before the full unmask.
-    fn try_session_keys(&mut self, idx: usize, dg: &[u8], budgeted: bool) -> SessionUnmask {
+    /// Which key wrapped `dg`, and the type it reads. The receive path
+    /// ([`deobf_ingress_at`](Self::deobf_ingress_at)) and the worker shards'
+    /// forwarding check ([`is_shard0_control_datagram`]) both go by this, so
+    /// they cannot disagree on what is a handshake: only the roaming trial,
+    /// which comes after the network key, depends on `roam_budget`.
+    ///
+    /// Order:
+    /// (a) If `src` is a known `Established` peer, try that peer's session
+    ///     keys; accept only session types and junk.
+    /// (b) Otherwise, or if (a) did not yield one of those, try the network
+    ///     `obf_key`; accept only handshakes, whole or fragmented, and junk.
+    ///     This covers a brand-new peer's `Init` and a re-handshake from a
+    ///     known source.
+    /// (a') Otherwise the sender may be an `Established` peer that roamed to
+    ///     a new source: trial every other `Established` peer's session keys,
+    ///     each key costing one of `roam_budget`.
+    ///
+    /// The envelope has no integrity check, so a wrong key yields a plausible
+    /// type byte and length now and then. Every key is therefore read with
+    /// [`yip_obf::peek_strict`]: the padding unmasks to zeros under the right
+    /// key and to random bytes under a wrong one, which rules out nearly all
+    /// wrong readings. A session-key reading with no padding has no such
+    /// evidence; it gives way when the network key reads the datagram as a
+    /// handshake whose padding checks out (#472: a rekey fragment from an
+    /// established peer). Trying the network key BEFORE the roaming trial
+    /// keeps a new peer's handshake from being claimed by some established
+    /// peer's key; with thousands of peers that happened to a large share of
+    /// handshakes. A mis-claimed datagram is still safe: the inner AEAD
+    /// rejects it.
+    ///
+    /// [`is_shard0_control_datagram`]: Self::is_shard0_control_datagram
+    pub(super) fn read_envelope(
+        &self,
+        src: SocketAddr,
+        dg: &[u8],
+        roam_budget: &mut u32,
+    ) -> Reading {
+        // (a) established peer whose endpoint matches src.
+        let known = self.established_at(src);
+        if let Some(reading) =
+            known.and_then(|idx| self.session_reading(idx, dg, &mut { u32::MAX }))
+        {
+            return reading;
+        }
+        // (b) pre-session network key → handshakes only.
+        if let Some(key) = self.obf_key {
+            if let Some((ptype, ..)) = yip_obf::peek_strict(&key, dg) {
+                if ptype == yip_obf::JUNK_TYPE || is_handshake_type(ptype) {
+                    return Reading::Network { key, ptype };
+                }
+            }
+        }
+        // (a') roaming fallback, budgeted.
+        for (idx, peer) in self.peers.iter().enumerate() {
+            if Some(idx) == known || !matches!(peer.state, PeerSessionState::Established(_)) {
+                continue;
+            }
+            if *roam_budget == 0 {
+                return Reading::OverBudget;
+            }
+            if let Some(reading) = self.session_reading(idx, dg, roam_budget) {
+                return reading;
+            }
+        }
+        Reading::NoMatch
+    }
+
+    /// What peer `idx`'s session obfuscation keys read in `dg`, if it belongs
+    /// under one of them. Each key tried costs one of `budget`.
+    fn session_reading(&self, idx: usize, dg: &[u8], budget: &mut u32) -> Option<Reading> {
         let PeerSessionState::Established(ref epochs) = self.peers[idx].state else {
-            return SessionUnmask::NoMatch;
+            return None;
         };
         let mut keys = epochs.candidate_obf_keys();
         if keys.is_empty() {
-            if let Some(k) = self.peers[idx].session_obf_key {
-                keys.push(k);
-            }
+            keys.extend(self.peers[idx].session_obf_key);
         }
-        for key in keys {
-            if budgeted {
-                self.roam_keys_tried = self.roam_keys_tried.saturating_add(1);
-                // One SipHash block rejects nearly every wrong key; the type
-                // is checked after the full unmask below.
-                if yip_obf::peek_header(&key, dg).is_none() {
-                    continue;
-                }
+        keys.into_iter().find_map(|key| {
+            *budget = budget.saturating_sub(1);
+            let (ptype, _, pad) = yip_obf::peek_strict(&key, dg)?;
+            if ptype != yip_obf::JUNK_TYPE && !is_session_type(ptype) {
+                return None;
             }
-            let Some((ptype, body)) = yip_obf::deobfuscate(&key, dg) else {
-                continue;
-            };
+            // No padding is no evidence for this key; a padded handshake
+            // under the network key is.
+            if pad == 0 && self.network_key_reads_padded_handshake(dg) {
+                return None;
+            }
+            Some(Reading::Session { idx, key, ptype })
+        })
+    }
+
+    /// Whether the network key reads `dg` as a handshake with padding that
+    /// unmasks to zeros: strong evidence that it was wrapped under that key.
+    fn network_key_reads_padded_handshake(&self, dg: &[u8]) -> bool {
+        self.obf_key
+            .and_then(|key| yip_obf::peek_strict(&key, dg))
+            .is_some_and(|(ptype, _, pad)| is_handshake_type(ptype) && pad > 0)
+    }
+
+    /// Tell peer `idx`'s DAITA engine a datagram of `ptype` arrived under its
+    /// session key.
+    fn note_session_recv(&mut self, idx: usize, ptype: u8) {
+        if let Some(engine) = &mut self.peers[idx].daita_engine {
+            let now = std::time::Instant::now();
+            let _ = engine.on_tunnel_recv(now);
             if ptype == yip_obf::JUNK_TYPE {
-                if let Some(engine) = &mut self.peers[idx].daita_engine {
-                    let now = std::time::Instant::now();
-                    let _ = engine.on_tunnel_recv(now);
-                    let _ = engine.on_padding_recv(now);
-                }
-                return SessionUnmask::Junk; // idle-cover decoy: inert, dropped
-            }
-            if is_session_type(ptype) {
-                if let Some(engine) = &mut self.peers[idx].daita_engine {
-                    let now = std::time::Instant::now();
-                    let _ = engine.on_tunnel_recv(now);
-                    if ptype == PacketType::Data as u8 || ptype == PacketType::SteeredData as u8 {
-                        let _ = engine.on_normal_recv(now);
-                    }
-                }
-                return SessionUnmask::Accepted(reassemble(ptype, &body));
+                let _ = engine.on_padding_recv(now);
+            } else if ptype == PacketType::Data as u8 || ptype == PacketType::SteeredData as u8 {
+                let _ = engine.on_normal_recv(now);
             }
         }
-        SessionUnmask::NoMatch
+    }
+
+    /// Whether this is a worker shard handed a handshake of type `ptype`.
+    /// Shard 0 owns every handshake: only it has the membership to check the
+    /// peer's certificate against, and only it shares new epochs with the
+    /// other shards. A worker forwards handshakes to shard 0 before it gets
+    /// here; whatever else reaches it is dropped, however it was classified.
+    pub(super) fn worker_refuses_handshake(&self, ptype: u8) -> bool {
+        let refuse = self.shard_id != 0 && is_handshake_type(ptype);
+        if refuse {
+            self.metrics.record_drop(1);
+        }
+        refuse
     }
 
     /// Build a plaintext JUNK decoy datagram `[JUNK_TYPE][random body]`. The
@@ -212,7 +270,7 @@ impl PeerManager {
     }
 
     /// Wrap every egress datagram in `dgs` in place via `yip_obf::obfuscate`
-    /// (masked type + random padding), so the `PacketType` byte never appears on
+    /// (masked type + random-length zero padding), so the `PacketType` byte never appears on
     /// the wire. Datagrams addressed to a relay server carry a plaintext
     /// `yip_rendezvous::Message` rather than a `[PacketType][…]` tunnel
     /// datagram, so they are wrapped whole (no leading byte stripped) under the
@@ -426,14 +484,28 @@ mod tests {
     /// Build an obf-on `PeerManager` with a single `Established` peer at a
     /// known endpoint and a known `session_obf_key`, plus a plaintext
     /// `[Data][body]` datagram as `deobf_ingress` would return it — the
-    /// shared fixture for the roaming trial-fallback tests below.
+    /// shared fixture for the roaming trial-fallback tests below. Both
+    /// obfuscation keys are the same on every run.
     fn established_obf_peer_with_data() -> (PeerManager, [u8; 16], Vec<u8>) {
+        established_obf_peer_with_ids([31u8; 32], [32u8; 32], [30u8; 32])
+    }
+
+    /// [`established_obf_peer_with_data`] with the given static keys, for
+    /// tests that run a real handshake over it.
+    fn established_obf_peer_with_ids(
+        local_priv: [u8; 32],
+        local_pub: [u8; 32],
+        peer_pub: [u8; 32],
+    ) -> (PeerManager, [u8; 16], Vec<u8>) {
         const TAG: u64 = 0x9999_1111_2222_3333;
         let peer_ep: SocketAddr = "10.0.0.30:3030".parse().unwrap();
-        let peer = peer_cfg(30, "10.0.0.30:3030");
+        let peer = PeerConfig {
+            public_key: peer_pub,
+            ..peer_cfg(30, "10.0.0.30:3030")
+        };
         let mut pm = PeerManager::new(
-            [31u8; 32],
-            [32u8; 32],
+            local_priv,
+            local_pub,
             &[peer],
             TunnelMode::L3Tun,
             None,
@@ -442,7 +514,7 @@ mod tests {
         );
         pm.set_obf_psk(Some([0xCCu8; 32]));
 
-        let dp = fake_established_dataplane_with_obf(TAG, peer_ep, true);
+        let dp = fake_established_dataplane_with_hp_key(TAG, peer_ep, true, Some([0x5E; 16]));
         let sess = dp.obf_key().unwrap();
         pm.peers[0].state =
             PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp), 0)));
@@ -831,6 +903,389 @@ mod tests {
                 .expect("fragment is masked with the network key");
             assert_eq!(ptype, PacketType::HandshakeFrag as u8);
             assert_eq!(pm_b.deobf_ingress(ep_a, dg).as_ref(), Some(want));
+        }
+    }
+
+    // ── #472: which key wrapped a datagram ──────────────────────────────────
+    //
+    // These build envelopes with a chosen nonce, so each search below walks
+    // nonces 0, 1, 2, ... and is deterministic for the keys at hand.
+
+    /// The envelope keystream for `nonce`: SipHash24(key, nonce ‖ counter_be)
+    /// per 8-byte block, as `yip_obf` builds it.
+    fn keystream_at(key: &[u8; 16], nonce: u64, n: usize) -> Vec<u8> {
+        use std::hash::Hasher;
+        let mut out = Vec::with_capacity(n + 8);
+        let mut counter = 0u64;
+        while out.len() < n {
+            let mut h = siphasher::sip::SipHasher24::new_with_key(key);
+            h.write(&nonce.to_be_bytes());
+            h.write(&counter.to_be_bytes());
+            out.extend_from_slice(&h.finish().to_be_bytes());
+            counter += 1;
+        }
+        out.truncate(n);
+        out
+    }
+
+    /// An envelope of `(ptype, body)` with `pad` padding under `key` and
+    /// `nonce`, byte for byte what `yip_obf::obfuscate` would send.
+    fn wrap_at(key: &[u8; 16], nonce: u64, ptype: u8, body: &[u8], pad: usize) -> Vec<u8> {
+        let mut region = vec![ptype];
+        region.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
+        region.extend_from_slice(body);
+        region.resize(region.len() + pad, 0);
+        let ks = keystream_at(key, nonce, region.len());
+        let mut dg = nonce.to_be_bytes().to_vec();
+        dg.extend(region.iter().zip(ks).map(|(b, k)| b ^ k));
+        dg
+    }
+
+    /// The type a key reads, and how many bytes it leaves after the body
+    /// (`None` when the length overruns the datagram).
+    fn reading(key: &[u8; 16], dg: &[u8]) -> Option<(u8, usize)> {
+        yip_obf::peek_header(key, dg).map(|(t, len)| (t, dg.len() - yip_obf::NONCE_LEN - 3 - len))
+    }
+
+    /// `plain` (type byte and body) wrapped under `key` with `pad` padding, at
+    /// the first nonce where `misread` holds for what `other` reads.
+    fn wrap_where(
+        key: &[u8; 16],
+        other: &[u8; 16],
+        plain: &[u8],
+        pad: usize,
+        misread: impl Fn(u8, usize) -> bool,
+    ) -> Vec<u8> {
+        (0..10_000_000u64)
+            .map(|n| wrap_at(key, n, plain[0], &plain[1..], pad))
+            .find(|dg| reading(other, dg).is_some_and(|(t, rest)| misread(t, rest)))
+            .expect("a nonce the other key misreads")
+    }
+
+    /// The first fragment of a rekey.
+    fn rekey_fragment() -> Vec<u8> {
+        let mut full = vec![PacketType::HandshakeInit as u8];
+        full.extend_from_slice(&[0x5Au8; 1500]);
+        let frag = yip_wire::fragment::chunk_handshake_datagram(&full, 600, 7).swap_remove(0);
+        assert_eq!(frag[0], PacketType::HandshakeFrag as u8);
+        frag
+    }
+
+    /// Each key is believed only for the types sent under it: junk under both,
+    /// handshakes under the network key, session traffic under a session key.
+    /// Junk under the network key ends the search before the roaming trial.
+    #[test]
+    fn each_key_is_believed_only_for_its_own_types() {
+        let (mut pm, sess, _) = established_obf_peer_with_data();
+        let net = pm.obf_key.expect("obf on");
+        let ep = pm.peers[0].endpoint.unwrap();
+        let roamed: SocketAddr = "198.51.100.77:4242".parse().unwrap();
+        for ptype in 0..=yip_obf::JUNK_TYPE + 1 {
+            let junk = ptype == yip_obf::JUNK_TYPE;
+            let net_dg = wrap_at(&net, 1, ptype, &[7; 40], 16);
+            let sess_dg = wrap_at(&sess, 1, ptype, &[7; 40], 16);
+            for src in [ep, roamed] {
+                let mut budget = 9;
+                let by_net = matches!(
+                    pm.read_envelope(src, &net_dg, &mut budget),
+                    Reading::Network { key, ptype: t } if key == net && t == ptype
+                );
+                assert_eq!(by_net, junk || is_handshake_type(ptype), "type {ptype}");
+                assert_eq!(budget == 9, by_net || src == ep, "type {ptype}");
+                let by_sess = matches!(
+                    pm.read_envelope(src, &sess_dg, &mut 9),
+                    Reading::Session { idx: 0, key, ptype: t } if key == sess && t == ptype
+                );
+                assert_eq!(by_sess, junk || is_session_type(ptype), "type {ptype}");
+                assert_eq!(
+                    pm.deobf_ingress(src, &net_dg).is_some(),
+                    is_handshake_type(ptype)
+                );
+                assert_eq!(
+                    pm.deobf_ingress(src, &sess_dg).is_some(),
+                    is_session_type(ptype)
+                );
+            }
+        }
+    }
+
+    /// #472: a network-key fragment from an established peer's endpoint that
+    /// its session key reads as session traffic is still the fragment. On the
+    /// old path the session key claimed it and the fragment was lost. (Implied
+    /// padding of 1-7 bytes is skipped: those could unmask to zeros by chance.)
+    #[test]
+    fn rekey_fragment_a_session_key_misreads_is_still_the_fragment() {
+        let (mut pm, sess, _) = established_obf_peer_with_data();
+        let net = pm.obf_key.expect("obf on");
+        let ep = pm.peers[0].endpoint.unwrap();
+        let frag = rekey_fragment();
+        let dg = wrap_where(&net, &sess, &frag, 16, |t, rest| {
+            is_session_type(t) && (rest == 0 || rest >= 8)
+        });
+        assert!(yip_obf::deobfuscate(&sess, &dg).is_some_and(|(t, _)| is_session_type(t)));
+        assert_eq!(pm.deobf_ingress(ep, &dg), Some(frag));
+    }
+
+    /// #472: the same when the session key reads it as a decoy, which used to
+    /// drop it.
+    #[test]
+    fn rekey_fragment_a_session_key_reads_as_junk_is_still_the_fragment() {
+        let (mut pm, sess, _) = established_obf_peer_with_data();
+        let net = pm.obf_key.expect("obf on");
+        let ep = pm.peers[0].endpoint.unwrap();
+        let frag = rekey_fragment();
+        let dg = wrap_where(&net, &sess, &frag, 16, |t, rest| {
+            t == yip_obf::JUNK_TYPE && (rest == 0 || rest >= 8)
+        });
+        assert_eq!(pm.deobf_ingress(ep, &dg), Some(frag));
+    }
+
+    /// #472: a session-key reading with no padding left over passes the
+    /// padding check by construction. A padded handshake under the network key
+    /// then wins.
+    #[test]
+    fn unpadded_session_reading_gives_way_to_a_padded_handshake() {
+        let (mut pm, sess, _) = established_obf_peer_with_data();
+        let net = pm.obf_key.expect("obf on");
+        let ep = pm.peers[0].endpoint.unwrap();
+        let body = [0x42u8; 100];
+        // The session key's length field reads `body.len() + pad` exactly when
+        // the two keystreams differ there by `body.len() ^ (body.len() + pad)`.
+        let (dg, _) = (0..10_000_000u64)
+            .find_map(|n| {
+                let probe = wrap_at(&net, n, PacketType::HandshakeFrag as u8, &body, 0);
+                let (t, len) = yip_obf::peek_header(&sess, &[&probe[..], &[0u8; 65_536]].concat())?;
+                let pad = len
+                    .checked_sub(body.len())
+                    .filter(|p| (1..=600).contains(p))?;
+                is_session_type(t).then(|| {
+                    let dg = wrap_at(&net, n, PacketType::HandshakeFrag as u8, &body, pad);
+                    (dg, pad)
+                })
+            })
+            .expect("a nonce whose session reading has no padding");
+        let (t, _, pad) = yip_obf::peek_strict(&sess, &dg).expect("strictly plausible");
+        assert!(is_session_type(t));
+        assert_eq!(pad, 0);
+        let mut want = vec![PacketType::HandshakeFrag as u8];
+        want.extend_from_slice(&body);
+        assert_eq!(pm.deobf_ingress(ep, &dg), Some(want));
+    }
+
+    /// #472: and the other way: a real session packet with no padding stays
+    /// session traffic when the network key reads it as a handshake that
+    /// carries no padding either (no evidence for the network key).
+    #[test]
+    fn unpadded_session_packet_beats_an_unpadded_handshake_reading() {
+        let (mut pm, sess, plaintext) = established_obf_peer_with_data();
+        let net = pm.obf_key.expect("obf on");
+        let ep = pm.peers[0].endpoint.unwrap();
+        // With the fixture's keys, the two keystreams agree on the length field
+        // at this nonce, so neither key leaves padding (checked below).
+        let dg = wrap_at(&sess, 2_259_357, plaintext[0], &plaintext[1..], 0);
+        assert!(reading(&net, &dg).is_some_and(|(t, rest)| is_handshake_type(t) && rest == 0));
+        assert_eq!(pm.deobf_ingress(ep, &dg), Some(plaintext));
+    }
+
+    /// #472: a roamed peer's session packet that the network key reads as a
+    /// handshake, with padding that is not zeros, still reaches the roaming
+    /// trial. On the old path it was taken for a handshake.
+    #[test]
+    fn roamed_session_packet_the_network_key_misreads_is_still_session_traffic() {
+        let (mut pm, sess, plaintext) = established_obf_peer_with_data();
+        let net = pm.obf_key.expect("obf on");
+        let dg = wrap_where(&sess, &net, &plaintext, 0, |t, rest| {
+            is_handshake_type(t) && rest >= 8
+        });
+        assert!(yip_obf::deobfuscate(&net, &dg).is_some_and(|(t, _)| is_handshake_type(t)));
+        let roamed: SocketAddr = "198.51.100.77:4242".parse().unwrap();
+        assert_eq!(pm.deobf_ingress_at(roamed, &dg, 0), Some(plaintext));
+    }
+
+    // ── #472: worker shards leave handshakes to shard 0 ─────────────────────
+
+    /// A worker shard (shard 1 of 2) with an established peer, a real rekey
+    /// Init from that peer whose certificate advertises a route, and the
+    /// network and session obfuscation keys.
+    fn worker_and_rekey_init() -> (PeerManager, Vec<u8>, [u8; 16], [u8; 16]) {
+        let local = yip_crypto::generate_keypair();
+        let peer = yip_crypto::generate_keypair();
+        yip_crypto::register_test_peer_key(local.public, local.private);
+        let (mut pm, sess, _) =
+            established_obf_peer_with_ids(local.private, local.public, peer.public);
+        pm.set_num_shards(2);
+        pm.set_shard_id(1);
+        let mut cert = mk_cert(&test_ca(), peer.public, [9u8; 32]);
+        cert.set_node_ipv4(std::net::Ipv4Addr::new(10, 66, 0, 2), 24);
+        let mut cert_bytes = Vec::new();
+        cert.encode(&mut cert_bytes);
+        let (_, init) = HandshakeState::start_initiator(
+            &peer.private,
+            &local.public,
+            &crate::handshake::frame_init_payload(&cert_bytes),
+        )
+        .unwrap();
+        assert_eq!(init[0], PacketType::HandshakeInit as u8);
+        let net = pm.obf_key.expect("obf on");
+        (pm, init, net, sess)
+    }
+
+    /// Whether peer 0 gained anything from a handshake: a new epoch (in place
+    /// or queued for the other shards) or certificate routes.
+    fn took_handshake(pm: &mut PeerManager) -> bool {
+        let PeerSessionState::Established(ref epochs) = pm.peers[0].state else {
+            panic!("the session must survive");
+        };
+        let next = epochs.next.is_some();
+        let pubkey = pm.peers[0].pubkey;
+        next || !pm.route_table_v4.cert_routes_for(&pubkey).is_empty()
+            || !pm.drain_new_epochs().is_empty()
+    }
+
+    /// Any type the old worker check kept on the worker, at a nonce where the
+    /// leftover bytes cannot unmask to zeros by chance.
+    fn kept_on_worker(t: u8, rest: usize) -> bool {
+        rest >= 8
+            && (t == yip_obf::JUNK_TYPE
+                || t == PacketType::Data as u8
+                || t == PacketType::SteeredData as u8
+                || t == PacketType::Control as u8)
+    }
+
+    /// #472: a fragment the session key misreads as data goes to shard 0.
+    #[test]
+    fn worker_forwards_a_fragment_the_session_key_misreads() {
+        let (mut pm, _, net, sess) = worker_and_rekey_init();
+        let ep = pm.peers[0].endpoint.unwrap();
+        let dg = wrap_where(&net, &sess, &rekey_fragment(), 16, kept_on_worker);
+        assert!(pm.is_shard0_control_datagram(ep, &dg));
+        assert!(matches!(pm.on_udp(ep, &dg, 0), DispatchOut::None));
+        assert!(!took_handshake(&mut pm));
+    }
+
+    /// #472: so does a whole Init, and a worker handed it anyway installs no
+    /// epoch and no routes. Shard 0 takes the same datagram.
+    #[test]
+    fn worker_forwards_an_init_the_session_key_misreads() {
+        let (mut pm, init, net, sess) = worker_and_rekey_init();
+        let ep = pm.peers[0].endpoint.unwrap();
+        let dg = wrap_where(&net, &sess, &init, 16, kept_on_worker);
+        assert!(pm.is_shard0_control_datagram(ep, &dg));
+        assert!(matches!(pm.on_udp(ep, &dg, 0), DispatchOut::None));
+        assert!(!took_handshake(&mut pm));
+
+        pm.set_shard_id(0);
+        assert!(matches!(pm.on_udp(ep, &dg, 0), DispatchOut::Udp(_)));
+        assert!(took_handshake(&mut pm));
+    }
+
+    /// #472: the worker's refusal alone, with nothing asked of
+    /// `is_shard0_control_datagram`: an Init, whole or in fragments, with
+    /// obfuscation on or off. The fragments must not reach the reassembler.
+    #[test]
+    fn worker_refuses_an_init_handed_to_it() {
+        for (obf, max_len) in [(true, 4_000), (true, 600), (false, 4_000), (false, 600)] {
+            let (mut pm, init, net, _) = worker_and_rekey_init();
+            let ep = pm.peers[0].endpoint.unwrap();
+            if !obf {
+                pm.set_obf_psk(None);
+            }
+            let dgs: Vec<Vec<u8>> = yip_wire::fragment::chunk_handshake_datagram(&init, max_len, 7)
+                .iter()
+                .map(|p| match obf {
+                    true => yip_obf::obfuscate(&net, p[0], &p[1..], 16).unwrap(),
+                    false => p.clone(),
+                })
+                .collect();
+            assert_eq!(dgs.len() > 1, max_len == 600);
+            for dg in &dgs {
+                assert!(matches!(pm.on_udp(ep, dg, 0), DispatchOut::None));
+            }
+            assert!(!took_handshake(&mut pm), "obf {obf}, max {max_len}");
+
+            pm.set_shard_id(0);
+            if dgs.len() > 1 {
+                pm.on_udp(ep, dgs.last().unwrap(), 0);
+                assert!(!took_handshake(&mut pm), "the worker kept fragments");
+            }
+            for dg in &dgs {
+                pm.on_udp(ep, dg, 0);
+            }
+            assert!(took_handshake(&mut pm), "obf {obf}, max {max_len}");
+        }
+    }
+
+    /// #472: a worker refuses a response too, and leaves its state alone.
+    #[test]
+    fn worker_refuses_a_handshake_response_handed_to_it() {
+        let local = yip_crypto::generate_keypair();
+        let peer = yip_crypto::generate_keypair();
+        yip_crypto::register_test_peer_key(peer.public, peer.private);
+        let ep: SocketAddr = "10.0.0.30:3030".parse().unwrap();
+        let cfg = PeerConfig {
+            public_key: peer.public,
+            pq_public_key: None,
+            ..peer_cfg(30, "10.0.0.30:3030")
+        };
+        let mut pm = PeerManager::new(
+            local.private,
+            local.public,
+            &[cfg],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        let init = pm.begin_handshake(0, ep, false, 0).unwrap();
+        let (_, resp, _, _) =
+            HandshakeState::start_responder(&peer.private, &init[0].bytes, &[]).unwrap();
+        pm.set_num_shards(2);
+        pm.set_shard_id(1);
+        assert!(matches!(pm.on_udp(ep, &resp, 1), DispatchOut::None));
+        assert!(matches!(
+            pm.peers[0].state,
+            PeerSessionState::Handshaking(_)
+        ));
+        pm.set_shard_id(0);
+        pm.on_udp(ep, &resp, 1);
+        assert!(established_tag(&pm, 0).is_some());
+    }
+
+    /// #472: and a handshake delivered by a relay, whole or in fragments.
+    #[test]
+    fn worker_refuses_a_relayed_init_handed_to_it() {
+        for max_len in [4_000, 600] {
+            let local = yip_crypto::generate_keypair();
+            let peer = yip_crypto::generate_keypair();
+            yip_crypto::register_test_peer_key(local.public, local.private);
+            let cfg = PeerConfig {
+                public_key: peer.public,
+                endpoint: None,
+                ..peer_cfg(30, "10.0.0.30:3030")
+            };
+            let (mut pm, _sent) = pm_with_mock_rdv(&local, &[cfg]);
+            pm.set_num_shards(2);
+            pm.set_shard_id(1);
+            let (_, init) = HandshakeState::start_initiator(
+                &peer.private,
+                &local.public,
+                &crate::handshake::frame_init_payload(&[]),
+            )
+            .unwrap();
+            let dgs: Vec<Vec<u8>> = yip_wire::fragment::chunk_handshake_datagram(&init, max_len, 7)
+                .iter()
+                .map(|p| wrap_relay_deliver(&pm, p))
+                .collect();
+            for dg in &dgs {
+                assert!(matches!(pm.on_udp(mock_server(), dg, 0), DispatchOut::None));
+            }
+            assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
+            assert!(!pm.peers[0].relay);
+            pm.set_shard_id(0);
+            for dg in &dgs {
+                pm.on_udp(mock_server(), dg, 0);
+            }
+            assert!(established_tag(&pm, 0).is_some(), "max {max_len}");
         }
     }
 
