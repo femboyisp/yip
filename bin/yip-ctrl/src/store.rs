@@ -2055,20 +2055,19 @@ mod tests {
             let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{}", p.display());
         }
-        // An existing database is tightened by path, never opened (#478):
-        // opening and closing another descriptor on it would drop the
-        // serving connection's locks. One that cannot be opened shows it
-        // (except to root, which opens anything: then this proves less).
+        // An existing database is tightened by path, its contents kept.
         std::fs::write(&db, b"kept").unwrap();
-        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let unopenable = std::fs::OpenOptions::new().write(true).open(&db).is_err();
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
         make_private(&db).unwrap();
         let mode = std::fs::metadata(&db).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(std::fs::read(&db).unwrap(), b"kept");
-        if !unopenable {
-            eprintln!("running as root: an unopenable database cannot be made");
-        }
+        // It is never opened (#478): closing another descriptor on it would
+        // drop the serving connection's locks. A directory shows it, since
+        // nobody, root included, can open one for writing.
+        let unopenable = dir.join("unopenable.db");
+        std::fs::create_dir(&unopenable).unwrap();
+        make_private(&unopenable).unwrap();
 
         // A link to a missing database: its target is created 0600, not
         // left to SQLite and the umask.
