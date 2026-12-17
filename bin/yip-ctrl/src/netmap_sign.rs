@@ -900,10 +900,18 @@ mod tests {
             let task = spawn_rotation_reports(
                 store.clone(),
                 rotating.clone(),
-                Duration::from_millis(20),
+                Duration::from_millis(200),
                 move |l| {
                     let _ = tx.send(l);
                 },
+            );
+            // `serve` reports once itself before serving, so the first
+            // report here comes only after one interval.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), rx.recv())
+                    .await
+                    .is_err(),
+                "nothing before the first interval"
             );
             let first = rx.recv().await.unwrap();
             assert!(first.contains("1 of 1"), "{first}");

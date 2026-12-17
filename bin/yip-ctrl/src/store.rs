@@ -588,9 +588,11 @@ fn make_private(db_path: &Path) -> std::io::Result<()> {
         for suffix in ["", "-wal", "-shm"] {
             let mut p = db_path.as_os_str().to_owned();
             p.push(suffix);
-            let p = std::path::PathBuf::from(p);
-            if p.exists() {
-                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?;
+            // Not checked first: SQLite removes the WAL and shared-memory
+            // files when another connection closes, at any moment.
+            match std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
             }
         }
     }
@@ -2044,6 +2046,12 @@ mod tests {
         assert_eq!(std::fs::read(&db).unwrap(), b"kept");
         // A path that is not a file is refused.
         assert!(make_private(&dir.join("no/such/dir/db")).is_err());
+        // A WAL file that cannot be reached is an error; one that is gone
+        // (SQLite removed it) is not.
+        std::fs::remove_file(&wal).unwrap();
+        make_private(&db).unwrap();
+        std::os::unix::fs::symlink(&wal, &wal).unwrap();
+        assert!(make_private(&db).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
