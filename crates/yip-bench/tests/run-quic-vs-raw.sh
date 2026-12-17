@@ -195,15 +195,18 @@ EOF
     local mbps="N/A"
     if [ "$HAVE_IPERF3" -eq 1 ]; then
         ip netns exec "$NS_A" iperf3 -s -1 -B "$TUN_A_IP" >/dev/null 2>&1 &
+        local spid=$!
         sleep 0.5
         mbps="$(ip netns exec "$NS_B" iperf3 -c "$TUN_A_IP" -t 8 2>/dev/null \
             | grep -i receiver | grep -oP '[0-9.]+ (Mbits|Gbits)/sec' | tail -1 || echo "")"
+        kill "$spid" 2>/dev/null || true
+        wait "$spid" 2>/dev/null || true
         if echo "$mbps" | grep -qi 'Gbits'; then
             mbps="$(echo "$mbps" | grep -oP '[0-9.]+' | awk '{printf "%.1f", $1*1000}')"
         else
             mbps="$(echo "$mbps" | grep -oP '[0-9.]+' | head -1)"
         fi
-        if [ -z "$mbps" ]; then
+        if [ -z "$mbps" ] || [ "$(awk -v m="$mbps" 'BEGIN {print (m > 0)}')" != "1" ]; then
             echo "[error] iperf3 measurement failed in mode=$mode" >&2
             cat "$LOG_A" "$LOG_B" >&2 || true
             exit 1

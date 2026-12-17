@@ -173,9 +173,12 @@ iperf_client() {
     sleep 0.3
     local json
     if ! json="$(ip netns exec "$NS_B" iperf3 -c "$TUN_A_IP" -t "$DURATION" -O 1 -J "$@")"; then
-        echo "iperf3: $(jq -r '.error // "no error given"' <<<"$json" 2>/dev/null)" >&2
+        local err
+        err="$(jq -r '.error // empty' <<<"$json" 2>/dev/null || true)"
+        echo "iperf3: ${err:-no error given}" >&2
         # The server may still be waiting for its one client.
         kill "$spid" 2>/dev/null || true
+        wait "$spid" 2>/dev/null || true
         return 1
     fi
     wait "$spid" 2>/dev/null || true

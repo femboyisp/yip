@@ -532,7 +532,10 @@ EOF
     ip netns exec "$NS_YB" ip link set "$YIP_TUN_DEV" up
 
     sleep 0.5
-    warm_tunnel "yip" "$NS_YB" "$TUN_YA_IP" "$LOG_A" "$LOG_B" || return 1
+    if ! warm_tunnel "yip" "$NS_YB" "$TUN_YA_IP" "$LOG_A" "$LOG_B"; then
+        stop_yip
+        return 1
+    fi
     # Not fatal: a host without IPv6 can still run the IPv4 legs, and a sweep
     # that measures IPv6 reports the failure itself.
     WARMUP_TRIES=5 warm_tunnel "yip (IPv6)" "$NS_YB" "$TUN_YA_IP6" "$LOG_A" "$LOG_B" || true
