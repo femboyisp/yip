@@ -507,6 +507,19 @@ pub fn netmap_key_record(db_path: &Path) -> Result<(Option<String>, u64), StoreE
     Ok((recorded, u64::try_from(nodes).unwrap_or(0)))
 }
 
+/// Every enrolled node, as (mesh id, node id) (#478).
+pub fn enrolled_nodes(db_path: &Path) -> Result<Vec<(String, String)>, StoreError> {
+    let conn = open_direct(db_path)?;
+    let err = |e: rusqlite::Error| StoreError::Internal(format!("read enrolled nodes: {e}"));
+    let mut stmt = conn
+        .prepare("SELECT mesh_id, node_id FROM nodes")
+        .map_err(err)?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(err)?;
+    rows.collect::<Result<_, _>>().map_err(err)
+}
+
 /// Records `public_hex` as the network map key nodes pin (#464).
 pub fn record_netmap_key(db_path: &Path, public_hex: &str) -> Result<(), StoreError> {
     open_direct(db_path)?

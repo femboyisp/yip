@@ -17,7 +17,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use yip_ctrl::http::{serve_http, CtrlServerState};
 use yip_ctrl::netmap_sign::{
-    default_key_path, load_checked_netmap_signer, KeyRecord, NetmapSigner,
+    default_key_path, load_checked_netmap_signer, spawn_rotation_reports, KeyRecord, NetmapSigner,
 };
 use yip_ctrl::presence::PresenceHub;
 use yip_ctrl::relay_http::{
@@ -82,6 +82,9 @@ fn netmap_signer(
     let new_key = flags.contains_key("netmap-new-key");
     load_checked_netmap_signer(db, &key, previous.as_deref(), new_key)
 }
+
+/// How often a key rotation's progress is logged (#478).
+const ROTATION_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// The relay move timings from the `--relay-*` flags (spec defaults).
 fn relay_timings(flags: &HashMap<String, String>) -> MoveTimings {
@@ -177,6 +180,7 @@ async fn main() {
             if let Some(w) = key_record.warning() {
                 eprintln!("{w}");
             }
+            let netmap_key = Arc::new(netmap_key);
             // Nodes pin this (`control_public=` on a node enrolled earlier).
             eprintln!("netmap signing key: {}", netmap_key.public_hex());
 
@@ -239,7 +243,7 @@ async fn main() {
                 relay_poll_hold: RELAY_LONG_POLL_TIMEOUT,
                 relay_clock,
                 relay_key,
-                netmap_key: Some(Arc::new(netmap_key)),
+                netmap_key: Some(netmap_key.clone()),
                 store,
                 admin_token: Arc::new(admin_token),
             };
@@ -253,6 +257,12 @@ async fn main() {
                     std::process::exit(1);
                 }
             }
+            spawn_rotation_reports(
+                db.clone(),
+                netmap_key.clone(),
+                ROTATION_REPORT_INTERVAL,
+                |line| eprintln!("{line}"),
+            );
             if let Err(e) = serve_http(listener, state, shutdown_rx).await {
                 eprintln!("error: server exited with error: {e}");
                 std::process::exit(1);

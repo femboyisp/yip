@@ -670,6 +670,14 @@ async fn handle_connection(
                 Ok(r) => r,
                 Err((st, m)) => return write_error(&mut stream, st, &m).await,
             };
+            // A key rotation's progress: each node once (#478).
+            if let Some(line) = state
+                .netmap_key
+                .as_deref()
+                .and_then(|k| k.stream_opened(mesh_id, &node_id))
+            {
+                eprintln!("{line}");
+            }
             // Every frame is signed for this node and this request (#464).
             let mut signer = StreamSigner::new(
                 state.netmap_key.as_deref(),
