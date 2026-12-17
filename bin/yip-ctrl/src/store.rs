@@ -125,6 +125,9 @@ enum StoreCmd {
     EnrolledNodes {
         reply: oneshot::Sender<Result<Vec<(String, String)>, StoreError>>,
     },
+    NetmapKeyRecord {
+        reply: oneshot::Sender<Result<(Option<String>, u64), StoreError>>,
+    },
     RecordNetmapKey {
         public_hex: String,
         reply: oneshot::Sender<Result<(), StoreError>>,
@@ -433,6 +436,18 @@ impl StoreHandle {
             .map_err(|_| StoreError::Internal("store writer dropped".into()))?
     }
 
+    /// The network map public key recorded in the database (#464), and how
+    /// many nodes are enrolled (they pinned it).
+    pub async fn netmap_key_record(&self) -> Result<(Option<String>, u64), StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::NetmapKeyRecord { reply })
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        rx.await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))?
+    }
+
     /// Records `public_hex` as the network map key nodes pin (#464), on
     /// the serving connection (#478).
     pub async fn record_netmap_key(&self, public_hex: String) -> Result<(), StoreError> {
@@ -508,22 +523,9 @@ impl StoreHandle {
     }
 }
 
-/// Opens the database at `db_path` outside the writer thread, creating it
-/// (0600) and its tables as [`StoreHandle::open`] does. Only before the
-/// store is open: closing a second connection drops the POSIX locks the
-/// serving one holds (#478). While serving, go through [`StoreHandle`].
-fn open_direct(db_path: &Path) -> Result<Connection, StoreError> {
-    make_private(db_path).map_err(|e| StoreError::Internal(format!("db file mode: {e}")))?;
-    let conn =
-        Connection::open(db_path).map_err(|e| StoreError::Internal(format!("open sqlite: {e}")))?;
-    init_schema(&conn)?;
-    Ok(conn)
-}
-
 /// The network map public key recorded in the database (#464), and how
 /// many nodes are enrolled (they pinned it).
-pub fn netmap_key_record(db_path: &Path) -> Result<(Option<String>, u64), StoreError> {
-    let conn = open_direct(db_path)?;
+fn op_netmap_key_record(conn: &Connection) -> Result<(Option<String>, u64), StoreError> {
     let err = |e: rusqlite::Error| StoreError::Internal(format!("read netmap key: {e}"));
     let recorded = conn
         .query_row(
@@ -572,24 +574,39 @@ fn make_private(db_path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let create = |new: bool| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(new)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(db_path)
+        };
         // Created only when missing. An existing file is never opened here:
         // closing another descriptor on it would drop the POSIX locks a
-        // serving connection holds on it (#478).
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(db_path)
-        {
+        // connection holds on it (#478).
+        match create(true) {
             Ok(_) => {}
+            // A link to a missing file: create that file, 0600, rather than
+            // leave SQLite to create it with the umask's mode. It is new, so
+            // no connection holds it.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    && std::fs::metadata(db_path)
+                        .is_err_and(|m| m.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                create(false)?;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
-        for suffix in ["", "-wal", "-shm"] {
+        std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600))?;
+        for suffix in ["-wal", "-shm"] {
             let mut p = db_path.as_os_str().to_owned();
             p.push(suffix);
-            // Not checked first: SQLite removes the WAL and shared-memory
-            // files when another connection closes, at any moment.
+            // Not checked first: SQLite removes these files when a
+            // connection closes, at any moment.
             match std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
                 _ => {}
@@ -901,6 +918,9 @@ fn dispatch_cmd(conn: &Connection, presence: &PresenceHub, relay_hub: &RelayHub,
         }
         StoreCmd::EnrolledNodes { reply } => {
             let _ = reply.send(op_enrolled_nodes(conn));
+        }
+        StoreCmd::NetmapKeyRecord { reply } => {
+            let _ = reply.send(op_netmap_key_record(conn));
         }
         StoreCmd::RecordNetmapKey { public_hex, reply } => {
             let _ = reply.send(op_record_netmap_key(conn, &public_hex));
@@ -2037,13 +2057,32 @@ mod tests {
         }
         // An existing database is tightened by path, never opened (#478):
         // opening and closing another descriptor on it would drop the
-        // serving connection's locks. One that cannot be opened shows it.
+        // serving connection's locks. One that cannot be opened shows it
+        // (except to root, which opens anything: then this proves less).
         std::fs::write(&db, b"kept").unwrap();
         std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unopenable = std::fs::OpenOptions::new().write(true).open(&db).is_err();
         make_private(&db).unwrap();
         let mode = std::fs::metadata(&db).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(std::fs::read(&db).unwrap(), b"kept");
+        if !unopenable {
+            eprintln!("running as root: an unopenable database cannot be made");
+        }
+
+        // A link to a missing database: its target is created 0600, not
+        // left to SQLite and the umask.
+        let target = dir.join("target.db");
+        let link = dir.join("link.db");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        make_private(&link).unwrap();
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // And a link to an existing one is left as it is, tightened.
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        make_private(&link).unwrap();
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         // A path that is not a file is refused.
         assert!(make_private(&dir.join("no/such/dir/db")).is_err());
         // A WAL file that cannot be reached is an error; one that is gone

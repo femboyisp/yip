@@ -13,12 +13,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tokio::net::TcpListener;
 use tokio::sync::watch;
 use yip_ctrl::http::{serve_http, CtrlServerState};
 use yip_ctrl::netmap_sign::{
-    default_key_path, load_checked_netmap_signer, rotation_report, spawn_rotation_reports,
-    KeyRecord, NetmapSigner,
+    bind_then_record, default_key_path, load_checked_netmap_signer, rotation_report,
+    spawn_rotation_reports,
 };
 use yip_ctrl::presence::PresenceHub;
 use yip_ctrl::relay_http::{
@@ -71,17 +70,16 @@ fn path_flag(flags: &HashMap<String, String>, name: &str) -> Option<PathBuf> {
     })
 }
 
-/// The network map signing key (#464): `--netmap-signing-key`, else
-/// `<db>.netmap-key`, checked against the key the database's nodes pinned
-/// ([`load_checked_netmap_signer`]), and the record to make once serving.
-fn netmap_signer(
+/// The network map key flags (#464): the key file (`--netmap-signing-key`,
+/// else `<db>.netmap-key`), the previous key file, and `--netmap-new-key`,
+/// for [`load_checked_netmap_signer`].
+fn netmap_key_flags(
     flags: &HashMap<String, String>,
     db: &std::path::Path,
-) -> Result<(NetmapSigner, KeyRecord), String> {
+) -> (PathBuf, Option<PathBuf>, bool) {
     let key = path_flag(flags, "netmap-signing-key").unwrap_or_else(|| default_key_path(db));
     let previous = path_flag(flags, "netmap-previous-key");
-    let new_key = flags.contains_key("netmap-new-key");
-    load_checked_netmap_signer(db, &key, previous.as_deref(), new_key)
+    (key, previous, flags.contains_key("netmap-new-key"))
 }
 
 /// How often a key rotation's progress is logged (#478).
@@ -174,37 +172,25 @@ async fn main() {
                 Arc::new(key)
             });
             let timings = relay_timings(&flags);
-            let (netmap_key, key_record) = netmap_signer(&flags, &db).unwrap_or_else(|e| {
-                eprintln!("error: {e}");
-                std::process::exit(2);
-            });
-            if let Some(w) = key_record.warning() {
-                eprintln!("{w}");
-            }
-            let netmap_key = Arc::new(netmap_key);
-            // Nodes pin this (`control_public=` on a node enrolled earlier).
-            eprintln!("netmap signing key: {}", netmap_key.public_hex());
-
+            // The database is opened once, and every read and write of it
+            // goes through this store (#478).
             let presence = Arc::new(PresenceHub::new());
             let store =
                 StoreHandle::open(&db, presence, Arc::new(RelayHub::new())).unwrap_or_else(|e| {
                     eprintln!("error: failed to open database {}: {e}", db.display());
                     std::process::exit(1);
                 });
-            let listener = TcpListener::bind(&listen).await.unwrap_or_else(|e| {
-                eprintln!("error: failed to bind {listen}: {e}");
-                std::process::exit(1);
-            });
-            eprintln!(
-                "yip-ctrl listening on http://{listen} (db: {})",
-                db.display()
-            );
-
-            let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            tokio::spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
-                let _ = shutdown_tx.send(true);
-            });
+            let (key, previous, new_key) = netmap_key_flags(&flags, &db);
+            let (netmap_key, key_record) =
+                load_checked_netmap_signer(&store, &key, previous.as_deref(), new_key)
+                    .await
+                    .unwrap_or_else(|e| {
+                        eprintln!("error: {e}");
+                        std::process::exit(2);
+                    });
+            let netmap_key = Arc::new(netmap_key);
+            // Nodes pin this (`control_public=` on a node enrolled earlier).
+            eprintln!("netmap signing key: {}", netmap_key.public_hex());
 
             let trusted_proxies = flags
                 .get("trusted-proxy")
@@ -221,6 +207,28 @@ async fn main() {
                         .collect()
                 })
                 .unwrap_or_default();
+
+            // Every flag is read: bind, and only then record the key
+            // (#478), so a start that fails leaves the record as it was.
+            let (listener, lines) = bind_then_record(&listen, &store, key_record)
+                .await
+                .unwrap_or_else(|e| {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                });
+            for line in lines {
+                eprintln!("{line}");
+            }
+            eprintln!(
+                "yip-ctrl listening on http://{listen} (db: {})",
+                db.display()
+            );
+
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                let _ = shutdown_tx.send(true);
+            });
             let relay_nudge = Arc::new(tokio::sync::Notify::new());
             let relay_clock = yip_ctrl::clock::CtrlClock::monotonic();
             if relay_key.is_some() {
@@ -248,17 +256,6 @@ async fn main() {
                 store,
                 admin_token: Arc::new(admin_token),
             };
-            // Recorded only now, with the listener bound (#478), and through
-            // the store's own connection: a start that failed before this
-            // leaves the recorded key as it was.
-            match key_record.commit(&state.store).await {
-                Ok(Some(line)) => eprintln!("{line}"),
-                Ok(None) => {}
-                Err(e) => {
-                    eprintln!("error: recording the network map key: {e}");
-                    std::process::exit(1);
-                }
-            }
             // A rotation's progress: read the enrolled nodes before
             // serving, so nothing is counted against an unread list.
             match rotation_report(&state.store, &netmap_key).await {
@@ -379,42 +376,9 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yip_ctrl::netmap_sign::StreamSigner;
-    use yip_proto::ctrl::NetmapDelta;
 
     fn flags(args: &[&str]) -> HashMap<String, String> {
         parse_flags(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
-    }
-
-    fn rotation_of(signer: &NetmapSigner) -> Option<(String, String)> {
-        let delta = NetmapDelta {
-            rev: 1,
-            full_snapshot: true,
-            self_ipv4: None,
-            self_ipv6: None,
-            upsert_peers: vec![],
-            remove_peers: vec![],
-            keepalive: false,
-            relays: None,
-        };
-        StreamSigner::new(Some(signer), "m", "n", "s", 0)
-            .frame(delta)
-            .rotate
-            .map(|r| (r.from, r.to))
-    }
-
-    /// Records through a store on `db`, as `serve` does once bound.
-    fn commit(db: &std::path::Path, record: KeyRecord) {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let store =
-                    StoreHandle::open(db, Arc::new(PresenceHub::new()), Arc::new(RelayHub::new()))
-                        .unwrap();
-                record.commit(&store).await.unwrap();
-            });
     }
 
     #[test]
@@ -429,61 +393,27 @@ mod tests {
 
     #[test]
     fn the_netmap_key_defaults_beside_the_database_and_flags_choose_others() {
-        let dir = std::env::temp_dir().join(format!("yip-ctrl-main-key-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = dir.join("ctrl.db");
-        // One enrolled node, so the recorded key is enforced.
-        yip_ctrl::store::netmap_key_record(&db).unwrap();
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute_batch(
-            "INSERT INTO meshes (id, name, created_at) VALUES ('m', 'm', 0);
-             INSERT INTO nodes (mesh_id, node_id, pubkey_hex, sign_pubkey_hex, ipv6, created_at)
-             VALUES ('m', 'n', '', '', '', 0);",
-        )
-        .unwrap();
-
-        let (default, record) = netmap_signer(&flags(&[]), &db).unwrap();
-        commit(&db, record);
-        assert!(dir.join("ctrl.db.netmap-key").exists());
-        assert_eq!(rotation_of(&default), None);
-
-        // Another key file, missing: refused, not created.
-        let other = dir.join("other.key");
-        let err = netmap_signer(
-            &flags(&["--netmap-signing-key", other.to_str().unwrap()]),
-            &db,
-        )
-        .unwrap_err();
-        assert!(err.contains("is missing"), "{err}");
-        assert!(!other.exists());
-
-        // The default key retired in favour of `other`.
-        let (rotating, record) = netmap_signer(
-            &flags(&[
-                "--netmap-signing-key",
-                other.to_str().unwrap(),
-                "--netmap-previous-key",
-                dir.join("ctrl.db.netmap-key").to_str().unwrap(),
-            ]),
-            &db,
-        )
-        .unwrap();
-        commit(&db, record);
-        assert_ne!(rotating.public_hex(), default.public_hex());
+        let db = std::path::Path::new("/var/lib/yip/ctrl.db");
         assert_eq!(
-            rotation_of(&rotating),
-            Some((default.public_hex(), rotating.public_hex()))
+            netmap_key_flags(&flags(&[]), db),
+            (
+                PathBuf::from("/var/lib/yip/ctrl.db.netmap-key"),
+                None,
+                false
+            )
         );
-
-        // Starting over with a third key needs --netmap-new-key.
-        let third = dir.join("third.key");
-        let args = ["--netmap-signing-key", third.to_str().unwrap()];
-        assert!(netmap_signer(&flags(&args), &db).is_err());
-        let (fresh, record) =
-            netmap_signer(&flags(&[args[0], args[1], "--netmap-new-key"]), &db).unwrap();
-        assert_eq!(rotation_of(&fresh), None);
-        assert!(record.warning().is_some());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            netmap_key_flags(
+                &flags(&[
+                    "--netmap-signing-key",
+                    "/k",
+                    "--netmap-previous-key",
+                    "/old",
+                    "--netmap-new-key",
+                ]),
+                db
+            ),
+            (PathBuf::from("/k"), Some(PathBuf::from("/old")), true)
+        );
     }
 }
