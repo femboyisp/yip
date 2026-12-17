@@ -59,20 +59,16 @@ impl PeerManager {
         self.deobf_ingress_at(src, dg, 0)
     }
 
-    /// [`deobf_ingress`](Self::deobf_ingress) at `now_ms`: unmask `dg` with
-    /// the key [`read_envelope`](Self::read_envelope) picks. Junk is dropped.
-    ///
-    /// The roaming trial costs up to one key check per established peer, so it
-    /// is capped at [`ROAM_TRIAL_KEYS_PER_SEC`] key checks per second:
-    /// unmatched datagrams cannot cost O(peers) work without bound, and a
-    /// roamed peer that misses the budget gets through on a later packet,
-    /// keepalive or re-handshake.
-    pub(super) fn deobf_ingress_at(
+    /// Refresh the 1-second roaming-trial budget window and read the obfuscated
+    /// envelope of `dg` once (#481). Both [`deobf_ingress_at`] and worker-shard
+    /// dispatch ([`on_udp_for_shard`]) go through this so forwarding and
+    /// receiving share one reading and cannot disagree.
+    pub(super) fn read_envelope_budgeted(
         &mut self,
         src: SocketAddr,
         dg: &[u8],
         now_ms: u64,
-    ) -> Option<Vec<u8>> {
+    ) -> Reading {
         if now_ms.saturating_sub(self.roam_window_start_ms) >= 1_000 {
             self.roam_window_start_ms = now_ms;
             self.roam_keys_tried = 0;
@@ -80,6 +76,12 @@ impl PeerManager {
         let mut budget = ROAM_TRIAL_KEYS_PER_SEC.saturating_sub(self.roam_keys_tried);
         let reading = self.read_envelope(src, dg, &mut budget);
         self.roam_keys_tried = ROAM_TRIAL_KEYS_PER_SEC - budget;
+        reading
+    }
+
+    /// Finish unmasking `dg` using a [`Reading`] already produced by
+    /// [`read_envelope_budgeted`](Self::read_envelope_budgeted) (#481).
+    pub(super) fn finish_deobf_reading(&mut self, reading: Reading, dg: &[u8]) -> Option<Vec<u8>> {
         let (key, ptype) = match reading {
             Reading::Session { idx, key, ptype } => {
                 self.note_session_recv(idx, ptype);
@@ -97,6 +99,24 @@ impl PeerManager {
         }
         let (ptype, body) = yip_obf::deobfuscate(&key, dg)?;
         Some(reassemble(ptype, &body))
+    }
+
+    /// [`deobf_ingress`](Self::deobf_ingress) at `now_ms`: unmask `dg` with
+    /// the key [`read_envelope`](Self::read_envelope) picks. Junk is dropped.
+    ///
+    /// The roaming trial costs up to one key check per established peer, so it
+    /// is capped at [`ROAM_TRIAL_KEYS_PER_SEC`] key checks per second:
+    /// unmatched datagrams cannot cost O(peers) work without bound, and a
+    /// roamed peer that misses the budget gets through on a later packet,
+    /// keepalive or re-handshake.
+    pub(super) fn deobf_ingress_at(
+        &mut self,
+        src: SocketAddr,
+        dg: &[u8],
+        now_ms: u64,
+    ) -> Option<Vec<u8>> {
+        let reading = self.read_envelope_budgeted(src, dg, now_ms);
+        self.finish_deobf_reading(reading, dg)
     }
 
     /// Which key wrapped `dg`, and the type it reads. The receive path
@@ -1560,5 +1580,58 @@ mod tests {
             matches!(disp2, yip_io::poll::DispatchOut::None),
             "removed peer must drop preopened item cleanly"
         );
+    }
+
+    #[test]
+    fn on_udp_for_shard_forwards_control_and_delivers_data_in_one_read() {
+        let (mut pm_a, mut pm_b, ep_a, _ep_b, _kp_a, _kp_b) =
+            established_pm_pair_with_obf(0, [0x42u8; 32]);
+
+        // 1. Obfuscated handshake init on worker shard 1 -> ForwardToShard0.
+        let net_key = pm_b.obf_key.expect("obf_key");
+        let init_obf =
+            yip_obf::obfuscate(&net_key, PacketType::HandshakeInit as u8, &[0x42; 32], 64)
+                .expect("obfuscate init");
+        assert!(matches!(
+            pm_b.on_udp_for_shard(1, ep_a, &init_obf, 100),
+            ShardUdpOutcome::ForwardToShard0
+        ));
+
+        // 2. Real obfuscated encrypted data packet on worker shard 1 -> Local(Tun(...)) in one read.
+        let mut inner = vec![0u8; 48];
+        inner[0] = 0x60;
+        let dgs = pm_a.on_tun(&inner, 100);
+        assert!(!dgs.is_empty(), "sender must emit obfuscated data datagram");
+        let mut delivered = false;
+        for dg in dgs {
+            match pm_b.on_udp_for_shard(1, ep_a, &dg.bytes, 100) {
+                ShardUdpOutcome::Local(DispatchOut::Tun(pkt)) => {
+                    assert_eq!(pkt, inner);
+                    delivered = true;
+                }
+                ShardUdpOutcome::Local(DispatchOut::TunBatch(batch)) => {
+                    assert!(batch.iter().any(|p| p == &inner));
+                    delivered = true;
+                }
+                ShardUdpOutcome::Local(DispatchOut::Both(tun, _)) => {
+                    assert_eq!(tun, inner);
+                    delivered = true;
+                }
+                ShardUdpOutcome::ForwardToShard0 => {
+                    panic!("obfuscated data packet must be handled locally on worker shard");
+                }
+                ShardUdpOutcome::Local(_) => {}
+            }
+        }
+        assert!(
+            delivered,
+            "worker shard must deliver obfuscated data locally"
+        );
+
+        // 3. Shard 0 always handles locally (never returns ForwardToShard0).
+        assert!(matches!(
+            pm_b.on_udp_for_shard(0, ep_a, &init_obf, 101),
+            ShardUdpOutcome::Local(_)
+        ));
     }
 }

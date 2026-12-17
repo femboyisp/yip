@@ -212,20 +212,18 @@ pub fn peek_header(key: &[u8; 16], dg: &[u8]) -> Option<(u8, usize)> {
 }
 
 /// Recover `(ptype, body)`, or `None` if too short / length-inconsistent.
+///
+/// Only generates the keystream for the 3-byte header and `body_len` payload
+/// bytes, skipping any trailing padding bytes (#481).
 pub fn deobfuscate(key: &[u8; 16], dg: &[u8]) -> Option<(u8, Vec<u8>)> {
-    if dg.len() < MIN_ENVELOPE {
-        return None;
-    }
+    let (ptype, body_len) = peek_header(key, dg)?;
     let nonce: [u8; NONCE_LEN] = dg[..NONCE_LEN].try_into().ok()?;
-    let masked = &dg[NONCE_LEN..];
-    let ks = keystream(key, &nonce, masked.len());
-    let mut region = masked.to_vec();
-    for (b, k) in region.iter_mut().zip(ks.iter()) {
+    let end = 3 + body_len;
+    let ks = keystream(key, &nonce, end);
+    let mut body = dg[NONCE_LEN + 3..NONCE_LEN + end].to_vec();
+    for (b, k) in body.iter_mut().zip(&ks[3..end]) {
         *b ^= *k;
     }
-    let ptype = *region.first()?;
-    let body_len = usize::from(u16::from_be_bytes(region.get(1..3)?.try_into().ok()?));
-    let body = region.get(3..3 + body_len)?.to_vec();
     Some((ptype, body))
 }
 
