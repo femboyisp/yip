@@ -971,6 +971,44 @@ mod tests {
         frag
     }
 
+    /// Each key is believed only for the types sent under it: junk under both,
+    /// handshakes under the network key, session traffic under a session key.
+    /// Junk under the network key ends the search before the roaming trial.
+    #[test]
+    fn each_key_is_believed_only_for_its_own_types() {
+        let (mut pm, sess, _) = established_obf_peer_with_data();
+        let net = pm.obf_key.expect("obf on");
+        let ep = pm.peers[0].endpoint.unwrap();
+        let roamed: SocketAddr = "198.51.100.77:4242".parse().unwrap();
+        for ptype in 0..=yip_obf::JUNK_TYPE + 1 {
+            let junk = ptype == yip_obf::JUNK_TYPE;
+            let net_dg = wrap_at(&net, 1, ptype, &[7; 40], 16);
+            let sess_dg = wrap_at(&sess, 1, ptype, &[7; 40], 16);
+            for src in [ep, roamed] {
+                let mut budget = 9;
+                let by_net = matches!(
+                    pm.read_envelope(src, &net_dg, &mut budget),
+                    Reading::Network { key, ptype: t } if key == net && t == ptype
+                );
+                assert_eq!(by_net, junk || is_handshake_type(ptype), "type {ptype}");
+                assert_eq!(budget == 9, by_net || src == ep, "type {ptype}");
+                let by_sess = matches!(
+                    pm.read_envelope(src, &sess_dg, &mut 9),
+                    Reading::Session { idx: 0, key, ptype: t } if key == sess && t == ptype
+                );
+                assert_eq!(by_sess, junk || is_session_type(ptype), "type {ptype}");
+                assert_eq!(
+                    pm.deobf_ingress(src, &net_dg).is_some(),
+                    is_handshake_type(ptype)
+                );
+                assert_eq!(
+                    pm.deobf_ingress(src, &sess_dg).is_some(),
+                    is_session_type(ptype)
+                );
+            }
+        }
+    }
+
     /// #472: a network-key fragment from an established peer's endpoint that
     /// its session key reads as session traffic is still the fragment. On the
     /// old path the session key claimed it and the fragment was lost. (Implied
