@@ -145,8 +145,13 @@ pub fn load_identity(path: &Path) -> io::Result<Option<CtrlIdentity>> {
 /// Saves the identity (mode 0600, atomically), creating its directory.
 pub fn save_identity(path: &Path, id: &CtrlIdentity) -> io::Result<()> {
     ensure_parent(path)?;
-    let json = serde_json::to_vec_pretty(id).map_err(io::Error::other)?;
-    crate::peer_manager::write_private_atomic(path, &json)
+    crate::peer_manager::write_private_atomic(path, &identity_json(id)?)
+}
+
+/// The identity's JSON, in a buffer wiped when dropped: it holds the
+/// private keys (#478, as #469 for the saved map).
+fn identity_json(id: &CtrlIdentity) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    to_json_wiped(id)
 }
 
 /// Creates `path`'s missing parent directories, each `0700` whatever the
@@ -255,10 +260,7 @@ pub fn prepare(
         sign_private: hex_encode(&sign_priv),
     };
     ensure_parent(&path)?;
-    crate::peer_manager::write_private_atomic(
-        &pending_path(&path),
-        &serde_json::to_vec_pretty(&pend).map_err(io::Error::other)?,
-    )?;
+    crate::peer_manager::write_private_atomic(&pending_path(&path), &to_json_wiped(&pend)?)?;
     let sign_key = ed25519_dalek::SigningKey::from_bytes(&sign_priv);
     let (pq_ek, _) = yip_crypto::derive_pq_keypair(&config.local_private, config.kem);
     let opts = CtrlOptions {
@@ -1918,6 +1920,36 @@ mod tests {
             assert_eq!(count.0, expected.len());
             io::Write::flush(&mut count).unwrap();
         }
+    }
+
+    /// The identity, with its private keys, is written the same way as the
+    /// saved map: into one buffer of exactly its size (#478).
+    #[test]
+    fn identity_json_is_written_into_one_exact_buffer() {
+        let id = CtrlIdentity {
+            version: STATE_VERSION,
+            control_url: "http://127.0.0.1:1".into(),
+            mesh_id: "m1".into(),
+            node_id: "n1".into(),
+            local_public: hex_encode(&[1; 32]),
+            local_private: Some(hex_encode(&[2; 32])),
+            sign_private: hex_encode(&[3; 32]),
+            ipv4: Some("100.64.0.2".into()),
+            ca_addr: None,
+            ctrl_public: Some(hex_encode(&[4; 32])),
+            ctrl_rotated_from: None,
+        };
+        let json = identity_json(&id).unwrap();
+        assert_eq!(*json, serde_json::to_vec(&id).unwrap());
+        assert_eq!(json.capacity(), json.len());
+
+        // What is saved is that JSON, and reads back.
+        let dir = test_dir("identity-json");
+        let state = dir.join("yip.conf.ctrl");
+        save_identity(&state, &id).unwrap();
+        assert_eq!(std::fs::read(&state).unwrap(), *identity_json(&id).unwrap());
+        assert_eq!(load_identity(&state).unwrap(), Some(id));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The buffer refuses to grow: a write past its capacity fails and
