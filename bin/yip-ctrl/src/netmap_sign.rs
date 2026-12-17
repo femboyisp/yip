@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::relay_http::{load_or_create_signing_key, read_signing_key};
-use crate::store::hex_encode;
+use crate::store::{hex_encode, StoreHandle};
 
 /// The controller's network map key, and the statement handing over from
 /// the previous key, if there is one.
@@ -31,16 +31,19 @@ pub struct NetmapSigner {
 /// A node by its mesh and id.
 type NodeRef = (String, String);
 
-/// The enrolled nodes, as last read, and those that opened a stream.
+/// The enrolled nodes, as last read (`None` until read), and those that
+/// were sent a stream's first frame.
 #[derive(Debug, Default)]
 struct RotationProgress {
-    enrolled: BTreeSet<NodeRef>,
+    enrolled: Option<BTreeSet<NodeRef>>,
     seen: BTreeSet<NodeRef>,
 }
 
 impl RotationProgress {
-    fn unseen(&self) -> impl Iterator<Item = &NodeRef> {
-        self.enrolled.difference(&self.seen)
+    /// The enrolled nodes not yet seen, once the list was read.
+    fn unseen(&self) -> Option<Vec<&NodeRef>> {
+        let enrolled = self.enrolled.as_ref()?;
+        Some(enrolled.difference(&self.seen).collect())
     }
 }
 
@@ -93,34 +96,48 @@ impl NetmapSigner {
     /// While rotating, replaces the list of enrolled nodes counted.
     pub fn set_enrolled(&self, nodes: impl IntoIterator<Item = NodeRef>) {
         if let Some(mut p) = self.progress() {
-            p.enrolled = nodes.into_iter().collect();
+            p.enrolled = Some(nodes.into_iter().collect());
         }
     }
 
-    /// While rotating, notes that `node` of `mesh` opened a stream (and so
-    /// got the hand-over): the line to log, the first time only.
+    /// Whether a previous key's hand-over is served.
+    pub fn is_rotating(&self) -> bool {
+        self.progress.is_some()
+    }
+
+    /// While rotating, notes that `node` of `mesh` was sent a stream's
+    /// first frame, which carries the hand-over: the line to log, the
+    /// first time only. Until the enrolled nodes are read
+    /// ([`Self::set_enrolled`]) it counts nothing.
     pub fn stream_opened(&self, mesh: &str, node: &str) -> Option<String> {
         let mut p = self.progress()?;
         if !p.seen.insert((mesh.to_string(), node.to_string())) {
             return None;
         }
-        let left = p.unseen().count();
         let mut line = format!(
             "yip-ctrl: node {node} in mesh {mesh} opened a stream since the network map key \
-             rotation; {left} enrolled node(s) not yet seen"
+             rotation"
         );
-        if left == 0 {
-            line.push_str(": --netmap-previous-key can be removed");
+        if let Some(left) = p.unseen().map(|u| u.len()) {
+            line.push_str(&format!("; {left} enrolled node(s) not yet seen"));
+            if left == 0 {
+                line.push_str(": --netmap-previous-key can be removed");
+            }
         }
         Some(line)
     }
 
     /// While rotating, which enrolled nodes have not opened a stream since
-    /// this start, so whether `--netmap-previous-key` can go.
+    /// this start, so whether `--netmap-previous-key` can go. `None`
+    /// without a rotation or until the enrolled nodes are read.
     pub fn rotation_summary(&self) -> Option<String> {
         let p = self.progress()?;
-        let total = p.enrolled.len();
-        let unseen: Vec<String> = p.unseen().map(|(m, n)| format!("{m}/{n}")).collect();
+        let unseen: Vec<String> = p
+            .unseen()?
+            .into_iter()
+            .map(|(m, n)| format!("{m}/{n}"))
+            .collect();
+        let total = p.enrolled.as_ref().map_or(0, BTreeSet::len);
         if unseen.is_empty() {
             return Some(format!(
                 "yip-ctrl: network map key rotation: every enrolled node ({total}) has opened \
@@ -146,36 +163,38 @@ impl NetmapSigner {
 }
 
 /// While `signer` hands over from a previous key, reads the enrolled
-/// nodes from the database at `db` and summarises which have not opened a
-/// stream since this start ([`NetmapSigner::rotation_summary`]).
-pub fn rotation_report(db: &Path, signer: &NetmapSigner) -> Result<Option<String>, String> {
-    if signer.progress.is_none() {
+/// nodes through the serving `store` and summarises which have not opened
+/// a stream since this start ([`NetmapSigner::rotation_summary`]).
+pub async fn rotation_report(
+    store: &StoreHandle,
+    signer: &NetmapSigner,
+) -> Result<Option<String>, String> {
+    if !signer.is_rotating() {
         return Ok(None);
     }
-    let nodes = crate::store::enrolled_nodes(db).map_err(|e| e.to_string())?;
+    let nodes = store.enrolled_nodes().await.map_err(|e| e.to_string())?;
     signer.set_enrolled(nodes);
     Ok(signer.rotation_summary())
 }
 
-/// While `signer` hands over from a previous key, logs through `log` at
-/// once and then every `every` which enrolled nodes have not opened a
-/// stream since this start ([`rotation_report`]). Without a rotation the
-/// task ends at once.
+/// While `signer` hands over from a previous key, logs through `log`
+/// every `every`, from one `every` on, which enrolled nodes have not
+/// opened a stream since this start ([`rotation_report`]; `serve` reports
+/// once itself before serving). Without a rotation the task ends.
 pub fn spawn_rotation_reports(
-    db: PathBuf,
+    store: StoreHandle,
     signer: Arc<NetmapSigner>,
     every: Duration,
     log: impl Fn(String) + Send + 'static,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(every);
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
         loop {
             tick.tick().await;
-            let (db, signer) = (db.clone(), signer.clone());
-            match tokio::task::spawn_blocking(move || rotation_report(&db, &signer)).await {
-                Ok(Ok(Some(line))) => log(line),
-                Ok(Ok(None)) | Err(_) => return,
-                Ok(Err(e)) => log(format!("warning: network map key rotation report: {e}")),
+            match rotation_report(&store, &signer).await {
+                Ok(Some(line)) => log(line),
+                Ok(None) => return,
+                Err(e) => log(format!("warning: network map key rotation report: {e}")),
             }
         }
     })
@@ -253,7 +272,6 @@ pub fn load_checked_netmap_signer(
         ));
     }
     let record = KeyRecord {
-        db: db.to_path_buf(),
         changed: recorded.as_deref() != Some(current.as_str()),
         started_over: new_key && recorded.is_some(),
         was: recorded,
@@ -265,7 +283,6 @@ pub fn load_checked_netmap_signer(
 /// The key a start is to record, once it serves ([`load_checked_netmap_signer`]).
 #[derive(Debug)]
 pub struct KeyRecord {
-    db: PathBuf,
     /// The key recorded before, if any.
     was: Option<String>,
     now: String,
@@ -290,13 +307,17 @@ impl KeyRecord {
         })
     }
 
-    /// Records the key in the database; returns the line to log when it
+    /// Records the key through the serving `store` (never on a second
+    /// connection to its database); returns the line to log when it
     /// replaced another.
-    pub fn commit(self) -> Result<Option<String>, String> {
+    pub async fn commit(self, store: &StoreHandle) -> Result<Option<String>, String> {
         if !self.changed {
             return Ok(None);
         }
-        crate::store::record_netmap_key(&self.db, &self.now).map_err(|e| e.to_string())?;
+        store
+            .record_netmap_key(self.now.clone())
+            .await
+            .map_err(|e| e.to_string())?;
         Ok(self.was.map(|old| {
             let current = &self.now;
             format!(
@@ -347,6 +368,15 @@ impl<'a> StreamSigner<'a> {
             seq: 0,
             base_rev: since,
         }
+    }
+
+    /// After `frame` was sent: on a stream's first frame, which carries a
+    /// rotation's hand-over, notes the node ([`NetmapSigner::stream_opened`]).
+    pub fn sent(&self, frame: &NetmapFrame) -> Option<String> {
+        if frame.seq != 0 {
+            return None;
+        }
+        self.signer?.stream_opened(&self.mesh_id, &self.node_id)
     }
 
     /// The next frame: `delta`, numbered, on the revision of the frame
@@ -536,10 +566,33 @@ mod tests {
         dir
     }
 
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    /// The store a serving controller has open on `db`.
+    fn store(db: &Path) -> crate::store::StoreHandle {
+        crate::store::StoreHandle::open(
+            db,
+            Arc::new(crate::presence::PresenceHub::new()),
+            Arc::new(crate::relay_hub::RelayHub::new()),
+        )
+        .unwrap()
+    }
+
+    /// Records through the serving store, as `serve` does.
+    fn commit(db: &Path, record: KeyRecord) -> Option<String> {
+        block_on(async { record.commit(&store(db)).await.unwrap() })
+    }
+
     /// Loads and, as a start that got as far as serving does, records.
     fn start(db: &Path, key: &Path, previous: Option<&Path>, new_key: bool) -> NetmapSigner {
         let (signer, record) = load_checked_netmap_signer(db, key, previous, new_key).unwrap();
-        record.commit().unwrap();
+        commit(db, record);
         signer
     }
 
@@ -559,7 +612,7 @@ mod tests {
         let (again, record) = load_checked_netmap_signer(&db, &key, None, false).unwrap();
         assert_eq!(again.public_hex(), first.public_hex());
         assert_eq!(record.warning(), None);
-        assert_eq!(record.commit().unwrap(), None);
+        assert_eq!(commit(&db, record), None);
 
         // The key file lost (a restored database, a fresh volume): refused,
         // and no new key is made in its place.
@@ -598,7 +651,7 @@ mod tests {
             "{warning}"
         );
         assert_eq!(recorded_key(&db), Some(first.public_hex()));
-        let line = record.commit().unwrap().unwrap();
+        let line = commit(&db, record).unwrap();
         assert!(line.contains(&other.public_hex()), "{line}");
         assert!(line.contains(&first.public_hex()), "{line}");
         assert_eq!(recorded_key(&db), Some(other.public_hex()));
@@ -692,7 +745,7 @@ mod tests {
             None,
             "not a start over: no node pinned it"
         );
-        record.commit().unwrap();
+        commit(&db, record);
         assert_eq!(recorded_key(&db), Some(second.public_hex()));
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -704,7 +757,7 @@ mod tests {
         let key = dir.join("k");
         let (k, record) = load_checked_netmap_signer(&db, &key, None, false).unwrap();
         assert_eq!(crate::store::netmap_key_record(&db).unwrap(), (None, 3));
-        assert_eq!(record.commit().unwrap(), None);
+        assert_eq!(commit(&db, record), None);
         assert_eq!(
             crate::store::netmap_key_record(&db).unwrap(),
             (Some(k.public_hex()), 3)
@@ -731,6 +784,13 @@ mod tests {
     fn a_rotation_logs_each_node_once_and_says_when_the_previous_key_can_go() {
         let old = SigningKey::from_bytes(&[1; 32]);
         let signer = NetmapSigner::new(SigningKey::from_bytes(&[2; 32]), Some(&old)).unwrap();
+        // Until the enrolled nodes are read, nothing is counted and
+        // nothing says the previous key can go.
+        assert_eq!(signer.rotation_summary(), None);
+        let line = signer.stream_opened("m", "z").unwrap();
+        assert!(line.contains("node z in mesh m"), "{line}");
+        assert!(!line.contains("not yet seen"), "{line}");
+        assert!(!line.contains("can be removed"), "{line}");
         signer.set_enrolled(ids(&[("m", "a"), ("m", "b"), ("m2", "a")]));
         let s = signer.rotation_summary().unwrap();
         assert!(s.contains("3 of 3 enrolled node(s)"), "{s}");
@@ -783,69 +843,91 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_counts_only_once_its_first_frame_is_sent() {
+        let old = SigningKey::from_bytes(&[1; 32]);
+        let signer = NetmapSigner::new(SigningKey::from_bytes(&[2; 32]), Some(&old)).unwrap();
+        assert!(signer.is_rotating());
+        signer.set_enrolled(ids(&[("m", "n")]));
+        let mut s = StreamSigner::new(Some(&signer), "m", "n", "x", 0);
+        let f0 = s.frame(delta(1, true));
+        let f1 = s.frame(delta(1, false));
+        // A later frame, or a frame never sent, counts for nothing.
+        assert_eq!(s.sent(&f1), None);
+        assert!(signer.rotation_summary().unwrap().contains("1 of 1"));
+        let line = s.sent(&f0).unwrap();
+        assert!(line.contains("can be removed"), "{line}");
+        assert_eq!(s.sent(&f0), None, "once per node");
+
+        let plain = NetmapSigner::new(SigningKey::from_bytes(&[2; 32]), None).unwrap();
+        assert!(!plain.is_rotating());
+        let mut s = StreamSigner::new(Some(&plain), "m", "n", "x", 0);
+        let f0 = s.frame(delta(1, true));
+        assert_eq!(s.sent(&f0), None);
+        let mut s = StreamSigner::new(None, "m", "n", "x", 0);
+        let f0 = s.frame(delta(1, true));
+        assert_eq!(s.sent(&f0), None);
+    }
+
+    #[test]
     fn the_rotation_report_reads_the_enrolled_nodes() {
         let dir = test_dir("report");
         let db = db_with_nodes(&dir, 2);
         let old = dir.join("old");
         start(&db, &old, None, false);
         let rotating = start(&db, &dir.join("new"), Some(&old), false);
-        let s = rotation_report(&db, &rotating).unwrap().unwrap();
-        assert!(s.contains("2 of 2"), "{s}");
-        assert!(s.contains("m/n0, m/n1"), "{s}");
         let plain = start(&db, &dir.join("new"), None, false);
-        assert_eq!(rotation_report(&db, &plain).unwrap(), None);
-        assert!(rotation_report(&dir.join("no/such/dir/db"), &rotating).is_err());
+        block_on(async {
+            let store = store(&db);
+            let s = rotation_report(&store, &rotating).await.unwrap().unwrap();
+            assert!(s.contains("2 of 2"), "{s}");
+            assert!(s.contains("m/n0, m/n1"), "{s}");
+            assert_eq!(rotation_report(&store, &plain).await.unwrap(), None);
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn rotation_reports_are_logged_at_once_and_then_every_interval() {
+    #[test]
+    fn rotation_reports_are_logged_every_interval() {
         let dir = test_dir("reports");
         let db = db_with_nodes(&dir, 1);
         let old = dir.join("old");
         start(&db, &old, None, false);
         let rotating = Arc::new(start(&db, &dir.join("new"), Some(&old), false));
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = spawn_rotation_reports(
-            db.clone(),
-            rotating.clone(),
-            Duration::from_millis(20),
-            move |l| {
-                let _ = tx.send(l);
-            },
-        );
-        let first = rx.recv().await.unwrap();
-        assert!(first.contains("1 of 1"), "{first}");
-        rotating.stream_opened("m", "n0");
-        // A later report, read again from the database.
-        loop {
-            let line = rx.recv().await.unwrap();
-            if line.contains("every enrolled node (1)") {
-                break;
-            }
-        }
-        // A database that cannot be read is logged, and the task goes on.
-        std::fs::remove_dir_all(&dir).unwrap();
-        std::fs::write(&dir, b"").unwrap();
-        loop {
-            let line = rx.recv().await.unwrap();
-            if line.starts_with("warning: network map key rotation report") {
-                break;
-            }
-        }
-        assert!(!task.is_finished());
-        task.abort();
-        let _ = std::fs::remove_file(&dir);
-
-        // Without a rotation the task ends without a word.
         let plain = Arc::new(NetmapSigner::new(SigningKey::from_bytes(&[1; 32]), None).unwrap());
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        spawn_rotation_reports(db, plain, Duration::from_millis(1), move |l| {
-            let _ = tx.send(l);
-        })
-        .await
-        .unwrap();
-        assert_eq!(rx.recv().await, None);
+        block_on(async {
+            let store = store(&db);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let task = spawn_rotation_reports(
+                store.clone(),
+                rotating.clone(),
+                Duration::from_millis(20),
+                move |l| {
+                    let _ = tx.send(l);
+                },
+            );
+            let first = rx.recv().await.unwrap();
+            assert!(first.contains("1 of 1"), "{first}");
+            rotating.stream_opened("m", "n0");
+            // A later report, read again from the database.
+            loop {
+                let line = rx.recv().await.unwrap();
+                if line.contains("every enrolled node (1)") {
+                    break;
+                }
+            }
+            assert!(!task.is_finished());
+            task.abort();
+
+            // Without a rotation the task ends without a word.
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            spawn_rotation_reports(store, plain, Duration::from_millis(1), move |l| {
+                let _ = tx.send(l);
+            })
+            .await
+            .unwrap();
+            assert_eq!(rx.recv().await, None);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

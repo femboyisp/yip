@@ -1177,7 +1177,7 @@ async fn a_key_rotation_counts_the_nodes_that_opened_a_stream() {
         (mesh_id.clone(), b.node_id.clone()),
     ]);
     let sk_a = SigningKey::from_bytes(&[63; 32]);
-    read_first_sync_delta(c.addr, &mesh_id, &a.node_id, &sk_a, 0, "n-rotation").await;
+    let full = read_first_sync_delta(c.addr, &mesh_id, &a.node_id, &sk_a, 0, "n-rotation").await;
     let summary = signer.rotation_summary().unwrap();
     assert!(summary.contains("1 of 2"), "{summary}");
     assert!(summary.contains(&b.node_id), "{summary}");
@@ -1187,6 +1187,13 @@ async fn a_key_rotation_counts_the_nodes_that_opened_a_stream() {
         None,
         "already seen"
     );
+    // A node already up to date has nothing new, yet gets the hand-over at
+    // once, on a keepalive.
+    let sk_b = SigningKey::from_bytes(&[64; 32]);
+    let ka = read_first_sync_delta(c.addr, &mesh_id, &b.node_id, &sk_b, full.rev, "n-b").await;
+    assert!(ka.keepalive && ka.rev == full.rev, "{ka:?}");
+    let summary = signer.rotation_summary().unwrap();
+    assert!(summary.contains("every enrolled node (2)"), "{summary}");
     let _ = c.shutdown.send(true);
 }
 

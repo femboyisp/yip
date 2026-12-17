@@ -122,6 +122,13 @@ enum StoreCmd {
         mesh_id: String,
         reply: oneshot::Sender<Result<Vec<CtrlPeer>, StoreError>>,
     },
+    EnrolledNodes {
+        reply: oneshot::Sender<Result<Vec<(String, String)>, StoreError>>,
+    },
+    RecordNetmapKey {
+        public_hex: String,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
     DeleteNode {
         mesh_id: String,
         node_id: String,
@@ -415,6 +422,29 @@ impl StoreHandle {
             .map_err(|_| StoreError::Internal("store writer dropped".into()))?
     }
 
+    /// Every enrolled node, as (mesh id, node id) (#478).
+    pub async fn enrolled_nodes(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::EnrolledNodes { reply })
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        rx.await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))?
+    }
+
+    /// Records `public_hex` as the network map key nodes pin (#464), on
+    /// the serving connection (#478).
+    pub async fn record_netmap_key(&self, public_hex: String) -> Result<(), StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::RecordNetmapKey { public_hex, reply })
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        rx.await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))?
+    }
+
     pub async fn delete_node(&self, mesh_id: String, node_id: String) -> Result<u64, StoreError> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -479,7 +509,9 @@ impl StoreHandle {
 }
 
 /// Opens the database at `db_path` outside the writer thread, creating it
-/// (0600) and its tables as [`StoreHandle::open`] does.
+/// (0600) and its tables as [`StoreHandle::open`] does. Only before the
+/// store is open: closing a second connection drops the POSIX locks the
+/// serving one holds (#478). While serving, go through [`StoreHandle`].
 fn open_direct(db_path: &Path) -> Result<Connection, StoreError> {
     make_private(db_path).map_err(|e| StoreError::Internal(format!("db file mode: {e}")))?;
     let conn =
@@ -508,8 +540,7 @@ pub fn netmap_key_record(db_path: &Path) -> Result<(Option<String>, u64), StoreE
 }
 
 /// Every enrolled node, as (mesh id, node id) (#478).
-pub fn enrolled_nodes(db_path: &Path) -> Result<Vec<(String, String)>, StoreError> {
-    let conn = open_direct(db_path)?;
+fn op_enrolled_nodes(conn: &Connection) -> Result<Vec<(String, String)>, StoreError> {
     let err = |e: rusqlite::Error| StoreError::Internal(format!("read enrolled nodes: {e}"));
     let mut stmt = conn
         .prepare("SELECT mesh_id, node_id FROM nodes")
@@ -521,15 +552,14 @@ pub fn enrolled_nodes(db_path: &Path) -> Result<Vec<(String, String)>, StoreErro
 }
 
 /// Records `public_hex` as the network map key nodes pin (#464).
-pub fn record_netmap_key(db_path: &Path, public_hex: &str) -> Result<(), StoreError> {
-    open_direct(db_path)?
-        .execute(
-            "INSERT INTO ctrl_keys (name, public_hex) VALUES ('netmap', ?1)
-             ON CONFLICT(name) DO UPDATE SET public_hex = excluded.public_hex",
-            [public_hex],
-        )
-        .map(|_| ())
-        .map_err(|e| StoreError::Internal(format!("record netmap key: {e}")))
+fn op_record_netmap_key(conn: &Connection, public_hex: &str) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO ctrl_keys (name, public_hex) VALUES ('netmap', ?1)
+         ON CONFLICT(name) DO UPDATE SET public_hex = excluded.public_hex",
+        [public_hex],
+    )
+    .map(|_| ())
+    .map_err(|e| StoreError::Internal(format!("record netmap key: {e}")))
 }
 
 /// Schema version kept in `PRAGMA user_version`.
@@ -542,11 +572,19 @@ fn make_private(db_path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
+        // Created only when missing. An existing file is never opened here:
+        // closing another descriptor on it would drop the POSIX locks a
+        // serving connection holds on it (#478).
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
             .mode(0o600)
-            .open(db_path)?;
+            .open(db_path)
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
         for suffix in ["", "-wal", "-shm"] {
             let mut p = db_path.as_os_str().to_owned();
             p.push(suffix);
@@ -858,6 +896,12 @@ fn dispatch_cmd(conn: &Connection, presence: &PresenceHub, relay_hub: &RelayHub,
         }
         StoreCmd::ListNodes { mesh_id, reply } => {
             let _ = reply.send(op_list_nodes(conn, presence, &mesh_id));
+        }
+        StoreCmd::EnrolledNodes { reply } => {
+            let _ = reply.send(op_enrolled_nodes(conn));
+        }
+        StoreCmd::RecordNetmapKey { public_hex, reply } => {
+            let _ = reply.send(op_record_netmap_key(conn, &public_hex));
         }
         StoreCmd::DeleteNode {
             mesh_id,
@@ -1989,6 +2033,17 @@ mod tests {
             let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{}", p.display());
         }
+        // An existing database is tightened by path, never opened (#478):
+        // opening and closing another descriptor on it would drop the
+        // serving connection's locks. One that cannot be opened shows it.
+        std::fs::write(&db, b"kept").unwrap();
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000)).unwrap();
+        make_private(&db).unwrap();
+        let mode = std::fs::metadata(&db).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read(&db).unwrap(), b"kept");
+        // A path that is not a file is refused.
+        assert!(make_private(&dir.join("no/such/dir/db")).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

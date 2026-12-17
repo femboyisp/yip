@@ -535,7 +535,10 @@ pub(crate) fn parse_since_query(query: &str) -> Result<u64, (u16, String)> {
     Ok(0)
 }
 
-async fn write_ndjson_chunk(stream: &mut TcpStream, frame: &NetmapFrame) -> std::io::Result<()> {
+async fn write_ndjson_chunk<W: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut W,
+    frame: &NetmapFrame,
+) -> std::io::Result<()> {
     let mut line = serde_json::to_string(frame)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     line.push('\n');
@@ -544,6 +547,36 @@ async fn write_ndjson_chunk(stream: &mut TcpStream, frame: &NetmapFrame) -> std:
     stream.write_all(line.as_bytes()).await?;
     stream.write_all(b"\r\n").await?;
     stream.flush().await
+}
+
+/// Signs `delta` as the stream's next frame and writes it. Only once a
+/// stream's first frame, carrying a key rotation's hand-over, is written
+/// is the node counted as having received it (#478).
+async fn send_frame<W: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut W,
+    signer: &mut StreamSigner<'_>,
+    delta: NetmapDelta,
+) -> std::io::Result<()> {
+    let frame = signer.frame(delta);
+    write_ndjson_chunk(stream, &frame).await?;
+    if let Some(line) = signer.sent(&frame) {
+        eprintln!("{line}");
+    }
+    Ok(())
+}
+
+/// A keepalive frame at `rev`.
+fn keepalive_delta(rev: u64) -> NetmapDelta {
+    NetmapDelta {
+        rev,
+        full_snapshot: false,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers: Vec::new(),
+        remove_peers: Vec::new(),
+        keepalive: true,
+        relays: None,
+    }
 }
 
 async fn handle_connection(
@@ -670,14 +703,6 @@ async fn handle_connection(
                 Ok(r) => r,
                 Err((st, m)) => return write_error(&mut stream, st, &m).await,
             };
-            // A key rotation's progress: each node once (#478).
-            if let Some(line) = state
-                .netmap_key
-                .as_deref()
-                .and_then(|k| k.stream_opened(mesh_id, &node_id))
-            {
-                eprintln!("{line}");
-            }
             // Every frame is signed for this node and this request (#464).
             let mut signer = StreamSigner::new(
                 state.netmap_key.as_deref(),
@@ -708,9 +733,20 @@ async fn handle_connection(
             stream.write_all(hdr.as_bytes()).await?;
             stream.flush().await?;
 
+            // While a key rotation is served, its hand-over goes out at
+            // once, on a keepalive when there is nothing new (#478).
+            let rotating = state
+                .netmap_key
+                .as_deref()
+                .is_some_and(NetmapSigner::is_rotating);
+            let initial = if initial.is_empty() && rotating {
+                vec![keepalive_delta(last_rev)]
+            } else {
+                initial
+            };
             for delta in initial {
                 last_rev = delta.rev;
-                write_ndjson_chunk(&mut stream, &signer.frame(delta)).await?;
+                send_frame(&mut stream, &mut signer, delta).await?;
             }
 
             let mut keepalive = tokio::time::interval(SYNC_KEEPALIVE_INTERVAL);
@@ -724,17 +760,7 @@ async fn handle_connection(
                         }
                     }
                     _ = keepalive.tick() => {
-                        let ka = NetmapDelta {
-                            rev: last_rev,
-                            full_snapshot: false,
-                            self_ipv4: None,
-                            self_ipv6: None,
-                            upsert_peers: Vec::new(),
-                            remove_peers: Vec::new(),
-                            keepalive: true,
-                            relays: None,
-                        };
-                        if write_ndjson_chunk(&mut stream, &signer.frame(ka)).await.is_err() {
+                        if send_frame(&mut stream, &mut signer, keepalive_delta(last_rev)).await.is_err() {
                             break;
                         }
                     }
@@ -752,7 +778,7 @@ async fn handle_connection(
                                     .await
                                 {
                                     Ok(Some(delta)) => {
-                                        if write_ndjson_chunk(&mut stream, &signer.frame(delta)).await.is_err() {
+                                        if send_frame(&mut stream, &mut signer, delta).await.is_err() {
                                             return Ok(());
                                         }
                                     }
@@ -770,7 +796,7 @@ async fn handle_connection(
                                     Ok(deltas) => {
                                         for delta in deltas {
                                             last_rev = delta.rev;
-                                            if write_ndjson_chunk(&mut stream, &signer.frame(delta)).await.is_err() {
+                                            if send_frame(&mut stream, &mut signer, delta).await.is_err() {
                                                 return Ok(());
                                             }
                                         }
@@ -950,6 +976,63 @@ async fn handle_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A connection that fails every write.
+    struct Broken;
+
+    impl tokio::io::AsyncWrite for Broken {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A stream that fails before its first frame is written does not
+    /// count its node as having received a key rotation (#478).
+    #[tokio::test]
+    async fn a_node_counts_for_a_rotation_only_once_its_first_frame_is_written() {
+        let old = SigningKey::from_bytes(&[1; 32]);
+        let key = NetmapSigner::new(SigningKey::from_bytes(&[2; 32]), Some(&old)).unwrap();
+        key.set_enrolled([("m".to_string(), "n".to_string())]);
+        let mut failed = StreamSigner::new(Some(&key), "m", "n", "x", 0);
+        assert!(send_frame(&mut Broken, &mut failed, keepalive_delta(0))
+            .await
+            .is_err());
+        assert!(key.rotation_summary().unwrap().contains("1 of 1"));
+
+        let mut ok = StreamSigner::new(Some(&key), "m", "n", "y", 0);
+        let mut out = Vec::new();
+        send_frame(&mut out, &mut ok, keepalive_delta(3))
+            .await
+            .unwrap();
+        let line = String::from_utf8(out).unwrap();
+        let json = line.split("\r\n").nth(1).unwrap();
+        let frame: NetmapFrame = serde_json::from_str(json.trim_end()).unwrap();
+        assert_eq!(
+            (frame.seq, frame.delta.rev, frame.delta.keepalive),
+            (0, 3, true)
+        );
+        assert!(frame.rotate.is_some());
+        assert!(key
+            .rotation_summary()
+            .unwrap()
+            .contains("every enrolled node (1)"));
+    }
 
     #[test]
     fn the_admin_token_is_checked() {

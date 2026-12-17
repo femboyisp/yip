@@ -17,7 +17,8 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use yip_ctrl::http::{serve_http, CtrlServerState};
 use yip_ctrl::netmap_sign::{
-    default_key_path, load_checked_netmap_signer, spawn_rotation_reports, KeyRecord, NetmapSigner,
+    default_key_path, load_checked_netmap_signer, rotation_report, spawn_rotation_reports,
+    KeyRecord, NetmapSigner,
 };
 use yip_ctrl::presence::PresenceHub;
 use yip_ctrl::relay_http::{
@@ -247,9 +248,10 @@ async fn main() {
                 store,
                 admin_token: Arc::new(admin_token),
             };
-            // Recorded only now, with the listener bound (#478): a start
-            // that failed before this leaves the recorded key as it was.
-            match key_record.commit() {
+            // Recorded only now, with the listener bound (#478), and through
+            // the store's own connection: a start that failed before this
+            // leaves the recorded key as it was.
+            match key_record.commit(&state.store).await {
                 Ok(Some(line)) => eprintln!("{line}"),
                 Ok(None) => {}
                 Err(e) => {
@@ -257,8 +259,15 @@ async fn main() {
                     std::process::exit(1);
                 }
             }
+            // A rotation's progress: read the enrolled nodes before
+            // serving, so nothing is counted against an unread list.
+            match rotation_report(&state.store, &netmap_key).await {
+                Ok(Some(line)) => eprintln!("{line}"),
+                Ok(None) => {}
+                Err(e) => eprintln!("warning: network map key rotation report: {e}"),
+            }
             spawn_rotation_reports(
-                db.clone(),
+                state.store.clone(),
                 netmap_key.clone(),
                 ROTATION_REPORT_INTERVAL,
                 |line| eprintln!("{line}"),
@@ -394,6 +403,20 @@ mod tests {
             .map(|r| (r.from, r.to))
     }
 
+    /// Records through a store on `db`, as `serve` does once bound.
+    fn commit(db: &std::path::Path, record: KeyRecord) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let store =
+                    StoreHandle::open(db, Arc::new(PresenceHub::new()), Arc::new(RelayHub::new()))
+                        .unwrap();
+                record.commit(&store).await.unwrap();
+            });
+    }
+
     #[test]
     fn path_flags_are_read_when_given() {
         let f = flags(&["--netmap-signing-key", "/k", "--other", "x"]);
@@ -421,7 +444,7 @@ mod tests {
         .unwrap();
 
         let (default, record) = netmap_signer(&flags(&[]), &db).unwrap();
-        record.commit().unwrap();
+        commit(&db, record);
         assert!(dir.join("ctrl.db.netmap-key").exists());
         assert_eq!(rotation_of(&default), None);
 
@@ -446,7 +469,7 @@ mod tests {
             &db,
         )
         .unwrap();
-        record.commit().unwrap();
+        commit(&db, record);
         assert_ne!(rotating.public_hex(), default.public_hex());
         assert_eq!(
             rotation_of(&rotating),
