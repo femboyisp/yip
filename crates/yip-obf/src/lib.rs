@@ -111,6 +111,7 @@ pub fn derive_key(psk: &[u8]) -> [u8; 16] {
 
 /// SipHash-CTR keystream of `n` bytes: SipHash24(key, nonce ‖ counter_be) per
 /// 8-byte block. Same construction as `yip-wire`'s header mask.
+#[cfg(test)]
 fn keystream(key: &[u8; 16], nonce: &[u8; NONCE_LEN], n: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(n);
     let mut counter: u64 = 0;
@@ -213,16 +214,45 @@ pub fn peek_header(key: &[u8; 16], dg: &[u8]) -> Option<(u8, usize)> {
 
 /// Recover `(ptype, body)`, or `None` if too short / length-inconsistent.
 ///
-/// Only generates the keystream for the 3-byte header and `body_len` payload
-/// bytes, skipping any trailing padding bytes (#481).
+/// Streams SipHash-CTR keystream in-place for only the 3-byte header and
+/// `body_len` payload bytes, skipping trailing padding and avoiding a second
+/// keystream allocation (#481).
 pub fn deobfuscate(key: &[u8; 16], dg: &[u8]) -> Option<(u8, Vec<u8>)> {
-    let (ptype, body_len) = peek_header(key, dg)?;
+    if dg.len() < MIN_ENVELOPE {
+        return None;
+    }
     let nonce: [u8; NONCE_LEN] = dg[..NONCE_LEN].try_into().ok()?;
+    let masked = &dg[NONCE_LEN..];
+
+    let mut h0 = SipHasher24::new_with_key(key);
+    h0.write(&nonce);
+    h0.write(&0u64.to_be_bytes());
+    let ks0 = h0.finish().to_be_bytes();
+
+    let ptype = masked[0] ^ ks0[0];
+    let body_len = usize::from(u16::from_be_bytes([masked[1] ^ ks0[1], masked[2] ^ ks0[2]]));
     let end = 3 + body_len;
-    let ks = keystream(key, &nonce, end);
-    let mut body = dg[NONCE_LEN + 3..NONCE_LEN + end].to_vec();
-    for (b, k) in body.iter_mut().zip(&ks[3..end]) {
+    if end > masked.len() {
+        return None;
+    }
+
+    let mut body = masked[3..end].to_vec();
+    // First up-to-5 body bytes share keystream block 0 (bytes 3..8).
+    let head = body.len().min(5);
+    for (b, k) in body[..head].iter_mut().zip(&ks0[3..3 + head]) {
         *b ^= *k;
+    }
+    // Remaining body bytes align on 8-byte keystream blocks starting at counter 1.
+    let mut counter: u64 = 1;
+    for chunk in body[head..].chunks_mut(8) {
+        let mut h = SipHasher24::new_with_key(key);
+        h.write(&nonce);
+        h.write(&counter.to_be_bytes());
+        let ks = h.finish().to_be_bytes();
+        counter = counter.wrapping_add(1);
+        for (b, k) in chunk.iter_mut().zip(ks) {
+            *b ^= k;
+        }
     }
     Some((ptype, body))
 }

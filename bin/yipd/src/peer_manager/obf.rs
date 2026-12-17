@@ -88,11 +88,7 @@ impl PeerManager {
                 (key, ptype)
             }
             Reading::Network { key, ptype } => (key, ptype),
-            Reading::NoMatch => return None,
-            Reading::OverBudget => {
-                self.metrics.record_drop(1);
-                return None;
-            }
+            Reading::NoMatch | Reading::OverBudget => return None,
         };
         if ptype == yip_obf::JUNK_TYPE {
             return None; // idle-cover decoy: inert, dropped
@@ -156,6 +152,11 @@ impl PeerManager {
         dg: &[u8],
         roam_budget: &mut u32,
     ) -> Reading {
+        // Short/empty datagrams can never carry a valid obfuscation envelope;
+        // return early so they cannot burn the roaming trial budget (#481).
+        if dg.len() < yip_obf::MIN_ENVELOPE {
+            return Reading::NoMatch;
+        }
         // (a) established peer whose endpoint matches src.
         let known = self.established_at(src);
         if let Some(reading) =
