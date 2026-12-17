@@ -60,8 +60,14 @@ impl PeerManager {
     /// (a') Otherwise the sender may be an `Established` peer that roamed to
     ///     a new source: trial every `Established` peer's session keys.
     ///
-    /// The envelope has no integrity check, so a wrong key "succeeds" now and
-    /// then (a plausible type byte and length). Trying the network key BEFORE
+    /// The envelope has no integrity check, so a wrong key yields a plausible
+    /// type byte and length now and then. Every key is therefore read with
+    /// [`yip_obf::deobfuscate_strict`]: the padding unmasks to zeros under the
+    /// right key and to random bytes under a wrong one, which rules out
+    /// nearly all wrong readings. A session-key reading with no padding has
+    /// no such evidence; it gives way when the network key reads the
+    /// datagram as a handshake whose padding checks out (#472: a rekey
+    /// fragment from an established peer). Trying the network key BEFORE
     /// the roaming trial is what keeps a new peer's handshake from being
     /// claimed by some established peer's key; with thousands of peers that
     /// happened to a large share of handshakes. The roaming trial costs one
@@ -88,7 +94,7 @@ impl PeerManager {
         }
         // (b) pre-session network key → handshakes only.
         if let Some(key) = self.obf_key {
-            if let Some((ptype, body)) = yip_obf::deobfuscate(&key, dg) {
+            if let Some((ptype, body, _)) = yip_obf::deobfuscate_strict(&key, dg) {
                 if ptype == yip_obf::JUNK_TYPE {
                     return None; // idle-cover decoy: inert, dropped, no fall-through
                 }
@@ -143,9 +149,14 @@ impl PeerManager {
                     continue;
                 }
             }
-            let Some((ptype, body)) = yip_obf::deobfuscate(&key, dg) else {
+            let Some((ptype, body, pad)) = yip_obf::deobfuscate_strict(&key, dg) else {
                 continue;
             };
+            // No padding is no evidence for this key; a padded handshake
+            // under the network key is.
+            if pad == 0 && self.network_key_reads_padded_handshake(dg) {
+                continue;
+            }
             if ptype == yip_obf::JUNK_TYPE {
                 if let Some(engine) = &mut self.peers[idx].daita_engine {
                     let now = std::time::Instant::now();
@@ -166,6 +177,19 @@ impl PeerManager {
             }
         }
         SessionUnmask::NoMatch
+    }
+
+    /// Whether the network key reads `dg` as a handshake with padding that
+    /// unmasks to zeros: strong evidence that it was wrapped under that key.
+    fn network_key_reads_padded_handshake(&self, dg: &[u8]) -> bool {
+        let Some(key) = self.obf_key else {
+            return false;
+        };
+        // One SipHash rules out nearly every datagram before the full unmask.
+        if !yip_obf::peek_header(&key, dg).is_some_and(|(t, _)| is_handshake_type(t)) {
+            return false;
+        }
+        yip_obf::deobfuscate_strict(&key, dg).is_some_and(|(_, _, pad)| pad > 0)
     }
 
     /// Build a plaintext JUNK decoy datagram `[JUNK_TYPE][random body]`. The
@@ -832,6 +856,168 @@ mod tests {
             assert_eq!(ptype, PacketType::HandshakeFrag as u8);
             assert_eq!(pm_b.deobf_ingress(ep_a, dg).as_ref(), Some(want));
         }
+    }
+
+    // ── #472: which key wrapped a datagram ──────────────────────────────────
+    //
+    // These build envelopes with a chosen nonce, so each search below walks
+    // nonces 0, 1, 2, ... and is deterministic for the keys at hand.
+
+    /// The envelope keystream for `nonce`: SipHash24(key, nonce ‖ counter_be)
+    /// per 8-byte block, as `yip_obf` builds it.
+    fn keystream_at(key: &[u8; 16], nonce: u64, n: usize) -> Vec<u8> {
+        use std::hash::Hasher;
+        let mut out = Vec::with_capacity(n + 8);
+        let mut counter = 0u64;
+        while out.len() < n {
+            let mut h = siphasher::sip::SipHasher24::new_with_key(key);
+            h.write(&nonce.to_be_bytes());
+            h.write(&counter.to_be_bytes());
+            out.extend_from_slice(&h.finish().to_be_bytes());
+            counter += 1;
+        }
+        out.truncate(n);
+        out
+    }
+
+    /// An envelope of `(ptype, body)` with `pad` padding under `key` and
+    /// `nonce`, byte for byte what `yip_obf::obfuscate` would send.
+    fn wrap_at(key: &[u8; 16], nonce: u64, ptype: u8, body: &[u8], pad: usize) -> Vec<u8> {
+        let mut region = vec![ptype];
+        region.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
+        region.extend_from_slice(body);
+        region.resize(region.len() + pad, 0);
+        let ks = keystream_at(key, nonce, region.len());
+        let mut dg = nonce.to_be_bytes().to_vec();
+        dg.extend(region.iter().zip(ks).map(|(b, k)| b ^ k));
+        dg
+    }
+
+    /// The type a key reads, and how many bytes it leaves after the body
+    /// (`None` when the length overruns the datagram).
+    fn reading(key: &[u8; 16], dg: &[u8]) -> Option<(u8, usize)> {
+        yip_obf::peek_header(key, dg).map(|(t, len)| (t, dg.len() - yip_obf::NONCE_LEN - 3 - len))
+    }
+
+    /// A rekey fragment wrapped under the network key with `pad` padding,
+    /// at the first nonce where `misread` holds for the session key's reading.
+    fn network_fragment_where(
+        net: &[u8; 16],
+        sess: &[u8; 16],
+        pad: usize,
+        misread: impl Fn(u8, usize) -> bool,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let mut full = vec![PacketType::HandshakeInit as u8];
+        full.extend_from_slice(&[0x5Au8; 1500]);
+        let frag = yip_wire::fragment::chunk_handshake_datagram(&full, 600, 7).swap_remove(0);
+        assert_eq!(frag[0], PacketType::HandshakeFrag as u8);
+        let dg = (0..10_000_000u64)
+            .map(|n| wrap_at(net, n, frag[0], &frag[1..], pad))
+            .find(|dg| reading(sess, dg).is_some_and(|(t, rest)| misread(t, rest)))
+            .expect("a nonce the session key misreads");
+        (dg, frag)
+    }
+
+    /// #472: a network-key fragment from an established peer's endpoint that
+    /// its session key reads as session traffic is still the fragment. On the
+    /// old path the session key claimed it and the fragment was lost. (Implied
+    /// padding of 1-7 bytes is skipped: those could unmask to zeros by chance.)
+    #[test]
+    fn rekey_fragment_a_session_key_misreads_is_still_the_fragment() {
+        let (mut pm, sess, _) = established_obf_peer_with_data();
+        let net = pm.obf_key.expect("obf on");
+        let ep = pm.peers[0].endpoint.unwrap();
+        let (dg, frag) = network_fragment_where(&net, &sess, 16, |t, rest| {
+            is_session_type(t) && (rest == 0 || rest >= 8)
+        });
+        assert!(yip_obf::deobfuscate(&sess, &dg).is_some_and(|(t, _)| is_session_type(t)));
+        assert_eq!(pm.deobf_ingress(ep, &dg), Some(frag));
+    }
+
+    /// #472: the same when the session key reads it as a decoy, which used to
+    /// drop it.
+    #[test]
+    fn rekey_fragment_a_session_key_reads_as_junk_is_still_the_fragment() {
+        let (mut pm, sess, _) = established_obf_peer_with_data();
+        let net = pm.obf_key.expect("obf on");
+        let ep = pm.peers[0].endpoint.unwrap();
+        let (dg, frag) = network_fragment_where(&net, &sess, 16, |t, rest| {
+            t == yip_obf::JUNK_TYPE && (rest == 0 || rest >= 8)
+        });
+        assert_eq!(pm.deobf_ingress(ep, &dg), Some(frag));
+    }
+
+    /// #472: a session-key reading with no padding left over passes the
+    /// padding check by construction. A padded handshake under the network key
+    /// then wins.
+    #[test]
+    fn unpadded_session_reading_gives_way_to_a_padded_handshake() {
+        let (mut pm, sess, _) = established_obf_peer_with_data();
+        let net = pm.obf_key.expect("obf on");
+        let ep = pm.peers[0].endpoint.unwrap();
+        let body = [0x42u8; 100];
+        // The session key's length field reads `body.len() + pad` exactly when
+        // the two keystreams differ there by `body.len() ^ (body.len() + pad)`.
+        let (dg, _) = (0..10_000_000u64)
+            .find_map(|n| {
+                let probe = wrap_at(&net, n, PacketType::HandshakeFrag as u8, &body, 0);
+                let (t, len) = yip_obf::peek_header(&sess, &[&probe[..], &[0u8; 65_536]].concat())?;
+                let pad = len
+                    .checked_sub(body.len())
+                    .filter(|p| (1..=600).contains(p))?;
+                is_session_type(t).then(|| {
+                    let dg = wrap_at(&net, n, PacketType::HandshakeFrag as u8, &body, pad);
+                    (dg, pad)
+                })
+            })
+            .expect("a nonce whose session reading has no padding");
+        let (t, _, pad) = yip_obf::deobfuscate_strict(&sess, &dg).expect("strictly plausible");
+        assert!(is_session_type(t));
+        assert_eq!(pad, 0);
+        let mut want = vec![PacketType::HandshakeFrag as u8];
+        want.extend_from_slice(&body);
+        assert_eq!(pm.deobf_ingress(ep, &dg), Some(want));
+    }
+
+    /// #472: and the other way: a real session packet with no padding stays
+    /// session traffic when the network key reads it as a handshake that
+    /// carries no padding either (no evidence for the network key).
+    #[test]
+    fn unpadded_session_packet_beats_an_unpadded_handshake_reading() {
+        let (mut pm, sess, plaintext) = established_obf_peer_with_data();
+        let net = pm.obf_key.expect("obf on");
+        let ep = pm.peers[0].endpoint.unwrap();
+        // Both keys read the same length (so neither leaves padding) when their
+        // keystreams agree on it; only the first block is needed to find one.
+        let n = (0..100_000_000u64)
+            .find(|&n| {
+                let (s, k) = (keystream_at(&sess, n, 3), keystream_at(&net, n, 3));
+                s[1..] == k[1..] && is_handshake_type(plaintext[0] ^ s[0] ^ k[0])
+            })
+            .expect("a nonce the network key reads as an unpadded handshake");
+        let dg = wrap_at(&sess, n, plaintext[0], &plaintext[1..], 0);
+        assert!(reading(&net, &dg).is_some_and(|(t, rest)| is_handshake_type(t) && rest == 0));
+        assert_eq!(pm.deobf_ingress(ep, &dg), Some(plaintext));
+    }
+
+    /// #472: a roamed peer's session packet that the network key reads as a
+    /// handshake, with padding that is not zeros, still reaches the roaming
+    /// trial. On the old path it was taken for a handshake.
+    #[test]
+    fn roamed_session_packet_the_network_key_misreads_is_still_session_traffic() {
+        let (mut pm, sess, plaintext) = established_obf_peer_with_data();
+        let net = pm.obf_key.expect("obf on");
+        let dg = (0..10_000_000u64)
+            .find_map(|n| {
+                let dg = wrap_at(&sess, n, plaintext[0], &plaintext[1..], 0);
+                reading(&net, &dg)
+                    .is_some_and(|(t, rest)| is_handshake_type(t) && rest >= 8)
+                    .then_some(dg)
+            })
+            .expect("a nonce the network key misreads");
+        assert!(yip_obf::deobfuscate(&net, &dg).is_some_and(|(t, _)| is_handshake_type(t)));
+        let roamed: SocketAddr = "198.51.100.77:4242".parse().unwrap();
+        assert_eq!(pm.deobf_ingress_at(roamed, &dg, 0), Some(plaintext));
     }
 
     #[test]

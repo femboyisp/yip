@@ -3453,6 +3453,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "siphasher",
  "socket2 0.5.10",
  "tokio",
  "yip-ca",
