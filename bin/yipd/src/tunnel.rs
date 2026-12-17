@@ -249,11 +249,12 @@ pub fn run(mut config: Config) -> io::Result<()> {
         );
     }
 
-    // The data-plane UDP socket is bound lazily, only on the transports that
-    // actually use it (raw + quic) — see `bind_dataplane_udp` and the dispatch
-    // below. The TLS costume and TLS relay-dial paths open their own TCP sockets
-    // and must NOT bind UDP: with 3d's 443 default that would needlessly fail on
-    // a co-located UDP:443 decoy (3d review finding I1).
+    // The data-plane UDP socket is bound up front when `needs_dataplane_udp` is
+    // true (raw + quic) so membership self-cert addresses and controller
+    // heartbeats advertise the actual bound port (#474). The TLS costume and
+    // TLS/REALITY relay-dial paths open their own TCP sockets and never bind
+    // UDP: with 3d's 443 default that would needlessly fail on a co-located
+    // UDP:443 decoy (3d review finding I1).
 
     // ── build the peer manager ────────────────────────────────────────────────
     let mode = config.device_kind;
@@ -319,7 +320,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
     // `relay_only` (rendezvous=tls:// or rendezvous=reality://) starts every
     // peer straight in Relaying and skips Direct/UDP-punch, since UDP is
     // blocked on that path.
-    let relay_only = relay_tls.is_some() || relay_reality.is_some();
+    let relay_only = is_relay_only(relay_tls.is_some(), relay_reality.is_some());
     // Bind the data-plane UDP socket before building membership self-cert
     // addresses and starting the controller sync client (#474), so when the
     // 443 -> 8443 fallback fires (or port 0 is used), heartbeat `listen_port`,
@@ -465,9 +466,9 @@ pub fn run(mut config: Config) -> io::Result<()> {
 
     // ── run the selected event loop ───────────────────────────────────────────
     // `tun` is kept alive on the stack here, so `tun_fd` remains valid for the
-    // duration of the selected driver loop. The data-plane UDP socket is bound
-    // lazily inside the raw/quic branches (see `bind_dataplane_udp`); the TLS
-    // costume and TLS relay-dial paths below never bind UDP.
+    // duration of the selected driver loop. When `needs_dataplane_udp` is true,
+    // `udp_sock` was bound up front and is taken by the raw/quic branches below;
+    // the TLS costume and TLS/REALITY relay-dial paths never bind UDP.
     //
     // QUIC-mimicry mode (`transport=quic`, 3c.1): drive the dedicated
     // `run_quic` pump, which carries yip's UNCHANGED inner protocol inside QUIC
@@ -755,22 +756,12 @@ pub fn clamp_reactor_timeout_ms(
     }
 }
 
-/// Bind the data-plane UDP socket — used only by the raw and QUIC transports —
-/// on the plausible port with the 3d 443→8443 fallback, raise its kernel
-/// buffers to 4 MiB, and set it non-blocking. The TLS costume (`transport=tls`)
-/// and TLS relay-dial (`rendezvous=tls://`) paths open their own TCP sockets and
-/// never call this: binding UDP for them would, with 3d's 443 default, fail on a
-/// co-located UDP:443 decoy (an HTTP/3 front is exactly the plausibility case
-/// 443 exists for). See 3d review finding I1.
-///
-/// Unconnected (the addressed socket seam, #33): drivers use recvfrom/sendto
-/// (poll.rs) or recvmsg/sendmsg (uring.rs) and carry the peer address on every
-/// datagram; `PeerManager` routes by that address (and, once established, by the
-/// per-peer `DataPlane`'s own stamped `dst`) instead of a fixed connected peer.
-///
-/// The manager learns the bound address: with `listen_port_auto` the port
-/// may be the 8443 fallback, not the configured one, and a controller relay
-/// at this node is recognised by the port it actually listens on (#467).
+/// Returns whether the node is in relay-only mode (`rendezvous=tls://` or
+/// `rendezvous=reality://`), skipping Direct/UDP-punch paths.
+pub(crate) fn is_relay_only(has_relay_tls: bool, has_relay_reality: bool) -> bool {
+    has_relay_tls || has_relay_reality
+}
+
 /// Returns whether the single-shard event loop needs a data-plane UDP socket.
 /// Raw UDP and QUIC bind UDP; TLS-only (`transport=tls`) and TLS/REALITY
 /// relay-dial paths open their own TCP sockets and must never bind UDP (#474).
@@ -782,6 +773,18 @@ pub(crate) fn needs_dataplane_udp(
         || (transport != crate::config::TransportMode::Tls && !relay_only)
 }
 
+/// Bind the data-plane UDP socket — used only by the raw and QUIC transports —
+/// on the plausible port with the 3d 443→8443 fallback, raise its kernel
+/// buffers to 4 MiB, and set it non-blocking. The TLS costume (`transport=tls`)
+/// and TLS/REALITY relay-dial paths open their own TCP sockets and never call
+/// this: binding UDP for them would, with 3d's 443 default, fail on a
+/// co-located UDP:443 decoy (an HTTP/3 front is exactly the plausibility case
+/// 443 exists for). See 3d review finding I1.
+///
+/// Unconnected (the addressed socket seam, #33): drivers use recvfrom/sendto
+/// (poll.rs) or recvmsg/sendmsg (uring.rs) and carry the peer address on every
+/// datagram; `PeerManager` routes by that address (and, once established, by the
+/// per-peer `DataPlane`'s own stamped `dst`) instead of a fixed connected peer.
 fn bind_dataplane_udp(config: &Config) -> io::Result<UdpSocket> {
     let sock = crate::port::bind_udp(config.listen, config.listen_port_auto)?;
     set_socket_buffers(&sock, yip_io::DEFAULT_SOCKET_BUFFER_BYTES)?;
@@ -1308,6 +1311,10 @@ device=yip0
     #[test]
     fn needs_dataplane_udp_skips_tls_and_relay_only_paths() {
         use crate::config::TransportMode;
+        assert!(!is_relay_only(false, false));
+        assert!(is_relay_only(true, false));
+        assert!(is_relay_only(false, true));
+        assert!(is_relay_only(true, true));
         assert!(needs_dataplane_udp(TransportMode::RawUdp, false));
         assert!(needs_dataplane_udp(TransportMode::Quic, false));
         assert!(needs_dataplane_udp(TransportMode::Quic, true));
