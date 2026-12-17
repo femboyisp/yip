@@ -28,7 +28,7 @@
 #    latest. Both branches produce the identical final (latest, bitmap) state.
 #
 # 3. `replace < with <= in keystream` (yip-wire/src/lib.rs ~line 63 and
-#    yip-obf/src/lib.rs ~line 105)
+#    yip-obf/src/lib.rs ~line 117)
 #    The extra loop iteration produced by `<=` appends an 8-byte SipHash
 #    block that is immediately discarded by the unconditional `truncate(n)`
 #    below the loop.  The returned slice is identical in both cases, so the
