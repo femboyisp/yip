@@ -1178,6 +1178,9 @@ async fn a_key_rotation_counts_the_nodes_that_opened_a_stream() {
     ]);
     let sk_a = SigningKey::from_bytes(&[63; 32]);
     let full = read_first_sync_delta(c.addr, &mesh_id, &a.node_id, &sk_a, 0, "n-rotation").await;
+    // With something to send, that goes first (the hand-over rides it).
+    assert!(full.full_snapshot && !full.keepalive, "{full:?}");
+    assert_eq!(full.upsert_peers.len(), 1, "{full:?}");
     let summary = signer.rotation_summary().unwrap();
     assert!(summary.contains("1 of 2"), "{summary}");
     assert!(summary.contains(&b.node_id), "{summary}");

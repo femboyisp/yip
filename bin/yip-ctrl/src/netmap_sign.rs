@@ -908,13 +908,19 @@ mod tests {
             let first = rx.recv().await.unwrap();
             assert!(first.contains("1 of 1"), "{first}");
             rotating.stream_opened("m", "n0");
-            // A later report, read again from the database.
-            loop {
-                let line = rx.recv().await.unwrap();
-                if line.contains("every enrolled node (1)") {
-                    break;
+            // A later report, read again from the database (bounded, so a
+            // report that never says so fails rather than hangs).
+            let later = async {
+                loop {
+                    let line = rx.recv().await.unwrap();
+                    if line.contains("every enrolled node (1)") {
+                        break;
+                    }
                 }
-            }
+            };
+            tokio::time::timeout(Duration::from_secs(10), later)
+                .await
+                .expect("a report says every enrolled node was seen");
             assert!(!task.is_finished());
             task.abort();
 
