@@ -190,7 +190,7 @@ impl TrafficDefenseConfig {
 }
 
 /// Static configuration for one yip tunnel endpoint.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     /// Local X25519 private key (32 bytes).
     pub local_private: [u8; 32],
@@ -353,6 +353,61 @@ pub struct Config {
     /// (`control_accept_routes=`, IPv4 and IPv6 CIDRs).
     pub control_accept_v4: Vec<(std::net::Ipv4Addr, u8)>,
     pub control_accept_v6: Vec<(std::net::Ipv6Addr, u8)>,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("local_private", &"<redacted>")
+            .field("local_public", &self.local_public)
+            .field("peers", &self.peers)
+            .field("listen", &self.listen)
+            .field("listen_port_auto", &self.listen_port_auto)
+            .field("device", &self.device)
+            .field("device_kind", &self.device_kind)
+            .field("rendezvous", &self.rendezvous)
+            .field("rendezvous_secondary", &self.rendezvous_secondary)
+            .field(
+                "member_sign_private",
+                &self.member_sign_private.as_ref().map(|_| "<redacted>"),
+            )
+            .field("obf_psk", &self.obf_psk.as_ref().map(|_| "<redacted>"))
+            .field("transport", &self.transport)
+            .field("shards", &self.shards)
+            .field("control_url", &self.control_url)
+            .field(
+                "control_ticket",
+                &self.control_ticket.as_ref().map(|_| "<redacted>"),
+            )
+            .field("control_mesh_id", &self.control_mesh_id)
+            .field("control_node_id", &self.control_node_id)
+            .field(
+                "control_sign_private",
+                &self.control_sign_private.as_ref().map(|_| "<redacted>"),
+            )
+            .field("control_public", &self.control_public)
+            .field("control_state", &self.control_state)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Config {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.local_private.zeroize();
+        if let Some(ref mut k) = self.member_sign_private {
+            k.zeroize();
+        }
+        if let Some(ref mut k) = self.obf_psk {
+            k.zeroize();
+        }
+        if let Some(ref mut k) = self.control_sign_private {
+            k.zeroize();
+        }
+        if let Some(ref mut t) = self.control_ticket {
+            t.zeroize();
+        }
+    }
 }
 
 fn unquote(val: &str) -> &str {
@@ -2736,7 +2791,7 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
              [peer]\npublic_key=0000000000000000000000000000000000000000000000000000000000000003\n",
         );
         let cfg = Config::parse(&text).expect("reality:// config parses");
-        match cfg.rendezvous {
+        match cfg.rendezvous.clone() {
             Some(Rendezvous::Reality {
                 host,
                 port,
@@ -2770,7 +2825,7 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
              [peer]\npublic_key=0000000000000000000000000000000000000000000000000000000000000003\n",
         );
         let cfg = Config::parse(&text).expect("verify=off parses");
-        match cfg.rendezvous {
+        match cfg.rendezvous.clone() {
             Some(Rendezvous::Reality { verify, .. }) => assert!(!verify),
             other => panic!("expected Rendezvous::Reality, got {other:?}"),
         }
@@ -2789,7 +2844,7 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
                  [peer]\npublic_key=0000000000000000000000000000000000000000000000000000000000000003\n",
             );
             let cfg = Config::parse(&text).unwrap_or_else(|e| panic!("verify={word} parses: {e}"));
-            match cfg.rendezvous {
+            match cfg.rendezvous.clone() {
                 Some(Rendezvous::Reality { verify, .. }) => {
                     assert!(verify, "verify={word} must parse to true")
                 }
@@ -2810,7 +2865,7 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
              [peer]\npublic_key=0000000000000000000000000000000000000000000000000000000000000003\n",
         );
         let cfg = Config::parse(&text).expect("verify absent parses");
-        match cfg.rendezvous {
+        match cfg.rendezvous.clone() {
             Some(Rendezvous::Reality { verify, .. }) => assert!(verify),
             other => panic!("expected Rendezvous::Reality, got {other:?}"),
         }
@@ -2858,7 +2913,7 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
              [peer]\npublic_key=0000000000000000000000000000000000000000000000000000000000000003\n",
         );
         let cfg = Config::parse(&text).expect("reality:// ipv6 parses");
-        match cfg.rendezvous {
+        match cfg.rendezvous.clone() {
             Some(Rendezvous::Reality { host, port, .. }) => {
                 assert_eq!(host, "2001:db8::1");
                 assert_eq!(port, 443);
@@ -3381,7 +3436,7 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
             roots_path.display(),
         );
         let cfg = Config::parse(&text).expect("parses even if ca_public not in roots");
-        assert_eq!(cfg.roots.unwrap().roots.len(), 1);
+        assert_eq!(cfg.roots.as_ref().unwrap().roots.len(), 1);
 
         let _ = std::fs::remove_file(&cert_path);
         let _ = std::fs::remove_file(&roots_path);
@@ -4351,7 +4406,7 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
 
         let mut notices = Vec::new();
         let c = Config::parse_with_cert(&text, Some(&from_flag), &mut |m| notices.push(m)).unwrap();
-        assert_eq!(c.cert.unwrap().not_after, 2000);
+        assert_eq!(c.cert.as_ref().unwrap().not_after, 2000);
         assert_eq!(c.cert_path, Some(from_flag.clone()));
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].contains(&from_flag.display().to_string()));
@@ -4376,7 +4431,7 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         let text = format!("{BASE_CFG}cert={}\n", from_config.display());
         let mut notices = Vec::new();
         let c = Config::parse_with_cert(&text, None, &mut |m| notices.push(m)).unwrap();
-        assert_eq!(c.cert.unwrap().not_after, 1000);
+        assert_eq!(c.cert.as_ref().unwrap().not_after, 1000);
         assert_eq!(c.cert_path, Some(from_config));
         assert!(notices.is_empty());
     }
@@ -4417,8 +4472,45 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         let text = format!("{BASE_CFG}cert={}\n", from_config.display());
         let c = Config::parse_with_cert(&text, Some(&from_flag), &mut |_| {}).unwrap();
         // `tunnel` hands `config.cert_path` to the manager, which saves there.
-        crate::peer_manager::save_cert(&c.cert_path.unwrap(), &cert_with_not_after(3000)).unwrap();
+        crate::peer_manager::save_cert(c.cert_path.as_ref().unwrap(), &cert_with_not_after(3000))
+            .unwrap();
         assert_eq!(load_cert_path(&from_flag).unwrap().not_after, 3000);
         assert_eq!(load_cert_path(&from_config).unwrap().not_after, 1000);
+    }
+
+    #[test]
+    fn config_and_cli_control_debug_redact_secrets() {
+        let mut cfg = Config::parse(BASE_CFG).unwrap();
+        cfg.local_private = [0x99; 32];
+        cfg.member_sign_private = Some([0x88; 32]);
+        cfg.obf_psk = Some([0x77; 32]);
+        cfg.control_sign_private = Some([0x66; 32]);
+        cfg.control_ticket = Some("super-secret-ticket-123".into());
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("super-secret-ticket-123"));
+        assert!(!dbg.contains("153, 153, 153"));
+        assert!(!dbg.contains("136, 136, 136"));
+        assert!(!dbg.contains("119, 119, 119"));
+        assert!(!dbg.contains("102, 102, 102"));
+
+        let cli = crate::ctrl_state::CliControl {
+            url: "https://ctrl.example.com".into(),
+            ticket: Some("cli-secret-ticket-456".into()),
+            ..crate::ctrl_state::CliControl::default()
+        };
+        let cli_dbg = format!("{cli:?}");
+        assert!(cli_dbg.contains("<redacted>"));
+        assert!(!cli_dbg.contains("cli-secret-ticket-456"));
+
+        let default_cfg = Config::parse(BASE_CFG).unwrap();
+        let default_dbg = format!("{default_cfg:?}");
+        assert!(default_dbg.contains("member_sign_private: None"));
+        assert!(default_dbg.contains("obf_psk: None"));
+        assert!(default_dbg.contains("control_sign_private: None"));
+        assert!(default_dbg.contains("control_ticket: None"));
+
+        let default_cli = crate::ctrl_state::CliControl::default();
+        assert!(format!("{default_cli:?}").contains("ticket: None"));
     }
 }
