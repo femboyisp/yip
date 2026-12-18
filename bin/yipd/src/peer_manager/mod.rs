@@ -3535,6 +3535,7 @@ impl PeerManager {
 
     /// Retrieve summary status telemetry for all known peers.
     pub fn peer_stats(&self) -> Vec<PeerStats> {
+        let now_s = now_secs();
         self.peers
             .iter()
             .map(|p| {
@@ -3568,7 +3569,20 @@ impl PeerManager {
                     _ => (0, 0),
                 };
 
-                let cert_status = "CA Valid".to_string();
+                let cert_status = match &self.membership {
+                    None => "static key",
+                    Some(m)
+                        if m.member_or_admitted_cert_valid(
+                            &p.pubkey,
+                            p.admitted_cert_not_after,
+                            now_s,
+                        ) =>
+                    {
+                        "CA valid"
+                    }
+                    Some(_) => "CA invalid",
+                }
+                .to_string();
                 let mut allowed_ips: Vec<String> = self
                     .peer_routes_v4(&p.pubkey)
                     .into_iter()

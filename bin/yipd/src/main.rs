@@ -3312,7 +3312,7 @@ mod tests {
             out: Some("\x1b[1;32m●\x1b[0m \x1b[1myipd\x1b[0m v9.9.9\n\
              \x20 Device:     \x1b[1myip0\x1b[0m\n\
              \x20 Mesh IPv6:  \x1b[36mfd00::1\x1b[0m\n\
-             \x20 CA Gating:  \x1b[32mEnforced (Root Ed25519) — Zero-Trust Admission\x1b[0m\n\
+             \x20 CA Gating:  \x1b[33munknown (daemon did not report it)\x1b[0m\n\
              \x20 Uptime:     5s\n\
              \x20 Peers:      0 configured\n"),
             err: "",
@@ -3369,10 +3369,10 @@ mod tests {
             sent: &[r#"{"cmd":"list_peers"}"#],
             fails: None,
             out: Some("\x1b[1;4mPEER                                    ENDPOINT               RTT      STATE         TRANSPORT        CERT       TX / RX                  FEC PARITY FEC RECOVERED\x1b[0m\n\
-             fd00::1 (pal)                           192.0.2.1:51820        12 ms    \x1b[32mestablished\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   2.0 KiB / 3.00 MiB       25%        1 pkts      \n\
+             fd00::1 (pal)                           192.0.2.1:51820        12 ms    \x1b[32mestablished\x1b[0m   udp              \x1b[32mCA valid\x1b[0m   2.0 KiB / 3.00 MiB       25%        1 pkts      \n\
              \x20 allowed_ips: 10.0.0.0/24, 10.1.0.0/24\n\
-             fd00::2                                 none                   --       \x1b[33mhandshaking\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   4.0 KiB / 3.00 MiB       25%        2 pkts      \n\
-             fd00::3                                 192.0.2.3:51820        12 ms    \x1b[90midle\x1b[0m          udp              \x1b[32mCA Valid\x1b[0m   6.0 KiB / 3.00 MiB       25%        3 pkts      \n"),
+             fd00::2                                 none                   --       \x1b[33mhandshaking\x1b[0m   udp              \x1b[32mCA valid\x1b[0m   4.0 KiB / 3.00 MiB       25%        2 pkts      \n\
+             fd00::3                                 192.0.2.3:51820        12 ms    \x1b[90midle\x1b[0m          udp              \x1b[32mCA valid\x1b[0m   6.0 KiB / 3.00 MiB       25%        3 pkts      \n"),
             err: "",
         },
         QueryCase {
@@ -4530,7 +4530,7 @@ mod tests {
                 r#"{"ok":true,"version":"9.9.9","node_addr":"fd00::1","device":"yip0","public_key":"","listen_port":0,"network_id":"","peers_count":0,"uptime_secs":5,"ca_status":null,"spsc_queue_drops":0}"#
             }
             ("full", "list_peers") => {
-                r#"{"ok":true,"peers":[{"public_key":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"alias":"pal","endpoint":"192.0.2.1:51820","node_addr":"fd00::1","state":"established","last_activity_ms":5,"tx_bytes":2048,"rx_bytes":3145728,"tx_packets":10,"rx_packets":20,"fec_recovered":1,"transport":"udp","rtt_ms":12,"fec_ratio_pct":25,"cert_status":"CA Valid","allowed_ips":["10.0.0.0/24","10.1.0.0/24"]},{"public_key":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"alias":"","endpoint":null,"node_addr":"fd00::2","state":"handshaking","last_activity_ms":5,"tx_bytes":4096,"rx_bytes":3145728,"tx_packets":10,"rx_packets":20,"fec_recovered":2,"transport":"udp","rtt_ms":null,"fec_ratio_pct":25,"cert_status":"CA Valid"},{"public_key":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],"endpoint":"192.0.2.3:51820","node_addr":"fd00::3","state":"idle","last_activity_ms":5,"tx_bytes":6144,"rx_bytes":3145728,"tx_packets":10,"rx_packets":20,"fec_recovered":3,"transport":"udp","rtt_ms":12,"fec_ratio_pct":25,"cert_status":"CA Valid"}]}"#
+                r#"{"ok":true,"peers":[{"public_key":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"alias":"pal","endpoint":"192.0.2.1:51820","node_addr":"fd00::1","state":"established","last_activity_ms":5,"tx_bytes":2048,"rx_bytes":3145728,"tx_packets":10,"rx_packets":20,"fec_recovered":1,"transport":"udp","rtt_ms":12,"fec_ratio_pct":25,"cert_status":"CA valid","allowed_ips":["10.0.0.0/24","10.1.0.0/24"]},{"public_key":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"alias":"","endpoint":null,"node_addr":"fd00::2","state":"handshaking","last_activity_ms":5,"tx_bytes":4096,"rx_bytes":3145728,"tx_packets":10,"rx_packets":20,"fec_recovered":2,"transport":"udp","rtt_ms":null,"fec_ratio_pct":25,"cert_status":"CA valid"},{"public_key":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],"endpoint":"192.0.2.3:51820","node_addr":"fd00::3","state":"idle","last_activity_ms":5,"tx_bytes":6144,"rx_bytes":3145728,"tx_packets":10,"rx_packets":20,"fec_recovered":3,"transport":"udp","rtt_ms":12,"fec_ratio_pct":25,"cert_status":"CA valid"}]}"#
             }
             ("bare", "list_peers") => r#"{"ok":true,"peers":[]}"#,
             ("full", "ping_peer") => {
@@ -4604,25 +4604,25 @@ mod tests {
     const ODD: &str = r#"{"ok":true,"routes":[]}"#;
 
     const TOP_FRAMES: &str = "\x1b[?25l\x1b[2J\x1b[H\x1b[1;36myipctl top\x1b[0m — \x1b[1myipd\x1b[0m v9.9.9 (Uptime: 1h 2m 5s)\n\
-        Device: \x1b[1myip0\x1b[0m  Node: \x1b[36mfd00::1\x1b[0m  Peers: \x1b[1;32m3\x1b[0m  CA: \x1b[32mEnforced (Zero-Trust)\x1b[0m  Total Healed: \x1b[1;32m6 pkts\x1b[0m\n\
+        Device: \x1b[1myip0\x1b[0m  Node: \x1b[36mfd00::1\x1b[0m  Peers: \x1b[1;32m3\x1b[0m  Total Healed: \x1b[1;32m6 pkts\x1b[0m\n\
         Throughput:  \x1b[34mTX:\x1b[0m [\x1b[34m░░░░░░░░░░░░░░░░░░░░\x1b[0m]      0 bps (Total: 12.0 KiB)\n\
         \x20            \x1b[35mRX:\x1b[0m [\x1b[35m░░░░░░░░░░░░░░░░░░░░\x1b[0m]      0 bps (Total: 9.00 MiB)\n\
         ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
         \x1b[1;4mPEER                                    ENDPOINT               RTT      STATE         TRANSPORT        CERT       TX / RX                  FEC PARITY FEC RECOVERED\x1b[0m\n\
-        fd00::1                                 192.0.2.1:51820        12 ms    \x1b[32mestablished\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   2.0 KiB / 3.00 MiB       25%        1 pkts      \n\
-        fd00::2                                 none                   --       \x1b[33mhandshaking\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   4.0 KiB / 3.00 MiB       25%        2 pkts      \n\
-        fd00::3                                 192.0.2.3:51820        12 ms    \x1b[90midle\x1b[0m          udp              \x1b[32mCA Valid\x1b[0m   6.0 KiB / 3.00 MiB       25%        3 pkts      \n\
+        fd00::1                                 192.0.2.1:51820        12 ms    \x1b[32mestablished\x1b[0m   udp              \x1b[32mCA valid\x1b[0m   2.0 KiB / 3.00 MiB       25%        1 pkts      \n\
+        fd00::2                                 none                   --       \x1b[33mhandshaking\x1b[0m   udp              \x1b[32mCA valid\x1b[0m   4.0 KiB / 3.00 MiB       25%        2 pkts      \n\
+        fd00::3                                 192.0.2.3:51820        12 ms    \x1b[90midle\x1b[0m          udp              \x1b[32mCA valid\x1b[0m   6.0 KiB / 3.00 MiB       25%        3 pkts      \n\
         ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
         1/3 peers established  |  Reed-Solomon FEC: \x1b[1;32m6 packets repaired\x1b[0m\n\
         \x1b[2J\x1b[H\x1b[1;36myipctl top\x1b[0m — \x1b[1myipd\x1b[0m v9.9.9 (Uptime: 1h 2m 5s)\n\
-        Device: \x1b[1myip0\x1b[0m  Node: \x1b[36mfd00::1\x1b[0m  Peers: \x1b[1;32m3\x1b[0m  CA: \x1b[32mEnforced (Zero-Trust)\x1b[0m  Total Healed: \x1b[1;32m6 pkts\x1b[0m\n\
+        Device: \x1b[1myip0\x1b[0m  Node: \x1b[36mfd00::1\x1b[0m  Peers: \x1b[1;32m3\x1b[0m  Total Healed: \x1b[1;32m6 pkts\x1b[0m\n\
         Throughput:  \x1b[34mTX:\x1b[0m [\x1b[34m░░░░░░░░░░░░░░░░░░░░\x1b[0m]      0 bps (Total: 12.0 KiB)\n\
         \x20            \x1b[35mRX:\x1b[0m [\x1b[35m░░░░░░░░░░░░░░░░░░░░\x1b[0m]      0 bps (Total: 9.00 MiB)\n\
         ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
         \x1b[1;4mPEER                                    ENDPOINT               RTT      STATE         TRANSPORT        CERT       TX / RX                  FEC PARITY FEC RECOVERED\x1b[0m\n\
-        fd00::1                                 192.0.2.1:51820        12 ms    \x1b[32mestablished\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   2.0 KiB / 3.00 MiB       25%        1 pkts      \n\
-        fd00::2                                 none                   --       \x1b[33mhandshaking\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   4.0 KiB / 3.00 MiB       25%        2 pkts      \n\
-        fd00::3                                 192.0.2.3:51820        12 ms    \x1b[90midle\x1b[0m          udp              \x1b[32mCA Valid\x1b[0m   6.0 KiB / 3.00 MiB       25%        3 pkts      \n\
+        fd00::1                                 192.0.2.1:51820        12 ms    \x1b[32mestablished\x1b[0m   udp              \x1b[32mCA valid\x1b[0m   2.0 KiB / 3.00 MiB       25%        1 pkts      \n\
+        fd00::2                                 none                   --       \x1b[33mhandshaking\x1b[0m   udp              \x1b[32mCA valid\x1b[0m   4.0 KiB / 3.00 MiB       25%        2 pkts      \n\
+        fd00::3                                 192.0.2.3:51820        12 ms    \x1b[90midle\x1b[0m          udp              \x1b[32mCA valid\x1b[0m   6.0 KiB / 3.00 MiB       25%        3 pkts      \n\
         ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
         1/3 peers established  |  Reed-Solomon FEC: \x1b[1;32m6 packets repaired\x1b[0m\n";
 

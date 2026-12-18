@@ -1291,7 +1291,14 @@ pub fn dispatch_cmd(
                 network_id: pm.network_id_hex(),
                 peers_count: stats.len(),
                 uptime_secs: start_time.elapsed().as_secs(),
-                ca_status: Some("Enforced (Root Ed25519) — Zero-Trust Admission".into()),
+                ca_status: Some(
+                    if pm.membership().is_some() {
+                        "Enforced (CA-signed membership certificates)"
+                    } else {
+                        "Off (no membership directory; peers by static key)"
+                    }
+                    .into(),
+                ),
                 spsc_queue_drops: spsc_drops,
                 mesh_ipv4: pm.local_ipv4().map(|(ip, prefix)| format!("{ip}/{prefix}")),
                 relays: pm.relay_status(),
@@ -1946,8 +1953,13 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             }
             let ca_str = ca_status
                 .as_deref()
-                .unwrap_or("Enforced (Root Ed25519) — Zero-Trust Admission");
-            let _ = writeln!(out, "  CA Gating:  \x1b[32m{ca_str}\x1b[0m");
+                .unwrap_or("unknown (daemon did not report it)");
+            let colour = if ca_str.starts_with("Off") || ca_str.starts_with("unknown") {
+                33
+            } else {
+                32
+            };
+            let _ = writeln!(out, "  CA Gating:  \x1b[{colour}m{ca_str}\x1b[0m");
             let _ = writeln!(out, "  Uptime:     {}", format_duration(*uptime_secs));
             let _ = writeln!(out, "  Peers:      {peers_count} configured");
             if !relays.is_empty() {
@@ -2142,7 +2154,7 @@ pub fn show_peers(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                     "handshaking" => format!("\x1b[33m{}\x1b[0m", p.state),
                     _ => format!("\x1b[90m{}\x1b[0m", p.state),
                 };
-                let cert_colored = format!("\x1b[32m{}\x1b[0m", p.cert_status);
+                let cert_colored = cert_colored(&p.cert_status);
                 let peer_str = match &p.alias {
                     Some(alias) if !alias.is_empty() => format!("{} ({alias})", p.node_addr),
                     _ => p.node_addr.to_string(),
@@ -3364,6 +3376,12 @@ pub fn xdp_set(
     print_change(resp, out)
 }
 
+/// A peer's certificate state, green only when a CA certificate checks out.
+fn cert_colored(status: &str) -> String {
+    let colour = if status == "CA valid" { 32 } else { 33 };
+    format!("\x1b[{colour}m{status}\x1b[0m")
+}
+
 #[expect(clippy::too_many_arguments)]
 pub fn render_top_dashboard(
     device: &str,
@@ -3420,7 +3438,7 @@ pub fn render_top_dashboard(
     );
     let _ = writeln!(
         &mut out,
-        "Device: \x1b[1m{}\x1b[0m  Node: \x1b[36m{}\x1b[0m  Peers: \x1b[1;32m{}\x1b[0m  CA: \x1b[32mEnforced (Zero-Trust)\x1b[0m  Total Healed: \x1b[1;32m{} pkts\x1b[0m",
+        "Device: \x1b[1m{}\x1b[0m  Node: \x1b[36m{}\x1b[0m  Peers: \x1b[1;32m{}\x1b[0m  Total Healed: \x1b[1;32m{} pkts\x1b[0m",
         device, node_addr, peers_count, total_fec_rec
     );
     let _ = writeln!(
@@ -3473,7 +3491,7 @@ pub fn render_top_dashboard(
             "handshaking" => format!("\x1b[33m{}\x1b[0m", p.state),
             _ => format!("\x1b[90m{}\x1b[0m", p.state),
         };
-        let cert_colored = format!("\x1b[32m{}\x1b[0m", p.cert_status);
+        let cert_colored = cert_colored(&p.cert_status);
         let _ = writeln!(
             &mut out,
             "{:<39} {:<22} {:<8} {:<22} {:<16} {:<19} {:<24} {:<10} {:<12}",
@@ -5038,7 +5056,7 @@ mod tests {
             transport: "Direct UDP".into(),
             rtt_ms: Some(28),
             fec_ratio_pct: 3,
-            cert_status: "CA Valid".into(),
+            cert_status: "CA valid".into(),
             alias: None,
             allowed_ips: Vec::new(),
         };
@@ -5057,7 +5075,7 @@ mod tests {
             transport: "Relayed".into(),
             rtt_ms: None,
             fec_ratio_pct: 0,
-            cert_status: "CA Valid".into(),
+            cert_status: "CA valid".into(),
             alias: None,
             allowed_ips: Vec::new(),
         };
@@ -5085,7 +5103,7 @@ mod tests {
         assert!(out1.contains("yipctl top"));
         assert!(out1.contains("Direct UDP"));
         assert!(out1.contains("Relayed"));
-        assert!(out1.contains("CA Valid"));
+        assert!(out1.contains("CA valid"));
 
         // Second tick with elapsed time
         let out2 = render_top_dashboard(
@@ -5123,7 +5141,7 @@ mod tests {
             transport: "Direct UDP".into(),
             rtt_ms: None,
             fec_ratio_pct: 0,
-            cert_status: "CA Valid".into(),
+            cert_status: "CA valid".into(),
             alias: None,
             allowed_ips: Vec::new(),
         };
