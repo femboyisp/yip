@@ -360,9 +360,20 @@ EOF
         fi
     fi
 
-    # Launch instances
+    # Launch instances. A just-created security group can take a few seconds
+    # to be visible to RunInstances (InvalidGroup.NotFound): retry that only.
+    launch() {
+        local out i
+        for i in 1 2 3 4 5 6; do
+            if out=$(aws ec2 run-instances "$@" 2>&1); then printf '%s\n' "$out"; return 0; fi
+            grep -q "InvalidGroup.NotFound" <<<"$out" || { printf '%s\n' "$out" >&2; return 1; }
+            warn "security group not visible yet; retrying in $((i * 5)) s"
+            sleep $((i * 5))
+        done
+        printf '%s\n' "$out" >&2; return 1
+    }
     log "launching instance in $REGION_A ($INSTANCE_TYPE, $AMI_A)..."
-    INST_A=$(aws ec2 run-instances \
+    INST_A=$(launch \
         --region "$REGION_A" \
         --image-id "$AMI_A" \
         --instance-type "$INSTANCE_TYPE" \
@@ -386,7 +397,7 @@ EOF
         fi
     fi
     log "launching instance in $REGION_B ($INSTANCE_TYPE, $AMI_B)..."
-    INST_B=$(aws ec2 run-instances \
+    INST_B=$(launch \
         --region "$REGION_B" \
         --image-id "$AMI_B" \
         --instance-type "$INSTANCE_TYPE" \
