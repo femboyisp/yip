@@ -373,6 +373,7 @@ fn build_signed_record(
         cert,
         endpoints,
         seq,
+        tags: Vec::new(),
         sig: [0u8; 64],
     };
     let body = record::record_signing_body(&r);

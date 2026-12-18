@@ -1981,6 +1981,7 @@ mod tests {
             cert: expired_cert,
             endpoints: vec!["10.0.0.5:5000".parse().unwrap()],
             seq: 1,
+            tags: Vec::new(),
             sig: [0u8; 64],
         };
         let body = record_signing_body(&expired_rec);
