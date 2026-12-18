@@ -1174,21 +1174,29 @@ impl XskSocket {
         umem: &UmemPool,
         mode: Option<&str>,
     ) -> io::Result<Self> {
+        Ok(Self::try_bind_with_mode(ifname, queue_id, umem, mode)
+            .unwrap_or_else(|_| Self::fallback()))
+    }
+
+    /// Like [`Self::bind_with_mode`], but returns the step that failed and its
+    /// OS error instead of a silent `FallbackRecvmmsg` socket, so a caller can
+    /// say why AF_XDP is not in use (#529).
+    pub fn try_bind_with_mode(
+        ifname: &str,
+        queue_id: u32,
+        umem: &UmemPool,
+        mode: Option<&str>,
+    ) -> io::Result<Self> {
+        fn step(what: &str) -> io::Error {
+            let err = io::Error::last_os_error();
+            io::Error::new(err.kind(), format!("{what}: {err}"))
+        }
+
         // SAFETY: Calling `socket(AF_XDP, SOCK_RAW, 0)` requests a raw AF_XDP socket from the kernel.
         // It requires no initialized pointers or preconditions.
         let fd = unsafe { libc::socket(libc::AF_XDP, libc::SOCK_RAW, 0) };
         if fd < 0 {
-            let err = io::Error::last_os_error();
-            match err.raw_os_error() {
-                Some(
-                    libc::EPERM
-                    | libc::EACCES
-                    | libc::EAFNOSUPPORT
-                    | libc::ENOPROTOOPT
-                    | libc::EPROTONOSUPPORT,
-                ) => return Ok(Self::fallback()),
-                _ => return Ok(Self::fallback()),
-            }
+            return Err(step("socket(AF_XDP)"));
         }
 
         let sock_guard = AutoCloseFd(fd);
@@ -1216,7 +1224,7 @@ impl XskSocket {
             )
         };
         if ret_umem != 0 {
-            return Ok(Self::fallback());
+            return Err(step("setsockopt(XDP_UMEM_REG)"));
         }
 
         let ring_size: u32 = UMEM_RING_SIZE;
@@ -1234,7 +1242,7 @@ impl XskSocket {
             )
         };
         if ret_fill != 0 {
-            return Ok(Self::fallback());
+            return Err(step("setsockopt(XDP_UMEM_FILL_RING)"));
         }
 
         // 3. Configure Completion Ring
@@ -1250,7 +1258,7 @@ impl XskSocket {
             )
         };
         if ret_comp != 0 {
-            return Ok(Self::fallback());
+            return Err(step("setsockopt(XDP_UMEM_COMPLETION_RING)"));
         }
 
         // 4. Configure RX Ring
@@ -1266,7 +1274,7 @@ impl XskSocket {
             )
         };
         if ret_rx != 0 {
-            return Ok(Self::fallback());
+            return Err(step("setsockopt(XDP_RX_RING)"));
         }
 
         // 5. Configure TX Ring
@@ -1282,19 +1290,24 @@ impl XskSocket {
             )
         };
         if ret_tx != 0 {
-            return Ok(Self::fallback());
+            return Err(step("setsockopt(XDP_TX_RING)"));
         }
 
         // 6. Resolve network interface index
         let c_ifname = match CString::new(ifname) {
             Ok(c) => c,
-            Err(_) => return Ok(Self::fallback()),
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("interface name {ifname:?} contains a NUL byte"),
+                ))
+            }
         };
 
         // SAFETY: `c_ifname` is a valid null-terminated C string.
         let ifindex = unsafe { libc::if_nametoindex(c_ifname.as_ptr()) };
         if ifindex == 0 {
-            return Ok(Self::fallback());
+            return Err(step(&format!("interface {ifname:?}")));
         }
 
         let mode_flags = parse_xsk_mode_flags(mode);
@@ -1365,8 +1378,15 @@ impl XskSocket {
             }
         }
 
-        // All AF_XDP attempts failed; fallback to portable recvmmsg mode
-        Ok(Self::fallback())
+        // All AF_XDP bind attempts failed.
+        Err(step(&format!(
+            "bind(AF_XDP, {ifname} queue {queue_id}, {})",
+            match (try_zero_copy, try_copy) {
+                (true, true) => "zero-copy then copy",
+                (true, false) => "zero-copy",
+                (false, _) => "copy",
+            }
+        )))
     }
 
     /// Creates a fallback socket instance in `FallbackRecvmmsg` mode without an active AF_XDP socket.

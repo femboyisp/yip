@@ -188,8 +188,48 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use yip_io::af_xdp::{
-    FillRing, UmemPool, UmemPoolConfig, XskBindMode, XskDesc, XskSocket, UMEM_RING_SIZE,
+    FillRing, UmemPool, UmemPoolConfig, UmemSlab, XskBindMode, XskDesc, XskSocket, UMEM_RING_SIZE,
 };
+
+/// Binds, then closes, a copy-mode AF_XDP socket on queue 0 of `ifname`, to
+/// tell the operator whether AF_XDP is available there (#529). Copy mode only:
+/// a zero-copy bind makes some NIC drivers reconfigure the queue, which would
+/// disturb traffic for a probe. Nothing is attached, so no traffic moves.
+fn probe_xsk_bind(ifname: &str) -> io::Result<XskBindMode> {
+    let umem = UmemPool::with_config(UmemPoolConfig {
+        num_chunks: 64,
+        chunk_size: 4096,
+        pre_fault: false,
+        lock_memory: false,
+    })?;
+    XskSocket::try_bind_with_mode(ifname, 0, &umem, Some("generic")).map(|s| s.mode())
+}
+
+/// The startup line for `driver=xdp`: which interface, what the AF_XDP probe
+/// found, and that tunnel traffic uses the kernel UDP socket (#529).
+fn xdp_startup_note(
+    ifname: Option<&str>,
+    mode: Option<&str>,
+    probe: Option<io::Result<XskBindMode>>,
+) -> String {
+    let mode = mode.unwrap_or("auto");
+    let probe = match (ifname, probe) {
+        (None, _) | (Some(_), None) => {
+            "no xdp_ifname set and no default-route interface found".to_string()
+        }
+        (Some(ifname), Some(Ok(bound))) => {
+            format!("an AF_XDP socket binds on {ifname} queue 0 ({bound} mode)")
+        }
+        (Some(ifname), Some(Err(e))) => {
+            format!("AF_XDP bind on {ifname} queue 0 failed: {e}")
+        }
+    };
+    format!(
+        "yipd: warning: driver=xdp (xdp_mode={mode}): {probe}; the AF_XDP ring data path \
+         is not implemented, so no XDP program is attached and tunnel traffic uses the \
+         kernel UDP socket"
+    )
+}
 
 use crate::config::Config;
 
@@ -884,91 +924,26 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
         }
     }
 
-    // Resolve underlay network interface for AF_XDP
-    let xsk_ifname_opt = config
-        .xdp_ifname
-        .clone()
-        .or_else(|| std::env::var("YIP_XDP_IFNAME").ok())
-        .or_else(|| {
-            if config.xdp {
-                yip_io::find_default_gateway_interface()
-            } else {
-                None
-            }
-        });
-
-    // Allocate single shared UMEM pool partitioned into per-worker slabs for AF_XDP
-    let (umem_pool, mut slabs) = if let Some(ref _ifname) = xsk_ifname_opt {
-        let lazy = std::env::var("YIP_UMEM_LAZY")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        let mlock = std::env::var("YIP_UMEM_MLOCK")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        let pool_cfg = UmemPoolConfig {
-            num_chunks: 2048 * num_shards,
-            chunk_size: 4096,
-            pre_fault: !lazy,
-            lock_memory: mlock,
-        };
-        match UmemPool::new_slabs_with_config(pool_cfg, num_shards) {
-            Ok((p, s)) => (Some(p), Some(s)),
-            Err(_) => (None, None),
-        }
-    } else {
-        (None, None)
-    };
-
-    // Pre-bind AF_XDP sockets and attach eBPF redirect filter if interface and UMEM are active
-    let mut xsk_sockets: Vec<XskSocket> = match (&xsk_ifname_opt, &umem_pool) {
-        (Some(ifname), Some(pool)) => {
-            let mut socks = Vec::with_capacity(num_shards);
-            for shard_id in 0..num_shards {
-                let sock = XskSocket::bind_with_mode(
-                    ifname,
-                    shard_id as u32,
-                    pool,
-                    config.xdp_mode.as_deref(),
-                )
-                .unwrap_or_else(|_| XskSocket::fallback());
-                socks.push(sock);
-            }
-
-            let has_active_xsk = socks
-                .iter()
-                .any(|s| s.mode() != XskBindMode::FallbackRecvmmsg && s.fd() >= 0);
-            if has_active_xsk {
-                let bpf_flags = match config.xdp_mode.as_deref() {
-                    Some("generic") => yip_io::bpf::XDP_FLAGS_SKB_MODE,
-                    Some("native") => yip_io::bpf::XDP_FLAGS_DRV_MODE,
-                    Some("offload") => yip_io::bpf::XDP_FLAGS_HW_MODE,
-                    _ => 0,
-                };
-                if num_shards == 1 {
-                    let _ = socks[0].attach_bpf_filter_with_flags(
-                        ifname,
-                        config.listen.port(),
-                        0,
-                        bpf_flags,
-                    );
-                } else {
-                    let queue_fds: Vec<(u32, RawFd)> = socks
-                        .iter()
-                        .enumerate()
-                        .map(|(qid, s)| (qid as u32, s.fd()))
-                        .collect();
-                    let _ = socks[0].attach_bpf_filter_multi_queue_with_flags(
-                        ifname,
-                        config.listen.port(),
-                        &queue_fds,
-                        bpf_flags,
-                    );
-                }
-            }
-            socks
-        }
-        _ => (0..num_shards).map(|_| XskSocket::fallback()).collect(),
-    };
+    // AF_XDP (#529). The shard loop has no AF_XDP ring data path yet: the
+    // XSK rings are never mapped, so an attached redirect program sent every
+    // datagram for the listen port to a socket nobody read, and replies went
+    // to the XSK fd, which sends nothing. The tunnel never came up, on any
+    // NIC. Until the ring data path exists, `driver=xdp` runs on the kernel
+    // UDP socket, and says so at startup.
+    if config.xdp {
+        let xsk_ifname = config
+            .xdp_ifname
+            .clone()
+            .or_else(|| std::env::var("YIP_XDP_IFNAME").ok())
+            .or_else(yip_io::find_default_gateway_interface);
+        let probe = xsk_ifname.as_deref().map(probe_xsk_bind);
+        eprintln!(
+            "{}",
+            xdp_startup_note(xsk_ifname.as_deref(), config.xdp_mode.as_deref(), probe)
+        );
+    }
+    let mut slabs: Option<Vec<UmemSlab>> = None;
+    let mut xsk_sockets: Vec<XskSocket> = (0..num_shards).map(|_| XskSocket::fallback()).collect();
 
     let mut handles = Vec::with_capacity(num_shards);
 
@@ -1655,6 +1630,46 @@ mod tests {
     use super::*;
     use std::net::SocketAddr;
     use std::str::FromStr;
+
+    #[test]
+    fn xdp_startup_note_says_traffic_uses_the_kernel_socket() {
+        // #529: every driver=xdp startup line names the interface outcome and
+        // that the tunnel runs on the kernel UDP socket.
+        let bound = xdp_startup_note(Some("ens5"), Some("generic"), Some(Ok(XskBindMode::Copy)));
+        assert!(
+            bound.starts_with("yipd: warning: driver=xdp (xdp_mode=generic): "),
+            "{bound}"
+        );
+        assert!(
+            bound.contains("binds on ens5 queue 0 (copy mode)"),
+            "{bound}"
+        );
+
+        let failed = xdp_startup_note(
+            Some("ens5"),
+            None,
+            Some(Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "socket(AF_XDP): denied",
+            ))),
+        );
+        assert!(failed.contains("(xdp_mode=auto)"), "{failed}");
+        assert!(
+            failed.contains("AF_XDP bind on ens5 queue 0 failed: socket(AF_XDP): denied"),
+            "{failed}"
+        );
+
+        let no_if = xdp_startup_note(None, Some("native"), None);
+        assert!(no_if.contains("no xdp_ifname set"), "{no_if}");
+
+        for note in [&bound, &failed, &no_if] {
+            assert!(note.contains("no XDP program is attached"), "{note}");
+            assert!(
+                note.ends_with("tunnel traffic uses the kernel UDP socket"),
+                "{note}"
+            );
+        }
+    }
 
     fn pseudo_key(seed: u64) -> [u8; 32] {
         let mut key = [0u8; 32];
