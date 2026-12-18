@@ -345,7 +345,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
         None
     };
     // Build the mesh membership directory (2c) with our bound address.
-    let membership = build_membership(&config);
+    let membership = build_membership(&config)?;
     let signer = membership.as_ref().map(|m| m.registration_signer());
     let mut manager = PeerManager::new(
         config.local_private,
@@ -636,7 +636,9 @@ pub fn run(mut config: Config) -> io::Result<()> {
 /// single-shard path ([`run`]) and the sharded path
 /// (`sharding::create_peer_manager`) call this, so `advertise=` pins the
 /// published endpoints on both (#527).
-pub(crate) fn build_membership(config: &Config) -> Option<crate::membership::Membership> {
+pub(crate) fn build_membership(
+    config: &Config,
+) -> io::Result<Option<crate::membership::Membership>> {
     match (
         &config.cert,
         &config.roots,
@@ -646,6 +648,10 @@ pub(crate) fn build_membership(config: &Config) -> Option<crate::membership::Mem
         (Some(cert), Some(roots), Some(sign_priv), Some(network_id))
             if !config.ca_public.is_empty() =>
         {
+            let own_nid = yip_membership::node_id(&config.local_public);
+            let resolved_name = config
+                .resolve_local_device_name(Some(cert), &own_nid)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             let mut m = crate::membership::Membership::with_device_name(
                 config.ca_public.clone(),
                 network_id,
@@ -653,13 +659,13 @@ pub(crate) fn build_membership(config: &Config) -> Option<crate::membership::Mem
                 sign_priv,
                 roots.clone(),
                 crate::membership::own_endpoints(config.listen, cert, &config.advertise),
-                config.device_name.clone(),
+                Some(resolved_name),
             );
             // `advertise=` overrides any address learned from peers (#527).
             m.set_endpoints_fixed(!config.advertise.is_empty());
-            Some(m)
+            Ok(Some(m))
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -687,8 +693,13 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
         .node_ipv4
         .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
     manager.set_local_ipv4(local_ipv4);
+    let own_nid = yip_membership::node_id(&config.local_public);
+    let resolved_name = config
+        .resolve_local_device_name(config.cert.as_ref(), &own_nid)
+        .ok()
+        .or_else(|| config.device_name.clone());
     manager.set_naming_config(
-        config.device_name.clone(),
+        resolved_name,
         config
             .network_name
             .clone()

@@ -213,7 +213,7 @@ query_peer_name() {
     local raw
     raw="$("$YIPCTL" peers --json --control "$sock" 2>/dev/null || true)"
     [ -z "$raw" ] && return 1
-    python3 - "$target_addr" <<'PY' <<<"$raw"
+    python3 -c '
 import json, sys
 target = sys.argv[1].lower()
 try:
@@ -228,7 +228,7 @@ for p in data.get("peers", []):
             print(f"{name} {src}")
             sys.exit(0)
 sys.exit(1)
-PY
+' "$target_addr" <<<"$raw"
 }
 
 # ── 6. verify initial CA-pinned name on A and default sanitized name on B ────
