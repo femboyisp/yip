@@ -1,0 +1,30 @@
+[package]
+name = "yip-dns"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+description = "Pure zero-I/O DNS wire codec and split-DNS query router for the yip mesh VPN"
+
+[dependencies]
+yip-membership = { workspace = true }
+
+[dev-dependencies]
+proptest = "1"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[package.metadata.cargo-shear]
+# `yip-membership` is consumed by `resolver.rs` in Track 2 Task 2.
+ignored = ["yip-membership"]
+
+[lints]
+workspace = true

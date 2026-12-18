@@ -26,6 +26,7 @@ yip-obf = { version = "0.2.1", path = "crates/yip-obf" }
 yip-utls = { version = "0.2.1", path = "crates/yip-utls" }
 yip-verify = { path = "crates/yip-verify" }
 yip-proto = { version = "0.2.1", path = "crates/yip-proto" }
+yip-dns = { version = "0.2.1", path = "crates/yip-dns" }
 yip-ca = { version = "0.2.1", path = "bin/yip-ca" }
 
 blake3 = { version = "1.8", default-features = false, features = ["zeroize"] }
@@ -33,7 +34,8 @@ subtle = "2.6"
 thiserror = "2.0.9"
 
 [workspace.metadata.cargo-shear]
-ignored = []
+# `yip-dns` is wired into `bin/yipd` in Track 2 Task 4.
+ignored = ["yip-dns"]
 
 [workspace.lints.clippy]
 allow_attributes = "warn"
