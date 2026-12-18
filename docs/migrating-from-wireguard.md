@@ -8,11 +8,11 @@ This guide provides a practical, step-by-step walkthrough for migrating existing
 
 While WireGuard revolutionized VPN technology with its Noise IK handshake and minimal codebase, modern network reality imposes severe constraints on traditional tunnels:
 
-1. **In-Flight Loss Immunity**: WireGuard treats all packet drops as congestion signals, throttling TCP goodput by 98%+ under minor 1%–5% loss. `yip` computes Cauchy Reed-Solomon forward error correction in-flight, sustaining line-rate multi-gigabit throughput (>1.88 Gbps at 5% loss on 2G links).
+1. **In-Flight Loss Immunity**: WireGuard treats all packet drops as congestion signals, so the inner TCP backs off at every drop. `yip` repairs lost packets with Cauchy Reed-Solomon FEC before the inner TCP sees them ([measured](05-benchmarking-and-performance.md#2-measured-results)).
 2. **Post-Quantum Forward Secrecy**: WireGuard's static Curve25519 keys are vulnerable to store-now-decrypt-later adversaries. `yip` implements NIST FIPS 203 ML-KEM-768/1024/512 hybrid handshakes out of the box.
 3. **Censorship & DPI Resistance**: WireGuard headers and fixed handshakes are trivially fingerprinted and filtered by state firewalls. `yip` provides 4 anti-DPI armor modes, including authentic Chrome TLS 1.3 mimicry (`yip-utls`).
 4. **Built-in NAT Traversal**: WireGuard requires static public IPs or manual port forwarding. `yip` features native STUN hole punching and blind relays.
-5. **No Kernel Module Requirement**: `yip` runs in userspace with standard Linux sockets (`epoll` + GSO/GRO) reaching **21.56 Gbps**, eliminating the need for out-of-tree kernel modules or root eBPF loaders.
+5. **No Kernel Module Requirement**: `yip` runs in userspace with standard Linux sockets (`epoll` + GSO/GRO) eliminating the need for out-of-tree kernel modules or root eBPF loaders.
 
 ---
 

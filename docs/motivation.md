@@ -213,14 +213,13 @@ Consider the theoretical maximum TCP throughput calculated via the Mathis equati
 | **0.01% ($p = 0.0001$)**| 2,771 Mbit/s (Line rate bound)          | 230.9 Mbit/s                                 | 92.4 Mbit/s                                                |
 | **0.1% ($p = 0.001$)**  | 876.4 Mbit/s                            | 73.0 Mbit/s                                  | 29.2 Mbit/s                                                |
 | **1.0% ($p = 0.01$)**   | 277.1 Mbit/s                            | 23.1 Mbit/s                                  | 9.2 Mbit/s                                                 |
-| **3.0% ($p = 0.03$)**   | 159.9 Mbit/s                            | 13.3 Mbit/s (Empirical: ~9.6 Mbit/s)         | 5.3 Mbit/s                                                 |
-| **5.0% ($p = 0.05$)**   | 123.9 Mbit/s                            | 10.3 Mbit/s (Empirical: ~1.8 Mbit/s)         | 4.1 Mbit/s                                                 |
-| **10.0% ($p = 0.10$)**  | 87.6 Mbit/s                             | 7.3 Mbit/s (Empirical: ~0.1 Mbit/s / Stall)  | 2.9 Mbit/s (Empirical: Complete Stall)                     |
+| **3.0% ($p = 0.03$)**   | 159.9 Mbit/s                            | 13.3 Mbit/s         | 5.3 Mbit/s                                                 |
+| **5.0% ($p = 0.05$)**   | 123.9 Mbit/s                            | 10.3 Mbit/s         | 4.1 Mbit/s                                                 |
+| **10.0% ($p = 0.10$)**  | 87.6 Mbit/s                             | 7.3 Mbit/s  | 2.9 Mbit/s                     |
 
 Notice the stark divergence between the theoretical Mathis estimate and real-world empirical performance:
 - In the clean laboratory (LAN, RTT = 0.5 ms), even 5% packet loss leaves enough bandwidth for interactive use because the 0.5 ms feedback loop allows the TCP sender to recover within a few milliseconds.
-- On a continental WAN (RTT = 60 ms), at 5% loss, theoretical Reno throughput is 10.3 Mbit/s, but empirical WireGuard throughput drops to **1.8 Mbit/s**.
-- At 10% loss on a WAN, empirical WireGuard throughput collapses to **0.1 Mbit/s** (a 99.98% drop from its 0% baseline). The connection effectively freezes.
+- On a continental WAN (RTT = 60 ms), at 5% loss, the Mathis bound for one Reno stream is about 10 Mbit/s, whatever the link speed.
 
 Why does empirical performance collapse far worse than the Mathis equation predicts? The answers lie in **Head-of-Line blocking**, **exponential backoff**, and **bufferbloat**.
 
@@ -340,29 +339,24 @@ Because reconstruction completes in sub-microsecond time, the repair overhead is
 
 A central tenet of `yip`'s systems philosophy is **engineering for real-world hostility while maintaining line-rate clean performance**.
 
-With standard socket GSO/GRO offloads (`recvmmsg`/`sendmmsg` super-frames) `yip` eliminates the historical userspace syscall bottleneck:
-- On clean gigabit and multi-gigabit links (0% loss), `yip` saturates the wire at line rate (e.g. **1,980 Mbit/s** on 2 Gbps links, matching in-kernel WireGuard's 1,985 Mbit/s) with negligible CPU overhead on modern systems.
-- In multi-core throughput scaling, `yip` delivers **21.56 Gbps** over standard unprivileged Linux sockets and up to **40.27 Gbps** with optional AF_XDP.
+On a clean path, a kernel tunnel such as WireGuard has the edge: yip copies every packet through
+userspace and spends some bandwidth on repair packets. What that costs, and how far the multi-core
+data plane closes the gap, is measured in
+[05. Benchmarks & Performance](05-benchmarking-and-performance.md#2-measured-results).
 
 However, modern network connections rarely remain sterile. On cellular data, satellite, crowded Wi-Fi, and cross-continental WAN transit, packet loss strikes frequently. As soon as link quality degrades by even a single percent, **the performance dynamic between WireGuard and yip completely reverses**.
 
-### Empirical Head-to-Head Performance Benchmark
+### Measured head-to-head
 
-The following table presents verified empirical TCP goodput measured across an AWS inter-region transit path (`us-east-1` to `us-west-2`, ~54.6 ms base RTT, kernel 6.12) with symmetric packet loss injected via Linux `tc-netem`:
+The AWS WAN harness measures yip against WireGuard and every other contender on the same hosts,
+one tunnel at a time, with loss injected by `tc netem`.
 
-| Injected Loss Rate | Linux Kernel WireGuard | OpenVPN (UDP) | yip (`yip0`) | yip Performance Advantage |
-|:------------------|:-----------------------|:--------------|:-------------|:--------------------------|
-| **0.0% (Clean)**  | 410.3 Mbit/s           | 29.3 Mbit/s   | **312.9 Mbit/s** | Near line-rate single-vCPU parity |
-| **1.0% Loss**     | 2.7 Mbit/s             | 2.9 Mbit/s    | **349.3 Mbit/s** | **129x Faster**           |
-| **3.0% Loss**     | 1.1 Mbit/s             | 1.0 Mbit/s    | **372.3 Mbit/s** | **338x Faster**           |
-| **5.0% Loss**     | 0.7 Mbit/s             | 0.8 Mbit/s    | **348.1 Mbit/s** | **497x Faster**           |
-| **10.0% Loss**    | 0.4 Mbit/s (Collapsed) | 0.5 Mbit/s    | **200.1 Mbit/s** | **500x Faster**           |
+<!-- FINDINGS-START -->
+<!-- FINDINGS-END -->
 
-On dedicated 2 Gbps links, this advantage is even more pronounced: `yip` sustains **1,880 Mbit/s at 5% loss** (134x faster than WireGuard's 14 Mbit/s) and **1,050 Mbit/s at 10% loss**, delivering full multi-gigabit speeds when standard tunnels stall.
-
-When the transit link suffers 3% packet drop, WireGuard collapses by 99.7% down to 1.1 Mbit/s. `yip` sustains **372.3 Mbit/s**, delivering **338 times higher throughput**.
-
-Under severe 10% packet loss (representative of congested mobile wireless or contested satellite links), WireGuard completely breaks down, stalling at 0.4 Mbit/s. `yip` continues delivering **200.1 Mbit/s**, a **500x advantage**, keeping SSH sessions responsive, TLS handshakes instant, and data streams moving.
+Full tables: [`crates/yip-bench/RESULTS.md`](../crates/yip-bench/RESULTS.md). Earlier versions of
+this page quoted 129×–500× WireGuard's goodput under loss and 1,880 Mbit/s at 5 % loss on a 2 Gbps
+link; no measurement in the repository supports those figures, and they are withdrawn.
 
 ### The TCP Preservation Illusion
 
