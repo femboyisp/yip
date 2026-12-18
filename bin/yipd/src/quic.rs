@@ -123,9 +123,11 @@ const fn largest_quic_yip_datagram() -> usize {
 /// drops symbols of any other length.
 ///
 /// Cost: quinn pads Initial packets to `min_mtu`, so the client Initial is
-/// 1394 B rather than 1200, and a path that cannot carry a 1394-byte UDP
-/// payload no longer completes the QUIC handshake. Before, such a path ran at
-/// yip's smallest PLPMTUD symbol (1120).
+/// 1394 B rather than 1200. On a path that cannot carry a 1394-byte UDP
+/// payload, those packets now depend on IP fragmentation: done locally when
+/// the link itself is narrower, or after an ICMP "fragmentation needed" from
+/// a narrower hop. Where that ICMP is filtered, the handshake can fail, where
+/// before the 1200-byte Initials got through.
 const QUIC_MIN_MTU: u16 = {
     let mtu = largest_quic_yip_datagram() + QUIC_DATAGRAM_OVERHEAD;
     assert!(mtu >= 1200 && mtu <= QUIC_MTU_UPPER_BOUND as usize);
@@ -1203,12 +1205,17 @@ mod tests {
             mtu_before, QUIC_MTU_UPPER_BOUND,
             "PMTUD should reach its bound"
         );
-        // The next PLPMTUD tier can never fit, so `largest` really is the
+        // PLPMTUD can never reach the next tier, so `largest` really is the
         // largest yip datagram: raising the bound means revisiting the floor.
+        // A tier is adopted once its probe is acked, and a probe is smaller
+        // than a full data datagram of that tier (tier + 25 B on the wire:
+        // 1345 and 1461 for the 1320 and 1436 tiers), so the probe must not
+        // fit either.
+        const PROBE_OVERHEAD: usize = 25;
         let mds = pair.client_max_datagram().expect("established MDS");
         assert!(
-            mds < usize::from(PLPMTU_LADDER[QUIC_TOP_TIER + 1]) + QUIC_YIP_OVERHEAD,
-            "tier {} now fits a {mds}-byte budget; raise QUIC_MIN_MTU with it",
+            mds < usize::from(PLPMTU_LADDER[QUIC_TOP_TIER + 1]) + PROBE_OVERHEAD,
+            "tier {}'s probe now fits a {mds}-byte budget; raise QUIC_MIN_MTU with it",
             PLPMTU_LADDER[QUIC_TOP_TIER + 1]
         );
 
