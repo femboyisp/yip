@@ -1239,6 +1239,54 @@ fn on_tun_unknown_addr_resolves_admits_and_handshakes() {
     ));
 }
 
+/// #515: a member's mesh IPv4 (its cert's `node_ipv4`) resolves through the
+/// gossip directory too. Before, only IPv6 mesh addresses did, and a member's
+/// IPv4 route was installed only after a handshake, so `ping <member ipv4>`
+/// never started one.
+#[test]
+fn on_tun_unknown_member_ipv4_resolves_admits_and_handshakes() {
+    let ca = test_ca();
+    let local = generate_keypair();
+    let peer = generate_keypair();
+    let peer_ep: SocketAddr = "198.51.100.50:6000".parse().unwrap();
+
+    let mut membership = membership_for(&ca, local.public);
+    let sign_key = SigningKey::from_bytes(&[201u8; 32]);
+    let mut cert = mk_cert(&ca, peer.public, sign_key.verifying_key().to_bytes());
+    cert.set_node_ipv4(Ipv4Addr::new(10, 99, 0, 3), 24);
+    cert.ca_sig = ca.sign(&cert_signing_body(&cert)).to_bytes();
+    let mut rec = Record {
+        node_id: yip_membership::node_id(&peer.public),
+        cert,
+        endpoints: vec![peer_ep],
+        seq: 1,
+        sig: [0u8; 64],
+    };
+    rec.sig = record_sign(&record_signing_body(&rec), &sign_key.to_bytes());
+    assert!(membership.ingest_record(rec, now_secs()));
+
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    let out = pm.on_tun(&ipv4_pkt_to_arr([10, 99, 0, 3]), 0).to_vec();
+    assert_eq!(pm.peers.len(), 1, "resolve+admit created one peer");
+    assert_eq!(pm.peers[0].pubkey, peer.public);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].dst, peer_ep);
+    assert_eq!(out[0].bytes[0], PacketType::HandshakeInit as u8);
+
+    // An address no member's cert grants is still dropped.
+    let out = pm.on_tun(&ipv4_pkt_to_arr([10, 99, 0, 9]), 0).to_vec();
+    assert!(out.is_empty());
+    assert_eq!(pm.peers.len(), 1);
+}
+
 /// (a2) Regression (2c/Task 7): with exactly one already-admitted peer
 /// (e.g. the seed root a mesh node bootstraps to), `on_tun` to a
 /// DIFFERENT, not-yet-known mesh address must NOT be misrouted to that
@@ -8180,4 +8228,57 @@ fn a_new_session_on_a_carrying_relay_is_announced_on_the_next_tick() {
     let dg = genuine_relayed(&mut pm_b, node, 600);
     let _ = pm.on_udp(mock_server2(), &dg, 600);
     assert_eq!(pm.relay_pass_ms, Some(256));
+}
+
+/// #515: a member with a single endpoint has no rotation list.
+#[test]
+fn a_member_with_one_endpoint_has_nothing_to_rotate() {
+    let mut pm = pm_without_relays(&[]);
+    let only: SocketAddr = "203.0.113.62:1000".parse().unwrap();
+    pm.admit_member([0x62; 32], vec![only], 0);
+    assert!(!pm.dial_candidates.contains_key(&[0x62; 32]));
+    assert_eq!(pm.peers[pm.peers.len() - 1].endpoint, Some(only));
+}
+
+/// #515: a member that published several endpoints is dialled on each in
+/// turn (public first) while its handshake gets no reply.
+#[test]
+fn an_unanswered_handshake_moves_through_the_members_endpoints() {
+    let mut pm = pm_without_relays(&[]);
+    let private: SocketAddr = "10.0.0.61:1000".parse().unwrap();
+    let public: SocketAddr = "203.0.113.61:1000".parse().unwrap();
+    pm.admit_member([0x61; 32], vec![private, public], 0);
+    let i = pm.peers.len() - 1;
+    assert_eq!(
+        pm.dial_candidates.get(&[0x61; 32]).map(Vec::as_slice),
+        Some(&[public, private][..]),
+        "public first"
+    );
+    let target = pm.peers[i].endpoint.expect("dialled first");
+    let _ = pm
+        .begin_handshake(i, target, false, 0)
+        .expect("handshake starts");
+    let mut seen = Vec::new();
+    for n in 1..=4u64 {
+        let out = pm
+            .tick(n * HANDSHAKE_RETRY_MS + n)
+            .map(<[_]>::to_vec)
+            .unwrap_or_default();
+        if let Some(dg) = out
+            .iter()
+            .find(|d| d.bytes[0] == PacketType::HandshakeInit as u8)
+        {
+            seen.push(dg.dst);
+        }
+    }
+    assert!(
+        seen.contains(&public) && seen.contains(&private),
+        "{seen:?}"
+    );
+    assert!(
+        seen.windows(2).any(|w| w[0] != w[1]),
+        "retries alternate: {seen:?}"
+    );
+    pm.remove_peer(&[0x61; 32]).unwrap();
+    assert!(!pm.dial_candidates.contains_key(&[0x61; 32]));
 }
