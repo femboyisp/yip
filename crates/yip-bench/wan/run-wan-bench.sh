@@ -8,7 +8,11 @@
 #
 # Env: DUR (s per TCP run, 12), UDP_DUR (10), UDP_RATE (iperf3 -b per stream, 0 = unlimited),
 #      UDP_STREAMS (4),
-#      PING_COUNT (per loss step, 200), ONLY="yip wireguard" to run a subset.
+#      PING_COUNT (per loss step, 200), ONLY="yip wireguard" to run a subset,
+#      REPEATS (TCP runs per measurement, 3): each TCP figure is the median of
+#      REPEATS fresh connections, with the min and max recorded beside it. One
+#      connection that loses packets early can stay slow for the whole run, so
+#      a single run can land anywhere in a wide range.
 SUITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 . "$SUITE_DIR/lib.sh"
@@ -16,6 +20,7 @@ SUITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SUITE_DIR/contenders.sh"
 
 DUR="${DUR:-12}"
+REPEATS="${REPEATS:-3}"
 UDP_DUR="${UDP_DUR:-10}"
 UDP_RATE="${UDP_RATE:-0}"      # iperf3 -b: 0 = as fast as the sender can go
 UDP_STREAMS="${UDP_STREAMS:-4}"
@@ -38,7 +43,7 @@ RESULTS_DIR="$SUITE_DIR/results/$TS"; mkdir -p "$RESULTS_DIR"
 CSV_FILE="$RESULTS_DIR/wan.csv"; echo "$CSV_HEADER" > "$CSV_FILE"
 FACTS_FILE="$RESULTS_DIR/facts.txt"
 [[ -f "$SUITE_DIR/results/.facts" ]] && cp "$SUITE_DIR/results/.facts" "$FACTS_FILE"
-fact run "dur_s=$DUR udp_dur_s=$UDP_DUR udp_rate=${UDP_RATE/#0/unlimited} udp_streams=$UDP_STREAMS ping_count=$PING_COUNT ping_interval_s=$PING_INTERVAL loss_steps=${LOSS_STEPS[*]// /,} burst_steps=${BURST_STEPS[*]// /,} burst_len=$BURST_LEN"
+fact run "dur_s=$DUR udp_dur_s=$UDP_DUR udp_rate=${UDP_RATE/#0/unlimited} udp_streams=$UDP_STREAMS ping_count=$PING_COUNT ping_interval_s=$PING_INTERVAL repeats=$REPEATS loss_steps=${LOSS_STEPS[*]// /,} burst_steps=${BURST_STEPS[*]// /,} burst_len=$BURST_LEN"
 log "results -> $RESULTS_DIR (egress=$EGRESS)"
 
 iperf_up()   { B "systemctl stop yipbench-iperf 2>/dev/null; systemctl reset-failed yipbench-iperf 2>/dev/null; \
@@ -86,13 +91,42 @@ rnd() { awk -v v="$1" -v s="$2" -v dv="${3:-1}" 'BEGIN{printf "%.*f", s, v/dv}';
 has_icmp() { [[ "$1" != openziti ]]; }
 
 # ── measurements ────────────────────────────────────────────────────────────
+# tcp_runs <dst> <streams>: REPEATS iperf3 runs, one "mbit_s wire_cost" line
+# each (wire_cost NA without the nftables counter); failed runs are skipped.
+tcp_runs() {
+    local i j w0 w1 rx mbps
+    for i in $(seq 1 "$REPEATS"); do
+        w0="$(wire_bytes)"
+        j="$(A "timeout $((DUR + 30)) iperf3 -c $1 -p $IPERF_PORT -t $DUR -P $2 -J 2>/dev/null")"
+        w1="$(wire_bytes)"
+        mbps="$(jget end.sum_received.bits_per_second <<<"$j" 2>/dev/null || echo 0)"
+        rx="$(jget end.sum_received.bytes <<<"$j" 2>/dev/null || echo 0)"
+        [[ "${rx%.*}" -gt 0 ]] || continue
+        if [[ -n "$w0" && -n "$w1" ]]; then
+            echo "$mbps $(awk -v a="$w0" -v b="$w1" -v r="$rx" 'BEGIN{printf "%.3f", (b-a)/r}')"
+        else
+            echo "$mbps NA"
+        fi
+        sleep 1
+    done
+}
+# median_of <column> < lines: median, min and max of a column (NA if none).
+median_of() {
+    awk -v c="$1" '$c != "NA" {print $c}' | sort -g | awk '{v[NR] = $1} END {
+        if (!NR) { print "NA NA NA"; exit }
+        m = (NR % 2) ? v[(NR + 1) / 2] : (v[NR / 2] + v[NR / 2 + 1]) / 2
+        print m, v[1], v[NR] }'
+}
+
 tcp_tput() { # <tunnel> <dst> <streams>
-    local j mbps
-    j="$(A "timeout $((DUR + 30)) iperf3 -c $2 -p $IPERF_PORT -t $DUR -P $3 -J 2>/dev/null")"
-    mbps="$(rnd "$(jget end.sum_received.bits_per_second <<<"$j" 2>/dev/null || echo 0)" 1 1e6)"
-    [[ "$mbps" == "0.0" ]] && { warn "$1 tcp P$3: no data"; return; }
-    csv_row "$1" tcp_throughput "streams=$3" mbit_s "$mbps" clean
-    log "  $1 TCP x$3: $mbps Mbit/s"
+    local runs med lo hi
+    runs="$(tcp_runs "$2" "$3")"
+    [[ -n "$runs" ]] || { warn "$1 tcp P$3: no data"; return; }
+    read -r med lo hi <<<"$(median_of 1 <<<"$runs")"
+    csv_row "$1" tcp_throughput     "streams=$3" mbit_s "$(rnd "$med" 1 1e6)" clean
+    csv_row "$1" tcp_throughput_min "streams=$3" mbit_s "$(rnd "$lo" 1 1e6)" clean
+    csv_row "$1" tcp_throughput_max "streams=$3" mbit_s "$(rnd "$hi" 1 1e6)" clean
+    log "  $1 TCP x$3: median $(rnd "$med" 1 1e6) Mbit/s (range $(rnd "$lo" 1 1e6)-$(rnd "$hi" 1 1e6), $(wc -l <<<"$runs") runs)"
 }
 
 udp_tput() { # <tunnel> <dst>
@@ -160,7 +194,7 @@ cpu_profile() { # <tunnel> <dst>
 
 # One loss step: in-tunnel loss and RTT (ping), TCP goodput, wire cost.
 loss_step() { # <tunnel> <dst> <profile prefix> <param> <netem arg>
-    local eff p50 p99 j good w0 w1 rx cost
+    local eff p50 p99 runs good lo hi cost
     netem_on "$5"
     if has_icmp "$1"; then
         read -r eff p50 p99 <<<"$(ping_stats "$PING_COUNT" "$PING_INTERVAL" "$2")"
@@ -168,17 +202,16 @@ loss_step() { # <tunnel> <dst> <profile prefix> <param> <netem arg>
         csv_row "$1" "${3}_rtt_p50"   "$4" ms  "${p50:-NA}" "netem_$4"
         csv_row "$1" "${3}_rtt_p99"   "$4" ms  "${p99:-NA}" "netem_$4"
     fi
-    w0="$(wire_bytes)"
-    j="$(A "timeout $((DUR + 30)) iperf3 -c $2 -p $IPERF_PORT -t $DUR -J 2>/dev/null")"
-    w1="$(wire_bytes)"
-    good="$(rnd "$(jget end.sum_received.bits_per_second <<<"$j" 2>/dev/null || echo 0)" 2 1e6)"
-    rx="$(jget end.sum_received.bytes <<<"$j" 2>/dev/null || echo 0)"
-    cost=NA
-    [[ -n "$w0" && -n "$w1" && "${rx%.*}" -gt 0 ]] && cost="$(awk -v a="$w0" -v b="$w1" -v r="$rx" 'BEGIN{printf "%.3f", (b-a)/r}')"
-    [[ "$good" == "0.00" ]] && { good=NA; cost=NA; }
+    runs="$(tcp_runs "$2" 1)"
+    read -r good lo hi <<<"$(median_of 1 <<<"$runs")"
+    read -r cost _ _ <<<"$(median_of 2 <<<"$runs")"
+    if [[ "$good" == "NA" ]]; then lo=NA; hi=NA; cost=NA; else
+        good="$(rnd "$good" 2 1e6)"; lo="$(rnd "$lo" 2 1e6)"; hi="$(rnd "$hi" 2 1e6)"; fi
+    csv_row "$1" "${3}_goodput_min" "$4" mbit_s "$lo" "netem_$4"
+    csv_row "$1" "${3}_goodput_max" "$4" mbit_s "$hi" "netem_$4"
     csv_row "$1" "${3}_goodput"   "$4" mbit_s "$good" "netem_$4"
     csv_row "$1" "${3}_wire_cost" "$4" bytes_per_delivered_byte "$cost" "netem_$4"
-    log "  $1 $3 $4: in-tunnel loss ${eff:-NA}%, RTT p99 ${p99:-NA} ms, TCP ${good} Mbit/s, ${cost} wire B per delivered B"
+    log "  $1 $3 $4: in-tunnel loss ${eff:-NA}%, RTT p99 ${p99:-NA} ms, TCP median ${good} Mbit/s (${lo}-${hi}), ${cost} wire B per delivered B"
     netem_off
 }
 
