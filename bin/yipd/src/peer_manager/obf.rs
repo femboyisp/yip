@@ -1658,5 +1658,48 @@ mod tests {
                 ..
             }
         ));
+
+        // 6. Session-key EncryptedControl on worker shard -> ForwardToShard0.
+        let sess_key = pm_b
+            .obf_key_for_egress(ep_a, PacketType::EncryptedControl as u8)
+            .expect("session obf_key");
+        let ctrl_obf = yip_obf::obfuscate(
+            &sess_key,
+            PacketType::EncryptedControl as u8,
+            &[0x11; 24],
+            32,
+        )
+        .expect("obfuscate encrypted control");
+        assert!(matches!(
+            pm_b.on_udp_for_shard(1, ep_a, &ctrl_obf, 102),
+            ShardUdpOutcome::ForwardToShard0
+        ));
+
+        // 7. Rendezvous server traffic on worker shard -> ForwardToShard0.
+        let rdv_addr: SocketAddr = "203.0.113.50:4444".parse().unwrap();
+        pm_b.rdv_server_addrs.push(rdv_addr);
+        assert!(matches!(
+            pm_b.on_udp_for_shard(1, rdv_addr, &[0x01, 0x02, 0x03], 103),
+            ShardUdpOutcome::ForwardToShard0
+        ));
+
+        // 8. Unmatched/short datagram on worker shard -> Local(DispatchOut::None).
+        assert!(matches!(
+            pm_b.on_udp_for_shard(1, stranger, &[0u8; 5], 104),
+            ShardUdpOutcome::Local(DispatchOut::None)
+        ));
+
+        // 9. Plaintext (obf_key = None) control -> ForwardToShard0; data -> Local.
+        pm_b.obf_key = None;
+        let plain_init = [PacketType::HandshakeInit as u8; 16];
+        assert!(matches!(
+            pm_b.on_udp_for_shard(1, ep_a, &plain_init, 105),
+            ShardUdpOutcome::ForwardToShard0
+        ));
+        let plain_data = [PacketType::Data as u8; 16];
+        assert!(matches!(
+            pm_b.on_udp_for_shard(1, ep_a, &plain_data, 106),
+            ShardUdpOutcome::Local(_)
+        ));
     }
 }
