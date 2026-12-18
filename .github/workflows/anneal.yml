@@ -1,0 +1,56 @@
+---
+name: Anneal Formal Verification
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'verify/anneal/**'
+      - 'crates/yip-transport/src/gf256.rs'
+      - 'crates/yip-transport/src/pmtu.rs'
+      - '.github/workflows/anneal.yml'
+  pull_request:
+    paths:
+      - 'verify/anneal/**'
+      - 'crates/yip-transport/src/gf256.rs'
+      - 'crates/yip-transport/src/pmtu.rs'
+      - '.github/workflows/anneal.yml'
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: anneal-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  anneal-verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install bubblewrap sandbox for untainted Receipt v3 elaboration
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+
+      - name: Cache cargo-anneal binary and Lean/MIR toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-anneal
+            ~/.cache/anneal
+          key: ${{ runner.os }}-anneal-v1
+
+      - name: Install cargo-anneal and toolchain
+        run: |
+          if ! command -v cargo-anneal >/dev/null 2>&1; then
+            cargo install --git https://github.com/google/anneal --locked cargo-anneal
+          fi
+          cargo-anneal setup
+
+      - name: Verify all Anneal proof units (untainted Receipt v3)
+        run: ./verify/anneal/run-anneal.sh
