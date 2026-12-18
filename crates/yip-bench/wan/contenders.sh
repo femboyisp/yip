@@ -447,7 +447,7 @@ EOF
     A "curl -fsS -X POST http://127.0.0.1:8081/api/networks -H 'Authorization: Bearer $NM_KEY' -H 'Content-Type: application/json' \
        -d '{\"netid\":\"yipbench\",\"addressrange\":\"10.77.11.0/24\"}' >/dev/null"
     tok="$(A "curl -fsS -X POST http://127.0.0.1:8081/api/v1/enrollment-keys -H 'Authorization: Bearer $NM_KEY' -H 'Content-Type: application/json' \
-       -d '{\"name\":\"yb\",\"uses\":2,\"networks\":[\"yipbench\"],\"unlimited\":false}' | python3 -c 'import sys,json; print(json.load(sys.stdin)[\"token\"])'")"
+       -d '{\"type\":2,\"uses_remaining\":2,\"networks\":[\"yipbench\"],\"unlimited\":false,\"tags\":[\"yipbench\"]}' | python3 -c 'import sys,json; print(json.load(sys.stdin)[\"token\"])'")"
     for h in A B; do "$h" "netclient join -t $tok >/dev/null 2>&1; systemctl restart netclient 2>/dev/null; true"; done
     OVL_A="$(ip4_of A netmaker)" || return 1
     OVL_B="$(ip4_of B netmaker)" || return 1
