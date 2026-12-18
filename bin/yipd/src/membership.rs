@@ -1300,7 +1300,7 @@ impl Membership {
     /// churn our own directory entry (`own_cert_bytes` is independent of
     /// this anyway, but keeping the own record present is the consistent
     /// behavior for gossip). Returns whether anything was evicted.
-    fn sweep_expired(&mut self, now: u64) -> bool {
+    pub fn sweep_expired(&mut self, now: u64) -> bool {
         let expired: Vec<NodeId> = self
             .directory
             .iter()
