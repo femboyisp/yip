@@ -758,6 +758,10 @@ pub struct PeerManager {
     dns_mode: crate::config::DnsMode,
     /// Configured `dns_allow_cidrs=` for the DNS stub server.
     dns_allow_cidrs: Vec<crate::config::IpCidr>,
+    /// Startup `dns_listen=` setting for `reload_config` restart-required checks.
+    configured_dns_listen: Option<SocketAddr>,
+    /// Startup `effective_dns_enabled()` for `reload_config` restart-required checks.
+    configured_dns_enabled: bool,
     /// Whether we already emitted the exit-node + `dns_mode=none` warning.
     exit_dns_warned: bool,
     /// Count of successful local renames performed on this manager.
@@ -1035,6 +1039,8 @@ impl PeerManager {
             local_split_dns: Vec::new(),
             dns_mode: crate::config::DnsMode::None,
             dns_allow_cidrs: Vec::new(),
+            configured_dns_listen: None,
+            configured_dns_enabled: false,
             exit_dns_warned: false,
             rename_count: 0,
             last_static_rename_ms: None,
@@ -2258,11 +2264,14 @@ impl PeerManager {
         local_split_dns: Vec<yip_dns::split::SplitDnsRule>,
         dns_mode: crate::config::DnsMode,
         allow_cidrs: Vec<crate::config::IpCidr>,
+        configured_dns_listen: Option<SocketAddr>,
     ) {
         self.dns_handle = Some(handle);
         self.local_split_dns = local_split_dns;
         self.dns_mode = dns_mode;
         self.dns_allow_cidrs = allow_cidrs;
+        self.configured_dns_listen = configured_dns_listen;
+        self.configured_dns_enabled = true;
         self.sync_dns_snapshot();
     }
 
@@ -3832,6 +3841,18 @@ impl PeerManager {
             );
             restart_required.push("rendezvous_secondary");
         }
+        if self.shard_id == 0 && new_config.effective_dns_enabled() != self.configured_dns_enabled {
+            eprintln!(
+                "reload_config: dns enabled state changed; keeping current DNS server state (restart required)"
+            );
+            restart_required.push("dns");
+        }
+        if self.shard_id == 0 && new_config.dns_listen != self.configured_dns_listen {
+            eprintln!(
+                "reload_config: dns_listen changed; keeping current DNS bind address (restart required)"
+            );
+            restart_required.push("dns_listen");
+        }
 
         // Keep the node's own config path when another file was named: the
         // controller state is found from it.
@@ -3981,13 +4002,20 @@ impl PeerManager {
             &reload_v4,
         );
 
-        // 6. Update naming & DNS metadata (`network_name`, `dns_suffix`, `device_name`, `split_dns`, `dns_allow_cidrs`).
+        // 6. Update naming & DNS metadata (`network_name`, `dns_suffix`, `device_name`, `split_dns`, `dns_allow_cidrs`, `dns_mode`).
         if self.local_network_name != new_config.network_name {
             self.local_network_name = new_config.network_name.clone();
         }
         self.dns_suffix = new_config.dns_suffix.clone();
         self.local_split_dns = new_config.split_dns.clone();
         self.dns_allow_cidrs = new_config.dns_allow_cidrs.clone();
+        let dns_mode_changed = self.dns_mode != new_config.dns_mode;
+        if dns_mode_changed {
+            self.dns_mode = new_config.dns_mode;
+            if self.dns_mode != crate::config::DnsMode::None {
+                self.exit_dns_warned = false;
+            }
+        }
         if let Some(ref new_name) = new_config.device_name {
             if self.local_device_name.as_deref() != Some(new_name.as_str()) {
                 let now_ms = self
@@ -4003,6 +4031,11 @@ impl PeerManager {
         }
 
         self.rebuild_name_table();
+        if dns_mode_changed {
+            if let Some(ref handle) = self.dns_handle {
+                handle.reconcile_os_dns(self.dns_mode);
+            }
+        }
         self.metrics.update_peer_stats(self.list_peers());
 
         if self.shard_id == 0 && self.num_shards > 1 {

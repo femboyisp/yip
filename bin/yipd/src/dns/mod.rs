@@ -6,12 +6,14 @@
 //! never acquiring any lock touched by `dataplane.rs` or `sharding.rs`.
 
 pub mod forward;
+pub mod os;
 pub mod server;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use tokio::sync::oneshot;
 use yip_dns::split::{RuleOrigin, SplitDnsRule, SplitDnsTable};
@@ -58,8 +60,9 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
 /// Strip any upstream resolver that could cause a forwarding loop.
 ///
 /// Removes entries matching `listen_ip`, `own_overlay_ipv6`, `127.0.0.53`,
-/// or `127.0.0.54` (including IPv4-mapped IPv6 equivalents) and returns
-/// `(filtered_upstreams, stripped_count)`.
+/// or `127.0.0.54` (including IPv4-mapped IPv6 equivalents), as well as any
+/// loopback address when `listen_ip` is unspecified (`0.0.0.0` or `::`), and
+/// returns `(filtered_upstreams, stripped_count)`.
 #[must_use]
 pub fn filter_looping_upstreams(
     upstreams: &[SocketAddr],
@@ -67,6 +70,7 @@ pub fn filter_looping_upstreams(
     own_overlay_ipv6: Ipv6Addr,
 ) -> (Vec<SocketAddr>, usize) {
     let listen_canon = canonical_ip(listen_ip);
+    let listen_unspecified = listen_ip.is_unspecified() || listen_canon.is_unspecified();
     let own_v6 = IpAddr::V6(own_overlay_ipv6);
     let own_v6_canon = canonical_ip(own_v6);
     let stub53 = IpAddr::V4(SYSTEMD_RESOLVED_STUB);
@@ -80,6 +84,7 @@ pub fn filter_looping_upstreams(
         let canon = canonical_ip(ip);
         let is_loop = ip == listen_ip
             || canon == listen_canon
+            || (listen_unspecified && (ip.is_loopback() || canon.is_loopback()))
             || ip == own_v6
             || canon == own_v6_canon
             || canon == stub53
@@ -168,12 +173,18 @@ fn sanitize_snapshot(mut snapshot: DnsSnapshot, loop_counter: &AtomicU64) -> Dns
     snapshot
 }
 
-/// Handle to the background `yipd` DNS stub server thread and its lock-free snapshot.
+/// Handle to the background `yipd` DNS stub server thread, its lock-free
+/// snapshot, and its optional host `OsDnsManager`.
 pub struct DnsHandle {
     snapshot: Arc<RwLock<Arc<DnsSnapshot>>>,
     os_backend: Arc<RwLock<String>>,
     actual_listen_addr: Arc<RwLock<Option<SocketAddr>>>,
     loop_prevented: Arc<AtomicU64>,
+    dev: String,
+    dns_mode: Mutex<DnsMode>,
+    os_manager: Arc<Mutex<os::OsDnsManager>>,
+    watcher_stop: Mutex<Option<mpsc::Sender<()>>>,
+    watcher_thread: Mutex<Option<JoinHandle<()>>>,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -188,15 +199,46 @@ impl std::fmt::Debug for DnsHandle {
     }
 }
 
+fn effective_os_listen_ip(bound_ip: IpAddr) -> IpAddr {
+    match bound_ip {
+        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        other => other,
+    }
+}
+
+fn build_os_dns_config(dev: &str, snap: &DnsSnapshot, bound_addr: SocketAddr) -> os::OsDnsConfig {
+    let split_domains = snap
+        .split
+        .rules()
+        .iter()
+        .map(|r| r.domain.clone())
+        .collect();
+    os::OsDnsConfig {
+        dev: dev.to_owned(),
+        listen_ip: effective_os_listen_ip(bound_addr.ip()),
+        mesh_domain: snap.mesh_domain.clone(),
+        split_domains,
+        own_overlay_ipv6: snap.own_overlay_ipv6,
+    }
+}
+
 impl DnsHandle {
-    /// Start the dedicated Tokio DNS stub server thread with `initial_snapshot`.
+    /// Start the dedicated Tokio DNS stub server thread with `initial_snapshot`
+    /// and apply host OS DNS integration when `dns_mode != DnsMode::None`.
     ///
     /// Fail-soft: if binding the configured address fails (e.g., port 53
     /// without `CAP_NET_BIND_SERVICE`), a warning is logged and the handle
     /// remains valid with `actual_listen_addr() == None`.
     #[must_use]
-    pub fn start(initial_snapshot: DnsSnapshot, dns_mode: DnsMode) -> Self {
-        Self::start_with_forwarder(initial_snapshot, dns_mode, forward::DnsForwarder::new())
+    pub fn start(initial_snapshot: DnsSnapshot, dns_mode: DnsMode, dev: impl Into<String>) -> Self {
+        Self::start_with_ops(
+            initial_snapshot,
+            dns_mode,
+            dev,
+            forward::DnsForwarder::new(),
+            Arc::new(os::RealOsDnsOps),
+        )
     }
 
     /// Start the DNS stub server with a custom [`forward::DnsForwarder`] (used in tests).
@@ -204,14 +246,34 @@ impl DnsHandle {
     pub fn start_with_forwarder(
         initial_snapshot: DnsSnapshot,
         dns_mode: DnsMode,
+        dev: impl Into<String>,
         forwarder: forward::DnsForwarder,
+    ) -> Self {
+        Self::start_with_ops(
+            initial_snapshot,
+            dns_mode,
+            dev,
+            forwarder,
+            Arc::new(os::RealOsDnsOps),
+        )
+    }
+
+    /// Start the DNS stub server with custom [`forward::DnsForwarder`] and
+    /// [`os::OsDnsOps`] (used in unit tests without root).
+    #[must_use]
+    pub fn start_with_ops(
+        initial_snapshot: DnsSnapshot,
+        dns_mode: DnsMode,
+        dev: impl Into<String>,
+        forwarder: forward::DnsForwarder,
+        ops: Arc<dyn os::OsDnsOps>,
     ) -> Self {
         let loop_prevented = Arc::new(AtomicU64::new(0));
         let sanitized = sanitize_snapshot(initial_snapshot, &loop_prevented);
         let listen_addr = sanitized.listen_addr;
 
         let snapshot = Arc::new(RwLock::new(Arc::new(sanitized)));
-        let os_backend = Arc::new(RwLock::new(dns_mode.as_str().to_owned()));
+        let os_backend = Arc::new(RwLock::new(os::OsDnsBackend::None.as_str().to_owned()));
         let actual_listen_addr = Arc::new(RwLock::new(None));
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -250,21 +312,191 @@ impl DnsHandle {
             let _ = ready_rx.recv();
         }
 
-        Self {
+        let handle = Self {
             snapshot,
             os_backend,
             actual_listen_addr,
             loop_prevented,
+            dev: dev.into(),
+            dns_mode: Mutex::new(dns_mode),
+            os_manager: Arc::new(Mutex::new(os::OsDnsManager::with_ops(ops))),
+            watcher_stop: Mutex::new(None),
+            watcher_thread: Mutex::new(None),
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             thread: Mutex::new(thread),
+        };
+
+        if dns_mode != DnsMode::None {
+            handle.reconcile_os_dns(dns_mode);
+        }
+
+        handle
+    }
+
+    /// Atomically publish a fresh [`DnsSnapshot`] after filtering looping upstreams,
+    /// and reconcile `OsDnsManager` if `mesh_domain` or split-DNS domains changed.
+    pub fn update_snapshot(&self, snapshot: DnsSnapshot) {
+        let prev = self.snapshot();
+        let prev_domains: Vec<&str> = prev
+            .split
+            .rules()
+            .iter()
+            .map(|r| r.domain.as_str())
+            .collect();
+        let sanitized = sanitize_snapshot(snapshot, &self.loop_prevented);
+        let new_domains: Vec<&str> = sanitized
+            .split
+            .rules()
+            .iter()
+            .map(|r| r.domain.as_str())
+            .collect();
+        let os_cfg_changed =
+            prev.mesh_domain != sanitized.mesh_domain || prev_domains != new_domains;
+
+        if let Ok(mut guard) = self.snapshot.write() {
+            *guard = Arc::new(sanitized);
+        }
+
+        if os_cfg_changed {
+            let mode = self.dns_mode.lock().map(|g| *g).unwrap_or(DnsMode::None);
+            if mode != DnsMode::None {
+                self.reconcile_os_dns(mode);
+            }
         }
     }
 
-    /// Atomically publish a fresh [`DnsSnapshot`] after filtering looping upstreams.
-    pub fn update_snapshot(&self, snapshot: DnsSnapshot) {
-        let sanitized = sanitize_snapshot(snapshot, &self.loop_prevented);
+    /// Reconcile host OS DNS integration for `dns_mode` (used on startup,
+    /// SIGHUP / `reload_config`, and `mesh_domain` / `split_dns` changes).
+    pub fn reconcile_os_dns(&self, dns_mode: DnsMode) {
+        if let Ok(mut mode_guard) = self.dns_mode.lock() {
+            *mode_guard = dns_mode;
+        }
+
+        if dns_mode == DnsMode::None {
+            self.stop_resolv_watcher();
+            if let Ok(mut mgr) = self.os_manager.lock() {
+                mgr.restore();
+            }
+            self.set_os_backend(os::OsDnsBackend::None.as_str());
+            return;
+        }
+
+        let Some(bound) = self.actual_listen_addr() else {
+            eprintln!(
+                "yipd: warning: DNS stub server did not bind; skipping host OS DNS configuration \
+                 (dns_mode={})",
+                dns_mode.as_str()
+            );
+            self.set_os_backend(os::OsDnsBackend::None.as_str());
+            return;
+        };
+
+        let snap = self.snapshot();
+        let os_cfg = build_os_dns_config(&self.dev, &snap, bound);
+
+        let result = match self.os_manager.lock() {
+            Ok(mut mgr) => mgr.reconcile(dns_mode, os_cfg),
+            Err(poisoned) => poisoned.into_inner().reconcile(dns_mode, os_cfg),
+        };
+
+        self.set_os_backend(result.backend.as_str());
+        if result.active && !result.fallback_upstreams.is_empty() {
+            self.replace_fallback_upstreams(result.fallback_upstreams);
+        }
+
+        if result.active && result.backend == os::OsDnsBackend::ResolvConf {
+            self.ensure_resolv_watcher_running();
+        } else {
+            self.stop_resolv_watcher();
+        }
+    }
+
+    fn replace_fallback_upstreams(&self, upstreams: Vec<SocketAddr>) {
+        let current = self.snapshot();
+        let mut updated = (*current).clone();
+        updated.fallback_upstreams = upstreams;
+        let sanitized = sanitize_snapshot(updated, &self.loop_prevented);
         if let Ok(mut guard) = self.snapshot.write() {
             *guard = Arc::new(sanitized);
+        }
+    }
+
+    fn ensure_resolv_watcher_running(&self) {
+        let Ok(mut thread_guard) = self.watcher_thread.lock() else {
+            return;
+        };
+        if thread_guard.is_some() {
+            return;
+        }
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        if let Ok(mut stop_guard) = self.watcher_stop.lock() {
+            *stop_guard = Some(stop_tx);
+        }
+
+        let os_manager = Arc::clone(&self.os_manager);
+        let snapshot = Arc::clone(&self.snapshot);
+        let loop_prevented = Arc::clone(&self.loop_prevented);
+
+        let handle = std::thread::Builder::new()
+            .name("yipd-dns-watch".to_owned())
+            .spawn(move || {
+                const POLL_INTERVAL: Duration = Duration::from_secs(1);
+                const DEBOUNCE_DELAY: Duration = Duration::from_millis(500);
+
+                loop {
+                    match stop_rx.recv_timeout(POLL_INTERVAL) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+
+                    let needs_recovery = os_manager
+                        .lock()
+                        .map(|mgr| mgr.needs_external_overwrite_recovery())
+                        .unwrap_or(false);
+                    if !needs_recovery {
+                        continue;
+                    }
+
+                    // 500ms debounce so multi-step DHCP writes settle before re-applying.
+                    match stop_rx.recv_timeout(DEBOUNCE_DELAY) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+
+                    let refreshed = os_manager
+                        .lock()
+                        .ok()
+                        .and_then(|mut mgr| mgr.check_and_handle_external_overwrite());
+
+                    if let Some(new_upstreams) = refreshed {
+                        let current = snapshot
+                            .read()
+                            .map(|g| Arc::clone(&g))
+                            .unwrap_or_else(|p| Arc::clone(&p.into_inner()));
+                        let mut updated = (*current).clone();
+                        updated.fallback_upstreams = new_upstreams;
+                        let sanitized = sanitize_snapshot(updated, &loop_prevented);
+                        if let Ok(mut guard) = snapshot.write() {
+                            *guard = Arc::new(sanitized);
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        *thread_guard = handle;
+    }
+
+    fn stop_resolv_watcher(&self) {
+        if let Ok(mut stop_guard) = self.watcher_stop.lock() {
+            if let Some(tx) = stop_guard.take() {
+                let _ = tx.send(());
+            }
+        }
+        if let Ok(mut thread_guard) = self.watcher_thread.lock() {
+            if let Some(join) = thread_guard.take() {
+                let _ = join.join();
+            }
         }
     }
 
@@ -314,7 +546,7 @@ impl DnsHandle {
         let snap = self.snapshot();
         DnsRuntimeStatus {
             enabled: true,
-            listen_addr: self.actual_listen_addr().or(Some(snap.listen_addr)),
+            listen_addr: self.actual_listen_addr(),
             os_backend: self.os_backend(),
             fallback_upstreams: snap.fallback_upstreams.clone(),
             split_rules: snap.split.rules().to_vec(),
@@ -339,8 +571,13 @@ impl DnsHandle {
         snap.names.by_name(label).cloned()
     }
 
-    /// Gracefully stop the background DNS server thread.
+    /// Gracefully restore host OS DNS and stop the background DNS server thread.
     pub fn shutdown(&self) {
+        self.stop_resolv_watcher();
+        if let Ok(mut mgr) = self.os_manager.lock() {
+            mgr.restore();
+        }
+        self.set_os_backend(os::OsDnsBackend::None.as_str());
         if let Ok(mut tx) = self.shutdown_tx.lock() {
             if let Some(sender) = tx.take() {
                 let _ = sender.send(());
@@ -519,6 +756,23 @@ mod tests {
                 "[2606:4700:4700::1111]:53".parse::<SocketAddr>().unwrap(),
             ]
         );
+
+        // When listen_ip is unspecified (`0.0.0.0` or `::`), loopback addresses
+        // (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`) must also be treated as looping.
+        let unspec_upstreams: Vec<SocketAddr> = vec![
+            "127.0.0.1:53".parse().unwrap(),
+            "[::1]:53".parse().unwrap(),
+            "[::ffff:127.0.0.1]:53".parse().unwrap(),
+            "1.1.1.1:53".parse().unwrap(),
+        ];
+        for unspec in [
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        ] {
+            let (kept_u, stripped_u) = filter_looping_upstreams(&unspec_upstreams, unspec, own_v6);
+            assert_eq!(stripped_u, 3);
+            assert_eq!(kept_u, vec!["1.1.1.1:53".parse::<SocketAddr>().unwrap()]);
+        }
     }
 
     #[test]
@@ -677,7 +931,7 @@ mod tests {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
         };
 
-        let handle = DnsHandle::start(snap, DnsMode::None);
+        let handle = DnsHandle::start(snap, DnsMode::None, "yip0");
         let stub_addr = handle
             .actual_listen_addr()
             .expect("loopback DNS stub should bind");
@@ -827,5 +1081,155 @@ mod tests {
         handle.shutdown();
         udp_task.abort();
         tcp_task.abort();
+    }
+
+    #[test]
+    fn dns_handle_status_reflects_bind_failure_honestly() {
+        // An unroutable documentation IPv6 address cannot be bound locally,
+        // so `actual_listen_addr()` and `status().listen_addr` must be `None`.
+        let snap = DnsSnapshot {
+            names: Arc::new(NameTable::default()),
+            mesh_domain: "yip.internal".to_owned(),
+            mesh_ipv4_cidr: None,
+            split: SplitDnsTable::default(),
+            fallback_upstreams: Vec::new(),
+            own_overlay_ipv6: sample_overlay_v6(),
+            allow_cidrs: Vec::new(),
+            listen_addr: "[2001:db8::99]:5353".parse().unwrap(),
+        };
+        let handle = DnsHandle::start(snap, DnsMode::None, "yip0");
+        assert_eq!(handle.actual_listen_addr(), None);
+        assert_eq!(handle.status().listen_addr, None);
+        handle.shutdown();
+    }
+
+    #[test]
+    fn dns_handle_os_dns_apply_reconcile_and_restore_lifecycle() {
+        use std::collections::HashMap;
+        use std::io;
+        use std::path::{Path, PathBuf};
+        use std::time::SystemTime;
+
+        struct FakeOps {
+            cmds: Mutex<Vec<(String, Vec<String>)>>,
+            files: Mutex<HashMap<PathBuf, String>>,
+        }
+
+        impl os::OsDnsOps for FakeOps {
+            fn command_exists(&self, program: &str) -> bool {
+                program == "resolvectl"
+            }
+            fn run_command(
+                &self,
+                program: &str,
+                args: &[&str],
+                _stdin: Option<&str>,
+            ) -> io::Result<os::CmdOutput> {
+                self.cmds.lock().unwrap().push((
+                    program.to_owned(),
+                    args.iter().map(|s| (*s).to_owned()).collect(),
+                ));
+                Ok(os::CmdOutput {
+                    success: true,
+                    status_code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+            fn read_link(&self, _path: &Path) -> io::Result<PathBuf> {
+                Ok(PathBuf::from("/run/systemd/resolve/stub-resolv.conf"))
+            }
+            fn read_to_string(&self, path: &Path) -> io::Result<String> {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not found"))
+            }
+            fn file_mtime(&self, _path: &Path) -> io::Result<SystemTime> {
+                Ok(SystemTime::UNIX_EPOCH)
+            }
+            fn create_dir_0700(&self, _path: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn write_file_0600(&self, path: &Path, content: &str) -> io::Result<()> {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .insert(path.to_path_buf(), content.to_owned());
+                Ok(())
+            }
+            fn write_atomic_with_fsync(&self, path: &Path, content: &str) -> io::Result<()> {
+                self.write_file_0600(path, content)
+            }
+            fn write_in_place_truncate(&self, path: &Path, content: &str) -> io::Result<()> {
+                self.write_file_0600(path, content)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                self.files.lock().unwrap().remove(path);
+                Ok(())
+            }
+            fn path_exists(&self, path: &Path) -> bool {
+                self.files.lock().unwrap().contains_key(path)
+            }
+        }
+
+        let ops = Arc::new(FakeOps {
+            cmds: Mutex::new(Vec::new()),
+            files: Mutex::new(HashMap::new()),
+        });
+
+        let snap = DnsSnapshot {
+            names: test_name_table(),
+            mesh_domain: "yip.internal".to_owned(),
+            mesh_ipv4_cidr: None,
+            split: SplitDnsTable::default(),
+            fallback_upstreams: Vec::new(),
+            own_overlay_ipv6: sample_overlay_v6(),
+            allow_cidrs: Vec::new(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+        };
+
+        let handle = DnsHandle::start_with_ops(
+            snap.clone(),
+            DnsMode::Auto,
+            "yip0",
+            forward::DnsForwarder::new(),
+            Arc::clone(&ops) as Arc<dyn os::OsDnsOps>,
+        );
+        assert_eq!(handle.os_backend(), "systemd-resolved");
+
+        // Updating split-DNS domains triggers reconcile.
+        let mut updated = snap;
+        updated.split = SplitDnsTable::build(
+            &[SplitDnsRule {
+                domain: "corp.example".to_owned(),
+                upstreams: vec!["1.1.1.1:53".parse().unwrap()],
+                origin: RuleOrigin::Local,
+            }],
+            &[],
+        );
+        handle.update_snapshot(updated);
+
+        let cmds = ops.cmds.lock().unwrap().clone();
+        assert!(
+            cmds.iter().any(|(prog, args)| {
+                prog == "resolvectl" && args.iter().any(|a| a == "~corp.example")
+            }),
+            "expected reconciled resolvectl domain with ~corp.example, got {cmds:?}"
+        );
+
+        // Shutdown reverts systemd-resolved link and resets backend to "none".
+        handle.shutdown();
+        assert_eq!(handle.os_backend(), "none");
+        let last = ops.cmds.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(
+            last,
+            (
+                "resolvectl".to_owned(),
+                vec!["revert".to_owned(), "yip0".to_owned()]
+            )
+        );
     }
 }

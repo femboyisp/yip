@@ -8639,3 +8639,53 @@ fn name_table_set_metrics_syncs_collisions_and_reload_updates_naming() {
         Some("reloaded-box")
     );
 }
+
+#[test]
+fn reload_flags_dns_enabled_and_dns_listen_changes_as_restart_required() {
+    let local = generate_keypair();
+    let peer1 = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "yip-reload-dns-restart-{}-{}.conf",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    let base = format!(
+        "local_private={}\nlocal_public={}\ndevice=yip0\nlisten=127.0.0.1:{}\n\
+         [peer]\npublic_key={}\nendpoint=198.51.100.1:51820\n",
+        crate::config::hex_encode(&local.private),
+        crate::config::hex_encode(&local.public),
+        pm.listen_port,
+        crate::config::hex_encode(&peer1.public),
+    );
+
+    // Baseline reload: dns=off (default for static peer), dns_listen=None -> no restart flags.
+    std::fs::write(&tmp_path, &base).unwrap();
+    let r0 = pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    assert!(!r0.restart_required.contains(&"dns"));
+    assert!(!r0.restart_required.contains(&"dns_listen"));
+
+    // Enabling dns and setting dns_listen must both be flagged in restart_required.
+    std::fs::write(
+        &tmp_path,
+        format!("{base}dns=on\ndns_listen=127.0.0.1:5353\n"),
+    )
+    .unwrap();
+    let r1 = pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    let _ = std::fs::remove_file(&tmp_path);
+    assert!(r1.restart_required.contains(&"dns"), "{r1:?}");
+    assert!(r1.restart_required.contains(&"dns_listen"), "{r1:?}");
+}
