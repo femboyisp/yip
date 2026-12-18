@@ -374,7 +374,9 @@ mod tests {
     use super::*;
     use crate::rpc::ENROLL_POP_CONTEXT;
     use ed25519_dalek::{Signer, SigningKey};
-    use yip_membership::cert::{cert_signing_body, TAG_ADVERTISED_ROUTES_V4};
+    use yip_membership::cert::{
+        cert_signing_body, TAG_ADVERTISED_ROUTES_V4, TAG_DEVICE_NAME, TAG_FIRST_ISSUED,
+    };
 
     const NOW: u64 = 1_800_000_000;
     const NET: [u8; 16] = [0x42; 16];
@@ -678,6 +680,70 @@ mod tests {
         let cert = f.cert(&f.ca, tags.clone(), NOW + 1_000);
         let tbs = f.tbs(tags);
         check(&f, &f.policy(), &tbs, &f.renewal(cert, &tbs)).unwrap();
+    }
+
+    #[test]
+    fn renewal_preserves_device_name_and_first_issued_and_rejects_tampering() {
+        let f = fixture();
+        let first_issued = NOW - 10_000;
+        let orig_tags = vec![
+            ipv4_tag([10, 0, 0, 5], 24),
+            (TAG_DEVICE_NAME, b"edge-gw".to_vec()),
+            (TAG_FIRST_ISSUED, first_issued.to_be_bytes().to_vec()),
+        ];
+        let cert = f.cert(&f.ca, orig_tags.clone(), NOW + 1_000);
+
+        // Verbatim preservation succeeds.
+        let valid_tbs = f.tbs(orig_tags);
+        check(
+            &f,
+            &f.policy(),
+            &valid_tbs,
+            &f.renewal(cert.clone(), &valid_tbs),
+        )
+        .unwrap();
+
+        // Stripping or altering either tag is rejected.
+        let tampered_tag_sets = [
+            // Strip TAG_DEVICE_NAME
+            vec![
+                ipv4_tag([10, 0, 0, 5], 24),
+                (TAG_FIRST_ISSUED, first_issued.to_be_bytes().to_vec()),
+            ],
+            // Strip TAG_FIRST_ISSUED
+            vec![
+                ipv4_tag([10, 0, 0, 5], 24),
+                (TAG_DEVICE_NAME, b"edge-gw".to_vec()),
+            ],
+            // Strip both
+            vec![ipv4_tag([10, 0, 0, 5], 24)],
+            // Alter TAG_DEVICE_NAME value
+            vec![
+                ipv4_tag([10, 0, 0, 5], 24),
+                (TAG_DEVICE_NAME, b"other-gw".to_vec()),
+                (TAG_FIRST_ISSUED, first_issued.to_be_bytes().to_vec()),
+            ],
+            // Alter TAG_DEVICE_NAME casing
+            vec![
+                ipv4_tag([10, 0, 0, 5], 24),
+                (TAG_DEVICE_NAME, b"Edge-GW".to_vec()),
+                (TAG_FIRST_ISSUED, first_issued.to_be_bytes().to_vec()),
+            ],
+            // Alter TAG_FIRST_ISSUED timestamp
+            vec![
+                ipv4_tag([10, 0, 0, 5], 24),
+                (TAG_DEVICE_NAME, b"edge-gw".to_vec()),
+                (TAG_FIRST_ISSUED, (first_issued + 1).to_be_bytes().to_vec()),
+            ],
+        ];
+
+        for tampered in tampered_tag_sets {
+            let tbs = f.tbs(tampered);
+            refused(
+                check(&f, &f.policy(), &tbs, &f.renewal(cert.clone(), &tbs)),
+                "keep",
+            );
+        }
     }
 
     #[test]
