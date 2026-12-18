@@ -54,7 +54,7 @@ pub fn parse_reverse_ipv6(qname_lower: &str) -> Option<Ipv6Addr> {
         return None;
     }
     let split_at = trimmed.len() - suffix.len();
-    if !trimmed[split_at..].eq_ignore_ascii_case(suffix) {
+    if !trimmed.as_bytes()[split_at..].eq_ignore_ascii_case(suffix.as_bytes()) {
         return None;
     }
     let prefix = &trimmed[..split_at];
@@ -97,7 +97,7 @@ pub fn parse_reverse_ipv4(qname_lower: &str) -> Option<Ipv4Addr> {
         return None;
     }
     let split_at = trimmed.len() - suffix.len();
-    if !trimmed[split_at..].eq_ignore_ascii_case(suffix) {
+    if !trimmed.as_bytes()[split_at..].eq_ignore_ascii_case(suffix.as_bytes()) {
         return None;
     }
     let prefix = &trimmed[..split_at];
@@ -845,5 +845,29 @@ mod tests {
             }
             other => panic!("expected Respond(Refused), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn reverse_parsers_never_panic_on_non_ascii_utf8_and_cidr_edge_cases() {
+        // Multi-byte UTF-8 where `len - suffix.len()` lands inside a char.
+        assert_eq!(parse_reverse_ipv6("ééééa.é"), None);
+        assert_eq!(parse_reverse_ipv4("ééééééa.é"), None);
+
+        // /0 matches every IPv4; /32 matches only the exact host.
+        assert!(ipv4_in_cidr(
+            Ipv4Addr::new(198, 51, 100, 1),
+            Ipv4Addr::UNSPECIFIED,
+            0
+        ));
+        assert!(ipv4_in_cidr(
+            Ipv4Addr::new(100, 64, 0, 1),
+            Ipv4Addr::new(100, 64, 0, 1),
+            32
+        ));
+        assert!(!ipv4_in_cidr(
+            Ipv4Addr::new(100, 64, 0, 2),
+            Ipv4Addr::new(100, 64, 0, 1),
+            32
+        ));
     }
 }

@@ -48,6 +48,9 @@ pub fn validate_domain(domain: &str) -> Result<String, String> {
             "split-DNS domain exceeds maximum length of {MAX_DOMAIN_LEN} bytes"
         ));
     }
+    if !trimmed.contains('.') {
+        return Err("split-DNS domain must have at least two labels".to_owned());
+    }
 
     let mut normalized = String::with_capacity(trimmed.len());
     for (idx, label) in trimmed.split('.').enumerate() {
@@ -100,19 +103,23 @@ pub fn parse_and_validate_upstream(raw: &str, self_ips: &[IpAddr]) -> Result<Soc
     if addr.port() == 0 {
         return Err("split-DNS upstream port must not be 0".to_owned());
     }
-    if addr.ip().is_unspecified() {
+    let canonical_ip = match addr.ip() {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    };
+    if addr.ip().is_unspecified() || canonical_ip.is_unspecified() {
         return Err(format!(
             "split-DNS upstream must not be unspecified: {}",
             addr.ip()
         ));
     }
-    if addr.ip().is_multicast() {
+    if addr.ip().is_multicast() || canonical_ip.is_multicast() {
         return Err(format!(
             "split-DNS upstream must not be multicast: {}",
             addr.ip()
         ));
     }
-    if self_ips.contains(&addr.ip()) {
+    if self_ips.contains(&addr.ip()) || self_ips.contains(&canonical_ip) {
         return Err(format!(
             "split-DNS upstream must not target self IP: {}",
             addr.ip()
@@ -187,7 +194,7 @@ impl SplitDnsTable {
                     SplitDnsRule {
                         domain,
                         upstreams,
-                        origin: rule.origin,
+                        origin: RuleOrigin::Local,
                     },
                 );
             }
@@ -212,7 +219,7 @@ impl SplitDnsTable {
                 SplitDnsRule {
                     domain,
                     upstreams,
-                    origin: rule.origin,
+                    origin: RuleOrigin::Controller,
                 },
             );
         }
@@ -267,11 +274,12 @@ mod tests {
             "corp.example.com"
         );
         assert_eq!(validate_domain("a-1.b-2").unwrap(), "a-1.b-2");
-        assert_eq!(validate_domain("single").unwrap(), "single");
+        assert!(validate_domain("single").is_err());
 
         // Exact 63-byte label and exact 253-byte domain succeed.
         let label63 = "a".repeat(63);
-        assert_eq!(validate_domain(&label63).unwrap(), label63);
+        let two_label = format!("{label63}.com");
+        assert_eq!(validate_domain(&two_label).unwrap(), two_label);
 
         // 63 + 1 + 63 + 1 + 63 + 1 + 61 = 253 bytes
         let max253 = format!("{label63}.{label63}.{label63}.{}", "b".repeat(61));
