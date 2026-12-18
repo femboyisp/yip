@@ -4837,4 +4837,43 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
             "node-deadbeef"
         );
     }
+
+    #[test]
+    fn validate_dns_suffix_boundaries_and_case_handling() {
+        // Empty rejected.
+        assert!(validate_dns_suffix("").is_err());
+
+        // 63 bytes accepted; 64 bytes rejected.
+        let max_len = "a".repeat(63);
+        assert_eq!(validate_dns_suffix(&max_len).unwrap(), max_len);
+        let too_long = "a".repeat(64);
+        assert!(validate_dns_suffix(&too_long).is_err());
+
+        // Leading and trailing hyphens rejected.
+        assert!(validate_dns_suffix("-bad").is_err());
+        assert!(validate_dns_suffix("bad-").is_err());
+
+        // Invalid characters rejected.
+        assert!(validate_dns_suffix("bad_char").is_err());
+        assert!(validate_dns_suffix("bad.dot").is_err());
+
+        // Uppercase LOCAL rejected (mDNS).
+        assert!(validate_dns_suffix("LOCAL").is_err());
+
+        // Uppercase LAN folds to "lan" and triggers a warning notice via Config::parse_with_cert.
+        assert_eq!(validate_dns_suffix("LAN").unwrap(), "lan");
+        let mut notices = Vec::new();
+        let cfg =
+            Config::parse_with_cert(&format!("{BASE_CFG}dns_suffix=LAN\n"), None, &mut |msg| {
+                notices.push(msg);
+            })
+            .unwrap();
+        assert_eq!(cfg.dns_suffix, "lan");
+        assert_eq!(notices.len(), 1, "expected warning for LAN: {notices:?}");
+        assert!(
+            notices[0].contains("lan") && notices[0].contains("warning"),
+            "unexpected warning for LAN: {:?}",
+            notices[0]
+        );
+    }
 }

@@ -88,9 +88,6 @@ const INITIAL_SEQ: u64 = 0;
 /// Minimum monotonic interval (ms) between local [`Membership::rename`] calls.
 pub const RENAME_COOLDOWN_MS: u64 = 10_000;
 
-/// Baseline per-peer rate-limit interval (ms) for remote `seq` bumps.
-pub const PEER_SEQ_RATE_LIMIT_MS: u64 = 1_000;
-
 /// Burst capacity of the per-peer `seq`-bump token bucket so legitimate initial
 /// sync and endpoint updates never stall while continuous rename spam is dropped.
 const PEER_SEQ_BURST: u32 = 3;
