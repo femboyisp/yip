@@ -576,7 +576,7 @@ impl std::fmt::Debug for CliControl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CliControl")
             .field("url", &self.url)
-            .field("ticket", &self.ticket.as_ref().map(|_| "<redacted>"))
+            .field("ticket", &self.ticket.as_ref().map(|_| REDACTED))
             .field("device", &self.device)
             .field("listen", &self.listen)
             .field("name", &self.name)

@@ -2092,25 +2092,41 @@ mod tests {
             let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{}", p.display());
         }
-        drop(conn);
-        // A relative symlink and a chain of symlinks to the database (#484).
+        // A relative symlink and a chain of symlinks to the database (#484):
+        // keep `conn` open so `-wal`/`-shm` stay live and we prove `canonicalize`
+        // resolves them beside `target.db` too.
         let rel_dir = dir.join("nested");
         std::fs::create_dir(&rel_dir).unwrap();
         let rel_link = rel_dir.join("rel.db");
         std::os::unix::fs::symlink("../target.db", &rel_link).unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        for p in &beside {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         make_private(&rel_link).unwrap();
         let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        for p in &beside {
+            let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", p.display());
+        }
 
         let chain1 = dir.join("chain1.db");
         let chain2 = dir.join("chain2.db");
         std::os::unix::fs::symlink("target.db", &chain1).unwrap();
         std::os::unix::fs::symlink(&chain1, &chain2).unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        for p in &beside {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         make_private(&chain2).unwrap();
         let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        for p in &beside {
+            let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", p.display());
+        }
+        drop(conn);
 
         // A path that is not a file is refused.
         assert!(make_private(&dir.join("no/such/dir/db")).is_err());

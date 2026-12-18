@@ -4502,5 +4502,14 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         let cli_dbg = format!("{cli:?}");
         assert!(cli_dbg.contains("<redacted>"));
         assert!(!cli_dbg.contains("cli-secret-ticket-456"));
+
+        let default_cfg = Config::parse(BASE_CFG).unwrap();
+        let default_dbg = format!("{default_cfg:?}");
+        assert!(default_dbg.contains("member_sign_private: None"));
+        assert!(default_dbg.contains("obf_psk: None"));
+        assert!(default_dbg.contains("control_ticket: None"));
+
+        let default_cli = crate::ctrl_state::CliControl::default();
+        assert!(format!("{default_cli:?}").contains("ticket: None"));
     }
 }
