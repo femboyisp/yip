@@ -6665,6 +6665,27 @@ mod tests {
                     last_activity_ms: 0,
                     allowed_ips: Vec::new(),
                 },
+                PeerStats {
+                    public_key: [3u8; 32],
+                    node_addr: "fd00::4".parse().unwrap(),
+                    endpoint: None,
+                    alias: Some("fallback-alias".into()),
+                    name: Some(String::new()),
+                    name_source: None,
+                    name_collision: false,
+                    state: "idle".into(),
+                    rtt_ms: None,
+                    tx_bytes: 0,
+                    rx_bytes: 0,
+                    tx_packets: 0,
+                    rx_packets: 0,
+                    transport: "udp".into(),
+                    cert_status: "valid".into(),
+                    fec_ratio_pct: 0,
+                    fec_recovered: 0,
+                    last_activity_ms: 0,
+                    allowed_ips: Vec::new(),
+                },
             ],
         };
         let mut query = |_: super::ControlCmd| Ok(peers_resp.clone());
@@ -6678,6 +6699,14 @@ mod tests {
         assert!(
             rendered_peers.contains("(db [ca_pinned])"),
             "show_peers missing non-colliding peer name/source:\n{rendered_peers}"
+        );
+        assert!(
+            rendered_peers.contains("(fallback-alias)"),
+            "show_peers should fall back to alias when name is empty:\n{rendered_peers}"
+        );
+        assert!(
+            !rendered_peers.contains("()"),
+            "show_peers must not render empty name parens:\n{rendered_peers}"
         );
     }
 }

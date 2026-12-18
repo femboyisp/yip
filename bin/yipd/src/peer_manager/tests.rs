@@ -8540,13 +8540,11 @@ fn name_table_static_rename_enforces_cooldown_and_control_egress_survives_tick()
     let (first, _) = pm.rename_local("alpha", 1_000).unwrap();
     assert_eq!(first, "alpha");
 
-    // Second rename within RENAME_COOLDOWN_MS must fail.
-    let err = pm
-        .rename_local("beta", 1_000 + RENAME_COOLDOWN_MS - 1)
-        .unwrap_err();
+    // Second rename within RENAME_COOLDOWN_MS must fail with exact remaining ms (8000ms).
+    let err = pm.rename_local("beta", 1_000 + 2_000).unwrap_err();
     assert!(
-        err.contains("rate-limited"),
-        "expected rate-limit error, got: {err}"
+        err.contains("rate-limited") && err.contains("8000"),
+        "expected rate-limit error with 8000ms remaining, got: {err}"
     );
     assert_eq!(pm.resolved_local_device_name().as_deref(), Some("alpha"));
 
@@ -8637,4 +8635,107 @@ fn name_table_set_metrics_syncs_collisions_and_reload_updates_naming() {
         pm.resolved_local_device_name().as_deref(),
         Some("reloaded-box")
     );
+}
+
+#[test]
+fn name_table_ipv4_and_local_fallback_boundaries() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use yip_membership::{node_id, Cert, Record, RootSet};
+
+    let ca = SigningKey::from_bytes(&[71u8; 32]);
+    let ca_pub = ca.verifying_key().to_bytes();
+    let net = [0x55u8; 16];
+
+    let local = yip_crypto::generate_keypair();
+    let local_sk = SigningKey::from_bytes(&[72u8; 32]);
+    let mut local_cert = Cert {
+        version: 1,
+        member_pubkey: local.public,
+        member_sign_pubkey: local_sk.verifying_key().to_bytes(),
+        network_id: net,
+        not_before: 0,
+        not_after: u64::MAX / 2,
+        ca_sig: [0u8; 64],
+        tags: Vec::new(),
+    };
+    let local_body = yip_membership::cert::cert_signing_body(&local_cert);
+    local_cert.ca_sig = ca.sign(&local_body).to_bytes();
+
+    let remote = yip_crypto::generate_keypair();
+    let remote_sk = SigningKey::from_bytes(&[73u8; 32]);
+    let mut remote_cert = Cert {
+        version: 1,
+        member_pubkey: remote.public,
+        member_sign_pubkey: remote_sk.verifying_key().to_bytes(),
+        network_id: net,
+        not_before: 0,
+        not_after: u64::MAX / 2,
+        ca_sig: [0u8; 64],
+        tags: Vec::new(),
+    };
+    let remote_body = yip_membership::cert::cert_signing_body(&remote_cert);
+    remote_cert.ca_sig = ca.sign(&remote_body).to_bytes();
+    let mut remote_rec = Record {
+        node_id: node_id(&remote.public),
+        cert: remote_cert,
+        endpoints: vec![],
+        seq: 1,
+        sig: [0u8; 64],
+        tags: Vec::new(),
+    };
+    remote_rec.set_device_name("remote-box").unwrap();
+    let rec_body = yip_membership::record::record_signing_body(&remote_rec);
+    remote_rec.sig = remote_sk.sign(&rec_body).to_bytes();
+
+    let mut roots = RootSet {
+        version: 1,
+        roots: vec![],
+        ca_sig: [0u8; 64],
+    };
+    let roots_body = yip_membership::cert::rootset_signing_body(&roots);
+    roots.ca_sig = ca.sign(&roots_body).to_bytes();
+
+    let mut membership = crate::membership::Membership::new(
+        vec![ca_pub],
+        net,
+        local_cert,
+        local_sk.to_bytes(),
+        roots,
+        vec![],
+    );
+    assert!(membership.ingest_record(remote_rec, 100));
+
+    let peer_cfg = PeerConfig::new(remote.public, None);
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[peer_cfg],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    // Non-/32 route must NOT become peer's host IPv4 (kills prefix == 32 -> != 32).
+    let mut allowed = HashMap::new();
+    allowed.insert(
+        remote.public,
+        vec![(std::net::Ipv4Addr::new(10, 88, 0, 0), 24)],
+    );
+    pm.set_peer_allowed_ips(allowed);
+    // Local IPv4 must apply ONLY to local_node_id, never to remote peers (kills 2246 ==/&&).
+    pm.set_local_ipv4(Some((std::net::Ipv4Addr::new(10, 77, 0, 1), 24)));
+    // Unpinned cert with no gossip own_device_name uses local_device_name fallback (kills 2251 &&).
+    pm.set_naming_config(Some("local-box".into()), "yip".into(), "internal".into());
+
+    let nt = pm.name_table();
+    let local_entry = nt.by_node(&node_id(&local.public)).unwrap();
+    assert_eq!(local_entry.name, "local-box");
+    assert_eq!(
+        local_entry.ipv4,
+        Some(std::net::Ipv4Addr::new(10, 77, 0, 1))
+    );
+
+    let remote_entry = nt.by_node(&node_id(&remote.public)).unwrap();
+    assert_eq!(remote_entry.name, "remote-box");
+    assert_eq!(remote_entry.ipv4, None);
 }

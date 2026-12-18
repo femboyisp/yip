@@ -2375,9 +2375,6 @@ impl PeerManager {
             let mut out = Vec::new();
             let target_bucket = OBF_MTU_BUDGET;
             for peer_idx in 0..self.peers.len() {
-                if !matches!(self.peers[peer_idx].state, PeerSessionState::Established(_)) {
-                    continue;
-                }
                 let relay = self.peers[peer_idx].relay;
                 let peer_ep = self.peers[peer_idx].endpoint;
                 let bytes = {
@@ -5026,9 +5023,7 @@ impl PeerManager {
                 };
                 self.peers[i].state = new_state;
             }
-            if !self.pending_control_egress.is_empty() {
-                self.tick_egress.append(&mut self.pending_control_egress);
-            }
+            self.tick_egress.append(&mut self.pending_control_egress);
             return if self.tick_egress.is_empty() {
                 None
             } else {

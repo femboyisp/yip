@@ -1812,7 +1812,20 @@ mod tests {
 
         // Initial discovery (unknown peer) is accepted without consuming burst tokens.
         let r0 = build_signed_record_with_name(cert.clone(), vec![], 1, Some("n0"), &sk.to_bytes());
-        assert!(m.ingest_record_rate_limited(r0, 500, 1_000));
+        assert!(m.ingest_record_rate_limited(r0.clone(), 500, 1_000));
+
+        // Duplicate same-seq records must NOT consume burst tokens (kills > -> >= mutant).
+        for _ in 0..4 {
+            assert!(!m.ingest_record_rate_limited(r0.clone(), 500, 1_000));
+        }
+
+        // RenameError::source exposes inner NameError, and monotonic_ms advances past 1ms.
+        assert!(std::error::Error::source(&RenameError::InvalidName(
+            yip_membership::NameError::Empty
+        ))
+        .is_some());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(m.monotonic_ms() >= 2, "monotonic_ms did not advance");
 
         // Burst of 3 immediate seq bumps succeeds.
         for seq in 2..=4 {
