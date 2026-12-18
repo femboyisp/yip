@@ -22,7 +22,7 @@ die()  {
 # ── defaults ────────────────────────────────────────────────────────────────
 REGION_A="${AWS_REGION_A:-us-east-1}"
 REGION_B="${AWS_REGION_B:-us-west-2}"
-INSTANCE_TYPE="${AWS_INSTANCE_TYPE:-t3.small}"
+INSTANCE_TYPE="${AWS_INSTANCE_TYPE:-c7i.2xlarge}"
 SSH_USER="${SSH_USER:-root}"
 AMI_A="${AWS_AMI_A:-}"
 AMI_B="${AWS_AMI_B:-}"
@@ -41,10 +41,10 @@ Spin up two ephemeral EC2 instances across two AWS regions for WAN benchmarks.
 Options:
   --region-a <region>       AWS Region for Host A (default: \${AWS_REGION_A:-us-east-1})
   --region-b <region>       AWS Region for Host B (default: \${AWS_REGION_B:-us-west-2})
-  --instance-type <type>    EC2 instance type (default: \${AWS_INSTANCE_TYPE:-t3.small})
+  --instance-type <type>    EC2 instance type (default: \${AWS_INSTANCE_TYPE:-c7i.2xlarge})
   --ssh-user <user>         SSH username (default: \${SSH_USER:-root})
-  --ami-a <ami-id>          Override AMI ID for Region A (auto-detects Debian 12 if unset)
-  --ami-b <ami-id>          Override AMI ID for Region B (auto-detects Debian 12 if unset)
+  --ami-a <ami-id>          Override AMI ID for Region A (auto-detects Ubuntu 24.04 if unset)
+  --ami-b <ami-id>          Override AMI ID for Region B (auto-detects Ubuntu 24.04 if unset)
   --key-file <path>         Path to write temporary private key (default: id_ed25519_wan)
   --session-file <path>     Path for session JSON (default: results/.aws-session.json)
   --env-file <path>         Path to write output env (default: wan.env)
@@ -227,64 +227,15 @@ fi
 
 # ── AMI resolution ──────────────────────────────────────────────────────────
 resolve_ami() {
-    local region="$1"
-    local arch="x86_64"
-    local deb_arch="amd64"
-    if [[ "$INSTANCE_TYPE" =~ ^(t4g|c7g|m7g|r7g|c6g|m6g|r6g) ]]; then
-        arch="arm64"
-        deb_arch="arm64"
-    fi
-
-    log "resolving Debian 12 AMI in $region ($arch)..."
-    local ami=""
-    local err_msg=""
-    local query_out
-
-    # 1. Official Debian Cloud Team account (136693071363): debian-12-<arch>-<timestamp>-<build>
-    query_out=$(aws ec2 describe-images \
-        --region "$region" \
-        --owners 136693071363 \
-        --filters "Name=name,Values=debian-12-${deb_arch}-*,debian-12-minimal-${deb_arch}-*,debian-12-${arch}-*" "Name=state,Values=available" "Name=architecture,Values=${arch}" \
-        --query 'sort_by(Images, &CreationDate)[-1].ImageId' \
-        --output text 2>&1 || true)
-    query_out="$(echo "$query_out" | tr -d '[:space:]')"
-    if [[ "$query_out" =~ ^ami-[0-9a-zA-Z]+$ ]]; then
-        ami="$query_out"
-    else
-        err_msg="$query_out"
-        # 2. Wider name search from official Debian owner
-        query_out=$(aws ec2 describe-images \
-            --region "$region" \
-            --owners 136693071363 \
-            --filters "Name=name,Values=*debian-12*${deb_arch}*,*debian-12*${arch}*" "Name=state,Values=available" \
-            --query 'sort_by(Images, &CreationDate)[-1].ImageId' \
-            --output text 2>&1 || true)
-        query_out="$(echo "$query_out" | tr -d '[:space:]')"
-        if [[ "$query_out" =~ ^ami-[0-9a-zA-Z]+$ ]]; then
-            ami="$query_out"
-        fi
-    fi
-
-    # 3. Fallback: Marketplace / Amazon published Debian images
-    if [[ -z "$ami" ]]; then
-        query_out=$(aws ec2 describe-images \
-            --region "$region" \
-            --owners aws-marketplace amazon \
-            --filters "Name=name,Values=*debian-12*${deb_arch}*,*debian-12*${arch}*" "Name=state,Values=available" "Name=architecture,Values=${arch}" \
-            --query 'sort_by(Images, &CreationDate)[-1].ImageId' \
-            --output text 2>&1 || true)
-        query_out="$(echo "$query_out" | tr -d '[:space:]')"
-        if [[ "$query_out" =~ ^ami-[0-9a-zA-Z]+$ ]]; then
-            ami="$query_out"
-        fi
-    fi
-
-    if [[ -z "$ami" ]]; then
-        if [[ -n "$err_msg" && "$err_msg" != "None" && "$err_msg" != "null" ]]; then
-            warn "AWS query diagnostic: $err_msg"
-        fi
-        die "could not resolve Debian 12 AMI in $region"
-    fi
+    # Ubuntu 24.04 LTS, Canonical's (owner 099720109477) newest image in the region. setup-contenders.sh and the CI benchmarks target Ubuntu.
+    local region="$1" arch="amd64"
+    [[ "$INSTANCE_TYPE" =~ ^(t4g|c7g|c8g|m7g|r7g|c6g|m6g|r6g) ]] && arch="arm64"
+    log "resolving Ubuntu 24.04 ($arch) AMI in $region..."
+    local ami
+    ami="$(aws ec2 describe-images --region "$region" --owners 099720109477 \
+        --filters "Name=name,Values=ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-$arch-server-*" "Name=state,Values=available" \
+        --query 'sort_by(Images, &CreationDate)[-1].ImageId' --output text 2>/dev/null | tr -d '[:space:]')"
+    [[ "$ami" =~ ^ami-[0-9a-zA-Z]+$ ]] || die "could not resolve the Ubuntu 24.04 AMI in $region"
     echo "$ami"
 }
 
@@ -396,6 +347,7 @@ EOF
         --instance-type "$INSTANCE_TYPE" \
         --key-name "$KEY_NAME" \
         --security-group-ids "$SG_A" \
+        --block-device-mappings "DeviceName=/dev/sda1,Ebs={VolumeSize=40,VolumeType=gp3,DeleteOnTermination=true}" \
         --user-data "file://$USER_DATA_FILE" \
         --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$TAG},{Key=Project,Value=yip-wan-bench},{Key=Role,Value=host-a}]" \
         --query 'Instances[0].InstanceId' --output text)
@@ -408,6 +360,7 @@ EOF
         --instance-type "$INSTANCE_TYPE" \
         --key-name "$KEY_NAME" \
         --security-group-ids "$SG_B" \
+        --block-device-mappings "DeviceName=/dev/sda1,Ebs={VolumeSize=40,VolumeType=gp3,DeleteOnTermination=true}" \
         --user-data "file://$USER_DATA_FILE" \
         --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$TAG},{Key=Project,Value=yip-wan-bench},{Key=Role,Value=host-b}]" \
         --query 'Instances[0].InstanceId' --output text)
@@ -430,16 +383,13 @@ EOF
     [[ -n "$IP_B" && "$IP_B" != "None" ]] || die "failed to obtain public IP for instance $INST_B"
     write_session
 
-    # Authorize cross-region peering ports between instances
-    log "authorizing cross-region peering ingress (UDP 5000, 51833..51835, TCP/UDP 5201)..."
-    for port in 5000 51833 51834 51835 5201; do
-        aws ec2 authorize-security-group-ingress --region "$REGION_A" --group-id "$SG_A" --protocol udp --port "$port" --cidr "$IP_B/32" >/dev/null
-        aws ec2 authorize-security-group-ingress --region "$REGION_B" --group-id "$SG_B" --protocol udp --port "$port" --cidr "$IP_A/32" >/dev/null
-    done
-    aws ec2 authorize-security-group-ingress --region "$REGION_A" --group-id "$SG_A" --protocol tcp --port 5201 --cidr "$IP_B/32" >/dev/null
-    aws ec2 authorize-security-group-ingress --region "$REGION_B" --group-id "$SG_B" --protocol tcp --port 5201 --cidr "$IP_A/32" >/dev/null
-    aws ec2 authorize-security-group-ingress --region "$REGION_A" --group-id "$SG_A" --protocol icmp --port -1 --cidr "$IP_B/32" >/dev/null 2>&1 || true
-    aws ec2 authorize-security-group-ingress --region "$REGION_B" --group-id "$SG_B" --protocol icmp --port -1 --cidr "$IP_A/32" >/dev/null 2>&1 || true
+    # Every contender uses its own ports (and coordinators on A), so allow all
+    # traffic between the two hosts' public IPs, and nothing else beyond SSH.
+    log "authorizing all traffic between the two hosts..."
+    aws ec2 authorize-security-group-ingress --region "$REGION_A" --group-id "$SG_A" \
+        --ip-permissions "IpProtocol=-1,IpRanges=[{CidrIp=$IP_B/32,Description=peer}]" >/dev/null
+    aws ec2 authorize-security-group-ingress --region "$REGION_B" --group-id "$SG_B" \
+        --ip-permissions "IpProtocol=-1,IpRanges=[{CidrIp=$IP_A/32,Description=peer}]" >/dev/null
 fi
 
 # ── session metadata emission ───────────────────────────────────────────────
@@ -479,7 +429,7 @@ if [[ "$SKIP_SSH_WAIT" != "1" && "$DRY_RUN" != "1" ]]; then
             fi
             # If root SSH is not open yet, check if admin SSH is up and bootstrap root access
             if [[ "$SSH_USER" == "root" ]]; then
-                if ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new -i "$KEY_FILE" "admin@$host" \
+                if ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new -i "$KEY_FILE" "ubuntu@$host" \
                     "sudo mkdir -p /root/.ssh && sudo cp -f ~/.ssh/authorized_keys /root/.ssh/authorized_keys && sudo chmod 600 /root/.ssh/authorized_keys && sudo sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* 2>/dev/null; sudo systemctl reload ssh 2>/dev/null || sudo service ssh restart 2>/dev/null || true" >/dev/null 2>&1; then
                     if ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new -i "$KEY_FILE" "root@$host" "true" >/dev/null 2>&1; then
                         return 0

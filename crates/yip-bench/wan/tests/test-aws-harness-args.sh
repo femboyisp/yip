@@ -105,7 +105,7 @@ assert_success "Dry-run created private key" test -f "$DRY_KEY"
 # Check default contents
 assert_success "Default Region A is us-east-1 in session" grep -q '"region": "us-east-1"' "$DRY_SESSION"
 assert_success "Default Region B is us-west-2 in session" grep -q '"region": "us-west-2"' "$DRY_SESSION"
-assert_success "Default Instance Type is t3.small in session" grep -q '"instance_type": "t3.small"' "$DRY_SESSION"
+assert_success "Default Instance Type is c7i.2xlarge in session" grep -q '"instance_type": "c7i.2xlarge"' "$DRY_SESSION"
 assert_success "Default SSH user is root in session" grep -q '"ssh_user": "root"' "$DRY_SESSION"
 
 assert_success "Default SSH user is root in wan.env" grep -q 'SSH_USER=root' "$DRY_ENV"
@@ -237,7 +237,7 @@ assert_success "Recorded ec2 describe-images call" grep -q "ec2 describe-images"
 assert_success "Recorded ec2 import-key-pair call" grep -q "ec2 import-key-pair" "$MOCK_LOG"
 assert_success "Recorded ec2 create-security-group call" grep -q "ec2 create-security-group" "$MOCK_LOG"
 assert_success "Recorded ec2 authorize-security-group-ingress call" grep -q "ec2 authorize-security-group-ingress" "$MOCK_LOG"
-assert_success "Recorded ec2 authorize-security-group-ingress for UDP port 5000" grep -E "authorize-security-group-ingress.*--port 5000" "$MOCK_LOG"
+assert_success "Recorded ec2 authorize-security-group-ingress allowing all traffic from the peer" grep -E "authorize-security-group-ingress.*IpProtocol=-1" "$MOCK_LOG"
 assert_success "Recorded ec2 run-instances call" grep -q "ec2 run-instances" "$MOCK_LOG"
 assert_success "Recorded ec2 wait instance-running call" grep -q "ec2 wait instance-running" "$MOCK_LOG"
 
