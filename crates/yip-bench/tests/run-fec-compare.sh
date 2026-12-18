@@ -21,6 +21,9 @@
 # Usage: run-fec-compare.sh [<path-to-yipd>]
 set -euo pipefail
 
+# shellcheck source=./warmup-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/warmup-lib.sh"
+
 # ── binary ────────────────────────────────────────────────────────────────────
 if [ $# -ge 1 ] && [ -n "${1:-}" ]; then
     YIPD="$1"
@@ -223,9 +226,7 @@ ip netns exec "$NS_YB" ip link set "$TUN_DEV" up
 sleep 0.5
 
 echo "[yip] baseline connectivity check"
-ip netns exec "$NS_YB" ping -c 3 -W 5 "$TUN_YA_IP" >/dev/null || {
-    echo "[error] yip baseline ping failed"; cat "$LOG_A" "$LOG_B" || true; exit 1
-}
+warm_tunnel "yip" "$NS_YB" "$TUN_YA_IP" "$LOG_A" "$LOG_B" || exit 1
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Sweep

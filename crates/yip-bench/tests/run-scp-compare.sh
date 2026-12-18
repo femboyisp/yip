@@ -113,6 +113,10 @@ for CONTENDER in $CONTENDERS; do
 
     if ! start_contender "$CONTENDER_CANONICAL"; then
         echo "[$CONTENDER_CANONICAL] startup skipped or failed"
+        if [ "$CONTENDER_CANONICAL" = "yip" ]; then
+            BENCH_FAILED=true
+            echo "[error] yip failed to start" >&2
+        fi
         stop_contender "$CONTENDER_CANONICAL" 2>/dev/null || true
         continue
     fi
@@ -266,7 +270,7 @@ fi
 echo "[done] scp benchmark sweep complete"
 
 if [ "$BENCH_FAILED" = true ]; then
-    echo "[fail] scp benchmark sweep failed: yip transfer failed or payload integrity mismatch detected" >&2
+    echo "[fail] scp benchmark sweep failed: yip failed to start, its transfer failed, or payload integrity mismatch detected" >&2
     exit 1
 fi
 

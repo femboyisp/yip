@@ -13,6 +13,9 @@
 # below the injected netem loss.
 set -euo pipefail
 
+# shellcheck source=./warmup-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/warmup-lib.sh"
+
 # If a binary path is provided use it; otherwise build yipd (release) and use it.
 if [ $# -ge 1 ] && [ -n "${1:-}" ]; then
     YIPD="$1"
@@ -180,13 +183,8 @@ ip netns exec "$NS_B" ip link show "$TUN_DEV" | grep -q "UP" || \
 sleep 0.5
 
 # ── 7. baseline connectivity check ───────────────────────────────────────────
-echo "[check] baseline connectivity (3 pings, no netem)"
-ip netns exec "$NS_B" ping -c 3 -W 5 "$TUN_A_IP" || {
-    echo "[error] baseline ping failed — aborting sweep"
-    echo "=== yipA log ===" && cat "$LOG_A" || true
-    echo "=== yipB log ===" && cat "$LOG_B" || true
-    exit 1
-}
+echo "[check] baseline connectivity (no netem)"
+warm_tunnel "yip" "$NS_B" "$TUN_A_IP" "$LOG_A" "$LOG_B" || exit 1
 
 # ── 8. netem loss sweep ───────────────────────────────────────────────────────
 LOSS_RATES="0 1 3 5 10"

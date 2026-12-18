@@ -483,6 +483,7 @@ for LOSS in $LOSS_RATES; do
            [ "$Y_UDP_MBPS" = "0.0" ] || [ "$Y_UDP_MBPS" = "N/A" ] || \
            [ "$Y6_UDP_MBPS" = "0.0" ] || [ "$Y6_UDP_MBPS" = "N/A" ]; then
             echo "[error] yip throughput failure detected at loss=${LOSS}% (v4_tcp=$Y_TCP v6_tcp=$Y6_TCP v4_udp=$Y_UDP_MBPS v6_udp=$Y6_UDP_MBPS)"
+            cat "$LOG_A" "$LOG_B" >&2 || true
             YIP_FAILED=true
         fi
         if [ "${ASSERT_THRESHOLDS:-false}" = true ] && [ "$LOSS" -eq 0 ]; then

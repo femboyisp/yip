@@ -23,6 +23,9 @@
 #                          every 200 ms, the iperf3 output and both yipd logs here
 set -euo pipefail
 
+# shellcheck source=./warmup-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/warmup-lib.sh"
+
 YIPD="${1:?usage: run-high-rtt.sh <path-to-yipd>}"
 RTTS="${RTTS:-100 200 300}"
 LOSSES="${LOSSES:-0 1 5 10}"
@@ -139,11 +142,8 @@ start_tunnel() {
     sleep 1
     tunnel_t0=$(date +%s)
     tunnel_bad=0
-    if ! in_b ping -c 5 -i 0.2 -W 4 10.9.0.1 >/dev/null; then
-        echo "[error] tunnel did not come up"
-        cat "$WORK/a.log" "$WORK/b.log"
-        exit 1
-    fi
+    # RTTS may name a round trip longer than the default one-second wait.
+    WARMUP_WAIT=4 warm_tunnel "yip rtt=${rtt}ms" "$NS_B" 10.9.0.1 "$WORK/a.log" "$WORK/b.log" || exit 1
 }
 
 stop_tunnel() {

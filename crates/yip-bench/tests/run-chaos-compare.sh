@@ -423,6 +423,13 @@ for CONTENDER in $CONTENDERS; do
             samples=(); retxs=()
             for _ in $(seq 1 "$REPEATS"); do
                 read -r m r <<< "$(measure_iperf "$SRV_NS" "$SRV_IP" "$CLI_NS" "$N")"
+                # measure_iperf's "no result after three attempts".
+                if [ "$CONTENDER_CANONICAL" = "yip" ] && [ "$m $r" = "0.0 100.0" ]; then
+                    echo "[error] [yip] [$PROFILE] iperf3 -P $N gave no result" >&2
+                    cat "$LOG_A" "$LOG_B" >&2 || true
+                    BENCH_FAILED=true; FAIL_REASONS+=("yip/$PROFILE: iperf3 -P $N gave no result")
+                    m="N/A"; r="N/A"
+                fi
                 samples+=("$m"); retxs+=("$r")
             done
             run_end

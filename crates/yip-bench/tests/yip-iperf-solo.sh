@@ -6,6 +6,9 @@
 # Usage: yip-iperf-solo.sh <path-to-yipd> [loss%]
 set -euo pipefail
 
+# shellcheck source=./warmup-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/warmup-lib.sh"
+
 YIPD="${1:?usage: yip-iperf-solo.sh <yipd> [loss%]}"
 LOSS="${2:-0}"
 
@@ -97,7 +100,8 @@ ip netns exec "$NS_B" ip link set "$TUN_DEV" up
 sleep 0.5
 
 echo "[ping]"
-ip netns exec "$NS_B" ping -c 5 -i 0.2 -W 2 "$TUN_A_IP" | tail -2
+warm_tunnel "yip loss=${LOSS}%" "$NS_B" "$TUN_A_IP" "$TMP/a.log" "$TMP/b.log" || exit 1
+ip netns exec "$NS_B" ping -c 5 -i 0.2 -W 2 "$TUN_A_IP" | tail -2 || { echo "[err] ping failed"; cat "$TMP/a.log" "$TMP/b.log"; exit 1; }
 
 echo "[iperf3] server in $NS_A, client in $NS_B, 10s"
 ip netns exec "$NS_A" iperf3 -s -1 -B "$TUN_A_IP" >"$TMP/srv.log" 2>&1 &
