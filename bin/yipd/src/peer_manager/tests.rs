@@ -1265,6 +1265,7 @@ fn on_tun_single_known_peer_still_resolves_a_different_dst() {
     // its pubkey + endpoint (via the signed `RootSet`, which
     // `PeerManager::new` auto-admits).
     let roots = RootSet {
+        pq_keys: Default::default(),
         roots: vec![(root.public, root_ep)],
         version: 1,
         ca_sig: [0u8; 64],

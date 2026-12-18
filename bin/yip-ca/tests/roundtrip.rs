@@ -183,6 +183,41 @@ fn rootset_issued_by_yip_ca_verifies_in_yip_membership() {
 }
 
 #[test]
+fn sign_roots_carries_an_optional_ml_kem_key_per_root() {
+    // #513: a third column gives a root's ML-KEM key, signed into the set, so
+    // a member can make its first (post-quantum) handshake to that root.
+    let key = genkey();
+    let root1_pk = "44".repeat(32);
+    let root2_pk = "55".repeat(32);
+    let pq = "ab".repeat(1184);
+    let roots_file =
+        std::env::temp_dir().join(format!("yip-ca-roots-pq-{}.txt", std::process::id()));
+    std::fs::write(
+        &roots_file,
+        format!("{root1_pk} 192.0.2.1:8080 {pq}\n{root2_pk} [2001:db8::1]:9090\n"),
+    )
+    .expect("write roots file");
+    let out = run(&[
+        "sign-roots",
+        "--roots",
+        roots_file.to_str().unwrap(),
+        "--version",
+        "8",
+        "--ca-private",
+        &key.ca_private,
+    ]);
+    let _ = std::fs::remove_file(&roots_file);
+
+    let rootset = RootSet::decode(&hex_decode(out.trim())).expect("emitted rootset decodes");
+    let r1: [u8; 32] = hex_decode(&root1_pk).try_into().unwrap();
+    let r2: [u8; 32] = hex_decode(&root2_pk).try_into().unwrap();
+    assert_eq!(rootset.pq_key(&r1), Some(&hex_decode(&pq)[..]));
+    assert_eq!(rootset.pq_key(&r2), None);
+    let ca_pub: [u8; 32] = hex_decode(&key.ca_public).try_into().unwrap();
+    assert!(rootset.verify_rootset(&[ca_pub]));
+}
+
+#[test]
 fn genkey_piped_into_sign_cert_works() {
     // Run yip-ca genkey and capture its two-line output
     let genkey_output = run(&["genkey"]);
