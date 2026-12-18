@@ -330,6 +330,10 @@ pub fn run(config: Config) -> io::Result<()> {
         (Some(cert), Some(roots), Some(sign_priv), Some(network_id))
             if !config.ca_public.is_empty() =>
         {
+            let own_nid = yip_membership::node_id(&config.local_public);
+            let resolved_name = config
+                .resolve_local_device_name(Some(cert), &own_nid)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             Some(crate::membership::Membership::with_device_name(
                 config.ca_public.clone(),
                 network_id,
@@ -337,7 +341,7 @@ pub fn run(config: Config) -> io::Result<()> {
                 sign_priv,
                 roots.clone(),
                 vec![config.listen],
-                config.device_name.clone(),
+                Some(resolved_name),
             ))
         }
         _ => None,
@@ -641,8 +645,13 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
         .node_ipv4
         .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
     manager.set_local_ipv4(local_ipv4);
+    let own_nid = yip_membership::node_id(&config.local_public);
+    let resolved_name = config
+        .resolve_local_device_name(config.cert.as_ref(), &own_nid)
+        .ok()
+        .or_else(|| config.device_name.clone());
     manager.set_naming_config(
-        config.device_name.clone(),
+        resolved_name,
         config
             .network_name
             .clone()

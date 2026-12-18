@@ -713,6 +713,10 @@ fn create_peer_manager(
         (Some(cert), Some(roots), Some(sign_priv), Some(network_id))
             if !config.ca_public.is_empty() =>
         {
+            let own_nid = yip_membership::node_id(&config.local_public);
+            let resolved_name = config
+                .resolve_local_device_name(Some(cert), &own_nid)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             Some(crate::membership::Membership::with_device_name(
                 config.ca_public.clone(),
                 network_id,
@@ -720,7 +724,7 @@ fn create_peer_manager(
                 sign_priv,
                 roots.clone(),
                 vec![config.listen],
-                config.device_name.clone(),
+                Some(resolved_name),
             ))
         }
         _ => None,
