@@ -120,45 +120,45 @@ impl Record {
         pos += 8;
 
         let remaining = buf.len() - pos;
-        let tags = if remaining == 64 {
-            Vec::new()
-        } else if remaining > 64 {
-            let ext_ver = *buf.get(pos)?;
-            pos += 1;
-            if ext_ver != RECORD_EXT_VERSION_2 {
-                return None;
-            }
-            let tag_count = u16::from_be_bytes(buf.get(pos..pos + 2)?.try_into().ok()?);
-            pos += 2;
-            let tag_count = usize::from(tag_count);
-            if tag_count == 0 || tag_count > MAX_RECORD_TAGS {
-                return None;
-            }
-            let mut tags = Vec::with_capacity(tag_count);
-            let mut prev_tag: Option<u8> = None;
-            for _ in 0..tag_count {
-                let tag = *buf.get(pos)?;
+        let tags = match remaining.cmp(&64) {
+            std::cmp::Ordering::Equal => Vec::new(),
+            std::cmp::Ordering::Greater => {
+                let ext_ver = *buf.get(pos)?;
                 pos += 1;
-                if let Some(prev) = prev_tag {
-                    if tag <= prev {
-                        return None;
-                    }
-                }
-                prev_tag = Some(tag);
-
-                let len = u16::from_be_bytes(buf.get(pos..pos + 2)?.try_into().ok()?);
-                pos += 2;
-                let len = usize::from(len);
-                if len > MAX_RECORD_TAG_LEN {
+                if ext_ver != RECORD_EXT_VERSION_2 {
                     return None;
                 }
-                let val = buf.get(pos..pos + len)?.to_vec();
-                pos += len;
-                tags.push((tag, val));
+                let tag_count = u16::from_be_bytes(buf.get(pos..pos + 2)?.try_into().ok()?);
+                pos += 2;
+                let tag_count = usize::from(tag_count);
+                if tag_count == 0 || tag_count > MAX_RECORD_TAGS {
+                    return None;
+                }
+                let mut tags = Vec::with_capacity(tag_count);
+                let mut prev_tag: Option<u8> = None;
+                for _ in 0..tag_count {
+                    let tag = *buf.get(pos)?;
+                    pos += 1;
+                    if let Some(prev) = prev_tag {
+                        if tag <= prev {
+                            return None;
+                        }
+                    }
+                    prev_tag = Some(tag);
+
+                    let len = u16::from_be_bytes(buf.get(pos..pos + 2)?.try_into().ok()?);
+                    pos += 2;
+                    let len = usize::from(len);
+                    if len > MAX_RECORD_TAG_LEN {
+                        return None;
+                    }
+                    let val = buf.get(pos..pos + len)?.to_vec();
+                    pos += len;
+                    tags.push((tag, val));
+                }
+                tags
             }
-            tags
-        } else {
-            return None;
+            std::cmp::Ordering::Less => return None,
         };
 
         let sig: [u8; 64] = buf.get(pos..pos + 64)?.try_into().ok()?;
@@ -266,13 +266,30 @@ impl Record {
     }
 
     fn verify_member_signature(&self) -> Result<(), CertError> {
-        if self.tags.len() > usize::from(u16::MAX)
-            || self
-                .tags
-                .iter()
-                .any(|(_, val)| val.len() > usize::from(u16::MAX))
-        {
+        if self.tags.len() > MAX_RECORD_TAGS {
             return Err(CertError::MalformedTag);
+        }
+        let mut prev_tag: Option<u8> = None;
+        for (tag, val) in &self.tags {
+            if val.len() > MAX_RECORD_TAG_LEN {
+                return Err(CertError::MalformedTag);
+            }
+            if let Some(prev) = prev_tag {
+                if *tag <= prev {
+                    return Err(CertError::MalformedTag);
+                }
+            }
+            prev_tag = Some(*tag);
+
+            if *tag == REC_TAG_DEVICE_NAME {
+                let Ok(s) = std::str::from_utf8(val) else {
+                    return Err(CertError::MalformedTag);
+                };
+                match validate_label(s) {
+                    Ok(norm) if norm == s => {}
+                    _ => return Err(CertError::MalformedTag),
+                }
+            }
         }
 
         let vk = VerifyingKey::from_bytes(&self.cert.member_sign_pubkey)
@@ -283,34 +300,6 @@ impl Record {
 
         if self.node_id != node_id(&self.cert.member_pubkey) {
             return Err(CertError::WrongMember);
-        }
-
-        if !self.tags.is_empty() {
-            if self.tags.len() > MAX_RECORD_TAGS {
-                return Err(CertError::MalformedTag);
-            }
-            let mut prev_tag: Option<u8> = None;
-            for (tag, val) in &self.tags {
-                if val.len() > MAX_RECORD_TAG_LEN {
-                    return Err(CertError::MalformedTag);
-                }
-                if let Some(prev) = prev_tag {
-                    if *tag <= prev {
-                        return Err(CertError::MalformedTag);
-                    }
-                }
-                prev_tag = Some(*tag);
-
-                if *tag == REC_TAG_DEVICE_NAME {
-                    let Ok(s) = std::str::from_utf8(val) else {
-                        return Err(CertError::MalformedTag);
-                    };
-                    match validate_label(s) {
-                        Ok(norm) if norm == s => {}
-                        _ => return Err(CertError::MalformedTag),
-                    }
-                }
-            }
         }
 
         if let (Some(pinned), Some(claimed)) = (self.cert.device_name(), self.device_name()) {
