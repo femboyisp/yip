@@ -27,13 +27,12 @@
 #    branch), and `latest = counter` is a no-op since counter already equals
 #    latest. Both branches produce the identical final (latest, bitmap) state.
 #
-# 3. `replace < with <= in keystream` (yip-wire/src/lib.rs ~line 63)
+# 3. `replace < with <= in keystream` (yip-wire/src/lib.rs ~line 63 and
+#    yip-obf/src/lib.rs ~line 117)
 #    The extra loop iteration produced by `<=` appends an 8-byte SipHash
 #    block that is immediately discarded by the unconditional `truncate(n)`
-#    below the loop.  The returned slice is identical in both cases.
-#    (yip-obf/src/lib.rs has a structurally identical `keystream` with the
-#    same equivalent `<`/`<=` mutant; that crate isn't in the mutants package
-#    list, so it's moot in practice, but the same proof applies there too.)
+#    below the loop.  The returned slice is identical in both cases, so the
+#    exclusion intentionally covers both `yip-wire` and `yip-obf`.
 #
 # 4. `replace | with ^ in parse_ip` (yip-transport/src/classify.rs ~line 112)
 #    `tc = (byte0 & 0x0F) << 4 | (byte1 >> 4)`. The left operand only ever has

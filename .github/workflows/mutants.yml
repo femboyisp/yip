@@ -5,6 +5,8 @@ on:
     paths:
       - 'crates/**'
       - 'bin/**'
+      - '.github/workflows/mutants.yml'
+      - '.cargo/mutants.toml'
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
@@ -19,6 +21,12 @@ concurrency:
 jobs:
   mutants:
     runs-on: ubuntu-24.04
+    env:
+      # Single source of truth consumed by both the workspace completeness guard
+      # and the diff-scoped PR mutation test (#482).
+      MUTATED_PACKAGES: >-
+        yip-wire yip-transport yip-crypto yip-obf yip-membership
+        yip-rendezvous yipd yip-io yip-ctrl yip-ca yip-proto
     strategy:
       fail-fast: false
       matrix:
@@ -64,6 +72,43 @@ jobs:
       # query and out/err writers, and is unit-tested in main.rs: see
       # `client_subcommand` and `cert_renew`, and "Tests are part of the
       # change" in CONTRIBUTING.md (#437).
+      - name: Verify every workspace crate is accounted for (#482)
+        if: matrix.shard == 0
+        run: |
+          set -euo pipefail
+          read -r -a MUTATED <<< "$MUTATED_PACKAGES"
+          # Crates intentionally excluded from mutation testing:
+          # - yip-bench: benchmark scripts/harness, not production logic
+          # - yip-device: kernel TUN/TAP ioctl wrapper (needs root/CAP_NET_ADMIN)
+          # - yip-mesh: umbrella re-export facade crate
+          # - yip-rendezvous-bin: thin CLI wrapper around yip-rendezvous
+          # - yip-utls: BoringSSL FFI / TLS fingerprint parrot wrapper
+          # - yip-verify: formal verification (Loom/Kani) harness crate
+          EXCLUDED=(
+            yip-bench
+            yip-device
+            yip-mesh
+            yip-rendezvous-bin
+            yip-utls
+            yip-verify
+          )
+          overlap="$(comm -12 <(printf '%s\n' "${MUTATED[@]}" | sort) <(printf '%s\n' "${EXCLUDED[@]}" | sort))"
+          if [ -n "$overlap" ]; then
+            echo "::error::Crate(s) listed in both MUTATED_PACKAGES and EXCLUDED: $overlap"
+            exit 1
+          fi
+          known="$(printf '%s\n' "${MUTATED[@]}" "${EXCLUDED[@]}" | sort -u)"
+          workspace="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name' | sort -u)"
+          missing="$(comm -23 <(printf '%s\n' "$workspace") <(printf '%s\n' "$known"))"
+          stale="$(comm -13 <(printf '%s\n' "$workspace") <(printf '%s\n' "$known"))"
+          if [ -n "$missing" ]; then
+            echo "::error::Workspace crate(s) missing from mutants.yml MUTATED_PACKAGES or EXCLUDED list: $missing"
+            exit 1
+          fi
+          if [ -n "$stale" ]; then
+            echo "::error::Stale crate(s) in mutants.yml not present in workspace: $stale"
+            exit 1
+          fi
       - name: Diff-scoped mutation test on PR
         if: github.event_name == 'pull_request'
         run: |
@@ -79,18 +124,17 @@ jobs:
           # A mutant that allocates without bound fails its test instead of
           # taking the runner down with it, faster than --timeout can.
           ulimit -v 8000000
+          pkg_args=()
+          for p in $MUTATED_PACKAGES; do
+            pkg_args+=(--package "$p")
+          done
           cargo mutants --caught --unviable \
             --test-tool=nextest \
-            --package yip-wire \
-            --package yip-transport \
-            --package yip-crypto \
-            --package yip-obf \
-            --package yip-membership \
-            --package yip-rendezvous \
-            --package yipd \
-            --package yip-io \
+            "${pkg_args[@]}" \
             --shard ${{ matrix.shard }}/8 \
             --in-diff pr.diff --in-place --timeout 240
+      # Full nightly run covers the core subset until missed-mutant backlogs for
+      # yip-io, yip-ctrl, yip-ca, and yip-proto are measured and cleared (#482).
       - name: Mutation test (logic & control crates)
         if: github.event_name != 'pull_request' && matrix.shard == 0
         run: >
