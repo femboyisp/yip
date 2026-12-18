@@ -170,6 +170,20 @@ pub enum NameSource {
     Fallback,
 }
 
+impl NameSource {
+    /// Canonical snake_case string identifier for wire/CLI reporting.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::LocalAlias => "local_alias",
+            Self::CaPinned => "ca_pinned",
+            Self::ControllerCert => "controller_cert",
+            Self::GossipHint => "gossip_hint",
+            Self::ControllerName => "controller_name",
+            Self::Fallback => "fallback",
+        }
+    }
+}
+
 /// Candidate name claim for a mesh node prior to deduplication and collision resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NameClaim {

@@ -564,12 +564,29 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out, "      --json              Output raw JSON")?;
             writeln!(out, "  -h, --help              Print help")?;
         }
+        "rename" => {
+            writeln!(out, "Usage: yipctl rename <LABEL> [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Rename this node's local device DNS label (requires admin role)."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
+        }
         _ => {
             writeln!(out, "Usage: yipctl <COMMAND> [OPTIONS]")?;
             writeln!(out)?;
             writeln!(out, "Commands:")?;
             writeln!(out, "  status    Display daemon status and summary")?;
             writeln!(out, "  peers     List connected peers and statistics")?;
+            writeln!(out, "  rename    Rename this node's local device DNS label")?;
             writeln!(
                 out,
                 "  config    Inspect active running daemon configuration"
@@ -1336,6 +1353,15 @@ fn client_subcommand(
             let custom_path = positional.first().map(|s| s.as_str());
             control::reload(&mut ask, custom_path, json, out, err)
         }
+        "rename" => {
+            let label = positional.first().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "usage: yipctl rename <label> [--control <socket>] [--json]",
+                )
+            })?;
+            control::rename(&mut ask, label, json, out)
+        }
         "config" => control::show_config(&mut ask, json, out),
         _ => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1727,6 +1753,7 @@ fn run() -> std::io::Result<()> {
             Some("crypto") => return run_client_subcommand("crypto", args),
             Some("xdp") => return run_client_subcommand("xdp", args),
             Some("reload") => return run_client_subcommand("reload", args),
+            Some("rename") => return run_client_subcommand("rename", args),
             Some("config") => return run_client_subcommand("config", args),
             Some("genkey") | Some("--genkey") => return genkey(&mut out),
             Some(name @ ("addr" | "--addr")) => return print_addr(name, args.next(), &mut out),
@@ -1762,6 +1789,7 @@ fn run() -> std::io::Result<()> {
         Some("crypto") => run_client_subcommand("crypto", args),
         Some("xdp") => run_client_subcommand("xdp", args),
         Some("reload") => run_client_subcommand("reload", args),
+        Some("rename") => run_client_subcommand("rename", args),
         Some("config") => run_client_subcommand("config", args),
         Some("--version") | Some("-V") => print_version(&mut out),
         Some("--help") | Some("-h") => write_daemon_usage(&mut out),
@@ -2827,6 +2855,7 @@ mod tests {
             ),
             ("xdp", "Usage: yipctl xdp <status|set> [OPTIONS]"),
             ("reload", "Usage: yipctl reload [CONFIG_FILE] [OPTIONS]"),
+            ("rename", "Usage: yipctl rename <LABEL> [OPTIONS]"),
             ("config", "Usage: yipctl config [get] [OPTIONS]"),
             ("cert", "Usage: yipctl <COMMAND> [OPTIONS]"),
             ("", "Usage: yipctl <COMMAND> [OPTIONS]"),
@@ -2837,7 +2866,7 @@ mod tests {
         }
         let mut full = Vec::new();
         write_cli_usage("", &mut full).unwrap();
-        assert_eq!(String::from_utf8(full).unwrap().lines().count(), 25);
+        assert_eq!(String::from_utf8(full).unwrap().lines().count(), 26);
         let mut out = Vec::new();
         write_daemon_usage(&mut out).unwrap();
         let text = String::from_utf8(out).unwrap();

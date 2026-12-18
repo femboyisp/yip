@@ -97,6 +97,7 @@ impl PeerManager {
             None => return DispatchOut::None,
         };
         self.reconcile_v4_owners();
+        self.rebuild_name_table();
         if replies.is_empty() {
             return DispatchOut::None;
         }
@@ -189,6 +190,7 @@ impl PeerManager {
             None => return DispatchOut::None,
         };
         self.reconcile_v4_owners();
+        self.rebuild_name_table();
         if replies.is_empty() {
             return DispatchOut::None;
         }
