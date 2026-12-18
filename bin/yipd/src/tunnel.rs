@@ -348,14 +348,17 @@ pub fn run(mut config: Config) -> io::Result<()> {
         (Some(cert), Some(roots), Some(sign_priv), Some(network_id))
             if !config.ca_public.is_empty() =>
         {
-            Some(crate::membership::Membership::new(
+            let mut m = crate::membership::Membership::new(
                 config.ca_public.clone(),
                 network_id,
                 cert.clone(),
                 sign_priv,
                 roots.clone(),
                 crate::membership::own_endpoints(config.listen, cert, &config.advertise),
-            ))
+            );
+            // `advertise=` overrides any address learned from peers (#527).
+            m.set_endpoints_fixed(!config.advertise.is_empty());
+            Some(m)
         }
         _ => None,
     };

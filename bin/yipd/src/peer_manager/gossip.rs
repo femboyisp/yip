@@ -290,6 +290,8 @@ impl PeerManager {
             }
         }
 
+        self.tick_reflexive(have_established, now_ms);
+
         // Bootstrap: with no Established peer yet, initiate a handshake to a
         // root (always-admit) so a session — and gossip — can seed. One at a
         // time; a root already Handshaking/Established is not re-probed.
@@ -310,6 +312,149 @@ impl PeerManager {
                 }
             }
         }
+    }
+}
+
+/// Spacing of `tick_reflexive`'s expiry sweep.
+const REFLEXIVE_SWEEP_MS: u64 = 5_000;
+
+/// Spacing of the root dials `tick_reflexive` makes to learn our address.
+pub(super) const LEARN_DIAL_MS: u64 = 30_000;
+
+impl PeerManager {
+    /// Count `observed`, the address authenticated peer `idx` reports seeing
+    /// us at in its direct handshake response, and publish what the peers
+    /// now agree on (#527). Shard 0 only: it alone handshakes and gossips.
+    /// `None` (an older peer, or no membership) contributes nothing.
+    pub(super) fn learn_reflexive(
+        &mut self,
+        idx: usize,
+        observed: Option<SocketAddr>,
+        now_ms: u64,
+    ) {
+        let Some(ep) = observed else {
+            return;
+        };
+        if self.membership.is_none() || self.shard_id != 0 {
+            return;
+        }
+        let pubkey = self.peers[idx].pubkey;
+        self.reflexive.observe(pubkey, ep, now_ms);
+        self.publish_reflexive();
+    }
+
+    /// Re-sign our record when the agreed address changed (#527); the next
+    /// digest gossips it.
+    pub(super) fn publish_reflexive(&mut self) {
+        let Some(agreed) = self.reflexive.update() else {
+            return;
+        };
+        let Some(m) = self.membership.as_mut() else {
+            return;
+        };
+        if m.set_learned_endpoints(&agreed).is_none() {
+            return;
+        }
+        if agreed.is_empty() {
+            eprintln!("yipd: peers no longer agree on this node's public address; unpublished it");
+        } else {
+            let list: Vec<String> = agreed.iter().map(ToString::to_string).collect();
+            eprintln!(
+                "yipd: publishing learned public address {} to the mesh",
+                list.join(", ")
+            );
+        }
+    }
+
+    /// Expire reports from peers no longer in session with us, and, while
+    /// this node publishes no address another member can dial and its peers
+    /// agree on none, open a session with a root that has not reported yet
+    /// so one more can (#527): without a rendezvous server a node behind NAT
+    /// talks to one root only, which alone cannot make an address agreed,
+    /// and a root whose report disagrees must not stop it asking another.
+    pub(super) fn tick_reflexive(&mut self, have_established: bool, now_ms: u64) {
+        if self.shard_id != 0 {
+            return;
+        }
+        if self.reflexive.observers() > 0
+            && now_ms.saturating_sub(self.reflexive_swept_ms) >= REFLEXIVE_SWEEP_MS
+        {
+            self.reflexive_swept_ms = now_ms;
+            let live: std::collections::HashSet<[u8; 32]> = self
+                .peers
+                .iter()
+                .filter(|p| matches!(p.state, PeerSessionState::Established(_)) && !p.relay)
+                .map(|p| p.pubkey)
+                .collect();
+            self.reflexive.expire(now_ms, |pk| live.contains(pk));
+            self.publish_reflexive();
+        }
+        let wants = have_established
+            && self.reflexive.agreed().is_empty()
+            && self
+                .membership
+                .as_ref()
+                .is_some_and(|m| !m.publishes_endpoints());
+        if !wants
+            || self
+                .learn_dial_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) < LEARN_DIAL_MS)
+        {
+            return;
+        }
+        let roots: Vec<([u8; 32], SocketAddr)> = self
+            .membership
+            .as_ref()
+            .map(|m| m.roots().to_vec())
+            .unwrap_or_default();
+        for (pk, addr) in roots {
+            let Some(i) = self.index_of_pubkey(&pk) else {
+                continue;
+            };
+            if matches!(self.peers[i].state, PeerSessionState::Idle)
+                && !self.peers[i].relay
+                && !self.reflexive.has_report(&pk)
+            {
+                self.learn_dial_ms = Some(now_ms);
+                if let Some(dgs) = self.begin_handshake(i, addr, false, now_ms) {
+                    self.tick_egress.extend(dgs);
+                }
+                return;
+            }
+        }
+    }
+
+    /// A discovered member admitted before it published an endpoint has
+    /// none; once its record carries some (a learned NAT address, #527),
+    /// dial those. Only for an `Idle` peer with no endpoint: a live or
+    /// configured endpoint is never replaced from the directory.
+    pub(super) fn refresh_member_endpoints(&mut self, idx: usize) {
+        if self.peers[idx].endpoint.is_some()
+            || !matches!(self.peers[idx].state, PeerSessionState::Idle)
+        {
+            return;
+        }
+        let pubkey = self.peers[idx].pubkey;
+        let Some(mut eps) = self
+            .membership
+            .as_ref()
+            .and_then(|m| m.record_for(&pubkey))
+            .map(|r| r.endpoints.clone())
+        else {
+            return;
+        };
+        eps.retain(|ep| !ep.ip().is_unspecified() && ep.port() != 0);
+        if eps.is_empty() {
+            return;
+        }
+        crate::membership::dial_order(&mut eps);
+        for ep in &eps {
+            self.peers[idx].path.on_direct_addr(*ep);
+        }
+        if eps.len() > 1 {
+            self.dial_candidates.insert(pubkey, eps.clone());
+        }
+        self.set_endpoint(idx, Some(eps[0]));
     }
 }
 

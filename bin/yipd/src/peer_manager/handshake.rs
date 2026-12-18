@@ -235,6 +235,10 @@ impl PeerManager {
         }
         self.peers[idx].state = PeerSessionState::Idle;
         self.peers[idx].path.reset(now_ms);
+        // Its report of our address goes with the session (#527).
+        let pubkey = self.peers[idx].pubkey;
+        self.reflexive.forget(&pubkey);
+        self.publish_reflexive();
         self.peers[idx].admitted_cert_not_after = None;
         self.peer_stats_dirty = true;
         if self.num_shards > 1 && self.shard_id == 0 {
@@ -259,12 +263,15 @@ impl PeerManager {
         dg: &[u8],
         now_ms: u64,
     ) -> DispatchOut<'_> {
-        // Present our cert in msg2 (2c); empty when membership is None.
-        let resp_payload = self
+        // Present our cert in msg2 (2c); empty when membership is None. With
+        // it, tell the initiator the address its Init came from (#527): this
+        // Init arrived directly, so `src` is its public (NAT) address.
+        let cert = self
             .membership
             .as_ref()
             .map(Membership::own_cert_bytes)
             .unwrap_or_default();
+        let resp_payload = crate::handshake::frame_resp_payload(&cert, Some(src));
         let (established, resp_pkt, remote_static, initiator_payload) =
             match HandshakeState::start_responder_with_kem(
                 &self.local_priv,
@@ -508,8 +515,10 @@ impl PeerManager {
 
         match handshaking.hs.read_response(dg) {
             Ok((established, responder_payload)) => {
+                let (responder_payload, observed) =
+                    crate::handshake::parse_resp_payload(&responder_payload);
                 if !self.is_root(self.peers[idx].pubkey)
-                    && !self.responder_cert_ok(&responder_payload, self.peers[idx].pubkey)
+                    && !self.responder_cert_ok(responder_payload, self.peers[idx].pubkey)
                 {
                     // Responder failed to prove membership: do not establish.
                     // State was already reverted to `Idle`; `pending_tun` stays
@@ -538,13 +547,16 @@ impl PeerManager {
                 }
                 self.by_tag.insert(dp.conn_tag(), idx);
                 self.peers[idx].session_obf_key = sess_obf;
-                let decoded_resp_cert = Cert::decode(&responder_payload);
+                let decoded_resp_cert = Cert::decode(responder_payload);
                 self.peers[idx].admitted_cert_not_after =
                     decoded_resp_cert.as_ref().map(|c| c.not_after);
                 if let Some(ref cert) = decoded_resp_cert {
                     self.route_table_v4
                         .set_cert_routes_from_cert(self.peers[idx].pubkey, cert);
                 }
+                // The responder is authenticated (Noise IK) and admitted:
+                // count its report of our address (#527).
+                self.learn_reflexive(idx, observed, now_ms);
                 // `src` == this peer's `endpoint` (matched above). Commit the
                 // path stage we completed over (Direct or Punched); a relayed
                 // resp is handled by `relayed_handshake_resp` instead.

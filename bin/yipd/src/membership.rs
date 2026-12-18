@@ -114,7 +114,6 @@ pub fn own_endpoints_from(
     own_v4: Option<std::net::Ipv4Addr>,
     own_routes_v4: &[(std::net::Ipv4Addr, u8)],
 ) -> Vec<SocketAddr> {
-    use std::net::IpAddr;
     let port = listen.port();
     if port == 0 {
         return Vec::new();
@@ -125,27 +124,9 @@ pub fn own_endpoints_from(
     let v4_only = listen.is_ipv4();
     let mut out: Vec<SocketAddr> = Vec::new();
     for ip in host_addrs {
-        let usable = match ip {
-            IpAddr::V4(a) => {
-                !a.is_loopback()
-                    && !a.is_link_local()
-                    && !a.is_multicast()
-                    && !a.is_unspecified()
-                    && !a.is_broadcast()
-                    && !is_local(IpAddr::V4(*a))
-                    && Some(*a) != own_v4
-                    && !own_routes_v4.iter().any(|&(net, len)| v4_in(*a, net, len))
-            }
-            IpAddr::V6(a) => {
-                !v4_only
-                    && !a.is_loopback()
-                    && !a.is_unicast_link_local()
-                    && !a.is_multicast()
-                    && !a.is_unspecified()
-                    && !is_local(IpAddr::V6(*a))
-                    && *a != own_v6
-            }
-        };
+        let usable = (ip.is_ipv4() || !v4_only)
+            && not_own(*ip, own_v6, own_v4, own_routes_v4)
+            && publishable_ip(*ip);
         let ep = SocketAddr::new(*ip, port);
         if usable && !out.contains(&ep) {
             out.push(ep);
@@ -154,6 +135,48 @@ pub fn own_endpoints_from(
     dial_order(&mut out);
     out.truncate(MAX_OWN_ENDPOINTS);
     out
+}
+
+/// An address a member may be told to dial: not loopback, link-local,
+/// multicast, unspecified, broadcast or private ([`is_local`]). An
+/// IPv4-mapped IPv6 address is judged as the IPv4 address it carries.
+pub fn publishable_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip.to_canonical() {
+        IpAddr::V4(a) => {
+            !a.is_loopback()
+                && !a.is_link_local()
+                && !a.is_multicast()
+                && !a.is_unspecified()
+                && !a.is_broadcast()
+                && !is_local(IpAddr::V4(a))
+        }
+        IpAddr::V6(a) => {
+            !a.is_loopback()
+                && !a.is_unicast_link_local()
+                && !a.is_multicast()
+                && !a.is_unspecified()
+                && !is_local(IpAddr::V6(a))
+        }
+    }
+}
+
+/// Whether `ip` is none of this node's own mesh addresses (`own_v6`,
+/// `own_v4`, which live on the tunnel device) and lies in no subnet it routes
+/// into the mesh (`own_routes_v4`): a peer routing that subnet through its
+/// tunnel would send the outer packets into the tunnel.
+fn not_own(
+    ip: std::net::IpAddr,
+    own_v6: Ipv6Addr,
+    own_v4: Option<std::net::Ipv4Addr>,
+    own_routes_v4: &[(std::net::Ipv4Addr, u8)],
+) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(a) => {
+            Some(a) != own_v4 && !own_routes_v4.iter().any(|&(net, len)| v4_in(a, net, len))
+        }
+        std::net::IpAddr::V6(a) => a != own_v6,
+    }
 }
 
 fn v4_in(a: std::net::Ipv4Addr, net: std::net::Ipv4Addr, len: u8) -> bool {
@@ -256,6 +279,12 @@ pub struct Membership {
     /// registration `Record`s from this without depending on directory
     /// churn.
     own_endpoints: Vec<SocketAddr>,
+    /// The endpoints this node was started with (`own_endpoints` at
+    /// construction): `advertise=`, or the listen/interface addresses.
+    base_endpoints: Vec<SocketAddr>,
+    /// `advertise=` is set: publish `base_endpoints` only, never a learned
+    /// address (#527).
+    endpoints_fixed: bool,
     /// This node's record-signing private key, kept so `sign_registration`
     /// (#37 Task 4) can mint fresh, freshly-`seq`'d registration `Record`s
     /// on demand without re-deriving/re-plumbing the key from the caller.
@@ -349,7 +378,9 @@ impl Membership {
             roots,
             own_node_id,
             own_cert: own_cert_stored,
+            base_endpoints: own_endpoints_stored.clone(),
             own_endpoints: own_endpoints_stored,
+            endpoints_fixed: false,
             sign_priv: own_sign_priv,
             last_digest_ms: None,
             digest_ms: GOSSIP_INTERVAL_MS,
@@ -416,6 +447,75 @@ impl Membership {
         );
         self.insert_record(rec.clone());
         rec
+    }
+
+    /// The endpoints come from `advertise=`: learned addresses are never
+    /// published (#527).
+    pub fn set_endpoints_fixed(&mut self, fixed: bool) {
+        self.endpoints_fixed = fixed;
+    }
+
+    /// Whether this node publishes an endpoint another member can dial from
+    /// anywhere: one set by `advertise=`, or a public one. A node without one
+    /// is worth learning its address for (#527).
+    pub fn publishes_endpoints(&self) -> bool {
+        self.endpoints_fixed
+            || self
+                .own_endpoints
+                .iter()
+                .any(|ep| ep.port() != 0 && publishable_ip(ep.ip()))
+    }
+
+    /// Publish `learned`, this node's public addresses as its peers agree on
+    /// them ([`crate::reflexive`]), next to the endpoints it started with
+    /// (#527). A learned address is dropped unless it is publishable
+    /// ([`publishable_ip`]), and it is never one of this node's own mesh
+    /// addresses or inside a subnet it routes into the mesh. Nothing changes
+    /// with `advertise=` set ([`set_endpoints_fixed`](Self::set_endpoints_fixed)).
+    ///
+    /// When the published list changes, the own record is re-signed under
+    /// the next `seq` and returned; the next gossip digest carries it to the
+    /// other members. `None` when nothing changed.
+    pub fn set_learned_endpoints(&mut self, learned: &[SocketAddr]) -> Option<Record> {
+        if self.endpoints_fixed {
+            return None;
+        }
+        let own_v6 = node_addr(&self.own_cert.member_pubkey);
+        let own_v4 = self.own_cert.node_ipv4().map(|(a, _)| a);
+        let routes = self.own_cert.advertised_routes_v4();
+        let mut learned: Vec<SocketAddr> = learned
+            .iter()
+            .map(|ep| SocketAddr::new(ep.ip().to_canonical(), ep.port()))
+            .filter(|ep| {
+                ep.port() != 0
+                    && publishable_ip(ep.ip())
+                    && not_own(ep.ip(), own_v6, own_v4, &routes)
+                    && !self.base_endpoints.contains(ep)
+            })
+            .collect();
+        learned.dedup();
+        learned.truncate(MAX_OWN_ENDPOINTS);
+        let room = MAX_OWN_ENDPOINTS - learned.len();
+        let mut eps: Vec<SocketAddr> = self.base_endpoints.iter().copied().take(room).collect();
+        eps.extend(learned);
+        dial_order(&mut eps);
+        if eps == self.own_endpoints {
+            return None;
+        }
+        self.own_endpoints = eps;
+        let next_seq = self
+            .directory
+            .get(&self.own_node_id)
+            .map(|r| r.seq.saturating_add(1))
+            .unwrap_or(INITIAL_SEQ);
+        let rec = build_signed_record(
+            self.own_cert.clone(),
+            self.own_endpoints.clone(),
+            next_seq,
+            &self.sign_priv,
+        );
+        self.insert_record(rec.clone());
+        Some(rec)
     }
 
     /// Mint a fresh, self-signed registration `Record` at `seq` (the
@@ -814,6 +914,135 @@ mod tests {
             own_ep,
         );
         (m, own_nid)
+    }
+
+    /// A member behind NAT: wildcard listen, nothing of its own to publish.
+    fn natted_membership(ca: &SigningKey, net: [u8; 16], routes: &[(Ipv4Addr4, u8)]) -> Membership {
+        let sk = SigningKey::from_bytes(&[41u8; 32]);
+        let mut cert = make_cert(
+            ca,
+            [40u8; 32],
+            sk.verifying_key().to_bytes(),
+            net,
+            0,
+            1_000_000,
+        );
+        cert.set_node_ipv4(Ipv4Addr4::new(10, 99, 0, 40), 24);
+        cert.set_advertised_routes_v4(routes);
+        cert.ca_sig = ca.sign(&cert_signing_body(&cert)).to_bytes();
+        Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            net,
+            cert,
+            sk.to_bytes(),
+            empty_roots(),
+            Vec::new(),
+        )
+    }
+
+    type Ipv4Addr4 = std::net::Ipv4Addr;
+
+    fn own_record(m: &Membership) -> Record {
+        m.record_for(&m.own_cert().member_pubkey).unwrap().clone()
+    }
+
+    #[test]
+    fn a_learned_address_is_published_in_a_re_signed_record() {
+        // #527: the agreed NAT address joins the signed record, under a
+        // higher seq so the digest carries it to every member.
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let mut m = natted_membership(&ca, net, &[]);
+        assert!(own_record(&m).endpoints.is_empty());
+        assert!(!m.publishes_endpoints());
+        let seq0 = own_record(&m).seq;
+        let nat: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let rec = m.set_learned_endpoints(&[nat]).expect("changed: re-signed");
+        assert_eq!(rec.endpoints, vec![nat]);
+        assert_eq!(rec.seq, seq0 + 1);
+        assert_eq!(own_record(&m), rec, "the directory holds the new record");
+        assert!(m.verify_record(&rec, 500), "validly signed");
+        assert!(m.publishes_endpoints());
+        assert_eq!(m.sign_registration(9).endpoints, vec![nat]);
+        // Unchanged: no re-sign.
+        assert!(m.set_learned_endpoints(&[nat]).is_none());
+        assert_eq!(own_record(&m).seq, seq0 + 1);
+        // The NAT rebinds: re-signed again with the new address only.
+        let moved: SocketAddr = "198.51.100.10:2000".parse().unwrap();
+        let rec = m.set_learned_endpoints(&[moved]).unwrap();
+        assert_eq!((rec.endpoints, rec.seq), (vec![moved], seq0 + 2));
+        // Agreement lost: unpublished.
+        let rec = m.set_learned_endpoints(&[]).unwrap();
+        assert!(rec.endpoints.is_empty());
+        assert_eq!(rec.seq, seq0 + 3);
+        assert!(!m.publishes_endpoints());
+    }
+
+    #[test]
+    fn advertise_overrides_learned_addresses() {
+        let ca = ca_key(1);
+        let (mut m, _) = fresh_membership(&ca, [7u8; 16], 10);
+        m.set_endpoints_fixed(true);
+        let before = own_record(&m);
+        let nat: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        assert!(m.set_learned_endpoints(&[nat]).is_none());
+        assert_eq!(own_record(&m), before);
+        assert!(m.publishes_endpoints());
+    }
+
+    #[test]
+    fn learned_addresses_follow_the_interface_ones() {
+        let ca = ca_key(1);
+        let (mut m, _) = fresh_membership(&ca, [7u8; 16], 10);
+        let nat: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let own: SocketAddr = "10.0.0.1:51820".parse().unwrap();
+        // A private listen address is dialled after the public one.
+        assert_eq!(
+            m.set_learned_endpoints(&[nat]).unwrap().endpoints,
+            vec![nat, own]
+        );
+        // A learned address equal to the private listen address is refused.
+        let (mut m, _) = fresh_membership(&ca, [7u8; 16], 10);
+        assert!(
+            m.set_learned_endpoints(&[own]).is_none(),
+            "private, refused"
+        );
+    }
+
+    #[test]
+    fn a_learned_address_that_is_private_or_our_own_is_never_published() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let mut m = natted_membership(&ca, net, &[(Ipv4Addr4::new(203, 0, 113, 0), 24)]);
+        for bad in [
+            "10.0.0.5:443",
+            "192.168.0.1:443",
+            "100.64.1.1:443",
+            "[fd00::1]:443",
+            "127.0.0.1:443",
+            "[fe80::1]:443",
+            "0.0.0.0:443",
+            "198.51.100.10:0",
+            "10.99.0.40:443",
+            "203.0.113.9:443",
+        ] {
+            let ep: SocketAddr = bad.parse().unwrap();
+            assert!(m.set_learned_endpoints(&[ep]).is_none(), "{bad}");
+        }
+        let own_v6 = SocketAddr::new(node_addr(&[40u8; 32]).into(), 443);
+        assert!(m.set_learned_endpoints(&[own_v6]).is_none(), "own mesh v6");
+        assert!(own_record(&m).endpoints.is_empty());
+    }
+
+    #[test]
+    fn learned_addresses_are_capped() {
+        let ca = ca_key(1);
+        let mut m = natted_membership(&ca, [7u8; 16], &[]);
+        let many: Vec<SocketAddr> = (1..=20u8)
+            .map(|i| SocketAddr::from(([198, 51, 100, i], 443)))
+            .collect();
+        let rec = m.set_learned_endpoints(&many).unwrap();
+        assert_eq!(rec.endpoints, many[..MAX_OWN_ENDPOINTS]);
     }
 
     #[test]

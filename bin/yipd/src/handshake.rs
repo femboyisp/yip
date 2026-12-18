@@ -440,6 +440,62 @@ pub fn parse_init_payload(payload: &[u8]) -> Option<([u8; TAI64N_LEN], &[u8])> {
     Some((ts, &payload[TAI64N_LEN..]))
 }
 
+/// Field tag in a msg2 payload: the source address the responder saw the
+/// initiator's `HandshakeInit` come from (#527).
+pub const RESP_FIELD_OBSERVED_ADDR: u8 = 1;
+
+/// Build the msg2 Noise payload: the responder's membership cert, then,
+/// when the Init came straight from the initiator, the address it came from
+/// as a field (`tag || len || family || ip || port`, 9 or 21 bytes).
+///
+/// The field rides inside the encrypted, authenticated msg2, so nothing new
+/// shows on the wire, and only msg2 changes: msg1, its `init_ephemeral`
+/// offset and the KEM inference from its length stay as they were. Without
+/// a cert (membership off) the payload stays empty, as in 2a/2b: only a mesh
+/// member has a record to publish the address in.
+pub fn frame_resp_payload(cert: &[u8], observed: Option<SocketAddr>) -> Vec<u8> {
+    if cert.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(cert.len() + 21);
+    out.extend_from_slice(cert);
+    if let Some(ep) = observed {
+        let ep = SocketAddr::new(ep.ip().to_canonical(), ep.port());
+        let mut field = Vec::with_capacity(19);
+        yip_membership::cert::put_addr(&mut field, &ep);
+        out.push(RESP_FIELD_OBSERVED_ADDR);
+        out.push(u8::try_from(field.len()).expect("an address is 7 or 19 bytes"));
+        out.extend_from_slice(&field);
+    }
+    out
+}
+
+/// Split a msg2 payload into `(cert, observed address)`. A payload that does
+/// not start with a whole cert is returned whole as the cert, with no
+/// address: an older responder's or an empty one, which the cert check then
+/// judges as before. Fields after the cert are read in turn; an unknown tag
+/// is skipped and a malformed field ends the reading.
+pub fn parse_resp_payload(payload: &[u8]) -> (&[u8], Option<SocketAddr>) {
+    let Some((_, used)) = yip_membership::Cert::decode_prefix(payload) else {
+        return (payload, None);
+    };
+    let (cert, mut rest) = payload.split_at(used);
+    let mut observed = None;
+    while let [tag, len, tail @ ..] = rest {
+        let Some(value) = tail.get(..usize::from(*len)) else {
+            break;
+        };
+        if *tag == RESP_FIELD_OBSERVED_ADDR {
+            observed = match yip_membership::cert::take_addr(value) {
+                Some((ep, n)) if n == value.len() => Some(ep),
+                _ => None,
+            };
+        }
+        rest = &tail[value.len()..];
+    }
+    (cert, observed)
+}
+
 // ── step-functions (in-band handshakes) ────────────────────────────────────────
 
 /// A handshake in progress, driven step-by-step instead of blocking on a
@@ -821,6 +877,129 @@ mod tests {
     fn frame_init_payload_enforces_max_cert_len() {
         let oversized = vec![0x42; MAX_INIT_CERT_LEN + 1];
         let _ = frame_init_payload(&oversized);
+    }
+
+    fn sample_cert_bytes(pq: bool) -> Vec<u8> {
+        let mut cert = yip_membership::Cert {
+            version: 1,
+            member_pubkey: [1u8; 32],
+            member_sign_pubkey: [2u8; 32],
+            network_id: [3u8; 16],
+            not_before: 4,
+            not_after: 5,
+            tags: vec![],
+            ca_sig: [6u8; 64],
+        };
+        if pq {
+            cert.tags
+                .push((yip_membership::TAG_PQ_ENCAPS_KEY, vec![7u8; 1184]));
+        }
+        cert.set_node_ipv4(std::net::Ipv4Addr::new(10, 99, 0, 1), 24);
+        let mut out = Vec::new();
+        cert.encode(&mut out);
+        out
+    }
+
+    #[test]
+    fn resp_payload_carries_the_observed_address_after_the_cert() {
+        let cert = sample_cert_bytes(false);
+        for (ep, field_len) in [("198.51.100.10:443", 9), ("[2001:db8::10]:4433", 21)] {
+            let ep: SocketAddr = ep.parse().unwrap();
+            let framed = frame_resp_payload(&cert, Some(ep));
+            assert_eq!(framed.len(), cert.len() + field_len);
+            assert_eq!(parse_resp_payload(&framed), (&cert[..], Some(ep)));
+            assert!(
+                yip_membership::Cert::decode(parse_resp_payload(&framed).0).is_some(),
+                "the cert part still decodes on its own"
+            );
+        }
+        // A v4-mapped source is reported as IPv4.
+        let mapped: SocketAddr = "[::ffff:198.51.100.10]:443".parse().unwrap();
+        let framed = frame_resp_payload(&cert, Some(mapped));
+        assert_eq!(
+            parse_resp_payload(&framed).1,
+            Some("198.51.100.10:443".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn an_older_responders_payload_reports_nothing() {
+        // #527: a responder without the field sends only its cert, and an
+        // empty payload without membership: both contribute no address.
+        let cert = sample_cert_bytes(false);
+        assert_eq!(frame_resp_payload(&cert, None), cert);
+        assert_eq!(parse_resp_payload(&cert), (&cert[..], None));
+        assert_eq!(parse_resp_payload(&[]), (&[][..], None));
+        let ep: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        assert!(
+            frame_resp_payload(&[], Some(ep)).is_empty(),
+            "no cert, no field"
+        );
+        // Not a cert: returned whole for the cert check to refuse.
+        assert_eq!(parse_resp_payload(b"world"), (&b"world"[..], None));
+    }
+
+    #[test]
+    fn resp_fields_skip_unknown_tags_and_stop_at_malformed_ones() {
+        let cert = sample_cert_bytes(false);
+        let ep: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let field = frame_resp_payload(&cert, Some(ep))[cert.len()..].to_vec();
+        // An unknown field before the address is skipped.
+        let mut p = cert.clone();
+        p.extend_from_slice(&[9, 3, 0xaa, 0xbb, 0xcc]);
+        p.extend_from_slice(&field);
+        assert_eq!(parse_resp_payload(&p), (&cert[..], Some(ep)));
+        // A field running past the end ends the reading.
+        let mut p = cert.clone();
+        p.extend_from_slice(&[9, 30, 0xaa]);
+        p.extend_from_slice(&field);
+        assert_eq!(parse_resp_payload(&p), (&cert[..], None));
+        // An address field whose length does not match its address.
+        let mut p = cert.clone();
+        p.extend_from_slice(&[RESP_FIELD_OBSERVED_ADDR, 8]);
+        p.extend_from_slice(&field[2..]);
+        p.push(0);
+        assert_eq!(parse_resp_payload(&p), (&cert[..], None));
+        // A lone trailing byte is ignored.
+        let mut p = frame_resp_payload(&cert, Some(ep));
+        p.push(RESP_FIELD_OBSERVED_ADDR);
+        assert_eq!(parse_resp_payload(&p), (&cert[..], Some(ep)));
+    }
+
+    #[test]
+    fn the_observed_address_rides_inside_msg2_and_msg1_is_unchanged() {
+        // #527: only msg2 grows, by at most 21 bytes; msg1 (and with it the
+        // `init_ephemeral` offset and the KEM inference) is untouched.
+        let a = generate_keypair();
+        let b = generate_keypair();
+        let cert = sample_cert_bytes(true);
+        let ep: SocketAddr = "[2001:db8::10]:4433".parse().unwrap();
+        let init_payload = frame_init_payload(&cert);
+        // The daemon names its KEM (`start_responder_with_kem`): a PQ cert in
+        // msg1 is past what `start_responder`'s length inference allows for.
+        let kem = yip_crypto::PqKemAlgorithm::MlKem768;
+        let (ha, init_pkt) =
+            HandshakeState::start_initiator_with_kem(&a.private, &b.public, &init_payload, kem)
+                .unwrap();
+        let eph = init_ephemeral(&init_pkt).unwrap();
+        assert_eq!(eph, init_pkt[1..33]);
+        let (_b_est, plain_resp, _, got_init) =
+            HandshakeState::start_responder_with_kem(&b.private, &init_pkt, &cert, kem).unwrap();
+        assert_eq!(got_init, init_payload);
+        let (_b_est, resp_pkt, _, _) = HandshakeState::start_responder_with_kem(
+            &b.private,
+            &init_pkt,
+            &frame_resp_payload(&cert, Some(ep)),
+            kem,
+        )
+        .unwrap();
+        assert_eq!(resp_pkt.len(), plain_resp.len() + 21);
+        let (_a_est, payload) = ha.read_response(&resp_pkt).unwrap();
+        assert_eq!(parse_resp_payload(&payload), (&cert[..], Some(ep)));
+        // The address is not in the clear.
+        let mut field = Vec::new();
+        yip_membership::cert::put_addr(&mut field, &ep);
+        assert!(!resp_pkt.windows(field.len()).any(|w| w == field.as_slice()));
     }
 
     #[test]

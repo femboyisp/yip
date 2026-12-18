@@ -581,6 +581,13 @@ pub struct PeerManager {
     /// Every endpoint a discovered member advertised, in dial order (#515).
     /// A handshake that gets no reply moves to the next one on each retry.
     dial_candidates: HashMap<[u8; 32], Vec<SocketAddr>>,
+    /// Our own public address as authenticated peers report it in their
+    /// handshake responses (#527); shard 0 publishes what they agree on.
+    reflexive: crate::reflexive::ReflexiveTracker,
+    /// When `tick_gossip` last swept `reflexive` for expired reports.
+    reflexive_swept_ms: u64,
+    /// When `tick_gossip` last dialled a root to learn our address.
+    learn_dial_ms: Option<u64>,
     /// Roaming-trial budget window for obfuscated ingress from unknown
     /// sources (see `obf::ROAM_TRIAL_KEYS_PER_SEC`).
     roam_window_start_ms: u64,
@@ -909,6 +916,9 @@ impl PeerManager {
             last_tick_ms: 0,
             has_membership: membership.is_some(),
             dial_candidates: HashMap::new(),
+            reflexive: crate::reflexive::ReflexiveTracker::new(),
+            reflexive_swept_ms: 0,
+            learn_dial_ms: None,
             relays: RelaySet::new(
                 rendezvous
                     .map(|r| vec![(r.server_addr().to_string(), r)])
@@ -4405,6 +4415,7 @@ impl PeerManager {
             // Shard 0 owns all control plane negotiations.
             return;
         }
+        self.refresh_member_endpoints(idx);
         // With no rendezvous configured, behave exactly as 2a: probe the
         // configured endpoint if there is one (else the peer is unreachable and
         // the packet stays buffered). With a rendezvous configured, ask the
@@ -5409,3 +5420,6 @@ mod ctrl_tests;
 
 #[cfg(test)]
 mod relay_move_tests;
+
+#[cfg(test)]
+mod reflexive_tests;

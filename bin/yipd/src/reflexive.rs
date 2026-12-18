@@ -1,0 +1,350 @@
+//! A mesh member's own public (reflexive) address, learned from its peers
+//! (#527).
+//!
+//! In a handshake response a peer reports the source address it saw us at
+//! (inside the encrypted Noise payload, see
+//! [`crate::handshake::frame_resp_payload`]). Behind NAT that is the NAT's
+//! public address, which no interface on this host shows. One report is not
+//! trusted: a single peer could name any address and so redirect new members'
+//! traffic to it. An address is agreed only when [`AGREEMENT`] distinct
+//! authenticated peers report the same one, and only then does the node add
+//! it to its signed record.
+//!
+//! The tracker is pure: the caller passes each authenticated report, the
+//! clock and which peers still hold a session, and publishes what
+//! [`ReflexiveTracker::update`] returns.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+
+/// Distinct peers that must report the same address before it is published.
+pub const AGREEMENT: usize = 2;
+
+/// Most peers whose report is kept; past it, the oldest report is dropped.
+pub const MAX_OBSERVERS: usize = 64;
+
+/// How long a report outlives the session it came from.
+pub const STALE_MS: u64 = 10 * 60_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Observation {
+    addr: SocketAddr,
+    at_ms: u64,
+}
+
+/// Reports of our own address, one per peer, and the agreed result.
+#[derive(Debug, Default)]
+pub struct ReflexiveTracker {
+    obs: HashMap<[u8; 32], Observation>,
+    agreed: Vec<SocketAddr>,
+}
+
+impl ReflexiveTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record that `peer`, an authenticated session peer, saw us at `addr`.
+    /// Replaces that peer's earlier report. An address that is not
+    /// publishable ([`crate::membership::publishable_ip`]) is refused and the
+    /// peer's earlier report is kept. Returns whether the report was taken.
+    pub fn observe(&mut self, peer: [u8; 32], addr: SocketAddr, now_ms: u64) -> bool {
+        let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+        if addr.port() == 0 || !crate::membership::publishable_ip(addr.ip()) {
+            return false;
+        }
+        if !self.obs.contains_key(&peer) && self.obs.len() >= MAX_OBSERVERS {
+            if let Some(oldest) = self
+                .obs
+                .iter()
+                .min_by_key(|(_, o)| o.at_ms)
+                .map(|(p, _)| *p)
+            {
+                self.obs.remove(&oldest);
+            }
+        }
+        self.obs.insert(
+            peer,
+            Observation {
+                addr,
+                at_ms: now_ms,
+            },
+        );
+        true
+    }
+
+    /// Drop `peer`'s report (its session ended).
+    pub fn forget(&mut self, peer: &[u8; 32]) {
+        self.obs.remove(peer);
+    }
+
+    /// Keep the reports of peers that still hold a session (`live`), and
+    /// drop the others once they are older than [`STALE_MS`].
+    pub fn expire(&mut self, now_ms: u64, live: impl Fn(&[u8; 32]) -> bool) {
+        self.obs.retain(|peer, o| {
+            if live(peer) {
+                o.at_ms = o.at_ms.max(now_ms);
+                true
+            } else {
+                now_ms.saturating_sub(o.at_ms) <= STALE_MS
+            }
+        });
+    }
+
+    /// Peers whose report is held.
+    pub fn observers(&self) -> usize {
+        self.obs.len()
+    }
+
+    /// Whether `peer`'s report is held.
+    pub fn has_report(&self, peer: &[u8; 32]) -> bool {
+        self.obs.contains_key(peer)
+    }
+
+    /// The agreed addresses: per address family, the one the most peers
+    /// report, if at least [`AGREEMENT`] do. A tie keeps the address agreed
+    /// before, else the one reported most recently.
+    pub fn agreed(&self) -> &[SocketAddr] {
+        &self.agreed
+    }
+
+    /// Recompute [`agreed`](Self::agreed); `Some` with the new list when it
+    /// changed.
+    pub fn update(&mut self) -> Option<Vec<SocketAddr>> {
+        // Per address: distinct peers reporting it, and the latest report.
+        let mut tally: HashMap<SocketAddr, (usize, u64)> = HashMap::new();
+        for o in self.obs.values() {
+            let e = tally.entry(o.addr).or_insert((0, 0));
+            e.0 += 1;
+            e.1 = e.1.max(o.at_ms);
+        }
+        let mut next = Vec::with_capacity(2);
+        for v4 in [true, false] {
+            let best = tally
+                .iter()
+                .filter(|(addr, (n, _))| addr.is_ipv4() == v4 && *n >= AGREEMENT)
+                .max_by_key(|(addr, (n, at))| (*n, self.agreed.contains(addr), *at, **addr));
+            if let Some((addr, _)) = best {
+                next.push(*addr);
+            }
+        }
+        if next == self.agreed {
+            return None;
+        }
+        self.agreed.clone_from(&next);
+        Some(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(n: u8) -> [u8; 32] {
+        [n; 32]
+    }
+
+    fn a(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    const NAT: &str = "198.51.100.10:443";
+    const LIE: &str = "203.0.113.66:443";
+
+    #[test]
+    fn one_peer_is_not_enough() {
+        let mut t = ReflexiveTracker::new();
+        assert!(t.observe(peer(1), a(NAT), 0));
+        assert_eq!(t.update(), None);
+        assert!(t.agreed().is_empty());
+    }
+
+    #[test]
+    fn two_distinct_peers_agree() {
+        let mut t = ReflexiveTracker::new();
+        t.observe(peer(1), a(NAT), 0);
+        t.observe(peer(2), a(NAT), 5);
+        assert_eq!(t.update(), Some(vec![a(NAT)]));
+        assert_eq!(t.agreed(), [a(NAT)]);
+        assert_eq!(t.update(), None, "no change, nothing to re-sign");
+    }
+
+    #[test]
+    fn the_same_peer_reporting_twice_counts_once() {
+        let mut t = ReflexiveTracker::new();
+        t.observe(peer(1), a(NAT), 0);
+        t.observe(peer(1), a(NAT), 1);
+        assert_eq!(t.observers(), 1);
+        assert_eq!(t.update(), None);
+    }
+
+    #[test]
+    fn a_single_lying_peer_cannot_redirect() {
+        let mut t = ReflexiveTracker::new();
+        t.observe(peer(1), a(NAT), 0);
+        t.observe(peer(2), a(NAT), 0);
+        t.update();
+        t.observe(peer(3), a(LIE), 10);
+        assert_eq!(t.update(), None);
+        assert_eq!(t.agreed(), [a(NAT)]);
+        // Alone, the liar never gets its address agreed either.
+        let mut t = ReflexiveTracker::new();
+        t.observe(peer(3), a(LIE), 0);
+        t.observe(peer(1), a(NAT), 0);
+        assert_eq!(t.update(), None);
+    }
+
+    #[test]
+    fn a_newer_report_replaces_the_peers_old_one() {
+        let mut t = ReflexiveTracker::new();
+        t.observe(peer(1), a(NAT), 0);
+        t.observe(peer(2), a(NAT), 0);
+        t.update();
+        // The NAT rebinds: both peers see the new address on their next
+        // handshake.
+        let moved = "198.51.100.10:2000";
+        t.observe(peer(1), a(moved), 100);
+        assert_eq!(t.update(), Some(vec![]), "1 vs 1: nothing agreed");
+        t.observe(peer(2), a(moved), 200);
+        assert_eq!(t.update(), Some(vec![a(moved)]));
+        assert_eq!(t.observers(), 2);
+    }
+
+    #[test]
+    fn a_tie_keeps_the_agreed_address_else_the_latest() {
+        let mut t = ReflexiveTracker::new();
+        let other = "198.51.100.20:443";
+        t.observe(peer(1), a(NAT), 0);
+        t.observe(peer(2), a(NAT), 0);
+        t.update();
+        t.observe(peer(3), a(other), 50);
+        t.observe(peer(4), a(other), 60);
+        assert_eq!(t.update(), None, "2 vs 2 keeps the agreed one");
+        assert_eq!(t.agreed(), [a(NAT)]);
+        // From scratch, the latest report breaks the tie.
+        let mut t = ReflexiveTracker::new();
+        t.observe(peer(1), a(NAT), 0);
+        t.observe(peer(2), a(NAT), 10);
+        t.observe(peer(3), a(other), 5);
+        t.observe(peer(4), a(other), 20);
+        assert_eq!(t.update(), Some(vec![a(other)]));
+        // More reports win over the agreed one.
+        t.observe(peer(5), a(NAT), 30);
+        assert_eq!(t.update(), Some(vec![a(NAT)]));
+    }
+
+    #[test]
+    fn one_address_per_family() {
+        let mut t = ReflexiveTracker::new();
+        let v6 = "[2001:db8::10]:443";
+        t.observe(peer(1), a(NAT), 0);
+        t.observe(peer(2), a(NAT), 0);
+        t.observe(peer(3), a(v6), 0);
+        t.observe(peer(4), a(v6), 0);
+        assert_eq!(t.update(), Some(vec![a(NAT), a(v6)]));
+    }
+
+    #[test]
+    fn private_and_unusable_addresses_are_refused() {
+        let mut t = ReflexiveTracker::new();
+        for bad in [
+            "10.0.0.5:443",
+            "192.168.1.2:443",
+            "172.16.0.1:443",
+            "100.64.0.1:443",
+            "127.0.0.1:443",
+            "169.254.1.1:443",
+            "0.0.0.0:443",
+            "255.255.255.255:443",
+            "224.0.0.1:443",
+            "198.51.100.10:0",
+            "[fd00::1]:443",
+            "[fe80::1]:443",
+            "[::1]:443",
+            "[::]:443",
+            "[ff02::1]:443",
+            "[::ffff:10.0.0.5]:443",
+        ] {
+            assert!(!t.observe(peer(1), a(bad), 0), "{bad}");
+            assert!(!t.observe(peer(2), a(bad), 0), "{bad}");
+        }
+        assert_eq!(t.observers(), 0);
+        assert_eq!(t.update(), None);
+        // A refused report leaves the peer's earlier one in place.
+        t.observe(peer(1), a(NAT), 0);
+        assert!(!t.observe(peer(1), a("10.0.0.5:443"), 1));
+        t.observe(peer(2), a(NAT), 0);
+        assert_eq!(t.update(), Some(vec![a(NAT)]));
+    }
+
+    #[test]
+    fn a_v4_mapped_report_counts_as_ipv4() {
+        let mut t = ReflexiveTracker::new();
+        t.observe(peer(1), a("[::ffff:198.51.100.10]:443"), 0);
+        t.observe(peer(2), a(NAT), 0);
+        assert_eq!(t.update(), Some(vec![a(NAT)]));
+    }
+
+    #[test]
+    fn reports_outlive_their_session_by_stale_ms() {
+        let mut t = ReflexiveTracker::new();
+        t.observe(peer(1), a(NAT), 0);
+        t.observe(peer(2), a(NAT), 0);
+        t.update();
+        // Both sessions live: kept however old.
+        t.expire(10 * STALE_MS, |_| true);
+        assert_eq!(t.observers(), 2);
+        // Peer 2's session is gone after `end`, the last time it was seen
+        // live; its report lasts STALE_MS from then.
+        let end = 10 * STALE_MS;
+        t.expire(end + STALE_MS, |p| *p == peer(1));
+        assert_eq!(t.observers(), 2, "exactly STALE_MS is still fresh");
+        assert_eq!(t.update(), None);
+        t.expire(end + STALE_MS + 1, |p| *p == peer(1));
+        assert_eq!(t.observers(), 1);
+        assert_eq!(t.update(), Some(vec![]), "agreement lost: unpublish");
+    }
+
+    #[test]
+    fn expiry_without_a_session_counts_from_the_report() {
+        let mut t = ReflexiveTracker::new();
+        t.observe(peer(1), a(NAT), 1_000);
+        t.expire(1_000 + STALE_MS, |_| false);
+        assert_eq!(t.observers(), 1);
+        t.expire(1_001 + STALE_MS, |_| false);
+        assert_eq!(t.observers(), 0);
+    }
+
+    #[test]
+    fn forget_drops_a_peers_report() {
+        let mut t = ReflexiveTracker::new();
+        t.observe(peer(1), a(NAT), 0);
+        t.observe(peer(2), a(NAT), 0);
+        t.update();
+        assert!(t.has_report(&peer(2)));
+        t.forget(&peer(2));
+        assert!(!t.has_report(&peer(2)));
+        t.forget(&peer(9));
+        assert_eq!(t.observers(), 1);
+        assert_eq!(t.update(), Some(vec![]));
+    }
+
+    #[test]
+    fn memory_is_capped_by_dropping_the_oldest_report() {
+        let mut t = ReflexiveTracker::new();
+        for i in 0..MAX_OBSERVERS {
+            let n = u8::try_from(i).unwrap();
+            t.observe(peer(n), a(NAT), 100 + u64::from(n));
+        }
+        assert_eq!(t.observers(), MAX_OBSERVERS);
+        // A known peer's new report does not evict anyone.
+        t.observe(peer(5), a(NAT), 1_000);
+        assert_eq!(t.observers(), MAX_OBSERVERS);
+        // A new peer evicts the oldest report (peer 0, at 100).
+        t.observe(peer(200), a(NAT), 2_000);
+        assert_eq!(t.observers(), MAX_OBSERVERS);
+        assert!(!t.obs.contains_key(&peer(0)));
+        assert!(t.obs.contains_key(&peer(1)));
+        assert!(t.obs.contains_key(&peer(200)));
+    }
+}
