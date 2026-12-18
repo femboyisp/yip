@@ -23,7 +23,7 @@ HOST_A_LABEL="${HOST_A_LABEL:-}" HOST_B_LABEL="${HOST_B_LABEL:-}"
 # can be re-run (ONLY="..."); ALLOW_PARTIAL=1 publishes anyway, marked as such.
 TUNNEL_LIST="$(bash -c '. "$1/contenders.sh" >/dev/null 2>&1; echo "${TUNNELS[*]}"' _ "$SUITE_DIR")"
 RUN_DIR="$RUN_DIR" TUNNEL_LIST="$TUNNEL_LIST" python3 - <<'PY' || [[ "${ALLOW_PARTIAL:-0}" == 1 ]]
-import csv, os, sys
+import csv, os, re, sys
 run_dir = os.environ["RUN_DIR"]
 rows = list(csv.DictReader(open(os.path.join(run_dir, "wan.csv"))))
 have = {}
@@ -42,6 +42,13 @@ for t in os.environ["TUNNEL_LIST"].split():
     bad = [f"{p} {q}" for p, q in need if got.get((p, q), "NA") in ("NA", "")]
     if bad:
         gaps.append(f"{t}: no " + ", ".join(bad))
+# A relayed path measures the relay, not the tunnel, and its loss sweep is
+# left out of the charts: re-run it until it connects directly.
+for line in open(os.path.join(run_dir, "facts.txt")):
+    t, _, rest = line.partition(" ")
+    m = re.search(r"path=(\S+)", rest)
+    if t in os.environ["TUNNEL_LIST"].split() and m and re.search(r"relay|derp", m.group(1), re.I):
+        gaps.append(f"{t}: relayed path ({m.group(1)})")
 if gaps:
     print("incomplete run, not published:\n  " + "\n  ".join(gaps), file=sys.stderr)
     print("re-run those with ONLY=\"...\" or set ALLOW_PARTIAL=1", file=sys.stderr)
@@ -79,8 +86,10 @@ V = {(r["tunnel"], r["profile"], r["param"]): r["value"] for r in rows}
 # netem drops only packets sent straight to host B. A tunnel that ended up
 # relayed (DERP, ZeroTier/NetBird relay) never saw the injected loss, so its
 # loss rows are dropped rather than shown as loss-immune.
-relayed = {t for t, f in facts.items() if f.get("path") and f["path"] not in
-           ("direct", "direct-no-tunnel", "via-edge-router-on-A")}
+# A relayed path (Tailscale DERP, NetBird "Relayed", ZeroTier RELAY) measures
+# the relay, not the tunnel: its loss sweeps are left out. NetBird says "P2P"
+# for a direct path.
+relayed = {t for t, f in facts.items() if re.search(r"relay|derp", f.get("path", ""), re.I)}
 V = {k: v for k, v in V.items() if not (k[0] in relayed and k[1].startswith(("loss_", "burst_")))}
 order = ["baseline", "yip", "yip-sharded", "yip-obf", "yip-quic", "yip-uring", "yip-xdp", "wireguard", "wireguard-go", "amneziawg", "tailscale",
          "netbird", "nebula", "zerotier", "n2n", "openziti", "netmaker", "openvpn"]

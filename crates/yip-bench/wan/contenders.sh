@@ -288,7 +288,12 @@ up_zerotier() {
     OVL_A="$(ip4_of A "$da")" || return 1
     OVL_B="$(ip4_of B "$db")" || return 1
     reach "$OVL_B" || return 1
-    path="$(Aq "zerotier-cli peers | awk -v n=$nb '\$1==n {print tolower(\$5)}'")"
+    # Wait (up to 60 s) for a direct link: a relayed one measures the relay.
+    for _ in $(seq 1 30); do
+        path="$(Aq "zerotier-cli peers | awk -v n=$nb '\$1==n {print tolower(\$5)}'")"
+        [[ "$path" == direct ]] && break
+        ping_once "$OVL_B"; sleep 2
+    done
     fact zerotier "version=$(Aq 'zerotier-cli -v') mtu=$(mtu_of A "$da") path=${path:-unknown}"
 }
 down_zerotier() {
@@ -391,7 +396,12 @@ SQL
     OVL_A="$(ip4_of A wt0)" || return 1
     OVL_B="$(ip4_of B wt0)" || return 1
     reach "$OVL_B" || return 1
-    path="$(Aq "netbird status --daemon-addr unix:///run/yb-netbird.sock -d 2>/dev/null | grep -m1 -i 'connection type' | awk -F': ' '{print \$2}'")"
+    # Wait (up to 60 s) for a direct (P2P) link: a relayed one measures the relay.
+    for _ in $(seq 1 30); do
+        path="$(Aq "netbird status --daemon-addr unix:///run/yb-netbird.sock -d 2>/dev/null | grep -m1 -i 'connection type' | awk -F': ' '{print \$2}'")"
+        [[ "${path,,}" == p2p ]] && break
+        ping_once "$OVL_B"; sleep 2
+    done
     fact netbird "version=$(Aq 'netbird version') mtu=$(mtu_of A wt0) path=${path:-unknown}"
 }
 down_netbird() {
@@ -522,5 +532,6 @@ down_netmaker() {
 }
 
 # up_tunnel / down_tunnel <name>
+ping_once() { Aq "ping -c 1 -W 1 $1 >/dev/null 2>&1"; }
 up_tunnel()   { OVL_A="" OVL_B=""; "up_$1"; }
 down_tunnel() { "down_$1" >/dev/null 2>&1 || true; }
