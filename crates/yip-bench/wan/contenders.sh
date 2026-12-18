@@ -24,6 +24,10 @@ WGGO_PORT=51836 AWG_PORT=51837 N2N_PORT=7654 NEB_PORT=4242
 OVERLAY_MTU="${OVERLAY_MTU:-1380}"
 ETC=/etc/yipbench
 OVL_A="" OVL_B=""
+# Per-run secrets for coordinators that take one (they are reachable only from
+# the peer host: aws-up.sh admits nothing else beyond SSH).
+ZITI_PW="$(head -c 18 /dev/urandom | base64 | tr -dc A-Za-z0-9)"
+NM_KEY="$(head -c 18 /dev/urandom | base64 | tr -dc A-Za-z0-9)"
 
 # run_unit <host-fn> <unit> <cmd...>: start a transient unit on that host.
 run_unit() {
@@ -213,7 +217,7 @@ up_zerotier() {
     OVL_A="$(ip4_of A "$da")" || return 1
     OVL_B="$(ip4_of B "$db")" || return 1
     reach "$OVL_B" || return 1
-    path="$(Aq "zerotier-cli peers | awk -v n=$nb '\$1==n {print \$4}'")"
+    path="$(Aq "zerotier-cli peers | awk -v n=$nb '\$1==n {print tolower(\$5)}'")"
     fact zerotier "version=$(Aq 'zerotier-cli -v') mtu=$(mtu_of A "$da") path=${path:-unknown}"
 }
 down_zerotier() {
@@ -266,7 +270,8 @@ EOF
         [[ "$path" == via\ [0-9]* ]] && break
         sleep 1
     done
-    fact tailscale "version=$(Aq 'tailscale version | head -1') mtu=$(mtu_of A yb-ts) path=${path#via }"
+    case "$path" in via\ DERP*) path=derp-relay ;; via\ [0-9]*) path=direct ;; *) path=unknown ;; esac
+    fact tailscale "version=$(Aq 'tailscale version | head -1') mtu=$(mtu_of A yb-ts) path=$path"
 }
 down_tailscale() {
     Aq "tailscale --socket=/run/yb-tailscale.sock logout >/dev/null 2>&1"; Bq "tailscale --socket=/run/yb-tailscale.sock logout >/dev/null 2>&1"
@@ -363,8 +368,8 @@ up_openziti() {
     A "rm -rf $home && mkdir -p $home && { grep -q ziti-ctrl.local /etc/hosts || echo \"\$(hostname -I | awk '{print \$1}') ziti-ctrl.local\" >> /etc/hosts; }"
     B "{ grep -q ziti-ctrl.local /etc/hosts || echo '$HOST_A ziti-ctrl.local' >> /etc/hosts; }; ip addr add $OZ_B/32 dev lo 2>/dev/null; true"
     run_unit A yb-openziti-qs env ZITI_HOME=$home ziti edge quickstart --home $home --ctrl-address ziti-ctrl.local --ctrl-port 1280 \
-        --router-address ziti-ctrl.local --router-port 3022 --username admin --password admin
-    A "for i in \$(seq 1 120); do ziti edge login ziti-ctrl.local:1280 -u admin -p admin -y >/dev/null 2>&1 && break; sleep 1; done"
+        --router-address ziti-ctrl.local --router-port 3022 --username admin --password "$ZITI_PW"
+    A "for i in \$(seq 1 120); do ziti edge login ziti-ctrl.local:1280 -u admin -p $ZITI_PW -y >/dev/null 2>&1 && break; sleep 1; done"
     A "set -e; cd $home; \
        ziti edge create identity yb-a -a dialer -o a.jwt; ziti edge enroll a.jwt -o a.json; \
        ziti edge create identity yb-b -a binder -o b.jwt; ziti edge enroll b.jwt -o b.json; \
@@ -402,7 +407,7 @@ server:
   serverbrokerendpoint: "mqtt://127.0.0.1:1883"
   mqport: "1883"
   brokertype: "mosquitto"
-  masterkey: "yipbenchmasterkey"
+  masterkey: "$NM_KEY"
   sqltype: "sqlite3"
   sqldbpath: "$d/netmaker.db"
   dnsmode: "off"
@@ -410,11 +415,11 @@ server:
 EOF
     run_unit A yb-netmaker-srv env SQL_TYPE=sqlite3 SQL_DB_PATH=$d/netmaker.db SERVER_HOST=$HOST_A SERVER_NAME=$HOST_A \
         PUBLIC_IP=$HOST_A API_PORT=8081 BROKER_ENDPOINT=mqtt://$HOST_A:1883 SERVER_BROKER_ENDPOINT=mqtt://127.0.0.1:1883 \
-        TELEMETRY=off MASTER_KEY=yipbenchmasterkey netmaker -c "$d/netmaker.yaml"
+        TELEMETRY=off MASTER_KEY=$NM_KEY netmaker -c "$d/netmaker.yaml"
     A "for i in \$(seq 1 60); do curl -fsS http://127.0.0.1:8081/api/server/status >/dev/null 2>&1 && break; sleep 1; done"
-    A "curl -fsS -X POST http://127.0.0.1:8081/api/networks -H 'Authorization: Bearer yipbenchmasterkey' -H 'Content-Type: application/json' \
+    A "curl -fsS -X POST http://127.0.0.1:8081/api/networks -H 'Authorization: Bearer $NM_KEY' -H 'Content-Type: application/json' \
        -d '{\"netid\":\"yipbench\",\"addressrange\":\"10.77.11.0/24\"}' >/dev/null"
-    tok="$(A "curl -fsS -X POST http://127.0.0.1:8081/api/v1/enrollment-keys -H 'Authorization: Bearer yipbenchmasterkey' -H 'Content-Type: application/json' \
+    tok="$(A "curl -fsS -X POST http://127.0.0.1:8081/api/v1/enrollment-keys -H 'Authorization: Bearer $NM_KEY' -H 'Content-Type: application/json' \
        -d '{\"name\":\"yb\",\"uses\":2,\"networks\":[\"yipbench\"],\"unlimited\":false}' | python3 -c 'import sys,json; print(json.load(sys.stdin)[\"token\"])'")"
     for h in A B; do "$h" "netclient join -t $tok >/dev/null 2>&1; systemctl restart netclient 2>/dev/null; true"; done
     OVL_A="$(ip4_of A netmaker)" || return 1

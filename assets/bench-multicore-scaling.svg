@@ -9,5 +9,5 @@
   <text x="32.00" y="53.00" fill="#a3a3a3" font-size="10.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">No measured data in the repository yet</text>
   <rect x="80.00" y="80.00" width="810.00" height="100.00" fill="#060606" rx="6.00" stroke="#1f1f1f" stroke-width="1.00"/>
   <text x="460.00" y="122.00" fill="#a3a3a3" font-size="12" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">No multi-core scaling run in the repository yet.</text>
-  <text x="460.00" y="148.00" fill="#737373" font-size="10.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="middle">Run crates/yip-bench/scale/run-scale-bench.sh</text>
+  <text x="460.00" y="148.00" fill="#737373" font-size="10.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="middle">Run crates/yip-bench/wan/run-scale-bench.sh</text>
 </svg>

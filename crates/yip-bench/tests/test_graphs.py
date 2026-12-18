@@ -93,6 +93,15 @@ class GraphTests(unittest.TestCase):
         self.assertIn("AF_XDP", svg)
         self.assertNotIn("io_uring", svg)
 
+    def test_scale_reference_drawn_flat(self):
+        rows = [["2026-12-01T00:00:00Z", "A->B", "c7i.8xlarge", "abc1234", "recvmmsg", str(s), "32", "gbit_s", str(s)]
+                for s in (1, 2, 4)]
+        rows.append(["2026-12-01T00:00:00Z", "A->B", "c7i.8xlarge", "abc1234", "wireguard", "0", "32", "gbit_s", "9.5"])
+        write_csv(self.scale, SCALE_HEADER, rows)
+        svg = self.targets()["bench-multicore-scaling.svg"]
+        self.assertIn("WireGuard (kernel, all cores)", svg)
+        self.assertIn("80.00,125.00 485.00,125.00 890.00,125.00", svg)  # flat at 9.5 across 1,2,4
+
     def test_deterministic(self):
         write_csv(self.history, WAN_HEADER, wan_rows("abc1234", "A->B", ["yip", "wireguard"]))
         self.assertEqual(self.targets(), self.targets())

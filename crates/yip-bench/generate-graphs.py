@@ -12,7 +12,7 @@ Deterministic SVG benchmark charts for yip, drawn only from measured data:
 
 Sources:
   crates/yip-bench/wan/results/history.csv   written by wan/collect.sh
-  crates/yip-bench/results/scale.csv         written by scale/run-scale-bench.sh
+  crates/yip-bench/results/scale.csv         written by wan/run-scale-bench.sh
 
 A tunnel appears in a chart only if the source has a row for it. No value is
 filled in, interpolated or copied from elsewhere: a missing measurement is left
@@ -71,9 +71,12 @@ TUNNEL_ORDER = [
 ]
 
 IO_STYLE = {
-    "recvmmsg": ("recvmmsg / sendmmsg + GSO", "#38bdf8", "", 2.4),
-    "io_uring": ("io_uring", "#00ff88", "5,3", 2.4),
-    "af_xdp":   ("AF_XDP", COLOR_YIP, "", 3.2),
+    "recvmmsg": ("yip epoll + recvmmsg/GSO", "#38bdf8", "", 2.4),
+    "io_uring": ("yip io_uring", "#00ff88", "5,3", 2.4),
+    "af_xdp":   ("yip AF_XDP", COLOR_YIP, "", 3.2),
+    # All-core references, measured once (shards=0) and drawn flat.
+    "wireguard": ("WireGuard (kernel, all cores)", "#38bdf8", "2,4", 1.6),
+    "baseline":  ("No tunnel (all cores)", "#737373", "4,4", 1.5),
 }
 
 BENCH_DIR = Path(__file__).resolve().parent
@@ -584,13 +587,18 @@ def generate_multicore_scaling_chart(scale) -> str:
     title = "yip Throughput vs Worker Shards"
     if scale is None:
         return placeholder_chart(title, "No multi-core scaling run in the repository yet.",
-                                 "Run crates/yip-bench/scale/run-scale-bench.sh")
-    series = scale["series"]
-    xs = sorted({x for s in series.values() for x in s})
+                                 "Run crates/yip-bench/wan/run-scale-bench.sh")
+    xs = sorted({x for s in scale["series"].values() for x in s if x > 0})
+    series = {}
+    for io, pts in scale["series"].items():
+        if 0 in pts and len(pts) == 1:  # all-core reference: flat across the sweep
+            series[io] = {x: pts[0] for x in xs}
+        else:
+            series[io] = {x: v for x, v in pts.items() if x > 0}
     streams = "/".join(scale["streams"])
     return line_chart(
         title, f"{scale['hosts']} ({scale['instance']}) \u00b7 iperf3 {streams} streams through one tunnel",
-        series, IO_STYLE, ["recvmmsg", "io_uring", "af_xdp"], xs,
+        series, IO_STYLE, ["baseline", "wireguard", "recvmmsg", "io_uring", "af_xdp"], xs,
         "Worker shards (one core each)", "Throughput (Gbit/s)",
         f"Measured {scale['date']} \u00b7 {scale['hosts']} \u00b7 yip {scale['commit']} \u00b7 crates/yip-bench/results/scale.csv",
         x_fmt=lambda x: str(x))

@@ -160,7 +160,7 @@ for t in "${RUN_TUNNELS[@]}"; do
         down_tunnel "$t"
         continue
     fi
-    fact "$t" "status=measured overlay_b=$OVL_B"
+    fact "$t" "status=measured"
     sleep 2
     tcp_tput "$t" "$OVL_B" 1
     tcp_tput "$t" "$OVL_B" 4
