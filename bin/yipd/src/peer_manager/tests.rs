@@ -1239,6 +1239,54 @@ fn on_tun_unknown_addr_resolves_admits_and_handshakes() {
     ));
 }
 
+/// #515: a member's mesh IPv4 (its cert's `node_ipv4`) resolves through the
+/// gossip directory too. Before, only IPv6 mesh addresses did, and a member's
+/// IPv4 route was installed only after a handshake, so `ping <member ipv4>`
+/// never started one.
+#[test]
+fn on_tun_unknown_member_ipv4_resolves_admits_and_handshakes() {
+    let ca = test_ca();
+    let local = generate_keypair();
+    let peer = generate_keypair();
+    let peer_ep: SocketAddr = "198.51.100.50:6000".parse().unwrap();
+
+    let mut membership = membership_for(&ca, local.public);
+    let sign_key = SigningKey::from_bytes(&[201u8; 32]);
+    let mut cert = mk_cert(&ca, peer.public, sign_key.verifying_key().to_bytes());
+    cert.set_node_ipv4(Ipv4Addr::new(10, 99, 0, 3), 24);
+    cert.ca_sig = ca.sign(&cert_signing_body(&cert)).to_bytes();
+    let mut rec = Record {
+        node_id: yip_membership::node_id(&peer.public),
+        cert,
+        endpoints: vec![peer_ep],
+        seq: 1,
+        sig: [0u8; 64],
+    };
+    rec.sig = record_sign(&record_signing_body(&rec), &sign_key.to_bytes());
+    assert!(membership.ingest_record(rec, now_secs()));
+
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    let out = pm.on_tun(&ipv4_pkt_to_arr([10, 99, 0, 3]), 0).to_vec();
+    assert_eq!(pm.peers.len(), 1, "resolve+admit created one peer");
+    assert_eq!(pm.peers[0].pubkey, peer.public);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].dst, peer_ep);
+    assert_eq!(out[0].bytes[0], PacketType::HandshakeInit as u8);
+
+    // An address no member's cert grants is still dropped.
+    let out = pm.on_tun(&ipv4_pkt_to_arr([10, 99, 0, 9]), 0).to_vec();
+    assert!(out.is_empty());
+    assert_eq!(pm.peers.len(), 1);
+}
+
 /// (a2) Regression (2c/Task 7): with exactly one already-admitted peer
 /// (e.g. the seed root a mesh node bootstraps to), `on_tun` to a
 /// DIFFERENT, not-yet-known mesh address must NOT be misrouted to that

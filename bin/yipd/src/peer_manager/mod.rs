@@ -4288,12 +4288,28 @@ impl PeerManager {
                 // via the normal lazy handshake. Without membership (or if the
                 // dst isn't a mesh address, or isn't in the directory), fall
                 // back to 2a/2b's drop — byte-identical.
-                let resolved = match (self.membership.as_ref(), ipv6_dst(inner)) {
-                    (Some(m), Some(dst)) => m.resolve(&dst),
-                    _ => None,
+                // #515: a member's mesh IPv4 resolves too, and its cert's
+                // IPv4 routes are installed now rather than after the
+                // handshake, so the packet below routes to it.
+                let mut v4_cert = None;
+                let resolved = match self.membership.as_ref() {
+                    Some(m) => match ipv6_dst(inner) {
+                        Some(dst) => m.resolve(&dst),
+                        None => ipv4_dst(inner).and_then(|dst| {
+                            m.resolve_v4(&dst).map(|(info, cert)| {
+                                v4_cert = Some(cert.clone());
+                                info
+                            })
+                        }),
+                    },
+                    None => None,
                 };
                 match resolved {
                     Some(info) => {
+                        if let Some(cert) = v4_cert {
+                            self.route_table_v4
+                                .set_cert_routes_from_cert(info.pubkey, &cert);
+                        }
                         self.admit_member(info.pubkey, info.endpoints, now_ms);
                         // The just-admitted peer registered `by_addr`, so this
                         // now resolves to it; re-drive the normal path below.

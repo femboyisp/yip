@@ -88,6 +88,79 @@ pub struct MemberInfo {
     pub endpoints: Vec<SocketAddr>,
 }
 
+/// Most endpoints a node advertises for itself when it listens on a wildcard.
+const MAX_OWN_ENDPOINTS: usize = 8;
+
+/// The endpoints this node advertises in its gossip record (#515).
+///
+/// A concrete `listen` address is advertised as is. A wildcard (`0.0.0.0` or
+/// `[::]`) is not dialable, so it is replaced by the host's interface
+/// addresses at the listen port, minus the ones a peer cannot or should not
+/// dial: loopback, link-local, multicast, and this node's own mesh addresses
+/// (`own_v6`, `own_v4`), which live on the tunnel device. An IPv4 wildcard
+/// socket gets IPv4 addresses only. At most [`MAX_OWN_ENDPOINTS`].
+pub fn own_endpoints_from(
+    listen: SocketAddr,
+    host_addrs: &[std::net::IpAddr],
+    own_v6: Ipv6Addr,
+    own_v4: Option<std::net::Ipv4Addr>,
+) -> Vec<SocketAddr> {
+    use std::net::IpAddr;
+    let port = listen.port();
+    if port == 0 {
+        return Vec::new();
+    }
+    if !listen.ip().is_unspecified() {
+        return vec![listen];
+    }
+    let v4_only = listen.is_ipv4();
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for ip in host_addrs {
+        let usable = match ip {
+            IpAddr::V4(a) => {
+                !a.is_loopback()
+                    && !a.is_link_local()
+                    && !a.is_multicast()
+                    && !a.is_unspecified()
+                    && !a.is_broadcast()
+                    && Some(*a) != own_v4
+            }
+            IpAddr::V6(a) => {
+                !v4_only
+                    && !a.is_loopback()
+                    && !a.is_unicast_link_local()
+                    && !a.is_multicast()
+                    && !a.is_unspecified()
+                    && *a != own_v6
+            }
+        };
+        let ep = SocketAddr::new(*ip, port);
+        if usable && !out.contains(&ep) {
+            out.push(ep);
+            if out.len() == MAX_OWN_ENDPOINTS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// [`own_endpoints_from`] with this host's interface addresses and the mesh
+/// addresses in `cert`.
+pub fn own_endpoints(listen: SocketAddr, cert: &Cert) -> Vec<SocketAddr> {
+    let host = if listen.ip().is_unspecified() {
+        yip_io::local_interface_addrs().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    own_endpoints_from(
+        listen,
+        &host,
+        node_addr(&cert.member_pubkey),
+        cert.node_ipv4().map(|(a, _)| a),
+    )
+}
+
 /// The gossiped member directory + anti-entropy state for one node.
 ///
 /// Two indices are kept over the same `Record`s: `directory` (keyed by
@@ -98,6 +171,9 @@ pub struct MemberInfo {
 pub struct Membership {
     directory: HashMap<NodeId, Record>,
     by_addr: HashMap<Ipv6Addr, NodeId>,
+    /// `cert.node_ipv4 -> node_id`, for members addressed by mesh IPv4
+    /// (#515). Like `by_addr`, kept in sync on every insert/evict.
+    by_v4: HashMap<std::net::Ipv4Addr, NodeId>,
     ca_pubkeys: Vec<[u8; 32]>,
     network_id: [u8; 16],
     roots: RootSet,
@@ -202,6 +278,7 @@ impl Membership {
         let mut m = Membership {
             directory: HashMap::new(),
             by_addr: HashMap::new(),
+            by_v4: HashMap::new(),
             ca_pubkeys,
             network_id,
             roots,
@@ -345,6 +422,20 @@ impl Membership {
             pubkey: rec.cert.member_pubkey,
             endpoints: rec.endpoints.clone(),
         })
+    }
+
+    /// Directory lookup by a member's mesh IPv4 (its cert's `node_ipv4`),
+    /// returning the member and its cert (for the IPv4 routes it grants).
+    pub fn resolve_v4(&self, addr: &std::net::Ipv4Addr) -> Option<(MemberInfo, &Cert)> {
+        let nid = self.by_v4.get(addr)?;
+        let rec = self.directory.get(nid)?;
+        Some((
+            MemberInfo {
+                pubkey: rec.cert.member_pubkey,
+                endpoints: rec.endpoints.clone(),
+            },
+            &rec.cert,
+        ))
     }
 
     /// Wraps `yip_membership::verify_cert` with this node's configured
@@ -521,6 +612,17 @@ impl Membership {
     fn insert_record(&mut self, rec: Record) {
         let addr = node_addr(&rec.cert.member_pubkey);
         self.by_addr.insert(addr, rec.node_id);
+        // A renewed cert can move the member's IPv4: drop the old entry.
+        if let Some(old) = self.directory.get(&rec.node_id) {
+            if let Some((v4, _)) = old.cert.node_ipv4() {
+                if self.by_v4.get(&v4) == Some(&rec.node_id) {
+                    self.by_v4.remove(&v4);
+                }
+            }
+        }
+        if let Some((v4, _)) = rec.cert.node_ipv4() {
+            self.by_v4.insert(v4, rec.node_id);
+        }
         self.directory.insert(rec.node_id, rec);
     }
 
@@ -541,6 +643,11 @@ impl Membership {
         if let Some(rec) = self.directory.remove(nid) {
             let addr = node_addr(&rec.cert.member_pubkey);
             self.by_addr.remove(&addr);
+            if let Some((v4, _)) = rec.cert.node_ipv4() {
+                if self.by_v4.get(&v4) == Some(nid) {
+                    self.by_v4.remove(&v4);
+                }
+            }
             true
         } else {
             false
@@ -642,6 +749,65 @@ mod tests {
             own_ep,
         );
         (m, own_nid)
+    }
+
+    #[test]
+    fn a_wildcard_listen_advertises_the_hosts_usable_addresses() {
+        // #515: a node listening on 0.0.0.0/:: gossiped only that address,
+        // which peers drop as undialable, so no member could reach another.
+        let own_v6: Ipv6Addr = "fd12:3456::1".parse().unwrap();
+        let own_v4: std::net::Ipv4Addr = "10.99.0.2".parse().unwrap();
+        let host: Vec<std::net::IpAddr> = [
+            "127.0.0.1",
+            "10.70.0.2",
+            "169.254.1.1",
+            "10.99.0.2",
+            "::1",
+            "fe80::1",
+            "fd12:3456::1",
+            "2001:db8::7",
+            "224.0.0.1",
+        ]
+        .iter()
+        .map(|a| a.parse().unwrap())
+        .collect();
+        // Dual-stack wildcard: both families.
+        let got = own_endpoints_from("[::]:4433".parse().unwrap(), &host, own_v6, Some(own_v4));
+        let want: Vec<SocketAddr> = vec![
+            "10.70.0.2:4433".parse().unwrap(),
+            "[2001:db8::7]:4433".parse().unwrap(),
+        ];
+        assert_eq!(got, want);
+        // An IPv4 wildcard socket cannot receive IPv6: IPv4 only.
+        let got = own_endpoints_from("0.0.0.0:4433".parse().unwrap(), &host, own_v6, Some(own_v4));
+        assert_eq!(got, vec!["10.70.0.2:4433".parse::<SocketAddr>().unwrap()]);
+        // A concrete listen address is advertised as is.
+        let got = own_endpoints_from(
+            "198.51.100.4:4433".parse().unwrap(),
+            &host,
+            own_v6,
+            Some(own_v4),
+        );
+        assert_eq!(
+            got,
+            vec!["198.51.100.4:4433".parse::<SocketAddr>().unwrap()]
+        );
+        // No port, nothing to dial.
+        assert!(own_endpoints_from("0.0.0.0:0".parse().unwrap(), &host, own_v6, None).is_empty());
+    }
+
+    #[test]
+    fn a_wildcard_listen_advertises_at_most_eight_addresses() {
+        let host: Vec<std::net::IpAddr> = (1..=20u8)
+            .map(|i| std::net::IpAddr::from([192, 0, 2, i]))
+            .collect();
+        let got = own_endpoints_from(
+            "[::]:4433".parse().unwrap(),
+            &host,
+            Ipv6Addr::LOCALHOST,
+            None,
+        );
+        assert_eq!(got.len(), 8);
     }
 
     #[test]
