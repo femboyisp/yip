@@ -1,0 +1,85 @@
+---
+name: Fuzzing
+on:
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'bin/**'
+      - 'fuzz/**'
+      - '.github/workflows/fuzz.yml'
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    env:
+      FUZZ_TARGETS: >-
+        fuzz_wire_decode
+        fuzz_obf_decode
+        fuzz_membership_decode
+        fuzz_proto_decode
+        fuzz_fec_reassemble
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Cache Cargo registry and fuzz build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            fuzz/target/
+          key: ${{ runner.os }}-fuzz-${{ hashFiles('fuzz/Cargo.lock', '**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-
+      - name: Cache cargo-fuzz binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: ${{ runner.os }}-cargo-bin-fuzz-v1
+      # taiki-e/install-action is not mirrored on this Forgejo instance.
+      - name: Install cargo-fuzz (if not cached)
+        run: |
+          command -v cargo-fuzz >/dev/null 2>&1 || cargo install cargo-fuzz --locked
+      - name: Build all fuzz targets
+        run: cargo +nightly fuzz build
+      - name: Run smoke fuzz + seed corpus replay (PR)
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          for target in $FUZZ_TARGETS; do
+            echo "::group::Fuzz $target (PR smoke: 15s + corpus replay)"
+            tmp_corpus="$(mktemp -d)"
+            cargo +nightly fuzz run "$target" "$tmp_corpus" "fuzz/corpus/$target" -- -max_total_time=15
+            rm -rf "$tmp_corpus"
+            echo "::endgroup::"
+          done
+      - name: Run extended fuzzing (nightly / manual dispatch)
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          for target in $FUZZ_TARGETS; do
+            echo "::group::Fuzz $target (extended: 120s + corpus replay)"
+            tmp_corpus="$(mktemp -d)"
+            cargo +nightly fuzz run "$target" "$tmp_corpus" "fuzz/corpus/$target" -- -max_total_time=120
+            rm -rf "$tmp_corpus"
+            echo "::endgroup::"
+          done
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+          retention-days: 14

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/*", "bin/*"]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.2.1"
