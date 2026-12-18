@@ -8230,6 +8230,16 @@ fn a_new_session_on_a_carrying_relay_is_announced_on_the_next_tick() {
     assert_eq!(pm.relay_pass_ms, Some(256));
 }
 
+/// #515: a member with a single endpoint has no rotation list.
+#[test]
+fn a_member_with_one_endpoint_has_nothing_to_rotate() {
+    let mut pm = pm_without_relays(&[]);
+    let only: SocketAddr = "203.0.113.62:1000".parse().unwrap();
+    pm.admit_member([0x62; 32], vec![only], 0);
+    assert!(!pm.dial_candidates.contains_key(&[0x62; 32]));
+    assert_eq!(pm.peers[pm.peers.len() - 1].endpoint, Some(only));
+}
+
 /// #515: a member that published several endpoints is dialled on each in
 /// turn (public first) while its handshake gets no reply.
 #[test]

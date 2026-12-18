@@ -192,16 +192,29 @@ pub fn own_endpoints(listen: SocketAddr, cert: &Cert, advertise: &[SocketAddr]) 
     // Once per process: every shard builds its own membership.
     static NOTE: std::sync::Once = std::sync::Once::new();
     NOTE.call_once(|| {
-        if eps.is_empty() && listen.port() != 0 {
-            eprintln!(
-                "yipd: note: no public address to publish to the mesh; members reach this node \
-             through the rendezvous server or when it dials them (set advertise= to publish one)"
-            );
-        } else if !eps.is_empty() {
-            eprintln!("yipd: publishing {} endpoint(s) to the mesh", eps.len());
+        if let Some(note) = endpoints_note(eps.len(), listen.port()) {
+            eprintln!("{note}");
         }
     });
     eps
+}
+
+/// The one-line startup note about what this node publishes: `None` for a
+/// node with no listen port (nothing to publish, nothing to say).
+fn endpoints_note(published: usize, listen_port: u16) -> Option<String> {
+    if published != 0 {
+        Some(format!(
+            "yipd: publishing {published} endpoint(s) to the mesh"
+        ))
+    } else if listen_port != 0 {
+        Some(
+            "yipd: note: no public address to publish to the mesh; members reach this node \
+             through the rendezvous server or when it dials them (set advertise= to publish one)"
+                .to_string(),
+        )
+    } else {
+        None
+    }
 }
 
 fn own_endpoints_inner(
@@ -755,6 +768,22 @@ impl Membership {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_startup_note_says_what_is_published() {
+        assert_eq!(
+            endpoints_note(2, 51820).as_deref(),
+            Some("yipd: publishing 2 endpoint(s) to the mesh")
+        );
+        assert_eq!(
+            endpoints_note(1, 0).as_deref(),
+            Some("yipd: publishing 1 endpoint(s) to the mesh")
+        );
+        assert!(endpoints_note(0, 51820)
+            .expect("a listening node with nothing to publish says so")
+            .contains("no public address"));
+        assert_eq!(endpoints_note(0, 0), None);
+    }
+
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
     use yip_membership::cert::cert_signing_body;
