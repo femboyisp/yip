@@ -6,6 +6,104 @@ use yip_wire::{Frame, FrameRef};
 
 /// Derive the wire codec's (auth_key, hp_key) from the session channel binding.
 /// Both peers compute the same binding, so both derive the same keys.
+/// Send each object's first datagram before any repeat of it (#522).
+///
+/// FEC copies and the rest of a multi-symbol object are framed right behind
+/// the first symbol, so a burst of consecutive losses took an object and its
+/// copies together. Within `dgs[start..]`, a datagram with the same `fate`
+/// (object id) as the one framed before it is a repeat; repeats move to the
+/// end, in order, so they leave as far from their object's first datagram as
+/// the batch allows. Nothing is delayed: the batch leaves as one send, and
+/// the extra distance is a few microseconds, well inside the receiver's loss
+/// detector grace. A batch of one object is unchanged.
+pub fn defer_repeats(dgs: &mut Vec<yip_io::poll::EgressDatagram>, start: usize) {
+    use std::cell::RefCell;
+    thread_local! {
+        static TAIL: RefCell<Vec<yip_io::poll::EgressDatagram>> = const { RefCell::new(Vec::new()) };
+        static REPEATS: RefCell<Vec<yip_io::poll::EgressDatagram>> = const { RefCell::new(Vec::new()) };
+    }
+    let Some(tail) = dgs.get(start..) else {
+        return;
+    };
+    if !tail.windows(2).any(|w| w[0].fate == w[1].fate)
+        || tail.windows(2).all(|w| w[0].fate == w[1].fate)
+    {
+        return;
+    }
+    TAIL.with(|t| {
+        REPEATS.with(|r| {
+            let (mut t, mut r) = (t.borrow_mut(), r.borrow_mut());
+            t.extend(dgs.drain(start..));
+            let mut prev = None;
+            for dg in t.drain(..) {
+                let fate = dg.fate;
+                if prev == Some(fate) {
+                    r.push(dg);
+                } else {
+                    dgs.push(dg);
+                }
+                prev = Some(fate);
+            }
+            dgs.append(&mut r);
+        });
+    });
+}
+
+#[cfg(test)]
+mod defer_repeats_tests {
+    use super::defer_repeats;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use yip_io::poll::EgressDatagram;
+
+    fn dgs(fates: &[(u16, u8)]) -> Vec<EgressDatagram> {
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+        fates
+            .iter()
+            .map(|&(fate, tag)| EgressDatagram {
+                fate,
+                dst,
+                bytes: vec![tag],
+            })
+            .collect()
+    }
+    fn order(v: &[EgressDatagram]) -> Vec<(u16, u8)> {
+        v.iter().map(|d| (d.fate, d.bytes[0])).collect()
+    }
+
+    #[test]
+    fn copies_follow_every_first_datagram_in_order() {
+        // objects 1..3, each source (tag 0) then copies (tags 1, 2)
+        let mut v = dgs(&[(1, 0), (1, 1), (2, 0), (3, 0), (3, 1), (3, 2)]);
+        defer_repeats(&mut v, 0);
+        assert_eq!(
+            order(&v),
+            vec![(1, 0), (2, 0), (3, 0), (1, 1), (3, 1), (3, 2)]
+        );
+    }
+
+    #[test]
+    fn only_the_tail_after_start_is_reordered() {
+        let mut v = dgs(&[(9, 0), (9, 1), (1, 0), (1, 1), (2, 0)]);
+        defer_repeats(&mut v, 2);
+        assert_eq!(order(&v), vec![(9, 0), (9, 1), (1, 0), (2, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn nothing_to_spread_is_left_alone() {
+        let one_object = [(5, 0), (5, 1), (5, 2)];
+        let mut v = dgs(&one_object);
+        defer_repeats(&mut v, 0);
+        assert_eq!(order(&v), one_object.to_vec());
+        let no_repeats = [(1, 0), (2, 0), (3, 0)];
+        let mut v = dgs(&no_repeats);
+        defer_repeats(&mut v, 0);
+        assert_eq!(order(&v), no_repeats.to_vec());
+        let mut v = dgs(&no_repeats);
+        defer_repeats(&mut v, 7);
+        assert_eq!(order(&v), no_repeats.to_vec());
+    }
+}
+
 pub fn derive_wire_keys(channel_binding: &[u8; 32]) -> ([u8; 16], [u8; 16]) {
     let mut auth = [0u8; 16];
     let mut hp = [0u8; 16];

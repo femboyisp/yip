@@ -201,6 +201,12 @@ fn process_inbound(
 }
 
 fn process_outbound(batch: &mut Batch, work: &mut PipelineBatchWork) {
+    let start = batch.egress.len();
+    process_outbound_framed(batch, work);
+    wire_glue::defer_repeats(&mut batch.egress, start);
+}
+
+fn process_outbound_framed(batch: &mut Batch, work: &mut PipelineBatchWork) {
     OUTBOUND_FEC_ARENA.with(|arena_cell| {
         let mut fec_arena = arena_cell.borrow_mut();
         for item in work.outbound.drain(..) {

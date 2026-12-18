@@ -3067,6 +3067,21 @@ impl PeerManager {
     }
 
     /// Aggregate FEC telemetry statistics across all established sessions.
+    /// The adaptive FEC controllers' state, summed over established peers (#522).
+    pub fn fec_adaptive_status(&self) -> yip_proto::control::FecAdaptiveStatus {
+        let mut out = yip_proto::control::FecAdaptiveStatus::default();
+        for peer in &self.peers {
+            if let PeerSessionState::Established(ref epochs) = peer.state {
+                let s = epochs.fec_adaptive_status();
+                out.source_symbols_tx += s.source_symbols_tx;
+                out.repair_symbols_tx += s.repair_symbols_tx;
+                out.bulk_raw_loss_pct = out.bulk_raw_loss_pct.max(s.bulk_raw_loss_pct);
+                out.bulk_proactive |= s.bulk_proactive;
+            }
+        }
+        out
+    }
+
     pub fn fec_status(&self) -> (u64, u64, u64, f32) {
         let mut total_symbols_tx = 0u64;
         let mut recovered_symbols_rx = 0u64;

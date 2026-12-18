@@ -142,6 +142,13 @@ impl AdaptiveController {
         Self::new_for(params)
     }
 
+    /// Whether the path state allows proactive protection (long path with
+    /// headroom); copies go out when the raw loss is high enough too.
+    #[must_use]
+    pub fn is_proactive(&self) -> bool {
+        self.proactive && self.raw_loss() >= PROACTIVE_MIN_LOSS
+    }
+
     /// The current repair ratio (repair symbols per source symbol).
     pub fn ratio(&self) -> f32 {
         self.ratio

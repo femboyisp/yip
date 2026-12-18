@@ -1464,6 +1464,7 @@ pub fn dispatch_cmd(
                 recovered_symbols_rx,
                 unrecoverable_burst_drops,
                 loss_recovery_rate_pct,
+                adaptive: Some(pm.fec_adaptive_status()),
             }
         }
         ControlCmd::SetFecConfig {
@@ -2557,6 +2558,7 @@ pub fn fec_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
             recovered_symbols_rx,
             unrecoverable_burst_drops,
             loss_recovery_rate_pct,
+            adaptive,
         } => {
             if !ok {
                 return Err("daemon reported FEC status error".into());
@@ -2576,6 +2578,27 @@ pub fn fec_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                     "  Shards (K/M):        \x1b[1m{data_shards}\x1b[0m data / \x1b[1m{parity_shards}\x1b[0m parity"
                 )?;
                 writeln!(out, "  Symbols Transmitted: {total_symbols_tx}")?;
+                if let Some(a) = &adaptive {
+                    let overhead = if a.source_symbols_tx > 0 {
+                        format!(
+                            "{:.1}%",
+                            a.repair_symbols_tx as f64 * 100.0 / a.source_symbols_tx as f64
+                        )
+                    } else {
+                        "—".to_string()
+                    };
+                    writeln!(
+                        out,
+                        "  Repair Overhead:     {overhead} ({} repair / {} source symbols)",
+                        a.repair_symbols_tx, a.source_symbols_tx
+                    )?;
+                    writeln!(out, "  Raw Loss (bulk):     {:.2}%", a.bulk_raw_loss_pct)?;
+                    writeln!(
+                        out,
+                        "  Proactive Copies:    {}",
+                        if a.bulk_proactive { "on" } else { "off" }
+                    )?;
+                }
                 writeln!(
                     out,
                     "  Symbols Recovered:   \x1b[1;32m{recovered_symbols_rx}\x1b[0m"

@@ -990,6 +990,16 @@ impl DataPlane {
         self.transport.fec_unrecoverable_count()
     }
 
+    /// The adaptive FEC controller's state for this session (#522).
+    pub fn fec_adaptive_status(&self) -> yip_proto::control::FecAdaptiveStatus {
+        yip_proto::control::FecAdaptiveStatus {
+            source_symbols_tx: self.transport.source_symbols_planned(),
+            repair_symbols_tx: self.transport.repair_symbols_planned(),
+            bulk_raw_loss_pct: (self.transport.bulk_raw_loss() * 100.0) as f32,
+            bulk_proactive: self.transport.bulk_proactive(),
+        }
+    }
+
     /// Reconfigure shard start object id and stride increment for multi-core scaling.
     pub fn set_shard(&mut self, shard_id: usize, num_shards: usize) {
         if num_shards > 1 {
@@ -1700,6 +1710,7 @@ impl DataPlane {
         let codec = &self.codec;
         let conn_tag = self.conn_tag;
         let peer_addr = self.peer_addr;
+        let start = out.len();
         pool.drain_completed(|dg| {
             frame_symbols_with_class_into(
                 transport,
@@ -1720,6 +1731,7 @@ impl DataPlane {
                 out,
             );
         });
+        crate::wire_glue::defer_repeats(out, start);
     }
 
     /// End of a TUN burst: wait for the outbound crypto pool to finish what was
@@ -2443,6 +2455,7 @@ impl DataPlane {
                     }
                 }
 
+                crate::wire_glue::defer_repeats(&mut self.retx_scratch, 0);
                 if self.retx_scratch.is_empty() {
                     Outcome::None
                 } else {
