@@ -520,6 +520,32 @@ mod tests {
     }
 
     #[test]
+    fn pq_key_answers_only_for_roots_in_the_set() {
+        let a: SocketAddr = "192.0.2.1:4000".parse().unwrap();
+        let mut pq = std::collections::BTreeMap::new();
+        pq.insert([1u8; 32], vec![7u8; 800]);
+        pq.insert([9u8; 32], vec![8u8; 800]);
+        let rs = RootSet {
+            roots: vec![([1u8; 32], a)],
+            version: 1,
+            ca_sig: [0u8; 64],
+            pq_keys: pq.clone(),
+        };
+        assert_eq!(rs.pq_key(&[1u8; 32]), Some(&[7u8; 800][..]));
+        assert_eq!(rs.pq_key(&[9u8; 32]), None, "9 is not a root of this set");
+        let two = RootSet {
+            roots: vec![([1u8; 32], a), ([2u8; 32], a)],
+            pq_keys: pq,
+            ..rs
+        };
+        assert_eq!(
+            two.pq_key(&[9u8; 32]),
+            None,
+            "a key for a non-root is ignored"
+        );
+    }
+
+    #[test]
     fn malformed_v2_root_sets_are_rejected() {
         let k = ca();
         let a: SocketAddr = "192.0.2.1:4000".parse().unwrap();
