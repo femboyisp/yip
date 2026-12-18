@@ -13,7 +13,7 @@ This directory holds machine-checked Lean 4 / MIR formal verification proofs ver
 
 ```bash
 # Install cargo-anneal and its Lean/MIR toolchain once
-cargo install --git https://github.com/google/anneal --locked cargo-anneal
+cargo install cargo-anneal --version 0.2.0-alpha.19 --locked
 cargo-anneal setup
 
 # Verify all units and assert untainted Receipt v3 (`status == "selected_unit_verified"`, `taint_reasons == []`)

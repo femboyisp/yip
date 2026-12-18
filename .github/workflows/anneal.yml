@@ -43,12 +43,12 @@ jobs:
           path: |
             ~/.cargo/bin/cargo-anneal
             ~/.cache/anneal
-          key: ${{ runner.os }}-anneal-v1
+          key: ${{ runner.os }}-anneal-0.2.0-alpha.19
 
       - name: Install cargo-anneal and toolchain
         run: |
           if ! command -v cargo-anneal >/dev/null 2>&1; then
-            cargo install --git https://github.com/google/anneal --locked cargo-anneal
+            cargo install cargo-anneal --version 0.2.0-alpha.19 --locked
           fi
           cargo-anneal setup
 

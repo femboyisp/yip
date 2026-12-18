@@ -31,13 +31,13 @@ unit, path = sys.argv[1], sys.argv[2]
 with open(path) as f:
     r = json.load(f)
 status = r.get("status")
-taint = r.get("taint_reasons") or []
+taint = r.get("taint_reasons")
 sandbox = r.get("elaboration_sandbox")
 print(f"[anneal] {unit}: status={status} sandbox={sandbox} taint={taint}")
 if status != "selected_unit_verified":
     sys.exit(f"FAIL: {unit} status={status!r}, expected 'selected_unit_verified'")
-if taint:
-    sys.exit(f"FAIL: {unit} has non-empty taint_reasons={taint!r}")
+if taint != []:
+    sys.exit(f"FAIL: {unit} expected taint_reasons == [], got {taint!r}")
 PY
 done
 
