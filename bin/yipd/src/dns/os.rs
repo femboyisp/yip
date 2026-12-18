@@ -19,7 +19,7 @@
 //!   restores the backup on graceful shutdown.
 
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -229,7 +229,25 @@ impl OsDnsOps for RealOsDnsOps {
     }
 
     fn create_dir_0700(&self, path: &Path) -> io::Result<()> {
-        fs::create_dir_all(path)?;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to use symlinked state directory {}",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -244,7 +262,7 @@ impl OsDnsOps for RealOsDnsOps {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = opts.open(path)?;
         file.write_all(content.as_bytes())?;
@@ -252,7 +270,7 @@ impl OsDnsOps for RealOsDnsOps {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
         }
         Ok(())
     }
@@ -266,13 +284,21 @@ impl OsDnsOps for RealOsDnsOps {
         let tmp_path = parent.join(format!(".{file_name}.yipd.tmp.{}", std::process::id()));
 
         let write_result = (|| -> io::Result<()> {
-            let mut file = File::create(&tmp_path)?;
+            let _ = fs::remove_file(&tmp_path);
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o644).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut file = opts.open(&tmp_path)?;
             file.write_all(content.as_bytes())?;
             file.sync_all()?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644))?;
+                file.set_permissions(fs::Permissions::from_mode(0o644))?;
             }
             fs::rename(&tmp_path, target)?;
             Ok(())
