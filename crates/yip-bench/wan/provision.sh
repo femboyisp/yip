@@ -98,11 +98,11 @@ REMOTE
 #   any single stream near 800 Mbit/s whatever the tunnel;
 # - fq qdisc for paced TCP.
 TUNE="net.core.rmem_max=67108864 net.core.wmem_max=67108864 net.core.netdev_max_backlog=10000 \
-net.ipv4.tcp_rmem=4096_131072_67108864 net.ipv4.tcp_wmem=4096_65536_67108864 net.core.default_qdisc=fq"
-tune() {
-    local t; t="$(tr '_' ' ' <<<"$TUNE")"
+net.ipv4.tcp_rmem=4096:131072:67108864 net.ipv4.tcp_wmem=4096:65536:67108864 net.core.default_qdisc=fq"
+tune() { # multi-value settings use ':' between values in TUNE
     for h in A B; do
-        "$h" "for kv in $(printf '%q ' $TUNE); do sysctl -qw \"\$(tr '_' ' ' <<<\"\$kv\")\"; done"
+        "$h" "set -e; for kv in $TUNE; do sysctl -qw \"\${kv%%=*}=\$(tr ':' ' ' <<<\"\${kv#*=}\")\"; done; \
+              sysctl -n net.ipv4.tcp_rmem net.core.default_qdisc" >&2 || die "host tuning failed on $h"
     done
     fact host "sysctl=$(tr ' ' ',' <<<"$(echo $TUNE)")"
 }

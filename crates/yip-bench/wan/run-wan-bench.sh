@@ -6,7 +6,8 @@
 # netem loss sweep with in-tunnel effective loss, RTT p50/p99 and TCP goodput.
 # Writes results/<ts>/wan.csv and results/<ts>/facts.txt.
 #
-# Env: DUR (s per TCP run, 12), UDP_DUR (10), UDP_RATE (iperf3 -b, 2G),
+# Env: DUR (s per TCP run, 12), UDP_DUR (10), UDP_RATE (iperf3 -b per stream, 0 = unlimited),
+#      UDP_STREAMS (4),
 #      PING_COUNT (per loss step, 200), ONLY="yip wireguard" to run a subset.
 SUITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
@@ -16,7 +17,8 @@ SUITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 DUR="${DUR:-12}"
 UDP_DUR="${UDP_DUR:-10}"
-UDP_RATE="${UDP_RATE:-2G}"
+UDP_RATE="${UDP_RATE:-0}"      # iperf3 -b: 0 = as fast as the sender can go
+UDP_STREAMS="${UDP_STREAMS:-4}"
 PING_COUNT="${PING_COUNT:-200}"
 PING_INTERVAL="${PING_INTERVAL:-0.02}"
 LOSS_STEPS=(0 1 3 5 10)
@@ -31,7 +33,7 @@ RESULTS_DIR="$SUITE_DIR/results/$TS"; mkdir -p "$RESULTS_DIR"
 CSV_FILE="$RESULTS_DIR/wan.csv"; echo "$CSV_HEADER" > "$CSV_FILE"
 FACTS_FILE="$RESULTS_DIR/facts.txt"
 [[ -f "$SUITE_DIR/results/.facts" ]] && cp "$SUITE_DIR/results/.facts" "$FACTS_FILE"
-fact run "dur_s=$DUR udp_dur_s=$UDP_DUR udp_rate=$UDP_RATE ping_count=$PING_COUNT ping_interval_s=$PING_INTERVAL loss_steps=${LOSS_STEPS[*]// /,}"
+fact run "dur_s=$DUR udp_dur_s=$UDP_DUR udp_rate=${UDP_RATE/#0/unlimited} udp_streams=$UDP_STREAMS ping_count=$PING_COUNT ping_interval_s=$PING_INTERVAL loss_steps=${LOSS_STEPS[*]// /,}"
 log "results -> $RESULTS_DIR (egress=$EGRESS)"
 
 iperf_up()   { B "systemctl stop yipbench-iperf 2>/dev/null; systemctl reset-failed yipbench-iperf 2>/dev/null; \
@@ -77,14 +79,14 @@ tcp_tput() { # <tunnel> <dst> <streams>
 
 udp_tput() { # <tunnel> <dst>
     local j mbps jit loss
-    j="$(A "iperf3 -c $2 -p $IPERF_PORT -u -b $UDP_RATE -l 1200 -t $UDP_DUR -J 2>/dev/null")"
+    j="$(A "iperf3 -c $2 -p $IPERF_PORT -u -b $UDP_RATE -P $UDP_STREAMS -l 1200 -t $UDP_DUR -J 2>/dev/null")"
     mbps="$(rnd "$(jget end.sum.bits_per_second <<<"$j" 2>/dev/null || echo 0)" 1 1e6)"
     [[ "$mbps" == "0.0" ]] && { warn "$1 udp: no data"; return; }
     jit="$(rnd "$(jget end.sum.jitter_ms <<<"$j" 2>/dev/null || echo 0)" 3)"
     loss="$(rnd "$(jget end.sum.lost_percent <<<"$j" 2>/dev/null || echo 0)" 2)"
-    csv_row "$1" udp_throughput "offered=$UDP_RATE" mbit_s "$mbps" clean
-    csv_row "$1" udp_jitter     "offered=$UDP_RATE" ms     "$jit"  clean
-    csv_row "$1" udp_loss       "offered=$UDP_RATE" pct    "$loss" clean
+    csv_row "$1" udp_throughput "offered=${UDP_RATE/#0/unlimited}x$UDP_STREAMS" mbit_s "$mbps" clean
+    csv_row "$1" udp_jitter     "offered=${UDP_RATE/#0/unlimited}x$UDP_STREAMS" ms     "$jit"  clean
+    csv_row "$1" udp_loss       "offered=${UDP_RATE/#0/unlimited}x$UDP_STREAMS" pct    "$loss" clean
     log "  $1 UDP @$UDP_RATE: $mbps Mbit/s delivered, jitter $jit ms, loss $loss%"
 }
 

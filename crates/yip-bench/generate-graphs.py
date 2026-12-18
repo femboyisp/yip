@@ -74,6 +74,7 @@ IO_STYLE = {
     "recvmmsg": ("yip epoll + recvmmsg/GSO", "#38bdf8", "", 2.4),
     "io_uring": ("yip io_uring", "#00ff88", "5,3", 2.4),
     "af_xdp":   ("yip AF_XDP", COLOR_YIP, "", 3.2),
+    "pipeline": ("yip threaded pipeline (x = workers)", "#f472b6", "5,3", 2.4),
     # All-core references, measured once (shards=0) and drawn flat.
     "wireguard": ("WireGuard (kernel, all cores)", "#38bdf8", "2,4", 1.6),
     "baseline":  ("No tunnel (all cores)", "#737373", "4,4", 1.5),
@@ -598,7 +599,7 @@ def generate_multicore_scaling_chart(scale) -> str:
     streams = "/".join(scale["streams"])
     return line_chart(
         title, f"{scale['hosts']} ({scale['instance']}) \u00b7 iperf3 {streams} streams through one tunnel",
-        series, IO_STYLE, ["baseline", "wireguard", "recvmmsg", "io_uring", "af_xdp"], xs,
+        series, IO_STYLE, ["baseline", "wireguard", "pipeline", "recvmmsg", "io_uring", "af_xdp"], xs,
         "Worker shards (one core each)", "Throughput (Gbit/s)",
         f"Measured {scale['date']} \u00b7 {scale['hosts']} \u00b7 yip {scale['commit']} \u00b7 crates/yip-bench/results/scale.csv",
         x_fmt=lambda x: str(x))

@@ -208,7 +208,7 @@ controller, the Nebula lighthouse, the OpenZiti controller, the Netmaker server)
 each tunnel:
 
 - `iperf3` TCP, 1 and 4 streams, CUBIC;
-- `iperf3` UDP offered at 2 Gbit/s with 1200-byte datagrams (delivered rate, jitter, loss);
+- `iperf3` UDP, 4 streams with no rate cap and 1200-byte datagrams (delivered rate, jitter, loss);
 - RTT idle and under a TCP load;
 - CPU on both hosts during a 4-stream run: all-core average **and the busiest core**, which shows
   when a single-threaded tunnel is CPU-bound;
@@ -237,8 +237,11 @@ random loss, but CUBIC is the default on Linux, Windows and macOS, so the harnes
 private IPs (the public-IP path is capped well below the NIC). The default pair is
 `c6in.16xlarge` (64 vCPUs, 100 Gbit/s NIC), so the NIC is not the limit. One yip tunnel carries 32
 parallel TCP streams while the sweep varies `shards` (1, 2, 4, 8, 16) for each driver (`epoll`,
-`uring`, `xdp`), with `pipeline = off` so every step uses the same data plane. The bare path and
-kernel WireGuard, at all cores, are drawn as flat reference lines.
+`uring`, `xdp`), with `pipeline = off` so every step uses the same data plane. A second series runs the threaded
+pipeline (yipd's default for one peer: one shard, `pipeline = on`) at 1, 2, 4 and 8 pipeline
+workers. The bare path and
+kernel WireGuard, at all cores, are drawn as flat reference lines. Inter-region AWS traffic is
+capped per flow by AWS, so the WAN run cannot show multi-gigabit rates; this run can.
 
 ### Local: network namespaces
 
