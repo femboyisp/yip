@@ -2087,11 +2087,7 @@ impl PeerManager {
         std::sync::Arc::clone(&self.metrics)
     }
 
-    /// Set or inject a custom metrics registry.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "metrics registry injection helper")
-    )]
+    /// Use `metrics` as this manager's registry; shards share one (#514).
     pub fn set_metrics(&mut self, metrics: std::sync::Arc<crate::metrics::MetricsRegistry>) {
         self.metrics = metrics;
     }
@@ -2651,7 +2647,8 @@ impl PeerManager {
 
         self.refresh_allowed_ips();
         self.sync_ctrl_kernel_routes();
-        self.metrics.update_peer_stats(self.list_peers());
+        self.metrics
+            .update_shard_peer_stats(self.shard_id, self.list_peers());
     }
 
     fn forget_ctrl_peer(&mut self, pk: &[u8; 32]) {
@@ -2732,6 +2729,11 @@ impl PeerManager {
     }
 
     /// Set current worker shard id for multi-queue worker scaling.
+    /// This manager's shard index (0 when not sharded).
+    pub fn shard_id(&self) -> usize {
+        self.shard_id
+    }
+
     pub fn set_shard_id(&mut self, shard_id: usize) {
         self.shard_id = shard_id;
     }
@@ -3182,7 +3184,8 @@ impl PeerManager {
             daita_engine: None,
         });
         self.idle_until_ms.push(0);
-        self.metrics.update_peer_stats(self.list_peers());
+        self.metrics
+            .update_shard_peer_stats(self.shard_id, self.list_peers());
         Ok(())
     }
 
@@ -3227,7 +3230,8 @@ impl PeerManager {
             }
         }
 
-        self.metrics.update_peer_stats(self.list_peers());
+        self.metrics
+            .update_shard_peer_stats(self.shard_id, self.list_peers());
         if self.shard_id == 0 && self.num_shards > 1 {
             self.peer_removals.push(*pubkey);
         }
@@ -3459,7 +3463,8 @@ impl PeerManager {
             &reload_v4,
         );
 
-        self.metrics.update_peer_stats(self.list_peers());
+        self.metrics
+            .update_shard_peer_stats(self.shard_id, self.list_peers());
 
         if self.shard_id == 0 && self.num_shards > 1 {
             self.config_reloads.push(custom_path.map(|s| s.to_string()));
@@ -4627,6 +4632,24 @@ impl PeerManager {
         }
     }
 
+    /// Publishes this shard's per-peer statistics every 500 ms, or 1 ms per
+    /// peer for big meshes: building every peer's stats is the costliest
+    /// thing a tick does at 5,000 peers. Every shard publishes (#514): the
+    /// data plane of any shard carries part of a peer's traffic.
+    fn publish_peer_stats_if_due(&mut self, now_ms: u64) {
+        let metrics_iv = 500u64.max(u64::try_from(self.peers.len()).unwrap_or(u64::MAX));
+        let since_metrics = now_ms.saturating_sub(self.last_metrics_update_ms);
+        if since_metrics >= metrics_iv
+            || self.last_metrics_update_ms == 0
+            || (self.peer_stats_dirty && since_metrics >= PEER_STATS_DIRTY_MS)
+        {
+            self.peer_stats_dirty = false;
+            self.last_metrics_update_ms = now_ms.max(1);
+            self.metrics
+                .update_shard_peer_stats(self.shard_id, self.list_peers());
+        }
+    }
+
     fn tick_dispatch(&mut self, now_ms: u64) -> Option<&[EgressDatagram]> {
         self.tick_egress.clear();
         self.last_tick_ms = now_ms;
@@ -4636,6 +4659,7 @@ impl PeerManager {
         // path state machine escalation, rekey scheduling, and registration refresh are
         // strictly owned by Shard 0 to prevent multi-shard handshake glare and epoch collisions.
         if self.num_shards > 1 && self.shard_id != 0 {
+            self.publish_peer_stats_if_due(now_ms);
             for i in 0..self.peers.len() {
                 if !self.peer_tick_due(i, now_ms) {
                     continue;
@@ -4686,18 +4710,7 @@ impl PeerManager {
             };
         }
 
-        // Every 500 ms, or 1 ms per peer for big meshes: building every
-        // peer's stats is the costliest thing a tick does at 5,000 peers.
-        let metrics_iv = 500u64.max(u64::try_from(self.peers.len()).unwrap_or(u64::MAX));
-        let since_metrics = now_ms.saturating_sub(self.last_metrics_update_ms);
-        if since_metrics >= metrics_iv
-            || self.last_metrics_update_ms == 0
-            || (self.peer_stats_dirty && since_metrics >= PEER_STATS_DIRTY_MS)
-        {
-            self.peer_stats_dirty = false;
-            self.last_metrics_update_ms = now_ms.max(1);
-            self.metrics.update_peer_stats(self.list_peers());
-        }
+        self.publish_peer_stats_if_due(now_ms);
 
         // ── yip-ctrl live netmap delta sync (#370), off-thread ────────────────
         // Before the relays' turn: the controller's relay list (on a restart,

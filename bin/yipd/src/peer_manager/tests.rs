@@ -8180,3 +8180,45 @@ fn a_new_session_on_a_carrying_relay_is_announced_on_the_next_tick() {
     let _ = pm.on_udp(mock_server2(), &dg, 600);
     assert_eq!(pm.relay_pass_ms, Some(256));
 }
+
+#[test]
+fn worker_shard_traffic_reaches_the_shared_per_peer_stats() {
+    // #514: a worker shard carries part of a peer's traffic. Its tick must
+    // publish that peer's counters into the registry every shard shares, or
+    // `yipctl peers` and `top` report 0 B for a busy tunnel.
+    let peer = PeerConfig {
+        public_key: [7u8; 32],
+        endpoint: Some("10.0.0.9:9000".parse().unwrap()),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+    let shared = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
+    let mut shards: Vec<PeerManager> = (0..2)
+        .map(|id| {
+            let kp = generate_keypair();
+            let mut pm = PeerManager::new(
+                kp.private,
+                kp.public,
+                std::slice::from_ref(&peer),
+                TunnelMode::L3Tun,
+                None,
+                None,
+                false,
+            );
+            pm.set_shard_id(id);
+            pm.num_shards = 2;
+            pm.set_metrics(std::sync::Arc::clone(&shared));
+            pm
+        })
+        .collect();
+    shards[1].peers[0].tx_bytes = 9_000;
+    shards[1].peers[0].rx_bytes = 1_000;
+    shards[0].peers[0].tx_bytes = 500;
+    for pm in &mut shards {
+        let _ = pm.tick(1_000);
+    }
+    let stats = shared.get_cached_peer_stats();
+    assert_eq!(stats.len(), 1);
+    assert_eq!((stats[0].tx_bytes, stats[0].rx_bytes), (9_500, 1_000));
+}
