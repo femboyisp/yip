@@ -271,7 +271,7 @@ impl NameTable {
                     slot.insert(claim);
                 }
                 Entry::Occupied(mut slot) => {
-                    if dedup_key(&claim) < dedup_key(slot.get()) {
+                    if dedup_key(&claim).cmp(&dedup_key(slot.get())) == std::cmp::Ordering::Less {
                         slot.insert(claim);
                     }
                 }
@@ -730,6 +730,10 @@ mod tests {
     fn sanitize_label_rejects_leading_whitespace_before_underscore_or_punycode() {
         assert_eq!(sanitize_label(" _ssh"), None);
         assert_eq!(sanitize_label(" xn--abc"), None);
+        let exact63 = "a".repeat(63);
+        assert_eq!(sanitize_label(&exact63).as_deref(), Some(exact63.as_str()));
+        let over64 = format!("{}z", "a".repeat(63));
+        assert_eq!(sanitize_label(&over64).as_deref(), Some(exact63.as_str()));
     }
 
     #[test]
