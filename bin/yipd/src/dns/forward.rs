@@ -14,6 +14,8 @@ use yip_dns::wire::{
     MAX_DNS_TCP_MSG,
 };
 
+use crate::metrics::{DnsUpstreamErrorReason, MetricsRegistry};
+
 /// Maximum concurrent in-flight upstream forwarding queries.
 pub const MAX_INFLIGHT_FORWARD_QUERIES: usize = 64;
 /// Per-upstream query timeout.
@@ -134,6 +136,7 @@ pub struct DnsForwarder {
     semaphore: Arc<Semaphore>,
     neg_cache: Arc<Mutex<NegativeFailureCache>>,
     timeout: Duration,
+    metrics: Option<Arc<MetricsRegistry>>,
 }
 
 impl Default for DnsForwarder {
@@ -163,7 +166,15 @@ impl DnsForwarder {
                 neg_ttl,
             ))),
             timeout,
+            metrics: None,
         }
+    }
+
+    /// Attach a lock-free [`MetricsRegistry`] to record upstream errors and latency.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Option<Arc<MetricsRegistry>>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// Forward `raw_query` to the first succeeding upstream in `upstreams`.
@@ -179,10 +190,15 @@ impl DnsForwarder {
         upstreams: &[SocketAddr],
         is_tcp_client: bool,
     ) -> Result<Vec<u8>, ForwardError> {
-        let _permit = self
-            .semaphore
-            .try_acquire()
-            .map_err(|_| ForwardError::Saturated)?;
+        let _permit = match self.semaphore.try_acquire() {
+            Ok(permit) => permit,
+            Err(_) => {
+                if let Some(ref m) = self.metrics {
+                    m.record_dns_upstream_error(DnsUpstreamErrorReason::Saturated);
+                }
+                return Err(ForwardError::Saturated);
+            }
+        };
 
         if upstreams.is_empty() || raw_query.len() < DNS_HEADER_LEN {
             return Err(ForwardError::NoUpstreams);
@@ -203,10 +219,17 @@ impl DnsForwarder {
             let mut outbound = raw_query.to_vec();
             outbound[0..2].copy_from_slice(&upstream_txid.to_be_bytes());
 
+            let started = Instant::now();
             match exchange_with_upstream(&outbound, upstream_txid, upstream, self.timeout).await {
                 Ok(mut reply) => {
+                    if let Some(ref m) = self.metrics {
+                        m.record_dns_upstream_latency(started.elapsed());
+                    }
                     let rcode_low = reply[3] & 0x0F;
                     if rcode_low == RCODE_SERVFAIL {
+                        if let Some(ref m) = self.metrics {
+                            m.record_dns_upstream_error(DnsUpstreamErrorReason::ServFail);
+                        }
                         if let Ok(mut cache) = self.neg_cache.lock() {
                             cache.record_failure(
                                 qname_lower.clone(),
@@ -226,7 +249,15 @@ impl DnsForwarder {
                     };
                     return Ok(final_wire);
                 }
-                Err(()) => {
+                Err(err) => {
+                    if let Some(ref m) = self.metrics {
+                        m.record_dns_upstream_latency(started.elapsed());
+                        let reason = match err {
+                            UpstreamExchangeError::Timeout => DnsUpstreamErrorReason::Timeout,
+                            UpstreamExchangeError::Io => DnsUpstreamErrorReason::Io,
+                        };
+                        m.record_dns_upstream_error(reason);
+                    }
                     if let Ok(mut cache) = self.neg_cache.lock() {
                         cache.record_failure(
                             qname_lower.clone(),
@@ -274,12 +305,18 @@ fn random_txid() -> u16 {
     u16::from_be_bytes(bytes)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpstreamExchangeError {
+    Timeout,
+    Io,
+}
+
 async fn exchange_with_upstream(
     outbound: &[u8],
     expected_txid: u16,
     upstream: SocketAddr,
     timeout: Duration,
-) -> Result<Vec<u8>, ()> {
+) -> Result<Vec<u8>, UpstreamExchangeError> {
     let udp_reply = exchange_udp(outbound, expected_txid, upstream, timeout).await?;
     let truncated = (udp_reply[2] & 0x02) != 0;
     if truncated {
@@ -295,26 +332,32 @@ async fn exchange_udp(
     expected_txid: u16,
     upstream: SocketAddr,
     timeout: Duration,
-) -> Result<Vec<u8>, ()> {
+) -> Result<Vec<u8>, UpstreamExchangeError> {
     let bind_addr: SocketAddr = match upstream {
         SocketAddr::V4(_) => SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0),
         SocketAddr::V6(_) => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
     };
-    let sock = UdpSocket::bind(bind_addr).await.map_err(|_| ())?;
-    sock.connect(upstream).await.map_err(|_| ())?;
-    sock.send(outbound).await.map_err(|_| ())?;
+    let sock = UdpSocket::bind(bind_addr)
+        .await
+        .map_err(|_| UpstreamExchangeError::Io)?;
+    sock.connect(upstream)
+        .await
+        .map_err(|_| UpstreamExchangeError::Io)?;
+    sock.send(outbound)
+        .await
+        .map_err(|_| UpstreamExchangeError::Io)?;
 
     let deadline = tokio::time::Instant::now() + timeout;
     let mut buf = vec![0u8; MAX_DNS_TCP_MSG];
     for _ in 0..4 {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err(());
+            return Err(UpstreamExchangeError::Timeout);
         }
         let n = tokio::time::timeout(remaining, sock.recv(&mut buf))
             .await
-            .map_err(|_| ())?
-            .map_err(|_| ())?;
+            .map_err(|_| UpstreamExchangeError::Timeout)?
+            .map_err(|_| UpstreamExchangeError::Io)?;
         if n < DNS_HEADER_LEN {
             continue;
         }
@@ -325,7 +368,7 @@ async fn exchange_udp(
             return Ok(buf);
         }
     }
-    Err(())
+    Err(UpstreamExchangeError::Io)
 }
 
 async fn exchange_tcp(
@@ -333,17 +376,17 @@ async fn exchange_tcp(
     expected_txid: u16,
     upstream: SocketAddr,
     timeout: Duration,
-) -> Result<Vec<u8>, ()> {
+) -> Result<Vec<u8>, UpstreamExchangeError> {
     if outbound.len() > u16::MAX as usize {
-        return Err(());
+        return Err(UpstreamExchangeError::Io);
     }
     let deadline = tokio::time::Instant::now() + timeout;
 
     let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
     let mut stream = tokio::time::timeout(rem, TcpStream::connect(upstream))
         .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?;
+        .map_err(|_| UpstreamExchangeError::Timeout)?
+        .map_err(|_| UpstreamExchangeError::Io)?;
 
     let mut frame = Vec::with_capacity(2 + outbound.len());
     frame.extend_from_slice(&(outbound.len() as u16).to_be_bytes());
@@ -352,33 +395,33 @@ async fn exchange_tcp(
     let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
     tokio::time::timeout(rem, stream.write_all(&frame))
         .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?;
+        .map_err(|_| UpstreamExchangeError::Timeout)?
+        .map_err(|_| UpstreamExchangeError::Io)?;
 
     let mut len_buf = [0u8; 2];
     let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
     tokio::time::timeout(rem, stream.read_exact(&mut len_buf))
         .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?;
+        .map_err(|_| UpstreamExchangeError::Timeout)?
+        .map_err(|_| UpstreamExchangeError::Io)?;
 
     let msg_len = u16::from_be_bytes(len_buf) as usize;
     if !(DNS_HEADER_LEN..=MAX_DNS_TCP_MSG).contains(&msg_len) {
-        return Err(());
+        return Err(UpstreamExchangeError::Io);
     }
 
     let mut body = vec![0u8; msg_len];
     let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
     tokio::time::timeout(rem, stream.read_exact(&mut body))
         .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?;
+        .map_err(|_| UpstreamExchangeError::Timeout)?
+        .map_err(|_| UpstreamExchangeError::Io)?;
 
     let reply_txid = u16::from_be_bytes([body[0], body[1]]);
     let is_response = (body[2] & 0x80) != 0;
     if is_response && reply_txid == expected_txid {
         Ok(body)
     } else {
-        Err(())
+        Err(UpstreamExchangeError::Io)
     }
 }

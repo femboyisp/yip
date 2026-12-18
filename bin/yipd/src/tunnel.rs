@@ -650,10 +650,11 @@ pub(crate) fn start_dns_if_enabled(manager: &mut PeerManager, config: &Config) {
         allow_cidrs: config.dns_allow_cidrs.clone(),
         listen_addr,
     };
-    let handle = std::sync::Arc::new(crate::dns::DnsHandle::start(
+    let handle = std::sync::Arc::new(crate::dns::DnsHandle::start_with_metrics(
         initial,
         config.dns_mode,
         config.device.clone(),
+        Some(manager.metrics()),
     ));
     manager.set_dns(
         handle,

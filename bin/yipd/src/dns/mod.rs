@@ -20,6 +20,7 @@ use yip_dns::split::{RuleOrigin, SplitDnsRule, SplitDnsTable};
 use yip_membership::names::{NameTable, ResolvedName};
 
 pub use crate::config::{DnsMode, IpCidr};
+use crate::metrics::MetricsRegistry;
 
 const SYSTEMD_RESOLVED_STUB: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 53);
 const SYSTEMD_RESOLVED_PROXY_STUB: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 54);
@@ -135,7 +136,11 @@ pub fn warn_exit_node_without_os_dns(has_exit_route: bool, dns_mode: DnsMode) {
     }
 }
 
-fn sanitize_snapshot(mut snapshot: DnsSnapshot, loop_counter: &AtomicU64) -> DnsSnapshot {
+fn sanitize_snapshot(
+    mut snapshot: DnsSnapshot,
+    loop_counter: &AtomicU64,
+    metrics: Option<&MetricsRegistry>,
+) -> DnsSnapshot {
     let listen_ip = snapshot.listen_addr.ip();
     let own_v6 = snapshot.own_overlay_ipv6;
 
@@ -143,6 +148,9 @@ fn sanitize_snapshot(mut snapshot: DnsSnapshot, loop_counter: &AtomicU64) -> Dns
         filter_looping_upstreams(&snapshot.fallback_upstreams, listen_ip, own_v6);
     if stripped_fb > 0 {
         loop_counter.fetch_add(stripped_fb as u64, Ordering::Relaxed);
+        if let Some(m) = metrics {
+            m.record_dns_loop_prevented(stripped_fb as u64);
+        }
     }
     snapshot.fallback_upstreams = filtered_fallback;
 
@@ -167,6 +175,9 @@ fn sanitize_snapshot(mut snapshot: DnsSnapshot, loop_counter: &AtomicU64) -> Dns
     }
     if stripped_split > 0 {
         loop_counter.fetch_add(stripped_split as u64, Ordering::Relaxed);
+        if let Some(m) = metrics {
+            m.record_dns_loop_prevented(stripped_split as u64);
+        }
         snapshot.split = SplitDnsTable::build(&local_rules, &ctrl_rules);
     }
 
@@ -180,6 +191,7 @@ pub struct DnsHandle {
     os_backend: Arc<RwLock<String>>,
     actual_listen_addr: Arc<RwLock<Option<SocketAddr>>>,
     loop_prevented: Arc<AtomicU64>,
+    metrics: Option<Arc<MetricsRegistry>>,
     dev: String,
     dns_mode: Mutex<DnsMode>,
     os_manager: Arc<Mutex<os::OsDnsManager>>,
@@ -232,12 +244,24 @@ impl DnsHandle {
     /// remains valid with `actual_listen_addr() == None`.
     #[must_use]
     pub fn start(initial_snapshot: DnsSnapshot, dns_mode: DnsMode, dev: impl Into<String>) -> Self {
-        Self::start_with_ops(
+        Self::start_with_metrics(initial_snapshot, dns_mode, dev, None)
+    }
+
+    /// Start the DNS stub server wired to a lock-free [`MetricsRegistry`].
+    #[must_use]
+    pub fn start_with_metrics(
+        initial_snapshot: DnsSnapshot,
+        dns_mode: DnsMode,
+        dev: impl Into<String>,
+        metrics: Option<Arc<MetricsRegistry>>,
+    ) -> Self {
+        Self::start_with_ops_and_metrics(
             initial_snapshot,
             dns_mode,
             dev,
-            forward::DnsForwarder::new(),
+            forward::DnsForwarder::new().with_metrics(metrics.clone()),
             Arc::new(os::RealOsDnsOps),
+            metrics,
         )
     }
 
@@ -249,12 +273,13 @@ impl DnsHandle {
         dev: impl Into<String>,
         forwarder: forward::DnsForwarder,
     ) -> Self {
-        Self::start_with_ops(
+        Self::start_with_ops_and_metrics(
             initial_snapshot,
             dns_mode,
             dev,
             forwarder,
             Arc::new(os::RealOsDnsOps),
+            None,
         )
     }
 
@@ -268,8 +293,21 @@ impl DnsHandle {
         forwarder: forward::DnsForwarder,
         ops: Arc<dyn os::OsDnsOps>,
     ) -> Self {
+        Self::start_with_ops_and_metrics(initial_snapshot, dns_mode, dev, forwarder, ops, None)
+    }
+
+    /// Start the DNS stub server with custom forwarder, OS adapter ops, and metrics registry.
+    #[must_use]
+    pub fn start_with_ops_and_metrics(
+        initial_snapshot: DnsSnapshot,
+        dns_mode: DnsMode,
+        dev: impl Into<String>,
+        forwarder: forward::DnsForwarder,
+        ops: Arc<dyn os::OsDnsOps>,
+        metrics: Option<Arc<MetricsRegistry>>,
+    ) -> Self {
         let loop_prevented = Arc::new(AtomicU64::new(0));
-        let sanitized = sanitize_snapshot(initial_snapshot, &loop_prevented);
+        let sanitized = sanitize_snapshot(initial_snapshot, &loop_prevented, metrics.as_deref());
         let listen_addr = sanitized.listen_addr;
 
         let snapshot = Arc::new(RwLock::new(Arc::new(sanitized)));
@@ -281,6 +319,8 @@ impl DnsHandle {
 
         let snap_for_thread = Arc::clone(&snapshot);
         let actual_for_thread = Arc::clone(&actual_listen_addr);
+        let metrics_for_thread = metrics.clone();
+        let forwarder = forwarder.with_metrics(metrics.clone());
 
         let thread = std::thread::Builder::new()
             .name("yipd-dns".to_owned())
@@ -303,7 +343,14 @@ impl DnsHandle {
                         *guard = bound;
                     }
                     let _ = ready_tx.send(bound);
-                    server::run_server(sockets, snap_for_thread, forwarder, shutdown_rx).await;
+                    server::run_server(
+                        sockets,
+                        snap_for_thread,
+                        forwarder,
+                        metrics_for_thread,
+                        shutdown_rx,
+                    )
+                    .await;
                 });
             })
             .ok();
@@ -317,6 +364,7 @@ impl DnsHandle {
             os_backend,
             actual_listen_addr,
             loop_prevented,
+            metrics,
             dev: dev.into(),
             dns_mode: Mutex::new(dns_mode),
             os_manager: Arc::new(Mutex::new(os::OsDnsManager::with_ops(ops))),
@@ -343,7 +391,7 @@ impl DnsHandle {
             .iter()
             .map(|r| r.domain.as_str())
             .collect();
-        let sanitized = sanitize_snapshot(snapshot, &self.loop_prevented);
+        let sanitized = sanitize_snapshot(snapshot, &self.loop_prevented, self.metrics.as_deref());
         let new_domains: Vec<&str> = sanitized
             .split
             .rules()
@@ -419,7 +467,8 @@ impl DnsHandle {
         if let Ok(mut guard) = self.snapshot.write() {
             let mut updated = (**guard).clone();
             updated.fallback_upstreams = upstreams;
-            let sanitized = sanitize_snapshot(updated, &self.loop_prevented);
+            let sanitized =
+                sanitize_snapshot(updated, &self.loop_prevented, self.metrics.as_deref());
             *guard = Arc::new(sanitized);
         }
     }
@@ -439,6 +488,7 @@ impl DnsHandle {
         let os_manager = Arc::clone(&self.os_manager);
         let snapshot = Arc::clone(&self.snapshot);
         let loop_prevented = Arc::clone(&self.loop_prevented);
+        let metrics = self.metrics.clone();
 
         let handle = std::thread::Builder::new()
             .name("yipd-dns-watch".to_owned())
@@ -475,7 +525,8 @@ impl DnsHandle {
                         if let Ok(mut guard) = snapshot.write() {
                             let mut updated = (**guard).clone();
                             updated.fallback_upstreams = new_upstreams;
-                            let sanitized = sanitize_snapshot(updated, &loop_prevented);
+                            let sanitized =
+                                sanitize_snapshot(updated, &loop_prevented, metrics.as_deref());
                             *guard = Arc::new(sanitized);
                         }
                     }
