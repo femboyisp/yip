@@ -789,8 +789,12 @@ pub struct PeerManager {
     name_table: std::sync::Arc<NameTable>,
     /// Local device name (CA-pinned cert name, configured `device_name`, or renamed value).
     local_device_name: Option<String>,
-    /// Configured mesh network name for DNS display (default `"yip"`).
-    network_name: String,
+    /// Explicit local `network_name` override from config (takes precedence over controller `mesh_name`).
+    local_network_name: Option<String>,
+    /// Vetted controller-supplied `mesh_name` from `NetmapDelta.dns` (#375).
+    ctrl_mesh_name: Option<String>,
+    /// Vetted controller-supplied split-DNS rules from `NetmapDelta.dns` (#375).
+    ctrl_split_dns: Vec<yip_dns::split::SplitDnsRule>,
     /// Configured DNS suffix (default `"internal"`).
     dns_suffix: String,
     /// Count of successful local renames performed on this manager.
@@ -1096,7 +1100,9 @@ impl PeerManager {
             ctrl_cert_names: HashMap::new(),
             name_table: std::sync::Arc::new(NameTable::default()),
             local_device_name: initial_local_device_name,
-            network_name: crate::config::DEFAULT_NETWORK_NAME.to_string(),
+            local_network_name: None,
+            ctrl_mesh_name: None,
+            ctrl_split_dns: Vec::new(),
             dns_suffix: crate::config::DEFAULT_DNS_SUFFIX.to_string(),
             rename_count: 0,
             last_static_rename_ms: None,
@@ -2344,10 +2350,10 @@ impl PeerManager {
     pub fn set_naming_config(
         &mut self,
         device_name: Option<String>,
-        network_name: String,
+        network_name: Option<String>,
         dns_suffix: String,
     ) {
-        self.network_name = network_name;
+        self.local_network_name = network_name;
         self.dns_suffix = dns_suffix;
         let pinned = self
             .membership
@@ -2370,9 +2376,22 @@ impl PeerManager {
             .or_else(|| self.local_device_name.clone())
     }
 
-    /// Configured mesh network name (default `"yip"`).
+    /// Effective mesh network name: local `network_name` override > controller `mesh_name` > `"yip"`.
     pub fn network_name(&self) -> &str {
-        &self.network_name
+        self.local_network_name
+            .as_deref()
+            .or(self.ctrl_mesh_name.as_deref())
+            .unwrap_or(crate::config::DEFAULT_NETWORK_NAME)
+    }
+
+    /// Vetted controller-supplied split-DNS rules (#375).
+    pub fn ctrl_split_dns(&self) -> &[yip_dns::split::SplitDnsRule] {
+        &self.ctrl_split_dns
+    }
+
+    /// Vetted controller-supplied mesh network name, if any (#375).
+    pub fn ctrl_mesh_name(&self) -> Option<&str> {
+        self.ctrl_mesh_name.as_deref()
     }
 
     /// Configured mesh DNS suffix (default `"internal"`).
@@ -2864,6 +2883,7 @@ impl PeerManager {
             keepalive: delta.keepalive,
             // Checked where it is used (`set_relay_list`); workers ignore it.
             relays: delta.relays.clone(),
+            dns: None,
         };
         if delta.keepalive {
             return out;
@@ -2999,6 +3019,64 @@ impl PeerManager {
                     out.remove_peers.push(h.clone());
                 }
             }
+        }
+        if let Some(ref dns_cfg) = delta.dns {
+            let mut self_ips = vec![
+                std::net::IpAddr::V6(node_addr(&self.local_pub)),
+                std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53)),
+                std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 54)),
+            ];
+            if let Some((ip4, _)) = self.local_ipv4 {
+                self_ips.push(std::net::IpAddr::V4(ip4));
+            }
+            let mesh_name = dns_cfg
+                .mesh_name
+                .as_deref()
+                .and_then(|n| yip_membership::names::validate_label(n).ok());
+            let mut seen_domains = HashSet::new();
+            let mut vetted_rules = Vec::with_capacity(
+                dns_cfg
+                    .split_dns
+                    .len()
+                    .min(yip_dns::split::MAX_SPLIT_DNS_RULES),
+            );
+            for rule in &dns_cfg.split_dns {
+                if vetted_rules.len() >= yip_dns::split::MAX_SPLIT_DNS_RULES {
+                    break;
+                }
+                let Ok(domain) = yip_dns::split::validate_domain(&rule.domain) else {
+                    continue;
+                };
+                if !seen_domains.insert(domain.clone()) {
+                    continue;
+                }
+                let mut seen_ups = HashSet::new();
+                let mut upstreams = Vec::with_capacity(
+                    rule.upstreams
+                        .len()
+                        .min(yip_dns::split::MAX_SPLIT_DNS_UPSTREAMS),
+                );
+                for raw in &rule.upstreams {
+                    if upstreams.len() >= yip_dns::split::MAX_SPLIT_DNS_UPSTREAMS {
+                        break;
+                    }
+                    let Ok(addr) = yip_dns::split::parse_and_validate_upstream(raw, &self_ips)
+                    else {
+                        continue;
+                    };
+                    if seen_ups.insert(addr) {
+                        upstreams.push(addr.to_string());
+                    }
+                }
+                if upstreams.is_empty() {
+                    continue;
+                }
+                vetted_rules.push(yip_proto::ctrl::CtrlSplitDnsRule { domain, upstreams });
+            }
+            out.dns = Some(yip_proto::ctrl::CtrlDnsConfig {
+                mesh_name,
+                split_dns: vetted_rules,
+            });
         }
         out
     }
@@ -3143,6 +3221,51 @@ impl PeerManager {
             } else {
                 self.ctrl_cert_names.remove(&pk);
             }
+        }
+
+        if let Some(ref dns_cfg) = delta.dns {
+            self.ctrl_mesh_name = dns_cfg
+                .mesh_name
+                .as_deref()
+                .and_then(|n| yip_membership::names::validate_label(n).ok());
+            let mut rules = Vec::with_capacity(
+                dns_cfg
+                    .split_dns
+                    .len()
+                    .min(yip_dns::split::MAX_SPLIT_DNS_RULES),
+            );
+            for rule in &dns_cfg.split_dns {
+                if rules.len() >= yip_dns::split::MAX_SPLIT_DNS_RULES {
+                    break;
+                }
+                let Ok(domain) = yip_dns::split::validate_domain(&rule.domain) else {
+                    continue;
+                };
+                let mut upstreams = Vec::with_capacity(
+                    rule.upstreams
+                        .len()
+                        .min(yip_dns::split::MAX_SPLIT_DNS_UPSTREAMS),
+                );
+                for raw in &rule.upstreams {
+                    if upstreams.len() >= yip_dns::split::MAX_SPLIT_DNS_UPSTREAMS {
+                        break;
+                    }
+                    if let Ok(addr) = yip_dns::split::parse_and_validate_upstream(raw, &[]) {
+                        if !upstreams.contains(&addr) {
+                            upstreams.push(addr);
+                        }
+                    }
+                }
+                if upstreams.is_empty() {
+                    continue;
+                }
+                rules.push(yip_dns::split::SplitDnsRule {
+                    domain,
+                    upstreams,
+                    origin: yip_dns::split::RuleOrigin::Controller,
+                });
+            }
+            self.ctrl_split_dns = rules;
         }
 
         self.refresh_allowed_ips();
@@ -4052,12 +4175,8 @@ impl PeerManager {
         );
 
         // 6. Update naming metadata (`network_name`, `dns_suffix`, `device_name`).
-        let new_network_name = new_config
-            .network_name
-            .clone()
-            .unwrap_or_else(|| crate::config::DEFAULT_NETWORK_NAME.to_string());
-        if self.network_name != new_network_name {
-            self.network_name = new_network_name;
+        if self.local_network_name != new_config.network_name {
+            self.local_network_name = new_config.network_name.clone();
         }
         self.dns_suffix = new_config.dns_suffix.clone();
         if let Some(ref new_name) = new_config.device_name {

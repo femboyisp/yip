@@ -705,10 +705,7 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
         });
     manager.set_naming_config(
         resolved_name,
-        config
-            .network_name
-            .clone()
-            .unwrap_or_else(|| crate::config::DEFAULT_NETWORK_NAME.to_string()),
+        config.network_name.clone(),
         config.dns_suffix.clone(),
     );
     // Opt-in idle cover traffic (3b Task 4): a no-op unless obf is also on

@@ -3484,6 +3484,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "yip-ca",
+ "yip-dns",
  "yip-membership",
  "yip-proto",
 ]
@@ -3678,6 +3679,7 @@ dependencies = [
  "yip-crypto",
  "yip-ctrl",
  "yip-device",
+ "yip-dns",
  "yip-io",
  "yip-membership",
  "yip-obf",

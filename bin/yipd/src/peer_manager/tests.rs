@@ -9039,6 +9039,7 @@ fn name_table_netmap_delta_ignores_unverified_cert_hex_without_membership() {
         remove_peers: Vec::new(),
         keepalive: false,
         relays: None,
+        dns: None,
     };
 
     pm.apply_vetted_netmap_delta(&delta);
