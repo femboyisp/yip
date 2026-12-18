@@ -1028,6 +1028,17 @@ mod tests {
     }
 
     #[test]
+    fn fresh_stats_from_a_shard_not_yet_reported_are_merged_too() {
+        // A shard whose first report has not arrived yet still gets a slot.
+        let reg = MetricsRegistry::new();
+        reg.update_shard_peer_stats(0, vec![stats(1, "established", 10, 1, 0, None, 1)]);
+        reg.update_shard_peer_stats(1, vec![stats(1, "established", 20, 2, 0, None, 1)]);
+        let got = reg.merged_peer_stats(3, vec![stats(1, "established", 300, 3, 0, None, 1)]);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].tx_bytes, got[0].rx_bytes), (330, 6));
+    }
+
+    #[test]
     fn single_shard_update_still_reports_as_is() {
         let reg = MetricsRegistry::new();
         reg.update_peer_stats(vec![stats(1, "established", 42, 7, 1, Some(3), 2)]);
