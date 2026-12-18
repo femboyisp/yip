@@ -49,7 +49,7 @@ fn usage() -> String {
     "usage: yip-ca <genkey|sign-cert|sign-roots|dealer-gen|serve|issue-token|enroll|network-id> [args]\n\
      \n\
      yip-ca genkey\n\
-     yip-ca sign-cert --member <hex32> --member-sign <hex32> --network <hex16> (--days <N> | --secs <N>) [--ca-private <hex>] [--pq-key <hex>] [--node-ipv4 <ip/cidr>] [--ipv4-pool <net/cidr> [--pool-state <file>]] [--advertise-routes <cidr,...>]\n\
+     yip-ca sign-cert --member <hex32> --member-sign <hex32> --network <hex16> (--days <N> | --secs <N>) [--ca-private <hex>] [--pq-key <hex>] [--node-ipv4 <ip/cidr>] [--ipv4-pool <net/cidr> [--pool-state <file>]] [--advertise-routes <cidr,...>] [--device-name <label>]\n\
      yip-ca sign-roots --roots <file> --version <N> [--ca-private <hex>]   (file lines: <pubkey hex> <ip:port> [<pq_public hex>])\n\
      yip-ca dealer-gen --threshold <T> --signers <N> --out-dir <DIR>\n\
      yip-ca serve --role coordinator --bind <ADDR> --threshold <T> --pubkey <FILE> [--admin-pubkey <hex32>] [--max-ttl <SECS>]\n\
@@ -374,6 +374,14 @@ fn cmd_network_id(args: &[String]) -> Result<String, String> {
 // --- sign-cert ----------------------------------------------------------
 
 fn cmd_sign_cert(args: &[String]) -> Result<(), String> {
+    let cert = sign_cert_from_args(args)?;
+    let mut buf = Vec::new();
+    cert.encode(&mut buf);
+    println!("{}", hex_encode(&buf));
+    Ok(())
+}
+
+fn sign_cert_from_args(args: &[String]) -> Result<Cert, String> {
     let flags = parse_flags(args)?;
     let member_pubkey = fixed32(&hex_decode(require(&flags, "member")?)?, "member")?;
     let member_sign_pubkey = fixed32(&hex_decode(require(&flags, "member-sign")?)?, "member-sign")?;
@@ -453,13 +461,15 @@ fn cmd_sign_cert(args: &[String]) -> Result<(), String> {
     if !advertised_routes.is_empty() {
         cert.set_advertised_routes_v4(&advertised_routes);
     }
+    if let Some(device_name) = flags.get("device-name") {
+        cert.set_device_name(device_name)
+            .map_err(|e| format!("invalid --device-name: {e}"))?;
+    }
+    cert.set_first_issued(not_before);
     let sig = ca_key.sign(&cert_signing_body(&cert));
     cert.ca_sig = sig.to_bytes();
 
-    let mut buf = Vec::new();
-    cert.encode(&mut buf);
-    println!("{}", hex_encode(&buf));
-    Ok(())
+    Ok(cert)
 }
 
 // --- sign-roots ---------------------------------------------------------
@@ -807,5 +817,62 @@ mod tests {
     fn serve_policy_rejects_bad_values() {
         assert!(parse_serve_policy(&flags(&[("max-ttl", "abc")])).is_err());
         assert!(parse_serve_policy(&flags(&[("admin-pubkey", "abcd")])).is_err());
+    }
+
+    #[test]
+    fn sign_cert_device_name_and_first_issued_tags() {
+        let ca_key = SigningKey::from_bytes(&[0x11; 32]);
+        let ca_pub = ca_key.verifying_key().to_bytes();
+        let member = [0x22; 32];
+        let member_sign = [0x33; 32];
+        let net = [0x44; 16];
+
+        let base_args = vec![
+            "--member".to_string(),
+            hex_encode(&member),
+            "--member-sign".to_string(),
+            hex_encode(&member_sign),
+            "--network".to_string(),
+            hex_encode(&net),
+            "--secs".to_string(),
+            "3600".to_string(),
+            "--ca-private".to_string(),
+            hex_encode(&ca_key.to_bytes()),
+        ];
+
+        // With --device-name (uppercase input normalized on wire)
+        let mut args_with_name = base_args.clone();
+        args_with_name.push("--device-name".to_string());
+        args_with_name.push("Web-01".to_string());
+        let cert = sign_cert_from_args(&args_with_name).unwrap();
+        assert_eq!(cert.device_name(), Some("web-01"));
+        assert_eq!(cert.first_issued(), Some(cert.not_before));
+        yip_membership::verify_cert(&cert, &[ca_pub], &net, &member, cert.not_before, 0).unwrap();
+
+        // Without --device-name, TAG_FIRST_ISSUED is still embedded
+        let cert_no_name = sign_cert_from_args(&base_args).unwrap();
+        assert_eq!(cert_no_name.device_name(), None);
+        assert_eq!(cert_no_name.first_issued(), Some(cert_no_name.not_before));
+        yip_membership::verify_cert(
+            &cert_no_name,
+            &[ca_pub],
+            &net,
+            &member,
+            cert_no_name.not_before,
+            0,
+        )
+        .unwrap();
+
+        // Invalid and reserved --device-name labels are rejected
+        for bad in ["bad_name", "-leading", "", "wpad", "localhost", "xn--abc"] {
+            let mut bad_args = base_args.clone();
+            bad_args.push("--device-name".to_string());
+            bad_args.push(bad.to_string());
+            let err = sign_cert_from_args(&bad_args).unwrap_err();
+            assert!(
+                err.contains("invalid --device-name"),
+                "expected invalid --device-name error for {bad:?}, got {err:?}"
+            );
+        }
     }
 }
