@@ -33,10 +33,6 @@ blake3 = { version = "1.8", default-features = false, features = ["zeroize"] }
 subtle = "2.6"
 thiserror = "2.0.9"
 
-[workspace.metadata.cargo-shear]
-# `yip-dns` is wired into `bin/yipd` in Track 2 Task 4.
-ignored = ["yip-dns"]
-
 [workspace.lints.clippy]
 allow_attributes = "warn"
 as_ptr_cast_mut = "warn"

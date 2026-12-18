@@ -1129,6 +1129,7 @@ fn relays_only(rev: u64, relays: Vec<yip_proto::ctrl::RelayEndpoint>) -> NetmapD
         remove_peers: Vec::new(),
         keepalive: false,
         relays: Some(relays),
+        dns: None,
     }
 }
 
@@ -1299,6 +1300,7 @@ mod tests {
             remove_peers: Vec::new(),
             keepalive: false,
             relays: None,
+            dns: None,
         };
         let peer: yip_proto::ctrl::CtrlPeer = serde_json::from_str(&format!(
             r#"{{"node_id":"n","public_key":"{}","sign_pubkey":"{}","ipv6":"fd00::2/128"}}"#,
@@ -1421,6 +1423,7 @@ mod tests {
             remove_peers: Vec::new(),
             keepalive: false,
             relays: None,
+            dns: None,
         }
     }
 
@@ -1715,6 +1718,7 @@ mod tests {
             remove_peers: Vec::new(),
             keepalive: false,
             relays: None,
+            dns: None,
         };
         let d2 = NetmapDelta {
             rev: 2,
@@ -1725,6 +1729,7 @@ mod tests {
             remove_peers: vec!["aa".repeat(32)],
             keepalive: false,
             relays: None,
+            dns: None,
         };
         let s1 = format!("{}\n", serde_json::to_string(&d1).unwrap());
         let s2 = format!("{}\n", serde_json::to_string(&d2).unwrap());
