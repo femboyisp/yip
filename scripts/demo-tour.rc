@@ -1,0 +1,10 @@
+# Shell setup for assets/demo-tour.tape (after `scripts/demo-tour.sh up`).
+# `on <a|b|c>` picks a node; yipctl, ping and iperf3 then run inside that
+# node's network namespace against its control socket.
+export PATH="/run/yip-tour/bin:$PATH"
+NODE=a
+on() { NODE="$1"; }
+yipctl() { local s="$1"; shift; sudo ip netns exec "yt-$NODE" /run/yip-tour/yipctl "$s" --control "/run/yip-tour/$NODE.sock" "$@"; }
+ping() { sudo ip netns exec "yt-$NODE" ping "$@"; }
+iperf3() { sudo ip netns exec "yt-$NODE" iperf3 "$@"; }
+PS1='\[\e[38;5;208m\]node-$NODE\[\e[0m\] \[\e[2m\]❯\[\e[0m\] '
