@@ -22,7 +22,7 @@ apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
     iperf3 iputils-ping iproute2 wireguard-tools openvpn n2n mgen sqlite3 mosquitto \
     curl ca-certificates git make build-essential pkg-config cmake clang libclang-dev \
-    python3 jq docker.io sysstat gpg >/dev/null
+    python3 jq docker.io sysstat gpg socat nftables >/dev/null
 systemctl disable --now mosquitto >/dev/null 2>&1 || true
 if ! /usr/local/go/bin/go version 2>/dev/null | grep -q "go$1"; then
     rm -rf /usr/local/go

@@ -88,9 +88,10 @@ EP_A="${EP_A:-$HOST_A}" EP_B="${EP_B:-$HOST_B}"
 # Coordinators run on host A and are reached by the name yb-coord: 127.0.0.1
 # on A, A's address on B. EC2 does not route a host's traffic to its own
 # public IP (no hairpin), so A's clients cannot use $HOST_A.
+# yb-coord.test: netclient rejects a server name without a dot.
 coord_hosts() {
-    A "sed -i '/ yb-coord\$/d' /etc/hosts; echo '127.0.0.1 yb-coord' >> /etc/hosts"
-    B "sed -i '/ yb-coord\$/d' /etc/hosts; echo '$EP_A yb-coord' >> /etc/hosts"
+    A "sed -i '/ yb-coord /d; / yb-coord\$/d' /etc/hosts; echo '127.0.0.1 yb-coord yb-coord.test' >> /etc/hosts"
+    B "sed -i '/ yb-coord /d; / yb-coord\$/d' /etc/hosts; echo '$EP_A yb-coord yb-coord.test' >> /etc/hosts"
 }
 up_baseline()   { OVL_A="$EP_A" OVL_B="$EP_B"; fact baseline "path=direct-no-tunnel"; }
 down_baseline() { :; }
@@ -421,16 +422,17 @@ down_openziti() { stop_units openziti; Bq "ip addr del $OZ_B/32 dev lo 2>/dev/nu
 # ── Netmaker (server + mosquitto on A, netclient on A and B) ────────────────
 up_netmaker() {
     coord_hosts
-    local d=$ETC/netmaker tok h
-    A "mkdir -p $d && rm -f $d/netmaker.db && printf 'listener 1883 0.0.0.0\nallow_anonymous true\n' > $d/mosquitto.conf"
+    local d=$ETC/netmaker tok h crt
+    # netmaker keeps its database in /data whatever the config says.
+    A "systemctl stop yb-netmaker-srv yb-netmaker-mq yb-netmaker-tls 2>/dev/null; mkdir -p $d && rm -f /data/netmaker.db* && printf 'listener 1883 0.0.0.0\nallow_anonymous true\n' > $d/mosquitto.conf"
     run_unit A yb-netmaker-mq mosquitto -c "$d/mosquitto.conf"
     A "cat > $d/netmaker.yaml" <<EOF
 server:
-  server: "yb-coord"
-  apiconn: "yb-coord:8081"
-  apihost: "yb-coord"
+  server: "yb-coord.test"
+  apiconn: "yb-coord.test:443"
+  apihost: "yb-coord.test"
   apiport: "8081"
-  broker: "mqtt://yb-coord:1883"
+  broker: "mqtt://yb-coord.test:1883"
   serverbrokerendpoint: "mqtt://127.0.0.1:1883"
   mqport: "1883"
   brokertype: "mosquitto"
@@ -440,23 +442,37 @@ server:
   dnsmode: "off"
   telemetry: "off"
 EOF
-    run_unit A yb-netmaker-srv env SQL_TYPE=sqlite3 SQL_DB_PATH=$d/netmaker.db SERVER_HOST=yb-coord SERVER_NAME=yb-coord \
-        PUBLIC_IP=$HOST_A API_PORT=8081 BROKER_ENDPOINT=mqtt://yb-coord:1883 SERVER_BROKER_ENDPOINT=mqtt://127.0.0.1:1883 \
+    run_unit A yb-netmaker-srv env SQL_TYPE=sqlite3 SQL_DB_PATH=$d/netmaker.db SERVER_HOST=yb-coord.test SERVER_NAME=yb-coord.test \
+        PUBLIC_IP=$HOST_A API_PORT=8081 BROKER_ENDPOINT=mqtt://yb-coord.test:1883 SERVER_BROKER_ENDPOINT=mqtt://127.0.0.1:1883 \
         TELEMETRY=off MASTER_KEY=$NM_KEY netmaker -c "$d/netmaker.yaml"
+    # netclient talks to the API only over HTTPS on 443: a throwaway cert,
+    # trusted on both hosts, with socat in front of the plain-HTTP API.
+    A "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=yb-coord.test \
+         -addext subjectAltName=DNS:yb-coord.test -keyout $d/tls.key -out $d/tls.crt 2>/dev/null && \
+       cat $d/tls.key $d/tls.crt > $d/tls.pem && chmod 600 $d/tls.key $d/tls.pem"
+    crt="$(A "cat $d/tls.crt")"
+    for h in A B; do printf '%s\n' "$crt" | "$h" "cat > /usr/local/share/ca-certificates/yb-coord.crt && update-ca-certificates >/dev/null 2>&1"; done
+    run_unit A yb-netmaker-tls socat OPENSSL-LISTEN:443,reuseaddr,fork,cert=$d/tls.pem,verify=0 TCP:127.0.0.1:8081
     A "for i in \$(seq 1 60); do curl -fsS http://127.0.0.1:8081/api/server/status >/dev/null 2>&1 && break; sleep 1; done"
     A "curl -fsS -X POST http://127.0.0.1:8081/api/networks -H 'Authorization: Bearer $NM_KEY' -H 'Content-Type: application/json' \
        -d '{\"netid\":\"yipbench\",\"addressrange\":\"10.77.11.0/24\"}' >/dev/null"
     tok="$(A "curl -fsS -X POST http://127.0.0.1:8081/api/v1/enrollment-keys -H 'Authorization: Bearer $NM_KEY' -H 'Content-Type: application/json' \
-       -d '{\"type\":2,\"uses_remaining\":2,\"networks\":[\"yipbench\"],\"unlimited\":false,\"tags\":[\"yipbench\"]}' | python3 -c 'import sys,json; print(json.load(sys.stdin)[\"token\"])'")"
-    for h in A B; do "$h" "netclient join -t $tok >/dev/null 2>&1; systemctl restart netclient 2>/dev/null; true"; done
+       -d '{\"type\":2,\"uses_remaining\":2,\"networks\":[\"yipbench\"],\"unlimited\":false,\"tags\":[\"yb-bench-key\"]}' | python3 -c 'import sys,json; print(json.load(sys.stdin)[\"token\"])'")"
+    # (creating the network already made a key tagged "yipbench"; tags are unique)
+    # A host left joined to an earlier run's server refuses the new tenant: wipe it.
+    for h in A B; do "$h" "systemctl stop netclient 2>/dev/null; rm -rf /etc/netclient; mkdir -p $d && netclient join -t $tok > $d/join.log 2>&1; true"
+        # the release binary installs no service: run its daemon as our unit
+        run_unit "$h" yb-netmaker-nc netclient daemon
+    done
     OVL_A="$(ip4_of A netmaker)" || return 1
     OVL_B="$(ip4_of B netmaker)" || return 1
     reach "$OVL_B" || return 1
     fact netmaker "version=$(Aq 'netclient --version 2>&1 | head -1') mtu=$(mtu_of A netmaker)"
 }
 down_netmaker() {
-    Aq "netclient leave -n yipbench >/dev/null 2>&1; systemctl stop netclient"; Bq "netclient leave -n yipbench >/dev/null 2>&1; systemctl stop netclient"
     stop_units netmaker
+    for h in Aq Bq; do "$h" "ip link del netmaker 2>/dev/null; rm -rf /etc/netclient; true"; done
+    for h in A B; do "$h" "rm -f /usr/local/share/ca-certificates/yb-coord.crt; update-ca-certificates --fresh >/dev/null 2>&1; true"; done
 }
 
 # up_tunnel / down_tunnel <name>

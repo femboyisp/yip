@@ -202,7 +202,10 @@ for t in "${RUN_TUNNELS[@]}"; do
         # a local, gitignored file: journal lines carry host IPs and unit
         # command lines (auth keys). The published facts get a fixed status.
         for h in A B; do
-            "$h" "journalctl -u 'yb-$t*' -n 12 --no-pager -o cat 2>/dev/null" 2>/dev/null \
+            # Daemons the contender installs as its own units (netclient) and
+            # its join output, where there is one.
+            "$h" "journalctl -u 'yb-$t*' -u netclient -n 12 --no-pager -o cat 2>/dev/null; \
+                  tail -n 8 $ETC/$t/join.log 2>/dev/null" 2>/dev/null \
                 | sed "s/^/[$h] /" >> "$SUITE_DIR/results/.contenders-fail-$t.log" || true
         done
         warn "  journal tails: results/.contenders-fail-$t.log (local only)"
