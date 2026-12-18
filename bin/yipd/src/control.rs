@@ -1299,10 +1299,10 @@ pub fn dispatch_cmd(
             }
         }
         ControlCmd::ListPeers => {
-            // Shard 0 holds only its share of each peer's traffic (#514).
-            let peers = pm
-                .metrics()
-                .merged_peer_stats(pm.shard_id(), pm.peer_stats());
+            // The control socket is served by shard 0 (the only shard when
+            // not sharded), which holds only its share of each peer's
+            // traffic: merge in the other shards' reports (#514).
+            let peers = pm.metrics().merged_peer_stats(0, pm.peer_stats());
             ControlResponse::ListPeers { ok: true, peers }
         }
         ControlCmd::AddPeer {

@@ -2729,11 +2729,6 @@ impl PeerManager {
     }
 
     /// Set current worker shard id for multi-queue worker scaling.
-    /// This manager's shard index (0 when not sharded).
-    pub fn shard_id(&self) -> usize {
-        self.shard_id
-    }
-
     pub fn set_shard_id(&mut self, shard_id: usize) {
         self.shard_id = shard_id;
     }
