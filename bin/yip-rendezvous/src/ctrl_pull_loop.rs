@@ -2125,8 +2125,10 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             {
+                // The roots go live before the revision is saved: wait for
+                // both, or the abort below can land between them.
                 let s = server.lock().await;
-                if s.network_roots(&net).is_some() {
+                if s.network_roots(&net).is_some() && ctrl_pull::load_rev(&dir, RELAY) == 2 {
                     assert_eq!(s.network_roots(&net), Some(&[pk(&ca)][..]));
                     assert!(s.network_roots(&gone).is_none());
                     break;
