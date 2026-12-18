@@ -95,10 +95,13 @@ jobs:
 
       - name: spin up ephemeral aws instances
         if: steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode == 'aws'
+        env:
+          REGION_A: ${{ steps.check-secrets.outputs.region_a }}
+          REGION_B: ${{ steps.check-secrets.outputs.region_b }}
         run: |
           bash crates/yip-bench/wan/aws-up.sh \
-            --region-a "${{ steps.check-secrets.outputs.region_a }}" \
-            --region-b "${{ steps.check-secrets.outputs.region_b }}" \
+            --region-a "$REGION_A" \
+            --region-b "$REGION_B" \
             --ssh-user root
 
       - name: configure static wan hosts
@@ -152,8 +155,11 @@ jobs:
         run: bash crates/yip-bench/wan/aws-down.sh || true
 
       # Results always land through a pull request: never push to main.
+      # Only a run of main proposes results: a run of another branch would put
+      # that branch's unreviewed changes into the results PR. Its results are
+      # still uploaded as artifacts below.
       - name: open results pull request
-        if: steps.check-secrets.outputs.skip != 'true'
+        if: steps.check-secrets.outputs.skip != 'true' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
