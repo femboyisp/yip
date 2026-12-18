@@ -166,12 +166,15 @@ for t in "${RUN_TUNNELS[@]}"; do
     log "── $t ─────────────────────────────────────────"
     if ! up_tunnel "$t"; then
         warn "$t did not come up; recording it as not measured"
-        # Keep why: the hosts are torn down at the end of the run.
+        # Keep why (the hosts are torn down at the end of the run), but only in
+        # a local, gitignored file: journal lines carry host IPs and unit
+        # command lines (auth keys). The published facts get a fixed status.
         for h in A B; do
-            "$h" "journalctl -u 'yb-$t*' -n 8 --no-pager -o cat 2>/dev/null" 2>/dev/null \
-                | sed "s/^/  [$t $h] /" >&2 || true
+            "$h" "journalctl -u 'yb-$t*' -n 12 --no-pager -o cat 2>/dev/null" 2>/dev/null \
+                | sed "s/^/[$h] /" >> "$SUITE_DIR/results/.contenders-fail-$t.log" || true
         done
-        fact "$t" "status=failed-to-start log=\"$(Aq "journalctl -u 'yb-$t*' -n 3 --no-pager -o cat 2>/dev/null | tr '\n\"' '  '")\""
+        warn "  journal tails: results/.contenders-fail-$t.log (local only)"
+        fact "$t" "status=failed-to-start"
         down_tunnel "$t"
         continue
     fi

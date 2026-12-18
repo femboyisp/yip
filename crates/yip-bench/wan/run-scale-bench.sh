@@ -82,7 +82,10 @@ one_step() { # <io-label> <x> <extra config lines>
         log "  $io x=$n: $v Gbit/s"
     else
         warn "  $io x=$n: tunnel did not come up"
-        fact "$io" "x=$n status=failed-to-start log=\"$(Aq 'journalctl -u yb-yip-a -n 3 --no-pager -o cat | tr "\n" " "')\""
+        # Journal lines carry host IPs: keep them in a local, gitignored file.
+        Aq "journalctl -u yb-yip-a -n 12 --no-pager -o cat" \
+            | sed "s/^/[$io x=$n] /" >> "$SUITE_DIR/results/.contenders-fail-scale.log"
+        fact "$io" "x=$n status=failed-to-start"
     fi
     down_yip
     sleep 1
