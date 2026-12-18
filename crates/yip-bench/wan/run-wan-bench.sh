@@ -70,7 +70,7 @@ has_icmp() { [[ "$1" != openziti ]]; }
 # ── measurements ────────────────────────────────────────────────────────────
 tcp_tput() { # <tunnel> <dst> <streams>
     local j mbps
-    j="$(A "iperf3 -c $2 -p $IPERF_PORT -t $DUR -P $3 -J 2>/dev/null")"
+    j="$(A "timeout $((DUR + 30)) iperf3 -c $2 -p $IPERF_PORT -t $DUR -P $3 -J 2>/dev/null")"
     mbps="$(rnd "$(jget end.sum_received.bits_per_second <<<"$j" 2>/dev/null || echo 0)" 1 1e6)"
     [[ "$mbps" == "0.0" ]] && { warn "$1 tcp P$3: no data"; return; }
     csv_row "$1" tcp_throughput "streams=$3" mbit_s "$mbps" clean
@@ -79,8 +79,16 @@ tcp_tput() { # <tunnel> <dst> <streams>
 
 udp_tput() { # <tunnel> <dst>
     local j mbps jit loss
-    j="$(A "iperf3 -c $2 -p $IPERF_PORT -u -b $UDP_RATE -P $UDP_STREAMS -l 1200 -t $UDP_DUR -J 2>/dev/null")"
-    mbps="$(rnd "$(jget end.sum.bits_per_second <<<"$j" 2>/dev/null || echo 0)" 1 1e6)"
+    j="$(A "timeout $((UDP_DUR + 30)) iperf3 -c $2 -p $IPERF_PORT -u -b $UDP_RATE -P $UDP_STREAMS -l 1200 -t $UDP_DUR -J 2>/dev/null")"
+    # Delivered rate from what the receiver counted: (sent - lost) packets of
+    # 1200 B over the test. end.sum.bits_per_second is the SENDING rate for a
+    # UDP client, which an unlimited -b pushes far past what the path carries.
+    mbps="$(python3 -c '
+import json, sys
+s = json.load(sys.stdin)["end"]["sum"]
+print(max(0, s["packets"] - s["lost_packets"]) * 1200 * 8 / s["seconds"] / 1e6)
+' <<<"$j" 2>/dev/null || echo 0)"
+    mbps="$(rnd "$mbps" 1)"
     [[ "$mbps" == "0.0" ]] && { warn "$1 udp: no data"; return; }
     jit="$(rnd "$(jget end.sum.jitter_ms <<<"$j" 2>/dev/null || echo 0)" 3)"
     loss="$(rnd "$(jget end.sum.lost_percent <<<"$j" 2>/dev/null || echo 0)" 2)"
@@ -109,7 +117,7 @@ print(loss, pct(50), pct(99))'
 latency_load() { # <tunnel> <dst>
     local idle loaded
     read -r _ idle _ <<<"$(ping_stats 30 0.2 "$2")"
-    loaded="$(A "iperf3 -c $2 -p $IPERF_PORT -t 12 >/dev/null 2>&1 & sleep 2; \
+    loaded="$(A "timeout 45 iperf3 -c $2 -p $IPERF_PORT -t 12 >/dev/null 2>&1 & sleep 2; \
                  ping -c 40 -i 0.2 -W 2 $2 | grep -oE 'time=[0-9.]+' | cut -d= -f2 | sort -n | awk '{a[NR]=\$1} END{if(NR) print a[int((NR+1)/2)]}'; wait" 2>/dev/null)"
     csv_row "$1" latency idle   rtt_ms "${idle:-NA}"   clean
     csv_row "$1" latency loaded rtt_ms "${loaded:-NA}" saturated
@@ -121,7 +129,7 @@ latency_load() { # <tunnel> <dst>
 cpu_profile() { # <tunnel> <dst>
     local mp='mpstat -P ALL 1 8 | awk '"'"'$1=="Average:" && $2 ~ /^[0-9]+$/ {b=100-$NF; if(b>m)m=b} $1=="Average:" && $2=="all" {a=100-$NF} END{printf "%.1f %.1f", a, m}'"'"''
     B "rm -f /tmp/yb-mpstat; ($mp > /tmp/yb-mpstat) >/dev/null 2>&1 &"
-    local a; a="$(A "($mp > /tmp/yb-mpstat) & sleep 0.5; iperf3 -c $2 -p $IPERF_PORT -t 8 -P 4 >/dev/null 2>&1; wait; cat /tmp/yb-mpstat")"
+    local a; a="$(A "($mp > /tmp/yb-mpstat) & sleep 0.5; timeout 40 iperf3 -c $2 -p $IPERF_PORT -t 8 -P 4 >/dev/null 2>&1; wait; cat /tmp/yb-mpstat")"
     sleep 1
     local b; b="$(B "cat /tmp/yb-mpstat")"
     read -r a_all a_peak <<<"$a"; read -r b_all b_peak <<<"$b"
@@ -142,7 +150,7 @@ loss_sweep() { # <tunnel> <dst>
             csv_row "$1" loss_rtt_p50   "injected=${L}pct" ms  "${p50:-NA}" "netem_${L}pct"
             csv_row "$1" loss_rtt_p99   "injected=${L}pct" ms  "${p99:-NA}" "netem_${L}pct"
         fi
-        j="$(A "iperf3 -c $2 -p $IPERF_PORT -t $DUR -J 2>/dev/null")"
+        j="$(A "timeout $((DUR + 30)) iperf3 -c $2 -p $IPERF_PORT -t $DUR -J 2>/dev/null")"
         good="$(rnd "$(jget end.sum_received.bits_per_second <<<"$j" 2>/dev/null || echo 0)" 2 1e6)"
         [[ "$good" == "0.00" ]] && good=NA
         csv_row "$1" loss_goodput "injected=${L}pct" mbit_s "$good" "netem_${L}pct"
@@ -158,7 +166,12 @@ for t in "${RUN_TUNNELS[@]}"; do
     log "── $t ─────────────────────────────────────────"
     if ! up_tunnel "$t"; then
         warn "$t did not come up; recording it as not measured"
-        fact "$t" "status=failed-to-start"
+        # Keep why: the hosts are torn down at the end of the run.
+        for h in A B; do
+            "$h" "journalctl -u 'yb-$t*' -n 8 --no-pager -o cat 2>/dev/null" 2>/dev/null \
+                | sed "s/^/  [$t $h] /" >&2 || true
+        done
+        fact "$t" "status=failed-to-start log=\"$(Aq "journalctl -u 'yb-$t*' -n 3 --no-pager -o cat 2>/dev/null | tr '\n\"' '  '")\""
         down_tunnel "$t"
         continue
     fi

@@ -84,6 +84,14 @@ OZ_B=10.77.10.2
 # Tunnel endpoints: the hosts' public IPs, unless EP_A/EP_B say otherwise (the
 # single-region scale run uses private IPs inside its placement group).
 EP_A="${EP_A:-$HOST_A}" EP_B="${EP_B:-$HOST_B}"
+
+# Coordinators run on host A and are reached by the name yb-coord: 127.0.0.1
+# on A, A's address on B. EC2 does not route a host's traffic to its own
+# public IP (no hairpin), so A's clients cannot use $HOST_A.
+coord_hosts() {
+    A "sed -i '/ yb-coord\$/d' /etc/hosts; echo '127.0.0.1 yb-coord' >> /etc/hosts"
+    B "sed -i '/ yb-coord\$/d' /etc/hosts; echo '$EP_A yb-coord' >> /etc/hosts"
+}
 up_baseline()   { OVL_A="$EP_A" OVL_B="$EP_B"; fact baseline "path=direct-no-tunnel"; }
 down_baseline() { :; }
 
@@ -173,19 +181,30 @@ up_amneziawg() {
 down_amneziawg() { stop_units amneziawg; Aq "ip link del yb-awg 2>/dev/null"; Bq "ip link del yb-awg 2>/dev/null"; }
 
 # ── OpenVPN (static key, UDP, AES-256-GCM) ──────────────────────────────────
-_ovpn() { # host-fn local remote remote-host
+_ovpn() { # host-fn local remote remote-host tls-role peer-fingerprint
     run_unit "$1" "yb-openvpn-${1,,}" openvpn --dev yb-ovpn --dev-type tun --proto udp \
         --lport "$OVPN_PORT" --rport "$OVPN_PORT" --remote "$4" --ifconfig "$2" "$3" \
-        --secret "$ETC/openvpn/key" --cipher AES-256-GCM --auth SHA256 --tun-mtu "$OVERLAY_MTU" \
-        --allow-deprecated-insecure-static-crypto --ping 10 --verb 1
+        "--$5" --dh none --cert "$ETC/openvpn/cert.pem" --key "$ETC/openvpn/key.pem" \
+        --peer-fingerprint "$6" --data-ciphers AES-256-GCM --tun-mtu "$OVERLAY_MTU" \
+        --ping 10 --verb 1
+}
+# OpenVPN 2.6's recommended peer-to-peer mode: TLS with a self-signed
+# certificate on each side, each pinning the other's by fingerprint
+# (static-key mode is deprecated and gone from 2.7).
+_ovpn_cert() { # host-fn → prints the certificate's SHA-256 fingerprint
+    "$1" "mkdir -p $ETC/openvpn && cd $ETC/openvpn && { test -f cert.pem || \
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+            -keyout key.pem -out cert.pem -days 30 -subj /CN=yb-${1,,} 2>/dev/null; } && \
+        chmod 600 key.pem && openssl x509 -in cert.pem -noout -fingerprint -sha256 | cut -d= -f2"
 }
 up_openvpn() {
-    A "mkdir -p $ETC/openvpn && { test -f $ETC/openvpn/key || openvpn --genkey secret $ETC/openvpn/key; }"
-    A "cat $ETC/openvpn/key" | B "mkdir -p $ETC/openvpn && umask 077 && cat > $ETC/openvpn/key"
-    _ovpn A "$OVPN_A" "$OVPN_B" "$HOST_B"; _ovpn B "$OVPN_B" "$OVPN_A" "$HOST_A"
+    local fp_a fp_b
+    fp_a=$(_ovpn_cert A) && fp_b=$(_ovpn_cert B) || return 1
+    _ovpn A "$OVPN_A" "$OVPN_B" "$HOST_B" tls-server "$fp_b"
+    _ovpn B "$OVPN_B" "$OVPN_A" "$HOST_A" tls-client "$fp_a"
     OVL_A=$OVPN_A OVL_B=$OVPN_B
     reach "$OVL_B" || return 1
-    fact openvpn "version=$(Aq 'openvpn --version | head -1 | cut -d" " -f1-2') mtu=$(mtu_of A yb-ovpn) cipher=AES-256-GCM-static-key"
+    fact openvpn "version=$(Aq 'openvpn --version | head -1 | cut -d" " -f1-2') mtu=$(mtu_of A yb-ovpn) cipher=AES-256-GCM mode=p2p-tls-peer-fingerprint"
 }
 down_openvpn() { stop_units openvpn; }
 
@@ -232,9 +251,10 @@ down_zerotier() {
 
 # ── Tailscale (headscale on A; Tailscale's public DERP map, as a real tailnet uses) ─
 up_tailscale() {
+    coord_hosts
     local key h path=""
     A "mkdir -p $ETC/headscale /var/lib/headscale && rm -f /var/lib/headscale/db.sqlite && cat > $ETC/headscale/config.yaml" <<EOF
-server_url: http://$HOST_A:8080
+server_url: http://yb-coord:8080
 listen_addr: 0.0.0.0:8080
 metrics_listen_addr: 127.0.0.1:9090
 prefixes:
@@ -264,7 +284,7 @@ EOF
               || headscale -c $ETC/headscale/config.yaml preauthkeys create --user 1 --reusable --expiration 2h" | tail -1)"
     for h in A B; do
         run_unit "$h" "yb-tailscale-${h,,}" tailscaled --state=/var/lib/yb-tailscale.state --socket=/run/yb-tailscale.sock --tun=yb-ts
-        "$h" "sleep 2; tailscale --socket=/run/yb-tailscale.sock up --login-server=http://$HOST_A:8080 --auth-key=$key \
+        "$h" "sleep 2; timeout 90 tailscale --socket=/run/yb-tailscale.sock up --login-server=http://yb-coord:8080 --auth-key=$key \
               --accept-dns=false --accept-routes=false --hostname=yb-${h,,} >/dev/null"
     done
     OVL_A="$(A 'tailscale --socket=/run/yb-tailscale.sock ip -4')" OVL_B="$(B 'tailscale --socket=/run/yb-tailscale.sock ip -4')"
@@ -285,13 +305,14 @@ down_tailscale() {
 
 # ── NetBird (management + signal on A, public STUN for ICE) ─────────────────
 up_netbird() {
+    coord_hosts
     local h path
     A "mkdir -p $ETC/netbird/data && rm -f $ETC/netbird/data/*.db && cp -f /usr/local/share/netbird-geo/* $ETC/netbird/data/ 2>/dev/null; true"
     A "cat > $ETC/netbird/management.json" <<EOF
 {
   "Stuns": [{"Proto": "udp", "URI": "stun:stun.l.google.com:19302"}],
-  "Signal": {"Proto": "http", "URI": "$HOST_A:10000"},
-  "EmbeddedIdP": {"Enabled": true, "Issuer": "http://$HOST_A:8080"},
+  "Signal": {"Proto": "http", "URI": "yb-coord:10000"},
+  "EmbeddedIdP": {"Enabled": true, "Issuer": "http://yb-coord:8080"},
   "Datadir": "$ETC/netbird/data"
 }
 EOF
@@ -317,7 +338,7 @@ SQL
         "$h" "mkdir -p $ETC/netbird/client"
         run_unit "$h" "yb-netbird-${h,,}" netbird service run --config "$ETC/netbird/client/config.json" --daemon-addr unix:///run/yb-netbird.sock
         "$h" "for i in \$(seq 1 40); do [ -S /run/yb-netbird.sock ] && break; sleep 0.25; done; \
-              for i in \$(seq 1 10); do timeout 10 netbird up --daemon-addr unix:///run/yb-netbird.sock --management-url http://$HOST_A:8080 \
+              for i in \$(seq 1 10); do timeout 10 netbird up --daemon-addr unix:///run/yb-netbird.sock --management-url http://yb-coord:8080 \
                   --setup-key A1B2C3D4-E5F6-7890-ABCD-EF1234567890 --disable-dns --disable-firewall >/dev/null 2>&1 && break; sleep 1; done"
     done
     OVL_A="$(ip4_of A wt0)" || return 1
@@ -399,16 +420,17 @@ down_openziti() { stop_units openziti; Bq "ip addr del $OZ_B/32 dev lo 2>/dev/nu
 
 # ── Netmaker (server + mosquitto on A, netclient on A and B) ────────────────
 up_netmaker() {
+    coord_hosts
     local d=$ETC/netmaker tok h
     A "mkdir -p $d && rm -f $d/netmaker.db && printf 'listener 1883 0.0.0.0\nallow_anonymous true\n' > $d/mosquitto.conf"
     run_unit A yb-netmaker-mq mosquitto -c "$d/mosquitto.conf"
     A "cat > $d/netmaker.yaml" <<EOF
 server:
-  server: "$HOST_A"
-  apiconn: "$HOST_A:8081"
-  apihost: "$HOST_A"
+  server: "yb-coord"
+  apiconn: "yb-coord:8081"
+  apihost: "yb-coord"
   apiport: "8081"
-  broker: "mqtt://$HOST_A:1883"
+  broker: "mqtt://yb-coord:1883"
   serverbrokerendpoint: "mqtt://127.0.0.1:1883"
   mqport: "1883"
   brokertype: "mosquitto"
@@ -418,8 +440,8 @@ server:
   dnsmode: "off"
   telemetry: "off"
 EOF
-    run_unit A yb-netmaker-srv env SQL_TYPE=sqlite3 SQL_DB_PATH=$d/netmaker.db SERVER_HOST=$HOST_A SERVER_NAME=$HOST_A \
-        PUBLIC_IP=$HOST_A API_PORT=8081 BROKER_ENDPOINT=mqtt://$HOST_A:1883 SERVER_BROKER_ENDPOINT=mqtt://127.0.0.1:1883 \
+    run_unit A yb-netmaker-srv env SQL_TYPE=sqlite3 SQL_DB_PATH=$d/netmaker.db SERVER_HOST=yb-coord SERVER_NAME=yb-coord \
+        PUBLIC_IP=$HOST_A API_PORT=8081 BROKER_ENDPOINT=mqtt://yb-coord:1883 SERVER_BROKER_ENDPOINT=mqtt://127.0.0.1:1883 \
         TELEMETRY=off MASTER_KEY=$NM_KEY netmaker -c "$d/netmaker.yaml"
     A "for i in \$(seq 1 60); do curl -fsS http://127.0.0.1:8081/api/server/status >/dev/null 2>&1 && break; sleep 1; done"
     A "curl -fsS -X POST http://127.0.0.1:8081/api/networks -H 'Authorization: Bearer $NM_KEY' -H 'Content-Type: application/json' \
