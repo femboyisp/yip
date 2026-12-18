@@ -797,6 +797,17 @@ pub struct PeerManager {
     ctrl_split_dns: Vec<yip_dns::split::SplitDnsRule>,
     /// Configured DNS suffix (default `"internal"`).
     dns_suffix: String,
+    /// Optional unified DNS stub server handle (shard 0 / single-shard only).
+    /// Swapped off the hot path; never touched by dataplane/sharding locks.
+    dns_handle: Option<std::sync::Arc<crate::dns::DnsHandle>>,
+    /// Locally configured split-DNS rules (merged with `ctrl_split_dns`).
+    local_split_dns: Vec<yip_dns::split::SplitDnsRule>,
+    /// Configured host OS DNS mode (`dns_mode=`).
+    dns_mode: crate::config::DnsMode,
+    /// Configured `dns_allow_cidrs=` for the DNS stub server.
+    dns_allow_cidrs: Vec<crate::config::IpCidr>,
+    /// Whether we already emitted the exit-node + `dns_mode=none` warning.
+    exit_dns_warned: bool,
     /// Count of successful local renames performed on this manager.
     rename_count: u64,
     /// Monotonic timestamp of the last static-mode (`membership.is_none()`) rename.
@@ -1104,6 +1115,11 @@ impl PeerManager {
             ctrl_mesh_name: None,
             ctrl_split_dns: Vec::new(),
             dns_suffix: crate::config::DEFAULT_DNS_SUFFIX.to_string(),
+            dns_handle: None,
+            local_split_dns: Vec::new(),
+            dns_mode: crate::config::DnsMode::None,
+            dns_allow_cidrs: Vec::new(),
+            exit_dns_warned: false,
             rename_count: 0,
             last_static_rename_ms: None,
         };
@@ -2399,6 +2415,69 @@ impl PeerManager {
         &self.dns_suffix
     }
 
+    /// Attach the running unified DNS stub server handle (single-shard or shard 0).
+    pub fn set_dns(
+        &mut self,
+        handle: std::sync::Arc<crate::dns::DnsHandle>,
+        local_split_dns: Vec<yip_dns::split::SplitDnsRule>,
+        dns_mode: crate::config::DnsMode,
+        allow_cidrs: Vec<crate::config::IpCidr>,
+    ) {
+        self.dns_handle = Some(handle);
+        self.local_split_dns = local_split_dns;
+        self.dns_mode = dns_mode;
+        self.dns_allow_cidrs = allow_cidrs;
+        self.sync_dns_snapshot();
+    }
+
+    /// Return the attached DNS stub server handle, if active.
+    pub fn dns_handle(&self) -> Option<std::sync::Arc<crate::dns::DnsHandle>> {
+        self.dns_handle.as_ref().map(std::sync::Arc::clone)
+    }
+
+    /// Returns `true` if any active peer/controller route is a default exit route (`0.0.0.0/0` or `::/0`).
+    fn has_active_exit_route(&self) -> bool {
+        let v4_exit = self
+            .ctrl_routes_v4
+            .values()
+            .chain(self.static_allowed_v4.values())
+            .any(|routes| routes.iter().any(|&(_, prefix)| prefix == 0));
+        let v6_exit = self
+            .ctrl_routes_v6
+            .values()
+            .chain(self.static_allowed_v6.values())
+            .any(|routes| routes.iter().any(|&(_, prefix)| prefix == 0));
+        v4_exit || v6_exit
+    }
+
+    /// Push a fresh immutable `DnsSnapshot` to the background DNS stub server
+    /// whenever `NameTable`, split-DNS rules, or naming config change.
+    fn sync_dns_snapshot(&mut self) {
+        let has_exit = self.has_active_exit_route();
+        if has_exit && self.dns_mode == crate::config::DnsMode::None && !self.exit_dns_warned {
+            crate::dns::warn_exit_node_without_os_dns(true, self.dns_mode);
+            self.exit_dns_warned = true;
+        }
+        let Some(ref handle) = self.dns_handle else {
+            return;
+        };
+        let prev = handle.snapshot();
+        let mesh_domain = format!("{}.{}", self.network_name(), self.dns_suffix());
+        let split =
+            yip_dns::split::SplitDnsTable::build(&self.local_split_dns, &self.ctrl_split_dns);
+        let snap = crate::dns::DnsSnapshot {
+            names: std::sync::Arc::clone(&self.name_table),
+            mesh_domain,
+            mesh_ipv4_cidr: self.local_ipv4,
+            split,
+            fallback_upstreams: prev.fallback_upstreams.clone(),
+            own_overlay_ipv6: node_addr(&self.local_pub),
+            allow_cidrs: self.dns_allow_cidrs.clone(),
+            listen_addr: prev.listen_addr,
+        };
+        handle.update_snapshot(snap);
+    }
+
     /// Number of successful local renames performed on this manager.
     pub fn rename_count(&self) -> u64 {
         self.rename_count
@@ -2539,6 +2618,7 @@ impl PeerManager {
         self.metrics
             .set_naming_collisions(table.collision_count() as u64);
         self.name_table = table;
+        self.sync_dns_snapshot();
     }
 
     /// Rename this node's local device name, updating `NameTable`, metrics, and
@@ -4174,11 +4254,13 @@ impl PeerManager {
             &reload_v4,
         );
 
-        // 6. Update naming metadata (`network_name`, `dns_suffix`, `device_name`).
+        // 6. Update naming & DNS metadata (`network_name`, `dns_suffix`, `device_name`, `split_dns`, `dns_allow_cidrs`).
         if self.local_network_name != new_config.network_name {
             self.local_network_name = new_config.network_name.clone();
         }
         self.dns_suffix = new_config.dns_suffix.clone();
+        self.local_split_dns = new_config.split_dns.clone();
+        self.dns_allow_cidrs = new_config.dns_allow_cidrs.clone();
         if let Some(ref new_name) = new_config.device_name {
             if self.local_device_name.as_deref() != Some(new_name.as_str()) {
                 let now_ms = self

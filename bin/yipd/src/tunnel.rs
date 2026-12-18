@@ -445,6 +445,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
     if local_ipv4.is_some() || !extra_v4_routes.is_empty() {
         assign_mesh_ipv4(&config.device, local_ipv4, &extra_v4_routes);
     }
+    start_dns_if_enabled(&mut manager, &config);
 
     // Set TUN non-blocking before entering the epoll loop.  run_poll also
     // calls fcntl internally (belt-and-suspenders; idempotent).
@@ -667,6 +668,40 @@ pub(crate) fn build_membership(
         }
         _ => Ok(None),
     }
+}
+
+/// Start the unified `yipd` DNS stub server on this manager (single-shard or
+/// shard 0) when `config.effective_dns_enabled()` is true.
+pub(crate) fn start_dns_if_enabled(manager: &mut PeerManager, config: &Config) {
+    if !config.effective_dns_enabled() {
+        return;
+    }
+    let own_overlay_ipv6 = manager.local_addr();
+    let listen_addr = config
+        .dns_listen
+        .unwrap_or_else(|| std::net::SocketAddr::new(std::net::IpAddr::V6(own_overlay_ipv6), 53));
+    let mesh_domain = format!("{}.{}", manager.network_name(), manager.dns_suffix());
+    let local_ipv4 = config
+        .node_ipv4
+        .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
+    let split = yip_dns::split::SplitDnsTable::build(&config.split_dns, manager.ctrl_split_dns());
+    let initial = crate::dns::DnsSnapshot {
+        names: manager.name_table(),
+        mesh_domain,
+        mesh_ipv4_cidr: local_ipv4,
+        split,
+        fallback_upstreams: Vec::new(),
+        own_overlay_ipv6,
+        allow_cidrs: config.dns_allow_cidrs.clone(),
+        listen_addr,
+    };
+    let handle = std::sync::Arc::new(crate::dns::DnsHandle::start(initial, config.dns_mode));
+    manager.set_dns(
+        handle,
+        config.split_dns.clone(),
+        config.dns_mode,
+        config.dns_allow_cidrs.clone(),
+    );
 }
 
 /// Applies every per-node setting from `config` to a `PeerManager`. Both
