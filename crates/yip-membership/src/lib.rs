@@ -20,4 +20,6 @@ pub use names::{
     fallback_device_name, sanitize_label, validate_label, NameClaim, NameError, NameSource,
     NameTable, ResolvedName,
 };
-pub use record::Record;
+pub use record::{
+    Record, MAX_RECORD_TAGS, MAX_RECORD_TAG_LEN, RECORD_EXT_VERSION_2, REC_TAG_DEVICE_NAME,
+};
