@@ -306,6 +306,22 @@ assert_failure "aws-up.sh fails on run-instances error" \
 assert_success "Recorded automatic delete-security-group on failure" grep -q "ec2 delete-security-group" "$FAIL_MOCK_LOG"
 assert_success "Recorded automatic delete-key-pair on failure" grep -q "ec2 delete-key-pair" "$FAIL_MOCK_LOG"
 
+# ── 10. A failing aws-up never touches a session it did not create ──────────
+test_start "aws-up.sh leaves an existing (live) session alone"
+LIVE_SESSION="$TMP_DIR/live_session.json"
+LIVE_LOG="$TMP_DIR/live_aws.log"
+printf '{"run_id": "live"}\n' > "$LIVE_SESSION"
+
+assert_failure "aws-up.sh rejects a bad option while a session exists" \
+    env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$LIVE_LOG" \
+    "$UP_SCRIPT" --session-file "$LIVE_SESSION" --nonexistent-option
+assert_failure "aws-up.sh refuses to start over an existing session" \
+    env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$LIVE_LOG" \
+    "$UP_SCRIPT" --skip-ssh-wait --session-file "$LIVE_SESSION" \
+                 --env-file "$TMP_DIR/live_wan.env" --key-file "$TMP_DIR/live_key"
+assert_success "The live session file is untouched" grep -q '"run_id": "live"' "$LIVE_SESSION"
+assert_failure "No AWS call was made against the live session" test -s "$LIVE_LOG"
+
 # ── Summary ─────────────────────────────────────────────────────────────────
 printf '\n\033[1;35m════════════════════════════════════════════════════\033[0m\n'
 printf 'Tests Passed: %d\n' "$PASSED"

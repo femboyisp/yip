@@ -12,7 +12,9 @@ log()  { printf '\033[1;36m[%s]\033[0m %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 warn() { printf '\033[1;33m[%s] WARN:\033[0m %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 die()  {
     printf '\033[1;31m[%s] FATAL:\033[0m %s\n' "$(date +%H:%M:%S)" "$*" >&2
-    if [[ "${DRY_RUN:-0}" != "1" && -n "${SESSION_FILE:-}" && -f "$SESSION_FILE" ]]; then
+    # Only tear down what this run created: SESSION_FILE may name another,
+    # live pair (a bad argument used to terminate it).
+    if [[ "${DRY_RUN:-0}" != "1" && "${OWN_SESSION:-0}" == "1" && -f "$SESSION_FILE" ]]; then
         warn "cleaning up partially provisioned resources due to fatal error..."
         bash "$SCRIPT_DIR/aws-down.sh" --session-file "$SESSION_FILE" || true
     fi
@@ -28,6 +30,7 @@ AMI_A="${AWS_AMI_A:-}"
 AMI_B="${AWS_AMI_B:-}"
 KEY_FILE="${KEY_FILE:-$SCRIPT_DIR/id_ed25519_wan}"
 SESSION_FILE="${SESSION_FILE:-$SCRIPT_DIR/results/.aws-session.json}"
+OWN_SESSION=0  # 1 once this run has written SESSION_FILE
 ENV_FILE="${ENV_FILE:-$SCRIPT_DIR/wan.env}"
 DRY_RUN=0
 SKIP_SSH_WAIT=0
@@ -138,6 +141,12 @@ TAG="yip-wan-bench-${RUN_ID}"
 KEY_NAME="yip-wan-key-${RUN_ID}"
 SG_NAME="yip-wan-sg-${RUN_ID}"
 
+# A session file that is already there belongs to a pair that is still up:
+# overwriting it would orphan those instances, and a failure would tear them down.
+if [[ "$DRY_RUN" != "1" && -f "$SESSION_FILE" ]]; then
+    die "$SESSION_FILE exists: a pair is still up. Run aws-down.sh first, or pass --session-file."
+fi
+
 # ── ephemeral resource tracking ─────────────────────────────────────────────
 INST_A=""
 INST_B=""
@@ -173,12 +182,13 @@ write_session() {
 }
 EOF
     mv -f "$SESSION_FILE.tmp" "$SESSION_FILE"
+    OWN_SESSION=1
 }
 
 cleanup_on_error() {
     local exit_code=$?
     trap - ERR
-    if [[ "${DRY_RUN:-0}" != "1" && -f "$SESSION_FILE" ]]; then
+    if [[ "${DRY_RUN:-0}" != "1" && "${OWN_SESSION:-0}" == "1" && -f "$SESSION_FILE" ]]; then
         warn "aws-up.sh encountered an error (exit code $exit_code); cleaning up partially provisioned resources..."
         bash "$SCRIPT_DIR/aws-down.sh" --session-file "$SESSION_FILE" || true
     fi
