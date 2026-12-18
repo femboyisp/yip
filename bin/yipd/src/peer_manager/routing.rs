@@ -636,7 +636,7 @@ impl PeerManager {
         }
         if let Some((ep, obf)) = promoted_epoch {
             self.peers[idx].session_obf_key = obf;
-            self.metrics.record_rekey();
+            self.note_rekey();
             self.metrics.set_current_epoch(ep);
         }
         if !matches!(opened, crate::epoch::EpochInboundInto::None) {
@@ -787,7 +787,7 @@ impl PeerManager {
             self.share_with_shards(idx, src, promoted_epoch.is_some());
             if let Some((ep, obf)) = promoted_epoch {
                 self.peers[idx].session_obf_key = obf;
-                self.metrics.record_rekey();
+                self.note_rekey();
                 self.metrics.set_current_epoch(ep);
             }
             if rec_diff > 0 {

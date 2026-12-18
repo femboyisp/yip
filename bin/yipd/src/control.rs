@@ -1671,7 +1671,7 @@ pub fn dispatch_cmd(
             Err(e) => ControlResponse::err(e),
         },
         ControlCmd::GetMetrics { peer } => {
-            let mut stats = pm.peer_stats();
+            let mut stats = pm.metrics().merged_peer_stats(0, pm.peer_stats());
             if let Some(target) = peer {
                 stats.retain(|p| {
                     p.node_addr.to_string() == target

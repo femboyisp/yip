@@ -2130,6 +2130,15 @@ impl PeerManager {
     }
 
     /// Returns a reference to the membership directory, if configured.
+    /// Count a rekey in the shared metrics. Every shard promotes the epoch
+    /// when traffic under it reaches that shard, so only shard 0's count is
+    /// kept; the shared counter would otherwise grow up to once per shard.
+    fn note_rekey(&self) {
+        if self.shard_id == 0 {
+            self.metrics.record_rekey();
+        }
+    }
+
     pub fn membership(&self) -> Option<&Membership> {
         self.membership.as_ref()
     }

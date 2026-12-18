@@ -8222,3 +8222,30 @@ fn worker_shard_traffic_reaches_the_shared_per_peer_stats() {
     assert_eq!(stats.len(), 1);
     assert_eq!((stats[0].tx_bytes, stats[0].rx_bytes), (9_500, 1_000));
 }
+
+/// #514 review: `yipctl metrics` per-peer rows add worker shards' traffic,
+/// and a worker shard's epoch promotion does not count as another rekey.
+#[test]
+fn get_metrics_peer_rows_sum_shards_and_rekeys_count_once() {
+    use crate::control::{ControlCmd, ControlResponse};
+    let mut manager = make_test_peer_manager();
+    let mut worker_view = manager.peer_stats();
+    assert!(!worker_view.is_empty());
+    worker_view[0].tx_bytes = 1_000;
+    let own_tx = manager.peer_stats()[0].tx_bytes;
+    manager.metrics().update_shard_peer_stats(1, worker_view);
+    match manager.handle_control_cmd(ControlCmd::GetMetrics { peer: None }) {
+        ControlResponse::Metrics { metrics, .. } => {
+            assert_eq!(metrics.peers.list[0].tx_bytes, own_tx + 1_000);
+        }
+        other => panic!("expected ControlResponse::Metrics, got: {other:?}"),
+    }
+
+    let before = manager.metrics().snapshot(&[]).crypto.rekeys;
+    manager.set_shard_id(1);
+    manager.note_rekey();
+    assert_eq!(manager.metrics().snapshot(&[]).crypto.rekeys, before);
+    manager.set_shard_id(0);
+    manager.note_rekey();
+    assert_eq!(manager.metrics().snapshot(&[]).crypto.rekeys, before + 1);
+}
