@@ -719,7 +719,7 @@ fn create_peer_manager(
                 cert.clone(),
                 sign_priv,
                 roots.clone(),
-                crate::membership::own_endpoints(config.listen, cert),
+                crate::membership::own_endpoints(config.listen, cert, &config.advertise),
             ))
         }
         _ => None,

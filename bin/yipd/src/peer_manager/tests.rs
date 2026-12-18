@@ -8229,3 +8229,46 @@ fn a_new_session_on_a_carrying_relay_is_announced_on_the_next_tick() {
     let _ = pm.on_udp(mock_server2(), &dg, 600);
     assert_eq!(pm.relay_pass_ms, Some(256));
 }
+
+/// #515: a member that published several endpoints is dialled on each in
+/// turn (public first) while its handshake gets no reply.
+#[test]
+fn an_unanswered_handshake_moves_through_the_members_endpoints() {
+    let mut pm = pm_without_relays(&[]);
+    let private: SocketAddr = "10.0.0.61:1000".parse().unwrap();
+    let public: SocketAddr = "203.0.113.61:1000".parse().unwrap();
+    pm.admit_member([0x61; 32], vec![private, public], 0);
+    let i = pm.peers.len() - 1;
+    assert_eq!(
+        pm.dial_candidates.get(&[0x61; 32]).map(Vec::as_slice),
+        Some(&[public, private][..]),
+        "public first"
+    );
+    let target = pm.peers[i].endpoint.expect("dialled first");
+    let _ = pm
+        .begin_handshake(i, target, false, 0)
+        .expect("handshake starts");
+    let mut seen = Vec::new();
+    for n in 1..=4u64 {
+        let out = pm
+            .tick(n * HANDSHAKE_RETRY_MS + n)
+            .map(<[_]>::to_vec)
+            .unwrap_or_default();
+        if let Some(dg) = out
+            .iter()
+            .find(|d| d.bytes[0] == PacketType::HandshakeInit as u8)
+        {
+            seen.push(dg.dst);
+        }
+    }
+    assert!(
+        seen.contains(&public) && seen.contains(&private),
+        "{seen:?}"
+    );
+    assert!(
+        seen.windows(2).any(|w| w[0] != w[1]),
+        "retries alternate: {seen:?}"
+    );
+    pm.remove_peer(&[0x61; 32]).unwrap();
+    assert!(!pm.dial_candidates.contains_key(&[0x61; 32]));
+}
