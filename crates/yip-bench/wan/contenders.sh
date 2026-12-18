@@ -116,7 +116,7 @@ _up_yip() {
     B "for i in \$(seq 1 50); do ip link show yb-yip >/dev/null 2>&1 && break; sleep 0.2; done; ip addr add $YIP_B/24 dev yb-yip; ip link set yb-yip up"
     OVL_A=$YIP_A OVL_B=$YIP_B
     reach "$OVL_B" || return 1
-    fact "$t" "version=$(A '/usr/local/bin/yipd --version 2>&1 | head -1') mtu=$(mtu_of A yb-yip) config=$(tr '\n' ';' <<<"${extra:-default}")"
+    fact "$t" "version=$(A '/usr/local/bin/yipd --version 2>&1 | head -1') mtu=$(mtu_of A yb-yip) config=$(sed -E 's/^([a-z_]*(psk|key|private|secret)[a-z_]*)=.*/\1=<redacted>/' <<<"${extra:-default}" | tr '\n' ';')"
 }
 # yip: defaults (one peer -> shards=1 with the threaded pipeline data plane),
 # at the same overlay MTU as the other point-to-point tunnels.
