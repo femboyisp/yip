@@ -487,23 +487,30 @@ fn validate_dns_suffix(raw: &str) -> io::Result<String> {
     Ok(normalized)
 }
 
-/// Best-effort OS hostname lookup in pure Rust (no `unsafe` FFI).
-fn os_hostname() -> Option<String> {
-    if let Ok(contents) = std::fs::read_to_string("/etc/hostname") {
-        let trimmed = contents.trim();
+/// Pure hostname resolution helper over optional `/etc/hostname` and env values.
+fn os_hostname_from(
+    etc_hostname: Option<&str>,
+    env_hostname: Option<&str>,
+    env_computername: Option<&str>,
+) -> Option<String> {
+    for candidate in [etc_hostname, env_hostname, env_computername]
+        .into_iter()
+        .flatten()
+    {
+        let trimmed = candidate.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_owned());
         }
     }
-    for var in ["HOSTNAME", "COMPUTERNAME"] {
-        if let Ok(val) = std::env::var(var) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
-    }
     None
+}
+
+/// Best-effort OS hostname lookup in pure Rust (no `unsafe` FFI).
+fn os_hostname() -> Option<String> {
+    let etc = std::fs::read_to_string("/etc/hostname").ok();
+    let h = std::env::var("HOSTNAME").ok();
+    let c = std::env::var("COMPUTERNAME").ok();
+    os_hostname_from(etc.as_deref(), h.as_deref(), c.as_deref())
 }
 
 fn parse_bool_key(key: &str, val: &str) -> io::Result<bool> {
@@ -4962,5 +4969,43 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
             "unexpected warning for LAN: {:?}",
             notices[0]
         );
+    }
+
+    #[test]
+    fn os_hostname_from_and_os_hostname_cover_fallbacks() {
+        assert_eq!(
+            os_hostname_from(Some("  box-a \n"), Some("env-h"), Some("env-c")).as_deref(),
+            Some("box-a")
+        );
+        assert_eq!(
+            os_hostname_from(Some("  \n"), Some(" env-h "), Some("env-c")).as_deref(),
+            Some("env-h")
+        );
+        assert_eq!(
+            os_hostname_from(None, Some(""), Some(" env-c ")).as_deref(),
+            Some("env-c")
+        );
+        assert_eq!(os_hostname_from(None, Some("   "), None), None);
+
+        // Verify os_hostname() matches the live environment's /etc/hostname or HOSTNAME/COMPUTERNAME.
+        let expected = std::fs::read_to_string("/etc/hostname")
+            .ok()
+            .and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            })
+            .or_else(|| {
+                std::env::var("HOSTNAME").ok().and_then(|s| {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_owned())
+                })
+            })
+            .or_else(|| {
+                std::env::var("COMPUTERNAME").ok().and_then(|s| {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_owned())
+                })
+            });
+        assert_eq!(os_hostname(), expected);
     }
 }

@@ -3160,6 +3160,41 @@ mod tests {
         assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
     }
 
+    #[test]
+    fn client_subcommand_rename_dispatches_and_requires_label() {
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        client_subcommand(
+            "rename",
+            ["beta", "-c", SOCK].into_iter().map(String::from),
+            &mut |_, cmd| {
+                seen.push(format!("{cmd:?}"));
+                Ok(serde_json::from_str(ACK).unwrap())
+            },
+            &mut out,
+            &mut err,
+            &mut |_| false,
+        )
+        .unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].contains("Rename") && seen[0].contains("beta"),
+            "{seen:?}"
+        );
+
+        let missing = client_subcommand(
+            "rename",
+            ["-c", SOCK].into_iter().map(String::from),
+            &mut |_, _| Ok(serde_json::from_str(ACK).unwrap()),
+            &mut out,
+            &mut err,
+            &mut |_| false,
+        )
+        .unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
     fn ticket_reply(ok: bool, endpoint: bool, qr: &str) -> String {
         let ep = if endpoint {
             r#","endpoint":"203.0.113.1:51820""#
