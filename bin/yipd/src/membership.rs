@@ -797,6 +797,52 @@ mod tests {
     }
 
     #[test]
+    fn a_concrete_listen_address_is_advertised_as_is() {
+        let ca = ca_key(1);
+        let cert = make_cert(&ca, [3u8; 32], [4u8; 32], [7u8; 16], 0, 1_000_000);
+        let listen: SocketAddr = "198.51.100.4:4433".parse().unwrap();
+        assert_eq!(own_endpoints(listen, &cert), vec![listen]);
+    }
+
+    #[test]
+    fn a_renewed_cert_moves_the_members_ipv4() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        let sk = SigningKey::from_bytes(&[21u8; 32]);
+        let rec = |v4: std::net::Ipv4Addr, seq: u64| {
+            let mut c = make_cert(
+                &ca,
+                [20u8; 32],
+                sk.verifying_key().to_bytes(),
+                net,
+                0,
+                1_000_000,
+            );
+            c.set_node_ipv4(v4, 24);
+            c.ca_sig = ca.sign(&cert_signing_body(&c)).to_bytes();
+            build_signed_record(
+                c,
+                vec!["192.0.2.5:443".parse().unwrap()],
+                seq,
+                &sk.to_bytes(),
+            )
+        };
+        let (old, new) = (
+            std::net::Ipv4Addr::new(10, 99, 0, 3),
+            std::net::Ipv4Addr::new(10, 99, 0, 4),
+        );
+        assert!(m.ingest_record(rec(old, 1), 500));
+        assert!(m.resolve_v4(&old).is_some());
+        assert!(m.ingest_record(rec(new, 2), 500));
+        assert!(
+            m.resolve_v4(&old).is_none(),
+            "the old IPv4 no longer resolves"
+        );
+        assert!(m.resolve_v4(&new).is_some());
+    }
+
+    #[test]
     fn a_wildcard_listen_advertises_at_most_eight_addresses() {
         let host: Vec<std::net::IpAddr> = (1..=20u8)
             .map(|i| std::net::IpAddr::from([192, 0, 2, i]))
