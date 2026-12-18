@@ -47,6 +47,9 @@ pub struct MetricsRegistry {
     cert_not_after: AtomicU64,
     cert_renewals: AtomicU64,
     cert_renewal_failures: AtomicU64,
+    // Device naming (#383)
+    naming_collisions: AtomicU64,
+    name_renames: AtomicU64,
 }
 
 impl Default for MetricsRegistry {
@@ -79,6 +82,8 @@ impl MetricsRegistry {
             cert_not_after: AtomicU64::new(0),
             cert_renewals: AtomicU64::new(0),
             cert_renewal_failures: AtomicU64::new(0),
+            naming_collisions: AtomicU64::new(0),
+            name_renames: AtomicU64::new(0),
             current_epoch: AtomicU64::new(1),
             split_bypassed_packets: AtomicU64::new(0),
             tun_link_scoped_dropped: AtomicU64::new(0),
@@ -193,6 +198,26 @@ impl MetricsRegistry {
     /// Record a failed certificate renewal attempt.
     pub fn record_cert_renewal_failure(&self) {
         self.cert_renewal_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Set the current observed count of device entries experiencing a base-name collision (#383).
+    pub fn set_naming_collisions(&self, count: u64) {
+        self.naming_collisions.store(count, Ordering::Relaxed);
+    }
+
+    /// Current observed count of device entries experiencing a base-name collision (#383).
+    pub fn naming_collisions(&self) -> u64 {
+        self.naming_collisions.load(Ordering::Relaxed)
+    }
+
+    /// Record a successful local device rename (#383).
+    pub fn record_name_rename(&self) {
+        self.name_renames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Total successful local device renames (#383).
+    pub fn name_renames(&self) -> u64 {
+        self.name_renames.load(Ordering::Relaxed)
     }
 
     /// Update the current active cryptographic epoch ID.
@@ -637,6 +662,17 @@ impl MetricsRegistry {
         out.push_str("# TYPE yip_split_tunnel_overlay_bytes_total counter\n");
         let _ = writeln!(out, "yip_split_tunnel_overlay_bytes_total {overlay_bytes}");
 
+        // Device naming metrics (#383)
+        let naming_collisions = self.naming_collisions.load(Ordering::Relaxed);
+        out.push_str("# HELP yip_naming_collisions_total Current count of mesh devices experiencing a base-name collision\n");
+        out.push_str("# TYPE yip_naming_collisions_total gauge\n");
+        let _ = writeln!(out, "yip_naming_collisions_total {naming_collisions}");
+
+        let name_renames = self.name_renames.load(Ordering::Relaxed);
+        out.push_str("# HELP yip_name_renames_total Total successful local device renames\n");
+        out.push_str("# TYPE yip_name_renames_total counter\n");
+        let _ = writeln!(out, "yip_name_renames_total {name_renames}");
+
         out
     }
 }
@@ -1011,6 +1047,9 @@ mod tests {
             cert_status: "CA Valid".into(),
             alias: None,
             allowed_ips: Vec::new(),
+            name: None,
+            name_source: None,
+            name_collision: false,
         };
 
         let snap = registry.snapshot(std::slice::from_ref(&peer));
@@ -1192,6 +1231,9 @@ mod tests {
             cert_status: "CA Valid".into(),
             alias: None,
             allowed_ips: Vec::new(),
+            name: None,
+            name_source: None,
+            name_collision: false,
         };
 
         let server = MetricsHttpServer::start(
@@ -1213,5 +1255,26 @@ mod tests {
             .contains("yip_peer_tx_bytes_total{peer=\"fd00::99\",transport=\"Direct UDP\"} 512"));
 
         server.stop();
+    }
+
+    #[test]
+    fn test_naming_metrics_prometheus_rendering() {
+        let registry = MetricsRegistry::new();
+        let initial = registry.render_prometheus(&[]);
+        assert!(initial.contains("yip_naming_collisions_total 0"));
+        assert!(initial.contains("yip_name_renames_total 0"));
+
+        registry.set_naming_collisions(3);
+        registry.record_name_rename();
+        registry.record_name_rename();
+
+        assert_eq!(registry.naming_collisions(), 3);
+        assert_eq!(registry.name_renames(), 2);
+
+        let updated = registry.render_prometheus(&[]);
+        assert!(updated.contains("# TYPE yip_naming_collisions_total gauge\n"));
+        assert!(updated.contains("yip_naming_collisions_total 3\n"));
+        assert!(updated.contains("# TYPE yip_name_renames_total counter\n"));
+        assert!(updated.contains("yip_name_renames_total 2\n"));
     }
 }

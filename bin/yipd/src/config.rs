@@ -14,7 +14,18 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 
 use crate::mode::TunnelMode;
-use yip_membership::{Cert, RootSet};
+use yip_membership::names::{fallback_device_name, sanitize_label, validate_label};
+use yip_membership::{Cert, NodeId, RootSet};
+
+/// Default mesh DNS suffix (ICANN-reserved `.internal`).
+pub const DEFAULT_DNS_SUFFIX: &str = "internal";
+
+/// Default mesh network name when `network_name=` is omitted.
+pub const DEFAULT_NETWORK_NAME: &str = "yip";
+
+/// Unreserved TLDs that are accepted for `dns_suffix=` but trigger a load-time
+/// warning because they commonly collide with external or enterprise DNS.
+const RISKY_DNS_SUFFIXES: &[&str] = &["lan", "vpn", "corp", "mail", "private"];
 
 /// The plausible default listen port (looks like HTTPS to DPI port-matching)
 /// used when `listen` is absent or gives only an IP with no port — anti-DPI
@@ -211,6 +222,13 @@ pub struct Config {
     pub listen_port_auto: bool,
     /// TUN/TAP device name (e.g. `"yip0"`).
     pub device: String,
+    /// Optional human-readable mesh device label (`device_name=<label>`).
+    pub device_name: Option<String>,
+    /// Optional mesh network DNS label (`network_name=<label>`; defaults to
+    /// `"yip"` at FQDN construction time when omitted).
+    pub network_name: Option<String>,
+    /// Mesh DNS suffix TLD (`dns_suffix=<label>`, default `"internal"`).
+    pub dns_suffix: String,
     /// Tunnel mode selected from `device_kind=tun|tap` (`tun` by default).
     pub device_kind: TunnelMode,
     /// Configured rendezvous+relay server, if any (`rendezvous=<IP:port>` or
@@ -412,6 +430,77 @@ impl Drop for Config {
 
 fn unquote(val: &str) -> &str {
     val.trim().trim_matches(|c| c == '"' || c == '\'').trim()
+}
+
+/// Validate a `dns_suffix=` TLD label: ASCII `[a-z0-9-]{1,63}` (folded to
+/// lowercase), no leading or trailing `-`, and never `"local"` (mDNS).
+fn validate_dns_suffix(raw: &str) -> io::Result<String> {
+    if raw.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid dns_suffix: must not be empty",
+        ));
+    }
+    if raw.len() > 63 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid dns_suffix {raw:?}: must be at most 63 bytes"),
+        ));
+    }
+    let mut normalized = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        let lower = byte.to_ascii_lowercase();
+        match lower {
+            b'a'..=b'z' | b'0'..=b'9' | b'-' => normalized.push(lower as char),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "invalid dns_suffix {raw:?}: may only contain ASCII letters, digits, and '-'"
+                    ),
+                ));
+            }
+        }
+    }
+    if normalized.starts_with('-') || normalized.ends_with('-') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid dns_suffix {raw:?}: must not start or end with '-'"),
+        ));
+    }
+    if normalized == "local" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid dns_suffix \"local\": reserved for mDNS (RFC 6762)",
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Pure hostname resolution helper over optional `/etc/hostname` and env values.
+fn os_hostname_from(
+    etc_hostname: Option<&str>,
+    env_hostname: Option<&str>,
+    env_computername: Option<&str>,
+) -> Option<String> {
+    for candidate in [etc_hostname, env_hostname, env_computername]
+        .into_iter()
+        .flatten()
+    {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+/// Best-effort OS hostname lookup in pure Rust (no `unsafe` FFI).
+fn os_hostname() -> Option<String> {
+    let etc = std::fs::read_to_string("/etc/hostname").ok();
+    let h = std::env::var("HOSTNAME").ok();
+    let c = std::env::var("COMPUTERNAME").ok();
+    os_hostname_from(etc.as_deref(), h.as_deref(), c.as_deref())
 }
 
 fn parse_bool_key(key: &str, val: &str) -> io::Result<bool> {
@@ -1078,6 +1167,9 @@ impl Config {
         let mut listen: Option<SocketAddr> = None;
         let mut listen_port_auto = false;
         let mut device: Option<String> = None;
+        let mut device_name: Option<String> = None;
+        let mut network_name: Option<String> = None;
+        let mut dns_suffix: Option<String> = None;
         let mut device_kind = TunnelMode::default();
         let mut rendezvous: Option<Rendezvous> = None;
         let mut rendezvous_secondary: Option<Rendezvous> = None;
@@ -1232,6 +1324,34 @@ impl Config {
                     }
                 }
                 "device" => device = Some(val.trim_matches(|c| c == '"' || c == '\'').to_owned()),
+                "device_name" => {
+                    let validated = validate_label(val).map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid device_name {val:?}: {e}"),
+                        )
+                    })?;
+                    device_name = Some(validated);
+                }
+                "network_name" => {
+                    let validated = validate_label(val).map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid network_name {val:?}: {e}"),
+                        )
+                    })?;
+                    network_name = Some(validated);
+                }
+                "dns_suffix" => {
+                    let validated = validate_dns_suffix(val)?;
+                    if RISKY_DNS_SUFFIXES.contains(&validated.as_str()) {
+                        notice(format!(
+                            "warning: dns_suffix={validated:?} is an unreserved TLD that may \
+                             collide with external DNS; prefer \"{DEFAULT_DNS_SUFFIX}\""
+                        ));
+                    }
+                    dns_suffix = Some(validated);
+                }
                 "device_kind" => device_kind = TunnelMode::parse_device_kind(val)?,
                 "rendezvous" => {
                     rendezvous = Some(parse_rendezvous(val)?);
@@ -1732,6 +1852,19 @@ impl Config {
             }
         }
 
+        if let (Some(c), Some(cfg_name)) = (cert.as_ref(), device_name.as_ref()) {
+            if let Some(pinned) = c.device_name() {
+                if cfg_name != pinned {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "device_name={cfg_name:?} conflicts with CA-pinned cert name {pinned:?}"
+                        ),
+                    ));
+                }
+            }
+        }
+
         // Peers list must not be empty, UNLESS full mesh config is present: a
         // mesh node (2c) legitimately has zero statically-configured peers —
         // it bootstraps via the signed root set and discovers everyone else
@@ -2008,6 +2141,9 @@ impl Config {
             listen,
             listen_port_auto,
             device: device.ok_or_else(|| missing("device"))?,
+            device_name,
+            network_name,
+            dns_suffix: dns_suffix.unwrap_or_else(|| DEFAULT_DNS_SUFFIX.to_owned()),
             device_kind,
             rendezvous,
             rendezvous_secondary,
@@ -2061,6 +2197,45 @@ impl Config {
             control_accept_v4,
             control_accept_v6,
         })
+    }
+
+    /// Resolve this node's local device name with CA-pin precedence:
+    /// 1. If `own_cert` has a CA-pinned `TAG_DEVICE_NAME`, fail closed if
+    ///    `self.device_name` contradicts it, else return the pinned name.
+    /// 2. Otherwise return explicit `self.device_name` if configured.
+    /// 3. Otherwise fall back to the sanitized OS hostname, or
+    ///    `fallback_device_name(own_node_id)` if unavailable/invalid.
+    pub fn resolve_local_device_name(
+        &self,
+        own_cert: Option<&Cert>,
+        own_node_id: &NodeId,
+    ) -> Result<String, String> {
+        let host = os_hostname();
+        self.resolve_local_device_name_with_hostname(own_cert, own_node_id, host.as_deref())
+    }
+
+    fn resolve_local_device_name_with_hostname(
+        &self,
+        own_cert: Option<&Cert>,
+        own_node_id: &NodeId,
+        hostname: Option<&str>,
+    ) -> Result<String, String> {
+        if let Some(pinned) = own_cert.and_then(Cert::device_name) {
+            if let Some(ref cfg) = self.device_name {
+                if cfg != pinned {
+                    return Err(format!(
+                        "device_name={cfg:?} conflicts with CA-pinned cert name {pinned:?}"
+                    ));
+                }
+            }
+            return Ok(pinned.to_owned());
+        }
+        if let Some(ref cfg) = self.device_name {
+            return Ok(cfg.clone());
+        }
+        Ok(hostname
+            .and_then(sanitize_label)
+            .unwrap_or_else(|| fallback_device_name(own_node_id)))
     }
 }
 
@@ -4512,5 +4687,238 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
 
         let default_cli = crate::ctrl_state::CliControl::default();
         assert!(format!("{default_cli:?}").contains("ticket: None"));
+    }
+
+    // ── device naming config (#383) ───────────────────────────────────────────
+
+    #[test]
+    fn naming_keys_parse_and_dns_suffix_defaults_to_internal() {
+        let default_cfg = parse_min_config("");
+        assert_eq!(default_cfg.device_name, None);
+        assert_eq!(default_cfg.network_name, None);
+        assert_eq!(default_cfg.dns_suffix, "internal");
+
+        let mut notices = Vec::new();
+        let text =
+            format!("{BASE_CFG}device_name=Laptop\nnetwork_name=Home\ndns_suffix=internal\n");
+        let cfg = Config::parse_with_cert(&text, None, &mut |m| notices.push(m)).unwrap();
+        assert_eq!(cfg.device_name.as_deref(), Some("laptop"));
+        assert_eq!(cfg.network_name.as_deref(), Some("home"));
+        assert_eq!(cfg.dns_suffix, "internal");
+        assert!(
+            notices.is_empty(),
+            "internal suffix must not warn: {notices:?}"
+        );
+    }
+
+    #[test]
+    fn naming_keys_reject_invalid_and_reserved_labels() {
+        let err_bad = parse_min_config_err("device_name=bad_name\n");
+        assert!(err_bad.contains("device_name"), "{err_bad}");
+
+        let err_wpad = parse_min_config_err("device_name=wpad\n");
+        assert!(err_wpad.contains("device_name"), "{err_wpad}");
+
+        let err_net = parse_min_config_err("network_name=localhost\n");
+        assert!(err_net.contains("network_name"), "{err_net}");
+
+        let err_local = parse_min_config_err("dns_suffix=local\n");
+        assert!(err_local.contains("local"), "{err_local}");
+
+        let err_hyphen = parse_min_config_err("dns_suffix=-bad\n");
+        assert!(err_hyphen.contains("dns_suffix"), "{err_hyphen}");
+    }
+
+    #[test]
+    fn risky_dns_suffix_emits_warning_but_parses() {
+        for suffix in ["lan", "vpn", "corp", "mail", "private"] {
+            let mut notices = Vec::new();
+            let text = format!("{BASE_CFG}dns_suffix={suffix}\n");
+            let cfg = Config::parse_with_cert(&text, None, &mut |m| notices.push(m)).unwrap();
+            assert_eq!(cfg.dns_suffix, suffix);
+            assert_eq!(
+                notices.len(),
+                1,
+                "expected warning for {suffix}: {notices:?}"
+            );
+            assert!(
+                notices[0].contains(suffix) && notices[0].contains("warning"),
+                "unexpected warning for {suffix}: {:?}",
+                notices[0]
+            );
+        }
+    }
+
+    #[test]
+    fn parse_with_cert_rejects_ca_pin_contradiction_and_allows_match() {
+        let mut pinned_cert = cert_with_not_after(2000);
+        pinned_cert.set_device_name("alpha").unwrap();
+        let mut bytes = Vec::new();
+        pinned_cert.encode(&mut bytes);
+        let inline = hex_encode(&bytes);
+
+        // Matching device_name succeeds.
+        let ok_text = format!("{BASE_CFG}cert={inline}\ndevice_name=alpha\n");
+        let cfg = Config::parse(&ok_text).unwrap();
+        assert_eq!(cfg.device_name.as_deref(), Some("alpha"));
+
+        // Contradicting device_name fails closed.
+        let bad_text = format!("{BASE_CFG}cert={inline}\ndevice_name=beta\n");
+        let err = Config::parse(&bad_text).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string()
+                .contains("conflicts with CA-pinned cert name"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn resolve_local_device_name_enforces_precedence_and_fallbacks() {
+        let nid: NodeId = [0xde, 0xad, 0xbe, 0xef, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+        let mut pinned_cert = cert_with_not_after(2000);
+        pinned_cert.set_device_name("pinned-host").unwrap();
+        let unpinned_cert = cert_with_not_after(2000);
+
+        // 1. CA-pin takes precedence when config has no device_name.
+        let cfg_empty = parse_min_config("");
+        assert_eq!(
+            cfg_empty
+                .resolve_local_device_name(Some(&pinned_cert), &nid)
+                .unwrap(),
+            "pinned-host"
+        );
+
+        // 2. CA-pin succeeds when config matches.
+        let cfg_match = parse_min_config("device_name=pinned-host\n");
+        assert_eq!(
+            cfg_match
+                .resolve_local_device_name(Some(&pinned_cert), &nid)
+                .unwrap(),
+            "pinned-host"
+        );
+
+        // 3. CA-pin fails closed on contradiction.
+        let cfg_conflict = parse_min_config("device_name=other-host\n");
+        let err = cfg_conflict
+            .resolve_local_device_name(Some(&pinned_cert), &nid)
+            .unwrap_err();
+        assert!(err.contains("conflicts with CA-pinned cert name"), "{err}");
+
+        // 4. Explicit config used when cert is absent or unpinned.
+        assert_eq!(
+            cfg_conflict
+                .resolve_local_device_name(Some(&unpinned_cert), &nid)
+                .unwrap(),
+            "other-host"
+        );
+        assert_eq!(
+            cfg_conflict.resolve_local_device_name(None, &nid).unwrap(),
+            "other-host"
+        );
+
+        // 5. Sanitized hostname fallback when unpinned and unconfigured.
+        assert_eq!(
+            cfg_empty
+                .resolve_local_device_name_with_hostname(
+                    Some(&unpinned_cert),
+                    &nid,
+                    Some("My_Laptop.local")
+                )
+                .unwrap(),
+            "my-laptop"
+        );
+
+        // 6. Deterministic node-<hex> fallback when hostname is missing or reserved.
+        assert_eq!(
+            cfg_empty
+                .resolve_local_device_name_with_hostname(None, &nid, None)
+                .unwrap(),
+            "node-deadbeef"
+        );
+        assert_eq!(
+            cfg_empty
+                .resolve_local_device_name_with_hostname(None, &nid, Some("localhost"))
+                .unwrap(),
+            "node-deadbeef"
+        );
+    }
+
+    #[test]
+    fn validate_dns_suffix_boundaries_and_case_handling() {
+        // Empty rejected.
+        assert!(validate_dns_suffix("").is_err());
+
+        // 63 bytes accepted; 64 bytes rejected.
+        let max_len = "a".repeat(63);
+        assert_eq!(validate_dns_suffix(&max_len).unwrap(), max_len);
+        let too_long = "a".repeat(64);
+        assert!(validate_dns_suffix(&too_long).is_err());
+
+        // Leading and trailing hyphens rejected.
+        assert!(validate_dns_suffix("-bad").is_err());
+        assert!(validate_dns_suffix("bad-").is_err());
+
+        // Invalid characters rejected.
+        assert!(validate_dns_suffix("bad_char").is_err());
+        assert!(validate_dns_suffix("bad.dot").is_err());
+
+        // Uppercase LOCAL rejected (mDNS).
+        assert!(validate_dns_suffix("LOCAL").is_err());
+
+        // Uppercase LAN folds to "lan" and triggers a warning notice via Config::parse_with_cert.
+        assert_eq!(validate_dns_suffix("LAN").unwrap(), "lan");
+        let mut notices = Vec::new();
+        let cfg =
+            Config::parse_with_cert(&format!("{BASE_CFG}dns_suffix=LAN\n"), None, &mut |msg| {
+                notices.push(msg);
+            })
+            .unwrap();
+        assert_eq!(cfg.dns_suffix, "lan");
+        assert_eq!(notices.len(), 1, "expected warning for LAN: {notices:?}");
+        assert!(
+            notices[0].contains("lan") && notices[0].contains("warning"),
+            "unexpected warning for LAN: {:?}",
+            notices[0]
+        );
+    }
+
+    #[test]
+    fn os_hostname_from_and_os_hostname_cover_fallbacks() {
+        assert_eq!(
+            os_hostname_from(Some("  box-a \n"), Some("env-h"), Some("env-c")).as_deref(),
+            Some("box-a")
+        );
+        assert_eq!(
+            os_hostname_from(Some("  \n"), Some(" env-h "), Some("env-c")).as_deref(),
+            Some("env-h")
+        );
+        assert_eq!(
+            os_hostname_from(None, Some(""), Some(" env-c ")).as_deref(),
+            Some("env-c")
+        );
+        assert_eq!(os_hostname_from(None, Some("   "), None), None);
+
+        // Verify os_hostname() matches the live environment's /etc/hostname or HOSTNAME/COMPUTERNAME.
+        let expected = std::fs::read_to_string("/etc/hostname")
+            .ok()
+            .and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            })
+            .or_else(|| {
+                std::env::var("HOSTNAME").ok().and_then(|s| {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_owned())
+                })
+            })
+            .or_else(|| {
+                std::env::var("COMPUTERNAME").ok().and_then(|s| {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_owned())
+                })
+            });
+        assert_eq!(os_hostname(), expected);
     }
 }
