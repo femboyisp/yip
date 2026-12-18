@@ -3489,14 +3489,24 @@ pub fn render_top_dashboard(
         );
     }
     let _ = writeln!(&mut out, "{}", "─".repeat(162));
-    let loss_status = if total_fec_rec > 0 {
-        "\x1b[1;32mActive (100% loss concealment)\x1b[0m"
+    // Only measured values: how many peers have a session, and how many
+    // packets FEC has repaired. (It used to print "MESH HEALTHY", "Zero TCP
+    // Retransmissions" and "100% loss concealment" whatever the state.)
+    let established = peers.iter().filter(|p| p.state == "established").count();
+    let fec = if total_fec_rec > 0 {
+        let unit = if total_fec_rec == 1 {
+            "packet"
+        } else {
+            "packets"
+        };
+        format!("\x1b[1;32m{total_fec_rec} {unit} repaired\x1b[0m")
     } else {
-        "\x1b[1;36mClean channel (0% loss)\x1b[0m"
+        "\x1b[1;36mno losses repaired yet\x1b[0m".to_string()
     };
     let _ = writeln!(
         &mut out,
-        "\x1b[1m[● MESH HEALTHY]\x1b[0m  Zero TCP Retransmissions  |  Reed-Solomon FEC: {loss_status}"
+        "{established}/{} peers established  |  Reed-Solomon FEC: {fec}",
+        peers.len()
     );
     out
 }
