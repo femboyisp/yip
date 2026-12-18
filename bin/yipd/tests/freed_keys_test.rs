@@ -1,8 +1,11 @@
 //! No copy of a node's hex private keys is left in freed memory by the
-//! enrolment files' reads and writes, nor by `cli_config` (#478).
+//! enrolment files' reads and writes, nor by `cli_config` (#478, #484).
 //!
-//! The allocator looks through every block it is about to free. Blocks are
-//! allocated zeroed, so that reading all of one is sound. One test only:
+//! The allocator scans every freed block for whole 64-character hex private
+//! keys only (not split fragments or raw 32-byte key arrays). Blocks are
+//! allocated zeroed so unused bytes start initialized, though writing a padded
+//! Rust type can still leave struct-padding bytes uninitialized — this test is
+//! a pragmatic regression harness, not a formal soundness proof. One test only:
 //! the keys looked for are global.
 
 use std::alloc::{GlobalAlloc, Layout, System};

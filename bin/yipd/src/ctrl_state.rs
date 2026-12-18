@@ -547,7 +547,7 @@ pub fn apply_identity(config: &mut Config, id: &CtrlIdentity, state: &Path) -> i
 
 /// `yipd --control <url> [options]`: a node run from the controller alone,
 /// with no config file.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CliControl {
     pub url: String,
     pub ticket: Option<String>,
@@ -570,6 +570,28 @@ pub struct CliControl {
     pub allow_exit: bool,
     /// `control_accept_routes=` (comma-separated CIDRs).
     pub accept_routes: Option<String>,
+}
+
+impl std::fmt::Debug for CliControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CliControl")
+            .field("url", &self.url)
+            .field("ticket", &self.ticket.as_ref().map(|_| REDACTED))
+            .field("device", &self.device)
+            .field("listen", &self.listen)
+            .field("name", &self.name)
+            .field("state", &self.state)
+            .field("ca_file", &self.ca_file)
+            .field("insecure", &self.insecure)
+            .field("ca_public", &self.ca_public)
+            .field("control_public", &self.control_public)
+            .field("allow_unsigned_map", &self.allow_unsigned_map)
+            .field("require_signed_map", &self.require_signed_map)
+            .field("endpoint", &self.endpoint)
+            .field("allow_exit", &self.allow_exit)
+            .field("accept_routes", &self.accept_routes)
+            .finish()
+    }
 }
 
 /// Parses the options after `yipd --control <url>`.

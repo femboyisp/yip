@@ -3496,8 +3496,8 @@ impl PeerManager {
             .values()
             .flat_map(|v| v.iter().copied())
             .collect();
-        self.set_peer_allowed_ips(new_config.peer_allowed_ips);
-        self.set_peer_allowed_ips_v6(new_config.peer_allowed_ips_v6);
+        self.set_peer_allowed_ips(new_config.peer_allowed_ips.clone());
+        self.set_peer_allowed_ips_v6(new_config.peer_allowed_ips_v6.clone());
         let peer_addrs: Vec<Ipv6Addr> = self.peers.iter().map(|p| p.addr).collect();
         crate::tunnel::install_peer_routes_if_shard0(
             self.shard_id,
