@@ -8,10 +8,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{oneshot, Semaphore};
 use yip_dns::resolver::{resolve_query, DnsAction};
-use yip_dns::wire::{encode_error_response, encode_response, parse_query, MAX_DNS_TCP_MSG};
+use yip_dns::wire::{
+    encode_error_response, encode_response, parse_query, WireParseError, MAX_DNS_TCP_MSG,
+};
 
 use super::forward::{servfail_response, DnsForwarder};
 use super::{is_source_allowed, DnsSnapshot};
+use crate::metrics::{DnsRcodeLabel, DnsTransportLabel, DnsZoneLabel, MetricsRegistry};
 
 /// Maximum concurrent TCP client connections (Slowloris guard).
 pub const MAX_CONCURRENT_TCP_CONNS: usize = 64;
@@ -77,6 +80,7 @@ pub(crate) async fn run_server(
     sockets: BoundDnsSockets,
     snapshot: Arc<RwLock<Arc<DnsSnapshot>>>,
     forwarder: DnsForwarder,
+    metrics: Option<Arc<MetricsRegistry>>,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) {
     let BoundDnsSockets { udp, tcp, .. } = sockets;
@@ -112,6 +116,7 @@ pub(crate) async fn run_server(
                             &udp_buf[..len],
                             snap,
                             forwarder.clone(),
+                            metrics.clone(),
                         )
                         .await;
                     }
@@ -140,9 +145,10 @@ pub(crate) async fn run_server(
                         };
                         let snap_handle = Arc::clone(&snapshot);
                         let fwd = forwarder.clone();
+                        let met = metrics.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            handle_tcp_connection(stream, snap_handle, fwd).await;
+                            handle_tcp_connection(stream, snap_handle, fwd, met).await;
                         });
                     }
                     Err(e) => {
@@ -161,17 +167,37 @@ fn load_snapshot(snapshot: &RwLock<Arc<DnsSnapshot>>) -> Arc<DnsSnapshot> {
         .unwrap_or_else(|poisoned| Arc::clone(&poisoned.into_inner()))
 }
 
+fn rcode_from_wire(wire: &[u8]) -> DnsRcodeLabel {
+    if wire.len() < 4 {
+        return DnsRcodeLabel::Other;
+    }
+    DnsRcodeLabel::from_rcode_u16(u16::from(wire[3] & 0x0F))
+}
+
+fn rcode_from_parse_err(err: &WireParseError) -> Option<DnsRcodeLabel> {
+    match err {
+        WireParseError::TooShort => None,
+        WireParseError::Malformed { .. } => Some(DnsRcodeLabel::FormErr),
+        WireParseError::NotImp { .. } => Some(DnsRcodeLabel::NotImp),
+        WireParseError::BadVers { .. } => Some(DnsRcodeLabel::BadVers),
+    }
+}
+
 async fn handle_udp_packet(
     sock: Arc<UdpSocket>,
     src: SocketAddr,
     pkt: &[u8],
     snap: Arc<DnsSnapshot>,
     forwarder: DnsForwarder,
+    metrics: Option<Arc<MetricsRegistry>>,
 ) {
     let query = match parse_query(pkt) {
         Ok(q) => q,
         Err(err) => {
             if let Some(reply) = encode_error_response(&err) {
+                if let (Some(ref m), Some(rcode)) = (&metrics, rcode_from_parse_err(&err)) {
+                    m.record_dns_query(rcode, DnsZoneLabel::Error, DnsTransportLabel::Udp);
+                }
                 let _ = sock.send_to(&reply, src).await;
             }
             return;
@@ -190,19 +216,35 @@ async fn handle_udp_packet(
 
     match action {
         DnsAction::Respond(resp) => {
+            if let Some(ref m) = metrics {
+                m.record_dns_query(
+                    DnsRcodeLabel::from_rcode_u16(resp.rcode as u16),
+                    DnsZoneLabel::Mesh,
+                    DnsTransportLabel::Udp,
+                );
+            }
             let wire = encode_response(&resp, false);
             let _ = sock.send_to(&wire, src).await;
         }
         DnsAction::ForwardSplit { upstreams, .. } => {
             let raw = pkt.to_vec();
             tokio::spawn(async move {
-                let wire = match forwarder
+                let (wire, rcode) = match forwarder
                     .forward_query(&raw, &query, &upstreams, false)
                     .await
                 {
-                    Ok(reply) => reply,
-                    Err(err) => servfail_response(&query, err.ede_code(), false),
+                    Ok(reply) => {
+                        let rc = rcode_from_wire(&reply);
+                        (reply, rc)
+                    }
+                    Err(err) => (
+                        servfail_response(&query, err.ede_code(), false),
+                        DnsRcodeLabel::ServFail,
+                    ),
                 };
+                if let Some(ref m) = metrics {
+                    m.record_dns_query(rcode, DnsZoneLabel::Split, DnsTransportLabel::Udp);
+                }
                 let _ = sock.send_to(&wire, src).await;
             });
         }
@@ -210,13 +252,22 @@ async fn handle_udp_packet(
             let raw = pkt.to_vec();
             let upstreams = snap.fallback_upstreams.clone();
             tokio::spawn(async move {
-                let wire = match forwarder
+                let (wire, rcode) = match forwarder
                     .forward_query(&raw, &query, &upstreams, false)
                     .await
                 {
-                    Ok(reply) => reply,
-                    Err(err) => servfail_response(&query, err.ede_code(), false),
+                    Ok(reply) => {
+                        let rc = rcode_from_wire(&reply);
+                        (reply, rc)
+                    }
+                    Err(err) => (
+                        servfail_response(&query, err.ede_code(), false),
+                        DnsRcodeLabel::ServFail,
+                    ),
                 };
+                if let Some(ref m) = metrics {
+                    m.record_dns_query(rcode, DnsZoneLabel::Fallback, DnsTransportLabel::Udp);
+                }
                 let _ = sock.send_to(&wire, src).await;
             });
         }
@@ -227,6 +278,7 @@ async fn handle_tcp_connection(
     mut stream: TcpStream,
     snapshot: Arc<RwLock<Arc<DnsSnapshot>>>,
     forwarder: DnsForwarder,
+    metrics: Option<Arc<MetricsRegistry>>,
 ) {
     for _ in 0..MAX_TCP_QUERIES_PER_CONN {
         let mut len_buf = [0u8; 2];
@@ -259,29 +311,67 @@ async fn handle_tcp_connection(
                     None,
                 );
                 match action {
-                    DnsAction::Respond(resp) => encode_response(&resp, true),
+                    DnsAction::Respond(resp) => {
+                        if let Some(ref m) = metrics {
+                            m.record_dns_query(
+                                DnsRcodeLabel::from_rcode_u16(resp.rcode as u16),
+                                DnsZoneLabel::Mesh,
+                                DnsTransportLabel::Tcp,
+                            );
+                        }
+                        encode_response(&resp, true)
+                    }
                     DnsAction::ForwardSplit { upstreams, .. } => {
-                        match forwarder
+                        let (wire, rcode) = match forwarder
                             .forward_query(&msg_buf, &query, &upstreams, true)
                             .await
                         {
-                            Ok(r) => r,
-                            Err(err) => servfail_response(&query, err.ede_code(), true),
+                            Ok(r) => {
+                                let rc = rcode_from_wire(&r);
+                                (r, rc)
+                            }
+                            Err(err) => (
+                                servfail_response(&query, err.ede_code(), true),
+                                DnsRcodeLabel::ServFail,
+                            ),
+                        };
+                        if let Some(ref m) = metrics {
+                            m.record_dns_query(rcode, DnsZoneLabel::Split, DnsTransportLabel::Tcp);
                         }
+                        wire
                     }
                     DnsAction::ForwardFallback => {
-                        match forwarder
+                        let (wire, rcode) = match forwarder
                             .forward_query(&msg_buf, &query, &snap.fallback_upstreams, true)
                             .await
                         {
-                            Ok(r) => r,
-                            Err(err) => servfail_response(&query, err.ede_code(), true),
+                            Ok(r) => {
+                                let rc = rcode_from_wire(&r);
+                                (r, rc)
+                            }
+                            Err(err) => (
+                                servfail_response(&query, err.ede_code(), true),
+                                DnsRcodeLabel::ServFail,
+                            ),
+                        };
+                        if let Some(ref m) = metrics {
+                            m.record_dns_query(
+                                rcode,
+                                DnsZoneLabel::Fallback,
+                                DnsTransportLabel::Tcp,
+                            );
                         }
+                        wire
                     }
                 }
             }
             Err(err) => match encode_error_response(&err) {
-                Some(r) => r,
+                Some(r) => {
+                    if let (Some(ref m), Some(rcode)) = (&metrics, rcode_from_parse_err(&err)) {
+                        m.record_dns_query(rcode, DnsZoneLabel::Error, DnsTransportLabel::Tcp);
+                    }
+                    r
+                }
                 None => break,
             },
         };
