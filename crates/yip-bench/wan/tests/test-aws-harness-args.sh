@@ -105,7 +105,7 @@ assert_success "Dry-run created private key" test -f "$DRY_KEY"
 # Check default contents
 assert_success "Default Region A is us-east-1 in session" grep -q '"region": "us-east-1"' "$DRY_SESSION"
 assert_success "Default Region B is us-west-2 in session" grep -q '"region": "us-west-2"' "$DRY_SESSION"
-assert_success "Default Instance Type is t3.small in session" grep -q '"instance_type": "t3.small"' "$DRY_SESSION"
+assert_success "Default Instance Type is c7i.2xlarge in session" grep -q '"instance_type": "c7i.2xlarge"' "$DRY_SESSION"
 assert_success "Default SSH user is root in session" grep -q '"ssh_user": "root"' "$DRY_SESSION"
 
 assert_success "Default SSH user is root in wan.env" grep -q 'SSH_USER=root' "$DRY_ENV"
@@ -237,7 +237,7 @@ assert_success "Recorded ec2 describe-images call" grep -q "ec2 describe-images"
 assert_success "Recorded ec2 import-key-pair call" grep -q "ec2 import-key-pair" "$MOCK_LOG"
 assert_success "Recorded ec2 create-security-group call" grep -q "ec2 create-security-group" "$MOCK_LOG"
 assert_success "Recorded ec2 authorize-security-group-ingress call" grep -q "ec2 authorize-security-group-ingress" "$MOCK_LOG"
-assert_success "Recorded ec2 authorize-security-group-ingress for UDP port 5000" grep -E "authorize-security-group-ingress.*--port 5000" "$MOCK_LOG"
+assert_success "Recorded ec2 authorize-security-group-ingress allowing all traffic from the peer" grep -E "authorize-security-group-ingress.*IpProtocol=-1" "$MOCK_LOG"
 assert_success "Recorded ec2 run-instances call" grep -q "ec2 run-instances" "$MOCK_LOG"
 assert_success "Recorded ec2 wait instance-running call" grep -q "ec2 wait instance-running" "$MOCK_LOG"
 
@@ -305,6 +305,22 @@ assert_failure "aws-up.sh fails on run-instances error" \
 
 assert_success "Recorded automatic delete-security-group on failure" grep -q "ec2 delete-security-group" "$FAIL_MOCK_LOG"
 assert_success "Recorded automatic delete-key-pair on failure" grep -q "ec2 delete-key-pair" "$FAIL_MOCK_LOG"
+
+# ── 10. A failing aws-up never touches a session it did not create ──────────
+test_start "aws-up.sh leaves an existing (live) session alone"
+LIVE_SESSION="$TMP_DIR/live_session.json"
+LIVE_LOG="$TMP_DIR/live_aws.log"
+printf '{"run_id": "live"}\n' > "$LIVE_SESSION"
+
+assert_failure "aws-up.sh rejects a bad option while a session exists" \
+    env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$LIVE_LOG" \
+    "$UP_SCRIPT" --session-file "$LIVE_SESSION" --nonexistent-option
+assert_failure "aws-up.sh refuses to start over an existing session" \
+    env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$LIVE_LOG" \
+    "$UP_SCRIPT" --skip-ssh-wait --session-file "$LIVE_SESSION" \
+                 --env-file "$TMP_DIR/live_wan.env" --key-file "$TMP_DIR/live_key"
+assert_success "The live session file is untouched" grep -q '"run_id": "live"' "$LIVE_SESSION"
+assert_failure "No AWS call was made against the live session" test -s "$LIVE_LOG"
 
 # ── Summary ─────────────────────────────────────────────────────────────────
 printf '\n\033[1;35m════════════════════════════════════════════════════\033[0m\n'

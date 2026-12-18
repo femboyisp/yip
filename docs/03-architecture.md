@@ -508,21 +508,22 @@ yipd --crypto-workers 4 /etc/yip/yipd.conf
 
 ## 5. Universal Data Plane Driver Engines: Standard Sockets, io_uring, and AF_XDP
 
-> [!IMPORTANT]
-> **Universal Compatibility First: You Do NOT Need AF_XDP**
-> A common misconception is that `yip` requires `AF_XDP` kernel-bypass, root privileges, eBPF, and enterprise NICs to achieve line-rate throughput.
-> **This is entirely false.** While `AF_XDP` provides extreme 40+ Gbps scaling for high-density carrier backbones, `yip`'s **Tier 1 Default Driver** operates on standard, unprivileged Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). Standard sockets deliver **21.56 Gbps** across 8 cores and multi-gigabit single-stream line rates via the parallel crypto worker pool on any Linux 5.x/6.x kernel without custom NICs or eBPF.
+> [!NOTE]
+> yip does not need `AF_XDP`. The default driver uses ordinary unprivileged Linux sockets
+> (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`); `io_uring` and `AF_XDP` are optional.
 
 `yip` supports three interchangeable datapath driver backends within [`crates/yip-io`](../crates/yip-io). The protocol logic remains identical across all backends.
 
-### Driver Engine Capabilities & Performance Matrix
+### Driver Engine Capabilities
 
-| Driver Tier | Technology | Minimum Kernel | Hardware Dependency | Required Capabilities | Multi-Core Throughput (8 cores) | Deployment Role |
-| :--- | :--- | :--- | :--- | :--- | :---: | :--- |
-| **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Linux 3.10+ (5.x+ recommended) | None (Generic Linux / VPS) | `CAP_NET_ADMIN` (standard TUN) | **21.56 Gbps** (2.10 Mpps) | **Default production engine.** Runs anywhere with zero special privileges. |
-| **Tier 2** | **`io_uring` Multishot Rings** | Linux 5.11+ (6.x+ recommended) | Modern Kernel | `CAP_NET_ADMIN` | **22.10 Gbps** | High-performance asynchronous ring engine eliminating steady-state syscalls. |
-| **Tier 3 (Optional)** | **`AF_XDP` (XSK) Zero-Copy** | Linux 5.4+ (5.10+ recommended) | Supported NIC (Intel, Mellanox) | `CAP_NET_ADMIN` + `CAP_BPF` | **40.27 Gbps** (3.93 Mpps) | Extreme kernel-bypass accelerator for 40G/100G carrier backbones. |
-| **Tier 0** | **Cross-Platform Userspace** | macOS (`utun`), iOS, Android, Windows | Standard network devices | Standard app sandbox | Device bound line-rate | Native mobile and desktop client applications. |
+Measured throughput per driver and shard count: [05. Benchmarks & Performance](05-benchmarking-and-performance.md#multi-core-scaling).
+
+| Driver Tier | Technology | Minimum Kernel | Hardware Dependency | Required Capabilities | Deployment Role |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Linux 3.10+ (5.x+ recommended) | None (Generic Linux / VPS) | `CAP_NET_ADMIN` (standard TUN) | **Default production engine.** Runs anywhere with zero special privileges. |
+| **Tier 2** | **`io_uring` Multishot Rings** | Linux 5.11+ (6.x+ recommended) | Modern Kernel | `CAP_NET_ADMIN` | High-performance asynchronous ring engine eliminating steady-state syscalls. |
+| **Tier 3 (Optional)** | **`AF_XDP` (XSK) Zero-Copy** | Linux 5.4+ (5.10+ recommended) | Supported NIC (Intel, Mellanox) | `CAP_NET_ADMIN` + `CAP_BPF` | Extreme kernel-bypass accelerator for 40G/100G carrier backbones. |
+| **Tier 0** | **Cross-Platform Userspace** | macOS (`utun`), iOS, Android, Windows | Standard network devices | Standard app sandbox | Native mobile and desktop client applications. |
 
 ---
 

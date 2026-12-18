@@ -1,73 +1,81 @@
 #!/usr/bin/env bash
-# Run the WAN benchmark matrix across {baseline, yip, wireguard, openvpn}:
-# TCP/UDP throughput, latency-under-load, CPU headroom, a netem loss sweep, and
-# an MGEN real-time-media flow. Writes one CSV under results/<ts>/. Assumes
-# provision.sh has brought the three tunnels up. Safe: all netem is scoped to
-# A->B egress (never the control SSH) and always torn down.
+# Run the WAN benchmark matrix: each tunnel in contenders.sh is brought up on
+# its own, measured, and torn down before the next, so no idle daemon competes
+# for CPU. Per tunnel: TCP 1 and 4 streams, UDP, idle and loaded RTT, sender
+# CPU (all-core average and the busiest single core, on both hosts), and a
+# netem loss sweep with in-tunnel effective loss, RTT p50/p99 and TCP goodput.
+# Writes results/<ts>/wan.csv and results/<ts>/facts.txt.
+#
+# Env: DUR (s per TCP run, 12), UDP_DUR (10), UDP_RATE (iperf3 -b per stream, 0 = unlimited),
+#      UDP_STREAMS (4),
+#      PING_COUNT (per loss step, 200), ONLY="yip wireguard" to run a subset,
+#      REPEATS (TCP runs per measurement, 3): each TCP figure is the median of
+#      REPEATS fresh connections, with the min and max recorded beside it. One
+#      connection that loses packets early can stay slow for the whole run, so
+#      a single run can land anywhere in a wide range.
 SUITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 . "$SUITE_DIR/lib.sh"
+# shellcheck source=contenders.sh
+. "$SUITE_DIR/contenders.sh"
 
-DUR="${DUR:-12}"          # seconds per throughput run
+DUR="${DUR:-12}"
+REPEATS="${REPEATS:-3}"
 UDP_DUR="${UDP_DUR:-10}"
-PING_COUNT="${PING_COUNT:-100}"
-if [ -n "${PING_INTERVAL:-}" ]; then
-    PING_INTERVAL="$PING_INTERVAL"
-elif [ "$PING_COUNT" -ge 1000 ] 2>/dev/null; then
-    PING_INTERVAL="0.005"
-else
-    PING_INTERVAL="0.05"
-fi
-LOSS_STEPS=(0 1 3 5 10)   # injected % on the A->B outer path
+UDP_RATE="${UDP_RATE:-0}"      # iperf3 -b: 0 = as fast as the sender can go
+UDP_STREAMS="${UDP_STREAMS:-4}"
+PING_COUNT="${PING_COUNT:-200}"
+PING_INTERVAL="${PING_INTERVAL:-0.02}"
+LOSS_STEPS=(0 1 3 5 10)
+# Burst loss (Gilbert-Elliott, netem gemodel): average loss in %, with a mean
+# burst of BURST_LEN packets. Random loss is the easiest case for FEC; real
+# links (Wi-Fi, cellular, congested queues) lose packets in runs.
+BURST_STEPS=(1 3 5)
+BURST_LEN="${BURST_LEN:-4}"
 IPERF_PORT=5201
+read -r -a RUN_TUNNELS <<<"${ONLY:-${TUNNELS[*]}}"
+
 EGRESS="$(A "ip route get $HOST_B | grep -oE 'dev [a-z0-9]+' | awk '{print \$2}' | head -1")"
 [[ -n "$EGRESS" ]] || die "could not detect egress iface on host A"
 
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
 RESULTS_DIR="$SUITE_DIR/results/$TS"; mkdir -p "$RESULTS_DIR"
 CSV_FILE="$RESULTS_DIR/wan.csv"; echo "$CSV_HEADER" > "$CSV_FILE"
-log "results -> $CSV_FILE (egress=$EGRESS, dur=${DUR}s)"
+FACTS_FILE="$RESULTS_DIR/facts.txt"
+[[ -f "$SUITE_DIR/results/.facts" ]] && cp "$SUITE_DIR/results/.facts" "$FACTS_FILE"
+fact run "dur_s=$DUR udp_dur_s=$UDP_DUR udp_rate=${UDP_RATE/#0/unlimited} udp_streams=$UDP_STREAMS ping_count=$PING_COUNT ping_interval_s=$PING_INTERVAL repeats=$REPEATS loss_steps=${LOSS_STEPS[*]// /,} burst_steps=${BURST_STEPS[*]// /,} burst_len=$BURST_LEN"
+log "results -> $RESULTS_DIR (egress=$EGRESS)"
 
-# tunnel -> B-side overlay IP the client on A dials ("" = baseline public IP)
-declare -A DST=(
-    [baseline]="$HOST_B"
-    [yip]="$YIP_B"
-    [wireguard]="$WG_B"
-    [wireguard-go]="$WGGO_B"
-    [amneziawg]="$AWG_B"
-    [openvpn]="$OVPN_B"
-    [n2n]="$N2N_B"
-    [zerotier]="$ZT_B"
-    [tailscale]="$TS_B"
-    [netbird]="$NB_B"
-    [nebula]="$NEB_B"
-    [openziti]="${OZ_B:-}"
-    [netmaker]="${NM_B:-}"
-)
-TUNNELS=(baseline yip wireguard wireguard-go amneziawg openvpn n2n zerotier tailscale netbird nebula openziti netmaker)
-
-# ── iperf3 server on B (whole-suite) ────────────────────────────────────────
-iperf_up()   { B "systemctl reset-failed yipbench-iperf 2>/dev/null; systemctl stop yipbench-iperf 2>/dev/null; \
-                  systemd-run --unit=yipbench-iperf --collect iperf3 -s -p $IPERF_PORT >/dev/null 2>&1"; sleep 1; }
+iperf_up()   { B "systemctl stop yipbench-iperf 2>/dev/null; systemctl reset-failed yipbench-iperf 2>/dev/null; \
+                  systemd-run --unit=yipbench-iperf --collect iperf3 -s -p $IPERF_PORT >/dev/null"; sleep 1; }
 iperf_down() { Bq "systemctl stop yipbench-iperf 2>/dev/null"; }
 
-# ── netem (A->B only, via all-zero-priomap prio so control SSH is never hit) ─
-netem_on()  { # <loss%>
+# netem on A's egress to B only (all-zero priomap prio, so control SSH is never hit)
+netem_on() { # <loss %> | <netem loss spec, e.g. "gemodel 0.8% 25%">
     netem_off
     [[ "$1" == "0" ]] && return 0
+    local spec="$1"; [[ "$spec" =~ ^[0-9.]+$ ]] && spec="${spec}%"
     A "tc qdisc add dev $EGRESS root handle 1: prio bands 4 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 && \
-       tc qdisc add dev $EGRESS parent 1:4 handle 40: netem loss ${1}% && \
+       tc qdisc add dev $EGRESS parent 1:4 handle 40: netem loss $spec && \
        tc filter add dev $EGRESS parent 1:0 protocol ip prio 1 u32 match ip dst $HOST_B/32 flowid 1:4"
 }
+# netem gemodel for an average loss of $1 % in bursts of $BURST_LEN packets:
+# r = 1/BURST_LEN (bad -> good), p = L*r/(1-L) (good -> bad), all lost in bad.
+burst_spec() { awk -v L="$1" -v n="$BURST_LEN" 'BEGIN{l=L/100; r=1/n; printf "gemodel %.4f%% %.4f%%", 100*l*r/(1-l), 100*r}'; }
+
+# Bytes A sends toward B, counted at netfilter OUTPUT, before netem drops
+# anything: with goodput, the wire cost of each delivered byte (FEC parity,
+# retransmissions, encapsulation).
+wire_up() { A "nft delete table inet ybwire 2>/dev/null; nft add table inet ybwire && \
+    nft add chain inet ybwire out '{ type filter hook output priority 0; }' && \
+    nft add rule inet ybwire out ip daddr $HOST_B counter"; }
+wire_bytes() { Aq "nft list chain inet ybwire out" | awk '/counter/{for(i=1;i<NF;i++) if($i=="bytes") print $(i+1)}'; }
+wire_down() { Aq "nft delete table inet ybwire 2>/dev/null"; }
 netem_off() { Aq "tc qdisc del dev $EGRESS root 2>/dev/null"; }
 
-cleanup() { netem_off; iperf_down; }
+cleanup() { netem_off; wire_down; iperf_down; for t in "${RUN_TUNNELS[@]}"; do down_tunnel "$t"; done; }
 trap cleanup EXIT
 
-# ── JSON parse (local python3) ──────────────────────────────────────────────
-# Safe dotted key-path navigator (no eval): jget end.sum_received.bits_per_second
-# walks the parsed dict/list by literal keys only. Arithmetic is done in awk by
-# the callers, so no code is ever executed from the JSON or the path string.
 jget() {
     python3 -c '
 import sys, json
@@ -77,106 +85,220 @@ for k in sys.argv[1].split("."):
 print(d)
 ' "$1"
 }
-# round a raw number: rnd <value> <scale> <divisor>
 rnd() { awk -v v="$1" -v s="$2" -v dv="${3:-1}" 'BEGIN{printf "%.*f", s, v/dv}'; }
 
-# ── profiles ────────────────────────────────────────────────────────────────
-tcp_tput() { # <tunnel> <dst> <streams>
-    local j; j="$(A "iperf3 -c $2 -p $IPERF_PORT -t $DUR -P $3 -J 2>/dev/null")"
-    [[ -z "$j" ]] && { warn "$1 tcp P$3: no data"; return; }
-    local mbps; mbps="$(rnd "$(jget end.sum_received.bits_per_second <<<"$j" 2>/dev/null || echo 0)" 1 1e6)"
-    csv_row "$1" tcp_throughput "streams=$3" mbit_s "$mbps" "clean"
-    log "  $1 TCP x$3: ${mbps} Mbit/s"
-}
-udp_tput() { # <tunnel> <dst>
-    # push UDP hard (200M offered) and read delivered rate, jitter, loss
-    local j; j="$(A "iperf3 -c $2 -p $IPERF_PORT -u -b 200M -t $UDP_DUR -J 2>/dev/null")"
-    [[ -z "$j" ]] && { warn "$1 udp: no data"; return; }
-    local mbps jit loss
-    mbps="$(rnd "$(jget end.sum.bits_per_second <<<"$j" 2>/dev/null || echo 0)" 1 1e6)"
-    jit="$(rnd  "$(jget end.sum.jitter_ms <<<"$j" 2>/dev/null || echo 0)" 3)"
-    loss="$(rnd "$(jget end.sum.lost_percent <<<"$j" 2>/dev/null || echo 0)" 2)"
-    csv_row "$1" udp_throughput offered=200M mbit_s "$mbps" "clean"
-    csv_row "$1" udp_jitter     offered=200M ms     "$jit"  "clean"
-    csv_row "$1" udp_loss       offered=200M pct    "$loss" "clean"
-    log "  $1 UDP: ${mbps} Mbit/s, jitter ${jit} ms, loss ${loss}%"
-}
-latency_load() { # <tunnel> <dst>
-    local idle loaded
-    idle="$(Aq "ping -c 15 -i 0.2 -W 2 $2 | tail -1 | sed -E 's#.*= [0-9.]+/([0-9.]+)/.*#\1#'")"
-    # saturate with iperf in the background, ping concurrently, then reap
-    loaded="$(A "iperf3 -c $2 -p $IPERF_PORT -t 12 >/dev/null 2>&1 & sleep 1; \
-                 ping -c 25 -i 0.2 -W 2 $2 | tail -1 | sed -E 's#.*= [0-9.]+/([0-9.]+)/.*#\1#'; wait" 2>/dev/null)"
-    csv_row "$1" latency idle    rtt_ms "$idle"   "clean"
-    csv_row "$1" latency loaded  rtt_ms "$loaded" "saturated"
-    log "  $1 RTT: idle ${idle} ms -> under load ${loaded} ms"
-}
-cpu_headroom() { # <tunnel> <dst>  — %CPU used on A (sender) during a TCP run
-    local used
-    used="$(A "read _ a b c d0 e0 f0 g0 h0 rest < /proc/stat; i0=\$d0; t0=\$((a+b+c+d0+e0+f0+g0+h0)); \
-               iperf3 -c $2 -p $IPERF_PORT -t 6 >/dev/null 2>&1; \
-               read _ a b c d1 e1 f1 g1 h1 rest < /proc/stat; i1=\$d1; t1=\$((a+b+c+d1+e1+f1+g1+h1)); \
-               awk -v i0=\$i0 -v i1=\$i1 -v t0=\$t0 -v t1=\$t1 'BEGIN{printf \"%.1f\", 100-100*(i1-i0)/(t1-t0)}'")"
-    csv_row "$1" cpu_used tcp_saturate pct "$used" "sender_host_A_1vcpu"
-    log "  $1 CPU used (A, 1 vCPU) during TCP: ${used}%"
-}
-loss_sweep() { # <tunnel> <dst>
-    for L in "${LOSS_STEPS[@]}"; do
-        netem_on "$L"
-        local eff good
-        eff="$(Aq "ping -c "${PING_COUNT:-100}" -i "${PING_INTERVAL:-0.05}" -W 2 $2 | sed -nE 's/.* ([0-9.]+)% packet loss.*/\1/p' | head -1")"
-        local j; j="$(A "iperf3 -c $2 -p $IPERF_PORT -t 12 -J 2>/dev/null")"
-        good="$(rnd "$(jget end.sum_received.bits_per_second <<<"$j" 2>/dev/null || echo 0)" 1 1e6)"
-        [[ "$good" == "0.0" ]] && good=NA
-        csv_row "$1" loss_effective "injected=${L}pct" pct    "${eff:-NA}"  "netem_${L}pct"
-        csv_row "$1" loss_goodput   "injected=${L}pct" mbit_s "${good:-NA}" "netem_${L}pct"
-        log "  $1 @${L}% inject: effective loss ${eff:-NA}%, TCP goodput ${good:-NA} Mbit/s"
-        netem_off
+# ICMP-capable? OpenZiti carries only TCP/UDP.
+has_icmp() { [[ "$1" != openziti ]]; }
+
+# ── measurements ────────────────────────────────────────────────────────────
+# tcp_runs <dst> <streams>: REPEATS iperf3 runs, one "mbit_s wire_cost" line
+# each (wire_cost NA without the nftables counter); failed runs are skipped.
+tcp_runs() {
+    local i j w0 w1 rx mbps
+    for i in $(seq 1 "$REPEATS"); do
+        w0="$(wire_bytes)"
+        j="$(A "timeout $((DUR + 30)) iperf3 -c $1 -p $IPERF_PORT -t $DUR -P $2 -J 2>/dev/null")"
+        w1="$(wire_bytes)"
+        mbps="$(jget end.sum_received.bits_per_second <<<"$j" 2>/dev/null || echo 0)"
+        rx="$(jget end.sum_received.bytes <<<"$j" 2>/dev/null || echo 0)"
+        if [[ "${rx%.*}" -le 0 ]]; then
+            # Why it failed stays local (iperf3 errors can name hosts).
+            echo "$(date -u +%FT%TZ) $1 P$2: $(jget error <<<"$j" 2>/dev/null || echo "no iperf3 output")" \
+                >> "$SUITE_DIR/results/.tcp-fail.log"
+            # A client cut off mid-test can leave the one-shot iperf3 server
+            # wedged or gone; the next run gets a fresh one.
+            iperf_up
+            # Give a tunnel that dropped its connections (a proxying tunnel
+            # re-dialling its router) up to 60 s to carry a new one.
+            A "for i in \$(seq 1 30); do timeout 2 bash -c '</dev/tcp/$1/$IPERF_PORT' 2>/dev/null && exit 0; sleep 2; done; exit 1" \
+                || echo "$(date -u +%FT%TZ) $1: no TCP connection for 60 s after the failure" >> "$SUITE_DIR/results/.tcp-fail.log"
+            continue
+        fi
+        if [[ -n "$w0" && -n "$w1" ]]; then
+            echo "$mbps $(awk -v a="$w0" -v b="$w1" -v r="$rx" 'BEGIN{printf "%.3f", (b-a)/r}')"
+        else
+            echo "$mbps NA"
+        fi
+        sleep 1
     done
 }
-mgen_media() { # <tunnel> <dst> — periodic ~8Mbit/s media flow at 3% injected loss
-    local rate_pps=800 size=1250  # 800*1250*8 ~= 8 Mbit/s
-    netem_on 3
-    B "systemctl reset-failed yipbench-mgen 2>/dev/null; systemctl stop yipbench-mgen 2>/dev/null; \
-       rm -f /tmp/mgen_recv.log; \
-       systemd-run --unit=yipbench-mgen --collect mgen output /tmp/mgen_recv.log event '0.0 LISTEN UDP 5000' >/dev/null 2>&1"
-    sleep 0.5
-    # ship the sender script over stdin (no fragile heredoc-in-ssh), then run it
-    printf '0.0 ON 1 UDP DST %s/5000 PERIODIC [%s %s]\n25.0 OFF 1\n' "$2" "$rate_pps" "$size" \
-        | A "cat > /tmp/mgen.mgn"
-    A "rm -f /tmp/mgen_send.log; mgen input /tmp/mgen.mgn output /tmp/mgen_send.log 2>/dev/null; true"
-    local recv sent
-    recv="$(B "grep -c RECV /tmp/mgen_recv.log 2>/dev/null || echo 0")"
-    sent="$(A "grep -c SEND /tmp/mgen_send.log 2>/dev/null || echo 0")"
-    Bq "systemctl stop yipbench-mgen 2>/dev/null"
-    netem_off
-    local delivered="NA"
-    [[ "$sent" =~ ^[0-9]+$ && "$sent" -gt 0 && "$recv" =~ ^[0-9]+$ ]] && \
-        delivered="$(awk -v r="$recv" -v s="$sent" 'BEGIN{printf "%.1f",100*r/s}')"
-    csv_row "$1" media_delivered "8Mbit_3pctloss" pct "$delivered" "mgen_periodic"
-    log "  $1 MGEN media (8 Mbit/s @3% loss): delivered ${delivered}% ($recv/$sent)"
+# median_of <column> < lines: median, min and max of a column (NA if none).
+median_of() {
+    awk -v c="$1" 'NF && $c != "NA" {print $c}' | sort -g | awk '{v[NR] = $1} END {
+        if (!NR) { print "NA NA NA"; exit }
+        m = (NR % 2) ? v[(NR + 1) / 2] : (v[NR / 2] + v[NR / 2 + 1]) / 2
+        print m, v[1], v[NR] }'
 }
 
-# ── run the matrix ──────────────────────────────────────────────────────────
-# Benchmarking makes many network calls that can transiently fail; a single
-# hiccup must log NA and continue, not abort the suite. Drop errexit here (the
-# cleanup trap still runs on real exit).
+tcp_tput() { # <tunnel> <dst> <streams>
+    local runs med lo hi
+    runs="$(tcp_runs "$2" "$3")"
+    [[ -n "$runs" ]] || { warn "$1 tcp P$3: no data"; return; }
+    read -r med lo hi <<<"$(median_of 1 <<<"$runs")"
+    csv_row "$1" tcp_throughput     "streams=$3" mbit_s "$(rnd "$med" 1 1e6)" clean
+    csv_row "$1" tcp_throughput_min "streams=$3" mbit_s "$(rnd "$lo" 1 1e6)" clean
+    csv_row "$1" tcp_throughput_max "streams=$3" mbit_s "$(rnd "$hi" 1 1e6)" clean
+    log "  $1 TCP x$3: median $(rnd "$med" 1 1e6) Mbit/s (range $(rnd "$lo" 1 1e6)-$(rnd "$hi" 1 1e6), $(wc -l <<<"$runs") runs)"
+}
+
+udp_tput() { # <tunnel> <dst>
+    local j mbps jit loss
+    j="$(A "timeout $((UDP_DUR + 30)) iperf3 -c $2 -p $IPERF_PORT -u -b $UDP_RATE -P $UDP_STREAMS -l 1200 -t $UDP_DUR -J 2>/dev/null")"
+    # Delivered rate from what the receiver counted: (sent - lost) packets of
+    # 1200 B over the test. end.sum.bits_per_second is the SENDING rate for a
+    # UDP client, which an unlimited -b pushes far past what the path carries.
+    mbps="$(python3 -c '
+import json, sys
+s = json.load(sys.stdin)["end"]["sum"]
+print(max(0, s["packets"] - s["lost_packets"]) * 1200 * 8 / s["seconds"] / 1e6)
+' <<<"$j" 2>/dev/null || echo 0)"
+    mbps="$(rnd "$mbps" 1)"
+    [[ "$mbps" == "0.0" ]] && { warn "$1 udp: no data"; return; }
+    jit="$(rnd "$(jget end.sum.jitter_ms <<<"$j" 2>/dev/null || echo 0)" 3)"
+    loss="$(rnd "$(jget end.sum.lost_percent <<<"$j" 2>/dev/null || echo 0)" 2)"
+    csv_row "$1" udp_throughput "offered=${UDP_RATE/#0/unlimited}x$UDP_STREAMS" mbit_s "$mbps" clean
+    csv_row "$1" udp_jitter     "offered=${UDP_RATE/#0/unlimited}x$UDP_STREAMS" ms     "$jit"  clean
+    csv_row "$1" udp_loss       "offered=${UDP_RATE/#0/unlimited}x$UDP_STREAMS" pct    "$loss" clean
+    log "  $1 UDP @$UDP_RATE: $mbps Mbit/s delivered, jitter $jit ms, loss $loss%"
+}
+
+# ping stats: prints "<loss%> <p50> <p99>" from a ping run (RTTs of replies only)
+ping_stats() { # <count> <interval> <dst>
+    Aq "ping -c $1 -i $2 -W 2 $3" | python3 -c '
+import re, sys
+rtts, loss = [], "NA"
+for line in sys.stdin:
+    m = re.search(r"time=([0-9.]+) ms", line)
+    if m: rtts.append(float(m.group(1)))
+    m = re.search(r"([0-9.]+)% packet loss", line)
+    if m: loss = m.group(1)
+def pct(p):
+    if not rtts: return "NA"
+    s = sorted(rtts); return "%.2f" % s[min(len(s) - 1, int(round(p / 100 * (len(s) - 1))))]
+print(loss, pct(50), pct(99))'
+}
+
+latency_load() { # <tunnel> <dst>
+    local idle loaded
+    read -r _ idle _ <<<"$(ping_stats 30 0.2 "$2")"
+    loaded="$(A "timeout 45 iperf3 -c $2 -p $IPERF_PORT -t 12 >/dev/null 2>&1 & sleep 2; \
+                 ping -c 40 -i 0.2 -W 2 $2 | grep -oE 'time=[0-9.]+' | cut -d= -f2 | sort -n | awk '{a[NR]=\$1} END{if(NR) print a[int((NR+1)/2)]}'; wait" 2>/dev/null)"
+    csv_row "$1" latency idle   rtt_ms "${idle:-NA}"   clean
+    csv_row "$1" latency loaded rtt_ms "${loaded:-NA}" saturated
+    log "  $1 RTT p50: idle ${idle:-NA} ms -> loaded ${loaded:-NA} ms"
+}
+
+# A tunnel that carries no ICMP: the idle round trip of a 1-byte request and
+# its reply over one TCP connection (TCP_NODELAY), median of 30, marked as
+# such. Not the TCP stack's RTT: a tunnel that proxies TCP (OpenZiti) answers
+# the handshake and ACKs locally, which would show a few ms.
+ECHO_PORT="${ECHO_PORT:-5299}"
+tcp_latency() { # <tunnel> <dst>
+    local ms
+    B "systemctl stop yipbench-echo 2>/dev/null; systemctl reset-failed yipbench-echo 2>/dev/null; \
+       systemd-run --unit=yipbench-echo --collect python3 -c 'import socket
+s = socket.create_server((\"\", $ECHO_PORT))
+while True:
+    c, _ = s.accept()
+    c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    while (b := c.recv(64)):
+        c.sendall(b)
+    c.close()' >/dev/null"
+    sleep 1
+    ms="$(A "timeout 60 python3 -c 'import socket, statistics, time
+c = socket.create_connection((\"$2\", $ECHO_PORT), timeout=10)
+c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+c.sendall(b\"w\"); c.recv(64)
+t = []
+for _ in range(30):
+    a = time.monotonic(); c.sendall(b\"x\")
+    if not c.recv(64): break
+    t.append((time.monotonic() - a) * 1000); time.sleep(0.1)
+print(\"%.2f\" % statistics.median(t) if t else \"NA\")'" 2>/dev/null)"
+    Bq "systemctl stop yipbench-echo 2>/dev/null"
+    csv_row "$1" latency idle rtt_ms "${ms:-NA}" clean_tcp_echo
+    fact "$1" "rtt=tcp-echo-no-icmp"
+    log "  $1 RTT (TCP echo, no ICMP): idle ${ms:-NA} ms"
+}
+
+# CPU during a 4-stream TCP run: all-core average and the busiest core, on
+# the sender (A) and the receiver (B). Shows whether one core is the limit.
+cpu_profile() { # <tunnel> <dst>
+    local mp='mpstat -P ALL 1 8 | awk '"'"'$1=="Average:" && $2 ~ /^[0-9]+$/ {b=100-$NF; if(b>m)m=b} $1=="Average:" && $2=="all" {a=100-$NF} END{printf "%.1f %.1f", a, m}'"'"''
+    B "rm -f /tmp/yb-mpstat; ($mp > /tmp/yb-mpstat) >/dev/null 2>&1 &"
+    local a; a="$(A "($mp > /tmp/yb-mpstat) & sleep 0.5; timeout 40 iperf3 -c $2 -p $IPERF_PORT -t 8 -P 4 >/dev/null 2>&1; wait; cat /tmp/yb-mpstat")"
+    sleep 1
+    local b; b="$(B "cat /tmp/yb-mpstat")"
+    read -r a_all a_peak <<<"$a"; read -r b_all b_peak <<<"$b"
+    csv_row "$1" cpu_used    sender_all_cores   pct "${a_all:-NA}"  tcp_p4
+    csv_row "$1" cpu_used    sender_busiest_core pct "${a_peak:-NA}" tcp_p4
+    csv_row "$1" cpu_used    receiver_all_cores pct "${b_all:-NA}"  tcp_p4
+    csv_row "$1" cpu_used    receiver_busiest_core pct "${b_peak:-NA}" tcp_p4
+    log "  $1 CPU (TCP x4): sender ${a_all:-NA}% avg / ${a_peak:-NA}% busiest core; receiver ${b_all:-NA}% / ${b_peak:-NA}%"
+}
+
+# One loss step: in-tunnel loss and RTT (ping), TCP goodput, wire cost.
+loss_step() { # <tunnel> <dst> <profile prefix> <param> <netem arg>
+    local eff p50 p99 runs good lo hi cost
+    netem_on "$5"
+    if has_icmp "$1"; then
+        read -r eff p50 p99 <<<"$(ping_stats "$PING_COUNT" "$PING_INTERVAL" "$2")"
+        csv_row "$1" "${3}_effective" "$4" pct "${eff:-NA}" "netem_$4"
+        csv_row "$1" "${3}_rtt_p50"   "$4" ms  "${p50:-NA}" "netem_$4"
+        csv_row "$1" "${3}_rtt_p99"   "$4" ms  "${p99:-NA}" "netem_$4"
+    fi
+    runs="$(tcp_runs "$2" 1)"
+    read -r good lo hi <<<"$(median_of 1 <<<"$runs")"
+    read -r cost _ _ <<<"$(median_of 2 <<<"$runs")"
+    if [[ "$good" == "NA" ]]; then lo=NA; hi=NA; cost=NA; else
+        good="$(rnd "$good" 2 1e6)"; lo="$(rnd "$lo" 2 1e6)"; hi="$(rnd "$hi" 2 1e6)"; fi
+    csv_row "$1" "${3}_goodput_min" "$4" mbit_s "$lo" "netem_$4"
+    csv_row "$1" "${3}_goodput_max" "$4" mbit_s "$hi" "netem_$4"
+    csv_row "$1" "${3}_goodput"   "$4" mbit_s "$good" "netem_$4"
+    csv_row "$1" "${3}_wire_cost" "$4" bytes_per_delivered_byte "$cost" "netem_$4"
+    log "  $1 $3 $4: in-tunnel loss ${eff:-NA}%, RTT p99 ${p99:-NA} ms, TCP median ${good} Mbit/s (${lo}-${hi}), ${cost} wire B per delivered B"
+    netem_off
+}
+
+loss_sweep() { # <tunnel> <dst>
+    local L
+    for L in "${LOSS_STEPS[@]}"; do loss_step "$1" "$2" loss "injected=${L}pct" "$L"; done
+    for L in "${BURST_STEPS[@]}"; do
+        loss_step "$1" "$2" burst "avg=${L}pct;burst=$BURST_LEN" "$(burst_spec "$L")"
+    done
+}
+
+# ── run ─────────────────────────────────────────────────────────────────────
 set +e
 iperf_up
-for t in "${TUNNELS[@]}"; do
-    dst="${DST[$t]}"
-    [[ -z "$dst" ]] && continue
-    if ! Aq "ping -c 2 -W 1 $dst >/dev/null 2>&1"; then
-        warn "── tunnel: $t ($dst) not reachable; skipping"
+wire_up || warn "nftables wire counter unavailable; wire_cost will be NA"
+for t in "${RUN_TUNNELS[@]}"; do
+    log "── $t ─────────────────────────────────────────"
+    if ! up_tunnel "$t"; then
+        warn "$t did not come up; recording it as not measured"
+        # Keep why (the hosts are torn down at the end of the run), but only in
+        # a local, gitignored file: journal lines carry host IPs and unit
+        # command lines (auth keys). The published facts get a fixed status.
+        for h in A B; do
+            # Daemons the contender installs as its own units (netclient) and
+            # its join output, where there is one.
+            "$h" "journalctl -u 'yb-$t*' -u netclient -n 12 --no-pager -o cat 2>/dev/null; \
+                  tail -n 8 $ETC/$t/join.log 2>/dev/null" 2>/dev/null \
+                | sed "s/^/[$h] /" >> "$SUITE_DIR/results/.contenders-fail-$t.log" || true
+        done
+        warn "  journal tails: results/.contenders-fail-$t.log (local only)"
+        fact "$t" "status=failed-to-start"
+        down_tunnel "$t"
         continue
     fi
-    log "── tunnel: $t (dst $dst) ──────────────────────────────"
-    tcp_tput "$t" "$dst" 1
-    tcp_tput "$t" "$dst" 4
-    udp_tput "$t" "$dst"
-    latency_load "$t" "$dst"
-    cpu_headroom "$t" "$dst"
-    loss_sweep "$t" "$dst"
-    [[ "${RUN_MGEN:-0}" == "1" ]] && mgen_media "$t" "$dst"
+    fact "$t" "status=measured"
+    sleep 2
+    tcp_tput "$t" "$OVL_B" 1
+    tcp_tput "$t" "$OVL_B" 4
+    udp_tput "$t" "$OVL_B"
+    if has_icmp "$t"; then latency_load "$t" "$OVL_B"; else tcp_latency "$t" "$OVL_B"; fi
+    cpu_profile "$t" "$OVL_B"
+    loss_sweep "$t" "$OVL_B"
+    down_tunnel "$t"
 done
 log "matrix complete -> $CSV_FILE"

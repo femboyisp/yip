@@ -12,7 +12,9 @@ log()  { printf '\033[1;36m[%s]\033[0m %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 warn() { printf '\033[1;33m[%s] WARN:\033[0m %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 die()  {
     printf '\033[1;31m[%s] FATAL:\033[0m %s\n' "$(date +%H:%M:%S)" "$*" >&2
-    if [[ "${DRY_RUN:-0}" != "1" && -n "${SESSION_FILE:-}" && -f "$SESSION_FILE" ]]; then
+    # Only tear down what this run created: SESSION_FILE may name another,
+    # live pair (a bad argument used to terminate it).
+    if [[ "${DRY_RUN:-0}" != "1" && "${OWN_SESSION:-0}" == "1" && -f "$SESSION_FILE" ]]; then
         warn "cleaning up partially provisioned resources due to fatal error..."
         bash "$SCRIPT_DIR/aws-down.sh" --session-file "$SESSION_FILE" || true
     fi
@@ -22,12 +24,13 @@ die()  {
 # ── defaults ────────────────────────────────────────────────────────────────
 REGION_A="${AWS_REGION_A:-us-east-1}"
 REGION_B="${AWS_REGION_B:-us-west-2}"
-INSTANCE_TYPE="${AWS_INSTANCE_TYPE:-t3.small}"
+INSTANCE_TYPE="${AWS_INSTANCE_TYPE:-c7i.2xlarge}"
 SSH_USER="${SSH_USER:-root}"
 AMI_A="${AWS_AMI_A:-}"
 AMI_B="${AWS_AMI_B:-}"
 KEY_FILE="${KEY_FILE:-$SCRIPT_DIR/id_ed25519_wan}"
 SESSION_FILE="${SESSION_FILE:-$SCRIPT_DIR/results/.aws-session.json}"
+OWN_SESSION=0  # 1 once this run has written SESSION_FILE
 ENV_FILE="${ENV_FILE:-$SCRIPT_DIR/wan.env}"
 DRY_RUN=0
 SKIP_SSH_WAIT=0
@@ -41,10 +44,10 @@ Spin up two ephemeral EC2 instances across two AWS regions for WAN benchmarks.
 Options:
   --region-a <region>       AWS Region for Host A (default: \${AWS_REGION_A:-us-east-1})
   --region-b <region>       AWS Region for Host B (default: \${AWS_REGION_B:-us-west-2})
-  --instance-type <type>    EC2 instance type (default: \${AWS_INSTANCE_TYPE:-t3.small})
+  --instance-type <type>    EC2 instance type (default: \${AWS_INSTANCE_TYPE:-c7i.2xlarge})
   --ssh-user <user>         SSH username (default: \${SSH_USER:-root})
-  --ami-a <ami-id>          Override AMI ID for Region A (auto-detects Debian 12 if unset)
-  --ami-b <ami-id>          Override AMI ID for Region B (auto-detects Debian 12 if unset)
+  --ami-a <ami-id>          Override AMI ID for Region A (auto-detects Ubuntu 24.04 if unset)
+  --ami-b <ami-id>          Override AMI ID for Region B (auto-detects Ubuntu 24.04 if unset)
   --key-file <path>         Path to write temporary private key (default: id_ed25519_wan)
   --session-file <path>     Path for session JSON (default: results/.aws-session.json)
   --env-file <path>         Path to write output env (default: wan.env)
@@ -138,6 +141,12 @@ TAG="yip-wan-bench-${RUN_ID}"
 KEY_NAME="yip-wan-key-${RUN_ID}"
 SG_NAME="yip-wan-sg-${RUN_ID}"
 
+# A session file that is already there belongs to a pair that is still up:
+# overwriting it would orphan those instances, and a failure would tear them down.
+if [[ "$DRY_RUN" != "1" && -f "$SESSION_FILE" ]]; then
+    die "$SESSION_FILE exists: a pair is still up. Run aws-down.sh first, or pass --session-file."
+fi
+
 # ── ephemeral resource tracking ─────────────────────────────────────────────
 INST_A=""
 INST_B=""
@@ -157,6 +166,7 @@ write_session() {
   "key_file": "$KEY_FILE",
   "ssh_user": "$SSH_USER",
   "instance_type": "$INSTANCE_TYPE",
+  "placement_group": "${PG_NAME:-}",
   "region_a": {
     "region": "$REGION_A",
     "instance_id": "${INST_A:-}",
@@ -172,12 +182,13 @@ write_session() {
 }
 EOF
     mv -f "$SESSION_FILE.tmp" "$SESSION_FILE"
+    OWN_SESSION=1
 }
 
 cleanup_on_error() {
     local exit_code=$?
     trap - ERR
-    if [[ "${DRY_RUN:-0}" != "1" && -f "$SESSION_FILE" ]]; then
+    if [[ "${DRY_RUN:-0}" != "1" && "${OWN_SESSION:-0}" == "1" && -f "$SESSION_FILE" ]]; then
         warn "aws-up.sh encountered an error (exit code $exit_code); cleaning up partially provisioned resources..."
         bash "$SCRIPT_DIR/aws-down.sh" --session-file "$SESSION_FILE" || true
     fi
@@ -227,64 +238,15 @@ fi
 
 # ── AMI resolution ──────────────────────────────────────────────────────────
 resolve_ami() {
-    local region="$1"
-    local arch="x86_64"
-    local deb_arch="amd64"
-    if [[ "$INSTANCE_TYPE" =~ ^(t4g|c7g|m7g|r7g|c6g|m6g|r6g) ]]; then
-        arch="arm64"
-        deb_arch="arm64"
-    fi
-
-    log "resolving Debian 12 AMI in $region ($arch)..."
-    local ami=""
-    local err_msg=""
-    local query_out
-
-    # 1. Official Debian Cloud Team account (136693071363): debian-12-<arch>-<timestamp>-<build>
-    query_out=$(aws ec2 describe-images \
-        --region "$region" \
-        --owners 136693071363 \
-        --filters "Name=name,Values=debian-12-${deb_arch}-*,debian-12-minimal-${deb_arch}-*,debian-12-${arch}-*" "Name=state,Values=available" "Name=architecture,Values=${arch}" \
-        --query 'sort_by(Images, &CreationDate)[-1].ImageId' \
-        --output text 2>&1 || true)
-    query_out="$(echo "$query_out" | tr -d '[:space:]')"
-    if [[ "$query_out" =~ ^ami-[0-9a-zA-Z]+$ ]]; then
-        ami="$query_out"
-    else
-        err_msg="$query_out"
-        # 2. Wider name search from official Debian owner
-        query_out=$(aws ec2 describe-images \
-            --region "$region" \
-            --owners 136693071363 \
-            --filters "Name=name,Values=*debian-12*${deb_arch}*,*debian-12*${arch}*" "Name=state,Values=available" \
-            --query 'sort_by(Images, &CreationDate)[-1].ImageId' \
-            --output text 2>&1 || true)
-        query_out="$(echo "$query_out" | tr -d '[:space:]')"
-        if [[ "$query_out" =~ ^ami-[0-9a-zA-Z]+$ ]]; then
-            ami="$query_out"
-        fi
-    fi
-
-    # 3. Fallback: Marketplace / Amazon published Debian images
-    if [[ -z "$ami" ]]; then
-        query_out=$(aws ec2 describe-images \
-            --region "$region" \
-            --owners aws-marketplace amazon \
-            --filters "Name=name,Values=*debian-12*${deb_arch}*,*debian-12*${arch}*" "Name=state,Values=available" "Name=architecture,Values=${arch}" \
-            --query 'sort_by(Images, &CreationDate)[-1].ImageId' \
-            --output text 2>&1 || true)
-        query_out="$(echo "$query_out" | tr -d '[:space:]')"
-        if [[ "$query_out" =~ ^ami-[0-9a-zA-Z]+$ ]]; then
-            ami="$query_out"
-        fi
-    fi
-
-    if [[ -z "$ami" ]]; then
-        if [[ -n "$err_msg" && "$err_msg" != "None" && "$err_msg" != "null" ]]; then
-            warn "AWS query diagnostic: $err_msg"
-        fi
-        die "could not resolve Debian 12 AMI in $region"
-    fi
+    # Ubuntu 24.04 LTS, Canonical's (owner 099720109477) newest image in the region. setup-contenders.sh and the CI benchmarks target Ubuntu.
+    local region="$1" arch="amd64"
+    [[ "$INSTANCE_TYPE" =~ ^(t4g|c7g|c8g|m7g|r7g|c6g|m6g|r6g) ]] && arch="arm64"
+    log "resolving Ubuntu 24.04 ($arch) AMI in $region..."
+    local ami
+    ami="$(aws ec2 describe-images --region "$region" --owners 099720109477 \
+        --filters "Name=name,Values=ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-$arch-server-*" "Name=state,Values=available" \
+        --query 'sort_by(Images, &CreationDate)[-1].ImageId' --output text 2>/dev/null | tr -d '[:space:]')"
+    [[ "$ami" =~ ^ami-[0-9a-zA-Z]+$ ]] || die "could not resolve the Ubuntu 24.04 AMI in $region"
     echo "$ami"
 }
 
@@ -326,12 +288,12 @@ else
         --public-key-material "fileb://$KEY_FILE.pub" \
         --tag-specifications "ResourceType=key-pair,Tags=[{Key=Name,Value=$TAG},{Key=Project,Value=yip-wan-bench}]" >/dev/null
 
-    log "importing keypair $KEY_NAME to $REGION_B..."
+    [[ "$REGION_A" == "$REGION_B" ]] || { log "importing keypair $KEY_NAME to $REGION_B..."
     aws ec2 import-key-pair \
         --region "$REGION_B" \
         --key-name "$KEY_NAME" \
         --public-key-material "fileb://$KEY_FILE.pub" \
-        --tag-specifications "ResourceType=key-pair,Tags=[{Key=Name,Value=$TAG},{Key=Project,Value=yip-wan-bench}]" >/dev/null
+        --tag-specifications "ResourceType=key-pair,Tags=[{Key=Name,Value=$TAG},{Key=Project,Value=yip-wan-bench}]" >/dev/null; }
     write_session
 
     # Create security groups
@@ -352,6 +314,9 @@ else
         --port 22 \
         --cidr "$RUNNER_CIDR" >/dev/null
 
+    if [[ "$REGION_A" == "$REGION_B" ]]; then
+        SG_B="$SG_A"   # one region: both hosts share the group
+    else
     log "creating security group $SG_NAME in $REGION_B..."
     SG_B=$(aws ec2 create-security-group \
         --region "$REGION_B" \
@@ -368,6 +333,7 @@ else
         --protocol tcp \
         --port 22 \
         --cidr "$RUNNER_CIDR" >/dev/null
+    fi
 
     # Cloud-init user data ensuring root ssh key is authorized
     pubkey_content="$(cat "$KEY_FILE.pub")"
@@ -388,26 +354,66 @@ runcmd:
   - systemctl reload ssh || systemctl restart ssh || service ssh restart || true
 EOF
 
-    # Launch instances
+    # One region (the multi-core scale run): both hosts in one cluster
+    # placement group, for the full per-flow bandwidth between them. Falls back
+    # to sharing an availability zone if the group cannot be made.
+    PG_NAME=""
+    PLACEMENT_A=()
+    if [[ "$REGION_A" == "$REGION_B" ]]; then
+        if aws ec2 create-placement-group --region "$REGION_A" --group-name "yip-wan-pg-${RUN_ID}" --strategy cluster \
+            --tag-specifications "ResourceType=placement-group,Tags=[{Key=Name,Value=$TAG},{Key=Project,Value=yip-wan-bench}]" >/dev/null 2>&1; then
+            PG_NAME="yip-wan-pg-${RUN_ID}"
+            PLACEMENT_A=(--placement "GroupName=$PG_NAME")
+            write_session
+        else
+            warn "could not create a cluster placement group; using one availability zone instead"
+        fi
+    fi
+
+    # Launch instances. A just-created security group can take a few seconds
+    # to be visible to RunInstances (InvalidGroup.NotFound): retry that only.
+    launch() {
+        local out i
+        for i in 1 2 3 4 5 6; do
+            if out=$(aws ec2 run-instances "$@" 2>&1); then printf '%s\n' "$out"; return 0; fi
+            grep -q "InvalidGroup.NotFound" <<<"$out" || { printf '%s\n' "$out" >&2; return 1; }
+            warn "security group not visible yet; retrying in $((i * 5)) s"
+            sleep $((i * 5))
+        done
+        printf '%s\n' "$out" >&2; return 1
+    }
     log "launching instance in $REGION_A ($INSTANCE_TYPE, $AMI_A)..."
-    INST_A=$(aws ec2 run-instances \
+    INST_A=$(launch \
         --region "$REGION_A" \
         --image-id "$AMI_A" \
         --instance-type "$INSTANCE_TYPE" \
         --key-name "$KEY_NAME" \
-        --security-group-ids "$SG_A" \
+        --security-group-ids "$SG_A" "${PLACEMENT_A[@]}" \
+        --block-device-mappings "DeviceName=/dev/sda1,Ebs={VolumeSize=40,VolumeType=gp3,DeleteOnTermination=true}" \
         --user-data "file://$USER_DATA_FILE" \
         --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$TAG},{Key=Project,Value=yip-wan-bench},{Key=Role,Value=host-a}]" \
         --query 'Instances[0].InstanceId' --output text)
     write_session
 
+    PLACEMENT_B=()
+    if [[ "$REGION_A" == "$REGION_B" ]]; then
+        # One region (the multi-core scale run): put B in A's availability zone.
+        AZ_A="$(aws ec2 describe-instances --region "$REGION_A" --instance-ids "$INST_A" \
+            --query 'Reservations[0].Instances[0].Placement.AvailabilityZone' --output text)"
+        if [[ -n "$PG_NAME" ]]; then
+            PLACEMENT_B=(--placement "GroupName=$PG_NAME")
+        else
+            PLACEMENT_B=(--placement "AvailabilityZone=$AZ_A")
+        fi
+    fi
     log "launching instance in $REGION_B ($INSTANCE_TYPE, $AMI_B)..."
-    INST_B=$(aws ec2 run-instances \
+    INST_B=$(launch \
         --region "$REGION_B" \
         --image-id "$AMI_B" \
         --instance-type "$INSTANCE_TYPE" \
         --key-name "$KEY_NAME" \
-        --security-group-ids "$SG_B" \
+        --security-group-ids "$SG_B" "${PLACEMENT_B[@]}" \
+        --block-device-mappings "DeviceName=/dev/sda1,Ebs={VolumeSize=40,VolumeType=gp3,DeleteOnTermination=true}" \
         --user-data "file://$USER_DATA_FILE" \
         --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$TAG},{Key=Project,Value=yip-wan-bench},{Key=Role,Value=host-b}]" \
         --query 'Instances[0].InstanceId' --output text)
@@ -426,20 +432,26 @@ EOF
     IP_B=$(aws ec2 describe-instances --region "$REGION_B" --instance-ids "$INST_B" \
         --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
 
+    PRIV_A=$(aws ec2 describe-instances --region "$REGION_A" --instance-ids "$INST_A" \
+        --query 'Reservations[0].Instances[0].PrivateIpAddress' --output text)
+    PRIV_B=$(aws ec2 describe-instances --region "$REGION_B" --instance-ids "$INST_B" \
+        --query 'Reservations[0].Instances[0].PrivateIpAddress' --output text)
     [[ -n "$IP_A" && "$IP_A" != "None" ]] || die "failed to obtain public IP for instance $INST_A"
     [[ -n "$IP_B" && "$IP_B" != "None" ]] || die "failed to obtain public IP for instance $INST_B"
     write_session
 
-    # Authorize cross-region peering ports between instances
-    log "authorizing cross-region peering ingress (UDP 5000, 51833..51835, TCP/UDP 5201)..."
-    for port in 5000 51833 51834 51835 5201; do
-        aws ec2 authorize-security-group-ingress --region "$REGION_A" --group-id "$SG_A" --protocol udp --port "$port" --cidr "$IP_B/32" >/dev/null
-        aws ec2 authorize-security-group-ingress --region "$REGION_B" --group-id "$SG_B" --protocol udp --port "$port" --cidr "$IP_A/32" >/dev/null
-    done
-    aws ec2 authorize-security-group-ingress --region "$REGION_A" --group-id "$SG_A" --protocol tcp --port 5201 --cidr "$IP_B/32" >/dev/null
-    aws ec2 authorize-security-group-ingress --region "$REGION_B" --group-id "$SG_B" --protocol tcp --port 5201 --cidr "$IP_A/32" >/dev/null
-    aws ec2 authorize-security-group-ingress --region "$REGION_A" --group-id "$SG_A" --protocol icmp --port -1 --cidr "$IP_B/32" >/dev/null 2>&1 || true
-    aws ec2 authorize-security-group-ingress --region "$REGION_B" --group-id "$SG_B" --protocol icmp --port -1 --cidr "$IP_A/32" >/dev/null 2>&1 || true
+    # Every contender uses its own ports (and coordinators on A), so allow all
+    # traffic between the two hosts' public IPs, and nothing else beyond SSH.
+    log "authorizing all traffic between the two hosts..."
+    aws ec2 authorize-security-group-ingress --region "$REGION_A" --group-id "$SG_A" \
+        --ip-permissions "IpProtocol=-1,IpRanges=[{CidrIp=$IP_B/32,Description=peer}]" >/dev/null
+    aws ec2 authorize-security-group-ingress --region "$REGION_B" --group-id "$SG_B" \
+        --ip-permissions "IpProtocol=-1,IpRanges=[{CidrIp=$IP_A/32,Description=peer}]" >/dev/null
+    if [[ "$REGION_A" == "$REGION_B" ]]; then
+        # one region: the hosts also talk over private IPs, inside the group
+        aws ec2 authorize-security-group-ingress --region "$REGION_A" --group-id "$SG_A" \
+            --ip-permissions "IpProtocol=-1,UserIdGroupPairs=[{GroupId=$SG_A,Description=peer-private}]" >/dev/null
+    fi
 fi
 
 # ── session metadata emission ───────────────────────────────────────────────
@@ -455,6 +467,8 @@ cat <<EOF > "$ENV_FILE.tmp"
 # Auto-generated by aws-up.sh on $(date -u +%Y-%m-%dT%H:%M:%SZ)
 HOST_A=$HOST_A
 HOST_B=$HOST_B
+HOST_A_PRIV=${PRIV_A:-}
+HOST_B_PRIV=${PRIV_B:-}
 HOST_A_LABEL="EC2 $REGION_A ($INSTANCE_TYPE)"
 HOST_B_LABEL="EC2 $REGION_B ($INSTANCE_TYPE)"
 SSH_USER=$SSH_USER
@@ -479,7 +493,7 @@ if [[ "$SKIP_SSH_WAIT" != "1" && "$DRY_RUN" != "1" ]]; then
             fi
             # If root SSH is not open yet, check if admin SSH is up and bootstrap root access
             if [[ "$SSH_USER" == "root" ]]; then
-                if ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new -i "$KEY_FILE" "admin@$host" \
+                if ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new -i "$KEY_FILE" "ubuntu@$host" \
                     "sudo mkdir -p /root/.ssh && sudo cp -f ~/.ssh/authorized_keys /root/.ssh/authorized_keys && sudo chmod 600 /root/.ssh/authorized_keys && sudo sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* 2>/dev/null; sudo systemctl reload ssh 2>/dev/null || sudo service ssh restart 2>/dev/null || true" >/dev/null 2>&1; then
                     if ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new -i "$KEY_FILE" "root@$host" "true" >/dev/null 2>&1; then
                         return 0

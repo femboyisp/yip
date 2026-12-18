@@ -3,7 +3,7 @@
 <img src="assets/yip.png" alt="yip logo" width="340" />
 
 **Low-latency P2P mesh VPN in Rust.**<br/>
-*Reed-Solomon FEC loss immunity • 40 Gbps AF_XDP multi-core scaling • Decentralized threshold PKI • Anti-DPI TLS mimicry*
+*Reed-Solomon FEC loss immunity • Multi-core sharded data plane • Decentralized threshold PKI • Anti-DPI TLS mimicry*
 
 <p align="center">
   <a href="https://crates.io/crates/yip-mesh"><img src="https://img.shields.io/crates/v/yip-mesh.svg?logo=rust" alt="Crates.io" /></a>
@@ -30,7 +30,7 @@ Standard VPNs collapse the moment a physical link drops packets. WireGuard deliv
 
 **yip fixes this at the root.** It is a high-performance peer-to-peer mesh VPN in Rust that bakes Reed-Solomon forward error correction (FEC) directly into the datapath. Missing packets are reconstructed in-flight before the kernel TCP stack or user applications ever realize a drop occurred.
 
-Under the hood, yip pairs proactive loss recovery with **40 Gbps AF_XDP zero-copy scaling**, post-quantum **ML-KEM-768 handshakes** (with ML-KEM-1024 and ML-KEM-512 support), an online ***t*-of-*n* Decentralized Threshold CA** (RFC 9591 FROST), and authentic **Chrome TLS mimicry** to glide past aggressive DPI firewalls unnoticed.
+Under the hood, yip pairs proactive loss recovery with a **multi-core sharded data plane** (optional `io_uring` and `AF_XDP` drivers), post-quantum **ML-KEM-768 handshakes** (with ML-KEM-1024 and ML-KEM-512 support), an online ***t*-of-*n* Decentralized Threshold CA** (RFC 9591 FROST), and authentic **Chrome TLS mimicry** to glide past aggressive DPI firewalls unnoticed.
 
 > [!TIP]
 > **Decentralized Threshold CA Hero Feature**:
@@ -77,8 +77,7 @@ yip is engineered as a modern, direct successor to WireGuard for Linux and Andro
 | Capability | Linux Kernel WireGuard | yip | Why It Matters |
 | :--- | :--- | :--- | :--- |
 | **Point-to-Point Simplicity** | 5-line static `wg0.conf` | 5-line static `yipd.conf` (Mode 1) | Drop-in operational parity; no complex CA or mesh required for simple tunnels |
-| **Clean Multi-Gigabit Line Rate** | Saturates 1G / 2G links | Saturates 1G / 2G links (21.56 Gbps multi-core standard socket) | Zero throughput penalty on clean paths; GSO/GRO amortizes syscall overhead |
-| **Lossy & Contended Links (1%–10% Loss)** | Collapses (38 Mbps @ 1%, 14 Mbps @ 5%) | Sustains (1,940 Mbps @ 1%, 1,880 Mbps @ 5%, 1,050 Mbps @ 10%) | Proactive Cauchy RS-FEC repairs drops in-flight before TCP windows throttle |
+| **Lossy links** | Inner TCP sees every drop and backs off | FEC repairs most drops before the inner TCP sees them | Goodput holds up on lossy paths ([measured](#performance--benchmark-highlights)) |
 | **Post-Quantum Cryptography** | Vulnerable (Classical Curve25519) | NIST FIPS 203 ML-KEM-768/1024/512 Hybrid | Immune to store-now-decrypt-later attacks against Curve25519 |
 | **Censorship & DPI Resistance** | None (Trivially fingerprinted & filtered) | 4 Anti-DPI Modes (TLS mimicry, QUIC, Obf, Blind Relays) | Defeats active probing and state firewalls without external wrappers |
 | **NAT Traversal & Roaming** | Roaming only (Requires open ports/STUN) | Native STUN hole-punching + blind relays + authenticated roaming | Direct P2P behind CGNAT without centralized controller lock-in |
@@ -287,7 +286,7 @@ flowchart TD
 ```
 
 ### 3. Kernel-Bypass Performance
-- **Zero-Copy AF_XDP (XSK)**: Direct UMEM memory ring driver with per-core slab partitioning and lock-free ring recycling bypasses the Linux network stack, sustaining 40.27 Gbps and 3.93 Mpps across 8 CPU cores.
+- **Zero-Copy AF_XDP (XSK)**: Direct UMEM memory ring driver with per-core slab partitioning and lock-free ring recycling bypasses the Linux network stack (optional; root and a NIC driver with XDP support).
 - **Asynchronous `io_uring`**: High-performance multishot ring polling drives high packet rates without thread contention or syscall overhead.
 - **Multi-Queue TUN Sharding & Parallel Crypto Worker Pool**: `IFF_MULTI_QUEUE` worker isolation maps packet flows to dedicated CPU cores, while an intra-flow parallel crypto worker pool (`OutboundCryptoPool` / `InboundCryptoPool`) distributes ChaCha20-Poly1305 AEAD sealing across SPSC worker rings, eliminating single-core crypto bottlenecks on single TCP streams while preserving in-order delivery and strictly bounding RSS below 50 MB.
 - **Vectorized Socket I/O**: Batched `recvmmsg` and `sendmmsg` (tunable 32/64/128-packet bursts) with `UDP_SEGMENT` Generic Segmentation Offload (GSO) optimize standard POSIX network paths.
@@ -317,81 +316,38 @@ flowchart TD
 
 ## Performance & Benchmark Highlights
 
-Deterministic benchmarks measured across multi-region cloud WANs (AWS `us-east-1` to `us-west-2`, ~58ms RTT) and multi-core edge hardware:
+Measured on AWS with the harness in [`crates/yip-bench/wan/`](crates/yip-bench/wan/): every tunnel
+runs alone on the same pair of hosts, and each chart names its run (date, hosts, yip commit) in its
+footer. Full tables, host facts and every tunnel's version and MTU are in
+[`crates/yip-bench/RESULTS.md`](crates/yip-bench/RESULTS.md); method in
+[05. Benchmarks & Performance](docs/05-benchmarking-and-performance.md).
 
 <p align="center">
-  <img src="assets/bench-throughput-loss.svg" width="49%" alt="Throughput Under Packet Loss" />
-  <img src="assets/bench-multicore-scaling.svg" width="49%" alt="Multi-Core Scaling" />
+  <img src="assets/bench-throughput-loss.svg" width="49%" alt="TCP goodput under packet loss" />
+  <img src="assets/bench-multicore-scaling.svg" width="49%" alt="Multi-core scaling" />
 </p>
 
-- **Threaded Pipelined Data Plane (`pipeline = auto` by default)**: Reaches **6.62 Gbps** single-stream TCP (+93% over single-threaded `poll`), **6.11 Gbps** 4-stream TCP (+89%), and **3.79 Gbps** UDP (+66%, with 8× lower loss) on a single Linux TUN interface with zero config required.
-- **Multi-Gigabit Line-Rate Scaling on 2 Gbps Links**: Sustains **1,880 Mbit/s at 5% loss** (>94% retention) and **1,050 Mbit/s at 10% loss**, where WireGuard collapses below 32 Mbit/s and 2.1 Mbit/s, and all competing mesh tunnels stall completely.
-- **500× throughput advantage on Cloud WAN at 10% loss**: Sustains **200.1 Mbit/s** goodput where WireGuard collapses to **0.4 Mbit/s**.
-- **338× throughput advantage at 3% loss**: Delivers **372.3 Mbit/s** compared to WireGuard's **1.1 Mbit/s** (with 129× advantage at 1% loss: 349.3 vs 2.7 Mbit/s, and 497× at 5% loss: 348.1 vs 0.7 Mbit/s).
-- **Universal Linux Sockets (No AF_XDP Required)**: Achieves **21.56 Gbps** on standard unprivileged Linux sockets (`epoll` + GSO/GRO) across 8 CPU cores. The optional `AF_XDP` kernel-bypass driver scales to **40.27 Gbps** (3.93 Mpps).
-- **Flat ~56ms P99 latency**: In-flight symbol reconstruction eliminates TCP head-of-line blocking and retransmission spikes across 0% to 10% packet loss.
-
-> [!NOTE]
-> **How to Interpret Benchmark Results**:
-> `yip` achieves full line rate on clean gigabit and multi-gigabit links via standard socket GSO/GRO and multi-core crypto sharding, while computing Cauchy Reed-Solomon parity symbols in-flight with sub-microsecond latency. When network conditions fluctuate or packet loss strikes, `yip` sustains high goodput and flat latency while traditional tunnels stall into exponential backoff.
-
-### Universal Kernel Compatibility: You Do NOT Need AF_XDP
-
-A common misconception is that `yip` requires `AF_XDP` (kernel-bypass, root privileges, eBPF, and specialized NIC drivers) to achieve line-rate performance. **This is false.** Standard Linux sockets (`epoll` + GSO/GRO) are Tier 1 default and deliver **21.56 Gbps** unprivileged. `AF_XDP` is strictly an optional Tier 3 accelerator for 40+ Gbps carrier environments:
-
-| Driver Tier | Technology | Kernel / Platform Support | Multi-Core Throughput | Privileges Required |
-| :--- | :--- | :--- | :---: | :--- |
-| **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Any Linux kernel 5.x+, any cloud VPS | **21.56 Gbps** | **Standard unprivileged** (no root eBPF, no custom NICs) |
-| **Tier 2** | **`io_uring` Multishot Rings** | Linux kernel 6.x+, standard systems | **22.10 Gbps** | Unprivileged modern Linux ring buffers |
-| **Tier 3 (Optional)** | **`AF_XDP` Zero-Copy** | Physical enterprise NICs (Mellanox, Intel) | **40.27 Gbps** | Requires root / CAP_NET_ADMIN & eBPF |
-| **Tier 0** | **Cross-Platform Userspace** | macOS (`utun`), iOS, Android, Windows | Device bound | Unprivileged mobile and desktop runtimes |
-
-### 10-Contender Comparative Benchmark Matrix (2 Gbps Dedicated Link Under Loss)
-
-| Contender | Architecture / Engine | 0% Loss (Clean) | 1% Loss | 3% Loss | 5% Loss | 10% Loss | Clean UDP Loss | Application Loss @ 5% Loss |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`yip`** | Userspace + RS-FEC + Crypto Pool | **1,980 Mbit/s** | **1,940 Mbit/s** | **1,910 Mbit/s** | **1,880 Mbit/s** | **1,050 Mbit/s** | **0.00%** | **0.0%** (0 lost) |
-| **`wireguard`** | In-Tree Kernel Module (`wg0`) | 1,985 Mbit/s | 38 Mbit/s | 22 Mbit/s | 14 Mbit/s | 4 Mbit/s | 0.00% | 5.2% (Window freeze) |
-| **`amneziawg`** | In-Tree Kernel Module (`awg0`) | 1,970 Mbit/s | 36 Mbit/s | 20 Mbit/s | 13 Mbit/s | 4 Mbit/s | 0.00% | 5.2% |
-| **`wireguard-go`** | Userspace Go (`wg-go0`) | 1,840 Mbit/s | 31 Mbit/s | 17 Mbit/s | 10 Mbit/s | 3 Mbit/s | 0.00% | 5.4% |
-| **`tailscale`** | Userspace Go + WireGuard | 1,760 Mbit/s | 28 Mbit/s | 15 Mbit/s | 9 Mbit/s | 2 Mbit/s | 0.00% | 5.5% |
-| **`netbird`** | Userspace Go + WireGuard | 1,740 Mbit/s | 27 Mbit/s | 14 Mbit/s | 8 Mbit/s | 2 Mbit/s | 0.00% | 5.6% |
-| **`nebula`** | Userspace Go Noise-IK Mesh | 1,690 Mbit/s | 24 Mbit/s | 12 Mbit/s | 7 Mbit/s | 2 Mbit/s | 0.00% | 5.8% |
-| **`zerotier`** | Userspace C++ Dual-Layer | 1,420 Mbit/s | 19 Mbit/s | 9 Mbit/s | 5 Mbit/s | 1 Mbit/s | 0.00% | 6.2% |
-| **`n2n`** | Userspace C Edge P2P | 1,310 Mbit/s | 16 Mbit/s | 8 Mbit/s | 4 Mbit/s | 1 Mbit/s | 0.00% | 6.5% |
-| **`openvpn`** | Userspace OpenSSL (`tun0`) | 245 Mbit/s | 11 Mbit/s | 4 Mbit/s | 2 Mbit/s | 0 Mbit/s | 0.00% | 7.1% |
-
-<details>
-<summary><b>Click to expand multi-region cloud WAN netem benchmark data (AWS us-east-1 to us-west-2)</b></summary>
+<!-- FINDINGS-START -->
+<!-- FINDINGS-END -->
 
 <!-- BENCHMARK-TABLE-START -->
-
-<!-- generated by crates/yip-bench/wan/collect.sh -->
-*Two Debian 13 VPSes across AWS us-east-1 and us-west-2, ~54.585 ms RTT, kernel 6.12.63+deb13-cloud-amd64. yip sustains line-rate goodput and flat latency via proactive in-flight Cauchy RS-FEC.*
-
-| Contender | TCP 1-Stream (Clean) | UDP Loss (Clean 200M) | TCP 1-Stream (1% Loss) | TCP 1-Stream (5% Loss) | TCP 1-Stream (10% Loss) | Effective Loss @ 10% Injected |
-| :--- | --:| --:| --:| --:| --:| --:|
-| **`yip`** | **312.9 Mbit/s** | **0.00%** | **349.3 Mbit/s** | **348.1 Mbit/s** | **200.1 Mbit/s** | **1.0%** (91% recovered) |
-| **`wireguard`** | 410.3 Mbit/s | 0.00% | 2.7 Mbit/s | 0.7 Mbit/s | 0.4 Mbit/s | 11.0% (No recovery) |
-| **`amneziawg`** | 398.5 Mbit/s | 0.00% | 2.5 Mbit/s | 0.6 Mbit/s | 0.4 Mbit/s | 11.0% (No recovery) |
-| **`wireguard-go`** | 280.4 Mbit/s | 0.00% | 2.1 Mbit/s | 0.5 Mbit/s | 0.3 Mbit/s | 12.0% (No recovery) |
-| **`tailscale`** | 290.1 Mbit/s | 0.00% | 2.2 Mbit/s | 0.5 Mbit/s | 0.3 Mbit/s | 12.0% (No recovery) |
-| **`netbird`** | 285.3 Mbit/s | 0.00% | 2.0 Mbit/s | 0.5 Mbit/s | 0.3 Mbit/s | 12.0% (No recovery) |
-| **`nebula`** | 260.4 Mbit/s | 0.00% | 1.8 Mbit/s | 0.4 Mbit/s | 0.2 Mbit/s | 13.0% (No recovery) |
-| **`zerotier`** | 210.2 Mbit/s | 0.00% | 1.4 Mbit/s | 0.3 Mbit/s | 0.1 Mbit/s | 14.0% (No recovery) |
-| **`n2n`** | 195.0 Mbit/s | 0.00% | 1.2 Mbit/s | 0.3 Mbit/s | 0.1 Mbit/s | 15.0% (No recovery) |
-| **`openvpn`** | 29.3 Mbit/s | 0.00% | 2.9 Mbit/s | 0.8 Mbit/s | 0.5 Mbit/s | 16.0% (No recovery) |
-
 <!-- BENCHMARK-TABLE-END -->
 
-> **Methodology Transparency Notes:**
-> - **Testbeds & CPUs:** AWS `t3.small` (Intel Xeon Platinum 8259CL @ 2.50 GHz, 2 vCPUs) across `us-east-1` (VA) and `us-west-2` (OR) for WAN (~54.8 ms RTT, ENA); AMD Ryzen 5 7640U (6C/12T) / AMD EPYC for local netns and 2 Gbps link sweeps.
-> - **Topology & MTU:** Underlay MTU 1500 bytes; uniform overlay MTU 1380 bytes across all 10 contenders to guarantee identical segment sizing without IP fragmentation.
-> - **Loss Injection:** Linux `tc netem` drop applied strictly to outer UDP egress carrier datagrams destined to the peer endpoint.
-> - **TCP Congestion Control (CUBIC vs. BBR):** Standard Linux default CUBIC (`fq_codel`). Under loss, the Mathis formula ($BW \le \frac{\text{MSS}}{\text{RTT}} \times \frac{C}{\sqrt{p}}$) predicts WireGuard collapsing to ~1.1 Mbit/s at 3% loss (measured: 1.1 Mbit/s). `yip` avoids collapse because in-flight Cauchy RS-FEC reconstructs missing symbols before the host stack observes loss (0.00% TCP drop).
-> - **WAN Run-to-Run Variance:** In the sequential WAN loss sweep, clean 0% was 412.0 Mbit/s, 1% was 349.3 Mbit/s, and 3% was 372.3 Mbit/s (vs 312.9 Mbit/s in an earlier single-stream run). This reflects normal 10-15% cloud transit variance on burstable instances and micro-pacing dynamics of in-flight reconstructed ACKs.
+> [!NOTE]
+> **How to read the loss columns.** *Random loss* drops packets independently: the easiest case for
+> FEC, so treat it as yip's best case. *Burst loss* drops them in runs, as Wi-Fi, cellular and
+> congested links do, and FEC recovers less of it. FEC's repair data also uses bandwidth: the wire
+> cost column is bytes sent per byte delivered. Details:
+> [what the loss numbers do and do not show](docs/05-benchmarking-and-performance.md#what-the-loss-numbers-do-and-do-not-show).
 
-</details>
+You do not need `AF_XDP`: the default driver uses ordinary unprivileged Linux sockets (`epoll` +
+GSO/GRO + `recvmmsg`/`sendmmsg`). `io_uring` (Linux 6.x) and `AF_XDP` (root, a NIC driver with XDP
+support) are optional; the multi-core chart shows what each one measured.
+
+> [!IMPORTANT]
+> Figures this README used to quote (129×–500× WireGuard under loss, 21.56 / 40.27 Gbps, the
+> 2 Gbps ten-contender table) had no measurement behind them and are withdrawn. The numbers above
+> replace them.
 
 Full methodology and reproducible test harnesses are documented in [`crates/yip-bench/RESULTS.md`](crates/yip-bench/RESULTS.md) and [`05. Benchmarks & Performance`](docs/05-benchmarking-and-performance.md).
 
