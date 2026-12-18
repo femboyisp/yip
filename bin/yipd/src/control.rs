@@ -5274,6 +5274,50 @@ mod tests {
         .is_err());
     }
 
+    /// #522: `yipctl fec status` shows the repair overhead as repair over
+    /// source symbols, and a dash rather than NaN before any were sent.
+    #[test]
+    fn fec_status_prints_the_adaptive_repair_overhead() {
+        let render = |source: u64, repair: u64, proactive: bool| -> String {
+            let mut q = |_| {
+                Ok(ControlResponse::FecStatus {
+                    ok: true,
+                    preset: "adaptive".into(),
+                    redundancy_pct: 12,
+                    data_shards: 10,
+                    parity_shards: 2,
+                    total_symbols_tx: source + repair,
+                    recovered_symbols_rx: 0,
+                    unrecoverable_burst_drops: 0,
+                    loss_recovery_rate_pct: 100.0,
+                    adaptive: Some(yip_proto::control::FecAdaptiveStatus {
+                        source_symbols_tx: source,
+                        repair_symbols_tx: repair,
+                        bulk_raw_loss_pct: 1.5,
+                        bulk_proactive: proactive,
+                    }),
+                })
+            };
+            let mut out = Vec::new();
+            fec_status(&mut q, false, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let text = render(8, 1, true);
+        assert!(
+            text.contains("Repair Overhead:     12.5% (1 repair / 8 source symbols)"),
+            "{text}"
+        );
+        assert!(text.contains("Raw Loss (bulk):     1.50%"), "{text}");
+        assert!(text.contains("Proactive Copies:    on"), "{text}");
+        let text = render(0, 0, false);
+        assert!(
+            text.contains("Repair Overhead:     — (0 repair / 0 source symbols)"),
+            "{text}"
+        );
+        assert!(!text.contains("NaN"), "{text}");
+        assert!(text.contains("Proactive Copies:    off"), "{text}");
+    }
+
     #[test]
     fn test_fec_control_cmd_and_presets() {
         assert_eq!("off".parse::<FecPreset>().unwrap(), FecPreset::Off);

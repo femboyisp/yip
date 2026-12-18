@@ -23,10 +23,7 @@ pub fn defer_repeats(dgs: &mut Vec<yip_io::poll::EgressDatagram>, start: usize) 
     let Some(tail) = dgs.get(start..) else {
         return;
     };
-    let same = |a: &yip_io::poll::EgressDatagram, b: &yip_io::poll::EgressDatagram| {
-        a.fate == b.fate && a.dst == b.dst
-    };
-    if !tail.windows(2).any(|w| same(&w[0], &w[1])) || tail.windows(2).all(|w| same(&w[0], &w[1])) {
+    if !has_repeats_to_spread(tail) {
         return;
     }
     TAIL.with(|t| {
@@ -48,9 +45,19 @@ pub fn defer_repeats(dgs: &mut Vec<yip_io::poll::EgressDatagram>, start: usize) 
     });
 }
 
+/// Whether reordering `tail` would move anything: some datagram repeats the
+/// one before it, but not every one does (a batch of one object is already in
+/// order). The fast path of [`defer_repeats`].
+fn has_repeats_to_spread(tail: &[yip_io::poll::EgressDatagram]) -> bool {
+    let same = |a: &yip_io::poll::EgressDatagram, b: &yip_io::poll::EgressDatagram| {
+        a.fate == b.fate && a.dst == b.dst
+    };
+    tail.windows(2).any(|w| same(&w[0], &w[1])) && !tail.windows(2).all(|w| same(&w[0], &w[1]))
+}
+
 #[cfg(test)]
 mod defer_repeats_tests {
-    use super::defer_repeats;
+    use super::{defer_repeats, has_repeats_to_spread};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use yip_io::poll::EgressDatagram;
 
@@ -100,6 +107,49 @@ mod defer_repeats_tests {
         let mut v = dgs(&no_repeats);
         defer_repeats(&mut v, 7);
         assert_eq!(order(&v), no_repeats.to_vec());
+    }
+
+    /// Two datagrams repeat each other only with the same object id AND the
+    /// same destination.
+    fn to(dgs: &mut [EgressDatagram], i: usize, port: u16) {
+        dgs[i].dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    }
+
+    #[test]
+    fn a_repeat_needs_the_same_object_and_destination() {
+        // Object 1 twice to one peer, then object 2 to another: the copy of
+        // object 1 goes after object 2.
+        let mut v = dgs(&[(1, 0), (1, 1), (2, 0)]);
+        to(&mut v, 2, 2);
+        defer_repeats(&mut v, 0);
+        assert_eq!(order(&v), vec![(1, 0), (2, 0), (1, 1)]);
+        // The same object id to two peers is two objects: nothing moves.
+        let mut v = dgs(&[(1, 0), (1, 1), (2, 0)]);
+        to(&mut v, 1, 2);
+        defer_repeats(&mut v, 0);
+        assert_eq!(order(&v), vec![(1, 0), (1, 1), (2, 0)]);
+    }
+
+    #[test]
+    fn has_repeats_to_spread_only_for_a_mix() {
+        assert!(has_repeats_to_spread(&dgs(&[(1, 0), (1, 1), (2, 0)])));
+        assert!(has_repeats_to_spread(&dgs(&[(2, 0), (1, 0), (1, 1)])));
+        // One object, or no repeats at all: already in order.
+        assert!(!has_repeats_to_spread(&dgs(&[(5, 0), (5, 1), (5, 2)])));
+        assert!(!has_repeats_to_spread(&dgs(&[(1, 0), (2, 0), (3, 0)])));
+        assert!(!has_repeats_to_spread(&dgs(&[(1, 0)])));
+        assert!(!has_repeats_to_spread(&[]));
+        // Different destinations: not repeats.
+        let mut v = dgs(&[(1, 0), (1, 1), (2, 0)]);
+        to(&mut v, 2, 2);
+        assert!(has_repeats_to_spread(&v));
+        to(&mut v, 1, 3);
+        assert!(!has_repeats_to_spread(&v));
+        // Different objects to one destination: not repeats either.
+        let mut v = dgs(&[(1, 0), (2, 0), (2, 1)]);
+        to(&mut v, 1, 2);
+        to(&mut v, 2, 2);
+        assert!(has_repeats_to_spread(&v));
     }
 }
 

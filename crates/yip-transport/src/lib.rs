@@ -1040,7 +1040,30 @@ mod tests {
         assert_eq!(source, 1 + 1 + 3);
         // A fresh transport assumes 1% loss but is not on a long path yet.
         assert!(!t.bulk_proactive());
-        assert!(t.bulk_raw_loss() > 0.0);
+        assert!(
+            (t.bulk_raw_loss() - 0.01).abs() < 1e-12,
+            "{}",
+            t.bulk_raw_loss()
+        );
+        // With repairs planned, they count too.
+        t.set_fec_repair_ratio(0.5);
+        let (_, r, _) = t.plan_encode_with_class(3000, FlowClass::Bulk);
+        assert!(r > 0);
+        assert_eq!(t.repair_symbols_planned(), repair + u64::from(r));
+        assert_eq!(t.source_symbols_planned(), source + 3);
+    }
+
+    /// #522: `bulk_raw_loss` is the Bulk controller's estimate, not another
+    /// class's.
+    #[test]
+    fn bulk_raw_loss_follows_the_bulk_controller() {
+        let mut t = Transport::new(vec![], 1448);
+        t.observe_unprotected(FlowClass::Bulk, 0, 1_000_000);
+        assert!(t.bulk_raw_loss() < 1e-5, "{}", t.bulk_raw_loss());
+        assert_eq!(
+            t.bulk_raw_loss(),
+            t.controllers[class_index(FlowClass::Bulk)].raw_loss()
+        );
     }
 
     #[test]

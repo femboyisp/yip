@@ -8180,3 +8180,36 @@ fn a_new_session_on_a_carrying_relay_is_announced_on_the_next_tick() {
     let _ = pm.on_udp(mock_server2(), &dg, 600);
     assert_eq!(pm.relay_pass_ms, Some(256));
 }
+
+/// #522: the adaptive FEC status reads each established peer's current
+/// epoch, and any proactive peer turns the summary's proactive flag on.
+#[test]
+fn fec_adaptive_status_reads_established_peers() {
+    let empty = test_peer_manager().fec_adaptive_status();
+    assert_eq!(empty, yip_proto::control::FecAdaptiveStatus::default());
+
+    let (mut pm_a, ..) = established_pm_pair(u64::MAX);
+    let s = pm_a.fec_adaptive_status();
+    // The fresh 1% raw-loss prior of the peer's Bulk class.
+    assert!(
+        (s.bulk_raw_loss_pct - 1.0).abs() < 1e-4,
+        "{}",
+        s.bulk_raw_loss_pct
+    );
+    assert!(!s.bulk_proactive);
+
+    let PeerSessionState::Established(ref mut epochs) = pm_a.peers[0].state else {
+        panic!("pm_a's peer is established");
+    };
+    epochs.current_mut().transport_mut().set_proactive(true);
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(0.5);
+    let _ = epochs.current_mut().on_tun_packet(&[7u8; 1400], 1);
+    let own = epochs.fec_adaptive_status();
+    assert!(own.source_symbols_tx > 0);
+    let s = pm_a.fec_adaptive_status();
+    assert!(s.bulk_proactive);
+    assert_eq!(s, own);
+}
