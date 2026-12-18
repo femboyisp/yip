@@ -6342,4 +6342,49 @@ mod tests {
             assert_eq!(40 + 8 + udp_payload_len, expected_ipv6_outer);
         }
     }
+
+    /// Largest egress datagram `a` emits for 40 TUN packets of `inner_len`
+    /// bytes (IPv4/TCP-shaped, so they go through flow classing like real data).
+    fn max_egress_for(a: &mut DataPlane, inner_len: usize) -> usize {
+        use yip_io::poll::Dispatch;
+        let mut max = 0;
+        for n in 0..40u64 {
+            let mut inner = vec![0u8; inner_len];
+            inner[0] = 0x45;
+            inner[2..4].copy_from_slice(&u16::try_from(inner_len).unwrap().to_be_bytes());
+            inner[9] = 6;
+            let mut out = Vec::new();
+            <DataPlane as Dispatch>::on_tun(a, &inner, 1_000 + n, &mut out);
+            for d in &out {
+                max = max.max(d.bytes.len());
+            }
+        }
+        max
+    }
+
+    /// QUIC mode sizes symbols as `max_datagram_size - QUIC_YIP_OVERHEAD`
+    /// (#528); that is only safe if no egress datagram is ever larger than
+    /// `symbol_size + QUIC_YIP_OVERHEAD`, whatever the inner packet size.
+    #[test]
+    fn egress_never_exceeds_symbol_plus_quic_yip_overhead() {
+        use crate::quic::QUIC_YIP_OVERHEAD;
+        for symbol in [1120u16, 1126, 1200, 1320] {
+            let mut tight = false;
+            for inner_len in [100usize, 1000, 1100, 1200, 1300, 1380, 1400] {
+                let (mut a, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+                a.transport.set_symbol_size(symbol);
+                let max = max_egress_for(&mut a, inner_len);
+                assert!(
+                    max <= usize::from(symbol) + QUIC_YIP_OVERHEAD,
+                    "symbol {symbol}, inner {inner_len}: egress {max} B exceeds \
+                     symbol + QUIC_YIP_OVERHEAD ({QUIC_YIP_OVERHEAD})"
+                );
+                tight |= max == usize::from(symbol) + QUIC_YIP_OVERHEAD;
+            }
+            assert!(
+                tight,
+                "symbol {symbol}: QUIC_YIP_OVERHEAD is larger than needed"
+            );
+        }
+    }
 }

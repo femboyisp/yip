@@ -66,20 +66,71 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use yip_io::epoll::{read_fd, write_fd, Epoll};
 use yip_io::poll::DispatchOut;
 use yip_io::MAX_WIRE_DATAGRAM;
+use yip_transport::plpmtu::PLPMTU_LADDER;
 
 use crate::peer_manager::PeerManager;
 
 // ── tunables shared with the Task-1 spike (proven; do NOT re-derive) ──────────
 
-/// Reserve subtracted from `max_datagram_size` when picking the FEC symbol size.
-/// NOTE: `max_datagram_size` is already the *application* datagram budget — QUIC's
-/// own per-packet overhead (short header, connection id, packet number, DATAGRAM
-/// frame type/length, AEAD tag) is already subtracted by quinn. This reserve must
-/// therefore cover **yip's own wire framing** that rides inside the DATAGRAM
-/// payload: `yip_wire::HEADER_LEN (15) + TAG_LEN (8) = 23` bytes. 28 leaves a
-/// small margin above that 23. **Do not tighten below 23** or a full-size yip
-/// datagram would exceed the datagram budget and be rejected (`SendDatagramError::TooLarge`).
-const QUIC_YIP_OVERHEAD: usize = 28;
+/// yip's own framing around one FEC symbol, subtracted from QUIC's
+/// `max_datagram_size` when picking the symbol size. `max_datagram_size` is
+/// already the *application* datagram budget (quinn has taken off its short
+/// header, connection id, packet number, DATAGRAM frame header and AEAD tag),
+/// so this covers only what yip wraps a symbol in: `1 (PacketType) +
+/// yip_wire::HEADER_LEN (15) + 8 (wire counter) + 4 (object size) +
+/// yip_wire::TAG_LEN (8) = 36` bytes. A yip datagram is at most
+/// `symbol_size + QUIC_YIP_OVERHEAD` bytes (pinned by
+/// `dataplane::tests::egress_never_exceeds_symbol_plus_quic_yip_overhead`).
+/// The old value, 28, counted only the yip-wire header and tag (23) plus a
+/// margin, so a full symbol sized from it was 8 bytes too big for the budget.
+pub(crate) const QUIC_YIP_OVERHEAD: usize = 1 + yip_wire::HEADER_LEN + 8 + 4 + yip_wire::TAG_LEN;
+
+/// quinn's own cost per DATAGRAM: what `Connection::datagrams().max_size()`
+/// takes off the path MTU (1-RTT short header and connection id, worst-case
+/// packet number, AEAD tag and DATAGRAM frame header).
+/// Measured, not derived from quinn internals: 1452 → 1414. Pinned by
+/// `quic_min_mtu_carries_the_largest_yip_datagram`.
+const QUIC_DATAGRAM_OVERHEAD: usize = 38;
+
+/// Upper bound for quinn's PMTUD: 1500-byte Ethernet minus IPv4 + UDP, the
+/// largest path MTU the QUIC costume probes for.
+const QUIC_MTU_UPPER_BOUND: u16 = 1452;
+
+/// Index into [`PLPMTU_LADDER`] of the largest PLPMTUD tier yip can reach
+/// over QUIC: the 1320 tier (`1320 + 36 + 38 = 1394`) fits under
+/// [`QUIC_MTU_UPPER_BOUND`]; the 1436 tier (`1510`) never does, so its probes
+/// are always refused locally.
+const QUIC_TOP_TIER: usize = 1;
+
+/// The largest yip datagram that can ride a QUIC connection: a full symbol of
+/// the top reachable PLPMTUD tier plus yip's framing.
+const fn largest_quic_yip_datagram() -> usize {
+    PLPMTU_LADDER[QUIC_TOP_TIER] as usize + QUIC_YIP_OVERHEAD
+}
+
+/// quinn's `min_mtu` (and `initial_mtu`): the path MTU quinn never goes below,
+/// sized so that [`largest_quic_yip_datagram`] always fits (`1394`).
+///
+/// It must not be the RFC 9000 default of 1200 (#528). quinn's MTU black-hole
+/// detector counts a burst of lost packets as MTU evidence unless the burst
+/// holds a packet smaller than one acked since; over QUIC nearly every packet
+/// is a full-size yip datagram, so plain random loss soon trips it, and quinn
+/// drops the MTU to `min_mtu` for 60 s. At 1200 that left a 1162-byte budget:
+/// every full-size yip datagram (1264 B in the #528 runs, up to 1356 B at the
+/// 1320 tier) failed `TooLarge` and TCP in the tunnel stalled, while small packets
+/// (ping) still got through. Lowering yip's symbol size on the sending side
+/// alone is no fix either: the receiver decodes with its own symbol size and
+/// drops symbols of any other length.
+///
+/// Cost: quinn pads Initial packets to `min_mtu`, so the client Initial is
+/// 1394 B rather than 1200, and a path that cannot carry a 1394-byte UDP
+/// payload no longer completes the QUIC handshake. Before, such a path ran at
+/// yip's smallest PLPMTUD symbol (1120).
+const QUIC_MIN_MTU: u16 = {
+    let mtu = largest_quic_yip_datagram() + QUIC_DATAGRAM_OVERHEAD;
+    assert!(mtu >= 1200 && mtu <= QUIC_MTU_UPPER_BOUND as usize);
+    mtu as u16
+};
 
 /// The raw-UDP-path symbol size (`1200`) is the ceiling; QUIC never uses a
 /// larger FEC symbol than the plain path, only a smaller one on a constrained
@@ -243,20 +294,22 @@ fn install_ring_provider() {
     });
 }
 
-/// The exact `TransportConfig` the Task-1 spike proved: generous datagram
-/// buffers (FEC bursts must never be dropped for lack of space), PMTUD on with a
-/// realistic Ethernet ceiling, RFC 9000's mandatory 1200-byte floor, and — the
-/// critical knob — the [`NoCcFactory`] congestion controller.
+/// The `TransportConfig` the Task-1 spike proved: generous datagram buffers
+/// (FEC bursts must never be dropped for lack of space), PMTUD on with a
+/// realistic Ethernet ceiling, an MTU floor of [`QUIC_MIN_MTU`] that always
+/// carries a full-size yip datagram, and — the critical knob — the
+/// [`NoCcFactory`] congestion controller.
 fn transport_config() -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
     cfg.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
     cfg.datagram_send_buffer_size(4 * 1024 * 1024);
 
     let mut mtud = MtuDiscoveryConfig::default();
-    mtud.upper_bound(1452);
+    mtud.upper_bound(QUIC_MTU_UPPER_BOUND);
     cfg.mtu_discovery_config(Some(mtud));
-    cfg.min_mtu(1200);
-    cfg.initial_mtu(1200);
+    // Not RFC 9000's 1200: see `QUIC_MIN_MTU` (#528).
+    cfg.min_mtu(QUIC_MIN_MTU);
+    cfg.initial_mtu(QUIC_MIN_MTU);
 
     cfg.congestion_controller_factory(Arc::new(NoCcFactory));
     Arc::new(cfg)
@@ -827,6 +880,10 @@ mod tests {
         now: Instant,
         pending: Vec<OutPacket>,
         recvd: Vec<(SocketAddr, Vec<u8>)>,
+        /// Drop one in `drop_one_in` delivered packets (both directions); 0 = lossless.
+        drop_one_in: u64,
+        /// Deterministic LCG state for the dropper (no `rand` in tests).
+        rng: u64,
     }
 
     impl TestPair {
@@ -845,7 +902,21 @@ mod tests {
                 now,
                 pending: Vec::new(),
                 recvd: Vec::new(),
+                drop_one_in: 0,
+                rng: 0x5DEE_CE66_D1CE_4E5B,
             }
+        }
+
+        /// Deterministic pseudo-random drop decision (one in `drop_one_in`).
+        fn drop_this(&mut self) -> bool {
+            if self.drop_one_in == 0 {
+                return false;
+            }
+            self.rng = self
+                .rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.rng >> 33).is_multiple_of(self.drop_one_in)
         }
 
         /// One round: drive both endpoints, then deliver every in-flight packet
@@ -863,6 +934,9 @@ mod tests {
 
             let batch = std::mem::take(&mut self.pending);
             for p in batch {
+                if self.drop_this() {
+                    continue;
+                }
                 if p.dst == self.server_addr {
                     self.server.handle_datagram(
                         self.now,
@@ -899,6 +973,12 @@ mod tests {
                 .and_then(|c| c.conn.datagrams().max_size())
         }
 
+        /// The client connection's current QUIC path MTU and black-hole count.
+        fn client_path(&mut self) -> (u16, u64) {
+            let stats = self.client.conns[0].conn.stats();
+            (stats.path.current_mtu, stats.path.black_holes_detected)
+        }
+
         fn send_client(&mut self, payload: Bytes) -> Result<(), QuicSendError> {
             let mut out = Vec::new();
             let r = self
@@ -911,12 +991,15 @@ mod tests {
 
     #[test]
     fn quic_symbol_size_matches_spec() {
+        assert_eq!(QUIC_YIP_OVERHEAD, 36);
         // Spike: mds 1414 ⇒ 1200 (unchanged from the raw path).
         assert_eq!(quic_symbol_size(1414), 1200);
-        // Constrained path: 1000 − 28 = 972.
-        assert_eq!(quic_symbol_size(1000), 972);
-        // Exactly at the cap boundary: 1228 − 28 = 1200.
-        assert_eq!(quic_symbol_size(1228), 1200);
+        // quinn's 1200-byte MTU floor gives mds 1162 ⇒ 1162 − 36 = 1126.
+        assert_eq!(quic_symbol_size(1162), 1126);
+        // Constrained path: 1000 − 36 = 964.
+        assert_eq!(quic_symbol_size(1000), 964);
+        // Exactly at the cap boundary: 1236 − 36 = 1200.
+        assert_eq!(quic_symbol_size(1236), 1200);
         // Pathologically small: saturates to 0, never underflows/panics.
         assert_eq!(quic_symbol_size(10), 0);
     }
@@ -1080,5 +1163,83 @@ mod tests {
 
         // Stalled unauthenticated connection must be reaped
         assert!(server.conns.is_empty());
+    }
+
+    #[test]
+    fn quic_min_mtu_carries_the_largest_yip_datagram() {
+        assert_eq!(largest_quic_yip_datagram(), 1356);
+        assert_eq!(QUIC_MIN_MTU, 1394);
+        // QUIC_DATAGRAM_OVERHEAD matches what quinn takes off the path MTU,
+        // so a connection at the floor offers exactly the largest yip datagram.
+        let mut pair = TestPair::new();
+        pair.run(300);
+        assert!(pair.established(), "handshake must complete first");
+        let (mtu, _) = pair.client_path();
+        let mds = pair.client_max_datagram().expect("established MDS");
+        assert_eq!(
+            usize::from(mtu) - mds,
+            QUIC_DATAGRAM_OVERHEAD,
+            "at MTU {mtu}"
+        );
+    }
+
+    /// #528: under random loss quinn's MTU black-hole detector fires (nearly
+    /// every lost packet is a full-size yip datagram, so every loss burst
+    /// looks like an MTU problem) and drops the path MTU to `min_mtu`. With
+    /// the old 1200-byte floor that left a 1162-byte datagram budget, every
+    /// full-size yip datagram failed `TooLarge` for quinn's 60 s cooldown, and
+    /// TCP in the tunnel stalled. The floor must still carry the largest yip
+    /// datagram PLPMTUD can reach over QUIC.
+    #[test]
+    fn black_hole_under_random_loss_keeps_full_size_yip_datagrams() {
+        let largest = largest_quic_yip_datagram();
+        let mut pair = TestPair::new();
+        pair.run(300);
+        assert!(pair.established(), "handshake must complete first");
+        // Let quinn's PMTUD climb to its upper bound, as on a real path.
+        pair.run(2_000);
+        let (mtu_before, _) = pair.client_path();
+        assert_eq!(
+            mtu_before, QUIC_MTU_UPPER_BOUND,
+            "PMTUD should reach its bound"
+        );
+        // The next PLPMTUD tier can never fit, so `largest` really is the
+        // largest yip datagram: raising the bound means revisiting the floor.
+        let mds = pair.client_max_datagram().expect("established MDS");
+        assert!(
+            mds < usize::from(PLPMTU_LADDER[QUIC_TOP_TIER + 1]) + QUIC_YIP_OVERHEAD,
+            "tier {} now fits a {mds}-byte budget; raise QUIC_MIN_MTU with it",
+            PLPMTU_LADDER[QUIC_TOP_TIER + 1]
+        );
+
+        // 5% random loss, both directions, under a stream of datagrams as
+        // large as quinn allows (what trips its black-hole detector). Each
+        // time, the largest yip datagram must still fit.
+        pair.drop_one_in = 20;
+        for _ in 0..1_500 {
+            for _ in 0..64 {
+                let mds = pair.client_max_datagram().expect("established MDS");
+                if mds < largest {
+                    let (mtu, black_holes) = pair.client_path();
+                    panic!(
+                        "datagram budget {mds} < largest yip datagram {largest}: \
+                         quinn MTU {mtu}, {black_holes} black hole(s)"
+                    );
+                }
+                pair.send_client(Bytes::from(vec![0xA5u8; mds]))
+                    .expect("a datagram of exactly max_size is accepted");
+            }
+            pair.round();
+        }
+        let (mtu_after, black_holes) = pair.client_path();
+        assert!(
+            black_holes > 0 && mtu_after < mtu_before,
+            "test premise: random loss must trip quinn's black-hole detector \
+             (MTU {mtu_before} -> {mtu_after}, {black_holes} black hole(s))"
+        );
+        assert_eq!(
+            mtu_after, QUIC_MIN_MTU,
+            "a black hole falls back to the floor"
+        );
     }
 }
