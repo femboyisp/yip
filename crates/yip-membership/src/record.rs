@@ -824,6 +824,7 @@ mod tests {
                 (REC_TAG_DEVICE_NAME, b"b".to_vec()),
             ],
         );
+        assert_eq!(r_dup.device_name(), None);
         assert_eq!(
             r_dup.verify(&[ca_pub], &net, 150, 0),
             Err(CertError::MalformedTag)
@@ -851,5 +852,36 @@ mod tests {
             r_too_long.verify(&[ca_pub], &net, 150, 0),
             Err(CertError::MalformedTag)
         );
+    }
+
+    #[test]
+    fn v2_record_exact_tag_and_length_boundaries_and_replace_device_name() {
+        // Build exactly MAX_RECORD_TAGS (16) tags including an unknown tag of length
+        // MAX_RECORD_TAG_LEN (256), and replace REC_TAG_DEVICE_NAME twice.
+        let mut tags: Vec<(u8, Vec<u8>)> = (2..=(MAX_RECORD_TAGS as u8))
+            .map(|t| {
+                let len = if t == 2 { MAX_RECORD_TAG_LEN } else { 4 };
+                (t, vec![t; len])
+            })
+            .collect();
+        tags.insert(0, (REC_TAG_DEVICE_NAME, b"initial".to_vec()));
+        assert_eq!(tags.len(), MAX_RECORD_TAGS);
+
+        let (mut r, ca_pub, net, sign_key) = make_signed_record_with(None, tags);
+        r.set_device_name("First-Name").unwrap();
+        r.set_device_name("Second-Name").unwrap();
+        assert_eq!(r.tags.len(), MAX_RECORD_TAGS);
+        assert_eq!(r.device_name(), Some("second-name"));
+        assert_eq!(r.tags[0], (REC_TAG_DEVICE_NAME, b"second-name".to_vec()));
+        assert_eq!(r.tags[1], (2, vec![2u8; MAX_RECORD_TAG_LEN]));
+
+        resign_record(&mut r, &sign_key);
+
+        let mut wire = Vec::new();
+        r.encode(&mut wire);
+        let decoded = Record::decode(&wire).expect("decodes at exact MAX_RECORD_TAGS/LEN");
+        assert_eq!(decoded, r);
+        assert_eq!(decoded.device_name(), Some("second-name"));
+        assert!(decoded.verify(&[ca_pub], &net, 150, 0).is_ok());
     }
 }

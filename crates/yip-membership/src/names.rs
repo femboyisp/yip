@@ -64,7 +64,7 @@ impl fmt::Display for NameError {
 impl std::error::Error for NameError {}
 
 fn is_reserved_label(label: &str) -> bool {
-    RESERVED_LABELS.contains(&label) || label.starts_with("xn--") || label.starts_with('_')
+    RESERVED_LABELS.contains(&label) || label.starts_with("xn--")
 }
 
 /// Validate and normalize a single DNS label.
@@ -304,7 +304,8 @@ impl NameTable {
 
             let name_collision = base_counts
                 .get(&claim.base_name)
-                .is_some_and(|&count| count > 1);
+                .is_some_and(|&count| count > 1)
+                || assigned != claim.base_name;
 
             let resolved = ResolvedName {
                 name: assigned.clone(),
@@ -723,5 +724,86 @@ mod tests {
         assert_eq!(NameSource::GossipHint.as_str(), "gossip_hint");
         assert_eq!(NameSource::ControllerName.as_str(), "controller_name");
         assert_eq!(NameSource::Fallback.as_str(), "fallback");
+    }
+
+    #[test]
+    fn sanitize_label_rejects_leading_whitespace_before_underscore_or_punycode() {
+        assert_eq!(sanitize_label(" _ssh"), None);
+        assert_eq!(sanitize_label(" xn--abc"), None);
+    }
+
+    #[test]
+    fn name_table_dedup_key_secondary_tie_breakers() {
+        // Equal NameSource: is_ca_pinned wins over !is_ca_pinned.
+        let pinned = make_claim(1, "zeta", true, 500, NameSource::GossipHint);
+        let unpinned = make_claim(1, "alpha", false, 1, NameSource::GossipHint);
+        let t_fwd = NameTable::build([pinned.clone(), unpinned.clone()]);
+        let t_rev = NameTable::build([unpinned, pinned]);
+        assert_eq!(t_fwd, t_rev);
+        assert_eq!(t_fwd.by_node(&node(1)).unwrap().name, "zeta");
+
+        // Equal NameSource + is_ca_pinned: earlier first_issued_at wins.
+        let older = make_claim(2, "zeta", false, 10, NameSource::GossipHint);
+        let newer = make_claim(2, "alpha", false, 20, NameSource::GossipHint);
+        let t_fwd = NameTable::build([older.clone(), newer.clone()]);
+        let t_rev = NameTable::build([newer, older]);
+        assert_eq!(t_fwd, t_rev);
+        assert_eq!(t_fwd.by_node(&node(2)).unwrap().name, "zeta");
+
+        // Equal NameSource + is_ca_pinned + first_issued_at: lexicographically smaller base_name wins.
+        let lex_first = make_claim(3, "alpha", false, 10, NameSource::GossipHint);
+        let lex_second = make_claim(3, "beta", false, 10, NameSource::GossipHint);
+        let t_fwd = NameTable::build([lex_first.clone(), lex_second.clone()]);
+        let t_rev = NameTable::build([lex_second, lex_first]);
+        assert_eq!(t_fwd, t_rev);
+        assert_eq!(t_fwd.by_node(&node(3)).unwrap().name, "alpha");
+
+        // Equal up through base_name: smaller ipv6 wins, then smaller ipv4.
+        let low_v6 = NameClaim {
+            node_id: node(4),
+            base_name: "same".to_string(),
+            is_ca_pinned: false,
+            first_issued_at: 10,
+            source: NameSource::GossipHint,
+            ipv6: v6(1),
+            ipv4: Some(v4(20)),
+        };
+        let high_v6 = NameClaim {
+            ipv6: v6(2),
+            ipv4: Some(v4(1)),
+            ..low_v6.clone()
+        };
+        let t_fwd = NameTable::build([low_v6.clone(), high_v6.clone()]);
+        let t_rev = NameTable::build([high_v6, low_v6.clone()]);
+        assert_eq!(t_fwd, t_rev);
+        assert_eq!(t_fwd.by_node(&node(4)).unwrap().ipv6, v6(1));
+
+        let low_v4 = NameClaim {
+            ipv4: Some(v4(5)),
+            ..low_v6.clone()
+        };
+        let t_fwd = NameTable::build([low_v6.clone(), low_v4.clone()]);
+        let t_rev = NameTable::build([low_v4, low_v6]);
+        assert_eq!(t_fwd, t_rev);
+        assert_eq!(t_fwd.by_node(&node(4)).unwrap().ipv4, Some(v4(5)));
+    }
+
+    #[test]
+    fn name_table_flags_suffix_induced_rename_as_collision() {
+        // Nodes 1 and 2 claim "alpha" -> assigned "alpha" and "alpha-2".
+        // Node 3 uniquely claims "alpha-2" (base_counts["alpha-2"] == 1),
+        // but must be suffixed to "alpha-2-2" and flagged as name_collision.
+        let c1 = make_claim(1, "alpha", true, 10, NameSource::CaPinned);
+        let c2 = make_claim(2, "alpha", true, 20, NameSource::CaPinned);
+        let c3 = make_claim(3, "alpha-2", false, 30, NameSource::GossipHint);
+
+        let table = NameTable::build([c1, c2, c3]);
+        assert_eq!(table.by_node(&node(1)).unwrap().name, "alpha");
+        assert!(table.by_node(&node(1)).unwrap().name_collision);
+        assert_eq!(table.by_node(&node(2)).unwrap().name, "alpha-2");
+        assert!(table.by_node(&node(2)).unwrap().name_collision);
+        let e3 = table.by_node(&node(3)).unwrap();
+        assert_eq!(e3.name, "alpha-2-2");
+        assert!(e3.name_collision);
     }
 }
