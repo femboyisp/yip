@@ -32,10 +32,10 @@ kv() { grep "^$1=" "$2" | cut -d= -f2; }
 
 down() {
     for n in "${NODES[@]}"; do
-        [[ -f "$RUN/$n.pid" ]] && kill "$(cat "$RUN/$n.pid")" 2>/dev/null || true
+        # everything running inside the node's namespace: yipd, iperf3
+        ip netns pids "yt-$n" 2>/dev/null | xargs -r kill 2>/dev/null || true
         ip netns del "yt-$n" 2>/dev/null || true
     done
-    pkill -f "iperf3 -s -p 5299" 2>/dev/null || true
     ip netns del yt-hub 2>/dev/null || true
     rm -rf "$RUN"
 }
