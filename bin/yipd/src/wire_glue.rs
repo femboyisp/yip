@@ -4,14 +4,12 @@
 use yip_transport::{FlowClass, Symbol};
 use yip_wire::{Frame, FrameRef};
 
-/// Derive the wire codec's (auth_key, hp_key) from the session channel binding.
-/// Both peers compute the same binding, so both derive the same keys.
 /// Send each object's first datagram before any repeat of it (#522).
 ///
 /// FEC copies and the rest of a multi-symbol object are framed right behind
 /// the first symbol, so a burst of consecutive losses took an object and its
 /// copies together. Within `dgs[start..]`, a datagram with the same `fate`
-/// (object id) as the one framed before it is a repeat; repeats move to the
+/// (object id) and destination as the one framed before it is a repeat; repeats move to the
 /// end, in order, so they leave as far from their object's first datagram as
 /// the batch allows. Nothing is delayed: the batch leaves as one send, and
 /// the extra distance is a few microseconds, well inside the receiver's loss
@@ -25,9 +23,10 @@ pub fn defer_repeats(dgs: &mut Vec<yip_io::poll::EgressDatagram>, start: usize) 
     let Some(tail) = dgs.get(start..) else {
         return;
     };
-    if !tail.windows(2).any(|w| w[0].fate == w[1].fate)
-        || tail.windows(2).all(|w| w[0].fate == w[1].fate)
-    {
+    let same = |a: &yip_io::poll::EgressDatagram, b: &yip_io::poll::EgressDatagram| {
+        a.fate == b.fate && a.dst == b.dst
+    };
+    if !tail.windows(2).any(|w| same(&w[0], &w[1])) || tail.windows(2).all(|w| same(&w[0], &w[1])) {
         return;
     }
     TAIL.with(|t| {
@@ -36,13 +35,13 @@ pub fn defer_repeats(dgs: &mut Vec<yip_io::poll::EgressDatagram>, start: usize) 
             t.extend(dgs.drain(start..));
             let mut prev = None;
             for dg in t.drain(..) {
-                let fate = dg.fate;
-                if prev == Some(fate) {
+                let key = (dg.fate, dg.dst);
+                if prev == Some(key) {
                     r.push(dg);
                 } else {
                     dgs.push(dg);
                 }
-                prev = Some(fate);
+                prev = Some(key);
             }
             dgs.append(&mut r);
         });
@@ -104,6 +103,8 @@ mod defer_repeats_tests {
     }
 }
 
+/// Derive the wire codec's (auth_key, hp_key) from the session channel binding.
+/// Both peers compute the same binding, so both derive the same keys.
 pub fn derive_wire_keys(channel_binding: &[u8; 32]) -> ([u8; 16], [u8; 16]) {
     let mut auth = [0u8; 16];
     let mut hp = [0u8; 16];

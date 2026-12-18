@@ -146,7 +146,8 @@ impl AdaptiveController {
     /// headroom); copies go out when the raw loss is high enough too.
     #[must_use]
     pub fn is_proactive(&self) -> bool {
-        self.proactive && self.raw_loss() >= PROACTIVE_MIN_LOSS
+        let forced = self.too_long_to_repair && self.raw_loss() >= PROACTIVE_DOUBLE_LOSS;
+        (self.proactive || forced) && self.raw_loss() >= PROACTIVE_MIN_LOSS
     }
 
     /// The current repair ratio (repair symbols per source symbol).
@@ -493,6 +494,13 @@ mod tests {
         assert!(at.is_proactive(), "at the threshold");
         at.raw_loss = (PROACTIVE_MIN_LOSS * 1_000.0 - 0.01, 1_000.0);
         assert!(!at.is_proactive(), "just under it");
+        // A path too long to repair forces copies at heavy loss, and says so.
+        let mut f = AdaptiveController::new_for(FlowClass::Bulk.params());
+        f.set_too_long_to_repair(true);
+        f.raw_loss = (PROACTIVE_DOUBLE_LOSS * 1_000.0, 1_000.0);
+        assert!(f.is_proactive(), "forced copies");
+        f.raw_loss = (PROACTIVE_DOUBLE_LOSS * 1_000.0 - 0.01, 1_000.0);
+        assert!(!f.is_proactive(), "not forced under PROACTIVE_DOUBLE_LOSS");
     }
 
     #[test]

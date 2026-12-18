@@ -58,6 +58,9 @@ cleanup() {
     sleep 0.2
     [ -n "$PID_A" ] && kill -9 "$PID_A" 2>/dev/null || true
     [ -n "$PID_B" ] && kill -9 "$PID_B" 2>/dev/null || true
+    for ns in "$NS_A" "$NS_B"; do
+        ip netns pids "$ns" 2>/dev/null | xargs -r kill 2>/dev/null || true
+    done
     ip netns del "$NS_A" 2>/dev/null || true
     ip netns del "$NS_B" 2>/dev/null || true
     rm -rf "$TMPDIR_TEST"
@@ -251,7 +254,10 @@ if [ "$TCP_SECS" -gt 0 ]; then
     BURST_LEN="${BURST_LEN:-0}"
     half="$(awk -v d="$DELAY_MS" 'BEGIN{printf "%.1f", d/2}')"
     ln -sf "$YIPD" "$TMPDIR_TEST/yipctl"
-    fec_json() { ip netns exec "$NS_A" "$TMPDIR_TEST/yipctl" fec --json --control "$TMPDIR_TEST/a.sock" 2>/dev/null; }
+    fec_json() { ip netns exec "$NS_A" "$TMPDIR_TEST/yipctl" fec --json --control "$TMPDIR_TEST/a.sock" 2>/dev/null || true; }
+    for tool in nft iperf3 python3; do
+        command -v "$tool" >/dev/null || { echo "TCP sweep needs $tool" >&2; exit 1; }
+    done
     ip netns exec "$NS_A" nft add table inet ybwire
     ip netns exec "$NS_A" nft add chain inet ybwire out '{ type filter hook output priority 0; }'
     ip netns exec "$NS_A" nft add rule inet ybwire out ip daddr "$VETH_B_IP" counter
@@ -270,7 +276,7 @@ if [ "$TCP_SECS" -gt 0 ]; then
         ip netns exec "$NS_A" tc qdisc replace dev "$VETH_A" root netem delay "${half}ms" $spec limit 100000
         ip netns exec "$NS_B" tc qdisc replace dev "$VETH_B" root netem delay "${half}ms" limit 100000
         f0="$(fec_json)"; w0="$(wire_bytes)"
-        j="$(ip netns exec "$NS_A" timeout $((TCP_SECS + 30)) iperf3 -c "$TUN_B_IP" -p 5201 -t "$TCP_SECS" -J 2>/dev/null)"
+        j="$(ip netns exec "$NS_A" timeout $((TCP_SECS + 30)) iperf3 -c "$TUN_B_IP" -p 5201 -t "$TCP_SECS" -J 2>/dev/null || true)"
         w1="$(wire_bytes)"; f1="$(fec_json)"
         python3 - "$LOSS" "$j" "$w0" "$w1" "$f0" "$f1" <<'PY'
 import json, sys
