@@ -6,6 +6,7 @@
 pub mod cert;
 pub mod gossip;
 pub mod ids;
+pub mod names;
 pub mod network_id;
 pub mod record;
 
@@ -15,4 +16,8 @@ pub use cert::{
 };
 pub use gossip::GossipMsg;
 pub use ids::{node_addr, node_id, NodeId};
+pub use names::{
+    fallback_device_name, sanitize_label, validate_label, NameClaim, NameError, NameSource,
+    NameTable, ResolvedName,
+};
 pub use record::Record;
