@@ -713,13 +713,14 @@ fn create_peer_manager(
         (Some(cert), Some(roots), Some(sign_priv), Some(network_id))
             if !config.ca_public.is_empty() =>
         {
-            Some(crate::membership::Membership::new(
+            Some(crate::membership::Membership::with_device_name(
                 config.ca_public.clone(),
                 network_id,
                 cert.clone(),
                 sign_priv,
                 roots.clone(),
                 vec![config.listen],
+                config.device_name.clone(),
             ))
         }
         _ => None,

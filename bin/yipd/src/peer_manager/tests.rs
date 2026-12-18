@@ -8181,3 +8181,158 @@ fn a_new_session_on_a_carrying_relay_is_announced_on_the_next_tick() {
     let _ = pm.on_udp(mock_server2(), &dg, 600);
     assert_eq!(pm.relay_pass_ms, Some(256));
 }
+
+#[test]
+fn name_table_precedence_and_rename_local_snapshot() {
+    use yip_membership::{NameSource, Record, TAG_DEVICE_NAME};
+
+    let ca = test_ca();
+    let local = yip_crypto::generate_keypair();
+    let peer_alias = yip_crypto::generate_keypair();
+    let peer_ca = yip_crypto::generate_keypair();
+    let peer_gossip = yip_crypto::generate_keypair();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let make_cert = |member_pub: [u8; 32], sign_pub: [u8; 32], pinned: Option<&str>| {
+        use ed25519_dalek::Signer;
+        let mut tags = Vec::new();
+        if let Some(name) = pinned {
+            tags.push((TAG_DEVICE_NAME, name.as_bytes().to_vec()));
+        }
+        let mut cert = yip_membership::Cert {
+            version: 1,
+            network_id: TEST_NET,
+            member_pubkey: member_pub,
+            member_sign_pubkey: sign_pub,
+            not_before: now - 60,
+            not_after: now + 3600,
+            tags,
+            ca_sig: [0u8; 64],
+        };
+        let body = yip_membership::cert::cert_signing_body(&cert);
+        cert.ca_sig = ca.sign(&body).to_bytes();
+        cert
+    };
+
+    let make_record = |kp: &yip_crypto::Keypair, pinned: Option<&str>, hint: Option<&str>| {
+        let sign_sk = SigningKey::from_bytes(&kp.private);
+        let cert = make_cert(kp.public, sign_sk.verifying_key().to_bytes(), pinned);
+        let nid = node_id(&kp.public);
+        let mut rec = Record {
+            node_id: nid,
+            cert,
+            endpoints: vec!["198.51.100.10:51820".parse().unwrap()],
+            seq: 1,
+            tags: Vec::new(),
+            sig: [0u8; 64],
+        };
+        if let Some(h) = hint {
+            rec.set_device_name(h).unwrap();
+        }
+        let body = yip_membership::record::record_signing_body(&rec);
+        rec.sig = yip_membership::record::sign(&body, &kp.private);
+        rec
+    };
+
+    let mut membership = membership_for(&ca, local.public);
+    // Ingest records for:
+    // - peer_alias: CA-pinned to "db" (but locally overridden by PeerConfig.alias = "local-db")
+    // - peer_ca: CA-pinned to "gateway"
+    // - peer_gossip: uncertified gossip hint "gateway" (collides with peer_ca)
+    let rec_alias = make_record(&peer_alias, Some("db"), None);
+    let rec_ca = make_record(&peer_ca, Some("gateway"), None);
+    let rec_gossip = make_record(&peer_gossip, None, Some("gateway"));
+    let _ = membership.on_gossip(GossipMsg::Records(vec![rec_alias, rec_ca, rec_gossip]), now);
+
+    let cfg_alias = PeerConfig {
+        public_key: peer_alias.public,
+        endpoint: Some("198.51.100.1:51820".parse().unwrap()),
+        alias: Some("local-db".to_string()),
+        kem: None,
+        pq_public_key: None,
+    };
+    let cfg_ca = PeerConfig {
+        public_key: peer_ca.public,
+        endpoint: Some("198.51.100.2:51820".parse().unwrap()),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+    let cfg_gossip = PeerConfig {
+        public_key: peer_gossip.public,
+        endpoint: Some("198.51.100.3:51820".parse().unwrap()),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[cfg_alias, cfg_ca, cfg_gossip],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+
+    let snap_before = pm.name_table();
+
+    // 1. LocalAlias beats CA-pinned gossip locally.
+    let e_alias = snap_before.by_node(&node_id(&peer_alias.public)).unwrap();
+    assert_eq!(e_alias.name, "local-db");
+    assert_eq!(e_alias.source, NameSource::LocalAlias);
+    assert!(!e_alias.name_collision);
+
+    // 2. CA-pinned gossip beats uncertified gossip hint on collision.
+    let e_ca = snap_before.by_node(&node_id(&peer_ca.public)).unwrap();
+    assert_eq!(e_ca.name, "gateway");
+    assert_eq!(e_ca.source, NameSource::CaPinned);
+    assert!(e_ca.name_collision);
+
+    let e_gossip = snap_before.by_node(&node_id(&peer_gossip.public)).unwrap();
+    assert_eq!(e_gossip.name, "gateway-2");
+    assert_eq!(e_gossip.source, NameSource::GossipHint);
+    assert!(e_gossip.name_collision);
+    assert_eq!(pm.metrics().naming_collisions(), 2);
+
+    // PeerStats reflects resolved names, provenance, and collision flag.
+    let stats = pm.peer_stats();
+    let s_alias = stats
+        .iter()
+        .find(|p| p.public_key == peer_alias.public)
+        .unwrap();
+    assert_eq!(s_alias.name.as_deref(), Some("local-db"));
+    assert_eq!(s_alias.name_source.as_deref(), Some("local_alias"));
+    assert!(!s_alias.name_collision);
+
+    let s_gossip = stats
+        .iter()
+        .find(|p| p.public_key == peer_gossip.public)
+        .unwrap();
+    assert_eq!(s_gossip.name.as_deref(), Some("gateway-2"));
+    assert_eq!(s_gossip.name_source.as_deref(), Some("gossip_hint"));
+    assert!(s_gossip.name_collision);
+
+    // 3. rename_local swaps Arc<NameTable> snapshot without mutating snap_before.
+    let local_nid = node_id(&local.public);
+    let old_local_name = snap_before.by_node(&local_nid).unwrap().name.clone();
+    assert!(old_local_name.starts_with("node-"));
+
+    let (renamed, _dgs) = pm.rename_local("Workstation", 1_000).unwrap();
+    assert_eq!(renamed, "workstation");
+    assert_eq!(pm.rename_count(), 1);
+    assert_eq!(pm.metrics().name_renames(), 1);
+
+    let snap_after = pm.name_table();
+    assert_eq!(snap_after.by_node(&local_nid).unwrap().name, "workstation");
+    assert_eq!(
+        snap_before.by_node(&local_nid).unwrap().name,
+        old_local_name,
+        "previous Arc<NameTable> snapshot must remain immutable"
+    );
+}

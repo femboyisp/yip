@@ -901,6 +901,7 @@ impl PeerManager {
             Some(m) => m.on_gossip(msg, now_secs()),
             None => return DispatchOut::None,
         };
+        self.rebuild_name_table();
         if replies.is_empty() {
             return DispatchOut::None;
         }
