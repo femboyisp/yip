@@ -22,6 +22,11 @@ UDP_STREAMS="${UDP_STREAMS:-4}"
 PING_COUNT="${PING_COUNT:-200}"
 PING_INTERVAL="${PING_INTERVAL:-0.02}"
 LOSS_STEPS=(0 1 3 5 10)
+# Burst loss (Gilbert-Elliott, netem gemodel): average loss in %, with a mean
+# burst of BURST_LEN packets. Random loss is the easiest case for FEC; real
+# links (Wi-Fi, cellular, congested queues) lose packets in runs.
+BURST_STEPS=(1 3 5)
+BURST_LEN="${BURST_LEN:-4}"
 IPERF_PORT=5201
 read -r -a RUN_TUNNELS <<<"${ONLY:-${TUNNELS[*]}}"
 
@@ -33,7 +38,7 @@ RESULTS_DIR="$SUITE_DIR/results/$TS"; mkdir -p "$RESULTS_DIR"
 CSV_FILE="$RESULTS_DIR/wan.csv"; echo "$CSV_HEADER" > "$CSV_FILE"
 FACTS_FILE="$RESULTS_DIR/facts.txt"
 [[ -f "$SUITE_DIR/results/.facts" ]] && cp "$SUITE_DIR/results/.facts" "$FACTS_FILE"
-fact run "dur_s=$DUR udp_dur_s=$UDP_DUR udp_rate=${UDP_RATE/#0/unlimited} udp_streams=$UDP_STREAMS ping_count=$PING_COUNT ping_interval_s=$PING_INTERVAL loss_steps=${LOSS_STEPS[*]// /,}"
+fact run "dur_s=$DUR udp_dur_s=$UDP_DUR udp_rate=${UDP_RATE/#0/unlimited} udp_streams=$UDP_STREAMS ping_count=$PING_COUNT ping_interval_s=$PING_INTERVAL loss_steps=${LOSS_STEPS[*]// /,} burst_steps=${BURST_STEPS[*]// /,} burst_len=$BURST_LEN"
 log "results -> $RESULTS_DIR (egress=$EGRESS)"
 
 iperf_up()   { B "systemctl stop yipbench-iperf 2>/dev/null; systemctl reset-failed yipbench-iperf 2>/dev/null; \
@@ -41,16 +46,29 @@ iperf_up()   { B "systemctl stop yipbench-iperf 2>/dev/null; systemctl reset-fai
 iperf_down() { Bq "systemctl stop yipbench-iperf 2>/dev/null"; }
 
 # netem on A's egress to B only (all-zero priomap prio, so control SSH is never hit)
-netem_on() {
+netem_on() { # <loss %> | <netem loss spec, e.g. "gemodel 0.8% 25%">
     netem_off
     [[ "$1" == "0" ]] && return 0
+    local spec="$1"; [[ "$spec" =~ ^[0-9.]+$ ]] && spec="${spec}%"
     A "tc qdisc add dev $EGRESS root handle 1: prio bands 4 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 && \
-       tc qdisc add dev $EGRESS parent 1:4 handle 40: netem loss ${1}% && \
+       tc qdisc add dev $EGRESS parent 1:4 handle 40: netem loss $spec && \
        tc filter add dev $EGRESS parent 1:0 protocol ip prio 1 u32 match ip dst $HOST_B/32 flowid 1:4"
 }
+# netem gemodel for an average loss of $1 % in bursts of $BURST_LEN packets:
+# r = 1/BURST_LEN (bad -> good), p = L*r/(1-L) (good -> bad), all lost in bad.
+burst_spec() { awk -v L="$1" -v n="$BURST_LEN" 'BEGIN{l=L/100; r=1/n; printf "gemodel %.4f%% %.4f%%", 100*l*r/(1-l), 100*r}'; }
+
+# Bytes A sends toward B, counted at netfilter OUTPUT, before netem drops
+# anything: with goodput, the wire cost of each delivered byte (FEC parity,
+# retransmissions, encapsulation).
+wire_up() { A "nft delete table inet ybwire 2>/dev/null; nft add table inet ybwire && \
+    nft add chain inet ybwire out '{ type filter hook output priority 0; }' && \
+    nft add rule inet ybwire out ip daddr $HOST_B counter"; }
+wire_bytes() { Aq "nft list chain inet ybwire out" | awk '/counter/{for(i=1;i<NF;i++) if($i=="bytes") print $(i+1)}'; }
+wire_down() { Aq "nft delete table inet ybwire 2>/dev/null"; }
 netem_off() { Aq "tc qdisc del dev $EGRESS root 2>/dev/null"; }
 
-cleanup() { netem_off; iperf_down; for t in "${RUN_TUNNELS[@]}"; do down_tunnel "$t"; done; }
+cleanup() { netem_off; wire_down; iperf_down; for t in "${RUN_TUNNELS[@]}"; do down_tunnel "$t"; done; }
 trap cleanup EXIT
 
 jget() {
@@ -140,28 +158,42 @@ cpu_profile() { # <tunnel> <dst>
     log "  $1 CPU (TCP x4): sender ${a_all:-NA}% avg / ${a_peak:-NA}% busiest core; receiver ${b_all:-NA}% / ${b_peak:-NA}%"
 }
 
+# One loss step: in-tunnel loss and RTT (ping), TCP goodput, wire cost.
+loss_step() { # <tunnel> <dst> <profile prefix> <param> <netem arg>
+    local eff p50 p99 j good w0 w1 rx cost
+    netem_on "$5"
+    if has_icmp "$1"; then
+        read -r eff p50 p99 <<<"$(ping_stats "$PING_COUNT" "$PING_INTERVAL" "$2")"
+        csv_row "$1" "${3}_effective" "$4" pct "${eff:-NA}" "netem_$4"
+        csv_row "$1" "${3}_rtt_p50"   "$4" ms  "${p50:-NA}" "netem_$4"
+        csv_row "$1" "${3}_rtt_p99"   "$4" ms  "${p99:-NA}" "netem_$4"
+    fi
+    w0="$(wire_bytes)"
+    j="$(A "timeout $((DUR + 30)) iperf3 -c $2 -p $IPERF_PORT -t $DUR -J 2>/dev/null")"
+    w1="$(wire_bytes)"
+    good="$(rnd "$(jget end.sum_received.bits_per_second <<<"$j" 2>/dev/null || echo 0)" 2 1e6)"
+    rx="$(jget end.sum_received.bytes <<<"$j" 2>/dev/null || echo 0)"
+    cost=NA
+    [[ -n "$w0" && -n "$w1" && "${rx%.*}" -gt 0 ]] && cost="$(awk -v a="$w0" -v b="$w1" -v r="$rx" 'BEGIN{printf "%.3f", (b-a)/r}')"
+    [[ "$good" == "0.00" ]] && { good=NA; cost=NA; }
+    csv_row "$1" "${3}_goodput"   "$4" mbit_s "$good" "netem_$4"
+    csv_row "$1" "${3}_wire_cost" "$4" bytes_per_delivered_byte "$cost" "netem_$4"
+    log "  $1 $3 $4: in-tunnel loss ${eff:-NA}%, RTT p99 ${p99:-NA} ms, TCP ${good} Mbit/s, ${cost} wire B per delivered B"
+    netem_off
+}
+
 loss_sweep() { # <tunnel> <dst>
-    local L eff p50 p99 j good
-    for L in "${LOSS_STEPS[@]}"; do
-        netem_on "$L"
-        if has_icmp "$1"; then
-            read -r eff p50 p99 <<<"$(ping_stats "$PING_COUNT" "$PING_INTERVAL" "$2")"
-            csv_row "$1" loss_effective "injected=${L}pct" pct "${eff:-NA}" "netem_${L}pct"
-            csv_row "$1" loss_rtt_p50   "injected=${L}pct" ms  "${p50:-NA}" "netem_${L}pct"
-            csv_row "$1" loss_rtt_p99   "injected=${L}pct" ms  "${p99:-NA}" "netem_${L}pct"
-        fi
-        j="$(A "timeout $((DUR + 30)) iperf3 -c $2 -p $IPERF_PORT -t $DUR -J 2>/dev/null")"
-        good="$(rnd "$(jget end.sum_received.bits_per_second <<<"$j" 2>/dev/null || echo 0)" 2 1e6)"
-        [[ "$good" == "0.00" ]] && good=NA
-        csv_row "$1" loss_goodput "injected=${L}pct" mbit_s "$good" "netem_${L}pct"
-        log "  $1 @${L}%: in-tunnel loss ${eff:-NA}%, RTT p99 ${p99:-NA} ms, TCP ${good} Mbit/s"
-        netem_off
+    local L
+    for L in "${LOSS_STEPS[@]}"; do loss_step "$1" "$2" loss "injected=${L}pct" "$L"; done
+    for L in "${BURST_STEPS[@]}"; do
+        loss_step "$1" "$2" burst "avg=${L}pct,burst=$BURST_LEN" "$(burst_spec "$L")"
     done
 }
 
 # ── run ─────────────────────────────────────────────────────────────────────
 set +e
 iperf_up
+wire_up || warn "nftables wire counter unavailable; wire_cost will be NA"
 for t in "${RUN_TUNNELS[@]}"; do
     log "── $t ─────────────────────────────────────────"
     if ! up_tunnel "$t"; then

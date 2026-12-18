@@ -153,6 +153,10 @@ anything. The full tables, with the host facts and every tunnel's version and MT
 
 ### TCP goodput under injected loss
 
+Random loss (independent drops) is FEC's best case; the burst-loss and wire-cost tables in
+[`RESULTS.md`](../crates/yip-bench/RESULTS.md) show the harder case and the bandwidth FEC uses. See
+[What the loss numbers do and do not show](#what-the-loss-numbers-do-and-do-not-show).
+
 ![Throughput under packet loss](../assets/bench-throughput-loss.svg)
 
 ### Loss seen inside the tunnel
@@ -212,9 +216,15 @@ each tunnel:
 - RTT idle and under a TCP load;
 - CPU on both hosts during a 4-stream run: all-core average **and the busiest core**, which shows
   when a single-threaded tunnel is CPU-bound;
-- a loss sweep (0, 1, 3, 5, 10 %): `tc netem` drops packets on host A's egress to host B only, so
-  the outer tunnel packets lose them and SSH does not. At each step: loss and RTT p50/p99 seen by
-  ping inside the tunnel, and single-stream TCP goodput.
+- a **random-loss** sweep (0, 1, 3, 5, 10 %): `tc netem loss N%` drops each packet independently
+  on host A's egress to host B only, so the outer tunnel packets lose them and SSH does not;
+- a **burst-loss** sweep (1, 3, 5 % on average): netem's Gilbert-Elliott model (`loss gemodel`)
+  drops packets in runs averaging 4 packets, the way Wi-Fi, cellular and congested queues lose
+  them;
+- at every loss step: loss and RTT p50/p99 seen by ping inside the tunnel, single-stream TCP
+  goodput, and the **wire cost**: bytes A sent toward B (an nftables counter at OUTPUT, before
+  netem drops anything) per byte iperf3 delivered. It shows what FEC parity, retransmissions and
+  encapsulation cost in bandwidth.
 
 `yip` runs twice: with its defaults for one peer (`shards = 1`, threaded pipeline) and with
 `shards = 4` (the sharded multi-core data plane), both at the 1380-byte overlay MTU the other
@@ -230,6 +240,18 @@ bounded by roughly $\frac{MSS}{RTT} \cdot \frac{1.22}{\sqrt{p}}$ (Mathis et al.)
 1 % loss rate caps one stream at a few Mbit/s whatever the link speed. yip repairs lost packets
 with FEC before the inner TCP sees a gap, so the inner TCP sees a much lower $p$. BBR reacts less to
 random loss, but CUBIC is the default on Linux, Windows and macOS, so the harness uses CUBIC.
+
+#### What the loss numbers do and do not show
+
+- **Random loss is FEC's best case.** Independent drops leave most blocks with one or two missing
+  packets, which a few parity packets rebuild. Bursts take out several packets of one block at
+  once and can exceed its parity, so FEC recovers less. Read the random-loss figures as an upper
+  bound and the burst-loss figures as closer to real links; both are reported.
+- **Repair data costs bandwidth.** yip sends parity alongside data and raises the parity ratio as
+  loss rises. Goodput counts only delivered bytes; the wire-cost rows show how many bytes went on
+  the wire for each one, so a gain in goodput can be weighed against the extra traffic.
+- **Netem loss is one-way and stationary**: A→B only, at a fixed rate for the whole step. Real
+  loss varies over time and hits both directions.
 
 ### Multi-core: two hosts in one placement group
 

@@ -333,6 +333,13 @@ footer. Full tables, host facts and every tunnel's version and MTU are in
 <!-- BENCHMARK-TABLE-START -->
 <!-- BENCHMARK-TABLE-END -->
 
+> [!NOTE]
+> **How to read the loss columns.** *Random loss* drops packets independently: the easiest case for
+> FEC, so treat it as yip's best case. *Burst loss* drops them in runs, as Wi-Fi, cellular and
+> congested links do, and FEC recovers less of it. FEC's repair data also uses bandwidth: the wire
+> cost column is bytes sent per byte delivered. Details:
+> [what the loss numbers do and do not show](docs/05-benchmarking-and-performance.md#what-the-loss-numbers-do-and-do-not-show).
+
 You do not need `AF_XDP`: the default driver uses ordinary unprivileged Linux sockets (`epoll` +
 GSO/GRO + `recvmmsg`/`sendmmsg`). `io_uring` (Linux 6.x) and `AF_XDP` (root, a NIC driver with XDP
 support) are optional; the multi-core chart shows what each one measured.

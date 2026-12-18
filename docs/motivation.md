@@ -349,7 +349,10 @@ However, modern network connections rarely remain sterile. On cellular data, sat
 ### Measured head-to-head
 
 The AWS WAN harness measures yip against WireGuard and every other contender on the same hosts,
-one tunnel at a time, with loss injected by `tc netem`.
+one tunnel at a time, with loss injected by `tc netem`: independent random drops (FEC's best
+case) and bursts of consecutive drops (closer to Wi-Fi and cellular links, and harder for FEC).
+FEC's repair data costs bandwidth; the results report bytes sent per byte delivered next to each
+goodput figure.
 
 <!-- FINDINGS-START -->
 <!-- FINDINGS-END -->
