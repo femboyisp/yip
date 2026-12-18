@@ -50,6 +50,7 @@ COLOR_YIP_HOVER = "#ff7b1a"
 # (label, color, dasharray, stroke width)
 TUNNEL_STYLE = {
     "yip":          ("yip", COLOR_YIP, "", 3.5),
+    "yip-sharded":  ("yip (4 shards)", "#ffb070", "6,2", 3.0),
     "wireguard":    ("WireGuard (kernel)", "#38bdf8", "", 2.2),
     "wireguard-go": ("wireguard-go", "#06b6d4", "3,2", 1.8),
     "amneziawg":    ("AmneziaWG", "#14b8a6", "4,2", 1.8),
@@ -66,7 +67,7 @@ TUNNEL_STYLE = {
 # Drawing order: background series first, yip last (on top).
 TUNNEL_ORDER = [
     "baseline", "openvpn", "netmaker", "n2n", "zerotier", "nebula", "openziti",
-    "wireguard-go", "amneziawg", "netbird", "tailscale", "wireguard", "yip",
+    "wireguard-go", "amneziawg", "netbird", "tailscale", "wireguard", "yip-sharded", "yip",
 ]
 
 IO_STYLE = {
@@ -453,7 +454,7 @@ def line_chart(title, subtitle, series, styles, order, xs, x_label, y_label,
         pts = [(x_pos[x], to_y(series[name][x])) for x in xs if x in series[name]]
         if len(pts) >= 2:
             canvas.polyline(pts, stroke=color, stroke_width=width, stroke_dasharray=dash)
-        primary = name == "yip" or (name not in TUNNEL_STYLE and name == "af_xdp")
+        primary = name in ("yip", "yip-sharded") or (name not in TUNNEL_STYLE and name == "af_xdp")
         for px, py in pts:
             canvas.circle(px, py, 4.5 if primary else 3.0, fill=color,
                           stroke=COLOR_BG, stroke_width=1.5)
