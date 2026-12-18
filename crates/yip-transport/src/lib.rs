@@ -1017,6 +1017,15 @@ mod tests {
     /// #522: every planned object adds its source and repair symbols to the
     /// counters `yipctl fec` reports as repair overhead.
     #[test]
+    fn bulk_proactive_reports_the_bulk_controller() {
+        let mut t = Transport::new(vec![], 1200);
+        t.observe_unprotected(FlowClass::Bulk, 30, 1_000);
+        assert!(!t.bulk_proactive());
+        t.set_proactive(true);
+        assert!(t.bulk_proactive());
+    }
+
+    #[test]
     fn planned_symbol_counters_add_up_source_and_repair() {
         let mut t = Transport::new(vec![], 1448);
         let (mut source, mut repair) = (0u64, 0u64);

@@ -480,6 +480,22 @@ mod tests {
     }
 
     #[test]
+    fn is_proactive_needs_the_path_state_and_enough_raw_loss() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        c.observe_unprotected(10, 1_000); // 1% raw, above PROACTIVE_MIN_LOSS
+        assert!(!c.is_proactive(), "path state does not allow it");
+        c.set_proactive(true);
+        assert!(c.is_proactive());
+        // Exactly at the threshold still counts.
+        let mut at = AdaptiveController::new_for(FlowClass::Bulk.params());
+        at.set_proactive(true);
+        at.raw_loss = (PROACTIVE_MIN_LOSS * 1_000.0, 1_000.0);
+        assert!(at.is_proactive(), "at the threshold");
+        at.raw_loss = (PROACTIVE_MIN_LOSS * 1_000.0 - 0.01, 1_000.0);
+        assert!(!at.is_proactive(), "just under it");
+    }
+
+    #[test]
     fn raw_loss_starts_at_the_prior_converges_and_forgets() {
         let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
         assert!((c.raw_loss() - 0.01).abs() < 1e-9);
