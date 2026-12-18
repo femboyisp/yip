@@ -34,6 +34,9 @@ blake3 = { version = "1.8", default-features = false, features = ["zeroize"] }
 subtle = "2.6"
 thiserror = "2.0.9"
 
+[workspace.metadata.cargo-shear]
+ignored = []
+
 [workspace.lints.clippy]
 allow_attributes = "warn"
 as_ptr_cast_mut = "warn"
