@@ -82,6 +82,10 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
         out,
         "      --xdp-mode <MODE>   XDP driver mode: auto, generic, native, offload"
     )?;
+    writeln!(
+        out,
+        "      --accept-dns        Configure host OS DNS automatically (sets dns_mode=auto)"
+    )?;
     writeln!(out)?;
     writeln!(
         out,
@@ -1455,6 +1459,7 @@ pub(crate) struct DaemonOverrides {
     pub xdp: Option<bool>,
     pub xdp_ifname: Option<String>,
     pub xdp_mode: Option<String>,
+    pub accept_dns: bool,
 }
 
 pub(crate) fn parse_daemon_flags(
@@ -1611,6 +1616,8 @@ pub(crate) fn parse_daemon_flags(
             overrides.xdp = Some(true);
         } else if arg == "--no-xdp" {
             overrides.xdp = Some(false);
+        } else if arg == "--accept-dns" {
+            overrides.accept_dns = true;
         } else if arg == "--xdp-ifname" {
             let ifname = args.next().ok_or_else(|| {
                 std::io::Error::new(
@@ -1854,6 +1861,9 @@ fn run() -> std::io::Result<()> {
             }
             if let Some(mode) = overrides.xdp_mode {
                 config.xdp_mode = Some(mode);
+            }
+            if overrides.accept_dns {
+                config.dns_mode = config::DnsMode::Auto;
             }
             yipd::ctrl_state::prepare(
                 &mut config,
@@ -2780,6 +2790,14 @@ mod tests {
         let overrides_reset = parse_daemon_flags(&mut args_reset.into_iter()).unwrap();
         assert_eq!(overrides_reset.driver.as_deref(), Some("epoll"));
         assert_eq!(overrides_reset.xdp, Some(false));
+        assert!(!overrides_reset.accept_dns);
+    }
+
+    #[test]
+    fn test_parse_daemon_flags_accept_dns() {
+        let args = vec!["--accept-dns".to_string()];
+        let overrides = parse_daemon_flags(&mut args.into_iter()).unwrap();
+        assert!(overrides.accept_dns);
     }
 
     #[test]
