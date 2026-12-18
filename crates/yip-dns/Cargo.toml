@@ -22,9 +22,5 @@ proptest = "1"
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
-[package.metadata.cargo-shear]
-# `yip-membership` is consumed by `resolver.rs` in Track 2 Task 2.
-ignored = ["yip-membership"]
-
 [lints]
 workspace = true
