@@ -20,7 +20,7 @@ HOST_A_LABEL="${HOST_A_LABEL:-}" HOST_B_LABEL="${HOST_B_LABEL:-}"
 
 RUN_DIR="$RUN_DIR" REPO_ROOT="$REPO_ROOT" HISTORY="$SUITE_DIR/results/history.csv" \
 HA="${HOST_A_LABEL:-host A}" HB="${HOST_B_LABEL:-host B}" python3 <<'PY'
-import csv, os, re, shlex
+import csv, os, re
 
 run_dir = os.environ["RUN_DIR"]
 root = os.environ["REPO_ROOT"]
@@ -40,12 +40,18 @@ if os.path.exists(fp):
         if len(parts) != 2:
             continue
         d = facts.setdefault(parts[0], {})
-        for tok in shlex.split(parts[1]):
-            if "=" in tok:
-                k, v = tok.split("=", 1)
-                d[k] = v
+        # a value runs until the next " key=" (versions often contain spaces);
+        # double quotes around a value are dropped
+        for m in re.finditer(r'([A-Za-z_][\w-]*)=("[^"]*"|.*?)(?=\s+[A-Za-z_][\w-]*=|$)', parts[1]):
+            d[m.group(1)] = m.group(2).strip().strip('"')
 
 V = {(r["tunnel"], r["profile"], r["param"]): r["value"] for r in rows}
+# netem drops only packets sent straight to host B. A tunnel that ended up
+# relayed (DERP, ZeroTier/NetBird relay) never saw the injected loss, so its
+# loss rows are dropped rather than shown as loss-immune.
+relayed = {t for t, f in facts.items() if f.get("path") and f["path"] not in
+           ("direct", "direct-no-tunnel", "via-edge-router-on-A")}
+V = {k: v for k, v in V.items() if not (k[0] in relayed and k[1].startswith("loss_"))}
 order = ["baseline", "yip", "yip-sharded", "wireguard", "wireguard-go", "amneziawg", "tailscale",
          "netbird", "nebula", "zerotier", "n2n", "openziti", "netmaker", "openvpn"]
 label = {"baseline": "no tunnel (baseline)", "yip": "yip", "yip-sharded": "yip (4 shards)",
@@ -107,7 +113,8 @@ if steps:
     loss_table("TCP goodput, 1 stream (Mbit/s):", "loss_goodput", "")
     loss_table("Loss seen inside the tunnel (ping):", "loss_effective", "%")
     loss_table("RTT p99 inside the tunnel (ms, replies only):", "loss_rtt_p99", "")
-L.append("\n— = not measured (OpenZiti does not carry ICMP, so its ping rows are empty).")
+L.append("\n— = not measured. OpenZiti does not carry ICMP, so its ping rows are empty"
+         + (f"; {', '.join(label.get(t, t) for t in sorted(relayed))} ran over a relay, which the injected loss does not touch, so their loss rows are left out." if relayed else "."))
 L.append("\nReproduce: `crates/yip-bench/wan/aws-up.sh && ./provision.sh && ./run-wan-bench.sh && ./collect.sh && ./aws-down.sh`.")
 body = "\n".join(L)
 

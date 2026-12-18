@@ -111,10 +111,12 @@ _up_yip() {
 up_yip() { _up_yip yip "mtu=$OVERLAY_MTU
 "; }
 # yip-sharded: yip's multi-core sharded data plane (each inner flow hashed to
-# a core-pinned shard, SO_REUSEPORT RX steering) at yip's own default MTU.
+# a core-pinned shard, SO_REUSEPORT RX steering), same MTU as the yip row so
+# the two rows differ only in the data plane.
 # 4 shards leaves the other half of an 8-vCPU host to iperf3 and the kernel.
 YIP_SHARDS="${YIP_SHARDS:-4}"
-up_yip-sharded() { _up_yip yip-sharded "shards=$YIP_SHARDS
+up_yip-sharded() { _up_yip yip-sharded "mtu=$OVERLAY_MTU
+shards=$YIP_SHARDS
 "; }
 down_yip-sharded() { stop_units yip-sharded; Aq "ip link del yb-yip 2>/dev/null"; Bq "ip link del yb-yip 2>/dev/null"; }
 down_yip() { stop_units yip; Aq "ip link del yb-yip 2>/dev/null"; Bq "ip link del yb-yip 2>/dev/null"; }

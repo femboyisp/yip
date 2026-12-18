@@ -60,6 +60,7 @@ prep_host() { # <host-fn>
 
 install_contenders() { # <host-fn>
     remote_job "$1" yb-contenders 2400 <<'REMOTE'
+export HOME=/root
 cd /root/yipbench-src
 export PATH=/usr/local/go/bin:$PATH
 ./crates/yip-bench/setup-contenders.sh --all > /root/setup-contenders.log 2>&1
@@ -74,9 +75,10 @@ ship_source() { # <host-fn>: the exact commit under test, as a tarball
 }
 
 build_yipd() {
-    log "building yipd on host A (commit $(cd "$REPO_ROOT" && git rev-parse --short HEAD))"
+    log "building yipd on host A (commit $(cd "$REPO_ROOT" && git rev-parse --short "${YIP_COMMIT:-HEAD}"))"
     remote_job A yb-build 2400 <<'REMOTE' || return 1
 set -e
+export HOME=/root
 if ! command -v cargo >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
     curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
 fi

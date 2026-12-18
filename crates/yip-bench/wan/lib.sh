@@ -49,7 +49,7 @@ CSV_HEADER="ts,host_pair,commit,tunnel,profile,param,metric,value,conditions"
 csv_row() {
     local ts commit
     ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    commit="$(cd "$REPO_ROOT" && git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    commit="$(cd "$REPO_ROOT" && git rev-parse --short "${YIP_COMMIT:-HEAD}" 2>/dev/null || echo unknown)"
     printf '%s,%s->%s,%s,%s,%s,%s,%s,%s,%s\n' \
         "$ts" "${HOST_A_LABEL:-host A}" "${HOST_B_LABEL:-host B}" "$commit" "$1" "$2" "$3" "$4" "$5" "$6" \
         >> "$CSV_FILE"
