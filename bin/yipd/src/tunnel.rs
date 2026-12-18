@@ -695,12 +695,17 @@ pub(crate) fn start_dns_if_enabled(manager: &mut PeerManager, config: &Config) {
         allow_cidrs: config.dns_allow_cidrs.clone(),
         listen_addr,
     };
-    let handle = std::sync::Arc::new(crate::dns::DnsHandle::start(initial, config.dns_mode));
+    let handle = std::sync::Arc::new(crate::dns::DnsHandle::start(
+        initial,
+        config.dns_mode,
+        config.device.clone(),
+    ));
     manager.set_dns(
         handle,
         config.split_dns.clone(),
         config.dns_mode,
         config.dns_allow_cidrs.clone(),
+        config.dns_listen,
     );
 }
 
