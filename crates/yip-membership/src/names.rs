@@ -714,4 +714,14 @@ mod tests {
         assert_eq!(table.by_ipv6(&v6(99)), None);
         assert_eq!(table.by_ipv4(&v4(99)), None);
     }
+
+    #[test]
+    fn name_source_as_str_values() {
+        assert_eq!(NameSource::LocalAlias.as_str(), "local_alias");
+        assert_eq!(NameSource::CaPinned.as_str(), "ca_pinned");
+        assert_eq!(NameSource::ControllerCert.as_str(), "controller_cert");
+        assert_eq!(NameSource::GossipHint.as_str(), "gossip_hint");
+        assert_eq!(NameSource::ControllerName.as_str(), "controller_name");
+        assert_eq!(NameSource::Fallback.as_str(), "fallback");
+    }
 }

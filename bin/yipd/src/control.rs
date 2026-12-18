@@ -6586,4 +6586,98 @@ mod tests {
             other => panic!("expected Err for CA-pinned rename, got {other:?}"),
         }
     }
+
+    #[test]
+    fn test_rename_cli_status_and_show_peers_formatting() {
+        use super::{format_cli_status, show_peers, ControlResponse, PeerStats};
+
+        let status = ControlResponse::Status {
+            ok: true,
+            version: "0.1.0".into(),
+            node_addr: "fd00::1".parse().unwrap(),
+            device: "yip0".into(),
+            public_key: "aa".repeat(32),
+            listen_port: 51820,
+            network_id: "11".repeat(16),
+            peers_count: 1,
+            uptime_secs: 42,
+            ca_status: None,
+            spsc_queue_drops: 0,
+            mesh_ipv4: None,
+            relays: Vec::new(),
+            netmap_key: None,
+            device_name: Some("workstation".into()),
+            network_name: Some("corp".into()),
+            dns_suffix: Some("internal".into()),
+        };
+        let rendered_status = format_cli_status(&status).expect("status should format");
+        assert!(
+            rendered_status.contains("Name:") && rendered_status.contains("workstation"),
+            "status output missing device_name:\n{rendered_status}"
+        );
+        assert!(
+            rendered_status.contains("DNS Zone:") && rendered_status.contains("corp.internal"),
+            "status output missing network_name.dns_suffix:\n{rendered_status}"
+        );
+
+        let peers_resp = ControlResponse::ListPeers {
+            ok: true,
+            peers: vec![
+                PeerStats {
+                    public_key: [1u8; 32],
+                    node_addr: "fd00::2".parse().unwrap(),
+                    endpoint: Some("198.51.100.2:51820".parse().unwrap()),
+                    alias: None,
+                    name: Some("gateway-2".into()),
+                    name_source: Some("gossip_hint".into()),
+                    name_collision: true,
+                    state: "established".into(),
+                    rtt_ms: Some(12),
+                    tx_bytes: 100,
+                    rx_bytes: 200,
+                    tx_packets: 1,
+                    rx_packets: 2,
+                    transport: "udp".into(),
+                    cert_status: "valid".into(),
+                    fec_ratio_pct: 0,
+                    fec_recovered: 0,
+                    last_activity_ms: 0,
+                    allowed_ips: Vec::new(),
+                },
+                PeerStats {
+                    public_key: [2u8; 32],
+                    node_addr: "fd00::3".parse().unwrap(),
+                    endpoint: None,
+                    alias: None,
+                    name: Some("db".into()),
+                    name_source: Some("ca_pinned".into()),
+                    name_collision: false,
+                    state: "idle".into(),
+                    rtt_ms: None,
+                    tx_bytes: 0,
+                    rx_bytes: 0,
+                    tx_packets: 0,
+                    rx_packets: 0,
+                    transport: "udp".into(),
+                    cert_status: "valid".into(),
+                    fec_ratio_pct: 0,
+                    fec_recovered: 0,
+                    last_activity_ms: 0,
+                    allowed_ips: Vec::new(),
+                },
+            ],
+        };
+        let mut query = |_: super::ControlCmd| Ok(peers_resp.clone());
+        let mut buf = Vec::new();
+        show_peers(&mut query, false, &mut buf).expect("show_peers should succeed");
+        let rendered_peers = String::from_utf8(buf).unwrap();
+        assert!(
+            rendered_peers.contains("(gateway-2! [gossip_hint])"),
+            "show_peers missing colliding peer name/source/marker:\n{rendered_peers}"
+        );
+        assert!(
+            rendered_peers.contains("(db [ca_pinned])"),
+            "show_peers missing non-colliding peer name/source:\n{rendered_peers}"
+        );
+    }
 }
