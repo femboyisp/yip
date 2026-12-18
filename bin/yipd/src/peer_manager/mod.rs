@@ -571,6 +571,9 @@ pub struct PeerManager {
     egress: Vec<EgressDatagram>,
     /// Reused scratch for `tick`'s return value.
     tick_egress: Vec<EgressDatagram>,
+    /// Control-triggered datagrams (e.g. rename gossip broadcasts) held across
+    /// `tick_egress.clear()` until drained by `tick_dispatch`.
+    pending_control_egress: Vec<EgressDatagram>,
     obf_scratch: Vec<u8>,
     /// Reused scratch for a `Tun`/`Both` outcome reached via the
     /// address-unmatched fallback in `handle_data_or_control`. That path
@@ -792,6 +795,8 @@ pub struct PeerManager {
     dns_suffix: String,
     /// Count of successful local renames performed on this manager.
     rename_count: u64,
+    /// Monotonic timestamp of the last static-mode (`membership.is_none()`) rename.
+    last_static_rename_ms: Option<u64>,
 }
 
 /// Summary report returned after a dynamic configuration reload.
@@ -1017,6 +1022,7 @@ impl PeerManager {
             reg_seq: now_wall_clock_ms(),
             egress: Vec::new(),
             tick_egress: Vec::new(),
+            pending_control_egress: Vec::new(),
             obf_scratch: Vec::new(),
             tun_scratch: Vec::new(),
             tun_batch_scratch: Vec::new(),
@@ -1093,6 +1099,7 @@ impl PeerManager {
             network_name: crate::config::DEFAULT_NETWORK_NAME.to_string(),
             dns_suffix: crate::config::DEFAULT_DNS_SUFFIX.to_string(),
             rename_count: 0,
+            last_static_rename_ms: None,
         };
 
         // Roots are pre-vetted (CA-signed root set) and therefore always-admit,
@@ -2269,6 +2276,7 @@ impl PeerManager {
 
     /// Use `metrics` as this manager's registry; shards share one (#514).
     pub fn set_metrics(&mut self, metrics: std::sync::Arc<crate::metrics::MetricsRegistry>) {
+        metrics.set_naming_collisions(self.name_table.collision_count() as u64);
         self.metrics = metrics;
     }
 
@@ -2281,6 +2289,7 @@ impl PeerManager {
         mut self,
         metrics: std::sync::Arc<crate::metrics::MetricsRegistry>,
     ) -> Self {
+        metrics.set_naming_collisions(self.name_table.collision_count() as u64);
         self.metrics = metrics;
         self
     }
@@ -2381,9 +2390,10 @@ impl PeerManager {
         self.last_tick_ms
     }
 
-    /// Queue datagrams (e.g. gossip broadcasts produced by a control command) onto `tick_egress`.
+    /// Queue datagrams (e.g. gossip broadcasts produced by a control command) so they
+    /// survive `tick_egress.clear()` and are emitted on the next (or current) `tick_dispatch`.
     pub(crate) fn enqueue_tick_egress(&mut self, dgs: Vec<EgressDatagram>) {
-        self.tick_egress.extend(dgs);
+        self.pending_control_egress.extend(dgs);
     }
 
     /// Rebuild and atomically swap the immutable `Arc<NameTable>` snapshot from:
@@ -2560,7 +2570,17 @@ impl PeerManager {
         } else {
             let validated =
                 validate_label(new_name).map_err(|e| format!("invalid device name: {e}"))?;
+            if let Some(last) = self.last_static_rename_ms {
+                let elapsed = now_ms.saturating_sub(last);
+                if elapsed < crate::membership::RENAME_COOLDOWN_MS {
+                    return Err(crate::membership::RenameError::RateLimited {
+                        retry_after_ms: crate::membership::RENAME_COOLDOWN_MS - elapsed,
+                    }
+                    .to_string());
+                }
+            }
             self.local_device_name = Some(validated.clone());
+            self.last_static_rename_ms = Some(now_ms);
             self.rename_count = self.rename_count.saturating_add(1);
             self.metrics.record_name_rename();
             self.rebuild_name_table();
@@ -3101,17 +3121,21 @@ impl PeerManager {
             } else {
                 self.ctrl_routes_v6.insert(pk, v6);
             }
-            if let Some(cert) = peer
-                .cert_hex
-                .as_deref()
-                .and_then(|h| crate::ctrl_client::decode_hex(h).ok())
-                .and_then(|b| Cert::decode(&b))
-            {
-                if let Some(cert_name) = cert.device_name() {
-                    let first_issued = cert.first_issued().unwrap_or(cert.not_before);
-                    let cert_ip4 = cert.node_ipv4().map(|(ip, _)| ip);
-                    self.ctrl_cert_names
-                        .insert(pk, (cert_name.to_owned(), first_issued, cert_ip4));
+            if self.membership.is_some() {
+                if let Some(cert) = peer
+                    .cert_hex
+                    .as_deref()
+                    .and_then(|h| crate::ctrl_client::decode_hex(h).ok())
+                    .and_then(|b| Cert::decode(&b))
+                {
+                    if let Some(cert_name) = cert.device_name() {
+                        let first_issued = cert.first_issued().unwrap_or(cert.not_before);
+                        let cert_ip4 = cert.node_ipv4().map(|(ip, _)| ip);
+                        self.ctrl_cert_names
+                            .insert(pk, (cert_name.to_owned(), first_issued, cert_ip4));
+                    } else {
+                        self.ctrl_cert_names.remove(&pk);
+                    }
                 } else {
                     self.ctrl_cert_names.remove(&pk);
                 }
@@ -3585,7 +3609,9 @@ impl PeerManager {
 
     #[cfg(test)]
     pub(crate) fn drain_tick_egress(&mut self) -> Vec<EgressDatagram> {
-        std::mem::take(&mut self.tick_egress)
+        let mut out = std::mem::take(&mut self.tick_egress);
+        out.append(&mut self.pending_control_egress);
+        out
     }
 
     /// Dynamically update the FEC configuration across all established sessions.
@@ -4023,6 +4049,29 @@ impl PeerManager {
             &reload_v6,
             &reload_v4,
         );
+
+        // 6. Update naming metadata (`network_name`, `dns_suffix`, `device_name`).
+        let new_network_name = new_config
+            .network_name
+            .clone()
+            .unwrap_or_else(|| crate::config::DEFAULT_NETWORK_NAME.to_string());
+        if self.network_name != new_network_name {
+            self.network_name = new_network_name;
+        }
+        self.dns_suffix = new_config.dns_suffix.clone();
+        if let Some(ref new_name) = new_config.device_name {
+            if self.local_device_name.as_deref() != Some(new_name.as_str()) {
+                let now_ms = self
+                    .last_tick_ms
+                    .max(self.start_time.elapsed().as_millis() as u64);
+                match self.rename_local(new_name, now_ms) {
+                    Ok((_, dgs)) => self.enqueue_tick_egress(dgs),
+                    Err(e) => {
+                        eprintln!("reload_config: failed to apply device_name '{new_name}': {e}");
+                    }
+                }
+            }
+        }
 
         self.rebuild_name_table();
         self.metrics
@@ -5311,6 +5360,9 @@ impl PeerManager {
                 };
                 self.peers[i].state = new_state;
             }
+            if !self.pending_control_egress.is_empty() {
+                self.tick_egress.append(&mut self.pending_control_egress);
+            }
             return if self.tick_egress.is_empty() {
                 None
             } else {
@@ -5764,6 +5816,10 @@ impl PeerManager {
                     let _ = req.responder.send(resp);
                 }
             }
+        }
+
+        if !self.pending_control_egress.is_empty() {
+            self.tick_egress.append(&mut self.pending_control_egress);
         }
 
         if self.tick_egress.is_empty() {
