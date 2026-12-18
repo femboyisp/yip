@@ -51,6 +51,10 @@ COLOR_YIP_HOVER = "#ff7b1a"
 TUNNEL_STYLE = {
     "yip":          ("yip", COLOR_YIP, "", 3.5),
     "yip-sharded":  ("yip (4 shards)", "#ffb070", "6,2", 3.0),
+    "yip-obf":      ("yip (obfuscated)", "#ff8c42", "2,2", 2.4),
+    "yip-quic":     ("yip (QUIC transport)", "#ffa366", "8,3", 2.4),
+    "yip-uring":    ("yip (io_uring)", "#e65c00", "4,2", 2.4),
+    "yip-xdp":      ("yip (AF_XDP, generic)", "#cc5200", "1,2", 2.4),
     "wireguard":    ("WireGuard (kernel)", "#38bdf8", "", 2.2),
     "wireguard-go": ("wireguard-go", "#06b6d4", "3,2", 1.8),
     "amneziawg":    ("AmneziaWG", "#14b8a6", "4,2", 1.8),
@@ -67,7 +71,8 @@ TUNNEL_STYLE = {
 # Drawing order: background series first, yip last (on top).
 TUNNEL_ORDER = [
     "baseline", "openvpn", "netmaker", "n2n", "zerotier", "nebula", "openziti",
-    "wireguard-go", "amneziawg", "netbird", "tailscale", "wireguard", "yip-sharded", "yip",
+    "wireguard-go", "amneziawg", "netbird", "tailscale", "wireguard",
+    "yip-xdp", "yip-uring", "yip-quic", "yip-obf", "yip-sharded", "yip",
 ]
 
 IO_STYLE = {

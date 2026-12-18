@@ -101,7 +101,19 @@ tcp_runs() {
         w1="$(wire_bytes)"
         mbps="$(jget end.sum_received.bits_per_second <<<"$j" 2>/dev/null || echo 0)"
         rx="$(jget end.sum_received.bytes <<<"$j" 2>/dev/null || echo 0)"
-        [[ "${rx%.*}" -gt 0 ]] || continue
+        if [[ "${rx%.*}" -le 0 ]]; then
+            # Why it failed stays local (iperf3 errors can name hosts).
+            echo "$(date -u +%FT%TZ) $1 P$2: $(jget error <<<"$j" 2>/dev/null || echo "no iperf3 output")" \
+                >> "$SUITE_DIR/results/.tcp-fail.log"
+            # A client cut off mid-test can leave the one-shot iperf3 server
+            # wedged or gone; the next run gets a fresh one.
+            iperf_up
+            # Give a tunnel that dropped its connections (a proxying tunnel
+            # re-dialling its router) up to 60 s to carry a new one.
+            A "for i in \$(seq 1 30); do timeout 2 bash -c '</dev/tcp/$1/$IPERF_PORT' 2>/dev/null && exit 0; sleep 2; done; exit 1" \
+                || echo "$(date -u +%FT%TZ) $1: no TCP connection for 60 s after the failure" >> "$SUITE_DIR/results/.tcp-fail.log"
+            continue
+        fi
         if [[ -n "$w0" && -n "$w1" ]]; then
             echo "$mbps $(awk -v a="$w0" -v b="$w1" -v r="$rx" 'BEGIN{printf "%.3f", (b-a)/r}')"
         else
@@ -112,7 +124,7 @@ tcp_runs() {
 }
 # median_of <column> < lines: median, min and max of a column (NA if none).
 median_of() {
-    awk -v c="$1" '$c != "NA" {print $c}' | sort -g | awk '{v[NR] = $1} END {
+    awk -v c="$1" 'NF && $c != "NA" {print $c}' | sort -g | awk '{v[NR] = $1} END {
         if (!NR) { print "NA NA NA"; exit }
         m = (NR % 2) ? v[(NR + 1) / 2] : (v[NR / 2] + v[NR / 2 + 1]) / 2
         print m, v[1], v[NR] }'
@@ -176,6 +188,39 @@ latency_load() { # <tunnel> <dst>
     log "  $1 RTT p50: idle ${idle:-NA} ms -> loaded ${loaded:-NA} ms"
 }
 
+# A tunnel that carries no ICMP: the idle round trip of a 1-byte request and
+# its reply over one TCP connection (TCP_NODELAY), median of 30, marked as
+# such. Not the TCP stack's RTT: a tunnel that proxies TCP (OpenZiti) answers
+# the handshake and ACKs locally, which would show a few ms.
+ECHO_PORT="${ECHO_PORT:-5299}"
+tcp_latency() { # <tunnel> <dst>
+    local ms
+    B "systemctl stop yipbench-echo 2>/dev/null; systemctl reset-failed yipbench-echo 2>/dev/null; \
+       systemd-run --unit=yipbench-echo --collect python3 -c 'import socket
+s = socket.create_server((\"\", $ECHO_PORT))
+while True:
+    c, _ = s.accept()
+    c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    while (b := c.recv(64)):
+        c.sendall(b)
+    c.close()' >/dev/null"
+    sleep 1
+    ms="$(A "timeout 60 python3 -c 'import socket, statistics, time
+c = socket.create_connection((\"$2\", $ECHO_PORT), timeout=10)
+c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+c.sendall(b\"w\"); c.recv(64)
+t = []
+for _ in range(30):
+    a = time.monotonic(); c.sendall(b\"x\")
+    if not c.recv(64): break
+    t.append((time.monotonic() - a) * 1000); time.sleep(0.1)
+print(\"%.2f\" % statistics.median(t) if t else \"NA\")'" 2>/dev/null)"
+    Bq "systemctl stop yipbench-echo 2>/dev/null"
+    csv_row "$1" latency idle rtt_ms "${ms:-NA}" clean_tcp_echo
+    fact "$1" "rtt=tcp-echo-no-icmp"
+    log "  $1 RTT (TCP echo, no ICMP): idle ${ms:-NA} ms"
+}
+
 # CPU during a 4-stream TCP run: all-core average and the busiest core, on
 # the sender (A) and the receiver (B). Shows whether one core is the limit.
 cpu_profile() { # <tunnel> <dst>
@@ -219,7 +264,7 @@ loss_sweep() { # <tunnel> <dst>
     local L
     for L in "${LOSS_STEPS[@]}"; do loss_step "$1" "$2" loss "injected=${L}pct" "$L"; done
     for L in "${BURST_STEPS[@]}"; do
-        loss_step "$1" "$2" burst "avg=${L}pct,burst=$BURST_LEN" "$(burst_spec "$L")"
+        loss_step "$1" "$2" burst "avg=${L}pct;burst=$BURST_LEN" "$(burst_spec "$L")"
     done
 }
 
@@ -251,7 +296,7 @@ for t in "${RUN_TUNNELS[@]}"; do
     tcp_tput "$t" "$OVL_B" 1
     tcp_tput "$t" "$OVL_B" 4
     udp_tput "$t" "$OVL_B"
-    has_icmp "$t" && latency_load "$t" "$OVL_B"
+    if has_icmp "$t"; then latency_load "$t" "$OVL_B"; else tcp_latency "$t" "$OVL_B"; fi
     cpu_profile "$t" "$OVL_B"
     loss_sweep "$t" "$OVL_B"
     down_tunnel "$t"

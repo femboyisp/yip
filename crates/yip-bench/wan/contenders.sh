@@ -17,7 +17,7 @@
 # Each up_* also appends "<tunnel> key=value" facts (version, MTU, path kind)
 # to $FACTS_FILE so the results say what was actually measured.
 
-TUNNELS=(baseline yip yip-sharded wireguard wireguard-go amneziawg openvpn n2n zerotier tailscale netbird nebula openziti netmaker)
+TUNNELS=(baseline yip yip-sharded yip-obf yip-quic yip-uring wireguard wireguard-go amneziawg openvpn n2n zerotier tailscale netbird nebula openziti netmaker)
 
 YIP_PORT="${YIP_PORT:-51833}" WG_PORT="${WG_PORT:-51834}" OVPN_PORT="${OVPN_PORT:-51835}"
 WGGO_PORT=51836 AWG_PORT=51837 N2N_PORT=7654 NEB_PORT=4242
@@ -132,6 +132,52 @@ shards=$YIP_SHARDS
 "; }
 down_yip-sharded() { stop_units yip-sharded; Aq "ip link del yb-yip 2>/dev/null"; Bq "ip link del yb-yip 2>/dev/null"; }
 down_yip() { stop_units yip; Aq "ip link del yb-yip 2>/dev/null"; Bq "ip link del yb-yip 2>/dev/null"; }
+
+# The yip variants CI benchmarks, each differing from the yip row in one
+# setting only: anti-DPI obfuscation, the QUIC transport, and the io_uring and
+# AF_XDP I/O drivers.
+up_yip-obf() { _up_yip yip-obf "mtu=$OVERLAY_MTU
+obf_psk=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+"; }
+up_yip-quic() { _up_yip yip-quic "mtu=$OVERLAY_MTU
+transport=quic
+"; }
+up_yip-uring() { _up_yip yip-uring "mtu=$OVERLAY_MTU
+driver=uring
+"; }
+# yip-xdp is not in TUNNELS: on EC2 (ENA) it does not come up, even on one RX
+# queue (#529). Run it with ONLY=yip-xdp once that is fixed.
+# AF_XDP in generic (skb) mode on the host's WAN interface: cloud NICs do not
+# all take a native XDP program, and generic mode runs everywhere.
+up_yip-xdp() {
+    local ifa
+    ifa="$(A "ip -o route get $EP_B" | awk '{for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)}')"
+    [[ -n "$ifa" && "$ifa" == "$(B "ip -o route get $EP_A" | awk '{for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)}')" ]] \
+        || { warn "yip-xdp: hosts' WAN interfaces differ or are unknown"; return 1; }
+    # One RX queue: the AF_XDP socket binds one queue, and a packet the NIC
+    # hashes to another queue would never reach it. Restored on the way down.
+    XDP_IF="$ifa"
+    XDP_QA="$(A "ethtool -l $ifa | awk '/^Current/{c=1} c && /^Combined/{print \$2; exit}'")"
+    XDP_QB="$(B "ethtool -l $ifa | awk '/^Current/{c=1} c && /^Combined/{print \$2; exit}'")"
+    A "ethtool -L $ifa combined 1" && B "ethtool -L $ifa combined 1" \
+        || { warn "yip-xdp: cannot set one RX queue on $ifa"; return 1; }
+    sleep 2
+    _up_yip yip-xdp "mtu=$OVERLAY_MTU
+driver=xdp
+xdp_ifname=$ifa
+xdp_mode=generic
+" || return 1
+    fact yip-xdp "rx_queues=1 (was ${XDP_QA:-?})"
+}
+down_yip-obf() { stop_units yip-obf; Aq "ip link del yb-yip 2>/dev/null"; Bq "ip link del yb-yip 2>/dev/null"; }
+down_yip-quic() { stop_units yip-quic; Aq "ip link del yb-yip 2>/dev/null"; Bq "ip link del yb-yip 2>/dev/null"; }
+down_yip-uring() { stop_units yip-uring; Aq "ip link del yb-yip 2>/dev/null"; Bq "ip link del yb-yip 2>/dev/null"; }
+down_yip-xdp() {
+    stop_units yip-xdp; Aq "ip link del yb-yip 2>/dev/null"; Bq "ip link del yb-yip 2>/dev/null"
+    [[ -n "${XDP_IF:-}" && -n "${XDP_QA:-}" ]] && Aq "ethtool -L $XDP_IF combined $XDP_QA"
+    [[ -n "${XDP_IF:-}" && -n "${XDP_QB:-}" ]] && Bq "ethtool -L $XDP_IF combined $XDP_QB"
+    sleep 2
+}
 
 # ── WireGuard (kernel), wireguard-go and AmneziaWG share one shape ──────────
 # _wg_family <tunnel> <tool> <dev> <port> <ipA> <ipB> <create> [extra set args]

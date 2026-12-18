@@ -18,6 +18,36 @@ RUN_DIR="${RUN_DIR%/}"
 HOST_A_LABEL="${HOST_A_LABEL:-}" HOST_B_LABEL="${HOST_B_LABEL:-}"
 [[ -f "$SUITE_DIR/wan.env" ]] && eval "$(grep -E '^HOST_[AB]_LABEL=' "$SUITE_DIR/wan.env")"
 
+# Publish only a complete run: every tunnel in contenders.sh measured, with its
+# clean TCP, UDP and loss-sweep numbers. A tunnel that failed is named so it
+# can be re-run (ONLY="..."); ALLOW_PARTIAL=1 publishes anyway, marked as such.
+TUNNEL_LIST="$(bash -c '. "$1/contenders.sh" >/dev/null 2>&1; echo "${TUNNELS[*]}"' _ "$SUITE_DIR")"
+RUN_DIR="$RUN_DIR" TUNNEL_LIST="$TUNNEL_LIST" python3 - <<'PY' || [[ "${ALLOW_PARTIAL:-0}" == 1 ]]
+import csv, os, sys
+run_dir = os.environ["RUN_DIR"]
+rows = list(csv.DictReader(open(os.path.join(run_dir, "wan.csv"))))
+have = {}
+for r in rows:
+    have.setdefault(r["tunnel"], {})[(r["profile"], r["param"])] = r["value"]
+# The clean numbers, and the loss sweep's own 0% step (which proves the sweep
+# ran). A loss step a tunnel did not survive is a result, published as such.
+need = [("tcp_throughput", "streams=1"), ("tcp_throughput", "streams=4"),
+        ("loss_goodput", "injected=0pct")]
+gaps = []
+for t in os.environ["TUNNEL_LIST"].split():
+    got = have.get(t)
+    if not got:
+        gaps.append(f"{t}: not measured")
+        continue
+    bad = [f"{p} {q}" for p, q in need if got.get((p, q), "NA") in ("NA", "")]
+    if bad:
+        gaps.append(f"{t}: no " + ", ".join(bad))
+if gaps:
+    print("incomplete run, not published:\n  " + "\n  ".join(gaps), file=sys.stderr)
+    print("re-run those with ONLY=\"...\" or set ALLOW_PARTIAL=1", file=sys.stderr)
+    sys.exit(1)
+PY
+
 RUN_DIR="$RUN_DIR" REPO_ROOT="$REPO_ROOT" HISTORY="$SUITE_DIR/results/history.csv" \
 HA="${HOST_A_LABEL:-host A}" HB="${HOST_B_LABEL:-host B}" python3 <<'PY'
 import csv, os, re
@@ -52,9 +82,11 @@ V = {(r["tunnel"], r["profile"], r["param"]): r["value"] for r in rows}
 relayed = {t for t, f in facts.items() if f.get("path") and f["path"] not in
            ("direct", "direct-no-tunnel", "via-edge-router-on-A")}
 V = {k: v for k, v in V.items() if not (k[0] in relayed and k[1].startswith(("loss_", "burst_")))}
-order = ["baseline", "yip", "yip-sharded", "wireguard", "wireguard-go", "amneziawg", "tailscale",
+order = ["baseline", "yip", "yip-sharded", "yip-obf", "yip-quic", "yip-uring", "yip-xdp", "wireguard", "wireguard-go", "amneziawg", "tailscale",
          "netbird", "nebula", "zerotier", "n2n", "openziti", "netmaker", "openvpn"]
 label = {"baseline": "no tunnel (baseline)", "yip": "yip", "yip-sharded": "yip (4 shards)",
+         "yip-obf": "yip (obfuscated)", "yip-quic": "yip (QUIC transport)",
+         "yip-uring": "yip (io_uring)", "yip-xdp": "yip (AF_XDP, generic)",
          "wireguard": "WireGuard (kernel)", "wireguard-go": "wireguard-go", "amneziawg": "AmneziaWG",
          "tailscale": "Tailscale", "netbird": "NetBird", "nebula": "Nebula", "zerotier": "ZeroTier",
          "n2n": "n2n", "openziti": "OpenZiti", "netmaker": "Netmaker", "openvpn": "OpenVPN"}
@@ -131,7 +163,7 @@ if steps:
     loss_table("RTT p99 inside the tunnel (ms, replies only):", "loss_rtt_p99", "", rnd_p, rnd_show)
 if bursts:
     blen = bursts[0].split("burst=")[-1]
-    burst_show = lambda p: p.split(",")[0][len("avg="):-3] + f"% avg, bursts of {blen}"
+    burst_show = lambda p: p.split(";")[0][len("avg="):-3] + f"% avg, bursts of {blen}"
     L.append("\n### Under burst loss\n")
     L.append(f"netem's Gilbert-Elliott model (`loss gemodel`): packets are lost in runs, "
              f"{blen} packets long on average, at the average rate shown — closer to Wi-Fi, "
