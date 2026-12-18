@@ -3393,6 +3393,53 @@ fn test_trigger_rekey_and_crypto_status() {
     assert!(err_idle.contains("not established (state: Idle)"));
 }
 
+/// #521: `yipctl crypto` and `yipctl rekey` run on the data plane's clock
+/// (milliseconds since the loop started), not on wall-clock Unix time. On Unix
+/// time AGE read as ~55 years, and a manual rekey whose Init was lost was never
+/// resent nor abandoned, which also stopped scheduled rekeys for that peer.
+#[test]
+fn control_crypto_status_and_rekey_use_the_data_plane_clock() {
+    use crate::control::{ControlCmd, ControlResponse};
+    let peer_pub = [2u8; 32];
+    let peer_hex: String = peer_pub.iter().map(|b| format!("{b:02x}")).collect();
+    let (mut pm, _tag, _ep) = pm_with_established_peer([1u8; 32], peer_pub, 120_000);
+    let _ = pm.tick(5_000);
+
+    match pm.handle_control_cmd(ControlCmd::GetCryptoStatus { peer: None }) {
+        ControlResponse::CryptoStatus { sessions, .. } => {
+            assert_eq!(sessions[0].current_epoch_age_secs, Some(5));
+        }
+        other => panic!("expected CryptoStatus, got {other:?}"),
+    }
+
+    match pm.handle_control_cmd(ControlCmd::TriggerRekey {
+        peer: peer_hex.clone(),
+    }) {
+        ControlResponse::Ack { ok: true, .. } => {}
+        other => panic!("expected Ack, got {other:?}"),
+    }
+    let rekey_times = |pm: &PeerManager| match &pm.peers[0].state {
+        PeerSessionState::Established(epochs) => epochs
+            .rekey
+            .as_ref()
+            .map(|r| (r.started_ms, r.last_sent_ms)),
+        _ => None,
+    };
+    assert_eq!(rekey_times(&pm), Some((5_000, 5_000)));
+
+    // The Init is lost: one retry interval later it goes out again ...
+    let _ = pm.tick(5_000 + HANDSHAKE_RETRY_MS);
+    assert_eq!(
+        rekey_times(&pm),
+        Some((5_000, 5_000 + HANDSHAKE_RETRY_MS)),
+        "a lost rekey Init must be resent"
+    );
+    // ... and the round is abandoned after HANDSHAKE_TOTAL_MS, so the
+    // scheduled rekey can run again.
+    let _ = pm.tick(5_000 + HANDSHAKE_TOTAL_MS);
+    assert_eq!(rekey_times(&pm), None, "a stalled rekey must be abandoned");
+}
+
 #[test]
 fn test_peer_manager_xdp_status_and_mode() {
     let mut pm = testutil::test_peer_manager();
