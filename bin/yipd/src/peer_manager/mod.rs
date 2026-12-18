@@ -2938,12 +2938,13 @@ impl PeerManager {
             } else {
                 self.ctrl_routes_v6.insert(pk, v6);
             }
-            if self.membership.is_some() {
+            if let Some(m) = self.membership.as_ref() {
                 if let Some(cert) = peer
                     .cert_hex
                     .as_deref()
                     .and_then(|h| crate::ctrl_client::decode_hex(h).ok())
                     .and_then(|b| Cert::decode(&b))
+                    .filter(|c| m.verify_cert(c, &pk, now_secs()))
                 {
                     if let Some(cert_name) = cert.device_name() {
                         let first_issued = cert.first_issued().unwrap_or(cert.not_before);
@@ -5451,6 +5452,14 @@ impl PeerManager {
                 .collect();
             for i in stale {
                 self.drop_session(i, now_ms);
+            }
+            if self
+                .membership
+                .as_mut()
+                .expect("checked is_some above")
+                .sweep_expired(now_s)
+            {
+                self.rebuild_name_table();
             }
         }
 

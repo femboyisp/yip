@@ -649,7 +649,12 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
     let resolved_name = config
         .resolve_local_device_name(config.cert.as_ref(), &own_nid)
         .ok()
-        .or_else(|| config.device_name.clone());
+        .or_else(|| {
+            config
+                .cert
+                .as_ref()
+                .and_then(|c| c.device_name().map(str::to_owned))
+        });
     manager.set_naming_config(
         resolved_name,
         config
