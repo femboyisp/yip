@@ -64,6 +64,8 @@ struct Opts {
     hold: Duration,
     /// First pause between unacknowledged relay pulls (zero: none).
     untrusted_backoff: Duration,
+    /// The network map signer (default: `netmap_signing_key()`, no rotation).
+    netmap: Option<Arc<NetmapSigner>>,
 }
 
 impl Default for Opts {
@@ -74,6 +76,7 @@ impl Default for Opts {
             // Short: a relay with nothing assigned is held too (#456).
             hold: Duration::from_millis(500),
             untrusted_backoff: yip_ctrl::relay_hub::UNTRUSTED_BACKOFF_MIN,
+            netmap: None,
         }
     }
 }
@@ -86,6 +89,7 @@ async fn start_ctrl_with(db_path: &std::path::Path, opts: Opts) -> Ctrl {
         grace,
         hold,
         untrusted_backoff,
+        netmap,
     } = opts;
     let presence = Arc::new(PresenceHub::new());
     let hub = RelayHub::with_untrusted_backoff(
@@ -108,20 +112,21 @@ async fn start_ctrl_with(db_path: &std::path::Path, opts: Opts) -> Ctrl {
             rx.clone(),
         );
     }
-    let state = CtrlServerState {
-        enroll_limiter: Arc::new(yip_ctrl::http::EnrollLimiter::new(u32::MAX)),
-        trusted_proxies: Default::default(),
-        relay_key: relay_key.map(Arc::new),
-        netmap_key: Some(Arc::new(
-            NetmapSigner::new(netmap_signing_key(), None).unwrap(),
-        )),
-        relay_hub: store.relay_hub().clone(),
-        relay_nudge: nudge,
-        relay_poll_hold: hold,
-        relay_clock: Default::default(),
-        store,
-        admin_token: Arc::new(ADMIN_TOKEN.to_string()),
-    };
+    let state =
+        CtrlServerState {
+            enroll_limiter: Arc::new(yip_ctrl::http::EnrollLimiter::new(u32::MAX)),
+            trusted_proxies: Default::default(),
+            relay_key: relay_key.map(Arc::new),
+            netmap_key: Some(netmap.unwrap_or_else(|| {
+                Arc::new(NetmapSigner::new(netmap_signing_key(), None).unwrap())
+            })),
+            relay_hub: store.relay_hub().clone(),
+            relay_nudge: nudge,
+            relay_poll_hold: hold,
+            relay_clock: Default::default(),
+            store,
+            admin_token: Arc::new(ADMIN_TOKEN.to_string()),
+        };
     tokio::spawn(async move {
         let _ = serve_http(listener, state, rx).await;
     });
@@ -1147,6 +1152,52 @@ async fn a_node_without_a_stated_endpoint_is_reached_where_it_connected_from() {
         .expect("B learns A");
     assert_eq!(a.endpoint.as_deref(), Some("127.0.0.1:41010"));
     let _ = shutdown.send(true);
+}
+
+/// While a key rotation is served, each node that opens a stream is
+/// counted once, so the operator can see when the previous key can go
+/// (#478).
+#[tokio::test]
+async fn a_key_rotation_counts_the_nodes_that_opened_a_stream() {
+    let old = SigningKey::from_bytes(&[9; 32]);
+    let signer = Arc::new(NetmapSigner::new(netmap_signing_key(), Some(&old)).unwrap());
+    let c = start_ctrl_with(
+        std::path::Path::new(":memory:"),
+        Opts {
+            netmap: Some(signer.clone()),
+            ..Opts::default()
+        },
+    )
+    .await;
+    let (mesh_id, ticket) = mesh_and_ticket(c.addr, true).await;
+    let a = enroll_raw(c.addr, &ticket, 63, None, Some(41011)).await;
+    let b = enroll_raw(c.addr, &ticket, 64, None, Some(41012)).await;
+    signer.set_enrolled([
+        (mesh_id.clone(), a.node_id.clone()),
+        (mesh_id.clone(), b.node_id.clone()),
+    ]);
+    let sk_a = SigningKey::from_bytes(&[63; 32]);
+    let full = read_first_sync_delta(c.addr, &mesh_id, &a.node_id, &sk_a, 0, "n-rotation").await;
+    // With something to send, that goes first (the hand-over rides it).
+    assert!(full.full_snapshot && !full.keepalive, "{full:?}");
+    assert_eq!(full.upsert_peers.len(), 1, "{full:?}");
+    let summary = signer.rotation_summary().unwrap();
+    assert!(summary.contains("1 of 2"), "{summary}");
+    assert!(summary.contains(&b.node_id), "{summary}");
+    assert!(!summary.contains(&a.node_id), "{summary}");
+    assert_eq!(
+        signer.stream_opened(&mesh_id, &a.node_id),
+        None,
+        "already seen"
+    );
+    // A node already up to date has nothing new, yet gets the hand-over at
+    // once, on a keepalive.
+    let sk_b = SigningKey::from_bytes(&[64; 32]);
+    let ka = read_first_sync_delta(c.addr, &mesh_id, &b.node_id, &sk_b, full.rev, "n-b").await;
+    assert!(ka.keepalive && ka.rev == full.rev, "{ka:?}");
+    let summary = signer.rotation_summary().unwrap();
+    assert!(summary.contains("every enrolled node (2)"), "{summary}");
+    let _ = c.shutdown.send(true);
 }
 
 async fn sync_status(

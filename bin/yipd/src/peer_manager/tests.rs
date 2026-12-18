@@ -7614,7 +7614,7 @@ fn reload_with_controller_state(explicit_state: bool) {
             node_id: "n1".into(),
             local_public: hex(&local.public),
             local_private: None,
-            sign_private: hex(&sign.to_bytes()),
+            sign_private: hex(&sign.to_bytes()).into(),
             ipv4: None,
             ca_addr: Some(ca_addr.into()),
             ctrl_public: None,

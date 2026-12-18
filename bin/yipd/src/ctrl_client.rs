@@ -2722,7 +2722,7 @@ mod tests {
             node_id: "n".into(),
             local_public: String::new(),
             local_private: None,
-            sign_private: crate::config::hex_encode(&[3; 32]),
+            sign_private: crate::config::hex_encode(&[3; 32]).into(),
             ipv4: None,
             ca_addr: None,
             ctrl_public: Some(crate::config::hex_encode(key(1).verifying_key().as_bytes())),
@@ -2825,6 +2825,9 @@ mod tests {
             ]
         });
         assert_eq!(r.result, Ok(()));
+        // The hand-over counts on a keepalive: yip-ctrl sends one at once
+        // to a node with nothing new while rotating (#478).
+        assert_eq!(r.sync.trust.pin, Some(key(2).verifying_key()));
         assert!(r.sync.resync);
         assert!(r.delivered.is_empty(), "the frame after it is not read");
     }
