@@ -18,8 +18,13 @@
 )]
 
 use std::collections::HashMap;
+use std::fmt;
 use std::net::{Ipv6Addr, SocketAddr};
+use std::time::Instant;
 
+use yip_membership::names::{
+    fallback_device_name, validate_label, NameClaim, NameError, NameSource,
+};
 use yip_membership::record;
 use yip_membership::{node_addr, node_id, Cert, GossipMsg, NodeId, Record, RootSet};
 
@@ -80,6 +85,65 @@ const MAX_GOSSIP_DIGEST_ENTRIES: usize = 40;
 /// harmless to skip; only *we* are the source of truth for our own record.
 const INITIAL_SEQ: u64 = 0;
 
+/// Minimum monotonic interval (ms) between local [`Membership::rename`] calls.
+pub const RENAME_COOLDOWN_MS: u64 = 10_000;
+
+/// Baseline per-peer rate-limit interval (ms) for remote `seq` bumps.
+pub const PEER_SEQ_RATE_LIMIT_MS: u64 = 1_000;
+
+/// Burst capacity of the per-peer `seq`-bump token bucket so legitimate initial
+/// sync and endpoint updates never stall while continuous rename spam is dropped.
+const PEER_SEQ_BURST: u32 = 3;
+
+/// Token refill period (monotonic ms) for the per-peer `seq`-bump token bucket
+/// (1 token every 2 seconds).
+const PEER_SEQ_REFILL_MS: u64 = 2_000;
+
+/// Errors returned by [`Membership::rename`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameError {
+    /// This node's certificate has a CA-pinned `TAG_DEVICE_NAME` that cannot be
+    /// overridden locally.
+    CaPinned(String),
+    /// The requested device name failed DNS label validation.
+    InvalidName(NameError),
+    /// A rename was attempted before [`RENAME_COOLDOWN_MS`] elapsed since the
+    /// previous rename.
+    RateLimited { retry_after_ms: u64 },
+}
+
+impl fmt::Display for RenameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RenameError::CaPinned(pinned) => {
+                write!(
+                    f,
+                    "device name is CA-pinned to {pinned:?} and cannot be renamed locally"
+                )
+            }
+            RenameError::InvalidName(err) => write!(f, "invalid device name: {err}"),
+            RenameError::RateLimited { retry_after_ms } => {
+                write!(f, "rename rate-limited; retry after {retry_after_ms} ms")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RenameError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            RenameError::InvalidName(err) => Some(err),
+            RenameError::CaPinned(_) | RenameError::RateLimited { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PeerSeqBucket {
+    tokens: u32,
+    last_refill_ms: u64,
+}
+
 /// A resolved member: its data-plane public key and last-known reachable
 /// endpoints (from the directory, i.e. gossip — not necessarily live).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +183,15 @@ pub struct Membership {
     /// (#37 Task 4) can mint fresh, freshly-`seq`'d registration `Record`s
     /// on demand without re-deriving/re-plumbing the key from the caller.
     sign_priv: [u8; 32],
+    /// Local device name: CA-pinned name from `own_cert` when present, or the
+    /// self-asserted gossip hint embedded in `REC_TAG_DEVICE_NAME` when unpinned.
+    own_device_name: Option<String>,
+    /// Monotonic millisecond timestamp of the last successful `rename()`.
+    last_rename_ms: Option<u64>,
+    /// Per-peer token buckets throttling remote `seq` bumps.
+    peer_seq_buckets: HashMap<NodeId, PeerSeqBucket>,
+    /// Monotonic clock anchor used by `on_gossip` when no explicit `now_ms` is passed.
+    created_at: Instant,
     /// WALL-CLOCK-seconds timestamp is not stored here; only the MONOTONIC
     /// millisecond mark of the last digest we emitted, for `tick_digest`'s
     /// debounce.
@@ -142,6 +215,20 @@ fn build_signed_record(
     seq: u64,
     sign_priv: &[u8; 32],
 ) -> Record {
+    build_signed_record_with_name(cert, endpoints, seq, None, sign_priv)
+}
+
+/// Build and sign a `Record`, embedding `REC_TAG_DEVICE_NAME` (v2) only when
+/// `cert.device_name()` is `None` and `device_name` is `Some`. When the cert
+/// carries a CA-pinned name, `REC_TAG_DEVICE_NAME` is omitted so the record
+/// remains compact v1.
+fn build_signed_record_with_name(
+    cert: Cert,
+    endpoints: Vec<SocketAddr>,
+    seq: u64,
+    device_name: Option<&str>,
+    sign_priv: &[u8; 32],
+) -> Record {
     let nid = node_id(&cert.member_pubkey);
     let mut r = Record {
         node_id: nid,
@@ -151,6 +238,11 @@ fn build_signed_record(
         tags: Vec::new(),
         sig: [0u8; 64],
     };
+    if r.cert.device_name().is_none() {
+        if let Some(name) = device_name {
+            let _ = r.set_device_name(name);
+        }
+    }
     let body = record::record_signing_body(&r);
     r.sig = record::sign(&body, sign_priv);
     r
@@ -195,10 +287,50 @@ impl Membership {
         roots: RootSet,
         own_endpoints: Vec<SocketAddr>,
     ) -> Self {
+        let initial_name = own_cert.device_name().map(str::to_owned);
+        Self::with_device_name(
+            ca_pubkeys,
+            network_id,
+            own_cert,
+            own_sign_priv,
+            roots,
+            own_endpoints,
+            initial_name,
+        )
+    }
+
+    /// Construct a fresh directory with an optional initial local device name.
+    ///
+    /// If `own_cert.device_name()` is `Some`, the CA-pinned name is used and
+    /// `REC_TAG_DEVICE_NAME` is omitted from the own `Record` (compact v1).
+    /// Otherwise, if `own_device_name` is `Some` and validates as a DNS label,
+    /// it is embedded as `REC_TAG_DEVICE_NAME` (v2).
+    pub fn with_device_name(
+        ca_pubkeys: Vec<[u8; 32]>,
+        network_id: [u8; 16],
+        own_cert: Cert,
+        own_sign_priv: [u8; 32],
+        roots: RootSet,
+        own_endpoints: Vec<SocketAddr>,
+        own_device_name: Option<String>,
+    ) -> Self {
         let own_node_id = node_id(&own_cert.member_pubkey);
         let own_cert_stored = own_cert.clone();
         let own_endpoints_stored = own_endpoints.clone();
-        let own_record = build_signed_record(own_cert, own_endpoints, INITIAL_SEQ, &own_sign_priv);
+        let resolved_name = if let Some(pinned) = own_cert.device_name() {
+            Some(pinned.to_owned())
+        } else {
+            own_device_name
+                .as_deref()
+                .and_then(|n| validate_label(n).ok())
+        };
+        let own_record = build_signed_record_with_name(
+            own_cert,
+            own_endpoints,
+            INITIAL_SEQ,
+            resolved_name.as_deref(),
+            &own_sign_priv,
+        );
 
         let mut m = Membership {
             directory: HashMap::new(),
@@ -210,6 +342,10 @@ impl Membership {
             own_cert: own_cert_stored,
             own_endpoints: own_endpoints_stored,
             sign_priv: own_sign_priv,
+            own_device_name: resolved_name,
+            last_rename_ms: None,
+            peer_seq_buckets: HashMap::new(),
+            created_at: Instant::now(),
             last_digest_ms: None,
             digest_ms: GOSSIP_INTERVAL_MS,
         };
@@ -251,20 +387,101 @@ impl Membership {
     /// Updates this node's own certificate, generates a new signed `Record` with incremented `seq`,
     /// and inserts it into the local directory.
     pub fn update_own_cert(&mut self, new_cert: Cert) -> Record {
+        if let Some(pinned) = new_cert.device_name() {
+            self.own_device_name = Some(pinned.to_owned());
+        }
         self.own_cert = new_cert.clone();
         let next_seq = self
             .directory
             .get(&self.own_node_id)
             .map(|r| r.seq.saturating_add(1))
             .unwrap_or(INITIAL_SEQ);
-        let rec = build_signed_record(
+        let rec = build_signed_record_with_name(
             new_cert,
             self.own_endpoints.clone(),
             next_seq,
+            self.own_device_name.as_deref(),
             &self.sign_priv,
         );
         self.insert_record(rec.clone());
         rec
+    }
+
+    /// Return this node's effective device name (CA-pinned cert name if present,
+    /// otherwise the self-asserted gossip name).
+    pub fn own_device_name(&self) -> Option<&str> {
+        self.own_cert
+            .device_name()
+            .or(self.own_device_name.as_deref())
+    }
+
+    /// Rename this node's self-asserted gossip device name, subject to CA-pin
+    /// enforcement, DNS label validation, and [`RENAME_COOLDOWN_MS`].
+    ///
+    /// On success, increments this node's `seq`, re-signs its v2 `Record` with
+    /// `REC_TAG_DEVICE_NAME`, updates the local directory, and returns the
+    /// normalized name along with a `GossipMsg::Records` ready to broadcast.
+    pub fn rename(
+        &mut self,
+        new_name: &str,
+        now_ms: u64,
+    ) -> Result<(String, GossipMsg), RenameError> {
+        if let Some(pinned) = self.own_cert.device_name() {
+            return Err(RenameError::CaPinned(pinned.to_owned()));
+        }
+        let validated = validate_label(new_name).map_err(RenameError::InvalidName)?;
+        if let Some(last) = self.last_rename_ms {
+            let elapsed = now_ms.saturating_sub(last);
+            if elapsed < RENAME_COOLDOWN_MS {
+                return Err(RenameError::RateLimited {
+                    retry_after_ms: RENAME_COOLDOWN_MS - elapsed,
+                });
+            }
+        }
+        let next_seq = self
+            .directory
+            .get(&self.own_node_id)
+            .map(|r| r.seq.saturating_add(1))
+            .unwrap_or(INITIAL_SEQ.saturating_add(1));
+        let own_record = build_signed_record_with_name(
+            self.own_cert.clone(),
+            self.own_endpoints.clone(),
+            next_seq,
+            Some(&validated),
+            &self.sign_priv,
+        );
+        self.own_device_name = Some(validated.clone());
+        self.last_rename_ms = Some(now_ms);
+        self.insert_record(own_record.clone());
+        Ok((validated, GossipMsg::Records(vec![own_record])))
+    }
+
+    /// Convert all verified records currently in the directory into
+    /// [`NameClaim`]s for deterministic [`yip_membership::NameTable`] resolution.
+    pub fn name_claims(&self) -> Vec<NameClaim> {
+        self.directory
+            .values()
+            .map(|rec| {
+                let (base_name, is_ca_pinned, source) = match rec.effective_device_name() {
+                    Some((name, true)) => (name.to_owned(), true, NameSource::CaPinned),
+                    Some((name, false)) => (name.to_owned(), false, NameSource::GossipHint),
+                    None => (
+                        fallback_device_name(&rec.node_id),
+                        false,
+                        NameSource::Fallback,
+                    ),
+                };
+                NameClaim {
+                    node_id: rec.node_id,
+                    base_name,
+                    is_ca_pinned,
+                    first_issued_at: rec.cert.first_issued().unwrap_or(rec.cert.not_before),
+                    source,
+                    ipv6: node_addr(&rec.cert.member_pubkey),
+                    ipv4: rec.cert.node_ipv4().map(|(ip, _)| ip),
+                }
+            })
+            .collect()
     }
 
     /// Mint a fresh, self-signed registration `Record` at `seq` (the
@@ -272,10 +489,11 @@ impl Membership {
     /// same cert, same endpoints, monotonic `seq` — so the registration and
     /// the gossip directory entry are the same signed object (#37).
     pub fn sign_registration(&self, seq: u64) -> Record {
-        build_signed_record(
+        build_signed_record_with_name(
             self.own_cert.clone(),
             self.own_endpoints.clone(),
             seq,
+            self.own_device_name.as_deref(),
             &self.sign_priv,
         )
     }
@@ -286,6 +504,7 @@ impl Membership {
         RegistrationSigner {
             own_cert: self.own_cert.clone(),
             own_endpoints: self.own_endpoints.clone(),
+            own_device_name: self.own_device_name.clone(),
             sign_priv: self.sign_priv,
         }
     }
@@ -296,15 +515,17 @@ impl Membership {
 pub struct RegistrationSigner {
     own_cert: Cert,
     own_endpoints: Vec<SocketAddr>,
+    own_device_name: Option<String>,
     sign_priv: [u8; 32],
 }
 
 impl RegistrationSigner {
     pub fn sign(&self, seq: u64) -> Record {
-        build_signed_record(
+        build_signed_record_with_name(
             self.own_cert.clone(),
             self.own_endpoints.clone(),
             seq,
+            self.own_device_name.as_deref(),
             &self.sign_priv,
         )
     }
@@ -387,8 +608,30 @@ impl Membership {
         changed
     }
 
+    /// Like [`ingest_record`](Self::ingest_record), but applies a per-peer
+    /// token bucket (burst 3, refill 1 per 2s monotonic `now_ms`) to `seq`
+    /// bumps on already-known remote peers so rapid rename-spam loops are
+    /// dropped while initial discovery and short bursts succeed.
+    pub fn ingest_record_rate_limited(&mut self, rec: Record, now: u64, now_ms: u64) -> bool {
+        let mut changed = self.sweep_expired(now);
+
+        if self.verify_record(&rec, now) {
+            let is_remote_bump = rec.node_id != self.own_node_id
+                && self
+                    .directory
+                    .get(&rec.node_id)
+                    .is_some_and(|existing| rec.seq > existing.seq);
+            if is_remote_bump && !self.allow_peer_seq_bump(rec.node_id, now_ms) {
+                return changed;
+            }
+            changed |= self.insert_if_newer(rec);
+        }
+
+        changed
+    }
+
     /// Anti-entropy step. `now` is WALL-CLOCK seconds (forwarded to
-    /// `ingest_record` when processing `Records`; unused otherwise).
+    /// `ingest_record_rate_limited` when processing `Records`; unused otherwise).
     ///
     /// - `Digest`: reply with a `PullRequest` for every `node_id` we lack or
     ///   hold at a lower-or-equal `seq` than advertised.
@@ -396,9 +639,16 @@ impl Membership {
     ///   requested ids (silently skipping ones we don't have), split across
     ///   messages of at most `MAX_GOSSIP_RECORDS_LEN` bytes so each fits a
     ///   datagram.
-    /// - `Records`: `ingest_record` each (invalid ones are dropped, not
-    ///   poisoned); no reply.
+    /// - `Records`: `ingest_record_rate_limited` each (invalid or spam-throttled
+    ///   ones are dropped, not poisoned); no reply.
     pub fn on_gossip(&mut self, msg: GossipMsg, now: u64) -> Vec<GossipMsg> {
+        let now_ms = self.monotonic_ms();
+        self.on_gossip_at(msg, now, now_ms)
+    }
+
+    /// Deterministic-clock variant of [`on_gossip`](Self::on_gossip) taking an
+    /// explicit monotonic `now_ms` for the per-peer `seq`-bump rate limiter.
+    pub fn on_gossip_at(&mut self, msg: GossipMsg, now: u64, now_ms: u64) -> Vec<GossipMsg> {
         match msg {
             GossipMsg::Digest(entries) => {
                 let want: Vec<NodeId> = entries
@@ -423,7 +673,7 @@ impl Membership {
             }
             GossipMsg::Records(recs) => {
                 for r in recs {
-                    let _ = self.ingest_record(r, now);
+                    let _ = self.ingest_record_rate_limited(r, now, now_ms);
                 }
                 Vec::new()
             }
@@ -508,6 +758,37 @@ impl Membership {
 
     // ── internal helpers ───────────────────────────────────────────────
 
+    fn monotonic_ms(&self) -> u64 {
+        u64::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Check and consume one token from the per-peer `seq`-bump bucket.
+    /// Allows a burst of [`PEER_SEQ_BURST`] updates, refilling 1 token every
+    /// [`PEER_SEQ_REFILL_MS`] monotonic milliseconds.
+    fn allow_peer_seq_bump(&mut self, nid: NodeId, now_ms: u64) -> bool {
+        let bucket = self.peer_seq_buckets.entry(nid).or_insert(PeerSeqBucket {
+            tokens: PEER_SEQ_BURST,
+            last_refill_ms: now_ms,
+        });
+        let elapsed = now_ms.saturating_sub(bucket.last_refill_ms);
+        let refill = u32::try_from(elapsed / PEER_SEQ_REFILL_MS).unwrap_or(u32::MAX);
+        if refill > 0 {
+            bucket.tokens = bucket.tokens.saturating_add(refill).min(PEER_SEQ_BURST);
+            if bucket.tokens == PEER_SEQ_BURST {
+                bucket.last_refill_ms = now_ms;
+            } else {
+                bucket.last_refill_ms = bucket
+                    .last_refill_ms
+                    .saturating_add(u64::from(refill) * PEER_SEQ_REFILL_MS);
+            }
+        }
+        if bucket.tokens == 0 {
+            return false;
+        }
+        bucket.tokens -= 1;
+        true
+    }
+
     /// Unconditionally (re-)insert `rec` into both indices.
     fn insert_record(&mut self, rec: Record) {
         let addr = node_addr(&rec.cert.member_pubkey);
@@ -532,6 +813,7 @@ impl Membership {
         if let Some(rec) = self.directory.remove(nid) {
             let addr = node_addr(&rec.cert.member_pubkey);
             self.by_addr.remove(&addr);
+            self.peer_seq_buckets.remove(nid);
             true
         } else {
             false
@@ -1321,5 +1603,250 @@ mod tests {
             debounced.is_empty(),
             "a too-soon re-tick must yield an empty Vec"
         );
+    }
+
+    // ── Device naming & rate-limited rename (#383) ────────────────────────
+
+    fn make_cert_with_tags(
+        ca: &SigningKey,
+        member_pubkey: [u8; 32],
+        member_sign_pub: [u8; 32],
+        net: [u8; 16],
+        nb: u64,
+        na: u64,
+        configure: impl FnOnce(&mut Cert),
+    ) -> Cert {
+        let mut c = Cert {
+            version: 1,
+            member_pubkey,
+            member_sign_pubkey: member_sign_pub,
+            network_id: net,
+            not_before: nb,
+            not_after: na,
+            tags: vec![],
+            ca_sig: [0u8; 64],
+        };
+        configure(&mut c);
+        c.ca_sig = ca.sign(&cert_signing_body(&c)).to_bytes();
+        c
+    }
+
+    #[test]
+    fn rename_bumps_seq_resigns_v2_and_enforces_cooldown() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let (mut m, own_nid) = fresh_membership(&ca, net, 10);
+        assert_eq!(m.own_device_name(), None);
+
+        // Invalid and reserved names are rejected without consuming cooldown.
+        assert_eq!(
+            m.rename("bad_name", 1_000),
+            Err(RenameError::InvalidName(NameError::InvalidChar))
+        );
+        assert_eq!(
+            m.rename("wpad", 1_000),
+            Err(RenameError::InvalidName(NameError::ReservedLabel))
+        );
+
+        // First rename succeeds: seq 0 -> 1, v2 record with REC_TAG_DEVICE_NAME.
+        let (name, msg) = m.rename("Laptop", 1_000).expect("first rename succeeds");
+        assert_eq!(name, "laptop");
+        assert_eq!(m.own_device_name(), Some("laptop"));
+
+        let GossipMsg::Records(recs) = msg else {
+            panic!("expected GossipMsg::Records");
+        };
+        assert_eq!(recs.len(), 1);
+        let rec = &recs[0];
+        assert_eq!(rec.seq, INITIAL_SEQ + 1);
+        assert_eq!(rec.device_name(), Some("laptop"));
+        assert!(!rec.tags.is_empty(), "unpinned renamed record must be v2");
+        assert!(m.verify_record(rec, 500));
+
+        // name_claims() reflects the updated GossipHint.
+        let claims = m.name_claims();
+        let own_claim = claims.iter().find(|c| c.node_id == own_nid).unwrap();
+        assert_eq!(own_claim.base_name, "laptop");
+        assert_eq!(own_claim.source, NameSource::GossipHint);
+        assert!(!own_claim.is_ca_pinned);
+
+        // Second rename within 10s is rate-limited.
+        assert_eq!(
+            m.rename("desktop", 5_000),
+            Err(RenameError::RateLimited {
+                retry_after_ms: 6_000
+            })
+        );
+        assert_eq!(m.own_device_name(), Some("laptop"));
+
+        // After 10s cooldown, rename succeeds and bumps seq -> 2.
+        let (name2, msg2) = m
+            .rename("desktop", 1_000 + RENAME_COOLDOWN_MS)
+            .expect("rename after cooldown succeeds");
+        assert_eq!(name2, "desktop");
+        assert_eq!(m.own_device_name(), Some("desktop"));
+        let GossipMsg::Records(recs2) = msg2 else {
+            panic!("expected GossipMsg::Records");
+        };
+        assert_eq!(recs2[0].seq, INITIAL_SEQ + 2);
+        assert_eq!(recs2[0].device_name(), Some("desktop"));
+        assert!(m.verify_record(&recs2[0], 500));
+    }
+
+    #[test]
+    fn ca_pinned_own_record_stays_v1_and_refuses_rename() {
+        let ca = ca_key(1);
+        let ca_pub = ca.verifying_key().to_bytes();
+        let net = [7u8; 16];
+        let own_pk = [10u8; 32];
+        let own_sign_key = SigningKey::from_bytes(&[11u8; 32]);
+        let own_sign_pub = own_sign_key.verifying_key().to_bytes();
+
+        let pinned_cert =
+            make_cert_with_tags(&ca, own_pk, own_sign_pub, net, 100, 1_000_000, |c| {
+                c.set_device_name("gateway").unwrap();
+            });
+
+        let mut m = Membership::with_device_name(
+            vec![ca_pub],
+            net,
+            pinned_cert,
+            own_sign_key.to_bytes(),
+            empty_roots(),
+            vec!["10.0.0.1:51820".parse().unwrap()],
+            Some("gateway".to_owned()),
+        );
+
+        assert_eq!(m.own_device_name(), Some("gateway"));
+        let own_rec = m.record_for(&own_pk).expect("own record present");
+        assert!(
+            own_rec.tags.is_empty(),
+            "CA-pinned own record must omit REC_TAG_DEVICE_NAME and stay compact v1"
+        );
+        assert_eq!(own_rec.effective_device_name(), Some(("gateway", true)));
+
+        // Registration record also stays compact v1.
+        let reg = m.sign_registration(1);
+        assert!(reg.tags.is_empty());
+
+        // Local rename is refused.
+        assert_eq!(
+            m.rename("other", 100_000),
+            Err(RenameError::CaPinned("gateway".to_owned()))
+        );
+    }
+
+    #[test]
+    fn name_claims_covers_ca_pinned_gossip_hint_and_fallback_with_first_issued() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        // Own node: unnamed -> Fallback.
+        let (mut m, own_nid) = fresh_membership(&ca, net, 10);
+
+        // Peer A: CA-pinned with TAG_FIRST_ISSUED and TAG_NODE_IPV4.
+        let pk_a = [20u8; 32];
+        let sk_a = SigningKey::from_bytes(&[21u8; 32]);
+        let cert_a = make_cert_with_tags(
+            &ca,
+            pk_a,
+            sk_a.verifying_key().to_bytes(),
+            net,
+            500,
+            1_000_000,
+            |c| {
+                c.set_device_name("pinned-a").unwrap();
+                c.set_first_issued(123);
+                c.set_node_ipv4(std::net::Ipv4Addr::new(10, 99, 0, 2), 24);
+            },
+        );
+        let rec_a = build_signed_record(cert_a, vec![], 1, &sk_a.to_bytes());
+        assert!(m.ingest_record(rec_a, 600));
+
+        // Peer B: unpinned, self-asserted GossipHint, no TAG_FIRST_ISSUED (uses not_before).
+        let pk_b = [30u8; 32];
+        let sk_b = SigningKey::from_bytes(&[31u8; 32]);
+        let cert_b = make_cert(
+            &ca,
+            pk_b,
+            sk_b.verifying_key().to_bytes(),
+            net,
+            450,
+            1_000_000,
+        );
+        let rec_b =
+            build_signed_record_with_name(cert_b, vec![], 1, Some("hint-b"), &sk_b.to_bytes());
+        assert!(m.ingest_record(rec_b, 600));
+
+        let claims = m.name_claims();
+        assert_eq!(claims.len(), 3);
+
+        let own_claim = claims.iter().find(|c| c.node_id == own_nid).unwrap();
+        assert_eq!(own_claim.base_name, fallback_device_name(&own_nid));
+        assert_eq!(own_claim.source, NameSource::Fallback);
+        assert!(!own_claim.is_ca_pinned);
+        assert_eq!(own_claim.first_issued_at, 0);
+
+        let claim_a = claims.iter().find(|c| c.node_id == node_id(&pk_a)).unwrap();
+        assert_eq!(claim_a.base_name, "pinned-a");
+        assert_eq!(claim_a.source, NameSource::CaPinned);
+        assert!(claim_a.is_ca_pinned);
+        assert_eq!(claim_a.first_issued_at, 123);
+        assert_eq!(claim_a.ipv6, node_addr(&pk_a));
+        assert_eq!(claim_a.ipv4, Some(std::net::Ipv4Addr::new(10, 99, 0, 2)));
+
+        let claim_b = claims.iter().find(|c| c.node_id == node_id(&pk_b)).unwrap();
+        assert_eq!(claim_b.base_name, "hint-b");
+        assert_eq!(claim_b.source, NameSource::GossipHint);
+        assert!(!claim_b.is_ca_pinned);
+        assert_eq!(claim_b.first_issued_at, 450);
+        assert_eq!(claim_b.ipv6, node_addr(&pk_b));
+        assert_eq!(claim_b.ipv4, None);
+    }
+
+    #[test]
+    fn peer_seq_rate_limiter_allows_burst_drops_spam_and_refills() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let (mut m, _own_nid) = fresh_membership(&ca, net, 10);
+
+        let pk = [40u8; 32];
+        let sk = SigningKey::from_bytes(&[41u8; 32]);
+        let cert = make_cert(&ca, pk, sk.verifying_key().to_bytes(), net, 0, 1_000_000);
+
+        // Initial discovery (unknown peer) is accepted without consuming burst tokens.
+        let r0 = build_signed_record_with_name(cert.clone(), vec![], 1, Some("n0"), &sk.to_bytes());
+        assert!(m.ingest_record_rate_limited(r0, 500, 1_000));
+
+        // Burst of 3 immediate seq bumps succeeds.
+        for seq in 2..=4 {
+            let name = format!("n{seq}");
+            let r = build_signed_record_with_name(
+                cert.clone(),
+                vec![],
+                seq,
+                Some(&name),
+                &sk.to_bytes(),
+            );
+            assert!(
+                m.ingest_record_rate_limited(r, 500, 1_000),
+                "burst bump seq={seq} should be accepted"
+            );
+        }
+        assert_eq!(m.record_for(&pk).unwrap().seq, 4);
+
+        // 4th immediate bump is throttled (dropped).
+        let r5 = build_signed_record_with_name(cert.clone(), vec![], 5, Some("n5"), &sk.to_bytes());
+        assert!(!m.ingest_record_rate_limited(r5.clone(), 500, 1_500));
+        assert_eq!(m.record_for(&pk).unwrap().seq, 4);
+
+        // After 2_000 ms, 1 token refills and seq=5 is accepted via on_gossip_at.
+        let _ = m.on_gossip_at(GossipMsg::Records(vec![r5]), 500, 3_000);
+        assert_eq!(m.record_for(&pk).unwrap().seq, 5);
+        assert_eq!(m.record_for(&pk).unwrap().device_name(), Some("n5"));
+
+        // Immediate next bump is throttled again.
+        let r6 = build_signed_record_with_name(cert, vec![], 6, Some("n6"), &sk.to_bytes());
+        assert!(!m.ingest_record_rate_limited(r6, 500, 3_500));
+        assert_eq!(m.record_for(&pk).unwrap().seq, 5);
     }
 }
