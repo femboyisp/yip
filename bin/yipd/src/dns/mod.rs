@@ -378,6 +378,7 @@ impl DnsHandle {
                 mgr.restore();
             }
             self.set_os_backend(os::OsDnsBackend::None.as_str());
+            self.replace_fallback_upstreams(Vec::new());
             return;
         }
 
@@ -388,6 +389,7 @@ impl DnsHandle {
                 dns_mode.as_str()
             );
             self.set_os_backend(os::OsDnsBackend::None.as_str());
+            self.replace_fallback_upstreams(Vec::new());
             return;
         };
 
@@ -400,8 +402,10 @@ impl DnsHandle {
         };
 
         self.set_os_backend(result.backend.as_str());
-        if result.active && !result.fallback_upstreams.is_empty() {
+        if result.active {
             self.replace_fallback_upstreams(result.fallback_upstreams);
+        } else {
+            self.replace_fallback_upstreams(Vec::new());
         }
 
         if result.active && result.backend == os::OsDnsBackend::ResolvConf {
@@ -412,11 +416,10 @@ impl DnsHandle {
     }
 
     fn replace_fallback_upstreams(&self, upstreams: Vec<SocketAddr>) {
-        let current = self.snapshot();
-        let mut updated = (*current).clone();
-        updated.fallback_upstreams = upstreams;
-        let sanitized = sanitize_snapshot(updated, &self.loop_prevented);
         if let Ok(mut guard) = self.snapshot.write() {
+            let mut updated = (**guard).clone();
+            updated.fallback_upstreams = upstreams;
+            let sanitized = sanitize_snapshot(updated, &self.loop_prevented);
             *guard = Arc::new(sanitized);
         }
     }
@@ -469,14 +472,10 @@ impl DnsHandle {
                         .and_then(|mut mgr| mgr.check_and_handle_external_overwrite());
 
                     if let Some(new_upstreams) = refreshed {
-                        let current = snapshot
-                            .read()
-                            .map(|g| Arc::clone(&g))
-                            .unwrap_or_else(|p| Arc::clone(&p.into_inner()));
-                        let mut updated = (*current).clone();
-                        updated.fallback_upstreams = new_upstreams;
-                        let sanitized = sanitize_snapshot(updated, &loop_prevented);
                         if let Ok(mut guard) = snapshot.write() {
+                            let mut updated = (**guard).clone();
+                            updated.fallback_upstreams = new_upstreams;
+                            let sanitized = sanitize_snapshot(updated, &loop_prevented);
                             *guard = Arc::new(sanitized);
                         }
                     }
