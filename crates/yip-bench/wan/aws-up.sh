@@ -277,12 +277,12 @@ else
         --public-key-material "fileb://$KEY_FILE.pub" \
         --tag-specifications "ResourceType=key-pair,Tags=[{Key=Name,Value=$TAG},{Key=Project,Value=yip-wan-bench}]" >/dev/null
 
-    log "importing keypair $KEY_NAME to $REGION_B..."
+    [[ "$REGION_A" == "$REGION_B" ]] || { log "importing keypair $KEY_NAME to $REGION_B..."
     aws ec2 import-key-pair \
         --region "$REGION_B" \
         --key-name "$KEY_NAME" \
         --public-key-material "fileb://$KEY_FILE.pub" \
-        --tag-specifications "ResourceType=key-pair,Tags=[{Key=Name,Value=$TAG},{Key=Project,Value=yip-wan-bench}]" >/dev/null
+        --tag-specifications "ResourceType=key-pair,Tags=[{Key=Name,Value=$TAG},{Key=Project,Value=yip-wan-bench}]" >/dev/null; }
     write_session
 
     # Create security groups
@@ -303,6 +303,9 @@ else
         --port 22 \
         --cidr "$RUNNER_CIDR" >/dev/null
 
+    if [[ "$REGION_A" == "$REGION_B" ]]; then
+        SG_B="$SG_A"   # one region: both hosts share the group
+    else
     log "creating security group $SG_NAME in $REGION_B..."
     SG_B=$(aws ec2 create-security-group \
         --region "$REGION_B" \
@@ -319,6 +322,7 @@ else
         --protocol tcp \
         --port 22 \
         --cidr "$RUNNER_CIDR" >/dev/null
+    fi
 
     # Cloud-init user data ensuring root ssh key is authorized
     pubkey_content="$(cat "$KEY_FILE.pub")"
@@ -353,13 +357,20 @@ EOF
         --query 'Instances[0].InstanceId' --output text)
     write_session
 
+    PLACEMENT_B=()
+    if [[ "$REGION_A" == "$REGION_B" ]]; then
+        # One region (the multi-core scale run): put B in A's availability zone.
+        AZ_A="$(aws ec2 describe-instances --region "$REGION_A" --instance-ids "$INST_A" \
+            --query 'Reservations[0].Instances[0].Placement.AvailabilityZone' --output text)"
+        PLACEMENT_B=(--placement "AvailabilityZone=$AZ_A")
+    fi
     log "launching instance in $REGION_B ($INSTANCE_TYPE, $AMI_B)..."
     INST_B=$(aws ec2 run-instances \
         --region "$REGION_B" \
         --image-id "$AMI_B" \
         --instance-type "$INSTANCE_TYPE" \
         --key-name "$KEY_NAME" \
-        --security-group-ids "$SG_B" \
+        --security-group-ids "$SG_B" "${PLACEMENT_B[@]}" \
         --block-device-mappings "DeviceName=/dev/sda1,Ebs={VolumeSize=40,VolumeType=gp3,DeleteOnTermination=true}" \
         --user-data "file://$USER_DATA_FILE" \
         --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$TAG},{Key=Project,Value=yip-wan-bench},{Key=Role,Value=host-b}]" \

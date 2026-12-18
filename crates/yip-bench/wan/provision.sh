@@ -31,9 +31,42 @@ fi
 REMOTE
 }
 
+# Long steps run as detached systemd units on the host, so a dropped SSH
+# session (package upgrades restarting services) cannot kill them. The script's
+# exit code lands in /root/<unit>.rc; we poll for it, tolerating SSH failures.
+remote_job() { # <host-fn> <unit> <timeout-s>; script on stdin
+    local h="$1" unit="$2" limit="$3" rc="" t0=$SECONDS
+    "$h" "cat > /root/$unit.sh && rm -f /root/$unit.rc && systemctl reset-failed $unit 2>/dev/null; \
+          systemd-run --unit=$unit --collect bash -c 'bash /root/$unit.sh > /root/$unit.log 2>&1; echo \$? > /root/$unit.rc' >/dev/null" \
+        || { warn "$unit: could not start"; return 1; }
+    while (( SECONDS - t0 < limit )); do
+        sleep 10
+        rc="$("$h" "cat /root/$unit.rc 2>/dev/null" 2>/dev/null)" || continue
+        [[ -n "$rc" ]] && break
+    done
+    "$h" "tail -n 5 /root/$unit.log" >&2 2>/dev/null || true
+    [[ "$rc" == 0 ]]
+}
+
+# Quiet the host before installing: let cloud-init finish, stop background
+# apt runs, and keep needrestart from restarting services (sshd included).
+prep_host() { # <host-fn>
+    "$1" "cloud-init status --wait >/dev/null 2>&1; \
+          systemctl stop unattended-upgrades apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service 2>/dev/null; \
+          systemctl mask unattended-upgrades apt-daily.service apt-daily-upgrade.service >/dev/null 2>&1; \
+          mkdir -p /etc/needrestart/conf.d && echo '\$nrconf{restart} = \"l\";' > /etc/needrestart/conf.d/99-yipbench.conf; \
+          while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do sleep 2; done; true"
+}
+
 install_contenders() { # <host-fn>
-    "$1" "cd /root/yipbench-src && env PATH=/usr/local/go/bin:\$PATH ./crates/yip-bench/setup-contenders.sh --all >/root/setup-contenders.log 2>&1; \
-          systemctl disable --now zerotier-one >/dev/null 2>&1; ./crates/yip-bench/setup-contenders.sh --check"
+    remote_job "$1" yb-contenders 2400 <<'REMOTE'
+cd /root/yipbench-src
+export PATH=/usr/local/go/bin:$PATH
+./crates/yip-bench/setup-contenders.sh --all > /root/setup-contenders.log 2>&1
+systemctl disable --now zerotier-one >/dev/null 2>&1
+./crates/yip-bench/setup-contenders.sh --check
+REMOTE
+    "$1" "cat /root/yb-contenders.log"
 }
 
 ship_source() { # <host-fn>: the exact commit under test, as a tarball
@@ -42,14 +75,14 @@ ship_source() { # <host-fn>: the exact commit under test, as a tarball
 
 build_yipd() {
     log "building yipd on host A (commit $(cd "$REPO_ROOT" && git rev-parse --short HEAD))"
-    A "bash -s" <<'REMOTE'
+    remote_job A yb-build 2400 <<'REMOTE' || return 1
 set -e
 if ! command -v cargo >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
-    curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable >/dev/null 2>&1
+    curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
 fi
 . "$HOME/.cargo/env"
 cd /root/yipbench-src
-cargo build --release -p yipd 2>&1 | tail -3
+cargo build --release -p yipd
 install -m 755 target/release/yipd /usr/local/bin/yipd
 REMOTE
     A "cat /usr/local/bin/yipd" | B "cat > /usr/local/bin/yipd.new && chmod 755 /usr/local/bin/yipd.new && mv -f /usr/local/bin/yipd.new /usr/local/bin/yipd"
@@ -85,6 +118,8 @@ record_host_facts() {
 }
 
 main() {
+    log "waiting for cloud-init and quieting background apt on both hosts"
+    prep_host A & prep_host B & wait
     log "shipping source to both hosts"
     ship_source A & ship_source B & wait
     log "installing base packages and Go on both hosts"
