@@ -170,6 +170,13 @@ delete_security_group() {
 delete_security_group "$REGION_A" "$SG_A"
 delete_security_group "$REGION_B" "$SG_B"
 
+# ── delete placement group (single-region runs) ─────────────────────────────
+PG_NAME="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("placement_group",""))' "$SESSION_FILE" 2>/dev/null || true)"
+if [[ -n "$PG_NAME" && -n "$REGION_A" ]]; then
+    log "deleting placement group $PG_NAME in $REGION_A..."
+    aws ec2 delete-placement-group --region "$REGION_A" --group-name "$PG_NAME" >/dev/null 2>&1 || warn "could not delete placement group $PG_NAME"
+fi
+
 # ── delete keypairs ─────────────────────────────────────────────────────────
 if [[ -n "$KEY_NAME" ]]; then
     if [[ -n "$REGION_A" ]]; then

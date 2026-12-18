@@ -12,6 +12,10 @@
 SUITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 . "$SUITE_DIR/lib.sh"
+# Inside the placement group, over private IPs: the public-IP path goes through
+# the internet gateway and is capped well below the NIC.
+: "${HOST_A_PRIV:?single-region pair from aws-up.sh needed (HOST_A_PRIV in wan.env)}" "${HOST_B_PRIV:?}"
+export EP_A="$HOST_A_PRIV" EP_B="$HOST_B_PRIV"
 # shellcheck source=contenders.sh
 . "$SUITE_DIR/contenders.sh"
 
@@ -31,8 +35,8 @@ row() { # io shards metric value
     printf '%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$PAIR" "$INSTANCE" "$COMMIT" "$1" "$2" "$STREAMS" "$3" "$4" >> "$OUT"
 }
 
-EG_A="$(A "ip route get $HOST_B | grep -oE 'dev [a-z0-9]+' | awk '{print \$2}'")"
-EG_B="$(B "ip route get $HOST_A | grep -oE 'dev [a-z0-9]+' | awk '{print \$2}'")"
+EG_A="$(A "ip route get $EP_B | grep -oE 'dev [a-z0-9]+' | awk '{print \$2}'")"
+EG_B="$(B "ip route get $EP_A | grep -oE 'dev [a-z0-9]+' | awk '{print \$2}'")"
 B "systemctl stop yipbench-iperf 2>/dev/null; systemd-run --unit=yipbench-iperf --collect iperf3 -s -p 5201 >/dev/null"
 trap 'down_yip; down_wireguard; Bq "systemctl stop yipbench-iperf"' EXIT
 
@@ -48,28 +52,31 @@ gbps() { # dst -> Gbit/s received, best of 2
 
 driver_conf() { # driver -> extra config lines for host A/B (egress iface differs)
     case "$1" in
-        recvmmsg) echo "" ;;
-        io_uring) echo "driver=io_uring" ;;
-        af_xdp)   echo "driver=af_xdp" ;;
+        recvmmsg) echo "driver=epoll" ;;
+        io_uring) echo "driver=uring" ;;
+        af_xdp)   echo "driver=xdp" ;;
     esac
 }
 
 log "references: bare path and kernel WireGuard, $STREAMS streams"
-row baseline 0 gbit_s "$(gbps "$HOST_B")"
+row baseline 0 gbit_s "$(gbps "$EP_B")"
 if up_wireguard; then row wireguard 0 gbit_s "$(gbps "$WG_B")"; fi
 down_wireguard
 
 for drv in "${DRIVERS[@]}"; do
     for n in "${SHARD_STEPS[@]}"; do
+        # pipeline=off: with one peer and shards=1 yipd would otherwise pick the
+        # threaded pipeline, so 1 -> 2 shards would also change the data plane.
         extra="shards=$n
+pipeline=off
 $(driver_conf "$drv")"
         [[ "$drv" == af_xdp ]] && extra="$extra
 xdp_ifname=__EG__"
         # af_xdp needs each host's own egress interface name.
         ka="$(A "/usr/local/bin/yipd --genkey")"; kb="$(B "/usr/local/bin/yipd --genkey")"
-        _yip_conf "$(_k private "$ka")" "$(_k public "$ka")" "$(_k public "$kb")" "$HOST_B" "$(_k pq_public "$kb")" "${extra//__EG__/$EG_A}
+        _yip_conf "$(_k private "$ka")" "$(_k public "$ka")" "$(_k public "$kb")" "$EP_B" "$(_k pq_public "$kb")" "${extra//__EG__/$EG_A}
 " | A "mkdir -p $ETC/yip && umask 077 && cat > $ETC/yip/yipd.conf"
-        _yip_conf "$(_k private "$kb")" "$(_k public "$kb")" "$(_k public "$ka")" "$HOST_A" "$(_k pq_public "$ka")" "${extra//__EG__/$EG_B}
+        _yip_conf "$(_k private "$kb")" "$(_k public "$kb")" "$(_k public "$ka")" "$EP_A" "$(_k pq_public "$ka")" "${extra//__EG__/$EG_B}
 " | B "mkdir -p $ETC/yip && umask 077 && cat > $ETC/yip/yipd.conf"
         run_unit A yb-yip-a /usr/local/bin/yipd "$ETC/yip/yipd.conf"
         run_unit B yb-yip-b /usr/local/bin/yipd "$ETC/yip/yipd.conf"

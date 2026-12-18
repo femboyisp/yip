@@ -81,7 +81,10 @@ NEB_A=10.77.9.1    NEB_B=10.77.9.2
 OZ_B=10.77.10.2
 
 # ── baseline (no tunnel) ────────────────────────────────────────────────────
-up_baseline()   { OVL_A="$HOST_A" OVL_B="$HOST_B"; fact baseline "path=direct-no-tunnel"; }
+# Tunnel endpoints: the hosts' public IPs, unless EP_A/EP_B say otherwise (the
+# single-region scale run uses private IPs inside its placement group).
+EP_A="${EP_A:-$HOST_A}" EP_B="${EP_B:-$HOST_B}"
+up_baseline()   { OVL_A="$EP_A" OVL_B="$EP_B"; fact baseline "path=direct-no-tunnel"; }
 down_baseline() { :; }
 
 # ── yip ─────────────────────────────────────────────────────────────────────
@@ -94,9 +97,9 @@ _yip_conf() { # priv pub peerpub peer_ip peer_pq extra-lines
 _up_yip() {
     local t="$1" extra="$2" ka kb
     ka="$(A "/usr/local/bin/yipd --genkey")"; kb="$(B "/usr/local/bin/yipd --genkey")"
-    _yip_conf "$(_k private "$ka")" "$(_k public "$ka")" "$(_k public "$kb")" "$HOST_B" "$(_k pq_public "$kb")" "$extra" \
+    _yip_conf "$(_k private "$ka")" "$(_k public "$ka")" "$(_k public "$kb")" "$EP_B" "$(_k pq_public "$kb")" "$extra" \
         | A "mkdir -p $ETC/yip && umask 077 && cat > $ETC/yip/yipd.conf"
-    _yip_conf "$(_k private "$kb")" "$(_k public "$kb")" "$(_k public "$ka")" "$HOST_A" "$(_k pq_public "$ka")" "$extra" \
+    _yip_conf "$(_k private "$kb")" "$(_k public "$kb")" "$(_k public "$ka")" "$EP_A" "$(_k pq_public "$ka")" "$extra" \
         | B "mkdir -p $ETC/yip && umask 077 && cat > $ETC/yip/yipd.conf"
     run_unit A "yb-$t-a" /usr/local/bin/yipd "$ETC/yip/yipd.conf"
     run_unit B "yb-$t-b" /usr/local/bin/yipd "$ETC/yip/yipd.conf"
@@ -140,9 +143,9 @@ _wg_family() {
             A "ip link del $dev 2>/dev/null; ${create#kernel:}"
             B "ip link del $dev 2>/dev/null; ${create#kernel:}" ;;
     esac
-    A "$tool set $dev private-key $ETC/$t/key listen-port $port $extra peer $pb endpoint $HOST_B:$port allowed-ips $ib/32 persistent-keepalive 25 && \
+    A "$tool set $dev private-key $ETC/$t/key listen-port $port $extra peer $pb endpoint $EP_B:$port allowed-ips $ib/32 persistent-keepalive 25 && \
        ip addr add $ia/24 dev $dev && ip link set $dev mtu $OVERLAY_MTU up"
-    B "$tool set $dev private-key $ETC/$t/key listen-port $port $extra peer $pa endpoint $HOST_A:$port allowed-ips $ia/32 persistent-keepalive 25 && \
+    B "$tool set $dev private-key $ETC/$t/key listen-port $port $extra peer $pa endpoint $EP_A:$port allowed-ips $ia/32 persistent-keepalive 25 && \
        ip addr add $ib/24 dev $dev && ip link set $dev mtu $OVERLAY_MTU up"
     OVL_A=$ia OVL_B=$ib
     reach "$OVL_B" || return 1

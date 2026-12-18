@@ -129,6 +129,9 @@ main() {
     log "building yipd on A while both hosts install contenders (several minutes)"
     build_yipd &
     local pb=$!
+    if [[ "${SKIP_CONTENDERS:-0}" == 1 ]]; then   # scale run: yipd, wg, iperf3 only
+        wait $pb || die "yipd build failed"; tune; record_host_facts; return
+    fi
     install_contenders A > "$SUITE_DIR/results/.contenders-a" & local pa=$!
     install_contenders B > "$SUITE_DIR/results/.contenders-b" & local pc=$!
     wait $pb || die "yipd build failed"
