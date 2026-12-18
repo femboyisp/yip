@@ -5105,6 +5105,50 @@ mod tests {
         assert!(out2.contains("Total Healed:"));
     }
 
+    /// The footer reports only what was measured: with no repaired packets it
+    /// says so instead of claiming any.
+    #[test]
+    fn top_footer_with_no_repairs_says_so() {
+        let peer = PeerStats {
+            public_key: [3u8; 32],
+            endpoint: None,
+            node_addr: crate::addr::node_addr(&[3u8; 32]),
+            state: "established".into(),
+            last_activity_ms: 0,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            tx_packets: 0,
+            rx_packets: 0,
+            fec_recovered: 0,
+            transport: "Direct UDP".into(),
+            rtt_ms: None,
+            fec_ratio_pct: 0,
+            cert_status: "CA Valid".into(),
+            alias: None,
+            allowed_ips: Vec::new(),
+        };
+        let (mut hist, mut tx, mut rx, mut first) = (Vec::new(), 0u64, 0u64, true);
+        let out = render_top_dashboard(
+            "yip0",
+            "0.3.0",
+            1,
+            "fdbc::1",
+            1,
+            &[peer],
+            &mut hist,
+            &mut tx,
+            &mut rx,
+            &mut first,
+            1.0,
+        );
+        assert!(out.contains("1/1 peers established"));
+        assert!(out.contains("no losses repaired yet"));
+        assert!(
+            !out.contains("repaired\x1b"),
+            "zero repairs must not print a count"
+        );
+    }
+
     #[test]
     fn test_cli_runners_with_mock_socket() {
         use std::sync::atomic::{AtomicBool, Ordering};
