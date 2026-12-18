@@ -444,8 +444,10 @@ pub fn encode_error_response(err: &WireParseError) -> Option<Vec<u8>> {
 /// When `client_edns_max` is `None`, the ceiling is `512` bytes; when `Some(m)`,
 /// the ceiling is `m.clamp(512, 1232)`. If `raw_upstream` exceeds the ceiling,
 /// it is truncated to Header + Question (when parseable and within the ceiling)
-/// or to the first `ceiling` bytes with `ANCOUNT = NSCOUNT = ARCOUNT = 0`, and
-/// `TC=1` is set so the client retries over TCP.
+/// with `ANCOUNT = NSCOUNT = ARCOUNT = 0`, or to the 12-byte Header alone with
+/// `QDCOUNT = ANCOUNT = NSCOUNT = ARCOUNT = 0` when the Question section is
+/// malformed or exceeds the ceiling. In all truncated cases, `TC=1` is set so
+/// the client retries over TCP.
 #[must_use]
 pub fn truncate_udp_response_if_needed(
     raw_upstream: &[u8],
@@ -473,18 +475,21 @@ pub fn truncate_udp_response_if_needed(
         }
     }
 
-    let cut = if questions_ok && offset <= limit {
-        offset
+    if questions_ok && offset <= limit {
+        let mut out = raw_upstream[..offset].to_vec();
+        // Set TC = 1 (bit 1 of header byte 2).
+        out[2] |= 0x02;
+        // Zero ANCOUNT, NSCOUNT, ARCOUNT.
+        out[6..12].fill(0);
+        out
     } else {
-        limit
-    };
-
-    let mut out = raw_upstream[..cut].to_vec();
-    // Set TC = 1 (bit 1 of header byte 2).
-    out[2] |= 0x02;
-    // Zero ANCOUNT, NSCOUNT, ARCOUNT.
-    out[6..12].fill(0);
-    out
+        let mut out = raw_upstream[..DNS_HEADER_LEN].to_vec();
+        // Set TC = 1 (bit 1 of header byte 2).
+        out[2] |= 0x02;
+        // Zero QDCOUNT, ANCOUNT, NSCOUNT, ARCOUNT so the frame is syntactically valid.
+        out[4..12].fill(0);
+        out
+    }
 }
 
 /// Parse a DNS domain name starting at `start` in `buf`.
@@ -517,10 +522,11 @@ fn parse_name(buf: &[u8], start: usize) -> Option<(Vec<u8>, Vec<String>, usize)>
             if jumps > MAX_POINTER_JUMPS {
                 return None;
             }
-            // Reject self-referential, forward, or revisited pointers.
+            // Reject pointers into the 12-byte DNS header, self-referential,
+            // forward, or revisited pointers.
             // Because `pos < buf.len()` holds from `buf.get(pos)?`, `ptr < pos`
             // also guarantees `ptr < buf.len()`.
-            if ptr >= pos || visited[..visited_len].contains(&ptr) {
+            if ptr < DNS_HEADER_LEN || ptr >= pos || visited[..visited_len].contains(&ptr) {
                 return None;
             }
             visited[visited_len] = ptr;
@@ -1325,15 +1331,56 @@ mod tests {
             assert_eq!(pass, big);
         }
 
-        // Unparseable oversized packet (broken QNAME pointer loop): truncated to 512B with TC=1 and 0 counts.
+        // Unparseable oversized packet (broken QNAME pointer loop): truncated to 12B header with TC=1 and all counts zeroed.
         let mut garbage = vec![0u8; 600];
         garbage[4..6].copy_from_slice(&1u16.to_be_bytes());
         garbage[12] = 0xC0;
         garbage[13] = 0x0C;
         let trunc_garbage = truncate_udp_response_if_needed(&garbage, None);
-        assert_eq!(trunc_garbage.len(), MAX_DNS_UDP_STANDARD);
+        assert_eq!(trunc_garbage.len(), DNS_HEADER_LEN);
         assert_ne!(trunc_garbage[2] & 0x02, 0);
-        assert_eq!(&trunc_garbage[6..12], &[0, 0, 0, 0, 0, 0]);
+        assert_eq!(&trunc_garbage[4..12], &[0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn parse_name_rejects_compression_pointer_into_dns_header() {
+        for header_offset in 0u8..12 {
+            let mut pkt = vec![0u8; 12];
+            pkt[0..2].copy_from_slice(&0xBEEFu16.to_be_bytes());
+            pkt[2..4].copy_from_slice(&0x0100u16.to_be_bytes()); // RD=1
+            pkt[4..6].copy_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+                                                            // QNAME points into header byte `header_offset`
+            pkt.extend_from_slice(&[0xC0, header_offset, 0x00, 0x01, 0x00, 0x01]);
+            assert_eq!(
+                parse_query(&pkt).unwrap_err(),
+                WireParseError::Malformed {
+                    id: 0xBEEF,
+                    rd: true
+                },
+                "expected pointer into header offset {header_offset} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn truncate_udp_response_oversized_question_falls_back_to_header_only() {
+        // Construct a packet with 3 long questions whose total Question section > 512 bytes.
+        let mut pkt = vec![0u8; 12];
+        pkt[0..2].copy_from_slice(&0xCAFEu16.to_be_bytes());
+        pkt[4..6].copy_from_slice(&3u16.to_be_bytes()); // QDCOUNT=3
+        let long_name = wire_name(&[&"a".repeat(60), &"b".repeat(60), &"c".repeat(60)]);
+        for _ in 0..3 {
+            pkt.extend_from_slice(&long_name);
+            pkt.extend_from_slice(&1u16.to_be_bytes());
+            pkt.extend_from_slice(&1u16.to_be_bytes());
+        }
+        assert!(pkt.len() > MAX_DNS_UDP_STANDARD);
+
+        let trunc = truncate_udp_response_if_needed(&pkt, None);
+        assert_eq!(trunc.len(), DNS_HEADER_LEN);
+        assert_eq!(&trunc[0..2], &0xCAFEu16.to_be_bytes());
+        assert_ne!(trunc[2] & 0x02, 0); // TC=1
+        assert_eq!(&trunc[4..12], &[0, 0, 0, 0, 0, 0, 0, 0]);
     }
 
     #[test]
