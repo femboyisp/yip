@@ -4507,6 +4507,7 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         let default_dbg = format!("{default_cfg:?}");
         assert!(default_dbg.contains("member_sign_private: None"));
         assert!(default_dbg.contains("obf_psk: None"));
+        assert!(default_dbg.contains("control_sign_private: None"));
         assert!(default_dbg.contains("control_ticket: None"));
 
         let default_cli = crate::ctrl_state::CliControl::default();

@@ -397,7 +397,7 @@ exclude_re = [
     #     error and no test can wait for it. `top` itself is tested (#437).
     "bin/yipd/src/control\\.rs:.*replace run_cli_top -> Result<\\(\\), CliError> with ",
     # 54. Zeroizing Drop on Config (#484, same as #42/#43/#44: erases freed memory).
-    "replace <impl Drop for Config>::drop with \\(\\)",
+    "bin/yipd/src/config\\.rs:.*replace <impl Drop for Config>::drop with \\(\\)",
 ]
 
 skip_calls = ["reserve"]
