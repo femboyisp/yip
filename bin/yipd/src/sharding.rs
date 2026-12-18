@@ -1024,6 +1024,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                         cfg.device.clone(),
                         std::time::Instant::now(),
                     );
+                    crate::tunnel::start_dns_if_enabled(&mut manager, &cfg);
                 }
                 let derived_symbol_size = u16::try_from(mtu.saturating_add(48)).unwrap_or(u16::MAX);
                 manager.set_data_symbol_size(derived_symbol_size);

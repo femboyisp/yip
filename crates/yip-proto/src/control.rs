@@ -124,6 +124,8 @@ pub const COMMAND_NAMES: &[&str] = &[
     "reload",
     "get_config",
     "rename",
+    "dns_status",
+    "dns_lookup",
 ];
 
 /// Inbound control commands received over the UNIX socket.
@@ -267,6 +269,12 @@ pub enum ControlCmd {
     /// Rename this node's local device name (admin tier, #383).
     #[serde(rename = "rename")]
     Rename { name: String },
+    /// Inspect runtime DNS stub resolver & split-DNS status (read tier, #383, #375).
+    #[serde(rename = "dns_status")]
+    DnsStatus,
+    /// Query the daemon's `NameTable` directly for a device name (read tier, #383).
+    #[serde(rename = "dns_lookup")]
+    DnsLookup { name: String },
 }
 
 /// How much power a control command needs, lowest first. A peer granted a
@@ -312,7 +320,9 @@ impl ControlCmd {
             | Self::GetSplitTunnelStatus
             | Self::GetMetrics { .. }
             | Self::GetXdpStatus
-            | Self::GetConfig => ControlTier::Read,
+            | Self::GetConfig
+            | Self::DnsStatus
+            | Self::DnsLookup { .. } => ControlTier::Read,
             Self::SetFecConfig { .. }
             | Self::SetDaitaConfig { .. }
             | Self::SetSplitTunnelConfig { .. }
@@ -564,6 +574,35 @@ pub enum ControlResponse {
         message: String,
         reloaded: bool,
     },
+    /// Runtime DNS stub resolver and split-DNS status (#383, #375).
+    DnsStatus {
+        ok: bool,
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        listen_addr: Option<String>,
+        os_backend: String,
+        mesh_domain: String,
+        #[serde(default)]
+        fallback_upstreams: Vec<String>,
+        #[serde(default)]
+        split_rules: Vec<SplitDnsRuleInfo>,
+    },
+    /// Direct `NameTable` lookup response (#383).
+    DnsLookup {
+        ok: bool,
+        query: String,
+        found: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        canonical_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fqdn: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ipv6: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ipv4: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
     Ack {
         ok: bool,
         message: String,
@@ -608,6 +647,14 @@ impl ControlResponse {
             supported: Some(ours),
         }
     }
+}
+
+/// One split-DNS forwarding rule reported in [`ControlResponse::DnsStatus`] (#383, #375).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitDnsRuleInfo {
+    pub domain: String,
+    pub upstreams: Vec<String>,
+    pub origin: String,
 }
 
 /// Static daemon configuration inspectable via control socket.
@@ -1299,6 +1346,11 @@ mod tests {
         assert!(!ControlCmd::GetMetrics { peer: None }.is_privileged());
         assert!(!ControlCmd::GetXdpStatus.is_privileged());
         assert!(!ControlCmd::GetConfig.is_privileged());
+        assert!(!ControlCmd::DnsStatus.is_privileged());
+        assert!(!ControlCmd::DnsLookup {
+            name: "laptop".into()
+        }
+        .is_privileged());
 
         assert!(ControlCmd::AddPeer {
             public_key: "abc".into(),
@@ -1355,7 +1407,7 @@ mod tests {
             }
         }
         assert!(serde_json::from_str::<ControlCmd>(r#"{"cmd":"no_such"}"#).is_err());
-        assert_eq!(COMMAND_NAMES.len(), 29);
+        assert_eq!(COMMAND_NAMES.len(), 31);
         for cmd in [
             ControlCmd::Status,
             ControlCmd::ListPeers,
@@ -1368,6 +1420,7 @@ mod tests {
             ControlCmd::GetSplitTunnelStatus,
             ControlCmd::GetXdpStatus,
             ControlCmd::GetConfig,
+            ControlCmd::DnsStatus,
             ControlCmd::Unsubscribe,
         ] {
             let v = serde_json::to_value(&cmd).unwrap();
@@ -1387,6 +1440,8 @@ mod tests {
             r#"{"cmd":"hello","min_version":1,"max_version":1}"#,
             r#"{"cmd":"status"}"#,
             r#"{"cmd":"get_config"}"#,
+            r#"{"cmd":"dns_status"}"#,
+            r#"{"cmd":"dns_lookup","name":"laptop"}"#,
         ] {
             assert_eq!(tier(json), ControlTier::Read, "{json}");
         }
@@ -1419,5 +1474,60 @@ mod tests {
             .map(ControlTier::name)
             .into();
         assert_eq!(names, ["read", "operate", "admin"]);
+    }
+
+    #[test]
+    fn dns_control_cmd_and_response_round_trip() {
+        let cmd_status = ControlCmd::DnsStatus;
+        let json = serde_json::to_string(&cmd_status).unwrap();
+        assert_eq!(json, r#"{"cmd":"dns_status"}"#);
+        assert_eq!(
+            serde_json::from_str::<ControlCmd>(&json).unwrap(),
+            cmd_status
+        );
+
+        let cmd_lookup = ControlCmd::DnsLookup {
+            name: "alpha.yip.internal".into(),
+        };
+        let json = serde_json::to_string(&cmd_lookup).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ControlCmd>(&json).unwrap(),
+            cmd_lookup
+        );
+
+        let resp_status = ControlResponse::DnsStatus {
+            ok: true,
+            enabled: true,
+            listen_addr: Some("[fd12::1]:53".into()),
+            os_backend: "systemd-resolved".into(),
+            mesh_domain: "yip.internal".into(),
+            fallback_upstreams: vec!["1.1.1.1:53".into()],
+            split_rules: vec![SplitDnsRuleInfo {
+                domain: "corp.example".into(),
+                upstreams: vec!["10.0.0.53:53".into()],
+                origin: "ctrl".into(),
+            }],
+        };
+        let json = serde_json::to_string(&resp_status).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ControlResponse>(&json).unwrap(),
+            resp_status
+        );
+
+        let resp_lookup = ControlResponse::DnsLookup {
+            ok: true,
+            query: "alpha".into(),
+            found: true,
+            canonical_name: Some("alpha".into()),
+            fqdn: Some("alpha.yip.internal".into()),
+            ipv6: Some("fd12::1".into()),
+            ipv4: Some("10.99.0.1".into()),
+            source: Some("ca_pinned".into()),
+        };
+        let json = serde_json::to_string(&resp_lookup).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ControlResponse>(&json).unwrap(),
+            resp_lookup
+        );
     }
 }
