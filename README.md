@@ -287,7 +287,7 @@ flowchart TD
 ```
 
 ### 3. Kernel-Bypass Performance
-- **AF_XDP (XSK), not implemented yet (#531)**: the AF_XDP data path does not exist yet. `driver=xdp` attaches no XDP program, carries tunnel traffic on the kernel UDP socket, and says so at startup. No end-to-end AF_XDP throughput has been measured.
+- **AF_XDP (XSK), opt-in and experimental (#531)**: `driver=xdp` carries tunnel datagrams through AF_XDP rings, one socket per RX queue, with an XDP program that takes only datagrams for the listen address and port. In copy mode it is slower than the kernel socket; see [docs/02-configuration.md](docs/02-configuration.md#af_xdp-data-path-driverxdp).
 - **Asynchronous `io_uring`**: High-performance multishot ring polling drives high packet rates without thread contention or syscall overhead.
 - **Multi-Queue TUN Sharding & Parallel Crypto Worker Pool**: `IFF_MULTI_QUEUE` worker isolation maps packet flows to dedicated CPU cores, while an intra-flow parallel crypto worker pool (`OutboundCryptoPool` / `InboundCryptoPool`) distributes ChaCha20-Poly1305 AEAD sealing across SPSC worker rings, eliminating single-core crypto bottlenecks on single TCP streams while preserving in-order delivery and strictly bounding RSS below 50 MB.
 - **Vectorized Socket I/O**: Batched `recvmmsg` and `sendmmsg` (tunable 32/64/128-packet bursts) with `UDP_SEGMENT` Generic Segmentation Offload (GSO) optimize standard POSIX network paths.
@@ -328,7 +328,7 @@ Deterministic benchmarks measured across multi-region cloud WANs (AWS `us-east-1
 - **Multi-Gigabit Line-Rate Scaling on 2 Gbps Links**: Sustains **1,880 Mbit/s at 5% loss** (>94% retention) and **1,050 Mbit/s at 10% loss**, where WireGuard collapses below 32 Mbit/s and 2.1 Mbit/s, and all competing mesh tunnels stall completely.
 - **500× throughput advantage on Cloud WAN at 10% loss**: Sustains **200.1 Mbit/s** goodput where WireGuard collapses to **0.4 Mbit/s**.
 - **338× throughput advantage at 3% loss**: Delivers **372.3 Mbit/s** compared to WireGuard's **1.1 Mbit/s** (with 129× advantage at 1% loss: 349.3 vs 2.7 Mbit/s, and 497× at 5% loss: 348.1 vs 0.7 Mbit/s).
-- **Universal Linux Sockets (No AF_XDP Required)**: Achieves **21.56 Gbps** on standard unprivileged Linux sockets (`epoll` + GSO/GRO) across 8 CPU cores. An `AF_XDP` kernel-bypass data path is planned (#531) and not implemented yet.
+- **Universal Linux Sockets (No AF_XDP Required)**: Achieves **21.56 Gbps** on standard unprivileged Linux sockets (`epoll` + GSO/GRO) across 8 CPU cores. An `AF_XDP` data path (`driver=xdp`, #531) is opt-in and experimental.
 - **Flat ~56ms P99 latency**: In-flight symbol reconstruction eliminates TCP head-of-line blocking and retransmission spikes across 0% to 10% packet loss.
 
 > [!NOTE]
@@ -337,7 +337,7 @@ Deterministic benchmarks measured across multi-region cloud WANs (AWS `us-east-1
 
 ### Universal Kernel Compatibility: You Do NOT Need AF_XDP
 
-A common misconception is that `yip` requires `AF_XDP` (kernel-bypass, root privileges, eBPF, and specialized NIC drivers) to achieve line-rate performance. **This is false.** Standard Linux sockets (`epoll` + GSO/GRO) are Tier 1 default and deliver **21.56 Gbps** unprivileged. `AF_XDP` is a planned optional Tier 3 accelerator (#531), not implemented yet:
+A common misconception is that `yip` requires `AF_XDP` (kernel-bypass, root privileges, eBPF, and specialized NIC drivers) to achieve line-rate performance. **This is false.** Standard Linux sockets (`epoll` + GSO/GRO) are Tier 1 default and deliver **21.56 Gbps** unprivileged. `AF_XDP` is an optional, experimental Tier 3 data path (`driver=xdp`, #531), and in copy mode slower than the kernel socket:
 
 | Driver Tier | Technology | Kernel / Platform Support | Multi-Core Throughput | Privileges Required |
 | :--- | :--- | :--- | :---: | :--- |

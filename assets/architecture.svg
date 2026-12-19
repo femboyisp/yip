@@ -151,11 +151,11 @@
     <rect x="24.00" y="464.00" width="484.00" height="210.00" rx="8.00" fill="url(#grad-fast-card)" stroke="#10b981" stroke-width="1.30" stroke-opacity="0.80" />
     <rect x="36.00" y="476.00" width="196.00" height="18.00" rx="4.00" fill="#064e3b" stroke="#10b981" stroke-width="1.00" />
     <text x="134.00" y="489.00" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#34d399" text-anchor="middle">FAST PATH • KERNEL SOCKETS</text>
-    <text x="244.00" y="489.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#8b949e">Batched kernel UDP; AF_XDP planned (#531)</text>
+    <text x="244.00" y="489.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#8b949e">Batched kernel UDP; AF_XDP opt-in (#531)</text>
     <rect x="36.00" y="502.00" width="460.00" height="58.00" rx="6.00" fill="#0d1117" stroke="#30363d" stroke-width="1.00" />
-    <text x="46.00" y="520.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="700" fill="#f0f6fc">AF_XDP Zero-Copy <tspan fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">(planned, #531)</tspan></text>
-    <text x="46.00" y="536.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#8b949e">• Not implemented yet: no XDP program is attached</text>
-    <text x="46.00" y="552.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#8b949e">• driver=xdp runs on the kernel UDP socket for now</text>
+    <text x="46.00" y="520.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="700" fill="#f0f6fc">AF_XDP Rings <tspan fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">(opt-in, #531)</tspan></text>
+    <text x="46.00" y="536.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#8b949e">• driver=xdp: one AF_XDP socket per RX queue</text>
+    <text x="46.00" y="552.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#8b949e">• Experimental; copy mode is slower than the socket</text>
     <rect x="36.00" y="568.00" width="460.00" height="58.00" rx="6.00" fill="#0d1117" stroke="#30363d" stroke-width="1.00" />
     <text x="46.00" y="586.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="700" fill="#f0f6fc">Vectorized epoll sendmmsg / recvmmsg</text>
     <text x="46.00" y="602.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#8b949e">• 1024-packet batch descriptor submission per syscall</text>

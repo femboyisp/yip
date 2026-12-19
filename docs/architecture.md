@@ -7,7 +7,7 @@
 
 Please refer to:
 
-- **[`03-architecture.md`](03-architecture.md)**: Exhaustive architectural reference for the `yip` overlay network protocol, including the sharded socket and `io_uring` packet pipeline (the AF_XDP data path is planned, #531, not implemented yet), systematic Cauchy Reed-Solomon FEC engine, post-quantum hybrid Noise-IK handshake, RFC 9591 FROST decentralized threshold CA, and 4-mode anti-DPI subsystem.
+- **[`03-architecture.md`](03-architecture.md)**: Exhaustive architectural reference for the `yip` overlay network protocol, including the sharded socket and `io_uring` packet pipeline (and the opt-in, experimental AF_XDP data path, #531), systematic Cauchy Reed-Solomon FEC engine, post-quantum hybrid Noise-IK handshake, RFC 9591 FROST decentralized threshold CA, and 4-mode anti-DPI subsystem.
 
 ---
 

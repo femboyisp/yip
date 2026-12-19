@@ -95,5 +95,5 @@
   <text x="726.80" y="155.40" fill="#ff6600" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="middle">microbench: 40.27 Gbps @ 3.93 Mpps (4.6×)</text>
   <rect x="85.00" y="470.00" width="82.40" height="16.00" fill="#0a0a0a" rx="5.00" stroke="#1f1f1f" stroke-width="1.00"/>
   <text x="126.20" y="481.20" fill="#a3a3a3" font-size="9" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="middle">METHODOLOGY</text>
-  <text x="175.40" y="482.00" fill="#737373" font-size="10.5" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">AF_XDP line: af_xdp_scale userspace UMEM/AEAD microbenchmark, no NIC; data path not implemented (#531).</text>
+  <text x="175.40" y="482.00" fill="#737373" font-size="10.5" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">AF_XDP line: af_xdp_scale userspace UMEM/AEAD microbenchmark, no NIC; not the driver=xdp data path (#531).</text>
 </svg>

@@ -217,7 +217,7 @@ fn test_all_existing_control_response_variants_round_trip() {
                 transport: "raw_udp".to_string(),
                 rtt_ms: Some(15),
                 fec_ratio_pct: 12,
-                cert_status: "CA Valid".to_string(),
+                cert_status: "CA valid".to_string(),
                 allowed_ips: vec!["10.42.0.3/32".to_string()],
             }],
         },
@@ -383,6 +383,16 @@ fn test_all_existing_control_response_variants_round_trip() {
             tx_packets: 200,
             rx_bytes: 1024,
             tx_bytes: 2048,
+            path: yip_proto::control::XdpPathCounters {
+                rx_invalid_descs: 1,
+                tx_ring_empty_descs: 2,
+                rx_malformed: 3,
+                rx_not_local: 4,
+                tx_kernel_fallbacks: 5,
+                tx_ring_full: 6,
+                tx_build_errors: 7,
+                tx_errors: 8,
+            },
         },
         ControlResponse::Metrics {
             ok: true,
@@ -643,7 +653,7 @@ fn test_peer_state_and_peer_stats_serde() {
         transport: "raw_udp".to_string(),
         rtt_ms: Some(25),
         fec_ratio_pct: 10,
-        cert_status: "CA Valid".to_string(),
+        cert_status: "CA valid".to_string(),
         allowed_ips: Vec::new(),
     };
 
@@ -668,7 +678,7 @@ fn test_peer_state_and_peer_stats_serde() {
         "fec_ratio_pct": 0
     }"#;
     let min_stats: PeerStats = serde_json::from_str(min_json).unwrap();
-    assert_eq!(min_stats.cert_status, "CA Valid");
+    assert_eq!(min_stats.cert_status, "unknown");
 }
 
 #[test]
@@ -702,7 +712,7 @@ fn test_telemetry_item_and_ping_result_serde() {
         fec_recovered: 0,
         rtt_ms: Some(10),
         fec_ratio_pct: 0,
-        cert_status: "CA Valid".to_string(),
+        cert_status: "CA valid".to_string(),
     };
     let json = serde_json::to_string(&item).unwrap();
     let dec: PeerTelemetryItem = serde_json::from_str(&json).unwrap();
@@ -788,4 +798,24 @@ fn a_cert_status_without_renewal_fields_still_decodes() {
             cert_save_error: None,
         }
     );
+}
+
+/// A reply from a daemon that predates the AF_XDP path counters (#531) still
+/// reads as `XdpStatus`, with zero counters.
+#[test]
+fn xdp_status_without_path_counters_still_parses() {
+    let json = r#"{"ok":true,"interface":null,"mode":"auto","bound_mode":"copy",
+        "attached_mode":"generic","zero_copy_supported":false,"prog_id":null,
+        "queues_count":1,"hardware_offload_queues":[],"umem_slabs":1,
+        "umem_chunk_size":4096,"umem_total_chunks":4096,"umem_free_chunks":0,
+        "fill_ring_drops":0,"rx_ring_drops":0,"tx_ring_drops":0,
+        "completion_ring_drops":0,"rx_packets":1,"tx_packets":2,"rx_bytes":3,
+        "tx_bytes":4}"#;
+    match serde_json::from_str::<ControlResponse>(json).unwrap() {
+        ControlResponse::XdpStatus { path, tx_bytes, .. } => {
+            assert_eq!(tx_bytes, 4);
+            assert_eq!(path, yip_proto::control::XdpPathCounters::default());
+        }
+        other => panic!("parsed as {other:?}"),
+    }
 }

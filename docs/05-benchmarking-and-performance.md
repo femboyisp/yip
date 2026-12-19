@@ -49,7 +49,7 @@ For cryptographic threat modeling and anti-DPI verification, see [04-security-an
 > [!IMPORTANT]
 > **Dispel the Myth: yip is NOT an AF_XDP-Only Dataplane**
 > A common misconception among engineers evaluating `yip` is that line-rate multi-gigabit throughput requires `AF_XDP` kernel-bypass, root privileges, and enterprise NIC hardware.
-> **This is entirely false.** An `AF_XDP` data path is planned (#531) but not implemented yet (`driver=xdp` runs on the kernel UDP socket), and `yip`'s **Tier 1 Default Driver** operates on standard, unprivileged Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). Standard sockets deliver **21.56 Gbps** across 8 cores and multi-gigabit single-stream line rates via the parallel crypto worker pool on any Linux 5.x/6.x kernel without custom NICs or eBPF.
+> **This is entirely false.** The `AF_XDP` data path (`driver=xdp`, #531) is opt-in and experimental, and in copy mode slower than the kernel socket, and `yip`'s **Tier 1 Default Driver** operates on standard, unprivileged Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). Standard sockets deliver **21.56 Gbps** across 8 cores and multi-gigabit single-stream line rates via the parallel crypto worker pool on any Linux 5.x/6.x kernel without custom NICs or eBPF.
 
 Evaluating a transport-layer overlay tunnel like `yip` requires a fundamentally different mental model than evaluating traditional point-to-point tunnels (such as kernel WireGuard or OpenVPN). Traditional tunnels treat the underlying IP transit network as a reliable, lossless pipe, delegating error recovery entirely to upper-layer protocols (primarily TCP). When transit links degrade, this delegation causes catastrophic performance collapse.
 
@@ -170,7 +170,7 @@ Figure 2 demonstrates the effective packet loss experienced by application traff
 ![Multi-Core Scaling](../assets/bench-multicore-scaling.svg)
 
 Figure 3 compares scaling across 1, 2, 4, and 8 worker cores with 64 concurrent TCP flows. Two series are `yip` driver engines (`io_uring` and standard sockets); the AF_XDP series is the `af_xdp_scale` userspace microbenchmark, not a driver engine:
-1. **AF_XDP UMEM pipeline microbenchmark (`af_xdp_scale`, not a data path):** 8.68 Gbps on 1 core up to 40.27 Gbps ($3.93\text{ Mpps}$) on 8 cores, with zero locks, drops and out-of-order deliveries. `af_xdp_scale` is a userspace microbenchmark of the UMEM rings and in-place AEAD: it opens no AF_XDP socket and moves no packets through a NIC or the kernel, so its numbers are not tunnel throughput. The AF_XDP data path is not implemented yet (#531); `driver=xdp` runs on the kernel UDP socket.
+1. **AF_XDP UMEM pipeline microbenchmark (`af_xdp_scale`, not a data path):** 8.68 Gbps on 1 core up to 40.27 Gbps ($3.93\text{ Mpps}$) on 8 cores, with zero locks, drops and out-of-order deliveries. `af_xdp_scale` is a userspace microbenchmark of the UMEM rings and in-place AEAD: it opens no AF_XDP socket and moves no packets through a NIC or the kernel, so its numbers are not tunnel throughput, and it is not the `driver=xdp` data path (#531).
 2. **`io_uring` Asynchronous Engine:** Scales from 5.12 Gbps up to **22.10 Gbps** on 8 cores using multishot batched rings.
 3. **Standard Vectorized Socket Engine (`recvmmsg`/`sendmmsg` + GSO):** Scales from 4.58 Gbps up to **21.56 Gbps** ($2.10\text{ Mpps}$) on 8 cores.
 
@@ -253,7 +253,7 @@ Evaluated across dedicated high-BDP network namespaces simulating a 2.0 Gbps phy
 
 ### Universal Kernel Compatibility: Demystifying Driver Tiers
 
-A common misconception is that `yip` requires `AF_XDP` to deliver high performance. It does not; `AF_XDP` is a planned optional Tier 3 accelerator (#531), not implemented yet:
+A common misconception is that `yip` requires `AF_XDP` to deliver high performance. It does not; `AF_XDP` is an optional, experimental Tier 3 data path (`driver=xdp`, #531), and in copy mode slower than the kernel socket:
 
 | Driver Tier | Implementation | Kernel / Hardware Requirements | Multi-Core Throughput | Privileges Required |
 | :--- | :--- | :--- | :---: | :--- |
@@ -324,7 +324,7 @@ To ensure rigorous, reproducible results free from benchmark gaming, `yip` is ev
 |  - 1 vCPU, 2GB RAM, Netem Loss Sweep (0% -> 10%)                                                   |
 |                                                                                                    |
 |  [Testbed 2: Multi-Core UMEM Microbenchmark (af_xdp_scale)]                                        |
-|  Userspace only: no NIC, no AF_XDP socket (the AF_XDP data path is not implemented yet, #531)      |
+|  Userspace only: no NIC, no AF_XDP socket (not the `driver=xdp` data path, #531)                    |
 |  - 8 Pinned Worker Threads, 64 TCP Streams, Monotonic Chunked Nonce, Page-Aligned UMEM             |
 |                                                                                                    |
 |  [Testbed 3: 10G Network Namespace Parity]                                                         |
@@ -414,7 +414,7 @@ Unlike loss-based CUBIC, BBR (Bottleneck Bandwidth and Round-trip propagation ti
 ### Testbed 2: Multi-Core UMEM Microbenchmark (`af_xdp_scale`)
 
 > [!WARNING]
-> `af_xdp_scale` is a userspace microbenchmark of the UMEM rings and in-place AEAD: it opens no AF_XDP socket and moves no packets through a NIC or the kernel, so its numbers are not tunnel throughput. The AF_XDP data path is not implemented yet (#531); `driver=xdp` runs on the kernel UDP socket. No NIC, XDP program or `XDP_DRV` mode is involved.
+> `af_xdp_scale` is a userspace microbenchmark of the UMEM rings and in-place AEAD: it opens no AF_XDP socket and moves no packets through a NIC or the kernel, so its numbers are not tunnel throughput. It is not the `driver=xdp` data path (#531). No NIC, XDP program or `XDP_DRV` mode is involved.
 
 - **Primitives exercised (userspace):**
   - 8 pinned worker threads running unprivileged event loops with core isolation (`taskset -c 0-7`).
@@ -598,7 +598,7 @@ Microbenchmarking `FecReassembler::push()` with Criterion compares the zero-allo
 
 #### AF_XDP Kernel-Bypass Per-Core Slab Scaling
 
-Microbenchmarking `af_xdp_scale` (`cargo bench -p yip-bench --bench af_xdp_scale -- --nocapture`) verifies that partitioning a single shared `UmemPool` into disjoint per-core `UmemSlab`s eliminates centralized free-list contention, yielding linear multi-worker scaling without cache line bouncing. This is a userspace microbenchmark; the AF_XDP data path itself is not implemented yet (#531).
+Microbenchmarking `af_xdp_scale` (`cargo bench -p yip-bench --bench af_xdp_scale -- --nocapture`) verifies that partitioning a single shared `UmemPool` into disjoint per-core `UmemSlab`s eliminates centralized free-list contention, yielding linear multi-worker scaling without cache line bouncing. This is a userspace microbenchmark, not the `driver=xdp` data path (#531).
 
 | Metric / Scenario | Baseline | UmemSlab + Vectorized Rings | Improvement |
 | :--- | :--- | :--- | :--- |
@@ -695,7 +695,7 @@ batch_size = 32           # Opportunistic sendmmsg/recvmmsg batching
 
 ### AF_XDP Driver & UMEM Memory Alignment
 
-Nothing to tune yet: the AF_XDP data path is not implemented (#531). `driver=xdp` (or `xdp=true`, `--xdp`) attaches no XDP program, carries tunnel traffic on the kernel UDP socket, and prints a startup warning; `xdp_ifname=` and `xdp_mode=` only change that warning. See [06-troubleshooting.md](06-troubleshooting.md) for checking that no leftover XDP program is attached.
+`driver=xdp` (or `xdp=true`, `--xdp`) is opt-in and experimental (#531). Each RX queue of `xdp_ifname` gets an AF_XDP socket with a 16 MiB UMEM (4096 chunks of 4 KiB), so match the queue count (`ethtool -L`) to `shards`. See [02-configuration.md](02-configuration.md#af_xdp-data-path-driverxdp) for what it bypasses and [06-troubleshooting.md](06-troubleshooting.md) for checking it.
 
 ### CPU Core Pinning, NUMA Node Binding & IRQ Affinity
 

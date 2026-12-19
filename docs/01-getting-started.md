@@ -51,7 +51,7 @@ For comprehensive configuration directives and wire protocol internals, refer to
 
 ### Supported Platforms
 
-`yip` is built specifically for Linux kernel networking primitives (TUN/TAP, multi-queue sockets, vectorized I/O and io_uring; an AF_XDP data path is planned, #531):
+`yip` is built specifically for Linux kernel networking primitives (TUN/TAP, multi-queue sockets, vectorized I/O and io_uring; and an opt-in, experimental AF_XDP data path, #531):
 
 - **Target OS**: Linux (glibc 2.31+ or musl 1.2+)
 - **Architectures**:
@@ -72,7 +72,7 @@ For comprehensive configuration directives and wire protocol internals, refer to
 
 > [!IMPORTANT]
 > **Locked Memory Limit (`LimitMEMLOCK` / `ulimit -l`):**
-> The io_uring datapath allocates non-swappable pinned memory buffers (as will the planned AF_XDP data path, #531). Ensure your user environment or service unit sets locked memory to unlimited (`LimitMEMLOCK=infinity` in systemd or `ulimit -l unlimited` in shell profiles).
+> The io_uring datapath allocates non-swappable pinned memory buffers (as does the AF_XDP data path, `driver=xdp`: 16 MiB per RX queue, #531). Ensure your user environment or service unit sets locked memory to unlimited (`LimitMEMLOCK=infinity` in systemd or `ulimit -l unlimited` in shell profiles).
 
 To assign capabilities to the binary directly on systems without init capability management:
 

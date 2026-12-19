@@ -58,7 +58,7 @@ COLOR_BASELINE = "#737373"     # Slate Gray (Unencapsulated Baseline IP)
 
 # Multi-Core Driver Tiers
 COLOR_AF_XDP = "#ff6600"       # af_xdp_scale UMEM microbenchmark (Neon Orange)
-# The AF_XDP data path is not implemented yet (#531): this series is the
+# Not the driver=xdp data path (#531): this series is the
 # userspace af_xdp_scale microbenchmark (no AF_XDP socket, no NIC), and the
 # figure must say so.
 AF_XDP_SERIES = "AF_XDP UMEM microbench"
@@ -898,7 +898,7 @@ def generate_multicore_scaling_chart(data: dict | None = None) -> str:
 
     # Note
     canvas.note_footer(plot_left, plot_bottom + 52.0,
-                       "AF_XDP line: af_xdp_scale userspace UMEM/AEAD microbenchmark, no NIC; data path not implemented (#531).")
+                       "AF_XDP line: af_xdp_scale userspace UMEM/AEAD microbenchmark, no NIC; not the driver=xdp data path (#531).")
 
     return canvas.render()
 
