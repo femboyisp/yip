@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod enroll;
 pub mod policy;
 pub mod roast_coordinator;
