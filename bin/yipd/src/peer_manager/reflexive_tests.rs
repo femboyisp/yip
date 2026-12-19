@@ -614,6 +614,29 @@ fn a_member_whose_record_moves_is_dialled_at_its_new_address() {
     assert_eq!(a.pm.peers[i].endpoint, Some(y));
 }
 
+/// #527 review: admission records the endpoints it dialled, so a record that
+/// has not moved since is not re-applied over the peer's current endpoint.
+#[test]
+fn an_unchanged_record_is_not_reapplied_after_admission() {
+    let (mut a, _, _) = mesh();
+    let b = generate_keypair();
+    let x: SocketAddr = "198.51.100.44:443".parse().unwrap();
+    let w: SocketAddr = "198.51.100.45:443".parse().unwrap();
+    let rec = mk_record(&test_ca(), 81, b.public, vec![x], 5);
+    let m = a.pm.membership.as_mut().unwrap();
+    assert!(m.ingest_record(rec, now_secs()));
+    a.pm.admit_member(b.public, vec![x], 0);
+    assert_eq!(a.pm.dir_endpoints.get(&b.public), Some(&vec![x]));
+    let j = a.pm.index_of_pubkey(&b.public).unwrap();
+    a.pm.set_endpoint(j, Some(w));
+    a.pm.refresh_member_endpoints(j);
+    assert_eq!(a.pm.peers[j].endpoint, Some(w), "record did not move");
+    // A member admitted with no usable endpoint records nothing.
+    let c = generate_keypair();
+    a.pm.admit_member(c.public, Vec::new(), 0);
+    assert!(!a.pm.dir_endpoints.contains_key(&c.public));
+}
+
 #[test]
 fn the_directory_never_moves_a_configured_peer_a_root_or_a_live_session() {
     let y: SocketAddr = "198.51.100.42:443".parse().unwrap();
