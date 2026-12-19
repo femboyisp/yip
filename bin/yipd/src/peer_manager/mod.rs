@@ -88,6 +88,14 @@ use crate::path::{PathAction, PathKind, PathStage, PathState};
 use crate::relay_set::RelaySet;
 use crate::rendezvous::{RdvEvent, Rendezvous};
 
+/// Outcome of single-pass sharded UDP ingress ([`PeerManager::on_udp_for_shard`], #481).
+pub enum ShardUdpOutcome<'a> {
+    /// Datagram belongs to shard 0 (handshake, control, gossip, or rendezvous).
+    ForwardToShard0,
+    /// Datagram was handled locally on this shard.
+    Local(DispatchOut<'a>),
+}
+
 pub const MAX_JITTER_QUEUE: usize = 1024;
 
 #[derive(Debug, Clone)]
@@ -1363,6 +1371,46 @@ impl PeerManager {
             }
             obf::Reading::NoMatch | obf::Reading::OverBudget => false,
         }
+    }
+
+    /// Single-pass sharded UDP ingress (#481): on worker shards (`shard_id != 0`),
+    /// reads an obfuscated envelope **once** and either signals forwarding to
+    /// shard 0 (control/handshake/rendezvous) or passes the same `Reading`
+    /// directly into the local receive path so forwarding and receiving can
+    /// never disagree and never run `read_envelope` twice.
+    pub fn on_udp_for_shard(
+        &mut self,
+        shard_id: usize,
+        src: SocketAddr,
+        dg: &[u8],
+        now_ms: u64,
+    ) -> ShardUdpOutcome<'_> {
+        if shard_id == 0 {
+            return ShardUdpOutcome::Local(self.on_udp(src, dg, now_ms));
+        }
+        if self.rdv_server_addrs.contains(&src) {
+            return ShardUdpOutcome::ForwardToShard0;
+        }
+        if self.obf_key.is_none() {
+            if crate::sharding::is_peer_control(dg) {
+                return ShardUdpOutcome::ForwardToShard0;
+            }
+            return ShardUdpOutcome::Local(self.on_udp(src, dg, now_ms));
+        }
+        let reading = self.read_envelope_budgeted(src, dg, now_ms);
+        if matches!(
+            reading,
+            obf::Reading::Session { ptype, .. } | obf::Reading::Network { ptype, .. }
+                if crate::sharding::is_peer_control(&[ptype])
+        ) {
+            return ShardUdpOutcome::ForwardToShard0;
+        }
+        let Some(plain) = self.finish_deobf_reading(reading, dg) else {
+            self.metrics.record_drop(1);
+            return ShardUdpOutcome::Local(DispatchOut::None);
+        };
+        let (tun, tun_batch, udp) = own_dispatch(self.on_udp_dispatch(src, &plain, now_ms));
+        ShardUdpOutcome::Local(self.finish_wrapped(tun, tun_batch, udp, now_ms))
     }
 
     /// Enable (or disable) opt-in idle cover traffic (3b Task 4) from the
@@ -3544,6 +3592,7 @@ impl PeerManager {
 
     /// Retrieve summary status telemetry for all known peers.
     pub fn peer_stats(&self) -> Vec<PeerStats> {
+        let now_s = now_secs();
         self.peers
             .iter()
             .map(|p| {
@@ -3577,7 +3626,20 @@ impl PeerManager {
                     _ => (0, 0),
                 };
 
-                let cert_status = "CA Valid".to_string();
+                let cert_status = match &self.membership {
+                    None => "static key",
+                    Some(m)
+                        if m.member_or_admitted_cert_valid(
+                            &p.pubkey,
+                            p.admitted_cert_not_after,
+                            now_s,
+                        ) =>
+                    {
+                        "CA valid"
+                    }
+                    Some(_) => "CA invalid",
+                }
+                .to_string();
                 let mut allowed_ips: Vec<String> = self
                     .peer_routes_v4(&p.pubkey)
                     .into_iter()
