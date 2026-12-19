@@ -386,6 +386,77 @@ fn handshaking_retransmit_chunks_large_init_datagram() {
     }
 }
 
+/// #533: over QUIC (`set_max_egress_len(1162)`), a handshake Init carrying a
+/// membership cert with a post-quantum key (ML-KEM-768 encaps key, 1184 B)
+/// is about 2.5 KB. Every packet of it, first send and retransmit, must fit
+/// the DATAGRAM budget, and the fragments must reassemble into the Init.
+/// Before, `PeerManager` cut it into 1400-byte fragments, which QUIC refused
+/// as too large on every attempt.
+#[test]
+fn cert_bearing_init_is_split_to_the_transport_limit() {
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use yip_membership::cert::cert_signing_body;
+    const LIMIT: usize = 1162;
+    let ca = test_ca();
+    let local = generate_keypair();
+    let sign = SigningKey::from_bytes(&[233u8; 32]);
+    let mut cert = mk_cert(&ca, local.public, sign.verifying_key().to_bytes());
+    cert.tags
+        .push((yip_membership::TAG_PQ_ENCAPS_KEY, vec![0x42; 1184]));
+    cert.ca_sig = ca.sign(&cert_signing_body(&cert)).to_bytes();
+    let membership = Membership::new(
+        vec![ca.verifying_key().to_bytes()],
+        TEST_NET,
+        cert,
+        sign.to_bytes(),
+        empty_roots(),
+        vec!["10.0.0.1:51820".parse().unwrap()],
+    );
+    let peer = PeerConfig {
+        public_key: [7u8; 32],
+        endpoint: Some("10.0.0.9:9000".parse().unwrap()),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[peer],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    pm.set_max_egress_len(LIMIT);
+
+    let check = |out: &[EgressDatagram]| {
+        let mut reassembler = yip_wire::fragment::HandshakeReassembler::new();
+        let mut init = None;
+        for dg in out {
+            assert!(dg.bytes.len() <= LIMIT, "a {}-byte packet", dg.bytes.len());
+            assert_eq!(dg.bytes[0], PacketType::HandshakeFrag as u8);
+            if let Ok(Some(full)) = reassembler.process_datagram_from(None, &dg.bytes) {
+                init = Some(full);
+            }
+        }
+        let init = init.expect("the fragments reassemble");
+        assert_eq!(init[0], PacketType::HandshakeInit as u8);
+        assert!(
+            init.len() > 2_000,
+            "the Init carries the cert ({} B)",
+            init.len()
+        );
+    };
+    let first = pm.on_tun(&dummy_tun_pkt(), 0).to_vec();
+    check(&first);
+    let retx = pm
+        .tick(HANDSHAKE_RETRY_MS + 1)
+        .map(<[_]>::to_vec)
+        .unwrap_or_default();
+    check(&retx);
+}
+
 #[test]
 fn pending_tun_is_capped_while_handshaking() {
     let kp_local = generate_keypair();

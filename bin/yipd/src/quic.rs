@@ -56,8 +56,7 @@ use quinn_proto::congestion;
 use quinn_proto::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn_proto::{
     ClientConfig, ConnectError, Connection, ConnectionHandle, DatagramEvent, Endpoint,
-    EndpointConfig, Event, MtuDiscoveryConfig, RttEstimator, SendDatagramError, ServerConfig,
-    TransportConfig,
+    EndpointConfig, Event, RttEstimator, SendDatagramError, ServerConfig, TransportConfig,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
@@ -66,25 +65,76 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use yip_io::epoll::{read_fd, write_fd, Epoll};
 use yip_io::poll::DispatchOut;
 use yip_io::MAX_WIRE_DATAGRAM;
+use yip_transport::plpmtu::PLPMTU_LADDER;
 
+use crate::handshake::PacketType;
 use crate::peer_manager::PeerManager;
 
 // ── tunables shared with the Task-1 spike (proven; do NOT re-derive) ──────────
 
-/// Reserve subtracted from `max_datagram_size` when picking the FEC symbol size.
-/// NOTE: `max_datagram_size` is already the *application* datagram budget — QUIC's
-/// own per-packet overhead (short header, connection id, packet number, DATAGRAM
-/// frame type/length, AEAD tag) is already subtracted by quinn. This reserve must
-/// therefore cover **yip's own wire framing** that rides inside the DATAGRAM
-/// payload: `yip_wire::HEADER_LEN (15) + TAG_LEN (8) = 23` bytes. 28 leaves a
-/// small margin above that 23. **Do not tighten below 23** or a full-size yip
-/// datagram would exceed the datagram budget and be rejected (`SendDatagramError::TooLarge`).
-const QUIC_YIP_OVERHEAD: usize = 28;
+/// yip's own framing around one FEC symbol, subtracted from QUIC's
+/// `max_datagram_size` when picking the symbol size. `max_datagram_size` is
+/// already the *application* datagram budget (quinn has taken off its short
+/// header, connection id, packet number, DATAGRAM frame header and AEAD tag),
+/// so this covers only what yip wraps a symbol in: `1 (PacketType) +
+/// yip_wire::HEADER_LEN (15) + 8 (wire counter) + 4 (object size) +
+/// yip_wire::TAG_LEN (8) = 36` bytes. A yip *data* datagram is at most
+/// `symbol_size + QUIC_YIP_OVERHEAD` bytes (pinned by
+/// `dataplane::tests::egress_never_exceeds_symbol_plus_quic_yip_overhead`).
+/// Handshake flights are larger and are split to fit
+/// ([`QuicEndpoint::send_yip_datagram`]).
+/// The old value, 28, counted only the yip-wire header and tag (23) plus a
+/// margin, so a full symbol sized from it was 8 bytes too big for the budget.
+pub(crate) const QUIC_YIP_OVERHEAD: usize = 1 + yip_wire::HEADER_LEN + 8 + 4 + yip_wire::TAG_LEN;
 
-/// The raw-UDP-path symbol size (`1200`) is the ceiling; QUIC never uses a
-/// larger FEC symbol than the plain path, only a smaller one on a constrained
-/// path. See [`quic_symbol_size`].
-const QUIC_SYMBOL_CAP: u16 = 1200;
+/// quinn's own cost per DATAGRAM: what `Connection::datagrams().max_size()`
+/// takes off the path MTU (1-RTT short header and connection id, worst-case
+/// packet number, AEAD tag and DATAGRAM frame header).
+/// Measured, not derived from quinn internals: 1200 → 1162. Pinned by
+/// `quic_mtu_carries_the_largest_yip_datagram`.
+const QUIC_DATAGRAM_OVERHEAD: usize = 38;
+
+/// quinn's path MTU (largest UDP payload) for every QUIC connection, both
+/// ways, fixed: `min_mtu == initial_mtu`, PMTUD off ([`transport_config`]).
+///
+/// It is RFC 9000's 1200, which is also quinn's, curl's (ngtcp2) and
+/// Cloudflare quiche's default and, in APNIC's 2022 measurement of real
+/// clients, the most common QUIC packet size. quinn pads Initials (the
+/// client's, and the server's ack-eliciting ones) to `min_mtu`, so the
+/// costume's first packets are 1200 bytes. 1200 + 28 (IPv4) or + 48 (IPv6)
+/// fits every IPv6 path (1280 minimum) and any IPv4 path that carries 1228
+/// bytes, so no packet ever needs IP fragmentation or an ICMP "fragmentation
+/// needed" / "packet too big" to get through.
+const QUIC_MTU: u16 = 1200;
+
+/// The FEC symbol size over QUIC, pinned for each session's life
+/// ([`PeerManager::pin_data_symbol_size`]): yip's PLPMTUD floor tier, 1120.
+/// A full data datagram is `1120 + 36 = 1156` bytes, inside the 1162-byte
+/// DATAGRAM budget quinn offers at [`QUIC_MTU`] (1200 - 38).
+///
+/// Why pinned and fixed (#528, #533):
+/// - quinn's MTU black-hole detector counts a burst of lost packets as MTU
+///   evidence unless the burst holds a packet smaller than one acked since.
+///   Over QUIC nearly every packet is a full-size yip datagram, so plain random
+///   loss trips it, and quinn drops the MTU to `min_mtu` for 60 s.
+/// - When PMTUD raised quinn's MTU to 1452 and yip's PLPMTUD raised the symbol
+///   to its 1320 tier, that drop left a 1162-byte budget, every full-size yip
+///   datagram (up to 1356 B) failed `TooLarge`, and TCP in the tunnel stalled
+///   while ping still worked.
+/// - Raising the floor to 1394 fixed the stall, but quinn pads Initials to the
+///   floor: 1394-byte first packets both ways, outside the 1200-1357 range
+///   QUIC clients send, and dropped by any narrower path that filters ICMP, so
+///   the tunnel never came up there.
+///
+/// With the MTU fixed at `min_mtu` the detector has no evidence (it ignores
+/// packets no larger than `min_mtu`) and nowhere to drop to. Both upgraded
+/// peers use the same size, so neither receiver sees symbols of a length it
+/// does not expect.
+const QUIC_SYMBOL_CAP: u16 = {
+    let sym = PLPMTU_LADDER[0];
+    assert!(sym as usize + QUIC_YIP_OVERHEAD + QUIC_DATAGRAM_OVERHEAD <= QUIC_MTU as usize);
+    sym
+};
 
 /// Deliberately larger than `u32::MAX` (so quinn-proto's pacer early-returns
 /// `None` and the `in_flight + to_send >= window()` gate never trips) but well
@@ -106,15 +156,14 @@ const MAX_QUIC_CONNS: usize = 256;
 /// Timeout for inbound unestablished QUIC handshakes before pruning (#49).
 const QUIC_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// FEC-safe symbol size for a QUIC path whose current `max_datagram_size` is
-/// `mds`: `min(1200, mds − QUIC_YIP_OVERHEAD)`. Computed via `try_from` (no
-/// `as` truncation). With `mds` settling at 1414 on a normal Ethernet path this
-/// stays exactly 1200 (unchanged from the raw path); on a constrained path it
-/// shrinks so a yip datagram always fits one QUIC DATAGRAM frame.
+/// FEC symbol size for a QUIC connection whose `max_datagram_size` is `mds`:
+/// `min(QUIC_SYMBOL_CAP, mds − QUIC_YIP_OVERHEAD)`. At the fixed
+/// [`QUIC_MTU`], `mds` is 1162 and this is exactly 1120; the `min` only
+/// matters if quinn ever offers less.
 fn quic_symbol_size(mds: usize) -> u16 {
     let avail = mds.saturating_sub(QUIC_YIP_OVERHEAD);
     let capped = avail.min(usize::from(QUIC_SYMBOL_CAP));
-    u16::try_from(capped).expect("value <= QUIC_SYMBOL_CAP (1200) fits u16")
+    u16::try_from(capped).expect("value <= QUIC_SYMBOL_CAP (1120) fits u16")
 }
 
 // ── NoCc congestion controller (MANDATORY — see task-1-report.md) ─────────────
@@ -243,20 +292,23 @@ fn install_ring_provider() {
     });
 }
 
-/// The exact `TransportConfig` the Task-1 spike proved: generous datagram
-/// buffers (FEC bursts must never be dropped for lack of space), PMTUD on with a
-/// realistic Ethernet ceiling, RFC 9000's mandatory 1200-byte floor, and — the
-/// critical knob — the [`NoCcFactory`] congestion controller.
+/// The `TransportConfig` the Task-1 spike proved: generous datagram buffers
+/// (FEC bursts must never be dropped for lack of space), a fixed MTU, and —
+/// the critical knob — the [`NoCcFactory`] congestion controller.
+///
+/// `min_mtu == initial_mtu ==` [`QUIC_MTU`] with PMTUD off: the Initials are
+/// 1200 bytes, every packet fits any path with no ICMP needed, and quinn's
+/// black-hole detector cannot lower the MTU (see [`QUIC_SYMBOL_CAP`]). A larger
+/// MTU would buy yip nothing: it sends one DATAGRAM per packet, never above
+/// the pinned symbol plus framing.
 fn transport_config() -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
     cfg.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
     cfg.datagram_send_buffer_size(4 * 1024 * 1024);
 
-    let mut mtud = MtuDiscoveryConfig::default();
-    mtud.upper_bound(1452);
-    cfg.mtu_discovery_config(Some(mtud));
-    cfg.min_mtu(1200);
-    cfg.initial_mtu(1200);
+    cfg.mtu_discovery_config(None);
+    cfg.min_mtu(QUIC_MTU);
+    cfg.initial_mtu(QUIC_MTU);
 
     cfg.congestion_controller_factory(Arc::new(NoCcFactory));
     Arc::new(cfg)
@@ -366,8 +418,17 @@ struct QuicEndpoint {
 impl QuicEndpoint {
     /// Build an endpoint that can both accept and initiate.
     fn new() -> Self {
-        let ep_cfg = Arc::new(EndpointConfig::default());
-        let endpoint = Endpoint::new(ep_cfg, Some(Arc::new(server_config())), true, None);
+        Self::with_endpoint_config(EndpointConfig::default())
+    }
+
+    /// [`QuicEndpoint::new`] with a given `EndpointConfig` (tests seed its RNG).
+    fn with_endpoint_config(ep_cfg: EndpointConfig) -> Self {
+        let endpoint = Endpoint::new(
+            Arc::new(ep_cfg),
+            Some(Arc::new(server_config())),
+            true,
+            None,
+        );
         Self {
             endpoint,
             conns: Vec::new(),
@@ -405,7 +466,9 @@ impl QuicEndpoint {
         data: BytesMut,
         out: &mut Vec<OutPacket>,
     ) {
-        let Self { endpoint, conns } = self;
+        let Self {
+            endpoint, conns, ..
+        } = self;
         let mut resp = Vec::new();
         let Some(event) = endpoint.handle(now, from, None, None, data, &mut resp) else {
             return;
@@ -472,7 +535,9 @@ impl QuicEndpoint {
         recv: &mut Vec<(SocketAddr, Bytes)>,
         newly_up: &mut Vec<usize>,
     ) {
-        let Self { endpoint, conns } = self;
+        let Self {
+            endpoint, conns, ..
+        } = self;
         for entry in conns.iter_mut() {
             entry.conn.handle_timeout(now);
 
@@ -510,6 +575,53 @@ impl QuicEndpoint {
             drain_transmits(&mut entry.conn, now, out);
         }
         conns.retain(|c| !c.dead);
+    }
+
+    /// Hand one yip egress datagram to the connection for `dst`.
+    ///
+    /// `PeerManager` already splits handshake Inits to the DATAGRAM budget
+    /// ([`PeerManager::set_max_egress_len`]), and those `HandshakeFrag`
+    /// packets go as they are. Two kinds of datagram can still exceed the
+    /// 1162-byte budget, and they are split here into `HandshakeFrag` packets
+    /// that the peer's `PeerManager` reassembles:
+    /// - a `HandshakeResp` (about 1196 B with ML-KEM-768), which `PeerManager`
+    ///   sends whole;
+    /// - an `EncryptedControl` frame carrying a single gossip record too large
+    ///   for one datagram (a cert with a post-quantum key is about 1.5 KB).
+    ///
+    /// A `HandshakeInit` sent before the budget was known is split the same
+    /// way. The fragment `message_id` is derived from the datagram's bytes,
+    /// so a retransmitted flight reuses it and its fragments complete one
+    /// reassembly instead of starting another. Anything else goes as is
+    /// ([`QuicEndpoint::send_datagram`]), and is refused if too large.
+    fn send_yip_datagram(
+        &mut self,
+        dst: SocketAddr,
+        bytes: &[u8],
+        now: Instant,
+        out: &mut Vec<OutPacket>,
+    ) -> Result<(), QuicSendError> {
+        let budget = self
+            .conns
+            .iter_mut()
+            .find(|c| c.peer_addr == dst && c.up && !c.dead)
+            .and_then(|c| c.conn.datagrams().max_size());
+        let splittable = matches!(
+            bytes.first(),
+            Some(&t) if t == PacketType::HandshakeInit as u8
+                || t == PacketType::HandshakeResp as u8
+                || t == PacketType::EncryptedControl as u8
+        );
+        match budget {
+            Some(budget) if splittable && bytes.len() > budget => {
+                let id = flight_id(bytes);
+                for frag in yip_wire::fragment::chunk_handshake_datagram(bytes, budget, id) {
+                    self.send_datagram(dst, Bytes::from(frag), now, out)?;
+                }
+                Ok(())
+            }
+            _ => self.send_datagram(dst, Bytes::copy_from_slice(bytes), now, out),
+        }
     }
 
     /// Hand one plain yip datagram to the QUIC connection for `dst` as a single
@@ -566,6 +678,17 @@ impl QuicEndpoint {
     }
 }
 
+/// The `HandshakeFrag` `message_id` for a datagram split at the QUIC egress:
+/// FNV-1a of its bytes. Equal for a verbatim retransmit (so its fragments
+/// fill the same reassembly), and different flights from one sender collide
+/// only by chance (the reassembler then drops the mixed message, as for any
+/// corrupt one, and the next retransmit recovers).
+fn flight_id(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811c_9dc5u32, |h, &b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    })
+}
+
 /// Drain one connection's `poll_transmit` queue into `out`, one UDP datagram per
 /// entry (`max_datagrams = 1`: no GSO batching, one DATAGRAM frame per packet).
 fn drain_transmits(conn: &mut Connection, now: Instant, out: &mut Vec<OutPacket>) {
@@ -601,7 +724,7 @@ fn send_egress(
     out: &mut Vec<OutPacket>,
 ) {
     for d in egress {
-        match qe.send_datagram(d.dst, Bytes::copy_from_slice(&d.bytes), now, out) {
+        match qe.send_yip_datagram(d.dst, &d.bytes, now, out) {
             Ok(()) => {}
             Err(QuicSendError::NoConnection) => {
                 eprintln!(
@@ -658,6 +781,10 @@ pub fn run_quic(
 
     let mut qe = QuicEndpoint::new();
     let start = Instant::now();
+    // The DATAGRAM budget at the fixed MTU, from the start: a handshake Init
+    // built from TUN traffic before any connection is up must already be cut
+    // to it. Refined from the connection's `max_size()` below.
+    manager.set_max_egress_len(usize::from(QUIC_MTU) - QUIC_DATAGRAM_OVERHEAD);
 
     // Client-role peers we must dial; server-role peers are reached by accepting.
     let mut client_peers: Vec<ClientPeer> = peers
@@ -716,7 +843,10 @@ pub fn run_quic(
         // 3. Symbol size: set once, from the first established connection's MDS.
         for mds in newly_up {
             if !symbol_set {
-                manager.set_data_symbol_size(quic_symbol_size(mds));
+                manager.pin_data_symbol_size(quic_symbol_size(mds));
+                // Handshake fragments, control-frame padding and gossip
+                // batches must fit one DATAGRAM too (#533).
+                manager.set_max_egress_len(mds);
                 symbol_set = true;
             }
         }
@@ -827,14 +957,40 @@ mod tests {
         now: Instant,
         pending: Vec<OutPacket>,
         recvd: Vec<(SocketAddr, Vec<u8>)>,
+        /// Drop one in `drop_one_in` delivered packets (both directions); 0 = lossless.
+        drop_one_in: u64,
+        /// Deterministic LCG state for the dropper (no `rand` in tests).
+        rng: u64,
     }
 
     impl TestPair {
         fn new() -> Self {
-            let client_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-            let server_addr: SocketAddr = "127.0.0.1:2".parse().unwrap();
-            let mut client = QuicEndpoint::new();
-            let server = QuicEndpoint::new();
+            Self::with_addrs("127.0.0.1:1", "127.0.0.1:2")
+        }
+
+        fn with_addrs(client_addr: &str, server_addr: &str) -> Self {
+            Self::build(client_addr, server_addr, None)
+        }
+
+        /// Both endpoints' quinn RNGs seeded (connection ids, packet-number
+        /// skips), so a lossy run can be reproduced.
+        fn seeded() -> Self {
+            Self::build("127.0.0.1:1", "127.0.0.1:2", Some([0x52; 32]))
+        }
+
+        fn build(client_addr: &str, server_addr: &str, seed: Option<[u8; 32]>) -> Self {
+            let client_addr: SocketAddr = client_addr.parse().unwrap();
+            let server_addr: SocketAddr = server_addr.parse().unwrap();
+            let endpoint = |seed| {
+                let mut cfg = EndpointConfig::default();
+                cfg.rng_seed(seed);
+                QuicEndpoint::with_endpoint_config(cfg)
+            };
+            let mut client = endpoint(seed);
+            let server = endpoint(seed.map(|mut s| {
+                s[0] ^= 1;
+                s
+            }));
             let now = Instant::now();
             client.connect(now, server_addr).expect("client connect");
             Self {
@@ -845,7 +1001,21 @@ mod tests {
                 now,
                 pending: Vec::new(),
                 recvd: Vec::new(),
+                drop_one_in: 0,
+                rng: 0x5DEE_CE66_D1CE_4E5B,
             }
+        }
+
+        /// Deterministic pseudo-random drop decision (one in `drop_one_in`).
+        fn drop_this(&mut self) -> bool {
+            if self.drop_one_in == 0 {
+                return false;
+            }
+            self.rng = self
+                .rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.rng >> 33).is_multiple_of(self.drop_one_in)
         }
 
         /// One round: drive both endpoints, then deliver every in-flight packet
@@ -863,6 +1033,9 @@ mod tests {
 
             let batch = std::mem::take(&mut self.pending);
             for p in batch {
+                if self.drop_this() {
+                    continue;
+                }
                 if p.dst == self.server_addr {
                     self.server.handle_datagram(
                         self.now,
@@ -899,6 +1072,28 @@ mod tests {
                 .and_then(|c| c.conn.datagrams().max_size())
         }
 
+        /// The client connection's current QUIC path MTU and black-hole count.
+        fn client_path(&mut self) -> (u16, u64) {
+            let stats = self.client.conns[0].conn.stats();
+            (stats.path.current_mtu, stats.path.black_holes_detected)
+        }
+
+        /// The server connection's current QUIC path MTU.
+        fn server_mtu(&mut self) -> u16 {
+            self.server.conns[0].conn.stats().path.current_mtu
+        }
+
+        /// Send one yip egress datagram from the client the way `run_quic`
+        /// does (handshake flights split to fit).
+        fn send_client_yip(&mut self, bytes: &[u8]) -> Result<(), QuicSendError> {
+            let mut out = Vec::new();
+            let r = self
+                .client
+                .send_yip_datagram(self.server_addr, bytes, self.now, &mut out);
+            self.pending.extend(out);
+            r
+        }
+
         fn send_client(&mut self, payload: Bytes) -> Result<(), QuicSendError> {
             let mut out = Vec::new();
             let r = self
@@ -911,12 +1106,13 @@ mod tests {
 
     #[test]
     fn quic_symbol_size_matches_spec() {
-        // Spike: mds 1414 ⇒ 1200 (unchanged from the raw path).
-        assert_eq!(quic_symbol_size(1414), 1200);
-        // Constrained path: 1000 − 28 = 972.
-        assert_eq!(quic_symbol_size(1000), 972);
-        // Exactly at the cap boundary: 1228 − 28 = 1200.
-        assert_eq!(quic_symbol_size(1228), 1200);
+        assert_eq!(QUIC_YIP_OVERHEAD, 36);
+        // yip's PLPMTUD floor tier.
+        assert_eq!(QUIC_SYMBOL_CAP, 1120);
+        // quinn at 1200: mds 1162 ⇒ min(1162 - 36, 1120) = 1120.
+        assert_eq!(quic_symbol_size(1162), 1120);
+        // Constrained path: 1000 − 36 = 964.
+        assert_eq!(quic_symbol_size(1000), 964);
         // Pathologically small: saturates to 0, never underflows/panics.
         assert_eq!(quic_symbol_size(10), 0);
     }
@@ -1080,5 +1276,192 @@ mod tests {
 
         // Stalled unauthenticated connection must be reaped
         assert!(server.conns.is_empty());
+    }
+
+    /// #533: the first packet a QUIC client sends is the padded Initial, and
+    /// its size is the cheapest fingerprint there is. It must be RFC 9000's
+    /// 1200 (quinn's, curl's and Cloudflare quiche's default; browsers send
+    /// 1200 to 1252), over IPv4 and IPv6 alike. The server's first flight
+    /// and every later packet stay within the same MTU, so nothing needs a
+    /// path wider than 1200 + IP + UDP headers.
+    #[test]
+    fn initials_are_browser_sized_and_no_packet_exceeds_the_mtu() {
+        for (client, server, mtu) in [
+            ("127.0.0.1:1", "127.0.0.1:2", 1200usize),
+            ("[::1]:1", "[::1]:2", 1200),
+        ] {
+            let mut pair = TestPair::with_addrs(client, server);
+            pair.client.drive(
+                pair.now,
+                &mut pair.pending,
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+            let first = pair.pending.first().expect("client Initial");
+            assert_eq!(first.bytes.len(), mtu, "client Initial over {client}");
+            assert_eq!(first.bytes[0] & 0xf0, 0xc0, "a long-header Initial");
+
+            let mut largest = 0;
+            for _ in 0..2_000 {
+                largest = pair
+                    .pending
+                    .iter()
+                    .map(|p| p.bytes.len())
+                    .fold(largest, usize::max);
+                pair.round();
+            }
+            assert!(pair.established(), "handshake over {client}");
+            assert_eq!(pair.client_path().0, mtu as u16, "client MTU over {client}");
+            assert_eq!(
+                usize::from(pair.server_mtu()),
+                mtu,
+                "server MTU over {client}"
+            );
+            assert!(largest <= mtu, "a {largest}-byte packet over {client}");
+            let stats = pair.client.conns[0].conn.stats();
+            assert_eq!(stats.path.sent_plpmtud_probes, 0, "PMTUD is off");
+        }
+    }
+
+    #[test]
+    fn quic_mtu_carries_the_largest_yip_datagram() {
+        // QUIC_DATAGRAM_OVERHEAD matches what quinn takes off the path MTU,
+        // and the budget carries a full symbol plus yip's framing.
+        for (client, server) in [("127.0.0.1:1", "127.0.0.1:2"), ("[::1]:1", "[::1]:2")] {
+            let mut pair = TestPair::with_addrs(client, server);
+            pair.run(300);
+            assert!(pair.established(), "handshake must complete first");
+            let (mtu, _) = pair.client_path();
+            let mds = pair.client_max_datagram().expect("established MDS");
+            assert_eq!(
+                usize::from(mtu) - mds,
+                QUIC_DATAGRAM_OVERHEAD,
+                "at MTU {mtu}"
+            );
+            assert_eq!(quic_symbol_size(mds), QUIC_SYMBOL_CAP);
+            assert!(usize::from(QUIC_SYMBOL_CAP) + QUIC_YIP_OVERHEAD <= mds);
+        }
+    }
+
+    /// #528: under random loss quinn's MTU black-hole detector fires (nearly
+    /// every lost packet is a full-size yip datagram, so every loss burst
+    /// looks like an MTU problem) and drops the path MTU to `min_mtu` for
+    /// 60 s. While PMTUD had raised the MTU and yip's symbol with it, that
+    /// left every full-size yip datagram `TooLarge`, and TCP in the tunnel
+    /// stalled. With the MTU fixed at `min_mtu` there is nothing to drop: the
+    /// budget never changes and a full-size yip datagram always fits.
+    #[test]
+    fn black_hole_under_random_loss_keeps_full_size_yip_datagrams() {
+        let largest = usize::from(QUIC_SYMBOL_CAP) + QUIC_YIP_OVERHEAD;
+        let mut pair = TestPair::seeded();
+        pair.run(300);
+        assert!(pair.established(), "handshake must complete first");
+        let mds_before = pair.client_max_datagram().expect("established MDS");
+
+        // 5% random loss, both directions, under a stream of datagrams as
+        // large as quinn allows (what trips its black-hole detector).
+        pair.drop_one_in = 20;
+        for _ in 0..1_500 {
+            for _ in 0..64 {
+                let mds = pair.client_max_datagram().expect("established MDS");
+                if mds != mds_before || mds < largest {
+                    let (mtu, black_holes) = pair.client_path();
+                    panic!(
+                        "datagram budget {mds_before} -> {mds} (largest yip datagram \
+                         {largest}): quinn MTU {mtu}, {black_holes} black hole(s)"
+                    );
+                }
+                pair.send_client(Bytes::from(vec![0xA5u8; mds]))
+                    .expect("a datagram of exactly max_size is accepted");
+            }
+            pair.round();
+        }
+        let (mtu_after, black_holes) = pair.client_path();
+        // quinn counts only packets larger than `min_mtu` as black-hole
+        // evidence; at a fixed MTU of `min_mtu` there are none, so the
+        // detector never fires and the MTU never moves.
+        assert_eq!(black_holes, 0, "no packet exceeds min_mtu");
+        assert_eq!(mtu_after, QUIC_MTU);
+    }
+
+    /// Handshake flights (ML-KEM-768 Init about 1336 B, Resp about 1196 B) and
+    /// a gossip frame with one post-quantum record are larger than the
+    /// 1162-byte DATAGRAM budget. The QUIC egress splits them into
+    /// `HandshakeFrag` packets that fit, and they reassemble into the
+    /// original. Without this the inner handshake was refused as `TooLarge`,
+    /// and the tunnel never came up wherever quinn could not raise its MTU (a
+    /// narrow, ICMP-filtered path).
+    #[test]
+    fn oversized_handshake_flights_are_split_to_fit_a_datagram() {
+        for (client, server) in [("127.0.0.1:1", "127.0.0.1:2"), ("[::1]:1", "[::1]:2")] {
+            let mut pair = TestPair::with_addrs(client, server);
+            pair.run(300);
+            assert!(pair.established(), "handshake must complete first");
+            let mds = pair.client_max_datagram().expect("established MDS");
+
+            for (ptype, len) in [
+                (PacketType::HandshakeInit, 1336usize),
+                (PacketType::HandshakeResp, 1196),
+                // A gossip frame holding one record with a post-quantum cert.
+                (PacketType::EncryptedControl, 1520),
+            ] {
+                let mut flight: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+                flight[0] = ptype as u8;
+                pair.recvd.clear();
+                pair.send_client_yip(&flight)
+                    .expect("an oversized handshake flight is split, not refused");
+                pair.run(30);
+
+                let mut reassembler = yip_wire::fragment::HandshakeReassembler::new();
+                let mut assembled = None;
+                for (_, bytes) in &pair.recvd {
+                    assert!(
+                        bytes.len() <= mds,
+                        "a {}-byte fragment over {mds}",
+                        bytes.len()
+                    );
+                    if bytes.len() == flight.len() {
+                        assembled = Some(bytes.clone());
+                    } else if let Ok(Some(full)) =
+                        reassembler.process_datagram_from(Some(pair.client_addr), bytes)
+                    {
+                        assembled = Some(full);
+                    }
+                }
+                assert_eq!(
+                    assembled.as_deref(),
+                    Some(flight.as_slice()),
+                    "{ptype:?} of {len} B over {client} (budget {mds})"
+                );
+            }
+
+            // A retransmitted flight reuses its fragment id, so its fragments
+            // fill the reassembly the first send started.
+            let mut flight = vec![0x11u8; 1400];
+            flight[0] = PacketType::HandshakeResp as u8;
+            let ids = |pair: &mut TestPair| {
+                pair.recvd.clear();
+                pair.send_client_yip(&flight).expect("split");
+                pair.run(30);
+                pair.recvd
+                    .iter()
+                    .map(|(_, b)| u32::from_be_bytes(b[2..6].try_into().unwrap()))
+                    .collect::<Vec<_>>()
+            };
+            let first = ids(&mut pair);
+            assert!(first.len() > 1 && first.iter().all(|&id| id == first[0]));
+            assert_eq!(ids(&mut pair), first, "a retransmit reuses the id");
+
+            // Anything else still goes whole, or not at all: data, and a
+            // `HandshakeFrag` (already split by `PeerManager`, never re-split).
+            for ptype in [PacketType::Data, PacketType::HandshakeFrag] {
+                let mut dg = vec![0u8; mds + 1];
+                dg[0] = ptype as u8;
+                assert!(matches!(
+                    pair.send_client_yip(&dg),
+                    Err(QuicSendError::Datagram(SendDatagramError::TooLarge))
+                ));
+            }
+        }
     }
 }

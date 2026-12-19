@@ -520,6 +520,9 @@ pub struct DataPlane {
     pub plpmtu: PlpmtuController,
     /// Dynamic underlay path MTU and TCP MSS clamping manager.
     pub pmtu: PmtuManager,
+    /// The symbol size is fixed for life ([`Self::pin_symbol_size`]): no
+    /// PLPMTUD probes, and neither a black hole nor a roam drops it to the floor.
+    symbol_pinned: bool,
     /// Consecutive loss reporting intervals exhibiting MTU blackhole size asymmetry.
     pub consecutive_blackhole_intervals: u8,
     /// Optional DAITA probabilistic state machine engine for traffic analysis defense.
@@ -890,6 +893,7 @@ impl DataPlane {
             open_failures: OpenFailures::default(),
             plpmtu: PlpmtuController::new(),
             pmtu: PmtuManager::new(),
+            symbol_pinned: false,
             consecutive_blackhole_intervals: 0,
             daita_engine: None,
             egress_scratch: Vec::new(),
@@ -944,10 +948,12 @@ impl DataPlane {
         if self.peer_addr != addr {
             let is_initial = self.peer_addr.port() == 0 && self.peer_addr.ip().is_unspecified();
             if !is_initial {
-                let floor = self.plpmtu.reset_to_floor();
-                self.transport.set_symbol_size(floor);
-                self.pmtu.on_blackhole_detected();
-                self.pmtu.update_confirmed_symbol_size(floor);
+                if !self.symbol_pinned {
+                    let floor = self.plpmtu.reset_to_floor();
+                    self.transport.set_symbol_size(floor);
+                    self.pmtu.on_blackhole_detected();
+                    self.pmtu.update_confirmed_symbol_size(floor);
+                }
                 self.consecutive_blackhole_intervals = 0;
                 self.rtt.reset();
                 self.detector.set_retry_ms(NACK_RETRY_DEFAULT_MS);
@@ -1149,6 +1155,22 @@ impl DataPlane {
     pub(crate) fn set_created_on_ratchet_clock(&mut self, ms: u64) {
         self.created_ms = Some(ms);
         self.next_key_event = 0;
+    }
+
+    /// Keep the current symbol size for this session's life, for a transport
+    /// whose datagram budget is fixed and always carries a full symbol (QUIC,
+    /// #533). PLPMTUD stops: nothing larger fits, and its probes would only be
+    /// refused. Neither a black hole nor a roam drops the size to the floor,
+    /// which would leave this side's size different from the peer's. The TCP
+    /// MSS clamp is set from the symbol, for IPv6 too (below RFC 8200's 1220
+    /// if need be), so a full-size TCP segment the clamped side's peer sends
+    /// seals into one symbol (K = 1) instead of two. L2/TAP frames are not
+    /// clamped.
+    pub fn pin_symbol_size(&mut self) {
+        self.symbol_pinned = true;
+        self.pmtu
+            .update_confirmed_symbol_size(self.transport.symbol_size());
+        self.pmtu.allow_ipv6_mss_below_minimum();
     }
 
     /// How long the system has spent suspended (see [`yip_io::clock`]). The
@@ -2342,7 +2364,9 @@ impl DataPlane {
                             self.consecutive_blackhole_intervals.saturating_add(1);
                         if self.consecutive_blackhole_intervals >= 2 {
                             self.consecutive_blackhole_intervals = 0;
-                            if let Some(floor) = self.plpmtu.on_blackhole() {
+                            if self.symbol_pinned {
+                                // The transport always carries the pinned size.
+                            } else if let Some(floor) = self.plpmtu.on_blackhole() {
                                 self.transport.set_symbol_size(floor);
                                 self.pmtu.on_blackhole_detected();
                                 self.pmtu.update_confirmed_symbol_size(floor);
@@ -2533,7 +2557,9 @@ impl DataPlane {
                 probe_id,
                 accepted_symbol_size,
             } => {
-                if let Some(new_sym) = self.plpmtu.on_ack(probe_id, accepted_symbol_size) {
+                if self.symbol_pinned {
+                    // We send no probes; an ack can only be stale or forged.
+                } else if let Some(new_sym) = self.plpmtu.on_ack(probe_id, accepted_symbol_size) {
                     if new_sym > self.transport.symbol_size() {
                         self.transport.set_symbol_size(new_sym);
                     }
@@ -2679,7 +2705,12 @@ impl DataPlane {
         let quiet = !self.is_active(now_ms) && since_feedback < self.keepalive_interval_ms;
         if since_feedback < self.feedback_interval_ms || quiet {
             // Check if PLPMTUD has an in-band probe to emit between feedback ticks
-            if let Some((probe_id, target_symbol_size, pad_len)) = self.plpmtu.on_tick(now_ms) {
+            let probe = if self.symbol_pinned {
+                None
+            } else {
+                self.plpmtu.on_tick(now_ms)
+            };
+            if let Some((probe_id, target_symbol_size, pad_len)) = probe {
                 let probe = ControlFrame::MtuProbe {
                     probe_id,
                     target_symbol_size,
@@ -3574,6 +3605,101 @@ mod tests {
         assert_eq!(a.transport.symbol_size(), 1120);
         assert_eq!(a.plpmtu.current_symbol_size(), 1120);
         assert_eq!(a.pmtu.tun_mtu(), 1184);
+    }
+
+    /// #533: a pinned data plane (QUIC mode) keeps its symbol size for life:
+    /// no PLPMTUD probes, no climb on a probe ack, no drop to the floor on a
+    /// roam (the floor is 1120 too, but a raw-path roam also resets the PMTU
+    /// state), and the MSS clamp follows the symbol so a full-size TCP segment
+    /// seals into one symbol.
+    #[test]
+    fn pinned_symbol_size_never_moves_and_clamps_mss_to_it() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.transport.set_symbol_size(1120);
+        a.pin_symbol_size();
+        assert_eq!(a.pmtu.confirmed_symbol_size(), 1120);
+        // 1120 - 28 (seal) = 1092-byte inner packets: IPv4 MSS 1052.
+        assert_eq!(a.pmtu.max_mss_for_packet(false), 1052);
+        // IPv6 too, below RFC 8200's 1220 floor, so a full segment is one symbol.
+        assert_eq!(a.pmtu.max_mss_for_packet(true), 1032);
+
+        // An idle minute of ticks: the unpinned peer sends PLPMTUD probes
+        // (padded to their tier, so over 1000 B), the pinned one none.
+        let mut largest = [0usize; 2];
+        for now in (1_000..61_000u64).step_by(10) {
+            for (i, dp) in [&mut a, &mut b].into_iter().enumerate() {
+                if let Some(out) = dp.tick(now) {
+                    for d in out {
+                        largest[i] = largest[i].max(d.bytes.len());
+                    }
+                }
+            }
+        }
+        assert!(
+            largest[1] > 1_000,
+            "premise: the unpinned side probes ({largest:?})"
+        );
+        assert!(
+            largest[0] < 1_000,
+            "the pinned side sent a probe ({largest:?})"
+        );
+
+        // A probe ack (stale or forged: we sent none) does not raise it.
+        let ack = ControlFrame::MtuProbeAck {
+            probe_id: 1,
+            accepted_symbol_size: 1320,
+        };
+        let sealed = b.session.seal(&ack.encode()).unwrap();
+        let mut dg = vec![PacketType::Control as u8];
+        dg.extend_from_slice(&sealed.counter.to_be_bytes());
+        dg.extend_from_slice(&sealed.ciphertext);
+        let _ = a.on_udp_datagram(&dg, 61_000);
+        assert_eq!(a.transport.symbol_size(), 1120);
+
+        // A roam does not drop it to the 1120 floor.
+        a.set_peer_addr("203.0.113.99:51820".parse().unwrap());
+        assert_eq!(a.transport.symbol_size(), 1120);
+        assert_eq!(a.pmtu.confirmed_symbol_size(), 1120);
+    }
+
+    /// #533: two intervals of size-dependent loss (large packets lost, small
+    /// ones delivered) drop an unpinned plane to the PLPMTUD floor; a pinned
+    /// one keeps its size, so it never differs from the peer's.
+    #[test]
+    fn pinned_symbol_size_survives_a_size_differential_black_hole() {
+        for pinned in [false, true] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            assert_eq!(a.plpmtu.on_ack(1, 1320), Some(1320));
+            a.transport.set_symbol_size(1320);
+            if pinned {
+                a.pin_symbol_size();
+            }
+            for interval in 0..2u64 {
+                let base = interval * 20;
+                for i in base + 1..=base + 10 {
+                    a.sent_log.insert(i, FlowClass::Bulk, 1320);
+                }
+                for i in base + 11..=base + 20 {
+                    a.sent_log.insert(i, FlowClass::Ack, 100);
+                }
+                let missing: Vec<u64> = (base + 1..=base + 9).collect();
+                let report = yip_transport::LossReport {
+                    delivered_count: 11,
+                    high_counter: base + 20,
+                    missing,
+                };
+                let sealed = b
+                    .session
+                    .seal(&ControlFrame::Feedback(report).encode())
+                    .unwrap();
+                let mut dg = vec![PacketType::Control as u8];
+                dg.extend_from_slice(&sealed.counter.to_be_bytes());
+                dg.extend_from_slice(&sealed.ciphertext);
+                let _ = a.on_udp_datagram(&dg, 100 + interval);
+            }
+            let want = if pinned { 1320 } else { 1120 };
+            assert_eq!(a.transport.symbol_size(), want, "pinned={pinned}");
+        }
     }
 
     #[test]
@@ -6426,6 +6552,51 @@ mod tests {
             );
             assert_eq!(20 + 8 + udp_payload_len, mtu + IPV4_WIRE_OVERHEAD);
             assert_eq!(40 + 8 + udp_payload_len, expected_ipv6_outer);
+        }
+    }
+
+    /// Largest egress datagram `a` emits for 40 TUN packets of `inner_len`
+    /// bytes (IPv4/TCP-shaped, so they go through flow classing like real data).
+    fn max_egress_for(a: &mut DataPlane, inner_len: usize) -> usize {
+        use yip_io::poll::Dispatch;
+        let mut max = 0;
+        for n in 0..40u64 {
+            let mut inner = vec![0u8; inner_len];
+            inner[0] = 0x45;
+            inner[2..4].copy_from_slice(&u16::try_from(inner_len).unwrap().to_be_bytes());
+            inner[9] = 6;
+            let mut out = Vec::new();
+            <DataPlane as Dispatch>::on_tun(a, &inner, 1_000 + n, &mut out);
+            for d in &out {
+                max = max.max(d.bytes.len());
+            }
+        }
+        max
+    }
+
+    /// QUIC mode sizes symbols as `max_datagram_size - QUIC_YIP_OVERHEAD`
+    /// (#528); that is only safe if no egress datagram is ever larger than
+    /// `symbol_size + QUIC_YIP_OVERHEAD`, whatever the inner packet size.
+    #[test]
+    fn egress_never_exceeds_symbol_plus_quic_yip_overhead() {
+        use crate::quic::QUIC_YIP_OVERHEAD;
+        for symbol in [1120u16, 1126, 1200, 1320] {
+            let mut tight = false;
+            for inner_len in [100usize, 1000, 1100, 1200, 1300, 1380, 1400] {
+                let (mut a, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+                a.transport.set_symbol_size(symbol);
+                let max = max_egress_for(&mut a, inner_len);
+                assert!(
+                    max <= usize::from(symbol) + QUIC_YIP_OVERHEAD,
+                    "symbol {symbol}, inner {inner_len}: egress {max} B exceeds \
+                     symbol + QUIC_YIP_OVERHEAD ({QUIC_YIP_OVERHEAD})"
+                );
+                tight |= max == usize::from(symbol) + QUIC_YIP_OVERHEAD;
+            }
+            assert!(
+                tight,
+                "symbol {symbol}: QUIC_YIP_OVERHEAD is larger than needed"
+            );
         }
     }
 }

@@ -181,6 +181,9 @@ pub struct PmtuManager {
     tier: UnderlayTier,
     tun_mtu: u16,
     confirmed_symbol_size: u16,
+    /// Clamp IPv6 TCP below the RFC 8200 floor of 1220 when the symbol is
+    /// smaller ([`Self::allow_ipv6_mss_below_minimum`]). Off by default.
+    ipv6_below_minimum: bool,
 }
 
 impl Default for PmtuManager {
@@ -196,6 +199,7 @@ impl PmtuManager {
             tier: UnderlayTier::Standard1500,
             tun_mtu: 1420,
             confirmed_symbol_size: 1420 + CRYPTO_SEAL_OVERHEAD,
+            ipv6_below_minimum: false,
         }
     }
 
@@ -206,6 +210,7 @@ impl PmtuManager {
             tier,
             tun_mtu,
             confirmed_symbol_size: tun_mtu + CRYPTO_SEAL_OVERHEAD,
+            ipv6_below_minimum: false,
         }
     }
 
@@ -235,6 +240,16 @@ impl PmtuManager {
         self.confirmed_symbol_size
     }
 
+    /// Let IPv6 TCP be clamped below [`RFC8200_MIN_IPV6_MSS`] (down to
+    /// [`RFC879_MIN_IPV4_MSS`]) when the confirmed symbol carries less. For a
+    /// symbol fixed below 1308 bytes (QUIC's 1120, #533): a full 1220-byte
+    /// IPv6 segment would seal into two symbols. RFC 8200's 1280 is a floor on
+    /// link MTU; a smaller MSS option is valid TCP and only asks the peer to
+    /// send smaller segments.
+    pub fn allow_ipv6_mss_below_minimum(&mut self) {
+        self.ipv6_below_minimum = true;
+    }
+
     /// Update the confirmed FEC symbol size from the PLPMTU controller.
     pub fn update_confirmed_symbol_size(&mut self, symbol_size: u16) {
         self.confirmed_symbol_size = symbol_size;
@@ -252,6 +267,9 @@ impl PmtuManager {
             .confirmed_symbol_size
             .saturating_sub(CRYPTO_SEAL_OVERHEAD);
         let effective_mtu = self.tun_mtu.min(tier_mtu);
+        if is_ipv6 && self.ipv6_below_minimum {
+            return effective_mtu.saturating_sub(60).max(RFC879_MIN_IPV4_MSS);
+        }
         max_mss_for_mtu(effective_mtu, is_ipv6)
     }
 

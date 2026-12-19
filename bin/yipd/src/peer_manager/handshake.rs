@@ -86,10 +86,11 @@ impl PeerManager {
                 return None;
             }
         };
-        let pkts = if init_pkt.len() > 1400 {
+        let frag_len = handshake_frag_len_for(self.max_egress_len);
+        let pkts = if init_pkt.len() > frag_len {
             yip_wire::fragment::chunk_handshake_datagram(
                 &init_pkt,
-                1400,
+                frag_len,
                 self.junk_rng.next_u64() as u32,
             )
         } else {
@@ -418,6 +419,9 @@ impl PeerManager {
                     self.data_symbol_size,
                 ));
                 dp.set_clock_offset(self.fresh_clock_offset());
+                if self.data_symbol_pinned {
+                    dp.pin_symbol_size();
+                }
                 if self.num_shards > 1 {
                     dp.set_shard(self.shard_id, self.num_shards);
                 }
@@ -532,6 +536,9 @@ impl PeerManager {
                     self.data_symbol_size,
                 ));
                 dp.set_clock_offset(self.fresh_clock_offset());
+                if self.data_symbol_pinned {
+                    dp.pin_symbol_size();
+                }
                 if self.num_shards > 1 {
                     dp.set_shard(self.shard_id, self.num_shards);
                 }
