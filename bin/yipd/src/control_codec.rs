@@ -70,6 +70,11 @@ fn erase(slot: &mut Option<[u8; 32]>) {
     *slot = None;
 }
 
+/// Bytes [`ControlCodec::seal`] adds around a payload: packet type (1),
+/// nonce (8), inner type and length (3), AEAD tag (16). A frame never pads
+/// below `payload + SEAL_OVERHEAD`.
+pub const SEAL_OVERHEAD: usize = 1 + 8 + 3 + 16;
+
 /// In-session encrypted control codec with uniform padding and anti-replay protection.
 pub struct ControlCodec {
     send_cipher: ChaCha20Poly1305Cipher,

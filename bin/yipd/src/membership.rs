@@ -130,6 +130,10 @@ pub struct Membership {
     /// fire when `tick_digest`'s `obf_on` is true (3a) — stored and compared,
     /// never re-derived per-tick.
     digest_ms: u64,
+    /// Max encoded size of a multi-record `Records` message:
+    /// [`MAX_GOSSIP_RECORDS_LEN`], or less when the transport carries smaller
+    /// datagrams ([`Membership::set_max_records_len`], QUIC, #533).
+    max_records_len: usize,
 }
 
 /// Build and sign a `Record` for `cert`/`endpoints`/`seq` with the member's
@@ -155,9 +159,9 @@ fn build_signed_record(
     r
 }
 
-/// Group `recs`, in order, into `Records` messages of at most
-/// [`MAX_GOSSIP_RECORDS_LEN`] encoded bytes, at least one record each.
-fn split_records(recs: impl Iterator<Item = Record>) -> Vec<GossipMsg> {
+/// Group `recs`, in order, into `Records` messages of at most `max_len`
+/// encoded bytes, at least one record each.
+fn split_records(recs: impl Iterator<Item = Record>, max_len: usize) -> Vec<GossipMsg> {
     // Message tag and count.
     const HEADER: usize = 1 + 2;
     let mut out = Vec::new();
@@ -169,7 +173,7 @@ fn split_records(recs: impl Iterator<Item = Record>) -> Vec<GossipMsg> {
         rec.encode(&mut encoded);
         // Each record is length-prefixed.
         let rec_len = 2 + encoded.len();
-        if !batch.is_empty() && len + rec_len > MAX_GOSSIP_RECORDS_LEN {
+        if !batch.is_empty() && len + rec_len > max_len {
             out.push(GossipMsg::Records(std::mem::take(&mut batch)));
             len = HEADER;
         }
@@ -211,6 +215,7 @@ impl Membership {
             sign_priv: own_sign_priv,
             last_digest_ms: None,
             digest_ms: GOSSIP_INTERVAL_MS,
+            max_records_len: MAX_GOSSIP_RECORDS_LEN,
         };
         m.insert_record(own_record);
         m
@@ -386,6 +391,14 @@ impl Membership {
         changed
     }
 
+    /// Cap multi-record `Records` messages at `len` encoded bytes, never above
+    /// [`MAX_GOSSIP_RECORDS_LEN`]: for a transport that carries smaller
+    /// datagrams (QUIC, #533). A single record larger than `len` still goes
+    /// out alone; the transport splits that frame.
+    pub fn set_max_records_len(&mut self, len: usize) {
+        self.max_records_len = len.min(MAX_GOSSIP_RECORDS_LEN);
+    }
+
     /// Anti-entropy step. `now` is WALL-CLOCK seconds (forwarded to
     /// `ingest_record` when processing `Records`; unused otherwise).
     ///
@@ -418,7 +431,7 @@ impl Membership {
             }
             GossipMsg::PullRequest(ids) => {
                 let recs = ids.iter().filter_map(|nid| self.directory.get(nid));
-                split_records(recs.cloned())
+                split_records(recs.cloned(), self.max_records_len)
             }
             GossipMsg::Records(recs) => {
                 for r in recs {

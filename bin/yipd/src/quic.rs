@@ -127,8 +127,9 @@ const QUIC_MTU: u16 = 1200;
 ///   the tunnel never came up there.
 ///
 /// With the MTU fixed at `min_mtu` the detector has no evidence (it ignores
-/// packets no larger than `min_mtu`) and nowhere to drop to. And both peers use the same size, so neither
-/// receiver sees symbols of a length it does not expect.
+/// packets no larger than `min_mtu`) and nowhere to drop to. Both upgraded
+/// peers use the same size, so neither receiver sees symbols of a length it
+/// does not expect.
 const QUIC_SYMBOL_CAP: u16 = {
     let sym = PLPMTU_LADDER[0];
     assert!(sym as usize + QUIC_YIP_OVERHEAD + QUIC_DATAGRAM_OVERHEAD <= QUIC_MTU as usize);
@@ -155,15 +156,14 @@ const MAX_QUIC_CONNS: usize = 256;
 /// Timeout for inbound unestablished QUIC handshakes before pruning (#49).
 const QUIC_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// FEC-safe symbol size for a QUIC path whose current `max_datagram_size` is
-/// `mds`: `min(1200, mds − QUIC_YIP_OVERHEAD)`. Computed via `try_from` (no
-/// `as` truncation). With `mds` settling at 1414 on a normal Ethernet path this
-/// stays exactly 1200 (unchanged from the raw path); on a constrained path it
-/// shrinks so a yip datagram always fits one QUIC DATAGRAM frame.
+/// FEC symbol size for a QUIC connection whose `max_datagram_size` is `mds`:
+/// `min(QUIC_SYMBOL_CAP, mds − QUIC_YIP_OVERHEAD)`. At the fixed
+/// [`QUIC_MTU`], `mds` is 1162 and this is exactly 1120; the `min` only
+/// matters if quinn ever offers less.
 fn quic_symbol_size(mds: usize) -> u16 {
     let avail = mds.saturating_sub(QUIC_YIP_OVERHEAD);
     let capped = avail.min(usize::from(QUIC_SYMBOL_CAP));
-    u16::try_from(capped).expect("value <= QUIC_SYMBOL_CAP (1200) fits u16")
+    u16::try_from(capped).expect("value <= QUIC_SYMBOL_CAP (1120) fits u16")
 }
 
 // ── NoCc congestion controller (MANDATORY — see task-1-report.md) ─────────────
@@ -413,9 +413,6 @@ struct ConnEntry {
 struct QuicEndpoint {
     endpoint: Endpoint,
     conns: Vec<ConnEntry>,
-    /// Next `message_id` for a handshake flight this endpoint splits to fit
-    /// a DATAGRAM frame (see [`QuicEndpoint::send_yip_datagram`]).
-    next_frag_id: u32,
 }
 
 impl QuicEndpoint {
@@ -432,14 +429,9 @@ impl QuicEndpoint {
             true,
             None,
         );
-        let mut seed = [0u8; 4];
-        // Fragment ids only need to differ between this sender's flights; a
-        // fixed start is harmless if the OS RNG is unavailable.
-        let _ = getrandom::fill(&mut seed);
         Self {
             endpoint,
             conns: Vec::new(),
-            next_frag_id: u32::from_le_bytes(seed),
         }
     }
 
@@ -585,15 +577,23 @@ impl QuicEndpoint {
         conns.retain(|c| !c.dead);
     }
 
-    /// Hand one yip egress datagram to the connection for `dst`. A handshake
-    /// flight (`HandshakeInit` / `HandshakeResp`) larger than the connection's
-    /// DATAGRAM budget is split into `HandshakeFrag` packets that fit, which
-    /// the peer's `PeerManager` reassembles as it does on the raw path. The
-    /// ML-KEM-768 Init (about 1336 B) and Resp (about 1196 B) never fit the
-    /// 1162-byte budget. `PeerManager` only splits flights above 1400 bytes,
-    /// which suits raw UDP, so without this the tunnel never came up on a path
-    /// where quinn cannot rise above its floor.
-    /// Any other datagram goes as is ([`QuicEndpoint::send_datagram`]).
+    /// Hand one yip egress datagram to the connection for `dst`.
+    ///
+    /// `PeerManager` already splits handshake Inits to the DATAGRAM budget
+    /// ([`PeerManager::set_max_egress_len`]), and those `HandshakeFrag`
+    /// packets go as they are. Two kinds of datagram can still exceed the
+    /// 1162-byte budget, and they are split here into `HandshakeFrag` packets
+    /// that the peer's `PeerManager` reassembles:
+    /// - a `HandshakeResp` (about 1196 B with ML-KEM-768), which `PeerManager`
+    ///   sends whole;
+    /// - an `EncryptedControl` frame carrying a single gossip record too large
+    ///   for one datagram (a cert with a post-quantum key is about 1.5 KB).
+    ///
+    /// A `HandshakeInit` sent before the budget was known is split the same
+    /// way. The fragment `message_id` is derived from the datagram's bytes,
+    /// so a retransmitted flight reuses it and its fragments complete one
+    /// reassembly instead of starting another. Anything else goes as is
+    /// ([`QuicEndpoint::send_datagram`]), and is refused if too large.
     fn send_yip_datagram(
         &mut self,
         dst: SocketAddr,
@@ -606,14 +606,15 @@ impl QuicEndpoint {
             .iter_mut()
             .find(|c| c.peer_addr == dst && c.up && !c.dead)
             .and_then(|c| c.conn.datagrams().max_size());
-        let is_flight = matches!(
+        let splittable = matches!(
             bytes.first(),
-            Some(&t) if t == PacketType::HandshakeInit as u8 || t == PacketType::HandshakeResp as u8
+            Some(&t) if t == PacketType::HandshakeInit as u8
+                || t == PacketType::HandshakeResp as u8
+                || t == PacketType::EncryptedControl as u8
         );
         match budget {
-            Some(budget) if is_flight && bytes.len() > budget => {
-                let id = self.next_frag_id;
-                self.next_frag_id = id.wrapping_add(1);
+            Some(budget) if splittable && bytes.len() > budget => {
+                let id = flight_id(bytes);
                 for frag in yip_wire::fragment::chunk_handshake_datagram(bytes, budget, id) {
                     self.send_datagram(dst, Bytes::from(frag), now, out)?;
                 }
@@ -675,6 +676,17 @@ impl QuicEndpoint {
             }
         }
     }
+}
+
+/// The `HandshakeFrag` `message_id` for a datagram split at the QUIC egress:
+/// FNV-1a of its bytes. Equal for a verbatim retransmit (so its fragments
+/// fill the same reassembly), and different flights from one sender collide
+/// only by chance (the reassembler then drops the mixed message, as for any
+/// corrupt one, and the next retransmit recovers).
+fn flight_id(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811c_9dc5u32, |h, &b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    })
 }
 
 /// Drain one connection's `poll_transmit` queue into `out`, one UDP datagram per
@@ -769,6 +781,10 @@ pub fn run_quic(
 
     let mut qe = QuicEndpoint::new();
     let start = Instant::now();
+    // The DATAGRAM budget at the fixed MTU, from the start: a handshake Init
+    // built from TUN traffic before any connection is up must already be cut
+    // to it. Refined from the connection's `max_size()` below.
+    manager.set_max_egress_len(usize::from(QUIC_MTU) - QUIC_DATAGRAM_OVERHEAD);
 
     // Client-role peers we must dial; server-role peers are reached by accepting.
     let mut client_peers: Vec<ClientPeer> = peers
@@ -828,6 +844,9 @@ pub fn run_quic(
         for mds in newly_up {
             if !symbol_set {
                 manager.pin_data_symbol_size(quic_symbol_size(mds));
+                // Handshake fragments, control-frame padding and gossip
+                // batches must fit one DATAGRAM too (#533).
+                manager.set_max_egress_len(mds);
                 symbol_set = true;
             }
         }
@@ -1365,12 +1384,13 @@ mod tests {
         assert_eq!(mtu_after, QUIC_MTU);
     }
 
-    /// The ML-KEM-768 `HandshakeInit` (about 1336 B) is larger than the
-    /// browser-sized DATAGRAM budget, and `PeerManager` only splits flights
-    /// above 1400 B. The QUIC egress splits it into `HandshakeFrag` packets
-    /// that fit, and they reassemble into the original flight. Without this,
-    /// the inner handshake was refused as `TooLarge` and the tunnel never came
-    /// up wherever quinn could not raise its MTU (a narrow, ICMP-filtered path).
+    /// Handshake flights (ML-KEM-768 Init about 1336 B, Resp about 1196 B) and
+    /// a gossip frame with one post-quantum record are larger than the
+    /// 1162-byte DATAGRAM budget. The QUIC egress splits them into
+    /// `HandshakeFrag` packets that fit, and they reassemble into the
+    /// original. Without this the inner handshake was refused as `TooLarge`,
+    /// and the tunnel never came up wherever quinn could not raise its MTU (a
+    /// narrow, ICMP-filtered path).
     #[test]
     fn oversized_handshake_flights_are_split_to_fit_a_datagram() {
         for (client, server) in [("127.0.0.1:1", "127.0.0.1:2"), ("[::1]:1", "[::1]:2")] {
@@ -1382,6 +1402,8 @@ mod tests {
             for (ptype, len) in [
                 (PacketType::HandshakeInit, 1336usize),
                 (PacketType::HandshakeResp, 1196),
+                // A gossip frame holding one record with a post-quantum cert.
+                (PacketType::EncryptedControl, 1520),
             ] {
                 let mut flight: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
                 flight[0] = ptype as u8;
@@ -1413,13 +1435,33 @@ mod tests {
                 );
             }
 
-            // Anything else still goes whole, or not at all.
-            let mut data = vec![0u8; mds + 1];
-            data[0] = PacketType::Data as u8;
-            assert!(matches!(
-                pair.send_client_yip(&data),
-                Err(QuicSendError::Datagram(SendDatagramError::TooLarge))
-            ));
+            // A retransmitted flight reuses its fragment id, so its fragments
+            // fill the reassembly the first send started.
+            let mut flight = vec![0x11u8; 1400];
+            flight[0] = PacketType::HandshakeResp as u8;
+            let ids = |pair: &mut TestPair| {
+                pair.recvd.clear();
+                pair.send_client_yip(&flight).expect("split");
+                pair.run(30);
+                pair.recvd
+                    .iter()
+                    .map(|(_, b)| u32::from_be_bytes(b[2..6].try_into().unwrap()))
+                    .collect::<Vec<_>>()
+            };
+            let first = ids(&mut pair);
+            assert!(first.len() > 1 && first.iter().all(|&id| id == first[0]));
+            assert_eq!(ids(&mut pair), first, "a retransmit reuses the id");
+
+            // Anything else still goes whole, or not at all: data, and a
+            // `HandshakeFrag` (already split by `PeerManager`, never re-split).
+            for ptype in [PacketType::Data, PacketType::HandshakeFrag] {
+                let mut dg = vec![0u8; mds + 1];
+                dg[0] = ptype as u8;
+                assert!(matches!(
+                    pair.send_client_yip(&dg),
+                    Err(QuicSendError::Datagram(SendDatagramError::TooLarge))
+                ));
+            }
         }
     }
 }

@@ -911,7 +911,7 @@ impl PeerManager {
             return DispatchOut::None;
         }
         self.egress.clear();
-        let target_bucket = OBF_MTU_BUDGET;
+        let target_bucket = self.control_bucket();
         for reply in replies.iter().take(MAX_GOSSIP_REPLIES) {
             let Some(bytes) = ({
                 let Some(est) = self.peers[idx].state.as_established_mut() else {

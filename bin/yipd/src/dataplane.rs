@@ -1162,12 +1162,15 @@ impl DataPlane {
     /// #533). PLPMTUD stops: nothing larger fits, and its probes would only be
     /// refused. Neither a black hole nor a roam drops the size to the floor,
     /// which would leave this side's size different from the peer's. The TCP
-    /// MSS clamp is set from the symbol, so a full-size TCP segment seals into
-    /// one symbol (K = 1) instead of two.
+    /// MSS clamp is set from the symbol, for IPv6 too (below RFC 8200's 1220
+    /// if need be), so a full-size TCP segment the clamped side's peer sends
+    /// seals into one symbol (K = 1) instead of two. L2/TAP frames are not
+    /// clamped.
     pub fn pin_symbol_size(&mut self) {
         self.symbol_pinned = true;
         self.pmtu
             .update_confirmed_symbol_size(self.transport.symbol_size());
+        self.pmtu.allow_ipv6_mss_below_minimum();
     }
 
     /// How long the system has spent suspended (see [`yip_io::clock`]). The
@@ -3617,6 +3620,8 @@ mod tests {
         assert_eq!(a.pmtu.confirmed_symbol_size(), 1120);
         // 1120 - 28 (seal) = 1092-byte inner packets: IPv4 MSS 1052.
         assert_eq!(a.pmtu.max_mss_for_packet(false), 1052);
+        // IPv6 too, below RFC 8200's 1220 floor, so a full segment is one symbol.
+        assert_eq!(a.pmtu.max_mss_for_packet(true), 1032);
 
         // An idle minute of ticks: the unpinned peer sends PLPMTUD probes
         // (padded to their tier, so over 1000 B), the pinned one none.

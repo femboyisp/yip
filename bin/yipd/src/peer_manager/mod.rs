@@ -618,6 +618,13 @@ pub struct PeerManager {
     /// is fixed and sized for it (#533). Set by
     /// [`PeerManager::pin_data_symbol_size`].
     data_symbol_pinned: bool,
+    /// The largest datagram the transport carries, when it is smaller than
+    /// what raw UDP takes (QUIC's DATAGRAM budget, #533). It caps handshake
+    /// fragments ([`handshake_frag_len_for`]), the padding of
+    /// encrypted control frames ([`PeerManager::control_bucket`]) and gossip
+    /// `Records` batches. `None` (raw UDP): fragments of 1400 bytes, control
+    /// frames padded to `OBF_MTU_BUDGET`, as before.
+    max_egress_len: Option<usize>,
     /// When `true`, every `PathState` (initial peers at construction, and
     /// members admitted later via `admit_member`) is created via
     /// `PathState::relay_only` instead of `PathState::new` — the
@@ -791,6 +798,15 @@ pub struct DaitaStats {
 /// permitting under this ceiling, since their bodies are already near the path
 /// MTU. Only consulted on the obfuscation-enabled path.
 const OBF_MTU_BUDGET: usize = 1420;
+
+/// Size above which a handshake flight is split into `HandshakeFrag` packets,
+/// and the most each of those may be: 1400 on raw UDP (`max_egress_len` is
+/// `None`), the transport's limit when it set one
+/// ([`PeerManager::set_max_egress_len`]). A free function of the field, so call
+/// sites holding a mutable borrow of another field can use it.
+pub(super) fn handshake_frag_len_for(max_egress_len: Option<usize>) -> usize {
+    max_egress_len.map_or(1400, |len| len.min(1400))
+}
 /// Maximum modest padding (bytes) added to a data/control/gossip envelope.
 const OBF_DATA_PAD_MAX: usize = 64;
 /// Minimum/maximum length (bytes) of a junk datagram's throwaway body, drawn
@@ -943,6 +959,7 @@ impl PeerManager {
             tun_egress_scratch: Vec::new(),
             data_symbol_size: DEFAULT_DATA_SYMBOL_SIZE,
             data_symbol_pinned: false,
+            max_egress_len: None,
             relay_only,
             rekey_interval_ms: std::env::var("YIP_REKEY_INTERVAL_MS")
                 .ok()
@@ -2784,6 +2801,25 @@ impl PeerManager {
         self.data_symbol_pinned = true;
     }
 
+    /// Tell the manager the transport carries no datagram over `len` bytes
+    /// (QUIC: the DATAGRAM budget, #533). From then on handshake flights are
+    /// split into fragments of at most `len` bytes, encrypted control frames
+    /// are padded to at most `len`, and gossip `Records` batches are sized to
+    /// fit one. Raw UDP never calls this.
+    pub fn set_max_egress_len(&mut self, len: usize) {
+        self.max_egress_len = Some(len);
+        if let Some(m) = self.membership.as_mut() {
+            m.set_max_records_len(len.saturating_sub(crate::control_codec::SEAL_OVERHEAD));
+        }
+    }
+
+    /// Size encrypted control (gossip) frames are padded to:
+    /// `OBF_MTU_BUDGET`, or less if the transport carries less.
+    pub(super) fn control_bucket(&self) -> usize {
+        self.max_egress_len
+            .map_or(OBF_MTU_BUDGET, |len| len.min(OBF_MTU_BUDGET))
+    }
+
     /// This node's own self-certifying mesh address, for assigning the
     /// local TUN/TAP device's address.
     pub fn local_addr(&self) -> Ipv6Addr {
@@ -4244,6 +4280,12 @@ impl PeerManager {
                         self.handle_handshake_init(src, &assembled, now_ms)
                     } else if assembled[0] == PacketType::HandshakeResp as u8 {
                         self.handle_handshake_resp(src, &assembled, now_ms)
+                    } else if assembled[0] == PacketType::EncryptedControl as u8 {
+                        // A control frame larger than the transport carries
+                        // (a gossip record with a post-quantum cert over QUIC,
+                        // #533), split by the sender. It is authenticated
+                        // like any other once whole.
+                        self.on_encrypted_control(src, &assembled, now_ms)
                     } else {
                         DispatchOut::None
                     }
@@ -4711,6 +4753,7 @@ impl PeerManager {
     fn tick_dispatch(&mut self, now_ms: u64) -> Option<&[EgressDatagram]> {
         self.tick_egress.clear();
         self.last_tick_ms = now_ms;
+        let frag_len = handshake_frag_len_for(self.max_egress_len);
 
         // In multi-core sharded mode, non-zero worker shards ONLY drive DataPlane
         // session ticks (ARQ feedback / cover) for established sessions. Handshake initiation,
@@ -4963,10 +5006,10 @@ impl PeerManager {
                         } else {
                             HANDSHAKE_RETRY_MS
                         };
-                        let pkts = if handshaking.init_pkt.len() > 1400 {
+                        let pkts = if handshaking.init_pkt.len() > frag_len {
                             yip_wire::fragment::chunk_handshake_datagram(
                                 &handshaking.init_pkt,
-                                1400,
+                                frag_len,
                                 self.junk_rng.next_u64() as u32,
                             )
                         } else {

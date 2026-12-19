@@ -101,7 +101,7 @@ impl PeerManager {
         let relay = self.peers[peer_idx].relay;
         let peer_ep = self.peers[peer_idx].endpoint;
         self.egress.clear();
-        let target_bucket = OBF_MTU_BUDGET;
+        let target_bucket = self.control_bucket();
         for reply in replies.iter().take(MAX_GOSSIP_REPLIES) {
             let bytes = {
                 let Some(est) = self.peers[peer_idx].state.as_established_mut() else {
@@ -192,7 +192,7 @@ impl PeerManager {
         // flag.)
         let relay = self.peers[peer_idx].relay;
         self.egress.clear();
-        let target_bucket = OBF_MTU_BUDGET;
+        let target_bucket = self.control_bucket();
         for reply in replies.iter().take(MAX_GOSSIP_REPLIES) {
             let bytes = {
                 let Some(est) = self.peers[peer_idx].state.as_established_mut() else {
@@ -262,7 +262,7 @@ impl PeerManager {
             .as_mut()
             .map(|m| m.tick_digest(now_ms, obf_on))
             .unwrap_or_default();
-        let target_bucket = OBF_MTU_BUDGET;
+        let target_bucket = self.control_bucket();
         let targets = self.gossip_targets();
         for digest in digests {
             for &(dst, peer_idx) in &targets {
@@ -594,6 +594,143 @@ mod tests {
             let decoded = GossipMsg::decode(&payload).expect("payload decodes to GossipMsg");
             assert!(matches!(decoded, GossipMsg::Records(_)));
         }
+    }
+
+    /// #533: over QUIC no datagram may exceed the DATAGRAM budget (1162 B).
+    /// After `set_max_egress_len`, gossip digests and `Records` replies are
+    /// padded to the budget, not `OBF_MTU_BUDGET` (1420), and batched to fit
+    /// it. A single record too large for one datagram (a cert with a
+    /// post-quantum key) goes out alone, for the QUIC egress to split.
+    #[test]
+    fn gossip_egress_fits_the_transport_limit() {
+        use ed25519_dalek::Signer as _;
+        use yip_membership::cert::cert_signing_body;
+        use yip_membership::record::{record_signing_body, sign as record_sign};
+        use yip_membership::Record;
+        const LIMIT: usize = 1162;
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer = generate_keypair();
+        let peer_ep: SocketAddr = "10.0.0.3:51820".parse().unwrap();
+        let cfg = PeerConfig {
+            public_key: peer.public,
+            endpoint: Some(peer_ep),
+            alias: None,
+            kem: None,
+            pq_public_key: None,
+        };
+        let mut pm = PeerManager::new(
+            local.private,
+            local.public,
+            &[cfg],
+            TunnelMode::L3Tun,
+            None,
+            Some(membership_for(&ca, local.public)),
+            false,
+        );
+        pm.set_max_egress_len(LIMIT);
+
+        let mut ini = Handshake::initiator(&local.private, &peer.public).unwrap();
+        let mut res = Handshake::responder(&peer.private).unwrap();
+        let init_msg = ini.write_message(&[]).unwrap();
+        res.read_message(&init_msg).unwrap();
+        let resp_msg = res.write_message(&[]).unwrap();
+        ini.read_message(&resp_msg).unwrap();
+        let cb = ini.channel_binding();
+        let (auth_key, hp_key) = derive_wire_keys(&cb);
+        let (ini_send_k, ini_recv_k) = ini.raw_split_keys();
+        let (init_ctrl, resp_ctrl) = derive_control_keys(&auth_key);
+        let local_est = Established {
+            session: ini.into_session().unwrap(),
+            auth_key,
+            hp_key,
+            raw_send_key: ini_send_k,
+            raw_recv_key: ini_recv_k,
+            ctrl_codec: ControlCodec::new(init_ctrl, resp_ctrl),
+            ctrl_send_nonce: 0,
+            ctrl_replay: ReplayWindow::new(),
+        };
+        let peer_codec = ControlCodec::new(resp_ctrl, init_ctrl);
+        let mut peer_replay = ReplayWindow::new();
+        const TAG: u64 = 0x1357_9bdf_2468_ace1;
+        let dp = DataPlane::new(local_est, TAG, TunnelMode::L3Tun, peer_ep, false, 1200);
+        pm.peers[0].state =
+            PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp), 0)));
+        pm.by_tag.insert(TAG, 0);
+
+        // Digests: padded to the limit, not 1420.
+        pm.tick_gossip(0);
+        let digests: Vec<_> = pm
+            .drain_tick_egress()
+            .into_iter()
+            .filter(|d| d.dst == peer_ep)
+            .collect();
+        assert!(!digests.is_empty());
+        for dg in &digests {
+            assert_eq!(dg.bytes.len(), LIMIT, "digest frame");
+        }
+
+        // Ten ordinary records and one with an ML-KEM-768 key (1184 B).
+        let mut ids = Vec::new();
+        for i in 0..10u8 {
+            let other = generate_keypair();
+            let ep: SocketAddr = format!("192.0.2.{}:6000", 10 + i).parse().unwrap();
+            let rec = mk_record(&ca, 200 + i, other.public, vec![ep], 1);
+            assert!(pm
+                .membership
+                .as_mut()
+                .unwrap()
+                .ingest_record(rec, now_secs()));
+            ids.push(yip_membership::node_id(&other.public));
+        }
+        let big = generate_keypair();
+        let big_sign = SigningKey::from_bytes(&[219u8; 32]);
+        let mut big_cert = mk_cert(&ca, big.public, big_sign.verifying_key().to_bytes());
+        big_cert
+            .tags
+            .push((yip_membership::TAG_PQ_ENCAPS_KEY, vec![0x42; 1184]));
+        big_cert.ca_sig = ca.sign(&cert_signing_body(&big_cert)).to_bytes();
+        let mut big_rec = Record {
+            node_id: yip_membership::node_id(&big.public),
+            cert: big_cert,
+            endpoints: vec!["192.0.2.99:6000".parse().unwrap()],
+            seq: 1,
+            sig: [0u8; 64],
+        };
+        big_rec.sig = record_sign(&record_signing_body(&big_rec), &big_sign.to_bytes());
+        assert!(pm
+            .membership
+            .as_mut()
+            .unwrap()
+            .ingest_record(big_rec, now_secs()));
+        ids.push(yip_membership::node_id(&big.public));
+
+        let pull = GossipMsg::PullRequest(ids.clone());
+        let mut pull_dg = vec![PacketType::Gossip as u8];
+        pull.encode(&mut pull_dg);
+        let replies = match pm.on_udp(peer_ep, &pull_dg, 0) {
+            DispatchOut::Udp(e) => e.to_vec(),
+            _ => panic!("expected gossip replies"),
+        };
+        let mut got = 0;
+        let mut oversized = 0;
+        for dg in &replies {
+            let (_, payload) = peer_codec
+                .open(&mut peer_replay, &dg.bytes, false)
+                .expect("reply opens");
+            let GossipMsg::Records(recs) = GossipMsg::decode(&payload).unwrap() else {
+                panic!("expected Records");
+            };
+            got += recs.len();
+            if dg.bytes.len() > LIMIT {
+                assert_eq!(recs.len(), 1, "only a lone record may exceed the limit");
+                oversized += 1;
+            } else {
+                assert_eq!(dg.bytes.len(), LIMIT, "reply frame padded to the limit");
+            }
+        }
+        assert_eq!(got, ids.len(), "every requested record is sent");
+        assert_eq!(oversized, 1, "the post-quantum record goes alone");
     }
 
     #[test]
