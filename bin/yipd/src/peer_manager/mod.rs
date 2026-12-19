@@ -361,6 +361,10 @@ struct Peer {
     /// Whether this peer is statically configured in `peers_cfg` (config file),
     /// or was dynamically admitted via discovery/membership.
     is_static: bool,
+    /// Whether this peer's endpoint was given by configuration (the config
+    /// file, `yipctl add-peer`, the controller), not taken from the mesh
+    /// directory: the directory never moves it (#527).
+    configured_endpoint: bool,
     /// This peer's self-certifying rendezvous node id (`node_id(pubkey)`),
     /// used to `lookup`/`relay` for it and to demux `RdvEvent`s back to it.
     node: NodeId,
@@ -871,6 +875,7 @@ impl PeerManager {
                 last_accepted_init_ts: None,
                 admitted_cert_not_after: None,
                 is_static: true,
+                configured_endpoint: p.endpoint.is_some(),
                 node,
                 path,
                 path_kind: None,
@@ -1135,6 +1140,7 @@ impl PeerManager {
             last_accepted_init_ts: None,
             admitted_cert_not_after: None,
             is_static: false,
+            configured_endpoint: false,
             node,
             path,
             path_kind: None,
@@ -3200,6 +3206,7 @@ impl PeerManager {
             last_accepted_init_ts: None,
             admitted_cert_not_after: None,
             is_static: false,
+            configured_endpoint: cfg.endpoint.is_some(),
             node,
             path,
             path_kind: None,
@@ -3236,7 +3243,7 @@ impl PeerManager {
 
         // 1. Tear down live session if established (removes conn_tags from by_tag).
         // The peer is removed below, so its path state's clock is moot.
-        self.drop_session(idx, 0);
+        self.revoke_session(idx, 0);
 
         // 2. Remove mappings for the target peer.
         let addr = node_addr(pubkey);
@@ -3386,6 +3393,8 @@ impl PeerManager {
                 .position(|p| p.pubkey == new_peer.public_key)
             {
                 preserved_peers += 1;
+                // Now in the config file: its endpoint (if any) is configured.
+                self.peers[idx].configured_endpoint = new_peer.endpoint.is_some();
                 let mut changed = false;
                 if self.peers[idx].endpoint != new_peer.endpoint {
                     self.set_endpoint(idx, new_peer.endpoint);
@@ -3473,6 +3482,7 @@ impl PeerManager {
         // 4. Update dynamic parameters: DAITA
         self.set_traffic_defense(new_config.traffic_defense.clone());
         self.set_cover_traffic_ms(new_config.cover_traffic_ms);
+        self.set_learn_address(new_config.learn_address);
 
         // 5. Update MTU and static allowed_ips tables if configured
         if let Some(mtu) = new_config.mtu {
@@ -5171,7 +5181,7 @@ impl PeerManager {
                 .map(|(i, _)| i)
                 .collect();
             for i in stale {
-                self.drop_session(i, now_ms);
+                self.revoke_session(i, now_ms);
             }
         }
 

@@ -434,13 +434,15 @@ impl PeerManager {
     /// none, and one whose record changed (a newly learned NAT address,
     /// #527) has old ones: when the record's endpoints differ from those
     /// last taken from the directory, they replace the peer's endpoint and
-    /// dial candidates. Only for an `Idle` member: a configured peer, a root
-    /// (its endpoint is in the signed root set) and a live session are
-    /// never touched, and an endpoint learned since from the peer itself
+    /// dial candidates. Only for an `Idle` member: a configured peer (config
+    /// file, `yipctl add-peer`, controller), a root (its endpoint is in the
+    /// signed root set) and a live session are never touched, and an endpoint learned since from the peer itself
     /// stays until the record changes again.
     pub(super) fn refresh_member_endpoints(&mut self, idx: usize) {
         let pubkey = self.peers[idx].pubkey;
         if self.peers[idx].is_static
+            || self.peers[idx].configured_endpoint
+            || self.ctrl_peers.contains(&pubkey)
             || !matches!(self.peers[idx].state, PeerSessionState::Idle)
             || self.is_root(pubkey)
         {

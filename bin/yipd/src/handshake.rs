@@ -470,6 +470,13 @@ pub fn frame_resp_payload(cert: &[u8], observed: Option<SocketAddr>) -> Vec<u8> 
     out
 }
 
+/// Length of the `HandshakeResp` packet that carries a msg2 payload of
+/// `payload_len` bytes: the type byte, then Flight 2 (its fixed part, then
+/// the payload).
+pub fn resp_pkt_len(payload_len: usize) -> usize {
+    1 + yip_crypto::FLIGHT_2_BASE_LEN + payload_len
+}
+
 /// Split a msg2 payload into `(cert, observed address)`. A payload that does
 /// not start with a whole cert is returned whole as the cert, with no
 /// address: an older responder's or an empty one, which the cert check then

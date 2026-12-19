@@ -799,3 +799,140 @@ fn an_obfuscated_msg2_still_reports_an_ipv4_address_that_fits() {
         "r1 reported a's address"
     );
 }
+
+/// #527 review: a peer added at runtime with an endpoint (`yipctl
+/// add-peer`, a controller peer) keeps it when its directory record moves.
+#[test]
+fn the_directory_never_moves_a_runtime_added_peers_endpoint() {
+    let y: SocketAddr = "198.51.100.44:443".parse().unwrap();
+    let x: SocketAddr = "198.51.100.45:443".parse().unwrap();
+    for ctrl in [false, true] {
+        let (mut a, _, _) = mesh();
+        let b = generate_keypair();
+        a.pm.add_peer(PeerConfig {
+            public_key: b.public,
+            endpoint: (!ctrl).then_some(x),
+            alias: None,
+            kem: None,
+            pq_public_key: None,
+        })
+        .unwrap();
+        let i = a.pm.index_of_pubkey(&b.public).unwrap();
+        if ctrl {
+            // The controller set its endpoint after adding it.
+            a.pm.ctrl_peers.insert(b.public);
+            a.pm.set_endpoint(i, Some(x));
+        }
+        let rec = mk_record(&test_ca(), 81, b.public, vec![y], 5);
+        assert!(a
+            .pm
+            .membership
+            .as_mut()
+            .unwrap()
+            .ingest_record(rec, now_secs()));
+        a.pm.refresh_member_endpoints(i);
+        assert_eq!(a.pm.peers[i].endpoint, Some(x), "ctrl peer: {ctrl}");
+    }
+    // Added without an endpoint and not the controller's: the directory
+    // supplies one.
+    let (mut a, _, _) = mesh();
+    let b = generate_keypair();
+    a.pm.add_peer(PeerConfig {
+        public_key: b.public,
+        endpoint: None,
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    })
+    .unwrap();
+    let i = a.pm.index_of_pubkey(&b.public).unwrap();
+    let rec = mk_record(&test_ca(), 82, b.public, vec![y], 5);
+    let m = a.pm.membership.as_mut().unwrap();
+    assert!(m.ingest_record(rec, now_secs()));
+    a.pm.refresh_member_endpoints(i);
+    assert_eq!(a.pm.peers[i].endpoint, Some(y));
+}
+
+/// A revoked or removed peer's report stops counting at once, with no
+/// grace period.
+#[test]
+fn a_revoked_or_removed_peers_report_stops_counting_at_once() {
+    let (mut a, mut r1, mut r2) = mesh();
+    assert!(dial(&mut a, &mut r1, A_NAT, 0));
+    assert!(dial(&mut a, &mut r2, A_NAT, 10));
+    let i = a.pm.index_of_pubkey(&r2.kp.public).unwrap();
+    a.pm.revoke_session(i, 20);
+    assert!(!a.pm.reflexive.has_report(&r2.kp.public));
+    assert_eq!(own_endpoints(&a).0, vec![], "unpublished at once");
+
+    let (mut a, mut r1, mut r2) = mesh();
+    assert!(dial(&mut a, &mut r1, A_NAT, 0));
+    assert!(dial(&mut a, &mut r2, A_NAT, 10));
+    a.pm.remove_peer(&r2.kp.public).unwrap();
+    assert!(!a.pm.reflexive.has_report(&r2.kp.public));
+    assert_eq!(own_endpoints(&a).0, vec![], "unpublished at once");
+}
+
+/// A member whose rekey Init carries an invalid cert is revoked: its
+/// report goes at once.
+#[test]
+fn a_member_revoked_on_rekey_takes_its_report_at_once() {
+    let (mut a, mut r1, _) = mesh();
+    let mut b = node(
+        20,
+        "203.0.113.9:443",
+        vec!["203.0.113.9:443".parse().unwrap()],
+        &[],
+    );
+    a.pm.admit_member(b.kp.public, vec![b.ep], 0);
+    assert!(dial(&mut a, &mut r1, A_NAT, 0));
+    assert!(dial(&mut a, &mut b, A_NAT, 0));
+    assert!(a.pm.reflexive.has_report(&b.kp.public));
+    let i = a.pm.index_of_pubkey(&b.kp.public).unwrap();
+    let init = rekey_init_with_payload(&a.pm, i, b"not-a-valid-cert");
+    let _ = a.pm.on_udp(b.ep, &init, 200_000);
+    assert!(matches!(a.pm.peers[i].state, PeerSessionState::Idle));
+    assert!(!a.pm.reflexive.has_report(&b.kp.public));
+}
+
+#[test]
+fn resp_pkt_len_is_the_length_start_responder_produces() {
+    let r = generate_keypair();
+    let i = generate_keypair();
+    let (_, init) = HandshakeState::start_initiator(
+        &i.private,
+        &r.public,
+        &crate::handshake::frame_init_payload(&[]),
+    )
+    .unwrap();
+    for n in [0usize, 9, 1349] {
+        let payload = vec![7u8; n];
+        let (_, resp, _, _) = HandshakeState::start_responder(&r.private, &init, &payload).unwrap();
+        assert_eq!(resp.len(), crate::handshake::resp_pkt_len(n));
+    }
+}
+
+/// Without obfuscation there is no padding to keep: a PQ cert and an IPv6
+/// address still carry the report.
+#[test]
+fn a_plain_msg2_reports_an_ipv6_address_next_to_a_pq_cert() {
+    let mut r1 = node_with_pq_cert(
+        21,
+        "203.0.113.1:443",
+        vec!["203.0.113.1:443".parse().unwrap()],
+        &[],
+        true,
+    );
+    let mut a = node(22, "192.168.1.2:443", Vec::new(), &[(&r1, ())]);
+    let idx = a.pm.index_of_pubkey(&r1.kp.public).unwrap();
+    let dgs = a.pm.begin_handshake(idx, r1.ep, false, 0).unwrap();
+    let seen_as: SocketAddr = "[2606:4700::10]:443".parse().unwrap();
+    let mut resp = Vec::new();
+    for d in dgs {
+        resp.extend(resp_bytes(&r1.pm.on_udp(seen_as, &d.bytes, 0)));
+    }
+    let wire = resp.first().expect("r1 answers");
+    assert!(obf_pad_max(wire[0], wire.len()) == 0, "past the obf budget");
+    let _ = a.pm.on_udp(r1.ep, wire, 0);
+    assert!(a.pm.reflexive.has_report(&r1.kp.public));
+}

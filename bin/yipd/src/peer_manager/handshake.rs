@@ -249,6 +249,16 @@ impl PeerManager {
         }
     }
 
+    /// Tear down peer `idx`'s session because it is no longer an admitted
+    /// member (revoked, cert expired, removed): unlike an ordinary drop, its
+    /// report of our address stops counting at once (#527).
+    pub(super) fn revoke_session(&mut self, idx: usize, now_ms: u64) {
+        self.drop_session(idx, now_ms);
+        let pubkey = self.peers[idx].pubkey;
+        self.reflexive.forget(&pubkey);
+        self.publish_reflexive();
+    }
+
     /// Tear down a peer's session on a worker shard when Shard 0 broadcasts
     /// [`crate::sharding::ShardMsg::SessionDropped`] (e.g. cert expiry/revocation).
     pub fn drop_shard_session(&mut self, peer_pk: &[u8; 32], now_ms: u64) {
@@ -271,25 +281,26 @@ impl PeerManager {
             .as_ref()
             .map(Membership::own_cert_bytes)
             .unwrap_or_default();
-        let respond = |payload: &[u8]| {
-            HandshakeState::start_responder_with_kem(
-                &self.local_priv,
-                dg,
-                payload,
-                self.default_kem,
-            )
-        };
-        let mut started = respond(&crate::handshake::frame_resp_payload(&cert, Some(src)));
+        let mut resp_payload = crate::handshake::frame_resp_payload(&cert, Some(src));
         // The field must not cost an obfuscated msg2 its padding: past
         // `OBF_MTU_BUDGET` it gets none, and a padded handshake is what tells
         // the network key's wrapping apart (#472). A large msg2 (a PQ cert,
         // an IPv6 address) goes without the field: the peer learns its
         // address from others.
         if self.obf_key.is_some()
-            && matches!(&started, Ok((_, pkt, _, _)) if obf_pad_max(pkt[0], pkt.len()) == 0)
+            && obf_pad_max(
+                PacketType::HandshakeResp as u8,
+                crate::handshake::resp_pkt_len(resp_payload.len()),
+            ) == 0
         {
-            started = respond(&crate::handshake::frame_resp_payload(&cert, None));
+            resp_payload = crate::handshake::frame_resp_payload(&cert, None);
         }
+        let started = HandshakeState::start_responder_with_kem(
+            &self.local_priv,
+            dg,
+            &resp_payload,
+            self.default_kem,
+        );
         let (established, resp_pkt, remote_static, initiator_payload) = match started {
             Ok(t) => t,
             Err(e) => {
@@ -374,7 +385,7 @@ impl PeerManager {
                 if !self.is_root(remote_static)
                     && !self.responder_cert_ok(initiator_cert, remote_static)
                 {
-                    self.drop_session(idx, now_ms);
+                    self.revoke_session(idx, now_ms);
                     return DispatchOut::None;
                 }
                 if let Some(cert) = Cert::decode(initiator_cert) {

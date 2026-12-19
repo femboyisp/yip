@@ -75,10 +75,10 @@ const MAX_GOSSIP_RECORDS_LEN: usize = 1_392;
 ///   = 1 + 1 + 2 + 960 + 11 + 28 = 1003, well under 1200.
 const MAX_GOSSIP_DIGEST_ENTRIES: usize = 40;
 
-/// The `seq` a node's own record starts at. Zero is fine: `ingest_record`'s
-/// seq-supersession means any received record for our own `node_id` with a
-/// higher seq would be a stale/duplicate broadcast of ourselves, which is
-/// harmless to skip; only *we* are the source of truth for our own record.
+/// The `seq` a node's own record starts at. Zero is fine: a received record
+/// for our own `node_id` with a higher seq is an earlier run's (from before
+/// a restart), and `insert_if_newer` re-signs ours above it instead of
+/// adopting it; only *we* are the source of truth for our own record.
 const INITIAL_SEQ: u64 = 0;
 
 /// A resolved member: its data-plane public key and last-known reachable
@@ -280,10 +280,11 @@ pub struct Membership {
     /// registration `Record`s from this without depending on directory
     /// churn.
     own_endpoints: Vec<SocketAddr>,
-    /// `own_endpoints` as the [`RegistrationSigner`]s handed out see it:
-    /// updated whenever the own record is re-signed, so a relay
-    /// registration carries a learned address too (#527).
-    signer_endpoints: Arc<Mutex<Vec<SocketAddr>>>,
+    /// `own_cert` and `own_endpoints` as the [`RegistrationSigner`]s handed
+    /// out see them: updated whenever the own record is re-signed, so a
+    /// relay registration carries a renewed cert and a learned address too
+    /// (#527).
+    signer: Arc<Mutex<SignerView>>,
     /// The endpoints this node was started with (`own_endpoints` at
     /// construction): `advertise=`, or the listen/interface addresses.
     base_endpoints: Vec<SocketAddr>,
@@ -373,6 +374,10 @@ impl Membership {
         let own_cert_stored = own_cert.clone();
         let own_endpoints_stored = own_endpoints.clone();
         let own_record = build_signed_record(own_cert, own_endpoints, INITIAL_SEQ, &own_sign_priv);
+        let signer = Arc::new(Mutex::new(SignerView {
+            cert: own_cert_stored.clone(),
+            endpoints: own_endpoints_stored.clone(),
+        }));
 
         let mut m = Membership {
             directory: HashMap::new(),
@@ -384,7 +389,7 @@ impl Membership {
             own_node_id,
             own_cert: own_cert_stored,
             base_endpoints: own_endpoints_stored.clone(),
-            signer_endpoints: Arc::new(Mutex::new(own_endpoints_stored.clone())),
+            signer,
             own_endpoints: own_endpoints_stored,
             endpoints_fixed: false,
             sign_priv: own_sign_priv,
@@ -439,19 +444,32 @@ impl Membership {
     /// Updates this node's own certificate, generates a new signed `Record` with incremented `seq`,
     /// and inserts it into the local directory.
     pub fn update_own_cert(&mut self, new_cert: Cert) -> Record {
-        self.own_cert = new_cert.clone();
-        let next_seq = self
-            .directory
-            .get(&self.own_node_id)
-            .map(|r| r.seq.saturating_add(1))
-            .unwrap_or(INITIAL_SEQ);
+        self.own_cert = new_cert;
+        self.resign_own()
+    }
+
+    /// Re-sign our own record from `own_cert` and `own_endpoints` under the
+    /// next `seq`, insert it, and hand both to the registration signers.
+    fn resign_own(&mut self) -> Record {
+        let seq = self.directory.get(&self.own_node_id).map(|r| r.seq);
+        self.resign_own_after(seq)
+    }
+
+    /// Like [`resign_own`](Self::resign_own), at `seq + 1` (`INITIAL_SEQ`
+    /// for `None`).
+    fn resign_own_after(&mut self, seq: Option<u64>) -> Record {
+        let next_seq = seq.map_or(INITIAL_SEQ, |s| s.saturating_add(1));
         let rec = build_signed_record(
-            new_cert,
+            self.own_cert.clone(),
             self.own_endpoints.clone(),
             next_seq,
             &self.sign_priv,
         );
         self.insert_record(rec.clone());
+        *self.signer.lock().unwrap_or_else(PoisonError::into_inner) = SignerView {
+            cert: self.own_cert.clone(),
+            endpoints: self.own_endpoints.clone(),
+        };
         rec
     }
 
@@ -509,25 +527,7 @@ impl Membership {
             return None;
         }
         self.own_endpoints = eps;
-        self.own_endpoints.clone_into(
-            &mut self
-                .signer_endpoints
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
-        let next_seq = self
-            .directory
-            .get(&self.own_node_id)
-            .map(|r| r.seq.saturating_add(1))
-            .unwrap_or(INITIAL_SEQ);
-        let rec = build_signed_record(
-            self.own_cert.clone(),
-            self.own_endpoints.clone(),
-            next_seq,
-            &self.sign_priv,
-        );
-        self.insert_record(rec.clone());
-        Some(rec)
+        Some(self.resign_own())
     }
 
     /// Mint a fresh, self-signed registration `Record` at `seq` (the
@@ -547,8 +547,7 @@ impl Membership {
     /// (used by the TLS relay client thread without borrowing Membership).
     pub fn registration_signer(&self) -> RegistrationSigner {
         RegistrationSigner {
-            own_cert: self.own_cert.clone(),
-            own_endpoints: Arc::clone(&self.signer_endpoints),
+            view: Arc::clone(&self.signer),
             sign_priv: self.sign_priv,
         }
     }
@@ -557,24 +556,27 @@ impl Membership {
 /// Standalone registration signer that can be moved across threads.
 #[derive(Clone, Debug)]
 pub struct RegistrationSigner {
-    own_cert: Cert,
     /// Shared with the [`Membership`] that made it, which updates it when
-    /// the own record's endpoints change.
-    own_endpoints: Arc<Mutex<Vec<SocketAddr>>>,
+    /// it re-signs its own record.
+    view: Arc<Mutex<SignerView>>,
     sign_priv: [u8; 32],
+}
+
+/// The cert and endpoints a [`RegistrationSigner`] signs.
+#[derive(Clone, Debug)]
+struct SignerView {
+    cert: Cert,
+    endpoints: Vec<SocketAddr>,
 }
 
 impl RegistrationSigner {
     pub fn sign(&self, seq: u64) -> Record {
-        build_signed_record(
-            self.own_cert.clone(),
-            self.own_endpoints
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone(),
-            seq,
-            &self.sign_priv,
-        )
+        let view = self
+            .view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        build_signed_record(view.cert, view.endpoints, seq, &self.sign_priv)
     }
 }
 
@@ -816,6 +818,14 @@ impl Membership {
                 return false;
             }
         }
+        if rec.node_id == self.own_node_id {
+            // A record of ours we did not sign this run: an earlier run's,
+            // signed before a restart reset our `seq`. It holds stale
+            // endpoints (an old learned address), so do not adopt it:
+            // outrank it with what we publish now, and gossip carries that.
+            self.resign_own_after(Some(rec.seq));
+            return true;
+        }
         self.insert_record(rec);
         true
     }
@@ -1005,6 +1015,58 @@ mod tests {
         assert!(m.set_learned_endpoints(&[nat]).is_none());
         assert_eq!(own_record(&m), before);
         assert!(m.publishes_endpoints());
+    }
+
+    /// After a restart our record starts again at `INITIAL_SEQ`, while
+    /// peers still hold the last run's, at a higher `seq`, with its old
+    /// learned address. That record must not come back as ours: we re-sign
+    /// what we publish now above it, and gossip carries that instead.
+    #[test]
+    fn an_earlier_runs_own_record_is_outranked_not_adopted() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let (mut m, own_nid) = fresh_membership(&ca, net, 10);
+        let now_eps = own_record(&m).endpoints;
+        let old_nat: SocketAddr = "198.51.100.99:443".parse().unwrap();
+        let sign = SigningKey::from_bytes(&[11u8; 32]);
+        let stale = build_signed_record(m.own_cert().clone(), vec![old_nat], 7, &sign.to_bytes());
+        // A digest advertising the old run's seq makes us pull it...
+        let pull = m.on_gossip(GossipMsg::Digest(vec![(own_nid, 7)]), 500);
+        assert!(matches!(&pull[..], [GossipMsg::PullRequest(ids)] if ids.contains(&own_nid)));
+        // ...and on arrival ours outranks it.
+        assert!(m.ingest_record(stale.clone(), 500));
+        let rec = own_record(&m);
+        assert_eq!(rec.seq, 8);
+        assert_eq!(
+            rec.endpoints, now_eps,
+            "what we publish now, not the old address"
+        );
+        assert!(m.verify_record(&rec, 500));
+        // The same stale record again changes nothing.
+        assert!(!m.ingest_record(stale, 500));
+        assert_eq!(own_record(&m).seq, 8);
+    }
+
+    /// A renewed cert reaches the registration signers handed out before.
+    #[test]
+    fn a_registration_signer_follows_a_renewed_cert() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        let signer = m.registration_signer();
+        let sign = SigningKey::from_bytes(&[11u8; 32]);
+        let renewed = make_cert(
+            &ca,
+            [10u8; 32],
+            sign.verifying_key().to_bytes(),
+            net,
+            0,
+            2_000_000,
+        );
+        assert_ne!(signer.sign(1).cert, renewed);
+        let rec = m.update_own_cert(renewed.clone());
+        assert_eq!(rec.seq, INITIAL_SEQ + 1);
+        assert_eq!(signer.sign(2).cert, renewed);
     }
 
     /// A relay registration carries the learned address too: the signer
