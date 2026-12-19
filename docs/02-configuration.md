@@ -581,7 +581,9 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 - **Logs.** At startup yipd prints one line: the interface, the RX queue count, the bind mode (copy or zero-copy), the attach mode, and which shard reads which queue. Each resolved next hop gets its own line: `yipd: driver=xdp: frames to <peer> go to <mac> (via <gateway>) on <if>, from <src>`. If setup fails, it prints `yipd: warning: driver=xdp ...` with the reason, attaches no XDP program, and carries the tunnel on the kernel UDP socket.
 - **Counters.** `yipctl xdp status` shows datagrams carried by the rings (`rx_packets`, `tx_packets`) and the kernel's ring drop counters. With `YIP_XDP_DEBUG=1`, every 10 s yipd also prints the AF_XDP and kernel-socket counts.
 
-**Performance: `driver=xdp` is opt-in and currently slower than the kernel socket.** In copy mode (generic XDP, and any driver without zero-copy), each datagram is copied into UMEM on both send and receive. Send gets no UDP GSO batching. On veth it reaches roughly a third to a half of `driver=epoll` with one shard. Measure on your own NIC before using it.
+**Bypasses netfilter and qdiscs.** Datagrams sent through AF_XDP leave without passing netfilter (`nftables`/`iptables` OUTPUT and POSTROUTING) or the interface's qdisc (`tc` shaping, `netem`). Datagrams the XDP program redirects skip netfilter INPUT as well. Firewall rules, NAT, counters and traffic shaping on the underlay interface do not apply to tunnel traffic.
+
+**Performance: `driver=xdp` is opt-in and currently slower than the kernel socket.** In copy mode (generic XDP, and any driver without zero-copy), every datagram is copied into UMEM on send and on receive, and sends get no UDP GSO batching. On veth it reaches about a quarter to a third of `driver=epoll` with one shard, and about 70% of the same sharded loop on the kernel socket. On EC2 (ENA, generic mode) it was about 8-10% below the kernel socket. Measure on your own NIC before using it.
 
 ---
 
