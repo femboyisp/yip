@@ -1696,20 +1696,15 @@ pub fn dispatch_cmd(
             }
         }
         ControlCmd::GetCryptoStatus { peer } => {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            match pm.crypto_status(peer.as_deref(), now_ms) {
+            // The data plane's clock, not wall-clock time: epochs and rekey
+            // rounds are stamped with it (#521).
+            match pm.crypto_status(peer.as_deref(), pm.clock_ms()) {
                 Ok(sessions) => ControlResponse::CryptoStatus { ok: true, sessions },
                 Err(error) => ControlResponse::err(error),
             }
         }
         ControlCmd::TriggerRekey { peer } => {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
+            let now_ms = pm.clock_ms();
             match pm.trigger_rekey(&peer, now_ms) {
                 Ok(message) => ControlResponse::Ack { ok: true, message },
                 Err(error) => ControlResponse::err(error),
