@@ -202,12 +202,11 @@ impl Transport {
         self.encoder.set_shard(shard_id as u16, num_shards as u16);
     }
 
-    /// Dynamically update the active symbol size for future encodes and reassembly.
+    /// Set the symbol size for future encodes. Decoding does not depend on it:
+    /// the reassemblers take each object's symbol size from the peer's symbols,
+    /// so the two sides may change size independently (#535).
     pub fn set_symbol_size(&mut self, symbol_size: u16) {
         self.symbol_size = symbol_size;
-        for re in self.reassemblers.iter_mut().flatten() {
-            re.set_symbol_size(symbol_size);
-        }
     }
 
     /// Return the active symbol size.
@@ -426,6 +425,22 @@ impl Transport {
         extra_repair: u32,
     ) -> Vec<Symbol> {
         let params = self.params_for(class);
+        self.encoder
+            .repair_with_id(ciphertext, params, object_id, extra_repair)
+    }
+
+    /// As [`Self::repair_object`], cut at `symbol_size`: the size the object
+    /// was first sent at, which the receiver's partial copy follows.
+    pub fn repair_object_at(
+        &mut self,
+        ciphertext: &[u8],
+        class: FlowClass,
+        object_id: u16,
+        extra_repair: u32,
+        symbol_size: u16,
+    ) -> Vec<Symbol> {
+        let mut params = self.params_for(class);
+        params.symbol_size = symbol_size;
         self.encoder
             .repair_with_id(ciphertext, params, object_id, extra_repair)
     }

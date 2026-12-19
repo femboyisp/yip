@@ -68,6 +68,57 @@ fn source_count(object_size: u32, symbol_size: u16) -> usize {
     size.div_ceil(sym)
 }
 
+/// Largest symbol the reassembler accepts. Symbol sizes are `u16` everywhere,
+/// and a symbol rides in one datagram.
+const MAX_SYMBOL_SIZE: usize = 65_535;
+
+/// What one received symbol says about its object's layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Geometry {
+    /// `k` source symbols of `sym` bytes (the last one shorter).
+    Known { k: usize, sym: usize },
+    /// The symbol may be the short last source symbol, so its length does not
+    /// give the symbol size. A second symbol of the object settles it.
+    Ambiguous,
+}
+
+/// Work out an object's layout from one of its symbols, the way the sender
+/// cut it: the receiver's own symbol size plays no part, so two peers whose
+/// PLPMTUD sits at different tiers still decode each other (#535).
+///
+/// Every symbol of a `K >= 2` object is `sym` bytes long except the last
+/// source symbol (index `K - 1`), which carries the remainder. So:
+/// - `len == object_size` is a `K == 1` object (a source or a repair copy);
+/// - index 0 of a longer object is never the last source symbol;
+/// - an index at or past `ceil(object_size / len)` is a repair symbol, since
+///   the last source symbol's index is below that bound.
+///
+/// Anything else is [`Geometry::Ambiguous`]. Returns `None` for a length no
+/// layout allows.
+fn geometry_from_symbol(object_size: usize, index: usize, len: usize) -> Option<Geometry> {
+    if len == 0 || len > object_size || len > MAX_SYMBOL_SIZE {
+        return None;
+    }
+    if len == object_size {
+        return Some(Geometry::Known { k: 1, sym: len });
+    }
+    let k = object_size.div_ceil(len);
+    if index == 0 || index >= k {
+        return (k < 255).then_some(Geometry::Known { k, sym: len });
+    }
+    Some(Geometry::Ambiguous)
+}
+
+/// Wire length of symbol `index` of an object of `object_size` bytes cut into
+/// `k` source symbols of `sym` bytes.
+fn expected_symbol_len(object_size: usize, k: usize, sym: usize, index: usize) -> Option<usize> {
+    if index == k.checked_sub(1)? {
+        object_size.checked_sub((k - 1).checked_mul(sym)?)
+    } else {
+        Some(object_size.min(sym))
+    }
+}
+
 /// Default pre-allocated shard count in [`FecScratchArena`], matching the maximum
 /// GF(256) codeword symbol count (K + R <= 255).
 pub const DEFAULT_MAX_SHARDS: usize = 256;
@@ -487,6 +538,9 @@ pub struct ObjState {
     pub source_count: usize,
     /// Total count of distinct shards received (source + repair).
     pub total_count: usize,
+    /// Source symbol count, or `0` while the layout is still unknown: then the
+    /// one symbol received so far sits at `payload[..shard_len]`, and its index
+    /// is the only bit set in `seen_mask`.
     pub k: usize,
     pub shard_len: usize,
     pub object_size: u32,
@@ -749,8 +803,11 @@ pub const MAX_POOL_BUFFERS: usize = 16;
 
 /// Reassembles RS symbols into objects, keeping multiple objects in flight
 /// (keyed by `object_key: u64`), tolerating loss/reordering, evicting oldest at cap.
+///
+/// Each object is decoded at the symbol size its sender used, read from the
+/// symbols themselves (see [`geometry_from_symbol`]), so the peers' symbol
+/// sizes need not match.
 pub struct FecReassembler {
-    symbol_size: u16,
     pub(crate) objects: ObjectTable,
     pub(crate) order: VecDeque<u64>,
     max_objects: usize,
@@ -768,13 +825,15 @@ enum PushResult {
 }
 
 impl FecReassembler {
-    /// Create a reassembler for a class's `symbol_size`, keeping at most
-    /// `max_objects` partially-received objects.
-    pub fn new(symbol_size: u16, max_objects: usize) -> Self {
+    /// Create a reassembler keeping at most `max_objects` partially-received
+    /// objects.
+    ///
+    /// `_symbol_size` is unused: each object is decoded at the size its sender
+    /// cut it with. It stays for API compatibility.
+    pub fn new(_symbol_size: u16, max_objects: usize) -> Self {
         let max_obj = max_objects.max(1);
         let pool_cap = MAX_POOL_BUFFERS.min(max_obj);
         Self {
-            symbol_size,
             objects: ObjectTable::new(max_obj),
             order: VecDeque::with_capacity(max_obj + 1),
             max_objects: max_obj,
@@ -885,9 +944,155 @@ impl FecReassembler {
         self.objects.is_empty()
     }
 
-    /// Dynamically update the baseline symbol size for newly arriving objects.
-    pub fn set_symbol_size(&mut self, s: u16) {
-        self.symbol_size = s;
+    /// No-op, kept for API compatibility: each object is decoded at the symbol
+    /// size its sender used, whatever this side's own size is (#535).
+    #[deprecated(note = "the reassembler reads each object's symbol size from its symbols")]
+    pub fn set_symbol_size(&mut self, _s: u16) {}
+
+    /// Evict expired or completed objects from the head of `order`, stopping
+    /// at `object_key`, then make room for one more object if at capacity.
+    fn make_room(&mut self, object_key: u64, now_ms: u64) {
+        while let Some(&oldest_id) = self.order.front() {
+            if oldest_id == object_key {
+                break;
+            }
+            if let Some(state) = self.objects.get(&oldest_id) {
+                if now_ms > state.expires_at_ms || state.done {
+                    if !state.done {
+                        self.unrecoverable_count = self.unrecoverable_count.saturating_add(1);
+                    }
+                    self.order.pop_front();
+                    if let Some(mut st) = self.objects.remove(&oldest_id) {
+                        self.recycle_state(&mut st);
+                    }
+                    continue;
+                }
+            } else {
+                self.order.pop_front();
+                continue;
+            }
+            break;
+        }
+
+        if !self.objects.contains_key(&object_key)
+            && (self.objects.len() >= self.max_objects || self.order.len() >= self.max_objects)
+        {
+            while let Some(oldest) = self.order.pop_front() {
+                if let Some(mut st) = self.objects.remove(&oldest) {
+                    if !st.done {
+                        self.unrecoverable_count = self.unrecoverable_count.saturating_add(1);
+                    }
+                    self.recycle_state(&mut st);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Hold the first symbol of an object whose layout it does not settle
+    /// (see [`Geometry::Ambiguous`]) until a second symbol arrives.
+    fn insert_pending(
+        &mut self,
+        object_key: u64,
+        symbol: &Symbol,
+        symbol_index: u16,
+        scheme: rs::Scheme,
+        now_ms: u64,
+        deadline_ms: u64,
+    ) {
+        self.make_room(object_key, now_ms);
+        let len = symbol.data.len();
+        let mut bufs = self.acquire_buffers(len, 0, 0);
+        bufs.payload[..len].copy_from_slice(&symbol.data);
+        let mut seen_mask = [0u64; 4];
+        mark_seen(&mut seen_mask, symbol_index);
+        self.insert_object(
+            object_key,
+            ObjState {
+                payload: bufs.payload,
+                seen_mask,
+                source_count: 0,
+                total_count: 1,
+                k: 0,
+                shard_len: len,
+                object_size: symbol.object_size,
+                scheme,
+                done: false,
+                expires_at_ms: now_ms.saturating_add(deadline_ms),
+                repair_shards: bufs.repair_shards,
+                repair_pool: bufs.repair_pool,
+            },
+        );
+    }
+
+    /// Settle the layout of a pending object from its held symbol and `symbol`,
+    /// a second one. Of two symbols with distinct indices at most one is the
+    /// short last source symbol, so the longer length is the symbol size.
+    ///
+    /// On success the held symbol moves to its place and `(k, shard_len)` is
+    /// returned for `symbol` to be stored as usual. Returns `None`, leaving the
+    /// object pending, for a duplicate or a symbol no layout fits.
+    fn resolve_pending(
+        &mut self,
+        object_key: u64,
+        symbol: &Symbol,
+        symbol_index: u16,
+        scheme: rs::Scheme,
+        now_ms: u64,
+    ) -> Option<(usize, usize)> {
+        let state = self.objects.get_mut(&object_key)?;
+        if state.done
+            || now_ms > state.expires_at_ms
+            || state.scheme != scheme
+            || is_seen(&state.seen_mask, symbol_index)
+        {
+            return None;
+        }
+        let held_index = (0..255u16).find(|&i| is_seen(&state.seen_mask, i))?;
+        let held_len = state.shard_len;
+        let obj_size = usize::try_from(state.object_size).ok()?;
+        let sym = held_len.max(symbol.data.len());
+        if sym == 0 || sym >= obj_size || sym > MAX_SYMBOL_SIZE {
+            return None;
+        }
+        let k = obj_size.div_ceil(sym);
+        if k >= 255 {
+            return None;
+        }
+        let fits = |index: u16, len: usize| {
+            let i = usize::from(index);
+            expected_symbol_len(obj_size, k, sym, i) == Some(len)
+                && !(scheme == rs::Scheme::Pq && i >= k + 2)
+        };
+        if !fits(held_index, held_len) || !fits(symbol_index, symbol.data.len()) {
+            return None;
+        }
+        // A held symbol is always a source symbol: a repair symbol's index is
+        // at or past `ceil(object_size / len)` and so is never held.
+        let held = usize::from(held_index);
+        if held >= k {
+            return None;
+        }
+        state.payload.resize(k * sym, 0);
+        if held != 0 {
+            // `held * sym >= sym >= held_len`: the ranges do not overlap.
+            state.payload.copy_within(..held_len, held * sym);
+            state.payload[..held_len].fill(0);
+        }
+        state.source_count = 1;
+        state.k = k;
+        state.shard_len = sym;
+        // The buffers were taken before `k` was known (`insert_pending`): size
+        // them now, as `acquire_buffers` does for a known layout, so repair
+        // symbols do not allocate one by one.
+        state.repair_shards.reserve(k);
+        if state.repair_pool.len() < k {
+            state.repair_pool.resize_with(k, Vec::new);
+        }
+        for buf in &mut state.repair_pool {
+            buf.resize(sym, 0);
+        }
+        Some((k, sym))
     }
 
     /// Feed one received symbol. Returns a borrowed slice of the decoded object when it completes.
@@ -936,35 +1141,45 @@ impl FecReassembler {
         deadline_ms: u64,
     ) -> Option<PushResult> {
         // --- Guards: object_size, codec tag, symbol_index, K bounds ---
-        if symbol.object_size == 0 || symbol.object_size > MAX_OBJECT_SIZE || self.symbol_size == 0
-        {
+        if symbol.object_size == 0 || symbol.object_size > MAX_OBJECT_SIZE {
             return None;
         }
         let (symbol_index, scheme) = parse_payload_id(&symbol.payload_id)?; // bad tag/scheme → None
         if usize::from(symbol_index) >= 255 {
             return None;
         }
-        // If object is already in flight, preserve its original k, shard_len, and object_size;
-        // otherwise compute from self.symbol_size.
-        let (k, sym_size) = if let Some(existing) = self.objects.get(&object_key) {
-            if existing.object_size != symbol.object_size {
-                return None;
+        let obj_size = usize::try_from(symbol.object_size).ok()?;
+        // An object in flight keeps the layout it was given; a new one takes
+        // the layout its first symbol shows, or waits for a second symbol.
+        let (k, sym_size) = match self.objects.get(&object_key) {
+            Some(existing) if existing.object_size != symbol.object_size => return None,
+            Some(existing) if existing.k == 0 => {
+                self.resolve_pending(object_key, symbol, symbol_index, scheme, now_ms)?
             }
-            (existing.k, existing.shard_len)
-        } else {
-            let k = source_count(symbol.object_size, self.symbol_size);
-            (k, usize::from(self.symbol_size))
+            Some(existing) => (existing.k, existing.shard_len),
+            None => {
+                match geometry_from_symbol(obj_size, usize::from(symbol_index), symbol.data.len())?
+                {
+                    Geometry::Known { k, sym } => (k, sym),
+                    Geometry::Ambiguous => {
+                        self.insert_pending(
+                            object_key,
+                            symbol,
+                            symbol_index,
+                            scheme,
+                            now_ms,
+                            deadline_ms,
+                        );
+                        return None;
+                    }
+                }
+            }
         };
         if k == 0 || k >= 255 {
             return None;
         }
-        let obj_size = usize::try_from(symbol.object_size).ok()?;
-        let expected_wire_len = if usize::from(symbol_index) == k - 1 {
-            let prefix = (k - 1).checked_mul(sym_size)?;
-            obj_size.checked_sub(prefix)?
-        } else {
-            obj_size.min(sym_size)
-        };
+        let expected_wire_len =
+            expected_symbol_len(obj_size, k, sym_size, usize::from(symbol_index))?;
         if symbol.data.len() != expected_wire_len {
             return None;
         }
@@ -973,42 +1188,10 @@ impl FecReassembler {
             return None;
         }
 
-        // FIFO sweep: sweep expired or completed objects from the head of order,
-        // stopping if the head is the incoming symbol's object_key (handled below).
-        while let Some(&oldest_id) = self.order.front() {
-            if oldest_id == object_key {
-                break;
-            }
-            if let Some(state) = self.objects.get(&oldest_id) {
-                if now_ms > state.expires_at_ms || state.done {
-                    if !state.done {
-                        self.unrecoverable_count = self.unrecoverable_count.saturating_add(1);
-                    }
-                    self.order.pop_front();
-                    if let Some(mut st) = self.objects.remove(&oldest_id) {
-                        self.recycle_state(&mut st);
-                    }
-                    continue;
-                }
-            } else {
-                self.order.pop_front();
-                continue;
-            }
-            break;
-        }
+        // FIFO sweep of expired or completed objects, then room for a new one.
+        self.make_room(object_key, now_ms);
 
         if !self.objects.contains_key(&object_key) {
-            if self.objects.len() >= self.max_objects || self.order.len() >= self.max_objects {
-                while let Some(oldest) = self.order.pop_front() {
-                    if let Some(mut st) = self.objects.remove(&oldest) {
-                        if !st.done {
-                            self.unrecoverable_count = self.unrecoverable_count.saturating_add(1);
-                        }
-                        self.recycle_state(&mut st);
-                        break;
-                    }
-                }
-            }
             // Zero-allocation fast path for single-symbol (`K == 1`) systematic
             // source objects: insert a zero-allocation tombstone so duplicate or
             // repair copies of `object_key` are still deduped, without touching
@@ -1422,7 +1605,10 @@ mod tests {
     #[test]
     fn rejects_wrong_symbol_length() {
         let mut re = FecReassembler::new(1200, 64);
-        assert_eq!(re.push(0, &sym(1200, 0, 999), 0, 1000), None); // not symbol_size
+        // Longer than the object: no layout has such a symbol.
+        assert_eq!(re.push(0, &sym(1200, 0, 1201), 0, 1000), None);
+        assert_eq!(re.push(0, &sym(1200, 3, 0), 0, 1000), None);
+        assert_eq!(re.in_flight(), 0);
     }
 
     #[test]
@@ -2227,8 +2413,8 @@ mod tests {
         assert_eq!(re.push(101, &syms1[0], 10, 1000), None);
         assert_eq!(re.in_flight(), 1);
 
-        // Dynamic MTU upgrade: receiver's symbol_size transitions to 1500
-        re.set_symbol_size(1500);
+        // Dynamic MTU upgrade: the sender moves to 1500. The receiver needs no
+        // change: it reads each object's symbol size from its symbols.
 
         // Object 2 arrives: encoded with new symbol_size 1500 (1400B -> K=1, Shard 0: 1400B)
         let ct2 = vec![0x42u8; 1400];
@@ -2640,5 +2826,168 @@ mod tests {
         let syms3 = enc.encode(&ct, params, 0);
         let borrowed = re.push_borrowed(12, &syms3[0], 201, 50).unwrap();
         assert_eq!(borrowed, ct.as_slice());
+    }
+
+    // --- Mismatched symbol sizes (#535) ---
+
+    /// Deterministic ciphertext of `len` bytes.
+    fn ciphertext(len: usize, seed: u32) -> Vec<u8> {
+        (0..len)
+            .map(|i| {
+                let x = u32::try_from(i).unwrap().wrapping_mul(2_654_435_761) ^ seed;
+                (x >> 13) as u8
+            })
+            .collect()
+    }
+
+    fn params_at(class: FlowClass, symbol_size: u16) -> crate::FlowParams {
+        let mut p = class.params();
+        p.symbol_size = symbol_size;
+        p
+    }
+
+    /// Decode `order` (indices into `syms`) with a reassembler built for
+    /// `receiver_size`; returns the decoded object, if any.
+    fn decode_in_order(syms: &[Symbol], order: &[usize], receiver_size: u16) -> Option<Vec<u8>> {
+        let mut re = FecReassembler::new(receiver_size, 64);
+        let mut out = None;
+        for &i in order {
+            if let Some(obj) = re.push(7, &syms[i], 0, 1000) {
+                assert!(out.is_none(), "an object decodes once");
+                out = Some(obj);
+            }
+        }
+        out
+    }
+
+    /// Every (sender size, receiver size) pair the PLPMTUD ladder, the
+    /// configured `mtu + 48` and the QUIC sizes can produce decodes, for
+    /// single- and multi-symbol objects, whichever symbol arrives first.
+    #[test]
+    fn decodes_at_the_senders_symbol_size_whatever_the_receivers() {
+        let sizes = [972u16, 1120, 1134, 1200, 1320, 1436, 1448, 1530];
+        let lens = [
+            60usize, 1000, 1120, 1121, 1300, 1416, 1448, 1449, 2440, 4000,
+        ];
+        for &tx in &sizes {
+            for &rx in &sizes {
+                for &len in &lens {
+                    let ct = ciphertext(len, u32::from(tx) ^ u32::try_from(len).unwrap());
+                    let mut enc = FecEncoder::new();
+                    let syms = enc.encode(&ct, params_at(FlowClass::Default, tx), 0);
+                    let n = syms.len();
+                    let forward: Vec<usize> = (0..n).collect();
+                    let backward: Vec<usize> = (0..n).rev().collect();
+                    for order in [&forward, &backward] {
+                        assert_eq!(
+                            decode_in_order(&syms, order, rx).as_deref(),
+                            Some(ct.as_slice()),
+                            "tx {tx} rx {rx} len {len} order {order:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Repair still works across sizes, including when the short last source
+    /// symbol is the first to arrive and a source symbol is lost.
+    #[test]
+    fn recovers_losses_at_the_senders_symbol_size() {
+        for (tx, rx) in [(1120u16, 1448u16), (1448, 1120), (1320, 1530), (1530, 1320)] {
+            for class in [FlowClass::Bulk, FlowClass::Realtime] {
+                let ct = ciphertext(3000, u32::from(tx));
+                let mut enc = FecEncoder::new();
+                let syms = enc.encode(&ct, params_at(class, tx), 2);
+                let k = 3000usize.div_ceil(usize::from(tx));
+                assert_eq!(syms.len(), k + 2);
+                // Last source first, then repairs, losing source 0.
+                let mut order = vec![k - 1];
+                order.extend(k..k + 2);
+                order.extend(1..k - 1);
+                assert_eq!(
+                    decode_in_order(&syms, &order, rx).as_deref(),
+                    Some(ct.as_slice()),
+                    "tx {tx} rx {rx} {class:?}"
+                );
+                // Losing the last source symbol instead.
+                let order: Vec<usize> = (0..k - 1).chain(k..k + 1).collect();
+                assert_eq!(
+                    decode_in_order(&syms, &order, rx).as_deref(),
+                    Some(ct.as_slice()),
+                    "tx {tx} rx {rx} {class:?}, last source lost"
+                );
+            }
+        }
+    }
+
+    /// A short last source symbol whose length also reads as a full symbol
+    /// (here 880 bytes, index 1 of 2000 at 1120) is held, not trusted.
+    #[test]
+    fn short_last_source_symbol_first_is_held_until_a_second_symbol() {
+        let ct = ciphertext(2000, 9);
+        let mut enc = FecEncoder::new();
+        let syms = enc.encode(&ct, params_at(FlowClass::Default, 1120), 0);
+        assert_eq!(syms.len(), 2);
+        assert_eq!(syms[1].data.len(), 880);
+        assert_eq!(
+            geometry_from_symbol(2000, 1, 880),
+            Some(Geometry::Ambiguous)
+        );
+        let mut re = FecReassembler::new(1530, 64);
+        assert_eq!(re.push(3, &syms[1], 0, 1000), None);
+        assert_eq!(re.in_flight(), 1, "held while its layout is unknown");
+        // A duplicate of the held symbol settles nothing.
+        assert_eq!(re.push(3, &syms[1], 0, 1000), None);
+        assert_eq!(
+            re.push(3, &syms[0], 0, 1000).as_deref(),
+            Some(ct.as_slice())
+        );
+    }
+
+    #[test]
+    fn layout_from_one_symbol() {
+        use Geometry::{Ambiguous, Known};
+        assert_eq!(
+            geometry_from_symbol(1400, 0, 1400),
+            Some(Known { k: 1, sym: 1400 })
+        );
+        assert_eq!(
+            geometry_from_symbol(1400, 2, 1400),
+            Some(Known { k: 1, sym: 1400 })
+        );
+        assert_eq!(
+            geometry_from_symbol(1400, 0, 1120),
+            Some(Known { k: 2, sym: 1120 })
+        );
+        assert_eq!(
+            geometry_from_symbol(1400, 2, 1120),
+            Some(Known { k: 2, sym: 1120 })
+        );
+        assert_eq!(geometry_from_symbol(1400, 1, 280), Some(Ambiguous));
+        assert_eq!(geometry_from_symbol(1400, 1, 1120), Some(Ambiguous));
+        assert_eq!(geometry_from_symbol(1400, 0, 1401), None);
+        assert_eq!(geometry_from_symbol(1400, 0, 0), None);
+        // A full symbol so small that K would not fit a GF(256) codeword.
+        assert_eq!(geometry_from_symbol(1400, 0, 5), None);
+    }
+
+    /// A second symbol that fits no layout with the held one is dropped and
+    /// the object stays pending; the right symbol still completes it.
+    #[test]
+    fn pending_object_rejects_an_inconsistent_second_symbol() {
+        let ct = ciphertext(2000, 4);
+        let mut enc = FecEncoder::new();
+        let syms = enc.encode(&ct, params_at(FlowClass::Default, 1120), 0);
+        let mut re = FecReassembler::new(1120, 64);
+        assert_eq!(re.push(3, &syms[1], 0, 1000), None);
+        let mut bogus = syms[0].clone();
+        bogus.payload_id = pack_payload_id(5, bogus.payload_id[3]);
+        bogus.data.truncate(1000);
+        assert_eq!(re.push(3, &bogus, 0, 1000), None);
+        assert_eq!(
+            re.push(3, &syms[0], 0, 1000).as_deref(),
+            Some(ct.as_slice())
+        );
     }
 }

@@ -1525,7 +1525,7 @@ mod tests {
         );
         let dp0 = fake_established_dataplane(300, ep0);
         let dp1 = fake_established_dataplane(301, ep1);
-        let (codec1, recv_cipher1, recv_phase1, _) = dp1.inbound_worker_keys();
+        let (codec1, recv_cipher1, recv_phase1) = dp1.inbound_worker_keys();
         let epochs0 = crate::epoch::EpochSet::new(Box::new(dp0), 0);
         let epochs1 = crate::epoch::EpochSet::new(Box::new(dp1), 0);
         let epoch1 = epochs1.epoch();
@@ -1549,10 +1549,6 @@ mod tests {
             codec: codec1,
             recv_cipher: recv_cipher1,
             recv_phase: recv_phase1,
-            bulk_symbol_size: 1200,
-            default_symbol_size: 1200,
-            realtime_symbol_size: 1200,
-            ack_symbol_size: 1200,
             result: InboundResult::Opened {
                 peer_idx: 1,
                 peer_pk: pk1,

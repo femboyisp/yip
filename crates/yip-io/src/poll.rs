@@ -628,6 +628,9 @@ pub fn flush_tx(
     tx: &mut Vec<EgressDatagram>,
     gso: &mut GsoScratch,
 ) -> io::Result<()> {
+    if crate::local_mtu::any_df_clear() {
+        send_df_clear_datagrams(udp_fd, tx);
+    }
     if tx.is_empty() {
         return Ok(());
     }
@@ -685,6 +688,22 @@ pub fn flush_tx(
     }
 
     outcome
+}
+
+/// Send, one by one with DF clear, the datagrams of `tx` to destinations
+/// held with [`crate::local_mtu::hold_df_clear`], and take them out of `tx`
+/// (#538). Rare: only peers behind a path narrower than yip's smallest
+/// datagram are held.
+fn send_df_clear_datagrams(udp_fd: RawFd, tx: &mut Vec<EgressDatagram>) {
+    tx.retain(|dg| {
+        if !crate::local_mtu::is_df_clear(dg.dst) {
+            return true;
+        }
+        if let Err(e) = crate::local_mtu::send_df_clear(udp_fd, &dg.bytes, dg.dst) {
+            eprintln!("poll: DF-clear send to {} dropped: {e}", dg.dst);
+        }
+        false
+    });
 }
 
 /// Write one packet to the TUN device.
@@ -770,6 +789,13 @@ pub fn send_mmsg(
         if matches!(raw, libc::EWOULDBLOCK | libc::EAGAIN | libc::ENOBUFS) {
             return Ok(0);
         }
+        // The first datagram is larger than the interface MTU, and the socket
+        // does not fragment (`set_no_fragment`): drop it like a lost datagram
+        // and go on with the rest.
+        if raw == libc::EMSGSIZE {
+            crate::local_mtu::note_too_big(datagrams[0].dst);
+            return Ok(1);
+        }
         return Err(e);
     }
     Ok(usize::try_from(ret).expect("non-negative sendmmsg return fits usize"))
@@ -829,6 +855,15 @@ pub fn send_mmsg_indexed(
         if matches!(raw, libc::EWOULDBLOCK | libc::EAGAIN | libc::ENOBUFS) {
             return Ok(0);
         }
+        // The first datagram is larger than the interface MTU, and the socket
+        // does not fragment (`set_no_fragment`): drop it like a lost datagram
+        // and go on with the rest.
+        if raw == libc::EMSGSIZE {
+            if let Some(&first) = indices.first() {
+                crate::local_mtu::note_too_big(tx[first].dst);
+            }
+            return Ok(1);
+        }
         return Err(e);
     }
     Ok(usize::try_from(ret).expect("non-negative sendmmsg return fits usize"))
@@ -841,8 +876,9 @@ enum GsoSend {
     /// Accepted, or dropped by a momentarily full send buffer (acceptable
     /// single-burst loss, as in `send_mmsg`).
     Done,
-    /// Segments exceed the path MTU: this run must be sent plain, so that IP can
-    /// fragment it.
+    /// Segments exceed the interface MTU: this run is sent plain, where each
+    /// datagram too large to go is dropped on its own (or fragmented, on a
+    /// socket that allows it).
     TooBig,
     /// The socket or path cannot do GSO.
     Unsupported,
@@ -2119,6 +2155,108 @@ mod tests {
 
         let (len2, _) = rx.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..len2], b"gamma");
+    }
+
+    /// A datagram the kernel refuses as too large (`EMSGSIZE`: past the
+    /// interface MTU on a socket that does not fragment, or past 65507 bytes as
+    /// here) is dropped on its own; the rest of the batch still goes (#536).
+    #[test]
+    fn flush_tx_drops_a_too_large_datagram_and_sends_the_rest() {
+        for gso_on in [false, true] {
+            let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+            rx.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let dst = rx.local_addr().unwrap();
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            crate::set_no_fragment(&sock).unwrap();
+            let mut gso = GsoScratch::new();
+            gso.enabled = gso_on;
+            let dg = |fate, bytes: Vec<u8>| EgressDatagram { fate, dst, bytes };
+            let mut tx = vec![
+                dg(0, vec![1; 1200]),
+                dg(0, vec![2; 65_508]),
+                dg(0, vec![3; 1200]),
+                dg(0, vec![4; 1200]),
+            ];
+            flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).expect("flush_tx");
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 70_000];
+            for _ in 0..3 {
+                let (n, _) = rx.recv_from(&mut buf).expect("datagram");
+                got.push((buf[0], n));
+            }
+            got.sort_unstable();
+            assert_eq!(got, [(1, 1200), (3, 1200), (4, 1200)], "gso {gso_on}");
+        }
+    }
+
+    /// A GSO run whose segments are larger than the interface MTU, on a
+    /// socket that does not fragment, is refused with `EMSGSIZE` (checked on
+    /// Linux 6.18), not `EINVAL`: the run goes plain, each too-large datagram
+    /// is dropped, and GSO stays on for the next batch (#538).
+    ///
+    /// Needs a 1500-byte interface: the test re-runs itself in a fresh user
+    /// and network namespace (`unshare -rn`) with `lo` at MTU 1500, and skips
+    /// where that is not allowed.
+    #[test]
+    fn gso_run_above_the_interface_mtu_keeps_gso_enabled() {
+        const CHILD: &str = "YIP_IO_GSO_MTU_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let exe = std::env::current_exe().expect("test binary");
+            let script = format!(
+                "ip link set lo mtu 1500 up || exit 77; exec '{}' --exact \
+                 poll::tests::gso_run_above_the_interface_mtu_keeps_gso_enabled \
+                 --nocapture --test-threads=1",
+                exe.display()
+            );
+            let status = std::process::Command::new("unshare")
+                .args(["-rn", "sh", "-c", &script])
+                .env(CHILD, "1")
+                .status();
+            match status {
+                Ok(s) if s.success() => {}
+                Ok(s) if s.code() == Some(77) => {
+                    eprintln!("skipped: cannot set the lo MTU in a namespace");
+                }
+                // libtest exits 101 when a test fails.
+                Ok(s) if s.code() == Some(101) => panic!("child run failed: {s}"),
+                Ok(s) => eprintln!("skipped: unshare -rn not allowed here ({s})"),
+                Err(e) => eprintln!("skipped: no unshare ({e})"),
+            }
+            return;
+        }
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .unwrap();
+        let dst = rx.local_addr().unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        crate::set_no_fragment(&sock).unwrap();
+        let mut gso = GsoScratch::new();
+        assert!(gso.enabled);
+        // Distinct fates, so the three form one GSO run.
+        let dg = |b: u8, len: usize| EgressDatagram {
+            fate: u16::from(b),
+            dst,
+            bytes: vec![b; len],
+        };
+        let mut tx = vec![dg(1, 1600), dg(2, 1600), dg(3, 1600)];
+        crate::gso::partition_fate_safe(&tx, MAX_DATAGRAM_BATCH, &mut gso.runs);
+        assert_eq!(gso.runs.len(), 1, "one GSO run");
+        flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).expect("flush_tx");
+        assert!(gso.enabled, "GSO stays on after an over-MTU run");
+        let mut buf = vec![0u8; 4096];
+        assert!(rx.recv_from(&mut buf).is_err(), "nothing over the MTU goes");
+        // GSO still carries runs that fit.
+        let mut tx = vec![dg(4, 1400), dg(5, 1400), dg(6, 1400)];
+        flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).expect("flush_tx");
+        assert!(gso.enabled, "GSO stays on for segments that fit");
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            let (n, _) = rx.recv_from(&mut buf).expect("datagram");
+            got.push((buf[0], n));
+        }
+        got.sort_unstable();
+        assert_eq!(got, [(4, 1400), (5, 1400), (6, 1400)]);
     }
 
     #[test]
