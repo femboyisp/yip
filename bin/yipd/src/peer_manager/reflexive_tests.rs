@@ -197,6 +197,7 @@ fn a_report_outlives_a_session_that_ended_without_a_drop_by_stale_ms() {
     assert_eq!(own_endpoints(&a).0, vec![], "expired");
     // r1's session is live: its report stays however old.
     assert_eq!(a.pm.reflexive.observers(), 1);
+    assert!(a.pm.reflexive.has_report(&r1.kp.public));
 }
 
 #[test]
@@ -307,4 +308,241 @@ fn a_member_admitted_before_it_published_is_dialled_at_its_new_address() {
         "a dials b's published address"
     );
     assert_eq!(a.pm.peers[i].endpoint, Some(b_nat));
+    assert!(
+        !a.pm.dial_candidates.contains_key(&b.public),
+        "one endpoint: nothing to move through on retries"
+    );
+}
+
+#[test]
+fn only_shard_0_counts_reports() {
+    let (mut a, r1, _) = mesh();
+    let i = a.pm.index_of_pubkey(&r1.kp.public).unwrap();
+    a.pm.set_shard_id(1);
+    a.pm.learn_reflexive(i, Some(nat()), 0);
+    assert_eq!(a.pm.reflexive.observers(), 0, "a worker shard ignores it");
+    a.pm.set_shard_id(0);
+    a.pm.learn_reflexive(i, Some(nat()), 0);
+    assert_eq!(a.pm.reflexive.observers(), 1);
+}
+
+#[test]
+fn an_empty_tracker_does_not_restart_the_sweep_spacing() {
+    let (mut a, _, _) = mesh();
+    a.pm.tick_reflexive(false, 60_000);
+    assert_eq!(
+        a.pm.reflexive_swept_ms, 0,
+        "nothing to sweep: the next report is swept on the old spacing"
+    );
+}
+
+/// `a` rekeys its session with `b` (spliced in as `drive_rekey_schedule`
+/// would) and `b` answers out of band, presenting `cert` and reporting it
+/// saw `a` at `observed`. Returns whether `a` moved to the new epoch.
+fn rekey(
+    a: &mut Node,
+    b: &Node,
+    cert: &[u8],
+    observed: Option<&str>,
+    via_relay: bool,
+    now_ms: u64,
+) -> bool {
+    let idx = a.pm.index_of_pubkey(&b.kp.public).unwrap();
+    let old = established_tag(&a.pm, idx).expect("a is in session with b");
+    let (hs, init_pkt) = HandshakeState::start_initiator(
+        &a.kp.private,
+        &b.kp.public,
+        &crate::handshake::frame_init_payload(&[]),
+    )
+    .unwrap();
+    let PeerSessionState::Established(epochs) = &mut a.pm.peers[idx].state else {
+        panic!("a is in session with b");
+    };
+    epochs.rekey = Some(crate::epoch::RekeyInFlight {
+        hs,
+        init_pkt: init_pkt.clone(),
+        started_ms: now_ms,
+        last_sent_ms: now_ms,
+        retry_ms: 1_000,
+        target: b.ep,
+    });
+    let observed = observed.map(|s| s.parse().unwrap());
+    let payload = crate::handshake::frame_resp_payload(cert, observed);
+    let (_, resp, _, _) =
+        HandshakeState::start_responder(&b.kp.private, &init_pkt, &payload).unwrap();
+    let _ = a.pm.rekey_resp_core(idx, &resp, now_ms, via_relay);
+    established_tag(&a.pm, idx) != Some(old)
+}
+
+fn cert_of(n: &Node) -> Vec<u8> {
+    n.pm.membership.as_ref().unwrap().own_cert_bytes()
+}
+
+#[test]
+fn a_direct_rekey_refreshes_the_peers_report_and_a_relayed_one_does_not() {
+    let (mut a, mut r1, mut r2) = mesh();
+    assert!(dial(&mut a, &mut r1, A_NAT, 0));
+    assert!(dial(&mut a, &mut r2, "203.0.113.66:443", 0));
+    assert_eq!(own_endpoints(&a).0, vec![], "no agreement yet");
+    let r2_cert = cert_of(&r2);
+    assert!(rekey(&mut a, &r2, &r2_cert, Some(A_NAT), true, 10));
+    assert_eq!(
+        own_endpoints(&a).0,
+        vec![],
+        "over the relay r2 saw the relay, not a"
+    );
+    assert!(rekey(&mut a, &r2, &r2_cert, Some(A_NAT), false, 20));
+    assert_eq!(own_endpoints(&a).0, vec![nat()], "now r1 and r2 agree");
+}
+
+#[test]
+fn a_rekey_admits_a_root_without_a_cert_but_not_a_member() {
+    let (mut a, mut r1, _) = mesh();
+    assert!(dial(&mut a, &mut r1, A_NAT, 0));
+    assert!(rekey(&mut a, &r1, &[], None, false, 10), "roots are exempt");
+
+    let mut b = node(
+        14,
+        "203.0.113.4:443",
+        vec!["203.0.113.4:443".parse().unwrap()],
+        &[],
+    );
+    a.pm.admit_member(b.kp.public, vec![b.ep], 0);
+    assert!(dial(&mut a, &mut b, A_NAT, 0));
+    assert!(
+        !rekey(&mut a, &b, &[], None, false, 10),
+        "a member must present a valid cert"
+    );
+    let b_cert = cert_of(&b);
+    assert!(rekey(&mut a, &b, &b_cert, None, false, 20));
+}
+
+#[test]
+fn a_relayed_handshake_admits_a_member_only_with_a_cert() {
+    let ca = test_ca();
+    let local = generate_keypair();
+    let peer = generate_keypair();
+    let peer_sign = SigningKey::from_bytes(&[15u8; 32]);
+    let mut peer_cert = Vec::new();
+    mk_cert(&ca, peer.public, peer_sign.verifying_key().to_bytes()).encode(&mut peer_cert);
+    for (cert, admitted) in [(Vec::new(), false), (peer_cert, true)] {
+        let cfg = PeerConfig {
+            public_key: peer.public,
+            endpoint: None,
+            alias: None,
+            kem: None,
+            pq_public_key: None,
+        };
+        let (mut pm, _sent) =
+            pm_with_mock_rdv_and_membership(&local, &[cfg], membership_for(&ca, local.public));
+        let idx = pm.index_of_pubkey(&peer.public).unwrap();
+        let dgs = pm.begin_handshake(idx, mock_server(), true, 0).unwrap();
+        let init = dgs
+            .iter()
+            .find_map(|d| match yip_rendezvous::decode(&d.bytes) {
+                Some(yip_rendezvous::Message::RelaySend { payload, .. })
+                    if payload.first() == Some(&(PacketType::HandshakeInit as u8)) =>
+                {
+                    Some(payload)
+                }
+                _ => None,
+            })
+            .expect("a relayed Init");
+        let payload = crate::handshake::frame_resp_payload(&cert, Some(nat()));
+        let (_, resp, _, _) =
+            HandshakeState::start_responder(&peer.private, &init, &payload).unwrap();
+        let _ = pm.on_udp(mock_server(), &relay_deliver(&peer, resp), 0);
+        assert_eq!(
+            matches!(pm.peers[idx].state, PeerSessionState::Established(_)),
+            admitted,
+            "cert presented: {admitted}"
+        );
+        assert_eq!(
+            pm.reflexive.observers(),
+            0,
+            "an address reported over the relay is not counted"
+        );
+    }
+}
+
+#[test]
+fn the_learn_dial_skips_a_root_that_reported_or_is_not_idle() {
+    // r1 reported, then its session ended without a drop: it is Idle but
+    // already counted, so a asks r2.
+    let (mut a, mut r1, r2) = mesh();
+    assert!(dial(&mut a, &mut r1, A_NAT, 0));
+    let i1 = a.pm.index_of_pubkey(&r1.kp.public).unwrap();
+    a.pm.peers[i1].state = PeerSessionState::Idle;
+    a.pm.tick_egress.clear();
+    a.pm.tick_reflexive(true, 1_000);
+    assert!(a.pm.tick_egress.iter().all(|d| d.dst != r1.ep), "not r1");
+    assert!(a.pm.tick_egress.iter().any(|d| d.dst == r2.ep), "r2");
+
+    // r1 is in session but its report is gone: a live session is not
+    // re-dialled, a asks r2.
+    let (mut a, mut r1, r2) = mesh();
+    assert!(dial(&mut a, &mut r1, A_NAT, 0));
+    let i1 = a.pm.index_of_pubkey(&r1.kp.public).unwrap();
+    let tag = established_tag(&a.pm, i1);
+    a.pm.reflexive.forget(&r1.kp.public);
+    a.pm.tick_egress.clear();
+    a.pm.tick_reflexive(true, 1_000);
+    assert_eq!(established_tag(&a.pm, i1), tag, "r1's session untouched");
+    assert!(a.pm.tick_egress.iter().all(|d| d.dst != r1.ep), "not r1");
+    assert!(a.pm.tick_egress.iter().any(|d| d.dst == r2.ep), "r2");
+}
+
+/// Admit member `b` with `endpoint`, ingest a record for it carrying
+/// `published`, and refresh its endpoints from the directory.
+fn refreshed(
+    a: &mut Node,
+    endpoint: Option<SocketAddr>,
+    published: Vec<SocketAddr>,
+) -> (usize, [u8; 32]) {
+    let b = generate_keypair();
+    a.pm.admit_member(b.public, endpoint.into_iter().collect(), 0);
+    let i = a.pm.index_of_pubkey(&b.public).unwrap();
+    let rec = mk_record(&test_ca(), 78, b.public, published, 5);
+    assert!(a
+        .pm
+        .membership
+        .as_mut()
+        .unwrap()
+        .ingest_record(rec, now_secs()));
+    a.pm.refresh_member_endpoints(i);
+    (i, b.public)
+}
+
+#[test]
+fn refresh_member_endpoints_fills_only_a_missing_endpoint() {
+    let known: SocketAddr = "203.0.113.30:443".parse().unwrap();
+    let newer: SocketAddr = "198.51.100.30:443".parse().unwrap();
+    let (mut a, _, _) = mesh();
+    let (i, _) = refreshed(&mut a, Some(known), vec![newer]);
+    assert_eq!(
+        a.pm.peers[i].endpoint,
+        Some(known),
+        "a known endpoint stays"
+    );
+
+    let (mut a, _, _) = mesh();
+    let (i, _) = refreshed(&mut a, None, vec!["0.0.0.0:443".parse().unwrap()]);
+    assert_eq!(
+        a.pm.peers[i].endpoint, None,
+        "an unspecified address is not dialled"
+    );
+
+    let (mut a, _, _) = mesh();
+    let (i, _) = refreshed(&mut a, None, vec!["198.51.100.31:0".parse().unwrap()]);
+    assert_eq!(a.pm.peers[i].endpoint, None, "port 0 is not dialled");
+
+    let other: SocketAddr = "203.0.113.31:443".parse().unwrap();
+    let (mut a, _, _) = mesh();
+    let (i, pk) = refreshed(&mut a, None, vec![newer, other]);
+    assert!(a.pm.peers[i].endpoint.is_some());
+    assert_eq!(
+        a.pm.dial_candidates.get(&pk).map(Vec::len),
+        Some(2),
+        "both endpoints are tried in turn"
+    );
 }

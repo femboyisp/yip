@@ -704,29 +704,7 @@ fn create_peer_manager(
 ) -> io::Result<crate::peer_manager::PeerManager> {
     let rendezvous = crate::tunnel::primary_relay(config, relay_addrs);
 
-    let membership = match (
-        &config.cert,
-        &config.roots,
-        config.member_sign_private,
-        config.network_id,
-    ) {
-        (Some(cert), Some(roots), Some(sign_priv), Some(network_id))
-            if !config.ca_public.is_empty() =>
-        {
-            let mut m = crate::membership::Membership::new(
-                config.ca_public.clone(),
-                network_id,
-                cert.clone(),
-                sign_priv,
-                roots.clone(),
-                crate::membership::own_endpoints(config.listen, cert, &config.advertise),
-            );
-            // `advertise=` overrides any address learned from peers (#527).
-            m.set_endpoints_fixed(!config.advertise.is_empty());
-            Some(m)
-        }
-        _ => None,
-    };
+    let membership = crate::tunnel::build_membership(config);
 
     let relay_only = matches!(
         config.rendezvous,
@@ -2776,5 +2754,86 @@ mod tests {
                 "only shard 0 renews (shard {shard_id})"
             );
         }
+    }
+
+    /// `advertise=` pins the endpoints a mesh member publishes, so peers'
+    /// reports of its address never replace them (#527). The single-shard
+    /// path ([`crate::tunnel::build_membership`]) and every sharded manager
+    /// must agree, as for `kem=` (#431).
+    #[test]
+    fn advertise_fixes_the_published_endpoints_on_both_setup_paths() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let ca = SigningKey::from_bytes(&[0x11u8; 32]);
+        let ca_pub = ca.verifying_key().to_bytes();
+        let sign_priv = [0x22u8; 32];
+        let net_id = [0x42u8; 16];
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mesh_cfg = |extra: &str| {
+            let mut cfg = crate::config::Config::parse(&format!(
+                "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+                 local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+                 peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+                 peer_endpoint=127.0.0.1:51820\n\
+                 listen=127.0.0.1:51821\ndevice=yip0\n{extra}"
+            ))
+            .expect("valid config");
+            let mut cert = yip_membership::Cert {
+                version: 1,
+                member_pubkey: cfg.local_public,
+                member_sign_pubkey: SigningKey::from_bytes(&sign_priv)
+                    .verifying_key()
+                    .to_bytes(),
+                network_id: net_id,
+                not_before: now_secs - 60,
+                not_after: now_secs + 3600,
+                tags: vec![],
+                ca_sig: [0u8; 64],
+            };
+            cert.ca_sig = ca
+                .sign(&yip_membership::cert::cert_signing_body(&cert))
+                .to_bytes();
+            let mut roots = yip_membership::RootSet {
+                pq_keys: Default::default(),
+                roots: vec![(ca_pub, "127.0.0.1:51899".parse().unwrap())],
+                version: 1,
+                ca_sig: [0u8; 64],
+            };
+            roots.ca_sig = ca
+                .sign(&yip_membership::cert::rootset_signing_body(&roots))
+                .to_bytes();
+            cfg.ca_public = vec![ca_pub];
+            cfg.member_sign_private = Some(sign_priv);
+            cfg.network_id = Some(net_id);
+            cfg.cert = Some(cert);
+            cfg.roots = Some(roots);
+            cfg
+        };
+        // A private advertised address: published only because it is fixed.
+        for (extra, fixed) in [("advertise=10.0.0.5:443\n", true), ("", false)] {
+            let cfg = mesh_cfg(extra);
+            let single = crate::tunnel::build_membership(&cfg).expect("mesh membership");
+            assert_eq!(
+                single.publishes_endpoints(),
+                fixed,
+                "single shard, {extra:?}"
+            );
+            let shard0 =
+                create_peer_manager(&cfg, &cfg.peers, 0, &resolved(&cfg)).expect("shard 0");
+            assert_eq!(
+                shard0
+                    .membership()
+                    .expect("shard 0 membership")
+                    .publishes_endpoints(),
+                fixed,
+                "sharded, {extra:?}"
+            );
+        }
+        // No trusted CA: no membership, whatever else is configured.
+        let mut cfg = mesh_cfg("");
+        cfg.ca_public.clear();
+        assert!(crate::tunnel::build_membership(&cfg).is_none());
     }
 }
