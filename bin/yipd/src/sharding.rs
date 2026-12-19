@@ -955,6 +955,7 @@ fn should_assign_mesh_ipv4(
     local_ipv4.is_some() || !extra_v4_routes.is_empty()
 }
 
+#[cfg(test)]
 fn should_forward_to_shard0(
     shard_id: usize,
     manager: &crate::peer_manager::PeerManager,
@@ -1298,17 +1299,23 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                 let dg = &rx_datagrams[i];
                                 let payload = &rx_buffers[i][..dg.len];
 
-                                if should_forward_to_shard0(shard_id, &manager, dg.src, payload) {
-                                    if let Some(Some(ref tx)) = tx_channels.first() {
-                                        push_spsc(
-                                            tx,
-                                            ShardMsg::PeerDatagram(payload.to_vec(), dg.src),
-                                        );
+                                let out = match manager.on_udp_for_shard(
+                                    shard_id,
+                                    dg.src,
+                                    payload,
+                                    cached_now_ms,
+                                ) {
+                                    crate::peer_manager::ShardUdpOutcome::ForwardToShard0 => {
+                                        if let Some(Some(ref tx)) = tx_channels.first() {
+                                            push_spsc(
+                                                tx,
+                                                ShardMsg::PeerDatagram(payload.to_vec(), dg.src),
+                                            );
+                                        }
+                                        continue;
                                     }
-                                    continue;
-                                }
-
-                                let out = manager.on_udp(dg.src, payload, cached_now_ms);
+                                    crate::peer_manager::ShardUdpOutcome::Local(out) => out,
+                                };
                                 handle_dispatch_out(
                                     out,
                                     tun_fd,
