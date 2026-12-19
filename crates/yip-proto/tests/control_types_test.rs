@@ -217,7 +217,7 @@ fn test_all_existing_control_response_variants_round_trip() {
                 transport: "raw_udp".to_string(),
                 rtt_ms: Some(15),
                 fec_ratio_pct: 12,
-                cert_status: "CA Valid".to_string(),
+                cert_status: "CA valid".to_string(),
                 allowed_ips: vec!["10.42.0.3/32".to_string()],
             }],
         },
@@ -649,7 +649,7 @@ fn test_peer_state_and_peer_stats_serde() {
         transport: "raw_udp".to_string(),
         rtt_ms: Some(25),
         fec_ratio_pct: 10,
-        cert_status: "CA Valid".to_string(),
+        cert_status: "CA valid".to_string(),
         allowed_ips: Vec::new(),
     };
 
@@ -674,7 +674,7 @@ fn test_peer_state_and_peer_stats_serde() {
         "fec_ratio_pct": 0
     }"#;
     let min_stats: PeerStats = serde_json::from_str(min_json).unwrap();
-    assert_eq!(min_stats.cert_status, "CA Valid");
+    assert_eq!(min_stats.cert_status, "unknown");
 }
 
 #[test]
@@ -708,7 +708,7 @@ fn test_telemetry_item_and_ping_result_serde() {
         fec_recovered: 0,
         rtt_ms: Some(10),
         fec_ratio_pct: 0,
-        cert_status: "CA Valid".to_string(),
+        cert_status: "CA valid".to_string(),
     };
     let json = serde_json::to_string(&item).unwrap();
     let dec: PeerTelemetryItem = serde_json::from_str(&json).unwrap();

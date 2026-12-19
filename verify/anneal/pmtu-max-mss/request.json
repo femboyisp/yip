@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../../crates/yip-transport/src",
+    "crate_root": "pmtu.rs",
+    "crate_name": "yip_pmtu",
+    "edition": "2021",
+    "source_files": ["pmtu.rs"]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": ["max_mss_for_mtu"]
+  },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}
