@@ -1138,6 +1138,21 @@ impl Drop for AutoCloseFd {
     }
 }
 
+/// `socket(2)` reports failure with a negative descriptor; 0 is a valid fd.
+fn socket_failed(fd: RawFd) -> bool {
+    fd < 0
+}
+
+/// `setsockopt(2)` and `bind(2)` return 0 on success and -1 on failure.
+fn sockopt_failed(ret: libc::c_int) -> bool {
+    ret != 0
+}
+
+/// `if_nametoindex(3)` returns 0 when no interface has that name.
+fn no_such_interface(ifindex: u32) -> bool {
+    ifindex == 0
+}
+
 /// Parsed driver and emulation flags for AF_XDP mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct XskModeFlags {
@@ -1233,7 +1248,7 @@ impl XskSocket {
         // SAFETY: Calling `socket(AF_XDP, SOCK_RAW, 0)` requests a raw AF_XDP socket from the kernel.
         // It requires no initialized pointers or preconditions.
         let fd = unsafe { libc::socket(libc::AF_XDP, libc::SOCK_RAW, 0) };
-        if fd < 0 {
+        if socket_failed(fd) {
             return Err(step("socket(AF_XDP)"));
         }
 
@@ -1261,7 +1276,7 @@ impl XskSocket {
                 std::mem::size_of::<libc::xdp_umem_reg>() as libc::socklen_t,
             )
         };
-        if ret_umem != 0 {
+        if sockopt_failed(ret_umem) {
             return Err(step("setsockopt(XDP_UMEM_REG)"));
         }
 
@@ -1277,7 +1292,7 @@ impl XskSocket {
                 std::mem::size_of::<u32>() as libc::socklen_t,
             )
         };
-        if ret_fill != 0 {
+        if sockopt_failed(ret_fill) {
             return Err(step("setsockopt(XDP_UMEM_FILL_RING)"));
         }
 
@@ -1293,7 +1308,7 @@ impl XskSocket {
                 std::mem::size_of::<u32>() as libc::socklen_t,
             )
         };
-        if ret_comp != 0 {
+        if sockopt_failed(ret_comp) {
             return Err(step("setsockopt(XDP_UMEM_COMPLETION_RING)"));
         }
 
@@ -1309,7 +1324,7 @@ impl XskSocket {
                 std::mem::size_of::<u32>() as libc::socklen_t,
             )
         };
-        if ret_rx != 0 {
+        if sockopt_failed(ret_rx) {
             return Err(step("setsockopt(XDP_RX_RING)"));
         }
 
@@ -1325,7 +1340,7 @@ impl XskSocket {
                 std::mem::size_of::<u32>() as libc::socklen_t,
             )
         };
-        if ret_tx != 0 {
+        if sockopt_failed(ret_tx) {
             return Err(step("setsockopt(XDP_TX_RING)"));
         }
 
@@ -1342,7 +1357,7 @@ impl XskSocket {
 
         // SAFETY: `c_ifname` is a valid null-terminated C string.
         let ifindex = unsafe { libc::if_nametoindex(c_ifname.as_ptr()) };
-        if ifindex == 0 {
+        if no_such_interface(ifindex) {
             return Err(step(&format!("interface {ifname:?}")));
         }
 
@@ -1663,5 +1678,33 @@ impl Drop for XskSocket {
             }
             self.fd = -1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `try_bind_with_mode` only gets past `socket(AF_XDP)` as root, so these
+    // pin its return-code checks without privileges (#529).
+
+    #[test]
+    fn socket_fd_zero_is_a_valid_descriptor() {
+        assert!(socket_failed(-1));
+        assert!(!socket_failed(0));
+        assert!(!socket_failed(3));
+    }
+
+    #[test]
+    fn sockopt_succeeds_only_on_zero() {
+        assert!(!sockopt_failed(0));
+        assert!(sockopt_failed(-1));
+        assert!(sockopt_failed(1));
+    }
+
+    #[test]
+    fn ifindex_zero_means_no_such_interface() {
+        assert!(no_such_interface(0));
+        assert!(!no_such_interface(1));
     }
 }
