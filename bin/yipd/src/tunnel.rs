@@ -225,6 +225,16 @@ pub fn run(mut config: Config) -> io::Result<()> {
         config.rendezvous,
         Some(crate::config::Rendezvous::Tls { .. } | crate::config::Rendezvous::Reality { .. })
     );
+    // AF_XDP settings without AF_XDP (#529): said once here, whichever event
+    // loop runs, not only in the sharded one.
+    if let Some(note) = crate::sharding::xdp_settings_ignored_note(
+        config.xdp,
+        config.xdp_ifname.as_deref(),
+        std::env::var("YIP_XDP_IFNAME").ok().as_deref(),
+        config.xdp_mode.as_deref(),
+    ) {
+        eprintln!("{note}");
+    }
     if config.xdp
         && (config.transport != crate::config::TransportMode::RawUdp || is_relay_tls_or_reality)
     {

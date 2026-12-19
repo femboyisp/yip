@@ -57,7 +57,11 @@ COLOR_OPENVPN = "#ef4444"      # Crimson Red (Userspace OpenSSL tun0)
 COLOR_BASELINE = "#737373"     # Slate Gray (Unencapsulated Baseline IP)
 
 # Multi-Core Driver Tiers
-COLOR_AF_XDP = "#ff6600"       # Tier 3: Zero-Copy Kernel Bypass (Neon Orange)
+COLOR_AF_XDP = "#ff6600"       # af_xdp_scale UMEM microbenchmark (Neon Orange)
+# The AF_XDP data path is not implemented yet (#531): this series is the
+# userspace af_xdp_scale microbenchmark (no AF_XDP socket, no NIC), and the
+# figure must say so.
+AF_XDP_SERIES = "AF_XDP UMEM microbench"
 COLOR_IO_URING = "#00ff88"     # Tier 2: io_uring Multishot Rings (Optimal Green)
 COLOR_EPOLL = "#38bdf8"        # Tier 1: Standard Socket epoll + GSO (Sky Blue)
 
@@ -742,16 +746,16 @@ def generate_multicore_scaling_chart(data: dict | None = None) -> str:
     # Header: clean title, subtitle, and top-right highlight badge (zero overlap)
     canvas.text(32.0, 32.0, "Multi-Core Throughput Scaling (1 to 8 Cores)",
                 fill=COLOR_TEXT_MAIN, font_size=16, font_weight="bold")
-    canvas.text(32.0, 50.0, "Dedicated Multi-Core Testbed: 64 Parallel TCP Streams, Lock-Free SPSC Sharding",
+    canvas.text(32.0, 50.0, "64 Parallel TCP Streams, Lock-Free SPSC Sharding",
                 fill=COLOR_TEXT_MUTED, font_size=10.5, font_family=FONT_MONO)
 
-    canvas.badge(right=plot_right, y=24.0, text="40+ Gbps Kernel-Bypass / 21.6 Gbps Sockets",
+    canvas.badge(right=plot_right, y=24.0, text="AF_XDP: microbenchmark only (#531)",
                  bg_fill=COLOR_SURFACE_ELEVATED, border_color=COLOR_AF_XDP, text_color=COLOR_AF_XDP,
                  font_size=11, font_weight="bold", height=24.0)
 
     # Legend across 2 rows above the plot
     row1_items = [
-        ("yip: AF_XDP Zero-Copy", COLOR_AF_XDP, False, "3.5"),
+        ("AF_XDP UMEM microbench (no NIC)", COLOR_AF_XDP, False, "3.5"),
         ("yip: io_uring Multishot", COLOR_IO_URING, False, "2.2"),
         ("yip: Standard epoll Sockets", COLOR_EPOLL, False, "2.2"),
     ]
@@ -847,14 +851,14 @@ def generate_multicore_scaling_chart(data: dict | None = None) -> str:
     series = [
         ("Standard Sockets (epoll)", data["recvmmsg_gbps"], COLOR_EPOLL, 2.2),
         ("io_uring Multishot", data["io_uring_gbps"], COLOR_IO_URING, 2.4),
-        ("AF_XDP Zero-Copy", data["af_xdp_gbps"], COLOR_AF_XDP, 3.5),
+        (AF_XDP_SERIES, data["af_xdp_gbps"], COLOR_AF_XDP, 3.5),
     ]
 
     for name, vals, color, width in series:
         pts = [(x_coords[i], val_to_y(v)) for i, v in enumerate(vals)]
         canvas.polyline(pts, stroke=color, stroke_width=width)
         for i, (px, py) in enumerate(pts):
-            is_af = name == "AF_XDP Zero-Copy"
+            is_af = name == AF_XDP_SERIES
             canvas.circle(px, py, 4.5 if is_af else 3.5, fill=color,
                           stroke=COLOR_BG, stroke_width=1.5)
             val = vals[i]
@@ -888,13 +892,13 @@ def generate_multicore_scaling_chart(data: dict | None = None) -> str:
     top_mpps = data["af_xdp_mpps"][-1]
     speedup = top_gbps / data["af_xdp_gbps"][0]
     canvas.badge(right=plot_right - 14.0, y=140.0,
-                 text=f"{top_gbps:.2f} Gbps @ {top_mpps:.2f} Mpps ({speedup:.1f}\u00d7 speedup)",
+                 text=f"microbench: {top_gbps:.2f} Gbps @ {top_mpps:.2f} Mpps ({speedup:.1f}\u00d7)",
                  bg_fill=COLOR_SURFACE_ELEVATED, border_color=COLOR_BORDER, text_color=COLOR_AF_XDP,
                  font_size=10, font_weight="bold", height=22.0)
 
     # Note
     canvas.note_footer(plot_left, plot_bottom + 52.0,
-                       "Lock-free SPSC sharding eliminates cross-core contention, scaling near-linearly to 40+ Gbps line-rate.")
+                       "AF_XDP line: af_xdp_scale userspace UMEM/AEAD microbenchmark, no NIC; data path not implemented (#531).")
 
     return canvas.render()
 
