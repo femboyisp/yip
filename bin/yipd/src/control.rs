@@ -1471,6 +1471,7 @@ pub fn dispatch_cmd(
                 recovered_symbols_rx,
                 unrecoverable_burst_drops,
                 loss_recovery_rate_pct,
+                adaptive: Some(pm.fec_adaptive_status()),
             }
         }
         ControlCmd::SetFecConfig {
@@ -2569,6 +2570,7 @@ pub fn fec_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
             recovered_symbols_rx,
             unrecoverable_burst_drops,
             loss_recovery_rate_pct,
+            adaptive,
         } => {
             if !ok {
                 return Err("daemon reported FEC status error".into());
@@ -2588,6 +2590,27 @@ pub fn fec_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                     "  Shards (K/M):        \x1b[1m{data_shards}\x1b[0m data / \x1b[1m{parity_shards}\x1b[0m parity"
                 )?;
                 writeln!(out, "  Symbols Transmitted: {total_symbols_tx}")?;
+                if let Some(a) = &adaptive {
+                    let overhead = if a.source_symbols_tx > 0 {
+                        format!(
+                            "{:.1}%",
+                            a.repair_symbols_tx as f64 * 100.0 / a.source_symbols_tx as f64
+                        )
+                    } else {
+                        "—".to_string()
+                    };
+                    writeln!(
+                        out,
+                        "  Repair Overhead:     {overhead} ({} repair / {} source symbols)",
+                        a.repair_symbols_tx, a.source_symbols_tx
+                    )?;
+                    writeln!(out, "  Raw Loss (bulk):     {:.2}%", a.bulk_raw_loss_pct)?;
+                    writeln!(
+                        out,
+                        "  Proactive Copies:    {}",
+                        if a.bulk_proactive { "on" } else { "off" }
+                    )?;
+                }
                 writeln!(
                     out,
                     "  Symbols Recovered:   \x1b[1;32m{recovered_symbols_rx}\x1b[0m"
@@ -5321,6 +5344,50 @@ mod tests {
             ControlCmd::Status
         )
         .is_err());
+    }
+
+    /// #522: `yipctl fec status` shows the repair overhead as repair over
+    /// source symbols, and a dash rather than NaN before any were sent.
+    #[test]
+    fn fec_status_prints_the_adaptive_repair_overhead() {
+        let render = |source: u64, repair: u64, proactive: bool| -> String {
+            let mut q = |_| {
+                Ok(ControlResponse::FecStatus {
+                    ok: true,
+                    preset: "adaptive".into(),
+                    redundancy_pct: 12,
+                    data_shards: 10,
+                    parity_shards: 2,
+                    total_symbols_tx: source + repair,
+                    recovered_symbols_rx: 0,
+                    unrecoverable_burst_drops: 0,
+                    loss_recovery_rate_pct: 100.0,
+                    adaptive: Some(yip_proto::control::FecAdaptiveStatus {
+                        source_symbols_tx: source,
+                        repair_symbols_tx: repair,
+                        bulk_raw_loss_pct: 1.5,
+                        bulk_proactive: proactive,
+                    }),
+                })
+            };
+            let mut out = Vec::new();
+            fec_status(&mut q, false, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let text = render(8, 1, true);
+        assert!(
+            text.contains("Repair Overhead:     12.5% (1 repair / 8 source symbols)"),
+            "{text}"
+        );
+        assert!(text.contains("Raw Loss (bulk):     1.50%"), "{text}");
+        assert!(text.contains("Proactive Copies:    on"), "{text}");
+        let text = render(0, 0, false);
+        assert!(
+            text.contains("Repair Overhead:     — (0 repair / 0 source symbols)"),
+            "{text}"
+        );
+        assert!(!text.contains("NaN"), "{text}");
+        assert!(text.contains("Proactive Copies:    off"), "{text}");
     }
 
     #[test]

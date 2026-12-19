@@ -156,6 +156,11 @@ pub struct Transport {
     /// The latest classified packet belongs to a young TCP connection: it gets
     /// [`HANDSHAKE_REPAIRS`] too while the link shows loss.
     young_tcp: bool,
+    /// Source symbols planned for sending, all classes (#522).
+    source_symbols_planned: u64,
+    /// Repair symbols planned for sending, all classes: the wire cost of FEC
+    /// in symbols, next to [`Self::source_symbols_planned`] (#522).
+    repair_symbols_planned: u64,
 }
 
 /// Measured loss, averaged, above which a young TCP connection's packets get
@@ -182,6 +187,8 @@ impl Transport {
             now_ms: 0,
             handshake: false,
             young_tcp: false,
+            source_symbols_planned: 0,
+            repair_symbols_planned: 0,
         }
     }
 
@@ -285,11 +292,44 @@ impl Transport {
     fn next_repairs(&mut self, class: FlowClass, source: u32) -> u32 {
         let repair = self.controllers[class_index(class)].next_repair_count(source, self.now_ms);
         let young = std::mem::take(&mut self.young_tcp) && self.link_shows_loss();
-        if std::mem::take(&mut self.handshake) || young {
+        let repair = if std::mem::take(&mut self.handshake) || young {
             repair.max(HANDSHAKE_REPAIRS)
         } else {
             repair
-        }
+        };
+        self.source_symbols_planned = self
+            .source_symbols_planned
+            .saturating_add(u64::from(source));
+        self.repair_symbols_planned = self
+            .repair_symbols_planned
+            .saturating_add(u64::from(repair));
+        repair
+    }
+
+    /// Source symbols planned for sending since this transport started.
+    #[must_use]
+    pub fn source_symbols_planned(&self) -> u64 {
+        self.source_symbols_planned
+    }
+
+    /// Repair symbols planned for sending since this transport started: with
+    /// [`Self::source_symbols_planned`], what FEC adds to the wire.
+    #[must_use]
+    pub fn repair_symbols_planned(&self) -> u64 {
+        self.repair_symbols_planned
+    }
+
+    /// The Bulk class's raw (pre-FEC) loss estimate, `0.0..=1.0`.
+    #[must_use]
+    pub fn bulk_raw_loss(&self) -> f64 {
+        self.controllers[class_index(FlowClass::Bulk)].raw_loss()
+    }
+
+    /// Whether the Bulk class is protecting every object up front (copies
+    /// sent with each packet) rather than relying on ARQ.
+    #[must_use]
+    pub fn bulk_proactive(&self) -> bool {
+        self.controllers[class_index(FlowClass::Bulk)].is_proactive()
     }
 
     /// Plan an encode for a ciphertext of `ciphertext_len` bytes without
@@ -972,6 +1012,58 @@ mod tests {
         }
         assert_eq!(t.controllers[default_idx].ratio(), 0.0);
         assert_eq!(t.controllers[default_idx].repair_count(1), 0);
+    }
+
+    #[test]
+    fn bulk_proactive_reports_the_bulk_controller() {
+        let mut t = Transport::new(vec![], 1200);
+        t.observe_unprotected(FlowClass::Bulk, 30, 1_000);
+        assert!(!t.bulk_proactive());
+        t.set_proactive(true);
+        assert!(t.bulk_proactive());
+    }
+
+    /// #522: every planned object adds its source and repair symbols to the
+    /// counters `yipctl fec` reports as repair overhead.
+    #[test]
+    fn planned_symbol_counters_add_up_source_and_repair() {
+        let mut t = Transport::new(vec![], 1448);
+        let (mut source, mut repair) = (0u64, 0u64);
+        for len in [100usize, 1416, 3000] {
+            let class = FlowClass::Bulk;
+            let (_, r, params) = t.plan_encode_with_class(len, class);
+            source += len.div_ceil(usize::from(params.symbol_size)) as u64;
+            repair += u64::from(r);
+        }
+        assert_eq!(t.source_symbols_planned(), source);
+        assert_eq!(t.repair_symbols_planned(), repair);
+        assert_eq!(source, 1 + 1 + 3);
+        // A fresh transport assumes 1% loss but is not on a long path yet.
+        assert!(!t.bulk_proactive());
+        assert!(
+            (t.bulk_raw_loss() - 0.01).abs() < 1e-12,
+            "{}",
+            t.bulk_raw_loss()
+        );
+        // With repairs planned, they count too.
+        t.set_fec_repair_ratio(0.5);
+        let (_, r, _) = t.plan_encode_with_class(3000, FlowClass::Bulk);
+        assert!(r > 0);
+        assert_eq!(t.repair_symbols_planned(), repair + u64::from(r));
+        assert_eq!(t.source_symbols_planned(), source + 3);
+    }
+
+    /// #522: `bulk_raw_loss` is the Bulk controller's estimate, not another
+    /// class's.
+    #[test]
+    fn bulk_raw_loss_follows_the_bulk_controller() {
+        let mut t = Transport::new(vec![], 1448);
+        t.observe_unprotected(FlowClass::Bulk, 0, 1_000_000);
+        assert!(t.bulk_raw_loss() < 1e-5, "{}", t.bulk_raw_loss());
+        assert_eq!(
+            t.bulk_raw_loss(),
+            t.controllers[class_index(FlowClass::Bulk)].raw_loss()
+        );
     }
 
     #[test]
