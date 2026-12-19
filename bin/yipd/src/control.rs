@@ -1306,7 +1306,10 @@ pub fn dispatch_cmd(
             }
         }
         ControlCmd::ListPeers => {
-            let peers = pm.peer_stats();
+            // The control socket is served by shard 0 (the only shard when
+            // not sharded), which holds only its share of each peer's
+            // traffic: merge in the other shards' reports (#514).
+            let peers = pm.metrics().merged_peer_stats(0, pm.peer_stats());
             ControlResponse::ListPeers { ok: true, peers }
         }
         ControlCmd::AddPeer {
@@ -1675,7 +1678,7 @@ pub fn dispatch_cmd(
             Err(e) => ControlResponse::err(e),
         },
         ControlCmd::GetMetrics { peer } => {
-            let mut stats = pm.peer_stats();
+            let mut stats = pm.metrics().merged_peer_stats(0, pm.peer_stats());
             if let Some(target) = peer {
                 stats.retain(|p| {
                     p.node_addr.to_string() == target
