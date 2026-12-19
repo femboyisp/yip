@@ -76,5 +76,5 @@ pub struct PeerStats {
 }
 
 fn default_cert_status() -> String {
-    "CA Valid".to_string()
+    "unknown".to_string()
 }
