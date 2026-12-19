@@ -3657,6 +3657,46 @@ mod tests {
         assert_eq!(a.pmtu.confirmed_symbol_size(), 1120);
     }
 
+    /// #533: two intervals of size-dependent loss (large packets lost, small
+    /// ones delivered) drop an unpinned plane to the PLPMTUD floor; a pinned
+    /// one keeps its size, so it never differs from the peer's.
+    #[test]
+    fn pinned_symbol_size_survives_a_size_differential_black_hole() {
+        for pinned in [false, true] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            assert_eq!(a.plpmtu.on_ack(1, 1320), Some(1320));
+            a.transport.set_symbol_size(1320);
+            if pinned {
+                a.pin_symbol_size();
+            }
+            for interval in 0..2u64 {
+                let base = interval * 20;
+                for i in base + 1..=base + 10 {
+                    a.sent_log.insert(i, FlowClass::Bulk, 1320);
+                }
+                for i in base + 11..=base + 20 {
+                    a.sent_log.insert(i, FlowClass::Ack, 100);
+                }
+                let missing: Vec<u64> = (base + 1..=base + 9).collect();
+                let report = yip_transport::LossReport {
+                    delivered_count: 11,
+                    high_counter: base + 20,
+                    missing,
+                };
+                let sealed = b
+                    .session
+                    .seal(&ControlFrame::Feedback(report).encode())
+                    .unwrap();
+                let mut dg = vec![PacketType::Control as u8];
+                dg.extend_from_slice(&sealed.counter.to_be_bytes());
+                dg.extend_from_slice(&sealed.ciphertext);
+                let _ = a.on_udp_datagram(&dg, 100 + interval);
+            }
+            let want = if pinned { 1320 } else { 1120 };
+            assert_eq!(a.transport.symbol_size(), want, "pinned={pinned}");
+        }
+    }
+
     #[test]
     fn test_set_peer_addr_from_unspecified_preserves_configured_symbol_size() {
         let est = test_established();
