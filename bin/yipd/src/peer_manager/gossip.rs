@@ -335,7 +335,7 @@ impl PeerManager {
         let Some(ep) = observed else {
             return;
         };
-        if self.membership.is_none() || self.shard_id != 0 {
+        if self.membership.is_none() || self.shard_id != 0 || !self.learn_address {
             return;
         }
         let pubkey = self.peers[idx].pubkey;
@@ -346,6 +346,10 @@ impl PeerManager {
     /// Re-sign our record when the agreed address changed (#527); the next
     /// digest gossips it.
     pub(super) fn publish_reflexive(&mut self) {
+        if let Some(m) = self.membership.as_ref() {
+            self.reflexive
+                .set_roots(m.roots().iter().map(|(pk, _)| *pk));
+        }
         let Some(agreed) = self.reflexive.update() else {
             return;
         };
@@ -390,6 +394,7 @@ impl PeerManager {
             self.publish_reflexive();
         }
         let wants = have_established
+            && self.learn_address
             && self.reflexive.agreed().is_empty()
             && self
                 .membership
@@ -424,17 +429,23 @@ impl PeerManager {
         }
     }
 
-    /// A discovered member admitted before it published an endpoint has
-    /// none; once its record carries some (a learned NAT address, #527),
-    /// dial those. Only for an `Idle` peer with no endpoint: a live or
-    /// configured endpoint is never replaced from the directory.
+    /// Dial a discovered member at the endpoints its directory record
+    /// carries now. A member admitted before it published an endpoint has
+    /// none, and one whose record changed (a newly learned NAT address,
+    /// #527) has old ones: when the record's endpoints differ from those
+    /// last taken from the directory, they replace the peer's endpoint and
+    /// dial candidates. Only for an `Idle` member: a configured peer, a root
+    /// (its endpoint is in the signed root set) and a live session are
+    /// never touched, and an endpoint learned since from the peer itself
+    /// stays until the record changes again.
     pub(super) fn refresh_member_endpoints(&mut self, idx: usize) {
-        if self.peers[idx].endpoint.is_some()
+        let pubkey = self.peers[idx].pubkey;
+        if self.peers[idx].is_static
             || !matches!(self.peers[idx].state, PeerSessionState::Idle)
+            || self.is_root(pubkey)
         {
             return;
         }
-        let pubkey = self.peers[idx].pubkey;
         let Some(mut eps) = self
             .membership
             .as_ref()
@@ -448,13 +459,19 @@ impl PeerManager {
             return;
         }
         crate::membership::dial_order(&mut eps);
+        if self.dir_endpoints.get(&pubkey) == Some(&eps) {
+            return;
+        }
         for ep in &eps {
             self.peers[idx].path.on_direct_addr(*ep);
         }
         if eps.len() > 1 {
             self.dial_candidates.insert(pubkey, eps.clone());
+        } else {
+            self.dial_candidates.remove(&pubkey);
         }
         self.set_endpoint(idx, Some(eps[0]));
+        self.dir_endpoints.insert(pubkey, eps);
     }
 }
 

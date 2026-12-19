@@ -680,6 +680,7 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
     }
     manager.set_cover_traffic_ms(config.cover_traffic_ms);
     manager.set_kem(config.kem);
+    manager.set_learn_address(config.learn_address);
     manager.set_traffic_defense(config.traffic_defense.clone());
     manager.set_cert_override(config.cert_override.clone());
     if owns_membership {

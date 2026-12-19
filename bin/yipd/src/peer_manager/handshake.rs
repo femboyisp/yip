@@ -235,10 +235,10 @@ impl PeerManager {
         }
         self.peers[idx].state = PeerSessionState::Idle;
         self.peers[idx].path.reset(now_ms);
-        // Its report of our address goes with the session (#527).
+        // Its report of our address stops counting a grace period later
+        // (#527), unless the session comes back first.
         let pubkey = self.peers[idx].pubkey;
-        self.reflexive.forget(&pubkey);
-        self.publish_reflexive();
+        self.reflexive.session_dropped(&pubkey, now_ms);
         self.peers[idx].admitted_cert_not_after = None;
         self.peer_stats_dirty = true;
         if self.num_shards > 1 && self.shard_id == 0 {
@@ -271,21 +271,33 @@ impl PeerManager {
             .as_ref()
             .map(Membership::own_cert_bytes)
             .unwrap_or_default();
-        let resp_payload = crate::handshake::frame_resp_payload(&cert, Some(src));
-        let (established, resp_pkt, remote_static, initiator_payload) =
-            match HandshakeState::start_responder_with_kem(
+        let respond = |payload: &[u8]| {
+            HandshakeState::start_responder_with_kem(
                 &self.local_priv,
                 dg,
-                &resp_payload,
+                payload,
                 self.default_kem,
-            ) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("peer_manager: start_responder failed: {e}");
-                    self.metrics.record_handshake_failure();
-                    return DispatchOut::None;
-                }
-            };
+            )
+        };
+        let mut started = respond(&crate::handshake::frame_resp_payload(&cert, Some(src)));
+        // The field must not cost an obfuscated msg2 its padding: past
+        // `OBF_MTU_BUDGET` it gets none, and a padded handshake is what tells
+        // the network key's wrapping apart (#472). A large msg2 (a PQ cert,
+        // an IPv6 address) goes without the field: the peer learns its
+        // address from others.
+        if self.obf_key.is_some()
+            && matches!(&started, Ok((_, pkt, _, _)) if obf_pad_max(pkt[0], pkt.len()) == 0)
+        {
+            started = respond(&crate::handshake::frame_resp_payload(&cert, None));
+        }
+        let (established, resp_pkt, remote_static, initiator_payload) = match started {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("peer_manager: start_responder failed: {e}");
+                self.metrics.record_handshake_failure();
+                return DispatchOut::None;
+            }
+        };
 
         // #34: the msg1 payload is [ts || cert]. Split the anti-replay label
         // off; the cert remainder is what admission checks. Too short to hold

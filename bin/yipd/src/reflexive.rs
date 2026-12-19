@@ -14,7 +14,7 @@
 //! clock and which peers still hold a session, and publishes what
 //! [`ReflexiveTracker::update`] returns.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 
 /// Distinct peers that must report the same address before it is published.
@@ -23,13 +23,24 @@ pub const AGREEMENT: usize = 2;
 /// Most peers whose report is kept; past it, the oldest report is dropped.
 pub const MAX_OBSERVERS: usize = 64;
 
-/// How long a report outlives the session it came from.
+/// How long a report outlives its peer's last direct session when that
+/// session was not dropped (it went over the relay instead).
 pub const STALE_MS: u64 = 10 * 60_000;
+
+/// How long a report keeps counting after its peer's session was dropped,
+/// so that a session that drops and comes back does not unpublish and
+/// republish the address (with two roots, each drop would).
+pub const DROP_GRACE_MS: u64 = 60_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Observation {
     addr: SocketAddr,
+    /// When the peer reported `addr`.
     at_ms: u64,
+    /// When the peer last held a direct session with us.
+    live_ms: u64,
+    /// When the peer's session was dropped, if it was and has not come back.
+    dropped_ms: Option<u64>,
 }
 
 /// Reports of our own address, one per peer, and the agreed result.
@@ -37,6 +48,9 @@ struct Observation {
 pub struct ReflexiveTracker {
     obs: HashMap<[u8; 32], Observation>,
     agreed: Vec<SocketAddr>,
+    /// The mesh's roots. With two or more, an address is agreed only if at
+    /// least one root reports it.
+    roots: HashSet<[u8; 32]>,
 }
 
 impl ReflexiveTracker {
@@ -68,27 +82,49 @@ impl ReflexiveTracker {
             Observation {
                 addr,
                 at_ms: now_ms,
+                live_ms: now_ms,
+                dropped_ms: None,
             },
         );
         true
     }
 
-    /// Drop `peer`'s report (its session ended).
+    /// Drop `peer`'s report now.
     pub fn forget(&mut self, peer: &[u8; 32]) {
         self.obs.remove(peer);
     }
 
-    /// Keep the reports of peers that still hold a session (`live`), and
-    /// drop the others once they are older than [`STALE_MS`].
+    /// `peer`'s session was dropped: its report stops counting
+    /// [`DROP_GRACE_MS`] later, at the first [`expire`](Self::expire) after
+    /// that, unless the session comes back first.
+    pub fn session_dropped(&mut self, peer: &[u8; 32], now_ms: u64) {
+        if let Some(o) = self.obs.get_mut(peer) {
+            o.dropped_ms = Some(now_ms);
+        }
+    }
+
+    /// Keep the reports of peers that still hold a direct session (`live`).
+    /// Drop a dropped peer's report [`DROP_GRACE_MS`] after the drop, and
+    /// any other's [`STALE_MS`] after its peer was last seen live.
     pub fn expire(&mut self, now_ms: u64, live: impl Fn(&[u8; 32]) -> bool) {
         self.obs.retain(|peer, o| {
             if live(peer) {
-                o.at_ms = o.at_ms.max(now_ms);
+                o.live_ms = o.live_ms.max(now_ms);
+                o.dropped_ms = None;
                 true
+            } else if let Some(dropped) = o.dropped_ms {
+                now_ms.saturating_sub(dropped) <= DROP_GRACE_MS
             } else {
-                now_ms.saturating_sub(o.at_ms) <= STALE_MS
+                now_ms.saturating_sub(o.live_ms) <= STALE_MS
             }
         });
+    }
+
+    /// Set the mesh's roots: with two or more, an address is agreed only
+    /// when at least one of them reports it, so members alone cannot make
+    /// an address agreed.
+    pub fn set_roots(&mut self, roots: impl IntoIterator<Item = [u8; 32]>) {
+        self.roots = roots.into_iter().collect();
     }
 
     /// Peers whose report is held.
@@ -102,8 +138,9 @@ impl ReflexiveTracker {
     }
 
     /// The agreed addresses: per address family, the one the most peers
-    /// report, if at least [`AGREEMENT`] do. A tie keeps the address agreed
-    /// before, else the one reported most recently.
+    /// report, if at least [`AGREEMENT`] do (and, with two or more roots, a
+    /// root among them). A tie keeps the address agreed before, else the one
+    /// reported most recently.
     pub fn agreed(&self) -> &[SocketAddr] {
         &self.agreed
     }
@@ -111,19 +148,24 @@ impl ReflexiveTracker {
     /// Recompute [`agreed`](Self::agreed); `Some` with the new list when it
     /// changed.
     pub fn update(&mut self) -> Option<Vec<SocketAddr>> {
-        // Per address: distinct peers reporting it, and the latest report.
-        let mut tally: HashMap<SocketAddr, (usize, u64)> = HashMap::new();
-        for o in self.obs.values() {
-            let e = tally.entry(o.addr).or_insert((0, 0));
+        // Per address: distinct peers reporting it, the latest report, and
+        // whether a root reports it.
+        let mut tally: HashMap<SocketAddr, (usize, u64, bool)> = HashMap::new();
+        for (peer, o) in &self.obs {
+            let e = tally.entry(o.addr).or_insert((0, 0, false));
             e.0 += 1;
             e.1 = e.1.max(o.at_ms);
+            e.2 |= self.roots.contains(peer);
         }
+        let need_root = self.roots.len() >= 2;
         let mut next = Vec::with_capacity(2);
         for v4 in [true, false] {
             let best = tally
                 .iter()
-                .filter(|(addr, (n, _))| addr.is_ipv4() == v4 && *n >= AGREEMENT)
-                .max_by_key(|(addr, (n, at))| (*n, self.agreed.contains(addr), *at, **addr));
+                .filter(|(addr, (n, _, root))| {
+                    addr.is_ipv4() == v4 && *n >= AGREEMENT && (*root || !need_root)
+                })
+                .max_by_key(|(addr, (n, at, _))| (*n, self.agreed.contains(addr), *at, **addr));
             if let Some((addr, _)) = best {
                 next.push(*addr);
             }
@@ -346,5 +388,61 @@ mod tests {
         assert!(!t.obs.contains_key(&peer(0)));
         assert!(t.obs.contains_key(&peer(1)));
         assert!(t.obs.contains_key(&peer(200)));
+    }
+
+    #[test]
+    fn a_sweep_does_not_make_a_report_newer() {
+        let mut t = ReflexiveTracker::new();
+        t.observe(peer(1), a(NAT), 0);
+        t.observe(peer(2), a(NAT), 0);
+        t.observe(peer(3), a(LIE), 10);
+        t.observe(peer(4), a(LIE), 10);
+        // Peers 1 and 2 still hold a session: that keeps their reports,
+        // but they were still made at 0, so the tie goes to the newer one.
+        t.expire(20, |p| *p == peer(1) || *p == peer(2));
+        assert_eq!(t.update(), Some(vec![a(LIE)]));
+    }
+
+    #[test]
+    fn a_dropped_peers_report_counts_for_a_grace_period() {
+        let mut t = ReflexiveTracker::new();
+        t.observe(peer(1), a(NAT), 0);
+        t.session_dropped(&peer(1), 100);
+        t.expire(100 + DROP_GRACE_MS, |_| false);
+        assert!(t.has_report(&peer(1)));
+        t.expire(101 + DROP_GRACE_MS, |_| false);
+        assert!(!t.has_report(&peer(1)));
+        // A session that comes back cancels the drop.
+        t.observe(peer(2), a(NAT), 0);
+        t.session_dropped(&peer(2), 100);
+        t.expire(150, |_| true);
+        t.expire(STALE_MS, |_| false);
+        assert!(
+            t.has_report(&peer(2)),
+            "kept until STALE_MS after it was live"
+        );
+        // A peer that was never dropped goes STALE_MS after it was last live.
+        t.expire(151 + STALE_MS, |_| false);
+        assert!(!t.has_report(&peer(2)));
+        // Dropping an unknown peer is a no-op.
+        t.session_dropped(&peer(9), 0);
+        assert_eq!(t.observers(), 0);
+    }
+
+    #[test]
+    fn with_two_roots_one_must_report_the_address() {
+        let mut t = ReflexiveTracker::new();
+        t.set_roots([peer(1), peer(2)]);
+        t.observe(peer(3), a(NAT), 0);
+        t.observe(peer(4), a(NAT), 0);
+        assert_eq!(t.update(), None, "members alone");
+        t.observe(peer(1), a(NAT), 1);
+        assert_eq!(t.update(), Some(vec![a(NAT)]), "a root agrees");
+        // With fewer than two roots the rule is off.
+        let mut t = ReflexiveTracker::new();
+        t.set_roots([peer(1)]);
+        t.observe(peer(3), a(NAT), 0);
+        t.observe(peer(4), a(NAT), 0);
+        assert_eq!(t.update(), Some(vec![a(NAT)]));
     }
 }

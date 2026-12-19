@@ -19,6 +19,7 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use yip_membership::record;
 use yip_membership::{node_addr, node_id, Cert, GossipMsg, NodeId, Record, RootSet};
@@ -279,6 +280,10 @@ pub struct Membership {
     /// registration `Record`s from this without depending on directory
     /// churn.
     own_endpoints: Vec<SocketAddr>,
+    /// `own_endpoints` as the [`RegistrationSigner`]s handed out see it:
+    /// updated whenever the own record is re-signed, so a relay
+    /// registration carries a learned address too (#527).
+    signer_endpoints: Arc<Mutex<Vec<SocketAddr>>>,
     /// The endpoints this node was started with (`own_endpoints` at
     /// construction): `advertise=`, or the listen/interface addresses.
     base_endpoints: Vec<SocketAddr>,
@@ -379,6 +384,7 @@ impl Membership {
             own_node_id,
             own_cert: own_cert_stored,
             base_endpoints: own_endpoints_stored.clone(),
+            signer_endpoints: Arc::new(Mutex::new(own_endpoints_stored.clone())),
             own_endpoints: own_endpoints_stored,
             endpoints_fixed: false,
             sign_priv: own_sign_priv,
@@ -503,6 +509,12 @@ impl Membership {
             return None;
         }
         self.own_endpoints = eps;
+        self.own_endpoints.clone_into(
+            &mut self
+                .signer_endpoints
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
         let next_seq = self
             .directory
             .get(&self.own_node_id)
@@ -536,7 +548,7 @@ impl Membership {
     pub fn registration_signer(&self) -> RegistrationSigner {
         RegistrationSigner {
             own_cert: self.own_cert.clone(),
-            own_endpoints: self.own_endpoints.clone(),
+            own_endpoints: Arc::clone(&self.signer_endpoints),
             sign_priv: self.sign_priv,
         }
     }
@@ -546,7 +558,9 @@ impl Membership {
 #[derive(Clone, Debug)]
 pub struct RegistrationSigner {
     own_cert: Cert,
-    own_endpoints: Vec<SocketAddr>,
+    /// Shared with the [`Membership`] that made it, which updates it when
+    /// the own record's endpoints change.
+    own_endpoints: Arc<Mutex<Vec<SocketAddr>>>,
     sign_priv: [u8; 32],
 }
 
@@ -554,7 +568,10 @@ impl RegistrationSigner {
     pub fn sign(&self, seq: u64) -> Record {
         build_signed_record(
             self.own_cert.clone(),
-            self.own_endpoints.clone(),
+            self.own_endpoints
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
             seq,
             &self.sign_priv,
         )
@@ -988,6 +1005,21 @@ mod tests {
         assert!(m.set_learned_endpoints(&[nat]).is_none());
         assert_eq!(own_record(&m), before);
         assert!(m.publishes_endpoints());
+    }
+
+    /// A relay registration carries the learned address too: the signer
+    /// handed to the relay client before it was learned sees it (#527).
+    #[test]
+    fn a_registration_signer_follows_the_learned_address() {
+        let ca = ca_key(1);
+        let (mut m, _) = fresh_membership(&ca, [7u8; 16], 10);
+        let signer = m.registration_signer();
+        let own: SocketAddr = "10.0.0.1:51820".parse().unwrap();
+        assert_eq!(signer.sign(1).endpoints, vec![own]);
+        let nat: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        m.set_learned_endpoints(&[nat]).unwrap();
+        assert_eq!(signer.sign(2).endpoints, vec![nat, own]);
+        assert_eq!(m.sign_registration(3).endpoints, vec![nat, own]);
     }
 
     #[test]

@@ -588,6 +588,13 @@ pub struct PeerManager {
     reflexive_swept_ms: u64,
     /// When `tick_gossip` last dialled a root to learn our address.
     learn_dial_ms: Option<u64>,
+    /// Whether to learn our public address from peers' reports
+    /// (`learn_address=`, #527).
+    learn_address: bool,
+    /// Each discovered member's endpoints as last taken from its directory
+    /// record, in dial order: `refresh_member_endpoints` re-dials only when
+    /// the record changes.
+    dir_endpoints: HashMap<[u8; 32], Vec<SocketAddr>>,
     /// Roaming-trial budget window for obfuscated ingress from unknown
     /// sources (see `obf::ROAM_TRIAL_KEYS_PER_SEC`).
     roam_window_start_ms: u64,
@@ -919,6 +926,8 @@ impl PeerManager {
             reflexive: crate::reflexive::ReflexiveTracker::new(),
             reflexive_swept_ms: 0,
             learn_dial_ms: None,
+            learn_address: true,
+            dir_endpoints: HashMap::new(),
             relays: RelaySet::new(
                 rendezvous
                     .map(|r| vec![(r.server_addr().to_string(), r)])
@@ -1091,6 +1100,9 @@ impl PeerManager {
         crate::membership::dial_order(&mut endpoints);
         if endpoints.len() > 1 {
             self.dial_candidates.insert(pubkey, endpoints.clone());
+        }
+        if !endpoints.is_empty() {
+            self.dir_endpoints.insert(pubkey, endpoints.clone());
         }
         let idx = self.peers.len();
         let addr = node_addr(&pubkey);
@@ -1393,6 +1405,14 @@ impl PeerManager {
     /// keeps the existing `PeerManager::new` call sites untouched.
     pub fn set_cover_traffic_ms(&mut self, cover_traffic_ms: Option<u64>) {
         self.cover_traffic_ms = cover_traffic_ms;
+    }
+
+    /// Whether to learn this node's public address from what its peers
+    /// report in their handshake responses (`learn_address=`, #527; on by
+    /// default). Off: reports are not counted and no root is dialled to
+    /// collect one. Peers still receive our reports of their address.
+    pub fn set_learn_address(&mut self, learn: bool) {
+        self.learn_address = learn;
     }
 
     /// The post-quantum KEM used for peers without their own `kem`.
@@ -3208,6 +3228,7 @@ impl PeerManager {
     /// and cleaning up internal index mappings without invalidating remaining peer indices.
     pub fn remove_peer(&mut self, pubkey: &[u8; 32]) -> Result<(), &'static str> {
         self.dial_candidates.remove(pubkey);
+        self.dir_endpoints.remove(pubkey);
         let node = node_id(pubkey);
         let Some(&idx) = self.by_node.get(&node) else {
             return Err("peer not found");
