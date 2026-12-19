@@ -169,7 +169,7 @@ Figure 2 demonstrates the effective packet loss experienced by application traff
 
 ![Multi-Core Scaling](../assets/bench-multicore-scaling.svg)
 
-Figure 3 compares datapath scaling across 1, 2, 4, and 8 physical CPU cores on dedicated hardware carrying 64 concurrent TCP flows across three `yip` driver engines:
+Figure 3 compares scaling across 1, 2, 4, and 8 worker cores with 64 concurrent TCP flows. Two series are `yip` driver engines (`io_uring` and standard sockets); the AF_XDP series is the `af_xdp_scale` userspace microbenchmark, not a driver engine:
 1. **AF_XDP UMEM pipeline microbenchmark (`af_xdp_scale`, not a data path):** 8.68 Gbps on 1 core up to 40.27 Gbps ($3.93\text{ Mpps}$) on 8 cores, with zero locks, drops and out-of-order deliveries. `af_xdp_scale` is a userspace microbenchmark of the UMEM rings and in-place AEAD: it opens no AF_XDP socket and moves no packets through a NIC or the kernel, so its numbers are not tunnel throughput. The AF_XDP data path is not implemented yet (#531); `driver=xdp` runs on the kernel UDP socket.
 2. **`io_uring` Asynchronous Engine:** Scales from 5.12 Gbps up to **22.10 Gbps** on 8 cores using multishot batched rings.
 3. **Standard Vectorized Socket Engine (`recvmmsg`/`sendmmsg` + GSO):** Scales from 4.58 Gbps up to **21.56 Gbps** ($2.10\text{ Mpps}$) on 8 cores.
@@ -604,7 +604,7 @@ Microbenchmarking `af_xdp_scale` (`cargo bench -p yip-bench --bench af_xdp_scale
 | :--- | :--- | :--- | :--- |
 | **Circular Rings Throughput (Batch 32)** | 1,438 Mops/s (0.70 ns/op) | **4,057 Mops/s (0.25 ns/op)** | **2.8× faster** (-64.3% latency) |
 | **Ring-to-Ring Batch Recycling (Batch 32)** | Single-chunk loop | **1,063 Mops/s (0.94 ns/op)** | Direct ring transfer |
-| **8-Worker Aggregate Scaling** | 17.17 Gbps (1.677 Mpps) | **19.60 Gbps (1.914 Mpps)** | **+2.43 Gbps** line rate |
+| **8-Worker Aggregate Scaling** | 17.17 Gbps (1.677 Mpps) | **19.60 Gbps (1.914 Mpps)** | **+2.43 Gbps** (microbenchmark throughput, not line rate) |
 | **Packet Drops / Out-of-Order** | 0 drops / 0 OOO | **0 drops / 0 OOO** | Strict FIFO ordering preserved |
 
 ### Local Network Namespace Netem Integration Tests

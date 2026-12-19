@@ -95,10 +95,11 @@ conf() {
         "[peer]" "public_key=$6" "endpoint=$7:$PORT" "pq_public_key=$8"
 }
 
-# no_xdp_attached <ns> <ifname>: fails if an XDP program is attached.
+# no_xdp_attached <ns> <ifname>: fails if an XDP program is attached, or if
+# the interface cannot be read (an empty output must not pass).
 no_xdp_attached() {
     local out
-    out="$(ip -n "$1" -d link show "$2")"
+    out="$(ip -n "$1" -d link show "$2")" || return 1
     ! grep -Eq 'xdp|prog/xdp' <<<"$out"
 }
 

@@ -82,7 +82,7 @@ sudo chmod 0600 /etc/yip/yipd.conf
 - `CAP_NET_ADMIN`: Allocate and configure TUN/TAP devices and interface IP addresses.
 - `CAP_NET_RAW`: Construct and bind low-level sockets.
 - `CAP_NET_BIND_SERVICE`: Bind privileged low-number ports (e.g. `443/UDP` or `443/TCP`).
-- `CAP_IPC_LOCK`: Lock UMEM pages for io_uring and AF_XDP kernel-bypass rings (`ulimit -l unlimited`).
+- `CAP_IPC_LOCK`: Lock memory pages for io_uring buffers (`ulimit -l unlimited`). The planned AF_XDP data path (#531) will need it for UMEM rings; today `driver=xdp` runs on the kernel UDP socket.
 
 ---
 

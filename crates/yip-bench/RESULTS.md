@@ -497,7 +497,7 @@ Peak burst rates reach **21.56 Gbps (2.105 Mpps)** on 8 worker cores.
 - **0 Out-of-Order Packets:** Monotonic sequence verification per stream confirms strict FIFO delivery across all 64 TCP streams.
 - **0 Lock Contention:** Entire data pipeline operates without mutexes, rwlocks, or cross-core cache-line thrashing.
 
-## Way C: Kernel-Bypass Zero-Copy I/O Tier (AF_XDP) & Microbenchmarks
+## Way C: AF_XDP UMEM Pipeline Microbenchmarks (userspace; AF_XDP data path not implemented, #531)
 
 > **Note (#529, #531):** `af_xdp_scale` is a userspace microbenchmark of the UMEM rings and in-place AEAD: it opens no AF_XDP socket and moves no packets through a NIC or the kernel, so its numbers are not tunnel throughput. The AF_XDP data path is not implemented yet (#531); `driver=xdp` runs on the kernel UDP socket.
 
@@ -632,7 +632,7 @@ Regime E expands Galois Field arithmetic to a poly-vector SIMD hierarchy spannin
 
 ---
 
-## Multi-Core Kernel-Bypass Scaling (`af_xdp_scale`, Regime E)
+## Multi-Core UMEM Pipeline Scaling (`af_xdp_scale` userspace microbenchmark, Regime E)
 
 Generated: 2026-10-08 08:05 UTC
 Harness: `cargo bench --bench af_xdp_scale -- --nocapture`
@@ -678,7 +678,7 @@ Evaluates live kernel WireGuard (`wg0`) vs multi-queue sharded `yipd` (`yip0`, `
 
 ---
 
-## Rateless RLNC & Kernel-Bypass Offload Acceleration (Regime F)
+## Rateless RLNC & Offload Acceleration (Regime F)
 
 Generated: 2026-10-08 11:35 UTC
 Harness: `cargo bench -p yip-bench --bench rlnc_bench`
