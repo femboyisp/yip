@@ -891,7 +891,12 @@ impl UringDriver {
     /// drop this datagram rather than tear down the tunnel (parity with
     /// `poll.rs::send_to_udp`). `EWOULDBLOCK == EAGAIN` on Linux; both listed.
     fn is_transient_send_errno(errno: i32) -> bool {
-        errno == libc::EAGAIN || errno == libc::EWOULDBLOCK || errno == libc::ENOBUFS
+        // EMSGSIZE: larger than the interface MTU on a socket that does not
+        // fragment (`set_no_fragment`); dropped like a lost datagram.
+        errno == libc::EAGAIN
+            || errno == libc::EWOULDBLOCK
+            || errno == libc::ENOBUFS
+            || errno == libc::EMSGSIZE
     }
 
     /// Wait for at least one completion, retrying on `EINTR`.
@@ -1115,7 +1120,11 @@ impl UringDriver {
                         }
                         _ => {
                             if Self::is_transient_send_errno(errno) {
-                                eprintln!("uring: udp send dropped on slot {slot_id}: {err}");
+                                // A too-large PLPMTUD probe fails this way on
+                                // every re-probe: not worth a line each time.
+                                if errno != libc::EMSGSIZE {
+                                    eprintln!("uring: udp send dropped on slot {slot_id}: {err}");
+                                }
                                 continue;
                             }
                             return Err(err);

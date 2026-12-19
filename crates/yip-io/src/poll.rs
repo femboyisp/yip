@@ -770,6 +770,12 @@ pub fn send_mmsg(
         if matches!(raw, libc::EWOULDBLOCK | libc::EAGAIN | libc::ENOBUFS) {
             return Ok(0);
         }
+        // The first datagram is larger than the interface MTU, and the socket
+        // does not fragment (`set_no_fragment`): drop it like a lost datagram
+        // and go on with the rest.
+        if raw == libc::EMSGSIZE {
+            return Ok(1);
+        }
         return Err(e);
     }
     Ok(usize::try_from(ret).expect("non-negative sendmmsg return fits usize"))
@@ -829,6 +835,12 @@ pub fn send_mmsg_indexed(
         if matches!(raw, libc::EWOULDBLOCK | libc::EAGAIN | libc::ENOBUFS) {
             return Ok(0);
         }
+        // The first datagram is larger than the interface MTU, and the socket
+        // does not fragment (`set_no_fragment`): drop it like a lost datagram
+        // and go on with the rest.
+        if raw == libc::EMSGSIZE {
+            return Ok(1);
+        }
         return Err(e);
     }
     Ok(usize::try_from(ret).expect("non-negative sendmmsg return fits usize"))
@@ -841,8 +853,9 @@ enum GsoSend {
     /// Accepted, or dropped by a momentarily full send buffer (acceptable
     /// single-burst loss, as in `send_mmsg`).
     Done,
-    /// Segments exceed the path MTU: this run must be sent plain, so that IP can
-    /// fragment it.
+    /// Segments exceed the interface MTU: this run is sent plain, where each
+    /// datagram too large to go is dropped on its own (or fragmented, on a
+    /// socket that allows it).
     TooBig,
     /// The socket or path cannot do GSO.
     Unsupported,
@@ -2119,6 +2132,39 @@ mod tests {
 
         let (len2, _) = rx.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..len2], b"gamma");
+    }
+
+    /// A datagram the kernel refuses as too large (`EMSGSIZE`: past the
+    /// interface MTU on a socket that does not fragment, or past 65507 bytes as
+    /// here) is dropped on its own; the rest of the batch still goes (#536).
+    #[test]
+    fn flush_tx_drops_a_too_large_datagram_and_sends_the_rest() {
+        for gso_on in [false, true] {
+            let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+            rx.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let dst = rx.local_addr().unwrap();
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            crate::set_no_fragment(&sock).unwrap();
+            let mut gso = GsoScratch::new();
+            gso.enabled = gso_on;
+            let dg = |fate, bytes: Vec<u8>| EgressDatagram { fate, dst, bytes };
+            let mut tx = vec![
+                dg(0, vec![1; 1200]),
+                dg(0, vec![2; 65_508]),
+                dg(0, vec![3; 1200]),
+                dg(0, vec![4; 1200]),
+            ];
+            flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).expect("flush_tx");
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 70_000];
+            for _ in 0..3 {
+                let (n, _) = rx.recv_from(&mut buf).expect("datagram");
+                got.push((buf[0], n));
+            }
+            got.sort_unstable();
+            assert_eq!(got, [(1, 1200), (3, 1200), (4, 1200)], "gso {gso_on}");
+        }
     }
 
     #[test]

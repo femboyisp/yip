@@ -630,6 +630,112 @@ pub fn set_socket_buffers(sock: &UdpSocket, bytes: usize) -> io::Result<()> {
     Ok(())
 }
 
+/// Never fragment `sock`'s datagrams: set DF and send at the interface MTU
+/// whatever ICMP says (`IP_PMTUDISC_PROBE`, and `IPV6_PMTUDISC_PROBE` on an
+/// IPv6 socket, whose IPv4-mapped traffic follows the IPv4 option).
+///
+/// yip finds the path MTU itself (PLPMTUD, RFC 8899), which needs probes to be
+/// lost when they do not fit rather than fragmented on the way: with the
+/// kernel default (`IP_PMTUDISC_WANT`) a 1530-byte probe "fits" a 1500-byte
+/// link by being split in two. A datagram larger than the interface MTU now
+/// fails with `EMSGSIZE`, which the send paths drop like any lost datagram.
+/// `PROBE` rather than `DO`: ICMP "fragmentation needed" messages, which
+/// anyone on the path can forge, do not shrink what the socket may send.
+///
+/// A no-op on other platforms.
+pub fn set_no_fragment(sock: &UdpSocket) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let fd = sock.as_raw_fd();
+        let is_v6 = sock.local_addr()?.is_ipv6();
+        let set = |level: libc::c_int, name: libc::c_int, value: libc::c_int| -> io::Result<()> {
+            // SAFETY: `fd` is a valid open socket owned by `sock`; `value` is a
+            // live `c_int` whose size is passed as the option length.
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    level,
+                    name,
+                    std::ptr::from_ref(&value).cast::<libc::c_void>(),
+                    libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+                        .expect("c_int size fits socklen_t"),
+                )
+            };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
+        if is_v6 {
+            set(
+                libc::IPPROTO_IPV6,
+                libc::IPV6_MTU_DISCOVER,
+                libc::IPV6_PMTUDISC_PROBE,
+            )?;
+        }
+        // On an IPv6 socket this covers IPv4-mapped destinations; it fails on
+        // an IPv6-only one, which has none.
+        match set(
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            libc::IP_PMTUDISC_PROBE,
+        ) {
+            Ok(()) => {}
+            Err(_) if is_v6 => {}
+            Err(e) => return Err(e),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = sock;
+    Ok(())
+}
+
+/// Whether [`set_no_fragment`] is in effect on `sock` (for both families, on
+/// a dual-stack IPv6 socket). Always `true` on other platforms.
+pub fn is_no_fragment(sock: &UdpSocket) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let fd = sock.as_raw_fd();
+        let get = |level: libc::c_int, name: libc::c_int| -> io::Result<libc::c_int> {
+            let mut value: libc::c_int = -1;
+            let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+                .expect("c_int size fits socklen_t");
+            // SAFETY: `fd` is a valid open socket owned by `sock`; `value` and
+            // `len` are live locals sized for a `c_int`.
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    level,
+                    name,
+                    std::ptr::from_mut(&mut value).cast::<libc::c_void>(),
+                    &raw mut len,
+                )
+            };
+            if rc == 0 {
+                Ok(value)
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
+        if sock.local_addr()?.is_ipv6() {
+            if get(libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER)? != libc::IPV6_PMTUDISC_PROBE {
+                return Ok(false);
+            }
+            if let Ok(v4) = get(libc::IPPROTO_IP, libc::IP_MTU_DISCOVER) {
+                return Ok(v4 == libc::IP_PMTUDISC_PROBE);
+            }
+            return Ok(true);
+        }
+        Ok(get(libc::IPPROTO_IP, libc::IP_MTU_DISCOVER)? == libc::IP_PMTUDISC_PROBE)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = sock;
+        Ok(true)
+    }
+}
+
 /// Enable kernel UDP Generic Receive Offload (GRO) on `sock` if supported.
 ///
 /// On Linux kernels >= 4.18, `SOL_UDP` / `UDP_GRO` allows the kernel networking
@@ -730,6 +836,18 @@ pub fn select_backend(socket: UdpSocket) -> Box<dyn DataPlaneIo> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn set_no_fragment_on_v4_and_dual_stack_sockets() {
+        let v4 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert!(!is_no_fragment(&v4).unwrap() || cfg!(not(target_os = "linux")));
+        set_no_fragment(&v4).unwrap();
+        assert!(is_no_fragment(&v4).unwrap());
+        if let Ok(v6) = UdpSocket::bind("[::]:0") {
+            set_no_fragment(&v6).unwrap();
+            assert!(is_no_fragment(&v6).unwrap());
+        }
+    }
+
     use super::*;
 
     // io_uring setup and teardown is asynchronous in the kernel: the ring's locked-memory

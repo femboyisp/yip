@@ -3794,7 +3794,7 @@ impl Dispatch for PeerManager {
                 continue;
             };
             let epoch = epochs.epoch();
-            let (codec, recv_cipher, recv_phase, sizes) = epochs.current().inbound_worker_keys();
+            let (codec, recv_cipher, recv_phase) = epochs.current().inbound_worker_keys();
             let item_idx = u8::try_from(work.inbound.len()).unwrap_or(u8::MAX);
             work.inbound_by_slot[i] = item_idx;
             work.inbound.push(InboundWorkItem {
@@ -3805,10 +3805,6 @@ impl Dispatch for PeerManager {
                 codec,
                 recv_cipher,
                 recv_phase,
-                realtime_symbol_size: sizes[0],
-                ack_symbol_size: sizes[1],
-                default_symbol_size: sizes[2],
-                bulk_symbol_size: sizes[3],
                 result: InboundResult::Fallback,
             });
         }
@@ -4645,6 +4641,7 @@ impl PeerManager {
                 let new_state = match old_state {
                     PeerSessionState::Established(mut epochs) => {
                         epochs.retire_previous_if_due(now_ms);
+                        log_blackhole_fallback(epochs.current_mut());
                         if let Some(pkts) = epochs.current_mut().tick(now_ms) {
                             if relay {
                                 let owned: Vec<Vec<u8>> =
@@ -4829,6 +4826,7 @@ impl PeerManager {
             let new_state = match old_state {
                 PeerSessionState::Established(mut epochs) => {
                     epochs.retire_previous_if_due(now_ms);
+                    log_blackhole_fallback(epochs.current_mut());
                     self.drive_rekey_schedule(i, relay, &mut epochs, now_ms);
                     if let Some(pkts) = epochs.current_mut().tick(now_ms) {
                         if relay {
@@ -5360,6 +5358,18 @@ pub(crate) fn is_link_scoped_dst(dst: std::net::IpAddr) -> bool {
             let o = a.octets();
             a.is_link_local() || (o[0] == 224 && o[1] == 0 && o[2] == 0) || a.is_broadcast()
         }
+    }
+}
+
+/// Log the session's MTU black-hole fallback, if one happened since the last
+/// tick (#536).
+fn log_blackhole_fallback(dp: &mut crate::dataplane::DataPlane) {
+    if let Some(f) = dp.take_blackhole_note() {
+        eprintln!(
+            "yipd: MTU black hole toward {}: {}-byte probes lost, {}-byte probes through; \
+             symbol size {} -> {}",
+            f.peer, f.lost_len, f.passed_len, f.from, f.to
+        );
     }
 }
 

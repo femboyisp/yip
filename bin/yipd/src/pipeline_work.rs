@@ -39,22 +39,7 @@ pub struct InboundWorkItem {
     pub codec: Codec,
     pub recv_cipher: Arc<ChaCha20Poly1305Cipher>,
     pub recv_phase: bool,
-    pub bulk_symbol_size: u16,
-    pub default_symbol_size: u16,
-    pub realtime_symbol_size: u16,
-    pub ack_symbol_size: u16,
     pub result: InboundResult,
-}
-
-impl InboundWorkItem {
-    fn symbol_size_for(&self, class: FlowClass) -> u16 {
-        match class {
-            FlowClass::Realtime => self.realtime_symbol_size,
-            FlowClass::Ack => self.ack_symbol_size,
-            FlowClass::Default => self.default_symbol_size,
-            FlowClass::Bulk => self.bulk_symbol_size,
-        }
-    }
 }
 
 /// One outbound inner packet scheduled for worker AEAD seal + FEC + framing.
@@ -157,12 +142,11 @@ fn process_inbound(
         };
         let class = parts.class;
         let wire_counter = parts.counter;
-        let sym_size = u32::from(item.symbol_size_for(class));
-        // Only fast-path single-symbol RS-v1 objects (`K == 1`, `symbol_index == 0`)
-        // under the current receive key phase; multi-symbol FEC or stepped keys
-        // fall back cleanly to `PeerManager::on_udp`.
+        // Only fast-path single-symbol RS-v1 objects (`K == 1`, `symbol_index == 0`:
+        // the symbol is the whole object, whatever symbol size the sender uses,
+        // #535) under the current receive key phase; multi-symbol FEC or stepped
+        // keys fall back cleanly to `PeerManager::on_udp`.
         if parts.object_size == 0
-            || parts.object_size > sym_size
             || parts.payload_id[0] != yip_transport::fec::CODEC_RS_V1
             || parts.payload_id[1] != 0
             || parts.payload_id[2] != 0
@@ -471,14 +455,14 @@ mod tests {
         in_batch.count = 7;
 
         let mut in_work = PipelineBatchWork::new();
-        for (idx, phase, sym_sz) in [
-            (0, false, 1200u16),
-            (1, false, 1200),
-            (2, true, 1200),
-            (3, false, 1200),
-            (4, false, 1200),
-            (5, false, 32),
-            (6, false, 32),
+        for (idx, phase) in [
+            (0, false),
+            (1, false),
+            (2, true),
+            (3, false),
+            (4, false),
+            (5, false),
+            (6, false),
         ] {
             in_work.inbound.push(InboundWorkItem {
                 buf_idx: idx,
@@ -488,10 +472,6 @@ mod tests {
                 codec,
                 recv_cipher: Arc::clone(&cipher),
                 recv_phase: phase,
-                bulk_symbol_size: sym_sz,
-                default_symbol_size: sym_sz,
-                realtime_symbol_size: sym_sz,
-                ack_symbol_size: sym_sz,
                 result: InboundResult::Fallback,
             });
         }
@@ -603,10 +583,6 @@ mod tests {
             codec,
             recv_cipher: wrong_cipher,
             recv_phase: false,
-            bulk_symbol_size: 1200,
-            default_symbol_size: 1200,
-            realtime_symbol_size: 1200,
-            ack_symbol_size: 1200,
             result: InboundResult::Fallback,
         });
         in_batch.work_state = Some(Box::new(in_work));
@@ -700,7 +676,7 @@ mod tests {
         let ct_len = cipher.seal_in_place(1, &mut ct, pt.len()).unwrap();
         let ct = &ct[..ct_len];
 
-        let run_case = |object_size: u32, payload_id: [u8; 4], data: &[u8], sym_size: u16| {
+        let run_case = |object_size: u32, payload_id: [u8; 4], data: &[u8]| {
             let mut wire_payload = Vec::new();
             wire_payload.extend_from_slice(&1u64.to_be_bytes());
             wire_payload.extend_from_slice(&object_size.to_be_bytes());
@@ -728,10 +704,6 @@ mod tests {
                 codec,
                 recv_cipher: Arc::clone(&cipher),
                 recv_phase: false,
-                realtime_symbol_size: sym_size,
-                ack_symbol_size: sym_size,
-                default_symbol_size: sym_size,
-                bulk_symbol_size: sym_size,
                 result: InboundResult::Fallback,
             });
             batch.work_state = Some(Box::new(work));
@@ -749,40 +721,41 @@ mod tests {
         assert!(run_case(
             ct.len() as u32,
             [yip_transport::fec::CODEC_RS_V1, 0, 0, 0],
-            ct,
-            1200
+            ct
+        ));
+        // A whole-object symbol opens whatever its size: the receiver has no
+        // symbol size of its own to hold it to (#535). This one is larger
+        // than any raw-path symbol size.
+        let big_pt = vec![0x5au8; 1600];
+        let mut big = big_pt.clone();
+        big.resize(big_pt.len() + 16, 0);
+        let big_len = cipher.seal_in_place(1, &mut big, big_pt.len()).unwrap();
+        assert!(run_case(
+            big_len as u32,
+            [yip_transport::fec::CODEC_RS_V1, 0, 0, 0],
+            &big[..big_len]
         ));
         // Each guard condition must independently reject to Fallback (kills || -> && mutants).
         assert!(!run_case(
             0,
             [yip_transport::fec::CODEC_RS_V1, 0, 0, 0],
-            &[],
-            1200
+            &[]
         ));
-        assert!(!run_case(
-            ct.len() as u32,
-            [yip_transport::fec::CODEC_RS_V1, 0, 0, 0],
-            ct,
-            8
-        ));
-        assert!(!run_case(ct.len() as u32, [0x99, 0, 0, 0], ct, 1200));
+        assert!(!run_case(ct.len() as u32, [0x99, 0, 0, 0], ct));
         assert!(!run_case(
             ct.len() as u32,
             [yip_transport::fec::CODEC_RS_V1, 1, 0, 0],
-            ct,
-            1200
+            ct
         ));
         assert!(!run_case(
             ct.len() as u32,
             [yip_transport::fec::CODEC_RS_V1, 0, 1, 0],
-            ct,
-            1200
+            ct
         ));
         assert!(!run_case(
             (ct.len() as u32) + 1,
             [yip_transport::fec::CODEC_RS_V1, 0, 0, 0],
-            ct,
-            1200
+            ct
         ));
     }
 
