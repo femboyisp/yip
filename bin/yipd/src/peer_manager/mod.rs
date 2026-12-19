@@ -605,6 +605,11 @@ pub struct PeerManager {
     /// [`PeerManager::set_data_symbol_size`], set once before the event loop
     /// starts, like `obf_key`/`cover_traffic_ms`.
     data_symbol_size: u16,
+    /// Every new `DataPlane` keeps `data_symbol_size` for life
+    /// ([`DataPlane::pin_symbol_size`]): QUIC mode, where the outer QUIC MTU
+    /// is fixed and sized for it (#533). Set by
+    /// [`PeerManager::pin_data_symbol_size`].
+    data_symbol_pinned: bool,
     /// When `true`, every `PathState` (initial peers at construction, and
     /// members admitted later via `admit_member`) is created via
     /// `PathState::relay_only` instead of `PathState::new` — the
@@ -929,6 +934,7 @@ impl PeerManager {
             scheduled_egress: VecDeque::new(),
             tun_egress_scratch: Vec::new(),
             data_symbol_size: DEFAULT_DATA_SYMBOL_SIZE,
+            data_symbol_pinned: false,
             relay_only,
             rekey_interval_ms: std::env::var("YIP_REKEY_INTERVAL_MS")
                 .ok()
@@ -2720,6 +2726,16 @@ impl PeerManager {
         self.data_symbol_size = s;
     }
 
+    /// Like [`PeerManager::set_data_symbol_size`], and every `DataPlane`
+    /// created from now on keeps `s` for life ([`DataPlane::pin_symbol_size`]).
+    /// QUIC mode (#533): its outer MTU is fixed and always carries a datagram
+    /// of this symbol size, so PLPMTUD has nothing to find, and a one-sided
+    /// drop to the 1120 floor would only make the sides' sizes differ.
+    pub fn pin_data_symbol_size(&mut self, s: u16) {
+        self.data_symbol_size = s;
+        self.data_symbol_pinned = true;
+    }
+
     /// This node's own self-certifying mesh address, for assigning the
     /// local TUN/TAP device's address.
     pub fn local_addr(&self) -> Ipv6Addr {
@@ -3010,6 +3026,9 @@ impl PeerManager {
             self.data_symbol_size,
         ));
         dp.set_clock_offset(self.fresh_clock_offset());
+        if self.data_symbol_pinned {
+            dp.pin_symbol_size();
+        }
         if self.num_shards > 1 {
             dp.set_shard(self.shard_id, self.num_shards);
         }
