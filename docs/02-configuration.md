@@ -349,6 +349,9 @@ pq_public_key=<pq_public-hex-from-peer-yipd-genkey>
 
 This scenario configures a high-throughput enterprise edge gateway serving hundreds of concurrent tunnels across a multi-core server with hardware RSS packet steering and multi-queue TUN allocations.
 
+> [!NOTE]
+> The AF_XDP data path is not implemented yet (#531). `driver=xdp` runs on the kernel UDP socket; this scenario uses the sharded kernel-socket data plane (`shards=8`) and does not set `driver=xdp`.
+
 ```mermaid
 flowchart TD
     subgraph NIC ["Hardware NIC (10G/40G/100G)"]
@@ -564,7 +567,7 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 | `mtu` | Integer | `1400` | `576` to `65535` | Maximum Transmission Unit. Fixed raw-UDP wire overhead is guaranteed at **100 B (IPv6)** / **80 B (IPv4)** (`52 B` UDP payload; `+10 B` minimum with `obf_psk`), so the default `1400` fits 1500 B Ethernet over IPv6 with zero fragmentation. Use `1392` (IPv6) / `1412` (IPv4) on 1492 B PPPoE links, or up to `9000` on jumbo-frame LANs. |
 | `shards`<br/>*(Alias: `threads`)* | Integer / String | `auto` | `1` to `N`, or `auto` | Number of worker execution threads. `auto` selects `1` for single-peer configs (allowing `pipeline = auto`) and `min(CPUs, 8)` for multi-peer or `cert` mesh configs. Values > 1 allocate `IFF_MULTI_QUEUE` descriptors, pin workers to discrete cores, and force `crypto_workers = 0`. |
 | `shard_cpu_offset` | Integer | `0` | `0` to `N` | First CPU core for worker shards: shard `k` is pinned to core `(offset + k) % cores`. Give two daemons on one machine different offsets so their shards do not share cores. |
-| `driver` | String (Env) | `epoll` | `epoll`, `io_uring`, `af_xdp` | Datapath socket engine. Configured via runtime environment variables (`YIP_USE_URING=1`, `YIP_URING_BUSYPOLL=1`). |
+| `driver` | String | `epoll` | `epoll`, `uring` (`io_uring`), `xdp` (`af_xdp`) | Datapath socket engine (`--driver`). `uring` also takes `YIP_USE_URING=1` / `YIP_URING_BUSYPOLL=1` from the environment. **`xdp`: the AF_XDP data path is not implemented yet (#531).** `driver=xdp` (or `xdp=true`, `--xdp`) runs on the kernel UDP socket, attaches no XDP program, and prints a startup warning; `xdp_ifname=` / `xdp_mode=` change nothing but that warning. |
 | `pipeline` | String | `auto` | `off`, `on`, `auto` | Runs the raw-UDP data plane as a threaded pipeline: reader and writer threads for the UDP socket and the TUN device, and `pipeline_workers` worker threads offloading per-packet AEAD seal/open, FEC, and framing. `auto` enables the pipeline on raw-UDP, epoll, single-shard daemons without `obf_psk`, `cover_traffic_ms`, `traffic_defense`, `rendezvous`, `cert` mesh, `transport=quic`/`tls`, or `shards > 1`, and otherwise runs the usual loop. A CA-mesh node run with `--control` / `control_url=` but no `rendezvous=` also takes the usual loop, because the controller may assign it relays at any time (a mesh without `ca_public` never gets relays, so it keeps the pipeline). |
 | `pipeline_workers` | Integer | `auto` | `1` to `64`, or `auto` | Worker threads for `pipeline = on` / `auto`; `auto` is the CPU count minus 4, clamped to 1-4. Ignored unless the pipeline runs. |
 

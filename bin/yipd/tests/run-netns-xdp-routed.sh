@@ -15,8 +15,10 @@
 # listen port to an AF_XDP socket whose rings were never mapped, so the
 # tunnel never came up on any NIC, routed or not.
 #
-# Passes when, for each shard count, a ping crosses the tunnel and both
-# daemons print the driver=xdp startup line.
+# Passes when, for each shard count, a ping crosses the tunnel, both daemons
+# print the AF_XDP startup line, and no XDP program is attached to either
+# underlay interface. A third case runs driver=epoll with only xdp_ifname set
+# and shards=2, which used to attach the redirect too.
 #
 # Usage: run-netns-xdp-routed.sh <path-to-yipd-binary>
 set -euo pipefail
@@ -52,7 +54,8 @@ cleanup() {
     for n in $NS_A $NS_B $NS_R; do ip netns del "$n" 2>/dev/null || true; done
     rm -rf "$TMP"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 setup_topology() {
     for n in $NS_A $NS_B $NS_R; do
@@ -81,24 +84,34 @@ setup_topology() {
 }
 
 k() { sed -n "s/^$1=//p" <<<"$2"; }
-# conf <private> <public> <ifname> <shards> <peer public> <peer endpoint> <peer pq>
+# conf <driver lines> <private> <public> <ifname> <shards> <peer public> <peer endpoint> <peer pq>
+# <driver lines> is split on spaces on purpose: one config line per word.
 conf() {
+    # shellcheck disable=SC2086
     printf '%s\n' \
-        "local_private=$1" "local_public=$2" "listen=0.0.0.0:$PORT" \
+        "local_private=$2" "local_public=$3" "listen=0.0.0.0:$PORT" \
         "device=$TUN" "device_kind=tun" "mtu=1380" \
-        "driver=xdp" "xdp_ifname=$3" "xdp_mode=generic" "shards=$4" \
-        "[peer]" "public_key=$5" "endpoint=$6:$PORT" "pq_public_key=$7"
+        $1 "xdp_ifname=$4" "shards=$5" \
+        "[peer]" "public_key=$6" "endpoint=$7:$PORT" "pq_public_key=$8"
 }
 
+# no_xdp_attached <ns> <ifname>: fails if an XDP program is attached.
+no_xdp_attached() {
+    local out
+    out="$(ip -n "$1" -d link show "$2")"
+    ! grep -Eq 'xdp|prog/xdp' <<<"$out"
+}
+
+# run_case <label> <driver lines> <shards> <expected startup line>
 run_case() {
-    local shards="$1" ka kb ok=0
-    echo "--- driver=xdp shards=$shards (routed, 1:1 NAT)"
+    local label="$1" driver="$2" shards="$3" expect="$4" ka kb ok=0 case_failed=0 ns_if
+    echo "--- $label shards=$shards (routed, 1:1 NAT)"
     setup_topology
     ka="$("$YIPD" --genkey)"
     kb="$("$YIPD" --genkey)"
-    conf "$(k private "$ka")" "$(k public "$ka")" a0 "$shards" \
+    conf "$driver" "$(k private "$ka")" "$(k public "$ka")" a0 "$shards" \
         "$(k public "$kb")" 198.51.100.2 "$(k pq_public "$kb")" >"$TMP/a.conf"
-    conf "$(k private "$kb")" "$(k public "$kb")" b0 "$shards" \
+    conf "$driver" "$(k private "$kb")" "$(k public "$kb")" b0 "$shards" \
         "$(k public "$ka")" 198.51.100.1 "$(k pq_public "$ka")" >"$TMP/b.conf"
     ip netns exec $NS_A "$YIPD" "$TMP/a.conf" >"$TMP/a.log" 2>&1 &
     PID_A=$!
@@ -116,22 +129,37 @@ run_case() {
             ok=1
             break
         fi
+        sleep 1
     done
     if [ "$ok" -eq 1 ]; then
-        echo "[PASS] shards=$shards: ping crosses the tunnel"
+        echo "[PASS] $label shards=$shards: ping crosses the tunnel"
     else
-        echo "[FAIL] shards=$shards: no ping across the tunnel within 15 s"
-        FAILED=1
+        echo "[FAIL] $label shards=$shards: no ping across the tunnel within 15 tries"
+        case_failed=1
     fi
-    for side in a b; do
-        if grep -q "yipd: warning: driver=xdp" "$TMP/$side.log"; then
-            echo "[PASS] shards=$shards: yipd-$side logs the driver=xdp startup line"
+    # The bug itself (#529): with the daemons up, no XDP program may sit on
+    # either underlay interface.
+    local ns ifc
+    for ns_if in "$NS_A:a0" "$NS_B:b0"; do
+        ns="${ns_if%%:*}" ifc="${ns_if#*:}"
+        if no_xdp_attached "$ns" "$ifc"; then
+            echo "[PASS] $label shards=$shards: no XDP program on $ifc"
         else
-            echo "[FAIL] shards=$shards: yipd-$side does not log the driver=xdp startup line"
-            FAILED=1
+            echo "[FAIL] $label shards=$shards: an XDP program is attached to $ifc"
+            ip -n "$ns" -d link show "$ifc" || true
+            case_failed=1
         fi
     done
-    if [ "$FAILED" -ne 0 ]; then
+    for side in a b; do
+        if grep -qF "$expect" "$TMP/$side.log"; then
+            echo "[PASS] $label shards=$shards: yipd-$side logs \"$expect\""
+        else
+            echo "[FAIL] $label shards=$shards: yipd-$side does not log \"$expect\""
+            case_failed=1
+        fi
+    done
+    if [ "$case_failed" -ne 0 ]; then
+        FAILED=1
         echo "--- yipd-a log"; cat "$TMP/a.log"
         echo "--- yipd-b log"; cat "$TMP/b.log"
     fi
@@ -139,9 +167,13 @@ run_case() {
     for n in $NS_A $NS_B $NS_R; do ip netns del "$n" 2>/dev/null || true; done
 }
 
+XDP_DRIVER="driver=xdp xdp_mode=generic"
 for s in $SHARD_COUNTS; do
-    run_case "$s"
+    run_case "driver=xdp" "$XDP_DRIVER" "$s" \
+        "yipd: warning: AF_XDP (driver=xdp / xdp=true, xdp_mode=generic) ignored"
 done
+# xdp_ifname alone, shards > 1: used to attach the redirect too.
+run_case "driver=epoll xdp_ifname" "driver=epoll" 2 "yipd: warning: xdp_ifname="
 
 if [ "$FAILED" -ne 0 ]; then
     echo "RESULT: FAIL"

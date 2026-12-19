@@ -629,19 +629,26 @@ e4b1029c...890123                      203.0.113.50:443       32ms     Establish
 
 ### Network & Driver Inspection (`ethtool` / `bpftool` / `ss`)
 
-#### AF_XDP & Driver Queue Telemetry
-When running high-performance AF_XDP zero-copy mode (`[driver] kind = "af_xdp"`), verify kernel queue counters and BPF attachment:
+#### AF_XDP (`driver=xdp`): Not Implemented Yet
+The AF_XDP data path is not implemented yet (#531). With `driver=xdp`, `xdp=true` or `--xdp`, `yipd` attaches no XDP program and carries tunnel traffic on the kernel UDP socket, like `driver=epoll`. At startup it says so:
+
+```text
+yipd: warning: AF_XDP (driver=xdp / xdp=true, xdp_mode=<mode>) ignored: the AF_XDP data path is not implemented (#531); copy-mode probe, xdp_mode not tested: <probe result>; no XDP program is attached and tunnel traffic uses the kernel UDP socket
+```
+
+The probe result says whether a copy-mode AF_XDP socket binds on queue 0 of the interface, or which step failed and the OS error. An `xdp_ifname=` or `YIP_XDP_IFNAME` setting without `driver=xdp` is ignored too, with `yipd: warning: xdp_ifname=<if> ignored: ...`.
+
+No XDP program should be attached to the underlay NIC:
 
 ```bash
-# Verify XDP BPF program attached to physical NIC
-ip link show dev eth0
+# Shows no "xdp", "xdpgeneric" or "prog/xdp" line while yipd runs
+ip -d link show dev eth0
+```
 
-# Inspect per-queue packet counters and dropped buffers
-ethtool -S eth0 | grep -E "rx_packets|tx_packets|xdp"
+If one is attached, it is left over from an older `yipd` (before #529) that was killed without detaching it, on a kernel where the program was attached over netlink rather than through a BPF link. It drops every tunnel datagram for the listen port. Remove it:
 
-# Dump attached BPF maps and UMEM registration state
-sudo bpftool map list
-sudo bpftool net list
+```bash
+sudo ip link set dev eth0 xdp off   # or: xdpgeneric off
 ```
 
 #### Socket & Port Binding Verification
