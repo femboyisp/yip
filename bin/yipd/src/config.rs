@@ -3089,6 +3089,7 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
         cert.encode(&mut cert_bytes);
 
         let mut roots = RootSet {
+            pq_keys: Default::default(),
             roots: vec![],
             version: 1,
             ca_sig: [0u8; 64],
@@ -3217,6 +3218,7 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
         cert.encode(&mut cert_bytes);
 
         let mut roots = RootSet {
+            pq_keys: Default::default(),
             roots: vec![],
             version: 1,
             ca_sig: [0u8; 64],
@@ -3278,6 +3280,7 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
         cert.encode(&mut cert_bytes);
 
         let mut roots = RootSet {
+            pq_keys: Default::default(),
             roots: vec![],
             version: 1,
             ca_sig: [0u8; 64],
@@ -3340,6 +3343,7 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
         cert.encode(&mut cert_bytes);
 
         let mut roots = RootSet {
+            pq_keys: Default::default(),
             roots: vec![],
             version: 1,
             ca_sig: [0u8; 64],
@@ -3405,6 +3409,7 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
         // RootSet lists only another peer's key, not the CA's key.
         let other_peer_pk = [88u8; 32];
         let mut roots = RootSet {
+            pq_keys: Default::default(),
             roots: vec![(other_peer_pk, "198.51.100.1:9000".parse().unwrap())],
             version: 1,
             ca_sig: [0u8; 64],
@@ -3806,6 +3811,7 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         let mut cert_bytes = Vec::new();
         cert.encode(&mut cert_bytes);
         let mut roots = RootSet {
+            pq_keys: Default::default(),
             roots: vec![],
             version: 1,
             ca_sig: [0u8; 64],

@@ -1268,6 +1268,7 @@ fn on_tun_single_known_peer_still_resolves_a_different_dst() {
     // its pubkey + endpoint (via the signed `RootSet`, which
     // `PeerManager::new` auto-admits).
     let roots = RootSet {
+        pq_keys: Default::default(),
         roots: vec![(root.public, root_ep)],
         version: 1,
         ca_sig: [0u8; 64],
@@ -8194,6 +8195,7 @@ fn peer_stats_cert_status_comes_from_membership() {
     let peer = generate_keypair();
     let peer_ep: SocketAddr = "198.51.100.50:6000".parse().unwrap();
     let roots = RootSet {
+        pq_keys: Default::default(),
         roots: vec![(root.public, "198.51.100.1:51820".parse().unwrap())],
         version: 1,
         ca_sig: [0u8; 64],
