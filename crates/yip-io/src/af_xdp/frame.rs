@@ -1,0 +1,600 @@
+//! Ethernet, IPv4/IPv6 and UDP framing for the AF_XDP data path (#531).
+//!
+//! An AF_XDP socket hands userspace whole Ethernet frames and takes whole
+//! Ethernet frames back, so the shard loop needs what the kernel's UDP socket
+//! did for it: find the UDP payload and its source in a received frame, and
+//! wrap an outgoing datagram in UDP, IP and Ethernet headers with correct
+//! checksums. Everything here is pure byte manipulation over slices, so it is
+//! tested directly (and under Miri) without a socket.
+#![forbid(unsafe_code)]
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+
+/// Ethernet header length (no VLAN tag).
+pub const ETH_HLEN: usize = 14;
+/// Ethertype for IPv4.
+pub const ETH_P_IP: u16 = 0x0800;
+/// Ethertype for IPv6.
+pub const ETH_P_IPV6: u16 = 0x86dd;
+/// IPv4 header length without options (what [`build_udp_frame`] writes).
+pub const IPV4_HLEN: usize = 20;
+/// IPv6 fixed header length.
+pub const IPV6_HLEN: usize = 40;
+/// UDP header length.
+pub const UDP_HLEN: usize = 8;
+/// IP protocol number for UDP.
+pub const IPPROTO_UDP: u8 = 17;
+/// TTL / hop limit on frames this module builds (Linux's default).
+pub const DEFAULT_TTL: u8 = 64;
+
+/// A UDP datagram found in a received Ethernet frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpFrame<'a> {
+    /// The sender's address and port.
+    pub src: SocketAddr,
+    /// The address and port the datagram was sent to.
+    pub dst: SocketAddr,
+    /// The UDP payload, sliced by the UDP length field (never by the frame
+    /// length, which includes Ethernet padding on short frames).
+    pub payload: &'a [u8],
+}
+
+/// Why a received frame is not a UDP datagram this path can deliver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParseError {
+    /// Shorter than the headers it claims to carry.
+    Truncated,
+    /// Not IPv4 or IPv6 (ARP, VLAN-tagged, ...).
+    NotIp,
+    /// IP, but not UDP (or an IPv6 extension header precedes UDP).
+    NotUdp,
+    /// An IPv4 fragment: the UDP header is in the first fragment only, and
+    /// reassembly is the kernel's job.
+    Fragment,
+    /// A length field disagrees with the frame (bad IHL, total length or UDP
+    /// length).
+    BadLength,
+}
+
+#[inline]
+fn be16(b: &[u8], at: usize) -> u16 {
+    u16::from_be_bytes([b[at], b[at + 1]])
+}
+
+/// Find the UDP datagram in an Ethernet frame.
+///
+/// Checksums are not verified: in copy (generic) mode the kernel may hand
+/// over a frame whose UDP checksum was never filled in (`CHECKSUM_PARTIAL`
+/// from a local or veth sender), and every tunnel payload is authenticated by
+/// its AEAD anyway.
+pub fn parse_udp_frame(frame: &[u8]) -> Result<UdpFrame<'_>, ParseError> {
+    if frame.len() < ETH_HLEN {
+        return Err(ParseError::Truncated);
+    }
+    let l3 = &frame[ETH_HLEN..];
+    match be16(frame, 12) {
+        ETH_P_IP => parse_ipv4(l3),
+        ETH_P_IPV6 => parse_ipv6(l3),
+        _ => Err(ParseError::NotIp),
+    }
+}
+
+fn parse_ipv4(ip: &[u8]) -> Result<UdpFrame<'_>, ParseError> {
+    if ip.len() < IPV4_HLEN {
+        return Err(ParseError::Truncated);
+    }
+    if ip[0] >> 4 != 4 {
+        return Err(ParseError::NotIp);
+    }
+    let ihl = usize::from(ip[0] & 0x0f) * 4;
+    let total = usize::from(be16(ip, 2));
+    if ihl < IPV4_HLEN || total < ihl || total > ip.len() {
+        return Err(ParseError::BadLength);
+    }
+    if ip[9] != IPPROTO_UDP {
+        return Err(ParseError::NotUdp);
+    }
+    // MF set, or a non-zero fragment offset.
+    if be16(ip, 6) & 0x3fff != 0 {
+        return Err(ParseError::Fragment);
+    }
+    let src = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
+    let dst = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
+    let (sport, dport, payload) = parse_udp(&ip[ihl..total])?;
+    Ok(UdpFrame {
+        src: SocketAddr::V4(SocketAddrV4::new(src, sport)),
+        dst: SocketAddr::V4(SocketAddrV4::new(dst, dport)),
+        payload,
+    })
+}
+
+fn parse_ipv6(ip: &[u8]) -> Result<UdpFrame<'_>, ParseError> {
+    if ip.len() < IPV6_HLEN {
+        return Err(ParseError::Truncated);
+    }
+    if ip[0] >> 4 != 6 {
+        return Err(ParseError::NotIp);
+    }
+    let plen = usize::from(be16(ip, 4));
+    if IPV6_HLEN + plen > ip.len() {
+        return Err(ParseError::BadLength);
+    }
+    if ip[6] != IPPROTO_UDP {
+        return Err(ParseError::NotUdp);
+    }
+    let mut s = [0u8; 16];
+    s.copy_from_slice(&ip[8..24]);
+    let mut d = [0u8; 16];
+    d.copy_from_slice(&ip[24..40]);
+    let (sport, dport, payload) = parse_udp(&ip[IPV6_HLEN..IPV6_HLEN + plen])?;
+    Ok(UdpFrame {
+        src: SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(s), sport, 0, 0)),
+        dst: SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(d), dport, 0, 0)),
+        payload,
+    })
+}
+
+/// `l4` is the IP payload, already cut to the IP length.
+fn parse_udp(l4: &[u8]) -> Result<(u16, u16, &[u8]), ParseError> {
+    if l4.len() < UDP_HLEN {
+        return Err(ParseError::Truncated);
+    }
+    let ulen = usize::from(be16(l4, 4));
+    if ulen < UDP_HLEN || ulen > l4.len() {
+        return Err(ParseError::BadLength);
+    }
+    Ok((be16(l4, 0), be16(l4, 2), &l4[UDP_HLEN..ulen]))
+}
+
+/// Header bytes [`build_udp_frame`] puts in front of a payload to `dst`.
+pub const fn frame_overhead(ipv6: bool) -> usize {
+    ETH_HLEN + if ipv6 { IPV6_HLEN } else { IPV4_HLEN } + UDP_HLEN
+}
+
+/// One's-complement sum of `data` as big-endian 16-bit words, added to `acc`.
+/// An odd trailing byte is padded with zero, as RFC 1071 says.
+fn sum16(data: &[u8], mut acc: u32) -> u32 {
+    let (words, rest) = data.as_chunks::<2>();
+    for w in words {
+        acc = acc.wrapping_add(u32::from(u16::from_be_bytes(*w)));
+    }
+    if let [last] = rest {
+        acc = acc.wrapping_add(u32::from(*last) << 8);
+    }
+    acc
+}
+
+fn fold(mut acc: u32) -> u16 {
+    while acc > 0xffff {
+        acc = (acc & 0xffff) + (acc >> 16);
+    }
+    // Truncation is the point: `acc` is folded to 16 bits above.
+    !(acc as u16)
+}
+
+/// The IPv4 header checksum of `hdr` (with its checksum field zeroed, or
+/// holding the checksum: a correct header sums to 0).
+pub fn ipv4_header_checksum(hdr: &[u8]) -> u16 {
+    fold(sum16(hdr, 0))
+}
+
+/// The UDP checksum of `udp` (header with a zero checksum field, then the
+/// payload) under the IPv4 or IPv6 pseudo-header. A computed 0 is returned as
+/// `0xffff`, since 0 on the wire means "no checksum" (and is not allowed over
+/// IPv6).
+pub fn udp_checksum(src: IpAddr, dst: IpAddr, udp: &[u8]) -> u16 {
+    // UDP lengths never exceed u32; the IPv6 pseudo-header carries 32 bits.
+    let len = udp.len() as u32;
+    let mut acc = match (src, dst) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => {
+            let acc = sum16(&s.octets(), 0);
+            sum16(&d.octets(), acc)
+        }
+        (IpAddr::V6(s), IpAddr::V6(d)) => {
+            let acc = sum16(&s.octets(), 0);
+            sum16(&d.octets(), acc)
+        }
+        // Mixed families never reach here: build_udp_frame refuses them.
+        _ => 0,
+    };
+    acc = acc.wrapping_add(u32::from(IPPROTO_UDP));
+    acc = acc.wrapping_add(len >> 16).wrapping_add(len & 0xffff);
+    match fold(sum16(udp, acc)) {
+        0 => 0xffff,
+        c => c,
+    }
+}
+
+/// `addr` with an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) turned into
+/// plain IPv4, so a dual-stack socket's view of a v4 peer and the wire agree.
+pub fn unmap_v4(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, v6.port())),
+            None => addr,
+        },
+        SocketAddr::V4(_) => addr,
+    }
+}
+
+/// `addr` as the kernel socket would report it: when the socket is IPv6
+/// (dual-stack), an IPv4 sender appears as `::ffff:a.b.c.d`. Mixing the two
+/// forms would look like the peer roaming each time a datagram arrived on the
+/// other path.
+pub fn as_socket_family(addr: SocketAddr, socket_is_v6: bool) -> SocketAddr {
+    match (addr, socket_is_v6) {
+        (SocketAddr::V4(v4), true) => {
+            SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+        }
+        _ => addr,
+    }
+}
+
+/// Why [`build_udp_frame`] could not build a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildError {
+    /// `buf` is smaller than the frame.
+    BufferTooSmall,
+    /// The datagram does not fit an IP length field.
+    PayloadTooLarge,
+    /// Source and destination are of different address families.
+    FamilyMismatch,
+}
+
+/// Addressing for one outgoing frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameAddrs {
+    /// Next hop's MAC (the gateway's, when the destination is off-link).
+    pub dst_mac: [u8; 6],
+    /// The sending interface's MAC.
+    pub src_mac: [u8; 6],
+    /// Source address and port (the route's preferred source, the listen port).
+    pub src: SocketAddr,
+    /// Destination address and port.
+    pub dst: SocketAddr,
+}
+
+/// Write an Ethernet + IPv4/IPv6 + UDP frame carrying `payload` into the
+/// front of `buf`, with the IPv4 header and UDP checksums computed in
+/// software. Returns the frame length.
+///
+/// IPv4 frames are sent with DF set and `ip_id` as the identification field.
+pub fn build_udp_frame(
+    buf: &mut [u8],
+    addrs: &FrameAddrs,
+    payload: &[u8],
+    ip_id: u16,
+) -> Result<usize, BuildError> {
+    let ipv6 = match (addrs.src.ip(), addrs.dst.ip()) {
+        (IpAddr::V4(_), IpAddr::V4(_)) => false,
+        (IpAddr::V6(_), IpAddr::V6(_)) => true,
+        _ => return Err(BuildError::FamilyMismatch),
+    };
+    let ip_hlen = if ipv6 { IPV6_HLEN } else { IPV4_HLEN };
+    let udp_len = UDP_HLEN + payload.len();
+    let ip_len = ip_hlen + udp_len;
+    // IPv4's total length and IPv6's payload length are both 16 bits.
+    if (ipv6 && udp_len > usize::from(u16::MAX)) || (!ipv6 && ip_len > usize::from(u16::MAX)) {
+        return Err(BuildError::PayloadTooLarge);
+    }
+    let total = ETH_HLEN + ip_len;
+    if buf.len() < total {
+        return Err(BuildError::BufferTooSmall);
+    }
+    let frame = &mut buf[..total];
+
+    frame[0..6].copy_from_slice(&addrs.dst_mac);
+    frame[6..12].copy_from_slice(&addrs.src_mac);
+    frame[12..14].copy_from_slice(&if ipv6 { ETH_P_IPV6 } else { ETH_P_IP }.to_be_bytes());
+
+    let (ip, l4) = frame[ETH_HLEN..].split_at_mut(ip_hlen);
+    match (addrs.src.ip(), addrs.dst.ip()) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => {
+            ip[0] = 0x45;
+            ip[1] = 0;
+            // Checked above: ip_len <= u16::MAX.
+            ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+            ip[4..6].copy_from_slice(&ip_id.to_be_bytes());
+            ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // DF
+            ip[8] = DEFAULT_TTL;
+            ip[9] = IPPROTO_UDP;
+            ip[10..12].fill(0);
+            ip[12..16].copy_from_slice(&s.octets());
+            ip[16..20].copy_from_slice(&d.octets());
+            let csum = ipv4_header_checksum(ip);
+            ip[10..12].copy_from_slice(&csum.to_be_bytes());
+        }
+        (IpAddr::V6(s), IpAddr::V6(d)) => {
+            ip[0..4].copy_from_slice(&0x6000_0000u32.to_be_bytes());
+            // Checked above: udp_len <= u16::MAX.
+            ip[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+            ip[6] = IPPROTO_UDP;
+            ip[7] = DEFAULT_TTL;
+            ip[8..24].copy_from_slice(&s.octets());
+            ip[24..40].copy_from_slice(&d.octets());
+        }
+        _ => return Err(BuildError::FamilyMismatch),
+    }
+
+    l4[0..2].copy_from_slice(&addrs.src.port().to_be_bytes());
+    l4[2..4].copy_from_slice(&addrs.dst.port().to_be_bytes());
+    // udp_len fits u16: checked above for both families.
+    l4[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    l4[6..8].fill(0);
+    l4[UDP_HLEN..].copy_from_slice(payload);
+    let csum = udp_checksum(addrs.src.ip(), addrs.dst.ip(), l4);
+    l4[6..8].copy_from_slice(&csum.to_be_bytes());
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAC_A: [u8; 6] = [0x02, 0, 0, 0, 0, 0x0a];
+    const MAC_B: [u8; 6] = [0x02, 0, 0, 0, 0, 0x0b];
+
+    fn v4(a: [u8; 4], port: u16) -> SocketAddr {
+        SocketAddr::from((a, port))
+    }
+
+    fn addrs(src: SocketAddr, dst: SocketAddr) -> FrameAddrs {
+        FrameAddrs {
+            dst_mac: MAC_B,
+            src_mac: MAC_A,
+            src,
+            dst,
+        }
+    }
+
+    #[test]
+    fn ipv4_header_checksum_matches_the_rfc1071_example() {
+        // The header from Wikipedia's "IPv4 header checksum" worked example:
+        // the checksum is 0xb861.
+        let mut hdr = [
+            0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11, 0x00, 0x00, 0xc0, 0xa8,
+            0x00, 0x01, 0xc0, 0xa8, 0x00, 0xc7,
+        ];
+        assert_eq!(ipv4_header_checksum(&hdr), 0xb861);
+        hdr[10..12].copy_from_slice(&0xb861u16.to_be_bytes());
+        // A header holding its checksum sums to zero.
+        assert_eq!(ipv4_header_checksum(&hdr), 0);
+    }
+
+    #[test]
+    fn odd_length_sums_pad_the_last_byte() {
+        assert_eq!(sum16(&[0x01], 0), 0x0100);
+        assert_eq!(sum16(&[0x12, 0x34, 0x56], 0), 0x1234 + 0x5600);
+    }
+
+    #[test]
+    fn udp_checksum_never_returns_zero() {
+        // Find a payload whose checksum computes to 0 and check it goes out
+        // as 0xffff: walk the last two bytes until the folded sum is 0.
+        let src = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let dst = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let mut udp = [0u8; 10];
+        udp[0..2].copy_from_slice(&1000u16.to_be_bytes());
+        udp[2..4].copy_from_slice(&2000u16.to_be_bytes());
+        udp[4..6].copy_from_slice(&10u16.to_be_bytes());
+        let mut hit = false;
+        for w in 0..=u16::MAX {
+            udp[8..10].copy_from_slice(&w.to_be_bytes());
+            let acc = sum16(&udp, {
+                let a = sum16(&[10, 0, 0, 1], 0);
+                let a = sum16(&[10, 0, 0, 2], a);
+                a + 17 + 10
+            });
+            let mut folded = acc;
+            while folded > 0xffff {
+                folded = (folded & 0xffff) + (folded >> 16);
+            }
+            if folded == 0xffff {
+                assert_eq!(udp_checksum(src, dst, &udp), 0xffff);
+                hit = true;
+                break;
+            }
+        }
+        assert!(hit, "some 16-bit word makes the sum 0xffff");
+    }
+
+    #[test]
+    fn built_ipv4_frame_parses_back_and_verifies() {
+        let src = v4([10, 51, 1, 2], 4529);
+        let dst = v4([198, 51, 100, 2], 4529);
+        let payload = b"hello, tunnel";
+        let mut buf = [0u8; 256];
+        let n = build_udp_frame(&mut buf, &addrs(src, dst), payload, 0x1234).unwrap();
+        assert_eq!(n, frame_overhead(false) + payload.len());
+        let f = &buf[..n];
+        assert_eq!(&f[0..6], &MAC_B);
+        assert_eq!(&f[6..12], &MAC_A);
+        assert_eq!(be16(f, 12), ETH_P_IP);
+        // IP header checksum verifies, DF is set, TTL is 64.
+        assert_eq!(ipv4_header_checksum(&f[14..34]), 0);
+        assert_eq!(be16(f, 14 + 6), 0x4000);
+        assert_eq!(f[14 + 8], 64);
+        assert_eq!(be16(f, 14 + 4), 0x1234);
+        // The UDP checksum verifies: recomputing over the segment holding it
+        // folds to 0 (returned as 0xffff by udp_checksum's 0 rule).
+        let udp = &f[34..];
+        let mut zeroed = udp.to_vec();
+        zeroed[6..8].fill(0);
+        assert_eq!(udp_checksum(src.ip(), dst.ip(), &zeroed), be16(udp, 6));
+
+        let parsed = parse_udp_frame(f).unwrap();
+        assert_eq!(parsed.src, src);
+        assert_eq!(parsed.dst, dst);
+        assert_eq!(parsed.payload, payload);
+    }
+
+    #[test]
+    fn built_ipv6_frame_parses_back_and_verifies() {
+        let src: SocketAddr = "[2001:db8::1]:4529".parse().unwrap();
+        let dst: SocketAddr = "[2001:db8::2]:51820".parse().unwrap();
+        let payload = [0xabu8; 1200];
+        let mut buf = [0u8; 2048];
+        let n = build_udp_frame(&mut buf, &addrs(src, dst), &payload, 0).unwrap();
+        assert_eq!(n, frame_overhead(true) + payload.len());
+        let f = &buf[..n];
+        assert_eq!(be16(f, 12), ETH_P_IPV6);
+        assert_eq!(usize::from(be16(f, 14 + 4)), UDP_HLEN + payload.len());
+        let udp = &f[54..];
+        assert_ne!(be16(udp, 6), 0, "IPv6 UDP checksum is mandatory");
+        let mut zeroed = udp.to_vec();
+        zeroed[6..8].fill(0);
+        assert_eq!(udp_checksum(src.ip(), dst.ip(), &zeroed), be16(udp, 6));
+
+        let parsed = parse_udp_frame(f).unwrap();
+        assert_eq!(parsed.src, src);
+        assert_eq!(parsed.dst, dst);
+        assert_eq!(parsed.payload, &payload[..]);
+    }
+
+    #[test]
+    fn udp_checksum_matches_a_hand_computed_sum() {
+        // 10.0.0.1:40000 -> 10.0.0.2:4529, payload "hi\n", summed word by
+        // word: pseudo-header 0x0a00+0x0001+0x0a00+0x0002+0x0011+0x000b,
+        // header 0x9c40+0x11b1+0x000b, payload 0x6869+0x0a00 (odd byte
+        // padded). That the kernel accepts these checksums is checked by the
+        // veth test in tests/xsk_ring_test.rs.
+        let udp = [
+            0x9c, 0x40, 0x11, 0xb1, 0x00, 0x0b, 0x00, 0x00, b'h', b'i', b'\n',
+        ];
+        let src = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let dst = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let sum: u32 = 0x0a00
+            + 0x0001
+            + 0x0a00
+            + 0x0002
+            + 0x0011
+            + 0x000b
+            + 0x9c40
+            + 0x11b1
+            + 0x000b
+            + 0x6869
+            + 0x0a00;
+        let mut folded = sum;
+        while folded > 0xffff {
+            folded = (folded & 0xffff) + (folded >> 16);
+        }
+        assert_eq!(udp_checksum(src, dst, &udp), !(folded as u16));
+    }
+
+    #[test]
+    fn padded_short_frames_slice_the_payload_by_the_udp_length() {
+        let src = v4([10, 0, 0, 1], 1);
+        let dst = v4([10, 0, 0, 2], 2);
+        let mut buf = [0u8; 64];
+        let n = build_udp_frame(&mut buf, &addrs(src, dst), b"k", 7).unwrap();
+        assert!(n < 60);
+        // The NIC pads to 60 bytes; padding must not reach the payload.
+        let padded = &buf[..60];
+        assert_eq!(parse_udp_frame(padded).unwrap().payload, b"k");
+    }
+
+    #[test]
+    fn parse_rejects_what_it_cannot_deliver() {
+        let src = v4([10, 0, 0, 1], 1);
+        let dst = v4([10, 0, 0, 2], 2);
+        let mut buf = [0u8; 128];
+        let n = build_udp_frame(&mut buf, &addrs(src, dst), b"payload", 1).unwrap();
+        let good = buf[..n].to_vec();
+
+        assert_eq!(parse_udp_frame(&good[..10]), Err(ParseError::Truncated));
+        assert_eq!(parse_udp_frame(&good[..20]), Err(ParseError::Truncated));
+
+        let mut arp = good.clone();
+        arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        assert_eq!(parse_udp_frame(&arp), Err(ParseError::NotIp));
+
+        let mut tcp = good.clone();
+        tcp[14 + 9] = 6;
+        assert_eq!(parse_udp_frame(&tcp), Err(ParseError::NotUdp));
+
+        let mut frag = good.clone();
+        frag[14 + 6..14 + 8].copy_from_slice(&0x2000u16.to_be_bytes()); // MF
+        assert_eq!(parse_udp_frame(&frag), Err(ParseError::Fragment));
+        let mut later = good.clone();
+        later[14 + 6..14 + 8].copy_from_slice(&0x0010u16.to_be_bytes()); // offset
+        assert_eq!(parse_udp_frame(&later), Err(ParseError::Fragment));
+
+        let mut long_ip = good.clone();
+        long_ip[14 + 2..14 + 4].copy_from_slice(&999u16.to_be_bytes());
+        assert_eq!(parse_udp_frame(&long_ip), Err(ParseError::BadLength));
+
+        let mut bad_ihl = good.clone();
+        bad_ihl[14] = 0x44;
+        assert_eq!(parse_udp_frame(&bad_ihl), Err(ParseError::BadLength));
+
+        let mut long_udp = good.clone();
+        long_udp[34 + 4..34 + 6].copy_from_slice(&200u16.to_be_bytes());
+        assert_eq!(parse_udp_frame(&long_udp), Err(ParseError::BadLength));
+
+        let mut short_udp = good;
+        short_udp[34 + 4..34 + 6].copy_from_slice(&4u16.to_be_bytes());
+        assert_eq!(parse_udp_frame(&short_udp), Err(ParseError::BadLength));
+    }
+
+    #[test]
+    fn parse_honours_ipv4_options() {
+        // IHL 6: one 4-byte option word between the header and UDP.
+        let src = v4([10, 0, 0, 1], 1111);
+        let dst = v4([10, 0, 0, 2], 2222);
+        let mut buf = [0u8; 128];
+        let n = build_udp_frame(&mut buf, &addrs(src, dst), b"opt", 1).unwrap();
+        let mut f = buf[..34].to_vec();
+        f.extend_from_slice(&[1, 1, 1, 0]); // NOP NOP NOP EOL
+        f.extend_from_slice(&buf[34..n]);
+        f[14] = 0x46;
+        let total = be16(&f, 16) + 4;
+        f[16..18].copy_from_slice(&total.to_be_bytes());
+        let p = parse_udp_frame(&f).unwrap();
+        assert_eq!(p.payload, b"opt");
+        assert_eq!(p.src, src);
+    }
+
+    #[test]
+    fn ipv6_extension_headers_are_not_udp() {
+        let src: SocketAddr = "[2001:db8::1]:1".parse().unwrap();
+        let dst: SocketAddr = "[2001:db8::2]:2".parse().unwrap();
+        let mut buf = [0u8; 128];
+        let n = build_udp_frame(&mut buf, &addrs(src, dst), b"x", 0).unwrap();
+        buf[14 + 6] = 44; // Fragment header
+        assert_eq!(parse_udp_frame(&buf[..n]), Err(ParseError::NotUdp));
+    }
+
+    #[test]
+    fn build_refuses_bad_requests() {
+        let v4a = v4([10, 0, 0, 1], 1);
+        let v6a: SocketAddr = "[2001:db8::2]:2".parse().unwrap();
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            build_udp_frame(&mut buf, &addrs(v4a, v6a), b"x", 0),
+            Err(BuildError::FamilyMismatch)
+        );
+        assert_eq!(
+            build_udp_frame(&mut buf, &addrs(v4a, v4a), &[0u8; 64], 0),
+            Err(BuildError::BufferTooSmall)
+        );
+        let mut big = vec![0u8; 70_000];
+        let payload = vec![0u8; 65_600];
+        assert_eq!(
+            build_udp_frame(&mut big, &addrs(v4a, v4a), &payload, 0),
+            Err(BuildError::PayloadTooLarge)
+        );
+    }
+
+    #[test]
+    fn address_family_helpers_round_trip() {
+        let mapped: SocketAddr = "[::ffff:198.51.100.2]:4529".parse().unwrap();
+        let plain = v4([198, 51, 100, 2], 4529);
+        assert_eq!(unmap_v4(mapped), plain);
+        assert_eq!(unmap_v4(plain), plain);
+        let real6: SocketAddr = "[2001:db8::2]:2".parse().unwrap();
+        assert_eq!(unmap_v4(real6), real6);
+        assert_eq!(as_socket_family(plain, true), mapped);
+        assert_eq!(as_socket_family(plain, false), plain);
+        assert_eq!(as_socket_family(real6, true), real6);
+    }
+}

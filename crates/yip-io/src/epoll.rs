@@ -25,6 +25,9 @@ pub struct Ready {
     pub udp: bool,
     /// The TUN/TAP device has at least one frame to read.
     pub tun: bool,
+    /// Some other fd registered with [`Epoll::add`] (an AF_XDP socket, #531)
+    /// is readable.
+    pub other: bool,
 }
 
 /// An `epoll` instance watching a UDP socket fd and a TUN/TAP fd for `EPOLLIN`.
@@ -185,8 +188,8 @@ impl Epoll {
     /// ready; an `EINTR` is reported as "nothing ready" so the caller retries
     /// its loop (running its timers) rather than erroring out.
     pub fn wait(&self, timeout_ms: i32) -> io::Result<Ready> {
-        // Two watched fds ⇒ at most two ready events per wait.
-        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 2];
+        // The UDP and TUN fds, plus any added with `add` (AF_XDP sockets).
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 16];
         // SAFETY: `self.epoll_fd` is a valid epoll fd. `events` is a valid,
         // stack-allocated array whose length we pass as `maxevents`. The kernel
         // writes at most `maxevents` initialised entries, which we read below.
@@ -213,6 +216,8 @@ impl Epoll {
                 ready.udp = true;
             } else if fd == self.tun_fd {
                 ready.tun = true;
+            } else {
+                ready.other = true;
             }
         }
         Ok(ready)

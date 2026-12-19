@@ -5,6 +5,23 @@
 //!
 //! Low-level libc XSK/XDP structures and unsafe memory mappings are quarantined
 //! within this module, with explicit `// SAFETY:` justifications on all unsafe blocks.
+//!
+//! The working data path (#531) is [`XskQueue`] (one bound socket with its four
+//! rings mapped from the kernel, and its own UMEM) and [`XdpPath`] (a shard's
+//! queues, frame parsing and building, and next-hop resolution). The
+//! `Vec`-backed [`FillRing`], [`CompletionRing`], [`RxRing`] and [`TxRing`]
+//! below are not shared with the kernel; they model ring bookkeeping for tests
+//! and benchmarks only.
+
+pub mod frame;
+pub mod nexthop;
+mod path;
+pub(crate) mod ring;
+
+pub use path::{
+    open_xdp_data_path, NextHopEvent, XdpCounters, XdpDataPath, XdpPath, XskQueue, XskQueueConfig,
+    XSK_FRAME_HEADROOM,
+};
 
 use std::ffi::CString;
 use std::io;
@@ -1187,6 +1204,27 @@ impl XskSocket {
         umem: &UmemPool,
         mode: Option<&str>,
     ) -> io::Result<Self> {
+        Self::bind_inner(
+            ifname,
+            queue_id,
+            umem,
+            mode,
+            UMEM_RING_SIZE,
+            &mut |_| Ok(()),
+        )
+    }
+
+    /// Bind with all four rings of `ring_size` entries, calling `before_bind` with the socket
+    /// fd once the rings are sized and before `bind(2)`: the kernel only lets the rings be
+    /// mapped (`mmap` on the socket) before the socket is bound (#531).
+    pub(crate) fn bind_inner(
+        ifname: &str,
+        queue_id: u32,
+        umem: &UmemPool,
+        mode: Option<&str>,
+        ring_size: u32,
+        before_bind: &mut dyn FnMut(RawFd) -> io::Result<()>,
+    ) -> io::Result<Self> {
         fn step(what: &str) -> io::Error {
             let err = io::Error::last_os_error();
             io::Error::new(err.kind(), format!("{what}: {err}"))
@@ -1226,8 +1264,6 @@ impl XskSocket {
         if ret_umem != 0 {
             return Err(step("setsockopt(XDP_UMEM_REG)"));
         }
-
-        let ring_size: u32 = UMEM_RING_SIZE;
 
         // 2. Configure Fill Ring
         // SAFETY: `fd` is an open AF_XDP socket. `ring_size` is a valid stack-local u32.
@@ -1322,6 +1358,8 @@ impl XskSocket {
         sxdp.sxdp_ifindex = ifindex;
         sxdp.sxdp_queue_id = queue_id;
         sxdp.sxdp_shared_umem_fd = 0;
+
+        before_bind(fd)?;
 
         // 7. Attempt bind with XDP_ZERO_COPY
         if try_zero_copy {

@@ -188,47 +188,190 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use yip_io::af_xdp::{
-    FillRing, UmemPool, UmemPoolConfig, UmemSlab, XskBindMode, XskDesc, XskSocket, UMEM_RING_SIZE,
+    open_xdp_data_path, NextHopEvent, XdpCounters, XdpDataPath, XdpPath, XskBindMode,
+    XskQueueConfig,
 };
 
-/// Binds, then closes, a copy-mode AF_XDP socket on queue 0 of `ifname`, to
-/// tell the operator whether AF_XDP is available there (#529). Copy mode only:
-/// a zero-copy bind makes some NIC drivers reconfigure the queue, which would
-/// disturb traffic for a probe. Nothing is attached, so no traffic moves.
-fn probe_xsk_bind(ifname: &str) -> io::Result<XskBindMode> {
-    let umem = UmemPool::with_config(UmemPoolConfig {
-        num_chunks: 64,
-        chunk_size: 4096,
-        pre_fault: false,
-        lock_memory: false,
-    })?;
-    XskSocket::try_bind_with_mode(ifname, 0, &umem, Some("generic")).map(|s| s.mode())
+/// What the AF_XDP data path came up with, for the startup line and
+/// `yipctl xdp status` (#531).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct XdpSummary {
+    ifname: String,
+    configured_mode: crate::control::XdpMode,
+    bound_mode: XskBindMode,
+    attached_mode: &'static str,
+    queues: u32,
+    /// RX queues owned by each shard.
+    shard_queues: Vec<Vec<u32>>,
+    chunk_size: usize,
+    chunks_per_queue: usize,
 }
 
-/// The startup line for `driver=xdp`: which interface, what the AF_XDP probe
-/// found, and that tunnel traffic uses the kernel UDP socket (#529).
+/// The startup line for `driver=xdp`: the interface, and either what was
+/// bound and attached, or why AF_XDP is not in use and the tunnel runs on the
+/// kernel UDP socket (#529, #531).
 fn xdp_startup_note(
     ifname: Option<&str>,
     mode: Option<&str>,
-    probe: Option<io::Result<XskBindMode>>,
+    outcome: Option<Result<&XdpSummary, &io::Error>>,
 ) -> String {
     let mode = mode.unwrap_or("auto");
-    let probe = match (ifname, probe) {
+    let failure = match (ifname, outcome) {
         (None, _) | (Some(_), None) => {
             "no xdp_ifname set and no default-route interface found".to_string()
         }
-        (Some(ifname), Some(Ok(bound))) => {
-            format!("an AF_XDP socket binds on {ifname} queue 0 ({bound} mode)")
+        (Some(_), Some(Ok(s))) => {
+            let shards = s
+                .shard_queues
+                .iter()
+                .enumerate()
+                .map(|(i, q)| match q.as_slice() {
+                    [] => format!("shard {i}: none (kernel socket only)"),
+                    q => format!(
+                        "shard {i}: {}",
+                        q.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+                    ),
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            return format!(
+                "yipd: driver=xdp (xdp_mode={mode}): AF_XDP data path on {}: {} RX queue{}, \
+                 sockets bound in {} mode, XDP program attached in {} mode; queues by shard: {shards}",
+                s.ifname,
+                s.queues,
+                if s.queues == 1 { "" } else { "s" },
+                s.bound_mode,
+                s.attached_mode,
+            );
         }
-        (Some(ifname), Some(Err(e))) => {
-            format!("AF_XDP bind on {ifname} queue 0 failed: {e}")
-        }
+        (Some(ifname), Some(Err(e))) => format!("AF_XDP setup on {ifname} failed: {e}"),
     };
     format!(
-        "yipd: warning: driver=xdp (xdp_mode={mode}): {probe}; the AF_XDP ring data path \
-         is not implemented, so no XDP program is attached and tunnel traffic uses the \
-         kernel UDP socket"
+        "yipd: warning: driver=xdp (xdp_mode={mode}): {failure}; no XDP program is attached \
+         and tunnel traffic uses the kernel UDP socket"
     )
+}
+
+/// How a next-hop change is logged.
+fn next_hop_note(ifname: &str, ev: &NextHopEvent) -> String {
+    match ev {
+        NextHopEvent::Resolved { dst, via, mac, src } => {
+            let mac = mac
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(":");
+            let via = via.map_or_else(|| "on-link".to_string(), |g| format!("via {g}"));
+            format!("yipd: driver=xdp: frames to {dst} go to {mac} ({via}) on {ifname}, from {src}")
+        }
+        NextHopEvent::Unresolved { dst, reason } => format!(
+            "yipd: driver=xdp: {dst} is not reachable through AF_XDP yet ({reason}); \
+             using the kernel UDP socket for it"
+        ),
+    }
+}
+
+/// Send `tx` on the AF_XDP path when the shard has one, else on `fd`.
+#[inline]
+fn send_udp(
+    xdp: &mut Option<XdpPath>,
+    fd: RawFd,
+    tx: &mut Vec<yip_io::poll::EgressDatagram>,
+    gso: &mut yip_io::poll::GsoScratch,
+) -> io::Result<()> {
+    match xdp {
+        Some(p) => p.send(tx, fd, gso),
+        None => yip_io::poll::flush_tx(fd, tx, gso),
+    }
+}
+
+/// Copy the AF_XDP counters into `yipctl xdp status`'s state.
+fn publish_xdp_state(
+    state: &mut crate::control::XdpState,
+    summary: &XdpSummary,
+    counters: &XdpCounters,
+) {
+    let k = counters.kernel_totals();
+    state.configured_mode = summary.configured_mode;
+    state.interface = Some(summary.ifname.clone());
+    state.bound_mode = summary.bound_mode.to_string();
+    state.attached_mode = summary.attached_mode.to_string();
+    state.zero_copy_supported = summary.bound_mode == XskBindMode::ZeroCopy;
+    state.queues_count = summary.queues as usize;
+    state.umem_slabs = summary.queues as usize;
+    state.umem_chunk_size = summary.chunk_size;
+    state.umem_total_chunks = summary.chunks_per_queue * summary.queues as usize;
+    state.fill_ring_drops = k.rx_fill_ring_empty_descs;
+    state.rx_ring_drops = k.rx_ring_full + k.rx_dropped;
+    state.tx_ring_drops = k.tx_invalid_descs + counters.tx_ring_full.load(Ordering::Relaxed);
+    state.completion_ring_drops = k.rx_invalid_descs;
+    state.rx_packets = counters.rx_packets.load(Ordering::Relaxed);
+    state.tx_packets = counters.tx_packets.load(Ordering::Relaxed);
+    state.rx_bytes = counters.rx_bytes.load(Ordering::Relaxed);
+    state.tx_bytes = counters.tx_bytes.load(Ordering::Relaxed);
+}
+
+/// One line of AF_XDP counters (`YIP_XDP_DEBUG=1` prints it every 10 s).
+fn xdp_counters_note(c: &XdpCounters) -> String {
+    let k = c.kernel_totals();
+    format!(
+        "yipd: driver=xdp: AF_XDP rx {} tx {} datagrams; kernel socket rx {} tx {}; \
+         malformed {}; tx ring full {}; kernel drops: rx {} rx_ring_full {} fill_empty {} \
+         invalid rx {} tx {}",
+        c.rx_packets.load(Ordering::Relaxed),
+        c.tx_packets.load(Ordering::Relaxed),
+        c.rx_kernel.load(Ordering::Relaxed),
+        c.tx_kernel.load(Ordering::Relaxed),
+        c.rx_malformed.load(Ordering::Relaxed),
+        c.tx_ring_full.load(Ordering::Relaxed),
+        k.rx_dropped,
+        k.rx_ring_full,
+        k.rx_fill_ring_empty_descs,
+        k.rx_invalid_descs,
+        k.tx_invalid_descs,
+    )
+}
+
+/// Bring up the AF_XDP data path for `driver=xdp`, or say why not.
+fn setup_xdp(config: &Config, num_shards: usize) -> Option<(XdpDataPath, XdpSummary)> {
+    let ifname = config
+        .xdp_ifname
+        .clone()
+        .or_else(|| std::env::var("YIP_XDP_IFNAME").ok())
+        .or_else(yip_io::find_default_gateway_interface);
+    let mode = config.xdp_mode.as_deref();
+    let Some(ifname) = ifname else {
+        eprintln!("{}", xdp_startup_note(None, mode, None));
+        return None;
+    };
+    let configured_mode = mode
+        .and_then(|m| m.parse::<crate::control::XdpMode>().ok())
+        .unwrap_or(crate::control::XdpMode::Auto);
+    let flags = configured_mode.to_flags();
+    let cfg = XskQueueConfig::default();
+    match open_xdp_data_path(&ifname, num_shards, mode, flags, config.listen, cfg) {
+        Ok(dp) => {
+            let summary = XdpSummary {
+                ifname: ifname.clone(),
+                configured_mode,
+                bound_mode: dp.bound_mode,
+                attached_mode: yip_io::bpf::xdp_mode_name(dp.filter.attached_flags()),
+                queues: dp.queues,
+                shard_queues: dp.paths.iter().map(XdpPath::queue_ids).collect(),
+                chunk_size: cfg.chunk_size,
+                chunks_per_queue: cfg.ring_size as usize * 2,
+            };
+            eprintln!(
+                "{}",
+                xdp_startup_note(Some(&ifname), mode, Some(Ok(&summary)))
+            );
+            Some((dp, summary))
+        }
+        Err(e) => {
+            eprintln!("{}", xdp_startup_note(Some(&ifname), mode, Some(Err(&e))));
+            None
+        }
+    }
 }
 
 use crate::config::Config;
@@ -611,7 +754,7 @@ fn handle_dispatch_out(
     tun_fd: RawFd,
     vnet_hdr: bool,
     coalescer: &mut yip_io::tun_offload::Coalescer,
-    udp_fd: RawFd,
+    (udp_fd, xdp): (RawFd, &mut Option<XdpPath>),
     gso: &mut yip_io::poll::GsoScratch,
     udp_scratch: &mut Vec<yip_io::poll::EgressDatagram>,
 ) {
@@ -624,7 +767,7 @@ fn handle_dispatch_out(
             if !dgs.is_empty() {
                 udp_scratch.clear();
                 udp_scratch.extend_from_slice(dgs);
-                let _ = yip_io::poll::flush_tx(udp_fd, udp_scratch, gso);
+                let _ = send_udp(xdp, udp_fd, udp_scratch, gso);
             }
         }
         yip_io::poll::DispatchOut::Both(inner, dgs) => {
@@ -632,7 +775,7 @@ fn handle_dispatch_out(
             if !dgs.is_empty() {
                 udp_scratch.clear();
                 udp_scratch.extend_from_slice(dgs);
-                let _ = yip_io::poll::flush_tx(udp_fd, udp_scratch, gso);
+                let _ = send_udp(xdp, udp_fd, udp_scratch, gso);
             }
         }
         yip_io::poll::DispatchOut::TunBatch(batch) => {
@@ -647,7 +790,7 @@ fn handle_dispatch_out(
             if !dgs.is_empty() {
                 udp_scratch.clear();
                 udp_scratch.extend_from_slice(dgs);
-                let _ = yip_io::poll::flush_tx(udp_fd, udp_scratch, gso);
+                let _ = send_udp(xdp, udp_fd, udp_scratch, gso);
             }
         }
     }
@@ -924,26 +1067,25 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
         }
     }
 
-    // AF_XDP (#529). The shard loop has no AF_XDP ring data path yet: the
-    // XSK rings are never mapped, so an attached redirect program sent every
-    // datagram for the listen port to a socket nobody read, and replies went
-    // to the XSK fd, which sends nothing. The tunnel never came up, on any
-    // NIC. Until the ring data path exists, `driver=xdp` runs on the kernel
-    // UDP socket, and says so at startup.
+    // AF_XDP (#531): one socket per RX queue of the interface, queue q to
+    // shard q % N, and a redirect program that passes anything it does not
+    // take (another port, a fragment, an oversized frame, a queue without a
+    // socket) to the kernel stack. Every shard keeps reading its kernel UDP
+    // socket too. If any of that fails, `driver=xdp` runs on the kernel socket
+    // and says why (#529).
+    let mut xdp_paths: Vec<Option<XdpPath>> = (0..num_shards).map(|_| None).collect();
+    let mut xdp_summary: Option<XdpSummary> = None;
+    // Held until every shard has stopped: dropping it detaches the program.
+    let mut _xdp_filter = None;
     if config.xdp {
-        let xsk_ifname = config
-            .xdp_ifname
-            .clone()
-            .or_else(|| std::env::var("YIP_XDP_IFNAME").ok())
-            .or_else(yip_io::find_default_gateway_interface);
-        let probe = xsk_ifname.as_deref().map(probe_xsk_bind);
-        eprintln!(
-            "{}",
-            xdp_startup_note(xsk_ifname.as_deref(), config.xdp_mode.as_deref(), probe)
-        );
+        if let Some((dp, summary)) = setup_xdp(&config, num_shards) {
+            for (slot, path) in xdp_paths.iter_mut().zip(dp.paths) {
+                *slot = Some(path);
+            }
+            _xdp_filter = Some(dp.filter);
+            xdp_summary = Some(summary);
+        }
     }
-    let mut slabs: Option<Vec<UmemSlab>> = None;
-    let mut xsk_sockets: Vec<XskSocket> = (0..num_shards).map(|_| XskSocket::fallback()).collect();
 
     let mut handles = Vec::with_capacity(num_shards);
 
@@ -955,14 +1097,8 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
         let peers = all_peers.clone();
         let cfg = config.clone();
         let relay_addrs = relay_addrs.clone();
-        let mut xsk_sock = xsk_sockets.remove(0);
-        let mut slab = slabs.as_mut().and_then(|s| {
-            if !s.is_empty() {
-                Some(s.remove(0))
-            } else {
-                None
-            }
-        });
+        let mut xdp_path = xdp_paths[shard_id].take();
+        let xdp_summary = xdp_summary.clone();
 
         let handle = std::thread::Builder::new()
             .name(format!("yipd-shard-{shard_id}"))
@@ -985,7 +1121,10 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 manager.set_bound_listen_addr(cfg.listen);
                 if shard_id == 0 {
                     let control_handle = if let Some(ref path) = cfg.control_socket {
-                        Some(crate::control::ControlHandle::bind_configured(path, &cfg.control_roles)?)
+                        Some(crate::control::ControlHandle::bind_configured(
+                            path,
+                            &cfg.control_roles,
+                        )?)
                     } else {
                         None
                     };
@@ -999,21 +1138,31 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 manager.set_data_symbol_size(derived_symbol_size);
                 let tun_fd = tun_dev.as_raw_fd();
 
-                let mut fill_ring = FillRing::new(UMEM_RING_SIZE);
-                if let Some(ref mut s) = slab {
-                    s.populate_fill_ring(&mut fill_ring, UMEM_RING_SIZE as usize);
-                }
-
-                let sock_fd =
-                    if xsk_sock.mode() != XskBindMode::FallbackRecvmmsg && xsk_sock.fd() >= 0 {
-                        xsk_sock.fd()
-                    } else {
-                        sock.as_raw_fd()
-                    };
+                let sock_fd = sock.as_raw_fd();
                 let poller = yip_io::epoll::Epoll::new(sock_fd, tun_fd)?;
+                let xdp_counters = xdp_path
+                    .as_ref()
+                    .map(|p| std::sync::Arc::clone(p.counters()));
+                if let Some(p) = &xdp_path {
+                    for fd in p.fds() {
+                        poller.add(fd, fd as u64)?;
+                    }
+                }
+                let xdp_ifname = xdp_summary
+                    .as_ref()
+                    .map(|s| s.ifname.clone())
+                    .unwrap_or_default();
+                let xdp_debug = std::env::var_os("YIP_XDP_DEBUG").is_some();
+                let mut xdp_last_stats = std::time::Instant::now();
+                let mut xdp_last_debug = std::time::Instant::now();
+                if let (0, Some(summary), Some(c)) = (shard_id, &xdp_summary, &xdp_counters) {
+                    publish_xdp_state(&mut manager.xdp_state, summary, c);
+                }
                 let vnet_len = tun_dev.vnet_hdr_len().unwrap_or(0);
                 let is_tap = cfg.device_kind == crate::mode::TunnelMode::L2Tap;
-                let egress_pool: Vec<std::net::UdpSocket> = if std::env::var_os("YIP_EGRESS_POOL").is_some() {
+                let egress_pool: Vec<std::net::UdpSocket> = if std::env::var_os("YIP_EGRESS_POOL")
+                    .is_some()
+                {
                     let egress_bind = if cfg.listen.is_ipv6() {
                         std::net::SocketAddr::from(([0u8; 16], 0))
                     } else {
@@ -1029,9 +1178,10 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 };
                 let mut coalescer = yip_io::tun_offload::Coalescer::new(tun_dev.has_uso());
                 let mut coalesced_timer = CoalescedTimer::new();
-                let (min_spin_us, max_spin_us) = if let Some(fixed) = std::env::var("YIP_BUSY_POLL_US")
-                    .ok()
-                    .and_then(|s| s.parse::<u64>().ok())
+                let (min_spin_us, max_spin_us) = if let Some(fixed) =
+                    std::env::var("YIP_BUSY_POLL_US")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
                 {
                     (fixed, fixed)
                 } else {
@@ -1051,7 +1201,8 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 let mut rx_buffers =
                     Box::new([[0u8; yip_io::MAX_WIRE_DATAGRAM]; yip_io::batch::BATCH_SIZE_64]);
                 let mut rx_datagrams = Box::new(
-                    [const { yip_io::batch::ReceivedDatagram::empty() }; yip_io::batch::BATCH_SIZE_64],
+                    [const { yip_io::batch::ReceivedDatagram::empty() };
+                        yip_io::batch::BATCH_SIZE_64],
                 );
                 let tun_buf_len = if vnet_len > 0 {
                     vnet_len + 65536
@@ -1076,8 +1227,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                         break;
                     }
 
-                    let is_busy_polling =
-                        auto_poller.should_busy_poll(std::time::Instant::now());
+                    let is_busy_polling = auto_poller.should_busy_poll(std::time::Instant::now());
                     let ready = if is_busy_polling {
                         std::hint::spin_loop();
                         poller.wait(0)?
@@ -1102,131 +1252,89 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     drained_jitter.clear();
                     manager.drain_scheduled_egress(cached_now_ms, &mut drained_jitter);
                     if !drained_jitter.is_empty() {
-                        let _ = yip_io::poll::flush_tx(sock_fd, &mut drained_jitter, &mut gso);
+                        let _ = send_udp(&mut xdp_path, sock_fd, &mut drained_jitter, &mut gso);
                     }
 
-                    let xsk_rx_ready = xsk_sock.mode() != XskBindMode::FallbackRecvmmsg
-                        && !xsk_sock.rx_ring().is_empty();
+                    let xsk_rx_ready =
+                        ready.other || xdp_path.as_mut().is_some_and(XdpPath::rx_ready);
                     let ready_none = !ready.udp && !ready.tun && !xsk_rx_ready;
                     let mut packets_this_iter: u64 = 0;
 
-                    // 1. Drain local UDP socket / AF_XDP RX ring via on_udp
+                    // 1. Drain the AF_XDP RX rings and the kernel UDP socket
+                    // (which still gets whatever the redirect passes) via on_udp
                     if ready.udp || xsk_rx_ready {
-                        if xsk_sock.mode() == XskBindMode::FallbackRecvmmsg {
-                            for _ in 0..MAX_UDP_BATCHES {
-                                match batch_sock.recvmmsg_batch(&mut rx_buffers, &mut rx_datagrams) {
-                                    Ok(0) => break,
-                                    Ok(count) => {
-                                        packets_this_iter =
-                                            packets_this_iter.wrapping_add(count as u64);
-                                        for i in 0..count {
-                                            let dg = &rx_datagrams[i];
-                                            let payload = &rx_buffers[i][..dg.len];
-
-                                            if should_forward_to_shard0(
-                                                shard_id, &manager, dg.src, payload,
-                                            ) {
-                                                if let Some(Some(ref tx)) = tx_channels.first() {
-                                                    push_spsc(
-                                                        tx,
-                                                        ShardMsg::PeerDatagram(
-                                                            payload.to_vec(),
-                                                            dg.src,
-                                                        ),
-                                                    );
-                                                }
-                                                continue;
-                                            }
-
-
-                                            let out =
-                                                manager.on_udp(dg.src, payload, cached_now_ms);
-                                            handle_dispatch_out(
-                                                out,
-                                                tun_fd,
-                                                vnet_len > 0,
-                                                &mut coalescer,
-                                                sock_fd,
-                                                &mut gso,
-                                                &mut udp_scratch,
-                                            );
-                                            if shard_id == 0 {
-                                                for epoch in manager.drain_new_epochs() {
-                                                    for k in 1..num_shards {
-                                                        if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                                            push_spsc(tx, ShardMsg::SessionEpoch(epoch.clone()));
-                                                        }
-                                                    }
-                                                }
-                                            }
+                        let mut xsk_open = xsk_rx_ready;
+                        let mut kernel_open = ready.udp;
+                        for _ in 0..MAX_UDP_BATCHES {
+                            let mut count = 0;
+                            if xsk_open {
+                                if let Some(p) = xdp_path.as_mut() {
+                                    count = p.recv_into(&mut rx_buffers[..], &mut rx_datagrams[..]);
+                                }
+                                xsk_open = count > 0;
+                            }
+                            if count == 0 && kernel_open {
+                                match batch_sock.recvmmsg_batch(&mut rx_buffers, &mut rx_datagrams)
+                                {
+                                    Ok(0) => kernel_open = false,
+                                    Ok(n) => {
+                                        count = n;
+                                        if let Some(c) = &xdp_counters {
+                                            c.rx_kernel.fetch_add(n as u64, Ordering::Relaxed);
                                         }
                                     }
-                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                        kernel_open = false;
+                                    }
                                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                                     Err(e) => return Err(e),
                                 }
                             }
-                            if vnet_len > 0 {
-                                if let Some(frame) = coalescer.flush() {
-                                    let _ = yip_io::epoll::write_fd(tun_fd, frame);
-                                }
+                            if count == 0 {
+                                break;
                             }
-                        } else if let Some(ref mut s) = slab {
-                            let mut descs = [XskDesc::default(); 32];
-                            for _ in 0..MAX_UDP_BATCHES {
-                                let count = xsk_sock.rx_ring_mut().consume_batch(&mut descs);
-                                if count == 0 {
-                                    break;
+                            packets_this_iter = packets_this_iter.wrapping_add(count as u64);
+                            for i in 0..count {
+                                let dg = &rx_datagrams[i];
+                                let payload = &rx_buffers[i][..dg.len];
+
+                                if should_forward_to_shard0(shard_id, &manager, dg.src, payload) {
+                                    if let Some(Some(ref tx)) = tx_channels.first() {
+                                        push_spsc(
+                                            tx,
+                                            ShardMsg::PeerDatagram(payload.to_vec(), dg.src),
+                                        );
+                                    }
+                                    continue;
                                 }
-                                packets_this_iter =
-                                    packets_this_iter.wrapping_add(count as u64);
-                                for desc in &descs[..count] {
-                                    if (desc.len as usize) <= s.chunk_size() {
-                                        let payload =
-                                            s.chunk_slice(desc.addr, desc.len as usize);
-                                        if should_forward_to_shard0(
-                                            shard_id, &manager, cfg.listen, payload,
-                                        ) {
-                                            if let Some(Some(ref tx)) = tx_channels.first() {
+
+                                let out = manager.on_udp(dg.src, payload, cached_now_ms);
+                                handle_dispatch_out(
+                                    out,
+                                    tun_fd,
+                                    vnet_len > 0,
+                                    &mut coalescer,
+                                    (sock_fd, &mut xdp_path),
+                                    &mut gso,
+                                    &mut udp_scratch,
+                                );
+                                if shard_id == 0 {
+                                    for epoch in manager.drain_new_epochs() {
+                                        for k in 1..num_shards {
+                                            if let Some(Some(ref tx)) = tx_channels.get(k) {
                                                 push_spsc(
                                                     tx,
-                                                    ShardMsg::PeerDatagram(
-                                                        payload.to_vec(),
-                                                        cfg.listen,
-                                                    ),
+                                                    ShardMsg::SessionEpoch(epoch.clone()),
                                                 );
-                                            }
-                                        } else {
-                                            let out = manager.on_udp(cfg.listen, payload, cached_now_ms);
-                                            handle_dispatch_out(
-                                                out,
-                                                tun_fd,
-                                                vnet_len > 0,
-                                                &mut coalescer,
-                                                sock_fd,
-                                                &mut gso,
-                                                &mut udp_scratch,
-                                            );
-                                            if shard_id == 0 {
-                                                for epoch in manager.drain_new_epochs() {
-                                                    for k in 1..num_shards {
-                                                        if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                                            push_spsc(tx, ShardMsg::SessionEpoch(epoch.clone()));
-                                                        }
-                                                    }
-                                                }
                                             }
                                         }
                                     }
-                                    if !fill_ring.produce(desc.addr) {
-                                        s.free_chunk(desc.addr);
-                                    }
                                 }
                             }
-                            if vnet_len > 0 {
-                                if let Some(frame) = coalescer.flush() {
-                                    let _ = yip_io::epoll::write_fd(tun_fd, frame);
-                                }
+                        }
+                        if vnet_len > 0 {
+                            if let Some(frame) = coalescer.flush() {
+                                let _ = yip_io::epoll::write_fd(tun_fd, frame);
                             }
                         }
                     }
@@ -1242,7 +1350,8 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                 yip_io::spsc::SpscProducer<OutboundPacket, 8192>,
                             >],
                              egress_buf: &mut Vec<yip_io::poll::EgressDatagram>,
-                             gso_scratch: &mut yip_io::poll::GsoScratch| {
+                             gso_scratch: &mut yip_io::poll::GsoScratch,
+                             xdp: &mut Option<XdpPath>| {
                                 if !mgr.is_tun_target_established(pkt) {
                                     if shard_id == 0 {
                                         let egress = mgr.on_tun(pkt, cached_now_ms);
@@ -1260,12 +1369,15 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                         } else {
                                             sock_fd
                                         };
-                                        let _ = yip_io::poll::flush_tx(send_fd, egress_buf, gso_scratch);
+                                        let _ = send_udp(xdp, send_fd, egress_buf, gso_scratch);
                                         mgr.recycle(&mut gso_scratch.recycle);
                                         for epoch in mgr.drain_new_epochs() {
                                             for k in 1..num_shards {
                                                 if let Some(Some(ref tx)) = tx_chans.get(k) {
-                                                    push_spsc(tx, ShardMsg::SessionEpoch(epoch.clone()));
+                                                    push_spsc(
+                                                        tx,
+                                                        ShardMsg::SessionEpoch(epoch.clone()),
+                                                    );
                                                 }
                                             }
                                         }
@@ -1289,7 +1401,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     } else {
                                         sock_fd
                                     };
-                                    let _ = yip_io::poll::flush_tx(send_fd, egress_buf, gso_scratch);
+                                    let _ = send_udp(xdp, send_fd, egress_buf, gso_scratch);
                                     mgr.recycle(&mut gso_scratch.recycle);
                                 }
                             };
@@ -1316,12 +1428,12 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                         &tx_channels,
                                                         &mut egress_batch,
                                                         &mut gso,
+                                                        &mut xdp_path,
                                                     );
                                                 });
                                             }
                                         } else {
-                                            packets_this_iter =
-                                                packets_this_iter.wrapping_add(1);
+                                            packets_this_iter = packets_this_iter.wrapping_add(1);
                                             ack_compressor.push(&tun_buf[vnet_len..n], |p| {
                                                 dispatch_pkt(
                                                     p,
@@ -1329,6 +1441,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                     &tx_channels,
                                                     &mut egress_batch,
                                                     &mut gso,
+                                                    &mut xdp_path,
                                                 );
                                             });
                                         }
@@ -1350,6 +1463,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                 &tx_channels,
                                 &mut egress_batch,
                                 &mut gso,
+                                &mut xdp_path,
                             );
                         });
                         manager.finish_tun(cached_now_ms, &mut egress_batch);
@@ -1366,7 +1480,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                             } else {
                                 sock_fd
                             };
-                            let _ = yip_io::poll::flush_tx(send_fd, &mut egress_batch, &mut gso);
+                            let _ = send_udp(&mut xdp_path, send_fd, &mut egress_batch, &mut gso);
                             manager.recycle(&mut gso.recycle);
                         }
                     }
@@ -1390,44 +1504,67 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                 let egress = manager.on_tun(pkt, cached_now_ms);
                                                 egress_batch.clear();
                                                 egress_batch.extend_from_slice(egress);
-                                                let send_fd = if let Some(first_dg) = egress_batch.first() {
-                                                    select_egress_socket(
-                                                        &sock,
-                                                        &egress_pool,
-                                                        pkt,
-                                                        is_tap,
-                                                        first_dg,
-                                                    )
-                                                    .as_raw_fd()
-                                                } else {
-                                                    sock_fd
-                                                };
-                                                let _ = yip_io::poll::flush_tx(send_fd, &mut egress_batch, &mut gso);
+                                                let send_fd =
+                                                    if let Some(first_dg) = egress_batch.first() {
+                                                        select_egress_socket(
+                                                            &sock,
+                                                            &egress_pool,
+                                                            pkt,
+                                                            is_tap,
+                                                            first_dg,
+                                                        )
+                                                        .as_raw_fd()
+                                                    } else {
+                                                        sock_fd
+                                                    };
+                                                let _ = send_udp(
+                                                    &mut xdp_path,
+                                                    send_fd,
+                                                    &mut egress_batch,
+                                                    &mut gso,
+                                                );
                                                 manager.recycle(&mut gso.recycle);
                                                 for epoch in manager.drain_new_epochs() {
                                                     for k in 1..num_shards {
-                                                        if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                                            push_spsc(tx, ShardMsg::SessionEpoch(epoch.clone()));
+                                                        if let Some(Some(ref tx)) =
+                                                            tx_channels.get(k)
+                                                        {
+                                                            push_spsc(
+                                                                tx,
+                                                                ShardMsg::SessionEpoch(
+                                                                    epoch.clone(),
+                                                                ),
+                                                            );
                                                         }
                                                     }
                                                 }
                                             }
                                         } else {
-                                            manager.on_tun_into(pkt, cached_now_ms, &mut egress_batch);
+                                            manager.on_tun_into(
+                                                pkt,
+                                                cached_now_ms,
+                                                &mut egress_batch,
+                                            );
                                             if egress_batch.len() >= yip_io::batch::BATCH_SIZE {
-                                                let send_fd = if let Some(first_dg) = egress_batch.first() {
-                                                    select_egress_socket(
-                                                        &sock,
-                                                        &egress_pool,
-                                                        pkt,
-                                                        is_tap,
-                                                        first_dg,
-                                                    )
-                                                    .as_raw_fd()
-                                                } else {
-                                                    sock_fd
-                                                };
-                                                let _ = yip_io::poll::flush_tx(send_fd, &mut egress_batch, &mut gso);
+                                                let send_fd =
+                                                    if let Some(first_dg) = egress_batch.first() {
+                                                        select_egress_socket(
+                                                            &sock,
+                                                            &egress_pool,
+                                                            pkt,
+                                                            is_tap,
+                                                            first_dg,
+                                                        )
+                                                        .as_raw_fd()
+                                                    } else {
+                                                        sock_fd
+                                                    };
+                                                let _ = send_udp(
+                                                    &mut xdp_path,
+                                                    send_fd,
+                                                    &mut egress_batch,
+                                                    &mut gso,
+                                                );
                                                 manager.recycle(&mut gso.recycle);
                                             }
                                         }
@@ -1435,7 +1572,10 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             for epoch in manager.drain_new_epochs() {
                                                 for k in 1..num_shards {
                                                     if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                                        push_spsc(tx, ShardMsg::SessionEpoch(epoch.clone()));
+                                                        push_spsc(
+                                                            tx,
+                                                            ShardMsg::SessionEpoch(epoch.clone()),
+                                                        );
                                                     }
                                                 }
                                             }
@@ -1448,10 +1588,18 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                         manager.follow_roam(peer_pk, *addr);
                                     }
                                     ShardMsg::EpochConfirmed { peer_pk, conn_tag } => {
-                                        manager.confirm_shard_epoch(peer_pk, *conn_tag, cached_now_ms);
+                                        manager.confirm_shard_epoch(
+                                            peer_pk,
+                                            *conn_tag,
+                                            cached_now_ms,
+                                        );
                                     }
                                     ShardMsg::ForceRekey { peer_pk, conn_tag } => {
-                                        manager.force_shard_rekey(peer_pk, *conn_tag, cached_now_ms);
+                                        manager.force_shard_rekey(
+                                            peer_pk,
+                                            *conn_tag,
+                                            cached_now_ms,
+                                        );
                                     }
                                     ShardMsg::PeerDatagram(bytes, src)
                                     | ShardMsg::HandshakeForward(bytes, src) => {
@@ -1461,7 +1609,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             tun_fd,
                                             vnet_len > 0,
                                             &mut coalescer,
-                                            sock_fd,
+                                            (sock_fd, &mut xdp_path),
                                             &mut gso,
                                             &mut udp_scratch,
                                         );
@@ -1469,7 +1617,10 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             for epoch in manager.drain_new_epochs() {
                                                 for k in 1..num_shards {
                                                     if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                                        push_spsc(tx, ShardMsg::SessionEpoch(epoch.clone()));
+                                                        push_spsc(
+                                                            tx,
+                                                            ShardMsg::SessionEpoch(epoch.clone()),
+                                                        );
                                                     }
                                                 }
                                             }
@@ -1482,7 +1633,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             tun_fd,
                                             vnet_len > 0,
                                             &mut coalescer,
-                                            sock_fd,
+                                            (sock_fd, &mut xdp_path),
                                             &mut gso,
                                             &mut udp_scratch,
                                         );
@@ -1490,7 +1641,10 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             for epoch in manager.drain_new_epochs() {
                                                 for k in 1..num_shards {
                                                     if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                                        push_spsc(tx, ShardMsg::SessionEpoch(epoch.clone()));
+                                                        push_spsc(
+                                                            tx,
+                                                            ShardMsg::SessionEpoch(epoch.clone()),
+                                                        );
                                                     }
                                                 }
                                             }
@@ -1533,7 +1687,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                             } else {
                                 sock_fd
                             };
-                            let _ = yip_io::poll::flush_tx(send_fd, &mut egress_batch, &mut gso);
+                            let _ = send_udp(&mut xdp_path, send_fd, &mut egress_batch, &mut gso);
                             manager.recycle(&mut gso.recycle);
                         }
                         if vnet_len > 0 {
@@ -1559,15 +1713,43 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                         || coalesced_timer.should_check_time(packets_this_iter)
                     {
                         let now = std::time::Instant::now();
-                        cached_now_ms =
-                            u64::try_from(now.duration_since(start).as_millis()).unwrap_or(u64::MAX);
+                        cached_now_ms = u64::try_from(now.duration_since(start).as_millis())
+                            .unwrap_or(u64::MAX);
 
                         if coalesced_timer.should_tick(now, packets_this_iter) {
+                            if let Some(p) = xdp_path.as_mut() {
+                                for ev in p.drain_events() {
+                                    eprintln!("{}", next_hop_note(&xdp_ifname, &ev));
+                                }
+                                if now.duration_since(xdp_last_stats)
+                                    >= std::time::Duration::from_secs(1)
+                                {
+                                    xdp_last_stats = now;
+                                    p.publish_kernel_stats();
+                                    if let (0, Some(summary), Some(c)) =
+                                        (shard_id, &xdp_summary, &xdp_counters)
+                                    {
+                                        publish_xdp_state(&mut manager.xdp_state, summary, c);
+                                        if xdp_debug
+                                            && now.duration_since(xdp_last_debug)
+                                                >= std::time::Duration::from_secs(10)
+                                        {
+                                            xdp_last_debug = now;
+                                            eprintln!("{}", xdp_counters_note(c));
+                                        }
+                                    }
+                                }
+                            }
                             if let Some(egress) = manager.tick(cached_now_ms) {
                                 if !egress.is_empty() {
                                     egress_batch.clear();
                                     egress_batch.extend_from_slice(egress);
-                                    let _ = yip_io::poll::flush_tx(sock_fd, &mut egress_batch, &mut gso);
+                                    let _ = send_udp(
+                                        &mut xdp_path,
+                                        sock_fd,
+                                        &mut egress_batch,
+                                        &mut gso,
+                                    );
                                     manager.recycle(&mut gso.recycle);
                                 }
                             }
@@ -1632,43 +1814,73 @@ mod tests {
     use std::str::FromStr;
 
     #[test]
-    fn xdp_startup_note_says_traffic_uses_the_kernel_socket() {
-        // #529: every driver=xdp startup line names the interface outcome and
-        // that the tunnel runs on the kernel UDP socket.
-        let bound = xdp_startup_note(Some("ens5"), Some("generic"), Some(Ok(XskBindMode::Copy)));
-        assert!(
-            bound.starts_with("yipd: warning: driver=xdp (xdp_mode=generic): "),
-            "{bound}"
-        );
-        assert!(
-            bound.contains("binds on ens5 queue 0 (copy mode)"),
-            "{bound}"
+    fn xdp_startup_note_names_what_was_bound_or_why_not() {
+        // #531: a working data path names the interface, queues, bind and
+        // attach modes, and which shard reads which queue.
+        let summary = XdpSummary {
+            ifname: "ens5".to_string(),
+            configured_mode: crate::control::XdpMode::Generic,
+            bound_mode: XskBindMode::Copy,
+            attached_mode: "generic",
+            queues: 2,
+            shard_queues: vec![vec![0], vec![1], vec![]],
+            chunk_size: 4096,
+            chunks_per_queue: 4096,
+        };
+        let up = xdp_startup_note(Some("ens5"), Some("generic"), Some(Ok(&summary)));
+        assert_eq!(
+            up,
+            "yipd: driver=xdp (xdp_mode=generic): AF_XDP data path on ens5: 2 RX queues, \
+             sockets bound in copy mode, XDP program attached in generic mode; queues by \
+             shard: shard 0: 0; shard 1: 1; shard 2: none (kernel socket only)"
         );
 
-        let failed = xdp_startup_note(
-            Some("ens5"),
-            None,
-            Some(Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "socket(AF_XDP): denied",
-            ))),
+        // #529: when it cannot come up, the line says why and that the tunnel
+        // runs on the kernel UDP socket.
+        let err = io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "queue 0: socket(AF_XDP): denied",
         );
-        assert!(failed.contains("(xdp_mode=auto)"), "{failed}");
+        let failed = xdp_startup_note(Some("ens5"), None, Some(Err(&err)));
         assert!(
-            failed.contains("AF_XDP bind on ens5 queue 0 failed: socket(AF_XDP): denied"),
+            failed.starts_with("yipd: warning: driver=xdp (xdp_mode=auto): "),
+            "{failed}"
+        );
+        assert!(
+            failed.contains("AF_XDP setup on ens5 failed: queue 0: socket(AF_XDP): denied"),
             "{failed}"
         );
 
         let no_if = xdp_startup_note(None, Some("native"), None);
         assert!(no_if.contains("no xdp_ifname set"), "{no_if}");
 
-        for note in [&bound, &failed, &no_if] {
+        for note in [&failed, &no_if] {
             assert!(note.contains("no XDP program is attached"), "{note}");
             assert!(
                 note.ends_with("tunnel traffic uses the kernel UDP socket"),
                 "{note}"
             );
         }
+    }
+
+    #[test]
+    fn next_hop_notes_name_the_mac_and_the_way() {
+        let resolved = NextHopEvent::Resolved {
+            dst: "198.51.100.2".parse().unwrap(),
+            via: Some("10.51.1.1".parse().unwrap()),
+            mac: [0x02, 0, 0, 0, 0, 0x0a],
+            src: "10.51.1.2".parse().unwrap(),
+        };
+        assert_eq!(
+            next_hop_note("a0", &resolved),
+            "yipd: driver=xdp: frames to 198.51.100.2 go to 02:00:00:00:00:0a (via 10.51.1.1) \
+             on a0, from 10.51.1.2"
+        );
+        let pending = NextHopEvent::Unresolved {
+            dst: "198.51.100.2".parse().unwrap(),
+            reason: "no neighbour entry for next hop 10.51.1.1 yet".to_string(),
+        };
+        assert!(next_hop_note("a0", &pending).ends_with("using the kernel UDP socket for it"));
     }
 
     fn pseudo_key(seed: u64) -> [u8; 32] {

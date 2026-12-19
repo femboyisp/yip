@@ -564,9 +564,24 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 | `mtu` | Integer | `1400` | `576` to `65535` | Maximum Transmission Unit. Fixed raw-UDP wire overhead is guaranteed at **100 B (IPv6)** / **80 B (IPv4)** (`52 B` UDP payload; `+10 B` minimum with `obf_psk`), so the default `1400` fits 1500 B Ethernet over IPv6 with zero fragmentation. Use `1392` (IPv6) / `1412` (IPv4) on 1492 B PPPoE links, or up to `9000` on jumbo-frame LANs. |
 | `shards`<br/>*(Alias: `threads`)* | Integer / String | `auto` | `1` to `N`, or `auto` | Number of worker execution threads. `auto` selects `1` for single-peer configs (allowing `pipeline = auto`) and `min(CPUs, 8)` for multi-peer or `cert` mesh configs. Values > 1 allocate `IFF_MULTI_QUEUE` descriptors, pin workers to discrete cores, and force `crypto_workers = 0`. |
 | `shard_cpu_offset` | Integer | `0` | `0` to `N` | First CPU core for worker shards: shard `k` is pinned to core `(offset + k) % cores`. Give two daemons on one machine different offsets so their shards do not share cores. |
-| `driver` | String (Env) | `epoll` | `epoll`, `io_uring`, `af_xdp` | Datapath socket engine. Configured via runtime environment variables (`YIP_USE_URING=1`, `YIP_URING_BUSYPOLL=1`). |
+| `driver` | String | `epoll` | `epoll` (alias `poll`), `uring` (alias `io_uring`), `xdp` (alias `af_xdp`) | Datapath socket engine. `xdp` is opt-in and experimental: see [AF_XDP data path](#af_xdp-data-path-driverxdp) below. |
+| `xdp_ifname` | String | default-route interface | Interface name | Underlay interface for `driver=xdp`. |
+| `xdp_mode` | String | `auto` | `auto`, `native`, `generic`, `offload` | XDP attach mode for `driver=xdp`. `auto` tries native (driver) mode, then generic (SKB) mode. |
 | `pipeline` | String | `auto` | `off`, `on`, `auto` | Runs the raw-UDP data plane as a threaded pipeline: reader and writer threads for the UDP socket and the TUN device, and `pipeline_workers` worker threads offloading per-packet AEAD seal/open, FEC, and framing. `auto` enables the pipeline on raw-UDP, epoll, single-shard daemons without `obf_psk`, `cover_traffic_ms`, `traffic_defense`, `rendezvous`, `cert` mesh, `transport=quic`/`tls`, or `shards > 1`, and otherwise runs the usual loop. A CA-mesh node run with `--control` / `control_url=` but no `rendezvous=` also takes the usual loop, because the controller may assign it relays at any time (a mesh without `ca_public` never gets relays, so it keeps the pipeline). |
 | `pipeline_workers` | Integer | `auto` | `1` to `64`, or `auto` | Worker threads for `pipeline = on` / `auto`; `auto` is the CPU count minus 4, clamped to 1-4. Ignored unless the pipeline runs. |
+
+
+#### AF_XDP data path (`driver=xdp`)
+
+`driver=xdp` reads and writes tunnel datagrams through AF_XDP rings instead of the kernel UDP socket. It needs root (or `CAP_NET_ADMIN`, `CAP_NET_RAW`, `CAP_BPF` and `CAP_IPC_LOCK`). It always runs the sharded data plane.
+
+- **Queues.** It opens one AF_XDP socket per live RX queue of `xdp_ifname` (`ethtool -l`). Queue `q` is read by shard `q % shards`. A shard with no queue uses the kernel socket only. Give the interface at least as many queues as `shards`.
+- **Receive.** An XDP program redirects IPv4/IPv6 UDP datagrams for the listen port into the queue's socket. Fragments, frames too large for a UMEM chunk, and datagrams on a queue with no socket go to the kernel as usual (`XDP_PASS`).
+- **Send.** yipd builds the Ethernet, IP and UDP headers itself. The destination MAC is the route's next hop (the gateway when the peer is off-link), taken from the kernel's neighbour table. The source address is the listen address, or the route's preferred source. Until the next hop resolves, and for peers routed out of another interface, datagrams go out on the kernel socket, which also makes the kernel resolve the neighbour.
+- **Logs.** At startup yipd prints one line: the interface, the RX queue count, the bind mode (copy or zero-copy), the attach mode, and which shard reads which queue. Each resolved next hop gets its own line: `yipd: driver=xdp: frames to <peer> go to <mac> (via <gateway>) on <if>, from <src>`. If setup fails, it prints `yipd: warning: driver=xdp ...` with the reason, attaches no XDP program, and carries the tunnel on the kernel UDP socket.
+- **Counters.** `yipctl xdp status` shows datagrams carried by the rings (`rx_packets`, `tx_packets`) and the kernel's ring drop counters. With `YIP_XDP_DEBUG=1`, every 10 s yipd also prints the AF_XDP and kernel-socket counts.
+
+**Performance: `driver=xdp` is opt-in and currently slower than the kernel socket.** In copy mode (generic XDP, and any driver without zero-copy), each datagram is copied into UMEM on both send and receive. Send gets no UDP GSO batching. On veth it reaches roughly a third to a half of `driver=epoll` with one shard. Measure on your own NIC before using it.
 
 ---
 
