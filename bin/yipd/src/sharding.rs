@@ -252,6 +252,18 @@ fn xdp_startup_note(
     )
 }
 
+/// The startup line when an AF_XDP interface is named (`setting` is
+/// `xdp_ifname` or `YIP_XDP_IFNAME`) but AF_XDP itself is not switched on.
+/// Before #529 that alone attached the XDP redirect with `shards > 1`; now
+/// only `driver=xdp` uses AF_XDP, and this says so.
+fn xdp_ifname_ignored_note(setting: &str, ifname: &str) -> String {
+    format!(
+        "yipd: warning: {setting}={ifname} ignored: AF_XDP is used only with driver=xdp \
+         (or xdp=true, --xdp); no XDP program is attached and tunnel traffic uses the kernel \
+         UDP socket"
+    )
+}
+
 /// How a next-hop change is logged.
 fn next_hop_note(ifname: &str, ev: &NextHopEvent) -> String {
     match ev {
@@ -1119,6 +1131,10 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 );
             }
         }
+    } else if let Some(ifname) = config.xdp_ifname.as_deref() {
+        eprintln!("{}", xdp_ifname_ignored_note("xdp_ifname", ifname));
+    } else if let Ok(ifname) = std::env::var("YIP_XDP_IFNAME") {
+        eprintln!("{}", xdp_ifname_ignored_note("YIP_XDP_IFNAME", &ifname));
     }
 
     let mut handles = Vec::with_capacity(num_shards);
@@ -1903,7 +1919,18 @@ mod tests {
         let no_if = xdp_startup_note(None, Some("native"), None);
         assert!(no_if.contains("no xdp_ifname set"), "{no_if}");
 
-        for note in [&failed, &no_if] {
+        let ifname_only = xdp_ifname_ignored_note("xdp_ifname", "a0");
+        assert!(
+            ifname_only.starts_with("yipd: warning: xdp_ifname=a0 ignored: "),
+            "{ifname_only}"
+        );
+        let env_only = xdp_ifname_ignored_note("YIP_XDP_IFNAME", "eth1");
+        assert!(
+            env_only.starts_with("yipd: warning: YIP_XDP_IFNAME=eth1 ignored: "),
+            "{env_only}"
+        );
+
+        for note in [&failed, &no_if, &ifname_only, &env_only] {
             assert!(note.contains("no XDP program is attached"), "{note}");
             assert!(
                 note.ends_with("tunnel traffic uses the kernel UDP socket"),

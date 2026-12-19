@@ -629,19 +629,35 @@ e4b1029c...890123                      203.0.113.50:443       32ms     Establish
 
 ### Network & Driver Inspection (`ethtool` / `bpftool` / `ss`)
 
-#### AF_XDP & Driver Queue Telemetry
-When running high-performance AF_XDP zero-copy mode (`[driver] kind = "af_xdp"`), verify kernel queue counters and BPF attachment:
+#### AF_XDP (`driver=xdp`)
+`driver=xdp` (or `xdp=true`, `--xdp`) is opt-in and experimental (#531). At startup `yipd` prints one line. When the data path is up:
+
+```text
+yipd: driver=xdp (xdp_mode=<mode>): AF_XDP data path on <if>: <n> RX queues, sockets bound in <copy|zero-copy> mode, XDP program attached in <generic|native> mode; queues by shard: ...
+```
+
+Each resolved next hop gets a line `yipd: driver=xdp: frames to <peer> go to <mac> ...`. If setup fails, the line is `yipd: warning: driver=xdp (xdp_mode=<mode>): AF_XDP setup on <if> failed: <step>: <OS error>; no XDP program is attached and tunnel traffic uses the kernel UDP socket`. An `xdp_ifname=` or `YIP_XDP_IFNAME` setting without `driver=xdp` is ignored, with `yipd: warning: xdp_ifname=<if> ignored: ...`.
+
+Check what the rings carry and what fell back to the kernel socket:
 
 ```bash
-# Verify XDP BPF program attached to physical NIC
-ip link show dev eth0
+yipctl xdp status          # ring RX/TX, kernel ring counters, kernel-socket fallbacks, rejected frames
+YIP_XDP_DEBUG=1 yipd ...   # also prints AF_XDP vs kernel-socket counts every 10 s
+```
 
-# Inspect per-queue packet counters and dropped buffers
-ethtool -S eth0 | grep -E "rx_packets|tx_packets|xdp"
+`tcpdump` on the underlay interface does not show tunnel datagrams the AF_XDP path sends or receives; count them with `yipctl xdp status` instead.
 
-# Dump attached BPF maps and UMEM registration state
-sudo bpftool map list
-sudo bpftool net list
+While `yipd` runs, `ip -d link show dev <if>` shows its XDP program (`xdpgeneric` or `xdp`, `prog/xdp`). After `yipd` stops (including on SIGTERM or SIGINT) it must be gone:
+
+```bash
+# Shows no "xdp", "xdpgeneric" or "prog/xdp" line once yipd has stopped
+ip -d link show dev eth0
+```
+
+A program left behind comes from a `yipd` killed without detaching it (`SIGKILL`, an OOM kill), on a kernel where the program was attached over netlink rather than through a BPF link (an older `yipd`, before #529, also left one behind like this). It takes tunnel datagrams for the listen port that nothing reads. Remove it:
+
+```bash
+sudo ip link set dev eth0 xdp off   # or: xdpgeneric off
 ```
 
 #### Socket & Port Binding Verification

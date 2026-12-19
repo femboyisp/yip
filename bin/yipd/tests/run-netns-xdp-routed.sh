@@ -24,7 +24,7 @@
 #
 # - after the daemons stop (SIGTERM), no XDP program is left on A's link.
 #
-# Then (EXTRA, default "filter pmtu"):
+# Then (EXTRA, default "filter pmtu ifname"):
 # - filter: yipd with driver=xdp runs on the router R (xdp on ra). A UDP
 #   datagram from A to B's listen port crosses R and reaches B (transit
 #   traffic is not taken), with yipd on R bound to the wildcard and then to
@@ -36,6 +36,9 @@
 #   "fragmentation needed" leaves a cached path MTU exception on A (checked
 #   with `ip route get`), and A's AF_XDP path sends what exceeds it on the
 #   kernel socket, which fragments; B re-reads its lowered link MTU.
+# - ifname: driver=epoll with only xdp_ifname set, shards 2 (which attached
+#   the redirect before #529): the tunnel comes up, both daemons say
+#   xdp_ifname is ignored, and no XDP program is attached to a0 or b0.
 #
 # Optional: IPERF_SECS=<n> also runs iperf3 through the tunnel for each case
 # and prints the rate. DRIVERS adds kernel-socket runs on the same topology
@@ -52,8 +55,10 @@ YIPD="$(readlink -f "$YIPD")"
 SHARD_COUNTS="${SHARD_COUNTS:-1 2}"
 TOPOLOGIES="${TOPOLOGIES:-direct routed nat}"
 DRIVERS="${DRIVERS:-xdp}"
-EXTRA="${EXTRA-filter pmtu}"
+EXTRA="${EXTRA-filter pmtu ifname}"
 IPERF_SECS="${IPERF_SECS:-}"
+IPERF_ARGS="${IPERF_ARGS:-}"
+PERF_DIR="${PERF_DIR:-}"
 FLOOD=200
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -88,7 +93,8 @@ cleanup() {
     del_ns
     rm -rf "$TMP"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 fail() {
     echo "[FAIL] $*"
@@ -182,7 +188,7 @@ udp_reaches() {
 
 # xdp_left <ns> <if>: an XDP program is attached to the link.
 xdp_left() {
-    ip -n "$1" -d link show "$2" 2>/dev/null | grep -q "prog/xdp"
+    ip -n "$1" -d link show "$2" 2>/dev/null | grep -Eq "xdp|prog/xdp"
 }
 
 run_case() {
@@ -270,9 +276,21 @@ run_case() {
         ip netns exec $NS_B iperf3 -s -1 -B 10.52.0.2 >/dev/null 2>&1 &
         PID_I=$!
         sleep 0.5
-        local bps
-        bps="$(ip netns exec $NS_A iperf3 -c 10.52.0.2 -t "$IPERF_SECS" -J 2>/dev/null \
-            | awk -F'[:,]' '/"sum_received"/ { s = 1 } s && /"bits_per_second"/ { print $2; exit }')"
+        local bps pid_p=""
+        if [ -n "$PERF_DIR" ]; then
+            # Profile yipd-a for the middle of the run.
+            (sleep 1; perf record -F 999 -g -p "$PID_A" -o "$PERF_DIR/${tag// /_}.data" \
+                -- sleep $((IPERF_SECS > 3 ? IPERF_SECS - 2 : 1)) >/dev/null 2>&1) &
+            pid_p=$!
+        fi
+        # IPERF_ARGS, e.g. "-u -b 4G -l 1300", for a UDP run; the rate is
+        # what the receiver got.
+        # shellcheck disable=SC2086
+        bps="$(ip netns exec $NS_A iperf3 -c 10.52.0.2 -t "$IPERF_SECS" $IPERF_ARGS -J 2>/dev/null \
+            | python3 -c 'import json,sys
+e=json.load(sys.stdin)["end"]
+print((e.get("sum_received") or e.get("sum") or {}).get("bits_per_second",0))' 2>/dev/null)"
+        [ -z "$pid_p" ] || wait "$pid_p" 2>/dev/null || true
         wait "$PID_I" 2>/dev/null || true
         PID_I=""
         echo "      iperf3 $tag: $(awk -v b="${bps:-0}" 'BEGIN { printf "%.2f Gbit/s", b / 1e9 }')"
@@ -412,6 +430,60 @@ run_pmtu_case() {
         fail "$tag: large datagrams are lost after the path MTU dropped"
     fi
     grep "AF_XDP rx" "$TMP/a.log" | tail -n1 | sed 's/^/      yipd-a: /' || true
+    if [ "$FAILED" -ne 0 ]; then
+        echo "--- yipd-a log"; cat "$TMP/a.log"
+        echo "--- yipd-b log"; cat "$TMP/b.log"
+    fi
+    stop_daemons
+    del_ns
+}
+
+run_ifname_case() {
+    local tag="ifname driver=epoll shards=2" ka kb ok=0 side ifc
+    echo "--- $tag"
+    setup_topology nat 2
+    ka="$("$YIPD" --genkey)"
+    kb="$("$YIPD" --genkey)"
+    conf "$(k private "$ka")" "$(k public "$ka")" a0 2 \
+        "$(k public "$kb")" "$EP_B" "$(k pq_public "$kb")" epoll "$TMP/a.sock" >"$TMP/a.conf"
+    conf "$(k private "$kb")" "$(k public "$kb")" b0 2 \
+        "$(k public "$ka")" "$EP_A" "$(k pq_public "$ka")" epoll "$TMP/b.sock" >"$TMP/b.conf"
+    rm -f "$TMP/a.sock" "$TMP/b.sock"
+    ip netns exec $NS_A "$YIPD" "$TMP/a.conf" >"$TMP/a.log" 2>&1 &
+    PID_A=$!
+    ip netns exec $NS_B "$YIPD" "$TMP/b.conf" >"$TMP/b.log" 2>&1 &
+    PID_B=$!
+    for _ in $(seq 1 50); do
+        ip -n $NS_A link show $TUN >/dev/null 2>&1 \
+            && ip -n $NS_B link show $TUN >/dev/null 2>&1 && break
+        sleep 0.2
+    done
+    ip -n $NS_A addr add 10.52.0.1/24 dev $TUN && ip -n $NS_A link set $TUN up || true
+    ip -n $NS_B addr add 10.52.0.2/24 dev $TUN && ip -n $NS_B link set $TUN up || true
+    for _ in $(seq 1 15); do
+        if ip netns exec $NS_A ping -c 1 -W 1 10.52.0.2 >/dev/null 2>&1; then
+            ok=1
+            break
+        fi
+    done
+    if [ "$ok" -eq 1 ]; then
+        echo "[PASS] $tag: ping crosses the tunnel"
+    else
+        fail "$tag: no ping across the tunnel within 15 s"
+    fi
+    for side in a b; do
+        ifc="${side}0"
+        if grep -qF "yipd: warning: xdp_ifname=$ifc ignored" "$TMP/$side.log"; then
+            echo "[PASS] $tag: yipd-$side says xdp_ifname is ignored"
+        else
+            fail "$tag: yipd-$side does not say xdp_ifname is ignored"
+        fi
+    done
+    if xdp_left $NS_A a0 || xdp_left $NS_B b0; then
+        fail "$tag: an XDP program is attached"
+    else
+        echo "[PASS] $tag: no XDP program on a0 or b0"
+    fi
     if [ "$FAILED" -ne 0 ]; then
         echo "--- yipd-a log"; cat "$TMP/a.log"
         echo "--- yipd-b log"; cat "$TMP/b.log"

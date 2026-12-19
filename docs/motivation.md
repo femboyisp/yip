@@ -342,7 +342,7 @@ A central tenet of `yip`'s systems philosophy is **engineering for real-world ho
 
 With standard socket GSO/GRO offloads (`recvmmsg`/`sendmmsg` super-frames) `yip` eliminates the historical userspace syscall bottleneck:
 - On clean gigabit and multi-gigabit links (0% loss), `yip` saturates the wire at line rate (e.g. **1,980 Mbit/s** on 2 Gbps links, matching in-kernel WireGuard's 1,985 Mbit/s) with negligible CPU overhead on modern systems.
-- In multi-core throughput scaling, `yip` delivers **21.56 Gbps** over standard unprivileged Linux sockets and up to **40.27 Gbps** with optional AF_XDP.
+- In multi-core throughput scaling, `yip` delivers **21.56 Gbps** over standard unprivileged Linux sockets; an optional, experimental AF_XDP data path (`driver=xdp`, #531) is opt-in and in copy mode is slower than the kernel socket.
 
 However, modern network connections rarely remain sterile. On cellular data, satellite, crowded Wi-Fi, and cross-continental WAN transit, packet loss strikes frequently. As soon as link quality degrades by even a single percent, **the performance dynamic between WireGuard and yip completely reverses**.
 
@@ -446,7 +446,7 @@ If your goal is contributing to the codebase, extending driver backends, or audi
    - Understand the three driver tiers:
      - Tier 1: Standard POSIX vectorized sockets (`sendmmsg` / `recvmmsg` with GSO/GRO).
      - Tier 2: Linux `io_uring` asynchronous multishot rings for efficient batching.
-     - Tier 3: Linux `AF_XDP` (XSK) zero-copy driver with dedicated UMEM frame rings for line-rate 10G/40G/100G gateways.
+     - Tier 3 (opt-in, experimental, #531): Linux `AF_XDP` (XSK) driver with dedicated UMEM frame rings (`driver=xdp`). In copy mode it is slower than the kernel socket.
 
 ### Pathway 3: For Network Researchers and Academics
 

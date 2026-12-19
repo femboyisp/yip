@@ -1233,8 +1233,9 @@ mod tests {
     #[test]
     fn try_bind_with_mode_names_the_failure() {
         // #529: a failed bind must say why, not quietly fall back. A missing
-        // interface fails either at socket() (unprivileged) or at the
-        // interface lookup (root); both errors name the step.
+        // interface fails at socket() (unprivileged), at UMEM registration
+        // (root, but no locked-memory allowance) or at the interface lookup
+        // (root); every error names the step.
         use crate::af_xdp::{UmemPool, XskSocket, UMEM_CHUNK_SIZE};
         let umem = UmemPool::new(16, UMEM_CHUNK_SIZE).expect("allocate UMEM pool");
         let err = XskSocket::try_bind_with_mode("yip-no-such-if0", 0, &umem, Some("generic"))
@@ -1242,7 +1243,9 @@ mod tests {
             .expect("binding a missing interface must fail");
         let msg = err.to_string();
         assert!(
-            msg.starts_with("socket(AF_XDP)") || msg.contains("\"yip-no-such-if0\""),
+            msg.starts_with("socket(AF_XDP)")
+                || msg.starts_with("setsockopt(")
+                || msg.contains("\"yip-no-such-if0\""),
             "unexpected error: {msg}"
         );
         // The non-`try` form keeps its fallback contract.

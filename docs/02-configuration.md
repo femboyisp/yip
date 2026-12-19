@@ -19,7 +19,7 @@ A baseline commented configuration file is maintained at [`example.config`](../e
   - [Scenario A: Static Direct Point-to-Point (VPS-to-VPS)](#scenario-a-static-direct-point-to-point-vps-to-vps)
   - [Scenario B: Dynamic NAT Traversal (STUN & Blind Relay)](#scenario-b-dynamic-nat-traversal-stun--blind-relay)
   - [Scenario C: Censorship-Circumvention Transport (REALITY + uTLS + DAITA)](#scenario-c-censorship-circumvention-transport-reality--utls--daita)
-  - [Scenario D: Multi-Queue AF_XDP Enterprise Gateway (10G/40G/100G)](#scenario-d-multi-queue-af_xdp-enterprise-gateway-10g40g100g)
+  - [Scenario D: Multi-Queue Sharded Enterprise Gateway (10G/40G/100G NICs)](#scenario-d-multi-queue-sharded-enterprise-gateway-10g40g100g-nics)
 - [3. Annotated Parameter Reference Dictionary](#3-annotated-parameter-reference-dictionary)
   - [Node & Control (`[node]`)](#node--control-node)
   - [Interface & Kernel Driver (`[interface]`)](#interface--kernel-driver-interface)
@@ -345,9 +345,12 @@ pq_public_key=<pq_public-hex-from-peer-yipd-genkey>
 
 ---
 
-### Scenario D: Multi-Queue AF_XDP Enterprise Gateway (10G/40G/100G)
+### Scenario D: Multi-Queue Sharded Enterprise Gateway (10G/40G/100G NICs)
 
 This scenario configures a high-throughput enterprise edge gateway serving hundreds of concurrent tunnels across a multi-core server with hardware RSS packet steering and multi-queue TUN allocations.
+
+> [!NOTE]
+> This scenario uses the sharded kernel-socket data plane (`shards=8`) and does not set `driver=xdp`, which is opt-in and experimental (#531).
 
 ```mermaid
 flowchart TD
@@ -564,7 +567,7 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 | `mtu` | Integer | `1400` | `576` to `65535` | Maximum Transmission Unit. Fixed raw-UDP wire overhead is guaranteed at **100 B (IPv6)** / **80 B (IPv4)** (`52 B` UDP payload; `+10 B` minimum with `obf_psk`), so the default `1400` fits 1500 B Ethernet over IPv6 with zero fragmentation. Use `1392` (IPv6) / `1412` (IPv4) on 1492 B PPPoE links, or up to `9000` on jumbo-frame LANs. |
 | `shards`<br/>*(Alias: `threads`)* | Integer / String | `auto` | `1` to `N`, or `auto` | Number of worker execution threads. `auto` selects `1` for single-peer configs (allowing `pipeline = auto`) and `min(CPUs, 8)` for multi-peer or `cert` mesh configs. Values > 1 allocate `IFF_MULTI_QUEUE` descriptors, pin workers to discrete cores, and force `crypto_workers = 0`. |
 | `shard_cpu_offset` | Integer | `0` | `0` to `N` | First CPU core for worker shards: shard `k` is pinned to core `(offset + k) % cores`. Give two daemons on one machine different offsets so their shards do not share cores. |
-| `driver` | String | `epoll` | `epoll` (alias `poll`), `uring` (alias `io_uring`), `xdp` (alias `af_xdp`) | Datapath socket engine. `xdp` is opt-in and experimental: see [AF_XDP data path](#af_xdp-data-path-driverxdp) below. |
+| `driver` | String | `epoll` | `epoll` (alias `poll`), `uring` (alias `io_uring`), `xdp` (alias `af_xdp`) | Datapath socket engine (`--driver`). `uring` also takes `YIP_USE_URING=1` / `YIP_URING_BUSYPOLL=1` from the environment. `xdp` (or `xdp=true`, `--xdp`) is opt-in and experimental: see [AF_XDP data path](#af_xdp-data-path-driverxdp) below. |
 | `xdp_ifname` | String | default-route interface | Interface name | Underlay interface for `driver=xdp`. |
 | `xdp_mode` | String | `auto` | `auto`, `native`, `generic`, `offload` | XDP attach mode for `driver=xdp`. `auto` tries native (driver) mode, then generic (SKB) mode. |
 | `pipeline` | String | `auto` | `off`, `on`, `auto` | Runs the raw-UDP data plane as a threaded pipeline: reader and writer threads for the UDP socket and the TUN device, and `pipeline_workers` worker threads offloading per-packet AEAD seal/open, FEC, and framing. `auto` enables the pipeline on raw-UDP, epoll, single-shard daemons without `obf_psk`, `cover_traffic_ms`, `traffic_defense`, `rendezvous`, `cert` mesh, `transport=quic`/`tls`, or `shards > 1`, and otherwise runs the usual loop. A CA-mesh node run with `--control` / `control_url=` but no `rendezvous=` also takes the usual loop, because the controller may assign it relays at any time (a mesh without `ca_public` never gets relays, so it keeps the pipeline). |

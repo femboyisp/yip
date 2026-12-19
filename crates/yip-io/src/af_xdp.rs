@@ -1241,8 +1241,10 @@ impl XskSocket {
         ring_size: u32,
         before_bind: &mut dyn FnMut(RawFd) -> io::Result<()>,
     ) -> io::Result<Self> {
-        fn step(what: &str) -> io::Error {
-            let err = io::Error::last_os_error();
+        // Each caller reads errno with `io::Error::last_os_error()` straight
+        // after the failing call, before anything that allocates (a
+        // `format!`) can overwrite it, and only then names the step.
+        fn step(what: &str, err: io::Error) -> io::Error {
             io::Error::new(err.kind(), format!("{what}: {err}"))
         }
 
@@ -1251,7 +1253,8 @@ impl XskSocket {
         // It requires no initialized pointers or preconditions.
         let fd = unsafe { libc::socket(libc::AF_XDP, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0) };
         if socket_failed(fd) {
-            return Err(step("socket(AF_XDP)"));
+            let err = io::Error::last_os_error();
+            return Err(step("socket(AF_XDP)", err));
         }
 
         let sock_guard = AutoCloseFd(fd);
@@ -1279,7 +1282,8 @@ impl XskSocket {
             )
         };
         if sockopt_failed(ret_umem) {
-            return Err(step("setsockopt(XDP_UMEM_REG)"));
+            let err = io::Error::last_os_error();
+            return Err(step("setsockopt(XDP_UMEM_REG)", err));
         }
 
         // 2. Configure Fill Ring
@@ -1295,7 +1299,8 @@ impl XskSocket {
             )
         };
         if sockopt_failed(ret_fill) {
-            return Err(step("setsockopt(XDP_UMEM_FILL_RING)"));
+            let err = io::Error::last_os_error();
+            return Err(step("setsockopt(XDP_UMEM_FILL_RING)", err));
         }
 
         // 3. Configure Completion Ring
@@ -1311,7 +1316,8 @@ impl XskSocket {
             )
         };
         if sockopt_failed(ret_comp) {
-            return Err(step("setsockopt(XDP_UMEM_COMPLETION_RING)"));
+            let err = io::Error::last_os_error();
+            return Err(step("setsockopt(XDP_UMEM_COMPLETION_RING)", err));
         }
 
         // 4. Configure RX Ring
@@ -1327,7 +1333,8 @@ impl XskSocket {
             )
         };
         if sockopt_failed(ret_rx) {
-            return Err(step("setsockopt(XDP_RX_RING)"));
+            let err = io::Error::last_os_error();
+            return Err(step("setsockopt(XDP_RX_RING)", err));
         }
 
         // 5. Configure TX Ring
@@ -1343,7 +1350,8 @@ impl XskSocket {
             )
         };
         if sockopt_failed(ret_tx) {
-            return Err(step("setsockopt(XDP_TX_RING)"));
+            let err = io::Error::last_os_error();
+            return Err(step("setsockopt(XDP_TX_RING)", err));
         }
 
         // 6. Resolve network interface index
@@ -1360,7 +1368,8 @@ impl XskSocket {
         // SAFETY: `c_ifname` is a valid null-terminated C string.
         let ifindex = unsafe { libc::if_nametoindex(c_ifname.as_ptr()) };
         if no_such_interface(ifindex) {
-            return Err(step(&format!("interface {ifname:?}")));
+            let err = io::Error::last_os_error();
+            return Err(step(&format!("interface {ifname:?}"), err));
         }
 
         let mode_flags = parse_xsk_mode_flags(mode);
@@ -1377,6 +1386,10 @@ impl XskSocket {
         sxdp.sxdp_shared_umem_fd = 0;
 
         before_bind(fd)?;
+
+        // The zero-copy bind's error, kept so a failed copy-mode fallback can
+        // report both.
+        let mut zero_copy_err: Option<io::Error> = None;
 
         // 7. Attempt bind with XDP_ZERO_COPY
         if try_zero_copy {
@@ -1404,6 +1417,7 @@ impl XskSocket {
                     filter: None,
                 });
             }
+            zero_copy_err = Some(io::Error::last_os_error());
         }
 
         // 8. Attempt bind with XDP_COPY if ZeroCopy failed or generic mode requested
@@ -1431,17 +1445,26 @@ impl XskSocket {
                     filter: None,
                 });
             }
+            let copy_err = io::Error::last_os_error();
+            let what = format!("bind(AF_XDP, {ifname} queue {queue_id}, copy)");
+            return Err(match zero_copy_err {
+                Some(zc) => io::Error::new(
+                    copy_err.kind(),
+                    format!("{what}: {copy_err} (zero-copy bind failed first: {zc})"),
+                ),
+                None => step(&what, copy_err),
+            });
         }
 
-        // All AF_XDP bind attempts failed.
-        Err(step(&format!(
-            "bind(AF_XDP, {ifname} queue {queue_id}, {})",
-            match (try_zero_copy, try_copy) {
-                (true, true) => "zero-copy then copy",
-                (true, false) => "zero-copy",
-                (false, _) => "copy",
-            }
-        )))
+        // Only zero-copy was asked for, and it failed.
+        let what = format!("bind(AF_XDP, {ifname} queue {queue_id}, zero-copy)");
+        Err(match zero_copy_err {
+            Some(zc) => step(&what, zc),
+            None => io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{what}: not attempted"),
+            ),
+        })
     }
 
     /// Creates a fallback socket instance in `FallbackRecvmmsg` mode without an active AF_XDP socket.
