@@ -273,6 +273,10 @@ const PROACTIVE_MIN_RTT_MS: u64 = 40;
 // megabits early; on such paths up-front parity carries the load alone.
 const MAX_REPAIR_RTT_MS: u64 = 150;
 
+// Below this smallest round trip (ms) a path that has been clean skips the
+// per-packet retransmit copy (see `DataPlane::short_path`).
+const CLEAN_RETX_SKIP_MAX_RTT_MS: u64 = 10;
+
 // Longest the end of a TUN burst waits for the crypto pool.
 const MAX_SEAL_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -1665,6 +1669,16 @@ impl DataPlane {
             .min(RETX_BUDGET_MAX);
     }
 
+    /// Whether the smallest measured round trip is under
+    /// `CLEAN_RETX_SKIP_MAX_RTT_MS`. Unknown counts as long. A reroute that
+    /// keeps the peer address keeps the old minimum until its window ages out
+    /// (up to two `MIN_WINDOW_MS`); an address change resets it.
+    fn short_path(&self) -> bool {
+        self.rtt
+            .min_ms()
+            .is_some_and(|m| m < CLEAN_RETX_SKIP_MAX_RTT_MS)
+    }
+
     /// Pipeline-mode outbound planner: performs all stateful per-packet work
     /// (key stepping, MAC learning, SYN MSS clamping, flow classification,
     /// counter reservation, RTT tracking, FEC planning, `sent_log`, and ARQ
@@ -1717,14 +1731,19 @@ impl DataPlane {
             self.sent_log.mark_bare(counter);
         }
 
-        // Keep ARQ retx populated during connection startup (first 1024 packets),
-        // when proactive repair is active, or whenever any loss was seen in the
-        // last 10 s; skip the per-packet copy on sustained 0%-loss gigabit flows
-        // to unblock the serialized `Ordered` thread.
+        // Keep a copy of every ARQ packet for retransmission, except on a short
+        // path that has been clean: there the per-packet copy is what limits a
+        // multi-gigabit flow on the serialized `Ordered` thread, and the inner
+        // TCP recovers from an unrepaired loss in a few milliseconds. On a long
+        // path a loss nothing can repair costs the inner TCP its window for
+        // seconds, and the first loss after a clean spell is exactly the one no
+        // copy was kept for (#522: clean, then 1% at 62 ms, left 4 of 10 new
+        // connections at 10-48 Mbit/s).
         const CLEAN_RETX_WARMUP_PACKETS: u64 = 1024;
         const CLEAN_RETX_COOLDOWN_MS: u64 = 10_000;
         let buffer_retx = class.params().arq
-            && (counter < CLEAN_RETX_WARMUP_PACKETS
+            && (!self.short_path()
+                || counter < CLEAN_RETX_WARMUP_PACKETS
                 || repair > 0
                 || self
                     .last_loss_seen_ms
@@ -7057,6 +7076,63 @@ mod tests {
         }
     }
 
+    /// #522: on a long path the first loss after a clean spell must still be
+    /// repairable, so a copy is kept however long the path has been clean.
+    #[test]
+    fn a_long_path_keeps_retx_copies_however_clean() {
+        const CREATED: u64 = 1_000;
+        let (mut a, _) = ratcheting_pair(CREATED);
+        let mut bulk = vec![0u8; 1200];
+        bulk[0] = 0x45;
+        bulk[2..4].copy_from_slice(&1200u16.to_be_bytes());
+        bulk[9] = 6;
+        a.rtt.on_send(5, CREATED);
+        a.rtt.on_feedback(5, CREATED + 62);
+        a.session.reserve_counters(1024).unwrap();
+        let item = a.prepare_outbound_item(&bulk, 0, CREATED + 20_000).unwrap();
+        assert_eq!(item.repair, 0);
+        let c = split_wire_counter(item.wire_counter).0;
+        assert!(c >= 1024);
+        assert!(
+            a.retx.get(c, CREATED + 20_000).is_some(),
+            "62 ms path, clean for 20 s"
+        );
+        // No round-trip sample yet counts as a long path.
+        let (mut u, _) = ratcheting_pair(CREATED);
+        u.session.reserve_counters(1024).unwrap();
+        let item = u.prepare_outbound_item(&bulk, 0, CREATED + 20_000).unwrap();
+        assert_eq!(item.repair, 0);
+        let c = split_wire_counter(item.wire_counter).0;
+        assert!(c >= 1024);
+        assert!(
+            u.retx.get(c, CREATED + 20_000).is_some(),
+            "unknown round trip"
+        );
+        // Just under the threshold the bypass still applies.
+        let (mut s, _) = ratcheting_pair(CREATED);
+        s.rtt.on_send(5, CREATED);
+        s.rtt
+            .on_feedback(5, CREATED + CLEAN_RETX_SKIP_MAX_RTT_MS - 1);
+        s.session.reserve_counters(1024).unwrap();
+        let item = s.prepare_outbound_item(&bulk, 0, CREATED + 20_000).unwrap();
+        let c = split_wire_counter(item.wire_counter).0;
+        assert!(
+            s.retx.get(c, CREATED + 20_000).is_none(),
+            "short clean path"
+        );
+        // At the threshold it does not.
+        let (mut e, _) = ratcheting_pair(CREATED);
+        e.rtt.on_send(5, CREATED);
+        e.rtt.on_feedback(5, CREATED + CLEAN_RETX_SKIP_MAX_RTT_MS);
+        e.session.reserve_counters(1024).unwrap();
+        let item = e.prepare_outbound_item(&bulk, 0, CREATED + 20_000).unwrap();
+        let c = split_wire_counter(item.wire_counter).0;
+        assert!(
+            e.retx.get(c, CREATED + 20_000).is_some(),
+            "at the threshold"
+        );
+    }
+
     #[test]
     fn clean_link_retx_bypass_warms_up_rearms_on_loss_and_cools_down() {
         const CREATED: u64 = 1_000;
@@ -7066,6 +7142,10 @@ mod tests {
         bulk[2..4].copy_from_slice(&1200u16.to_be_bytes());
         bulk[9] = 6; // TCP -> Bulk (arq=true)
 
+        // A short path, so only warmup, repair and recent loss keep a copy.
+        a.rtt.on_send(5, CREATED);
+        a.rtt.on_feedback(5, CREATED + 1);
+
         // 1. Warmup (counter < 1024): buffered in retx.
         let item0 = a.prepare_outbound_item(&bulk, 0, CREATED + 1).unwrap();
         let c0 = split_wire_counter(item0.wire_counter).0;
@@ -7074,7 +7154,8 @@ mod tests {
             "warmup packet must be buffered"
         );
 
-        // 2. Past warmup (counter >= 1024) with no loss: bypassed on clean link.
+        // 2. Past warmup (counter >= 1024) with no loss: bypassed on a clean
+        // short path.
         a.session.reserve_counters(1024).unwrap();
         let item_clean = a.prepare_outbound_item(&bulk, 0, CREATED + 2).unwrap();
         let c_clean = split_wire_counter(item_clean.wire_counter).0;
@@ -7114,6 +7195,8 @@ mod tests {
 
         // 5. After 10 s cooldown with repair == 0, clean-link bypass resumes.
         let (mut a_cool, _) = ratcheting_pair(CREATED);
+        a_cool.rtt.on_send(5, CREATED);
+        a_cool.rtt.on_feedback(5, CREATED + 1);
         a_cool.last_loss_seen_ms = Some(CREATED + 100);
         a_cool.session.reserve_counters(1024).unwrap();
         let item_after = a_cool
@@ -7164,8 +7247,11 @@ mod tests {
             "L3 prepare_outbound_item must clamp oversized TCP SYN MSS"
         );
 
-        // 3. Past warmup with repair > 0 (and no recent loss): retx is still buffered
-        // and Bulk with repair > 0 is NOT marked bare.
+        // 3. Past warmup with repair > 0 (and no recent loss) on a short path:
+        // retx is still buffered and Bulk with repair > 0 is NOT marked bare.
+        a.rtt.on_send(5, CREATED + 75);
+        a.rtt.on_feedback(5, CREATED + 76);
+        assert!(a.short_path());
         a.session.reserve_counters(1024).unwrap();
         a.transport.set_fec_repair_ratio(1.0);
         a.last_loss_seen_ms = None;
