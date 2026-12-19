@@ -256,16 +256,38 @@ fn xdp_startup_note(
     )
 }
 
-/// The startup line when an AF_XDP interface is named (`setting` is
-/// `xdp_ifname` or `YIP_XDP_IFNAME`) but AF_XDP itself is not switched on.
-/// Before #529 that alone attached the XDP redirect with `shards > 1`; now
-/// only `driver=xdp` uses AF_XDP, and this says so.
-fn xdp_ifname_ignored_note(setting: &str, ifname: &str) -> String {
-    format!(
-        "yipd: warning: {setting}={ifname} ignored: AF_XDP is used only with driver=xdp \
-         (or xdp=true, --xdp); no XDP program is attached and tunnel traffic uses the kernel \
-         UDP socket"
-    )
+/// The startup line when AF_XDP settings are given (`xdp_ifname=`, else
+/// `YIP_XDP_IFNAME` from the environment, and `xdp_mode=`) but AF_XDP itself
+/// is not switched on (`xdp` false), or `None` when there is nothing to say.
+/// Before #529 an interface name alone attached the XDP redirect with
+/// `shards > 1`; now only `driver=xdp` uses them, on any path, and yipd says
+/// so. `tunnel::run` prints it before choosing the event loop.
+pub(crate) fn xdp_settings_ignored_note(
+    xdp: bool,
+    xdp_ifname: Option<&str>,
+    env_ifname: Option<&str>,
+    xdp_mode: Option<&str>,
+) -> Option<String> {
+    if xdp {
+        return None;
+    }
+    let mut ignored = Vec::new();
+    if let Some(ifname) = xdp_ifname {
+        ignored.push(format!("xdp_ifname={ifname}"));
+    } else if let Some(ifname) = env_ifname {
+        ignored.push(format!("YIP_XDP_IFNAME={ifname}"));
+    }
+    if let Some(mode) = xdp_mode {
+        ignored.push(format!("xdp_mode={mode}"));
+    }
+    if ignored.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "yipd: warning: {} ignored: AF_XDP is used only with driver=xdp (or xdp=true, \
+         --xdp); no XDP program is attached and tunnel traffic uses the kernel UDP socket",
+        ignored.join(", ")
+    ))
 }
 
 /// How a next-hop change is logged.
@@ -1136,10 +1158,6 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 );
             }
         }
-    } else if let Some(ifname) = config.xdp_ifname.as_deref() {
-        eprintln!("{}", xdp_ifname_ignored_note("xdp_ifname", ifname));
-    } else if let Ok(ifname) = std::env::var("YIP_XDP_IFNAME") {
-        eprintln!("{}", xdp_ifname_ignored_note("YIP_XDP_IFNAME", &ifname));
     }
 
     let mut handles = Vec::with_capacity(num_shards);
@@ -1944,15 +1962,24 @@ mod tests {
         let no_if = xdp_startup_note(None, Some("native"), None);
         assert!(no_if.contains("no xdp_ifname set"), "{no_if}");
 
-        let ifname_only = xdp_ifname_ignored_note("xdp_ifname", "a0");
+        let ifname_only =
+            xdp_settings_ignored_note(false, Some("a0"), Some("eth1"), None).expect("a note");
         assert!(
             ifname_only.starts_with("yipd: warning: xdp_ifname=a0 ignored: "),
             "{ifname_only}"
         );
-        let env_only = xdp_ifname_ignored_note("YIP_XDP_IFNAME", "eth1");
+        let env_only =
+            xdp_settings_ignored_note(false, None, Some("eth1"), Some("generic")).expect("a note");
         assert!(
-            env_only.starts_with("yipd: warning: YIP_XDP_IFNAME=eth1 ignored: "),
+            env_only.starts_with("yipd: warning: YIP_XDP_IFNAME=eth1, xdp_mode=generic ignored: "),
             "{env_only}"
+        );
+        // Nothing set, or AF_XDP switched on (the startup note covers it):
+        // no ignored-settings line.
+        assert_eq!(xdp_settings_ignored_note(false, None, None, None), None);
+        assert_eq!(
+            xdp_settings_ignored_note(true, Some("a0"), None, Some("native")),
+            None
         );
 
         for note in [&failed, &no_if, &ifname_only, &env_only] {

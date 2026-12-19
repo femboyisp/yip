@@ -36,9 +36,10 @@
 #   "fragmentation needed" leaves a cached path MTU exception on A (checked
 #   with `ip route get`), and A's AF_XDP path sends what exceeds it on the
 #   kernel socket, which fragments; B re-reads its lowered link MTU.
-# - ifname: driver=epoll with only xdp_ifname set, shards 2 (which attached
-#   the redirect before #529): the tunnel comes up, both daemons say
-#   xdp_ifname is ignored, and no XDP program is attached to a0 or b0.
+# - ifname: driver=epoll with only xdp_ifname (and xdp_mode) set, at shards 2
+#   (which attached the redirect before #529) and 1: the tunnel comes up,
+#   both daemons say the settings are ignored, and no XDP program is
+#   attached to a0 or b0.
 #
 # Optional: IPERF_SECS=<n> also runs iperf3 through the tunnel for each case
 # and prints the rate. DRIVERS adds kernel-socket runs on the same topology
@@ -465,14 +466,19 @@ run_pmtu_case() {
 }
 
 run_ifname_case() {
-    local tag="ifname driver=epoll shards=2" ka kb ok=0 side ifc
+    local s
+    for s in 2 1; do run_ifname_shards "$s"; done
+}
+
+run_ifname_shards() {
+    local sh="$1" tag="ifname driver=epoll shards=$1" ka kb ok=0 side ifc
     echo "--- $tag"
-    setup_topology nat 2
+    setup_topology nat "$sh"
     ka="$("$YIPD" --genkey)"
     kb="$("$YIPD" --genkey)"
-    conf "$(k private "$ka")" "$(k public "$ka")" a0 2 \
+    conf "$(k private "$ka")" "$(k public "$ka")" a0 "$sh" \
         "$(k public "$kb")" "$EP_B" "$(k pq_public "$kb")" epoll "$TMP/a.sock" >"$TMP/a.conf"
-    conf "$(k private "$kb")" "$(k public "$kb")" b0 2 \
+    conf "$(k private "$kb")" "$(k public "$kb")" b0 "$sh" \
         "$(k public "$ka")" "$EP_A" "$(k pq_public "$ka")" epoll "$TMP/b.sock" >"$TMP/b.conf"
     rm -f "$TMP/a.sock" "$TMP/b.sock"
     ip netns exec $NS_A "$YIPD" "$TMP/a.conf" >"$TMP/a.log" 2>&1 &
@@ -499,7 +505,7 @@ run_ifname_case() {
     fi
     for side in a b; do
         ifc="${side}0"
-        if grep -qF "yipd: warning: xdp_ifname=$ifc ignored" "$TMP/$side.log"; then
+        if grep -qF "yipd: warning: xdp_ifname=$ifc" "$TMP/$side.log"; then
             echo "[PASS] $tag: yipd-$side says xdp_ifname is ignored"
         else
             fail "$tag: yipd-$side does not say xdp_ifname is ignored"
