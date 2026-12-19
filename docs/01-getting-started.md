@@ -874,7 +874,9 @@ network_id=f11a8e0df8fa6352eeb62192de7ece47
 # Optional: Threshold CA coordinator for automated 70% TTL background rotation
 # threshold_ca_server=198.51.100.10:4443
 
-# Optional: Add rendezvous for members located behind NAT
+# Optional: a rendezvous server and relay. Members behind NAT learn and
+# publish their public address from their peers without one (list at least
+# two seeds in the root set); a symmetric NAT still needs it.
 rendezvous=198.51.100.5:443
 ```
 
