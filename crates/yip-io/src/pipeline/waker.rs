@@ -164,11 +164,24 @@ mod tests {
 
     #[test]
     fn drop_closes_fd() {
+        // Tests run on parallel threads, so another test may reuse the fd
+        // number as soon as `Drop` closes it. Identify this eventfd by its
+        // kernel-unique `eventfd-id` instead of by number: after the drop the
+        // fd number must be closed or belong to something else.
+        fn eventfd_id(fd: i32) -> Option<String> {
+            std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))
+                .ok()?
+                .lines()
+                .find_map(|l| l.strip_prefix("eventfd-id:").map(|v| v.trim().to_string()))
+        }
         let w = Waker::new().unwrap();
         let fd = w.fd;
+        let id = eventfd_id(fd).expect("a live waker is an eventfd with an id");
         drop(w);
-        // SAFETY: `fd` was just closed by `Drop` and is not reused on this single-threaded test.
-        let rc = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        assert_eq!(rc, -1);
+        assert_ne!(
+            eventfd_id(fd),
+            Some(id),
+            "the waker's eventfd is still open"
+        );
     }
 }
