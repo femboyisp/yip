@@ -160,12 +160,29 @@ pub const fn frame_overhead(ipv6: bool) -> usize {
 
 /// One's-complement sum of `data` as big-endian 16-bit words, added to `acc`.
 /// An odd trailing byte is padded with zero, as RFC 1071 says.
-fn sum16(data: &[u8], mut acc: u32) -> u32 {
-    let (words, rest) = data.as_chunks::<2>();
+fn sum16(data: &[u8], acc: u32) -> u32 {
+    // The one's-complement sum does not depend on byte order (RFC 1071,
+    // 2.B): add native-endian 32-bit lanes of 8-byte blocks into a 64-bit
+    // accumulator, fold to 16 bits, and swap that to big-endian once. A
+    // datagram's payload is most of a frame, so this is the send path's
+    // per-byte cost.
+    let (blocks, rest) = data.as_chunks::<8>();
+    let mut wide: u64 = 0;
+    for b in blocks {
+        let v = u64::from_ne_bytes(*b);
+        // Two 32-bit halves: 2^32 blocks would be needed to overflow.
+        wide += (v & 0xffff_ffff) + (v >> 32);
+    }
+    while wide > 0xffff {
+        wide = (wide & 0xffff) + (wide >> 16);
+    }
+    // Folded to 16 bits above.
+    let mut acc = acc.wrapping_add(u32::from(u16::from_be(wide as u16)));
+    let (words, tail) = rest.as_chunks::<2>();
     for w in words {
         acc = acc.wrapping_add(u32::from(u16::from_be_bytes(*w)));
     }
-    if let [last] = rest {
+    if let [last] = tail {
         acc = acc.wrapping_add(u32::from(*last) << 8);
     }
     acc
@@ -613,6 +630,40 @@ mod tests {
             build_udp_frame(&mut big, &addrs(v4a, v4a), &payload, 0),
             Err(BuildError::PayloadTooLarge)
         );
+    }
+
+    /// RFC 1071 word by word, as `sum16` was before it summed 8 bytes at a
+    /// time.
+    fn sum16_reference(data: &[u8], mut acc: u32) -> u32 {
+        let (words, rest) = data.as_chunks::<2>();
+        for w in words {
+            acc = acc.wrapping_add(u32::from(u16::from_be_bytes(*w)));
+        }
+        if let [last] = rest {
+            acc = acc.wrapping_add(u32::from(*last) << 8);
+        }
+        acc
+    }
+
+    #[test]
+    fn wide_checksum_matches_the_word_by_word_sum() {
+        let mut x: u32 = 0x1234_5678;
+        let data: Vec<u8> = (0..1600)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        for len in (0..80).chain([1199, 1200, 1201, 1471, 1472, 1600]) {
+            for start in [0, 1, 3] {
+                let d = &data[start..(start + len).min(data.len())];
+                assert_eq!(fold(sum16(d, 7)), fold(sum16_reference(d, 7)), "len {len}");
+            }
+        }
+        let ones = [0xffu8; 64];
+        assert_eq!(fold(sum16(&ones, 0)), fold(sum16_reference(&ones, 0)));
     }
 
     #[test]

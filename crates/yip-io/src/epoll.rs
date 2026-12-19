@@ -141,6 +141,12 @@ impl Epoll {
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }
+        // `add` counted it; the count only sizes `wait`'s buffer, so a
+        // racing add/remove pair can at worst size it one off.
+        if self.registered.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            self.registered
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(())
     }
 

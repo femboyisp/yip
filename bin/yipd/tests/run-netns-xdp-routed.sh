@@ -58,7 +58,12 @@ DRIVERS="${DRIVERS:-xdp}"
 EXTRA="${EXTRA-filter pmtu ifname}"
 IPERF_SECS="${IPERF_SECS:-}"
 IPERF_ARGS="${IPERF_ARGS:-}"
+# XDP_MODE: xdp_mode= for the daemons (generic, native or auto).
+XDP_MODE="${XDP_MODE:-generic}"
 PERF_DIR="${PERF_DIR:-}"
+PERF_WIDE="${PERF_WIDE:-}"
+CPU_A="${CPU_A:-}"
+CPU_B="${CPU_B:-}"
 FLOOD=200
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -152,7 +157,7 @@ conf() {
     printf '%s\n' \
         "local_private=$1" "local_public=$2" "listen=0.0.0.0:$PORT" \
         "device=$TUN" "device_kind=tun" "mtu=1380" \
-        "driver=${8%-kernel}" "xdp_ifname=$3" "xdp_mode=generic" "shards=$4" \
+        "driver=${8%-kernel}" "xdp_ifname=$3" "xdp_mode=$XDP_MODE" "shards=$4" \
         "control_socket=$9" \
         "[peer]" "public_key=$5" "endpoint=$6:$PORT" "pq_public_key=$7"
 }
@@ -208,6 +213,11 @@ run_case() {
     if [ "$driver" = xdp-kernel ]; then
         sed -i 's/^xdp_ifname=.*/xdp_ifname=yipnone0/' "$TMP/a.conf" "$TMP/b.conf"
     fi
+    # Each daemon pins its shards from shard_cpu_offset (default 0 for
+    # both, which puts both shard 0s on one core). CPU_A / CPU_B move them
+    # apart for throughput runs.
+    [ -z "$CPU_A" ] || sed -i "/^shards=/a shard_cpu_offset=$CPU_A" "$TMP/a.conf"
+    [ -z "$CPU_B" ] || sed -i "/^shards=/a shard_cpu_offset=$CPU_B" "$TMP/b.conf"
     rm -f "$TMP/a.sock" "$TMP/b.sock"
     YIP_XDP_DEBUG=1 ip netns exec $NS_A "$YIPD" "$TMP/a.conf" >"$TMP/a.log" 2>&1 &
     PID_A=$!
@@ -234,7 +244,7 @@ run_case() {
 
     if [ "$driver" = xdp ]; then
         for side in a b; do
-            if grep -q "yipd: driver=xdp (xdp_mode=generic): AF_XDP data path on ${side}0: $shards RX queue" "$TMP/$side.log"; then
+            if grep -q "yipd: driver=xdp (xdp_mode=$XDP_MODE): AF_XDP data path on ${side}0: $shards RX queue" "$TMP/$side.log"; then
                 echo "[PASS] $tag: yipd-$side brings up the AF_XDP data path"
             else
                 fail "$tag: yipd-$side does not log the AF_XDP data path"
@@ -282,9 +292,14 @@ run_case() {
         local bps pid_p=""
         if [ -n "$PERF_DIR" ]; then
             # Profile yipd-a for the middle of the run.
-            (sleep 1; perf record -F 999 -g -p "$PID_A" -o "$PERF_DIR/${tag// /_}.data" \
+            # PERF_WIDE=1 records every CPU (both daemons, softirqs) instead.
+            local target="-p $PID_A"
+            [ -z "$PERF_WIDE" ] || target="-a"
+            # shellcheck disable=SC2086
+            (sleep 1; perf record -F 999 -g $target -o "$PERF_DIR/${tag// /_}.data" \
                 -- sleep $((IPERF_SECS > 3 ? IPERF_SECS - 2 : 1)) >/dev/null 2>&1) &
             pid_p=$!
+            (sleep 3; top -H -b -n 2 -d 3 -w 120 | awk "/^top -/{n++} n==2" | grep -E "yipd-shard-0|iperf|ksoftirq" | sort -k9 -rn | head -6 >"$PERF_DIR/top.txt") &
         fi
         # IPERF_ARGS, e.g. "-u -b 4G -l 1300", for a UDP run; the rate is
         # what the receiver got.
@@ -292,13 +307,21 @@ run_case() {
         bps="$(ip netns exec $NS_A iperf3 -c 10.52.0.2 -t "$IPERF_SECS" $IPERF_ARGS -J 2>/dev/null \
             | python3 -c 'import json,sys
 e=json.load(sys.stdin)["end"]
-print((e.get("sum_received") or e.get("sum") or {}).get("bits_per_second",0))' 2>/dev/null)"
+r=e.get("sum_received") or e.get("sum") or {}
+s=e.get("sum_sent") or {}
+print(r.get("bits_per_second",0), s.get("retransmits", r.get("lost_percent","-")))' 2>/dev/null)"
         [ -z "$pid_p" ] || wait "$pid_p" 2>/dev/null || true
+        [ -z "$PERF_DIR" ] || cat "$PERF_DIR/top.txt" 2>/dev/null | sed 's/^/      top: /' || true
         wait "$PID_I" 2>/dev/null || true
         PID_I=""
-        echo "      iperf3 $tag: $(awk -v b="${bps:-0}" 'BEGIN { printf "%.2f Gbit/s", b / 1e9 }')"
+        local extra="${bps#* }"
+        bps="${bps%% *}"
+        echo "      iperf3 $tag: $(awk -v b="${bps:-0}" 'BEGIN { printf "%.2f Gbit/s", b / 1e9 }') (retransmits or UDP loss %: ${extra:--})"
         if [ "$driver" = xdp ]; then
             grep "AF_XDP rx" "$TMP/a.log" | tail -n1 | sed 's/^/      yipd-a: /'
+            grep "AF_XDP rx" "$TMP/b.log" | tail -n1 | sed 's/^/      yipd-b: /'
+            ip netns exec $NS_B "$TMP/yipctl" xdp status -c "$TMP/b.sock" 2>/dev/null \
+                | grep -E "Drops|Invalid|Empty|Rejected|Kernel Socket|Errors" | sed 's/^/      yipd-b /'
         fi
     fi
 

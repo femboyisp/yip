@@ -16,6 +16,7 @@ description = "I/O engines for yip: vectorized recvmmsg/sendmmsg, io_uring, and 
 crossbeam-utils = "0.8.22"
 io-uring = "0.7.10"
 libc = "0.2.186"
+rustc-hash = "2"
 
 [target.'cfg(loom)'.dependencies]
 loom = "0.7"

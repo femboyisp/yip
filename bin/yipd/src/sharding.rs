@@ -200,6 +200,8 @@ struct XdpSummary {
     configured_mode: crate::control::XdpMode,
     bound_mode: XskBindMode,
     attached_mode: &'static str,
+    /// Frames one TX kick sends.
+    tx_budget: u32,
     queues: u32,
     /// RX queues owned by each shard.
     shard_queues: Vec<Vec<u32>>,
@@ -236,12 +238,14 @@ fn xdp_startup_note(
                 .join("; ");
             return format!(
                 "yipd: driver=xdp (xdp_mode={mode}): AF_XDP data path on {}: {} RX queue{}, \
-                 sockets bound in {} mode, XDP program attached in {} mode; queues by shard: {shards}",
+                 sockets bound in {} mode, XDP program attached in {} mode, {} frames per TX \
+                 kick; queues by shard: {shards}",
                 s.ifname,
                 s.queues,
                 if s.queues == 1 { "" } else { "s" },
                 s.bound_mode,
                 s.attached_mode,
+                s.tx_budget,
             );
         }
         (Some(ifname), Some(Err(e))) => format!("AF_XDP setup on {ifname} failed: {e}"),
@@ -389,6 +393,7 @@ fn setup_xdp(
                 configured_mode,
                 bound_mode: dp.bound_mode,
                 attached_mode: yip_io::bpf::xdp_mode_name(dp.filter.attached_flags()),
+                tx_budget: dp.tx_budget,
                 queues: dp.queues,
                 shard_queues: dp.paths.iter().map(XdpPath::queue_ids).collect(),
                 chunk_size: cfg.chunk_size,
@@ -1193,11 +1198,18 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 let xdp_counters = xdp_path
                     .as_ref()
                     .map(|p| std::sync::Arc::clone(p.counters()));
-                if let Some(p) = &xdp_path {
-                    for fd in p.fds() {
-                        poller.add(fd, fd as u64)?;
-                    }
+                let xsk_fds = xdp_path.as_ref().map(XdpPath::fds).unwrap_or_default();
+                for &fd in &xsk_fds {
+                    poller.add(fd, fd as u64)?;
                 }
+                // Whether the AF_XDP sockets are in the epoll set. While the
+                // loop spins (wait(0)) it reads the RX rings directly, so
+                // they are taken out: a socket nobody sleeps on costs the
+                // kernel no wakeup per received frame (generic XDP wakes the
+                // socket for every frame). They go back in before the loop
+                // sleeps; adding a socket that is already readable reports it
+                // at once, so nothing that arrived meanwhile is missed.
+                let mut xsk_armed = true;
                 let xdp_ifname = xdp_summary
                     .as_ref()
                     .map(|s| s.ifname.clone())
@@ -1281,7 +1293,18 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     // Frames left on an AF_XDP TX ring (copy mode sends 32 per
                     // kick) need another kick: do not sleep on them.
                     let xsk_tx_backlog = xdp_path.as_mut().is_some_and(XdpPath::tx_pending);
-                    let ready = if is_busy_polling || xsk_tx_backlog {
+                    let spin = is_busy_polling || xsk_tx_backlog;
+                    if spin == xsk_armed && !xsk_fds.is_empty() {
+                        for &fd in &xsk_fds {
+                            if spin {
+                                poller.remove(fd)?;
+                            } else {
+                                poller.add(fd, fd as u64)?;
+                            }
+                        }
+                        xsk_armed = !spin;
+                    }
+                    let ready = if spin {
                         std::hint::spin_loop();
                         poller.wait(0)?
                     } else {
@@ -1887,6 +1910,7 @@ mod tests {
             configured_mode: crate::control::XdpMode::Generic,
             bound_mode: XskBindMode::Copy,
             attached_mode: "generic",
+            tx_budget: 2048,
             queues: 2,
             shard_queues: vec![vec![0], vec![1], vec![]],
             chunk_size: 4096,
@@ -1896,8 +1920,9 @@ mod tests {
         assert_eq!(
             up,
             "yipd: driver=xdp (xdp_mode=generic): AF_XDP data path on ens5: 2 RX queues, \
-             sockets bound in copy mode, XDP program attached in generic mode; queues by \
-             shard: shard 0: 0; shard 1: 1; shard 2: none (kernel socket only)"
+             sockets bound in copy mode, XDP program attached in generic mode, 2048 frames \
+             per TX kick; queues by shard: shard 0: 0; shard 1: 1; shard 2: none (kernel \
+             socket only)"
         );
 
         // #529: when it cannot come up, the line says why and that the tunnel

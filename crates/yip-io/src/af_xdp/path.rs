@@ -20,7 +20,6 @@
 //! bytes, 16 MiB at the defaults (2048, 4096), faulted in at start. One
 //! socket per RX queue: a 32-queue NIC takes 512 MiB.
 
-use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::RawFd;
@@ -44,6 +43,35 @@ pub const XSK_FRAME_HEADROOM: usize = 256;
 /// TX kicks per [`XdpPath::send`]: copy mode sends at most 32 frames per
 /// kick, so this covers a 128-frame batch. What is left is kicked from the
 /// shard loop ([`XdpPath::service`]) rather than spun on here.
+/// `XDP_MAX_TX_SKB_BUDGET` (`linux/if_xdp.h`, Linux 6.17+): how many frames
+/// one copy-mode TX kick sends before it returns `EAGAIN`. The default is 32.
+const XDP_MAX_TX_SKB_BUDGET: libc::c_int = 9;
+/// Copy mode's default TX budget per kick.
+const DEFAULT_TX_BUDGET: u32 = 32;
+
+/// Let one kick send up to `want` frames (a whole TX ring), so a batch costs
+/// one `sendto` instead of one per 32 frames. Older kernels refuse the
+/// option; they keep 32. Returns the budget in force.
+fn raise_tx_budget(fd: RawFd, want: u32) -> u32 {
+    let v = want;
+    // SAFETY: `fd` is an open AF_XDP socket; `v` is a stack u32 whose size is
+    // passed.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_XDP,
+            XDP_MAX_TX_SKB_BUDGET,
+            std::ptr::addr_of!(v).cast::<libc::c_void>(),
+            std::mem::size_of::<u32>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        want
+    } else {
+        DEFAULT_TX_BUDGET
+    }
+}
+
 const MAX_KICKS_PER_SEND: usize = 4;
 
 /// Sizes for one [`XskQueue`].
@@ -96,6 +124,9 @@ pub struct XskQueue {
     /// UDP payload bytes of the frame in each TX chunk (by chunk index), so a
     /// completion counts what was sent.
     tx_payload: Vec<u32>,
+    /// Frames one TX kick may send in copy mode: 32 unless the kernel took a
+    /// larger `XDP_MAX_TX_SKB_BUDGET` (Linux 6.17+).
+    tx_budget: u32,
     queue_id: u32,
 }
 
@@ -281,6 +312,7 @@ impl XskQueue {
                 Ok(())
             })?;
         let m = mapped.ok_or_else(|| io::Error::other("rings were not mapped"))?;
+        let tx_budget = raise_tx_budget(sock.fd(), cfg.ring_size);
         let chunk = cfg.chunk_size as u64;
         let mut q = Self {
             rx: m.rx,
@@ -296,6 +328,7 @@ impl XskQueue {
             tx_pending: Vec::with_capacity(64),
             tx_payload: vec![0; half * 2],
             queue_id,
+            tx_budget,
         };
         q.flush_fill();
         if !q.fill_pending.is_empty() {
@@ -566,9 +599,10 @@ pub struct XdpPath {
     link_gen: u64,
     /// Destination addresses this listener takes (one address, or every
     /// local address of the families it takes).
-    local: Arc<HashSet<IpAddr>>,
+    local: Arc<monitor::AddrSet>,
     local_gen: u64,
-    hops: HashMap<IpAddr, ShardHop>,
+    /// Looked up for every datagram sent: FxHash, not SipHash.
+    hops: rustc_hash::FxHashMap<IpAddr, ShardHop>,
     events: Vec<NextHopEvent>,
     ip_id: u16,
     counters: Arc<XdpCounters>,
@@ -595,7 +629,7 @@ impl XdpPath {
             link_gen: 0,
             local: Arc::clone(&started.local),
             local_gen: 0,
-            hops: HashMap::new(),
+            hops: rustc_hash::FxHashMap::default(),
             events: Vec::new(),
             ip_id: (std::process::id() as u16)
                 .wrapping_mul(31)
@@ -959,6 +993,9 @@ pub struct XdpDataPath {
     pub monitor: XdpMonitor,
     /// Bind mode of the sockets (copy or zero-copy).
     pub bound_mode: XskBindMode,
+    /// Frames one copy-mode TX kick sends (32, or a whole ring where the
+    /// kernel takes `XDP_MAX_TX_SKB_BUDGET`).
+    pub tx_budget: u32,
     /// RX queues on the interface (every one has a socket).
     pub queues: u32,
     /// Counters shared by every shard.
@@ -1032,10 +1069,18 @@ pub fn open_xdp_data_path(
     let mut per_shard: Vec<Vec<XskQueue>> = (0..shards).map(|_| Vec::new()).collect();
     let mut queue_fds = Vec::with_capacity(queues as usize);
     let mut bound_mode = XskBindMode::Copy;
+    let mut tx_budget = DEFAULT_TX_BUDGET;
+    // The attach mode and the bind mode are separate choices: native (driver)
+    // XDP works with copy-mode sockets on drivers without zero-copy (veth,
+    // mainline ENA). Generic XDP takes copy mode only; anything else tries a
+    // zero-copy bind first and falls back to copy.
+    let generic = mode.is_some_and(|m| m.trim().eq_ignore_ascii_case("generic"));
+    let bind_mode = if generic { Some("generic") } else { None };
     for q in 0..queues {
-        let xq = XskQueue::open(ifname, q, mode, cfg)
+        let xq = XskQueue::open(ifname, q, bind_mode, cfg)
             .map_err(|e| io::Error::new(e.kind(), format!("queue {q}: {e}")))?;
         bound_mode = xq.mode();
+        tx_budget = xq.tx_budget;
         queue_fds.push((q, xq.fd()));
         per_shard[q as usize % shards].push(xq);
     }
@@ -1067,6 +1112,7 @@ pub fn open_xdp_data_path(
             _thread: started.monitor,
         },
         bound_mode,
+        tx_budget,
         queues,
         counters,
         cfg,

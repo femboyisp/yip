@@ -23,6 +23,10 @@
 //! behind a generation counter it checks once per batch.
 
 use std::collections::{HashMap, HashSet};
+
+/// The local addresses a listener takes. Looked up for every received
+/// datagram, so with a cheap hasher (FxHash) instead of SipHash.
+pub(crate) type AddrSet = rustc_hash::FxHashSet<IpAddr>;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::RawFd;
@@ -88,7 +92,7 @@ pub(crate) struct LinkSnap {
 pub(crate) struct Shared {
     link: Mutex<LinkSnap>,
     link_gen: AtomicU64,
-    local: Mutex<Arc<HashSet<IpAddr>>>,
+    local: Mutex<Arc<AddrSet>>,
     local_gen: AtomicU64,
     requests: Mutex<Vec<IpAddr>>,
     wake: AutoCloseFd,
@@ -126,7 +130,7 @@ impl Shared {
     }
 
     /// The local-address snapshot when its generation moved past `*seen`.
-    pub fn local_if_changed(&self, seen: &mut u64) -> Option<Arc<HashSet<IpAddr>>> {
+    pub fn local_if_changed(&self, seen: &mut u64) -> Option<Arc<AddrSet>> {
         let g = self.local_gen.load(Ordering::Acquire);
         if g == *seen {
             return None;
@@ -142,7 +146,7 @@ impl Shared {
         self.link_gen.fetch_add(1, Ordering::Release);
     }
 
-    fn set_local(&self, set: HashSet<IpAddr>) {
+    fn set_local(&self, set: AddrSet) {
         if let Ok(mut cur) = self.local.lock() {
             *cur = Arc::new(set);
         }
@@ -265,7 +269,7 @@ impl FilterMaps {
 }
 
 /// The local addresses `listen` takes, out of the host's `all`.
-pub(crate) fn local_set(listen: Listen, all: &[IpAddr]) -> HashSet<IpAddr> {
+pub(crate) fn local_set(listen: Listen, all: &[IpAddr]) -> AddrSet {
     match listen {
         Listen::One(a) => std::iter::once(a).collect(),
         Listen::Any { .. } => all.iter().copied().filter(|ip| listen.takes(ip)).collect(),
@@ -295,7 +299,7 @@ struct Worker {
     maps: FilterMaps,
     ifindex: u32,
     listen: Listen,
-    local: HashSet<IpAddr>,
+    local: AddrSet,
     link: LinkSnap,
     table: HashMap<IpAddr, Entry>,
     shards: Vec<Sender<HopMsg>>,
@@ -542,7 +546,7 @@ pub(crate) struct Started {
     /// Map fds for the redirect program (owned by the thread).
     pub map_fds: (RawFd, Option<RawFd>, Option<RawFd>),
     pub link: LinkSnap,
-    pub local: Arc<HashSet<IpAddr>>,
+    pub local: Arc<AddrSet>,
 }
 
 impl NetMonitor {
