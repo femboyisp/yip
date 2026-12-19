@@ -5631,6 +5631,92 @@ mod tests {
         assert!(a.syn_clamp_buf.capacity() <= max_scratch_cap);
     }
 
+    /// A full-size inner packet (a 1400-byte TUN MTU's worth) crosses from
+    /// `from` to `to`.
+    fn full_size_packet_crosses(from: &mut DataPlane, to: &mut DataPlane, now_ms: u64) -> bool {
+        let dgs = from.on_tun_packet(&[0x45u8; 1380], now_ms).to_vec();
+        delivers(to, &dgs, now_ms)
+    }
+
+    /// Both peers at yipd's configured raw-path size (`mtu + 48` for the
+    /// default 1400-byte TUN MTU), full-size packets crossing both ways.
+    fn pair_at_configured_symbol_size() -> (DataPlane, DataPlane) {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.transport.set_symbol_size(1448);
+        b.transport.set_symbol_size(1448);
+        assert!(full_size_packet_crosses(&mut a, &mut b, 10));
+        assert!(full_size_packet_crosses(&mut b, &mut a, 10));
+        (a, b)
+    }
+
+    /// #535: A's MTU black-hole fallback shrinks A's symbols alone. B must
+    /// still decode A's full-size packets, and A must still decode B's.
+    #[test]
+    fn black_hole_fallback_on_one_side_keeps_both_directions_decoding() {
+        let (mut a, mut b) = pair_at_configured_symbol_size();
+        let _ = a.plpmtu.on_ack(1, 1320);
+        let _ = a.plpmtu.on_ack(2, 1436);
+        // Two report intervals of size-dependent loss trip A's detector.
+        let mut counter = 0u64;
+        for _ in 0..2 {
+            for _ in 0..10 {
+                counter += 1;
+                a.sent_log.insert(counter, FlowClass::Bulk, 1436);
+            }
+            let missing: Vec<u64> = (counter - 9..=counter).collect();
+            for _ in 0..10 {
+                counter += 1;
+                a.sent_log.insert(counter, FlowClass::Ack, 100);
+            }
+            let report = yip_transport::LossReport {
+                delivered_count: 10,
+                high_counter: counter,
+                missing,
+            };
+            let sealed = b
+                .session
+                .seal(&ControlFrame::Feedback(report).encode())
+                .unwrap();
+            let mut dg = vec![PacketType::Control as u8];
+            dg.extend_from_slice(&sealed.counter.to_be_bytes());
+            dg.extend_from_slice(&sealed.ciphertext);
+            let _ = a.on_udp_datagram(&dg, 100);
+        }
+        assert_eq!(a.transport.symbol_size(), 1120, "A fell back to the floor");
+        assert_eq!(b.transport.symbol_size(), 1448, "B did not move");
+
+        for t in 0..20 {
+            assert!(
+                full_size_packet_crosses(&mut a, &mut b, 200 + t),
+                "B drops A's 1120-byte symbols (packet {t})"
+            );
+            assert!(
+                full_size_packet_crosses(&mut b, &mut a, 200 + t),
+                "A drops B's 1448-byte symbols (packet {t})"
+            );
+        }
+    }
+
+    /// #535: a roam resets the side that relearns the endpoint to the 1120
+    /// floor while its peer stays put; both directions must keep decoding.
+    #[test]
+    fn roam_reset_on_one_side_keeps_both_directions_decoding() {
+        let (mut a, mut b) = pair_at_configured_symbol_size();
+        a.set_peer_addr("203.0.113.99:51820".parse().unwrap());
+        assert_eq!(a.transport.symbol_size(), 1120);
+        assert_eq!(b.transport.symbol_size(), 1448);
+        for t in 0..20 {
+            assert!(
+                full_size_packet_crosses(&mut a, &mut b, 200 + t),
+                "A->B packet {t}"
+            );
+            assert!(
+                full_size_packet_crosses(&mut b, &mut a, 200 + t),
+                "B->A packet {t}"
+            );
+        }
+    }
+
     #[test]
     fn test_size_differential_blackhole_detection_and_uniform_loss_isolation() {
         let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);

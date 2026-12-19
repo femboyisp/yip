@@ -202,12 +202,11 @@ impl Transport {
         self.encoder.set_shard(shard_id as u16, num_shards as u16);
     }
 
-    /// Dynamically update the active symbol size for future encodes and reassembly.
+    /// Set the symbol size for future encodes. Decoding does not depend on it:
+    /// the reassemblers take each object's symbol size from the peer's symbols,
+    /// so the two sides may change size independently (#535).
     pub fn set_symbol_size(&mut self, symbol_size: u16) {
         self.symbol_size = symbol_size;
-        for re in self.reassemblers.iter_mut().flatten() {
-            re.set_symbol_size(symbol_size);
-        }
     }
 
     /// Return the active symbol size.
