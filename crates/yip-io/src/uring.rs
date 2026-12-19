@@ -547,6 +547,14 @@ impl UringDriver {
     /// Send one addressed datagram via `sendmsg` (the socket is unconnected —
     /// the addressed seam — so every UDP send needs an explicit destination).
     fn queue_udp_send(&mut self, dg: &EgressDatagram) -> io::Result<()> {
+        // A peer behind a path narrower than yip's smallest datagram (#538):
+        // sent at once, outside the ring, with DF clear for this send only.
+        if crate::local_mtu::any_df_clear() && crate::local_mtu::is_df_clear(dg.dst) {
+            if let Err(e) = crate::local_mtu::send_df_clear(self.udp_fd, &dg.bytes, dg.dst) {
+                eprintln!("uring: DF-clear send to {} dropped: {e}", dg.dst);
+            }
+            return Ok(());
+        }
         let slot_id = self.alloc_in_flight_slot_copy(&dg.bytes, MAX_WIRE_DATAGRAM)?;
         self.send_kind[slot_id] = Some(SendKind::Udp);
         let (payload_ptr, payload_len) = {
@@ -627,6 +635,12 @@ impl UringDriver {
         Ok(())
     }
 
+    /// The destination of the datagram in send slot `slot_id`, if any.
+    fn slot_destination(&self, slot_id: usize) -> Option<SocketAddr> {
+        let ctx = self.gso_ctx.get(slot_id)?.as_ref()?;
+        crate::sockaddr_to_std(&ctx.name, ctx.msg.msg_namelen).ok()
+    }
+
     fn release_in_flight_slot(&mut self, slot_id: usize) {
         if slot_id >= self.in_flight.len() {
             return;
@@ -665,7 +679,9 @@ impl UringDriver {
         if datagrams.is_empty() {
             return Ok(());
         }
-        if allow_gso && self.gso_enabled {
+        let df_clear =
+            crate::local_mtu::any_df_clear() && crate::local_mtu::is_df_clear(datagrams[0].dst);
+        if allow_gso && self.gso_enabled && !df_clear {
             if let Some(segment_size) = Self::can_coalesce_gso_tagged(datagrams) {
                 let max_chunk = Self::max_gso_datagrams_for_segment(segment_size);
                 for chunk in datagrams.chunks(max_chunk) {
@@ -1091,7 +1107,11 @@ impl UringDriver {
                             eprintln!(
                                 "uring: UDP_SEGMENT unsupported ({errno}); disabling GSO and retrying per datagram"
                             );
-                        } else {
+                        } else if errno != libc::EMSGSIZE {
+                            // EMSGSIZE: segments past the interface MTU on a
+                            // socket that does not fragment, expected while the
+                            // MTU black-hole check is at work; not logged per
+                            // batch. The per-datagram retry drops them.
                             eprintln!(
                                 "uring: GSO send completion error ({errno}); retrying per datagram"
                             );
@@ -1112,6 +1132,11 @@ impl UringDriver {
                     // than the tunnel going silently dark forever.
                     let kind = self.send_kind.get(slot_id).and_then(|k| *k);
                     let err = io::Error::from_raw_os_error(errno);
+                    if errno == libc::EMSGSIZE {
+                        if let Some(dst) = self.slot_destination(slot_id) {
+                            crate::local_mtu::note_too_big(dst);
+                        }
+                    }
                     self.release_in_flight_slot(slot_id);
                     match kind {
                         Some(SendKind::Tun) => {

@@ -11,6 +11,7 @@ pub mod clock;
 pub mod epoll;
 pub(crate) mod gso;
 pub mod ifaddrs;
+pub mod local_mtu;
 pub mod nonce;
 pub mod pipeline;
 #[cfg(target_os = "linux")]

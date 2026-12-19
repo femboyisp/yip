@@ -102,6 +102,7 @@ impl PeerManager {
                     dgs_init.push(wrapped);
                 }
             } else {
+                yip_io::local_mtu::df_clear_briefly(target);
                 dgs_init.push(EgressDatagram {
                     fate: 0,
                     dst: target,
@@ -452,6 +453,7 @@ impl PeerManager {
                 self.peers[idx].relay = false;
 
                 self.egress.clear();
+                yip_io::local_mtu::df_clear_briefly(src);
                 self.egress.push(EgressDatagram {
                     fate: 0,
                     dst: src,

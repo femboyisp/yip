@@ -429,6 +429,22 @@ impl Transport {
             .repair_with_id(ciphertext, params, object_id, extra_repair)
     }
 
+    /// As [`Self::repair_object`], cut at `symbol_size`: the size the object
+    /// was first sent at, which the receiver's partial copy follows.
+    pub fn repair_object_at(
+        &mut self,
+        ciphertext: &[u8],
+        class: FlowClass,
+        object_id: u16,
+        extra_repair: u32,
+        symbol_size: u16,
+    ) -> Vec<Symbol> {
+        let mut params = self.params_for(class);
+        params.symbol_size = symbol_size;
+        self.encoder
+            .repair_with_id(ciphertext, params, object_id, extra_repair)
+    }
+
     /// Feed an observed loss fraction into `class`'s controller.
     pub fn observe_loss(&mut self, class: FlowClass, loss: f32) {
         self.controllers[class_index(class)].observe_loss(loss);

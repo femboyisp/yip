@@ -29,6 +29,8 @@ impl PeerManager {
                 self.egress.push(d);
             }
         } else {
+            // Handshake flights go with DF clear (#538).
+            yip_io::local_mtu::df_clear_briefly(dg.dst);
             self.egress.push(dg);
         }
     }
@@ -181,6 +183,7 @@ impl PeerManager {
                         self.tick_egress.push(d);
                     }
                 } else {
+                    yip_io::local_mtu::df_clear_briefly(target);
                     self.tick_egress.push(EgressDatagram {
                         fate: 0,
                         dst: target,
@@ -236,6 +239,7 @@ impl PeerManager {
                     self.tick_egress.push(d);
                 }
             } else {
+                yip_io::local_mtu::df_clear_briefly(target);
                 self.tick_egress.push(EgressDatagram {
                     fate: 0,
                     dst: target,
@@ -379,6 +383,7 @@ impl PeerManager {
                     self.tick_egress.push(d);
                 }
             } else {
+                yip_io::local_mtu::df_clear_briefly(target_ep);
                 self.tick_egress.push(EgressDatagram {
                     fate: 0,
                     dst: target_ep,

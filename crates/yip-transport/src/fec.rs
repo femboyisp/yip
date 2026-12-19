@@ -1082,6 +1082,16 @@ impl FecReassembler {
         state.source_count = 1;
         state.k = k;
         state.shard_len = sym;
+        // The buffers were taken before `k` was known (`insert_pending`): size
+        // them now, as `acquire_buffers` does for a known layout, so repair
+        // symbols do not allocate one by one.
+        state.repair_shards.reserve(k);
+        if state.repair_pool.len() < k {
+            state.repair_pool.resize_with(k, Vec::new);
+        }
+        for buf in &mut state.repair_pool {
+            buf.resize(sym, 0);
+        }
         Some((k, sym))
     }
 
