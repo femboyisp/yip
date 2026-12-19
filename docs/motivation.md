@@ -432,7 +432,7 @@ If your goal is contributing to the codebase, extending driver backends, or audi
      - `yip-crypto`: Cryptographic primitives, Noise-IKpsk2, ML-KEM-768/1024/512, and ChaCha20-Poly1305.
      - `yip-fec`: Systematic Cauchy Reed-Solomon encoder and Galois field arithmetic.
      - `yip-net`: Wire framing, packet parsing, and network socket abstractions.
-     - `yip-driver`: Kernel-bypass driver backends (vectorized epoll, io_uring, and AF_XDP).
+     - `yip-driver`: Driver backends (vectorized epoll and io_uring; AF_XDP is opt-in and experimental, #531).
      - `yip-flow`: SPSC lock-free ring buffers, flow hashing, and multi-core work sharding.
      - `yip-p2p`: STUN hole punching, blind relays, and mesh rendezvous.
      - `yipd`: Multi-threaded daemon binary and service runner.

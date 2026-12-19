@@ -186,9 +186,12 @@ udp_reaches() {
     grep -q "probe-$4" "$out" 2>/dev/null
 }
 
-# xdp_left <ns> <if>: an XDP program is attached to the link.
+# xdp_left <ns> <if>: an XDP program is attached to the link, or the link
+# cannot be read (an empty output must not pass as "nothing attached").
 xdp_left() {
-    ip -n "$1" -d link show "$2" 2>/dev/null | grep -Eq "xdp|prog/xdp"
+    local out
+    out="$(ip -n "$1" -d link show "$2")" || return 0
+    grep -Eq 'xdp|prog/xdp' <<<"$out"
 }
 
 run_case() {

@@ -62,13 +62,13 @@ def build_social_card_svg() -> str:
 
     # Tagline
     lines.append(f'    <text x="0" y="85" font-family="{FONT_SANS}" font-size="21" font-weight="500" fill="#c9d1d9">Loss-Immune Peer-to-Peer Mesh VPN in Rust</text>')
-    lines.append(f'    <text x="0" y="118" font-family="{FONT_MONO}" font-size="14.5" fill="#8b949e">Systematic Cauchy RS-FEC (GF(256)) • 40 Gbps eBPF AF_XDP • Anti-DPI REALITY</text>')
+    lines.append(f'    <text x="0" y="118" font-family="{FONT_MONO}" font-size="14.5" fill="#8b949e">Systematic Cauchy RS-FEC (GF(256)) • Multi-Core Sharding • Anti-DPI REALITY</text>')
     lines.append('  </g>')
 
     # Feature Badges (with inline vector icons instead of emojis)
     badges = [
         ("shield", "0% TCP Backoff Under Loss", "#1f1610", "#fb923c", "#f97316"),
-        ("bolt", "40+ Gbps Multi-Core Line Rate", "#064e3b", "#34d399", "#10b981"),
+        ("bolt", "Multi-Core Sharded Data Plane", "#064e3b", "#34d399", "#10b981"),
         ("lock", "Noise-IK &amp; REALITY Anti-DPI", "#1e1b4b", "#818cf8", "#6366f1"),
         ("rust", "100% Rust • AGPL-3.0", "#161b22", "#e6edf3", "#30363d"),
     ]

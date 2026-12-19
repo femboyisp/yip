@@ -131,9 +131,9 @@ flowchart TD
 
 #### Root Causes
 1. **Missing or Misconfigured `/dev/net/tun` Device Node:** The character device `/dev/net/tun` (major 10, minor 200) does not exist in containerized environments or lacks read/write permissions for the daemon user.
-2. **Missing Linux Capabilities:** Running unprivileged without `CAP_NET_ADMIN` (required for TUN/TAP device creation and routing table manipulation) and `CAP_NET_RAW` (required for raw packet captures). For AF_XDP and BPF offloads, `CAP_BPF`, `CAP_NET_ADMIN`, and `CAP_IPC_LOCK` are mandatory.
+2. **Missing Linux Capabilities:** Running unprivileged without `CAP_NET_ADMIN` (required for TUN/TAP device creation and routing table manipulation) and `CAP_NET_RAW` (required for raw packet captures). BPF offloads need `CAP_BPF`, `CAP_NET_ADMIN`, and `CAP_IPC_LOCK` (as will the planned AF_XDP data path, #531).
 3. **Restrictive systemd Security Sandboxing:** A systemd service file configured with `ProtectDevices=yes` or `ProtectDevices=strict` isolates `/dev/` and prevents the process from opening `/dev/net/tun`.
-4. **`RLIMIT_MEMLOCK` Exhaustion:** The kernel enforces a ceiling on locked memory (`mlock`). AF_XDP zero-copy ring buffers and UMEM memory pools require pinned physical pages that fail when `LimitMEMLOCK` is default (often 64 KiB).
+4. **`RLIMIT_MEMLOCK` Exhaustion:** The kernel enforces a ceiling on locked memory (`mlock`). io_uring buffers (and, once #531 lands, AF_XDP UMEM pools) require pinned physical pages that fail when `LimitMEMLOCK` is default (often 64 KiB).
 
 #### Step-by-Step Remediation
 
