@@ -1,0 +1,54 @@
+[package]
+name = "yip-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+yip-membership = { path = "../crates/yip-membership" }
+yip-obf = { path = "../crates/yip-obf" }
+yip-proto = { path = "../crates/yip-proto" }
+yip-transport = { path = "../crates/yip-transport" }
+yip-wire = { path = "../crates/yip-wire" }
+
+[[bin]]
+name = "fuzz_wire_decode"
+path = "fuzz_targets/fuzz_wire_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_obf_decode"
+path = "fuzz_targets/fuzz_obf_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_membership_decode"
+path = "fuzz_targets/fuzz_membership_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_proto_decode"
+path = "fuzz_targets/fuzz_proto_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_fec_reassemble"
+path = "fuzz_targets/fuzz_fec_reassemble.rs"
+test = false
+doc = false
+bench = false
