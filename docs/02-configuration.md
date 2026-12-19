@@ -19,7 +19,7 @@ A baseline commented configuration file is maintained at [`example.config`](../e
   - [Scenario A: Static Direct Point-to-Point (VPS-to-VPS)](#scenario-a-static-direct-point-to-point-vps-to-vps)
   - [Scenario B: Dynamic NAT Traversal (STUN & Blind Relay)](#scenario-b-dynamic-nat-traversal-stun--blind-relay)
   - [Scenario C: Censorship-Circumvention Transport (REALITY + uTLS + DAITA)](#scenario-c-censorship-circumvention-transport-reality--utls--daita)
-  - [Scenario D: Multi-Queue AF_XDP Enterprise Gateway (10G/40G/100G)](#scenario-d-multi-queue-af_xdp-enterprise-gateway-10g40g100g)
+  - [Scenario D: Multi-Queue Sharded Enterprise Gateway (10G/40G/100G NICs)](#scenario-d-multi-queue-sharded-enterprise-gateway-10g40g100g-nics)
 - [3. Annotated Parameter Reference Dictionary](#3-annotated-parameter-reference-dictionary)
   - [Node & Control (`[node]`)](#node--control-node)
   - [Interface & Kernel Driver (`[interface]`)](#interface--kernel-driver-interface)
@@ -345,7 +345,7 @@ pq_public_key=<pq_public-hex-from-peer-yipd-genkey>
 
 ---
 
-### Scenario D: Multi-Queue AF_XDP Enterprise Gateway (10G/40G/100G)
+### Scenario D: Multi-Queue Sharded Enterprise Gateway (10G/40G/100G NICs)
 
 This scenario configures a high-throughput enterprise edge gateway serving hundreds of concurrent tunnels across a multi-core server with hardware RSS packet steering and multi-queue TUN allocations.
 
