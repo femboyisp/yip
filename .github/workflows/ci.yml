@@ -92,6 +92,7 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Verify benchmark graphs and wire-format diagram are up-to-date
         run: |
+          python3 crates/yip-bench/tests/test_graphs.py
           python3 crates/yip-bench/generate-graphs.py --check
           python3 crates/yip-bench/generate-wire-format.py --check
       - name: Benchmark script warm-up and failure handling (fake commands, no root)
