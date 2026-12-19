@@ -17,8 +17,8 @@
 #
 # Passes when, for each shard count, a ping crosses the tunnel, both daemons
 # print the AF_XDP startup line, and no XDP program is attached to either
-# underlay interface. A third case runs driver=epoll with only xdp_ifname set
-# and shards=2, which used to attach the redirect too.
+# underlay interface. Two more cases run driver=epoll with only xdp_ifname
+# set, at shards=2 (which used to attach the redirect too) and shards=1.
 #
 # Usage: run-netns-xdp-routed.sh <path-to-yipd-binary>
 set -euo pipefail
@@ -173,8 +173,11 @@ for s in $SHARD_COUNTS; do
     run_case "driver=xdp" "$XDP_DRIVER" "$s" \
         "yipd: warning: AF_XDP (driver=xdp / xdp=true, xdp_mode=generic) ignored"
 done
-# xdp_ifname alone, shards > 1: used to attach the redirect too.
-run_case "driver=epoll xdp_ifname" "driver=epoll" 2 "yipd: warning: xdp_ifname="
+# xdp_ifname alone, shards > 1: used to attach the redirect too. With one
+# shard the single-shard loop runs; both must still say it is ignored.
+for s in 2 1; do
+    run_case "driver=epoll xdp_ifname" "driver=epoll" "$s" "yipd: warning: xdp_ifname="
+done
 
 if [ "$FAILED" -ne 0 ]; then
     echo "RESULT: FAIL"

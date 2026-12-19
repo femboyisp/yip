@@ -636,7 +636,7 @@ The AF_XDP data path is not implemented yet (#531). With `driver=xdp`, `xdp=true
 yipd: warning: AF_XDP (driver=xdp / xdp=true, xdp_mode=<mode>) ignored: the AF_XDP data path is not implemented (#531); copy-mode probe, xdp_mode not tested: <probe result>; no XDP program is attached and tunnel traffic uses the kernel UDP socket
 ```
 
-The probe result says whether a copy-mode AF_XDP socket binds on queue 0 of the interface, or which step failed and the OS error. An `xdp_ifname=` or `YIP_XDP_IFNAME` setting without `driver=xdp` is ignored too, with `yipd: warning: xdp_ifname=<if> ignored: ...`.
+The probe result says whether a copy-mode AF_XDP socket binds on queue 0 of the interface, or which step failed and the OS error. `xdp_ifname=` (or `YIP_XDP_IFNAME`) and `xdp_mode=` without `driver=xdp` are ignored too, whatever the shard count or transport, with one line such as `yipd: warning: xdp_ifname=<if>, xdp_mode=<mode> ignored: ...`.
 
 No XDP program should be attached to the underlay NIC:
 

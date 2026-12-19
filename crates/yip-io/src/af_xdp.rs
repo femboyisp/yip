@@ -1417,14 +1417,21 @@ impl XskSocket {
         }
 
         // Only zero-copy was asked for, and it failed.
-        let what = format!("bind(AF_XDP, {ifname} queue {queue_id}, zero-copy)");
-        Err(match zero_copy_err {
-            Some(zc) => step(&what, zc),
-            None => io::Error::new(
+        match zero_copy_err {
+            Some(zc) => Err(step(
+                &format!("bind(AF_XDP, {ifname} queue {queue_id}, zero-copy)"),
+                zc,
+            )),
+            // `parse_xsk_mode_flags` always selects at least one mode; if it
+            // ever selects none, say which flags it returned.
+            None => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("{what}: not attempted"),
-            ),
-        })
+                format!(
+                    "bind(AF_XDP, {ifname} queue {queue_id}): no bind mode selected for \
+                     xdp_mode {mode:?} (try_zero_copy={try_zero_copy}, try_copy={try_copy})"
+                ),
+            )),
+        }
     }
 
     /// Creates a fallback socket instance in `FallbackRecvmmsg` mode without an active AF_XDP socket.
