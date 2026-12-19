@@ -54,6 +54,8 @@ pub enum ParseError {
     /// A length field disagrees with the frame (bad IHL, total length or UDP
     /// length).
     BadLength,
+    /// The IPv4 header checksum is wrong.
+    BadChecksum,
 }
 
 #[inline]
@@ -63,10 +65,12 @@ fn be16(b: &[u8], at: usize) -> u16 {
 
 /// Find the UDP datagram in an Ethernet frame.
 ///
-/// Checksums are not verified: in copy (generic) mode the kernel may hand
-/// over a frame whose UDP checksum was never filled in (`CHECKSUM_PARTIAL`
-/// from a local or veth sender), and every tunnel payload is authenticated by
-/// its AEAD anyway.
+/// The IPv4 header checksum is verified, as the kernel's IP layer would (it
+/// is always computed in software, so it is filled in even in copy mode). The
+/// UDP checksum is not: in copy (generic) mode the kernel may hand over a
+/// frame whose UDP checksum was never filled in (`CHECKSUM_PARTIAL` from a
+/// local or veth sender), and every tunnel payload is authenticated by its
+/// AEAD anyway.
 pub fn parse_udp_frame(frame: &[u8]) -> Result<UdpFrame<'_>, ParseError> {
     if frame.len() < ETH_HLEN {
         return Err(ParseError::Truncated);
@@ -90,6 +94,9 @@ fn parse_ipv4(ip: &[u8]) -> Result<UdpFrame<'_>, ParseError> {
     let total = usize::from(be16(ip, 2));
     if ihl < IPV4_HLEN || total < ihl || total > ip.len() {
         return Err(ParseError::BadLength);
+    }
+    if ipv4_header_checksum(&ip[..ihl]) != 0 {
+        return Err(ParseError::BadChecksum);
     }
     if ip[9] != IPPROTO_UDP {
         return Err(ParseError::NotUdp);
@@ -259,6 +266,11 @@ pub struct FrameAddrs {
 /// software. Returns the frame length.
 ///
 /// IPv4 frames are sent with DF set and `ip_id` as the identification field.
+/// DF is safe because the caller only builds frames that fit the path MTU
+/// (the route's, including one the kernel learned, else the interface's) and
+/// sends anything larger on the kernel socket, which fragments it. TOS/traffic
+/// class is 0, as on the daemon's kernel socket, which sets no `IP_TOS` or
+/// `IPV6_TCLASS` (the inner packet's ECN is not copied on either path).
 pub fn build_udp_frame(
     buf: &mut [u8],
     addrs: &FrameAddrs,
@@ -336,6 +348,15 @@ mod tests {
 
     fn v4(a: [u8; 4], port: u16) -> SocketAddr {
         SocketAddr::from((a, port))
+    }
+
+    /// Recompute the IPv4 header checksum of an Ethernet frame after a test
+    /// edited the header.
+    fn fix_ipv4_csum(f: &mut [u8]) {
+        let ihl = usize::from(f[14] & 0x0f) * 4;
+        f[24..26].fill(0);
+        let c = ipv4_header_checksum(&f[14..14 + ihl]);
+        f[24..26].copy_from_slice(&c.to_be_bytes());
     }
 
     fn addrs(src: SocketAddr, dst: SocketAddr) -> FrameAddrs {
@@ -510,13 +531,16 @@ mod tests {
 
         let mut tcp = good.clone();
         tcp[14 + 9] = 6;
+        fix_ipv4_csum(&mut tcp);
         assert_eq!(parse_udp_frame(&tcp), Err(ParseError::NotUdp));
 
         let mut frag = good.clone();
         frag[14 + 6..14 + 8].copy_from_slice(&0x2000u16.to_be_bytes()); // MF
+        fix_ipv4_csum(&mut frag);
         assert_eq!(parse_udp_frame(&frag), Err(ParseError::Fragment));
         let mut later = good.clone();
         later[14 + 6..14 + 8].copy_from_slice(&0x0010u16.to_be_bytes()); // offset
+        fix_ipv4_csum(&mut later);
         assert_eq!(parse_udp_frame(&later), Err(ParseError::Fragment));
 
         let mut long_ip = good.clone();
@@ -531,9 +555,14 @@ mod tests {
         long_udp[34 + 4..34 + 6].copy_from_slice(&200u16.to_be_bytes());
         assert_eq!(parse_udp_frame(&long_udp), Err(ParseError::BadLength));
 
-        let mut short_udp = good;
+        let mut short_udp = good.clone();
         short_udp[34 + 4..34 + 6].copy_from_slice(&4u16.to_be_bytes());
         assert_eq!(parse_udp_frame(&short_udp), Err(ParseError::BadLength));
+
+        // A flipped header bit (here in the TTL) breaks the header checksum.
+        let mut bad_csum = good;
+        bad_csum[14 + 8] ^= 1;
+        assert_eq!(parse_udp_frame(&bad_csum), Err(ParseError::BadChecksum));
     }
 
     #[test]
@@ -549,6 +578,7 @@ mod tests {
         f[14] = 0x46;
         let total = be16(&f, 16) + 4;
         f[16..18].copy_from_slice(&total.to_be_bytes());
+        fix_ipv4_csum(&mut f);
         let p = parse_udp_frame(&f).unwrap();
         assert_eq!(p.payload, b"opt");
         assert_eq!(p.src, src);

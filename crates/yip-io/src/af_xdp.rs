@@ -14,13 +14,14 @@
 //! and benchmarks only.
 
 pub mod frame;
+mod monitor;
 pub mod nexthop;
 mod path;
 pub(crate) mod ring;
 
 pub use path::{
-    open_xdp_data_path, NextHopEvent, XdpCounters, XdpDataPath, XdpPath, XskQueue, XskQueueConfig,
-    XSK_FRAME_HEADROOM,
+    open_xdp_data_path, socket_is_v6only, NextHopEvent, XdpCounters, XdpDataPath, XdpMonitor,
+    XdpPath, XskQueue, XskQueueConfig, XSK_FRAME_HEADROOM,
 };
 
 use std::ffi::CString;
@@ -1245,9 +1246,10 @@ impl XskSocket {
             io::Error::new(err.kind(), format!("{what}: {err}"))
         }
 
-        // SAFETY: Calling `socket(AF_XDP, SOCK_RAW, 0)` requests a raw AF_XDP socket from the kernel.
+        // SAFETY: Calling `socket(AF_XDP, SOCK_RAW | SOCK_CLOEXEC, 0)` requests a raw AF_XDP socket
+        // from the kernel (not inherited across exec).
         // It requires no initialized pointers or preconditions.
-        let fd = unsafe { libc::socket(libc::AF_XDP, libc::SOCK_RAW, 0) };
+        let fd = unsafe { libc::socket(libc::AF_XDP, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0) };
         if socket_failed(fd) {
             return Err(step("socket(AF_XDP)"));
         }

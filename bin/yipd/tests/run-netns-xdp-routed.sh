@@ -22,6 +22,21 @@
 #   (/proc/net/snmp, Udp InDatagrams / OutDatagrams) rose by fewer than 20:
 #   the rings carried the traffic.
 #
+# - after the daemons stop (SIGTERM), no XDP program is left on A's link.
+#
+# Then (EXTRA, default "filter pmtu"):
+# - filter: yipd with driver=xdp runs on the router R (xdp on ra). A UDP
+#   datagram from A to B's listen port crosses R and reaches B (transit
+#   traffic is not taken), with yipd on R bound to the wildcard and then to
+#   10.51.1.1 only; with the latter, a datagram to R's second address
+#   10.51.1.11 on the same port reaches the socket bound there. A datagram
+#   to R's listen address is taken by the AF_XDP path (rx counter).
+# - pmtu: routed, shards 1. Once the tunnel is up, the R-B link's MTU drops
+#   to 1300 (both ends). Large pings from A still cross: R's ICMP
+#   "fragmentation needed" leaves a cached path MTU exception on A (checked
+#   with `ip route get`), and A's AF_XDP path sends what exceeds it on the
+#   kernel socket, which fragments; B re-reads its lowered link MTU.
+#
 # Optional: IPERF_SECS=<n> also runs iperf3 through the tunnel for each case
 # and prints the rate. DRIVERS adds kernel-socket runs on the same topology
 # for comparison (only xdp runs are checked for AF_XDP use):
@@ -37,6 +52,7 @@ YIPD="$(readlink -f "$YIPD")"
 SHARD_COUNTS="${SHARD_COUNTS:-1 2}"
 TOPOLOGIES="${TOPOLOGIES:-direct routed nat}"
 DRIVERS="${DRIVERS:-xdp}"
+EXTRA="${EXTRA-filter pmtu}"
 IPERF_SECS="${IPERF_SECS:-}"
 FLOOD=200
 
@@ -44,7 +60,7 @@ if [ "$(id -u)" -ne 0 ]; then
     echo "SKIP run-netns-xdp-routed: needs root"
     exit 0
 fi
-for tool in ip iptables ping; do
+for tool in ip iptables ping socat timeout; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "SKIP run-netns-xdp-routed: $tool not installed"
         exit 0
@@ -54,15 +70,15 @@ done
 NS_A=x529a NS_B=x529b NS_R=x529r
 PORT=4529
 TUN=yx529
-PID_A="" PID_B="" PID_I=""
+PID_A="" PID_B="" PID_I="" PID_R=""
 TMP="$(mktemp -d)"
 FAILED=0
 ln -s "$YIPD" "$TMP/yipctl"
 
 stop_daemons() {
-    for p in $PID_A $PID_B $PID_I; do kill "$p" 2>/dev/null || true; done
-    for p in $PID_A $PID_B $PID_I; do wait "$p" 2>/dev/null || true; done
-    PID_A="" PID_B="" PID_I=""
+    for p in $PID_A $PID_B $PID_I $PID_R; do kill "$p" 2>/dev/null || true; done
+    for p in $PID_A $PID_B $PID_I $PID_R; do wait "$p" 2>/dev/null || true; done
+    PID_A="" PID_B="" PID_I="" PID_R=""
 }
 del_ns() {
     for n in $NS_A $NS_B $NS_R; do ip netns del "$n" 2>/dev/null || true; done
@@ -140,10 +156,33 @@ udp_snmp() {
     ip netns exec "$1" awk '/^Udp:/ { if (h) { print $2, $5; exit } h = 1 }' /proc/net/snmp
 }
 
-# xsk_count <sock> <field>: a counter from `yipctl xdp status --json`.
+# xsk_count <sock> <field> [ns]: a counter from `yipctl xdp status --json`.
 xsk_count() {
-    ip netns exec $NS_A "$TMP/yipctl" xdp status -c "$1" --json \
+    ip netns exec "${3:-$NS_A}" "$TMP/yipctl" xdp status -c "$1" --json \
         | grep -o "\"$2\": *[0-9]*" | head -n1 | tr -dc '0-9\n'
+}
+
+# udp_reaches <from-ns> <to-ns> <to-ip> <tag>: one datagram sent from
+# <from-ns> to <to-ip>:PORT arrives at a socket bound there in <to-ns>.
+udp_reaches() {
+    local out="$TMP/recv.$RANDOM"
+    rm -f "$out"
+    ip netns exec "$2" timeout 4 socat -u "UDP4-RECV:$PORT,bind=$3" "OPEN:$out,creat" &
+    local pid=$!
+    sleep 0.5
+    for _ in 1 2 3; do
+        echo "probe-$4" | ip netns exec "$1" socat -u - "UDP4-SENDTO:$3:$PORT" 2>/dev/null || true
+        sleep 0.3
+        grep -q "probe-$4" "$out" 2>/dev/null && break
+    done
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    grep -q "probe-$4" "$out" 2>/dev/null
+}
+
+# xdp_left <ns> <if>: an XDP program is attached to the link.
+xdp_left() {
+    ip -n "$1" -d link show "$2" 2>/dev/null | grep -q "prog/xdp"
 }
 
 run_case() {
@@ -247,6 +286,137 @@ run_case() {
         echo "--- yipd-b log"; cat "$TMP/b.log"
     fi
     stop_daemons
+    if [ "$driver" = xdp ]; then
+        if xdp_left $NS_A a0; then
+            fail "$tag: an XDP program is still attached to a0 after SIGTERM"
+        else
+            echo "[PASS] $tag: the XDP program is gone after SIGTERM"
+        fi
+    fi
+    del_ns
+}
+
+# start_r <listen-ip>: yipd with driver=xdp on R's ra, listening on
+# <listen-ip>:PORT. Its one peer is unreachable (no route), so R sends
+# nothing that could reach A's or B's test sockets.
+start_r() {
+    local kr kp
+    kr="$("$YIPD" --genkey)"
+    kp="$("$YIPD" --genkey)"
+    conf "$(k private "$kr")" "$(k public "$kr")" ra 1 \
+        "$(k public "$kp")" 192.0.2.1 "$(k pq_public "$kp")" xdp "$TMP/r.sock" >"$TMP/r.conf"
+    sed -i "s/^listen=.*/listen=$1:$PORT/" "$TMP/r.conf"
+    rm -f "$TMP/r.sock"
+    YIP_XDP_DEBUG=1 ip netns exec $NS_R "$YIPD" "$TMP/r.conf" >"$TMP/r.log" 2>&1 &
+    PID_R=$!
+    for _ in $(seq 1 50); do
+        grep -q "AF_XDP data path on ra" "$TMP/r.log" 2>/dev/null && [ -S "$TMP/r.sock" ] && return 0
+        sleep 0.2
+    done
+    return 1
+}
+
+run_filter_case() {
+    local tag="filter" listen
+    echo "--- $tag"
+    setup_topology routed 1
+    ip -n $NS_R addr add 10.51.1.11/24 dev ra
+    for listen in 0.0.0.0 10.51.1.1; do
+        if ! start_r "$listen"; then
+            fail "$tag listen=$listen: yipd on R did not bring up AF_XDP"
+            cat "$TMP/r.log"
+            stop_daemons
+            continue
+        fi
+        if udp_reaches $NS_A $NS_B 10.51.2.2 "transit-$listen"; then
+            echo "[PASS] $tag listen=$listen: transit UDP to the port crosses R to B"
+        else
+            fail "$tag listen=$listen: transit UDP to the port was eaten on R"
+        fi
+        if [ "$listen" != 0.0.0.0 ]; then
+            if udp_reaches $NS_A $NS_R 10.51.1.11 "second-$listen"; then
+                echo "[PASS] $tag listen=$listen: UDP to R's second address reaches its socket"
+            else
+                fail "$tag listen=$listen: UDP to R's second address was eaten"
+            fi
+        fi
+        local rx0 rx1
+        rx0="$(xsk_count "$TMP/r.sock" rx_packets $NS_R)"
+        for _ in 1 2 3; do
+            echo junk | ip netns exec $NS_A socat -u - "UDP4-SENDTO:10.51.1.1:$PORT" || true
+        done
+        sleep 1.5
+        rx1="$(xsk_count "$TMP/r.sock" rx_packets $NS_R)"
+        if [ "$((rx1 - rx0))" -ge 3 ]; then
+            echo "[PASS] $tag listen=$listen: UDP to R's listen address takes the AF_XDP path"
+        else
+            fail "$tag listen=$listen: UDP to R's listen address did not reach the rings ($rx0 -> $rx1)"
+            cat "$TMP/r.log"
+        fi
+        stop_daemons
+        if xdp_left $NS_R ra; then
+            fail "$tag listen=$listen: XDP program left on ra after SIGTERM"
+        fi
+    done
+    del_ns
+}
+
+run_pmtu_case() {
+    local tag="pmtu" ok=0 got
+    echo "--- $tag"
+    setup_topology routed 1
+    local ka kb
+    ka="$("$YIPD" --genkey)"
+    kb="$("$YIPD" --genkey)"
+    conf "$(k private "$ka")" "$(k public "$ka")" a0 1 \
+        "$(k public "$kb")" "$EP_B" "$(k pq_public "$kb")" xdp "$TMP/a.sock" >"$TMP/a.conf"
+    conf "$(k private "$kb")" "$(k public "$kb")" b0 1 \
+        "$(k public "$ka")" "$EP_A" "$(k pq_public "$ka")" xdp "$TMP/b.sock" >"$TMP/b.conf"
+    rm -f "$TMP/a.sock" "$TMP/b.sock"
+    YIP_XDP_DEBUG=1 ip netns exec $NS_A "$YIPD" "$TMP/a.conf" >"$TMP/a.log" 2>&1 &
+    PID_A=$!
+    YIP_XDP_DEBUG=1 ip netns exec $NS_B "$YIPD" "$TMP/b.conf" >"$TMP/b.log" 2>&1 &
+    PID_B=$!
+    for _ in $(seq 1 50); do
+        ip -n $NS_A link show $TUN >/dev/null 2>&1 \
+            && ip -n $NS_B link show $TUN >/dev/null 2>&1 && break
+        sleep 0.2
+    done
+    ip -n $NS_A addr add 10.52.0.1/24 dev $TUN && ip -n $NS_A link set $TUN up || true
+    ip -n $NS_B addr add 10.52.0.2/24 dev $TUN && ip -n $NS_B link set $TUN up || true
+    for _ in $(seq 1 15); do
+        if ip netns exec $NS_A ping -c 1 -W 1 -s 1300 10.52.0.2 >/dev/null 2>&1; then
+            ok=1
+            break
+        fi
+    done
+    [ "$ok" -eq 1 ] || fail "$tag: no large ping across the tunnel before the MTU drop"
+    # Through the rings first, then lower the R-B path's MTU.
+    ip netns exec $NS_A ping -c 5 -i 0.2 -s 1300 10.52.0.2 >/dev/null 2>&1 || true
+    ip -n $NS_R link set rb mtu 1300
+    ip -n $NS_B link set b0 mtu 1300
+    # The first large datagrams after the drop are lost (R answers with
+    # ICMP); within a refresh (1 s) A must send around it.
+    ip netns exec $NS_A ping -c 6 -i 0.5 -W 1 -s 1300 10.52.0.2 >/dev/null 2>&1 || true
+    if ip -n $NS_A route get "$EP_B" | grep -q "mtu 1300"; then
+        echo "[PASS] $tag: A holds a cached path MTU of 1300 for $EP_B"
+    else
+        fail "$tag: no cached path MTU on A: $(ip -n $NS_A route get "$EP_B" | tr '\n' ' ')"
+    fi
+    got="$(ip netns exec $NS_A ping -c 20 -i 0.2 -W 1 -s 1300 10.52.0.2 2>/dev/null \
+        | sed -n 's/.* \([0-9]*\) received.*/\1/p')"
+    echo "      after the drop: ${got:-0}/20 large pings answered"
+    if [ "${got:-0}" -ge 18 ]; then
+        echo "[PASS] $tag: large datagrams still cross below the path MTU"
+    else
+        fail "$tag: large datagrams are lost after the path MTU dropped"
+    fi
+    grep "AF_XDP rx" "$TMP/a.log" | tail -n1 | sed 's/^/      yipd-a: /' || true
+    if [ "$FAILED" -ne 0 ]; then
+        echo "--- yipd-a log"; cat "$TMP/a.log"
+        echo "--- yipd-b log"; cat "$TMP/b.log"
+    fi
+    stop_daemons
     del_ns
 }
 
@@ -256,6 +426,9 @@ for topo in $TOPOLOGIES; do
             run_case "$topo" "$s" "$d"
         done
     done
+done
+for e in $EXTRA; do
+    "run_${e}_case"
 done
 
 if [ "$FAILED" -ne 0 ]; then

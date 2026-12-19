@@ -9,20 +9,28 @@
 //!
 //! Per shard ([`XdpPath`]): the sockets of the RX queues the shard owns. It
 //! receives from all of them and transmits on the first. A datagram whose
-//! next hop is not resolved yet, or that does not fit a frame, is sent on the
-//! kernel UDP socket instead; so is one datagram per refresh to a next hop the
-//! kernel no longer holds as confirmed, which makes the kernel re-check it.
+//! next hop is not resolved yet, or that is larger than the path MTU (the
+//! route's, learned or configured, else the interface's) or a frame, is sent
+//! on the kernel UDP socket instead; so is one datagram every few seconds to
+//! a next hop the kernel no longer holds as confirmed, which makes the kernel
+//! re-check it. Next hops come from the netlink thread (`monitor.rs`); a shard
+//! never waits on netlink.
+//!
+//! Memory: each socket's UMEM is `2 * ring_size` chunks of `chunk_size`
+//! bytes, 16 MiB at the defaults (2048, 4096), faulted in at start. One
+//! socket per RX queue: a 32-queue NIC takes 512 MiB.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use super::frame::{self, FrameAddrs};
-use super::nexthop::{self, RtNetlink};
+use super::monitor::{self, Hop, HopMsg, LinkSnap, Listen, NetMonitor, Shared};
+use super::nexthop;
 use super::ring::{ring_layout_fits, ConsRing, MappedRegion, ProdRing};
 use super::{UmemPool, UmemPoolConfig, XdpStatistics, XskBindMode, XskSocket};
 use crate::batch::ReceivedDatagram;
@@ -33,13 +41,10 @@ use crate::MAX_WIRE_DATAGRAM;
 /// (`XDP_PACKET_HEADROOM`): a received frame starts at `chunk + 256`.
 pub const XSK_FRAME_HEADROOM: usize = 256;
 
-/// How long a resolved next hop is used before it is looked up again.
-const HOP_TTL: Duration = Duration::from_secs(5);
-/// How soon an unresolved next hop is retried (meanwhile its datagrams go on
-/// the kernel socket, which makes the kernel resolve it).
-const HOP_RETRY: Duration = Duration::from_millis(250);
-/// Destinations remembered at once; the cache starts over past this.
-const MAX_HOPS: usize = 4096;
+/// TX kicks per [`XdpPath::send`]: copy mode sends at most 32 frames per
+/// kick, so this covers a 128-frame batch. What is left is kicked from the
+/// shard loop ([`XdpPath::service`]) rather than spun on here.
+const MAX_KICKS_PER_SEND: usize = 4;
 
 /// Sizes for one [`XskQueue`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,7 +93,26 @@ pub struct XskQueue {
     tx_free: Vec<u64>,
     fill_pending: Vec<u64>,
     tx_pending: Vec<libc::xdp_desc>,
+    /// UDP payload bytes of the frame in each TX chunk (by chunk index), so a
+    /// completion counts what was sent.
+    tx_payload: Vec<u32>,
     queue_id: u32,
+}
+
+/// Why a frame was not staged for TX.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageErr {
+    /// The TX ring or the TX chunk pool is full.
+    Full,
+    /// The frame could not be built.
+    Build,
+}
+
+/// TX frames the kernel completed: datagrams and UDP payload bytes.
+#[derive(Debug, Default, Clone, Copy)]
+struct Done {
+    packets: u64,
+    bytes: u64,
 }
 
 // SAFETY: an `XskQueue` exclusively owns its socket, mappings and UMEM; the
@@ -270,6 +294,7 @@ impl XskQueue {
             tx_free: (half..half * 2).rev().map(|i| i as u64 * chunk).collect(),
             fill_pending: (0..half).map(|i| i as u64 * chunk).collect(),
             tx_pending: Vec::with_capacity(64),
+            tx_payload: vec![0; half * 2],
             queue_id,
         };
         q.flush_fill();
@@ -317,54 +342,77 @@ impl XskQueue {
             .then(|| self.umem.chunk_slice(d.addr, len))
     }
 
-    /// Return completed TX chunks to the transmit pool.
-    fn reap_completions(&mut self) {
-        let mut done = [0u64; 64];
+    fn chunk_index(&self, addr: u64) -> usize {
+        (addr / self.umem.chunk_size() as u64) as usize
+    }
+
+    /// Return completed TX chunks to the transmit pool, adding what they
+    /// carried to `done`.
+    fn reap_completions(&mut self, done: &mut Done) {
+        let mut addrs = [0u64; 64];
         loop {
-            let n = self.comp.pop_batch(&mut done);
+            let n = self.comp.pop_batch(&mut addrs);
             if n == 0 {
                 break;
             }
-            self.tx_free.extend_from_slice(&done[..n]);
+            for &a in &addrs[..n] {
+                let a = a & self.chunk_mask;
+                if let Some(&b) = self.tx_payload.get(self.chunk_index(a)) {
+                    done.packets += 1;
+                    done.bytes += u64::from(b);
+                }
+                self.tx_free.push(a);
+            }
         }
     }
 
     /// Build one frame into a free TX chunk and queue its descriptor (not yet
-    /// on the ring). `false` when no chunk or ring slot is free, or `build`
-    /// declines.
-    fn stage_tx(&mut self, build: impl FnOnce(&mut [u8]) -> Option<usize>) -> bool {
+    /// on the ring). `payload` is the UDP payload length, counted once the
+    /// kernel completes the frame.
+    fn stage_tx(
+        &mut self,
+        payload: usize,
+        done: &mut Done,
+        build: impl FnOnce(&mut [u8]) -> Option<usize>,
+    ) -> Result<(), StageErr> {
         let slots = self.tx.free(self.tx_pending.len() as u32 + 1) as usize;
         if slots <= self.tx_pending.len() {
-            return false;
+            return Err(StageErr::Full);
         }
         if self.tx_free.is_empty() {
-            self.reap_completions();
+            self.reap_completions(done);
         }
         let Some(chunk) = self.tx_free.pop() else {
-            return false;
+            return Err(StageErr::Full);
         };
         let cs = self.umem.chunk_size();
         match build(self.umem.chunk_slice_mut(chunk, cs)) {
             Some(len) => {
+                let i = self.chunk_index(chunk);
+                if let Some(slot) = self.tx_payload.get_mut(i) {
+                    *slot = u32::try_from(payload).unwrap_or(u32::MAX);
+                }
                 self.tx_pending.push(libc::xdp_desc {
                     addr: chunk,
                     len: len as u32,
                     options: 0,
                 });
-                true
+                Ok(())
             }
             None => {
                 self.tx_free.push(chunk);
-                false
+                Err(StageErr::Build)
             }
         }
     }
 
-    /// Put the staged frames on the TX ring and kick the kernel to send them.
-    /// Copy mode sends from inside `sendto`, at most 32 frames a call
-    /// (answering `EAGAIN` while more are queued), so this loops until the
-    /// ring drains or the kernel stops taking frames.
-    fn submit_tx(&mut self) -> io::Result<()> {
+    /// Put the staged frames on the TX ring and kick the kernel at most
+    /// `kicks` times. Copy mode sends from inside `sendto`, at most 32 frames
+    /// a call (answering `EAGAIN` while more are queued). Frames still on the
+    /// ring after that are not lost: [`XdpPath::service`] kicks again from the
+    /// shard loop. Only a hard error (not `EAGAIN`/`EBUSY`/`ENOBUFS`) is
+    /// returned.
+    fn submit_tx(&mut self, kicks: usize, done: &mut Done) -> io::Result<()> {
         if !self.tx_pending.is_empty() {
             let n = self.tx.push_batch(&self.tx_pending);
             // stage_tx never stages more than the ring has room for.
@@ -374,10 +422,9 @@ impl XskQueue {
             }
             self.tx_pending.clear();
         }
-        let mut last_err = None;
-        for _ in 0..256 {
+        let mut res = Ok(());
+        for _ in 0..kicks {
             if self.tx.outstanding() == 0 {
-                last_err = None;
                 break;
             }
             // SAFETY: a zero-length sendto with no buffer and no address is
@@ -398,17 +445,21 @@ impl XskQueue {
             let e = io::Error::last_os_error();
             match e.raw_os_error() {
                 Some(libc::EAGAIN | libc::EBUSY | libc::ENOBUFS | libc::EINTR) => {
-                    self.reap_completions();
-                    last_err = Some(e);
+                    self.reap_completions(done);
                 }
-                _ => return Err(e),
+                _ => {
+                    res = Err(e);
+                    break;
+                }
             }
         }
-        self.reap_completions();
-        match last_err {
-            Some(e) if self.tx.outstanding() != 0 => Err(e),
-            _ => Ok(()),
-        }
+        self.reap_completions(done);
+        res
+    }
+
+    /// Frames on the TX ring the kernel has not taken yet.
+    fn tx_outstanding(&mut self) -> bool {
+        self.tx.outstanding() != 0
     }
 }
 
@@ -419,20 +470,33 @@ pub struct XdpCounters {
     pub rx_packets: AtomicU64,
     /// UDP payload bytes received through AF_XDP.
     pub rx_bytes: AtomicU64,
-    /// Datagrams sent through AF_XDP.
+    /// Datagrams sent through AF_XDP (counted when the kernel completes
+    /// the frame, not when it is queued).
     pub tx_packets: AtomicU64,
-    /// UDP payload bytes sent through AF_XDP.
+    /// UDP payload bytes sent through AF_XDP (as `tx_packets`).
     pub tx_bytes: AtomicU64,
     /// Datagrams received on the kernel UDP socket while AF_XDP was active.
     pub rx_kernel: AtomicU64,
     /// Datagrams sent on the kernel UDP socket while AF_XDP was active
-    /// (next hop unresolved, refreshing the neighbour entry, too big for a
-    /// frame, TX ring full, or a shard with no queue of its own).
+    /// (next hop unresolved, refreshing the neighbour entry, larger than the
+    /// path MTU or a frame, TX ring full, or a shard with no queue of its
+    /// own). Not drops: the kernel socket sends them.
     pub tx_kernel: AtomicU64,
-    /// Redirected frames that were not a deliverable UDP datagram.
+    /// Redirected frames that were not a deliverable UDP datagram (bad
+    /// lengths, a bad IPv4 header checksum, too long for a receive buffer).
     pub rx_malformed: AtomicU64,
-    /// Datagrams that found the TX ring or pool full and went to the kernel.
+    /// Redirected frames for a destination address this listener does not
+    /// take (the redirect program filters these; this catches a race with an
+    /// address being removed). Dropped.
+    pub rx_not_local: AtomicU64,
+    /// Of `tx_kernel`: datagrams that found the TX ring or chunk pool full.
+    /// Not drops: they went to the kernel socket.
     pub tx_ring_full: AtomicU64,
+    /// Of `tx_kernel`: datagrams whose frame could not be built.
+    pub tx_build_errors: AtomicU64,
+    /// Failed sends: a hard error kicking the TX ring, or the kernel socket
+    /// refusing a batch (`sendmmsg`/GSO), counted per failed call.
+    pub tx_errors: AtomicU64,
     /// Kernel `XDP_STATISTICS`, summed per shard (index = shard).
     pub kernel: Vec<[AtomicU64; 6]>,
 }
@@ -481,31 +545,30 @@ pub enum NextHopEvent {
     Unresolved { dst: IpAddr, reason: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Hop {
-    mac: [u8; 6],
-    src: IpAddr,
-    via: Option<IpAddr>,
-    confirmed: bool,
-}
-
-struct HopEntry {
-    hop: Result<Hop, String>,
-    checked: Instant,
+/// A shard's view of one destination.
+struct ShardHop {
+    /// `None`: asked for, or unresolved; use the kernel socket.
+    hop: Option<Hop>,
     /// Send the next datagram on the kernel socket, so the kernel re-checks a
     /// neighbour entry nothing else is using.
     kernel_once: bool,
+    /// The netlink thread has answered for this destination at least once.
+    answered: bool,
 }
 
 /// The AF_XDP data path of one shard.
 pub struct XdpPath {
     queues: Vec<XskQueue>,
-    ifindex: u32,
-    src_mac: [u8; 6],
-    if_mtu: usize,
     listen: SocketAddr,
-    nl: Option<RtNetlink>,
-    hops: HashMap<IpAddr, HopEntry>,
+    shared: Arc<Shared>,
+    updates: Receiver<HopMsg>,
+    link: LinkSnap,
+    link_gen: u64,
+    /// Destination addresses this listener takes (one address, or every
+    /// local address of the families it takes).
+    local: Arc<HashSet<IpAddr>>,
+    local_gen: u64,
+    hops: HashMap<IpAddr, ShardHop>,
     events: Vec<NextHopEvent>,
     ip_id: u16,
     counters: Arc<XdpCounters>,
@@ -518,20 +581,20 @@ pub struct XdpPath {
 impl XdpPath {
     fn new(
         queues: Vec<XskQueue>,
-        ifname: &str,
         listen: SocketAddr,
+        started: &mut monitor::Started,
         counters: Arc<XdpCounters>,
         shard: usize,
-    ) -> io::Result<Self> {
-        let ifindex = nexthop::if_index(ifname)?;
-        let link = nexthop::link_info(ifname)?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             queues,
-            ifindex,
-            src_mac: link.mac,
-            if_mtu: link.mtu,
             listen,
-            nl: None,
+            shared: Arc::clone(&started.shared),
+            updates: started.receivers.remove(0),
+            link: started.link,
+            link_gen: 0,
+            local: Arc::clone(&started.local),
+            local_gen: 0,
             hops: HashMap::new(),
             events: Vec::new(),
             ip_id: (std::process::id() as u16)
@@ -542,7 +605,7 @@ impl XdpPath {
             fallback: Vec::with_capacity(64),
             rx_descs: vec![ZERO_DESC; 64],
             rr: 0,
-        })
+        }
     }
 
     /// The sockets' fds, to wait on.
@@ -566,7 +629,8 @@ impl XdpPath {
         &self.counters
     }
 
-    /// Next-hop changes since the last call.
+    /// Next-hop changes since the last call (recorded by shard 0 only: every
+    /// shard gets the same answers).
     pub fn drain_events(&mut self) -> std::vec::Drain<'_, NextHopEvent> {
         self.events.drain(..)
     }
@@ -574,6 +638,12 @@ impl XdpPath {
     /// Whether any socket has received frames waiting.
     pub fn rx_ready(&mut self) -> bool {
         self.queues.iter_mut().any(|q| q.rx.has_entries())
+    }
+
+    /// Whether frames sit on a TX ring the kernel has not taken yet: the
+    /// shard loop should not sleep, and should call [`Self::service`].
+    pub fn tx_pending(&mut self) -> bool {
+        self.queues.iter_mut().any(XskQueue::tx_outstanding)
     }
 
     /// Store this shard's kernel `XDP_STATISTICS` in the shared counters.
@@ -604,6 +674,11 @@ impl XdpPath {
     /// socket's `recvmmsg` fills), returning how many. Each source address is
     /// in the form the kernel socket reports (IPv4-mapped on an IPv6 socket),
     /// so a peer looks the same whichever path its datagram took.
+    ///
+    /// A frame is delivered only when it is UDP to the listen port and to an
+    /// address this listener takes, as the redirect program already checked;
+    /// the check is repeated here, where an address may just have been
+    /// removed.
     pub fn recv_into(
         &mut self,
         bufs: &mut [[u8; MAX_WIRE_DATAGRAM]],
@@ -615,10 +690,15 @@ impl XdpPath {
         if nq == 0 {
             return 0;
         }
+        if let Some(l) = self.shared.local_if_changed(&mut self.local_gen) {
+            self.local = l;
+        }
         let listen_port = self.listen.port();
         let v6_socket = self.listen.is_ipv6();
+        let local = &self.local;
         let mut rx_bytes = 0u64;
         let mut malformed = 0u64;
+        let mut not_local = 0u64;
         for i in 0..nq {
             let q = &mut self.queues[(self.rr + i) % nq];
             while n < cap {
@@ -628,13 +708,13 @@ impl XdpPath {
                     break;
                 }
                 for d in &self.rx_descs[..got] {
-                    let delivered = q.rx_frame(d).and_then(|f| {
+                    let parsed = q.rx_frame(d).and_then(|f| {
                         let u = frame::parse_udp_frame(f).ok()?;
                         (u.dst.port() == listen_port && u.payload.len() <= MAX_WIRE_DATAGRAM)
                             .then_some(u)
                     });
-                    match delivered {
-                        Some(u) => {
+                    match parsed {
+                        Some(u) if local.contains(&u.dst.ip()) => {
                             bufs[n][..u.payload.len()].copy_from_slice(u.payload);
                             out[n] = ReceivedDatagram {
                                 len: u.payload.len(),
@@ -643,6 +723,7 @@ impl XdpPath {
                             rx_bytes += u.payload.len() as u64;
                             n += 1;
                         }
+                        Some(_) => not_local += 1,
                         None => malformed += 1,
                     }
                     q.fill_pending.push(d.addr & q.chunk_mask);
@@ -657,102 +738,101 @@ impl XdpPath {
         if malformed > 0 {
             c.rx_malformed.fetch_add(malformed, Ordering::Relaxed);
         }
+        if not_local > 0 {
+            c.rx_not_local.fetch_add(not_local, Ordering::Relaxed);
+        }
         n
     }
 
-    fn resolve(&mut self, dst: IpAddr) -> Result<Hop, String> {
-        if self.nl.is_none() {
-            self.nl = Some(RtNetlink::open().map_err(|e| format!("netlink socket: {e}"))?);
+    /// Apply what the netlink thread sent since the last call: next-hop
+    /// answers, and a new interface MAC or MTU. Never blocks.
+    fn sync(&mut self) {
+        if let Some(l) = self.shared.link_if_changed(&mut self.link_gen) {
+            self.link = l;
         }
-        let nl = self.nl.as_mut().expect("opened above");
-        let route = nl
-            .route_get(dst)
-            .map_err(|e| format!("route lookup: {e}"))?;
-        if route.oif != self.ifindex {
-            return Err(format!(
-                "the route leaves by interface index {}, not the AF_XDP interface (index {})",
-                route.oif, self.ifindex
-            ));
-        }
-        // A daemon bound to one address sends from it, as its kernel socket
-        // would; one bound to the wildcard uses the route's preferred source.
-        let src = if self.listen.ip().is_unspecified() {
-            route
-                .prefsrc
-                .ok_or_else(|| "the route names no source address".to_string())?
-        } else {
-            frame::unmap_v4(self.listen).ip()
-        };
-        let nh = route.next_hop(dst);
-        match nl.neigh_get(self.ifindex, nh) {
-            Ok(Some(n)) if n.usable() => Ok(Hop {
-                mac: n.mac,
-                src,
-                via: route.gateway,
-                confirmed: n.confirmed(),
-            }),
-            Ok(_) => Err(format!("no neighbour entry for next hop {nh} yet")),
-            Err(e) => Err(format!("neighbour lookup for {nh}: {e}")),
+        while let Ok(msg) = self.updates.try_recv() {
+            match msg {
+                HopMsg::Flush => self.hops.clear(),
+                HopMsg::Set { dst, hop, nudge } => {
+                    let known = self.hops.get(&dst);
+                    let answered = known.is_some_and(|e| e.answered);
+                    let prev = known.and_then(|e| e.hop);
+                    let next = hop.as_ref().ok().copied();
+                    if self.shard == 0 {
+                        // The first answer is worth a line, "not yet" or not;
+                        // after that, only a change is.
+                        let changed = !answered
+                            || match (&prev, &hop) {
+                                (Some(a), Ok(b)) => {
+                                    a.mac != b.mac || a.src != b.src || a.via != b.via
+                                }
+                                (None, Err(_)) => false,
+                                _ => true,
+                            };
+                        if changed {
+                            self.events.push(match &hop {
+                                Ok(h) => NextHopEvent::Resolved {
+                                    dst,
+                                    via: h.via,
+                                    mac: h.mac,
+                                    src: h.src,
+                                },
+                                Err(reason) => NextHopEvent::Unresolved {
+                                    dst,
+                                    reason: reason.clone(),
+                                },
+                            });
+                        }
+                    }
+                    if self.hops.len() >= monitor::MAX_HOPS && !self.hops.contains_key(&dst) {
+                        self.hops.clear();
+                    }
+                    let e = self.hops.entry(dst).or_insert(ShardHop {
+                        hop: None,
+                        kernel_once: false,
+                        answered: false,
+                    });
+                    e.hop = next;
+                    e.kernel_once |= nudge;
+                    e.answered = true;
+                }
+            }
         }
     }
 
-    /// The next hop for `dst`, looked up at most every [`HOP_TTL`] (or
-    /// [`HOP_RETRY`] while unresolved). `None`: use the kernel socket.
-    fn next_hop(&mut self, dst: IpAddr, now: Instant) -> Option<Hop> {
-        let stale = match self.hops.get(&dst) {
-            None => true,
-            Some(e) => {
-                let ttl = if e.hop.is_ok() { HOP_TTL } else { HOP_RETRY };
-                now.duration_since(e.checked) >= ttl
-            }
-        };
-        if stale {
-            let hop = self.resolve(dst);
-            let prev = self.hops.get(&dst).map(|e| e.hop.clone());
-            let changed = match (&prev, &hop) {
-                (Some(Ok(a)), Ok(b)) => a.mac != b.mac || a.src != b.src || a.via != b.via,
-                (Some(Err(_)), Err(_)) => false,
-                _ => true,
-            };
-            if changed {
-                self.events.push(match &hop {
-                    Ok(h) => NextHopEvent::Resolved {
-                        dst,
-                        via: h.via,
-                        mac: h.mac,
-                        src: h.src,
+    /// The next hop for `dst`, if a datagram to it may go out on AF_XDP now.
+    /// `None`: use the kernel socket (and ask the netlink thread, the first
+    /// time).
+    fn next_hop(&mut self, dst: IpAddr) -> Option<Hop> {
+        match self.hops.get_mut(&dst) {
+            None => {
+                if self.hops.len() >= monitor::MAX_HOPS {
+                    self.hops.clear();
+                }
+                self.hops.insert(
+                    dst,
+                    ShardHop {
+                        hop: None,
+                        kernel_once: false,
+                        answered: false,
                     },
-                    Err(reason) => NextHopEvent::Unresolved {
-                        dst,
-                        reason: reason.clone(),
-                    },
-                });
+                );
+                self.shared.request(dst);
+                None
             }
-            let kernel_once = matches!(&hop, Ok(h) if !h.confirmed);
-            if self.hops.len() >= MAX_HOPS && !self.hops.contains_key(&dst) {
-                self.hops.clear();
+            Some(e) if e.kernel_once => {
+                e.kernel_once = false;
+                None
             }
-            self.hops.insert(
-                dst,
-                HopEntry {
-                    hop,
-                    checked: now,
-                    kernel_once,
-                },
-            );
+            Some(e) => e.hop,
         }
-        let e = self.hops.get_mut(&dst)?;
-        if e.kernel_once {
-            e.kernel_once = false;
-            return None;
-        }
-        e.hop.clone().ok()
     }
 
     /// Send `tx`: on the AF_XDP socket where the next hop is known and the
-    /// frame fits, on the kernel socket `fallback_fd` otherwise. Leaves `tx`
-    /// empty with its buffers in `gso.recycle`, as [`crate::poll::flush_tx`]
-    /// does.
+    /// datagram fits the path MTU and a frame, on the kernel socket
+    /// `fallback_fd` otherwise. Leaves `tx` empty with its buffers in
+    /// `gso.recycle`, as [`crate::poll::flush_tx`] does. An error is counted
+    /// in [`XdpCounters::tx_errors`] as well as returned.
     pub fn send(
         &mut self,
         tx: &mut Vec<EgressDatagram>,
@@ -766,55 +846,68 @@ impl XdpPath {
             self.counters
                 .tx_kernel
                 .fetch_add(tx.len() as u64, Ordering::Relaxed);
-            return crate::poll::flush_tx(fallback_fd, tx, gso);
+            let r = crate::poll::flush_tx(fallback_fd, tx, gso);
+            if r.is_err() {
+                self.counters.tx_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            return r;
         }
-        let now = Instant::now();
+        self.sync();
         let mut fallback = std::mem::take(&mut self.fallback);
-        let (mut sent, mut bytes, mut full) = (0u64, 0u64, 0u64);
+        let (mut full, mut build_err) = (0u64, 0u64);
+        let mut done = Done::default();
+        let link_mtu = self.link.mtu;
+        let chunk = self.queues[0].umem.chunk_size();
         for mut dg in tx.drain(..) {
             let dst = frame::unmap_v4(dg.dst);
             let ipv6 = dst.is_ipv6();
             let flen = frame::frame_overhead(ipv6) + dg.bytes.len();
-            let fits =
-                flen - frame::ETH_HLEN <= self.if_mtu && flen <= self.queues[0].umem.chunk_size();
-            let hop = if fits {
-                self.next_hop(dst.ip(), now)
-            } else {
-                None
-            };
-            let Some(hop) = hop.filter(|h| h.src.is_ipv6() == ipv6) else {
+            let ip_len = flen - frame::ETH_HLEN;
+            let hop = self.next_hop(dst.ip()).filter(|h| {
+                let mtu = h.mtu.map_or(link_mtu, |m| (m as usize).min(link_mtu));
+                h.src.is_ipv6() == ipv6 && ip_len <= mtu && flen <= chunk
+            });
+            let Some(hop) = hop else {
                 fallback.push(dg);
                 continue;
             };
             let addrs = FrameAddrs {
                 dst_mac: hop.mac,
-                src_mac: self.src_mac,
+                src_mac: self.link.mac,
                 src: SocketAddr::new(hop.src, self.listen.port()),
                 dst,
             };
             self.ip_id = self.ip_id.wrapping_add(1);
             let id = self.ip_id;
             let payload = &dg.bytes;
-            let staged = self.queues[0]
-                .stage_tx(|buf| frame::build_udp_frame(buf, &addrs, payload, id).ok());
-            if staged {
-                sent += 1;
-                bytes += dg.bytes.len() as u64;
-                dg.bytes.clear();
-                if gso.recycle.len() < 512 {
-                    gso.recycle.push(dg);
+            let staged = self.queues[0].stage_tx(payload.len(), &mut done, |buf| {
+                frame::build_udp_frame(buf, &addrs, payload, id).ok()
+            });
+            match staged {
+                Ok(()) => {
+                    dg.bytes.clear();
+                    if gso.recycle.len() < 512 {
+                        gso.recycle.push(dg);
+                    }
                 }
-            } else {
-                full += 1;
-                fallback.push(dg);
+                Err(e) => {
+                    match e {
+                        StageErr::Full => full += 1,
+                        StageErr::Build => build_err += 1,
+                    }
+                    fallback.push(dg);
+                }
             }
         }
-        let res = self.queues[0].submit_tx();
+        let res = self.queues[0].submit_tx(MAX_KICKS_PER_SEND, &mut done);
         let c = &self.counters;
-        c.tx_packets.fetch_add(sent, Ordering::Relaxed);
-        c.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+        c.tx_packets.fetch_add(done.packets, Ordering::Relaxed);
+        c.tx_bytes.fetch_add(done.bytes, Ordering::Relaxed);
         if full > 0 {
             c.tx_ring_full.fetch_add(full, Ordering::Relaxed);
+        }
+        if build_err > 0 {
+            c.tx_build_errors.fetch_add(build_err, Ordering::Relaxed);
         }
         let kres = if fallback.is_empty() {
             Ok(())
@@ -824,14 +917,34 @@ impl XdpPath {
             crate::poll::flush_tx(fallback_fd, &mut fallback, gso)
         };
         self.fallback = fallback;
+        let errors = u64::from(res.is_err()) + u64::from(kres.is_err());
+        if errors > 0 {
+            c.tx_errors.fetch_add(errors, Ordering::Relaxed);
+        }
         res.and(kres)
     }
 
-    /// Return completed TX chunks; call once per loop iteration so the pool
-    /// refills even when nothing is being sent.
-    pub fn reap(&mut self) {
+    /// Return completed TX chunks, and kick a TX ring the kernel has not
+    /// emptied (copy mode stops after 32 frames per kick). Call once per loop
+    /// iteration so the pool refills and queued frames leave even when
+    /// nothing new is being sent.
+    pub fn service(&mut self) {
+        let mut done = Done::default();
+        let mut errors = 0u64;
         for q in &mut self.queues {
-            q.reap_completions();
+            if q.tx_outstanding() {
+                errors += u64::from(q.submit_tx(1, &mut done).is_err());
+            } else {
+                q.reap_completions(&mut done);
+            }
+        }
+        let c = &self.counters;
+        if done.packets > 0 {
+            c.tx_packets.fetch_add(done.packets, Ordering::Relaxed);
+            c.tx_bytes.fetch_add(done.bytes, Ordering::Relaxed);
+        }
+        if errors > 0 {
+            c.tx_errors.fetch_add(errors, Ordering::Relaxed);
         }
     }
 }
@@ -842,6 +955,8 @@ pub struct XdpDataPath {
     pub paths: Vec<XdpPath>,
     /// The attached redirect program; dropping it detaches the program.
     pub filter: crate::bpf::XdpRedirectFilter,
+    /// The netlink thread; dropping it stops the thread.
+    pub monitor: XdpMonitor,
     /// Bind mode of the sockets (copy or zero-copy).
     pub bound_mode: XskBindMode,
     /// RX queues on the interface (every one has a socket).
@@ -852,23 +967,63 @@ pub struct XdpDataPath {
     pub cfg: XskQueueConfig,
 }
 
+/// The AF_XDP data path's netlink thread (next hops, link and address
+/// changes); dropping this stops it.
+pub struct XdpMonitor {
+    _thread: NetMonitor,
+}
+
+/// Whether `sock` (an IPv6 socket) is `IPV6_V6ONLY`. An IPv4 socket, or one
+/// the option cannot be read from, reads as `false`.
+pub fn socket_is_v6only(sock: &std::net::UdpSocket) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut v: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `sock` is a live socket; `v` and `len` are live stack values,
+    // `len` holding `v`'s size.
+    let rc = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::IPPROTO_IPV6,
+            libc::IPV6_V6ONLY,
+            std::ptr::addr_of_mut!(v).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    rc == 0 && v != 0
+}
+
 /// Bind one AF_XDP socket per RX queue of `ifname`, give queue `q` to shard
-/// `q % shards`, then attach the redirect program for `listen`'s port.
+/// `q % shards`, start the netlink thread, then attach the redirect program
+/// for `listen`.
 ///
 /// Every queue gets a socket, so the NIC's RSS cannot steer a datagram to a
 /// queue nobody reads; a queue missing from the map would still pass its
 /// packets to the kernel stack (`XDP_PASS`), where the shards' kernel sockets
 /// pick them up. `attach_flags` is an `XDP_FLAGS_*` mode (0: native, then
-/// generic).
+/// generic). `v6only` is the listening socket's `IPV6_V6ONLY` (see
+/// [`socket_is_v6only`]): a `[::]` listener without it also takes IPv4.
+///
+/// The program takes only UDP to `listen`'s port, to an address the listener
+/// takes, sent to the interface's MAC; everything else (transit traffic on a
+/// router, other local addresses when bound to one, other MACs, VLAN-tagged
+/// frames) goes to the kernel stack.
+///
+/// Steering: the NIC's RSS hash picks the queue, and with it the shard, by
+/// the outer addresses and ports, so all of one peer's datagrams land on one
+/// shard. The kernel socket path spreads a peer's data packets over the
+/// shards by their counter (`steer_by_counter`); the AF_XDP path does not.
 pub fn open_xdp_data_path(
     ifname: &str,
     shards: usize,
     mode: Option<&str>,
     attach_flags: u32,
     listen: SocketAddr,
+    v6only: bool,
     cfg: XskQueueConfig,
 ) -> io::Result<XdpDataPath> {
     let shards = shards.max(1);
+    let ifindex = nexthop::if_index(ifname)?;
     // Queues in use, from ethtool; a driver that reports no channels gets one
     // socket on queue 0, and the redirect passes the other queues' packets to
     // the kernel socket.
@@ -884,22 +1039,33 @@ pub fn open_xdp_data_path(
         queue_fds.push((q, xq.fd()));
         per_shard[q as usize % shards].push(xq);
     }
+    let mut started = NetMonitor::start(ifindex, Listen::new(listen, v6only), shards)?;
+    let (mac_map_fd, local_v4_fd, local_v6_fd) = started.map_fds;
     let max_frame = u32::try_from(cfg.max_rx_frame()).unwrap_or(u32::MAX);
-    let filter = crate::bpf::XdpRedirectFilter::try_attach(
+    let filter = crate::bpf::XdpRedirectFilter::try_attach_filtered(
         ifname,
-        listen.port(),
         &queue_fds,
         attach_flags,
-        max_frame,
+        crate::bpf::XdpFilterSpec {
+            listen_port: listen.port(),
+            xsk_map_fd: -1,
+            mac_map_fd,
+            local_v4_fd,
+            local_v6_fd,
+            max_frame,
+        },
     )?;
     let paths = per_shard
         .into_iter()
         .enumerate()
-        .map(|(s, qs)| XdpPath::new(qs, ifname, listen, Arc::clone(&counters), s))
-        .collect::<io::Result<Vec<_>>>()?;
+        .map(|(s, qs)| XdpPath::new(qs, listen, &mut started, Arc::clone(&counters), s))
+        .collect();
     Ok(XdpDataPath {
         paths,
         filter,
+        monitor: XdpMonitor {
+            _thread: started.monitor,
+        },
         bound_mode,
         queues,
         counters,

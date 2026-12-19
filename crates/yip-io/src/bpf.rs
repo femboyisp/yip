@@ -25,15 +25,19 @@ pub enum BpfFilterStatus {
 // BPF syscall command constants
 pub const BPF_MAP_CREATE: libc::c_int = 0;
 pub const BPF_MAP_UPDATE_ELEM: libc::c_int = 2;
+pub const BPF_MAP_DELETE_ELEM: libc::c_int = 3;
 pub const BPF_PROG_LOAD: libc::c_int = 5;
 pub const BPF_LINK_CREATE: libc::c_int = 28;
 
 // BPF types
+pub const BPF_MAP_TYPE_HASH: u32 = 1;
+pub const BPF_MAP_TYPE_ARRAY: u32 = 2;
 pub const BPF_MAP_TYPE_XSKMAP: u32 = 17;
 pub const BPF_PROG_TYPE_XDP: u32 = 6;
 pub const BPF_XDP: u32 = 37;
 
 // BPF helper function IDs
+pub const BPF_FUNC_MAP_LOOKUP_ELEM: i32 = 1;
 pub const BPF_FUNC_REDIRECT_MAP: i32 = 51;
 
 // XDP return actions
@@ -45,6 +49,7 @@ pub const BPF_PSEUDO_MAP_FD: u8 = 1;
 // eBPF instruction encoding constants
 pub const BPF_LD: u8 = 0x00;
 pub const BPF_LDX: u8 = 0x01;
+pub const BPF_ST: u8 = 0x02;
 pub const BPF_ALU64: u8 = 0x07;
 pub const BPF_JMP: u8 = 0x05;
 
@@ -79,6 +84,9 @@ pub const R3: u8 = 3;
 pub const R4: u8 = 4;
 pub const R5: u8 = 5;
 pub const R6: u8 = 6;
+pub const R7: u8 = 7;
+pub const R8: u8 = 8;
+pub const R10: u8 = 10;
 
 /// 8-byte eBPF instruction binary layout matching Linux kernel ABI (`struct bpf_insn`).
 #[repr(C)]
@@ -150,6 +158,16 @@ impl BpfInsn {
 
     pub const fn jne_imm(dst: u8, imm: i32, off: i16) -> Self {
         Self::new(BPF_JMP | BPF_JNE | BPF_K, dst, 0, off, imm)
+    }
+
+    /// `if dst != src goto +off` (64-bit registers).
+    pub const fn jne_reg(dst: u8, src: u8, off: i16) -> Self {
+        Self::new(BPF_JMP | BPF_JNE | BPF_X, dst, src, off, 0)
+    }
+
+    /// `*(u32 *)(dst + off) = imm`.
+    pub const fn st_mem_w(dst: u8, off: i16, imm: i32) -> Self {
+        Self::new(BPF_ST | BPF_MEM | BPF_W, dst, 0, off, imm)
     }
 
     pub const fn call_helper(func: i32) -> Self {
@@ -281,6 +299,246 @@ pub fn bpf_map_update_xsk(map_fd: RawFd, queue_id: u32, xsk_fd: RawFd) -> io::Re
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Create a BPF map of `map_type` (`BPF_MAP_TYPE_HASH`, `BPF_MAP_TYPE_ARRAY`, ...).
+pub fn bpf_map_create(
+    map_type: u32,
+    key_size: u32,
+    value_size: u32,
+    max_entries: u32,
+) -> io::Result<RawFd> {
+    let mut attr = BpfAttr { pad: [0u8; 152] };
+    attr.map_create = BpfMapCreateAttr {
+        map_type,
+        key_size,
+        value_size,
+        max_entries,
+        map_flags: 0,
+    };
+    // SAFETY: BPF_MAP_CREATE with a pointer to a stack-local, fully initialised
+    // BpfAttr of the size passed.
+    let res = unsafe {
+        sys_bpf(
+            BPF_MAP_CREATE,
+            std::ptr::addr_of!(attr).cast::<libc::c_void>(),
+            std::mem::size_of::<BpfAttr>(),
+        )
+    };
+    if res < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(res as RawFd)
+}
+
+fn map_elem_op(
+    cmd: libc::c_int,
+    map_fd: RawFd,
+    key: &[u8],
+    value: Option<&[u8]>,
+) -> io::Result<()> {
+    let mut attr = BpfAttr { pad: [0u8; 152] };
+    attr.map_elem = BpfMapElemAttr {
+        map_fd: map_fd as u32,
+        _pad: 0,
+        key: key.as_ptr() as u64,
+        value: value.map_or(0, |v| v.as_ptr() as u64),
+        flags: 0,
+    };
+    // SAFETY: `attr` is a stack-local BpfAttr of the size passed; `key` and
+    // `value` are live slices that outlive the call. The kernel reads exactly
+    // the map's key and value sizes from them, which callers match (an
+    // undersized slice is refused before the call).
+    let res = unsafe {
+        sys_bpf(
+            cmd,
+            std::ptr::addr_of!(attr).cast::<libc::c_void>(),
+            std::mem::size_of::<BpfAttr>(),
+        )
+    };
+    if res < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Insert or replace `key` -> `value` in `map_fd`. `key` and `value` must be
+/// exactly the map's key and value sizes.
+pub fn bpf_map_update(map_fd: RawFd, key: &[u8], value: &[u8]) -> io::Result<()> {
+    map_elem_op(BPF_MAP_UPDATE_ELEM, map_fd, key, Some(value))
+}
+
+/// Remove `key` from `map_fd` (`Ok` when it was not there).
+pub fn bpf_map_delete(map_fd: RawFd, key: &[u8]) -> io::Result<()> {
+    match map_elem_op(BPF_MAP_DELETE_ELEM, map_fd, key, None) {
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+        r => r,
+    }
+}
+
+/// The maps and limits of the filtering redirect program
+/// ([`bpf_prog_assemble_xdp_filtered`], #531).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XdpFilterSpec {
+    /// UDP port the daemon listens on.
+    pub listen_port: u16,
+    /// `BPF_MAP_TYPE_XSKMAP`, keyed by RX queue.
+    pub xsk_map_fd: RawFd,
+    /// `BPF_MAP_TYPE_ARRAY` of one 8-byte entry (key 0): the interface's MAC in
+    /// its first 6 bytes. Frames to any other destination MAC are passed.
+    pub mac_map_fd: RawFd,
+    /// `BPF_MAP_TYPE_HASH` with 4-byte keys: the IPv4 destinations to take
+    /// (the listen address, or every local address for a wildcard listen).
+    /// `None`: pass every IPv4 frame.
+    pub local_v4_fd: Option<RawFd>,
+    /// As `local_v4_fd`, with 16-byte IPv6 keys.
+    pub local_v6_fd: Option<RawFd>,
+    /// Longest frame to redirect (see [`bpf_prog_assemble_xdp_max_len`]).
+    pub max_frame: u32,
+}
+
+fn ld_map_fd(code: &mut Vec<(BpfInsn, Option<u8>)>, reg: u8, fd: RawFd) {
+    code.push((
+        BpfInsn::new(BPF_LD | BPF_DW | BPF_IMM, reg, BPF_PSEUDO_MAP_FD, 0, fd),
+        None,
+    ));
+    code.push((BpfInsn::new(0, 0, 0, 0, 0), None));
+}
+
+/// The redirect program the AF_XDP data path attaches (#531). It takes a
+/// frame only when all of these hold, and passes everything else to the
+/// kernel stack (`XDP_PASS`), where the daemon's kernel UDP socket, the
+/// forwarding path or another listener gets it:
+/// - no longer than `max_frame`, not an IPv4 fragment;
+/// - UDP to `listen_port` (IPv6: no extension headers);
+/// - the destination IP is in the family's local-address map (a family with
+///   no map is never taken: a v4-only listener does not take IPv6);
+/// - the destination MAC is the interface's (from the MAC map).
+///
+/// Comparisons are register to register on zero-extended loads, so no
+/// immediate is sign-extended. Map lookups use the packet bytes as the key,
+/// after the bounds check that covers them; r7 (data) and r8 (data end)
+/// survive the helper calls.
+pub fn bpf_prog_assemble_xdp_filtered(spec: &XdpFilterSpec) -> Vec<BpfInsn> {
+    const IPV4: u8 = 0;
+    const CHECK_MAC: u8 = 1;
+    const PASS: u8 = 2;
+    let eth_p_ip = (0x0800u16).to_be() as i32;
+    let eth_p_ipv6 = (0x86ddu16).to_be() as i32;
+    let udp_port = spec.listen_port.to_be() as i32;
+    let frag_mask = (0x3fffu16).to_be() as i32;
+    let max_frame = i32::try_from(spec.max_frame).unwrap_or(i32::MAX);
+
+    let mut code: Vec<(BpfInsn, Option<u8>)> = Vec::with_capacity(96);
+    let mut labels: Vec<(u8, usize)> = Vec::with_capacity(3);
+    let op = |c: &mut Vec<(BpfInsn, Option<u8>)>, i: BpfInsn| c.push((i, None));
+    let jmp = |c: &mut Vec<(BpfInsn, Option<u8>)>, i: BpfInsn, l: u8| c.push((i, Some(l)));
+
+    // r6 = ctx; r7 = data; r8 = data_end
+    op(&mut code, BpfInsn::mov64_reg(R6, R1));
+    op(&mut code, BpfInsn::ldx_mem_w(R7, R6, 0));
+    op(&mut code, BpfInsn::ldx_mem_w(R8, R6, 4));
+    op(&mut code, BpfInsn::mov64_reg(R4, R7));
+    op(&mut code, BpfInsn::add64_imm(R4, max_frame));
+    jmp(&mut code, BpfInsn::jgt_reg(R8, R4, 0), PASS);
+    op(&mut code, BpfInsn::mov64_reg(R4, R7));
+    op(&mut code, BpfInsn::add64_imm(R4, 14));
+    jmp(&mut code, BpfInsn::jgt_reg(R4, R8, 0), PASS);
+    op(&mut code, BpfInsn::ldx_mem_h(R4, R7, 12));
+    if spec.local_v4_fd.is_some() {
+        jmp(&mut code, BpfInsn::jeq_imm(R4, eth_p_ip, 0), IPV4);
+    }
+    match spec.local_v6_fd {
+        Some(v6) => {
+            jmp(&mut code, BpfInsn::jne_imm(R4, eth_p_ipv6, 0), PASS);
+            op(&mut code, BpfInsn::mov64_reg(R4, R7));
+            op(&mut code, BpfInsn::add64_imm(R4, 62)); // 14 eth + 40 ip6 + 8 udp
+            jmp(&mut code, BpfInsn::jgt_reg(R4, R8, 0), PASS);
+            op(&mut code, BpfInsn::ldx_mem_b(R4, R7, 20)); // ip6->nexthdr
+            jmp(&mut code, BpfInsn::jne_imm(R4, 17, 0), PASS);
+            op(&mut code, BpfInsn::ldx_mem_h(R4, R7, 56)); // udp->dest
+            jmp(&mut code, BpfInsn::jne_imm(R4, udp_port, 0), PASS);
+            ld_map_fd(&mut code, R1, v6);
+            op(&mut code, BpfInsn::mov64_reg(R2, R7));
+            op(&mut code, BpfInsn::add64_imm(R2, 38)); // ip6->daddr
+            op(&mut code, BpfInsn::call_helper(BPF_FUNC_MAP_LOOKUP_ELEM));
+            jmp(&mut code, BpfInsn::jeq_imm(R0, 0, 0), PASS);
+            jmp(&mut code, BpfInsn::ja(0), CHECK_MAC);
+        }
+        None => jmp(&mut code, BpfInsn::ja(0), PASS),
+    }
+    if let Some(v4) = spec.local_v4_fd {
+        labels.push((IPV4, code.len()));
+        op(&mut code, BpfInsn::mov64_reg(R4, R7));
+        op(&mut code, BpfInsn::add64_imm(R4, 42)); // 14 eth + 20 ip + 8 udp
+        jmp(&mut code, BpfInsn::jgt_reg(R4, R8, 0), PASS);
+        op(&mut code, BpfInsn::ldx_mem_b(R4, R7, 23)); // ip->protocol
+        jmp(&mut code, BpfInsn::jne_imm(R4, 17, 0), PASS);
+        op(&mut code, BpfInsn::ldx_mem_h(R4, R7, 20)); // ip->frag_off
+        op(&mut code, BpfInsn::and64_imm(R4, frag_mask));
+        jmp(&mut code, BpfInsn::jne_imm(R4, 0, 0), PASS);
+        op(&mut code, BpfInsn::ldx_mem_b(R5, R7, 14)); // ip->version_ihl
+        op(&mut code, BpfInsn::and64_imm(R5, 0x0f));
+        op(&mut code, BpfInsn::lsh64_imm(R5, 2));
+        op(&mut code, BpfInsn::mov64_reg(R4, R7));
+        op(&mut code, BpfInsn::add64_imm(R4, 14));
+        op(&mut code, BpfInsn::add64_reg(R4, R5)); // r4 = UDP header
+        op(&mut code, BpfInsn::mov64_reg(R5, R4));
+        op(&mut code, BpfInsn::add64_imm(R5, 8));
+        jmp(&mut code, BpfInsn::jgt_reg(R5, R8, 0), PASS);
+        op(&mut code, BpfInsn::ldx_mem_h(R4, R4, 2)); // udp->dest
+        jmp(&mut code, BpfInsn::jne_imm(R4, udp_port, 0), PASS);
+        ld_map_fd(&mut code, R1, v4);
+        op(&mut code, BpfInsn::mov64_reg(R2, R7));
+        op(&mut code, BpfInsn::add64_imm(R2, 30)); // ip->daddr
+        op(&mut code, BpfInsn::call_helper(BPF_FUNC_MAP_LOOKUP_ELEM));
+        jmp(&mut code, BpfInsn::jeq_imm(R0, 0, 0), PASS);
+    }
+    // Destination MAC == the interface's (MAC map, key 0).
+    labels.push((CHECK_MAC, code.len()));
+    op(&mut code, BpfInsn::st_mem_w(R10, -4, 0));
+    ld_map_fd(&mut code, R1, spec.mac_map_fd);
+    op(&mut code, BpfInsn::mov64_reg(R2, R10));
+    op(&mut code, BpfInsn::add64_imm(R2, -4));
+    op(&mut code, BpfInsn::call_helper(BPF_FUNC_MAP_LOOKUP_ELEM));
+    jmp(&mut code, BpfInsn::jeq_imm(R0, 0, 0), PASS);
+    for off in [0i16, 2, 4] {
+        op(&mut code, BpfInsn::ldx_mem_h(R1, R0, off));
+        op(&mut code, BpfInsn::ldx_mem_h(R2, R7, off));
+        jmp(&mut code, BpfInsn::jne_reg(R1, R2, 0), PASS);
+    }
+    // bpf_redirect_map(xsk_map, ctx->rx_queue_index, XDP_PASS)
+    ld_map_fd(&mut code, R1, spec.xsk_map_fd);
+    op(&mut code, BpfInsn::ldx_mem_w(R2, R6, 16));
+    op(&mut code, BpfInsn::mov64_imm(R3, XDP_PASS));
+    op(&mut code, BpfInsn::call_helper(BPF_FUNC_REDIRECT_MAP));
+    op(&mut code, BpfInsn::exit());
+    labels.push((PASS, code.len()));
+    op(&mut code, BpfInsn::mov64_imm(R0, XDP_PASS));
+    op(&mut code, BpfInsn::exit());
+
+    code.iter()
+        .enumerate()
+        .map(|(idx, (insn, target))| match target {
+            None => *insn,
+            Some(l) => {
+                let at = labels
+                    .iter()
+                    .find(|(name, _)| name == l)
+                    .map(|(_, at)| *at)
+                    .expect("every jump names a defined label");
+                // Programs here are under 100 instructions: offsets fit i16.
+                let off = (at as i64 - idx as i64 - 1) as i16;
+                BpfInsn { off, ..*insn }
+            }
+        })
+        .collect()
+}
+
+/// Load [`bpf_prog_assemble_xdp_filtered`]'s program; on a verifier refusal
+/// the error carries the tail of the verifier log.
+pub fn bpf_prog_load_xdp_filtered(spec: &XdpFilterSpec) -> io::Result<RawFd> {
+    load_with_log(&bpf_prog_assemble_xdp_filtered(spec))
 }
 
 /// The longest frame [`bpf_prog_assemble_xdp`] redirects: a 2048-byte UMEM
@@ -426,12 +684,21 @@ pub fn bpf_prog_load_xdp_max_len(
     xsk_map_fd: RawFd,
     max_frame: u32,
 ) -> io::Result<RawFd> {
-    let insns = bpf_prog_assemble_xdp_max_len(listen_port, xsk_map_fd, max_frame);
-    match prog_load(&insns, None) {
+    load_with_log(&bpf_prog_assemble_xdp_max_len(
+        listen_port,
+        xsk_map_fd,
+        max_frame,
+    ))
+}
+
+/// Load `insns` as an XDP program; when the verifier refuses it, retry with a
+/// log buffer so the error says why.
+fn load_with_log(insns: &[BpfInsn]) -> io::Result<RawFd> {
+    match prog_load(insns, None) {
         Ok(fd) => Ok(fd),
         Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EACCES)) => {
             let mut log = vec![0u8; 64 * 1024];
-            match prog_load(&insns, Some(&mut log)) {
+            match prog_load(insns, Some(&mut log)) {
                 Ok(fd) => Ok(fd),
                 Err(e2) => {
                     let end = log.iter().position(|&b| b == 0).unwrap_or(log.len());
@@ -493,8 +760,69 @@ pub const XDP_FLAGS_SKB_MODE: u32 = 1 << 1;
 pub const XDP_FLAGS_DRV_MODE: u32 = 1 << 2;
 pub const XDP_FLAGS_HW_MODE: u32 = 1 << 3;
 
-fn netlink_attach_xdp_with_flags(ifindex: u32, prog_fd: RawFd, flags: u32) -> io::Result<RawFd> {
-    // SAFETY: Invokes socket() to allocate an AF_NETLINK socket for ROUTE subsystem.
+/// Attach only when no program is attached yet (`XDP_FLAGS_UPDATE_IF_NOEXIST`):
+/// never replace another program on the interface.
+pub const XDP_FLAGS_UPDATE_IF_NOEXIST: u32 = 1 << 0;
+/// Replace (or detach) only the program named by `IFLA_XDP_EXPECTED_FD`.
+pub const XDP_FLAGS_REPLACE: u32 = 1 << 4;
+const XDP_FLAGS_MODES: u32 = XDP_FLAGS_SKB_MODE | XDP_FLAGS_DRV_MODE | XDP_FLAGS_HW_MODE;
+
+const IFLA_XDP: u16 = 43;
+const IFLA_XDP_FD: u16 = 1;
+const IFLA_XDP_FLAGS: u16 = 3;
+const IFLA_XDP_EXPECTED_FD: u16 = 8;
+
+/// The `RTM_SETLINK` request that sets `fd` as `ifindex`'s XDP program (`-1`
+/// detaches), with `flags`, and `expected_fd` as `IFLA_XDP_EXPECTED_FD`.
+pub fn build_xdp_setlink_request(
+    ifindex: u32,
+    fd: RawFd,
+    flags: u32,
+    expected_fd: Option<RawFd>,
+) -> Vec<u8> {
+    fn attr(b: &mut Vec<u8>, ty: u16, data: &[u8]) {
+        b.extend_from_slice(&((4 + data.len()) as u16).to_ne_bytes());
+        b.extend_from_slice(&ty.to_ne_bytes());
+        b.extend_from_slice(data);
+        while !b.len().is_multiple_of(4) {
+            b.push(0);
+        }
+    }
+    let mut nested = Vec::with_capacity(32);
+    attr(&mut nested, IFLA_XDP_FD, &fd.to_ne_bytes());
+    if flags != 0 {
+        attr(&mut nested, IFLA_XDP_FLAGS, &flags.to_ne_bytes());
+    }
+    if let Some(e) = expected_fd {
+        attr(&mut nested, IFLA_XDP_EXPECTED_FD, &e.to_ne_bytes());
+    }
+    let mut b = Vec::with_capacity(64);
+    b.extend_from_slice(&0u32.to_ne_bytes()); // length, patched below
+    b.extend_from_slice(&libc::RTM_SETLINK.to_ne_bytes());
+    b.extend_from_slice(&((libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16).to_ne_bytes());
+    b.extend_from_slice(&1u32.to_ne_bytes()); // seq
+    b.extend_from_slice(&0u32.to_ne_bytes()); // port id
+                                              // struct ifinfomsg: family, pad, type, index, flags, change
+    b.push(libc::AF_UNSPEC as u8);
+    b.push(0);
+    b.extend_from_slice(&0u16.to_ne_bytes());
+    b.extend_from_slice(&(ifindex as i32).to_ne_bytes());
+    b.extend_from_slice(&0u32.to_ne_bytes());
+    b.extend_from_slice(&0u32.to_ne_bytes());
+    attr(&mut b, libc::NLA_F_NESTED as u16 | IFLA_XDP, &nested);
+    let len = b.len() as u32;
+    b[0..4].copy_from_slice(&len.to_ne_bytes());
+    b
+}
+
+/// Send one `RTM_SETLINK` XDP request and wait for its ACK.
+fn netlink_set_xdp(
+    ifindex: u32,
+    fd: RawFd,
+    flags: u32,
+    expected_fd: Option<RawFd>,
+) -> io::Result<()> {
+    // SAFETY: plain socket(2) for a NETLINK_ROUTE socket; the result is checked.
     let nl_sock = unsafe {
         libc::socket(
             libc::AF_NETLINK,
@@ -506,102 +834,15 @@ fn netlink_attach_xdp_with_flags(ifindex: u32, prog_fd: RawFd, flags: u32) -> io
         return Err(io::Error::last_os_error());
     }
     let _sock_guard = AutoCloseFd(nl_sock);
-
-    #[repr(C)]
-    struct NlReq {
-        nlh: libc::nlmsghdr,
-        ifi: libc::ifinfomsg,
-        xdp_hdr: libc::nlattr,
-        fd_hdr: libc::nlattr,
-        fd_val: i32,
-    }
-
-    #[repr(C)]
-    struct NlReqWithFlags {
-        nlh: libc::nlmsghdr,
-        ifi: libc::ifinfomsg,
-        xdp_hdr: libc::nlattr,
-        fd_hdr: libc::nlattr,
-        fd_val: i32,
-        flags_hdr: libc::nlattr,
-        flags_val: u32,
-    }
-
-    let fd_attr_len = std::mem::size_of::<libc::nlattr>() + std::mem::size_of::<i32>();
-    let flags_attr_len = if flags != 0 {
-        std::mem::size_of::<libc::nlattr>() + std::mem::size_of::<u32>()
-    } else {
-        0
-    };
-    let xdp_attr_len = std::mem::size_of::<libc::nlattr>() + fd_attr_len + flags_attr_len;
-    let total_len = std::mem::size_of::<libc::nlmsghdr>()
-        + std::mem::size_of::<libc::ifinfomsg>()
-        + xdp_attr_len;
-
-    let send_ret = if flags != 0 {
-        // SAFETY: Zeroed NlReqWithFlags POD structure is safely formatted before sending.
-        let mut req: NlReqWithFlags = unsafe { std::mem::zeroed() };
-        req.nlh.nlmsg_len = total_len as u32;
-        req.nlh.nlmsg_type = libc::RTM_SETLINK;
-        req.nlh.nlmsg_flags = (libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16;
-        req.nlh.nlmsg_seq = 1;
-        req.ifi.ifi_family = libc::AF_UNSPEC as u8;
-        req.ifi.ifi_index = ifindex as i32;
-
-        req.xdp_hdr.nla_len = xdp_attr_len as u16;
-        req.xdp_hdr.nla_type = libc::NLA_F_NESTED as u16 | 43; // 43 = IFLA_XDP
-
-        req.fd_hdr.nla_len = fd_attr_len as u16;
-        req.fd_hdr.nla_type = 1; // 1 = IFLA_XDP_FD
-        req.fd_val = prog_fd;
-
-        req.flags_hdr.nla_len = flags_attr_len as u16;
-        req.flags_hdr.nla_type = 3; // 3 = IFLA_XDP_FLAGS
-        req.flags_val = flags;
-
-        // SAFETY: Sending exactly total_len bytes from stack-local req to valid open netlink socket.
-        unsafe {
-            libc::send(
-                nl_sock,
-                std::ptr::addr_of!(req).cast::<libc::c_void>(),
-                total_len,
-                0,
-            )
-        }
-    } else {
-        // SAFETY: Zeroed NlReq POD structure is safely formatted before sending.
-        let mut req: NlReq = unsafe { std::mem::zeroed() };
-        req.nlh.nlmsg_len = total_len as u32;
-        req.nlh.nlmsg_type = libc::RTM_SETLINK;
-        req.nlh.nlmsg_flags = (libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16;
-        req.nlh.nlmsg_seq = 1;
-        req.ifi.ifi_family = libc::AF_UNSPEC as u8;
-        req.ifi.ifi_index = ifindex as i32;
-
-        req.xdp_hdr.nla_len = xdp_attr_len as u16;
-        req.xdp_hdr.nla_type = libc::NLA_F_NESTED as u16 | 43; // 43 = IFLA_XDP
-
-        req.fd_hdr.nla_len = fd_attr_len as u16;
-        req.fd_hdr.nla_type = 1; // 1 = IFLA_XDP_FD
-        req.fd_val = prog_fd;
-
-        // SAFETY: Sending exactly total_len bytes from stack-local req to valid open netlink socket.
-        unsafe {
-            libc::send(
-                nl_sock,
-                std::ptr::addr_of!(req).cast::<libc::c_void>(),
-                total_len,
-                0,
-            )
-        }
-    };
-    if send_ret < 0 {
+    let req = build_xdp_setlink_request(ifindex, fd, flags, expected_fd);
+    // SAFETY: `req` is a live buffer of `req.len()` bytes; the socket is open.
+    let sent = unsafe { libc::send(nl_sock, req.as_ptr().cast::<libc::c_void>(), req.len(), 0) };
+    if sent < 0 {
         return Err(io::Error::last_os_error());
     }
-
-    let mut buf = [0u8; 256];
-    // SAFETY: Receiving netlink reply into stack-allocated buffer.
-    let recv_ret = unsafe {
+    let mut buf = [0u8; 512];
+    // SAFETY: receiving into a stack buffer of the length passed.
+    let n = unsafe {
         libc::recv(
             nl_sock,
             buf.as_mut_ptr().cast::<libc::c_void>(),
@@ -609,31 +850,38 @@ fn netlink_attach_xdp_with_flags(ifindex: u32, prog_fd: RawFd, flags: u32) -> io
             0,
         )
     };
-    if recv_ret < 0 {
+    if n < 0 {
         return Err(io::Error::last_os_error());
     }
-
-    if recv_ret as usize
-        >= std::mem::size_of::<libc::nlmsghdr>() + std::mem::size_of::<libc::nlmsgerr>()
-    {
-        // SAFETY: Byte offsets are bounds-checked by recv_ret check above; read_unaligned prevents alignment UB.
-        let nlh = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<libc::nlmsghdr>()) };
-        if nlh.nlmsg_type == libc::NLMSG_ERROR as u16 {
-            // SAFETY: Byte offset arithmetic strictly within buffer bounds; read_unaligned avoids alignment preconditions.
-            let err = unsafe {
-                std::ptr::read_unaligned(
-                    buf.as_ptr()
-                        .add(std::mem::size_of::<libc::nlmsghdr>())
-                        .cast::<libc::nlmsgerr>(),
-                )
-            };
-            if err.error != 0 {
-                return Err(io::Error::from_raw_os_error(-err.error));
-            }
+    let n = n as usize;
+    // nlmsghdr (16 bytes), then for NLMSG_ERROR an i32 error code.
+    if n >= 20 && u16::from_ne_bytes([buf[4], buf[5]]) == libc::NLMSG_ERROR as u16 {
+        let code = i32::from_ne_bytes([buf[16], buf[17], buf[18], buf[19]]);
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(code.saturating_neg()));
         }
     }
+    Ok(())
+}
 
+/// Attach `prog_fd` to `ifindex` over netlink, only if no XDP program is
+/// attached there yet (`XDP_FLAGS_UPDATE_IF_NOEXIST`; `EBUSY` otherwise).
+fn netlink_attach_xdp_with_flags(ifindex: u32, prog_fd: RawFd, flags: u32) -> io::Result<RawFd> {
+    netlink_set_xdp(ifindex, prog_fd, flags | XDP_FLAGS_UPDATE_IF_NOEXIST, None)?;
     Ok(prog_fd)
+}
+
+/// Detach `prog_fd` from `ifindex`, attached over netlink in `flags`' mode,
+/// only if it is still the attached program (`XDP_FLAGS_REPLACE` with
+/// `IFLA_XDP_EXPECTED_FD`, Linux 5.7+): a program someone attached since is
+/// left alone (`EEXIST`).
+pub fn netlink_detach_xdp(ifindex: u32, prog_fd: RawFd, flags: u32) -> io::Result<()> {
+    netlink_set_xdp(
+        ifindex,
+        -1,
+        (flags & XDP_FLAGS_MODES) | XDP_FLAGS_REPLACE,
+        Some(prog_fd),
+    )
 }
 
 /// Attaches an XDP program to the network interface specified by `ifindex`.
@@ -838,6 +1086,35 @@ impl XdpRedirectFilter {
         flags: u32,
         max_frame: u32,
     ) -> io::Result<Self> {
+        Self::attach_inner(ifname, queue_fds, flags, |map_fd| {
+            bpf_prog_load_xdp_max_len(listen_port, map_fd, max_frame)
+        })
+    }
+
+    /// [`Self::try_attach`] with the filtering program
+    /// ([`bpf_prog_assemble_xdp_filtered`]): only frames to one of this host's
+    /// addresses (`spec`'s maps) and the interface's MAC are redirected. The
+    /// XSK map is created here; `spec.xsk_map_fd` is ignored.
+    pub fn try_attach_filtered(
+        ifname: &str,
+        queue_fds: &[(u32, RawFd)],
+        flags: u32,
+        spec: XdpFilterSpec,
+    ) -> io::Result<Self> {
+        Self::attach_inner(ifname, queue_fds, flags, |map_fd| {
+            bpf_prog_load_xdp_filtered(&XdpFilterSpec {
+                xsk_map_fd: map_fd,
+                ..spec
+            })
+        })
+    }
+
+    fn attach_inner(
+        ifname: &str,
+        queue_fds: &[(u32, RawFd)],
+        flags: u32,
+        load: impl FnOnce(RawFd) -> io::Result<RawFd>,
+    ) -> io::Result<Self> {
         fn ctx(what: &str, e: io::Error) -> io::Error {
             io::Error::new(e.kind(), format!("{what}: {e}"))
         }
@@ -860,8 +1137,7 @@ impl XdpRedirectFilter {
             bpf_map_update_xsk(map_fd, queue_id, xsk_fd)
                 .map_err(|e| ctx(&format!("add queue {queue_id} to XSK map"), e))?;
         }
-        let prog_fd = bpf_prog_load_xdp_max_len(listen_port, map_fd, max_frame)
-            .map_err(|e| ctx("load XDP program", e))?;
+        let prog_fd = load(map_fd).map_err(|e| ctx("load XDP program", e))?;
         let prog_guard = AutoCloseFd(prog_fd);
         let (attachment, attached_flags) = attach_xdp_tracked(ifindex, prog_fd, flags)
             .map_err(|e| ctx(&format!("attach XDP program to {ifname}"), e))?;
@@ -1032,8 +1308,11 @@ impl Drop for XdpRedirectFilter {
                 }
             }
             XdpAttachment::Netlink { ifindex, flags } => {
-                // Best effort: fd -1 with the attach-time mode flags detaches the program.
-                let _ = netlink_attach_xdp_with_flags(ifindex, -1, flags);
+                // Best effort, and only our own program: a program attached
+                // by someone else since is left in place.
+                if self.prog_fd >= 0 {
+                    let _ = netlink_detach_xdp(ifindex, self.prog_fd, flags);
+                }
             }
         }
         self.attachment = XdpAttachment::None;

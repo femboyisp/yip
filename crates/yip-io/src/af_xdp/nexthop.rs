@@ -5,7 +5,11 @@
 //! (`RTM_GETROUTE`, what `ip route get` asks), take its gateway when the peer
 //! is off-link and its preferred source address (the private address behind
 //! 1:1 NAT on EC2), and look the next hop's MAC up in the neighbour table
-//! (`RTM_GETNEIGH`). Both are rtnetlink requests on a `NETLINK_ROUTE` socket.
+//! (`RTM_GETNEIGH`, one entry). Both are rtnetlink requests on a
+//! `NETLINK_ROUTE` socket, made by the resolver thread (`monitor.rs`), never
+//! by a shard. The same module parses the change notifications (link, address,
+//! route and neighbour groups) that thread subscribes to, and the address dump
+//! that fills the redirect program's local-address maps.
 //!
 //! Message building and parsing are pure functions over byte slices (tested
 //! directly); only the socket calls are `unsafe`.
@@ -20,9 +24,15 @@ const NDMSG_LEN: usize = 12;
 const RTA_HDRLEN: usize = 4;
 
 const RTA_DST: u16 = 1;
+const RTA_SRC: u16 = 2;
 const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
 const RTA_PREFSRC: u16 = 7;
+const RTA_METRICS: u16 = 8;
+const RTAX_MTU: u16 = 2;
+const IFADDRMSG_LEN: usize = 8;
+const IFA_ADDRESS: u16 = 1;
+const IFA_LOCAL: u16 = 2;
 const NDA_DST: u16 = 1;
 const NDA_LLADDR: u16 = 2;
 
@@ -45,6 +55,9 @@ pub struct Route {
     pub gateway: Option<IpAddr>,
     /// The source address the kernel would pick.
     pub prefsrc: Option<IpAddr>,
+    /// The route's MTU (`RTAX_MTU`): set on the route, or a path MTU the
+    /// kernel learned and cached for this destination.
+    pub mtu: Option<u32>,
 }
 
 impl Route {
@@ -119,28 +132,58 @@ fn ip_bytes(ip: &IpAddr) -> Vec<u8> {
     }
 }
 
-/// `RTM_GETROUTE` for `dst` (a single lookup, like `ip route get`).
-pub fn build_route_request(seq: u32, dst: IpAddr) -> Vec<u8> {
+fn host_len(ip: IpAddr) -> u8 {
+    if ip.is_ipv4() {
+        32
+    } else {
+        128
+    }
+}
+
+/// `RTM_GETROUTE` for `dst` (a single lookup, like `ip route get`). With
+/// `src` (a daemon bound to one address), the lookup is `ip route get <dst>
+/// from <src>`, so source-based policy rules (`ip rule from ...`) pick the
+/// same route the kernel socket's datagrams take. yipd sets no socket mark,
+/// so no `RTA_MARK` is sent.
+pub fn build_route_request(seq: u32, dst: IpAddr, src: Option<IpAddr>) -> Vec<u8> {
+    let src = src.filter(|s| s.is_ipv4() == dst.is_ipv4());
     let mut b = Vec::with_capacity(64);
     push_nlmsghdr(&mut b, libc::RTM_GETROUTE, libc::NLM_F_REQUEST as u16, seq);
     b.push(family_of(dst));
-    b.push(if dst.is_ipv4() { 32 } else { 128 }); // dst_len
-    b.extend_from_slice(&[0u8; RTMSG_LEN - 2]);
+    b.push(host_len(dst)); // dst_len
+    b.push(src.map_or(0, host_len)); // src_len
+    b.extend_from_slice(&[0u8; RTMSG_LEN - 3]);
     push_attr(&mut b, RTA_DST, &ip_bytes(&dst));
+    if let Some(src) = src {
+        push_attr(&mut b, RTA_SRC, &ip_bytes(&src));
+    }
     finish(b)
 }
 
-/// `RTM_GETNEIGH` dump of one address family.
-pub fn build_neigh_dump_request(seq: u32, family: u8) -> Vec<u8> {
+/// `RTM_GETNEIGH` for one entry: `ip` on `ifindex` (Linux 5.0+), instead of a
+/// dump of the whole table.
+pub fn build_neigh_get_request(seq: u32, ifindex: u32, ip: IpAddr) -> Vec<u8> {
+    let mut b = Vec::with_capacity(48);
+    push_nlmsghdr(&mut b, libc::RTM_GETNEIGH, libc::NLM_F_REQUEST as u16, seq);
+    b.push(family_of(ip));
+    b.extend_from_slice(&[0u8; 3]);
+    b.extend_from_slice(&ifindex.to_ne_bytes());
+    b.extend_from_slice(&[0u8; NDMSG_LEN - 8]);
+    push_attr(&mut b, NDA_DST, &ip_bytes(&ip));
+    finish(b)
+}
+
+/// `RTM_GETADDR` dump of every address family.
+pub fn build_addr_dump_request(seq: u32) -> Vec<u8> {
     let mut b = Vec::with_capacity(32);
     push_nlmsghdr(
         &mut b,
-        libc::RTM_GETNEIGH,
+        libc::RTM_GETADDR,
         (libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16,
         seq,
     );
-    b.push(family);
-    b.extend_from_slice(&[0u8; NDMSG_LEN - 1]);
+    b.push(libc::AF_UNSPEC as u8);
+    b.extend_from_slice(&[0u8; IFADDRMSG_LEN - 1]);
     finish(b)
 }
 
@@ -247,12 +290,21 @@ pub fn parse_route_reply(buf: &[u8], seq: u32) -> io::Result<Option<Route>> {
             oif: 0,
             gateway: None,
             prefsrc: None,
+            mtu: None,
         };
         for (ty, data) in attrs(m.payload, RTMSG_LEN) {
-            match ty {
+            // Nested attributes carry NLA_F_NESTED in some kernels' replies.
+            match ty & 0x3fff {
                 RTA_OIF if data.len() == 4 => route.oif = ne32(data, 0),
                 RTA_GATEWAY => route.gateway = ip_from(family, data),
                 RTA_PREFSRC => route.prefsrc = ip_from(family, data),
+                RTA_METRICS => {
+                    for (mty, mdata) in attrs(data, 0) {
+                        if mty & 0x3fff == RTAX_MTU && mdata.len() == 4 {
+                            route.mtu = Some(ne32(mdata, 0)).filter(|&m| m > 0);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -261,16 +313,63 @@ pub fn parse_route_reply(buf: &[u8], seq: u32) -> io::Result<Option<Route>> {
     Ok(None)
 }
 
-/// Scan one `recv` buffer of a neighbour dump for `ip` on `ifindex`, storing
-/// a match in `found`. Returns `Ok(true)` once the dump is complete
-/// (`NLMSG_DONE`).
-pub fn parse_neigh_dump(
+fn neigh_from(payload: &[u8]) -> Option<(u32, Option<IpAddr>, Option<Neighbour>)> {
+    if payload.len() < NDMSG_LEN {
+        return None;
+    }
+    let family = payload[0];
+    let idx = ne32(payload, 4);
+    let state = ne16(payload, 8);
+    let mut dst = None;
+    let mut mac = None;
+    for (ty, data) in attrs(payload, NDMSG_LEN) {
+        match ty {
+            NDA_DST => dst = ip_from(family, data),
+            NDA_LLADDR if data.len() == 6 => {
+                let mut a = [0u8; 6];
+                a.copy_from_slice(data);
+                mac = Some(a);
+            }
+            _ => {}
+        }
+    }
+    Some((idx, dst, mac.map(|mac| Neighbour { mac, state })))
+}
+
+/// The entry in a reply to [`build_neigh_get_request`]: `Ok(Some(Some))` when
+/// found with a link-layer address, `Ok(Some(None))` when there is no entry
+/// (`ENOENT`) or it has no address yet, `Ok(None)` when the buffer holds no
+/// message for `seq`.
+pub fn parse_neigh_reply(
     buf: &[u8],
     seq: u32,
     ifindex: u32,
     ip: IpAddr,
-    found: &mut Option<Neighbour>,
-) -> io::Result<bool> {
+) -> io::Result<Option<Option<Neighbour>>> {
+    for m in messages(buf).filter(|m| m.seq == seq) {
+        match m.ty {
+            t if t == libc::NLMSG_ERROR as u16 => match nl_error(m.payload) {
+                Ok(()) => continue,
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(Some(None)),
+                Err(e) => return Err(e),
+            },
+            t if t == libc::RTM_NEWNEIGH => {
+                let Some((idx, dst, n)) = neigh_from(m.payload) else {
+                    continue;
+                };
+                if idx == ifindex && dst == Some(ip) {
+                    return Ok(Some(n));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+/// Collect the addresses in one `recv` buffer of an address dump into `out`.
+/// Returns `Ok(true)` once the dump is complete (`NLMSG_DONE`).
+pub fn parse_addr_dump(buf: &[u8], seq: u32, out: &mut Vec<IpAddr>) -> io::Result<bool> {
     for m in messages(buf).filter(|m| m.seq == seq) {
         match m.ty {
             t if t == libc::NLMSG_DONE as u16 => return Ok(true),
@@ -278,36 +377,64 @@ pub fn parse_neigh_dump(
                 nl_error(m.payload)?;
                 return Ok(true);
             }
-            t if t == libc::RTM_NEWNEIGH && m.payload.len() >= NDMSG_LEN => {
-                let family = m.payload[0];
-                let idx = ne32(m.payload, 4);
-                let state = ne16(m.payload, 8);
-                if idx != ifindex {
-                    continue;
-                }
-                let mut dst = None;
-                let mut mac = None;
-                for (ty, data) in attrs(m.payload, NDMSG_LEN) {
-                    match ty {
-                        NDA_DST => dst = ip_from(family, data),
-                        NDA_LLADDR if data.len() == 6 => {
-                            let mut a = [0u8; 6];
-                            a.copy_from_slice(data);
-                            mac = Some(a);
-                        }
-                        _ => {}
-                    }
-                }
-                if let (Some(d), Some(mac)) = (dst, mac) {
-                    if d == ip {
-                        *found = Some(Neighbour { mac, state });
-                    }
+            t if t == libc::RTM_NEWADDR => {
+                if let Some(ip) = addr_from(m.payload) {
+                    out.push(ip);
                 }
             }
             _ => {}
         }
     }
     Ok(false)
+}
+
+/// The local address of an `ifaddrmsg` payload: `IFA_LOCAL` when present (on a
+/// point-to-point link `IFA_ADDRESS` is the peer), else `IFA_ADDRESS`.
+fn addr_from(payload: &[u8]) -> Option<IpAddr> {
+    if payload.len() < IFADDRMSG_LEN {
+        return None;
+    }
+    let family = payload[0];
+    let (mut local, mut address) = (None, None);
+    for (ty, data) in attrs(payload, IFADDRMSG_LEN) {
+        match ty {
+            IFA_LOCAL => local = ip_from(family, data),
+            IFA_ADDRESS => address = ip_from(family, data),
+            _ => {}
+        }
+    }
+    local.or(address)
+}
+
+/// What a change notification on the monitor socket is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NlEvent {
+    /// A link was added, changed or removed.
+    Link { ifindex: u32 },
+    /// An address was added or removed.
+    Addr,
+    /// A route was added, changed or removed.
+    Route,
+    /// A neighbour entry changed (state, address) or was removed.
+    Neigh { ifindex: u32, ip: IpAddr },
+}
+
+/// The change notifications in one `recv` buffer of the monitor socket.
+pub fn parse_events(buf: &[u8]) -> impl Iterator<Item = NlEvent> + '_ {
+    messages(buf).filter_map(|m| match m.ty {
+        libc::RTM_NEWLINK | libc::RTM_DELLINK if m.payload.len() >= IFINFOMSG_LEN => {
+            Some(NlEvent::Link {
+                ifindex: ne32(m.payload, 4),
+            })
+        }
+        libc::RTM_NEWADDR | libc::RTM_DELADDR => Some(NlEvent::Addr),
+        libc::RTM_NEWROUTE | libc::RTM_DELROUTE => Some(NlEvent::Route),
+        libc::RTM_NEWNEIGH | libc::RTM_DELNEIGH => {
+            let (ifindex, ip, _) = neigh_from(m.payload)?;
+            Some(NlEvent::Neigh { ifindex, ip: ip? })
+        }
+        _ => None,
+    })
 }
 
 /// A `NETLINK_ROUTE` socket for route and neighbour lookups.
@@ -383,10 +510,10 @@ impl RtNetlink {
         self.seq
     }
 
-    /// The route the kernel would use for `dst`.
-    pub fn route_get(&mut self, dst: IpAddr) -> io::Result<Route> {
+    /// The route the kernel would use for `dst` (from `src`, when given).
+    pub fn route_get(&mut self, dst: IpAddr, src: Option<IpAddr>) -> io::Result<Route> {
         let seq = self.next_seq();
-        self.send(&build_route_request(seq, dst))?;
+        self.send(&build_route_request(seq, dst, src))?;
         // Replies to an earlier, timed-out request carry another sequence
         // number and are skipped.
         for _ in 0..8 {
@@ -404,20 +531,126 @@ impl RtNetlink {
     /// The neighbour entry for `ip` on `ifindex`, if there is one.
     pub fn neigh_get(&mut self, ifindex: u32, ip: IpAddr) -> io::Result<Option<Neighbour>> {
         let seq = self.next_seq();
-        self.send(&build_neigh_dump_request(seq, family_of(ip)))?;
-        let mut found = None;
-        // A dump arrives in as many datagrams as it needs; bound the loop so a
-        // huge table cannot hold the shard for long.
-        for _ in 0..256 {
+        self.send(&build_neigh_get_request(seq, ifindex, ip))?;
+        for _ in 0..8 {
             let n = self.recv()?;
-            if parse_neigh_dump(&self.buf[..n], seq, ifindex, ip, &mut found)? {
+            if let Some(found) = parse_neigh_reply(&self.buf[..n], seq, ifindex, ip)? {
                 return Ok(found);
             }
         }
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "neighbour dump did not finish",
+            "no RTM_NEWNEIGH reply",
         ))
+    }
+
+    /// Every address on the host (in this network namespace).
+    pub fn addrs_get(&mut self) -> io::Result<Vec<IpAddr>> {
+        let seq = self.next_seq();
+        self.send(&build_addr_dump_request(seq))?;
+        let mut out = Vec::new();
+        for _ in 0..4096 {
+            let n = self.recv()?;
+            if parse_addr_dump(&self.buf[..n], seq, &mut out)? {
+                return Ok(out);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "address dump did not finish",
+        ))
+    }
+
+    /// A non-blocking socket subscribed to link, address, route and
+    /// neighbour change notifications (IPv4 and IPv6).
+    pub fn open_monitor() -> io::Result<Self> {
+        // SAFETY: plain socket(2) call; the result is checked.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                libc::NETLINK_ROUTE,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let this = Self {
+            fd,
+            seq: 0,
+            buf: vec![0u8; 64 * 1024],
+        };
+        let rcvbuf: libc::c_int = 1 << 20;
+        // SAFETY: `fd` is the socket just opened; `rcvbuf` is a live c_int.
+        // A failure only leaves the default buffer (more ENOBUFS resyncs).
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                std::ptr::addr_of!(rcvbuf).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        // SAFETY: an all-zero sockaddr_nl is valid; the fields are set below.
+        let mut sa: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        sa.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        sa.nl_groups = (libc::RTMGRP_LINK
+            | libc::RTMGRP_NEIGH
+            | libc::RTMGRP_IPV4_IFADDR
+            | libc::RTMGRP_IPV4_ROUTE
+            | libc::RTMGRP_IPV6_IFADDR
+            | libc::RTMGRP_IPV6_ROUTE) as u32;
+        // SAFETY: `sa` is a live sockaddr_nl of the size passed.
+        let rc = unsafe {
+            libc::bind(
+                fd,
+                std::ptr::addr_of!(sa).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(this)
+    }
+
+    /// The socket fd (to `poll`).
+    pub fn fd(&self) -> RawFd {
+        self.fd
+    }
+
+    /// Read the pending notifications into `out`, without blocking. `Ok(true)`
+    /// when notifications were lost (`ENOBUFS`): the caller must re-read
+    /// everything it tracks.
+    pub fn drain_events(&mut self, out: &mut Vec<NlEvent>) -> io::Result<bool> {
+        let mut lost = false;
+        // Bounded: a flood of notifications cannot hold the thread forever.
+        for _ in 0..1024 {
+            // SAFETY: `buf` is a live, writable buffer of `buf.len()` bytes.
+            let n = unsafe {
+                libc::recv(
+                    self.fd,
+                    self.buf.as_mut_ptr().cast(),
+                    self.buf.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                match e.raw_os_error() {
+                    Some(libc::EAGAIN) => return Ok(lost),
+                    Some(libc::EINTR) => continue,
+                    Some(libc::ENOBUFS) => {
+                        lost = true;
+                        continue;
+                    }
+                    _ => return Err(e),
+                }
+            }
+            out.extend(parse_events(&self.buf[..n as usize]));
+        }
+        Ok(lost)
     }
 }
 
@@ -642,7 +875,7 @@ mod tests {
 
     #[test]
     fn route_request_layout() {
-        let req = build_route_request(7, "198.51.100.2".parse().unwrap());
+        let req = build_route_request(7, "198.51.100.2".parse().unwrap(), None);
         assert_eq!(ne32(&req, 0) as usize, req.len());
         assert_eq!(ne16(&req, 4), libc::RTM_GETROUTE);
         assert_eq!(ne32(&req, 8), 7);
@@ -651,9 +884,64 @@ mod tests {
         let a: Vec<_> = attrs(&req[16..], RTMSG_LEN).collect();
         assert_eq!(a, vec![(RTA_DST, &[198u8, 51, 100, 2][..])]);
 
-        let req6 = build_route_request(8, "2001:db8::2".parse().unwrap());
+        let req6 = build_route_request(8, "2001:db8::2".parse().unwrap(), None);
         assert_eq!(req6[16], libc::AF_INET6 as u8);
         assert_eq!(req6[17], 128);
+        assert_eq!(req6[18], 0, "no source: src_len 0");
+    }
+
+    #[test]
+    fn route_request_from_a_bound_address_names_the_source() {
+        let req = build_route_request(
+            7,
+            "198.51.100.2".parse().unwrap(),
+            Some("10.0.0.5".parse().unwrap()),
+        );
+        assert_eq!(ne32(&req, 0) as usize, req.len());
+        assert_eq!(req[18], 32, "src_len");
+        let a: Vec<_> = attrs(&req[16..], RTMSG_LEN).collect();
+        assert_eq!(
+            a,
+            vec![
+                (RTA_DST, &[198u8, 51, 100, 2][..]),
+                (RTA_SRC, &[10u8, 0, 0, 5][..])
+            ]
+        );
+        // A source of the other family is left out, not sent mismatched.
+        let mixed = build_route_request(
+            7,
+            "2001:db8::2".parse().unwrap(),
+            Some("10.0.0.5".parse().unwrap()),
+        );
+        assert_eq!(mixed[18], 0);
+        assert_eq!(attrs(&mixed[16..], RTMSG_LEN).count(), 1);
+    }
+
+    #[test]
+    fn route_mtu_comes_from_the_metrics() {
+        let mut metrics = Vec::new();
+        push_attr(&mut metrics, 1 /* RTAX_LOCK */, &0u32.to_ne_bytes());
+        push_attr(&mut metrics, RTAX_MTU, &1300u32.to_ne_bytes());
+        let p = route_payload(
+            libc::AF_INET as u8,
+            &[
+                (RTA_OIF, 3u32.to_ne_bytes().to_vec()),
+                (RTA_METRICS | libc::NLA_F_NESTED as u16, metrics),
+            ],
+        );
+        let r = parse_route_reply(&nlmsg(libc::RTM_NEWROUTE, 2, &p), 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.mtu, Some(1300));
+        // No metrics: no route MTU (the link MTU applies).
+        let p = route_payload(
+            libc::AF_INET as u8,
+            &[(RTA_OIF, 3u32.to_ne_bytes().to_vec())],
+        );
+        let r = parse_route_reply(&nlmsg(libc::RTM_NEWROUTE, 2, &p), 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.mtu, None);
     }
 
     #[test]
@@ -710,22 +998,19 @@ mod tests {
     }
 
     #[test]
-    fn neighbour_dump_finds_the_entry_on_the_right_interface() {
+    fn neighbour_get_asks_for_one_entry_and_reads_it() {
         let ip: IpAddr = "10.51.1.1".parse().unwrap();
-        let mac_a = [2, 0, 0, 0, 0, 0xa];
-        let mac_b = [2, 0, 0, 0, 0, 0xb];
-        let mut buf = nlmsg(
-            libc::RTM_NEWNEIGH,
-            4,
-            &neigh_payload(
-                libc::AF_INET as u8,
-                9,
-                libc::NUD_REACHABLE,
-                &[10, 51, 1, 1],
-                &mac_a,
-            ),
-        );
-        buf.extend(nlmsg(
+        let req = build_neigh_get_request(4, 3, ip);
+        assert_eq!(ne32(&req, 0) as usize, req.len());
+        assert_eq!(ne16(&req, 4), libc::RTM_GETNEIGH);
+        assert_eq!(ne16(&req, 6), libc::NLM_F_REQUEST as u16, "not a dump");
+        assert_eq!(req[16], libc::AF_INET as u8);
+        assert_eq!(ne32(&req, 16 + 4), 3);
+        let a: Vec<_> = attrs(&req[16..], NDMSG_LEN).collect();
+        assert_eq!(a, vec![(NDA_DST, &[10u8, 51, 1, 1][..])]);
+
+        let mac = [2, 0, 0, 0, 0, 0xb];
+        let reply = nlmsg(
             libc::RTM_NEWNEIGH,
             4,
             &neigh_payload(
@@ -733,29 +1018,87 @@ mod tests {
                 3,
                 libc::NUD_STALE,
                 &[10, 51, 1, 1],
-                &mac_b,
+                &mac,
+            ),
+        );
+        let n = parse_neigh_reply(&reply, 4, 3, ip)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(n.mac, mac);
+        assert!(n.usable());
+        assert!(!n.confirmed());
+        // Another interface's entry, or another request's, is not this one.
+        assert_eq!(parse_neigh_reply(&reply, 4, 9, ip).unwrap(), None);
+        assert_eq!(parse_neigh_reply(&reply, 5, 3, ip).unwrap(), None);
+
+        let mut enoent = (-libc::ENOENT).to_ne_bytes().to_vec();
+        enoent.extend_from_slice(&[0u8; 16]);
+        let none = nlmsg(libc::NLMSG_ERROR as u16, 4, &enoent);
+        assert_eq!(parse_neigh_reply(&none, 4, 3, ip).unwrap(), Some(None));
+    }
+
+    #[test]
+    fn address_dump_takes_local_over_peer_address() {
+        let mut v4 = vec![libc::AF_INET as u8, 24, 0, 0];
+        v4.extend_from_slice(&2u32.to_ne_bytes());
+        push_attr(&mut v4, IFA_ADDRESS, &[10, 0, 0, 9]); // the peer (ptp)
+        push_attr(&mut v4, IFA_LOCAL, &[10, 0, 0, 1]);
+        let mut v6 = vec![libc::AF_INET6 as u8, 64, 0, 0];
+        v6.extend_from_slice(&2u32.to_ne_bytes());
+        let a6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        push_attr(&mut v6, IFA_ADDRESS, &a6.octets());
+        let mut buf = nlmsg(libc::RTM_NEWADDR, 6, &v4);
+        buf.extend(nlmsg(libc::RTM_NEWADDR, 6, &v6));
+        let mut out = Vec::new();
+        assert!(!parse_addr_dump(&buf, 6, &mut out).unwrap());
+        assert_eq!(out, vec![IpAddr::from([10, 0, 0, 1]), IpAddr::V6(a6)]);
+        let done = nlmsg(libc::NLMSG_DONE as u16, 6, &0u32.to_ne_bytes());
+        assert!(parse_addr_dump(&done, 6, &mut out).unwrap());
+        assert_eq!(build_addr_dump_request(6)[16], libc::AF_UNSPEC as u8);
+    }
+
+    #[test]
+    fn events_say_what_changed() {
+        let mut link = vec![0u8; IFINFOMSG_LEN];
+        link[4..8].copy_from_slice(&7u32.to_ne_bytes());
+        let mut buf = nlmsg(libc::RTM_NEWLINK, 0, &link);
+        buf.extend(nlmsg(
+            libc::RTM_DELNEIGH,
+            0,
+            &neigh_payload(
+                libc::AF_INET as u8,
+                7,
+                libc::NUD_FAILED,
+                &[10, 0, 0, 2],
+                &[0; 6],
             ),
         ));
         buf.extend(nlmsg(
-            libc::RTM_NEWNEIGH,
-            4,
-            &neigh_payload(
-                libc::AF_INET as u8,
-                3,
-                libc::NUD_REACHABLE,
-                &[10, 51, 1, 9],
-                &mac_a,
-            ),
+            libc::RTM_NEWROUTE,
+            0,
+            &route_payload(libc::AF_INET as u8, &[]),
         ));
-        let mut found = None;
-        assert!(!parse_neigh_dump(&buf, 4, 3, ip, &mut found).unwrap());
-        let n = found.unwrap();
-        assert_eq!(n.mac, mac_b);
-        assert!(n.usable());
-        assert!(!n.confirmed());
-
-        let done = nlmsg(libc::NLMSG_DONE as u16, 4, &0u32.to_ne_bytes());
-        assert!(parse_neigh_dump(&done, 4, 3, ip, &mut found).unwrap());
+        buf.extend(nlmsg(
+            libc::RTM_DELADDR,
+            0,
+            &[libc::AF_INET as u8, 0, 0, 0, 0, 0, 0, 0],
+        ));
+        // A neighbour message without NDA_DST says nothing usable.
+        buf.extend(nlmsg(libc::RTM_NEWNEIGH, 0, &[0u8; NDMSG_LEN]));
+        let ev: Vec<_> = parse_events(&buf).collect();
+        assert_eq!(
+            ev,
+            vec![
+                NlEvent::Link { ifindex: 7 },
+                NlEvent::Neigh {
+                    ifindex: 7,
+                    ip: "10.0.0.2".parse().unwrap()
+                },
+                NlEvent::Route,
+                NlEvent::Addr,
+            ]
+        );
     }
 
     #[test]
@@ -823,14 +1166,28 @@ mod tests {
     #[cfg_attr(miri, ignore = "opens a netlink socket")]
     fn loopback_route_resolves_through_the_kernel() {
         let mut nl = RtNetlink::open().unwrap();
-        let r = nl.route_get("127.0.0.1".parse().unwrap()).unwrap();
+        let r = nl.route_get("127.0.0.1".parse().unwrap(), None).unwrap();
         assert_ne!(r.oif, 0);
         assert_eq!(r.gateway, None);
-        // The neighbour dump completes (lo has no ARP entries to find).
+        let from = nl
+            .route_get(
+                "127.0.0.1".parse().unwrap(),
+                Some("127.0.0.1".parse().unwrap()),
+            )
+            .unwrap();
+        assert_eq!(from.oif, r.oif);
+        // lo has no neighbour entries: the single-entry lookup says so.
         assert_eq!(
             nl.neigh_get(r.oif, "127.0.0.1".parse().unwrap()).unwrap(),
             None
         );
+        assert!(nl
+            .addrs_get()
+            .unwrap()
+            .contains(&"127.0.0.1".parse::<IpAddr>().unwrap()));
+        let mut mon = RtNetlink::open_monitor().unwrap();
+        let mut ev = Vec::new();
+        mon.drain_events(&mut ev).unwrap();
         assert_eq!(if_index("lo").unwrap(), r.oif);
         // lo's address is six zero bytes, so it parses as a link.
         let l = nl.link_get(r.oif).unwrap();

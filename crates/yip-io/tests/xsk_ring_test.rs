@@ -101,6 +101,7 @@ fn veth_round_trip_through_the_rings() {
         // Bound to the wildcard, as yipd usually is: the source must come
         // from the route.
         "0.0.0.0:6531".parse().unwrap(),
+        false,
         XskQueueConfig {
             ring_size: 64,
             chunk_size: 4096,
@@ -149,7 +150,7 @@ fn veth_round_trip_through_the_rings() {
     assert_eq!(c.tx_kernel.load(Ordering::Relaxed), 1);
     assert_eq!(c.tx_packets.load(Ordering::Relaxed), 0);
 
-    // After the retry interval the neighbour is resolved: AF_XDP sends.
+    // Once the netlink thread has the neighbour: AF_XDP sends.
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut sent_xsk = false;
     let mut i = 0u32;
@@ -197,7 +198,8 @@ fn veth_round_trip_through_the_rings() {
         }
     }
     assert_eq!(got, 200, "every datagram of the burst arrives");
-    path.reap();
+    path.service();
+    assert!(!path.tx_pending(), "the TX ring drained");
     path.publish_kernel_stats();
     let k = c.kernel_totals();
     assert_eq!(k.rx_invalid_descs, 0);

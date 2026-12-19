@@ -303,8 +303,20 @@ fn publish_xdp_state(
     state.umem_total_chunks = summary.chunks_per_queue * summary.queues as usize;
     state.fill_ring_drops = k.rx_fill_ring_empty_descs;
     state.rx_ring_drops = k.rx_ring_full + k.rx_dropped;
-    state.tx_ring_drops = k.tx_invalid_descs + counters.tx_ring_full.load(Ordering::Relaxed);
-    state.completion_ring_drops = k.rx_invalid_descs;
+    // Only what the kernel dropped: a datagram that found the TX ring full
+    // went to the kernel socket instead (`tx_kernel_fallbacks`).
+    state.tx_ring_drops = k.tx_invalid_descs;
+    // The kernel keeps no completion-ring counter, and the ring cannot
+    // overflow: it is as large as the TX chunk pool.
+    state.completion_ring_drops = 0;
+    state.path.rx_invalid_descs = k.rx_invalid_descs;
+    state.path.tx_ring_empty_descs = k.tx_ring_empty_descs;
+    state.path.rx_malformed = counters.rx_malformed.load(Ordering::Relaxed);
+    state.path.rx_not_local = counters.rx_not_local.load(Ordering::Relaxed);
+    state.path.tx_kernel_fallbacks = counters.tx_kernel.load(Ordering::Relaxed);
+    state.path.tx_ring_full = counters.tx_ring_full.load(Ordering::Relaxed);
+    state.path.tx_build_errors = counters.tx_build_errors.load(Ordering::Relaxed);
+    state.path.tx_errors = counters.tx_errors.load(Ordering::Relaxed);
     state.rx_packets = counters.rx_packets.load(Ordering::Relaxed);
     state.tx_packets = counters.tx_packets.load(Ordering::Relaxed);
     state.rx_bytes = counters.rx_bytes.load(Ordering::Relaxed);
@@ -315,25 +327,34 @@ fn publish_xdp_state(
 fn xdp_counters_note(c: &XdpCounters) -> String {
     let k = c.kernel_totals();
     format!(
-        "yipd: driver=xdp: AF_XDP rx {} tx {} datagrams; kernel socket rx {} tx {}; \
-         malformed {}; tx ring full {}; kernel drops: rx {} rx_ring_full {} fill_empty {} \
-         invalid rx {} tx {}",
+        "yipd: driver=xdp: AF_XDP rx {} tx {} datagrams; kernel socket rx {} tx {} \
+         (of which tx ring full {}, frame build failed {}); rx malformed {} not local {}; \
+         send errors {}; kernel: rx dropped {} rx_ring_full {} fill_empty {} \
+         invalid rx {} tx {} tx_ring_empty {}",
         c.rx_packets.load(Ordering::Relaxed),
         c.tx_packets.load(Ordering::Relaxed),
         c.rx_kernel.load(Ordering::Relaxed),
         c.tx_kernel.load(Ordering::Relaxed),
-        c.rx_malformed.load(Ordering::Relaxed),
         c.tx_ring_full.load(Ordering::Relaxed),
+        c.tx_build_errors.load(Ordering::Relaxed),
+        c.rx_malformed.load(Ordering::Relaxed),
+        c.rx_not_local.load(Ordering::Relaxed),
+        c.tx_errors.load(Ordering::Relaxed),
         k.rx_dropped,
         k.rx_ring_full,
         k.rx_fill_ring_empty_descs,
         k.rx_invalid_descs,
         k.tx_invalid_descs,
+        k.tx_ring_empty_descs,
     )
 }
 
 /// Bring up the AF_XDP data path for `driver=xdp`, or say why not.
-fn setup_xdp(config: &Config, num_shards: usize) -> Option<(XdpDataPath, XdpSummary)> {
+fn setup_xdp(
+    config: &Config,
+    num_shards: usize,
+    v6only: bool,
+) -> Option<(XdpDataPath, XdpSummary)> {
     let ifname = config
         .xdp_ifname
         .clone()
@@ -349,7 +370,7 @@ fn setup_xdp(config: &Config, num_shards: usize) -> Option<(XdpDataPath, XdpSumm
         .unwrap_or(crate::control::XdpMode::Auto);
     let flags = configured_mode.to_flags();
     let cfg = XskQueueConfig::default();
-    match open_xdp_data_path(&ifname, num_shards, mode, flags, config.listen, cfg) {
+    match open_xdp_data_path(&ifname, num_shards, mode, flags, config.listen, v6only, cfg) {
         Ok(dp) => {
             let summary = XdpSummary {
                 ifname: ifname.clone(),
@@ -1076,15 +1097,27 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
     // and says why (#529).
     let mut xdp_paths: Vec<Option<XdpPath>> = (0..num_shards).map(|_| None).collect();
     let mut xdp_summary: Option<XdpSummary> = None;
-    // Held until every shard has stopped: dropping it detaches the program.
+    // Held until every shard has stopped: dropping them detaches the
+    // program and stops the netlink thread. A SIGTERM or SIGINT stops the
+    // shards (and so reaches these drops) instead of killing the process
+    // with the program still attached.
     let mut _xdp_filter = None;
+    let mut _xdp_monitor = None;
     if config.xdp {
-        if let Some((dp, summary)) = setup_xdp(&config, num_shards) {
+        let v6only = yip_io::af_xdp::socket_is_v6only(&sockets[0]);
+        if let Some((dp, summary)) = setup_xdp(&config, num_shards, v6only) {
             for (slot, path) in xdp_paths.iter_mut().zip(dp.paths) {
                 *slot = Some(path);
             }
             _xdp_filter = Some(dp.filter);
+            _xdp_monitor = Some(dp.monitor);
             xdp_summary = Some(summary);
+            if let Err(e) = yip_io::signal::stop_on_term(&SHUTDOWN) {
+                eprintln!(
+                    "yipd: warning: driver=xdp: cannot handle SIGTERM/SIGINT ({e}); \
+                     a signal will leave the XDP program attached until the link is closed"
+                );
+            }
         }
     }
 
@@ -1229,7 +1262,10 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     }
 
                     let is_busy_polling = auto_poller.should_busy_poll(std::time::Instant::now());
-                    let ready = if is_busy_polling {
+                    // Frames left on an AF_XDP TX ring (copy mode sends 32 per
+                    // kick) need another kick: do not sleep on them.
+                    let xsk_tx_backlog = xdp_path.as_mut().is_some_and(XdpPath::tx_pending);
+                    let ready = if is_busy_polling || xsk_tx_backlog {
                         std::hint::spin_loop();
                         poller.wait(0)?
                     } else {
@@ -1248,6 +1284,12 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     let wakeup_now = std::time::Instant::now();
                     cached_now_ms = u64::try_from(wakeup_now.duration_since(start).as_millis())
                         .unwrap_or(u64::MAX);
+
+                    // AF_XDP: return completed TX chunks, kick a TX ring the
+                    // kernel has not emptied.
+                    if let Some(p) = xdp_path.as_mut() {
+                        p.service();
+                    }
 
                     // Drain scheduled micro-jitter datagrams due on wakeup and transmit to socket
                     drained_jitter.clear();
