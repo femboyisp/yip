@@ -907,6 +907,7 @@ mod tests {
     fn signed_set(signer: &SigningKey, version: u64, keys: &[[u8; 32]]) -> RootSet {
         let addr = "192.0.2.1:4000".parse().unwrap();
         let mut rs = RootSet {
+            pq_keys: Default::default(),
             roots: keys.iter().map(|k| (*k, addr)).collect(),
             version,
             ca_sig: [0u8; 64],

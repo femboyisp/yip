@@ -483,8 +483,9 @@ yip-ca sign-cert \
   --pool-state /etc/yip/ca-ipv4-pool.txt \
   --ca-private $(grep '^ca_private=' ca.key | cut -d= -f2) > nodeA.cert
 
-# Assemble and sign the seed root set (listing Seed Node)
-echo "bf923deeaddb66dde39e99987abdfd789c54eb882a570c340cd338071727ceeb 198.51.100.1:443" > roots.in
+# Assemble and sign the seed root set (listing Seed Node): pubkey, endpoint,
+# and the seed's ML-KEM key (the pq_public= line of its `yipd --genkey`)
+echo "bf923deeaddb66dde39e99987abdfd789c54eb882a570c340cd338071727ceeb 198.51.100.1:443 $SEED_PQ_PUBLIC" > roots.in
 yip-ca sign-roots \
   --roots roots.in \
   --version 1 \

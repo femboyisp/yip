@@ -739,12 +739,14 @@ Place the generated `/etc/yip/node.cert` on the member node with permissions `06
 
 ### Step 4: Create and Sign the Bootstrap Root Set
 
-Mesh nodes need at least one stable bootstrap peer to join the gossip network. Create a seed file (e.g. `roots.in`) listing the public keys and reachable endpoints of your seed nodes:
+Mesh nodes need at least one stable bootstrap peer to join the gossip network. Create a seed file (e.g. `roots.in`) listing, for each seed node, its public key, reachable endpoint, and ML-KEM public key (the `public=` and `pq_public=` lines `yipd --genkey` printed for it):
 
 ```text
-# Format: <node_public_key_hex> <ip:port>
-bf923deeaddb66dde39e99987abdfd789c54eb882a570c340cd338071727ceeb 198.51.100.1:443
+# Format: <node_public_key_hex> <ip:port> [<pq_public_hex>]
+bf923deeaddb66dde39e99987abdfd789c54eb882a570c340cd338071727ceeb 198.51.100.1:443 <pq_public hex of the seed>
 ```
+
+Give every seed its `pq_public` key: a member's first handshake to a seed is post-quantum and needs that key, and the seed's certificate only reaches the member over that first tunnel. Without the third column the member cannot reach the seed unless its config also has a `[peer]` for it with `pq_public_key`. A root set carrying keys needs yip 0.3.0 or later on every node.
 
 Sign the root set with `yip-ca sign-roots`:
 
