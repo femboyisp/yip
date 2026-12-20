@@ -577,6 +577,21 @@ mod tests {
         assert_eq!(mgr.max_mss_for_packet(true), 1220); // RFC 8200 floor: max(1220, 1092 - 60) = 1220
     }
 
+    /// #533: once allowed, IPv6 TCP is clamped to what one 1120-byte symbol
+    /// carries (1092 - 60), below RFC 8200's 1220, but never below 536.
+    /// IPv4 is unchanged, and without the call the 1220 floor holds.
+    #[test]
+    fn ipv6_mss_goes_below_the_rfc8200_floor_only_when_allowed() {
+        let mut mgr = PmtuManager::new();
+        mgr.update_confirmed_symbol_size(1120);
+        assert_eq!(mgr.max_mss_for_packet(true), RFC8200_MIN_IPV6_MSS);
+        mgr.allow_ipv6_mss_below_minimum();
+        assert_eq!(mgr.max_mss_for_packet(true), 1032);
+        assert_eq!(mgr.max_mss_for_packet(false), 1052);
+        mgr.update_confirmed_symbol_size(400);
+        assert_eq!(mgr.max_mss_for_packet(true), RFC879_MIN_IPV4_MSS);
+    }
+
     #[test]
     fn test_clamp_tcp_mss_ipv6_rfc8200_floor() {
         let mut mgr = PmtuManager::new();

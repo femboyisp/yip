@@ -107,6 +107,10 @@ const QUIC_DATAGRAM_OVERHEAD: usize = 38;
 /// needed" / "packet too big" to get through.
 const QUIC_MTU: u16 = 1200;
 
+/// The DATAGRAM budget quinn offers at [`QUIC_MTU`]: 1162 bytes. `run_quic`
+/// sizes yip's egress to it before any connection is up.
+const QUIC_DATAGRAM_BUDGET: usize = QUIC_MTU as usize - QUIC_DATAGRAM_OVERHEAD;
+
 /// The FEC symbol size over QUIC, pinned for each session's life
 /// ([`PeerManager::pin_data_symbol_size`]): yip's PLPMTUD floor tier, 1120.
 /// A full data datagram is `1120 + 36 = 1156` bytes, inside the 1162-byte
@@ -602,9 +606,7 @@ impl QuicEndpoint {
         out: &mut Vec<OutPacket>,
     ) -> Result<(), QuicSendError> {
         let budget = self
-            .conns
-            .iter_mut()
-            .find(|c| c.peer_addr == dst && c.up && !c.dead)
+            .live_conn(dst)
             .and_then(|c| c.conn.datagrams().max_size());
         let splittable = matches!(
             bytes.first(),
@@ -613,7 +615,8 @@ impl QuicEndpoint {
                 || t == PacketType::EncryptedControl as u8
         );
         match budget {
-            Some(budget) if splittable && bytes.len() > budget => {
+            // `chunk_handshake_datagram` returns a datagram that fits whole.
+            Some(budget) if splittable => {
                 let id = flight_id(bytes);
                 for frag in yip_wire::fragment::chunk_handshake_datagram(bytes, budget, id) {
                     self.send_datagram(dst, Bytes::from(frag), now, out)?;
@@ -635,11 +638,7 @@ impl QuicEndpoint {
         now: Instant,
         out: &mut Vec<OutPacket>,
     ) -> Result<(), QuicSendError> {
-        let entry = self
-            .conns
-            .iter_mut()
-            .find(|c| c.peer_addr == dst && c.up && !c.dead)
-            .ok_or(QuicSendError::NoConnection)?;
+        let entry = self.live_conn(dst).ok_or(QuicSendError::NoConnection)?;
         entry
             .conn
             .datagrams()
@@ -647,6 +646,13 @@ impl QuicEndpoint {
             .map_err(QuicSendError::Datagram)?;
         drain_transmits(&mut entry.conn, now, out);
         Ok(())
+    }
+
+    /// The established (1-RTT), live connection to `dst`, if any.
+    fn live_conn(&mut self, dst: SocketAddr) -> Option<&mut ConnEntry> {
+        self.conns
+            .iter_mut()
+            .find(|c| c.peer_addr == dst && c.up && !c.dead)
     }
 
     /// Drain any pending transmits across all connections into `out` (used after
@@ -784,7 +790,7 @@ pub fn run_quic(
     // The DATAGRAM budget at the fixed MTU, from the start: a handshake Init
     // built from TUN traffic before any connection is up must already be cut
     // to it. Refined from the connection's `max_size()` below.
-    manager.set_max_egress_len(usize::from(QUIC_MTU) - QUIC_DATAGRAM_OVERHEAD);
+    manager.set_max_egress_len(QUIC_DATAGRAM_BUDGET);
 
     // Client-role peers we must dial; server-role peers are reached by accepting.
     let mut client_peers: Vec<ClientPeer> = peers
@@ -841,15 +847,7 @@ pub fn run_quic(
         qe.drive(now, &mut out, &mut recv, &mut newly_up);
 
         // 3. Symbol size: set once, from the first established connection's MDS.
-        for mds in newly_up {
-            if !symbol_set {
-                manager.pin_data_symbol_size(quic_symbol_size(mds));
-                // Handshake fragments, control-frame padding and gossip
-                // batches must fit one DATAGRAM too (#533).
-                manager.set_max_egress_len(mds);
-                symbol_set = true;
-            }
-        }
+        adopt_first_mds(manager, &mut symbol_set, &newly_up);
 
         // 4. Each received DATAGRAM frame is a plain yip datagram → PeerManager.
         for (peer_addr, payload) in recv {
@@ -881,6 +879,22 @@ pub fn run_quic(
         // 8. Put everything on the wire.
         for p in &out {
             let _ = sock.send_to(&p.bytes, p.dst);
+        }
+    }
+}
+
+/// Step 3 of [`run_quic`]: the first connection to reach 1-RTT sets the
+/// session symbol size (pinned) and the egress limit from its DATAGRAM size
+/// `mds`; `symbol_set` records that it happened, and later connections
+/// change nothing.
+fn adopt_first_mds(manager: &mut PeerManager, symbol_set: &mut bool, newly_up: &[usize]) {
+    for &mds in newly_up {
+        if !*symbol_set {
+            manager.pin_data_symbol_size(quic_symbol_size(mds));
+            // Handshake fragments, control-frame padding and gossip
+            // batches must fit one DATAGRAM too (#533).
+            manager.set_max_egress_len(mds);
+            *symbol_set = true;
         }
     }
 }
@@ -1340,6 +1354,8 @@ mod tests {
             );
             assert_eq!(quic_symbol_size(mds), QUIC_SYMBOL_CAP);
             assert!(usize::from(QUIC_SYMBOL_CAP) + QUIC_YIP_OVERHEAD <= mds);
+            // `run_quic`'s egress limit before any connection is up.
+            assert_eq!(mds, QUIC_DATAGRAM_BUDGET);
         }
     }
 
@@ -1463,5 +1479,139 @@ mod tests {
                 ));
             }
         }
+    }
+
+    fn manager() -> PeerManager {
+        let kp = yip_crypto::generate_keypair();
+        PeerManager::new(
+            kp.private,
+            kp.public,
+            &[],
+            crate::mode::TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        )
+    }
+
+    /// A flight exactly as long as the DATAGRAM budget goes whole; one byte
+    /// longer, it is split.
+    #[test]
+    fn a_flight_of_exactly_the_budget_goes_whole() {
+        let mut pair = TestPair::new();
+        pair.run(300);
+        assert!(pair.established(), "handshake must complete first");
+        let mds = pair.client_max_datagram().expect("established MDS");
+        for len in [mds, mds + 1] {
+            let mut flight = vec![0x33u8; len];
+            flight[0] = PacketType::HandshakeResp as u8;
+            pair.recvd.clear();
+            pair.send_client_yip(&flight).expect("sent");
+            pair.run(30);
+            let whole = pair.recvd.iter().filter(|(_, b)| *b == flight).count();
+            if len == mds {
+                assert_eq!(pair.recvd.len(), 1, "{len} B goes as one datagram");
+                assert_eq!(whole, 1);
+            } else {
+                assert!(pair.recvd.len() > 1, "{len} B is split");
+                assert_eq!(whole, 0);
+            }
+        }
+    }
+
+    /// Only an established, live connection to the destination carries a
+    /// datagram: not one still in its handshake, and not one to another
+    /// address.
+    #[test]
+    fn sends_need_an_established_connection_to_the_destination() {
+        let mut pair = TestPair::new();
+        let mut flight = vec![0x44u8; 2000];
+        flight[0] = PacketType::HandshakeResp as u8;
+        assert!(matches!(
+            pair.send_client_yip(&flight),
+            Err(QuicSendError::NoConnection)
+        ));
+        assert!(matches!(
+            pair.send_client(Bytes::from_static(b"x")),
+            Err(QuicSendError::NoConnection)
+        ));
+        pair.run(300);
+        assert!(pair.established(), "handshake must complete first");
+        let elsewhere: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let mut out = Vec::new();
+        for bytes in [&flight[..], &b"x"[..]] {
+            assert!(matches!(
+                pair.client
+                    .send_yip_datagram(elsewhere, bytes, pair.now, &mut out),
+                Err(QuicSendError::NoConnection)
+            ));
+        }
+        assert!(out.is_empty());
+    }
+
+    /// `send_egress` puts each yip egress datagram on its connection.
+    #[test]
+    fn send_egress_delivers_each_datagram() {
+        let mut pair = TestPair::new();
+        pair.run(300);
+        assert!(pair.established(), "handshake must complete first");
+        let egress: Vec<_> = [0xABu8, 0xCD]
+            .into_iter()
+            .map(|b| yip_io::poll::EgressDatagram {
+                fate: 0,
+                dst: pair.server_addr,
+                bytes: vec![b; 500],
+            })
+            .collect();
+        let mut out = Vec::new();
+        send_egress(&mut pair.client, &egress, pair.now, &mut out);
+        pair.pending.extend(out);
+        pair.run(30);
+        for d in &egress {
+            assert!(
+                pair.recvd.iter().any(|(_, b)| *b == d.bytes),
+                "datagram {:#x} not delivered",
+                d.bytes[0]
+            );
+        }
+    }
+
+    /// The fragment id is FNV-1a (32-bit) of the datagram.
+    #[test]
+    fn flight_id_is_fnv1a_32() {
+        assert_eq!(flight_id(b""), 0x811c_9dc5);
+        assert_eq!(flight_id(b"a"), 0xe40c_292c);
+        assert_eq!(flight_id(b"foobar"), 0xbf9c_f968);
+    }
+
+    /// The first connection to come up sets the pinned symbol size and the
+    /// egress limit; later ones change neither.
+    #[test]
+    fn the_first_connection_up_sets_symbol_and_egress_limit() {
+        let mut pm = manager();
+        let mut symbol_set = false;
+        adopt_first_mds(&mut pm, &mut symbol_set, &[]);
+        assert!(!symbol_set);
+        assert_eq!(pm.data_symbol(), (1200, false));
+        assert_eq!(pm.control_bucket(), 1420);
+
+        adopt_first_mds(&mut pm, &mut symbol_set, &[1000, 1162]);
+        assert!(symbol_set);
+        assert_eq!(pm.data_symbol(), (quic_symbol_size(1000), true));
+        assert_eq!(pm.control_bucket(), 1000);
+
+        adopt_first_mds(&mut pm, &mut symbol_set, &[1162]);
+        assert_eq!(pm.data_symbol(), (quic_symbol_size(1000), true));
+        assert_eq!(pm.control_bucket(), 1000);
+    }
+
+    /// `run_quic` returns the error when it cannot watch its fds, rather
+    /// than running or returning `Ok`.
+    #[test]
+    fn run_quic_returns_a_poller_error() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut pm = manager();
+        let err = run_quic(sock, -1, &mut pm, [1u8; 32], &[]).expect_err("an invalid TUN fd");
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
     }
 }

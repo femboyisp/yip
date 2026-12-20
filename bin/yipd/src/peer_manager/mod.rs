@@ -807,6 +807,22 @@ const OBF_MTU_BUDGET: usize = 1420;
 pub(super) fn handshake_frag_len_for(max_egress_len: Option<usize>) -> usize {
     max_egress_len.map_or(1400, |len| len.min(1400))
 }
+
+/// The packets that carry handshake datagram `pkt` under the
+/// [`handshake_frag_len_for`] limit `frag_len`: `pkt` whole if it fits,
+/// else `HandshakeFrag` packets under a message id drawn from `rng`, which
+/// is drawn from only then.
+pub(super) fn handshake_packets(
+    pkt: &[u8],
+    frag_len: usize,
+    rng: &mut yip_obf::XorShift64,
+) -> Vec<Vec<u8>> {
+    if pkt.len() > frag_len {
+        yip_wire::fragment::chunk_handshake_datagram(pkt, frag_len, rng.next_u64() as u32)
+    } else {
+        vec![pkt.to_vec()]
+    }
+}
 /// Maximum modest padding (bytes) added to a data/control/gossip envelope.
 const OBF_DATA_PAD_MAX: usize = 64;
 /// Minimum/maximum length (bytes) of a junk datagram's throwaway body, drawn
@@ -2799,6 +2815,12 @@ impl PeerManager {
     pub fn pin_data_symbol_size(&mut self, s: u16) {
         self.data_symbol_size = s;
         self.data_symbol_pinned = true;
+    }
+
+    /// The symbol size new `DataPlane`s get, and whether they keep it.
+    #[cfg(test)]
+    pub(crate) fn data_symbol(&self) -> (u16, bool) {
+        (self.data_symbol_size, self.data_symbol_pinned)
     }
 
     /// Tell the manager the transport carries no datagram over `len` bytes
@@ -5006,15 +5028,8 @@ impl PeerManager {
                         } else {
                             HANDSHAKE_RETRY_MS
                         };
-                        let pkts = if handshaking.init_pkt.len() > frag_len {
-                            yip_wire::fragment::chunk_handshake_datagram(
-                                &handshaking.init_pkt,
-                                frag_len,
-                                self.junk_rng.next_u64() as u32,
-                            )
-                        } else {
-                            vec![handshaking.init_pkt.clone()]
-                        };
+                        let pkts =
+                            handshake_packets(&handshaking.init_pkt, frag_len, &mut self.junk_rng);
                         for pkt in pkts {
                             if relay {
                                 if let Some(d) = self.relay_wrap(i, pkt) {

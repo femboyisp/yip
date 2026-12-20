@@ -165,15 +165,7 @@ impl PeerManager {
             });
             epochs.force_rekey = false;
             let frag_len = handshake_frag_len_for(self.max_egress_len);
-            let pkts = if init_pkt.len() > frag_len {
-                yip_wire::fragment::chunk_handshake_datagram(
-                    &init_pkt,
-                    frag_len,
-                    self.junk_rng.next_u64() as u32,
-                )
-            } else {
-                vec![init_pkt]
-            };
+            let pkts = handshake_packets(&init_pkt, frag_len, &mut self.junk_rng);
             for p in pkts {
                 if relay {
                     if let Some(d) = self.relay_wrap(idx, p) {
@@ -221,15 +213,7 @@ impl PeerManager {
         // (a `relay_wrap` `None` skips this send only — the round stays in
         // flight and retries again next tick), else direct to `target`.
         let frag_len = handshake_frag_len_for(self.max_egress_len);
-        let pkts = if pkt.len() > frag_len {
-            yip_wire::fragment::chunk_handshake_datagram(
-                &pkt,
-                frag_len,
-                self.junk_rng.next_u64() as u32,
-            )
-        } else {
-            vec![pkt]
-        };
+        let pkts = handshake_packets(&pkt, frag_len, &mut self.junk_rng);
         for p in pkts {
             if relay {
                 if let Some(d) = self.relay_wrap(idx, p) {
@@ -363,15 +347,7 @@ impl PeerManager {
         };
 
         let frag_len = handshake_frag_len_for(self.max_egress_len);
-        let pkts = if init_pkt.len() > frag_len {
-            yip_wire::fragment::chunk_handshake_datagram(
-                &init_pkt,
-                frag_len,
-                self.junk_rng.next_u64() as u32,
-            )
-        } else {
-            vec![init_pkt]
-        };
+        let pkts = handshake_packets(&init_pkt, frag_len, &mut self.junk_rng);
         for p in pkts {
             if relay {
                 if let Some(d) = self.relay_wrap(idx, p) {

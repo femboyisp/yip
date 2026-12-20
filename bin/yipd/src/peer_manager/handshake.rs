@@ -85,15 +85,7 @@ impl PeerManager {
             }
         };
         let frag_len = handshake_frag_len_for(self.max_egress_len);
-        let pkts = if init_pkt.len() > frag_len {
-            yip_wire::fragment::chunk_handshake_datagram(
-                &init_pkt,
-                frag_len,
-                self.junk_rng.next_u64() as u32,
-            )
-        } else {
-            vec![init_pkt.clone()]
-        };
+        let pkts = handshake_packets(&init_pkt, frag_len, &mut self.junk_rng);
         let mut dgs_init = Vec::with_capacity(pkts.len());
         for pkt in pkts {
             if via_relay {

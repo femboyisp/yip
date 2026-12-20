@@ -733,6 +733,108 @@ mod tests {
         assert_eq!(oversized, 1, "the post-quantum record goes alone");
     }
 
+    /// A `PeerManager` with one established peer at `peer_ep`, and the
+    /// peer's side of the control codec.
+    fn pm_with_control_peer(
+        ca: &SigningKey,
+        peer_ep: SocketAddr,
+        tag: u64,
+    ) -> (PeerManager, ControlCodec) {
+        let local = generate_keypair();
+        let peer = generate_keypair();
+        let cfg = PeerConfig {
+            public_key: peer.public,
+            endpoint: Some(peer_ep),
+            alias: None,
+            kem: None,
+            pq_public_key: None,
+        };
+        let mut pm = PeerManager::new(
+            local.private,
+            local.public,
+            &[cfg],
+            TunnelMode::L3Tun,
+            None,
+            Some(membership_for(ca, local.public)),
+            false,
+        );
+        let mut ini = Handshake::initiator(&local.private, &peer.public).unwrap();
+        let mut res = Handshake::responder(&peer.private).unwrap();
+        let init_msg = ini.write_message(&[]).unwrap();
+        res.read_message(&init_msg).unwrap();
+        let resp_msg = res.write_message(&[]).unwrap();
+        ini.read_message(&resp_msg).unwrap();
+        let cb = ini.channel_binding();
+        let (auth_key, hp_key) = derive_wire_keys(&cb);
+        let (ini_send_k, ini_recv_k) = ini.raw_split_keys();
+        let (init_ctrl, resp_ctrl) = derive_control_keys(&auth_key);
+        let local_est = Established {
+            session: ini.into_session().unwrap(),
+            auth_key,
+            hp_key,
+            raw_send_key: ini_send_k,
+            raw_recv_key: ini_recv_k,
+            ctrl_codec: ControlCodec::new(init_ctrl, resp_ctrl),
+            ctrl_send_nonce: 0,
+            ctrl_replay: ReplayWindow::new(),
+        };
+        let dp = DataPlane::new(local_est, tag, TunnelMode::L3Tun, peer_ep, false, 1200);
+        pm.peers[0].state =
+            PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp), 0)));
+        pm.by_tag.insert(tag, 0);
+        (pm, ControlCodec::new(resp_ctrl, init_ctrl))
+    }
+
+    /// #533: an encrypted control frame too large for one QUIC DATAGRAM is
+    /// split by the sender into `HandshakeFrag` packets. Once reassembled it
+    /// is opened and handled like one sent whole; any other reassembled type
+    /// is dropped.
+    #[test]
+    fn a_split_control_frame_is_reassembled_and_handled() {
+        let ca = test_ca();
+        let peer_ep: SocketAddr = "10.0.0.7:51820".parse().unwrap();
+        let (mut pm, peer_codec) = pm_with_control_peer(&ca, peer_ep, 0x1122_3344_5566_7788);
+        let other = generate_keypair();
+        let rec = mk_record(
+            &ca,
+            202,
+            other.public,
+            vec!["192.0.2.77:6000".parse().unwrap()],
+            1,
+        );
+        assert!(pm
+            .membership
+            .as_mut()
+            .unwrap()
+            .ingest_record(rec, now_secs()));
+
+        let pull = GossipMsg::PullRequest(vec![yip_membership::node_id(&other.public)]);
+        let mut pull_raw = Vec::new();
+        pull.encode(&mut pull_raw);
+        let sealed = peer_codec.seal(0, INNER_TYPE_GOSSIP, &pull_raw, OBF_MTU_BUDGET);
+        let frags = yip_wire::fragment::chunk_handshake_datagram(&sealed, 600, 0xC0FF_EE00);
+        assert!(frags.len() > 1);
+        let (last, head) = frags.split_last().unwrap();
+        for frag in head {
+            assert!(matches!(pm.on_udp(peer_ep, frag, 0), DispatchOut::None));
+        }
+        let replies = match pm.on_udp(peer_ep, last, 0) {
+            DispatchOut::Udp(e) => e.to_vec(),
+            _ => panic!("the reassembled control frame must be handled"),
+        };
+        assert!(!replies.is_empty());
+        for dg in &replies {
+            assert_eq!(dg.bytes[0], PacketType::EncryptedControl as u8);
+        }
+
+        // A reassembled flight of any other type is dropped.
+        let mut data = vec![0u8; 1400];
+        data[0] = PacketType::Data as u8;
+        for frag in yip_wire::fragment::chunk_handshake_datagram(&data, 600, 0xC0FF_EE01) {
+            assert!(matches!(pm.on_udp(peer_ep, &frag, 0), DispatchOut::None));
+        }
+    }
+
     #[test]
     fn test_encrypted_control_ingress() {
         let ca = test_ca();

@@ -1111,6 +1111,50 @@ mod tests {
     // `on_gossip` must instead split the reply across multiple `Records`
     // messages, each respecting the cap, while still eventually delivering
     // every record the requester lacked.
+    /// A `Records` batch fills to exactly `max_len` encoded bytes; one byte
+    /// less and the second record starts a new batch (#533: the QUIC budget
+    /// is filled, not undershot).
+    #[test]
+    fn split_records_fills_a_batch_to_exactly_max_len() {
+        let ca = ca_key(1);
+        let sign = SigningKey::from_bytes(&[199u8; 32]);
+        let recs: Vec<Record> = (0..3u8)
+            .map(|i| {
+                let cert = make_cert(
+                    &ca,
+                    [100 + i; 32],
+                    sign.verifying_key().to_bytes(),
+                    [7u8; 16],
+                    0,
+                    1_000_000,
+                );
+                let ep = format!("192.0.2.1:{}", 10_000 + u16::from(i));
+                build_signed_record(cert, vec![ep.parse().unwrap()], 1, &sign.to_bytes())
+            })
+            .collect();
+        let encoded_len = |msg: &GossipMsg| {
+            let mut b = Vec::new();
+            msg.encode(&mut b);
+            b.len()
+        };
+        let two = encoded_len(&GossipMsg::Records(recs[..2].to_vec()));
+        let batches = |max_len| -> Vec<usize> {
+            split_records(recs.iter().cloned(), max_len)
+                .iter()
+                .map(|msg| {
+                    assert!(encoded_len(msg) <= max_len);
+                    match msg {
+                        GossipMsg::Records(r) => r.len(),
+                        other => panic!("expected Records, got {other:?}"),
+                    }
+                })
+                .collect()
+        };
+        assert_eq!(batches(two), vec![2, 1]);
+        assert_eq!(batches(two + 1), vec![2, 1]);
+        assert_eq!(batches(two - 1), vec![1, 1, 1]);
+    }
+
     #[test]
     fn pull_request_reply_is_capped_and_split() {
         let ca = ca_key(1);
