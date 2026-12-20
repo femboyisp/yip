@@ -280,6 +280,17 @@ mod tests {
         );
     }
 
+    /// Messages to the server go with DF clear, so a signed registration
+    /// larger than the link still leaves (#538); relayed data does not.
+    #[test]
+    fn only_relayed_data_keeps_df_set() {
+        let mut r = ConfiguredServerRendezvous::new(server());
+        let me = node_id(&[1u8; 32]);
+        assert!(r.register(me, None).expect("register").df_clear);
+        assert!(r.lookup(node_id(&[2u8; 32])).df_clear);
+        assert!(!r.relay(me, node_id(&[2u8; 32]), &[1]).df_clear);
+    }
+
     #[test]
     fn server_addr_returns_configured_server() {
         let r = ConfiguredServerRendezvous::new(server());

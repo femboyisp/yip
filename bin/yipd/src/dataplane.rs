@@ -3020,19 +3020,16 @@ impl DataPlane {
             }
             return Some(self.blackhole_round(round.sym, now_ms));
         }
-        // At the floor, large losses are still checked on an IPv4 path that
-        // could be narrower than the floor (both probes floor-size then).
-        let at_floor_ok = self.can_clear_df();
-        let suspect = self.bh.suspect_large >= BH_SUSPECT_LARGE
-            && now_ms >= self.bh.holdoff_until_ms
-            && (self.transport.symbol_size() > floor || at_floor_ok);
-        if !suspect {
+        if self.bh.suspect_large < BH_SUSPECT_LARGE || now_ms < self.bh.holdoff_until_ms {
             return None;
         }
         // The symbol a lost packet's object was cut to.
         let mut sym = self.bh.suspect_sym.min(self.transport.symbol_size());
         if sym <= floor {
-            if !at_floor_ok {
+            // At the floor, large losses are still checked on an IPv4 path
+            // that could be narrower than the floor (both probes floor-size
+            // then); otherwise there is nothing to fall back to.
+            if !self.can_clear_df() {
                 self.bh.suspect_large = 0;
                 self.bh.suspect_sym = 0;
                 return None;
@@ -3193,8 +3190,10 @@ impl DataPlane {
         // A tier PLPMTUD confirmed below the size that was lost is kept (1320
         // after 1436 is lost, say): it went through, and the floor probes say
         // the path is up. If it has stopped fitting too, its losses start the
-        // next check. Otherwise drop to the floor and probe up again.
-        let to = if confirmed > floor && confirmed < lost {
+        // next check. Otherwise drop to the floor and probe up again. (A
+        // confirmed tier is never below the floor; at the floor it is kept as
+        // is, which is the floor.)
+        let to = if confirmed < lost {
             confirmed
         } else {
             self.plpmtu.on_blackhole();
@@ -6876,6 +6875,10 @@ mod tests {
         assert!(!a.df_clear);
         assert_eq!(a.transport.symbol_size(), 1448);
         assert!(a.take_blackhole_note().is_none());
+        assert!(
+            a.bh.round.is_none(),
+            "one DF-clear trial, then the check ends"
+        );
     }
 
     /// IPv6 routers never fragment: no DF-clear retry there.
@@ -6885,8 +6888,17 @@ mod tests {
         a.set_peer_addr("[2001:db8::2]:443".parse().unwrap());
         a.transport.set_symbol_size(1448);
         report_large_lost(&mut a, &mut b, 64, 1416, 100);
-        let _ = run_black_hole_check(&mut a, &mut b, 100, 0, 12);
+        // No round sends a DF-clear probe, and the check ends.
+        let mut now_ms = 100;
+        for _ in 0..12 {
+            if let Some(out) = a.tick(now_ms) {
+                assert!(out.iter().all(|d| !d.df_clear), "no DF-clear probe");
+            }
+            now_ms += BH_ROUND_MAX_MS + 1;
+        }
         assert!(!a.df_clear);
+        assert!(a.bh.round.is_none());
+        assert!(!a.bh.df_clear_trial);
     }
 
     /// A rekey keeps DF clear toward the same peer.

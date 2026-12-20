@@ -61,6 +61,12 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config
+      # Some yip-io tests re-run themselves in an unprivileged user and network
+      # namespace (`unshare -rn`) to get a 1500-byte `lo` and real EMSGSIZE
+      # refusals (#538). Ubuntu 24.04 runners forbid that by default, and a
+      # skipped test catches no mutant.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       # taiki-e/install-action is not mirrored on this Forgejo instance.
       - name: Install cargo-mutants and cargo-nextest (if not cached)
         run: |
