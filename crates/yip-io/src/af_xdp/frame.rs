@@ -173,11 +173,14 @@ fn sum16(data: &[u8], acc: u32) -> u32 {
         // Two 32-bit halves: 2^32 blocks would be needed to overflow.
         wide += (v & 0xffff_ffff) + (v >> 32);
     }
-    while wide > 0xffff {
-        wide = (wide & 0xffff) + (wide >> 16);
-    }
-    // Folded to 16 bits above.
-    let mut acc = acc.wrapping_add(u32::from(u16::from_be(wide as u16)));
+    // Fold to 16 bits in a fixed number of steps (no data-dependent loop).
+    // `wide` < 2^33 * blocks < 2^64. 64 -> 33 bits: `lo + hi` <= 2 * (2^32 - 1).
+    wide = (wide & 0xffff_ffff) + (wide >> 32);
+    // 33 -> 32 bits: `hi` is 0 or 1, and when it is 1, `lo` <= 2^32 - 2.
+    wide = (wide & 0xffff_ffff) + (wide >> 32);
+    // Now < 2^32: the same two steps as `fold` take it to 16 bits.
+    // Truncation is lossless: `wide` < 2^32 here.
+    let mut acc = acc.wrapping_add(u32::from(u16::from_be(fold16(wide as u32))));
     let (words, tail) = rest.as_chunks::<2>();
     for w in words {
         acc = acc.wrapping_add(u32::from(u16::from_be_bytes(*w)));
@@ -188,12 +191,20 @@ fn sum16(data: &[u8], acc: u32) -> u32 {
     acc
 }
 
-fn fold(mut acc: u32) -> u16 {
-    while acc > 0xffff {
-        acc = (acc & 0xffff) + (acc >> 16);
-    }
-    // Truncation is the point: `acc` is folded to 16 bits above.
-    !(acc as u16)
+/// One's-complement fold of a 32-bit sum to 16 bits (not complemented).
+/// Two steps suffice for any `u32`: the first leaves at most
+/// `0xffff + 0xffff = 0x1fffe`; in the second, `hi` is 0 or 1, and when it is
+/// 1, `lo` <= `0xfffe`, so the result is at most `0xffff`.
+#[inline]
+fn fold16(acc: u32) -> u16 {
+    let acc = (acc & 0xffff) + (acc >> 16);
+    let acc = (acc & 0xffff) + (acc >> 16);
+    // Truncation is lossless: `acc` <= 0xffff here (see above).
+    acc as u16
+}
+
+fn fold(acc: u32) -> u16 {
+    !fold16(acc)
 }
 
 /// The IPv4 header checksum of `hdr` (with its checksum field zeroed, or
@@ -664,6 +675,362 @@ mod tests {
         }
         let ones = [0xffu8; 64];
         assert_eq!(fold(sum16(&ones, 0)), fold(sum16_reference(&ones, 0)));
+    }
+
+    /// RFC 1071 the obvious way, independent of `sum16`/`fold`: sum
+    /// big-endian 16-bit words (odd byte zero-padded) into a u64 that cannot
+    /// overflow, fold with a loop until it fits 16 bits, complement.
+    fn rfc1071_reference(data: &[u8], init: u64) -> u16 {
+        let mut sum = init;
+        for w in data.chunks(2) {
+            let hi = u64::from(w[0]) << 8;
+            let lo = w.get(1).copied().map_or(0, u64::from);
+            sum += hi | lo;
+        }
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    /// The UDP checksum from scratch: build the pseudo-header as bytes
+    /// (RFC 768 / RFC 8200 8.1) and checksum it with the segment.
+    fn udp_checksum_reference(src: IpAddr, dst: IpAddr, udp: &[u8]) -> u16 {
+        let mut bytes = Vec::new();
+        match (src, dst) {
+            (IpAddr::V4(s), IpAddr::V4(d)) => {
+                bytes.extend_from_slice(&s.octets());
+                bytes.extend_from_slice(&d.octets());
+                bytes.extend_from_slice(&[0, IPPROTO_UDP]);
+                bytes.extend_from_slice(&u16::try_from(udp.len()).unwrap().to_be_bytes());
+            }
+            (IpAddr::V6(s), IpAddr::V6(d)) => {
+                bytes.extend_from_slice(&s.octets());
+                bytes.extend_from_slice(&d.octets());
+                bytes.extend_from_slice(&u32::try_from(udp.len()).unwrap().to_be_bytes());
+                bytes.extend_from_slice(&[0, 0, 0, IPPROTO_UDP]);
+            }
+            _ => unreachable!(),
+        }
+        bytes.extend_from_slice(udp);
+        match rfc1071_reference(&bytes, 0) {
+            0 => 0xffff,
+            c => c,
+        }
+    }
+
+    fn xorshift_bytes(len: usize, mut x: u32) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fold_matches_the_reference_on_every_carry_pattern() {
+        let mut cases = vec![
+            0u32,
+            1,
+            0xfffe,
+            0xffff,
+            0x1_0000,
+            0x1_0001,
+            0x1_fffe,
+            0x1_ffff,
+            0x2_0000,
+            0xfffe_ffff,
+            0xffff_0000,
+            0xffff_fffe,
+            0xffff_ffff,
+            0x8000_7fff,
+            0x0001_fffe,
+        ];
+        let mut x: u32 = 0x9e37_79b9;
+        for _ in 0..if cfg!(miri) { 64 } else { 100_000 } {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            cases.push(x);
+        }
+        for v in cases {
+            let mut r = u64::from(v);
+            while r > 0xffff {
+                r = (r & 0xffff) + (r >> 16);
+            }
+            assert_eq!(fold16(v), r as u16, "fold16({v:#x})");
+            assert_eq!(fold(v), !(r as u16), "fold({v:#x})");
+        }
+        // Spot values worked by hand.
+        assert_eq!(fold16(0xffff_ffff), 0xffff);
+        assert_eq!(fold16(0x1_fffe), 0xffff);
+        assert_eq!(fold16(0x1_0000), 1);
+        assert_eq!(fold(0), 0xffff);
+    }
+
+    #[test]
+    fn checksum_matches_the_reference_on_worst_case_inputs() {
+        let max = usize::from(u16::MAX);
+        let lens: Vec<usize> = if cfg!(miri) {
+            (0..24).chain([1473]).collect()
+        } else {
+            (0..200)
+                .chain([1471, 1472, 1473, 8999, 9000, max - 8, max - 1, max])
+                .collect()
+        };
+        let longest = lens.iter().copied().max().unwrap_or(0);
+        let ones = vec![0xffu8; longest];
+        let noise = xorshift_bytes(longest + 3, 0x1234_5678);
+        for &len in &lens {
+            let inits: &[u32] = if cfg!(miri) {
+                &[0, 0x00ff_ffff]
+            } else {
+                &[0, 1, 0xffff, 0x1_0000, 0x00ff_ffff]
+            };
+            for &init in inits {
+                let d = &ones[..len];
+                assert_eq!(
+                    fold(sum16(d, init)),
+                    rfc1071_reference(d, u64::from(init)),
+                    "0xff x {len}, init {init:#x}"
+                );
+                for start in [0, 1, 3] {
+                    let d = &noise[start..start + len];
+                    assert_eq!(
+                        fold(sum16(d, init)),
+                        rfc1071_reference(d, u64::from(init)),
+                        "noise len {len} at {start}, init {init:#x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_sum_carries_through_both_32_bit_folds() {
+        // Native-endian lanes summing to 2 * 0xffff_ffff + 1 = 0x1_ffff_ffff:
+        // the first 64->32 fold gives exactly 2^32, so the second fold's
+        // carry is what brings it back under 2^32.
+        let mut d = Vec::new();
+        for lane in [0xffff_ffffu32, 0xffff_ffff, 1, 0] {
+            d.extend_from_slice(&lane.to_ne_bytes());
+        }
+        assert_eq!(fold(sum16(&d, 0)), rfc1071_reference(&d, 0));
+        // And a lane sum whose low 32 bits and carry are both large.
+        let mut d = Vec::new();
+        for lane in [0xffff_ffffu32, 0xffff_fffe, 0xffff_ffff, 0x0001_0002] {
+            d.extend_from_slice(&lane.to_ne_bytes());
+        }
+        assert_eq!(fold(sum16(&d, 0)), rfc1071_reference(&d, 0));
+        // A single block whose lanes overflow 16 bits individually.
+        let d = 0x0001_ffff_0001_ffffu64.to_ne_bytes();
+        assert_eq!(fold(sum16(&d, 0)), rfc1071_reference(&d, 0));
+    }
+
+    #[test]
+    fn udp_checksum_matches_the_reference_for_both_families() {
+        let v4s = IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255));
+        let v4d = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let v6s: IpAddr = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap();
+        let v6d: IpAddr = "2001:db8::2".parse().unwrap();
+        let lens: &[usize] = if cfg!(miri) {
+            &[8, 9, 10, 1208]
+        } else {
+            &[8, 9, 10, 11, 1208, 1480, 65_507, 65_535]
+        };
+        for &len in lens {
+            for fill in [0x00u8, 0xff, 0x5a] {
+                let mut udp = vec![fill; len];
+                udp[6..8].fill(0);
+                for (s, d) in [(v4s, v4d), (v4d, v4s), (v6s, v6d), (v6d, v6s)] {
+                    assert_eq!(
+                        udp_checksum(s, d, &udp),
+                        udp_checksum_reference(s, d, &udp),
+                        "{s} -> {d}, {len} bytes of {fill:#x}"
+                    );
+                }
+            }
+        }
+        // IPv6 frames carry a checksum the reference agrees with.
+        let src: SocketAddr = "[2001:db8::1]:4529".parse().unwrap();
+        let dst: SocketAddr = "[2001:db8::2]:51820".parse().unwrap();
+        let mut buf = [0u8; 256];
+        let n = build_udp_frame(&mut buf, &addrs(src, dst), b"v6 payload", 0).unwrap();
+        let mut udp = buf[54..n].to_vec();
+        let wire = be16(&udp, 6);
+        udp[6..8].fill(0);
+        assert_eq!(wire, udp_checksum_reference(src.ip(), dst.ip(), &udp));
+    }
+
+    /// An Ethernet + IPv4 header (IHL 5, valid checksum) with `total` in the
+    /// total-length field and `proto`, followed by `l4`.
+    fn raw_ipv4(total: u16, proto: u8, l4: &[u8]) -> Vec<u8> {
+        let mut f = vec![0u8; ETH_HLEN + IPV4_HLEN];
+        f[12..14].copy_from_slice(&ETH_P_IP.to_be_bytes());
+        f[14] = 0x45;
+        f[16..18].copy_from_slice(&total.to_be_bytes());
+        f[14 + 8] = DEFAULT_TTL;
+        f[14 + 9] = proto;
+        f[26..30].copy_from_slice(&[10, 0, 0, 1]);
+        f[30..34].copy_from_slice(&[10, 0, 0, 2]);
+        fix_ipv4_csum(&mut f);
+        f.extend_from_slice(l4);
+        f
+    }
+
+    /// An Ethernet + IPv6 header with `plen` and `next`, followed by `l4`.
+    fn raw_ipv6(plen: u16, next: u8, l4: &[u8]) -> Vec<u8> {
+        let mut f = vec![0u8; ETH_HLEN + IPV6_HLEN];
+        f[12..14].copy_from_slice(&ETH_P_IPV6.to_be_bytes());
+        f[14] = 0x60;
+        f[18..20].copy_from_slice(&plen.to_be_bytes());
+        f[20] = next;
+        f[21] = DEFAULT_TTL;
+        f[22 + 15] = 1;
+        f[38 + 15] = 2;
+        f.extend_from_slice(l4);
+        f
+    }
+
+    #[test]
+    fn parse_boundaries_are_exact() {
+        // Exactly an Ethernet header: classified by ethertype, not truncated.
+        let mut eth = [0u8; ETH_HLEN];
+        eth[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        assert_eq!(parse_udp_frame(&eth), Err(ParseError::NotIp));
+        assert_eq!(
+            parse_udp_frame(&eth[..ETH_HLEN - 1]),
+            Err(ParseError::Truncated)
+        );
+
+        // Exactly a 20-byte IPv4 header (total 20, TCP): a whole header.
+        assert_eq!(
+            parse_udp_frame(&raw_ipv4(20, 6, &[])),
+            Err(ParseError::NotUdp)
+        );
+        let short = raw_ipv4(20, 6, &[]);
+        assert_eq!(
+            parse_udp_frame(&short[..short.len() - 1]),
+            Err(ParseError::Truncated)
+        );
+        // Total length equal to the IHL is allowed (UDP then finds nothing).
+        assert_eq!(
+            parse_udp_frame(&raw_ipv4(20, IPPROTO_UDP, &[])),
+            Err(ParseError::Truncated)
+        );
+        // Total length one short of the IHL is not.
+        assert_eq!(
+            parse_udp_frame(&raw_ipv4(19, IPPROTO_UDP, &[0; 8])),
+            Err(ParseError::BadLength)
+        );
+
+        // Exactly a 40-byte IPv6 header (payload length 0, TCP).
+        let v6 = raw_ipv6(0, 6, &[]);
+        assert_eq!(parse_udp_frame(&v6), Err(ParseError::NotUdp));
+        assert_eq!(
+            parse_udp_frame(&v6[..v6.len() - 1]),
+            Err(ParseError::Truncated)
+        );
+
+        // A UDP header and nothing else: an empty datagram, over both
+        // families (UDP length == 8 == what is left of the IP payload).
+        let mut udp = [0u8; UDP_HLEN];
+        udp[0..2].copy_from_slice(&1111u16.to_be_bytes());
+        udp[2..4].copy_from_slice(&2222u16.to_be_bytes());
+        udp[4..6].copy_from_slice(&8u16.to_be_bytes());
+        let f4 = raw_ipv4(28, IPPROTO_UDP, &udp);
+        let p = parse_udp_frame(&f4).unwrap();
+        assert_eq!(p.payload, b"");
+        assert_eq!(p.src, v4([10, 0, 0, 1], 1111));
+        assert_eq!(p.dst, v4([10, 0, 0, 2], 2222));
+        let f6 = raw_ipv6(8, IPPROTO_UDP, &udp);
+        let p = parse_udp_frame(&f6).unwrap();
+        assert_eq!(p.payload, b"");
+        assert_eq!(p.src.port(), 1111);
+        // Seven bytes of UDP header: truncated.
+        assert_eq!(
+            parse_udp_frame(&raw_ipv4(27, IPPROTO_UDP, &udp[..7])),
+            Err(ParseError::Truncated)
+        );
+        // UDP length 7: bad.
+        let mut udp7 = udp;
+        udp7[4..6].copy_from_slice(&7u16.to_be_bytes());
+        assert_eq!(
+            parse_udp_frame(&raw_ipv4(28, IPPROTO_UDP, &udp7)),
+            Err(ParseError::BadLength)
+        );
+    }
+
+    #[test]
+    fn ipv6_payload_length_bounds_the_datagram() {
+        let mut udp = vec![0u8; UDP_HLEN + 3];
+        udp[0..2].copy_from_slice(&7u16.to_be_bytes());
+        udp[2..4].copy_from_slice(&9u16.to_be_bytes());
+        udp[4..6].copy_from_slice(&11u16.to_be_bytes());
+        udp[8..].copy_from_slice(b"abc");
+        // Exact fit.
+        let f = raw_ipv6(11, IPPROTO_UDP, &udp);
+        assert_eq!(parse_udp_frame(&f).unwrap().payload, b"abc");
+        // Trailing Ethernet padding past the IPv6 payload is ignored.
+        let mut padded = f.clone();
+        padded.extend_from_slice(&[0xee; 16]);
+        let p = parse_udp_frame(&padded).unwrap();
+        assert_eq!(p.payload, b"abc");
+        assert_eq!(p.src.port(), 7);
+        assert_eq!(p.dst.port(), 9);
+        // A payload length one past the frame.
+        assert_eq!(
+            parse_udp_frame(&raw_ipv6(12, IPPROTO_UDP, &udp)),
+            Err(ParseError::BadLength)
+        );
+    }
+
+    #[test]
+    fn build_limits_are_exact() {
+        let a4 = v4([10, 0, 0, 1], 1);
+        let b4 = v4([10, 0, 0, 2], 2);
+        let a6: SocketAddr = "[2001:db8::1]:1".parse().unwrap();
+        let b6: SocketAddr = "[2001:db8::2]:2".parse().unwrap();
+        let max = usize::from(u16::MAX);
+        let payload = vec![0x5au8; max];
+        let mut buf = vec![0u8; ETH_HLEN + IPV6_HLEN + max + 1];
+
+        // IPv4: total length may be exactly 65535, not one more.
+        let p4 = max - IPV4_HLEN - UDP_HLEN;
+        let n = build_udp_frame(&mut buf, &addrs(a4, b4), &payload[..p4], 1).unwrap();
+        assert_eq!(n, ETH_HLEN + max);
+        let parsed = parse_udp_frame(&buf[..n]).unwrap();
+        assert_eq!(parsed.payload.len(), p4);
+        assert_eq!(
+            build_udp_frame(&mut buf, &addrs(a4, b4), &payload[..p4 + 1], 1),
+            Err(BuildError::PayloadTooLarge)
+        );
+
+        // IPv6: the payload length (UDP length) may be exactly 65535.
+        let p6 = max - UDP_HLEN;
+        let n = build_udp_frame(&mut buf, &addrs(a6, b6), &payload[..p6], 0).unwrap();
+        assert_eq!(n, ETH_HLEN + IPV6_HLEN + max);
+        let parsed = parse_udp_frame(&buf[..n]).unwrap();
+        assert_eq!(parsed.payload.len(), p6);
+        assert_eq!(
+            build_udp_frame(&mut buf, &addrs(a6, b6), &payload[..p6 + 1], 0),
+            Err(BuildError::PayloadTooLarge)
+        );
+
+        // A buffer of exactly the frame's size is enough; one byte less is not.
+        let need = frame_overhead(false) + 5;
+        let mut exact = vec![0u8; need];
+        assert_eq!(
+            build_udp_frame(&mut exact, &addrs(a4, b4), b"exact", 0),
+            Ok(need)
+        );
+        assert_eq!(
+            build_udp_frame(&mut exact[..need - 1], &addrs(a4, b4), b"exact", 0),
+            Err(BuildError::BufferTooSmall)
+        );
     }
 
     #[test]

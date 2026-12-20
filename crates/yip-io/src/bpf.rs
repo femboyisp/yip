@@ -160,14 +160,18 @@ impl BpfInsn {
         Self::new(BPF_JMP | BPF_JNE | BPF_K, dst, 0, off, imm)
     }
 
+    // The opcode fields below (class, operation, source or size) occupy
+    // disjoint bits, so `+` composes them exactly as `|` would. A field
+    // that is 0 comes first, as the left operand.
+
     /// `if dst != src goto +off` (64-bit registers).
     pub const fn jne_reg(dst: u8, src: u8, off: i16) -> Self {
-        Self::new(BPF_JMP | BPF_JNE | BPF_X, dst, src, off, 0)
+        Self::new(BPF_JMP + BPF_JNE + BPF_X, dst, src, off, 0)
     }
 
     /// `*(u32 *)(dst + off) = imm`.
     pub const fn st_mem_w(dst: u8, off: i16, imm: i32) -> Self {
-        Self::new(BPF_ST | BPF_MEM | BPF_W, dst, 0, off, imm)
+        Self::new(BPF_W + BPF_ST + BPF_MEM, dst, 0, off, imm)
     }
 
     pub const fn call_helper(func: i32) -> Self {
@@ -241,6 +245,16 @@ pub union BpfAttr {
 pub unsafe fn sys_bpf(cmd: libc::c_int, attr: *const libc::c_void, size: usize) -> libc::c_long {
     // SAFETY: Invokes the Linux bpf syscall with caller-verified arguments.
     libc::syscall(libc::SYS_bpf, cmd, attr, size)
+}
+
+/// A syscall's return value as a `Result`: negative is failure, with the
+/// error in `errno` (std's `cvt`).
+fn cvt(ret: libc::c_long) -> io::Result<libc::c_long> {
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(ret)
+    }
 }
 
 /// Creates a `BPF_MAP_TYPE_XSKMAP` map holding up to `max_entries` AF_XDP socket descriptors.
@@ -325,10 +339,7 @@ pub fn bpf_map_create(
             std::mem::size_of::<BpfAttr>(),
         )
     };
-    if res < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(res as RawFd)
+    cvt(res).map(|fd| fd as RawFd)
 }
 
 fn map_elem_op(
@@ -356,10 +367,7 @@ fn map_elem_op(
             std::mem::size_of::<BpfAttr>(),
         )
     };
-    if res < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    cvt(res).map(drop)
 }
 
 /// Insert or replace `key` -> `value` in `map_fd`. `key` and `value` must be
@@ -370,7 +378,12 @@ pub fn bpf_map_update(map_fd: RawFd, key: &[u8], value: &[u8]) -> io::Result<()>
 
 /// Remove `key` from `map_fd` (`Ok` when it was not there).
 pub fn bpf_map_delete(map_fd: RawFd, key: &[u8]) -> io::Result<()> {
-    match map_elem_op(BPF_MAP_DELETE_ELEM, map_fd, key, None) {
+    ok_if_absent(map_elem_op(BPF_MAP_DELETE_ELEM, map_fd, key, None))
+}
+
+/// A delete's result, with "no such key" (`ENOENT`) counted as done.
+fn ok_if_absent(r: io::Result<()>) -> io::Result<()> {
+    match r {
         Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
         r => r,
     }
@@ -397,9 +410,18 @@ pub struct XdpFilterSpec {
     pub max_frame: u32,
 }
 
+impl XdpFilterSpec {
+    /// This spec with `xsk_map_fd` replaced.
+    fn with_xsk_map(self, xsk_map_fd: RawFd) -> Self {
+        Self { xsk_map_fd, ..self }
+    }
+}
+
 fn ld_map_fd(code: &mut Vec<(BpfInsn, Option<u8>)>, reg: u8, fd: RawFd) {
     code.push((
-        BpfInsn::new(BPF_LD | BPF_DW | BPF_IMM, reg, BPF_PSEUDO_MAP_FD, 0, fd),
+        // BPF_LD | BPF_DW | BPF_IMM: disjoint bits, the zero fields (BPF_LD,
+        // BPF_IMM) as left operands.
+        BpfInsn::new(BPF_LD + (BPF_IMM + BPF_DW), reg, BPF_PSEUDO_MAP_FD, 0, fd),
         None,
     ));
     code.push((BpfInsn::new(0, 0, 0, 0, 0), None));
@@ -694,11 +716,19 @@ pub fn bpf_prog_load_xdp_max_len(
 /// Load `insns` as an XDP program; when the verifier refuses it, retry with a
 /// log buffer so the error says why.
 fn load_with_log(insns: &[BpfInsn]) -> io::Result<RawFd> {
-    match prog_load(insns, None) {
+    load_with_log_using(insns, prog_load)
+}
+
+/// [`load_with_log`] with the loader (`prog_load`) passed in.
+fn load_with_log_using(
+    insns: &[BpfInsn],
+    mut load: impl FnMut(&[BpfInsn], Option<&mut Vec<u8>>) -> io::Result<RawFd>,
+) -> io::Result<RawFd> {
+    match load(insns, None) {
         Ok(fd) => Ok(fd),
         Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EACCES)) => {
             let mut log = vec![0u8; 64 * 1024];
-            match prog_load(insns, Some(&mut log)) {
+            match load(insns, Some(&mut log)) {
                 Ok(fd) => Ok(fd),
                 Err(e2) => {
                     let end = log.iter().position(|&b| b == 0).unwrap_or(log.len());
@@ -747,11 +777,7 @@ fn prog_load(insns: &[BpfInsn], log: Option<&mut Vec<u8>>) -> io::Result<RawFd> 
             std::mem::size_of::<BpfAttr>(),
         )
     };
-
-    if res < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(res as RawFd)
+    cvt(res).map(|fd| fd as RawFd)
 }
 
 /// Fallback netlink-based attachment for older Linux kernels.
@@ -762,10 +788,11 @@ pub const XDP_FLAGS_HW_MODE: u32 = 1 << 3;
 
 /// Attach only when no program is attached yet (`XDP_FLAGS_UPDATE_IF_NOEXIST`):
 /// never replace another program on the interface.
-pub const XDP_FLAGS_UPDATE_IF_NOEXIST: u32 = 1 << 0;
+pub const XDP_FLAGS_UPDATE_IF_NOEXIST: u32 = 1;
 /// Replace (or detach) only the program named by `IFLA_XDP_EXPECTED_FD`.
 pub const XDP_FLAGS_REPLACE: u32 = 1 << 4;
-const XDP_FLAGS_MODES: u32 = XDP_FLAGS_SKB_MODE | XDP_FLAGS_DRV_MODE | XDP_FLAGS_HW_MODE;
+// Disjoint bits: `+` is `|` here.
+const XDP_FLAGS_MODES: u32 = XDP_FLAGS_SKB_MODE + XDP_FLAGS_DRV_MODE + XDP_FLAGS_HW_MODE;
 
 const IFLA_XDP: u16 = 43;
 const IFLA_XDP_FD: u16 = 1;
@@ -799,7 +826,8 @@ pub fn build_xdp_setlink_request(
     let mut b = Vec::with_capacity(64);
     b.extend_from_slice(&0u32.to_ne_bytes()); // length, patched below
     b.extend_from_slice(&libc::RTM_SETLINK.to_ne_bytes());
-    b.extend_from_slice(&((libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16).to_ne_bytes());
+    // Disjoint flag bits: `+` is `|` here.
+    b.extend_from_slice(&((libc::NLM_F_REQUEST + libc::NLM_F_ACK) as u16).to_ne_bytes());
     b.extend_from_slice(&1u32.to_ne_bytes()); // seq
     b.extend_from_slice(&0u32.to_ne_bytes()); // port id
                                               // struct ifinfomsg: family, pad, type, index, flags, change
@@ -809,37 +837,43 @@ pub fn build_xdp_setlink_request(
     b.extend_from_slice(&(ifindex as i32).to_ne_bytes());
     b.extend_from_slice(&0u32.to_ne_bytes());
     b.extend_from_slice(&0u32.to_ne_bytes());
-    attr(&mut b, libc::NLA_F_NESTED as u16 | IFLA_XDP, &nested);
+    attr(&mut b, libc::NLA_F_NESTED as u16 + IFLA_XDP, &nested);
     let len = b.len() as u32;
     b[0..4].copy_from_slice(&len.to_ne_bytes());
     b
 }
 
-/// Send one `RTM_SETLINK` XDP request and wait for its ACK.
-fn netlink_set_xdp(
-    ifindex: u32,
-    fd: RawFd,
-    flags: u32,
-    expected_fd: Option<RawFd>,
-) -> io::Result<()> {
+/// Send one `RTM_SETLINK` XDP request (see [`build_xdp_setlink_request`])
+/// and wait for its ACK.
+fn netlink_send_xdp(req: &[u8]) -> io::Result<()> {
     // SAFETY: plain socket(2) for a NETLINK_ROUTE socket; the result is checked.
-    let nl_sock = unsafe {
+    let nl_sock = cvt(libc::c_long::from(unsafe {
         libc::socket(
             libc::AF_NETLINK,
             libc::SOCK_RAW | libc::SOCK_CLOEXEC,
             libc::NETLINK_ROUTE,
         )
-    };
-    if nl_sock < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    }))? as RawFd;
     let _sock_guard = AutoCloseFd(nl_sock);
-    let req = build_xdp_setlink_request(ifindex, fd, flags, expected_fd);
+    // The kernel answers a well-formed request at once; a malformed one gets
+    // no answer, so bound the wait for it.
+    let timeout = libc::timeval {
+        tv_sec: 5,
+        tv_usec: 0,
+    };
+    // SAFETY: `timeout` is a live `timeval` of the size passed; the socket is open.
+    cvt(libc::c_long::from(unsafe {
+        libc::setsockopt(
+            nl_sock,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            std::ptr::addr_of!(timeout).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    }))?;
     // SAFETY: `req` is a live buffer of `req.len()` bytes; the socket is open.
     let sent = unsafe { libc::send(nl_sock, req.as_ptr().cast::<libc::c_void>(), req.len(), 0) };
-    if sent < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    cvt(sent as libc::c_long)?;
     let mut buf = [0u8; 512];
     // SAFETY: receiving into a stack buffer of the length passed.
     let n = unsafe {
@@ -850,13 +884,16 @@ fn netlink_set_xdp(
             0,
         )
     };
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let n = n as usize;
+    let n = cvt(n as libc::c_long)? as usize;
+    netlink_ack_result(&buf[..n])
+}
+
+/// The outcome a netlink reply reports: an `NLMSG_ERROR` with a non-zero
+/// code is that error; anything else (the ACK, code 0) is success.
+fn netlink_ack_result(msg: &[u8]) -> io::Result<()> {
     // nlmsghdr (16 bytes), then for NLMSG_ERROR an i32 error code.
-    if n >= 20 && u16::from_ne_bytes([buf[4], buf[5]]) == libc::NLMSG_ERROR as u16 {
-        let code = i32::from_ne_bytes([buf[16], buf[17], buf[18], buf[19]]);
+    if msg.len() >= 20 && u16::from_ne_bytes([msg[4], msg[5]]) == libc::NLMSG_ERROR as u16 {
+        let code = i32::from_ne_bytes([msg[16], msg[17], msg[18], msg[19]]);
         if code != 0 {
             return Err(io::Error::from_raw_os_error(code.saturating_neg()));
         }
@@ -867,8 +904,13 @@ fn netlink_set_xdp(
 /// Attach `prog_fd` to `ifindex` over netlink, only if no XDP program is
 /// attached there yet (`XDP_FLAGS_UPDATE_IF_NOEXIST`; `EBUSY` otherwise).
 fn netlink_attach_xdp_with_flags(ifindex: u32, prog_fd: RawFd, flags: u32) -> io::Result<RawFd> {
-    netlink_set_xdp(ifindex, prog_fd, flags | XDP_FLAGS_UPDATE_IF_NOEXIST, None)?;
+    netlink_send_xdp(&netlink_attach_request(ifindex, prog_fd, flags))?;
     Ok(prog_fd)
+}
+
+/// The request [`netlink_attach_xdp_with_flags`] sends.
+fn netlink_attach_request(ifindex: u32, prog_fd: RawFd, flags: u32) -> Vec<u8> {
+    build_xdp_setlink_request(ifindex, prog_fd, flags | XDP_FLAGS_UPDATE_IF_NOEXIST, None)
 }
 
 /// Detach `prog_fd` from `ifindex`, attached over netlink in `flags`' mode,
@@ -876,10 +918,16 @@ fn netlink_attach_xdp_with_flags(ifindex: u32, prog_fd: RawFd, flags: u32) -> io
 /// `IFLA_XDP_EXPECTED_FD`, Linux 5.7+): a program someone attached since is
 /// left alone (`EEXIST`).
 pub fn netlink_detach_xdp(ifindex: u32, prog_fd: RawFd, flags: u32) -> io::Result<()> {
-    netlink_set_xdp(
+    netlink_send_xdp(&netlink_detach_request(ifindex, prog_fd, flags))
+}
+
+/// The request [`netlink_detach_xdp`] sends.
+fn netlink_detach_request(ifindex: u32, prog_fd: RawFd, flags: u32) -> Vec<u8> {
+    build_xdp_setlink_request(
         ifindex,
         -1,
-        (flags & XDP_FLAGS_MODES) | XDP_FLAGS_REPLACE,
+        // The mode bits never include REPLACE: `+` is `|` here.
+        (flags & XDP_FLAGS_MODES) + XDP_FLAGS_REPLACE,
         Some(prog_fd),
     )
 }
@@ -988,8 +1036,19 @@ pub fn attach_xdp_tracked(
     prog_fd: RawFd,
     flags: u32,
 ) -> io::Result<(XdpAttachment, u32)> {
-    let attach = |f: u32| -> io::Result<XdpAttachment> {
-        let fd = bpf_attach_xdp_with_flags(ifindex, prog_fd, f)?;
+    attach_xdp_tracked_with(ifindex, prog_fd, flags, bpf_attach_xdp_with_flags)
+}
+
+/// [`attach_xdp_tracked`] with the attach call (`bpf_attach_xdp_with_flags`)
+/// passed in.
+fn attach_xdp_tracked_with(
+    ifindex: u32,
+    prog_fd: RawFd,
+    flags: u32,
+    mut attach_with: impl FnMut(u32, RawFd, u32) -> io::Result<RawFd>,
+) -> io::Result<(XdpAttachment, u32)> {
+    let mut attach = |f: u32| -> io::Result<XdpAttachment> {
+        let fd = attach_with(ifindex, prog_fd, f)?;
         // The netlink fallback hands back the program fd; a link is a new fd.
         Ok(if fd == prog_fd {
             XdpAttachment::Netlink { ifindex, flags: f }
@@ -1041,6 +1100,19 @@ impl Drop for AutoCloseFd {
                 libc::close(self.0);
             }
         }
+    }
+}
+
+/// Whether any of `queue_fds`' sockets is not a descriptor (negative).
+fn any_invalid_fd(queue_fds: &[(u32, RawFd)]) -> bool {
+    queue_fds.iter().any(|&(_, fd)| fd < 0)
+}
+
+/// The status a failed attach reports: no privilege, or not supported.
+fn failure_status(e: &io::Error) -> BpfFilterStatus {
+    match e.raw_os_error() {
+        Some(libc::EPERM | libc::EACCES) => BpfFilterStatus::FallbackUnprivileged,
+        _ => BpfFilterStatus::Unsupported,
     }
 }
 
@@ -1102,10 +1174,7 @@ impl XdpRedirectFilter {
         spec: XdpFilterSpec,
     ) -> io::Result<Self> {
         Self::attach_inner(ifname, queue_fds, flags, |map_fd| {
-            bpf_prog_load_xdp_filtered(&XdpFilterSpec {
-                xsk_map_fd: map_fd,
-                ..spec
-            })
+            bpf_prog_load_xdp_filtered(&spec.with_xsk_map(map_fd))
         })
     }
 
@@ -1202,7 +1271,7 @@ impl XdpRedirectFilter {
         queue_fds: &[(u32, RawFd)],
         flags: u32,
     ) -> Result<Self, BpfFilterStatus> {
-        if queue_fds.iter().any(|&(_, fd)| fd < 0) {
+        if any_invalid_fd(queue_fds) {
             return Err(BpfFilterStatus::Unsupported);
         }
         Self::try_attach(
@@ -1212,10 +1281,7 @@ impl XdpRedirectFilter {
             flags,
             XDP_REDIRECT_MAX_FRAME_DEFAULT,
         )
-        .map_err(|e| match e.raw_os_error() {
-            Some(libc::EPERM | libc::EACCES) => BpfFilterStatus::FallbackUnprivileged,
-            _ => BpfFilterStatus::Unsupported,
-        })
+        .map_err(|e| failure_status(&e))
     }
 
     /// Loads and attaches an XDP redirect filter to `ifname` for `listen_port` on a single queue.
@@ -1298,6 +1364,14 @@ impl XdpRedirectFilter {
 
 impl Drop for XdpRedirectFilter {
     fn drop(&mut self) {
+        self.release(netlink_detach_xdp);
+    }
+}
+
+impl XdpRedirectFilter {
+    /// Detach the program (a netlink attachment with `detach`, which is
+    /// [`netlink_detach_xdp`] on drop) and close the descriptors.
+    fn release(&mut self, detach: impl FnOnce(u32, RawFd, u32) -> io::Result<()>) {
         match self.attachment {
             XdpAttachment::None => {}
             XdpAttachment::Link(fd) => {
@@ -1311,7 +1385,7 @@ impl Drop for XdpRedirectFilter {
                 // Best effort, and only our own program: a program attached
                 // by someone else since is left in place.
                 if self.prog_fd >= 0 {
-                    let _ = netlink_detach_xdp(ifindex, self.prog_fd, flags);
+                    let _ = detach(ifindex, self.prog_fd, flags);
                 }
             }
         }
@@ -1332,5 +1406,396 @@ impl Drop for XdpRedirectFilter {
             }
             self.prog_fd = -1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// An ifindex no interface has.
+    const NO_SUCH_IFINDEX: u32 = 0x7fff_fff0;
+
+    fn errno(e: &io::Error) -> Option<i32> {
+        e.raw_os_error()
+    }
+
+    #[test]
+    fn cvt_fails_only_on_negative() {
+        assert_eq!(cvt(0).unwrap(), 0);
+        assert_eq!(cvt(5).unwrap(), 5);
+        assert!(cvt(-1).is_err());
+    }
+
+    #[test]
+    fn delete_of_a_missing_key_is_done() {
+        let absent = Err(io::Error::from_raw_os_error(libc::ENOENT));
+        assert!(ok_if_absent(absent).is_ok());
+        let bad = ok_if_absent(Err(io::Error::from_raw_os_error(libc::EBADF)));
+        assert_eq!(errno(&bad.unwrap_err()), Some(libc::EBADF));
+        assert!(ok_if_absent(Ok(())).is_ok());
+    }
+
+    // Each of these fails both as root (EINVAL, EBADF) and not (EPERM).
+    #[test]
+    fn map_syscalls_report_failure() {
+        assert!(bpf_map_create(u32::MAX, 0, 0, 0).is_err());
+        assert!(bpf_map_update(-1, &[0; 4], &[0; 4]).is_err());
+        assert!(bpf_map_delete(-1, &[0; 4]).is_err());
+    }
+
+    #[test]
+    fn program_loads_report_failure() {
+        assert!(prog_load(&[], None).is_err());
+        assert!(load_with_log(&[]).is_err());
+        assert!(bpf_prog_load_xdp(4529, -1).is_err());
+        assert!(bpf_prog_load_xdp_max_len(4529, -1, 1500).is_err());
+        let spec = XdpFilterSpec {
+            listen_port: 4529,
+            xsk_map_fd: -1,
+            mac_map_fd: -1,
+            local_v4_fd: Some(-1),
+            local_v6_fd: None,
+            max_frame: 1500,
+        };
+        assert!(bpf_prog_load_xdp_filtered(&spec).is_err());
+    }
+
+    #[test]
+    fn verifier_refusal_is_retried_with_the_log() {
+        // Loaded at once: one call, no log.
+        let calls = RefCell::new(Vec::new());
+        let r = load_with_log_using(&[], |_, log| {
+            calls.borrow_mut().push(log.map(|l| l.len()));
+            Ok(7)
+        });
+        assert_eq!(r.unwrap(), 7);
+        assert_eq!(*calls.borrow(), vec![None]);
+
+        // Not a verifier refusal: no retry.
+        let calls = RefCell::new(Vec::new());
+        let r = load_with_log_using(&[], |_, log| {
+            calls.borrow_mut().push(log.map(|l| l.len()));
+            Err(io::Error::from_raw_os_error(libc::EPERM))
+        });
+        assert_eq!(errno(&r.unwrap_err()), Some(libc::EPERM));
+        assert_eq!(*calls.borrow(), vec![None]);
+
+        // EINVAL: retried with a 64 KiB log, whose last three lines (up to
+        // the NUL) end the error.
+        let calls = RefCell::new(Vec::new());
+        let r = load_with_log_using(&[], |_, log| {
+            calls.borrow_mut().push(log.as_ref().map(|l| l.len()));
+            match log {
+                None => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+                Some(l) => {
+                    let text = b"l1\nl2\nl3\nl4\n\0junk";
+                    l[..text.len()].copy_from_slice(text);
+                    Err(io::Error::from_raw_os_error(libc::EACCES))
+                }
+            }
+        });
+        let e = r.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(e.to_string().ends_with("; verifier: l2 | l3 | l4"), "{e}");
+        assert_eq!(*calls.borrow(), vec![None, Some(64 * 1024)]);
+
+        // EACCES, then the retry loads.
+        let calls = RefCell::new(0);
+        let r = load_with_log_using(&[], |_, log| {
+            *calls.borrow_mut() += 1;
+            match log {
+                None => Err(io::Error::from_raw_os_error(libc::EACCES)),
+                Some(_) => Ok(9),
+            }
+        });
+        assert_eq!(r.unwrap(), 9);
+        assert_eq!(*calls.borrow(), 2);
+    }
+
+    fn nlmsg(ty: u16, code: i32, len: usize) -> Vec<u8> {
+        let mut m = vec![0u8; len.max(20)];
+        m[0..4].copy_from_slice(&(len as u32).to_ne_bytes());
+        m[4..6].copy_from_slice(&ty.to_ne_bytes());
+        m[16..20].copy_from_slice(&code.to_ne_bytes());
+        m.truncate(len);
+        m
+    }
+
+    #[test]
+    fn netlink_reply_parsing() {
+        let error = libc::NLMSG_ERROR as u16;
+        assert!(netlink_ack_result(&nlmsg(error, 0, 36)).is_ok(), "ACK");
+        let e = netlink_ack_result(&nlmsg(error, -libc::EBUSY, 36)).unwrap_err();
+        assert_eq!(errno(&e), Some(libc::EBUSY));
+        // Exactly the header and the code.
+        let e = netlink_ack_result(&nlmsg(error, -libc::EEXIST, 20)).unwrap_err();
+        assert_eq!(errno(&e), Some(libc::EEXIST));
+        // Not an error message, whatever follows the header.
+        assert!(netlink_ack_result(&nlmsg(libc::RTM_NEWLINK, -1, 36)).is_ok());
+        // Too short to hold a code.
+        assert!(netlink_ack_result(&nlmsg(error, -1, 8)).is_ok());
+        assert!(netlink_ack_result(&[]).is_ok());
+    }
+
+    #[test]
+    fn netlink_requests() {
+        let skb = XDP_FLAGS_SKB_MODE;
+        // Attach never replaces: NOEXIST is set, whatever was passed.
+        assert_eq!(
+            netlink_attach_request(7, 42, skb),
+            build_xdp_setlink_request(7, 42, skb | XDP_FLAGS_UPDATE_IF_NOEXIST, None)
+        );
+        assert_eq!(
+            netlink_attach_request(7, 42, skb | XDP_FLAGS_UPDATE_IF_NOEXIST),
+            build_xdp_setlink_request(7, 42, skb | XDP_FLAGS_UPDATE_IF_NOEXIST, None)
+        );
+        // Detach sets fd -1 in the same mode, replacing only `prog_fd`.
+        assert_eq!(
+            netlink_detach_request(7, 42, skb | XDP_FLAGS_UPDATE_IF_NOEXIST),
+            build_xdp_setlink_request(7, -1, skb | XDP_FLAGS_REPLACE, Some(42))
+        );
+        assert_eq!(
+            netlink_detach_request(7, 42, XDP_FLAGS_DRV_MODE | XDP_FLAGS_HW_MODE),
+            build_xdp_setlink_request(
+                7,
+                -1,
+                XDP_FLAGS_DRV_MODE | XDP_FLAGS_HW_MODE | XDP_FLAGS_REPLACE,
+                Some(42)
+            )
+        );
+        assert_eq!(XDP_FLAGS_MODES, 0b1110);
+        // nlmsg_flags: a request, acknowledged; IFLA_XDP is nested.
+        let req = netlink_attach_request(7, 42, skb);
+        let flags = u16::from_ne_bytes([req[6], req[7]]);
+        assert_eq!(i32::from(flags), libc::NLM_F_REQUEST | libc::NLM_F_ACK);
+        let ty = u16::from_ne_bytes([req[34], req[35]]);
+        assert_eq!(i32::from(ty), libc::NLA_F_NESTED | 43);
+    }
+
+    // RTM_SETLINK or BPF_LINK_CREATE on no interface fails as root (ENODEV,
+    // EBADF) and not (EPERM).
+    #[test]
+    fn netlink_attach_and_detach_report_failure() {
+        assert!(netlink_attach_xdp_with_flags(NO_SUCH_IFINDEX, 0, XDP_FLAGS_SKB_MODE).is_err());
+        assert!(netlink_detach_xdp(NO_SUCH_IFINDEX, 0, XDP_FLAGS_SKB_MODE).is_err());
+        assert!(attach_xdp_tracked(NO_SUCH_IFINDEX, -1, 0).is_err());
+    }
+
+    #[test]
+    fn mode_unsupported_errors() {
+        for e in [libc::EOPNOTSUPP, libc::EINVAL, libc::ENOSYS, 524] {
+            assert!(is_mode_unsupported(&io::Error::from_raw_os_error(e)), "{e}");
+        }
+        for e in [libc::EPERM, libc::EBUSY, libc::EEXIST] {
+            assert!(
+                !is_mode_unsupported(&io::Error::from_raw_os_error(e)),
+                "{e}"
+            );
+        }
+        assert!(!is_mode_unsupported(&io::Error::other("no errno")));
+    }
+
+    #[test]
+    fn tracked_attach_modes() {
+        let (ifindex, prog_fd) = (9, 5);
+        let netlink = |flags| XdpAttachment::Netlink { ifindex, flags };
+        // An explicit mode is tried alone; the program fd back means netlink.
+        let calls = RefCell::new(Vec::new());
+        let r = attach_xdp_tracked_with(ifindex, prog_fd, XDP_FLAGS_SKB_MODE, |i, p, f| {
+            calls.borrow_mut().push((i, p, f));
+            Ok(prog_fd)
+        });
+        assert_eq!(
+            r.unwrap(),
+            (netlink(XDP_FLAGS_SKB_MODE), XDP_FLAGS_SKB_MODE)
+        );
+        assert_eq!(
+            *calls.borrow(),
+            vec![(ifindex, prog_fd, XDP_FLAGS_SKB_MODE)]
+        );
+
+        // Auto: native first; a new fd back is a link.
+        let calls = RefCell::new(Vec::new());
+        let r = attach_xdp_tracked_with(ifindex, prog_fd, 0, |_, _, f| {
+            calls.borrow_mut().push(f);
+            Ok(99)
+        });
+        assert_eq!(r.unwrap(), (XdpAttachment::Link(99), XDP_FLAGS_DRV_MODE));
+        assert_eq!(*calls.borrow(), vec![XDP_FLAGS_DRV_MODE]);
+
+        // Native unsupported: generic.
+        let calls = RefCell::new(Vec::new());
+        let r = attach_xdp_tracked_with(ifindex, prog_fd, 0, |_, _, f| {
+            calls.borrow_mut().push(f);
+            if f == XDP_FLAGS_DRV_MODE {
+                Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+            } else {
+                Ok(prog_fd)
+            }
+        });
+        assert_eq!(
+            r.unwrap(),
+            (netlink(XDP_FLAGS_SKB_MODE), XDP_FLAGS_SKB_MODE)
+        );
+        assert_eq!(
+            *calls.borrow(),
+            vec![XDP_FLAGS_DRV_MODE, XDP_FLAGS_SKB_MODE]
+        );
+
+        // Any other native failure is final.
+        let calls = RefCell::new(Vec::new());
+        let r = attach_xdp_tracked_with(ifindex, prog_fd, 0, |_, _, f| {
+            calls.borrow_mut().push(f);
+            Err(io::Error::from_raw_os_error(libc::EPERM))
+        });
+        assert_eq!(errno(&r.unwrap_err()), Some(libc::EPERM));
+        assert_eq!(*calls.borrow(), vec![XDP_FLAGS_DRV_MODE]);
+    }
+
+    #[test]
+    fn mode_names() {
+        assert_eq!(xdp_mode_name(0), "auto");
+        assert_eq!(xdp_mode_name(XDP_FLAGS_UPDATE_IF_NOEXIST), "auto");
+        assert_eq!(xdp_mode_name(XDP_FLAGS_DRV_MODE), "native");
+        assert_eq!(xdp_mode_name(XDP_FLAGS_SKB_MODE), "generic");
+        assert_eq!(xdp_mode_name(XDP_FLAGS_HW_MODE), "offload");
+        assert_eq!(
+            xdp_mode_name(XDP_FLAGS_SKB_MODE | XDP_FLAGS_DRV_MODE),
+            "generic"
+        );
+        assert_eq!(xdp_mode_name(XDP_FLAGS_MODES), "offload");
+    }
+
+    #[test]
+    fn filter_spec_takes_the_new_xsk_map() {
+        let spec = XdpFilterSpec {
+            listen_port: 1,
+            xsk_map_fd: 3,
+            mac_map_fd: 4,
+            local_v4_fd: Some(5),
+            local_v6_fd: Some(6),
+            max_frame: 7,
+        };
+        assert_eq!(
+            spec.with_xsk_map(10),
+            XdpFilterSpec {
+                xsk_map_fd: 10,
+                ..spec
+            }
+        );
+    }
+
+    #[test]
+    fn attach_failure_status() {
+        assert!(!any_invalid_fd(&[]));
+        assert!(!any_invalid_fd(&[(0, 0), (1, 5)]));
+        assert!(any_invalid_fd(&[(0, 5), (1, -1)]));
+        for e in [libc::EPERM, libc::EACCES] {
+            assert_eq!(
+                failure_status(&io::Error::from_raw_os_error(e)),
+                BpfFilterStatus::FallbackUnprivileged
+            );
+        }
+        assert_eq!(
+            failure_status(&io::Error::from_raw_os_error(libc::ENODEV)),
+            BpfFilterStatus::Unsupported
+        );
+        assert_eq!(
+            failure_status(&io::Error::other("no errno")),
+            BpfFilterStatus::Unsupported
+        );
+    }
+
+    /// A connected `AF_UNIX` pair: (end the filter owns, end the test keeps).
+    fn sock_pair() -> (RawFd, RawFd) {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` is a valid 2-element array for socketpair(2).
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        (fds[0], fds[1])
+    }
+
+    /// Whether the other end of `kept` is closed (and close `kept`). Robust
+    /// to the closed descriptor number being reused: the peer socket itself
+    /// is gone.
+    fn peer_closed(kept: RawFd) -> bool {
+        // SAFETY: `kept` is an open socket; one byte from a live buffer.
+        let n = unsafe {
+            libc::send(
+                kept,
+                [0u8].as_ptr().cast::<libc::c_void>(),
+                1,
+                libc::MSG_NOSIGNAL,
+            )
+        };
+        let closed = n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EPIPE);
+        // SAFETY: the test owns `kept`.
+        unsafe { libc::close(kept) };
+        closed
+    }
+
+    fn filter(map_fd: RawFd, prog_fd: RawFd, attachment: XdpAttachment) -> XdpRedirectFilter {
+        XdpRedirectFilter {
+            map_fd,
+            prog_fd,
+            attachment,
+            attached_flags: XDP_FLAGS_SKB_MODE,
+        }
+    }
+
+    #[test]
+    fn attached_flags_reports_the_mode() {
+        let f = filter(-1, -1, XdpAttachment::None);
+        assert_eq!(f.attached_flags(), XDP_FLAGS_SKB_MODE);
+    }
+
+    #[test]
+    fn drop_closes_the_link_map_and_program() {
+        let (link, link_kept) = sock_pair();
+        let (map, map_kept) = sock_pair();
+        let (prog, prog_kept) = sock_pair();
+        drop(filter(map, prog, XdpAttachment::Link(link)));
+        assert!(peer_closed(link_kept), "link fd closed");
+        assert!(peer_closed(map_kept), "map fd closed");
+        assert!(peer_closed(prog_kept), "program fd closed");
+    }
+
+    #[test]
+    fn release_detaches_only_its_own_netlink_program() {
+        let attachment = XdpAttachment::Netlink {
+            ifindex: 9,
+            flags: XDP_FLAGS_DRV_MODE,
+        };
+        let (map, map_kept) = sock_pair();
+        let (prog, prog_kept) = sock_pair();
+        let mut f = filter(map, prog, attachment);
+        let mut detached = Vec::new();
+        f.release(|i, p, fl| {
+            detached.push((i, p, fl));
+            Ok(())
+        });
+        assert_eq!(detached, vec![(9, prog, XDP_FLAGS_DRV_MODE)]);
+        assert_eq!(f.attachment(), XdpAttachment::None);
+        assert_eq!((f.map_fd(), f.prog_fd()), (-1, -1));
+        assert!(peer_closed(map_kept));
+        assert!(peer_closed(prog_kept));
+
+        // No program fd (given away): nothing to name, so no detach.
+        let mut f = filter(-1, -1, attachment);
+        let mut called = false;
+        f.release(|_, _, _| {
+            called = true;
+            Ok(())
+        });
+        assert!(!called);
     }
 }

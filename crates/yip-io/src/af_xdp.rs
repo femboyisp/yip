@@ -1144,6 +1144,22 @@ fn socket_failed(fd: RawFd) -> bool {
     fd < 0
 }
 
+/// The `socket(2)` type of an AF_XDP socket: raw, not inherited across exec.
+fn xsk_socket_type() -> libc::c_int {
+    // Disjoint bits: `+` is `|` here.
+    libc::SOCK_RAW + libc::SOCK_CLOEXEC
+}
+
+#[cfg(test)]
+mod xsk_socket_type_tests {
+    use super::xsk_socket_type;
+
+    #[test]
+    fn xsk_socket_is_raw_and_close_on_exec() {
+        assert_eq!(xsk_socket_type(), libc::SOCK_RAW | libc::SOCK_CLOEXEC);
+    }
+}
+
 /// `setsockopt(2)` and `bind(2)` return 0 on success and -1 on failure.
 fn sockopt_failed(ret: libc::c_int) -> bool {
     ret != 0
@@ -1251,7 +1267,7 @@ impl XskSocket {
         // SAFETY: Calling `socket(AF_XDP, SOCK_RAW | SOCK_CLOEXEC, 0)` requests a raw AF_XDP socket
         // from the kernel (not inherited across exec).
         // It requires no initialized pointers or preconditions.
-        let fd = unsafe { libc::socket(libc::AF_XDP, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0) };
+        let fd = unsafe { libc::socket(libc::AF_XDP, xsk_socket_type(), 0) };
         if socket_failed(fd) {
             let err = io::Error::last_os_error();
             return Err(step("socket(AF_XDP)", err));

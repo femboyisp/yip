@@ -37,7 +37,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::frame;
-use super::nexthop::{NlEvent, RtNetlink};
+use super::nexthop::{cvt, union, Lookup, NlEvent, RtNetlink};
 use crate::bpf::AutoCloseFd;
 
 /// How often every known destination is looked up again (path MTU changes
@@ -100,6 +100,26 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    /// The initial state, with a fresh wake-up eventfd.
+    fn new(link: LinkSnap, local: Arc<AddrSet>) -> io::Result<Self> {
+        // SAFETY: plain eventfd(2); the result is checked.
+        let wake = cvt(unsafe {
+            libc::eventfd(
+                0,
+                union(&[libc::EFD_CLOEXEC as u32, libc::EFD_NONBLOCK as u32]) as i32,
+            )
+        })?;
+        Ok(Self {
+            link: Mutex::new(link),
+            link_gen: AtomicU64::new(0),
+            local: Mutex::new(local),
+            local_gen: AtomicU64::new(0),
+            requests: Mutex::new(Vec::new()),
+            wake: AutoCloseFd(wake),
+            stop: AtomicBool::new(false),
+        })
+    }
+
     /// Ask for `dst`'s next hop. Never blocks for longer than it takes the
     /// thread to swap out the request list.
     pub fn request(&self, dst: IpAddr) {
@@ -210,11 +230,20 @@ impl Listen {
     }
 }
 
+/// `bpf_map_update(fd, key, value)`.
+type MapUpdate = fn(RawFd, &[u8], &[u8]) -> io::Result<()>;
+/// `bpf_map_delete(fd, key)`.
+type MapDelete = fn(RawFd, &[u8]) -> io::Result<()>;
+
 /// The redirect program's MAC and local-address maps.
 pub(crate) struct FilterMaps {
     pub mac: AutoCloseFd,
     pub v4: Option<AutoCloseFd>,
     pub v6: Option<AutoCloseFd>,
+    /// The map syscalls: [`crate::bpf::bpf_map_update`] and
+    /// [`crate::bpf::bpf_map_delete`], or a test's recorder.
+    update: MapUpdate,
+    delete: MapDelete,
 }
 
 impl FilterMaps {
@@ -236,7 +265,13 @@ impl FilterMaps {
             .transpose()
             .map_err(|e| ctx("create IPv6 address map", e))?
             .map(AutoCloseFd);
-        Ok(Self { mac, v4, v6 })
+        Ok(Self {
+            mac,
+            v4,
+            v6,
+            update: crate::bpf::bpf_map_update,
+            delete: crate::bpf::bpf_map_delete,
+        })
     }
 
     /// Fds for [`crate::bpf::XdpFilterSpec`].
@@ -251,7 +286,7 @@ impl FilterMaps {
     fn set_mac(&self, mac: [u8; 6]) -> io::Result<()> {
         let mut v = [0u8; 8];
         v[..6].copy_from_slice(&mac);
-        crate::bpf::bpf_map_update(self.mac.0, &0u32.to_ne_bytes(), &v)
+        (self.update)(self.mac.0, &0u32.to_ne_bytes(), &v)
     }
 
     fn addr_op(&self, ip: &IpAddr, add: bool) -> io::Result<()> {
@@ -261,9 +296,9 @@ impl FilterMaps {
         };
         let Some(fd) = fd else { return Ok(()) };
         if add {
-            crate::bpf::bpf_map_update(fd.0, &key, &1u32.to_ne_bytes())
+            (self.update)(fd.0, &key, &1u32.to_ne_bytes())
         } else {
-            crate::bpf::bpf_map_delete(fd.0, &key)
+            (self.delete)(fd.0, &key)
         }
     }
 }
@@ -292,9 +327,51 @@ fn differs(a: &Result<Hop, String>, b: &Result<Hop, String>) -> bool {
     }
 }
 
-struct Worker {
+/// Which re-reads one batch of notifications calls for.
+#[derive(Debug, PartialEq, Eq)]
+struct Touched {
+    /// The interface itself (MAC, MTU).
+    link: bool,
+    /// The local addresses.
+    addrs: bool,
+    /// Routes: every destination, after [`ROUTE_DEBOUNCE`].
+    routes: bool,
+    /// Neighbours on the interface: the destinations behind them.
+    neighs: HashSet<IpAddr>,
+}
+
+/// What the notifications `evs` touch on interface `ifindex`. `lost`
+/// (notifications were dropped) touches everything but the neighbours, which
+/// the full pass covers.
+fn touched(evs: &[NlEvent], lost: bool, ifindex: u32) -> Touched {
+    let mut t = Touched {
+        link: lost,
+        addrs: lost,
+        routes: lost,
+        neighs: HashSet::new(),
+    };
+    for e in evs {
+        match *e {
+            // A link change can move routes too.
+            NlEvent::Link { ifindex: i } if i == ifindex => {
+                t.link = true;
+                t.routes = true;
+            }
+            NlEvent::Link { .. } => {}
+            NlEvent::Addr => t.addrs = true,
+            NlEvent::Route => t.routes = true,
+            NlEvent::Neigh { ifindex: i, ip } if i == ifindex => {
+                t.neighs.insert(ip);
+            }
+            NlEvent::Neigh { .. } => {}
+        }
+    }
+    t
+}
+
+struct Worker<N = RtNetlink> {
     shared: Arc<Shared>,
-    nl: RtNetlink,
+    nl: N,
     events: RtNetlink,
     maps: FilterMaps,
     ifindex: u32,
@@ -303,9 +380,13 @@ struct Worker {
     link: LinkSnap,
     table: HashMap<IpAddr, Entry>,
     shards: Vec<Sender<HopMsg>>,
+    /// When the last full pass ran.
+    last_full: Instant,
+    /// When the next full pass is due.
+    next_refresh: Instant,
 }
 
-impl Worker {
+impl<N: Lookup> Worker<N> {
     fn broadcast(&self, msg: &HopMsg) {
         for s in &self.shards {
             let _ = s.send(msg.clone());
@@ -423,13 +504,59 @@ impl Worker {
         self.shared.set_local(new);
     }
 
+    /// A full pass ran at `now`: the next is due [`REFRESH`] later.
+    fn full_pass_done(&mut self, now: Instant) {
+        self.last_full = now;
+        self.next_refresh = now + REFRESH;
+    }
+
+    /// How long `poll` may wait at `now`: until the next full pass.
+    fn poll_ms(&self, now: Instant) -> libc::c_int {
+        let wait = self.next_refresh.saturating_duration_since(now);
+        libc::c_int::try_from(wait.as_millis()).unwrap_or(1000)
+    }
+
+    /// Act on one wake-up at `now`: the shards' `requests`, and the
+    /// notifications `evs` (`lost`: some were dropped).
+    fn step(&mut self, now: Instant, requests: Vec<IpAddr>, evs: &[NlEvent], lost: bool) {
+        let t = touched(evs, lost, self.ifindex);
+        if t.link {
+            self.refresh_link();
+        }
+        if t.routes {
+            self.next_refresh = self.next_refresh.min(self.last_full + ROUTE_DEBOUNCE);
+        }
+        if t.addrs {
+            self.refresh_addrs();
+        }
+        for dst in requests {
+            // A destination already known gets its current answer again
+            // (another shard may be the one asking).
+            self.refresh(dst, true, now);
+        }
+        if now >= self.next_refresh {
+            let all: Vec<IpAddr> = self.table.keys().copied().collect();
+            for dst in all {
+                self.refresh(dst, false, now);
+            }
+            self.full_pass_done(now);
+        } else if !t.neighs.is_empty() {
+            let hit: Vec<IpAddr> = self
+                .table
+                .iter()
+                .filter(|(_, e)| e.nh.is_some_and(|nh| t.neighs.contains(&nh)))
+                .map(|(d, _)| *d)
+                .collect();
+            for dst in hit {
+                self.refresh(dst, false, now);
+            }
+        }
+    }
+
     fn run(mut self) {
-        let mut last_full = Instant::now();
-        let mut next_refresh = last_full + REFRESH;
+        self.full_pass_done(Instant::now());
         let mut evs = Vec::new();
         loop {
-            let now = Instant::now();
-            let wait = next_refresh.saturating_duration_since(now);
             let mut fds = [
                 libc::pollfd {
                     fd: self.events.fd(),
@@ -442,7 +569,7 @@ impl Worker {
                     revents: 0,
                 },
             ];
-            let ms = libc::c_int::try_from(wait.as_millis()).unwrap_or(1000);
+            let ms = self.poll_ms(Instant::now());
             // SAFETY: `fds` is a live array of two pollfds, as passed.
             unsafe {
                 libc::poll(fds.as_mut_ptr(), 2, ms);
@@ -467,56 +594,9 @@ impl Worker {
                 .lock()
                 .map(|mut r| std::mem::take(&mut *r))
                 .unwrap_or_default();
-
             evs.clear();
             let lost = self.events.drain_events(&mut evs).unwrap_or(true);
-            let (mut link, mut addrs, mut routes) = (lost, lost, lost);
-            let mut neighs: HashSet<IpAddr> = HashSet::new();
-            for e in &evs {
-                match *e {
-                    NlEvent::Link { ifindex } if ifindex == self.ifindex => link = true,
-                    NlEvent::Link { .. } => {}
-                    NlEvent::Addr => addrs = true,
-                    NlEvent::Route => routes = true,
-                    NlEvent::Neigh { ifindex, ip } if ifindex == self.ifindex => {
-                        neighs.insert(ip);
-                    }
-                    NlEvent::Neigh { .. } => {}
-                }
-            }
-            if link {
-                self.refresh_link();
-                routes = true;
-            }
-            if routes {
-                next_refresh = next_refresh.min(last_full + ROUTE_DEBOUNCE);
-            }
-            if addrs {
-                self.refresh_addrs();
-            }
-            for dst in requests {
-                // A destination already known gets its current answer again
-                // (another shard may be the one asking).
-                self.refresh(dst, true, now);
-            }
-            if now >= next_refresh {
-                let all: Vec<IpAddr> = self.table.keys().copied().collect();
-                for dst in all {
-                    self.refresh(dst, false, now);
-                }
-                last_full = now;
-                next_refresh = now + REFRESH;
-            } else if !neighs.is_empty() {
-                let hit: Vec<IpAddr> = self
-                    .table
-                    .iter()
-                    .filter(|(_, e)| e.nh.is_some_and(|nh| neighs.contains(&nh)))
-                    .map(|(d, _)| *d)
-                    .collect();
-                for dst in hit {
-                    self.refresh(dst, false, now);
-                }
-            }
+            self.step(now, requests, &evs, lost);
         }
     }
 }
@@ -575,21 +655,9 @@ impl NetMonitor {
             maps.addr_op(ip, true)
                 .map_err(|e| ctx(&format!("add {ip} to the address map"), e))?;
         }
-        // SAFETY: plain eventfd(2); the result is checked.
-        let wake = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if wake < 0 {
-            return Err(ctx("eventfd", io::Error::last_os_error()));
-        }
         let local_arc = Arc::new(local.clone());
-        let shared = Arc::new(Shared {
-            link: Mutex::new(link),
-            link_gen: AtomicU64::new(0),
-            local: Mutex::new(Arc::clone(&local_arc)),
-            local_gen: AtomicU64::new(0),
-            requests: Mutex::new(Vec::new()),
-            wake: AutoCloseFd(wake),
-            stop: AtomicBool::new(false),
-        });
+        let shared =
+            Arc::new(Shared::new(link, Arc::clone(&local_arc)).map_err(|e| ctx("eventfd", e))?);
         let (senders, receivers): (Vec<_>, Vec<_>) = (0..shards).map(|_| mpsc::channel()).unzip();
         let map_fds = maps.fds();
         let worker = Worker {
@@ -603,6 +671,9 @@ impl NetMonitor {
             link,
             table: HashMap::new(),
             shards: senders,
+            // Set when the thread starts.
+            last_full: Instant::now(),
+            next_refresh: Instant::now(),
         };
         let thread = std::thread::Builder::new()
             .name("yipd-xdp-netlink".into())
@@ -698,5 +769,661 @@ mod tests {
         ));
         assert!(differs(&Ok(h), &Err("x".into())));
         assert!(!differs(&Err("a".into()), &Err("b".into())));
+    }
+
+    use super::super::nexthop::{LinkInfo, Neighbour, Route};
+    use std::cell::RefCell;
+    use std::net::Ipv4Addr;
+
+    const IF: u32 = 7;
+    const MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
+    const GW_MAC: [u8; 6] = [2, 0, 0, 0, 0, 0xe];
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    /// The kernel's answers, made up; records what was asked.
+    struct Fake {
+        route: Result<Route, i32>,
+        /// Gateways by destination (else the route's).
+        via: HashMap<IpAddr, IpAddr>,
+        neigh: Result<Option<Neighbour>, i32>,
+        link: Result<LinkInfo, i32>,
+        addrs: Vec<IpAddr>,
+        routed: Vec<(IpAddr, Option<IpAddr>)>,
+        neighed: Vec<(u32, IpAddr)>,
+        links: usize,
+        addr_dumps: usize,
+    }
+
+    impl Default for Fake {
+        fn default() -> Self {
+            Self {
+                route: Ok(Route {
+                    oif: IF,
+                    gateway: Some(ip("10.0.0.254")),
+                    prefsrc: Some(ip("10.0.0.1")),
+                    mtu: None,
+                }),
+                via: HashMap::new(),
+                neigh: Ok(Some(Neighbour {
+                    mac: GW_MAC,
+                    state: libc::NUD_REACHABLE,
+                })),
+                link: Ok(LinkInfo {
+                    mac: MAC,
+                    mtu: 1500,
+                    rx_queues: 1,
+                }),
+                addrs: Vec::new(),
+                routed: Vec::new(),
+                neighed: Vec::new(),
+                links: 0,
+                addr_dumps: 0,
+            }
+        }
+    }
+
+    impl Lookup for Fake {
+        fn route_get(&mut self, dst: IpAddr, src: Option<IpAddr>) -> io::Result<Route> {
+            self.routed.push((dst, src));
+            let mut r = self.route.map_err(io::Error::from_raw_os_error)?;
+            if let Some(&gw) = self.via.get(&dst) {
+                r.gateway = Some(gw);
+            }
+            Ok(r)
+        }
+        fn neigh_get(&mut self, ifindex: u32, ip: IpAddr) -> io::Result<Option<Neighbour>> {
+            self.neighed.push((ifindex, ip));
+            self.neigh.map_err(io::Error::from_raw_os_error)
+        }
+        fn addrs_get(&mut self) -> io::Result<Vec<IpAddr>> {
+            self.addr_dumps += 1;
+            Ok(self.addrs.clone())
+        }
+        fn link_get(&mut self, _ifindex: u32) -> io::Result<LinkInfo> {
+            self.links += 1;
+            self.link.map_err(io::Error::from_raw_os_error)
+        }
+    }
+
+    /// A map operation: fd, key, and the value (`None`: a delete).
+    type MapOp = (RawFd, Vec<u8>, Option<Vec<u8>>);
+
+    thread_local! {
+        static MAP_OPS: RefCell<Vec<MapOp>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn rec_update(fd: RawFd, key: &[u8], value: &[u8]) -> io::Result<()> {
+        MAP_OPS.with(|o| {
+            o.borrow_mut()
+                .push((fd, key.to_vec(), Some(value.to_vec())))
+        });
+        Ok(())
+    }
+
+    fn rec_delete(fd: RawFd, key: &[u8]) -> io::Result<()> {
+        MAP_OPS.with(|o| o.borrow_mut().push((fd, key.to_vec(), None)));
+        Ok(())
+    }
+
+    fn map_ops() -> Vec<MapOp> {
+        MAP_OPS.with(|o| std::mem::take(&mut *o.borrow_mut()))
+    }
+
+    fn efd() -> AutoCloseFd {
+        // SAFETY: plain eventfd(2); checked.
+        AutoCloseFd(cvt(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) }).unwrap())
+    }
+
+    fn fake_maps(v4: bool, v6: bool) -> FilterMaps {
+        FilterMaps {
+            mac: efd(),
+            v4: v4.then(efd),
+            v6: v6.then(efd),
+            update: rec_update,
+            delete: rec_delete,
+        }
+    }
+
+    fn link0() -> LinkSnap {
+        LinkSnap {
+            mac: MAC,
+            mtu: 1500,
+        }
+    }
+
+    fn worker(listen: Listen) -> (Worker<Fake>, Receiver<HopMsg>) {
+        let shared = Arc::new(Shared::new(link0(), Arc::new(AddrSet::default())).unwrap());
+        let (tx, rx) = mpsc::channel();
+        let now = Instant::now();
+        let w = Worker {
+            shared,
+            nl: Fake::default(),
+            events: RtNetlink::open_monitor().unwrap(),
+            maps: fake_maps(listen.takes_v4(), listen.takes_v6()),
+            ifindex: IF,
+            listen,
+            local: AddrSet::default(),
+            link: link0(),
+            table: HashMap::new(),
+            shards: vec![tx],
+            last_full: now,
+            next_refresh: now,
+        };
+        (w, rx)
+    }
+
+    fn any4() -> Listen {
+        Listen::Any {
+            v4: true,
+            v6: false,
+        }
+    }
+
+    fn msgs(rx: &Receiver<HopMsg>) -> Vec<HopMsg> {
+        rx.try_iter().collect()
+    }
+
+    fn set_of(msg: &HopMsg) -> (IpAddr, Result<Hop, String>, bool) {
+        match msg {
+            HopMsg::Set { dst, hop, nudge } => (*dst, hop.clone(), *nudge),
+            HopMsg::Flush => panic!("a flush, not an answer"),
+        }
+    }
+
+    /// The eventfd's counter (and resets it); `None` when it is zero.
+    fn wakes(shared: &Shared) -> Option<u64> {
+        // SAFETY: F_GETFL on our live eventfd.
+        let fl = unsafe { libc::fcntl(shared.wake.0, libc::F_GETFL) };
+        // Checked first: a read of an empty blocking eventfd never returns.
+        assert_ne!(fl & libc::O_NONBLOCK, 0, "the wake-up eventfd never blocks");
+        let mut v = 0u64;
+        // SAFETY: reading 8 bytes from our non-blocking eventfd into a u64.
+        let n = unsafe { libc::read(shared.wake.0, std::ptr::addr_of_mut!(v).cast(), 8) };
+        (n == 8).then_some(v)
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "makes syscalls")]
+    fn shared_state_moves_by_generation() {
+        let mut local = AddrSet::default();
+        local.insert(ip("10.0.0.1"));
+        let s = Shared::new(link0(), Arc::new(local)).unwrap();
+        // Non-blocking: nothing to read yet.
+        assert_eq!(wakes(&s), None);
+
+        let (mut lseen, mut aseen) = (0, 0);
+        assert_eq!(s.link_if_changed(&mut lseen), None);
+        assert_eq!(s.local_if_changed(&mut aseen), None);
+        let l2 = LinkSnap {
+            mac: MAC,
+            mtu: 9001,
+        };
+        s.set_link(l2);
+        assert_eq!(s.link_if_changed(&mut lseen), Some(l2));
+        assert_eq!(lseen, 1);
+        assert_eq!(s.link_if_changed(&mut lseen), None);
+
+        let mut a2 = AddrSet::default();
+        a2.insert(ip("10.0.0.2"));
+        s.set_local(a2.clone());
+        assert_eq!(s.local_if_changed(&mut aseen).as_deref(), Some(&a2));
+        assert_eq!(aseen, 1);
+        assert_eq!(s.local_if_changed(&mut aseen), None);
+
+        s.request(ip("192.0.2.1"));
+        s.request(ip("192.0.2.2"));
+        assert_eq!(
+            *s.requests.lock().unwrap(),
+            vec![ip("192.0.2.1"), ip("192.0.2.2")]
+        );
+        assert_eq!(wakes(&s), Some(2));
+        s.wake();
+        assert_eq!(wakes(&s), Some(1));
+    }
+
+    #[test]
+    fn listener_families_and_addresses() {
+        let one4 = Listen::One(ip("10.0.0.1"));
+        assert!(one4.takes(&ip("10.0.0.1")));
+        assert!(!one4.takes(&ip("10.0.0.2")));
+        let one6 = Listen::One(ip("2001:db8::1"));
+        assert!(!one6.takes_v4() && one6.takes_v6());
+        let v6 = Listen::Any {
+            v4: false,
+            v6: true,
+        };
+        assert!(!v6.takes_v4() && v6.takes_v6());
+        assert!(v6.takes(&ip("2001:db8::9")) && !v6.takes(&ip("10.0.0.9")));
+        assert!(!any4().takes_v6());
+        assert!(any4().takes(&ip("10.0.0.9")) && !any4().takes(&ip("2001:db8::9")));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "makes syscalls")]
+    fn filter_maps_write_mac_and_addresses() {
+        let m = fake_maps(true, false);
+        let (mac, v4) = (m.mac.0, m.v4.as_ref().unwrap().0);
+        assert_eq!(m.fds(), (mac, Some(v4), None));
+        let m6 = fake_maps(false, true);
+        assert_eq!(m6.fds(), (m6.mac.0, None, Some(m6.v6.as_ref().unwrap().0)));
+        map_ops();
+
+        m.set_mac(GW_MAC).unwrap();
+        m.addr_op(&ip("10.0.0.1"), true).unwrap();
+        m.addr_op(&ip("10.0.0.2"), false).unwrap();
+        // No IPv6 map: nothing to do.
+        m.addr_op(&ip("2001:db8::1"), true).unwrap();
+        m6.addr_op(&ip("2001:db8::1"), false).unwrap();
+        let mut macv = GW_MAC.to_vec();
+        macv.extend_from_slice(&[0, 0]);
+        let v6key = ip("2001:db8::1");
+        let IpAddr::V6(v6key) = v6key else {
+            unreachable!()
+        };
+        assert_eq!(
+            map_ops(),
+            vec![
+                (mac, 0u32.to_ne_bytes().to_vec(), Some(macv)),
+                (v4, vec![10, 0, 0, 1], Some(1u32.to_ne_bytes().to_vec())),
+                (v4, vec![10, 0, 0, 2], None),
+                (m6.v6.as_ref().unwrap().0, v6key.octets().to_vec(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_field_a_shard_uses_is_a_difference() {
+        let h = Hop {
+            mac: MAC,
+            src: ip("10.0.0.1"),
+            via: None,
+            confirmed: true,
+            mtu: None,
+        };
+        assert!(!differs(&Ok(h), &Ok(h)));
+        assert!(differs(&Ok(h), &Ok(Hop { mac: GW_MAC, ..h })));
+        assert!(differs(
+            &Ok(h),
+            &Ok(Hop {
+                src: ip("10.0.0.2"),
+                ..h
+            })
+        ));
+        assert!(differs(
+            &Ok(h),
+            &Ok(Hop {
+                via: Some(ip("10.0.0.254")),
+                ..h
+            })
+        ));
+        assert!(differs(&Err("x".into()), &Ok(h)));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "makes syscalls")]
+    fn resolving_a_destination() {
+        let dst = ip("192.0.2.1");
+        let (mut w, rx) = worker(any4());
+        let t0 = Instant::now();
+        w.refresh(dst, true, t0);
+        assert_eq!(w.nl.routed, vec![(dst, None)]);
+        assert_eq!(w.nl.neighed, vec![(IF, ip("10.0.0.254"))]);
+        let want = Hop {
+            mac: GW_MAC,
+            src: ip("10.0.0.1"),
+            via: Some(ip("10.0.0.254")),
+            confirmed: true,
+            mtu: None,
+        };
+        assert_eq!(
+            msgs(&rx),
+            vec![HopMsg::Set {
+                dst,
+                hop: Ok(want),
+                nudge: false
+            }]
+        );
+        assert_eq!(w.table[&dst].nh, Some(ip("10.0.0.254")));
+
+        let err_of = |w: &mut Worker<Fake>, dst: IpAddr| {
+            w.table.clear();
+            w.refresh(dst, true, t0);
+            let (_, hop, _) = set_of(&msgs(&rx)[0]);
+            hop.unwrap_err()
+        };
+        // A route out of another interface.
+        w.nl.route = Ok(Route {
+            oif: IF + 1,
+            ..w.nl.route.unwrap()
+        });
+        assert!(err_of(&mut w, dst).contains("interface index 8"));
+        w.nl.route = Fake::default().route;
+        // No source address.
+        w.nl.route = Ok(Route {
+            prefsrc: None,
+            ..w.nl.route.unwrap()
+        });
+        assert!(err_of(&mut w, dst).contains("names no source"));
+        w.nl.route = Fake::default().route;
+        // A neighbour without a usable address yet.
+        w.nl.neigh = Ok(Some(Neighbour {
+            mac: GW_MAC,
+            state: libc::NUD_INCOMPLETE,
+        }));
+        assert!(err_of(&mut w, dst).contains("no neighbour entry"));
+        w.nl.neigh = Err(libc::EIO);
+        assert!(err_of(&mut w, dst).contains("neighbour lookup"));
+        w.nl.route = Err(libc::ENETUNREACH);
+        assert!(err_of(&mut w, dst).contains("route lookup"));
+
+        // Bound to one address: the lookup is from it, and it is the source.
+        let (mut w, rx) = worker(Listen::One(ip("10.0.0.5")));
+        w.refresh(dst, true, t0);
+        assert_eq!(w.nl.routed, vec![(dst, Some(ip("10.0.0.5")))]);
+        let (_, hop, _) = set_of(&msgs(&rx)[0]);
+        assert_eq!(hop.unwrap().src, ip("10.0.0.5"));
+        // ... which an IPv6 destination cannot use.
+        w.refresh(ip("2001:db8::9"), true, t0);
+        let (_, hop, _) = set_of(&msgs(&rx)[0]);
+        assert!(hop.unwrap_err().contains("destination's family"));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "makes syscalls")]
+    fn the_table_starts_over_when_full() {
+        let (mut w, rx) = worker(any4());
+        let t0 = Instant::now();
+        for i in 0..MAX_HOPS - 1 {
+            let i = u32::try_from(i).unwrap();
+            w.table.insert(
+                IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i)),
+                Entry {
+                    hop: Err("x".into()),
+                    nh: None,
+                    nudged: t0,
+                },
+            );
+        }
+        let a = ip("192.0.2.1");
+        w.refresh(a, false, t0);
+        assert_eq!(w.table.len(), MAX_HOPS);
+        assert!(!msgs(&rx).contains(&HopMsg::Flush));
+        // A destination already in the full table is not a new one.
+        w.refresh(a, true, t0);
+        assert!(!msgs(&rx).contains(&HopMsg::Flush));
+        let b = ip("192.0.2.2");
+        w.refresh(b, false, t0);
+        let m = msgs(&rx);
+        assert_eq!(m[0], HopMsg::Flush);
+        assert_eq!(set_of(&m[1]).0, b);
+        assert_eq!(w.table.len(), 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "makes syscalls")]
+    fn unconfirmed_neighbours_are_nudged_every_few_seconds() {
+        let dst = ip("192.0.2.1");
+        let (mut w, rx) = worker(any4());
+        w.nl.neigh = Ok(Some(Neighbour {
+            mac: GW_MAC,
+            state: libc::NUD_STALE,
+        }));
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        w.refresh(dst, false, t0);
+        assert!(set_of(&msgs(&rx)[0]).2, "new and unconfirmed: nudge");
+        assert_eq!(w.table[&dst].nudged, t0);
+        // Unchanged, nudged recently: nothing to say, nudge time kept.
+        w.refresh(dst, false, at(1000));
+        assert!(msgs(&rx).is_empty());
+        assert_eq!(w.table[&dst].nudged, t0);
+        // NUDGE later: nudge again.
+        w.refresh(dst, false, at(5000));
+        let m = msgs(&rx);
+        assert_eq!(m.len(), 1);
+        assert!(set_of(&m[0]).2);
+        assert_eq!(w.table[&dst].nudged, at(5000));
+        // A changed answer is nudged at once.
+        w.nl.neigh = Ok(Some(Neighbour {
+            mac: MAC,
+            state: libc::NUD_STALE,
+        }));
+        w.refresh(dst, false, at(6000));
+        let m = msgs(&rx);
+        assert_eq!(m.len(), 1);
+        assert!(set_of(&m[0]).2);
+        assert_eq!(w.table[&dst].nudged, at(6000));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "makes syscalls")]
+    fn answers_go_out_when_changed_or_asked_for() {
+        let dst = ip("192.0.2.1");
+        let (mut w, rx) = worker(any4());
+        let t0 = Instant::now();
+        // New (changed), confirmed: told, no nudge.
+        w.refresh(dst, false, t0);
+        let m = msgs(&rx);
+        assert_eq!(m.len(), 1);
+        assert!(!set_of(&m[0]).2);
+        // Unchanged: quiet, unless asked for.
+        w.refresh(dst, false, t0);
+        assert!(msgs(&rx).is_empty());
+        w.refresh(dst, true, t0);
+        assert_eq!(msgs(&rx).len(), 1);
+        // Changed: told.
+        w.nl.route = Ok(Route {
+            mtu: Some(1400),
+            ..w.nl.route.unwrap()
+        });
+        w.refresh(dst, false, t0);
+        let m = msgs(&rx);
+        assert_eq!(set_of(&m[0]).1.unwrap().mtu, Some(1400));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "makes syscalls")]
+    fn link_changes_reach_the_shards_and_the_mac_map() {
+        let (mut w, _rx) = worker(any4());
+        map_ops();
+        let mut seen = 0;
+        w.refresh_link();
+        assert_eq!(w.shared.link_if_changed(&mut seen), None, "unchanged");
+        assert!(map_ops().is_empty());
+        w.nl.link = Ok(LinkInfo {
+            mac: MAC,
+            mtu: 9001,
+            rx_queues: 1,
+        });
+        w.refresh_link();
+        let l = LinkSnap {
+            mac: MAC,
+            mtu: 9001,
+        };
+        assert_eq!(w.shared.link_if_changed(&mut seen), Some(l));
+        assert_eq!(w.link, l);
+        assert!(map_ops().is_empty(), "same MAC: map untouched");
+        w.nl.link = Ok(LinkInfo {
+            mac: GW_MAC,
+            mtu: 9001,
+            rx_queues: 1,
+        });
+        w.refresh_link();
+        assert_eq!(w.link.mac, GW_MAC);
+        assert!(w.shared.link_if_changed(&mut seen).is_some());
+        assert_eq!(map_ops().len(), 1);
+        w.nl.link = Err(libc::ENODEV);
+        w.refresh_link();
+        assert_eq!(w.shared.link_if_changed(&mut seen), None);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "makes syscalls")]
+    fn address_changes_update_the_maps() {
+        let (mut w, _rx) = worker(any4());
+        let v4 = w.maps.v4.as_ref().unwrap().0;
+        map_ops();
+        let mut seen = 0;
+        w.nl.addrs = vec![ip("10.0.0.1"), ip("10.0.0.2"), ip("2001:db8::1")];
+        w.refresh_addrs();
+        let want: AddrSet = [ip("10.0.0.1"), ip("10.0.0.2")].into_iter().collect();
+        assert_eq!(w.local, want);
+        assert_eq!(w.shared.local_if_changed(&mut seen).as_deref(), Some(&want));
+        let mut ops = map_ops();
+        ops.sort();
+        let one = Some(1u32.to_ne_bytes().to_vec());
+        assert_eq!(
+            ops,
+            vec![
+                (v4, vec![10, 0, 0, 1], one.clone()),
+                (v4, vec![10, 0, 0, 2], one.clone())
+            ]
+        );
+        // The same set again: nothing published, nothing written.
+        w.refresh_addrs();
+        assert_eq!(w.shared.local_if_changed(&mut seen), None);
+        assert!(map_ops().is_empty());
+        w.nl.addrs = vec![ip("10.0.0.2"), ip("10.0.0.3")];
+        w.refresh_addrs();
+        let mut ops = map_ops();
+        ops.sort();
+        assert_eq!(
+            ops,
+            vec![(v4, vec![10, 0, 0, 1], None), (v4, vec![10, 0, 0, 3], one)]
+        );
+        assert!(w.shared.local_if_changed(&mut seen).is_some());
+
+        // Bound to one address: no dump at all.
+        let (mut w, _rx) = worker(Listen::One(ip("10.0.0.5")));
+        w.refresh_addrs();
+        assert_eq!(w.nl.addr_dumps, 0);
+    }
+
+    #[test]
+    fn notifications_touch_what_they_name() {
+        let n = |ifindex, s| NlEvent::Neigh { ifindex, ip: ip(s) };
+        let t = touched(
+            &[
+                NlEvent::Link { ifindex: IF + 1 },
+                n(IF + 1, "10.0.0.9"),
+                n(IF, "10.0.0.254"),
+            ],
+            false,
+            IF,
+        );
+        assert_eq!(
+            t,
+            Touched {
+                link: false,
+                addrs: false,
+                routes: false,
+                neighs: [ip("10.0.0.254")].into_iter().collect(),
+            }
+        );
+        let t = touched(&[NlEvent::Link { ifindex: IF }], false, IF);
+        assert!(t.link && t.routes && !t.addrs);
+        let t = touched(&[NlEvent::Addr], false, IF);
+        assert!(t.addrs && !t.link && !t.routes);
+        let t = touched(&[NlEvent::Route], false, IF);
+        assert!(t.routes && !t.link && !t.addrs);
+        let t = touched(&[], true, IF);
+        assert!(t.link && t.addrs && t.routes && t.neighs.is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "makes syscalls")]
+    fn passes_follow_the_clock_and_the_notifications() {
+        let (a, b) = (ip("192.0.2.1"), ip("192.0.2.2"));
+        let (g1, g2) = (ip("10.0.0.253"), ip("10.0.0.254"));
+        let (mut w, rx) = worker(any4());
+        w.nl.via.insert(a, g1);
+        w.nl.via.insert(b, g2);
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        w.full_pass_done(t0);
+        assert_eq!(w.poll_ms(t0), 1000);
+        assert_eq!(w.poll_ms(at(400)), 600);
+        assert_eq!(w.poll_ms(at(2000)), 0);
+
+        // Requests are answered at once, known or not.
+        w.step(at(1), vec![a, b], &[], false);
+        assert_eq!(msgs(&rx).len(), 2);
+        w.step(at(2), vec![a], &[], false);
+        assert_eq!(msgs(&rx).len(), 1);
+        let routed = |w: &mut Worker<Fake>| -> Vec<IpAddr> {
+            let mut r: Vec<_> = w.nl.routed.drain(..).map(|(d, _)| d).collect();
+            r.sort();
+            r
+        };
+        routed(&mut w);
+
+        // The full pass is due REFRESH after the last.
+        w.step(at(999), vec![], &[], false);
+        assert!(routed(&mut w).is_empty());
+        w.step(at(1000), vec![], &[], false);
+        assert_eq!(routed(&mut w), vec![a, b]);
+        w.step(at(1500), vec![], &[], false);
+        assert!(routed(&mut w).is_empty());
+
+        // A neighbour change re-resolves what goes through it, only.
+        w.step(
+            at(1510),
+            vec![],
+            &[NlEvent::Neigh {
+                ifindex: IF,
+                ip: g1,
+            }],
+            false,
+        );
+        assert_eq!(routed(&mut w), vec![a]);
+
+        // A route change brings the full pass forward to ROUTE_DEBOUNCE
+        // after the last one.
+        w.step(at(1520), vec![], &[NlEvent::Route], false);
+        assert_eq!(routed(&mut w), vec![a, b], "1520 >= 1000 + 100");
+        w.step(at(1550), vec![], &[NlEvent::Route], false);
+        assert!(routed(&mut w).is_empty(), "1550 < 1520 + 100");
+        w.step(at(1620), vec![], &[], false);
+        assert_eq!(routed(&mut w), vec![a, b]);
+
+        // A link change re-reads the interface and counts as a route change.
+        w.step(at(1650), vec![], &[NlEvent::Link { ifindex: IF }], false);
+        assert_eq!(w.nl.links, 1);
+        assert!(routed(&mut w).is_empty());
+        w.step(at(1720), vec![], &[], false);
+        assert_eq!(routed(&mut w), vec![a, b]);
+
+        // An address change re-reads the addresses.
+        w.step(at(1730), vec![], &[NlEvent::Addr], false);
+        assert_eq!(w.nl.addr_dumps, 1);
+        assert!(routed(&mut w).is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "opens a netlink socket and a thread")]
+    fn the_thread_answers_requests_and_stops_when_dropped() {
+        let (w, rx) = worker(any4());
+        let shared = Arc::clone(&w.shared);
+        let thread = std::thread::spawn(move || w.run());
+        let monitor = NetMonitor {
+            shared: Arc::clone(&shared),
+            thread: Some(thread),
+        };
+        let dst = ip("192.0.2.1");
+        shared.request(dst);
+        let m = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(set_of(&m).0, dst);
+        drop(monitor);
+        // The thread is gone, and with it every sender.
+        while let Ok(m) = rx.recv_timeout(Duration::from_secs(5)) {
+            assert!(matches!(m, HopMsg::Set { .. }));
+        }
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
     }
 }

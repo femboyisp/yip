@@ -323,6 +323,138 @@ fn send_udp(
     }
 }
 
+/// [`send_udp`] when `tx` holds anything; an empty `tx` is not handed to the
+/// AF_XDP path at all.
+fn send_udp_if_any(
+    xdp: &mut Option<XdpPath>,
+    fd: RawFd,
+    tx: &mut Vec<yip_io::poll::EgressDatagram>,
+    gso: &mut yip_io::poll::GsoScratch,
+) -> io::Result<()> {
+    if tx.is_empty() {
+        return Ok(());
+    }
+    send_udp(xdp, fd, tx, gso)
+}
+
+/// Whether the device carries L2 frames (TAP) rather than IP packets.
+fn is_tap_device(kind: crate::mode::TunnelMode) -> bool {
+    kind == crate::mode::TunnelMode::L2Tap
+}
+
+/// Whether TUN reads and writes carry a `virtio_net_hdr` (`vnet_len` bytes).
+fn has_vnet_hdr(vnet_len: usize) -> bool {
+    vnet_len > 0
+}
+
+/// Whether this shard sends the session epochs it learns to the others:
+/// only shard 0 does.
+fn shares_new_epochs(shard_id: usize) -> bool {
+    shard_id == 0
+}
+
+/// Whether a worker's batch of egress datagrams is due to be sent.
+fn egress_batch_full(len: usize) -> bool {
+    len >= yip_io::batch::BATCH_SIZE
+}
+
+/// How often the AF_XDP counters are copied into `yipctl xdp status`.
+const XDP_STATS_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+/// How often `YIP_XDP_DEBUG=1` prints the AF_XDP counters.
+const XDP_DEBUG_PERIOD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether the AF_XDP counters are due to be published, `since` the last time.
+fn xdp_stats_due(since: std::time::Duration) -> bool {
+    since >= XDP_STATS_PERIOD
+}
+
+/// Whether the `YIP_XDP_DEBUG` counters line is due, `since` the last one.
+fn xdp_debug_due(debug: bool, since: std::time::Duration) -> bool {
+    debug && since >= XDP_DEBUG_PERIOD
+}
+
+/// Whether the reactor spins (`wait(0)`) this turn: while busy polling, or
+/// while frames are left on an AF_XDP TX ring (copy mode sends 32 per kick)
+/// that need another kick.
+fn reactor_spins(busy_polling: bool, xsk_tx_backlog: bool) -> bool {
+    busy_polling || xsk_tx_backlog
+}
+
+/// How the AF_XDP sockets' epoll registration changes: `Some(true)` adds
+/// `xsk_fds` back (the loop is about to sleep), `Some(false)` takes them out
+/// (the loop spins and reads the rings itself), `None` leaves it. `armed` is
+/// whether they are in the epoll set now; the caller stores the new value.
+fn xsk_arm_change(spin: bool, armed: bool, xsk_fds: &[RawFd]) -> Option<bool> {
+    if spin == armed && !xsk_fds.is_empty() {
+        Some(!spin)
+    } else {
+        None
+    }
+}
+
+/// Whether the AF_XDP RX rings have something: epoll said so (`epoll_ready`),
+/// else `ring_ready` (asked only then) looks at the rings.
+fn xsk_rx_pending(epoll_ready: bool, ring_ready: impl FnOnce() -> bool) -> bool {
+    epoll_ready || ring_ready()
+}
+
+/// One step [`drain_udp_rx`] asks of the worker's receive side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RxStep {
+    /// Take a batch off the AF_XDP RX rings into the receive buffers;
+    /// returns how many (0 with no AF_XDP path).
+    Xsk,
+    /// `recvmmsg` a batch from the kernel UDP socket into the receive
+    /// buffers; returns how many.
+    Kernel,
+    /// Handle the first `n` datagrams in the receive buffers.
+    Handle(usize),
+}
+
+/// Drain the AF_XDP RX rings (`xsk_ready`) and the kernel UDP socket
+/// (`udp_ready`, which still gets whatever the redirect passes), at most
+/// `max_batches` batches: each batch comes from the rings while they have
+/// any, else from the kernel socket, until neither has more. `rx` does each
+/// [`RxStep`]. Returns the datagrams received, or `None` when neither was
+/// ready.
+fn drain_udp_rx(
+    xsk_ready: bool,
+    udp_ready: bool,
+    max_batches: usize,
+    mut rx: impl FnMut(RxStep) -> io::Result<usize>,
+) -> io::Result<Option<u64>> {
+    if !udp_ready && !xsk_ready {
+        return Ok(None);
+    }
+    let mut packets: u64 = 0;
+    let mut xsk_open = xsk_ready;
+    let mut kernel_open = udp_ready;
+    for _ in 0..max_batches {
+        let mut count = 0;
+        if xsk_open {
+            count = rx(RxStep::Xsk)?;
+            xsk_open = count > 0;
+        }
+        if count == 0 && kernel_open {
+            match rx(RxStep::Kernel) {
+                Ok(0) => kernel_open = false,
+                Ok(n) => count = n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    kernel_open = false;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        if count == 0 {
+            break;
+        }
+        packets = packets.wrapping_add(count as u64);
+        rx(RxStep::Handle(count))?;
+    }
+    Ok(Some(packets))
+}
+
 /// Copy the AF_XDP counters into `yipctl xdp status`'s state.
 fn publish_xdp_state(
     state: &mut crate::control::XdpState,
@@ -387,12 +519,42 @@ fn xdp_counters_note(c: &XdpCounters) -> String {
     )
 }
 
-/// Bring up the AF_XDP data path for `driver=xdp`, or say why not.
-fn setup_xdp(
+/// What an opened AF_XDP data path reports for [`XdpSummary`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct XdpOpened {
+    bound_mode: XskBindMode,
+    attached_mode: &'static str,
+    tx_budget: u32,
+    queues: u32,
+    shard_queues: Vec<Vec<u32>>,
+}
+
+impl XdpOpened {
+    /// What `dp` came up with.
+    fn of(dp: &XdpDataPath) -> Self {
+        Self {
+            bound_mode: dp.bound_mode,
+            attached_mode: yip_io::bpf::xdp_mode_name(dp.filter.attached_flags()),
+            tx_budget: dp.tx_budget,
+            queues: dp.queues,
+            shard_queues: dp.paths.iter().map(XdpPath::queue_ids).collect(),
+        }
+    }
+}
+
+/// UMEM chunks each AF_XDP socket gets: one fill ring's worth for receive
+/// and one TX ring's worth for send.
+fn chunks_per_queue(cfg: &XskQueueConfig) -> usize {
+    cfg.ring_size as usize * 2
+}
+
+/// Bring up the AF_XDP data path for `driver=xdp`, or say why not. `open`
+/// opens it ([`open_xdp_data_path`] in the daemon) on an interface, with the
+/// configured `xdp_mode`, its `XDP_FLAGS_*` and the queue sizes.
+fn setup_xdp<D>(
     config: &Config,
-    num_shards: usize,
-    v6only: bool,
-) -> Option<(XdpDataPath, XdpSummary)> {
+    open: impl FnOnce(&str, Option<&str>, u32, XskQueueConfig) -> io::Result<(D, XdpOpened)>,
+) -> Option<(D, XdpSummary)> {
     let ifname = config
         .xdp_ifname
         .clone()
@@ -408,18 +570,18 @@ fn setup_xdp(
         .unwrap_or(crate::control::XdpMode::Auto);
     let flags = configured_mode.to_flags();
     let cfg = XskQueueConfig::default();
-    match open_xdp_data_path(&ifname, num_shards, mode, flags, config.listen, v6only, cfg) {
-        Ok(dp) => {
+    match open(&ifname, mode, flags, cfg) {
+        Ok((dp, opened)) => {
             let summary = XdpSummary {
                 ifname: ifname.clone(),
                 configured_mode,
-                bound_mode: dp.bound_mode,
-                attached_mode: yip_io::bpf::xdp_mode_name(dp.filter.attached_flags()),
-                tx_budget: dp.tx_budget,
-                queues: dp.queues,
-                shard_queues: dp.paths.iter().map(XdpPath::queue_ids).collect(),
+                bound_mode: opened.bound_mode,
+                attached_mode: opened.attached_mode,
+                tx_budget: opened.tx_budget,
+                queues: opened.queues,
+                shard_queues: opened.shard_queues,
                 chunk_size: cfg.chunk_size,
-                chunks_per_queue: cfg.ring_size as usize * 2,
+                chunks_per_queue: chunks_per_queue(&cfg),
             };
             eprintln!(
                 "{}",
@@ -1144,7 +1306,13 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
     let mut _xdp_monitor = None;
     if config.xdp {
         let v6only = yip_io::af_xdp::socket_is_v6only(&sockets[0]);
-        if let Some((dp, summary)) = setup_xdp(&config, num_shards, v6only) {
+        let listen = config.listen;
+        let opened = setup_xdp(&config, |ifname, mode, flags, cfg| {
+            let dp = open_xdp_data_path(ifname, num_shards, mode, flags, listen, v6only, cfg)?;
+            let opened = XdpOpened::of(&dp);
+            Ok((dp, opened))
+        });
+        if let Some((dp, summary)) = opened {
             for (slot, path) in xdp_paths.iter_mut().zip(dp.paths) {
                 *slot = Some(path);
             }
@@ -1239,7 +1407,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     publish_xdp_state(&mut manager.xdp_state, summary, c);
                 }
                 let vnet_len = tun_dev.vnet_hdr_len().unwrap_or(0);
-                let is_tap = cfg.device_kind == crate::mode::TunnelMode::L2Tap;
+                let is_tap = is_tap_device(cfg.device_kind);
                 let egress_pool: Vec<std::net::UdpSocket> = if std::env::var_os("YIP_EGRESS_POOL")
                     .is_some()
                 {
@@ -1311,16 +1479,16 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     // Frames left on an AF_XDP TX ring (copy mode sends 32 per
                     // kick) need another kick: do not sleep on them.
                     let xsk_tx_backlog = xdp_path.as_mut().is_some_and(XdpPath::tx_pending);
-                    let spin = is_busy_polling || xsk_tx_backlog;
-                    if spin == xsk_armed && !xsk_fds.is_empty() {
+                    let spin = reactor_spins(is_busy_polling, xsk_tx_backlog);
+                    if let Some(arm) = xsk_arm_change(spin, xsk_armed, &xsk_fds) {
                         for &fd in &xsk_fds {
-                            if spin {
-                                poller.remove(fd)?;
-                            } else {
+                            if arm {
                                 poller.add(fd, fd as u64)?;
+                            } else {
+                                poller.remove(fd)?;
                             }
                         }
-                        xsk_armed = !spin;
+                        xsk_armed = arm;
                     }
                     let ready = if spin {
                         std::hint::spin_loop();
@@ -1351,94 +1519,86 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     // Drain scheduled micro-jitter datagrams due on wakeup and transmit to socket
                     drained_jitter.clear();
                     manager.drain_scheduled_egress(cached_now_ms, &mut drained_jitter);
-                    if !drained_jitter.is_empty() {
-                        let _ = send_udp(&mut xdp_path, sock_fd, &mut drained_jitter, &mut gso);
-                    }
+                    let _ = send_udp_if_any(&mut xdp_path, sock_fd, &mut drained_jitter, &mut gso);
 
-                    let xsk_rx_ready =
-                        ready.other || xdp_path.as_mut().is_some_and(XdpPath::rx_ready);
+                    let xsk_rx_ready = xsk_rx_pending(ready.other, || {
+                        xdp_path.as_mut().is_some_and(XdpPath::rx_ready)
+                    });
                     let ready_none = !ready.udp && !ready.tun && !xsk_rx_ready;
                     let mut packets_this_iter: u64 = 0;
 
                     // 1. Drain the AF_XDP RX rings and the kernel UDP socket
                     // (which still gets whatever the redirect passes) via on_udp
-                    if ready.udp || xsk_rx_ready {
-                        let mut xsk_open = xsk_rx_ready;
-                        let mut kernel_open = ready.udp;
-                        for _ in 0..MAX_UDP_BATCHES {
-                            let mut count = 0;
-                            if xsk_open {
-                                if let Some(p) = xdp_path.as_mut() {
-                                    count = p.recv_into(&mut rx_buffers[..], &mut rx_datagrams[..]);
+                    let received = drain_udp_rx(
+                        xsk_rx_ready,
+                        ready.udp,
+                        MAX_UDP_BATCHES,
+                        |step| match step {
+                            RxStep::Xsk => Ok(xdp_path.as_mut().map_or(0, |p| {
+                                p.recv_into(&mut rx_buffers[..], &mut rx_datagrams[..])
+                            })),
+                            RxStep::Kernel => {
+                                let r =
+                                    batch_sock.recvmmsg_batch(&mut rx_buffers, &mut rx_datagrams);
+                                if let (Ok(n), Some(c)) = (&r, &xdp_counters) {
+                                    c.rx_kernel.fetch_add(*n as u64, Ordering::Relaxed);
                                 }
-                                xsk_open = count > 0;
+                                r
                             }
-                            if count == 0 && kernel_open {
-                                match batch_sock.recvmmsg_batch(&mut rx_buffers, &mut rx_datagrams)
-                                {
-                                    Ok(0) => kernel_open = false,
-                                    Ok(n) => {
-                                        count = n;
-                                        if let Some(c) = &xdp_counters {
-                                            c.rx_kernel.fetch_add(n as u64, Ordering::Relaxed);
-                                        }
-                                    }
-                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                        kernel_open = false;
-                                    }
-                                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                    Err(e) => return Err(e),
-                                }
-                            }
-                            if count == 0 {
-                                break;
-                            }
-                            packets_this_iter = packets_this_iter.wrapping_add(count as u64);
-                            for i in 0..count {
-                                let dg = &rx_datagrams[i];
-                                let payload = &rx_buffers[i][..dg.len];
+                            RxStep::Handle(count) => {
+                                for i in 0..count {
+                                    let dg = &rx_datagrams[i];
+                                    let payload = &rx_buffers[i][..dg.len];
 
-                                let out = match manager.on_udp_for_shard(
-                                    shard_id,
-                                    dg.src,
-                                    payload,
-                                    cached_now_ms,
-                                ) {
-                                    crate::peer_manager::ShardUdpOutcome::ForwardToShard0 => {
-                                        if let Some(Some(ref tx)) = tx_channels.first() {
-                                            push_spsc(
-                                                tx,
-                                                ShardMsg::PeerDatagram(payload.to_vec(), dg.src),
-                                            );
-                                        }
-                                        continue;
-                                    }
-                                    crate::peer_manager::ShardUdpOutcome::Local(out) => out,
-                                };
-                                handle_dispatch_out(
-                                    out,
-                                    tun_fd,
-                                    vnet_len > 0,
-                                    &mut coalescer,
-                                    (sock_fd, &mut xdp_path),
-                                    &mut gso,
-                                    &mut udp_scratch,
-                                );
-                                if shard_id == 0 {
-                                    for epoch in manager.drain_new_epochs() {
-                                        for k in 1..num_shards {
-                                            if let Some(Some(ref tx)) = tx_channels.get(k) {
+                                    let out = match manager.on_udp_for_shard(
+                                        shard_id,
+                                        dg.src,
+                                        payload,
+                                        cached_now_ms,
+                                    ) {
+                                        crate::peer_manager::ShardUdpOutcome::ForwardToShard0 => {
+                                            if let Some(Some(ref tx)) = tx_channels.first() {
                                                 push_spsc(
                                                     tx,
-                                                    ShardMsg::SessionEpoch(epoch.clone()),
+                                                    ShardMsg::PeerDatagram(
+                                                        payload.to_vec(),
+                                                        dg.src,
+                                                    ),
                                                 );
+                                            }
+                                            continue;
+                                        }
+                                        crate::peer_manager::ShardUdpOutcome::Local(out) => out,
+                                    };
+                                    handle_dispatch_out(
+                                        out,
+                                        tun_fd,
+                                        has_vnet_hdr(vnet_len),
+                                        &mut coalescer,
+                                        (sock_fd, &mut xdp_path),
+                                        &mut gso,
+                                        &mut udp_scratch,
+                                    );
+                                    if shares_new_epochs(shard_id) {
+                                        for epoch in manager.drain_new_epochs() {
+                                            for k in 1..num_shards {
+                                                if let Some(Some(ref tx)) = tx_channels.get(k) {
+                                                    push_spsc(
+                                                        tx,
+                                                        ShardMsg::SessionEpoch(epoch.clone()),
+                                                    );
+                                                }
                                             }
                                         }
                                     }
                                 }
+                                Ok(0)
                             }
-                        }
-                        if vnet_len > 0 {
+                        },
+                    )?;
+                    if let Some(n) = received {
+                        packets_this_iter = n;
+                        if has_vnet_hdr(vnet_len) {
                             if let Some(frame) = coalescer.flush() {
                                 let _ = yip_io::epoll::write_fd(tun_fd, frame);
                             }
@@ -1651,7 +1811,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                 cached_now_ms,
                                                 &mut egress_batch,
                                             );
-                                            if egress_batch.len() >= yip_io::batch::BATCH_SIZE {
+                                            if egress_batch_full(egress_batch.len()) {
                                                 let send_fd =
                                                     if let Some(first_dg) = egress_batch.first() {
                                                         select_egress_socket(
@@ -1827,19 +1987,17 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                 for ev in p.drain_events() {
                                     eprintln!("{}", next_hop_note(&xdp_ifname, &ev));
                                 }
-                                if now.duration_since(xdp_last_stats)
-                                    >= std::time::Duration::from_secs(1)
-                                {
+                                if xdp_stats_due(now.duration_since(xdp_last_stats)) {
                                     xdp_last_stats = now;
                                     p.publish_kernel_stats();
                                     if let (0, Some(summary), Some(c)) =
                                         (shard_id, &xdp_summary, &xdp_counters)
                                     {
                                         publish_xdp_state(&mut manager.xdp_state, summary, c);
-                                        if xdp_debug
-                                            && now.duration_since(xdp_last_debug)
-                                                >= std::time::Duration::from_secs(10)
-                                        {
+                                        if xdp_debug_due(
+                                            xdp_debug,
+                                            now.duration_since(xdp_last_debug),
+                                        ) {
                                             xdp_last_debug = now;
                                             eprintln!("{}", xdp_counters_note(c));
                                         }
@@ -3128,5 +3286,501 @@ mod tests {
                 "only shard 0 renews (shard {shard_id})"
             );
         }
+    }
+
+    /// A loopback receiver with a read timeout, and a sender socket.
+    fn udp_pair() -> (std::net::UdpSocket, std::net::UdpSocket) {
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        (rx, tx)
+    }
+
+    fn dg_to(dst: SocketAddr, bytes: &[u8]) -> yip_io::poll::EgressDatagram {
+        yip_io::poll::EgressDatagram {
+            fate: 0,
+            dst,
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    /// Nothing waits on `sock` (it reads nonblocking).
+    fn assert_nothing_waiting_udp(sock: &std::net::UdpSocket) {
+        sock.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; 64];
+        let err = sock.recv(&mut buf).expect_err("nothing was sent");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        sock.set_nonblocking(false).unwrap();
+    }
+
+    fn recv_udp(sock: &std::net::UdpSocket) -> Vec<u8> {
+        let mut buf = [0u8; 256];
+        let n = sock.recv(&mut buf).expect("a datagram arrives");
+        buf[..n].to_vec()
+    }
+
+    #[test]
+    fn send_udp_sends_on_the_kernel_socket_without_af_xdp() {
+        let (rx, tx) = udp_pair();
+        let dst = rx.local_addr().unwrap();
+        let mut gso = yip_io::poll::GsoScratch::new();
+        let mut batch = vec![dg_to(dst, b"hello")];
+        send_udp(&mut None, tx.as_raw_fd(), &mut batch, &mut gso).expect("sent");
+        assert_eq!(recv_udp(&rx), b"hello");
+
+        // A send error surfaces.
+        let mut batch = vec![dg_to(dst, b"lost")];
+        assert!(send_udp(&mut None, -1, &mut batch, &mut gso).is_err());
+        assert_nothing_waiting_udp(&rx);
+    }
+
+    #[test]
+    fn send_udp_if_any_sends_only_a_non_empty_batch() {
+        let (rx, tx) = udp_pair();
+        let dst = rx.local_addr().unwrap();
+        let mut gso = yip_io::poll::GsoScratch::new();
+        let mut empty = Vec::new();
+        // An empty batch is not sent, not even to a bad fd.
+        send_udp_if_any(&mut None, -1, &mut empty, &mut gso).expect("nothing to send");
+        let mut batch = vec![dg_to(dst, b"jitter")];
+        send_udp_if_any(&mut None, tx.as_raw_fd(), &mut batch, &mut gso).expect("sent");
+        assert_eq!(recv_udp(&rx), b"jitter");
+        let mut batch = vec![dg_to(dst, b"lost")];
+        assert!(send_udp_if_any(&mut None, -1, &mut batch, &mut gso).is_err());
+    }
+
+    /// Each kind of dispatch result goes to the TUN fd, the UDP socket, or
+    /// both, in order.
+    #[test]
+    fn handle_dispatch_out_routes_to_tun_and_udp() {
+        use std::os::unix::net::UnixDatagram;
+        let (tun_app, tun_dev) = UnixDatagram::pair().unwrap();
+        tun_app
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let (rx, tx) = udp_pair();
+        let dst = rx.local_addr().unwrap();
+        let mut coalescer = yip_io::tun_offload::Coalescer::new(false);
+        let mut gso = yip_io::poll::GsoScratch::new();
+        let mut scratch = Vec::new();
+        let mut xdp: Option<XdpPath> = None;
+        let tun_fd = tun_dev.as_raw_fd();
+        let udp_fd = tx.as_raw_fd();
+        let mut run = |out: yip_io::poll::DispatchOut<'_>| {
+            handle_dispatch_out(
+                out,
+                tun_fd,
+                false,
+                &mut coalescer,
+                (udp_fd, &mut xdp),
+                &mut gso,
+                &mut scratch,
+            );
+        };
+        let recv_tun = || {
+            let mut buf = [0u8; 256];
+            let n = tun_app.recv(&mut buf).expect("a TUN write arrives");
+            buf[..n].to_vec()
+        };
+        let assert_no_tun = || {
+            tun_app.set_nonblocking(true).unwrap();
+            let mut buf = [0u8; 64];
+            let err = tun_app.recv(&mut buf).expect_err("nothing was written");
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+            tun_app.set_nonblocking(false).unwrap();
+        };
+
+        run(yip_io::poll::DispatchOut::None);
+        assert_no_tun();
+        assert_nothing_waiting_udp(&rx);
+
+        run(yip_io::poll::DispatchOut::Tun(b"inner-1"));
+        assert_eq!(recv_tun(), b"inner-1");
+        assert_nothing_waiting_udp(&rx);
+
+        let dgs = [dg_to(dst, b"arq-1")];
+        run(yip_io::poll::DispatchOut::Udp(&dgs));
+        assert_eq!(recv_udp(&rx), b"arq-1");
+        assert_no_tun();
+
+        run(yip_io::poll::DispatchOut::Udp(&[]));
+        assert_nothing_waiting_udp(&rx);
+
+        let dgs = [dg_to(dst, b"arq-2")];
+        run(yip_io::poll::DispatchOut::Both(b"inner-2", &dgs));
+        assert_eq!(recv_tun(), b"inner-2");
+        assert_eq!(recv_udp(&rx), b"arq-2");
+
+        let batch = vec![b"inner-3".to_vec(), b"inner-4".to_vec()];
+        run(yip_io::poll::DispatchOut::TunBatch(&batch));
+        assert_eq!(recv_tun(), b"inner-3");
+        assert_eq!(recv_tun(), b"inner-4");
+        assert_nothing_waiting_udp(&rx);
+
+        let batch = vec![b"inner-5".to_vec()];
+        let dgs = [dg_to(dst, b"arq-3")];
+        run(yip_io::poll::DispatchOut::TunBatchThenUdp(&batch, &dgs));
+        assert_eq!(recv_tun(), b"inner-5");
+        assert_eq!(recv_udp(&rx), b"arq-3");
+        assert_no_tun();
+    }
+
+    #[test]
+    fn small_run_sharded_decisions() {
+        use std::time::Duration;
+        assert!(is_tap_device(crate::mode::TunnelMode::L2Tap));
+        assert!(!is_tap_device(crate::mode::TunnelMode::L3Tun));
+
+        assert!(!has_vnet_hdr(0));
+        assert!(has_vnet_hdr(1));
+        assert!(has_vnet_hdr(12));
+
+        assert!(shares_new_epochs(0));
+        assert!(!shares_new_epochs(1));
+        assert!(!shares_new_epochs(3));
+
+        let full = yip_io::batch::BATCH_SIZE;
+        assert_eq!(full, 32);
+        assert!(!egress_batch_full(0));
+        assert!(!egress_batch_full(full - 1));
+        assert!(egress_batch_full(full));
+        assert!(egress_batch_full(full + 1));
+
+        assert!(!xdp_stats_due(Duration::ZERO));
+        assert!(!xdp_stats_due(Duration::from_millis(999)));
+        assert!(xdp_stats_due(Duration::from_secs(1)));
+        assert!(xdp_stats_due(Duration::from_millis(1001)));
+
+        assert!(!xdp_debug_due(true, Duration::from_millis(9_999)));
+        assert!(xdp_debug_due(true, Duration::from_secs(10)));
+        assert!(xdp_debug_due(true, Duration::from_secs(11)));
+        assert!(!xdp_debug_due(false, Duration::from_secs(10)));
+        assert!(!xdp_debug_due(false, Duration::from_secs(11)));
+        assert!(!xdp_debug_due(false, Duration::ZERO));
+
+        assert!(!reactor_spins(false, false));
+        assert!(reactor_spins(true, false));
+        assert!(reactor_spins(false, true));
+        assert!(reactor_spins(true, true));
+
+        // The rings are looked at only when epoll did not report them.
+        let mut asked = 0;
+        assert!(xsk_rx_pending(true, || {
+            asked += 1;
+            false
+        }));
+        assert_eq!(asked, 0);
+        assert!(xsk_rx_pending(false, || {
+            asked += 1;
+            true
+        }));
+        assert!(!xsk_rx_pending(false, || {
+            asked += 1;
+            false
+        }));
+        assert_eq!(asked, 2);
+    }
+
+    /// The AF_XDP sockets leave the epoll set when the loop starts spinning
+    /// and come back when it goes back to sleeping; nothing changes without
+    /// sockets or when they are already where they should be.
+    #[test]
+    fn xsk_sockets_follow_the_spin_state() {
+        let fds: [RawFd; 2] = [7, 8];
+        // (spin, armed) -> change
+        assert_eq!(xsk_arm_change(true, true, &fds), Some(false));
+        assert_eq!(xsk_arm_change(false, false, &fds), Some(true));
+        assert_eq!(xsk_arm_change(true, false, &fds), None);
+        assert_eq!(xsk_arm_change(false, true, &fds), None);
+        for spin in [false, true] {
+            for armed in [false, true] {
+                assert_eq!(xsk_arm_change(spin, armed, &[]), None, "{spin} {armed}");
+            }
+        }
+    }
+
+    /// Scripted receive side for [`drain_udp_rx`]: per-source batch sizes
+    /// (or errors), and every step taken.
+    struct FakeRx {
+        xsk: Vec<usize>,
+        kernel: Vec<io::Result<usize>>,
+        steps: Vec<RxStep>,
+        handle_err: bool,
+    }
+
+    impl FakeRx {
+        fn new(xsk: &[usize], kernel: Vec<io::Result<usize>>) -> Self {
+            Self {
+                xsk: xsk.iter().rev().copied().collect(),
+                kernel: kernel.into_iter().rev().collect(),
+                steps: Vec::new(),
+                handle_err: false,
+            }
+        }
+
+        fn run(&mut self, xsk_ready: bool, udp_ready: bool, max: usize) -> io::Result<Option<u64>> {
+            drain_udp_rx(xsk_ready, udp_ready, max, |step| {
+                self.steps.push(step);
+                match step {
+                    RxStep::Xsk => Ok(self.xsk.pop().expect("an AF_XDP batch was scripted")),
+                    RxStep::Kernel => self.kernel.pop().expect("a kernel batch was scripted"),
+                    RxStep::Handle(_) if self.handle_err => Err(io::Error::other("handle")),
+                    RxStep::Handle(_) => Ok(0),
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn drain_udp_rx_reads_nothing_when_nothing_is_ready() {
+        let mut rx = FakeRx::new(&[], vec![]);
+        assert_eq!(rx.run(false, false, 8).unwrap(), None);
+        assert!(rx.steps.is_empty());
+    }
+
+    #[test]
+    fn drain_udp_rx_takes_the_rings_first_then_the_kernel_socket() {
+        use RxStep::{Handle, Kernel, Xsk};
+        // Both ready: rings until empty, then the kernel socket until empty.
+        let mut rx = FakeRx::new(&[3, 2, 0], vec![Ok(4), Ok(0)]);
+        assert_eq!(rx.run(true, true, 8).unwrap(), Some(9));
+        assert_eq!(
+            rx.steps,
+            [
+                Xsk,
+                Handle(3),
+                Xsk,
+                Handle(2),
+                Xsk,
+                Kernel,
+                Handle(4),
+                Kernel
+            ]
+        );
+
+        // Only the rings: an empty ring ends it without touching the socket.
+        let mut rx = FakeRx::new(&[5, 0], vec![]);
+        assert_eq!(rx.run(true, false, 8).unwrap(), Some(5));
+        assert_eq!(rx.steps, [Xsk, Handle(5), Xsk]);
+
+        // Only the kernel socket: the rings are not asked.
+        let mut rx = FakeRx::new(&[], vec![Ok(1), Ok(2), Ok(0)]);
+        assert_eq!(rx.run(false, true, 8).unwrap(), Some(3));
+        assert_eq!(rx.steps, [Kernel, Handle(1), Kernel, Handle(2), Kernel]);
+
+        // Once the rings come up empty they are not asked again this wake.
+        let mut rx = FakeRx::new(&[0], vec![Ok(2), Ok(1), Ok(0)]);
+        assert_eq!(rx.run(true, true, 8).unwrap(), Some(3));
+        assert_eq!(
+            rx.steps,
+            [Xsk, Kernel, Handle(2), Kernel, Handle(1), Kernel]
+        );
+
+        // A ring batch skips the socket for that turn.
+        let mut rx = FakeRx::new(&[1, 1], vec![]);
+        assert_eq!(rx.run(true, true, 2).unwrap(), Some(2));
+        assert_eq!(rx.steps, [Xsk, Handle(1), Xsk, Handle(1)]);
+
+        // At most `max_batches` batches.
+        let mut rx = FakeRx::new(&[], vec![Ok(7), Ok(7), Ok(7)]);
+        assert_eq!(rx.run(false, true, 2).unwrap(), Some(14));
+        assert_eq!(rx.steps, [Kernel, Handle(7), Kernel, Handle(7)]);
+    }
+
+    #[test]
+    fn drain_udp_rx_handles_kernel_socket_errors() {
+        use RxStep::{Handle, Kernel, Xsk};
+        // WouldBlock closes the socket for this wake.
+        let would_block = || Err(io::Error::from(io::ErrorKind::WouldBlock));
+        let mut rx = FakeRx::new(&[], vec![would_block()]);
+        assert_eq!(rx.run(false, true, 8).unwrap(), Some(0));
+        assert_eq!(rx.steps, [Kernel]);
+        // With the rings empty too, the wake is done.
+        let mut rx = FakeRx::new(&[0], vec![would_block()]);
+        assert_eq!(rx.run(true, true, 8).unwrap(), Some(0));
+        assert_eq!(rx.steps, [Xsk, Kernel]);
+
+        // Interrupted retries, using up a batch.
+        let interrupted = || Err(io::Error::from(io::ErrorKind::Interrupted));
+        let mut rx = FakeRx::new(&[], vec![interrupted(), Ok(3), Ok(0)]);
+        assert_eq!(rx.run(false, true, 8).unwrap(), Some(3));
+        assert_eq!(rx.steps, [Kernel, Kernel, Handle(3), Kernel]);
+        let mut rx = FakeRx::new(&[], vec![interrupted(), interrupted(), Ok(3)]);
+        assert_eq!(rx.run(false, true, 2).unwrap(), Some(0));
+        assert_eq!(rx.steps, [Kernel, Kernel]);
+
+        // Anything else is the worker's error.
+        let mut rx = FakeRx::new(&[], vec![Ok(1), Err(io::Error::other("boom"))]);
+        let err = rx.run(false, true, 8).unwrap_err();
+        assert_eq!(err.to_string(), "boom");
+        assert_eq!(rx.steps, [Kernel, Handle(1), Kernel]);
+
+        // So is an error handling a batch.
+        let mut rx = FakeRx::new(&[2], vec![]);
+        rx.handle_err = true;
+        assert_eq!(rx.run(true, false, 8).unwrap_err().to_string(), "handle");
+        assert_eq!(rx.steps, [Xsk, Handle(2)]);
+    }
+
+    fn summary(bound_mode: XskBindMode) -> XdpSummary {
+        XdpSummary {
+            ifname: "eth7".to_string(),
+            configured_mode: crate::control::XdpMode::Native,
+            bound_mode,
+            attached_mode: "native",
+            tx_budget: 32,
+            queues: 3,
+            shard_queues: vec![vec![0, 2], vec![1]],
+            chunk_size: 4096,
+            chunks_per_queue: 4096,
+        }
+    }
+
+    /// Counters with a distinct value everywhere; kernel statistics on two
+    /// shards, so the totals are sums.
+    fn counters() -> XdpCounters {
+        let c = XdpCounters::new(2);
+        let set = |a: &AtomicU64, v: u64| a.store(v, Ordering::Relaxed);
+        set(&c.rx_packets, 101);
+        set(&c.rx_bytes, 102);
+        set(&c.tx_packets, 103);
+        set(&c.tx_bytes, 104);
+        set(&c.rx_kernel, 105);
+        set(&c.tx_kernel, 106);
+        set(&c.rx_malformed, 107);
+        set(&c.rx_not_local, 108);
+        set(&c.tx_ring_full, 109);
+        set(&c.tx_build_errors, 110);
+        set(&c.tx_errors, 111);
+        // rx_dropped, rx_invalid, tx_invalid, rx_ring_full, fill_empty, tx_ring_empty
+        for (i, v) in [3u64, 20, 30, 11, 50, 60].into_iter().enumerate() {
+            set(&c.kernel[0][i], v);
+            set(&c.kernel[1][i], v * 100);
+        }
+        c
+    }
+
+    #[test]
+    fn publish_xdp_state_copies_the_summary_and_counters() {
+        let c = counters();
+        let mut state = crate::control::XdpState::default();
+        publish_xdp_state(&mut state, &summary(XskBindMode::Copy), &c);
+        let mut want = crate::control::XdpState {
+            interface: Some("eth7".to_string()),
+            configured_mode: crate::control::XdpMode::Native,
+            bound_mode: "copy".to_string(),
+            attached_mode: "native".to_string(),
+            zero_copy_supported: false,
+            queues_count: 3,
+            umem_slabs: 3,
+            umem_chunk_size: 4096,
+            umem_total_chunks: 12_288,
+            fill_ring_drops: 5_050,
+            // rx_ring_full 1_111 + rx_dropped 303
+            rx_ring_drops: 1_414,
+            tx_ring_drops: 3_030,
+            completion_ring_drops: 0,
+            rx_packets: 101,
+            tx_packets: 103,
+            rx_bytes: 102,
+            tx_bytes: 104,
+            path: yip_proto::control::XdpPathCounters {
+                rx_invalid_descs: 2_020,
+                tx_ring_empty_descs: 6_060,
+                rx_malformed: 107,
+                rx_not_local: 108,
+                tx_kernel_fallbacks: 106,
+                tx_ring_full: 109,
+                tx_build_errors: 110,
+                tx_errors: 111,
+            },
+            ..crate::control::XdpState::default()
+        };
+        assert_eq!(state, want);
+
+        publish_xdp_state(&mut state, &summary(XskBindMode::ZeroCopy), &c);
+        want.bound_mode = "zero-copy".to_string();
+        want.zero_copy_supported = true;
+        assert_eq!(state, want);
+    }
+
+    #[test]
+    fn xdp_counters_note_lists_every_counter() {
+        assert_eq!(
+            xdp_counters_note(&counters()),
+            "yipd: driver=xdp: AF_XDP rx 101 tx 103 datagrams; kernel socket rx 105 tx 106 \
+             (of which tx ring full 109, frame build failed 110); rx malformed 107 not local \
+             108; send errors 111; kernel: rx dropped 303 rx_ring_full 1111 fill_empty 5050 \
+             invalid rx 2020 tx 3030 tx_ring_empty 6060"
+        );
+    }
+
+    fn xdp_config(extra: &str) -> Config {
+        Config::parse(&format!(
+            "device=yip0\nlisten=127.0.0.1:0\n\
+             local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
+             local_public=00000000000000000000000000000000000000000000000000000000000000aa\n\
+             peer_public=00000000000000000000000000000000000000000000000000000000000000bb\n\
+             peer_endpoint=127.0.0.1:51820\n{extra}"
+        ))
+        .unwrap()
+    }
+
+    fn opened() -> XdpOpened {
+        XdpOpened {
+            bound_mode: XskBindMode::Copy,
+            attached_mode: "native",
+            tx_budget: 32,
+            queues: 3,
+            shard_queues: vec![vec![0, 2], vec![1]],
+        }
+    }
+
+    #[test]
+    fn setup_xdp_opens_the_configured_interface_and_sums_it_up() {
+        assert_eq!(chunks_per_queue(&XskQueueConfig::default()), 4096);
+        assert_eq!(
+            chunks_per_queue(&XskQueueConfig {
+                ring_size: 512,
+                chunk_size: 2048
+            }),
+            1024
+        );
+
+        let config = xdp_config("xdp=true\nxdp_ifname=eth7\nxdp_mode=native\n");
+        let mut seen = None;
+        let (dp, s) = setup_xdp(&config, |ifname, mode, flags, cfg| {
+            seen = Some((ifname.to_string(), mode.map(str::to_string), flags, cfg));
+            Ok(("the data path", opened()))
+        })
+        .expect("the data path opened");
+        assert_eq!(dp, "the data path");
+        assert_eq!(s, summary(XskBindMode::Copy));
+        assert_eq!(
+            seen,
+            Some((
+                "eth7".to_string(),
+                Some("native".to_string()),
+                4,
+                XskQueueConfig::default()
+            ))
+        );
+
+        // No mode: auto (flags 0).
+        let config = xdp_config("xdp=true\nxdp_ifname=eth7\n");
+        let (_, s) = setup_xdp(&config, |_, mode, flags, _| {
+            assert_eq!((mode, flags), (None, 0));
+            Ok(((), opened()))
+        })
+        .expect("the data path opened");
+        assert_eq!(s.configured_mode, crate::control::XdpMode::Auto);
+
+        // A failure to open leaves the kernel socket.
+        let config = xdp_config("xdp=true\nxdp_ifname=eth7\nxdp_mode=native\n");
+        let r = setup_xdp::<()>(&config, |_, _, _, _| {
+            Err(io::Error::other("no such device"))
+        });
+        assert!(r.is_none());
     }
 }

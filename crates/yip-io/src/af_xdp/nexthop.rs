@@ -39,12 +39,41 @@ const NDA_LLADDR: u16 = 2;
 /// Neighbour states with a usable link-layer address. `STALE` and friends
 /// count: once transmit bypasses the kernel, nothing re-confirms the entry,
 /// and the address in it is still the best one known.
-pub const NUD_USABLE: u16 = libc::NUD_REACHABLE
-    | libc::NUD_STALE
-    | libc::NUD_DELAY
-    | libc::NUD_PROBE
-    | libc::NUD_PERMANENT
-    | libc::NUD_NOARP;
+pub const NUD_USABLE: u16 = union(&[
+    libc::NUD_REACHABLE as u32,
+    libc::NUD_STALE as u32,
+    libc::NUD_DELAY as u32,
+    libc::NUD_PROBE as u32,
+    libc::NUD_PERMANENT as u32,
+    libc::NUD_NOARP as u32,
+]) as u16;
+
+/// Neighbour states the kernel holds as confirmed rather than remembered.
+const NUD_CONFIRMED: u16 = union(&[
+    libc::NUD_REACHABLE as u32,
+    libc::NUD_PERMANENT as u32,
+    libc::NUD_NOARP as u32,
+]) as u16;
+
+/// The union of flag bits. A function rather than `a | b | ...` at each flag
+/// set, so the one `|` is tested where it matters (overlapping bits), not
+/// at every set of disjoint flags, where `|` and `^` agree.
+pub(crate) const fn union(bits: &[u32]) -> u32 {
+    match bits {
+        [] => 0,
+        [first, rest @ ..] => *first | union(rest),
+    }
+}
+
+/// A libc return value: negative is a failure, with the reason in `errno`
+/// (read at once, before anything else can change it).
+pub(crate) fn cvt<T: Default + PartialOrd>(rc: T) -> io::Result<T> {
+    if rc < T::default() {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(rc)
+    }
+}
 
 /// The route the kernel would use to reach a destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +115,7 @@ impl Neighbour {
     /// Whether the kernel holds the entry as confirmed (`REACHABLE`,
     /// `PERMANENT`, `NOARP`) rather than only remembered.
     pub fn confirmed(&self) -> bool {
-        self.state & (libc::NUD_REACHABLE | libc::NUD_PERMANENT | libc::NUD_NOARP) != 0
+        self.state & NUD_CONFIRMED != 0
     }
 }
 
@@ -179,7 +208,7 @@ pub fn build_addr_dump_request(seq: u32) -> Vec<u8> {
     push_nlmsghdr(
         &mut b,
         libc::RTM_GETADDR,
-        (libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16,
+        union(&[libc::NLM_F_REQUEST as u32, libc::NLM_F_DUMP as u32]) as u16,
         seq,
     );
     b.push(libc::AF_UNSPEC as u8);
@@ -205,41 +234,41 @@ fn ne32(b: &[u8], at: usize) -> u32 {
 /// Split a `recv` buffer into netlink messages; stops at the first malformed
 /// header.
 fn messages(buf: &[u8]) -> impl Iterator<Item = NlMsg<'_>> {
-    let mut off = 0usize;
+    // Each step re-slices past the message it returns, so the walk always
+    // moves forward and ends with the buffer.
+    let mut rest = buf;
     std::iter::from_fn(move || {
-        let rest = buf.get(off..)?;
-        if rest.len() < NLMSG_HDRLEN {
+        let cur = rest;
+        if cur.len() < NLMSG_HDRLEN {
             return None;
         }
-        let len = ne32(rest, 0) as usize;
-        if len < NLMSG_HDRLEN || len > rest.len() {
+        let len = ne32(cur, 0) as usize;
+        if len < NLMSG_HDRLEN || len > cur.len() {
             return None;
         }
-        let msg = NlMsg {
-            ty: ne16(rest, 4),
-            seq: ne32(rest, 8),
-            payload: &rest[NLMSG_HDRLEN..len],
-        };
-        off += align4(len);
-        Some(msg)
+        rest = cur.get(align4(len)..).unwrap_or_default();
+        Some(NlMsg {
+            ty: ne16(cur, 4),
+            seq: ne32(cur, 8),
+            payload: &cur[NLMSG_HDRLEN..len],
+        })
     })
 }
 
 /// Route attributes (`rtattr`s) after a fixed header of `skip` bytes.
 fn attrs(payload: &[u8], skip: usize) -> impl Iterator<Item = (u16, &[u8])> {
-    let mut off = skip;
+    let mut rest = payload.get(skip..).unwrap_or_default();
     std::iter::from_fn(move || {
-        let rest = payload.get(off..)?;
-        if rest.len() < RTA_HDRLEN {
+        let cur = rest;
+        if cur.len() < RTA_HDRLEN {
             return None;
         }
-        let len = usize::from(ne16(rest, 0));
-        if len < RTA_HDRLEN || len > rest.len() {
+        let len = usize::from(ne16(cur, 0));
+        if len < RTA_HDRLEN || len > cur.len() {
             return None;
         }
-        let item = (ne16(rest, 2), &rest[RTA_HDRLEN..len]);
-        off += align4(len);
-        Some(item)
+        rest = cur.get(align4(len)..).unwrap_or_default();
+        Some((ne16(cur, 2), &cur[RTA_HDRLEN..len]))
     })
 }
 
@@ -391,10 +420,8 @@ pub fn parse_addr_dump(buf: &[u8], seq: u32, out: &mut Vec<IpAddr>) -> io::Resul
 /// The local address of an `ifaddrmsg` payload: `IFA_LOCAL` when present (on a
 /// point-to-point link `IFA_ADDRESS` is the peer), else `IFA_ADDRESS`.
 fn addr_from(payload: &[u8]) -> Option<IpAddr> {
-    if payload.len() < IFADDRMSG_LEN {
-        return None;
-    }
-    let family = payload[0];
+    // A payload shorter than the `ifaddrmsg` has no attributes, so no address.
+    let family = *payload.first()?;
     let (mut local, mut address) = (None, None);
     for (ty, data) in attrs(payload, IFADDRMSG_LEN) {
         match ty {
@@ -437,6 +464,21 @@ pub fn parse_events(buf: &[u8]) -> impl Iterator<Item = NlEvent> + '_ {
     })
 }
 
+/// The lookups the AF_XDP resolver thread makes: a trait so that thread's
+/// decisions can be tested without a kernel. [`RtNetlink`] is the real one.
+pub trait Lookup {
+    /// The route the kernel would use for `dst` (from `src`, when given).
+    fn route_get(&mut self, dst: IpAddr, src: Option<IpAddr>) -> io::Result<Route>;
+    /// The neighbour entry for `ip` on `ifindex`, if there is one.
+    fn neigh_get(&mut self, ifindex: u32, ip: IpAddr) -> io::Result<Option<Neighbour>>;
+    /// Every address on the host (in this network namespace).
+    fn addrs_get(&mut self) -> io::Result<Vec<IpAddr>>;
+    /// MAC, MTU and RX queue count of `ifindex`. Read over netlink rather
+    /// than sysfs, which shows the namespace sysfs was mounted in, not the
+    /// caller's.
+    fn link_get(&mut self, ifindex: u32) -> io::Result<LinkInfo>;
+}
+
 /// A `NETLINK_ROUTE` socket for route and neighbour lookups.
 pub struct RtNetlink {
     fd: RawFd,
@@ -444,21 +486,42 @@ pub struct RtNetlink {
     buf: Vec<u8>,
 }
 
+/// Read the pending notifications into `out` with `recv` (which fills its
+/// buffer and returns the length), until it would block. `Ok(true)` when
+/// notifications were lost (`ENOBUFS`).
+fn drain(
+    buf: &mut [u8],
+    out: &mut Vec<NlEvent>,
+    mut recv: impl FnMut(&mut [u8]) -> io::Result<usize>,
+) -> io::Result<bool> {
+    let mut lost = false;
+    // Bounded: a flood of notifications cannot hold the thread forever.
+    for _ in 0..1024 {
+        match recv(buf) {
+            Ok(n) => out.extend(parse_events(&buf[..n])),
+            Err(e) => match e.raw_os_error() {
+                Some(libc::EAGAIN) => return Ok(lost),
+                Some(libc::EINTR) => {}
+                Some(libc::ENOBUFS) => lost = true,
+                _ => return Err(e),
+            },
+        }
+    }
+    Ok(lost)
+}
+
 impl RtNetlink {
     /// Open the socket, with a 200 ms receive timeout so a lookup can never
     /// stall the data path for long.
     pub fn open() -> io::Result<Self> {
         // SAFETY: plain socket(2) call; the result is checked.
-        let fd = unsafe {
+        let fd = cvt(unsafe {
             libc::socket(
                 libc::AF_NETLINK,
-                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                union(&[libc::SOCK_RAW as u32, libc::SOCK_CLOEXEC as u32]) as i32,
                 libc::NETLINK_ROUTE,
             )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        })?;
         let this = Self {
             fd,
             seq: 0,
@@ -488,20 +551,15 @@ impl RtNetlink {
     fn send(&self, req: &[u8]) -> io::Result<()> {
         // SAFETY: `req` is a live slice of `req.len()` bytes; an unbound
         // netlink socket sends to the kernel.
-        let n = unsafe { libc::send(self.fd, req.as_ptr().cast(), req.len(), 0) };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        cvt(unsafe { libc::send(self.fd, req.as_ptr().cast(), req.len(), 0) })?;
         Ok(())
     }
 
     fn recv(&mut self) -> io::Result<usize> {
         // SAFETY: `buf` is a live, writable buffer of `buf.len()` bytes; the
         // kernel writes at most that many.
-        let n = unsafe { libc::recv(self.fd, self.buf.as_mut_ptr().cast(), self.buf.len(), 0) };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let n =
+            cvt(unsafe { libc::recv(self.fd, self.buf.as_mut_ptr().cast(), self.buf.len(), 0) })?;
         Ok(n as usize)
     }
 
@@ -510,77 +568,48 @@ impl RtNetlink {
         self.seq
     }
 
-    /// The route the kernel would use for `dst` (from `src`, when given).
-    pub fn route_get(&mut self, dst: IpAddr, src: Option<IpAddr>) -> io::Result<Route> {
-        let seq = self.next_seq();
-        self.send(&build_route_request(seq, dst, src))?;
-        // Replies to an earlier, timed-out request carry another sequence
-        // number and are skipped.
-        for _ in 0..8 {
+    /// Send `req`, then read replies into `parse` until it finds its answer
+    /// (`Ok(Some)`), for at most `tries` reads. Replies to an earlier,
+    /// timed-out request carry another sequence number and are skipped.
+    fn exchange<T>(
+        &mut self,
+        req: &[u8],
+        tries: usize,
+        missing: &str,
+        mut parse: impl FnMut(&[u8]) -> io::Result<Option<T>>,
+    ) -> io::Result<T> {
+        self.send(req)?;
+        for _ in 0..tries {
             let n = self.recv()?;
-            if let Some(r) = parse_route_reply(&self.buf[..n], seq)? {
+            if let Some(r) = parse(&self.buf[..n])? {
                 return Ok(r);
             }
         }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "no RTM_NEWROUTE reply",
-        ))
-    }
-
-    /// The neighbour entry for `ip` on `ifindex`, if there is one.
-    pub fn neigh_get(&mut self, ifindex: u32, ip: IpAddr) -> io::Result<Option<Neighbour>> {
-        let seq = self.next_seq();
-        self.send(&build_neigh_get_request(seq, ifindex, ip))?;
-        for _ in 0..8 {
-            let n = self.recv()?;
-            if let Some(found) = parse_neigh_reply(&self.buf[..n], seq, ifindex, ip)? {
-                return Ok(found);
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "no RTM_NEWNEIGH reply",
-        ))
-    }
-
-    /// Every address on the host (in this network namespace).
-    pub fn addrs_get(&mut self) -> io::Result<Vec<IpAddr>> {
-        let seq = self.next_seq();
-        self.send(&build_addr_dump_request(seq))?;
-        let mut out = Vec::new();
-        for _ in 0..4096 {
-            let n = self.recv()?;
-            if parse_addr_dump(&self.buf[..n], seq, &mut out)? {
-                return Ok(out);
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "address dump did not finish",
-        ))
+        Err(io::Error::new(io::ErrorKind::InvalidData, missing))
     }
 
     /// A non-blocking socket subscribed to link, address, route and
     /// neighbour change notifications (IPv4 and IPv6).
     pub fn open_monitor() -> io::Result<Self> {
         // SAFETY: plain socket(2) call; the result is checked.
-        let fd = unsafe {
+        let fd = cvt(unsafe {
             libc::socket(
                 libc::AF_NETLINK,
-                libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                union(&[
+                    libc::SOCK_RAW as u32,
+                    libc::SOCK_CLOEXEC as u32,
+                    libc::SOCK_NONBLOCK as u32,
+                ]) as i32,
                 libc::NETLINK_ROUTE,
             )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        })?;
         let this = Self {
             fd,
             seq: 0,
             buf: vec![0u8; 64 * 1024],
         };
-        let rcvbuf: libc::c_int = 1 << 20;
+        // 1 MiB.
+        let rcvbuf: libc::c_int = 1_048_576;
         // SAFETY: `fd` is the socket just opened; `rcvbuf` is a live c_int.
         // A failure only leaves the default buffer (more ENOBUFS resyncs).
         unsafe {
@@ -595,12 +624,14 @@ impl RtNetlink {
         // SAFETY: an all-zero sockaddr_nl is valid; the fields are set below.
         let mut sa: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
         sa.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-        sa.nl_groups = (libc::RTMGRP_LINK
-            | libc::RTMGRP_NEIGH
-            | libc::RTMGRP_IPV4_IFADDR
-            | libc::RTMGRP_IPV4_ROUTE
-            | libc::RTMGRP_IPV6_IFADDR
-            | libc::RTMGRP_IPV6_ROUTE) as u32;
+        sa.nl_groups = union(&[
+            libc::RTMGRP_LINK as u32,
+            libc::RTMGRP_NEIGH as u32,
+            libc::RTMGRP_IPV4_IFADDR as u32,
+            libc::RTMGRP_IPV4_ROUTE as u32,
+            libc::RTMGRP_IPV6_IFADDR as u32,
+            libc::RTMGRP_IPV6_ROUTE as u32,
+        ]);
         // SAFETY: `sa` is a live sockaddr_nl of the size passed.
         let rc = unsafe {
             libc::bind(
@@ -624,33 +655,50 @@ impl RtNetlink {
     /// when notifications were lost (`ENOBUFS`): the caller must re-read
     /// everything it tracks.
     pub fn drain_events(&mut self, out: &mut Vec<NlEvent>) -> io::Result<bool> {
-        let mut lost = false;
-        // Bounded: a flood of notifications cannot hold the thread forever.
-        for _ in 0..1024 {
+        let fd = self.fd;
+        drain(&mut self.buf, out, |buf| {
             // SAFETY: `buf` is a live, writable buffer of `buf.len()` bytes.
-            let n = unsafe {
-                libc::recv(
-                    self.fd,
-                    self.buf.as_mut_ptr().cast(),
-                    self.buf.len(),
-                    libc::MSG_DONTWAIT,
-                )
-            };
-            if n < 0 {
-                let e = io::Error::last_os_error();
-                match e.raw_os_error() {
-                    Some(libc::EAGAIN) => return Ok(lost),
-                    Some(libc::EINTR) => continue,
-                    Some(libc::ENOBUFS) => {
-                        lost = true;
-                        continue;
-                    }
-                    _ => return Err(e),
-                }
-            }
-            out.extend(parse_events(&self.buf[..n as usize]));
-        }
-        Ok(lost)
+            let n = cvt(unsafe {
+                libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT)
+            })?;
+            Ok(n as usize)
+        })
+    }
+}
+
+impl Lookup for RtNetlink {
+    fn route_get(&mut self, dst: IpAddr, src: Option<IpAddr>) -> io::Result<Route> {
+        let seq = self.next_seq();
+        let req = build_route_request(seq, dst, src);
+        self.exchange(&req, 8, "no RTM_NEWROUTE reply", |b| {
+            parse_route_reply(b, seq)
+        })
+    }
+
+    fn neigh_get(&mut self, ifindex: u32, ip: IpAddr) -> io::Result<Option<Neighbour>> {
+        let seq = self.next_seq();
+        let req = build_neigh_get_request(seq, ifindex, ip);
+        self.exchange(&req, 8, "no RTM_NEWNEIGH reply", |b| {
+            parse_neigh_reply(b, seq, ifindex, ip)
+        })
+    }
+
+    fn addrs_get(&mut self) -> io::Result<Vec<IpAddr>> {
+        let seq = self.next_seq();
+        let req = build_addr_dump_request(seq);
+        let mut out = Vec::new();
+        self.exchange(&req, 4096, "address dump did not finish", |b| {
+            Ok(parse_addr_dump(b, seq, &mut out)?.then_some(()))
+        })?;
+        Ok(out)
+    }
+
+    fn link_get(&mut self, ifindex: u32) -> io::Result<LinkInfo> {
+        let seq = self.next_seq();
+        let req = build_link_request(seq, ifindex);
+        self.exchange(&req, 8, "no RTM_NEWLINK reply", |b| {
+            parse_link_reply(b, seq)
+        })
     }
 }
 
@@ -731,25 +779,6 @@ pub fn parse_link_reply(buf: &[u8], seq: u32) -> io::Result<Option<LinkInfo>> {
     Ok(None)
 }
 
-impl RtNetlink {
-    /// MAC, MTU and RX queue count of `ifindex`. Read over netlink rather than
-    /// sysfs, which shows the namespace sysfs was mounted in, not the caller's.
-    pub fn link_get(&mut self, ifindex: u32) -> io::Result<LinkInfo> {
-        let seq = self.next_seq();
-        self.send(&build_link_request(seq, ifindex))?;
-        for _ in 0..8 {
-            let n = self.recv()?;
-            if let Some(l) = parse_link_reply(&self.buf[..n], seq)? {
-                return Ok(l);
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "no RTM_NEWLINK reply",
-        ))
-    }
-}
-
 /// The index of interface `ifname`.
 pub fn if_index(ifname: &str) -> io::Result<u32> {
     let c = std::ffi::CString::new(ifname)
@@ -807,21 +836,23 @@ pub fn rx_queues_in_use(ifname: &str) -> io::Result<Option<u32>> {
         *dst = b as libc::c_char;
     }
     ifr.ifr_ifru.ifru_data = std::ptr::addr_of_mut!(ch).cast::<libc::c_char>();
-    // SAFETY: plain socket(2); checked below.
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    // SAFETY: plain socket(2); checked.
+    let fd = cvt(unsafe {
+        libc::socket(
+            libc::AF_INET,
+            union(&[libc::SOCK_DGRAM as u32, libc::SOCK_CLOEXEC as u32]) as i32,
+            0,
+        )
+    })?;
     // SAFETY: `fd` is the socket just opened; `ifr` names the interface and
     // points `ifru_data` at `ch`, a live `ethtool_channels` the kernel fills
     // in. Both outlive the call.
-    let rc = unsafe { libc::ioctl(fd, libc::SIOCETHTOOL, &raw mut ifr) };
-    let err = io::Error::last_os_error();
+    let rc = cvt(unsafe { libc::ioctl(fd, libc::SIOCETHTOOL, &raw mut ifr) });
     // SAFETY: `fd` was opened above and is closed once.
     unsafe {
         libc::close(fd);
     }
-    if rc < 0 {
+    if let Err(err) = rc {
         return match err.raw_os_error() {
             Some(libc::EOPNOTSUPP) => Ok(None),
             _ => Err(io::Error::new(
@@ -830,11 +861,17 @@ pub fn rx_queues_in_use(ifname: &str) -> io::Result<Option<u32>> {
             )),
         };
     }
-    let n = ch.rx_count.saturating_add(ch.combined_count);
-    Ok((n > 0).then_some(n))
+    Ok(channels_in_use(&ch))
 }
 
-/// [`RtNetlink::link_get`] for `ifname`, on a one-off socket.
+/// RX queues in use per a filled-in `ethtool_channels`: RX-only plus
+/// combined channels, `None` when the driver reports none.
+fn channels_in_use(ch: &EthtoolChannels) -> Option<u32> {
+    let n = ch.rx_count.saturating_add(ch.combined_count);
+    (n > 0).then_some(n)
+}
+
+/// [`Lookup::link_get`] for `ifname`, on a one-off socket.
 pub fn link_info(ifname: &str) -> io::Result<LinkInfo> {
     let idx = if_index(ifname)?;
     RtNetlink::open()?
@@ -1196,5 +1233,649 @@ mod tests {
         // lo reports no channels.
         assert!(rx_queues_in_use("lo").unwrap().is_none_or(|n| n >= 1));
         assert!(rx_queues_in_use("no/such").is_err());
+    }
+
+    fn os_err(code: i32) -> io::Error {
+        io::Error::from_raw_os_error(code)
+    }
+
+    fn err_payload(code: i32) -> Vec<u8> {
+        let mut p = code.to_ne_bytes().to_vec();
+        p.extend_from_slice(&[0u8; 16]);
+        p
+    }
+
+    #[test]
+    fn flag_union_and_libc_results() {
+        assert_eq!(union(&[]), 0);
+        assert_eq!(union(&[1, 2, 4]), 7);
+        // Overlapping bits: `|` keeps them, `^` and `&` would not.
+        assert_eq!(union(&[3, 1]), 3);
+        assert_eq!(union(&[6, 3]), 7);
+        assert_eq!(NUD_USABLE, 0xde);
+        assert_eq!(NUD_CONFIRMED, 0xc2);
+
+        assert!(cvt(-1i32).is_err());
+        assert_eq!(cvt(0i32).unwrap(), 0);
+        assert_eq!(cvt(5isize).unwrap(), 5);
+    }
+
+    #[test]
+    fn confirmed_neighbour_states() {
+        let mut n = Neighbour {
+            mac: [0; 6],
+            state: 0,
+        };
+        for s in [libc::NUD_REACHABLE, libc::NUD_PERMANENT, libc::NUD_NOARP] {
+            n.state = s;
+            assert!(n.confirmed() && n.usable(), "state {s:#x}");
+        }
+        for s in [libc::NUD_STALE, libc::NUD_DELAY, libc::NUD_PROBE] {
+            n.state = s;
+            assert!(!n.confirmed() && n.usable(), "state {s:#x}");
+        }
+        n.state = libc::NUD_FAILED;
+        assert!(!n.confirmed());
+    }
+
+    #[test]
+    fn requests_are_exact_bytes() {
+        let mut want = Vec::new();
+        want.extend_from_slice(&24u32.to_ne_bytes());
+        want.extend_from_slice(&libc::RTM_GETADDR.to_ne_bytes());
+        want.extend_from_slice(&((libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16).to_ne_bytes());
+        want.extend_from_slice(&6u32.to_ne_bytes());
+        want.extend_from_slice(&0u32.to_ne_bytes());
+        want.extend_from_slice(&[libc::AF_UNSPEC as u8, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(build_addr_dump_request(6), want);
+
+        let mut want = Vec::new();
+        want.extend_from_slice(&44u32.to_ne_bytes());
+        want.extend_from_slice(&libc::RTM_GETROUTE.to_ne_bytes());
+        want.extend_from_slice(&(libc::NLM_F_REQUEST as u16).to_ne_bytes());
+        want.extend_from_slice(&9u32.to_ne_bytes());
+        want.extend_from_slice(&0u32.to_ne_bytes());
+        want.extend_from_slice(&[libc::AF_INET as u8, 32, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        want.extend_from_slice(&8u16.to_ne_bytes());
+        want.extend_from_slice(&RTA_DST.to_ne_bytes());
+        want.extend_from_slice(&[192, 0, 2, 7]);
+        want.extend_from_slice(&8u16.to_ne_bytes());
+        want.extend_from_slice(&RTA_SRC.to_ne_bytes());
+        want.extend_from_slice(&[10, 0, 0, 1]);
+        assert_eq!(
+            build_route_request(
+                9,
+                "192.0.2.7".parse().unwrap(),
+                Some("10.0.0.1".parse().unwrap())
+            ),
+            want
+        );
+    }
+
+    #[test]
+    fn message_walk_handles_bare_headers_padding_and_bad_lengths() {
+        // A header with no payload is a whole message.
+        let done = nlmsg(libc::NLMSG_DONE as u16, 6, &[]);
+        assert_eq!(done.len(), NLMSG_HDRLEN);
+        assert!(parse_addr_dump(&done, 6, &mut Vec::new()).unwrap());
+
+        // An unaligned message is followed by padding, then the next one.
+        let mut buf = nlmsg(libc::RTM_NEWADDR, 1, &[7]);
+        assert_eq!(buf.len(), 20);
+        buf.extend(nlmsg(libc::RTM_NEWROUTE, 2, &[1, 2, 3, 4]));
+        let m: Vec<_> = messages(&buf).map(|m| (m.ty, m.seq, m.payload)).collect();
+        assert_eq!(
+            m,
+            vec![
+                (libc::RTM_NEWADDR, 1, &[7u8][..]),
+                (libc::RTM_NEWROUTE, 2, &[1u8, 2, 3, 4][..])
+            ]
+        );
+        // The last message may end without its padding.
+        assert_eq!(messages(&buf[..17]).count(), 1);
+
+        // A length shorter than the header ends the walk.
+        let mut short = nlmsg(libc::RTM_NEWROUTE, 1, &[0; 8]);
+        short[0..4].copy_from_slice(&8u32.to_ne_bytes());
+        assert_eq!(messages(&short).count(), 0);
+        assert_eq!(messages(&short[..12]).count(), 0);
+    }
+
+    #[test]
+    fn attribute_walk_handles_empty_short_and_overlong_attributes() {
+        let mut p = Vec::new();
+        push_attr(&mut p, 3, &[1, 2]);
+        push_attr(&mut p, 9, &[]);
+        let a: Vec<_> = attrs(&p, 0).collect();
+        assert_eq!(a, vec![(3, &[1u8, 2][..]), (9, &[][..])]);
+        // A length below the attribute header, or past the buffer, ends it.
+        let mut bad = 2u16.to_ne_bytes().to_vec();
+        bad.extend_from_slice(&[1, 0, 0, 0]);
+        assert_eq!(attrs(&bad, 0).count(), 0);
+        let mut long = 64u16.to_ne_bytes().to_vec();
+        long.extend_from_slice(&[1, 0, 0, 0]);
+        assert_eq!(attrs(&long, 0).count(), 0);
+        assert_eq!(attrs(&[0u8; 4], 8).count(), 0);
+    }
+
+    #[test]
+    fn netlink_error_payloads() {
+        assert!(nl_error(&0i32.to_ne_bytes()).is_ok());
+        assert_eq!(
+            nl_error(&(-libc::ENOENT).to_ne_bytes())
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENOENT)
+        );
+        assert_eq!(
+            nl_error(&[0, 0]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn route_reply_edges() {
+        let v4 = libc::AF_INET as u8;
+        // Another message type for the same request is not a route.
+        let p = route_payload(v4, &[(RTA_OIF, 3u32.to_ne_bytes().to_vec())]);
+        assert_eq!(
+            parse_route_reply(&nlmsg(libc::RTM_NEWLINK, 1, &p), 1).unwrap(),
+            None
+        );
+        // A bare rtmsg is a route with nothing known; a shorter one is not.
+        let r = parse_route_reply(&nlmsg(libc::RTM_NEWROUTE, 1, &p[..RTMSG_LEN]), 1).unwrap();
+        assert_eq!(
+            r,
+            Some(Route {
+                oif: 0,
+                gateway: None,
+                prefsrc: None,
+                mtu: None
+            })
+        );
+        assert_eq!(
+            parse_route_reply(&nlmsg(libc::RTM_NEWROUTE, 1, &p[..4]), 1).unwrap(),
+            None
+        );
+        // An ACK for the request is skipped, the route after it read.
+        let mut buf = nlmsg(libc::NLMSG_ERROR as u16, 1, &err_payload(0));
+        buf.extend(nlmsg(libc::RTM_NEWROUTE, 1, &p));
+        assert_eq!(parse_route_reply(&buf, 1).unwrap().unwrap().oif, 3);
+        // A malformed interface index is ignored.
+        let p = route_payload(v4, &[(RTA_OIF, vec![3, 0])]);
+        let r = parse_route_reply(&nlmsg(libc::RTM_NEWROUTE, 1, &p), 1).unwrap();
+        assert_eq!(r.unwrap().oif, 0);
+
+        let mtu_of = |metrics: &[(u16, Vec<u8>)]| {
+            let mut m = Vec::new();
+            for (ty, d) in metrics {
+                push_attr(&mut m, *ty, d);
+            }
+            let p = route_payload(v4, &[(RTA_METRICS, m)]);
+            parse_route_reply(&nlmsg(libc::RTM_NEWROUTE, 1, &p), 1)
+                .unwrap()
+                .unwrap()
+                .mtu
+        };
+        // Another metric after the MTU leaves it alone.
+        assert_eq!(
+            mtu_of(&[
+                (RTAX_MTU, 1300u32.to_ne_bytes().to_vec()),
+                (1, 7u32.to_ne_bytes().to_vec())
+            ]),
+            Some(1300)
+        );
+        assert_eq!(mtu_of(&[(RTAX_MTU, 0u32.to_ne_bytes().to_vec())]), None);
+        assert_eq!(mtu_of(&[(RTAX_MTU, vec![5, 5])]), None);
+        assert_eq!(mtu_of(&[(RTAX_MTU, 1u32.to_ne_bytes().to_vec())]), Some(1));
+    }
+
+    #[test]
+    fn neighbour_reply_edges() {
+        let ip: IpAddr = "10.0.0.2".parse().unwrap();
+        let v4 = libc::AF_INET as u8;
+        assert_eq!(neigh_from(&[0u8; NDMSG_LEN]), Some((0, None, None)));
+        assert_eq!(neigh_from(&[0u8; 8]), None);
+        assert_eq!(neigh_from(&[0u8; NDMSG_LEN - 1]), None);
+
+        // A link-layer address that is not Ethernet's is no MAC.
+        let p = neigh_payload(v4, 3, libc::NUD_REACHABLE, &[10, 0, 0, 2], &[1; 8]);
+        assert_eq!(
+            parse_neigh_reply(&nlmsg(libc::RTM_NEWNEIGH, 1, &p), 1, 3, ip).unwrap(),
+            Some(None)
+        );
+        // Only RTM_NEWNEIGH answers.
+        let p = neigh_payload(v4, 3, libc::NUD_REACHABLE, &[10, 0, 0, 2], &[1; 6]);
+        assert_eq!(
+            parse_neigh_reply(&nlmsg(libc::RTM_DELNEIGH, 1, &p), 1, 3, ip).unwrap(),
+            None
+        );
+        // Another address on the right interface is not the entry.
+        assert_eq!(
+            parse_neigh_reply(
+                &nlmsg(libc::RTM_NEWNEIGH, 1, &p),
+                1,
+                3,
+                "10.0.0.9".parse().unwrap()
+            )
+            .unwrap(),
+            None
+        );
+        // An ACK is skipped; errors other than ENOENT are errors.
+        let mut buf = nlmsg(libc::NLMSG_ERROR as u16, 1, &err_payload(0));
+        buf.extend(nlmsg(libc::RTM_NEWNEIGH, 1, &p));
+        assert_eq!(
+            parse_neigh_reply(&buf, 1, 3, ip).unwrap(),
+            Some(Some(Neighbour {
+                mac: [1; 6],
+                state: libc::NUD_REACHABLE
+            }))
+        );
+        let einval = nlmsg(libc::NLMSG_ERROR as u16, 1, &err_payload(-libc::EINVAL));
+        assert_eq!(
+            parse_neigh_reply(&einval, 1, 3, ip)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EINVAL)
+        );
+    }
+
+    #[test]
+    fn address_dump_edges() {
+        let mut v4 = vec![libc::AF_INET as u8, 24, 0, 0];
+        v4.extend_from_slice(&2u32.to_ne_bytes());
+        push_attr(&mut v4, IFA_ADDRESS, &[10, 0, 0, 1]);
+        let mut out = Vec::new();
+        // A removal in the same buffer is not an address.
+        assert!(!parse_addr_dump(&nlmsg(libc::RTM_DELADDR, 6, &v4), 6, &mut out).unwrap());
+        assert!(out.is_empty());
+        // An error ends the dump with the error; an ACK ends it.
+        let err = nlmsg(libc::NLMSG_ERROR as u16, 6, &err_payload(-libc::EPERM));
+        assert_eq!(
+            parse_addr_dump(&err, 6, &mut out)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EPERM)
+        );
+        let ack = nlmsg(libc::NLMSG_ERROR as u16, 6, &err_payload(0));
+        assert!(parse_addr_dump(&ack, 6, &mut out).unwrap());
+        // No room for the ifaddrmsg: no address.
+        assert_eq!(addr_from(&[]), None);
+        assert_eq!(addr_from(&v4[..4]), None);
+        assert_eq!(addr_from(&v4[..IFADDRMSG_LEN]), None);
+        assert_eq!(addr_from(&v4), Some(IpAddr::from([10, 0, 0, 1])));
+    }
+
+    #[test]
+    fn link_reply_edges() {
+        let mut p = vec![0u8; IFINFOMSG_LEN];
+        push_attr(&mut p, IFLA_ADDRESS, &[2, 0, 0, 0, 0, 0xa]);
+        push_attr(&mut p, IFLA_MTU, &1500u32.to_ne_bytes());
+        // Another message type for the same request is not the link.
+        assert_eq!(
+            parse_link_reply(&nlmsg(libc::RTM_NEWROUTE, 3, &p), 3).unwrap(),
+            None
+        );
+        // An ACK first is skipped. No IFLA_NUM_RX_QUEUES: one queue.
+        let mut buf = nlmsg(libc::NLMSG_ERROR as u16, 3, &err_payload(0));
+        buf.extend(nlmsg(libc::RTM_NEWLINK, 3, &p));
+        assert_eq!(
+            parse_link_reply(&buf, 3).unwrap(),
+            Some(LinkInfo {
+                mac: [2, 0, 0, 0, 0, 0xa],
+                mtu: 1500,
+                rx_queues: 1
+            })
+        );
+        // A bare ifinfomsg has no address; a shorter one is no link.
+        let bare = parse_link_reply(&nlmsg(libc::RTM_NEWLINK, 3, &p[..IFINFOMSG_LEN]), 3);
+        assert_eq!(bare.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            parse_link_reply(&nlmsg(libc::RTM_NEWLINK, 3, &p[..4]), 3).unwrap(),
+            None
+        );
+
+        let parse = |attrs: &[(u16, &[u8])]| {
+            let mut p = vec![0u8; IFINFOMSG_LEN];
+            for (ty, d) in attrs {
+                push_attr(&mut p, *ty, d);
+            }
+            parse_link_reply(&nlmsg(libc::RTM_NEWLINK, 3, &p), 3)
+        };
+        let mac: &[u8] = &[2, 0, 0, 0, 0, 0xa];
+        let mtu = 1500u32.to_ne_bytes();
+        // A 4-byte link address (an IP tunnel) is not Ethernet.
+        let e = parse(&[(IFLA_ADDRESS, &[1, 2, 3, 4]), (IFLA_MTU, &mtu)]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        let e = parse(&[(IFLA_ADDRESS, mac), (IFLA_MTU, &[1, 2])]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        let l = parse(&[
+            (IFLA_ADDRESS, mac),
+            (IFLA_MTU, &mtu),
+            (IFLA_NUM_RX_QUEUES, &[4, 0]),
+        ]);
+        assert_eq!(l.unwrap().unwrap().rx_queues, 1);
+        let l = parse(&[
+            (IFLA_ADDRESS, mac),
+            (IFLA_MTU, &mtu),
+            (IFLA_NUM_RX_QUEUES, &0u32.to_ne_bytes()),
+        ]);
+        assert_eq!(l.unwrap().unwrap().rx_queues, 1);
+    }
+
+    #[test]
+    fn short_link_notifications_are_skipped() {
+        let mut buf = nlmsg(libc::RTM_DELLINK, 0, &[0u8; 4]);
+        let mut link = vec![0u8; IFINFOMSG_LEN];
+        link[4..8].copy_from_slice(&5u32.to_ne_bytes());
+        buf.extend(nlmsg(libc::RTM_DELLINK, 0, &link));
+        buf.extend(nlmsg(libc::RTM_NEWADDR, 0, &[]));
+        buf.extend(nlmsg(libc::RTM_DELROUTE, 0, &[]));
+        buf.extend(nlmsg(libc::RTM_GETLINK, 0, &link));
+        let ev: Vec<_> = parse_events(&buf).collect();
+        assert_eq!(
+            ev,
+            vec![NlEvent::Link { ifindex: 5 }, NlEvent::Addr, NlEvent::Route]
+        );
+    }
+
+    /// A `recv` that plays back `script`, then would block.
+    fn scripted(script: Vec<io::Result<Vec<u8>>>) -> impl FnMut(&mut [u8]) -> io::Result<usize> {
+        let mut it = script.into_iter();
+        move |buf| match it.next() {
+            Some(Ok(d)) => {
+                buf[..d.len()].copy_from_slice(&d);
+                Ok(d.len())
+            }
+            Some(Err(e)) => Err(e),
+            None => Err(os_err(libc::EAGAIN)),
+        }
+    }
+
+    #[test]
+    fn draining_retries_interrupts_and_reports_lost_notifications() {
+        let mut link = vec![0u8; IFINFOMSG_LEN];
+        link[4..8].copy_from_slice(&5u32.to_ne_bytes());
+        let mut buf = vec![0u8; 256];
+        let mut out = Vec::new();
+        let lost = drain(
+            &mut buf,
+            &mut out,
+            scripted(vec![
+                Ok(nlmsg(libc::RTM_NEWLINK, 0, &link)),
+                Err(os_err(libc::EINTR)),
+                Ok(nlmsg(libc::RTM_NEWROUTE, 0, &[])),
+            ]),
+        );
+        assert!(!lost.unwrap());
+        assert_eq!(out, vec![NlEvent::Link { ifindex: 5 }, NlEvent::Route]);
+
+        out.clear();
+        let lost = drain(
+            &mut buf,
+            &mut out,
+            scripted(vec![
+                Err(os_err(libc::ENOBUFS)),
+                Ok(nlmsg(libc::RTM_NEWADDR, 0, &[])),
+            ]),
+        );
+        assert!(lost.unwrap());
+        assert_eq!(out, vec![NlEvent::Addr]);
+
+        let e = drain(&mut buf, &mut out, scripted(vec![Err(os_err(libc::EBADF))]));
+        assert_eq!(e.unwrap_err().raw_os_error(), Some(libc::EBADF));
+
+        // A socket that never runs dry is read a bounded number of times.
+        let mut reads = 0;
+        let lost = drain(&mut buf, &mut out, |_| {
+            reads += 1;
+            if reads == 1 {
+                Err(os_err(libc::ENOBUFS))
+            } else {
+                Ok(0)
+            }
+        });
+        assert!(lost.unwrap());
+        assert_eq!(reads, 1024);
+    }
+
+    /// An [`RtNetlink`] over one end of a datagram socket pair; the other end
+    /// plays the kernel. Replies written to it are what the lookups read, and
+    /// the requests they send arrive on it. Reads time out after 200 ms, as
+    /// on the real socket.
+    fn fake_kernel() -> (RtNetlink, std::os::fd::OwnedFd) {
+        use std::os::fd::FromRawFd;
+        let mut sv = [0; 2];
+        // SAFETY: socketpair(2) writes two fds into a live array of two.
+        cvt(unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                0,
+                sv.as_mut_ptr(),
+            )
+        })
+        .unwrap();
+        let tv = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 200_000,
+        };
+        // SAFETY: `sv[0]` is the socket just made; `tv` is a live timeval.
+        let rc = unsafe {
+            libc::setsockopt(
+                sv[0],
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                std::ptr::addr_of!(tv).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0);
+        let nl = RtNetlink {
+            fd: sv[0],
+            seq: 0,
+            buf: vec![0u8; 32 * 1024],
+        };
+        // SAFETY: `sv[1]` is a fresh fd owned by nothing else.
+        (nl, unsafe { std::os::fd::OwnedFd::from_raw_fd(sv[1]) })
+    }
+
+    fn reply(kernel: &std::os::fd::OwnedFd, msg: &[u8]) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `msg` is a live slice of the length passed.
+        let n = unsafe { libc::send(kernel.as_raw_fd(), msg.as_ptr().cast(), msg.len(), 0) };
+        assert_eq!(n, msg.len() as isize);
+    }
+
+    /// The next request the lookups sent, if any.
+    fn request(kernel: &std::os::fd::OwnedFd) -> Option<Vec<u8>> {
+        use std::os::fd::AsRawFd;
+        let mut b = vec![0u8; 4096];
+        // SAFETY: `b` is a live, writable buffer of the length passed.
+        let n = unsafe {
+            libc::recv(
+                kernel.as_raw_fd(),
+                b.as_mut_ptr().cast(),
+                b.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        let n = usize::try_from(n).ok()?;
+        b.truncate(n);
+        Some(b)
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "makes syscalls")]
+    fn lookups_send_one_request_and_skip_stale_replies() {
+        let (mut nl, kernel) = fake_kernel();
+        let ip: IpAddr = "10.51.1.1".parse().unwrap();
+        let p = neigh_payload(
+            libc::AF_INET as u8,
+            3,
+            libc::NUD_REACHABLE,
+            &[10, 51, 1, 1],
+            &[2, 0, 0, 0, 0, 7],
+        );
+        // A reply to an earlier request (sequence 0), then this one's (1).
+        reply(&kernel, &nlmsg(libc::RTM_NEWNEIGH, 0, &p));
+        reply(&kernel, &nlmsg(libc::RTM_NEWNEIGH, 1, &p));
+        assert_eq!(
+            nl.neigh_get(3, ip).unwrap(),
+            Some(Neighbour {
+                mac: [2, 0, 0, 0, 0, 7],
+                state: libc::NUD_REACHABLE
+            })
+        );
+        assert_eq!(request(&kernel).unwrap(), build_neigh_get_request(1, 3, ip));
+        assert_eq!(request(&kernel), None);
+
+        let dst: IpAddr = "192.0.2.9".parse().unwrap();
+        let rp = route_payload(
+            libc::AF_INET as u8,
+            &[
+                (RTA_OIF, 3u32.to_ne_bytes().to_vec()),
+                (RTA_GATEWAY, vec![10, 51, 1, 1]),
+            ],
+        );
+        reply(&kernel, &nlmsg(libc::RTM_NEWROUTE, 2, &rp));
+        let r = nl.route_get(dst, None).unwrap();
+        assert_eq!((r.oif, r.gateway), (3, Some(ip)));
+        assert_eq!(request(&kernel).unwrap(), build_route_request(2, dst, None));
+
+        let mut lp = vec![0u8; IFINFOMSG_LEN];
+        push_attr(&mut lp, IFLA_ADDRESS, &[2, 0, 0, 0, 0, 1]);
+        push_attr(&mut lp, IFLA_MTU, &1500u32.to_ne_bytes());
+        reply(&kernel, &nlmsg(libc::RTM_NEWLINK, 3, &lp));
+        assert_eq!(nl.link_get(3).unwrap().mtu, 1500);
+        assert_eq!(request(&kernel).unwrap(), build_link_request(3, 3));
+
+        // An address dump spans several reads, up to NLMSG_DONE.
+        let addr = |a: [u8; 4]| {
+            let mut v = vec![libc::AF_INET as u8, 24, 0, 0];
+            v.extend_from_slice(&2u32.to_ne_bytes());
+            push_attr(&mut v, IFA_LOCAL, &a);
+            nlmsg(libc::RTM_NEWADDR, 4, &v)
+        };
+        reply(&kernel, &addr([10, 0, 0, 1]));
+        reply(&kernel, &addr([10, 0, 0, 2]));
+        reply(&kernel, &nlmsg(libc::NLMSG_DONE as u16, 4, &[0; 4]));
+        assert_eq!(
+            nl.addrs_get().unwrap(),
+            vec![IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 2])]
+        );
+        assert_eq!(request(&kernel).unwrap(), build_addr_dump_request(4));
+
+        // Only stale replies: the lookup gives up after eight reads.
+        for _ in 0..8 {
+            reply(&kernel, &nlmsg(libc::RTM_NEWROUTE, 1, &rp));
+        }
+        let e = nl.route_get(dst, None).unwrap_err();
+        assert_eq!(e.to_string(), "no RTM_NEWROUTE reply");
+        // And no reply at all is the read's timeout.
+        assert!(nl.neigh_get(3, ip).is_err());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "makes syscalls")]
+    fn sequence_numbers_count_up_and_wrap() {
+        let (mut nl, _kernel) = fake_kernel();
+        assert_eq!(nl.next_seq(), 1);
+        assert_eq!(nl.next_seq(), 2);
+        nl.seq = u32::MAX;
+        assert_eq!(nl.next_seq(), 0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "makes syscalls")]
+    fn drain_events_reads_the_socket_until_it_is_empty() {
+        let (mut nl, kernel) = fake_kernel();
+        let mut link = vec![0u8; IFINFOMSG_LEN];
+        link[4..8].copy_from_slice(&5u32.to_ne_bytes());
+        reply(&kernel, &nlmsg(libc::RTM_NEWLINK, 0, &link));
+        reply(&kernel, &nlmsg(libc::RTM_NEWROUTE, 0, &[]));
+        let mut out = Vec::new();
+        assert!(!nl.drain_events(&mut out).unwrap());
+        assert_eq!(out, vec![NlEvent::Link { ifindex: 5 }, NlEvent::Route]);
+        // Not a socket: the read's error comes back.
+        // SAFETY: plain eventfd(2); checked.
+        let efd = cvt(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) }).unwrap();
+        let mut not_sock = RtNetlink {
+            fd: efd,
+            seq: 0,
+            buf: vec![0u8; 64],
+        };
+        assert_eq!(
+            not_sock.drain_events(&mut out).unwrap_err().raw_os_error(),
+            Some(libc::ENOTSOCK)
+        );
+    }
+
+    fn inode(fd: RawFd) -> Option<u64> {
+        // SAFETY: an all-zero `stat` is a valid value to be overwritten.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `st` is a live, writable stat; a closed fd only fails.
+        let rc = unsafe { libc::fstat(fd, &raw mut st) };
+        (rc == 0).then_some(st.st_ino)
+    }
+
+    fn sockopt(fd: RawFd, opt: libc::c_int) -> libc::c_int {
+        let mut v: libc::c_int = -1;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `v` and `len` are live and sized as passed.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt,
+                std::ptr::addr_of_mut!(v).cast(),
+                &raw mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt {opt}");
+        v
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "opens netlink sockets")]
+    fn sockets_are_route_netlink_and_closed_on_drop() {
+        for nl in [
+            RtNetlink::open().unwrap(),
+            RtNetlink::open_monitor().unwrap(),
+        ] {
+            assert_eq!(sockopt(nl.fd(), libc::SO_DOMAIN), libc::AF_NETLINK);
+            assert_eq!(sockopt(nl.fd(), libc::SO_PROTOCOL), libc::NETLINK_ROUTE);
+            let fd = nl.fd();
+            let ino = inode(fd).unwrap();
+            drop(nl);
+            // Closed: the fd is gone, or already another file.
+            assert_ne!(inode(fd), Some(ino));
+        }
+        let mon = RtNetlink::open_monitor().unwrap();
+        // SAFETY: F_GETFL on a live fd.
+        let fl = unsafe { libc::fcntl(mon.fd(), libc::F_GETFL) };
+        assert_ne!(fl & libc::O_NONBLOCK, 0, "the monitor socket never blocks");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "makes syscalls")]
+    fn interface_name_checks() {
+        assert!(if_index("yip-no-such0").is_err());
+        assert!(if_index("a\0b").is_err());
+        for bad in ["", "a\0b", "0123456789abcdef"] {
+            let e = rx_queues_in_use(bad).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+        assert!(rx_queues_in_use("yip-no-such0").is_err());
+        let ch = |rx_count, combined_count| EthtoolChannels {
+            rx_count,
+            combined_count,
+            ..Default::default()
+        };
+        assert_eq!(channels_in_use(&ch(0, 0)), None);
+        assert_eq!(channels_in_use(&ch(1, 0)), Some(1));
+        assert_eq!(channels_in_use(&ch(0, 4)), Some(4));
+        assert_eq!(channels_in_use(&ch(2, 3)), Some(5));
+        assert_eq!(channels_in_use(&ch(u32::MAX, 3)), Some(u32::MAX));
     }
 }

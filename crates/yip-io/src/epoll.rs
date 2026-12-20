@@ -393,4 +393,35 @@ mod tests {
             libc::close(tx);
         }
     }
+
+    #[test]
+    fn remove_counts_down_and_never_below_zero() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let epoll = Epoll::create().expect("create epoll");
+        let mut fds = [0; 2];
+        // SAFETY: `fds` is a valid 2-element array passed to pipe(2).
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+        }
+        let (rx, tx) = (fds[0], fds[1]);
+        epoll.add(rx, 7).expect("add");
+        assert_eq!(epoll.registered.load(Relaxed), 1);
+        epoll.remove(rx).expect("remove");
+        assert_eq!(epoll.registered.load(Relaxed), 0);
+        // Registered but not counted (a racing add/remove pair): the
+        // count stays at zero instead of wrapping.
+        epoll.add(rx, 7).expect("add again");
+        epoll.registered.store(0, Relaxed);
+        epoll.remove(rx).expect("remove again");
+        assert_eq!(epoll.registered.load(Relaxed), 0);
+        // A failed remove leaves the count alone.
+        epoll.registered.store(3, Relaxed);
+        assert!(epoll.remove(rx).is_err(), "rx is no longer registered");
+        assert_eq!(epoll.registered.load(Relaxed), 3);
+        // SAFETY: `rx` and `tx` are pipe fds created above.
+        unsafe {
+            libc::close(rx);
+            libc::close(tx);
+        }
+    }
 }

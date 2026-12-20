@@ -46,6 +46,14 @@ pub(crate) struct MappedRegion {
     len: usize,
 }
 
+/// Ring and UMEM mappings are read and written by both sides. The flags
+/// share no bits, so `+` is `|` here (written as `+` because `|` and `^`
+/// would be indistinguishable to mutation testing).
+const RING_PROT: libc::c_int = libc::PROT_READ + libc::PROT_WRITE;
+/// Shared with the kernel, and faulted in up front so the data path never
+/// takes a page fault on a ring. Disjoint bits, as above.
+const RING_MAP_FLAGS: libc::c_int = libc::MAP_SHARED + libc::MAP_POPULATE;
+
 impl MappedRegion {
     /// Map `len` bytes of `fd` at page offset `pgoff` (one of the
     /// `XDP_PGOFF_*` / `XDP_UMEM_PGOFF_*` constants).
@@ -58,8 +66,8 @@ impl MappedRegion {
             libc::mmap(
                 std::ptr::null_mut(),
                 len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED | libc::MAP_POPULATE,
+                RING_PROT,
+                RING_MAP_FLAGS,
                 fd,
                 pgoff,
             )
@@ -461,8 +469,15 @@ pub(crate) mod tests {
         assert_eq!(got, want);
     }
 
+    /// How long either side of the concurrent test may go without progress
+    /// before it fails (instead of spinning forever on a broken ring).
+    fn stall_limit() -> std::time::Duration {
+        std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 10 })
+    }
+
     #[test]
     fn concurrent_producer_and_consumer_hand_over_every_entry() {
+        use std::time::Instant;
         // A real thread stands in for the kernel, so Miri's data-race
         // detector checks the acquire/release pairing.
         let fake = std::sync::Arc::new(FakeRing::<u64>::new(16, 0, 0));
@@ -471,8 +486,18 @@ pub(crate) mod tests {
             let fake = std::sync::Arc::clone(&fake);
             std::thread::spawn(move || {
                 let mut seen = 0u64;
+                let mut progress = Instant::now();
                 while seen < total {
-                    for v in fake.kernel_consume(8) {
+                    let got = fake.kernel_consume(8);
+                    if got.is_empty() {
+                        assert!(
+                            progress.elapsed() < stall_limit(),
+                            "consumer stalled at {seen} of {total}"
+                        );
+                    } else {
+                        progress = Instant::now();
+                    }
+                    for v in got {
                         assert_eq!(v, seen);
                         seen += 1;
                     }
@@ -482,12 +507,194 @@ pub(crate) mod tests {
         };
         let mut ring = fake.prod_ring();
         let mut next = 0u64;
+        let mut progress = Instant::now();
         while next < total {
             let batch: Vec<u64> = (next..(next + 5).min(total)).collect();
-            next += ring.push_batch(&batch) as u64;
+            let n = ring.push_batch(&batch) as u64;
+            if n == 0 {
+                assert!(
+                    !consumer.is_finished(),
+                    "consumer exited with {next} of {total} produced"
+                );
+                assert!(
+                    progress.elapsed() < stall_limit(),
+                    "producer stalled at {next} of {total}"
+                );
+            } else {
+                progress = Instant::now();
+            }
+            next += n;
             std::thread::yield_now();
         }
         consumer.join().unwrap();
+        assert_eq!(ring.outstanding(), 0);
+    }
+
+    #[test]
+    fn index_math_covers_full_empty_and_wrapped_rings() {
+        for start in [0u32, 5, u32::MAX - 3, u32::MAX] {
+            for used in 0..=8u32 {
+                let prod = start.wrapping_add(used);
+                assert_eq!(prod_free(8, prod, start), 8 - used, "{start} {used}");
+                assert_eq!(cons_avail(prod, start), used, "{start} {used}");
+            }
+        }
+        assert_eq!(prod_free(1, 0, 0), 1);
+        assert_eq!(prod_free(1, 1, 0), 0);
+        assert_eq!(prod_free(4096, 0, u32::MAX - 99), 4096 - 100);
+        assert_eq!(cons_avail(0, u32::MAX), 1);
+        assert_eq!(cons_avail(u32::MAX, 0), u32::MAX);
+        // `slot` is the low bits of the free-running index.
+        assert_eq!(slot(0, 7), 0);
+        assert_eq!(slot(5, 7), 5);
+        assert_eq!(slot(13, 7), 5);
+        assert_eq!(slot(2, 3), 2);
+        assert_eq!(slot(0x1234_5678, 0xff), 0x78);
+        assert_eq!(slot(u32::MAX, 0xff), 0xff);
+        assert_eq!(slot(u32::MAX - 1, 3), 2);
+        assert_eq!(slot(9, 0), 0);
+        for idx in 0..64u32 {
+            assert_eq!(slot(idx, 15), (idx % 16) as usize);
+        }
+    }
+
+    /// The raw descriptor array of a fake ring, slot by slot.
+    fn raw_slots<T: Copy>(fake: &FakeRing<T>) -> Vec<T> {
+        (0..fake.size as usize)
+            // SAFETY: in bounds of `descs`; no ring is writing concurrently.
+            .map(|s| unsafe { fake.descs_ptr.add(s).read() })
+            .collect()
+    }
+
+    #[test]
+    fn push_batch_fills_partially_and_lands_on_masked_slots() {
+        // Indices start two below the wrap, so a batch of 4 lands on slots
+        // 2, 3, 0, 1.
+        let fake = FakeRing::<u64>::new(4, u32::MAX - 1, 0);
+        let mut ring = fake.prod_ring();
+        assert_eq!(ring.push_batch(&[10, 11, 12, 13, 14, 15]), 4);
+        assert_eq!(raw_slots(&fake), vec![12, 13, 10, 11]);
+        assert_eq!(fake.idx[0].load(Ordering::Relaxed), 2);
+        assert_eq!(ring.outstanding(), 4);
+        assert_eq!(ring.push_batch(&[16]), 0);
+        assert_eq!(ring.push_batch(&[]), 0);
+        assert_eq!(fake.kernel_consume(3), vec![10, 11, 12]);
+        assert_eq!(ring.push_batch(&[20, 21, 22, 23]), 3);
+        assert_eq!(raw_slots(&fake), vec![22, 13, 20, 21]);
+        assert_eq!(fake.kernel_consume(8), vec![13, 20, 21, 22]);
+    }
+
+    #[test]
+    fn pop_batch_fills_partially_and_reads_masked_slots() {
+        let fake = FakeRing::<u64>::new(4, u32::MAX - 1, 0);
+        let mut ring = fake.cons_ring();
+        assert_eq!(fake.kernel_produce(&[1, 2, 3]), 3);
+        assert_eq!(raw_slots(&fake), vec![3, 0, 1, 2]);
+        let mut out = [0u64; 8];
+        assert_eq!(ring.pop_batch(&mut out), 3);
+        assert_eq!(&out[..3], &[1, 2, 3]);
+        assert_eq!(fake.idx[1].load(Ordering::Relaxed), 1);
+        assert_eq!(fake.kernel_produce(&[4, 5, 6, 7, 8]), 4);
+        assert_eq!(ring.pop_batch(&mut out[..0]), 0);
+        assert_eq!(ring.pop_batch(&mut out[..2]), 2);
+        assert_eq!(&out[..2], &[4, 5]);
+        assert_eq!(ring.pop_batch(&mut out), 2);
+        assert_eq!(&out[..2], &[6, 7]);
+        assert!(!ring.has_entries());
+    }
+
+    #[test]
+    fn producer_rereads_the_consumer_index_only_when_short() {
+        let fake = FakeRing::<u64>::new(4, 0, 0);
+        let mut ring = fake.prod_ring();
+        assert_eq!(ring.push_batch(&[1, 2]), 2);
+        assert_eq!(fake.kernel_consume(2), vec![1, 2]);
+        // The cached view has exactly the 2 wanted: no re-read.
+        assert_eq!(ring.free(2), 2);
+        assert_eq!(ring.cached_cons, 0);
+        // Wanting 3 re-reads and sees the kernel's progress.
+        assert_eq!(ring.free(3), 4);
+        assert_eq!(ring.cached_cons, 2);
+    }
+
+    #[test]
+    fn consumer_rereads_the_producer_index_only_when_short() {
+        let fake = FakeRing::<u64>::new(8, 0, 0);
+        let mut ring = fake.cons_ring();
+        fake.kernel_produce(&[1, 2]);
+        let mut out = [0u64; 8];
+        assert_eq!(ring.pop_batch(&mut out[..1]), 1);
+        assert_eq!(ring.cached_prod, 2);
+        fake.kernel_produce(&[3, 4, 5]);
+        // The cached view has exactly the 1 wanted: no re-read.
+        assert_eq!(ring.pop_batch(&mut out[..1]), 1);
+        assert_eq!(out[0], 2);
+        assert_eq!(ring.cached_prod, 2);
+        // Wanting more re-reads.
+        assert_eq!(ring.pop_batch(&mut out), 3);
+        assert_eq!(&out[..3], &[3, 4, 5]);
+        assert_eq!(ring.cached_prod, 5);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot mmap a file descriptor")]
+    fn mapped_region_is_shared_read_write_and_unmapped_on_drop() {
+        const NAME: &std::ffi::CStr = c"yip-af-xdp-ring-mapped-region-test";
+        let in_maps = || {
+            std::fs::read_to_string("/proc/self/maps")
+                .unwrap()
+                .contains(NAME.to_str().unwrap())
+        };
+        // The permission column of our mapping's line: read, write, shared.
+        let perms = || {
+            std::fs::read_to_string("/proc/self/maps")
+                .unwrap()
+                .lines()
+                .find(|l| l.contains(NAME.to_str().unwrap()))
+                .and_then(|l| l.split_whitespace().nth(1).map(str::to_owned))
+        };
+        // SAFETY: a valid NUL-terminated name; the fd is ours and closed below.
+        let fd = unsafe { libc::memfd_create(NAME.as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0, "memfd_create: {}", io::Error::last_os_error());
+        let len = 2 * 4096;
+        // SAFETY: `fd` is the memfd just created.
+        assert_eq!(unsafe { libc::ftruncate(fd, len as libc::off_t) }, 0);
+
+        let region = MappedRegion::map(fd, len, 0).expect("map a memfd");
+        assert!(in_maps());
+        assert_eq!(perms().as_deref(), Some("rw-s"));
+        let base = region.at::<u8>(0);
+        assert!(!base.is_null());
+        let p = region.at::<u32>(4096 + 8);
+        assert_eq!(p as usize - base as usize, 4096 + 8);
+
+        // Written through the mapping, read back through the fd: the mapping
+        // is writable and shared.
+        // SAFETY: in bounds of the 8 KiB mapping and 4-byte aligned.
+        unsafe { p.write(0xdead_beef) };
+        let mut b = [0u8; 4];
+        // SAFETY: `b` is 4 writable bytes; `fd` is open.
+        let r = unsafe { libc::pread(fd, b.as_mut_ptr().cast(), 4, 4096 + 8) };
+        assert_eq!(r, 4);
+        assert_eq!(u32::from_ne_bytes(b), 0xdead_beef);
+        // Written through the fd, read through the mapping: readable.
+        let w = 0x0102_0304u32.to_ne_bytes();
+        // SAFETY: `w` is 4 readable bytes; `fd` is open.
+        let r = unsafe { libc::pwrite(fd, w.as_ptr().cast(), 4, 16) };
+        assert_eq!(r, 4);
+        // SAFETY: in bounds and aligned, as above.
+        assert_eq!(unsafe { region.at::<u32>(16).read() }, 0x0102_0304);
+
+        drop(region);
+        assert!(!in_maps(), "the region is unmapped on drop");
+        // SAFETY: closing the memfd we own.
+        unsafe { libc::close(fd) };
+
+        // A failed mmap is an error, not a mapping of MAP_FAILED.
+        let err = MappedRegion::map(-1, len, 0)
+            .err()
+            .expect("mmap of fd -1 fails");
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
     }
 
     #[test]
