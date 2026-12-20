@@ -2170,6 +2170,13 @@ impl PeerManager {
         self.metrics.record_tx(bytes, 1);
     }
 
+    /// The data plane's clock as of the latest tick: milliseconds since the
+    /// event loop started, the clock epochs and rekey rounds are stamped
+    /// with. Control commands run inside a tick, so this is current to them.
+    pub fn clock_ms(&self) -> u64 {
+        self.last_tick_ms
+    }
+
     /// Handle an inbound control command directly on PeerManager.
     pub fn handle_control_cmd(
         &mut self,
