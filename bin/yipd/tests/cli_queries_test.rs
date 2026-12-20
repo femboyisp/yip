@@ -207,7 +207,7 @@ fn peer(n: u8, state: &str) -> yipd::peer_manager::PeerStats {
         transport: "udp".into(),
         rtt_ms: Some(12),
         fec_ratio_pct: 25,
-        cert_status: "CA Valid".into(),
+        cert_status: "CA valid".into(),
         allowed_ips: vec![],
     }
 }
@@ -762,7 +762,7 @@ fn status() {
             stdout: "\x1b[1;32m●\x1b[0m \x1b[1myipd\x1b[0m v9.9.9\n\
              \x20 Device:     \x1b[1myip0\x1b[0m\n\
              \x20 Mesh IPv6:  \x1b[36mfd00::1\x1b[0m\n\
-             \x20 CA Gating:  \x1b[32mEnforced (Root Ed25519) — Zero-Trust Admission\x1b[0m\n\
+             \x20 CA Gating:  \x1b[33munknown (daemon did not report it)\x1b[0m\n\
              \x20 Uptime:     5s\n\
              \x20 Peers:      0 configured\n",
             stderr: "",
@@ -847,10 +847,10 @@ fn peers() {
         requests: &[r#"{"cmd":"list_peers"}"#],
         success: true,
         stdout: "\x1b[1;4mPEER                                    ENDPOINT               RTT      STATE         TRANSPORT        CERT       TX / RX                  FEC PARITY FEC RECOVERED\x1b[0m\n\
-         fd00::1 (pal)                           192.0.2.1:51820        12 ms    \x1b[32mestablished\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   2.0 KiB / 3.00 MiB       25%        1 pkts      \n\
+         fd00::1 (pal)                           192.0.2.1:51820        12 ms    \x1b[32mestablished\x1b[0m   udp              \x1b[32mCA valid\x1b[0m   2.0 KiB / 3.00 MiB       25%        1 pkts      \n\
          \x20 allowed_ips: 10.0.0.0/24, 10.1.0.0/24\n\
-         fd00::2                                 none                   --       \x1b[33mhandshaking\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   4.0 KiB / 3.00 MiB       25%        2 pkts      \n\
-         fd00::3                                 192.0.2.3:51820        12 ms    \x1b[90midle\x1b[0m          udp              \x1b[32mCA Valid\x1b[0m   6.0 KiB / 3.00 MiB       25%        3 pkts      \n",
+         fd00::2                                 none                   --       \x1b[33mhandshaking\x1b[0m   udp              \x1b[32mCA valid\x1b[0m   4.0 KiB / 3.00 MiB       25%        2 pkts      \n\
+         fd00::3                                 192.0.2.3:51820        12 ms    \x1b[90midle\x1b[0m          udp              \x1b[32mCA valid\x1b[0m   6.0 KiB / 3.00 MiB       25%        3 pkts      \n",
         stderr: "",
     });
     check(
@@ -2652,27 +2652,27 @@ const YIPCTL_HELP: &str = "Usage: yipctl <COMMAND> [OPTIONS]\n\
     \x20 -h, --help     Print help\n";
 
 const TOP_FRAMES: &str = "\x1b[?25l\x1b[2J\x1b[H\x1b[1;36myipctl top\x1b[0m — \x1b[1myipd\x1b[0m v9.9.9 (Uptime: 1h 2m 5s)\n\
-    Device: \x1b[1myip0\x1b[0m  Node: \x1b[36mfd00::1\x1b[0m  Peers: \x1b[1;32m3\x1b[0m  CA: \x1b[32mEnforced (Zero-Trust)\x1b[0m  Total Healed: \x1b[1;32m6 pkts\x1b[0m\n\
+    Device: \x1b[1myip0\x1b[0m  Node: \x1b[36mfd00::1\x1b[0m  Peers: \x1b[1;32m3\x1b[0m  Total Healed: \x1b[1;32m6 pkts\x1b[0m\n\
     Throughput:  \x1b[34mTX:\x1b[0m [\x1b[34m░░░░░░░░░░░░░░░░░░░░\x1b[0m]      0 bps (Total: 12.0 KiB)\n\
     \x20            \x1b[35mRX:\x1b[0m [\x1b[35m░░░░░░░░░░░░░░░░░░░░\x1b[0m]      0 bps (Total: 9.00 MiB)\n\
     ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
     \x1b[1;4mPEER                                    ENDPOINT               RTT      STATE         TRANSPORT        CERT       TX / RX                  FEC PARITY FEC RECOVERED\x1b[0m\n\
-    fd00::1                                 192.0.2.1:51820        12 ms    \x1b[32mestablished\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   2.0 KiB / 3.00 MiB       25%        1 pkts      \n\
-    fd00::2                                 none                   --       \x1b[33mhandshaking\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   4.0 KiB / 3.00 MiB       25%        2 pkts      \n\
-    fd00::3                                 192.0.2.3:51820        12 ms    \x1b[90midle\x1b[0m          udp              \x1b[32mCA Valid\x1b[0m   6.0 KiB / 3.00 MiB       25%        3 pkts      \n\
+    fd00::1                                 192.0.2.1:51820        12 ms    \x1b[32mestablished\x1b[0m   udp              \x1b[32mCA valid\x1b[0m   2.0 KiB / 3.00 MiB       25%        1 pkts      \n\
+    fd00::2                                 none                   --       \x1b[33mhandshaking\x1b[0m   udp              \x1b[32mCA valid\x1b[0m   4.0 KiB / 3.00 MiB       25%        2 pkts      \n\
+    fd00::3                                 192.0.2.3:51820        12 ms    \x1b[90midle\x1b[0m          udp              \x1b[32mCA valid\x1b[0m   6.0 KiB / 3.00 MiB       25%        3 pkts      \n\
     ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
-    \x1b[1m[● MESH HEALTHY]\x1b[0m  Zero TCP Retransmissions  |  Reed-Solomon FEC: \x1b[1;32mActive (100% loss concealment)\x1b[0m\n\
+    1/3 peers established  |  Reed-Solomon FEC: \x1b[1;32m6 packets repaired\x1b[0m\n\
     \x1b[2J\x1b[H\x1b[1;36myipctl top\x1b[0m — \x1b[1myipd\x1b[0m v9.9.9 (Uptime: 1h 2m 5s)\n\
-    Device: \x1b[1myip0\x1b[0m  Node: \x1b[36mfd00::1\x1b[0m  Peers: \x1b[1;32m3\x1b[0m  CA: \x1b[32mEnforced (Zero-Trust)\x1b[0m  Total Healed: \x1b[1;32m6 pkts\x1b[0m\n\
+    Device: \x1b[1myip0\x1b[0m  Node: \x1b[36mfd00::1\x1b[0m  Peers: \x1b[1;32m3\x1b[0m  Total Healed: \x1b[1;32m6 pkts\x1b[0m\n\
     Throughput:  \x1b[34mTX:\x1b[0m [\x1b[34m░░░░░░░░░░░░░░░░░░░░\x1b[0m]      0 bps (Total: 12.0 KiB)\n\
     \x20            \x1b[35mRX:\x1b[0m [\x1b[35m░░░░░░░░░░░░░░░░░░░░\x1b[0m]      0 bps (Total: 9.00 MiB)\n\
     ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
     \x1b[1;4mPEER                                    ENDPOINT               RTT      STATE         TRANSPORT        CERT       TX / RX                  FEC PARITY FEC RECOVERED\x1b[0m\n\
-    fd00::1                                 192.0.2.1:51820        12 ms    \x1b[32mestablished\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   2.0 KiB / 3.00 MiB       25%        1 pkts      \n\
-    fd00::2                                 none                   --       \x1b[33mhandshaking\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   4.0 KiB / 3.00 MiB       25%        2 pkts      \n\
-    fd00::3                                 192.0.2.3:51820        12 ms    \x1b[90midle\x1b[0m          udp              \x1b[32mCA Valid\x1b[0m   6.0 KiB / 3.00 MiB       25%        3 pkts      \n\
+    fd00::1                                 192.0.2.1:51820        12 ms    \x1b[32mestablished\x1b[0m   udp              \x1b[32mCA valid\x1b[0m   2.0 KiB / 3.00 MiB       25%        1 pkts      \n\
+    fd00::2                                 none                   --       \x1b[33mhandshaking\x1b[0m   udp              \x1b[32mCA valid\x1b[0m   4.0 KiB / 3.00 MiB       25%        2 pkts      \n\
+    fd00::3                                 192.0.2.3:51820        12 ms    \x1b[90midle\x1b[0m          udp              \x1b[32mCA valid\x1b[0m   6.0 KiB / 3.00 MiB       25%        3 pkts      \n\
     ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
-    \x1b[1m[● MESH HEALTHY]\x1b[0m  Zero TCP Retransmissions  |  Reed-Solomon FEC: \x1b[1;32mActive (100% loss concealment)\x1b[0m\n";
+    1/3 peers established  |  Reed-Solomon FEC: \x1b[1;32m6 packets repaired\x1b[0m\n";
 
 const TOP_NONE: &str = "\x1b[?25l\x1b[2J\x1b[H\x1b[1;31mError connecting to yipd control socket:\x1b[0m failed to connect to yipd control socket at /nonexistent/yipd-cli-q.sock: No such file or directory (os error 2)\n\
     Retrying in 50ms... (press Ctrl+C to exit)\n";

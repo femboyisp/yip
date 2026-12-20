@@ -95,10 +95,13 @@ jobs:
 
       - name: spin up ephemeral aws instances
         if: steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode == 'aws'
+        env:
+          REGION_A: ${{ steps.check-secrets.outputs.region_a }}
+          REGION_B: ${{ steps.check-secrets.outputs.region_b }}
         run: |
           bash crates/yip-bench/wan/aws-up.sh \
-            --region-a "${{ steps.check-secrets.outputs.region_a }}" \
-            --region-b "${{ steps.check-secrets.outputs.region_b }}" \
+            --region-a "$REGION_A" \
+            --region-b "$REGION_B" \
             --ssh-user root
 
       - name: configure static wan hosts
@@ -151,30 +154,33 @@ jobs:
         if: always() && steps.check-secrets.outputs.skip != 'true'
         run: bash crates/yip-bench/wan/aws-down.sh || true
 
-      - name: commit results to repository
-        if: steps.check-secrets.outputs.skip != 'true'
+      # Results always land through a pull request: never push to main.
+      # Only a run of main proposes results: a run of another branch would put
+      # that branch's unreviewed changes into the results PR. Its results are
+      # still uploaded as artifacts below.
+      - name: open results pull request
+        if: steps.check-secrets.outputs.skip != 'true' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           python3 crates/yip-bench/generate-graphs.py
           git add crates/yip-bench/RESULTS.md crates/yip-bench/wan/results/ assets/bench-*.svg README.md
-          if ! git diff --staged --quiet; then
-            git commit -m "bench(wan): record automated WAN benchmark results [skip ci]"
-            echo "Pushing benchmark results to main..."
-            if ! git push origin main 2>/dev/null; then
-              echo "::warning::Direct push to main was blocked by branch protection rules. Creating results PR instead."
-              BRANCH="automated/wan-bench-$(date +%Y%m%d-%H%M%S)"
-              git checkout -b "$BRANCH"
-              git push origin "$BRANCH"
-              gh pr create \
-                --title "bench(wan): record automated WAN benchmark results" \
-                --body "Automated real-world WAN benchmark run results across multi-region testing." \
-                --base main \
-                --head "$BRANCH" || true
-            fi
+          if git diff --staged --quiet; then
+            echo "No result changes to propose."
+            exit 0
           fi
+          BRANCH="automated/wan-bench-$(date -u +%Y%m%d-%H%M%S)"
+          git checkout -b "$BRANCH"
+          git commit -m "bench(wan): record automated WAN benchmark results"
+          git push origin "$BRANCH"
+          gh pr create \
+            --title "bench(wan): record automated WAN benchmark results" \
+            --body "Automated WAN benchmark results from ${RUN_URL}. Review before merging. A PR opened with the workflow token does not start other workflows: push to the branch or close and reopen to run CI." \
+            --base main \
+            --head "$BRANCH"
 
       - name: upload wan benchmark artifacts
         if: always() && steps.check-secrets.outputs.skip != 'true'
