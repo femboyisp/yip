@@ -237,6 +237,16 @@ impl Membership {
         self.directory.get(&nid)
     }
 
+    /// The ML-KEM encapsulation key to handshake with `pubkey`: from its
+    /// directory record's certificate, else from the CA-signed root set
+    /// (#513). A member's first handshake is to a root it has no record of
+    /// yet, so without the root set's key it could not start one.
+    pub fn pq_key_for(&self, pubkey: &[u8; 32]) -> Option<&[u8]> {
+        self.record_for(pubkey)
+            .and_then(|rec| rec.cert.pq_encaps_key())
+            .or_else(|| self.roots.pq_key(pubkey))
+    }
+
     /// Returns this node's record-signing private key.
     pub fn own_sign_priv(&self) -> &[u8; 32] {
         &self.sign_priv
@@ -605,6 +615,7 @@ mod tests {
 
     fn empty_roots() -> RootSet {
         RootSet {
+            pq_keys: Default::default(),
             roots: vec![],
             version: 0,
             ca_sig: [0u8; 64],
@@ -631,6 +642,45 @@ mod tests {
             own_ep,
         );
         (m, own_nid)
+    }
+
+    #[test]
+    fn a_roots_pq_key_comes_from_the_signed_root_set() {
+        // #513: before any gossip, the only source of a root's ML-KEM key is
+        // the root set; without it the bootstrap handshake cannot start.
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let ca_pub = ca.verifying_key().to_bytes();
+        let own_sign_key = SigningKey::from_bytes(&[3u8; 32]);
+        let own_cert = make_cert(
+            &ca,
+            [2u8; 32],
+            own_sign_key.verifying_key().to_bytes(),
+            net,
+            0,
+            1_000_000,
+        );
+        let mut pq = std::collections::BTreeMap::new();
+        pq.insert([9u8; 32], vec![5u8; 1184]);
+        let mut roots = RootSet {
+            roots: vec![([9u8; 32], "10.0.0.9:4433".parse().unwrap())],
+            version: 1,
+            ca_sig: [0u8; 64],
+            pq_keys: pq,
+        };
+        roots.ca_sig = ca
+            .sign(&yip_membership::cert::rootset_signing_body(&roots))
+            .to_bytes();
+        let m = Membership::new(
+            vec![ca_pub],
+            net,
+            own_cert,
+            own_sign_key.to_bytes(),
+            roots,
+            vec![],
+        );
+        assert_eq!(m.pq_key_for(&[9u8; 32]), Some(&[5u8; 1184][..]));
+        assert_eq!(m.pq_key_for(&[8u8; 32]), None, "not a root, no record");
     }
 
     // (a) ingest a valid record → resolve(node_addr(pubkey)) returns its endpoints.
@@ -950,6 +1000,7 @@ mod tests {
 
         let root_pubkey = [200u8; 32];
         let roots = RootSet {
+            pq_keys: Default::default(),
             roots: vec![(root_pubkey, "10.0.0.99:51820".parse().unwrap())],
             version: 0,
             ca_sig: [0u8; 64],
@@ -1155,6 +1206,7 @@ mod tests {
         let net = [7u8; 16];
         let ca_pub = ca.verifying_key().to_bytes();
         let roots = RootSet {
+            pq_keys: Default::default(),
             roots: vec![(ca_pub, "10.0.0.99:51820".parse().unwrap())],
             version: 0,
             ca_sig: [0u8; 64],
@@ -1212,6 +1264,7 @@ mod tests {
         let ca_pub = ca.verifying_key().to_bytes();
         let other_root = [99u8; 32];
         let roots = RootSet {
+            pq_keys: Default::default(),
             roots: vec![(other_root, "198.51.100.1:9000".parse().unwrap())],
             version: 0,
             ca_sig: [0u8; 64],
