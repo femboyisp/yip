@@ -364,6 +364,22 @@ const fn default_ping_timeout_ms() -> u64 {
     2000
 }
 
+/// The adaptive FEC controller's state, summed over established peers (#522).
+///
+/// The counters belong to each peer's current session epoch, so they restart
+/// at a rekey.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FecAdaptiveStatus {
+    /// Source symbols sent (one per packet for full-size packets).
+    pub source_symbols_tx: u64,
+    /// Repair symbols sent alongside them: FEC's extra wire traffic.
+    pub repair_symbols_tx: u64,
+    /// The highest raw (pre-FEC) loss estimate of any peer's Bulk class, in %.
+    pub bulk_raw_loss_pct: f32,
+    /// Whether any peer's Bulk class is sending copies of every packet up front.
+    pub bulk_proactive: bool,
+}
+
 /// Outbound control command responses returned to clients.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
@@ -448,6 +464,10 @@ pub enum ControlResponse {
         recovered_symbols_rx: u64,
         unrecoverable_burst_drops: u64,
         loss_recovery_rate_pct: f32,
+        /// What the adaptive controller is doing now; absent from daemons
+        /// before 0.3.0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        adaptive: Option<FecAdaptiveStatus>,
     },
     DaitaStatus {
         ok: bool,

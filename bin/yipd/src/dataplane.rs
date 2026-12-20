@@ -1153,6 +1153,22 @@ impl DataPlane {
         self.transport.fec_unrecoverable_count()
     }
 
+    /// The adaptive FEC controller's state for this session (#522).
+    pub fn fec_adaptive_status(&self) -> yip_proto::control::FecAdaptiveStatus {
+        yip_proto::control::FecAdaptiveStatus {
+            source_symbols_tx: self.transport.source_symbols_planned(),
+            repair_symbols_tx: self.transport.repair_symbols_planned(),
+            bulk_raw_loss_pct: (self.transport.bulk_raw_loss() * 100.0) as f32,
+            bulk_proactive: self.transport.bulk_proactive(),
+        }
+    }
+
+    /// The FEC transport, for tests that need to put it in a given state.
+    #[cfg(test)]
+    pub(crate) fn transport_mut(&mut self) -> &mut Transport {
+        &mut self.transport
+    }
+
     /// Reconfigure shard start object id and stride increment for multi-core scaling.
     pub fn set_shard(&mut self, shard_id: usize, num_shards: usize) {
         if num_shards > 1 {
@@ -1893,6 +1909,7 @@ impl DataPlane {
         let codec = &self.codec;
         let conn_tag = self.conn_tag;
         let peer_addr = self.peer_addr;
+        let start = out.len();
         pool.drain_completed(|dg| {
             frame_symbols_with_class_into(
                 transport,
@@ -1913,6 +1930,7 @@ impl DataPlane {
                 out,
             );
         });
+        crate::wire_glue::defer_repeats(out, start);
     }
 
     /// End of a TUN burst: wait for the outbound crypto pool to finish what was
@@ -2594,6 +2612,7 @@ impl DataPlane {
                     }
                 }
 
+                crate::wire_glue::defer_repeats(&mut self.retx_scratch, 0);
                 if self.retx_scratch.is_empty() {
                     Outcome::None
                 } else {
@@ -3758,6 +3777,31 @@ mod tests {
     /// feedback-jitter tests (3b Task 5) pass `true`.
     fn dataplane_pair(mode: TunnelMode, obf_on: bool) -> (DataPlane, DataPlane) {
         test_dataplane_pair(mode, obf_on)
+    }
+
+    /// #522: the adaptive status reports this session's transport: its planned
+    /// symbol counters, the Bulk raw loss in percent, and the proactive switch.
+    #[test]
+    fn fec_adaptive_status_reports_the_transport() {
+        let (mut a, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.transport.set_fec_repair_ratio(0.5);
+        for i in 0..4u8 {
+            let _ = a.on_tun_packet(&[i; 1400], u64::from(i));
+        }
+        let s = a.fec_adaptive_status();
+        assert!(s.source_symbols_tx > 0);
+        assert!(s.repair_symbols_tx > 0);
+        assert_eq!(s.source_symbols_tx, a.transport.source_symbols_planned());
+        assert_eq!(s.repair_symbols_tx, a.transport.repair_symbols_planned());
+        // The fresh 1% raw-loss prior, as a percentage.
+        assert!(
+            (s.bulk_raw_loss_pct - 1.0).abs() < 1e-4,
+            "{}",
+            s.bulk_raw_loss_pct
+        );
+        assert!(!s.bulk_proactive);
+        a.transport.set_proactive(true);
+        assert!(a.fec_adaptive_status().bulk_proactive);
     }
 
     /// Full round-trip: A encodes a TUN packet, B decodes it via `on_udp_datagram`,
