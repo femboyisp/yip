@@ -2051,6 +2051,7 @@ mod tests {
             fate: 0,
             dst,
             bytes: vec![crate::handshake::PacketType::Data as u8, 0],
+            df_clear: false,
         }
     }
 

@@ -230,6 +230,7 @@ fn process_outbound(batch: &mut Batch, work: &mut PipelineBatchWork) {
                     fate: item.object_id,
                     dst: item.dst,
                     bytes,
+                    df_clear: false,
                 });
                 continue;
             }
@@ -270,6 +271,7 @@ fn process_outbound(batch: &mut Batch, work: &mut PipelineBatchWork) {
                     fate: sym.object_id,
                     dst: item.dst,
                     bytes,
+                    df_clear: false,
                 });
             }
         }

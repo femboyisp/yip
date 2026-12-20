@@ -102,11 +102,11 @@ impl PeerManager {
                     dgs_init.push(wrapped);
                 }
             } else {
-                yip_io::local_mtu::df_clear_briefly(target);
                 dgs_init.push(EgressDatagram {
                     fate: 0,
                     dst: target,
                     bytes: pkt,
+                    df_clear: true,
                 });
             }
         }
@@ -144,6 +144,7 @@ impl PeerManager {
                     fate: 0,
                     dst: target,
                     bytes: self.build_junk(),
+                    df_clear: false,
                 });
             }
             dgs.extend(dgs_init);
@@ -453,11 +454,11 @@ impl PeerManager {
                 self.peers[idx].relay = false;
 
                 self.egress.clear();
-                yip_io::local_mtu::df_clear_briefly(src);
                 self.egress.push(EgressDatagram {
                     fate: 0,
                     dst: src,
                     bytes: resp_pkt,
+                    df_clear: true,
                 });
                 let pending = std::mem::take(&mut self.peers[idx].pending_tun);
                 for inner in &pending {

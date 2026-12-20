@@ -25,12 +25,11 @@ impl PeerManager {
     /// `RelaySend`'s own fate is `relay_wrap`'s, moot for the inner one).
     fn push_rekey_egress(&mut self, idx: usize, dg: EgressDatagram, via_relay: bool) {
         if via_relay {
-            if let Some(d) = self.relay_wrap(idx, dg.bytes) {
+            if let Some(mut d) = self.relay_wrap(idx, dg.bytes) {
+                d.df_clear = dg.df_clear;
                 self.egress.push(d);
             }
         } else {
-            // Handshake flights go with DF clear (#538).
-            yip_io::local_mtu::df_clear_briefly(dg.dst);
             self.egress.push(dg);
         }
     }
@@ -183,11 +182,11 @@ impl PeerManager {
                         self.tick_egress.push(d);
                     }
                 } else {
-                    yip_io::local_mtu::df_clear_briefly(target);
                     self.tick_egress.push(EgressDatagram {
                         fate: 0,
                         dst: target,
                         bytes: p,
+                        df_clear: true,
                     });
                 }
             }
@@ -239,11 +238,11 @@ impl PeerManager {
                     self.tick_egress.push(d);
                 }
             } else {
-                yip_io::local_mtu::df_clear_briefly(target);
                 self.tick_egress.push(EgressDatagram {
                     fate: 0,
                     dst: target,
                     bytes: p,
+                    df_clear: true,
                 });
             }
         }
@@ -383,11 +382,11 @@ impl PeerManager {
                     self.tick_egress.push(d);
                 }
             } else {
-                yip_io::local_mtu::df_clear_briefly(target_ep);
                 self.tick_egress.push(EgressDatagram {
                     fate: 0,
                     dst: target_ep,
                     bytes: p,
+                    df_clear: true,
                 });
             }
         }
@@ -514,6 +513,7 @@ impl PeerManager {
                             fate: 0,
                             dst: peer_addr,
                             bytes: resp,
+                            df_clear: true,
                         },
                         via_relay,
                     );
@@ -539,6 +539,7 @@ impl PeerManager {
                     fate: 0,
                     dst: peer_addr,
                     bytes: cached,
+                    df_clear: true,
                 },
                 via_relay,
             );
@@ -597,6 +598,7 @@ impl PeerManager {
                 fate: 0,
                 dst: peer_addr,
                 bytes: resp_pkt,
+                df_clear: true,
             },
             via_relay,
         );
@@ -1524,6 +1526,7 @@ mod tests {
             fate: 0,
             dst: ep_b,
             bytes: init_pkt,
+            df_clear: false,
         }];
         pm_a.obf_egress(&mut dgs);
         let wrapped_init = dgs[0].bytes.clone();

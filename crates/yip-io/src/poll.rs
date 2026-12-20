@@ -141,6 +141,13 @@ pub struct EgressDatagram {
     pub fate: u16,
     pub dst: SocketAddr,
     pub bytes: Vec<u8>,
+    /// Send this one datagram with DF clear, so the kernel and routers may
+    /// fragment it (#538). For control-plane datagrams whose size yip cannot
+    /// cut (handshake flights, gossip records, rendezvous registrations):
+    /// the data sockets otherwise never fragment
+    /// ([`crate::set_no_fragment`]). Data and MTU probes keep it `false`.
+    /// Sent one by one, outside any batch.
+    pub df_clear: bool,
 }
 
 impl AsRef<[u8]> for EgressDatagram {
@@ -279,9 +286,11 @@ fn copy_egress(
             fate: s.fate,
             dst: s.dst,
             bytes: Vec::with_capacity(crate::MAX_WIRE_DATAGRAM),
+            df_clear: s.df_clear,
         });
         slot.fate = s.fate;
         slot.dst = s.dst;
+        slot.df_clear = s.df_clear;
         slot.bytes.clear();
         slot.bytes.extend_from_slice(&s.bytes);
         tx.push(slot);
@@ -628,8 +637,9 @@ pub fn flush_tx(
     tx: &mut Vec<EgressDatagram>,
     gso: &mut GsoScratch,
 ) -> io::Result<()> {
-    if crate::local_mtu::any_df_clear() {
-        send_df_clear_datagrams(udp_fd, tx);
+    let held = crate::local_mtu::any_df_clear();
+    if held || tx.iter().any(|dg| dg.df_clear) {
+        send_df_clear_datagrams(udp_fd, tx, held);
     }
     if tx.is_empty() {
         return Ok(());
@@ -690,13 +700,14 @@ pub fn flush_tx(
     outcome
 }
 
-/// Send, one by one with DF clear, the datagrams of `tx` to destinations
-/// held with [`crate::local_mtu::hold_df_clear`], and take them out of `tx`
-/// (#538). Rare: only peers behind a path narrower than yip's smallest
-/// datagram are held.
-fn send_df_clear_datagrams(udp_fd: RawFd, tx: &mut Vec<EgressDatagram>) {
+/// Send, one by one with DF clear, the datagrams of `tx` that ask for it
+/// ([`EgressDatagram::df_clear`]) or go to destinations held with
+/// [`crate::local_mtu::hold_df_clear`] (looked up only when `held`), and
+/// take them out of `tx` (#538). Rare: control-plane datagrams yip cannot
+/// cut, and peers behind a path narrower than yip's smallest datagram.
+fn send_df_clear_datagrams(udp_fd: RawFd, tx: &mut Vec<EgressDatagram>, held: bool) {
     tx.retain(|dg| {
-        if !crate::local_mtu::is_df_clear(dg.dst) {
+        if !dg.df_clear && !(held && crate::local_mtu::is_df_clear(dg.dst)) {
             return true;
         }
         if let Err(e) = crate::local_mtu::send_df_clear(udp_fd, &dg.bytes, dg.dst) {
@@ -1517,6 +1528,7 @@ mod tests {
                 fate: 0,
                 dst: src,
                 bytes: self.reply.clone(),
+                df_clear: false,
             });
             DispatchOut::None
         }
@@ -1603,16 +1615,19 @@ mod tests {
                 fate: 0,
                 dst: dst_a,
                 bytes: b"to-a-1".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: dst_b,
                 bytes: b"to-b".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: dst_a,
                 bytes: b"to-a-2".to_vec(),
+                df_clear: false,
             },
         ];
         let mut arena = MmsgBatchArena::new_boxed();
@@ -1684,16 +1699,19 @@ mod tests {
                 fate: 1,
                 dst: rx_addr,
                 bytes: vec![0xAA; 1000],
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 2,
                 dst: rx_addr,
                 bytes: vec![0xBB; 1000],
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 3,
                 dst: rx_addr,
                 bytes: vec![0xCC; 1000],
+                df_clear: false,
             },
         ];
         let mut payload = Vec::new();
@@ -1727,6 +1745,7 @@ mod tests {
                 fate: f,
                 dst: rx_addr,
                 bytes: vec![f as u8; 1000],
+                df_clear: false,
             })
             .collect();
         let mut gso = GsoScratch::new();
@@ -1766,6 +1785,7 @@ mod tests {
                 fate: 0,
                 dst,
                 bytes: vec![1; 32],
+                df_clear: false,
             }));
             DispatchOut::None
         }
@@ -1872,6 +1892,7 @@ mod tests {
                     fate: 0,
                     dst,
                     bytes: vec![7; len],
+                    df_clear: false,
                 };
                 3
             ];
@@ -1905,16 +1926,19 @@ mod tests {
                 fate: 1,
                 dst,
                 bytes: b"batch-1-msg-1".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 2,
                 dst,
                 bytes: b"batch-1-msg-2-extended".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 3,
                 dst,
                 bytes: b"batch-1-msg-3".to_vec(),
+                df_clear: false,
             },
         ];
         let mut sent = 0;
@@ -1939,6 +1963,7 @@ mod tests {
             fate: 4,
             dst,
             bytes: b"batch-2-single".to_vec(),
+            df_clear: false,
         }];
         let n2 = send_mmsg(tx.as_raw_fd(), &burst2, &mut arena).unwrap();
         assert_eq!(n2, 1);
@@ -1955,6 +1980,7 @@ mod tests {
                 fate: i as u16,
                 dst,
                 bytes: format!("batch-3-item-{}", i).into_bytes(),
+                df_clear: false,
             })
             .collect();
         let mut sent = 0;
@@ -2049,11 +2075,13 @@ mod tests {
                 fate: 0,
                 dst,
                 bytes: b"test1".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst,
                 bytes: b"test2".to_vec(),
+                df_clear: false,
             },
         ];
 
@@ -2087,21 +2115,25 @@ mod tests {
                 fate: 0,
                 dst: rx_addr,
                 bytes: b"zero".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: rx_addr,
                 bytes: b"one".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: rx_addr,
                 bytes: b"two".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: rx_addr,
                 bytes: b"three".to_vec(),
+                df_clear: false,
             },
         ];
 
@@ -2134,16 +2166,19 @@ mod tests {
                 fate: 0,
                 dst: rx_addr,
                 bytes: b"alpha".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: rx_addr,
                 bytes: b"beta".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: rx_addr,
                 bytes: b"gamma".to_vec(),
+                df_clear: false,
             },
         ];
 
@@ -2171,7 +2206,12 @@ mod tests {
             crate::set_no_fragment(&sock).unwrap();
             let mut gso = GsoScratch::new();
             gso.enabled = gso_on;
-            let dg = |fate, bytes: Vec<u8>| EgressDatagram { fate, dst, bytes };
+            let dg = |fate, bytes: Vec<u8>| EgressDatagram {
+                fate,
+                dst,
+                bytes,
+                df_clear: false,
+            };
             let mut tx = vec![
                 dg(0, vec![1; 1200]),
                 dg(0, vec![2; 65_508]),
@@ -2238,6 +2278,7 @@ mod tests {
             fate: u16::from(b),
             dst,
             bytes: vec![b; len],
+            df_clear: false,
         };
         let mut tx = vec![dg(1, 1600), dg(2, 1600), dg(3, 1600)];
         crate::gso::partition_fate_safe(&tx, MAX_DATAGRAM_BATCH, &mut gso.runs);
@@ -2270,11 +2311,13 @@ mod tests {
                 fate: 0,
                 dst,
                 bytes: vec![1, 2, 3],
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 1,
                 dst,
                 bytes: vec![4, 5, 6],
+                df_clear: false,
             },
         ];
         flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).unwrap();
@@ -2392,6 +2435,7 @@ mod tests {
                         fate: 0,
                         dst: SocketAddr::from(([127, 0, 0, 1], 1234)),
                         bytes: vec![1, 2, 3],
+                        df_clear: false,
                     });
                 }
             }
@@ -2401,6 +2445,7 @@ mod tests {
                         fate: 0,
                         dst: SocketAddr::from(([127, 0, 0, 1], 1234)),
                         bytes: vec![1, 2, 3],
+                        df_clear: false,
                     });
                     // Force exit for negative fd test
                     make_sends_fail(self.udp_fd);
@@ -2415,6 +2460,7 @@ mod tests {
                     fate: 0,
                     dst: SocketAddr::from(([127, 0, 0, 1], 1234)),
                     bytes: vec![1, 2, 3],
+                    df_clear: false,
                 });
                 make_sends_fail(self.udp_fd);
                 1

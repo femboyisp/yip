@@ -4279,6 +4279,7 @@ impl PeerManager {
                                 dst,
                                 bytes: junk,
                                 fate: 0,
+                                df_clear: false,
                             });
                         } else {
                             let key = self.obf_key_for_egress(dst, yip_obf::JUNK_TYPE);
@@ -4292,6 +4293,7 @@ impl PeerManager {
                                         dst,
                                         bytes: masked,
                                         fate: 0,
+                                        df_clear: false,
                                     };
                                     self.queue_scheduled_egress(dg, deliver_after_ms, out);
                                 }
@@ -4731,6 +4733,7 @@ impl PeerManager {
                                         fate: d.fate,
                                         dst: d.dst,
                                         bytes: d.bytes.clone(),
+                                        df_clear: d.df_clear,
                                     });
                                 }
                             }
@@ -4970,11 +4973,11 @@ impl PeerManager {
                                     self.tick_egress.push(d);
                                 }
                             } else {
-                                yip_io::local_mtu::df_clear_briefly(handshaking.target);
                                 self.tick_egress.push(EgressDatagram {
                                     fate: 0,
                                     dst: handshaking.target,
                                     bytes: pkt,
+                                    df_clear: true,
                                 });
                             }
                         }
@@ -5075,6 +5078,7 @@ impl PeerManager {
                             fate: 0,
                             dst: endpoint,
                             bytes,
+                            df_clear: false,
                         });
                     } else {
                         let b_idx =
@@ -5086,6 +5090,7 @@ impl PeerManager {
                             fate,
                             dst: endpoint,
                             bytes: vec![yip_obf::JUNK_TYPE],
+                            df_clear: false,
                         });
                     }
                 }
@@ -5117,6 +5122,7 @@ impl PeerManager {
                                 fate: 0,
                                 dst: endpoint,
                                 bytes: junk,
+                                df_clear: false,
                             });
                         } else {
                             let key = self.obf_key_for_egress(endpoint, yip_obf::JUNK_TYPE);
@@ -5130,6 +5136,7 @@ impl PeerManager {
                                         dst: endpoint,
                                         bytes: masked,
                                         fate: 0,
+                                        df_clear: false,
                                     };
                                     Self::queue_scheduled(
                                         &mut self.scheduled_egress,
@@ -5284,6 +5291,7 @@ pub(super) fn copy_into_reusable_egress(target: &mut Vec<EgressDatagram>, src: &
         if i < target.len() {
             target[i].fate = s.fate;
             target[i].dst = s.dst;
+            target[i].df_clear = s.df_clear;
             target[i].bytes.clear();
             target[i].bytes.extend_from_slice(&s.bytes);
         } else {
@@ -5291,6 +5299,7 @@ pub(super) fn copy_into_reusable_egress(target: &mut Vec<EgressDatagram>, src: &
                 fate: s.fate,
                 dst: s.dst,
                 bytes: s.bytes.clone(),
+                df_clear: s.df_clear,
             });
         }
     }

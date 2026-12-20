@@ -77,6 +77,10 @@ impl ConfiguredServerRendezvous {
             fate: 0,
             dst: self.server,
             bytes,
+            // A signed registration can be larger than a 1500-byte link
+            // takes, and yip cannot cut it: leave it to IP fragmentation, as
+            // for every message to the server but relayed data (#538).
+            df_clear: !matches!(msg, Message::RelaySend { .. }),
         }
     }
 }
@@ -142,6 +146,7 @@ impl TlsRelayRendezvous {
             fate: 0,
             dst: self.relay_addr,
             bytes,
+            df_clear: false,
         }
     }
 }

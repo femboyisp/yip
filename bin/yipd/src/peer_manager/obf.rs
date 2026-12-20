@@ -489,6 +489,7 @@ impl PeerManager {
             fate: 0,
             dst,
             bytes: pkt,
+            df_clear: false,
         }];
         self.obf_egress(&mut dgs);
         dgs.pop().map(|d| d.bytes).unwrap_or_default()
@@ -841,6 +842,7 @@ mod tests {
                     fate: 0,
                     dst,
                     bytes,
+                    df_clear: false,
                 })
                 .collect();
         assert!(dgs.len() > 1, "the handshake must actually be fragmented");

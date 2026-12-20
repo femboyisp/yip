@@ -159,15 +159,6 @@ const BH_HOLDOFF_MAX_MS: u64 = 8_000;
 const BH_HOLDOFF_RESET_MS: u64 = 60_000;
 /// Probe ids of the check, apart from PLPMTUD's (which count up from 1).
 const BH_PROBE_ID_BASE: u16 = 0xF000;
-/// Where a session asks whether its peer is sent to with DF clear. Unit
-/// tests run on simulated time while the process-wide registry keeps real
-/// time (and is shared by every test), so they see none unless a test says
-/// otherwise.
-#[cfg(not(test))]
-const DEFAULT_DF_CLEAR_LOOKUP: fn(SocketAddr) -> bool = yip_io::local_mtu::is_df_clear;
-#[cfg(test)]
-const DEFAULT_DF_CLEAR_LOOKUP: fn(SocketAddr) -> bool = |_| false;
-
 /// Least time between reads of the local interface MTU after refusals.
 const LOCAL_MTU_MIN_INTERVAL_MS: u64 = 1_000;
 /// Smallest symbol size a local interface MTU cuts to: the IPv4 minimum
@@ -665,8 +656,6 @@ pub struct DataPlane {
     local_mtu_pending: bool,
     /// Reads the interface MTU toward an address; a stand-in in tests.
     local_mtu_lookup: fn(SocketAddr) -> std::io::Result<u32>,
-    /// Whether an address is sent to with DF clear; a stand-in in tests.
-    df_clear_lookup: fn(SocketAddr) -> bool,
     /// Whether the local MTU is watched at all (not under QUIC).
     local_mtu_enabled: bool,
     /// Where datagrams really go and the bytes a wrap adds, when that is not
@@ -807,9 +796,11 @@ fn frame_symbols_with_class_into(
                 fate: sym.object_id,
                 dst: peer_addr,
                 bytes: Vec::with_capacity(1500),
+                df_clear: false,
             });
         dg.fate = sym.object_id;
         dg.dst = peer_addr;
+        dg.df_clear = false;
         dg.bytes.clear();
         let header_offset = 1;
         let payload_offset = header_offset + yip_wire::HEADER_LEN;
@@ -1005,7 +996,6 @@ impl DataPlane {
             local_mtu_read_ms: 0,
             local_mtu_pending: false,
             local_mtu_lookup: yip_io::local_mtu::interface_mtu_toward,
-            df_clear_lookup: DEFAULT_DF_CLEAR_LOOKUP,
             local_mtu_enabled: true,
             local_mtu_via: None,
             codec,
@@ -2590,6 +2580,7 @@ impl DataPlane {
                             fate: oid,
                             dst: self.peer_addr,
                             bytes: pkt,
+                            df_clear: false,
                         });
                     }
                 }
@@ -2657,6 +2648,7 @@ impl DataPlane {
                     fate: 0,
                     dst: self.peer_addr,
                     bytes: pkt,
+                    df_clear: false,
                 });
                 Outcome::Send(&self.retx_scratch)
             }
@@ -2700,6 +2692,7 @@ impl DataPlane {
                 fate: 0,
                 dst: self.peer_addr,
                 bytes: Vec::new(),
+                df_clear: false,
             });
         }
         for (i, frame) in frames.iter().enumerate() {
@@ -2715,6 +2708,7 @@ impl DataPlane {
             let dg = &mut self.tick_scratch[i];
             dg.fate = 0;
             dg.dst = self.peer_addr;
+            dg.df_clear = false;
             dg.bytes.clear();
             dg.bytes.push(PacketType::Control as u8);
             dg.bytes.extend_from_slice(&wire_counter.to_be_bytes());
@@ -2744,12 +2738,14 @@ impl DataPlane {
                 fate: 0,
                 dst: self.peer_addr,
                 bytes: Vec::new(),
+                df_clear: false,
             });
         }
         self.tick_scratch.truncate(1);
         let wire_counter = self.session.wire_counter(sealed.counter);
         let dg = &mut self.tick_scratch[0];
         dg.dst = self.peer_addr;
+        dg.df_clear = false;
         dg.bytes.clear();
         dg.bytes.push(PacketType::Control as u8);
         dg.bytes.extend_from_slice(&wire_counter.to_be_bytes());
@@ -2843,6 +2839,9 @@ impl DataPlane {
         // ── MTU black-hole check ───────────────────────────────────────────────
         if let Some(probes) = self.blackhole_check(now_ms) {
             if self.emit_controls(&probes, now_ms) {
+                // In a DF-clear trial the floor probe alone goes with DF
+                // clear; the other, the same size, keeps DF set.
+                self.tick_scratch[1].df_clear = self.bh.df_clear_trial;
                 return Some(&self.tick_scratch);
             }
         }
@@ -2867,8 +2866,7 @@ impl DataPlane {
             }
             // With DF clear a probe passes by being fragmented: it proves
             // nothing, so none is sent.
-            let df_clear = self.df_clear || self.df_clear_for_a_handshake();
-            if let Some((probe_id, symbol_size, pad_len)) = probe.filter(|_| !df_clear) {
+            if let Some((probe_id, symbol_size, pad_len)) = probe.filter(|_| !self.df_clear) {
                 let probe = ControlFrame::MtuProbe {
                     probe_id,
                     target_symbol_size: yip_transport::plpmtu::probe_len(symbol_size),
@@ -2950,7 +2948,7 @@ impl DataPlane {
     /// acknowledged ends the check: the path carries that size, and the
     /// losses were something else (congestion).
     fn blackhole_check(&mut self, now_ms: u64) -> Option<[ControlFrame; 2]> {
-        if !self.bh_enabled || self.df_clear_for_a_handshake() {
+        if !self.bh_enabled {
             return None;
         }
         let floor = yip_transport::plpmtu::PLPMTU_LADDER[0];
@@ -2968,10 +2966,10 @@ impl DataPlane {
             }
             self.bh.round = None;
             if large_acked {
-                if self.bh.df_clear_trial {
-                    self.df_clear_fallback(round.sym);
-                }
-                self.blackhole_check_done(now_ms, self.bh.df_clear_trial);
+                // Congestion, not size. In a DF-clear trial the "large"
+                // probe is the floor-size one with DF set: the path carries
+                // the floor without fragmentation.
+                self.blackhole_check_done(now_ms, false);
                 return None;
             }
             if round.floor_acked {
@@ -2979,35 +2977,35 @@ impl DataPlane {
             } else {
                 self.bh.silent += 1;
             }
-            if self.bh.df_clear_trial && round.floor_acked {
-                // Floor-size probes got through once DF was clear: a path
-                // narrower than the floor, which routers fragment for. Stay.
-                self.df_clear_fallback(round.sym);
-                self.blackhole_check_done(now_ms, true);
-                return None;
-            }
             if self.bh.confirmed >= BH_CONFIRM_ROUNDS {
-                self.mtu_blackhole_fallback(round.sym, floor);
+                if self.bh.df_clear_trial {
+                    // Floor-size probes got through only with DF clear: a
+                    // path narrower than the floor, which routers fragment
+                    // for. Stay DF-clear.
+                    self.df_clear_fallback(round.sym);
+                } else {
+                    self.mtu_blackhole_fallback(round.sym, floor);
+                }
                 self.blackhole_check_done(now_ms, true);
                 return None;
             }
             if self.bh.silent >= BH_MAX_SILENT_ROUNDS {
-                if self.bh.df_clear_trial {
-                    // Nothing with DF clear either: the path is down.
-                    self.set_df_clear(false);
-                } else if self.can_clear_df() {
+                if !self.bh.df_clear_trial && self.can_clear_df() {
                     // Nothing at the floor with DF set. Before giving up, try
-                    // again with DF clear: an IPv4 path narrower than the
-                    // floor still carries datagrams routers fragment (#538).
-                    self.set_df_clear(true);
+                    // the floor with DF set and with DF clear side by side:
+                    // an IPv4 path narrower than the floor still carries
+                    // datagrams routers fragment (#538). Side by side, so
+                    // that probes late or lost to congestion, which both
+                    // suffer alike, prove nothing.
                     self.bh.df_clear_trial = true;
                     self.bh.confirmed = 0;
                     self.bh.silent = 0;
                     self.bh.late_large_ack = false;
                     self.bh.earlier_large =
                         [None; BH_CONFIRM_ROUNDS as usize + BH_MAX_SILENT_ROUNDS as usize];
-                    return Some(self.blackhole_round(round.sym, now_ms));
+                    return Some(self.blackhole_round(floor, now_ms));
                 }
+                // Nothing at all: the path is down, not narrow.
                 self.blackhole_check_done(now_ms, false);
                 return None;
             }
@@ -3125,14 +3123,6 @@ impl DataPlane {
         self.bh.df_clear_trial = false;
     }
 
-    /// Whether the peer is sent to with DF clear for a handshake flight
-    /// ([`yip_io::local_mtu::df_clear_briefly`]) though this session is not
-    /// DF-clear: probes would pass by being fragmented and prove nothing, so
-    /// none go out (and no check round is judged) until that ends.
-    fn df_clear_for_a_handshake(&self) -> bool {
-        !self.df_clear && (self.df_clear_lookup)(self.peer_addr)
-    }
-
     /// Whether a check that finds even floor-size probes lost may go on with
     /// DF clear: an IPv4 peer (IPv6 routers do not fragment) not already sent
     /// to that way.
@@ -3156,6 +3146,7 @@ impl DataPlane {
     /// Floor-size probes passed only with DF clear: keep DF clear for this
     /// peer, use the floor symbol size, and say so once.
     fn df_clear_fallback(&mut self, lost: u16) {
+        self.set_df_clear(true);
         let floor = yip_transport::plpmtu::PLPMTU_LADDER[0];
         let from = self.transport.symbol_size();
         let _ = self.plpmtu.on_blackhole();
@@ -3409,11 +3400,13 @@ impl DataPlane {
                     fate: 0,
                     dst: self.peer_addr,
                     bytes: Vec::new(),
+                    df_clear: false,
                 });
             }
             let wire_counter = self.session.wire_counter(sealed.counter);
             let dg = &mut self.tick_scratch[built];
             dg.dst = self.peer_addr;
+            dg.df_clear = false;
             dg.bytes.clear();
             dg.bytes.push(PacketType::Control as u8);
             dg.bytes.extend_from_slice(&wire_counter.to_be_bytes());
@@ -3715,8 +3708,6 @@ pub fn test_dataplane_pair(mode: crate::mode::TunnelMode, obf_on: bool) -> (Data
     // Not the host's interfaces: tests do not depend on where they run.
     pair.0.local_mtu_lookup = no_local_mtu;
     pair.1.local_mtu_lookup = no_local_mtu;
-    pair.0.df_clear_lookup = |_| false;
-    pair.1.df_clear_lookup = |_| false;
     pair
 }
 
@@ -6753,7 +6744,8 @@ mod tests {
 
     /// Run `a`'s check rounds over a path that carries nothing with DF set
     /// and everything with DF clear (a hop narrower than the floor that
-    /// fragments): `a.df_clear` stands for the per-peer DF state.
+    /// fragments): a datagram's `df_clear`, or `a.df_clear` for a peer held
+    /// DF-clear, stands for its DF bit.
     fn run_df_clear_rounds(
         a: &mut DataPlane,
         b: &mut DataPlane,
@@ -6761,20 +6753,20 @@ mod tests {
         rounds: usize,
     ) -> u64 {
         for _ in 0..rounds {
-            let sent: Vec<Vec<u8>> = a
+            let sent: Vec<(Vec<u8>, bool)> = a
                 .tick(now_ms)
-                .map(|d| d.iter().map(|d| d.bytes.clone()).collect())
+                .map(|d| d.iter().map(|d| (d.bytes.clone(), d.df_clear)).collect())
                 .unwrap_or_default();
-            // DF as it was when these went out.
-            if a.df_clear {
-                for dg in &sent {
-                    let acks: Vec<Vec<u8>> = match b.on_udp_datagram(dg, now_ms + 5) {
-                        Outcome::Send(out) => out.iter().map(|d| d.bytes.clone()).collect(),
-                        _ => Vec::new(),
-                    };
-                    for ack in acks {
-                        let _ = a.on_udp_datagram(&ack, now_ms + 10);
-                    }
+            // Only what went out with DF clear: the datagram's own flag, or
+            // the peer held DF-clear as it went out.
+            let held = a.df_clear;
+            for (dg, _) in sent.iter().filter(|(_, df_clear)| *df_clear || held) {
+                let acks: Vec<Vec<u8>> = match b.on_udp_datagram(dg, now_ms + 5) {
+                    Outcome::Send(out) => out.iter().map(|d| d.bytes.clone()).collect(),
+                    _ => Vec::new(),
+                };
+                for ack in acks {
+                    let _ = a.on_udp_datagram(&ack, now_ms + 10);
                 }
             }
             now_ms += BH_ROUND_MAX_MS + 1;
@@ -6805,6 +6797,46 @@ mod tests {
         // A roam goes back to DF set.
         a.set_peer_addr("198.51.100.20:443".parse().unwrap());
         assert!(!a.df_clear);
+    }
+
+    /// A black hole whose floor-probe acks come late for a while (a queue
+    /// the in-flight upload filled, say), then on time: datagrams over
+    /// 1400 bytes are lost whatever DF says. Late acks are no sign of a hop
+    /// narrower than the floor, so A never goes DF-clear; it falls back
+    /// with DF set.
+    #[test]
+    fn late_floor_acks_are_not_a_hop_narrower_than_the_floor() {
+        let (mut a, mut b) = pair_for_black_hole();
+        report_large_lost(&mut a, &mut b, 64, 1416, 100);
+        let mut now_ms = 100;
+        let mut late: Vec<Vec<u8>> = Vec::new();
+        for round in 0..16 {
+            let sent: Vec<Vec<u8>> = a
+                .tick(now_ms)
+                .map(|d| d.iter().map(|d| d.bytes.clone()).collect())
+                .unwrap_or_default();
+            // Last round's acks land only now, after this round went out.
+            for ack in late.drain(..) {
+                let _ = a.on_udp_datagram(&ack, now_ms + 1);
+            }
+            for dg in sent.iter().filter(|dg| dg.len() <= 1400) {
+                let acks: Vec<Vec<u8>> = match b.on_udp_datagram(dg, now_ms + 5) {
+                    Outcome::Send(out) => out.iter().map(|d| d.bytes.clone()).collect(),
+                    _ => Vec::new(),
+                };
+                if round < 6 {
+                    late.extend(acks);
+                } else {
+                    for ack in acks {
+                        let _ = a.on_udp_datagram(&ack, now_ms + 10);
+                    }
+                }
+            }
+            now_ms += BH_ROUND_MAX_MS + 1;
+        }
+        let _ = a.tick(now_ms);
+        assert!(!a.df_clear, "late acks are not a sub-floor hop");
+        assert_eq!(a.counters.mtu_df_clear.load(Ordering::Relaxed), 0);
     }
 
     /// The same at the floor already (after a roam, say): floor-size losses
@@ -6850,23 +6882,6 @@ mod tests {
         let (mut new, _) = dataplane_pair(TunnelMode::L3Tun, false);
         new.adopt_path_state(&mut old);
         assert!(new.df_clear);
-    }
-
-    /// While the peer is DF-clear for a handshake flight (a rekey, say), no
-    /// probe goes out: it would pass by being fragmented.
-    #[test]
-    fn no_probes_while_a_handshake_has_df_clear() {
-        let (mut a, mut b) = pair_for_black_hole();
-        a.df_clear_lookup = |_| true;
-        report_large_lost(&mut a, &mut b, 64, 1416, 100);
-        assert!(a.blackhole_check(101).is_none());
-        for t in 0..40u64 {
-            if let Some(out) = a.tick(20_000 + t * 1_000) {
-                assert!(out.iter().all(|d| d.bytes.len() < 1300), "no large probe");
-            }
-        }
-        a.df_clear_lookup = |_| false;
-        assert!(a.blackhole_check(70_000).is_some(), "checked once it ends");
     }
 
     /// Small losses, or a symbol size already at the floor, start no check.

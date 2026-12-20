@@ -16,7 +16,9 @@
 #        the rest of the run before the fix);
 #      - a new upload through the black hole runs at MIN_MBIT or more;
 #      - R sees no fragments from A over the whole test (a PLPMTUD probe of
-#        1530 on a 1500-byte link used to pass by being fragmented).
+#        1530 on a 1500-byte link used to pass by being fragmented);
+#      - neither side goes DF-clear (sections 2 and 3 too): the floor gets
+#        through, so the paired DF-set/DF-clear floor probes never differ.
 # 2. A path narrower than the configured size from the start: R's link to B
 #    has MTU 1400, which neither end can see locally. The sockets do not
 #    fragment, so nothing is fragmented; PLPMTUD finds that its 1436 tier
@@ -69,7 +71,22 @@ cleanup() {
 trap 'cleanup; rm -rf "$TMP"' EXIT
 
 pass() { echo "[PASS] $*"; }
-fail() { echo "[FAIL] $*"; FAILED=1; }
+fail() {
+    echo "[FAIL] $*"; FAILED=1
+    # What the daemons said, for a failure seen only in CI.
+    for side in A B; do
+        grep -h "yipd" "$TMP/yip$side.log" 2>/dev/null | tail -n 20 | sed "s/^/  yip$side: /" || true
+    done
+}
+# no_df_clear <label>: neither side went DF-clear on a path that carries
+# the floor: probes late or lost to congestion are no sign of a narrow hop.
+no_df_clear() {
+    if grep -q "DF clear" "$TMP/yipA.log" "$TMP/yipB.log"; then
+        fail "DF clear $1: $(grep -h -m1 "DF clear" "$TMP/yipA.log" "$TMP/yipB.log" | head -n 1)"
+    else
+        pass "no DF clear $1"
+    fi
+}
 
 KA="$("$YIPD" --genkey)"; KB="$("$YIPD" --genkey)"
 g() { echo "$1" | grep "^$2=" | cut -d= -f2; }
@@ -194,6 +211,7 @@ fi
 timeout 30 ip netns exec "$NS_A" iperf3 -c "$TB" -t 5 --connect-timeout 3000 -J > "$TMP/fresh.json" 2>/dev/null || true
 at_least "$(total_mbit "$TMP/fresh.json")" "new TCP A->B through the black hole"
 frags_check "$TMP/frags1.txt" "from A over the whole test"
+no_df_clear "through the black hole"
 
 # ── 2. narrow path from the start ───────────────────────────────────────────
 echo "== 2. R-B link MTU 1400 from the start"
@@ -212,6 +230,7 @@ if [ "$LOSS" = "0% packet loss" ]; then pass "ping -s 1350 A->B: $LOSS"; else fa
 grep -h "MTU black hole" "$TMP/yipA.log" "$TMP/yipB.log" | sed 's/^/  log: /' || true
 frags_check "$TMP/frags2a.txt" "from A"
 frags_check "$TMP/frags2b.txt" "from B"
+no_df_clear "over the narrow path"
 
 # ── 3. local interface narrower than the data ───────────────────────────────
 echo "== 3. A's own link MTU 1450"
@@ -236,6 +255,7 @@ grep -m1 "MTU black hole" "$TMP/yipB.log" | sed 's/^/  B: /' || echo "  B: no fa
 LOSS="$(ip netns exec "$NS_A" ping -q -s 1350 -c 50 -i 0.1 -W 1 "$TB" 2>/dev/null | grep -o '[0-9.]*% packet loss' || echo '100% packet loss')"
 if [ "$LOSS" = "0% packet loss" ]; then pass "ping -s 1350 A->B: $LOSS"; else fail "ping -s 1350 A->B: $LOSS"; fi
 frags_check "$TMP/frags3.txt" "from A"
+no_df_clear "over A's narrow link"
 if grep -q "MTU black hole" "$TMP/yipA.log"; then
     echo "  note: $(grep -m1 'MTU black hole' "$TMP/yipA.log")"
 fi

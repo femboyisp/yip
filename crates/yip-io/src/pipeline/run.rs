@@ -317,6 +317,7 @@ impl Ordered {
                         fate: 0,
                         dst: UNSPECIFIED,
                         bytes,
+                        df_clear: false,
                     });
                 }
             }
@@ -916,6 +917,7 @@ mod tests {
                 fate: self.fate,
                 dst: self.peer,
                 bytes: inner.to_vec(),
+                df_clear: false,
             });
         }
 
@@ -926,6 +928,7 @@ mod tests {
                     fate: 0,
                     dst: "[::1]:9".parse().unwrap(),
                     bytes: vec![0],
+                    df_clear: false,
                 });
             }
         }
@@ -1094,6 +1097,7 @@ mod tests {
                 fate: k as u16,
                 dst: self.peer,
                 bytes: reply(dg),
+                df_clear: false,
             }];
             match k {
                 0 => DispatchOut::None,
@@ -1110,6 +1114,7 @@ mod tests {
                 fate: 7,
                 dst: self.peer,
                 bytes: inner.to_vec(),
+                df_clear: false,
             });
         }
 
@@ -1119,6 +1124,7 @@ mod tests {
                     fate: 0,
                     dst: "[::1]:9".parse().unwrap(),
                     bytes: vec![0],
+                    df_clear: false,
                 });
             }
         }
@@ -1298,6 +1304,7 @@ mod tests {
                     fate: 0,
                     dst: self.peer,
                     bytes: tagged(b'M', self.next_data),
+                    df_clear: false,
                 });
             }
             DispatchOut::None
@@ -1308,6 +1315,7 @@ mod tests {
                 fate: 1,
                 dst: self.peer,
                 bytes: tagged(b'D', self.next_data),
+                df_clear: false,
             });
             self.next_data += 1;
         }
@@ -1618,6 +1626,7 @@ mod tests {
                 fate: 0,
                 dst: self.peer,
                 bytes: inner.to_vec(),
+                df_clear: false,
             });
         }
 
@@ -1978,6 +1987,7 @@ mod tests {
                 fate: 0,
                 dst: rig.peer.local_addr().unwrap(),
                 bytes: Vec::new(),
+                df_clear: false,
             },
         );
         assert!(!ord.deliver_inbound(&mut d, 0).unwrap());

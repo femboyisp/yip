@@ -56,66 +56,25 @@ pub fn too_big_seq_toward(dst: SocketAddr) -> u64 {
         .unwrap_or(0)
 }
 
-/// A destination sent to with DF clear: counted holds, and a time until
-/// which it is DF-clear without one ([`df_clear_briefly`]).
-struct DfClear {
-    dst: SocketAddr,
-    holds: u32,
-    until: Option<std::time::Instant>,
-}
-
-impl DfClear {
-    fn live(&self, now: std::time::Instant) -> bool {
-        self.holds > 0 || self.until.is_some_and(|t| t > now)
-    }
-}
-
-/// How long [`df_clear_briefly`] lasts: a handshake's flight and retries.
-const DF_CLEAR_BRIEFLY: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// Destinations sent to with DF clear.
-static DF_CLEAR: Mutex<Vec<DfClear>> = Mutex::new(Vec::new());
+/// Destinations sent to with DF clear, each with its count of holds.
+static DF_CLEAR: Mutex<Vec<(SocketAddr, u32)>> = Mutex::new(Vec::new());
 /// How many destinations [`DF_CLEAR`] holds, for a lock-free fast path.
 static DF_CLEAR_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Send to `dst` with DF clear until a matching [`release_df_clear`]. Holds
 /// are counted: a session and the one a rekey hands over to may both hold.
 /// Only IPv4 destinations (IPv4-mapped included) make sense here: IPv6
-/// routers never fragment.
+/// routers never fragment. A single datagram is sent this way with
+/// [`crate::poll::EgressDatagram::df_clear`] instead.
 pub fn hold_df_clear(dst: SocketAddr) {
     let Ok(mut held) = DF_CLEAR.lock() else {
         return;
     };
-    if let Some(entry) = held.iter_mut().find(|e| e.dst == dst) {
-        entry.holds = entry.holds.saturating_add(1);
+    if let Some(entry) = held.iter_mut().find(|e| e.0 == dst) {
+        entry.1 = entry.1.saturating_add(1);
         return;
     }
-    held.push(DfClear {
-        dst,
-        holds: 1,
-        until: None,
-    });
-    DF_CLEAR_COUNT.store(held.len(), Ordering::Release);
-}
-
-/// Send to `dst` with DF clear for the next few seconds: for handshake
-/// flights, which are fixed in size (no probes among them) and larger than
-/// a path narrower than yip's floor carries without fragmentation. Each call
-/// extends the time.
-pub fn df_clear_briefly(dst: SocketAddr) {
-    let Ok(mut held) = DF_CLEAR.lock() else {
-        return;
-    };
-    let until = Some(std::time::Instant::now() + DF_CLEAR_BRIEFLY);
-    if let Some(entry) = held.iter_mut().find(|e| e.dst == dst) {
-        entry.until = until;
-        return;
-    }
-    held.push(DfClear {
-        dst,
-        holds: 0,
-        until,
-    });
+    held.push((dst, 1));
     DF_CLEAR_COUNT.store(held.len(), Ordering::Release);
 }
 
@@ -124,40 +83,32 @@ pub fn release_df_clear(dst: SocketAddr) {
     let Ok(mut held) = DF_CLEAR.lock() else {
         return;
     };
-    if let Some(entry) = held.iter_mut().find(|e| e.dst == dst) {
-        entry.holds = entry.holds.saturating_sub(1);
+    if let Some(entry) = held.iter_mut().find(|e| e.0 == dst) {
+        entry.1 = entry.1.saturating_sub(1);
     }
-    let now = std::time::Instant::now();
-    held.retain(|e| e.live(now));
+    held.retain(|e| e.1 > 0);
     DF_CLEAR_COUNT.store(held.len(), Ordering::Release);
 }
 
-/// Whether any destination is sent to with DF clear (one atomic load).
+/// Whether any destination is held DF-clear (one atomic load).
 pub fn any_df_clear() -> bool {
-    DF_CLEAR_COUNT.load(Ordering::Acquire) > 0
+    DF_CLEAR_COUNT.load(Ordering::Acquire) != 0
 }
 
-/// Whether `dst` is sent to with DF clear.
+/// Whether `dst` is held DF-clear.
 pub fn is_df_clear(dst: SocketAddr) -> bool {
-    if !any_df_clear() {
-        return false;
-    }
-    let Ok(mut held) = DF_CLEAR.lock() else {
-        return false;
-    };
-    let now = std::time::Instant::now();
-    if held.iter().any(|e| !e.live(now)) {
-        held.retain(|e| e.live(now));
-        DF_CLEAR_COUNT.store(held.len(), Ordering::Release);
-    }
-    held.iter().any(|e| e.dst == dst)
+    any_df_clear()
+        && DF_CLEAR
+            .lock()
+            .is_ok_and(|held| held.iter().any(|e| e.0 == dst))
 }
 
-/// Send `bytes` to `dst` on `fd` with DF clear, so routers may fragment it:
-/// the socket's `IP_MTU_DISCOVER` is set to `IP_PMTUDISC_DONT` for this one
-/// send and back to `IP_PMTUDISC_PROBE` after (the send paths' threads own
-/// their sockets). Errors are those of `sendto`; a full send buffer drops
-/// the datagram, as elsewhere.
+/// Send `bytes` to `dst` on `fd` with DF clear, so the kernel and routers
+/// may fragment it: the socket's path-MTU mode is set to `PMTUDISC_DONT`
+/// for this one send and back to `PMTUDISC_PROBE` after (the send paths'
+/// threads own their sockets). The IPv6 option for an IPv6 destination, the
+/// IPv4 one otherwise (IPv4-mapped included). Errors are those of `sendto`;
+/// a full send buffer drops the datagram, as elsewhere.
 ///
 /// # Errors
 ///
@@ -165,14 +116,15 @@ pub fn is_df_clear(dst: SocketAddr) -> bool {
 pub fn send_df_clear(fd: std::os::fd::RawFd, bytes: &[u8], dst: SocketAddr) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
+        let (level, name, dont, probe) = df_option(dst);
         let set = |value: libc::c_int| {
             // SAFETY: `fd` is an open socket; `value` is a live `c_int` whose
             // size is passed as the option length.
             unsafe {
                 libc::setsockopt(
                     fd,
-                    libc::IPPROTO_IP,
-                    libc::IP_MTU_DISCOVER,
+                    level,
+                    name,
                     std::ptr::from_ref(&value).cast::<libc::c_void>(),
                     libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
                         .expect("c_int size fits socklen_t"),
@@ -180,7 +132,7 @@ pub fn send_df_clear(fd: std::os::fd::RawFd, bytes: &[u8], dst: SocketAddr) -> i
             }
         };
         let (storage, len) = crate::std_to_sockaddr(dst);
-        set(libc::IP_PMTUDISC_DONT);
+        set(dont);
         // SAFETY: `bytes` and `storage` are live for the call; `len` is the
         // length of the address in `storage`.
         let rc = unsafe {
@@ -194,16 +146,9 @@ pub fn send_df_clear(fd: std::os::fd::RawFd, bytes: &[u8], dst: SocketAddr) -> i
             )
         };
         let err = (rc < 0).then(io::Error::last_os_error);
-        set(libc::IP_PMTUDISC_PROBE);
+        set(probe);
         match err {
-            Some(e)
-                if matches!(
-                    e.raw_os_error(),
-                    Some(libc::EAGAIN | libc::ENOBUFS | libc::EMSGSIZE)
-                ) =>
-            {
-                Ok(())
-            }
+            Some(e) if is_dropped_send(&e) => Ok(()),
             Some(e) => Err(e),
             None => Ok(()),
         }
@@ -216,6 +161,35 @@ pub fn send_df_clear(fd: std::os::fd::RawFd, bytes: &[u8], dst: SocketAddr) -> i
             "DF-clear sends are only supported on Linux",
         ))
     }
+}
+
+/// The socket option that sets DF toward `dst`: `(level, name, DONT, PROBE)`.
+#[cfg(target_os = "linux")]
+fn df_option(dst: SocketAddr) -> (libc::c_int, libc::c_int, libc::c_int, libc::c_int) {
+    match dst {
+        SocketAddr::V6(v6) if v6.ip().to_ipv4_mapped().is_none() => (
+            libc::IPPROTO_IPV6,
+            libc::IPV6_MTU_DISCOVER,
+            libc::IPV6_PMTUDISC_DONT,
+            libc::IPV6_PMTUDISC_PROBE,
+        ),
+        _ => (
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            libc::IP_PMTUDISC_DONT,
+            libc::IP_PMTUDISC_PROBE,
+        ),
+    }
+}
+
+/// A failed send dropped like a lost datagram: a full send buffer, or one
+/// still too large for the local interface.
+#[cfg(target_os = "linux")]
+fn is_dropped_send(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EAGAIN | libc::ENOBUFS | libc::EMSGSIZE)
+    )
 }
 
 /// The MTU of the local interface that traffic to `dst` leaves by: the
@@ -357,8 +331,6 @@ mod tests {
         assert!(is_df_clear(d), "one hold left");
         release_df_clear(d);
         assert!(!is_df_clear(d));
-        df_clear_briefly(d);
-        assert!(is_df_clear(d), "for a while");
     }
 
     /// A DF-clear send leaves the socket not fragmenting afterwards.

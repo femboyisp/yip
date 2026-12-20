@@ -918,7 +918,8 @@ impl PeerManager {
             }) else {
                 continue;
             };
-            if let Some(d) = self.relay_wrap(idx, bytes) {
+            if let Some(mut d) = self.relay_wrap(idx, bytes) {
+                d.df_clear = true;
                 self.egress.push(d);
             }
         }

@@ -2595,6 +2595,7 @@ fn copy_into_reusable_egress_preserves_capacity() {
         fate: 0,
         dst: "127.0.0.1:1000".parse().unwrap(),
         bytes: Vec::with_capacity(2048),
+        df_clear: false,
     };
     dg0.bytes.extend_from_slice(b"first datagram content");
     target.push(dg0);
@@ -2605,6 +2606,7 @@ fn copy_into_reusable_egress_preserves_capacity() {
         fate: 1,
         dst: "127.0.0.1:2000".parse().unwrap(),
         bytes: b"updated datagram content".to_vec(),
+        df_clear: false,
     }];
 
     copy_into_reusable_egress(&mut target, &src);
@@ -2984,6 +2986,7 @@ fn micro_jitter_queue_overrun_flushes_oldest_without_loss() {
             fate: 0,
             dst: ep,
             bytes: vec![i as u8, (i >> 8) as u8],
+            df_clear: false,
         };
         let deliver_after_ms = now_ms + 10;
         if pm.scheduled_egress.len() >= super::MAX_JITTER_QUEUE {
@@ -3480,6 +3483,7 @@ fn test_peer_manager_dispatch_trait_methods() {
         fate: 0,
         dst: ep,
         bytes: vec![0x99; 32],
+        df_clear: false,
     };
     pm.queue_scheduled_egress(scheduled_dg, deliver_after, &mut out);
 
@@ -3513,6 +3517,7 @@ fn test_queue_scheduled_overrun_pop() {
         fate: 0,
         dst: ep,
         bytes: vec![1, 2, 3],
+        df_clear: false,
     };
 
     // Fill queue to MAX_JITTER_QUEUE (1024 elements)
@@ -3523,6 +3528,7 @@ fn test_queue_scheduled_overrun_pop() {
                 fate: 0,
                 dst: ep,
                 bytes: vec![(i & 0xFF) as u8],
+                df_clear: false,
             },
         });
     }
@@ -3546,6 +3552,7 @@ fn test_queue_scheduled_overrun_pop() {
                 fate: 0,
                 dst: ep,
                 bytes: vec![i as u8],
+                df_clear: false,
             },
         });
     }
@@ -3553,6 +3560,7 @@ fn test_queue_scheduled_overrun_pop() {
         fate: 0,
         dst: ep,
         bytes: vec![99],
+        df_clear: false,
     };
     // >= condition: 5 >= 1024 is false -> small_out remains empty.
     // Mutated < condition: 5 < 1024 is true -> would pop!
@@ -5630,16 +5638,19 @@ fn jitter_helpers_schedule_data_and_steered_data_but_not_handshake() {
                 fate: 0,
                 dst: ep,
                 bytes: vec![crate::handshake::PacketType::Data as u8, 1, 2, 3],
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: ep,
                 bytes: vec![crate::handshake::PacketType::SteeredData as u8, 1, 2, 3],
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: ep,
                 bytes: vec![crate::handshake::PacketType::HandshakeInit as u8, 1, 2, 3],
+                df_clear: false,
             },
         ];
         pm.jitter_unobfuscated_egress(&mut dgs, now);
@@ -5677,6 +5688,7 @@ fn jitter_helpers_schedule_data_and_steered_data_but_not_handshake() {
             fate: 0,
             dst: ep,
             bytes: vec![crate::handshake::PacketType::SteeredData as u8, 1, 2, 3],
+            df_clear: false,
         }];
         pm.obf_egress_with_jitter(&mut dgs, now);
         if dgs.is_empty() && !pm.scheduled_egress.is_empty() {
@@ -5972,6 +5984,7 @@ fn prepare_outbound_batch_guards_and_counters() {
             fate: 0,
             dst: ep,
             bytes: vec![2, 1, 2],
+            df_clear: false,
         },
     });
     Dispatch::prepare_outbound_batch(&mut pm, &mut b1, 206);

@@ -547,9 +547,10 @@ impl UringDriver {
     /// Send one addressed datagram via `sendmsg` (the socket is unconnected —
     /// the addressed seam — so every UDP send needs an explicit destination).
     fn queue_udp_send(&mut self, dg: &EgressDatagram) -> io::Result<()> {
-        // A peer behind a path narrower than yip's smallest datagram (#538):
-        // sent at once, outside the ring, with DF clear for this send only.
-        if crate::local_mtu::any_df_clear() && crate::local_mtu::is_df_clear(dg.dst) {
+        // A control datagram yip cannot cut, or a peer behind a path
+        // narrower than yip's smallest datagram (#538): sent at once,
+        // outside the ring, with DF clear for this send only.
+        if dg.df_clear || crate::local_mtu::is_df_clear(dg.dst) {
             if let Err(e) = crate::local_mtu::send_df_clear(self.udp_fd, &dg.bytes, dg.dst) {
                 eprintln!("uring: DF-clear send to {} dropped: {e}", dg.dst);
             }
@@ -679,8 +680,9 @@ impl UringDriver {
         if datagrams.is_empty() {
             return Ok(());
         }
-        let df_clear =
-            crate::local_mtu::any_df_clear() && crate::local_mtu::is_df_clear(datagrams[0].dst);
+        // One destination per GSO run; a DF-clear datagram is sent alone.
+        let df_clear = datagrams.iter().any(|dg| dg.df_clear)
+            || crate::local_mtu::is_df_clear(datagrams[0].dst);
         if allow_gso && self.gso_enabled && !df_clear {
             if let Some(segment_size) = Self::can_coalesce_gso_tagged(datagrams) {
                 let max_chunk = Self::max_gso_datagrams_for_segment(segment_size);
@@ -848,6 +850,8 @@ impl UringDriver {
                 fate: 0,
                 dst: meta.dst,
                 bytes: payload[start..end].to_vec(),
+                // GSO runs never hold DF-clear datagrams.
+                df_clear: false,
             });
         }
         datagrams
@@ -890,6 +894,8 @@ impl UringDriver {
                 fate: 0,
                 dst: meta.dst,
                 bytes: payload[start..end].to_vec(),
+                // GSO runs never hold DF-clear datagrams.
+                df_clear: false,
             });
         }
         datagrams
@@ -1428,6 +1434,7 @@ mod tests {
                 fate: 0,
                 dst: src,
                 bytes: dg.to_vec(),
+                df_clear: false,
             });
             DispatchOut::Udp(&[])
         }
@@ -1493,6 +1500,7 @@ mod tests {
                     fate: 7,
                     dst: self.dst,
                     bytes: datagram,
+                    df_clear: false,
                 });
             }
         }
@@ -1539,6 +1547,7 @@ mod tests {
                     fate: u16::try_from(i).expect("datagram_count fits u16"),
                     dst: self.dst,
                     bytes: datagram,
+                    df_clear: false,
                 });
             }
         }
@@ -1585,6 +1594,7 @@ mod tests {
             fate,
             dst,
             bytes: vec![b'x'; len],
+            df_clear: false,
         }
     }
 
