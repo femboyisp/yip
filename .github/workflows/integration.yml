@@ -403,7 +403,7 @@ jobs:
       - name: Install netns tooling and tshark
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3 tcpdump iptables tshark
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3 tcpdump iptables tshark socat
 
       - name: Run the 9a rekey money test under sudo (poll driver)
         # run-netns-rekey.sh: two yipd peers held to YIP_REKEY_INTERVAL_MS=2000
@@ -458,7 +458,7 @@ jobs:
         run: |
           sudo bash bin/yipd/tests/run-netns-xdp-routed.sh "$(pwd)/target/release/yipd" | tee /tmp/xdp-routed.log
           if grep -q "^SKIP run-netns-xdp-routed" /tmp/xdp-routed.log; then
-            echo "::error::driver=xdp routed test skipped: expected root, ip, iptables and ping in this job"
+            echo "::error::driver=xdp routed test skipped: expected root, ip, iptables, ping, socat and timeout in this job"
             exit 1
           fi
 
