@@ -2723,6 +2723,7 @@ mod tests {
             .to_bytes();
         let root_addr: std::net::SocketAddr = "127.0.0.1:51899".parse().unwrap();
         let mut roots = yip_membership::RootSet {
+            pq_keys: Default::default(),
             roots: vec![(ca_pub, root_addr)],
             version: 1,
             ca_sig: [0u8; 64],
