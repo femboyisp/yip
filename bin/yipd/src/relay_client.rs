@@ -883,6 +883,7 @@ mod tests {
         cert.ca_sig = ca.sign(&cert_signing_body(&cert)).to_bytes();
 
         let root_set = yip_membership::RootSet {
+            pq_keys: Default::default(),
             roots: vec![],
             version: 0,
             ca_sig: [0u8; 64],

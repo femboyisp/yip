@@ -480,8 +480,9 @@ yip-ca sign-cert \
   --pool-state /etc/yip/ca-ipv4-pool.txt \
   --ca-private $(grep '^ca_private=' ca.key | cut -d= -f2) > nodeA.cert
 
-# Assemble and sign the seed root set (listing Seed Node)
-echo "bf923deeaddb66dde39e99987abdfd789c54eb882a570c340cd338071727ceeb 198.51.100.1:443" > roots.in
+# Assemble and sign the seed root set (listing Seed Node): pubkey, endpoint,
+# and the seed's ML-KEM key (the pq_public= line of its `yipd --genkey`)
+echo "bf923deeaddb66dde39e99987abdfd789c54eb882a570c340cd338071727ceeb 198.51.100.1:443 $SEED_PQ_PUBLIC" > roots.in
 yip-ca sign-roots \
   --roots roots.in \
   --version 1 \
@@ -814,6 +815,7 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | :--- | :--- | :--- | :--- | :--- |
 | `ipv4` | String (CIDR) | *None* (Optional) | IPv4 CIDR (e.g. `10.42.0.1/24`) | Assigns a local mesh IPv4 address/prefix to the TUN interface (falls back to `TAG_NODE_IPV4` from `cert` if omitted). |
 | `advertise_routes` | String / List (CIDR) | *Empty* | Comma-separated or TOML array of IPv4 CIDRs | Subnets advertised by this node in its signed mesh certificate (`TAG_ADVERTISED_ROUTES_V4`). |
+| `advertise` | String / List (`ip:port`) | *Empty* | Up to 8 comma-separated or repeated `ip:port` endpoints (no wildcard IP, no port 0) | Endpoints this mesh member publishes to every other member. When empty, a wildcard `listen` publishes the host's **public** interface addresses only: private ones (RFC 1918, `100.64.0.0/10`, IPv6 `fc00::/7`), and addresses inside routed subnets, are never published by default, so a member's LAN, container and VPN layout stays private. A node behind NAT or on a cloud VM (private interface address only) publishes nothing and is reached through the rendezvous server or when it dials out; set `advertise=` to publish a LAN address (two members on one LAN) or a public address the host does not see on its interfaces (an elastic IP). |
 | `control_url` | String (URL) | *None* (Optional) | `https://host[:port][/prefix]` (`http://` only to loopback or with `control_insecure`) | `yip-ctrl` coordination server URL (or pass `--control <url>` on the CLI). Enables resumable per-node delta sync without static `[peer]` entries. |
 | `control_ticket` | String | *None* (Optional) | `yip-tkt-...` | Enrolment ticket issued by `yip-ctrl ticket create` (or pass `--ticket <ticket>` on the CLI). Used once: the enrolment is saved in `control_state`. |
 | `control_state` | String (Path) | `<config>.ctrl` (CLI: `/etc/yip/<device>.ctrl`) | Writable path | Saved enrolment (identity JSON, 0600), with `<state>.cert` (renewed certificate) and `<state>.netmap` (last known map, used to start while the controller is down; sealed to the node's static key, mesh and node id, so a tampered, copied or pre-#371 unsealed map is ignored and logged; it holds the controller's signed frames, which are verified again under the pinned key when it is loaded, so a map saved before #464 is ignored too). |

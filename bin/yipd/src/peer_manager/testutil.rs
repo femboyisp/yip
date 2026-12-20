@@ -613,6 +613,7 @@ pub(super) fn membership_trusting_ca_via_roots(ca: &SigningKey, local_pub: [u8; 
     let own_sign = SigningKey::from_bytes(&[201u8; 32]);
     let own_cert = mk_cert(ca, local_pub, own_sign.verifying_key().to_bytes());
     let roots = RootSet {
+        pq_keys: Default::default(),
         roots: vec![(ca_pub, "10.0.0.99:51820".parse().unwrap())],
         version: 0,
         ca_sig: [0u8; 64],
@@ -853,6 +854,7 @@ pub(super) fn mk_cert(ca: &SigningKey, member_pubkey: [u8; 32], member_sign_pub:
 
 pub(super) fn empty_roots() -> RootSet {
     RootSet {
+        pq_keys: Default::default(),
         roots: vec![],
         version: 0,
         ca_sig: [0u8; 64],

@@ -109,12 +109,10 @@ impl PeerManager {
             // #34: frame the msg1 payload as [ts || cert] (see begin_handshake).
             let payload = crate::handshake::frame_init_payload(&cert);
             let kem = self.peers[idx].kem;
-            let remote_pq_ek = self.peers[idx].pq_public_key.as_deref().or_else(|| {
-                self.membership
-                    .as_ref()
-                    .and_then(|m| m.record_for(&pubkey))
-                    .and_then(|rec| rec.cert.pq_encaps_key())
-            });
+            let remote_pq_ek = self.peers[idx]
+                .pq_public_key
+                .as_deref()
+                .or_else(|| self.membership.as_ref().and_then(|m| m.pq_key_for(&pubkey)));
             #[cfg(test)]
             let test_ek_holder;
             #[cfg(test)]
@@ -306,12 +304,10 @@ impl PeerManager {
             .unwrap_or_default();
         let payload = crate::handshake::frame_init_payload(&cert);
         let kem = self.peers[idx].kem;
-        let remote_pq_ek = self.peers[idx].pq_public_key.as_deref().or_else(|| {
-            self.membership
-                .as_ref()
-                .and_then(|m| m.record_for(&pubkey))
-                .and_then(|rec| rec.cert.pq_encaps_key())
-        });
+        let remote_pq_ek = self.peers[idx]
+            .pq_public_key
+            .as_deref()
+            .or_else(|| self.membership.as_ref().and_then(|m| m.pq_key_for(&pubkey)));
         #[cfg(test)]
         let test_ek_holder;
         #[cfg(test)]

@@ -246,12 +246,41 @@ pub fn check_cert_fields(
     Ok(())
 }
 
-/// A CA-signed set of bootstrap root nodes (pubkey + reachable address).
+/// A CA-signed set of bootstrap root nodes (pubkey + reachable address),
+/// optionally with each root's ML-KEM encapsulation key (#513).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootSet {
     pub roots: Vec<([u8; 32], SocketAddr)>,
     pub version: u64,
     pub ca_sig: [u8; 64],
+    /// ML-KEM encapsulation keys of roots, by root pubkey. A member's first
+    /// handshake to a root needs it: the PQNoise initiator encapsulates to
+    /// the responder's static ML-KEM key, and the root's certificate is only
+    /// learned through gossip over that first tunnel. Keys for pubkeys not
+    /// in `roots` are not encoded.
+    pub pq_keys: std::collections::BTreeMap<[u8; 32], Vec<u8>>,
+}
+
+/// First bytes of a root set that carries ML-KEM keys (#513). They are part of
+/// the signed body, so a v2 signature never verifies as a v1 set. A v1 set
+/// starts with its big-endian version, which would have to exceed 6.4e18 to
+/// match.
+pub const ROOTSET_V2_MAGIC: &[u8; 4] = b"YRS\x02";
+
+impl RootSet {
+    /// The ML-KEM encapsulation key the CA signed for root `pubkey`, if any.
+    pub fn pq_key(&self, pubkey: &[u8; 32]) -> Option<&[u8]> {
+        if !self.roots.iter().any(|(pk, _)| pk == pubkey) {
+            return None;
+        }
+        self.pq_keys.get(pubkey).map(Vec::as_slice)
+    }
+
+    fn has_pq_keys(&self) -> bool {
+        self.roots
+            .iter()
+            .any(|(pk, _)| self.pq_keys.contains_key(pk))
+    }
 }
 
 pub(crate) fn put_addr(out: &mut Vec<u8>, addr: &SocketAddr) {
@@ -286,27 +315,52 @@ pub(crate) fn take_addr(buf: &[u8]) -> Option<(SocketAddr, usize)> {
     Some((SocketAddr::new(ip, port), 1 + used + 2))
 }
 
+/// The ML-KEM public key lengths a root may carry: ML-KEM-512, -768, -1024.
+pub const PQ_KEY_LENS: [usize; 3] = [800, 1184, 1568];
+
 /// Canonical bytes the CA signs for a `RootSet`: `version`, then each
 /// root's `(pubkey, encoded SocketAddr)`.
 ///
 /// # Panics
 ///
-/// With more than `u16::MAX` roots, which no encoding holds (a decoded set
-/// never has them); [`try_rootset_signing_body`] returns `None` instead.
+/// With more than `u16::MAX` roots, or an ML-KEM key whose length is not in
+/// [`PQ_KEY_LENS`], neither of which a decoded set has;
+/// [`try_rootset_signing_body`] returns `None` instead.
 pub fn rootset_signing_body(r: &RootSet) -> Vec<u8> {
     try_rootset_signing_body(r).expect("roots fit in u16")
 }
 
 /// [`rootset_signing_body`], or `None` for a set with more than
-/// `u16::MAX` roots.
+/// `u16::MAX` roots or an ML-KEM key whose length is not in [`PQ_KEY_LENS`].
+///
+/// A set with any ML-KEM key uses the v2 body: [`ROOTSET_V2_MAGIC`], then the
+/// same fields, each root followed by a flag byte (0, or 1 with a `u16`
+/// length and the key). A set without one keeps the v1 body.
 pub fn try_rootset_signing_body(r: &RootSet) -> Option<Vec<u8>> {
     let count = u16::try_from(r.roots.len()).ok()?;
+    let v2 = r.has_pq_keys();
     let mut out = Vec::new();
+    if v2 {
+        out.extend_from_slice(ROOTSET_V2_MAGIC);
+    }
     out.extend_from_slice(&r.version.to_be_bytes());
     out.extend_from_slice(&count.to_be_bytes());
     for (pk, addr) in &r.roots {
         out.extend_from_slice(pk);
         put_addr(&mut out, addr);
+        if v2 {
+            match r.pq_keys.get(pk) {
+                None => out.push(0),
+                Some(key) => {
+                    if !PQ_KEY_LENS.contains(&key.len()) {
+                        return None;
+                    }
+                    out.push(1);
+                    out.extend_from_slice(&u16::try_from(key.len()).ok()?.to_be_bytes());
+                    out.extend_from_slice(key);
+                }
+            }
+        }
     }
     Some(out)
 }
@@ -322,7 +376,9 @@ impl RootSet {
     /// Parse a full root set (body + `ca_sig`), or `None` if
     /// malformed/truncated/has trailing bytes.
     pub fn decode(buf: &[u8]) -> Option<RootSet> {
-        let mut pos = 0usize;
+        let v2 = buf.starts_with(ROOTSET_V2_MAGIC);
+        let mut pos = if v2 { ROOTSET_V2_MAGIC.len() } else { 0 };
+        let mut pq_keys = std::collections::BTreeMap::new();
         let version = u64::from_be_bytes(buf.get(pos..pos + 8)?.try_into().ok()?);
         pos += 8;
         let count = u16::from_be_bytes(buf.get(pos..pos + 2)?.try_into().ok()?);
@@ -333,6 +389,23 @@ impl RootSet {
             pos += 32;
             let (addr, used) = take_addr(buf.get(pos..)?)?;
             pos += used;
+            if v2 {
+                match *buf.get(pos)? {
+                    0 => pos += 1,
+                    1 => {
+                        let len = usize::from(u16::from_be_bytes(
+                            buf.get(pos + 1..pos + 3)?.try_into().ok()?,
+                        ));
+                        pos += 3;
+                        if !PQ_KEY_LENS.contains(&len) {
+                            return None;
+                        }
+                        pq_keys.insert(pk, buf.get(pos..pos + len)?.to_vec());
+                        pos += len;
+                    }
+                    _ => return None,
+                }
+            }
             roots.push((pk, addr));
         }
         let ca_sig: [u8; 64] = buf.get(pos..pos + 64)?.try_into().ok()?;
@@ -340,10 +413,16 @@ impl RootSet {
         if pos != buf.len() {
             return None;
         }
+        // A v2 set with no keys would re-encode as v1, under a different
+        // signed body; refuse it rather than carry two encodings of one set.
+        if v2 && pq_keys.is_empty() {
+            return None;
+        }
         Some(RootSet {
             roots,
             version,
             ca_sig,
+            pq_keys,
         })
     }
 
@@ -368,12 +447,178 @@ mod tests {
         SigningKey::generate(&mut UnwrapErr(SysRng))
     }
 
+    fn signed(k: &SigningKey, mut rs: RootSet) -> RootSet {
+        rs.ca_sig = k.sign(&rootset_signing_body(&rs)).to_bytes();
+        rs
+    }
+
+    #[test]
+    fn a_root_set_without_pq_keys_keeps_the_v1_encoding() {
+        // #513: sets signed before roots carried ML-KEM keys must still decode
+        // and verify, and a set without any is encoded exactly as before.
+        let k = ca();
+        let addr: SocketAddr = "192.0.2.1:4000".parse().unwrap();
+        let rs = signed(
+            &k,
+            RootSet {
+                roots: vec![([1u8; 32], addr)],
+                version: 3,
+                ca_sig: [0u8; 64],
+                pq_keys: Default::default(),
+            },
+        );
+        let mut buf = Vec::new();
+        rs.encode(&mut buf);
+        assert_eq!(&buf[..8], &3u64.to_be_bytes(), "v1 starts with the version");
+        let back = RootSet::decode(&buf).expect("decodes");
+        assert_eq!(back, rs);
+        assert!(back.verify_rootset(&[k.verifying_key().to_bytes()]));
+    }
+
+    #[test]
+    fn a_root_set_carries_each_roots_pq_key_under_the_signature() {
+        let k = ca();
+        let a: SocketAddr = "192.0.2.1:4000".parse().unwrap();
+        let b: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let mut pq = std::collections::BTreeMap::new();
+        pq.insert([2u8; 32], vec![7u8; 1184]);
+        let rs = signed(
+            &k,
+            RootSet {
+                roots: vec![([1u8; 32], a), ([2u8; 32], b)],
+                version: 9,
+                ca_sig: [0u8; 64],
+                pq_keys: pq,
+            },
+        );
+        let mut buf = Vec::new();
+        rs.encode(&mut buf);
+        assert_eq!(&buf[..4], ROOTSET_V2_MAGIC);
+        let back = RootSet::decode(&buf).expect("decodes");
+        assert_eq!(back, rs);
+        assert_eq!(back.pq_key(&[2u8; 32]), Some(&[7u8; 1184][..]));
+        assert_eq!(back.pq_key(&[1u8; 32]), None);
+        assert!(back.verify_rootset(&[k.verifying_key().to_bytes()]));
+        // the PQ key is signed: changing a byte breaks the signature
+        let mut tampered = back.clone();
+        tampered.pq_keys.insert([2u8; 32], vec![8u8; 1184]);
+        assert!(!tampered.verify_rootset(&[k.verifying_key().to_bytes()]));
+        // and a v2 signature never verifies as the v1 body of the same roots
+        let mut stripped = back;
+        stripped.pq_keys.clear();
+        assert!(!stripped.verify_rootset(&[k.verifying_key().to_bytes()]));
+    }
+
+    /// A root's ML-KEM key must be one of the ML-KEM sizes: decoding refuses
+    /// any other length, and such a hand-built set has no signing body.
+    #[test]
+    fn a_pq_key_of_no_ml_kem_size_is_refused() {
+        let a: SocketAddr = "192.0.2.1:4000".parse().unwrap();
+        for len in PQ_KEY_LENS {
+            let mut pq = std::collections::BTreeMap::new();
+            pq.insert([1u8; 32], vec![7u8; len]);
+            let rs = RootSet {
+                roots: vec![([1u8; 32], a)],
+                version: 1,
+                ca_sig: [0u8; 64],
+                pq_keys: pq,
+            };
+            let mut buf = Vec::new();
+            rs.encode(&mut buf);
+            assert_eq!(RootSet::decode(&buf), Some(rs.clone()), "{len} bytes");
+            // The same set with a key one byte short.
+            let at = buf
+                .windows(3)
+                .position(|w| w == [1, (len >> 8) as u8, len as u8])
+                .expect("key header");
+            let short = len - 1;
+            buf[at + 1..at + 3].copy_from_slice(&(short as u16).to_be_bytes());
+            buf.remove(at + 3);
+            assert_eq!(RootSet::decode(&buf), None, "{short} bytes");
+            let mut odd = rs;
+            odd.pq_keys.insert([1u8; 32], vec![7u8; short]);
+            assert_eq!(try_rootset_signing_body(&odd), None, "{short} bytes");
+        }
+    }
+
+    #[test]
+    fn a_pq_key_for_a_pubkey_not_in_the_set_is_not_encoded() {
+        let k = ca();
+        let a: SocketAddr = "192.0.2.1:4000".parse().unwrap();
+        let mut pq = std::collections::BTreeMap::new();
+        pq.insert([9u8; 32], vec![7u8; 800]);
+        let rs = signed(
+            &k,
+            RootSet {
+                roots: vec![([1u8; 32], a)],
+                version: 1,
+                ca_sig: [0u8; 64],
+                pq_keys: pq,
+            },
+        );
+        let mut buf = Vec::new();
+        rs.encode(&mut buf);
+        assert_eq!(RootSet::decode(&buf).unwrap().pq_keys.len(), 0);
+    }
+
+    #[test]
+    fn pq_key_answers_only_for_roots_in_the_set() {
+        let a: SocketAddr = "192.0.2.1:4000".parse().unwrap();
+        let mut pq = std::collections::BTreeMap::new();
+        pq.insert([1u8; 32], vec![7u8; 800]);
+        pq.insert([9u8; 32], vec![8u8; 800]);
+        let rs = RootSet {
+            roots: vec![([1u8; 32], a)],
+            version: 1,
+            ca_sig: [0u8; 64],
+            pq_keys: pq.clone(),
+        };
+        assert_eq!(rs.pq_key(&[1u8; 32]), Some(&[7u8; 800][..]));
+        assert_eq!(rs.pq_key(&[9u8; 32]), None, "9 is not a root of this set");
+        let two = RootSet {
+            roots: vec![([1u8; 32], a), ([2u8; 32], a)],
+            pq_keys: pq,
+            ..rs
+        };
+        assert_eq!(
+            two.pq_key(&[9u8; 32]),
+            None,
+            "a key for a non-root is ignored"
+        );
+    }
+
+    #[test]
+    fn malformed_v2_root_sets_are_rejected() {
+        let k = ca();
+        let a: SocketAddr = "192.0.2.1:4000".parse().unwrap();
+        let mut pq = std::collections::BTreeMap::new();
+        pq.insert([1u8; 32], vec![7u8; 800]);
+        let rs = signed(
+            &k,
+            RootSet {
+                roots: vec![([1u8; 32], a)],
+                version: 1,
+                ca_sig: [0u8; 64],
+                pq_keys: pq,
+            },
+        );
+        let mut buf = Vec::new();
+        rs.encode(&mut buf);
+        for cut in [5, 20, buf.len() - 65, buf.len() - 1] {
+            assert!(RootSet::decode(&buf[..cut]).is_none(), "truncated at {cut}");
+        }
+        let mut extra = buf.clone();
+        extra.push(0);
+        assert!(RootSet::decode(&extra).is_none(), "trailing byte");
+    }
+
     #[test]
     fn a_root_set_too_large_to_encode_never_verifies_and_never_panics() {
         // #456: more than u16::MAX roots.
         let k = ca();
         let addr: SocketAddr = "192.0.2.1:4000".parse().unwrap();
         let rs = RootSet {
+            pq_keys: Default::default(),
             roots: vec![(k.verifying_key().to_bytes(), addr); usize::from(u16::MAX) + 1],
             version: 1,
             ca_sig: [0u8; 64],
@@ -562,6 +807,7 @@ mod tests {
         let root2_pk = [2u8; 32];
         let root2_addr = "[2001:db8::1]:9090".parse::<SocketAddr>().unwrap();
         let mut rs = RootSet {
+            pq_keys: Default::default(),
             roots: vec![(root1_pk, root1_addr), (root2_pk, root2_addr)],
             version: 42,
             ca_sig: [0u8; 64],
@@ -580,6 +826,7 @@ mod tests {
         let root_pk = [3u8; 32];
         let root_addr = "192.0.2.100:5000".parse::<SocketAddr>().unwrap();
         let mut rs = RootSet {
+            pq_keys: Default::default(),
             roots: vec![(root_pk, root_addr)],
             version: 7,
             ca_sig: [0u8; 64],
