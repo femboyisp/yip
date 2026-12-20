@@ -907,6 +907,7 @@ mod tests {
     fn signed_set(signer: &SigningKey, version: u64, keys: &[[u8; 32]]) -> RootSet {
         let addr = "192.0.2.1:4000".parse().unwrap();
         let mut rs = RootSet {
+            pq_keys: Default::default(),
             roots: keys.iter().map(|k| (*k, addr)).collect(),
             version,
             ca_sig: [0u8; 64],
@@ -2126,7 +2127,9 @@ mod tests {
         loop {
             {
                 let s = server.lock().await;
-                if s.network_roots(&net).is_some() {
+                // The puller saves the revision after it applies the
+                // roots: wait for both, or a slow runner reads the old rev.
+                if s.network_roots(&net).is_some() && ctrl_pull::load_rev(&dir, RELAY) == 2 {
                     assert_eq!(s.network_roots(&net), Some(&[pk(&ca)][..]));
                     assert!(s.network_roots(&gone).is_none());
                     break;
@@ -2138,7 +2141,6 @@ mod tests {
         task.abort();
         assert!(dir.join(format!("{}.roots", hex16(&net))).exists());
         assert!(!orphan.exists());
-        assert_eq!(ctrl_pull::load_rev(&dir, RELAY), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 

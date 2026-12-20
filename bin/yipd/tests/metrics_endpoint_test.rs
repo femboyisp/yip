@@ -668,7 +668,7 @@ fn test_metrics_registry_cached_peer_stats_fallback_in_http_scraper() {
         transport: "Direct UDP".to_string(),
         rtt_ms: Some(15),
         fec_ratio_pct: 3,
-        cert_status: "CA Valid".to_string(),
+        cert_status: "CA valid".to_string(),
         alias: None,
         allowed_ips: Vec::new(),
     };

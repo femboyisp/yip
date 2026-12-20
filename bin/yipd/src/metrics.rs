@@ -1008,7 +1008,7 @@ mod tests {
             transport: "Direct UDP".into(),
             rtt_ms: Some(15),
             fec_ratio_pct: 5,
-            cert_status: "CA Valid".into(),
+            cert_status: "CA valid".into(),
             alias: None,
             allowed_ips: Vec::new(),
         };
@@ -1189,7 +1189,7 @@ mod tests {
             transport: "Direct UDP".into(),
             rtt_ms: Some(25),
             fec_ratio_pct: 10,
-            cert_status: "CA Valid".into(),
+            cert_status: "CA valid".into(),
             alias: None,
             allowed_ips: Vec::new(),
         };

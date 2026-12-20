@@ -1288,6 +1288,7 @@ device=yip0
 
         let mut with_roots = cfg.clone();
         with_roots.roots = Some(yip_membership::RootSet {
+            pq_keys: Default::default(),
             roots: Vec::new(),
             version: 1,
             ca_sig: [0u8; 64],
