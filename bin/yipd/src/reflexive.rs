@@ -347,6 +347,21 @@ mod tests {
         assert_eq!(t.update(), Some(vec![]), "agreement lost: unpublish");
     }
 
+    /// A live-then-relayed peer's report counts for ten minutes, not one:
+    /// pinned in wall-clock terms so the window itself cannot drift.
+    #[test]
+    fn a_report_lasts_ten_minutes_after_its_peer_was_live() {
+        const TEN_MIN_MS: u64 = 10 * 60 * 1_000;
+        let mut t = ReflexiveTracker::new();
+        t.observe(peer(1), a(NAT), 1_000);
+        t.expire(1_000 + TEN_MIN_MS - 1, |_| false);
+        assert_eq!(t.observers(), 1, "still counted just under ten minutes");
+        t.expire(1_000 + TEN_MIN_MS, |_| false);
+        assert_eq!(t.observers(), 1, "exactly ten minutes is still fresh");
+        t.expire(1_001 + TEN_MIN_MS, |_| false);
+        assert_eq!(t.observers(), 0, "gone past ten minutes");
+    }
+
     #[test]
     fn expiry_without_a_session_counts_from_the_report() {
         let mut t = ReflexiveTracker::new();

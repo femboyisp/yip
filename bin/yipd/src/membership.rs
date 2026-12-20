@@ -1168,6 +1168,47 @@ mod tests {
         assert_eq!(rec.endpoints, many[..MAX_OWN_ENDPOINTS]);
     }
 
+    /// A learned address makes room for itself: with a full list of
+    /// interface endpoints, the last one gives way so the record still
+    /// holds at most `MAX_OWN_ENDPOINTS` and the learned address is in it.
+    #[test]
+    fn a_learned_address_displaces_the_last_interface_endpoint_when_full() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let sk = SigningKey::from_bytes(&[41u8; 32]);
+        let cert = make_cert(
+            &ca,
+            [40u8; 32],
+            sk.verifying_key().to_bytes(),
+            net,
+            0,
+            1_000_000,
+        );
+        let base: Vec<SocketAddr> = (1..=MAX_OWN_ENDPOINTS as u8)
+            .map(|i| SocketAddr::from(([203, 0, 113, i], 51820)))
+            .collect();
+        let mut m = Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            net,
+            cert,
+            sk.to_bytes(),
+            empty_roots(),
+            base.clone(),
+        );
+        assert_eq!(own_record(&m).endpoints.len(), MAX_OWN_ENDPOINTS);
+        let nat: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let rec = m.set_learned_endpoints(&[nat]).expect("changed: re-signed");
+        assert_eq!(rec.endpoints.len(), MAX_OWN_ENDPOINTS);
+        assert!(rec.endpoints.contains(&nat));
+        for ep in &base[..MAX_OWN_ENDPOINTS - 1] {
+            assert!(rec.endpoints.contains(ep), "{ep} kept");
+        }
+        assert!(
+            !rec.endpoints.contains(&base[MAX_OWN_ENDPOINTS - 1]),
+            "the last interface endpoint gives way"
+        );
+    }
+
     #[test]
     fn a_wildcard_listen_advertises_the_hosts_usable_addresses() {
         // #515: a node listening on 0.0.0.0/:: gossiped only that address,
