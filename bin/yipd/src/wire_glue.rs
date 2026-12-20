@@ -4,6 +4,155 @@
 use yip_transport::{FlowClass, Symbol};
 use yip_wire::{Frame, FrameRef};
 
+/// Send each object's first datagram before any repeat of it (#522).
+///
+/// FEC copies and the rest of a multi-symbol object are framed right behind
+/// the first symbol, so a burst of consecutive losses took an object and its
+/// copies together. Within `dgs[start..]`, a datagram with the same `fate`
+/// (object id) and destination as the one framed before it is a repeat; repeats move to the
+/// end, in order, so they leave as far from their object's first datagram as
+/// the batch allows. Nothing is delayed: the batch leaves as one send, and
+/// the extra distance is a few microseconds, well inside the receiver's loss
+/// detector grace. A batch of one object is unchanged.
+pub fn defer_repeats(dgs: &mut Vec<yip_io::poll::EgressDatagram>, start: usize) {
+    use std::cell::RefCell;
+    thread_local! {
+        static TAIL: RefCell<Vec<yip_io::poll::EgressDatagram>> = const { RefCell::new(Vec::new()) };
+        static REPEATS: RefCell<Vec<yip_io::poll::EgressDatagram>> = const { RefCell::new(Vec::new()) };
+    }
+    let Some(tail) = dgs.get(start..) else {
+        return;
+    };
+    if !has_repeats_to_spread(tail) {
+        return;
+    }
+    TAIL.with(|t| {
+        REPEATS.with(|r| {
+            let (mut t, mut r) = (t.borrow_mut(), r.borrow_mut());
+            t.extend(dgs.drain(start..));
+            let mut prev = None;
+            for dg in t.drain(..) {
+                let key = (dg.fate, dg.dst);
+                if prev == Some(key) {
+                    r.push(dg);
+                } else {
+                    dgs.push(dg);
+                }
+                prev = Some(key);
+            }
+            dgs.append(&mut r);
+        });
+    });
+}
+
+/// Whether reordering `tail` would move anything: some datagram repeats the
+/// one before it, but not every one does (a batch of one object is already in
+/// order). The fast path of [`defer_repeats`].
+fn has_repeats_to_spread(tail: &[yip_io::poll::EgressDatagram]) -> bool {
+    let same = |a: &yip_io::poll::EgressDatagram, b: &yip_io::poll::EgressDatagram| {
+        a.fate == b.fate && a.dst == b.dst
+    };
+    tail.windows(2).any(|w| same(&w[0], &w[1])) && !tail.windows(2).all(|w| same(&w[0], &w[1]))
+}
+
+#[cfg(test)]
+mod defer_repeats_tests {
+    use super::{defer_repeats, has_repeats_to_spread};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use yip_io::poll::EgressDatagram;
+
+    fn dgs(fates: &[(u16, u8)]) -> Vec<EgressDatagram> {
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+        fates
+            .iter()
+            .map(|&(fate, tag)| EgressDatagram {
+                fate,
+                dst,
+                bytes: vec![tag],
+            })
+            .collect()
+    }
+    fn order(v: &[EgressDatagram]) -> Vec<(u16, u8)> {
+        v.iter().map(|d| (d.fate, d.bytes[0])).collect()
+    }
+
+    #[test]
+    fn copies_follow_every_first_datagram_in_order() {
+        // objects 1..3, each source (tag 0) then copies (tags 1, 2)
+        let mut v = dgs(&[(1, 0), (1, 1), (2, 0), (3, 0), (3, 1), (3, 2)]);
+        defer_repeats(&mut v, 0);
+        assert_eq!(
+            order(&v),
+            vec![(1, 0), (2, 0), (3, 0), (1, 1), (3, 1), (3, 2)]
+        );
+    }
+
+    #[test]
+    fn only_the_tail_after_start_is_reordered() {
+        let mut v = dgs(&[(9, 0), (9, 1), (1, 0), (1, 1), (2, 0)]);
+        defer_repeats(&mut v, 2);
+        assert_eq!(order(&v), vec![(9, 0), (9, 1), (1, 0), (2, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn nothing_to_spread_is_left_alone() {
+        let one_object = [(5, 0), (5, 1), (5, 2)];
+        let mut v = dgs(&one_object);
+        defer_repeats(&mut v, 0);
+        assert_eq!(order(&v), one_object.to_vec());
+        let no_repeats = [(1, 0), (2, 0), (3, 0)];
+        let mut v = dgs(&no_repeats);
+        defer_repeats(&mut v, 0);
+        assert_eq!(order(&v), no_repeats.to_vec());
+        let mut v = dgs(&no_repeats);
+        defer_repeats(&mut v, 7);
+        assert_eq!(order(&v), no_repeats.to_vec());
+    }
+
+    /// Two datagrams repeat each other only with the same object id AND the
+    /// same destination.
+    fn to(dgs: &mut [EgressDatagram], i: usize, port: u16) {
+        dgs[i].dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    }
+
+    #[test]
+    fn a_repeat_needs_the_same_object_and_destination() {
+        // Object 1 twice to one peer, then object 2 to another: the copy of
+        // object 1 goes after object 2.
+        let mut v = dgs(&[(1, 0), (1, 1), (2, 0)]);
+        to(&mut v, 2, 2);
+        defer_repeats(&mut v, 0);
+        assert_eq!(order(&v), vec![(1, 0), (2, 0), (1, 1)]);
+        // The same object id to two peers is two objects: nothing moves.
+        let mut v = dgs(&[(1, 0), (1, 1), (2, 0)]);
+        to(&mut v, 1, 2);
+        defer_repeats(&mut v, 0);
+        assert_eq!(order(&v), vec![(1, 0), (1, 1), (2, 0)]);
+    }
+
+    #[test]
+    fn has_repeats_to_spread_only_for_a_mix() {
+        assert!(has_repeats_to_spread(&dgs(&[(1, 0), (1, 1), (2, 0)])));
+        assert!(has_repeats_to_spread(&dgs(&[(2, 0), (1, 0), (1, 1)])));
+        // One object, or no repeats at all: already in order.
+        assert!(!has_repeats_to_spread(&dgs(&[(5, 0), (5, 1), (5, 2)])));
+        assert!(!has_repeats_to_spread(&dgs(&[(1, 0), (2, 0), (3, 0)])));
+        assert!(!has_repeats_to_spread(&dgs(&[(1, 0)])));
+        assert!(!has_repeats_to_spread(&[]));
+        // Different destinations: not repeats.
+        let mut v = dgs(&[(1, 0), (1, 1), (2, 0)]);
+        to(&mut v, 2, 2);
+        assert!(has_repeats_to_spread(&v));
+        to(&mut v, 1, 3);
+        assert!(!has_repeats_to_spread(&v));
+        // Different objects to one destination: not repeats either.
+        let mut v = dgs(&[(1, 0), (2, 0), (2, 1)]);
+        to(&mut v, 1, 2);
+        to(&mut v, 2, 2);
+        assert!(has_repeats_to_spread(&v));
+    }
+}
+
 /// Derive the wire codec's (auth_key, hp_key) from the session channel binding.
 /// Both peers compute the same binding, so both derive the same keys.
 pub fn derive_wire_keys(channel_binding: &[u8; 32]) -> ([u8; 16], [u8; 16]) {

@@ -210,6 +210,10 @@ impl EpochSet {
         self.current.fec_unrecoverable_count()
     }
 
+    pub fn fec_adaptive_status(&self) -> yip_proto::control::FecAdaptiveStatus {
+        self.current.fec_adaptive_status()
+    }
+
     pub fn current_obf_key(&self) -> Option<[u8; 16]> {
         self.current.obf_key()
     }
