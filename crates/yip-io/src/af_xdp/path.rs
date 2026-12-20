@@ -125,6 +125,12 @@ pub struct XskQueue {
     /// UDP payload bytes of the frame in each TX chunk (by chunk index), so a
     /// completion counts what was sent.
     tx_payload: Vec<u32>,
+    /// Chunks in the transmit pool: each is in `tx_free`, in `tx_pending`, or
+    /// with the kernel (on the TX or completion ring).
+    tx_pool: usize,
+    /// Chunks in the receive pool: each is in `fill_pending`, or with the
+    /// kernel (on the fill or RX ring).
+    rx_pool: usize,
     /// Frames one TX kick may send in copy mode: 32 unless the kernel took a
     /// larger `XDP_MAX_TX_SKB_BUDGET` (Linux 6.17+).
     tx_budget: u32,
@@ -368,6 +374,8 @@ impl XskQueue {
             fill_pending: (0..half).map(|i| i as u64 * chunk).collect(),
             tx_pending: Vec::with_capacity(64),
             tx_payload: vec![0; half * 2],
+            tx_pool: half,
+            rx_pool: half,
             queue_id,
             tx_budget,
         };
@@ -422,9 +430,21 @@ impl XskQueue {
 
     /// Return completed TX chunks to the transmit pool, adding what they
     /// carried to `done`.
+    ///
+    /// Takes at most as many completions as chunks are with the kernel, so a
+    /// completion ring holding more than that (a kernel or ring bug) can
+    /// neither grow the pool past its size nor keep this loop going.
     fn reap_completions(&mut self, done: &mut Done) {
-        let mut addrs = [0u64; 64];
-        while let Some(n) = NonZeroUsize::new(self.comp.pop_batch(&mut addrs)) {
+        const BATCH: usize = 64;
+        let mut addrs = [0u64; BATCH];
+        let mut in_flight = self
+            .tx_pool
+            .saturating_sub(self.tx_free.len())
+            .saturating_sub(self.tx_pending.len());
+        while let Some(n) =
+            NonZeroUsize::new(self.comp.pop_batch(&mut addrs[..in_flight.min(BATCH)]))
+        {
+            in_flight -= n.get();
             for &a in &addrs[..n.get()] {
                 let a = a & self.chunk_mask;
                 if let Some(&b) = self.tx_payload.get(self.chunk_index(a)) {
@@ -786,14 +806,18 @@ impl XdpPath {
         let mut not_local = 0u64;
         for i in 0..nq {
             let q = &mut self.queues[(self.rr + i) % nq];
-            // Stops once `cap` are delivered: `want` is then 0, and so is
-            // what the ring hands over.
+            // Stops once `cap` are delivered, or once as many descriptors
+            // were taken as the kernel holds chunks (more would be a kernel
+            // or ring bug): `want` is then 0, and so is what the ring hands
+            // over.
+            let mut with_kernel = q.rx_pool.saturating_sub(q.fill_pending.len());
             loop {
-                let want = (cap - n).min(self.rx_descs.len());
+                let want = (cap - n).min(self.rx_descs.len()).min(with_kernel);
                 let Some(got) = NonZeroUsize::new(q.rx.pop_batch(&mut self.rx_descs[..want]))
                 else {
                     break;
                 };
+                with_kernel -= got.get();
                 for d in &self.rx_descs[..got.get()] {
                     let parsed = q.rx_frame(d).and_then(|f| {
                         let u = frame::parse_udp_frame(f).ok()?;
@@ -1817,6 +1841,48 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn rx_takes_no_more_descriptors_than_the_kernel_holds_chunks() {
+        let mut r = rig(1, cfg(8, 2048));
+        let to = "10.0.0.1:4500";
+        let frames: Vec<_> = (0..8u8)
+            .map(|i| (None, udp_frame("198.51.100.7:1", to, &[i])))
+            .collect();
+        let len = frames[0].1.len() as u32;
+        let chunks = r.rx(0, &frames);
+        assert_eq!(r.recv(16).len(), 8);
+        // All 8 chunks are back on the fill ring. A buggy kernel now hands
+        // over descriptors for chunks it never took from there.
+        let bogus = |n: usize| -> Vec<libc::xdp_desc> {
+            chunks[..n]
+                .iter()
+                .map(|&c| libc::xdp_desc {
+                    addr: c + XSK_FRAME_HEADROOM as u64,
+                    len,
+                    options: 0,
+                })
+                .collect()
+        };
+        // The 8 chunks are not in `fill_pending`, so 8 are taken; the fill
+        // ring is full, so all 8 stay pending.
+        assert_eq!(r.k[0].rx.produce(&bogus(8)), 8);
+        assert_eq!(r.recv(16).len(), 8);
+        // Every chunk is now ours: nothing is taken.
+        assert_eq!(r.k[0].rx.produce(&bogus(3)), 3);
+        assert!(r.recv(16).is_empty());
+        assert_eq!(r.k[0].rx.len(), 3);
+        // The kernel takes 5 fill entries; the next call returns 5 chunks to
+        // the fill ring (after its receive pass, which still takes nothing).
+        assert_eq!(r.k[0].fill.consume(5).len(), 5);
+        assert!(r.recv(16).is_empty());
+        assert_eq!(r.k[0].rx.len(), 3);
+        // 5 chunks are with the kernel: of 7 descriptors, 5 are taken.
+        assert_eq!(r.k[0].rx.produce(&bogus(4)), 4);
+        assert_eq!(r.recv(16).len(), 5);
+        assert_eq!(r.k[0].rx.len(), 2);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
     fn frames_that_do_not_fit_their_chunk_or_a_buffer_are_malformed() {
         let mut r = rig(1, cfg(16, 4096));
         let to = "10.0.0.1:4500";
@@ -2030,6 +2096,29 @@ mod tests {
         r.path.service();
         assert_eq!(ld(&r.c().tx_packets), 3);
         assert_eq!(ld(&r.c().tx_bytes), 70);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn completions_beyond_the_frames_in_flight_are_left_on_the_ring() {
+        let mut r = rig(1, cfg(8, 2048));
+        let n = sa("127.0.0.1:9");
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(n, fill(10, 1)), (n, fill(20, 2))], -1).unwrap();
+        let tx = r.tx(0);
+        assert_eq!(tx.len(), 2);
+        // Two frames are with the kernel; it completes them, then three more
+        // entries that match no frame in flight.
+        let bogus = [tx[0].addr, tx[1].addr, tx[0].addr];
+        let mut comp = vec![tx[1].addr, tx[0].addr];
+        comp.extend_from_slice(&bogus);
+        assert_eq!(r.k[0].comp.produce(&comp), 5);
+        r.path.service();
+        assert_eq!(ld(&r.c().tx_packets), 2);
+        assert_eq!(ld(&r.c().tx_bytes), 30);
+        assert_eq!(r.k[0].comp.len(), 3);
+        // The pool is back to its size, no more.
+        assert_eq!(r.path.queues[0].tx_free.len(), 8);
     }
 
     #[test]
