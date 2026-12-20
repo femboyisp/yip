@@ -719,7 +719,7 @@ fn create_peer_manager(
                 cert.clone(),
                 sign_priv,
                 roots.clone(),
-                vec![config.listen],
+                crate::membership::own_endpoints(config.listen, cert, &config.advertise),
             ))
         }
         _ => None,
@@ -972,8 +972,12 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
     };
 
     let mut handles = Vec::with_capacity(num_shards);
+    // One registry for every shard (#514): the data plane of any shard counts
+    // into it, and shard 0's control socket reports the whole node.
+    let shared_metrics = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
 
     for shard_id in 0..num_shards {
+        let shard_metrics = std::sync::Arc::clone(&shared_metrics);
         let sock = sockets.remove(0);
         let tun_dev = tun_queues.remove(0);
         let tx_channels = std::mem::take(&mut tx_matrix[shard_id]);
@@ -1003,6 +1007,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 }
 
                 let mut manager = create_peer_manager(&cfg, &peers, shard_id, &relay_addrs)?;
+                manager.set_metrics(shard_metrics);
                 manager.set_num_shards(num_shards);
                 manager.set_shard_id(shard_id);
                 // `reload` compares the configured port; the rest uses

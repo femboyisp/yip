@@ -1306,7 +1306,10 @@ pub fn dispatch_cmd(
             }
         }
         ControlCmd::ListPeers => {
-            let peers = pm.peer_stats();
+            // The control socket is served by shard 0 (the only shard when
+            // not sharded), which holds only its share of each peer's
+            // traffic: merge in the other shards' reports (#514).
+            let peers = pm.metrics().merged_peer_stats(0, pm.peer_stats());
             ControlResponse::ListPeers { ok: true, peers }
         }
         ControlCmd::AddPeer {
@@ -1676,7 +1679,7 @@ pub fn dispatch_cmd(
             Err(e) => ControlResponse::err(e),
         },
         ControlCmd::GetMetrics { peer } => {
-            let mut stats = pm.peer_stats();
+            let mut stats = pm.metrics().merged_peer_stats(0, pm.peer_stats());
             if let Some(target) = peer {
                 stats.retain(|p| {
                     p.node_addr.to_string() == target
@@ -1697,20 +1700,15 @@ pub fn dispatch_cmd(
             }
         }
         ControlCmd::GetCryptoStatus { peer } => {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            match pm.crypto_status(peer.as_deref(), now_ms) {
+            // The data plane's clock, not wall-clock time: epochs and rekey
+            // rounds are stamped with it (#521).
+            match pm.crypto_status(peer.as_deref(), pm.clock_ms()) {
                 Ok(sessions) => ControlResponse::CryptoStatus { ok: true, sessions },
                 Err(error) => ControlResponse::err(error),
             }
         }
         ControlCmd::TriggerRekey { peer } => {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
+            let now_ms = pm.clock_ms();
             match pm.trigger_rekey(&peer, now_ms) {
                 Ok(message) => ControlResponse::Ack { ok: true, message },
                 Err(error) => ControlResponse::err(error),

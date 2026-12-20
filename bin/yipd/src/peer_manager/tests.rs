@@ -1242,6 +1242,54 @@ fn on_tun_unknown_addr_resolves_admits_and_handshakes() {
     ));
 }
 
+/// #515: a member's mesh IPv4 (its cert's `node_ipv4`) resolves through the
+/// gossip directory too. Before, only IPv6 mesh addresses did, and a member's
+/// IPv4 route was installed only after a handshake, so `ping <member ipv4>`
+/// never started one.
+#[test]
+fn on_tun_unknown_member_ipv4_resolves_admits_and_handshakes() {
+    let ca = test_ca();
+    let local = generate_keypair();
+    let peer = generate_keypair();
+    let peer_ep: SocketAddr = "198.51.100.50:6000".parse().unwrap();
+
+    let mut membership = membership_for(&ca, local.public);
+    let sign_key = SigningKey::from_bytes(&[201u8; 32]);
+    let mut cert = mk_cert(&ca, peer.public, sign_key.verifying_key().to_bytes());
+    cert.set_node_ipv4(Ipv4Addr::new(10, 99, 0, 3), 24);
+    cert.ca_sig = ca.sign(&cert_signing_body(&cert)).to_bytes();
+    let mut rec = Record {
+        node_id: yip_membership::node_id(&peer.public),
+        cert,
+        endpoints: vec![peer_ep],
+        seq: 1,
+        sig: [0u8; 64],
+    };
+    rec.sig = record_sign(&record_signing_body(&rec), &sign_key.to_bytes());
+    assert!(membership.ingest_record(rec, now_secs()));
+
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    let out = pm.on_tun(&ipv4_pkt_to_arr([10, 99, 0, 3]), 0).to_vec();
+    assert_eq!(pm.peers.len(), 1, "resolve+admit created one peer");
+    assert_eq!(pm.peers[0].pubkey, peer.public);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].dst, peer_ep);
+    assert_eq!(out[0].bytes[0], PacketType::HandshakeInit as u8);
+
+    // An address no member's cert grants is still dropped.
+    let out = pm.on_tun(&ipv4_pkt_to_arr([10, 99, 0, 9]), 0).to_vec();
+    assert!(out.is_empty());
+    assert_eq!(pm.peers.len(), 1);
+}
+
 /// (a2) Regression (2c/Task 7): with exactly one already-admitted peer
 /// (e.g. the seed root a mesh node bootstraps to), `on_tun` to a
 /// DIFFERENT, not-yet-known mesh address must NOT be misrouted to that
@@ -3395,6 +3443,53 @@ fn test_trigger_rekey_and_crypto_status() {
     pm.add_peer_with_transport(idle_cfg, None).unwrap();
     let err_idle = pm.trigger_rekey(&idle_hex, 6000).unwrap_err();
     assert!(err_idle.contains("not established (state: Idle)"));
+}
+
+/// #521: `yipctl crypto` and `yipctl rekey` run on the data plane's clock
+/// (milliseconds since the loop started), not on wall-clock Unix time. On Unix
+/// time AGE read as ~55 years, and a manual rekey whose Init was lost was never
+/// resent nor abandoned, which also stopped scheduled rekeys for that peer.
+#[test]
+fn control_crypto_status_and_rekey_use_the_data_plane_clock() {
+    use crate::control::{ControlCmd, ControlResponse};
+    let peer_pub = [2u8; 32];
+    let peer_hex: String = peer_pub.iter().map(|b| format!("{b:02x}")).collect();
+    let (mut pm, _tag, _ep) = pm_with_established_peer([1u8; 32], peer_pub, 120_000);
+    let _ = pm.tick(5_000);
+
+    match pm.handle_control_cmd(ControlCmd::GetCryptoStatus { peer: None }) {
+        ControlResponse::CryptoStatus { sessions, .. } => {
+            assert_eq!(sessions[0].current_epoch_age_secs, Some(5));
+        }
+        other => panic!("expected CryptoStatus, got {other:?}"),
+    }
+
+    match pm.handle_control_cmd(ControlCmd::TriggerRekey {
+        peer: peer_hex.clone(),
+    }) {
+        ControlResponse::Ack { ok: true, .. } => {}
+        other => panic!("expected Ack, got {other:?}"),
+    }
+    let rekey_times = |pm: &PeerManager| match &pm.peers[0].state {
+        PeerSessionState::Established(epochs) => epochs
+            .rekey
+            .as_ref()
+            .map(|r| (r.started_ms, r.last_sent_ms)),
+        _ => None,
+    };
+    assert_eq!(rekey_times(&pm), Some((5_000, 5_000)));
+
+    // The Init is lost: one retry interval later it goes out again ...
+    let _ = pm.tick(5_000 + HANDSHAKE_RETRY_MS);
+    assert_eq!(
+        rekey_times(&pm),
+        Some((5_000, 5_000 + HANDSHAKE_RETRY_MS)),
+        "a lost rekey Init must be resent"
+    );
+    // ... and the round is abandoned after HANDSHAKE_TOTAL_MS, so the
+    // scheduled rekey can run again.
+    let _ = pm.tick(5_000 + HANDSHAKE_TOTAL_MS);
+    assert_eq!(rekey_times(&pm), None, "a stalled rekey must be abandoned");
 }
 
 #[test]
@@ -8216,6 +8311,128 @@ fn fec_adaptive_status_reads_established_peers() {
     let s = pm_a.fec_adaptive_status();
     assert!(s.bulk_proactive);
     assert_eq!(s, own);
+}
+
+#[test]
+fn worker_shard_traffic_reaches_the_shared_per_peer_stats() {
+    // #514: a worker shard carries part of a peer's traffic. Its tick must
+    // publish that peer's counters into the registry every shard shares, or
+    // `yipctl peers` and `top` report 0 B for a busy tunnel.
+    let peer = PeerConfig {
+        public_key: [7u8; 32],
+        endpoint: Some("10.0.0.9:9000".parse().unwrap()),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+    let shared = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
+    let mut shards: Vec<PeerManager> = (0..2)
+        .map(|id| {
+            let kp = generate_keypair();
+            let mut pm = PeerManager::new(
+                kp.private,
+                kp.public,
+                std::slice::from_ref(&peer),
+                TunnelMode::L3Tun,
+                None,
+                None,
+                false,
+            );
+            pm.set_shard_id(id);
+            pm.num_shards = 2;
+            pm.set_metrics(std::sync::Arc::clone(&shared));
+            pm
+        })
+        .collect();
+    shards[1].peers[0].tx_bytes = 9_000;
+    shards[1].peers[0].rx_bytes = 1_000;
+    shards[0].peers[0].tx_bytes = 500;
+    for pm in &mut shards {
+        let _ = pm.tick(1_000);
+    }
+    let stats = shared.get_cached_peer_stats();
+    assert_eq!(stats.len(), 1);
+    assert_eq!((stats[0].tx_bytes, stats[0].rx_bytes), (9_500, 1_000));
+}
+
+/// #514 review: `yipctl metrics` per-peer rows add worker shards' traffic,
+/// and a worker shard's epoch promotion does not count as another rekey.
+#[test]
+fn get_metrics_peer_rows_sum_shards_and_rekeys_count_once() {
+    use crate::control::{ControlCmd, ControlResponse};
+    let mut manager = make_test_peer_manager();
+    let mut worker_view = manager.peer_stats();
+    assert!(!worker_view.is_empty());
+    worker_view[0].tx_bytes = 1_000;
+    let own_tx = manager.peer_stats()[0].tx_bytes;
+    manager.metrics().update_shard_peer_stats(1, worker_view);
+    match manager.handle_control_cmd(ControlCmd::GetMetrics { peer: None }) {
+        ControlResponse::Metrics { metrics, .. } => {
+            assert_eq!(metrics.peers.list[0].tx_bytes, own_tx + 1_000);
+        }
+        other => panic!("expected ControlResponse::Metrics, got: {other:?}"),
+    }
+
+    let before = manager.metrics().snapshot(&[]).crypto.rekeys;
+    manager.set_shard_id(1);
+    manager.note_rekey();
+    assert_eq!(manager.metrics().snapshot(&[]).crypto.rekeys, before);
+    manager.set_shard_id(0);
+    manager.note_rekey();
+    assert_eq!(manager.metrics().snapshot(&[]).crypto.rekeys, before + 1);
+}
+
+/// #515: a member with a single endpoint has no rotation list.
+#[test]
+fn a_member_with_one_endpoint_has_nothing_to_rotate() {
+    let mut pm = pm_without_relays(&[]);
+    let only: SocketAddr = "203.0.113.62:1000".parse().unwrap();
+    pm.admit_member([0x62; 32], vec![only], 0);
+    assert!(!pm.dial_candidates.contains_key(&[0x62; 32]));
+    assert_eq!(pm.peers[pm.peers.len() - 1].endpoint, Some(only));
+}
+
+/// #515: a member that published several endpoints is dialled on each in
+/// turn (public first) while its handshake gets no reply.
+#[test]
+fn an_unanswered_handshake_moves_through_the_members_endpoints() {
+    let mut pm = pm_without_relays(&[]);
+    let private: SocketAddr = "10.0.0.61:1000".parse().unwrap();
+    let public: SocketAddr = "203.0.113.61:1000".parse().unwrap();
+    pm.admit_member([0x61; 32], vec![private, public], 0);
+    let i = pm.peers.len() - 1;
+    assert_eq!(
+        pm.dial_candidates.get(&[0x61; 32]).map(Vec::as_slice),
+        Some(&[public, private][..]),
+        "public first"
+    );
+    let target = pm.peers[i].endpoint.expect("dialled first");
+    let _ = pm
+        .begin_handshake(i, target, false, 0)
+        .expect("handshake starts");
+    let mut seen = Vec::new();
+    for n in 1..=4u64 {
+        let out = pm
+            .tick(n * HANDSHAKE_RETRY_MS + n)
+            .map(<[_]>::to_vec)
+            .unwrap_or_default();
+        if let Some(dg) = out
+            .iter()
+            .find(|d| d.bytes[0] == PacketType::HandshakeInit as u8)
+        {
+            seen.push(dg.dst);
+        }
+    }
+    assert!(
+        seen.contains(&public) && seen.contains(&private),
+        "{seen:?}"
+    );
+    assert!(
+        seen.windows(2).any(|w| w[0] != w[1]),
+        "retries alternate: {seen:?}"
+    );
+    pm.remove_peer(&[0x61; 32]).unwrap();
+    assert!(!pm.dial_candidates.contains_key(&[0x61; 32]));
 }
 
 /// `yipctl top` / `peers` show a peer's certificate state as it is: valid for
