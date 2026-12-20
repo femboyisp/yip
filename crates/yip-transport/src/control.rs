@@ -142,6 +142,14 @@ impl AdaptiveController {
         Self::new_for(params)
     }
 
+    /// Whether the path state allows proactive protection (long path with
+    /// headroom); copies go out when the raw loss is high enough too.
+    #[must_use]
+    pub fn is_proactive(&self) -> bool {
+        let forced = self.too_long_to_repair && self.raw_loss() >= PROACTIVE_DOUBLE_LOSS;
+        (self.proactive || forced) && self.raw_loss() >= PROACTIVE_MIN_LOSS
+    }
+
     /// The current repair ratio (repair symbols per source symbol).
     pub fn ratio(&self) -> f32 {
         self.ratio
@@ -470,6 +478,29 @@ mod tests {
         }
         let pct = f64::from(sent) / (1_800.0 * 100.0) * 100.0;
         assert!(pct < 2.0, "1% loss must not cost {pct:.1}% parity");
+    }
+
+    #[test]
+    fn is_proactive_needs_the_path_state_and_enough_raw_loss() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        c.observe_unprotected(10, 1_000); // 1% raw, above PROACTIVE_MIN_LOSS
+        assert!(!c.is_proactive(), "path state does not allow it");
+        c.set_proactive(true);
+        assert!(c.is_proactive());
+        // Exactly at the threshold still counts.
+        let mut at = AdaptiveController::new_for(FlowClass::Bulk.params());
+        at.set_proactive(true);
+        at.raw_loss = (PROACTIVE_MIN_LOSS * 1_000.0, 1_000.0);
+        assert!(at.is_proactive(), "at the threshold");
+        at.raw_loss = (PROACTIVE_MIN_LOSS * 1_000.0 - 0.01, 1_000.0);
+        assert!(!at.is_proactive(), "just under it");
+        // A path too long to repair forces copies at heavy loss, and says so.
+        let mut f = AdaptiveController::new_for(FlowClass::Bulk.params());
+        f.set_too_long_to_repair(true);
+        f.raw_loss = (PROACTIVE_DOUBLE_LOSS * 1_000.0, 1_000.0);
+        assert!(f.is_proactive(), "forced copies");
+        f.raw_loss = (PROACTIVE_DOUBLE_LOSS * 1_000.0 - 0.01, 1_000.0);
+        assert!(!f.is_proactive(), "not forced under PROACTIVE_DOUBLE_LOSS");
     }
 
     #[test]

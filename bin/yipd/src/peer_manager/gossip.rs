@@ -68,7 +68,7 @@ impl PeerManager {
             };
             if let Some((new_epoch, obf)) = promoted {
                 self.peers[peer_idx].session_obf_key = obf;
-                self.metrics.record_rekey();
+                self.note_rekey();
                 self.metrics.set_current_epoch(new_epoch);
             }
             match opened {
