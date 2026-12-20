@@ -491,6 +491,7 @@ mod tests {
         let ca = SigningKey::from_bytes(&[ca_seed; 32]);
         let ca_pub = ca.verifying_key().to_bytes();
         let mut rs = RootSet {
+            pq_keys: Default::default(),
             roots: vec![(ca_pub, "192.0.2.1:443".parse().unwrap())],
             version: 1,
             ca_sig: [0u8; 64],
