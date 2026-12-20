@@ -298,3 +298,22 @@ fn genkey_piped_into_sign_cert_works() {
         Ok(())
     );
 }
+
+/// No subcommand prints the usage, which documents the roots file's optional
+/// third column (a root's ML-KEM public key, #513).
+#[test]
+fn no_subcommand_prints_usage_with_the_roots_file_format() {
+    let output = Command::new(env!("CARGO_BIN_EXE_yip-ca"))
+        .output()
+        .expect("failed to spawn yip-ca");
+    assert!(!output.status.success());
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        err.contains("usage: yip-ca <genkey|sign-cert|sign-roots"),
+        "{err}"
+    );
+    assert!(
+        err.contains("<pubkey hex> <ip:port> [<pq_public hex>]"),
+        "{err}"
+    );
+}

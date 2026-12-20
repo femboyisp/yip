@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../../crates/yip-transport/src",
+    "crate_root": "gf256.rs",
+    "crate_name": "yip_gf256",
+    "edition": "2021",
+    "source_files": ["gf256.rs"]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": ["add"]
+  },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}

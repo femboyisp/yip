@@ -519,13 +519,18 @@ fn parse_roots_file(contents: &str) -> Result<ParsedRoots, String> {
             return Err(format!("roots file line {line_no}: too many fields"));
         }
         let pk = fixed32(&hex_decode(pk_hex)?, "root pubkey")?;
+        if roots.iter().any(|(seen, _)| *seen == pk) {
+            return Err(format!(
+                "roots file line {line_no}: root {pk_hex} listed twice"
+            ));
+        }
         let addr: SocketAddr = addr_str
             .parse()
             .map_err(|e| format!("roots file line {line_no}: bad address {addr_str:?}: {e}"))?;
         if let Some(pq_hex) = pq_hex {
             let key = hex_decode(pq_hex)
                 .map_err(|e| format!("roots file line {line_no}: bad ML-KEM key: {e}"))?;
-            if !matches!(key.len(), 800 | 1184 | 1568) {
+            if !yip_membership::cert::PQ_KEY_LENS.contains(&key.len()) {
                 return Err(format!(
                     "roots file line {line_no}: ML-KEM key is {} bytes; expected 800, 1184 or 1568 \
                      (the pq_public value `yipd --genkey` prints)",
@@ -721,6 +726,14 @@ fn allocate_from_pool(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_root_listed_twice_is_refused() {
+        let pk = "11".repeat(32);
+        let err = parse_roots_file(&format!("{pk} 192.0.2.1:4000\n{pk} 192.0.2.2:4000\n"))
+            .expect_err("duplicate root");
+        assert!(err.contains("line 2") && err.contains("twice"), "{err}");
+    }
+
     use super::*;
 
     #[test]

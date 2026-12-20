@@ -25,7 +25,10 @@ fn test_peer_manager_transport_helpers() {
         .find(|s| s.public_key == cfg.public_key)
         .unwrap();
     assert_eq!(found2.transport, "TLS (REALITY)");
-    assert_eq!(found2.cert_status, "CA Valid");
+    assert_eq!(
+        found2.cert_status, "static key",
+        "no membership directory: no certificate to show"
+    );
 }
 
 #[test]
@@ -8230,6 +8233,16 @@ fn a_new_session_on_a_carrying_relay_is_announced_on_the_next_tick() {
     assert_eq!(pm.relay_pass_ms, Some(256));
 }
 
+/// #515: a member with a single endpoint has no rotation list.
+#[test]
+fn a_member_with_one_endpoint_has_nothing_to_rotate() {
+    let mut pm = pm_without_relays(&[]);
+    let only: SocketAddr = "203.0.113.62:1000".parse().unwrap();
+    pm.admit_member([0x62; 32], vec![only], 0);
+    assert!(!pm.dial_candidates.contains_key(&[0x62; 32]));
+    assert_eq!(pm.peers[pm.peers.len() - 1].endpoint, Some(only));
+}
+
 /// #515: a member that published several endpoints is dialled on each in
 /// turn (public first) while its handshake gets no reply.
 #[test]
@@ -8271,4 +8284,66 @@ fn an_unanswered_handshake_moves_through_the_members_endpoints() {
     );
     pm.remove_peer(&[0x61; 32]).unwrap();
     assert!(!pm.dial_candidates.contains_key(&[0x61; 32]));
+}
+
+/// `yipctl top` / `peers` show a peer's certificate state as it is: valid for
+/// roots and members whose CA certificate checks out, invalid otherwise.
+#[test]
+fn peer_stats_cert_status_comes_from_membership() {
+    let ca = test_ca();
+    let local = generate_keypair();
+    let root = generate_keypair();
+    let peer = generate_keypair();
+    let peer_ep: SocketAddr = "198.51.100.50:6000".parse().unwrap();
+    let roots = RootSet {
+        pq_keys: Default::default(),
+        roots: vec![(root.public, "198.51.100.1:51820".parse().unwrap())],
+        version: 1,
+        ca_sig: [0u8; 64],
+    };
+    let own_sign = SigningKey::from_bytes(&[200u8; 32]);
+    let own_cert = mk_cert(&ca, local.public, own_sign.verifying_key().to_bytes());
+    let mut membership = Membership::new(
+        vec![ca.verifying_key().to_bytes()],
+        TEST_NET,
+        own_cert,
+        own_sign.to_bytes(),
+        roots,
+        vec!["10.0.0.1:51820".parse().unwrap()],
+    );
+    assert!(membership.ingest_record(
+        mk_record(&ca, 202, peer.public, vec![peer_ep], 1),
+        now_secs()
+    ));
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    let _ = pm.on_tun(&ipv6_pkt_to(node_addr(&peer.public)), 0).to_vec();
+    assert_eq!(pm.peers.len(), 2);
+    let status = |pm: &PeerManager, pk: [u8; 32]| {
+        pm.peer_stats()
+            .into_iter()
+            .find(|s| s.public_key == pk)
+            .unwrap()
+            .cert_status
+    };
+    assert_eq!(status(&pm, root.public), "CA valid", "root");
+    assert_eq!(
+        status(&pm, peer.public),
+        "CA valid",
+        "member with a CA cert"
+    );
+    let stranger = generate_keypair().public;
+    pm.peers[1].pubkey = stranger;
+    assert_eq!(
+        status(&pm, stranger),
+        "CA invalid",
+        "no certificate on record"
+    );
 }
