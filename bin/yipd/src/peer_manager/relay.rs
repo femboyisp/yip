@@ -844,7 +844,7 @@ impl PeerManager {
         }
         if let Some((ep, obf)) = promoted_epoch {
             self.peers[idx].session_obf_key = obf;
-            self.metrics.record_rekey();
+            self.note_rekey();
             self.metrics.set_current_epoch(ep);
         }
         self.egress.clear();

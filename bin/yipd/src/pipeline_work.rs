@@ -201,6 +201,12 @@ fn process_inbound(
 }
 
 fn process_outbound(batch: &mut Batch, work: &mut PipelineBatchWork) {
+    let start = batch.egress.len();
+    process_outbound_framed(batch, work);
+    wire_glue::defer_repeats(&mut batch.egress, start);
+}
+
+fn process_outbound_framed(batch: &mut Batch, work: &mut PipelineBatchWork) {
     OUTBOUND_FEC_ARENA.with(|arena_cell| {
         let mut fec_arena = arena_cell.borrow_mut();
         for item in work.outbound.drain(..) {
@@ -821,5 +827,53 @@ mod tests {
         batch.work_state = Some(Box::new(work));
         stage.process(Direction::Outbound, &mut batch);
         assert_eq!(batch.egress.len(), 3, "1 source + 2 repair symbols");
+    }
+
+    /// #522: within a batch, every object's first datagram leaves before any
+    /// repair symbol, so a loss burst does not take an object and its copies.
+    #[test]
+    fn process_outbound_sends_sources_before_repairs() {
+        let stage = PipelineStageWork;
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41004);
+        let params = FlowParams {
+            symbol_size: 1200,
+            initial_repair_ratio: 0.0,
+            deadline: std::time::Duration::from_millis(10),
+            arq: true,
+        };
+        let mut batch = Batch::new();
+        let mut work = PipelineBatchWork::new();
+        for (i, object_id) in [7u16, 8].into_iter().enumerate() {
+            let (codec, cipher) = test_codec_and_cipher();
+            let payload = b"defer-repeats-order";
+            batch.bufs[i][..payload.len()].copy_from_slice(payload);
+            batch.lens[i] = payload.len();
+            work.outbound.push(OutboundWorkItem {
+                buf_idx: i,
+                pt_len: payload.len(),
+                clamped_syn: None,
+                wire_counter: 90 + i as u64,
+                dst,
+                conn_tag: 0xfeedface,
+                data_type: 2,
+                class: FlowClass::Bulk,
+                object_id,
+                repair: 1,
+                params,
+                codec,
+                cipher,
+            });
+        }
+        batch.count = 2;
+        batch.work_state = Some(Box::new(work));
+        stage.process(Direction::Outbound, &mut batch);
+        let fates: Vec<u16> = batch.egress.iter().map(|d| d.fate).collect();
+        assert_eq!(batch.egress.len(), 4);
+        assert_ne!(
+            fates[0], fates[1],
+            "the second source is not behind the first's copy: {fates:?}"
+        );
+        assert_eq!(fates[0], fates[2]);
+        assert_eq!(fates[1], fates[3]);
     }
 }

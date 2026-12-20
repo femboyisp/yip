@@ -3445,6 +3445,53 @@ fn test_trigger_rekey_and_crypto_status() {
     assert!(err_idle.contains("not established (state: Idle)"));
 }
 
+/// #521: `yipctl crypto` and `yipctl rekey` run on the data plane's clock
+/// (milliseconds since the loop started), not on wall-clock Unix time. On Unix
+/// time AGE read as ~55 years, and a manual rekey whose Init was lost was never
+/// resent nor abandoned, which also stopped scheduled rekeys for that peer.
+#[test]
+fn control_crypto_status_and_rekey_use_the_data_plane_clock() {
+    use crate::control::{ControlCmd, ControlResponse};
+    let peer_pub = [2u8; 32];
+    let peer_hex: String = peer_pub.iter().map(|b| format!("{b:02x}")).collect();
+    let (mut pm, _tag, _ep) = pm_with_established_peer([1u8; 32], peer_pub, 120_000);
+    let _ = pm.tick(5_000);
+
+    match pm.handle_control_cmd(ControlCmd::GetCryptoStatus { peer: None }) {
+        ControlResponse::CryptoStatus { sessions, .. } => {
+            assert_eq!(sessions[0].current_epoch_age_secs, Some(5));
+        }
+        other => panic!("expected CryptoStatus, got {other:?}"),
+    }
+
+    match pm.handle_control_cmd(ControlCmd::TriggerRekey {
+        peer: peer_hex.clone(),
+    }) {
+        ControlResponse::Ack { ok: true, .. } => {}
+        other => panic!("expected Ack, got {other:?}"),
+    }
+    let rekey_times = |pm: &PeerManager| match &pm.peers[0].state {
+        PeerSessionState::Established(epochs) => epochs
+            .rekey
+            .as_ref()
+            .map(|r| (r.started_ms, r.last_sent_ms)),
+        _ => None,
+    };
+    assert_eq!(rekey_times(&pm), Some((5_000, 5_000)));
+
+    // The Init is lost: one retry interval later it goes out again ...
+    let _ = pm.tick(5_000 + HANDSHAKE_RETRY_MS);
+    assert_eq!(
+        rekey_times(&pm),
+        Some((5_000, 5_000 + HANDSHAKE_RETRY_MS)),
+        "a lost rekey Init must be resent"
+    );
+    // ... and the round is abandoned after HANDSHAKE_TOTAL_MS, so the
+    // scheduled rekey can run again.
+    let _ = pm.tick(5_000 + HANDSHAKE_TOTAL_MS);
+    assert_eq!(rekey_times(&pm), None, "a stalled rekey must be abandoned");
+}
+
 #[test]
 fn test_peer_manager_xdp_status_and_mode() {
     let mut pm = testutil::test_peer_manager();
@@ -8231,6 +8278,108 @@ fn a_new_session_on_a_carrying_relay_is_announced_on_the_next_tick() {
     let dg = genuine_relayed(&mut pm_b, node, 600);
     let _ = pm.on_udp(mock_server2(), &dg, 600);
     assert_eq!(pm.relay_pass_ms, Some(256));
+}
+
+/// #522: the adaptive FEC status reads each established peer's current
+/// epoch, and any proactive peer turns the summary's proactive flag on.
+#[test]
+fn fec_adaptive_status_reads_established_peers() {
+    let empty = test_peer_manager().fec_adaptive_status();
+    assert_eq!(empty, yip_proto::control::FecAdaptiveStatus::default());
+
+    let (mut pm_a, ..) = established_pm_pair(u64::MAX);
+    let s = pm_a.fec_adaptive_status();
+    // The fresh 1% raw-loss prior of the peer's Bulk class.
+    assert!(
+        (s.bulk_raw_loss_pct - 1.0).abs() < 1e-4,
+        "{}",
+        s.bulk_raw_loss_pct
+    );
+    assert!(!s.bulk_proactive);
+
+    let PeerSessionState::Established(ref mut epochs) = pm_a.peers[0].state else {
+        panic!("pm_a's peer is established");
+    };
+    epochs.current_mut().transport_mut().set_proactive(true);
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(0.5);
+    let _ = epochs.current_mut().on_tun_packet(&[7u8; 1400], 1);
+    let own = epochs.fec_adaptive_status();
+    assert!(own.source_symbols_tx > 0);
+    let s = pm_a.fec_adaptive_status();
+    assert!(s.bulk_proactive);
+    assert_eq!(s, own);
+}
+
+#[test]
+fn worker_shard_traffic_reaches_the_shared_per_peer_stats() {
+    // #514: a worker shard carries part of a peer's traffic. Its tick must
+    // publish that peer's counters into the registry every shard shares, or
+    // `yipctl peers` and `top` report 0 B for a busy tunnel.
+    let peer = PeerConfig {
+        public_key: [7u8; 32],
+        endpoint: Some("10.0.0.9:9000".parse().unwrap()),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+    let shared = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
+    let mut shards: Vec<PeerManager> = (0..2)
+        .map(|id| {
+            let kp = generate_keypair();
+            let mut pm = PeerManager::new(
+                kp.private,
+                kp.public,
+                std::slice::from_ref(&peer),
+                TunnelMode::L3Tun,
+                None,
+                None,
+                false,
+            );
+            pm.set_shard_id(id);
+            pm.num_shards = 2;
+            pm.set_metrics(std::sync::Arc::clone(&shared));
+            pm
+        })
+        .collect();
+    shards[1].peers[0].tx_bytes = 9_000;
+    shards[1].peers[0].rx_bytes = 1_000;
+    shards[0].peers[0].tx_bytes = 500;
+    for pm in &mut shards {
+        let _ = pm.tick(1_000);
+    }
+    let stats = shared.get_cached_peer_stats();
+    assert_eq!(stats.len(), 1);
+    assert_eq!((stats[0].tx_bytes, stats[0].rx_bytes), (9_500, 1_000));
+}
+
+/// #514 review: `yipctl metrics` per-peer rows add worker shards' traffic,
+/// and a worker shard's epoch promotion does not count as another rekey.
+#[test]
+fn get_metrics_peer_rows_sum_shards_and_rekeys_count_once() {
+    use crate::control::{ControlCmd, ControlResponse};
+    let mut manager = make_test_peer_manager();
+    let mut worker_view = manager.peer_stats();
+    assert!(!worker_view.is_empty());
+    worker_view[0].tx_bytes = 1_000;
+    let own_tx = manager.peer_stats()[0].tx_bytes;
+    manager.metrics().update_shard_peer_stats(1, worker_view);
+    match manager.handle_control_cmd(ControlCmd::GetMetrics { peer: None }) {
+        ControlResponse::Metrics { metrics, .. } => {
+            assert_eq!(metrics.peers.list[0].tx_bytes, own_tx + 1_000);
+        }
+        other => panic!("expected ControlResponse::Metrics, got: {other:?}"),
+    }
+
+    let before = manager.metrics().snapshot(&[]).crypto.rekeys;
+    manager.set_shard_id(1);
+    manager.note_rekey();
+    assert_eq!(manager.metrics().snapshot(&[]).crypto.rekeys, before);
+    manager.set_shard_id(0);
+    manager.note_rekey();
+    assert_eq!(manager.metrics().snapshot(&[]).crypto.rekeys, before + 1);
 }
 
 /// #515: a member with a single endpoint has no rotation list.
