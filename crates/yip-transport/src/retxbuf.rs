@@ -464,4 +464,20 @@ mod tests {
         b.put(7, vec![7, 8], FlowClass::Default, 1, 30);
         assert!(!b.has_plaintext());
     }
+
+    /// The symbol size an object was sent at is kept with it; none recorded
+    /// (or 0) reads as none.
+    #[test]
+    fn retx_keeps_the_symbol_size_an_object_was_sent_at() {
+        let mut b = RetxBuffer::new(16, 2000);
+        b.put(7, vec![1, 2, 3], FlowClass::Bulk, 99, 0);
+        b.put(8, vec![4], FlowClass::Bulk, 100, 0);
+        assert_eq!(b.symbol_size(7), None);
+        b.set_symbol_size(7, 1120);
+        b.set_symbol_size(8, 0);
+        b.set_symbol_size(9, 1448);
+        assert_eq!(b.symbol_size(7), Some(1120));
+        assert_eq!(b.symbol_size(8), None);
+        assert_eq!(b.symbol_size(9), None, "no entry");
+    }
 }

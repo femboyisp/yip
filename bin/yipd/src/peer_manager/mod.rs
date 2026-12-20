@@ -2779,6 +2779,11 @@ impl PeerManager {
         self.blackhole_check = on;
     }
 
+    #[cfg(test)]
+    pub(crate) fn blackhole_check_enabled(&self) -> bool {
+        self.blackhole_check
+    }
+
     /// This node's own self-certifying mesh address, for assigning the
     /// local TUN/TAP device's address.
     pub fn local_addr(&self) -> Ipv6Addr {

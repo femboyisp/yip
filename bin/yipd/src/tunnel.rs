@@ -651,6 +651,9 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
     // Enable anti-DPI obfuscation (3a) when the network `obf_psk` is configured.
     // `None` leaves the manager on the byte-identical 2a/2b/2c plaintext path.
     manager.set_obf_psk(config.obf_psk);
+    // quinn sizes QUIC datagrams itself: the raw-path MTU checks (#536,
+    // #538) do not apply.
+    manager.set_blackhole_check(config.transport != crate::config::TransportMode::Quic);
     // Controllers assign relays only in CA meshes (#386); a `--control`
     // node has CA keys but no roots, hence no membership.
     manager.set_ca_keys_configured(!config.ca_public.is_empty());
@@ -1140,6 +1143,11 @@ mod tests {
         let mut pm = crate::peer_manager::testutil::test_peer_manager();
         configure_manager(&mut pm, &Config::parse(base).unwrap(), true);
         assert!(!pm.ca_keys_configured());
+        // The raw-path MTU checks (#536): on for raw UDP, off under QUIC.
+        assert!(pm.blackhole_check_enabled());
+        let quic = Config::parse(&format!("{base}transport=quic\n")).expect("valid config");
+        configure_manager(&mut pm, &quic, true);
+        assert!(!pm.blackhole_check_enabled());
         assert_eq!(reason("cover_traffic_ms=50\n"), Some("cover_traffic_ms"));
         let defense =
             Config::parse(&format!("{base}{psk}traffic_defense=balanced\n")).expect("valid config");

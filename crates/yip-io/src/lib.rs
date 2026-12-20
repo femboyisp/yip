@@ -675,21 +675,43 @@ pub fn set_no_fragment(sock: &UdpSocket) -> io::Result<()> {
                 libc::IPV6_PMTUDISC_PROBE,
             )?;
         }
-        // On an IPv6 socket this covers IPv4-mapped destinations; it fails on
-        // an IPv6-only one, which has none.
-        match set(
-            libc::IPPROTO_IP,
-            libc::IP_MTU_DISCOVER,
-            libc::IP_PMTUDISC_PROBE,
-        ) {
-            Ok(()) => {}
-            Err(_) if is_v6 => {}
-            Err(e) => return Err(e),
+        // On a dual-stack IPv6 socket this covers IPv4-mapped destinations;
+        // an IPv6-only one has none.
+        if !is_v6 || !is_v6_only(sock)? {
+            set(
+                libc::IPPROTO_IP,
+                libc::IP_MTU_DISCOVER,
+                libc::IP_PMTUDISC_PROBE,
+            )?;
         }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = sock;
     Ok(())
+}
+
+/// Whether the IPv6 socket `sock` is IPv6-only (`IPV6_V6ONLY`).
+#[cfg(target_os = "linux")]
+fn is_v6_only(sock: &UdpSocket) -> io::Result<bool> {
+    let mut value: libc::c_int = 0;
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+        .expect("c_int size fits socklen_t");
+    // SAFETY: `sock` owns an open socket; `value` and `len` are live locals
+    // sized for a `c_int`.
+    let rc = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::IPPROTO_IPV6,
+            libc::IPV6_V6ONLY,
+            std::ptr::from_mut(&mut value).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc == 0 {
+        Ok(value != 0)
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Whether [`set_no_fragment`] is in effect on `sock` (for both families, on
@@ -699,7 +721,7 @@ pub fn is_no_fragment(sock: &UdpSocket) -> io::Result<bool> {
     {
         let fd = sock.as_raw_fd();
         let get = |level: libc::c_int, name: libc::c_int| -> io::Result<libc::c_int> {
-            let mut value: libc::c_int = -1;
+            let mut value: libc::c_int = 0;
             let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
                 .expect("c_int size fits socklen_t");
             // SAFETY: `fd` is a valid open socket owned by `sock`; `value` and
@@ -719,13 +741,11 @@ pub fn is_no_fragment(sock: &UdpSocket) -> io::Result<bool> {
                 Err(io::Error::last_os_error())
             }
         };
-        if sock.local_addr()?.is_ipv6() {
-            if get(libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER)? != libc::IPV6_PMTUDISC_PROBE {
-                return Ok(false);
-            }
-            if let Ok(v4) = get(libc::IPPROTO_IP, libc::IP_MTU_DISCOVER) {
-                return Ok(v4 == libc::IP_PMTUDISC_PROBE);
-            }
+        let is_v6 = sock.local_addr()?.is_ipv6();
+        if is_v6 && get(libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER)? != libc::IPV6_PMTUDISC_PROBE {
+            return Ok(false);
+        }
+        if is_v6 && is_v6_only(sock)? {
             return Ok(true);
         }
         Ok(get(libc::IPPROTO_IP, libc::IP_MTU_DISCOVER)? == libc::IP_PMTUDISC_PROBE)
@@ -844,9 +864,33 @@ mod tests {
         set_no_fragment(&v4).unwrap();
         assert!(is_no_fragment(&v4).unwrap());
         if let Ok(v6) = UdpSocket::bind("[::]:0") {
+            assert!(!is_v6_only(&v6).unwrap() || cfg!(not(target_os = "linux")));
             set_no_fragment(&v6).unwrap();
             assert!(is_no_fragment(&v6).unwrap());
         }
+    }
+
+    /// An IPv6-only socket takes the IPv6 option; it has no IPv4 side.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn set_no_fragment_on_an_ipv6_only_socket() {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let Ok(sock) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) else {
+            return;
+        };
+        sock.set_only_v6(true).unwrap();
+        if sock
+            .bind(&"[::1]:0".parse::<std::net::SocketAddr>().unwrap().into())
+            .is_err()
+        {
+            return; // no IPv6 here
+        }
+        let sock: UdpSocket = sock.into();
+        assert!(is_v6_only(&sock).unwrap());
+        set_no_fragment(&sock).unwrap();
+        assert!(is_no_fragment(&sock).unwrap());
+        let v4 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert!(is_v6_only(&v4).is_err(), "no IPV6_V6ONLY on an IPv4 socket");
     }
 
     use super::*;

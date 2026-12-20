@@ -637,9 +637,8 @@ pub fn flush_tx(
     tx: &mut Vec<EgressDatagram>,
     gso: &mut GsoScratch,
 ) -> io::Result<()> {
-    let held = crate::local_mtu::any_df_clear();
-    if held || tx.iter().any(|dg| dg.df_clear) {
-        send_df_clear_datagrams(udp_fd, tx, held);
+    if crate::local_mtu::any_df_clear() || tx.iter().any(|dg| dg.df_clear) {
+        send_df_clear_datagrams(udp_fd, tx);
     }
     if tx.is_empty() {
         return Ok(());
@@ -702,12 +701,12 @@ pub fn flush_tx(
 
 /// Send, one by one with DF clear, the datagrams of `tx` that ask for it
 /// ([`EgressDatagram::df_clear`]) or go to destinations held with
-/// [`crate::local_mtu::hold_df_clear`] (looked up only when `held`), and
-/// take them out of `tx` (#538). Rare: control-plane datagrams yip cannot
-/// cut, and peers behind a path narrower than yip's smallest datagram.
-fn send_df_clear_datagrams(udp_fd: RawFd, tx: &mut Vec<EgressDatagram>, held: bool) {
+/// [`crate::local_mtu::hold_df_clear`], and take them out of `tx` (#538).
+/// They go before the rest of `tx`. Rare: control-plane datagrams yip
+/// cannot cut, and peers behind a path narrower than yip's smallest datagram.
+fn send_df_clear_datagrams(udp_fd: RawFd, tx: &mut Vec<EgressDatagram>) {
     tx.retain(|dg| {
-        if !dg.df_clear && !(held && crate::local_mtu::is_df_clear(dg.dst)) {
+        if !dg.df_clear && !crate::local_mtu::is_df_clear(dg.dst) {
             return true;
         }
         if let Err(e) = crate::local_mtu::send_df_clear(udp_fd, &dg.bytes, dg.dst) {
@@ -2228,6 +2227,57 @@ mod tests {
             got.sort_unstable();
             assert_eq!(got, [(1, 1200), (3, 1200), (4, 1200)], "gso {gso_on}");
         }
+    }
+
+    /// DF-clear datagrams, flagged or to a held destination, go first and
+    /// one by one; the rest keep their order and batching.
+    #[test]
+    fn flush_tx_sends_df_clear_datagrams_first() {
+        let _serial = crate::local_mtu::DF_CLEAR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let held = UdpSocket::bind("127.0.0.1:0").unwrap();
+        held.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        crate::set_no_fragment(&sock).unwrap();
+        let dg = |b: u8, dst, df_clear| EgressDatagram {
+            fate: u16::from(b),
+            dst,
+            bytes: vec![b; 200],
+            df_clear,
+        };
+        let to = rx.local_addr().unwrap();
+        for gso_on in [false, true] {
+            let mut gso = GsoScratch::new();
+            gso.enabled = gso_on;
+            let mut tx = vec![dg(1, to, false), dg(2, to, false), dg(3, to, true)];
+            flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).unwrap();
+            let mut buf = [0u8; 512];
+            let got: Vec<u8> = (0..3)
+                .map(|_| {
+                    rx.recv(&mut buf).unwrap();
+                    buf[0]
+                })
+                .collect();
+            assert_eq!(got, [3, 1, 2], "gso {gso_on}");
+            assert!(crate::is_no_fragment(&sock).unwrap());
+        }
+        // A held destination: everything to it goes DF-clear, first.
+        let held_to = held.local_addr().unwrap();
+        crate::local_mtu::hold_df_clear(held_to);
+        let mut gso = GsoScratch::new();
+        let mut tx = vec![dg(4, to, false), dg(5, held_to, false)];
+        flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).unwrap();
+        crate::local_mtu::release_df_clear(held_to);
+        let mut buf = [0u8; 512];
+        held.recv(&mut buf).unwrap();
+        assert_eq!(buf[0], 5);
+        rx.recv(&mut buf).unwrap();
+        assert_eq!(buf[0], 4);
     }
 
     /// A GSO run whose segments are larger than the interface MTU, on a

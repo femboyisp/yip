@@ -655,9 +655,6 @@ pub fn run_quic(
     peers: &[([u8; 32], SocketAddr)],
 ) -> io::Result<()> {
     let poller = Epoll::new(sock.as_raw_fd(), tun_fd)?;
-    // quinn sizes datagrams itself; the raw-path MTU black-hole check (#536)
-    // does not apply.
-    manager.set_blackhole_check(false);
 
     let mut qe = QuicEndpoint::new();
     let start = Instant::now();

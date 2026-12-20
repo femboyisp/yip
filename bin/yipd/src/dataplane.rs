@@ -2304,6 +2304,15 @@ impl DataPlane {
     pub fn on_shared_control(&mut self, counter: u64, payload: &[u8], now_ms: u64) -> Outcome<'_> {
         self.control_scratch.clear();
         self.control_scratch.extend_from_slice(payload);
+        // A probe is acknowledged once, by the shard that opened it: an ack
+        // from every shard multiplied each probe by the shard count.
+        if matches!(
+            ControlFrame::decode(payload),
+            Some(ControlFrame::MtuProbe { .. })
+        ) {
+            self.detector.on_control(counter, now_ms);
+            return Outcome::None;
+        }
         self.on_opened_control(counter, now_ms)
     }
 
@@ -3080,10 +3089,10 @@ impl DataPlane {
         // 0xF000 | shard (4 bits) | sequence (8 bits): shards of one peer
         // never reuse each other's ids, so an ack another shard's check is
         // waiting for is not taken for this one's.
-        let shard_bits = u16::try_from(self.shard.0 & 0x0F).unwrap_or(0) << 8;
+        let shard_bits = u16::try_from(self.shard.0 % 16).unwrap_or(0) << 8;
         let mut id = || {
-            self.bh.next_id = self.bh.next_id.wrapping_add(1) & 0x00FF;
-            BH_PROBE_ID_BASE | shard_bits | self.bh.next_id
+            self.bh.next_id = (self.bh.next_id + 1) % 256;
+            BH_PROBE_ID_BASE + shard_bits + self.bh.next_id
         };
         let (large_id, floor_id) = (id(), id());
         let slot = usize::from(self.bh.confirmed + self.bh.silent) % self.bh.earlier_large.len();
@@ -3150,7 +3159,9 @@ impl DataPlane {
         let floor = yip_transport::plpmtu::PLPMTU_LADDER[0];
         let from = self.transport.symbol_size();
         let _ = self.plpmtu.on_blackhole();
-        if from > floor {
+        // Not below the floor (an interface narrower than it, which the
+        // local check cut to): that stays.
+        if from >= floor {
             self.transport.set_symbol_size(floor);
             self.pmtu.on_blackhole_detected();
             self.pmtu.update_confirmed_symbol_size(floor);
@@ -3193,11 +3204,8 @@ impl DataPlane {
             return;
         }
         self.transport.set_symbol_size(to);
-        if to > floor {
-            self.pmtu.on_probe_confirmed(plpmtu_wire_mtu(to));
-        } else {
-            self.pmtu.on_blackhole_detected();
-        }
+        // At the floor this is the floor tier, as `on_blackhole_detected` sets.
+        self.pmtu.on_probe_confirmed(plpmtu_wire_mtu(to));
         self.pmtu.update_confirmed_symbol_size(to);
         self.counters
             .mtu_blackhole_fallbacks
@@ -3277,12 +3285,8 @@ impl DataPlane {
             return false;
         }
         self.transport.set_symbol_size(fit);
-        let floor = yip_transport::plpmtu::PLPMTU_LADDER[0];
-        if fit >= floor {
-            self.pmtu.on_probe_confirmed(plpmtu_wire_mtu(fit));
-        } else {
-            self.pmtu.on_blackhole_detected();
-        }
+        // At or below the floor this is the floor tier.
+        self.pmtu.on_probe_confirmed(plpmtu_wire_mtu(fit));
         self.pmtu.update_confirmed_symbol_size(fit);
         self.counters.mtu_local_fits.fetch_add(1, Ordering::Relaxed);
         let wire = |sym: u16| u16::try_from(u32::from(sym) + overhead).unwrap_or(u16::MAX);
@@ -3319,6 +3323,19 @@ impl DataPlane {
             self.bh.suspect_sym = 0;
         }
         self.bh_enabled = on;
+    }
+
+    /// Whether the black-hole and local MTU checks are on, and where the
+    /// local one looks.
+    #[cfg(test)]
+    pub(crate) fn mtu_checks(&self) -> (bool, bool, Option<(SocketAddr, u32)>) {
+        (self.bh_enabled, self.local_mtu_enabled, self.local_mtu_via)
+    }
+
+    /// Stand in a fallback for the caller to report.
+    #[cfg(test)]
+    pub(crate) fn set_blackhole_note(&mut self, note: BlackholeFallback) {
+        self.blackhole_note = Some(note);
     }
 
     /// The last MTU fallback not yet reported, for the caller to log (this
@@ -6882,6 +6899,187 @@ mod tests {
         let (mut new, _) = dataplane_pair(TunnelMode::L3Tun, false);
         new.adopt_path_state(&mut old);
         assert!(new.df_clear);
+    }
+
+    /// The underlay tier a confirmed symbol size stands for.
+    #[test]
+    fn wire_mtu_tiers() {
+        assert_eq!(plpmtu_wire_mtu(1530), 1500);
+        assert_eq!(plpmtu_wire_mtu(1436), 1500);
+        assert_eq!(plpmtu_wire_mtu(1435), 1280);
+        assert_eq!(plpmtu_wire_mtu(1320), 1280);
+        assert_eq!(plpmtu_wire_mtu(1319), 1184);
+        assert_eq!(plpmtu_wire_mtu(1120), 1184);
+    }
+
+    /// Probe ids: 0xF000, the shard in four bits, a sequence in eight.
+    #[test]
+    fn black_hole_probe_ids_carry_the_shard() {
+        let (mut a, _b) = pair_for_black_hole();
+        a.shard = (21, 32);
+        a.bh.next_id = 254;
+        let ids = |p: [ControlFrame; 2]| {
+            p.map(|f| match f {
+                ControlFrame::MtuProbe { probe_id, .. } => probe_id,
+                _ => panic!("probe"),
+            })
+        };
+        assert_eq!(ids(a.blackhole_round(1448, 0)), [0xF5FF, 0xF500]);
+        assert_eq!(ids(a.blackhole_round(1448, 0)), [0xF501, 0xF502]);
+    }
+
+    /// PLPMTUD giving up on a tier as large as the symbol size starts a
+    /// check; a tier above it does not.
+    #[test]
+    fn failed_tier_at_the_symbol_size_starts_a_check() {
+        let (mut a, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.transport.set_symbol_size(1436);
+        a.plpmtu_tier_failed(1437);
+        assert!(a.blackhole_check(10).is_none());
+        a.plpmtu_tier_failed(1436);
+        assert!(a.blackhole_check(10).is_some());
+    }
+
+    /// A check that finds nothing holds the next one off 1 s, then 2, 4 and
+    /// 8 s; a minute without a check, or a fallback, starts over at 1 s.
+    #[test]
+    fn hold_off_doubles_and_starts_over() {
+        let (mut a, _b) = pair_for_black_hole();
+        let mut t = 100_000;
+        for want in [1_000, 2_000, 4_000, 8_000, 8_000] {
+            a.blackhole_check_done(t, false);
+            assert_eq!(a.bh.holdoff_ms, want);
+            assert_eq!(a.bh.holdoff_until_ms, t + want);
+            t += 1_000;
+        }
+        a.blackhole_check_done(t, true);
+        assert_eq!(a.bh.holdoff_ms, 1_000, "after a fallback");
+        a.blackhole_check_done(t + 1, false);
+        assert_eq!(a.bh.holdoff_ms, 2_000);
+        a.blackhole_check_done(t + 1 + BH_HOLDOFF_RESET_MS - 1, false);
+        assert_eq!(a.bh.holdoff_ms, 4_000, "under a minute");
+        a.blackhole_check_done(t + 1 + 2 * BH_HOLDOFF_RESET_MS, false);
+        assert_eq!(a.bh.holdoff_ms, 1_000, "a minute later");
+    }
+
+    /// Turning the check on again keeps a check in progress; turning it off
+    /// drops it.
+    #[test]
+    fn set_blackhole_check_drops_a_check_only_when_turned_off() {
+        let (mut a, mut b) = pair_for_black_hole();
+        report_large_lost(&mut a, &mut b, 64, 1416, 100);
+        assert!(a.blackhole_check(100).is_some());
+        a.set_blackhole_check(true);
+        assert!(a.bh.round.is_some(), "still running");
+        a.set_blackhole_check(false);
+        a.set_blackhole_check(true);
+        assert!(a.bh.round.is_none(), "dropped");
+        assert_eq!(a.bh.suspect_large, 0);
+    }
+
+    /// A PLPMTUD tier confirmed below the lost size is kept; one as large as
+    /// the lost size, or the floor itself, is not.
+    #[test]
+    fn black_hole_fallback_keeps_a_confirmed_tier_below_the_lost_size() {
+        for (confirmed, lost, to) in [(1320, 1436, 1320), (1436, 1436, 1120), (1120, 1436, 1120)] {
+            let (mut a, _b) = pair_for_black_hole();
+            a.plpmtu = PlpmtuController::new();
+            if confirmed > 1120 {
+                let _ = a.plpmtu.on_ack(1, 1320);
+            }
+            if confirmed > 1320 {
+                let _ = a.plpmtu.on_ack(2, 1436);
+            }
+            assert_eq!(a.plpmtu.current_symbol_size(), confirmed);
+            a.mtu_blackhole_fallback(lost, 1120);
+            assert_eq!(a.transport.symbol_size(), to, "{confirmed} {lost}");
+            let tun = if to == 1320 { 1212 } else { 1184 };
+            assert_eq!(a.pmtu.tun_mtu(), tun, "{confirmed} {lost}");
+            assert_eq!(a.pmtu.confirmed_symbol_size(), to);
+            // Probing starts over from the floor unless a tier is kept.
+            assert_eq!(
+                a.plpmtu.current_symbol_size(),
+                if to == 1320 { 1320 } else { 1120 }
+            );
+        }
+    }
+
+    /// At the floor already, a DF-clear fallback still sets the floor tier.
+    #[test]
+    fn df_clear_fallback_at_the_floor_sets_the_floor_tier() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.transport.set_symbol_size(1120);
+        report_large_lost(&mut a, &mut b, 64, 1416, 100);
+        let _ = run_df_clear_rounds(&mut a, &mut b, 100, 12);
+        assert!(a.df_clear);
+        assert_eq!(a.pmtu.tun_mtu(), 1184);
+        assert_eq!(a.pmtu.confirmed_symbol_size(), 1120);
+    }
+
+    /// A session held DF-clear lets go of the hold when dropped.
+    #[test]
+    fn dropping_a_df_clear_session_releases_the_hold() {
+        let (mut a, _b) = pair_for_black_hole();
+        let peer: SocketAddr = "198.51.100.77:4242".parse().unwrap();
+        a.set_peer_addr(peer);
+        a.set_df_clear(true);
+        assert!(yip_io::local_mtu::is_df_clear(peer));
+        drop(a);
+        assert!(!yip_io::local_mtu::is_df_clear(peer));
+    }
+
+    static MTU_READS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    fn counted_mtu_1500(_: SocketAddr) -> std::io::Result<u32> {
+        MTU_READS.fetch_add(1, Ordering::Relaxed);
+        Ok(1500)
+    }
+
+    /// The interface MTU is read for a new address, then only after a
+    /// refusal toward the peer, once a second at most.
+    #[test]
+    fn local_mtu_is_read_again_only_after_a_refusal() {
+        let (mut a, _b) = pair_at_configured_symbol_size();
+        let peer: SocketAddr = "198.51.100.78:4242".parse().unwrap();
+        a.set_peer_addr(peer);
+        a.local_mtu_lookup = counted_mtu_1500;
+        let reads = || MTU_READS.load(Ordering::Relaxed);
+        let _ = a.tick(10);
+        assert_eq!(reads(), 1, "new address");
+        let _ = a.tick(5_000);
+        assert_eq!(reads(), 1, "nothing refused");
+        yip_io::local_mtu::note_too_big(peer);
+        let _ = a.tick(5_001);
+        assert_eq!(reads(), 2, "refused, a second since the last read");
+        yip_io::local_mtu::note_too_big(peer);
+        let _ = a.tick(5_500);
+        assert_eq!(reads(), 2, "within the second");
+        let _ = a.tick(6_001);
+        assert_eq!(reads(), 3);
+    }
+
+    /// The shard that opens a probe acknowledges it; another shard given
+    /// the same probe does not (one ack per probe, not one per shard).
+    #[test]
+    fn a_shared_probe_is_not_acknowledged_again() {
+        let probe = ControlFrame::MtuProbe {
+            probe_id: 7,
+            target_symbol_size: yip_transport::plpmtu::probe_len(1320),
+            padding: vec![0; yip_transport::plpmtu::probe_padding_len(1320)],
+        };
+        let (mut b, _a) = dataplane_pair(TunnelMode::L3Tun, false);
+        assert!(matches!(
+            b.on_shared_control(5, &probe.encode(), 10),
+            Outcome::None
+        ));
+        let ack = ControlFrame::Capabilities {
+            ratchet: true,
+            seen: true,
+            shards: None,
+        };
+        assert!(matches!(
+            b.on_shared_control(6, &ack.encode(), 11),
+            Outcome::None
+        ));
     }
 
     /// Small losses, or a symbol size already at the floor, start no check.

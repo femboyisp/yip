@@ -1092,4 +1092,32 @@ mod tests {
         t2.adopt_controllers_from(&t1);
         assert!((t2.bulk_repair_ratio() - ratio).abs() < 1e-6);
     }
+
+    /// A repair cut at the size the object was first sent at, not the
+    /// sender's size now (#538): a receiver holding one 1120-byte symbol
+    /// completes the object with it.
+    #[test]
+    fn repair_object_at_uses_the_given_symbol_size() {
+        let ct: Vec<u8> = (0..2000u32).map(|i| (i * 7) as u8).collect();
+        let mut tx = Transport::new(vec![], 1120);
+        let mut inner = vec![0u8; 24];
+        inner[0] = 0x45;
+        inner[1] = 8 << 2; // DSCP 8 -> Bulk
+        let (cls, syms) = tx.encode(&ct, &inner, false, 0);
+        assert_eq!(cls, FlowClass::Bulk);
+        assert_eq!(syms[0].data.len(), 1120);
+        let oid = syms[0].object_id;
+        tx.set_symbol_size(1448);
+        let repair = tx.repair_object_at(&ct, cls, oid, 1, 1120);
+        assert!(!repair.is_empty());
+        assert!(repair
+            .iter()
+            .all(|s| s.object_id == oid && s.data.len() <= 1120));
+        let mut rx = Transport::new(vec![], 1448);
+        let mut out = rx.decode(u64::from(oid), &syms[0], cls, 0);
+        for s in &repair {
+            out = out.or(rx.decode(u64::from(s.object_id), s, cls, 0));
+        }
+        assert_eq!(out.as_deref(), Some(ct.as_slice()));
+    }
 }

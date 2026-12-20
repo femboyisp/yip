@@ -90,6 +90,10 @@ pub fn release_df_clear(dst: SocketAddr) {
     DF_CLEAR_COUNT.store(held.len(), Ordering::Release);
 }
 
+/// Held by tests that hold DF-clear destinations, which are process-wide.
+#[cfg(test)]
+pub(crate) static DF_CLEAR_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 /// Whether any destination is held DF-clear (one atomic load).
 pub fn any_df_clear() -> bool {
     DF_CLEAR_COUNT.load(Ordering::Acquire) != 0
@@ -145,7 +149,7 @@ pub fn send_df_clear(fd: std::os::fd::RawFd, bytes: &[u8], dst: SocketAddr) -> i
                 len,
             )
         };
-        let err = (rc < 0).then(io::Error::last_os_error);
+        let err = (rc == -1).then(io::Error::last_os_error);
         set(probe);
         match err {
             Some(e) if is_dropped_send(&e) => Ok(()),
@@ -266,7 +270,7 @@ mod linux {
     }
 
     /// The name of the interface that has address `ip`.
-    fn interface_with(ip: IpAddr) -> io::Result<std::ffi::CString> {
+    pub(super) fn interface_with(ip: IpAddr) -> io::Result<std::ffi::CString> {
         let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
         // SAFETY: `head` is a valid out-pointer; on success it holds a list
         // that is freed below.
@@ -287,11 +291,10 @@ mod linux {
                 break;
             }
         }
-        if !head.is_null() {
-            // SAFETY: `head` is the list `getifaddrs` returned, freed once,
-            // here; nothing borrowed from it is used after this.
-            unsafe { libc::freeifaddrs(head) };
-        }
+        // SAFETY: `head` is the list `getifaddrs` returned (null for none,
+        // which `freeifaddrs` takes as it takes `free(NULL)`), freed once,
+        // here; nothing borrowed from it is used after this.
+        unsafe { libc::freeifaddrs(head) };
         found.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no interface has the address"))
     }
 }
@@ -322,15 +325,29 @@ mod tests {
 
     #[test]
     fn df_clear_holds_are_counted() {
+        let _serial = DF_CLEAR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let d: SocketAddr = "192.0.2.77:4000".parse().unwrap();
+        let e: SocketAddr = "192.0.2.78:4000".parse().unwrap();
+        assert!(!any_df_clear());
         assert!(!is_df_clear(d));
         hold_df_clear(d);
         hold_df_clear(d);
         assert!(is_df_clear(d) && any_df_clear());
+        assert!(!is_df_clear(e), "only the held destination");
+        // Holds are per destination.
+        hold_df_clear(e);
+        release_df_clear(d);
+        assert!(is_df_clear(e) && is_df_clear(d), "d still held once");
+        release_df_clear(e);
+        assert!(!is_df_clear(e));
+        hold_df_clear(d);
         release_df_clear(d);
         assert!(is_df_clear(d), "one hold left");
         release_df_clear(d);
         assert!(!is_df_clear(d));
+        assert!(!any_df_clear());
     }
 
     /// A DF-clear send leaves the socket not fragmenting afterwards.
@@ -352,5 +369,106 @@ mod tests {
     fn loopback_mtu_is_found() {
         let mtu = interface_mtu_toward("127.0.0.1:9".parse().unwrap()).expect("lo MTU");
         assert!(mtu >= 1280, "lo MTU {mtu}");
+    }
+
+    /// Every IPv4 address `ip` lists maps back to its own interface, not
+    /// just the first one listed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn each_address_maps_to_its_interface() {
+        let Ok(out) = std::process::Command::new("ip")
+            .args(["-o", "-4", "addr", "show"])
+            .output()
+        else {
+            return; // no iproute2 here
+        };
+        let pairs: Vec<(String, std::net::IpAddr)> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split_whitespace().collect();
+                let ip = f.get(3)?.split('/').next()?.parse().ok()?;
+                Some(((*f.get(1)?).to_string(), ip))
+            })
+            .collect();
+        for (name, ip) in &pairs {
+            if pairs.iter().filter(|(_, other)| other == ip).count() > 1 {
+                continue;
+            }
+            let found = linux::interface_with(*ip).expect("listed address");
+            assert_eq!(found.to_str().unwrap(), name.as_str(), "{ip}");
+        }
+        assert!(linux::interface_with("192.0.2.254".parse().unwrap()).is_err());
+    }
+
+    /// The DF option a send toggles: IPv6's for an IPv6 destination, IPv4's
+    /// otherwise, an IPv4-mapped one included.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn df_option_follows_the_destination_family() {
+        let v4 = df_option("192.0.2.1:443".parse().unwrap());
+        let mapped = df_option("[::ffff:192.0.2.1]:443".parse().unwrap());
+        let v6 = df_option("[2001:db8::1]:443".parse().unwrap());
+        let ip = (
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            libc::IP_PMTUDISC_DONT,
+            libc::IP_PMTUDISC_PROBE,
+        );
+        assert_eq!(v4, ip);
+        assert_eq!(mapped, ip);
+        assert_eq!(
+            v6,
+            (
+                libc::IPPROTO_IPV6,
+                libc::IPV6_MTU_DISCOVER,
+                libc::IPV6_PMTUDISC_DONT,
+                libc::IPV6_PMTUDISC_PROBE,
+            )
+        );
+    }
+
+    /// A full buffer, or a datagram still too large, is dropped like a lost
+    /// one; anything else is an error.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropped_sends_are_the_transient_ones() {
+        for errno in [libc::EAGAIN, libc::ENOBUFS, libc::EMSGSIZE] {
+            assert!(
+                is_dropped_send(&io::Error::from_raw_os_error(errno)),
+                "{errno}"
+            );
+        }
+        for errno in [libc::EBADF, libc::ENETUNREACH, libc::EINVAL] {
+            assert!(
+                !is_dropped_send(&io::Error::from_raw_os_error(errno)),
+                "{errno}"
+            );
+        }
+    }
+
+    /// A DF-clear send to an IPv6 destination leaves the socket's IPv6 side
+    /// not fragmenting afterwards.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn df_clear_send_restores_an_ipv6_socket() {
+        let (Ok(rx), Ok(tx)) = (
+            std::net::UdpSocket::bind("[::1]:0"),
+            std::net::UdpSocket::bind("[::1]:0"),
+        ) else {
+            return; // no IPv6 here
+        };
+        crate::set_no_fragment(&tx).unwrap();
+        use std::os::fd::AsRawFd;
+        send_df_clear(tx.as_raw_fd(), b"hi6", rx.local_addr().unwrap()).unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(rx.recv(&mut buf).unwrap(), 3);
+        assert!(crate::is_no_fragment(&tx).unwrap());
+        // A send that fails outright is an error.
+        let err = send_df_clear(-1, b"x", rx.local_addr().unwrap()).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+        // One too large for any datagram (EMSGSIZE) is dropped, not an error.
+        send_df_clear(tx.as_raw_fd(), &vec![0u8; 70_000], rx.local_addr().unwrap())
+            .expect("dropped");
+        assert!(crate::is_no_fragment(&tx).unwrap());
     }
 }

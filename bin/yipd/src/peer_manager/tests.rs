@@ -8257,3 +8257,42 @@ fn peer_stats_cert_status_comes_from_membership() {
         "no certificate on record"
     );
 }
+
+/// The current session of peer 0.
+fn dp0(pm: &mut PeerManager) -> &mut crate::dataplane::DataPlane {
+    match &mut pm.peers[0].state {
+        PeerSessionState::Established(e) => e.current_mut(),
+        _ => panic!("established"),
+    }
+}
+
+/// Each tick tells a session which MTU checks its path takes (#536, #538):
+/// both on a direct path; only the local one, toward the relay server and
+/// counting the wrap, through a relay; neither once turned off (QUIC). A
+/// fallback the session noted is taken (and logged) on the tick.
+#[test]
+fn tick_sets_each_sessions_mtu_checks() {
+    use crate::dataplane::BlackholeFallback;
+    let (mut pm, _tag, ep) = pm_with_established_peer([1; 32], [2; 32], u64::MAX);
+    dp0(&mut pm).set_blackhole_note(BlackholeFallback {
+        peer: ep,
+        from: 1448,
+        to: 1120,
+        lost_len: 1452,
+        passed_len: 1156,
+        local_mtu: None,
+        df_clear: false,
+    });
+    let _ = pm.tick(1_000_000);
+    assert_eq!(dp0(&mut pm).mtu_checks(), (true, true, None));
+    assert!(dp0(&mut pm).take_blackhole_note().is_none(), "taken");
+    pm.set_blackhole_check(false);
+    let _ = pm.tick(2_000_000);
+    assert_eq!(dp0(&mut pm).mtu_checks(), (false, false, None));
+
+    let (mut pm, _local, _peer, _tag) = established_relay_pm(u64::MAX);
+    let _ = pm.tick(1_000_000);
+    let (bh, local, via) = dp0(&mut pm).mtu_checks();
+    assert!(!bh && local, "relay: the local check only");
+    assert_eq!(via, Some((mock_server(), relay::RELAY_SEND_OVERHEAD)));
+}

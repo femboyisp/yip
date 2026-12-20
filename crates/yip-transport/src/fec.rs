@@ -974,9 +974,9 @@ impl FecReassembler {
             break;
         }
 
-        if !self.objects.contains_key(&object_key)
-            && (self.objects.len() >= self.max_objects || self.order.len() >= self.max_objects)
-        {
+        // `order` holds every key in `objects` (and maybe some evicted ones),
+        // so it is at capacity whenever `objects` is.
+        if !self.objects.contains_key(&object_key) && self.order.len() >= self.max_objects {
             while let Some(oldest) = self.order.pop_front() {
                 if let Some(mut st) = self.objects.remove(&oldest) {
                     if !st.done {
@@ -1052,7 +1052,9 @@ impl FecReassembler {
         let held_len = state.shard_len;
         let obj_size = usize::try_from(state.object_size).ok()?;
         let sym = held_len.max(symbol.data.len());
-        if sym == 0 || sym >= obj_size || sym > MAX_SYMBOL_SIZE {
+        // A symbol size at or past the object size fits no layout with the
+        // held symbol, which is shorter than the object: `fits` refuses it.
+        if sym == 0 || sym > MAX_SYMBOL_SIZE {
             return None;
         }
         let k = obj_size.div_ceil(sym);
@@ -1086,9 +1088,8 @@ impl FecReassembler {
         // them now, as `acquire_buffers` does for a known layout, so repair
         // symbols do not allocate one by one.
         state.repair_shards.reserve(k);
-        if state.repair_pool.len() < k {
-            state.repair_pool.resize_with(k, Vec::new);
-        }
+        let pool_len = state.repair_pool.len().max(k);
+        state.repair_pool.resize_with(pool_len, Vec::new);
         for buf in &mut state.repair_pool {
             buf.resize(sym, 0);
         }
@@ -2970,6 +2971,123 @@ mod tests {
         assert_eq!(geometry_from_symbol(1400, 0, 0), None);
         // A full symbol so small that K would not fit a GF(256) codeword.
         assert_eq!(geometry_from_symbol(1400, 0, 5), None);
+        assert_eq!(geometry_from_symbol(255, 0, 1), None, "K = 255");
+        assert_eq!(
+            geometry_from_symbol(254, 0, 1),
+            Some(Known { k: 254, sym: 1 })
+        );
+    }
+
+    /// Source symbol `index` of `ct` cut at `sym`, under `scheme`.
+    fn source_symbol(ct: &[u8], sym: usize, index: usize, scheme: rs::Scheme) -> Symbol {
+        let start = index * sym;
+        Symbol {
+            object_id: 0,
+            object_size: u32::try_from(ct.len()).unwrap(),
+            payload_id: pack_payload_id(u16::try_from(index).unwrap(), scheme.to_u8()),
+            data: ct[start..ct.len().min(start + sym)].to_vec(),
+        }
+    }
+
+    /// A held symbol's object expires: a second symbol after the deadline
+    /// settles nothing, and the object counts as lost when swept; one right
+    /// at the deadline still completes it.
+    #[test]
+    fn pending_object_expires_at_its_deadline() {
+        let ct = ciphertext(2000, 21);
+        let last = source_symbol(&ct, 1120, 1, rs::Scheme::Cauchy);
+        let first = source_symbol(&ct, 1120, 0, rs::Scheme::Cauchy);
+        let mut re = FecReassembler::new(1120, 64);
+        assert_eq!(re.push(3, &last, 0, 1000), None);
+        assert_eq!(
+            re.push(3, &first, 1000, 1000).as_deref(),
+            Some(ct.as_slice())
+        );
+
+        let mut re = FecReassembler::new(1120, 64);
+        assert_eq!(re.push(3, &last, 0, 1000), None);
+        assert_eq!(re.push(3, &first, 1001, 1000), None, "past the deadline");
+        assert_eq!(re.unrecoverable_count(), 0);
+        // Another object sweeps the expired one: never decoded.
+        let other = source_symbol(&ct, 1120, 0, rs::Scheme::Cauchy);
+        let _ = re.push(4, &other, 1002, 1000);
+        assert_eq!(re.unrecoverable_count(), 1);
+    }
+
+    /// A second symbol under another scheme does not settle a held
+    /// symbol's layout (here it would settle the wrong one: 880-byte
+    /// symbols); the right one still completes it.
+    #[test]
+    fn pending_object_ignores_another_schemes_symbol() {
+        let ct = ciphertext(2000, 22);
+        let mut re = FecReassembler::new(1120, 64);
+        let last = source_symbol(&ct, 1120, 1, rs::Scheme::Cauchy);
+        assert_eq!(re.push(3, &last, 0, 1000), None);
+        let other = source_symbol(&ct, 880, 0, rs::Scheme::Pq);
+        assert_eq!(re.push(3, &other, 0, 1000), None);
+        let first = source_symbol(&ct, 1120, 0, rs::Scheme::Cauchy);
+        assert_eq!(re.push(3, &first, 0, 1000).as_deref(), Some(ct.as_slice()));
+    }
+
+    /// P+Q has two repair rows: an index at or past K+2 settles nothing (it
+    /// would settle 880-byte symbols, K=3, here).
+    #[test]
+    fn pending_pq_object_ignores_an_index_past_its_repair_rows() {
+        let ct = ciphertext(2000, 23);
+        let mut re = FecReassembler::new(1120, 64);
+        let last = source_symbol(&ct, 1120, 1, rs::Scheme::Pq);
+        assert_eq!(re.push(3, &last, 0, 1000), None);
+        let mut bogus = source_symbol(&ct, 880, 0, rs::Scheme::Pq);
+        bogus.payload_id = pack_payload_id(5, rs::Scheme::Pq.to_u8());
+        assert_eq!(re.push(3, &bogus, 0, 1000), None);
+        let first = source_symbol(&ct, 1120, 0, rs::Scheme::Pq);
+        assert_eq!(re.push(3, &first, 0, 1000).as_deref(), Some(ct.as_slice()));
+        // Under Cauchy the same index is a repair row, which settles it.
+        let syms = FecEncoder::new().encode(&ct, params_at(FlowClass::Bulk, 880), 3);
+        assert_eq!(syms.len(), 6);
+        assert_eq!(
+            parse_payload_id(&syms[5].payload_id),
+            Some((5, rs::Scheme::Cauchy))
+        );
+        assert_eq!(syms[2].data.len(), 240);
+        let mut re = FecReassembler::new(1120, 64);
+        assert_eq!(re.push(3, &syms[2], 0, 1000), None);
+        assert_eq!(re.push(3, &syms[5], 0, 1000), None);
+        assert_eq!(
+            re.push(3, &syms[0], 0, 1000).as_deref(),
+            Some(ct.as_slice())
+        );
+    }
+
+    /// Symbol sizes up to 65,535 bytes are taken, larger ones are not.
+    #[test]
+    fn pending_object_takes_symbols_up_to_the_largest_size() {
+        for (sym, ok) in [(MAX_SYMBOL_SIZE, true), (MAX_SYMBOL_SIZE + 1, false)] {
+            let ct = ciphertext(sym + 30_000, 24);
+            let mut re = FecReassembler::new(1120, 64);
+            let last = source_symbol(&ct, sym, 1, rs::Scheme::Cauchy);
+            assert_eq!(last.data.len(), 30_000);
+            assert_eq!(re.push(3, &last, 0, 1000), None);
+            let first = source_symbol(&ct, sym, 0, rs::Scheme::Cauchy);
+            let got = re.push(3, &first, 0, 1000);
+            assert_eq!(got.as_deref(), ok.then_some(ct.as_slice()), "{sym}");
+        }
+    }
+
+    /// A symbol claiming another size for an object in flight is dropped,
+    /// whatever its length fits.
+    #[test]
+    fn object_in_flight_keeps_its_size() {
+        let ct = ciphertext(2000, 25);
+        let mut re = FecReassembler::new(1120, 64);
+        let first = source_symbol(&ct, 1120, 0, rs::Scheme::Cauchy);
+        assert_eq!(re.push(3, &first, 0, 1000), None);
+        let other = ciphertext(2240, 26);
+        let wrong = source_symbol(&other, 1120, 1, rs::Scheme::Cauchy);
+        assert_eq!(wrong.data.len(), 1120);
+        assert_eq!(re.push(3, &wrong, 0, 1000), None);
+        let last = source_symbol(&ct, 1120, 1, rs::Scheme::Cauchy);
+        assert_eq!(re.push(3, &last, 0, 1000).as_deref(), Some(ct.as_slice()));
     }
 
     /// A second symbol that fits no layout with the held one is dropped and
