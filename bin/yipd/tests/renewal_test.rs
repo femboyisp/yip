@@ -103,6 +103,7 @@ fn test_cert_status_and_renewal_flow() {
     let now = initial_cert.not_before;
 
     let roots = RootSet {
+        pq_keys: Default::default(),
         version: 1,
         roots: vec![(root_pk, "127.0.0.1:9000".parse().unwrap())],
         ca_sig: [0u8; 64],

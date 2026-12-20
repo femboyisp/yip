@@ -1347,6 +1347,7 @@ async fn requests_without_the_right_credentials_are_refused() {
 fn rootset_hex(ca: &SigningKey, version: u64) -> String {
     use yip_membership::cert::{rootset_signing_body, RootSet};
     let mut rs = RootSet {
+        pq_keys: Default::default(),
         roots: vec![(
             ca.verifying_key().to_bytes(),
             "192.0.2.1:4000".parse().unwrap(),
