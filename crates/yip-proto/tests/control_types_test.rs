@@ -249,6 +249,12 @@ fn test_all_existing_control_response_variants_round_trip() {
             recovered_symbols_rx: 20,
             unrecoverable_burst_drops: 0,
             loss_recovery_rate_pct: 99.5,
+            adaptive: Some(yip_proto::control::FecAdaptiveStatus {
+                source_symbols_tx: 400,
+                repair_symbols_tx: 100,
+                bulk_raw_loss_pct: 1.5,
+                bulk_proactive: true,
+            }),
         },
         ControlResponse::DaitaStatus {
             ok: true,
@@ -817,5 +823,15 @@ fn xdp_status_without_path_counters_still_parses() {
             assert_eq!(path, yip_proto::control::XdpPathCounters::default());
         }
         other => panic!("parsed as {other:?}"),
+    }
+}
+
+/// A pre-0.3.0 daemon's FEC status has no `adaptive` block: it still parses.
+#[test]
+fn fec_status_without_adaptive_block_still_parses() {
+    let old = r#"{"ok":true,"preset":"adaptive","redundancy_pct":12,"data_shards":10,"parity_shards":2,"total_symbols_tx":5,"recovered_symbols_rx":1,"unrecoverable_burst_drops":0,"loss_recovery_rate_pct":100.0}"#;
+    match serde_json::from_str::<ControlResponse>(old).expect("parses") {
+        ControlResponse::FecStatus { adaptive, .. } => assert_eq!(adaptive, None),
+        other => panic!("expected FecStatus, got {other:?}"),
     }
 }
