@@ -209,6 +209,11 @@ pub struct Config {
     /// (8443) if binding the auto-selected 443 fails; an explicit port is
     /// never silently substituted.
     pub listen_port_auto: bool,
+    /// Endpoints a mesh member publishes for other members to dial
+    /// (`advertise=<ip:port>`, repeatable or comma-separated, at most 8). Empty:
+    /// the listen address, or with a wildcard listen every usable interface
+    /// address (#515).
+    pub advertise: Vec<SocketAddr>,
     /// TUN/TAP device name (e.g. `"yip0"`).
     pub device: String,
     /// Tunnel mode selected from `device_kind=tun|tap` (`tun` by default).
@@ -363,6 +368,7 @@ impl std::fmt::Debug for Config {
             .field("peers", &self.peers)
             .field("listen", &self.listen)
             .field("listen_port_auto", &self.listen_port_auto)
+            .field("advertise", &self.advertise)
             .field("device", &self.device)
             .field("device_kind", &self.device_kind)
             .field("rendezvous", &self.rendezvous)
@@ -1077,6 +1083,7 @@ impl Config {
         let mut legacy_pq_public: Option<Vec<u8>> = None;
         let mut listen: Option<SocketAddr> = None;
         let mut listen_port_auto = false;
+        let mut advertise: Vec<SocketAddr> = Vec::new();
         let mut device: Option<String> = None;
         let mut device_kind = TunnelMode::default();
         let mut rendezvous: Option<Rendezvous> = None;
@@ -1228,6 +1235,34 @@ impl Config {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!("invalid listen address: {val}"),
+                        ));
+                    }
+                }
+                "advertise" => {
+                    for part in val.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                        let ep: SocketAddr = part.parse().map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid advertise endpoint {part:?}: {e}"),
+                            )
+                        })?;
+                        if ep.ip().is_unspecified() || ep.port() == 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("advertise endpoint {ep} is not dialable"),
+                            ));
+                        }
+                        if !advertise.contains(&ep) {
+                            advertise.push(ep);
+                        }
+                    }
+                    if advertise.len() > crate::membership::MAX_OWN_ENDPOINTS {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "at most {} advertise endpoints",
+                                crate::membership::MAX_OWN_ENDPOINTS
+                            ),
                         ));
                     }
                 }
@@ -2007,6 +2042,7 @@ impl Config {
             peers,
             listen,
             listen_port_auto,
+            advertise,
             device: device.ok_or_else(|| missing("device"))?,
             device_kind,
             rendezvous,
@@ -3885,6 +3921,44 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         assert_eq!(fingerprinted_vpn_port(655), Some("tinc"));
         assert_eq!(fingerprinted_vpn_port(443), None);
         assert_eq!(fingerprinted_vpn_port(8443), None);
+    }
+
+    #[test]
+    fn advertise_lists_the_endpoints_a_member_publishes() {
+        let base =
+            "local_private=0000000000000000000000000000000000000000000000000000000000000001\n\
+             local_public=0000000000000000000000000000000000000000000000000000000000000002\n\
+             device=yip0\n\
+             peer_public=00000000000000000000000000000000000000000000000000000000000000bb\n\
+             peer_endpoint=198.51.100.2:443\n";
+        let cfg = Config::parse(&format!(
+            "{base}advertise=203.0.113.9:443, [2001:db8::9]:443\nadvertise=203.0.113.9:443\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            cfg.advertise,
+            vec![
+                "203.0.113.9:443".parse::<SocketAddr>().unwrap(),
+                "[2001:db8::9]:443".parse().unwrap()
+            ]
+        );
+        assert!(Config::parse(base).unwrap().advertise.is_empty());
+        for bad in ["0.0.0.0:443", "203.0.113.9:0", "nonsense"] {
+            assert!(
+                Config::parse(&format!("{base}advertise={bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
+        let nine: Vec<String> = (1..=9).map(|i| format!("203.0.113.{i}:443")).collect();
+        assert!(Config::parse(&format!("{base}advertise={}\n", nine.join(","))).is_err());
+        let eight = &nine[..8];
+        assert_eq!(
+            Config::parse(&format!("{base}advertise={}\n", eight.join(",")))
+                .unwrap()
+                .advertise
+                .len(),
+            8
+        );
     }
 
     #[test]

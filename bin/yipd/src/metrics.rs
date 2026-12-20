@@ -16,7 +16,11 @@ pub const MAX_CONCURRENT_HTTP_CLIENTS: usize = 16;
 pub struct MetricsRegistry {
     start_time: Instant,
     /// Swapped whole, so readers hold the lock only to clone the `Arc`.
+    /// With shards, the merge of every shard's latest report (#514).
     cached_peer_stats: RwLock<std::sync::Arc<Vec<crate::peer_manager::PeerStats>>>,
+    /// Each shard's latest per-peer report, indexed by shard id. Shards share
+    /// one registry; each carries part of a peer's traffic.
+    shard_peer_stats: Mutex<Vec<Vec<crate::peer_manager::PeerStats>>>,
     // Traffic
     tx_bytes: AtomicU64,
     rx_bytes: AtomicU64,
@@ -61,6 +65,7 @@ impl MetricsRegistry {
         Self {
             start_time: Instant::now(),
             cached_peer_stats: RwLock::new(std::sync::Arc::new(Vec::new())),
+            shard_peer_stats: Mutex::new(Vec::new()),
             tx_bytes: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
             tx_packets: AtomicU64::new(0),
@@ -88,12 +93,61 @@ impl MetricsRegistry {
         }
     }
 
-    /// Update the cached peer telemetry statistics for exposition fallback.
+    /// Update the cached peer telemetry statistics (a single-shard node).
     pub fn update_peer_stats(&self, stats: Vec<crate::peer_manager::PeerStats>) {
-        let stats = std::sync::Arc::new(stats);
+        self.update_shard_peer_stats(0, stats);
+    }
+
+    /// Record shard `shard`'s latest per-peer statistics and republish the
+    /// merge across shards (#514): counters are summed per peer; state,
+    /// endpoint, RTT and the other descriptive fields come from the lowest
+    /// shard that knows the peer (shard 0 runs handshakes and control).
+    pub fn update_shard_peer_stats(
+        &self,
+        shard: usize,
+        stats: Vec<crate::peer_manager::PeerStats>,
+    ) {
+        let merged = {
+            let mut shards = self
+                .shard_peer_stats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if shards.len() <= shard {
+                shards.resize_with(shard + 1, Vec::new);
+            }
+            shards[shard] = stats;
+            if shards.len() == 1 {
+                shards[0].clone()
+            } else {
+                merge_shard_peer_stats(&shards)
+            }
+        };
         if let Ok(mut lock) = self.cached_peer_stats.write() {
-            *lock = stats;
+            *lock = std::sync::Arc::new(merged);
         }
+    }
+
+    /// `fresh`, shard `shard`'s statistics right now, merged with every other
+    /// shard's latest report (#514). A single-shard node gets `fresh` back.
+    pub fn merged_peer_stats(
+        &self,
+        shard: usize,
+        fresh: Vec<crate::peer_manager::PeerStats>,
+    ) -> Vec<crate::peer_manager::PeerStats> {
+        let shards = self
+            .shard_peer_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if shards.len() <= 1 {
+            return fresh;
+        }
+        let mut all: Vec<Vec<crate::peer_manager::PeerStats>> = shards.clone();
+        drop(shards);
+        if all.len() <= shard {
+            all.resize_with(shard + 1, Vec::new);
+        }
+        all[shard] = fresh;
+        merge_shard_peer_stats(&all)
     }
 
     /// Retrieve the cached peer telemetry statistics.
@@ -854,9 +908,144 @@ fn handle_client(
     Ok(())
 }
 
+/// Per-peer merge of every shard's report, in first-seen order.
+fn merge_shard_peer_stats(
+    shards: &[Vec<crate::peer_manager::PeerStats>],
+) -> Vec<crate::peer_manager::PeerStats> {
+    let mut out: Vec<crate::peer_manager::PeerStats> = Vec::new();
+    let mut index: std::collections::HashMap<[u8; 32], usize> = std::collections::HashMap::new();
+    for report in shards {
+        for p in report {
+            match index.get(&p.public_key) {
+                None => {
+                    index.insert(p.public_key, out.len());
+                    out.push(p.clone());
+                }
+                Some(&i) => {
+                    let m = &mut out[i];
+                    m.tx_bytes = m.tx_bytes.saturating_add(p.tx_bytes);
+                    m.rx_bytes = m.rx_bytes.saturating_add(p.rx_bytes);
+                    m.tx_packets = m.tx_packets.saturating_add(p.tx_packets);
+                    m.rx_packets = m.rx_packets.saturating_add(p.rx_packets);
+                    m.fec_recovered = m.fec_recovered.saturating_add(p.fec_recovered);
+                    m.last_activity_ms = m.last_activity_ms.max(p.last_activity_ms);
+                    if m.rtt_ms.is_none() {
+                        m.rtt_ms = p.rtt_ms;
+                    }
+                    if m.endpoint.is_none() {
+                        m.endpoint = p.endpoint;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stats(
+        key: u8,
+        state: &str,
+        tx: u64,
+        rx: u64,
+        fec: u64,
+        rtt: Option<u32>,
+        active: u64,
+    ) -> crate::peer_manager::PeerStats {
+        crate::peer_manager::PeerStats {
+            public_key: [key; 32],
+            alias: None,
+            endpoint: None,
+            node_addr: std::net::Ipv6Addr::UNSPECIFIED,
+            state: state.to_string(),
+            last_activity_ms: active,
+            tx_bytes: tx,
+            rx_bytes: rx,
+            tx_packets: tx / 100,
+            rx_packets: rx / 100,
+            fec_recovered: fec,
+            transport: "Direct UDP".to_string(),
+            rtt_ms: rtt,
+            fec_ratio_pct: 5,
+            cert_status: "CA Valid".to_string(),
+            allowed_ips: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn shard_peer_stats_are_merged_per_peer() {
+        // #514: with shards, each shard carries part of a peer's traffic and
+        // the control socket must report the sum, not shard 0's share.
+        let reg = MetricsRegistry::new();
+        reg.update_shard_peer_stats(0, vec![stats(1, "established", 0, 10, 0, Some(70), 5)]);
+        reg.update_shard_peer_stats(
+            2,
+            vec![
+                stats(1, "established", 3000, 500, 7, None, 9),
+                stats(2, "idle", 100, 0, 0, None, 1),
+            ],
+        );
+        let merged = reg.get_cached_peer_stats();
+        assert_eq!(merged.len(), 2);
+        let p1 = merged.iter().find(|p| p.public_key == [1; 32]).unwrap();
+        assert_eq!((p1.tx_bytes, p1.rx_bytes, p1.fec_recovered), (3000, 510, 7));
+        assert_eq!((p1.tx_packets, p1.rx_packets), (30, 5));
+        assert_eq!(p1.rtt_ms, Some(70), "descriptive fields come from shard 0");
+        assert_eq!(p1.last_activity_ms, 9, "latest activity across shards");
+        let p2 = merged.iter().find(|p| p.public_key == [2; 32]).unwrap();
+        assert_eq!(p2.tx_bytes, 100, "a peer only one shard knows is kept");
+        // A shard's newer report replaces its older one rather than adding to it.
+        reg.update_shard_peer_stats(2, vec![stats(1, "established", 4000, 500, 7, None, 9)]);
+        let p1 = reg
+            .get_cached_peer_stats()
+            .into_iter()
+            .find(|p| p.public_key == [1; 32])
+            .unwrap();
+        assert_eq!(p1.tx_bytes, 4000);
+    }
+
+    #[test]
+    fn fresh_shard_stats_merge_with_the_other_shards() {
+        // #514: `yipctl peers` asks shard 0, whose own list is fresh but holds
+        // only its share; the other shards' latest reports are added in.
+        let reg = MetricsRegistry::new();
+        reg.update_shard_peer_stats(0, vec![stats(1, "idle", 1, 1, 0, None, 1)]);
+        reg.update_shard_peer_stats(1, vec![stats(1, "established", 800, 200, 4, None, 7)]);
+        let got = reg.merged_peer_stats(0, vec![stats(1, "established", 50, 5, 1, Some(40), 8)]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0].tx_bytes, got[0].rx_bytes, got[0].fec_recovered),
+            (850, 205, 5)
+        );
+        assert_eq!(
+            got[0].state, "established",
+            "shard 0's fresh state, not its stale report"
+        );
+        assert_eq!(got[0].rtt_ms, Some(40));
+    }
+
+    #[test]
+    fn fresh_stats_from_a_shard_not_yet_reported_are_merged_too() {
+        // A shard whose first report has not arrived yet still gets a slot.
+        let reg = MetricsRegistry::new();
+        reg.update_shard_peer_stats(0, vec![stats(1, "established", 10, 1, 0, None, 1)]);
+        reg.update_shard_peer_stats(1, vec![stats(1, "established", 20, 2, 0, None, 1)]);
+        let got = reg.merged_peer_stats(3, vec![stats(1, "established", 300, 3, 0, None, 1)]);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].tx_bytes, got[0].rx_bytes), (330, 6));
+    }
+
+    #[test]
+    fn single_shard_update_still_reports_as_is() {
+        let reg = MetricsRegistry::new();
+        reg.update_peer_stats(vec![stats(1, "established", 42, 7, 1, Some(3), 2)]);
+        let got = reg.get_cached_peer_stats();
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].tx_bytes, got[0].rx_bytes), (42, 7));
+    }
     use std::net::{Ipv6Addr, SocketAddr};
 
     #[test]

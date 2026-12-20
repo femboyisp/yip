@@ -586,6 +586,9 @@ pub struct PeerManager {
     /// Whether mesh membership/discovery is configured (true on all shards when
     /// enabled, even though `membership` itself only lives on shard 0).
     has_membership: bool,
+    /// Every endpoint a discovered member advertised, in dial order (#515).
+    /// A handshake that gets no reply moves to the next one on each retry.
+    dial_candidates: HashMap<[u8; 32], Vec<SocketAddr>>,
     /// Roaming-trial budget window for obfuscated ingress from unknown
     /// sources (see `obf::ROAM_TRIAL_KEYS_PER_SEC`).
     roam_window_start_ms: u64,
@@ -913,6 +916,7 @@ impl PeerManager {
             ca_keys_configured: false,
             last_tick_ms: 0,
             has_membership: membership.is_some(),
+            dial_candidates: HashMap::new(),
             relays: RelaySet::new(
                 rendezvous
                     .map(|r| vec![(r.server_addr().to_string(), r)])
@@ -1082,6 +1086,10 @@ impl PeerManager {
             return;
         }
         endpoints.retain(|ep| !ep.ip().is_unspecified() && ep.port() != 0);
+        crate::membership::dial_order(&mut endpoints);
+        if endpoints.len() > 1 {
+            self.dial_candidates.insert(pubkey, endpoints.clone());
+        }
         let idx = self.peers.len();
         let addr = node_addr(&pubkey);
         let node = node_id(&pubkey);
@@ -2135,11 +2143,7 @@ impl PeerManager {
         std::sync::Arc::clone(&self.metrics)
     }
 
-    /// Set or inject a custom metrics registry.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "metrics registry injection helper")
-    )]
+    /// Use `metrics` as this manager's registry; shards share one (#514).
     pub fn set_metrics(&mut self, metrics: std::sync::Arc<crate::metrics::MetricsRegistry>) {
         self.metrics = metrics;
     }
@@ -2189,6 +2193,15 @@ impl PeerManager {
     }
 
     /// Returns a reference to the membership directory, if configured.
+    /// Count a rekey in the shared metrics. Every shard promotes the epoch
+    /// when traffic under it reaches that shard, so only shard 0's count is
+    /// kept; the shared counter would otherwise grow up to once per shard.
+    fn note_rekey(&self) {
+        if self.shard_id == 0 {
+            self.metrics.record_rekey();
+        }
+    }
+
     pub fn membership(&self) -> Option<&Membership> {
         self.membership.as_ref()
     }
@@ -2706,7 +2719,8 @@ impl PeerManager {
 
         self.refresh_allowed_ips();
         self.sync_ctrl_kernel_routes();
-        self.metrics.update_peer_stats(self.list_peers());
+        self.metrics
+            .update_shard_peer_stats(self.shard_id, self.list_peers());
     }
 
     fn forget_ctrl_peer(&mut self, pk: &[u8; 32]) {
@@ -3237,13 +3251,15 @@ impl PeerManager {
             daita_engine: None,
         });
         self.idle_until_ms.push(0);
-        self.metrics.update_peer_stats(self.list_peers());
+        self.metrics
+            .update_shard_peer_stats(self.shard_id, self.list_peers());
         Ok(())
     }
 
     /// Dynamically remove an existing peer by public key, tearing down any session
     /// and cleaning up internal index mappings without invalidating remaining peer indices.
     pub fn remove_peer(&mut self, pubkey: &[u8; 32]) -> Result<(), &'static str> {
+        self.dial_candidates.remove(pubkey);
         let node = node_id(pubkey);
         let Some(&idx) = self.by_node.get(&node) else {
             return Err("peer not found");
@@ -3282,7 +3298,8 @@ impl PeerManager {
             }
         }
 
-        self.metrics.update_peer_stats(self.list_peers());
+        self.metrics
+            .update_shard_peer_stats(self.shard_id, self.list_peers());
         if self.shard_id == 0 && self.num_shards > 1 {
             self.peer_removals.push(*pubkey);
         }
@@ -3514,7 +3531,8 @@ impl PeerManager {
             &reload_v4,
         );
 
-        self.metrics.update_peer_stats(self.list_peers());
+        self.metrics
+            .update_shard_peer_stats(self.shard_id, self.list_peers());
 
         if self.shard_id == 0 && self.num_shards > 1 {
             self.config_reloads.push(custom_path.map(|s| s.to_string()));
@@ -4357,12 +4375,32 @@ impl PeerManager {
                 // via the normal lazy handshake. Without membership (or if the
                 // dst isn't a mesh address, or isn't in the directory), fall
                 // back to 2a/2b's drop — byte-identical.
-                let resolved = match (self.membership.as_ref(), ipv6_dst(inner)) {
-                    (Some(m), Some(dst)) => m.resolve(&dst),
-                    _ => None,
+                // #515: a member's mesh IPv4 resolves too, and its cert's
+                // IPv4 routes are installed now rather than after the
+                // handshake, so the packet below routes to it.
+                let mut v4_cert = None;
+                let resolved = match self.membership.as_ref() {
+                    Some(m) => match ipv6_dst(inner) {
+                        Some(dst) => m.resolve(&dst),
+                        None => ipv4_dst(inner).and_then(|dst| {
+                            m.resolve_v4(&dst).map(|(info, cert)| {
+                                v4_cert = Some(cert.clone());
+                                info
+                            })
+                        }),
+                    },
+                    None => None,
                 };
                 match resolved {
                     Some(info) => {
+                        // Only the member's own address until the handshake
+                        // verifies it: its advertised subnets wait for that,
+                        // so a member that never answers captures nothing
+                        // else.
+                        if let Some((ip4, _)) = v4_cert.and_then(|c| c.node_ipv4()) {
+                            self.route_table_v4
+                                .set_cert_routes(info.pubkey, vec![(ip4, 32)]);
+                        }
                         self.admit_member(info.pubkey, info.endpoints, now_ms);
                         // The just-admitted peer registered `by_addr`, so this
                         // now resolves to it; re-drive the normal path below.
@@ -4696,6 +4734,24 @@ impl PeerManager {
         }
     }
 
+    /// Publishes this shard's per-peer statistics every 500 ms, or 1 ms per
+    /// peer for big meshes: building every peer's stats is the costliest
+    /// thing a tick does at 5,000 peers. Every shard publishes (#514): the
+    /// data plane of any shard carries part of a peer's traffic.
+    fn publish_peer_stats_if_due(&mut self, now_ms: u64) {
+        let metrics_iv = 500u64.max(u64::try_from(self.peers.len()).unwrap_or(u64::MAX));
+        let since_metrics = now_ms.saturating_sub(self.last_metrics_update_ms);
+        if since_metrics >= metrics_iv
+            || self.last_metrics_update_ms == 0
+            || (self.peer_stats_dirty && since_metrics >= PEER_STATS_DIRTY_MS)
+        {
+            self.peer_stats_dirty = false;
+            self.last_metrics_update_ms = now_ms.max(1);
+            self.metrics
+                .update_shard_peer_stats(self.shard_id, self.list_peers());
+        }
+    }
+
     fn tick_dispatch(&mut self, now_ms: u64) -> Option<&[EgressDatagram]> {
         self.tick_egress.clear();
         self.last_tick_ms = now_ms;
@@ -4705,6 +4761,7 @@ impl PeerManager {
         // path state machine escalation, rekey scheduling, and registration refresh are
         // strictly owned by Shard 0 to prevent multi-shard handshake glare and epoch collisions.
         if self.num_shards > 1 && self.shard_id != 0 {
+            self.publish_peer_stats_if_due(now_ms);
             for i in 0..self.peers.len() {
                 if !self.peer_tick_due(i, now_ms) {
                     continue;
@@ -4755,18 +4812,7 @@ impl PeerManager {
             };
         }
 
-        // Every 500 ms, or 1 ms per peer for big meshes: building every
-        // peer's stats is the costliest thing a tick does at 5,000 peers.
-        let metrics_iv = 500u64.max(u64::try_from(self.peers.len()).unwrap_or(u64::MAX));
-        let since_metrics = now_ms.saturating_sub(self.last_metrics_update_ms);
-        if since_metrics >= metrics_iv
-            || self.last_metrics_update_ms == 0
-            || (self.peer_stats_dirty && since_metrics >= PEER_STATS_DIRTY_MS)
-        {
-            self.peer_stats_dirty = false;
-            self.last_metrics_update_ms = now_ms.max(1);
-            self.metrics.update_peer_stats(self.list_peers());
-        }
+        self.publish_peer_stats_if_due(now_ms);
 
         // ── yip-ctrl live netmap delta sync (#370), off-thread ────────────────
         // Before the relays' turn: the controller's relay list (on a restart,
@@ -4946,6 +4992,15 @@ impl PeerManager {
                         // target the probed `target` address.
                         handshaking.retries = handshaking.retries.saturating_add(1);
                         handshaking.last_sent_ms = now_ms;
+                        if !relay {
+                            let pubkey = self.peers[i].pubkey;
+                            if let Some(next) = self.dial_candidates.get(&pubkey).map(|c| {
+                                c[usize::try_from(handshaking.retries).unwrap_or(0) % c.len()]
+                            }) {
+                                handshaking.target = next;
+                                self.set_endpoint(i, Some(next));
+                            }
+                        }
                         handshaking.retry_ms = if self.obf_key.is_some() {
                             jitter_ms(HANDSHAKE_RETRY_MS)
                         } else {
