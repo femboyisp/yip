@@ -94,6 +94,7 @@ impl PeerManager {
             Some(m) => m.on_gossip(msg, now_secs()),
             None => return DispatchOut::None,
         };
+        self.reconcile_v4_owners();
         if replies.is_empty() {
             return DispatchOut::None;
         }
@@ -183,6 +184,7 @@ impl PeerManager {
             Some(m) => m.on_gossip(msg, now_secs()),
             None => return DispatchOut::None,
         };
+        self.reconcile_v4_owners();
         if replies.is_empty() {
             return DispatchOut::None;
         }

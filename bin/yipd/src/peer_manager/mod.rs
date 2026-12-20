@@ -2914,8 +2914,8 @@ impl PeerManager {
             ctrl_send_nonce: 0,
             ctrl_replay: yip_crypto::ReplayWindow::new(),
         };
-        self.route_table_v4
-            .set_cert_routes(msg.peer_pk, msg.cert_routes_v4.clone());
+        let routes = self.owned_v4_routes(&msg.peer_pk, msg.cert_routes_v4.clone());
+        self.route_table_v4.set_cert_routes(msg.peer_pk, routes);
         self.install_epoch(
             &msg.peer_pk,
             established,

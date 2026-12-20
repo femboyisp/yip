@@ -5,6 +5,7 @@ use super::testutil::*;
 use super::*;
 use ed25519_dalek::{Signer, SigningKey};
 use yip_crypto::{generate_keypair, Keypair};
+use yip_membership::record::{record_signing_body, sign as record_sign};
 use yip_membership::RootSet;
 
 /// What member A looks like from outside its NAT.
@@ -958,4 +959,122 @@ fn a_plain_msg2_reports_an_ipv6_address_next_to_a_pq_cert() {
     assert!(obf_pad_max(wire[0], wire.len()) == 0, "past the obf budget");
     let _ = a.pm.on_udp(r1.ep, wire, 0);
     assert!(a.pm.reflexive.has_report(&r1.kp.public));
+}
+
+// ── Mesh IPv4 ownership (security): the newest cert owns an address ─────
+
+/// A record for `pk`, signed with `[seed; 32]`, whose cert (issued at
+/// `not_before`) claims mesh IPv4 `v4`.
+fn v4_record(pk: [u8; 32], seed: u8, v4: Ipv4Addr, not_before: u64) -> yip_membership::Record {
+    v4_record_seq(pk, seed, v4, not_before, 1)
+}
+
+fn v4_record_seq(
+    pk: [u8; 32],
+    seed: u8,
+    v4: Ipv4Addr,
+    not_before: u64,
+    seq: u64,
+) -> yip_membership::Record {
+    let ca = test_ca();
+    let sign = SigningKey::from_bytes(&[seed; 32]);
+    let mut cert = mk_cert(&ca, pk, sign.verifying_key().to_bytes());
+    cert.not_before = not_before;
+    cert.set_node_ipv4(v4, 24);
+    cert.ca_sig = ca
+        .sign(&yip_membership::cert::cert_signing_body(&cert))
+        .to_bytes();
+    let mut r = yip_membership::Record {
+        node_id: yip_membership::node_id(&pk),
+        cert,
+        endpoints: vec![],
+        seq,
+        sig: [0u8; 64],
+    };
+    let body = record_signing_body(&r);
+    r.sig = record_sign(&body, &sign.to_bytes());
+    r
+}
+
+/// The old holder of a reassigned IPv4 still has a valid cert. A handshake
+/// with it installs its advertised routes but not that address, and an
+/// address route it got before the newer cert arrived is withdrawn once
+/// the newer cert is in the directory.
+#[test]
+fn a_superseded_cert_does_not_route_its_old_mesh_ipv4() {
+    let (mut a, _, _) = mesh();
+    let v4 = Ipv4Addr::new(10, 99, 0, 7);
+    let subnet = (Ipv4Addr::new(10, 50, 0, 0), 24);
+    let old_pk = [30u8; 32];
+    let new_pk = [31u8; 32];
+    let mut old = v4_record(old_pk, 90, v4, 100);
+    old.cert.set_advertised_routes_v4(&[subnet]);
+    let ca = test_ca();
+    old.cert.ca_sig = ca
+        .sign(&yip_membership::cert::cert_signing_body(&old.cert))
+        .to_bytes();
+    let body = record_signing_body(&old);
+    old.sig = record_sign(&body, &[90u8; 32]);
+    let old_cert = old.cert.clone();
+
+    // Only the old holder is known: its handshake routes the address.
+    let m = a.pm.membership.as_mut().unwrap();
+    assert!(m.ingest_record(old, now_secs()));
+    a.pm.install_cert_routes(old_pk, &old_cert);
+    a.pm.reconcile_v4_owners();
+    assert_eq!(a.pm.route_table_v4.lookup(v4), Some(old_pk));
+
+    // The newer cert arrives: the old holder's address route goes.
+    let m = a.pm.membership.as_mut().unwrap();
+    assert!(m.ingest_record(v4_record(new_pk, 91, v4, 200), now_secs()));
+    a.pm.reconcile_v4_owners();
+    assert_eq!(a.pm.route_table_v4.lookup(v4), None);
+    assert_eq!(
+        a.pm.route_table_v4.cert_routes_for(&old_pk),
+        vec![subnet],
+        "its own subnet stays"
+    );
+
+    // A fresh handshake with the superseded cert does not bring it back.
+    a.pm.install_cert_routes(old_pk, &old_cert);
+    assert_eq!(a.pm.route_table_v4.lookup(v4), None);
+    assert_eq!(a.pm.route_table_v4.cert_routes_for(&old_pk), vec![subnet]);
+    // Nor does a sibling shard's copy of its routes.
+    assert_eq!(
+        a.pm.owned_v4_routes(&old_pk, vec![(v4, 32), subnet]),
+        vec![subnet]
+    );
+    assert_eq!(
+        a.pm.owned_v4_routes(&new_pk, vec![(v4, 32)]),
+        vec![(v4, 32)]
+    );
+}
+
+/// The new holder already has a session when its cert reaches the
+/// directory: it gets the address route, taken from the old holder.
+#[test]
+fn the_new_owner_of_a_mesh_ipv4_gets_its_route_when_its_cert_arrives() {
+    let (mut a, mut r1, _) = mesh();
+    assert!(dial(&mut a, &mut r1, "203.0.113.1:443", 0));
+    let v4 = Ipv4Addr::new(10, 99, 0, 7);
+    let old_pk = [30u8; 32];
+    let old = v4_record(old_pk, 90, v4, 100);
+    let old_cert = old.cert.clone();
+    let m = a.pm.membership.as_mut().unwrap();
+    assert!(m.ingest_record(old, now_secs()));
+    a.pm.install_cert_routes(old_pk, &old_cert);
+    a.pm.reconcile_v4_owners();
+    assert_eq!(a.pm.route_table_v4.lookup(v4), Some(old_pk));
+
+    let m = a.pm.membership.as_mut().unwrap();
+    assert!(m.ingest_record(v4_record_seq(r1.kp.public, 11, v4, 200, 100), now_secs()));
+    a.pm.reconcile_v4_owners();
+    assert_eq!(a.pm.route_table_v4.lookup(v4), Some(r1.kp.public));
+    assert!(a.pm.route_table_v4.cert_routes_for(&old_pk).is_empty());
+    // Nothing changed since: a second pass is a no-op.
+    a.pm.reconcile_v4_owners();
+    assert_eq!(
+        a.pm.route_table_v4.cert_routes_for(&r1.kp.public),
+        vec![(v4, 32)]
+    );
 }

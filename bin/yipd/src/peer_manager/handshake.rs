@@ -390,8 +390,7 @@ impl PeerManager {
                 }
                 if let Some(cert) = Cert::decode(initiator_cert) {
                     self.peers[idx].admitted_cert_not_after = Some(cert.not_after);
-                    self.route_table_v4
-                        .set_cert_routes_from_cert(remote_static, &cert);
+                    self.install_cert_routes(remote_static, &cert);
                 }
                 let init_eph = crate::handshake::init_ephemeral(dg).expect(
                     "start_responder already parsed dg's msg1; its leading 32 bytes are `e`",
@@ -460,8 +459,7 @@ impl PeerManager {
                 self.peers[idx].admitted_cert_not_after =
                     decoded_init_cert.as_ref().map(|c| c.not_after);
                 if let Some(ref cert) = decoded_init_cert {
-                    self.route_table_v4
-                        .set_cert_routes_from_cert(remote_static, cert);
+                    self.install_cert_routes(remote_static, cert);
                 }
                 self.peers[idx].cached_resp = Some(resp_pkt.clone());
                 self.peers[idx].cached_resp_init_eph = crate::handshake::init_ephemeral(dg);
@@ -574,8 +572,8 @@ impl PeerManager {
                 self.peers[idx].admitted_cert_not_after =
                     decoded_resp_cert.as_ref().map(|c| c.not_after);
                 if let Some(ref cert) = decoded_resp_cert {
-                    self.route_table_v4
-                        .set_cert_routes_from_cert(self.peers[idx].pubkey, cert);
+                    let pk = self.peers[idx].pubkey;
+                    self.install_cert_routes(pk, cert);
                 }
                 // The responder is authenticated (Noise IK) and admitted:
                 // count its report of our address (#527).

@@ -274,8 +274,17 @@ pub struct Membership {
     directory: HashMap<NodeId, Record>,
     by_addr: HashMap<Ipv6Addr, NodeId>,
     /// `cert.node_ipv4 -> node_id`, for members addressed by mesh IPv4
-    /// (#515). Like `by_addr`, kept in sync on every insert/evict.
+    /// (#515). One owner per address, recomputed from every record that
+    /// claims it on each insert/evict ([`Self::recompute_v4`]): the cert
+    /// issued last (`not_before`) owns it, whatever the gossip order or
+    /// `seq`, and an exact tie leaves it with no owner.
     by_v4: HashMap<std::net::Ipv4Addr, NodeId>,
+    /// Addresses claimed by two certs issued at the same second: no owner,
+    /// warned about once until resolved.
+    v4_contested: std::collections::HashSet<std::net::Ipv4Addr>,
+    /// Bumped whenever `by_v4` or `v4_contested` changes, so the peer
+    /// manager re-checks the routes it installed for mesh IPv4s.
+    v4_generation: u64,
     ca_pubkeys: Vec<[u8; 32]>,
     network_id: [u8; 16],
     roots: RootSet,
@@ -396,6 +405,8 @@ impl Membership {
             directory: HashMap::new(),
             by_addr: HashMap::new(),
             by_v4: HashMap::new(),
+            v4_contested: std::collections::HashSet::new(),
+            v4_generation: 0,
             ca_pubkeys,
             network_id,
             roots,
@@ -566,6 +577,17 @@ impl Membership {
     }
 }
 
+/// Who owns a mesh IPv4 in the directory ([`Membership::v4_claim`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V4Claim {
+    /// No record claims it.
+    Unclaimed,
+    /// The member (by pubkey) whose cert was issued last.
+    Owner([u8; 32]),
+    /// Two certs issued at the same second claim it: no owner.
+    Contested,
+}
+
 /// Standalone registration signer that can be moved across threads.
 #[derive(Clone, Debug)]
 pub struct RegistrationSigner {
@@ -633,6 +655,32 @@ impl Membership {
             },
             &rec.cert,
         ))
+    }
+
+    /// Who owns mesh IPv4 `addr` in the directory (see `by_v4`).
+    pub fn v4_claim(&self, addr: &std::net::Ipv4Addr) -> V4Claim {
+        if self.v4_contested.contains(addr) {
+            return V4Claim::Contested;
+        }
+        match self.by_v4.get(addr).and_then(|nid| self.directory.get(nid)) {
+            Some(rec) => V4Claim::Owner(rec.cert.member_pubkey),
+            None => V4Claim::Unclaimed,
+        }
+    }
+
+    /// Whether a route to `addr` may point at `pubkey`: it owns the address,
+    /// or no record in the directory claims it.
+    pub fn may_route_v4(&self, addr: &std::net::Ipv4Addr, pubkey: &[u8; 32]) -> bool {
+        match self.v4_claim(addr) {
+            V4Claim::Unclaimed => true,
+            V4Claim::Owner(owner) => owner == *pubkey,
+            V4Claim::Contested => false,
+        }
+    }
+
+    /// Changes whenever any mesh IPv4's owner changes.
+    pub fn v4_generation(&self) -> u64 {
+        self.v4_generation
     }
 
     /// Wraps `yip_membership::verify_cert` with this node's configured
@@ -809,18 +857,72 @@ impl Membership {
     fn insert_record(&mut self, rec: Record) {
         let addr = node_addr(&rec.cert.member_pubkey);
         self.by_addr.insert(addr, rec.node_id);
-        // A renewed cert can move the member's IPv4: drop the old entry.
-        if let Some(old) = self.directory.get(&rec.node_id) {
-            if let Some((v4, _)) = old.cert.node_ipv4() {
-                if self.by_v4.get(&v4) == Some(&rec.node_id) {
-                    self.by_v4.remove(&v4);
+        // A renewed cert can move the member's IPv4: the old address is
+        // recomputed without it.
+        let old_v4 = self
+            .directory
+            .get(&rec.node_id)
+            .and_then(|old| old.cert.node_ipv4())
+            .map(|(a, _)| a);
+        let new_v4 = rec.cert.node_ipv4().map(|(a, _)| a);
+        self.directory.insert(rec.node_id, rec);
+        if let Some(v4) = old_v4 {
+            self.recompute_v4(v4);
+        }
+        if let Some(v4) = new_v4.filter(|v4| Some(*v4) != old_v4) {
+            self.recompute_v4(v4);
+        }
+    }
+
+    /// Recompute who owns mesh IPv4 `v4` from every record that claims it:
+    /// the cert with the latest `not_before` (the one issued last, so a
+    /// reassigned address follows its new holder while the old cert is
+    /// still valid). Two certs issued at the same second leave it with no
+    /// owner rather than picking one. Depends only on the certs, so neither
+    /// gossip order nor a `seq` bump can move it.
+    fn recompute_v4(&mut self, v4: std::net::Ipv4Addr) {
+        let mut best: Option<(u64, NodeId)> = None;
+        let mut tied = false;
+        for (nid, rec) in &self.directory {
+            if rec.cert.node_ipv4().map(|(a, _)| a) != Some(v4) {
+                continue;
+            }
+            let nb = rec.cert.not_before;
+            match best {
+                Some((b, _)) if nb < b => {}
+                Some((b, _)) if nb == b => tied = true,
+                _ => {
+                    best = Some((nb, *nid));
+                    tied = false;
                 }
             }
         }
-        if let Some((v4, _)) = rec.cert.node_ipv4() {
-            self.by_v4.insert(v4, rec.node_id);
+        let owner = if tied { None } else { best.map(|(_, nid)| nid) };
+        let before = (
+            self.by_v4.get(&v4).copied(),
+            self.v4_contested.contains(&v4),
+        );
+        match owner {
+            Some(nid) => {
+                self.by_v4.insert(v4, nid);
+            }
+            None => {
+                self.by_v4.remove(&v4);
+            }
         }
-        self.directory.insert(rec.node_id, rec);
+        if tied {
+            if self.v4_contested.insert(v4) {
+                eprintln!(
+                    "yipd: warning: two member certs issued at the same time both claim mesh \
+                     address {v4}; it has no owner until one of them expires or is replaced"
+                );
+            }
+        } else {
+            self.v4_contested.remove(&v4);
+        }
+        if before != (owner, tied) {
+            self.v4_generation = self.v4_generation.wrapping_add(1);
+        }
     }
 
     /// Insert `rec` iff its `node_id` is new or its `seq` strictly exceeds
@@ -849,9 +951,7 @@ impl Membership {
             let addr = node_addr(&rec.cert.member_pubkey);
             self.by_addr.remove(&addr);
             if let Some((v4, _)) = rec.cert.node_ipv4() {
-                if self.by_v4.get(&v4) == Some(nid) {
-                    self.by_v4.remove(&v4);
-                }
+                self.recompute_v4(v4);
             }
             true
         } else {
@@ -1357,6 +1457,157 @@ mod tests {
         assert!(m.evict(&node_id(&[30u8; 32])));
         let (info, _) = m.resolve_v4(&v4).expect("still resolves");
         assert_eq!(info.pubkey, [31u8; 32]);
+    }
+
+    /// A record for member `[member; 32]` whose cert, issued at
+    /// `not_before`, claims mesh IPv4 `v4`.
+    fn v4_record(
+        ca: &SigningKey,
+        net: [u8; 16],
+        v4: std::net::Ipv4Addr,
+        member: u8,
+        not_before: u64,
+        seq: u64,
+    ) -> Record {
+        let sk = SigningKey::from_bytes(&[member.wrapping_add(1); 32]);
+        let mut c = make_cert(
+            ca,
+            [member; 32],
+            sk.verifying_key().to_bytes(),
+            net,
+            not_before,
+            1_000_000,
+        );
+        c.set_node_ipv4(v4, 24);
+        c.ca_sig = ca.sign(&cert_signing_body(&c)).to_bytes();
+        build_signed_record(
+            c,
+            vec!["192.0.2.5:443".parse().unwrap()],
+            seq,
+            &sk.to_bytes(),
+        )
+    }
+
+    fn v4_owner(m: &Membership, v4: &std::net::Ipv4Addr) -> Option<[u8; 32]> {
+        m.resolve_v4(v4).map(|(info, _)| info.pubkey)
+    }
+
+    /// Two live certs for one mesh IPv4 (reassigned before the old cert
+    /// expired): the one issued last owns it, whichever arrives last and
+    /// whatever its seq. Before, the last record ingested took it.
+    #[test]
+    fn the_newer_cert_owns_a_contested_ipv4_whatever_the_gossip_order() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let v4 = std::net::Ipv4Addr::new(10, 99, 0, 7);
+        let old = |seq| v4_record(&ca, net, v4, 30, 100, seq);
+        let new = |seq| v4_record(&ca, net, v4, 31, 200, seq);
+
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        assert!(m.ingest_record(old(1), 500));
+        assert_eq!(v4_owner(&m, &v4), Some([30u8; 32]), "sole claimant");
+        assert!(m.ingest_record(new(1), 500));
+        assert_eq!(v4_owner(&m, &v4), Some([31u8; 32]));
+        assert_eq!(m.v4_claim(&v4), V4Claim::Owner([31u8; 32]));
+
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        assert!(m.ingest_record(new(1), 500));
+        assert!(
+            m.ingest_record(old(50), 500),
+            "the old holder gossips last, at a higher seq"
+        );
+        assert_eq!(v4_owner(&m, &v4), Some([31u8; 32]));
+        assert!(m.may_route_v4(&v4, &[31u8; 32]));
+        assert!(!m.may_route_v4(&v4, &[30u8; 32]));
+    }
+
+    /// A seq bump with the same cert (a re-signed record) moves nothing.
+    #[test]
+    fn a_seq_bump_with_the_same_cert_keeps_the_ipv4_owner() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let v4 = std::net::Ipv4Addr::new(10, 99, 0, 7);
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        assert!(m.ingest_record(v4_record(&ca, net, v4, 31, 200, 1), 500));
+        assert!(m.ingest_record(v4_record(&ca, net, v4, 30, 100, 1), 500));
+        let generation = m.v4_generation();
+        for seq in 2..5 {
+            assert!(m.ingest_record(v4_record(&ca, net, v4, 30, 100, seq), 500));
+            assert_eq!(v4_owner(&m, &v4), Some([31u8; 32]));
+        }
+        assert!(m.ingest_record(v4_record(&ca, net, v4, 31, 200, 2), 500));
+        assert_eq!(v4_owner(&m, &v4), Some([31u8; 32]));
+        assert_eq!(m.v4_generation(), generation, "no ownership change seen");
+    }
+
+    /// Two certs issued at the same second: no owner rather than an
+    /// arbitrary one, until one of them leaves.
+    #[test]
+    fn an_issue_time_tie_leaves_the_ipv4_with_no_owner() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let v4 = std::net::Ipv4Addr::new(10, 99, 0, 7);
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        assert!(m.ingest_record(v4_record(&ca, net, v4, 30, 100, 1), 500));
+        let generation = m.v4_generation();
+        assert!(m.ingest_record(v4_record(&ca, net, v4, 31, 100, 1), 500));
+        assert_eq!(m.v4_claim(&v4), V4Claim::Contested);
+        assert!(m.resolve_v4(&v4).is_none());
+        assert!(!m.may_route_v4(&v4, &[30u8; 32]));
+        assert!(!m.may_route_v4(&v4, &[31u8; 32]));
+        assert_ne!(m.v4_generation(), generation);
+        // A newer cert for a third member settles it.
+        assert!(m.ingest_record(v4_record(&ca, net, v4, 32, 300, 1), 500));
+        assert_eq!(m.v4_claim(&v4), V4Claim::Owner([32u8; 32]));
+        // It leaves: contested again, not handed to either tied cert.
+        assert!(m.evict(&node_id(&[32u8; 32])));
+        assert_eq!(m.v4_claim(&v4), V4Claim::Contested);
+        // One of the tied certs leaves: the other owns it.
+        assert!(m.evict(&node_id(&[30u8; 32])));
+        assert_eq!(m.v4_claim(&v4), V4Claim::Owner([31u8; 32]));
+    }
+
+    /// The owner leaves (evicted, or its cert expires): the address goes
+    /// to the next-newest claimant, not left pointing at nobody.
+    #[test]
+    fn the_ipv4_owner_is_recomputed_when_the_winner_leaves() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let v4 = std::net::Ipv4Addr::new(10, 99, 0, 7);
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        assert!(m.ingest_record(v4_record(&ca, net, v4, 30, 100, 1), 500));
+        assert!(m.ingest_record(v4_record(&ca, net, v4, 31, 200, 1), 500));
+        assert!(m.ingest_record(v4_record(&ca, net, v4, 32, 150, 1), 500));
+        assert_eq!(v4_owner(&m, &v4), Some([31u8; 32]));
+        assert!(m.evict(&node_id(&[31u8; 32])));
+        assert_eq!(v4_owner(&m, &v4), Some([32u8; 32]));
+        assert!(m.evict(&node_id(&[32u8; 32])));
+        assert_eq!(v4_owner(&m, &v4), Some([30u8; 32]));
+        assert!(m.evict(&node_id(&[30u8; 32])));
+        assert_eq!(m.v4_claim(&v4), V4Claim::Unclaimed);
+        assert!(m.may_route_v4(&v4, &[99u8; 32]), "unclaimed: no objection");
+
+        // Expiry: the newer cert lapses first and the older one takes over.
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        let sk = SigningKey::from_bytes(&[32u8; 32]);
+        let mut short = make_cert(
+            &ca,
+            [31u8; 32],
+            sk.verifying_key().to_bytes(),
+            net,
+            200,
+            600,
+        );
+        short.set_node_ipv4(v4, 24);
+        short.ca_sig = ca.sign(&cert_signing_body(&short)).to_bytes();
+        let short = build_signed_record(short, vec![], 1, &sk.to_bytes());
+        assert!(m.ingest_record(v4_record(&ca, net, v4, 30, 100, 1), 500));
+        assert!(m.ingest_record(short, 500));
+        assert_eq!(v4_owner(&m, &v4), Some([31u8; 32]));
+        let far = 600 + clock_skew_secs() + 1;
+        let elsewhere = std::net::Ipv4Addr::new(10, 99, 0, 8);
+        let _ = m.ingest_record(v4_record(&ca, net, elsewhere, 33, 0, 1), far);
+        assert_eq!(v4_owner(&m, &v4), Some([30u8; 32]));
     }
 
     #[test]
