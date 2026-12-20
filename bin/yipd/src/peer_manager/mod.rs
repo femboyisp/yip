@@ -586,6 +586,9 @@ pub struct PeerManager {
     /// Whether mesh membership/discovery is configured (true on all shards when
     /// enabled, even though `membership` itself only lives on shard 0).
     has_membership: bool,
+    /// Every endpoint a discovered member advertised, in dial order (#515).
+    /// A handshake that gets no reply moves to the next one on each retry.
+    dial_candidates: HashMap<[u8; 32], Vec<SocketAddr>>,
     /// Roaming-trial budget window for obfuscated ingress from unknown
     /// sources (see `obf::ROAM_TRIAL_KEYS_PER_SEC`).
     roam_window_start_ms: u64,
@@ -913,6 +916,7 @@ impl PeerManager {
             ca_keys_configured: false,
             last_tick_ms: 0,
             has_membership: membership.is_some(),
+            dial_candidates: HashMap::new(),
             relays: RelaySet::new(
                 rendezvous
                     .map(|r| vec![(r.server_addr().to_string(), r)])
@@ -1082,6 +1086,10 @@ impl PeerManager {
             return;
         }
         endpoints.retain(|ep| !ep.ip().is_unspecified() && ep.port() != 0);
+        crate::membership::dial_order(&mut endpoints);
+        if endpoints.len() > 1 {
+            self.dial_candidates.insert(pubkey, endpoints.clone());
+        }
         let idx = self.peers.len();
         let addr = node_addr(&pubkey);
         let node = node_id(&pubkey);
@@ -3244,6 +3252,7 @@ impl PeerManager {
     /// Dynamically remove an existing peer by public key, tearing down any session
     /// and cleaning up internal index mappings without invalidating remaining peer indices.
     pub fn remove_peer(&mut self, pubkey: &[u8; 32]) -> Result<(), &'static str> {
+        self.dial_candidates.remove(pubkey);
         let node = node_id(pubkey);
         let Some(&idx) = self.by_node.get(&node) else {
             return Err("peer not found");
@@ -4359,12 +4368,32 @@ impl PeerManager {
                 // via the normal lazy handshake. Without membership (or if the
                 // dst isn't a mesh address, or isn't in the directory), fall
                 // back to 2a/2b's drop — byte-identical.
-                let resolved = match (self.membership.as_ref(), ipv6_dst(inner)) {
-                    (Some(m), Some(dst)) => m.resolve(&dst),
-                    _ => None,
+                // #515: a member's mesh IPv4 resolves too, and its cert's
+                // IPv4 routes are installed now rather than after the
+                // handshake, so the packet below routes to it.
+                let mut v4_cert = None;
+                let resolved = match self.membership.as_ref() {
+                    Some(m) => match ipv6_dst(inner) {
+                        Some(dst) => m.resolve(&dst),
+                        None => ipv4_dst(inner).and_then(|dst| {
+                            m.resolve_v4(&dst).map(|(info, cert)| {
+                                v4_cert = Some(cert.clone());
+                                info
+                            })
+                        }),
+                    },
+                    None => None,
                 };
                 match resolved {
                     Some(info) => {
+                        // Only the member's own address until the handshake
+                        // verifies it: its advertised subnets wait for that,
+                        // so a member that never answers captures nothing
+                        // else.
+                        if let Some((ip4, _)) = v4_cert.and_then(|c| c.node_ipv4()) {
+                            self.route_table_v4
+                                .set_cert_routes(info.pubkey, vec![(ip4, 32)]);
+                        }
                         self.admit_member(info.pubkey, info.endpoints, now_ms);
                         // The just-admitted peer registered `by_addr`, so this
                         // now resolves to it; re-drive the normal path below.
@@ -4956,6 +4985,15 @@ impl PeerManager {
                         // target the probed `target` address.
                         handshaking.retries = handshaking.retries.saturating_add(1);
                         handshaking.last_sent_ms = now_ms;
+                        if !relay {
+                            let pubkey = self.peers[i].pubkey;
+                            if let Some(next) = self.dial_candidates.get(&pubkey).map(|c| {
+                                c[usize::try_from(handshaking.retries).unwrap_or(0) % c.len()]
+                            }) {
+                                handshaking.target = next;
+                                self.set_endpoint(i, Some(next));
+                            }
+                        }
                         handshaking.retry_ms = if self.obf_key.is_some() {
                             jitter_ms(HANDSHAKE_RETRY_MS)
                         } else {
