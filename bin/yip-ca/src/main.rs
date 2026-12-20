@@ -50,7 +50,7 @@ fn usage() -> String {
      \n\
      yip-ca genkey\n\
      yip-ca sign-cert --member <hex32> --member-sign <hex32> --network <hex16> (--days <N> | --secs <N>) [--ca-private <hex>] [--pq-key <hex>] [--node-ipv4 <ip/cidr>] [--ipv4-pool <net/cidr> [--pool-state <file>]] [--advertise-routes <cidr,...>]\n\
-     yip-ca sign-roots --roots <file> --version <N> [--ca-private <hex>]\n\
+     yip-ca sign-roots --roots <file> --version <N> [--ca-private <hex>]   (file lines: <pubkey hex> <ip:port> [<pq_public hex>])\n\
      yip-ca dealer-gen --threshold <T> --signers <N> --out-dir <DIR>\n\
      yip-ca serve --role coordinator --bind <ADDR> --threshold <T> --pubkey <FILE> [--admin-pubkey <hex32>] [--max-ttl <SECS>]\n\
      yip-ca serve --role signer --coordinator <ADDR> --key <FILE> --pubkey <FILE> [--admin-pubkey <hex32>] [--max-ttl <SECS>]\n\
@@ -474,9 +474,10 @@ fn cmd_sign_roots(args: &[String]) -> Result<(), String> {
 
     let contents = std::fs::read_to_string(roots_path)
         .map_err(|e| format!("failed to read roots file {roots_path:?}: {e}"))?;
-    let roots = parse_roots_file(&contents)?;
+    let (roots, pq_keys) = parse_roots_file(&contents)?;
 
     let mut rootset = RootSet {
+        pq_keys,
         roots,
         version,
         ca_sig: [0u8; 64],
@@ -490,8 +491,16 @@ fn cmd_sign_roots(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_roots_file(contents: &str) -> Result<Vec<([u8; 32], SocketAddr)>, String> {
+/// Roots and their ML-KEM keys from a roots file: one root per line,
+/// `<x25519 pubkey hex> <ip:port> [<ml-kem public key hex>]` (#513).
+type ParsedRoots = (
+    Vec<([u8; 32], SocketAddr)>,
+    std::collections::BTreeMap<[u8; 32], Vec<u8>>,
+);
+
+fn parse_roots_file(contents: &str) -> Result<ParsedRoots, String> {
     let mut roots = Vec::new();
+    let mut pq_keys = std::collections::BTreeMap::new();
     for (idx, raw_line) in contents.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.trim();
@@ -505,16 +514,34 @@ fn parse_roots_file(contents: &str) -> Result<Vec<([u8; 32], SocketAddr)>, Strin
         let addr_str = fields
             .next()
             .ok_or_else(|| format!("roots file line {line_no}: missing address field"))?;
+        let pq_hex = fields.next();
         if fields.next().is_some() {
             return Err(format!("roots file line {line_no}: too many fields"));
         }
         let pk = fixed32(&hex_decode(pk_hex)?, "root pubkey")?;
+        if roots.iter().any(|(seen, _)| *seen == pk) {
+            return Err(format!(
+                "roots file line {line_no}: root {pk_hex} listed twice"
+            ));
+        }
         let addr: SocketAddr = addr_str
             .parse()
             .map_err(|e| format!("roots file line {line_no}: bad address {addr_str:?}: {e}"))?;
+        if let Some(pq_hex) = pq_hex {
+            let key = hex_decode(pq_hex)
+                .map_err(|e| format!("roots file line {line_no}: bad ML-KEM key: {e}"))?;
+            if !yip_membership::cert::PQ_KEY_LENS.contains(&key.len()) {
+                return Err(format!(
+                    "roots file line {line_no}: ML-KEM key is {} bytes; expected 800, 1184 or 1568 \
+                     (the pq_public value `yipd --genkey` prints)",
+                    key.len()
+                ));
+            }
+            pq_keys.insert(pk, key);
+        }
         roots.push((pk, addr));
     }
-    Ok(roots)
+    Ok((roots, pq_keys))
 }
 
 // --- shared helpers -------------------------------------------------------
@@ -699,6 +726,14 @@ fn allocate_from_pool(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_root_listed_twice_is_refused() {
+        let pk = "11".repeat(32);
+        let err = parse_roots_file(&format!("{pk} 192.0.2.1:4000\n{pk} 192.0.2.2:4000\n"))
+            .expect_err("duplicate root");
+        assert!(err.contains("line 2") && err.contains("twice"), "{err}");
+    }
+
     use super::*;
 
     #[test]

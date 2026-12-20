@@ -41,12 +41,10 @@ impl PeerManager {
         // only establishes the wire format).
         let payload = crate::handshake::frame_init_payload(&cert);
         let kem = self.peers[idx].kem;
-        let remote_pq_ek = self.peers[idx].pq_public_key.as_deref().or_else(|| {
-            self.membership
-                .as_ref()
-                .and_then(|m| m.record_for(&pubkey))
-                .and_then(|rec| rec.cert.pq_encaps_key())
-        });
+        let remote_pq_ek = self.peers[idx]
+            .pq_public_key
+            .as_deref()
+            .or_else(|| self.membership.as_ref().and_then(|m| m.pq_key_for(&pubkey)));
         #[cfg(test)]
         let test_ek_holder;
         #[cfg(test)]
@@ -1309,6 +1307,7 @@ mod tests {
         let root_ep: SocketAddr = "198.51.100.1:51820".parse().unwrap();
 
         let roots = RootSet {
+            pq_keys: Default::default(),
             roots: vec![(root.public, root_ep)],
             version: 1,
             ca_sig: [0u8; 64],
@@ -1376,6 +1375,7 @@ mod tests {
         let root_ep: SocketAddr = "198.51.100.1:51820".parse().unwrap();
 
         let roots = RootSet {
+            pq_keys: Default::default(),
             roots: vec![(root.public, root_ep)],
             version: 1,
             ca_sig: [0u8; 64],
@@ -1615,6 +1615,7 @@ mod tests {
             pq_public_key: None,
         };
         let roots = RootSet {
+            pq_keys: Default::default(),
             roots: vec![(root.public, root_ep)],
             version: 1,
             ca_sig: [0u8; 64],
