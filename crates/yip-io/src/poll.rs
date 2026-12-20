@@ -1402,6 +1402,8 @@ mod tests {
         // Two connected loopback sockets.
         let a = UdpSocket::bind("127.0.0.1:0").unwrap();
         let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        b.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         a.connect(b.local_addr().unwrap()).unwrap();
         b.connect(a.local_addr().unwrap()).unwrap();
 
@@ -1450,6 +1452,8 @@ mod tests {
     fn drain_udp_drains_multiple_datagrams() {
         let a = UdpSocket::bind("127.0.0.1:0").unwrap();
         let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        b.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         a.connect(b.local_addr().unwrap()).unwrap();
         b.connect(a.local_addr().unwrap()).unwrap();
         set_nonblocking(b.as_raw_fd()).unwrap();
@@ -1546,6 +1550,8 @@ mod tests {
         // Two connected loopback sockets: a ↔ b.
         let a = UdpSocket::bind("127.0.0.1:0").unwrap();
         let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        b.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         a.connect(b.local_addr().unwrap()).unwrap();
         b.connect(a.local_addr().unwrap()).unwrap();
 
@@ -1632,7 +1638,9 @@ mod tests {
         let mut arena = MmsgBatchArena::new_boxed();
         let mut sent = 0;
         while sent < batch.len() {
-            sent += send_mmsg(tx.as_raw_fd(), &batch[sent..], &mut arena).unwrap();
+            let n = send_mmsg(tx.as_raw_fd(), &batch[sent..], &mut arena).unwrap();
+            assert!(n > 0, "send_mmsg made no progress");
+            sent += n;
         }
         assert_eq!(sent, 3);
 
@@ -1651,6 +1659,8 @@ mod tests {
     fn recv_mmsg_returns_bytes_and_source_per_datagram() {
         use std::net::UdpSocket;
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let rx_addr = rx.local_addr().unwrap();
         let tx_addr = tx.local_addr().unwrap();
@@ -1675,6 +1685,8 @@ mod tests {
     fn recv_mmsg_returns_zero_when_nothing_queued() {
         use std::net::UdpSocket;
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         let mut bufs = [[0u8; MAX_WIRE_DATAGRAM]; 4];
         let mut lens = [0usize; 4];
         let mut srcs = [std::net::SocketAddr::from(([0, 0, 0, 0], 0)); 4];
@@ -1942,7 +1954,9 @@ mod tests {
         ];
         let mut sent = 0;
         while sent < burst1.len() {
-            sent += send_mmsg(tx.as_raw_fd(), &burst1[sent..], &mut arena).unwrap();
+            let n = send_mmsg(tx.as_raw_fd(), &burst1[sent..], &mut arena).unwrap();
+            assert!(n > 0, "send_mmsg made no progress");
+            sent += n;
         }
         assert_eq!(sent, 3);
 
@@ -1984,7 +1998,9 @@ mod tests {
             .collect();
         let mut sent = 0;
         while sent < burst3.len() {
-            sent += send_mmsg(tx.as_raw_fd(), &burst3[sent..], &mut arena).unwrap();
+            let n = send_mmsg(tx.as_raw_fd(), &burst3[sent..], &mut arena).unwrap();
+            assert!(n > 0, "send_mmsg made no progress");
+            sent += n;
         }
         assert_eq!(sent, 8);
 
@@ -1998,6 +2014,8 @@ mod tests {
     fn recv_mmsg_with_reused_arena_repeated_bursts_and_partial_batches() {
         use std::net::UdpSocket;
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let rx_addr = rx.local_addr().unwrap();
         let tx_addr = tx.local_addr().unwrap();
@@ -2106,6 +2124,8 @@ mod tests {
         use std::net::UdpSocket;
         let mut arena = MmsgBatchArena::new_boxed();
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         let rx_addr = rx.local_addr().unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
 
@@ -2157,6 +2177,8 @@ mod tests {
         use std::net::UdpSocket;
         let mut arena = MmsgBatchArena::new_boxed();
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         let rx_addr = rx.local_addr().unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
 

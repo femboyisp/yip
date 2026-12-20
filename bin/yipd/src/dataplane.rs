@@ -6901,6 +6901,40 @@ mod tests {
         assert!(new.df_clear);
     }
 
+    /// A round is judged once its wait is over, not before; a large probe
+    /// acknowledged ends it at once.
+    #[test]
+    fn a_round_waits_unless_its_large_probe_is_acknowledged() {
+        let (mut a, mut b) = pair_for_black_hole();
+        report_large_lost(&mut a, &mut b, 64, 1416, 100);
+        assert!(a.blackhole_check(100).is_some());
+        let first = a.bh.round.map(|r| r.large_id);
+        assert!(a.blackhole_check(101).is_none(), "waiting");
+        assert!(
+            a.blackhole_check(100 + BH_ROUND_MIN_MS - 1).is_none(),
+            "waiting"
+        );
+        assert_eq!(a.bh.round.map(|r| r.large_id), first, "same round");
+        let wait = a
+            .rtt
+            .upper_ms()
+            .unwrap_or(BH_ROUND_NO_RTT_MS)
+            .saturating_add(BH_ROUND_EXTRA_MS)
+            .clamp(BH_ROUND_MIN_MS, BH_ROUND_MAX_MS);
+        assert!(a.blackhole_check(100 + wait - 1).is_none(), "waiting");
+        assert!(
+            a.blackhole_check(100 + wait).is_some(),
+            "judged: the next round"
+        );
+        let t = 100 + wait;
+        if let Some(r) = a.bh.round.as_mut() {
+            r.large_acked = true;
+        }
+        assert!(a.blackhole_check(t + 1).is_none());
+        assert!(a.bh.round.is_none(), "ended");
+        assert_eq!(a.bh.holdoff_until_ms, t + 1 + BH_HOLDOFF_MIN_MS);
+    }
+
     /// The underlay tier a confirmed symbol size stands for.
     #[test]
     fn wire_mtu_tiers() {

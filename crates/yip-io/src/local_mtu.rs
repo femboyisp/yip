@@ -355,6 +355,9 @@ mod tests {
     #[test]
     fn df_clear_send_restores_the_socket() {
         let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        // A send that never happens fails the test instead of hanging it.
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
         let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         crate::set_no_fragment(&tx).unwrap();
         use std::os::fd::AsRawFd;
@@ -457,6 +460,8 @@ mod tests {
         ) else {
             return; // no IPv6 here
         };
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
         crate::set_no_fragment(&tx).unwrap();
         use std::os::fd::AsRawFd;
         send_df_clear(tx.as_raw_fd(), b"hi6", rx.local_addr().unwrap()).unwrap();
