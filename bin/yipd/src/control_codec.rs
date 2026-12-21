@@ -70,6 +70,11 @@ fn erase(slot: &mut Option<[u8; 32]>) {
     *slot = None;
 }
 
+/// Bytes [`ControlCodec::seal`] adds around a payload: packet type (1),
+/// nonce (8), inner type and length (3), AEAD tag (16). A frame never pads
+/// below `payload + SEAL_OVERHEAD`.
+pub const SEAL_OVERHEAD: usize = 1 + 8 + 3 + 16;
+
 /// In-session encrypted control codec with uniform padding and anti-replay protection.
 pub struct ControlCodec {
     send_cipher: ChaCha20Poly1305Cipher,
@@ -360,6 +365,18 @@ mod tests {
             ControlCodec::step_from(&key, 0, None),
             rekey_control_key(&key)
         );
+    }
+
+    /// `SEAL_OVERHEAD` is exactly what an unpadded seal adds to a payload:
+    /// gossip batches over QUIC are sized from it (#533).
+    #[test]
+    fn seal_overhead_is_what_an_unpadded_seal_adds() {
+        assert_eq!(SEAL_OVERHEAD, 28);
+        let codec = ControlCodec::new([3u8; 32], [4u8; 32]);
+        for len in [0usize, 1, 100, 1134] {
+            let sealed = codec.seal(0, 1, &vec![0x5a; len], 0);
+            assert_eq!(sealed.len(), len + SEAL_OVERHEAD, "payload of {len}");
+        }
     }
 
     #[test]

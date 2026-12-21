@@ -328,6 +328,10 @@ pub struct Membership {
     /// fire when `tick_digest`'s `obf_on` is true (3a) — stored and compared,
     /// never re-derived per-tick.
     digest_ms: u64,
+    /// Max encoded size of a multi-record `Records` message:
+    /// [`MAX_GOSSIP_RECORDS_LEN`], or less when the transport carries smaller
+    /// datagrams ([`Membership::set_max_records_len`], QUIC, #533).
+    max_records_len: usize,
 }
 
 /// Build and sign a `Record` for `cert`/`endpoints`/`seq` with the member's
@@ -353,9 +357,9 @@ fn build_signed_record(
     r
 }
 
-/// Group `recs`, in order, into `Records` messages of at most
-/// [`MAX_GOSSIP_RECORDS_LEN`] encoded bytes, at least one record each.
-fn split_records(recs: impl Iterator<Item = Record>) -> Vec<GossipMsg> {
+/// Group `recs`, in order, into `Records` messages of at most `max_len`
+/// encoded bytes, at least one record each.
+fn split_records(recs: impl Iterator<Item = Record>, max_len: usize) -> Vec<GossipMsg> {
     // Message tag and count.
     const HEADER: usize = 1 + 2;
     let mut out = Vec::new();
@@ -367,7 +371,7 @@ fn split_records(recs: impl Iterator<Item = Record>) -> Vec<GossipMsg> {
         rec.encode(&mut encoded);
         // Each record is length-prefixed.
         let rec_len = 2 + encoded.len();
-        if !batch.is_empty() && len + rec_len > MAX_GOSSIP_RECORDS_LEN {
+        if !batch.is_empty() && len + rec_len > max_len {
             out.push(GossipMsg::Records(std::mem::take(&mut batch)));
             len = HEADER;
         }
@@ -419,6 +423,7 @@ impl Membership {
             sign_priv: own_sign_priv,
             last_digest_ms: None,
             digest_ms: GOSSIP_INTERVAL_MS,
+            max_records_len: MAX_GOSSIP_RECORDS_LEN,
         };
         m.insert_record(own_record);
         m
@@ -732,6 +737,14 @@ impl Membership {
         changed
     }
 
+    /// Cap multi-record `Records` messages at `len` encoded bytes, never above
+    /// [`MAX_GOSSIP_RECORDS_LEN`]: for a transport that carries smaller
+    /// datagrams (QUIC, #533). A single record larger than `len` still goes
+    /// out alone; the transport splits that frame.
+    pub fn set_max_records_len(&mut self, len: usize) {
+        self.max_records_len = len.min(MAX_GOSSIP_RECORDS_LEN);
+    }
+
     /// Anti-entropy step. `now` is WALL-CLOCK seconds (forwarded to
     /// `ingest_record` when processing `Records`; unused otherwise).
     ///
@@ -764,7 +777,7 @@ impl Membership {
             }
             GossipMsg::PullRequest(ids) => {
                 let recs = ids.iter().filter_map(|nid| self.directory.get(nid));
-                split_records(recs.cloned())
+                split_records(recs.cloned(), self.max_records_len)
             }
             GossipMsg::Records(recs) => {
                 for r in recs {
@@ -2141,6 +2154,50 @@ mod tests {
     // `on_gossip` must instead split the reply across multiple `Records`
     // messages, each respecting the cap, while still eventually delivering
     // every record the requester lacked.
+    /// A `Records` batch fills to exactly `max_len` encoded bytes; one byte
+    /// less and the second record starts a new batch (#533: the QUIC budget
+    /// is filled, not undershot).
+    #[test]
+    fn split_records_fills_a_batch_to_exactly_max_len() {
+        let ca = ca_key(1);
+        let sign = SigningKey::from_bytes(&[199u8; 32]);
+        let recs: Vec<Record> = (0..3u8)
+            .map(|i| {
+                let cert = make_cert(
+                    &ca,
+                    [100 + i; 32],
+                    sign.verifying_key().to_bytes(),
+                    [7u8; 16],
+                    0,
+                    1_000_000,
+                );
+                let ep = format!("192.0.2.1:{}", 10_000 + u16::from(i));
+                build_signed_record(cert, vec![ep.parse().unwrap()], 1, &sign.to_bytes())
+            })
+            .collect();
+        let encoded_len = |msg: &GossipMsg| {
+            let mut b = Vec::new();
+            msg.encode(&mut b);
+            b.len()
+        };
+        let two = encoded_len(&GossipMsg::Records(recs[..2].to_vec()));
+        let batches = |max_len| -> Vec<usize> {
+            split_records(recs.iter().cloned(), max_len)
+                .iter()
+                .map(|msg| {
+                    assert!(encoded_len(msg) <= max_len);
+                    match msg {
+                        GossipMsg::Records(r) => r.len(),
+                        other => panic!("expected Records, got {other:?}"),
+                    }
+                })
+                .collect()
+        };
+        assert_eq!(batches(two), vec![2, 1]);
+        assert_eq!(batches(two + 1), vec![2, 1]);
+        assert_eq!(batches(two - 1), vec![1, 1, 1]);
+    }
+
     #[test]
     fn pull_request_reply_is_capped_and_split() {
         let ca = ca_key(1);
