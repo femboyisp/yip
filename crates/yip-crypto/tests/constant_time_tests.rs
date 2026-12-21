@@ -5,6 +5,16 @@
 //! 1. `subtle::ConstantTimeEq::ct_eq` exhibits no statistically significant timing leakage (|t| < 4.5).
 //! 2. A deliberate early-exit variable-time comparator fails the t-test (|t| >= 15.0), proving
 //!    the harness has high statistical power and avoids false negatives.
+//!
+//! All three tests go through the same [`fixed_vs_random_t`] harness, so the negative control
+//! proves the power of exactly the measurement and statistic the positive tests rely on.
+//!
+//! Raw timings are heavy-tailed: a sample that is preempted or interrupted takes tens of
+//! microseconds instead of a few. Those rare spikes dominate the variance in Welch's t, so
+//! without cropping |t| measures how noisy the machine was rather than how large the leak is.
+//! Like dudect, the harness drops samples above a percentile of the pooled timings before
+//! computing t. The cutoff is computed over both classes together and applied to both, so it
+//! cannot create a difference between classes that have the same distribution.
 
 #![forbid(unsafe_code)]
 
@@ -107,10 +117,13 @@ impl FastPrng {
 }
 
 /// Deliberate early-exit variable-time comparator serving as the mandatory negative control.
+///
+/// Each byte goes through `black_box` so that, with optimizations on, LLVM cannot merge the
+/// unrolled byte comparisons into a branch-free 16-byte compare and remove the leak.
 #[inline(never)]
 fn variable_time_cmp(a: &[u8; 16], b: &[u8; 16]) -> bool {
     for i in 0..16 {
-        if a[i] != b[i] {
+        if black_box(a[i]) != black_box(b[i]) {
             return false;
         }
     }
@@ -119,11 +132,22 @@ fn variable_time_cmp(a: &[u8; 16], b: &[u8; 16]) -> bool {
 
 const NUM_TRIALS: usize = 50_000;
 
-#[test]
-fn test_negative_control_variable_time_rejected() {
-    let secret = [0x5Au8; 16];
+/// Comparisons per timed sample, to lift each sample well above timer resolution.
+const INNER_REPS: usize = 50;
 
-    let mut prng = FastPrng::new(0xFEED_FACE_CAFE_BEEF);
+/// Samples above this percentile of the pooled (both classes) timings are dropped as scheduler
+/// and interrupt noise before computing t.
+const CROP_PERCENTILE: f64 = 0.90;
+
+/// Time `cmp(secret, input)` with `input` either equal to `secret` (class 0) or uniformly random
+/// (class 1), interleaved at random, and return Welch's t between the two classes after cropping
+/// the pooled timings at [`CROP_PERCENTILE`].
+fn fixed_vs_random_t<const N: usize, R>(
+    seed: u64,
+    secret: [u8; N],
+    cmp: impl Fn(&[u8; N], &[u8; N]) -> R,
+) -> f64 {
+    let mut prng = FastPrng::new(seed);
     let mut classes = Vec::with_capacity(NUM_TRIALS);
     let mut inputs = Vec::with_capacity(NUM_TRIALS);
 
@@ -132,7 +156,7 @@ fn test_negative_control_variable_time_rejected() {
         let is_random = prng.next_bool();
         classes.push(is_random);
         if is_random {
-            let mut rnd = [0u8; 16];
+            let mut rnd = [0u8; N];
             prng.fill_bytes(&mut rnd);
             inputs.push(rnd);
         } else {
@@ -140,19 +164,25 @@ fn test_negative_control_variable_time_rejected() {
         }
     }
 
+    let mut durations = Vec::with_capacity(NUM_TRIALS);
+    for input in &inputs {
+        let t0 = Instant::now();
+        for _ in 0..INNER_REPS {
+            black_box(cmp(black_box(&secret), black_box(input)));
+        }
+        durations.push(t0.elapsed().as_nanos() as f64);
+    }
+
+    let mut sorted = durations.clone();
+    sorted.sort_by(f64::total_cmp);
+    let cutoff = sorted[((NUM_TRIALS as f64) * CROP_PERCENTILE) as usize];
+
     let mut w0 = Welford::new();
     let mut w1 = Welford::new();
-
-    for i in 0..NUM_TRIALS {
-        let is_random = classes[i];
-        let input = &inputs[i];
-
-        let t0 = Instant::now();
-        for _ in 0..50 {
-            black_box(variable_time_cmp(black_box(&secret), black_box(input)));
+    for (&is_random, &dur) in classes.iter().zip(&durations) {
+        if dur > cutoff {
+            continue;
         }
-        let dur = t0.elapsed().as_nanos() as f64;
-
         if is_random {
             w1.update(dur);
         } else {
@@ -160,9 +190,14 @@ fn test_negative_control_variable_time_rejected() {
         }
     }
 
-    let t = welch_t(&w0, &w1);
-    // Early-exit comparison on identical inputs vs random inputs (differing at index 0 in 99.6% of trials)
-    // must be rejected by the statistical test (|t| >= 15.0 or >= 4.5).
+    welch_t(&w0, &w1)
+}
+
+#[test]
+fn test_negative_control_variable_time_rejected() {
+    // Early-exit comparison on identical inputs vs random inputs (differing at index 0 in 99.6%
+    // of trials) must be rejected by the statistical test.
+    let t = fixed_vs_random_t(0xFEED_FACE_CAFE_BEEF, [0x5Au8; 16], variable_time_cmp);
     assert!(
         t.abs() >= 15.0,
         "negative control early-exit comparator failed rejection gate: |t| = {t:.4} (expected >= 15.0)"
@@ -171,50 +206,9 @@ fn test_negative_control_variable_time_rejected() {
 
 #[test]
 fn test_constant_time_authentication_tags_16_bytes() {
-    let secret = [0x37u8; 16];
-
-    let mut prng = FastPrng::new(0x0123_4567_89AB_CDEF);
-    let mut classes = Vec::with_capacity(NUM_TRIALS);
-    let mut inputs = Vec::with_capacity(NUM_TRIALS);
-
-    // Symmetrically pre-allocated inputs prevent CPU cache hierarchy bias between classes.
-    for _ in 0..NUM_TRIALS {
-        let is_random = prng.next_bool();
-        classes.push(is_random);
-        if is_random {
-            let mut rnd = [0u8; 16];
-            prng.fill_bytes(&mut rnd);
-            inputs.push(rnd);
-        } else {
-            inputs.push(secret);
-        }
-    }
-
-    let mut w0 = Welford::new();
-    let mut w1 = Welford::new();
-
-    for i in 0..NUM_TRIALS {
-        let is_random = classes[i];
-        let input = &inputs[i];
-
-        let t0 = Instant::now();
-        for _ in 0..50 {
-            black_box(
-                black_box(&secret)
-                    .as_slice()
-                    .ct_eq(black_box(input).as_slice()),
-            );
-        }
-        let dur = t0.elapsed().as_nanos() as f64;
-
-        if is_random {
-            w1.update(dur);
-        } else {
-            w0.update(dur);
-        }
-    }
-
-    let t = welch_t(&w0, &w1);
+    let t = fixed_vs_random_t(0x0123_4567_89AB_CDEF, [0x37u8; 16], |a, b| {
+        a.as_slice().ct_eq(b.as_slice())
+    });
     // Subtle constant-time equality over 16-byte authentication tags must exhibit |t| < 4.5.
     assert!(
         t.abs() < 4.5,
@@ -224,50 +218,9 @@ fn test_constant_time_authentication_tags_16_bytes() {
 
 #[test]
 fn test_constant_time_shared_secrets_32_bytes() {
-    let secret = [0xA5u8; 32];
-
-    let mut prng = FastPrng::new(0xCAFE_D00D_1234_5678);
-    let mut classes = Vec::with_capacity(NUM_TRIALS);
-    let mut inputs = Vec::with_capacity(NUM_TRIALS);
-
-    // Symmetrically pre-allocated inputs prevent CPU cache hierarchy bias between classes.
-    for _ in 0..NUM_TRIALS {
-        let is_random = prng.next_bool();
-        classes.push(is_random);
-        if is_random {
-            let mut rnd = [0u8; 32];
-            prng.fill_bytes(&mut rnd);
-            inputs.push(rnd);
-        } else {
-            inputs.push(secret);
-        }
-    }
-
-    let mut w0 = Welford::new();
-    let mut w1 = Welford::new();
-
-    for i in 0..NUM_TRIALS {
-        let is_random = classes[i];
-        let input = &inputs[i];
-
-        let t0 = Instant::now();
-        for _ in 0..50 {
-            black_box(
-                black_box(&secret)
-                    .as_slice()
-                    .ct_eq(black_box(input).as_slice()),
-            );
-        }
-        let dur = t0.elapsed().as_nanos() as f64;
-
-        if is_random {
-            w1.update(dur);
-        } else {
-            w0.update(dur);
-        }
-    }
-
-    let t = welch_t(&w0, &w1);
+    let t = fixed_vs_random_t(0xCAFE_D00D_1234_5678, [0xA5u8; 32], |a, b| {
+        a.as_slice().ct_eq(b.as_slice())
+    });
     // Subtle constant-time equality over 32-byte shared secrets must exhibit |t| < 4.5.
     assert!(
         t.abs() < 4.5,

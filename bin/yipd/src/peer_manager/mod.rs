@@ -369,6 +369,10 @@ struct Peer {
     /// Whether this peer is statically configured in `peers_cfg` (config file),
     /// or was dynamically admitted via discovery/membership.
     is_static: bool,
+    /// Whether this peer's endpoint was given by configuration (the config
+    /// file, `yipctl add-peer`, the controller), not taken from the mesh
+    /// directory: the directory never moves it (#527).
+    configured_endpoint: bool,
     /// This peer's self-certifying rendezvous node id (`node_id(pubkey)`),
     /// used to `lookup`/`relay` for it and to demux `RdvEvent`s back to it.
     node: NodeId,
@@ -589,6 +593,20 @@ pub struct PeerManager {
     /// Every endpoint a discovered member advertised, in dial order (#515).
     /// A handshake that gets no reply moves to the next one on each retry.
     dial_candidates: HashMap<[u8; 32], Vec<SocketAddr>>,
+    /// Our own public address as authenticated peers report it in their
+    /// handshake responses (#527); shard 0 publishes what they agree on.
+    reflexive: crate::reflexive::ReflexiveTracker,
+    /// When `tick_gossip` last swept `reflexive` for expired reports.
+    reflexive_swept_ms: u64,
+    /// When `tick_gossip` last dialled a root to learn our address.
+    learn_dial_ms: Option<u64>,
+    /// Whether to learn our public address from peers' reports
+    /// (`learn_address=`, #527).
+    learn_address: bool,
+    /// Each discovered member's endpoints as last taken from its directory
+    /// record, in dial order: `refresh_member_endpoints` re-dials only when
+    /// the record changes.
+    dir_endpoints: HashMap<[u8; 32], Vec<SocketAddr>>,
     /// Roaming-trial budget window for obfuscated ingress from unknown
     /// sources (see `obf::ROAM_TRIAL_KEYS_PER_SEC`).
     roam_window_start_ms: u64,
@@ -620,6 +638,18 @@ pub struct PeerManager {
     /// transport. QUIC turns it off ([`PeerManager::set_blackhole_check`]);
     /// relay-reached peers never run it.
     blackhole_check: bool,
+    /// Every new `DataPlane` keeps `data_symbol_size` for life
+    /// ([`DataPlane::pin_symbol_size`]): QUIC mode, where the outer QUIC MTU
+    /// is fixed and sized for it (#533). Set by
+    /// [`PeerManager::pin_data_symbol_size`].
+    data_symbol_pinned: bool,
+    /// The largest datagram the transport carries, when it is smaller than
+    /// what raw UDP takes (QUIC's DATAGRAM budget, #533). It caps handshake
+    /// fragments ([`handshake_frag_len_for`]), the padding of
+    /// encrypted control frames ([`PeerManager::control_bucket`]) and gossip
+    /// `Records` batches. `None` (raw UDP): fragments of 1400 bytes, control
+    /// frames padded to `OBF_MTU_BUDGET`, as before.
+    max_egress_len: Option<usize>,
     /// When `true`, every `PathState` (initial peers at construction, and
     /// members admitted later via `admit_member`) is created via
     /// `PathState::relay_only` instead of `PathState::new` — the
@@ -793,6 +823,31 @@ pub struct DaitaStats {
 /// permitting under this ceiling, since their bodies are already near the path
 /// MTU. Only consulted on the obfuscation-enabled path.
 const OBF_MTU_BUDGET: usize = 1420;
+
+/// Size above which a handshake flight is split into `HandshakeFrag` packets,
+/// and the most each of those may be: 1400 on raw UDP (`max_egress_len` is
+/// `None`), the transport's limit when it set one
+/// ([`PeerManager::set_max_egress_len`]). A free function of the field, so call
+/// sites holding a mutable borrow of another field can use it.
+pub(super) fn handshake_frag_len_for(max_egress_len: Option<usize>) -> usize {
+    max_egress_len.map_or(1400, |len| len.min(1400))
+}
+
+/// The packets that carry handshake datagram `pkt` under the
+/// [`handshake_frag_len_for`] limit `frag_len`: `pkt` whole if it fits,
+/// else `HandshakeFrag` packets under a message id drawn from `rng`, which
+/// is drawn from only then.
+pub(super) fn handshake_packets(
+    pkt: &[u8],
+    frag_len: usize,
+    rng: &mut yip_obf::XorShift64,
+) -> Vec<Vec<u8>> {
+    if pkt.len() > frag_len {
+        yip_wire::fragment::chunk_handshake_datagram(pkt, frag_len, rng.next_u64() as u32)
+    } else {
+        vec![pkt.to_vec()]
+    }
+}
 /// Maximum modest padding (bytes) added to a data/control/gossip envelope.
 const OBF_DATA_PAD_MAX: usize = 64;
 /// Minimum/maximum length (bytes) of a junk datagram's throwaway body, drawn
@@ -869,6 +924,7 @@ impl PeerManager {
                 last_accepted_init_ts: None,
                 admitted_cert_not_after: None,
                 is_static: true,
+                configured_endpoint: p.endpoint.is_some(),
                 node,
                 path,
                 path_kind: None,
@@ -921,6 +977,11 @@ impl PeerManager {
             last_tick_ms: 0,
             has_membership: membership.is_some(),
             dial_candidates: HashMap::new(),
+            reflexive: crate::reflexive::ReflexiveTracker::new(),
+            reflexive_swept_ms: 0,
+            learn_dial_ms: None,
+            learn_address: true,
+            dir_endpoints: HashMap::new(),
             relays: RelaySet::new(
                 rendezvous
                     .map(|r| vec![(r.server_addr().to_string(), r)])
@@ -946,6 +1007,8 @@ impl PeerManager {
             tun_egress_scratch: Vec::new(),
             data_symbol_size: DEFAULT_DATA_SYMBOL_SIZE,
             blackhole_check: true,
+            data_symbol_pinned: false,
+            max_egress_len: None,
             relay_only,
             rekey_interval_ms: std::env::var("YIP_REKEY_INTERVAL_MS")
                 .ok()
@@ -1095,6 +1158,9 @@ impl PeerManager {
         if endpoints.len() > 1 {
             self.dial_candidates.insert(pubkey, endpoints.clone());
         }
+        if !endpoints.is_empty() {
+            self.dir_endpoints.insert(pubkey, endpoints.clone());
+        }
         let idx = self.peers.len();
         let addr = node_addr(&pubkey);
         let node = node_id(&pubkey);
@@ -1126,6 +1192,7 @@ impl PeerManager {
             last_accepted_init_ts: None,
             admitted_cert_not_after: None,
             is_static: false,
+            configured_endpoint: false,
             node,
             path,
             path_kind: None,
@@ -1436,6 +1503,14 @@ impl PeerManager {
     /// keeps the existing `PeerManager::new` call sites untouched.
     pub fn set_cover_traffic_ms(&mut self, cover_traffic_ms: Option<u64>) {
         self.cover_traffic_ms = cover_traffic_ms;
+    }
+
+    /// Whether to learn this node's public address from what its peers
+    /// report in their handshake responses (`learn_address=`, #527; on by
+    /// default). Off: reports are not counted and no root is dialled to
+    /// collect one. Peers still receive our reports of their address.
+    pub fn set_learn_address(&mut self, learn: bool) {
+        self.learn_address = learn;
     }
 
     /// The post-quantum KEM used for peers without their own `kem`.
@@ -2805,6 +2880,41 @@ impl PeerManager {
         self.blackhole_check
     }
 
+    /// Like [`PeerManager::set_data_symbol_size`], and every `DataPlane`
+    /// created from now on keeps `s` for life ([`DataPlane::pin_symbol_size`]).
+    /// QUIC mode (#533): its outer MTU is fixed and always carries a datagram
+    /// of this symbol size, so PLPMTUD has nothing to find, and a one-sided
+    /// drop to the 1120 floor would only make the sides' sizes differ.
+    pub fn pin_data_symbol_size(&mut self, s: u16) {
+        self.data_symbol_size = s;
+        self.data_symbol_pinned = true;
+    }
+
+    /// The symbol size new `DataPlane`s get, and whether they keep it.
+    #[cfg(test)]
+    pub(crate) fn data_symbol(&self) -> (u16, bool) {
+        (self.data_symbol_size, self.data_symbol_pinned)
+    }
+
+    /// Tell the manager the transport carries no datagram over `len` bytes
+    /// (QUIC: the DATAGRAM budget, #533). From then on handshake flights are
+    /// split into fragments of at most `len` bytes, encrypted control frames
+    /// are padded to at most `len`, and gossip `Records` batches are sized to
+    /// fit one. Raw UDP never calls this.
+    pub fn set_max_egress_len(&mut self, len: usize) {
+        self.max_egress_len = Some(len);
+        if let Some(m) = self.membership.as_mut() {
+            m.set_max_records_len(len.saturating_sub(crate::control_codec::SEAL_OVERHEAD));
+        }
+    }
+
+    /// Size encrypted control (gossip) frames are padded to:
+    /// `OBF_MTU_BUDGET`, or less if the transport carries less.
+    pub(super) fn control_bucket(&self) -> usize {
+        self.max_egress_len
+            .map_or(OBF_MTU_BUDGET, |len| len.min(OBF_MTU_BUDGET))
+    }
+
     /// This node's own self-certifying mesh address, for assigning the
     /// local TUN/TAP device's address.
     pub fn local_addr(&self) -> Ipv6Addr {
@@ -2907,8 +3017,8 @@ impl PeerManager {
             ctrl_send_nonce: 0,
             ctrl_replay: yip_crypto::ReplayWindow::new(),
         };
-        self.route_table_v4
-            .set_cert_routes(msg.peer_pk, msg.cert_routes_v4.clone());
+        let routes = self.owned_v4_routes(&msg.peer_pk, msg.cert_routes_v4.clone());
+        self.route_table_v4.set_cert_routes(msg.peer_pk, routes);
         self.install_epoch(
             &msg.peer_pk,
             established,
@@ -3095,6 +3205,9 @@ impl PeerManager {
             self.data_symbol_size,
         ));
         dp.set_clock_offset(self.fresh_clock_offset());
+        if self.data_symbol_pinned {
+            dp.pin_symbol_size();
+        }
         if self.num_shards > 1 {
             dp.set_shard(self.shard_id, self.num_shards);
         }
@@ -3262,6 +3375,7 @@ impl PeerManager {
             last_accepted_init_ts: None,
             admitted_cert_not_after: None,
             is_static: false,
+            configured_endpoint: cfg.endpoint.is_some(),
             node,
             path,
             path_kind: None,
@@ -3291,6 +3405,7 @@ impl PeerManager {
     /// and cleaning up internal index mappings without invalidating remaining peer indices.
     pub fn remove_peer(&mut self, pubkey: &[u8; 32]) -> Result<(), &'static str> {
         self.dial_candidates.remove(pubkey);
+        self.dir_endpoints.remove(pubkey);
         let node = node_id(pubkey);
         let Some(&idx) = self.by_node.get(&node) else {
             return Err("peer not found");
@@ -3298,7 +3413,7 @@ impl PeerManager {
 
         // 1. Tear down live session if established (removes conn_tags from by_tag).
         // The peer is removed below, so its path state's clock is moot.
-        self.drop_session(idx, 0);
+        self.revoke_session(idx, 0);
 
         // 2. Remove mappings for the target peer.
         let addr = node_addr(pubkey);
@@ -3449,6 +3564,8 @@ impl PeerManager {
                 .position(|p| p.pubkey == new_peer.public_key)
             {
                 preserved_peers += 1;
+                // Now in the config file: its endpoint (if any) is configured.
+                self.peers[idx].configured_endpoint = new_peer.endpoint.is_some();
                 let mut changed = false;
                 if self.peers[idx].endpoint != new_peer.endpoint {
                     self.set_endpoint(idx, new_peer.endpoint);
@@ -3536,6 +3653,7 @@ impl PeerManager {
         // 4. Update dynamic parameters: DAITA
         self.set_traffic_defense(new_config.traffic_defense.clone());
         self.set_cover_traffic_ms(new_config.cover_traffic_ms);
+        self.set_learn_address(new_config.learn_address);
 
         // 5. Update MTU and static allowed_ips tables if configured
         if let Some(mtu) = new_config.mtu {
@@ -4277,6 +4395,12 @@ impl PeerManager {
                         self.handle_handshake_init(src, &assembled, now_ms)
                     } else if assembled[0] == PacketType::HandshakeResp as u8 {
                         self.handle_handshake_resp(src, &assembled, now_ms)
+                    } else if assembled[0] == PacketType::EncryptedControl as u8 {
+                        // A control frame larger than the transport carries
+                        // (a gossip record with a post-quantum cert over QUIC,
+                        // #533), split by the sender. It is authenticated
+                        // like any other once whole.
+                        self.on_encrypted_control(src, &assembled, now_ms)
                     } else {
                         DispatchOut::None
                     }
@@ -4512,6 +4636,7 @@ impl PeerManager {
             // Shard 0 owns all control plane negotiations.
             return;
         }
+        self.refresh_member_endpoints(idx);
         // With no rendezvous configured, behave exactly as 2a: probe the
         // configured endpoint if there is one (else the peer is unreachable and
         // the packet stays buffered). With a rendezvous configured, ask the
@@ -4784,6 +4909,7 @@ impl PeerManager {
     fn tick_dispatch(&mut self, now_ms: u64) -> Option<&[EgressDatagram]> {
         self.tick_egress.clear();
         self.last_tick_ms = now_ms;
+        let frag_len = handshake_frag_len_for(self.max_egress_len);
 
         // In multi-core sharded mode, non-zero worker shards ONLY drive DataPlane
         // session ticks (ARQ feedback / cover) for established sessions. Handshake initiation,
@@ -5040,15 +5166,8 @@ impl PeerManager {
                         } else {
                             HANDSHAKE_RETRY_MS
                         };
-                        let pkts = if handshaking.init_pkt.len() > 1400 {
-                            yip_wire::fragment::chunk_handshake_datagram(
-                                &handshaking.init_pkt,
-                                1400,
-                                self.junk_rng.next_u64() as u32,
-                            )
-                        } else {
-                            vec![handshaking.init_pkt.clone()]
-                        };
+                        let pkts =
+                            handshake_packets(&handshaking.init_pkt, frag_len, &mut self.junk_rng);
                         for pkt in pkts {
                             if relay {
                                 if let Some(d) = self.relay_wrap(i, pkt) {
@@ -5264,7 +5383,7 @@ impl PeerManager {
                 .map(|(i, _)| i)
                 .collect();
             for i in stale {
-                self.drop_session(i, now_ms);
+                self.revoke_session(i, now_ms);
             }
         }
 
@@ -5581,3 +5700,6 @@ mod ctrl_tests;
 
 #[cfg(test)]
 mod relay_move_tests;
+
+#[cfg(test)]
+mod reflexive_tests;

@@ -3,7 +3,7 @@
 <img src="assets/yip.png" alt="yip logo" width="340" />
 
 **Low-latency P2P mesh VPN in Rust.**<br/>
-*Reed-Solomon FEC loss immunity • 40 Gbps AF_XDP multi-core scaling • Decentralized threshold PKI • Anti-DPI TLS mimicry*
+*Reed-Solomon FEC loss immunity • Multi-core sharded data plane • Decentralized threshold PKI • Anti-DPI TLS mimicry*
 
 <p align="center">
   <a href="https://crates.io/crates/yip-mesh"><img src="https://img.shields.io/crates/v/yip-mesh.svg?logo=rust" alt="Crates.io" /></a>
@@ -30,7 +30,7 @@ Standard VPNs collapse the moment a physical link drops packets. WireGuard deliv
 
 **yip fixes this at the root.** It is a high-performance peer-to-peer mesh VPN in Rust that bakes Reed-Solomon forward error correction (FEC) directly into the datapath. Missing packets are reconstructed in-flight before the kernel TCP stack or user applications ever realize a drop occurred.
 
-Under the hood, yip pairs proactive loss recovery with **40 Gbps AF_XDP zero-copy scaling**, post-quantum **ML-KEM-768 handshakes** (with ML-KEM-1024 and ML-KEM-512 support), an online ***t*-of-*n* Decentralized Threshold CA** (RFC 9591 FROST), and authentic **Chrome TLS mimicry** to glide past aggressive DPI firewalls unnoticed.
+Under the hood, yip pairs proactive loss recovery with a **multi-core sharded data plane** (an AF_XDP data path is planned, #531; `driver=xdp` currently runs on the kernel UDP socket), post-quantum **ML-KEM-768 handshakes** (with ML-KEM-1024 and ML-KEM-512 support), an online ***t*-of-*n* Decentralized Threshold CA** (RFC 9591 FROST), and authentic **Chrome TLS mimicry** to glide past aggressive DPI firewalls unnoticed.
 
 > [!TIP]
 > **Decentralized Threshold CA Hero Feature**:
@@ -287,7 +287,7 @@ flowchart TD
 ```
 
 ### 3. Kernel-Bypass Performance
-- **Zero-Copy AF_XDP (XSK)**: Direct UMEM memory ring driver with per-core slab partitioning and lock-free ring recycling bypasses the Linux network stack, sustaining 40.27 Gbps and 3.93 Mpps across 8 CPU cores.
+- **AF_XDP (XSK), opt-in and experimental (#531)**: `driver=xdp` carries tunnel datagrams through AF_XDP rings, one socket per RX queue, with an XDP program that takes only datagrams for the listen address and port. In copy mode it is slower than the kernel socket; see [docs/02-configuration.md](docs/02-configuration.md#af_xdp-data-path-driverxdp).
 - **Asynchronous `io_uring`**: High-performance multishot ring polling drives high packet rates without thread contention or syscall overhead.
 - **Multi-Queue TUN Sharding & Parallel Crypto Worker Pool**: `IFF_MULTI_QUEUE` worker isolation maps packet flows to dedicated CPU cores, while an intra-flow parallel crypto worker pool (`OutboundCryptoPool` / `InboundCryptoPool`) distributes ChaCha20-Poly1305 AEAD sealing across SPSC worker rings, eliminating single-core crypto bottlenecks on single TCP streams while preserving in-order delivery and strictly bounding RSS below 50 MB.
 - **Vectorized Socket I/O**: Batched `recvmmsg` and `sendmmsg` (tunable 32/64/128-packet bursts) with `UDP_SEGMENT` Generic Segmentation Offload (GSO) optimize standard POSIX network paths.
@@ -328,7 +328,7 @@ Deterministic benchmarks measured across multi-region cloud WANs (AWS `us-east-1
 - **Multi-Gigabit Line-Rate Scaling on 2 Gbps Links**: Sustains **1,880 Mbit/s at 5% loss** (>94% retention) and **1,050 Mbit/s at 10% loss**, where WireGuard collapses below 32 Mbit/s and 2.1 Mbit/s, and all competing mesh tunnels stall completely.
 - **500× throughput advantage on Cloud WAN at 10% loss**: Sustains **200.1 Mbit/s** goodput where WireGuard collapses to **0.4 Mbit/s**.
 - **338× throughput advantage at 3% loss**: Delivers **372.3 Mbit/s** compared to WireGuard's **1.1 Mbit/s** (with 129× advantage at 1% loss: 349.3 vs 2.7 Mbit/s, and 497× at 5% loss: 348.1 vs 0.7 Mbit/s).
-- **Universal Linux Sockets (No AF_XDP Required)**: Achieves **21.56 Gbps** on standard unprivileged Linux sockets (`epoll` + GSO/GRO) across 8 CPU cores. The optional `AF_XDP` kernel-bypass driver scales to **40.27 Gbps** (3.93 Mpps).
+- **Universal Linux Sockets (No AF_XDP Required)**: Achieves **21.56 Gbps** on standard unprivileged Linux sockets (`epoll` + GSO/GRO) across 8 CPU cores. An `AF_XDP` data path (`driver=xdp`, #531) is opt-in and experimental.
 - **Flat ~56ms P99 latency**: In-flight symbol reconstruction eliminates TCP head-of-line blocking and retransmission spikes across 0% to 10% packet loss.
 
 > [!NOTE]
@@ -337,13 +337,13 @@ Deterministic benchmarks measured across multi-region cloud WANs (AWS `us-east-1
 
 ### Universal Kernel Compatibility: You Do NOT Need AF_XDP
 
-A common misconception is that `yip` requires `AF_XDP` (kernel-bypass, root privileges, eBPF, and specialized NIC drivers) to achieve line-rate performance. **This is false.** Standard Linux sockets (`epoll` + GSO/GRO) are Tier 1 default and deliver **21.56 Gbps** unprivileged. `AF_XDP` is strictly an optional Tier 3 accelerator for 40+ Gbps carrier environments:
+A common misconception is that `yip` requires `AF_XDP` (kernel-bypass, root privileges, eBPF, and specialized NIC drivers) to achieve line-rate performance. **This is false.** Standard Linux sockets (`epoll` + GSO/GRO) are Tier 1 default and deliver **21.56 Gbps** unprivileged. `AF_XDP` is an optional, experimental Tier 3 data path (`driver=xdp`, #531), and in copy mode slower than the kernel socket:
 
 | Driver Tier | Technology | Kernel / Platform Support | Multi-Core Throughput | Privileges Required |
 | :--- | :--- | :--- | :---: | :--- |
 | **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Any Linux kernel 5.x+, any cloud VPS | **21.56 Gbps** | **Standard unprivileged** (no root eBPF, no custom NICs) |
 | **Tier 2** | **`io_uring` Multishot Rings** | Linux kernel 6.x+, standard systems | **22.10 Gbps** | Unprivileged modern Linux ring buffers |
-| **Tier 3 (Optional)** | **`AF_XDP` Zero-Copy** | Physical enterprise NICs (Mellanox, Intel) | **40.27 Gbps** | Requires root / CAP_NET_ADMIN & eBPF |
+| **Tier 3 (Planned, #531)** | **`AF_XDP`** | Not implemented yet: `driver=xdp` runs on the kernel UDP socket | Not measured | Requires root / CAP_NET_ADMIN & eBPF |
 | **Tier 0** | **Cross-Platform Userspace** | macOS (`utun`), iOS, Android, Windows | Device bound | Unprivileged mobile and desktop runtimes |
 
 ### 10-Contender Comparative Benchmark Matrix (2 Gbps Dedicated Link Under Loss)
@@ -437,7 +437,7 @@ Explore the full documentation curriculum organized by role and interest:
 | :--- | :--- | :--- |
 | [`01. Getting Started`](docs/01-getting-started.md) | **Beginner / Operator** | Platform requirements, installation, first tunnel setup, and CA mesh bootstrap |
 | [`02. Configuration Reference`](docs/02-configuration.md) | **Operator / Admin** | Comprehensive parameter reference, deployment recipes, and `yipctl` command guide |
-| [`03. Architecture & Internals`](docs/03-architecture.md) | **Developer / Architect** | Control vs data plane, zero-copy AF_XDP queues, Cauchy RS-FEC, and FROST threshold CA |
+| [`03. Architecture & Internals`](docs/03-architecture.md) | **Developer / Architect** | Control vs data plane, sharded socket I/O (AF_XDP planned, #531), Cauchy RS-FEC, and FROST threshold CA |
 | [`04. Security & Threat Model`](docs/04-security-and-threat-model.md) | **Security Reviewer** | Post-quantum hybrid handshake, adversary model, anti-DPI verification, and crypto ledger |
 | [`05. Benchmarks & Performance`](docs/05-benchmarking-and-performance.md) | **Researcher / Tester** | Real-world WAN test data, multi-core scaling charts, loss-recovery mathematical proofs |
 | [`06. Troubleshooting Runbook`](docs/06-troubleshooting.md) | **Operator / SRE** | Diagnostic flowcharts, MTU discovery issues, NAT traversal debugging, and telemetry inspection |

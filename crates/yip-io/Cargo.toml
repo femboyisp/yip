@@ -10,12 +10,13 @@ documentation.workspace = true
 keywords.workspace = true
 categories.workspace = true
 rust-version.workspace = true
-description = "High-performance I/O engines (AF_XDP zero-copy, io_uring, and vectorized recvmmsg/sendmmsg) for yip"
+description = "I/O engines for yip: vectorized recvmmsg/sendmmsg, io_uring, and AF_XDP building blocks (data path not yet implemented)"
 
 [dependencies]
 crossbeam-utils = "0.8.22"
 io-uring = "0.7.10"
 libc = "0.2.186"
+rustc-hash = "2"
 
 [target.'cfg(loom)'.dependencies]
 loom = "0.7"

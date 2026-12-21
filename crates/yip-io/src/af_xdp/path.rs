@@ -1,0 +1,2623 @@
+//! The AF_XDP ring data path (#531): bound sockets with mapped rings, and the
+//! per-shard receive and transmit logic on top of them.
+//!
+//! Layout per socket ([`XskQueue`]): its own UMEM of `2 * ring_size` chunks.
+//! The first half is handed to the kernel through the fill ring for receive;
+//! a received chunk goes straight back to the fill ring once its datagram is
+//! copied out. The second half is the transmit pool: a chunk is taken for each
+//! frame put on the TX ring and comes back through the completion ring.
+//!
+//! Per shard ([`XdpPath`]): the sockets of the RX queues the shard owns. It
+//! receives from all of them and transmits on the first. A datagram whose
+//! next hop is not resolved yet, or that is larger than the path MTU (the
+//! route's, learned or configured, else the interface's) or a frame, is sent
+//! on the kernel UDP socket instead; so is one datagram every few seconds to
+//! a next hop the kernel no longer holds as confirmed, which makes the kernel
+//! re-check it. Next hops come from the netlink thread (`monitor.rs`); a shard
+//! never waits on netlink.
+//!
+//! Memory: each socket's UMEM is `2 * ring_size` chunks of `chunk_size`
+//! bytes, 16 MiB at the defaults (2048, 4096), faulted in at start. One
+//! socket per RX queue: a 32-queue NIC takes 512 MiB.
+
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroUsize;
+use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+
+use super::frame::{self, FrameAddrs};
+use super::monitor::{self, Hop, HopMsg, LinkSnap, Listen, NetMonitor, Shared};
+use super::nexthop;
+use super::ring::{ring_layout_fits, ConsRing, MappedRegion, ProdRing};
+use super::{UmemPool, UmemPoolConfig, XdpStatistics, XskBindMode, XskSocket};
+use crate::batch::ReceivedDatagram;
+use crate::poll::{EgressDatagram, GsoScratch};
+use crate::MAX_WIRE_DATAGRAM;
+
+/// Bytes the kernel reserves at the front of each RX chunk in copy mode
+/// (`XDP_PACKET_HEADROOM`): a received frame starts at `chunk + 256`.
+pub const XSK_FRAME_HEADROOM: usize = 256;
+
+/// TX kicks per [`XdpPath::send`]: copy mode sends at most 32 frames per
+/// kick, so this covers a 128-frame batch. What is left is kicked from the
+/// shard loop ([`XdpPath::service`]) rather than spun on here.
+/// `XDP_MAX_TX_SKB_BUDGET` (`linux/if_xdp.h`, Linux 6.17+): how many frames
+/// one copy-mode TX kick sends before it returns `EAGAIN`. The default is 32.
+const XDP_MAX_TX_SKB_BUDGET: libc::c_int = 9;
+/// Copy mode's default TX budget per kick.
+const DEFAULT_TX_BUDGET: u32 = 32;
+
+/// Let one kick send up to `want` frames (a whole TX ring), so a batch costs
+/// one `sendto` instead of one per 32 frames. Older kernels refuse the
+/// option; they keep 32. Returns the budget in force.
+fn raise_tx_budget(fd: RawFd, want: u32) -> u32 {
+    let v = want;
+    // SAFETY: `fd` is an open AF_XDP socket; `v` is a stack u32 whose size is
+    // passed.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_XDP,
+            XDP_MAX_TX_SKB_BUDGET,
+            std::ptr::addr_of!(v).cast::<libc::c_void>(),
+            std::mem::size_of::<u32>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        want
+    } else {
+        DEFAULT_TX_BUDGET
+    }
+}
+
+const MAX_KICKS_PER_SEND: usize = 4;
+
+/// Sizes for one [`XskQueue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XskQueueConfig {
+    /// Entries in each of the four rings (a power of two).
+    pub ring_size: u32,
+    /// UMEM chunk size (a power of two, 2048 to the page size).
+    pub chunk_size: usize,
+}
+
+impl Default for XskQueueConfig {
+    fn default() -> Self {
+        Self {
+            ring_size: 2048,
+            chunk_size: 4096,
+        }
+    }
+}
+
+impl XskQueueConfig {
+    /// The longest frame a chunk takes on receive.
+    pub fn max_rx_frame(&self) -> usize {
+        self.chunk_size - XSK_FRAME_HEADROOM
+    }
+}
+
+const ZERO_DESC: libc::xdp_desc = libc::xdp_desc {
+    addr: 0,
+    len: 0,
+    options: 0,
+};
+
+/// One AF_XDP socket bound to one RX queue, with its rings mapped and its own
+/// UMEM.
+pub struct XskQueue {
+    // Field order is drop order: the rings point into `maps`, which must be
+    // unmapped before the socket closes, and the UMEM goes last.
+    rx: ConsRing<libc::xdp_desc>,
+    tx: ProdRing<libc::xdp_desc>,
+    fill: ProdRing<u64>,
+    comp: ConsRing<u64>,
+    _maps: [MappedRegion; 4],
+    sock: XskSocket,
+    umem: UmemPool,
+    chunk_mask: u64,
+    tx_free: Vec<u64>,
+    fill_pending: Vec<u64>,
+    tx_pending: Vec<libc::xdp_desc>,
+    /// UDP payload bytes of the frame in each TX chunk (by chunk index), so a
+    /// completion counts what was sent.
+    tx_payload: Vec<u32>,
+    /// Chunks in the transmit pool: each is in `tx_free`, in `tx_pending`, or
+    /// with the kernel (on the TX or completion ring).
+    tx_pool: usize,
+    /// Chunks in the receive pool: each is in `fill_pending`, or with the
+    /// kernel (on the fill or RX ring).
+    rx_pool: usize,
+    /// Frames one TX kick may send in copy mode: 32 unless the kernel took a
+    /// larger `XDP_MAX_TX_SKB_BUDGET` (Linux 6.17+).
+    tx_budget: u32,
+    queue_id: u32,
+}
+
+/// Why a frame was not staged for TX.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageErr {
+    /// The TX ring or the TX chunk pool is full.
+    Full,
+    /// The frame could not be built.
+    Build,
+}
+
+/// TX frames the kernel completed: datagrams and UDP payload bytes.
+#[derive(Debug, Default, Clone, Copy)]
+struct Done {
+    packets: u64,
+    bytes: u64,
+}
+
+// SAFETY: an `XskQueue` exclusively owns its socket, mappings and UMEM; the
+// raw pointers inside its rings point only into those mappings. Moving it to
+// another thread (a shard) moves all of it; nothing is shared.
+unsafe impl Send for XskQueue {}
+
+fn mmap_offsets(fd: RawFd) -> io::Result<libc::xdp_mmap_offsets> {
+    let zero = libc::xdp_ring_offset {
+        producer: 0,
+        consumer: 0,
+        desc: 0,
+        flags: 0,
+    };
+    let mut off = libc::xdp_mmap_offsets {
+        rx: zero,
+        tx: zero,
+        fr: zero,
+        cr: zero,
+    };
+    let mut len = std::mem::size_of::<libc::xdp_mmap_offsets>() as libc::socklen_t;
+    // SAFETY: `fd` is an AF_XDP socket; `off` is a live stack value and `len`
+    // holds its exact size, which the kernel will not write past.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_XDP,
+            libc::XDP_MMAP_OFFSETS,
+            std::ptr::addr_of_mut!(off).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(
+            e.kind(),
+            format!("getsockopt(XDP_MMAP_OFFSETS): {e}"),
+        ));
+    }
+    check_offsets_len(len)?;
+    Ok(off)
+}
+
+/// `XDP_MMAP_OFFSETS` answered with `len` bytes: anything short of the
+/// current struct is a kernel without the ring `flags` words.
+fn check_offsets_len(len: libc::socklen_t) -> io::Result<()> {
+    if len as usize != std::mem::size_of::<libc::xdp_mmap_offsets>() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "kernel predates ring flags in XDP_MMAP_OFFSETS (needs Linux 5.4+)",
+        ));
+    }
+    Ok(())
+}
+
+struct Mapped {
+    rx: ConsRing<libc::xdp_desc>,
+    tx: ProdRing<libc::xdp_desc>,
+    fill: ProdRing<u64>,
+    comp: ConsRing<u64>,
+    maps: [MappedRegion; 4],
+}
+
+/// Page offsets of the RX, TX, fill and completion rings in an AF_XDP
+/// socket's mmap space.
+const RING_PGOFFS: [u64; 4] = [
+    libc::XDP_PGOFF_RX_RING as u64,
+    libc::XDP_PGOFF_TX_RING as u64,
+    libc::XDP_UMEM_PGOFF_FILL_RING,
+    libc::XDP_UMEM_PGOFF_COMPLETION_RING,
+];
+
+fn map_rings(fd: RawFd, size: u32) -> io::Result<Mapped> {
+    let off = mmap_offsets(fd)?;
+    map_rings_at(fd, size, &off, RING_PGOFFS)
+}
+
+/// Map the four rings of `size` entries from `fd` at page offsets `pgoffs`
+/// (RX, TX, fill, completion), laid out within each mapping as `off` says.
+fn map_rings_at(
+    fd: RawFd,
+    size: u32,
+    off: &libc::xdp_mmap_offsets,
+    pgoffs: [u64; 4],
+) -> io::Result<Mapped> {
+    let desc_sz = std::mem::size_of::<libc::xdp_desc>();
+    let addr_sz = std::mem::size_of::<u64>();
+    let map_one = |o: &libc::xdp_ring_offset, esz: usize, pgoff: u64, name: &str| {
+        let len = usize::try_from(o.desc)
+            .ok()
+            .and_then(|d| d.checked_add(size as usize * esz))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ring offset overflow"))?;
+        if !ring_layout_fits(len, o.producer, o.consumer, o.flags, o.desc, size, esz) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{name} ring offsets outside the mapping"),
+            ));
+        }
+        let pgoff = libc::off_t::try_from(pgoff)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad page offset"))?;
+        MappedRegion::map(fd, len, pgoff)
+            .map_err(|e| io::Error::new(e.kind(), format!("mmap {name} ring: {e}")))
+    };
+    let rx_map = map_one(&off.rx, desc_sz, pgoffs[0], "RX")?;
+    let tx_map = map_one(&off.tx, desc_sz, pgoffs[1], "TX")?;
+    let fr_map = map_one(&off.fr, addr_sz, pgoffs[2], "fill")?;
+    let cr_map = map_one(&off.cr, addr_sz, pgoffs[3], "completion")?;
+
+    // SAFETY: each mapping is the kernel's ring for this socket, `size`
+    // entries long, laid out at the offsets the kernel reported and checked
+    // by `ring_layout_fits` to lie inside the mapping. The kernel aligns the
+    // index words (u32) and descriptor arrays. The mappings move into the
+    // same `XskQueue` as the rings and outlive them (field order). The same
+    // holds for the three rings below.
+    let rx = unsafe {
+        ConsRing::new(
+            rx_map.at(off.rx.producer),
+            rx_map.at(off.rx.consumer),
+            rx_map.at(off.rx.desc),
+            size,
+        )
+    };
+    // SAFETY: as above, for the TX ring.
+    let tx = unsafe {
+        ProdRing::new(
+            tx_map.at(off.tx.producer),
+            tx_map.at(off.tx.consumer),
+            tx_map.at(off.tx.desc),
+            size,
+        )
+    };
+    // SAFETY: as above, for the fill ring.
+    let fill = unsafe {
+        ProdRing::new(
+            fr_map.at(off.fr.producer),
+            fr_map.at(off.fr.consumer),
+            fr_map.at(off.fr.desc),
+            size,
+        )
+    };
+    // SAFETY: as above, for the completion ring.
+    let comp = unsafe {
+        ConsRing::new(
+            cr_map.at(off.cr.producer),
+            cr_map.at(off.cr.consumer),
+            cr_map.at(off.cr.desc),
+            size,
+        )
+    };
+    Ok(Mapped {
+        rx,
+        tx,
+        fill,
+        comp,
+        maps: [rx_map, tx_map, fr_map, cr_map],
+    })
+}
+
+impl XskQueue {
+    /// Bind an AF_XDP socket to `queue_id` of `ifname`, map its rings, and
+    /// stock its fill ring. `mode` is `xdp_mode` (`generic` binds in copy
+    /// mode; `native`/`offload` require zero-copy; `auto` tries zero-copy then
+    /// copy).
+    pub fn open(
+        ifname: &str,
+        queue_id: u32,
+        mode: Option<&str>,
+        cfg: XskQueueConfig,
+    ) -> io::Result<Self> {
+        let umem = Self::umem_for(cfg)?;
+        let mut mapped: Option<Mapped> = None;
+        let sock =
+            XskSocket::bind_inner(ifname, queue_id, &umem, mode, cfg.ring_size, &mut |fd| {
+                mapped = Some(map_rings(fd, cfg.ring_size)?);
+                Ok(())
+            })?;
+        let m = mapped.ok_or_else(|| io::Error::other("rings were not mapped"))?;
+        let tx_budget = raise_tx_budget(sock.fd(), cfg.ring_size);
+        Self::from_parts(m, sock, umem, cfg, tx_budget, queue_id)
+    }
+
+    /// The UMEM for `cfg`: `2 * ring_size` chunks, faulted in now.
+    fn umem_for(cfg: XskQueueConfig) -> io::Result<UmemPool> {
+        if !cfg.ring_size.is_power_of_two() || !cfg.chunk_size.is_power_of_two() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ring and chunk sizes must be powers of two",
+            ));
+        }
+        UmemPool::with_config(UmemPoolConfig {
+            num_chunks: cfg.ring_size as usize * 2,
+            chunk_size: cfg.chunk_size,
+            pre_fault: true,
+            lock_memory: false,
+        })
+        .map_err(|e| io::Error::new(e.kind(), format!("UMEM: {e}")))
+    }
+
+    /// Assemble a queue from its bound socket, mapped rings and UMEM, and
+    /// stock the fill ring with the RX half of the UMEM.
+    fn from_parts(
+        m: Mapped,
+        sock: XskSocket,
+        umem: UmemPool,
+        cfg: XskQueueConfig,
+        tx_budget: u32,
+        queue_id: u32,
+    ) -> io::Result<Self> {
+        let half = cfg.ring_size as usize;
+        let chunk = cfg.chunk_size as u64;
+        let mut q = Self {
+            rx: m.rx,
+            tx: m.tx,
+            fill: m.fill,
+            comp: m.comp,
+            _maps: m.maps,
+            sock,
+            umem,
+            chunk_mask: !(chunk - 1),
+            tx_free: (half..half * 2).rev().map(|i| i as u64 * chunk).collect(),
+            fill_pending: (0..half).map(|i| i as u64 * chunk).collect(),
+            tx_pending: Vec::with_capacity(64),
+            tx_payload: vec![0; half * 2],
+            tx_pool: half,
+            rx_pool: half,
+            queue_id,
+            tx_budget,
+        };
+        q.flush_fill();
+        if !q.fill_pending.is_empty() {
+            return Err(io::Error::other("fill ring did not take the RX chunks"));
+        }
+        Ok(q)
+    }
+
+    /// The socket fd (for the XSK map and for `epoll`).
+    pub fn fd(&self) -> RawFd {
+        self.sock.fd()
+    }
+
+    /// The RX queue this socket is bound to.
+    pub fn queue_id(&self) -> u32 {
+        self.queue_id
+    }
+
+    /// Zero-copy or copy.
+    pub fn mode(&self) -> XskBindMode {
+        self.sock.mode()
+    }
+
+    /// The kernel's drop counters for this socket.
+    pub fn statistics(&self) -> io::Result<XdpStatistics> {
+        self.sock.statistics()
+    }
+
+    fn flush_fill(&mut self) {
+        if self.fill_pending.is_empty() {
+            return;
+        }
+        let n = self.fill.push_batch(&self.fill_pending);
+        self.fill_pending.drain(..n);
+    }
+
+    /// Received frame for `d`, if the descriptor lies inside the UMEM.
+    fn rx_frame(&self, d: &libc::xdp_desc) -> Option<&[u8]> {
+        let len = d.len as usize;
+        let off = (d.addr & !self.chunk_mask) as usize;
+        let chunk = self.umem.chunk_size();
+        let end = d.addr.checked_add(d.len as u64)?;
+        (off + len <= chunk && (end as usize) <= self.umem.size())
+            .then(|| self.umem.chunk_slice(d.addr, len))
+    }
+
+    fn chunk_index(&self, addr: u64) -> usize {
+        (addr / self.umem.chunk_size() as u64) as usize
+    }
+
+    /// Return completed TX chunks to the transmit pool, adding what they
+    /// carried to `done`.
+    ///
+    /// Takes at most as many completions as chunks are with the kernel, so a
+    /// completion ring holding more than that (a kernel or ring bug) can
+    /// neither grow the pool past its size nor keep this loop going.
+    fn reap_completions(&mut self, done: &mut Done) {
+        const BATCH: usize = 64;
+        let mut addrs = [0u64; BATCH];
+        let mut in_flight = self
+            .tx_pool
+            .saturating_sub(self.tx_free.len())
+            .saturating_sub(self.tx_pending.len());
+        while let Some(n) =
+            NonZeroUsize::new(self.comp.pop_batch(&mut addrs[..in_flight.min(BATCH)]))
+        {
+            in_flight -= n.get();
+            for &a in &addrs[..n.get()] {
+                let a = a & self.chunk_mask;
+                if let Some(&b) = self.tx_payload.get(self.chunk_index(a)) {
+                    done.packets += 1;
+                    done.bytes += u64::from(b);
+                }
+                self.tx_free.push(a);
+            }
+        }
+    }
+
+    /// Build one frame into a free TX chunk and queue its descriptor (not yet
+    /// on the ring). `payload` is the UDP payload length, counted once the
+    /// kernel completes the frame.
+    fn stage_tx(
+        &mut self,
+        payload: usize,
+        done: &mut Done,
+        build: impl FnOnce(&mut [u8]) -> Option<usize>,
+    ) -> Result<(), StageErr> {
+        let slots = self.tx.free(self.tx_pending.len() as u32 + 1) as usize;
+        if slots <= self.tx_pending.len() {
+            return Err(StageErr::Full);
+        }
+        if self.tx_free.is_empty() {
+            self.reap_completions(done);
+        }
+        let Some(chunk) = self.tx_free.pop() else {
+            return Err(StageErr::Full);
+        };
+        let cs = self.umem.chunk_size();
+        match build(self.umem.chunk_slice_mut(chunk, cs)) {
+            Some(len) => {
+                let i = self.chunk_index(chunk);
+                if let Some(slot) = self.tx_payload.get_mut(i) {
+                    *slot = u32::try_from(payload).unwrap_or(u32::MAX);
+                }
+                self.tx_pending.push(libc::xdp_desc {
+                    addr: chunk,
+                    len: len as u32,
+                    options: 0,
+                });
+                Ok(())
+            }
+            None => {
+                self.tx_free.push(chunk);
+                Err(StageErr::Build)
+            }
+        }
+    }
+
+    /// Put the staged frames on the TX ring and kick the kernel at most
+    /// `kicks` times. Copy mode sends from inside `sendto`, at most 32 frames
+    /// a call (answering `EAGAIN` while more are queued). Frames still on the
+    /// ring after that are not lost: [`XdpPath::service`] kicks again from the
+    /// shard loop. Only a hard error (not `EAGAIN`/`EBUSY`/`ENOBUFS`) is
+    /// returned.
+    fn submit_tx(&mut self, kicks: usize, done: &mut Done) -> io::Result<()> {
+        if !self.tx_pending.is_empty() {
+            let n = self.tx.push_batch(&self.tx_pending);
+            // stage_tx never stages more than the ring has room for.
+            debug_assert_eq!(n, self.tx_pending.len());
+            for d in self.tx_pending.drain(n..) {
+                self.tx_free.push(d.addr);
+            }
+            self.tx_pending.clear();
+        }
+        let mut res = Ok(());
+        for _ in 0..kicks {
+            if self.tx.outstanding() == 0 {
+                break;
+            }
+            // SAFETY: a zero-length sendto with no buffer and no address is
+            // the AF_XDP TX kick; the kernel reads only the socket's TX ring.
+            let rc = unsafe {
+                libc::sendto(
+                    self.sock.fd(),
+                    std::ptr::null(),
+                    0,
+                    libc::MSG_DONTWAIT,
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            if rc >= 0 {
+                continue;
+            }
+            let e = io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EAGAIN | libc::EBUSY | libc::ENOBUFS | libc::EINTR) => {
+                    self.reap_completions(done);
+                }
+                _ => {
+                    res = Err(e);
+                    break;
+                }
+            }
+        }
+        self.reap_completions(done);
+        res
+    }
+
+    /// Frames on the TX ring the kernel has not taken yet.
+    fn tx_outstanding(&mut self) -> bool {
+        self.tx.outstanding() != 0
+    }
+}
+
+/// Counters for the AF_XDP path, shared by every shard.
+#[derive(Debug, Default)]
+pub struct XdpCounters {
+    /// Datagrams received through AF_XDP.
+    pub rx_packets: AtomicU64,
+    /// UDP payload bytes received through AF_XDP.
+    pub rx_bytes: AtomicU64,
+    /// Datagrams sent through AF_XDP (counted when the kernel completes
+    /// the frame, not when it is queued).
+    pub tx_packets: AtomicU64,
+    /// UDP payload bytes sent through AF_XDP (as `tx_packets`).
+    pub tx_bytes: AtomicU64,
+    /// Datagrams received on the kernel UDP socket while AF_XDP was active.
+    pub rx_kernel: AtomicU64,
+    /// Datagrams sent on the kernel UDP socket while AF_XDP was active
+    /// (next hop unresolved, refreshing the neighbour entry, larger than the
+    /// path MTU or a frame, TX ring full, or a shard with no queue of its
+    /// own). Not drops: the kernel socket sends them.
+    pub tx_kernel: AtomicU64,
+    /// Redirected frames that were not a deliverable UDP datagram (bad
+    /// lengths, a bad IPv4 header checksum, too long for a receive buffer).
+    pub rx_malformed: AtomicU64,
+    /// Redirected frames for a destination address this listener does not
+    /// take (the redirect program filters these; this catches a race with an
+    /// address being removed). Dropped.
+    pub rx_not_local: AtomicU64,
+    /// Of `tx_kernel`: datagrams that found the TX ring or chunk pool full.
+    /// Not drops: they went to the kernel socket.
+    pub tx_ring_full: AtomicU64,
+    /// Of `tx_kernel`: datagrams whose frame could not be built.
+    pub tx_build_errors: AtomicU64,
+    /// Failed sends: a hard error kicking the TX ring, or the kernel socket
+    /// refusing a batch (`sendmmsg`/GSO), counted per failed call.
+    pub tx_errors: AtomicU64,
+    /// Kernel `XDP_STATISTICS`, summed per shard (index = shard).
+    pub kernel: Vec<[AtomicU64; 6]>,
+}
+
+impl XdpCounters {
+    /// Counters for `shards` shards.
+    pub fn new(shards: usize) -> Self {
+        Self {
+            kernel: (0..shards).map(|_| Default::default()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Kernel drop counters summed over every shard's sockets.
+    pub fn kernel_totals(&self) -> XdpStatistics {
+        let mut t = [0u64; 6];
+        for s in &self.kernel {
+            for (acc, v) in t.iter_mut().zip(s.iter()) {
+                *acc += v.load(Ordering::Relaxed);
+            }
+        }
+        XdpStatistics {
+            rx_dropped: t[0],
+            rx_invalid_descs: t[1],
+            tx_invalid_descs: t[2],
+            rx_ring_full: t[3],
+            rx_fill_ring_empty_descs: t[4],
+            tx_ring_empty_descs: t[5],
+        }
+    }
+}
+
+/// A change in how a destination is reached, for the daemon to log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextHopEvent {
+    /// Frames to `dst` now go to `mac` (the gateway `via`, or `dst` on-link)
+    /// from `src`.
+    Resolved {
+        dst: IpAddr,
+        via: Option<IpAddr>,
+        mac: [u8; 6],
+        src: IpAddr,
+    },
+    /// `dst` cannot be reached through AF_XDP yet; its datagrams use the
+    /// kernel socket.
+    Unresolved { dst: IpAddr, reason: String },
+}
+
+/// A shard's view of one destination.
+struct ShardHop {
+    /// `None`: asked for, or unresolved; use the kernel socket.
+    hop: Option<Hop>,
+    /// Send the next datagram on the kernel socket, so the kernel re-checks a
+    /// neighbour entry nothing else is using.
+    kernel_once: bool,
+    /// The netlink thread has answered for this destination at least once.
+    answered: bool,
+}
+
+/// The AF_XDP data path of one shard.
+pub struct XdpPath {
+    queues: Vec<XskQueue>,
+    listen: SocketAddr,
+    /// The netlink thread's published state (`None` only in unit tests,
+    /// which have no thread: nothing is asked for and nothing changes).
+    shared: Option<Arc<Shared>>,
+    updates: Receiver<HopMsg>,
+    link: LinkSnap,
+    link_gen: u64,
+    /// Destination addresses this listener takes (one address, or every
+    /// local address of the families it takes).
+    local: Arc<monitor::AddrSet>,
+    local_gen: u64,
+    /// Looked up for every datagram sent: FxHash, not SipHash.
+    hops: rustc_hash::FxHashMap<IpAddr, ShardHop>,
+    events: Vec<NextHopEvent>,
+    ip_id: u16,
+    counters: Arc<XdpCounters>,
+    shard: usize,
+    fallback: Vec<EgressDatagram>,
+    rx_descs: Vec<libc::xdp_desc>,
+    rr: usize,
+}
+
+/// What a shard takes from the netlink thread.
+struct NetView {
+    shared: Option<Arc<Shared>>,
+    updates: Receiver<HopMsg>,
+    link: LinkSnap,
+    local: Arc<monitor::AddrSet>,
+}
+
+impl XdpPath {
+    fn new(
+        queues: Vec<XskQueue>,
+        listen: SocketAddr,
+        started: &mut monitor::Started,
+        counters: Arc<XdpCounters>,
+        shard: usize,
+    ) -> Self {
+        let net = NetView {
+            shared: Some(Arc::clone(&started.shared)),
+            updates: started.receivers.remove(0),
+            link: started.link,
+            local: Arc::clone(&started.local),
+        };
+        Self::with_net(queues, listen, net, counters, shard)
+    }
+
+    fn with_net(
+        queues: Vec<XskQueue>,
+        listen: SocketAddr,
+        net: NetView,
+        counters: Arc<XdpCounters>,
+        shard: usize,
+    ) -> Self {
+        Self {
+            queues,
+            listen,
+            shared: net.shared,
+            updates: net.updates,
+            link: net.link,
+            link_gen: 0,
+            local: net.local,
+            local_gen: 0,
+            hops: rustc_hash::FxHashMap::default(),
+            events: Vec::new(),
+            ip_id: (std::process::id() as u16)
+                .wrapping_mul(31)
+                .wrapping_add(shard as u16),
+            counters,
+            shard,
+            fallback: Vec::with_capacity(64),
+            rx_descs: vec![ZERO_DESC; 64],
+            rr: 0,
+        }
+    }
+
+    /// The sockets' fds, to wait on.
+    pub fn fds(&self) -> Vec<RawFd> {
+        self.queues.iter().map(XskQueue::fd).collect()
+    }
+
+    /// The RX queues this shard owns.
+    pub fn queue_ids(&self) -> Vec<u32> {
+        self.queues.iter().map(XskQueue::queue_id).collect()
+    }
+
+    /// Whether this shard has a socket of its own (a shard with none sends
+    /// and receives on the kernel socket only).
+    pub fn has_queues(&self) -> bool {
+        !self.queues.is_empty()
+    }
+
+    /// The shared counters.
+    pub fn counters(&self) -> &Arc<XdpCounters> {
+        &self.counters
+    }
+
+    /// Next-hop changes since the last call (recorded by shard 0 only: every
+    /// shard gets the same answers).
+    pub fn drain_events(&mut self) -> std::vec::Drain<'_, NextHopEvent> {
+        self.events.drain(..)
+    }
+
+    /// Whether any socket has received frames waiting.
+    pub fn rx_ready(&mut self) -> bool {
+        self.queues.iter_mut().any(|q| q.rx.has_entries())
+    }
+
+    /// Whether frames sit on a TX ring the kernel has not taken yet: the
+    /// shard loop should not sleep, and should call [`Self::service`].
+    pub fn tx_pending(&mut self) -> bool {
+        self.queues.iter_mut().any(XskQueue::tx_outstanding)
+    }
+
+    /// Store this shard's kernel `XDP_STATISTICS` in the shared counters.
+    pub fn publish_kernel_stats(&self) {
+        let sum = sum_stats(self.queues.iter().map(XskQueue::statistics));
+        if let Some(slot) = self.counters.kernel.get(self.shard) {
+            for (a, v) in slot.iter().zip(sum) {
+                a.store(v, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Move received datagrams into `bufs`/`out` (the arrays the kernel
+    /// socket's `recvmmsg` fills), returning how many. Each source address is
+    /// in the form the kernel socket reports (IPv4-mapped on an IPv6 socket),
+    /// so a peer looks the same whichever path its datagram took.
+    ///
+    /// A frame is delivered only when it is UDP to the listen port and to an
+    /// address this listener takes, as the redirect program already checked;
+    /// the check is repeated here, where an address may just have been
+    /// removed.
+    pub fn recv_into(
+        &mut self,
+        bufs: &mut [[u8; MAX_WIRE_DATAGRAM]],
+        out: &mut [ReceivedDatagram],
+    ) -> usize {
+        let cap = bufs.len().min(out.len());
+        let nq = self.queues.len();
+        let mut n = 0;
+        if nq == 0 {
+            return 0;
+        }
+        if let Some(l) =
+            (self.shared.as_ref()).and_then(|s| s.local_if_changed(&mut self.local_gen))
+        {
+            self.local = l;
+        }
+        let listen_port = self.listen.port();
+        let v6_socket = self.listen.is_ipv6();
+        let local = &self.local;
+        let mut rx_bytes = 0u64;
+        let mut malformed = 0u64;
+        let mut not_local = 0u64;
+        for i in 0..nq {
+            let q = &mut self.queues[(self.rr + i) % nq];
+            // Stops once `cap` are delivered, or once as many descriptors
+            // were taken as the kernel holds chunks (more would be a kernel
+            // or ring bug): `want` is then 0, and so is what the ring hands
+            // over.
+            let mut with_kernel = q.rx_pool.saturating_sub(q.fill_pending.len());
+            loop {
+                let want = (cap - n).min(self.rx_descs.len()).min(with_kernel);
+                let Some(got) = NonZeroUsize::new(q.rx.pop_batch(&mut self.rx_descs[..want]))
+                else {
+                    break;
+                };
+                with_kernel -= got.get();
+                for d in &self.rx_descs[..got.get()] {
+                    let parsed = q.rx_frame(d).and_then(|f| {
+                        let u = frame::parse_udp_frame(f).ok()?;
+                        (u.dst.port() == listen_port && u.payload.len() <= MAX_WIRE_DATAGRAM)
+                            .then_some(u)
+                    });
+                    match parsed {
+                        Some(u) if local.contains(&u.dst.ip()) => {
+                            bufs[n][..u.payload.len()].copy_from_slice(u.payload);
+                            out[n] = ReceivedDatagram {
+                                len: u.payload.len(),
+                                src: frame::as_socket_family(u.src, v6_socket),
+                            };
+                            rx_bytes += u.payload.len() as u64;
+                            n += 1;
+                        }
+                        Some(_) => not_local += 1,
+                        None => malformed += 1,
+                    }
+                    q.fill_pending.push(d.addr & q.chunk_mask);
+                }
+            }
+            q.flush_fill();
+        }
+        self.rr = self.rr.wrapping_add(1);
+        let c = &self.counters;
+        c.rx_packets.fetch_add(n as u64, Ordering::Relaxed);
+        c.rx_bytes.fetch_add(rx_bytes, Ordering::Relaxed);
+        if malformed != 0 {
+            c.rx_malformed.fetch_add(malformed, Ordering::Relaxed);
+        }
+        if not_local != 0 {
+            c.rx_not_local.fetch_add(not_local, Ordering::Relaxed);
+        }
+        n
+    }
+
+    /// Apply what the netlink thread sent since the last call: next-hop
+    /// answers, and a new interface MAC or MTU. Never blocks.
+    fn sync(&mut self) {
+        if let Some(l) = (self.shared.as_ref()).and_then(|s| s.link_if_changed(&mut self.link_gen))
+        {
+            self.link = l;
+        }
+        while let Ok(msg) = self.updates.try_recv() {
+            match msg {
+                HopMsg::Flush => self.hops.clear(),
+                HopMsg::Set { dst, hop, nudge } => {
+                    let known = self.hops.get(&dst);
+                    let answered = known.is_some_and(|e| e.answered);
+                    let prev = known.and_then(|e| e.hop);
+                    let next = hop.as_ref().ok().copied();
+                    if self.shard == 0 {
+                        // The first answer is worth a line, "not yet" or not;
+                        // after that, only a change is.
+                        let changed = !answered
+                            || match (&prev, &hop) {
+                                (Some(a), Ok(b)) => {
+                                    a.mac != b.mac || a.src != b.src || a.via != b.via
+                                }
+                                (None, Err(_)) => false,
+                                _ => true,
+                            };
+                        if changed {
+                            self.events.push(match &hop {
+                                Ok(h) => NextHopEvent::Resolved {
+                                    dst,
+                                    via: h.via,
+                                    mac: h.mac,
+                                    src: h.src,
+                                },
+                                Err(reason) => NextHopEvent::Unresolved {
+                                    dst,
+                                    reason: reason.clone(),
+                                },
+                            });
+                        }
+                    }
+                    if self.hops.len() >= monitor::MAX_HOPS && !self.hops.contains_key(&dst) {
+                        self.hops.clear();
+                    }
+                    let e = self.hops.entry(dst).or_insert(ShardHop {
+                        hop: None,
+                        kernel_once: false,
+                        answered: false,
+                    });
+                    e.hop = next;
+                    e.kernel_once |= nudge;
+                    e.answered = true;
+                }
+            }
+        }
+    }
+
+    /// The next hop for `dst`, if a datagram to it may go out on AF_XDP now.
+    /// `None`: use the kernel socket (and ask the netlink thread, the first
+    /// time).
+    fn next_hop(&mut self, dst: IpAddr) -> Option<Hop> {
+        match self.hops.get_mut(&dst) {
+            None => {
+                if self.hops.len() >= monitor::MAX_HOPS {
+                    self.hops.clear();
+                }
+                self.hops.insert(
+                    dst,
+                    ShardHop {
+                        hop: None,
+                        kernel_once: false,
+                        answered: false,
+                    },
+                );
+                if let Some(s) = &self.shared {
+                    s.request(dst);
+                }
+                None
+            }
+            Some(e) if e.kernel_once => {
+                e.kernel_once = false;
+                None
+            }
+            Some(e) => e.hop,
+        }
+    }
+
+    /// Send `tx`: on the AF_XDP socket where the next hop is known and the
+    /// datagram fits the path MTU and a frame, on the kernel socket
+    /// `fallback_fd` otherwise. Leaves `tx` empty with its buffers in
+    /// `gso.recycle`, as [`crate::poll::flush_tx`] does. An error is counted
+    /// in [`XdpCounters::tx_errors`] as well as returned.
+    pub fn send(
+        &mut self,
+        tx: &mut Vec<EgressDatagram>,
+        fallback_fd: RawFd,
+        gso: &mut GsoScratch,
+    ) -> io::Result<()> {
+        if tx.is_empty() {
+            return Ok(());
+        }
+        if self.queues.is_empty() {
+            self.counters
+                .tx_kernel
+                .fetch_add(tx.len() as u64, Ordering::Relaxed);
+            let r = crate::poll::flush_tx(fallback_fd, tx, gso);
+            if r.is_err() {
+                self.counters.tx_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            return r;
+        }
+        self.sync();
+        let mut fallback = std::mem::take(&mut self.fallback);
+        let (mut full, mut build_err) = (0u64, 0u64);
+        let mut done = Done::default();
+        let link_mtu = self.link.mtu;
+        let chunk = self.queues[0].umem.chunk_size();
+        for mut dg in tx.drain(..) {
+            // The frames built here carry DF. A datagram to go with DF clear
+            // (#538) goes on the kernel socket, which clears it for that send.
+            if dg.df_clear || crate::local_mtu::is_df_clear(dg.dst) {
+                fallback.push(dg);
+                continue;
+            }
+            let dst = frame::unmap_v4(dg.dst);
+            let ipv6 = dst.is_ipv6();
+            let flen = frame::frame_overhead(ipv6) + dg.bytes.len();
+            let ip_len = flen - frame::ETH_HLEN;
+            let hop = self.next_hop(dst.ip()).filter(|h| {
+                let mtu = h.mtu.map_or(link_mtu, |m| (m as usize).min(link_mtu));
+                h.src.is_ipv6() == ipv6 && ip_len <= mtu && flen <= chunk
+            });
+            let Some(hop) = hop else {
+                fallback.push(dg);
+                continue;
+            };
+            let addrs = FrameAddrs {
+                dst_mac: hop.mac,
+                src_mac: self.link.mac,
+                src: SocketAddr::new(hop.src, self.listen.port()),
+                dst,
+            };
+            self.ip_id = self.ip_id.wrapping_add(1);
+            let id = self.ip_id;
+            let payload = &dg.bytes;
+            let staged = self.queues[0].stage_tx(payload.len(), &mut done, |buf| {
+                frame::build_udp_frame(buf, &addrs, payload, id).ok()
+            });
+            match staged {
+                Ok(()) => {
+                    dg.bytes.clear();
+                    if gso.recycle.len() < 512 {
+                        gso.recycle.push(dg);
+                    }
+                }
+                Err(e) => {
+                    match e {
+                        StageErr::Full => full += 1,
+                        StageErr::Build => build_err += 1,
+                    }
+                    fallback.push(dg);
+                }
+            }
+        }
+        let res = self.queues[0].submit_tx(MAX_KICKS_PER_SEND, &mut done);
+        let c = &self.counters;
+        c.tx_packets.fetch_add(done.packets, Ordering::Relaxed);
+        c.tx_bytes.fetch_add(done.bytes, Ordering::Relaxed);
+        if full != 0 {
+            c.tx_ring_full.fetch_add(full, Ordering::Relaxed);
+        }
+        if build_err != 0 {
+            c.tx_build_errors.fetch_add(build_err, Ordering::Relaxed);
+        }
+        let kres = if fallback.is_empty() {
+            Ok(())
+        } else {
+            c.tx_kernel
+                .fetch_add(fallback.len() as u64, Ordering::Relaxed);
+            crate::poll::flush_tx(fallback_fd, &mut fallback, gso)
+        };
+        self.fallback = fallback;
+        let errors = u64::from(res.is_err()) + u64::from(kres.is_err());
+        if errors != 0 {
+            c.tx_errors.fetch_add(errors, Ordering::Relaxed);
+        }
+        res.and(kres)
+    }
+
+    /// Return completed TX chunks, and kick a TX ring the kernel has not
+    /// emptied (copy mode stops after 32 frames per kick). Call once per loop
+    /// iteration so the pool refills and queued frames leave even when
+    /// nothing new is being sent.
+    pub fn service(&mut self) {
+        let mut done = Done::default();
+        let mut errors = 0u64;
+        for q in &mut self.queues {
+            if q.tx_outstanding() {
+                errors += u64::from(q.submit_tx(1, &mut done).is_err());
+            } else {
+                q.reap_completions(&mut done);
+            }
+        }
+        let c = &self.counters;
+        if done.packets != 0 {
+            c.tx_packets.fetch_add(done.packets, Ordering::Relaxed);
+            c.tx_bytes.fetch_add(done.bytes, Ordering::Relaxed);
+        }
+        if errors != 0 {
+            c.tx_errors.fetch_add(errors, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Kernel `XDP_STATISTICS` summed over sockets, in [`XdpCounters::kernel`]
+/// order. A socket whose statistics cannot be read adds nothing.
+fn sum_stats(stats: impl Iterator<Item = io::Result<XdpStatistics>>) -> [u64; 6] {
+    let mut sum = [0u64; 6];
+    for s in stats.flatten() {
+        for (acc, v) in sum.iter_mut().zip([
+            s.rx_dropped,
+            s.rx_invalid_descs,
+            s.tx_invalid_descs,
+            s.rx_ring_full,
+            s.rx_fill_ring_empty_descs,
+            s.tx_ring_empty_descs,
+        ]) {
+            *acc += v;
+        }
+    }
+    sum
+}
+
+/// Everything [`open_xdp_data_path`] set up.
+pub struct XdpDataPath {
+    /// One entry per shard; a shard with no queue gets a path with no sockets.
+    pub paths: Vec<XdpPath>,
+    /// The attached redirect program; dropping it detaches the program.
+    pub filter: crate::bpf::XdpRedirectFilter,
+    /// The netlink thread; dropping it stops the thread.
+    pub monitor: XdpMonitor,
+    /// Bind mode of the sockets (copy or zero-copy).
+    pub bound_mode: XskBindMode,
+    /// Frames one copy-mode TX kick sends (32, or a whole ring where the
+    /// kernel takes `XDP_MAX_TX_SKB_BUDGET`).
+    pub tx_budget: u32,
+    /// RX queues on the interface (every one has a socket).
+    pub queues: u32,
+    /// Counters shared by every shard.
+    pub counters: Arc<XdpCounters>,
+    /// UMEM chunks per socket and chunk size.
+    pub cfg: XskQueueConfig,
+}
+
+/// The AF_XDP data path's netlink thread (next hops, link and address
+/// changes); dropping this stops it.
+pub struct XdpMonitor {
+    _thread: NetMonitor,
+}
+
+/// Whether `sock` (an IPv6 socket) is `IPV6_V6ONLY`. An IPv4 socket, or one
+/// the option cannot be read from, reads as `false`.
+pub fn socket_is_v6only(sock: &std::net::UdpSocket) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut v: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `sock` is a live socket; `v` and `len` are live stack values,
+    // `len` holding `v`'s size.
+    let rc = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::IPPROTO_IPV6,
+            libc::IPV6_V6ONLY,
+            std::ptr::addr_of_mut!(v).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    rc == 0 && v != 0
+}
+
+/// Bind one AF_XDP socket per RX queue of `ifname`, give queue `q` to shard
+/// `q % shards`, start the netlink thread, then attach the redirect program
+/// for `listen`.
+///
+/// Every queue gets a socket, so the NIC's RSS cannot steer a datagram to a
+/// queue nobody reads; a queue missing from the map would still pass its
+/// packets to the kernel stack (`XDP_PASS`), where the shards' kernel sockets
+/// pick them up. `attach_flags` is an `XDP_FLAGS_*` mode (0: native, then
+/// generic). `v6only` is the listening socket's `IPV6_V6ONLY` (see
+/// [`socket_is_v6only`]): a `[::]` listener without it also takes IPv4.
+///
+/// The program takes only UDP to `listen`'s port, to an address the listener
+/// takes, sent to the interface's MAC; everything else (transit traffic on a
+/// router, other local addresses when bound to one, other MACs, VLAN-tagged
+/// frames) goes to the kernel stack.
+///
+/// Steering: the NIC's RSS hash picks the queue, and with it the shard, by
+/// the outer addresses and ports, so all of one peer's datagrams land on one
+/// shard. The kernel socket path spreads a peer's data packets over the
+/// shards by their counter (`steer_by_counter`); the AF_XDP path does not.
+pub fn open_xdp_data_path(
+    ifname: &str,
+    shards: usize,
+    mode: Option<&str>,
+    attach_flags: u32,
+    listen: SocketAddr,
+    v6only: bool,
+    cfg: XskQueueConfig,
+) -> io::Result<XdpDataPath> {
+    let shards = shards.max(1);
+    let ifindex = nexthop::if_index(ifname)?;
+    // Queues in use, from ethtool; a driver that reports no channels gets one
+    // socket on queue 0, and the redirect passes the other queues' packets to
+    // the kernel socket.
+    let queues = nexthop::rx_queues_in_use(ifname)?.unwrap_or(1);
+    let counters = Arc::new(XdpCounters::new(shards));
+    let mut per_shard: Vec<Vec<XskQueue>> = (0..shards).map(|_| Vec::new()).collect();
+    let mut queue_fds = Vec::with_capacity(queues as usize);
+    let mut bound_mode = XskBindMode::Copy;
+    let mut tx_budget = DEFAULT_TX_BUDGET;
+    // The attach mode and the bind mode are separate choices: native (driver)
+    // XDP works with copy-mode sockets on drivers without zero-copy (veth,
+    // mainline ENA). Generic XDP takes copy mode only; anything else tries a
+    // zero-copy bind first and falls back to copy.
+    let generic = mode.is_some_and(|m| m.trim().eq_ignore_ascii_case("generic"));
+    let bind_mode = if generic { Some("generic") } else { None };
+    for q in 0..queues {
+        let xq = XskQueue::open(ifname, q, bind_mode, cfg)
+            .map_err(|e| io::Error::new(e.kind(), format!("queue {q}: {e}")))?;
+        bound_mode = xq.mode();
+        tx_budget = xq.tx_budget;
+        queue_fds.push((q, xq.fd()));
+        per_shard[shard_of(q, shards)].push(xq);
+    }
+    let mut started = NetMonitor::start(ifindex, Listen::new(listen, v6only), shards)?;
+    let filter = crate::bpf::XdpRedirectFilter::try_attach_filtered(
+        ifname,
+        &queue_fds,
+        attach_flags,
+        filter_spec(listen, started.map_fds, cfg),
+    )?;
+    let paths = per_shard
+        .into_iter()
+        .enumerate()
+        .map(|(s, qs)| XdpPath::new(qs, listen, &mut started, Arc::clone(&counters), s))
+        .collect();
+    Ok(XdpDataPath {
+        paths,
+        filter,
+        monitor: XdpMonitor {
+            _thread: started.monitor,
+        },
+        bound_mode,
+        tx_budget,
+        queues,
+        counters,
+        cfg,
+    })
+}
+
+/// The shard that reads RX queue `q`.
+fn shard_of(q: u32, shards: usize) -> usize {
+    q as usize % shards
+}
+
+/// The redirect program's settings: frames to `listen`'s port up to the
+/// longest a chunk takes, filtered by the netlink thread's maps (`map_fds`:
+/// MAC, local IPv4, local IPv6). The XSK map is the program's own (`-1`).
+fn filter_spec(
+    listen: SocketAddr,
+    map_fds: (RawFd, Option<RawFd>, Option<RawFd>),
+    cfg: XskQueueConfig,
+) -> crate::bpf::XdpFilterSpec {
+    let (mac_map_fd, local_v4_fd, local_v6_fd) = map_fds;
+    crate::bpf::XdpFilterSpec {
+        listen_port: listen.port(),
+        xsk_map_fd: -1,
+        mac_map_fd,
+        local_v4_fd,
+        local_v6_fd,
+        max_frame: u32::try_from(cfg.max_rx_frame()).unwrap_or(u32::MAX),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The kernel is played by the tests: the rings live in a memfd mapped
+    //! through the same [`map_rings_at`] as a socket's, the UMEM is a real
+    //! anonymous mapping, and the socket fd is a Unix datagram socketpair (a
+    //! TX kick is a zero-length datagram the peer counts), `-1` (a hard
+    //! error), or a pair whose peer queue is full (`EAGAIN`).
+    use super::*;
+    use std::net::UdpSocket;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::mpsc::{self, Sender};
+
+    use crate::af_xdp::ring::MappedRegion;
+
+    /// Ring layout inside each mapping, as the kernel lays it out: the
+    /// producer, consumer and flags words, then the descriptors.
+    const OFF: libc::xdp_ring_offset = libc::xdp_ring_offset {
+        producer: 0,
+        consumer: 64,
+        flags: 128,
+        desc: 192,
+    };
+    const PAGE: usize = 4096;
+    const OUR_MAC: [u8; 6] = [2, 0, 0, 0, 0, 0xaa];
+    const PEER_MAC: [u8; 6] = [2, 0, 0, 0, 0, 0xbb];
+    const LOCAL: &str = "10.0.0.1";
+    const PORT: u16 = 4500;
+
+    fn sa(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    fn offsets() -> libc::xdp_mmap_offsets {
+        libc::xdp_mmap_offsets {
+            rx: OFF,
+            tx: OFF,
+            fr: OFF,
+            cr: OFF,
+        }
+    }
+
+    /// Bytes between the four ring regions in the memfd.
+    fn span(size: u32) -> usize {
+        (OFF.desc as usize + size as usize * 16).next_multiple_of(PAGE)
+    }
+
+    /// A memfd standing in for the socket's mmap space, every ring index
+    /// starting at `start`.
+    fn ring_memfd(size: u32, start: u32) -> OwnedFd {
+        // SAFETY: plain memfd_create with a NUL-terminated name; checked.
+        let fd = unsafe { libc::memfd_create(c"yip-test-rings".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0, "memfd_create: {}", io::Error::last_os_error());
+        // SAFETY: `fd` was just returned to us and is owned by nobody else.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let sp = span(size);
+        // SAFETY: `fd` is a live memfd.
+        let rc = unsafe { libc::ftruncate(fd.as_raw_fd(), (4 * sp) as libc::off_t) };
+        assert_eq!(rc, 0);
+        for r in 0..4 {
+            for word in [OFF.producer, OFF.consumer] {
+                let at = (r * sp) as u64 + word;
+                // SAFETY: a live 4-byte stack value written inside the file.
+                let n = unsafe {
+                    libc::pwrite(
+                        fd.as_raw_fd(),
+                        std::ptr::addr_of!(start).cast(),
+                        4,
+                        at as libc::off_t,
+                    )
+                };
+                assert_eq!(n, 4);
+            }
+        }
+        fd
+    }
+
+    /// The kernel's side of one ring.
+    struct KRing<T> {
+        prod: *const AtomicU32,
+        cons: *const AtomicU32,
+        descs: *mut T,
+        size: u32,
+    }
+
+    use std::sync::atomic::AtomicU32;
+
+    impl<T: Copy> KRing<T> {
+        fn on(map: &MappedRegion, size: u32) -> Self {
+            Self {
+                prod: map.at(OFF.producer),
+                cons: map.at(OFF.consumer),
+                descs: map.at(OFF.desc),
+                size,
+            }
+        }
+
+        fn idx(&self) -> (&AtomicU32, &AtomicU32) {
+            // SAFETY: both point into a live mapping owned by the queue the
+            // test keeps alive alongside this ring; aligned u32 words.
+            unsafe { (&*self.prod, &*self.cons) }
+        }
+
+        fn slot(&self, i: u32) -> *mut T {
+            // SAFETY: masked index, inside the `size`-entry array.
+            unsafe { self.descs.add((i & (self.size - 1)) as usize) }
+        }
+
+        /// Entries on the ring.
+        fn len(&self) -> u32 {
+            let (p, c) = self.idx();
+            p.load(Ordering::Acquire)
+                .wrapping_sub(c.load(Ordering::Acquire))
+        }
+
+        /// Kernel produces (RX, completion).
+        fn produce(&self, items: &[T]) -> usize {
+            let (p, c) = self.idx();
+            let prod = p.load(Ordering::Relaxed);
+            let free = self.size - prod.wrapping_sub(c.load(Ordering::Acquire));
+            let n = free.min(items.len() as u32);
+            for i in 0..n {
+                // SAFETY: a free slot, ours until the producer store below.
+                unsafe { self.slot(prod.wrapping_add(i)).write(items[i as usize]) }
+            }
+            p.store(prod.wrapping_add(n), Ordering::Release);
+            n as usize
+        }
+
+        /// Kernel consumes (fill, TX).
+        fn consume(&self, max: usize) -> Vec<T> {
+            let (p, c) = self.idx();
+            let cons = c.load(Ordering::Relaxed);
+            let n = p.load(Ordering::Acquire).wrapping_sub(cons).min(max as u32);
+            // SAFETY: published slots, ours until the consumer store below.
+            let out = (0..n)
+                .map(|i| unsafe { self.slot(cons.wrapping_add(i)).read() })
+                .collect();
+            c.store(cons.wrapping_add(n), Ordering::Release);
+            out
+        }
+    }
+
+    struct Kernel {
+        rx: KRing<libc::xdp_desc>,
+        tx: KRing<libc::xdp_desc>,
+        fill: KRing<u64>,
+        comp: KRing<u64>,
+    }
+
+    fn cfg(ring_size: u32, chunk_size: usize) -> XskQueueConfig {
+        XskQueueConfig {
+            ring_size,
+            chunk_size,
+        }
+    }
+
+    /// A queue over a memfd and a real UMEM, its socket fd `fd` (owned by
+    /// the queue from here on).
+    fn queue(c: XskQueueConfig, queue_id: u32, fd: RawFd, start: u32) -> (XskQueue, Kernel) {
+        let mem = ring_memfd(c.ring_size, start);
+        let sp = span(c.ring_size) as u64;
+        let m = map_rings_at(
+            mem.as_raw_fd(),
+            c.ring_size,
+            &offsets(),
+            [0, sp, 2 * sp, 3 * sp],
+        )
+        .unwrap();
+        let mut sock = XskSocket::fallback();
+        sock.fd = fd;
+        sock.mode = XskBindMode::Copy;
+        let umem = XskQueue::umem_for(c).unwrap();
+        let q = XskQueue::from_parts(m, sock, umem, c, 64, queue_id).unwrap();
+        let k = Kernel {
+            rx: KRing::on(&q._maps[0], c.ring_size),
+            tx: KRing::on(&q._maps[1], c.ring_size),
+            fill: KRing::on(&q._maps[2], c.ring_size),
+            comp: KRing::on(&q._maps[3], c.ring_size),
+        };
+        (q, k)
+    }
+
+    /// A Unix datagram socketpair: (the queue's end, the peer counting kicks).
+    fn kick_pair() -> (RawFd, OwnedFd) {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` is a live 2-int array; checked.
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: just created, owned by nobody else.
+        (fds[0], unsafe { OwnedFd::from_raw_fd(fds[1]) })
+    }
+
+    /// TX kicks the peer has seen since the last call.
+    fn kicks(peer: &OwnedFd) -> usize {
+        let mut n = 0;
+        let mut b = [0u8; 1];
+        // SAFETY: a live 1-byte buffer.
+        while unsafe {
+            libc::recv(
+                peer.as_raw_fd(),
+                b.as_mut_ptr().cast(),
+                1,
+                libc::MSG_DONTWAIT,
+            )
+        } >= 0
+        {
+            n += 1;
+        }
+        n
+    }
+
+    struct Rig {
+        path: XdpPath,
+        k: Vec<Kernel>,
+        peers: Vec<Option<OwnedFd>>,
+        hops: Sender<HopMsg>,
+    }
+
+    /// A shard path over queues whose socket fds are `fds` (`None`: a fresh
+    /// kick pair), listening on `listen` and taking `local`.
+    fn rig_fds(
+        listen: &str,
+        local: &[&str],
+        c: XskQueueConfig,
+        fds: &[Option<RawFd>],
+        shard: usize,
+    ) -> Rig {
+        let mut queues = Vec::new();
+        let mut k = Vec::new();
+        let mut peers = Vec::new();
+        for (i, fd) in fds.iter().enumerate() {
+            let (fd, peer) = match fd {
+                Some(fd) => (*fd, None),
+                None => {
+                    let (a, b) = kick_pair();
+                    (a, Some(b))
+                }
+            };
+            let (q, kq) = queue(c, 3 + 2 * i as u32, fd, u32::MAX - 5);
+            queues.push(q);
+            k.push(kq);
+            peers.push(peer);
+        }
+        let (hops, updates) = mpsc::channel();
+        let net = NetView {
+            shared: None,
+            updates,
+            link: LinkSnap {
+                mac: OUR_MAC,
+                mtu: 1500,
+            },
+            local: Arc::new(local.iter().map(|a| ip(a)).collect()),
+        };
+        let mut path = XdpPath::with_net(
+            queues,
+            sa(listen),
+            net,
+            Arc::new(XdpCounters::new(2)),
+            shard,
+        );
+        path.ip_id = 100;
+        Rig {
+            path,
+            k,
+            peers,
+            hops,
+        }
+    }
+
+    fn rig(nq: usize, c: XskQueueConfig) -> Rig {
+        rig_fds("10.0.0.1:4500", &[LOCAL], c, &vec![None; nq], 0)
+    }
+
+    fn hop(src: &str, mac: [u8; 6]) -> Hop {
+        Hop {
+            mac,
+            src: ip(src),
+            via: None,
+            confirmed: true,
+            mtu: None,
+        }
+    }
+
+    impl Rig {
+        fn set(&self, dst: &str, hop: Result<Hop, String>, nudge: bool) {
+            self.hops
+                .send(HopMsg::Set {
+                    dst: ip(dst),
+                    hop,
+                    nudge,
+                })
+                .unwrap();
+        }
+
+        fn kicks(&self, q: usize) -> usize {
+            kicks(self.peers[q].as_ref().unwrap())
+        }
+
+        fn c(&self) -> &XdpCounters {
+            &self.path.counters
+        }
+
+        /// Put frames on queue `q`'s RX ring in chunks taken from its fill
+        /// ring, each at `XSK_FRAME_HEADROOM` or at the given offset.
+        /// Returns the chunks used.
+        fn rx(&mut self, q: usize, frames: &[(Option<usize>, Vec<u8>)]) -> Vec<u64> {
+            let chunks = self.k[q].fill.consume(frames.len());
+            assert_eq!(chunks.len(), frames.len());
+            let mut descs = Vec::new();
+            for (&chunk, (at, f)) in chunks.iter().zip(frames) {
+                let addr = chunk + at.unwrap_or(XSK_FRAME_HEADROOM) as u64;
+                self.path.queues[q]
+                    .umem
+                    .chunk_slice_mut(addr, f.len())
+                    .copy_from_slice(f);
+                descs.push(libc::xdp_desc {
+                    addr,
+                    len: f.len() as u32,
+                    options: 0,
+                });
+            }
+            assert_eq!(self.k[q].rx.produce(&descs), descs.len());
+            chunks
+        }
+
+        fn recv(&mut self, cap: usize) -> Vec<(Vec<u8>, SocketAddr)> {
+            let mut bufs = vec![[0u8; MAX_WIRE_DATAGRAM]; cap];
+            let mut out = vec![
+                ReceivedDatagram {
+                    len: 0,
+                    src: sa("0.0.0.0:0"),
+                };
+                cap
+            ];
+            let n = self.path.recv_into(&mut bufs, &mut out);
+            (0..n)
+                .map(|i| (bufs[i][..out[i].len].to_vec(), out[i].src))
+                .collect()
+        }
+
+        /// Frames the kernel takes off queue `q`'s TX ring: (descriptor,
+        /// parsed source, destination, payload, IPv4 id, MACs).
+        fn tx(&mut self, q: usize) -> Vec<TxFrame> {
+            let descs = self.k[q].tx.consume(1024);
+            descs
+                .into_iter()
+                .map(|d| {
+                    let f = self.path.queues[q].umem.chunk_slice(d.addr, d.len as usize);
+                    let u = frame::parse_udp_frame(f).unwrap();
+                    TxFrame {
+                        addr: d.addr,
+                        len: d.len,
+                        src: u.src,
+                        dst: u.dst,
+                        payload: u.payload.to_vec(),
+                        ip_id: u16::from_be_bytes([f[18], f[19]]),
+                        dst_mac: f[0..6].try_into().unwrap(),
+                        src_mac: f[6..12].try_into().unwrap(),
+                    }
+                })
+                .collect()
+        }
+
+        fn send(&mut self, dgs: &[(SocketAddr, Vec<u8>)], fallback_fd: RawFd) -> io::Result<()> {
+            let mut gso = GsoScratch::new();
+            gso.enabled = false;
+            self.send_gso(dgs, fallback_fd, &mut gso)
+        }
+
+        fn send_gso(
+            &mut self,
+            dgs: &[(SocketAddr, Vec<u8>)],
+            fallback_fd: RawFd,
+            gso: &mut GsoScratch,
+        ) -> io::Result<()> {
+            let mut tx: Vec<EgressDatagram> = dgs
+                .iter()
+                .map(|(dst, b)| EgressDatagram {
+                    fate: 0,
+                    dst: *dst,
+                    bytes: b.clone(),
+                    df_clear: false,
+                })
+                .collect();
+            let r = self.path.send(&mut tx, fallback_fd, gso);
+            assert!(tx.is_empty());
+            r
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct TxFrame {
+        addr: u64,
+        len: u32,
+        src: SocketAddr,
+        dst: SocketAddr,
+        payload: Vec<u8>,
+        ip_id: u16,
+        dst_mac: [u8; 6],
+        src_mac: [u8; 6],
+    }
+
+    fn ld(a: &AtomicU64) -> u64 {
+        a.load(Ordering::Relaxed)
+    }
+
+    /// An Ethernet frame carrying a UDP datagram from `src` to `dst`.
+    fn udp_frame(src: &str, dst: &str, payload: &[u8]) -> Vec<u8> {
+        let (src, dst) = (sa(src), sa(dst));
+        let mut buf = vec![0u8; frame::frame_overhead(dst.is_ipv6()) + payload.len()];
+        let addrs = FrameAddrs {
+            dst_mac: OUR_MAC,
+            src_mac: PEER_MAC,
+            src,
+            dst,
+        };
+        let n = frame::build_udp_frame(&mut buf, &addrs, payload, 7).unwrap();
+        assert_eq!(n, buf.len());
+        buf
+    }
+
+    /// A non-blocking UDP socket on `addr`, standing in for a far end the
+    /// kernel socket sends to.
+    fn udp(addr: &str) -> UdpSocket {
+        let s = UdpSocket::bind(addr).unwrap();
+        s.set_nonblocking(true).unwrap();
+        s
+    }
+
+    /// Lengths of the `n` datagrams `s` receives, waiting up to a second
+    /// for each (loopback delivery may be deferred on a loaded host), then
+    /// checking nothing more arrived.
+    fn got_n(s: &UdpSocket, n: usize) -> Vec<usize> {
+        let mut b = vec![0u8; 65536];
+        s.set_nonblocking(false).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let mut v: Vec<usize> = (0..n).map_while(|_| s.recv(&mut b).ok()).collect();
+        s.set_nonblocking(true).unwrap();
+        while let Ok(len) = s.recv(&mut b) {
+            v.push(len);
+        }
+        v
+    }
+
+    fn fill(n: usize, b: u8) -> Vec<u8> {
+        vec![b; n]
+    }
+
+    // ---- configuration and setup ----
+
+    #[test]
+    fn max_rx_frame_leaves_the_kernel_headroom() {
+        assert_eq!(XskQueueConfig::default().max_rx_frame(), 4096 - 256);
+        assert_eq!(cfg(64, 2048).max_rx_frame(), 1792);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn tx_budget_stays_at_the_default_when_the_option_is_refused() {
+        let (fd, _peer) = kick_pair();
+        assert_eq!(raise_tx_budget(fd, 2048), DEFAULT_TX_BUDGET);
+        assert_eq!(raise_tx_budget(-1, 2048), 32);
+        // SAFETY: `fd` is ours and not used again.
+        unsafe { libc::close(fd) };
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn mmap_offsets_reports_a_socket_that_is_not_af_xdp() {
+        let (fd, _peer) = kick_pair();
+        let e = mmap_offsets(fd).unwrap_err();
+        assert!(e.to_string().contains("XDP_MMAP_OFFSETS"), "{e}");
+        // SAFETY: `fd` is ours and not used again.
+        unsafe { libc::close(fd) };
+    }
+
+    #[test]
+    fn offsets_from_a_kernel_without_ring_flags_are_refused() {
+        let full = std::mem::size_of::<libc::xdp_mmap_offsets>() as libc::socklen_t;
+        assert!(check_offsets_len(full).is_ok());
+        let e = check_offsets_len(full - 32).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+        assert!(check_offsets_len(full + 8).is_err());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn ring_offsets_outside_the_mapping_are_refused() {
+        let mem = ring_memfd(8, 0);
+        let sp = span(8) as u64;
+        let pg = [0, sp, 2 * sp, 3 * sp];
+        assert!(map_rings_at(mem.as_raw_fd(), 8, &offsets(), pg).is_ok());
+        let mut bad = offsets();
+        bad.tx.consumer = 4096;
+        let e = map_rings_at(mem.as_raw_fd(), 8, &bad, pg).err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("TX ring offsets"), "{e}");
+        let mut bad = offsets();
+        bad.cr.desc = u64::MAX;
+        let e = map_rings_at(mem.as_raw_fd(), 8, &bad, pg).err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn umem_holds_two_chunks_per_ring_entry_and_sizes_must_be_powers_of_two() {
+        let u = XskQueue::umem_for(cfg(8, 2048)).unwrap();
+        assert_eq!(u.size(), 8 * 2 * 2048);
+        assert_eq!(u.chunk_size(), 2048);
+        for bad in [cfg(6, 2048), cfg(8, 3000), cfg(6, 3000)] {
+            let e = XskQueue::umem_for(bad).err().unwrap();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        }
+        // `open` checks before it looks for the interface.
+        let e = XskQueue::open("yip-none0", 0, None, cfg(6, 4096))
+            .err()
+            .unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_new_queue_gives_the_rx_half_to_the_fill_ring() {
+        let (fd, _peer) = kick_pair();
+        let (q, k) = queue(cfg(8, 2048), 6, fd, u32::MAX - 3);
+        assert_eq!(q.fd(), fd);
+        assert_eq!(q.queue_id(), 6);
+        assert_eq!(q.mode(), XskBindMode::Copy);
+        assert_eq!(q.tx_budget, 64);
+        assert_eq!(q.chunk_mask, !2047u64);
+        let want: Vec<u64> = (0..8).map(|i| i * 2048).collect();
+        assert_eq!(k.fill.consume(64), want);
+        // The TX half, lowest chunk first.
+        let tx: Vec<u64> = q.tx_free.iter().rev().copied().collect();
+        assert_eq!(tx, (8..16).map(|i| i * 2048).collect::<Vec<u64>>());
+        assert_eq!(q.tx_payload.len(), 16);
+        assert!(q.fill_pending.is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn statistics_of_a_socket_that_is_not_af_xdp_fail() {
+        let (fd, _peer) = kick_pair();
+        let (q, _k) = queue(cfg(8, 2048), 0, fd, 0);
+        assert!(q.statistics().is_err());
+        let (q, _k) = queue(cfg(8, 2048), 0, -1, 0);
+        assert_eq!(q.statistics().unwrap(), XdpStatistics::default());
+    }
+
+    // ---- receive ----
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn received_frames_are_delivered_and_their_chunks_refilled() {
+        let mut r = rig(1, cfg(16, 4096));
+        let to = "10.0.0.1:4500";
+        let edge = udp_frame("198.51.100.9:7", to, b"edge!!");
+        let chunks = r.rx(
+            0,
+            &[
+                (None, udp_frame("198.51.100.7:5555", to, b"hello")),
+                (None, udp_frame("198.51.100.8:6", to, &fill(2048, 0x22))),
+                (
+                    None,
+                    udp_frame("198.51.100.7:5555", "10.0.0.1:4501", b"port"),
+                ),
+                (
+                    None,
+                    udp_frame("198.51.100.7:5555", "10.0.0.9:4500", b"far"),
+                ),
+                // Ends exactly at the end of its chunk.
+                (Some(4096 - edge.len()), edge),
+            ],
+        );
+        assert!(r.path.rx_ready());
+        let got = r.recv(8);
+        assert!(!r.path.rx_ready());
+        assert_eq!(
+            got,
+            vec![
+                (b"hello".to_vec(), sa("198.51.100.7:5555")),
+                (fill(2048, 0x22), sa("198.51.100.8:6")),
+                (b"edge!!".to_vec(), sa("198.51.100.9:7")),
+            ]
+        );
+        assert_eq!(ld(&r.c().rx_packets), 3);
+        assert_eq!(ld(&r.c().rx_bytes), 5 + 2048 + 6);
+        assert_eq!(ld(&r.c().rx_malformed), 1);
+        assert_eq!(ld(&r.c().rx_not_local), 1);
+        // Every chunk went back, at its start, whatever became of its frame.
+        let fill_now = r.k[0].fill.consume(64);
+        assert_eq!(&fill_now[fill_now.len() - 5..], &chunks[..]);
+        assert_eq!(chunks[1], chunks[0] + 4096);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn rx_takes_no_more_descriptors_than_the_kernel_holds_chunks() {
+        let mut r = rig(1, cfg(8, 2048));
+        let to = "10.0.0.1:4500";
+        let frames: Vec<_> = (0..8u8)
+            .map(|i| (None, udp_frame("198.51.100.7:1", to, &[i])))
+            .collect();
+        let len = frames[0].1.len() as u32;
+        let chunks = r.rx(0, &frames);
+        assert_eq!(r.recv(16).len(), 8);
+        // All 8 chunks are back on the fill ring. A buggy kernel now hands
+        // over descriptors for chunks it never took from there.
+        let bogus = |n: usize| -> Vec<libc::xdp_desc> {
+            chunks[..n]
+                .iter()
+                .map(|&c| libc::xdp_desc {
+                    addr: c + XSK_FRAME_HEADROOM as u64,
+                    len,
+                    options: 0,
+                })
+                .collect()
+        };
+        // The 8 chunks are not in `fill_pending`, so 8 are taken; the fill
+        // ring is full, so all 8 stay pending.
+        assert_eq!(r.k[0].rx.produce(&bogus(8)), 8);
+        assert_eq!(r.recv(16).len(), 8);
+        // Every chunk is now ours: nothing is taken.
+        assert_eq!(r.k[0].rx.produce(&bogus(3)), 3);
+        assert!(r.recv(16).is_empty());
+        assert_eq!(r.k[0].rx.len(), 3);
+        // The kernel takes 5 fill entries; the next call returns 5 chunks to
+        // the fill ring (after its receive pass, which still takes nothing).
+        assert_eq!(r.k[0].fill.consume(5).len(), 5);
+        assert!(r.recv(16).is_empty());
+        assert_eq!(r.k[0].rx.len(), 3);
+        // 5 chunks are with the kernel: of 7 descriptors, 5 are taken.
+        assert_eq!(r.k[0].rx.produce(&bogus(4)), 4);
+        assert_eq!(r.recv(16).len(), 5);
+        assert_eq!(r.k[0].rx.len(), 2);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn frames_that_do_not_fit_their_chunk_or_a_buffer_are_malformed() {
+        let mut r = rig(1, cfg(16, 4096));
+        let to = "10.0.0.1:4500";
+        let size = r.path.queues[0].umem.size() as u64;
+        let chunks = r.rx(
+            0,
+            &[
+                (None, udp_frame("198.51.100.7:1", to, &fill(2049, 1))),
+                (None, vec![0u8; 60]),
+                (None, udp_frame("198.51.100.7:1", "10.0.0.2:4500", b"x")),
+                (None, udp_frame("198.51.100.7:1", "10.0.0.3:4500", b"y")),
+            ],
+        );
+        // A frame running past the end of its chunk, and one past the UMEM.
+        let straddle = libc::xdp_desc {
+            addr: chunks[0] + 4096 - 50,
+            len: 100,
+            options: 0,
+        };
+        let outside = libc::xdp_desc {
+            addr: size + 256,
+            len: 60,
+            options: 0,
+        };
+        assert_eq!(r.k[0].rx.produce(&[straddle, outside]), 2);
+        assert!(r.recv(8).is_empty());
+        assert_eq!(ld(&r.c().rx_packets), 0);
+        assert_eq!(ld(&r.c().rx_bytes), 0);
+        assert_eq!(ld(&r.c().rx_malformed), 4);
+        assert_eq!(ld(&r.c().rx_not_local), 2);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn an_ipv6_listener_sees_ipv4_senders_as_mapped() {
+        let mut r = rig_fds(
+            "[::]:4500",
+            &[LOCAL, "2001:db8::1"],
+            cfg(16, 2048),
+            &[None],
+            0,
+        );
+        r.rx(
+            0,
+            &[
+                (None, udp_frame("198.51.100.7:5555", "10.0.0.1:4500", b"v4")),
+                (
+                    None,
+                    udp_frame("[2001:db8::7]:6000", "[2001:db8::1]:4500", b"v6"),
+                ),
+            ],
+        );
+        assert_eq!(
+            r.recv(4),
+            vec![
+                (b"v4".to_vec(), sa("[::ffff:198.51.100.7]:5555")),
+                (b"v6".to_vec(), sa("[2001:db8::7]:6000")),
+            ]
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn receive_stops_at_the_buffers_and_takes_turns_between_queues() {
+        let mut r = rig(2, cfg(128, 2048));
+        let to = "10.0.0.1:4500";
+        let f0: Vec<_> = (0..100u16)
+            .map(|i| (None, udp_frame("198.51.100.1:1", to, &i.to_be_bytes())))
+            .collect();
+        let f1: Vec<_> = (0..3u16)
+            .map(|i| {
+                (
+                    None,
+                    udp_frame("198.51.100.2:2", to, &(1000 + i).to_be_bytes()),
+                )
+            })
+            .collect();
+        r.rx(0, &f0);
+        r.rx(1, &f1);
+        let ids = |v: Vec<(Vec<u8>, SocketAddr)>| -> Vec<u16> {
+            v.iter()
+                .map(|(b, _)| u16::from_be_bytes([b[0], b[1]]))
+                .collect()
+        };
+        // More than one 64-descriptor batch, cut at the 80 buffers.
+        assert_eq!(ids(r.recv(80)), (0..80).collect::<Vec<u16>>());
+        // The next call starts with the second queue.
+        let want: Vec<u16> = (1000..1003).chain(80..100).collect();
+        assert_eq!(ids(r.recv(80)), want);
+        assert_eq!(ld(&r.c().rx_packets), 103);
+        assert!(r.recv(80).is_empty());
+    }
+
+    // ---- transmit ----
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn datagrams_with_a_next_hop_go_on_the_tx_ring_the_rest_to_the_kernel() {
+        let mut r = rig(1, cfg(8, 2048));
+        let near = udp("127.0.0.1:0");
+        let far = udp("127.0.0.2:0");
+        let fb = udp("127.0.0.1:0");
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        let (n, f) = (near.local_addr().unwrap(), far.local_addr().unwrap());
+        let mut gso = GsoScratch::new();
+        gso.enabled = false;
+        r.send_gso(
+            &[
+                (n, fill(1472, 0x11)), // a 1500-byte IP packet: fits
+                (n, fill(1473, 0x12)), // one byte over the MTU
+                (f, fill(10, 0x13)),   // no next hop yet
+                (n, fill(10, 0x14)),
+            ],
+            fb.as_raw_fd(),
+            &mut gso,
+        )
+        .unwrap();
+        assert_eq!(got_n(&near, 1), vec![1473]);
+        assert_eq!(got_n(&far, 1), vec![10]);
+        assert_eq!(gso.recycle.len(), 4);
+        assert!(gso.recycle.iter().all(|d| d.bytes.is_empty()));
+        // Kicked the most a send may, the kernel having taken nothing.
+        assert_eq!(r.kicks(0), MAX_KICKS_PER_SEND);
+        assert!(r.path.tx_pending());
+        assert_eq!(r.k[0].tx.len(), 2);
+        let tx = r.tx(0);
+        assert!(!r.path.tx_pending());
+        let src = sa("10.0.0.1:4500");
+        assert_eq!(
+            tx,
+            vec![
+                TxFrame {
+                    addr: 8 * 2048,
+                    len: 1514,
+                    src,
+                    dst: n,
+                    payload: fill(1472, 0x11),
+                    ip_id: 101,
+                    dst_mac: PEER_MAC,
+                    src_mac: OUR_MAC,
+                },
+                TxFrame {
+                    addr: 9 * 2048,
+                    len: 52,
+                    src,
+                    dst: n,
+                    payload: fill(10, 0x14),
+                    ip_id: 102,
+                    dst_mac: PEER_MAC,
+                    src_mac: OUR_MAC,
+                },
+            ]
+        );
+        let c = r.c();
+        assert_eq!(ld(&c.tx_kernel), 2);
+        assert_eq!(ld(&c.tx_ring_full), 0);
+        assert_eq!(ld(&c.tx_build_errors), 0);
+        assert_eq!(ld(&c.tx_errors), 0);
+        // Counted once the kernel completes them.
+        assert_eq!(ld(&c.tx_packets), 0);
+        assert_eq!(r.k[0].comp.produce(&[8 * 2048, 9 * 2048]), 2);
+        r.path.service();
+        assert_eq!(r.kicks(0), 0);
+        assert_eq!(ld(&r.c().tx_packets), 2);
+        assert_eq!(ld(&r.c().tx_bytes), 1482);
+        // The completed chunks are reused, last returned first.
+        r.send(&[(n, fill(3, 1))], -1).unwrap();
+        assert_eq!(r.tx(0)[0].addr, 9 * 2048);
+        assert_eq!(ld(&r.c().tx_packets), 2);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn service_kicks_a_ring_the_kernel_has_not_emptied() {
+        let mut r = rig(1, cfg(8, 2048));
+        let n = sa("127.0.0.1:9");
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(n, fill(20, 1))], -1).unwrap();
+        assert_eq!(r.kicks(0), 4);
+        r.path.service();
+        assert_eq!(r.kicks(0), 1);
+        r.path.service();
+        assert_eq!(r.kicks(0), 1);
+        let tx = r.tx(0);
+        r.path.service();
+        assert_eq!(r.kicks(0), 0);
+        assert_eq!(ld(&r.c().tx_packets), 0);
+        r.k[0].comp.produce(&[tx[0].addr]);
+        r.path.service();
+        assert_eq!(ld(&r.c().tx_packets), 1);
+        assert_eq!(ld(&r.c().tx_bytes), 20);
+        assert_eq!(ld(&r.c().tx_errors), 0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn completions_count_each_frames_own_payload() {
+        let mut r = rig(1, cfg(8, 2048));
+        let n = sa("127.0.0.1:9");
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(n, fill(10, 1)), (n, fill(20, 2)), (n, fill(40, 3))], -1)
+            .unwrap();
+        let tx = r.tx(0);
+        assert_eq!(tx.len(), 3);
+        // Completed out of order.
+        r.k[0].comp.produce(&[tx[2].addr, tx[0].addr]);
+        r.path.service();
+        assert_eq!(ld(&r.c().tx_packets), 2);
+        assert_eq!(ld(&r.c().tx_bytes), 50);
+        r.k[0].comp.produce(&[tx[1].addr]);
+        r.path.service();
+        assert_eq!(ld(&r.c().tx_packets), 3);
+        assert_eq!(ld(&r.c().tx_bytes), 70);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn completions_beyond_the_frames_in_flight_are_left_on_the_ring() {
+        let mut r = rig(1, cfg(8, 2048));
+        let n = sa("127.0.0.1:9");
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(n, fill(10, 1)), (n, fill(20, 2))], -1).unwrap();
+        let tx = r.tx(0);
+        assert_eq!(tx.len(), 2);
+        // Two frames are with the kernel; it completes them, then three more
+        // entries that match no frame in flight.
+        let bogus = [tx[0].addr, tx[1].addr, tx[0].addr];
+        let mut comp = vec![tx[1].addr, tx[0].addr];
+        comp.extend_from_slice(&bogus);
+        assert_eq!(r.k[0].comp.produce(&comp), 5);
+        r.path.service();
+        assert_eq!(ld(&r.c().tx_packets), 2);
+        assert_eq!(ld(&r.c().tx_bytes), 30);
+        assert_eq!(r.k[0].comp.len(), 3);
+        // The pool is back to its size, no more.
+        assert_eq!(r.path.queues[0].tx_free.len(), 8);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn the_route_mtu_the_address_family_and_the_chunk_bound_a_frame() {
+        let mut r = rig(1, cfg(8, 2048));
+        let sink = udp("127.0.0.1:0");
+        let s = sink.local_addr().unwrap();
+        let fb = udp("127.0.0.1:0");
+        let mut h = hop(LOCAL, PEER_MAC);
+        h.mtu = Some(1400);
+        r.set("127.0.0.1", Ok(h), false);
+        // A v6 source cannot send to a v4 destination.
+        r.set("127.0.0.2", Ok(hop("2001:db8::1", PEER_MAC)), false);
+        let sink2 = udp("127.0.0.2:0");
+        let other = sink2.local_addr().unwrap();
+        r.send(
+            &[(s, fill(1372, 1)), (s, fill(1373, 2)), (other, fill(5, 3))],
+            fb.as_raw_fd(),
+        )
+        .unwrap();
+        assert_eq!(got_n(&sink, 1), vec![1373]);
+        assert_eq!(got_n(&sink2, 1), vec![5]);
+        let tx = r.tx(0);
+        assert_eq!(tx.len(), 1);
+        assert_eq!(tx[0].payload, fill(1372, 1));
+        assert_eq!(tx[0].len, 1414);
+
+        // A jumbo link: now the chunk is the limit (2048 bytes of frame).
+        r.path.link.mtu = 9000;
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(s, fill(2006, 1)), (s, fill(2007, 2))], fb.as_raw_fd())
+            .unwrap();
+        assert_eq!(got_n(&sink, 1), vec![2007]);
+        let tx = r.tx(0);
+        assert_eq!(tx.len(), 1);
+        assert_eq!(tx[0].len, 2048);
+
+        // An IPv4-mapped destination uses the IPv4 next hop.
+        let mapped = SocketAddr::new(ip("::ffff:127.0.0.1"), s.port());
+        r.send(&[(mapped, fill(7, 7))], -1).unwrap();
+        assert_eq!(r.tx(0)[0].dst, s);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn df_clear_datagrams_go_on_the_kernel_socket() {
+        let _serial = crate::local_mtu::DF_CLEAR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut r = rig(1, cfg(8, 2048));
+        let sink = udp("127.0.0.1:0");
+        let s = sink.local_addr().unwrap();
+        let fb = udp("127.0.0.1:0");
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        let mut gso = GsoScratch::new();
+        gso.enabled = false;
+        // Marked DF clear: the kernel socket, not the TX ring.
+        let mut tx = vec![EgressDatagram {
+            fate: 0,
+            dst: s,
+            bytes: fill(100, 1),
+            df_clear: true,
+        }];
+        r.path.send(&mut tx, fb.as_raw_fd(), &mut gso).unwrap();
+        assert_eq!(got_n(&sink, 1), vec![100]);
+        assert!(r.tx(0).is_empty());
+        // To a destination held DF-clear: the same.
+        crate::local_mtu::hold_df_clear(s);
+        let sent = r.send(&[(s, fill(101, 2))], fb.as_raw_fd());
+        crate::local_mtu::release_df_clear(s);
+        sent.unwrap();
+        assert_eq!(got_n(&sink, 1), vec![101]);
+        assert!(r.tx(0).is_empty());
+        // Neither: the TX ring.
+        r.send(&[(s, fill(102, 3))], fb.as_raw_fd()).unwrap();
+        assert_eq!(r.tx(0).len(), 1);
+        assert_eq!(ld(&r.path.counters().tx_kernel), 2);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn ipv6_frames_carry_the_larger_header() {
+        let mut r = rig_fds("[::]:4500", &["2001:db8::1"], cfg(8, 2048), &[None], 0);
+        let sink = udp("[::1]:0");
+        let s = sink.local_addr().unwrap();
+        let fb = udp("[::1]:0");
+        r.set("::1", Ok(hop("2001:db8::1", PEER_MAC)), false);
+        r.send(&[(s, fill(1452, 1)), (s, fill(1453, 2))], fb.as_raw_fd())
+            .unwrap();
+        assert_eq!(got_n(&sink, 1), vec![1453]);
+        let tx = r.tx(0);
+        assert_eq!(tx.len(), 1);
+        assert_eq!(tx[0].len, 1514);
+        assert_eq!(tx[0].src, sa("[2001:db8::1]:4500"));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_full_tx_ring_sends_the_rest_on_the_kernel_socket() {
+        let mut r = rig(1, cfg(4, 2048));
+        let sink = udp("127.0.0.1:0");
+        let s = sink.local_addr().unwrap();
+        let fb = udp("127.0.0.1:0");
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        let six: Vec<_> = (0..6u8).map(|i| (s, fill(10 + i as usize, i))).collect();
+        r.send(&six, fb.as_raw_fd()).unwrap();
+        assert_eq!(got_n(&sink, 2), vec![14, 15]);
+        assert_eq!(ld(&r.c().tx_ring_full), 2);
+        assert_eq!(ld(&r.c().tx_kernel), 2);
+        let tx = r.tx(0);
+        assert_eq!(tx.len(), 4);
+        // The kernel took and completed all four: the next send finds room
+        // on the ring (re-reading its consumer index) and in the pool.
+        let addrs: Vec<u64> = tx.iter().map(|f| f.addr).collect();
+        r.k[0].comp.produce(&addrs);
+        r.send(&[(s, fill(3, 9))], fb.as_raw_fd()).unwrap();
+        assert!(got_n(&sink, 0).is_empty());
+        assert_eq!(r.tx(0).len(), 1);
+        assert_eq!(ld(&r.c().tx_ring_full), 2);
+        assert_eq!(ld(&r.c().tx_packets), 4);
+        assert_eq!(ld(&r.c().tx_bytes), 10 + 11 + 12 + 13);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn an_exhausted_pool_without_completions_is_full() {
+        let mut r = rig(1, cfg(4, 2048));
+        let sink = udp("127.0.0.1:0");
+        let s = sink.local_addr().unwrap();
+        let fb = udp("127.0.0.1:0");
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        let four: Vec<_> = (0..4).map(|_| (s, fill(10, 1))).collect();
+        r.send(&four, fb.as_raw_fd()).unwrap();
+        assert_eq!(r.tx(0).len(), 4);
+        // The ring is empty again, but no chunk has come back.
+        r.send(&[(s, fill(11, 2))], fb.as_raw_fd()).unwrap();
+        assert_eq!(got_n(&sink, 1), vec![11]);
+        assert_eq!(ld(&r.c().tx_ring_full), 1);
+        assert!(r.tx(0).is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_frame_that_cannot_be_built_goes_to_the_kernel_socket() {
+        // Chunks and an MTU big enough for a UDP datagram no IPv4 header
+        // can describe.
+        let mut r = rig(1, cfg(4, 1 << 17));
+        r.path.link.mtu = 1 << 20;
+        let fb = udp("127.0.0.1:0");
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        let s = sa("127.0.0.1:9");
+        let _ = r.send(&[(s, fill(65508, 1)), (s, fill(65508, 2))], fb.as_raw_fd());
+        assert_eq!(ld(&r.c().tx_build_errors), 2);
+        assert_eq!(ld(&r.c().tx_kernel), 2);
+        assert_eq!(ld(&r.c().tx_ring_full), 0);
+        assert!(r.tx(0).is_empty());
+        // The chunks went back to the pool: four frames still fit.
+        let four: Vec<_> = (0..4).map(|_| (s, fill(10, 1))).collect();
+        r.send(&four, -1).unwrap();
+        assert_eq!(r.tx(0).len(), 4);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn sent_datagram_buffers_are_recycled_up_to_a_bound() {
+        let mut r = rig(1, cfg(8, 2048));
+        let s = sa("127.0.0.1:9");
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        let mut gso = GsoScratch::new();
+        r.send_gso(&[(s, fill(5, 1))], -1, &mut gso).unwrap();
+        assert_eq!(gso.recycle.len(), 1);
+        gso.recycle = (0..512)
+            .map(|_| EgressDatagram {
+                fate: 0,
+                dst: s,
+                bytes: Vec::new(),
+                df_clear: false,
+            })
+            .collect();
+        r.send_gso(&[(s, fill(5, 1))], -1, &mut gso).unwrap();
+        assert_eq!(gso.recycle.len(), 512);
+        assert_eq!(r.tx(0).len(), 2);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_hard_kick_error_and_a_kernel_socket_error_are_both_counted() {
+        let mut r = rig_fds("10.0.0.1:4500", &[LOCAL], cfg(8, 2048), &[Some(-1)], 0);
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        let (n, f) = (sa("127.0.0.1:9"), sa("127.0.0.2:9"));
+        assert!(r.send(&[(n, fill(5, 1))], -1).is_err());
+        assert_eq!(ld(&r.c().tx_errors), 1);
+        assert!(r.send(&[(n, fill(5, 1)), (f, fill(5, 2))], -1).is_err());
+        assert_eq!(ld(&r.c().tx_errors), 3);
+        assert_eq!(ld(&r.c().tx_kernel), 1);
+        // The frames are still on the ring; service kicks again and fails.
+        assert!(r.path.tx_pending());
+        r.path.service();
+        assert_eq!(ld(&r.c().tx_errors), 4);
+        assert_eq!(r.tx(0).len(), 2);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_kick_the_kernel_answers_with_eagain_is_not_an_error() {
+        let (fd, _peer) = kick_pair();
+        // Fill the peer's queue so every kick is refused with EAGAIN.
+        let mut sent = 0;
+        // SAFETY: a zero-length send on our own socket.
+        while unsafe { libc::send(fd, std::ptr::null(), 0, libc::MSG_DONTWAIT) } == 0 {
+            sent += 1;
+            assert!(sent < 100_000);
+        }
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::EAGAIN)
+        );
+        let mut r = rig_fds("10.0.0.1:4500", &[LOCAL], cfg(8, 2048), &[Some(fd)], 0);
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(sa("127.0.0.1:9"), fill(5, 1))], -1).unwrap();
+        r.path.service();
+        assert_eq!(ld(&r.c().tx_errors), 0);
+        assert_eq!(r.tx(0).len(), 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_shard_without_queues_uses_the_kernel_socket() {
+        let mut r = rig(0, cfg(8, 2048));
+        assert!(!r.path.has_queues());
+        assert!(r.path.fds().is_empty());
+        assert!(r.path.queue_ids().is_empty());
+        assert!(!r.path.rx_ready());
+        assert!(!r.path.tx_pending());
+        assert!(r.recv(8).is_empty());
+        let sink = udp("127.0.0.1:0");
+        let s = sink.local_addr().unwrap();
+        let fb = udp("127.0.0.1:0");
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(s, fill(5, 1)), (s, fill(6, 1))], fb.as_raw_fd())
+            .unwrap();
+        assert_eq!(got_n(&sink, 2), vec![5, 6]);
+        assert_eq!(ld(&r.c().tx_kernel), 2);
+        assert!(r.send(&[(s, fill(5, 1))], -1).is_err());
+        assert_eq!(ld(&r.c().tx_errors), 1);
+        r.send(&[], -1).unwrap();
+        assert_eq!(ld(&r.c().tx_kernel), 3);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn accessors_report_the_shards_queues() {
+        let r = rig(2, cfg(8, 2048));
+        assert!(r.path.has_queues());
+        assert_eq!(r.path.queue_ids(), vec![3, 5]);
+        let fds = r.path.fds();
+        assert_eq!(fds, vec![r.path.queues[0].fd(), r.path.queues[1].fd()]);
+        assert!(fds.iter().all(|&fd| fd > 2) && fds[0] != fds[1]);
+        let c = Arc::clone(&r.path.counters);
+        assert!(Arc::ptr_eq(r.path.counters(), &c));
+    }
+
+    // ---- next hops ----
+
+    fn events(r: &mut Rig) -> Vec<NextHopEvent> {
+        r.path.sync();
+        r.path.drain_events().collect()
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn shard_zero_logs_first_answers_and_changes_only() {
+        let mut r = rig(1, cfg(8, 2048));
+        let a = ip("192.0.2.1");
+        let h = hop(LOCAL, PEER_MAC);
+        let resolved = |h: Hop| NextHopEvent::Resolved {
+            dst: a,
+            via: h.via,
+            mac: h.mac,
+            src: h.src,
+        };
+        let unresolved = |why: &str| NextHopEvent::Unresolved {
+            dst: a,
+            reason: why.into(),
+        };
+        r.set("192.0.2.1", Err("no route".into()), false);
+        r.set("192.0.2.1", Err("still no route".into()), false);
+        assert_eq!(events(&mut r), vec![unresolved("no route")]);
+        r.set("192.0.2.1", Ok(h), false);
+        r.set("192.0.2.1", Ok(h), false);
+        assert_eq!(events(&mut r), vec![resolved(h)]);
+        let mut h2 = h;
+        h2.mac = [2, 0, 0, 0, 0, 0xcc];
+        let mut h3 = h2;
+        h3.via = Some(ip("10.0.0.254"));
+        let mut h4 = h3;
+        h4.src = ip("10.0.0.2");
+        let mut h5 = h4;
+        h5.confirmed = false;
+        h5.mtu = Some(1400);
+        for x in [h2, h3, h4, h5] {
+            r.set("192.0.2.1", Ok(x), false);
+        }
+        assert_eq!(
+            events(&mut r),
+            vec![resolved(h2), resolved(h3), resolved(h4)]
+        );
+        r.set("192.0.2.1", Err("gone".into()), false);
+        assert_eq!(events(&mut r), vec![unresolved("gone")]);
+        // Asked for but not answered yet: the first answer is logged.
+        assert_eq!(r.path.next_hop(ip("192.0.2.2")), None);
+        r.set("192.0.2.2", Err("no neighbour".into()), false);
+        assert_eq!(
+            events(&mut r),
+            vec![NextHopEvent::Unresolved {
+                dst: ip("192.0.2.2"),
+                reason: "no neighbour".into()
+            }]
+        );
+        assert_eq!(r.path.next_hop(a), None);
+        assert!(events(&mut r).is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn other_shards_apply_answers_without_logging() {
+        let mut r = rig_fds("10.0.0.1:4500", &[LOCAL], cfg(8, 2048), &[None], 1);
+        let h = hop(LOCAL, PEER_MAC);
+        r.set("192.0.2.1", Ok(h), false);
+        assert!(events(&mut r).is_empty());
+        assert_eq!(r.path.next_hop(ip("192.0.2.1")), Some(h));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_nudge_sends_one_datagram_on_the_kernel_socket() {
+        let mut r = rig(1, cfg(8, 2048));
+        let a = ip("192.0.2.1");
+        let h = hop(LOCAL, PEER_MAC);
+        r.set("192.0.2.1", Ok(h), true);
+        r.path.sync();
+        assert_eq!(r.path.next_hop(a), None);
+        assert_eq!(r.path.next_hop(a), Some(h));
+        r.set("192.0.2.1", Ok(h), false);
+        r.path.sync();
+        assert_eq!(r.path.next_hop(a), Some(h));
+        r.set("192.0.2.1", Ok(h), true);
+        r.set("192.0.2.1", Ok(h), false);
+        r.path.sync();
+        assert_eq!(r.path.next_hop(a), None);
+        assert_eq!(r.path.next_hop(a), Some(h));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn the_hop_table_starts_over_only_when_full() {
+        let mut r = rig(1, cfg(8, 2048));
+        let (a, b, c) = (ip("192.0.2.1"), ip("192.0.2.2"), ip("192.0.2.3"));
+        let h = hop(LOCAL, PEER_MAC);
+        r.set("192.0.2.1", Ok(h), false);
+        r.path.sync();
+        assert_eq!(r.path.next_hop(b), None);
+        r.set("192.0.2.3", Ok(h), false);
+        r.path.sync();
+        assert_eq!(r.path.next_hop(a), Some(h));
+        assert_eq!(r.path.next_hop(c), Some(h));
+        assert_eq!(r.path.hops.len(), 3);
+        // Fill the table with destinations asked for.
+        let mut i = 0u32;
+        while r.path.hops.len() < monitor::MAX_HOPS {
+            r.path
+                .next_hop(IpAddr::from(std::net::Ipv4Addr::from(0x0a10_0000 + i)));
+            i += 1;
+        }
+        // An answer for a known destination keeps the table.
+        r.set("192.0.2.1", Ok(h), false);
+        r.path.sync();
+        assert_eq!(r.path.hops.len(), monitor::MAX_HOPS);
+        assert_eq!(r.path.next_hop(c), Some(h));
+        // One for a new destination starts it over.
+        r.set("192.0.2.4", Ok(h), false);
+        r.path.sync();
+        assert_eq!(r.path.hops.len(), 1);
+        assert_eq!(r.path.next_hop(ip("192.0.2.4")), Some(h));
+        // So does asking for a new one when full.
+        while r.path.hops.len() < monitor::MAX_HOPS {
+            r.path
+                .next_hop(IpAddr::from(std::net::Ipv4Addr::from(0x0a20_0000 + i)));
+            i += 1;
+        }
+        assert_eq!(r.path.next_hop(a), None);
+        assert_eq!(r.path.hops.len(), 1);
+        // A flush forgets everything.
+        r.set("192.0.2.1", Ok(h), false);
+        r.hops.send(HopMsg::Flush).unwrap();
+        r.path.sync();
+        assert!(r.path.hops.is_empty());
+    }
+
+    // ---- counters ----
+
+    #[test]
+    fn kernel_statistics_are_summed_per_shard_and_in_total() {
+        let s = |base: u64| XdpStatistics {
+            rx_dropped: base + 1,
+            rx_invalid_descs: base + 2,
+            tx_invalid_descs: base + 3,
+            rx_ring_full: base + 4,
+            rx_fill_ring_empty_descs: base + 5,
+            tx_ring_empty_descs: base + 6,
+        };
+        let stats = [Ok(s(10)), Err(io::Error::other("unreadable")), Ok(s(20))];
+        assert_eq!(sum_stats(stats.into_iter()), [32, 34, 36, 38, 40, 42]);
+
+        let c = XdpCounters::new(2);
+        for (i, v) in [[1, 2, 3, 4, 5, 6], [10, 20, 30, 40, 50, 60]]
+            .iter()
+            .enumerate()
+        {
+            for (a, x) in c.kernel[i].iter().zip(v) {
+                a.store(*x, Ordering::Relaxed);
+            }
+        }
+        assert_eq!(
+            c.kernel_totals(),
+            XdpStatistics {
+                rx_dropped: 11,
+                rx_invalid_descs: 22,
+                tx_invalid_descs: 33,
+                rx_ring_full: 44,
+                rx_fill_ring_empty_descs: 55,
+                tx_ring_empty_descs: 66,
+            }
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn publishing_kernel_statistics_overwrites_this_shards_slot() {
+        // fd -1 reads as all-zero statistics.
+        let r = rig_fds("10.0.0.1:4500", &[LOCAL], cfg(8, 2048), &[Some(-1)], 1);
+        for (s, v) in [(0, 9), (1, 7)] {
+            for a in &r.c().kernel[s] {
+                a.store(v, Ordering::Relaxed);
+            }
+        }
+        r.path.publish_kernel_stats();
+        assert!(r.c().kernel[1].iter().all(|a| ld(a) == 0));
+        assert!(r.c().kernel[0].iter().all(|a| ld(a) == 9));
+    }
+
+    // ---- setup helpers ----
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn v6only_is_read_from_the_socket() {
+        use socket2::{Domain, Socket, Type};
+        let v6 = |only: bool| -> UdpSocket {
+            let s = Socket::new(Domain::IPV6, Type::DGRAM, None).unwrap();
+            s.set_only_v6(only).unwrap();
+            s.into()
+        };
+        assert!(socket_is_v6only(&v6(true)));
+        assert!(!socket_is_v6only(&v6(false)));
+        assert!(!socket_is_v6only(&UdpSocket::bind("127.0.0.1:0").unwrap()));
+    }
+
+    #[test]
+    fn queues_are_dealt_round_robin_to_shards() {
+        assert_eq!(shard_of(5, 3), 2);
+        assert_eq!(shard_of(0, 1), 0);
+        let dealt: Vec<usize> = (0..6).map(|q| shard_of(q, 4)).collect();
+        assert_eq!(dealt, vec![0, 1, 2, 3, 0, 1]);
+    }
+
+    #[test]
+    fn the_redirect_program_gets_the_listen_port_maps_and_frame_bound() {
+        assert_eq!(
+            filter_spec(
+                sa("10.0.0.1:4500"),
+                (7, Some(8), None),
+                XskQueueConfig::default()
+            ),
+            crate::bpf::XdpFilterSpec {
+                listen_port: PORT,
+                xsk_map_fd: -1,
+                mac_map_fd: 7,
+                local_v4_fd: Some(8),
+                local_v6_fd: None,
+                max_frame: 3840,
+            }
+        );
+    }
+}

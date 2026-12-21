@@ -26,14 +26,14 @@
     <text x="74" y="28" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" font-weight="800" fill="#fb923c" text-anchor="middle">YIP</text>
     <text x="136" y="32" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="38" font-weight="800" fill="#f0f6fc">yip mesh vpn</text>
     <text x="0" y="85" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="21" font-weight="500" fill="#c9d1d9">Loss-Immune Peer-to-Peer Mesh VPN in Rust</text>
-    <text x="0" y="118" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14.5" fill="#8b949e">Systematic Cauchy RS-FEC (GF(256)) • 40 Gbps eBPF AF_XDP • Anti-DPI REALITY</text>
+    <text x="0" y="118" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14.5" fill="#8b949e">Systematic Cauchy RS-FEC (GF(256)) • Multi-Core Sharding • Anti-DPI REALITY</text>
   </g>
   <rect x="80" y="280" width="235.00" height="32" rx="16" fill="#1f1610" stroke="#f97316" stroke-width="1.2" />
   <path d="M 94,291 L 100,288 L 106,291 L 106,297 C 106,302 100,305 100,305 C 100,305 94,302 94,297 Z" fill="#fb923c" />
   <text x="112.00" y="301" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600" fill="#fb923c">0% TCP Backoff Under Loss</text>
   <rect x="329.0" y="280" width="264.60" height="32" rx="16" fill="#064e3b" stroke="#10b981" stroke-width="1.2" />
   <polygon points="349.0,288 342.0,296 348.0,296 345.0,304 355.0,294 349.0,294" fill="#34d399" />
-  <text x="361.00" y="301" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600" fill="#34d399">40+ Gbps Multi-Core Line Rate</text>
+  <text x="361.00" y="301" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600" fill="#34d399">Multi-Core Sharded Data Plane</text>
   <rect x="607.6" y="280" width="249.80" height="32" rx="16" fill="#1e1b4b" stroke="#6366f1" stroke-width="1.2" />
   <rect x="622.6" y="294" width="12" height="9" rx="2" fill="#818cf8" />
   <path d="M 624.6,294 L 624.6,291 C 624.6,289 626.6,288 628.6,288 C 630.6,288 632.6,289 632.6,291 L 632.6,294" stroke="#818cf8" stroke-width="1.6" fill="none" />

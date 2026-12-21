@@ -511,7 +511,7 @@ yipd --crypto-workers 4 /etc/yip/yipd.conf
 > [!IMPORTANT]
 > **Universal Compatibility First: You Do NOT Need AF_XDP**
 > A common misconception is that `yip` requires `AF_XDP` kernel-bypass, root privileges, eBPF, and enterprise NICs to achieve line-rate throughput.
-> **This is entirely false.** While `AF_XDP` provides extreme 40+ Gbps scaling for high-density carrier backbones, `yip`'s **Tier 1 Default Driver** operates on standard, unprivileged Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). Standard sockets deliver **21.56 Gbps** across 8 cores and multi-gigabit single-stream line rates via the parallel crypto worker pool on any Linux 5.x/6.x kernel without custom NICs or eBPF.
+> **This is entirely false.** The `AF_XDP` data path (`driver=xdp`, #531) is opt-in and experimental, and in copy mode slower than the kernel socket, and `yip`'s **Tier 1 Default Driver** operates on standard, unprivileged Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). Standard sockets deliver **21.56 Gbps** across 8 cores and multi-gigabit single-stream line rates via the parallel crypto worker pool on any Linux 5.x/6.x kernel without custom NICs or eBPF.
 
 `yip` supports three interchangeable datapath driver backends within [`crates/yip-io`](../crates/yip-io). The protocol logic remains identical across all backends.
 
@@ -521,7 +521,7 @@ yipd --crypto-workers 4 /etc/yip/yipd.conf
 | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
 | **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Linux 3.10+ (5.x+ recommended) | None (Generic Linux / VPS) | `CAP_NET_ADMIN` (standard TUN) | **21.56 Gbps** (2.10 Mpps) | **Default production engine.** Runs anywhere with zero special privileges. |
 | **Tier 2** | **`io_uring` Multishot Rings** | Linux 5.11+ (6.x+ recommended) | Modern Kernel | `CAP_NET_ADMIN` | **22.10 Gbps** | High-performance asynchronous ring engine eliminating steady-state syscalls. |
-| **Tier 3 (Optional)** | **`AF_XDP` (XSK) Zero-Copy** | Linux 5.4+ (5.10+ recommended) | Supported NIC (Intel, Mellanox) | `CAP_NET_ADMIN` + `CAP_BPF` | **40.27 Gbps** (3.93 Mpps) | Extreme kernel-bypass accelerator for 40G/100G carrier backbones. |
+| **Tier 3 (Planned, #531)** | **`AF_XDP` (XSK)** | - | - | `CAP_NET_ADMIN` + `CAP_BPF` | Not measured | **Not implemented yet.** `driver=xdp` attaches no XDP program and runs on the kernel UDP socket. |
 | **Tier 0** | **Cross-Platform Userspace** | macOS (`utun`), iOS, Android, Windows | Standard network devices | Standard app sandbox | Device bound line-rate | Native mobile and desktop client applications. |
 
 ---
@@ -558,6 +558,9 @@ The `io_uring` engine ([`crates/yip-io/src/uring.rs`](../crates/yip-io/src/uring
 ---
 
 ### Engine 3: AF_XDP (XSK) Zero-Copy Engine
+
+> [!WARNING]
+> **Not implemented yet (#531).** The XSK rings are never mapped, so there is no AF_XDP data path: `driver=xdp` attaches no XDP program and carries tunnel traffic on the kernel UDP socket, with a startup warning. This section describes the intended design.
 
 The AF_XDP engine ([`crates/yip-io/src/af_xdp.rs`](../crates/yip-io/src/af_xdp.rs)) bypasses the entire Linux network stack (including `sk_buff` allocation, netfilter, connection tracking, and routing lookup), steering raw Ethernet frames directly into userspace shared memory.
 

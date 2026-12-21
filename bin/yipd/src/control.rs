@@ -145,6 +145,8 @@ pub struct XdpState {
     pub tx_packets: u64,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
+    /// AF_XDP data path counters (#531).
+    pub path: yip_proto::control::XdpPathCounters,
 }
 
 impl Default for XdpState {
@@ -170,6 +172,7 @@ impl Default for XdpState {
             tx_packets: 0,
             rx_bytes: 0,
             tx_bytes: 0,
+            path: Default::default(),
         }
     }
 }
@@ -202,6 +205,7 @@ impl XdpState {
             tx_packets: self.tx_packets,
             rx_bytes: self.rx_bytes,
             tx_bytes: self.tx_bytes,
+            path: self.path.clone(),
         }
     }
 
@@ -3293,6 +3297,7 @@ pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
             tx_packets,
             rx_bytes,
             tx_bytes,
+            path,
         } => {
             if !ok {
                 return Err("daemon reported error querying XDP status".into());
@@ -3359,10 +3364,34 @@ pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                     "  {:<24} {}",
                     "Completion Ring Drops:", completion_ring_drops
                 )?;
+                writeln!(
+                    out,
+                    "  {:<24} {}",
+                    "RX Invalid Descs:", path.rx_invalid_descs
+                )?;
+                writeln!(
+                    out,
+                    "  {:<24} {}",
+                    "TX Ring Empty (kicks):", path.tx_ring_empty_descs
+                )?;
                 writeln!(out)?;
                 writeln!(out, "\x1b[1mTraffic Counters:\x1b[0m")?;
                 writeln!(out, "  {:<24} {} pkts ({} B)", "RX:", rx_packets, rx_bytes)?;
-                writeln!(out, "  {:<24} {} pkts ({} B)", "TX:", tx_packets, tx_bytes)
+                writeln!(out, "  {:<24} {} pkts ({} B)", "TX:", tx_packets, tx_bytes)?;
+                writeln!(
+                    out,
+                    "  {:<24} {} malformed, {} not for this host (dropped)",
+                    "RX Rejected:", path.rx_malformed, path.rx_not_local
+                )?;
+                writeln!(
+                    out,
+                    "  {:<24} {} (ring full {}, frame build failed {})",
+                    "TX via Kernel Socket:",
+                    path.tx_kernel_fallbacks,
+                    path.tx_ring_full,
+                    path.tx_build_errors
+                )?;
+                writeln!(out, "  {:<24} {}", "TX Send Errors:", path.tx_errors)
             };
             wr(print())
         }
@@ -6199,8 +6228,10 @@ mod tests {
                 tx_packets,
                 rx_bytes,
                 tx_bytes,
+                path,
             } => {
                 assert!(ok);
+                assert_eq!(path, Default::default());
                 assert_eq!(interface, None);
                 assert_eq!(mode, "auto");
                 assert_eq!(bound_mode, "fallback-recvmmsg");
@@ -6337,6 +6368,7 @@ mod tests {
                             tx_packets: 200,
                             rx_bytes: 15000,
                             tx_bytes: 30000,
+                            path: Default::default(),
                         },
                         ControlCmd::SetXdpMode { mode } => ControlResponse::Ack {
                             ok: true,

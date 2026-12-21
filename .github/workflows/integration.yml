@@ -322,7 +322,7 @@ jobs:
         run: |
           BIN="$(pwd)/target/ci-bins/tunnel_netns"
           echo "running netns tunnel tests (poll) under sudo: $BIN"
-          for t in ping_across_yipd_tunnel ping_across_yipd_tunnel_under_loss arq_recovers_bulk_loss l2_tap_ping_or_arp_across_tunnel triangle_full_mesh_ping triangle_mesh_ipv4_ping relay_path_ping hole_punch_ping discovery_dynamic_ping admission_rejects_uncertified discovery_survives_root_outage obfuscated_ping obfuscated_ping_with_cover obf_psk_mismatch_no_connection relay_path_ping_obfuscated hole_punch_ping_obfuscated discovery_dynamic_ping_obfuscated flowshape_not_obviously_constant; do
+          for t in ping_across_yipd_tunnel ping_across_yipd_tunnel_under_loss arq_recovers_bulk_loss l2_tap_ping_or_arp_across_tunnel triangle_full_mesh_ping triangle_mesh_ipv4_ping relay_path_ping hole_punch_ping discovery_dynamic_ping admission_rejects_uncertified discovery_survives_root_outage obfuscated_ping obfuscated_ping_with_cover obf_psk_mismatch_no_connection relay_path_ping_obfuscated hole_punch_ping_obfuscated discovery_dynamic_ping_obfuscated nat_address_learning_ping flowshape_not_obviously_constant; do
             LOG="/tmp/netns-poll-$t.log"
             echo "running $t with default driver (PollDriver)"
             sudo -E "$BIN" "$t" --exact --nocapture --test-threads=1 2>&1 | tee "$LOG"
@@ -330,7 +330,7 @@ jobs:
               echo "::error::netns test $t (poll) skipped — runner is not root"
               exit 1
             fi
-            if [[ "$t" == discovery_dynamic_ping* ]] && grep -q "^SKIP " "$LOG"; then
+            if [[ "$t" == discovery_dynamic_ping* || "$t" == nat_address_learning_ping ]] && grep -q "^SKIP " "$LOG"; then
               echo "::error::netns test $t (poll) skipped — its tools are installed above"
               exit 1
             fi
@@ -374,7 +374,7 @@ jobs:
         run: |
           BIN="$(pwd)/target/ci-bins/tunnel_netns"
           echo "running netns tunnel tests (uring) under sudo: $BIN"
-          for t in ping_across_yipd_tunnel ping_across_yipd_tunnel_under_loss arq_recovers_bulk_loss l2_tap_ping_or_arp_across_tunnel triangle_full_mesh_ping triangle_mesh_ipv4_ping relay_path_ping hole_punch_ping discovery_dynamic_ping admission_rejects_uncertified discovery_survives_root_outage obfuscated_ping obfuscated_ping_with_cover obf_psk_mismatch_no_connection relay_path_ping_obfuscated hole_punch_ping_obfuscated discovery_dynamic_ping_obfuscated flowshape_not_obviously_constant; do
+          for t in ping_across_yipd_tunnel ping_across_yipd_tunnel_under_loss arq_recovers_bulk_loss l2_tap_ping_or_arp_across_tunnel triangle_full_mesh_ping triangle_mesh_ipv4_ping relay_path_ping hole_punch_ping discovery_dynamic_ping admission_rejects_uncertified discovery_survives_root_outage obfuscated_ping obfuscated_ping_with_cover obf_psk_mismatch_no_connection relay_path_ping_obfuscated hole_punch_ping_obfuscated discovery_dynamic_ping_obfuscated nat_address_learning_ping flowshape_not_obviously_constant; do
             LOG="/tmp/netns-uring-$t.log"
             echo "running $t with UringDriver (opt-in: YIP_USE_URING=1)"
             sudo -E env YIP_USE_URING=1 "$BIN" "$t" --exact --nocapture --test-threads=1 2>&1 | tee "$LOG"
@@ -382,7 +382,7 @@ jobs:
               echo "::error::netns test $t (uring) skipped — runner is not root"
               exit 1
             fi
-            if [[ "$t" == discovery_dynamic_ping* ]] && grep -q "^SKIP " "$LOG"; then
+            if [[ "$t" == discovery_dynamic_ping* || "$t" == nat_address_learning_ping ]] && grep -q "^SKIP " "$LOG"; then
               echo "::error::netns test $t (uring) skipped — its tools are installed above"
               exit 1
             fi
@@ -403,7 +403,7 @@ jobs:
       - name: Install netns tooling and tshark
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3 tcpdump iptables tshark nftables ethtool python3
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3 tcpdump iptables tshark socat nftables ethtool python3
 
       - name: Run the 9a rekey money test under sudo (poll driver)
         # run-netns-rekey.sh: two yipd peers held to YIP_REKEY_INTERVAL_MS=2000
@@ -449,6 +449,18 @@ jobs:
               "$(pwd)/target/release/yipd" \
               "$(pwd)/target/debug/yip-rendezvous"
           done
+
+      - name: Run the driver=xdp routed, NATed tunnel test (#529)
+        # run-netns-xdp-routed.sh: A and B sit on separate subnets behind a
+        # router doing 1:1 NAT (as EC2 does) and run driver=xdp,
+        # xdp_mode=generic. A ping must cross the tunnel at shards=1 and 2,
+        # and both daemons must print the driver=xdp startup line.
+        run: |
+          sudo bash bin/yipd/tests/run-netns-xdp-routed.sh "$(pwd)/target/release/yipd" | tee /tmp/xdp-routed.log
+          if grep -q "^SKIP run-netns-xdp-routed" /tmp/xdp-routed.log; then
+            echo "::error::driver=xdp routed test skipped: expected root, ip, iptables, ping, socat and timeout in this job"
+            exit 1
+          fi
 
       - name: Run the rekey.91 relay-forced money test under sudo (poll driver)
         # run-netns-rekey-relay.sh: the run-netns-relay.sh RELAY-FORCED

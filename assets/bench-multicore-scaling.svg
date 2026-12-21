@@ -6,18 +6,18 @@
   </defs>
   <rect width="100%" height="100%" rx="10" fill="#000000" stroke="#1f1f1f" stroke-width="1.5"/>
   <text x="32.00" y="32.00" fill="#ededed" font-size="16" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="start">Multi-Core Throughput Scaling (1 to 8 Cores)</text>
-  <text x="32.00" y="50.00" fill="#a3a3a3" font-size="10.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">Dedicated Multi-Core Testbed: 64 Parallel TCP Streams, Lock-Free SPSC Sharding</text>
-  <rect x="595.20" y="24.00" width="284.80" height="24.00" fill="#0a0a0a" rx="5.00" stroke="#ff6600" stroke-width="1.00"/>
-  <text x="737.60" y="40.80" fill="#ff6600" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="middle">40+ Gbps Kernel-Bypass / 21.6 Gbps Sockets</text>
+  <text x="32.00" y="50.00" fill="#a3a3a3" font-size="10.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">64 Parallel TCP Streams, Lock-Free SPSC Sharding</text>
+  <rect x="646.40" y="24.00" width="233.60" height="24.00" fill="#0a0a0a" rx="5.00" stroke="#ff6600" stroke-width="1.00"/>
+  <text x="763.20" y="40.80" fill="#ff6600" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="middle">AF_XDP: microbenchmark only (#531)</text>
   <line x1="85.00" y1="74.00" x2="101.00" y2="74.00" stroke="#ff6600" stroke-width="3.50"/>
   <circle cx="93.00" cy="74.00" r="3.20" fill="#ff6600"/>
-  <text x="107.00" y="78.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">yip: AF_XDP Zero-Copy</text>
-  <line x1="261.50" y1="74.00" x2="277.50" y2="74.00" stroke="#00ff88" stroke-width="2.20"/>
-  <circle cx="269.50" cy="74.00" r="3.20" fill="#00ff88"/>
-  <text x="283.50" y="78.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">yip: io_uring Multishot</text>
-  <line x1="451.00" y1="74.00" x2="467.00" y2="74.00" stroke="#38bdf8" stroke-width="2.20"/>
-  <circle cx="459.00" cy="74.00" r="3.20" fill="#38bdf8"/>
-  <text x="473.00" y="78.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">yip: Standard epoll Sockets</text>
+  <text x="107.00" y="78.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">AF_XDP UMEM microbench (no NIC)</text>
+  <line x1="326.50" y1="74.00" x2="342.50" y2="74.00" stroke="#00ff88" stroke-width="2.20"/>
+  <circle cx="334.50" cy="74.00" r="3.20" fill="#00ff88"/>
+  <text x="348.50" y="78.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">yip: io_uring Multishot</text>
+  <line x1="516.00" y1="74.00" x2="532.00" y2="74.00" stroke="#38bdf8" stroke-width="2.20"/>
+  <circle cx="524.00" cy="74.00" r="3.20" fill="#38bdf8"/>
+  <text x="538.00" y="78.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">yip: Standard epoll Sockets</text>
   <line x1="85.00" y1="96.00" x2="101.00" y2="96.00" stroke="#737373" stroke-width="1.80" stroke-dasharray="4,2"/>
   <circle cx="93.00" cy="96.00" r="3.20" fill="#737373"/>
   <text x="107.00" y="100.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">WireGuard (Kernel wg0)</text>
@@ -91,9 +91,9 @@
   <circle cx="615.00" cy="286.65" r="4.50" fill="#ff6600" stroke="#000000" stroke-width="1.50"/>
   <text x="615.00" y="274.65" fill="#ff6600" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="bold" text-anchor="middle">21.2G</text>
   <circle cx="880.00" cy="157.95" r="4.50" fill="#ff6600" stroke="#000000" stroke-width="1.50"/>
-  <rect x="613.20" y="140.00" width="252.80" height="22.00" fill="#0a0a0a" rx="5.00" stroke="#1f1f1f" stroke-width="1.00"/>
-  <text x="739.60" y="155.40" fill="#ff6600" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="middle">40.27 Gbps @ 3.93 Mpps (4.6× speedup)</text>
+  <rect x="587.60" y="140.00" width="278.40" height="22.00" fill="#0a0a0a" rx="5.00" stroke="#1f1f1f" stroke-width="1.00"/>
+  <text x="726.80" y="155.40" fill="#ff6600" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="middle">microbench: 40.27 Gbps @ 3.93 Mpps (4.6×)</text>
   <rect x="85.00" y="470.00" width="82.40" height="16.00" fill="#0a0a0a" rx="5.00" stroke="#1f1f1f" stroke-width="1.00"/>
   <text x="126.20" y="481.20" fill="#a3a3a3" font-size="9" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="middle">METHODOLOGY</text>
-  <text x="175.40" y="482.00" fill="#737373" font-size="10.5" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">Lock-free SPSC sharding eliminates cross-core contention, scaling near-linearly to 40+ Gbps line-rate.</text>
+  <text x="175.40" y="482.00" fill="#737373" font-size="10.5" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">AF_XDP line: af_xdp_scale userspace UMEM/AEAD microbenchmark, no NIC; not the driver=xdp data path (#531).</text>
 </svg>

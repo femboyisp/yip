@@ -165,15 +165,8 @@ impl PeerManager {
                 target,
             });
             epochs.force_rekey = false;
-            let pkts = if init_pkt.len() > 1400 {
-                yip_wire::fragment::chunk_handshake_datagram(
-                    &init_pkt,
-                    1400,
-                    self.junk_rng.next_u64() as u32,
-                )
-            } else {
-                vec![init_pkt]
-            };
+            let frag_len = handshake_frag_len_for(self.max_egress_len);
+            let pkts = handshake_packets(&init_pkt, frag_len, &mut self.junk_rng);
             for p in pkts {
                 if relay {
                     if let Some(d) = self.relay_wrap(idx, p) {
@@ -221,15 +214,8 @@ impl PeerManager {
         // Resend the SAME `init_pkt` verbatim, relay-wrapped when `relay`
         // (a `relay_wrap` `None` skips this send only — the round stays in
         // flight and retries again next tick), else direct to `target`.
-        let pkts = if pkt.len() > 1400 {
-            yip_wire::fragment::chunk_handshake_datagram(
-                &pkt,
-                1400,
-                self.junk_rng.next_u64() as u32,
-            )
-        } else {
-            vec![pkt]
-        };
+        let frag_len = handshake_frag_len_for(self.max_egress_len);
+        let pkts = handshake_packets(&pkt, frag_len, &mut self.junk_rng);
         for p in pkts {
             if relay {
                 if let Some(d) = self.relay_wrap(idx, p) {
@@ -363,15 +349,8 @@ impl PeerManager {
             _ => unreachable!(),
         };
 
-        let pkts = if init_pkt.len() > 1400 {
-            yip_wire::fragment::chunk_handshake_datagram(
-                &init_pkt,
-                1400,
-                self.junk_rng.next_u64() as u32,
-            )
-        } else {
-            vec![init_pkt]
-        };
+        let frag_len = handshake_frag_len_for(self.max_egress_len);
+        let pkts = handshake_packets(&init_pkt, frag_len, &mut self.junk_rng);
         for p in pkts {
             if relay {
                 if let Some(d) = self.relay_wrap(idx, p) {
@@ -569,6 +548,9 @@ impl PeerManager {
             self.data_symbol_size,
         ));
         dp.set_clock_offset(self.fresh_clock_offset());
+        if self.data_symbol_pinned {
+            dp.pin_symbol_size();
+        }
         if self.num_shards > 1 {
             dp.set_shard(self.shard_id, self.num_shards);
         }
@@ -699,16 +681,23 @@ impl PeerManager {
                 return DispatchOut::None;
             }
         };
+        let (responder_payload, observed) =
+            crate::handshake::parse_resp_payload(&responder_payload);
         if !self.is_root(self.peers[idx].pubkey)
-            && !self.responder_cert_ok(&responder_payload, self.peers[idx].pubkey)
+            && !self.responder_cert_ok(responder_payload, self.peers[idx].pubkey)
         {
             eprintln!("peer_manager: rekey responder cert rejected");
             return DispatchOut::None;
         }
-        if let Some(cert) = Cert::decode(&responder_payload) {
+        if let Some(cert) = Cert::decode(responder_payload) {
             self.peers[idx].admitted_cert_not_after = Some(cert.not_after);
             self.route_table_v4
                 .set_cert_routes_from_cert(self.peers[idx].pubkey, &cert);
+        }
+        // A direct rekey refreshes the peer's report of our address (#527);
+        // through a relay, what a responder reports is not where we are.
+        if !via_relay {
+            self.learn_reflexive(idx, observed, now_ms);
         }
         self.peers[idx].rtt_ms = Some(now_ms.saturating_sub(rk.last_sent_ms) as u32);
 
@@ -722,6 +711,9 @@ impl PeerManager {
             self.data_symbol_size,
         ));
         dp.set_clock_offset(self.fresh_clock_offset());
+        if self.data_symbol_pinned {
+            dp.pin_symbol_size();
+        }
         if self.num_shards > 1 {
             dp.set_shard(self.shard_id, self.num_shards);
         }

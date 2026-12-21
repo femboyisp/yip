@@ -19,7 +19,7 @@ A baseline commented configuration file is maintained at [`example.config`](../e
   - [Scenario A: Static Direct Point-to-Point (VPS-to-VPS)](#scenario-a-static-direct-point-to-point-vps-to-vps)
   - [Scenario B: Dynamic NAT Traversal (STUN & Blind Relay)](#scenario-b-dynamic-nat-traversal-stun--blind-relay)
   - [Scenario C: Censorship-Circumvention Transport (REALITY + uTLS + DAITA)](#scenario-c-censorship-circumvention-transport-reality--utls--daita)
-  - [Scenario D: Multi-Queue AF_XDP Enterprise Gateway (10G/40G/100G)](#scenario-d-multi-queue-af_xdp-enterprise-gateway-10g40g100g)
+  - [Scenario D: Multi-Queue Sharded Enterprise Gateway (10G/40G/100G NICs)](#scenario-d-multi-queue-sharded-enterprise-gateway-10g40g100g-nics)
 - [3. Annotated Parameter Reference Dictionary](#3-annotated-parameter-reference-dictionary)
   - [Node & Control (`[node]`)](#node--control-node)
   - [Interface & Kernel Driver (`[interface]`)](#interface--kernel-driver-interface)
@@ -82,7 +82,7 @@ sudo chmod 0600 /etc/yip/yipd.conf
 - `CAP_NET_ADMIN`: Allocate and configure TUN/TAP devices and interface IP addresses.
 - `CAP_NET_RAW`: Construct and bind low-level sockets.
 - `CAP_NET_BIND_SERVICE`: Bind privileged low-number ports (e.g. `443/UDP` or `443/TCP`).
-- `CAP_IPC_LOCK`: Lock UMEM pages for io_uring and AF_XDP kernel-bypass rings (`ulimit -l unlimited`).
+- `CAP_IPC_LOCK`: Lock memory pages for io_uring buffers (`ulimit -l unlimited`). The planned AF_XDP data path (#531) will need it for UMEM rings; today `driver=xdp` runs on the kernel UDP socket.
 
 ---
 
@@ -345,9 +345,12 @@ pq_public_key=<pq_public-hex-from-peer-yipd-genkey>
 
 ---
 
-### Scenario D: Multi-Queue AF_XDP Enterprise Gateway (10G/40G/100G)
+### Scenario D: Multi-Queue Sharded Enterprise Gateway (10G/40G/100G NICs)
 
 This scenario configures a high-throughput enterprise edge gateway serving hundreds of concurrent tunnels across a multi-core server with hardware RSS packet steering and multi-queue TUN allocations.
+
+> [!NOTE]
+> This scenario uses the sharded kernel-socket data plane (`shards=8`) and does not set `driver=xdp`, which is opt-in and experimental (#531).
 
 ```mermaid
 flowchart TD
@@ -565,9 +568,33 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 | `mtu` | Integer | `1400` | `576` to `65535` | Maximum Transmission Unit. Fixed raw-UDP wire overhead is guaranteed at **100 B (IPv6)** / **80 B (IPv4)** (`52 B` UDP payload; `+10 B` minimum with `obf_psk`), so the default `1400` fits 1500 B Ethernet over IPv6 with zero fragmentation. Use `1392` (IPv6) / `1412` (IPv4) on 1492 B PPPoE links, or up to `9000` on jumbo-frame LANs. |
 | `shards`<br/>*(Alias: `threads`)* | Integer / String | `auto` | `1` to `N`, or `auto` | Number of worker execution threads. `auto` selects `1` for single-peer configs (allowing `pipeline = auto`) and `min(CPUs, 8)` for multi-peer or `cert` mesh configs. Values > 1 allocate `IFF_MULTI_QUEUE` descriptors, pin workers to discrete cores, and force `crypto_workers = 0`. |
 | `shard_cpu_offset` | Integer | `0` | `0` to `N` | First CPU core for worker shards: shard `k` is pinned to core `(offset + k) % cores`. Give two daemons on one machine different offsets so their shards do not share cores. |
-| `driver` | String (Env) | `epoll` | `epoll`, `io_uring`, `af_xdp` | Datapath socket engine. Configured via runtime environment variables (`YIP_USE_URING=1`, `YIP_URING_BUSYPOLL=1`). |
+| `driver` | String | `epoll` | `epoll` (alias `poll`), `uring` (alias `io_uring`), `xdp` (alias `af_xdp`) | Datapath socket engine (`--driver`). `uring` also takes `YIP_USE_URING=1` / `YIP_URING_BUSYPOLL=1` from the environment. `xdp` (or `xdp=true`, `--xdp`) is opt-in and experimental: see [AF_XDP data path](#af_xdp-data-path-driverxdp) below. |
+| `xdp_ifname` | String | default-route interface | Interface name | Underlay interface for `driver=xdp`. |
+| `xdp_mode` | String | `auto` | `auto`, `native`, `generic`, `offload` | XDP attach mode for `driver=xdp`. `auto` tries native (driver) mode, then generic (SKB) mode. With `auto`, `native` and `offload` the sockets bind zero-copy where the driver supports it and copy mode otherwise; `generic` binds copy mode. The startup line names both modes. |
 | `pipeline` | String | `auto` | `off`, `on`, `auto` | Runs the raw-UDP data plane as a threaded pipeline: reader and writer threads for the UDP socket and the TUN device, and `pipeline_workers` worker threads offloading per-packet AEAD seal/open, FEC, and framing. `auto` enables the pipeline on raw-UDP, epoll, single-shard daemons without `obf_psk`, `cover_traffic_ms`, `traffic_defense`, `rendezvous`, `cert` mesh, `transport=quic`/`tls`, or `shards > 1`, and otherwise runs the usual loop. A CA-mesh node run with `--control` / `control_url=` but no `rendezvous=` also takes the usual loop, because the controller may assign it relays at any time (a mesh without `ca_public` never gets relays, so it keeps the pipeline). |
 | `pipeline_workers` | Integer | `auto` | `1` to `64`, or `auto` | Worker threads for `pipeline = on` / `auto`; `auto` is the CPU count minus 4, clamped to 1-4. Ignored unless the pipeline runs. |
+
+
+#### AF_XDP data path (`driver=xdp`)
+
+`driver=xdp` reads and writes tunnel datagrams through AF_XDP rings instead of the kernel UDP socket. It needs root (or `CAP_NET_ADMIN`, `CAP_NET_RAW`, `CAP_BPF` and `CAP_IPC_LOCK`). It always runs the sharded data plane.
+
+- **Queues.** It opens one AF_XDP socket per live RX queue of `xdp_ifname` (`ethtool -l`). Queue `q` is read by shard `q % shards`. A shard with no queue uses the kernel socket only. Give the interface at least as many queues as `shards`.
+- **Steering.** The NIC's RSS hash picks the queue, and so the shard, from the outer addresses and ports, so all of one peer's datagrams land on one shard. On the kernel socket, yipd spreads a peer's data packets over the shards by their counter; on the AF_XDP path it does not, so one peer's traffic is handled by one shard.
+- **Memory.** Each socket gets its own UMEM of 4096 chunks of 4 KiB: 16 MiB per RX queue, faulted in at startup (512 MiB on a 32-queue NIC). Lower the interface's queue count (`ethtool -L`) if that is too much.
+- **Receive.** An XDP program redirects a UDP datagram into the queue's socket only if it is for the listen port, its destination address is one the listening socket takes (the listen address, or any address of the host for a wildcard listen, kept current as addresses change; an IPv4-only listener takes no IPv6), and its destination MAC is the interface's. Everything else goes to the kernel as usual (`XDP_PASS`): transit traffic on a router, datagrams to other local addresses when yipd is bound to one, other MACs, VLAN-tagged frames, fragments, frames too large for a UMEM chunk, and datagrams on a queue with no socket. yipd checks the destination address again, and verifies the IPv4 header checksum.
+- **Send.** yipd builds the Ethernet, IP and UDP headers itself. The destination MAC is the route's next hop (the gateway when the peer is off-link), taken from the kernel's neighbour table. The source address is the listen address, or the route's preferred source. A daemon bound to one address looks its routes up from that address, so `ip rule from ...` policy routing applies (yipd sets no socket mark). Until the next hop resolves, and for peers routed out of another interface, datagrams go out on the kernel socket, which also makes the kernel resolve the neighbour. A background thread does the route and neighbour lookups and follows link, address, route and neighbour changes, so the shards never wait on netlink.
+- **Path MTU.** IPv4 datagrams are sent with DF set, and only when they fit the path MTU: the route's MTU (one set on the route, or a path MTU the kernel learned from ICMP "fragmentation needed", re-read every second), else the interface's MTU (re-read when the link changes). Larger datagrams go out on the kernel socket, which fragments them.
+- **Logs.** At startup yipd prints one line: the interface, the RX queue count, the bind mode (copy or zero-copy), the attach mode, and which shard reads which queue. Each resolved next hop gets its own line: `yipd: driver=xdp: frames to <peer> go to <mac> (via <gateway>) on <if>, from <src>`. If setup fails, it prints `yipd: warning: driver=xdp ...` with the reason, attaches no XDP program, and carries the tunnel on the kernel UDP socket.
+- **Counters.** `yipctl xdp status` shows datagrams carried by the rings (`rx_packets`, `tx_packets`; TX counts frames the kernel completed), the kernel's ring counters, datagrams sent on the kernel socket instead (with how many found the TX ring full or could not be built; these are not drops), rejected received frames, and failed sends. With `YIP_XDP_DEBUG=1`, every 10 s yipd also prints these counts.
+- **Stopping.** The XDP program is detached when yipd exits normally, including on SIGTERM or SIGINT (a second signal kills yipd at once). A program attached over netlink (kernels or drivers without BPF links) is detached only if it is still yipd's own (Linux 5.7+); yipd never replaces a program someone else attached.
+
+**Bypasses netfilter, qdiscs and other host features.** Datagrams sent through AF_XDP leave without passing netfilter (`nftables`/`iptables` OUTPUT and POSTROUTING) or the interface's qdisc (`tc` shaping, `netem`). Datagrams the XDP program redirects skip netfilter INPUT and reverse-path filtering (`rp_filter`) as well. Firewall rules, NAT, counters and traffic shaping on the underlay interface do not apply to tunnel traffic. Also:
+- `tcpdump` on the interface sees neither the datagrams sent through AF_XDP nor the ones the XDP program redirects (XDP runs before the capture taps, and AF_XDP sends skip them).
+- `YIP_EGRESS_POOL` source ports are not used for datagrams sent through AF_XDP: they leave from the listen port.
+- TOS/traffic class is 0, as on the kernel socket, which yipd does not mark either; the inner packet's ECN bits are not copied to the outer header on either path.
+
+**Performance: `driver=xdp` is opt-in and still slower than the kernel socket.** In copy mode (generic XDP, and native XDP on drivers without zero-copy, which includes veth and the mainline ENA driver), every datagram is copied into UMEM on send and on receive, each sent frame is a separate kernel buffer (no UDP GSO), and generic XDP wakes the socket per received frame. On EC2 (c7i.large pair, us-east-1 to us-west-2, kernel 7.0 with the in-tree ENA driver, medians of 3) it was about 8% below the same sharded loop on the kernel socket for TCP (2.78 against 3.03 Gbit/s, one stream) and about 3-4% below for unlimited UDP (1.63-1.65 against 1.70 Gbit/s delivered); native and generic attach measured the same. On veth (one shard, both daemons on their own cores) it reaches about 66% of that loop for TCP and 79% for UDP, because there the kernel socket's GSO buffer crosses the veth pair as one packet. AF_XDP zero-copy on ENA needs Amazon's out-of-tree driver (amzn-drivers 2.13 or later); it was not measured. Measure on your own NIC before using it.
 
 ---
 
@@ -655,6 +682,23 @@ Parameters governing NAT traversal, blind relays, and decentralized cryptographi
 - **Plain UDP**: `rendezvous=198.51.100.5:51821`
 - **TLS Relay Dial**: `rendezvous=tls://relay.example.com:443` *(Requires `obf_psk`)*
 - **REALITY Relay Dial**: `rendezvous=reality://relay.example.com:443?pbk=<hex64>&sid=<hex16>&sni=<domain>&verify=<on|off>` *(Requires `obf_psk`)*
+
+#### Members behind NAT without a rendezvous server
+
+A member behind NAT (or on a cloud VM whose interface shows only a private address) has no public interface address to publish. It learns its public address from its peers instead (#527):
+
+- In every direct handshake response, the responding peer reports the source address it saw the handshake come from, which is the member's address as the internet sees it (its NAT's public address and port). The report travels inside the encrypted Noise payload, so the packets on the wire look as before.
+- The member adds that address to its signed directory record only once **two different peers** report the same one, and, when the root set lists two or more roots, at least one of them is a root: members alone cannot make an address agreed. A single peer, honest or not, cannot make it publish an address. Each peer counts once (its latest report replaces its earlier one), a report counts while its peer holds a direct session with the member, 60 seconds after that session is dropped (so a session that drops and comes back does not unpublish the address), and 10 minutes after the session stops being direct. At most 64 peers' reports are kept, and private, loopback and link-local addresses, the member's own mesh addresses and addresses inside its advertised routes are never published. A relay registration carries the learned address too.
+- When the agreed address changes (a new public IP, a NAT that remapped the port), or peers stop agreeing, the record is re-signed and gossiped again.
+- A member that publishes no public address opens a session with a second root to collect the second report, so **list at least two reachable seeds in the root set**. With a single seed, no member behind NAT can learn its address this way (only one peer can ever reach it).
+- `advertise=` overrides all of this: an `advertise=` list is published as is, and learned addresses are not.
+- `learn_address=false` (default `true`) turns learning off: the member counts no report and dials no root to collect one, and publishes only its `advertise=` or interface addresses. Its peers still get its reports of their addresses.
+- A member whose directory record changes (it learned a new address) is dialled at the new endpoints the next time a peer opens a session with it. A peer whose endpoint was configured (config file, `yipctl add-peer`, the controller), a root and a live session keep their endpoint.
+- After a restart, a member's record starts again at sequence 0 while its peers still hold the last run's record (with the old learned address); when that record comes back to it through gossip, the member re-signs what it publishes now above it, so the old address does not come back.
+- A peer whose session ends because it was revoked, its cert expired or it was removed stops counting at once, without the 60-second grace.
+- With `obf_psk`, a response that the report would push past the obfuscation MTU budget (a PQ key in the cert and an IPv6 address) goes without it, so the handshake keeps its padding; the member learns its address from other peers.
+
+Two members behind NAT then dial each other at their published addresses. With a NAT that keeps the source port and lets in only replies to flows it has seen (most home routers; a Linux router with `MASQUERADE` whose firewall drops unsolicited packets from the internet), the tunnel comes up directly once both sides send to each other, usually when both have traffic for the other. A Linux router that *accepts* an unsolicited packet to its own address keeps a connection-tracking entry for it, and then gives the member's own flow toward that peer a different source port than the one published: toward that peer it behaves like a symmetric NAT. A NAT that maps each destination to a different port (symmetric NAT) gives every peer a different address, so no address is agreed and nothing is published; such members still need a rendezvous server and its relay. Learning needs every node on yip 0.3.0 or later: an older member cannot read a newer member's handshake response.
 
 ### Relay Sharding with `yip-ctrl` (two relays per network)
 
@@ -815,7 +859,8 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | :--- | :--- | :--- | :--- | :--- |
 | `ipv4` | String (CIDR) | *None* (Optional) | IPv4 CIDR (e.g. `10.42.0.1/24`) | Assigns a local mesh IPv4 address/prefix to the TUN interface (falls back to `TAG_NODE_IPV4` from `cert` if omitted). |
 | `advertise_routes` | String / List (CIDR) | *Empty* | Comma-separated or TOML array of IPv4 CIDRs | Subnets advertised by this node in its signed mesh certificate (`TAG_ADVERTISED_ROUTES_V4`). |
-| `advertise` | String / List (`ip:port`) | *Empty* | Up to 8 comma-separated or repeated `ip:port` endpoints (no wildcard IP, no port 0) | Endpoints this mesh member publishes to every other member. When empty, a wildcard `listen` publishes the host's **public** interface addresses only: private ones (RFC 1918, `100.64.0.0/10`, IPv6 `fc00::/7`), and addresses inside routed subnets, are never published by default, so a member's LAN, container and VPN layout stays private. A node behind NAT or on a cloud VM (private interface address only) publishes nothing and is reached through the rendezvous server or when it dials out; set `advertise=` to publish a LAN address (two members on one LAN) or a public address the host does not see on its interfaces (an elastic IP). |
+| `advertise` | String / List (`ip:port`) | *Empty* | Up to 8 comma-separated or repeated `ip:port` endpoints (no wildcard IP, no port 0) | Endpoints this mesh member publishes to every other member. When empty, a wildcard `listen` publishes the host's **public** interface addresses only: private ones (RFC 1918, `100.64.0.0/10`, IPv6 `fc00::/7`), and addresses inside routed subnets, are never published by default, so a member's LAN, container and VPN layout stays private. A node behind NAT or on a cloud VM (private interface address only) starts out publishing nothing; it then learns its public address from its peers and publishes that (see [Members behind NAT](#members-behind-nat-without-a-rendezvous-server)). Set `advertise=` to publish a LAN address (two members on one LAN) or a public address the host does not see on its interfaces (an elastic IP); with `advertise=` set, nothing learned is published. |
+| `learn_address` | Boolean | `true` | `true` / `false` | Learn this member's public address from what its peers report in their handshake responses, and publish it once they agree (see [Members behind NAT](#members-behind-nat-without-a-rendezvous-server)). `false`: count no report, dial no root to collect one. A reload (SIGHUP) applies a change. |
 | `control_url` | String (URL) | *None* (Optional) | `https://host[:port][/prefix]` (`http://` only to loopback or with `control_insecure`) | `yip-ctrl` coordination server URL (or pass `--control <url>` on the CLI). Enables resumable per-node delta sync without static `[peer]` entries. |
 | `control_ticket` | String | *None* (Optional) | `yip-tkt-...` | Enrolment ticket issued by `yip-ctrl ticket create` (or pass `--ticket <ticket>` on the CLI). Used once: the enrolment is saved in `control_state`. |
 | `control_state` | String (Path) | `<config>.ctrl` (CLI: `/etc/yip/<device>.ctrl`) | Writable path | Saved enrolment (identity JSON, 0600), with `<state>.cert` (renewed certificate) and `<state>.netmap` (last known map, used to start while the controller is down; sealed to the node's static key, mesh and node id, so a tampered, copied or pre-#371 unsealed map is ignored and logged; it holds the controller's signed frames, which are verified again under the pinned key when it is loaded, so a map saved before #464 is ignored too). |

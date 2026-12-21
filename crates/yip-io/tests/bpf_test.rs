@@ -238,3 +238,138 @@ fn test_xdp_flags_constants_and_bpf_attach_with_flags() {
     let res = bpf_attach_xdp_with_flags(999999, -1, XDP_FLAGS_SKB_MODE);
     assert!(res.is_err());
 }
+
+// ---- The filtering redirect program and netlink attach/detach (#531) ----
+
+use yip_io::bpf::{
+    bpf_map_create, bpf_map_delete, bpf_map_update, bpf_prog_assemble_xdp_filtered,
+    bpf_prog_load_xdp_filtered, build_xdp_setlink_request, XdpFilterSpec, BPF_MAP_TYPE_ARRAY,
+    BPF_MAP_TYPE_HASH, XDP_FLAGS_REPLACE, XDP_FLAGS_UPDATE_IF_NOEXIST,
+};
+
+fn spec(v4: Option<i32>, v6: Option<i32>) -> XdpFilterSpec {
+    XdpFilterSpec {
+        listen_port: 4529,
+        xsk_map_fd: 3,
+        mac_map_fd: 4,
+        local_v4_fd: v4,
+        local_v6_fd: v6,
+        max_frame: 3840,
+    }
+}
+
+/// Map fds named by `BPF_LD_IMM64` instructions with `BPF_PSEUDO_MAP_FD`.
+fn map_refs(prog: &[BpfInsn]) -> Vec<i32> {
+    prog.iter()
+        .filter(|i| i.code == 0x18 && i.regs >> 4 == 1)
+        .map(|i| i.imm)
+        .collect()
+}
+
+#[test]
+fn filtered_program_looks_up_only_the_families_it_takes() {
+    let ipv6_ethertype = i32::from(0x86ddu16.to_be());
+    let ipv4_ethertype = i32::from(0x0800u16.to_be());
+    let mentions = |p: &[BpfInsn], v: i32| p.iter().any(|i| i.imm == v && i.code & 0x07 == 0x05);
+
+    let v4_only = bpf_prog_assemble_xdp_filtered(&spec(Some(5), None));
+    assert_eq!(
+        map_refs(&v4_only),
+        vec![5, 4, 3],
+        "v4 map, MAC map, XSK map"
+    );
+    assert!(
+        !mentions(&v4_only, ipv6_ethertype),
+        "a v4-only listener never looks at IPv6"
+    );
+
+    let v6_only = bpf_prog_assemble_xdp_filtered(&spec(None, Some(6)));
+    assert_eq!(map_refs(&v6_only), vec![6, 4, 3]);
+    assert!(!mentions(&v6_only, ipv4_ethertype));
+
+    let dual = bpf_prog_assemble_xdp_filtered(&spec(Some(5), Some(6)));
+    assert_eq!(map_refs(&dual), vec![6, 5, 4, 3]);
+
+    // Every jump lands inside the program.
+    for p in [&v4_only, &v6_only, &dual] {
+        for (idx, i) in p.iter().enumerate() {
+            let class = i.code & 0x07;
+            let op = i.code & 0xf0;
+            if class == 0x05 && op != 0x80 && op != 0x90 {
+                let to = idx as i64 + 1 + i64::from(i.off);
+                assert!(to >= 0 && (to as usize) < p.len(), "jump at {idx} to {to}");
+            }
+        }
+        // Ends in `r0 = XDP_PASS; exit`.
+        assert_eq!(p[p.len() - 1], BpfInsn::exit());
+        assert_eq!(p[p.len() - 2], BpfInsn::mov64_imm(0, 2));
+    }
+}
+
+#[test]
+fn netlink_attach_never_replaces_and_detach_names_its_program() {
+    assert_eq!(XDP_FLAGS_UPDATE_IF_NOEXIST, 1);
+    assert_eq!(XDP_FLAGS_REPLACE, 1 << 4);
+    let req = build_xdp_setlink_request(7, -1, XDP_FLAGS_SKB_MODE | XDP_FLAGS_REPLACE, Some(42));
+    let ne32 = |b: &[u8], at: usize| u32::from_ne_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+    let ne16 = |b: &[u8], at: usize| u16::from_ne_bytes([b[at], b[at + 1]]);
+    assert_eq!(ne32(&req, 0) as usize, req.len());
+    assert_eq!(ne16(&req, 4), libc::RTM_SETLINK);
+    assert_eq!(ne32(&req, 16 + 4), 7, "ifi_index");
+    // IFLA_XDP (nested) at 32: fd -1, flags, expected fd 42.
+    assert_eq!(ne16(&req, 34) & 0x3fff, 43);
+    let mut nested = Vec::new();
+    let mut off = 36;
+    while off + 4 <= req.len() {
+        let len = ne16(&req, off) as usize;
+        nested.push((ne16(&req, off + 2), ne32(&req, off + 4)));
+        off += (len + 3) & !3;
+    }
+    assert_eq!(
+        nested,
+        vec![
+            (1, u32::MAX), // IFLA_XDP_FD = -1
+            (3, XDP_FLAGS_SKB_MODE | XDP_FLAGS_REPLACE),
+            (8, 42), // IFLA_XDP_EXPECTED_FD
+        ]
+    );
+}
+
+/// Each listener shape's program passes the kernel verifier: map lookups
+/// keyed by packet bytes, the MAC compare, the redirect.
+#[test]
+#[ignore = "needs root (CAP_BPF): loads programs into the kernel"]
+fn filtered_programs_pass_the_verifier() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("skipping: needs root");
+        return;
+    }
+    let xsk = bpf_map_create_xsk(64).expect("xsk map");
+    let mac = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 1).expect("mac map");
+    let v4 = bpf_map_create(BPF_MAP_TYPE_HASH, 4, 4, 16).expect("v4 map");
+    let v6 = bpf_map_create(BPF_MAP_TYPE_HASH, 16, 4, 16).expect("v6 map");
+    bpf_map_update(v4, &[10, 0, 0, 1], &1u32.to_ne_bytes()).unwrap();
+    bpf_map_delete(v4, &[10, 0, 0, 1]).unwrap();
+    bpf_map_delete(v4, &[10, 0, 0, 1]).expect("deleting a missing key is fine");
+    for (name, a, b) in [
+        ("v4 only", Some(v4), None),
+        ("v6 only", None, Some(v6)),
+        ("dual stack", Some(v4), Some(v6)),
+    ] {
+        let fd = bpf_prog_load_xdp_filtered(&XdpFilterSpec {
+            xsk_map_fd: xsk,
+            mac_map_fd: mac,
+            local_v4_fd: a,
+            local_v6_fd: b,
+            ..spec(None, None)
+        })
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        // SAFETY: closing the program fd just loaded.
+        unsafe { libc::close(fd) };
+    }
+    for fd in [xsk, mac, v4, v6] {
+        // SAFETY: closing the map fds created above.
+        unsafe { libc::close(fd) };
+    }
+}
