@@ -594,8 +594,7 @@ impl PeerManager {
                 self.peers[idx].admitted_cert_not_after =
                     decoded_init_cert.as_ref().map(|c| c.not_after);
                 if let Some(ref cert) = decoded_init_cert {
-                    self.route_table_v4
-                        .set_cert_routes_from_cert(remote_static, cert);
+                    self.install_cert_routes(remote_static, cert);
                 }
                 self.peers[idx].relay = true;
                 self.peers[idx].path.committed(PathKind::Relayed);
@@ -697,8 +696,7 @@ impl PeerManager {
                 self.peers[idx].admitted_cert_not_after =
                     decoded_resp_cert.as_ref().map(|c| c.not_after);
                 if let Some(ref cert) = decoded_resp_cert {
-                    self.route_table_v4
-                        .set_cert_routes_from_cert(self.peers[idx].pubkey, cert);
+                    self.install_cert_routes(self.peers[idx].pubkey, cert);
                 }
                 self.peers[idx].relay = true;
                 self.peers[idx].path.committed(PathKind::Relayed);
