@@ -692,16 +692,23 @@ impl PeerManager {
                 return DispatchOut::None;
             }
         };
+        let (responder_payload, observed) =
+            crate::handshake::parse_resp_payload(&responder_payload);
         if !self.is_root(self.peers[idx].pubkey)
-            && !self.responder_cert_ok(&responder_payload, self.peers[idx].pubkey)
+            && !self.responder_cert_ok(responder_payload, self.peers[idx].pubkey)
         {
             eprintln!("peer_manager: rekey responder cert rejected");
             return DispatchOut::None;
         }
-        if let Some(cert) = Cert::decode(&responder_payload) {
+        if let Some(cert) = Cert::decode(responder_payload) {
             self.peers[idx].admitted_cert_not_after = Some(cert.not_after);
             self.route_table_v4
                 .set_cert_routes_from_cert(self.peers[idx].pubkey, &cert);
+        }
+        // A direct rekey refreshes the peer's report of our address (#527);
+        // through a relay, what a responder reports is not where we are.
+        if !via_relay {
+            self.learn_reflexive(idx, observed, now_ms);
         }
         self.peers[idx].rtt_ms = Some(now_ms.saturating_sub(rk.last_sent_ms) as u32);
 
