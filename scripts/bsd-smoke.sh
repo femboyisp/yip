@@ -28,6 +28,7 @@ cleanup() {
 		[ -f "$p" ] && kill "$(cat "$p")" 2>/dev/null
 	done
 	sleep 1
+	route -n delete -inet 10.88.0.0/24 >/dev/null 2>&1
 	case "$OS" in
 	FreeBSD)
 		jail -r yipb 2>/dev/null
@@ -114,7 +115,13 @@ esac
 $PING_A -c 1 -t 5 10.99.0.2 >/dev/null 2>&1 || $PING_A -c 1 10.99.0.2 >/dev/null
 log "underlay up"
 
-conf() { # name dev listen v4 peer peer_endpoint peer_v4
+# An operator's route that node A's config also names (allowed_ips): yipd
+# must leave it on lo0, through its start and its stop.
+route -n add -inet 10.88.0.0/24 127.0.0.1 >/dev/null
+route_if() { route -n get -inet "$1" | awk '/interface:/ { print $2 }'; }
+[ "$(route_if 10.88.0.1)" = lo0 ] || { echo "FAIL: setup of the operator route"; exit 1; }
+
+conf() { # name dev listen v4 peer peer_endpoint peer_v4 [extra allowed_ips]
 	cat >"$WORK/$1.conf" <<EOF
 local_private=$(field "$1" private)
 local_public=$(field "$1" public)
@@ -128,8 +135,10 @@ public_key=$(field "$5" public)
 endpoint=$6:$PORT
 allowed_ips=$7/32
 EOF
+	[ -n "${8:-}" ] && echo "allowed_ips=$8" >>"$WORK/$1.conf"
+	return 0
 }
-conf a "$DEV_A" 10.99.0.1 10.77.0.1 b 10.99.0.2 10.77.0.2
+conf a "$DEV_A" 10.99.0.1 10.77.0.1 b 10.99.0.2 10.77.0.2 10.88.0.0/24
 conf b "$DEV_B" 10.99.0.2 10.77.0.2 a 10.99.0.1 10.77.0.1
 
 # Anyone may connect to A's socket: only the roles keep them out.
@@ -191,4 +200,16 @@ grep -q 'permission denied' "$WORK/none.out" || {
 	exit 1
 }
 log "control socket refuses a user with no role"
+
+# The operator's route stayed, and yipd said why it did not take it.
+[ "$(route_if 10.88.0.1)" = lo0 ] || { echo "FAIL: yipd replaced the operator's route"; exit 1; }
+grep -q 'not replacing a route' "$WORK/a.log" || {
+	echo "FAIL: yipd did not report the conflicting route"
+	exit 1
+}
+kill "$(cat "$WORK/a.pid")"
+rm -f "$WORK/a.pid"
+sleep 2
+[ "$(route_if 10.88.0.1)" = lo0 ] || { echo "FAIL: the operator's route went with yipd"; exit 1; }
+log "an operator's route survives yipd's start and stop"
 log "PASS"

@@ -354,18 +354,13 @@ impl RouteOps for SysRoute {
     fn replace(&mut self, r: Route) -> Result<(), String> {
         let (net, prefix) = r.net_prefix();
         let local = crate::netcfg::local_of(self.os, &self.device, net);
-        let steps = crate::netcfg::replace_route(self.os, &self.device, net, prefix, local)?;
-        crate::netcfg::run(&steps)
+        crate::netcfg::install_route(self.os, &self.device, net, prefix, local)
     }
 
+    /// Removes the prefix's route only if it is over the tunnel device.
     fn delete(&mut self, r: Route) -> Result<(), String> {
         let (net, prefix) = r.net_prefix();
-        crate::netcfg::run(&crate::netcfg::delete_route(
-            self.os,
-            &self.device,
-            net,
-            prefix,
-        ))
+        crate::netcfg::remove_route(self.os, &self.device, net, prefix)
     }
 
     fn underlay_path(&mut self, ip: IpAddr) -> Result<Path, String> {

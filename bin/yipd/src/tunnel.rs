@@ -878,12 +878,8 @@ pub(crate) fn install_peer_routes_if_shard0(
 /// through one).
 fn route_over(device: &str, net: std::net::IpAddr, prefix: u8, local: Option<std::net::IpAddr>) {
     let os = crate::netcfg::Os::HOST;
-    match crate::netcfg::replace_route(os, device, net, prefix, local) {
-        Ok(steps) => crate::netcfg::run_logged(
-            &steps,
-            &format!("could not route {net}/{prefix} over {device}"),
-        ),
-        Err(e) => eprintln!("yipd: could not route {net}/{prefix} over {device}: {e}"),
+    if let Err(e) = crate::netcfg::install_route(os, device, net, prefix, local) {
+        eprintln!("yipd: could not route {net}/{prefix} over {device}: {e}");
     }
 }
 
@@ -952,10 +948,15 @@ pub(crate) fn assign_mesh_ipv4(
 ) {
     let os = crate::netcfg::Os::HOST;
     if let Some((addr, prefix)) = local_ipv4 {
+        let addr = std::net::IpAddr::V4(addr);
         crate::netcfg::run_logged(
-            &crate::netcfg::add_addr(os, device, std::net::IpAddr::V4(addr), prefix),
+            &crate::netcfg::add_addr(os, device, addr, prefix),
             &format!("could not assign mesh IPv4 {addr}/{prefix} to {device}"),
         );
+        // A BSD tun is point-to-point: its subnet needs a route of its own.
+        if let Some((net, len)) = crate::netcfg::subnet_route(os, addr, prefix) {
+            route_over(device, net, len, Some(addr));
+        }
     }
     let local = match local_ipv4 {
         Some((addr, _)) => Some(std::net::IpAddr::V4(addr)),
