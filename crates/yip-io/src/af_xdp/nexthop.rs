@@ -18,6 +18,12 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::RawFd;
 
+// ioctl(2)'s request argument: `c_int` in musl, `c_ulong` in glibc.
+#[cfg(target_env = "musl")]
+type IoctlReq = libc::c_int;
+#[cfg(not(target_env = "musl"))]
+type IoctlReq = libc::c_ulong;
+
 const NLMSG_HDRLEN: usize = 16;
 const RTMSG_LEN: usize = 12;
 const NDMSG_LEN: usize = 12;
@@ -847,7 +853,7 @@ pub fn rx_queues_in_use(ifname: &str) -> io::Result<Option<u32>> {
     // SAFETY: `fd` is the socket just opened; `ifr` names the interface and
     // points `ifru_data` at `ch`, a live `ethtool_channels` the kernel fills
     // in. Both outlive the call.
-    let rc = cvt(unsafe { libc::ioctl(fd, libc::SIOCETHTOOL, &raw mut ifr) });
+    let rc = cvt(unsafe { libc::ioctl(fd, libc::SIOCETHTOOL as IoctlReq, &raw mut ifr) });
     // SAFETY: `fd` was opened above and is closed once.
     unsafe {
         libc::close(fd);
