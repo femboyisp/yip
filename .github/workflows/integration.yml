@@ -403,7 +403,7 @@ jobs:
       - name: Install netns tooling and tshark
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3 tcpdump iptables tshark
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3 tcpdump iptables tshark socat
 
       - name: Run the 9a rekey money test under sudo (poll driver)
         # run-netns-rekey.sh: two yipd peers held to YIP_REKEY_INTERVAL_MS=2000
@@ -449,6 +449,18 @@ jobs:
               "$(pwd)/target/release/yipd" \
               "$(pwd)/target/debug/yip-rendezvous"
           done
+
+      - name: Run the driver=xdp routed, NATed tunnel test (#529)
+        # run-netns-xdp-routed.sh: A and B sit on separate subnets behind a
+        # router doing 1:1 NAT (as EC2 does) and run driver=xdp,
+        # xdp_mode=generic. A ping must cross the tunnel at shards=1 and 2,
+        # and both daemons must print the driver=xdp startup line.
+        run: |
+          sudo bash bin/yipd/tests/run-netns-xdp-routed.sh "$(pwd)/target/release/yipd" | tee /tmp/xdp-routed.log
+          if grep -q "^SKIP run-netns-xdp-routed" /tmp/xdp-routed.log; then
+            echo "::error::driver=xdp routed test skipped: expected root, ip, iptables, ping, socat and timeout in this job"
+            exit 1
+          fi
 
       - name: Run the rekey.91 relay-forced money test under sudo (poll driver)
         # run-netns-rekey-relay.sh: the run-netns-relay.sh RELAY-FORCED

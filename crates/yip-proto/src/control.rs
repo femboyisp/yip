@@ -364,6 +364,30 @@ const fn default_ping_timeout_ms() -> u64 {
     2000
 }
 
+/// AF_XDP data path counters beyond the ring drop counters (#531).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct XdpPathCounters {
+    /// Kernel: RX descriptors it refused (`rx_invalid_descs`).
+    pub rx_invalid_descs: u64,
+    /// Kernel: times it found the TX ring empty when kicked
+    /// (`tx_ring_empty_descs`).
+    pub tx_ring_empty_descs: u64,
+    /// Redirected frames that were not a deliverable UDP datagram (dropped).
+    pub rx_malformed: u64,
+    /// Redirected frames to an address the listener does not take (dropped).
+    pub rx_not_local: u64,
+    /// Datagrams sent on the kernel UDP socket instead of the TX ring (not
+    /// drops). Includes `tx_ring_full` and `tx_build_errors`.
+    pub tx_kernel_fallbacks: u64,
+    /// Of `tx_kernel_fallbacks`: the TX ring or chunk pool was full.
+    pub tx_ring_full: u64,
+    /// Of `tx_kernel_fallbacks`: the frame could not be built.
+    pub tx_build_errors: u64,
+    /// Failed send calls (TX kick or kernel socket).
+    pub tx_errors: u64,
+}
+
 /// The adaptive FEC controller's state, summed over established peers (#522).
 ///
 /// The counters belong to each peer's current session epoch, so they restart
@@ -548,6 +572,9 @@ pub enum ControlResponse {
         tx_packets: u64,
         rx_bytes: u64,
         tx_bytes: u64,
+        /// AF_XDP data path counters (#531); absent from older daemons.
+        #[serde(default)]
+        path: XdpPathCounters,
     },
     Metrics {
         ok: bool,

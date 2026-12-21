@@ -48,15 +48,15 @@
     <polygon points="34.00,36.00 39.00,26.00 44.00,31.00 49.00,26.00 54.00,36.00 44.00,39.00" fill="#fb923c" />
     <text x="73.00" y="36.00" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#fb923c" text-anchor="middle">YIP</text>
     <text x="110.00" y="37.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="17" font-weight="700" fill="#f0f6fc">DUAL-PATH SYSTEM ARCHITECTURE</text>
-    <text x="110.00" y="55.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5" fill="#8b949e">Zero-Lock Data Plane • eBPF AF_XDP 40 Gbps &amp; Anti-DPI Subsystems</text>
+    <text x="110.00" y="55.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5" fill="#8b949e">Zero-Lock Sharded Data Plane &amp; Anti-DPI Subsystems</text>
     <rect x="898.50" y="24.00" width="117.50" height="22.00" rx="11.00" fill="#1e1b4b" stroke="#6366f1" stroke-width="1.00" />
     <text x="957.25" y="39.00" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" fill="#818cf8" text-anchor="middle">ML-KEM-512 PQ</text>
     <rect x="726.00" y="24.00" width="162.50" height="22.00" rx="11.00" fill="#1e1b4b" stroke="#6366f1" stroke-width="1.00" />
     <text x="807.25" y="39.00" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" fill="#818cf8" text-anchor="middle">t-of-n Threshold CA</text>
     <rect x="591.00" y="24.00" width="125.00" height="22.00" rx="11.00" fill="#431407" stroke="#f97316" stroke-width="1.00" />
     <text x="653.50" y="39.00" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" fill="#fb923c" text-anchor="middle">GF(256) RS-FEC</text>
-    <rect x="463.50" y="24.00" width="117.50" height="22.00" rx="11.00" fill="#064e3b" stroke="#10b981" stroke-width="1.00" />
-    <text x="522.25" y="39.00" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" fill="#34d399" text-anchor="middle">40+ Gbps eBPF</text>
+    <rect x="478.50" y="24.00" width="102.50" height="22.00" rx="11.00" fill="#064e3b" stroke="#10b981" stroke-width="1.00" />
+    <text x="529.75" y="39.00" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" fill="#34d399" text-anchor="middle">Sharded I/O</text>
   </g>
   <!-- ========================================================= -->
   <!-- SECTION 1: CONTROL PLANE                                 -->
@@ -150,19 +150,19 @@
   <g id="fast-path">
     <rect x="24.00" y="464.00" width="484.00" height="210.00" rx="8.00" fill="url(#grad-fast-card)" stroke="#10b981" stroke-width="1.30" stroke-opacity="0.80" />
     <rect x="36.00" y="476.00" width="196.00" height="18.00" rx="4.00" fill="#064e3b" stroke="#10b981" stroke-width="1.00" />
-    <text x="134.00" y="489.00" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#34d399" text-anchor="middle">FAST PATH • KERNEL BYPASS</text>
-    <text x="244.00" y="489.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#8b949e">Hardware-accelerated line-rate zero-copy</text>
+    <text x="134.00" y="489.00" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#34d399" text-anchor="middle">FAST PATH • KERNEL SOCKETS</text>
+    <text x="244.00" y="489.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#8b949e">Batched kernel UDP; AF_XDP opt-in (#531)</text>
     <rect x="36.00" y="502.00" width="460.00" height="58.00" rx="6.00" fill="#0d1117" stroke="#30363d" stroke-width="1.00" />
-    <text x="46.00" y="520.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="700" fill="#f0f6fc">eBPF AF_XDP Zero-Copy <tspan fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">(XSKMAP)</tspan></text>
-    <text x="46.00" y="536.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#8b949e">• Direct NIC DMA via UMEM Fill &amp; Completion rings</text>
-    <text x="46.00" y="552.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#8b949e">• Bypass Linux netfilter, SKB allocation &amp; routing stack</text>
+    <text x="46.00" y="520.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="700" fill="#f0f6fc">AF_XDP Rings <tspan fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">(opt-in, #531)</tspan></text>
+    <text x="46.00" y="536.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#8b949e">• driver=xdp: one AF_XDP socket per RX queue</text>
+    <text x="46.00" y="552.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#8b949e">• Experimental; copy mode is slower than the socket</text>
     <rect x="36.00" y="568.00" width="460.00" height="58.00" rx="6.00" fill="#0d1117" stroke="#30363d" stroke-width="1.00" />
     <text x="46.00" y="586.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="700" fill="#f0f6fc">Vectorized epoll sendmmsg / recvmmsg</text>
     <text x="46.00" y="602.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#8b949e">• 1024-packet batch descriptor submission per syscall</text>
     <text x="46.00" y="618.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#8b949e">• Edge-triggered vector notification with 0 jitter</text>
     <rect x="36.00" y="634.00" width="460.00" height="32.00" rx="6.00" fill="#064e3b" stroke="#10b981" stroke-width="1.20" />
     <polygon points="60.00,643.00 53.00,651.00 59.00,651.00 56.00,658.00 66.00,648.00 60.00,648.00" fill="#34d399" />
-    <text x="276.00" y="654.00" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#34d399" text-anchor="middle">40+ Gbps Line-Rate • 8.2M pps (16-Core AF_XDP Zero-Copy)</text>
+    <text x="276.00" y="654.00" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#34d399" text-anchor="middle">Multi-Core Sharded Kernel-Socket Data Plane</text>
   </g>
   <g id="stealth-path">
     <rect x="532.00" y="464.00" width="484.00" height="210.00" rx="8.00" fill="url(#grad-stealth-card)" stroke="#e11d48" stroke-width="1.30" stroke-opacity="0.80" />

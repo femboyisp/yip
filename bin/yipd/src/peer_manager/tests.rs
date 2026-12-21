@@ -386,6 +386,261 @@ fn handshaking_retransmit_chunks_large_init_datagram() {
     }
 }
 
+/// #533: over QUIC (`set_max_egress_len(1162)`), a handshake Init carrying a
+/// membership cert with a post-quantum key (ML-KEM-768 encaps key, 1184 B)
+/// is about 2.5 KB. Every packet of it, first send and retransmit, must fit
+/// the DATAGRAM budget, and the fragments must reassemble into the Init.
+/// Before, `PeerManager` cut it into 1400-byte fragments, which QUIC refused
+/// as too large on every attempt.
+#[test]
+fn cert_bearing_init_is_split_to_the_transport_limit() {
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use yip_membership::cert::cert_signing_body;
+    const LIMIT: usize = 1162;
+    let ca = test_ca();
+    let local = generate_keypair();
+    let sign = SigningKey::from_bytes(&[233u8; 32]);
+    let mut cert = mk_cert(&ca, local.public, sign.verifying_key().to_bytes());
+    cert.tags
+        .push((yip_membership::TAG_PQ_ENCAPS_KEY, vec![0x42; 1184]));
+    cert.ca_sig = ca.sign(&cert_signing_body(&cert)).to_bytes();
+    let membership = Membership::new(
+        vec![ca.verifying_key().to_bytes()],
+        TEST_NET,
+        cert,
+        sign.to_bytes(),
+        empty_roots(),
+        vec!["10.0.0.1:51820".parse().unwrap()],
+    );
+    let peer = PeerConfig {
+        public_key: [7u8; 32],
+        endpoint: Some("10.0.0.9:9000".parse().unwrap()),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[peer],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    pm.set_max_egress_len(LIMIT);
+
+    let check = |out: &[EgressDatagram]| {
+        let mut reassembler = yip_wire::fragment::HandshakeReassembler::new();
+        let mut init = None;
+        for dg in out {
+            assert!(dg.bytes.len() <= LIMIT, "a {}-byte packet", dg.bytes.len());
+            assert_eq!(dg.bytes[0], PacketType::HandshakeFrag as u8);
+            if let Ok(Some(full)) = reassembler.process_datagram_from(None, &dg.bytes) {
+                init = Some(full);
+            }
+        }
+        let init = init.expect("the fragments reassemble");
+        assert_eq!(init[0], PacketType::HandshakeInit as u8);
+        assert!(
+            init.len() > 2_000,
+            "the Init carries the cert ({} B)",
+            init.len()
+        );
+    };
+    let first = pm.on_tun(&dummy_tun_pkt(), 0).to_vec();
+    check(&first);
+    let retx = pm
+        .tick(HANDSHAKE_RETRY_MS + 1)
+        .map(<[_]>::to_vec)
+        .unwrap_or_default();
+    check(&retx);
+}
+
+/// The handshake packets (`HandshakeInit` / `HandshakeFrag`) among `dgs`.
+fn handshake_flight(dgs: &[EgressDatagram]) -> Vec<Vec<u8>> {
+    dgs.iter()
+        .filter(|d| {
+            d.bytes.first() == Some(&(PacketType::HandshakeInit as u8))
+                || d.bytes.first() == Some(&(PacketType::HandshakeFrag as u8))
+        })
+        .map(|d| d.bytes.clone())
+        .collect()
+}
+
+/// A handshake Init of `init_len` bytes sent under egress limit `limit`:
+/// whole if it fits (`init_len <= limit`), else in `HandshakeFrag` packets
+/// of at most `limit` bytes that reassemble into it.
+fn assert_flight_fits(pkts: &[Vec<u8>], init_len: usize, limit: usize, what: &str) {
+    if init_len <= limit {
+        assert_eq!(
+            pkts.len(),
+            1,
+            "{what}: {init_len} B at limit {limit} goes whole"
+        );
+        assert_eq!(pkts[0][0], PacketType::HandshakeInit as u8, "{what}");
+        assert_eq!(pkts[0].len(), init_len, "{what}");
+        return;
+    }
+    assert!(
+        pkts.len() > 1,
+        "{what}: {init_len} B at limit {limit} is split"
+    );
+    let mut reassembler = yip_wire::fragment::HandshakeReassembler::new();
+    let mut init = None;
+    for p in pkts {
+        assert_eq!(p[0], PacketType::HandshakeFrag as u8, "{what}");
+        assert!(p.len() <= limit, "{what}: a {}-byte fragment", p.len());
+        if let Ok(Some(full)) = reassembler.process_datagram_from(None, p) {
+            init = Some(full);
+        }
+    }
+    let init = init.unwrap_or_else(|| panic!("{what}: the fragments reassemble"));
+    assert_eq!(init[0], PacketType::HandshakeInit as u8, "{what}");
+    assert_eq!(init.len(), init_len, "{what}");
+}
+
+/// A handshake datagram of exactly `frag_len` bytes goes whole and draws no
+/// fragment id; one byte longer, it is split under one drawn id.
+#[test]
+fn handshake_packets_split_only_above_frag_len() {
+    let mut pkt: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+    pkt[0] = PacketType::HandshakeInit as u8;
+    for frag_len in [pkt.len() - 1, pkt.len(), pkt.len() + 1] {
+        let mut rng = yip_obf::XorShift64::from_seed(0x5eed);
+        let mut twin = rng.clone();
+        let out = handshake_packets(&pkt, frag_len, &mut rng);
+        if pkt.len() <= frag_len {
+            assert_eq!(out, vec![pkt.clone()], "fits {frag_len}");
+            assert_eq!(rng.next_u64(), twin.next_u64(), "no id drawn");
+        } else {
+            let id = twin.next_u64() as u32;
+            assert!(out.len() > 1);
+            for p in &out {
+                assert_eq!(p[0], PacketType::HandshakeFrag as u8);
+                assert!(p.len() <= frag_len);
+                assert_eq!(u32::from_be_bytes(p[2..6].try_into().unwrap()), id);
+            }
+            assert_eq!(rng.next_u64(), twin.next_u64(), "one id drawn");
+        }
+    }
+}
+
+/// #533: a cold-start Init exactly as long as the egress limit goes whole,
+/// one byte over it is split; first send (`begin_handshake`) and
+/// retransmit (`tick`) alike.
+#[test]
+fn cold_start_init_is_split_only_above_the_egress_limit() {
+    let kp_local = generate_keypair();
+    let peer = PeerConfig {
+        public_key: [7u8; 32],
+        endpoint: Some("10.0.0.9:9000".parse().unwrap()),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+    let mk = |limit: Option<usize>| {
+        let mut pm = PeerManager::new(
+            kp_local.private,
+            kp_local.public,
+            std::slice::from_ref(&peer),
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        if let Some(limit) = limit {
+            pm.set_max_egress_len(limit);
+        }
+        pm
+    };
+    let init_len = {
+        let mut pm = mk(None);
+        let out = pm.on_tun(&dummy_tun_pkt(), 0).to_vec();
+        assert_eq!(out.len(), 1);
+        out[0].bytes.len()
+    };
+    assert!(
+        init_len < 1400,
+        "the Init ({init_len} B) fits raw UDP whole"
+    );
+    for limit in [init_len - 1, init_len, init_len + 1] {
+        let mut pm = mk(Some(limit));
+        let first = handshake_flight(pm.on_tun(&dummy_tun_pkt(), 0));
+        assert_flight_fits(&first, init_len, limit, "first send");
+        let retx = pm
+            .tick(HANDSHAKE_RETRY_MS + 1)
+            .map(handshake_flight)
+            .unwrap_or_default();
+        assert_flight_fits(&retx, init_len, limit, "retransmit");
+    }
+}
+
+/// #533: the same boundary for a rekey Init, at each place one is sent:
+/// `trigger_rekey`, the schedule's first send, and its retransmit.
+#[test]
+fn rekey_init_is_split_only_above_the_egress_limit() {
+    let peer_pub = [2u8; 32];
+    let peer_hex: String = peer_pub.iter().map(|b| format!("{b:02x}")).collect();
+    const T: u64 = 5_000;
+    let mk = |limit: Option<usize>| {
+        let (mut pm, _, _) = pm_with_established_peer([1u8; 32], peer_pub, u64::MAX);
+        if let Some(limit) = limit {
+            pm.set_max_egress_len(limit);
+        }
+        pm
+    };
+    // `trigger_rekey`, then the in-flight round's retransmit.
+    let triggered = |limit| {
+        let mut pm = mk(limit);
+        pm.trigger_rekey(&peer_hex, T).expect("rekey");
+        let first = handshake_flight(&pm.drain_tick_egress());
+        let retx = pm
+            .tick(T + HANDSHAKE_RETRY_MS)
+            .map(handshake_flight)
+            .unwrap_or_default();
+        (first, retx)
+    };
+    // The schedule's own first send (a forced rekey).
+    let scheduled = |limit| {
+        let mut pm = mk(limit);
+        let PeerSessionState::Established(epochs) = &mut pm.peers[0].state else {
+            panic!("established");
+        };
+        epochs.force_rekey = true;
+        pm.tick(T).map(handshake_flight).unwrap_or_default()
+    };
+
+    let init_len = {
+        let (first, retx) = triggered(None);
+        assert_eq!(first.len(), 1);
+        assert_eq!(retx, first, "the retransmit resends the Init");
+        assert_eq!(scheduled(None).len(), 1);
+        first[0].len()
+    };
+    assert!(
+        init_len < 1400,
+        "the Init ({init_len} B) fits raw UDP whole"
+    );
+    for limit in [init_len - 1, init_len, init_len + 1] {
+        let (first, retx) = triggered(Some(limit));
+        assert_flight_fits(&first, init_len, limit, "trigger_rekey");
+        assert_flight_fits(&retx, init_len, limit, "rekey retransmit");
+        assert_flight_fits(&scheduled(Some(limit)), init_len, limit, "scheduled rekey");
+    }
+}
+
+/// #533: QUIC pins the session symbol size; `DataPlane`s built after the
+/// call get the size and keep it.
+#[test]
+fn pin_data_symbol_size_sets_and_pins_the_size() {
+    let (mut pm, _, _) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    assert!(!pm.data_symbol_pinned);
+    pm.pin_data_symbol_size(1120);
+    assert_eq!(pm.data_symbol_size, 1120);
+    assert!(pm.data_symbol_pinned);
+}
+
 #[test]
 fn pending_tun_is_capped_while_handshaking() {
     let kp_local = generate_keypair();
@@ -4898,11 +5153,26 @@ fn udp_of(out: DispatchOut<'_>) -> Vec<EgressDatagram> {
     }
 }
 
+/// How often [`idle_run`] rekeys its pair, from `a`'s side: inside the 8-10
+/// minutes a real idle epoch lasts, and at least 4 step intervals (at most
+/// 2 minutes each) long.
+const IDLE_RUN_REKEY_MS: u64 = 9 * 60_000;
+
 /// An established pair that has moved one data packet, then idles for
 /// `minutes`, ticked every simulated second with all egress delivered.
+///
+/// `a` rekeys every [`IDLE_RUN_REKEY_MS`] exactly, and the pair's own rekey
+/// interval is set past the run so that no other rekey happens. A natural
+/// schedule would be random per session (spread by the connection tag, and
+/// the initiator picked by key order), so two runs would start their epochs
+/// at different times. Every epoch opens with a burst of control datagrams
+/// (path MTU probes and their acks) and keepalives run on a per-epoch clock,
+/// so runs on different schedules do not send the same number of datagrams:
+/// one whose last rekey lands in the final seconds has its burst cut short.
+/// On one schedule, runs that differ only in ratcheting must match exactly.
 fn idle_run(ratchet: bool, minutes: u64) -> IdleRun {
     use std::collections::HashMap;
-    let (mut a, mut b, ep_a, ep_b, _, _) = established_pm_pair(crate::epoch::IDLE_REKEY_MS);
+    let (mut a, mut b, ep_a, ep_b, _, _) = established_pm_pair(4 * 60 * 60_000);
     if !ratchet {
         current_dp_mut(&mut a).set_ratchet_supported(false);
         current_dp_mut(&mut b).set_ratchet_supported(false);
@@ -4933,6 +5203,13 @@ fn idle_run(ratchet: bool, minutes: u64) -> IdleRun {
             wire.extend(back.into_iter().map(|e| (!from_a, e)));
         }
         legacy(&mut a, &mut b);
+        if t % IDLE_RUN_REKEY_MS == 0 {
+            match &mut a.peers[0].state {
+                PeerSessionState::Established(epochs) => epochs.trigger_rekey(),
+                _ => panic!("not established"),
+            }
+            a.wake_peer(0);
+        }
         if let Some(out) = a.tick(t) {
             wire.extend(out.iter().map(|d| (true, d.clone())));
         }
@@ -4950,10 +5227,10 @@ fn idle_run(ratchet: bool, minutes: u64) -> IdleRun {
                 datagrams += 1;
             }
         }
-        // Idle epochs are rekeyed 8 minutes apart at the soonest, a few
-        // handshake datagrams each: fail at once on a rekey storm rather than
+        // Epochs are rekeyed IDLE_RUN_REKEY_MS apart, a few handshake
+        // datagrams each: fail at once on a rekey storm rather than
         // simulating the rest of it.
-        let most = usize::try_from(8 * (t / (8 * 60_000) + 1)).unwrap_or(usize::MAX);
+        let most = usize::try_from(8 * (t / IDLE_RUN_REKEY_MS + 1)).unwrap_or(usize::MAX);
         assert!(
             handshakes <= most,
             "{handshakes} handshake datagrams by {t} ms"
@@ -5000,7 +5277,7 @@ fn assert_data_both_ways(run: &mut IdleRun, t: u64) {
 }
 
 /// R4: an idle pair steps its keys for 30 minutes without sending a datagram
-/// more than one that never ratchets. A full rekey every 8-10 idle minutes
+/// more than one that never ratchets. A full rekey every 9 idle minutes
 /// starts an epoch back at step 0, so what counts is key changes over all of
 /// them.
 #[test]
@@ -5022,16 +5299,11 @@ fn idle_pair_ratchets_for_30_minutes_without_extra_packets() {
     assert!(on.key_changes >= 12, "key changes {}", on.key_changes);
     assert!(on.max_step >= 4, "max step {}", on.max_step);
     assert_eq!(off.key_changes, 0);
-    // The two runs are separate sessions, with their own random epoch
-    // lengths, so they differ by the phase of the keepalive clock where an
-    // epoch begins (at most a datagram a side each); inside one epoch, below,
-    // the counts are exactly equal.
-    assert!(
-        on.datagrams.abs_diff(off.datagrams) <= 2 * on.epochs,
-        "{} datagrams against {}",
-        on.datagrams,
-        off.datagrams
-    );
+    // Both runs rekey at the same times (see `idle_run`), so ratcheting may
+    // not change a single count.
+    assert_eq!((on.epochs, off.epochs), (4, 4));
+    assert_eq!(on.handshakes, off.handshakes);
+    assert_eq!(on.datagrams, off.datagrams);
     assert_data_both_ways(&mut on, 31 * 60_000);
 }
 

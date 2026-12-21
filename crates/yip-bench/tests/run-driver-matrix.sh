@@ -69,6 +69,7 @@ PORT_B="4430"
 PID_DA=""
 PID_DB=""
 BENCH_FAILED=false
+STARTUP_FAILURES=()
 
 # ── cleanup ───────────────────────────────────────────────────────────────────
 cleanup_driver_matrix() {
@@ -497,8 +498,13 @@ echo "=========================================================="
 for DRIVER in $DRIVERS; do
     for SHARDS in $SHARD_COUNTS; do
         if ! start_yip_driver "$DRIVER" "$SHARDS"; then
-            echo "[skip] driver=${DRIVER} shards=${SHARDS} failed to start"
+            # A configured driver that does not start is a failure, not a
+            # skip: reporting it as "[skip]" hid #529 (driver=xdp never
+            # carried a packet). The run exits 1 at the end.
+            echo "[FAIL] driver=${DRIVER} shards=${SHARDS} failed to start" >&2
             BENCH_FAILED=true
+            STARTUP_FAILURES+=("driver=${DRIVER} shards=${SHARDS}")
+            stop_yip_driver
             continue
         fi
 
@@ -647,6 +653,9 @@ EOF
     echo "[telemetry] export complete"
 fi
 
+if [ "${#STARTUP_FAILURES[@]}" -gt 0 ]; then
+    echo "[fail] configured drivers that failed to start: ${STARTUP_FAILURES[*]}" >&2
+fi
 if [ "$BENCH_FAILED" = true ]; then
     echo "[fail] driver matrix benchmark failed: throughput violation, failed measurement or driver startup failure" >&2
     exit 1
