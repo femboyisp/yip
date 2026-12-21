@@ -265,7 +265,9 @@ clean_netns() {
 verify_isolation() {
     local name="$1"
     local ns_list
-    ns_list="$(ip netns list 2>/dev/null | awk '{print $1}')"
+    # Never ends the caller under `set -euo pipefail`: a leak is recorded in
+    # ISOLATION_FAILED and the run goes on.
+    ns_list="$(ip netns list 2>/dev/null | awk '{print $1}')" || ns_list=""
     local leaked_ns=()
     local leaked_pids=()
 
