@@ -1,0 +1,258 @@
+//! The control server on its named pipe (#408), end to end: a real pipe,
+//! real clients, real tokens. Windows only.
+//!
+//! The CI runner is an elevated administrator, so the default client is an
+//! admin. A non-admin is had two ways: this process's token with
+//! Administrators disabled, and (ignored by default, as it creates a local
+//! account; CI runs it) a fresh local user logged on interactively.
+#![cfg(windows)]
+
+use std::io::{BufRead, BufReader, Write};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::Value;
+use yip_windows::test_support::{
+    is_interactive, token_without_administrators, with_token, TempLocalUser,
+};
+use yipd::config::ControlRolesSpec;
+use yipd::control::{ControlHandle, SocketAccess};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn pipe_name() -> String {
+    format!(
+        r"\\.\pipe\yipd-test-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// A control server with the default roles and the `yip` control group,
+/// answering what reaches its event loop as a Windows yipd does.
+struct Server {
+    name: String,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Server {
+    fn start() -> Self {
+        let name = pipe_name();
+        let access = SocketAccess {
+            group: Some("yip".into()),
+            mode: None,
+        };
+        let handle =
+            ControlHandle::bind_with_roles(&name, &access, &ControlRolesSpec::default()).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || {
+            handle.serve_without_dataplane(&|| flag.load(Ordering::Relaxed));
+        });
+        Self {
+            name,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// A client: the pipe opened as a file, as `client_query` and yip-client do.
+struct Client {
+    writer: std::fs::File,
+    reader: BufReader<std::fs::File>,
+}
+
+impl Client {
+    fn open(name: &str) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(name)?;
+        Ok(Self {
+            writer: file.try_clone()?,
+            reader: BufReader::new(file),
+        })
+    }
+
+    fn send_raw(&mut self, bytes: &str) {
+        self.writer.write_all(bytes.as_bytes()).unwrap();
+        self.writer.flush().unwrap();
+    }
+
+    fn read(&mut self) -> Value {
+        let mut line = String::new();
+        self.reader.read_line(&mut line).unwrap();
+        serde_json::from_str(line.trim()).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+    }
+
+    fn ask(&mut self, req: &str) -> Value {
+        self.send_raw(&format!("{req}\n"));
+        self.read()
+    }
+
+    fn hello(&mut self) -> Value {
+        self.ask(r#"{"cmd":"hello","min_version":1,"max_version":1}"#)
+    }
+}
+
+fn code(v: &Value) -> &str {
+    v["code"].as_str().unwrap_or("")
+}
+
+/// A read command passes the role check and reaches the event loop, which
+/// says there is no data plane.
+fn assert_reaches_event_loop(v: &Value) {
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(code(v), "failed", "{v}");
+    assert!(
+        v["error"].as_str().unwrap_or("").contains("data plane"),
+        "{v}"
+    );
+}
+
+fn assert_forbidden(v: &Value) {
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(code(v), "forbidden", "{v}");
+}
+
+/// What a non-administrator must see: the handshake, read commands, and
+/// no admin command.
+fn check_non_admin(client: &mut Client) {
+    let hello = client.hello();
+    assert_eq!(hello["ok"], true, "{hello}");
+    assert_eq!(hello["protocol_version"], 1, "{hello}");
+    assert_reaches_event_loop(&client.ask(r#"{"cmd":"status"}"#));
+    assert_forbidden(&client.ask(r#"{"cmd":"cert_renew"}"#));
+    assert_forbidden(&client.ask(r#"{"cmd":"remove_peer","public_key":"x"}"#));
+}
+
+#[test]
+fn admin_handshake_and_commands() {
+    let server = Server::start();
+    let mut c = Client::open(&server.name).unwrap();
+    let hello = c.hello();
+    assert_eq!(hello["ok"], true, "{hello}");
+    assert_eq!(hello["protocol_version"], 1);
+    assert_eq!(hello["supported"]["min_version"], 1, "{hello}");
+    // An admin passes the role check for admin commands.
+    assert_reaches_event_loop(&c.ask(r#"{"cmd":"cert_renew"}"#));
+    assert_reaches_event_loop(&c.ask(r#"{"cmd":"status"}"#));
+    // Same framing errors as the Unix socket.
+    assert_eq!(code(&c.ask("not json")), "invalid_request");
+    assert_eq!(code(&c.ask(r#"{"cmd":"no_such"}"#)), "unknown_command");
+    // From version 1, `reload` takes no path, even from an admin.
+    assert_eq!(
+        code(&c.ask(r#"{"cmd":"reload","path":"C:\\x"}"#)),
+        "field_not_allowed"
+    );
+}
+
+#[test]
+fn unversioned_client_query_works() {
+    let server = Server::start();
+    let resp = yipd::control::client_query(
+        std::path::Path::new(&server.name),
+        yipd::control::ControlCmd::Status,
+    )
+    .unwrap();
+    let v = serde_json::to_value(&resp).unwrap();
+    assert_reaches_event_loop(&v);
+}
+
+#[test]
+fn a_second_first_instance_is_refused() {
+    let server = Server::start();
+    let err = ControlHandle::bind_with_roles(
+        &server.name,
+        &SocketAccess {
+            group: None,
+            mode: None,
+        },
+        &ControlRolesSpec::default(),
+    )
+    .err()
+    .expect("the name is taken");
+    assert!(err.to_string().contains("another yipd"), "{err}");
+    // The first server still serves.
+    assert_eq!(Client::open(&server.name).unwrap().hello()["ok"], true);
+}
+
+#[test]
+fn a_spare_instance_is_always_listening() {
+    let server = Server::start();
+    // Many clients at once, none told the pipe is busy.
+    let mut clients: Vec<Client> = (0..8)
+        .map(|_| Client::open(&server.name).unwrap())
+        .collect();
+    for c in &mut clients {
+        assert_eq!(c.hello()["ok"], true);
+    }
+}
+
+#[test]
+fn a_request_split_across_read_timeouts_is_kept() {
+    let server = Server::start();
+    let mut c = Client::open(&server.name).unwrap();
+    assert_eq!(c.hello()["ok"], true);
+    // A subscription makes the server's reads time out every 100 ms.
+    let ack = c.ask(r#"{"cmd":"subscribe","interval_ms":100}"#);
+    assert_eq!(ack["ok"], true, "{ack}");
+    c.send_raw(r#"{"cmd":"st"#);
+    std::thread::sleep(Duration::from_millis(450));
+    // No telemetry frames on Windows, so the next line is the answer.
+    c.send_raw("atus\"}\n");
+    assert_reaches_event_loop(&c.read());
+}
+
+#[test]
+fn remote_names_do_not_reach_the_pipe() {
+    let server = Server::start();
+    // Through the SMB redirector, which PIPE_REJECT_REMOTE_CLIENTS refuses
+    // (or, with the Server service stopped, which cannot connect at all).
+    let remote = server.name.replacen(r"\\.\", r"\\localhost\", 1);
+    let got = Client::open(&remote).map(|mut c| c.hello());
+    assert!(got.is_err(), "a remote client got through: {got:?}");
+    eprintln!("remote open: {:?}", got.err());
+    assert_eq!(Client::open(&server.name).unwrap().hello()["ok"], true);
+}
+
+#[test]
+fn administrators_disabled_is_not_admin() {
+    let server = Server::start();
+    let token = token_without_administrators().unwrap();
+    let interactive = is_interactive(&token).unwrap();
+    let opened = with_token(&token, || Client::open(&server.name));
+    if interactive {
+        // The interactive user: read, not admin.
+        check_non_admin(&mut opened.unwrap());
+    } else {
+        // Not interactive, not an administrator: the DACL keeps it out.
+        let err = opened.err().expect("refused by the DACL");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+    }
+}
+
+#[test]
+#[ignore = "creates a local user account; run on CI with --ignored"]
+fn an_interactive_local_user_gets_the_control_groups_role() {
+    let server = Server::start();
+    let user = TempLocalUser::create().unwrap();
+    let token = user.logon_interactive().unwrap();
+    assert!(is_interactive(&token).unwrap());
+    let mut client = with_token(&token, || Client::open(&server.name)).unwrap();
+    check_non_admin(&mut client);
+    let ack = client.ask(r#"{"cmd":"subscribe","interval_ms":100}"#);
+    assert_eq!(ack["ok"], true, "{ack}");
+}

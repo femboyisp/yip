@@ -14,6 +14,10 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 
 use crate::mode::TunnelMode;
+
+/// Most endpoints a node advertises for itself when it listens on a
+/// wildcard (here so the config builds where membership does not).
+pub const MAX_OWN_ENDPOINTS: usize = 8;
 use yip_membership::{Cert, RootSet};
 
 /// The plausible default listen port (looks like HTTPS to DPI port-matching)
@@ -1261,13 +1265,10 @@ impl Config {
                             advertise.push(ep);
                         }
                     }
-                    if advertise.len() > crate::membership::MAX_OWN_ENDPOINTS {
+                    if advertise.len() > MAX_OWN_ENDPOINTS {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            format!(
-                                "at most {} advertise endpoints",
-                                crate::membership::MAX_OWN_ENDPOINTS
-                            ),
+                            format!("at most {} advertise endpoints", MAX_OWN_ENDPOINTS),
                         ));
                     }
                 }
@@ -4552,6 +4553,7 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_renewal_saves_to_the_flags_path_not_the_configs() {
         let dir = cert_dir("save");
         let from_config = write_cert_file(&dir, "etc.cert", 1000);
@@ -4566,6 +4568,7 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
     }
 
     #[test]
+    #[cfg(unix)]
     fn config_and_cli_control_debug_redact_secrets() {
         let mut cfg = Config::parse(BASE_CFG).unwrap();
         cfg.local_private = [0x99; 32];

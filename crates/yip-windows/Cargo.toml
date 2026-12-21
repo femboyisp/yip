@@ -1,0 +1,40 @@
+[package]
+name = "yip-windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+description = "Windows system bindings for yip: the control named pipe (security descriptor, client identity) and Wintun devices"
+
+[features]
+# Helpers for tests that need other Windows identities: a temporary local
+# user, a restricted token, impersonation. Never enabled in a release build.
+test-support = ["dep:getrandom"]
+
+[target.'cfg(windows)'.dependencies]
+wintun = "0.5.1"
+getrandom = { version = "0.4", optional = true }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[package.metadata.docs.rs]
+all-features = true
+targets = ["x86_64-pc-windows-msvc"]
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

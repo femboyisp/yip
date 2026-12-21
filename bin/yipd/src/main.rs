@@ -5,7 +5,7 @@
 //! and loads a static 2-peer config from a key=value file.
 
 use yipd::config::Config;
-use yipd::{addr, config, control, tunnel};
+use yipd::{addr, config, control};
 
 fn banner() -> String {
     format!("yipd {}", env!("CARGO_PKG_VERSION"))
@@ -1099,7 +1099,15 @@ fn client_subcommand(
     match subcmd {
         "status" => control::show_status(&mut ask, json, out).map_err(cli_io),
         "peers" => control::show_peers(&mut ask, json, out).map_err(cli_io),
+        #[cfg(unix)]
         "top" => control::top(&mut ask, interval_ms, out, pause).map_err(cli_io),
+        #[cfg(windows)]
+        "top" => {
+            let _ = (interval_ms, pause);
+            Err(yipd::windows::unsupported(
+                "`top` (yipd serves no telemetry there yet)",
+            ))
+        }
         "ping" => {
             let target = positional.first().map(|s| s.as_str()).unwrap_or("");
             control::ping(&mut ask, target, ping_count, ping_timeout, json, out, err)
@@ -1765,6 +1773,11 @@ fn run() -> std::io::Result<()> {
         Some("config") => run_client_subcommand("config", args),
         Some("--version") | Some("-V") => print_version(&mut out),
         Some("--help") | Some("-h") => write_daemon_usage(&mut out),
+        #[cfg(windows)]
+        Some("--control") => Err(yipd::windows::unsupported(
+            "--control (enrolling with a controller)",
+        )),
+        #[cfg(unix)]
         Some("--control") => {
             let url = args.next().ok_or_else(|| {
                 std::io::Error::new(
@@ -1775,7 +1788,7 @@ fn run() -> std::io::Result<()> {
             let cli = yipd::ctrl_state::parse_cli_control(url, &mut args)?;
             let config =
                 yipd::ctrl_state::cli_config(&cli, &yipd::ctrl_client::enroll_with_controller)?;
-            tunnel::run(config)
+            yipd::tunnel::run(config)
         }
         Some("--genkey") => genkey(&mut out),
         Some(name @ "--addr") => print_addr(name, args.next(), &mut out),
@@ -1827,13 +1840,19 @@ fn run() -> std::io::Result<()> {
             if let Some(mode) = overrides.xdp_mode {
                 config.xdp_mode = Some(mode);
             }
-            yipd::ctrl_state::prepare(
-                &mut config,
-                None,
-                false,
-                &yipd::ctrl_client::enroll_with_controller,
-            )?;
-            tunnel::run(config)
+            #[cfg(windows)]
+            let result = yipd::windows::start(config);
+            #[cfg(unix)]
+            let result = {
+                yipd::ctrl_state::prepare(
+                    &mut config,
+                    None,
+                    false,
+                    &yipd::ctrl_client::enroll_with_controller,
+                )?;
+                yipd::tunnel::run(config)
+            };
+            result
         }
         None => {
             let _ = write_daemon_usage(&mut out);
@@ -2002,6 +2021,7 @@ mod tests {
 
     /// The CLI waits a little longer than the daemon lets a renewal run.
     #[test]
+    #[cfg(unix)]
     fn cert_renew_outwaits_the_daemons_limit() {
         let margin = CLI_RENEW_WAIT
             .checked_sub(yipd::peer_manager::RENEWAL_TIMEOUT)

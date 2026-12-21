@@ -22,11 +22,9 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-yip-io = { workspace = true }
 yip-wire = { workspace = true }
 yip-crypto = { workspace = true }
 yip-transport = { workspace = true }
-yip-device = { workspace = true }
 yip-rendezvous = { workspace = true }
 yip-membership = { workspace = true }
 yip-obf = { workspace = true }
@@ -37,7 +35,6 @@ quinn-proto = { version = "0.11.16", default-features = false, features = ["rust
 rustls = { version = "0.23.41", default-features = false, features = ["ring", "std", "tls12"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "crypto"] }
 bytes = { version = "1", default-features = false }
-boring = "5"
 tokio = { version = "1", features = ["rt", "net", "time", "io-util", "sync", "macros"] }
 yip-utls = { workspace = true }
 yip-proto = { workspace = true }
@@ -50,12 +47,23 @@ rustc-hash = "2"
 zeroize = { version = "1.8", features = ["serde"] }
 ring = "0.17"
 
+[target.'cfg(unix)'.dependencies]
+yip-io = { workspace = true }
+yip-device = { workspace = true }
+boring = "5"
+
+[target.'cfg(windows)'.dependencies]
+yip-windows = { workspace = true }
+
 [dev-dependencies]
 siphasher = "1.0.3"
 ed25519-dalek = { version = "3", default-features = false }
 yip-ctrl = { path = "../yip-ctrl" }
 yip-verify = { workspace = true }
 yip-crypto = { workspace = true, features = ["testutil"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+yip-windows = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

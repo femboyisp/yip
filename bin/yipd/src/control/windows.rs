@@ -1,0 +1,196 @@
+//! The control server on a named pipe, for a Windows yipd (#408).
+//!
+//! The same versioned protocol and framing as the Unix socket: each
+//! connection is served by [`super::handle_client`], which only needs a
+//! [`super::ControlStream`]. What differs is the transport
+//! ([`yip_windows::pipe`]: explicit DACL, first-instance creation, remote
+//! clients rejected) and who holds which role ([`super::pipe_roles`]).
+//!
+//! Without a data plane yet there is no event loop to run commands on, so
+//! [`ControlHandle::serve_without_dataplane`] answers every command that
+//! reaches it with an error saying so. `hello`, `subscribe`, `unsubscribe`
+//! and role checks happen before that, on the connection's own thread.
+
+use std::path::Path;
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use yip_windows::pipe::{ClientIdentity, PipeListener, PipeStream};
+
+use super::pipe_roles::{slot_key, PipePeer, PipeRoles};
+use super::{
+    busy_response, command_name, handle_client, no_role_response, send_response, ClientSlot,
+    ControlHandle, ControlRequest, ControlResponse, ControlStream, ErrorCode, MetricsSlot,
+    SocketAccess, CLIENT_TIMEOUT,
+};
+use crate::config::ControlRolesSpec;
+
+pub use yip_windows::pipe::DEFAULT_CONTROL_PIPE;
+
+/// No telemetry on Windows yet: there are no metrics without the data
+/// plane, so a subscription is acknowledged and sends no frames.
+#[derive(Default)]
+pub struct TelemetrySource;
+
+impl TelemetrySource {
+    pub(super) fn parts(&self, _now: std::time::Instant) -> Option<(Arc<str>, u64, Arc<str>)> {
+        None
+    }
+}
+
+impl ControlStream for PipeStream {
+    fn set_read_timeout(&self, t: Option<Duration>) -> std::io::Result<()> {
+        PipeStream::set_read_timeout(self, t)
+    }
+    fn set_write_timeout(&self, t: Option<Duration>) -> std::io::Result<()> {
+        PipeStream::set_write_timeout(self, t)
+    }
+    fn try_clone(&self) -> std::io::Result<Self> {
+        PipeStream::try_clone(self)
+    }
+}
+
+impl From<&ClientIdentity> for PipePeer {
+    fn from(id: &ClientIdentity) -> Self {
+        Self {
+            system: id.system,
+            admin: id.admin,
+            interactive: id.interactive,
+        }
+    }
+}
+
+impl ControlHandle {
+    /// Listen on pipe `name` with the control group from the environment
+    /// (`YIP_CONTROL_SOCKET_GROUP`, default `yip`) and the roles in `roles`.
+    pub fn bind_configured(
+        name: impl AsRef<Path>,
+        roles: &ControlRolesSpec,
+    ) -> std::io::Result<Self> {
+        Self::bind_with_roles(name, &SocketAccess::from_env(), roles)
+    }
+
+    /// Create the pipe `name` (`\\.\pipe\...`) and start accepting clients.
+    /// Fails if another process already holds the name.
+    pub fn bind_with_roles(
+        name: impl AsRef<Path>,
+        access: &SocketAccess,
+        roles: &ControlRolesSpec,
+    ) -> std::io::Result<Self> {
+        let path = name.as_ref().to_path_buf();
+        let name = path
+            .to_str()
+            .filter(|n| n.starts_with(r"\\.\pipe\"))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        r"control pipe {} is not a local pipe name (\\.\pipe\...)",
+                        path.display()
+                    ),
+                )
+            })?;
+        let listener = PipeListener::bind(name).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("cannot create control pipe {name} (is another yipd running?): {e}"),
+            )
+        })?;
+        let (resolved, warnings) = PipeRoles::resolve_reporting(roles, access);
+        for warning in warnings {
+            eprintln!("yipd: control: {warning}");
+        }
+        let roles = Arc::new(resolved);
+        let listener_roles = roles.clone();
+        let (tx, rx) = channel();
+        let metrics = MetricsSlot::default();
+        let listener_metrics = metrics.clone();
+        let worker = thread::Builder::new()
+            .name("yipd-control".into())
+            .spawn(move || run_pipe_listener(listener, tx, listener_roles, listener_metrics))?;
+        Ok(Self {
+            rx,
+            _worker: worker,
+            socket_path: path,
+            metrics,
+            roles,
+            access: access.clone(),
+        })
+    }
+
+    /// Answer every command that needs the event loop until `stop` says
+    /// so: there is no data plane on Windows yet.
+    pub fn serve_without_dataplane(&self, stop: &dyn Fn() -> bool) {
+        while !stop() {
+            match self.rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(req) => {
+                    let _ = req.responder.send(no_dataplane(&req.cmd));
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+}
+
+/// The answer to a command that needs the data plane.
+pub(super) fn no_dataplane(cmd: &super::ControlCmd) -> ControlResponse {
+    ControlResponse::err_with(
+        ErrorCode::Failed,
+        format!(
+            "`{}` needs the data plane, which yipd does not run on Windows yet",
+            command_name(cmd)
+        ),
+    )
+}
+
+fn run_pipe_listener(
+    mut listener: PipeListener,
+    req_tx: Sender<ControlRequest>,
+    roles: Arc<PipeRoles>,
+    metrics: MetricsSlot,
+) {
+    loop {
+        let stream = match listener.accept() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("yipd: control: pipe accept failed, no more clients: {e}");
+                break;
+            }
+        };
+        let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
+        let identity = stream.client_identity();
+        let grant = identity
+            .as_ref()
+            .ok()
+            .and_then(|id| roles.grant(PipePeer::from(id)));
+        let Some(grant) = grant else {
+            match &identity {
+                Ok(id) => eprintln!(
+                    "yipd: control: refused pid {} ({}): no control role",
+                    id.pid, id.user_sid
+                ),
+                Err(e) => {
+                    eprintln!("yipd: control: refused a client whose token cannot be read: {e}")
+                }
+            }
+            let mut writer = stream;
+            let _ = send_response(&mut writer, &no_role_response());
+            continue;
+        };
+        let key = identity.as_ref().map_or(0, |id| slot_key(&id.user_sid));
+        let Some(slot) = ClientSlot::take(key, grant) else {
+            let mut writer = stream;
+            let _ = send_response(&mut writer, &busy_response());
+            continue;
+        };
+        let tx = req_tx.clone();
+        let metrics = metrics.clone();
+        thread::spawn(move || {
+            let _slot = slot;
+            handle_client(stream, tx, grant, metrics);
+        });
+    }
+}

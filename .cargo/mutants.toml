@@ -397,6 +397,19 @@ exclude_re = [
     "bin/yipd/src/control\\.rs:.*replace run_cli_top -> Result<\\(\\), CliError> with ",
     # 54. Zeroizing Drop on Config (#484, same as #42/#43/#44: erases freed memory).
     "bin/yipd/src/config\\.rs:.*replace <impl Drop for Config>::drop with \\(\\)",
+    # 55. Windows-only code (#408): compiled out on this Linux runner, so no
+    #     test here can reach it, and every mutant would read as missed. It
+    #     is exercised by the `windows` job in ci.yml (a real pipe, real
+    #     tokens). The role mapping it relies on (control/pipe_roles.rs) and
+    #     the pipe's SDDL (yip-windows/src/sddl.rs) are platform-neutral and
+    #     stay mutated here.
+    "crates/yip-windows/src/(pipe|sid|device|test_support)\\.rs:",
+    "bin/yipd/src/(windows|control/windows)\\.rs:",
+    #     And the Unix side of the stream trait the two transports share:
+    #     `set_write_timeout` only matters against a client that stops
+    #     reading for CLIENT_TIMEOUT (5 s); before #408 it was a direct
+    #     `let _ = stream.set_write_timeout(..)`, which no mutant touched.
+    "bin/yipd/src/control\\.rs:.*replace <impl ControlStream for UnixStream>::set_write_timeout",
 ]
 
 skip_calls = ["reserve"]
