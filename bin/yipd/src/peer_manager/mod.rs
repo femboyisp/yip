@@ -369,6 +369,10 @@ struct Peer {
     /// Whether this peer is statically configured in `peers_cfg` (config file),
     /// or was dynamically admitted via discovery/membership.
     is_static: bool,
+    /// Whether this peer's endpoint was given by configuration (the config
+    /// file, `yipctl add-peer`, the controller), not taken from the mesh
+    /// directory: the directory never moves it (#527).
+    configured_endpoint: bool,
     /// This peer's self-certifying rendezvous node id (`node_id(pubkey)`),
     /// used to `lookup`/`relay` for it and to demux `RdvEvent`s back to it.
     node: NodeId,
@@ -589,6 +593,20 @@ pub struct PeerManager {
     /// Every endpoint a discovered member advertised, in dial order (#515).
     /// A handshake that gets no reply moves to the next one on each retry.
     dial_candidates: HashMap<[u8; 32], Vec<SocketAddr>>,
+    /// Our own public address as authenticated peers report it in their
+    /// handshake responses (#527); shard 0 publishes what they agree on.
+    reflexive: crate::reflexive::ReflexiveTracker,
+    /// When `tick_gossip` last swept `reflexive` for expired reports.
+    reflexive_swept_ms: u64,
+    /// When `tick_gossip` last dialled a root to learn our address.
+    learn_dial_ms: Option<u64>,
+    /// Whether to learn our public address from peers' reports
+    /// (`learn_address=`, #527).
+    learn_address: bool,
+    /// Each discovered member's endpoints as last taken from its directory
+    /// record, in dial order: `refresh_member_endpoints` re-dials only when
+    /// the record changes.
+    dir_endpoints: HashMap<[u8; 32], Vec<SocketAddr>>,
     /// Roaming-trial budget window for obfuscated ingress from unknown
     /// sources (see `obf::ROAM_TRIAL_KEYS_PER_SEC`).
     roam_window_start_ms: u64,
@@ -865,6 +883,7 @@ impl PeerManager {
                 last_accepted_init_ts: None,
                 admitted_cert_not_after: None,
                 is_static: true,
+                configured_endpoint: p.endpoint.is_some(),
                 node,
                 path,
                 path_kind: None,
@@ -917,6 +936,11 @@ impl PeerManager {
             last_tick_ms: 0,
             has_membership: membership.is_some(),
             dial_candidates: HashMap::new(),
+            reflexive: crate::reflexive::ReflexiveTracker::new(),
+            reflexive_swept_ms: 0,
+            learn_dial_ms: None,
+            learn_address: true,
+            dir_endpoints: HashMap::new(),
             relays: RelaySet::new(
                 rendezvous
                     .map(|r| vec![(r.server_addr().to_string(), r)])
@@ -1090,6 +1114,9 @@ impl PeerManager {
         if endpoints.len() > 1 {
             self.dial_candidates.insert(pubkey, endpoints.clone());
         }
+        if !endpoints.is_empty() {
+            self.dir_endpoints.insert(pubkey, endpoints.clone());
+        }
         let idx = self.peers.len();
         let addr = node_addr(&pubkey);
         let node = node_id(&pubkey);
@@ -1121,6 +1148,7 @@ impl PeerManager {
             last_accepted_init_ts: None,
             admitted_cert_not_after: None,
             is_static: false,
+            configured_endpoint: false,
             node,
             path,
             path_kind: None,
@@ -1431,6 +1459,14 @@ impl PeerManager {
     /// keeps the existing `PeerManager::new` call sites untouched.
     pub fn set_cover_traffic_ms(&mut self, cover_traffic_ms: Option<u64>) {
         self.cover_traffic_ms = cover_traffic_ms;
+    }
+
+    /// Whether to learn this node's public address from what its peers
+    /// report in their handshake responses (`learn_address=`, #527; on by
+    /// default). Off: reports are not counted and no root is dialled to
+    /// collect one. Peers still receive our reports of their address.
+    pub fn set_learn_address(&mut self, learn: bool) {
+        self.learn_address = learn;
     }
 
     /// The post-quantum KEM used for peers without their own `kem`.
@@ -2891,8 +2927,8 @@ impl PeerManager {
             ctrl_send_nonce: 0,
             ctrl_replay: yip_crypto::ReplayWindow::new(),
         };
-        self.route_table_v4
-            .set_cert_routes(msg.peer_pk, msg.cert_routes_v4.clone());
+        let routes = self.owned_v4_routes(&msg.peer_pk, msg.cert_routes_v4.clone());
+        self.route_table_v4.set_cert_routes(msg.peer_pk, routes);
         self.install_epoch(
             &msg.peer_pk,
             established,
@@ -3246,6 +3282,7 @@ impl PeerManager {
             last_accepted_init_ts: None,
             admitted_cert_not_after: None,
             is_static: false,
+            configured_endpoint: cfg.endpoint.is_some(),
             node,
             path,
             path_kind: None,
@@ -3275,6 +3312,7 @@ impl PeerManager {
     /// and cleaning up internal index mappings without invalidating remaining peer indices.
     pub fn remove_peer(&mut self, pubkey: &[u8; 32]) -> Result<(), &'static str> {
         self.dial_candidates.remove(pubkey);
+        self.dir_endpoints.remove(pubkey);
         let node = node_id(pubkey);
         let Some(&idx) = self.by_node.get(&node) else {
             return Err("peer not found");
@@ -3282,7 +3320,7 @@ impl PeerManager {
 
         // 1. Tear down live session if established (removes conn_tags from by_tag).
         // The peer is removed below, so its path state's clock is moot.
-        self.drop_session(idx, 0);
+        self.revoke_session(idx, 0);
 
         // 2. Remove mappings for the target peer.
         let addr = node_addr(pubkey);
@@ -3433,6 +3471,8 @@ impl PeerManager {
                 .position(|p| p.pubkey == new_peer.public_key)
             {
                 preserved_peers += 1;
+                // Now in the config file: its endpoint (if any) is configured.
+                self.peers[idx].configured_endpoint = new_peer.endpoint.is_some();
                 let mut changed = false;
                 if self.peers[idx].endpoint != new_peer.endpoint {
                     self.set_endpoint(idx, new_peer.endpoint);
@@ -3520,6 +3560,7 @@ impl PeerManager {
         // 4. Update dynamic parameters: DAITA
         self.set_traffic_defense(new_config.traffic_defense.clone());
         self.set_cover_traffic_ms(new_config.cover_traffic_ms);
+        self.set_learn_address(new_config.learn_address);
 
         // 5. Update MTU and static allowed_ips tables if configured
         if let Some(mtu) = new_config.mtu {
@@ -4498,6 +4539,7 @@ impl PeerManager {
             // Shard 0 owns all control plane negotiations.
             return;
         }
+        self.refresh_member_endpoints(idx);
         // With no rendezvous configured, behave exactly as 2a: probe the
         // configured endpoint if there is one (else the peer is unreachable and
         // the packet stays buffered). With a rendezvous configured, ask the
@@ -5240,7 +5282,7 @@ impl PeerManager {
                 .map(|(i, _)| i)
                 .collect();
             for i in stale {
-                self.drop_session(i, now_ms);
+                self.revoke_session(i, now_ms);
             }
         }
 
@@ -5510,3 +5552,6 @@ mod ctrl_tests;
 
 #[cfg(test)]
 mod relay_move_tests;
+
+#[cfg(test)]
+mod reflexive_tests;
