@@ -5,7 +5,6 @@
 
 use std::io;
 use std::net::UdpSocket;
-use std::os::fd::AsRawFd;
 
 /// Offset of the 64-bit big-endian packet counter in a data datagram: after the
 /// type byte and the masked frame header.
@@ -14,7 +13,10 @@ pub const COUNTER_OFFSET: usize = 1 + 15;
 /// Have datagrams of type `steered` sent to the group that `sock` belongs to go
 /// to the socket numbered (in binding order) by their counter modulo `count`,
 /// and all others to the one the kernel would choose.
+#[cfg(target_os = "linux")]
 pub fn steer_by_counter(sock: &UdpSocket, steered: u8, count: u32) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
     use libc::{
         BPF_A, BPF_ABS, BPF_ALU, BPF_B, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_MOD, BPF_RET, BPF_W,
     };
@@ -60,7 +62,20 @@ pub fn steer_by_counter(sock: &UdpSocket, steered: u8, count: u32) -> io::Result
     Ok(())
 }
 
-#[cfg(test)]
+/// Steering takes `SO_ATTACH_REUSEPORT_CBPF`, which only Linux has: elsewhere
+/// the kernel keeps choosing.
+#[cfg(not(target_os = "linux"))]
+pub fn steer_by_counter(_sock: &UdpSocket, _steered: u8, count: u32) -> io::Result<()> {
+    if count == 0 {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "SO_REUSEPORT steering is only supported on Linux",
+    ))
+}
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::time::Duration;

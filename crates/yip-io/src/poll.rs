@@ -458,9 +458,8 @@ pub(crate) fn tun_read_once(
     ack: &mut crate::ack_coalesce::AckCompressor,
     mut emit: impl FnMut(&[u8]) -> bool,
 ) -> io::Result<TunRead> {
-    // SAFETY: `buf` is a valid caller-owned buffer; `tun_fd` is a valid
-    // non-blocking TUN fd. TUN is not a socket, so we `read` rather than `recv`.
-    let n = unsafe { libc::read(tun_fd, buf.as_mut_ptr().cast(), buf.len()) };
+    // TUN is not a socket, so we `read` rather than `recv`.
+    let n = crate::tun_fd::read(tun_fd, buf);
     if n < 0 {
         let e = io::Error::last_os_error();
         if e.kind() == io::ErrorKind::WouldBlock {
@@ -565,7 +564,7 @@ pub struct GsoScratch {
 impl GsoScratch {
     pub fn new() -> Self {
         Self {
-            enabled: true,
+            enabled: crate::udp_segment_opt().is_ok(),
             runs: Vec::with_capacity(MAX_DATAGRAM_BATCH),
             payload: Vec::new(),
             plain_indices: Vec::with_capacity(MAX_DATAGRAM_BATCH),
@@ -696,12 +695,10 @@ fn send_to_tun(tun_fd: RawFd, buf: &[u8]) {
     if buf.is_empty() {
         return;
     }
-    // SAFETY: `buf` is a valid slice and `tun_fd` is a valid TUN fd.
-    // `write` writes at most `buf.len()` bytes from `buf`; partial writes
-    // are unusual on TUN devices (atomic for MTU-sized frames) but we do
-    // not retry them here — a dropped inner frame is less harmful than a
-    // busy-loop.
-    let rc = unsafe { libc::write(tun_fd, buf.as_ptr().cast(), buf.len()) };
+    // Partial writes are unusual on TUN devices (atomic for MTU-sized
+    // frames) but we do not retry them here — a dropped inner frame is less
+    // harmful than a busy-loop.
+    let rc = crate::tun_fd::write(tun_fd, buf);
     if rc < 0 {
         eprintln!("poll: tun write error: {}", io::Error::last_os_error());
     }
@@ -755,7 +752,7 @@ pub fn send_mmsg(
         libc::sendmmsg(
             udp_fd,
             arena.msgs.as_mut_ptr(),
-            u32::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits u32"),
+            crate::MmsgLen::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits vlen"),
             libc::MSG_NOSIGNAL as crate::MsgFlags,
         )
     };
@@ -815,7 +812,7 @@ pub fn send_mmsg_indexed(
         libc::sendmmsg(
             udp_fd,
             arena.msgs.as_mut_ptr(),
-            u32::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits u32"),
+            crate::MmsgLen::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits vlen"),
             libc::MSG_NOSIGNAL as crate::MsgFlags,
         )
     };
@@ -866,6 +863,10 @@ fn send_gso_payload(
     segment_size: u16,
     dst: SocketAddr,
 ) -> io::Result<GsoSend> {
+    let (level, kind) = match crate::udp_segment_opt() {
+        Ok(opt) => opt,
+        Err(e) => return GsoSend::from_error(e),
+    };
     let (mut storage, addr_len) = std_to_sockaddr(dst);
     let mut iov = libc::iovec {
         // SAFETY: cast a shared slice to *mut for the iovec ABI; sendmsg only
@@ -897,8 +898,8 @@ fn send_gso_payload(
         if cmsg.is_null() {
             return Err(io::Error::other("missing first cmsg header"));
         }
-        (*cmsg).cmsg_level = libc::SOL_UDP;
-        (*cmsg).cmsg_type = libc::UDP_SEGMENT;
+        (*cmsg).cmsg_level = level;
+        (*cmsg).cmsg_type = kind;
         (*cmsg).cmsg_len = usize::try_from(libc::CMSG_LEN(GSO_CONTROL_PAYLOAD_LEN))
             .expect("cmsg len fits usize") as crate::CmsgLen;
         let seg_ptr = libc::CMSG_DATA(cmsg).cast::<u16>();
@@ -950,6 +951,10 @@ fn send_gso_indexed(
         return Ok(GsoSend::Done);
     }
     debug_assert!(indices.len() <= MAX_DATAGRAM_BATCH);
+    let (level, kind) = match crate::udp_segment_opt() {
+        Ok(opt) => opt,
+        Err(e) => return GsoSend::from_error(e),
+    };
     let count = indices.len().min(MAX_DATAGRAM_BATCH);
     let (mut storage, addr_len) = std_to_sockaddr(dst);
     let mut iovecs = [libc::iovec {
@@ -986,8 +991,8 @@ fn send_gso_indexed(
         if cmsg.is_null() {
             return Err(io::Error::other("missing first cmsg header"));
         }
-        (*cmsg).cmsg_level = libc::SOL_UDP;
-        (*cmsg).cmsg_type = libc::UDP_SEGMENT;
+        (*cmsg).cmsg_level = level;
+        (*cmsg).cmsg_type = kind;
         (*cmsg).cmsg_len = usize::try_from(libc::CMSG_LEN(GSO_CONTROL_PAYLOAD_LEN))
             .expect("cmsg len fits usize") as crate::CmsgLen;
         let seg_ptr = libc::CMSG_DATA(cmsg).cast::<u16>();
@@ -1058,7 +1063,7 @@ pub fn recv_mmsg(
         libc::recvmmsg(
             udp_fd,
             arena.msgs.as_mut_ptr(),
-            u32::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits u32"),
+            crate::MmsgLen::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits vlen"),
             flags,
             std::ptr::null_mut(),
         )
@@ -1116,20 +1121,27 @@ pub fn run_poll<D: Dispatch>(
 
     // SAFETY: `epoll_create1` creates a new epoll instance.  EPOLL_CLOEXEC
     // is the only valid flag; passing it is safe.  We check the return value.
-    let epoll_fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    let epoll_fd = unsafe { crate::epoll_sys::epoll_create1(crate::epoll_sys::EPOLL_CLOEXEC) };
     if epoll_fd < 0 {
         return Err(io::Error::last_os_error());
     }
 
     // Register `udp_fd` with the epoll instance.
-    let mut ev_udp = libc::epoll_event {
-        events: libc::EPOLLIN as u32,
+    let mut ev_udp = crate::epoll_sys::EpollEvent {
+        events: crate::epoll_sys::EPOLLIN as u32,
         u64: udp_fd as u64,
     };
     // SAFETY: `epoll_fd` and `udp_fd` are valid fds.  `ev_udp` is a
     // correctly initialised `epoll_event` with EPOLLIN and `udp_fd` as the
     // user data so we can identify which fd is ready in the event loop.
-    let rc = unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, udp_fd, &raw mut ev_udp) };
+    let rc = unsafe {
+        crate::epoll_sys::epoll_ctl(
+            epoll_fd,
+            crate::epoll_sys::EPOLL_CTL_ADD,
+            udp_fd,
+            &raw mut ev_udp,
+        )
+    };
     if rc < 0 {
         // SAFETY: `epoll_fd` is a valid fd we just created.
         unsafe { libc::close(epoll_fd) };
@@ -1137,13 +1149,20 @@ pub fn run_poll<D: Dispatch>(
     }
 
     // Register `tun_fd` with the epoll instance.
-    let mut ev_tun = libc::epoll_event {
-        events: libc::EPOLLIN as u32,
+    let mut ev_tun = crate::epoll_sys::EpollEvent {
+        events: crate::epoll_sys::EPOLLIN as u32,
         u64: tun_fd as u64,
     };
     // SAFETY: same rationale as for `ev_udp` above; `tun_fd` is a valid
     // open TUN device fd.
-    let rc = unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, tun_fd, &raw mut ev_tun) };
+    let rc = unsafe {
+        crate::epoll_sys::epoll_ctl(
+            epoll_fd,
+            crate::epoll_sys::EPOLL_CTL_ADD,
+            tun_fd,
+            &raw mut ev_tun,
+        )
+    };
     if rc < 0 {
         // SAFETY: `epoll_fd` is a valid fd we just created.
         unsafe { libc::close(epoll_fd) };
@@ -1153,12 +1172,19 @@ pub fn run_poll<D: Dispatch>(
     let xsk_fd_opt = d.xsk_fd().filter(|&fd| fd >= 0);
     if let Some(xsk_fd) = xsk_fd_opt {
         set_nonblocking(xsk_fd)?;
-        let mut ev_xsk = libc::epoll_event {
-            events: libc::EPOLLIN as u32,
+        let mut ev_xsk = crate::epoll_sys::EpollEvent {
+            events: crate::epoll_sys::EPOLLIN as u32,
             u64: xsk_fd as u64,
         };
         // SAFETY: `epoll_fd` and `xsk_fd` are valid open file descriptors. `ev_xsk` is a stack-local epoll_event.
-        let rc = unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, xsk_fd, &raw mut ev_xsk) };
+        let rc = unsafe {
+            crate::epoll_sys::epoll_ctl(
+                epoll_fd,
+                crate::epoll_sys::EPOLL_CTL_ADD,
+                xsk_fd,
+                &raw mut ev_xsk,
+            )
+        };
         if rc < 0 {
             // SAFETY: `epoll_fd` is a valid fd we just created.
             unsafe { libc::close(epoll_fd) };
@@ -1168,7 +1194,7 @@ pub fn run_poll<D: Dispatch>(
 
     let start = Instant::now();
     // Stack-allocated event buffer: 8 events per wait is ample for udp_fd, tun_fd, and xsk_fd.
-    let mut events = [libc::epoll_event { events: 0, u64: 0 }; 8];
+    let mut events = [crate::epoll_sys::EpollEvent { events: 0, u64: 0 }; 8];
 
     // Reusable batch buffers (one allocation for the loop's lifetime).
     let mut rx_bufs = Box::new([[0u8; MAX_WIRE_DATAGRAM]; MAX_DATAGRAM_BATCH]);
@@ -1211,7 +1237,7 @@ pub fn run_poll<D: Dispatch>(
         // A timeout of 10 ms (or clamped to soonest scheduled micro-jitter delay)
         // ensures `tick` fires on cadence and jittered egress drains promptly.
         let nfds = unsafe {
-            libc::epoll_wait(
+            crate::epoll_sys::epoll_wait(
                 epoll_fd,
                 events.as_mut_ptr(),
                 libc::c_int::try_from(events.len()).expect("event array len fits c_int"),
@@ -1807,6 +1833,8 @@ mod tests {
     /// A run whose segments exceed the path MTU is refused by the kernel as a GSO
     /// send. It must go out as plain datagrams (which IP fragments) instead of
     /// failing the driver, and GSO must stay on for other runs.
+    // Pins a path MTU with `IPV6_MTU`, which is Linux-only.
+    #[cfg(target_os = "linux")]
     #[test]
     fn flush_tx_sends_segments_larger_than_the_mtu_without_gso() {
         use std::net::UdpSocket;

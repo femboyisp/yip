@@ -12,7 +12,9 @@ pub(crate) const MAX_GSO_SEGMENTS_PER_SEND: usize = 32;
 /// If every datagram in `run` (len ≥ 2) shares one destination, one non-zero
 /// byte length, and a pairwise-distinct `fate`, return that common length as the
 /// GSO segment size; otherwise `None`. The single FEC(+addressing)-safety choke
-/// point.
+/// point. (The io_uring driver's: the poll path partitions with
+/// [`partition_fate_safe`].)
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn can_coalesce(run: &[EgressDatagram]) -> Option<u16> {
     if run.len() < 2 {
         return None;

@@ -1,0 +1,347 @@
+//! AF_XDP is Linux-only. Off Linux this module keeps the names the daemon
+//! uses, so it builds unchanged, but nothing here can be opened:
+//! [`open_xdp_data_path`] always fails with `Unsupported`, and the daemon
+//! stays on the kernel UDP socket, as it does on Linux when AF_XDP will not
+//! come up. [`XdpPath`] and [`XdpDataPath`] cannot be built at all.
+//!
+//! The plain data types ([`XdpCounters`], [`XdpStatistics`],
+//! [`XskQueueConfig`], [`XskBindMode`], [`NextHopEvent`]) mirror the Linux
+//! module's, as `yipctl xdp status` reads them.
+//!
+//! On FreeBSD, netmap(4) would be the later kernel-bypass option.
+
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use crate::batch::ReceivedDatagram;
+use crate::poll::{EgressDatagram, GsoScratch};
+use crate::MAX_WIRE_DATAGRAM;
+
+/// Default UMEM chunk size in bytes, as on Linux.
+pub const UMEM_CHUNK_SIZE: usize = 2048;
+
+/// Headroom left before each received frame, as on Linux.
+pub const XSK_FRAME_HEADROOM: usize = 256;
+
+/// Nothing: what an [`XdpPath`] would need to exist.
+#[derive(Debug, Clone, Copy)]
+enum Never {}
+
+/// Kernel drop counters of an AF_XDP socket.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct XdpStatistics {
+    /// Packets dropped for reasons other than RX ring being full.
+    pub rx_dropped: u64,
+    /// Descriptors with invalid chunk address or length received in RX ring.
+    pub rx_invalid_descs: u64,
+    /// Descriptors with invalid chunk address or length submitted to TX ring.
+    pub tx_invalid_descs: u64,
+    /// Packets dropped because the RX ring was full.
+    pub rx_ring_full: u64,
+    /// Packets dropped because the UMEM fill ring was empty.
+    pub rx_fill_ring_empty_descs: u64,
+    /// Packets dropped because the TX ring was empty.
+    pub tx_ring_empty_descs: u64,
+}
+
+/// The operational mode for AF_XDP binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XskBindMode {
+    /// Hardware/driver zero-copy mode directly to NIC ring.
+    ZeroCopy,
+    /// Kernel copy mode.
+    Copy,
+    /// Standard recvmmsg/sendmmsg socket I/O.
+    FallbackRecvmmsg,
+}
+
+impl std::fmt::Display for XskBindMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ZeroCopy => write!(f, "zero-copy"),
+            Self::Copy => write!(f, "copy"),
+            Self::FallbackRecvmmsg => write!(f, "fallback-recvmmsg"),
+        }
+    }
+}
+
+/// Sizes for one AF_XDP queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XskQueueConfig {
+    /// Entries in each of the four rings (a power of two).
+    pub ring_size: u32,
+    /// UMEM chunk size (a power of two, 2048 to the page size).
+    pub chunk_size: usize,
+}
+
+impl Default for XskQueueConfig {
+    fn default() -> Self {
+        Self {
+            ring_size: 2048,
+            chunk_size: 4096,
+        }
+    }
+}
+
+impl XskQueueConfig {
+    /// The longest frame a chunk takes on receive.
+    pub fn max_rx_frame(&self) -> usize {
+        self.chunk_size - XSK_FRAME_HEADROOM
+    }
+}
+
+/// AF_XDP data path counters (all zero here: there is no data path).
+#[derive(Debug, Default)]
+pub struct XdpCounters {
+    /// Datagrams received on the AF_XDP path.
+    pub rx_packets: AtomicU64,
+    /// Bytes received on the AF_XDP path.
+    pub rx_bytes: AtomicU64,
+    /// Datagrams sent on the AF_XDP path.
+    pub tx_packets: AtomicU64,
+    /// Bytes sent on the AF_XDP path.
+    pub tx_bytes: AtomicU64,
+    /// Datagrams received on the kernel socket.
+    pub rx_kernel: AtomicU64,
+    /// Datagrams sent on the kernel socket.
+    pub tx_kernel: AtomicU64,
+    /// Frames that did not parse.
+    pub rx_malformed: AtomicU64,
+    /// Frames not addressed to this host.
+    pub rx_not_local: AtomicU64,
+    /// Datagrams that found the TX ring full.
+    pub tx_ring_full: AtomicU64,
+    /// Frames that could not be built.
+    pub tx_build_errors: AtomicU64,
+    /// Send errors.
+    pub tx_errors: AtomicU64,
+    /// Per shard, the kernel's [`XdpStatistics`] in field order.
+    pub kernel: Vec<[AtomicU64; 6]>,
+}
+
+impl XdpCounters {
+    /// Counters for `shards` shards.
+    pub fn new(shards: usize) -> Self {
+        Self {
+            kernel: (0..shards).map(|_| Default::default()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// The kernel counters summed over every shard.
+    pub fn kernel_totals(&self) -> XdpStatistics {
+        let mut t = [0u64; 6];
+        for s in &self.kernel {
+            for (acc, v) in t.iter_mut().zip(s.iter()) {
+                *acc += v.load(Ordering::Relaxed);
+            }
+        }
+        XdpStatistics {
+            rx_dropped: t[0],
+            rx_invalid_descs: t[1],
+            tx_invalid_descs: t[2],
+            rx_ring_full: t[3],
+            rx_fill_ring_empty_descs: t[4],
+            tx_ring_empty_descs: t[5],
+        }
+    }
+}
+
+/// A change in how a destination is reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextHopEvent {
+    /// Frames to `dst` go to `mac` (through `via`, or on-link), from `src`.
+    Resolved {
+        /// The destination.
+        dst: IpAddr,
+        /// The gateway, if not on-link.
+        via: Option<IpAddr>,
+        /// The next hop's MAC address.
+        mac: [u8; 6],
+        /// The source address.
+        src: IpAddr,
+    },
+    /// `dst` cannot be reached through AF_XDP yet.
+    Unresolved {
+        /// The destination.
+        dst: IpAddr,
+        /// Why not.
+        reason: String,
+    },
+}
+
+/// A shard's AF_XDP queues. Cannot be built here.
+pub struct XdpPath {
+    never: Never,
+}
+
+impl XdpPath {
+    /// The AF_XDP socket fds.
+    pub fn fds(&self) -> Vec<RawFd> {
+        match self.never {}
+    }
+
+    /// The RX queue ids.
+    pub fn queue_ids(&self) -> Vec<u32> {
+        match self.never {}
+    }
+
+    /// Whether the shard has any queue.
+    pub fn has_queues(&self) -> bool {
+        match self.never {}
+    }
+
+    /// The shared counters.
+    pub fn counters(&self) -> &Arc<XdpCounters> {
+        match self.never {}
+    }
+
+    /// Next-hop changes since the last call.
+    pub fn drain_events(&mut self) -> std::vec::Drain<'_, NextHopEvent> {
+        match self.never {}
+    }
+
+    /// Whether a receive ring holds frames.
+    pub fn rx_ready(&mut self) -> bool {
+        match self.never {}
+    }
+
+    /// Whether frames wait to leave.
+    pub fn tx_pending(&mut self) -> bool {
+        match self.never {}
+    }
+
+    /// Copy the kernel's counters into [`XdpCounters`].
+    pub fn publish_kernel_stats(&self) {
+        match self.never {}
+    }
+
+    /// Receive datagrams into `bufs`.
+    pub fn recv_into(
+        &mut self,
+        _bufs: &mut [[u8; MAX_WIRE_DATAGRAM]],
+        _out: &mut [ReceivedDatagram],
+    ) -> usize {
+        match self.never {}
+    }
+
+    /// Send `tx`.
+    pub fn send(
+        &mut self,
+        _tx: &mut Vec<EgressDatagram>,
+        _fallback_fd: RawFd,
+        _gso: &mut GsoScratch,
+    ) -> io::Result<()> {
+        match self.never {}
+    }
+
+    /// Return completed TX chunks.
+    pub fn service(&mut self) {
+        match self.never {}
+    }
+}
+
+/// The next-hop monitor of an [`XdpDataPath`].
+pub struct XdpMonitor {
+    _private: (),
+}
+
+/// An opened AF_XDP data path. Cannot be built here: no
+/// [`crate::bpf::XdpRedirectFilter`] can.
+pub struct XdpDataPath {
+    /// Each shard's path.
+    pub paths: Vec<XdpPath>,
+    /// The attached redirect program.
+    pub filter: crate::bpf::XdpRedirectFilter,
+    /// The next-hop monitor thread.
+    pub monitor: XdpMonitor,
+    /// The bind mode the queues came up in.
+    pub bound_mode: XskBindMode,
+    /// Frames sent per kick.
+    pub tx_budget: u32,
+    /// Queues bound.
+    pub queues: u32,
+    /// The shared counters.
+    pub counters: Arc<XdpCounters>,
+    /// Queue sizes.
+    pub cfg: XskQueueConfig,
+}
+
+/// Whether `sock` is an IPv6 socket that takes no IPv4.
+pub fn socket_is_v6only(sock: &std::net::UdpSocket) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut v: libc::c_int = 0;
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+        .expect("size_of::<c_int>() fits socklen_t");
+    // SAFETY: `v` and `len` are live locals of the sizes passed; getsockopt
+    // writes at most `len` bytes into `v`.
+    let rc = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::IPPROTO_IPV6,
+            libc::IPV6_V6ONLY,
+            std::ptr::addr_of_mut!(v).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    rc == 0 && v != 0
+}
+
+/// AF_XDP is Linux-only: always `Unsupported`.
+pub fn open_xdp_data_path(
+    _ifname: &str,
+    _shards: usize,
+    _mode: Option<&str>,
+    _attach_flags: u32,
+    _listen: SocketAddr,
+    _v6only: bool,
+    _cfg: XskQueueConfig,
+) -> io::Result<XdpDataPath> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "AF_XDP is only supported on Linux",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_data_path_never_opens() {
+        let e = open_xdp_data_path(
+            "lo0",
+            1,
+            None,
+            0,
+            "127.0.0.1:0".parse().unwrap(),
+            false,
+            XskQueueConfig::default(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn counters_sum_over_shards() {
+        let c = XdpCounters::new(2);
+        c.kernel[0][0].store(3, Ordering::Relaxed);
+        c.kernel[1][0].store(4, Ordering::Relaxed);
+        c.kernel[1][5].store(1, Ordering::Relaxed);
+        let t = c.kernel_totals();
+        assert_eq!(t.rx_dropped, 7);
+        assert_eq!(t.tx_ring_empty_descs, 1);
+        assert_eq!(XskQueueConfig::default().max_rx_frame(), 4096 - 256);
+        assert_eq!(XskBindMode::ZeroCopy.to_string(), "zero-copy");
+    }
+
+    #[test]
+    fn a_v4_socket_is_not_v6only() {
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert!(!socket_is_v6only(&s));
+    }
+}

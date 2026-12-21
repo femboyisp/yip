@@ -97,6 +97,12 @@ fn sockaddr_ip(sa: *const libc::sockaddr) -> Option<IpAddr> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_list_has_loopback() {
+        let addrs = local_interface_addrs().unwrap();
+        assert!(addrs.contains(&IpAddr::from([127, 0, 0, 1])), "{addrs:?}");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn the_list_has_loopback_and_every_ipv6_address_the_kernel_lists() {

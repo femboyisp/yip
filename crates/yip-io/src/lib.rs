@@ -4,11 +4,20 @@
 
 pub mod ack_coalesce;
 pub mod addr;
+#[cfg(target_os = "linux")]
+pub mod af_xdp;
+#[cfg(not(target_os = "linux"))]
+#[path = "af_xdp_unsupported.rs"]
 pub mod af_xdp;
 pub mod batch;
+#[cfg(target_os = "linux")]
+pub mod bpf;
+#[cfg(not(target_os = "linux"))]
+#[path = "bpf_unsupported.rs"]
 pub mod bpf;
 pub mod clock;
 pub mod epoll;
+mod epoll_sys;
 pub(crate) mod gso;
 pub mod ifaddrs;
 pub mod nonce;
@@ -18,23 +27,69 @@ pub mod pktinfo;
 pub mod poll;
 pub mod signal;
 pub mod spsc;
+mod tun_fd;
 pub mod tun_offload;
+#[cfg(target_os = "linux")]
 pub mod uring;
+/// io_uring is Linux-only. Elsewhere the probe says no, and a caller that
+/// asks for the ring anyway gets the portable poll loop.
+#[cfg(not(target_os = "linux"))]
+pub mod uring {
+    use std::io;
+    use std::os::fd::RawFd;
+
+    use crate::poll::Dispatch;
+
+    /// The portable poll loop: there is no io_uring here.
+    pub fn run_uring<D: Dispatch>(udp_fd: RawFd, tun_fd: RawFd, d: &mut D) -> io::Result<()> {
+        crate::poll::run_poll(udp_fd, tun_fd, false, false, d)
+    }
+
+    /// There is no io_uring here.
+    pub fn uring_available() -> bool {
+        false
+    }
+}
+
+/// The `UDP_SEGMENT` (UDP GSO) socket option and cmsg, as `(level, name)`.
+///
+/// Linux only. Elsewhere there is no UDP GSO, and every GSO probe and send
+/// gets `EINVAL`, as from a Linux kernel without it, before it reaches the
+/// kernel: FreeBSD skips a UDP-level cmsg it does not know and would send a
+/// whole run as one datagram.
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn udp_segment_opt() -> std::io::Result<(libc::c_int, libc::c_int)> {
+    Ok((libc::SOL_UDP, libc::UDP_SEGMENT))
+}
+
+/// See the Linux `udp_segment_opt`: there is no UDP GSO here.
+#[cfg(not(target_os = "linux"))]
+#[inline]
+pub(crate) fn udp_segment_opt() -> std::io::Result<(libc::c_int, libc::c_int)> {
+    Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+}
 
 #[cfg(target_env = "musl")]
 pub(crate) type MsgFlags = libc::c_uint;
 #[cfg(not(target_env = "musl"))]
 pub(crate) type MsgFlags = libc::c_int;
 
-#[cfg(target_env = "musl")]
+#[cfg(any(target_env = "musl", not(target_os = "linux")))]
 pub(crate) type CmsgLen = libc::socklen_t;
-#[cfg(not(target_env = "musl"))]
+#[cfg(all(not(target_env = "musl"), target_os = "linux"))]
 pub(crate) type CmsgLen = usize;
 
-#[cfg(target_env = "musl")]
+#[cfg(any(target_env = "musl", not(target_os = "linux")))]
 pub(crate) type IovLen = libc::c_int;
-#[cfg(not(target_env = "musl"))]
+#[cfg(all(not(target_env = "musl"), target_os = "linux"))]
 pub(crate) type IovLen = libc::size_t;
+
+/// The `vlen` (message count) argument of `sendmmsg`/`recvmmsg`.
+#[cfg(target_os = "freebsd")]
+pub(crate) type MmsgLen = libc::size_t;
+#[cfg(not(target_os = "freebsd"))]
+pub(crate) type MmsgLen = libc::c_uint;
 
 /// Steering of `SO_REUSEPORT` sockets.
 pub mod reuseport;
@@ -282,6 +337,7 @@ pub fn get_current_uid() -> u32 {
     0
 }
 
+#[cfg(target_os = "linux")]
 #[inline]
 pub(crate) fn empty_msghdr() -> libc::msghdr {
     // SAFETY: msghdr contains only pointers, lengths, and integer flags, which
@@ -318,6 +374,7 @@ pub enum Backend {
     Mmsg,
 }
 
+#[cfg(target_os = "linux")]
 use io_uring::{opcode, types, IoUring};
 use std::io;
 use std::net::UdpSocket;
@@ -366,11 +423,13 @@ pub trait DataPlaneIo {
 
 /// A `DataPlaneIo` backend that submits Read/Write ops on a connected UDP
 /// socket through an `io_uring` ring.
+#[cfg(target_os = "linux")]
 pub struct IoUringIo {
     ring: IoUring,
     socket: UdpSocket,
 }
 
+#[cfg(target_os = "linux")]
 impl IoUringIo {
     /// Wrap a (connected) UDP socket with an io_uring ring.
     pub fn new(socket: UdpSocket) -> io::Result<IoUringIo> {
@@ -402,6 +461,7 @@ impl IoUringIo {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl DataPlaneIo for IoUringIo {
     fn backend(&self) -> Backend {
         Backend::IoUring
@@ -493,7 +553,7 @@ impl DataPlaneIo for PlainIo {
             libc::sendmmsg(
                 self.socket.as_raw_fd(),
                 msgs.as_mut_ptr(),
-                u32::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits u32"),
+                MmsgLen::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits vlen"),
                 libc::MSG_NOSIGNAL as MsgFlags,
             )
         };
@@ -547,7 +607,7 @@ impl DataPlaneIo for PlainIo {
             libc::recvmmsg(
                 self.socket.as_raw_fd(),
                 msgs.as_mut_ptr(),
-                u32::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits u32"),
+                MmsgLen::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits vlen"),
                 libc::MSG_WAITFORONE as MsgFlags,
                 std::ptr::null_mut(),
             )
@@ -680,6 +740,7 @@ pub fn enable_udp_gro(sock: &UdpSocket) -> io::Result<()> {
 /// Pin the calling thread to `core` via `libc::sched_setaffinity`.
 ///
 /// Returns `Ok(())` on success, or an `io::Error` if affinity could not be set.
+#[cfg(target_os = "linux")]
 pub fn pin_current_thread(core: usize) -> io::Result<()> {
     // SAFETY: `set` is a valid, fully-initialized `cpu_set_t` local; `CPU_SET`
     // and `sched_setaffinity` only read/write within its bounds, and
@@ -701,6 +762,7 @@ pub fn pin_current_thread(core: usize) -> io::Result<()> {
 /// spawned from a pinned one (a shard's busy-poll thread) inherits its pin.
 /// Every CPU is asked for; the kernel keeps only those the process's
 /// cpuset allows.
+#[cfg(target_os = "linux")]
 pub fn unpin_current_thread() -> io::Result<()> {
     // SAFETY: as in `pin_current_thread`: a fully-initialized local
     // `cpu_set_t`, written within its bounds, passed with its own size.
@@ -719,14 +781,37 @@ pub fn unpin_current_thread() -> io::Result<()> {
     }
 }
 
+/// Pinning is a Linux tuning: elsewhere the thread runs where the scheduler
+/// puts it, and the call reports so.
+#[cfg(not(target_os = "linux"))]
+pub fn pin_current_thread(_core: usize) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "thread pinning is only supported on Linux",
+    ))
+}
+
+/// Nothing to undo where threads are never pinned.
+#[cfg(not(target_os = "linux"))]
+pub fn unpin_current_thread() -> io::Result<()> {
+    Ok(())
+}
+
 /// Choose the lowest-latency backend that initializes: io_uring if its ring
 /// builds on this kernel, else the portable plain-socket fallback.
+#[cfg(target_os = "linux")]
 pub fn select_backend(socket: UdpSocket) -> Box<dyn DataPlaneIo> {
     let clone = socket.try_clone().expect("clone udp socket");
     match IoUringIo::new(clone) {
         Ok(io) => Box::new(io),
         Err(_) => Box::new(PlainIo::new(socket)),
     }
+}
+
+/// The portable plain-socket backend: there is no io_uring here.
+#[cfg(not(target_os = "linux"))]
+pub fn select_backend(socket: UdpSocket) -> Box<dyn DataPlaneIo> {
+    Box::new(PlainIo::new(socket))
 }
 
 #[cfg(test)]
@@ -741,6 +826,7 @@ mod tests {
     // Serialising every io_uring-bearing test through this mutex, combined with a short
     // post-drop sleep, keeps the total concurrent ring count at one and gives the kernel
     // time to reclaim its accounting between tests.
+    #[cfg(target_os = "linux")]
     static URING_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
@@ -754,6 +840,7 @@ mod tests {
         assert_ne!(Backend::IoUring, Backend::Mmsg);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn iouring_sends_and_receives_over_udp() {
         let _guard = URING_SERIAL.lock().unwrap();
@@ -813,6 +900,7 @@ mod tests {
         assert_eq!(&buf[..n], b"plain path");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn select_backend_prefers_io_uring_or_falls_back() {
         let _guard = URING_SERIAL.lock().unwrap();
@@ -1052,6 +1140,7 @@ mod tests {
     }
 
     /// The CPUs the calling thread may run on.
+    #[cfg(target_os = "linux")]
     fn allowed_cpus() -> usize {
         // SAFETY: a zeroed local `cpu_set_t`, filled by the kernel within
         // the size passed.
@@ -1067,6 +1156,7 @@ mod tests {
 
     /// A thread spawned from a pinned one gets back every CPU the process
     /// may use.
+    #[cfg(target_os = "linux")]
     #[test]
     fn unpin_restores_every_allowed_cpu() {
         std::thread::spawn(|| {
@@ -1172,6 +1262,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_xsk_mode_flags_parsing() {
         use crate::af_xdp::{parse_xsk_mode_flags, XskModeFlags};
@@ -1213,6 +1304,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_bind_multi_queue_in_lib() {
         use crate::af_xdp::{UmemPool, XskSocket, UMEM_CHUNK_SIZE};
@@ -1230,6 +1322,7 @@ mod tests {
         assert_eq!(sockets_mode.len(), 2);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn try_bind_with_mode_names_the_failure() {
         // #529: a failed bind must say why, not quietly fall back. A missing
@@ -1254,6 +1347,7 @@ mod tests {
         assert_eq!(sock.mode(), crate::af_xdp::XskBindMode::FallbackRecvmmsg);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_attach_xdp_with_fallback_in_lib() {
         use crate::bpf::{

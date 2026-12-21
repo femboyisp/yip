@@ -1,3 +1,6 @@
+// AF_XDP and eBPF are Linux-only.
+#![cfg(target_os = "linux")]
+
 use yip_io::af_xdp::XskSocket;
 use yip_io::bpf::{
     bpf_attach_xdp_with_flags, bpf_map_create_xsk, bpf_prog_assemble_xdp, bpf_prog_load_xdp,

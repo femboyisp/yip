@@ -66,11 +66,9 @@ pub fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 /// pull frames off a non-socket fd (e.g. a TUN/TAP device, which is not a
 /// `UdpSocket` and so has no std read method available through this crate's
 /// callers). A would-block condition surfaces as `io::ErrorKind::WouldBlock`.
+/// A BSD TUN device's address-family header is stripped (see `tun_fd`).
 pub fn read_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
-    // SAFETY: `buf` is a valid, writable slice of length `buf.len()`; `fd` is a
-    // valid open fd supplied by the caller. `read` writes at most `buf.len()`
-    // bytes into `buf` and never beyond it.
-    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    let n = crate::tun_fd::read(fd, buf);
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -80,12 +78,10 @@ pub fn read_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
 /// Write `buf` to a raw fd, returning the number of bytes written.
 ///
 /// The safe counterpart of [`read_fd`] for a non-socket fd (e.g. writing a
-/// decoded inner frame to a TUN/TAP device).
+/// decoded inner frame to a TUN/TAP device). A BSD TUN device gets its
+/// address-family header (see `tun_fd`).
 pub fn write_fd(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
-    // SAFETY: `buf` is a valid, readable slice of length `buf.len()`; `fd` is a
-    // valid open fd supplied by the caller. `write` reads at most `buf.len()`
-    // bytes from `buf` and never beyond it.
-    let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+    let n = crate::tun_fd::write(fd, buf);
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -97,7 +93,7 @@ impl Epoll {
     pub fn create() -> io::Result<Self> {
         // SAFETY: `epoll_create1` creates a new epoll instance. `EPOLL_CLOEXEC`
         // is the only flag passed; the return value is checked below.
-        let epoll_fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        let epoll_fd = unsafe { crate::epoll_sys::epoll_create1(crate::epoll_sys::EPOLL_CLOEXEC) };
         if epoll_fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -114,15 +110,22 @@ impl Epoll {
     /// Sets `fd` to non-blocking mode as a side effect.
     pub fn add(&self, fd: RawFd, token: u64) -> io::Result<()> {
         set_nonblocking(fd)?;
-        let mut ev = libc::epoll_event {
-            events: libc::EPOLLIN as u32,
+        let mut ev = crate::epoll_sys::EpollEvent {
+            events: crate::epoll_sys::EPOLLIN as u32,
             u64: token,
         };
         // SAFETY: `self.epoll_fd` is a valid epoll fd we created and own;
         // `fd` is a valid fd supplied by the caller; `ev` is a correctly
         // initialised `epoll_event` living on this stack frame for the duration
         // of the call.
-        let rc = unsafe { libc::epoll_ctl(self.epoll_fd, libc::EPOLL_CTL_ADD, fd, &raw mut ev) };
+        let rc = unsafe {
+            crate::epoll_sys::epoll_ctl(
+                self.epoll_fd,
+                crate::epoll_sys::EPOLL_CTL_ADD,
+                fd,
+                &raw mut ev,
+            )
+        };
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -136,7 +139,12 @@ impl Epoll {
         // SAFETY: `self.epoll_fd` is a valid epoll fd we created and own.
         // For `EPOLL_CTL_DEL`, Linux ignores the event pointer; passing null is safe.
         let rc = unsafe {
-            libc::epoll_ctl(self.epoll_fd, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut())
+            crate::epoll_sys::epoll_ctl(
+                self.epoll_fd,
+                crate::epoll_sys::EPOLL_CTL_DEL,
+                fd,
+                std::ptr::null_mut(),
+            )
         };
         if rc < 0 {
             return Err(io::Error::last_os_error());
@@ -157,12 +165,12 @@ impl Epoll {
     /// is left empty and `Ok(())` is returned.
     pub fn wait_tokens(&self, timeout_ms: i32, out: &mut Vec<u64>) -> io::Result<()> {
         out.clear();
-        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
+        let mut events = [crate::epoll_sys::EpollEvent { events: 0, u64: 0 }; 64];
         // SAFETY: `self.epoll_fd` is a valid epoll fd. `events` is a valid,
         // stack-allocated array whose length we pass as `maxevents`. The kernel
         // writes at most `maxevents` initialised entries, which we read below.
         let nfds = unsafe {
-            libc::epoll_wait(
+            crate::epoll_sys::epoll_wait(
                 self.epoll_fd,
                 events.as_mut_ptr(),
                 libc::c_int::try_from(events.len()).expect("event array len fits c_int"),
@@ -208,12 +216,12 @@ impl Epoll {
             .registered
             .load(std::sync::atomic::Ordering::Relaxed)
             .max(2);
-        let mut stack = [libc::epoll_event { events: 0, u64: 0 }; ON_STACK];
+        let mut stack = [crate::epoll_sys::EpollEvent { events: 0, u64: 0 }; ON_STACK];
         let mut heap = Vec::new();
-        let events: &mut [libc::epoll_event] = if n <= ON_STACK {
+        let events: &mut [crate::epoll_sys::EpollEvent] = if n <= ON_STACK {
             &mut stack[..]
         } else {
-            heap.resize(n, libc::epoll_event { events: 0, u64: 0 });
+            heap.resize(n, crate::epoll_sys::EpollEvent { events: 0, u64: 0 });
             &mut heap[..]
         };
         // SAFETY: `self.epoll_fd` is a valid epoll fd. `events` is a valid,
@@ -221,7 +229,7 @@ impl Epoll {
         // `maxevents`. The kernel writes at most `maxevents` initialised
         // entries, which we read below.
         let nfds = unsafe {
-            libc::epoll_wait(
+            crate::epoll_sys::epoll_wait(
                 self.epoll_fd,
                 events.as_mut_ptr(),
                 libc::c_int::try_from(events.len()).expect("event array len fits c_int"),

@@ -521,8 +521,7 @@ pub fn spawn_udp_writer(
 /// Other errors drop the frame, as `poll`'s TUN write does. `false` once stopped.
 fn write_frame(tun_fd: RawFd, mut frame: &[u8], stop: &Stop) -> io::Result<bool> {
     loop {
-        // SAFETY: `frame` is a live slice; `tun_fd` is an open fd.
-        let rc = unsafe { libc::write(tun_fd, frame.as_ptr().cast(), frame.len()) };
+        let rc = crate::tun_fd::write(tun_fd, frame);
         if rc >= 0 {
             // A TUN write is all or nothing; a short write (a pipe standing in
             // for TUN) continues with the rest.

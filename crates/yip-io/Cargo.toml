@@ -14,9 +14,15 @@ description = "I/O engines for yip: vectorized recvmmsg/sendmmsg, io_uring, and 
 
 [dependencies]
 crossbeam-utils = "0.8.22"
-io-uring = "0.7.10"
 libc = "0.2.186"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.7.10"
 rustc-hash = "2"
+
+# TUN fds there carry an address-family header: `yip_device::af_frame`.
+[target.'cfg(any(target_os = "freebsd", target_os = "openbsd"))'.dependencies]
+yip-device = { workspace = true }
 
 [target.'cfg(loom)'.dependencies]
 loom = "0.7"
