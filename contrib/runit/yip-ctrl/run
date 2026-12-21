@@ -1,15 +1,18 @@
 #!/bin/sh
 exec 2>&1
 
+# Runs as the yip-ctrl user, which owns /var/lib/yip-ctrl. The admin token must
+# be in /etc/yip-ctrl/admin-token first (root:yip-ctrl, mode 0440).
 umask 0077
 mkdir -p /var/lib/yip-ctrl
+chown yip-ctrl:yip-ctrl /var/lib/yip-ctrl
 chmod 0700 /var/lib/yip-ctrl
 
-# The admin token must be in /etc/yip-ctrl/admin-token first. Extra options
-# (--trusted-proxy, --relay-signing-key) go in YIP_CTRL_ARGS in
+# Extra options (--trusted-proxy, --relay-signing-key) go in YIP_CTRL_ARGS in
 # /etc/default/yip-ctrl; a flag there overrides the default below.
+# shellcheck disable=SC1091
 [ -r /etc/default/yip-ctrl ] && . /etc/default/yip-ctrl
 
 # shellcheck disable=SC2086
-exec /usr/local/bin/yip-ctrl serve --listen 127.0.0.1:8080 --db /var/lib/yip-ctrl/ctrl.db \
-    --admin-token-file /etc/yip-ctrl/admin-token $YIP_CTRL_ARGS
+exec chpst -u yip-ctrl:yip-ctrl /usr/local/bin/yip-ctrl serve --listen 127.0.0.1:8080 \
+    --db /var/lib/yip-ctrl/ctrl.db --admin-token-file /etc/yip-ctrl/admin-token $YIP_CTRL_ARGS

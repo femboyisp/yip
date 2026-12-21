@@ -5,10 +5,12 @@ name="yip-ctrl"
 description="yip self-hosted coordination service"
 
 command="/usr/local/bin/yip-ctrl"
-# The admin token must be in /etc/yip-ctrl/admin-token first. Extra options
+# Runs as the yip-ctrl user. The admin token must be in
+# /etc/yip-ctrl/admin-token first (root:yip-ctrl, mode 0440). Extra options
 # (--trusted-proxy, --relay-signing-key) go in YIP_CTRL_ARGS in
 # /etc/conf.d/yip-ctrl; a flag there overrides the default below.
 command_args="serve --listen 127.0.0.1:8080 --db /var/lib/yip-ctrl/ctrl.db --admin-token-file /etc/yip-ctrl/admin-token ${YIP_CTRL_ARGS}"
+command_user="yip-ctrl:yip-ctrl"
 supervisor="supervise-daemon"
 umask=0077
 
@@ -18,7 +20,7 @@ depend() {
 }
 
 start_pre() {
-	checkpath -d -m 0700 /var/lib/yip-ctrl
+	checkpath -d -m 0700 -o yip-ctrl:yip-ctrl /var/lib/yip-ctrl
 	if [ ! -f /etc/yip-ctrl/admin-token ]; then
 		eerror "Admin token /etc/yip-ctrl/admin-token not found!"
 		return 1

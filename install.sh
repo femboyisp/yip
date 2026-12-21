@@ -400,6 +400,15 @@ echo ""
 echo "Installation complete!"
 echo "Binaries: $BINDIR/{$(echo "$INSTALL_BINS" | sed 's/ /, /g')}"
 echo "Config:   $CONFDIR/yipd.conf.example"
+case " $INSTALL_BINS " in
+    *" yip-ctrl "*)
+        if ! getent passwd yip-ctrl >/dev/null 2>&1; then
+            echo "Note: the yip-ctrl service runs as the yip-ctrl user, which does not exist yet."
+            echo "      Create it before enabling the service, e.g.:"
+            echo "      useradd -r -U -d /var/lib/yip-ctrl -M -s /usr/sbin/nologin yip-ctrl"
+        fi
+        ;;
+esac
 if [ ! -f "$CONFDIR/yipd.conf" ]; then
     echo "To configure yip, copy $CONFDIR/yipd.conf.example to $CONFDIR/yipd.conf and edit."
 fi

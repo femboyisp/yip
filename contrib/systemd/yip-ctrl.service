@@ -6,8 +6,11 @@ Documentation=https://github.com/femboyisp/yip
 
 [Service]
 Type=simple
-# The admin token (16 characters or more) must be in /etc/yip-ctrl/admin-token
-# first; the service will not start without it. It listens on loopback only:
+# Runs as the yip-ctrl user (contrib/sysusers/yip-ctrl.conf). The admin token
+# (16 characters or more) must be in /etc/yip-ctrl/admin-token first, owned
+# root:yip-ctrl, mode 0440; the service will not start without it. Run admin
+# commands as that user too (sudo -u yip-ctrl yip-ctrl mesh create --db
+# /var/lib/yip-ctrl/ctrl.db ...), so the database files stay its own. It listens on loopback only:
 # put Caddy, Nginx or Traefik in front for https://. Extra options (for example
 # --trusted-proxy 127.0.0.1 or --relay-signing-key /var/lib/yip-ctrl/relay.key)
 # go in YIP_CTRL_ARGS in /etc/default/yip-ctrl; a flag there overrides the
@@ -20,6 +23,8 @@ Restart=always
 RestartSec=3s
 
 # Privileges and capabilities: none needed for a TCP port above 1024.
+User=yip-ctrl
+Group=yip-ctrl
 CapabilityBoundingSet=
 AmbientCapabilities=
 UMask=0077
@@ -41,12 +46,11 @@ LockPersonality=true
 MemoryDenyWriteExecute=true
 
 # The database and the keys created beside it (netmap and relay signing keys)
-# live in /var/lib/yip-ctrl, the only writable path. /etc/yip-ctrl holds the
-# admin token and is read-only to the service.
+# live in /var/lib/yip-ctrl, owned by yip-ctrl and the only writable path.
+# /etc/yip-ctrl (root:yip-ctrl, 0750) holds the admin token and is read-only
+# to the service.
 StateDirectory=yip-ctrl
 StateDirectoryMode=0700
-ConfigurationDirectory=yip-ctrl
-ConfigurationDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target

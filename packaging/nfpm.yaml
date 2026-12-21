@@ -75,6 +75,21 @@ contents:
     dst: /usr/lib/sysusers.d/yip.conf
     packager: rpm
 
+  # The yip-ctrl service user and its directories. postinstall.sh creates
+  # them too, where systemd-sysusers is missing (Alpine).
+  - src: ./sysusers/yip-ctrl.conf
+    dst: /usr/lib/sysusers.d/yip-ctrl.conf
+    packager: deb
+  - src: ./sysusers/yip-ctrl.conf
+    dst: /usr/lib/sysusers.d/yip-ctrl.conf
+    packager: rpm
+  - src: ./tmpfiles/yip-ctrl.conf
+    dst: /usr/lib/tmpfiles.d/yip-ctrl.conf
+    packager: deb
+  - src: ./tmpfiles/yip-ctrl.conf
+    dst: /usr/lib/tmpfiles.d/yip-ctrl.conf
+    packager: rpm
+
   # yip-rendezvous settings: how nodes register, which the admin must choose.
   - src: ./default/yip-rendezvous
     dst: /etc/default/yip-rendezvous

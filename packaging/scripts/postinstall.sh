@@ -11,6 +11,23 @@ for group in yip yip-operators; do
         addgroup -S "$group" || true
     fi
 done
+# The yip-ctrl service user (contrib/sysusers/yip-ctrl.conf), which owns
+# /var/lib/yip-ctrl and, as a group, may read /etc/yip-ctrl/admin-token.
+if ! getent passwd yip-ctrl >/dev/null 2>&1; then
+    nologin=$(command -v nologin 2>/dev/null || echo /bin/false)
+    if [ -f /usr/lib/sysusers.d/yip-ctrl.conf ] && command -v systemd-sysusers >/dev/null 2>&1; then
+        systemd-sysusers /usr/lib/sysusers.d/yip-ctrl.conf || true
+    elif command -v useradd >/dev/null 2>&1; then
+        useradd -r -U -d /var/lib/yip-ctrl -M -s "$nologin" -c "yip coordination service" yip-ctrl || true
+    elif command -v adduser >/dev/null 2>&1; then
+        getent group yip-ctrl >/dev/null 2>&1 || addgroup -S yip-ctrl || true
+        adduser -S -D -H -h /var/lib/yip-ctrl -s "$nologin" -G yip-ctrl -g "yip coordination service" yip-ctrl || true
+    fi
+fi
+if getent passwd yip-ctrl >/dev/null 2>&1; then
+    [ -d /etc/yip-ctrl ] || install -d -m 0750 -o root -g yip-ctrl /etc/yip-ctrl || true
+    [ -d /var/lib/yip-ctrl ] || install -d -m 0700 -o yip-ctrl -g yip-ctrl /var/lib/yip-ctrl || true
+fi
 # Make systemd see the new or updated units. Nothing is enabled or started:
 # yipd needs a config first.
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then

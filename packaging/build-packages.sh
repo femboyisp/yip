@@ -50,9 +50,10 @@ tar -czf "$out/$name.tar.gz" -C "$work" "$name"
 
 # Package staging: the same binaries, with units rewritten to /usr/bin.
 stage="$work/stage"
-mkdir -p "$stage/systemd" "$stage/openrc" "$stage/default" "$stage/sysusers"
+mkdir -p "$stage/systemd" "$stage/openrc" "$stage/default" "$stage/sysusers" "$stage/tmpfiles"
 cp "$root/contrib/default/yip-rendezvous" "$root/contrib/default/yip-ctrl" "$stage/default/"
-cp "$root/contrib/sysusers/yip.conf" "$stage/sysusers/"
+cp "$root/contrib/sysusers/yip.conf" "$root/contrib/sysusers/yip-ctrl.conf" "$stage/sysusers/"
+cp "$root/contrib/tmpfiles/yip-ctrl.conf" "$stage/tmpfiles/"
 cp "$work/$name"/yipd "$work/$name"/yip-ca "$work/$name"/yip-rendezvous "$work/$name"/yip-ctrl "$stage/"
 cp "$root/example.config" "$root/LICENSE" "$root/README.md" "$stage/"
 for unit in "$root"/contrib/systemd/*.service; do

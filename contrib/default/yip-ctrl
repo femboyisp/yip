@@ -1,10 +1,15 @@
 # Settings for the yip-ctrl service (self-hosted coordination service).
 #
-# Before starting it, write an admin token of 16 characters or more to
-# /etc/yip-ctrl/admin-token (mode 0600), for example:
-#   install -d -m 0700 /etc/yip-ctrl
-#   head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > /etc/yip-ctrl/admin-token
-#   chmod 0600 /etc/yip-ctrl/admin-token
+# The service runs as the yip-ctrl user. Before starting it, write an admin
+# token of 16 characters or more to /etc/yip-ctrl/admin-token, readable by
+# that user's group only, for example:
+#   install -d -m 0750 -o root -g yip-ctrl /etc/yip-ctrl
+#   (umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > /etc/yip-ctrl/admin-token)
+#   chown root:yip-ctrl /etc/yip-ctrl/admin-token
+#   chmod 0440 /etc/yip-ctrl/admin-token
+#
+# Run admin commands as that user, so the database files stay its own:
+#   sudo -u yip-ctrl yip-ctrl mesh create --db /var/lib/yip-ctrl/ctrl.db --name prod
 #
 # The service runs
 #   yip-ctrl serve --listen 127.0.0.1:8080 --db /var/lib/yip-ctrl/ctrl.db \
