@@ -389,6 +389,16 @@ fn test_all_existing_control_response_variants_round_trip() {
             tx_packets: 200,
             rx_bytes: 1024,
             tx_bytes: 2048,
+            path: yip_proto::control::XdpPathCounters {
+                rx_invalid_descs: 1,
+                tx_ring_empty_descs: 2,
+                rx_malformed: 3,
+                rx_not_local: 4,
+                tx_kernel_fallbacks: 5,
+                tx_ring_full: 6,
+                tx_build_errors: 7,
+                tx_errors: 8,
+            },
         },
         ControlResponse::Metrics {
             ok: true,
@@ -794,6 +804,26 @@ fn a_cert_status_without_renewal_fields_still_decodes() {
             cert_save_error: None,
         }
     );
+}
+
+/// A reply from a daemon that predates the AF_XDP path counters (#531) still
+/// reads as `XdpStatus`, with zero counters.
+#[test]
+fn xdp_status_without_path_counters_still_parses() {
+    let json = r#"{"ok":true,"interface":null,"mode":"auto","bound_mode":"copy",
+        "attached_mode":"generic","zero_copy_supported":false,"prog_id":null,
+        "queues_count":1,"hardware_offload_queues":[],"umem_slabs":1,
+        "umem_chunk_size":4096,"umem_total_chunks":4096,"umem_free_chunks":0,
+        "fill_ring_drops":0,"rx_ring_drops":0,"tx_ring_drops":0,
+        "completion_ring_drops":0,"rx_packets":1,"tx_packets":2,"rx_bytes":3,
+        "tx_bytes":4}"#;
+    match serde_json::from_str::<ControlResponse>(json).unwrap() {
+        ControlResponse::XdpStatus { path, tx_bytes, .. } => {
+            assert_eq!(tx_bytes, 4);
+            assert_eq!(path, yip_proto::control::XdpPathCounters::default());
+        }
+        other => panic!("parsed as {other:?}"),
+    }
 }
 
 /// A pre-0.3.0 daemon's FEC status has no `adaptive` block: it still parses.

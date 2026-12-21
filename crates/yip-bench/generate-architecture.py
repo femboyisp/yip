@@ -10,8 +10,8 @@ Visualizes yip's dual-path pipeline:
   1. Top: Control Plane (#6366f1) - BLAKE3, CA-Gated Mesh (yip-ca), NAT Hole-Punching & Relay (yip-rendezvous)
   2. Middle: Data Plane Pipeline (#06b6d4) - TUN/TAP (64KB GSO/GRO), SPSC Shards, ChaCha20-Poly1305, Systematic Cauchy RS-FEC (#f97316)
   3. Bottom Dual-Path:
-     - Fast Path (#10b981): Vectorized epoll sendmmsg on the kernel UDP socket; AF_XDP is planned
-       (#531) and not implemented yet, so the diagram must not claim AF_XDP speeds
+     - Fast Path (#10b981): Vectorized epoll sendmmsg on the kernel UDP socket; AF_XDP is opt-in
+       and experimental (#531), so the diagram must not claim AF_XDP speeds
      - Stealth / Anti-DPI Path (#e11d48 / #f97316): uTLS Chrome JA3/JA4 Parity + Xray-REALITY TLS 1.3/QUIC -> 4-Engine DPI Oracle
 
 Standard library only. Strict determinism (fixed formatting, no timestamps).
@@ -336,16 +336,16 @@ def build_architecture_svg() -> str:
     # Header Pill with generous padding
     lines.append(f'    <rect x="{fp_x + 12:.2f}" y="{bottom_y + 12:.2f}" width="196.00" height="18.00" rx="4.00" fill="{COLOR_FAST_BG}" stroke="{COLOR_FAST}" stroke-width="1.00" />')
     lines.append(f'    <text x="{fp_x + 110:.2f}" y="{bottom_y + 25:.2f}" font-family="{FONT_MONO}" font-size="10" font-weight="700" fill="{COLOR_FAST_LIGHT}" text-anchor="middle">FAST PATH • KERNEL SOCKETS</text>')
-    lines.append(f'    <text x="{fp_x + 220:.2f}" y="{bottom_y + 25:.2f}" font-family="{FONT_SANS}" font-size="11" fill="{COLOR_TEXT_MUTED}">Batched kernel UDP; AF_XDP planned (#531)</text>')
+    lines.append(f'    <text x="{fp_x + 220:.2f}" y="{bottom_y + 25:.2f}" font-family="{FONT_SANS}" font-size="11" fill="{COLOR_TEXT_MUTED}">Batched kernel UDP; AF_XDP opt-in (#531)</text>')
 
-    # Inner Card 1: AF_XDP, planned (#531), not implemented yet
+    # Inner Card 1: AF_XDP, opt-in and experimental (#531)
     ic1_y = bottom_y + 38.00
     ic1_h = 58.00
     ic1_w = bottom_w - 24.00
     lines.append(f'    <rect x="{fp_x + 12:.2f}" y="{ic1_y:.2f}" width="{ic1_w:.2f}" height="{ic1_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CANVAS_BORDER}" stroke-width="1.00" />')
-    lines.append(f'    <text x="{fp_x + 22:.2f}" y="{ic1_y + 18:.2f}" font-family="{FONT_SANS}" font-size="12" font-weight="700" fill="{COLOR_TEXT_WHITE}">AF_XDP Zero-Copy <tspan fill="{COLOR_FAST_LIGHT}" font-family="{FONT_MONO}" font-size="11">(planned, #531)</tspan></text>')
-    lines.append(f'    <text x="{fp_x + 22:.2f}" y="{ic1_y + 34:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Not implemented yet: no XDP program is attached</text>')
-    lines.append(f'    <text x="{fp_x + 22:.2f}" y="{ic1_y + 50:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• driver=xdp runs on the kernel UDP socket for now</text>')
+    lines.append(f'    <text x="{fp_x + 22:.2f}" y="{ic1_y + 18:.2f}" font-family="{FONT_SANS}" font-size="12" font-weight="700" fill="{COLOR_TEXT_WHITE}">AF_XDP Rings <tspan fill="{COLOR_FAST_LIGHT}" font-family="{FONT_MONO}" font-size="11">(opt-in, #531)</tspan></text>')
+    lines.append(f'    <text x="{fp_x + 22:.2f}" y="{ic1_y + 34:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• driver=xdp: one AF_XDP socket per RX queue</text>')
+    lines.append(f'    <text x="{fp_x + 22:.2f}" y="{ic1_y + 50:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Experimental; copy mode is slower than the socket</text>')
 
     # Inner Card 2: Vectorized epoll sendmmsg
     ic2_y = ic1_y + ic1_h + 8.00

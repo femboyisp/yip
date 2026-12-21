@@ -120,6 +120,7 @@ jobs:
           cargo +nightly miri test --package yip-io --test umem_test -- test_fill_and_completion_rings test_ring_wraparound_batch_operations
           cargo +nightly miri test --package yip-transport --lib pmtu::
           cargo +nightly miri test --package yip-transport --lib counter_map::
+          cargo +nightly miri test --package yip-io --lib af_xdp::
         env:
           MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-disable-isolation"
 

@@ -25,6 +25,9 @@ pub struct Ready {
     pub udp: bool,
     /// The TUN/TAP device has at least one frame to read.
     pub tun: bool,
+    /// Some other fd registered with [`Epoll::add`] (an AF_XDP socket, #531)
+    /// is readable.
+    pub other: bool,
 }
 
 /// An `epoll` instance watching a UDP socket fd and a TUN/TAP fd for `EPOLLIN`.
@@ -36,6 +39,9 @@ pub struct Epoll {
     epoll_fd: RawFd,
     udp_fd: RawFd,
     tun_fd: RawFd,
+    /// Fds registered with [`Epoll::add`], so [`Epoll::wait`] can take an
+    /// event for each of them in one call.
+    registered: std::sync::atomic::AtomicUsize,
 }
 
 /// Set a file descriptor to non-blocking mode via `fcntl(O_NONBLOCK)`.
@@ -99,6 +105,7 @@ impl Epoll {
             epoll_fd,
             udp_fd: -1,
             tun_fd: -1,
+            registered: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -119,6 +126,8 @@ impl Epoll {
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }
+        self.registered
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -131,6 +140,12 @@ impl Epoll {
         };
         if rc < 0 {
             return Err(io::Error::last_os_error());
+        }
+        // `add` counted it; the count only sizes `wait`'s buffer, so a
+        // racing add/remove pair can at worst size it one off.
+        if self.registered.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            self.registered
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
     }
@@ -185,11 +200,26 @@ impl Epoll {
     /// ready; an `EINTR` is reported as "nothing ready" so the caller retries
     /// its loop (running its timers) rather than erroring out.
     pub fn wait(&self, timeout_ms: i32) -> io::Result<Ready> {
-        // Two watched fds ⇒ at most two ready events per wait.
-        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 2];
+        // The UDP and TUN fds, plus any added with `add` (AF_XDP sockets, one
+        // per RX queue the shard owns): room for an event from each, so a
+        // shard with many queues cannot crowd UDP or TUN out of a wait.
+        const ON_STACK: usize = 64;
+        let n = self
+            .registered
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(2);
+        let mut stack = [libc::epoll_event { events: 0, u64: 0 }; ON_STACK];
+        let mut heap = Vec::new();
+        let events: &mut [libc::epoll_event] = if n <= ON_STACK {
+            &mut stack[..]
+        } else {
+            heap.resize(n, libc::epoll_event { events: 0, u64: 0 });
+            &mut heap[..]
+        };
         // SAFETY: `self.epoll_fd` is a valid epoll fd. `events` is a valid,
-        // stack-allocated array whose length we pass as `maxevents`. The kernel
-        // writes at most `maxevents` initialised entries, which we read below.
+        // initialised array (on the stack or the heap) whose length we pass as
+        // `maxevents`. The kernel writes at most `maxevents` initialised
+        // entries, which we read below.
         let nfds = unsafe {
             libc::epoll_wait(
                 self.epoll_fd,
@@ -213,6 +243,8 @@ impl Epoll {
                 ready.udp = true;
             } else if fd == self.tun_fd {
                 ready.tun = true;
+            } else {
+                ready.other = true;
             }
         }
         Ok(ready)
@@ -268,6 +300,30 @@ mod tests {
             !after_tun.udp,
             "udp must not be reported when only tun was fed"
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "real sockets and epoll")]
+    fn many_ready_extra_fds_do_not_hide_udp_or_tun() {
+        // 80 readable "AF_XDP" fds, more than the old 16-event array and the
+        // 64 on the stack: the UDP and TUN fds must still be reported in the
+        // same wait.
+        let udp_rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tun_rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let ep = Epoll::new(udp_rx.as_raw_fd(), tun_rx.as_raw_fd()).unwrap();
+        let extra: Vec<UdpSocket> = (0..80)
+            .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        for (i, s) in extra.iter().enumerate() {
+            ep.add(s.as_raw_fd(), 1000 + i as u64).unwrap();
+            tx.send_to(b"x", s.local_addr().unwrap()).unwrap();
+        }
+        tx.send_to(b"u", udp_rx.local_addr().unwrap()).unwrap();
+        tx.send_to(b"t", tun_rx.local_addr().unwrap()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let r = ep.wait(200).unwrap();
+        assert!(r.udp && r.tun && r.other, "{r:?}");
     }
 
     #[test]
@@ -332,6 +388,37 @@ mod tests {
         assert!(ready.is_empty());
 
         // SAFETY: `rx` and `tx` are valid open pipe fds created by pipe(2) above.
+        unsafe {
+            libc::close(rx);
+            libc::close(tx);
+        }
+    }
+
+    #[test]
+    fn remove_counts_down_and_never_below_zero() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let epoll = Epoll::create().expect("create epoll");
+        let mut fds = [0; 2];
+        // SAFETY: `fds` is a valid 2-element array passed to pipe(2).
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+        }
+        let (rx, tx) = (fds[0], fds[1]);
+        epoll.add(rx, 7).expect("add");
+        assert_eq!(epoll.registered.load(Relaxed), 1);
+        epoll.remove(rx).expect("remove");
+        assert_eq!(epoll.registered.load(Relaxed), 0);
+        // Registered but not counted (a racing add/remove pair): the
+        // count stays at zero instead of wrapping.
+        epoll.add(rx, 7).expect("add again");
+        epoll.registered.store(0, Relaxed);
+        epoll.remove(rx).expect("remove again");
+        assert_eq!(epoll.registered.load(Relaxed), 0);
+        // A failed remove leaves the count alone.
+        epoll.registered.store(3, Relaxed);
+        assert!(epoll.remove(rx).is_err(), "rx is no longer registered");
+        assert_eq!(epoll.registered.load(Relaxed), 3);
+        // SAFETY: `rx` and `tx` are pipe fds created above.
         unsafe {
             libc::close(rx);
             libc::close(tx);

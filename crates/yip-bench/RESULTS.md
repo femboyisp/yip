@@ -497,9 +497,9 @@ Peak burst rates reach **21.56 Gbps (2.105 Mpps)** on 8 worker cores.
 - **0 Out-of-Order Packets:** Monotonic sequence verification per stream confirms strict FIFO delivery across all 64 TCP streams.
 - **0 Lock Contention:** Entire data pipeline operates without mutexes, rwlocks, or cross-core cache-line thrashing.
 
-## Way C: AF_XDP UMEM Pipeline Microbenchmarks (userspace; AF_XDP data path not implemented, #531)
+## Way C: AF_XDP UMEM Pipeline Microbenchmarks (userspace; not the driver=xdp data path, #531)
 
-> **Note (#529, #531):** `af_xdp_scale` is a userspace microbenchmark of the UMEM rings and in-place AEAD: it opens no AF_XDP socket and moves no packets through a NIC or the kernel, so its numbers are not tunnel throughput. The AF_XDP data path is not implemented yet (#531); `driver=xdp` runs on the kernel UDP socket.
+> **Note (#529, #531):** `af_xdp_scale` is a userspace microbenchmark of the UMEM rings and in-place AEAD: it opens no AF_XDP socket and moves no packets through a NIC or the kernel, so its numbers are not tunnel throughput. It is not the `driver=xdp` data path (#531).
 
 Generated: 2026-10-08 04:33 UTC
 Command: `cargo bench --bench af_xdp_scale -- --nocapture`
@@ -637,7 +637,7 @@ Regime E expands Galois Field arithmetic to a poly-vector SIMD hierarchy spannin
 Generated: 2026-10-08 08:05 UTC
 Harness: `cargo bench --bench af_xdp_scale -- --nocapture`
 
-> **Note (#529, #531):** `af_xdp_scale` is a userspace microbenchmark of the UMEM rings and in-place AEAD: it opens no AF_XDP socket and moves no packets through a NIC or the kernel, so its numbers are not tunnel throughput. The AF_XDP data path is not implemented yet (#531); `driver=xdp` runs on the kernel UDP socket.
+> **Note (#529, #531):** `af_xdp_scale` is a userspace microbenchmark of the UMEM rings and in-place AEAD: it opens no AF_XDP socket and moves no packets through a NIC or the kernel, so its numbers are not tunnel throughput. It is not the `driver=xdp` data path (#531).
 
 Evaluates multi-core scaling of the userspace UMEM pipeline with atomic chunked nonces, core-pinned symmetric flow routing, and lockless UMEM rings across 64 concurrent streams:
 
@@ -1003,7 +1003,7 @@ Evaluated across dedicated high-BDP network namespaces simulating a 2.0 Gbps phy
 
 ## Universal Kernel Compatibility: Demystifying Driver Tiers
 
-A common misconception is that `yip` requires `AF_XDP` to deliver high performance. It does not; `AF_XDP` is a planned optional Tier 3 accelerator (#531), not implemented yet:
+A common misconception is that `yip` requires `AF_XDP` to deliver high performance. It does not; `AF_XDP` is an optional, experimental Tier 3 data path (`driver=xdp`, #531), and in copy mode slower than the kernel socket:
 
 | Driver Tier | Implementation | Kernel / Hardware Requirements | Multi-Core Throughput | Privileges Required |
 | :--- | :--- | :--- | :---: | :--- |

@@ -5153,11 +5153,26 @@ fn udp_of(out: DispatchOut<'_>) -> Vec<EgressDatagram> {
     }
 }
 
+/// How often [`idle_run`] rekeys its pair, from `a`'s side: inside the 8-10
+/// minutes a real idle epoch lasts, and at least 4 step intervals (at most
+/// 2 minutes each) long.
+const IDLE_RUN_REKEY_MS: u64 = 9 * 60_000;
+
 /// An established pair that has moved one data packet, then idles for
 /// `minutes`, ticked every simulated second with all egress delivered.
+///
+/// `a` rekeys every [`IDLE_RUN_REKEY_MS`] exactly, and the pair's own rekey
+/// interval is set past the run so that no other rekey happens. A natural
+/// schedule would be random per session (spread by the connection tag, and
+/// the initiator picked by key order), so two runs would start their epochs
+/// at different times. Every epoch opens with a burst of control datagrams
+/// (path MTU probes and their acks) and keepalives run on a per-epoch clock,
+/// so runs on different schedules do not send the same number of datagrams:
+/// one whose last rekey lands in the final seconds has its burst cut short.
+/// On one schedule, runs that differ only in ratcheting must match exactly.
 fn idle_run(ratchet: bool, minutes: u64) -> IdleRun {
     use std::collections::HashMap;
-    let (mut a, mut b, ep_a, ep_b, _, _) = established_pm_pair(crate::epoch::IDLE_REKEY_MS);
+    let (mut a, mut b, ep_a, ep_b, _, _) = established_pm_pair(4 * 60 * 60_000);
     if !ratchet {
         current_dp_mut(&mut a).set_ratchet_supported(false);
         current_dp_mut(&mut b).set_ratchet_supported(false);
@@ -5188,6 +5203,13 @@ fn idle_run(ratchet: bool, minutes: u64) -> IdleRun {
             wire.extend(back.into_iter().map(|e| (!from_a, e)));
         }
         legacy(&mut a, &mut b);
+        if t % IDLE_RUN_REKEY_MS == 0 {
+            match &mut a.peers[0].state {
+                PeerSessionState::Established(epochs) => epochs.trigger_rekey(),
+                _ => panic!("not established"),
+            }
+            a.wake_peer(0);
+        }
         if let Some(out) = a.tick(t) {
             wire.extend(out.iter().map(|d| (true, d.clone())));
         }
@@ -5205,10 +5227,10 @@ fn idle_run(ratchet: bool, minutes: u64) -> IdleRun {
                 datagrams += 1;
             }
         }
-        // Idle epochs are rekeyed 8 minutes apart at the soonest, a few
-        // handshake datagrams each: fail at once on a rekey storm rather than
+        // Epochs are rekeyed IDLE_RUN_REKEY_MS apart, a few handshake
+        // datagrams each: fail at once on a rekey storm rather than
         // simulating the rest of it.
-        let most = usize::try_from(8 * (t / (8 * 60_000) + 1)).unwrap_or(usize::MAX);
+        let most = usize::try_from(8 * (t / IDLE_RUN_REKEY_MS + 1)).unwrap_or(usize::MAX);
         assert!(
             handshakes <= most,
             "{handshakes} handshake datagrams by {t} ms"
@@ -5255,7 +5277,7 @@ fn assert_data_both_ways(run: &mut IdleRun, t: u64) {
 }
 
 /// R4: an idle pair steps its keys for 30 minutes without sending a datagram
-/// more than one that never ratchets. A full rekey every 8-10 idle minutes
+/// more than one that never ratchets. A full rekey every 9 idle minutes
 /// starts an epoch back at step 0, so what counts is key changes over all of
 /// them.
 #[test]
@@ -5277,16 +5299,11 @@ fn idle_pair_ratchets_for_30_minutes_without_extra_packets() {
     assert!(on.key_changes >= 12, "key changes {}", on.key_changes);
     assert!(on.max_step >= 4, "max step {}", on.max_step);
     assert_eq!(off.key_changes, 0);
-    // The two runs are separate sessions, with their own random epoch
-    // lengths, so they differ by the phase of the keepalive clock where an
-    // epoch begins (at most a datagram a side each); inside one epoch, below,
-    // the counts are exactly equal.
-    assert!(
-        on.datagrams.abs_diff(off.datagrams) <= 2 * on.epochs,
-        "{} datagrams against {}",
-        on.datagrams,
-        off.datagrams
-    );
+    // Both runs rekey at the same times (see `idle_run`), so ratcheting may
+    // not change a single count.
+    assert_eq!((on.epochs, off.epochs), (4, 4));
+    assert_eq!(on.handshakes, off.handshakes);
+    assert_eq!(on.datagrams, off.datagrams);
     assert_data_both_ways(&mut on, 31 * 60_000);
 }
 

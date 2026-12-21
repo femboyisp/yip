@@ -511,7 +511,7 @@ yipd --crypto-workers 4 /etc/yip/yipd.conf
 > [!IMPORTANT]
 > **Universal Compatibility First: You Do NOT Need AF_XDP**
 > A common misconception is that `yip` requires `AF_XDP` kernel-bypass, root privileges, eBPF, and enterprise NICs to achieve line-rate throughput.
-> **This is entirely false.** An `AF_XDP` data path is planned (#531) but not implemented yet (`driver=xdp` runs on the kernel UDP socket), and `yip`'s **Tier 1 Default Driver** operates on standard, unprivileged Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). Standard sockets deliver **21.56 Gbps** across 8 cores and multi-gigabit single-stream line rates via the parallel crypto worker pool on any Linux 5.x/6.x kernel without custom NICs or eBPF.
+> **This is entirely false.** The `AF_XDP` data path (`driver=xdp`, #531) is opt-in and experimental, and in copy mode slower than the kernel socket, and `yip`'s **Tier 1 Default Driver** operates on standard, unprivileged Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). Standard sockets deliver **21.56 Gbps** across 8 cores and multi-gigabit single-stream line rates via the parallel crypto worker pool on any Linux 5.x/6.x kernel without custom NICs or eBPF.
 
 `yip` supports three interchangeable datapath driver backends within [`crates/yip-io`](../crates/yip-io). The protocol logic remains identical across all backends.
 
