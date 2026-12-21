@@ -30,7 +30,7 @@ Standard VPNs collapse the moment a physical link drops packets. WireGuard deliv
 
 **yip fixes this at the root.** It is a high-performance peer-to-peer mesh VPN in Rust that bakes Reed-Solomon forward error correction (FEC) directly into the datapath. Missing packets are reconstructed in-flight before the kernel TCP stack or user applications ever realize a drop occurred.
 
-Under the hood, yip pairs proactive loss recovery with a **multi-core sharded data plane** (an AF_XDP data path is planned, #531; `driver=xdp` currently runs on the kernel UDP socket), post-quantum **ML-KEM-768 handshakes** (with ML-KEM-1024 and ML-KEM-512 support), an online ***t*-of-*n* Decentralized Threshold CA** (RFC 9591 FROST), and authentic **Chrome TLS mimicry** to glide past aggressive DPI firewalls unnoticed.
+Under the hood, yip pairs proactive loss recovery with a **multi-core sharded data plane** (with an opt-in AF_XDP data path, `driver=xdp`), post-quantum **ML-KEM-768 handshakes** (with ML-KEM-1024 and ML-KEM-512 support), an online ***t*-of-*n* Decentralized Threshold CA** (RFC 9591 FROST), and authentic **Chrome TLS mimicry** to glide past aggressive DPI firewalls unnoticed.
 
 > [!TIP]
 > **Decentralized Threshold CA Hero Feature**:
@@ -343,7 +343,7 @@ A common misconception is that `yip` requires `AF_XDP` (kernel-bypass, root priv
 | :--- | :--- | :--- | :---: | :--- |
 | **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Any Linux kernel 5.x+, any cloud VPS | **21.56 Gbps** | **Standard unprivileged** (no root eBPF, no custom NICs) |
 | **Tier 2** | **`io_uring` Multishot Rings** | Linux kernel 6.x+, standard systems | **22.10 Gbps** | Unprivileged modern Linux ring buffers |
-| **Tier 3 (Planned, #531)** | **`AF_XDP`** | Not implemented yet: `driver=xdp` runs on the kernel UDP socket | Not measured | Requires root / CAP_NET_ADMIN & eBPF |
+| **Tier 3 (Opt-in)** | **`AF_XDP`** (`driver=xdp`) | Linux 5.4+; zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver) | Copy mode below the kernel socket; zero-copy about level with it to a few % ahead ([measured](docs/02-configuration.md#af_xdp-data-path-driverxdp)) | Requires root / CAP_NET_ADMIN & eBPF |
 | **Tier 0** | **Cross-Platform Userspace** | macOS (`utun`), iOS, Android, Windows | Device bound | Unprivileged mobile and desktop runtimes |
 
 ### 10-Contender Comparative Benchmark Matrix (2 Gbps Dedicated Link Under Loss)
@@ -437,7 +437,7 @@ Explore the full documentation curriculum organized by role and interest:
 | :--- | :--- | :--- |
 | [`01. Getting Started`](docs/01-getting-started.md) | **Beginner / Operator** | Platform requirements, installation, first tunnel setup, and CA mesh bootstrap |
 | [`02. Configuration Reference`](docs/02-configuration.md) | **Operator / Admin** | Comprehensive parameter reference, deployment recipes, and `yipctl` command guide |
-| [`03. Architecture & Internals`](docs/03-architecture.md) | **Developer / Architect** | Control vs data plane, sharded socket I/O (AF_XDP planned, #531), Cauchy RS-FEC, and FROST threshold CA |
+| [`03. Architecture & Internals`](docs/03-architecture.md) | **Developer / Architect** | Control vs data plane, sharded socket I/O (opt-in AF_XDP), Cauchy RS-FEC, and FROST threshold CA |
 | [`04. Security & Threat Model`](docs/04-security-and-threat-model.md) | **Security Reviewer** | Post-quantum hybrid handshake, adversary model, anti-DPI verification, and crypto ledger |
 | [`05. Benchmarks & Performance`](docs/05-benchmarking-and-performance.md) | **Researcher / Tester** | Real-world WAN test data, multi-core scaling charts, loss-recovery mathematical proofs |
 | [`06. Troubleshooting Runbook`](docs/06-troubleshooting.md) | **Operator / SRE** | Diagnostic flowcharts, MTU discovery issues, NAT traversal debugging, and telemetry inspection |

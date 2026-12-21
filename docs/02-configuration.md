@@ -82,7 +82,7 @@ sudo chmod 0600 /etc/yip/yipd.conf
 - `CAP_NET_ADMIN`: Allocate and configure TUN/TAP devices and interface IP addresses.
 - `CAP_NET_RAW`: Construct and bind low-level sockets.
 - `CAP_NET_BIND_SERVICE`: Bind privileged low-number ports (e.g. `443/UDP` or `443/TCP`).
-- `CAP_IPC_LOCK`: Lock memory pages for io_uring buffers (`ulimit -l unlimited`). The planned AF_XDP data path (#531) will need it for UMEM rings; today `driver=xdp` runs on the kernel UDP socket.
+- `CAP_IPC_LOCK`: Lock memory pages for io_uring buffers (`ulimit -l unlimited`). The AF_XDP data path (`driver=xdp`) needs it for its UMEM (16 MiB per RX queue at the default chunk size).
 
 ---
 
@@ -603,7 +603,23 @@ Also:
 - `YIP_EGRESS_POOL` source ports are not used for datagrams sent through AF_XDP: they leave from the listen port.
 - TOS/traffic class is 0, as on the kernel socket, which yipd does not mark either; the inner packet's ECN bits are not copied to the outer header on either path.
 
-**Performance: `driver=xdp` is opt-in and still slower than the kernel socket.** In copy mode (generic XDP, and native XDP on drivers without zero-copy, which includes veth and the mainline ENA driver), every datagram is copied into UMEM on send and on receive, each sent frame is a separate kernel buffer (no UDP GSO), and generic XDP wakes the socket per received frame. On EC2 (c7i.large pair, us-east-1 to us-west-2, kernel 7.0 with the in-tree ENA driver, medians of 3) it was about 8% below the same sharded loop on the kernel socket for TCP (2.78 against 3.03 Gbit/s, one stream) and about 3-4% below for unlimited UDP (1.63-1.65 against 1.70 Gbit/s delivered); native and generic attach measured the same. On veth (one shard, both daemons on their own cores) it reaches about 66% of that loop for TCP and 79% for UDP, because there the kernel socket's GSO buffer crosses the veth pair as one packet. AF_XDP zero-copy on ENA needs Amazon's out-of-tree driver (amzn-drivers 2.13 or later); it was not measured. Measure on your own NIC before using it.
+**Performance: `driver=xdp` is opt-in.** Measured on EC2 (c7i.4xlarge pair, us-east-1 to us-west-2, kernel 7.0, one RX queue and one shard, iperf3 through the tunnel, medians of 3 interleaved rounds; TCP buffers raised to 64 MiB, as the default 4 MiB `tcp_wmem` caps one stream at about 530 Mbit/s over that path):
+
+| | TCP x1 | TCP x4 | UDP, delivered |
+|---|---|---|---|
+| kernel socket, same sharded loop, host defaults (8 queues, MTU 9001) | 3.69 | 3.63 | 2.94 |
+| kernel socket, same loop, 1 queue, MTU 1500 | 3.40 | 3.12 | 2.94 |
+| AF_XDP copy (generic attach) | 3.37 | 3.32 | 2.80 |
+| AF_XDP zero-copy (native, Amazon's ENA driver 2.19) | 3.87 | 3.62 | 3.01 |
+
+(Gbit/s; yipd's shard was CPU-bound in every row.)
+
+- **Copy mode** (generic XDP, and native XDP on drivers without zero-copy: veth, the mainline ENA driver) is slower than the kernel socket: every datagram is copied into UMEM, and the kernel builds an skb per sent frame (no UDP GSO; a multi-buffer descriptor chain is one frame, so it cannot batch datagrams either). On EC2 that was about 8% below the kernel socket at its best for TCP and 5% for UDP; on veth it is further behind, because there the kernel socket's GSO buffer crosses the pair as one packet.
+- **Zero-copy** removes the per-frame skb. With Amazon's out-of-tree ENA driver (amzn-drivers 2.13 or later, built with DKMS; the mainline driver has no AF_XDP zero-copy) it was ahead of the kernel socket for TCP x1 (+5%) and UDP (+2%) and level for TCP x4, and 14-16% ahead of the kernel socket for TCP on the same one-queue, MTU 1500 setup. On ENA it needs an MTU of about 3500 or less (above that the zero-copy bind fails with `EINVAL`, as ENA's zero-copy has no multi-buffer,, and yipd binds copy mode and says why on the startup line); the measurements used one queue. Binding or releasing a zero-copy socket on ENA restarts the interface (`ena_down`/`ena_up`), so starting or stopping yipd briefly drops all traffic on that NIC, SSH included.
+- The receive checks yipd does in place of the kernel's (UDP checksum, martian sources) cost about 2-3% of UDP throughput when the receiving shard is CPU-bound.
+- `YIP_XDP_BIND=copy` forces a copy bind under native attach, to compare the two modes on one NIC.
+
+Measure on your own NIC before using it.
 
 ---
 

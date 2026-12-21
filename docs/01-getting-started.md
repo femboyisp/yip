@@ -68,7 +68,7 @@ For comprehensive configuration directives and wire protocol internals, refer to
 | `CAP_NET_ADMIN` | Create, configure, and manipulate TUN/TAP devices and interface IP addresses |
 | `CAP_NET_RAW` | Bind raw network sockets and construct low-overhead frames |
 | `CAP_BPF` | Load and attach eBPF programs for socket steering and packet classification |
-| `CAP_IPC_LOCK` | Lock memory pages (`mlock`) for io_uring buffers (and, once #531 lands, AF_XDP UMEM rings) |
+| `CAP_IPC_LOCK` | Lock memory pages (`mlock`) for io_uring buffers and AF_XDP UMEM rings (`driver=xdp`) |
 
 > [!IMPORTANT]
 > **Locked Memory Limit (`LimitMEMLOCK` / `ulimit -l`):**
@@ -88,7 +88,7 @@ sudo setcap 'cap_net_admin,cap_net_raw,cap_bpf,cap_ipc_lock+ep' /usr/local/bin/y
 | :--- | :--- | :--- |
 | **Linux 5.15+** | Vectorized Sockets | Baseline datapath. Uses `recvmmsg(2)` and `sendmmsg(2)` with `UDP_SEGMENT` Generic Segmentation Offload (GSO). |
 | **Linux 6.1+** *(Recommended)* | `io_uring` | Asynchronous completion rings for socket I/O. |
-| *Planned (#531)* | `AF_XDP` (copy mode and zero-copy) | Not implemented yet: `driver=xdp` attaches no XDP program and runs on the kernel UDP socket. |
+| *Opt-in* (Linux 5.4+; multi-buffer 6.6+) | `AF_XDP` (copy mode and zero-copy) | `driver=xdp`: tunnel datagrams through AF_XDP rings. Copy mode is slower than the kernel socket; zero-copy needs a driver that has it (for EC2, Amazon's out-of-tree ENA driver). See [Configuration: AF_XDP data path](02-configuration.md#af_xdp-data-path-driverxdp). |
 
 ---
 
