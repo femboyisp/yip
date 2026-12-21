@@ -107,7 +107,42 @@ chown -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl
 
 Anything still listed afterwards (a hard link, say) is not `yip-ctrl`'s to have: remove it. A root-owned `lost+found`, as on a dedicated mount, is left alone. The runit service also checks for the admin token, as OpenRC does, and retries every 10 s while it is missing instead of every second.
 
-The packages are not signed yet, so each package manager needs to be told to accept them. Check them against `SHA256SUMS` first.
+#### Signed APT and DNF repositories
+
+Each release is also published to signed APT and DNF repositories at <https://femboyisp.github.io/yip/> (x86_64, aarch64 and armv7; the latest release). The signing key is at <https://femboyisp.github.io/yip/yip.asc> (binary keyring: `yip.gpg`). Debian and Ubuntu:
+
+```sh
+sudo curl -fsSLo /usr/share/keyrings/yip.gpg https://femboyisp.github.io/yip/yip.gpg
+sudo curl -fsSLo /etc/apt/sources.list.d/yip.sources https://femboyisp.github.io/yip/yip.sources
+sudo apt update && sudo apt install yip
+```
+
+`yip.sources` is a deb822 source; the one-line form is:
+
+```
+deb [signed-by=/usr/share/keyrings/yip.gpg] https://femboyisp.github.io/yip/apt stable main
+```
+
+Fedora and RHEL (dnf checks both the package and the repository metadata signatures):
+
+```sh
+sudo curl -fsSLo /etc/yum.repos.d/yip.repo https://femboyisp.github.io/yip/yip.repo
+sudo dnf install yip
+```
+
+```ini
+[yip]
+name=yip
+baseurl=https://femboyisp.github.io/yip/rpm
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://femboyisp.github.io/yip/yip.asc
+```
+
+#### Package files
+
+The package files attached to a release are not signed, so each package manager needs to be told to accept them. Check them against `SHA256SUMS` first.
 
 | Distribution | Install |
 | :--- | :--- |
@@ -115,6 +150,7 @@ The packages are not signed yet, so each package manager needs to be told to acc
 | Fedora, RHEL, openSUSE | `sudo dnf install --nogpgcheck ./yip-<version>-1.x86_64.rpm` |
 | Alpine | `sudo apk add --allow-untrusted ./yip_<version>-r1_x86_64.apk` |
 | Arch | the release's `PKGBUILD` (AUR package `yip-bin`): `makepkg -si` |
+| Void | the release's `void-srcpkg-yip.tar.gz`: unpack it into `void-packages/srcpkgs/`, then `./xbps-src pkg yip` and `sudo xbps-install --repository hostdir/binpkgs yip`. The runit services are `/etc/sv/yipd`, `yip-rendezvous` and `yip-ctrl` (settings in `/etc/default/`); enable one with `ln -s /etc/sv/yipd /var/service/` |
 
 Then:
 
@@ -254,7 +290,15 @@ sudo cp example.config /etc/yip/yipd.conf.example
 
 ### Option D: Container / Docker Deployment
 
-For containerized environments, run `yipd` with network administration privileges and TUN device access:
+Each release publishes multi-arch images (linux/amd64, linux/arm64) to GHCR, built from the release's static binaries: `ghcr.io/femboyisp/yipd`, `ghcr.io/femboyisp/yip-rendezvous` and `ghcr.io/femboyisp/yip-ctrl`, tagged `<version>`, `<major>.<minor>` and `latest`. They carry SBOM and SLSA provenance attestations and are signed with cosign (keyless, from the release workflow). Verify one with:
+
+```sh
+cosign verify ghcr.io/femboyisp/yipd:latest \
+  --certificate-identity-regexp '^https://github.com/femboyisp/yip/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Run `yipd` with network administration privileges and TUN device access:
 
 ```sh
 docker run -d \
@@ -267,8 +311,19 @@ docker run -d \
   --cap-add=IPC_LOCK \
   --device /dev/net/tun:/dev/net/tun \
   -v /etc/yip:/etc/yip:ro \
-  ghcr.io/femboyisp/yip:latest
+  ghcr.io/femboyisp/yipd:latest
 ```
+
+`yip-ctrl` runs as uid 10001 with its database in the `/var/lib/yip-ctrl` volume and the admin token read from `/run/secrets/yip-ctrl-admin-token`; publish its port only to a TLS-terminating proxy or a private network:
+
+```sh
+docker run -d --name yip-ctrl -p 127.0.0.1:8080:8080 \
+  -v yip-ctrl:/var/lib/yip-ctrl \
+  -v /etc/yip-ctrl/admin-token:/run/secrets/yip-ctrl-admin-token:ro \
+  ghcr.io/femboyisp/yip-ctrl:latest
+```
+
+The repository's top-level `Dockerfile` builds the same stages from source (`docker build --target yipd .`).
 
 ### Option E: Embedding as a Rust SDK / Library
 

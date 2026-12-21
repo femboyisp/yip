@@ -1,0 +1,51 @@
+# Template file for 'yip'
+#
+# Rendered by packaging/void/render-template.sh from template.in; do not edit
+# the rendered copy. It repackages the static musl binaries of a GitHub
+# release (as the AUR yip-bin does), so it builds in seconds and needs no
+# Rust toolchain.
+pkgname=yip
+version=@VERSION@
+revision=1
+archs="x86_64* aarch64* armv7l*"
+short_desc="Obfuscated, loss-tolerant mesh VPN"
+maintainer="FEMBOY CYBER NETWORKS LLC <security@femboy.zip>"
+license="AGPL-3.0-or-later"
+homepage="https://github.com/femboyisp/yip"
+changelog="https://raw.githubusercontent.com/femboyisp/yip/main/CHANGELOG.md"
+# yipd's control socket groups (contrib/sysusers/yip.conf). The yip-ctrl user
+# is made by INSTALL: the system_accounts trigger cannot take a hyphen.
+system_groups="yip yip-operators"
+make_dirs="/etc/yip 0755 root root"
+conf_files="/etc/default/yip-rendezvous /etc/default/yip-ctrl"
+# Static binaries, already stripped.
+nostrip=yes
+
+case "$XBPS_TARGET_MACHINE" in
+	x86_64*) _triplet=x86_64-unknown-linux-musl; checksum=@SHA256_X86_64@ ;;
+	aarch64*) _triplet=aarch64-unknown-linux-musl; checksum=@SHA256_AARCH64@ ;;
+	armv7l*) _triplet=armv7-unknown-linux-musleabihf; checksum=@SHA256_ARMV7@ ;;
+esac
+distfiles="@BASE@yip-v${version}-${_triplet}.tar.gz"
+
+do_install() {
+	local b s FILESDIR="$wrksrc/sv"
+	for b in yipd yip-ca yip-rendezvous yip-ctrl; do
+		vbin "$b"
+	done
+	vinstall example.config 644 usr/share/yip
+	vdoc README.md
+	vlicense LICENSE
+	vinstall contrib/default/yip-rendezvous 644 etc/default
+	vinstall contrib/default/yip-ctrl 644 etc/default
+
+	# The runit services from contrib/runit, pointed at /usr/bin; vsv takes
+	# them from FILESDIR, set above. Nothing is enabled: link
+	# /etc/sv/<service> into /var/service once it is configured.
+	mkdir -p sv
+	for s in yipd yip-rendezvous yip-ctrl; do
+		cp -r "contrib/runit/$s" sv/
+		sed -i 's#/usr/local/bin/#/usr/bin/#g' "sv/$s/run"
+		vsv "$s"
+	done
+}

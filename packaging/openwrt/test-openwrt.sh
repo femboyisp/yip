@@ -16,7 +16,10 @@ if [ $# -ne 2 ]; then
 fi
 image=$1 pkgs=$(realpath "$2")
 
-docker run --rm -v "$pkgs:/pkgs:ro" "$image" sh -euc '
+# procd cannot run in the container, so the init scripts are checked and
+# yip-rendezvous is started in the foreground instead. No TTY, stdin closed
+# and its own session: nothing in the container can reach the terminal.
+setsid -w docker run --rm -v "$pkgs:/pkgs:ro" "$image" sh -euc '
 	mkdir -p /var/lock /var/run
 	if command -v opkg >/dev/null; then
 		opkg update >/dev/null
@@ -47,6 +50,14 @@ docker run --rm -v "$pkgs:/pkgs:ro" "$image" sh -euc '
 		/etc/init.d/$s disable
 	done
 	ls /lib/modules/*/tun.ko >/dev/null 2>&1 || { echo "FAIL: kmod-tun not installed"; exit 1; }
+
+	# Foreground start, with the arguments the init script would pass.
+	/usr/bin/yip-rendezvous --listen-udp 127.0.0.1:4433 --allow-unsigned >/tmp/rv.log 2>&1 &
+	rv=$!
+	sleep 3
+	kill -0 "$rv" 2>/dev/null || { echo "FAIL: yip-rendezvous exited"; cat /tmp/rv.log; exit 1; }
+	kill "$rv"
+	wait "$rv" 2>/dev/null || true
 
 	remove
 	test ! -e /usr/bin/yipd || { echo "FAIL: yipd left after removal"; exit 1; }
