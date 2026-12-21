@@ -168,7 +168,9 @@ impl BpfInsn {
     /// `if dst > imm goto off` (unsigned; `imm` must be non-negative, as it
     /// is sign-extended).
     pub const fn jgt_imm(dst: u8, imm: i32, off: i16) -> Self {
-        Self::new(BPF_JMP | BPF_JGT | BPF_K, dst, 0, off, imm)
+        // Disjoint bits, so `+` is `|`: written as `+` because `|` and `^`
+        // would be indistinguishable to mutation testing (as in `jne_reg`).
+        Self::new(BPF_JMP + BPF_JGT + BPF_K, dst, 0, off, imm)
     }
 
     pub const fn jne_imm(dst: u8, imm: i32, off: i16) -> Self {
@@ -435,6 +437,16 @@ impl XdpFilterSpec {
     /// This spec with `xsk_map_fd` replaced.
     fn with_xsk_map(self, xsk_map_fd: RawFd) -> Self {
         Self { xsk_map_fd, ..self }
+    }
+
+    /// This spec for the program of one attach mode: with the XSK map, and
+    /// multi-buffer-aware only if it asks for that and the mode wants it
+    /// (`frags`: native mode, see [`attach_for_mode`]).
+    fn for_mode(self, xsk_map_fd: RawFd, frags: bool) -> Self {
+        Self {
+            frags: self.frags && frags,
+            ..self.with_xsk_map(xsk_map_fd)
+        }
     }
 }
 
@@ -1330,10 +1342,7 @@ impl XdpRedirectFilter {
         spec: XdpFilterSpec,
     ) -> io::Result<Self> {
         Self::attach_inner(ifname, queue_fds, flags, |map_fd, frags| {
-            bpf_prog_load_xdp_filtered(&XdpFilterSpec {
-                frags: spec.frags && frags,
-                ..spec.with_xsk_map(map_fd)
-            })
+            bpf_prog_load_xdp_filtered(&spec.for_mode(map_fd, frags))
         })
     }
 
@@ -1634,6 +1643,44 @@ mod tests {
     fn null_fd() -> RawFd {
         use std::os::fd::IntoRawFd;
         std::fs::File::open("/dev/null").unwrap().into_raw_fd()
+    }
+
+    #[test]
+    fn a_spec_is_frags_aware_only_when_it_and_the_mode_both_want_it() {
+        let spec = |frags| XdpFilterSpec {
+            listen_port: 4529,
+            xsk_map_fd: -1,
+            mac_map_fd: 4,
+            local_v4_fd: Some(5),
+            local_v6_fd: Some(6),
+            max_frame: 1500,
+            frags,
+        };
+        for (asked, mode, want) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            let s = spec(asked).for_mode(9, mode);
+            assert_eq!(s.frags, want, "asked {asked}, mode {mode}");
+            assert_eq!(
+                s,
+                XdpFilterSpec {
+                    xsk_map_fd: 9,
+                    frags: want,
+                    ..spec(asked)
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_filter_reports_whether_its_program_is_frags_aware() {
+        let mut f = XdpRedirectFilter::new(-1, -1);
+        assert!(!f.frags());
+        f.frags = true;
+        assert!(f.frags());
     }
 
     #[test]

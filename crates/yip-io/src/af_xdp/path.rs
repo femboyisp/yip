@@ -556,7 +556,8 @@ impl XskQueue {
         if self.tx_free.len() < segs {
             return Err(StageErr::Full);
         }
-        let payload = u32::try_from(payload).unwrap_or(TX_CONT - 1);
+        // A payload is at most MAX_WIRE_DATAGRAM bytes, far below TX_CONT.
+        let payload = payload as u32;
         if segs == 1 {
             let Some(chunk) = self.tx_free.pop() else {
                 return Err(StageErr::Full);
@@ -1611,6 +1612,14 @@ mod tests {
         fn slot(&self, i: u32) -> *mut T {
             // SAFETY: masked index, inside the `size`-entry array.
             unsafe { self.descs.add((i & (self.size - 1)) as usize) }
+        }
+
+        /// The entry `i` places past the consumer index (not consumed).
+        fn slot_at(&self, i: u32) -> T {
+            let (_, c) = self.idx();
+            // SAFETY: masked index inside the live mapping; the test reads
+            // an entry the queue published and nobody else writes.
+            unsafe { self.slot(c.load(Ordering::Acquire).wrapping_add(i)).read() }
         }
 
         /// Entries on the ring.
@@ -3228,5 +3237,39 @@ mod tests {
         assert_eq!(ld(&r.c().rx_bad_checksum), 3);
         assert_eq!(ld(&r.c().rx_malformed), 0);
         assert_eq!(ld(&r.c().rx_martian), 0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_chain_is_staged_only_when_the_ring_has_room_for_every_descriptor() {
+        // A kernel that completes frames before it takes them off the TX
+        // ring: the chunk pool is free again while the ring is not, so the
+        // ring's room is what limits staging.
+        let n = sa("127.0.0.1:9");
+        let fb = udp("127.0.0.1:0");
+        for (on_ring, staged_big) in [(1usize, true), (2, false)] {
+            let mut r = rig_mb(cfg(4, 2048), true, false);
+            r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+            let first: Vec<_> = (0..on_ring).map(|i| (n, fill(10, i as u8))).collect();
+            r.send(&first, fb.as_raw_fd()).unwrap();
+            assert_eq!(r.k[0].tx.len() as usize, on_ring);
+            // Complete those chunks without consuming the ring.
+            let chunks: Vec<u64> = (0..on_ring)
+                .map(|i| r.k[0].tx.slot_at(i as u32).addr)
+                .collect();
+            r.k[0].comp.produce(&chunks);
+            r.path.service();
+            assert_eq!(r.path.queues[0].tx_free.len(), 4);
+            // A small frame, then a two-descriptor one: three slots needed,
+            // 4 - on_ring free.
+            r.send(&[(n, fill(10, 9)), (n, fill(2030, 7))], fb.as_raw_fd())
+                .unwrap();
+            assert_eq!(
+                ld(&r.c().tx_multi_buffer),
+                u64::from(staged_big),
+                "{on_ring} on the ring"
+            );
+            assert_eq!(ld(&r.c().tx_ring_full), u64::from(!staged_big));
+        }
     }
 }

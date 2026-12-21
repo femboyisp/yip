@@ -1254,6 +1254,11 @@ fn sockopt_failed(ret: libc::c_int) -> bool {
 }
 
 /// `if_nametoindex(3)` returns 0 when no interface has that name.
+/// Whether `bind(2)` returned success (0; failure is -1 with errno set).
+fn bind_succeeded(ret: libc::c_int) -> bool {
+    ret == 0
+}
+
 fn no_such_interface(ifindex: u32) -> bool {
     ifindex == 0
 }
@@ -1520,7 +1525,7 @@ impl XskSocket {
                     std::mem::size_of::<libc::sockaddr_xdp>() as libc::socklen_t,
                 )
             };
-            if rc == 0 {
+            if bind_succeeded(rc) {
                 let (mode, sg, need_wakeup) = bind_outcome(flags);
                 let fd = sock_guard.into_raw();
                 return Ok(Self {
@@ -1911,10 +1916,20 @@ mod tests {
 
     #[test]
     fn a_fallback_socket_has_no_bind_features() {
-        let s = XskSocket::fallback();
+        let mut s = XskSocket::fallback();
         assert!(!s.multi_buffer());
         assert!(!s.need_wakeup());
         assert_eq!(s.zero_copy_refused(), None);
+        // The accessors report what the bind recorded.
+        s.sg = true;
+        s.need_wakeup = true;
+        s.zero_copy_refused = Some("Invalid argument (os error 22)".to_string());
+        assert!(s.multi_buffer());
+        assert!(s.need_wakeup());
+        assert_eq!(
+            s.zero_copy_refused(),
+            Some("Invalid argument (os error 22)")
+        );
     }
 
     // `try_bind_with_mode` only gets past `socket(AF_XDP)` as root, so these
@@ -1925,6 +1940,13 @@ mod tests {
         assert!(socket_failed(-1));
         assert!(!socket_failed(0));
         assert!(!socket_failed(3));
+    }
+
+    #[test]
+    fn bind_succeeds_only_on_zero() {
+        assert!(bind_succeeded(0));
+        assert!(!bind_succeeded(-1));
+        assert!(!bind_succeeded(1));
     }
 
     #[test]
