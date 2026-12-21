@@ -40,6 +40,10 @@
 #   (which attached the redirect before #529) and 1: the tunnel comes up,
 #   both daemons say the settings are ignored, and no XDP program is
 #   attached to a0 or b0.
+# - jumbo: direct veth at MTU 9000, xdp_mode=native, 2048-byte chunks and a
+#   1960-byte tunnel MTU (#542): native XDP attaches (frags-aware program),
+#   the sockets bind multi-buffer, and over a flood of large pings A's
+#   multi-buffer counters rose by at least 200 each way, on the rings.
 #
 # Optional: IPERF_SECS=<n> also runs iperf3 through the tunnel for each case
 # and prints the rate. DRIVERS adds kernel-socket runs on the same topology
@@ -56,11 +60,14 @@ YIPD="$(readlink -f "$YIPD")"
 SHARD_COUNTS="${SHARD_COUNTS:-1 2}"
 TOPOLOGIES="${TOPOLOGIES:-direct routed nat}"
 DRIVERS="${DRIVERS:-xdp}"
-EXTRA="${EXTRA-filter pmtu ifname}"
+EXTRA="${EXTRA-filter pmtu ifname jumbo}"
 IPERF_SECS="${IPERF_SECS:-}"
 IPERF_ARGS="${IPERF_ARGS:-}"
 # XDP_MODE: xdp_mode= for the daemons (generic, native or auto).
 XDP_MODE="${XDP_MODE:-generic}"
+# UNDERLAY_MTU: MTU of every veth (default: the kernel's 1500). At 9000,
+# native XDP on veth only attaches with a frags-aware program (#542).
+UNDERLAY_MTU="${UNDERLAY_MTU:-}"
 PERF_DIR="${PERF_DIR:-}"
 PERF_WIDE="${PERF_WIDE:-}"
 CPU_A="${CPU_A:-}"
@@ -107,6 +114,11 @@ fail() {
     FAILED=1
 }
 
+# set_mtu <ns> <if>: UNDERLAY_MTU on the link, when set.
+set_mtu() {
+    [ -z "$UNDERLAY_MTU" ] || ip -n "$1" link set "$2" mtu "$UNDERLAY_MTU"
+}
+
 # setup_topology <topology> <queues>; sets EP_A / EP_B (what each peer dials)
 # and IF_A / IF_B.
 setup_topology() {
@@ -124,6 +136,8 @@ setup_topology() {
         ip -n $NS_A link set a0 up
         ip -n $NS_B link set b0 up
         EP_A=10.51.0.1 EP_B=10.51.0.2
+        set_mtu $NS_A a0
+        set_mtu $NS_B b0
     else
         ip netns add $NS_R
         ip -n $NS_R link set lo up
@@ -140,6 +154,10 @@ setup_topology() {
         ip -n $NS_A route add default via 10.51.1.1
         ip -n $NS_B route add default via 10.51.2.1
         ip netns exec $NS_R sysctl -qw net.ipv4.ip_forward=1
+        set_mtu $NS_A a0
+        set_mtu $NS_B b0
+        set_mtu $NS_R ra
+        set_mtu $NS_R rb
         EP_A=10.51.1.2 EP_B=10.51.2.2
         if [ "$topo" = nat ]; then
             local ipt=(ip netns exec $NS_R iptables -t nat)
@@ -463,6 +481,85 @@ run_pmtu_case() {
     fi
     stop_daemons
     del_ns
+}
+
+# jumbo (#542): direct veth at MTU 9000, native XDP, 2048-byte chunks
+# (YIP_XDP_CHUNK_SIZE) and a 1960-byte tunnel MTU, so a full-size tunnel
+# datagram's frame is longer than a chunk takes: it arrives over chained RX
+# descriptors and leaves over two TX descriptors. Native XDP only attaches
+# at this MTU with the frags-aware program.
+run_jumbo_case() {
+    local tag="jumbo" ok=0 side ka kb
+    echo "--- $tag"
+    local saved_mtu="$UNDERLAY_MTU" saved_mode="$XDP_MODE"
+    UNDERLAY_MTU=9000 XDP_MODE=native
+    setup_topology direct 1
+    ka="$("$YIPD" --genkey)"
+    kb="$("$YIPD" --genkey)"
+    conf "$(k private "$ka")" "$(k public "$ka")" a0 1 \
+        "$(k public "$kb")" "$EP_B" "$(k pq_public "$kb")" xdp "$TMP/a.sock" >"$TMP/a.conf"
+    conf "$(k private "$kb")" "$(k public "$kb")" b0 1 \
+        "$(k public "$ka")" "$EP_A" "$(k pq_public "$ka")" xdp "$TMP/b.sock" >"$TMP/b.conf"
+    sed -i 's/^mtu=.*/mtu=1960/' "$TMP/a.conf" "$TMP/b.conf"
+    rm -f "$TMP/a.sock" "$TMP/b.sock"
+    YIP_XDP_CHUNK_SIZE=2048 YIP_XDP_DEBUG=1 ip netns exec $NS_A "$YIPD" "$TMP/a.conf" >"$TMP/a.log" 2>&1 &
+    PID_A=$!
+    YIP_XDP_CHUNK_SIZE=2048 YIP_XDP_DEBUG=1 ip netns exec $NS_B "$YIPD" "$TMP/b.conf" >"$TMP/b.log" 2>&1 &
+    PID_B=$!
+    for _ in $(seq 1 50); do
+        ip -n $NS_A link show $TUN >/dev/null 2>&1 \
+            && ip -n $NS_B link show $TUN >/dev/null 2>&1 && break
+        sleep 0.2
+    done
+    ip -n $NS_A addr add 10.52.0.1/24 dev $TUN && ip -n $NS_A link set $TUN up || true
+    ip -n $NS_B addr add 10.52.0.2/24 dev $TUN && ip -n $NS_B link set $TUN up || true
+    for _ in $(seq 1 15); do
+        if ip netns exec $NS_A ping -c 1 -W 1 -s 1900 10.52.0.2 >/dev/null 2>&1; then
+            ok=1
+            break
+        fi
+    done
+    [ "$ok" -eq 1 ] || fail "$tag: no large ping across the tunnel"
+    for side in a b; do
+        if grep -q "AF_XDP data path on ${side}0: 1 RX queue, 2048-byte chunks, sockets bound in copy mode (multi-buffer.*attached in native mode (frags-aware)" "$TMP/$side.log"; then
+            echo "[PASS] $tag: yipd-$side attaches native XDP at MTU 9000 with multi-buffer sockets"
+        else
+            fail "$tag: yipd-$side did not come up native with multi-buffer: $(grep 'driver=xdp' "$TMP/$side.log" | head -n1)"
+        fi
+    done
+    ip netns exec $NS_A ping -c 3 -i 0.3 -W 1 -s 1900 10.52.0.2 >/dev/null 2>&1 || true
+    local rx0 tx0 mrx0 mtx0 rx1 tx1 mrx1 mtx1 k0 k1
+    rx0="$(xsk_count "$TMP/a.sock" rx_packets)"
+    tx0="$(xsk_count "$TMP/a.sock" tx_packets)"
+    mrx0="$(xsk_count "$TMP/a.sock" rx_multi_buffer)"
+    mtx0="$(xsk_count "$TMP/a.sock" tx_multi_buffer)"
+    read -r -a k0 <<<"$(udp_snmp $NS_A)"
+    ip netns exec $NS_A ping -f -c $FLOOD -W 1 -s 1928 10.52.0.2 >/dev/null 2>&1 \
+        || fail "$tag: large ping flood lost packets"
+    sleep 1.5
+    rx1="$(xsk_count "$TMP/a.sock" rx_packets)"
+    tx1="$(xsk_count "$TMP/a.sock" tx_packets)"
+    mrx1="$(xsk_count "$TMP/a.sock" rx_multi_buffer)"
+    mtx1="$(xsk_count "$TMP/a.sock" tx_multi_buffer)"
+    read -r -a k1 <<<"$(udp_snmp $NS_A)"
+    echo "      A over $FLOOD large pings: AF_XDP rx +$((rx1 - rx0)) (multi-buffer +$((mrx1 - mrx0))) tx +$((tx1 - tx0)) (multi-buffer +$((mtx1 - mtx0))); kernel UDP in +$((k1[0] - k0[0])) out +$((k1[1] - k0[1]))"
+    if [ $((mrx1 - mrx0)) -ge $FLOOD ] && [ $((mtx1 - mtx0)) -ge $FLOOD ] \
+        && [ $((rx1 - rx0)) -ge $FLOOD ] && [ $((tx1 - tx0)) -ge $FLOOD ] \
+        && [ $((k1[0] - k0[0])) -lt 20 ] && [ $((k1[1] - k0[1])) -lt 20 ]; then
+        echo "[PASS] $tag: large datagrams crossed the rings over chained descriptors both ways"
+    else
+        fail "$tag: large datagrams did not cross the rings chained"
+    fi
+    if [ "$FAILED" -ne 0 ]; then
+        echo "--- yipd-a log"; cat "$TMP/a.log"
+        echo "--- yipd-b log"; cat "$TMP/b.log"
+    fi
+    stop_daemons
+    if xdp_left $NS_A a0; then
+        fail "$tag: an XDP program is still attached to a0 after SIGTERM"
+    fi
+    del_ns
+    UNDERLAY_MTU="$saved_mtu" XDP_MODE="$saved_mode"
 }
 
 run_ifname_case() {

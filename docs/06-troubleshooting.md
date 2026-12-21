@@ -633,8 +633,10 @@ e4b1029c...890123                      203.0.113.50:443       32ms     Establish
 `driver=xdp` (or `xdp=true`, `--xdp`) is opt-in and experimental (#531). At startup `yipd` prints one line. When the data path is up:
 
 ```text
-yipd: driver=xdp (xdp_mode=<mode>): AF_XDP data path on <if>: <n> RX queues, sockets bound in <copy|zero-copy> mode, XDP program attached in <generic|native> mode; queues by shard: ...
+yipd: driver=xdp (xdp_mode=<mode>): AF_XDP data path on <if>: <n> RX queues, <2048|4096>-byte chunks, sockets bound in <copy|zero-copy> mode (<multi-buffer|single-buffer>[, need-wakeup]), XDP program attached in <generic|native> mode (<frags-aware|single-buffer frames only>), <n> frames per TX kick; queues by shard: ...
 ```
+
+`single-buffer` means the kernel or driver refused `XDP_USE_SG` (before Linux 6.6, or a zero-copy driver without multi-buffer): frames longer than a chunk then go through the kernel socket. If native mode fails to attach with `Numerical result out of range` on a jumbo-MTU link, the kernel refused the frags-aware program (before Linux 5.18) and the driver will not take a single-buffer program at that MTU; lower the MTU or use `xdp_mode=generic`.
 
 Each resolved next hop gets a line `yipd: driver=xdp: frames to <peer> go to <mac> ...`. If setup fails, the line is `yipd: warning: driver=xdp (xdp_mode=<mode>): AF_XDP setup on <if> failed: <step>: <OS error>; no XDP program is attached and tunnel traffic uses the kernel UDP socket`. `xdp_ifname=` (or `YIP_XDP_IFNAME`) and `xdp_mode=` without `driver=xdp` are ignored, whatever the shard count or transport, with one line such as `yipd: warning: xdp_ifname=<if>, xdp_mode=<mode> ignored: ...`.
 

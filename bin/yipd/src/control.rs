@@ -3391,7 +3391,12 @@ pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                     path.tx_ring_full,
                     path.tx_build_errors
                 )?;
-                writeln!(out, "  {:<24} {}", "TX Send Errors:", path.tx_errors)
+                writeln!(out, "  {:<24} {}", "TX Send Errors:", path.tx_errors)?;
+                writeln!(
+                    out,
+                    "  {:<24} rx {} tx {}",
+                    "Multi-buffer Frames:", path.rx_multi_buffer, path.tx_multi_buffer
+                )
             };
             wr(print())
         }

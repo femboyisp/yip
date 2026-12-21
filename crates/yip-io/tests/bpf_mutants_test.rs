@@ -58,6 +58,9 @@ impl Maps {
 
 struct Vm<'a> {
     pkt: &'a [u8],
+    /// What `bpf_xdp_get_buff_len` answers: the whole frame, of which `pkt`
+    /// is the first buffer.
+    buff_len: u64,
     maps: &'a Maps,
     stack: [u8; 512],
     values: Vec<Vec<u8>>,
@@ -204,6 +207,10 @@ impl Vm<'_> {
                             redirected = true;
                             4 // XDP_REDIRECT
                         }
+                        188 => {
+                            assert_eq!(self.r(1), CTX, "bpf_xdp_get_buff_len(ctx)");
+                            self.buff_len
+                        }
                         f => panic!("helper {f}"),
                     };
                     // Helper calls clobber r1-r5.
@@ -226,9 +233,16 @@ impl Vm<'_> {
 }
 
 fn run(prog: &[BpfInsn], frame: &[u8]) -> Verdict {
+    run_mb(prog, frame, frame.len())
+}
+
+/// Run over a multi-buffer frame of `total` bytes whose first buffer is
+/// `first`.
+fn run_mb(prog: &[BpfInsn], first: &[u8], total: usize) -> Verdict {
     let maps = Maps::ours();
     Vm {
-        pkt: frame,
+        pkt: first,
+        buff_len: total as u64,
         maps: &maps,
         stack: [0; 512],
         values: Vec::new(),
@@ -337,6 +351,7 @@ fn spec(v4: bool, v6: bool) -> XdpFilterSpec {
         local_v4_fd: v4.then_some(V4_MAP),
         local_v6_fd: v6.then_some(V6_MAP),
         max_frame: MAX_FRAME,
+        frags: false,
     }
 }
 
@@ -522,6 +537,53 @@ fn filtered_program_takes_only_our_frames() {
         // Still ours after another frame's lookups.
         assert_eq!(run(&prog, &V6::default().frame()), take(v6));
     }
+}
+
+#[test]
+fn frags_program_takes_the_same_single_buffer_frames() {
+    for (v4, v6) in [(true, true), (true, false), (false, true)] {
+        let prog = bpf_prog_assemble_xdp_filtered(&XdpFilterSpec {
+            frags: true,
+            ..spec(v4, v6)
+        });
+        check_common(&prog, v4, v6, MAX_FRAME as usize);
+    }
+}
+
+#[test]
+fn frags_program_bounds_the_whole_frame_not_its_first_buffer() {
+    use Verdict::{Pass, Redirect};
+    let frags = bpf_prog_assemble_xdp_filtered(&XdpFilterSpec {
+        frags: true,
+        ..spec(true, true)
+    });
+    let single = bpf_prog_assemble_xdp_filtered(&spec(true, true));
+    // The headers in the first buffer, the rest in fragments.
+    let f4 = V4 {
+        payload: 100,
+        ..V4::default()
+    }
+    .frame();
+    let f6 = V6::default().frame();
+    let max = MAX_FRAME as usize;
+    for (what, f) in [("v4", &f4), ("v6", &f6)] {
+        assert_eq!(run_mb(&frags, f, max), Redirect, "{what} at max_frame");
+        assert_eq!(run_mb(&frags, f, max + 1), Pass, "{what} over max_frame");
+        assert_eq!(run_mb(&frags, f, f.len()), Redirect, "{what} single buffer");
+        // The single-buffer program sees only the first buffer: it never
+        // calls the helper (the interpreter would panic on a missing
+        // stub otherwise, and the bound would not hold).
+        assert_eq!(run_mb(&single, f, max + 1), Redirect, "{what} single");
+    }
+    // A first buffer shorter than the headers is passed, whatever the
+    // whole frame's length.
+    assert_eq!(run_mb(&frags, &f4[..30], 200), Pass, "v4 headers split");
+    assert_eq!(run_mb(&frags, &f6[..50], 200), Pass, "v6 headers split");
+    // The helper result is compared unsigned: a huge length passes.
+    assert_eq!(run_mb(&frags, &f4, usize::MAX), Pass, "huge");
+    // The frags program calls the helper first, on the context.
+    assert_eq!(frags[1], BpfInsn::call_helper(188));
+    assert!(!single.iter().any(|i| i.code == 0x85 && i.imm == 188));
 }
 
 #[test]

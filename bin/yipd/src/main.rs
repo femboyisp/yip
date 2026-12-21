@@ -4031,7 +4031,8 @@ mod tests {
              \x20 TX:                      6 pkts (8 B)\n\
              \x20 RX Rejected:             0 malformed, 0 not for this host (dropped)\n\
              \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0)\n\
-             \x20 TX Send Errors:          0\n"),
+             \x20 TX Send Errors:          0\n\
+             \x20 Multi-buffer Frames:     rx 0 tx 0\n"),
             err: "",
         },
         QueryCase {
@@ -4067,7 +4068,8 @@ mod tests {
              \x20 TX:                      0 pkts (0 B)\n\
              \x20 RX Rejected:             0 malformed, 0 not for this host (dropped)\n\
              \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0)\n\
-             \x20 TX Send Errors:          0\n"),
+             \x20 TX Send Errors:          0\n\
+             \x20 Multi-buffer Frames:     rx 0 tx 0\n"),
             err: "",
         },
         QueryCase {

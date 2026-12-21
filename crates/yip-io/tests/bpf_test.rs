@@ -255,6 +255,7 @@ fn spec(v4: Option<i32>, v6: Option<i32>) -> XdpFilterSpec {
         local_v4_fd: v4,
         local_v6_fd: v6,
         max_frame: 3840,
+        frags: false,
     }
 }
 
@@ -352,21 +353,27 @@ fn filtered_programs_pass_the_verifier() {
     bpf_map_update(v4, &[10, 0, 0, 1], &1u32.to_ne_bytes()).unwrap();
     bpf_map_delete(v4, &[10, 0, 0, 1]).unwrap();
     bpf_map_delete(v4, &[10, 0, 0, 1]).expect("deleting a missing key is fine");
-    for (name, a, b) in [
-        ("v4 only", Some(v4), None),
-        ("v6 only", None, Some(v6)),
-        ("dual stack", Some(v4), Some(v6)),
-    ] {
-        let fd = bpf_prog_load_xdp_filtered(&XdpFilterSpec {
-            xsk_map_fd: xsk,
-            mac_map_fd: mac,
-            local_v4_fd: a,
-            local_v6_fd: b,
-            ..spec(None, None)
-        })
-        .unwrap_or_else(|e| panic!("{name}: {e}"));
-        // SAFETY: closing the program fd just loaded.
-        unsafe { libc::close(fd) };
+    for frags in [false, true] {
+        for (name, a, b) in [
+            ("v4 only", Some(v4), None),
+            ("v6 only", None, Some(v6)),
+            ("dual stack", Some(v4), Some(v6)),
+        ] {
+            let (fd, loaded_frags) = bpf_prog_load_xdp_filtered(&XdpFilterSpec {
+                xsk_map_fd: xsk,
+                mac_map_fd: mac,
+                local_v4_fd: a,
+                local_v6_fd: b,
+                frags,
+                ..spec(None, None)
+            })
+            .unwrap_or_else(|e| panic!("{name} (frags {frags}): {e}"));
+            // This kernel (5.18+) takes the multi-buffer program as asked;
+            // the single-buffer one is never upgraded.
+            assert_eq!(loaded_frags, frags, "{name}");
+            // SAFETY: closing the program fd just loaded.
+            unsafe { libc::close(fd) };
+        }
     }
     for fd in [xsk, mac, v4, v6] {
         // SAFETY: closing the map fds created above.

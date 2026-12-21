@@ -386,6 +386,10 @@ pub struct XdpPathCounters {
     pub tx_build_errors: u64,
     /// Failed send calls (TX kick or kernel socket).
     pub tx_errors: u64,
+    /// Frames received over more than one descriptor (multi-buffer, #542).
+    pub rx_multi_buffer: u64,
+    /// Frames sent over more than one descriptor (multi-buffer, #542).
+    pub tx_multi_buffer: u64,
 }
 
 /// The adaptive FEC controller's state, summed over established peers (#522).

@@ -398,6 +398,8 @@ fn test_all_existing_control_response_variants_round_trip() {
                 tx_ring_full: 6,
                 tx_build_errors: 7,
                 tx_errors: 8,
+                rx_multi_buffer: 9,
+                tx_multi_buffer: 10,
             },
         },
         ControlResponse::Metrics {

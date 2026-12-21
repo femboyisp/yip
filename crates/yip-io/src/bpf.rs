@@ -39,6 +39,15 @@ pub const BPF_XDP: u32 = 37;
 // BPF helper function IDs
 pub const BPF_FUNC_MAP_LOOKUP_ELEM: i32 = 1;
 pub const BPF_FUNC_REDIRECT_MAP: i32 = 51;
+/// `bpf_xdp_get_buff_len(ctx)`: the whole frame's length, every fragment of
+/// a multi-buffer frame included (Linux 5.18+).
+pub const BPF_FUNC_XDP_GET_BUFF_LEN: i32 = 188;
+
+/// `BPF_PROG_LOAD` flag (Linux 5.18+): the XDP program handles multi-buffer
+/// frames, so a driver may hand it frames over several buffers (jumbo MTU).
+/// Without it, native XDP refuses to attach to a veth or ENA link whose MTU
+/// does not fit one page (#542).
+pub const BPF_F_XDP_HAS_FRAGS: u32 = 1 << 5;
 
 // XDP return actions
 pub const XDP_PASS: i32 = 2;
@@ -408,6 +417,12 @@ pub struct XdpFilterSpec {
     pub local_v6_fd: Option<RawFd>,
     /// Longest frame to redirect (see [`bpf_prog_assemble_xdp_max_len`]).
     pub max_frame: u32,
+    /// Assemble the multi-buffer-aware program: the length check uses
+    /// `bpf_xdp_get_buff_len`, which counts every fragment, and it is loaded
+    /// with `BPF_F_XDP_HAS_FRAGS` (#542). The headers are still read from the
+    /// first buffer; a frame whose first buffer is shorter than its headers
+    /// is passed to the kernel.
+    pub frags: bool,
 }
 
 impl XdpFilterSpec {
@@ -458,11 +473,19 @@ pub fn bpf_prog_assemble_xdp_filtered(spec: &XdpFilterSpec) -> Vec<BpfInsn> {
 
     // r6 = ctx; r7 = data; r8 = data_end
     op(&mut code, BpfInsn::mov64_reg(R6, R1));
+    if spec.frags {
+        // The whole frame, all fragments: longer than `max_frame` passes.
+        op(&mut code, BpfInsn::call_helper(BPF_FUNC_XDP_GET_BUFF_LEN));
+        op(&mut code, BpfInsn::mov64_imm(R4, max_frame));
+        jmp(&mut code, BpfInsn::jgt_reg(R0, R4, 0), PASS);
+    }
     op(&mut code, BpfInsn::ldx_mem_w(R7, R6, 0));
     op(&mut code, BpfInsn::ldx_mem_w(R8, R6, 4));
-    op(&mut code, BpfInsn::mov64_reg(R4, R7));
-    op(&mut code, BpfInsn::add64_imm(R4, max_frame));
-    jmp(&mut code, BpfInsn::jgt_reg(R8, R4, 0), PASS);
+    if !spec.frags {
+        op(&mut code, BpfInsn::mov64_reg(R4, R7));
+        op(&mut code, BpfInsn::add64_imm(R4, max_frame));
+        jmp(&mut code, BpfInsn::jgt_reg(R8, R4, 0), PASS);
+    }
     op(&mut code, BpfInsn::mov64_reg(R4, R7));
     op(&mut code, BpfInsn::add64_imm(R4, 14));
     jmp(&mut code, BpfInsn::jgt_reg(R4, R8, 0), PASS);
@@ -558,9 +581,31 @@ pub fn bpf_prog_assemble_xdp_filtered(spec: &XdpFilterSpec) -> Vec<BpfInsn> {
 }
 
 /// Load [`bpf_prog_assemble_xdp_filtered`]'s program; on a verifier refusal
-/// the error carries the tail of the verifier log.
-pub fn bpf_prog_load_xdp_filtered(spec: &XdpFilterSpec) -> io::Result<RawFd> {
-    load_with_log(&bpf_prog_assemble_xdp_filtered(spec))
+/// the error carries the tail of the verifier log. With `spec.frags`, it is
+/// loaded with `BPF_F_XDP_HAS_FRAGS`; a kernel that refuses that (before
+/// Linux 5.18) gets the single-buffer program instead. Returns the program
+/// and whether it is the multi-buffer one.
+pub fn bpf_prog_load_xdp_filtered(spec: &XdpFilterSpec) -> io::Result<(RawFd, bool)> {
+    load_filtered_using(spec, prog_load)
+}
+
+/// [`bpf_prog_load_xdp_filtered`] with the loader passed in.
+fn load_filtered_using(
+    spec: &XdpFilterSpec,
+    mut load: impl FnMut(&[BpfInsn], u32, Option<&mut Vec<u8>>) -> io::Result<RawFd>,
+) -> io::Result<(RawFd, bool)> {
+    if spec.frags {
+        let insns = bpf_prog_assemble_xdp_filtered(spec);
+        if let Ok(fd) = load(&insns, BPF_F_XDP_HAS_FRAGS, None) {
+            return Ok((fd, true));
+        }
+    }
+    let single = XdpFilterSpec {
+        frags: false,
+        ..*spec
+    };
+    let insns = bpf_prog_assemble_xdp_filtered(&single);
+    load_with_log_using(&insns, |i, log| load(i, 0, log)).map(|fd| (fd, false))
 }
 
 /// The longest frame [`bpf_prog_assemble_xdp`] redirects: a 2048-byte UMEM
@@ -716,7 +761,7 @@ pub fn bpf_prog_load_xdp_max_len(
 /// Load `insns` as an XDP program; when the verifier refuses it, retry with a
 /// log buffer so the error says why.
 fn load_with_log(insns: &[BpfInsn]) -> io::Result<RawFd> {
-    load_with_log_using(insns, prog_load)
+    load_with_log_using(insns, |i, log| prog_load(i, 0, log))
 }
 
 /// [`load_with_log`] with the loader (`prog_load`) passed in.
@@ -748,7 +793,7 @@ fn load_with_log_using(
     }
 }
 
-fn prog_load(insns: &[BpfInsn], log: Option<&mut Vec<u8>>) -> io::Result<RawFd> {
+fn prog_load(insns: &[BpfInsn], prog_flags: u32, log: Option<&mut Vec<u8>>) -> io::Result<RawFd> {
     let license = b"GPL\0";
     let (log_level, log_size, log_buf) = match log {
         Some(buf) => (1, buf.len() as u32, buf.as_mut_ptr() as u64),
@@ -764,7 +809,7 @@ fn prog_load(insns: &[BpfInsn], log: Option<&mut Vec<u8>>) -> io::Result<RawFd> 
         log_size,
         log_buf,
         kern_version: 0,
-        prog_flags: 0,
+        prog_flags,
     };
 
     // SAFETY: sys_bpf is called with BPF_PROG_LOAD, attr points to valid stack-local
@@ -1122,6 +1167,8 @@ pub struct XdpRedirectFilter {
     prog_fd: RawFd,
     attachment: XdpAttachment,
     attached_flags: u32,
+    /// Loaded with `BPF_F_XDP_HAS_FRAGS` (#542).
+    frags: bool,
 }
 
 impl XdpRedirectFilter {
@@ -1132,6 +1179,7 @@ impl XdpRedirectFilter {
             prog_fd,
             attachment: XdpAttachment::None,
             attached_flags: 0,
+            frags: false,
         }
     }
 
@@ -1143,6 +1191,11 @@ impl XdpRedirectFilter {
     /// The `XDP_FLAGS_*` mode the program was attached in (see [`xdp_mode_name`]).
     pub fn attached_flags(&self) -> u32 {
         self.attached_flags
+    }
+
+    /// Whether the program was loaded with `BPF_F_XDP_HAS_FRAGS` (#542).
+    pub fn frags(&self) -> bool {
+        self.frags
     }
 
     /// Create the XSK map, load the redirect program for `listen_port` and attach it to
@@ -1159,7 +1212,7 @@ impl XdpRedirectFilter {
         max_frame: u32,
     ) -> io::Result<Self> {
         Self::attach_inner(ifname, queue_fds, flags, |map_fd| {
-            bpf_prog_load_xdp_max_len(listen_port, map_fd, max_frame)
+            bpf_prog_load_xdp_max_len(listen_port, map_fd, max_frame).map(|fd| (fd, false))
         })
     }
 
@@ -1182,7 +1235,7 @@ impl XdpRedirectFilter {
         ifname: &str,
         queue_fds: &[(u32, RawFd)],
         flags: u32,
-        load: impl FnOnce(RawFd) -> io::Result<RawFd>,
+        load: impl FnOnce(RawFd) -> io::Result<(RawFd, bool)>,
     ) -> io::Result<Self> {
         fn ctx(what: &str, e: io::Error) -> io::Error {
             io::Error::new(e.kind(), format!("{what}: {e}"))
@@ -1206,7 +1259,7 @@ impl XdpRedirectFilter {
             bpf_map_update_xsk(map_fd, queue_id, xsk_fd)
                 .map_err(|e| ctx(&format!("add queue {queue_id} to XSK map"), e))?;
         }
-        let prog_fd = load(map_fd).map_err(|e| ctx("load XDP program", e))?;
+        let (prog_fd, frags) = load(map_fd).map_err(|e| ctx("load XDP program", e))?;
         let prog_guard = AutoCloseFd(prog_fd);
         let (attachment, attached_flags) = attach_xdp_tracked(ifindex, prog_fd, flags)
             .map_err(|e| ctx(&format!("attach XDP program to {ifname}"), e))?;
@@ -1215,6 +1268,7 @@ impl XdpRedirectFilter {
             prog_fd: prog_guard.into_raw(),
             attachment,
             attached_flags,
+            frags,
         })
     }
 
@@ -1447,7 +1501,7 @@ mod tests {
 
     #[test]
     fn program_loads_report_failure() {
-        assert!(prog_load(&[], None).is_err());
+        assert!(prog_load(&[], 0, None).is_err());
         assert!(load_with_log(&[]).is_err());
         assert!(bpf_prog_load_xdp(4529, -1).is_err());
         assert!(bpf_prog_load_xdp_max_len(4529, -1, 1500).is_err());
@@ -1458,8 +1512,72 @@ mod tests {
             local_v4_fd: Some(-1),
             local_v6_fd: None,
             max_frame: 1500,
+            frags: false,
         };
         assert!(bpf_prog_load_xdp_filtered(&spec).is_err());
+    }
+
+    #[test]
+    fn the_frags_program_falls_back_to_single_buffer_when_refused() {
+        let spec = |frags| XdpFilterSpec {
+            listen_port: 4529,
+            xsk_map_fd: 3,
+            mac_map_fd: 4,
+            local_v4_fd: Some(5),
+            local_v6_fd: None,
+            max_frame: 1500,
+            frags,
+        };
+        let helper = |i: &[BpfInsn]| i.iter().any(|x| x.code == 0x85 && x.imm == 188);
+        // Taken with the flag: one load, the frags program.
+        let calls = RefCell::new(Vec::new());
+        let r = load_filtered_using(&spec(true), |i, f, log| {
+            calls.borrow_mut().push((helper(i), f, log.is_some()));
+            Ok(9)
+        });
+        assert_eq!(r.unwrap(), (9, true));
+        assert_eq!(*calls.borrow(), vec![(true, BPF_F_XDP_HAS_FRAGS, false)]);
+
+        // Refused (a kernel before 5.18): the single-buffer program,
+        // without the flag.
+        let calls = RefCell::new(Vec::new());
+        let r = load_filtered_using(&spec(true), |i, f, log| {
+            calls.borrow_mut().push((helper(i), f, log.is_some()));
+            if f == 0 {
+                Ok(8)
+            } else {
+                Err(io::Error::from_raw_os_error(libc::EINVAL))
+            }
+        });
+        assert_eq!(r.unwrap(), (8, false));
+        assert_eq!(
+            *calls.borrow(),
+            vec![(true, BPF_F_XDP_HAS_FRAGS, false), (false, 0, false)]
+        );
+
+        // Not asked for: one load, no flag.
+        let calls = RefCell::new(Vec::new());
+        let r = load_filtered_using(&spec(false), |i, f, log| {
+            calls.borrow_mut().push((helper(i), f, log.is_some()));
+            Ok(7)
+        });
+        assert_eq!(r.unwrap(), (7, false));
+        assert_eq!(*calls.borrow(), vec![(false, 0, false)]);
+
+        // Both refused: the single-buffer program's error, with its
+        // verifier log retry.
+        let calls = RefCell::new(Vec::new());
+        let r = load_filtered_using(&spec(true), |_, f, log| {
+            calls.borrow_mut().push((f, log.is_some()));
+            Err(io::Error::from_raw_os_error(libc::EINVAL))
+        });
+        assert!(r.is_err());
+        assert_eq!(
+            *calls.borrow(),
+            vec![(BPF_F_XDP_HAS_FRAGS, false), (0, false), (0, true)]
+        );
+        assert_eq!(BPF_F_XDP_HAS_FRAGS, 32);
+        assert_eq!(BPF_FUNC_XDP_GET_BUFF_LEN, 188);
     }
 
     #[test]
@@ -1677,6 +1795,7 @@ mod tests {
             local_v4_fd: Some(5),
             local_v6_fd: Some(6),
             max_frame: 7,
+            frags: false,
         };
         assert_eq!(
             spec.with_xsk_map(10),
@@ -1749,6 +1868,7 @@ mod tests {
             prog_fd,
             attachment,
             attached_flags: XDP_FLAGS_SKB_MODE,
+            frags: false,
         }
     }
 

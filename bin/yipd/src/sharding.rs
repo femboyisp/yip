@@ -207,6 +207,28 @@ struct XdpSummary {
     shard_queues: Vec<Vec<u32>>,
     chunk_size: usize,
     chunks_per_queue: usize,
+    /// Sockets bound with `XDP_USE_SG` (#542).
+    multi_buffer: bool,
+    /// Sockets bound with `XDP_USE_NEED_WAKEUP`.
+    need_wakeup: bool,
+    /// Redirect program loaded with `BPF_F_XDP_HAS_FRAGS` (#542).
+    frags_program: bool,
+}
+
+impl XdpSummary {
+    /// How the sockets were bound beyond the mode: "multi-buffer" or
+    /// "single-buffer", and "need-wakeup" when set.
+    fn bind_features(&self) -> String {
+        let mut f = vec![if self.multi_buffer {
+            "multi-buffer"
+        } else {
+            "single-buffer"
+        }];
+        if self.need_wakeup {
+            f.push("need-wakeup");
+        }
+        f.join(", ")
+    }
 }
 
 /// The startup line for `driver=xdp`: the interface, and either what was
@@ -238,13 +260,20 @@ fn xdp_startup_note(
                 .join("; ");
             return format!(
                 "yipd: driver=xdp (xdp_mode={mode}): AF_XDP data path on {}: {} RX queue{}, \
-                 sockets bound in {} mode, XDP program attached in {} mode, {} frames per TX \
-                 kick; queues by shard: {shards}",
+                 {}-byte chunks, sockets bound in {} mode ({}), XDP program attached in {} \
+                 mode ({}), {} frames per TX kick; queues by shard: {shards}",
                 s.ifname,
                 s.queues,
                 if s.queues == 1 { "" } else { "s" },
+                s.chunk_size,
                 s.bound_mode,
+                s.bind_features(),
                 s.attached_mode,
+                if s.frags_program {
+                    "frags-aware"
+                } else {
+                    "single-buffer frames only"
+                },
                 s.tx_budget,
             );
         }
@@ -487,6 +516,8 @@ fn publish_xdp_state(
     state.path.tx_ring_full = counters.tx_ring_full.load(Ordering::Relaxed);
     state.path.tx_build_errors = counters.tx_build_errors.load(Ordering::Relaxed);
     state.path.tx_errors = counters.tx_errors.load(Ordering::Relaxed);
+    state.path.rx_multi_buffer = counters.rx_multi_buffer.load(Ordering::Relaxed);
+    state.path.tx_multi_buffer = counters.tx_multi_buffer.load(Ordering::Relaxed);
     state.rx_packets = counters.rx_packets.load(Ordering::Relaxed);
     state.tx_packets = counters.tx_packets.load(Ordering::Relaxed);
     state.rx_bytes = counters.rx_bytes.load(Ordering::Relaxed);
@@ -497,12 +528,15 @@ fn publish_xdp_state(
 fn xdp_counters_note(c: &XdpCounters) -> String {
     let k = c.kernel_totals();
     format!(
-        "yipd: driver=xdp: AF_XDP rx {} tx {} datagrams; kernel socket rx {} tx {} \
+        "yipd: driver=xdp: AF_XDP rx {} tx {} datagrams (multi-buffer rx {} tx {}); \
+         kernel socket rx {} tx {} \
          (of which tx ring full {}, frame build failed {}); rx malformed {} not local {}; \
          send errors {}; kernel: rx dropped {} rx_ring_full {} fill_empty {} \
          invalid rx {} tx {} tx_ring_empty {}",
         c.rx_packets.load(Ordering::Relaxed),
         c.tx_packets.load(Ordering::Relaxed),
+        c.rx_multi_buffer.load(Ordering::Relaxed),
+        c.tx_multi_buffer.load(Ordering::Relaxed),
         c.rx_kernel.load(Ordering::Relaxed),
         c.tx_kernel.load(Ordering::Relaxed),
         c.tx_ring_full.load(Ordering::Relaxed),
@@ -527,6 +561,9 @@ struct XdpOpened {
     tx_budget: u32,
     queues: u32,
     shard_queues: Vec<Vec<u32>>,
+    multi_buffer: bool,
+    need_wakeup: bool,
+    frags_program: bool,
 }
 
 impl XdpOpened {
@@ -538,8 +575,35 @@ impl XdpOpened {
             tx_budget: dp.tx_budget,
             queues: dp.queues,
             shard_queues: dp.paths.iter().map(XdpPath::queue_ids).collect(),
+            multi_buffer: dp.multi_buffer,
+            need_wakeup: dp.need_wakeup,
+            frags_program: dp.filter.frags(),
         }
     }
+}
+
+/// The AF_XDP queue sizes: the defaults, with the chunk size from
+/// `YIP_XDP_CHUNK_SIZE` (`env`) when it is 2048 or 4096. 2048-byte chunks
+/// halve the UMEM (8 MiB per RX queue instead of 16); a frame longer than
+/// one then spans two descriptors on a multi-buffer socket (#542), and goes
+/// on the kernel socket on one without. Anything else is ignored, with a
+/// warning to print.
+fn xdp_queue_config(env: Option<&str>) -> (XskQueueConfig, Option<String>) {
+    let mut cfg = XskQueueConfig::default();
+    let warn = match env.map(str::trim) {
+        None | Some("") => None,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n @ (2048 | 4096)) => {
+                cfg.chunk_size = n;
+                None
+            }
+            _ => Some(format!(
+                "yipd: warning: YIP_XDP_CHUNK_SIZE={v} ignored (2048 or 4096); using {}",
+                cfg.chunk_size
+            )),
+        },
+    };
+    (cfg, warn)
 }
 
 /// UMEM chunks each AF_XDP socket gets: one fill ring's worth for receive
@@ -569,7 +633,10 @@ fn setup_xdp<D>(
         .and_then(|m| m.parse::<crate::control::XdpMode>().ok())
         .unwrap_or(crate::control::XdpMode::Auto);
     let flags = configured_mode.to_flags();
-    let cfg = XskQueueConfig::default();
+    let (cfg, warn) = xdp_queue_config(std::env::var("YIP_XDP_CHUNK_SIZE").ok().as_deref());
+    if let Some(w) = warn {
+        eprintln!("{w}");
+    }
     match open(&ifname, mode, flags, cfg) {
         Ok((dp, opened)) => {
             let summary = XdpSummary {
@@ -582,6 +649,9 @@ fn setup_xdp<D>(
                 shard_queues: opened.shard_queues,
                 chunk_size: cfg.chunk_size,
                 chunks_per_queue: chunks_per_queue(&cfg),
+                multi_buffer: opened.multi_buffer,
+                need_wakeup: opened.need_wakeup,
+                frags_program: opened.frags_program,
             };
             eprintln!(
                 "{}",
@@ -2077,14 +2147,35 @@ mod tests {
             shard_queues: vec![vec![0], vec![1], vec![]],
             chunk_size: 4096,
             chunks_per_queue: 4096,
+            multi_buffer: true,
+            need_wakeup: true,
+            frags_program: true,
         };
         let up = xdp_startup_note(Some("ens5"), Some("generic"), Some(Ok(&summary)));
         assert_eq!(
             up,
             "yipd: driver=xdp (xdp_mode=generic): AF_XDP data path on ens5: 2 RX queues, \
-             sockets bound in copy mode, XDP program attached in generic mode, 2048 frames \
-             per TX kick; queues by shard: shard 0: 0; shard 1: 1; shard 2: none (kernel \
-             socket only)"
+             4096-byte chunks, sockets bound in copy mode (multi-buffer, need-wakeup), XDP \
+             program attached in generic mode (frags-aware), 2048 frames per TX kick; queues \
+             by shard: shard 0: 0; shard 1: 1; shard 2: none (kernel socket only)"
+        );
+        // A kernel without multi-buffer or need-wakeup, and a program
+        // loaded without frags: the line says so.
+        let old = XdpSummary {
+            multi_buffer: false,
+            need_wakeup: false,
+            frags_program: false,
+            queues: 1,
+            chunk_size: 2048,
+            ..summary.clone()
+        };
+        let up = xdp_startup_note(Some("ens5"), Some("generic"), Some(Ok(&old)));
+        assert!(
+            up.contains(
+                "1 RX queue, 2048-byte chunks, sockets bound in copy mode (single-buffer), \
+                 XDP program attached in generic mode (single-buffer frames only),"
+            ),
+            "{up}"
         );
 
         // #529: when it cannot come up, the line says why and that the tunnel
@@ -3701,6 +3792,9 @@ mod tests {
             shard_queues: vec![vec![0, 2], vec![1]],
             chunk_size: 4096,
             chunks_per_queue: 4096,
+            multi_buffer: true,
+            need_wakeup: false,
+            frags_program: true,
         }
     }
 
@@ -3720,6 +3814,8 @@ mod tests {
         set(&c.tx_ring_full, 109);
         set(&c.tx_build_errors, 110);
         set(&c.tx_errors, 111);
+        set(&c.rx_multi_buffer, 112);
+        set(&c.tx_multi_buffer, 113);
         // rx_dropped, rx_invalid, tx_invalid, rx_ring_full, fill_empty, tx_ring_empty
         for (i, v) in [3u64, 20, 30, 11, 50, 60].into_iter().enumerate() {
             set(&c.kernel[0][i], v);
@@ -3761,6 +3857,8 @@ mod tests {
                 tx_ring_full: 109,
                 tx_build_errors: 110,
                 tx_errors: 111,
+                rx_multi_buffer: 112,
+                tx_multi_buffer: 113,
             },
             ..crate::control::XdpState::default()
         };
@@ -3776,7 +3874,8 @@ mod tests {
     fn xdp_counters_note_lists_every_counter() {
         assert_eq!(
             xdp_counters_note(&counters()),
-            "yipd: driver=xdp: AF_XDP rx 101 tx 103 datagrams; kernel socket rx 105 tx 106 \
+            "yipd: driver=xdp: AF_XDP rx 101 tx 103 datagrams (multi-buffer rx 112 tx 113); \
+             kernel socket rx 105 tx 106 \
              (of which tx ring full 109, frame build failed 110); rx malformed 107 not local \
              108; send errors 111; kernel: rx dropped 303 rx_ring_full 1111 fill_empty 5050 \
              invalid rx 2020 tx 3030 tx_ring_empty 6060"
@@ -3801,6 +3900,36 @@ mod tests {
             tx_budget: 32,
             queues: 3,
             shard_queues: vec![vec![0, 2], vec![1]],
+            multi_buffer: true,
+            need_wakeup: false,
+            frags_program: true,
+        }
+    }
+
+    #[test]
+    fn the_chunk_size_comes_from_the_environment_when_valid() {
+        let d = XskQueueConfig::default();
+        assert_eq!(xdp_queue_config(None), (d, None));
+        assert_eq!(xdp_queue_config(Some("")), (d, None));
+        for n in [2048usize, 4096] {
+            let (c, w) = xdp_queue_config(Some(&format!(" {n} ")));
+            assert_eq!(w, None);
+            assert_eq!(c.chunk_size, n);
+            assert_eq!(c.ring_size, d.ring_size);
+        }
+        for bad in ["1024", "8192", "4095", "big"] {
+            let (c, w) = xdp_queue_config(Some(bad));
+            assert_eq!(c, d, "{bad}");
+            assert_eq!(
+                w.as_deref(),
+                Some(
+                    format!(
+                        "yipd: warning: YIP_XDP_CHUNK_SIZE={bad} ignored (2048 or 4096); \
+                         using 4096"
+                    )
+                    .as_str()
+                )
+            );
         }
     }
 

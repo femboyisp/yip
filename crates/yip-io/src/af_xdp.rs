@@ -13,6 +13,7 @@
 //! below are not shared with the kernel; they model ring bookkeeping for tests
 //! and benchmarks only.
 
+mod chain;
 pub mod frame;
 mod monitor;
 pub mod nexthop;
@@ -823,6 +824,47 @@ pub const XDP_ZERO_COPY: u16 = 1 << 2;
 /// Alias for `XDP_ZERO_COPY` matching kernel naming `XDP_ZEROCOPY`.
 pub const XDP_ZEROCOPY: u16 = XDP_ZERO_COPY;
 
+/// Bind flag (`XDP_USE_NEED_WAKEUP`, Linux 5.4+): the kernel sets
+/// `XDP_RING_NEED_WAKEUP` in the fill and TX rings' flags when it must be
+/// woken, so userspace can skip the syscall otherwise.
+pub const XDP_USE_NEED_WAKEUP: u16 = 1 << 3;
+
+/// Bind flag (`XDP_USE_SG`, Linux 6.6+): multi-buffer frames, one frame over
+/// several descriptors chained with `XDP_PKT_CONTD` (#542).
+pub const XDP_USE_SG: u16 = 1 << 4;
+
+/// Optional features to ask for at bind, each dropped again if the kernel
+/// or driver refuses it (#542).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BindOpts {
+    /// Try `XDP_USE_SG` first.
+    pub sg: bool,
+    /// Bind with `XDP_USE_NEED_WAKEUP`.
+    pub need_wakeup: bool,
+}
+
+/// The `sxdp_flags` to try, in order, for a bind: zero-copy before copy
+/// (as `try_zero_copy`/`try_copy` allow), each with `XDP_USE_SG` first when
+/// `opts.sg`, every one with `XDP_USE_NEED_WAKEUP` when `opts.need_wakeup`.
+pub(crate) fn bind_attempts(try_zero_copy: bool, try_copy: bool, opts: BindOpts) -> Vec<u16> {
+    let wake = if opts.need_wakeup {
+        XDP_USE_NEED_WAKEUP
+    } else {
+        0
+    };
+    let mut v = Vec::with_capacity(4);
+    for (base, on) in [(XDP_ZERO_COPY, try_zero_copy), (XDP_COPY, try_copy)] {
+        if !on {
+            continue;
+        }
+        if opts.sg {
+            v.push(base + XDP_USE_SG + wake);
+        }
+        v.push(base + wake);
+    }
+    v
+}
+
 /// Linux internal errno for unsupported operation (`ENOTSUPP`).
 pub const ENOTSUPP: i32 = 524;
 
@@ -1192,6 +1234,10 @@ pub fn parse_xsk_mode_flags(mode: Option<&str>) -> XskModeFlags {
 pub struct XskSocket {
     fd: RawFd,
     mode: XskBindMode,
+    /// Bound with `XDP_USE_SG` (#542).
+    sg: bool,
+    /// Bound with `XDP_USE_NEED_WAKEUP`.
+    need_wakeup: bool,
     rx_ring: RxRing,
     tx_ring: TxRing,
     fill_ring: FillRing,
@@ -1242,19 +1288,23 @@ impl XskSocket {
             umem,
             mode,
             UMEM_RING_SIZE,
+            BindOpts::default(),
             &mut |_| Ok(()),
         )
     }
 
     /// Bind with all four rings of `ring_size` entries, calling `before_bind` with the socket
     /// fd once the rings are sized and before `bind(2)`: the kernel only lets the rings be
-    /// mapped (`mmap` on the socket) before the socket is bound (#531).
+    /// mapped (`mmap` on the socket) before the socket is bound (#531). `opts` adds
+    /// multi-buffer and need-wakeup, each tried first and dropped if refused
+    /// ([`bind_attempts`]).
     pub(crate) fn bind_inner(
         ifname: &str,
         queue_id: u32,
         umem: &UmemPool,
         mode: Option<&str>,
         ring_size: u32,
+        opts: BindOpts,
         before_bind: &mut dyn FnMut(RawFd) -> io::Result<()>,
     ) -> io::Result<Self> {
         // Each caller reads errno with `io::Error::last_os_error()` straight
@@ -1403,29 +1453,36 @@ impl XskSocket {
 
         before_bind(fd)?;
 
-        // The zero-copy bind's error, kept so a failed copy-mode fallback can
-        // report both.
+        // The plain (no multi-buffer) zero-copy bind's error, kept so a
+        // failed copy-mode fallback can report both.
         let mut zero_copy_err: Option<io::Error> = None;
+        let mut copy_err: Option<io::Error> = None;
 
-        // 7. Attempt bind with XDP_ZERO_COPY
-        if try_zero_copy {
-            sxdp.sxdp_flags = XDP_ZERO_COPY;
-
+        // 7. Bind: zero-copy, then copy, each with multi-buffer first.
+        for flags in bind_attempts(try_zero_copy, try_copy, opts) {
+            sxdp.sxdp_flags = flags;
             // SAFETY: `fd` is an open AF_XDP socket. `sxdp` is a valid stack-local sockaddr_xdp.
-            // Size passed matches `sizeof(sockaddr_xdp)`.
-            let ret_zc = unsafe {
+            // Size passed matches `sizeof(sockaddr_xdp)`. A refused bind leaves the socket
+            // unbound, so the next attempt starts from the same state.
+            let rc = unsafe {
                 libc::bind(
                     fd,
                     std::ptr::addr_of!(sxdp).cast::<libc::sockaddr>(),
                     std::mem::size_of::<libc::sockaddr_xdp>() as libc::socklen_t,
                 )
             };
-
-            if ret_zc == 0 {
+            if rc == 0 {
+                let mode = if flags & XDP_ZERO_COPY != 0 {
+                    XskBindMode::ZeroCopy
+                } else {
+                    XskBindMode::Copy
+                };
                 let fd = sock_guard.into_raw();
                 return Ok(Self {
                     fd,
-                    mode: XskBindMode::ZeroCopy,
+                    mode,
+                    sg: flags & XDP_USE_SG != 0,
+                    need_wakeup: flags & XDP_USE_NEED_WAKEUP != 0,
                     rx_ring: RxRing::new(UMEM_RING_SIZE),
                     tx_ring: TxRing::new(UMEM_RING_SIZE),
                     fill_ring: FillRing::new(UMEM_RING_SIZE),
@@ -1433,35 +1490,17 @@ impl XskSocket {
                     filter: None,
                 });
             }
-            zero_copy_err = Some(io::Error::last_os_error());
+            let e = io::Error::last_os_error();
+            if flags & XDP_USE_SG == 0 {
+                if flags & XDP_ZERO_COPY != 0 {
+                    zero_copy_err = Some(e);
+                } else {
+                    copy_err = Some(e);
+                }
+            }
         }
 
-        // 8. Attempt bind with XDP_COPY if ZeroCopy failed or generic mode requested
-        if try_copy {
-            sxdp.sxdp_flags = XDP_COPY;
-            // SAFETY: `fd` is an open AF_XDP socket. `sxdp` is a valid stack-local sockaddr_xdp.
-            // Size passed matches `sizeof(sockaddr_xdp)`.
-            let ret_copy = unsafe {
-                libc::bind(
-                    fd,
-                    std::ptr::addr_of!(sxdp).cast::<libc::sockaddr>(),
-                    std::mem::size_of::<libc::sockaddr_xdp>() as libc::socklen_t,
-                )
-            };
-
-            if ret_copy == 0 {
-                let fd = sock_guard.into_raw();
-                return Ok(Self {
-                    fd,
-                    mode: XskBindMode::Copy,
-                    rx_ring: RxRing::new(UMEM_RING_SIZE),
-                    tx_ring: TxRing::new(UMEM_RING_SIZE),
-                    fill_ring: FillRing::new(UMEM_RING_SIZE),
-                    comp_ring: CompletionRing::new(UMEM_RING_SIZE),
-                    filter: None,
-                });
-            }
-            let copy_err = io::Error::last_os_error();
+        if let Some(copy_err) = copy_err {
             let what = format!("bind(AF_XDP, {ifname} queue {queue_id}, copy)");
             return Err(match zero_copy_err {
                 Some(zc) => io::Error::new(
@@ -1495,6 +1534,8 @@ impl XskSocket {
         Self {
             fd: -1,
             mode: XskBindMode::FallbackRecvmmsg,
+            sg: false,
+            need_wakeup: false,
             rx_ring: RxRing::new(UMEM_RING_SIZE),
             tx_ring: TxRing::new(UMEM_RING_SIZE),
             fill_ring: FillRing::new(UMEM_RING_SIZE),
@@ -1506,6 +1547,16 @@ impl XskSocket {
     /// The active bind mode of this socket (ZeroCopy, Copy, or FallbackRecvmmsg).
     pub fn mode(&self) -> XskBindMode {
         self.mode
+    }
+
+    /// Whether the socket was bound with `XDP_USE_SG` (multi-buffer frames).
+    pub fn multi_buffer(&self) -> bool {
+        self.sg
+    }
+
+    /// Whether the socket was bound with `XDP_USE_NEED_WAKEUP`.
+    pub fn need_wakeup(&self) -> bool {
+        self.need_wakeup
     }
 
     /// The raw file descriptor of the underlying AF_XDP socket, or -1 in fallback mode.
@@ -1732,6 +1783,44 @@ impl Drop for XskSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bind_attempts_go_zero_copy_then_copy_each_with_multi_buffer_first() {
+        let (zc, c, sg, nw) = (XDP_ZERO_COPY, XDP_COPY, XDP_USE_SG, XDP_USE_NEED_WAKEUP);
+        let both = BindOpts {
+            sg: true,
+            need_wakeup: true,
+        };
+        assert_eq!(
+            bind_attempts(true, true, both),
+            vec![zc + sg + nw, zc + nw, c + sg + nw, c + nw]
+        );
+        assert_eq!(bind_attempts(false, true, both), vec![c + sg + nw, c + nw]);
+        assert_eq!(
+            bind_attempts(true, false, both),
+            vec![zc + sg + nw, zc + nw]
+        );
+        assert_eq!(bind_attempts(true, true, BindOpts::default()), vec![zc, c]);
+        let sg_only = BindOpts {
+            sg: true,
+            need_wakeup: false,
+        };
+        assert_eq!(bind_attempts(false, true, sg_only), vec![c + sg, c]);
+        let nw_only = BindOpts {
+            sg: false,
+            need_wakeup: true,
+        };
+        assert_eq!(bind_attempts(true, false, nw_only), vec![zc + nw]);
+        assert!(bind_attempts(false, false, both).is_empty());
+        assert_eq!((XDP_USE_NEED_WAKEUP, XDP_USE_SG), (8, 16));
+    }
+
+    #[test]
+    fn a_fallback_socket_has_no_bind_features() {
+        let s = XskSocket::fallback();
+        assert!(!s.multi_buffer());
+        assert!(!s.need_wakeup());
+    }
 
     // `try_bind_with_mode` only gets past `socket(AF_XDP)` as root, so these
     // pin its return-code checks without privileges (#529).

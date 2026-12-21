@@ -127,10 +127,17 @@ pub(crate) fn ring_layout_fits(
     idx_ok(producer) && idx_ok(consumer) && idx_ok(flags) && desc_ok
 }
 
+/// `XDP_RING_NEED_WAKEUP` (`linux/if_xdp.h`): set in a ring's flags word
+/// when the kernel will not look at the ring again until it is woken (a
+/// `sendto` for TX, a `recvfrom`/`poll` for fill). Only on sockets bound
+/// with `XDP_USE_NEED_WAKEUP`.
+pub(crate) const XDP_RING_NEED_WAKEUP: u32 = 1;
+
 /// The pointers that make up one ring.
 struct RingPtrs<T> {
     producer: *const AtomicU32,
     consumer: *const AtomicU32,
+    flags: *const AtomicU32,
     descs: *mut T,
     size: u32,
     mask: u32,
@@ -138,16 +145,23 @@ struct RingPtrs<T> {
 
 impl<T: Copy> RingPtrs<T> {
     /// # Safety
-    /// `producer` and `consumer` must point to aligned `u32`s, and
-    /// `descs` to `size` aligned `T`s, all valid for reads and writes for
+    /// `producer`, `consumer` and `flags` must point to aligned `u32`s,
+    /// and `descs` to `size` aligned `T`s, all valid for reads and writes for
     /// the life of the ring and accessed by this process only through it (the
     /// kernel, or a test standing in for it, is the other side). `size` must
     /// be a power of two.
-    unsafe fn new(producer: *mut u32, consumer: *mut u32, descs: *mut T, size: u32) -> Self {
+    unsafe fn new(
+        producer: *mut u32,
+        consumer: *mut u32,
+        flags: *mut u32,
+        descs: *mut T,
+        size: u32,
+    ) -> Self {
         debug_assert!(size.is_power_of_two());
         Self {
             producer: producer.cast::<AtomicU32>().cast_const(),
             consumer: consumer.cast::<AtomicU32>().cast_const(),
+            flags: flags.cast::<AtomicU32>().cast_const(),
             descs,
             size,
             mask: size - 1,
@@ -166,6 +180,20 @@ impl<T: Copy> RingPtrs<T> {
     fn consumer(&self) -> &AtomicU32 {
         // SAFETY: as for `producer`.
         unsafe { &*self.consumer }
+    }
+
+    /// Whether the kernel asks to be woken for this ring. The full fence
+    /// orders our last index store before the flag load, as libbpf's
+    /// `xsk_ring_prod__needs_wakeup` callers rely on: the kernel sets the
+    /// flag and then re-checks the ring, so one of the two sides sees the
+    /// other.
+    #[inline]
+    fn needs_wakeup(&self) -> bool {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        // SAFETY: as for `producer`; the kernel writes the flags word too,
+        // and only atomically.
+        let f = unsafe { &*self.flags }.load(Ordering::Relaxed);
+        f & XDP_RING_NEED_WAKEUP != 0
     }
 
     /// Write `v` to slot `idx`.
@@ -211,11 +239,12 @@ impl<T: Copy> ProdRing<T> {
     pub(crate) unsafe fn new(
         producer: *mut u32,
         consumer: *mut u32,
+        flags: *mut u32,
         descs: *mut T,
         size: u32,
     ) -> Self {
         // SAFETY: forwarded contract.
-        let p = unsafe { RingPtrs::new(producer, consumer, descs, size) };
+        let p = unsafe { RingPtrs::new(producer, consumer, flags, descs, size) };
         let cached_prod = p.producer().load(Ordering::Relaxed);
         let cached_cons = p.consumer().load(Ordering::Acquire);
         Self {
@@ -255,6 +284,11 @@ impl<T: Copy> ProdRing<T> {
         self.cached_cons = self.p.consumer().load(Ordering::Acquire);
         self.cached_prod.wrapping_sub(self.cached_cons)
     }
+
+    /// Whether the kernel has set `XDP_RING_NEED_WAKEUP` on this ring.
+    pub(crate) fn needs_wakeup(&self) -> bool {
+        self.p.needs_wakeup()
+    }
 }
 
 /// A ring this process consumes from (RX, completion).
@@ -270,11 +304,12 @@ impl<T: Copy> ConsRing<T> {
     pub(crate) unsafe fn new(
         producer: *mut u32,
         consumer: *mut u32,
+        flags: *mut u32,
         descs: *mut T,
         size: u32,
     ) -> Self {
         // SAFETY: forwarded contract.
-        let p = unsafe { RingPtrs::new(producer, consumer, descs, size) };
+        let p = unsafe { RingPtrs::new(producer, consumer, flags, descs, size) };
         let cached_cons = p.consumer().load(Ordering::Relaxed);
         let cached_prod = p.producer().load(Ordering::Acquire);
         Self {
@@ -321,7 +356,7 @@ pub(crate) mod tests {
     /// Heap memory standing in for a kernel ring mapping, plus the kernel's
     /// side of the protocol. Both sides go through the same raw pointers.
     pub(crate) struct FakeRing<T> {
-        idx: Box<[AtomicU32; 2]>, // producer, consumer
+        idx: Box<[AtomicU32; 3]>, // producer, consumer, flags
         _descs: Vec<T>,
         descs_ptr: *mut T,
         size: u32,
@@ -332,28 +367,41 @@ pub(crate) mod tests {
             let mut descs = vec![zero; size as usize];
             let descs_ptr = descs.as_mut_ptr();
             Self {
-                idx: Box::new([AtomicU32::new(start), AtomicU32::new(start)]),
+                idx: Box::new([
+                    AtomicU32::new(start),
+                    AtomicU32::new(start),
+                    AtomicU32::new(0),
+                ]),
                 _descs: descs,
                 descs_ptr,
                 size,
             }
         }
 
-        fn ptrs(&self) -> (*mut u32, *mut u32) {
-            (self.idx[0].as_ptr(), self.idx[1].as_ptr())
+        fn ptrs(&self) -> (*mut u32, *mut u32, *mut u32) {
+            (
+                self.idx[0].as_ptr(),
+                self.idx[1].as_ptr(),
+                self.idx[2].as_ptr(),
+            )
+        }
+
+        /// The kernel's side of the flags word.
+        pub(crate) fn set_flags(&self, f: u32) {
+            self.idx[2].store(f, Ordering::Release);
         }
 
         pub(crate) fn prod_ring(&self) -> ProdRing<T> {
-            let (p, c) = self.ptrs();
+            let (p, c, f) = self.ptrs();
             // SAFETY: the pointers are into `self`, which the tests keep alive
             // longer than the ring; `size` is a power of two.
-            unsafe { ProdRing::new(p, c, self.descs_ptr, self.size) }
+            unsafe { ProdRing::new(p, c, f, self.descs_ptr, self.size) }
         }
 
         pub(crate) fn cons_ring(&self) -> ConsRing<T> {
-            let (p, c) = self.ptrs();
+            let (p, c, f) = self.ptrs();
             // SAFETY: as in `prod_ring`.
-            unsafe { ConsRing::new(p, c, self.descs_ptr, self.size) }
+            unsafe { ConsRing::new(p, c, f, self.descs_ptr, self.size) }
         }
 
         /// Kernel side of a ring userspace produces into: take up to `max`.
@@ -392,6 +440,20 @@ pub(crate) mod tests {
         len: 0,
         options: 0,
     };
+
+    #[test]
+    fn need_wakeup_reads_only_its_flag_bit() {
+        let fake = FakeRing::<u64>::new(4, 0, 0);
+        let ring = fake.prod_ring();
+        assert!(!ring.needs_wakeup());
+        fake.set_flags(XDP_RING_NEED_WAKEUP);
+        assert!(ring.needs_wakeup());
+        // Other bits are not the wakeup flag.
+        fake.set_flags(2);
+        assert!(!ring.needs_wakeup());
+        fake.set_flags(3);
+        assert!(ring.needs_wakeup());
+    }
 
     #[test]
     fn index_math_wraps() {
