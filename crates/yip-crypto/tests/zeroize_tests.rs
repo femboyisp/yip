@@ -5,9 +5,6 @@
 //! type's own layout, is pre-allocated; the value is written into it and dropped in place,
 //! followed by a full compiler fence (`SeqCst`) and volatile memory reads to detect lingering
 //! secrets.
-//!
-//! These tests read a value's bytes after its destructor ran, padding included, so they are
-//! not run under Miri (which reports padding bytes as uninitialized).
 
 use std::mem::{size_of, MaybeUninit};
 use std::sync::atomic::{compiler_fence, Ordering};
