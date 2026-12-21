@@ -400,6 +400,8 @@ fn test_all_existing_control_response_variants_round_trip() {
                 tx_errors: 8,
                 rx_multi_buffer: 9,
                 tx_multi_buffer: 10,
+                rx_martian: 11,
+                rx_bad_checksum: 12,
             },
         },
         ControlResponse::Metrics {

@@ -165,6 +165,12 @@ impl BpfInsn {
         Self::new(BPF_JMP | BPF_JGT | BPF_X, dst, src, off, 0)
     }
 
+    /// `if dst > imm goto off` (unsigned; `imm` must be non-negative, as it
+    /// is sign-extended).
+    pub const fn jgt_imm(dst: u8, imm: i32, off: i16) -> Self {
+        Self::new(BPF_JMP | BPF_JGT | BPF_K, dst, 0, off, imm)
+    }
+
     pub const fn jne_imm(dst: u8, imm: i32, off: i16) -> Self {
         Self::new(BPF_JMP | BPF_JNE | BPF_K, dst, 0, off, imm)
     }
@@ -450,6 +456,11 @@ fn ld_map_fd(code: &mut Vec<(BpfInsn, Option<u8>)>, reg: u8, fd: RawFd) {
 /// - UDP to `listen_port` (IPv6: no extension headers);
 /// - the destination IP is in the family's local-address map (a family with
 ///   no map is never taken: a v4-only listener does not take IPv6);
+/// - the source is not a martian the kernel would drop (IPv4 `0.0.0.0/8`,
+///   loopback, `224.0.0.0` and up; IPv6 multicast and `::/80`) nor one of
+///   the addresses in that map: the kernel's own filter drops those, where
+///   the redirect would skip it (the shard checks again, and also refuses
+///   link-local sources sent to a non-link-local address);
 /// - the destination MAC is the interface's (from the MAC map).
 ///
 /// Comparisons are register to register on zero-extended loads, so no
@@ -460,6 +471,7 @@ pub fn bpf_prog_assemble_xdp_filtered(spec: &XdpFilterSpec) -> Vec<BpfInsn> {
     const IPV4: u8 = 0;
     const CHECK_MAC: u8 = 1;
     const PASS: u8 = 2;
+    const V6_OWN: u8 = 3;
     let eth_p_ip = (0x0800u16).to_be() as i32;
     let eth_p_ipv6 = (0x86ddu16).to_be() as i32;
     let udp_port = spec.listen_port.to_be() as i32;
@@ -508,6 +520,24 @@ pub fn bpf_prog_assemble_xdp_filtered(spec: &XdpFilterSpec) -> Vec<BpfInsn> {
             op(&mut code, BpfInsn::add64_imm(R2, 38)); // ip6->daddr
             op(&mut code, BpfInsn::call_helper(BPF_FUNC_MAP_LOOKUP_ELEM));
             jmp(&mut code, BpfInsn::jeq_imm(R0, 0, 0), PASS);
+            // Martian sources go to the kernel, whose filter drops them:
+            // multicast (ff00::/8), and ::/80 (unspecified, loopback,
+            // IPv4-compatible and IPv4-mapped; the rest of it is reserved).
+            op(&mut code, BpfInsn::ldx_mem_b(R4, R7, 22)); // ip6->saddr[0]
+            jmp(&mut code, BpfInsn::jeq_imm(R4, 0xff, 0), PASS);
+            op(&mut code, BpfInsn::ldx_mem_w(R4, R7, 22));
+            jmp(&mut code, BpfInsn::jne_imm(R4, 0, 0), V6_OWN);
+            op(&mut code, BpfInsn::ldx_mem_w(R4, R7, 26));
+            jmp(&mut code, BpfInsn::jne_imm(R4, 0, 0), V6_OWN);
+            op(&mut code, BpfInsn::ldx_mem_h(R4, R7, 30));
+            jmp(&mut code, BpfInsn::jeq_imm(R4, 0, 0), PASS);
+            // From one of this host's own addresses: the kernel drops it.
+            labels.push((V6_OWN, code.len()));
+            ld_map_fd(&mut code, R1, v6);
+            op(&mut code, BpfInsn::mov64_reg(R2, R7));
+            op(&mut code, BpfInsn::add64_imm(R2, 22)); // ip6->saddr
+            op(&mut code, BpfInsn::call_helper(BPF_FUNC_MAP_LOOKUP_ELEM));
+            jmp(&mut code, BpfInsn::jne_imm(R0, 0, 0), PASS);
             jmp(&mut code, BpfInsn::ja(0), CHECK_MAC);
         }
         None => jmp(&mut code, BpfInsn::ja(0), PASS),
@@ -538,6 +568,19 @@ pub fn bpf_prog_assemble_xdp_filtered(spec: &XdpFilterSpec) -> Vec<BpfInsn> {
         op(&mut code, BpfInsn::add64_imm(R2, 30)); // ip->daddr
         op(&mut code, BpfInsn::call_helper(BPF_FUNC_MAP_LOOKUP_ELEM));
         jmp(&mut code, BpfInsn::jeq_imm(R0, 0, 0), PASS);
+        // Martian sources go to the kernel, whose filter drops them:
+        // 0.0.0.0/8, loopback, and 224.0.0.0 up (multicast, class E,
+        // the limited broadcast).
+        op(&mut code, BpfInsn::ldx_mem_b(R4, R7, 26)); // ip->saddr[0]
+        jmp(&mut code, BpfInsn::jeq_imm(R4, 0, 0), PASS);
+        jmp(&mut code, BpfInsn::jeq_imm(R4, 127, 0), PASS);
+        jmp(&mut code, BpfInsn::jgt_imm(R4, 223, 0), PASS);
+        // From one of this host's own addresses: the kernel drops it.
+        ld_map_fd(&mut code, R1, v4);
+        op(&mut code, BpfInsn::mov64_reg(R2, R7));
+        op(&mut code, BpfInsn::add64_imm(R2, 26)); // ip->saddr
+        op(&mut code, BpfInsn::call_helper(BPF_FUNC_MAP_LOOKUP_ELEM));
+        jmp(&mut code, BpfInsn::jne_imm(R0, 0, 0), PASS);
     }
     // Destination MAC == the interface's (MAC map, key 0).
     labels.push((CHECK_MAC, code.len()));

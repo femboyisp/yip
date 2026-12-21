@@ -44,6 +44,12 @@
 #   1960-byte tunnel MTU (#542): native XDP attaches (frags-aware program),
 #   the sockets bind multi-buffer, and over a flood of large pings A's
 #   multi-buffer counters rose by at least 200 each way, on the rings.
+# - martian: direct, yipd on A only. B writes raw Ethernet frames to A's MAC
+#   (AF_PACKET) for A's listen port: from 127.0.0.1 and from A's own
+#   address the redirect program passes them to the kernel, which drops
+#   them (no AF_XDP delivery, kernel UDP +0); from 169.254.7.7 the shard
+#   drops them and counts rx_martian; a wrong UDP checksum counts
+#   rx_bad_checksum; a well-formed one is delivered.
 #
 # Optional: IPERF_SECS=<n> also runs iperf3 through the tunnel for each case
 # and prints the rate. DRIVERS adds kernel-socket runs on the same topology
@@ -60,7 +66,7 @@ YIPD="$(readlink -f "$YIPD")"
 SHARD_COUNTS="${SHARD_COUNTS:-1 2}"
 TOPOLOGIES="${TOPOLOGIES:-direct routed nat}"
 DRIVERS="${DRIVERS:-xdp}"
-EXTRA="${EXTRA-filter pmtu ifname jumbo}"
+EXTRA="${EXTRA-filter pmtu ifname jumbo martian}"
 IPERF_SECS="${IPERF_SECS:-}"
 IPERF_ARGS="${IPERF_ARGS:-}"
 # XDP_MODE: xdp_mode= for the daemons (generic, native or auto).
@@ -560,6 +566,107 @@ run_jumbo_case() {
     fi
     del_ns
     UNDERLAY_MTU="$saved_mtu" XDP_MODE="$saved_mode"
+}
+
+# inject <ns> <if> <dst-mac> <src-ip> <dst-ip> <dport> <count> [bad]: write
+# <count> UDP frames from <src-ip> straight onto <if> (AF_PACKET), with a
+# correct UDP checksum unless "bad".
+inject() {
+    ip netns exec "$1" python3 - "$@" <<'PY'
+import socket, struct, sys
+_ns, ifn, dmac, sip, dip, dport, count = sys.argv[1:8]
+bad = len(sys.argv) > 8
+def csum(b):
+    if len(b) % 2: b += b"\0"
+    s = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    while s >> 16: s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+s.bind((ifn, 0))
+smac = s.getsockname()[4]
+src, dst = socket.inet_aton(sip), socket.inet_aton(dip)
+payload = b"martian-probe-payload"
+ulen = 8 + len(payload)
+udp = struct.pack("!HHHH", 40000, int(dport), ulen, 0) + payload
+c = csum(src + dst + struct.pack("!BBH", 0, 17, ulen) + udp) or 0xffff
+if bad: c ^= 0x5a5a
+udp = udp[:6] + struct.pack("!H", c) + udp[8:]
+iph = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + ulen, 1, 0, 64, 17, 0, src, dst)
+iph = iph[:10] + struct.pack("!H", csum(iph)) + iph[12:]
+frame = bytes.fromhex(dmac.replace(":", "")) + smac + b"\x08\x00" + iph + udp
+for _ in range(int(count)):
+    s.send(frame)
+PY
+}
+
+run_martian_case() {
+    local tag="martian" ka kb mac cnt=10
+    echo "--- $tag"
+    setup_topology direct 1
+    ka="$("$YIPD" --genkey)"
+    kb="$("$YIPD" --genkey)"
+    conf "$(k private "$ka")" "$(k public "$ka")" a0 1 \
+        "$(k public "$kb")" "$EP_B" "$(k pq_public "$kb")" xdp "$TMP/a.sock" >"$TMP/a.conf"
+    rm -f "$TMP/a.sock"
+    YIP_XDP_DEBUG=1 ip netns exec $NS_A "$YIPD" "$TMP/a.conf" >"$TMP/a.log" 2>&1 &
+    PID_A=$!
+    for _ in $(seq 1 50); do
+        grep -q "AF_XDP data path on a0" "$TMP/a.log" 2>/dev/null && [ -S "$TMP/a.sock" ] && break
+        sleep 0.2
+    done
+    mac="$(ip -n $NS_A -o link show a0 | sed -n 's/.*link\/ether \([0-9a-f:]*\).*/\1/p')"
+    # <label> <src-ip> [bad]: inject n frames, then print the counter deltas
+    # "rx martian badsum kernel-in".
+    probe() {
+        local r0 m0 b0 r1 m1 b1 k0 k1
+        r0="$(xsk_count "$TMP/a.sock" rx_packets)"
+        m0="$(xsk_count "$TMP/a.sock" rx_martian)"
+        b0="$(xsk_count "$TMP/a.sock" rx_bad_checksum)"
+        read -r -a k0 <<<"$(udp_snmp $NS_A)"
+        inject $NS_B b0 "$mac" "$2" 10.51.0.1 $PORT $cnt ${3:-}
+        sleep 1.5
+        r1="$(xsk_count "$TMP/a.sock" rx_packets)"
+        m1="$(xsk_count "$TMP/a.sock" rx_martian)"
+        b1="$(xsk_count "$TMP/a.sock" rx_bad_checksum)"
+        read -r -a k1 <<<"$(udp_snmp $NS_A)"
+        echo "$((r1 - r0)) $((m1 - m0)) $((b1 - b0)) $((k1[0] - k0[0]))"
+    }
+    local got
+    for src in 127.0.0.1 10.51.0.1; do
+        got="$(probe "$src" "$src")"
+        echo "      from $src: AF_XDP rx, martian, bad checksum, kernel UDP in: $got"
+        if [ "$got" = "0 0 0 0" ]; then
+            echo "[PASS] $tag: from $src: passed to the kernel by the program and dropped there"
+        else
+            fail "$tag: from $src: expected nothing delivered or counted, got $got"
+        fi
+    done
+    got="$(probe ll 169.254.7.7)"
+    echo "      from 169.254.7.7: $got"
+    if [ "$got" = "0 $cnt 0 0" ]; then
+        echo "[PASS] $tag: a link-local source is dropped and counted as martian by the shard"
+    else
+        fail "$tag: link-local source: expected 0 $cnt 0 0, got $got"
+    fi
+    got="$(probe bad 10.51.0.2 bad)"
+    echo "      bad UDP checksum from 10.51.0.2: $got"
+    if [ "$got" = "0 0 $cnt 0" ]; then
+        echo "[PASS] $tag: a wrong UDP checksum is dropped and counted"
+    else
+        fail "$tag: bad checksum: expected 0 0 $cnt 0, got $got"
+    fi
+    got="$(probe good 10.51.0.2)"
+    echo "      well-formed from 10.51.0.2: $got"
+    if [ "$got" = "$cnt 0 0 0" ]; then
+        echo "[PASS] $tag: a well-formed datagram from the peer is delivered through the rings"
+    else
+        fail "$tag: well-formed: expected $cnt 0 0 0, got $got"
+    fi
+    if [ "$FAILED" -ne 0 ]; then
+        echo "--- yipd-a log"; cat "$TMP/a.log"
+    fi
+    stop_daemons
+    del_ns
 }
 
 run_ifname_case() {

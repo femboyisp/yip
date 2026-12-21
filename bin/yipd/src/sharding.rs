@@ -213,6 +213,8 @@ struct XdpSummary {
     need_wakeup: bool,
     /// Redirect program loaded with `BPF_F_XDP_HAS_FRAGS` (#542).
     frags_program: bool,
+    /// Why a zero-copy bind that was tried was refused (#540).
+    zero_copy_refused: Option<String>,
 }
 
 impl XdpSummary {
@@ -261,7 +263,7 @@ fn xdp_startup_note(
             return format!(
                 "yipd: driver=xdp (xdp_mode={mode}): AF_XDP data path on {}: {} RX queue{}, \
                  {}-byte chunks, sockets bound in {} mode ({}), XDP program attached in {} \
-                 mode ({}), {} frames per TX kick; queues by shard: {shards}",
+                 mode ({}), {} frames per TX kick{}; queues by shard: {shards}",
                 s.ifname,
                 s.queues,
                 if s.queues == 1 { "" } else { "s" },
@@ -275,6 +277,10 @@ fn xdp_startup_note(
                     "single-buffer frames only"
                 },
                 s.tx_budget,
+                match &s.zero_copy_refused {
+                    Some(e) => format!(" (zero-copy bind refused: {e})"),
+                    None => String::new(),
+                },
             );
         }
         (Some(ifname), Some(Err(e))) => format!("AF_XDP setup on {ifname} failed: {e}"),
@@ -518,6 +524,8 @@ fn publish_xdp_state(
     state.path.tx_errors = counters.tx_errors.load(Ordering::Relaxed);
     state.path.rx_multi_buffer = counters.rx_multi_buffer.load(Ordering::Relaxed);
     state.path.tx_multi_buffer = counters.tx_multi_buffer.load(Ordering::Relaxed);
+    state.path.rx_martian = counters.rx_martian.load(Ordering::Relaxed);
+    state.path.rx_bad_checksum = counters.rx_bad_checksum.load(Ordering::Relaxed);
     state.rx_packets = counters.rx_packets.load(Ordering::Relaxed);
     state.tx_packets = counters.tx_packets.load(Ordering::Relaxed);
     state.rx_bytes = counters.rx_bytes.load(Ordering::Relaxed);
@@ -530,7 +538,8 @@ fn xdp_counters_note(c: &XdpCounters) -> String {
     format!(
         "yipd: driver=xdp: AF_XDP rx {} tx {} datagrams (multi-buffer rx {} tx {}); \
          kernel socket rx {} tx {} \
-         (of which tx ring full {}, frame build failed {}); rx malformed {} not local {}; \
+         (of which tx ring full {}, frame build failed {}); rx malformed {} not local {} \
+         martian {} bad checksum {}; \
          send errors {}; kernel: rx dropped {} rx_ring_full {} fill_empty {} \
          invalid rx {} tx {} tx_ring_empty {}",
         c.rx_packets.load(Ordering::Relaxed),
@@ -543,6 +552,8 @@ fn xdp_counters_note(c: &XdpCounters) -> String {
         c.tx_build_errors.load(Ordering::Relaxed),
         c.rx_malformed.load(Ordering::Relaxed),
         c.rx_not_local.load(Ordering::Relaxed),
+        c.rx_martian.load(Ordering::Relaxed),
+        c.rx_bad_checksum.load(Ordering::Relaxed),
         c.tx_errors.load(Ordering::Relaxed),
         k.rx_dropped,
         k.rx_ring_full,
@@ -564,6 +575,7 @@ struct XdpOpened {
     multi_buffer: bool,
     need_wakeup: bool,
     frags_program: bool,
+    zero_copy_refused: Option<String>,
 }
 
 impl XdpOpened {
@@ -578,6 +590,7 @@ impl XdpOpened {
             multi_buffer: dp.multi_buffer,
             need_wakeup: dp.need_wakeup,
             frags_program: dp.filter.frags(),
+            zero_copy_refused: dp.zero_copy_refused.clone(),
         }
     }
 }
@@ -604,6 +617,27 @@ fn xdp_queue_config(env: Option<&str>) -> (XskQueueConfig, Option<String>) {
         },
     };
     (cfg, warn)
+}
+
+/// The mode the AF_XDP sockets bind for: `xdp_mode` (`mode`), unless
+/// `YIP_XDP_BIND=copy` (`env`) asks for a copy bind whatever the attach
+/// mode, as on a driver without zero-copy (to compare the two on one NIC;
+/// #540). `generic` binds copy only, every other mode tries zero-copy
+/// first. Anything else in `env` is ignored, with a warning to print.
+fn xdp_bind_mode<'a>(
+    mode: Option<&'a str>,
+    env: Option<&str>,
+) -> (Option<&'a str>, Option<String>) {
+    match env.map(str::trim) {
+        None | Some("") => (mode, None),
+        Some(v) if v.eq_ignore_ascii_case("copy") => (Some("generic"), None),
+        Some(v) => (
+            mode,
+            Some(format!(
+                "yipd: warning: YIP_XDP_BIND={v} ignored (only copy is known)"
+            )),
+        ),
+    }
 }
 
 /// UMEM chunks each AF_XDP socket gets: one fill ring's worth for receive
@@ -637,7 +671,11 @@ fn setup_xdp<D>(
     if let Some(w) = warn {
         eprintln!("{w}");
     }
-    match open(&ifname, mode, flags, cfg) {
+    let (bind_mode, warn) = xdp_bind_mode(mode, std::env::var("YIP_XDP_BIND").ok().as_deref());
+    if let Some(w) = warn {
+        eprintln!("{w}");
+    }
+    match open(&ifname, bind_mode, flags, cfg) {
         Ok((dp, opened)) => {
             let summary = XdpSummary {
                 ifname: ifname.clone(),
@@ -652,6 +690,7 @@ fn setup_xdp<D>(
                 multi_buffer: opened.multi_buffer,
                 need_wakeup: opened.need_wakeup,
                 frags_program: opened.frags_program,
+                zero_copy_refused: opened.zero_copy_refused,
             };
             eprintln!(
                 "{}",
@@ -2150,6 +2189,7 @@ mod tests {
             multi_buffer: true,
             need_wakeup: true,
             frags_program: true,
+            zero_copy_refused: None,
         };
         let up = xdp_startup_note(Some("ens5"), Some("generic"), Some(Ok(&summary)));
         assert_eq!(
@@ -2174,6 +2214,19 @@ mod tests {
             up.contains(
                 "1 RX queue, 2048-byte chunks, sockets bound in copy mode (single-buffer), \
                  XDP program attached in generic mode (single-buffer frames only),"
+            ),
+            "{up}"
+        );
+        // A refused zero-copy bind is named.
+        let refused = XdpSummary {
+            zero_copy_refused: Some("Invalid argument (os error 22)".to_string()),
+            ..summary.clone()
+        };
+        let up = xdp_startup_note(Some("ens5"), Some("native"), Some(Ok(&refused)));
+        assert!(
+            up.contains(
+                "2048 frames per TX kick (zero-copy bind refused: Invalid argument (os error \
+                 22)); queues by shard:"
             ),
             "{up}"
         );
@@ -3795,6 +3848,7 @@ mod tests {
             multi_buffer: true,
             need_wakeup: false,
             frags_program: true,
+            zero_copy_refused: None,
         }
     }
 
@@ -3816,6 +3870,8 @@ mod tests {
         set(&c.tx_errors, 111);
         set(&c.rx_multi_buffer, 112);
         set(&c.tx_multi_buffer, 113);
+        set(&c.rx_martian, 114);
+        set(&c.rx_bad_checksum, 115);
         // rx_dropped, rx_invalid, tx_invalid, rx_ring_full, fill_empty, tx_ring_empty
         for (i, v) in [3u64, 20, 30, 11, 50, 60].into_iter().enumerate() {
             set(&c.kernel[0][i], v);
@@ -3859,6 +3915,8 @@ mod tests {
                 tx_errors: 111,
                 rx_multi_buffer: 112,
                 tx_multi_buffer: 113,
+                rx_martian: 114,
+                rx_bad_checksum: 115,
             },
             ..crate::control::XdpState::default()
         };
@@ -3877,7 +3935,7 @@ mod tests {
             "yipd: driver=xdp: AF_XDP rx 101 tx 103 datagrams (multi-buffer rx 112 tx 113); \
              kernel socket rx 105 tx 106 \
              (of which tx ring full 109, frame build failed 110); rx malformed 107 not local \
-             108; send errors 111; kernel: rx dropped 303 rx_ring_full 1111 fill_empty 5050 \
+             108 martian 114 bad checksum 115; send errors 111; kernel: rx dropped 303 rx_ring_full 1111 fill_empty 5050 \
              invalid rx 2020 tx 3030 tx_ring_empty 6060"
         );
     }
@@ -3903,7 +3961,26 @@ mod tests {
             multi_buffer: true,
             need_wakeup: false,
             frags_program: true,
+            zero_copy_refused: None,
         }
+    }
+
+    #[test]
+    fn the_bind_mode_follows_xdp_mode_unless_copy_is_forced() {
+        assert_eq!(xdp_bind_mode(Some("native"), None), (Some("native"), None));
+        assert_eq!(xdp_bind_mode(None, Some(" ")), (None, None));
+        assert_eq!(
+            xdp_bind_mode(Some("native"), Some("copy")),
+            (Some("generic"), None)
+        );
+        assert_eq!(xdp_bind_mode(None, Some(" COPY ")), (Some("generic"), None));
+        assert_eq!(
+            xdp_bind_mode(Some("auto"), Some("zc")),
+            (
+                Some("auto"),
+                Some("yipd: warning: YIP_XDP_BIND=zc ignored (only copy is known)".to_string())
+            )
+        );
     }
 
     #[test]

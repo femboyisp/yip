@@ -276,8 +276,8 @@ fn filtered_program_looks_up_only_the_families_it_takes() {
     let v4_only = bpf_prog_assemble_xdp_filtered(&spec(Some(5), None));
     assert_eq!(
         map_refs(&v4_only),
-        vec![5, 4, 3],
-        "v4 map, MAC map, XSK map"
+        vec![5, 5, 4, 3],
+        "v4 map (destination, then own-source check), MAC map, XSK map"
     );
     assert!(
         !mentions(&v4_only, ipv6_ethertype),
@@ -285,11 +285,11 @@ fn filtered_program_looks_up_only_the_families_it_takes() {
     );
 
     let v6_only = bpf_prog_assemble_xdp_filtered(&spec(None, Some(6)));
-    assert_eq!(map_refs(&v6_only), vec![6, 4, 3]);
+    assert_eq!(map_refs(&v6_only), vec![6, 6, 4, 3]);
     assert!(!mentions(&v6_only, ipv4_ethertype));
 
     let dual = bpf_prog_assemble_xdp_filtered(&spec(Some(5), Some(6)));
-    assert_eq!(map_refs(&dual), vec![6, 5, 4, 3]);
+    assert_eq!(map_refs(&dual), vec![6, 6, 5, 5, 4, 3]);
 
     // Every jump lands inside the program.
     for p in [&v4_only, &v6_only, &dual] {

@@ -3380,8 +3380,13 @@ pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                 writeln!(out, "  {:<24} {} pkts ({} B)", "TX:", tx_packets, tx_bytes)?;
                 writeln!(
                     out,
-                    "  {:<24} {} malformed, {} not for this host (dropped)",
-                    "RX Rejected:", path.rx_malformed, path.rx_not_local
+                    "  {:<24} {} malformed, {} not for this host, {} martian source, {} bad \
+                     UDP checksum (dropped)",
+                    "RX Rejected:",
+                    path.rx_malformed,
+                    path.rx_not_local,
+                    path.rx_martian,
+                    path.rx_bad_checksum
                 )?;
                 writeln!(
                     out,

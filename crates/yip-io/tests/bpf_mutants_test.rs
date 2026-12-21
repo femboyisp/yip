@@ -197,6 +197,10 @@ impl Vm<'_> {
                 0x55 => next = jump(self.r(dst) != imm),
                 0x5d => next = jump(self.r(dst) != self.r(src)),
                 0x2d => next = jump(self.r(dst) > self.r(src)),
+                0x25 => {
+                    assert!(i.imm >= 0, "jgt_imm with a sign-extended immediate");
+                    next = jump(self.r(dst) > imm);
+                }
                 0x85 => {
                     let r0 = match i.imm {
                         1 => self.lookup(self.r(1), self.r(2)),
@@ -271,6 +275,7 @@ fn udp(dport: u16, payload: usize) -> Vec<u8> {
 
 struct V4 {
     mac: [u8; 6],
+    src: [u8; 4],
     dst: [u8; 4],
     proto: u8,
     frag: u16,
@@ -283,6 +288,7 @@ impl Default for V4 {
     fn default() -> Self {
         Self {
             mac: OUR_MAC,
+            src: [198, 51, 100, 7],
             dst: LOCAL_V4,
             proto: 17,
             frag: 0,
@@ -301,7 +307,7 @@ impl V4 {
         f.extend_from_slice(&[0, 0, 0, 0]); // total length, id
         f.extend_from_slice(&self.frag.to_be_bytes());
         f.extend_from_slice(&[64, self.proto, 0, 0]);
-        f.extend_from_slice(&[198, 51, 100, 7]);
+        f.extend_from_slice(&self.src);
         f.extend_from_slice(&self.dst);
         // Options: the bytes a fixed 20-byte header would take for the UDP
         // ports, set so that reading them there would see `PORT`.
@@ -316,6 +322,7 @@ impl V4 {
 
 struct V6 {
     mac: [u8; 6],
+    src: [u8; 16],
     dst: [u8; 16],
     next: u8,
     dport: u16,
@@ -325,6 +332,7 @@ impl Default for V6 {
     fn default() -> Self {
         Self {
             mac: OUR_MAC,
+            src: [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7],
             dst: LOCAL_V6,
             next: 17,
             dport: PORT,
@@ -336,7 +344,7 @@ impl V6 {
     fn frame(&self) -> Vec<u8> {
         let mut f = eth(self.mac, 0x86dd);
         f.extend_from_slice(&[0x60, 0, 0, 0, 0, 40, self.next, 64]);
-        f.extend_from_slice(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7]);
+        f.extend_from_slice(&self.src);
         f.extend_from_slice(&self.dst);
         f.extend(udp(self.dport, 32));
         f
@@ -537,6 +545,95 @@ fn filtered_program_takes_only_our_frames() {
         // Still ours after another frame's lookups.
         assert_eq!(run(&prog, &V6::default().frame()), take(v6));
     }
+}
+
+#[test]
+fn filtered_program_passes_martian_and_own_sources_to_the_kernel() {
+    use Verdict::{Pass, Redirect};
+    for frags in [false, true] {
+        let prog = bpf_prog_assemble_xdp_filtered(&XdpFilterSpec {
+            frags,
+            ..spec(true, true)
+        });
+        let v4 = |src: [u8; 4]| {
+            run(
+                &prog,
+                &V4 {
+                    src,
+                    ..V4::default()
+                }
+                .frame(),
+            )
+        };
+        for m in [
+            [0, 0, 0, 0],
+            [0, 9, 9, 9],
+            [127, 0, 0, 1],
+            [127, 255, 255, 254],
+            [224, 0, 0, 1],
+            [239, 1, 2, 3],
+            [240, 0, 0, 1],
+            [255, 255, 255, 255],
+            LOCAL_V4,
+        ] {
+            assert_eq!(v4(m), Pass, "v4 from {m:?}");
+        }
+        for ok in [
+            [1, 0, 0, 0],
+            [126, 255, 255, 255],
+            [128, 0, 0, 1],
+            [223, 255, 255, 255],
+            OTHER_V4,
+        ] {
+            assert_eq!(v4(ok), Redirect, "v4 from {ok:?}");
+        }
+        let v6 = |src: [u8; 16]| {
+            run(
+                &prog,
+                &V6 {
+                    src,
+                    ..V6::default()
+                }
+                .frame(),
+            )
+        };
+        let mut loopback = [0u8; 16];
+        loopback[15] = 1;
+        let mut mapped = [0u8; 16];
+        mapped[10..].copy_from_slice(&[0xff, 0xff, 10, 0, 0, 1]);
+        let mut compat = [0u8; 16];
+        compat[12..].copy_from_slice(&[10, 0, 0, 1]);
+        let mut mcast = [0u8; 16];
+        mcast[0] = 0xff;
+        mcast[15] = 1;
+        for (what, m) in [
+            ("unspecified", [0u8; 16]),
+            ("loopback", loopback),
+            ("v4-mapped", mapped),
+            ("v4-compatible", compat),
+            ("multicast", mcast),
+            ("own", LOCAL_V6),
+        ] {
+            assert_eq!(v6(m), Pass, "v6 from {what}");
+        }
+        // Just outside ::/80 in each of the three words checked, and
+        // just below multicast.
+        let mut ok = Vec::new();
+        for at in [3usize, 7, 9] {
+            let mut a = [0u8; 16];
+            a[at] = 1;
+            ok.push(a);
+        }
+        let mut fe = [0u8; 16];
+        fe[0] = 0xfe;
+        ok.push(fe);
+        ok.push(OTHER_V6);
+        for a in ok {
+            assert_eq!(v6(a), Redirect, "v6 from {a:x?}");
+        }
+    }
+    let gt = BpfInsn::jgt_imm(4, 223, 5);
+    assert_eq!((gt.code, gt.regs, gt.off, gt.imm), (0x25, 0x04, 5, 223));
 }
 
 #[test]

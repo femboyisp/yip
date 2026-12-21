@@ -1238,6 +1238,9 @@ pub struct XskSocket {
     sg: bool,
     /// Bound with `XDP_USE_NEED_WAKEUP`.
     need_wakeup: bool,
+    /// Why a zero-copy bind that was tried was refused, when the socket
+    /// ended up in copy mode (#540).
+    zero_copy_refused: Option<String>,
     rx_ring: RxRing,
     tx_ring: TxRing,
     fill_ring: FillRing,
@@ -1478,11 +1481,16 @@ impl XskSocket {
                     XskBindMode::Copy
                 };
                 let fd = sock_guard.into_raw();
+                let zero_copy_refused = match mode {
+                    XskBindMode::ZeroCopy => None,
+                    _ => zero_copy_err.as_ref().map(ToString::to_string),
+                };
                 return Ok(Self {
                     fd,
                     mode,
                     sg: flags & XDP_USE_SG != 0,
                     need_wakeup: flags & XDP_USE_NEED_WAKEUP != 0,
+                    zero_copy_refused,
                     rx_ring: RxRing::new(UMEM_RING_SIZE),
                     tx_ring: TxRing::new(UMEM_RING_SIZE),
                     fill_ring: FillRing::new(UMEM_RING_SIZE),
@@ -1536,6 +1544,7 @@ impl XskSocket {
             mode: XskBindMode::FallbackRecvmmsg,
             sg: false,
             need_wakeup: false,
+            zero_copy_refused: None,
             rx_ring: RxRing::new(UMEM_RING_SIZE),
             tx_ring: TxRing::new(UMEM_RING_SIZE),
             fill_ring: FillRing::new(UMEM_RING_SIZE),
@@ -1557,6 +1566,14 @@ impl XskSocket {
     /// Whether the socket was bound with `XDP_USE_NEED_WAKEUP`.
     pub fn need_wakeup(&self) -> bool {
         self.need_wakeup
+    }
+
+    /// The error a zero-copy bind was refused with, when the socket fell
+    /// back to copy mode. A driver with zero-copy support still refuses it
+    /// when, for one, the MTU does not fit one UMEM frame (ENA: above about
+    /// 3500 bytes, as zero-copy there has no multi-buffer).
+    pub fn zero_copy_refused(&self) -> Option<&str> {
+        self.zero_copy_refused.as_deref()
     }
 
     /// The raw file descriptor of the underlying AF_XDP socket, or -1 in fallback mode.
@@ -1820,6 +1837,7 @@ mod tests {
         let s = XskSocket::fallback();
         assert!(!s.multi_buffer());
         assert!(!s.need_wakeup());
+        assert_eq!(s.zero_copy_refused(), None);
     }
 
     // `try_bind_with_mode` only gets past `socket(AF_XDP)` as root, so these

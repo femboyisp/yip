@@ -390,6 +390,12 @@ pub struct XdpPathCounters {
     pub rx_multi_buffer: u64,
     /// Frames sent over more than one descriptor (multi-buffer, #542).
     pub tx_multi_buffer: u64,
+    /// Redirected datagrams from a martian source (loopback, multicast,
+    /// broadcast, unspecified, reserved) or this host's own address
+    /// (dropped).
+    pub rx_martian: u64,
+    /// Redirected datagrams with a wrong UDP checksum (dropped).
+    pub rx_bad_checksum: u64,
 }
 
 /// The adaptive FEC controller's state, summed over established peers (#522).

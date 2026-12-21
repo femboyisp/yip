@@ -714,6 +714,15 @@ pub struct XdpCounters {
     /// Frames sent over more than one descriptor (multi-buffer, #542),
     /// counted when staged.
     pub tx_multi_buffer: AtomicU64,
+    /// Redirected datagrams from a source no host may receive from
+    /// (loopback, multicast, broadcast, unspecified, reserved, link-local to
+    /// a non-link-local address) or from one of this host's own addresses:
+    /// what the kernel's martian-source filter drops, which the redirect
+    /// skips. Dropped.
+    pub rx_martian: AtomicU64,
+    /// Redirected datagrams with a wrong UDP checksum (or none over IPv6).
+    /// Dropped.
+    pub rx_bad_checksum: AtomicU64,
     /// Kernel `XDP_STATISTICS`, summed per shard (index = shard).
     pub kernel: Vec<[AtomicU64; 6]>,
 }
@@ -932,6 +941,8 @@ impl XdpPath {
         let mut malformed = 0u64;
         let mut not_local = 0u64;
         let mut chained = 0u64;
+        let mut martian = 0u64;
+        let mut bad_csum = 0u64;
         for i in 0..nq {
             let q = &mut self.queues[(self.rr + i) % nq];
             // Stops once `cap` are delivered, or once as many descriptors
@@ -969,13 +980,27 @@ impl XdpPath {
                     } else {
                         piece
                     };
-                    let parsed = whole.and_then(|f| {
-                        let u = frame::parse_udp_frame(f).ok()?;
-                        (u.dst.port() == listen_port && u.payload.len() <= MAX_WIRE_DATAGRAM)
-                            .then_some(u)
-                    });
+                    let parsed = whole.map(frame::parse_udp_frame);
                     match parsed {
-                        Some(u) if local.contains(&u.dst.ip()) => {
+                        Some(Err(frame::ParseError::BadUdpChecksum)) => bad_csum += 1,
+                        Some(Ok(u))
+                            if u.dst.port() != listen_port
+                                || u.payload.len() > MAX_WIRE_DATAGRAM =>
+                        {
+                            malformed += 1;
+                        }
+                        Some(Ok(u)) if !local.contains(&u.dst.ip()) => not_local += 1,
+                        // The kernel's martian-source filter, which the
+                        // redirect skips: nothing may arrive from loopback,
+                        // multicast, broadcast, unspecified or reserved
+                        // sources, nor from this host's own addresses.
+                        Some(Ok(u))
+                            if frame::martian_source(u.src.ip(), u.dst.ip())
+                                || local.contains(&u.src.ip()) =>
+                        {
+                            martian += 1;
+                        }
+                        Some(Ok(u)) => {
                             bufs[n][..u.payload.len()].copy_from_slice(u.payload);
                             out[n] = ReceivedDatagram {
                                 len: u.payload.len(),
@@ -984,8 +1009,7 @@ impl XdpPath {
                             rx_bytes += u.payload.len() as u64;
                             n += 1;
                         }
-                        Some(_) => not_local += 1,
-                        None => malformed += 1,
+                        Some(Err(_)) | None => malformed += 1,
                     }
                 }
             }
@@ -1004,6 +1028,12 @@ impl XdpPath {
         }
         if chained != 0 {
             c.rx_multi_buffer.fetch_add(chained, Ordering::Relaxed);
+        }
+        if martian != 0 {
+            c.rx_martian.fetch_add(martian, Ordering::Relaxed);
+        }
+        if bad_csum != 0 {
+            c.rx_bad_checksum.fetch_add(bad_csum, Ordering::Relaxed);
         }
         n
     }
@@ -1261,6 +1291,9 @@ pub struct XdpDataPath {
     pub multi_buffer: bool,
     /// The sockets were bound with `XDP_USE_NEED_WAKEUP`.
     pub need_wakeup: bool,
+    /// Why zero-copy was refused, when it was tried and the sockets bound
+    /// in copy mode (the first queue's error).
+    pub zero_copy_refused: Option<String>,
     /// Counters shared by every shard.
     pub counters: Arc<XdpCounters>,
     /// UMEM chunks per socket and chunk size.
@@ -1335,6 +1368,7 @@ pub fn open_xdp_data_path(
     let mut tx_budget = DEFAULT_TX_BUDGET;
     let mut multi_buffer = true;
     let mut need_wakeup = true;
+    let mut zero_copy_refused: Option<String> = None;
     let opts = BindOpts {
         sg: true,
         need_wakeup: true,
@@ -1352,6 +1386,9 @@ pub fn open_xdp_data_path(
         tx_budget = xq.tx_budget;
         multi_buffer &= xq.multi_buffer();
         need_wakeup &= xq.need_wakeup();
+        if zero_copy_refused.is_none() {
+            zero_copy_refused = xq.sock.zero_copy_refused().map(str::to_string);
+        }
         queue_fds.push((q, xq.fd()));
         per_shard[shard_of(q, shards)].push(xq);
     }
@@ -1378,6 +1415,7 @@ pub fn open_xdp_data_path(
         queues,
         multi_buffer,
         need_wakeup,
+        zero_copy_refused,
         counters,
         cfg,
     })
@@ -3044,5 +3082,94 @@ mod tests {
         assert_eq!(r.path.queues[0].max_tx_frame(), 4096);
         assert!(r.path.queues[0].multi_buffer());
         assert!(r.path.queues[0].need_wakeup());
+    }
+
+    // ---- martian sources and UDP checksums (security follow-up to #537) ----
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn martian_sources_and_own_addresses_are_dropped_and_counted() {
+        let mut r = rig_fds(
+            "[::]:4500",
+            &[LOCAL, "2001:db8::1", "fe80::1"],
+            cfg(64, 2048),
+            &[None],
+            0,
+        );
+        let martians = [
+            ("127.0.0.1:5555", "10.0.0.1:4500"),
+            ("0.0.0.0:5555", "10.0.0.1:4500"),
+            ("224.0.0.9:5555", "10.0.0.1:4500"),
+            ("255.255.255.255:5555", "10.0.0.1:4500"),
+            ("240.1.2.3:5555", "10.0.0.1:4500"),
+            ("169.254.7.7:5555", "10.0.0.1:4500"),
+            // This host's own address.
+            ("10.0.0.1:5555", "10.0.0.1:4500"),
+            ("[::1]:5555", "[2001:db8::1]:4500"),
+            ("[::]:5555", "[2001:db8::1]:4500"),
+            ("[ff02::1]:5555", "[2001:db8::1]:4500"),
+            ("[::ffff:10.0.0.7]:5555", "[2001:db8::1]:4500"),
+            ("[::10.0.0.7]:5555", "[2001:db8::1]:4500"),
+            ("[fe80::7]:5555", "[2001:db8::1]:4500"),
+            ("[2001:db8::1]:5555", "[2001:db8::1]:4500"),
+        ];
+        let frames: Vec<_> = martians
+            .iter()
+            .map(|(s, d)| (None, udp_frame(s, d, b"spoof")))
+            .collect();
+        r.rx(0, &frames);
+        assert!(r.recv(32).is_empty(), "no martian is delivered");
+        assert_eq!(ld(&r.c().rx_martian), martians.len() as u64);
+        assert_eq!(ld(&r.c().rx_malformed), 0);
+        assert_eq!(ld(&r.c().rx_packets), 0);
+        // Ordinary sources still arrive, and a link-local source does when
+        // it was sent to this host's link-local address.
+        r.rx(
+            0,
+            &[
+                (None, udp_frame("198.51.100.7:5555", "10.0.0.1:4500", b"a")),
+                (
+                    None,
+                    udp_frame("[2001:db8::7]:5555", "[2001:db8::1]:4500", b"b"),
+                ),
+                (None, udp_frame("[fe80::7]:5555", "[fe80::1]:4500", b"c")),
+            ],
+        );
+        assert_eq!(r.recv(8).len(), 3);
+        assert_eq!(ld(&r.c().rx_martian), martians.len() as u64);
+        // Every chunk went back to the fill ring.
+        assert_eq!(r.k[0].fill.len(), 64);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn datagrams_with_a_bad_udp_checksum_are_dropped_and_counted() {
+        let mut r = rig_fds(
+            "[::]:4500",
+            &[LOCAL, "2001:db8::1"],
+            cfg(16, 2048),
+            &[None],
+            0,
+        );
+        let mut f4 = udp_frame("198.51.100.7:5555", "10.0.0.1:4500", b"payload");
+        let mut f6 = udp_frame("[2001:db8::7]:5555", "[2001:db8::1]:4500", b"payload");
+        let last4 = f4.len() - 1;
+        f4[last4] ^= 0x40;
+        let last6 = f6.len() - 1;
+        f6[last6] ^= 0x40;
+        // IPv6 with no checksum at all.
+        let mut z6 = udp_frame("[2001:db8::7]:5555", "[2001:db8::1]:4500", b"payload");
+        z6[14 + 40 + 6..14 + 40 + 8].fill(0);
+        // IPv4 with none is fine.
+        let mut z4 = udp_frame("198.51.100.7:5555", "10.0.0.1:4500", b"nosum");
+        z4[14 + 20 + 6..14 + 20 + 8].fill(0);
+        r.rx(0, &[(None, f4), (None, f6), (None, z6), (None, z4)]);
+        assert_eq!(
+            r.recv(8),
+            vec![(b"nosum".to_vec(), sa("[::ffff:198.51.100.7]:5555"))]
+        );
+        assert_eq!(ld(&r.c().rx_bad_checksum), 3);
+        assert_eq!(ld(&r.c().rx_malformed), 0);
+        assert_eq!(ld(&r.c().rx_martian), 0);
     }
 }
