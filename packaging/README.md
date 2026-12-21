@@ -28,14 +28,23 @@ aarch64, armv7) into one tree:
 - `yip.repo` and `yip.sources`: the client configuration.
 - `index.html`: the install instructions.
 
-The `publish-repos` job deploys that tree to GitHub Pages
-(<https://femboyisp.github.io/yip/>) on a release. It replaces the whole Pages
-site each time, so the repositories hold the latest release.
+Two jobs build that tree, and only one of them ever sees the release key:
 
-Without the signing key secret, which is the case on forks and until the
-secret is added, CI signs with a throwaway key it generates
-(`repo/setup-signing-key.sh`). The install tests still check every
-signature, and nothing is published.
+- **`package-repos`** runs on every run (pull requests, branches, dispatches
+  and tags). It signs with a throwaway key it generates
+  (`repo/setup-signing-key.sh --ephemeral`), so the install tests check real
+  signatures. Its output, the `package-repos-test` artifact, is never
+  published.
+- **`sign-repos`** runs only on a `v*` tag, after the install tests, in the
+  `packaging-release` environment. It imports the release key from that
+  environment's secrets (`--import`), masks the passphrase, and passes key
+  and passphrase to gpg on stdin or in a `0600` file, never on a command
+  line. It builds the tree that `publish-repos` deploys to GitHub Pages
+  (<https://femboyisp.github.io/yip/>).
+
+Each deploy replaces the whole Pages site, so the repositories hold the
+latest release. If the environment has no key, `sign-repos` warns and the
+repositories are not published.
 
 ### What the maintainer must set up
 
@@ -47,24 +56,45 @@ signature, and nothing is published.
    gpg --armor --export-secret-keys <FINGERPRINT> > yip-packaging.key   # keep offline
    ```
 
-2. **Two repository secrets** (Settings → Secrets and variables → Actions):
+2. **The `packaging-release` environment** (Settings → Environments → New
+   environment, named exactly `packaging-release`):
+   - Deployment branches and tags: **Selected branches and tags**, then add a
+     **tag** rule `v*`, and no branch rules. Only tag runs can then use its
+     secrets.
+   - Optionally, **Required reviewers**, so a person approves each release
+     signing.
+
+3. **Two environment secrets** in `packaging-release` (Environment secrets,
+   not repository secrets):
    - `PACKAGING_GPG_PRIVATE_KEY`: the ASCII-armored secret key (the whole
      `-----BEGIN PGP PRIVATE KEY BLOCK-----` block).
-   - `PACKAGING_GPG_PASSPHRASE`: its passphrase. Leave it empty or unset for
-     a key without one.
+   - `PACKAGING_GPG_PASSPHRASE`: its passphrase. Leave it unset for a key
+     without one.
 
-3. **GitHub Pages:** Settings → Pages → Build and deployment → Source: **GitHub
+   If these were ever added as repository secrets, delete them there.
+
+4. **GitHub Pages:** Settings → Pages → Build and deployment → Source: **GitHub
    Actions**. The workflow deploys through the `github-pages` environment.
    If that environment has protection rules, allow tags matching `v*`.
 
-4. **GHCR packages.** The first release creates `ghcr.io/femboyisp/yipd`,
+5. **GHCR packages.** The first release creates `ghcr.io/femboyisp/yipd`,
    `yip-rendezvous` and `yip-ctrl` with the workflow's `GITHUB_TOKEN`. No
    secret is needed. New packages may start private: set each one to public
    (Package settings → Change visibility) and link it to this repository.
 
-`publish-repos` runs only when `PACKAGING_GPG_PRIVATE_KEY` is set. Until then
-a release still publishes the GitHub release and the images, but not the
+Until the key is in `packaging-release`, a release still publishes the GitHub
+release and the images, but not the repositories.
+
+The images are pushed and signed only from a `v*` tag. A `workflow_dispatch`
+with a tag input publishes the GitHub release but neither the images nor the
 repositories.
+
+Workflow permissions default to `contents: read`. Only the publishing jobs
+get more:
+
+- `publish-release`: `contents: write`.
+- `oci`: `packages: write` and `id-token: write`.
+- `publish-repos`: `pages: write` and `id-token: write`.
 
 ## Void Linux (`void/`)
 
