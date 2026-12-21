@@ -457,6 +457,8 @@ pub const CLIENT_SECURITY_QOS: u32 =
     windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 
 /// Open the control pipe `name` as a client, as `yipctl` does:
+/// - asking for [`crate::sddl::CLIENT_RIGHTS`] only, what the DACL grants
+///   the interactive user;
 /// - at identification level ([`CLIENT_SECURITY_QOS`]), so even a rogue
 ///   server cannot act as the user;
 /// - retrying for up to two seconds while every instance is busy;
@@ -472,9 +474,11 @@ pub fn connect_trusting(name: &str, trust: &DaemonTrust) -> io::Result<std::fs::
     use std::os::windows::fs::OpenOptionsExt;
     let mut tries = 0;
     let file = loop {
+        // Exactly what the DACL grants the interactive user: asking for
+        // GENERIC_WRITE would include FILE_CREATE_PIPE_INSTANCE, which it
+        // is (deliberately) not granted.
         match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
+            .access_mode(crate::sddl::CLIENT_RIGHTS)
             .security_qos_flags(CLIENT_SECURITY_QOS)
             .open(name)
         {

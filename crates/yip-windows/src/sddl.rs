@@ -13,7 +13,12 @@
 //! user gets read and write, but not `FILE_CREATE_PIPE_INSTANCE`: that is
 //! the same bit as `FILE_APPEND_DATA`, so a DACL granting `GW` would let any
 //! logged-on user create a further instance of the pipe and answer the
-//! clients that connect to it, an administrator's among them.
+//! clients that connect to it, an administrator's among them. That matters
+//! twice: every instance shares this descriptor, so a rogue instance would
+//! report the same trusted owner, and an unelevated client that may not
+//! read the server's token trusts the owner alone (see [`crate::trust`]).
+//! Clients therefore open with exactly [`CLIENT_RIGHTS`], never
+//! `GENERIC_WRITE` (which maps to include the missing bit).
 //!
 //! The owner is set explicitly when `yipd` runs as LocalSystem (`SY`; a
 //! LocalSystem token's default owner would be Administrators) or as
@@ -84,6 +89,9 @@ mod tests {
         assert_ne!(CLIENT_RIGHTS & 0x0010_0000, 0);
         // No WRITE_DAC, WRITE_OWNER or DELETE.
         assert_eq!(CLIENT_RIGHTS & 0x000d_0000, 0);
+        // READ_CONTROL, which a client (opening with exactly these rights)
+        // needs to read the pipe's owner.
+        assert_ne!(CLIENT_RIGHTS & 0x0002_0000, 0);
     }
 
     #[test]

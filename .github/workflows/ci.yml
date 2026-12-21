@@ -173,7 +173,7 @@ jobs:
       - name: Build yipd
         run: cargo build -p yipd --bin yipd
       - name: Test (SDDL, roles, pipe server, Wintun)
-        run: cargo test -p yip-windows --all-features -- --include-ignored && cargo test -p yipd --lib --bin yipd --test control_pipe_windows -- --include-ignored
+        run: cargo test -p yip-windows --all-features -- --include-ignored && cargo test -p yipd --lib --bin yipd && cargo test -p yipd --test control_pipe_windows -- --include-ignored
       - name: yipd starts, opens Wintun and answers on \\.\pipe\yipd
         shell: pwsh
         run: |
