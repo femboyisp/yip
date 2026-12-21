@@ -54,8 +54,16 @@ const SEND_SLOTS: usize = 256;
 /// reorder buffer can release at once.
 const MAX_TUN_BACKLOG: usize = 16_384;
 /// Send slots TUN writes may hold; the rest stay free for UDP, so a TUN burst
-/// cannot crowd out NACKs, repairs or control packets.
+/// cannot crowd out NACKs or repairs (control packets have
+/// [`TICK_RESERVED_SLOTS`] besides).
 const MAX_TUN_IN_FLIGHT: usize = SEND_SLOTS - 64;
+/// Send slots only `tick`'s datagrams may take: keepalives, loss feedback and
+/// MTU probes. Slots are freed only when their completions are reaped in the
+/// next pass, so without this one burst of ARQ repairs (hundreds, after a loss
+/// report) or data took every slot and the same pass's tick datagrams were
+/// dropped. Probes lost that way made an MTU black-hole check read its rounds
+/// as silent and give up (#538).
+const TICK_RESERVED_SLOTS: usize = 32;
 const TAG_SHIFT: u32 = 56;
 const TAG_UDP_RECV: u64 = 1_u64 << TAG_SHIFT;
 const TAG_TUN_RECV: u64 = 2_u64 << TAG_SHIFT;
@@ -249,6 +257,11 @@ pub struct UringDriver {
     tun_backlog: VecDeque<Vec<u8>>,
     /// Send slots held by TUN writes.
     tun_in_flight: usize,
+    /// Send slots held, of any kind.
+    in_flight_used: usize,
+    /// Set while `tick`'s datagrams are queued: they may take the
+    /// [`TICK_RESERVED_SLOTS`].
+    queuing_tick: bool,
     /// Reusable scratch for a received datagram, so recv dispatch does no
     /// per-packet allocation (poll.rs dispatches from a reused stack buffer).
     recv_scratch: Vec<u8>,
@@ -340,6 +353,8 @@ impl UringDriver {
             free_bufs: Vec::with_capacity(SEND_SLOTS),
             tun_backlog: VecDeque::new(),
             tun_in_flight: 0,
+            in_flight_used: 0,
+            queuing_tick: false,
             recv_scratch: Vec::with_capacity(MAX_WIRE_DATAGRAM),
             cqe_buf: Vec::with_capacity(
                 usize::try_from(RING_ENTRIES).expect("RING_ENTRIES fits usize"),
@@ -487,15 +502,26 @@ impl UringDriver {
         self.force_gso_submit_failure = force;
     }
 
+    /// Free send slots that sends other than `tick`'s may take.
+    fn free_slots_for_others(&self) -> usize {
+        SEND_SLOTS
+            .saturating_sub(self.in_flight_used)
+            .saturating_sub(TICK_RESERVED_SLOTS)
+    }
+
     /// Park a send buffer in a free in-flight slot, or recycle it and fail if
-    /// the table is full.
+    /// the table is full. Only `tick`'s datagrams may take the last
+    /// [`TICK_RESERVED_SLOTS`].
     fn store_in_flight(&mut self, buf: Vec<u8>) -> io::Result<usize> {
-        let Some((idx, slot)) = self
-            .in_flight
-            .iter_mut()
-            .enumerate()
-            .find(|(_, slot)| slot.is_none())
-        else {
+        let found = if self.queuing_tick || self.free_slots_for_others() > 0 {
+            self.in_flight
+                .iter_mut()
+                .enumerate()
+                .find(|(_, slot)| slot.is_none())
+        } else {
+            None
+        };
+        let Some((idx, slot)) = found else {
             self.recycle_buf(buf);
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -503,6 +529,7 @@ impl UringDriver {
             ));
         };
         *slot = Some(buf);
+        self.in_flight_used += 1;
         Ok(idx)
     }
 
@@ -604,7 +631,7 @@ impl UringDriver {
 
     /// Submit held TUN frames while slots are free.
     fn flush_tun_backlog(&mut self) -> io::Result<()> {
-        while self.tun_in_flight < MAX_TUN_IN_FLIGHT && self.in_flight.iter().any(Option::is_none) {
+        while self.tun_in_flight < MAX_TUN_IN_FLIGHT && self.free_slots_for_others() > 0 {
             let Some(buf) = self.tun_backlog.pop_front() else {
                 break;
             };
@@ -647,6 +674,7 @@ impl UringDriver {
             return;
         }
         if let Some(buf) = self.in_flight[slot_id].take() {
+            self.in_flight_used -= 1;
             self.recycle_buf(buf);
         }
         self.gso_meta[slot_id] = None;
@@ -1293,11 +1321,13 @@ impl UringDriver {
 
         let mut tick_pkts = Vec::new();
         d.tick(now_ms, &mut tick_pkts);
+        self.queuing_tick = true;
         for pkt in &tick_pkts {
             if let Err(e) = self.queue_udp_send(pkt) {
                 eprintln!("uring: drop tick packet: {e}");
             }
         }
+        self.queuing_tick = false;
         d.recycle(&mut tick_pkts);
 
         let mut tun_batch = Vec::new();
@@ -2498,6 +2528,175 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
         } else {
             eprintln!("SKIP uring_tun_backlog_is_bounded: io_uring unavailable");
+        }
+        // SAFETY: `tun_rd` and `tun_wr` are open pipe file descriptors.
+        unsafe {
+            libc::close(tun_rd);
+            libc::close(tun_wr);
+        }
+    }
+
+    /// Answers one datagram with more sends than the slot table holds (an ARQ
+    /// repair burst after a loss report), then has one control datagram to
+    /// send from `tick`, in the same pass.
+    struct RepairBurstDispatch {
+        /// Where the burst goes, and where the tick datagram goes (apart, so
+        /// the burst cannot overflow the receive buffer the tick's lands in).
+        sink: SocketAddr,
+        dst: SocketAddr,
+        burst_sent: bool,
+        tick_sent: bool,
+    }
+
+    impl Dispatch for RepairBurstDispatch {
+        fn on_udp(
+            &mut self,
+            _src: SocketAddr,
+            _dg: &[u8],
+            _now_ms: u64,
+            out: &mut Vec<EgressDatagram>,
+        ) -> DispatchOut<'_> {
+            if !self.burst_sent {
+                self.burst_sent = true;
+                for _ in 0..SEND_SLOTS + 50 {
+                    out.push(EgressDatagram {
+                        fate: 0,
+                        dst: self.sink,
+                        bytes: b"repair".to_vec(),
+                        df_clear: false,
+                    });
+                }
+            }
+            DispatchOut::Udp(&[])
+        }
+
+        fn on_tun(&mut self, _inner: &[u8], _now_ms: u64, _out: &mut Vec<EgressDatagram>) {}
+
+        fn tick(&mut self, _now_ms: u64, out: &mut Vec<EgressDatagram>) {
+            if self.burst_sent && !self.tick_sent {
+                self.tick_sent = true;
+                out.push(EgressDatagram {
+                    fate: 0,
+                    dst: self.dst,
+                    bytes: b"probe".to_vec(),
+                    df_clear: false,
+                });
+            }
+        }
+    }
+
+    /// A burst of sends that fills the slot table leaves room for the same
+    /// pass's `tick` datagrams: MTU probes and loss feedback are not dropped
+    /// behind ARQ repairs (#538).
+    #[test]
+    fn uring_tick_datagram_is_sent_after_a_burst_fills_the_slots() {
+        let _guard = URING_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let peer = UdpSocket::bind("127.0.0.1:0").expect("bind peer");
+        let sink = UdpSocket::bind("127.0.0.1:0").expect("bind sink");
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind uring socket");
+        sock.set_nonblocking(true).expect("nonblocking");
+        let (tun_rd, tun_wr) = make_pipe().expect("make tun placeholder pipe");
+        let Ok(mut driver) = UringDriver::new(sock.as_raw_fd(), tun_rd) else {
+            eprintln!("SKIP uring_tick_datagram_is_sent_after_a_burst_fills_the_slots: io_uring unavailable");
+            // SAFETY: `tun_rd` and `tun_wr` are open pipe file descriptors.
+            unsafe {
+                libc::close(tun_rd);
+                libc::close(tun_wr);
+            }
+            return;
+        };
+        let mut dispatch = RepairBurstDispatch {
+            sink: sink.local_addr().expect("sink addr"),
+            dst: peer.local_addr().expect("peer addr"),
+            burst_sent: false,
+            tick_sent: false,
+        };
+        peer.send_to(b"nack", sock.local_addr().expect("uring addr"))
+            .expect("send trigger");
+        for _ in 0..200 {
+            driver.poll_once(&mut dispatch).expect("poll_once succeeds");
+            if dispatch.tick_sent {
+                break;
+            }
+        }
+        assert!(dispatch.tick_sent, "the burst and the tick ran");
+        assert!(
+            !driver.queuing_tick,
+            "the reserve is the tick's only while it sends"
+        );
+        assert!(
+            driver.in_flight_used_count() <= SEND_SLOTS,
+            "slot accounting stays within the table"
+        );
+        assert_eq!(driver.in_flight_used_count(), driver.in_flight_used);
+
+        // The burst took every slot but the reserved ones.
+        assert_eq!(
+            driver.in_flight_used_count(),
+            SEND_SLOTS - TICK_RESERVED_SLOTS + 1,
+            "the burst's sends and the tick's one"
+        );
+        // Queued sends are submitted with the next pass.
+        peer.set_read_timeout(Some(Duration::from_millis(10)))
+            .expect("read timeout");
+        let mut buf = [0_u8; 64];
+        let mut got = None;
+        for _ in 0..100 {
+            driver.poll_once(&mut dispatch).expect("poll_once succeeds");
+            if let Ok(n) = peer.recv(&mut buf) {
+                got = Some(buf[..n].to_vec());
+                break;
+            }
+        }
+        assert_eq!(
+            got.as_deref(),
+            Some(&b"probe"[..]),
+            "the tick datagram was sent"
+        );
+        drop(driver);
+        std::thread::sleep(Duration::from_millis(200));
+        // SAFETY: `tun_rd` and `tun_wr` are open pipe file descriptors.
+        unsafe {
+            libc::close(tun_rd);
+            libc::close(tun_wr);
+        }
+    }
+
+    /// TUN writes wait in the backlog rather than take the slots kept for
+    /// `tick`'s datagrams.
+    #[test]
+    fn uring_tun_writes_leave_the_tick_slots_free() {
+        let _guard = URING_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind uring socket");
+        let sink = UdpSocket::bind("127.0.0.1:0").expect("bind sink");
+        let (tun_rd, tun_wr) = make_pipe().expect("make tun placeholder pipe");
+        if let Ok(mut driver) = UringDriver::new(sock.as_raw_fd(), tun_rd) {
+            let dg = EgressDatagram {
+                fate: 0,
+                dst: sink.local_addr().expect("sink addr"),
+                bytes: b"data".to_vec(),
+                df_clear: false,
+            };
+            for _ in 0..100 {
+                driver.queue_udp_send(&dg).expect("a free slot");
+            }
+            for _ in 0..MAX_TUN_IN_FLIGHT {
+                driver.queue_tun_write(b"x").expect("held, not dropped");
+            }
+            assert_eq!(
+                driver.in_flight_used_count(),
+                SEND_SLOTS - TICK_RESERVED_SLOTS
+            );
+            assert_eq!(driver.tun_in_flight, SEND_SLOTS - TICK_RESERVED_SLOTS - 100);
+            assert!(driver.queue_udp_send(&dg).is_err(), "only tick sends left");
+            drop(driver);
+            std::thread::sleep(Duration::from_millis(200));
+        } else {
+            eprintln!("SKIP uring_tun_writes_leave_the_tick_slots_free: io_uring unavailable");
         }
         // SAFETY: `tun_rd` and `tun_wr` are open pipe file descriptors.
         unsafe {
