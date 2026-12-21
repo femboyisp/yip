@@ -37,8 +37,22 @@ struct Server {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Trust this process to serve: the test server runs as the runner's
+/// administrator, not LocalSystem, which clients take only when
+/// `YIP_DAEMON_SID` names it (as yip-client does).
+fn trust_this_process() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let sid = yip_windows::test_support::current_user_sid().unwrap();
+        // SAFETY (of the environment): set once, before any client thread
+        // reads it, and to the same value every time.
+        std::env::set_var(yip_windows::trust::DAEMON_SID_ENV, sid);
+    });
+}
+
 impl Server {
     fn start() -> Self {
+        trust_this_process();
         let name = pipe_name();
         let access = SocketAccess {
             group: Some("yip".into()),
@@ -275,4 +289,19 @@ fn a_name_squatted_by_another_user_is_refused() {
         &ControlRolesSpec::default(),
     );
     assert!(bind.is_err(), "bound a squatted name");
+}
+
+#[test]
+fn a_server_that_is_not_yipds_account_is_refused() {
+    let server = Server::start();
+    // The server runs as the runner's administrator: Administrators own
+    // the pipe, but without YIP_DAEMON_SID naming that user the client
+    // does not take it for yipd (yip-client's rule).
+    let err = yip_windows::pipe::connect_trusting(
+        &server.name,
+        &yip_windows::trust::DaemonTrust::root_only(),
+    )
+    .expect_err("refused");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+    assert!(err.to_string().contains("not as yipd"), "{err}");
 }

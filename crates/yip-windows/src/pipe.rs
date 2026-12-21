@@ -37,9 +37,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, ImpersonateNamedPipeClient,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
-    PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
+    ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentThread, OpenThreadToken, WaitForSingleObject, INFINITE,
@@ -47,6 +47,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use crate::sddl::{control_pipe_sddl, PipeOwner};
+use crate::trust::{DaemonTrust, PipeServer, YIPD_SERVICE_SID};
 
 pub use crate::sid::{process_is_local_system, process_may_serve};
 
@@ -171,8 +172,9 @@ pub struct PipeListener {
 
 impl PipeListener {
     /// Create the first instance of pipe `name` (`\\.\pipe\...`), failing if
-    /// the name is taken. Owned by LocalSystem when this process is
-    /// LocalSystem, else by this token's default owner.
+    /// the name is taken. Owned by LocalSystem (S-1-5-18) when this process
+    /// is LocalSystem, by `NT SERVICE\yipd` when it is that, else by the
+    /// token's default owner (Administrators, for an elevated admin).
     ///
     /// Only LocalSystem or an elevated administrator may serve the pipe:
     /// anyone else could create the first instance but not the next ones,
@@ -186,6 +188,8 @@ impl PipeListener {
         }
         let owner = if process_is_local_system()? {
             PipeOwner::LocalSystem
+        } else if crate::sid::process_user_sid()?.eq_ignore_ascii_case(YIPD_SERVICE_SID) {
+            PipeOwner::ServiceAccount
         } else {
             PipeOwner::TokenDefault
         };
@@ -454,12 +458,17 @@ pub const CLIENT_SECURITY_QOS: u32 =
 
 /// Open the control pipe `name` as a client, as `yipctl` does:
 /// - at identification level ([`CLIENT_SECURITY_QOS`]), so even a rogue
-///   server cannot impersonate the user;
+///   server cannot act as the user;
 /// - retrying for up to two seconds while every instance is busy;
-/// - only if the pipe is owned by LocalSystem or Administrators, which is
-///   what `yipd` creates; a pipe another user made under the name (while
-///   `yipd` is not running) is refused.
+/// - only if [`DaemonTrust`] (yip-client's rules: the pipe's owner, then
+///   the serving process's user) accepts the server; a pipe another user
+///   made under the name while `yipd` was down is refused.
 pub fn connect(name: &str) -> io::Result<std::fs::File> {
+    connect_trusting(name, &DaemonTrust::default())
+}
+
+/// [`connect`] with explicit trust.
+pub fn connect_trusting(name: &str, trust: &DaemonTrust) -> io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     let mut tries = 0;
     let file = loop {
@@ -477,17 +486,47 @@ pub fn connect(name: &str) -> io::Result<std::fs::File> {
             Err(e) => return Err(e),
         }
     };
-    let owner = crate::sid::handle_owner(file.as_raw_handle())?;
-    if !(owner.system || owner.admins) {
-        return Err(io::Error::new(
+    let server = pipe_server(file.as_raw_handle());
+    trust.check(&server).map_err(|why| {
+        io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!(
-                "{name} is owned by {}, not LocalSystem or Administrators: not yipd",
-                owner.sid
-            ),
-        ));
-    }
+            format!("{name} is not yipd's: {why}"),
+        )
+    })?;
     Ok(file)
+}
+
+/// What Windows says about the server of the pipe `handle`: the owner,
+/// then the server's user between two reads of its PID. The process stays
+/// open across the second read, so its PID cannot have been reused.
+fn pipe_server(handle: HANDLE) -> PipeServer {
+    let server_pid = || {
+        let mut pid = 0u32;
+        // SAFETY: `handle` is an open client end of a pipe.
+        if unsafe { GetNamedPipeServerProcessId(handle, &raw mut pid) } == 0 {
+            Err(format!(
+                "GetNamedPipeServerProcessId: {}",
+                io::Error::last_os_error()
+            ))
+        } else {
+            Ok(pid)
+        }
+    };
+    let owner_sid = crate::sid::handle_owner(handle);
+    let pid_before = server_pid();
+    let (user_sid, pid_after) = match &pid_before {
+        Ok(pid) => {
+            let user = crate::sid::process_user(*pid);
+            (user, server_pid())
+        }
+        Err(e) => (Err(Some(e.clone())), Err(e.clone())),
+    };
+    PipeServer {
+        owner_sid,
+        pid_before,
+        pid_after,
+        user_sid,
+    }
 }
 
 #[cfg(test)]

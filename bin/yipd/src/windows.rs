@@ -9,8 +9,14 @@ use std::path::PathBuf;
 use crate::config::Config;
 use crate::control::{ControlHandle, DEFAULT_CONTROL_PIPE};
 
-/// Where `wintun.dll` is loaded from, if not the DLL search path.
-pub const WINTUN_DLL_ENV: &str = "YIP_WINTUN_DLL";
+pub use yip_windows::dll::WINTUN_DLL_ENV;
+
+/// Process-wide hardening, first thing in `main`: DLLs loaded by name are
+/// searched for in System32 only, never the current directory or `PATH`
+/// (yipd runs as LocalSystem).
+pub fn harden_process() -> std::io::Result<()> {
+    yip_windows::device::harden_dll_search()
+}
 
 /// The pipe `config` asks for, else `\\.\pipe\yipd` (yip-client's
 /// default): unlike the Unix socket, the pipe is always served, as it is
@@ -41,6 +47,9 @@ pub fn unsupported(what: &str) -> std::io::Error {
 
 /// Run the daemon: bind the control pipe, open the Wintun adapter named
 /// after the config's `device`, and serve control clients until killed.
+/// `wintun.dll` is loaded from next to `yipd.exe`, or the absolute path in
+/// `YIP_WINTUN_DLL`, and only from an administrators-only directory and
+/// signed by WireGuard LLC (see `yip_windows::dll`).
 pub fn run(config: Config) -> std::io::Result<()> {
     let pipe = control_pipe(&config);
     let control = ControlHandle::bind_configured(&pipe, &config.control_roles)?;

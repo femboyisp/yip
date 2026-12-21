@@ -1700,6 +1700,10 @@ fn exit_code(result: std::io::Result<()>, err: &mut dyn std::io::Write) -> std::
 }
 
 fn main() -> std::process::ExitCode {
+    #[cfg(windows)]
+    if let Err(e) = yipd::windows::harden_process() {
+        return exit_code(Err(e), &mut std::io::stderr());
+    }
     exit_code(run(), &mut std::io::stderr())
 }
 

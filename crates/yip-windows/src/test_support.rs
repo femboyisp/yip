@@ -134,6 +134,11 @@ pub fn token_without_administrators() -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(out) })
 }
 
+/// This process's user, as `S-1-...`.
+pub fn current_user_sid() -> io::Result<String> {
+    crate::sid::process_user_sid()
+}
+
 /// Whether `token` holds the Interactive SID.
 pub fn is_interactive(token: &OwnedHandle) -> io::Result<bool> {
     with_token(token, || {

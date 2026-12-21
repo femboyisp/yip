@@ -5,12 +5,17 @@
 //!   explicit security descriptor ([`sddl`]), first-instance creation,
 //!   remote clients rejected, and the connected client's identity read
 //!   from its token.
-//! - [`device`]: opening a Wintun adapter.
+//! - [`device`]: opening a Wintun adapter, loading `wintun.dll` only as
+//!   [`dll`] allows.
+//! - [`trust`]: which servers a control client accepts as `yipd`.
 //!
 //! Every `unsafe` block carries a `// SAFETY:` comment. Off Windows only
-//! [`sddl`] is built, so its rules are tested on every platform.
+//! the rules ([`sddl`], [`trust`], [`dll`]) are built, so they are tested
+//! on every platform.
 
+pub mod dll;
 pub mod sddl;
+pub mod trust;
 
 #[cfg(windows)]
 pub mod device;

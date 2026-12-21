@@ -6,6 +6,7 @@
 //! |-----------------------|----------------------------|---------------------------|
 //! | `SY` (LocalSystem)    | all                        | admin, may name files     |
 //! | `BA` (Administrators) | all                        | admin, may name files     |
+//! | `NT SERVICE\yipd`     | all                        | (the daemon itself)       |
 //! | `IU` (Interactive)    | [`CLIENT_RIGHTS`]          | the control group's role  |
 //!
 //! The DACL is protected (`P`), so nothing is inherited. The interactive
@@ -14,9 +15,12 @@
 //! logged-on user create a further instance of the pipe and answer the
 //! clients that connect to it, an administrator's among them.
 //!
-//! When `yipd` runs as LocalSystem the owner is set to `SY` too (a
-//! LocalSystem token's default owner is Administrators), so a client can
-//! check it is talking to the service; see [`PipeOwner`].
+//! The owner is set explicitly when `yipd` runs as LocalSystem (`SY`; a
+//! LocalSystem token's default owner would be Administrators) or as
+//! `NT SERVICE\yipd`, so a client can check it is talking to the service
+//! (see [`crate::trust`]); see [`PipeOwner`].
+
+use crate::trust::YIPD_SERVICE_SID;
 
 /// What the interactive user may do with the pipe: `FILE_GENERIC_READ |
 /// FILE_GENERIC_WRITE` without `FILE_CREATE_PIPE_INSTANCE` (0x4).
@@ -32,21 +36,26 @@ const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
 /// Who owns the pipe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipeOwner {
-    /// LocalSystem (`O:SY`), for `yipd` running as a service.
+    /// LocalSystem (`O:SY`, S-1-5-18), for `yipd` running as a service.
     LocalSystem,
-    /// The creating token's default owner (an administrator running `yipd`
-    /// by hand, or a test). Setting another owner would need
-    /// `SeRestorePrivilege`.
+    /// `NT SERVICE\yipd`, for `yipd` running as its own service account.
+    ServiceAccount,
+    /// The creating token's default owner: Administrators (S-1-5-32-544)
+    /// for an elevated administrator running `yipd` by hand. Setting another
+    /// owner would need `SeRestorePrivilege`.
     TokenDefault,
 }
 
 /// The pipe's security descriptor in SDDL.
 pub fn control_pipe_sddl(owner: PipeOwner) -> String {
     let owner = match owner {
-        PipeOwner::LocalSystem => "O:SY",
-        PipeOwner::TokenDefault => "",
+        PipeOwner::LocalSystem => "O:SY".to_string(),
+        PipeOwner::ServiceAccount => format!("O:{YIPD_SERVICE_SID}"),
+        PipeOwner::TokenDefault => String::new(),
     };
-    format!("{owner}D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x{CLIENT_RIGHTS:x};;;IU)")
+    format!(
+        "{owner}D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{YIPD_SERVICE_SID})(A;;0x{CLIENT_RIGHTS:x};;;IU)"
+    )
 }
 
 #[cfg(test)]
@@ -79,7 +88,11 @@ mod tests {
 
     #[test]
     fn only_system_administrators_and_the_interactive_user() {
-        for owner in [PipeOwner::LocalSystem, PipeOwner::TokenDefault] {
+        for owner in [
+            PipeOwner::LocalSystem,
+            PipeOwner::ServiceAccount,
+            PipeOwner::TokenDefault,
+        ] {
             let sddl = control_pipe_sddl(owner);
             assert!(sddl.contains("D:P("), "protected DACL: {sddl}");
             assert_eq!(
@@ -87,6 +100,7 @@ mod tests {
                 vec![
                     ("GA".to_string(), "SY".to_string()),
                     ("GA".to_string(), "BA".to_string()),
+                    ("GA".to_string(), YIPD_SERVICE_SID.to_string()),
                     ("0x12019b".to_string(), "IU".to_string()),
                 ]
             );
@@ -108,6 +122,8 @@ mod tests {
     #[test]
     fn owner_is_system_only_when_asked() {
         assert!(control_pipe_sddl(PipeOwner::LocalSystem).starts_with("O:SYD:P"));
+        assert!(control_pipe_sddl(PipeOwner::ServiceAccount)
+            .starts_with(&format!("O:{YIPD_SERVICE_SID}D:P")));
         assert!(control_pipe_sddl(PipeOwner::TokenDefault).starts_with("D:P"));
     }
 }

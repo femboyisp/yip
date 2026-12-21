@@ -3485,6 +3485,7 @@ name = "yip-windows"
 version = "0.2.1"
 dependencies = [
  "getrandom 0.4.3",
+ "libloading",
  "windows-sys 0.61.2",
  "wintun",
 ]

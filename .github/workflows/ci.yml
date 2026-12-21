@@ -162,7 +162,12 @@ jobs:
             throw "wintun.zip checksum mismatch: $hash"
           }
           Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\wintun"
-          "YIP_WINTUN_DLL=$env:RUNNER_TEMP\wintun\wintun\bin\amd64\wintun.dll" >> $env:GITHUB_ENV
+          # yipd loads wintun.dll only from an administrators-only directory.
+          $dir = "$env:ProgramFiles\yip-ci"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\wintun\wintun\bin\amd64\wintun.dll" $dir
+          "YIP_WINTUN_DLL=$dir\wintun.dll" >> $env:GITHUB_ENV
+          "YIP_CI_DIR=$dir" >> $env:GITHUB_ENV
       - name: Clippy
         run: cargo clippy -p yip-windows --all-features --all-targets -- -D warnings && cargo clippy -p yipd --lib --bin yipd --test control_pipe_windows -- -D warnings
       - name: Build yipd
@@ -181,7 +186,10 @@ jobs:
           local_public=0000000000000000000000000000000000000000000000000000000000000002
           peer_public=0000000000000000000000000000000000000000000000000000000000000003
           "@ -replace '(?m)^\s+', '' | Set-Content $cfg
-          $p = Start-Process -FilePath target\debug\yipd.exe -ArgumentList $cfg -PassThru `
+          # Next to its wintun.dll, which it loads with no YIP_WINTUN_DLL.
+          Copy-Item target\debug\yipd.exe $env:YIP_CI_DIR
+          $env:YIP_WINTUN_DLL = $null
+          $p = Start-Process -FilePath "$env:YIP_CI_DIR\yipd.exe" -ArgumentList $cfg -PassThru `
             -RedirectStandardError "$env:RUNNER_TEMP\yipd.err" -NoNewWindow
           try {
             $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'yipd', 'InOut')

@@ -55,7 +55,7 @@ impl Sid {
 ///
 /// # Safety
 /// `sid` points to a valid SID.
-unsafe fn sid_string(sid: PSID) -> io::Result<String> {
+pub(crate) unsafe fn sid_string(sid: PSID) -> io::Result<String> {
     let mut out: *mut u16 = std::ptr::null_mut();
     // SAFETY: the caller vouches for `sid`; `out` receives a LocalAlloc'd
     // NUL-terminated string, freed below.
@@ -108,7 +108,7 @@ fn with_token_user<R>(token: HANDLE, f: impl FnOnce(PSID) -> io::Result<R>) -> i
 }
 
 /// Whether `sid` is LocalSystem.
-fn is_system(sid: PSID) -> io::Result<bool> {
+pub(crate) fn is_system(sid: PSID) -> io::Result<bool> {
     let system_sid = Sid::well_known(WinLocalSystemSid)?;
     // SAFETY: both are valid SIDs.
     Ok(unsafe { EqualSid(sid, system_sid.as_psid()) } != 0)
@@ -160,16 +160,10 @@ pub fn process_is_local_system() -> io::Result<bool> {
     with_token_user(token.as_raw_handle(), is_system)
 }
 
-/// The owner of an object.
-pub(crate) struct Owner {
-    pub(crate) sid: String,
-    pub(crate) system: bool,
-    pub(crate) admins: bool,
-}
-
-/// Who owns the file (or pipe) `handle`, which must allow `READ_CONTROL`.
-pub(crate) fn handle_owner(handle: HANDLE) -> io::Result<Owner> {
-    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+/// The owner of the kernel object `handle` (a pipe), as `S-1-...`; the
+/// handle must allow `READ_CONTROL`.
+pub(crate) fn handle_owner(handle: HANDLE) -> Result<String, String> {
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
     use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
     let mut owner: PSID = std::ptr::null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -178,7 +172,7 @@ pub(crate) fn handle_owner(handle: HANDLE) -> io::Result<Owner> {
     let rc = unsafe {
         GetSecurityInfo(
             handle,
-            SE_FILE_OBJECT,
+            SE_KERNEL_OBJECT,
             OWNER_SECURITY_INFORMATION,
             &raw mut owner,
             std::ptr::null_mut(),
@@ -188,31 +182,70 @@ pub(crate) fn handle_owner(handle: HANDLE) -> io::Result<Owner> {
         )
     };
     if rc != 0 {
-        return Err(io::Error::from_raw_os_error(
-            i32::try_from(rc).unwrap_or(i32::MAX),
+        return Err(format!(
+            "GetSecurityInfo: {}",
+            io::Error::from_raw_os_error(i32::try_from(rc).unwrap_or(i32::MAX))
         ));
     }
-    let result = (|| {
-        let admins = Sid::well_known(WinBuiltinAdministratorsSid)?;
-        Ok(Owner {
-            // SAFETY: `owner` is a valid SID inside `sd`.
-            sid: unsafe { sid_string(owner) }?,
-            system: is_system(owner)?,
-            // SAFETY: both are valid SIDs.
-            admins: unsafe { EqualSid(owner, admins.as_psid()) } != 0,
-        })
-    })();
+    // SAFETY: `owner` is a valid SID inside `sd`.
+    let sid = unsafe { sid_string(owner) }.map_err(|e| e.to_string());
     // SAFETY: allocated by GetSecurityInfo, freed once; `owner` is unused
     // from here on.
     unsafe { LocalFree(sd) };
-    result
+    sid
+}
+
+/// The user of process `pid`. `Err(None)` if this process may not open
+/// it or its token (an unelevated client looking at a service).
+pub(crate) fn process_user(pid: u32) -> Result<String, Option<String>> {
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let fail = |what: &str| {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == i32::try_from(ERROR_ACCESS_DENIED).ok() {
+            None
+        } else {
+            Some(format!("{what}: {e}"))
+        }
+    };
+    // SAFETY: plain call; a null result is checked.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return Err(fail("OpenProcess"));
+    }
+    // SAFETY: a fresh handle nobody else owns.
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: `process` is open; `token` receives a new handle.
+    if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &raw mut token) } == 0 {
+        return Err(fail("OpenProcessToken"));
+    }
+    // SAFETY: a fresh handle nobody else owns.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    with_token_user(token.as_raw_handle(), |user| {
+        // SAFETY: `user` is the token's valid user SID.
+        unsafe { sid_string(user) }
+    })
+    .map_err(|e| Some(e.to_string()))
+}
+
+/// This process's user, as `S-1-...`.
+pub(crate) fn process_user_sid() -> io::Result<String> {
+    let token = process_token(TOKEN_QUERY)?;
+    with_token_user(token.as_raw_handle(), |user| {
+        // SAFETY: `user` is the token's valid user SID.
+        unsafe { sid_string(user) }
+    })
 }
 
 /// Whether this process may serve the control pipe: it runs as
-/// LocalSystem or holds Administrators enabled (is elevated). Only they
-/// may create the pipe's further instances under its DACL.
+/// LocalSystem or `NT SERVICE\yipd`, or holds Administrators enabled (is
+/// elevated). Only they may create the pipe's further instances under
+/// its DACL.
 pub fn process_may_serve() -> io::Result<bool> {
-    if process_is_local_system()? {
+    if process_is_local_system()?
+        || process_user_sid()?.eq_ignore_ascii_case(crate::trust::YIPD_SERVICE_SID)
+    {
         return Ok(true);
     }
     let admins = Sid::well_known(WinBuiltinAdministratorsSid)?;
