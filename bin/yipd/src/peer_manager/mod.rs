@@ -3017,8 +3017,7 @@ impl PeerManager {
             ctrl_send_nonce: 0,
             ctrl_replay: yip_crypto::ReplayWindow::new(),
         };
-        let routes = self.owned_v4_routes(&msg.peer_pk, msg.cert_routes_v4.clone());
-        self.route_table_v4.set_cert_routes(msg.peer_pk, routes);
+        self.install_owned_v4_routes(msg.peer_pk, msg.cert_routes_v4.clone());
         self.install_epoch(
             &msg.peer_pk,
             established,
@@ -4551,8 +4550,7 @@ impl PeerManager {
                         // so a member that never answers captures nothing
                         // else.
                         if let Some((ip4, _)) = v4_cert.and_then(|c| c.node_ipv4()) {
-                            self.route_table_v4
-                                .set_cert_routes(info.pubkey, vec![(ip4, 32)]);
+                            self.install_owned_v4_routes(info.pubkey, vec![(ip4, 32)]);
                         }
                         self.admit_member(info.pubkey, info.endpoints, now_ms);
                         // The just-admitted peer registered `by_addr`, so this
