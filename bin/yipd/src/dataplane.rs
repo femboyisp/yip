@@ -152,11 +152,13 @@ const BH_ROUND_MAX_MS: u64 = 1_000;
 /// counts: a late large ack ends the check, and a late floor ack only makes
 /// a round inconclusive, so a short guess cannot cause a fallback.
 const BH_ROUND_NO_RTT_MS: u64 = 300;
-/// Hold-off after a check that found no black hole, doubled each time up to
-/// the maximum, back to the minimum after a quiet minute.
-const BH_HOLDOFF_MIN_MS: u64 = 1_000;
-const BH_HOLDOFF_MAX_MS: u64 = 8_000;
-const BH_HOLDOFF_RESET_MS: u64 = 60_000;
+/// Hold-off after a check ends. Fixed, not growing: a hold-off left by
+/// checks that found only congestion delays the fallback for a black hole
+/// that starts during it, and growing it to 8 s held real black holes off
+/// for seconds after congested ones (#538). A check that finds congestion
+/// ends after one round, so this costs at most one probe pair a second, and
+/// only while large packets keep being lost.
+const BH_HOLDOFF_MS: u64 = 1_000;
 /// Probe ids of the check, apart from PLPMTUD's (which count up from 1).
 const BH_PROBE_ID_BASE: u16 = 0xF000;
 /// Least time between reads of the local interface MTU after refusals.
@@ -208,8 +210,6 @@ struct BlackholeCheck {
     silent: u8,
     /// No new check before this.
     holdoff_until_ms: u64,
-    holdoff_ms: u64,
-    last_check_ms: u64,
     next_id: u16,
     /// Large probe ids of this check's earlier rounds, to catch a late ack.
     earlier_large: [Option<u16>; BH_CONFIRM_ROUNDS as usize + BH_MAX_SILENT_ROUNDS as usize],
@@ -1252,8 +1252,6 @@ impl DataPlane {
         self.plpmtu = old.plpmtu.clone();
         self.pmtu = old.pmtu.clone();
         self.bh.holdoff_until_ms = old.bh.holdoff_until_ms;
-        self.bh.holdoff_ms = old.bh.holdoff_ms;
-        self.bh.last_check_ms = old.bh.last_check_ms;
         // A check under way starts over here: the old epoch no longer ticks
         // it, so its round would never be judged. Losses it had seen count.
         self.bh.suspect_large = old.bh.suspect_large;
@@ -3028,7 +3026,7 @@ impl DataPlane {
                 // Congestion, not size. In a DF-clear trial the "large"
                 // probe is the floor-size one with DF set: the path carries
                 // the floor without fragmentation.
-                self.blackhole_check_done(now_ms, false);
+                self.blackhole_check_done(now_ms);
                 return None;
             }
             if round.floor_acked {
@@ -3045,7 +3043,7 @@ impl DataPlane {
                 } else {
                     self.mtu_blackhole_fallback(round.sym, floor);
                 }
-                self.blackhole_check_done(now_ms, true);
+                self.blackhole_check_done(now_ms);
                 return None;
             }
             if self.bh.silent >= BH_MAX_SILENT_ROUNDS {
@@ -3065,7 +3063,7 @@ impl DataPlane {
                     return Some(self.blackhole_round(floor, now_ms));
                 }
                 // Nothing at all: the path is down, not narrow.
-                self.blackhole_check_done(now_ms, false);
+                self.blackhole_check_done(now_ms);
                 return None;
             }
             return Some(self.blackhole_round(round.sym, now_ms));
@@ -3160,18 +3158,9 @@ impl DataPlane {
         [probe(large_id, sym), probe(floor_id, floor)]
     }
 
-    /// End a check; one that found nothing holds the next one off longer.
-    fn blackhole_check_done(&mut self, now_ms: u64, fell_back: bool) {
-        if fell_back || now_ms.saturating_sub(self.bh.last_check_ms) >= BH_HOLDOFF_RESET_MS {
-            self.bh.holdoff_ms = 0;
-        }
-        self.bh.holdoff_ms = if self.bh.holdoff_ms == 0 {
-            BH_HOLDOFF_MIN_MS
-        } else {
-            (self.bh.holdoff_ms * 2).min(BH_HOLDOFF_MAX_MS)
-        };
-        self.bh.last_check_ms = now_ms;
-        self.bh.holdoff_until_ms = now_ms.saturating_add(self.bh.holdoff_ms);
+    /// End a check, and hold the next one off [`BH_HOLDOFF_MS`].
+    fn blackhole_check_done(&mut self, now_ms: u64) {
+        self.bh.holdoff_until_ms = now_ms.saturating_add(BH_HOLDOFF_MS);
         self.bh.suspect_large = 0;
         self.bh.suspect_sym = 0;
         self.bh.round = None;
@@ -6704,7 +6693,7 @@ mod tests {
         report_large_lost(&mut a, &mut b, 64, 1416, t);
         assert!(a.blackhole_check(t + 1).is_none(), "held off");
         assert!(
-            a.blackhole_check(t + BH_HOLDOFF_MAX_MS).is_some(),
+            a.blackhole_check(t + BH_HOLDOFF_MS).is_some(),
             "checked again later"
         );
     }
@@ -7107,7 +7096,7 @@ mod tests {
         }
         assert!(a.blackhole_check(t + 1).is_none());
         assert!(a.bh.round.is_none(), "ended");
-        assert_eq!(a.bh.holdoff_until_ms, t + 1 + BH_HOLDOFF_MIN_MS);
+        assert_eq!(a.bh.holdoff_until_ms, t + 1 + BH_HOLDOFF_MS);
     }
 
     /// The underlay tier a confirmed symbol size stands for.
@@ -7149,26 +7138,18 @@ mod tests {
         assert!(a.blackhole_check(10).is_some());
     }
 
-    /// A check that finds nothing holds the next one off 1 s, then 2, 4 and
-    /// 8 s; a minute without a check, or a fallback, starts over at 1 s.
+    /// Every check holds the next one off the same 1 s, however many found
+    /// only congestion before it: a black hole starting after a run of them
+    /// is checked within a second (#538).
     #[test]
-    fn hold_off_doubles_and_starts_over() {
+    fn hold_off_stays_one_second() {
         let (mut a, _b) = pair_for_black_hole();
         let mut t = 100_000;
-        for want in [1_000, 2_000, 4_000, 8_000, 8_000] {
-            a.blackhole_check_done(t, false);
-            assert_eq!(a.bh.holdoff_ms, want);
-            assert_eq!(a.bh.holdoff_until_ms, t + want);
+        for _ in 0..5 {
+            a.blackhole_check_done(t);
+            assert_eq!(a.bh.holdoff_until_ms, t + 1_000);
             t += 1_000;
         }
-        a.blackhole_check_done(t, true);
-        assert_eq!(a.bh.holdoff_ms, 1_000, "after a fallback");
-        a.blackhole_check_done(t + 1, false);
-        assert_eq!(a.bh.holdoff_ms, 2_000);
-        a.blackhole_check_done(t + 1 + BH_HOLDOFF_RESET_MS - 1, false);
-        assert_eq!(a.bh.holdoff_ms, 4_000, "under a minute");
-        a.blackhole_check_done(t + 1 + 2 * BH_HOLDOFF_RESET_MS, false);
-        assert_eq!(a.bh.holdoff_ms, 1_000, "a minute later");
     }
 
     /// Suspected large losses start a check once the hold-off has run out,
@@ -7176,7 +7157,7 @@ mod tests {
     #[test]
     fn a_check_starts_when_the_hold_off_ends() {
         let (mut a, _b) = pair_for_black_hole();
-        a.blackhole_check_done(100_000, false);
+        a.blackhole_check_done(100_000);
         let until = a.bh.holdoff_until_ms;
         a.bh.suspect_large = BH_SUSPECT_LARGE;
         a.bh.suspect_sym = a.transport.symbol_size();
