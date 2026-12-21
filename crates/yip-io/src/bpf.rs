@@ -168,9 +168,11 @@ impl BpfInsn {
     /// `if dst > imm goto off` (unsigned; `imm` must be non-negative, as it
     /// is sign-extended).
     pub const fn jgt_imm(dst: u8, imm: i32, off: i16) -> Self {
-        // Disjoint bits, so `+` is `|`: written as `+` because `|` and `^`
-        // would be indistinguishable to mutation testing (as in `jne_reg`).
-        Self::new(BPF_JMP + BPF_JGT + BPF_K, dst, 0, off, imm)
+        // BPF_JMP | BPF_JGT | BPF_K. The bits are disjoint, so `+` is `|`
+        // (written as `+` because `|` and `^` would be indistinguishable to
+        // mutation testing, as in `jne_reg`), and BPF_K is 0, so it is left
+        // out (adding or subtracting it would be the same).
+        Self::new(BPF_JMP + BPF_JGT, dst, 0, off, imm)
     }
 
     pub const fn jne_imm(dst: u8, imm: i32, off: i16) -> Self {
