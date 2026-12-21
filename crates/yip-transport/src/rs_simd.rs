@@ -176,8 +176,11 @@ pub unsafe fn mul_add_ssse3(coeff: u8, src: &[u8], dst: &mut [u8]) {
 
     for i in 0..chunks {
         let offset = i * 16;
-        let src_ptr = src.as_ptr().wrapping_add(offset).cast::<__m128i>();
-        let dst_ptr = dst.as_mut_ptr().wrapping_add(offset).cast::<__m128i>();
+        // SAFETY: `offset` + the vector width <= `len` == `src.len()`, so the offset
+        // pointer stays inside `src`.
+        let src_ptr = unsafe { src.as_ptr().add(offset) }.cast::<__m128i>();
+        // SAFETY: as for `src_ptr`, inside `dst` (`dst.len()` == `len`).
+        let dst_ptr = unsafe { dst.as_mut_ptr().add(offset) }.cast::<__m128i>();
 
         // SAFETY: offset + 16 <= len, and src and dst have verified length `len`. Pointers are valid
         // for 16-byte unaligned load and store operations without overlap (by Rust borrow rules).
@@ -243,8 +246,11 @@ pub unsafe fn mul_add_avx2(coeff: u8, src: &[u8], dst: &mut [u8]) {
 
     for i in 0..chunks {
         let offset = i * 32;
-        let src_ptr = src.as_ptr().wrapping_add(offset).cast::<__m256i>();
-        let dst_ptr = dst.as_mut_ptr().wrapping_add(offset).cast::<__m256i>();
+        // SAFETY: `offset` + the vector width <= `len` == `src.len()`, so the offset
+        // pointer stays inside `src`.
+        let src_ptr = unsafe { src.as_ptr().add(offset) }.cast::<__m256i>();
+        // SAFETY: as for `src_ptr`, inside `dst` (`dst.len()` == `len`).
+        let dst_ptr = unsafe { dst.as_mut_ptr().add(offset) }.cast::<__m256i>();
 
         // SAFETY: offset + 32 <= len, and src and dst have verified length `len`. Pointers are valid
         // for 32-byte unaligned load and store operations without overlap (by Rust borrow rules).
@@ -314,8 +320,11 @@ pub unsafe fn mul_add_avx512(coeff: u8, src: &[u8], dst: &mut [u8]) {
 
     for i in 0..chunks {
         let offset = i * 64;
-        let src_ptr = src.as_ptr().wrapping_add(offset).cast::<__m512i>();
-        let dst_ptr = dst.as_mut_ptr().wrapping_add(offset).cast::<__m512i>();
+        // SAFETY: `offset` + the vector width <= `len` == `src.len()`, so the offset
+        // pointer stays inside `src`.
+        let src_ptr = unsafe { src.as_ptr().add(offset) }.cast::<__m512i>();
+        // SAFETY: as for `src_ptr`, inside `dst` (`dst.len()` == `len`).
+        let dst_ptr = unsafe { dst.as_mut_ptr().add(offset) }.cast::<__m512i>();
 
         // SAFETY: offset + 64 <= len, and src and dst have verified length `len`. Pointers are valid
         // for 64-byte unaligned load and store operations without overlap (by Rust borrow rules).
@@ -363,8 +372,11 @@ unsafe fn mul_add_gfni_512(mat: u64, coeff: u8, src: &[u8], dst: &mut [u8]) {
 
     for i in 0..chunks {
         let offset = i * 64;
-        let src_ptr = src.as_ptr().wrapping_add(offset).cast::<__m512i>();
-        let dst_ptr = dst.as_mut_ptr().wrapping_add(offset).cast::<__m512i>();
+        // SAFETY: `offset` + the vector width <= `len` == `src.len()`, so the offset
+        // pointer stays inside `src`.
+        let src_ptr = unsafe { src.as_ptr().add(offset) }.cast::<__m512i>();
+        // SAFETY: as for `src_ptr`, inside `dst` (`dst.len()` == `len`).
+        let dst_ptr = unsafe { dst.as_mut_ptr().add(offset) }.cast::<__m512i>();
 
         // SAFETY: offset + 64 <= len, src and dst have verified length len, unaligned 64-byte pointers valid.
         let data = unsafe { _mm512_loadu_si512(src_ptr) };
@@ -393,8 +405,11 @@ unsafe fn mul_add_gfni_256(mat: u64, coeff: u8, src: &[u8], dst: &mut [u8]) {
 
     for i in 0..chunks {
         let offset = i * 32;
-        let src_ptr = src.as_ptr().wrapping_add(offset).cast::<__m256i>();
-        let dst_ptr = dst.as_mut_ptr().wrapping_add(offset).cast::<__m256i>();
+        // SAFETY: `offset` + the vector width <= `len` == `src.len()`, so the offset
+        // pointer stays inside `src`.
+        let src_ptr = unsafe { src.as_ptr().add(offset) }.cast::<__m256i>();
+        // SAFETY: as for `src_ptr`, inside `dst` (`dst.len()` == `len`).
+        let dst_ptr = unsafe { dst.as_mut_ptr().add(offset) }.cast::<__m256i>();
 
         // SAFETY: offset + 32 <= len, src and dst have verified length len, unaligned 32-byte pointers valid.
         let data = unsafe { _mm256_loadu_si256(src_ptr) };
@@ -423,8 +438,11 @@ unsafe fn mul_add_gfni_128(mat: u64, coeff: u8, src: &[u8], dst: &mut [u8]) {
 
     for i in 0..chunks {
         let offset = i * 16;
-        let src_ptr = src.as_ptr().wrapping_add(offset).cast::<__m128i>();
-        let dst_ptr = dst.as_mut_ptr().wrapping_add(offset).cast::<__m128i>();
+        // SAFETY: `offset` + the vector width <= `len` == `src.len()`, so the offset
+        // pointer stays inside `src`.
+        let src_ptr = unsafe { src.as_ptr().add(offset) }.cast::<__m128i>();
+        // SAFETY: as for `src_ptr`, inside `dst` (`dst.len()` == `len`).
+        let dst_ptr = unsafe { dst.as_mut_ptr().add(offset) }.cast::<__m128i>();
 
         // SAFETY: offset + 16 <= len, src and dst have verified length len, unaligned 16-byte pointers valid.
         let data = unsafe { _mm_loadu_si128(src_ptr) };
@@ -509,8 +527,11 @@ pub unsafe fn mul_add_neon(coeff: u8, src: &[u8], dst: &mut [u8]) {
 
     for i in 0..chunks {
         let offset = i * 16;
-        let src_ptr = src.as_ptr().wrapping_add(offset);
-        let dst_ptr = dst.as_mut_ptr().wrapping_add(offset);
+        // SAFETY: `offset` + the vector width <= `len` == `src.len()`, so the offset
+        // pointer stays inside `src`.
+        let src_ptr = unsafe { src.as_ptr().add(offset) };
+        // SAFETY: as for `src_ptr`, inside `dst` (`dst.len()` == `len`).
+        let dst_ptr = unsafe { dst.as_mut_ptr().add(offset) };
 
         // SAFETY: offset + 16 <= len, and src and dst have verified length `len`. Pointers are valid
         // for 16-byte unaligned load and store operations without overlap (by Rust borrow rules).
@@ -575,8 +596,11 @@ pub unsafe fn mul_add_wasm128(coeff: u8, src: &[u8], dst: &mut [u8]) {
 
     for i in 0..chunks {
         let offset = i * 16;
-        let src_ptr = src.as_ptr().wrapping_add(offset).cast::<v128>();
-        let dst_ptr = dst.as_mut_ptr().wrapping_add(offset).cast::<v128>();
+        // SAFETY: `offset` + the vector width <= `len` == `src.len()`, so the offset
+        // pointer stays inside `src`.
+        let src_ptr = unsafe { src.as_ptr().add(offset) }.cast::<v128>();
+        // SAFETY: as for `src_ptr`, inside `dst` (`dst.len()` == `len`).
+        let dst_ptr = unsafe { dst.as_mut_ptr().add(offset) }.cast::<v128>();
 
         // SAFETY: offset + 16 <= len, and src and dst have verified length `len`. Pointers are valid
         // for 16-byte unaligned load and store operations without overlap (by Rust borrow rules).

@@ -176,10 +176,12 @@ impl<T: Copy> RingPtrs<T> {
     fn write(&self, idx: u32, v: T) {
         let s = slot(idx, self.mask);
         // SAFETY: `s < size` (masked), so the pointer is in bounds of the
-        // `size`-entry array (`new`'s contract). The slot is ours until we
+        // `size`-entry array (`new`'s contract).
+        let p = unsafe { self.descs.add(s) };
+        // SAFETY: `p` is in bounds (above). The slot is ours until we
         // release-store the producer index past it, so the other side is not
         // reading it.
-        unsafe { self.descs.wrapping_add(s).write(v) }
+        unsafe { p.write(v) }
     }
 
     /// Read slot `idx`.
@@ -190,10 +192,12 @@ impl<T: Copy> RingPtrs<T> {
     #[inline]
     fn read(&self, idx: u32) -> T {
         let s = slot(idx, self.mask);
-        // SAFETY: `s < size` (masked), in bounds per `new`'s contract; the
-        // slot was published by the producer's release store, which our
-        // acquire load of the producer index synchronises with.
-        unsafe { self.descs.wrapping_add(s).read() }
+        // SAFETY: `s < size` (masked), in bounds per `new`'s contract.
+        let p = unsafe { self.descs.add(s) };
+        // SAFETY: `p` is in bounds (above); the slot was published by the
+        // producer's release store, which our acquire load of the producer
+        // index synchronises with.
+        unsafe { p.read() }
     }
 }
 
@@ -365,7 +369,9 @@ pub(crate) mod tests {
                 .map(|i| {
                     let s = slot(cons.wrapping_add(i), self.size - 1);
                     // SAFETY: masked slot index, in bounds of `descs`.
-                    unsafe { self.descs_ptr.wrapping_add(s).read() }
+                    let p = unsafe { self.descs_ptr.add(s) };
+                    // SAFETY: `p` is an in-bounds slot the kernel side owns here.
+                    unsafe { p.read() }
                 })
                 .collect();
             self.idx[1].store(cons.wrapping_add(n), Ordering::Release);
@@ -380,7 +386,9 @@ pub(crate) mod tests {
             for (i, it) in items.iter().take(n as usize).enumerate() {
                 let s = slot(prod.wrapping_add(i as u32), self.size - 1);
                 // SAFETY: masked slot index, in bounds of `descs`.
-                unsafe { self.descs_ptr.wrapping_add(s).write(*it) }
+                let p = unsafe { self.descs_ptr.add(s) };
+                // SAFETY: `p` is an in-bounds slot the kernel side owns here.
+                unsafe { p.write(*it) }
             }
             self.idx[0].store(prod.wrapping_add(n), Ordering::Release);
             n as usize
@@ -561,8 +569,12 @@ pub(crate) mod tests {
     /// The raw descriptor array of a fake ring, slot by slot.
     fn raw_slots<T: Copy>(fake: &FakeRing<T>) -> Vec<T> {
         (0..fake.size as usize)
-            // SAFETY: in bounds of `descs`; no ring is writing concurrently.
-            .map(|s| unsafe { fake.descs_ptr.wrapping_add(s).read() })
+            .map(|s| {
+                // SAFETY: `s < size`, in bounds of `descs`.
+                let p = unsafe { fake.descs_ptr.add(s) };
+                // SAFETY: `p` is in bounds; no ring is writing concurrently.
+                unsafe { p.read() }
+            })
             .collect()
     }
 
