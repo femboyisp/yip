@@ -53,7 +53,7 @@ For comprehensive configuration directives and wire protocol internals, refer to
 
 `yip` is built specifically for Linux kernel networking primitives (TUN/TAP, multi-queue sockets, vectorized I/O and io_uring; and an opt-in, experimental AF_XDP data path, #531):
 
-- **Target OS**: Linux (glibc 2.31+ or musl 1.2+)
+- **Target OS**: Linux (glibc 2.31+ or musl 1.2+); FreeBSD 14+ and OpenBSD 7.6+ natively, with the portable data path (see [FreeBSD and OpenBSD](#freebsd-and-openbsd))
 - **Architectures**:
   - `x86_64` (AMD64 / Intel 64) with AVX2 support recommended for hardware-accelerated Reed-Solomon FEC
   - `aarch64` (ARM64 / ARMv8-A+) with NEON vector instructions
@@ -379,6 +379,57 @@ sudo cp contrib/openrc/yipd /etc/init.d/yipd
 sudo chmod 0755 /etc/init.d/yipd
 sudo rc-update add yipd default
 ```
+
+### FreeBSD and OpenBSD
+
+`yipd` runs natively on FreeBSD and OpenBSD (#415). Build it from source
+(`cargo build --release --locked`; FreeBSD needs `pkg install cmake gmake llvm`,
+OpenBSD `pkg_add rust cmake gmake llvm`, for BoringSSL) and install the
+binary as `/usr/local/bin/yipd`.
+
+What differs from Linux:
+
+- **Device.** `tun(4)`, L3 only: `device_kind=tap` is refused. On FreeBSD any
+  name works (`device=yip0` clones `/dev/tun` and renames the interface);
+  OpenBSD cannot rename interfaces, so use a `tunN` name (`device=tun0`).
+- **Addresses and routes** are set with `ifconfig` and `route`. A tun
+  interface is point-to-point, so `ipv4=10.77.0.1/24` becomes the host
+  address plus a route for `10.77.0.0/24` over the device.
+- **Data path.** The portable `recvmmsg`/`sendmmsg` poll loop, on `kqueue`.
+  io_uring, AF_XDP (`driver=xdp`), UDP GSO/GRO, TUN offload and
+  `SO_REUSEPORT` steering are Linux-only and fall back cleanly; there is one
+  worker shard (`shards` above 1 is refused: a tun device has one queue).
+  netmap(4) is a possible later fast path on FreeBSD.
+- **Control socket** at `/var/run/yipd/yip.sock`. Roles work as on Linux:
+  FreeBSD reads the peer's groups from `LOCAL_PEERCRED`; OpenBSD counts a
+  supplementary group only when the group database lists the user in it and
+  the connecting process still holds it (see
+  [the control socket roles](02-configuration.md)). Create the groups
+  with `pw groupadd yip; pw groupadd yip-operators` (FreeBSD) or
+  `groupadd yip; groupadd yip-operators` (OpenBSD).
+- **Controller exit routes** are held back: keeping the underlay out of an
+  exit route needs a route lookup the BSD route backend does not do yet.
+- **Suspend.** OpenBSD's monotonic clock already counts suspended time, so
+  the key ratchet needs no correction there. FreeBSD has no clock that
+  separates suspended time; the ratchet's desync detection rekeys after a
+  suspend instead.
+
+Service scripts:
+
+```sh
+# FreeBSD: contrib/freebsd/rc.d/yipd
+install -m 0555 contrib/freebsd/rc.d/yipd /usr/local/etc/rc.d/yipd
+sysrc yipd_enable=YES                 # config: /usr/local/etc/yip/yipd.conf
+service yipd start
+
+# OpenBSD: contrib/openbsd/rc.d/yipd
+install -m 0555 contrib/openbsd/rc.d/yipd /etc/rc.d/yipd
+rcctl enable yipd                     # config: /etc/yip/yipd.conf
+rcctl start yipd
+```
+
+CI builds and tests both in VMs and runs a two-node tunnel smoke test
+(`scripts/bsd-smoke.sh`).
 
 ### runit
 

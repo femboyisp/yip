@@ -784,10 +784,11 @@ fn run_listener(
         let Ok(stream) = stream else {
             break;
         };
-        // Credentials are read on Linux only; elsewhere every peer is refused.
-        #[cfg(target_os = "linux")]
+        // Credentials are read on Linux, FreeBSD and OpenBSD; elsewhere, or
+        // when they cannot be read, every peer is refused.
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
         let cred = yip_io::get_unix_peer_cred(&stream).ok();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
         let cred: Option<yip_io::PeerCred> = None;
         let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
         let Some(grant) = roles.grant(cred.as_ref(), daemon_uid) else {
@@ -1778,11 +1779,16 @@ pub fn dispatch_cmd(
     }
 }
 
+#[cfg(target_os = "linux")]
 pub const DEFAULT_CONTROL_SOCKET: &str = "/run/yipd/yip.sock";
+/// The BSDs keep runtime state under `/var/run`.
+#[cfg(not(target_os = "linux"))]
+pub const DEFAULT_CONTROL_SOCKET: &str = "/var/run/yipd/yip.sock";
 pub const FALLBACK_CONTROL_SOCKET: &str = "/tmp/yipd.sock";
 
 /// Resolve the control socket path from an optional override, falling back to
-/// `/run/yipd/yip.sock` if present, or `/tmp/yipd.sock`.
+/// [`DEFAULT_CONTROL_SOCKET`] (`/run/yipd/yip.sock`; `/var/run/yipd/yip.sock`
+/// on the BSDs) if present, or `/tmp/yipd.sock`.
 pub fn resolve_control_socket(override_path: Option<&Path>) -> PathBuf {
     if let Some(p) = override_path {
         return p.to_path_buf();

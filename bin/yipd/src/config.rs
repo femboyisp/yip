@@ -13,6 +13,11 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 
+/// Whether the TUN device can have a queue per worker shard (Linux's
+/// `IFF_MULTI_QUEUE`). FreeBSD and OpenBSD tun devices have one, so they
+/// run one shard.
+const MULTI_QUEUE_TUN: bool = cfg!(target_os = "linux");
+
 use crate::mode::TunnelMode;
 use yip_membership::{Cert, RootSet};
 
@@ -2027,8 +2032,17 @@ impl Config {
             None
         };
 
+        if let Some(n) = shards.filter(|&n| n > 1 && !MULTI_QUEUE_TUN) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "shards = {n}: worker shards need a multi-queue TUN device, which only \
+                     Linux has; use shards = 1"
+                ),
+            ));
+        }
         let resolved_shards = shards.unwrap_or_else(|| {
-            if peers.len() > 1 || cert.is_some() {
+            if MULTI_QUEUE_TUN && (peers.len() > 1 || cert.is_some()) {
                 std::thread::available_parallelism()
                     .map(|p| p.get().min(8))
                     .unwrap_or(1)
@@ -2146,6 +2160,25 @@ mod tests {
         let set = format!("{base}shard_cpu_offset=6\n");
         assert_eq!(Config::parse(&set).unwrap().shard_cpu_offset, 6);
         assert!(Config::parse(&format!("{base}shard_cpu_offset=-1\n")).is_err());
+    }
+
+    /// Worker shards need a TUN queue each: Linux takes any count; FreeBSD
+    /// and OpenBSD refuse more than one, and never pick more by default.
+    #[test]
+    fn shards_need_a_multi_queue_tun() {
+        let base = BASE_CFG;
+        assert_eq!(
+            Config::parse(&format!("{base}shards=1\n")).unwrap().shards,
+            1
+        );
+        let four = Config::parse(&format!("{base}shards=4\n"));
+        if MULTI_QUEUE_TUN {
+            assert_eq!(four.unwrap().shards, 4);
+        } else {
+            let e = four.unwrap_err().to_string();
+            assert!(e.contains("multi-queue"), "{e}");
+        }
+        assert_eq!(MULTI_QUEUE_TUN, cfg!(target_os = "linux"));
     }
     use crate::mode::TunnelMode;
 

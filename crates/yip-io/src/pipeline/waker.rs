@@ -1,4 +1,5 @@
 //! eventfd-based wakeup that only costs a syscall when the waiter is parked.
+//! OpenBSD has no eventfd: a non-blocking pipe stands in for it there.
 
 use std::io;
 use std::os::fd::RawFd;
@@ -6,19 +7,41 @@ use std::sync::atomic::{fence, AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub struct Waker {
+    /// Polled and drained by the waiter.
     fd: RawFd,
+    /// Written by `wake`: `fd` itself for an eventfd, a pipe's other end.
+    wfd: RawFd,
     parked: AtomicBool,
+}
+
+/// A non-blocking, close-on-exec eventfd, as `(read, write)` (one fd).
+#[cfg(not(target_os = "openbsd"))]
+fn wake_fds() -> io::Result<(RawFd, RawFd)> {
+    // SAFETY: plain eventfd(2) call with no pointers.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((fd, fd))
+}
+
+/// A non-blocking, close-on-exec pipe, as `(read, write)`.
+#[cfg(target_os = "openbsd")]
+fn wake_fds() -> io::Result<(RawFd, RawFd)> {
+    let mut fds = [0; 2];
+    // SAFETY: `fds` has room for the two fds pipe2(2) writes.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((fds[0], fds[1]))
 }
 
 impl Waker {
     pub fn new() -> io::Result<Arc<Self>> {
-        // SAFETY: plain eventfd(2) call with no pointers.
-        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let (fd, wfd) = wake_fds()?;
         Ok(Arc::new(Self {
             fd,
+            wfd,
             parked: AtomicBool::new(false),
         }))
     }
@@ -29,9 +52,10 @@ impl Waker {
         fence(Ordering::SeqCst);
         if self.parked.swap(false, Ordering::SeqCst) {
             let one: u64 = 1;
-            // SAFETY: writes 8 bytes from a live u64 to our own open eventfd.
-            // A failed write (EAGAIN at counter saturation) already means "woken".
-            let _ = unsafe { libc::write(self.fd, std::ptr::from_ref(&one).cast(), 8) };
+            // SAFETY: writes 8 bytes from a live u64 to our own open eventfd
+            // (or pipe). A failed write (EAGAIN at counter saturation, or a
+            // full pipe) already means "woken".
+            let _ = unsafe { libc::write(self.wfd, std::ptr::from_ref(&one).cast(), 8) };
         }
     }
 
@@ -84,18 +108,34 @@ impl Waker {
             }
         }
         self.parked.store(false, Ordering::SeqCst);
-        let mut buf: u64 = 0;
-        // SAFETY: reads 8 bytes into a live u64 from our own nonblocking
-        // eventfd; EAGAIN (nothing to drain) is fine.
-        let _ = unsafe { libc::read(self.fd, std::ptr::from_mut(&mut buf).cast(), 8) };
+        self.drain();
         Ok(())
+    }
+
+    /// Empty the eventfd (one read) or pipe (until it would block).
+    fn drain(&self) {
+        let mut buf = [0u64; 8];
+        loop {
+            // SAFETY: reads at most 64 bytes into a live buffer from our own
+            // nonblocking fd; EAGAIN (nothing to drain) ends the loop.
+            let r = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), 64) };
+            if r <= 0 || cfg!(not(target_os = "openbsd")) {
+                break;
+            }
+        }
     }
 }
 
 impl Drop for Waker {
     fn drop(&mut self) {
-        // SAFETY: we own fd and close it exactly once.
-        unsafe { libc::close(self.fd) };
+        // SAFETY: we own fd (and wfd, when it is another fd) and close each
+        // exactly once.
+        unsafe {
+            libc::close(self.fd);
+            if self.wfd != self.fd {
+                libc::close(self.wfd);
+            }
+        }
     }
 }
 
@@ -162,6 +202,7 @@ mod tests {
         assert!(t.elapsed() >= Duration::from_millis(25));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn drop_closes_fd() {
         // Tests run on parallel threads, so another test may reuse the fd

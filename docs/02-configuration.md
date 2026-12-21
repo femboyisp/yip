@@ -548,7 +548,7 @@ Parameters governing node identity, cryptographic keys, network listening, and a
 | `local_public` | String (Hex) | *None* (Required) | 64 hex characters (32 bytes) | Public half of the node's X25519 keypair. Determines the node's self-certifying IPv6 address (`yipd --addr`). |
 | `kem` | String | `mlkem768` | `mlkem768`, `mlkem1024`, `mlkem512` | Post-quantum KEM algorithm selection (NIST FIPS 203). Combined with X25519 and ChaCha20-Poly1305 in hybrid PQNoise-IKpsk2. |
 | `listen`<br/>*(TOML: `listen_port`)* | String | `0.0.0.0:443` | `IP:port` or `IP` | Local socket bind address. If port is omitted or absent, defaults to port 443 with fallback to 8443 if unprivileged. |
-| `control_socket` | String (Path) | `/run/yipd/yip.sock` | Absolute filesystem path | Path to UNIX domain control socket for `yipctl` command-and-control and live telemetry. |
+| `control_socket` | String (Path) | `/run/yipd/yip.sock` (`/var/run/yipd/yip.sock` on the BSDs) | Absolute filesystem path | Path to UNIX domain control socket for `yipctl` command-and-control and live telemetry. |
 | `log_level` | String | `info` | `trace`, `debug`, `info`, `warn`, `error` | Output verbosity emitted to stderr and systemd journal. |
 
 #### Port Plausibility & Fallback Rules
@@ -1018,8 +1018,19 @@ fails, yipd says so and the socket is for root and its own user only.
 
 The packages create both groups. Add a user with `usermod -aG yip <user>`
 (and `usermod -aG yip-operators <user>` to operate); they must log in again.
-On platforms other than Linux the credentials cannot be read and every
-connection is refused.
+On FreeBSD (`pw groupmod yip -m <user>`) the roles come from
+`LOCAL_PEERCRED`: the uid and groups the peer had when it connected, at most
+16 groups (a group past those is not counted). On OpenBSD (`usermod -G yip
+<user>`) the uid and primary group come from `getpeereid`, and a
+supplementary group counts only if the group database lists the user in it
+(`getgrouplist`) **and** the connecting process still holds it (its process
+table entry, `KERN_PROC_PID`, with the same effective uid and gid). If any of
+that cannot be read, only the primary group counts. So a group the process
+gave up, or one only the database lists, grants nothing; the one gap left is
+a peer that exits and has its pid reused by another process of the same user
+and group before yipd reads it, which can only lend that process's groups,
+and only those the database gives the user. On other platforms the
+credentials cannot be read and every connection is refused.
 
 #### The control protocol (for client authors)
 

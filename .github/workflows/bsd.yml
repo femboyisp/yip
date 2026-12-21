@@ -1,0 +1,86 @@
+name: BSD
+# FreeBSD and OpenBSD (#415): build, clippy and tests in a real VM of each,
+# then a two-node tunnel smoke test (scripts/bsd-smoke.sh): two yipd in
+# separate network stacks on one host, and a ping through the tunnel.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'assets/**'
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'assets/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bsd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  freebsd:
+    name: FreeBSD
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, test and smoke-test in a FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          mem: 12288
+          cpu: 4
+          envs: 'CARGO_TERM_COLOR RUSTUP_TOOLCHAIN'
+          prepare: |
+            pkg install -y curl git cmake gmake perl5 llvm
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          run: |
+            set -e
+            . "$HOME/.cargo/env"
+            rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+            LIBCLANG_PATH=$(dirname "$(find /usr/local/llvm* -name 'libclang.so*' | head -1)")
+            export LIBCLANG_PATH
+            freebsd-version
+            cargo clippy --workspace --all-targets --locked -- -D warnings
+            cargo test --workspace --locked --no-fail-fast
+            sh scripts/bsd-smoke.sh target/debug/yipd
+    env:
+      CARGO_TERM_COLOR: always
+      # The toolchain rust-toolchain.toml pins, without its Linux targets.
+      RUSTUP_TOOLCHAIN: '1.100'
+
+  openbsd:
+    name: OpenBSD
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, test and smoke-test in an OpenBSD VM
+        uses: vmactions/openbsd-vm@v1
+        with:
+          usesh: true
+          mem: 12288
+          cpu: 4
+          envs: 'CARGO_TERM_COLOR'
+          prepare: |
+            pkg_add -I rust cmake gmake git llvm
+          run: |
+            set -e
+            uname -a
+            rustc --version
+            LIBCLANG_PATH=$(dirname "$(find /usr/local/lib /usr/local/llvm* -name 'libclang.so*' 2>/dev/null | head -1)")
+            export LIBCLANG_PATH
+            # OpenBSD has no rustup: the packaged toolchain builds, and its
+            # lints differ from the pinned one's, so clippy runs on FreeBSD
+            # only (and for OpenBSD from Linux, with -Zbuild-std).
+            cargo build --workspace --all-targets --locked
+            cargo test --workspace --locked --no-fail-fast
+            sh scripts/bsd-smoke.sh target/debug/yipd
+    env:
+      CARGO_TERM_COLOR: always

@@ -315,6 +315,80 @@ impl RouteOps for IpRoute {
     }
 }
 
+/// [`RouteOps`] through `route(8)` on FreeBSD and OpenBSD (see
+/// [`crate::netcfg`]). Keeping an underlay address out of an exit route
+/// needs a route lookup this does not do yet: pinning fails, so a family's
+/// exit halves are held back (see [`apply`]) rather than installed without
+/// the pin that keeps the tunnel's own packets off them.
+pub struct SysRoute {
+    device: String,
+    os: crate::netcfg::Os,
+}
+
+impl SysRoute {
+    pub(crate) fn new(device: impl Into<String>, os: crate::netcfg::Os) -> Self {
+        Self {
+            device: device.into(),
+            os,
+        }
+    }
+
+    fn unsupported(ip: IpAddr) -> String {
+        format!("pinning {ip} to the underlay is not supported on this system yet")
+    }
+}
+
+impl Route {
+    /// The prefix this route covers.
+    fn net_prefix(self) -> (IpAddr, u8) {
+        match self {
+            Route::V4(ip, p) => (IpAddr::V4(ip), p),
+            Route::V6(ip, p) => (IpAddr::V6(ip), p),
+            Route::Bypass(ip @ IpAddr::V4(_)) => (ip, 32),
+            Route::Bypass(ip @ IpAddr::V6(_)) => (ip, 128),
+        }
+    }
+}
+
+impl RouteOps for SysRoute {
+    fn replace(&mut self, r: Route) -> Result<(), String> {
+        let (net, prefix) = r.net_prefix();
+        let local = crate::netcfg::local_of(self.os, &self.device, net);
+        let steps = crate::netcfg::replace_route(self.os, &self.device, net, prefix, local)?;
+        crate::netcfg::run(&steps)
+    }
+
+    fn delete(&mut self, r: Route) -> Result<(), String> {
+        let (net, prefix) = r.net_prefix();
+        crate::netcfg::run(&crate::netcfg::delete_route(
+            self.os,
+            &self.device,
+            net,
+            prefix,
+        ))
+    }
+
+    fn underlay_path(&mut self, ip: IpAddr) -> Result<Path, String> {
+        Err(Self::unsupported(ip))
+    }
+
+    fn pin(&mut self, ip: IpAddr, _path: &Path, _replace: bool) -> Result<Pinned, String> {
+        Err(Self::unsupported(ip))
+    }
+
+    fn unpin(&mut self, ip: IpAddr, _path: &Path) -> Result<(), String> {
+        Err(Self::unsupported(ip))
+    }
+}
+
+/// The [`RouteOps`] for this system's tools, on `device`.
+pub fn system_route_ops(device: impl Into<String>) -> Box<dyn RouteOps> {
+    match crate::netcfg::Os::HOST {
+        crate::netcfg::Os::Linux => Box::new(IpRoute::new(device)),
+        os => Box::new(SysRoute::new(device, os)),
+    }
+}
+
 /// What the route thread put in the kernel.
 #[derive(Debug, Default)]
 pub struct Kernel {
@@ -451,6 +525,44 @@ impl RouteSync {
     /// Hands the full desired set to the thread without blocking.
     pub fn set(&self, desired: BTreeSet<Route>) {
         let _ = self.tx.send(desired);
+    }
+}
+
+#[cfg(test)]
+mod sys_route_tests {
+    use super::*;
+
+    /// A BSD cannot pin an underlay address yet: every pin step fails, so
+    /// `apply` holds exit routes back instead of black-holing the tunnel.
+    #[test]
+    fn bsd_pins_fail_so_exit_routes_wait() {
+        for os in [crate::netcfg::Os::FreeBsd, crate::netcfg::Os::OpenBsd] {
+            let mut r = SysRoute::new("tun0", os);
+            let ip: IpAddr = "192.0.2.7".parse().unwrap();
+            let e = r.underlay_path(ip).unwrap_err();
+            assert!(
+                e.contains("192.0.2.7") && e.contains("not supported"),
+                "{e}"
+            );
+            let p = Path {
+                via: None,
+                dev: "em0".into(),
+            };
+            assert!(r.pin(ip, &p, false).is_err());
+            assert!(r.unpin(ip, &p).is_err());
+        }
+    }
+
+    #[test]
+    fn routes_cover_their_prefix() {
+        let v4 = Route::V4("10.1.0.0".parse().unwrap(), 16);
+        assert_eq!(v4.net_prefix(), ("10.1.0.0".parse().unwrap(), 16));
+        let v6 = Route::V6("fd00::".parse().unwrap(), 8);
+        assert_eq!(v6.net_prefix(), ("fd00::".parse().unwrap(), 8));
+        let b4 = Route::Bypass("192.0.2.1".parse().unwrap());
+        assert_eq!(b4.net_prefix().1, 32);
+        let b6 = Route::Bypass("2001:db8::1".parse().unwrap());
+        assert_eq!(b6.net_prefix().1, 128);
     }
 }
 

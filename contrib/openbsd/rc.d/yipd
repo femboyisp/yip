@@ -1,0 +1,25 @@
+#!/bin/ksh
+#
+# yip mesh VPN daemon. Enable with:
+#   rcctl enable yipd
+#   rcctl set yipd flags /etc/yip/yipd.conf    # the default
+#   rcctl start yipd
+#
+# OpenBSD tun interfaces keep their tunN names: set device=tun0 (or another
+# tunN) in the config. The control socket roles need two groups:
+#   groupadd yip; groupadd yip-operators
+
+daemon="/usr/local/bin/yipd"
+daemon_flags="/etc/yip/yipd.conf"
+
+. /etc/rc.d/rc.subr
+
+# yipd stays in the foreground.
+rc_bg=YES
+rc_reload=NO
+
+rc_pre() {
+	install -d -m 0755 /var/run/yipd
+}
+
+rc_cmd $1

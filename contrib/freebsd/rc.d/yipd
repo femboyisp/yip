@@ -1,0 +1,41 @@
+#!/bin/sh
+#
+# PROVIDE: yipd
+# REQUIRE: NETWORKING
+# BEFORE: DAEMON
+# KEYWORD: shutdown
+#
+# yip mesh VPN daemon. Add to /etc/rc.conf:
+#   yipd_enable="YES"
+#   yipd_config="/usr/local/etc/yip/yipd.conf"   # the default
+#
+# The control socket roles need two groups (see docs/02-configuration.md):
+#   pw groupadd yip; pw groupadd yip-operators
+
+. /etc/rc.subr
+
+name="yipd"
+rcvar="yipd_enable"
+desc="yip high-performance obfuscated mesh VPN daemon"
+
+load_rc_config "$name"
+
+: "${yipd_enable:=NO}"
+: "${yipd_config:=/usr/local/etc/yip/yipd.conf}"
+: "${yipd_logfile:=/var/log/yipd.log}"
+
+pidfile="/var/run/${name}.pid"
+procname="/usr/local/bin/yipd"
+command="/usr/sbin/daemon"
+# daemon(8) restarts yipd if it exits (as systemd's Restart=always does).
+command_args="-f -r -R 3 -P ${pidfile} -o ${yipd_logfile} ${procname} ${yipd_config}"
+required_files="${yipd_config}"
+start_precmd="${name}_prestart"
+
+yipd_prestart()
+{
+	install -d -m 0755 /var/run/yipd
+	kldload -n if_tuntap 2>/dev/null || true
+}
+
+run_rc_command "$1"

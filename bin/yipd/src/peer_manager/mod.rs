@@ -2439,9 +2439,8 @@ impl PeerManager {
             .clone()
             .filter(|_| client.is_some() && self.shard_id == 0 && self.ctrl_route_sync.is_none())
         {
-            match crate::ctrl_routes::RouteSync::spawn(Box::new(crate::ctrl_routes::IpRoute::new(
-                device,
-            ))) {
+            match crate::ctrl_routes::RouteSync::spawn(crate::ctrl_routes::system_route_ops(device))
+            {
                 Ok(rs) => self.ctrl_route_sync = Some(rs),
                 Err(e) => eprintln!("yipd: {e}; controller routes will not reach the kernel"),
             }
