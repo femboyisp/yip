@@ -6,6 +6,7 @@
   perl,
   go,
   git,
+  sqlite,
 }:
 
 let
@@ -44,6 +45,11 @@ rustPlatform.buildRustPackage {
   ];
   # cmake is for BoringSSL only; the package itself builds with cargo.
   dontUseCmakeConfigure = true;
+
+  # buildRustPackage sets LIBSQLITE3_SYS_USE_PKG_CONFIG=1, so yip-ctrl's
+  # rusqlite links nixpkgs' SQLite (found through pkg-config) instead of
+  # building its bundled copy.
+  buildInputs = [ sqlite ];
 
   cargoBuildFlags = [
     "-p"
