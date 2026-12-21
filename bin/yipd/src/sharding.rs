@@ -188,8 +188,77 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use yip_io::af_xdp::{
-    FillRing, UmemPool, UmemPoolConfig, XskBindMode, XskDesc, XskSocket, UMEM_RING_SIZE,
+    FillRing, UmemPool, UmemPoolConfig, UmemSlab, XskBindMode, XskDesc, XskSocket, UMEM_RING_SIZE,
 };
+
+/// Binds, then closes, a copy-mode AF_XDP socket on queue 0 of `ifname`, to
+/// tell the operator whether AF_XDP is available there (#529). Copy mode only:
+/// a zero-copy bind makes some NIC drivers reconfigure the queue, which would
+/// disturb traffic for a probe. Nothing is attached, so no traffic moves.
+fn probe_xsk_bind(ifname: &str) -> io::Result<XskBindMode> {
+    let umem = UmemPool::with_config(UmemPoolConfig {
+        num_chunks: 64,
+        chunk_size: 4096,
+        pre_fault: false,
+        lock_memory: false,
+    })
+    .map_err(|e| io::Error::new(e.kind(), format!("UMEM allocation: {e}")))?;
+    XskSocket::try_bind_with_mode(ifname, 0, &umem, Some("generic")).map(|s| s.mode())
+}
+
+/// The startup line when AF_XDP is switched on (`driver=xdp`, `xdp=true` or
+/// `--xdp`): the mode asked for, what the copy-mode AF_XDP probe found on
+/// which interface, and that tunnel traffic uses the kernel UDP socket (#529).
+/// `probe` is `None` when no interface was named or found.
+fn xdp_startup_note(mode: Option<&str>, probe: Option<(&str, io::Result<XskBindMode>)>) -> String {
+    let mode = mode.unwrap_or("auto");
+    let probe = match probe {
+        None => "no xdp_ifname set and no default-route interface found".to_string(),
+        Some((ifname, Ok(bound))) => {
+            format!("an AF_XDP socket binds on {ifname} queue 0 ({bound} mode)")
+        }
+        Some((ifname, Err(e))) => format!("AF_XDP probe on {ifname} queue 0 failed: {e}"),
+    };
+    format!(
+        "yipd: warning: AF_XDP (driver=xdp / xdp=true, xdp_mode={mode}) ignored: the AF_XDP \
+         data path is not implemented (#531); copy-mode probe, xdp_mode not tested: {probe}; \
+         no XDP program is attached and tunnel traffic uses the kernel UDP socket"
+    )
+}
+
+/// The startup line when AF_XDP settings are given (`xdp_ifname=`, else
+/// `YIP_XDP_IFNAME` from the environment, and `xdp_mode=`) but AF_XDP itself
+/// is not switched on (`xdp` false), or `None` when there is nothing to say.
+/// Before #529 an interface name alone attached the XDP redirect with
+/// `shards > 1`; now none of them does anything, on any path, and yipd says
+/// so. `tunnel::run` prints it before choosing the event loop.
+pub(crate) fn xdp_settings_ignored_note(
+    xdp: bool,
+    xdp_ifname: Option<&str>,
+    env_ifname: Option<&str>,
+    xdp_mode: Option<&str>,
+) -> Option<String> {
+    if xdp {
+        return None;
+    }
+    let mut ignored = Vec::new();
+    if let Some(ifname) = xdp_ifname {
+        ignored.push(format!("xdp_ifname={ifname}"));
+    } else if let Some(ifname) = env_ifname {
+        ignored.push(format!("YIP_XDP_IFNAME={ifname}"));
+    }
+    if let Some(mode) = xdp_mode {
+        ignored.push(format!("xdp_mode={mode}"));
+    }
+    if ignored.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "yipd: warning: {} ignored: the AF_XDP data path is not implemented (#531); no XDP \
+         program is attached and tunnel traffic uses the kernel UDP socket",
+        ignored.join(", ")
+    ))
+}
 
 use crate::config::Config;
 
@@ -866,91 +935,26 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
         }
     }
 
-    // Resolve underlay network interface for AF_XDP
-    let xsk_ifname_opt = config
-        .xdp_ifname
-        .clone()
-        .or_else(|| std::env::var("YIP_XDP_IFNAME").ok())
-        .or_else(|| {
-            if config.xdp {
-                yip_io::find_default_gateway_interface()
-            } else {
-                None
-            }
-        });
-
-    // Allocate single shared UMEM pool partitioned into per-worker slabs for AF_XDP
-    let (umem_pool, mut slabs) = if let Some(ref _ifname) = xsk_ifname_opt {
-        let lazy = std::env::var("YIP_UMEM_LAZY")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        let mlock = std::env::var("YIP_UMEM_MLOCK")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        let pool_cfg = UmemPoolConfig {
-            num_chunks: 2048 * num_shards,
-            chunk_size: 4096,
-            pre_fault: !lazy,
-            lock_memory: mlock,
-        };
-        match UmemPool::new_slabs_with_config(pool_cfg, num_shards) {
-            Ok((p, s)) => (Some(p), Some(s)),
-            Err(_) => (None, None),
-        }
-    } else {
-        (None, None)
-    };
-
-    // Pre-bind AF_XDP sockets and attach eBPF redirect filter if interface and UMEM are active
-    let mut xsk_sockets: Vec<XskSocket> = match (&xsk_ifname_opt, &umem_pool) {
-        (Some(ifname), Some(pool)) => {
-            let mut socks = Vec::with_capacity(num_shards);
-            for shard_id in 0..num_shards {
-                let sock = XskSocket::bind_with_mode(
-                    ifname,
-                    shard_id as u32,
-                    pool,
-                    config.xdp_mode.as_deref(),
-                )
-                .unwrap_or_else(|_| XskSocket::fallback());
-                socks.push(sock);
-            }
-
-            let has_active_xsk = socks
-                .iter()
-                .any(|s| s.mode() != XskBindMode::FallbackRecvmmsg && s.fd() >= 0);
-            if has_active_xsk {
-                let bpf_flags = match config.xdp_mode.as_deref() {
-                    Some("generic") => yip_io::bpf::XDP_FLAGS_SKB_MODE,
-                    Some("native") => yip_io::bpf::XDP_FLAGS_DRV_MODE,
-                    Some("offload") => yip_io::bpf::XDP_FLAGS_HW_MODE,
-                    _ => 0,
-                };
-                if num_shards == 1 {
-                    let _ = socks[0].attach_bpf_filter_with_flags(
-                        ifname,
-                        config.listen.port(),
-                        0,
-                        bpf_flags,
-                    );
-                } else {
-                    let queue_fds: Vec<(u32, RawFd)> = socks
-                        .iter()
-                        .enumerate()
-                        .map(|(qid, s)| (qid as u32, s.fd()))
-                        .collect();
-                    let _ = socks[0].attach_bpf_filter_multi_queue_with_flags(
-                        ifname,
-                        config.listen.port(),
-                        &queue_fds,
-                        bpf_flags,
-                    );
-                }
-            }
-            socks
-        }
-        _ => (0..num_shards).map(|_| XskSocket::fallback()).collect(),
-    };
+    // AF_XDP (#529). The shard loop has no AF_XDP ring data path yet: the
+    // XSK rings are never mapped, so an attached redirect program sent every
+    // datagram for the listen port to a socket nobody read, and replies went
+    // to the XSK fd, which sends nothing. The tunnel never came up, on any
+    // NIC. Until the ring data path exists, `driver=xdp` runs on the kernel
+    // UDP socket, and says so at startup. AF_XDP settings given without
+    // AF_XDP are reported by `tunnel::run`, for every event loop.
+    if config.xdp {
+        let xsk_ifname = config
+            .xdp_ifname
+            .clone()
+            .or_else(|| std::env::var("YIP_XDP_IFNAME").ok())
+            .or_else(yip_io::find_default_gateway_interface);
+        let probe = xsk_ifname
+            .as_deref()
+            .map(|ifname| (ifname, probe_xsk_bind(ifname)));
+        eprintln!("{}", xdp_startup_note(config.xdp_mode.as_deref(), probe));
+    }
+    let mut slabs: Option<Vec<UmemSlab>> = None;
+    let mut xsk_sockets: Vec<XskSocket> = (0..num_shards).map(|_| XskSocket::fallback()).collect();
 
     let mut handles = Vec::with_capacity(num_shards);
     // One registry for every shard (#514): the data plane of any shard counts
@@ -1646,6 +1650,78 @@ mod tests {
     use super::*;
     use std::net::SocketAddr;
     use std::str::FromStr;
+
+    #[test]
+    fn xdp_startup_note_says_traffic_uses_the_kernel_socket() {
+        // #529: every AF_XDP startup line names what was asked for, the probe
+        // outcome, and that the tunnel runs on the kernel UDP socket.
+        let bound = xdp_startup_note(Some("generic"), Some(("ens5", Ok(XskBindMode::Copy))));
+        assert!(
+            bound.starts_with(
+                "yipd: warning: AF_XDP (driver=xdp / xdp=true, xdp_mode=generic) ignored: "
+            ),
+            "{bound}"
+        );
+        assert!(
+            bound.contains("copy-mode probe, xdp_mode not tested"),
+            "{bound}"
+        );
+        assert!(
+            bound.contains("binds on ens5 queue 0 (copy mode)"),
+            "{bound}"
+        );
+
+        let failed = xdp_startup_note(
+            None,
+            Some((
+                "ens5",
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "socket(AF_XDP): denied",
+                )),
+            )),
+        );
+        assert!(failed.contains("xdp_mode=auto)"), "{failed}");
+        assert!(
+            failed.contains("AF_XDP probe on ens5 queue 0 failed: socket(AF_XDP): denied"),
+            "{failed}"
+        );
+
+        let no_if = xdp_startup_note(Some("native"), None);
+        assert!(no_if.contains("no xdp_ifname set"), "{no_if}");
+
+        let ifname_only =
+            xdp_settings_ignored_note(false, Some("a0"), Some("eth1"), None).expect("a note");
+        assert!(
+            ifname_only.starts_with("yipd: warning: xdp_ifname=a0 ignored: "),
+            "{ifname_only}"
+        );
+        let env_only =
+            xdp_settings_ignored_note(false, None, Some("eth1"), Some("generic")).expect("a note");
+        assert!(
+            env_only.starts_with("yipd: warning: YIP_XDP_IFNAME=eth1, xdp_mode=generic ignored: "),
+            "{env_only}"
+        );
+        // Nothing set, or AF_XDP switched on (the startup note covers it):
+        // no ignored-settings line.
+        assert_eq!(xdp_settings_ignored_note(false, None, None, None), None);
+        assert_eq!(
+            xdp_settings_ignored_note(true, Some("a0"), None, Some("native")),
+            None
+        );
+
+        for note in [&bound, &failed, &no_if, &ifname_only, &env_only] {
+            assert!(
+                note.contains("data path is not implemented (#531)"),
+                "{note}"
+            );
+            assert!(note.contains("no XDP program is attached"), "{note}");
+            assert!(
+                note.ends_with("tunnel traffic uses the kernel UDP socket"),
+                "{note}"
+            );
+        }
+    }
 
     fn pseudo_key(seed: u64) -> [u8; 32] {
         let mut key = [0u8; 32];

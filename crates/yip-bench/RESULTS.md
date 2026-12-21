@@ -497,7 +497,9 @@ Peak burst rates reach **21.56 Gbps (2.105 Mpps)** on 8 worker cores.
 - **0 Out-of-Order Packets:** Monotonic sequence verification per stream confirms strict FIFO delivery across all 64 TCP streams.
 - **0 Lock Contention:** Entire data pipeline operates without mutexes, rwlocks, or cross-core cache-line thrashing.
 
-## Way C: Kernel-Bypass Zero-Copy I/O Tier (AF_XDP) & Microbenchmarks
+## Way C: AF_XDP UMEM Pipeline Microbenchmarks (userspace; AF_XDP data path not implemented, #531)
+
+> **Note (#529, #531):** `af_xdp_scale` is a userspace microbenchmark of the UMEM rings and in-place AEAD: it opens no AF_XDP socket and moves no packets through a NIC or the kernel, so its numbers are not tunnel throughput. The AF_XDP data path is not implemented yet (#531); `driver=xdp` runs on the kernel UDP socket.
 
 Generated: 2026-10-08 04:33 UTC
 Command: `cargo bench --bench af_xdp_scale -- --nocapture`
@@ -519,7 +521,7 @@ Command: `cargo bench --bench af_xdp_scale -- --nocapture`
 | **Circular Rings (Batch 32)** | 1,095.43 Mops/s | 0.91 ns / op |
 | **Zero-Copy In-Place AEAD Seal + Open** | 9.32 Gbps (0.910 Mpps) | 1,099.29 ns / packet |
 
-### End-to-End Multi-Core Scaling Results
+### Multi-Core Scaling Results (userspace microbenchmark, not tunnel throughput)
 
 | Workers (N) | Aggregate Gbps | Mpps  | Per-Core Gbps | Speedup | Efficiency | Drops | Out-of-Order |
 |------------:|---------------:|------:|--------------:|--------:|-----------:|------:|-------------:|
@@ -528,7 +530,7 @@ Command: `cargo bench --bench af_xdp_scale -- --nocapture`
 |           4 |          21.22 | 2.072 |          5.30 |   2.44x |      61.1% |     0 |            0 |
 |           8 |          40.27 | 3.933 |          5.03 |   4.64x |      58.0% |     0 |            0 |
 
-Multi-core throughput scales up to **40.27 Gbps (3.933 Mpps)** at 8 worker cores with **0 packet drops** and **0 out-of-order deliveries**.
+In this microbenchmark, throughput scales up to 40.27 Gbps (3.933 Mpps) at 8 worker threads with 0 packet drops and 0 out-of-order deliveries. No AF_XDP socket or NIC is involved.
 
 ---
 
@@ -630,12 +632,14 @@ Regime E expands Galois Field arithmetic to a poly-vector SIMD hierarchy spannin
 
 ---
 
-## Multi-Core Kernel-Bypass Scaling (`af_xdp_scale`, Regime E)
+## Multi-Core UMEM Pipeline Scaling (`af_xdp_scale` userspace microbenchmark, Regime E)
 
 Generated: 2026-10-08 08:05 UTC
 Harness: `cargo bench --bench af_xdp_scale -- --nocapture`
 
-Evaluates end-to-end multi-core kernel-bypass scaling with atomic chunked nonces, core-pinned symmetric flow routing, and lockless UMEM rings across 64 concurrent streams:
+> **Note (#529, #531):** `af_xdp_scale` is a userspace microbenchmark of the UMEM rings and in-place AEAD: it opens no AF_XDP socket and moves no packets through a NIC or the kernel, so its numbers are not tunnel throughput. The AF_XDP data path is not implemented yet (#531); `driver=xdp` runs on the kernel UDP socket.
+
+Evaluates multi-core scaling of the userspace UMEM pipeline with atomic chunked nonces, core-pinned symmetric flow routing, and lockless UMEM rings across 64 concurrent streams:
 
 | Worker Threads (N) | Aggregate Throughput | Packet Rate | Per-Core Throughput | Scaling Speedup | Drops | Out-of-Order | Nonce Collisions |
 |-------------------:|---------------------:|------------:|--------------------:|----------------:|------:|-------------:|-----------------:|
@@ -674,7 +678,7 @@ Evaluates live kernel WireGuard (`wg0`) vs multi-queue sharded `yipd` (`yip0`, `
 
 ---
 
-## Rateless RLNC & Kernel-Bypass Offload Acceleration (Regime F)
+## Rateless RLNC & Offload Acceleration (Regime F)
 
 Generated: 2026-10-08 11:35 UTC
 Harness: `cargo bench -p yip-bench --bench rlnc_bench`
@@ -682,7 +686,7 @@ Harness: `sudo ./bin/yipd/tests/run-netns-wireguard-comp.sh ./target/release/yip
 
 Regime F delivers:
 1. **Rateless RLNC (Random Linear Network Coding):** Streaming fountain coding over $GF(2^8)$ with SIMD-accelerated incremental Gaussian elimination and back-substitution.
-2. **Dual-Stack Outer IPv4/IPv6 eBPF Hardware Steering:** Verifier-checked dual-stack packet filter redirecting matched UDP tunnel flows to core-pinned AF_XDP rings via `bpf_redirect_map`.
+2. **Dual-Stack Outer IPv4/IPv6 eBPF Hardware Steering:** Verifier-checked dual-stack packet filter redirecting matched UDP tunnel flows to core-pinned AF_XDP rings via `bpf_redirect_map`. (Since #529 yipd does not attach it: no AF_XDP data path reads those rings yet, #531.)
 3. **TUN GSO/GRO Super-Packet Offload:** 64 KB super-packet slicing and coalescing using `virtio_net_hdr` (`TUNSETVNETHDRSZ`), reducing kernel context switches by up to 40x.
 4. **Deterministic Cross-Shard ARQ Loss Recovery Routing:** Automatic routing of `Control::LossFeedback` frames to the originating encoder shard (`shard_for_fec_control`) over lock-free SPSC channels.
 
@@ -999,13 +1003,13 @@ Evaluated across dedicated high-BDP network namespaces simulating a 2.0 Gbps phy
 
 ## Universal Kernel Compatibility: Demystifying Driver Tiers
 
-A common misconception is that `yip` requires `AF_XDP` to deliver high performance. In reality, `AF_XDP` is strictly an optional Tier 3 kernel-bypass accelerator:
+A common misconception is that `yip` requires `AF_XDP` to deliver high performance. It does not; `AF_XDP` is a planned optional Tier 3 accelerator (#531), not implemented yet:
 
 | Driver Tier | Implementation | Kernel / Hardware Requirements | Multi-Core Throughput | Privileges Required |
 | :--- | :--- | :--- | :---: | :--- |
 | **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Any Linux kernel 5.x+, commodity VPS | **21.56 Gbps** | **Standard unprivileged** (no root eBPF, no custom NICs) |
 | **Tier 2** | **`io_uring` Multishot Rings** | Linux kernel 6.x+, standard systems | **22.10 Gbps** | Unprivileged modern Linux ring buffers |
-| **Tier 3 (Optional)** | **`AF_XDP` Zero-Copy** | Physical enterprise NICs (Mellanox, Intel) | **40.27 Gbps** | Requires root / CAP_NET_ADMIN & eBPF |
+| **Tier 3 (Planned, #531)** | **`AF_XDP`** | Not implemented yet: `driver=xdp` runs on the kernel UDP socket | Not measured | Requires root / CAP_NET_ADMIN & eBPF |
 | **Tier 0** | **Cross-Platform Userspace** | macOS (`utun`), iOS, Android, Windows | Device bound | Unprivileged mobile and desktop runtimes |
 
 ---

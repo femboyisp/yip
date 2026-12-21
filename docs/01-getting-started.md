@@ -51,7 +51,7 @@ For comprehensive configuration directives and wire protocol internals, refer to
 
 ### Supported Platforms
 
-`yip` is built specifically for Linux kernel networking primitives (TUN/TAP, multi-queue sockets, vectorized I/O, io_uring, and AF_XDP):
+`yip` is built specifically for Linux kernel networking primitives (TUN/TAP, multi-queue sockets, vectorized I/O and io_uring; an AF_XDP data path is planned, #531):
 
 - **Target OS**: Linux (glibc 2.31+ or musl 1.2+)
 - **Architectures**:
@@ -68,11 +68,11 @@ For comprehensive configuration directives and wire protocol internals, refer to
 | `CAP_NET_ADMIN` | Create, configure, and manipulate TUN/TAP devices and interface IP addresses |
 | `CAP_NET_RAW` | Bind raw network sockets and construct low-overhead frames |
 | `CAP_BPF` | Load and attach eBPF programs for socket steering and packet classification |
-| `CAP_IPC_LOCK` | Lock memory pages (`mlock`) required for AF_XDP (UMEM) rings and io_uring buffers |
+| `CAP_IPC_LOCK` | Lock memory pages (`mlock`) for io_uring buffers (and, once #531 lands, AF_XDP UMEM rings) |
 
 > [!IMPORTANT]
 > **Locked Memory Limit (`LimitMEMLOCK` / `ulimit -l`):**
-> High-performance socket datapaths (io_uring and AF_XDP zero-copy) allocate non-swappable pinned memory buffers. Ensure your user environment or service unit sets locked memory to unlimited (`LimitMEMLOCK=infinity` in systemd or `ulimit -l unlimited` in shell profiles).
+> The io_uring datapath allocates non-swappable pinned memory buffers (as will the planned AF_XDP data path, #531). Ensure your user environment or service unit sets locked memory to unlimited (`LimitMEMLOCK=infinity` in systemd or `ulimit -l unlimited` in shell profiles).
 
 To assign capabilities to the binary directly on systems without init capability management:
 
@@ -87,8 +87,8 @@ sudo setcap 'cap_net_admin,cap_net_raw,cap_bpf,cap_ipc_lock+ep' /usr/local/bin/y
 | Kernel Version | Datapath Driver | Capability / Feature Set |
 | :--- | :--- | :--- |
 | **Linux 5.15+** | Vectorized Sockets | Baseline datapath. Uses `recvmmsg(2)` and `sendmmsg(2)` with `UDP_SEGMENT` Generic Segmentation Offload (GSO). |
-| **Linux 6.1+** *(Recommended)* | `io_uring` / `AF_XDP` SKB | Kernel-bypass packet I/O, asynchronous completion rings, and copy-mode XSK packet steering across worker shards. |
-| **Linux 6.6+** | `AF_XDP` Hardware Zero-Copy | Hardware zero-copy descriptor exchange directly between supported NIC drivers and userspace UMEM rings. |
+| **Linux 6.1+** *(Recommended)* | `io_uring` | Asynchronous completion rings for socket I/O. |
+| *Planned (#531)* | `AF_XDP` (copy mode and zero-copy) | Not implemented yet: `driver=xdp` attaches no XDP program and runs on the kernel UDP socket. |
 
 ---
 

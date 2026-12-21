@@ -131,9 +131,9 @@ flowchart TD
 
 #### Root Causes
 1. **Missing or Misconfigured `/dev/net/tun` Device Node:** The character device `/dev/net/tun` (major 10, minor 200) does not exist in containerized environments or lacks read/write permissions for the daemon user.
-2. **Missing Linux Capabilities:** Running unprivileged without `CAP_NET_ADMIN` (required for TUN/TAP device creation and routing table manipulation) and `CAP_NET_RAW` (required for raw packet captures). For AF_XDP and BPF offloads, `CAP_BPF`, `CAP_NET_ADMIN`, and `CAP_IPC_LOCK` are mandatory.
+2. **Missing Linux Capabilities:** Running unprivileged without `CAP_NET_ADMIN` (required for TUN/TAP device creation and routing table manipulation) and `CAP_NET_RAW` (required for raw packet captures). BPF offloads need `CAP_BPF`, `CAP_NET_ADMIN`, and `CAP_IPC_LOCK` (as will the planned AF_XDP data path, #531).
 3. **Restrictive systemd Security Sandboxing:** A systemd service file configured with `ProtectDevices=yes` or `ProtectDevices=strict` isolates `/dev/` and prevents the process from opening `/dev/net/tun`.
-4. **`RLIMIT_MEMLOCK` Exhaustion:** The kernel enforces a ceiling on locked memory (`mlock`). AF_XDP zero-copy ring buffers and UMEM memory pools require pinned physical pages that fail when `LimitMEMLOCK` is default (often 64 KiB).
+4. **`RLIMIT_MEMLOCK` Exhaustion:** The kernel enforces a ceiling on locked memory (`mlock`). io_uring buffers (and, once #531 lands, AF_XDP UMEM pools) require pinned physical pages that fail when `LimitMEMLOCK` is default (often 64 KiB).
 
 #### Step-by-Step Remediation
 
@@ -629,19 +629,26 @@ e4b1029c...890123                      203.0.113.50:443       32ms     Establish
 
 ### Network & Driver Inspection (`ethtool` / `bpftool` / `ss`)
 
-#### AF_XDP & Driver Queue Telemetry
-When running high-performance AF_XDP zero-copy mode (`[driver] kind = "af_xdp"`), verify kernel queue counters and BPF attachment:
+#### AF_XDP (`driver=xdp`): Not Implemented Yet
+The AF_XDP data path is not implemented yet (#531). With `driver=xdp`, `xdp=true` or `--xdp`, `yipd` attaches no XDP program and carries tunnel traffic on the kernel UDP socket, like `driver=epoll`. At startup it says so:
+
+```text
+yipd: warning: AF_XDP (driver=xdp / xdp=true, xdp_mode=<mode>) ignored: the AF_XDP data path is not implemented (#531); copy-mode probe, xdp_mode not tested: <probe result>; no XDP program is attached and tunnel traffic uses the kernel UDP socket
+```
+
+The probe result says whether a copy-mode AF_XDP socket binds on queue 0 of the interface, or which step failed and the OS error. `xdp_ifname=` (or `YIP_XDP_IFNAME`) and `xdp_mode=` without `driver=xdp` are ignored too, whatever the shard count or transport, with one line such as `yipd: warning: xdp_ifname=<if>, xdp_mode=<mode> ignored: ...`.
+
+No XDP program should be attached to the underlay NIC:
 
 ```bash
-# Verify XDP BPF program attached to physical NIC
-ip link show dev eth0
+# Shows no "xdp", "xdpgeneric" or "prog/xdp" line while yipd runs
+ip -d link show dev eth0
+```
 
-# Inspect per-queue packet counters and dropped buffers
-ethtool -S eth0 | grep -E "rx_packets|tx_packets|xdp"
+If one is attached, it is left over from an older `yipd` (before #529) that was killed without detaching it, on a kernel where the program was attached over netlink rather than through a BPF link. It drops every tunnel datagram for the listen port. Remove it:
 
-# Dump attached BPF maps and UMEM registration state
-sudo bpftool map list
-sudo bpftool net list
+```bash
+sudo ip link set dev eth0 xdp off   # or: xdpgeneric off
 ```
 
 #### Socket & Port Binding Verification

@@ -1121,6 +1121,21 @@ impl Drop for AutoCloseFd {
     }
 }
 
+/// `socket(2)` reports failure with a negative descriptor; 0 is a valid fd.
+fn socket_failed(fd: RawFd) -> bool {
+    fd < 0
+}
+
+/// `setsockopt(2)` and `bind(2)` return 0 on success and -1 on failure.
+fn sockopt_failed(ret: libc::c_int) -> bool {
+    ret != 0
+}
+
+/// `if_nametoindex(3)` returns 0 when no interface has that name.
+fn no_such_interface(ifindex: u32) -> bool {
+    ifindex == 0
+}
+
 /// Parsed driver and emulation flags for AF_XDP mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct XskModeFlags {
@@ -1174,21 +1189,32 @@ impl XskSocket {
         umem: &UmemPool,
         mode: Option<&str>,
     ) -> io::Result<Self> {
+        Ok(Self::try_bind_with_mode(ifname, queue_id, umem, mode)
+            .unwrap_or_else(|_| Self::fallback()))
+    }
+
+    /// Like [`Self::bind_with_mode`], but returns the step that failed and its
+    /// OS error instead of a silent `FallbackRecvmmsg` socket, so a caller can
+    /// say why AF_XDP is not in use (#529).
+    pub fn try_bind_with_mode(
+        ifname: &str,
+        queue_id: u32,
+        umem: &UmemPool,
+        mode: Option<&str>,
+    ) -> io::Result<Self> {
+        // Each caller reads errno with `io::Error::last_os_error()` straight
+        // after the failing call, before anything that allocates (a
+        // `format!`) can overwrite it, and only then names the step.
+        fn step(what: &str, err: io::Error) -> io::Error {
+            io::Error::new(err.kind(), format!("{what}: {err}"))
+        }
+
         // SAFETY: Calling `socket(AF_XDP, SOCK_RAW, 0)` requests a raw AF_XDP socket from the kernel.
         // It requires no initialized pointers or preconditions.
         let fd = unsafe { libc::socket(libc::AF_XDP, libc::SOCK_RAW, 0) };
-        if fd < 0 {
+        if socket_failed(fd) {
             let err = io::Error::last_os_error();
-            match err.raw_os_error() {
-                Some(
-                    libc::EPERM
-                    | libc::EACCES
-                    | libc::EAFNOSUPPORT
-                    | libc::ENOPROTOOPT
-                    | libc::EPROTONOSUPPORT,
-                ) => return Ok(Self::fallback()),
-                _ => return Ok(Self::fallback()),
-            }
+            return Err(step("socket(AF_XDP)", err));
         }
 
         let sock_guard = AutoCloseFd(fd);
@@ -1215,8 +1241,9 @@ impl XskSocket {
                 std::mem::size_of::<libc::xdp_umem_reg>() as libc::socklen_t,
             )
         };
-        if ret_umem != 0 {
-            return Ok(Self::fallback());
+        if sockopt_failed(ret_umem) {
+            let err = io::Error::last_os_error();
+            return Err(step("setsockopt(XDP_UMEM_REG)", err));
         }
 
         let ring_size: u32 = UMEM_RING_SIZE;
@@ -1233,8 +1260,9 @@ impl XskSocket {
                 std::mem::size_of::<u32>() as libc::socklen_t,
             )
         };
-        if ret_fill != 0 {
-            return Ok(Self::fallback());
+        if sockopt_failed(ret_fill) {
+            let err = io::Error::last_os_error();
+            return Err(step("setsockopt(XDP_UMEM_FILL_RING)", err));
         }
 
         // 3. Configure Completion Ring
@@ -1249,8 +1277,9 @@ impl XskSocket {
                 std::mem::size_of::<u32>() as libc::socklen_t,
             )
         };
-        if ret_comp != 0 {
-            return Ok(Self::fallback());
+        if sockopt_failed(ret_comp) {
+            let err = io::Error::last_os_error();
+            return Err(step("setsockopt(XDP_UMEM_COMPLETION_RING)", err));
         }
 
         // 4. Configure RX Ring
@@ -1265,8 +1294,9 @@ impl XskSocket {
                 std::mem::size_of::<u32>() as libc::socklen_t,
             )
         };
-        if ret_rx != 0 {
-            return Ok(Self::fallback());
+        if sockopt_failed(ret_rx) {
+            let err = io::Error::last_os_error();
+            return Err(step("setsockopt(XDP_RX_RING)", err));
         }
 
         // 5. Configure TX Ring
@@ -1281,20 +1311,27 @@ impl XskSocket {
                 std::mem::size_of::<u32>() as libc::socklen_t,
             )
         };
-        if ret_tx != 0 {
-            return Ok(Self::fallback());
+        if sockopt_failed(ret_tx) {
+            let err = io::Error::last_os_error();
+            return Err(step("setsockopt(XDP_TX_RING)", err));
         }
 
         // 6. Resolve network interface index
         let c_ifname = match CString::new(ifname) {
             Ok(c) => c,
-            Err(_) => return Ok(Self::fallback()),
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("interface name {ifname:?} contains a NUL byte"),
+                ))
+            }
         };
 
         // SAFETY: `c_ifname` is a valid null-terminated C string.
         let ifindex = unsafe { libc::if_nametoindex(c_ifname.as_ptr()) };
-        if ifindex == 0 {
-            return Ok(Self::fallback());
+        if no_such_interface(ifindex) {
+            let err = io::Error::last_os_error();
+            return Err(step(&format!("interface {ifname:?}"), err));
         }
 
         let mode_flags = parse_xsk_mode_flags(mode);
@@ -1309,6 +1346,10 @@ impl XskSocket {
         sxdp.sxdp_ifindex = ifindex;
         sxdp.sxdp_queue_id = queue_id;
         sxdp.sxdp_shared_umem_fd = 0;
+
+        // The zero-copy bind's error, kept so a failed copy-mode fallback can
+        // report both.
+        let mut zero_copy_err: Option<io::Error> = None;
 
         // 7. Attempt bind with XDP_ZERO_COPY
         if try_zero_copy {
@@ -1336,6 +1377,7 @@ impl XskSocket {
                     filter: None,
                 });
             }
+            zero_copy_err = Some(io::Error::last_os_error());
         }
 
         // 8. Attempt bind with XDP_COPY if ZeroCopy failed or generic mode requested
@@ -1363,10 +1405,33 @@ impl XskSocket {
                     filter: None,
                 });
             }
+            let copy_err = io::Error::last_os_error();
+            let what = format!("bind(AF_XDP, {ifname} queue {queue_id}, copy)");
+            return Err(match zero_copy_err {
+                Some(zc) => io::Error::new(
+                    copy_err.kind(),
+                    format!("{what}: {copy_err} (zero-copy bind failed first: {zc})"),
+                ),
+                None => step(&what, copy_err),
+            });
         }
 
-        // All AF_XDP attempts failed; fallback to portable recvmmsg mode
-        Ok(Self::fallback())
+        // Only zero-copy was asked for, and it failed.
+        match zero_copy_err {
+            Some(zc) => Err(step(
+                &format!("bind(AF_XDP, {ifname} queue {queue_id}, zero-copy)"),
+                zc,
+            )),
+            // `parse_xsk_mode_flags` always selects at least one mode; if it
+            // ever selects none, say which flags it returned.
+            None => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "bind(AF_XDP, {ifname} queue {queue_id}): no bind mode selected for \
+                     xdp_mode {mode:?} (try_zero_copy={try_zero_copy}, try_copy={try_copy})"
+                ),
+            )),
+        }
     }
 
     /// Creates a fallback socket instance in `FallbackRecvmmsg` mode without an active AF_XDP socket.
@@ -1605,5 +1670,33 @@ impl Drop for XskSocket {
             }
             self.fd = -1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `try_bind_with_mode` only gets past `socket(AF_XDP)` as root, so these
+    // pin its return-code checks without privileges (#529).
+
+    #[test]
+    fn socket_fd_zero_is_a_valid_descriptor() {
+        assert!(socket_failed(-1));
+        assert!(!socket_failed(0));
+        assert!(!socket_failed(3));
+    }
+
+    #[test]
+    fn sockopt_succeeds_only_on_zero() {
+        assert!(!sockopt_failed(0));
+        assert!(sockopt_failed(-1));
+        assert!(sockopt_failed(1));
+    }
+
+    #[test]
+    fn ifindex_zero_means_no_such_interface() {
+        assert!(no_such_interface(0));
+        assert!(!no_such_interface(1));
     }
 }
