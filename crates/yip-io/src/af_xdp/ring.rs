@@ -179,7 +179,7 @@ impl<T: Copy> RingPtrs<T> {
         // `size`-entry array (`new`'s contract). The slot is ours until we
         // release-store the producer index past it, so the other side is not
         // reading it.
-        unsafe { self.descs.add(s).write(v) }
+        unsafe { self.descs.wrapping_add(s).write(v) }
     }
 
     /// Read slot `idx`.
@@ -193,7 +193,7 @@ impl<T: Copy> RingPtrs<T> {
         // SAFETY: `s < size` (masked), in bounds per `new`'s contract; the
         // slot was published by the producer's release store, which our
         // acquire load of the producer index synchronises with.
-        unsafe { self.descs.add(s).read() }
+        unsafe { self.descs.wrapping_add(s).read() }
     }
 }
 
@@ -365,7 +365,7 @@ pub(crate) mod tests {
                 .map(|i| {
                     let s = slot(cons.wrapping_add(i), self.size - 1);
                     // SAFETY: masked slot index, in bounds of `descs`.
-                    unsafe { self.descs_ptr.add(s).read() }
+                    unsafe { self.descs_ptr.wrapping_add(s).read() }
                 })
                 .collect();
             self.idx[1].store(cons.wrapping_add(n), Ordering::Release);
@@ -380,7 +380,7 @@ pub(crate) mod tests {
             for (i, it) in items.iter().take(n as usize).enumerate() {
                 let s = slot(prod.wrapping_add(i as u32), self.size - 1);
                 // SAFETY: masked slot index, in bounds of `descs`.
-                unsafe { self.descs_ptr.add(s).write(*it) }
+                unsafe { self.descs_ptr.wrapping_add(s).write(*it) }
             }
             self.idx[0].store(prod.wrapping_add(n), Ordering::Release);
             n as usize
@@ -562,7 +562,7 @@ pub(crate) mod tests {
     fn raw_slots<T: Copy>(fake: &FakeRing<T>) -> Vec<T> {
         (0..fake.size as usize)
             // SAFETY: in bounds of `descs`; no ring is writing concurrently.
-            .map(|s| unsafe { fake.descs_ptr.add(s).read() })
+            .map(|s| unsafe { fake.descs_ptr.wrapping_add(s).read() })
             .collect()
     }
 

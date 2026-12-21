@@ -540,13 +540,13 @@ impl MmsgBatchArena {
         // SAFETY: `MmsgBatchArena` consists of plain-old-data structs for which
         // zeroed memory is valid. Allocating via `alloc_zeroed` guarantees zeroed
         // memory without creating a large stack temporary.
-        unsafe {
-            let ptr = std::alloc::alloc_zeroed(layout).cast::<Self>();
-            if ptr.is_null() {
-                std::alloc::handle_alloc_error(layout);
-            }
-            Box::from_raw(ptr)
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<Self>();
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
         }
+        // SAFETY: `ptr` is a non-null, zeroed (valid, see above) allocation made with
+        // `Layout::new::<Self>()` by the global allocator, so `Box` may own it.
+        unsafe { Box::from_raw(ptr) }
     }
 }
 
@@ -936,20 +936,26 @@ fn send_gso_payload(
     }
     msg.msg_controllen = cmsg_space as crate::CmsgLen;
 
-    // SAFETY: `msg` points to valid in-frame iovec/control storage; we write
-    // exactly one SOL_UDP/UDP_SEGMENT cmsg (a u16 segment size) into `control`.
-    unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-        if cmsg.is_null() {
-            return Err(io::Error::other("missing first cmsg header"));
-        }
-        (*cmsg).cmsg_level = libc::SOL_UDP;
-        (*cmsg).cmsg_type = libc::UDP_SEGMENT;
-        (*cmsg).cmsg_len = usize::try_from(libc::CMSG_LEN(GSO_CONTROL_PAYLOAD_LEN))
-            .expect("cmsg len fits usize") as crate::CmsgLen;
-        let seg_ptr = libc::CMSG_DATA(cmsg).cast::<u16>();
-        *seg_ptr = segment_size;
+    // We write exactly one SOL_UDP/UDP_SEGMENT cmsg (a u16 segment size) into `control`.
+    // SAFETY: `msg.msg_control`/`msg_controllen` describe `control`, so CMSG_FIRSTHDR
+    // returns null or a header pointer inside it.
+    let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
+    if cmsg.is_null() {
+        return Err(io::Error::other("missing first cmsg header"));
     }
+    // SAFETY: CMSG_LEN is a pure size computation.
+    let cmsg_len = unsafe { libc::CMSG_LEN(GSO_CONTROL_PAYLOAD_LEN) };
+    // SAFETY: `cmsg` is non-null, aligned and inside `control` (CMSG_FIRSTHDR), and nothing
+    // else references that header while `hdr` is live.
+    let hdr = unsafe { &mut *cmsg };
+    hdr.cmsg_level = libc::SOL_UDP;
+    hdr.cmsg_type = libc::UDP_SEGMENT;
+    hdr.cmsg_len = usize::try_from(cmsg_len).expect("cmsg len fits usize") as crate::CmsgLen;
+    // SAFETY: `cmsg` is a valid header inside `control`; CMSG_DATA only offsets it.
+    let seg_ptr = unsafe { libc::CMSG_DATA(cmsg) }.cast::<u16>();
+    // SAFETY: `control` holds CMSG_SPACE(GSO_CONTROL_PAYLOAD_LEN) bytes (checked above), so
+    // the u16 payload at `seg_ptr` is in bounds, and CMSG_DATA is aligned for it.
+    unsafe { *seg_ptr = segment_size };
 
     // SAFETY: `msg` is fully initialised; its iov/name/control point into this
     // frame's storage, valid until sendmsg returns. MSG_NOSIGNAL suppresses SIGPIPE.
@@ -1025,20 +1031,26 @@ fn send_gso_indexed(
     }
     msg.msg_controllen = cmsg_space as crate::CmsgLen;
 
-    // SAFETY: `msg` points to valid in-frame control storage; we write
-    // exactly one SOL_UDP/UDP_SEGMENT cmsg (a u16 segment size) into `control`.
-    unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-        if cmsg.is_null() {
-            return Err(io::Error::other("missing first cmsg header"));
-        }
-        (*cmsg).cmsg_level = libc::SOL_UDP;
-        (*cmsg).cmsg_type = libc::UDP_SEGMENT;
-        (*cmsg).cmsg_len = usize::try_from(libc::CMSG_LEN(GSO_CONTROL_PAYLOAD_LEN))
-            .expect("cmsg len fits usize") as crate::CmsgLen;
-        let seg_ptr = libc::CMSG_DATA(cmsg).cast::<u16>();
-        *seg_ptr = segment_size;
+    // We write exactly one SOL_UDP/UDP_SEGMENT cmsg (a u16 segment size) into `control`.
+    // SAFETY: `msg.msg_control`/`msg_controllen` describe `control`, so CMSG_FIRSTHDR
+    // returns null or a header pointer inside it.
+    let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
+    if cmsg.is_null() {
+        return Err(io::Error::other("missing first cmsg header"));
     }
+    // SAFETY: CMSG_LEN is a pure size computation.
+    let cmsg_len = unsafe { libc::CMSG_LEN(GSO_CONTROL_PAYLOAD_LEN) };
+    // SAFETY: `cmsg` is non-null, aligned and inside `control` (CMSG_FIRSTHDR), and nothing
+    // else references that header while `hdr` is live.
+    let hdr = unsafe { &mut *cmsg };
+    hdr.cmsg_level = libc::SOL_UDP;
+    hdr.cmsg_type = libc::UDP_SEGMENT;
+    hdr.cmsg_len = usize::try_from(cmsg_len).expect("cmsg len fits usize") as crate::CmsgLen;
+    // SAFETY: `cmsg` is a valid header inside `control`; CMSG_DATA only offsets it.
+    let seg_ptr = unsafe { libc::CMSG_DATA(cmsg) }.cast::<u16>();
+    // SAFETY: `control` holds CMSG_SPACE(GSO_CONTROL_PAYLOAD_LEN) bytes (checked above), so
+    // the u16 payload at `seg_ptr` is in bounds, and CMSG_DATA is aligned for it.
+    unsafe { *seg_ptr = segment_size };
 
     // SAFETY: `msg` is fully initialised; its iov points to `iovecs` which borrows from `tx`,
     // valid until sendmsg returns. MSG_NOSIGNAL suppresses SIGPIPE on closed peer.
@@ -2407,10 +2419,9 @@ mod tests {
         assert_eq!(rc, 0, "pipe creation succeeds");
         let (rd, wr) = (fds[0], fds[1]);
         // SAFETY: `rd` is a valid open file descriptor returned by `libc::pipe`.
-        unsafe {
-            let flags = libc::fcntl(rd, libc::F_GETFL);
-            libc::fcntl(rd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
+        let flags = unsafe { libc::fcntl(rd, libc::F_GETFL) };
+        // SAFETY: `rd` is still open; F_SETFL only changes its status flags.
+        unsafe { libc::fcntl(rd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
 
         // 1. send_to_tun with empty slice writes nothing
         send_to_tun(wr, &[]);
@@ -2443,10 +2454,9 @@ mod tests {
         assert_eq!(&buf[..direct.len()], direct);
 
         // SAFETY: `rd` and `wr` are valid open file descriptors.
-        unsafe {
-            libc::close(rd);
-            libc::close(wr);
-        }
+        unsafe { libc::close(rd) };
+        // SAFETY: `wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(wr) };
     }
 
     #[test]
@@ -2558,11 +2568,11 @@ mod tests {
             };
             let _ = run_poll(udp_fd, tun_rd, false, false, &mut d);
             // SAFETY: all three are open and owned here
-            unsafe {
-                libc::close(udp_fd);
-                libc::close(tun_rd);
-                libc::close(tun_wr);
-            }
+            unsafe { libc::close(udp_fd) };
+            // SAFETY: `tun_rd` is likewise open, owned here, and closed only once.
+            unsafe { libc::close(tun_rd) };
+            // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+            unsafe { libc::close(tun_wr) };
         }
 
         // 2. Ready xsk_fd dispatches on_xsk and flushes tx
@@ -2599,13 +2609,15 @@ mod tests {
             assert!(d.on_xsk_called, "on_xsk must have been called");
 
             // SAFETY: all five are open and owned here
-            unsafe {
-                libc::close(udp_fd);
-                libc::close(tun_rd);
-                libc::close(tun_wr);
-                libc::close(xsk_rd);
-                libc::close(xsk_wr);
-            }
+            unsafe { libc::close(udp_fd) };
+            // SAFETY: `tun_rd` is likewise open, owned here, and closed only once.
+            unsafe { libc::close(tun_rd) };
+            // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+            unsafe { libc::close(tun_wr) };
+            // SAFETY: `xsk_rd` is likewise open, owned here, and closed only once.
+            unsafe { libc::close(xsk_rd) };
+            // SAFETY: `xsk_wr` is likewise open, owned here, and closed only once.
+            unsafe { libc::close(xsk_wr) };
         }
     }
 

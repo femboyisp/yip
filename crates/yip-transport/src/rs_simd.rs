@@ -176,27 +176,27 @@ pub unsafe fn mul_add_ssse3(coeff: u8, src: &[u8], dst: &mut [u8]) {
 
     for i in 0..chunks {
         let offset = i * 16;
+        let src_ptr = src.as_ptr().wrapping_add(offset).cast::<__m128i>();
+        let dst_ptr = dst.as_mut_ptr().wrapping_add(offset).cast::<__m128i>();
+
         // SAFETY: offset + 16 <= len, and src and dst have verified length `len`. Pointers are valid
         // for 16-byte unaligned load and store operations without overlap (by Rust borrow rules).
-        unsafe {
-            let src_ptr = src.as_ptr().add(offset).cast::<__m128i>();
-            let dst_ptr = dst.as_mut_ptr().add(offset).cast::<__m128i>();
+        let data = unsafe { _mm_loadu_si128(src_ptr) };
+        // SAFETY: as for `data`, for `dst_ptr` in bounds of `dst`.
+        let prev_dst = unsafe { _mm_loadu_si128(dst_ptr) };
 
-            let data = _mm_loadu_si128(src_ptr);
-            let prev_dst = _mm_loadu_si128(dst_ptr);
+        let v_lo = _mm_and_si128(data, mask_lo);
+        let shifted = _mm_srli_epi16(data, 4);
+        let v_hi = _mm_and_si128(shifted, mask_lo);
 
-            let v_lo = _mm_and_si128(data, mask_lo);
-            let shifted = _mm_srli_epi16(data, 4);
-            let v_hi = _mm_and_si128(shifted, mask_lo);
+        let p_lo = _mm_shuffle_epi8(v_tbl_lo, v_lo);
+        let p_hi = _mm_shuffle_epi8(v_tbl_hi, v_hi);
 
-            let p_lo = _mm_shuffle_epi8(v_tbl_lo, v_lo);
-            let p_hi = _mm_shuffle_epi8(v_tbl_hi, v_hi);
+        let prod = _mm_xor_si128(p_lo, p_hi);
+        let acc = _mm_xor_si128(prev_dst, prod);
 
-            let prod = _mm_xor_si128(p_lo, p_hi);
-            let acc = _mm_xor_si128(prev_dst, prod);
-
-            _mm_storeu_si128(dst_ptr, acc);
-        }
+        // SAFETY: `dst_ptr` is in bounds of `dst` (see above), which we borrow mutably.
+        unsafe { _mm_storeu_si128(dst_ptr, acc) };
     }
 
     let remainder = chunks * 16;
@@ -243,27 +243,27 @@ pub unsafe fn mul_add_avx2(coeff: u8, src: &[u8], dst: &mut [u8]) {
 
     for i in 0..chunks {
         let offset = i * 32;
+        let src_ptr = src.as_ptr().wrapping_add(offset).cast::<__m256i>();
+        let dst_ptr = dst.as_mut_ptr().wrapping_add(offset).cast::<__m256i>();
+
         // SAFETY: offset + 32 <= len, and src and dst have verified length `len`. Pointers are valid
         // for 32-byte unaligned load and store operations without overlap (by Rust borrow rules).
-        unsafe {
-            let src_ptr = src.as_ptr().add(offset).cast::<__m256i>();
-            let dst_ptr = dst.as_mut_ptr().add(offset).cast::<__m256i>();
+        let data = unsafe { _mm256_loadu_si256(src_ptr) };
+        // SAFETY: as for `data`, for `dst_ptr` in bounds of `dst`.
+        let prev_dst = unsafe { _mm256_loadu_si256(dst_ptr) };
 
-            let data = _mm256_loadu_si256(src_ptr);
-            let prev_dst = _mm256_loadu_si256(dst_ptr);
+        let v_lo = _mm256_and_si256(data, mask_lo);
+        let shifted = _mm256_srli_epi16(data, 4);
+        let v_hi = _mm256_and_si256(shifted, mask_lo);
 
-            let v_lo = _mm256_and_si256(data, mask_lo);
-            let shifted = _mm256_srli_epi16(data, 4);
-            let v_hi = _mm256_and_si256(shifted, mask_lo);
+        let p_lo = _mm256_shuffle_epi8(v_tbl_lo, v_lo);
+        let p_hi = _mm256_shuffle_epi8(v_tbl_hi, v_hi);
 
-            let p_lo = _mm256_shuffle_epi8(v_tbl_lo, v_lo);
-            let p_hi = _mm256_shuffle_epi8(v_tbl_hi, v_hi);
+        let prod = _mm256_xor_si256(p_lo, p_hi);
+        let acc = _mm256_xor_si256(prev_dst, prod);
 
-            let prod = _mm256_xor_si256(p_lo, p_hi);
-            let acc = _mm256_xor_si256(prev_dst, prod);
-
-            _mm256_storeu_si256(dst_ptr, acc);
-        }
+        // SAFETY: `dst_ptr` is in bounds of `dst` (see above), which we borrow mutably.
+        unsafe { _mm256_storeu_si256(dst_ptr, acc) };
     }
 
     let remainder = chunks * 32;
@@ -314,27 +314,27 @@ pub unsafe fn mul_add_avx512(coeff: u8, src: &[u8], dst: &mut [u8]) {
 
     for i in 0..chunks {
         let offset = i * 64;
+        let src_ptr = src.as_ptr().wrapping_add(offset).cast::<__m512i>();
+        let dst_ptr = dst.as_mut_ptr().wrapping_add(offset).cast::<__m512i>();
+
         // SAFETY: offset + 64 <= len, and src and dst have verified length `len`. Pointers are valid
         // for 64-byte unaligned load and store operations without overlap (by Rust borrow rules).
-        unsafe {
-            let src_ptr = src.as_ptr().add(offset).cast::<__m512i>();
-            let dst_ptr = dst.as_mut_ptr().add(offset).cast::<__m512i>();
+        let data = unsafe { _mm512_loadu_si512(src_ptr) };
+        // SAFETY: as for `data`, for `dst_ptr` in bounds of `dst`.
+        let prev_dst = unsafe { _mm512_loadu_si512(dst_ptr) };
 
-            let data = _mm512_loadu_si512(src_ptr);
-            let prev_dst = _mm512_loadu_si512(dst_ptr);
+        let v_lo = _mm512_and_si512(data, mask_lo);
+        let shifted = _mm512_srli_epi16(data, 4);
+        let v_hi = _mm512_and_si512(shifted, mask_lo);
 
-            let v_lo = _mm512_and_si512(data, mask_lo);
-            let shifted = _mm512_srli_epi16(data, 4);
-            let v_hi = _mm512_and_si512(shifted, mask_lo);
+        let p_lo = _mm512_shuffle_epi8(v_tbl_lo, v_lo);
+        let p_hi = _mm512_shuffle_epi8(v_tbl_hi, v_hi);
 
-            let p_lo = _mm512_shuffle_epi8(v_tbl_lo, v_lo);
-            let p_hi = _mm512_shuffle_epi8(v_tbl_hi, v_hi);
+        let prod = _mm512_xor_si512(p_lo, p_hi);
+        let acc = _mm512_xor_si512(prev_dst, prod);
 
-            let prod = _mm512_xor_si512(p_lo, p_hi);
-            let acc = _mm512_xor_si512(prev_dst, prod);
-
-            _mm512_storeu_si512(dst_ptr, acc);
-        }
+        // SAFETY: `dst_ptr` is in bounds of `dst` (see above), which we borrow mutably.
+        unsafe { _mm512_storeu_si512(dst_ptr, acc) };
     }
 
     let remainder = chunks * 64;
@@ -363,19 +363,19 @@ unsafe fn mul_add_gfni_512(mat: u64, coeff: u8, src: &[u8], dst: &mut [u8]) {
 
     for i in 0..chunks {
         let offset = i * 64;
+        let src_ptr = src.as_ptr().wrapping_add(offset).cast::<__m512i>();
+        let dst_ptr = dst.as_mut_ptr().wrapping_add(offset).cast::<__m512i>();
+
         // SAFETY: offset + 64 <= len, src and dst have verified length len, unaligned 64-byte pointers valid.
-        unsafe {
-            let src_ptr = src.as_ptr().add(offset).cast::<__m512i>();
-            let dst_ptr = dst.as_mut_ptr().add(offset).cast::<__m512i>();
+        let data = unsafe { _mm512_loadu_si512(src_ptr) };
+        // SAFETY: as for `data`, for `dst_ptr` in bounds of `dst`.
+        let prev_dst = unsafe { _mm512_loadu_si512(dst_ptr) };
 
-            let data = _mm512_loadu_si512(src_ptr);
-            let prev_dst = _mm512_loadu_si512(dst_ptr);
+        let prod = _mm512_gf2p8affine_epi64_epi8::<0>(data, v_mat);
+        let acc = _mm512_xor_si512(prev_dst, prod);
 
-            let prod = _mm512_gf2p8affine_epi64_epi8::<0>(data, v_mat);
-            let acc = _mm512_xor_si512(prev_dst, prod);
-
-            _mm512_storeu_si512(dst_ptr, acc);
-        }
+        // SAFETY: `dst_ptr` is in bounds of `dst` (see above), which we borrow mutably.
+        unsafe { _mm512_storeu_si512(dst_ptr, acc) };
     }
 
     let remainder = chunks * 64;
@@ -393,19 +393,19 @@ unsafe fn mul_add_gfni_256(mat: u64, coeff: u8, src: &[u8], dst: &mut [u8]) {
 
     for i in 0..chunks {
         let offset = i * 32;
+        let src_ptr = src.as_ptr().wrapping_add(offset).cast::<__m256i>();
+        let dst_ptr = dst.as_mut_ptr().wrapping_add(offset).cast::<__m256i>();
+
         // SAFETY: offset + 32 <= len, src and dst have verified length len, unaligned 32-byte pointers valid.
-        unsafe {
-            let src_ptr = src.as_ptr().add(offset).cast::<__m256i>();
-            let dst_ptr = dst.as_mut_ptr().add(offset).cast::<__m256i>();
+        let data = unsafe { _mm256_loadu_si256(src_ptr) };
+        // SAFETY: as for `data`, for `dst_ptr` in bounds of `dst`.
+        let prev_dst = unsafe { _mm256_loadu_si256(dst_ptr) };
 
-            let data = _mm256_loadu_si256(src_ptr);
-            let prev_dst = _mm256_loadu_si256(dst_ptr);
+        let prod = _mm256_gf2p8affine_epi64_epi8::<0>(data, v_mat);
+        let acc = _mm256_xor_si256(prev_dst, prod);
 
-            let prod = _mm256_gf2p8affine_epi64_epi8::<0>(data, v_mat);
-            let acc = _mm256_xor_si256(prev_dst, prod);
-
-            _mm256_storeu_si256(dst_ptr, acc);
-        }
+        // SAFETY: `dst_ptr` is in bounds of `dst` (see above), which we borrow mutably.
+        unsafe { _mm256_storeu_si256(dst_ptr, acc) };
     }
 
     let remainder = chunks * 32;
@@ -423,19 +423,19 @@ unsafe fn mul_add_gfni_128(mat: u64, coeff: u8, src: &[u8], dst: &mut [u8]) {
 
     for i in 0..chunks {
         let offset = i * 16;
+        let src_ptr = src.as_ptr().wrapping_add(offset).cast::<__m128i>();
+        let dst_ptr = dst.as_mut_ptr().wrapping_add(offset).cast::<__m128i>();
+
         // SAFETY: offset + 16 <= len, src and dst have verified length len, unaligned 16-byte pointers valid.
-        unsafe {
-            let src_ptr = src.as_ptr().add(offset).cast::<__m128i>();
-            let dst_ptr = dst.as_mut_ptr().add(offset).cast::<__m128i>();
+        let data = unsafe { _mm_loadu_si128(src_ptr) };
+        // SAFETY: as for `data`, for `dst_ptr` in bounds of `dst`.
+        let prev_dst = unsafe { _mm_loadu_si128(dst_ptr) };
 
-            let data = _mm_loadu_si128(src_ptr);
-            let prev_dst = _mm_loadu_si128(dst_ptr);
+        let prod = _mm_gf2p8affine_epi64_epi8::<0>(data, v_mat);
+        let acc = _mm_xor_si128(prev_dst, prod);
 
-            let prod = _mm_gf2p8affine_epi64_epi8::<0>(data, v_mat);
-            let acc = _mm_xor_si128(prev_dst, prod);
-
-            _mm_storeu_si128(dst_ptr, acc);
-        }
+        // SAFETY: `dst_ptr` is in bounds of `dst` (see above), which we borrow mutably.
+        unsafe { _mm_storeu_si128(dst_ptr, acc) };
     }
 
     let remainder = chunks * 16;
@@ -509,27 +509,26 @@ pub unsafe fn mul_add_neon(coeff: u8, src: &[u8], dst: &mut [u8]) {
 
     for i in 0..chunks {
         let offset = i * 16;
+        let src_ptr = src.as_ptr().wrapping_add(offset);
+        let dst_ptr = dst.as_mut_ptr().wrapping_add(offset);
+
         // SAFETY: offset + 16 <= len, and src and dst have verified length `len`. Pointers are valid
         // for 16-byte unaligned load and store operations without overlap (by Rust borrow rules).
-        unsafe {
-            let src_ptr = src.as_ptr().add(offset);
-            let dst_ptr = dst.as_mut_ptr().add(offset);
+        let data = unsafe { vld1q_u8(src_ptr) };
+        // SAFETY: as for `data`, for `dst_ptr` in bounds of `dst`.
+        let prev_dst = unsafe { vld1q_u8(dst_ptr) };
 
-            let data = vld1q_u8(src_ptr);
-            let prev_dst = vld1q_u8(dst_ptr);
+        let v_lo = vandq_u8(data, mask_lo);
+        let shifted = vshrq_n_u8(data, 4);
+        let v_hi = vandq_u8(shifted, mask_lo);
 
-            let v_lo = vandq_u8(data, mask_lo);
-            let shifted = vshrq_n_u8(data, 4);
-            let v_hi = vandq_u8(shifted, mask_lo);
+        let p_lo = vqtbl1q_u8(t_lo, v_lo);
+        let p_hi = vqtbl1q_u8(t_hi, v_hi);
 
-            let p_lo = vqtbl1q_u8(t_lo, v_lo);
-            let p_hi = vqtbl1q_u8(t_hi, v_hi);
+        let prod = veorq_u8(p_lo, p_hi);
+        let acc = veorq_u8(prev_dst, prod);
 
-            let prod = veorq_u8(p_lo, p_hi);
-            let acc = veorq_u8(prev_dst, prod);
-
-            vst1q_u8(dst_ptr, acc);
-        }
+        vst1q_u8(dst_ptr, acc);
     }
 
     let remainder = chunks * 16;
@@ -576,27 +575,27 @@ pub unsafe fn mul_add_wasm128(coeff: u8, src: &[u8], dst: &mut [u8]) {
 
     for i in 0..chunks {
         let offset = i * 16;
+        let src_ptr = src.as_ptr().wrapping_add(offset).cast::<v128>();
+        let dst_ptr = dst.as_mut_ptr().wrapping_add(offset).cast::<v128>();
+
         // SAFETY: offset + 16 <= len, and src and dst have verified length `len`. Pointers are valid
         // for 16-byte unaligned load and store operations without overlap (by Rust borrow rules).
-        unsafe {
-            let src_ptr = src.as_ptr().add(offset).cast::<v128>();
-            let dst_ptr = dst.as_mut_ptr().add(offset).cast::<v128>();
+        let data = unsafe { v128_load(src_ptr) };
+        // SAFETY: as for `data`, for `dst_ptr` in bounds of `dst`.
+        let prev_dst = unsafe { v128_load(dst_ptr) };
 
-            let data = v128_load(src_ptr);
-            let prev_dst = v128_load(dst_ptr);
+        let v_lo = v128_and(data, mask_lo);
+        let shifted = u8x16_shr(data, 4);
+        let v_hi = v128_and(shifted, mask_lo);
 
-            let v_lo = v128_and(data, mask_lo);
-            let shifted = u8x16_shr(data, 4);
-            let v_hi = v128_and(shifted, mask_lo);
+        let p_lo = i8x16_swizzle(t_lo, v_lo);
+        let p_hi = i8x16_swizzle(t_hi, v_hi);
 
-            let p_lo = i8x16_swizzle(t_lo, v_lo);
-            let p_hi = i8x16_swizzle(t_hi, v_hi);
+        let prod = v128_xor(p_lo, p_hi);
+        let acc = v128_xor(prev_dst, prod);
 
-            let prod = v128_xor(p_lo, p_hi);
-            let acc = v128_xor(prev_dst, prod);
-
-            v128_store(dst_ptr, acc);
-        }
+        // SAFETY: `dst_ptr` is in bounds of `dst` (see above), which we borrow mutably.
+        unsafe { v128_store(dst_ptr, acc) };
     }
 
     let remainder = chunks * 16;

@@ -67,10 +67,10 @@ impl<T, const CAP: usize> RingBuffer<T, CAP> {
         {
             // SAFETY: Caller guarantees that slot `idx` contains an initialized element
             // published by the producer, and exclusive to this consumer.
-            unsafe {
-                let slot = self.slots[idx].get();
-                (*slot).assume_init_read()
-            }
+            let slot = unsafe { &*self.slots[idx].get() };
+            // SAFETY: as above, the slot holds an initialized element that only this
+            // consumer reads, once.
+            unsafe { slot.assume_init_read() }
         }
     }
 
@@ -88,8 +88,7 @@ impl<T, const CAP: usize> RingBuffer<T, CAP> {
         // SAFETY: Caller has exclusive &mut self access during Drop and guarantees
         // slot `idx` contains an initialized element that has not been read.
         unsafe {
-            let slot = self.slots[idx].get();
-            (*slot).assume_init_drop();
+            self.slots[idx].get_mut().assume_init_drop();
         }
     }
 }
