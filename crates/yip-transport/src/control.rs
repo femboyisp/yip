@@ -43,6 +43,24 @@ const PROBE_INTERVAL: u32 = 128;
 /// lost that probing as often would leak more loss than protection lets through.
 const PROBE_INTERVAL_HIGH_LOSS: u32 = 1_024;
 
+/// While protecting proactively, an object goes out bare at least this often
+/// whatever the packet rate (#522). At a few hundred packets a second, one in
+/// [`PROBE_INTERVAL_HIGH_LOSS`] is a probe every few seconds: the estimate,
+/// and the copies it switches on, then outlive the loss by minutes.
+const PROBE_MAX_GAP_MS: u64 = 20;
+
+/// Half-life of the raw loss history in time (#522). Without it the estimate
+/// forgets only as bare packets displace it, and bare packets are scarce while
+/// copies are on. Scaling the history down keeps the estimate and lets newer
+/// probes move it sooner.
+const RAW_LOSS_HALF_LIFE_MS: u64 = 1_000;
+
+/// Packets of history the time decay keeps at least, so a single probe cannot
+/// swing the estimate far. Telling 0.25% loss from none takes a few hundred
+/// probes whatever this is; with it, copies stop about 10-15 s after the loss
+/// does, against a minute or more before.
+const RAW_LOSS_MIN_WEIGHT: f64 = 50.0;
+
 /// Tracks and adjusts the proactive repair ratio for one flow class.
 #[derive(Debug, Clone)]
 pub struct AdaptiveController {
@@ -58,6 +76,10 @@ pub struct AdaptiveController {
     raw_loss: (f64, f64),
     /// Objects since the last bare probe.
     since_probe: u32,
+    /// When the last bare probe went out.
+    last_probe_ms: u64,
+    /// When the raw loss history was last decayed.
+    raw_loss_decayed_ms: u64,
     /// Fractional repair symbols earned but not yet emitted (ARQ classes).
     parity_credit: f64,
     /// Paces duplicates of small objects.
@@ -123,6 +145,8 @@ impl AdaptiveController {
             arq: params.arq,
             raw_loss: RAW_LOSS_PRIOR,
             since_probe: 0,
+            last_probe_ms: 0,
+            raw_loss_decayed_ms: 0,
             parity_credit: 0.0,
             duplicates: TokenBucket::new(if params.arq {
                 MAX_PROACTIVE_PER_SEC
@@ -293,6 +317,23 @@ impl AdaptiveController {
         self.raw_loss.0 / self.raw_loss.1
     }
 
+    /// Halve the weight of the raw loss history every
+    /// [`RAW_LOSS_HALF_LIFE_MS`], down to [`RAW_LOSS_MIN_WEIGHT`] packets. The
+    /// estimate itself is unchanged; newer evidence counts for more.
+    fn decay_raw_loss(&mut self, now_ms: u64) {
+        let elapsed = now_ms.saturating_sub(self.raw_loss_decayed_ms);
+        if elapsed < RAW_LOSS_HALF_LIFE_MS / 8 {
+            return;
+        }
+        self.raw_loss_decayed_ms = now_ms;
+        let halvings = u32::try_from(elapsed.min(64 * RAW_LOSS_HALF_LIFE_MS)).unwrap_or(u32::MAX);
+        let factor = 0.5f64.powf(f64::from(halvings) / RAW_LOSS_HALF_LIFE_MS as f64);
+        let weight = (self.raw_loss.1 * factor).max(RAW_LOSS_MIN_WEIGHT.min(self.raw_loss.1));
+        let scale = weight / self.raw_loss.1;
+        self.raw_loss.0 *= scale;
+        self.raw_loss.1 = weight;
+    }
+
     /// How many repair symbols to emit for an object with `source_symbols` source symbols.
     ///
     /// Returns `0` when `ratio` has decayed to zero (clean link) or when a singleton
@@ -342,6 +383,7 @@ impl AdaptiveController {
             return 0;
         }
         if self.arq {
+            self.decay_raw_loss(now_ms);
             // Where a repair is too slow, heavy loss is protected however loaded
             // the path looks: a CUBIC stream there would not leave slow start.
             let forced = self.too_long_to_repair && self.raw_loss() >= PROACTIVE_DOUBLE_LOSS;
@@ -352,15 +394,24 @@ impl AdaptiveController {
                     (1, PROBE_INTERVAL)
                 };
                 self.since_probe += 1;
-                if self.since_probe >= probe_interval {
+                if self.since_probe >= probe_interval
+                    || now_ms.saturating_sub(self.last_probe_ms) >= PROBE_MAX_GAP_MS
+                {
                     self.since_probe = 0;
+                    self.last_probe_ms = now_ms;
                     return 0;
                 }
                 if forced || self.duplicates.take(want, now_ms) {
                     return want.max(self.repair_count(source_symbols));
                 }
             }
-            if self.ratio <= f32::EPSILON {
+            // A one-symbol object's only repair is a copy of it. Copying a
+            // fraction f of packets spares f * loss of them a retransmission,
+            // at f of the wire: 1/loss copies per loss avoided (20 at 5%,
+            // 100 at 1%), where a retransmission costs one (#522). Unless an
+            // operator set a floor, they wait for ARQ.
+            if self.ratio <= f32::EPSILON || (source_symbols == 1 && self.min_ratio <= f32::EPSILON)
+            {
                 self.parity_credit = 0.0;
                 return 0;
             }
@@ -425,10 +476,10 @@ mod tests {
     fn arq_parity_is_proportional_for_small_objects() {
         let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
         for (ratio, k, want) in [
-            (0.05, 1, 50),
             (0.05, 2, 100),
-            (0.10, 1, 100),
-            (0.30, 1, 300),
+            (0.05, 3, 150),
+            (0.10, 2, 200),
+            (0.30, 2, 600),
         ] {
             c.set_ratio(ratio);
             let got = emitted(&mut c, k, 1000);
@@ -442,21 +493,21 @@ mod tests {
     #[test]
     fn arq_parity_is_spread_evenly_not_bunched() {
         let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
-        c.set_ratio(0.20);
-        let seq: Vec<u32> = (0..10).map(|_| c.next_repair_count(1, 0)).collect();
+        c.set_ratio(0.10);
+        let seq: Vec<u32> = (0..10).map(|_| c.next_repair_count(2, 0)).collect();
         assert_eq!(seq, [0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
     }
 
     #[test]
     fn arq_parity_credit_is_dropped_once_the_link_is_clean() {
         let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
-        c.set_ratio(0.9);
-        assert_eq!(c.next_repair_count(1, 0), 0);
+        c.set_ratio(0.4);
+        assert_eq!(c.next_repair_count(2, 0), 0);
         c.set_ratio(0.0);
-        assert_eq!(c.next_repair_count(1, 0), 0);
+        assert_eq!(c.next_repair_count(2, 0), 0);
         c.set_ratio(0.1);
         assert_eq!(
-            c.next_repair_count(1, 0),
+            c.next_repair_count(2, 0),
             0,
             "credit must not survive a clean spell"
         );
@@ -473,10 +524,10 @@ mod tests {
             c.observe_loss(if lost == 1 { 0.25 } else { 0.0 });
             c.observe_unprotected(lost, 4); // 1% on average
             if i >= 200 {
-                sent += emitted(&mut c, 1, 100);
+                sent += emitted(&mut c, 2, 100);
             }
         }
-        let pct = f64::from(sent) / (1_800.0 * 100.0) * 100.0;
+        let pct = f64::from(sent) / (1_800.0 * 100.0 * 2.0) * 100.0;
         assert!(pct < 2.0, "1% loss must not cost {pct:.1}% parity");
     }
 
@@ -941,5 +992,113 @@ mod tests {
         assert_eq!(c.min_ratio(), 1.0);
         c.set_min_ratio(-1.0);
         assert_eq!(c.min_ratio(), 0.0);
+    }
+
+    /// #522: a one-symbol object's repair is a copy, worth sending only to
+    /// protect every object (proactive) or when an operator asks for parity.
+    #[test]
+    fn one_symbol_objects_get_no_proportional_parity_without_a_floor() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        for _ in 0..10 {
+            c.observe_loss(0.10);
+        }
+        c.observe_unprotected(100, 1_000);
+        assert!(c.ratio() >= 0.30);
+        assert_eq!(emitted(&mut c, 1, 1_000), 0, "copies of one packet in ten");
+        assert!(
+            emitted(&mut c, 2, 1_000) > 0,
+            "multi-symbol objects keep parity"
+        );
+        c.set_min_ratio(0.10);
+        let floor = emitted(&mut c, 1, 1_000);
+        assert!(
+            floor.abs_diff(100) <= 1,
+            "an operator floor still applies: {floor}"
+        );
+    }
+
+    /// #522: while copies are on, an object goes out bare at least every
+    /// `PROBE_MAX_GAP_MS`, however few objects are sent.
+    #[test]
+    fn proactive_probes_at_least_every_gap_at_low_rates() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        c.set_proactive(true);
+        c.observe_unprotected(20, 1_000);
+        // One object every 10 ms: far fewer than PROBE_INTERVAL per gap.
+        let bare: u32 = (1..=100u64)
+            .map(|i| u32::from(c.next_repair_count(1, i * 10) == 0))
+            .sum();
+        assert_eq!(
+            u64::from(bare),
+            1_000 / PROBE_MAX_GAP_MS,
+            "one probe per gap"
+        );
+        // At a high rate the count still rules.
+        let mut f = AdaptiveController::new_for(FlowClass::Bulk.params());
+        f.set_proactive(true);
+        f.observe_unprotected(20, 1_000);
+        f.last_probe_ms = 5;
+        let bare_fast: u32 = (0..3 * PROBE_INTERVAL)
+            .map(|_| u32::from(f.next_repair_count(1, 5) == 0))
+            .sum();
+        assert_eq!(bare_fast, 3);
+    }
+
+    /// #522: the raw loss history loses weight with time, so fresh probes
+    /// move the estimate sooner, but the estimate itself holds.
+    #[test]
+    fn raw_loss_history_halves_with_time_and_keeps_the_estimate() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        c.observe_unprotected(200, 2_000); // ~10% over a full window
+        let est = c.raw_loss();
+        let weight = c.raw_loss.1;
+        c.decay_raw_loss(RAW_LOSS_HALF_LIFE_MS / 8 - 1);
+        assert!((c.raw_loss.1 - weight).abs() < 1e-9, "too soon to decay");
+        c.decay_raw_loss(RAW_LOSS_HALF_LIFE_MS);
+        assert!(
+            (c.raw_loss.1 - weight / 2.0).abs() < 1e-6,
+            "{}",
+            c.raw_loss.1
+        );
+        assert!((c.raw_loss() - est).abs() < 1e-12, "the estimate is kept");
+        // Long after, the history keeps its minimum weight.
+        c.decay_raw_loss(1_000 * RAW_LOSS_HALF_LIFE_MS);
+        assert!((c.raw_loss.1 - RAW_LOSS_MIN_WEIGHT).abs() < 1e-9);
+        assert!((c.raw_loss() - est).abs() < 1e-12);
+        // A clean run of probes now pulls the estimate down within a few
+        // times the minimum weight, not RAW_LOSS_WINDOW.
+        c.observe_unprotected(0, 450);
+        assert!(c.raw_loss() < est / 9.0, "{}", c.raw_loss());
+        // A history already under the minimum is left alone.
+        let mut small = AdaptiveController::new_for(FlowClass::Bulk.params());
+        small.raw_loss = (1.0, 50.0);
+        small.decay_raw_loss(10 * RAW_LOSS_HALF_LIFE_MS);
+        assert!((small.raw_loss.1 - 50.0).abs() < 1e-9);
+    }
+
+    /// Clean after loss: with time decay and probes on a clock, copies stop
+    /// within seconds even at a few hundred packets a second.
+    #[test]
+    fn copies_stop_soon_after_the_loss_does_at_low_rates() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        c.set_proactive(true);
+        c.observe_unprotected(160, 2_000); // 8%: two copies each
+        c.observe_loss(0.0);
+        assert!(c.is_proactive());
+        // 300 packets/s; every probe arrives, feedback every 30 ms.
+        let mut ms = 0;
+        let mut bare = 0;
+        while c.is_proactive() && ms < 30_000 {
+            ms += 3;
+            if c.next_repair_count(1, ms) == 0 {
+                bare += 1;
+            }
+            if ms % 30 == 0 {
+                c.observe_unprotected(0, bare);
+                bare = 0;
+            }
+        }
+        assert!(!c.is_proactive(), "still copying after {ms} ms");
+        assert!(ms < 20_000, "copies outlived the loss by {ms} ms");
     }
 }

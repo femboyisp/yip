@@ -8578,11 +8578,82 @@ fn fec_adaptive_status_reads_established_peers() {
         .transport_mut()
         .set_fec_repair_ratio(0.5);
     let _ = epochs.current_mut().on_tun_packet(&[7u8; 1400], 1);
+    epochs
+        .current_mut()
+        .transport_mut()
+        .note_retransmit_symbols(5);
     let own = epochs.fec_adaptive_status();
     assert!(own.source_symbols_tx > 0);
+    assert_eq!(own.retransmit_symbols_tx, 5);
     let s = pm_a.fec_adaptive_status();
     assert!(s.bulk_proactive);
     assert_eq!(s, own);
+}
+
+/// #522: a copy owed by the pipeline planner or the inline path leaves at the
+/// end of a later TUN burst or on the tick once due, and the event loop is
+/// told when to wake for it.
+#[test]
+fn owed_copies_leave_at_the_end_of_a_burst_or_on_the_tick() {
+    use crate::copy_line::COPY_GAP_MS;
+    use yip_io::pipeline::Batch;
+    use yip_io::poll::Dispatch;
+
+    let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    // Every one-symbol object owes one copy.
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(1.0);
+    assert_eq!(Dispatch::next_timeout_ms(&pm, 0), None);
+    let pkt = dummy_tun_pkt();
+
+    // Pipeline: the worker gets no copy to frame; it is owed.
+    let mut batch = Batch::new();
+    batch.push(&pkt, ep);
+    Dispatch::prepare_outbound_batch(&mut pm, &mut batch, 200);
+    let fate = batch
+        .work_state
+        .as_ref()
+        .unwrap()
+        .downcast_ref::<crate::pipeline_work::PipelineBatchWork>()
+        .unwrap()
+        .outbound[0]
+        .object_id;
+    assert!(batch.egress.is_empty());
+    assert!(pm.copies_owed);
+    assert_eq!(Dispatch::next_timeout_ms(&pm, 200), Some(COPY_GAP_MS));
+    assert_eq!(Dispatch::next_timeout_ms(&pm, 203), Some(1));
+    // Not due at the end of the next burst...
+    let mut out = Vec::new();
+    pm.finish_tun(203, &mut out);
+    assert!(out.is_empty());
+    assert!(pm.copies_owed);
+    // ...due on the tick.
+    let ticked = pm
+        .tick(200 + COPY_GAP_MS)
+        .map(<[_]>::to_vec)
+        .unwrap_or_default();
+    assert_eq!(ticked.iter().filter(|d| d.fate == fate).count(), 1);
+    assert!(!pm.copies_owed);
+    assert_eq!(Dispatch::next_timeout_ms(&pm, 300), None);
+
+    // Inline: the packet now, its copy at the end of a burst once due.
+    let mut out = Vec::new();
+    pm.on_tun_into(&pkt, 400, &mut out);
+    assert_eq!(out.len(), 1);
+    assert!(pm.copies_owed);
+    pm.finish_tun(400 + COPY_GAP_MS, &mut out);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].fate, out[1].fate);
+    assert_ne!(out[0].bytes, out[1].bytes);
+    assert!(!pm.copies_owed);
+    // Nothing owed: the end of a burst adds nothing.
+    pm.finish_tun(500, &mut out);
+    assert_eq!(out.len(), 2);
 }
 
 #[test]

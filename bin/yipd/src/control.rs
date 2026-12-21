@@ -2606,6 +2606,11 @@ pub fn fec_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                         "  Repair Overhead:     {overhead} ({} repair / {} source symbols)",
                         a.repair_symbols_tx, a.source_symbols_tx
                     )?;
+                    writeln!(
+                        out,
+                        "  Retransmitted:       {} symbols (ARQ)",
+                        a.retransmit_symbols_tx
+                    )?;
                     writeln!(out, "  Raw Loss (bulk):     {:.2}%", a.bulk_raw_loss_pct)?;
                     writeln!(
                         out,
@@ -5394,6 +5399,7 @@ mod tests {
                         repair_symbols_tx: repair,
                         bulk_raw_loss_pct: 1.5,
                         bulk_proactive: proactive,
+                        retransmit_symbols_tx: 3,
                     }),
                 })
             };
@@ -5407,6 +5413,10 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Raw Loss (bulk):     1.50%"), "{text}");
+        assert!(
+            text.contains("Retransmitted:       3 symbols (ARQ)"),
+            "{text}"
+        );
         assert!(text.contains("Proactive Copies:    on"), "{text}");
         let text = render(0, 0, false);
         assert!(

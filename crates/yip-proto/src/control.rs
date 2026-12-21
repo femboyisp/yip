@@ -402,6 +402,11 @@ pub struct FecAdaptiveStatus {
     pub bulk_raw_loss_pct: f32,
     /// Whether any peer's Bulk class is sending copies of every packet up front.
     pub bulk_proactive: bool,
+    /// Symbols sent again in answer to the peer's NACKs (ARQ): with the repair
+    /// symbols, the rest of the wire cost beyond the source. Absent from
+    /// daemons before 0.3.0.
+    #[serde(default)]
+    pub retransmit_symbols_tx: u64,
 }
 
 /// Outbound control command responses returned to clients.
