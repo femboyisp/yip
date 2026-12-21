@@ -1,0 +1,26 @@
+#!/sbin/openrc-run
+# OpenRC service script for yip-ctrl
+
+name="yip-ctrl"
+description="yip self-hosted coordination service"
+
+command="/usr/local/bin/yip-ctrl"
+# The admin token must be in /etc/yip-ctrl/admin-token first. Extra options
+# (--trusted-proxy, --relay-signing-key) go in YIP_CTRL_ARGS in
+# /etc/conf.d/yip-ctrl; a flag there overrides the default below.
+command_args="serve --listen 127.0.0.1:8080 --db /var/lib/yip-ctrl/ctrl.db --admin-token-file /etc/yip-ctrl/admin-token ${YIP_CTRL_ARGS}"
+supervisor="supervise-daemon"
+umask=0077
+
+depend() {
+	need net
+	use dns
+}
+
+start_pre() {
+	checkpath -d -m 0700 /var/lib/yip-ctrl
+	if [ ! -f /etc/yip-ctrl/admin-token ]; then
+		eerror "Admin token /etc/yip-ctrl/admin-token not found!"
+		return 1
+	fi
+}

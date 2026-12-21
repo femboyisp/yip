@@ -96,7 +96,7 @@ sudo setcap 'cap_net_admin,cap_net_raw,cap_bpf,cap_ipc_lock+ep' /usr/local/bin/y
 
 ### Distribution Packages
 
-Every [release](https://github.com/femboyisp/yip/releases) carries packages for x86_64, aarch64 and armv7, built from the same static binaries as the tarballs and listed in its `SHA256SUMS`. They install `yipd`, `yip-ca` and `yip-rendezvous` to `/usr/bin`, the service files (systemd units, or OpenRC scripts on Alpine), an empty `/etc/yip/` and an example config at `/usr/share/yip/example.config`. Nothing is enabled or started: write `/etc/yip/yipd.conf` first. To run `yip-rendezvous`, first choose how nodes register by uncommenting one line in `/etc/default/yip-rendezvous` (`/etc/conf.d/yip-rendezvous` on Alpine): signed registrations with `--roots` and `--network-id` (recommended), or `--allow-unsigned`. Until you do, the service exits at once and says so. On OpenWrt the same choice is a commented `list arg` block in `/etc/config/yip-rendezvous`.
+Every [release](https://github.com/femboyisp/yip/releases) carries packages for x86_64, aarch64 and armv7, built from the same static binaries as the tarballs and listed in its `SHA256SUMS`. They install `yipd`, `yip-ca`, `yip-rendezvous` and `yip-ctrl` to `/usr/bin`, the service files (systemd units, or OpenRC scripts on Alpine), an empty `/etc/yip/` and an example config at `/usr/share/yip/example.config`. Nothing is enabled or started: write `/etc/yip/yipd.conf` first. To run `yip-rendezvous`, first choose how nodes register by uncommenting one line in `/etc/default/yip-rendezvous` (`/etc/conf.d/yip-rendezvous` on Alpine): signed registrations with `--roots` and `--network-id` (recommended), or `--allow-unsigned`. Until you do, the service exits at once and says so. On OpenWrt the same choice is a commented `list arg` block in `/etc/config/yip-rendezvous`. To run the `yip-ctrl` coordination service, write an admin token of 16 characters or more to `/etc/yip-ctrl/admin-token` (mode `0600`) and enable `yip-ctrl`; it listens on `127.0.0.1:8080` with its database in `/var/lib/yip-ctrl`, and further `serve` flags go in `YIP_CTRL_ARGS` in `/etc/default/yip-ctrl` (`/etc/conf.d/yip-ctrl` on Alpine). Without the token it exits at once.
 
 The packages are not signed yet, so each package manager needs to be told to accept them. Check them against `SHA256SUMS` first.
 
@@ -161,7 +161,7 @@ Without the module (or with a `certFile` of `null`), do the same by hand: point 
 
 ### OpenWrt
 
-Releases also carry OpenWrt packages, built in the OpenWrt SDK from the same static binaries: `.ipk` for OpenWrt 24.10 (opkg) and `.apk` for 25.12. There are two packages: `yip` (`yipd`, `yip-ca`, a procd init script and `/etc/config/yip`, depending on `kmod-tun`) and `yip-rendezvous`. Each is built for these package architectures:
+Releases also carry OpenWrt packages, built in the OpenWrt SDK from the same static binaries: `.ipk` for OpenWrt 24.10 (opkg) and `.apk` for 25.12. There are two packages: `yip` (`yipd`, `yip-ca`, a procd init script and `/etc/config/yip`, depending on `kmod-tun`) and `yip-rendezvous`. `yip-ctrl` is not packaged for OpenWrt; run the coordination service on a server (it is in the release tarballs). Each is built for these package architectures:
 
 | Package architecture | Example devices |
 | :--- | :--- |
@@ -207,7 +207,7 @@ curl -fsSL https://raw.githubusercontent.com/femboyisp/yip/main/install.sh | \
 If you have Rust tools and [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall) installed:
 
 ```sh
-cargo binstall yipd yip-ca yip-rendezvous
+cargo binstall yipd yip-ca yip-rendezvous yip-ctrl
 ```
 
 ### Option C: Building from Source
@@ -230,6 +230,7 @@ cargo build --release --workspace
 sudo install -m 0755 target/release/yipd /usr/local/bin/yipd
 sudo install -m 0755 target/release/yip-ca /usr/local/bin/yip-ca
 sudo install -m 0755 target/release/yip-rendezvous /usr/local/bin/yip-rendezvous
+sudo install -m 0755 target/release/yip-ctrl /usr/local/bin/yip-ctrl
 
 # 4. Prepare configuration directory
 sudo mkdir -p /etc/yip

@@ -1,0 +1,22 @@
+# Settings for the yip-ctrl service (self-hosted coordination service).
+#
+# Before starting it, write an admin token of 16 characters or more to
+# /etc/yip-ctrl/admin-token (mode 0600), for example:
+#   install -d -m 0700 /etc/yip-ctrl
+#   head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > /etc/yip-ctrl/admin-token
+#   chmod 0600 /etc/yip-ctrl/admin-token
+#
+# The service runs
+#   yip-ctrl serve --listen 127.0.0.1:8080 --db /var/lib/yip-ctrl/ctrl.db \
+#     --admin-token-file /etc/yip-ctrl/admin-token $YIP_CTRL_ARGS
+# and a flag in YIP_CTRL_ARGS overrides the default of the same name. Keys the
+# service creates must be under /var/lib/yip-ctrl, its only writable path.
+#
+# Behind a reverse proxy on this host, so the controller sees each node's
+# real address:
+#YIP_CTRL_ARGS="--trusted-proxy 127.0.0.1"
+#
+# With relay management (two relays per network):
+#YIP_CTRL_ARGS="--trusted-proxy 127.0.0.1 --relay-signing-key /var/lib/yip-ctrl/relay.key"
+#
+# yip-ctrl --help lists every option.

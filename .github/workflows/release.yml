@@ -123,12 +123,12 @@ jobs:
         run: |
           RUSTFLAGS="${RUSTFLAGS} ${{ matrix.extra_rustflags }}" \
           cargo build --release --target ${{ matrix.target }} \
-            -p yipd -p yip-ca -p yip-rendezvous-bin
+            -p yipd -p yip-ca -p yip-rendezvous-bin -p yip-ctrl
 
       - name: Verify static linkage
         run: |
           TARGET_DIR="target/${{ matrix.target }}/release"
-          for bin in yipd yip-ca yip-rendezvous; do
+          for bin in yipd yip-ca yip-rendezvous yip-ctrl; do
             file "${TARGET_DIR}/${bin}"
             if command -v readelf >/dev/null 2>&1; then
               if readelf -l "${TARGET_DIR}/${bin}" | grep -q INTERP; then

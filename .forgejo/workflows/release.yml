@@ -91,12 +91,12 @@ jobs:
       - name: Build release binaries
         run: |
           cargo build --release --target ${{ matrix.target }} \
-            -p yipd -p yip-ca -p yip-rendezvous-bin
+            -p yipd -p yip-ca -p yip-rendezvous-bin -p yip-ctrl
 
       - name: Verify static linkage
         run: |
           TARGET_DIR="target/${{ matrix.target }}/release"
-          for bin in yipd yip-ca yip-rendezvous; do
+          for bin in yipd yip-ca yip-rendezvous yip-ctrl; do
             file "${TARGET_DIR}/${bin}"
             if command -v readelf >/dev/null 2>&1; then
               if readelf -l "${TARGET_DIR}/${bin}" | grep -q INTERP; then
@@ -119,6 +119,7 @@ jobs:
           cp "${TARGET_DIR}/yipd" "${STAGE_DIR}/"
           cp "${TARGET_DIR}/yip-ca" "${STAGE_DIR}/"
           cp "${TARGET_DIR}/yip-rendezvous" "${STAGE_DIR}/"
+          cp "${TARGET_DIR}/yip-ctrl" "${STAGE_DIR}/"
           cp example.config "${STAGE_DIR}/"
           cp LICENSE "${STAGE_DIR}/"
           cp README.md "${STAGE_DIR}/"

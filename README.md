@@ -234,6 +234,7 @@ yip-ctrl serve --listen 127.0.0.1:8080 --db /var/lib/yip-ctrl/ctrl.db \
 sudo yipd --control https://ctrl.example.net --ticket yip-tkt-... --device yip0 --listen 0.0.0.0:443
 ```
 
+- **Service:** release tarballs and the `.deb`, `.rpm`, `.apk` and AUR packages ship `yip-ctrl` with a service file (`contrib/systemd/yip-ctrl.service`, plus OpenRC and runit). It runs the `serve` line above on `127.0.0.1:8080` with the database in `/var/lib/yip-ctrl`, and will not start until `/etc/yip-ctrl/admin-token` holds a token of 16 characters or more. Extra flags (`--trusted-proxy`, `--relay-signing-key`) go in `YIP_CTRL_ARGS` in `/etc/default/yip-ctrl`.
 - **TLS:** `yipd` speaks plain `http://` only to a loopback controller (or with `--control-insecure`). Put `yip-ctrl` behind Caddy, Nginx or Traefik for `https://`; pin a private CA with `--control-ca <pem>`. Pass `--trusted-proxy` so the controller sees each node's real address.
 - **State:** the identity, certificate and last known map are saved (`/etc/yip/<device>.ctrl` by default), so a restart re-uses the enrolment and comes up on the saved map even while `yip-ctrl` is down.
 - **Endpoints:** peers are told the address each node connects from, with its listen port; set `control_endpoint=ip:port` when that is wrong (port forwards, split horizon).

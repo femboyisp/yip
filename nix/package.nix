@@ -52,6 +52,8 @@ rustPlatform.buildRustPackage {
     "yip-ca"
     "-p"
     "yip-rendezvous-bin"
+    "-p"
+    "yip-ctrl"
   ];
 
   # The test suite needs network namespaces and root; CI runs it elsewhere.

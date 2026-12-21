@@ -20,10 +20,11 @@ COPY crates ./crates
 COPY bin ./bin
 
 # Build release binaries and place them into /usr/local/bin
-RUN cargo build --release --bin yipd --bin yip-ca --bin yip-rendezvous && \
+RUN cargo build --release --bin yipd --bin yip-ca --bin yip-rendezvous --bin yip-ctrl && \
     cp target/release/yipd /usr/local/bin/yipd && \
     cp target/release/yip-ca /usr/local/bin/yip-ca && \
-    cp target/release/yip-rendezvous /usr/local/bin/yip-rendezvous
+    cp target/release/yip-rendezvous /usr/local/bin/yip-rendezvous && \
+    cp target/release/yip-ctrl /usr/local/bin/yip-ctrl
 
 # Stage 2: yipd
 FROM alpine:latest AS yipd
@@ -40,7 +41,22 @@ VOLUME ["/etc/yip", "/run/yipd"]
 ENTRYPOINT ["/usr/local/bin/yipd"]
 CMD ["/etc/yip/yipd.conf"]
 
-# Stage 3: yip-rendezvous
+# Stage 3: yip-ctrl (self-hosted coordination service). Build it with
+# --target yip-ctrl; a plain build still yields the yip-rendezvous stage below.
+FROM alpine:latest AS yip-ctrl
+
+RUN apk add --no-cache ca-certificates libstdc++
+
+COPY --from=builder /usr/local/bin/yip-ctrl /usr/local/bin/yip-ctrl
+
+RUN mkdir -p /var/lib/yip-ctrl /etc/yip-ctrl && chmod 0700 /var/lib/yip-ctrl /etc/yip-ctrl
+
+VOLUME ["/var/lib/yip-ctrl"]
+
+ENTRYPOINT ["/usr/local/bin/yip-ctrl"]
+CMD ["serve", "--listen", "0.0.0.0:8080", "--db", "/var/lib/yip-ctrl/ctrl.db", "--admin-token-file", "/etc/yip-ctrl/admin-token"]
+
+# Stage 4: yip-rendezvous
 FROM alpine:latest AS yip-rendezvous
 
 RUN apk add --no-cache ca-certificates libstdc++

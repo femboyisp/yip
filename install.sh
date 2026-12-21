@@ -261,10 +261,19 @@ for bin in yipd yip-ca yip-rendezvous; do
     fi
 done
 
+# yip-ctrl (the self-hosted coordination service) is installed when the
+# release archive ships it; releases before 0.3.0 do not.
+INSTALL_BINS="yipd yip-ca yip-rendezvous"
+if [ -f "$ROOT_DIR/yip-ctrl" ]; then
+    INSTALL_BINS="$INSTALL_BINS yip-ctrl"
+else
+    echo "Note: yip-ctrl is not in this release archive; skipping it."
+fi
+
 # Install binaries
 echo "Installing binaries to ${BINDIR}..."
 $SUDO mkdir -p "$BINDIR"
-for bin in yipd yip-ca yip-rendezvous; do
+for bin in $INSTALL_BINS; do
     $SUDO cp "$ROOT_DIR/$bin" "$BINDIR/$bin"
     $SUDO chmod 0755 "$BINDIR/$bin"
 done
@@ -321,6 +330,11 @@ case "$DETECTED_INIT" in
             $SUDO chmod 0644 "$SYSD_DIR/yip-rendezvous.service"
             echo "Installed ${SYSD_DIR}/yip-rendezvous.service"
         fi
+        if [ -f "$ROOT_DIR/yip-ctrl" ] && [ -f "$ROOT_DIR/contrib/systemd/yip-ctrl.service" ]; then
+            $SUDO cp "$ROOT_DIR/contrib/systemd/yip-ctrl.service" "$SYSD_DIR/yip-ctrl.service"
+            $SUDO chmod 0644 "$SYSD_DIR/yip-ctrl.service"
+            echo "Installed ${SYSD_DIR}/yip-ctrl.service"
+        fi
         if [ -d /run/systemd/system ] && [ "$SYSD_DIR" = "/etc/systemd/system" ] && command -v systemctl >/dev/null 2>&1; then
             echo "Reloading systemd daemon..."
             $SUDO systemctl daemon-reload 2>/dev/null || true
@@ -337,6 +351,11 @@ case "$DETECTED_INIT" in
             $SUDO cp "$ROOT_DIR/contrib/openrc/yip-rendezvous" "$OPENRC_DIR/yip-rendezvous"
             $SUDO chmod 0755 "$OPENRC_DIR/yip-rendezvous"
             echo "Installed ${OPENRC_DIR}/yip-rendezvous"
+        fi
+        if [ -f "$ROOT_DIR/yip-ctrl" ] && [ -f "$ROOT_DIR/contrib/openrc/yip-ctrl" ]; then
+            $SUDO cp "$ROOT_DIR/contrib/openrc/yip-ctrl" "$OPENRC_DIR/yip-ctrl"
+            $SUDO chmod 0755 "$OPENRC_DIR/yip-ctrl"
+            echo "Installed ${OPENRC_DIR}/yip-ctrl"
         fi
         ;;
     runit)
@@ -361,6 +380,16 @@ case "$DETECTED_INIT" in
             fi
             echo "Installed ${RUNIT_DIR}/yip-rendezvous"
         fi
+        if [ -f "$ROOT_DIR/yip-ctrl" ] && [ -d "$ROOT_DIR/contrib/runit/yip-ctrl" ]; then
+            $SUDO mkdir -p "$RUNIT_DIR/yip-ctrl/log"
+            $SUDO cp "$ROOT_DIR/contrib/runit/yip-ctrl/run" "$RUNIT_DIR/yip-ctrl/run"
+            $SUDO chmod 0755 "$RUNIT_DIR/yip-ctrl/run"
+            if [ -f "$ROOT_DIR/contrib/runit/yip-ctrl/log/run" ]; then
+                $SUDO cp "$ROOT_DIR/contrib/runit/yip-ctrl/log/run" "$RUNIT_DIR/yip-ctrl/log/run"
+                $SUDO chmod 0755 "$RUNIT_DIR/yip-ctrl/log/run"
+            fi
+            echo "Installed ${RUNIT_DIR}/yip-ctrl"
+        fi
         ;;
     none)
         echo "Skipping service unit installation (INIT_SYSTEM=none)."
@@ -369,7 +398,7 @@ esac
 
 echo ""
 echo "Installation complete!"
-echo "Binaries: $BINDIR/{yipd, yip-ca, yip-rendezvous}"
+echo "Binaries: $BINDIR/{$(echo "$INSTALL_BINS" | sed 's/ /, /g')}"
 echo "Config:   $CONFDIR/yipd.conf.example"
 if [ ! -f "$CONFDIR/yipd.conf" ]; then
     echo "To configure yip, copy $CONFDIR/yipd.conf.example to $CONFDIR/yipd.conf and edit."

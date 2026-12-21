@@ -24,21 +24,24 @@ in_container() {
 
 # Shared checks once the package is installed.
 checks='
-for b in yipd yip-ca yip-rendezvous; do
+for b in yipd yip-ca yip-rendezvous yip-ctrl; do
     test -x /usr/bin/$b
     command -v $b >/dev/null
 done
 yipd --version | grep -q "^yipd "
+yip-ctrl --help 2>&1 | grep -q "^yip-ctrl "
 test -d /etc/yip
 test -f /usr/share/yip/example.config
 grep -q "^yip:" /etc/group
 grep -q "^yip-operators:" /etc/group
 '
 systemd_checks='
-for u in yipd yip-rendezvous; do
+for u in yipd yip-rendezvous yip-ctrl; do
     grep -q "^ExecStart=/usr/bin/" /usr/lib/systemd/system/$u.service
 done
 grep -q "^EnvironmentFile=-/etc/default/yip-rendezvous" /usr/lib/systemd/system/yip-rendezvous.service
+grep -q "^EnvironmentFile=-/etc/default/yip-ctrl" /usr/lib/systemd/system/yip-ctrl.service
+test -f /etc/default/yip-ctrl
 sh /packaging/scripts/check-rendezvous-settings.sh /etc/default/yip-rendezvous
 '
 
@@ -72,11 +75,12 @@ test ! -e /usr/bin/yipd
 check apk in_container alpine:latest "
 apk add --no-cache --allow-untrusted /dist/yip_*_x86_64.apk
 $checks
-for s in yipd yip-rendezvous; do
+for s in yipd yip-rendezvous yip-ctrl; do
     test -x /etc/init.d/\$s
     grep -q '^command=\"/usr/bin/' /etc/init.d/\$s
 done
 sh /packaging/scripts/check-rendezvous-settings.sh /etc/conf.d/yip-rendezvous
+test -f /etc/conf.d/yip-ctrl
 apk del yip
 test ! -e /usr/bin/yipd
 "

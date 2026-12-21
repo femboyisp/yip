@@ -59,6 +59,7 @@ mkdir -p "$STAGE_DIR/contrib/systemd"
 mkdir -p "$STAGE_DIR/contrib/openrc"
 mkdir -p "$STAGE_DIR/contrib/runit/yipd/log"
 mkdir -p "$STAGE_DIR/contrib/runit/yip-rendezvous/log"
+mkdir -p "$STAGE_DIR/contrib/runit/yip-ctrl/log"
 
 # Mock binaries
 cat <<'EOF' > "$STAGE_DIR/yipd"
@@ -76,7 +77,12 @@ cat <<'EOF' > "$STAGE_DIR/yip-rendezvous"
 echo "yip-rendezvous mock v0.1.0"
 EOF
 
-chmod 0755 "$STAGE_DIR/yipd" "$STAGE_DIR/yip-ca" "$STAGE_DIR/yip-rendezvous"
+cat <<'EOF' > "$STAGE_DIR/yip-ctrl"
+#!/bin/sh
+echo "yip-ctrl mock v0.1.0"
+EOF
+
+chmod 0755 "$STAGE_DIR/yipd" "$STAGE_DIR/yip-ca" "$STAGE_DIR/yip-rendezvous" "$STAGE_DIR/yip-ctrl"
 
 # Mock example.config
 cat <<'EOF' > "$STAGE_DIR/example.config"
@@ -87,6 +93,13 @@ EOF
 # Mock contrib units
 echo "[Unit]" > "$STAGE_DIR/contrib/systemd/yipd.service"
 echo "[Unit]" > "$STAGE_DIR/contrib/systemd/yip-rendezvous.service"
+echo "[Unit]" > "$STAGE_DIR/contrib/systemd/yip-ctrl.service"
+echo "#!/sbin/openrc-run" > "$STAGE_DIR/contrib/openrc/yip-ctrl"
+chmod 0755 "$STAGE_DIR/contrib/openrc/yip-ctrl"
+echo "#!/bin/sh" > "$STAGE_DIR/contrib/runit/yip-ctrl/run"
+chmod 0755 "$STAGE_DIR/contrib/runit/yip-ctrl/run"
+echo "#!/bin/sh" > "$STAGE_DIR/contrib/runit/yip-ctrl/log/run"
+chmod 0755 "$STAGE_DIR/contrib/runit/yip-ctrl/log/run"
 echo "#!/sbin/openrc-run" > "$STAGE_DIR/contrib/openrc/yipd"
 chmod 0755 "$STAGE_DIR/contrib/openrc/yipd"
 echo "#!/sbin/openrc-run" > "$STAGE_DIR/contrib/openrc/yip-rendezvous"
@@ -136,6 +149,11 @@ sh "$INSTALL_SH" 2>&1)
 [ -x "$SB1/bin/yip-ca" ] || fail "yip-ca binary is not executable"
 [ -f "$SB1/bin/yip-rendezvous" ] || fail "yip-rendezvous binary not installed"
 [ -x "$SB1/bin/yip-rendezvous" ] || fail "yip-rendezvous binary is not executable"
+[ -x "$SB1/bin/yip-ctrl" ] || fail "yip-ctrl binary not installed or not executable"
+case "$OUTPUT_1" in
+    *"yip-rendezvous, yip-ctrl}"*) ;;
+    *) fail "install summary does not list yip-ctrl: $OUTPUT_1" ;;
+esac
 
 # Verify execution of installed binary
 BIN_OUT=$("$SB1/bin/yipd")
@@ -151,6 +169,7 @@ grep -q "listen=0.0.0.0" "$SB1/etc/yip/yipd.conf.example" || fail "example confi
 # Check systemd service unit installation
 [ -f "$SB1/etc/systemd/system/yipd.service" ] || fail "yipd.service not installed"
 [ -f "$SB1/etc/systemd/system/yip-rendezvous.service" ] || fail "yip-rendezvous.service not installed"
+[ -f "$SB1/etc/systemd/system/yip-ctrl.service" ] || fail "yip-ctrl.service not installed"
 
 pass "Test Case 1 passed: Binaries, permissions, config, and systemd units verified"
 
@@ -207,6 +226,7 @@ sh "$INSTALL_SH" >/dev/null 2>&1
 [ -x "$SB3A/etc/init.d/yipd" ] || fail "OpenRC yipd service not executable"
 [ -f "$SB3A/etc/init.d/yip-rendezvous" ] || fail "OpenRC yip-rendezvous service not installed"
 [ -x "$SB3A/etc/init.d/yip-rendezvous" ] || fail "OpenRC yip-rendezvous service not executable"
+[ -x "$SB3A/etc/init.d/yip-ctrl" ] || fail "OpenRC yip-ctrl service not installed or not executable"
 [ ! -f "$SB3A/etc/systemd/system/yipd.service" ] || fail "systemd service installed when INIT_SYSTEM=openrc"
 
 pass "Test Case 3a passed: OpenRC services correctly installed with executable permissions"
@@ -231,6 +251,8 @@ sh "$INSTALL_SH" >/dev/null 2>&1
 [ -x "$SB3B/etc/sv/yipd/log/run" ] || fail "runit yipd log/run script not executable"
 [ -f "$SB3B/etc/sv/yip-rendezvous/run" ] || fail "runit yip-rendezvous run script not installed"
 [ -x "$SB3B/etc/sv/yip-rendezvous/run" ] || fail "runit yip-rendezvous run script not executable"
+[ -x "$SB3B/etc/sv/yip-ctrl/run" ] || fail "runit yip-ctrl run script not installed or not executable"
+[ -x "$SB3B/etc/sv/yip-ctrl/log/run" ] || fail "runit yip-ctrl log/run script not installed or not executable"
 [ ! -f "$SB3B/etc/systemd/system/yipd.service" ] || fail "systemd service installed when INIT_SYSTEM=runit"
 
 pass "Test Case 3b passed: runit service directory and scripts installed"
@@ -354,6 +376,42 @@ set -e
 [ -f "$SB6/home/.config/yip/yipd.conf.example" ] || fail "Config not seeded in user config directory: $OUTPUT_6"
 
 pass "Test Case 6 passed: Unprivileged user install gracefully defaults to user XDG config path"
+
+# -----------------------------------------------------------------------------
+# Test Case 7: A release without yip-ctrl (before 0.3.0) still installs
+# -----------------------------------------------------------------------------
+echo "=== Test Case 7: Release archive without yip-ctrl ==="
+SB7="$TEST_ROOT/sandbox_7"
+mkdir -p "$SB7"
+
+OLD_DIR="$TEST_ROOT/old_release"
+mkdir -p "$OLD_DIR"
+cp -R "$STAGE_DIR" "$OLD_DIR/"
+rm -f "$OLD_DIR/yip-v${VERSION}-${TARGET}/yip-ctrl"
+tar -czf "$OLD_DIR/$TARBALL_NAME" -C "$OLD_DIR" "yip-v${VERSION}-${TARGET}"
+(cd "$OLD_DIR" && sha256sum "$TARBALL_NAME" > "SHA256SUMS")
+
+set +e
+OUTPUT_7=$(BINDIR="$SB7/bin" \
+CONFDIR="$SB7/etc/yip" \
+SYSD_DIR="$SB7/etc/systemd/system" \
+LOCAL_TARBALL="$OLD_DIR/$TARBALL_NAME" \
+LOCAL_SHA256SUMS="$OLD_DIR/SHA256SUMS" \
+INIT_SYSTEM="systemd" \
+sh "$INSTALL_SH" 2>&1)
+EXIT_CODE_7=$?
+set -e
+
+[ "$EXIT_CODE_7" -eq 0 ] || fail "install.sh failed on a release without yip-ctrl: $OUTPUT_7"
+[ -x "$SB7/bin/yipd" ] || fail "yipd not installed from a release without yip-ctrl"
+[ ! -e "$SB7/bin/yip-ctrl" ] || fail "yip-ctrl installed although the archive has none"
+[ ! -e "$SB7/etc/systemd/system/yip-ctrl.service" ] || fail "yip-ctrl.service installed without the binary"
+case "$OUTPUT_7" in
+    *"yip-ctrl is not in this release archive"*) ;;
+    *) fail "no note about the missing yip-ctrl: $OUTPUT_7" ;;
+esac
+
+pass "Test Case 7 passed: a release without yip-ctrl installs the other binaries"
 
 echo ""
 echo "=========================================="

@@ -1,0 +1,52 @@
+[Unit]
+Description=yip self-hosted coordination service
+After=network.target network-online.target
+Wants=network-online.target
+Documentation=https://github.com/femboyisp/yip
+
+[Service]
+Type=simple
+# The admin token (16 characters or more) must be in /etc/yip-ctrl/admin-token
+# first; the service will not start without it. It listens on loopback only:
+# put Caddy, Nginx or Traefik in front for https://. Extra options (for example
+# --trusted-proxy 127.0.0.1 or --relay-signing-key /var/lib/yip-ctrl/relay.key)
+# go in YIP_CTRL_ARGS in /etc/default/yip-ctrl; a flag there overrides the
+# default below.
+EnvironmentFile=-/etc/default/yip-ctrl
+ExecStart=/usr/local/bin/yip-ctrl serve --listen 127.0.0.1:8080 --db /var/lib/yip-ctrl/ctrl.db --admin-token-file /etc/yip-ctrl/admin-token $YIP_CTRL_ARGS
+# Exit status 2: the arguments or the admin token are wrong, and will be again.
+RestartPreventExitStatus=2
+Restart=always
+RestartSec=3s
+
+# Privileges and capabilities: none needed for a TCP port above 1024.
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+# Sandboxing and filesystem protection
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+# The database and the keys created beside it (netmap and relay signing keys)
+# live in /var/lib/yip-ctrl, the only writable path. /etc/yip-ctrl holds the
+# admin token and is read-only to the service.
+StateDirectory=yip-ctrl
+StateDirectoryMode=0700
+ConfigurationDirectory=yip-ctrl
+ConfigurationDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target

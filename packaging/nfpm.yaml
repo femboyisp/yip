@@ -13,10 +13,11 @@ priority: optional
 maintainer: FEMBOY CYBER NETWORKS LLC <security@femboy.zip>
 description: |
   Obfuscated, loss-tolerant mesh VPN.
-  yipd is the tunnel daemon; yip-ca issues mesh membership certificates and
-  yip-rendezvous helps peers behind NAT find each other. Services are
-  installed but not enabled: put a config in /etc/yip/yipd.conf (see
-  /usr/share/yip/example.config), then enable yipd.
+  yipd is the tunnel daemon; yip-ca issues mesh membership certificates,
+  yip-rendezvous helps peers behind NAT find each other and yip-ctrl is the
+  self-hosted coordination service. Services are installed but not enabled:
+  put a config in /etc/yip/yipd.conf (see /usr/share/yip/example.config),
+  then enable yipd.
 vendor: FEMBOY CYBER NETWORKS LLC
 homepage: https://github.com/femboyisp/yip
 license: AGPL-3.0-or-later
@@ -30,6 +31,9 @@ contents:
     file_info: { mode: 0755 }
   - src: ./yip-rendezvous
     dst: /usr/bin/yip-rendezvous
+    file_info: { mode: 0755 }
+  - src: ./yip-ctrl
+    dst: /usr/bin/yip-ctrl
     file_info: { mode: 0755 }
 
   - dst: /etc/yip
@@ -50,11 +54,17 @@ contents:
   - src: ./systemd/yip-rendezvous.service
     dst: /usr/lib/systemd/system/yip-rendezvous.service
     packager: deb
+  - src: ./systemd/yip-ctrl.service
+    dst: /usr/lib/systemd/system/yip-ctrl.service
+    packager: deb
   - src: ./systemd/yipd.service
     dst: /usr/lib/systemd/system/yipd.service
     packager: rpm
   - src: ./systemd/yip-rendezvous.service
     dst: /usr/lib/systemd/system/yip-rendezvous.service
+    packager: rpm
+  - src: ./systemd/yip-ctrl.service
+    dst: /usr/lib/systemd/system/yip-ctrl.service
     packager: rpm
 
   # The yip group, whose members may use yipd's control socket.
@@ -79,6 +89,21 @@ contents:
     type: config|noreplace
     packager: apk
 
+  # yip-ctrl settings: extra serve options (YIP_CTRL_ARGS). The admin token
+  # goes in /etc/yip-ctrl/admin-token, which the package does not ship.
+  - src: ./default/yip-ctrl
+    dst: /etc/default/yip-ctrl
+    type: config|noreplace
+    packager: deb
+  - src: ./default/yip-ctrl
+    dst: /etc/default/yip-ctrl
+    type: config|noreplace
+    packager: rpm
+  - src: ./default/yip-ctrl
+    dst: /etc/conf.d/yip-ctrl
+    type: config|noreplace
+    packager: apk
+
   # OpenRC scripts for Alpine.
   - src: ./openrc/yipd
     dst: /etc/init.d/yipd
@@ -86,6 +111,10 @@ contents:
     file_info: { mode: 0755 }
   - src: ./openrc/yip-rendezvous
     dst: /etc/init.d/yip-rendezvous
+    packager: apk
+    file_info: { mode: 0755 }
+  - src: ./openrc/yip-ctrl
+    dst: /etc/init.d/yip-ctrl
     packager: apk
     file_info: { mode: 0755 }
 
