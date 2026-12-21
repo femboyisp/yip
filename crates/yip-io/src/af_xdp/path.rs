@@ -1366,9 +1366,7 @@ pub fn open_xdp_data_path(
     let mut queue_fds = Vec::with_capacity(queues as usize);
     let mut bound_mode = XskBindMode::Copy;
     let mut tx_budget = DEFAULT_TX_BUDGET;
-    let mut multi_buffer = true;
-    let mut need_wakeup = true;
-    let mut zero_copy_refused: Option<String> = None;
+    let mut binds = BindSummary::default();
     let opts = BindOpts {
         sg: true,
         need_wakeup: true,
@@ -1384,11 +1382,11 @@ pub fn open_xdp_data_path(
             .map_err(|e| io::Error::new(e.kind(), format!("queue {q}: {e}")))?;
         bound_mode = xq.mode();
         tx_budget = xq.tx_budget;
-        multi_buffer &= xq.multi_buffer();
-        need_wakeup &= xq.need_wakeup();
-        if zero_copy_refused.is_none() {
-            zero_copy_refused = xq.sock.zero_copy_refused().map(str::to_string);
-        }
+        binds.add(
+            xq.multi_buffer(),
+            xq.need_wakeup(),
+            xq.sock.zero_copy_refused(),
+        );
         queue_fds.push((q, xq.fd()));
         per_shard[shard_of(q, shards)].push(xq);
     }
@@ -1397,7 +1395,7 @@ pub fn open_xdp_data_path(
         ifname,
         &queue_fds,
         attach_flags,
-        filter_spec(listen, started.map_fds, cfg, multi_buffer),
+        filter_spec(listen, started.map_fds, cfg, binds.multi_buffer),
     )?;
     let paths = per_shard
         .into_iter()
@@ -1413,9 +1411,9 @@ pub fn open_xdp_data_path(
         bound_mode,
         tx_budget,
         queues,
-        multi_buffer,
-        need_wakeup,
-        zero_copy_refused,
+        multi_buffer: binds.multi_buffer,
+        need_wakeup: binds.need_wakeup,
+        zero_copy_refused: binds.zero_copy_refused,
         counters,
         cfg,
     })
@@ -1429,6 +1427,36 @@ fn max_redirect_frame(cfg: XskQueueConfig, sg: bool) -> usize {
         cfg.max_rx_frame().max(chain::MAX_CHAIN_FRAME)
     } else {
         cfg.max_rx_frame()
+    }
+}
+
+/// What every queue's bind came to: multi-buffer and need-wakeup only if
+/// every socket has them (the redirect program and the startup line speak
+/// for all queues), and the first queue's reason for refusing zero-copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BindSummary {
+    multi_buffer: bool,
+    need_wakeup: bool,
+    zero_copy_refused: Option<String>,
+}
+
+impl Default for BindSummary {
+    fn default() -> Self {
+        Self {
+            multi_buffer: true,
+            need_wakeup: true,
+            zero_copy_refused: None,
+        }
+    }
+}
+
+impl BindSummary {
+    fn add(&mut self, multi_buffer: bool, need_wakeup: bool, zero_copy_refused: Option<&str>) {
+        self.multi_buffer &= multi_buffer;
+        self.need_wakeup &= need_wakeup;
+        if self.zero_copy_refused.is_none() {
+            self.zero_copy_refused = zero_copy_refused.map(str::to_string);
+        }
     }
 }
 
@@ -2797,6 +2825,35 @@ mod tests {
         assert_eq!(shard_of(0, 1), 0);
         let dealt: Vec<usize> = (0..6).map(|q| shard_of(q, 4)).collect();
         assert_eq!(dealt, vec![0, 1, 2, 3, 0, 1]);
+    }
+
+    #[test]
+    fn a_bind_summary_needs_every_queue_and_keeps_the_first_refusal() {
+        let mut b = BindSummary::default();
+        assert_eq!(
+            b,
+            BindSummary {
+                multi_buffer: true,
+                need_wakeup: true,
+                zero_copy_refused: None
+            }
+        );
+        b.add(true, true, None);
+        assert!(b.multi_buffer && b.need_wakeup);
+        b.add(false, true, Some("first"));
+        assert!(!b.multi_buffer && b.need_wakeup);
+        b.add(true, false, Some("second"));
+        assert!(!b.multi_buffer && !b.need_wakeup);
+        assert_eq!(b.zero_copy_refused.as_deref(), Some("first"));
+        b.add(true, true, None);
+        assert!(
+            !b.multi_buffer && !b.need_wakeup,
+            "a later queue does not undo it"
+        );
+        let mut b = BindSummary::default();
+        b.add(true, true, None);
+        b.add(true, true, Some("late"));
+        assert_eq!(b.zero_copy_refused.as_deref(), Some("late"));
     }
 
     #[test]

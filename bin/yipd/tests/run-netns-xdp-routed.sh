@@ -47,7 +47,8 @@
 # - martian: direct, yipd on A only. B writes raw Ethernet frames to A's MAC
 #   (AF_PACKET) for A's listen port: from 127.0.0.1 and from A's own
 #   address the redirect program passes them to the kernel, which drops
-#   them (no AF_XDP delivery, kernel UDP +0); from 169.254.7.7 the shard
+#   and counts them (no AF_XDP delivery, kernel UDP +0, in_martian_src
+#   +10); from 169.254.7.7 the shard
 #   drops them and counts rx_martian; a wrong UDP checksum counts
 #   rx_bad_checksum; a well-formed one is delivered.
 #
@@ -568,6 +569,15 @@ run_jumbo_case() {
     UNDERLAY_MTU="$saved_mtu" XDP_MODE="$saved_mode"
 }
 
+# martian_src <ns>: the kernel's martian-source drop count in the namespace
+# (/proc/net/stat/rt_cache in_martian_src, summed over CPUs).
+martian_src() {
+    ip netns exec "$1" python3 -c 'import sys
+rows = [l.split() for l in open("/proc/net/stat/rt_cache")]
+c = rows[0].index("in_martian_src")
+print(sum(int(r[c], 16) for r in rows[1:]))'
+}
+
 # inject <ns> <if> <dst-mac> <src-ip> <dst-ip> <dport> <count> [bad]: write
 # <count> UDP frames from <src-ip> straight onto <if> (AF_PACKET), with a
 # correct UDP checksum unless "bad".
@@ -616,51 +626,53 @@ run_martian_case() {
     done
     mac="$(ip -n $NS_A -o link show a0 | sed -n 's/.*link\/ether \([0-9a-f:]*\).*/\1/p')"
     # <label> <src-ip> [bad]: inject n frames, then print the counter deltas
-    # "rx martian badsum kernel-in".
+    # "rx martian badsum kernel-in kernel-martian".
     probe() {
-        local r0 m0 b0 r1 m1 b1 k0 k1
+        local r0 m0 b0 r1 m1 b1 k0 k1 km0 km1
         r0="$(xsk_count "$TMP/a.sock" rx_packets)"
         m0="$(xsk_count "$TMP/a.sock" rx_martian)"
         b0="$(xsk_count "$TMP/a.sock" rx_bad_checksum)"
         read -r -a k0 <<<"$(udp_snmp $NS_A)"
+        km0="$(martian_src $NS_A)"
         inject $NS_B b0 "$mac" "$2" 10.51.0.1 $PORT $cnt ${3:-}
         sleep 1.5
         r1="$(xsk_count "$TMP/a.sock" rx_packets)"
         m1="$(xsk_count "$TMP/a.sock" rx_martian)"
         b1="$(xsk_count "$TMP/a.sock" rx_bad_checksum)"
         read -r -a k1 <<<"$(udp_snmp $NS_A)"
-        echo "$((r1 - r0)) $((m1 - m0)) $((b1 - b0)) $((k1[0] - k0[0]))"
+        km1="$(martian_src $NS_A)"
+        echo "$((r1 - r0)) $((m1 - m0)) $((b1 - b0)) $((k1[0] - k0[0])) $((km1 - km0))"
     }
     local got
     for src in 127.0.0.1 10.51.0.1; do
         got="$(probe "$src" "$src")"
-        echo "      from $src: AF_XDP rx, martian, bad checksum, kernel UDP in: $got"
-        if [ "$got" = "0 0 0 0" ]; then
-            echo "[PASS] $tag: from $src: passed to the kernel by the program and dropped there"
+        echo "      from $src: AF_XDP rx, rx_martian, rx_bad_checksum, kernel UDP in, kernel in_martian_src: $got"
+        if [ "$got" = "0 0 0 0 $cnt" ]; then
+            echo "[PASS] $tag: from $src: passed to the kernel by the program, dropped and counted there (in_martian_src)"
         else
-            fail "$tag: from $src: expected nothing delivered or counted, got $got"
+            fail "$tag: from $src: expected 0 0 0 0 $cnt, got $got"
         fi
     done
     got="$(probe ll 169.254.7.7)"
     echo "      from 169.254.7.7: $got"
-    if [ "$got" = "0 $cnt 0 0" ]; then
+    if [ "$got" = "0 $cnt 0 0 0" ]; then
         echo "[PASS] $tag: a link-local source is dropped and counted as martian by the shard"
     else
-        fail "$tag: link-local source: expected 0 $cnt 0 0, got $got"
+        fail "$tag: link-local source: expected 0 $cnt 0 0 0, got $got"
     fi
     got="$(probe bad 10.51.0.2 bad)"
     echo "      bad UDP checksum from 10.51.0.2: $got"
-    if [ "$got" = "0 0 $cnt 0" ]; then
+    if [ "$got" = "0 0 $cnt 0 0" ]; then
         echo "[PASS] $tag: a wrong UDP checksum is dropped and counted"
     else
-        fail "$tag: bad checksum: expected 0 0 $cnt 0, got $got"
+        fail "$tag: bad checksum: expected 0 0 $cnt 0 0, got $got"
     fi
     got="$(probe good 10.51.0.2)"
     echo "      well-formed from 10.51.0.2: $got"
-    if [ "$got" = "$cnt 0 0 0" ]; then
+    if [ "$got" = "$cnt 0 0 0 0" ]; then
         echo "[PASS] $tag: a well-formed datagram from the peer is delivered through the rings"
     else
-        fail "$tag: well-formed: expected $cnt 0 0 0, got $got"
+        fail "$tag: well-formed: expected $cnt 0 0 0 0, got $got"
     fi
     if [ "$FAILED" -ne 0 ]; then
         echo "--- yipd-a log"; cat "$TMP/a.log"

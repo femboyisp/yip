@@ -843,6 +843,52 @@ pub struct BindOpts {
     pub need_wakeup: bool,
 }
 
+/// What a bind with `flags` that succeeded gives: the mode, and whether it
+/// is multi-buffer and need-wakeup.
+pub(crate) fn bind_outcome(flags: u16) -> (XskBindMode, bool, bool) {
+    let mode = if flags & XDP_ZERO_COPY != 0 {
+        XskBindMode::ZeroCopy
+    } else {
+        XskBindMode::Copy
+    };
+    (
+        mode,
+        flags & XDP_USE_SG != 0,
+        flags & XDP_USE_NEED_WAKEUP != 0,
+    )
+}
+
+/// Keep a refused bind's error for the report: only the plain (no
+/// multi-buffer) attempt of each mode counts, as `XDP_USE_SG` alone being
+/// refused says nothing about the mode.
+pub(crate) fn note_bind_error(
+    flags: u16,
+    err: io::Error,
+    zero_copy: &mut Option<io::Error>,
+    copy: &mut Option<io::Error>,
+) {
+    if flags & XDP_USE_SG != 0 {
+        return;
+    }
+    if flags & XDP_ZERO_COPY != 0 {
+        *zero_copy = Some(err);
+    } else {
+        *copy = Some(err);
+    }
+}
+
+/// Why zero-copy is not in use on a socket bound in `mode`, when a
+/// zero-copy bind was tried and refused with `zero_copy`.
+pub(crate) fn zero_copy_refusal(
+    mode: XskBindMode,
+    zero_copy: Option<&io::Error>,
+) -> Option<String> {
+    match mode {
+        XskBindMode::ZeroCopy => None,
+        _ => zero_copy.map(ToString::to_string),
+    }
+}
+
 /// The `sxdp_flags` to try, in order, for a bind: zero-copy before copy
 /// (as `try_zero_copy`/`try_copy` allow), each with `XDP_USE_SG` first when
 /// `opts.sg`, every one with `XDP_USE_NEED_WAKEUP` when `opts.need_wakeup`.
@@ -1475,22 +1521,14 @@ impl XskSocket {
                 )
             };
             if rc == 0 {
-                let mode = if flags & XDP_ZERO_COPY != 0 {
-                    XskBindMode::ZeroCopy
-                } else {
-                    XskBindMode::Copy
-                };
+                let (mode, sg, need_wakeup) = bind_outcome(flags);
                 let fd = sock_guard.into_raw();
-                let zero_copy_refused = match mode {
-                    XskBindMode::ZeroCopy => None,
-                    _ => zero_copy_err.as_ref().map(ToString::to_string),
-                };
                 return Ok(Self {
                     fd,
                     mode,
-                    sg: flags & XDP_USE_SG != 0,
-                    need_wakeup: flags & XDP_USE_NEED_WAKEUP != 0,
-                    zero_copy_refused,
+                    sg,
+                    need_wakeup,
+                    zero_copy_refused: zero_copy_refusal(mode, zero_copy_err.as_ref()),
                     rx_ring: RxRing::new(UMEM_RING_SIZE),
                     tx_ring: TxRing::new(UMEM_RING_SIZE),
                     fill_ring: FillRing::new(UMEM_RING_SIZE),
@@ -1499,13 +1537,7 @@ impl XskSocket {
                 });
             }
             let e = io::Error::last_os_error();
-            if flags & XDP_USE_SG == 0 {
-                if flags & XDP_ZERO_COPY != 0 {
-                    zero_copy_err = Some(e);
-                } else {
-                    copy_err = Some(e);
-                }
-            }
+            note_bind_error(flags, e, &mut zero_copy_err, &mut copy_err);
         }
 
         if let Some(copy_err) = copy_err {
@@ -1830,6 +1862,51 @@ mod tests {
         assert_eq!(bind_attempts(true, false, nw_only), vec![zc + nw]);
         assert!(bind_attempts(false, false, both).is_empty());
         assert_eq!((XDP_USE_NEED_WAKEUP, XDP_USE_SG), (8, 16));
+    }
+
+    #[test]
+    fn a_bind_reports_what_its_flags_asked_for_and_why_zero_copy_was_not_used() {
+        let (zc, c, sg, nw) = (XDP_ZERO_COPY, XDP_COPY, XDP_USE_SG, XDP_USE_NEED_WAKEUP);
+        assert_eq!(
+            bind_outcome(zc + sg + nw),
+            (XskBindMode::ZeroCopy, true, true)
+        );
+        assert_eq!(bind_outcome(zc), (XskBindMode::ZeroCopy, false, false));
+        assert_eq!(bind_outcome(c + nw), (XskBindMode::Copy, false, true));
+        assert_eq!(bind_outcome(c + sg), (XskBindMode::Copy, true, false));
+
+        let e = |n| io::Error::from_raw_os_error(n);
+        let (mut z, mut k) = (None, None);
+        // A refused multi-buffer attempt is not kept.
+        note_bind_error(zc + sg + nw, e(libc::EOPNOTSUPP), &mut z, &mut k);
+        note_bind_error(c + sg + nw, e(libc::EOPNOTSUPP), &mut z, &mut k);
+        assert!(z.is_none() && k.is_none());
+        note_bind_error(zc + nw, e(libc::EINVAL), &mut z, &mut k);
+        assert_eq!(
+            z.as_ref().and_then(io::Error::raw_os_error),
+            Some(libc::EINVAL)
+        );
+        assert!(k.is_none());
+        note_bind_error(c, e(libc::EBUSY), &mut z, &mut k);
+        assert_eq!(
+            k.as_ref().and_then(io::Error::raw_os_error),
+            Some(libc::EBUSY)
+        );
+        assert_eq!(
+            z.as_ref().and_then(io::Error::raw_os_error),
+            Some(libc::EINVAL)
+        );
+
+        let refused = e(libc::EINVAL);
+        assert_eq!(
+            zero_copy_refusal(XskBindMode::ZeroCopy, Some(&refused)),
+            None
+        );
+        assert_eq!(
+            zero_copy_refusal(XskBindMode::Copy, Some(&refused)),
+            Some(refused.to_string())
+        );
+        assert_eq!(zero_copy_refusal(XskBindMode::Copy, None), None);
     }
 
     #[test]
