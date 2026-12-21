@@ -167,3 +167,34 @@ pub fn with_token<R>(token: &OwnedHandle, f: impl FnOnce() -> io::Result<R>) -> 
     }
     result
 }
+
+/// A pipe named `name` with the default security, as anyone could make it
+/// (owned by whoever runs this): a squatter on yipd's name.
+pub fn squat_pipe(name: &str) -> io::Result<OwnedHandle> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+    };
+    use windows_sys::Win32::System::Pipes::{
+        CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    };
+    let name = wide(name);
+    // SAFETY: NUL-terminated name; default security (null attributes).
+    let h = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE,
+            PIPE_UNLIMITED_INSTANCES,
+            4096,
+            4096,
+            0,
+            std::ptr::null(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a fresh handle nobody else owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(h) })
+}

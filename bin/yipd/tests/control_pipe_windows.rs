@@ -68,7 +68,7 @@ impl Drop for Server {
     }
 }
 
-/// A client: the pipe opened as a file, as `client_query` and yip-client do.
+/// A client: the pipe opened as `client_query` opens it.
 struct Client {
     writer: std::fs::File,
     reader: BufReader<std::fs::File>,
@@ -76,10 +76,7 @@ struct Client {
 
 impl Client {
     fn open(name: &str) -> std::io::Result<Self> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(name)?;
+        let file = yip_windows::pipe::connect(name)?;
         Ok(Self {
             writer: file.try_clone()?,
             reader: BufReader::new(file),
@@ -190,9 +187,9 @@ fn a_second_first_instance_is_refused() {
 }
 
 #[test]
-fn a_spare_instance_is_always_listening() {
+fn many_clients_at_once() {
     let server = Server::start();
-    // Many clients at once, none told the pipe is busy.
+    // Each gets its own instance (a busy moment is retried by `connect`).
     let mut clients: Vec<Client> = (0..8)
         .map(|_| Client::open(&server.name).unwrap())
         .collect();
@@ -255,4 +252,27 @@ fn an_interactive_local_user_gets_the_control_groups_role() {
     check_non_admin(&mut client);
     let ack = client.ask(r#"{"cmd":"subscribe","interval_ms":100}"#);
     assert_eq!(ack["ok"], true, "{ack}");
+}
+
+#[test]
+#[ignore = "creates a local user account; run on CI with --ignored"]
+fn a_name_squatted_by_another_user_is_refused() {
+    let user = TempLocalUser::create().unwrap();
+    let token = user.logon_interactive().unwrap();
+    let name = pipe_name();
+    let _squat = with_token(&token, || yip_windows::test_support::squat_pipe(&name)).unwrap();
+    // Clients see the pipe is not yipd's (owned by that user)...
+    let err = yip_windows::pipe::connect(&name).expect_err("a squatted pipe is refused");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+    assert!(err.to_string().contains("not yipd"), "{err}");
+    // ...and yipd will not serve under it.
+    let bind = ControlHandle::bind_with_roles(
+        &name,
+        &SocketAccess {
+            group: None,
+            mode: None,
+        },
+        &ControlRolesSpec::default(),
+    );
+    assert!(bind.is_err(), "bound a squatted name");
 }

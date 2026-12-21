@@ -146,18 +146,31 @@ pub(super) fn no_dataplane(cmd: &super::ControlCmd) -> ControlResponse {
     )
 }
 
+/// How long to wait after a failed accept: doubling from the first to the
+/// second.
+const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(50);
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(5);
+
 fn run_pipe_listener(
     mut listener: PipeListener,
     req_tx: Sender<ControlRequest>,
     roles: Arc<PipeRoles>,
     metrics: MetricsSlot,
 ) {
+    let mut backoff = ACCEPT_BACKOFF_MIN;
     loop {
+        // A failure here is the OS short of something (a handle, memory):
+        // wait and go on, as giving up would leave the daemon unreachable.
         let stream = match listener.accept() {
-            Ok(s) => s,
+            Ok(s) => {
+                backoff = ACCEPT_BACKOFF_MIN;
+                s
+            }
             Err(e) => {
-                eprintln!("yipd: control: pipe accept failed, no more clients: {e}");
-                break;
+                eprintln!("yipd: control: pipe accept failed, retrying in {backoff:?}: {e}");
+                thread::sleep(backoff);
+                backoff = (backoff * 2).min(ACCEPT_BACKOFF_MAX);
+                continue;
             }
         };
         let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
@@ -188,9 +201,14 @@ fn run_pipe_listener(
         };
         let tx = req_tx.clone();
         let metrics = metrics.clone();
-        thread::spawn(move || {
-            let _slot = slot;
-            handle_client(stream, tx, grant, metrics);
-        });
+        let spawned = thread::Builder::new()
+            .name("yipd-control-client".into())
+            .spawn(move || {
+                let _slot = slot;
+                handle_client(stream, tx, grant, metrics);
+            });
+        if let Err(e) = spawned {
+            eprintln!("yipd: control: cannot start a client thread: {e}");
+        }
     }
 }

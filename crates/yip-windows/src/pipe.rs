@@ -6,8 +6,9 @@
 //! - The first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so
 //!   binding fails if anyone else already holds the name.
 //! - `PIPE_REJECT_REMOTE_CLIENTS` on every instance.
-//! - A spare instance is always listening: the next one is created as soon
-//!   as a client connects, before the connected one is handed out.
+//! - The next instance is created as soon as a client connects, before the
+//!   connected one is handed out; [`connect`] retries on `ERROR_PIPE_BUSY`
+//!   for the moment in between.
 //! - [`PipeStream::client_identity`] reads who connected from the client's
 //!   token (by impersonating it just long enough to open it).
 //!
@@ -23,7 +24,8 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
-    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -46,7 +48,7 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 
 use crate::sddl::{control_pipe_sddl, PipeOwner};
 
-pub use crate::sid::process_is_local_system;
+pub use crate::sid::{process_is_local_system, process_may_serve};
 
 /// The pipe `yipd` listens on by default; yip-client's `DEFAULT_WINDOWS_PIPE`.
 pub const DEFAULT_CONTROL_PIPE: &str = r"\\.\pipe\yipd";
@@ -171,7 +173,17 @@ impl PipeListener {
     /// Create the first instance of pipe `name` (`\\.\pipe\...`), failing if
     /// the name is taken. Owned by LocalSystem when this process is
     /// LocalSystem, else by this token's default owner.
+    ///
+    /// Only LocalSystem or an elevated administrator may serve the pipe:
+    /// anyone else could create the first instance but not the next ones,
+    /// which the DACL keeps for SY and BA.
     pub fn bind(name: &str) -> io::Result<Self> {
+        if !process_may_serve()? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the control pipe needs yipd to run as LocalSystem or an elevated Administrator",
+            ));
+        }
         let owner = if process_is_local_system()? {
             PipeOwner::LocalSystem
         } else {
@@ -188,8 +200,10 @@ impl PipeListener {
         })
     }
 
-    /// Wait for the next client. Another instance is listening before this
-    /// returns, so clients arriving meanwhile do not see `ERROR_PIPE_BUSY`.
+    /// Wait for the next client. The next instance is created as soon as one
+    /// connects, before this returns; a client arriving in between sees
+    /// `ERROR_PIPE_BUSY` and retries (see [`connect`]). On an error the
+    /// connected instance is kept, so calling again picks it up.
     pub fn accept(&mut self) -> io::Result<PipeStream> {
         loop {
             let handle = self.next.as_raw_handle();
@@ -431,6 +445,49 @@ impl io::Write for PipeStream {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// What a control client asks for: the server may read who the client is
+/// (`SecurityIdentification`), never act as it.
+pub const CLIENT_SECURITY_QOS: u32 =
+    windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+
+/// Open the control pipe `name` as a client, as `yipctl` does:
+/// - at identification level ([`CLIENT_SECURITY_QOS`]), so even a rogue
+///   server cannot impersonate the user;
+/// - retrying for up to two seconds while every instance is busy;
+/// - only if the pipe is owned by LocalSystem or Administrators, which is
+///   what `yipd` creates; a pipe another user made under the name (while
+///   `yipd` is not running) is refused.
+pub fn connect(name: &str) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut tries = 0;
+    let file = loop {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(CLIENT_SECURITY_QOS)
+            .open(name)
+        {
+            Ok(f) => break f,
+            Err(e) if e.raw_os_error() == i32::try_from(ERROR_PIPE_BUSY).ok() && tries < 100 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let owner = crate::sid::handle_owner(file.as_raw_handle())?;
+    if !(owner.system || owner.admins) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{name} is owned by {}, not LocalSystem or Administrators: not yipd",
+                owner.sid
+            ),
+        ));
+    }
+    Ok(file)
 }
 
 #[cfg(test)]

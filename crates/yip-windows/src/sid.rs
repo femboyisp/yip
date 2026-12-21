@@ -159,3 +159,69 @@ pub fn process_is_local_system() -> io::Result<bool> {
     let token = process_token(TOKEN_QUERY)?;
     with_token_user(token.as_raw_handle(), is_system)
 }
+
+/// The owner of an object.
+pub(crate) struct Owner {
+    pub(crate) sid: String,
+    pub(crate) system: bool,
+    pub(crate) admins: bool,
+}
+
+/// Who owns the file (or pipe) `handle`, which must allow `READ_CONTROL`.
+pub(crate) fn handle_owner(handle: HANDLE) -> io::Result<Owner> {
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `handle` is live; `owner` points into `sd`, which is
+    // LocalAlloc'd and freed below after the last use of `owner`.
+    let rc = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &raw mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut sd,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(
+            i32::try_from(rc).unwrap_or(i32::MAX),
+        ));
+    }
+    let result = (|| {
+        let admins = Sid::well_known(WinBuiltinAdministratorsSid)?;
+        Ok(Owner {
+            // SAFETY: `owner` is a valid SID inside `sd`.
+            sid: unsafe { sid_string(owner) }?,
+            system: is_system(owner)?,
+            // SAFETY: both are valid SIDs.
+            admins: unsafe { EqualSid(owner, admins.as_psid()) } != 0,
+        })
+    })();
+    // SAFETY: allocated by GetSecurityInfo, freed once; `owner` is unused
+    // from here on.
+    unsafe { LocalFree(sd) };
+    result
+}
+
+/// Whether this process may serve the control pipe: it runs as
+/// LocalSystem or holds Administrators enabled (is elevated). Only they
+/// may create the pipe's further instances under its DACL.
+pub fn process_may_serve() -> io::Result<bool> {
+    if process_is_local_system()? {
+        return Ok(true);
+    }
+    let admins = Sid::well_known(WinBuiltinAdministratorsSid)?;
+    let mut member = 0;
+    // SAFETY: a null token means this thread's (or the process's) token;
+    // `admins` is a valid SID.
+    if unsafe { CheckTokenMembership(std::ptr::null_mut(), admins.as_psid(), &raw mut member) } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(member != 0)
+}

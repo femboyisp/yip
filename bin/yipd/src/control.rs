@@ -1894,13 +1894,10 @@ pub fn client_query(socket_path: &Path, cmd: ControlCmd) -> Result<ControlRespon
     };
     #[cfg(unix)]
     let stream = UnixStream::connect(socket_path).map_err(connect_err)?;
-    // A pipe opened as a file; it has no timeouts.
+    // A pipe opened as a file, checked to be yipd's (owned by LocalSystem
+    // or Administrators) and at identification level; it has no timeouts.
     #[cfg(windows)]
-    let stream = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(socket_path)
-        .map_err(connect_err)?;
+    let stream = yip_windows::pipe::connect(&socket_path.to_string_lossy()).map_err(connect_err)?;
     #[cfg(unix)]
     {
         stream
