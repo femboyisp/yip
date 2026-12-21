@@ -684,8 +684,7 @@ impl PeerManager {
         }
         if let Some(cert) = Cert::decode(responder_payload) {
             self.peers[idx].admitted_cert_not_after = Some(cert.not_after);
-            self.route_table_v4
-                .set_cert_routes_from_cert(self.peers[idx].pubkey, &cert);
+            self.install_cert_routes(self.peers[idx].pubkey, &cert);
         }
         // A direct rekey refreshes the peer's report of our address (#527);
         // through a relay, what a responder reports is not where we are.

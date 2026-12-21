@@ -349,8 +349,11 @@ impl PeerManager {
     /// digest gossips it.
     pub(super) fn publish_reflexive(&mut self) {
         if let Some(m) = self.membership.as_ref() {
+            // Not ourselves: our own report never arrives, so a root
+            // that is the mesh's only root still learns from members.
+            let me = self.local_pub;
             self.reflexive
-                .set_roots(m.roots().iter().map(|(pk, _)| *pk));
+                .set_roots(m.roots().iter().map(|(pk, _)| *pk).filter(|pk| *pk != me));
         }
         let Some(agreed) = self.reflexive.update() else {
             return;

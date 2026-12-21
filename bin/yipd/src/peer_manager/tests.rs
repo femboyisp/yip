@@ -6387,7 +6387,7 @@ fn install_shard_epoch_replicates_cert_routes_v4_to_worker_shard() {
     let (mut shard0, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], 1_000);
     let peer_pk = shard0.peers[0].pubkey;
     let route = (std::net::Ipv4Addr::new(10, 42, 0, 2), 32);
-    shard0.route_table_v4.set_cert_routes(peer_pk, vec![route]);
+    shard0.install_owned_v4_routes(peer_pk, vec![route]);
     assert_eq!(shard0.route_table_v4.cert_routes_for(&peer_pk), vec![route]);
 
     // Build a SessionEpochMsg carrying cert_routes_v4 and install it on a worker shard.
