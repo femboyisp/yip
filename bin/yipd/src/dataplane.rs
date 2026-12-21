@@ -7052,6 +7052,19 @@ mod tests {
         assert_eq!(a.bh.holdoff_ms, 1_000, "a minute later");
     }
 
+    /// Suspected large losses start a check once the hold-off has run out,
+    /// at that exact millisecond, not before.
+    #[test]
+    fn a_check_starts_when_the_hold_off_ends() {
+        let (mut a, _b) = pair_for_black_hole();
+        a.blackhole_check_done(100_000, false);
+        let until = a.bh.holdoff_until_ms;
+        a.bh.suspect_large = BH_SUSPECT_LARGE;
+        a.bh.suspect_sym = a.transport.symbol_size();
+        assert!(a.blackhole_check(until - 1).is_none(), "held off");
+        assert!(a.blackhole_check(until).is_some(), "hold-off over");
+    }
+
     /// Turning the check on again keeps a check in progress; turning it off
     /// drops it.
     #[test]
