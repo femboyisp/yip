@@ -620,6 +620,38 @@ fn discovery_dynamic_ping_obfuscated() {
 }
 
 #[test]
+fn nat_address_learning_ping() {
+    // Requires root: netns creation + TUN devices + NAT routers (iptables).
+    let is_root = have_root();
+    if !is_root {
+        eprintln!("SKIP nat_address_learning_ping: needs root (run under sudo in CI)");
+        return;
+    }
+    let yip_ca = yip_ca_bin();
+    if !yip_ca.exists() {
+        eprintln!(
+            "SKIP nat_address_learning_ping: yip-ca binary not found at {}; \
+             run `cargo build -p yip-ca` first",
+            yip_ca.display()
+        );
+        return;
+    }
+    let yipd = env!("CARGO_BIN_EXE_yipd");
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/run-netns-nat-learn.sh");
+    let status = Command::new("bash")
+        .arg(script)
+        .arg(yipd)
+        .arg(&yip_ca)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "NAT address learning netns test failed (#527: a member behind NAT did not \
+         publish its learned address, or the two NATed members did not tunnel directly)"
+    );
+}
+
+#[test]
 fn hole_punch_ping() {
     // Requires root: netns creation + TUN devices + yip-rendezvous + NAT.
     let is_root = have_root();

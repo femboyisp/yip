@@ -149,6 +149,16 @@ impl Cert {
     /// Parse a full certificate (body + `ca_sig`), or `None` if
     /// malformed/truncated/has trailing bytes.
     pub fn decode(buf: &[u8]) -> Option<Cert> {
+        match Self::decode_prefix(buf)? {
+            (cert, used) if used == buf.len() => Some(cert),
+            _ => None,
+        }
+    }
+
+    /// Parse a certificate at the start of `buf` and return it with the
+    /// number of bytes it took, ignoring whatever follows. `None` if `buf`
+    /// does not start with a whole certificate.
+    pub fn decode_prefix(buf: &[u8]) -> Option<(Cert, usize)> {
         let mut pos = 0usize;
         let version = *buf.get(pos)?;
         pos += 1;
@@ -177,19 +187,19 @@ impl Cert {
         }
         let ca_sig: [u8; 64] = buf.get(pos..pos + 64)?.try_into().ok()?;
         pos += 64;
-        if pos != buf.len() {
-            return None;
-        }
-        Some(Cert {
-            version,
-            member_pubkey,
-            member_sign_pubkey,
-            network_id,
-            not_before,
-            not_after,
-            tags,
-            ca_sig,
-        })
+        Some((
+            Cert {
+                version,
+                member_pubkey,
+                member_sign_pubkey,
+                network_id,
+                not_before,
+                not_after,
+                tags,
+                ca_sig,
+            },
+            pos,
+        ))
     }
 }
 
@@ -283,7 +293,9 @@ impl RootSet {
     }
 }
 
-pub(crate) fn put_addr(out: &mut Vec<u8>, addr: &SocketAddr) {
+/// Append `addr` as `family (4|6) || ip || port (BE)`: 7 or 19 bytes. The
+/// encoding records and root sets use.
+pub fn put_addr(out: &mut Vec<u8>, addr: &SocketAddr) {
     match addr.ip() {
         IpAddr::V4(ip) => {
             out.push(4);
@@ -297,7 +309,8 @@ pub(crate) fn put_addr(out: &mut Vec<u8>, addr: &SocketAddr) {
     out.extend_from_slice(&addr.port().to_be_bytes());
 }
 
-pub(crate) fn take_addr(buf: &[u8]) -> Option<(SocketAddr, usize)> {
+/// Read a [`put_addr`] address from the start of `buf`, with the bytes it took.
+pub fn take_addr(buf: &[u8]) -> Option<(SocketAddr, usize)> {
     let (&fam, rest) = buf.split_first()?;
     let (ip, used): (IpAddr, usize) = match fam {
         4 => {
@@ -450,6 +463,43 @@ mod tests {
     fn signed(k: &SigningKey, mut rs: RootSet) -> RootSet {
         rs.ca_sig = k.sign(&rootset_signing_body(&rs)).to_bytes();
         rs
+    }
+
+    #[test]
+    fn decode_prefix_reports_where_the_cert_ends() {
+        // #527: a handshake payload carries fields after the cert.
+        let cert = Cert {
+            version: 1,
+            member_pubkey: [1u8; 32],
+            member_sign_pubkey: [2u8; 32],
+            network_id: [3u8; 16],
+            not_before: 4,
+            not_after: 5,
+            tags: vec![(TAG_NODE_IPV4, vec![10, 0, 0, 1, 24])],
+            ca_sig: [6u8; 64],
+        };
+        let mut buf = Vec::new();
+        cert.encode(&mut buf);
+        let len = buf.len();
+        assert_eq!(Cert::decode_prefix(&buf), Some((cert.clone(), len)));
+        buf.extend_from_slice(&[9, 9, 9]);
+        assert_eq!(Cert::decode_prefix(&buf), Some((cert.clone(), len)));
+        assert_eq!(Cert::decode(&buf), None, "decode still refuses extra bytes");
+        assert_eq!(Cert::decode_prefix(&buf[..len - 1]), None);
+        assert_eq!(Cert::decode_prefix(&[]), None);
+    }
+
+    #[test]
+    fn the_address_codec_round_trips_both_families() {
+        for a in ["198.51.100.7:443", "[2001:db8::7]:65535"] {
+            let addr: SocketAddr = a.parse().unwrap();
+            let mut out = vec![0xee];
+            put_addr(&mut out, &addr);
+            assert_eq!(out.len(), 1 + if addr.is_ipv4() { 7 } else { 19 });
+            assert_eq!(take_addr(&out[1..]), Some((addr, out.len() - 1)));
+            assert_eq!(take_addr(&out[1..out.len() - 1]), None, "truncated");
+        }
+        assert_eq!(take_addr(&[5, 1, 2, 3, 4, 0, 1]), None, "unknown family");
     }
 
     #[test]

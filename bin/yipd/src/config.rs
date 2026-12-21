@@ -214,6 +214,9 @@ pub struct Config {
     /// the listen address, or with a wildcard listen every usable interface
     /// address (#515).
     pub advertise: Vec<SocketAddr>,
+    /// Whether a mesh member learns its public address from what its peers
+    /// report (`learn_address=`, default `true`, #527).
+    pub learn_address: bool,
     /// TUN/TAP device name (e.g. `"yip0"`).
     pub device: String,
     /// Tunnel mode selected from `device_kind=tun|tap` (`tun` by default).
@@ -369,6 +372,7 @@ impl std::fmt::Debug for Config {
             .field("listen", &self.listen)
             .field("listen_port_auto", &self.listen_port_auto)
             .field("advertise", &self.advertise)
+            .field("learn_address", &self.learn_address)
             .field("device", &self.device)
             .field("device_kind", &self.device_kind)
             .field("rendezvous", &self.rendezvous)
@@ -1084,6 +1088,7 @@ impl Config {
         let mut listen: Option<SocketAddr> = None;
         let mut listen_port_auto = false;
         let mut advertise: Vec<SocketAddr> = Vec::new();
+        let mut learn_address = true;
         let mut device: Option<String> = None;
         let mut device_kind = TunnelMode::default();
         let mut rendezvous: Option<Rendezvous> = None;
@@ -1266,6 +1271,7 @@ impl Config {
                         ));
                     }
                 }
+                "learn_address" => learn_address = parse_bool_key("learn_address", val)?,
                 "device" => device = Some(val.trim_matches(|c| c == '"' || c == '\'').to_owned()),
                 "device_kind" => device_kind = TunnelMode::parse_device_kind(val)?,
                 "rendezvous" => {
@@ -2043,6 +2049,7 @@ impl Config {
             listen,
             listen_port_auto,
             advertise,
+            learn_address,
             device: device.ok_or_else(|| missing("device"))?,
             device_kind,
             rendezvous,

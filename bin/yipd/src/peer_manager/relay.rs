@@ -411,7 +411,8 @@ impl PeerManager {
         // Present our cert in msg2 (2c mutual proof); empty when membership is
         // None. The relayed peer was resolved via `by_node`, so it is already a
         // configured/root/admitted peer (always-admit) — the `remote_static`
-        // pubkey match below is the admission check, as in 2b.
+        // pubkey match below is the admission check, as in 2b. No observed
+        // address (#527): a relayed Init comes from the relay, not the peer.
         let resp_payload = self
             .membership
             .as_ref()
@@ -485,7 +486,7 @@ impl PeerManager {
                 if !self.is_root(remote_static)
                     && !self.responder_cert_ok(initiator_cert, remote_static)
                 {
-                    self.drop_session(idx, now_ms);
+                    self.revoke_session(idx, now_ms);
                     return DispatchOut::None;
                 }
                 // #34/#36: a direct-established (relay==false) peer receiving a
@@ -656,8 +657,12 @@ impl PeerManager {
         };
         match handshaking.hs.read_response(dg) {
             Ok((established, responder_payload)) => {
+                // An address reported over the relay is ignored (#527): the
+                // responder saw the relay, not us.
+                let (responder_payload, _) =
+                    crate::handshake::parse_resp_payload(&responder_payload);
                 if !self.is_root(self.peers[idx].pubkey)
-                    && !self.responder_cert_ok(&responder_payload, self.peers[idx].pubkey)
+                    && !self.responder_cert_ok(responder_payload, self.peers[idx].pubkey)
                 {
                     eprintln!("peer_manager: relayed responder cert rejected");
                     return DispatchOut::None;
@@ -682,7 +687,7 @@ impl PeerManager {
                 }
                 self.by_tag.insert(dp.conn_tag(), idx);
                 self.peers[idx].session_obf_key = sess_obf;
-                let decoded_resp_cert = Cert::decode(&responder_payload);
+                let decoded_resp_cert = Cert::decode(responder_payload);
                 self.peers[idx].admitted_cert_not_after =
                     decoded_resp_cert.as_ref().map(|c| c.not_after);
                 if let Some(ref cert) = decoded_resp_cert {

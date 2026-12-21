@@ -235,6 +235,10 @@ impl PeerManager {
         }
         self.peers[idx].state = PeerSessionState::Idle;
         self.peers[idx].path.reset(now_ms);
+        // Its report of our address stops counting a grace period later
+        // (#527), unless the session comes back first.
+        let pubkey = self.peers[idx].pubkey;
+        self.reflexive.session_dropped(&pubkey, now_ms);
         self.peers[idx].admitted_cert_not_after = None;
         self.peer_stats_dirty = true;
         if self.num_shards > 1 && self.shard_id == 0 {
@@ -243,6 +247,16 @@ impl PeerManager {
                     self.peers[idx].pubkey,
                 ));
         }
+    }
+
+    /// Tear down peer `idx`'s session because it is no longer an admitted
+    /// member (revoked, cert expired, removed): unlike an ordinary drop, its
+    /// report of our address stops counting at once (#527).
+    pub(super) fn revoke_session(&mut self, idx: usize, now_ms: u64) {
+        self.drop_session(idx, now_ms);
+        let pubkey = self.peers[idx].pubkey;
+        self.reflexive.forget(&pubkey);
+        self.publish_reflexive();
     }
 
     /// Tear down a peer's session on a worker shard when Shard 0 broadcasts
@@ -259,26 +273,42 @@ impl PeerManager {
         dg: &[u8],
         now_ms: u64,
     ) -> DispatchOut<'_> {
-        // Present our cert in msg2 (2c); empty when membership is None.
-        let resp_payload = self
+        // Present our cert in msg2 (2c); empty when membership is None. With
+        // it, tell the initiator the address its Init came from (#527): this
+        // Init arrived directly, so `src` is its public (NAT) address.
+        let cert = self
             .membership
             .as_ref()
             .map(Membership::own_cert_bytes)
             .unwrap_or_default();
-        let (established, resp_pkt, remote_static, initiator_payload) =
-            match HandshakeState::start_responder_with_kem(
-                &self.local_priv,
-                dg,
-                &resp_payload,
-                self.default_kem,
-            ) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("peer_manager: start_responder failed: {e}");
-                    self.metrics.record_handshake_failure();
-                    return DispatchOut::None;
-                }
-            };
+        let mut resp_payload = crate::handshake::frame_resp_payload(&cert, Some(src));
+        // The field must not cost an obfuscated msg2 its padding: past
+        // `OBF_MTU_BUDGET` it gets none, and a padded handshake is what tells
+        // the network key's wrapping apart (#472). A large msg2 (a PQ cert,
+        // an IPv6 address) goes without the field: the peer learns its
+        // address from others.
+        if self.obf_key.is_some()
+            && obf_pad_max(
+                PacketType::HandshakeResp as u8,
+                crate::handshake::resp_pkt_len(resp_payload.len()),
+            ) == 0
+        {
+            resp_payload = crate::handshake::frame_resp_payload(&cert, None);
+        }
+        let started = HandshakeState::start_responder_with_kem(
+            &self.local_priv,
+            dg,
+            &resp_payload,
+            self.default_kem,
+        );
+        let (established, resp_pkt, remote_static, initiator_payload) = match started {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("peer_manager: start_responder failed: {e}");
+                self.metrics.record_handshake_failure();
+                return DispatchOut::None;
+            }
+        };
 
         // #34: the msg1 payload is [ts || cert]. Split the anti-replay label
         // off; the cert remainder is what admission checks. Too short to hold
@@ -355,13 +385,12 @@ impl PeerManager {
                 if !self.is_root(remote_static)
                     && !self.responder_cert_ok(initiator_cert, remote_static)
                 {
-                    self.drop_session(idx, now_ms);
+                    self.revoke_session(idx, now_ms);
                     return DispatchOut::None;
                 }
                 if let Some(cert) = Cert::decode(initiator_cert) {
                     self.peers[idx].admitted_cert_not_after = Some(cert.not_after);
-                    self.route_table_v4
-                        .set_cert_routes_from_cert(remote_static, &cert);
+                    self.install_cert_routes(remote_static, &cert);
                 }
                 let init_eph = crate::handshake::init_ephemeral(dg).expect(
                     "start_responder already parsed dg's msg1; its leading 32 bytes are `e`",
@@ -430,8 +459,7 @@ impl PeerManager {
                 self.peers[idx].admitted_cert_not_after =
                     decoded_init_cert.as_ref().map(|c| c.not_after);
                 if let Some(ref cert) = decoded_init_cert {
-                    self.route_table_v4
-                        .set_cert_routes_from_cert(remote_static, cert);
+                    self.install_cert_routes(remote_static, cert);
                 }
                 self.peers[idx].cached_resp = Some(resp_pkt.clone());
                 self.peers[idx].cached_resp_init_eph = crate::handshake::init_ephemeral(dg);
@@ -508,8 +536,10 @@ impl PeerManager {
 
         match handshaking.hs.read_response(dg) {
             Ok((established, responder_payload)) => {
+                let (responder_payload, observed) =
+                    crate::handshake::parse_resp_payload(&responder_payload);
                 if !self.is_root(self.peers[idx].pubkey)
-                    && !self.responder_cert_ok(&responder_payload, self.peers[idx].pubkey)
+                    && !self.responder_cert_ok(responder_payload, self.peers[idx].pubkey)
                 {
                     // Responder failed to prove membership: do not establish.
                     // State was already reverted to `Idle`; `pending_tun` stays
@@ -538,13 +568,16 @@ impl PeerManager {
                 }
                 self.by_tag.insert(dp.conn_tag(), idx);
                 self.peers[idx].session_obf_key = sess_obf;
-                let decoded_resp_cert = Cert::decode(&responder_payload);
+                let decoded_resp_cert = Cert::decode(responder_payload);
                 self.peers[idx].admitted_cert_not_after =
                     decoded_resp_cert.as_ref().map(|c| c.not_after);
                 if let Some(ref cert) = decoded_resp_cert {
-                    self.route_table_v4
-                        .set_cert_routes_from_cert(self.peers[idx].pubkey, cert);
+                    let pk = self.peers[idx].pubkey;
+                    self.install_cert_routes(pk, cert);
                 }
+                // The responder is authenticated (Noise IK) and admitted:
+                // count its report of our address (#527).
+                self.learn_reflexive(idx, observed, now_ms);
                 // `src` == this peer's `endpoint` (matched above). Commit the
                 // path stage we completed over (Direct or Punched); a relayed
                 // resp is handled by `relayed_handshake_resp` instead.
