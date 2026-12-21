@@ -169,6 +169,11 @@ pub struct Transport {
     /// Copies the latest planned object is owed (see
     /// [`Self::take_deferred_copies`]).
     deferred_copies: u32,
+    /// Builds deferred copies: [`Self::copy_symbol`] encodes the source again
+    /// to reach one repair symbol, which must not count as sent.
+    copy_encoder: FecEncoder,
+    /// Copies built by [`Self::copy_symbol`], for [`Self::total_symbols_tx`].
+    copies_built: u64,
 }
 
 /// Measured loss, averaged, above which a young TCP connection's packets get
@@ -200,6 +205,9 @@ impl Transport {
             retransmit_symbols: 0,
             defer_copies: false,
             deferred_copies: 0,
+            // Grown on first use: most transports never build a copy.
+            copy_encoder: FecEncoder::with_arena_capacity(0, 0),
+            copies_built: 0,
         }
     }
 
@@ -362,11 +370,12 @@ impl Transport {
             return None;
         }
         let mut syms = self
-            .encoder
+            .copy_encoder
             .repair_with_id(ciphertext, params, object_id, index);
         if syms.len() != 1 + index as usize {
             return None;
         }
+        self.copies_built = self.copies_built.saturating_add(1);
         syms.pop()
     }
 
@@ -622,9 +631,12 @@ impl Transport {
         self.controllers = Self::default_controllers();
     }
 
-    /// Total count of FEC symbols produced by the encoder.
+    /// Total count of FEC symbols produced by the encoder, deferred copies
+    /// included.
     pub fn total_symbols_tx(&self) -> u64 {
-        self.encoder.symbols_encoded()
+        self.encoder
+            .symbols_encoded()
+            .saturating_add(self.copies_built)
     }
 
     /// Total number of objects reconstructed via repair/parity shards across all classes.
@@ -1347,6 +1359,7 @@ mod tests {
                 assert_eq!(copy, inline[index as usize], "{class:?} #{index}");
             }
             assert_eq!(t.retransmit_symbols(), 3, "copies are not retransmissions");
+            assert_eq!(t.total_symbols_tx(), 3 + 2, "each copy counts once");
             assert!(
                 t.copy_symbol(&ct, class, 42, 0).is_none(),
                 "index 0 is the source"

@@ -126,12 +126,12 @@ const SENT_LOG_CAPACITY: usize = 32_768;
 const RETX_BUFFER_MAX: usize = 32_768;
 const RETX_BUFFER_TTL_MS: u64 = 2000;
 
-// A retransmission is the whole object plus this many repair symbols. The
-// first goes alone: a repair copy only spares the loss rate's share of
-// retransmissions a second round trip, at a symbol each, and drops at a full
-// bottleneck are answered at twice the load (#522). A repeat means the last
-// one did not get through, so it carries two copies, spaced on the copy line.
-const RETX_REPAIR_FIRST: u32 = 0;
+// A retransmission is the whole object plus this many repair symbols, so it
+// survives losses of its own: alone, a lost retransmission holds the inner
+// TCP's data for another round trip (#522: 1-10% random loss ran 10-35% slower).
+// A repeat means the last one did not get through. For a one-symbol object the
+// repair symbols are copies, and go on the copy line rather than right behind it.
+const RETX_REPAIR_FIRST: u32 = 1;
 const RETX_REPAIR_REPEAT: u32 = 2;
 
 // Retransmission budget: at most 2/5 of the symbols originally sent, plus a
@@ -4392,11 +4392,15 @@ mod tests {
         stock_retx(&mut a, 2, 0);
         a.rtt.on_send(1, 0);
         // Round trip of 100 ms, and the first NACK for counter 0.
-        assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 100), 1, "k=1 alone");
-        assert!(
-            a.copy_line.is_empty(),
-            "a first retransmission owes no copy"
+        assert_eq!(
+            feed_report(&mut a, &mut b, 1, vec![0], 100),
+            1,
+            "k=1 now..."
         );
+        assert_eq!(a.copy_line.len(), 1, "...and one copy owed behind it");
+        let mut first = Vec::new();
+        a.take_copies(100 + COPY_GAP_MS, &mut first);
+        assert_eq!(first.len(), 1);
         assert_eq!(a.rtt.srtt_ms(), Some(100));
         assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 110), 0);
         assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 174), 0);
@@ -4417,7 +4421,11 @@ mod tests {
         assert_eq!(out.len(), 2, "the second after twice the gap");
         assert!(out.iter().all(|d| d.fate == 1), "copies of object 1");
         assert_eq!(a.arq_retx_count, 2);
-        assert_eq!(a.transport.retransmit_symbols(), 4, "1 + 1 + 2 copies");
+        assert_eq!(
+            a.transport.retransmit_symbols(),
+            5,
+            "1 + 1 copy, then 1 + 2 copies"
+        );
     }
 
     /// #522: a one-symbol packet's copy waits on the copy line for
@@ -4566,25 +4574,28 @@ mod tests {
             let missing = (i * nacks..(i + 1) * nacks).collect();
             sent += feed_report(&mut a, &mut b, 1_999, missing, 1 + i);
         }
+        // Each retransmission is charged for itself and its copy; the copy
+        // waits on the copy line.
+        let per = RETX_COST_PER_SYMBOL * (1 + RETX_REPAIR_FIRST);
         assert_eq!(
             sent,
-            usize::try_from(RETX_BUDGET_START / RETX_COST_PER_SYMBOL).unwrap(),
+            usize::try_from(RETX_BUDGET_START / per).unwrap(),
             "exactly the starting budget"
         );
+        assert_eq!(a.copy_line.len(), sent, "one copy owed per retransmission");
         assert_eq!(feed_report(&mut a, &mut b, 1_999, vec![1_990], 50), 0);
 
-        // Five datagrams sent earn two repair symbols: one retransmission.
+        // Five packets sent earn the two symbols of one retransmission. The
+        // owed copies go out behind them, and earn nothing.
         let mut out = Vec::new();
         let mut inner = vec![0u8; 60];
         inner[0] = 0x45;
-        for _ in 0..100 {
-            if out.len() >= 5 {
-                break;
-            }
+        for _ in 0..5 {
             a.on_tun_into(&inner, 60, &mut out);
         }
-        assert!(out.len() >= 5, "sending produces datagrams");
+        assert_eq!(out.len(), 5 + sent, "five packets, then every copy due");
         assert_eq!(feed_report(&mut a, &mut b, 1_999, vec![1_990], 70), 1);
+        assert_eq!(feed_report(&mut a, &mut b, 1_999, vec![1_991], 71), 0);
     }
 
     /// Gaps wait for a repair round trip only while one could be coming.
