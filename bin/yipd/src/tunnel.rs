@@ -344,31 +344,8 @@ pub fn run(mut config: Config) -> io::Result<()> {
     } else {
         None
     };
-    // Build the mesh membership directory (2c) only when the full mesh config is
-    // present (a trusted CA set, our cert, the signed root set, our record-
-    // signing key, and the network id). Absent any of these, membership is
-    // `None` and `PeerManager` is pure-2a/2b. `own_endpoints` seeds our own
-    // gossip record with our bound address.
-    let membership = match (
-        &config.cert,
-        &config.roots,
-        config.member_sign_private,
-        config.network_id,
-    ) {
-        (Some(cert), Some(roots), Some(sign_priv), Some(network_id))
-            if !config.ca_public.is_empty() =>
-        {
-            Some(crate::membership::Membership::new(
-                config.ca_public.clone(),
-                network_id,
-                cert.clone(),
-                sign_priv,
-                roots.clone(),
-                crate::membership::own_endpoints(config.listen, cert, &config.advertise),
-            ))
-        }
-        _ => None,
-    };
+    // Build the mesh membership directory (2c) with our bound address.
+    let membership = build_membership(&config);
     let signer = membership.as_ref().map(|m| m.registration_signer());
     let mut manager = PeerManager::new(
         config.local_private,
@@ -651,6 +628,40 @@ pub fn run(mut config: Config) -> io::Result<()> {
     }
 }
 
+/// Builds the mesh membership directory (2c) only when the full mesh config is
+/// present (a trusted CA set, our cert, the signed root set, our record-
+/// signing key, and the network id). Absent any of these, membership is
+/// `None` and `PeerManager` is pure-2a/2b. `own_endpoints` seeds our own
+/// gossip record with `config.listen`, so call this after binding. Both the
+/// single-shard path ([`run`]) and the sharded path
+/// (`sharding::create_peer_manager`) call this, so `advertise=` pins the
+/// published endpoints on both (#527).
+pub(crate) fn build_membership(config: &Config) -> Option<crate::membership::Membership> {
+    match (
+        &config.cert,
+        &config.roots,
+        config.member_sign_private,
+        config.network_id,
+    ) {
+        (Some(cert), Some(roots), Some(sign_priv), Some(network_id))
+            if !config.ca_public.is_empty() =>
+        {
+            let mut m = crate::membership::Membership::new(
+                config.ca_public.clone(),
+                network_id,
+                cert.clone(),
+                sign_priv,
+                roots.clone(),
+                crate::membership::own_endpoints(config.listen, cert, &config.advertise),
+            );
+            // `advertise=` overrides any address learned from peers (#527).
+            m.set_endpoints_fixed(!config.advertise.is_empty());
+            Some(m)
+        }
+        _ => None,
+    }
+}
+
 /// Applies every per-node setting from `config` to a `PeerManager`. Both
 /// the single-shard path ([`run`]) and each shard of the sharded path
 /// (`sharding::create_peer_manager`) call this, so a setting cannot reach
@@ -679,6 +690,7 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
     }
     manager.set_cover_traffic_ms(config.cover_traffic_ms);
     manager.set_kem(config.kem);
+    manager.set_learn_address(config.learn_address);
     manager.set_traffic_defense(config.traffic_defense.clone());
     manager.set_cert_override(config.cert_override.clone());
     if owns_membership {

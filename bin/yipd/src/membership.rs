@@ -19,6 +19,7 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use yip_membership::record;
 use yip_membership::{node_addr, node_id, Cert, GossipMsg, NodeId, Record, RootSet};
@@ -74,10 +75,10 @@ const MAX_GOSSIP_RECORDS_LEN: usize = 1_392;
 ///   = 1 + 1 + 2 + 960 + 11 + 28 = 1003, well under 1200.
 const MAX_GOSSIP_DIGEST_ENTRIES: usize = 40;
 
-/// The `seq` a node's own record starts at. Zero is fine: `ingest_record`'s
-/// seq-supersession means any received record for our own `node_id` with a
-/// higher seq would be a stale/duplicate broadcast of ourselves, which is
-/// harmless to skip; only *we* are the source of truth for our own record.
+/// The `seq` a node's own record starts at. Zero is fine: a received record
+/// for our own `node_id` with a higher seq is an earlier run's (from before
+/// a restart), and `insert_if_newer` re-signs ours above it instead of
+/// adopting it; only *we* are the source of truth for our own record.
 const INITIAL_SEQ: u64 = 0;
 
 /// A resolved member: its data-plane public key and last-known reachable
@@ -114,7 +115,6 @@ pub fn own_endpoints_from(
     own_v4: Option<std::net::Ipv4Addr>,
     own_routes_v4: &[(std::net::Ipv4Addr, u8)],
 ) -> Vec<SocketAddr> {
-    use std::net::IpAddr;
     let port = listen.port();
     if port == 0 {
         return Vec::new();
@@ -125,27 +125,9 @@ pub fn own_endpoints_from(
     let v4_only = listen.is_ipv4();
     let mut out: Vec<SocketAddr> = Vec::new();
     for ip in host_addrs {
-        let usable = match ip {
-            IpAddr::V4(a) => {
-                !a.is_loopback()
-                    && !a.is_link_local()
-                    && !a.is_multicast()
-                    && !a.is_unspecified()
-                    && !a.is_broadcast()
-                    && !is_local(IpAddr::V4(*a))
-                    && Some(*a) != own_v4
-                    && !own_routes_v4.iter().any(|&(net, len)| v4_in(*a, net, len))
-            }
-            IpAddr::V6(a) => {
-                !v4_only
-                    && !a.is_loopback()
-                    && !a.is_unicast_link_local()
-                    && !a.is_multicast()
-                    && !a.is_unspecified()
-                    && !is_local(IpAddr::V6(*a))
-                    && *a != own_v6
-            }
-        };
+        let usable = (ip.is_ipv4() || !v4_only)
+            && not_own(*ip, own_v6, own_v4, own_routes_v4)
+            && publishable_ip(*ip);
         let ep = SocketAddr::new(*ip, port);
         if usable && !out.contains(&ep) {
             out.push(ep);
@@ -154,6 +136,48 @@ pub fn own_endpoints_from(
     dial_order(&mut out);
     out.truncate(MAX_OWN_ENDPOINTS);
     out
+}
+
+/// An address a member may be told to dial: not loopback, link-local,
+/// multicast, unspecified, broadcast or private ([`is_local`]). An
+/// IPv4-mapped IPv6 address is judged as the IPv4 address it carries.
+pub fn publishable_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip.to_canonical() {
+        IpAddr::V4(a) => {
+            !a.is_loopback()
+                && !a.is_link_local()
+                && !a.is_multicast()
+                && !a.is_unspecified()
+                && !a.is_broadcast()
+                && !is_local(IpAddr::V4(a))
+        }
+        IpAddr::V6(a) => {
+            !a.is_loopback()
+                && !a.is_unicast_link_local()
+                && !a.is_multicast()
+                && !a.is_unspecified()
+                && !is_local(IpAddr::V6(a))
+        }
+    }
+}
+
+/// Whether `ip` is none of this node's own mesh addresses (`own_v6`,
+/// `own_v4`, which live on the tunnel device) and lies in no subnet it routes
+/// into the mesh (`own_routes_v4`): a peer routing that subnet through its
+/// tunnel would send the outer packets into the tunnel.
+fn not_own(
+    ip: std::net::IpAddr,
+    own_v6: Ipv6Addr,
+    own_v4: Option<std::net::Ipv4Addr>,
+    own_routes_v4: &[(std::net::Ipv4Addr, u8)],
+) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(a) => {
+            Some(a) != own_v4 && !own_routes_v4.iter().any(|&(net, len)| v4_in(a, net, len))
+        }
+        std::net::IpAddr::V6(a) => a != own_v6,
+    }
 }
 
 fn v4_in(a: std::net::Ipv4Addr, net: std::net::Ipv4Addr, len: u8) -> bool {
@@ -250,8 +274,17 @@ pub struct Membership {
     directory: HashMap<NodeId, Record>,
     by_addr: HashMap<Ipv6Addr, NodeId>,
     /// `cert.node_ipv4 -> node_id`, for members addressed by mesh IPv4
-    /// (#515). Like `by_addr`, kept in sync on every insert/evict.
+    /// (#515). One owner per address, recomputed from every record that
+    /// claims it on each insert/evict ([`Self::recompute_v4`]): the cert
+    /// issued last (`not_before`) owns it, whatever the gossip order or
+    /// `seq`, and an exact tie leaves it with no owner.
     by_v4: HashMap<std::net::Ipv4Addr, NodeId>,
+    /// Addresses claimed by two certs issued at the same second: no owner,
+    /// warned about once until resolved.
+    v4_contested: std::collections::HashSet<std::net::Ipv4Addr>,
+    /// Bumped whenever `by_v4` or `v4_contested` changes, so the peer
+    /// manager re-checks the routes it installed for mesh IPv4s.
+    v4_generation: u64,
     ca_pubkeys: Vec<[u8; 32]>,
     network_id: [u8; 16],
     roots: RootSet,
@@ -269,6 +302,17 @@ pub struct Membership {
     /// registration `Record`s from this without depending on directory
     /// churn.
     own_endpoints: Vec<SocketAddr>,
+    /// `own_cert` and `own_endpoints` as the [`RegistrationSigner`]s handed
+    /// out see them: updated whenever the own record is re-signed, so a
+    /// relay registration carries a renewed cert and a learned address too
+    /// (#527).
+    signer: Arc<Mutex<SignerView>>,
+    /// The endpoints this node was started with (`own_endpoints` at
+    /// construction): `advertise=`, or the listen/interface addresses.
+    base_endpoints: Vec<SocketAddr>,
+    /// `advertise=` is set: publish `base_endpoints` only, never a learned
+    /// address (#527).
+    endpoints_fixed: bool,
     /// This node's record-signing private key, kept so `sign_registration`
     /// (#37 Task 4) can mint fresh, freshly-`seq`'d registration `Record`s
     /// on demand without re-deriving/re-plumbing the key from the caller.
@@ -352,17 +396,26 @@ impl Membership {
         let own_cert_stored = own_cert.clone();
         let own_endpoints_stored = own_endpoints.clone();
         let own_record = build_signed_record(own_cert, own_endpoints, INITIAL_SEQ, &own_sign_priv);
+        let signer = Arc::new(Mutex::new(SignerView {
+            cert: own_cert_stored.clone(),
+            endpoints: own_endpoints_stored.clone(),
+        }));
 
         let mut m = Membership {
             directory: HashMap::new(),
             by_addr: HashMap::new(),
             by_v4: HashMap::new(),
+            v4_contested: std::collections::HashSet::new(),
+            v4_generation: 0,
             ca_pubkeys,
             network_id,
             roots,
             own_node_id,
             own_cert: own_cert_stored,
+            base_endpoints: own_endpoints_stored.clone(),
+            signer,
             own_endpoints: own_endpoints_stored,
+            endpoints_fixed: false,
             sign_priv: own_sign_priv,
             last_digest_ms: None,
             digest_ms: GOSSIP_INTERVAL_MS,
@@ -415,20 +468,90 @@ impl Membership {
     /// Updates this node's own certificate, generates a new signed `Record` with incremented `seq`,
     /// and inserts it into the local directory.
     pub fn update_own_cert(&mut self, new_cert: Cert) -> Record {
-        self.own_cert = new_cert.clone();
-        let next_seq = self
-            .directory
-            .get(&self.own_node_id)
-            .map(|r| r.seq.saturating_add(1))
-            .unwrap_or(INITIAL_SEQ);
+        self.own_cert = new_cert;
+        self.resign_own()
+    }
+
+    /// Re-sign our own record from `own_cert` and `own_endpoints` under the
+    /// next `seq`, insert it, and hand both to the registration signers.
+    fn resign_own(&mut self) -> Record {
+        let seq = self.directory.get(&self.own_node_id).map(|r| r.seq);
+        self.resign_own_after(seq)
+    }
+
+    /// Like [`resign_own`](Self::resign_own), at `seq + 1` (`INITIAL_SEQ`
+    /// for `None`).
+    fn resign_own_after(&mut self, seq: Option<u64>) -> Record {
+        let next_seq = seq.map_or(INITIAL_SEQ, |s| s.saturating_add(1));
         let rec = build_signed_record(
-            new_cert,
+            self.own_cert.clone(),
             self.own_endpoints.clone(),
             next_seq,
             &self.sign_priv,
         );
         self.insert_record(rec.clone());
+        *self.signer.lock().unwrap_or_else(PoisonError::into_inner) = SignerView {
+            cert: self.own_cert.clone(),
+            endpoints: self.own_endpoints.clone(),
+        };
         rec
+    }
+
+    /// The endpoints come from `advertise=`: learned addresses are never
+    /// published (#527).
+    pub fn set_endpoints_fixed(&mut self, fixed: bool) {
+        self.endpoints_fixed = fixed;
+    }
+
+    /// Whether this node publishes an endpoint another member can dial from
+    /// anywhere: one set by `advertise=`, or a public one. A node without one
+    /// is worth learning its address for (#527).
+    pub fn publishes_endpoints(&self) -> bool {
+        self.endpoints_fixed
+            || self
+                .own_endpoints
+                .iter()
+                .any(|ep| ep.port() != 0 && publishable_ip(ep.ip()))
+    }
+
+    /// Publish `learned`, this node's public addresses as its peers agree on
+    /// them ([`crate::reflexive`]), next to the endpoints it started with
+    /// (#527). A learned address is dropped unless it is publishable
+    /// ([`publishable_ip`]), and it is never one of this node's own mesh
+    /// addresses or inside a subnet it routes into the mesh. Nothing changes
+    /// with `advertise=` set ([`set_endpoints_fixed`](Self::set_endpoints_fixed)).
+    ///
+    /// When the published list changes, the own record is re-signed under
+    /// the next `seq` and returned; the next gossip digest carries it to the
+    /// other members. `None` when nothing changed.
+    pub fn set_learned_endpoints(&mut self, learned: &[SocketAddr]) -> Option<Record> {
+        if self.endpoints_fixed {
+            return None;
+        }
+        let own_v6 = node_addr(&self.own_cert.member_pubkey);
+        let own_v4 = self.own_cert.node_ipv4().map(|(a, _)| a);
+        let routes = self.own_cert.advertised_routes_v4();
+        let mut learned: Vec<SocketAddr> = learned
+            .iter()
+            .map(|ep| SocketAddr::new(ep.ip().to_canonical(), ep.port()))
+            .filter(|ep| {
+                ep.port() != 0
+                    && publishable_ip(ep.ip())
+                    && not_own(ep.ip(), own_v6, own_v4, &routes)
+                    && !self.base_endpoints.contains(ep)
+            })
+            .collect();
+        learned.dedup();
+        learned.truncate(MAX_OWN_ENDPOINTS);
+        let room = MAX_OWN_ENDPOINTS - learned.len();
+        let mut eps: Vec<SocketAddr> = self.base_endpoints.iter().copied().take(room).collect();
+        eps.extend(learned);
+        dial_order(&mut eps);
+        if eps == self.own_endpoints {
+            return None;
+        }
+        self.own_endpoints = eps;
+        Some(self.resign_own())
     }
 
     /// Mint a fresh, self-signed registration `Record` at `seq` (the
@@ -448,29 +571,47 @@ impl Membership {
     /// (used by the TLS relay client thread without borrowing Membership).
     pub fn registration_signer(&self) -> RegistrationSigner {
         RegistrationSigner {
-            own_cert: self.own_cert.clone(),
-            own_endpoints: self.own_endpoints.clone(),
+            view: Arc::clone(&self.signer),
             sign_priv: self.sign_priv,
         }
     }
 }
 
+/// Who owns a mesh IPv4 in the directory ([`Membership::v4_claim`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V4Claim {
+    /// No record claims it.
+    Unclaimed,
+    /// The member (by pubkey) whose cert was issued last.
+    Owner([u8; 32]),
+    /// Two certs issued at the same second claim it: no owner.
+    Contested,
+}
+
 /// Standalone registration signer that can be moved across threads.
 #[derive(Clone, Debug)]
 pub struct RegistrationSigner {
-    own_cert: Cert,
-    own_endpoints: Vec<SocketAddr>,
+    /// Shared with the [`Membership`] that made it, which updates it when
+    /// it re-signs its own record.
+    view: Arc<Mutex<SignerView>>,
     sign_priv: [u8; 32],
+}
+
+/// The cert and endpoints a [`RegistrationSigner`] signs.
+#[derive(Clone, Debug)]
+struct SignerView {
+    cert: Cert,
+    endpoints: Vec<SocketAddr>,
 }
 
 impl RegistrationSigner {
     pub fn sign(&self, seq: u64) -> Record {
-        build_signed_record(
-            self.own_cert.clone(),
-            self.own_endpoints.clone(),
-            seq,
-            &self.sign_priv,
-        )
+        let view = self
+            .view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        build_signed_record(view.cert, view.endpoints, seq, &self.sign_priv)
     }
 }
 
@@ -514,6 +655,32 @@ impl Membership {
             },
             &rec.cert,
         ))
+    }
+
+    /// Who owns mesh IPv4 `addr` in the directory (see `by_v4`).
+    pub fn v4_claim(&self, addr: &std::net::Ipv4Addr) -> V4Claim {
+        if self.v4_contested.contains(addr) {
+            return V4Claim::Contested;
+        }
+        match self.by_v4.get(addr).and_then(|nid| self.directory.get(nid)) {
+            Some(rec) => V4Claim::Owner(rec.cert.member_pubkey),
+            None => V4Claim::Unclaimed,
+        }
+    }
+
+    /// Whether a route to `addr` may point at `pubkey`: it owns the address,
+    /// or no record in the directory claims it.
+    pub fn may_route_v4(&self, addr: &std::net::Ipv4Addr, pubkey: &[u8; 32]) -> bool {
+        match self.v4_claim(addr) {
+            V4Claim::Unclaimed => true,
+            V4Claim::Owner(owner) => owner == *pubkey,
+            V4Claim::Contested => false,
+        }
+    }
+
+    /// Changes whenever any mesh IPv4's owner changes.
+    pub fn v4_generation(&self) -> u64 {
+        self.v4_generation
     }
 
     /// Wraps `yip_membership::verify_cert` with this node's configured
@@ -690,18 +857,72 @@ impl Membership {
     fn insert_record(&mut self, rec: Record) {
         let addr = node_addr(&rec.cert.member_pubkey);
         self.by_addr.insert(addr, rec.node_id);
-        // A renewed cert can move the member's IPv4: drop the old entry.
-        if let Some(old) = self.directory.get(&rec.node_id) {
-            if let Some((v4, _)) = old.cert.node_ipv4() {
-                if self.by_v4.get(&v4) == Some(&rec.node_id) {
-                    self.by_v4.remove(&v4);
+        // A renewed cert can move the member's IPv4: the old address is
+        // recomputed without it.
+        let old_v4 = self
+            .directory
+            .get(&rec.node_id)
+            .and_then(|old| old.cert.node_ipv4())
+            .map(|(a, _)| a);
+        let new_v4 = rec.cert.node_ipv4().map(|(a, _)| a);
+        self.directory.insert(rec.node_id, rec);
+        if let Some(v4) = old_v4 {
+            self.recompute_v4(v4);
+        }
+        if let Some(v4) = new_v4.filter(|v4| Some(*v4) != old_v4) {
+            self.recompute_v4(v4);
+        }
+    }
+
+    /// Recompute who owns mesh IPv4 `v4` from every record that claims it:
+    /// the cert with the latest `not_before` (the one issued last, so a
+    /// reassigned address follows its new holder while the old cert is
+    /// still valid). Two certs issued at the same second leave it with no
+    /// owner rather than picking one. Depends only on the certs, so neither
+    /// gossip order nor a `seq` bump can move it.
+    fn recompute_v4(&mut self, v4: std::net::Ipv4Addr) {
+        let mut best: Option<(u64, NodeId)> = None;
+        let mut tied = false;
+        for (nid, rec) in &self.directory {
+            if rec.cert.node_ipv4().map(|(a, _)| a) != Some(v4) {
+                continue;
+            }
+            let nb = rec.cert.not_before;
+            match best {
+                Some((b, _)) if nb < b => {}
+                Some((b, _)) if nb == b => tied = true,
+                _ => {
+                    best = Some((nb, *nid));
+                    tied = false;
                 }
             }
         }
-        if let Some((v4, _)) = rec.cert.node_ipv4() {
-            self.by_v4.insert(v4, rec.node_id);
+        let owner = if tied { None } else { best.map(|(_, nid)| nid) };
+        let before = (
+            self.by_v4.get(&v4).copied(),
+            self.v4_contested.contains(&v4),
+        );
+        match owner {
+            Some(nid) => {
+                self.by_v4.insert(v4, nid);
+            }
+            None => {
+                self.by_v4.remove(&v4);
+            }
         }
-        self.directory.insert(rec.node_id, rec);
+        if tied {
+            if self.v4_contested.insert(v4) {
+                eprintln!(
+                    "yipd: warning: two member certs issued at the same time both claim mesh \
+                     address {v4}; it has no owner until one of them expires or is replaced"
+                );
+            }
+        } else {
+            self.v4_contested.remove(&v4);
+        }
+        if before != (owner, tied) {
+            self.v4_generation = self.v4_generation.wrapping_add(1);
+        }
     }
 
     /// Insert `rec` iff its `node_id` is new or its `seq` strictly exceeds
@@ -711,6 +932,14 @@ impl Membership {
             if rec.seq <= existing.seq {
                 return false;
             }
+        }
+        if rec.node_id == self.own_node_id {
+            // A record of ours we did not sign this run: an earlier run's,
+            // signed before a restart reset our `seq`. It holds stale
+            // endpoints (an old learned address), so do not adopt it:
+            // outrank it with what we publish now, and gossip carries that.
+            self.resign_own_after(Some(rec.seq));
+            return true;
         }
         self.insert_record(rec);
         true
@@ -722,9 +951,7 @@ impl Membership {
             let addr = node_addr(&rec.cert.member_pubkey);
             self.by_addr.remove(&addr);
             if let Some((v4, _)) = rec.cert.node_ipv4() {
-                if self.by_v4.get(&v4) == Some(nid) {
-                    self.by_v4.remove(&v4);
-                }
+                self.recompute_v4(v4);
             }
             true
         } else {
@@ -843,6 +1070,243 @@ mod tests {
             own_ep,
         );
         (m, own_nid)
+    }
+
+    /// A member behind NAT: wildcard listen, nothing of its own to publish.
+    fn natted_membership(ca: &SigningKey, net: [u8; 16], routes: &[(Ipv4Addr4, u8)]) -> Membership {
+        let sk = SigningKey::from_bytes(&[41u8; 32]);
+        let mut cert = make_cert(
+            ca,
+            [40u8; 32],
+            sk.verifying_key().to_bytes(),
+            net,
+            0,
+            1_000_000,
+        );
+        cert.set_node_ipv4(Ipv4Addr4::new(10, 99, 0, 40), 24);
+        cert.set_advertised_routes_v4(routes);
+        cert.ca_sig = ca.sign(&cert_signing_body(&cert)).to_bytes();
+        Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            net,
+            cert,
+            sk.to_bytes(),
+            empty_roots(),
+            Vec::new(),
+        )
+    }
+
+    type Ipv4Addr4 = std::net::Ipv4Addr;
+
+    fn own_record(m: &Membership) -> Record {
+        m.record_for(&m.own_cert().member_pubkey).unwrap().clone()
+    }
+
+    #[test]
+    fn a_learned_address_is_published_in_a_re_signed_record() {
+        // #527: the agreed NAT address joins the signed record, under a
+        // higher seq so the digest carries it to every member.
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let mut m = natted_membership(&ca, net, &[]);
+        assert!(own_record(&m).endpoints.is_empty());
+        assert!(!m.publishes_endpoints());
+        let seq0 = own_record(&m).seq;
+        let nat: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let rec = m.set_learned_endpoints(&[nat]).expect("changed: re-signed");
+        assert_eq!(rec.endpoints, vec![nat]);
+        assert_eq!(rec.seq, seq0 + 1);
+        assert_eq!(own_record(&m), rec, "the directory holds the new record");
+        assert!(m.verify_record(&rec, 500), "validly signed");
+        assert!(m.publishes_endpoints());
+        assert_eq!(m.sign_registration(9).endpoints, vec![nat]);
+        // Unchanged: no re-sign.
+        assert!(m.set_learned_endpoints(&[nat]).is_none());
+        assert_eq!(own_record(&m).seq, seq0 + 1);
+        // The NAT rebinds: re-signed again with the new address only.
+        let moved: SocketAddr = "198.51.100.10:2000".parse().unwrap();
+        let rec = m.set_learned_endpoints(&[moved]).unwrap();
+        assert_eq!((rec.endpoints, rec.seq), (vec![moved], seq0 + 2));
+        // Agreement lost: unpublished.
+        let rec = m.set_learned_endpoints(&[]).unwrap();
+        assert!(rec.endpoints.is_empty());
+        assert_eq!(rec.seq, seq0 + 3);
+        assert!(!m.publishes_endpoints());
+    }
+
+    #[test]
+    fn advertise_overrides_learned_addresses() {
+        let ca = ca_key(1);
+        let (mut m, _) = fresh_membership(&ca, [7u8; 16], 10);
+        m.set_endpoints_fixed(true);
+        let before = own_record(&m);
+        let nat: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        assert!(m.set_learned_endpoints(&[nat]).is_none());
+        assert_eq!(own_record(&m), before);
+        assert!(m.publishes_endpoints());
+    }
+
+    /// After a restart our record starts again at `INITIAL_SEQ`, while
+    /// peers still hold the last run's, at a higher `seq`, with its old
+    /// learned address. That record must not come back as ours: we re-sign
+    /// what we publish now above it, and gossip carries that instead.
+    #[test]
+    fn an_earlier_runs_own_record_is_outranked_not_adopted() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let (mut m, own_nid) = fresh_membership(&ca, net, 10);
+        let now_eps = own_record(&m).endpoints;
+        let old_nat: SocketAddr = "198.51.100.99:443".parse().unwrap();
+        let sign = SigningKey::from_bytes(&[11u8; 32]);
+        let stale = build_signed_record(m.own_cert().clone(), vec![old_nat], 7, &sign.to_bytes());
+        // A digest advertising the old run's seq makes us pull it...
+        let pull = m.on_gossip(GossipMsg::Digest(vec![(own_nid, 7)]), 500);
+        assert!(matches!(&pull[..], [GossipMsg::PullRequest(ids)] if ids.contains(&own_nid)));
+        // ...and on arrival ours outranks it.
+        assert!(m.ingest_record(stale.clone(), 500));
+        let rec = own_record(&m);
+        assert_eq!(rec.seq, 8);
+        assert_eq!(
+            rec.endpoints, now_eps,
+            "what we publish now, not the old address"
+        );
+        assert!(m.verify_record(&rec, 500));
+        // The same stale record again changes nothing.
+        assert!(!m.ingest_record(stale, 500));
+        assert_eq!(own_record(&m).seq, 8);
+    }
+
+    /// A renewed cert reaches the registration signers handed out before.
+    #[test]
+    fn a_registration_signer_follows_a_renewed_cert() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        let signer = m.registration_signer();
+        let sign = SigningKey::from_bytes(&[11u8; 32]);
+        let renewed = make_cert(
+            &ca,
+            [10u8; 32],
+            sign.verifying_key().to_bytes(),
+            net,
+            0,
+            2_000_000,
+        );
+        assert_ne!(signer.sign(1).cert, renewed);
+        let rec = m.update_own_cert(renewed.clone());
+        assert_eq!(rec.seq, INITIAL_SEQ + 1);
+        assert_eq!(signer.sign(2).cert, renewed);
+    }
+
+    /// A relay registration carries the learned address too: the signer
+    /// handed to the relay client before it was learned sees it (#527).
+    #[test]
+    fn a_registration_signer_follows_the_learned_address() {
+        let ca = ca_key(1);
+        let (mut m, _) = fresh_membership(&ca, [7u8; 16], 10);
+        let signer = m.registration_signer();
+        let own: SocketAddr = "10.0.0.1:51820".parse().unwrap();
+        assert_eq!(signer.sign(1).endpoints, vec![own]);
+        let nat: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        m.set_learned_endpoints(&[nat]).unwrap();
+        assert_eq!(signer.sign(2).endpoints, vec![nat, own]);
+        assert_eq!(m.sign_registration(3).endpoints, vec![nat, own]);
+    }
+
+    #[test]
+    fn learned_addresses_follow_the_interface_ones() {
+        let ca = ca_key(1);
+        let (mut m, _) = fresh_membership(&ca, [7u8; 16], 10);
+        let nat: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let own: SocketAddr = "10.0.0.1:51820".parse().unwrap();
+        // A private listen address is dialled after the public one.
+        assert_eq!(
+            m.set_learned_endpoints(&[nat]).unwrap().endpoints,
+            vec![nat, own]
+        );
+        // A learned address equal to the private listen address is refused.
+        let (mut m, _) = fresh_membership(&ca, [7u8; 16], 10);
+        assert!(
+            m.set_learned_endpoints(&[own]).is_none(),
+            "private, refused"
+        );
+    }
+
+    #[test]
+    fn a_learned_address_that_is_private_or_our_own_is_never_published() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let mut m = natted_membership(&ca, net, &[(Ipv4Addr4::new(203, 0, 113, 0), 24)]);
+        for bad in [
+            "10.0.0.5:443",
+            "192.168.0.1:443",
+            "100.64.1.1:443",
+            "[fd00::1]:443",
+            "127.0.0.1:443",
+            "[fe80::1]:443",
+            "0.0.0.0:443",
+            "198.51.100.10:0",
+            "10.99.0.40:443",
+            "203.0.113.9:443",
+        ] {
+            let ep: SocketAddr = bad.parse().unwrap();
+            assert!(m.set_learned_endpoints(&[ep]).is_none(), "{bad}");
+        }
+        let own_v6 = SocketAddr::new(node_addr(&[40u8; 32]).into(), 443);
+        assert!(m.set_learned_endpoints(&[own_v6]).is_none(), "own mesh v6");
+        assert!(own_record(&m).endpoints.is_empty());
+    }
+
+    #[test]
+    fn learned_addresses_are_capped() {
+        let ca = ca_key(1);
+        let mut m = natted_membership(&ca, [7u8; 16], &[]);
+        let many: Vec<SocketAddr> = (1..=20u8)
+            .map(|i| SocketAddr::from(([198, 51, 100, i], 443)))
+            .collect();
+        let rec = m.set_learned_endpoints(&many).unwrap();
+        assert_eq!(rec.endpoints, many[..MAX_OWN_ENDPOINTS]);
+    }
+
+    /// A learned address makes room for itself: with a full list of
+    /// interface endpoints, the last one gives way so the record still
+    /// holds at most `MAX_OWN_ENDPOINTS` and the learned address is in it.
+    #[test]
+    fn a_learned_address_displaces_the_last_interface_endpoint_when_full() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let sk = SigningKey::from_bytes(&[41u8; 32]);
+        let cert = make_cert(
+            &ca,
+            [40u8; 32],
+            sk.verifying_key().to_bytes(),
+            net,
+            0,
+            1_000_000,
+        );
+        let base: Vec<SocketAddr> = (1..=MAX_OWN_ENDPOINTS as u8)
+            .map(|i| SocketAddr::from(([203, 0, 113, i], 51820)))
+            .collect();
+        let mut m = Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            net,
+            cert,
+            sk.to_bytes(),
+            empty_roots(),
+            base.clone(),
+        );
+        assert_eq!(own_record(&m).endpoints.len(), MAX_OWN_ENDPOINTS);
+        let nat: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let rec = m.set_learned_endpoints(&[nat]).expect("changed: re-signed");
+        assert_eq!(rec.endpoints.len(), MAX_OWN_ENDPOINTS);
+        assert!(rec.endpoints.contains(&nat));
+        for ep in &base[..MAX_OWN_ENDPOINTS - 1] {
+            assert!(rec.endpoints.contains(ep), "{ep} kept");
+        }
+        assert!(
+            !rec.endpoints.contains(&base[MAX_OWN_ENDPOINTS - 1]),
+            "the last interface endpoint gives way"
+        );
     }
 
     #[test]
@@ -993,6 +1457,157 @@ mod tests {
         assert!(m.evict(&node_id(&[30u8; 32])));
         let (info, _) = m.resolve_v4(&v4).expect("still resolves");
         assert_eq!(info.pubkey, [31u8; 32]);
+    }
+
+    /// A record for member `[member; 32]` whose cert, issued at
+    /// `not_before`, claims mesh IPv4 `v4`.
+    fn v4_record(
+        ca: &SigningKey,
+        net: [u8; 16],
+        v4: std::net::Ipv4Addr,
+        member: u8,
+        not_before: u64,
+        seq: u64,
+    ) -> Record {
+        let sk = SigningKey::from_bytes(&[member.wrapping_add(1); 32]);
+        let mut c = make_cert(
+            ca,
+            [member; 32],
+            sk.verifying_key().to_bytes(),
+            net,
+            not_before,
+            1_000_000,
+        );
+        c.set_node_ipv4(v4, 24);
+        c.ca_sig = ca.sign(&cert_signing_body(&c)).to_bytes();
+        build_signed_record(
+            c,
+            vec!["192.0.2.5:443".parse().unwrap()],
+            seq,
+            &sk.to_bytes(),
+        )
+    }
+
+    fn v4_owner(m: &Membership, v4: &std::net::Ipv4Addr) -> Option<[u8; 32]> {
+        m.resolve_v4(v4).map(|(info, _)| info.pubkey)
+    }
+
+    /// Two live certs for one mesh IPv4 (reassigned before the old cert
+    /// expired): the one issued last owns it, whichever arrives last and
+    /// whatever its seq. Before, the last record ingested took it.
+    #[test]
+    fn the_newer_cert_owns_a_contested_ipv4_whatever_the_gossip_order() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let v4 = std::net::Ipv4Addr::new(10, 99, 0, 7);
+        let old = |seq| v4_record(&ca, net, v4, 30, 100, seq);
+        let new = |seq| v4_record(&ca, net, v4, 31, 200, seq);
+
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        assert!(m.ingest_record(old(1), 500));
+        assert_eq!(v4_owner(&m, &v4), Some([30u8; 32]), "sole claimant");
+        assert!(m.ingest_record(new(1), 500));
+        assert_eq!(v4_owner(&m, &v4), Some([31u8; 32]));
+        assert_eq!(m.v4_claim(&v4), V4Claim::Owner([31u8; 32]));
+
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        assert!(m.ingest_record(new(1), 500));
+        assert!(
+            m.ingest_record(old(50), 500),
+            "the old holder gossips last, at a higher seq"
+        );
+        assert_eq!(v4_owner(&m, &v4), Some([31u8; 32]));
+        assert!(m.may_route_v4(&v4, &[31u8; 32]));
+        assert!(!m.may_route_v4(&v4, &[30u8; 32]));
+    }
+
+    /// A seq bump with the same cert (a re-signed record) moves nothing.
+    #[test]
+    fn a_seq_bump_with_the_same_cert_keeps_the_ipv4_owner() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let v4 = std::net::Ipv4Addr::new(10, 99, 0, 7);
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        assert!(m.ingest_record(v4_record(&ca, net, v4, 31, 200, 1), 500));
+        assert!(m.ingest_record(v4_record(&ca, net, v4, 30, 100, 1), 500));
+        let generation = m.v4_generation();
+        for seq in 2..5 {
+            assert!(m.ingest_record(v4_record(&ca, net, v4, 30, 100, seq), 500));
+            assert_eq!(v4_owner(&m, &v4), Some([31u8; 32]));
+        }
+        assert!(m.ingest_record(v4_record(&ca, net, v4, 31, 200, 2), 500));
+        assert_eq!(v4_owner(&m, &v4), Some([31u8; 32]));
+        assert_eq!(m.v4_generation(), generation, "no ownership change seen");
+    }
+
+    /// Two certs issued at the same second: no owner rather than an
+    /// arbitrary one, until one of them leaves.
+    #[test]
+    fn an_issue_time_tie_leaves_the_ipv4_with_no_owner() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let v4 = std::net::Ipv4Addr::new(10, 99, 0, 7);
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        assert!(m.ingest_record(v4_record(&ca, net, v4, 30, 100, 1), 500));
+        let generation = m.v4_generation();
+        assert!(m.ingest_record(v4_record(&ca, net, v4, 31, 100, 1), 500));
+        assert_eq!(m.v4_claim(&v4), V4Claim::Contested);
+        assert!(m.resolve_v4(&v4).is_none());
+        assert!(!m.may_route_v4(&v4, &[30u8; 32]));
+        assert!(!m.may_route_v4(&v4, &[31u8; 32]));
+        assert_ne!(m.v4_generation(), generation);
+        // A newer cert for a third member settles it.
+        assert!(m.ingest_record(v4_record(&ca, net, v4, 32, 300, 1), 500));
+        assert_eq!(m.v4_claim(&v4), V4Claim::Owner([32u8; 32]));
+        // It leaves: contested again, not handed to either tied cert.
+        assert!(m.evict(&node_id(&[32u8; 32])));
+        assert_eq!(m.v4_claim(&v4), V4Claim::Contested);
+        // One of the tied certs leaves: the other owns it.
+        assert!(m.evict(&node_id(&[30u8; 32])));
+        assert_eq!(m.v4_claim(&v4), V4Claim::Owner([31u8; 32]));
+    }
+
+    /// The owner leaves (evicted, or its cert expires): the address goes
+    /// to the next-newest claimant, not left pointing at nobody.
+    #[test]
+    fn the_ipv4_owner_is_recomputed_when_the_winner_leaves() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let v4 = std::net::Ipv4Addr::new(10, 99, 0, 7);
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        assert!(m.ingest_record(v4_record(&ca, net, v4, 30, 100, 1), 500));
+        assert!(m.ingest_record(v4_record(&ca, net, v4, 31, 200, 1), 500));
+        assert!(m.ingest_record(v4_record(&ca, net, v4, 32, 150, 1), 500));
+        assert_eq!(v4_owner(&m, &v4), Some([31u8; 32]));
+        assert!(m.evict(&node_id(&[31u8; 32])));
+        assert_eq!(v4_owner(&m, &v4), Some([32u8; 32]));
+        assert!(m.evict(&node_id(&[32u8; 32])));
+        assert_eq!(v4_owner(&m, &v4), Some([30u8; 32]));
+        assert!(m.evict(&node_id(&[30u8; 32])));
+        assert_eq!(m.v4_claim(&v4), V4Claim::Unclaimed);
+        assert!(m.may_route_v4(&v4, &[99u8; 32]), "unclaimed: no objection");
+
+        // Expiry: the newer cert lapses first and the older one takes over.
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        let sk = SigningKey::from_bytes(&[32u8; 32]);
+        let mut short = make_cert(
+            &ca,
+            [31u8; 32],
+            sk.verifying_key().to_bytes(),
+            net,
+            200,
+            600,
+        );
+        short.set_node_ipv4(v4, 24);
+        short.ca_sig = ca.sign(&cert_signing_body(&short)).to_bytes();
+        let short = build_signed_record(short, vec![], 1, &sk.to_bytes());
+        assert!(m.ingest_record(v4_record(&ca, net, v4, 30, 100, 1), 500));
+        assert!(m.ingest_record(short, 500));
+        assert_eq!(v4_owner(&m, &v4), Some([31u8; 32]));
+        let far = 600 + clock_skew_secs() + 1;
+        let elsewhere = std::net::Ipv4Addr::new(10, 99, 0, 8);
+        let _ = m.ingest_record(v4_record(&ca, net, elsewhere, 33, 0, 1), far);
+        assert_eq!(v4_owner(&m, &v4), Some([30u8; 32]));
     }
 
     #[test]

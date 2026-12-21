@@ -24,6 +24,9 @@ pub(super) struct RouteTableV4 {
     cert_routes: HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>>,
     compiled_static: Vec<RouteEntryV4>,
     compiled_cert: Vec<RouteEntryV4>,
+    /// The membership's `v4_generation` these cert routes were last checked
+    /// against ([`PeerManager::reconcile_v4_owners`]).
+    v4_owner_gen: Option<u64>,
 }
 
 impl RouteTableV4 {
@@ -67,6 +70,12 @@ impl RouteTableV4 {
     }
 
     pub(super) fn set_cert_routes_from_cert(&mut self, pubkey: [u8; 32], cert: &Cert) {
+        self.set_cert_routes(pubkey, Self::routes_from_cert(cert));
+    }
+
+    /// A verified cert's IPv4 claims: its `node_ipv4` as a `/32`, then its
+    /// advertised subnets.
+    pub(super) fn routes_from_cert(cert: &Cert) -> Vec<(Ipv4Addr, u8)> {
         let mut routes = Vec::new();
         if let Some((ip4, _prefix)) = cert.node_ipv4() {
             routes.push((ip4, 32));
@@ -76,7 +85,12 @@ impl RouteTableV4 {
                 routes.push(r);
             }
         }
-        self.set_cert_routes(pubkey, routes);
+        routes
+    }
+
+    /// The peers holding cert routes.
+    pub(super) fn cert_route_peers(&self) -> Vec<[u8; 32]> {
+        self.cert_routes.keys().copied().collect()
     }
 
     pub(super) fn set_cert_routes(&mut self, pubkey: [u8; 32], routes: Vec<(Ipv4Addr, u8)>) {
@@ -226,6 +240,74 @@ impl RouteTableV6 {
 }
 
 impl PeerManager {
+    /// `routes` without any `/32` to a mesh IPv4 that the membership
+    /// directory gives to another member (or to nobody, when two certs
+    /// tie): a handshake with a valid but superseded cert must not take a
+    /// reassigned address's traffic. Without membership, unchanged.
+    pub(super) fn owned_v4_routes(
+        &self,
+        pubkey: &[u8; 32],
+        mut routes: Vec<(Ipv4Addr, u8)>,
+    ) -> Vec<(Ipv4Addr, u8)> {
+        if let Some(m) = self.membership.as_ref() {
+            routes.retain(|(ip, len)| *len != 32 || m.may_route_v4(ip, pubkey));
+        }
+        routes
+    }
+
+    /// Install the IPv4 routes of a cert the handshake just verified,
+    /// keeping only the mesh IPv4s `pubkey` owns ([`Self::owned_v4_routes`]).
+    pub(super) fn install_cert_routes(&mut self, pubkey: [u8; 32], cert: &Cert) {
+        let routes = self.owned_v4_routes(&pubkey, routing::RouteTableV4::routes_from_cert(cert));
+        self.route_table_v4.set_cert_routes(pubkey, routes);
+    }
+
+    /// Bring the installed mesh-IPv4 routes in line with the directory
+    /// after its owners changed (a newer cert arrived, the owner left): a
+    /// route to a peer that no longer owns its address is dropped, and the
+    /// owner, if it holds a session, gets its `/32` back.
+    pub(super) fn reconcile_v4_owners(&mut self) {
+        let Some(m) = self.membership.as_ref() else {
+            return;
+        };
+        let generation = m.v4_generation();
+        if self.route_table_v4.v4_owner_gen == Some(generation) {
+            return;
+        }
+        let mut updates = Vec::new();
+        for pk in self.route_table_v4.cert_route_peers() {
+            let mut routes = self.route_table_v4.cert_routes_for(&pk);
+            let before = routes.len();
+            routes.retain(|(ip, len)| *len != 32 || m.may_route_v4(ip, &pk));
+            if routes.len() != before {
+                updates.push((pk, routes));
+            }
+        }
+        for peer in &self.peers {
+            if !matches!(peer.state, PeerSessionState::Established(_)) {
+                continue;
+            }
+            let Some((v4, _)) = m.record_for(&peer.pubkey).and_then(|r| r.cert.node_ipv4()) else {
+                continue;
+            };
+            if m.v4_claim(&v4) != crate::membership::V4Claim::Owner(peer.pubkey) {
+                continue;
+            }
+            let mut routes = match updates.iter().position(|(pk, _)| *pk == peer.pubkey) {
+                Some(i) => updates.swap_remove(i).1,
+                None => self.route_table_v4.cert_routes_for(&peer.pubkey),
+            };
+            if !routes.contains(&(v4, 32)) {
+                routes.insert(0, (v4, 32));
+            }
+            updates.push((peer.pubkey, routes));
+        }
+        for (pk, routes) in updates {
+            self.route_table_v4.set_cert_routes(pk, routes);
+        }
+        self.route_table_v4.v4_owner_gen = Some(generation);
+    }
+
     /// Map a path stage to the committed [`PathKind`] for a session that
     /// completes while in that stage. `Relayed` peers are committed
     /// explicitly (they never sit in the `Relaying` *stage* when admitted via
