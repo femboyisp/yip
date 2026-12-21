@@ -1115,6 +1115,66 @@ fn is_mode_unsupported(e: &io::Error) -> bool {
     )
 }
 
+/// A program attached by [`attach_for_mode`].
+struct Attached {
+    prog: AutoCloseFd,
+    frags: bool,
+    attachment: XdpAttachment,
+    flags: u32,
+}
+
+/// Why [`attach_for_mode`] failed: loading a program, or attaching it.
+#[derive(Debug)]
+enum AttachErr {
+    Load(io::Error),
+    Attach(io::Error),
+}
+
+/// Load a program for each XDP mode in turn and attach it: `flags`, or for
+/// `0` native (driver) mode, then generic (skb) mode if the driver has none.
+///
+/// `load(frags)` loads the program, multi-buffer-aware (`frags`) or not,
+/// and says which it loaded. Native mode gets the multi-buffer-aware
+/// program, as a jumbo-MTU link needs it there (#542). Generic mode gets
+/// the single-buffer one: generic XDP attaches at any MTU (it linearises),
+/// and a frags-aware program makes it copy each frame that lacks headroom
+/// into page-pool pages instead of growing its head, which measured about
+/// 4% slower on veth. A program whose attach failed is closed before the
+/// next is loaded.
+fn attach_for_mode(
+    ifindex: u32,
+    flags: u32,
+    mut load: impl FnMut(bool) -> io::Result<(RawFd, bool)>,
+    mut attach_with: impl FnMut(u32, RawFd, u32) -> io::Result<RawFd>,
+) -> Result<Attached, AttachErr> {
+    let modes: &[u32] = if flags != 0 {
+        &[flags]
+    } else {
+        &[XDP_FLAGS_DRV_MODE, XDP_FLAGS_SKB_MODE]
+    };
+    let mut last = None;
+    for &mode in modes {
+        let (fd, frags) = load(mode & XDP_FLAGS_SKB_MODE == 0).map_err(AttachErr::Load)?;
+        let prog = AutoCloseFd(fd);
+        match attach_xdp_tracked_with(ifindex, fd, mode, &mut attach_with) {
+            Ok((attachment, flags)) => {
+                return Ok(Attached {
+                    prog,
+                    frags,
+                    attachment,
+                    flags,
+                })
+            }
+            // Only a driver without native XDP moves on to generic mode.
+            Err(e) if flags == 0 && is_mode_unsupported(&e) => last = Some(e),
+            Err(e) => return Err(AttachErr::Attach(e)),
+        }
+    }
+    Err(AttachErr::Attach(last.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::Unsupported, "no XDP mode attached")
+    })))
+}
+
 /// Attach `prog_fd` to `ifindex` and say how, and in which mode.
 ///
 /// `flags == 0` tries driver (native) mode, then generic (skb) mode. Returns
@@ -1254,7 +1314,7 @@ impl XdpRedirectFilter {
         flags: u32,
         max_frame: u32,
     ) -> io::Result<Self> {
-        Self::attach_inner(ifname, queue_fds, flags, |map_fd| {
+        Self::attach_inner(ifname, queue_fds, flags, |map_fd, _| {
             bpf_prog_load_xdp_max_len(listen_port, map_fd, max_frame).map(|fd| (fd, false))
         })
     }
@@ -1269,8 +1329,11 @@ impl XdpRedirectFilter {
         flags: u32,
         spec: XdpFilterSpec,
     ) -> io::Result<Self> {
-        Self::attach_inner(ifname, queue_fds, flags, |map_fd| {
-            bpf_prog_load_xdp_filtered(&spec.with_xsk_map(map_fd))
+        Self::attach_inner(ifname, queue_fds, flags, |map_fd, frags| {
+            bpf_prog_load_xdp_filtered(&XdpFilterSpec {
+                frags: spec.frags && frags,
+                ..spec.with_xsk_map(map_fd)
+            })
         })
     }
 
@@ -1278,7 +1341,7 @@ impl XdpRedirectFilter {
         ifname: &str,
         queue_fds: &[(u32, RawFd)],
         flags: u32,
-        load: impl FnOnce(RawFd) -> io::Result<(RawFd, bool)>,
+        mut load: impl FnMut(RawFd, bool) -> io::Result<(RawFd, bool)>,
     ) -> io::Result<Self> {
         fn ctx(what: &str, e: io::Error) -> io::Error {
             io::Error::new(e.kind(), format!("{what}: {e}"))
@@ -1302,16 +1365,22 @@ impl XdpRedirectFilter {
             bpf_map_update_xsk(map_fd, queue_id, xsk_fd)
                 .map_err(|e| ctx(&format!("add queue {queue_id} to XSK map"), e))?;
         }
-        let (prog_fd, frags) = load(map_fd).map_err(|e| ctx("load XDP program", e))?;
-        let prog_guard = AutoCloseFd(prog_fd);
-        let (attachment, attached_flags) = attach_xdp_tracked(ifindex, prog_fd, flags)
-            .map_err(|e| ctx(&format!("attach XDP program to {ifname}"), e))?;
+        let a = attach_for_mode(
+            ifindex,
+            flags,
+            |frags| load(map_fd, frags).map_err(|e| ctx("load XDP program", e)),
+            bpf_attach_xdp_with_flags,
+        )
+        .map_err(|e| match e {
+            AttachErr::Load(e) => e,
+            AttachErr::Attach(e) => ctx(&format!("attach XDP program to {ifname}"), e),
+        })?;
         Ok(Self {
             map_fd: map_guard.into_raw(),
-            prog_fd: prog_guard.into_raw(),
-            attachment,
-            attached_flags,
-            frags,
+            prog_fd: a.prog.into_raw(),
+            attachment: a.attachment,
+            attached_flags: a.flags,
+            frags: a.frags,
         })
     }
 
@@ -1558,6 +1627,148 @@ mod tests {
             frags: false,
         };
         assert!(bpf_prog_load_xdp_filtered(&spec).is_err());
+    }
+
+    /// A real fd (on /dev/null) standing in for a loaded program, so the
+    /// attach code may close it.
+    fn null_fd() -> RawFd {
+        use std::os::fd::IntoRawFd;
+        std::fs::File::open("/dev/null").unwrap().into_raw_fd()
+    }
+
+    #[test]
+    fn native_mode_gets_the_frags_program_and_generic_the_single_buffer_one() {
+        let eno = |n| io::Error::from_raw_os_error(n);
+        // Generic only: the single-buffer program, one load.
+        let loads = RefCell::new(Vec::new());
+        let a = attach_for_mode(
+            7,
+            XDP_FLAGS_SKB_MODE,
+            |f| {
+                loads.borrow_mut().push(f);
+                Ok((null_fd(), f))
+            },
+            |_, p, _| Ok(p),
+        )
+        .unwrap();
+        assert_eq!(*loads.borrow(), vec![false]);
+        assert_eq!((a.frags, a.flags), (false, XDP_FLAGS_SKB_MODE));
+
+        // Native only: the frags program.
+        let loads = RefCell::new(Vec::new());
+        let a = attach_for_mode(
+            7,
+            XDP_FLAGS_DRV_MODE,
+            |f| {
+                loads.borrow_mut().push(f);
+                Ok((null_fd(), f))
+            },
+            |_, p, _| Ok(p),
+        )
+        .unwrap();
+        assert_eq!(*loads.borrow(), vec![true]);
+        assert_eq!((a.frags, a.flags), (true, XDP_FLAGS_DRV_MODE));
+        assert!(matches!(
+            a.attachment,
+            XdpAttachment::Netlink { ifindex: 7, .. }
+        ));
+
+        // Auto, native works: one frags program.
+        let loads = RefCell::new(Vec::new());
+        let modes = RefCell::new(Vec::new());
+        let a = attach_for_mode(
+            7,
+            0,
+            |f| {
+                loads.borrow_mut().push(f);
+                Ok((null_fd(), f))
+            },
+            |_, p, m| {
+                modes.borrow_mut().push(m);
+                Ok(p)
+            },
+        )
+        .unwrap();
+        assert_eq!(*loads.borrow(), vec![true]);
+        assert_eq!(*modes.borrow(), vec![XDP_FLAGS_DRV_MODE]);
+        assert!(a.frags);
+
+        // Auto, no native XDP: the frags program is dropped, a
+        // single-buffer one attaches in generic mode.
+        let loads = RefCell::new(Vec::new());
+        let modes = RefCell::new(Vec::new());
+        let a = attach_for_mode(
+            7,
+            0,
+            |f| {
+                loads.borrow_mut().push(f);
+                Ok((null_fd(), f))
+            },
+            |_, p, m| {
+                modes.borrow_mut().push(m);
+                if m == XDP_FLAGS_DRV_MODE {
+                    Err(eno(libc::EOPNOTSUPP))
+                } else {
+                    Ok(p)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(*loads.borrow(), vec![true, false]);
+        assert_eq!(
+            *modes.borrow(),
+            vec![XDP_FLAGS_DRV_MODE, XDP_FLAGS_SKB_MODE]
+        );
+        assert_eq!((a.frags, a.flags), (false, XDP_FLAGS_SKB_MODE));
+
+        // Auto, native refused for another reason: no fallback.
+        let loads = RefCell::new(Vec::new());
+        let r = attach_for_mode(
+            7,
+            0,
+            |f| {
+                loads.borrow_mut().push(f);
+                Ok((null_fd(), f))
+            },
+            |_, _, _| Err(eno(libc::EPERM)),
+        );
+        assert!(
+            matches!(r, Err(AttachErr::Attach(ref e)) if e.raw_os_error() == Some(libc::EPERM))
+        );
+        assert_eq!(*loads.borrow(), vec![true]);
+
+        // Auto, neither mode: the generic attempt's error.
+        let r = attach_for_mode(
+            7,
+            0,
+            |f| Ok((null_fd(), f)),
+            |_, _, m| {
+                Err(eno(if m == XDP_FLAGS_DRV_MODE {
+                    libc::EOPNOTSUPP
+                } else {
+                    libc::EINVAL
+                }))
+            },
+        );
+        assert!(
+            matches!(r, Err(AttachErr::Attach(ref e)) if e.raw_os_error() == Some(libc::EINVAL))
+        );
+
+        // A native attach that is refused as unsupported, when native was
+        // asked for explicitly: no fallback either.
+        let r = attach_for_mode(
+            7,
+            XDP_FLAGS_DRV_MODE,
+            |f| Ok((null_fd(), f)),
+            |_, _, _| Err(eno(libc::EOPNOTSUPP)),
+        );
+        assert!(
+            matches!(r, Err(AttachErr::Attach(ref e)) if e.raw_os_error() == Some(libc::EOPNOTSUPP))
+        );
+
+        // A load failure is a load error.
+        let r = attach_for_mode(7, 0, |_| Err(eno(libc::EACCES)), |_, p, _| Ok(p));
+        assert!(matches!(r, Err(AttachErr::Load(ref e)) if e.raw_os_error() == Some(libc::EACCES)));
     }
 
     #[test]

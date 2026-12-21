@@ -288,7 +288,9 @@ fn jumbo_veth_carries_chained_frames_both_ways() {
         )
         .unwrap_or_else(|e| panic!("{mode}: AF_XDP data path on a 9000-byte veth: {e}"));
         assert!(dp.multi_buffer, "{mode}: bound with XDP_USE_SG");
-        assert!(dp.filter.frags(), "{mode}: frags-aware program");
+        // The frags-aware program in native mode, where this MTU needs it;
+        // the single-buffer one in generic mode, which attaches at any MTU.
+        assert_eq!(dp.filter.frags(), mode == "native", "{mode}: program");
         assert_eq!(dp.filter.attached_flags(), flags, "{mode}: attach mode");
         let path = &mut dp.paths[0];
         let c = std::sync::Arc::clone(path.counters());

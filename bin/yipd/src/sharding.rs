@@ -274,7 +274,7 @@ fn xdp_startup_note(
                 if s.frags_program {
                     "frags-aware"
                 } else {
-                    "single-buffer frames only"
+                    "single-buffer program"
                 },
                 s.tx_budget,
                 match &s.zero_copy_refused {
@@ -2213,7 +2213,7 @@ mod tests {
         assert!(
             up.contains(
                 "1 RX queue, 2048-byte chunks, sockets bound in copy mode (single-buffer), \
-                 XDP program attached in generic mode (single-buffer frames only),"
+                 XDP program attached in generic mode (single-buffer program),"
             ),
             "{up}"
         );
