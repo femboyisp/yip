@@ -11,9 +11,13 @@
 # Usage, as root: scripts/bsd-smoke.sh path/to/yipd
 set -eu
 
-YIPD=$(realpath "${1:?usage: $0 path/to/yipd}")
 OS=$(uname -s)
 WORK=$(mktemp -d /tmp/yip-smoke.XXXXXX)
+chmod 0755 "$WORK"
+# A copy every test user can run.
+cp "${1:?usage: $0 path/to/yipd}" "$WORK/yipd"
+chmod 0755 "$WORK/yipd"
+YIPD="$WORK/yipd"
 PORT=4430
 
 log() { printf '== %s\n' "$*"; }
@@ -40,8 +44,33 @@ cleanup() {
 		[ -f "$f" ] && { echo "--- $f"; tail -n 40 "$f"; }
 	done
 	rm -rf "$WORK"
+	case "$OS" in
+	FreeBSD)
+		pw userdel yipsmoke 2>/dev/null
+		pw userdel yipnone 2>/dev/null
+		;;
+	OpenBSD)
+		userdel yipsmoke 2>/dev/null
+		userdel yipnone 2>/dev/null
+		;;
+	esac
 }
 trap cleanup EXIT INT TERM
+
+# Control socket roles: `yipsmoke` has `yip` (the read role) as a
+# supplementary group, `yipnone` has no role.
+case "$OS" in
+FreeBSD)
+	pw groupadd yip 2>/dev/null || true
+	pw useradd yipsmoke -g nobody -G yip -s /bin/sh
+	pw useradd yipnone -g nobody -s /bin/sh
+	;;
+OpenBSD)
+	groupadd yip 2>/dev/null || true
+	useradd -g nobody -G yip -s /bin/sh yipsmoke
+	useradd -g nobody -s /bin/sh yipnone
+	;;
+esac
 
 key() { "$YIPD" --genkey >"$WORK/$1.key"; }
 field() { sed -n "s/^$2=//p" "$WORK/$1.key"; }
@@ -103,7 +132,8 @@ EOF
 conf a "$DEV_A" 10.99.0.1 10.77.0.1 b 10.99.0.2 10.77.0.2
 conf b "$DEV_B" 10.99.0.2 10.77.0.2 a 10.99.0.1 10.77.0.1
 
-"$YIPD" "$WORK/a.conf" >"$WORK/a.log" 2>&1 &
+# Anyone may connect to A's socket: only the roles keep them out.
+YIP_CONTROL_SOCKET_MODE=0666 "$YIPD" "$WORK/a.conf" >"$WORK/a.log" 2>&1 &
 echo $! >"$WORK/a.pid"
 $IN_B "$YIPD" "$WORK/b.conf" >"$WORK/b.log" 2>&1 &
 echo $! >"$WORK/b.pid"
@@ -131,7 +161,7 @@ log "$DEV_A packets: $before -> $after"
 [ "$after" -ge $((before + 5)) ] || { echo "FAIL: $DEV_A counters did not move"; exit 1; }
 
 # The mesh IPv6 addresses (from the public keys) work too.
-V6_B=$("$YIPD" addr "$(field b public)")
+V6_B=$("$YIPD" --addr "$(field b public)")
 PING6="ping6"
 [ "$OS" = OpenBSD ] && PING6="ping6 -V 0"
 ok=0
@@ -145,10 +175,20 @@ done
 [ "$ok" = 1 ] || { echo "FAIL: no IPv6 reply from $V6_B"; exit 1; }
 log "IPv6 $V6_B through the tunnel"
 
-# The control socket answers its owner (root).
-YIPCTL="$(dirname "$YIPD")/yipctl"
-if [ -x "$YIPCTL" ]; then
-	"$YIPCTL" --socket "$WORK/a.sock" status
-	log "control socket answers"
+# The control socket answers by role, from the peer's credentials.
+"$YIPD" status -c "$WORK/a.sock" >/dev/null
+log "control socket answers root"
+su yipsmoke -c "$YIPD status -c $WORK/a.sock" >/dev/null
+log "control socket answers a member of yip (supplementary group)"
+if su yipnone -c "$YIPD status -c $WORK/a.sock" >"$WORK/none.out" 2>&1; then
+	cat "$WORK/none.out"
+	echo "FAIL: a user with no role was answered"
+	exit 1
 fi
+grep -q 'permission denied' "$WORK/none.out" || {
+	cat "$WORK/none.out"
+	echo "FAIL: no role, but not refused by role"
+	exit 1
+}
+log "control socket refuses a user with no role"
 log "PASS"
