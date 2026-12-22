@@ -98,6 +98,10 @@ pub(crate) unsafe fn epoll_ctl(epfd: c_int, op: c_int, fd: c_int, event: *mut Ep
 /// `maxevents` events to `events` and return how many, or `-1` and
 /// `errno` (`EINTR` included).
 ///
+/// Every event comes back as `EPOLLIN`, also one kqueue flags `EV_EOF` (the
+/// peer closed) or `EV_ERROR`: the caller's read then returns the end of
+/// file or the error, as it would after `EPOLLHUP`/`EPOLLERR` on Linux.
+///
 /// # Safety
 ///
 /// `events` must be valid for writes of `maxevents` [`EpollEvent`]s.
@@ -143,8 +147,10 @@ pub(crate) unsafe fn epoll_wait(
     for (i, kev) in kevs[..got].iter().enumerate() {
         // SAFETY: `i < got <= want <= maxevents`, within the caller's
         // buffer.
+        let slot = unsafe { events.add(i) };
+        // SAFETY: `slot` is in the caller's buffer, valid for writes.
         unsafe {
-            events.add(i).write(EpollEvent {
+            slot.write(EpollEvent {
                 events: EPOLLIN as u32,
                 u64: kev.udata as usize as u64,
             });

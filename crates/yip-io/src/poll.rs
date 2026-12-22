@@ -12,14 +12,10 @@ use std::net::SocketAddr;
 use std::os::fd::RawFd;
 use std::time::Instant;
 
+use crate::gso::UdpSegmentCmsg;
 use crate::{sockaddr_to_std, std_to_sockaddr, MAX_DATAGRAM_BATCH, MAX_WIRE_DATAGRAM};
 
 pub use crate::batch::BatchUdpSocket;
-
-/// `UDP_SEGMENT` cmsg payload is a single `u16` (the segment size).
-const GSO_CONTROL_PAYLOAD_LEN: u32 = 2;
-/// Control-message scratch space for one `UDP_SEGMENT` cmsg.
-const GSO_CONTROL_SPACE: usize = 64;
 
 /// A single-threaded data-plane dispatch interface.
 ///
@@ -539,13 +535,13 @@ impl MmsgBatchArena {
         // SAFETY: `MmsgBatchArena` consists of plain-old-data structs for which
         // zeroed memory is valid. Allocating via `alloc_zeroed` guarantees zeroed
         // memory without creating a large stack temporary.
-        unsafe {
-            let ptr = std::alloc::alloc_zeroed(layout).cast::<Self>();
-            if ptr.is_null() {
-                std::alloc::handle_alloc_error(layout);
-            }
-            Box::from_raw(ptr)
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<Self>();
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
         }
+        // SAFETY: `ptr` is a non-null, zeroed (valid, see above) allocation made with
+        // `Layout::new::<Self>()` by the global allocator, so `Box` may own it.
+        unsafe { Box::from_raw(ptr) }
     }
 }
 
@@ -920,7 +916,7 @@ fn send_gso_payload(
         iov_base: payload.as_ptr().cast_mut().cast::<libc::c_void>(),
         iov_len: payload.len(),
     };
-    let mut control = [0u8; GSO_CONTROL_SPACE];
+    let mut control = UdpSegmentCmsg::new();
     // SAFETY: msghdr is plain-old-data; zeroed is a valid initial state we fully
     // populate below before the syscall.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -928,29 +924,7 @@ fn send_gso_payload(
     msg.msg_namelen = addr_len;
     msg.msg_iov = &raw mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = control.as_mut_ptr().cast::<libc::c_void>();
-    // SAFETY: `CMSG_SPACE` is a pure size computation; no pointer deref.
-    let cmsg_space = usize::try_from(unsafe { libc::CMSG_SPACE(GSO_CONTROL_PAYLOAD_LEN) })
-        .expect("cmsg space fits usize");
-    if cmsg_space > control.len() {
-        return Err(io::Error::other("GSO control buffer too small"));
-    }
-    msg.msg_controllen = cmsg_space as crate::CmsgLen;
-
-    // SAFETY: `msg` points to valid in-frame iovec/control storage; we write
-    // exactly one SOL_UDP/UDP_SEGMENT cmsg (a u16 segment size) into `control`.
-    unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-        if cmsg.is_null() {
-            return Err(io::Error::other("missing first cmsg header"));
-        }
-        (*cmsg).cmsg_level = level;
-        (*cmsg).cmsg_type = kind;
-        (*cmsg).cmsg_len = usize::try_from(libc::CMSG_LEN(GSO_CONTROL_PAYLOAD_LEN))
-            .expect("cmsg len fits usize") as crate::CmsgLen;
-        let seg_ptr = libc::CMSG_DATA(cmsg).cast::<u16>();
-        *seg_ptr = segment_size;
-    }
+    control.attach(&mut msg, (level, kind), segment_size);
 
     // SAFETY: `msg` is fully initialised; its iov/name/control point into this
     // frame's storage, valid until sendmsg returns. MSG_NOSIGNAL suppresses SIGPIPE.
@@ -1013,37 +987,14 @@ fn send_gso_indexed(
         iovecs[k].iov_len = tx[i].bytes.len();
     }
 
-    let mut control = [0u8; GSO_CONTROL_SPACE];
+    let mut control = UdpSegmentCmsg::new();
     // SAFETY: msghdr is plain-old-data; zeroed is a valid initial state.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_name = std::ptr::from_mut(&mut storage).cast::<libc::c_void>();
     msg.msg_namelen = addr_len;
     msg.msg_iov = iovecs.as_mut_ptr();
     msg.msg_iovlen = count as crate::IovLen;
-    msg.msg_control = control.as_mut_ptr().cast::<libc::c_void>();
-
-    // SAFETY: CMSG_SPACE is a pure size computation with no pointer dereference.
-    let cmsg_space = usize::try_from(unsafe { libc::CMSG_SPACE(GSO_CONTROL_PAYLOAD_LEN) })
-        .expect("cmsg space fits usize");
-    if cmsg_space > control.len() {
-        return Err(io::Error::other("GSO control buffer too small"));
-    }
-    msg.msg_controllen = cmsg_space as crate::CmsgLen;
-
-    // SAFETY: `msg` points to valid in-frame control storage; we write
-    // exactly one SOL_UDP/UDP_SEGMENT cmsg (a u16 segment size) into `control`.
-    unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-        if cmsg.is_null() {
-            return Err(io::Error::other("missing first cmsg header"));
-        }
-        (*cmsg).cmsg_level = level;
-        (*cmsg).cmsg_type = kind;
-        (*cmsg).cmsg_len = usize::try_from(libc::CMSG_LEN(GSO_CONTROL_PAYLOAD_LEN))
-            .expect("cmsg len fits usize") as crate::CmsgLen;
-        let seg_ptr = libc::CMSG_DATA(cmsg).cast::<u16>();
-        *seg_ptr = segment_size;
-    }
+    control.attach(&mut msg, (level, kind), segment_size);
 
     // SAFETY: `msg` is fully initialised; its iov points to `iovecs` which borrows from `tx`,
     // valid until sendmsg returns. MSG_NOSIGNAL suppresses SIGPIPE on closed peer.
@@ -2449,10 +2400,9 @@ mod tests {
         assert_eq!(rc, 0, "pipe creation succeeds");
         let (rd, wr) = (fds[0], fds[1]);
         // SAFETY: `rd` is a valid open file descriptor returned by `libc::pipe`.
-        unsafe {
-            let flags = libc::fcntl(rd, libc::F_GETFL);
-            libc::fcntl(rd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
+        let flags = unsafe { libc::fcntl(rd, libc::F_GETFL) };
+        // SAFETY: `rd` is still open; F_SETFL only changes its status flags.
+        unsafe { libc::fcntl(rd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
 
         // 1. send_to_tun with empty slice writes nothing
         send_to_tun(wr, &[]);
@@ -2485,10 +2435,9 @@ mod tests {
         assert_eq!(&buf[..direct.len()], direct);
 
         // SAFETY: `rd` and `wr` are valid open file descriptors.
-        unsafe {
-            libc::close(rd);
-            libc::close(wr);
-        }
+        unsafe { libc::close(rd) };
+        // SAFETY: `wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(wr) };
     }
 
     #[test]
@@ -2600,11 +2549,11 @@ mod tests {
             };
             let _ = run_poll(udp_fd, tun_rd, false, false, &mut d);
             // SAFETY: all three are open and owned here
-            unsafe {
-                libc::close(udp_fd);
-                libc::close(tun_rd);
-                libc::close(tun_wr);
-            }
+            unsafe { libc::close(udp_fd) };
+            // SAFETY: `tun_rd` is likewise open, owned here, and closed only once.
+            unsafe { libc::close(tun_rd) };
+            // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+            unsafe { libc::close(tun_wr) };
         }
 
         // 2. Ready xsk_fd dispatches on_xsk and flushes tx
@@ -2641,13 +2590,15 @@ mod tests {
             assert!(d.on_xsk_called, "on_xsk must have been called");
 
             // SAFETY: all five are open and owned here
-            unsafe {
-                libc::close(udp_fd);
-                libc::close(tun_rd);
-                libc::close(tun_wr);
-                libc::close(xsk_rd);
-                libc::close(xsk_wr);
-            }
+            unsafe { libc::close(udp_fd) };
+            // SAFETY: `tun_rd` is likewise open, owned here, and closed only once.
+            unsafe { libc::close(tun_rd) };
+            // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+            unsafe { libc::close(tun_wr) };
+            // SAFETY: `xsk_rd` is likewise open, owned here, and closed only once.
+            unsafe { libc::close(xsk_rd) };
+            // SAFETY: `xsk_wr` is likewise open, owned here, and closed only once.
+            unsafe { libc::close(xsk_wr) };
         }
     }
 

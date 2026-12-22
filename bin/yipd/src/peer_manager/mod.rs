@@ -1091,8 +1091,9 @@ impl PeerManager {
         self.static_allowed_v4 = map;
         self.refresh_allowed_ips();
         // A reload changes static routes: tell the route thread now, not at
-        // the next controller delta.
+        // the next controller delta (and start it for a new exit route).
         self.sync_ctrl_kernel_routes();
+        self.start_static_route_sync();
     }
 
     /// Replace the static per-peer IPv6 `allowed_ips` table (from `Config::peer_allowed_ips_v6`).
@@ -1100,8 +1101,9 @@ impl PeerManager {
         self.static_allowed_v6 = map;
         self.refresh_allowed_ips();
         // A reload changes static routes: tell the route thread now, not at
-        // the next controller delta.
+        // the next controller delta (and start it for a new exit route).
         self.sync_ctrl_kernel_routes();
+        self.start_static_route_sync();
     }
 
     /// Rebuilds the route tables' explicit entries: static config first, then
@@ -2486,6 +2488,39 @@ impl PeerManager {
         self.ctrl_route_device = device.filter(|d| !d.is_empty());
     }
 
+    /// See [`set_ctrl_route_device`](Self::set_ctrl_route_device).
+    pub fn ctrl_route_device(&self) -> Option<&str> {
+        self.ctrl_route_device.as_deref()
+    }
+
+    /// Whether a static `allowed_ips` route is an exit (`/0` or a `/1`).
+    fn has_static_exit(&self) -> bool {
+        self.static_allowed_v4.values().flatten().any(|r| r.1 <= 1)
+            || self.static_allowed_v6.values().flatten().any(|r| r.1 <= 1)
+    }
+
+    /// Starts the route thread for static exit routes when there is no
+    /// controller to start it (shard 0, with a device named): a `/0` goes
+    /// in as two `/1` halves with every peer endpoint pinned outside them,
+    /// and a pair goes in whole or not at all, as for the controller's.
+    pub fn start_static_route_sync(&mut self) {
+        if self.shard_id != 0 || self.ctrl_route_sync.is_some() || !self.has_static_exit() {
+            return;
+        }
+        let Some(device) = self.ctrl_route_device.clone() else {
+            return;
+        };
+        match crate::ctrl_routes::RouteSync::spawn(crate::ctrl_routes::system_route_ops(device)) {
+            Ok(rs) => self.ctrl_route_sync = Some(rs),
+            Err(e) => {
+                eprintln!("yipd: {e}; static exit routes will not reach the kernel");
+                return;
+            }
+        }
+        self.ctrl_desired_routes.clear();
+        self.sync_ctrl_kernel_routes();
+    }
+
     /// Accept default routes (`0.0.0.0/0`, `::/0`) from the controller.
     pub fn set_ctrl_allow_exit(&mut self, allow: bool) {
         self.ctrl_allow_exit = allow;
@@ -2513,7 +2548,13 @@ impl PeerManager {
     pub fn poll_ctrl_sync(&mut self) -> usize {
         let (deltas, controller_ips) = match self.ctrl_sync.as_mut() {
             Some(c) => (c.poll_deltas(), c.controller_ips()),
-            None => return 0,
+            None => {
+                // Static exit routes alone: their pins follow peers' endpoints.
+                if self.ctrl_underlay_dirty && self.ctrl_route_sync.is_some() {
+                    self.sync_ctrl_kernel_routes();
+                }
+                return 0;
+            }
         };
         if controller_ips != self.ctrl_controller_ips || self.ctrl_underlay_dirty {
             // An exit route must pin the controller and every peer endpoint

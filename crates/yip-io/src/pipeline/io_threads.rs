@@ -541,6 +541,16 @@ fn write_frame(tun_fd: RawFd, mut frame: &[u8], stop: &Stop) -> io::Result<bool>
                 }
                 poll_fd(tun_fd, libc::POLLOUT, 1)?;
             }
+            // The BSDs say a full queue (a tun's netisr queue, a datagram
+            // socket's buffer) with ENOBUFS, and poll reports it writable
+            // regardless: wait a moment and retry, as for EAGAIN.
+            #[cfg(not(target_os = "linux"))]
+            Some(libc::ENOBUFS) => {
+                if stop.stopped() {
+                    return Ok(false);
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
             _ => {
                 eprintln!("pipeline: tun write error: {e}");
                 return Ok(true);

@@ -200,31 +200,31 @@ fn bring_up(ifname: &[u8; libc::IFNAMSIZ]) -> Result<(), DeviceError> {
         _pad: [0; 22],
     };
 
-    // SAFETY: `sock_fd` is a valid AF_INET socket returned by `socket(2)`; `req` is a
-    // correctly-laid-out `ifreq` for SIOCGIFFLAGS / SIOCSIFFLAGS, exclusively owned here.
-    // We check both ioctl return values and close the socket before returning.
-    let err = unsafe {
-        let sock_fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
-        if sock_fd.is_negative() {
-            return Err(DeviceError::Io(io::Error::last_os_error()));
-        }
-        let rc_get = libc::ioctl(sock_fd, libc::SIOCGIFFLAGS as IoctlReq, &raw mut req);
-        if rc_get == 0 {
-            // FFI: libc exposes IFF_UP/IFF_RUNNING as c_int, but `ifreq.ifr_flags`
-            // is c_short; the combined value (0x41) fits trivially.
-            req.flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
-            let rc_set = libc::ioctl(sock_fd, libc::SIOCSIFFLAGS as IoctlReq, &raw mut req);
-            libc::close(sock_fd);
-            if rc_set != 0 {
-                Some(io::Error::last_os_error())
-            } else {
-                None
-            }
-        } else {
-            let e = io::Error::last_os_error();
-            libc::close(sock_fd);
-            Some(e)
-        }
+    // `req` is a correctly-laid-out `ifreq` for SIOCGIFFLAGS / SIOCSIFFLAGS, exclusively
+    // owned here. We check both ioctl return values and close the socket before returning.
+    // SAFETY: socket(2) takes no pointers.
+    let sock_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    if sock_fd.is_negative() {
+        return Err(DeviceError::Io(io::Error::last_os_error()));
+    }
+    // SAFETY: `sock_fd` is a valid AF_INET socket; `req` is a valid `ifreq` the kernel
+    // reads the name from and writes the flags into.
+    let rc_get = unsafe { libc::ioctl(sock_fd, libc::SIOCGIFFLAGS as IoctlReq, &raw mut req) };
+    let err = if rc_get == 0 {
+        // FFI: libc exposes IFF_UP/IFF_RUNNING as c_int, but `ifreq.ifr_flags`
+        // is c_short; the combined value (0x41) fits trivially.
+        req.flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+        // SAFETY: as above; SIOCSIFFLAGS only reads `req`.
+        let rc_set = unsafe { libc::ioctl(sock_fd, libc::SIOCSIFFLAGS as IoctlReq, &raw mut req) };
+        let e = (rc_set != 0).then(io::Error::last_os_error);
+        // SAFETY: `sock_fd` is open, owned here, and closed only once.
+        unsafe { libc::close(sock_fd) };
+        e
+    } else {
+        let e = io::Error::last_os_error();
+        // SAFETY: `sock_fd` is open, owned here, and closed only once.
+        unsafe { libc::close(sock_fd) };
+        Some(e)
     };
     match err {
         Some(e) => Err(DeviceError::Io(e)),
@@ -247,23 +247,19 @@ fn set_device_mtu(ifname: &[u8; libc::IFNAMSIZ], mtu: u32) -> Result<(), DeviceE
         _pad: [0; 20],
     };
 
-    // SAFETY: `sock_fd` is a valid AF_INET socket returned by `socket(2)`; `req` is a
-    // correctly-laid-out `ifreq` for SIOCSIFMTU, exclusively owned here. We check both
-    // socket creation and ioctl return values, and close `sock_fd` before returning.
-    let err = unsafe {
-        let sock_fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
-        if sock_fd.is_negative() {
-            return Err(DeviceError::Io(io::Error::last_os_error()));
-        }
-        let rc = libc::ioctl(sock_fd, libc::SIOCSIFMTU as IoctlReq, &req);
-        let e = if rc != 0 {
-            Some(io::Error::last_os_error())
-        } else {
-            None
-        };
-        libc::close(sock_fd);
-        e
-    };
+    // `req` is a correctly-laid-out `ifreq` for SIOCSIFMTU, exclusively owned here. We check
+    // both socket creation and ioctl return values, and close `sock_fd` before returning.
+    // SAFETY: socket(2) takes no pointers.
+    let sock_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    if sock_fd.is_negative() {
+        return Err(DeviceError::Io(io::Error::last_os_error()));
+    }
+    // SAFETY: `sock_fd` is a valid AF_INET socket; `req` is a valid `ifreq` the kernel
+    // only reads.
+    let rc = unsafe { libc::ioctl(sock_fd, libc::SIOCSIFMTU as IoctlReq, &req) };
+    let err = (rc != 0).then(io::Error::last_os_error);
+    // SAFETY: `sock_fd` is open, owned here, and closed only once.
+    unsafe { libc::close(sock_fd) };
     match err {
         Some(e) => Err(DeviceError::Io(e)),
         None => Ok(()),
@@ -285,23 +281,19 @@ fn set_device_tx_queue_len(ifname: &[u8; libc::IFNAMSIZ], qlen: u32) -> Result<(
         _pad: [0; 20],
     };
 
-    // SAFETY: `sock_fd` is a valid AF_INET socket returned by `socket(2)`; `req` is a
-    // correctly-laid-out `ifreq` for SIOCSIFTXQLEN, exclusively owned here. We check both
-    // socket creation and ioctl return values, and close `sock_fd` before returning.
-    let err = unsafe {
-        let sock_fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
-        if sock_fd.is_negative() {
-            return Err(DeviceError::Io(io::Error::last_os_error()));
-        }
-        let rc = libc::ioctl(sock_fd, libc::SIOCSIFTXQLEN as IoctlReq, &req);
-        let e = if rc != 0 {
-            Some(io::Error::last_os_error())
-        } else {
-            None
-        };
-        libc::close(sock_fd);
-        e
-    };
+    // `req` is a correctly-laid-out `ifreq` for SIOCSIFTXQLEN, exclusively owned here. We check
+    // both socket creation and ioctl return values, and close `sock_fd` before returning.
+    // SAFETY: socket(2) takes no pointers.
+    let sock_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    if sock_fd.is_negative() {
+        return Err(DeviceError::Io(io::Error::last_os_error()));
+    }
+    // SAFETY: `sock_fd` is a valid AF_INET socket; `req` is a valid `ifreq` the kernel
+    // only reads.
+    let rc = unsafe { libc::ioctl(sock_fd, libc::SIOCSIFTXQLEN as IoctlReq, &req) };
+    let err = (rc != 0).then(io::Error::last_os_error);
+    // SAFETY: `sock_fd` is open, owned here, and closed only once.
+    unsafe { libc::close(sock_fd) };
     if let Some(e) = err {
         return Err(DeviceError::Io(e));
     }

@@ -123,6 +123,66 @@ pub fn partition_fate_safe(dgs: &[EgressDatagram], hard_cap: usize, out: &mut Ve
     out.truncate(run_idx);
 }
 
+/// `UDP_SEGMENT` cmsg payload length: one `u16` segment size.
+const UDP_SEGMENT_PAYLOAD_LEN: u32 = std::mem::size_of::<u16>() as u32;
+/// `CMSG_SPACE` of one `UDP_SEGMENT` cmsg, fixed at compile time.
+// SAFETY: `CMSG_SPACE` is a pure size computation; nothing is dereferenced.
+const UDP_SEGMENT_CMSG_SPACE: usize = unsafe { libc::CMSG_SPACE(UDP_SEGMENT_PAYLOAD_LEN) } as usize;
+/// `CMSG_LEN` (the `cmsg_len` header value) of one `UDP_SEGMENT` cmsg.
+// SAFETY: `CMSG_LEN` is a pure size computation; nothing is dereferenced.
+const UDP_SEGMENT_CMSG_LEN: usize = unsafe { libc::CMSG_LEN(UDP_SEGMENT_PAYLOAD_LEN) } as usize;
+
+/// Control-message buffer holding exactly one `SOL_UDP`/`UDP_SEGMENT` cmsg.
+///
+/// Its length is `CMSG_SPACE(size_of::<u16>())`, computed at compile time, and
+/// its alignment is asserted below to suit `cmsghdr`, so no runtime size or
+/// alignment check exists at the send sites. Shared by the poll and io_uring
+/// GSO send paths.
+#[repr(C, align(8))]
+pub(crate) struct UdpSegmentCmsg([u8; UDP_SEGMENT_CMSG_SPACE]);
+
+const _: () =
+    assert!(std::mem::align_of::<UdpSegmentCmsg>() >= std::mem::align_of::<libc::cmsghdr>());
+const _: () = assert!(UDP_SEGMENT_CMSG_LEN <= UDP_SEGMENT_CMSG_SPACE);
+
+impl UdpSegmentCmsg {
+    /// An all-zero buffer; [`Self::attach`] fills it before each send.
+    pub(crate) const fn new() -> Self {
+        Self([0; UDP_SEGMENT_CMSG_SPACE])
+    }
+
+    /// Write one `UDP_SEGMENT` cmsg carrying `segment_size` into this buffer
+    /// and point `msg`'s control fields at it. `msg` then borrows `self`
+    /// (as a raw pointer): `self` must stay in place until the send completes.
+    /// `(level, kind)` is [`crate::udp_segment_opt`]'s, which exists only on
+    /// Linux (other systems never get here).
+    pub(crate) fn attach(
+        &mut self,
+        msg: &mut libc::msghdr,
+        (level, kind): (libc::c_int, libc::c_int),
+        segment_size: u16,
+    ) {
+        let base = self.0.as_mut_ptr().cast::<libc::cmsghdr>();
+        // SAFETY: `cmsghdr` is plain-old-data (integers, plus private padding on
+        // musl); the all-zero bit pattern is valid, and the fields are set below.
+        let mut hdr: libc::cmsghdr = unsafe { std::mem::zeroed() };
+        hdr.cmsg_len = UDP_SEGMENT_CMSG_LEN as crate::CmsgLen;
+        hdr.cmsg_level = level;
+        hdr.cmsg_type = kind;
+        // SAFETY: `base` points at this buffer, which is CMSG_SPACE(u16) bytes
+        // (>= size_of::<cmsghdr>()) and aligned for `cmsghdr` (const-asserted).
+        unsafe { base.write(hdr) };
+        // SAFETY: `base` is a valid header at the start of this buffer;
+        // CMSG_DATA only offsets it, to CMSG_LEN(0) bytes in.
+        let data = unsafe { libc::CMSG_DATA(base) }.cast::<u16>();
+        // SAFETY: the u16 payload ends at CMSG_LEN(u16) <= CMSG_SPACE(u16) bytes
+        // in (const-asserted), inside this buffer; written unaligned for safety.
+        unsafe { data.write_unaligned(segment_size) };
+        msg.msg_control = base.cast::<libc::c_void>();
+        msg.msg_controllen = UDP_SEGMENT_CMSG_SPACE as crate::CmsgLen;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +196,40 @@ mod tests {
             df_clear: false,
         }
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn udp_segment_cmsg_attach_writes_one_segment_cmsg() {
+        let mut control = UdpSegmentCmsg::new();
+        // SAFETY: msghdr is plain-old-data; all-zero is a valid value.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        control.attach(&mut msg, (libc::SOL_UDP, libc::UDP_SEGMENT), 1234);
+        assert_eq!(
+            msg.msg_control,
+            control.0.as_mut_ptr().cast::<libc::c_void>()
+        );
+        assert_eq!(
+            msg.msg_controllen as usize,
+            std::mem::size_of_val(&control.0)
+        );
+        // SAFETY: msg's control fields describe `control`, a valid cmsg buffer.
+        let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
+        assert!(!cmsg.is_null());
+        // SAFETY: `cmsg` is the non-null first header inside `control`.
+        let hdr = unsafe { &*cmsg };
+        assert_eq!(hdr.cmsg_level, libc::SOL_UDP);
+        assert_eq!(hdr.cmsg_type, libc::UDP_SEGMENT);
+        // SAFETY: CMSG_LEN is a pure size computation.
+        let want_len = unsafe { libc::CMSG_LEN(2) } as usize;
+        assert_eq!(hdr.cmsg_len as usize, want_len);
+        // SAFETY: `cmsg` is valid; CMSG_DATA only offsets it.
+        let data = unsafe { libc::CMSG_DATA(cmsg) }.cast::<u16>();
+        // SAFETY: the u16 payload lies inside `control`.
+        let seg = unsafe { data.read_unaligned() };
+        assert_eq!(seg, 1234);
+        // SAFETY: `cmsg` is a valid header in `msg`'s control buffer.
+        assert!(unsafe { libc::CMSG_NXTHDR(&raw const msg, cmsg) }.is_null());
+    }
+
     const A: &str = "10.0.0.1:9";
     const B: &str = "10.0.0.2:9";
 

@@ -755,26 +755,33 @@ mod tests {
     /// A packet-preserving socket pair standing in for the TUN device: the
     /// pipeline reads and writes one end, the test the other.
     ///
-    /// Only on Linux. FreeBSD 15's `SOCK_SEQPACKET` marks a record end only
-    /// for a send with `MSG_EOR`, which `write(2)` never passes. A
-    /// non-blocking write also goes in partly when the peer is nearly full.
-    /// So packets run together, and the tests that count them are ignored
-    /// there. A real tun device keeps each packet separate
-    /// (`scripts/bsd-smoke.sh`).
+    /// `SOCK_SEQPACKET` on Linux. Elsewhere `SOCK_DGRAM`: FreeBSD 15's
+    /// `SOCK_SEQPACKET` marks a record end only for a send with `MSG_EOR`,
+    /// which `write(2)` never passes, and splits a non-blocking write when
+    /// the peer is nearly full, so packets would run together. A full
+    /// datagram pair says `ENOBUFS` there, which the TUN writer and
+    /// [`Rig::try_send_tun`] take as "full", as for a real tun.
     fn seqpacket_pair() -> (OwnedFd, OwnedFd) {
+        #[cfg(target_os = "linux")]
+        const TUN_STAND_IN: libc::c_int = libc::SOCK_SEQPACKET;
+        #[cfg(not(target_os = "linux"))]
+        const TUN_STAND_IN: libc::c_int = libc::SOCK_DGRAM;
         let mut fds = [0 as libc::c_int; 2];
         // SAFETY: `fds` is a valid 2-element array for socketpair to fill.
         let r = unsafe {
             libc::socketpair(
                 libc::AF_UNIX,
-                libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                TUN_STAND_IN | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
                 0,
                 fds.as_mut_ptr(),
             )
         };
         assert_eq!(r, 0, "socketpair: {}", io::Error::last_os_error());
         // SAFETY: both fds were just created and are owned by nobody else.
-        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+        let a = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: as above, for the second fd.
+        let b = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        (a, b)
     }
 
     fn poll_in(fds: &[RawFd], timeout_ms: i32) {
@@ -829,7 +836,10 @@ mod tests {
                 return true;
             }
             let e = io::Error::last_os_error();
-            assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "tun write: {e}");
+            assert!(
+                e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(libc::ENOBUFS),
+                "tun write: {e}"
+            );
             false
         }
 
@@ -1222,10 +1232,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        not(target_os = "linux"),
-        ignore = "needs a TUN stand-in that keeps packet boundaries"
-    )]
     fn pipeline_matches_run_poll_for_a_scripted_exchange() {
         let (poll_tun, poll_peer) = scripted_exchange::<Echo>(Engine::Poll);
         let (pipe_tun, pipe_peer) = scripted_exchange::<Echo>(pass_through(3));
@@ -1253,10 +1259,6 @@ mod tests {
     /// stream mixes two directions whose interleaving is timing (in
     /// `run_poll` too), so each direction's subsequence is compared.
     #[test]
-    #[cfg_attr(
-        not(target_os = "linux"),
-        ignore = "needs a TUN stand-in that keeps packet boundaries"
-    )]
     fn pipeline_matches_run_poll_for_every_dispatch_out_variant() {
         let (poll_tun, poll_peer) = scripted_exchange::<Cycler>(Engine::Poll);
         let (pipe_tun, pipe_peer) = scripted_exchange::<Cycler>(pass_through(3));
@@ -1356,10 +1358,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        not(target_os = "linux"),
-        ignore = "needs a TUN stand-in that keeps packet boundaries"
-    )]
     fn feedback_does_not_overtake_queued_data() {
         const TUN_PACKETS: usize = 3000;
         let rig = Rig::new();
@@ -1516,10 +1514,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        not(target_os = "linux"),
-        ignore = "needs a TUN stand-in that keeps packet boundaries"
-    )]
     fn slow_tun_writer_backpressures_without_loss() {
         const MAX_SENT: usize = 10_000;
         /// Datagrams per send burst: well inside the receive buffer below.
@@ -1664,10 +1658,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        not(target_os = "linux"),
-        ignore = "needs a TUN stand-in that keeps packet boundaries"
-    )]
     fn a_stuck_tun_does_not_stall_ticks_or_outbound() {
         const DATAGRAMS: usize = 50;
         const UPLOAD: usize = 20;

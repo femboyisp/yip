@@ -1320,3 +1320,42 @@ fn a_configured_host_relay_keeps_its_state_when_the_controller_names_its_address
     // Not re-registered: its refresh timer was kept.
     assert!(!registered_at(&tick_out(&mut pm, 2_000)).contains(&mock_server()));
 }
+
+/// A static exit route (an `allowed_ips` of `0.0.0.0/0`) goes in through the
+/// route thread without a controller too: as two `/1` halves, paired and
+/// pinned like the controller's. Workers leave it to shard 0.
+#[test]
+fn a_static_exit_route_goes_through_the_route_thread_without_a_controller() {
+    let exit: HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>> =
+        [(generate_keypair().public, vec![v4("0.0.0.0/0")])].into();
+
+    let mut pm = plain_pm();
+    pm.set_ctrl_route_device(Some("yipd-test-nodev".into()));
+    pm.start_static_route_sync();
+    assert!(pm.ctrl_route_sync.is_none(), "no exit route, no thread");
+    pm.set_peer_allowed_ips([(generate_keypair().public, vec![v4("10.9.0.0/16")])].into());
+    assert!(pm.ctrl_route_sync.is_none(), "a narrower route is no exit");
+    pm.set_peer_allowed_ips(exit.clone());
+    assert!(pm.ctrl_route_sync.is_some());
+    let d = pm.ctrl_desired_routes();
+    assert!(d.contains(&Route::V4(Ipv4Addr::UNSPECIFIED, 1)), "{d:?}");
+    assert!(
+        d.contains(&Route::V4("128.0.0.0".parse().unwrap(), 1)),
+        "{d:?}"
+    );
+    assert!(!d.contains(&Route::V4(Ipv4Addr::UNSPECIFIED, 0)), "{d:?}");
+
+    let mut no_device = plain_pm();
+    no_device.set_peer_allowed_ips(exit.clone());
+    no_device.start_static_route_sync();
+    assert!(no_device.ctrl_route_sync.is_none(), "no device named");
+
+    let mut worker = plain_pm();
+    worker.set_shard_id(1);
+    worker.set_ctrl_route_device(Some("yipd-test-nodev".into()));
+    worker.set_peer_allowed_ips(exit);
+    assert!(
+        worker.ctrl_route_sync.is_none(),
+        "workers leave routes to shard 0"
+    );
+}

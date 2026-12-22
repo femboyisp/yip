@@ -762,6 +762,13 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
         manager.set_fec_config(fec);
     }
     manager.set_crypto_workers(config.crypto_workers);
+    // Static exit routes (an `allowed_ips` of `/0` or `/1`) go in through
+    // the controller's route thread, paired and with the underlay pinned,
+    // with a controller or without one.
+    if manager.ctrl_route_device().is_none() {
+        manager.set_ctrl_route_device(Some(config.device.clone()));
+    }
+    manager.start_static_route_sync();
 }
 
 /// Clamps the reactor poll timeout (in milliseconds) to the soonest scheduled micro-jitter
@@ -904,14 +911,16 @@ pub(crate) fn install_peer_routes(
     for &peer_addr in peer_addrs {
         route_over(device, IpAddr::V6(peer_addr), 128, local6);
     }
-    for &(net, prefix) in v6_routes {
+    // Exit routes (`/0`, `/1`) go through `ctrl_routes` instead: as a pair
+    // of halves with the underlay pinned (see `start_static_route_sync`).
+    for &(net, prefix) in v6_routes.iter().filter(|r| r.1 > 1) {
         route_over(device, IpAddr::V6(mask_v6_net(net, prefix)), prefix, local6);
     }
     if v4_routes.is_empty() {
         return;
     }
     let local4 = crate::netcfg::local_of(os, device, any4);
-    for &(net, prefix) in v4_routes {
+    for &(net, prefix) in v4_routes.iter().filter(|r| r.1 > 1) {
         route_over(device, IpAddr::V4(mask_v4_net(net, prefix)), prefix, local4);
     }
 }
@@ -971,7 +980,7 @@ pub(crate) fn assign_mesh_ipv4(
             std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
         ),
     };
-    for &(net, prefix) in routes {
+    for &(net, prefix) in routes.iter().filter(|r| r.1 > 1) {
         route_over(
             device,
             std::net::IpAddr::V4(mask_v4_net(net, prefix)),

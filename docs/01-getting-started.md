@@ -390,7 +390,10 @@ binary as `/usr/local/bin/yipd`.
 What differs from Linux:
 
 - **Device.** `tun(4)`, L3 only: `device_kind=tap` is refused. On FreeBSD any
-  name works (`device=yip0` clones `/dev/tun` and renames the interface);
+  name works (`device=yip0` clones `/dev/tun` and renames the interface). A
+  name other than `tunN` that already exists is refused, including a device
+  made beforehand with `ifconfig tun create name yip0`: yipd creates it
+  itself (`ifconfig yip0 destroy` removes a leftover one).
   OpenBSD cannot rename interfaces, so use a `tunN` name (`device=tun0`);
   only `/dev/tun0`–`tun3` exist by default (`cd /dev && sh MAKEDEV tun4` for
   more). yipd removes only an interface it created: a `tunN` that was there

@@ -208,10 +208,17 @@ fn open_tun(name: &str) -> Result<(std::fs::File, String, bool), DeviceError> {
         return Err(io::Error::last_os_error().into());
     }
     let mut actual = crate::decode_ifname(&ifr.name)?;
-    // Every packet carries its address family, so IPv6 works too.
-    tun_set_int(fd, TUNSIFHEAD, 1)?;
+    // Settled first, so a clone is not left behind on a kernel without
+    // TUNSTRANSIENT when a later step fails.
     let transient = ours && tun_set_int(fd, TUNSTRANSIENT, 1).is_ok();
     let destroy_on_drop = ours && !transient;
+    // Every packet carries its address family, so IPv6 works too.
+    if let Err(e) = tun_set_int(fd, TUNSIFHEAD, 1) {
+        if destroy_on_drop {
+            destroy(&actual);
+        }
+        return Err(e.into());
+    }
     if actual != name {
         let mut want = crate::encode_ifname(name)?;
         let mut ifr = IfReq::named(&actual)?;
@@ -535,10 +542,9 @@ mod tests {
             io::Error::last_os_error().raw_os_error(),
             Some(libc::EINVAL)
         );
-        // SAFETY: both fds are the pipe's, closed once.
-        unsafe {
-            libc::close(rd);
-            libc::close(wr);
+        for fd in [rd, wr] {
+            // SAFETY: each is one of the pipe's fds, closed once.
+            unsafe { libc::close(fd) };
         }
     }
 

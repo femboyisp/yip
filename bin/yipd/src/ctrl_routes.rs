@@ -319,6 +319,19 @@ impl IpRoute {
     }
 
     /// The `ip` arguments for `verb` on the host route for `ip` via `path`.
+    /// With an operator's host route for `ip` beside one tagged as yipd's
+    /// (left by an earlier run), the operator's serves: remove yipd's, so a
+    /// stale path is not left behind.
+    fn drop_stale_pin(&self, ip: IpAddr, routes: &[(Path, bool)]) -> Result<(), String> {
+        let mut tagged = routes.iter().filter(|(_, t)| *t);
+        match (tagged.next(), tagged.next()) {
+            (Some((path, _)), None) if routes.len() > 1 => {
+                self.run(&Self::pin_argv("del", ip, path))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn pin_argv(verb: &str, ip: IpAddr, path: &Path) -> Vec<String> {
         let (fam, arg) = Route::Bypass(ip).family_and_arg();
         let mut v: Vec<String> = [fam, "route", verb, &arg].map(String::from).to_vec();
@@ -412,11 +425,17 @@ impl RouteOps for IpRoute {
     fn pin(&mut self, ip: IpAddr, path: &Path, ours: Option<&Path>) -> Result<Pinned, String> {
         let verb = match ours {
             None => "add",
-            Some(_) => match self.host_routes(ip)?.as_slice() {
-                [] => "add",
-                [(_, true)] => "replace",
-                _ => return Ok(Pinned::Exists),
-            },
+            Some(_) => {
+                let routes = self.host_routes(ip)?;
+                match routes.as_slice() {
+                    [] => "add",
+                    [(_, true)] => "replace",
+                    _ => {
+                        self.drop_stale_pin(ip, &routes)?;
+                        return Ok(Pinned::Exists);
+                    }
+                }
+            }
         };
         let argv = Self::pin_argv(verb, ip, path);
         let out = self.output(&argv)?;
@@ -425,7 +444,9 @@ impl RouteOps for IpRoute {
         }
         let err = String::from_utf8_lossy(&out.stderr);
         if verb == "add" && err.contains("File exists") {
-            if !matches!(self.host_routes(ip)?.as_slice(), [(_, true)]) {
+            let routes = self.host_routes(ip)?;
+            if !matches!(routes.as_slice(), [(_, true)]) {
+                self.drop_stale_pin(ip, &routes)?;
                 return Ok(Pinned::Exists);
             }
             let argv = Self::pin_argv("replace", ip, path);
@@ -651,10 +672,11 @@ fn install(ops: &mut dyn RouteOps, k: &mut Kernel, r: Route) -> Result<(), Strin
 
 /// Step 3 for one family's exit halves (`v4`): both in, or neither.
 ///
-/// The halves yipd recorded are looked up first: one that is no longer
-/// the tunnel's alone (an operator deleted or replaced it) is forgotten,
-/// so it is installed again, or, if refused, its sibling comes out. A
-/// lookup that fails changes nothing.
+/// The halves yipd recorded are looked up first. One that is no longer the
+/// tunnel's alone (an operator deleted, replaced or shares it) has the
+/// tunnel's own route for it removed and is forgotten, so it is installed
+/// again or, if refused, its sibling comes out. A lookup that fails changes
+/// nothing.
 fn exit_pair(
     ops: &mut dyn RouteOps,
     k: &mut Kernel,
@@ -668,9 +690,20 @@ fn exit_pair(
         .copied()
         .filter(|r| r.exit_half() == Some(v4))
         .collect();
+    // A recorded half no longer the tunnel's alone: take out the tunnel's
+    // own route for it (an operator's beside it, `Shared`, would otherwise
+    // leave it in) and forget it only once that worked. If it cannot come
+    // out, the pair is broken: its sibling comes out below, and the removal
+    // is retried every refresh.
+    let mut stuck = None;
     for &r in &halves {
         if k.routes.contains(&r) && ops.is_ours(r) == Ok(false) {
-            k.routes.remove(&r);
+            match ops.delete(r) {
+                Ok(()) => {
+                    k.routes.remove(&r);
+                }
+                Err(e) => stuck = Some(format!("{r:?} could not be removed: {e}")),
+            }
         }
     }
     let missing: Vec<Route> = halves
@@ -678,12 +711,14 @@ fn exit_pair(
         .copied()
         .filter(|r| !k.routes.contains(r))
         .collect();
-    if missing.is_empty() {
+    if missing.is_empty() && stuck.is_none() {
         return;
     }
     let held = format!("ctrl exit routes for {family} held back");
     let off = format!("ctrl exit off for {family}: ");
-    let why = if pin_failed {
+    let why = if let Some(e) = stuck {
+        Some(e)
+    } else if pin_failed {
         if crate::netcfg::note_once(&held) {
             eprintln!("yipd: {held} until the underlay is pinned");
         }
@@ -1149,6 +1184,17 @@ mod tests {
              -4 route replace 10.0.0.0/8 dev yip0\n\
              -4 route del 10.0.0.0/8 dev yip0\n"
         );
+        // A stale pin of ours beside an operator's host route: the
+        // operator's serves, ours comes out.
+        std::fs::write(
+            &exact,
+            "198.51.100.7 via 192.0.2.1 dev eth0 proto 149\n198.51.100.7 dev wg0 metric 5\n",
+        )
+        .unwrap();
+        assert_eq!(ip.pin(x, &p, Some(&p)), Ok(Pinned::Exists));
+        assert!(std::fs::read_to_string(&log)
+            .unwrap()
+            .ends_with("-4 route del 198.51.100.7/32 via 192.0.2.1 dev eth0 proto 149\n"));
 
         // A direct path is copied as is.
         let (mut ip, _) = fake_ip(
@@ -1470,6 +1516,39 @@ mod tests {
             .collect()
     }
 
+    /// A half the tunnel holds that an operator's route comes to share
+    /// (another next hop at another metric) comes out of the kernel with
+    /// its sibling; a removal that fails keeps the record, so it is retried.
+    #[test]
+    fn a_shared_half_is_removed_not_just_forgotten() {
+        let x: IpAddr = "198.51.100.7".parse().unwrap();
+        let [h1, h2] = halves4();
+        let want = set(&[h1, h2, Route::Bypass(x)]);
+        let log = Log::default();
+        let mut ops = Fake {
+            log: log.clone(),
+            ..Default::default()
+        };
+        let mut k = Kernel::default();
+        apply(&mut ops, &mut k, &want);
+        assert!(k.routes.contains(&h1) && k.routes.contains(&h2));
+
+        ops.taken = set(&[h1]);
+        ops.refuse = set(&[h1]);
+        ops.fail_delete = set(&[h1]);
+        log.0.lock().unwrap().clear();
+        apply(&mut ops, &mut k, &want);
+        assert!(k.routes.contains(&h1), "kept while its removal fails");
+        assert!(!k.routes.contains(&h2), "its sibling is out");
+        assert!(routes_only(&log).contains(&format!("del {h1:?}")));
+
+        ops.fail_delete.clear();
+        log.0.lock().unwrap().clear();
+        apply(&mut ops, &mut k, &want);
+        assert!(k.routes.is_empty(), "{:?}", k.routes);
+        assert!(routes_only(&log).contains(&format!("del {h1:?}")));
+    }
+
     /// An operator's route for one exit half keeps both out: one half alone
     /// would send half the traffic outside the tunnel. Refused after the
     /// pair went in, the half still in comes out. The other family is not
@@ -1515,7 +1594,12 @@ mod tests {
         log.0.lock().unwrap().clear();
         apply(&mut ops, &mut k, &want);
         assert_eq!(k.routes, set(&v6));
-        assert_eq!(routes_only(&log), vec![format!("del {h2:?}")], "never h1");
+        // The tunnel's own h1 route is deleted by device (`ip route del ...
+        // dev yip0`), which leaves the operator's alone.
+        assert_eq!(
+            routes_only(&log),
+            vec![format!("del {h1:?}"), format!("del {h2:?}")]
+        );
 
         // An operator deletes a half instead: it is put back.
         ops.taken.clear();
@@ -1524,7 +1608,10 @@ mod tests {
         ops.taken = set(&[h2]);
         log.0.lock().unwrap().clear();
         apply(&mut ops, &mut k, &want);
-        assert_eq!(routes_only(&log), vec![format!("add {h2:?}")]);
+        assert_eq!(
+            routes_only(&log),
+            vec![format!("del {h2:?}"), format!("add {h2:?}")]
+        );
         assert!(k.routes.contains(&h1) && k.routes.contains(&h2));
     }
 

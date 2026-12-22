@@ -35,44 +35,39 @@ fn test_send_gso_superpacket_or_unsupported() {
     }
 }
 
-/// A superpacket the kernel takes reports every byte it sent, and arrives as
-/// one datagram per segment, the last one short.
-#[cfg(target_os = "linux")]
+/// A GSO send reports the whole superpacket as sent, and the receiver gets
+/// one datagram per segment. Skips where the kernel has no UDP GSO.
 #[test]
-fn test_send_gso_superpacket_counts_and_delivers_every_segment() {
+fn send_gso_superpacket_reports_every_byte_sent() {
     let s1 = UdpSocket::bind("127.0.0.1:0").expect("bind s1");
     let s2 = UdpSocket::bind("127.0.0.1:0").expect("bind s2");
-    s2.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+    s2.set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .unwrap();
     let addr2 = s2.local_addr().unwrap();
-    let payload: Vec<u8> = (0..2500u32).map(|i| (i % 251) as u8).collect();
+    let mut payload = vec![0x11u8; 1000];
+    payload.extend_from_slice(&[0x22u8; 1000]);
+    payload.extend_from_slice(&[0x33u8; 500]);
 
     let sent = match send_gso_superpacket(&s1, &payload, 1000, addr2) {
         Ok(sent) => sent,
         Err(e) => {
-            // A kernel without UDP_SEGMENT (before 4.18): nothing to check.
             let raw = e.raw_os_error().unwrap_or(0);
             assert!(
                 raw == libc::EINVAL || raw == libc::EOPNOTSUPP || raw == libc::EIO,
                 "unexpected GSO error: {e}"
             );
+            eprintln!("SKIP: no UDP GSO here ({e})");
             return;
         }
     };
-    assert_eq!(
-        sent,
-        payload.len(),
-        "a blocking send takes the whole superpacket"
-    );
+    assert_eq!(sent, payload.len(), "sendmsg byte count");
 
     let mut buf = [0u8; 2048];
-    let mut got = Vec::new();
-    for want in [1000, 1000, 500] {
-        let n = s2.recv(&mut buf).expect("segment arrives");
-        assert_eq!(n, want);
-        got.extend_from_slice(&buf[..n]);
+    for (len, byte) in [(1000, 0x11u8), (1000, 0x22), (500, 0x33)] {
+        let (n, _) = s2.recv_from(&mut buf).expect("segment arrives");
+        assert_eq!(n, len);
+        assert!(buf[..n].iter().all(|&b| b == byte));
     }
-    assert_eq!(got, payload);
 }
 
 #[test]

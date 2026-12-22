@@ -32,30 +32,42 @@ mod tests {
     /// removed; an idle wait times out with nothing.
     #[test]
     fn readiness_carries_the_token() {
-        // SAFETY: plain calls on fds this test owns; `ev`/`out` are live.
-        unsafe {
-            let ep = epoll_create1(EPOLL_CLOEXEC);
-            assert!(ep >= 0);
-            let (rd, wr) = pipe();
-            let mut ev = EpollEvent {
-                events: EPOLLIN as u32,
-                u64: 4242,
-            };
-            assert_eq!(epoll_ctl(ep, EPOLL_CTL_ADD, rd, &raw mut ev), 0);
-            let mut out = [EpollEvent { events: 0, u64: 0 }; 4];
-            assert_eq!(epoll_wait(ep, out.as_mut_ptr(), 4, 0), 0);
-            assert_eq!(libc::write(wr, [1u8].as_ptr().cast(), 1), 1);
-            assert_eq!(epoll_wait(ep, out.as_mut_ptr(), 4, 1000), 1);
-            let got = out[0];
-            assert_eq!({ got.u64 }, 4242);
-            assert_ne!({ got.events } & EPOLLIN as u32, 0);
-            // Level-triggered: still readable.
-            assert_eq!(epoll_wait(ep, out.as_mut_ptr(), 4, 0), 1);
-            assert_eq!(epoll_ctl(ep, EPOLL_CTL_DEL, rd, std::ptr::null_mut()), 0);
-            assert_eq!(epoll_wait(ep, out.as_mut_ptr(), 4, 0), 0);
-            libc::close(rd);
-            libc::close(wr);
-            libc::close(ep);
+        // SAFETY: a plain call with no pointers.
+        let ep = unsafe { epoll_create1(EPOLL_CLOEXEC) };
+        assert!(ep >= 0);
+        let (rd, wr) = pipe();
+        let mut ev = EpollEvent {
+            events: EPOLLIN as u32,
+            u64: 4242,
+        };
+        // SAFETY: `ev` is a live event; `ep` and `rd` are open fds.
+        assert_eq!(unsafe { epoll_ctl(ep, EPOLL_CTL_ADD, rd, &raw mut ev) }, 0);
+        let mut out = [EpollEvent { events: 0, u64: 0 }; 4];
+        let wait = |out: &mut [EpollEvent; 4], ms| {
+            // SAFETY: `out` holds the 4 events asked for.
+            unsafe { epoll_wait(ep, out.as_mut_ptr(), 4, ms) }
+        };
+        assert_eq!(wait(&mut out, 0), 0);
+        assert_eq!(
+            // SAFETY: one byte from a live array to the pipe this test owns.
+            unsafe { libc::write(wr, [1u8].as_ptr().cast(), 1) },
+            1
+        );
+        assert_eq!(wait(&mut out, 1000), 1);
+        let got = out[0];
+        assert_eq!({ got.u64 }, 4242);
+        assert_ne!({ got.events } & EPOLLIN as u32, 0);
+        // Level-triggered: still readable.
+        assert_eq!(wait(&mut out, 0), 1);
+        assert_eq!(
+            // SAFETY: open fds; a delete takes no event.
+            unsafe { epoll_ctl(ep, EPOLL_CTL_DEL, rd, std::ptr::null_mut()) },
+            0
+        );
+        assert_eq!(wait(&mut out, 0), 0);
+        for fd in [rd, wr, ep] {
+            // SAFETY: each fd this test opened, closed once.
+            unsafe { libc::close(fd) };
         }
     }
 }

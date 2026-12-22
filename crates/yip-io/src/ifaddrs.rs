@@ -100,7 +100,10 @@ pub(crate) fn sockaddr_ip(sa: *const libc::sockaddr) -> Option<IpAddr> {
     // family; `read_unaligned` reads just that field. (The BSDs' `sa_len` is
     // not consulted: the family alone fixes the length of an AF_INET or
     // AF_INET6 address, and the kernel always fills it whole.)
-    let family = i32::from(unsafe { std::ptr::read_unaligned(&raw const (*sa).sa_family) });
+    let family_ptr = unsafe { &raw const (*sa).sa_family };
+    // SAFETY: `family_ptr` points at the readable family field; `read_unaligned`
+    // needs no alignment.
+    let family = i32::from(unsafe { std::ptr::read_unaligned(family_ptr) });
     let len = match family {
         libc::AF_INET => std::mem::size_of::<libc::sockaddr_in>(),
         libc::AF_INET6 => std::mem::size_of::<libc::sockaddr_in6>(),
