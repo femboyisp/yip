@@ -8,12 +8,14 @@
 //! - [`device`]: opening a Wintun adapter, loading `wintun.dll` only as
 //!   [`dll`] allows.
 //! - [`trust`]: which servers a control client accepts as `yipd`.
+//! - [`group`]: which group the control group may be (a local one).
 //!
 //! Every `unsafe` block carries a `// SAFETY:` comment. Off Windows only
-//! the rules ([`sddl`], [`trust`], [`dll`]) are built, so they are tested
+//! the rules ([`sddl`], [`trust`], [`dll`], [`group`]) are built, so they are tested
 //! on every platform.
 
 pub mod dll;
+pub mod group;
 pub mod sddl;
 pub mod trust;
 

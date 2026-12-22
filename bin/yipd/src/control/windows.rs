@@ -113,8 +113,8 @@ impl ControlHandle {
                     ),
                 )
             })?;
-        // The control group, as a Windows local group: its SID goes in the
-        // DACL, and members are told apart by it. None: admins only.
+        // The control group, as a local group of this machine (never a
+        // domain's): its SID goes in the DACL, and members are told apart by it. None: admins only.
         let group_sid = match access.group.as_deref() {
             Some(g) => match yip_windows::pipe::lookup_group_sid(g) {
                 Ok(Some(sid)) => Some(sid),
@@ -122,6 +122,10 @@ impl ControlHandle {
                     eprintln!(
                         "yipd: control: no local group `{g}`: the control pipe is for administrators only"
                     );
+                    None
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    eprintln!("yipd: control: {e}: the control pipe is for administrators only");
                     None
                 }
                 Err(e) => {

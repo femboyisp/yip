@@ -313,20 +313,44 @@ impl Sid {
     }
 }
 
-/// The SID of local group `name` (`S-1-...`), or `None` if there is no
-/// such group (a user, or nothing, by that name).
-pub fn lookup_group_sid(name: &str) -> io::Result<Option<String>> {
-    use windows_sys::Win32::Foundation::ERROR_NONE_MAPPED;
-    use windows_sys::Win32::Security::{
-        LookupAccountNameW, SidTypeAlias, SidTypeGroup, SidTypeWellKnownGroup, SID_NAME_USE,
+/// This computer's NetBIOS name, the domain of its local accounts.
+fn computer_name() -> io::Result<String> {
+    use windows_sys::Win32::System::WindowsProgramming::{
+        GetComputerNameW, MAX_COMPUTERNAME_LENGTH,
     };
-    let wname: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = [0u16; MAX_COMPUTERNAME_LENGTH as usize + 1];
+    let mut len = u32::try_from(buf.len()).expect("16 fits u32");
+    // SAFETY: `buf` holds `len` u16s; on success `len` is the length
+    // written, without the NUL.
+    if unsafe { GetComputerNameW(buf.as_mut_ptr(), &raw mut len) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let len = usize::try_from(len).map_or(buf.len(), |l| l.min(buf.len()));
+    Ok(String::from_utf16_lossy(&buf[..len]))
+}
+
+/// The SID of the local group `name` (`S-1-...`) of this machine, or
+/// `None` if there is no account by that name here.
+///
+/// Only a group of this machine will do (see [`crate::group`]): the name
+/// is looked up as `COMPUTER\name` (or `BUILTIN\name` if given so), and
+/// a domain group, a well-known group, a user or an answer from another
+/// domain is an error.
+pub fn lookup_group_sid(name: &str) -> io::Result<Option<String>> {
+    use crate::group::{check_local_group, qualified_name};
+    use windows_sys::Win32::Foundation::ERROR_NONE_MAPPED;
+    use windows_sys::Win32::Security::{LookupAccountNameW, SID_NAME_USE};
+    let refuse = |e: String| io::Error::new(io::ErrorKind::PermissionDenied, e);
+    let computer = computer_name()?;
+    let qualified = qualified_name(name, &computer).map_err(refuse)?;
+    let wname: Vec<u16> = qualified.encode_utf16().chain(std::iter::once(0)).collect();
     let mut sid = [0u32; MAX_SID / 4];
     let mut sid_len = u32::try_from(MAX_SID).expect("68 fits u32");
     let mut domain = [0u16; 256];
     let mut domain_len = u32::try_from(domain.len()).expect("256 fits u32");
     let mut kind: SID_NAME_USE = 0;
-    // SAFETY: NUL-terminated name; the buffers and their sizes match.
+    // SAFETY: NUL-terminated name; the buffers and their sizes match. A
+    // NULL system name looks up on this machine.
     let ok = unsafe {
         LookupAccountNameW(
             std::ptr::null(),
@@ -345,9 +369,49 @@ pub fn lookup_group_sid(name: &str) -> io::Result<Option<String>> {
         }
         return Err(e);
     }
-    if ![SidTypeAlias, SidTypeGroup, SidTypeWellKnownGroup].contains(&kind) {
-        return Ok(None);
-    }
+    // On success `domain_len` is the length written, without the NUL.
+    let domain_len = usize::try_from(domain_len).map_or(domain.len(), |l| l.min(domain.len()));
+    let domain = String::from_utf16_lossy(&domain[..domain_len]);
+    check_local_group(name, kind, &domain, &computer).map_err(refuse)?;
     // SAFETY: LookupAccountNameW wrote a valid SID into `sid`.
     unsafe { sid_string(sid.as_mut_ptr().cast()) }.map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_builtin_local_group_resolves() {
+        assert_eq!(
+            lookup_group_sid(r"BUILTIN\Users").unwrap().as_deref(),
+            Some("S-1-5-32-545")
+        );
+    }
+
+    #[test]
+    fn well_known_and_foreign_domain_groups_are_refused() {
+        for name in [
+            r"NT AUTHORITY\INTERACTIVE",
+            "Everyone",
+            r"CORP\yip",
+            "yip@corp.example",
+        ] {
+            match lookup_group_sid(name) {
+                Ok(Some(sid)) => panic!("{name} resolved to {sid}"),
+                Ok(None) => {}
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{name}: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_user_is_not_a_group() {
+        let me = std::env::var("USERNAME").unwrap();
+        match lookup_group_sid(&me) {
+            Ok(Some(sid)) => panic!("user {me} resolved as a group: {sid}"),
+            Ok(None) => {}
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{me}: {e}"),
+        }
+    }
 }
