@@ -113,10 +113,12 @@ jobs:
       # constant-time tests in release too.
       - name: Constant-time tests (release)
         run: scripts/require-tests.sh --each -- cargo test --release -p yip-crypto --test constant_time_tests
+      # zero_alloc_hotpath has no libtest harness (no filters, no "running N
+      # tests" line), so scripts/require-tests.sh does not apply to it.
+      - name: DHAT zero-allocation hotpath gate
+        run: cargo test -p yip-bench --test zero_alloc_hotpath
       # scripts/require-tests.sh fails a step whose test filters match nothing
       # (libtest would print "running 0 tests" and pass).
-      - name: DHAT zero-allocation hotpath gate
-        run: scripts/require-tests.sh --each -- cargo test -p yip-bench --test zero_alloc_hotpath
       - name: Loom weak-memory SPSC verification
         run: RUSTFLAGS="--cfg loom" scripts/require-tests.sh --each -- cargo test --package yip-io --test loom_spsc
       - name: Miri strict-provenance memory check
