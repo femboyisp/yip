@@ -1165,6 +1165,16 @@ const CLAIMED_V4: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 9);
 /// rival record claiming the same address, issued at `rival_not_before`:
 /// before 150 `m` owns the address, after it `m`'s cert is superseded.
 fn claimed_v4_pair(rival_not_before: u64) -> (Node, Node) {
+    let (mut a, m) = claimed_v4_dir(rival_not_before);
+    a.pm.admit_member(m.kp.public, vec![m.ep], 0);
+    (a, m)
+}
+
+/// The rival's key in [`claimed_v4_pair`].
+const RIVAL_PK: [u8; 32] = [43u8; 32];
+
+/// [`claimed_v4_pair`] before `a` admits `m`.
+fn claimed_v4_dir(rival_not_before: u64) -> (Node, Node) {
     let mut a = node(
         41,
         "203.0.113.41:443",
@@ -1193,10 +1203,9 @@ fn claimed_v4_pair(rival_not_before: u64) -> (Node, Node) {
     let dir = a.pm.membership.as_mut().unwrap();
     assert!(dir.ingest_record(m_record, now_secs()));
     assert!(dir.ingest_record(
-        v4_record([43u8; 32], 43, CLAIMED_V4, rival_not_before),
+        v4_record(RIVAL_PK, 43, CLAIMED_V4, rival_not_before),
         now_secs()
     ));
-    a.pm.admit_member(m.kp.public, vec![m.ep], 0);
     (a, m)
 }
 
@@ -1299,4 +1308,73 @@ fn a_relayed_resp_routes_a_mesh_ipv4_only_for_its_owner() {
         !relayed_resp_routes_claimed_v4(200),
         "m's cert is superseded"
     );
+}
+
+/// A worker shard installs `m`'s routes from shard 0's epoch message: the
+/// address `/32` only while `m` owns it, the advertised subnet either way.
+fn shard_epoch_routes(rival_not_before: u64) -> Vec<(Ipv4Addr, u8)> {
+    let (mut a, m) = claimed_v4_pair(rival_not_before);
+    a.pm.set_shard_id(1);
+    a.pm.set_num_shards(4);
+    let subnet = (Ipv4Addr::new(10, 50, 0, 0), 24);
+    let msg = crate::sharding::SessionEpochMsg {
+        peer_pk: m.kp.public,
+        send_key: [3u8; 32],
+        recv_key: [4u8; 32],
+        auth_key: [5u8; 16],
+        hp_key: [6u8; 16],
+        endpoint: Some(m.ep),
+        confirmed: true,
+        replay: yip_crypto::SharedReplay::for_peer_shards(4),
+        relay: false,
+        cert_routes_v4: vec![(CLAIMED_V4, 32), subnet],
+    };
+    a.pm.install_shard_epoch(&msg, 10);
+    a.pm.route_table_v4.cert_routes_for(&m.kp.public)
+}
+
+#[test]
+fn a_worker_shard_installs_a_mesh_ipv4_only_for_its_owner() {
+    let subnet = (Ipv4Addr::new(10, 50, 0, 0), 24);
+    assert_eq!(
+        shard_epoch_routes(100),
+        vec![(CLAIMED_V4, 32), subnet],
+        "m owns the address"
+    );
+    assert_eq!(
+        shard_epoch_routes(200),
+        vec![subnet],
+        "m's cert is superseded"
+    );
+}
+
+/// An IPv4 packet from `a` to `dst`.
+fn ipv4_pkt_to(dst: Ipv4Addr) -> Vec<u8> {
+    let mut p = vec![0u8; 28];
+    p[0] = 0x45;
+    p[3] = 28;
+    p[8] = 64;
+    p[9] = 17;
+    p[12..16].copy_from_slice(&[10, 99, 0, 1]);
+    p[16..20].copy_from_slice(&dst.octets());
+    p
+}
+
+/// `a` sends to [`CLAIMED_V4`] before it knows any peer: the directory
+/// resolves the address and installs its `/32` ahead of the handshake.
+/// Returns the peer it routes to.
+fn pre_handshake_route(rival_not_before: u64) -> (Option<[u8; 32]>, [u8; 32]) {
+    let (mut a, m) = claimed_v4_dir(rival_not_before);
+    assert!(a.pm.peers.is_empty());
+    let _ = a.pm.on_tun(&ipv4_pkt_to(CLAIMED_V4), 0);
+    (a.pm.route_table_v4.lookup(CLAIMED_V4), m.kp.public)
+}
+
+#[test]
+fn the_pre_handshake_route_goes_to_the_owner_not_a_superseded_holder() {
+    let (routed, m) = pre_handshake_route(100);
+    assert_eq!(routed, Some(m), "m owns the address");
+    let (routed, m) = pre_handshake_route(200);
+    assert_ne!(routed, Some(m), "m's cert is superseded");
+    assert_eq!(routed, Some(RIVAL_PK), "the newer cert's holder gets it");
 }
