@@ -18,15 +18,26 @@ fn warn_fallback(kind: &str, addr: SocketAddr) {
     );
 }
 
+/// Keep the kernel from fragmenting a data socket's datagrams, so PLPMTUD
+/// probes that do not fit the path are lost rather than split (#536). A
+/// socket it cannot be set on still works, with the old behaviour.
+fn no_fragment(sock: &UdpSocket) {
+    if let Err(e) = yip_io::set_no_fragment(sock) {
+        eprintln!("yipd: cannot turn off IP fragmentation on the UDP socket ({e}); path MTU probes may pass by being fragmented");
+    }
+}
+
 pub(crate) fn bind_udp(addr: SocketAddr, port_auto: bool) -> io::Result<UdpSocket> {
-    match UdpSocket::bind(addr) {
-        Ok(s) => Ok(s),
+    let sock = match UdpSocket::bind(addr) {
+        Ok(s) => s,
         Err(e) if port_auto && e.kind() == io::ErrorKind::PermissionDenied => {
             warn_fallback("udp", addr);
-            UdpSocket::bind(fallback_addr(addr))
+            UdpSocket::bind(fallback_addr(addr))?
         }
-        Err(e) => Err(e),
-    }
+        Err(e) => return Err(e),
+    };
+    no_fragment(&sock);
+    Ok(sock)
 }
 
 fn create_reuseport_socket(addr: SocketAddr) -> io::Result<socket2::Socket> {
@@ -67,6 +78,7 @@ pub(crate) fn bind_udp_reuseport(
     };
     let std_sock0: UdpSocket = sock0.into();
     yip_io::set_socket_buffers(&std_sock0, yip_io::DEFAULT_SOCKET_BUFFER_BYTES)?;
+    no_fragment(&std_sock0);
     if bound_addr.port() == 0 {
         bound_addr = SocketAddr::new(bound_addr.ip(), std_sock0.local_addr()?.port());
     }
@@ -77,6 +89,7 @@ pub(crate) fn bind_udp_reuseport(
         sock.bind(&bound_addr.into())?;
         let std_sock: UdpSocket = sock.into();
         yip_io::set_socket_buffers(&std_sock, yip_io::DEFAULT_SOCKET_BUFFER_BYTES)?;
+        no_fragment(&std_sock);
         sockets.push(std_sock);
     }
 
@@ -112,9 +125,31 @@ pub(crate) fn bind_udp_egress_pool(
         let sock = UdpSocket::bind(bind_target)?;
         sock.set_nonblocking(true)?;
         let _ = yip_io::set_socket_buffers(&sock, yip_io::DEFAULT_SOCKET_BUFFER_BYTES);
+        no_fragment(&sock);
         sockets.push(sock);
     }
     Ok(sockets)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod no_fragment_tests {
+    use super::*;
+
+    /// The daemon's data sockets do not fragment (#536).
+    #[test]
+    fn data_sockets_do_not_fragment() {
+        let lo = SocketAddr::from(([127, 0, 0, 1], 0));
+        assert!(yip_io::is_no_fragment(&bind_udp(lo, false).unwrap()).unwrap());
+        for s in bind_udp_reuseport(lo, false, 2).unwrap() {
+            assert!(yip_io::is_no_fragment(&s).unwrap());
+        }
+        for s in bind_udp_egress_pool(lo, 1).unwrap() {
+            assert!(yip_io::is_no_fragment(&s).unwrap());
+        }
+        if let Ok(v6) = bind_udp(SocketAddr::from(([0u16; 8], 0)), false) {
+            assert!(yip_io::is_no_fragment(&v6).unwrap());
+        }
+    }
 }
 
 pub(crate) fn bind_tcp(addr: SocketAddr, port_auto: bool) -> io::Result<TcpListener> {

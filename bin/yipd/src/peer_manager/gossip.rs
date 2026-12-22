@@ -5,7 +5,9 @@ use super::*;
 pub const CTRL_NONCE_REKEY_THRESHOLD: u64 = u64::MAX - 1024;
 
 /// Seal an inner gossip message into an authenticated, uniformly-padded
-/// encrypted control datagram (#207).
+/// encrypted control datagram (#207). Callers send it with `df_clear` set:
+/// a frame holding one record can be larger than a 1500-byte link takes,
+/// and yip cannot cut it, so it is left to IP fragmentation (#538).
 ///
 /// Returns `None` if the control send nonce has saturated (`>= u64::MAX - 1024`),
 /// logging a warning and triggering a session rekey to prevent nonce reuse in ChaCha20-Poly1305.
@@ -114,7 +116,8 @@ impl PeerManager {
                 }
             };
             if relay {
-                if let Some(d) = self.relay_wrap(peer_idx, bytes) {
+                if let Some(mut d) = self.relay_wrap(peer_idx, bytes) {
+                    d.df_clear = true;
                     self.egress.push(d);
                 }
             } else if let Some(dst) = peer_ep {
@@ -122,6 +125,7 @@ impl PeerManager {
                     fate: 0,
                     dst,
                     bytes,
+                    df_clear: true,
                 });
             }
         }
@@ -206,7 +210,8 @@ impl PeerManager {
                 }
             };
             if relay {
-                if let Some(d) = self.relay_wrap(peer_idx, bytes) {
+                if let Some(mut d) = self.relay_wrap(peer_idx, bytes) {
+                    d.df_clear = true;
                     self.egress.push(d);
                 }
             } else {
@@ -214,6 +219,7 @@ impl PeerManager {
                     fate: 0,
                     dst: src,
                     bytes,
+                    df_clear: true,
                 });
             }
         }
@@ -264,6 +270,15 @@ impl PeerManager {
             .as_mut()
             .map(|m| m.tick_digest(now_ms, obf_on))
             .unwrap_or_default();
+        // On the digest's beat, evict records whose certs have expired: in
+        // a converged mesh no record arrives to sweep them, and an expired
+        // owner would keep its mesh IPv4.
+        if !digests.is_empty() {
+            if let Some(m) = self.membership.as_mut() {
+                m.sweep(now_secs());
+            }
+            self.reconcile_v4_owners();
+        }
         let target_bucket = self.control_bucket();
         let targets = self.gossip_targets();
         for digest in digests {
@@ -279,7 +294,8 @@ impl PeerManager {
                     }
                 };
                 if relay {
-                    if let Some(d) = self.relay_wrap(peer_idx, bytes) {
+                    if let Some(mut d) = self.relay_wrap(peer_idx, bytes) {
+                        d.df_clear = true;
                         self.tick_egress.push(d);
                     }
                 } else {
@@ -287,6 +303,7 @@ impl PeerManager {
                         fate: 0,
                         dst,
                         bytes,
+                        df_clear: true,
                     });
                 }
             }
@@ -349,8 +366,11 @@ impl PeerManager {
     /// digest gossips it.
     pub(super) fn publish_reflexive(&mut self) {
         if let Some(m) = self.membership.as_ref() {
+            // Not ourselves: our own report never arrives, so a root
+            // that is the mesh's only root still learns from members.
+            let me = self.local_pub;
             self.reflexive
-                .set_roots(m.roots().iter().map(|(pk, _)| *pk));
+                .set_roots(m.roots().iter().map(|(pk, _)| *pk).filter(|pk| *pk != me));
         }
         let Some(agreed) = self.reflexive.update() else {
             return;

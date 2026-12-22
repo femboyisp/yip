@@ -659,6 +659,13 @@ pub enum ShardMsg {
     /// shards forward datagrams from these addresses to shard 0 and send
     /// relayed egress to them. Sent before any `RelayVia` that names one.
     RelayAddrs(Vec<std::net::SocketAddr>),
+    /// Shard 0 changed a peer's cert routes after the directory moved a
+    /// mesh IPv4's owner: worker shards, which hold no directory, take the
+    /// new set as is (a superseded or expired holder's `/32` withdrawn).
+    CertRoutesV4 {
+        peer_pk: [u8; 32],
+        routes: Vec<(std::net::Ipv4Addr, u8)>,
+    },
 }
 
 /// Established session epoch parameters replicated across worker shards.
@@ -1922,6 +1929,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     ShardMsg::RelayAddrs(addrs) => {
                                         manager.set_rdv_server_addrs(addrs.clone());
                                     }
+                                    ShardMsg::CertRoutesV4 { peer_pk, routes } => {
+                                        manager.set_shard_cert_routes(*peer_pk, routes.clone());
+                                    }
                                 }
                             }
                         }
@@ -2545,6 +2555,7 @@ mod tests {
             fate: 0,
             dst,
             bytes: vec![crate::handshake::PacketType::Data as u8, 0],
+            df_clear: false,
         }
     }
 
@@ -3369,6 +3380,7 @@ mod tests {
             fate: 0,
             dst,
             bytes: bytes.to_vec(),
+            df_clear: false,
         }
     }
 

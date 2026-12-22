@@ -48,8 +48,8 @@ struct Observation {
 pub struct ReflexiveTracker {
     obs: HashMap<[u8; 32], Observation>,
     agreed: Vec<SocketAddr>,
-    /// The mesh's roots. With two or more, an address is agreed only if at
-    /// least one root reports it.
+    /// The mesh's roots other than this node. With any, an address is
+    /// agreed only if at least one root reports it.
     roots: HashSet<[u8; 32]>,
 }
 
@@ -68,13 +68,16 @@ impl ReflexiveTracker {
             return false;
         }
         if !self.obs.contains_key(&peer) && self.obs.len() >= MAX_OBSERVERS {
-            if let Some(oldest) = self
+            // Make room at the cost of the report that matters least: a
+            // dropped peer's before a live one's, a member's before a
+            // root's (whose report agreement needs), then the oldest.
+            if let Some(victim) = self
                 .obs
                 .iter()
-                .min_by_key(|(_, o)| o.at_ms)
+                .min_by_key(|(p, o)| (self.roots.contains(*p), o.dropped_ms.is_none(), o.at_ms))
                 .map(|(p, _)| *p)
             {
-                self.obs.remove(&oldest);
+                self.obs.remove(&victim);
             }
         }
         self.obs.insert(
@@ -120,9 +123,9 @@ impl ReflexiveTracker {
         });
     }
 
-    /// Set the mesh's roots: with two or more, an address is agreed only
-    /// when at least one of them reports it, so members alone cannot make
-    /// an address agreed.
+    /// Set the mesh's roots, other than this node: while there is any, an
+    /// address is agreed only when at least one of them reports it, so
+    /// members alone (colluding or not) cannot make an address agreed.
     pub fn set_roots(&mut self, roots: impl IntoIterator<Item = [u8; 32]>) {
         self.roots = roots.into_iter().collect();
     }
@@ -138,7 +141,7 @@ impl ReflexiveTracker {
     }
 
     /// The agreed addresses: per address family, the one the most peers
-    /// report, if at least [`AGREEMENT`] do (and, with two or more roots, a
+    /// report, if at least [`AGREEMENT`] do (and, when there is a root, a
     /// root among them). A tie keeps the address agreed before, else the one
     /// reported most recently.
     pub fn agreed(&self) -> &[SocketAddr] {
@@ -157,7 +160,7 @@ impl ReflexiveTracker {
             e.1 = e.1.max(o.at_ms);
             e.2 |= self.roots.contains(peer);
         }
-        let need_root = self.roots.len() >= 2;
+        let need_root = !self.roots.is_empty();
         let mut next = Vec::with_capacity(2);
         for v4 in [true, false] {
             let best = tally
@@ -444,8 +447,36 @@ mod tests {
         assert_eq!(t.observers(), 0);
     }
 
+    /// At the cap, a dropped member's report goes first, then a live
+    /// member's, and a root's last, oldest first within each.
     #[test]
-    fn with_two_roots_one_must_report_the_address() {
+    fn the_cap_evicts_dropped_then_member_reports_before_a_roots() {
+        let mut t = ReflexiveTracker::new();
+        t.set_roots([peer(0)]);
+        // The root reports first, so it is the oldest.
+        t.observe(peer(0), a(NAT), 0);
+        for i in 1..MAX_OBSERVERS {
+            t.observe(
+                peer(u8::try_from(i).unwrap()),
+                a(NAT),
+                u64::try_from(i).unwrap(),
+            );
+        }
+        t.session_dropped(&peer(40), 100);
+        t.observe(peer(200), a(NAT), 200);
+        assert!(
+            !t.has_report(&peer(40)),
+            "the dropped member's, not older live ones"
+        );
+        assert!(t.has_report(&peer(1)));
+        t.observe(peer(201), a(NAT), 201);
+        assert!(!t.has_report(&peer(1)), "then the oldest member's");
+        assert!(t.has_report(&peer(0)), "not the root's, older still");
+        assert_eq!(t.observers(), MAX_OBSERVERS);
+    }
+
+    #[test]
+    fn with_any_root_one_must_report_the_address() {
         let mut t = ReflexiveTracker::new();
         t.set_roots([peer(1), peer(2)]);
         t.observe(peer(3), a(NAT), 0);
@@ -453,9 +484,20 @@ mod tests {
         assert_eq!(t.update(), None, "members alone");
         t.observe(peer(1), a(NAT), 1);
         assert_eq!(t.update(), Some(vec![a(NAT)]), "a root agrees");
-        // With fewer than two roots the rule is off.
+        // One root: two members still cannot agree on an address alone
+        // (two colluding members cannot plant one), but the root and one
+        // member can.
         let mut t = ReflexiveTracker::new();
         t.set_roots([peer(1)]);
+        t.observe(peer(3), a(LIE), 0);
+        t.observe(peer(4), a(LIE), 0);
+        assert_eq!(t.update(), None, "two members, one root");
+        t.observe(peer(1), a(NAT), 1);
+        t.observe(peer(3), a(NAT), 2);
+        assert_eq!(t.update(), Some(vec![a(NAT)]), "the root and a member");
+        // No roots: any two peers agree.
+        let mut t = ReflexiveTracker::new();
+        t.set_roots([]);
         t.observe(peer(3), a(NAT), 0);
         t.observe(peer(4), a(NAT), 0);
         assert_eq!(t.update(), Some(vec![a(NAT)]));

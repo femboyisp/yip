@@ -1039,6 +1039,7 @@ mod tests {
             fate: 0,
             dst,
             bytes,
+            df_clear: false,
         });
         in_tx.push(b).unwrap();
         wake.wake();
@@ -1105,6 +1106,7 @@ mod tests {
                     fate: u16::try_from(n).unwrap(),
                     dst,
                     bytes,
+                    df_clear: false,
                 });
             }
             in_tx.push(b).unwrap();
@@ -1229,6 +1231,7 @@ mod tests {
                 fate: 0,
                 dst: usock.local_addr().unwrap(),
                 bytes,
+                df_clear: false,
             });
             win_tx.push(b).unwrap();
         }
@@ -1526,6 +1529,7 @@ mod tests {
                 fate: i as u16 + 1,
                 dst,
                 bytes: vec![i as u8; 32],
+                df_clear: false,
             });
         }
         assert!(in_tx.push(b).is_ok());

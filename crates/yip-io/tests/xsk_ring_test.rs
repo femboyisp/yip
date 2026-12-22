@@ -141,6 +141,7 @@ fn veth_round_trip_through_the_rings() {
         fate: 0,
         dst: peer_addr,
         bytes: bytes.to_vec(),
+        df_clear: false,
     };
     let mut tx = vec![dg(b"first")];
     path.send(&mut tx, kernel.as_raw_fd(), &mut gso).unwrap();
