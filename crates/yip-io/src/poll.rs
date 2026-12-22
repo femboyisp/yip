@@ -2280,7 +2280,9 @@ mod tests {
     }
 
     /// DF-clear datagrams, flagged or to a held destination, go first and
-    /// one by one; the rest keep their order and batching.
+    /// one by one; the rest keep their order and batching. DF-clear sends
+    /// exist only on Linux (elsewhere they are dropped, and logged).
+    #[cfg(target_os = "linux")]
     #[test]
     fn flush_tx_sends_df_clear_datagrams_first() {
         let _serial = crate::local_mtu::DF_CLEAR_TEST_LOCK

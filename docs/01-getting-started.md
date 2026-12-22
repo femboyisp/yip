@@ -403,7 +403,9 @@ What differs from Linux:
   logs once that it did), changes or deletes only the tunnel's own next hop,
   and touches nothing when the lookup fails or cannot be read.
 - **Socket buffers** step down from 4 MiB to what `kern.ipc.maxsockbuf`
-  allows (FreeBSD's default is 2 MiB; raise it for more).
+  allows (FreeBSD's default is 2 MiB; raise it for more). On a busy
+  FreeBSD host also raise `net.inet.ip.intr_queue_maxlen` (256 by default):
+  past it, packets queued for local delivery are dropped (`netstat -Q`).
 - **Data path.** The portable `recvmmsg`/`sendmmsg` poll loop, on `kqueue`.
   io_uring, AF_XDP (`driver=xdp`), UDP GSO/GRO, TUN offload and
   `SO_REUSEPORT` steering are Linux-only and fall back cleanly; there is one
