@@ -3,7 +3,9 @@
 //! The kernel picks by address and port, so everything a peer sends from one
 //! port reaches one socket, and only one worker shard is ever busy.
 
+#[cfg(target_os = "linux")]
 use std::io;
+#[cfg(target_os = "linux")]
 use std::net::UdpSocket;
 
 /// Offset of the 64-bit big-endian packet counter in a data datagram: after the
@@ -62,18 +64,8 @@ pub fn steer_by_counter(sock: &UdpSocket, steered: u8, count: u32) -> io::Result
     Ok(())
 }
 
-/// Steering takes `SO_ATTACH_REUSEPORT_CBPF`, which only Linux has: elsewhere
-/// the kernel keeps choosing.
 #[cfg(not(target_os = "linux"))]
-pub fn steer_by_counter(_sock: &UdpSocket, _steered: u8, count: u32) -> io::Result<()> {
-    if count == 0 {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput));
-    }
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "SO_REUSEPORT steering is only supported on Linux",
-    ))
-}
+pub use crate::not_linux::steer_by_counter;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {

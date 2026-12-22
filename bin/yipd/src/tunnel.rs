@@ -882,7 +882,9 @@ pub(crate) fn install_peer_routes_if_shard0(
 fn route_over(device: &str, net: std::net::IpAddr, prefix: u8, local: Option<std::net::IpAddr>) {
     let os = crate::netcfg::Os::HOST;
     if let Err(e) = crate::netcfg::install_route(os, device, net, prefix, local) {
-        eprintln!("yipd: could not route {net}/{prefix} over {device}: {e}");
+        if crate::netcfg::first_refusal(&e) {
+            eprintln!("yipd: could not route {net}/{prefix} over {device}: {e}");
+        }
     }
 }
 

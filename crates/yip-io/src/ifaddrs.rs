@@ -137,7 +137,12 @@ mod tests {
         };
         let addrs = interface_addrs(lo).unwrap();
         assert!(addrs.contains(&IpAddr::from([127, 0, 0, 1])), "{addrs:?}");
-        assert!(addrs.iter().all(|a| a.is_loopback()), "{addrs:?}");
+        // Loopback, and the BSDs' `fe80::1` on `lo0`: nothing of another
+        // interface.
+        let own = |a: &IpAddr| {
+            a.is_loopback() || matches!(a, IpAddr::V6(v6) if v6.segments()[0] == 0xfe80)
+        };
+        assert!(addrs.iter().all(own), "{addrs:?}");
         assert!(interface_addrs("yip-no-such-if").unwrap().is_empty());
     }
 

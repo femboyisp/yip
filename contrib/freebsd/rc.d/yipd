@@ -24,11 +24,15 @@ load_rc_config "$name"
 : "${yipd_config:=/usr/local/etc/yip/yipd.conf}"
 : "${yipd_logfile:=/var/log/yipd.log}"
 
+: "${yipd_program:=/usr/local/bin/yipd}"
+
+# daemon(8) supervises yipd and restarts it if it exits (as systemd's
+# Restart=always does). The pidfile (-P) holds daemon(8)'s own pid, so
+# procname stays at its default, `command`, for `stop` and `status` to
+# find that process; stopping it stops yipd too.
 pidfile="/var/run/${name}.pid"
-procname="/usr/local/bin/yipd"
 command="/usr/sbin/daemon"
-# daemon(8) restarts yipd if it exits (as systemd's Restart=always does).
-command_args="-f -r -R 3 -P ${pidfile} -o ${yipd_logfile} ${procname} ${yipd_config}"
+command_args="-f -r -R 3 -P ${pidfile} -o ${yipd_logfile} ${yipd_program} ${yipd_config}"
 required_files="${yipd_config}"
 start_precmd="${name}_prestart"
 

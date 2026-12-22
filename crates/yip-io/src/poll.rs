@@ -1573,13 +1573,13 @@ mod tests {
     /// socket `a`.
     #[test]
     fn drain_udp_forwards_dispatch_out_udp_to_peer() {
-        // Two connected loopback sockets: a ↔ b.
+        // Two loopback sockets: a sends to b; b, like yipd's own, is not
+        // connected (the BSDs refuse an address on a connected socket).
         let a = UdpSocket::bind("127.0.0.1:0").unwrap();
         let b = UdpSocket::bind("127.0.0.1:0").unwrap();
         b.set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
         a.connect(b.local_addr().unwrap()).unwrap();
-        b.connect(a.local_addr().unwrap()).unwrap();
 
         // `b` must be non-blocking so drain_udp can drain it.
         set_nonblocking(b.as_raw_fd()).unwrap();

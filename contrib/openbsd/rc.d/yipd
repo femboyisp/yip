@@ -6,7 +6,8 @@
 #   rcctl start yipd
 #
 # OpenBSD tun interfaces keep their tunN names: set device=tun0 (or another
-# tunN) in the config. The control socket roles need two groups:
+# tunN) in the config. Only /dev/tun0-3 exist by default; make more with
+# `cd /dev && sh MAKEDEV tun4`. The control socket roles need two groups:
 #   groupadd yip; groupadd yip-operators
 
 daemon="/usr/local/bin/yipd"
@@ -14,8 +15,9 @@ daemon_flags="/etc/yip/yipd.conf"
 
 . /etc/rc.d/rc.subr
 
-# yipd stays in the foreground.
+# yipd stays in the foreground; its output goes to syslog.
 rc_bg=YES
+daemon_logger="daemon.info"
 rc_reload=NO
 
 rc_pre() {

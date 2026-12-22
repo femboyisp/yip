@@ -744,7 +744,10 @@ mod tests {
             Some(socket2::Protocol::UDP),
         )
         .unwrap();
-        s.set_recv_buffer_size(16 << 20).unwrap();
+        // FreeBSD caps socket buffers at kern.ipc.maxsockbuf (2 MiB).
+        s.set_recv_buffer_size(16 << 20)
+            .or_else(|_| s.set_recv_buffer_size(1 << 20))
+            .unwrap();
         s.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
             .unwrap();
         s.set_nonblocking(true).unwrap();

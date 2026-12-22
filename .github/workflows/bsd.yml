@@ -36,7 +36,7 @@ jobs:
           usesh: true
           mem: 12288
           cpu: 4
-          envs: 'CARGO_TERM_COLOR RUSTUP_TOOLCHAIN'
+          envs: 'CARGO_TERM_COLOR RUSTUP_TOOLCHAIN CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG'
           prepare: |
             pkg install -y curl git cmake gmake perl5 llvm
             curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
@@ -54,6 +54,8 @@ jobs:
       CARGO_TERM_COLOR: always
       # The toolchain rust-toolchain.toml pins, without its Linux targets.
       RUSTUP_TOOLCHAIN: '1.100'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
 
   openbsd:
     name: OpenBSD
@@ -67,9 +69,13 @@ jobs:
           usesh: true
           mem: 12288
           cpu: 4
-          envs: 'CARGO_TERM_COLOR'
+          envs: 'CARGO_TERM_COLOR CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG'
           prepare: |
-            pkg_add -I rust cmake gmake git llvm
+            pkg_add -I rust cmake gmake git
+            # Several llvm versions are packaged: take the newest.
+            pkg_add -I "$(pkg_info -Q llvm | grep -E '^llvm-[0-9]' | sort -V | tail -1)"
+            # Only /dev/tun0-3 exist by default; the tests use tun90, 91, 97.
+            cd /dev && sh MAKEDEV tun90 tun91 tun97
           run: |
             set -e
             uname -a
@@ -77,10 +83,32 @@ jobs:
             LIBCLANG_PATH=$(dirname "$(find /usr/local/lib /usr/local/llvm* -name 'libclang.so*' 2>/dev/null | head -1)")
             export LIBCLANG_PATH
             # OpenBSD has no rustup: the packaged toolchain builds, and its
-            # lints differ from the pinned one's, so clippy runs on FreeBSD
-            # only (and for OpenBSD from Linux, with -Zbuild-std).
+            # lints differ from the pinned one's, so clippy for OpenBSD runs
+            # from Linux (the openbsd-clippy job).
             cargo build --workspace --all-targets --locked
             cargo test --workspace --locked --no-fail-fast
             sh scripts/bsd-smoke.sh target/debug/yipd
     env:
       CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+
+  # OpenBSD is a tier-3 target: clippy for it from Linux, with nightly
+  # building std (-Zbuild-std). Nightly's
+  # `missing_const_for_thread_local` fires on initialisers that are
+  # already `const`, so it is not denied here.
+  openbsd-clippy:
+    name: OpenBSD clippy (cross)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nightly with rust-src and clippy
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src,clippy
+          sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev
+      - name: Clippy for x86_64-unknown-openbsd
+        run: >
+          cargo +nightly clippy -Zbuild-std --locked --target x86_64-unknown-openbsd
+          -p yip-io -p yip-device -p yipd --all-targets --
+          -D warnings -A clippy::missing_const_for_thread_local

@@ -263,6 +263,9 @@ mod tests {
         }
     }
 
+    // Spreading datagrams over a SO_REUSEPORT group is Linux's (FreeBSD
+    // needs SO_REUSEPORT_LB); the BSDs run one shard, one socket.
+    #[cfg(target_os = "linux")]
     #[test]
     fn bind_udp_reuseport_sockets_send_and_receive_independently() {
         let addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);

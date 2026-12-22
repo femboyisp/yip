@@ -14,6 +14,12 @@ pub struct Waker {
     parked: AtomicBool,
 }
 
+#[cfg(target_os = "openbsd")]
+#[path = "waker_pipe.rs"]
+mod pipe;
+#[cfg(target_os = "openbsd")]
+use pipe::{drain, wake_fds};
+
 /// A non-blocking, close-on-exec eventfd, as `(read, write)` (one fd).
 #[cfg(not(target_os = "openbsd"))]
 fn wake_fds() -> io::Result<(RawFd, RawFd)> {
@@ -23,17 +29,6 @@ fn wake_fds() -> io::Result<(RawFd, RawFd)> {
         return Err(io::Error::last_os_error());
     }
     Ok((fd, fd))
-}
-
-/// A non-blocking, close-on-exec pipe, as `(read, write)`.
-#[cfg(target_os = "openbsd")]
-fn wake_fds() -> io::Result<(RawFd, RawFd)> {
-    let mut fds = [0; 2];
-    // SAFETY: `fds` has room for the two fds pipe2(2) writes.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok((fds[0], fds[1]))
 }
 
 impl Waker {
@@ -108,34 +103,30 @@ impl Waker {
             }
         }
         self.parked.store(false, Ordering::SeqCst);
-        self.drain();
+        drain(self.fd);
         Ok(())
     }
+}
 
-    /// Empty the eventfd (one read) or pipe (until it would block).
-    fn drain(&self) {
-        let mut buf = [0u64; 8];
-        loop {
-            // SAFETY: reads at most 64 bytes into a live buffer from our own
-            // nonblocking fd; EAGAIN (nothing to drain) ends the loop.
-            let r = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), 64) };
-            if r <= 0 || cfg!(not(target_os = "openbsd")) {
-                break;
-            }
-        }
-    }
+/// Empty the eventfd: one read.
+#[cfg(not(target_os = "openbsd"))]
+fn drain(fd: RawFd) {
+    let mut buf: u64 = 0;
+    // SAFETY: reads 8 bytes into a live u64 from our own nonblocking
+    // eventfd; EAGAIN (nothing to drain) is fine.
+    let _ = unsafe { libc::read(fd, std::ptr::from_mut(&mut buf).cast(), 8) };
 }
 
 impl Drop for Waker {
     fn drop(&mut self) {
-        // SAFETY: we own fd (and wfd, when it is another fd) and close each
-        // exactly once.
+        // SAFETY: we own fd and close it exactly once.
+        unsafe { libc::close(self.fd) };
+        // A pipe's write end is a second fd; an eventfd's is `fd` itself.
+        // SAFETY: we own wfd and close it exactly once.
+        #[cfg(target_os = "openbsd")]
         unsafe {
-            libc::close(self.fd);
-            if self.wfd != self.fd {
-                libc::close(self.wfd);
-            }
-        }
+            libc::close(self.wfd)
+        };
     }
 }
 

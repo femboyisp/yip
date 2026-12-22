@@ -4,7 +4,9 @@
 //! ([`RouteSync::set`], non-blocking); the thread keeps only the latest set,
 //! diffs it against what it installed, and runs `ip route` for the
 //! difference alone. Routes it never installed (static config, mesh mode,
-//! the operator's own) are never replaced or deleted.
+//! the operator's own) are never deleted, and a route for the same prefix
+//! that is not over the tunnel is never replaced or deleted either: the
+//! install is refused (see [`crate::netcfg`]).
 //!
 //! An exit route (`0.0.0.0/0`, `::/0`) is never installed as such: replacing
 //! the host's default route would send yipd's own UDP, and its controller
@@ -202,8 +204,9 @@ pub trait RouteOps: Send + 'static {
     fn delete(&mut self, r: Route) -> Result<(), String>;
     /// How `ip` leaves the host now, outside the tunnel.
     fn underlay_path(&mut self, ip: IpAddr) -> Result<Path, String>;
-    /// Adds (or, for a pin of ours, replaces) the host route for `ip`.
-    fn pin(&mut self, ip: IpAddr, path: &Path, replace: bool) -> Result<Pinned, String>;
+    /// Adds the host route for `ip`, or, for a pin of ours (`ours`, the
+    /// path it was added with), moves it to `path` while it is still ours.
+    fn pin(&mut self, ip: IpAddr, path: &Path, ours: Option<&Path>) -> Result<Pinned, String>;
     /// Removes the host route for `ip` through exactly `path`.
     fn unpin(&mut self, ip: IpAddr, path: &Path) -> Result<(), String>;
 }
@@ -226,12 +229,51 @@ impl IpRoute {
         }
     }
 
-    /// The `ip` arguments for `verb` (`replace`, `del`) on a tunnel route.
-    fn argv(&self, verb: &str, r: Route) -> Vec<String> {
-        let (fam, arg) = r.family_and_arg();
-        [fam, "route", verb, &arg, "dev", &self.device]
-            .map(String::from)
-            .to_vec()
+    /// The paths of the host routes for exactly `ip` in the main table; a
+    /// multipath one has no single path (an empty `dev`), so it never
+    /// matches a pin.
+    fn host_routes(&self, ip: IpAddr) -> Result<Vec<Path>, String> {
+        let (net, prefix) = Route::Bypass(ip).net_prefix();
+        let cmd = crate::netcfg::lookup_cmd(crate::netcfg::Os::Linux, net, prefix);
+        let out = self.output(&cmd[1..])?;
+        if !out.status.success() {
+            return Err(format!(
+                "`{} {}` exited {}: {}",
+                self.program,
+                cmd[1..].join(" "),
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                let words: Vec<&str> = l
+                    .split(|c: char| c.is_whitespace() || c == '\\')
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                if words.contains(&"nexthop") {
+                    return Path {
+                        via: None,
+                        dev: String::new(),
+                    };
+                }
+                let (via, dev) = parse_via_dev(&words);
+                Path {
+                    via,
+                    dev: dev.unwrap_or_default(),
+                }
+            })
+            .collect())
+    }
+
+    /// What is routed for exactly `r`'s prefix now (see [`crate::netcfg`]).
+    fn existing(&self, r: Route) -> crate::netcfg::Existing {
+        let (net, prefix) = r.net_prefix();
+        let cmd = crate::netcfg::lookup_cmd(crate::netcfg::Os::Linux, net, prefix);
+        let lookup = crate::netcfg::Lookup::of(self.output(&cmd[1..]));
+        crate::netcfg::existing_ip(&lookup, &self.device)
     }
 
     /// The `ip` arguments for `verb` on the host route for `ip` via `path`.
@@ -270,12 +312,37 @@ impl IpRoute {
 }
 
 impl RouteOps for IpRoute {
+    /// Adds the route, or replaces the tunnel's own; refuses where another
+    /// route for the prefix is there (an operator's) or the lookup fails.
     fn replace(&mut self, r: Route) -> Result<(), String> {
-        self.run(&self.argv("replace", r))
+        let (net, prefix) = r.net_prefix();
+        let now = self.existing(r);
+        let cmd = crate::netcfg::install_cmd(
+            crate::netcfg::Os::Linux,
+            &self.device,
+            net,
+            prefix,
+            None,
+            &now,
+        )?;
+        self.run(&cmd[1..])
     }
 
+    /// Removes the tunnel's route for the prefix, if it has one.
     fn delete(&mut self, r: Route) -> Result<(), String> {
-        self.run(&self.argv("del", r))
+        let (net, prefix) = r.net_prefix();
+        let now = self.existing(r);
+        match crate::netcfg::remove_cmd(
+            crate::netcfg::Os::Linux,
+            &self.device,
+            net,
+            prefix,
+            None,
+            &now,
+        )? {
+            Some(cmd) => self.run(&cmd[1..]),
+            None => Ok(()),
+        }
     }
 
     fn underlay_path(&mut self, ip: IpAddr) -> Result<Path, String> {
@@ -291,14 +358,30 @@ impl RouteOps for IpRoute {
             .ok_or_else(|| format!("no {fam} route to {ip} outside {}", self.device))
     }
 
-    fn pin(&mut self, ip: IpAddr, path: &Path, replace: bool) -> Result<Pinned, String> {
-        let argv = Self::pin_argv(if replace { "replace" } else { "add" }, ip, path);
+    /// A pin of ours is replaced only while the host route there is still
+    /// the one yipd added: gone, it is added again; anything else there
+    /// (the operator's now) is left alone and no longer ours.
+    fn pin(&mut self, ip: IpAddr, path: &Path, ours: Option<&Path>) -> Result<Pinned, String> {
+        let verb = match ours {
+            None => "add",
+            Some(prev) => {
+                let now = self.host_routes(ip)?;
+                if now.is_empty() {
+                    "add"
+                } else if now.len() == 1 && now[0] == *prev {
+                    "replace"
+                } else {
+                    return Ok(Pinned::Exists);
+                }
+            }
+        };
+        let argv = Self::pin_argv(verb, ip, path);
         let out = self.output(&argv)?;
         if out.status.success() {
             return Ok(Pinned::Added);
         }
         let err = String::from_utf8_lossy(&out.stderr);
-        if !replace && err.contains("File exists") {
+        if verb == "add" && err.contains("File exists") {
             return Ok(Pinned::Exists);
         }
         Err(format!(
@@ -360,14 +443,15 @@ impl RouteOps for SysRoute {
     /// Removes the prefix's route only if it is over the tunnel device.
     fn delete(&mut self, r: Route) -> Result<(), String> {
         let (net, prefix) = r.net_prefix();
-        crate::netcfg::remove_route(self.os, &self.device, net, prefix)
+        let local = crate::netcfg::local_of(self.os, &self.device, net);
+        crate::netcfg::remove_route(self.os, &self.device, net, prefix, local)
     }
 
     fn underlay_path(&mut self, ip: IpAddr) -> Result<Path, String> {
         Err(Self::unsupported(ip))
     }
 
-    fn pin(&mut self, ip: IpAddr, _path: &Path, _replace: bool) -> Result<Pinned, String> {
+    fn pin(&mut self, ip: IpAddr, _path: &Path, _ours: Option<&Path>) -> Result<Pinned, String> {
         Err(Self::unsupported(ip))
     }
 
@@ -417,17 +501,19 @@ pub fn apply(ops: &mut dyn RouteOps, k: &mut Kernel, desired: &BTreeSet<Route>) 
     let stale: Vec<Route> = k.routes.difference(&want_routes).copied().collect();
     for r in stale {
         if let Err(e) = ops.delete(r) {
-            eprintln!("yipd: ctrl route removal: {e}");
+            if crate::netcfg::first_refusal(&e) {
+                eprintln!("yipd: ctrl route removal: {e}");
+            }
         }
         k.routes.remove(&r);
     }
 
     let (mut failed_v4, mut failed_v6) = (false, false);
     for &ip in &want_pins {
-        let ours = matches!(k.pins.get(&ip), Some(Some(_)));
+        let ours = k.pins.get(&ip).cloned().flatten();
         let result = ops
             .underlay_path(ip)
-            .and_then(|p| ops.pin(ip, &p, ours).map(|how| (how, p)));
+            .and_then(|p| ops.pin(ip, &p, ours.as_ref()).map(|how| (how, p)));
         match result {
             Ok((Pinned::Added, p)) => {
                 k.pins.insert(ip, Some(p));
@@ -461,7 +547,11 @@ pub fn apply(ops: &mut dyn RouteOps, k: &mut Kernel, desired: &BTreeSet<Route>) 
             Ok(()) => {
                 k.routes.insert(r);
             }
-            Err(e) => eprintln!("yipd: ctrl route install: {e}"),
+            Err(e) => {
+                if crate::netcfg::first_refusal(&e) {
+                    eprintln!("yipd: ctrl route install: {e}");
+                }
+            }
         }
     }
 
@@ -543,8 +633,39 @@ mod sys_route_tests {
                 via: None,
                 dev: "em0".into(),
             };
-            assert!(r.pin(ip, &p, false).is_err());
+            assert!(r.pin(ip, &p, None).is_err());
             assert!(r.unpin(ip, &p).is_err());
+        }
+    }
+
+    /// An install that cannot be done says so, and touches nothing: with no
+    /// address on the device OpenBSD has no gateway to route through, and
+    /// where `route -n get` cannot be read (a non-BSD `route`) the lookup
+    /// fails closed first.
+    #[test]
+    fn a_bsd_install_reports_failure() {
+        let mut r = SysRoute::new("yip-no-such-dev", crate::netcfg::Os::OpenBsd);
+        let e = r
+            .replace(Route::v4("10.255.0.0".parse().unwrap(), 16))
+            .unwrap_err();
+        assert!(e.contains("10.255.0.0"), "{e}");
+    }
+
+    /// Off a BSD, `route -n get` gives no answer a BSD lookup can read (no
+    /// `route`, or Linux's own): a delete fails closed instead of claiming
+    /// there was nothing to remove.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bsd_delete_with_an_unreadable_lookup_fails() {
+        for os in [crate::netcfg::Os::FreeBsd, crate::netcfg::Os::OpenBsd] {
+            let mut r = SysRoute::new("yip-no-such-dev", os);
+            let e = r
+                .delete(Route::v4("10.255.0.0".parse().unwrap(), 16))
+                .unwrap_err();
+            assert!(
+                e.contains("not touching the route for 10.255.0.0/16"),
+                "{e}"
+            );
         }
     }
 
@@ -566,17 +687,39 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    /// An operator's route for a prefix is never replaced or deleted: the
+    /// install is refused, and the removal leaves it; the tunnel's own is
+    /// replaced and removed by device; a failed lookup touches nothing.
+    #[cfg(unix)]
     #[test]
-    fn ip_route_commands_name_the_family_prefix_and_device() {
-        let ip = IpRoute::new("yip7");
+    fn ip_routes_are_looked_up_and_only_the_tunnels_are_touched() {
+        let v4 = Route::v4("10.1.2.3".parse().unwrap(), 24);
+        let v6 = Route::v6("fd00::1".parse().unwrap(), 128);
+        let (mut ip, log) = fake_ip("lookup", "", "", "NEVER", "");
+        let exact = log.with_file_name("exact");
+        // Nothing there: added; nothing to delete.
+        ip.replace(v6).unwrap();
+        ip.delete(v6).unwrap();
+        // The tunnel's own: replaced, then deleted by device.
+        std::fs::write(&exact, "10.1.2.0/24 dev yip0 scope link\n").unwrap();
+        ip.replace(v4).unwrap();
+        ip.delete(v4).unwrap();
+        // An operator's: refused and left alone.
+        std::fs::write(&exact, "10.1.2.0/24 via 192.0.2.1 dev eth0 proto static\n").unwrap();
+        let e = ip.replace(v4).unwrap_err();
+        assert!(e.contains("10.1.2.0/24") && e.contains("eth0"), "{e}");
+        ip.delete(v4).unwrap();
         assert_eq!(
-            ip.argv("replace", Route::v4("10.1.2.3".parse().unwrap(), 24)),
-            ["-4", "route", "replace", "10.1.2.0/24", "dev", "yip7"]
+            std::fs::read_to_string(&log).unwrap(),
+            "-6 route add fd00::1/128 dev yip0\n\
+             -4 route replace 10.1.2.0/24 dev yip0\n\
+             -4 route del 10.1.2.0/24 dev yip0\n"
         );
-        assert_eq!(
-            ip.argv("del", Route::v6("fd00::1".parse().unwrap(), 128)),
-            ["-6", "route", "del", "fd00::1/128", "dev", "yip7"]
-        );
+        // A lookup that fails touches nothing.
+        std::fs::write(log.with_file_name("exact-fails"), "").unwrap();
+        assert!(ip.replace(v4).unwrap_err().contains("not touching"));
+        assert!(ip.delete(v4).is_err());
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 3);
     }
 
     #[test]
@@ -755,10 +898,13 @@ mod tests {
                 "case \"$*\" in\n\
                  *' get '*) printf '%s\\n' '{get_out}';;\n\
                  *'show default'*) printf '%s\\n' '{default_out}';;\n\
+                 *'show exact'*) [ -e '{dir}/exact-fails' ] && {{ echo 'Error: boom' >&2; exit 1; }}\n\
+                    cat '{dir}/exact' 2>/dev/null; exit 0;;\n\
                  *) echo \"$*\" >> '{log}'\n\
                     case \"$*\" in *'{fail_on}'*) echo '{fail_err}' >&2; exit 2;; esac;;\n\
                  esac\n",
-                log = log.display()
+                log = log.display(),
+                dir = dir.display()
             ),
         )
         .unwrap();
@@ -784,9 +930,26 @@ mod tests {
         );
         let p = ip.underlay_path(x).unwrap();
         assert_eq!(p, path(Some("192.0.2.1"), "eth0"));
-        assert_eq!(ip.pin(x, &p, false), Ok(Pinned::Added));
-        assert_eq!(ip.pin(x, &p, true), Ok(Pinned::Added));
+        let exact = log.with_file_name("exact");
+        assert_eq!(ip.pin(x, &p, None), Ok(Pinned::Added));
+        // Still the pin yipd added: replaced with the current path.
+        std::fs::write(&exact, "198.51.100.7 via 192.0.2.1 dev eth0\n").unwrap();
+        assert_eq!(ip.pin(x, &p, Some(&p)), Ok(Pinned::Added));
+        // Gone (a link went down): added again.
+        std::fs::write(&exact, "").unwrap();
+        assert_eq!(ip.pin(x, &p, Some(&p)), Ok(Pinned::Added));
+        // Someone else's host route there now: left alone, no longer ours.
+        for other in [
+            "198.51.100.7 via 192.0.2.99 dev eth1 proto static\n",
+            "198.51.100.7 via 192.0.2.1 dev eth0\n198.51.100.7 dev wg0 metric 5\n",
+            "198.51.100.7 proto static \\\tnexthop via 192.0.2.1 dev eth0 weight 1\n",
+        ] {
+            std::fs::write(&exact, other).unwrap();
+            assert_eq!(ip.pin(x, &p, Some(&p)), Ok(Pinned::Exists), "{other}");
+        }
         ip.unpin(x, &p).unwrap();
+        // The route is the tunnel's own: replaced, and deleted by device.
+        std::fs::write(log.with_file_name("exact"), "10.0.0.0/8 dev yip0\n").unwrap();
         ip.replace(Route::v4("10.0.0.0".parse().unwrap(), 8))
             .unwrap();
         ip.delete(Route::v4("10.0.0.0".parse().unwrap(), 8))
@@ -795,6 +958,7 @@ mod tests {
             std::fs::read_to_string(&log).unwrap(),
             "-4 route add 198.51.100.7/32 via 192.0.2.1 dev eth0\n\
              -4 route replace 198.51.100.7/32 via 192.0.2.1 dev eth0\n\
+             -4 route add 198.51.100.7/32 via 192.0.2.1 dev eth0\n\
              -4 route del 198.51.100.7/32 via 192.0.2.1 dev eth0\n\
              -4 route replace 10.0.0.0/8 dev yip0\n\
              -4 route del 10.0.0.0/8 dev yip0\n"
@@ -811,13 +975,15 @@ mod tests {
         assert_eq!(ip.underlay_path(x).unwrap(), path(None, "wlan0"));
 
         // An existing host route is left alone; other errors are errors.
-        let (mut ip, _) = fake_ip("exists", "", "", "add", "RTNETLINK answers: File exists");
-        assert_eq!(ip.pin(x, &path(None, "eth0"), false), Ok(Pinned::Exists));
-        let err = ip
-            .pin(x, &path(None, "eth0"), true)
-            .err()
-            .unwrap_or_default();
+        let (mut ip, log) = fake_ip("exists", "", "", "add", "RTNETLINK answers: File exists");
+        let eth0 = path(None, "eth0");
+        assert_eq!(ip.pin(x, &eth0, None), Ok(Pinned::Exists));
+        std::fs::write(log.with_file_name("exact"), "198.51.100.7 dev eth0\n").unwrap();
+        let err = ip.pin(x, &eth0, Some(&eth0)).err().unwrap_or_default();
         assert!(err.is_empty(), "replace does not contain 'add': {err}");
+        // A lookup that fails leaves a pin of ours as it is.
+        std::fs::write(log.with_file_name("exact-fails"), "").unwrap();
+        assert!(ip.pin(x, &eth0, Some(&eth0)).unwrap_err().contains("boom"));
         let (mut ip, _) = fake_ip(
             "err",
             "",
@@ -825,19 +991,22 @@ mod tests {
             "route",
             "RTNETLINK answers: Network is unreachable",
         );
-        let err = ip.pin(x, &path(None, "eth0"), false).unwrap_err();
+        let err = ip.pin(x, &path(None, "eth0"), None).unwrap_err();
         assert!(err.contains("Network is unreachable"), "{err}");
-        let (mut ip, _) = fake_ip(
+        let (mut ip, log) = fake_ip(
             "replace-exists",
             "",
             "",
             "replace",
             "RTNETLINK answers: File exists",
         );
+        let eth0 = path(None, "eth0");
+        std::fs::write(log.with_file_name("exact"), "198.51.100.7 dev eth0\n").unwrap();
         assert!(
-            ip.pin(x, &path(None, "eth0"), true).is_err(),
+            ip.pin(x, &eth0, Some(&eth0)).is_err(),
             "only an add may find one there"
         );
+        std::fs::write(log.with_file_name("exact"), "10.0.0.0/8 dev yip0\n").unwrap();
         assert!(ip
             .replace(Route::v4("10.0.0.0".parse().unwrap(), 8))
             .unwrap_err()
@@ -905,7 +1074,8 @@ mod tests {
                 },
             })
         }
-        fn pin(&mut self, ip: IpAddr, path: &Path, replace: bool) -> Result<Pinned, String> {
+        fn pin(&mut self, ip: IpAddr, path: &Path, ours: Option<&Path>) -> Result<Pinned, String> {
+            let replace = ours.is_some();
             let verb = if replace { "repin" } else { "pin" };
             self.log
                 .0

@@ -1,3 +1,6 @@
+// Network namespaces, `ip`, netem and multi-queue TUN: Linux only. The
+// BSDs run scripts/bsd-smoke.sh instead.
+#![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 //! End-to-end tunnel test: two yipd in separate netns ping across the tunnel.
 //! Requires root (CAP_NET_ADMIN + netns); SKIPs otherwise. Run in CI under sudo.
@@ -90,6 +93,23 @@ fn pipeline_on_carries_a_tunnel() {
             "{name} did not start the pipeline; log:\n{log}"
         );
     }
+}
+
+/// An operator's route for a prefix in `allowed_ips` survives yipd's start
+/// and stop, and the refusal is logged once (#415).
+#[test]
+fn an_operators_route_survives_yipd() {
+    if !have_root() {
+        eprintln!("SKIP an_operators_route_survives_yipd: needs root (run under sudo in CI)");
+        return;
+    }
+    let yipd = env!("CARGO_BIN_EXE_yipd");
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/run-netns-operator-route.sh"
+    );
+    let status = Command::new("bash").arg(script).arg(yipd).status().unwrap();
+    assert!(status.success(), "an operator's route did not survive yipd");
 }
 
 #[test]

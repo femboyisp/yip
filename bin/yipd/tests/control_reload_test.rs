@@ -4,6 +4,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
+/// The name of group 0: `root` on Linux, `wheel` on the BSDs.
+const ROOT_GROUP: &str = if cfg!(target_os = "linux") {
+    "root"
+} else {
+    "wheel"
+};
+
 use yip_proto::control::{ControlCmd, ControlResponse, DaitaPreset, FecPreset};
 use yipd::config::Config;
 use yipd::control::{run_cli_config, run_cli_reload, ControlHandle};
@@ -747,7 +754,9 @@ fn reload_refuses_to_change_the_control_roles() {
     // change.
     std::fs::write(
         &config_path,
-        text("control_admin = group:root, uid:1001, uid:1001\n"),
+        text(&format!(
+            "control_admin = group:{ROOT_GROUP}, uid:1001, uid:1001\n"
+        )),
     )
     .unwrap();
     assert!(

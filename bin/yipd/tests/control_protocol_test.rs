@@ -5,6 +5,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 
+/// The name of group 0: `root` on Linux, `wheel` on the BSDs.
+const ROOT_GROUP: &str = if cfg!(target_os = "linux") {
+    "root"
+} else {
+    "wheel"
+};
+
 use serde_json::{json, Value};
 use yipd::config::{ControlPrincipal, ControlRolesSpec};
 use yipd::control::{ControlHandle, SocketAccess};
@@ -512,12 +519,25 @@ fn group_name(gid: u32) -> Option<String> {
         })
 }
 
+/// This process's effective uid (`-u`) or gid (`-g`), from `id(1)`, which
+/// every Unix has (unlike `/proc/self`).
+fn own_id(which: &str) -> u32 {
+    let out = std::process::Command::new("id")
+        .arg(which)
+        .output()
+        .expect("run id");
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("id prints a number")
+}
+
 /// With the control group the socket is group read-write and owned by that
 /// group; without it, owner-only.
 #[test]
 fn the_socket_is_open_only_to_its_owner_and_the_control_group() {
     let path = socket_path("perms");
-    let gid = std::fs::metadata("/proc/self").expect("self").gid();
+    let gid = own_id("-g");
     let Some(group) = group_name(gid) else {
         eprintln!("skip: no /etc/group name for gid {gid}");
         return;
@@ -587,13 +607,12 @@ fn connect_as_nobody(path: &str, gid: u32, requests: &[&str]) -> String {
 #[test]
 #[ignore = "needs root: run with --ignored under sudo"]
 fn an_outsider_gets_eacces_and_then_forbidden() {
-    // /proc/self is owned by the effective user.
-    let uid = std::fs::metadata("/proc/self").expect("self").uid();
+    let uid = own_id("-u");
     assert_eq!(uid, 0, "run this test as root");
 
     let path = socket_path("outsider");
     let access = SocketAccess {
-        group: Some("root".into()),
+        group: Some(ROOT_GROUP.into()),
         mode: None,
     };
     let h = ControlHandle::bind_with(&path, &access).expect("bind");
@@ -604,7 +623,7 @@ fn an_outsider_gets_eacces_and_then_forbidden() {
     drop(h);
 
     let open = SocketAccess {
-        group: Some("root".into()),
+        group: Some(ROOT_GROUP.into()),
         mode: Some(0o666),
     };
     let h = ControlHandle::bind_with(&path, &open).expect("bind");

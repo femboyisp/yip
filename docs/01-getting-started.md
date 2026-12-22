@@ -391,10 +391,19 @@ What differs from Linux:
 
 - **Device.** `tun(4)`, L3 only: `device_kind=tap` is refused. On FreeBSD any
   name works (`device=yip0` clones `/dev/tun` and renames the interface);
-  OpenBSD cannot rename interfaces, so use a `tunN` name (`device=tun0`).
+  OpenBSD cannot rename interfaces, so use a `tunN` name (`device=tun0`);
+  only `/dev/tun0`–`tun3` exist by default (`cd /dev && sh MAKEDEV tun4` for
+  more). yipd removes only an interface it created: a `tunN` that was there
+  before it started stays.
 - **Addresses and routes** are set with `ifconfig` and `route`. A tun
   interface is point-to-point, so `ipv4=10.77.0.1/24` becomes the host
-  address plus a route for `10.77.0.0/24` over the device.
+  address plus a route for `10.77.0.0/24` over the device. yipd never
+  replaces or removes a route that is not the tunnel's: it looks each prefix
+  up first (`route -n get`), leaves another interface's route alone (and
+  logs once that it did), changes or deletes only the tunnel's own next hop,
+  and touches nothing when the lookup fails or cannot be read.
+- **Socket buffers** step down from 4 MiB to what `kern.ipc.maxsockbuf`
+  allows (FreeBSD's default is 2 MiB; raise it for more).
 - **Data path.** The portable `recvmmsg`/`sendmmsg` poll loop, on `kqueue`.
   io_uring, AF_XDP (`driver=xdp`), UDP GSO/GRO, TUN offload and
   `SO_REUSEPORT` steering are Linux-only and fall back cleanly; there is one
@@ -411,8 +420,11 @@ What differs from Linux:
   exit route needs a route lookup the BSD route backend does not do yet.
 - **Suspend.** OpenBSD's monotonic clock already counts suspended time, so
   the key ratchet needs no correction there. FreeBSD has no clock that
-  separates suspended time; the ratchet's desync detection rekeys after a
-  suspend instead.
+  separates suspended time, so yipd cannot see a suspend that its monotonic
+  clock misses: after one longer than the ratchet grace, the first packets
+  fail to open, and the desync detection rekeys the session (a pause of a
+  few seconds, not an outage). yipd does not guess at suspends from the
+  wall clock.
 
 Service scripts:
 

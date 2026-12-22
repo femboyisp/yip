@@ -144,10 +144,25 @@ fn tun_set_int(fd: RawFd, req: libc::c_ulong, value: libc::c_int) -> io::Result<
     }
 }
 
+/// Whether interface `name` exists now.
+#[cfg(target_os = "freebsd")]
+fn exists(name: &str) -> bool {
+    let Ok(c) = std::ffi::CString::new(name) else {
+        return false;
+    };
+    // SAFETY: `c` is a live NUL-terminated string.
+    unsafe { libc::if_nametoindex(c.as_ptr()) != 0 }
+}
+
 /// Open the device for `name` and give back the file, the interface's name
-/// and whether the interface goes away by itself when the file closes.
+/// and whether yipd must destroy the interface when it closes the file.
+///
+/// Only an interface yipd brings into being is yipd's to remove: it is
+/// made transient (`TUNSTRANSIENT`, gone with the last close) or, where the
+/// kernel cannot, destroyed on drop. A `tunN` an operator created stays.
 #[cfg(target_os = "freebsd")]
 fn open_tun(name: &str) -> Result<(std::fs::File, String, bool), DeviceError> {
+    let ours = tun_unit(name).is_none() || !exists(name);
     let file = match tun_unit(name) {
         Some(_) => open_rw(&format!("/dev/{name}"))?,
         None => open_rw("/dev/tun")?,
@@ -165,7 +180,8 @@ fn open_tun(name: &str) -> Result<(std::fs::File, String, bool), DeviceError> {
     let mut actual = crate::decode_ifname(&ifr.name)?;
     // Every packet carries its address family, so IPv6 works too.
     tun_set_int(fd, TUNSIFHEAD, 1)?;
-    let transient = tun_set_int(fd, TUNSTRANSIENT, 1).is_ok();
+    let transient = ours && tun_set_int(fd, TUNSTRANSIENT, 1).is_ok();
+    let destroy_on_drop = ours && !transient;
     if actual != name {
         let mut want = crate::encode_ifname(name)?;
         let mut ifr = IfReq::named(&actual)?;
@@ -173,7 +189,7 @@ fn open_tun(name: &str) -> Result<(std::fs::File, String, bool), DeviceError> {
         ifr.data[..std::mem::size_of::<usize>()].copy_from_slice(&ptr.to_ne_bytes());
         // `want` outlives the call: SIOCSIFNAME copies the name in.
         if let Err(e) = if_ioctl(SIOCSIFNAME, &mut ifr) {
-            if !transient {
+            if destroy_on_drop {
                 destroy(&actual);
             }
             return Err(
@@ -182,7 +198,7 @@ fn open_tun(name: &str) -> Result<(std::fs::File, String, bool), DeviceError> {
         }
         actual = name.to_owned();
     }
-    Ok((file, actual, transient))
+    Ok((file, actual, destroy_on_drop))
 }
 
 /// Open `/dev/tunN` for `name`, which OpenBSD requires to be `tunN`. The
@@ -197,8 +213,9 @@ fn open_tun(name: &str) -> Result<(std::fs::File, String, bool), DeviceError> {
         .into());
     }
     let file = open_rw(&format!("/dev/{name}"))?;
-    // An interface opened into being goes away with the last close.
-    Ok((file, name.to_owned(), true))
+    // One opened into being goes away with the last close; one an operator
+    // created stays. Either way there is nothing to destroy.
+    Ok((file, name.to_owned(), false))
 }
 
 /// Destroy interface `name`, best effort.
@@ -251,9 +268,16 @@ pub(crate) fn create(name: &str, kind: DeviceKind) -> Result<TunTap, DeviceError
         )
         .into());
     }
+    if name.contains('%') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{name:?}: an interface name cannot hold '%'"),
+        )
+        .into());
+    }
     crate::encode_ifname(name)?;
-    let (file, actual, transient) = open_tun(name)?;
-    let teardown = Teardown::new(file.as_raw_fd(), (!transient).then(|| actual.clone()))?;
+    let (file, actual, destroy_on_drop) = open_tun(name)?;
+    let teardown = Teardown::new(file.as_raw_fd(), destroy_on_drop.then(|| actual.clone()))?;
     let tun = TunTap {
         teardown,
         file,
@@ -274,13 +298,15 @@ pub(crate) fn create(name: &str, kind: DeviceKind) -> Result<TunTap, DeviceError
 pub mod af_frame {
     use std::io;
     use std::os::fd::RawFd;
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
     /// Length of the address-family header.
     pub const HEADER_LEN: usize = 4;
 
     const SLOTS: usize = 64;
     static FDS: [AtomicI32; SLOTS] = [const { AtomicI32::new(-1) }; SLOTS];
+    /// How many slots hold an fd, so a lookup stops once it has seen them.
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
 
     pub(crate) fn register(fd: RawFd) -> io::Result<()> {
         if fd < 0 {
@@ -291,6 +317,7 @@ pub mod af_frame {
                 .compare_exchange(-1, fd, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                COUNT.fetch_add(1, Ordering::AcqRel);
                 return Ok(());
             }
         }
@@ -303,6 +330,7 @@ pub mod af_frame {
                 .compare_exchange(fd, -1, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                COUNT.fetch_sub(1, Ordering::AcqRel);
                 return;
             }
         }
@@ -311,7 +339,21 @@ pub mod af_frame {
     /// Whether `fd` is an open tun device whose packets carry the header.
     #[inline]
     pub fn is_framed(fd: RawFd) -> bool {
-        fd >= 0 && FDS.iter().any(|s| s.load(Ordering::Acquire) == fd)
+        let mut left = COUNT.load(Ordering::Acquire);
+        if fd < 0 {
+            return false;
+        }
+        for slot in &FDS {
+            if left == 0 {
+                return false;
+            }
+            match slot.load(Ordering::Acquire) {
+                -1 => {}
+                f if f == fd => return true,
+                _ => left -= 1,
+            }
+        }
+        false
     }
 
     /// The header for an IP packet: its address family, from the version
@@ -480,6 +522,14 @@ mod tests {
         }
         assert!(!af_frame::is_framed(fd));
         assert!(!af_frame::is_framed(-1));
+    }
+
+    #[test]
+    fn a_name_with_a_percent_sign_is_refused() {
+        match create("tun%d", DeviceKind::Tun).err().unwrap() {
+            DeviceError::Io(e) => assert_eq!(e.kind(), io::ErrorKind::InvalidInput),
+            DeviceError::NameTooLong => panic!("wrong error"),
+        }
     }
 
     #[test]

@@ -540,8 +540,6 @@ fn bind_via_private_dir(
 ) -> std::io::Result<UnixListener> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    /// `sun_path` is 108 bytes, with the terminating NUL.
-    const SUN_PATH_MAX: usize = 107;
     // Empty for a bare file name, which joins to a relative path.
     let parent = path.parent().unwrap_or(Path::new(""));
     if path.file_name().is_none() {
@@ -605,6 +603,10 @@ fn socket_identity(path: &Path) -> std::io::Result<(u64, u64)> {
 pub(crate) fn lookup_group_gid(group_name: &str) -> Option<u32> {
     yip_io::group_gid(group_name)
 }
+
+/// The longest socket path `bind` takes: `sun_path` holds 108 bytes on
+/// Linux and 104 on the BSDs, with the terminating NUL.
+const SUN_PATH_MAX: usize = if cfg!(target_os = "linux") { 107 } else { 103 };
 
 /// Maximum concurrent active control client connections.
 pub const MAX_CONCURRENT_CLIENTS: usize = 64;
@@ -3820,6 +3822,13 @@ pub fn show_config(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> st
 
 #[cfg(test)]
 mod tests {
+    /// The name of group 0: `root` on Linux, `wheel` on the BSDs.
+    const ROOT_GROUP: &str = if cfg!(target_os = "linux") {
+        "root"
+    } else {
+        "wheel"
+    };
+
     #[test]
     fn a_cli_error_converts_to_its_message() {
         use super::CliError;
@@ -3899,8 +3908,8 @@ mod tests {
             group: group.map(str::to_owned),
             mode: None,
         };
-        let root_gid = super::lookup_group_gid("root").expect("a root group");
-        let d = ControlRoles::resolve(&ControlRolesSpec::default(), &access(Some("root")));
+        let root_gid = super::lookup_group_gid(ROOT_GROUP).expect("a root group");
+        let d = ControlRoles::resolve(&ControlRolesSpec::default(), &access(Some(ROOT_GROUP)));
         assert_eq!(d.read.gids, vec![root_gid]);
         assert_eq!(
             d.operate.gids,
@@ -3922,7 +3931,7 @@ mod tests {
             ]),
             admin: Some(vec![P::Gid(9), P::User("no such user yip".into())]),
         };
-        let c = ControlRoles::resolve(&spec, &access(Some("root")));
+        let c = ControlRoles::resolve(&spec, &access(Some(ROOT_GROUP)));
         assert_eq!(c.read, Principals::default());
         assert_eq!(
             c.operate,
@@ -4269,7 +4278,7 @@ mod tests {
         std::fs::create_dir_all(long.parent().unwrap()).unwrap();
         let err = bind_private(&long).unwrap_err().to_string();
         assert!(
-            err.contains("too long") && err.contains("limit 107"),
+            err.contains("too long") && err.contains(&format!("limit {}", super::SUN_PATH_MAX)),
             "{err}"
         );
         assert!(no_temp_dirs(long.parent().unwrap()));
@@ -4278,17 +4287,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A temporary path of exactly 107 bytes binds; one more is refused.
+    /// A temporary path of exactly `SUN_PATH_MAX` bytes (107 on Linux, 103
+    /// on the BSDs) binds; one more is refused.
     #[test]
     fn bind_private_accepts_the_longest_socket_path_that_fits() {
         let dir = scratch("bp-edge");
         // tmp = parent + "/" + ".yc" + 16 hex + "/s" = parent + 22 bytes.
         let base = dir.as_os_str().len();
         let pad = |total: usize| dir.join("p".repeat(total - base - 1));
-        let ok = pad(107 - 22);
+        let max = super::SUN_PATH_MAX;
+        let ok = pad(max - 22);
         std::fs::create_dir(&ok).unwrap();
         assert!(bind_private(&ok.join("ctl")).is_ok());
-        let over = pad(107 - 22 + 1);
+        let over = pad(max - 22 + 1);
         std::fs::create_dir(&over).unwrap();
         let err = bind_private(&over.join("ctl")).unwrap_err().to_string();
         assert!(err.contains("too long"), "{err}");
@@ -4888,7 +4899,7 @@ mod tests {
     fn test_lookup_group_gid_root() {
         #[cfg(unix)]
         {
-            let gid = lookup_group_gid("root");
+            let gid = lookup_group_gid(ROOT_GROUP);
             assert_eq!(gid, Some(0));
             assert_eq!(lookup_group_gid("nonexistent_test_group_xyz"), None);
         }

@@ -100,6 +100,8 @@ OpenBSD)
 	ifconfig pair91 create rdomain 1 inet 10.99.0.2/24 up
 	ifconfig pair90 patch pair91
 	ifconfig lo1 create rdomain 1 inet 127.0.0.1/8 up 2>/dev/null || true
+	# Only /dev/tun0-3 exist by default.
+	(cd /dev && sh MAKEDEV tun90 tun91)
 	# Created in their domains first: yipd opens /dev/tunN as it is.
 	ifconfig tun90 create
 	ifconfig tun91 create rdomain 1
@@ -147,8 +149,12 @@ echo $! >"$WORK/a.pid"
 $IN_B "$YIPD" "$WORK/b.conf" >"$WORK/b.log" 2>&1 &
 echo $! >"$WORK/b.pid"
 
-tun_packets() { # dev: packets yipd wrote into dev (Ipkts, column 5 on both)
-	netstat -I "$1" -n | awk 'NR == 2 { print $5 }'
+tun_packets() { # dev: packets yipd wrote into dev (Ipkts of its link row)
+	# Found by the header's name, counted from the end of the line: a tun's
+	# link row may have no Address, which shifts the columns before it.
+	netstat -I "$1" -n | awk '
+		NR == 1 { for (i = 1; i <= NF; i++) if ($i == "Ipkts") back = NF - i; next }
+		NR == 2 { print $(NF - back) }'
 }
 
 # The handshake takes a moment; the first pings may be lost.
@@ -203,7 +209,7 @@ log "control socket refuses a user with no role"
 
 # The operator's route stayed, and yipd said why it did not take it.
 [ "$(route_if 10.88.0.1)" = lo0 ] || { echo "FAIL: yipd replaced the operator's route"; exit 1; }
-grep -q 'not replacing a route' "$WORK/a.log" || {
+grep -q 'not touching the route for' "$WORK/a.log" || {
 	echo "FAIL: yipd did not report the conflicting route"
 	exit 1
 }
