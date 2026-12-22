@@ -269,3 +269,47 @@ fn test_batch_udp_socket_mixed_runs_and_singletons() {
     assert_eq!(recvd3, 1);
     assert_eq!(&buffers[0][..out[0].len], p_a3);
 }
+
+/// The socket's `UDP_SEGMENT` value, read back from the kernel.
+#[cfg(target_os = "linux")]
+fn udp_segment_of(fd: std::os::fd::RawFd) -> Option<libc::c_int> {
+    let mut val: libc::c_int = -1;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `fd` is open; `val` and `len` are live locals of the sizes
+    // getsockopt expects for an `int` option.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_UDP,
+            libc::UDP_SEGMENT,
+            std::ptr::from_mut(&mut val).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    (rc == 0).then_some(val)
+}
+
+/// The probe and both setters report what the kernel did: a UDP socket has
+/// `UDP_SEGMENT` (Linux 4.18+) and keeps the size set; a file does not.
+#[cfg(target_os = "linux")]
+#[test]
+fn gso_probe_and_setters_report_what_the_kernel_did() {
+    use std::os::fd::AsRawFd;
+    let sock = UdpSocket::bind("127.0.0.1:0").expect("bind");
+    let fd = sock.as_raw_fd();
+    if udp_segment_of(fd).is_none() {
+        eprintln!("skipped: no UDP_SEGMENT on this kernel");
+        return;
+    }
+    assert!(BatchUdpSocket::new(&sock).is_gso_enabled());
+    let file = std::fs::File::open("/dev/null").unwrap();
+    assert!(!BatchUdpSocket::from_raw_fd(file.as_raw_fd()).probe_gso());
+
+    assert!(set_udp_gso_segment(&sock, 1200).unwrap());
+    assert_eq!(udp_segment_of(fd), Some(1200));
+
+    let mut b = BatchUdpSocket::new(&sock);
+    assert!(b.set_socket_gso_segment(1000).unwrap());
+    assert_eq!(b.gso_segment_size(), Some(1000));
+    assert_eq!(udp_segment_of(fd), Some(1000));
+}

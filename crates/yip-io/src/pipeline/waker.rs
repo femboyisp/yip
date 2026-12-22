@@ -216,4 +216,23 @@ mod tests {
             "the waker's eventfd is still open"
         );
     }
+
+    /// Both ends are non-blocking (a wait never hangs on a drained fd) and
+    /// close on exec.
+    #[test]
+    fn wake_fds_are_non_blocking_and_close_on_exec() {
+        let (r, w) = wake_fds().unwrap();
+        for fd in [r, w] {
+            // SAFETY: fcntl reads the flags of an fd just opened.
+            let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            // SAFETY: as above, the fd flags.
+            let fdfl = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(fl & libc::O_NONBLOCK != 0, "fd {fd} blocks");
+            assert!(fdfl & libc::FD_CLOEXEC != 0, "fd {fd} is inherited");
+        }
+        for fd in if r == w { vec![r] } else { vec![r, w] } {
+            // SAFETY: closing the fds opened above, once each.
+            unsafe { libc::close(fd) };
+        }
+    }
 }

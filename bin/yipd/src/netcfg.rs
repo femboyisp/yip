@@ -556,8 +556,12 @@ pub(crate) fn local_of(os: Os, dev: &str, family_of: IpAddr) -> Option<IpAddr> {
     if os != Os::OpenBsd {
         return None;
     }
-    yip_io::interface_addrs(dev)
-        .ok()?
+    pick_local(yip_io::interface_addrs(dev).ok()?, family_of)
+}
+
+/// The first of `addrs` in `family_of`'s family that is not link-local.
+fn pick_local(addrs: impl IntoIterator<Item = IpAddr>, family_of: IpAddr) -> Option<IpAddr> {
+    addrs
         .into_iter()
         .find(|a| a.is_ipv4() == family_of.is_ipv4() && !is_link_local(*a))
 }
@@ -572,6 +576,40 @@ fn is_link_local(a: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_route_gateway_is_a_routable_address_of_the_same_family() {
+        let a = |s: &str| s.parse::<IpAddr>().unwrap();
+        let addrs = [a("fe80::1"), a("169.254.0.9"), a("10.0.0.1"), a("fd00::1")];
+        assert_eq!(pick_local(addrs, a("192.0.2.1")), Some(a("10.0.0.1")));
+        assert_eq!(pick_local(addrs, a("2001:db8::1")), Some(a("fd00::1")));
+        assert_eq!(pick_local([a("10.0.0.1")], a("2001:db8::1")), None);
+        assert_eq!(pick_local([a("fe80::1")], a("2001:db8::1")), None);
+    }
+
+    #[test]
+    fn run_logged_runs_every_command() {
+        let dir = crate::ctrl_state::test_dir("run-logged");
+        let mark = dir.join("ran");
+        let sh = |c: String| -> Cmd { vec!["sh".into(), "-c".into(), c] };
+        run_logged(
+            &[
+                sh(format!("echo 1 >> '{}'", mark.display())),
+                sh(format!("echo 2 >> '{}'", mark.display())),
+            ],
+            "test",
+        );
+        assert_eq!(std::fs::read_to_string(&mark).unwrap(), "1\n2\n");
+        // A failure is logged, not returned, and stops the rest.
+        run_logged(
+            &[
+                sh("exit 3".into()),
+                sh(format!("echo 3 >> '{}'", mark.display())),
+            ],
+            "test",
+        );
+        assert_eq!(std::fs::read_to_string(&mark).unwrap(), "1\n2\n");
+    }
 
     fn line(v: &[String]) -> String {
         v.join(" ")

@@ -119,7 +119,7 @@ fn usable_max() -> Option<i32> {
 }
 
 /// FreeBSD's `sb_max_adj` for a `kern.ipc.maxsockbuf` of `max` bytes.
-#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+#[cfg(target_os = "freebsd")]
 fn usable_of(max: u64) -> Option<i32> {
     const MCLBYTES: u64 = 2048;
     const MSIZE: u64 = 256;
@@ -185,6 +185,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "freebsd")]
     #[test]
     fn freebsd_grants_about_89_percent_of_maxsockbuf() {
         // The 2 MiB default grants 1820 KiB, so a 2 MiB request fails.

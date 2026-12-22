@@ -754,6 +754,13 @@ mod tests {
 
     /// A packet-preserving socket pair standing in for the TUN device: the
     /// pipeline reads and writes one end, the test the other.
+    ///
+    /// Only on Linux. FreeBSD 15's `SOCK_SEQPACKET` marks a record end only
+    /// for a send with `MSG_EOR`, which `write(2)` never passes. A
+    /// non-blocking write also goes in partly when the peer is nearly full.
+    /// So packets run together, and the tests that count them are ignored
+    /// there. A real tun device keeps each packet separate
+    /// (`scripts/bsd-smoke.sh`).
     fn seqpacket_pair() -> (OwnedFd, OwnedFd) {
         let mut fds = [0 as libc::c_int; 2];
         // SAFETY: `fds` is a valid 2-element array for socketpair to fill.
@@ -1215,6 +1222,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "needs a TUN stand-in that keeps packet boundaries"
+    )]
     fn pipeline_matches_run_poll_for_a_scripted_exchange() {
         let (poll_tun, poll_peer) = scripted_exchange::<Echo>(Engine::Poll);
         let (pipe_tun, pipe_peer) = scripted_exchange::<Echo>(pass_through(3));
@@ -1242,6 +1253,10 @@ mod tests {
     /// stream mixes two directions whose interleaving is timing (in
     /// `run_poll` too), so each direction's subsequence is compared.
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "needs a TUN stand-in that keeps packet boundaries"
+    )]
     fn pipeline_matches_run_poll_for_every_dispatch_out_variant() {
         let (poll_tun, poll_peer) = scripted_exchange::<Cycler>(Engine::Poll);
         let (pipe_tun, pipe_peer) = scripted_exchange::<Cycler>(pass_through(3));
@@ -1341,6 +1356,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "needs a TUN stand-in that keeps packet boundaries"
+    )]
     fn feedback_does_not_overtake_queued_data() {
         const TUN_PACKETS: usize = 3000;
         let rig = Rig::new();
@@ -1497,6 +1516,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "needs a TUN stand-in that keeps packet boundaries"
+    )]
     fn slow_tun_writer_backpressures_without_loss() {
         const MAX_SENT: usize = 10_000;
         /// Datagrams per send burst: well inside the receive buffer below.
@@ -1641,6 +1664,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "needs a TUN stand-in that keeps packet boundaries"
+    )]
     fn a_stuck_tun_does_not_stall_ticks_or_outbound() {
         const DATAGRAMS: usize = 50;
         const UPLOAD: usize = 20;

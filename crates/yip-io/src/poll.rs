@@ -1894,7 +1894,19 @@ mod tests {
             &mut crate::tun_offload::Coalescer::new(false),
         )
         .unwrap();
-        assert_eq!(d.udp, MAX_UDP_BATCHES_PER_WAKE * MAX_DATAGRAM_BATCH);
+        // Linux loops a datagram back within the send, so the replies are
+        // there to read at once. FreeBSD queues loopback for a netisr thread,
+        // so the next read may find none yet: there the bound is what counts.
+        if cfg!(target_os = "linux") {
+            assert_eq!(d.udp, MAX_UDP_BATCHES_PER_WAKE * MAX_DATAGRAM_BATCH);
+        } else {
+            assert!(
+                (MAX_DATAGRAM_BATCH..=MAX_UDP_BATCHES_PER_WAKE * MAX_DATAGRAM_BATCH)
+                    .contains(&d.udp),
+                "{}",
+                d.udp
+            );
+        }
     }
 
     /// A run whose segments exceed the path MTU is refused by the kernel as a GSO

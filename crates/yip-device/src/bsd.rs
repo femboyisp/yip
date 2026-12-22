@@ -130,6 +130,22 @@ fn open_rw(path: &str) -> io::Result<std::fs::File> {
         .open(path)
 }
 
+/// Open `/dev/tun` for a new clone. Two opens at once can race on the unit
+/// number: the loser gets `ENXIO` (seen with parallel tests), so retry.
+#[cfg(target_os = "freebsd")]
+fn open_clone() -> io::Result<std::fs::File> {
+    let mut tries = 0;
+    loop {
+        match open_rw("/dev/tun") {
+            Err(e) if e.raw_os_error() == Some(libc::ENXIO) && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            r => return r,
+        }
+    }
+}
+
 /// Set an `int` tun ioctl on `fd`.
 #[cfg(target_os = "freebsd")]
 fn tun_set_int(fd: RawFd, req: libc::c_ulong, value: libc::c_int) -> io::Result<()> {
@@ -179,7 +195,7 @@ fn open_tun(name: &str) -> Result<(std::fs::File, String, bool), DeviceError> {
     let ours = tun_unit(name).is_none() || !exists(name);
     let file = match tun_unit(name) {
         Some(_) => open_rw(&format!("/dev/{name}"))?,
-        None => open_rw("/dev/tun")?,
+        None => open_clone()?,
     };
     let fd = file.as_raw_fd();
     let mut ifr = IfReq {

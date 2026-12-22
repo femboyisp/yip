@@ -834,6 +834,9 @@ mod sys_route_tests {
             );
             let c = r.check(Route::v4("10.255.0.0".parse().unwrap(), 16));
             assert!(c.unwrap_err().contains("not touching"));
+            assert!(r
+                .is_ours(Route::v4("10.255.0.0".parse().unwrap(), 16))
+                .is_err());
         }
     }
 
@@ -870,10 +873,12 @@ mod tests {
         ip.delete(v6).unwrap();
         // The tunnel's own: replaced, then deleted by device.
         std::fs::write(&exact, "10.1.2.0/24 dev yip0 scope link\n").unwrap();
+        assert_eq!(ip.is_ours(v4), Ok(true));
         ip.replace(v4).unwrap();
         ip.delete(v4).unwrap();
         // An operator's: refused and left alone.
         std::fs::write(&exact, "10.1.2.0/24 via 192.0.2.1 dev eth0 proto static\n").unwrap();
+        assert_eq!(ip.is_ours(v4), Ok(false));
         let e = ip.replace(v4).unwrap_err();
         assert!(e.contains("10.1.2.0/24") && e.contains("eth0"), "{e}");
         assert_eq!(ip.check(v4), Err(e));
@@ -886,6 +891,7 @@ mod tests {
         );
         // A lookup that fails touches nothing.
         std::fs::write(log.with_file_name("exact-fails"), "").unwrap();
+        assert!(ip.is_ours(v4).is_err());
         assert!(ip.replace(v4).unwrap_err().contains("not touching"));
         assert!(ip.delete(v4).is_err());
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 3);
