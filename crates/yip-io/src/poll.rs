@@ -12,14 +12,10 @@ use std::net::SocketAddr;
 use std::os::fd::RawFd;
 use std::time::Instant;
 
+use crate::gso::UdpSegmentCmsg;
 use crate::{sockaddr_to_std, std_to_sockaddr, MAX_DATAGRAM_BATCH, MAX_WIRE_DATAGRAM};
 
 pub use crate::batch::BatchUdpSocket;
-
-/// `UDP_SEGMENT` cmsg payload is a single `u16` (the segment size).
-const GSO_CONTROL_PAYLOAD_LEN: u32 = 2;
-/// Control-message scratch space for one `UDP_SEGMENT` cmsg.
-const GSO_CONTROL_SPACE: usize = 64;
 
 /// A single-threaded data-plane dispatch interface.
 ///
@@ -919,8 +915,7 @@ fn send_gso_payload(
         iov_base: payload.as_ptr().cast_mut().cast::<libc::c_void>(),
         iov_len: payload.len(),
     };
-    // `u64` words so the buffer is aligned for the `cmsghdr` written into it.
-    let mut control = [0u64; GSO_CONTROL_SPACE / 8];
+    let mut control = UdpSegmentCmsg::new();
     // SAFETY: msghdr is plain-old-data; zeroed is a valid initial state we fully
     // populate below before the syscall.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -928,36 +923,7 @@ fn send_gso_payload(
     msg.msg_namelen = addr_len;
     msg.msg_iov = &raw mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = control.as_mut_ptr().cast::<libc::c_void>();
-    // SAFETY: `CMSG_SPACE` is a pure size computation; no pointer deref.
-    let cmsg_space = usize::try_from(unsafe { libc::CMSG_SPACE(GSO_CONTROL_PAYLOAD_LEN) })
-        .expect("cmsg space fits usize");
-    if cmsg_space > std::mem::size_of_val(&control) {
-        return Err(io::Error::other("GSO control buffer too small"));
-    }
-    msg.msg_controllen = cmsg_space as crate::CmsgLen;
-
-    // We write exactly one SOL_UDP/UDP_SEGMENT cmsg (a u16 segment size) into `control`.
-    // SAFETY: `msg.msg_control`/`msg_controllen` describe `control`, so CMSG_FIRSTHDR
-    // returns null or a header pointer inside it.
-    let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
-    if cmsg.is_null() {
-        return Err(io::Error::other("missing first cmsg header"));
-    }
-    // SAFETY: CMSG_LEN is a pure size computation.
-    let cmsg_len = unsafe { libc::CMSG_LEN(GSO_CONTROL_PAYLOAD_LEN) };
-    // SAFETY: `cmsg` is non-null and equals `msg_control`, the start of `control`, which is
-    // u64-aligned (enough for `cmsghdr`) and large enough for it; nothing
-    // else references that header while `hdr` is live.
-    let hdr = unsafe { &mut *cmsg };
-    hdr.cmsg_level = libc::SOL_UDP;
-    hdr.cmsg_type = libc::UDP_SEGMENT;
-    hdr.cmsg_len = usize::try_from(cmsg_len).expect("cmsg len fits usize") as crate::CmsgLen;
-    // SAFETY: `cmsg` is a valid header inside `control`; CMSG_DATA only offsets it.
-    let seg_ptr = unsafe { libc::CMSG_DATA(cmsg) }.cast::<u16>();
-    // SAFETY: `control` holds CMSG_SPACE(GSO_CONTROL_PAYLOAD_LEN) bytes (checked above), so
-    // the u16 payload at `seg_ptr` is in bounds, and CMSG_DATA is aligned for it.
-    unsafe { *seg_ptr = segment_size };
+    control.attach(&mut msg, segment_size);
 
     // SAFETY: `msg` is fully initialised; its iov/name/control point into this
     // frame's storage, valid until sendmsg returns. MSG_NOSIGNAL suppresses SIGPIPE.
@@ -1016,45 +982,14 @@ fn send_gso_indexed(
         iovecs[k].iov_len = tx[i].bytes.len();
     }
 
-    // `u64` words so the buffer is aligned for the `cmsghdr` written into it.
-    let mut control = [0u64; GSO_CONTROL_SPACE / 8];
+    let mut control = UdpSegmentCmsg::new();
     // SAFETY: msghdr is plain-old-data; zeroed is a valid initial state.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_name = std::ptr::from_mut(&mut storage).cast::<libc::c_void>();
     msg.msg_namelen = addr_len;
     msg.msg_iov = iovecs.as_mut_ptr();
     msg.msg_iovlen = count as crate::IovLen;
-    msg.msg_control = control.as_mut_ptr().cast::<libc::c_void>();
-
-    // SAFETY: CMSG_SPACE is a pure size computation with no pointer dereference.
-    let cmsg_space = usize::try_from(unsafe { libc::CMSG_SPACE(GSO_CONTROL_PAYLOAD_LEN) })
-        .expect("cmsg space fits usize");
-    if cmsg_space > std::mem::size_of_val(&control) {
-        return Err(io::Error::other("GSO control buffer too small"));
-    }
-    msg.msg_controllen = cmsg_space as crate::CmsgLen;
-
-    // We write exactly one SOL_UDP/UDP_SEGMENT cmsg (a u16 segment size) into `control`.
-    // SAFETY: `msg.msg_control`/`msg_controllen` describe `control`, so CMSG_FIRSTHDR
-    // returns null or a header pointer inside it.
-    let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
-    if cmsg.is_null() {
-        return Err(io::Error::other("missing first cmsg header"));
-    }
-    // SAFETY: CMSG_LEN is a pure size computation.
-    let cmsg_len = unsafe { libc::CMSG_LEN(GSO_CONTROL_PAYLOAD_LEN) };
-    // SAFETY: `cmsg` is non-null and equals `msg_control`, the start of `control`, which is
-    // u64-aligned (enough for `cmsghdr`) and large enough for it; nothing
-    // else references that header while `hdr` is live.
-    let hdr = unsafe { &mut *cmsg };
-    hdr.cmsg_level = libc::SOL_UDP;
-    hdr.cmsg_type = libc::UDP_SEGMENT;
-    hdr.cmsg_len = usize::try_from(cmsg_len).expect("cmsg len fits usize") as crate::CmsgLen;
-    // SAFETY: `cmsg` is a valid header inside `control`; CMSG_DATA only offsets it.
-    let seg_ptr = unsafe { libc::CMSG_DATA(cmsg) }.cast::<u16>();
-    // SAFETY: `control` holds CMSG_SPACE(GSO_CONTROL_PAYLOAD_LEN) bytes (checked above), so
-    // the u16 payload at `seg_ptr` is in bounds, and CMSG_DATA is aligned for it.
-    unsafe { *seg_ptr = segment_size };
+    control.attach(&mut msg, segment_size);
 
     // SAFETY: `msg` is fully initialised; its iov points to `iovecs` which borrows from `tx`,
     // valid until sendmsg returns. MSG_NOSIGNAL suppresses SIGPIPE on closed peer.
