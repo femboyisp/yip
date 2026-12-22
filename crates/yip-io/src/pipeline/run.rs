@@ -531,18 +531,16 @@ impl Ordered {
 
             let now = Instant::now();
             let now_ms = ms(now);
-            let mut delay = d.next_timeout_ms(now_ms);
-            if delay == Some(0) && now < next_tick {
-                // Due now, but maybe only what `flush_due` sends: try that
-                // before running the whole tick.
+            // Copies (and the like) go on their own deadline: a full tick
+            // for each would run the tick nearly every pass.
+            if d.next_flush_ms(now_ms) == Some(0) {
                 let before = self.fb.len();
                 d.flush_due(now_ms, &mut self.fb);
                 if self.fb.len() > before {
                     busy |= self.flush_feedback()?;
                 }
-                delay = d.next_timeout_ms(now_ms);
             }
-            if let Some(delay) = delay {
+            if let Some(delay) = d.next_tick_ms(now_ms) {
                 next_tick = next_tick.min(now + Duration::from_millis(delay));
             }
             if now >= next_tick {
@@ -551,7 +549,7 @@ impl Ordered {
                 // `tick` may have scheduled egress sooner than the next
                 // cadence tick (jitter, junk): wake for it, as `run_poll`
                 // clamps its wait to `next_timeout_ms` after every tick.
-                if let Some(delay) = d.next_timeout_ms(now_ms) {
+                if let Some(delay) = d.next_tick_ms(now_ms) {
                     next_tick = next_tick.min(now + Duration::from_millis(delay));
                 }
                 busy |= self.flush_feedback()?;
@@ -569,7 +567,11 @@ impl Ordered {
 
             if !busy {
                 let now = Instant::now();
-                let until_tick = next_tick.saturating_duration_since(now);
+                let next_flush = d
+                    .next_flush_ms(ms(now))
+                    .map(|delay| now + Duration::from_millis(delay));
+                let wake_at = next_flush.map_or(next_tick, |f| f.min(next_tick));
+                let until_tick = wake_at.saturating_duration_since(now);
                 // Writers wake us when they return a slot, so a stage
                 // waiting for one (a paused inbound batch, a spill, pending
                 // feedback) parks like any other.
@@ -591,7 +593,8 @@ impl Ordered {
 /// arrival order and their results are routed as `drain_udp` routes them; TUN
 /// packets reach `on_tun` in arrival order, with `finish_tun` after each batch
 /// (not each drain); `tick` runs on a 10 ms deadline (sooner per
-/// `next_timeout_ms`), not after every wakeup; sent egress goes back through
+/// `next_tick_ms`), not after every wakeup, and `flush_due` whenever
+/// `next_flush_ms` says it is due; sent egress goes back through
 /// `recycle`. AF_XDP (`xsk_fd`/`on_xsk`) is not driven. `work` runs on
 /// `cfg.workers` threads between the two ordered visits of each batch.
 #[expect(
@@ -1611,8 +1614,12 @@ mod tests {
             self.owed = false;
         }
 
-        fn next_timeout_ms(&self, _now_ms: u64) -> Option<u64> {
+        fn next_flush_ms(&self, _now_ms: u64) -> Option<u64> {
             self.owed.then_some(0)
+        }
+
+        fn next_tick_ms(&self, _now_ms: u64) -> Option<u64> {
+            None
         }
     }
 
@@ -1652,6 +1659,73 @@ mod tests {
         let cadence = usize::try_from(took.as_millis() / 10).unwrap();
         assert!(ticks <= cadence * 2 + 10, "{ticks} ticks in {took:?}");
         assert!(flushes >= 100, "{flushes} flushes for 300 datagrams");
+    }
+
+    /// Owes something every `EVERY_MS` on a timer, as a copy waiting out its
+    /// gap does.
+    struct TimedCopy {
+        due_ms: u64,
+        ticks: Arc<Mutex<Vec<Instant>>>,
+        flushes: Arc<Mutex<Vec<Instant>>>,
+    }
+
+    const EVERY_MS: u64 = 3;
+
+    impl Dispatch for TimedCopy {
+        fn on_udp(
+            &mut self,
+            _src: SocketAddr,
+            _dg: &[u8],
+            _now_ms: u64,
+            _out: &mut Vec<EgressDatagram>,
+        ) -> DispatchOut<'_> {
+            DispatchOut::None
+        }
+
+        fn on_tun(&mut self, _inner: &[u8], _now_ms: u64, _out: &mut Vec<EgressDatagram>) {}
+
+        fn tick(&mut self, _now_ms: u64, _out: &mut Vec<EgressDatagram>) {
+            self.ticks.lock().unwrap().push(Instant::now());
+        }
+
+        fn flush_due(&mut self, now_ms: u64, _out: &mut Vec<EgressDatagram>) {
+            if now_ms >= self.due_ms {
+                self.flushes.lock().unwrap().push(Instant::now());
+                self.due_ms = now_ms + EVERY_MS;
+            }
+        }
+
+        fn next_flush_ms(&self, now_ms: u64) -> Option<u64> {
+            Some(self.due_ms.saturating_sub(now_ms))
+        }
+
+        fn next_tick_ms(&self, _now_ms: u64) -> Option<u64> {
+            None
+        }
+    }
+
+    /// A copy due on time alone wakes the loop for `flush_due`, on time, and
+    /// not for a full tick: ticks keep their 10 ms cadence.
+    #[test]
+    fn a_timed_copy_wakes_flush_due_not_tick() {
+        let rig = Rig::new();
+        let timed = TimedCopy {
+            due_ms: EVERY_MS,
+            ticks: Arc::default(),
+            flushes: Arc::default(),
+        };
+        let (ticks, flushes) = (timed.ticks.clone(), timed.flushes.clone());
+        let t0 = Instant::now();
+        let run = start(pass_through(1), &rig, timed, Arc::default());
+        std::thread::sleep(Duration::from_millis(300));
+        run.finish().unwrap();
+        let took = t0.elapsed();
+        let ticks = ticks.lock().unwrap().len();
+        let flushes = flushes.lock().unwrap();
+        let cadence = usize::try_from(took.as_millis() / 10).unwrap();
+        assert!(ticks <= cadence * 2 + 10, "{ticks} ticks in {took:?}");
+        // One every 3 ms would be ~100; waiting for the cadence, ~30.
+        assert!(flushes.len() >= 50, "{} flushes in {took:?}", flushes.len());
     }
 
     #[test]

@@ -19,11 +19,13 @@
 use std::collections::{BTreeSet, HashMap};
 
 /// Longest any copy waits for later traffic. A copy that fills a gap at the
-/// receiver must land inside its base reordering grace (5 ms), and before the
-/// 80% of it at which a late fill widens that grace (4 ms): a later copy
-/// would read as reordering, widen the grace, and delay every NACK after it.
-/// So the second copy of an object is spaced from the first by count only.
-pub const COPY_GAP_MS: u64 = 3;
+/// receiver must land before 80% of its base reordering grace (5 ms, so
+/// 4 ms), where a late fill widens that grace and delays every NACK after it
+/// for the next second; on 1 ms clocks a 2 ms wait can read as 3. The copies
+/// of one object share this window: of `n` copies, the `k`-th waits
+/// `ceil(k * COPY_GAP_MS / n)` ms, so a second copy does not leave in the
+/// same instant as the first, where one loss burst would take both.
+pub const COPY_GAP_MS: u64 = 2;
 
 /// Objects between a packet and its first copy, at least. Gilbert-Elliott
 /// loss with mean runs of 4 leaves the packet 16 later lost with the first
@@ -38,6 +40,12 @@ pub const MAX_PENDING: usize = 4_096;
 
 /// Weight of each report's mean loss run in [`CopyLine::burst_run`].
 const RUN_GAIN: f64 = 0.125;
+
+/// How long the `k`-th of `copies` copies waits on time alone: the copies
+/// spread over [`COPY_GAP_MS`], the last at its end.
+pub fn copy_wait_ms(k: u32, copies: u32) -> u64 {
+    (COPY_GAP_MS * u64::from(k)).div_ceil(u64::from(copies.max(1)))
+}
 
 /// A copy owed to the peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,7 +133,7 @@ impl CopyLine {
     }
 
     /// Owe `copies` copies of `counter`, the k-th due `k * depth` objects or
-    /// [`COPY_GAP_MS`] from now, whichever comes first. Returns the copies
+    /// [`copy_wait_ms`] from now, whichever comes first. Returns the copies
     /// pushed out by [`MAX_PENDING`], which the caller sends at once.
     pub fn schedule(
         &mut self,
@@ -142,7 +150,7 @@ impl CopyLine {
                 index: k,
                 retransmit,
                 due_seq: self.sent.saturating_add(depth.saturating_mul(u64::from(k))),
-                due_ms: now_ms.saturating_add(COPY_GAP_MS),
+                due_ms: now_ms.saturating_add(copy_wait_ms(k, copies)),
             };
             let id = self.next_id;
             self.next_id += 1;
@@ -274,18 +282,39 @@ mod tests {
         let mut line = CopyLine::new();
         line.schedule(1, 2, false, 0);
         assert_eq!(line.len(), 2);
-        assert_eq!(line.next_due_ms(), Some(COPY_GAP_MS));
+        assert_eq!(line.next_due_ms(), Some(COPY_GAP_MS / 2));
         line.on_sent(MIN_DEPTH);
         assert_eq!(line.pop_due(0).map(|c| c.index), Some(1));
         assert_eq!(line.pop_due(0), None, "the second waits another depth");
         line.on_sent(MIN_DEPTH);
         assert_eq!(line.pop_due(0).map(|c| c.index), Some(2));
-        // On time alone both go after the gap: a later second copy would
-        // reach the receiver past its reordering grace.
+        // On time alone, at a low packet rate, they leave at different
+        // times, both within the gap: one burst does not take both, and
+        // neither reaches the receiver past its reordering grace.
         line.schedule(2, 2, false, 0);
-        assert_eq!(line.pop_due(COPY_GAP_MS - 1), None);
-        assert_eq!(line.pop_due(COPY_GAP_MS).map(|c| c.index), Some(1));
+        assert_eq!(line.pop_due(0), None);
+        assert_eq!(line.pop_due(1).map(|c| c.index), Some(1));
+        assert_eq!(
+            line.pop_due(1),
+            None,
+            "the second is not due with the first"
+        );
         assert_eq!(line.pop_due(COPY_GAP_MS).map(|c| c.index), Some(2));
+        assert!(line.is_empty());
+    }
+
+    #[test]
+    fn copies_spread_over_the_gap() {
+        assert_eq!(copy_wait_ms(1, 1), COPY_GAP_MS, "one copy: as late as safe");
+        assert_eq!(copy_wait_ms(1, 2), 1);
+        assert_eq!(copy_wait_ms(2, 2), COPY_GAP_MS);
+        assert_eq!(copy_wait_ms(1, 0), COPY_GAP_MS);
+        for n in 1..=4 {
+            for k in 1..=n {
+                assert!(copy_wait_ms(k, n) <= COPY_GAP_MS);
+                assert!(k == 1 || copy_wait_ms(k, n) >= copy_wait_ms(k - 1, n));
+            }
+        }
     }
 
     #[test]
@@ -442,7 +471,7 @@ mod tests {
         let mut line = CopyLine::new();
         line.schedule(5, 2, false, 0);
         assert!(line.is_pending(5));
-        assert!(line.pop_due(COPY_GAP_MS).is_some());
+        assert!(line.pop_due(1).is_some());
         assert!(line.is_pending(5), "the second copy is still owed");
         assert!(line.pop_due(COPY_GAP_MS).is_some());
         assert!(!line.is_pending(5));

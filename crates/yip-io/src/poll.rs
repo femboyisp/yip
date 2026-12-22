@@ -64,11 +64,23 @@ pub trait Dispatch {
     /// sent by `flush_tx`.
     fn recycle(&mut self, _batch: &mut Vec<EgressDatagram>) {}
 
-    /// Optional: egress already due that needs no full [`Self::tick`]
-    /// (copies built outside a TUN burst, #522). The pipelined data plane calls
-    /// it when [`Self::next_timeout_ms`] says something is due now, and ticks
-    /// only if that is still so after it.
+    /// Optional: egress that needs no full [`Self::tick`] (copies, #522),
+    /// sent when [`Self::next_flush_ms`] says it is due. The pipelined data
+    /// plane calls it on its own deadline, apart from the tick cadence.
     fn flush_due(&mut self, _now_ms: u64, _out: &mut Vec<EgressDatagram>) {}
+
+    /// Optional: milliseconds from `now_ms` until [`Self::flush_due`] has
+    /// something to send.
+    fn next_flush_ms(&self, _now_ms: u64) -> Option<u64> {
+        None
+    }
+
+    /// Optional: milliseconds from `now_ms` until something needs a full
+    /// [`Self::tick`]. Defaults to [`Self::next_timeout_ms`]; a `Dispatch`
+    /// with a [`Self::next_flush_ms`] leaves what `flush_due` sends out of it.
+    fn next_tick_ms(&self, now_ms: u64) -> Option<u64> {
+        self.next_timeout_ms(now_ms)
+    }
 
     /// Optional next timeout hint in milliseconds from `now_ms`.
     /// When provided, [`run_poll`] clamps its epoll wait timeout to

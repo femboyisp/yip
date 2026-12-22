@@ -4084,6 +4084,14 @@ impl Dispatch for PeerManager {
         self.tick_copies(now_ms, out);
     }
 
+    fn next_flush_ms(&self, now_ms: u64) -> Option<u64> {
+        self.next_copy_delay_ms(now_ms)
+    }
+
+    fn next_tick_ms(&self, now_ms: u64) -> Option<u64> {
+        self.next_scheduled_egress_delay_ms(now_ms)
+    }
+
     fn next_timeout_ms(&self, now_ms: u64) -> Option<u64> {
         match (
             self.next_scheduled_egress_delay_ms(now_ms),
@@ -4393,10 +4401,10 @@ impl PeerManager {
         self.flush_owed(now_ms, out, true);
     }
 
-    /// Copies due on time alone (#522), for the tick: a copy owed to the last
-    /// packet of a flight, or to a retransmission, has no later packet to go
-    /// out behind.
-    fn tick_copies(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>) {
+    /// Copies due on time alone (#522), for the tick, `flush_due` and the
+    /// sharded loop: a copy owed to the last packet of a flight, or to a
+    /// retransmission, has no later packet to go out behind.
+    pub(crate) fn tick_copies(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>) {
         if self.copies_owed() {
             self.flush_owed(now_ms, out, false);
         }

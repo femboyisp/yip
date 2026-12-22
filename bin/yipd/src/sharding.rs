@@ -395,6 +395,16 @@ fn count_packets(
     }
 }
 
+/// How long a shard waits for its fds: at most 10 ms, and no longer than
+/// until scheduled egress or a copy owed on time alone (#522) falls due.
+fn shard_wait_ms(scheduled_ms: Option<u64>, copy_ms: Option<u64>) -> i32 {
+    let due = match (scheduled_ms, copy_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    crate::tunnel::clamp_reactor_timeout_ms(10, due)
+}
+
 /// Whether a worker's batch of egress datagrams is due to be sent.
 fn egress_batch_full(len: usize) -> bool {
     len >= yip_io::batch::BATCH_SIZE
@@ -1530,9 +1540,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                         std::hint::spin_loop();
                         poller.wait(0)?
                     } else {
-                        let timeout_ms = crate::tunnel::clamp_reactor_timeout_ms(
-                            10,
+                        let timeout_ms = shard_wait_ms(
                             manager.next_scheduled_egress_delay_ms(cached_now_ms),
+                            manager.next_copy_delay_ms(cached_now_ms),
                         );
                         poller.wait(timeout_ms)?
                     };
@@ -2062,6 +2072,18 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                         let now = std::time::Instant::now();
                         cached_now_ms = u64::try_from(now.duration_since(start).as_millis())
                             .unwrap_or(u64::MAX);
+
+                        // Copies due on time alone go now, not at the 50 ms
+                        // tick: late, they widen the peer's reordering grace.
+                        if manager.next_copy_delay_ms(cached_now_ms) == Some(0) {
+                            egress_batch.clear();
+                            manager.tick_copies(cached_now_ms, &mut egress_batch);
+                            if !egress_batch.is_empty() {
+                                let _ =
+                                    send_udp(&mut xdp_path, sock_fd, &mut egress_batch, &mut gso);
+                                manager.recycle(&mut gso.recycle);
+                            }
+                        }
 
                         if coalesced_timer.should_tick(now, packets_this_iter) {
                             if let Some(p) = xdp_path.as_mut() {
@@ -3671,6 +3693,12 @@ mod tests {
         assert_eq!(tun_packet_step(true, 2), TunPacketStep::Send);
         assert_eq!(tun_packet_step(false, 0), TunPacketStep::StartSession);
         assert_eq!(tun_packet_step(false, 2), TunPacketStep::PassToShardZero);
+        assert_eq!(shard_wait_ms(None, None), 10);
+        assert_eq!(shard_wait_ms(Some(4), None), 4);
+        assert_eq!(shard_wait_ms(None, Some(2)), 2, "a copy due in 2 ms");
+        assert_eq!(shard_wait_ms(Some(7), Some(1)), 1);
+        assert_eq!(shard_wait_ms(Some(1), Some(7)), 1);
+        assert_eq!(shard_wait_ms(Some(50), Some(30)), 10);
 
         let full = yip_io::batch::BATCH_SIZE;
         assert_eq!(full, 32);

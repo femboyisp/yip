@@ -133,8 +133,9 @@ const SENT_LOG_CAPACITY: usize = 32_768;
 /// reported, and one filled at 80% of it or later widens it.
 const BASE_REORDER_GRACE_MS: u64 = 5;
 
-// A copy filling a gap must not read as reordering (#522).
-const _: () = assert!(crate::copy_line::COPY_GAP_MS * 5 < BASE_REORDER_GRACE_MS * 4);
+// A copy filling a gap must not read as reordering (#522), even when 1 ms
+// clocks make its wait read 1 ms longer.
+const _: () = assert!((crate::copy_line::COPY_GAP_MS + 1) * 5 < BASE_REORDER_GRACE_MS * 4);
 
 // ── MTU black-hole detection (RFC 8899 §4.3, §5.2, #536) ─────────────────────
 // Loss reports only raise the suspicion: at high rates the peer gives up on
@@ -5022,10 +5023,14 @@ mod tests {
         a.retx.mark_retransmitted(0, 0);
         assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 176), 0);
         let mut out = Vec::new();
-        a.take_copies(175 + COPY_GAP_MS - 1, &mut out);
-        assert!(out.is_empty(), "the copies wait for the gap...");
+        a.take_copies(175 + 1, &mut out);
+        assert_eq!(out.len(), 1, "the first copy after half the gap...");
         a.take_copies(175 + COPY_GAP_MS, &mut out);
-        assert_eq!(out.len(), 2, "...both of them, inside the peer's grace");
+        assert_eq!(
+            out.len(),
+            2,
+            "...the second all of it, inside the peer's grace"
+        );
         assert!(out.iter().all(|d| d.fate == 1), "copies of object 1");
         assert_eq!(a.arq_retx_count, 2);
         assert_eq!(

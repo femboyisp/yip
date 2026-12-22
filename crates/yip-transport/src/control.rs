@@ -402,7 +402,10 @@ impl AdaptiveController {
             let forced = self.too_long_to_repair && self.raw_loss() >= PROACTIVE_DOUBLE_LOSS;
             // Set when proactive protection wanted copies the duplicate
             // budget could not pay for: such an object still gets its share
-            // of proportional parity below, as it would with protection off.
+            // of proportional parity below (min(ratio, raw loss) of a copy).
+            // With protection off a one-symbol object gets none; this is a
+            // fallback for refused copies only, and on a capped link its
+            // wire cost grows with throughput.
             let mut refused = false;
             if (self.proactive || forced) && self.raw_loss() >= PROACTIVE_MIN_LOSS {
                 let (want, probe_interval) = if self.raw_loss() >= PROACTIVE_DOUBLE_LOSS {
@@ -661,7 +664,7 @@ mod tests {
     }
 
     /// A flight larger than the duplicate budget: the copies the budget
-    /// refuses fall back to proportional ones, as with protection off.
+    /// refuses fall back to proportional ones (with protection off they get none).
     #[test]
     fn refused_proactive_copies_fall_back_to_proportional_ones() {
         let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
