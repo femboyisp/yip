@@ -229,11 +229,7 @@ impl MetricsRegistry {
                     .shard_peer_stats
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                match shards.len() {
-                    0 => Vec::new(),
-                    1 => shards[0].clone(),
-                    _ => merge_shard_peer_stats(&shards),
-                }
+                merge_shard_peer_stats(&shards)
             };
             if let Ok(mut lock) = self.cached_peer_stats.write() {
                 *lock = std::sync::Arc::new(merged);

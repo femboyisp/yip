@@ -3066,13 +3066,10 @@ impl PeerManager {
         if self.data_symbol_pinned {
             dp.pin_symbol_size();
         }
-        if self.num_shards > 1 {
-            dp.set_shard(self.shard_id, self.num_shards);
-        }
+        // Both are no-ops at their defaults (one shard, no crypto workers).
+        dp.set_shard(self.shard_id, self.num_shards);
         dp.size_replay_for_peer(peer_shards);
-        if self.crypto_workers > 0 {
-            dp.set_crypto_workers(self.crypto_workers);
-        }
+        dp.set_crypto_workers(self.crypto_workers);
         dp
     }
 

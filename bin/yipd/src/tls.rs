@@ -724,9 +724,7 @@ pub(crate) trait TlsDispatch {
     fn is_peer_established(&self, pubkey: &[u8; 32]) -> bool;
     /// Milliseconds until the manager has egress due on time (a FEC copy,
     /// #522), if sooner than the tick.
-    fn next_wait_ms(&self, _now_ms: u64) -> Option<u64> {
-        None
-    }
+    fn next_wait_ms(&self, now_ms: u64) -> Option<u64>;
 }
 
 impl TlsDispatch for PeerManager {
@@ -2040,6 +2038,10 @@ mod tests {
 
             fn is_peer_established(&self, _pubkey: &[u8; 32]) -> bool {
                 true
+            }
+
+            fn next_wait_ms(&self, _now_ms: u64) -> Option<u64> {
+                None
             }
         }
 

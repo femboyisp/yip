@@ -8744,6 +8744,32 @@ fn quic_and_tls_loops_wake_for_owed_copies() {
     assert_eq!(TlsDispatch::next_wait_ms(&pm, 1), Some(3));
 }
 
+/// A shard's own FEC report is its established peers' counters and
+/// adaptive state (#522).
+#[test]
+fn fec_report_is_the_shards_own_counters() {
+    let (mut pm, _tag, _ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    // Every one-symbol object owes a copy, so repair symbols count too.
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(1.0);
+    for t in 0..4 {
+        assert!(!pm.on_tun(&dummy_tun_pkt(), t).is_empty());
+    }
+    let report = pm.fec_report();
+    let (total, recovered, drops, _) = pm.fec_status();
+    assert!(total > 0);
+    assert_eq!(report.total_symbols_tx, total);
+    assert_eq!(report.recovered_symbols_rx, recovered);
+    assert_eq!(report.unrecoverable_burst_drops, drops);
+    assert_eq!(report.adaptive.source_symbols_tx, 4);
+    assert_eq!(report.adaptive, pm.fec_adaptive_status());
+}
+
 /// #522 review: `yipctl fec status` on a sharded node shows every shard's
 /// FEC traffic, not shard 0's alone: counters summed, the highest raw-loss
 /// estimate, proactive copies on if any shard has them on.
