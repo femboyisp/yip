@@ -35,6 +35,46 @@ fn test_send_gso_superpacket_or_unsupported() {
     }
 }
 
+/// A superpacket the kernel takes reports every byte it sent, and arrives as
+/// one datagram per segment, the last one short.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_send_gso_superpacket_counts_and_delivers_every_segment() {
+    let s1 = UdpSocket::bind("127.0.0.1:0").expect("bind s1");
+    let s2 = UdpSocket::bind("127.0.0.1:0").expect("bind s2");
+    s2.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let addr2 = s2.local_addr().unwrap();
+    let payload: Vec<u8> = (0..2500u32).map(|i| (i % 251) as u8).collect();
+
+    let sent = match send_gso_superpacket(&s1, &payload, 1000, addr2) {
+        Ok(sent) => sent,
+        Err(e) => {
+            // A kernel without UDP_SEGMENT (before 4.18): nothing to check.
+            let raw = e.raw_os_error().unwrap_or(0);
+            assert!(
+                raw == libc::EINVAL || raw == libc::EOPNOTSUPP || raw == libc::EIO,
+                "unexpected GSO error: {e}"
+            );
+            return;
+        }
+    };
+    assert_eq!(
+        sent,
+        payload.len(),
+        "a blocking send takes the whole superpacket"
+    );
+
+    let mut buf = [0u8; 2048];
+    let mut got = Vec::new();
+    for want in [1000, 1000, 500] {
+        let n = s2.recv(&mut buf).expect("segment arrives");
+        assert_eq!(n, want);
+        got.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(got, payload);
+}
+
 #[test]
 fn test_gso_super_packet_slicing() {
     let payload = vec![0x42u8; 64000];

@@ -402,10 +402,22 @@ What differs from Linux:
   up first (`route -n get`), leaves another interface's route alone (and
   logs once that it did), changes or deletes only the tunnel's own next hop,
   and touches nothing when the lookup fails or cannot be read.
-- **Socket buffers** step down from 4 MiB to what `kern.ipc.maxsockbuf`
-  allows (FreeBSD's default is 2 MiB; raise it for more). On a busy
-  FreeBSD host also raise `net.inet.ip.intr_queue_maxlen` (256 by default):
-  past it, packets queued for local delivery are dropped (`netstat -Q`).
+- **Socket buffers.** yipd asks for 4 MiB send and receive buffers and
+  takes less when the kernel refuses, logging one warning with the size it
+  got. A small receive buffer drops bursts under load (`netstat -s -p udp`:
+  "dropped due to full socket buffers").
+  - FreeBSD grants about 89% of `kern.ipc.maxsockbuf` (the rest is mbuf
+    overhead), so the 2 MiB default gives about 1.8 MiB. For the full
+    4 MiB set at least 4.5 MiB; 8 MiB leaves room:
+    `sysctl kern.ipc.maxsockbuf=8388608`, and the same line in
+    `/etc/sysctl.conf`.
+  - OpenBSD's limit is a fixed 2 MiB (`SB_MAX`, no sysctl), which yipd
+    takes without a warning. `net.inet.udp.recvspace` and `sendspace` are
+    only the defaults for sockets that do not ask, so yipd does not need
+    them raised.
+  - On a busy FreeBSD host also raise `net.inet.ip.intr_queue_maxlen` (256
+    by default): past it, packets queued for local delivery are dropped
+    (`netstat -Q`).
 - **Data path.** The portable `recvmmsg`/`sendmmsg` poll loop, on `kqueue`.
   io_uring, AF_XDP (`driver=xdp`), UDP GSO/GRO, TUN offload and
   `SO_REUSEPORT` steering are Linux-only and fall back cleanly; there is one

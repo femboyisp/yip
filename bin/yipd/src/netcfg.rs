@@ -406,6 +406,19 @@ pub(crate) fn remove_cmd(
 }
 
 /// Look up what is routed for exactly `net/prefix`.
+pub(crate) fn lookup(os: Os, dev: &str, net: IpAddr, prefix: u8) -> Existing {
+    look_up(os, dev, net, prefix)
+}
+
+/// Whether `now` is the tunnel's route alone; `Err` if the lookup failed.
+pub(crate) fn is_ours(now: &Existing) -> Result<bool, String> {
+    match now {
+        Existing::OnDevice => Ok(true),
+        Existing::Unknown(why) => Err(why.clone()),
+        Existing::Nothing | Existing::Elsewhere(_) | Existing::Shared(_) => Ok(false),
+    }
+}
+
 fn look_up(os: Os, dev: &str, net: IpAddr, prefix: u8) -> Existing {
     let cmd = lookup_cmd(os, net, prefix);
     let lookup = Lookup::of(
@@ -482,13 +495,27 @@ pub(crate) fn first_refusal(err: &str) -> bool {
 static LOGGED: std::sync::Mutex<std::collections::BTreeSet<String>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// At most this many messages are remembered; past it the memory starts
+/// over (a message may then be logged once more).
+const LOGGED_MAX: usize = 1024;
+
 /// Whether `msg` is new (and should be logged): true once, until
 /// [`forget_logged`] clears it.
 pub(crate) fn note_once(msg: &str) -> bool {
-    LOGGED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(msg.to_owned())
+    remember(
+        &mut LOGGED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        msg,
+    )
+}
+
+/// [`note_once`] on `logged`, kept to [`LOGGED_MAX`] messages.
+fn remember(logged: &mut std::collections::BTreeSet<String>, msg: &str) -> bool {
+    if logged.len() >= LOGGED_MAX && !logged.contains(msg) {
+        logged.clear();
+    }
+    logged.insert(msg.to_owned())
 }
 
 /// Forget every logged message that starts with `prefix`: the condition
@@ -894,6 +921,23 @@ destination: fd00::
         assert!(first_refusal(&other));
         installed(ip("10.77.12.0"), 24);
         assert!(!first_refusal(&other));
+        // The memory is bounded: full, it starts over.
+        let mut set = std::collections::BTreeSet::new();
+        for i in 0..LOGGED_MAX {
+            assert!(remember(&mut set, &format!("m{i}")));
+        }
+        assert!(!remember(&mut set, "m0"), "a known one, full: still known");
+        assert!(remember(&mut set, "new"));
+        assert_eq!(set.len(), 1, "started over");
+        assert_eq!(is_ours(&Existing::Unknown("x".into())), Err("x".to_owned()));
+        assert_eq!(is_ours(&Existing::OnDevice), Ok(true));
+        for e in [
+            Existing::Nothing,
+            Existing::Elsewhere("eth0".into()),
+            Existing::Shared("eth0".into()),
+        ] {
+            assert_eq!(is_ours(&e), Ok(false));
+        }
         assert!(first_refusal("`ip -4 route replace` exited 2"));
         assert!(first_refusal("`ip -4 route replace` exited 2"));
     }

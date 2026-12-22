@@ -50,8 +50,10 @@ jobs:
             # The pipeline tests burst thousands of datagrams over loopback,
             # which Linux carries whole. FreeBSD queues loopback packets for
             # netisr (256 by default, then drops) and caps socket buffers at
-            # 2 MiB: raise both, as a busy yipd host should (docs).
-            sysctl kern.ipc.maxsockbuf=16777216 net.inet.ip.intr_queue_maxlen=4096
+            # about 89% of kern.ipc.maxsockbuf (the rest is mbuf overhead):
+            # raise both, as a busy yipd host should (docs). The tests ask
+            # for 16 MiB buffers, which needs maxsockbuf above 18 MiB.
+            sysctl kern.ipc.maxsockbuf=67108864 net.inet.ip.intr_queue_maxlen=4096
             cargo clippy --workspace --all-targets --locked -- -D warnings
             cargo test --workspace --locked --no-fail-fast || {
               netstat -Q | grep -E 'Name|ip ' || true

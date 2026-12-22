@@ -27,8 +27,11 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 /// The routing protocol number yipd tags its underlay pins with (`ip route
-/// ... proto 149`, unassigned in iproute2's `rt_protos`), so a pin left by a
-/// yipd that did not stop cleanly is known as yipd's, not an operator's.
+/// ... proto 149`, unassigned in iproute2's `rt_protos`), so a pin an
+/// earlier yipd left (yipd does not remove its pins when it exits) is known
+/// as yipd's, not an operator's. The tag does not say which yipd: two
+/// instances on one host that both route an exit and pin the same address
+/// share the pin, and the one that stops wanting it first removes it.
 const PIN_PROTO: &str = "149";
 
 /// How often the route thread re-applies the latest set.
@@ -86,7 +89,7 @@ impl Route {
 }
 
 /// The routes to put in the kernel for `routes`: each `/0` becomes two `/1`
-/// halves, and while a family has one, each `underlay` address of that
+/// halves, and while a family has one (or a `/1` of its own), each `underlay` address of that
 /// family gets a [`Route::Bypass`], unless the set already routes that very
 /// address into the tunnel. Loopback, unspecified and multicast addresses
 /// are skipped.
@@ -107,6 +110,16 @@ pub fn for_kernel(
                 exit_v6 = true;
                 out.insert(Route::V6(Ipv6Addr::UNSPECIFIED, 1));
                 out.insert(Route::V6(Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0), 1));
+            }
+            // A `/1` asked for as such covers half the underlay too: pin it
+            // as for a `/0`.
+            Route::V4(_, 1) => {
+                exit_v4 = true;
+                out.insert(r);
+            }
+            Route::V6(_, 1) => {
+                exit_v6 = true;
+                out.insert(r);
             }
             r => {
                 out.insert(r);
@@ -208,6 +221,9 @@ pub trait RouteOps: Send + 'static {
     /// Whether [`RouteOps::replace`] would install `r` now, or why not;
     /// changes nothing.
     fn check(&mut self, r: Route) -> Result<(), String>;
+    /// Whether `r`'s prefix is routed over the tunnel alone now (`Err`:
+    /// the lookup failed); changes nothing.
+    fn is_ours(&mut self, r: Route) -> Result<bool, String>;
     /// Removes a tunnel route from the tunnel device.
     fn delete(&mut self, r: Route) -> Result<(), String>;
     /// How `ip` leaves the host now, outside the tunnel.
@@ -353,6 +369,10 @@ impl RouteOps for IpRoute {
         self.install_cmd(r).map(|_| ())
     }
 
+    fn is_ours(&mut self, r: Route) -> Result<bool, String> {
+        crate::netcfg::is_ours(&self.existing(r))
+    }
+
     /// Removes the tunnel's route for the prefix, if it has one.
     fn delete(&mut self, r: Route) -> Result<(), String> {
         let (net, prefix) = r.net_prefix();
@@ -384,16 +404,17 @@ impl RouteOps for IpRoute {
     }
 
     /// A pin of ours is replaced only while the host route there is still
-    /// the one yipd added (its path, or yipd's [`PIN_PROTO`]): gone, it is
-    /// added again; anything else there (the operator's now) is left alone
-    /// and no longer ours. An add that finds yipd's own pin there (left by
-    /// a yipd that did not stop cleanly) takes it back.
+    /// one yipd added (tagged [`PIN_PROTO`]): gone, it is added again;
+    /// anything else there, an untagged route on the very same path
+    /// included, is the operator's now, left alone and no longer ours. An
+    /// add that finds a tagged pin there (one an earlier yipd left: yipd
+    /// does not remove its pins when it exits) takes it back.
     fn pin(&mut self, ip: IpAddr, path: &Path, ours: Option<&Path>) -> Result<Pinned, String> {
         let verb = match ours {
             None => "add",
-            Some(prev) => match self.host_routes(ip)?.as_slice() {
+            Some(_) => match self.host_routes(ip)?.as_slice() {
                 [] => "add",
-                [(now, tagged)] if *tagged || now == prev => "replace",
+                [(_, true)] => "replace",
                 _ => return Ok(Pinned::Exists),
             },
         };
@@ -472,6 +493,11 @@ impl RouteOps for SysRoute {
         crate::netcfg::check_install(self.os, &self.device, net, prefix, local)
     }
 
+    fn is_ours(&mut self, r: Route) -> Result<bool, String> {
+        let (net, prefix) = r.net_prefix();
+        crate::netcfg::is_ours(&crate::netcfg::lookup(self.os, &self.device, net, prefix))
+    }
+
     /// Removes the prefix's route only if it is over the tunnel device.
     fn delete(&mut self, r: Route) -> Result<(), String> {
         let (net, prefix) = r.net_prefix();
@@ -536,13 +562,15 @@ pub fn apply(ops: &mut dyn RouteOps, k: &mut Kernel, desired: &BTreeSet<Route>) 
 
     let stale: Vec<Route> = k.routes.difference(&want_routes).copied().collect();
     for r in stale {
+        let key = format!("ctrl route removal of {r:?}: ");
         match ops.delete(r) {
             Ok(()) => {
                 k.routes.remove(&r);
+                crate::netcfg::forget_logged(&key);
             }
             Err(e) => {
-                if crate::netcfg::note_once(&format!("ctrl route removal: {e}")) {
-                    eprintln!("yipd: ctrl route removal (retried): {e}");
+                if crate::netcfg::note_once(&format!("{key}{e}")) {
+                    eprintln!("yipd: {key}{e} (retried)");
                 }
             }
         }
@@ -622,6 +650,11 @@ fn install(ops: &mut dyn RouteOps, k: &mut Kernel, r: Route) -> Result<(), Strin
 }
 
 /// Step 3 for one family's exit halves (`v4`): both in, or neither.
+///
+/// The halves yipd recorded are looked up first: one that is no longer
+/// the tunnel's alone (an operator deleted or replaced it) is forgotten,
+/// so it is installed again, or, if refused, its sibling comes out. A
+/// lookup that fails changes nothing.
 fn exit_pair(
     ops: &mut dyn RouteOps,
     k: &mut Kernel,
@@ -635,6 +668,11 @@ fn exit_pair(
         .copied()
         .filter(|r| r.exit_half() == Some(v4))
         .collect();
+    for &r in &halves {
+        if k.routes.contains(&r) && ops.is_ours(r) == Ok(false) {
+            k.routes.remove(&r);
+        }
+    }
     let missing: Vec<Route> = halves
         .iter()
         .copied()
@@ -644,30 +682,56 @@ fn exit_pair(
         return;
     }
     let held = format!("ctrl exit routes for {family} held back");
-    if pin_failed {
+    let off = format!("ctrl exit off for {family}: ");
+    let why = if pin_failed {
         if crate::netcfg::note_once(&held) {
             eprintln!("yipd: {held} until the underlay is pinned");
         }
-        return;
-    }
-    crate::netcfg::forget_logged(&held);
-    // Look both up before installing either, then install them.
-    let refused = missing
-        .iter()
-        .find_map(|&r| ops.check(r).err())
-        .or_else(|| missing.iter().find_map(|&r| install(ops, k, r).err()));
-    let off = format!("ctrl exit off for {family}: ");
-    let Some(why) = refused else {
-        crate::netcfg::forget_logged(&off);
-        return;
+        None
+    } else {
+        crate::netcfg::forget_logged(&held);
+        // Look every missing half up before installing any.
+        let refused = missing
+            .iter()
+            .find_map(|&r| ops.check(r).err())
+            .or_else(|| {
+                missing.iter().find_map(|&r| match ops.replace(r) {
+                    Ok(()) => {
+                        k.routes.insert(r);
+                        None
+                    }
+                    Err(e) => Some(e),
+                })
+            });
+        match refused {
+            None => {
+                crate::netcfg::forget_logged(&off);
+                return;
+            }
+            Some(why) => Some(why),
+        }
     };
-    if crate::netcfg::note_once(&format!("{off}{why}")) {
-        eprintln!("yipd: {off}{why} (both /1 halves or neither)");
+    if let Some(why) = why {
+        if crate::netcfg::note_once(&format!("{off}{why}")) {
+            eprintln!("yipd: {off}{why} (both /1 halves or neither)");
+        }
     }
-    // One half alone would split the traffic: take out any half in.
+    // A half alone would split the family's traffic: take it out too.
     for r in halves {
-        if k.routes.contains(&r) && ops.delete(r).is_ok() {
-            k.routes.remove(&r);
+        if !k.routes.contains(&r) {
+            continue;
+        }
+        match ops.delete(r) {
+            Ok(()) => {
+                k.routes.remove(&r);
+            }
+            Err(e) => {
+                if crate::netcfg::note_once(&format!("ctrl exit half {r:?} removal: {e}")) {
+                    eprintln!(
+                        "yipd: ctrl exit half {r:?} left alone could not be removed (retried): {e}"
+                    );
+                }
+            }
         }
     }
 }
@@ -1049,7 +1113,7 @@ mod tests {
         let exact = log.with_file_name("exact");
         assert_eq!(ip.pin(x, &p, None), Ok(Pinned::Added));
         // Still the pin yipd added: replaced with the current path.
-        std::fs::write(&exact, "198.51.100.7 via 192.0.2.1 dev eth0\n").unwrap();
+        std::fs::write(&exact, "198.51.100.7 via 192.0.2.1 dev eth0 proto 149\n").unwrap();
         assert_eq!(ip.pin(x, &p, Some(&p)), Ok(Pinned::Added));
         // Gone (a link went down): added again.
         std::fs::write(&exact, "").unwrap();
@@ -1094,11 +1158,23 @@ mod tests {
         let (mut ip, log) = fake_ip("exists", "", "", "add", "RTNETLINK answers: File exists");
         let eth0 = path(None, "eth0");
         assert_eq!(ip.pin(x, &eth0, None), Ok(Pinned::Exists));
-        std::fs::write(log.with_file_name("exact"), "198.51.100.7 dev eth0\n").unwrap();
+        std::fs::write(
+            log.with_file_name("exact"),
+            "198.51.100.7 dev eth0 proto 149\n",
+        )
+        .unwrap();
         let err = ip.pin(x, &eth0, Some(&eth0)).err().unwrap_or_default();
         assert!(err.is_empty(), "replace does not contain 'add': {err}");
+        // A pin of ours another path took over, still tagged: ours, moved;
+        // untagged on our very path: the operator's.
+        let eth1 = path(Some("192.0.2.9"), "eth1");
+        let tagged = "198.51.100.7 via 192.0.2.9 dev eth1 proto 149\n";
+        std::fs::write(log.with_file_name("exact"), tagged).unwrap();
+        assert_eq!(ip.pin(x, &eth0, Some(&eth1)), Ok(Pinned::Added));
+        std::fs::write(log.with_file_name("exact"), "198.51.100.7 dev eth0\n").unwrap();
+        assert_eq!(ip.pin(x, &eth0, Some(&eth0)), Ok(Pinned::Exists));
         // An add that finds yipd's own pin there (tagged `proto 149`, left
-        // by a yipd that did not stop cleanly) takes it back; an untagged
+        // by an earlier yipd) takes it back; an untagged
         // one with the same path is the operator's.
         std::fs::write(log.with_file_name("exact"), "198.51.100.7 dev eth0\n").unwrap();
         assert_eq!(ip.pin(x, &eth0, None), Ok(Pinned::Exists));
@@ -1128,7 +1204,11 @@ mod tests {
             "RTNETLINK answers: File exists",
         );
         let eth0 = path(None, "eth0");
-        std::fs::write(log.with_file_name("exact"), "198.51.100.7 dev eth0\n").unwrap();
+        std::fs::write(
+            log.with_file_name("exact"),
+            "198.51.100.7 dev eth0 proto 149\n",
+        )
+        .unwrap();
         assert!(
             ip.pin(x, &eth0, Some(&eth0)).is_err(),
             "only an add may find one there"
@@ -1176,6 +1256,8 @@ mod tests {
         refuse: BTreeSet<Route>,
         /// Routes whose removal fails.
         fail_delete: BTreeSet<Route>,
+        /// Routes the lookup no longer finds the tunnel's alone.
+        taken: BTreeSet<Route>,
         /// Pins that fail, and ones that find a route already there.
         fail_pin: BTreeSet<IpAddr>,
         exists: BTreeSet<IpAddr>,
@@ -1191,6 +1273,9 @@ mod tests {
                 return Err("boom".into());
             }
             Ok(())
+        }
+        fn is_ours(&mut self, r: Route) -> Result<bool, String> {
+            Ok(!self.taken.contains(&r))
         }
         fn check(&mut self, r: Route) -> Result<(), String> {
             if self.refuse.contains(&r) {
@@ -1368,6 +1453,17 @@ mod tests {
         assert!(k.pins.is_empty() && k.routes.is_empty());
     }
 
+    /// The log without the pin re-application every refresh repeats.
+    fn routes_only(log: &Log) -> Vec<String> {
+        log.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| !l.contains("pin "))
+            .cloned()
+            .collect()
+    }
+
     /// An operator's route for one exit half keeps both out: one half alone
     /// would send half the traffic outside the tunnel. Refused after the
     /// pair went in, the half still in comes out. The other family is not
@@ -1406,14 +1502,78 @@ mod tests {
                 .collect()
         );
 
-        // A half the tunnel held is lost to an operator's route: the other
-        // half comes out too.
-        k.routes.remove(&h1);
+        // An operator replaces a half the tunnel held (yipd still records
+        // both): the lookup says so, and the other half comes out too.
+        ops.taken = set(&[h1]);
         ops.refuse = set(&[h1]);
         log.0.lock().unwrap().clear();
         apply(&mut ops, &mut k, &want);
         assert_eq!(k.routes, set(&v6));
-        assert!(log.0.lock().unwrap().contains(&format!("del {h2:?}")));
+        assert_eq!(routes_only(&log), vec![format!("del {h2:?}")], "never h1");
+
+        // An operator deletes a half instead: it is put back.
+        ops.taken.clear();
+        ops.refuse.clear();
+        apply(&mut ops, &mut k, &want);
+        ops.taken = set(&[h2]);
+        log.0.lock().unwrap().clear();
+        apply(&mut ops, &mut k, &want);
+        assert_eq!(routes_only(&log), vec![format!("add {h2:?}")]);
+        assert!(k.routes.contains(&h1) && k.routes.contains(&h2));
+    }
+
+    /// One half goes in, its sibling's install fails and the lone half's
+    /// removal fails too: it stays recorded and goes the next time, and
+    /// the pair goes in once both can.
+    #[test]
+    fn a_partial_pair_whose_removal_fails_is_retried() {
+        let [h1, h2] = halves4();
+        let mut ops = Fake {
+            fail_add: Some(h2),
+            fail_delete: set(&[h1]),
+            ..Default::default()
+        };
+        let mut k = Kernel::default();
+        apply(&mut ops, &mut k, &set(&[h1, h2]));
+        assert_eq!(k.routes, set(&[h1]), "lone half kept for a retry");
+        ops.fail_delete.clear();
+        apply(&mut ops, &mut k, &set(&[h1, h2]));
+        assert!(k.routes.is_empty(), "the lone half came out");
+        ops.fail_add = None;
+        apply(&mut ops, &mut k, &set(&[h1, h2]));
+        assert_eq!(k.routes, set(&[h1, h2]));
+    }
+
+    /// While a family's pin fails, a lone half of it (its sibling lost)
+    /// comes out rather than wait.
+    #[test]
+    fn a_lone_half_comes_out_while_the_pins_fail() {
+        let x: IpAddr = "198.51.100.7".parse().unwrap();
+        let [h1, h2] = halves4();
+        let mut ops = Fake::default();
+        let mut k = Kernel::default();
+        let want = set(&[h1, h2, Route::Bypass(x)]);
+        apply(&mut ops, &mut k, &want);
+        assert_eq!(k.routes, set(&[h1, h2]));
+        ops.taken = set(&[h2]);
+        ops.fail_pin = [x].into_iter().collect();
+        apply(&mut ops, &mut k, &want);
+        assert!(k.routes.is_empty());
+    }
+
+    /// A `/1` asked for as such is pinned around like a `/0`'s halves.
+    #[test]
+    fn an_explicit_half_gets_underlay_pins() {
+        let x: IpAddr = "198.51.100.7".parse().unwrap();
+        let half = Route::V4(Ipv4Addr::UNSPECIFIED, 1);
+        let out = for_kernel(&set(&[half]), [x]);
+        assert_eq!(out, set(&[half, Route::Bypass(x)]));
+        let v6 = Route::V6(Ipv6Addr::UNSPECIFIED, 1);
+        let y: IpAddr = "2001:db8::7".parse().unwrap();
+        assert_eq!(
+            for_kernel(&set(&[v6]), [x, y]),
+            set(&[v6, Route::Bypass(y)])
+        );
     }
 
     /// A removal that fails stays recorded and is retried; the family's
