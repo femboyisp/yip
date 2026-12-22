@@ -833,12 +833,16 @@ fn command_name(cmd: &ControlCmd) -> String {
 
 /// Whether `cmd` names a file, which the daemon would open with its own
 /// rights: only root and the daemon's own user may do that.
+/// On Windows a `:` makes one too (`C:curl.exe` is relative to drive C's
+/// current directory); elsewhere it can be part of a process name.
 fn names_a_file(cmd: &ControlCmd) -> bool {
     match cmd {
         ControlCmd::Reload { path } => path.is_some(),
         ControlCmd::SetSplitTunnelConfig {
             apps: Some(apps), ..
-        } => apps.iter().any(|a| a.contains('/') || a.contains('\\')),
+        } => apps
+            .iter()
+            .any(|a| a.contains('/') || a.contains('\\') || (cfg!(windows) && a.contains(':'))),
         _ => false,
     }
 }
@@ -1888,11 +1892,10 @@ pub fn client_query(socket_path: &Path, cmd: ControlCmd) -> Result<ControlRespon
     };
     #[cfg(unix)]
     let stream = UnixStream::connect(socket_path).map_err(connect_err)?;
-    // A pipe opened as a file, checked to be yipd's (owned by LocalSystem
-    // or Administrators) and at identification level; it has no timeouts.
+    // The pipe, checked to be yipd's (see yip_windows::trust) and opened
+    // at identification level.
     #[cfg(windows)]
     let stream = yip_windows::pipe::connect(&socket_path.to_string_lossy()).map_err(connect_err)?;
-    #[cfg(unix)]
     {
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(3)))
@@ -4537,6 +4540,9 @@ mod tests {
         assert!(!names_a_file(&ControlCmd::Reload { path: None }));
         assert!(names_a_file(&split(&["firefox", "/usr/bin/curl"])));
         assert!(names_a_file(&split(&["C:\\curl.exe"])));
+        // A `:` names a file only on Windows (`C:curl.exe`); here it is
+        // part of a process name.
+        assert!(!names_a_file(&split(&["gmain:1"])));
         assert!(!names_a_file(&split(&["firefox"])));
         assert!(!names_a_file(&ControlCmd::Status));
         assert_eq!(

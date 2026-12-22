@@ -23,7 +23,9 @@ use windows_sys::Win32::Security::{
     LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY,
     TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY, TOKEN_USER,
 };
-use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+};
 use windows_sys::Win32::System::Pipes::{
     CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
 };
@@ -326,4 +328,55 @@ pub fn squat_pipe(name: &str) -> io::Result<OwnedHandle> {
     }
     // SAFETY: a fresh handle nobody else owns.
     Ok(unsafe { OwnedHandle::from_raw_handle(h) })
+}
+
+/// Another instance of the existing pipe `name` (`max_instances` must be
+/// what its server gave): what a rogue server would add to intercept the
+/// next clients. Needs `FILE_CREATE_PIPE_INSTANCE` on the pipe.
+pub fn add_pipe_instance(name: &str, max_instances: u32) -> io::Result<OwnedHandle> {
+    let name = wide(name);
+    // SAFETY: NUL-terminated name; a new instance takes the pipe's security.
+    let h = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE,
+            max_instances,
+            4096,
+            4096,
+            0,
+            std::ptr::null(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a fresh handle nobody else owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(h) })
+}
+
+/// The pipe `name` opened with `access` and no `SECURITY_SQOS_PRESENT`:
+/// dynamic tracking at impersonation level, as .NET's
+/// `NamedPipeClientStream` opens it.
+pub fn open_without_qos(name: &str, access: u32) -> io::Result<std::fs::File> {
+    let name = wide(name);
+    // SAFETY: NUL-terminated name; no security attributes or template.
+    let h = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            access,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a fresh handle nobody else owns.
+    Ok(std::fs::File::from(unsafe {
+        OwnedHandle::from_raw_handle(h)
+    }))
 }

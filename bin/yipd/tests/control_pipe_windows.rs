@@ -8,14 +8,15 @@
 //! fresh local group used as the control group.
 #![cfg(windows)]
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 use yip_windows_testutil::{
-    token_without_administrators, with_token, TempLocalGroup, TempLocalUser,
+    add_pipe_instance, open_without_qos, token_without_administrators, with_token, TempLocalGroup,
+    TempLocalUser,
 };
 use yipd::config::ControlRolesSpec;
 use yipd::control::{ControlHandle, SocketAccess};
@@ -91,14 +92,25 @@ impl Drop for Server {
 
 /// A client: the pipe opened as `client_query` opens it.
 struct Client {
-    writer: std::fs::File,
-    reader: BufReader<std::fs::File>,
+    writer: Box<dyn Write + Send>,
+    reader: BufReader<Box<dyn Read + Send>>,
 }
 
 impl Client {
     /// As `yipctl` opens it, server trust check included.
     fn open(name: &str) -> std::io::Result<Self> {
-        Self::from_file(yip_windows::pipe::connect(name)?)
+        let stream = yip_windows::pipe::connect(name)?;
+        Ok(Self {
+            writer: Box::new(stream.try_clone()?),
+            reader: BufReader::new(Box::new(stream)),
+        })
+    }
+
+    /// Opened as .NET's `NamedPipeClientStream` opens it: no
+    /// `SECURITY_SQOS_PRESENT`, so the server can identify it only once
+    /// it has read something.
+    fn open_dynamic(name: &str) -> std::io::Result<Self> {
+        Self::from_file(open_without_qos(name, yip_windows::sddl::CLIENT_RIGHTS)?)
     }
 
     /// The same rights and identification level, without the client's
@@ -117,8 +129,8 @@ impl Client {
 
     fn from_file(file: std::fs::File) -> std::io::Result<Self> {
         Ok(Self {
-            writer: file.try_clone()?,
-            reader: BufReader::new(file),
+            writer: Box::new(file.try_clone()?),
+            reader: BufReader::new(Box::new(file)),
         })
     }
 
@@ -356,4 +368,64 @@ fn a_member_does_not_take_an_admins_pipe_on_the_owner_alone() {
         .expect("refused by the client");
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
     assert!(err.to_string().contains("cannot be read"), "{err}");
+}
+
+#[test]
+fn a_client_without_sqos_is_identified_after_its_first_request() {
+    let server = Server::start();
+    let mut client = Client::open_dynamic(&server.name).unwrap();
+    let hello = client.hello();
+    assert_eq!(hello["ok"], true, "{hello}");
+    assert_eq!(hello["protocol_version"], 1, "{hello}");
+    // The request read ahead to identify it was answered; the next one is
+    // read from the pipe as usual.
+    assert_reaches_event_loop(&client.ask(r#"{"cmd":"status"}"#));
+}
+
+#[test]
+fn a_silent_client_does_not_hold_up_the_next() {
+    let server = Server::start();
+    let _silent = Client::open_dynamic(&server.name).unwrap();
+    let started = std::time::Instant::now();
+    let mut client = Client::open(&server.name).unwrap();
+    assert_eq!(client.hello()["ok"], true);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn clients_waiting_to_be_identified_are_capped() {
+    let server = Server::start();
+    // Four that send nothing hold every place for the unidentified...
+    let _silent: Vec<_> = (0..4)
+        .map(|_| Client::open_dynamic(&server.name).unwrap())
+        .collect();
+    // ...so a fifth is turned away, while identified clients still get in.
+    let mut fifth = Client::open_dynamic(&server.name).unwrap();
+    let busy = fifth.hello();
+    assert_eq!(code(&busy), "busy", "{busy}");
+    assert_eq!(Client::open(&server.name).unwrap().hello()["ok"], true);
+}
+
+#[test]
+#[ignore = "creates local accounts; run on CI with --ignored"]
+fn a_member_cannot_add_an_instance_to_the_live_pipe() {
+    let group = TempLocalGroup::create().unwrap();
+    let user = TempLocalUser::create().unwrap();
+    group.add(&user).unwrap();
+    let server = Server::with_group(Some(group.name()));
+    let max = u32::try_from(yipd::control::MAX_CONCURRENT_CLIENTS + 2).unwrap();
+    // An administrator may (so the parameters are right)...
+    drop(add_pipe_instance(&server.name, max).unwrap());
+    // ...a member may not: its rights lack FILE_CREATE_PIPE_INSTANCE.
+    let token = user.logon_interactive().unwrap();
+    let err = with_token(&token, || add_pipe_instance(&server.name, max))
+        .expect_err("a member cannot add an instance");
+    assert_eq!(err.raw_os_error(), Some(5), "ERROR_ACCESS_DENIED: {err}");
+    // And the member still reaches the real server.
+    let mut client = with_token(&token, || Client::open_raw(&server.name)).unwrap();
+    check_non_admin(&mut client);
 }

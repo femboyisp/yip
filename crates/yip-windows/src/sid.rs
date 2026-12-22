@@ -329,21 +329,12 @@ fn computer_name() -> io::Result<String> {
     Ok(String::from_utf16_lossy(&buf[..len]))
 }
 
-/// The SID of the local group `name` (`S-1-...`) of this machine, or
-/// `None` if there is no account by that name here.
-///
-/// Only a group of this machine will do (see [`crate::group`]): the name
-/// is looked up as `COMPUTER\name` (or `BUILTIN\name` if given so), and
-/// a domain group, a well-known group, a user or an answer from another
-/// domain is an error.
-pub fn lookup_group_sid(name: &str) -> io::Result<Option<String>> {
-    use crate::group::{check_local_group, qualified_name};
+/// `name` looked up on this machine: its SID (`S-1-...`) and kind, or
+/// `None` if there is no account by that name.
+fn lookup_account(name: &str) -> io::Result<Option<(String, i32)>> {
     use windows_sys::Win32::Foundation::ERROR_NONE_MAPPED;
     use windows_sys::Win32::Security::{LookupAccountNameW, SID_NAME_USE};
-    let refuse = |e: String| io::Error::new(io::ErrorKind::PermissionDenied, e);
-    let computer = computer_name()?;
-    let qualified = qualified_name(name, &computer).map_err(refuse)?;
-    let wname: Vec<u16> = qualified.encode_utf16().chain(std::iter::once(0)).collect();
+    let wname: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     let mut sid = [0u32; MAX_SID / 4];
     let mut sid_len = u32::try_from(MAX_SID).expect("68 fits u32");
     let mut domain = [0u16; 256];
@@ -369,12 +360,43 @@ pub fn lookup_group_sid(name: &str) -> io::Result<Option<String>> {
         }
         return Err(e);
     }
-    // On success `domain_len` is the length written, without the NUL.
-    let domain_len = usize::try_from(domain_len).map_or(domain.len(), |l| l.min(domain.len()));
-    let domain = String::from_utf16_lossy(&domain[..domain_len]);
-    check_local_group(name, kind, &domain, &computer).map_err(refuse)?;
     // SAFETY: LookupAccountNameW wrote a valid SID into `sid`.
-    unsafe { sid_string(sid.as_mut_ptr().cast()) }.map(Some)
+    let sid = unsafe { sid_string(sid.as_mut_ptr().cast()) }?;
+    Ok(Some((sid, kind)))
+}
+
+/// The SID of this machine's own account domain (`S-1-5-21-...`), the
+/// domain its local users and groups are in: what its computer name
+/// resolves to.
+fn machine_domain_sid(computer: &str) -> io::Result<String> {
+    use crate::group::SID_TYPE_DOMAIN;
+    match lookup_account(computer)? {
+        Some((sid, SID_TYPE_DOMAIN)) => Ok(sid),
+        other => Err(io::Error::other(format!(
+            "this computer's name `{computer}` does not resolve to its account domain ({other:?})"
+        ))),
+    }
+}
+
+/// The SID of the local group `name` (`S-1-...`) of this machine, or
+/// `None` if there is no account by that name here.
+///
+/// Only a dedicated local group will do (see [`crate::group`]): the name
+/// is looked up as `COMPUTER\name`, and the answer must be an alias whose
+/// SID is in this machine's account domain. A domain group, a well-known
+/// or built-in group, a user, or a name in another domain is refused with
+/// `PermissionDenied`.
+pub fn lookup_group_sid(name: &str) -> io::Result<Option<String>> {
+    use crate::group::{check_local_group, qualified_name};
+    let refuse = |e: String| io::Error::new(io::ErrorKind::PermissionDenied, e);
+    let computer = computer_name()?;
+    let qualified = qualified_name(name, &computer).map_err(refuse)?;
+    let Some((sid, kind)) = lookup_account(&qualified)? else {
+        return Ok(None);
+    };
+    let machine = machine_domain_sid(&computer)?;
+    check_local_group(name, kind, &sid, &machine).map_err(refuse)?;
+    Ok(Some(sid))
 }
 
 #[cfg(test)]
@@ -382,16 +404,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_builtin_local_group_resolves() {
-        assert_eq!(
-            lookup_group_sid(r"BUILTIN\Users").unwrap().as_deref(),
-            Some("S-1-5-32-545")
-        );
+    fn this_machines_account_domain_resolves() {
+        let sid = machine_domain_sid(&computer_name().unwrap()).unwrap();
+        assert!(sid.starts_with("S-1-5-21-"), "{sid}");
     }
 
     #[test]
-    fn well_known_and_foreign_domain_groups_are_refused() {
+    fn builtin_well_known_and_foreign_domain_groups_are_refused() {
         for name in [
+            r"BUILTIN\Users",
+            "Users",
             r"NT AUTHORITY\INTERACTIVE",
             "Everyone",
             r"CORP\yip",

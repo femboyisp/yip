@@ -12,18 +12,19 @@
 //! and role checks happen before that, on the connection's own thread.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use yip_windows::pipe::{ClientIdentity, PipeListener, PipeStream};
+use yip_windows::pipe::{needs_read_to_identify, ClientIdentity, PipeListener, PipeStream};
 
 use super::pipe_roles::{slot_key, PipePeer, PipeRoles};
 use super::{
     busy_response, command_name, handle_client, no_role_response, send_response, ClientSlot,
-    ControlHandle, ControlRequest, ControlResponse, ControlStream, ErrorCode, MetricsSlot,
-    SocketAccess, CLIENT_TIMEOUT,
+    ControlHandle, ControlRequest, ControlResponse, ControlStream, ErrorCode, Grant, MetricsSlot,
+    SocketAccess, CLIENT_TIMEOUT, MAX_REQUEST_LINE_BYTES,
 };
 use crate::config::ControlRolesSpec;
 
@@ -147,10 +148,14 @@ impl ControlHandle {
                     format!("cannot create control pipe {name} (is another yipd running?): {e}"),
                 )
             })?;
-        let (mut resolved, warnings) = PipeRoles::resolve_reporting(roles, access);
-        if group_sid.is_none() {
-            resolved.group = None;
-        }
+        // With no such group nobody holds a role through it: resolve (here
+        // and in `changes_roles`) as if none were configured, so neither
+        // its warnings nor a reload see a group that is not there.
+        let access = SocketAccess {
+            group: group_sid.as_ref().and(access.group.clone()),
+            mode: access.mode,
+        };
+        let (resolved, warnings) = PipeRoles::resolve_reporting(roles, &access);
         for warning in warnings {
             eprintln!("yipd: control: {warning}");
         }
@@ -168,7 +173,7 @@ impl ControlHandle {
             socket_path: path,
             metrics,
             roles,
-            access: access.clone(),
+            access,
         })
     }
 
@@ -203,6 +208,29 @@ pub(super) fn no_dataplane(cmd: &super::ControlCmd) -> ControlResponse {
 const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(50);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
+/// The most connections at once that are waiting to be identified (see
+/// [`yip_windows::pipe::PipeStream::read_then_identify`]): each holds a
+/// pipe instance and a thread for up to [`CLIENT_TIMEOUT`] before it has
+/// any role or [`ClientSlot`], so they get a small cap of their own.
+const MAX_UNIDENTIFIED: usize = 4;
+
+/// Counts a connection waiting to be identified while it lives.
+struct Unidentified(Arc<AtomicUsize>);
+
+impl Unidentified {
+    fn take(count: &Arc<AtomicUsize>) -> Option<Self> {
+        let this = Self(count.clone());
+        // Over the cap: dropping `this` gives the place back.
+        (count.fetch_add(1, Ordering::AcqRel) < MAX_UNIDENTIFIED).then_some(this)
+    }
+}
+
+impl Drop for Unidentified {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn run_pipe_listener(
     mut listener: PipeListener,
     req_tx: Sender<ControlRequest>,
@@ -210,6 +238,7 @@ fn run_pipe_listener(
     metrics: MetricsSlot,
 ) {
     let mut backoff = ACCEPT_BACKOFF_MIN;
+    let unidentified = Arc::new(AtomicUsize::new(0));
     loop {
         // A failure here is the OS short of something (a handle, memory):
         // wait and go on, as giving up would leave the daemon unreachable.
@@ -226,41 +255,106 @@ fn run_pipe_listener(
             }
         };
         let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
-        let identity = stream.client_identity();
-        let grant = identity
-            .as_ref()
-            .ok()
-            .and_then(|id| roles.grant(PipePeer::from(id)));
-        let Some(grant) = grant else {
-            match &identity {
-                Ok(id) => eprintln!(
-                    "yipd: control: refused pid {} ({}): no control role",
-                    id.pid, id.user_sid
-                ),
-                Err(e) => {
-                    eprintln!("yipd: control: refused a client whose token cannot be read: {e}")
+        match stream.client_identity() {
+            // A client without SECURITY_SQOS_PRESENT (.NET's
+            // NamedPipeClientStream, say) is identified only once it has
+            // sent something: wait for that on a thread of its own, so a
+            // silent client does not hold up the next accept.
+            Err(e) if needs_read_to_identify(&e) => {
+                let Some(waiting) = Unidentified::take(&unidentified) else {
+                    eprintln!(
+                        "yipd: control: refused a client: {MAX_UNIDENTIFIED} others are still to send their first request"
+                    );
+                    let mut writer = stream;
+                    let _ = send_response(&mut writer, &busy_response());
+                    continue;
+                };
+                let roles = roles.clone();
+                let tx = req_tx.clone();
+                let metrics = metrics.clone();
+                let spawned = thread::Builder::new()
+                    .name("yipd-control-identify".into())
+                    .spawn(move || {
+                        let mut stream = stream;
+                        let identity =
+                            stream.read_then_identify(CLIENT_TIMEOUT, MAX_REQUEST_LINE_BYTES);
+                        drop(waiting);
+                        if let Some((stream, grant, slot)) = admit(stream, &identity, &roles) {
+                            let _slot = slot;
+                            handle_client(stream, tx, grant, metrics);
+                        }
+                    });
+                if let Err(e) = spawned {
+                    eprintln!("yipd: control: cannot start a client thread: {e}");
                 }
             }
-            let mut writer = stream;
-            let _ = send_response(&mut writer, &no_role_response());
-            continue;
-        };
-        let key = identity.as_ref().map_or(0, |id| slot_key(&id.user_sid));
-        let Some(slot) = ClientSlot::take(key, grant) else {
-            let mut writer = stream;
-            let _ = send_response(&mut writer, &busy_response());
-            continue;
-        };
-        let tx = req_tx.clone();
-        let metrics = metrics.clone();
-        let spawned = thread::Builder::new()
-            .name("yipd-control-client".into())
-            .spawn(move || {
-                let _slot = slot;
-                handle_client(stream, tx, grant, metrics);
-            });
-        if let Err(e) = spawned {
-            eprintln!("yipd: control: cannot start a client thread: {e}");
+            identity => {
+                let Some((stream, grant, slot)) = admit(stream, &identity, &roles) else {
+                    continue;
+                };
+                let tx = req_tx.clone();
+                let metrics = metrics.clone();
+                let spawned = thread::Builder::new()
+                    .name("yipd-control-client".into())
+                    .spawn(move || {
+                        let _slot = slot;
+                        handle_client(stream, tx, grant, metrics);
+                    });
+                if let Err(e) = spawned {
+                    eprintln!("yipd: control: cannot start a client thread: {e}");
+                }
+            }
         }
+    }
+}
+
+/// The role and client slot for the client `identity` says this is, or
+/// `None` once it has been told why not.
+fn admit(
+    stream: PipeStream,
+    identity: &std::io::Result<ClientIdentity>,
+    roles: &PipeRoles,
+) -> Option<(PipeStream, Grant, ClientSlot)> {
+    let grant = identity
+        .as_ref()
+        .ok()
+        .and_then(|id| roles.grant(PipePeer::from(id)));
+    let Some(grant) = grant else {
+        match identity {
+            Ok(id) => eprintln!(
+                "yipd: control: refused pid {} ({}): no control role",
+                id.pid, id.user_sid
+            ),
+            Err(e) => eprintln!("yipd: control: refused a client who cannot be identified: {e}"),
+        }
+        let mut writer = stream;
+        let _ = send_response(&mut writer, &no_role_response());
+        return None;
+    };
+    let key = identity.as_ref().map_or(0, |id| slot_key(&id.user_sid));
+    let Some(slot) = ClientSlot::take(key, grant) else {
+        let mut writer = stream;
+        let _ = send_response(&mut writer, &busy_response());
+        return None;
+    };
+    Some((stream, grant, slot))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{names_a_file, ControlCmd};
+
+    #[test]
+    fn drive_relative_app_paths_name_files() {
+        let split = |app: &str| ControlCmd::SetSplitTunnelConfig {
+            enabled: None,
+            mode: None,
+            cidrs: None,
+            domains: None,
+            apps: Some(vec![app.to_string()]),
+        };
+        assert!(names_a_file(&split("C:curl.exe")));
+        assert!(names_a_file(&split(r"C:\curl.exe")));
+        assert!(!names_a_file(&split("curl.exe")));
     }
 }

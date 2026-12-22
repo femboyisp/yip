@@ -11,7 +11,12 @@
 //!   connected one is handed out; [`connect`] retries on `ERROR_PIPE_BUSY`
 //!   for the moment in between.
 //! - [`PipeStream::client_identity`] reads who connected from the client's
-//!   token (by impersonating it just long enough to open it).
+//!   token (by impersonating it just long enough to open it). A client
+//!   that opened the pipe without `SECURITY_SQOS_PRESENT` (dynamic
+//!   tracking, as .NET's `NamedPipeClientStream` does) can only be
+//!   impersonated once something has been read from it:
+//!   [`PipeStream::read_then_identify`] reads once, keeps the bytes for
+//!   the next reads, then identifies.
 //!
 //! Handles are overlapped, so reads and writes can time out (a pending
 //! operation is cancelled and its result collected before returning, so no
@@ -20,13 +25,13 @@
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
-    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0,
+    LocalFree, ERROR_BROKEN_PIPE, ERROR_CANNOT_IMPERSONATE, ERROR_IO_PENDING, ERROR_NO_DATA,
+    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
+    HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -244,7 +249,14 @@ impl PipeListener {
                 Outcome::Failed(e) if e.raw_os_error() == i32::try_from(ERROR_NO_DATA).ok() => {
                     false
                 }
-                Outcome::Failed(e) => return Err(e),
+                // Anything else: this instance may be stuck in that state,
+                // so it is replaced before the error is returned, and the
+                // next call waits on a fresh one.
+                Outcome::Failed(e) => {
+                    let spare = create_instance(&self.name, &self.sd, false, self.max_instances)?;
+                    drop(std::mem::replace(&mut self.next, spare));
+                    return Err(e);
+                }
                 Outcome::TimedOut => false,
             };
             let spare = create_instance(&self.name, &self.sd, false, self.max_instances)?;
@@ -322,16 +334,27 @@ impl Drop for Impersonation {
     }
 }
 
-/// A connected control client. Clones share the pipe; each has its own
-/// events and timeouts.
+/// A connected control client. Clones share the pipe (and the bytes
+/// [`PipeStream::read_then_identify`] read ahead); each has its own events
+/// and timeouts.
 pub struct PipeStream {
     handle: Arc<OwnedHandle>,
     group: Option<Arc<crate::sid::Sid>>,
+    /// Bytes already read from the pipe, handed out before any new read.
+    ahead: Arc<Mutex<Vec<u8>>>,
     read_event: OwnedHandle,
     write_event: OwnedHandle,
     /// Milliseconds, 0 for none.
     read_timeout: AtomicU64,
     write_timeout: AtomicU64,
+}
+
+impl std::fmt::Debug for PipeStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PipeStream")
+            .field("handle", &self.handle.as_raw_handle())
+            .finish_non_exhaustive()
+    }
 }
 
 fn to_ms(t: Option<Duration>) -> u64 {
@@ -349,6 +372,7 @@ impl PipeStream {
         Ok(Self {
             handle: Arc::new(handle),
             group,
+            ahead: Arc::default(),
             read_event: new_event()?,
             write_event: new_event()?,
             read_timeout: AtomicU64::new(0),
@@ -361,6 +385,7 @@ impl PipeStream {
         Ok(Self {
             handle: self.handle.clone(),
             group: self.group.clone(),
+            ahead: self.ahead.clone(),
             read_event: new_event()?,
             write_event: new_event()?,
             read_timeout: AtomicU64::new(self.read_timeout.load(Ordering::Relaxed)),
@@ -417,6 +442,38 @@ impl PipeStream {
         })
     }
 
+    /// [`client_identity`](Self::client_identity) for a client that can
+    /// only be impersonated once data has been read (see
+    /// [`needs_read_to_identify`]): one read of up to `max` bytes, waiting
+    /// at most `timeout`, then the identity. The bytes read are kept and
+    /// returned by the next reads, on this stream or a clone. A client
+    /// that sends nothing in time, or closes, gets an error.
+    pub fn read_then_identify(
+        &mut self,
+        timeout: Duration,
+        max: usize,
+    ) -> io::Result<ClientIdentity> {
+        let mut buf = vec![0u8; max.max(1)];
+        let before = self
+            .read_timeout
+            .swap(to_ms(Some(timeout)), Ordering::Relaxed);
+        let read = io::Read::read(self, &mut buf);
+        self.read_timeout.store(before, Ordering::Relaxed);
+        let n = read?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the client closed before sending anything",
+            ));
+        }
+        buf.truncate(n);
+        self.ahead
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(&buf);
+        self.client_identity()
+    }
+
     fn result(outcome: Outcome) -> io::Result<usize> {
         match outcome {
             Outcome::Done(n) => Ok(usize::try_from(n).unwrap_or(usize::MAX)),
@@ -424,6 +481,21 @@ impl PipeStream {
             Outcome::Failed(e) => Err(e),
         }
     }
+}
+
+/// Whether [`PipeStream::client_identity`] failed only because nothing has
+/// been read from the client yet (`ERROR_CANNOT_IMPERSONATE`): see
+/// [`PipeStream::read_then_identify`].
+pub fn needs_read_to_identify(e: &io::Error) -> bool {
+    e.raw_os_error() == i32::try_from(ERROR_CANNOT_IMPERSONATE).ok()
+}
+
+/// Moves what fits of `ahead` to the front of `buf`; how many bytes.
+fn take_ahead(ahead: &mut Vec<u8>, buf: &mut [u8]) -> usize {
+    let n = ahead.len().min(buf.len());
+    buf[..n].copy_from_slice(&ahead[..n]);
+    ahead.drain(..n);
+    n
 }
 
 fn is_disconnect(e: &io::Error) -> bool {
@@ -439,6 +511,12 @@ fn is_disconnect(e: &io::Error) -> bool {
 
 impl io::Read for PipeStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        {
+            let mut ahead = self.ahead.lock().unwrap_or_else(PoisonError::into_inner);
+            if !ahead.is_empty() {
+                return Ok(take_ahead(&mut ahead, buf));
+            }
+        }
         let h = self.handle.as_raw_handle();
         let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
         let ptr = buf.as_mut_ptr();
@@ -487,15 +565,16 @@ pub const CLIENT_SECURITY_QOS: u32 =
 /// - at identification level ([`CLIENT_SECURITY_QOS`]), so even a rogue
 ///   server cannot act as the user;
 /// - retrying for up to two seconds while every instance is busy;
+/// - overlapped, so the returned stream's reads and writes can time out;
 /// - only if [`DaemonTrust`] (yip-client's rules: the pipe's owner, then
 ///   the serving process's user) accepts the server; a pipe another user
 ///   made under the name while `yipd` was down is refused.
-pub fn connect(name: &str) -> io::Result<std::fs::File> {
+pub fn connect(name: &str) -> io::Result<PipeStream> {
     connect_trusting(name, &DaemonTrust::default())
 }
 
 /// [`connect`] with explicit trust.
-pub fn connect_trusting(name: &str, trust: &DaemonTrust) -> io::Result<std::fs::File> {
+pub fn connect_trusting(name: &str, trust: &DaemonTrust) -> io::Result<PipeStream> {
     use std::os::windows::fs::OpenOptionsExt;
     let mut tries = 0;
     let file = loop {
@@ -505,6 +584,7 @@ pub fn connect_trusting(name: &str, trust: &DaemonTrust) -> io::Result<std::fs::
         match std::fs::OpenOptions::new()
             .access_mode(crate::sddl::CLIENT_RIGHTS)
             .security_qos_flags(CLIENT_SECURITY_QOS)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
             .open(name)
         {
             Ok(f) => break f,
@@ -522,7 +602,7 @@ pub fn connect_trusting(name: &str, trust: &DaemonTrust) -> io::Result<std::fs::
             format!("{name} is not yipd's: {why}"),
         )
     })?;
-    Ok(file)
+    PipeStream::new(OwnedHandle::from(file), None)
 }
 
 /// What Windows says about the server of the pipe `handle`: the owner,
@@ -581,6 +661,18 @@ fn pipe_server(handle: HANDLE) -> PipeServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bytes_read_ahead_come_out_first_and_in_order() {
+        let mut ahead = b"hello".to_vec();
+        let mut buf = [0u8; 3];
+        assert_eq!(take_ahead(&mut ahead, &mut buf), 3);
+        assert_eq!(&buf, b"hel");
+        assert_eq!(take_ahead(&mut ahead, &mut buf), 2);
+        assert_eq!(&buf[..2], b"lo");
+        assert!(ahead.is_empty());
+        assert_eq!(take_ahead(&mut ahead, &mut buf), 0);
+    }
 
     #[test]
     fn timeouts_round_trip() {

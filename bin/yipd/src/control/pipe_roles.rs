@@ -62,7 +62,7 @@ impl PipeRoles {
         access: &SocketAccess,
     ) -> (Self, Vec<String>) {
         let group = access.group.as_deref();
-        let is_group = |p: &ControlPrincipal| matches!(p, ControlPrincipal::Group(g) if Some(g.as_str()) == group);
+        let is_group = |p: &ControlPrincipal| matches!(p, ControlPrincipal::Group(g) if group.is_some_and(|c| same_group(g, c)));
         let mut warnings = Vec::new();
         let default_read: Vec<_> = group
             .map(|g| ControlPrincipal::Group(g.to_string()))
@@ -112,6 +112,15 @@ impl PipeRoles {
         }
         self.group.map(|tier| Grant { tier, owner: false })
     }
+}
+
+/// Whether two names of the control group are the same group: Windows
+/// account names are case-insensitive, and the control group is always a
+/// local one (`yip_windows::group`), so `HOST\\yip`, `.\\yip` and `yip`
+/// all name it.
+fn same_group(a: &str, b: &str) -> bool {
+    let bare = |n: &str| n.rsplit('\\').next().unwrap_or(n).to_lowercase();
+    bare(a) == bare(b)
 }
 
 fn spec_of(spec: &ControlRolesSpec, tier: ControlTier) -> Option<&Vec<ControlPrincipal>> {
@@ -271,6 +280,21 @@ mod tests {
         let (_, none) =
             PipeRoles::resolve_reporting(&ControlRolesSpec::default(), &access(Some("yip")));
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn the_control_group_is_matched_without_case_or_machine_prefix() {
+        assert!(same_group("yip", "YIP"));
+        assert!(same_group(r"HOST\yip", "yip"));
+        assert!(same_group(r".\Yip", r"host\YIP"));
+        assert!(!same_group("yip", "yip-operators"));
+        assert!(!same_group(r"yip\x", "yip"));
+        let spec = ControlRolesSpec {
+            operate: Some(vec![ControlPrincipal::Group(r".\YIP".into())]),
+            ..Default::default()
+        };
+        let roles = PipeRoles::resolve(&spec, &access(Some("yip")));
+        assert_eq!(roles.group, Some(ControlTier::Operate));
     }
 
     #[test]
