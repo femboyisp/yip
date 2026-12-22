@@ -451,6 +451,70 @@ fn the_route_thread_starts_only_on_shard_0_with_a_device_and_a_client() {
     );
 }
 
+/// A member this node only discovered through the mesh (gossip, not its
+/// config) is not "configured locally": the controller's entry for it
+/// takes it over, with the routes its certificate grants and the
+/// controller's endpoint. A peer from the config file stays untouched.
+#[test]
+fn the_controller_takes_over_a_peer_only_discovered_through_the_mesh() {
+    let ca = SigningKey::from_bytes(&[42; 32]);
+    let mut pm = ca_pm(&ca);
+    let found = generate_keypair().public;
+    let seen: SocketAddr = "198.51.100.30:443".parse().unwrap();
+    pm.admit_member(found, vec![seen], 0);
+    let i = pm.index_of_pubkey(&found).unwrap();
+    assert!(!pm.peers[i].is_static && !pm.peers[i].configured_endpoint);
+
+    let mut p = ctrl_peer(found, Some("10.55.0.6/32"), &["192.168.9.0/24"]);
+    p.cert_hex = Some(signed_cert(
+        &ca,
+        found,
+        Some("10.55.0.6/24"),
+        &["192.168.9.0/24"],
+    ));
+    let vetted = pm.apply_netmap_delta(&delta(true, vec![p], vec![]));
+    assert_eq!(vetted.upsert_peers.len(), 1, "not dropped as local");
+    assert!(pm.is_ctrl_peer(&found));
+    assert_eq!(
+        pm.peer_routes_v4(&found),
+        vec![v4("10.55.0.6/32"), v4("192.168.9.0/24")]
+    );
+    let i = pm.index_of_pubkey(&found).unwrap();
+    assert_eq!(pm.peers[i].endpoint, Some(sa("192.0.2.10:443")));
+    assert!(pm.peers[i].configured_endpoint);
+    assert!(!pm.dial_candidates.contains_key(&found));
+
+    // A peer added at runtime with an endpoint (`yipctl add-peer`) is the
+    // operator's too, though not in the config file.
+    let ca2 = SigningKey::from_bytes(&[42; 32]);
+    let mut pm2 = ca_pm(&ca2);
+    let added = generate_keypair().public;
+    pm2.add_peer(PeerConfig {
+        public_key: added,
+        endpoint: Some(sa("198.51.100.31:443")),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    })
+    .unwrap();
+    let mut pa = ctrl_peer(added, Some("10.55.0.8/32"), &[]);
+    pa.cert_hex = Some(signed_cert(&ca2, added, Some("10.55.0.8/24"), &[]));
+    let vetted = pm2.apply_netmap_delta(&delta(true, vec![pa], vec![]));
+    assert!(vetted.upsert_peers.is_empty());
+    assert!(!pm2.is_ctrl_peer(&added));
+
+    // A peer from the config file is still the operator's.
+    let s = generate_keypair().public;
+    let mut pm = static_pm(s);
+    let vetted = pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(s, Some("10.55.0.7/32"), &[])],
+        vec![],
+    ));
+    assert!(vetted.upsert_peers.is_empty());
+    assert!(!pm.is_ctrl_peer(&s));
+}
+
 #[test]
 fn shard_0_forwards_what_it_vetted_and_workers_do_not() {
     let dir = crate::ctrl_state::test_dir("pm-poll");

@@ -282,6 +282,13 @@ impl PeerManager {
         self.route_table_v4.set_cert_routes(pubkey, routes);
     }
 
+    /// Worker shard: replace `pubkey`'s cert routes with shard 0's
+    /// ([`crate::sharding::ShardMsg::CertRoutesV4`]), unfiltered: a worker
+    /// has no directory to check them against, and shard 0 already did.
+    pub(crate) fn set_shard_cert_routes(&mut self, pubkey: [u8; 32], routes: Vec<(Ipv4Addr, u8)>) {
+        self.route_table_v4.set_cert_routes(pubkey, routes);
+    }
+
     /// Bring the installed mesh-IPv4 routes in line with the directory
     /// after its owners changed (a newer cert arrived, the owner left): a
     /// route to a peer that no longer owns its address is dropped, and the
@@ -323,6 +330,13 @@ impl PeerManager {
             updates.push((peer.pubkey, routes));
         }
         for (pk, routes) in updates {
+            // Worker shards hold no directory: they take shard 0's result.
+            if self.num_shards > 1 && self.shard_id == 0 {
+                self.shard_msgs.push(ShardMsg::CertRoutesV4 {
+                    peer_pk: pk,
+                    routes: routes.clone(),
+                });
+            }
             self.route_table_v4.set_cert_routes(pk, routes);
         }
         self.route_table_v4.v4_owner_gen = Some(generation);

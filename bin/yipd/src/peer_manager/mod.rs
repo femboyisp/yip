@@ -603,6 +603,9 @@ pub struct PeerManager {
     /// Whether to learn our public address from peers' reports
     /// (`learn_address=`, #527).
     learn_address: bool,
+    /// Whether the once-only notice that an obfuscated handshake response
+    /// went without its address report was logged.
+    obf_report_dropped_logged: bool,
     /// Each discovered member's endpoints as last taken from its directory
     /// record, in dial order: `refresh_member_endpoints` re-dials only when
     /// the record changes.
@@ -981,6 +984,7 @@ impl PeerManager {
             reflexive_swept_ms: 0,
             learn_dial_ms: None,
             learn_address: true,
+            obf_report_dropped_logged: false,
             dir_endpoints: HashMap::new(),
             relays: RelaySet::new(
                 rendezvous
@@ -1509,8 +1513,20 @@ impl PeerManager {
     /// report in their handshake responses (`learn_address=`, #527; on by
     /// default). Off: reports are not counted and no root is dialled to
     /// collect one. Peers still receive our reports of their address.
+    /// Turned off (a reload), the reports held are dropped and a learned
+    /// address already published is withdrawn: the record is re-signed
+    /// without it.
     pub fn set_learn_address(&mut self, learn: bool) {
         self.learn_address = learn;
+        if learn {
+            return;
+        }
+        self.reflexive = crate::reflexive::ReflexiveTracker::new();
+        if let Some(m) = self.membership.as_mut() {
+            if m.set_learned_endpoints(&[]).is_some() {
+                eprintln!("yipd: learn_address=false: unpublished the learned public address");
+            }
+        }
     }
 
     /// The post-quantum KEM used for peers without their own `kem`.
@@ -2608,7 +2624,7 @@ impl PeerManager {
             if pk == self.local_pub || !seen.insert(pk) {
                 continue;
             }
-            if self.index_of_pubkey(&pk).is_some() && !self.ctrl_peers.contains(&pk) {
+            if self.configured_locally(&pk) {
                 eprintln!(
                     "yipd: ctrl: ignoring {} (configured locally)",
                     &peer.public_key[..8]
@@ -2745,6 +2761,25 @@ impl PeerManager {
             match self.index_of_pubkey(&pk) {
                 Some(idx) if self.ctrl_peers.contains(&pk) => {
                     if let Some(ep) = endpoint {
+                        if self.peers[idx].endpoint != Some(ep) {
+                            self.set_endpoint(idx, Some(ep));
+                        }
+                    }
+                    if let Some(ref alias) = peer.name {
+                        self.peers[idx].alias = Some(alias.clone());
+                    }
+                    if let Some(pq_pk) = pq_public_key {
+                        self.peers[idx].pq_public_key = Some(pq_pk);
+                    }
+                }
+                // Discovered through the mesh, not configured: the
+                // controller's entry takes it over.
+                Some(idx) if !self.configured_locally(&pk) => {
+                    self.ctrl_peers.insert(pk);
+                    if let Some(ep) = endpoint {
+                        self.peers[idx].configured_endpoint = true;
+                        self.dial_candidates.remove(&pk);
+                        self.dir_endpoints.remove(&pk);
                         if self.peers[idx].endpoint != Some(ep) {
                             self.set_endpoint(idx, Some(ep));
                         }
@@ -2953,6 +2988,16 @@ impl PeerManager {
     /// Drain newly established session epochs for cross-shard broadcast.
     pub fn drain_new_epochs(&mut self) -> Vec<crate::sharding::SessionEpochMsg> {
         std::mem::take(&mut self.new_epochs)
+    }
+
+    /// Whether `pk` is a peer configured on this node (the config file,
+    /// `yipctl add-peer`), not by the controller nor only discovered through
+    /// the mesh: the controller's network map leaves it alone.
+    fn configured_locally(&self, pk: &[u8; 32]) -> bool {
+        !self.ctrl_peers.contains(pk)
+            && self
+                .index_of_pubkey(pk)
+                .is_some_and(|i| self.peers[i].is_static || self.peers[i].configured_endpoint)
     }
 
     /// Drain messages for every other shard.
@@ -3563,8 +3608,16 @@ impl PeerManager {
                 .position(|p| p.pubkey == new_peer.public_key)
             {
                 preserved_peers += 1;
-                // Now in the config file: its endpoint (if any) is configured.
+                // Now in the config file: a static peer (a later reload
+                // without it removes it), and its endpoint, if any, is
+                // configured: the directory's candidates for a peer that
+                // was discovered before no longer move it.
+                self.peers[idx].is_static = true;
                 self.peers[idx].configured_endpoint = new_peer.endpoint.is_some();
+                if new_peer.endpoint.is_some() {
+                    self.dial_candidates.remove(&new_peer.public_key);
+                    self.dir_endpoints.remove(&new_peer.public_key);
+                }
                 let mut changed = false;
                 if self.peers[idx].endpoint != new_peer.endpoint {
                     self.set_endpoint(idx, new_peer.endpoint);
@@ -5150,7 +5203,9 @@ impl PeerManager {
                         // target the probed `target` address.
                         handshaking.retries = handshaking.retries.saturating_add(1);
                         handshaking.last_sent_ms = now_ms;
-                        if !relay {
+                        // A configured endpoint is dialled as given: the
+                        // directory's candidates never replace it (#527).
+                        if !relay && !self.peers[i].configured_endpoint {
                             let pubkey = self.peers[i].pubkey;
                             if let Some(next) = self.dial_candidates.get(&pubkey).map(|c| {
                                 c[usize::try_from(handshaking.retries).unwrap_or(0) % c.len()]
@@ -5434,6 +5489,10 @@ impl PeerManager {
 /// window. A pre-1970 clock (impossible in practice) degrades to `0`, which
 /// simply fails every not-yet-valid cert closed — never panics.
 fn now_secs() -> u64 {
+    #[cfg(test)]
+    if let Some(secs) = testutil::TEST_WALL_SECS.with(std::cell::Cell::get) {
+        return secs;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

@@ -1196,3 +1196,10 @@ pub(super) fn answer_peer_lookups(
         let _ = pm.on_udp(d.dst, &rdv_bytes(&answer), now_ms);
     }
 }
+
+thread_local! {
+    /// Replaces the wall clock (`now_secs`) on this test thread: certs
+    /// expire without waiting for them.
+    pub(crate) static TEST_WALL_SECS: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}

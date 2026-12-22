@@ -270,6 +270,15 @@ impl PeerManager {
             .as_mut()
             .map(|m| m.tick_digest(now_ms, obf_on))
             .unwrap_or_default();
+        // On the digest's beat, evict records whose certs have expired: in
+        // a converged mesh no record arrives to sweep them, and an expired
+        // owner would keep its mesh IPv4.
+        if !digests.is_empty() {
+            if let Some(m) = self.membership.as_mut() {
+                m.sweep(now_secs());
+            }
+            self.reconcile_v4_owners();
+        }
         let target_bucket = self.control_bucket();
         let targets = self.gossip_targets();
         for digest in digests {
