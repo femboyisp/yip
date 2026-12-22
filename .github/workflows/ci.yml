@@ -160,6 +160,109 @@ jobs:
         env:
           MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-disable-isolation"
 
+  # yipd on Windows (#408): the control server on its named pipe, the config
+  # and the Wintun adapter. The data plane is Unix-only for now, so only
+  # these crates and tests build here. The runner is an elevated
+  # administrator: the tests make a non-admin client from a restricted token
+  # and from a temporary local user (the --include-ignored tests).
+  windows:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    name: Windows (yipd control pipe)
+    runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-ci-windows-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-ci-windows-
+      - name: Fetch wintun.dll (pinned)
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\wintun.zip"
+          Invoke-WebRequest https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51") {
+            throw "wintun.zip checksum mismatch: $hash"
+          }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\wintun"
+          # yipd loads wintun.dll only from an administrators-only directory.
+          $dir = "$env:ProgramFiles\yip-ci"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\wintun\wintun\bin\amd64\wintun.dll" $dir
+          "YIP_WINTUN_DLL=$dir\wintun.dll" >> $env:GITHUB_ENV
+          "YIP_CI_DIR=$dir" >> $env:GITHUB_ENV
+      - name: Clippy
+        run: cargo clippy -p yip-windows -p yip-windows-testutil --all-targets -- -D warnings && cargo clippy -p yipd --lib --bin yipd --test control_pipe_windows -- -D warnings
+      - name: Build yipd
+        run: cargo build -p yipd --bin yipd
+      - name: Test (SDDL, roles, pipe server, Wintun)
+        run: cargo test -p yip-windows -- --include-ignored && cargo test -p yipd --lib --bin yipd && cargo test -p yipd --test control_pipe_windows -- --include-ignored
+      - name: yipd starts, opens Wintun and answers on \\.\pipe\yipd
+        shell: pwsh
+        run: |
+          $cfg = "$env:RUNNER_TEMP\yipd.conf"
+          @"
+          device=yipci0
+          listen=0.0.0.0:4443
+          peer_endpoint=10.0.0.2:443
+          local_private=0000000000000000000000000000000000000000000000000000000000000001
+          local_public=0000000000000000000000000000000000000000000000000000000000000002
+          peer_public=0000000000000000000000000000000000000000000000000000000000000003
+          "@ -replace '(?m)^\s+', '' | Set-Content $cfg
+          # Next to its wintun.dll, which it loads with no YIP_WINTUN_DLL.
+          Copy-Item target\debug\yipd.exe $env:YIP_CI_DIR
+          $env:YIP_WINTUN_DLL = $null
+          $p = Start-Process -FilePath "$env:YIP_CI_DIR\yipd.exe" -ArgumentList $cfg -PassThru `
+            -RedirectStandardError "$env:RUNNER_TEMP\yipd.err" -NoNewWindow
+          try {
+            # yipctl (`yipd status`) checks the server is yipd's before
+            # it talks. Run by hand as this elevated admin, yipd's pipe is
+            # owned by Administrators but served by this user, which a
+            # client takes only when YIP_DAEMON_SID names it.
+            $exe = "$env:YIP_CI_DIR\yipd.exe"
+            for ($i = 0; $i -lt 150 -and -not (Test-Path '\\.\pipe\yipd'); $i++) { Start-Sleep -Milliseconds 200 }
+            $env:YIP_DAEMON_SID = $null
+            $refused = (& $exe status 2>&1 | Out-String)
+            if ($refused -notmatch "not yipd's") { throw "untrusted server accepted: $refused" }
+            $env:YIP_DAEMON_SID = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $status = (& $exe status 2>&1 | Out-String)
+            if ($status -notmatch 'data plane') { throw "status: $status" }
+            $env:YIP_DAEMON_SID = $null
+            # And a plain .NET client, as yip-client would be: the hello.
+            # With an impersonation level .NET sets SECURITY_SQOS_PRESENT,
+            # which the server requires (static tracking).
+            $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'yipd',
+              [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::None,
+              [System.Security.Principal.TokenImpersonationLevel]::Identification)
+            $pipe.Connect(30000)
+            $w = New-Object System.IO.StreamWriter($pipe); $w.AutoFlush = $true
+            $r = New-Object System.IO.StreamReader($pipe)
+            $w.WriteLine('{"cmd":"hello","min_version":1,"max_version":1}')
+            $hello = $r.ReadLine() | ConvertFrom-Json
+            if (-not $hello.ok -or $hello.protocol_version -ne 1) { throw "hello: $hello" }
+            for ($i = 0; $i -lt 50 -and -not (Select-String -Quiet 'opened Wintun adapter' "$env:RUNNER_TEMP\yipd.err"); $i++) { Start-Sleep -Milliseconds 200 }
+            if (-not (Select-String -Quiet 'opened Wintun adapter' "$env:RUNNER_TEMP\yipd.err")) { throw "no Wintun adapter" }
+            if ($p.HasExited) { throw "yipd exited: $($p.ExitCode)" }
+          } finally {
+            Get-Content "$env:RUNNER_TEMP\yipd.err"
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            # `yipd status` above exits non-zero by design (no data plane).
+            $global:LASTEXITCODE = 0
+          }
+
   shear:
     needs: changes
     if: needs.changes.outputs.code == 'true'

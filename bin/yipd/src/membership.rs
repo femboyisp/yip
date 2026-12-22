@@ -108,8 +108,7 @@ pub struct MemberInfo {
     pub endpoints: Vec<SocketAddr>,
 }
 
-/// Most endpoints a node advertises for itself when it listens on a wildcard.
-pub const MAX_OWN_ENDPOINTS: usize = 8;
+pub use crate::config::MAX_OWN_ENDPOINTS;
 
 /// The endpoints this node advertises in its gossip record (#515).
 ///
