@@ -199,14 +199,14 @@ pub fn udp_checksum_ok(src: IpAddr, dst: IpAddr, udp: &[u8]) -> bool {
     fold(sum16(udp, pseudo)) == 0 || field == fold16(pseudo)
 }
 
-/// Whether `src` is a source address no host may receive from, as the
-/// kernel's martian-source filter has it (and an IPv4-mapped or -compatible
-/// address in an IPv6 header, which `ipv6_rcv` drops): unspecified,
-/// loopback, multicast, IPv4 `0.0.0.0/8`, class E and the limited
-/// broadcast (`240.0.0.0/4`), IPv6 `::/96` and `::ffff:0:0/96`. A
-/// link-local source is martian unless the datagram was sent to a
-/// link-local address too. (A subnet's directed broadcast is not caught
-/// here: the local-address set has no prefix lengths.)
+/// Whether `src` is a source address yipd refuses to receive from. This is
+/// stricter than the kernel's martian-source filter, which, for one,
+/// accepts class E and some of `::/96`: unspecified, loopback, multicast,
+/// IPv4 `0.0.0.0/8`, class E and the limited broadcast (`240.0.0.0/4`),
+/// IPv6 `::/96` and `::ffff:0:0/96` (IPv4-compatible and -mapped, which
+/// `ipv6_rcv` drops). A link-local source is refused unless the datagram
+/// was sent to a link-local address too. (A subnet's directed broadcast is
+/// not caught here: the local-address set has no prefix lengths.)
 pub fn martian_source(src: IpAddr, dst: IpAddr) -> bool {
     match src {
         IpAddr::V4(s) => {

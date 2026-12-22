@@ -93,6 +93,19 @@ impl RxChain {
     }
 }
 
+/// How many of `descs` (staged TX descriptors) can go on a ring with room
+/// for `room`: the longest prefix that fits and ends at a frame boundary, so
+/// a chain is never cut.
+pub(crate) fn whole_frames(descs: &[libc::xdp_desc], room: usize) -> usize {
+    let mut whole = 0;
+    for (i, d) in descs.iter().take(room).enumerate() {
+        if d.options & XDP_PKT_CONTD == 0 {
+            whole = i + 1;
+        }
+    }
+    whole
+}
+
 /// Descriptors a frame of `len` bytes needs at `chunk` bytes each.
 pub(crate) fn segments(len: usize, chunk: usize) -> usize {
     len.div_ceil(chunk)
@@ -166,6 +179,26 @@ mod tests {
     #[test]
     fn the_limit_holds_the_largest_datagram_behind_the_largest_headers() {
         assert_eq!(MAX_CHAIN_FRAME, 2048 + 82);
+    }
+
+    #[test]
+    fn a_partial_push_stops_at_the_last_whole_frame() {
+        let d = |options| libc::xdp_desc {
+            addr: 0,
+            len: 1,
+            options,
+        };
+        // single, chain of two, single
+        let descs = [d(0), d(XDP_PKT_CONTD), d(0), d(0)];
+        assert_eq!(whole_frames(&descs, 0), 0);
+        assert_eq!(whole_frames(&descs, 1), 1);
+        assert_eq!(whole_frames(&descs, 2), 1, "would cut the chain");
+        assert_eq!(whole_frames(&descs, 3), 3);
+        assert_eq!(whole_frames(&descs, 4), 4);
+        assert_eq!(whole_frames(&descs, 9), 4);
+        // A chain left open at the end is never pushed.
+        assert_eq!(whole_frames(&[d(0), d(XDP_PKT_CONTD)], 2), 1);
+        assert_eq!(whole_frames(&[], 3), 0);
     }
 
     #[test]

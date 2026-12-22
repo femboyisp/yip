@@ -141,10 +141,53 @@ pub struct XskQueue {
     sg: bool,
     /// Bound with `XDP_USE_NEED_WAKEUP`: kick only when the ring asks.
     need_wakeup: bool,
+    /// Bound in zero-copy mode: the driver drains the TX ring on its own, so
+    /// need-wakeup may skip a kick (copy mode sends only from inside one).
+    zero_copy: bool,
+    /// After a hard TX kick error (the link went down, the device went
+    /// away): no kicks and no new frames on the ring until then, so the
+    /// shard neither spins on a dead ring nor loses datagrams on it.
+    stalled_until: Option<std::time::Instant>,
+    /// The TX kick: `sendto` on the socket (tests stand in).
+    kick: fn(RawFd) -> io::Result<()>,
     /// The multi-buffer frame being received, across ring batches.
     chain: RxChain,
     /// A frame being built before it is split across TX chunks.
     tx_scratch: Vec<u8>,
+}
+
+/// How long a TX ring stays stalled after a hard kick error before the next
+/// kick tries again.
+const TX_STALL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The AF_XDP TX kick: a zero-length, non-blocking `sendto` on `fd`.
+fn kick_sendto(fd: RawFd) -> io::Result<()> {
+    // SAFETY: a zero-length sendto with no buffer and no address is the
+    // AF_XDP TX kick; the kernel reads only the socket's TX ring.
+    let rc = unsafe {
+        libc::sendto(
+            fd,
+            std::ptr::null(),
+            0,
+            libc::MSG_DONTWAIT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether a TX kick error only means "try again" (the ring is busy or the
+/// kernel stopped at its budget), not that the device is gone.
+fn kick_retryable(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EAGAIN | libc::EBUSY | libc::ENOBUFS | libc::EINTR)
+    )
 }
 
 /// Marks a TX chunk that carries the continuation of a frame: its
@@ -168,6 +211,8 @@ enum StageErr {
     Full,
     /// The frame could not be built.
     Build,
+    /// The TX ring is stalled after a hard kick error.
+    Stalled,
 }
 
 /// TX frames the kernel completed: datagrams and UDP payload bytes.
@@ -262,12 +307,22 @@ fn map_rings_at(
 ) -> io::Result<Mapped> {
     let desc_sz = std::mem::size_of::<libc::xdp_desc>();
     let addr_sz = std::mem::size_of::<u64>();
-    let map_one = |o: &libc::xdp_ring_offset, esz: usize, pgoff: u64, name: &str| {
+    let desc_al = std::mem::align_of::<libc::xdp_desc>();
+    let addr_al = std::mem::align_of::<u64>();
+    let map_one = |o: &libc::xdp_ring_offset, esz: usize, ealign: usize, pgoff: u64, name: &str| {
         let len = usize::try_from(o.desc)
             .ok()
             .and_then(|d| d.checked_add(size as usize * esz))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ring offset overflow"))?;
-        if !ring_layout_fits(len, o.producer, o.consumer, o.flags, o.desc, size, esz) {
+        if !ring_layout_fits(
+            len,
+            o.producer,
+            o.consumer,
+            o.flags,
+            o.desc,
+            size,
+            (esz, ealign),
+        ) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{name} ring offsets outside the mapping"),
@@ -278,10 +333,10 @@ fn map_rings_at(
         MappedRegion::map(fd, len, pgoff)
             .map_err(|e| io::Error::new(e.kind(), format!("mmap {name} ring: {e}")))
     };
-    let rx_map = map_one(&off.rx, desc_sz, pgoffs[0], "RX")?;
-    let tx_map = map_one(&off.tx, desc_sz, pgoffs[1], "TX")?;
-    let fr_map = map_one(&off.fr, addr_sz, pgoffs[2], "fill")?;
-    let cr_map = map_one(&off.cr, addr_sz, pgoffs[3], "completion")?;
+    let rx_map = map_one(&off.rx, desc_sz, desc_al, pgoffs[0], "RX")?;
+    let tx_map = map_one(&off.tx, desc_sz, desc_al, pgoffs[1], "TX")?;
+    let fr_map = map_one(&off.fr, addr_sz, addr_al, pgoffs[2], "fill")?;
+    let cr_map = map_one(&off.cr, addr_sz, addr_al, pgoffs[3], "completion")?;
 
     // SAFETY: each mapping is the kernel's ring for this socket, `size`
     // entries long, laid out at the offsets the kernel reported and checked
@@ -398,6 +453,7 @@ impl XskQueue {
         let half = cfg.ring_size as usize;
         let chunk = cfg.chunk_size as u64;
         let (sg, need_wakeup) = (sock.multi_buffer(), sock.need_wakeup());
+        let zero_copy = sock.mode() == XskBindMode::ZeroCopy;
         let mut q = Self {
             rx: m.rx,
             tx: m.tx,
@@ -417,6 +473,9 @@ impl XskQueue {
             tx_budget,
             sg,
             need_wakeup,
+            zero_copy,
+            stalled_until: None,
+            kick: kick_sendto,
             chain: RxChain::default(),
             tx_scratch: Vec::new(),
         };
@@ -543,6 +602,9 @@ impl XskQueue {
         done: &mut Done,
         build: impl FnOnce(&mut [u8]) -> Option<usize>,
     ) -> Result<usize, StageErr> {
+        if self.stalled() {
+            return Err(StageErr::Stalled);
+        }
         let cs = self.umem.chunk_size();
         let segs = chain::segments(flen, cs).max(1);
         let need = self.tx_pending.len() + segs;
@@ -623,45 +685,40 @@ impl XskQueue {
     /// returned.
     fn submit_tx(&mut self, kicks: usize, done: &mut Done) -> io::Result<()> {
         if !self.tx_pending.is_empty() {
-            let n = self.tx.push_batch(&self.tx_pending);
-            // stage_tx never stages more than the ring has room for.
-            debug_assert_eq!(n, self.tx_pending.len());
-            for d in self.tx_pending.drain(n..) {
+            let want = self.tx_pending.len();
+            let room = self.tx.free(want as u32) as usize;
+            // stage_tx never stages more than the ring has room for; if it
+            // ever did, push whole frames only, never part of a chain.
+            let take = chain::whole_frames(&self.tx_pending, room);
+            debug_assert_eq!(take, want);
+            let n = self.tx.push_batch(&self.tx_pending[..take]);
+            debug_assert_eq!(n, take);
+            for d in self.tx_pending.drain(take..) {
                 self.tx_free.push(d.addr);
             }
             self.tx_pending.clear();
         }
         let mut res = Ok(());
-        for _ in 0..kicks {
-            // A need-wakeup socket whose kernel side is already draining
-            // the ring (zero-copy NAPI running) needs no kick; copy mode
-            // always asks for one.
-            if self.tx.outstanding() == 0 || (self.need_wakeup && !self.tx.needs_wakeup()) {
-                break;
-            }
-            // SAFETY: a zero-length sendto with no buffer and no address is
-            // the AF_XDP TX kick; the kernel reads only the socket's TX ring.
-            let rc = unsafe {
-                libc::sendto(
-                    self.sock.fd(),
-                    std::ptr::null(),
-                    0,
-                    libc::MSG_DONTWAIT,
-                    std::ptr::null(),
-                    0,
-                )
-            };
-            if rc >= 0 {
-                continue;
-            }
-            let e = io::Error::last_os_error();
-            match e.raw_os_error() {
-                Some(libc::EAGAIN | libc::EBUSY | libc::ENOBUFS | libc::EINTR) => {
-                    self.reap_completions(done);
-                }
-                _ => {
-                    res = Err(e);
+        if !self.stalled() {
+            for _ in 0..kicks {
+                // A zero-copy need-wakeup socket whose driver is already
+                // draining the ring needs no kick; copy mode sends only from
+                // inside one, so it always gets it.
+                if self.tx.outstanding() == 0
+                    || (self.zero_copy && self.need_wakeup && !self.tx.needs_wakeup())
+                {
                     break;
+                }
+                match (self.kick)(self.sock.fd()) {
+                    Ok(()) => {}
+                    Err(e) if kick_retryable(&e) => self.reap_completions(done),
+                    Err(e) => {
+                        // The device is gone or down (ENETDOWN, ENXIO): stop
+                        // kicking and staging for a while instead of spinning.
+                        self.stalled_until = Some(std::time::Instant::now() + TX_STALL);
+                        res = Err(e);
+                        break;
+                    }
                 }
             }
         }
@@ -669,9 +726,16 @@ impl XskQueue {
         res
     }
 
+    /// Whether the TX ring is stalled after a hard kick error.
+    fn stalled(&self) -> bool {
+        self.stalled_until
+            .is_some_and(|t| std::time::Instant::now() < t)
+    }
+
     /// Frames on the TX ring the kernel has not taken yet.
     fn tx_outstanding(&mut self) -> bool {
-        self.tx.outstanding() != 0
+        // A stalled ring is not backlog: the shard must not spin on it.
+        !self.stalled() && self.tx.outstanding() != 0
     }
 }
 
@@ -709,6 +773,9 @@ pub struct XdpCounters {
     /// Failed sends: a hard error kicking the TX ring, or the kernel socket
     /// refusing a batch (`sendmmsg`/GSO), counted per failed call.
     pub tx_errors: AtomicU64,
+    /// Of `tx_kernel`: datagrams sent while the TX ring was stalled after a
+    /// hard kick error (the link down, the device gone). Not drops.
+    pub tx_stalled: AtomicU64,
     /// Frames received over more than one descriptor (multi-buffer, #542),
     /// delivered or not.
     pub rx_multi_buffer: AtomicU64,
@@ -1152,7 +1219,7 @@ impl XdpPath {
         }
         self.sync();
         let mut fallback = std::mem::take(&mut self.fallback);
-        let (mut full, mut build_err) = (0u64, 0u64);
+        let (mut full, mut build_err, mut stalled) = (0u64, 0u64, 0u64);
         let mut done = Done::default();
         let link_mtu = self.link.mtu;
         let max_frame = self.queues[0].max_tx_frame();
@@ -1194,6 +1261,7 @@ impl XdpPath {
                     match e {
                         StageErr::Full => full += 1,
                         StageErr::Build => build_err += 1,
+                        StageErr::Stalled => stalled += 1,
                     }
                     fallback.push(dg);
                 }
@@ -1208,6 +1276,9 @@ impl XdpPath {
         }
         if build_err != 0 {
             c.tx_build_errors.fetch_add(build_err, Ordering::Relaxed);
+        }
+        if stalled != 0 {
+            c.tx_stalled.fetch_add(stalled, Ordering::Relaxed);
         }
         if multi != 0 {
             c.tx_multi_buffer.fetch_add(multi, Ordering::Relaxed);
@@ -1391,7 +1462,8 @@ pub fn open_xdp_data_path(
         queue_fds.push((q, xq.fd()));
         per_shard[shard_of(q, shards)].push(xq);
     }
-    let mut started = NetMonitor::start(ifindex, Listen::new(listen, v6only), shards)?;
+    let with_queue: Vec<bool> = per_shard.iter().map(|q| !q.is_empty()).collect();
+    let mut started = NetMonitor::start(ifindex, Listen::new(listen, v6only), &with_queue)?;
     let filter = crate::bpf::XdpRedirectFilter::try_attach_filtered(
         ifname,
         &queue_fds,
@@ -2553,14 +2625,65 @@ mod tests {
         let (n, f) = (sa("127.0.0.1:9"), sa("127.0.0.2:9"));
         assert!(r.send(&[(n, fill(5, 1))], -1).is_err());
         assert_eq!(ld(&r.c().tx_errors), 1);
+        // The ring is stalled now: the next datagram to the same next hop
+        // goes on the kernel socket (which fails too, -1), as does the one
+        // without a next hop.
         assert!(r.send(&[(n, fill(5, 1)), (f, fill(5, 2))], -1).is_err());
-        assert_eq!(ld(&r.c().tx_errors), 3);
-        assert_eq!(ld(&r.c().tx_kernel), 1);
-        // The frames are still on the ring; service kicks again and fails.
+        assert_eq!(ld(&r.c().tx_errors), 2);
+        assert_eq!(ld(&r.c().tx_kernel), 2);
+        assert_eq!(ld(&r.c().tx_stalled), 1);
+        assert_eq!(r.tx(0).len(), 1);
+    }
+
+    /// A kick that fails as a downed link does.
+    fn kick_enetdown(_: RawFd) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(libc::ENETDOWN))
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_downed_link_stalls_the_ring_instead_of_spinning_or_losing_datagrams() {
+        let mut r = rig(1, cfg(8, 2048));
+        r.path.queues[0].kick = kick_enetdown;
+        let near = udp("127.0.0.1:0");
+        let fb = udp("127.0.0.1:0");
+        let n = near.local_addr().unwrap();
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        // The first frame reaches the ring; its kick fails: stalled.
+        let e = r.send(&[(n, fill(10, 1))], fb.as_raw_fd()).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ENETDOWN));
+        assert!(r.path.queues[0].stalled());
+        // Not backlog: the shard loop does not spin on it, and service
+        // does not kick it.
+        assert!(!r.path.tx_pending());
+        r.path.service();
+        assert_eq!(ld(&r.c().tx_errors), 1);
+        // New datagrams go on the kernel socket, not onto the dead ring.
+        r.send(&[(n, fill(11, 2)), (n, fill(12, 3))], fb.as_raw_fd())
+            .unwrap();
+        assert_eq!(got_n(&near, 2), vec![11, 12]);
+        assert_eq!(ld(&r.c().tx_stalled), 2);
+        assert_eq!(r.k[0].tx.len(), 1);
+        // Once the stall is over, the frame left on the ring is backlog
+        // again and the next kick tries; the link is back up now.
+        r.path.queues[0].stalled_until = Some(std::time::Instant::now());
+        r.path.queues[0].kick = kick_sendto;
+        assert!(!r.path.queues[0].stalled());
         assert!(r.path.tx_pending());
         r.path.service();
-        assert_eq!(ld(&r.c().tx_errors), 4);
-        assert_eq!(r.tx(0).len(), 2);
+        assert_eq!(r.kicks(0), 1);
+        r.send(&[(n, fill(13, 4))], fb.as_raw_fd()).unwrap();
+        assert_eq!(r.k[0].tx.len(), 2, "the ring takes frames again");
+        assert_eq!(ld(&r.c().tx_stalled), 2);
+        // A retryable kick error does not stall.
+        assert!(kick_retryable(&io::Error::from_raw_os_error(libc::EAGAIN)));
+        assert!(kick_retryable(&io::Error::from_raw_os_error(libc::EBUSY)));
+        assert!(kick_retryable(&io::Error::from_raw_os_error(libc::ENOBUFS)));
+        assert!(kick_retryable(&io::Error::from_raw_os_error(libc::EINTR)));
+        assert!(!kick_retryable(&io::Error::from_raw_os_error(
+            libc::ENETDOWN
+        )));
+        assert!(!kick_retryable(&io::Error::from_raw_os_error(libc::ENXIO)));
     }
 
     #[test]
@@ -3099,8 +3222,16 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
     fn a_need_wakeup_socket_is_kicked_only_when_the_kernel_asks() {
-        let mut r = rig_mb(cfg(8, 2048), true, true);
         let n = sa("127.0.0.1:9");
+        // Copy mode sends only from inside a kick: always kicked, whatever
+        // the flag says.
+        let mut r = rig_mb(cfg(8, 2048), true, true);
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(n, fill(20, 1))], -1).unwrap();
+        assert_eq!(r.kicks(0), MAX_KICKS_PER_SEND);
+        // Zero-copy with the flag clear: the driver is draining the ring.
+        let mut r = rig_mb(cfg(8, 2048), true, true);
+        r.path.queues[0].zero_copy = true;
         r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
         // Flag clear: the kernel is draining the ring on its own.
         r.send(&[(n, fill(20, 1))], -1).unwrap();
@@ -3118,6 +3249,7 @@ mod tests {
         assert_eq!(r.kicks(0), MAX_KICKS_PER_SEND);
         // Without need-wakeup the flag is not consulted.
         let mut r = rig_mb(cfg(8, 2048), true, false);
+        r.path.queues[0].zero_copy = true;
         r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
         r.send(&[(n, fill(20, 1))], -1).unwrap();
         assert_eq!(r.kicks(0), MAX_KICKS_PER_SEND);

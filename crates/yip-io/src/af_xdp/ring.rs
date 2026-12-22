@@ -101,10 +101,12 @@ impl Drop for MappedRegion {
     }
 }
 
-/// Whether a ring of `entries` descriptors of `desc_size` bytes, laid out at
-/// the kernel-supplied offsets, fits a mapping of `map_len` bytes. The kernel
-/// computes `map_len` the same way; this guards the pointer arithmetic in
-/// [`MappedRegion::at`] against a mismatch.
+/// Whether a ring of `entries` descriptors of `desc_size` bytes (aligned to
+/// `desc_align`), laid out at the kernel-supplied offsets, fits a mapping of
+/// `map_len` bytes, with the index words 4-byte aligned and the descriptors
+/// aligned. The kernel computes `map_len` and the offsets the same way; this
+/// backs the pointer arithmetic in [`MappedRegion::at`] and the alignment
+/// the rings' SAFETY comments rely on. (The mapping itself starts on a page.)
 pub(crate) fn ring_layout_fits(
     map_len: usize,
     producer: u64,
@@ -112,18 +114,21 @@ pub(crate) fn ring_layout_fits(
     flags: u64,
     desc: u64,
     entries: u32,
-    desc_size: usize,
+    (desc_size, desc_align): (usize, usize),
 ) -> bool {
     let idx_ok = |off: u64| {
-        usize::try_from(off)
-            .ok()
-            .and_then(|o| o.checked_add(4))
-            .is_some_and(|end| end <= map_len)
+        usize::try_from(off).ok().is_some_and(|o| {
+            o % std::mem::align_of::<u32>() == 0
+                && o.checked_add(4).is_some_and(|end| end <= map_len)
+        })
     };
-    let desc_ok = usize::try_from(desc)
-        .ok()
-        .and_then(|d| (entries as usize).checked_mul(desc_size)?.checked_add(d))
-        .is_some_and(|end| end <= map_len);
+    let desc_ok = usize::try_from(desc).ok().is_some_and(|d| {
+        d % desc_align == 0
+            && (entries as usize)
+                .checked_mul(desc_size)
+                .and_then(|n| n.checked_add(d))
+                .is_some_and(|end| end <= map_len)
+    });
     idx_ok(producer) && idx_ok(consumer) && idx_ok(flags) && desc_ok
 }
 
@@ -761,10 +766,28 @@ pub(crate) mod tests {
 
     #[test]
     fn layout_check_rejects_rings_past_the_mapping() {
-        assert!(ring_layout_fits(64 + 16 * 8, 0, 4, 8, 64, 8, 16));
-        assert!(!ring_layout_fits(64 + 16 * 8 - 1, 0, 4, 8, 64, 8, 16));
-        assert!(!ring_layout_fits(64, 62, 4, 8, 0, 0, 16));
-        assert!(!ring_layout_fits(64, 0, 4, 8, u64::MAX, 1, 16));
+        assert!(ring_layout_fits(64 + 16 * 8, 0, 4, 8, 64, 8, (16, 8)));
+        assert!(!ring_layout_fits(64 + 16 * 8 - 1, 0, 4, 8, 64, 8, (16, 8)));
+        assert!(!ring_layout_fits(64, 64, 4, 8, 0, 0, (16, 8)));
+        assert!(ring_layout_fits(64, 60, 4, 8, 0, 0, (16, 8)));
+        assert!(ring_layout_fits(64, 56, 4, 8, 0, 0, (16, 8)));
+        assert!(!ring_layout_fits(64, 0, 4, 8, u64::MAX, 1, (16, 8)));
+    }
+
+    #[test]
+    fn layout_check_rejects_misaligned_offsets() {
+        let ok = |p, c, f, d| ring_layout_fits(4096, p, c, f, d, 8, (16, 8));
+        assert!(ok(0, 64, 128, 192));
+        // Index words must be 4-byte aligned.
+        assert!(!ok(2, 64, 128, 192));
+        assert!(!ok(0, 65, 128, 192));
+        assert!(!ok(0, 64, 129, 192));
+        // Descriptors must be aligned to their type.
+        assert!(!ok(0, 64, 128, 196));
+        assert!(!ok(0, 64, 128, 193));
+        assert!(ok(0, 64, 128, 200));
+        // A 4-byte descriptor alignment takes 196.
+        assert!(ring_layout_fits(4096, 0, 64, 128, 196, 8, (16, 4)));
     }
 
     // SAFETY: FakeRing's raw pointer aliases its own Vec; the producer and the

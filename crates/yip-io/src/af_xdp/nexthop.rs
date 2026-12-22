@@ -440,8 +440,9 @@ pub enum NlEvent {
     Link { ifindex: u32 },
     /// An address was added or removed.
     Addr,
-    /// A route was added, changed or removed.
-    Route,
+    /// A route was added, changed or removed: its destination prefix, when
+    /// the message carries one (`None`: re-resolve everything).
+    Route { prefix: Option<(IpAddr, u8)> },
     /// A neighbour entry changed (state, address) or was removed.
     Neigh { ifindex: u32, ip: IpAddr },
 }
@@ -455,13 +456,52 @@ pub fn parse_events(buf: &[u8]) -> impl Iterator<Item = NlEvent> + '_ {
             })
         }
         libc::RTM_NEWADDR | libc::RTM_DELADDR => Some(NlEvent::Addr),
-        libc::RTM_NEWROUTE | libc::RTM_DELROUTE => Some(NlEvent::Route),
+        libc::RTM_NEWROUTE | libc::RTM_DELROUTE => Some(NlEvent::Route {
+            prefix: route_prefix(m.payload),
+        }),
         libc::RTM_NEWNEIGH | libc::RTM_DELNEIGH => {
             let (ifindex, ip, _) = neigh_from(m.payload)?;
             Some(NlEvent::Neigh { ifindex, ip: ip? })
         }
         _ => None,
     })
+}
+
+/// A route message's destination prefix: `RTA_DST` and `rtm_dst_len`, or
+/// the family's whole space for a default route (no `RTA_DST`, length 0).
+/// `None` when it cannot be read.
+fn route_prefix(payload: &[u8]) -> Option<(IpAddr, u8)> {
+    if payload.len() < RTMSG_LEN {
+        return None;
+    }
+    let (family, len) = (payload[0], payload[1]);
+    let dst = attrs(payload, RTMSG_LEN)
+        .find(|&(ty, _)| ty == RTA_DST)
+        .and_then(|(_, d)| ip_from(family, d));
+    match (dst, len, i32::from(family)) {
+        (Some(d), l, _) => Some((d, l)),
+        (None, 0, libc::AF_INET) => Some((IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+        (None, 0, libc::AF_INET6) => Some((IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)),
+        _ => None,
+    }
+}
+
+/// Whether `ip` lies in `prefix` (same family, first `len` bits equal).
+pub(crate) fn in_prefix(ip: IpAddr, prefix: (IpAddr, u8)) -> bool {
+    let (net, len) = prefix;
+    match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(n)) => {
+            let len = u32::from(len.min(32));
+            let mask = u32::MAX.checked_shl(32 - len).unwrap_or(0);
+            u32::from(a) & mask == u32::from(n) & mask
+        }
+        (IpAddr::V6(a), IpAddr::V6(n)) => {
+            let len = u32::from(len.min(128));
+            let mask = u128::MAX.checked_shl(128 - len).unwrap_or(0);
+            u128::from(a) & mask == u128::from(n) & mask
+        }
+        _ => false,
+    }
 }
 
 /// The lookups the AF_XDP resolver thread makes: a trait so that thread's
@@ -1132,7 +1172,7 @@ mod tests {
                     ifindex: 7,
                     ip: "10.0.0.2".parse().unwrap()
                 },
-                NlEvent::Route,
+                NlEvent::Route { prefix: None },
                 NlEvent::Addr,
             ]
         );
@@ -1575,8 +1615,95 @@ mod tests {
         let ev: Vec<_> = parse_events(&buf).collect();
         assert_eq!(
             ev,
-            vec![NlEvent::Link { ifindex: 5 }, NlEvent::Addr, NlEvent::Route]
+            vec![
+                NlEvent::Link { ifindex: 5 },
+                NlEvent::Addr,
+                NlEvent::Route { prefix: None }
+            ]
         );
+    }
+
+    #[test]
+    fn route_events_carry_their_prefix() {
+        let rt = |family: i32, len: u8, dst: Option<&[u8]>| {
+            let mut p = vec![0u8; RTMSG_LEN];
+            p[0] = family as u8;
+            p[1] = len;
+            if let Some(d) = dst {
+                push_attr(&mut p, RTA_DST, d);
+            }
+            parse_events(&nlmsg(libc::RTM_NEWROUTE, 0, &p))
+                .next()
+                .unwrap()
+        };
+        assert_eq!(
+            rt(libc::AF_INET, 24, Some(&[198, 51, 100, 0])),
+            NlEvent::Route {
+                prefix: Some(("198.51.100.0".parse().unwrap(), 24))
+            }
+        );
+        let v6: std::net::Ipv6Addr = "2001:db8::".parse().unwrap();
+        assert_eq!(
+            rt(libc::AF_INET6, 32, Some(&v6.octets())),
+            NlEvent::Route {
+                prefix: Some((IpAddr::V6(v6), 32))
+            }
+        );
+        // Default routes cover their whole family.
+        assert_eq!(
+            rt(libc::AF_INET, 0, None),
+            NlEvent::Route {
+                prefix: Some(("0.0.0.0".parse().unwrap(), 0))
+            }
+        );
+        assert_eq!(
+            rt(libc::AF_INET6, 0, None),
+            NlEvent::Route {
+                prefix: Some(("::".parse().unwrap(), 0))
+            }
+        );
+        // No destination but a length, a bad address, another family, a
+        // short message: unknown.
+        assert_eq!(rt(libc::AF_INET, 8, None), NlEvent::Route { prefix: None });
+        assert_eq!(
+            rt(libc::AF_INET, 8, Some(&[10, 0, 0])),
+            NlEvent::Route { prefix: None }
+        );
+        assert_eq!(
+            rt(libc::AF_BRIDGE, 0, None),
+            NlEvent::Route { prefix: None }
+        );
+        assert_eq!(
+            parse_events(&nlmsg(libc::RTM_DELROUTE, 0, &[2, 0])).next(),
+            Some(NlEvent::Route { prefix: None })
+        );
+    }
+
+    #[test]
+    fn prefixes_match_by_their_leading_bits() {
+        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+        let p = |s: &str, l| (ip(s), l);
+        assert!(in_prefix(ip("198.51.100.7"), p("198.51.100.0", 24)));
+        assert!(!in_prefix(ip("198.51.101.7"), p("198.51.100.0", 24)));
+        assert!(in_prefix(ip("198.51.101.7"), p("198.51.100.0", 23)));
+        assert!(in_prefix(ip("10.1.2.3"), p("0.0.0.0", 0)));
+        assert!(in_prefix(ip("10.1.2.3"), p("10.1.2.3", 32)));
+        assert!(!in_prefix(ip("10.1.2.4"), p("10.1.2.3", 32)));
+        assert!(in_prefix(ip("10.1.2.2"), p("10.1.2.3", 31)));
+        assert!(!in_prefix(ip("10.1.2.4"), p("10.1.2.3", 31)));
+        assert!(
+            !in_prefix(ip("10.1.2.4"), p("10.1.2.3", 40)),
+            "clamped to 32"
+        );
+        assert!(in_prefix(ip("2001:db8::1"), p("2001:db8::", 32)));
+        assert!(!in_prefix(ip("2001:db9::1"), p("2001:db8::", 32)));
+        assert!(in_prefix(ip("2001:db9::1"), p("::", 0)));
+        assert!(in_prefix(ip("2001:db8::1"), p("2001:db8::1", 128)));
+        assert!(!in_prefix(ip("2001:db8::2"), p("2001:db8::1", 128)));
+        assert!(in_prefix(ip("2001:db8::2"), p("2001:db8::3", 127)));
+        // Families never match.
+        assert!(!in_prefix(ip("10.0.0.1"), p("::", 0)));
+        assert!(!in_prefix(ip("::1"), p("0.0.0.0", 0)));
     }
 
     /// A `recv` that plays back `script`, then would block.
@@ -1608,7 +1735,13 @@ mod tests {
             ]),
         );
         assert!(!lost.unwrap());
-        assert_eq!(out, vec![NlEvent::Link { ifindex: 5 }, NlEvent::Route]);
+        assert_eq!(
+            out,
+            vec![
+                NlEvent::Link { ifindex: 5 },
+                NlEvent::Route { prefix: None }
+            ]
+        );
 
         out.clear();
         let lost = drain(
@@ -1796,7 +1929,13 @@ mod tests {
         reply(&kernel, &nlmsg(libc::RTM_NEWROUTE, 0, &[]));
         let mut out = Vec::new();
         assert!(!nl.drain_events(&mut out).unwrap());
-        assert_eq!(out, vec![NlEvent::Link { ifindex: 5 }, NlEvent::Route]);
+        assert_eq!(
+            out,
+            vec![
+                NlEvent::Link { ifindex: 5 },
+                NlEvent::Route { prefix: None }
+            ]
+        );
         // Not a socket: the read's error comes back.
         // SAFETY: plain eventfd(2); checked.
         let efd = cvt(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) }).unwrap();

@@ -3390,11 +3390,12 @@ pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                 )?;
                 writeln!(
                     out,
-                    "  {:<24} {} (ring full {}, frame build failed {})",
+                    "  {:<24} {} (ring full {}, frame build failed {}, ring stalled {})",
                     "TX via Kernel Socket:",
                     path.tx_kernel_fallbacks,
                     path.tx_ring_full,
-                    path.tx_build_errors
+                    path.tx_build_errors,
+                    path.tx_stalled
                 )?;
                 writeln!(out, "  {:<24} {}", "TX Send Errors:", path.tx_errors)?;
                 writeln!(
