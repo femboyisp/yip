@@ -431,16 +431,32 @@ create_ctrl_user() {
         echo "Created the yip-ctrl system user."
     fi
     [ -d /etc/yip-ctrl ] || $SUDO install -d -m 0750 -o root -g yip-ctrl /etc/yip-ctrl || return 1
-    if [ -d /var/lib/yip-ctrl ]; then
-        $SUDO chown -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl || return 1
-        # Files root left at the top level earlier (a database made by running
-        # yip-ctrl as root, say) become the service's again. Only root-owned,
-        # single-link regular files: the service can write here, and a hard link
-        # it made to /etc/shadow or a root binary must keep its owner.
-        $SUDO find /var/lib/yip-ctrl -xdev -maxdepth 1 -type f -user root -links 1 -exec chown -h yip-ctrl:yip-ctrl {} + || return 1
-    else
+    if [ ! -e /var/lib/yip-ctrl ]; then
         $SUDO install -d -m 0700 -o yip-ctrl -g yip-ctrl /var/lib/yip-ctrl || return 1
+    elif [ -d /var/lib/yip-ctrl ] && [ ! -L /var/lib/yip-ctrl ] \
+        && [ "$($SUDO stat -c %u /var/lib/yip-ctrl)" = 0 ]; then
+        # Still root's (made by hand, say): only the directory itself.
+        $SUDO chown yip-ctrl:yip-ctrl /var/lib/yip-ctrl || return 1
+        $SUDO chmod 0700 /var/lib/yip-ctrl || return 1
     fi
+}
+
+# Entries in /var/lib/yip-ctrl that yip-ctrl does not own (a database root
+# made earlier, say) are reported, never chowned: the service can write
+# there, so a file it swapped for a hard link to /etc/shadow would be handed
+# to it. Prints them with the repair command and fails.
+check_ctrl_state() {
+    [ -d /var/lib/yip-ctrl ] || return 0
+    foreign=$($SUDO find /var/lib/yip-ctrl -xdev -mindepth 1 -maxdepth 1 ! -user yip-ctrl) || return 1
+    [ -z "$foreign" ] && return 0
+    {
+        echo "Error: /var/lib/yip-ctrl holds entries yip-ctrl does not own:"
+        echo "$foreign" | sed 's/^/        /'
+        echo "       yip-ctrl cannot use them. With the service stopped, check that"
+        echo "       each is what you expect (not a link to a file elsewhere), then run:"
+        echo "        chown -h yip-ctrl:yip-ctrl $(echo "$foreign" | tr '\n' ' ')"
+    } >&2
+    return 1
 }
 # Only touch this system's accounts when the services went into its own
 # service directory; a staging root (SYSD_DIR=/tmp/root/..., as the tests
@@ -455,6 +471,9 @@ case " $INSTALL_BINS " in
     *" yip-ctrl "*)
         if [ "$CTRL_USER_SKIPPED" -eq 0 ] && { [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; }; then
             create_ctrl_user || echo "Warning: could not create the yip-ctrl user or its directories." >&2
+            if getent passwd yip-ctrl >/dev/null 2>&1; then
+                check_ctrl_state || exit 1
+            fi
         fi
         ;;
 esac

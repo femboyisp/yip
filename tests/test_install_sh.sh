@@ -130,9 +130,11 @@ echo ""
 # -----------------------------------------------------------------------------
 # Root case (YIP_TEST_AS_ROOT=1, as root, in a throwaway container only: it
 # creates the yip-ctrl user and writes /usr/local/bin, /etc and /var/lib).
-# Runs alone. An existing /var/lib/yip-ctrl gets a root-owned ctrl.db handed
-# to yip-ctrl, while a hard link (or symlink) the service user could have
-# planted there to a root-owned file outside keeps that file root's.
+# Runs alone. An existing root-owned /var/lib/yip-ctrl is handed to
+# yip-ctrl, but nothing inside it is: a root-owned ctrl.db, and a hard link
+# or symlink the service user could have planted to a root file elsewhere,
+# make install.sh and the runit service refuse with the repair command, and
+# keep their owner.
 # -----------------------------------------------------------------------------
 if [ "${YIP_TEST_AS_ROOT:-}" = 1 ]; then
     echo "=== Root case: install as root over an existing /var/lib/yip-ctrl ==="
@@ -140,8 +142,9 @@ if [ "${YIP_TEST_AS_ROOT:-}" = 1 ]; then
     if getent passwd yip-ctrl >/dev/null 2>&1; then
         fail "a yip-ctrl user already exists; run this in a fresh container"
     fi
+    owner() { stat -c %U "$1"; }
     mkdir -p /var/lib/yip-ctrl
-    chmod 0700 /var/lib/yip-ctrl
+    chmod 0755 /var/lib/yip-ctrl
     echo db > /var/lib/yip-ctrl/ctrl.db
     echo secret > /etc/yip-test-victim
     echo secret > /etc/yip-test-victim2
@@ -149,19 +152,52 @@ if [ "${YIP_TEST_AS_ROOT:-}" = 1 ]; then
     ln /etc/yip-test-victim /var/lib/yip-ctrl/hardlink
     ln -s /etc/yip-test-victim2 /var/lib/yip-ctrl/symlink
 
-    OUTPUT_ROOT=$(INIT_SYSTEM=runit \
-        LOCAL_TARBALL="$MOCK_TARBALL" \
-        LOCAL_SHA256SUMS="$MOCK_SHA256SUMS" \
-        sh "$INSTALL_SH" 2>&1) || { echo "$OUTPUT_ROOT"; fail "install as root failed"; }
-
+    install_as_root() {
+        INIT_SYSTEM=runit LOCAL_TARBALL="$MOCK_TARBALL" LOCAL_SHA256SUMS="$MOCK_SHA256SUMS" \
+            sh "$INSTALL_SH" 2>&1
+    }
+    if OUTPUT_ROOT=$(install_as_root); then
+        echo "$OUTPUT_ROOT"
+        fail "install.sh accepted a state dir with root-owned entries"
+    fi
     getent passwd yip-ctrl >/dev/null 2>&1 || { echo "$OUTPUT_ROOT"; fail "the yip-ctrl user was not created"; }
-    owner() { stat -c %U "$1"; }
+    echo "$OUTPUT_ROOT" | grep "chown -h yip-ctrl:yip-ctrl .*/var/lib/yip-ctrl/ctrl.db" >/dev/null \
+        || { echo "$OUTPUT_ROOT"; fail "install.sh did not print the repair command"; }
     [ "$(owner /var/lib/yip-ctrl)" = yip-ctrl ] || fail "/var/lib/yip-ctrl is $(owner /var/lib/yip-ctrl)'s"
-    [ "$(owner /var/lib/yip-ctrl/ctrl.db)" = yip-ctrl ] || fail "ctrl.db stayed $(owner /var/lib/yip-ctrl/ctrl.db)'s"
+    [ "$(stat -c %a /var/lib/yip-ctrl)" = 700 ] || fail "/var/lib/yip-ctrl is mode $(stat -c %a /var/lib/yip-ctrl)"
+    [ "$(owner /var/lib/yip-ctrl/ctrl.db)" = root ] || fail "install.sh chowned ctrl.db itself"
     [ "$(owner /etc/yip-test-victim)" = root ] || fail "a hard-linked root file went to $(owner /etc/yip-test-victim)"
     [ "$(owner /etc/yip-test-victim2)" = root ] || fail "a symlinked root file went to $(owner /etc/yip-test-victim2)"
     [ "$(stat -c %U:%G /etc/yip-ctrl)" = root:yip-ctrl ] || fail "/etc/yip-ctrl is $(stat -c %U:%G /etc/yip-ctrl)"
-    pass "Root case: ctrl.db handed to yip-ctrl; hard- and symlinked root files kept their owner"
+    pass "Root case: install.sh refuses root-owned state entries and chowns none of them"
+
+    # The runit service refuses the same way before it starts yip-ctrl.
+    if OUTPUT_RUN=$(sh "$REPO_ROOT/contrib/runit/yip-ctrl/run" 2>&1); then
+        echo "$OUTPUT_RUN"
+        fail "the runit service started with root-owned state entries"
+    fi
+    echo "$OUTPUT_RUN" | grep "chown -h yip-ctrl:yip-ctrl .*/var/lib/yip-ctrl/ctrl.db" >/dev/null \
+        || { echo "$OUTPUT_RUN"; fail "the runit service did not print the repair command"; }
+    [ "$(owner /etc/yip-test-victim)" = root ] || fail "the runit service handed over a hard-linked root file"
+    pass "Root case: the runit service refuses with the repair command"
+
+    # So does OpenRC's start_pre (sourced with eerror stubbed; no init runs).
+    if OUTPUT_RC=$(sh -c 'eerror() { echo "$*" >&2; }; . "$1"; start_pre' sh \
+        "$REPO_ROOT/contrib/openrc/yip-ctrl" 2>&1); then
+        echo "$OUTPUT_RC"
+        fail "OpenRC's start_pre accepted root-owned state entries"
+    fi
+    echo "$OUTPUT_RC" | grep "chown -h yip-ctrl:yip-ctrl .*/var/lib/yip-ctrl/ctrl.db" >/dev/null \
+        || { echo "$OUTPUT_RC"; fail "OpenRC's start_pre did not print the repair command"; }
+    [ "$(owner /etc/yip-test-victim)" = root ] || fail "OpenRC's start_pre handed over a hard-linked root file"
+    pass "Root case: OpenRC's start_pre refuses with the repair command"
+
+    # After the admin's repair (here: drop the planted links, hand over the
+    # database), install.sh goes through.
+    rm -f /var/lib/yip-ctrl/hardlink /var/lib/yip-ctrl/symlink
+    chown -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl/ctrl.db
+    OUTPUT_ROOT=$(install_as_root) || { echo "$OUTPUT_ROOT"; fail "install.sh failed after the repair"; }
+    pass "Root case: install.sh succeeds once the state dir is yip-ctrl's"
     exit 0
 fi
 

@@ -4,14 +4,27 @@ exec 2>&1
 # Runs as the yip-ctrl user, which owns /var/lib/yip-ctrl. The admin token must
 # be in /etc/yip-ctrl/admin-token first (root:yip-ctrl, mode 0440).
 umask 0077
-mkdir -p /var/lib/yip-ctrl
-chown -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl
-# Files root left at the top level earlier (a database made by running
-# yip-ctrl as root, say) become the service's again. Only root-owned,
-# single-link regular files: the service can write here, and a hard link
-# it made to /etc/shadow or a root binary must keep its owner.
-find /var/lib/yip-ctrl -xdev -maxdepth 1 -type f -user root -links 1 -exec chown -h yip-ctrl:yip-ctrl {} +
-chmod 0700 /var/lib/yip-ctrl
+state=/var/lib/yip-ctrl
+if [ ! -e "$state" ]; then
+    mkdir -m 0700 "$state" && chown yip-ctrl:yip-ctrl "$state" || exit 1
+elif [ -d "$state" ] && [ ! -L "$state" ] && [ "$(stat -c %u "$state")" = 0 ]; then
+    # Still root's: only the directory itself.
+    chown yip-ctrl:yip-ctrl "$state" && chmod 0700 "$state" || exit 1
+fi
+# Entries yip-ctrl does not own (a database root made earlier, say) are
+# reported, never chowned: the service can write here, so a file it swapped
+# for a hard link to /etc/shadow would be handed to it.
+foreign=$(find "$state" -xdev -mindepth 1 -maxdepth 1 ! -user yip-ctrl)
+if [ -n "$foreign" ]; then
+    echo "yip-ctrl: $state holds entries yip-ctrl does not own:"
+    echo "$foreign" | sed 's/^/  /'
+    echo "yip-ctrl: with the service stopped (sv stop yip-ctrl), check that each is"
+    echo "yip-ctrl: what you expect (not a link to a file elsewhere), then run:"
+    echo "  chown -h yip-ctrl:yip-ctrl $(echo "$foreign" | tr '\n' ' ')"
+    # Not a tight restart loop while it waits for the admin.
+    sleep 10
+    exit 1
+fi
 
 # Extra options (--trusted-proxy, --relay-signing-key) go in YIP_CTRL_ARGS in
 # /etc/default/yip-ctrl; a flag there overrides the default below.
