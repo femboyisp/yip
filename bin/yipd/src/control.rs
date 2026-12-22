@@ -47,6 +47,11 @@ pub(crate) trait ControlStream: Read + Write + Sized + Send + 'static {
     fn set_read_timeout(&self, t: Option<Duration>) -> std::io::Result<()>;
     fn set_write_timeout(&self, t: Option<Duration>) -> std::io::Result<()>;
     fn try_clone(&self) -> std::io::Result<Self>;
+    /// Once the connection is done and this is its last end, before it is
+    /// dropped. A Unix socket keeps what the client has not read yet after
+    /// it is closed; a named pipe instance does not, so the Windows end
+    /// waits (bounded) for the client to read and close.
+    fn finish(&mut self) {}
 }
 
 #[cfg(unix)]
@@ -982,8 +987,13 @@ fn handle_client<S: ControlStream>(
     let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
 
-    let Ok(mut reader) = stream.try_clone().map(BufReader::new) else {
-        return;
+    let mut reader = match stream.try_clone() {
+        Ok(clone) => BufReader::new(clone),
+        Err(_) => {
+            let mut stream = stream;
+            stream.finish();
+            return;
+        }
     };
     let mut writer = stream;
 
@@ -1068,6 +1078,9 @@ fn handle_client<S: ControlStream>(
             }
         }
     }
+    // The writer is the last end now: let it see the last reply out.
+    drop(reader);
+    writer.finish();
 }
 
 /// One connection's protocol state.

@@ -73,6 +73,9 @@ impl ControlStream for PipeStream {
     fn try_clone(&self) -> std::io::Result<Self> {
         PipeStream::try_clone(self)
     }
+    fn finish(&mut self) {
+        self.linger(LINGER);
+    }
 }
 
 impl From<&ClientIdentity> for PipePeer {
@@ -232,9 +235,12 @@ const LINGER: Duration = Duration::from_secs(1);
 
 fn run_refusals(rx: Receiver<(PipeStream, Box<ControlResponse>)>) {
     for (mut stream, response) in rx {
+        // One deadline for writing the reply and waiting for the client to
+        // read it: a refusal holds its instance for at most LINGER.
+        let deadline = std::time::Instant::now() + LINGER;
         let _ = stream.set_write_timeout(Some(LINGER));
         if send_response(&mut stream, &response).is_ok() {
-            stream.linger(LINGER);
+            stream.linger(deadline.saturating_duration_since(std::time::Instant::now()));
         }
     }
 }
@@ -287,13 +293,7 @@ fn run_pipe_listener(
                     .name("yipd-control-client".into())
                     .spawn(move || {
                         let _slot = slot;
-                        let mut last = stream.try_clone().ok();
                         handle_client(stream, tx, grant, metrics);
-                        // The last end: let the client read the last reply
-                        // before the instance is disconnected.
-                        if let Some(last) = last.as_mut() {
-                            last.linger(LINGER);
-                        }
                     });
                 if let Err(e) = spawned {
                     eprintln!("yipd: control: cannot start a client thread: {e}");

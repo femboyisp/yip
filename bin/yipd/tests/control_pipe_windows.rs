@@ -399,7 +399,10 @@ fn a_client_without_sqos_is_refused_with_a_hint() {
 fn a_client_without_sqos_that_writes_first_is_still_refused() {
     let server = Server::start();
     // Writing before the server looks at it changes nothing: the server
-    // identifies before it reads anything, and never after a read.
+    // identifies before it reads anything, and never after a read. A
+    // regression guard: nothing here makes the write land before the
+    // server tries to identify the client, but if it does, or if the
+    // server ever reads first, the client must still be refused.
     let mut client = Client::open_dynamic(&server.name).unwrap();
     client.send_raw("{\"cmd\":\"hello\",\"min_version\":1,\"max_version\":1}\n");
     assert_told_to_use_static_sqos(&client.read());
