@@ -61,7 +61,7 @@ fn getifaddrs_ips() -> io::Result<Vec<IpAddr>> {
 /// The IP in an interface's `ifa_addr`: `None` when it is null or of another
 /// family than IPv4 or IPv6 (a link-layer address, say).
 #[cfg(unix)]
-fn sockaddr_ip(sa: *const libc::sockaddr) -> Option<IpAddr> {
+pub(crate) fn sockaddr_ip(sa: *const libc::sockaddr) -> Option<IpAddr> {
     if sa.is_null() {
         return None;
     }

@@ -131,6 +131,7 @@ mod tests {
             fate,
             dst: dst.parse().unwrap(),
             bytes: vec![0u8; len],
+            df_clear: false,
         }
     }
     const A: &str = "10.0.0.1:9";
