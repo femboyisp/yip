@@ -5,6 +5,7 @@ Wants=network-online.target
 Documentation=https://github.com/femboyisp/yip
 # Stop retrying after 5 failed starts in 5 minutes (a database it cannot
 # open, say) instead of restarting forever; systemctl reset-failed clears it.
+# With the growing restart delay below, that is about 4 minutes of retries.
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
@@ -24,7 +25,11 @@ ExecStart=/usr/local/bin/yip-ctrl serve --listen 127.0.0.1:8080 --db /var/lib/yi
 # Exit status 2: the arguments or the admin token are wrong, and will be again.
 RestartPreventExitStatus=2
 Restart=always
-RestartSec=3s
+# 10 s, growing to 2 min over 5 restarts (systemd 254 and later; older
+# versions ignore the last two and wait 10 s each time).
+RestartSec=10s
+RestartSteps=5
+RestartMaxDelaySec=2min
 
 # Privileges and capabilities: none needed for a TCP port above 1024.
 User=yip-ctrl

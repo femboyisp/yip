@@ -36,10 +36,12 @@ name: Release
 permissions:
   contents: read
 
-# A newer merge supersedes a main build; tag and PR runs are never cancelled.
+# A newer merge supersedes a main build. Tag, PR and dispatch runs (a
+# manual release started from main included) have their own groups and are
+# never cancelled.
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -176,9 +178,10 @@ jobs:
           rm -f "$TMP_TGZ"
 
       - name: Package tarball, .deb, .rpm and .apk
-        run: |
-          bash packaging/build-packages.sh "${{ matrix.target }}" "${{ steps.vars.outputs.tag }}" \
-            "target/${{ matrix.target }}/release" dist
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ steps.vars.outputs.tag }}
+        run: bash packaging/build-packages.sh "$TARGET" "$TAG" "target/$TARGET/release" dist
 
       - name: Upload release artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -186,11 +189,14 @@ jobs:
           name: release-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
+          # A main build's artifacts are only a check; keep them a week.
+          retention-days: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 7 || 90 }}
 
-  # install.sh in a sandbox: checksums, staging dirs, init detection.
+  # install.sh in a sandbox (checksums, staging dirs, init detection), and
+  # this workflow's own job gates.
   install-sh:
     name: install.sh tests
-    if: github.ref != 'refs/heads/main'
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -201,11 +207,17 @@ jobs:
       - name: Run tests/test_install_sh.sh
         run: sh tests/test_install_sh.sh
 
+      # Which jobs each trigger runs: a dispatch with a tag must publish,
+      # a push to main must only build.
+      - name: Check the release job gates
+        run: python3 packaging/scripts/check-release-gates.py
+
   test-packages:
     name: install-test packages
     needs: build-release
-    # A main push only builds (see `on`).
-    if: github.ref != 'refs/heads/main'
+    # A push to main only builds (see `on`); a dispatch from main is a
+    # release and runs everything.
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -242,8 +254,9 @@ jobs:
   openwrt:
     name: openwrt (${{ matrix.sdk }} ${{ matrix.release }})
     needs: build-release
-    # A main push only builds (see `on`).
-    if: github.ref != 'refs/heads/main'
+    # A push to main only builds (see `on`); a dispatch from main is a
+    # release and runs everything.
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -342,7 +355,9 @@ jobs:
           echo "tag=$TAG" >> $GITHUB_OUTPUT
 
       - name: Render the AUR PKGBUILD (yip-bin)
-        run: bash packaging/arch/render-pkgbuild.sh "${{ steps.vars.outputs.tag }}" dist/SHA256SUMS > dist/PKGBUILD
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
+        run: bash packaging/arch/render-pkgbuild.sh "$TAG" dist/SHA256SUMS > dist/PKGBUILD
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2

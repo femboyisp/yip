@@ -21,6 +21,11 @@ depend() {
 
 start_pre() {
 	checkpath -d -m 0700 -o yip-ctrl:yip-ctrl /var/lib/yip-ctrl
+	# The whole tree, not only the directory: files root created there
+	# earlier (a database made by running yip-ctrl as root, say) become the
+	# service's again, as systemd's StateDirectory= does; -h changes a
+	# symlink itself, never what it points to.
+	chown -R -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl
 	if [ ! -f /etc/yip-ctrl/admin-token ]; then
 		eerror "Admin token /etc/yip-ctrl/admin-token not found!"
 		return 1

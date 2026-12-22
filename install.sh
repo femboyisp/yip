@@ -431,7 +431,14 @@ create_ctrl_user() {
         echo "Created the yip-ctrl system user."
     fi
     [ -d /etc/yip-ctrl ] || $SUDO install -d -m 0750 -o root -g yip-ctrl /etc/yip-ctrl || return 1
-    [ -d /var/lib/yip-ctrl ] || $SUDO install -d -m 0700 -o yip-ctrl -g yip-ctrl /var/lib/yip-ctrl || return 1
+    if [ -d /var/lib/yip-ctrl ]; then
+        # An existing state dir: files root created there earlier (a
+        # database made by running yip-ctrl as root, say) become the
+        # service's; -h changes a symlink itself, never its target.
+        $SUDO chown -R -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl || return 1
+    else
+        $SUDO install -d -m 0700 -o yip-ctrl -g yip-ctrl /var/lib/yip-ctrl || return 1
+    fi
 }
 # Only touch this system's accounts when the services went into its own
 # service directory; a staging root (SYSD_DIR=/tmp/root/..., as the tests

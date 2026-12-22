@@ -19,6 +19,12 @@ name: Release
 permissions:
   contents: read
 
+# A newer merge supersedes a main build. Tag and dispatch runs have their
+# own groups and are never cancelled.
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
   # A dispatch with a tag builds that tag, not the dispatching branch.
@@ -119,9 +125,10 @@ jobs:
           done
 
       - name: Package release archive
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
+          TARGET: ${{ matrix.target }}
         run: |
-          TAG="${{ steps.vars.outputs.tag }}"
-          TARGET="${{ matrix.target }}"
           PKG_NAME="yip-${TAG}-${TARGET}"
           STAGE_DIR="${RUNNER_TEMP:-/tmp}/${PKG_NAME}"
           rm -rf "${STAGE_DIR}"

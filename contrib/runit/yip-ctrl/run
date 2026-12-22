@@ -5,7 +5,11 @@ exec 2>&1
 # be in /etc/yip-ctrl/admin-token first (root:yip-ctrl, mode 0440).
 umask 0077
 mkdir -p /var/lib/yip-ctrl
-chown yip-ctrl:yip-ctrl /var/lib/yip-ctrl
+# The whole tree, not only the directory: files root created there earlier
+# (a database made by running yip-ctrl as root, say) become the service's
+# again, as systemd's StateDirectory= does; -h changes a symlink itself,
+# never what it points to.
+chown -R -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl
 chmod 0700 /var/lib/yip-ctrl
 
 # Extra options (--trusted-proxy, --relay-signing-key) go in YIP_CTRL_ARGS in
