@@ -8624,33 +8624,35 @@ fn owed_copies_leave_at_the_end_of_a_burst_or_on_the_tick() {
         .outbound[0]
         .object_id;
     assert!(batch.egress.is_empty());
-    assert!(pm.copies_owed);
+    assert!(pm.copies_owed());
     assert_eq!(Dispatch::next_timeout_ms(&pm, 200), Some(COPY_GAP_MS));
     assert_eq!(Dispatch::next_timeout_ms(&pm, 203), Some(1));
     // Not due at the end of the next burst...
     let mut out = Vec::new();
     pm.finish_tun(203, &mut out);
     assert!(out.is_empty());
-    assert!(pm.copies_owed);
-    // ...due on the tick.
+    assert!(pm.copies_owed());
+    // ...due on the tick, and counted as sent.
+    let fec_tx = pm.metrics.fec_tx_symbols();
     let ticked = pm
         .tick(200 + COPY_GAP_MS)
         .map(<[_]>::to_vec)
         .unwrap_or_default();
     assert_eq!(ticked.iter().filter(|d| d.fate == fate).count(), 1);
-    assert!(!pm.copies_owed);
+    assert_eq!(pm.metrics.fec_tx_symbols(), fec_tx + 1);
+    assert!(!pm.copies_owed());
     assert_eq!(Dispatch::next_timeout_ms(&pm, 300), None);
 
     // Inline: the packet now, its copy at the end of a burst once due.
     let mut out = Vec::new();
     pm.on_tun_into(&pkt, 400, &mut out);
     assert_eq!(out.len(), 1);
-    assert!(pm.copies_owed);
+    assert!(pm.copies_owed());
     pm.finish_tun(400 + COPY_GAP_MS, &mut out);
     assert_eq!(out.len(), 2);
     assert_eq!(out[0].fate, out[1].fate);
     assert_ne!(out[0].bytes, out[1].bytes);
-    assert!(!pm.copies_owed);
+    assert!(!pm.copies_owed());
     // Nothing owed: the end of a burst adds nothing.
     pm.finish_tun(500, &mut out);
     assert_eq!(out.len(), 2);

@@ -355,8 +355,10 @@ impl Transport {
     }
 
     /// Repair symbol `index` (1-based, after the source) of a one-symbol
-    /// object already sent, for a deferred copy. `None` for an empty or
-    /// multi-symbol object.
+    /// object already sent, for a deferred copy. `None` for index 0, an empty
+    /// object, or one that no longer fits one symbol at the current encode
+    /// size (after a black-hole fallback shrank it): that copy is dropped and
+    /// ARQ repairs the packet if it is lost.
     pub fn copy_symbol(
         &mut self,
         ciphertext: &[u8],
@@ -365,10 +367,11 @@ impl Transport {
         index: u32,
     ) -> Option<Symbol> {
         let params = self.params_for(class);
-        if ciphertext.is_empty() || ciphertext.len() > usize::from(params.symbol_size) || index == 0
-        {
+        if index == 0 {
             return None;
         }
+        // An empty object encodes to no symbols, a multi-symbol one to more
+        // than 1 + index: both fail the length check.
         let mut syms = self
             .copy_encoder
             .repair_with_id(ciphertext, params, object_id, index);

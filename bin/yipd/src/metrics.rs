@@ -185,6 +185,12 @@ impl MetricsRegistry {
         self.fec_tx_symbols.fetch_add(symbols, Ordering::Relaxed);
     }
 
+    /// FEC symbols recorded as sent so far.
+    #[cfg(test)]
+    pub(crate) fn fec_tx_symbols(&self) -> u64 {
+        self.fec_tx_symbols.load(Ordering::Relaxed)
+    }
+
     /// Record recovered Reed-Solomon data symbols.
     pub fn record_fec_recovered(&self, symbols: u64) {
         self.fec_recovered_symbols

@@ -49,6 +49,11 @@ const PROBE_INTERVAL_HIGH_LOSS: u32 = 1_024;
 /// and the copies it switches on, then outlive the loss by minutes.
 const PROBE_MAX_GAP_MS: u64 = 20;
 
+/// Objects since the last probe before [`PROBE_MAX_GAP_MS`] can trigger one,
+/// so a flow of a few dozen packets a second (interactive TCP) still has
+/// nearly all of them protected.
+const PROBE_MIN_OBJECTS: u32 = 8;
+
 /// Half-life of the raw loss history in time (#522). Without it the estimate
 /// forgets only as bare packets displace it, and bare packets are scarce while
 /// copies are on. Scaling the history down keeps the estimate and lets newer
@@ -56,7 +61,9 @@ const PROBE_MAX_GAP_MS: u64 = 20;
 const RAW_LOSS_HALF_LIFE_MS: u64 = 1_000;
 
 /// Packets of history the time decay keeps at least, so a single probe cannot
-/// swing the estimate far. Telling 0.25% loss from none takes a few hundred
+/// swing the estimate far. It can still swing it some: at a few hundred
+/// packets a second, one lost probe against this weight reads as 2% loss and
+/// can turn copies on for about 10 s until clean probes outweigh it. Telling 0.25% loss from none takes a few hundred
 /// probes whatever this is; with it, copies stop about 10-15 s after the loss
 /// does, against a minute or more before.
 const RAW_LOSS_MIN_WEIGHT: f64 = 50.0;
@@ -394,9 +401,13 @@ impl AdaptiveController {
                     (1, PROBE_INTERVAL)
                 };
                 self.since_probe += 1;
-                if self.since_probe >= probe_interval
-                    || now_ms.saturating_sub(self.last_probe_ms) >= PROBE_MAX_GAP_MS
-                {
+                // The clock only adds probes to a flow that sends enough
+                // objects between them, and never where repair is too slow
+                // for anything but copies.
+                let timed = !forced
+                    && self.since_probe >= PROBE_MIN_OBJECTS
+                    && now_ms.saturating_sub(self.last_probe_ms) >= PROBE_MAX_GAP_MS;
+                if self.since_probe >= probe_interval || timed {
                     self.since_probe = 0;
                     self.last_probe_ms = now_ms;
                     return 0;
@@ -410,9 +421,13 @@ impl AdaptiveController {
             // at f of the wire: 1/loss copies per loss avoided (20 at 5%,
             // 100 at 1%), where a retransmission costs one (#522). Unless an
             // operator set a floor, they wait for ARQ.
-            if self.ratio <= f32::EPSILON || (source_symbols == 1 && self.min_ratio <= f32::EPSILON)
-            {
+            if self.ratio <= f32::EPSILON {
                 self.parity_credit = 0.0;
+                return 0;
+            }
+            // Leaves the credit alone: multi-symbol objects between them
+            // keep earning their parity.
+            if source_symbols == 1 && self.min_ratio <= f32::EPSILON {
                 return 0;
             }
             let ratio = if self.initialized {
@@ -1024,15 +1039,30 @@ mod tests {
         let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
         c.set_proactive(true);
         c.observe_unprotected(20, 1_000);
-        // One object every 10 ms: far fewer than PROBE_INTERVAL per gap.
-        let bare: u32 = (1..=100u64)
-            .map(|i| u32::from(c.next_repair_count(1, i * 10) == 0))
+        // One object a millisecond: far fewer than PROBE_INTERVAL per gap,
+        // so the clock sets the pace, one probe every PROBE_MAX_GAP_MS.
+        let bare: u32 = (1..=200u64)
+            .map(|i| u32::from(c.next_repair_count(1, i) == 0))
             .sum();
-        assert_eq!(
-            u64::from(bare),
-            1_000 / PROBE_MAX_GAP_MS,
-            "one probe per gap"
-        );
+        assert_eq!(u64::from(bare), 200 / PROBE_MAX_GAP_MS, "one probe per gap");
+        // One every 50 ms (interactive TCP): a probe only every
+        // PROBE_MIN_OBJECTS objects, so most stay protected.
+        let mut slow = AdaptiveController::new_for(FlowClass::Bulk.params());
+        slow.set_proactive(true);
+        slow.observe_unprotected(20, 1_000);
+        let bare_slow: u32 = (1..=96u64)
+            .map(|i| u32::from(slow.next_repair_count(1, i * 50) == 0))
+            .sum();
+        assert_eq!(bare_slow, 96 / PROBE_MIN_OBJECTS);
+        // Where repair is too slow, copies are forced and the clock adds no
+        // probes: only the count does.
+        let mut forced = AdaptiveController::new_for(FlowClass::Bulk.params());
+        forced.set_too_long_to_repair(true);
+        forced.observe_unprotected(100, 1_000);
+        let bare_forced: u32 = (1..=96u64)
+            .map(|i| u32::from(forced.next_repair_count(1, i * 50) == 0))
+            .sum();
+        assert_eq!(bare_forced, 0, "a long, lossy path keeps every copy");
         // At a high rate the count still rules.
         let mut f = AdaptiveController::new_for(FlowClass::Bulk.params());
         f.set_proactive(true);
@@ -1054,6 +1084,9 @@ mod tests {
         let weight = c.raw_loss.1;
         c.decay_raw_loss(RAW_LOSS_HALF_LIFE_MS / 8 - 1);
         assert!((c.raw_loss.1 - weight).abs() < 1e-9, "too soon to decay");
+        let mut edge = c.clone();
+        edge.decay_raw_loss(RAW_LOSS_HALF_LIFE_MS / 8);
+        assert!(edge.raw_loss.1 < weight, "decays once an eighth has passed");
         c.decay_raw_loss(RAW_LOSS_HALF_LIFE_MS);
         assert!(
             (c.raw_loss.1 - weight / 2.0).abs() < 1e-6,
@@ -1100,5 +1133,24 @@ mod tests {
         }
         assert!(!c.is_proactive(), "still copying after {ms} ms");
         assert!(ms < 20_000, "copies outlived the loss by {ms} ms");
+    }
+
+    /// One-symbol objects between multi-symbol ones (L2 frames, QUIC's pinned
+    /// symbol) must not wipe the parity credit the multi-symbol ones earn.
+    #[test]
+    fn one_symbol_objects_leave_the_parity_credit_alone() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        c.set_ratio(0.10);
+        let mut parity = 0;
+        for _ in 0..50 {
+            assert_eq!(c.next_repair_count(1, 0), 0);
+            parity += c.next_repair_count(2, 0);
+        }
+        assert_eq!(parity, 10, "2 symbols x 10% x 50 objects");
+        c.set_ratio(0.0);
+        assert_eq!(c.next_repair_count(2, 0), 0);
+        c.set_ratio(0.10);
+        let after: u32 = (0..4).map(|_| c.next_repair_count(2, 0)).sum();
+        assert_eq!(after, 0, "a clean spell still drops the credit");
     }
 }

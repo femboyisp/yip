@@ -628,9 +628,6 @@ pub struct PeerManager {
     pub scheduled_egress: VecDeque<ScheduledDatagram>,
     /// Reused scratch for the egress of one TUN packet before it joins the batch.
     tun_egress_scratch: Vec<EgressDatagram>,
-    /// Some established peer may owe copies on its copy line (#522): the end
-    /// of a TUN burst and the tick then visit every peer to send those due.
-    copies_owed: bool,
     /// RaptorQ symbol size passed to `DataPlane::new` at every establish site
     /// (3c.1 Task 2). Defaults to `1200` — the pre-3c.1 hardcode, byte-identical
     /// for raw/obf mode. QUIC mode (3c.1 Tasks 4/5) overrides it via
@@ -1004,7 +1001,6 @@ impl PeerManager {
             traffic_defense: TrafficDefenseConfig::default(),
             scheduled_egress: VecDeque::new(),
             tun_egress_scratch: Vec::new(),
-            copies_owed: false,
             data_symbol_size: DEFAULT_DATA_SYMBOL_SIZE,
             data_symbol_pinned: false,
             max_egress_len: None,
@@ -4178,10 +4174,9 @@ impl Dispatch for PeerManager {
                         else {
                             unreachable!("matched Established");
                         };
-                        let dp = epochs.current_mut();
-                        let item = dp.prepare_outbound_item(inner, i, now_ms);
-                        self.copies_owed |= dp.next_copy_due_ms().is_some();
-                        if let Some(item) = item {
+                        if let Some(item) =
+                            epochs.current_mut().prepare_outbound_item(inner, i, now_ms)
+                        {
                             let ct_len = item.pt_len.saturating_add(16);
                             let sym_count = ct_len
                                 .div_ceil(usize::from(item.params.symbol_size))
@@ -4293,21 +4288,34 @@ impl PeerManager {
     /// End of a TUN burst: append packets still in the crypto pools, and the
     /// copies now due (#522), to `out`.
     pub fn finish_tun(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>) {
-        if self.crypto_workers == 0 && !self.copies_owed {
+        if self.crypto_workers == 0 && !self.copies_owed() {
             return;
         }
+        self.flush_owed(now_ms, out, true);
+    }
+
+    /// Copies due on time alone (#522), for the tick: a copy owed to the last
+    /// packet of a flight, or to a retransmission, has no later packet to go
+    /// out behind.
+    fn tick_copies(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>) {
+        if self.copies_owed() {
+            self.flush_owed(now_ms, out, false);
+        }
+    }
+
+    /// Append every established peer's due copies, and with `pools` what its
+    /// crypto pool still holds, relay-wrapped and obfuscated, to `out`.
+    fn flush_owed(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>, pools: bool) {
         let mut fresh = std::mem::take(&mut self.tun_egress_scratch);
         fresh.clear();
-        let mut owed = false;
         for idx in 0..self.peers.len() {
             let start = fresh.len();
             if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
                 let dp = epochs.current_mut();
-                if self.crypto_workers > 0 {
+                if pools {
                     dp.finish_tun(now_ms, &mut fresh);
                 }
                 dp.take_copies(now_ms, &mut fresh);
-                owed |= dp.next_copy_due_ms().is_some();
             }
             self.metrics.record_fec_tx((fresh.len() - start) as u64);
             if self.peers[idx].relay {
@@ -4316,50 +4324,23 @@ impl PeerManager {
                 }
             }
         }
-        self.copies_owed = owed;
         self.wrap_tun_egress(&mut fresh, now_ms);
         out.append(&mut fresh);
         self.tun_egress_scratch = fresh;
     }
 
-    /// Copies due on time alone (#522), for the tick: a copy owed to the last
-    /// packet of a flight, or to a retransmission, has no later packet to go
-    /// out behind. Visits every established peer, since a retransmission's
-    /// copies are owed without any TUN traffic.
-    fn tick_copies(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>) {
-        let mut fresh = std::mem::take(&mut self.tun_egress_scratch);
-        fresh.clear();
-        let mut owed = false;
-        for idx in 0..self.peers.len() {
-            let start = fresh.len();
-            if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
-                let dp = epochs.current_mut();
-                dp.take_copies(now_ms, &mut fresh);
-                owed |= dp.next_copy_due_ms().is_some();
-            }
-            if fresh.len() == start {
-                continue;
-            }
-            self.metrics.record_fec_tx((fresh.len() - start) as u64);
-            if self.peers[idx].relay {
-                for dg in fresh.split_off(start) {
-                    fresh.extend(self.relay_wrap(idx, dg.bytes));
-                }
-            }
-        }
-        self.copies_owed = owed;
-        if !fresh.is_empty() {
-            self.wrap_tun_egress(&mut fresh, now_ms);
-            out.append(&mut fresh);
-        }
-        self.tun_egress_scratch = fresh;
+    /// Whether any established peer owes copies. Read from the peers rather
+    /// than kept as a flag, so copies owed by any path (a TUN packet, a
+    /// retransmission, a flush at a handshake, relay switch or rekey) count.
+    fn copies_owed(&self) -> bool {
+        self.peers.iter().any(|p| match &p.state {
+            PeerSessionState::Established(epochs) => epochs.current().next_copy_due_ms().is_some(),
+            _ => false,
+        })
     }
 
     /// Milliseconds until the earliest copy owed falls due on time alone.
     fn next_copy_delay_ms(&self, now_ms: u64) -> Option<u64> {
-        if !self.copies_owed {
-            return None;
-        }
         self.peers
             .iter()
             .filter_map(|p| match &p.state {
@@ -4659,9 +4640,7 @@ impl PeerManager {
                     unreachable!("just matched Established above");
                 };
                 let start_len = out.len();
-                let dp = epochs.current_mut();
-                dp.on_tun_into(inner, now_ms, out);
-                self.copies_owed |= dp.next_copy_due_ms().is_some();
+                epochs.current_mut().on_tun_into(inner, now_ms, out);
                 let added = out.len() - start_len;
                 self.metrics.record_fec_tx(added as u64);
                 self.handle_daita_egress_actions(idx, start_len, now_ms, out);
@@ -4673,9 +4652,7 @@ impl PeerManager {
                     unreachable!("just matched Established above");
                 };
                 let mut tmp = Vec::new();
-                let dp = epochs.current_mut();
-                dp.on_tun_into(inner, now_ms, &mut tmp);
-                self.copies_owed |= dp.next_copy_due_ms().is_some();
+                epochs.current_mut().on_tun_into(inner, now_ms, &mut tmp);
                 self.metrics.record_fec_tx(tmp.len() as u64);
                 tmp.into_iter().map(|d| d.bytes).collect()
             };

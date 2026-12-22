@@ -1114,6 +1114,9 @@ impl DataPlane {
         self.rtt = old.rtt.for_new_counters();
         self.detector.adopt_reorder_from(&old.detector);
         self.transport.adopt_controllers_from(&old.transport);
+        // The loss runs carry over; copies owed under the old keys do not.
+        self.copy_line.adopt_from(&mut old.copy_line);
+        old.copy_out.clear();
         self.gap_feedback_interval_ms = old.gap_feedback_interval_ms;
         self.last_loss_seen_ms = old.last_loss_seen_ms;
         old.reorder_passthrough = true;
@@ -1546,10 +1549,8 @@ impl DataPlane {
     /// copy line, and build any copies now due.
     fn object_sent(&mut self, counter: u64, copies: u32, now_ms: u64) {
         self.copy_line.on_sent(1);
-        if copies > 0 {
-            if let Some(now) = self.copy_line.schedule(counter, copies, false, now_ms) {
-                self.emit_copy(now, now_ms);
-            }
+        if let Some(now) = self.copy_line.schedule(counter, copies, false, now_ms) {
+            self.emit_copy(now, now_ms);
         }
         self.release_copies(now_ms);
     }
@@ -2554,6 +2555,9 @@ impl DataPlane {
                     self.copy_line
                         .observe_missing(&report.missing, self.session.stride());
                 }
+                // Copies already due go now, so only those still ahead of
+                // their time hold a NACK back.
+                self.release_copies(now_ms);
 
                 for &missing_counter in &report.missing {
                     if self
@@ -4413,7 +4417,7 @@ mod tests {
         assert!(a.copy_line.is_pending(0));
         // A NACK while the copies are owed waits for them.
         a.retx.mark_retransmitted(0, 0);
-        assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 400), 0);
+        assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 176), 0);
         let mut out = Vec::new();
         a.take_copies(175 + COPY_GAP_MS, &mut out);
         assert_eq!(out.len(), 1, "the first copy after the gap");
@@ -4468,6 +4472,24 @@ mod tests {
             0,
             "a copy is not a retransmission"
         );
+    }
+
+    /// #522: only a packet owing a copy, or of an ARQ class, is kept for
+    /// resending: a Default datagram without one is not.
+    #[test]
+    fn only_packets_owing_copies_or_arq_are_kept() {
+        let (mut a, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let inner = vec![0x44u8; 200];
+        let mut out = Vec::new();
+        a.on_tun_into(&inner, 10, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(
+            a.retx.get(0, 10).is_none(),
+            "Default, no copy owed: not kept"
+        );
+        a.transport.set_fec_repair_ratio(1.0);
+        a.on_tun_into(&inner, 11, &mut out);
+        assert!(a.retx.get(1, 11).is_some(), "a copy owed: kept to build it");
     }
 
     /// #522: with nothing more to send, a copy goes once its gap has passed,
@@ -4582,7 +4604,11 @@ mod tests {
             usize::try_from(RETX_BUDGET_START / per).unwrap(),
             "exactly the starting budget"
         );
-        assert_eq!(a.copy_line.len(), sent, "one copy owed per retransmission");
+        assert_eq!(
+            a.copy_line.len() + a.copy_out.len(),
+            sent,
+            "one copy per retransmission, owed or due"
+        );
         assert_eq!(feed_report(&mut a, &mut b, 1_999, vec![1_990], 50), 0);
 
         // Five packets sent earn the two symbols of one retransmission. The

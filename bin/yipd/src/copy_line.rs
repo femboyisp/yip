@@ -16,7 +16,7 @@
 //!
 //! Pure logic; the data plane builds and sends the copies.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, HashMap};
 
 /// Longest a copy waits for later traffic, per copy of the object: the
 /// second copy waits twice as long. Below the receiver's base reordering
@@ -51,10 +51,21 @@ pub struct PendingCopy {
     due_ms: u64,
 }
 
-/// Copies waiting to be sent, in order of the objects sent between.
+/// Copies waiting to be sent, indexed both by the object count and by the
+/// time they fall due, so whichever comes first releases them: a copy that is
+/// due on time never waits behind one that is not.
 #[derive(Debug, Clone)]
 pub struct CopyLine {
-    pending: VecDeque<PendingCopy>,
+    /// Owed copies by insertion id.
+    entries: HashMap<u64, PendingCopy>,
+    /// `(due_seq, id)` of every owed copy.
+    by_seq: BTreeSet<(u64, u64)>,
+    /// `(due_ms, id)` of every owed copy.
+    by_ms: BTreeSet<(u64, u64)>,
+    /// Owed copies per counter, for [`CopyLine::is_pending`].
+    per_counter: HashMap<u64, u32>,
+    /// Next insertion id.
+    next_id: u64,
     /// Objects sent to the peer so far.
     sent: u64,
     /// Mean length of the peer's reported loss runs, in counters, smoothed.
@@ -70,10 +81,22 @@ impl Default for CopyLine {
 impl CopyLine {
     pub fn new() -> Self {
         Self {
-            pending: VecDeque::new(),
+            entries: HashMap::new(),
+            by_seq: BTreeSet::new(),
+            by_ms: BTreeSet::new(),
+            per_counter: HashMap::new(),
+            next_id: 0,
             sent: 0,
             burst_run: 1.0,
         }
+    }
+
+    /// Take over from the line of an epoch a rekey supersedes: the path's
+    /// loss runs carry over; its owed copies, sealed under the old keys,
+    /// stay behind and are dropped.
+    pub fn adopt_from(&mut self, old: &mut Self) {
+        self.burst_run = old.burst_run;
+        old.clear();
     }
 
     /// Count `n` more objects sent to the peer.
@@ -119,48 +142,77 @@ impl CopyLine {
                 due_seq: self.sent.saturating_add(depth.saturating_mul(u64::from(k))),
                 due_ms: now_ms.saturating_add(COPY_GAP_MS.saturating_mul(u64::from(k))),
             };
-            // Mostly an append: later copies are due later.
-            let at = self.pending.partition_point(|p| p.due_seq <= copy.due_seq);
-            self.pending.insert(at, copy);
-            if self.pending.len() > MAX_PENDING {
-                overflow = self.pending.pop_front().or(overflow);
+            let id = self.next_id;
+            self.next_id += 1;
+            self.by_seq.insert((copy.due_seq, id));
+            self.by_ms.insert((copy.due_ms, id));
+            *self.per_counter.entry(counter).or_insert(0) += 1;
+            self.entries.insert(id, copy);
+            if self.entries.len() > MAX_PENDING {
+                let oldest = self.by_seq.first().map(|&(_, id)| id);
+                overflow = oldest.and_then(|id| self.remove(id)).or(overflow);
             }
         }
         overflow
     }
 
-    /// The next copy due at `now_ms`, if any.
-    pub fn pop_due(&mut self, now_ms: u64) -> Option<PendingCopy> {
-        let front = self.pending.front()?;
-        if front.due_seq <= self.sent || front.due_ms <= now_ms {
-            self.pending.pop_front()
-        } else {
-            None
+    /// Take copy `id` off the line.
+    fn remove(&mut self, id: u64) -> Option<PendingCopy> {
+        let copy = self.entries.remove(&id)?;
+        self.by_seq.remove(&(copy.due_seq, id));
+        self.by_ms.remove(&(copy.due_ms, id));
+        if let Some(n) = self.per_counter.get_mut(&copy.counter) {
+            *n -= 1;
+            if *n == 0 {
+                self.per_counter.remove(&copy.counter);
+            }
         }
+        Some(copy)
+    }
+
+    /// A copy due at `now_ms` (enough objects sent since, or its time
+    /// passed), if any: those due by count first, in the order they fell due.
+    pub fn pop_due(&mut self, now_ms: u64) -> Option<PendingCopy> {
+        let by_count = self
+            .by_seq
+            .first()
+            .filter(|&&(seq, _)| seq <= self.sent)
+            .map(|&(_, id)| id);
+        let id = by_count.or_else(|| {
+            self.by_ms
+                .first()
+                .filter(|&&(ms, _)| ms <= now_ms)
+                .map(|&(_, id)| id)
+        })?;
+        self.remove(id)
     }
 
     /// Whether a copy of `counter` is still waiting to go out.
     pub fn is_pending(&self, counter: u64) -> bool {
-        self.pending.iter().any(|p| p.counter == counter)
+        self.per_counter.contains_key(&counter)
     }
 
-    /// When the earliest copy falls due on time alone.
+    /// When the earliest copy falls due on time alone: whatever [`Self::pop_due`]
+    /// would not release before then waits for more objects or for this.
     pub fn next_due_ms(&self) -> Option<u64> {
-        self.pending.iter().map(|p| p.due_ms).min()
+        self.by_ms.first().map(|&(ms, _)| ms)
     }
 
     /// Copies waiting.
     pub fn len(&self) -> usize {
-        self.pending.len()
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.pending.is_empty()
+        self.entries.is_empty()
     }
 
     /// Forget every copy owed (the session they belong to is gone).
     pub fn clear(&mut self) {
-        self.pending.clear();
+        self.entries.clear();
+        self.by_seq.clear();
+        self.by_ms.clear();
+        self.per_counter.clear();
     }
 
     /// Fold in a loss report's missing counters: runs of counters `stride`
@@ -190,7 +242,9 @@ mod tests {
     fn a_copy_waits_for_depth_objects_then_goes() {
         let mut line = CopyLine::new();
         assert_eq!(line.depth(), MIN_DEPTH);
+        assert!(line.is_empty());
         assert!(line.schedule(7, 1, false, 0).is_none());
+        assert!(!line.is_empty());
         assert!(line.is_pending(7));
         assert!(!line.is_pending(8));
         line.on_sent(MIN_DEPTH - 1);
@@ -325,5 +379,65 @@ mod tests {
         line.clear();
         assert!(line.is_empty());
         assert_eq!(line.next_due_ms(), None);
+    }
+
+    /// A copy due on time is released even when the copy first by count is
+    /// not due: no copy waits behind another, and an empty `pop_due` means
+    /// the next deadline is still ahead (the event loop does not spin).
+    #[test]
+    fn a_copy_due_on_time_never_waits_behind_one_that_is_not() {
+        let mut line = CopyLine::new();
+        // Copy 2 of counter 1: due at 32 objects or 8 ms.
+        line.schedule(1, 2, false, 0);
+        assert_eq!(line.pop_due(COPY_GAP_MS).map(|c| c.index), Some(1));
+        // Counter 2 later, its copy due at 30 objects (before copy 2 of 1 by
+        // count) but 4 ms later in time.
+        line.on_sent(14);
+        line.schedule(2, 1, false, 6);
+        // At 8 ms copy 2 of counter 1 is due on time, though counter 2's copy
+        // is first by count and not due.
+        let c = line.pop_due(2 * COPY_GAP_MS).expect("due on time");
+        assert_eq!((c.counter, c.index), (1, 2));
+        assert_eq!(line.pop_due(2 * COPY_GAP_MS), None);
+        let next = line.next_due_ms().expect("one owed");
+        assert!(
+            next > 2 * COPY_GAP_MS,
+            "nothing poppable: the deadline is ahead"
+        );
+        assert_eq!(next, 6 + COPY_GAP_MS);
+        // A shrinking depth makes later copies due first by count.
+        line.burst_run = 32.0;
+        line.schedule(3, 1, false, 9);
+        line.burst_run = 1.0;
+        line.schedule(4, 1, false, 9);
+        line.on_sent(16);
+        assert_eq!(line.pop_due(9).map(|c| c.counter), Some(2), "30 <= 30");
+        assert_eq!(line.pop_due(9).map(|c| c.counter), Some(4), "also 30 <= 30");
+        assert_eq!(line.pop_due(9), None);
+        assert!(line.is_pending(3) && !line.is_pending(4));
+    }
+
+    #[test]
+    fn pending_counts_each_copy_of_a_counter() {
+        let mut line = CopyLine::new();
+        line.schedule(5, 2, false, 0);
+        assert!(line.is_pending(5));
+        assert!(line.pop_due(COPY_GAP_MS).is_some());
+        assert!(line.is_pending(5), "the second copy is still owed");
+        assert!(line.pop_due(2 * COPY_GAP_MS).is_some());
+        assert!(!line.is_pending(5));
+    }
+
+    #[test]
+    fn a_rekey_carries_the_loss_runs_and_drops_the_old_copies() {
+        let mut old = CopyLine::new();
+        old.burst_run = 6.0;
+        old.schedule(1, 1, false, 0);
+        let mut new = CopyLine::new();
+        new.adopt_from(&mut old);
+        assert!((new.burst_run() - 6.0).abs() < f64::EPSILON);
+        assert_eq!(new.depth(), 24);
+        assert!(old.is_empty() && !old.is_pending(1));
+        assert!(new.is_empty());
     }
 }
