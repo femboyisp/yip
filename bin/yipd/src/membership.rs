@@ -37,7 +37,7 @@ const CLOCK_SKEW_SECS: u64 = 300;
 /// 5-minute production grace; production leaves the var unset. Cached, so the
 /// value is stable for the process's lifetime (a mid-run change cannot shrink
 /// an already-honored validity window).
-fn clock_skew_secs() -> u64 {
+pub(crate) fn clock_skew_secs() -> u64 {
     static SKEW: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *SKEW.get_or_init(|| {
         std::env::var("YIP_CERT_SKEW_SECS")
@@ -75,11 +75,30 @@ const MAX_GOSSIP_RECORDS_LEN: usize = 1_392;
 ///   = 1 + 1 + 2 + 960 + 11 + 28 = 1003, well under 1200.
 const MAX_GOSSIP_DIGEST_ENTRIES: usize = 40;
 
-/// The `seq` a node's own record starts at. Zero is fine: a received record
-/// for our own `node_id` with a higher seq is an earlier run's (from before
-/// a restart), and `insert_if_newer` re-signs ours above it instead of
-/// adopting it; only *we* are the source of truth for our own record.
-const INITIAL_SEQ: u64 = 0;
+/// The lowest `seq` our own record may be signed at now: wall-clock Unix
+/// milliseconds. A node that restarts starts above every record it signed
+/// in an earlier run (unless the clock went back, or it re-signed more than
+/// once a millisecond), so peers holding the old record pull the new one;
+/// a seq counted from zero could reach the old run's value again with
+/// different content, and digests (which compare only seqs) would never
+/// move it. A received record for our own `node_id` with a higher seq is
+/// still an earlier run's: `insert_if_newer` re-signs ours above it.
+fn own_seq_floor() -> u64 {
+    #[cfg(test)]
+    if let Some(ms) = TEST_SEQ_FLOOR.with(std::cell::Cell::get) {
+        return ms;
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Replaces the wall clock in [`own_seq_floor`] on this test thread.
+    pub(crate) static TEST_SEQ_FLOOR: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
 
 /// A resolved member: its data-plane public key and last-known reachable
 /// endpoints (from the directory, i.e. gossip — not necessarily live).
@@ -285,6 +304,10 @@ pub struct Membership {
     /// Bumped whenever `by_v4` or `v4_contested` changes, so the peer
     /// manager re-checks the routes it installed for mesh IPv4s.
     v4_generation: u64,
+    /// The latest wall clock (Unix seconds) this directory was given
+    /// ([`Membership::sweep`]): a cert past `not_after` (and the skew) by
+    /// then owns no mesh IPv4.
+    clock_secs: u64,
     ca_pubkeys: Vec<[u8; 32]>,
     network_id: [u8; 16],
     roots: RootSet,
@@ -387,7 +410,7 @@ fn split_records(recs: impl Iterator<Item = Record>, max_len: usize) -> Vec<Goss
 impl Membership {
     /// Construct a fresh directory containing only this node's own record
     /// (built from `own_cert`/`own_endpoints`, signed with `own_sign_priv`,
-    /// starting at `INITIAL_SEQ`).
+    /// at [`own_seq_floor`]).
     pub fn new(
         ca_pubkeys: Vec<[u8; 32]>,
         network_id: [u8; 16],
@@ -399,7 +422,8 @@ impl Membership {
         let own_node_id = node_id(&own_cert.member_pubkey);
         let own_cert_stored = own_cert.clone();
         let own_endpoints_stored = own_endpoints.clone();
-        let own_record = build_signed_record(own_cert, own_endpoints, INITIAL_SEQ, &own_sign_priv);
+        let own_record =
+            build_signed_record(own_cert, own_endpoints, own_seq_floor(), &own_sign_priv);
         let signer = Arc::new(Mutex::new(SignerView {
             cert: own_cert_stored.clone(),
             endpoints: own_endpoints_stored.clone(),
@@ -411,6 +435,7 @@ impl Membership {
             by_v4: HashMap::new(),
             v4_contested: std::collections::HashSet::new(),
             v4_generation: 0,
+            clock_secs: 0,
             ca_pubkeys,
             network_id,
             roots,
@@ -484,10 +509,10 @@ impl Membership {
         self.resign_own_after(seq)
     }
 
-    /// Like [`resign_own`](Self::resign_own), at `seq + 1` (`INITIAL_SEQ`
-    /// for `None`).
+    /// Like [`resign_own`](Self::resign_own), above `seq` and at least at
+    /// [`own_seq_floor`].
     fn resign_own_after(&mut self, seq: Option<u64>) -> Record {
-        let next_seq = seq.map_or(INITIAL_SEQ, |s| s.saturating_add(1));
+        let next_seq = seq.map_or(0, |s| s.saturating_add(1)).max(own_seq_floor());
         let rec = build_signed_record(
             self.own_cert.clone(),
             self.own_endpoints.clone(),
@@ -662,15 +687,35 @@ impl Membership {
         ))
     }
 
-    /// Who owns mesh IPv4 `addr` in the directory (see `by_v4`).
+    /// Who owns mesh IPv4 `addr` in the directory (see `by_v4`). An owner
+    /// whose cert has expired by the latest wall clock seen (it is evicted
+    /// at the next [`sweep`](Self::sweep)) owns nothing: no owner.
     pub fn v4_claim(&self, addr: &std::net::Ipv4Addr) -> V4Claim {
         if self.v4_contested.contains(addr) {
             return V4Claim::Contested;
         }
         match self.by_v4.get(addr).and_then(|nid| self.directory.get(nid)) {
+            Some(rec) if self.expired(&rec.cert) => V4Claim::Contested,
             Some(rec) => V4Claim::Owner(rec.cert.member_pubkey),
             None => V4Claim::Unclaimed,
         }
+    }
+
+    /// Whether `cert` is past its `not_after` (and the clock skew) at the
+    /// latest wall clock this directory was given.
+    fn expired(&self, cert: &Cert) -> bool {
+        cert.not_after.saturating_add(clock_skew_secs()) < self.clock_secs
+    }
+
+    /// Evict every record whose cert has expired at `now` (WALL-CLOCK
+    /// seconds), and recompute the mesh IPv4s they held. Runs on every
+    /// ingested record and periodically from the gossip tick: in a
+    /// converged mesh no records arrive, only digests, so an expired
+    /// owner would otherwise keep its address. Returns whether anything
+    /// was evicted.
+    pub fn sweep(&mut self, now: u64) -> bool {
+        self.clock_secs = self.clock_secs.max(now);
+        self.sweep_expired(now)
     }
 
     /// Whether a route to `addr` may point at `pubkey`: it owns the address,
@@ -728,7 +773,7 @@ impl Membership {
     ///
     /// Returns whether the directory changed (insert or eviction).
     pub fn ingest_record(&mut self, rec: Record, now: u64) -> bool {
-        let mut changed = self.sweep_expired(now);
+        let mut changed = self.sweep(now);
 
         if self.verify_record(&rec, now) {
             changed |= self.insert_if_newer(rec);
@@ -888,19 +933,21 @@ impl Membership {
     }
 
     /// Recompute who owns mesh IPv4 `v4` from every record that claims it:
-    /// the cert with the latest `not_before` (the one issued last, so a
-    /// reassigned address follows its new holder while the old cert is
-    /// still valid). Two certs issued at the same second leave it with no
-    /// owner rather than picking one. Depends only on the certs, so neither
-    /// gossip order nor a `seq` bump can move it.
+    /// the cert leased the address last ([`Cert::v4_claim_rank`]: its
+    /// CA-signed lease time, which a renewal carries over unchanged, so an
+    /// old holder renewing does not take a reassigned address back; a cert
+    /// with no lease time ranks below one with, and by `not_before` among
+    /// its kind). Two certs of equal rank leave it with no owner rather
+    /// than picking one. Depends only on the certs, so neither gossip
+    /// order nor a `seq` bump can move it.
     fn recompute_v4(&mut self, v4: std::net::Ipv4Addr) {
-        let mut best: Option<(u64, NodeId)> = None;
+        let mut best: Option<((bool, u64), NodeId)> = None;
         let mut tied = false;
         for (nid, rec) in &self.directory {
-            if rec.cert.node_ipv4().map(|(a, _)| a) != Some(v4) {
+            if rec.cert.node_ipv4().map(|(a, _)| a) != Some(v4) || self.expired(&rec.cert) {
                 continue;
             }
-            let nb = rec.cert.not_before;
+            let nb = rec.cert.v4_claim_rank();
             match best {
                 Some((b, _)) if nb < b => {}
                 Some((b, _)) if nb == b => tied = true,
@@ -1117,6 +1164,8 @@ mod tests {
 
     #[test]
     fn a_learned_address_is_published_in_a_re_signed_record() {
+        // A frozen clock: each re-sign is exactly one seq up.
+        TEST_SEQ_FLOOR.with(|c| c.set(Some(0)));
         // #527: the agreed NAT address joins the signed record, under a
         // higher seq so the digest carries it to every member.
         let ca = ca_key(1);
@@ -1159,12 +1208,14 @@ mod tests {
         assert!(m.publishes_endpoints());
     }
 
-    /// After a restart our record starts again at `INITIAL_SEQ`, while
-    /// peers still hold the last run's, at a higher `seq`, with its old
-    /// learned address. That record must not come back as ours: we re-sign
-    /// what we publish now above it, and gossip carries that instead.
+    /// Peers hold an earlier run's record of ours at a higher `seq` than
+    /// we start at now (our clock went back across the restart), with its
+    /// old learned address. That record must not come back as ours: we
+    /// re-sign what we publish now above it, and gossip carries that
+    /// instead.
     #[test]
     fn an_earlier_runs_own_record_is_outranked_not_adopted() {
+        TEST_SEQ_FLOOR.with(|c| c.set(Some(0)));
         let ca = ca_key(1);
         let net = [7u8; 16];
         let (mut m, own_nid) = fresh_membership(&ca, net, 10);
@@ -1189,6 +1240,54 @@ mod tests {
         assert_eq!(own_record(&m).seq, 8);
     }
 
+    /// A NATed node re-signs once (a learned address) and restarts; soon
+    /// after it learns a new address and re-signs once again. Counted from
+    /// zero both runs reach seq 1, and a peer holding the old run's seq 1
+    /// would never pull the new one. Seeded from the clock, the new run's
+    /// record is above every old one, and the peer's digest exchange pulls
+    /// it.
+    #[test]
+    fn a_restarted_nodes_new_record_replaces_the_old_run_at_its_peers() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let (mut peer, _) = fresh_membership(&ca, net, 20);
+        let old_nat: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let new_nat: SocketAddr = "198.51.100.77:443".parse().unwrap();
+        let deliver = |from: &mut Membership, to: &mut Membership, t: u64| {
+            // `from` digests, `to` pulls, `from` answers, `to` ingests.
+            for d in from.tick_digest(t, false) {
+                for pull in to.on_gossip(d, 500) {
+                    for recs in from.on_gossip(pull, 500) {
+                        assert!(to.on_gossip(recs, 500).is_empty());
+                    }
+                }
+            }
+        };
+        let ep = |m: &Membership, pk: &[u8; 32]| m.record_for(pk).unwrap().endpoints.clone();
+
+        TEST_SEQ_FLOOR.with(|c| c.set(Some(1_000)));
+        let (mut run1, _) = fresh_membership(&ca, net, 10);
+        TEST_SEQ_FLOOR.with(|c| c.set(Some(1_005)));
+        assert!(run1.set_learned_endpoints(&[old_nat]).is_some());
+        deliver(&mut run1, &mut peer, 0);
+        let me = run1.own_cert().member_pubkey;
+        assert!(ep(&peer, &me).contains(&old_nat));
+
+        // Restart, a few seconds later: a new run, a new address.
+        TEST_SEQ_FLOOR.with(|c| c.set(Some(4_000)));
+        let (mut run2, _) = fresh_membership(&ca, net, 10);
+        assert!(run2.set_learned_endpoints(&[new_nat]).is_some());
+        assert!(own_record(&run2).seq > own_record(&run1).seq);
+        deliver(&mut run2, &mut peer, 0);
+        assert!(ep(&peer, &me).contains(&new_nat));
+        assert!(!ep(&peer, &me).contains(&old_nat));
+
+        // A re-sign within the same millisecond still moves seq up.
+        let seq = own_record(&run2).seq;
+        assert!(run2.set_learned_endpoints(&[]).is_some());
+        assert_eq!(own_record(&run2).seq, seq + 1);
+    }
+
     /// A renewed cert reaches the registration signers handed out before.
     #[test]
     fn a_registration_signer_follows_a_renewed_cert() {
@@ -1206,8 +1305,9 @@ mod tests {
             2_000_000,
         );
         assert_ne!(signer.sign(1).cert, renewed);
+        let before = own_record(&m).seq;
         let rec = m.update_own_cert(renewed.clone());
-        assert_eq!(rec.seq, INITIAL_SEQ + 1);
+        assert!(rec.seq > before);
         assert_eq!(signer.sign(2).cert, renewed);
     }
 
@@ -1501,6 +1601,83 @@ mod tests {
         )
     }
 
+    /// Like [`v4_record`], the cert issued at `not_before` and carrying
+    /// the lease time `leased_at` (`None`: a cert from before lease times).
+    fn leased_v4_record(
+        ca: &SigningKey,
+        net: [u8; 16],
+        v4: std::net::Ipv4Addr,
+        member: u8,
+        not_before: u64,
+        leased_at: Option<u64>,
+        seq: u64,
+    ) -> Record {
+        let sk = SigningKey::from_bytes(&[member.wrapping_add(1); 32]);
+        let mut c = make_cert(
+            ca,
+            [member; 32],
+            sk.verifying_key().to_bytes(),
+            net,
+            not_before,
+            1_000_000,
+        );
+        c.set_node_ipv4(v4, 24);
+        if let Some(at) = leased_at {
+            c.set_v4_leased_at(at);
+        }
+        c.ca_sig = ca.sign(&cert_signing_body(&c)).to_bytes();
+        build_signed_record(
+            c,
+            vec!["192.0.2.5:443".parse().unwrap()],
+            seq,
+            &sk.to_bytes(),
+        )
+    }
+
+    /// The address moved from O (leased at 100) to N (leased at 200). O
+    /// renews: the CA re-issues its cert with a later `not_before` and the
+    /// same tags, lease time included. Gossiped, the renewal does not take
+    /// the address back, in either order; nor does a renewal of a cert from
+    /// before lease times, which cannot gain one.
+    #[test]
+    fn a_renewal_does_not_take_back_a_reassigned_ipv4() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let v4 = std::net::Ipv4Addr::new(10, 99, 0, 7);
+        let o = |nb, seq| leased_v4_record(&ca, net, v4, 30, nb, Some(100), seq);
+        let n = leased_v4_record(&ca, net, v4, 31, 200, Some(200), 1);
+        let gossip = |m: &mut Membership, r: Record| {
+            assert!(m.on_gossip(GossipMsg::Records(vec![r]), 500).is_empty());
+        };
+        for o_first in [true, false] {
+            let (mut m, _) = fresh_membership(&ca, net, 10);
+            if o_first {
+                gossip(&mut m, o(100, 1));
+                gossip(&mut m, n.clone());
+            } else {
+                gossip(&mut m, n.clone());
+                gossip(&mut m, o(100, 1));
+            }
+            assert_eq!(v4_owner(&m, &v4), Some([31u8; 32]));
+            gossip(&mut m, o(300, 2));
+            assert_eq!(m.record_for(&[30u8; 32]).unwrap().cert.not_before, 300);
+            assert_eq!(v4_owner(&m, &v4), Some([31u8; 32]), "the renewal");
+            assert!(!m.may_route_v4(&v4, &[30u8; 32]));
+        }
+        // O's cert predates lease times: renewing it gives a later
+        // `not_before` but no lease, and N's leased cert still wins.
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        gossip(&mut m, n);
+        gossip(&mut m, leased_v4_record(&ca, net, v4, 30, 400, None, 1));
+        assert_eq!(v4_owner(&m, &v4), Some([31u8; 32]));
+        // A later lease (the address re-leased to O) does move it.
+        gossip(
+            &mut m,
+            leased_v4_record(&ca, net, v4, 30, 450, Some(450), 2),
+        );
+        assert_eq!(v4_owner(&m, &v4), Some([30u8; 32]));
+    }
+
     fn v4_owner(m: &Membership, v4: &std::net::Ipv4Addr) -> Option<[u8; 32]> {
         m.resolve_v4(v4).map(|(info, _)| info.pubkey)
     }
@@ -1582,6 +1759,50 @@ mod tests {
 
     /// The owner leaves (evicted, or its cert expires): the address goes
     /// to the next-newest claimant, not left pointing at nobody.
+    /// Our own record is never evicted, but once our cert has expired (past
+    /// `not_after` and the skew) it owns no mesh IPv4 in our directory, and
+    /// a valid claimant arriving later owns it instead.
+    #[test]
+    fn an_expired_cert_owns_no_ipv4_even_unswept() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let v4 = std::net::Ipv4Addr::new(10, 99, 0, 9);
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+        let mut own = make_cert(
+            &ca,
+            [10u8; 32],
+            sk.verifying_key().to_bytes(),
+            net,
+            0,
+            1_000,
+        );
+        own.set_node_ipv4(v4, 24);
+        own.set_v4_leased_at(0);
+        own.ca_sig = ca.sign(&cert_signing_body(&own)).to_bytes();
+        let mut m = Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            net,
+            own,
+            sk.to_bytes(),
+            empty_roots(),
+            vec![],
+        );
+        let edge = 1_000 + clock_skew_secs();
+        m.sweep(edge);
+        assert_eq!(
+            m.v4_claim(&v4),
+            V4Claim::Owner([10u8; 32]),
+            "valid to the second"
+        );
+        m.sweep(edge + 1);
+        assert!(m.record_for(&[10u8; 32]).is_some(), "ours is kept");
+        assert_eq!(m.v4_claim(&v4), V4Claim::Contested, "but owns nothing");
+        // An older lease, still valid, now wins over the expired newer one.
+        let other = leased_v4_record(&ca, net, v4, 30, 100, None, 1);
+        assert!(m.ingest_record(other, edge + 1));
+        assert_eq!(m.v4_claim(&v4), V4Claim::Owner([30u8; 32]));
+    }
+
     #[test]
     fn the_ipv4_owner_is_recomputed_when_the_winner_leaves() {
         let ca = ca_key(1);
@@ -1871,9 +2092,9 @@ mod tests {
 
         let unknown_nid = [0xabu8; 16];
         let digest = GossipMsg::Digest(vec![
-            (unknown_nid, 1),       // we lack this entirely
-            (known_nid, 9),         // we only have seq 5, digest claims 9 (stale)
-            (own_nid, INITIAL_SEQ), // we're already at least this fresh
+            (unknown_nid, 1),              // we lack this entirely
+            (known_nid, 9),                // we only have seq 5, digest claims 9 (stale)
+            (own_nid, own_record(&m).seq), // we're already at least this fresh
         ]);
         let resp = m.on_gossip(digest, 500);
         assert_eq!(resp.len(), 1);

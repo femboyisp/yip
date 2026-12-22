@@ -68,13 +68,16 @@ impl ReflexiveTracker {
             return false;
         }
         if !self.obs.contains_key(&peer) && self.obs.len() >= MAX_OBSERVERS {
-            if let Some(oldest) = self
+            // Make room at the cost of the report that matters least: a
+            // dropped peer's before a live one's, a member's before a
+            // root's (whose report agreement needs), then the oldest.
+            if let Some(victim) = self
                 .obs
                 .iter()
-                .min_by_key(|(_, o)| o.at_ms)
+                .min_by_key(|(p, o)| (self.roots.contains(*p), o.dropped_ms.is_none(), o.at_ms))
                 .map(|(p, _)| *p)
             {
-                self.obs.remove(&oldest);
+                self.obs.remove(&victim);
             }
         }
         self.obs.insert(
@@ -442,6 +445,34 @@ mod tests {
         // Dropping an unknown peer is a no-op.
         t.session_dropped(&peer(9), 0);
         assert_eq!(t.observers(), 0);
+    }
+
+    /// At the cap, a dropped member's report goes first, then a live
+    /// member's, and a root's last, oldest first within each.
+    #[test]
+    fn the_cap_evicts_dropped_then_member_reports_before_a_roots() {
+        let mut t = ReflexiveTracker::new();
+        t.set_roots([peer(0)]);
+        // The root reports first, so it is the oldest.
+        t.observe(peer(0), a(NAT), 0);
+        for i in 1..MAX_OBSERVERS {
+            t.observe(
+                peer(u8::try_from(i).unwrap()),
+                a(NAT),
+                u64::try_from(i).unwrap(),
+            );
+        }
+        t.session_dropped(&peer(40), 100);
+        t.observe(peer(200), a(NAT), 200);
+        assert!(
+            !t.has_report(&peer(40)),
+            "the dropped member's, not older live ones"
+        );
+        assert!(t.has_report(&peer(1)));
+        t.observe(peer(201), a(NAT), 201);
+        assert!(!t.has_report(&peer(1)), "then the oldest member's");
+        assert!(t.has_report(&peer(0)), "not the root's, older still");
+        assert_eq!(t.observers(), MAX_OBSERVERS);
     }
 
     #[test]

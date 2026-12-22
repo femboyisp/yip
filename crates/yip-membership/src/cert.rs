@@ -60,6 +60,13 @@ pub const TAG_NODE_IPV4: u8 = 2;
 /// (`[count(1), (ipv4_octets(4), prefix_len(1)) * count]`).
 pub const TAG_ADVERTISED_ROUTES_V4: u8 = 3;
 
+/// Tag ID for when the CA leased the member its `node_ipv4`: Unix seconds,
+/// 8 bytes big-endian. Set at the certificate that first grants the
+/// address (a bootstrap-token enrolment or `yip-ca sign-cert`, both at its
+/// `not_before`); a renewal keeps every tag, so it carries the original
+/// lease time on and cannot make an old holder's claim look newer.
+pub const TAG_V4_LEASED_AT: u8 = 4;
+
 impl Cert {
     /// Retrieve the member's post-quantum encapsulation key from `tags` if present.
     pub fn pq_encaps_key(&self) -> Option<&[u8]> {
@@ -85,6 +92,31 @@ impl Cert {
             let o = addr.octets();
             self.tags
                 .push((TAG_NODE_IPV4, vec![o[0], o[1], o[2], o[3], prefix]));
+        }
+    }
+
+    /// When the CA leased this cert's `node_ipv4` ([`TAG_V4_LEASED_AT`]),
+    /// if the cert says (a malformed value counts as absent).
+    pub fn v4_leased_at(&self) -> Option<u64> {
+        let (_, val) = self.tags.iter().find(|(tag, _)| *tag == TAG_V4_LEASED_AT)?;
+        Some(u64::from_be_bytes(val.as_slice().try_into().ok()?))
+    }
+
+    /// Set (or replace) [`TAG_V4_LEASED_AT`].
+    pub fn set_v4_leased_at(&mut self, at: u64) {
+        self.tags.retain(|(tag, _)| *tag != TAG_V4_LEASED_AT);
+        self.tags
+            .push((TAG_V4_LEASED_AT, at.to_be_bytes().to_vec()));
+    }
+
+    /// Who wins a mesh IPv4 that several valid certs claim: the larger key.
+    /// A cert with a lease time beats one without (a holder from before
+    /// lease times, whose renewals cannot add one); between two, the later
+    /// lease wins; between two without, the later `not_before`.
+    pub fn v4_claim_rank(&self) -> (bool, u64) {
+        match self.v4_leased_at() {
+            Some(at) => (true, at),
+            None => (false, self.not_before),
         }
     }
 
@@ -453,6 +485,41 @@ impl RootSet {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    /// The lease time round-trips; a malformed value counts as none; and a
+    /// claim with a lease time outranks one without, whatever the dates.
+    #[test]
+    fn a_lease_time_ranks_a_mesh_ipv4_claim() {
+        let mut c = Cert {
+            version: 1,
+            member_pubkey: [1; 32],
+            member_sign_pubkey: [2; 32],
+            network_id: [3; 16],
+            not_before: 500,
+            not_after: 900,
+            tags: vec![],
+            ca_sig: [0; 64],
+        };
+        assert_eq!(c.v4_leased_at(), None);
+        assert_eq!(c.v4_claim_rank(), (false, 500));
+        c.set_v4_leased_at(100);
+        c.set_v4_leased_at(120);
+        assert_eq!(c.v4_leased_at(), Some(120), "replaced, not added");
+        assert_eq!(
+            c.tags
+                .iter()
+                .filter(|(t, _)| *t == TAG_V4_LEASED_AT)
+                .count(),
+            1
+        );
+        assert_eq!(c.v4_claim_rank(), (true, 120));
+        let mut buf = Vec::new();
+        c.encode(&mut buf);
+        assert_eq!(Cert::decode(&buf).unwrap().v4_leased_at(), Some(120));
+        assert!((true, 1) > (false, u64::MAX), "a lease beats none");
+        c.tags = vec![(TAG_V4_LEASED_AT, vec![0; 7])];
+        assert_eq!(c.v4_leased_at(), None, "malformed");
+    }
     use getrandom::SysRng;
     use rand_core::UnwrapErr;
 

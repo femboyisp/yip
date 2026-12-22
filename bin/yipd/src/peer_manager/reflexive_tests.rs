@@ -159,6 +159,8 @@ fn the_responder_reports_where_a_direct_init_came_from() {
 
 #[test]
 fn two_peers_agreeing_publish_the_address_in_a_re_signed_record() {
+    // A frozen clock: each re-sign is exactly one seq up.
+    crate::membership::TEST_SEQ_FLOOR.with(|c| c.set(Some(0)));
     let (mut a, mut r1, mut r2) = mesh();
     let (eps, seq0) = own_endpoints(&a);
     assert!(eps.is_empty());
@@ -214,6 +216,8 @@ fn advertise_overrides_the_learned_address() {
 
 #[test]
 fn a_dropped_session_takes_its_report_with_it_after_a_grace_period() {
+    // A frozen clock: each re-sign is exactly one seq up.
+    crate::membership::TEST_SEQ_FLOOR.with(|c| c.set(Some(0)));
     let (mut a, mut r1, mut r2) = mesh();
     assert!(dial(&mut a, &mut r1, A_NAT, 0));
     assert!(dial(&mut a, &mut r2, A_NAT, 10));
@@ -707,6 +711,23 @@ fn learn_address_false_counts_no_report_and_dials_no_root() {
     assert!(a.pm.tick_egress.iter().all(|d| d.dst != r2.ep));
 }
 
+/// Turning learning off (what a reload with `learn_address=false` does)
+/// withdraws an address already published, not just future reports.
+#[test]
+fn turning_learning_off_unpublishes_the_learned_address() {
+    let (mut a, mut r1, mut r2) = mesh();
+    assert!(dial(&mut a, &mut r1, A_NAT, 0));
+    assert!(dial(&mut a, &mut r2, A_NAT, 0));
+    let (eps, seq) = own_endpoints(&a);
+    assert_eq!(eps, vec![nat()]);
+    a.pm.set_learn_address(false);
+    let (eps, after) = own_endpoints(&a);
+    assert!(eps.is_empty(), "withdrawn");
+    assert!(after > seq, "in a re-signed record");
+    assert_eq!(a.pm.reflexive.observers(), 0);
+    assert!(a.pm.reflexive.agreed().is_empty());
+}
+
 #[test]
 fn learn_address_is_configurable_and_on_by_default() {
     let base = "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
@@ -838,12 +859,32 @@ fn a_member_that_fails_the_cert_check_contributes_nothing() {
 /// root's msg2 as sent (under the network key), with its type and body
 /// length.
 fn obf_msg2_from_pq_root(seen_as: &str) -> (Node, Node, Vec<u8>, u8, usize) {
-    let mut r1 = node_with_pq_cert(
+    obf_msg2_from_root(seen_as, 0)
+}
+
+/// Like [`obf_msg2_from_pq_root`], the root's cert also advertising
+/// `routes` IPv4 subnets (each makes it larger).
+fn obf_msg2_from_root(seen_as: &str, routes: u8) -> (Node, Node, Vec<u8>, u8, usize) {
+    let mut r1 = node_with_cert(
         18,
         "203.0.113.1:443",
         vec!["203.0.113.1:443".parse().unwrap()],
         &[],
-        true,
+        false,
+        |kp, cert| {
+            let (ek, _) =
+                yip_crypto::derive_pq_keypair(&kp.private, yip_crypto::PqKemAlgorithm::default());
+            cert.tags.push((
+                yip_membership::cert::TAG_PQ_ENCAPS_KEY,
+                ek.as_bytes().to_vec(),
+            ));
+            if routes > 0 {
+                let subnets: Vec<_> = (0..routes)
+                    .map(|i| (Ipv4Addr::new(10, 60, i, 0), 24))
+                    .collect();
+                cert.set_advertised_routes_v4(&subnets);
+            }
+        },
     );
     let mut a = node(19, "192.168.1.2:443", Vec::new(), &[(&r1, ())]);
     let psk = [0x42u8; 32];
@@ -876,11 +917,33 @@ fn obf_msg2_from_pq_root(seen_as: &str) -> (Node, Node, Vec<u8>, u8, usize) {
 /// IPv6 field would (1430 bytes); the root leaves it out.
 #[test]
 fn an_obfuscated_msg2_keeps_room_for_padding_with_an_ipv6_initiator() {
-    let (_, _, wire, ptype, body_len) = obf_msg2_from_pq_root("[2001:db8:1::10]:443");
+    let (_, r1, wire, ptype, body_len) = obf_msg2_from_pq_root("[2001:db8:1::10]:443");
     assert!(wire.len() <= OBF_MTU_BUDGET, "{} bytes", wire.len());
+    assert!(r1.pm.obf_report_dropped_logged, "the drop is logged");
     assert!(
         obf_pad_max(ptype, body_len + 1) > 0,
         "room for padding: a {body_len}-byte msg2"
+    );
+}
+
+/// A cert too large for an obfuscated msg2 to be padded anyway (a PQ key
+/// and advertised routes): the address field costs no padding there, so it
+/// stays, and the initiator still learns its address.
+#[test]
+fn an_obfuscated_msg2_past_the_budget_anyway_keeps_the_report() {
+    let (mut a, r1, wire, ptype, body_len) = obf_msg2_from_root("[2606:4700::10]:443", 3);
+    assert!(wire.len() > OBF_MTU_BUDGET, "{} bytes", wire.len());
+    assert_eq!(obf_pad_max(ptype, body_len + 1), 0, "no padding either way");
+    assert!(!r1.pm.obf_report_dropped_logged, "nothing dropped");
+    let _ = a.pm.on_udp(r1.ep, &wire, 0);
+    let i = a.pm.index_of_pubkey(&r1.kp.public).unwrap();
+    assert!(matches!(
+        a.pm.peers[i].state,
+        PeerSessionState::Established(_)
+    ));
+    assert!(
+        a.pm.reflexive.has_report(&r1.kp.public),
+        "r1 reported a's address"
     );
 }
 
@@ -1165,6 +1228,16 @@ const CLAIMED_V4: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 9);
 /// rival record claiming the same address, issued at `rival_not_before`:
 /// before 150 `m` owns the address, after it `m`'s cert is superseded.
 fn claimed_v4_pair(rival_not_before: u64) -> (Node, Node) {
+    let (mut a, m) = claimed_v4_dir(rival_not_before);
+    a.pm.admit_member(m.kp.public, vec![m.ep], 0);
+    (a, m)
+}
+
+/// The rival's key in [`claimed_v4_pair`].
+const RIVAL_PK: [u8; 32] = [43u8; 32];
+
+/// [`claimed_v4_pair`] before `a` admits `m`.
+fn claimed_v4_dir(rival_not_before: u64) -> (Node, Node) {
     let mut a = node(
         41,
         "203.0.113.41:443",
@@ -1193,10 +1266,9 @@ fn claimed_v4_pair(rival_not_before: u64) -> (Node, Node) {
     let dir = a.pm.membership.as_mut().unwrap();
     assert!(dir.ingest_record(m_record, now_secs()));
     assert!(dir.ingest_record(
-        v4_record([43u8; 32], 43, CLAIMED_V4, rival_not_before),
+        v4_record(RIVAL_PK, 43, CLAIMED_V4, rival_not_before),
         now_secs()
     ));
-    a.pm.admit_member(m.kp.public, vec![m.ep], 0);
     (a, m)
 }
 
@@ -1299,4 +1371,225 @@ fn a_relayed_resp_routes_a_mesh_ipv4_only_for_its_owner() {
         !relayed_resp_routes_claimed_v4(200),
         "m's cert is superseded"
     );
+}
+
+/// Shard 0 (`a`, with the directory) and a worker shard, which has none:
+/// it takes `m`'s routes from shard 0's epoch message, and later route
+/// changes from shard 0's `CertRoutesV4`.
+fn shard0_and_worker(rival_not_before: u64) -> (Node, Node, PeerManager) {
+    let (mut a, mut m) = claimed_v4_pair(rival_not_before);
+    a.pm.set_num_shards(2);
+    assert!(dial(&mut a, &mut m, "203.0.113.41:443", 0));
+    let mut worker = PeerManager::new(
+        a.kp.private,
+        a.kp.public,
+        &[PeerConfig {
+            public_key: m.kp.public,
+            endpoint: Some(m.ep),
+            alias: None,
+            kem: None,
+            pq_public_key: None,
+        }],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    worker.set_shard_id(1);
+    worker.set_num_shards(2);
+    let epochs = a.pm.drain_new_epochs();
+    assert!(!epochs.is_empty());
+    for e in &epochs {
+        worker.install_shard_epoch(e, 10);
+    }
+    (a, m, worker)
+}
+
+/// Deliver shard 0's queued messages to the worker, as the loop does.
+fn to_worker(a: &mut Node, worker: &mut PeerManager) {
+    let msgs: Vec<_> = a.pm.drain_shard_msgs().collect();
+    for msg in msgs {
+        if let crate::sharding::ShardMsg::CertRoutesV4 { peer_pk, routes } = msg {
+            worker.set_shard_cert_routes(peer_pk, routes);
+        }
+    }
+}
+
+#[test]
+fn a_worker_shard_routes_a_mesh_ipv4_only_while_shard_0_does() {
+    // Superseded from the start: shard 0 never routed the address to `m`,
+    // so neither does the worker.
+    let (a, m, worker) = shard0_and_worker(200);
+    assert_ne!(a.pm.route_table_v4.lookup(CLAIMED_V4), Some(m.kp.public));
+    assert_ne!(worker.route_table_v4.lookup(CLAIMED_V4), Some(m.kp.public));
+
+    // `m` owns it, then a newer lease reaches shard 0's directory: shard 0
+    // withdraws the route and tells the worker, which withdraws it too.
+    let (mut a, m, mut worker) = shard0_and_worker(100);
+    assert_eq!(worker.route_table_v4.lookup(CLAIMED_V4), Some(m.kp.public));
+    let dir = a.pm.membership.as_mut().unwrap();
+    let newer = v4_record_seq(RIVAL_PK, 43, CLAIMED_V4, 300, 2);
+    assert!(dir.ingest_record(newer, now_secs()));
+    a.pm.reconcile_v4_owners();
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), None);
+    assert_eq!(worker.route_table_v4.lookup(CLAIMED_V4), Some(m.kp.public));
+    to_worker(&mut a, &mut worker);
+    assert_eq!(worker.route_table_v4.lookup(CLAIMED_V4), None);
+    // A single-shard node has no workers to tell.
+    let (mut a, mut m) = claimed_v4_pair(100);
+    assert!(dial(&mut a, &mut m, "203.0.113.41:443", 0));
+    let dir = a.pm.membership.as_mut().unwrap();
+    assert!(dir.ingest_record(v4_record_seq(RIVAL_PK, 43, CLAIMED_V4, 300, 2), now_secs()));
+    a.pm.reconcile_v4_owners();
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), None);
+    assert!(!a
+        .pm
+        .drain_shard_msgs()
+        .any(|m| matches!(m, crate::sharding::ShardMsg::CertRoutesV4 { .. })));
+}
+
+/// An IPv4 packet from `a` to `dst`.
+fn ipv4_pkt_to(dst: Ipv4Addr) -> Vec<u8> {
+    let mut p = vec![0u8; 28];
+    p[0] = 0x45;
+    p[3] = 28;
+    p[8] = 64;
+    p[9] = 17;
+    p[12..16].copy_from_slice(&[10, 99, 0, 1]);
+    p[16..20].copy_from_slice(&dst.octets());
+    p
+}
+
+/// `a` sends to [`CLAIMED_V4`] before it knows any peer: the directory
+/// resolves the address and installs its `/32` ahead of the handshake.
+/// Returns the peer it routes to.
+fn pre_handshake_route(rival_not_before: u64) -> (Option<[u8; 32]>, [u8; 32]) {
+    let (mut a, m) = claimed_v4_dir(rival_not_before);
+    assert!(a.pm.peers.is_empty());
+    let _ = a.pm.on_tun(&ipv4_pkt_to(CLAIMED_V4), 0);
+    (a.pm.route_table_v4.lookup(CLAIMED_V4), m.kp.public)
+}
+
+#[test]
+fn the_pre_handshake_route_goes_to_the_owner_not_a_superseded_holder() {
+    let (routed, m) = pre_handshake_route(100);
+    assert_eq!(routed, Some(m), "m owns the address");
+    let (routed, m) = pre_handshake_route(200);
+    assert_ne!(routed, Some(m), "m's cert is superseded");
+    assert_eq!(routed, Some(RIVAL_PK), "the newer cert's holder gets it");
+}
+
+/// The owner of a mesh IPv4 lets its cert expire. In a converged mesh no
+/// record arrives to sweep it out, only digests: the gossip tick evicts it
+/// on its own, the address goes to the remaining claimant, and the expired
+/// holder's route is withdrawn. Nothing else is ingested.
+#[test]
+fn an_expired_owner_loses_its_mesh_ipv4_on_the_gossip_tick() {
+    let wall = now_secs();
+    let mut a = node(
+        44,
+        "203.0.113.44:443",
+        vec!["203.0.113.44:443".parse().unwrap()],
+        &[],
+    );
+    let mut n = node_with_cert(
+        45,
+        "203.0.113.45:443",
+        vec!["203.0.113.45:443".parse().unwrap()],
+        &[],
+        false,
+        |_, cert| {
+            cert.not_before = 150;
+            cert.not_after = wall + 100;
+            cert.set_node_ipv4(CLAIMED_V4, 24);
+        },
+    );
+    let n_record = own_record(&n);
+    let dir = a.pm.membership.as_mut().unwrap();
+    assert!(dir.ingest_record(n_record, wall));
+    assert!(dir.ingest_record(v4_record(RIVAL_PK, 43, CLAIMED_V4, 100), wall));
+    a.pm.admit_member(n.kp.public, vec![n.ep], 0);
+    assert!(dial(&mut a, &mut n, "203.0.113.44:443", 0));
+    assert!(routes_claimed_v4(&a, &n));
+    let _ = a.pm.tick(1_000);
+    assert!(routes_claimed_v4(&a, &n), "still valid: unchanged");
+
+    let expired = wall + 100 + crate::membership::clock_skew_secs() + 1;
+    TEST_WALL_SECS.with(|c| c.set(Some(expired)));
+    let _ = a.pm.tick(1_000_000);
+    let m = a.pm.membership.as_ref().unwrap();
+    assert!(m.record_for(&n.kp.public).is_none(), "evicted");
+    assert_eq!(
+        m.v4_claim(&CLAIMED_V4),
+        crate::membership::V4Claim::Owner(RIVAL_PK)
+    );
+    assert!(!routes_claimed_v4(&a, &n), "its route is withdrawn");
+}
+
+/// A peer discovered through the mesh is then put in the config file with
+/// an endpoint: after the reload it is a static peer, dialled at that
+/// endpoint only; its directory candidates no longer rotate the retries,
+/// and a later reload without it removes it.
+#[test]
+fn a_reload_that_configures_a_discovered_peer_pins_its_endpoint() {
+    let (mut a, _, _) = mesh();
+    let b = generate_keypair();
+    let y1: SocketAddr = "198.51.100.50:443".parse().unwrap();
+    let y2: SocketAddr = "198.51.100.51:443".parse().unwrap();
+    let x: SocketAddr = "198.51.100.60:443".parse().unwrap();
+    a.pm.admit_member(b.public, vec![y1, y2], 0);
+    assert!(a.pm.dial_candidates.contains_key(&b.public));
+
+    let dir = std::env::temp_dir().join(format!("yipd-reload-pin-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let conf = dir.join("yipd.conf");
+    let hex = |b: &[u8]| crate::config::hex_encode(b);
+    // Another configured peer, so the config stays valid without b.
+    let base = format!(
+        "local_private={}\nlocal_public={}\nlisten=127.0.0.1:{}\ndevice=yip0\n\
+         [peer]\npublic_key={}\nendpoint=198.51.100.70:443\n",
+        hex(&a.kp.private),
+        hex(&a.kp.public),
+        a.pm.listen_port,
+        hex(&[0x77; 32])
+    );
+    let with_b = format!(
+        "{base}[peer]\npublic_key={}\nendpoint={x}\n",
+        hex(&b.public)
+    );
+    std::fs::write(&conf, &with_b).unwrap();
+    let report = a.pm.reload_config(Some(conf.to_str().unwrap())).unwrap();
+    assert_eq!(report.preserved_peers, 1, "b, already known");
+    let i = a.pm.index_of_pubkey(&b.public).unwrap();
+    assert!(a.pm.peers[i].is_static);
+    assert!(a.pm.peers[i].configured_endpoint);
+    assert_eq!(a.pm.peers[i].endpoint, Some(x));
+    assert!(!a.pm.dial_candidates.contains_key(&b.public));
+    assert!(!a.pm.dir_endpoints.contains_key(&b.public));
+
+    // Even with candidates left over, a retry keeps the configured one.
+    a.pm.dial_candidates.insert(b.public, vec![y1, y2]);
+    let _ = a.pm.begin_handshake(i, x, false, 0).unwrap();
+    let mut targets = Vec::new();
+    for n in 1..4 {
+        if let Some(out) = a.pm.tick(n * (HANDSHAKE_RETRY_MS + 1)) {
+            targets.extend(out.iter().map(|d| d.dst));
+        }
+        if let PeerSessionState::Handshaking(ref h) = a.pm.peers[i].state {
+            targets.push(h.target);
+        }
+    }
+    assert!(!targets.is_empty());
+    assert!(targets.iter().all(|t| *t != y1 && *t != y2), "{targets:?}");
+    assert_eq!(a.pm.peers[i].endpoint, Some(x));
+
+    std::fs::write(&conf, &base).unwrap();
+    a.pm.reload_config(Some(conf.to_str().unwrap())).unwrap();
+    assert!(
+        a.pm.index_of_pubkey(&b.public).is_none(),
+        "removed with the config"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

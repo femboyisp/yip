@@ -92,18 +92,31 @@ pub async fn enroll_node_for_ca(
         resolve_effective_max_ttl(raw_max_ttl, signed_policy.as_ref(), ca_pubkeys, now)?;
 
     // 2. Build CertTbs
+    let not_before = now.saturating_sub(60);
+    let mut tags = request.tags;
+    // A first certificate that grants a mesh IPv4 records when it was
+    // leased; a renewal must keep the tags it has, lease time included.
+    if matches!(auth, EnrollAuth::Token(_))
+        && tags
+            .iter()
+            .any(|(t, _)| *t == yip_membership::TAG_NODE_IPV4)
+    {
+        tags.retain(|(t, _)| *t != yip_membership::TAG_V4_LEASED_AT);
+        tags.push((
+            yip_membership::TAG_V4_LEASED_AT,
+            not_before.to_be_bytes().to_vec(),
+        ));
+    }
     let csr_tbs = CertTbs {
         version: CERT_VERSION,
         member_pubkey: request.member_pubkey,
         member_sign_pubkey: client_signing_key.verifying_key().to_bytes(),
         network_id: request.network_id,
-        not_before: now.saturating_sub(60),
+        not_before,
         // No longer than the CA signs: a cert issued under a larger limit
         // still renews, for the shorter lifetime.
-        not_after: now
-            .saturating_sub(60)
-            .saturating_add(request.ttl_secs.min(max_ttl_secs)),
-        tags: request.tags,
+        not_after: not_before.saturating_add(request.ttl_secs.min(max_ttl_secs)),
+        tags,
     };
 
     // 3. Compute Proof-of-Possession signature
