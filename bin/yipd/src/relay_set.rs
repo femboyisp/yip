@@ -485,6 +485,7 @@ mod tests {
                 fate: 0,
                 dst: self.0,
                 bytes: Vec::new(),
+                df_clear: false,
             }
         }
     }

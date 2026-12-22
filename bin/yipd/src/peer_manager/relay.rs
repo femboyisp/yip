@@ -3,6 +3,9 @@ use super::gossip::seal_gossip_reply;
 use super::*;
 use crate::relay_set::MAX_RELAYS;
 
+/// Bytes a `RelaySend` wrap adds to a datagram: a tag and two node ids.
+pub(super) const RELAY_SEND_OVERHEAD: u32 = 1 + 16 + 16;
+
 /// What a peer's relays know of it (#386), per relay slot. Keyed by slot
 /// index, so [`PeerManager::replace_relays`] remaps it.
 #[derive(Debug, Default)]
@@ -594,8 +597,7 @@ impl PeerManager {
                 self.peers[idx].admitted_cert_not_after =
                     decoded_init_cert.as_ref().map(|c| c.not_after);
                 if let Some(ref cert) = decoded_init_cert {
-                    self.route_table_v4
-                        .set_cert_routes_from_cert(remote_static, cert);
+                    self.install_cert_routes(remote_static, cert);
                 }
                 self.peers[idx].relay = true;
                 self.peers[idx].path.committed(PathKind::Relayed);
@@ -697,8 +699,7 @@ impl PeerManager {
                 self.peers[idx].admitted_cert_not_after =
                     decoded_resp_cert.as_ref().map(|c| c.not_after);
                 if let Some(ref cert) = decoded_resp_cert {
-                    self.route_table_v4
-                        .set_cert_routes_from_cert(self.peers[idx].pubkey, cert);
+                    self.install_cert_routes(self.peers[idx].pubkey, cert);
                 }
                 self.peers[idx].relay = true;
                 self.peers[idx].path.committed(PathKind::Relayed);
@@ -926,7 +927,8 @@ impl PeerManager {
             }) else {
                 continue;
             };
-            if let Some(d) = self.relay_wrap(idx, bytes) {
+            if let Some(mut d) = self.relay_wrap(idx, bytes) {
+                d.df_clear = true;
                 self.egress.push(d);
             }
         }
@@ -2564,5 +2566,25 @@ mod tests {
         let _ = pm.tick(0);
         let _ = pm.tick(100);
         assert_eq!(pm.peers[0].relay_track.relookup_ms, None);
+    }
+}
+
+#[cfg(test)]
+mod relay_overhead_tests {
+    use super::RELAY_SEND_OVERHEAD;
+
+    #[test]
+    fn relay_send_overhead_matches_the_encoding() {
+        let msg = yip_rendezvous::Message::RelaySend {
+            src: [1; 16],
+            dst: [2; 16],
+            payload: vec![0; 100],
+        };
+        let mut buf = Vec::new();
+        yip_rendezvous::encode(&msg, &mut buf);
+        assert_eq!(
+            buf.len() - 100,
+            usize::try_from(RELAY_SEND_OVERHEAD).unwrap()
+        );
     }
 }

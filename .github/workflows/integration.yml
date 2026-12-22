@@ -403,7 +403,7 @@ jobs:
       - name: Install netns tooling and tshark
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3 tcpdump iptables tshark socat
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3 tcpdump iptables tshark socat nftables ethtool python3
 
       - name: Run the 9a rekey money test under sudo (poll driver)
         # run-netns-rekey.sh: two yipd peers held to YIP_REKEY_INTERVAL_MS=2000
@@ -617,6 +617,39 @@ jobs:
           fi
           if grep -q "\[FAIL\]" /tmp/roaming-uring.log; then
             echo "::error::roaming.m2 NAT-rebind money test (uring) failed — B did not recover A's roamed, obfuscated source across the mid-session rebind"
+            exit 1
+          fi
+
+      - name: Run the MTU black-hole money test under sudo (poll driver)
+        # run-netns-mtu-blackhole.sh (#536, #538): A-R-B. (1) R starts
+        # dropping A's packets over 1400 bytes mid-upload, with no ICMP: A
+        # must confirm it with probes and fall back within 3 s, the upload
+        # must move again, a new one must reach 50 Mbit/s, and A must send no
+        # fragments. (2) A 1400-byte R-B link from the start: no fragments
+        # from either side, TCP both ways, no 1350-byte ping lost. (3) A
+        # 1450-byte link at A: cut locally at once, same checks.
+        run: |
+          sudo bash bin/yipd/tests/run-netns-mtu-blackhole.sh \
+            "$(pwd)/target/release/yipd" | tee /tmp/mtu-blackhole-poll.log
+          if grep -q "^SKIP run-netns-mtu-blackhole" /tmp/mtu-blackhole-poll.log; then
+            echo "::error::MTU black-hole money test (poll) skipped — expected root + its tools in this job"
+            exit 1
+          fi
+          if grep -q "\[FAIL\]" /tmp/mtu-blackhole-poll.log; then
+            echo "::error::MTU black-hole money test (poll) failed"
+            exit 1
+          fi
+
+      - name: Run the MTU black-hole money test under sudo (uring driver)
+        run: |
+          sudo -E env YIP_USE_URING=1 bash bin/yipd/tests/run-netns-mtu-blackhole.sh \
+            "$(pwd)/target/release/yipd" | tee /tmp/mtu-blackhole-uring.log
+          if grep -q "^SKIP run-netns-mtu-blackhole" /tmp/mtu-blackhole-uring.log; then
+            echo "::error::MTU black-hole money test (uring) skipped — expected root + its tools in this job"
+            exit 1
+          fi
+          if grep -q "\[FAIL\]" /tmp/mtu-blackhole-uring.log; then
+            echo "::error::MTU black-hole money test (uring) failed"
             exit 1
           fi
 

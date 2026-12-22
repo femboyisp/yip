@@ -1225,6 +1225,12 @@ impl XdpPath {
         let max_frame = self.queues[0].max_tx_frame();
         let mut multi = 0u64;
         for mut dg in tx.drain(..) {
+            // The frames built here carry DF. A datagram to go with DF clear
+            // (#538) goes on the kernel socket, which clears it for that send.
+            if dg.df_clear || crate::local_mtu::is_df_clear(dg.dst) {
+                fallback.push(dg);
+                continue;
+            }
             let dst = frame::unmap_v4(dg.dst);
             let ipv6 = dst.is_ipv6();
             let flen = frame::frame_overhead(ipv6) + dg.bytes.len();
@@ -1975,6 +1981,7 @@ mod tests {
                     fate: 0,
                     dst: *dst,
                     bytes: b.clone(),
+                    df_clear: false,
                 })
                 .collect();
             let r = self.path.send(&mut tx, fallback_fd, gso);
@@ -2515,6 +2522,42 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn df_clear_datagrams_go_on_the_kernel_socket() {
+        let _serial = crate::local_mtu::DF_CLEAR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut r = rig(1, cfg(8, 2048));
+        let sink = udp("127.0.0.1:0");
+        let s = sink.local_addr().unwrap();
+        let fb = udp("127.0.0.1:0");
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        let mut gso = GsoScratch::new();
+        gso.enabled = false;
+        // Marked DF clear: the kernel socket, not the TX ring.
+        let mut tx = vec![EgressDatagram {
+            fate: 0,
+            dst: s,
+            bytes: fill(100, 1),
+            df_clear: true,
+        }];
+        r.path.send(&mut tx, fb.as_raw_fd(), &mut gso).unwrap();
+        assert_eq!(got_n(&sink, 1), vec![100]);
+        assert!(r.tx(0).is_empty());
+        // To a destination held DF-clear: the same.
+        crate::local_mtu::hold_df_clear(s);
+        let sent = r.send(&[(s, fill(101, 2))], fb.as_raw_fd());
+        crate::local_mtu::release_df_clear(s);
+        sent.unwrap();
+        assert_eq!(got_n(&sink, 1), vec![101]);
+        assert!(r.tx(0).is_empty());
+        // Neither: the TX ring.
+        r.send(&[(s, fill(102, 3))], fb.as_raw_fd()).unwrap();
+        assert_eq!(r.tx(0).len(), 1);
+        assert_eq!(ld(&r.path.counters().tx_kernel), 2);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
     fn ipv6_frames_carry_the_larger_header() {
         let mut r = rig_fds("[::]:4500", &["2001:db8::1"], cfg(8, 2048), &[None], 0);
         let sink = udp("[::1]:0");
@@ -2610,6 +2653,7 @@ mod tests {
                 fate: 0,
                 dst: s,
                 bytes: Vec::new(),
+                df_clear: false,
             })
             .collect();
         r.send_gso(&[(s, fill(5, 1))], -1, &mut gso).unwrap();

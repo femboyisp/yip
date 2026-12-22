@@ -97,6 +97,7 @@ impl PeerManager {
                     fate: 0,
                     dst: target,
                     bytes: pkt,
+                    df_clear: true,
                 });
             }
         }
@@ -134,6 +135,7 @@ impl PeerManager {
                     fate: 0,
                     dst: target,
                     bytes: self.build_junk(),
+                    df_clear: false,
                 });
             }
             dgs.extend(dgs_init);
@@ -478,6 +480,7 @@ impl PeerManager {
                     fate: 0,
                     dst: src,
                     bytes: resp_pkt,
+                    df_clear: true,
                 });
                 let pending = std::mem::take(&mut self.peers[idx].pending_tun);
                 for inner in &pending {

@@ -69,6 +69,7 @@ mod defer_repeats_tests {
                 fate,
                 dst,
                 bytes: vec![tag],
+                df_clear: false,
             })
             .collect()
     }

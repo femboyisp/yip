@@ -69,7 +69,11 @@ impl RouteTableV4 {
         self.compiled_static = Self::compile_map(&self.static_routes);
     }
 
-    pub(super) fn set_cert_routes_from_cert(&mut self, pubkey: [u8; 32], cert: &Cert) {
+    /// Install all of `cert`'s IPv4 claims, unfiltered: tests only. Daemon
+    /// paths go through [`PeerManager::install_cert_routes`], which drops a
+    /// mesh IPv4 the peer does not own.
+    #[cfg(test)]
+    fn set_cert_routes_from_cert(&mut self, pubkey: [u8; 32], cert: &Cert) {
         self.set_cert_routes(pubkey, Self::routes_from_cert(cert));
     }
 
@@ -93,7 +97,11 @@ impl RouteTableV4 {
         self.cert_routes.keys().copied().collect()
     }
 
-    pub(super) fn set_cert_routes(&mut self, pubkey: [u8; 32], routes: Vec<(Ipv4Addr, u8)>) {
+    /// Private to this module: everything else installs cert routes through
+    /// [`PeerManager::install_cert_routes`] or
+    /// [`PeerManager::install_owned_v4_routes`], so no path skips the mesh
+    /// IPv4 ownership filter.
+    fn set_cert_routes(&mut self, pubkey: [u8; 32], routes: Vec<(Ipv4Addr, u8)>) {
         if routes.is_empty() {
             self.cert_routes.remove(&pubkey);
         } else {
@@ -258,7 +266,19 @@ impl PeerManager {
     /// Install the IPv4 routes of a cert the handshake just verified,
     /// keeping only the mesh IPv4s `pubkey` owns ([`Self::owned_v4_routes`]).
     pub(super) fn install_cert_routes(&mut self, pubkey: [u8; 32], cert: &Cert) {
-        let routes = self.owned_v4_routes(&pubkey, routing::RouteTableV4::routes_from_cert(cert));
+        self.install_owned_v4_routes(pubkey, routing::RouteTableV4::routes_from_cert(cert));
+    }
+
+    /// Replace `pubkey`'s cert routes with `routes`, less any mesh IPv4 it
+    /// does not own ([`Self::owned_v4_routes`]): the one way in for routes
+    /// that do not come straight from a cert (a sibling shard's copy, the
+    /// pre-handshake `/32`).
+    pub(super) fn install_owned_v4_routes(
+        &mut self,
+        pubkey: [u8; 32],
+        routes: Vec<(Ipv4Addr, u8)>,
+    ) {
+        let routes = self.owned_v4_routes(&pubkey, routes);
         self.route_table_v4.set_cert_routes(pubkey, routes);
     }
 
@@ -609,11 +629,18 @@ impl PeerManager {
         let Some(idx) = self.index_of_pubkey(&msg.peer_pk) else {
             return DispatchOut::None;
         };
-        self.dispatch_opened(idx, msg.src, |epochs, tun_buf| {
+        let open = |epochs: &mut crate::epoch::EpochSet, tun_buf: &mut Vec<u8>| {
             let out =
                 epochs.inbound_shared_control(msg.conn_tag, msg.counter, &msg.payload, now_ms);
             crate::epoch::EpochSet::from_owned_into(out, tun_buf)
-        })
+        };
+        if self.obf_key.is_none() {
+            return self.dispatch_opened(idx, msg.src, open);
+        }
+        // What a shared control packet makes this shard send (a repair, say)
+        // is wrapped like every other egress datagram.
+        let (tun, tun_batch, udp) = own_dispatch(self.dispatch_opened(idx, msg.src, open));
+        self.finish_wrapped(tun, tun_batch, udp, now_ms)
     }
 
     /// Tell the other shards what they need to know after `epochs` of peer `idx`

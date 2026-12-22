@@ -138,6 +138,7 @@ fn veth_round_trip_through_the_rings() {
         fate: 0,
         dst: peer_addr,
         bytes: bytes.to_vec(),
+        df_clear: false,
     };
     let mut tx = vec![dg(b"first")];
     path.send(&mut tx, kernel.as_raw_fd(), &mut gso).unwrap();
@@ -318,6 +319,7 @@ fn jumbo_veth_carries_chained_frames_both_ways() {
             fate: 0,
             dst: peer_addr,
             bytes: bytes.to_vec(),
+            df_clear: false,
         };
         let mut pbuf = vec![0u8; 9000];
         let deadline = Instant::now() + Duration::from_secs(5);
