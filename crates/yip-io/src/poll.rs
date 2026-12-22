@@ -633,7 +633,7 @@ pub fn flush_tx(
     tx: &mut Vec<EgressDatagram>,
     gso: &mut GsoScratch,
 ) -> io::Result<()> {
-    if crate::local_mtu::any_df_clear() || tx.iter().any(|dg| dg.df_clear) {
+    if tx.iter().any(|dg| dg.df_clear) {
         send_df_clear_datagrams(udp_fd, tx);
     }
     if tx.is_empty() {
@@ -696,13 +696,13 @@ pub fn flush_tx(
 }
 
 /// Send, one by one with DF clear, the datagrams of `tx` that ask for it
-/// ([`EgressDatagram::df_clear`]) or go to destinations held with
-/// [`crate::local_mtu::hold_df_clear`], and take them out of `tx` (#538).
-/// They go before the rest of `tx`. Rare: control-plane datagrams yip
-/// cannot cut, and peers behind a path narrower than yip's smallest datagram.
+/// ([`EgressDatagram::df_clear`]), and take them out of `tx` (#538). They go
+/// before the rest of `tx`. Rare: control-plane datagrams yip cannot cut, and
+/// peers behind a path narrower than yip's smallest datagram (whose sessions
+/// flag their datagrams). The flag alone decides: no lookup per datagram.
 fn send_df_clear_datagrams(udp_fd: RawFd, tx: &mut Vec<EgressDatagram>) {
     tx.retain(|dg| {
-        if !dg.df_clear && !crate::local_mtu::is_df_clear(dg.dst) {
+        if !dg.df_clear {
             return true;
         }
         if let Err(e) = crate::local_mtu::send_df_clear(udp_fd, &dg.bytes, dg.dst) {
@@ -2202,8 +2202,8 @@ mod tests {
         }
     }
 
-    /// DF-clear datagrams, flagged or to a held destination, go first and
-    /// one by one; the rest keep their order and batching.
+    /// DF-clear datagrams go first and one by one; the rest keep their
+    /// order and batching.
     #[test]
     fn flush_tx_sends_df_clear_datagrams_first() {
         let _serial = crate::local_mtu::DF_CLEAR_TEST_LOCK
@@ -2239,18 +2239,24 @@ mod tests {
             assert_eq!(got, [3, 1, 2], "gso {gso_on}");
             assert!(crate::is_no_fragment(&sock).unwrap());
         }
-        // A held destination: everything to it goes DF-clear, first.
+        // A destination held DF-clear is the sessions' business: unflagged,
+        // a datagram to it keeps DF set and its batch.
         let held_to = held.local_addr().unwrap();
         crate::local_mtu::hold_df_clear(held_to);
         let mut gso = GsoScratch::new();
+        gso.enabled = false;
         let mut tx = vec![dg(4, to, false), dg(5, held_to, false)];
+        let lookups = &crate::local_mtu::DF_CLEAR_LOOKUPS;
+        let before = lookups.load(std::sync::atomic::Ordering::Relaxed);
         flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).unwrap();
+        let after = lookups.load(std::sync::atomic::Ordering::Relaxed);
         crate::local_mtu::release_df_clear(held_to);
+        assert_eq!(after, before, "no lookup of the held set");
         let mut buf = [0u8; 512];
-        held.recv(&mut buf).unwrap();
-        assert_eq!(buf[0], 5);
         rx.recv(&mut buf).unwrap();
         assert_eq!(buf[0], 4);
+        held.recv(&mut buf).unwrap();
+        assert_eq!(buf[0], 5);
     }
 
     /// A GSO run whose segments are larger than the interface MTU, on a
