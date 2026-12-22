@@ -69,8 +69,16 @@ const TICK_RESERVED_SLOTS: usize = 32;
 /// [`UringDriver::queue_df_clear`]); past this they are dropped like a send
 /// to a full buffer.
 const MAX_DF_CLEAR_BACKLOG: usize = 1024;
-/// Longest a DF-clear datagram waits for the ring's UDP sends to finish:
-/// one tick timeout. Past it, it goes anyway (the window
+/// Of those, how many data may take (a nonzero `fate`: FEC symbols and
+/// repairs). The rest stay for control (`fate` 0: handshakes, rekeys,
+/// gossip, rendezvous, a session's control), so one bulk DF-clear peer
+/// cannot crowd them out. A data symbol of object 0 counts as control, which
+/// costs nothing.
+const MAX_DF_CLEAR_BACKLOG_DATA: usize = 768;
+/// How long a DF-clear datagram waits for the ring's UDP sends to finish
+/// before it goes anyway: one tick timeout, checked before and after each
+/// wait for completions, so it waits at most about twice that. Past it, it
+/// goes anyway (the window
 /// [`crate::local_mtu::send_df_clear`] describes): under sustained load to
 /// other peers, or a send buffer kept full, the ring may never drain, and
 /// handshakes, gossip and the DF-clear peer's data must not wait for it.
@@ -281,6 +289,9 @@ pub struct UringDriver {
     gso_submission_count: usize,
     #[cfg(test)]
     force_gso_submit_failure: bool,
+    /// Ring UDP sends that never finish, for tests.
+    #[cfg(test)]
+    pinned_udp_sends: usize,
 }
 
 impl UringDriver {
@@ -361,6 +372,8 @@ impl UringDriver {
             gso_submission_count: 0,
             #[cfg(test)]
             force_gso_submit_failure: false,
+            #[cfg(test)]
+            pinned_udp_sends: 0,
         };
 
         driver.provide_all_buffers()?;
@@ -564,7 +577,18 @@ impl UringDriver {
 
     /// Send slots held by UDP sends: queued, submitted or in flight.
     fn udp_in_flight(&self) -> usize {
-        self.in_flight_used.saturating_sub(self.tun_in_flight)
+        self.in_flight_used.saturating_sub(self.tun_in_flight) + self.pinned_udp_sends()
+    }
+
+    #[cfg(test)]
+    fn pinned_udp_sends(&self) -> usize {
+        self.pinned_udp_sends
+    }
+
+    #[cfg(not(test))]
+    fn pinned_udp_sends(&self) -> usize {
+        let _ = self;
+        0
     }
 
     /// Send a datagram with DF clear: a control datagram yip cannot cut, or
@@ -576,13 +600,18 @@ impl UringDriver {
     /// can run on return from the `setsockopt` itself, or submitted by an
     /// `SQPOLL` thread) would go with DF clear too. Until then it waits in
     /// [`Self::df_clear_backlog`], sent once the last such send is reaped,
-    /// or after [`MAX_DF_CLEAR_WAIT_MS`] if that does not come.
-    fn queue_df_clear(&mut self, dst: SocketAddr, bytes: &[u8]) {
+    /// or after about [`MAX_DF_CLEAR_WAIT_MS`] if that does not come.
+    fn queue_df_clear(&mut self, dst: SocketAddr, bytes: &[u8], fate: u16) {
         if self.udp_in_flight() == 0 && self.df_clear_backlog.is_empty() {
             self.send_df_clear_now(dst, bytes);
             return;
         }
-        if self.df_clear_backlog.len() >= MAX_DF_CLEAR_BACKLOG {
+        let cap = if fate == 0 {
+            MAX_DF_CLEAR_BACKLOG
+        } else {
+            MAX_DF_CLEAR_BACKLOG_DATA
+        };
+        if self.df_clear_backlog.len() >= cap {
             self.dropped_sends += 1;
             return;
         }
@@ -637,7 +666,7 @@ impl UringDriver {
     /// the addressed seam — so every UDP send needs an explicit destination).
     fn queue_udp_send(&mut self, dg: &EgressDatagram) -> io::Result<()> {
         if dg.df_clear {
-            self.queue_df_clear(dg.dst, &dg.bytes);
+            self.queue_df_clear(dg.dst, &dg.bytes, dg.fate);
             return Ok(());
         }
         let slot_id = self.alloc_in_flight_slot_copy(&dg.bytes, MAX_WIRE_DATAGRAM)?;
@@ -1157,6 +1186,8 @@ impl UringDriver {
         }
 
         let now_ms = self.now_ms();
+        // And after the wait, which may have blocked a whole tick.
+        self.expire_df_clear_backlog(now_ms);
         for &(user_data, result, flags) in &cqes {
             let kind = user_data & TAG_KIND_MASK;
             if kind == TAG_SEND_SLOT {
@@ -2239,14 +2270,27 @@ mod tests {
         assert_eq!(driver.df_clear_waiting(), 0);
         assert_eq!(driver.udp_in_flight(), 0);
         assert!(crate::is_no_fragment(&b).unwrap());
-        // A full backlog drops, like a full send buffer.
+        // A full backlog drops, like a full send buffer; data fills only
+        // its share, and control the rest.
         driver.queue_udp_send(&dg(5, false)).unwrap();
         let dropped = driver.dropped_sends();
         for _ in 0..MAX_DF_CLEAR_BACKLOG + 3 {
             driver.queue_udp_send(&dg(6, true)).unwrap();
         }
+        assert_eq!(driver.df_clear_waiting(), MAX_DF_CLEAR_BACKLOG_DATA);
+        let over = MAX_DF_CLEAR_BACKLOG + 3 - MAX_DF_CLEAR_BACKLOG_DATA;
+        assert_eq!(driver.dropped_sends(), dropped + over as u64);
+        let control = EgressDatagram {
+            fate: 0,
+            dst,
+            bytes: vec![7; 100],
+            df_clear: true,
+        };
+        for _ in 0..MAX_DF_CLEAR_BACKLOG - MAX_DF_CLEAR_BACKLOG_DATA + 2 {
+            driver.queue_udp_send(&control).unwrap();
+        }
         assert_eq!(driver.df_clear_waiting(), MAX_DF_CLEAR_BACKLOG);
-        assert_eq!(driver.dropped_sends(), dropped + 3);
+        assert_eq!(driver.dropped_sends(), dropped + over as u64 + 2);
         // A ring send that never finishes (here: never submitted) holds
         // them only so long.
         let since = driver.df_clear_waiting_since_ms;
@@ -2263,6 +2307,69 @@ mod tests {
         unsafe { libc::close(tun_wr) };
         drop(driver);
         std::thread::sleep(Duration::from_millis(200));
+    }
+
+    /// The wait cap fires from `poll_once` itself: with a ring UDP send that
+    /// never finishes, a DF-clear datagram still leaves within a few ticks.
+    #[test]
+    fn uring_poll_once_sends_a_df_clear_datagram_past_the_cap() {
+        let _guard = URING_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let a = UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
+        let b = UdpSocket::bind("127.0.0.1:0").expect("bind uring socket");
+        a.set_nonblocking(true).expect("nonblocking");
+        let (tun_rd, tun_wr) = make_pipe().expect("tun placeholder pipe");
+        let mut driver = match UringDriver::new(b.as_raw_fd(), tun_rd) {
+            Ok(driver) if driver.ext_arg => driver,
+            _ => {
+                eprintln!("SKIP uring_poll_once_sends_a_df_clear_datagram_past_the_cap: no io_uring with EXT_ARG");
+                // SAFETY: these fds came from `pipe2` and are still open here.
+                unsafe { libc::close(tun_rd) };
+                // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+                unsafe { libc::close(tun_wr) };
+                return;
+            }
+        };
+        let dst = a.local_addr().unwrap();
+        // A ring send that never completes.
+        driver.pinned_udp_sends = 1;
+        let started = Instant::now();
+        driver
+            .queue_udp_send(&EgressDatagram {
+                fate: 0,
+                dst,
+                bytes: vec![9; 50],
+                df_clear: true,
+            })
+            .unwrap();
+        assert_eq!(driver.df_clear_waiting(), 1);
+        let mut dispatch = DfClearDispatch {
+            dst,
+            flag_last: false,
+        };
+        let mut buf = [0_u8; 64];
+        let mut got = None;
+        for _ in 0..50 {
+            driver.poll_once(&mut dispatch).expect("poll_once");
+            if let Ok(n) = a.recv(&mut buf) {
+                got = Some(n);
+                break;
+            }
+        }
+        assert_eq!(got, Some(50), "sent past the cap");
+        assert_eq!(driver.df_clear_waiting(), 0);
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(MAX_DF_CLEAR_WAIT_MS),
+            "not before the cap: {waited:?}"
+        );
+        driver.pinned_udp_sends = 0;
+        // SAFETY: these fds came from `pipe2` and are still open here.
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tun_wr) };
+        drop(driver);
     }
 
     #[test]

@@ -251,6 +251,14 @@ impl PeerSessionState {
             _ => None,
         }
     }
+
+    /// Whether datagrams to this peer go with DF clear, as its current
+    /// epoch's own do (#538). Padding and cover traffic must match the data:
+    /// a DF bit that differs gives them away, and a narrow hop drops them.
+    pub(crate) fn egress_df_clear(&mut self) -> bool {
+        self.as_established_mut()
+            .is_some_and(|epochs| epochs.current_mut().egress_df_clear())
+    }
 }
 
 /// In-session control channel accessor for sealing encrypted control frames.
@@ -4489,6 +4497,7 @@ impl PeerManager {
         let _ = engine.on_normal_sent(now);
         let actions = engine.on_tunnel_sent(now);
         let peer_ep = self.peers[idx].endpoint;
+        let df_clear = self.peers[idx].state.egress_df_clear();
 
         for act in actions {
             match act {
@@ -4500,7 +4509,7 @@ impl PeerManager {
                                 dst,
                                 bytes: junk,
                                 fate: 0,
-                                df_clear: false,
+                                df_clear,
                             });
                         } else {
                             let key = self.obf_key_for_egress(dst, yip_obf::JUNK_TYPE);
@@ -4514,7 +4523,7 @@ impl PeerManager {
                                         dst,
                                         bytes: masked,
                                         fate: 0,
-                                        df_clear: false,
+                                        df_clear,
                                     };
                                     self.queue_scheduled_egress(dg, deliver_after_ms, out);
                                 }
@@ -5310,6 +5319,7 @@ impl PeerManager {
                     continue;
                 };
                 let current_iv = self.peers[i].next_cover_interval_ms.unwrap_or(base_iv);
+                let df_clear = self.peers[i].state.egress_df_clear();
                 if now_ms.saturating_sub(self.peers[i].last_activity_ms) < current_iv
                     || now_ms.saturating_sub(self.peers[i].last_cover_ms) < current_iv
                 {
@@ -5332,7 +5342,7 @@ impl PeerManager {
                             fate: 0,
                             dst: endpoint,
                             bytes,
-                            df_clear: false,
+                            df_clear,
                         });
                     } else {
                         let b_idx =
@@ -5344,7 +5354,7 @@ impl PeerManager {
                             fate,
                             dst: endpoint,
                             bytes: vec![yip_obf::JUNK_TYPE],
-                            df_clear: false,
+                            df_clear,
                         });
                     }
                 }
@@ -5366,6 +5376,7 @@ impl PeerManager {
             let Some(mut engine) = self.peers[i].daita_engine.take() else {
                 continue;
             };
+            let df_clear = self.peers[i].state.egress_df_clear();
             let actions = engine.on_timer(now_instant);
             for act in actions {
                 match act {
@@ -5376,7 +5387,7 @@ impl PeerManager {
                                 fate: 0,
                                 dst: endpoint,
                                 bytes: junk,
-                                df_clear: false,
+                                df_clear,
                             });
                         } else {
                             let key = self.obf_key_for_egress(endpoint, yip_obf::JUNK_TYPE);
@@ -5390,7 +5401,7 @@ impl PeerManager {
                                         dst: endpoint,
                                         bytes: masked,
                                         fate: 0,
-                                        df_clear: false,
+                                        df_clear,
                                     };
                                     Self::queue_scheduled(
                                         &mut self.scheduled_egress,

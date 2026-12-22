@@ -241,8 +241,10 @@ struct DfClearRaise {
     /// Probes sent since the timer last fired.
     tries: u8,
     /// Ids of this cycle's probes: an ack of any, however late, proves the
-    /// path carries the floor with DF set.
+    /// path carries the floor with DF set. Kept until the next cycle starts.
     ids: [Option<u16>; DF_CLEAR_RAISE_TRIES as usize],
+    /// A cycle of tries is under way (its first probe has gone).
+    in_cycle: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2077,6 +2079,7 @@ impl DataPlane {
     ) -> Outcome<'a> {
         self.last_open = None;
         self.step_keys(now_ms);
+        self.refresh_egress_df_clear();
         if !self.session.try_commit_replay(counter) {
             return Outcome::None;
         }
@@ -3277,6 +3280,13 @@ impl DataPlane {
         self.egress_df_clear = self.df_clear || self.df_clear_cache.is_held(self.peer_addr);
     }
 
+    /// Whether datagrams to the peer go with DF clear now: for what others
+    /// send it (padding, cover traffic), which must look like the data.
+    pub fn egress_df_clear(&mut self) -> bool {
+        self.refresh_egress_df_clear();
+        self.egress_df_clear
+    }
+
     /// A probe id of the black-hole check's: 0xF000 | shard (4 bits) |
     /// sequence (8 bits). Shards of one peer never reuse each other's ids, so
     /// an ack another shard's check is waiting for is not taken for this
@@ -3308,6 +3318,7 @@ impl DataPlane {
             if self.df_raise.tries >= DF_CLEAR_RAISE_TRIES {
                 // Still narrow: DF clear stays, for another full interval.
                 self.df_raise.tries = 0;
+                self.df_raise.in_cycle = false;
                 self.df_raise.next_ms = now_ms.saturating_add(DF_CLEAR_RAISE_MS);
                 return None;
             }
@@ -3315,8 +3326,9 @@ impl DataPlane {
             return None;
         }
         let id = self.next_bh_probe_id();
-        if self.df_raise.tries == 0 {
+        if !self.df_raise.in_cycle {
             self.df_raise.ids = [None; DF_CLEAR_RAISE_TRIES as usize];
+            self.df_raise.in_cycle = true;
         }
         self.df_raise.ids[usize::from(self.df_raise.tries) % self.df_raise.ids.len()] = Some(id);
         self.df_raise.tries += 1;
@@ -3333,15 +3345,21 @@ impl DataPlane {
     /// longer needs DF clear. Back to DF set, and PLPMTUD probes up from the
     /// floor again (it stopped probing while DF was clear). A symbol size a
     /// local interface cut below the floor stays.
+    ///
+    /// Counted once the peer leaves the held set. Another session (another
+    /// shard's) that holds it keeps its datagrams DF-clear until its own
+    /// raise timer finds the same; that one counts then.
     fn df_clear_recovered(&mut self) {
         self.df_raise = DfClearRaise::default();
         self.set_df_clear(false);
         if !self.symbol_pinned {
             let _ = self.plpmtu.reset_to_floor();
         }
-        self.counters
-            .mtu_df_clear_recoveries
-            .fetch_add(1, Ordering::Relaxed);
+        if !self.egress_df_clear {
+            self.counters
+                .mtu_df_clear_recoveries
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Floor-size probes passed only with DF clear: keep DF clear for this
@@ -7136,9 +7154,14 @@ mod tests {
                 assert!(out.iter().all(|d| d.bytes.len() < 1300), "no large probe");
             }
         }
-        // A roam goes back to DF set.
+        // A roam goes back to DF set, and drops the raise timer.
+        assert_ne!(a.df_raise.next_ms, 0);
         a.set_peer_addr("198.51.100.20:443".parse().unwrap());
         assert!(!a.df_clear);
+        assert!(!a.egress_df_clear);
+        assert_eq!(a.df_raise.next_ms, 0);
+        assert!(a.df_raise.probe.is_none() && !a.df_raise.in_cycle);
+        assert_eq!(a.df_raise.ids, [None; DF_CLEAR_RAISE_TRIES as usize]);
     }
 
     /// A black hole whose floor-probe acks come late for a while (a queue
@@ -7378,6 +7401,7 @@ mod tests {
         assert!(new.df_clear_raise(due - 1).is_none());
         // A probe out when the next rekey comes.
         assert!(new.df_clear_raise(due).is_some());
+        let first = new.df_raise.probe.map(|(id, _)| id);
         let (mut newer, _) = dataplane_pair(TunnelMode::L3Tun, false);
         newer.peer_addr = new.peer_addr;
         newer.adopt_path_state(&mut new);
@@ -7386,6 +7410,12 @@ mod tests {
         assert!(
             newer.df_clear_raise(due + 1).is_some(),
             "sent again at once"
+        );
+        // The first probe's id still counts: its ack may yet come.
+        assert!(newer.df_raise.ids.contains(&first));
+        assert!(
+            new.df_raise.ids.iter().all(Option::is_none),
+            "moved, not copied"
         );
     }
 
@@ -7420,6 +7450,32 @@ mod tests {
             .prepare_outbound_item(&[0x45u8; 100], 0, 40_001)
             .expect("item");
         assert!(!item.df_clear);
+    }
+
+    /// A recovery is counted when the peer leaves the held set: while
+    /// another session still holds it, its datagrams stay DF-clear, and that
+    /// session counts once its own timer finds the same.
+    #[test]
+    fn a_recovery_is_counted_once_the_peer_leaves_the_held_set() {
+        let (mut a, mut b) = pair_for_black_hole();
+        report_large_lost(&mut a, &mut b, 64, 1416, 100);
+        let _ = run_df_clear_rounds(&mut a, &mut b, 100, 12);
+        let (mut c, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        c.peer_addr = a.peer_addr;
+        c.set_df_clear(true);
+        a.df_clear_recovered();
+        assert!(!a.df_clear && a.egress_df_clear, "c still holds the peer");
+        assert_eq!(
+            a.counters.mtu_df_clear_recoveries.load(Ordering::Relaxed),
+            0
+        );
+        c.df_clear_recovered();
+        assert!(!c.egress_df_clear);
+        assert_eq!(
+            c.counters.mtu_df_clear_recoveries.load(Ordering::Relaxed),
+            1
+        );
+        assert!(!a.egress_df_clear());
     }
 
     /// An ack of an earlier try of the cycle counts, however late: any
