@@ -8608,7 +8608,7 @@ fn fec_adaptive_status_reads_established_peers() {
 /// told when to wake for it.
 #[test]
 fn owed_copies_leave_at_the_end_of_a_burst_or_on_the_tick() {
-    use crate::copy_line::COPY_GAP_MS;
+    const ONE_COPY: u64 = crate::copy_line::COPY_GAP_MS + 1;
     use yip_io::pipeline::Batch;
     use yip_io::poll::Dispatch;
 
@@ -8638,20 +8638,17 @@ fn owed_copies_leave_at_the_end_of_a_burst_or_on_the_tick() {
         .object_id;
     assert!(batch.egress.is_empty());
     assert!(pm.copies_owed());
-    assert_eq!(Dispatch::next_timeout_ms(&pm, 200), Some(COPY_GAP_MS));
-    assert_eq!(
-        Dispatch::next_timeout_ms(&pm, 200 + COPY_GAP_MS - 1),
-        Some(1)
-    );
+    assert_eq!(Dispatch::next_timeout_ms(&pm, 200), Some(ONE_COPY));
+    assert_eq!(Dispatch::next_timeout_ms(&pm, 200 + ONE_COPY - 1), Some(1));
     // Not due at the end of the next burst...
     let mut out = Vec::new();
-    pm.finish_tun(200 + COPY_GAP_MS - 1, &mut out);
+    pm.finish_tun(200 + ONE_COPY - 1, &mut out);
     assert!(out.is_empty());
     assert!(pm.copies_owed());
     // ...due on the tick, and counted as sent.
     let fec_tx = pm.metrics.fec_tx_symbols();
     let ticked = pm
-        .tick(200 + COPY_GAP_MS)
+        .tick(200 + ONE_COPY)
         .map(<[_]>::to_vec)
         .unwrap_or_default();
     assert_eq!(ticked.iter().filter(|d| d.fate == fate).count(), 1);
@@ -8664,7 +8661,7 @@ fn owed_copies_leave_at_the_end_of_a_burst_or_on_the_tick() {
     pm.on_tun_into(&pkt, 400, &mut out);
     assert_eq!(out.len(), 1);
     assert!(pm.copies_owed());
-    pm.finish_tun(400 + COPY_GAP_MS, &mut out);
+    pm.finish_tun(400 + ONE_COPY, &mut out);
     assert_eq!(out.len(), 2);
     assert_eq!(out[0].fate, out[1].fate);
     assert_ne!(out[0].bytes, out[1].bytes);
@@ -8739,7 +8736,7 @@ fn quic_and_tls_loops_wake_for_owed_copies() {
     let mut out = Vec::new();
     pm.on_tun_into(&dummy_tun_pkt(), 0, &mut out);
     let waited = crate::quic::clamp_to_copy(10, &pm, &start);
-    let gap = i32::try_from(crate::copy_line::COPY_GAP_MS).unwrap();
+    let gap = i32::try_from(crate::copy_line::COPY_GAP_MS + 1).unwrap();
     assert!((0..=gap).contains(&waited), "{waited}");
     assert!(
         crate::quic::clamp_to_copy(2, &pm, &start) <= 2,
@@ -8747,8 +8744,43 @@ fn quic_and_tls_loops_wake_for_owed_copies() {
     );
     assert_eq!(
         TlsDispatch::next_wait_ms(&pm, 1),
-        Some(crate::copy_line::COPY_GAP_MS - 1)
+        Some(crate::copy_line::COPY_GAP_MS)
     );
+}
+
+/// #522: the sharded loop sends a copy owed on time alone once it is due,
+/// on any pass, and nothing before.
+#[test]
+fn shard_loop_sends_timed_copies_when_due() {
+    use crate::copy_line::copy_due_ms;
+    let (mut pm, _tag, _ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(1.0);
+    let mut out = Vec::new();
+    pm.on_tun_into(&dummy_tun_pkt(), 100, &mut out);
+    assert_eq!(out.len(), 1, "the packet; its copy is owed");
+    let due = copy_due_ms(100, 1, 1);
+    let mut batch = Vec::new();
+    assert!(!crate::sharding::send_due_copies(
+        &mut pm,
+        due - 1,
+        &mut batch
+    ));
+    assert!(batch.is_empty());
+    assert!(crate::sharding::send_due_copies(&mut pm, due, &mut batch));
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].fate, out[0].fate, "the packet's copy");
+    assert!(!crate::sharding::send_due_copies(
+        &mut pm,
+        due + 50,
+        &mut batch
+    ));
+    assert_eq!(pm.next_copy_delay_ms(due + 50), None, "nothing owed");
 }
 
 /// A shard's own FEC report is its established peers' counters and

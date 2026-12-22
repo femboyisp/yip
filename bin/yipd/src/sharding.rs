@@ -395,6 +395,21 @@ fn count_packets(
     }
 }
 
+/// Copies due on time alone (#522), into `batch` (cleared first): whether
+/// there are any to send.
+pub(crate) fn send_due_copies(
+    manager: &mut crate::peer_manager::PeerManager,
+    now_ms: u64,
+    batch: &mut Vec<yip_io::poll::EgressDatagram>,
+) -> bool {
+    if manager.next_copy_delay_ms(now_ms) != Some(0) {
+        return false;
+    }
+    batch.clear();
+    manager.tick_copies(now_ms, batch);
+    !batch.is_empty()
+}
+
 /// How long a shard waits for its fds: at most 10 ms, and no longer than
 /// until scheduled egress or a copy owed on time alone (#522) falls due.
 fn shard_wait_ms(scheduled_ms: Option<u64>, copy_ms: Option<u64>) -> i32 {
@@ -2061,6 +2076,18 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
 
                     share_with_shards(&mut manager, &tx_channels);
 
+                    // Copies due on time alone go now, on every pass (busy or
+                    // idle), not at the 50 ms tick: late, they widen the
+                    // peer's reordering grace. An idle pass reads the clock.
+                    if ready_none && packets_this_iter == 0 {
+                        cached_now_ms =
+                            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    }
+                    if send_due_copies(&mut manager, cached_now_ms, &mut egress_batch) {
+                        let _ = send_udp(&mut xdp_path, sock_fd, &mut egress_batch, &mut gso);
+                        manager.recycle(&mut gso.recycle);
+                    }
+
                     // 4. Cadence tick (feedback / keepalive / retransmit / cover)
                     // Coalesced to 20 Hz (50 ms interval) or every 2048 packets.
                     // Clock queries are throttled: only queried when idle (ready_none / packets_this_iter == 0)
@@ -2072,18 +2099,6 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                         let now = std::time::Instant::now();
                         cached_now_ms = u64::try_from(now.duration_since(start).as_millis())
                             .unwrap_or(u64::MAX);
-
-                        // Copies due on time alone go now, not at the 50 ms
-                        // tick: late, they widen the peer's reordering grace.
-                        if manager.next_copy_delay_ms(cached_now_ms) == Some(0) {
-                            egress_batch.clear();
-                            manager.tick_copies(cached_now_ms, &mut egress_batch);
-                            if !egress_batch.is_empty() {
-                                let _ =
-                                    send_udp(&mut xdp_path, sock_fd, &mut egress_batch, &mut gso);
-                                manager.recycle(&mut gso.recycle);
-                            }
-                        }
 
                         if coalesced_timer.should_tick(now, packets_this_iter) {
                             if let Some(p) = xdp_path.as_mut() {

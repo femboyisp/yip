@@ -17,8 +17,9 @@ use yip_transport::{
 use yip_wire::{Codec, WireCodec as _};
 use zeroize::{Zeroize, Zeroizing};
 
+/// When a lone copy falls due on time alone, after its packet (tests).
 #[cfg(test)]
-use crate::copy_line::COPY_GAP_MS;
+const ONE_COPY: u64 = crate::copy_line::COPY_GAP_MS + 1;
 use crate::copy_line::{CopyLine, PendingCopy};
 use crate::crypto_pool::outbound::{
     EncryptTask, OutboundCryptoPool, MAX_PACKET_LEN as MAX_OUTBOUND_LEN,
@@ -133,9 +134,11 @@ const SENT_LOG_CAPACITY: usize = 32_768;
 /// reported, and one filled at 80% of it or later widens it.
 const BASE_REORDER_GRACE_MS: u64 = 5;
 
-// A copy filling a gap must not read as reordering (#522), even when 1 ms
-// clocks make its wait read 1 ms longer.
-const _: () = assert!((crate::copy_line::COPY_GAP_MS + 1) * 5 < BASE_REORDER_GRACE_MS * 4);
+// A copy filling a gap must not read as reordering (#522): it leaves at most
+// `MAX_COPY_WAIT_US` after its packet, the receiver's floored ms clock can
+// read that up to 1 ms longer, and the grace widens at 80% of its base.
+const _: () =
+    assert!(crate::copy_line::MAX_COPY_WAIT_US + 1_000 <= BASE_REORDER_GRACE_MS * 1_000 * 4 / 5);
 
 // ── MTU black-hole detection (RFC 8899 §4.3, §5.2, #536) ─────────────────────
 // Loss reports only raise the suspicion: at high rates the peer gives up on
@@ -697,6 +700,12 @@ pub struct DataPlane {
     pub(crate) control_scratch: Vec<u8>,
     /// Reused scratch for ARQ retransmit datagrams (control-path sends).
     retx_scratch: Vec<yip_io::poll::EgressDatagram>,
+    /// Earliest time (ms) any copy may fall due, shared with the other data
+    /// planes of a `PeerManager`: lowered whenever a copy is owed, so the
+    /// manager reads it instead of scanning every peer (#522). A lower bound
+    /// only: copies sent by count leave it stale low, and the manager rescans
+    /// once it has passed. `u64::MAX` is nothing owed.
+    copy_hint: Arc<AtomicU64>,
     /// Copies of one-symbol objects owed to the peer, spaced from their
     /// packets (#522).
     copy_line: CopyLine,
@@ -1088,6 +1097,7 @@ impl DataPlane {
             egress_pool: Vec::new(),
             retx_buf_pool: Vec::new(),
             inner_scratch: Vec::new(),
+            copy_hint: Arc::new(AtomicU64::new(u64::MAX)),
             control_scratch: Vec::new(),
             retx_scratch: Vec::new(),
             copy_line: CopyLine::new(),
@@ -1743,6 +1753,20 @@ impl DataPlane {
             self.emit_copy(now, now_ms);
         }
         self.release_copies(now_ms);
+        self.note_copies();
+    }
+
+    /// Share the time copies may next fall due with the `PeerManager`.
+    fn note_copies(&self) {
+        if let Some(due) = self.next_copy_due_ms() {
+            self.copy_hint.fetch_min(due, Ordering::Relaxed);
+        }
+    }
+
+    /// Report owed copies through `hint` (the manager's, shared by its peers).
+    pub fn share_copy_hint(&mut self, hint: Arc<AtomicU64>) {
+        self.copy_hint = hint;
+        self.note_copies();
     }
 
     /// Build every copy due at `now_ms` into `copy_out`.
@@ -2768,6 +2792,7 @@ impl DataPlane {
                         {
                             self.emit_copy(due, now_ms);
                         }
+                        self.note_copies();
                         0
                     } else {
                         extra_repair
@@ -5007,7 +5032,7 @@ mod tests {
         );
         assert_eq!(a.copy_line.len(), 1, "...and one copy owed behind it");
         let mut first = Vec::new();
-        a.take_copies(100 + COPY_GAP_MS, &mut first);
+        a.take_copies(100 + ONE_COPY, &mut first);
         assert_eq!(first.len(), 1);
         assert_eq!(a.rtt.srtt_ms(), Some(100));
         assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 110), 0);
@@ -5023,9 +5048,9 @@ mod tests {
         a.retx.mark_retransmitted(0, 0);
         assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 176), 0);
         let mut out = Vec::new();
-        a.take_copies(175 + 1, &mut out);
+        a.take_copies(crate::copy_line::copy_due_ms(175, 1, 2), &mut out);
         assert_eq!(out.len(), 1, "the first copy after half the gap...");
-        a.take_copies(175 + COPY_GAP_MS, &mut out);
+        a.take_copies(175 + ONE_COPY, &mut out);
         assert_eq!(
             out.len(),
             2,
@@ -5053,7 +5078,7 @@ mod tests {
         a.on_tun_into(&first, 0, &mut out);
         assert_eq!(out.len(), 1, "the packet alone; its copy is owed");
         assert!(a.copy_line.is_pending(0));
-        assert_eq!(a.next_copy_due_ms(), Some(COPY_GAP_MS));
+        assert_eq!(a.next_copy_due_ms(), Some(ONE_COPY));
         let original = out.remove(0);
         for i in 1..MIN_DEPTH {
             a.on_tun_into(&[0x22u8; 300], 0, &mut out);
@@ -5159,11 +5184,11 @@ mod tests {
         let mut out = Vec::new();
         a.on_tun_into(&inner, 100, &mut out);
         assert_eq!(out.len(), 1);
-        assert_eq!(a.next_copy_due_ms(), Some(100 + COPY_GAP_MS));
+        assert_eq!(a.next_copy_due_ms(), Some(100 + ONE_COPY));
         let mut copies = Vec::new();
-        a.take_copies(100 + COPY_GAP_MS - 1, &mut copies);
+        a.take_copies(100 + ONE_COPY - 1, &mut copies);
         assert!(copies.is_empty(), "not yet");
-        a.take_copies(100 + COPY_GAP_MS, &mut copies);
+        a.take_copies(100 + ONE_COPY, &mut copies);
         assert_eq!(copies.len(), 1);
         assert_eq!(a.next_copy_due_ms(), None);
         match b.on_udp_datagram(&copies[0].bytes, 101) {
@@ -5178,7 +5203,7 @@ mod tests {
         assert!(a.copy_line.is_empty());
         // A built copy not yet taken counts as due now.
         a.on_tun_into(&inner, 300, &mut out);
-        a.release_copies(300 + COPY_GAP_MS);
+        a.release_copies(300 + ONE_COPY);
         assert_eq!(a.next_copy_due_ms(), Some(0));
     }
 
@@ -5195,7 +5220,7 @@ mod tests {
         let item = a.prepare_outbound_item(&inner, 0, 10).unwrap();
         assert_eq!(item.repair, 0);
         let mut copies = Vec::new();
-        a.take_copies(10 + COPY_GAP_MS, &mut copies);
+        a.take_copies(10 + ONE_COPY, &mut copies);
         assert_eq!(copies.len(), 1);
         assert_eq!(copies[0].fate, item.object_id);
         match b.on_udp_datagram(&copies[0].bytes, 11) {
@@ -8078,7 +8103,7 @@ mod tests {
         assert!(a.retx.get(c_copy, CREATED + 81).is_some());
         assert_eq!(a.sent_log.count_bare(c_copy, c_copy + 1), 0);
         let mut copies = Vec::new();
-        a.take_copies(CREATED + 81 + COPY_GAP_MS, &mut copies);
+        a.take_copies(CREATED + 81 + ONE_COPY, &mut copies);
         assert_eq!(copies.len(), 1);
         assert_eq!(copies[0].fate, item_copy.object_id);
         assert!(!a.copy_line.is_pending(c_copy));

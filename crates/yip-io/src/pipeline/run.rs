@@ -1724,8 +1724,13 @@ mod tests {
         let flushes = flushes.lock().unwrap();
         let cadence = usize::try_from(took.as_millis() / 10).unwrap();
         assert!(ticks <= cadence * 2 + 10, "{ticks} ticks in {took:?}");
-        // One every 3 ms would be ~100; waiting for the cadence, ~30.
-        assert!(flushes.len() >= 50, "{} flushes in {took:?}", flushes.len());
+        // One every 3 ms against a tick every 10: waiting for the ticks
+        // would make them no more than the ticks, however slow the host.
+        assert!(
+            flushes.len() > ticks,
+            "{} flushes, {ticks} ticks in {took:?}",
+            flushes.len()
+        );
     }
 
     #[test]

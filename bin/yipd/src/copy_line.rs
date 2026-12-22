@@ -41,11 +41,25 @@ pub const MAX_PENDING: usize = 4_096;
 /// Weight of each report's mean loss run in [`CopyLine::burst_run`].
 const RUN_GAIN: f64 = 0.125;
 
-/// How long the `k`-th of `copies` copies waits on time alone: the copies
-/// spread over [`COPY_GAP_MS`], the last at its end.
+/// How long the `k`-th of `copies` copies waits on time alone, at least:
+/// the copies spread over [`COPY_GAP_MS`], the last at its end.
 pub fn copy_wait_ms(k: u32, copies: u32) -> u64 {
     (COPY_GAP_MS * u64::from(k)).div_ceil(u64::from(copies.max(1)))
 }
+
+/// When, on the millisecond clock, the `k`-th of `copies` copies of a packet
+/// sent at `now_ms` falls due on time alone. `now_ms` floors the real time,
+/// which may be up to 1 ms later, so the copy is due a millisecond after its
+/// wait: its real wait is then more than [`copy_wait_ms`] and at most 1 ms
+/// more, never a copy right behind its packet.
+pub fn copy_due_ms(now_ms: u64, k: u32, copies: u32) -> u64 {
+    now_ms
+        .saturating_add(copy_wait_ms(k, copies))
+        .saturating_add(1)
+}
+
+/// Longest real time a copy waits on time alone, in µs.
+pub const MAX_COPY_WAIT_US: u64 = (COPY_GAP_MS + 1) * 1_000;
 
 /// A copy owed to the peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,7 +147,7 @@ impl CopyLine {
     }
 
     /// Owe `copies` copies of `counter`, the k-th due `k * depth` objects or
-    /// [`copy_wait_ms`] from now, whichever comes first. Returns the copies
+    /// at [`copy_due_ms`], whichever comes first. Returns the copies
     /// pushed out by [`MAX_PENDING`], which the caller sends at once.
     pub fn schedule(
         &mut self,
@@ -150,7 +164,7 @@ impl CopyLine {
                 index: k,
                 retransmit,
                 due_seq: self.sent.saturating_add(depth.saturating_mul(u64::from(k))),
-                due_ms: now_ms.saturating_add(copy_wait_ms(k, copies)),
+                due_ms: copy_due_ms(now_ms, k, copies),
             };
             let id = self.next_id;
             self.next_id += 1;
@@ -270,9 +284,11 @@ mod tests {
     fn a_copy_goes_after_the_gap_when_nothing_else_is_sent() {
         let mut line = CopyLine::new();
         line.schedule(1, 1, true, 100);
-        assert_eq!(line.next_due_ms(), Some(100 + COPY_GAP_MS));
-        assert_eq!(line.pop_due(100 + COPY_GAP_MS - 1), None);
-        let c = line.pop_due(100 + COPY_GAP_MS).expect("due on time");
+        let due = copy_due_ms(100, 1, 1);
+        assert_eq!(due, 100 + COPY_GAP_MS + 1);
+        assert_eq!(line.next_due_ms(), Some(due));
+        assert_eq!(line.pop_due(due - 1), None);
+        let c = line.pop_due(due).expect("due on time");
         assert!(c.retransmit);
         assert_eq!(line.next_due_ms(), None);
     }
@@ -282,7 +298,7 @@ mod tests {
         let mut line = CopyLine::new();
         line.schedule(1, 2, false, 0);
         assert_eq!(line.len(), 2);
-        assert_eq!(line.next_due_ms(), Some(COPY_GAP_MS / 2));
+        assert_eq!(line.next_due_ms(), Some(copy_due_ms(0, 1, 2)));
         line.on_sent(MIN_DEPTH);
         assert_eq!(line.pop_due(0).map(|c| c.index), Some(1));
         assert_eq!(line.pop_due(0), None, "the second waits another depth");
@@ -292,15 +308,44 @@ mod tests {
         // times, both within the gap: one burst does not take both, and
         // neither reaches the receiver past its reordering grace.
         line.schedule(2, 2, false, 0);
-        assert_eq!(line.pop_due(0), None);
-        assert_eq!(line.pop_due(1).map(|c| c.index), Some(1));
+        let (first, second) = (copy_due_ms(0, 1, 2), copy_due_ms(0, 2, 2));
+        assert_eq!(line.pop_due(first - 1), None);
+        assert_eq!(line.pop_due(first).map(|c| c.index), Some(1));
         assert_eq!(
-            line.pop_due(1),
+            line.pop_due(first),
             None,
             "the second is not due with the first"
         );
-        assert_eq!(line.pop_due(COPY_GAP_MS).map(|c| c.index), Some(2));
+        assert_eq!(line.pop_due(second).map(|c| c.index), Some(2));
         assert!(line.is_empty());
+    }
+
+    /// Whatever the sub-millisecond phase of the send, a copy released on
+    /// time alone leaves at least its wait and at most 1 ms more after its
+    /// packet, in real time, and two copies leave apart.
+    #[test]
+    fn a_timed_copy_waits_its_real_time_at_any_phase() {
+        for phase_us in (0..1_000u64).step_by(7) {
+            let sent_us = 50_000 + phase_us;
+            let mut line = CopyLine::new();
+            line.schedule(1, 2, false, sent_us / 1_000);
+            let mut left = Vec::new();
+            // A loop that wakes every 100 µs on a floored ms clock.
+            let mut t_us = sent_us;
+            while left.len() < 2 {
+                t_us += 100;
+                while let Some(c) = line.pop_due(t_us / 1_000) {
+                    left.push((c.index, t_us - sent_us));
+                }
+            }
+            let (first, second) = (left[0].1, left[1].1);
+            assert_eq!((left[0].0, left[1].0), (1, 2));
+            assert!(first >= 1_000, "copy 1 {first} µs after its packet");
+            assert!(second >= 2_000, "copy 2 {second} µs after its packet");
+            assert!(second > first, "the copies leave apart");
+            // Wakes are 100 µs apart, so a release is up to 100 µs late.
+            assert!(second <= MAX_COPY_WAIT_US + 100, "copy 2 {second} µs");
+        }
     }
 
     #[test]
@@ -419,22 +464,20 @@ mod tests {
     /// the next deadline is still ahead (the event loop does not spin).
     #[test]
     fn a_copy_due_on_time_never_waits_behind_one_that_is_not() {
+        let one = copy_due_ms(0, 1, 1);
         let mut line = CopyLine::new();
-        // Counter 1's copy: due at 128 objects or 3 ms.
+        // Counter 1's copy: due at 128 objects or `one` ms.
         line.burst_run = 32.0;
         line.schedule(1, 1, false, 0);
-        // Counter 2's: due at 16 objects (first by count) or 13 ms.
+        // Counter 2's: due at 16 objects (first by count) or 1`one` ms.
         line.burst_run = 1.0;
         line.schedule(2, 1, false, 10);
-        let c = line.pop_due(COPY_GAP_MS).expect("due on time");
+        let c = line.pop_due(one).expect("due on time");
         assert_eq!(c.counter, 1);
-        assert_eq!(line.pop_due(COPY_GAP_MS), None);
+        assert_eq!(line.pop_due(one), None);
         let next = line.next_due_ms().expect("one owed");
-        assert!(
-            next > COPY_GAP_MS,
-            "nothing poppable: the deadline is ahead"
-        );
-        assert_eq!(next, 10 + COPY_GAP_MS);
+        assert!(next > one, "nothing poppable: the deadline is ahead");
+        assert_eq!(next, 10 + one);
         // A shrinking depth makes later copies due first by count.
         line.burst_run = 32.0;
         line.schedule(3, 1, false, 11);
@@ -471,9 +514,9 @@ mod tests {
         let mut line = CopyLine::new();
         line.schedule(5, 2, false, 0);
         assert!(line.is_pending(5));
-        assert!(line.pop_due(1).is_some());
+        assert!(line.pop_due(copy_due_ms(0, 1, 2)).is_some());
         assert!(line.is_pending(5), "the second copy is still owed");
-        assert!(line.pop_due(COPY_GAP_MS).is_some());
+        assert!(line.pop_due(copy_due_ms(0, 2, 2)).is_some());
         assert!(!line.is_pending(5));
     }
 

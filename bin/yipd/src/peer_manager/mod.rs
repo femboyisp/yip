@@ -631,6 +631,9 @@ pub struct PeerManager {
     pub scheduled_egress: VecDeque<ScheduledDatagram>,
     /// Reused scratch for the egress of one TUN packet before it joins the batch.
     tun_egress_scratch: Vec<EgressDatagram>,
+    /// Earliest time any peer's copy may fall due (#522), a lower bound its
+    /// data planes lower; see `DataPlane::share_copy_hint`.
+    copy_hint: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// RaptorQ symbol size passed to `DataPlane::new` at every establish site
     /// (3c.1 Task 2). Defaults to `1200` — the pre-3c.1 hardcode, byte-identical
     /// for raw/obf mode. QUIC mode (3c.1 Tasks 4/5) overrides it via
@@ -1009,6 +1012,7 @@ impl PeerManager {
             traffic_defense: TrafficDefenseConfig::default(),
             scheduled_egress: VecDeque::new(),
             tun_egress_scratch: Vec::new(),
+            copy_hint: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             data_symbol_size: DEFAULT_DATA_SYMBOL_SIZE,
             blackhole_check: true,
             data_symbol_pinned: false,
@@ -3110,6 +3114,7 @@ impl PeerManager {
         dp.set_shard(self.shard_id, self.num_shards);
         dp.size_replay_for_peer(peer_shards);
         dp.set_crypto_workers(self.crypto_workers);
+        dp.share_copy_hint(self.copy_hint.clone());
         dp
     }
 
@@ -4440,23 +4445,51 @@ impl PeerManager {
     /// than kept as a flag, so copies owed by any path (a TUN packet, a
     /// retransmission, a flush at a handshake, relay switch or rekey) count.
     fn copies_owed(&self) -> bool {
-        self.peers.iter().any(|p| match &p.state {
-            PeerSessionState::Established(epochs) => epochs.current().next_copy_due_ms().is_some(),
-            _ => false,
-        })
+        self.next_copy_due_ms().is_some()
     }
 
     /// Milliseconds until the earliest copy owed falls due on time alone:
     /// loops with their own timers (`run_quic`, `run_tls`) wait no longer.
     pub(crate) fn next_copy_delay_ms(&self, now_ms: u64) -> Option<u64> {
-        self.peers
+        use std::sync::atomic::Ordering;
+        let hint = self.copy_hint.load(Ordering::Relaxed);
+        if hint == u64::MAX {
+            return None;
+        }
+        if hint > now_ms {
+            // Nothing can be due before the hint; at worst it wakes a loop
+            // early, and the scan then puts it right.
+            return Some(hint - now_ms);
+        }
+        self.next_copy_due_ms()
+            .map(|due| due.saturating_sub(now_ms))
+    }
+
+    /// The earliest copy due over every peer, scanned, and stored back as
+    /// the hint (`u64::MAX` when none is owed).
+    fn next_copy_due_ms(&self) -> Option<u64> {
+        use std::sync::atomic::Ordering;
+        let hint = self.copy_hint.load(Ordering::Relaxed);
+        if hint == u64::MAX {
+            return None;
+        }
+        let due = self
+            .peers
             .iter()
             .filter_map(|p| match &p.state {
                 PeerSessionState::Established(epochs) => epochs.current().next_copy_due_ms(),
                 _ => None,
             })
-            .min()
-            .map(|due| due.saturating_sub(now_ms))
+            .min();
+        // A data plane may have lowered the hint since the load: keep the
+        // lower of the two.
+        let _ = self.copy_hint.compare_exchange(
+            hint,
+            due.unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        due
     }
 
     /// Obfuscate and jitter datagrams that have not been through either.

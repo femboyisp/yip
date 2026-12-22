@@ -243,8 +243,10 @@ pub(super) fn pm_with_established_peer(
     pm.rekey_interval_ms = interval_ms;
     const FAKE_TAG: u64 = 0x1234_5678_9abc_def0;
     // The session has carried data, so the rekey schedule applies to it.
-    let dp = fake_established_dataplane(FAKE_TAG, ep);
+    let mut dp = fake_established_dataplane(FAKE_TAG, ep);
     dp.note_data();
+    // As `PeerManager::new_dataplane` does for every session.
+    dp.share_copy_hint(pm.copy_hint.clone());
     pm.peers[0].state =
         PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp), 0)));
     pm.by_tag.insert(FAKE_TAG, 0);
