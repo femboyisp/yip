@@ -604,46 +604,6 @@ fn setup_xdp<D>(
 
 use crate::config::Config;
 
-/// Packets a worker handles between reads of the clock. One wakeup can drain
-/// 256 TUN reads of up to 64 GRO segments each, plus 1024 datagrams: tens of
-/// milliseconds at a few hundred Mbit/s. Read once per wakeup, the clock then
-/// stood still for all of them, so every send was stamped with the wakeup's
-/// millisecond. Round-trip samples read tens of ms high, the duplicate token
-/// bucket refilled at most 10 ms worth per wakeup, and copy and NACK timers
-/// fired a wakeup late. Reading the clock (vDSO) per 64 packets costs a few
-/// nanoseconds per packet.
-const CLOCK_REFRESH_PACKETS: u32 = 64;
-
-/// The worker's millisecond clock: read at each wakeup and again every
-/// [`CLOCK_REFRESH_PACKETS`] packets within one.
-#[derive(Debug)]
-struct BurstClock {
-    start: std::time::Instant,
-    since_read: u32,
-}
-
-impl BurstClock {
-    fn new(start: std::time::Instant) -> Self {
-        Self {
-            start,
-            since_read: 0,
-        }
-    }
-
-    /// Milliseconds since `start` at `at`, starting a new count of packets.
-    fn read(&mut self, at: std::time::Instant) -> u64 {
-        self.since_read = 0;
-        u64::try_from(at.duration_since(self.start).as_millis()).unwrap_or(u64::MAX)
-    }
-
-    /// Count `n` handled packets. Once [`CLOCK_REFRESH_PACKETS`] have gone by
-    /// since the last read, read the clock from `now` and return it.
-    fn after_packets(&mut self, n: u32, now: impl FnOnce() -> std::time::Instant) -> Option<u64> {
-        self.since_read = self.since_read.saturating_add(n);
-        (self.since_read >= CLOCK_REFRESH_PACKETS).then(|| self.read(now()))
-    }
-}
-
 /// Receive batches a worker handles before its TUN queue gets its turn: as many
 /// datagrams as the poll driver handles.
 const MAX_UDP_BATCHES: usize = yip_io::poll::MAX_UDP_BATCHES_PER_WAKE * yip_io::MAX_DATAGRAM_BATCH
@@ -1501,7 +1461,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 let mut split_offs = Vec::new();
                 let start = std::time::Instant::now();
                 let mut cached_now_ms: u64 = 0;
-                let mut clock = BurstClock::new(start);
+                let mut clock = yip_io::poll::BurstClock::new(start, 0);
                 let mut spsc_batch = Vec::with_capacity(128);
                 let mut tun_batch = Vec::new();
                 let mut drained_jitter = Vec::with_capacity(32);
@@ -2589,7 +2549,7 @@ mod tests {
     /// `per_ms` packets; returns each packet's stamp and the clock reads made.
     fn stamp_burst(packets: u32, per_ms: u32) -> (Vec<u64>, Vec<u64>, u32) {
         let start = std::time::Instant::now();
-        let mut clock = BurstClock::new(start);
+        let mut clock = yip_io::poll::BurstClock::new(start, 0);
         let mut now_ms = clock.read(start);
         let (mut stamps, mut truth, mut reads) = (Vec::new(), Vec::new(), 0);
         for i in 0..packets {
@@ -2604,41 +2564,6 @@ mod tests {
             truth.push(u64::from(i / per_ms));
         }
         (stamps, truth, reads)
-    }
-
-    #[test]
-    fn burst_clock_advances_within_one_long_burst() {
-        // 10,000 packets at 20 per ms: 500 ms inside one wakeup.
-        let (stamps, truth, reads) = stamp_burst(10_000, 20);
-        let lag = stamps.iter().zip(&truth).map(|(s, t)| t - s).max().unwrap();
-        // 64 packets at 20/ms is 3.2 ms: never more than 4 ms behind.
-        assert!(lag <= 4, "clock lags {lag} ms");
-        // The last read was at packet 9,983 (the 156th multiple of 64, less one).
-        assert_eq!(*stamps.last().unwrap(), 9_983 / 20);
-        assert_eq!(
-            reads,
-            10_000 / CLOCK_REFRESH_PACKETS,
-            "one read per 64 packets"
-        );
-    }
-
-    #[test]
-    fn burst_clock_reads_only_after_enough_packets() {
-        let start = std::time::Instant::now();
-        let mut clock = BurstClock::new(start);
-        let later = start + std::time::Duration::from_millis(7);
-        for _ in 1..CLOCK_REFRESH_PACKETS {
-            assert_eq!(clock.after_packets(1, || panic!("read too early")), None);
-        }
-        assert_eq!(clock.after_packets(1, || later), Some(7));
-        // The count starts over after a read, and after a wakeup's read.
-        assert_eq!(clock.after_packets(1, || panic!("read too early")), None);
-        assert_eq!(clock.read(later), 7);
-        assert_eq!(
-            clock.after_packets(CLOCK_REFRESH_PACKETS - 1, || panic!("read too early")),
-            None
-        );
-        assert_eq!(clock.after_packets(1, || later), Some(7));
     }
 
     #[test]
