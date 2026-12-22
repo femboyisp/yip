@@ -97,10 +97,12 @@ pub(crate) fn set_socket_buffers(fd: std::os::fd::RawFd, size: i32) -> io::Resul
 /// (MSIZE + MCLBYTES)`, about 89%).
 #[cfg(target_os = "freebsd")]
 fn usable_max() -> Option<i32> {
-    let mut max: libc::c_ulong = 0;
-    let mut len = std::mem::size_of::<libc::c_ulong>();
+    // A `u_long`: 8 bytes, or 4 written into the zeroed low half on a
+    // little-endian 32-bit kernel.
+    let mut max: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
     // SAFETY: the name is NUL-terminated; `max` and `len` are live locals
-    // sized for the `u_long` this sysctl returns; no new value is set.
+    // large enough for the `u_long` this sysctl returns; no new value is set.
     let rc = unsafe {
         libc::sysctlbyname(
             c"kern.ipc.maxsockbuf".as_ptr(),
@@ -113,7 +115,7 @@ fn usable_max() -> Option<i32> {
     if rc != 0 {
         return None;
     }
-    usable_of(u64::from(max))
+    usable_of(max)
 }
 
 /// FreeBSD's `sb_max_adj` for a `kern.ipc.maxsockbuf` of `max` bytes.
@@ -210,7 +212,7 @@ mod tests {
             )
         };
         assert_eq!(rc, 0);
-        assert!(got >= 64 << 10 && got < 1 << 30, "got {got}");
+        assert!((64 << 10..1 << 30).contains(&got), "got {got}");
         if let Some(max) = usable_max() {
             assert!(got <= max, "got {got}, usable {max}");
         }
