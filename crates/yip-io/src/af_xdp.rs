@@ -1253,12 +1253,12 @@ fn sockopt_failed(ret: libc::c_int) -> bool {
     ret != 0
 }
 
-/// `if_nametoindex(3)` returns 0 when no interface has that name.
 /// Whether `bind(2)` returned success (0; failure is -1 with errno set).
 fn bind_succeeded(ret: libc::c_int) -> bool {
     ret == 0
 }
 
+/// `if_nametoindex(3)` returns 0 when no interface has that name.
 fn no_such_interface(ifindex: u32) -> bool {
     ifindex == 0
 }
