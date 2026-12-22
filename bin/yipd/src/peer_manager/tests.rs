@@ -8639,10 +8639,13 @@ fn owed_copies_leave_at_the_end_of_a_burst_or_on_the_tick() {
     assert!(batch.egress.is_empty());
     assert!(pm.copies_owed());
     assert_eq!(Dispatch::next_timeout_ms(&pm, 200), Some(COPY_GAP_MS));
-    assert_eq!(Dispatch::next_timeout_ms(&pm, 203), Some(1));
+    assert_eq!(
+        Dispatch::next_timeout_ms(&pm, 200 + COPY_GAP_MS - 1),
+        Some(1)
+    );
     // Not due at the end of the next burst...
     let mut out = Vec::new();
-    pm.finish_tun(203, &mut out);
+    pm.finish_tun(200 + COPY_GAP_MS - 1, &mut out);
     assert!(out.is_empty());
     assert!(pm.copies_owed());
     // ...due on the tick, and counted as sent.
@@ -8736,12 +8739,16 @@ fn quic_and_tls_loops_wake_for_owed_copies() {
     let mut out = Vec::new();
     pm.on_tun_into(&dummy_tun_pkt(), 0, &mut out);
     let waited = crate::quic::clamp_to_copy(10, &pm, &start);
-    assert!((0..=4).contains(&waited), "{waited}");
+    let gap = i32::try_from(crate::copy_line::COPY_GAP_MS).unwrap();
+    assert!((0..=gap).contains(&waited), "{waited}");
     assert!(
         crate::quic::clamp_to_copy(2, &pm, &start) <= 2,
         "a shorter wait stays"
     );
-    assert_eq!(TlsDispatch::next_wait_ms(&pm, 1), Some(3));
+    assert_eq!(
+        TlsDispatch::next_wait_ms(&pm, 1),
+        Some(crate::copy_line::COPY_GAP_MS - 1)
+    );
 }
 
 /// A shard's own FEC report is its established peers' counters and

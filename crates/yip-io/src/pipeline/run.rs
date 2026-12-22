@@ -531,7 +531,18 @@ impl Ordered {
 
             let now = Instant::now();
             let now_ms = ms(now);
-            if let Some(delay) = d.next_timeout_ms(now_ms) {
+            let mut delay = d.next_timeout_ms(now_ms);
+            if delay == Some(0) && now < next_tick {
+                // Due now, but maybe only what `flush_due` sends: try that
+                // before running the whole tick.
+                let before = self.fb.len();
+                d.flush_due(now_ms, &mut self.fb);
+                if self.fb.len() > before {
+                    busy |= self.flush_feedback()?;
+                }
+                delay = d.next_timeout_ms(now_ms);
+            }
+            if let Some(delay) = delay {
                 next_tick = next_tick.min(now + Duration::from_millis(delay));
             }
             if now >= next_tick {
@@ -1561,6 +1572,85 @@ mod tests {
             median < Duration::from_millis(7),
             "median tick gap {median:?} with a {SOON_MS} ms deadline"
         );
+    }
+
+    /// Each datagram leaves something due at once that `flush_due` (or a
+    /// tick) sends, as an answer to a NACK leaves its copies.
+    struct OwesNow {
+        owed: bool,
+        ticks: Arc<Mutex<Vec<Instant>>>,
+        flushes: Arc<AtomicUsize>,
+        udp_calls: Arc<AtomicUsize>,
+    }
+
+    impl Dispatch for OwesNow {
+        fn on_udp(
+            &mut self,
+            _src: SocketAddr,
+            _dg: &[u8],
+            _now_ms: u64,
+            _out: &mut Vec<EgressDatagram>,
+        ) -> DispatchOut<'_> {
+            self.udp_calls.fetch_add(1, Ordering::SeqCst);
+            self.owed = true;
+            DispatchOut::None
+        }
+
+        fn on_tun(&mut self, _inner: &[u8], _now_ms: u64, _out: &mut Vec<EgressDatagram>) {}
+
+        fn tick(&mut self, _now_ms: u64, _out: &mut Vec<EgressDatagram>) {
+            self.ticks.lock().unwrap().push(Instant::now());
+            self.owed = false;
+        }
+
+        fn flush_due(&mut self, _now_ms: u64, _out: &mut Vec<EgressDatagram>) {
+            if self.owed {
+                self.flushes.fetch_add(1, Ordering::SeqCst);
+            }
+            self.owed = false;
+        }
+
+        fn next_timeout_ms(&self, _now_ms: u64) -> Option<u64> {
+            self.owed.then_some(0)
+        }
+    }
+
+    /// What `flush_due` sends does not cost a whole tick: ticks keep their
+    /// cadence while datagrams leave something due every millisecond.
+    #[test]
+    fn egress_due_now_goes_through_flush_due_not_tick() {
+        let rig = Rig::new();
+        let owes = OwesNow {
+            owed: false,
+            ticks: Arc::default(),
+            flushes: Arc::default(),
+            udp_calls: Arc::default(),
+        };
+        let (ticks, flushes, calls) = (
+            owes.ticks.clone(),
+            owes.flushes.clone(),
+            owes.udp_calls.clone(),
+        );
+        let run = start(pass_through(1), &rig, owes, Arc::default());
+        let t0 = Instant::now();
+        for i in 0..300 {
+            rig.send_udp(&payload(b'U', i));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while calls.load(Ordering::SeqCst) < 300 {
+            assert!(Instant::now() < deadline, "datagrams not all handled");
+            std::thread::yield_now();
+        }
+        let took = t0.elapsed();
+        run.finish().unwrap();
+        let ticks = ticks.lock().unwrap().len();
+        let flushes = flushes.load(Ordering::SeqCst);
+        // Ticking for each datagram would be ~300 ticks; the cadence gives
+        // one per 10 ms.
+        let cadence = usize::try_from(took.as_millis() / 10).unwrap();
+        assert!(ticks <= cadence * 2 + 10, "{ticks} ticks in {took:?}");
+        assert!(flushes >= 100, "{flushes} flushes for 300 datagrams");
     }
 
     #[test]

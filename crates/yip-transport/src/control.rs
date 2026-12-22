@@ -85,8 +85,9 @@ pub struct AdaptiveController {
     since_probe: u32,
     /// When the last bare probe went out.
     last_probe_ms: u64,
-    /// When the raw loss history was last decayed.
-    raw_loss_decayed_ms: u64,
+    /// When the raw loss history was last decayed; `None` until first used,
+    /// so a controller made on a host long up does not decay its prior away.
+    raw_loss_decayed_ms: Option<u64>,
     /// Fractional repair symbols earned but not yet emitted (ARQ classes).
     parity_credit: f64,
     /// Paces duplicates of small objects.
@@ -153,7 +154,7 @@ impl AdaptiveController {
             raw_loss: RAW_LOSS_PRIOR,
             since_probe: 0,
             last_probe_ms: 0,
-            raw_loss_decayed_ms: 0,
+            raw_loss_decayed_ms: None,
             parity_credit: 0.0,
             duplicates: TokenBucket::new(if params.arq {
                 MAX_PROACTIVE_PER_SEC
@@ -241,6 +242,7 @@ impl AdaptiveController {
         self.loss_velocity = 0.0;
         self.initialized = false;
         self.raw_loss = RAW_LOSS_PRIOR;
+        self.raw_loss_decayed_ms = None;
     }
 
     /// Update from an observed loss fraction (0.0..=1.0).
@@ -328,13 +330,17 @@ impl AdaptiveController {
     /// [`RAW_LOSS_HALF_LIFE_MS`], down to [`RAW_LOSS_MIN_WEIGHT`] packets. The
     /// estimate itself is unchanged; newer evidence counts for more.
     fn decay_raw_loss(&mut self, now_ms: u64) {
-        let elapsed = now_ms.saturating_sub(self.raw_loss_decayed_ms);
+        let Some(since) = self.raw_loss_decayed_ms else {
+            self.raw_loss_decayed_ms = Some(now_ms);
+            return;
+        };
+        let elapsed = now_ms.saturating_sub(since);
         if elapsed < RAW_LOSS_HALF_LIFE_MS / 8 {
             return;
         }
-        self.raw_loss_decayed_ms = now_ms;
-        let halvings = u32::try_from(elapsed.min(64 * RAW_LOSS_HALF_LIFE_MS)).unwrap_or(u32::MAX);
-        let factor = 0.5f64.powf(f64::from(halvings) / RAW_LOSS_HALF_LIFE_MS as f64);
+        self.raw_loss_decayed_ms = Some(now_ms);
+        let elapsed_ms = u32::try_from(elapsed.min(64 * RAW_LOSS_HALF_LIFE_MS)).unwrap_or(u32::MAX);
+        let factor = 0.5f64.powf(f64::from(elapsed_ms) / RAW_LOSS_HALF_LIFE_MS as f64);
         let weight = (self.raw_loss.1 * factor).max(RAW_LOSS_MIN_WEIGHT.min(self.raw_loss.1));
         let scale = weight / self.raw_loss.1;
         self.raw_loss.0 *= scale;
@@ -394,6 +400,10 @@ impl AdaptiveController {
             // Where a repair is too slow, heavy loss is protected however loaded
             // the path looks: a CUBIC stream there would not leave slow start.
             let forced = self.too_long_to_repair && self.raw_loss() >= PROACTIVE_DOUBLE_LOSS;
+            // Set when proactive protection wanted copies the duplicate
+            // budget could not pay for: such an object still gets its share
+            // of proportional parity below, as it would with protection off.
+            let mut refused = false;
             if (self.proactive || forced) && self.raw_loss() >= PROACTIVE_MIN_LOSS {
                 let (want, probe_interval) = if self.raw_loss() >= PROACTIVE_DOUBLE_LOSS {
                     (2, PROBE_INTERVAL_HIGH_LOSS)
@@ -415,6 +425,7 @@ impl AdaptiveController {
                 if forced || self.duplicates.take(want, now_ms) {
                     return want.max(self.repair_count(source_symbols));
                 }
+                refused = true;
             }
             // A one-symbol object's only repair is a copy of it. Copying a
             // fraction f of packets spares f * loss of them a retransmission,
@@ -426,8 +437,11 @@ impl AdaptiveController {
                 return 0;
             }
             // Leaves the credit alone: multi-symbol objects between them
-            // keep earning their parity.
-            if source_symbols == 1 && self.min_ratio <= f32::EPSILON {
+            // keep earning their parity. TCP sends whole flights within a few
+            // ms, more than the duplicate budget holds, so most of a flight
+            // under proactive protection is refused copies; those fall back
+            // to proportional ones rather than to none (#522).
+            if source_symbols == 1 && self.min_ratio <= f32::EPSILON && !refused {
                 return 0;
             }
             let ratio = if self.initialized {
@@ -611,12 +625,72 @@ mod tests {
         assert!((c.raw_loss() - 102.0 / 3_000.0).abs() < 1e-9);
     }
 
+    /// A controller made, or reset, long after the clock's origin keeps its
+    /// prior: the decay counts from its first use, not from time zero.
+    #[test]
+    fn raw_loss_decay_counts_from_first_use() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        let up = 50 * RAW_LOSS_HALF_LIFE_MS;
+        c.next_repair_count(1, up);
+        assert!(
+            (c.raw_loss.1 - RAW_LOSS_PRIOR.1).abs() < 1e-9,
+            "{:?}",
+            c.raw_loss
+        );
+        c.next_repair_count(1, up + RAW_LOSS_HALF_LIFE_MS);
+        assert!(
+            (c.raw_loss.1 - RAW_LOSS_PRIOR.1 / 2.0).abs() < 1e-6,
+            "{:?}",
+            c.raw_loss
+        );
+        c.reset();
+        c.next_repair_count(1, up + 30 * RAW_LOSS_HALF_LIFE_MS);
+        assert!(
+            (c.raw_loss.1 - RAW_LOSS_PRIOR.1).abs() < 1e-9,
+            "{:?}",
+            c.raw_loss
+        );
+    }
+
     #[test]
     fn reset_forgets_raw_loss() {
         let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
         c.observe_unprotected(1_000, 1_000);
         c.reset();
         assert!((c.raw_loss() - 0.01).abs() < 1e-9);
+    }
+
+    /// A flight larger than the duplicate budget: the copies the budget
+    /// refuses fall back to proportional ones, as with protection off.
+    #[test]
+    fn refused_proactive_copies_fall_back_to_proportional_ones() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        c.set_proactive(true);
+        c.observe_loss(0.0);
+        for _ in 0..100 {
+            c.observe_unprotected(100, 1_000); // 10% raw loss: two copies each
+        }
+        c.set_ratio(0.2);
+        assert!(c.is_proactive());
+        // 4,000 one-symbol objects within one millisecond: the budget pays
+        // for its burst (400 copies, 200 objects) and refuses the rest.
+        let counts: Vec<u32> = (0..4_000).map(|_| c.next_repair_count(1, 1_000)).collect();
+        let doubled = counts.iter().filter(|&&n| n == 2).count();
+        assert!(
+            (190..=200).contains(&doubled),
+            "{doubled} objects got both copies"
+        );
+        let single = counts.iter().filter(|&&n| n == 1).count();
+        // The other ~3,800 get min(ratio, raw loss) = 10% of a copy each.
+        assert!(
+            (330..=430).contains(&single),
+            "{single} proportional copies"
+        );
+        assert!(counts.iter().all(|&n| n <= 2));
+
+        // Without proactive protection, one-symbol objects still wait for ARQ.
+        c.set_proactive(false);
+        assert_eq!(emitted(&mut c, 1, 1_000), 0);
     }
 
     #[test]
@@ -1082,6 +1156,8 @@ mod tests {
         c.observe_unprotected(200, 2_000); // ~10% over a full window
         let est = c.raw_loss();
         let weight = c.raw_loss.1;
+        c.decay_raw_loss(0); // first use: starts the count
+        assert!((c.raw_loss.1 - weight).abs() < 1e-9);
         c.decay_raw_loss(RAW_LOSS_HALF_LIFE_MS / 8 - 1);
         assert!((c.raw_loss.1 - weight).abs() < 1e-9, "too soon to decay");
         let mut edge = c.clone();
@@ -1105,6 +1181,7 @@ mod tests {
         // A history already under the minimum is left alone.
         let mut small = AdaptiveController::new_for(FlowClass::Bulk.params());
         small.raw_loss = (1.0, 50.0);
+        small.decay_raw_loss(0);
         small.decay_raw_loss(10 * RAW_LOSS_HALF_LIFE_MS);
         assert!((small.raw_loss.1 - 50.0).abs() < 1e-9);
     }

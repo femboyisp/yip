@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 /// Maximum concurrent HTTP client connections allowed to the scraper server.
 pub const MAX_CONCURRENT_HTTP_CLIENTS: usize = 16;
 
-/// Lock-free metrics registry holding data-plane counters and gauges.
 /// One shard's FEC counters and adaptive state (#522).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ShardFecReport {
@@ -54,6 +53,7 @@ impl ShardFecReport {
     }
 }
 
+/// Lock-free metrics registry holding data-plane counters and gauges.
 #[derive(Debug)]
 pub struct MetricsRegistry {
     start_time: Instant,

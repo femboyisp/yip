@@ -3084,11 +3084,6 @@ impl PeerManager {
         }
     }
 
-    /// Read how long the system has spent suspended, hand it to every epoch,
-    /// and return it for a new one. A new epoch takes it fresh, not as of the
-    /// last tick: after a long sleep, the peer's rekey Init may arrive before
-    /// that tick, and an epoch begun on the old value would take the whole
-    /// sleep for steps at the next one.
     /// A session's data plane as every establish site builds it: on this
     /// node's clock, symbol size and pin, shard and crypto workers, and with
     /// its replay window sized for `peer_shards` when the peer said.
@@ -3118,6 +3113,11 @@ impl PeerManager {
         dp
     }
 
+    /// Read how long the system has spent suspended, hand it to every epoch,
+    /// and return it for a new one. A new epoch takes it fresh, not as of the
+    /// last tick: after a long sleep, the peer's rekey Init may arrive before
+    /// that tick, and an epoch begun on the old value would take the whole
+    /// sleep for steps at the next one.
     pub(crate) fn fresh_clock_offset(&mut self) -> u64 {
         let ms = (self.suspend_clock)();
         self.set_clock_offset(ms);
@@ -4078,6 +4078,10 @@ impl Dispatch for PeerManager {
 
     fn recycle(&mut self, batch: &mut Vec<EgressDatagram>) {
         self.recycle(batch);
+    }
+
+    fn flush_due(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>) {
+        self.tick_copies(now_ms, out);
     }
 
     fn next_timeout_ms(&self, now_ms: u64) -> Option<u64> {

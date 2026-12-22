@@ -10,18 +10,20 @@
 //! long, and a slow flow sends batches of one packet.
 //!
 //! The copy line holds each copy until [`CopyLine::depth`] more objects have
-//! gone to the peer, or [`COPY_GAP_MS`] has passed, whichever comes first. The
-//! depth follows the loss runs the peer reports: four times their mean length,
-//! within [`MIN_DEPTH`]..=[`MAX_DEPTH`].
+//! gone to the peer (`k` depths for the `k`-th copy), or [`COPY_GAP_MS`] has
+//! passed, whichever comes first. The depth follows the loss runs the peer
+//! reports: four times their mean length, within [`MIN_DEPTH`]..=[`MAX_DEPTH`].
 //!
 //! Pure logic; the data plane builds and sends the copies.
 
 use std::collections::{BTreeSet, HashMap};
 
-/// Longest a copy waits for later traffic, per copy of the object: the
-/// second copy waits twice as long. Below the receiver's base reordering
-/// grace (5 ms), so a copy filling a gap does not read as a loss to it.
-pub const COPY_GAP_MS: u64 = 4;
+/// Longest any copy waits for later traffic. A copy that fills a gap at the
+/// receiver must land inside its base reordering grace (5 ms), and before the
+/// 80% of it at which a late fill widens that grace (4 ms): a later copy
+/// would read as reordering, widen the grace, and delay every NACK after it.
+/// So the second copy of an object is spaced from the first by count only.
+pub const COPY_GAP_MS: u64 = 3;
 
 /// Objects between a packet and its first copy, at least. Gilbert-Elliott
 /// loss with mean runs of 4 leaves the packet 16 later lost with the first
@@ -123,7 +125,7 @@ impl CopyLine {
     }
 
     /// Owe `copies` copies of `counter`, the k-th due `k * depth` objects or
-    /// `k * COPY_GAP_MS` from now, whichever comes first. Returns a copy
+    /// [`COPY_GAP_MS`] from now, whichever comes first. Returns the copies
     /// pushed out by [`MAX_PENDING`], which the caller sends at once.
     pub fn schedule(
         &mut self,
@@ -131,16 +133,16 @@ impl CopyLine {
         copies: u32,
         retransmit: bool,
         now_ms: u64,
-    ) -> Option<PendingCopy> {
+    ) -> Vec<PendingCopy> {
         let depth = self.depth();
-        let mut overflow = None;
+        let mut overflow = Vec::new();
         for k in 1..=copies {
             let copy = PendingCopy {
                 counter,
                 index: k,
                 retransmit,
                 due_seq: self.sent.saturating_add(depth.saturating_mul(u64::from(k))),
-                due_ms: now_ms.saturating_add(COPY_GAP_MS.saturating_mul(u64::from(k))),
+                due_ms: now_ms.saturating_add(COPY_GAP_MS),
             };
             let id = self.next_id;
             self.next_id += 1;
@@ -150,7 +152,7 @@ impl CopyLine {
             self.entries.insert(id, copy);
             if self.entries.len() > MAX_PENDING {
                 let oldest = self.by_seq.first().map(|&(_, id)| id);
-                overflow = oldest.and_then(|id| self.remove(id)).or(overflow);
+                overflow.extend(oldest.and_then(|id| self.remove(id)));
             }
         }
         overflow
@@ -243,7 +245,7 @@ mod tests {
         let mut line = CopyLine::new();
         assert_eq!(line.depth(), MIN_DEPTH);
         assert!(line.is_empty());
-        assert!(line.schedule(7, 1, false, 0).is_none());
+        assert!(line.schedule(7, 1, false, 0).is_empty());
         assert!(!line.is_empty());
         assert!(line.is_pending(7));
         assert!(!line.is_pending(8));
@@ -278,11 +280,12 @@ mod tests {
         assert_eq!(line.pop_due(0), None, "the second waits another depth");
         line.on_sent(MIN_DEPTH);
         assert_eq!(line.pop_due(0).map(|c| c.index), Some(2));
-        // On time alone, the second waits twice the gap.
+        // On time alone both go after the gap: a later second copy would
+        // reach the receiver past its reordering grace.
         line.schedule(2, 2, false, 0);
+        assert_eq!(line.pop_due(COPY_GAP_MS - 1), None);
         assert_eq!(line.pop_due(COPY_GAP_MS).map(|c| c.index), Some(1));
-        assert_eq!(line.pop_due(2 * COPY_GAP_MS - 1), None);
-        assert_eq!(line.pop_due(2 * COPY_GAP_MS).map(|c| c.index), Some(2));
+        assert_eq!(line.pop_due(COPY_GAP_MS).map(|c| c.index), Some(2));
     }
 
     #[test]
@@ -371,10 +374,11 @@ mod tests {
     fn overflow_sends_the_oldest_at_once_and_clear_forgets() {
         let mut line = CopyLine::new();
         for c in 0..MAX_PENDING as u64 {
-            assert!(line.schedule(c, 1, false, 0).is_none());
+            assert!(line.schedule(c, 1, false, 0).is_empty());
         }
-        let out = line.schedule(99_999, 1, false, 0).expect("overflow");
-        assert_eq!(out.counter, 0);
+        let out = line.schedule(99_999, 1, false, 0);
+        assert_eq!(out.len(), 1, "overflow");
+        assert_eq!(out[0].counter, 0);
         assert_eq!(line.len(), MAX_PENDING);
         line.clear();
         assert!(line.is_empty());
@@ -387,34 +391,50 @@ mod tests {
     #[test]
     fn a_copy_due_on_time_never_waits_behind_one_that_is_not() {
         let mut line = CopyLine::new();
-        // Copy 2 of counter 1: due at 32 objects or 8 ms.
-        line.schedule(1, 2, false, 0);
-        assert_eq!(line.pop_due(COPY_GAP_MS).map(|c| c.index), Some(1));
-        // Counter 2 later, its copy due at 30 objects (before copy 2 of 1 by
-        // count) but 4 ms later in time.
-        line.on_sent(14);
-        line.schedule(2, 1, false, 6);
-        // At 8 ms copy 2 of counter 1 is due on time, though counter 2's copy
-        // is first by count and not due.
-        let c = line.pop_due(2 * COPY_GAP_MS).expect("due on time");
-        assert_eq!((c.counter, c.index), (1, 2));
-        assert_eq!(line.pop_due(2 * COPY_GAP_MS), None);
+        // Counter 1's copy: due at 128 objects or 3 ms.
+        line.burst_run = 32.0;
+        line.schedule(1, 1, false, 0);
+        // Counter 2's: due at 16 objects (first by count) or 13 ms.
+        line.burst_run = 1.0;
+        line.schedule(2, 1, false, 10);
+        let c = line.pop_due(COPY_GAP_MS).expect("due on time");
+        assert_eq!(c.counter, 1);
+        assert_eq!(line.pop_due(COPY_GAP_MS), None);
         let next = line.next_due_ms().expect("one owed");
         assert!(
-            next > 2 * COPY_GAP_MS,
+            next > COPY_GAP_MS,
             "nothing poppable: the deadline is ahead"
         );
-        assert_eq!(next, 6 + COPY_GAP_MS);
+        assert_eq!(next, 10 + COPY_GAP_MS);
         // A shrinking depth makes later copies due first by count.
         line.burst_run = 32.0;
-        line.schedule(3, 1, false, 9);
+        line.schedule(3, 1, false, 11);
         line.burst_run = 1.0;
-        line.schedule(4, 1, false, 9);
+        line.schedule(4, 1, false, 11);
         line.on_sent(16);
-        assert_eq!(line.pop_due(9).map(|c| c.counter), Some(2), "30 <= 30");
-        assert_eq!(line.pop_due(9).map(|c| c.counter), Some(4), "also 30 <= 30");
-        assert_eq!(line.pop_due(9), None);
+        assert_eq!(line.pop_due(11).map(|c| c.counter), Some(2), "16 <= 16");
+        assert_eq!(
+            line.pop_due(11).map(|c| c.counter),
+            Some(4),
+            "also 16 <= 16"
+        );
+        assert_eq!(line.pop_due(11), None);
         assert!(line.is_pending(3) && !line.is_pending(4));
+    }
+
+    /// Both copies of an object pushed out of a full line go out at once.
+    #[test]
+    fn overflow_returns_every_copy_pushed_out() {
+        let mut line = CopyLine::new();
+        for c in 0..MAX_PENDING as u64 {
+            assert!(line.schedule(c, 1, false, 0).is_empty());
+        }
+        let out = line.schedule(99_999, 2, false, 0);
+        let counters: Vec<u64> = out.iter().map(|c| c.counter).collect();
+        assert_eq!(counters, vec![0, 1]);
+        assert_eq!(line.len(), MAX_PENDING);
+        assert!(!line.is_pending(0) && !line.is_pending(1));
+        assert!(line.is_pending(99_999));
     }
 
     #[test]
@@ -424,7 +444,7 @@ mod tests {
         assert!(line.is_pending(5));
         assert!(line.pop_due(COPY_GAP_MS).is_some());
         assert!(line.is_pending(5), "the second copy is still owed");
-        assert!(line.pop_due(2 * COPY_GAP_MS).is_some());
+        assert!(line.pop_due(COPY_GAP_MS).is_some());
         assert!(!line.is_pending(5));
     }
 

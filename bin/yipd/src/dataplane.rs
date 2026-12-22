@@ -129,6 +129,13 @@ struct PeerCapabilities {
 
 const SENT_LOG_CAPACITY: usize = 32_768;
 
+/// The receiver's least reordering grace: a gap younger than this is not yet
+/// reported, and one filled at 80% of it or later widens it.
+const BASE_REORDER_GRACE_MS: u64 = 5;
+
+// A copy filling a gap must not read as reordering (#522).
+const _: () = assert!(crate::copy_line::COPY_GAP_MS * 5 < BASE_REORDER_GRACE_MS * 4);
+
 // ── MTU black-hole detection (RFC 8899 §4.3, §5.2, #536) ─────────────────────
 // Loss reports only raise the suspicion: at high rates the peer gives up on
 // most of a burst's gaps without naming them, so the NACKs cannot measure how
@@ -1031,7 +1038,7 @@ impl DataPlane {
             sent_log: SentLog::new(SENT_LOG_CAPACITY),
             retx: RetxBuffer::new(RETX_BUFFER_MAX, RETX_BUFFER_TTL_MS),
             detector: {
-                let mut detector = LossDetector::new(5, SENT_LOG_CAPACITY);
+                let mut detector = LossDetector::new(BASE_REORDER_GRACE_MS, SENT_LOG_CAPACITY);
                 detector.set_retry_ms(NACK_RETRY_DEFAULT_MS);
                 detector
             },
@@ -1731,7 +1738,7 @@ impl DataPlane {
     /// copy line, and build any copies now due.
     fn object_sent(&mut self, counter: u64, copies: u32, now_ms: u64) {
         self.copy_line.on_sent(1);
-        if let Some(now) = self.copy_line.schedule(counter, copies, false, now_ms) {
+        for now in self.copy_line.schedule(counter, copies, false, now_ms) {
             self.emit_copy(now, now_ms);
         }
         self.release_copies(now_ms);
@@ -2754,7 +2761,7 @@ impl DataPlane {
                     // copies go on the copy line: framed right behind it, a
                     // burst that took the packet takes them too (#522).
                     let inline_repair = if source == 1 {
-                        if let Some(due) =
+                        for due in
                             self.copy_line
                                 .schedule(missing_counter, extra_repair, true, now_ms)
                         {
@@ -5015,10 +5022,10 @@ mod tests {
         a.retx.mark_retransmitted(0, 0);
         assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 176), 0);
         let mut out = Vec::new();
+        a.take_copies(175 + COPY_GAP_MS - 1, &mut out);
+        assert!(out.is_empty(), "the copies wait for the gap...");
         a.take_copies(175 + COPY_GAP_MS, &mut out);
-        assert_eq!(out.len(), 1, "the first copy after the gap");
-        a.take_copies(175 + 2 * COPY_GAP_MS, &mut out);
-        assert_eq!(out.len(), 2, "the second after twice the gap");
+        assert_eq!(out.len(), 2, "...both of them, inside the peer's grace");
         assert!(out.iter().all(|d| d.fate == 1), "copies of object 1");
         assert_eq!(a.arq_retx_count, 2);
         assert_eq!(
@@ -5086,6 +5093,55 @@ mod tests {
         a.transport.set_fec_repair_ratio(1.0);
         a.on_tun_into(&inner, 11, &mut out);
         assert!(a.retx.get(1, 11).is_some(), "a copy owed: kept to build it");
+    }
+
+    /// #522: a packet and its first copy lost, the second copy fills the gap
+    /// inside the receiver's base grace, so the grace stays where it was:
+    /// widened, it would hold back every loss report after it.
+    #[test]
+    fn a_second_copy_lands_inside_the_receivers_grace() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.transport.set_fec_repair_ratio(1.0);
+        let mut out = Vec::new();
+        for (i, tag) in [0x50u8, 0x51, 0x52].into_iter().enumerate() {
+            a.on_tun_into(&[tag; 200], 100, &mut out);
+            assert_eq!(out.len(), i + 1);
+        }
+        // Owe packet 1 two copies, as proactive protection at 4% loss or a
+        // repeated retransmission does.
+        a.copy_line.clear();
+        a.copy_line.schedule(1, 2, false, 100);
+        // Packet 1 is lost; packet 2 reveals the gap.
+        for dg in [&out[0], &out[2]] {
+            assert!(matches!(
+                b.on_udp_datagram(&dg.bytes, 100),
+                Outcome::TunWrite(_)
+            ));
+        }
+        // A 62 ms path, so the grace may widen (it is capped at the round trip).
+        b.detector.set_round_trip(Some(62), Some(62));
+        let base = b.detector.grace_ms();
+        assert_eq!(base, BASE_REORDER_GRACE_MS);
+        // Nothing more is sent: the copies go on time alone.
+        let fate = out[1].fate;
+        let mut copies = Vec::new();
+        let mut at = 100;
+        while copies.len() < 2 {
+            at += 1;
+            assert!(at < 200, "copies never released");
+            a.take_copies(at, &mut copies);
+        }
+        assert!(copies.iter().all(|d| d.fate == fate), "copies of packet 1");
+        // Copy 1 is lost too; copy 2 delivers packet 1 at `at`.
+        match b.on_udp_datagram(&copies[1].bytes, at) {
+            Outcome::TunWrite(payload) => assert_eq!(payload, &[0x51u8; 200][..]),
+            _ => panic!("the second copy must decode on its own"),
+        }
+        assert_eq!(
+            b.detector.grace_ms(),
+            base,
+            "copy 2 at {at} ms widened the grace"
+        );
     }
 
     /// #522: with nothing more to send, a copy goes once its gap has passed,
