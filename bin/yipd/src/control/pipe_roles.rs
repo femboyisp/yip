@@ -3,25 +3,29 @@
 //! Plain logic with no Win32 calls, so it is built and tested everywhere;
 //! [`super::windows`] feeds it what the client's token says.
 //!
-//! The pipe's DACL admits only LocalSystem, Administrators and the
-//! interactive user (see `yip_windows::sddl`). Their roles map onto the
-//! Unix socket's like this:
+//! The control group (`YIP_CONTROL_SOCKET_GROUP`, default `yip`) is a
+//! Windows local group, as it is a Unix group on Linux. The pipe's DACL
+//! admits only LocalSystem, Administrators, `NT SERVICE\yipd` and that
+//! group (see `yip_windows::sddl`); with no such group, administrators
+//! only. Roles map onto the Unix socket's like this:
 //!
-//! | Windows client                     | Unix counterpart          | Grant                          |
-//! |------------------------------------|---------------------------|--------------------------------|
-//! | LocalSystem                        | root                      | admin, may name files          |
-//! | Administrators (enabled, elevated) | root                      | admin, may name files          |
-//! | interactive user                   | a member of the control group (`yip`) | that group's role (read by default) |
-//! | anyone else                        | not in any role           | refused                        |
+//! | Windows client                       | Unix counterpart              | Grant                               |
+//! |--------------------------------------|-------------------------------|-------------------------------------|
+//! | LocalSystem                          | root                          | admin, may name files               |
+//! | Administrators (enabled, elevated)   | root                          | admin, may name files               |
+//! | a member of the control group        | a member of the control group | that group's role (read by default) |
+//! | anyone else                          | not in any role               | refused                             |
 //!
 //! An administrator's unelevated (UAC-filtered) process holds
-//! Administrators for deny only, so it counts as the interactive user.
+//! Administrators for deny only, so it gets the control group's role if it
+//! is a member, else nothing.
 //!
 //! Users, groups and ids named in `control_read` / `control_operate` /
 //! `control_admin` are Unix principals and are skipped on Windows, with a
 //! warning, except the control group itself: listing it under
-//! `control_operate`, say, makes the interactive user an operator, as it
-//! would make the group's members operators on Unix.
+//! `control_operate`, say, makes its members operators, as on Unix. Raising
+//! it above read is warned about too, since a carried-over Unix config can
+//! do it unnoticed.
 
 use crate::config::{ControlPrincipal, ControlRolesSpec};
 
@@ -34,15 +38,15 @@ pub struct PipePeer {
     pub system: bool,
     /// Administrators is enabled in the token.
     pub admin: bool,
-    /// The token carries the Interactive SID.
-    pub interactive: bool,
+    /// The token holds the control group (enabled).
+    pub member: bool,
 }
 
 /// The roles on the pipe: administrators and LocalSystem always hold
-/// admin; the interactive user holds whatever the control group holds.
+/// admin; the control group's members hold whatever the group holds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PipeRoles {
-    pub interactive: Option<ControlTier>,
+    pub group: Option<ControlTier>,
 }
 
 impl PipeRoles {
@@ -65,29 +69,34 @@ impl PipeRoles {
             .into_iter()
             .collect();
         let default_operate = [ControlPrincipal::Group(DEFAULT_OPERATOR_GROUP.into())];
-        let mut interactive = None;
-        // Highest tier first: the interactive user gets the best one the
-        // control group is in.
+        let mut held = None;
+        // Highest tier first: members get the best one the group is in.
         for (list, default, tier) in [
             (&spec.admin, &[][..], ControlTier::Admin),
             (&spec.operate, &default_operate[..], ControlTier::Operate),
             (&spec.read, &default_read[..], ControlTier::Read),
         ] {
             let list = list.as_deref().unwrap_or(default);
-            if list.iter().any(is_group) && interactive.is_none() {
-                interactive = Some(tier);
+            if list.iter().any(is_group) && held.is_none() {
+                held = Some(tier);
             }
             if spec_of(spec, tier).is_some() {
                 warnings.extend(list.iter().filter(|p| !is_group(p)).map(|p| {
                     format!(
-                        "`control_{}` names {p:?}: on Windows only the control group (the \
-                         interactive user) and Administrators hold roles; skipped",
+                        "`control_{}` names {p:?}: on Windows only the control group and \
+                         Administrators hold roles; skipped",
                         tier.name()
                     )
                 }));
             }
         }
-        (Self { interactive }, warnings)
+        if let (Some(tier @ (ControlTier::Operate | ControlTier::Admin)), Some(g)) = (held, group) {
+            warnings.push(format!(
+                "every member of the local group `{g}` holds the {} role on the control pipe",
+                tier.name()
+            ));
+        }
+        (Self { group: held }, warnings)
     }
 
     /// What `peer` may do, or `None` if it may not use the pipe at all.
@@ -98,10 +107,10 @@ impl PipeRoles {
                 owner: true,
             });
         }
-        if !peer.interactive {
+        if !peer.member {
             return None;
         }
-        self.interactive.map(|tier| Grant { tier, owner: false })
+        self.group.map(|tier| Grant { tier, owner: false })
     }
 }
 
@@ -135,22 +144,22 @@ mod tests {
     const SYSTEM: PipePeer = PipePeer {
         system: true,
         admin: false,
-        interactive: false,
+        member: false,
     };
     const ADMIN: PipePeer = PipePeer {
         system: false,
         admin: true,
-        interactive: true,
+        member: true,
     };
     const USER: PipePeer = PipePeer {
         system: false,
         admin: false,
-        interactive: true,
+        member: true,
     };
     const SERVICE: PipePeer = PipePeer {
         system: false,
         admin: false,
-        interactive: false,
+        member: false,
     };
 
     fn owner_admin() -> Option<Grant> {
@@ -163,7 +172,7 @@ mod tests {
     #[test]
     fn defaults_mirror_the_unix_socket() {
         let roles = PipeRoles::resolve(&ControlRolesSpec::default(), &access(Some("yip")));
-        assert_eq!(roles.interactive, Some(ControlTier::Read));
+        assert_eq!(roles.group, Some(ControlTier::Read));
         assert_eq!(roles.grant(SYSTEM), owner_admin());
         assert_eq!(roles.grant(ADMIN), owner_admin());
         assert_eq!(
@@ -179,7 +188,7 @@ mod tests {
     #[test]
     fn without_a_control_group_only_administrators() {
         let roles = PipeRoles::resolve(&ControlRolesSpec::default(), &access(None));
-        assert_eq!(roles.interactive, None);
+        assert_eq!(roles.group, None);
         assert_eq!(roles.grant(USER), None);
         assert_eq!(roles.grant(ADMIN), owner_admin());
         assert_eq!(roles.grant(SYSTEM), owner_admin());
@@ -214,8 +223,17 @@ mod tests {
             ),
         ] {
             let (roles, warnings) = PipeRoles::resolve_reporting(&spec, &access(Some("yip")));
-            assert_eq!(roles.interactive, want, "{spec:?}");
-            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(roles.group, want, "{spec:?}");
+            // Raised above read: said so, once.
+            let raised = matches!(want, Some(ControlTier::Operate | ControlTier::Admin));
+            assert_eq!(warnings.len(), usize::from(raised), "{warnings:?}");
+            if raised {
+                assert!(
+                    warnings[0].contains("every member of the local group `yip`")
+                        && warnings[0].contains(want.unwrap().name()),
+                    "{warnings:?}"
+                );
+            }
             let got = roles.grant(USER);
             assert_eq!(got.map(|g| g.tier), want);
             assert!(got.is_none_or(|g| !g.owner), "never owner");
@@ -228,7 +246,7 @@ mod tests {
             &ControlRolesSpec::default(),
             &access(Some(DEFAULT_OPERATOR_GROUP)),
         );
-        assert_eq!(roles.interactive, Some(ControlTier::Operate));
+        assert_eq!(roles.group, Some(ControlTier::Operate));
     }
 
     #[test]
@@ -245,7 +263,7 @@ mod tests {
             ..Default::default()
         };
         let (roles, warnings) = PipeRoles::resolve_reporting(&spec, &access(Some("yip")));
-        assert_eq!(roles.interactive, Some(ControlTier::Read));
+        assert_eq!(roles.group, Some(ControlTier::Read));
         assert_eq!(warnings.len(), 3, "{warnings:?}");
         assert!(warnings[0].contains("control_admin") && warnings[0].contains("Uid(1000)"));
         assert!(warnings[2].contains("control_read") && warnings[2].contains("Gid(5)"));

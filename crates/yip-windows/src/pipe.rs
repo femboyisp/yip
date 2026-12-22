@@ -5,7 +5,8 @@
 //!   [`control_pipe_sddl`](crate::sddl::control_pipe_sddl).
 //! - The first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so
 //!   binding fails if anyone else already holds the name.
-//! - `PIPE_REJECT_REMOTE_CLIENTS` on every instance.
+//! - `PIPE_REJECT_REMOTE_CLIENTS` on every instance, and a cap on how
+//!   many instances may exist.
 //! - The next instance is created as soon as a client connects, before the
 //!   connected one is handed out; [`connect`] retries on `ERROR_PIPE_BUSY`
 //!   for the moment in between.
@@ -38,8 +39,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
-    ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ImpersonateNamedPipeClient, PeekNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentThread, OpenThreadToken, WaitForSingleObject, INFINITE,
@@ -49,7 +50,9 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 use crate::sddl::{control_pipe_sddl, PipeOwner};
 use crate::trust::{DaemonTrust, PipeServer, YIPD_SERVICE_SID};
 
-pub use crate::sid::{process_is_local_system, process_may_serve};
+pub use crate::sid::{
+    lookup_group_sid, process_is_local_system, process_may_serve, process_user_sid,
+};
 
 /// The pipe `yipd` listens on by default; yip-client's `DEFAULT_WINDOWS_PIPE`.
 pub const DEFAULT_CONTROL_PIPE: &str = r"\\.\pipe\yipd";
@@ -165,6 +168,10 @@ fn overlapped(
 pub struct PipeListener {
     name: Vec<u16>,
     sd: SecurityDescriptor,
+    /// The control group, whose members are told apart by their token.
+    group: Option<Arc<crate::sid::Sid>>,
+    /// The most instances at once (connected ones and the listening one).
+    max_instances: u32,
     /// The instance waiting for the next client.
     next: OwnedHandle,
     event: OwnedHandle,
@@ -179,7 +186,10 @@ impl PipeListener {
     /// Only LocalSystem or an elevated administrator may serve the pipe:
     /// anyone else could create the first instance but not the next ones,
     /// which the DACL keeps for SY and BA.
-    pub fn bind(name: &str) -> io::Result<Self> {
+    /// `group` is the control group's SID (see
+    /// [`control_pipe_sddl`]); `max_instances` caps the pipe's instances
+    /// (`1..=255`), so a client cannot have it open more.
+    pub fn bind(name: &str, group: Option<&str>, max_instances: u32) -> io::Result<Self> {
         if !process_may_serve()? {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -193,12 +203,19 @@ impl PipeListener {
         } else {
             PipeOwner::TokenDefault
         };
-        let sd = SecurityDescriptor::from_sddl(&control_pipe_sddl(owner))?;
+        let sd = SecurityDescriptor::from_sddl(&control_pipe_sddl(owner, group))?;
+        let group = group
+            .map(crate::sid::Sid::from_string)
+            .transpose()?
+            .map(Arc::new);
+        let max_instances = max_instances.clamp(1, PIPE_UNLIMITED_INSTANCES - 1);
         let name = wide(name);
-        let next = create_instance(&name, &sd, true)?;
+        let next = create_instance(&name, &sd, true, max_instances)?;
         Ok(Self {
             name,
             sd,
+            group,
+            max_instances,
             next,
             event: new_event()?,
         })
@@ -230,17 +247,22 @@ impl PipeListener {
                 Outcome::Failed(e) => return Err(e),
                 Outcome::TimedOut => false,
             };
-            let spare = create_instance(&self.name, &self.sd, false)?;
+            let spare = create_instance(&self.name, &self.sd, false, self.max_instances)?;
             let used = std::mem::replace(&mut self.next, spare);
             if connected {
-                return PipeStream::new(used);
+                return PipeStream::new(used, self.group.clone());
             }
         }
     }
 }
 
 /// One instance of the pipe, overlapped, byte mode, local clients only.
-fn create_instance(name: &[u16], sd: &SecurityDescriptor, first: bool) -> io::Result<OwnedHandle> {
+fn create_instance(
+    name: &[u16],
+    sd: &SecurityDescriptor,
+    first: bool,
+    max_instances: u32,
+) -> io::Result<OwnedHandle> {
     let attrs = SECURITY_ATTRIBUTES {
         nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
         lpSecurityDescriptor: sd.0,
@@ -257,7 +279,7 @@ fn create_instance(name: &[u16], sd: &SecurityDescriptor, first: bool) -> io::Re
             name.as_ptr(),
             open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_UNLIMITED_INSTANCES,
+            max_instances,
             PIPE_BUFFER,
             PIPE_BUFFER,
             0,
@@ -283,8 +305,8 @@ pub struct ClientIdentity {
     /// Administrators is enabled in the token (an elevated administrator;
     /// a UAC-filtered one holds it for deny only and is not).
     pub admin: bool,
-    /// The token carries the Interactive SID (a logged-on user's session).
-    pub interactive: bool,
+    /// The token holds the control group (enabled).
+    pub member: bool,
 }
 
 /// Undoes `ImpersonateNamedPipeClient` when dropped. A thread that cannot
@@ -304,6 +326,7 @@ impl Drop for Impersonation {
 /// events and timeouts.
 pub struct PipeStream {
     handle: Arc<OwnedHandle>,
+    group: Option<Arc<crate::sid::Sid>>,
     read_event: OwnedHandle,
     write_event: OwnedHandle,
     /// Milliseconds, 0 for none.
@@ -322,9 +345,10 @@ fn from_ms(ms: u64) -> Option<Duration> {
 }
 
 impl PipeStream {
-    fn new(handle: OwnedHandle) -> io::Result<Self> {
+    fn new(handle: OwnedHandle, group: Option<Arc<crate::sid::Sid>>) -> io::Result<Self> {
         Ok(Self {
             handle: Arc::new(handle),
+            group,
             read_event: new_event()?,
             write_event: new_event()?,
             read_timeout: AtomicU64::new(0),
@@ -336,6 +360,7 @@ impl PipeStream {
     pub fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             handle: self.handle.clone(),
+            group: self.group.clone(),
             read_event: new_event()?,
             write_event: new_event()?,
             read_timeout: AtomicU64::new(self.read_timeout.load(Ordering::Relaxed)),
@@ -382,13 +407,13 @@ impl PipeStream {
             // SAFETY: a fresh handle nobody else owns.
             unsafe { OwnedHandle::from_raw_handle(token) }
         };
-        let facts = crate::sid::token_facts(token.as_raw_handle())?;
+        let facts = crate::sid::token_facts(token.as_raw_handle(), self.group.as_deref())?;
         Ok(ClientIdentity {
             pid,
             user_sid: facts.user_sid,
             system: facts.system,
             admin: facts.admin,
-            interactive: facts.interactive,
+            member: facts.member,
         })
     }
 
@@ -458,7 +483,7 @@ pub const CLIENT_SECURITY_QOS: u32 =
 
 /// Open the control pipe `name` as a client, as `yipctl` does:
 /// - asking for [`crate::sddl::CLIENT_RIGHTS`] only, what the DACL grants
-///   the interactive user;
+///   the control group;
 /// - at identification level ([`CLIENT_SECURITY_QOS`]), so even a rogue
 ///   server cannot act as the user;
 /// - retrying for up to two seconds while every instance is busy;
@@ -474,7 +499,7 @@ pub fn connect_trusting(name: &str, trust: &DaemonTrust) -> io::Result<std::fs::
     use std::os::windows::fs::OpenOptionsExt;
     let mut tries = 0;
     let file = loop {
-        // Exactly what the DACL grants the interactive user: asking for
+        // Exactly what the DACL grants the control group: asking for
         // GENERIC_WRITE would include FILE_CREATE_PIPE_INSTANCE, which it
         // is (deliberately) not granted.
         match std::fs::OpenOptions::new()
@@ -516,13 +541,33 @@ fn pipe_server(handle: HANDLE) -> PipeServer {
             Ok(pid)
         }
     };
+    // Still connected: a server that went away leaves its PID free for
+    // reuse, and the check below would be about some other process.
+    let connected = || {
+        // SAFETY: `handle` is an open client end; nothing is read.
+        let ok = unsafe {
+            PeekNamedPipe(
+                handle,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            Err(format!(
+                "the pipe closed while it was checked: {}",
+                io::Error::last_os_error()
+            ))
+        } else {
+            Ok(())
+        }
+    };
     let owner_sid = crate::sid::handle_owner(handle);
     let pid_before = server_pid();
     let (user_sid, pid_after) = match &pid_before {
-        Ok(pid) => {
-            let user = crate::sid::process_user(*pid);
-            (user, server_pid())
-        }
+        Ok(pid) => crate::sid::process_user(*pid, || connected().and_then(|()| server_pid())),
         Err(e) => (Err(Some(e.clone())), Err(e.clone())),
     };
     PipeServer {

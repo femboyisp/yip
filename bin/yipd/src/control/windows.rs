@@ -29,6 +29,27 @@ use crate::config::ControlRolesSpec;
 
 pub use yip_windows::pipe::DEFAULT_CONTROL_PIPE;
 
+/// The control pipe: an override, or `\\.\pipe\yipd`.
+pub fn resolve_control_socket(override_path: Option<&Path>) -> std::path::PathBuf {
+    override_path.map_or_else(
+        || std::path::PathBuf::from(DEFAULT_CONTROL_PIPE),
+        Path::to_path_buf,
+    )
+}
+
+/// `yipctl top` needs telemetry frames, which yipd does not send on
+/// Windows yet.
+pub fn top(
+    _query: &mut super::Query<'_>,
+    _interval_ms: u64,
+    _out: &mut dyn std::io::Write,
+    _pause: &mut dyn FnMut(Duration) -> bool,
+) -> Result<(), super::CliError> {
+    Err(super::CliError::from(
+        "`top` is not supported on Windows yet: yipd serves no telemetry there",
+    ))
+}
+
 /// No telemetry on Windows yet: there are no metrics without the data
 /// plane, so a subscription is acknowledged and sends no frames.
 #[derive(Default)]
@@ -57,7 +78,7 @@ impl From<&ClientIdentity> for PipePeer {
         Self {
             system: id.system,
             admin: id.admin,
-            interactive: id.interactive,
+            member: id.member,
         }
     }
 }
@@ -92,13 +113,40 @@ impl ControlHandle {
                     ),
                 )
             })?;
-        let listener = PipeListener::bind(name).map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!("cannot create control pipe {name} (is another yipd running?): {e}"),
-            )
-        })?;
-        let (resolved, warnings) = PipeRoles::resolve_reporting(roles, access);
+        // The control group, as a Windows local group: its SID goes in the
+        // DACL, and members are told apart by it. None: admins only.
+        let group_sid = match access.group.as_deref() {
+            Some(g) => match yip_windows::pipe::lookup_group_sid(g) {
+                Ok(Some(sid)) => Some(sid),
+                Ok(None) => {
+                    eprintln!(
+                        "yipd: control: no local group `{g}`: the control pipe is for administrators only"
+                    );
+                    None
+                }
+                Err(e) => {
+                    eprintln!(
+                        "yipd: control: cannot look up local group `{g}` ({e}): the control pipe is for administrators only"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+        // Every client a slot may admit, the listening instance and one
+        // spare: a client cannot hold the pipe's instances beyond that.
+        let max_instances = u32::try_from(super::MAX_CONCURRENT_CLIENTS + 2).unwrap_or(u32::MAX);
+        let listener =
+            PipeListener::bind(name, group_sid.as_deref(), max_instances).map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("cannot create control pipe {name} (is another yipd running?): {e}"),
+                )
+            })?;
+        let (mut resolved, warnings) = PipeRoles::resolve_reporting(roles, access);
+        if group_sid.is_none() {
+            resolved.group = None;
+        }
         for warning in warnings {
             eprintln!("yipd: control: {warning}");
         }

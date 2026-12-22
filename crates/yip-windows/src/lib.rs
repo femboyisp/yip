@@ -23,5 +23,3 @@ pub mod device;
 pub mod pipe;
 #[cfg(windows)]
 mod sid;
-#[cfg(all(windows, feature = "test-support"))]
-pub mod test_support;

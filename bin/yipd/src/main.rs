@@ -1099,15 +1099,7 @@ fn client_subcommand(
     match subcmd {
         "status" => control::show_status(&mut ask, json, out).map_err(cli_io),
         "peers" => control::show_peers(&mut ask, json, out).map_err(cli_io),
-        #[cfg(unix)]
         "top" => control::top(&mut ask, interval_ms, out, pause).map_err(cli_io),
-        #[cfg(windows)]
-        "top" => {
-            let _ = (interval_ms, pause);
-            Err(yipd::windows::unsupported(
-                "`top` (yipd serves no telemetry there yet)",
-            ))
-        }
         "ping" => {
             let target = positional.first().map(|s| s.as_str()).unwrap_or("");
             control::ping(&mut ask, target, ping_count, ping_timeout, json, out, err)
@@ -3007,6 +2999,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn top_draws_a_frame_per_pause_until_told_to_stop() {
         let mut pauses = Vec::new();
         let r = cli_by(
@@ -3032,6 +3025,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn top_shows_errors_and_odd_replies() {
         let mut pauses = Vec::new();
         let r = cli_by("top", &["-c", SOCK], |_| Err("down".into()), 1, &mut pauses);
@@ -3131,6 +3125,10 @@ mod tests {
             &["config", "--json"],
             &["status", "--help"],
         ] {
+            // No `top` on Windows: it fails before writing anything.
+            if cfg!(windows) && args[0] == "top" {
+                continue;
+            }
             let e = closed(args[0], &args[1..]).unwrap_err();
             assert!(e.to_string().contains("broken pipe"), "{args:?}: {e}");
         }

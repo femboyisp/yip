@@ -32,7 +32,7 @@ pub mod pipe_roles;
 #[cfg(windows)]
 pub mod windows;
 #[cfg(windows)]
-pub use windows::DEFAULT_CONTROL_PIPE;
+pub use windows::{resolve_control_socket, top, DEFAULT_CONTROL_PIPE};
 
 /// Who holds which role: by uid and gid on Unix, by token on Windows.
 #[cfg(unix)]
@@ -1876,12 +1876,6 @@ pub fn resolve_control_socket(override_path: Option<&Path>) -> PathBuf {
         return tmp_path.to_path_buf();
     }
     run_path.to_path_buf()
-}
-
-/// The control pipe: an override, or `\\.\pipe\yipd`.
-#[cfg(windows)]
-pub fn resolve_control_socket(override_path: Option<&Path>) -> PathBuf {
-    override_path.map_or_else(|| PathBuf::from(DEFAULT_CONTROL_PIPE), Path::to_path_buf)
 }
 
 /// Connect to a running yipd daemon over UNIX domain socket and send a control command.

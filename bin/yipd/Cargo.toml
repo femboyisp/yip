@@ -63,7 +63,7 @@ yip-verify = { workspace = true }
 yip-crypto = { workspace = true, features = ["testutil"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-yip-windows = { workspace = true, features = ["test-support"] }
+yip-windows-testutil = { path = "../../crates/yip-windows-testutil" }
 
 [lints]
 workspace = true

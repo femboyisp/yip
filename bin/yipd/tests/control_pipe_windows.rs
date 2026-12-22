@@ -2,9 +2,10 @@
 //! real clients, real tokens. Windows only.
 //!
 //! The CI runner is an elevated administrator, so the default client is an
-//! admin. A non-admin is had two ways: this process's token with
-//! Administrators disabled, and (ignored by default, as it creates a local
-//! account; CI runs it) a fresh local user logged on interactively.
+//! admin. Non-admins are this process's token with Administrators
+//! disabled, and (ignored by default, as they create local accounts; CI
+//! runs them) fresh local users logged on interactively, in or out of a
+//! fresh local group used as the control group.
 #![cfg(windows)]
 
 use std::io::{BufRead, BufReader, Write};
@@ -13,8 +14,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
-use yip_windows::test_support::{
-    is_interactive, token_without_administrators, with_token, TempLocalUser,
+use yip_windows_testutil::{
+    token_without_administrators, with_token, TempLocalGroup, TempLocalUser,
 };
 use yipd::config::ControlRolesSpec;
 use yipd::control::{ControlHandle, SocketAccess};
@@ -43,7 +44,7 @@ struct Server {
 fn trust_this_process() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let sid = yip_windows::test_support::current_user_sid().unwrap();
+        let sid = yip_windows_testutil::current_user_sid().unwrap();
         // SAFETY (of the environment): set once, before any client thread
         // reads it, and to the same value every time.
         std::env::set_var(yip_windows::trust::DAEMON_SID_ENV, sid);
@@ -51,11 +52,17 @@ fn trust_this_process() {
 }
 
 impl Server {
+    /// With no control group on the machine: administrators only.
     fn start() -> Self {
+        Self::with_group(None)
+    }
+
+    /// With `group` (a local group's name) as the control group.
+    fn with_group(group: Option<&str>) -> Self {
         trust_this_process();
         let name = pipe_name();
         let access = SocketAccess {
-            group: Some("yip".into()),
+            group: Some(group.unwrap_or("yip-no-such-group").into()),
             mode: None,
         };
         let handle =
@@ -89,8 +96,26 @@ struct Client {
 }
 
 impl Client {
+    /// As `yipctl` opens it, server trust check included.
     fn open(name: &str) -> std::io::Result<Self> {
-        let file = yip_windows::pipe::connect(name)?;
+        Self::from_file(yip_windows::pipe::connect(name)?)
+    }
+
+    /// The same rights and identification level, without the client's
+    /// trust check: for clients that test the server's DACL and roles. The
+    /// test server runs as the runner's administrator, so its pipe is owned
+    /// by Administrators, and a non-admin client cannot read its token;
+    /// `connect` rightly refuses that combination before any role applies.
+    fn open_raw(name: &str) -> std::io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .access_mode(yip_windows::sddl::CLIENT_RIGHTS)
+            .security_qos_flags(yip_windows::pipe::CLIENT_SECURITY_QOS)
+            .open(name)?;
+        Self::from_file(file)
+    }
+
+    fn from_file(file: std::fs::File) -> std::io::Result<Self> {
         Ok(Self {
             writer: file.try_clone()?,
             reader: BufReader::new(file),
@@ -240,41 +265,50 @@ fn remote_names_do_not_reach_the_pipe() {
 }
 
 #[test]
-fn administrators_disabled_is_not_admin() {
+fn administrators_disabled_is_kept_out() {
+    // Not an administrator and in no control group: the DACL refuses it.
     let server = Server::start();
     let token = token_without_administrators().unwrap();
-    let interactive = is_interactive(&token).unwrap();
-    let opened = with_token(&token, || Client::open(&server.name));
-    if interactive {
-        // The interactive user: read, not admin.
-        check_non_admin(&mut opened.unwrap());
-    } else {
-        // Not interactive, not an administrator: the DACL keeps it out.
-        let err = opened.err().expect("refused by the DACL");
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
-    }
+    let err = with_token(&token, || Client::open_raw(&server.name))
+        .err()
+        .expect("refused by the DACL");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
 }
 
 #[test]
-#[ignore = "creates a local user account; run on CI with --ignored"]
-fn an_interactive_local_user_gets_the_control_groups_role() {
-    let server = Server::start();
+#[ignore = "creates local accounts; run on CI with --ignored"]
+fn a_member_of_the_control_group_gets_its_role() {
+    let group = TempLocalGroup::create().unwrap();
     let user = TempLocalUser::create().unwrap();
+    group.add(&user).unwrap();
+    let server = Server::with_group(Some(group.name()));
     let token = user.logon_interactive().unwrap();
-    assert!(is_interactive(&token).unwrap());
-    let mut client = with_token(&token, || Client::open(&server.name)).unwrap();
+    let mut client = with_token(&token, || Client::open_raw(&server.name)).unwrap();
     check_non_admin(&mut client);
     let ack = client.ask(r#"{"cmd":"subscribe","interval_ms":100}"#);
     assert_eq!(ack["ok"], true, "{ack}");
 }
 
 #[test]
-#[ignore = "creates a local user account; run on CI with --ignored"]
+#[ignore = "creates local accounts; run on CI with --ignored"]
+fn an_interactive_user_outside_the_control_group_is_kept_out() {
+    let group = TempLocalGroup::create().unwrap();
+    let user = TempLocalUser::create().unwrap();
+    let server = Server::with_group(Some(group.name()));
+    let token = user.logon_interactive().unwrap();
+    let err = with_token(&token, || Client::open_raw(&server.name))
+        .err()
+        .expect("refused by the DACL");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+}
+
+#[test]
+#[ignore = "creates local accounts; run on CI with --ignored"]
 fn a_name_squatted_by_another_user_is_refused() {
     let user = TempLocalUser::create().unwrap();
     let token = user.logon_interactive().unwrap();
     let name = pipe_name();
-    let _squat = with_token(&token, || yip_windows::test_support::squat_pipe(&name)).unwrap();
+    let _squat = with_token(&token, || yip_windows_testutil::squat_pipe(&name)).unwrap();
     // Clients see the pipe is not yipd's (owned by that user)...
     let err = yip_windows::pipe::connect(&name).expect_err("a squatted pipe is refused");
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
@@ -304,4 +338,22 @@ fn a_server_that_is_not_yipds_account_is_refused() {
     .expect_err("refused");
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
     assert!(err.to_string().contains("not as yipd"), "{err}");
+}
+
+#[test]
+#[ignore = "creates local accounts; run on CI with --ignored"]
+fn a_member_does_not_take_an_admins_pipe_on_the_owner_alone() {
+    // What `yipctl` does for a member here: Administrators own the pipe
+    // and the server's token is not the member's to read, which any
+    // elevated process could arrange; refused.
+    let group = TempLocalGroup::create().unwrap();
+    let user = TempLocalUser::create().unwrap();
+    group.add(&user).unwrap();
+    let server = Server::with_group(Some(group.name()));
+    let token = user.logon_interactive().unwrap();
+    let err = with_token(&token, || Client::open(&server.name))
+        .err()
+        .expect("refused by the client");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+    assert!(err.to_string().contains("cannot be read"), "{err}");
 }

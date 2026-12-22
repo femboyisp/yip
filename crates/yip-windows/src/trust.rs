@@ -1,6 +1,8 @@
-//! Which processes and owners a control client trusts to be `yipd`, the
-//! same rules as yip-client's `control/trust.rs` (yip-client #52), so both
-//! clients accept and refuse the same servers.
+//! Which processes and owners a control client trusts to be `yipd`: the
+//! same trusted SIDs as yip-client's `control/trust.rs` (yip-client #52).
+//! One difference: when the server's token cannot be read (step 2), this
+//! client accepts on the owner check alone, where yip-client #107 as first
+//! written refused; it is adopting the same rule.
 //!
 //! Plain logic, built and tested everywhere; [`crate::pipe::connect`]
 //! feeds it what Windows says about the pipe.
@@ -12,8 +14,10 @@
 //! 2. The serving process's user, read between two reads of the server's
 //!    PID (unchanged, so it is the pipe's server), must be a trusted SID.
 //!    An unelevated client usually may not open a LocalSystem service's
-//!    token; then this step is skipped and the owner check stands alone.
-//!    A token that is read and names someone else is refused.
+//!    token; then the owner alone decides, and only a LocalSystem or
+//!    `NT SERVICE\yipd` owner will do (any elevated process can make an
+//!    Administrators-owned pipe). A token that is read and names someone
+//!    else is refused.
 //!
 //! Trusted SIDs: LocalSystem, the service account `NT SERVICE\yipd`, and
 //! `$YIP_DAEMON_SID` (another account `yipd` runs as).
@@ -114,8 +118,23 @@ impl DaemonTrust {
             Err(why) => return Err(format!("could not read the pipe's owner ({why})")),
         }
         match &server.user_sid {
-            // Not ours to read: the owner check stands alone.
-            Err(None) => return Ok(()),
+            // Not ours to read: the owner alone must prove it, and only
+            // LocalSystem or the service account will do. Any elevated
+            // process can make an Administrators-owned pipe.
+            Err(None) => {
+                let owner = server.owner_sid.as_deref().unwrap_or_default();
+                return if [LOCAL_SYSTEM_SID, YIPD_SERVICE_SID]
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(owner))
+                {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "the pipe is owned by {owner} and who serves it cannot be read: \
+                         only a LocalSystem or NT SERVICE\\yipd owner is enough alone"
+                    ))
+                };
+            }
             Err(Some(why)) => return Err(format!("could not tell who serves it ({why})")),
             Ok(_) => {}
         }
@@ -201,10 +220,28 @@ mod tests {
     #[test]
     fn an_unreadable_token_leaves_the_owner_check() {
         let t = DaemonTrust::root_only();
+        // LocalSystem or the service account owning it: enough alone.
         assert_eq!(
             t.check(&server(LOCAL_SYSTEM_SID, Err(None), (7, 7))),
             Ok(())
         );
+        assert_eq!(
+            t.check(&server(YIPD_SERVICE_SID, Err(None), (7, 7))),
+            Ok(())
+        );
+        // Administrators owning it: any elevated process could; refused.
+        let err = t
+            .check(&server(ADMINISTRATORS_SID, Err(None), (7, 7)))
+            .unwrap_err();
+        assert!(err.contains("cannot be read"), "{err}");
+        // So is a trusted $YIP_DAEMON_SID owner whose token is unreadable.
+        let t2 = DaemonTrust::from_env_value(Some(USER));
+        assert!(t2.check(&server(USER, Err(None), (7, 7))).is_err());
+        // Administrators owning it, a readable token of someone else.
+        assert!(t
+            .check(&server(ADMINISTRATORS_SID, Ok(USER), (7, 7)))
+            .unwrap_err()
+            .contains("not as yipd"));
         let err = t
             .check(&server(LOCAL_SYSTEM_SID, Err(Some("boom")), (7, 7)))
             .unwrap_err();
