@@ -448,6 +448,7 @@ fn cmd_sign_cert(args: &[String]) -> Result<(), String> {
     };
     if let Some((ip4, prefix)) = node_ipv4 {
         cert.set_node_ipv4(ip4, prefix);
+        cert.set_v4_leased_at(not_before);
     }
     if !advertised_routes.is_empty() {
         cert.set_advertised_routes_v4(&advertised_routes);

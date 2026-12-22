@@ -279,16 +279,28 @@ impl PeerManager {
         let mut resp_payload = crate::handshake::frame_resp_payload(&cert, Some(src));
         // The field must not cost an obfuscated msg2 its padding: past
         // `OBF_MTU_BUDGET` it gets none, and a padded handshake is what tells
-        // the network key's wrapping apart (#472). A large msg2 (a PQ cert,
-        // an IPv6 address) goes without the field: the peer learns its
-        // address from others.
-        if self.obf_key.is_some()
-            && obf_pad_max(
-                PacketType::HandshakeResp as u8,
-                crate::handshake::resp_pkt_len(resp_payload.len()),
-            ) == 0
-        {
-            resp_payload = crate::handshake::frame_resp_payload(&cert, None);
+        // the network key's wrapping apart (#472). It goes only when it is
+        // what takes the padding away (a PQ cert with an IPv6 address); a
+        // cert too large to be padded anyway keeps it, as it costs nothing.
+        if self.obf_key.is_some() {
+            let pad = |len: usize| {
+                obf_pad_max(
+                    PacketType::HandshakeResp as u8,
+                    crate::handshake::resp_pkt_len(len),
+                )
+            };
+            let bare = crate::handshake::frame_resp_payload(&cert, None);
+            if pad(resp_payload.len()) == 0 && pad(bare.len()) > 0 {
+                if !self.obf_report_dropped_logged {
+                    self.obf_report_dropped_logged = true;
+                    eprintln!(
+                        "yipd: obf: a handshake response has no room for the address the \
+                         initiator was seen at; that peer learns its public address from \
+                         others (logged once)"
+                    );
+                }
+                resp_payload = bare;
+            }
         }
         let started = HandshakeState::start_responder_with_kem(
             &self.local_priv,
