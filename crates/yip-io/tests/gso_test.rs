@@ -35,6 +35,41 @@ fn test_send_gso_superpacket_or_unsupported() {
     }
 }
 
+/// A GSO send reports the whole superpacket as sent, and the receiver gets
+/// one datagram per segment. Skips where the kernel has no UDP GSO.
+#[test]
+fn send_gso_superpacket_reports_every_byte_sent() {
+    let s1 = UdpSocket::bind("127.0.0.1:0").expect("bind s1");
+    let s2 = UdpSocket::bind("127.0.0.1:0").expect("bind s2");
+    s2.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let addr2 = s2.local_addr().unwrap();
+    let mut payload = vec![0x11u8; 1000];
+    payload.extend_from_slice(&[0x22u8; 1000]);
+    payload.extend_from_slice(&[0x33u8; 500]);
+
+    let sent = match send_gso_superpacket(&s1, &payload, 1000, addr2) {
+        Ok(sent) => sent,
+        Err(e) => {
+            let raw = e.raw_os_error().unwrap_or(0);
+            assert!(
+                raw == libc::EINVAL || raw == libc::EOPNOTSUPP || raw == libc::EIO,
+                "unexpected GSO error: {e}"
+            );
+            eprintln!("SKIP: no UDP GSO here ({e})");
+            return;
+        }
+    };
+    assert_eq!(sent, payload.len(), "sendmsg byte count");
+
+    let mut buf = [0u8; 2048];
+    for (len, byte) in [(1000, 0x11u8), (1000, 0x22), (500, 0x33)] {
+        let (n, _) = s2.recv_from(&mut buf).expect("segment arrives");
+        assert_eq!(n, len);
+        assert!(buf[..n].iter().all(|&b| b == byte));
+    }
+}
+
 #[test]
 fn test_gso_super_packet_slicing() {
     let payload = vec![0x42u8; 64000];

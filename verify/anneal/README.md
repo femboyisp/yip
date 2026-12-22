@@ -23,3 +23,26 @@ cargo-anneal setup
 CI runs `./verify/anneal/run-anneal.sh` via `.github/workflows/anneal.yml`. On GitHub's `ubuntu-24.04` runners `cargo-anneal` elaborates in the `linux_landlock_seccomp` sandbox, and the script fails any receipt that reports a different `elaboration_sandbox`. Set `ANNEAL_EXPECTED_SANDBOX` to the value your machine reports (e.g. `linux_bwrap`) to run it locally.
 
 The script verifies every directory here that has a `request.json`, so a new unit runs without being listed anywhere.
+
+## Targets from #490 that cargo-anneal cannot verify yet
+
+Issue #490 also lists `yip-wire`, `yip-obf`, the `yip-io` ring math and the
+`yip-transport` FEC bitset. `cargo-anneal 0.2.0-alpha.19` cannot verify any of
+them as unmodified source:
+
+- The `--manifest-path` shortcut refuses any crate with normal dependencies or a
+  `[lints]` table. The `--request` / `verify rustc` path compiles one crate from
+  its own files and has no way to pass `--extern`, so every file it captures must
+  build with only `core`/`std`.
+
+| Target | Why it is not eligible (probed with a `--request` capture) |
+|---|---|
+| `crates/yip-wire/src/lib.rs` (`read_header`, `write_header_fields`, `xor_in_place`) | rustc in capture: unresolved `siphasher`, `subtle`, `thiserror`. `fragment.rs` needs `crate::WireError` from `lib.rs`, so it cannot be captured alone either. |
+| `crates/yip-obf/src/lib.rs` (`XorShift64`, `peek_header`, `deobfuscate`) | rustc in capture: unresolved `blake3`, `getrandom`, `rand_core`, `enum_map`, `maybenot`, `maybenot_machines` (`daita.rs` is a module of `lib.rs`, so neither file builds alone). |
+| `crates/yip-io/src/spsc.rs` ring index math (`head & (CAP - 1)`, `head.wrapping_sub(tail)`) | rustc in capture: unresolved `crossbeam_utils` (`CachePadded`). The index math is also inline in `push`/`pop`, which use atomics and `UnsafeCell<MaybeUninit<T>>`; Profile v2 has no atomics or aliasing model. Miri and Loom (`loom_spsc`) cover it instead. |
+| `crates/yip-transport/src/fec.rs` `is_seen` / `mark_seen` (the `ObjState::seen_mask` bitset) | rustc in capture: unresolved `crate::rs`, and `FlowParams` and other items come from sibling modules through the crate root. Capturing the whole `yip-transport` crate instead would need `--extern` for `rustc-hash`, `zeroize` and `yip-verify`, which the request format has no field for. Miri runs the bitset tests instead. |
+
+To bring one of these under Anneal, move the pure function into a module that
+imports nothing outside `core`/`std`, like `gf256.rs` and `pmtu.rs`. Then add a
+unit directory with a `request.json` (`run-anneal.sh` finds it), and add its
+source file to the `paths:` filters in `.github/workflows/anneal.yml`.
