@@ -173,7 +173,10 @@ cannot live in `environment.etc`.
 node's own `yip-ca genkey`). The certificate carries exactly the token's
 address, leased at the time the token was issued: to move an address to
 another node, issue that node a new token; the old holder enrolling again
-with its old token does not take it back. Renewal needs no token: `yipd` (or `yip-ca enroll --renew
+with its old token does not take it back. `issue-token` prints that time
+(`issued_at=`); two tokens for one address issued in the same second tie, and
+the address then has no owner until one certificate expires or is replaced,
+so issue the new one at least a second after the old. Renewal needs no token: `yipd` (or `yip-ca enroll --renew
 /etc/yip/node.cert`) presents the current, still-valid certificate, and the CA
 issues one with the same keys, address and routes (for at most the CA's
 `--max-ttl`). Only certificates the online CA issued renew online, and it

@@ -276,7 +276,10 @@ fn check_token(
             &token.signing_bytes(),
             &Signature::from_bytes(&token.admin_signature),
         )
-        .map_err(|_| "bootstrap token signature is invalid")?;
+        .map_err(|_| {
+            "bootstrap token signature is invalid (a token from an older yip-ca? \
+             re-issue it with the current `yip-ca issue-token`)"
+        })?;
     if now.saturating_add(policy.margin_secs) >= token.not_after_unix {
         return Err("bootstrap token has expired".into());
     }
@@ -386,6 +389,16 @@ fn check_renewal(
     }
     if existing.tags != tbs.tags {
         return Err("a renewal must keep the existing certificate's tags".into());
+    }
+    // Mesh peers ignore a lease after the cert's start, so such a renewal
+    // would silently lose its address to any leased claimant.
+    if existing
+        .v4_leased_at()
+        .is_some_and(|at| tbs.not_before < at)
+    {
+        return Err(
+            "a renewal must not start before its IPv4 lease time (upgrade the client)".into(),
+        );
     }
     let signer = VerifyingKey::from_bytes(&existing.member_sign_pubkey)
         .map_err(|_| "existing certificate's signing key is invalid")?;
@@ -826,6 +839,25 @@ mod tests {
                 check(&f, &f.policy(), &tbs, &f.renewal(cert.clone(), &tbs)),
                 "keep",
             );
+        }
+    }
+
+    /// A renewal of a cert leased at `at` may not start before `at`: peers
+    /// would ignore its lease (an older client starts it a minute back).
+    #[test]
+    fn a_renewal_does_not_start_before_its_lease() {
+        let f = fixture();
+        let nb = f.tbs(vec![]).not_before;
+        for (at, ok) in [(nb, true), (nb + 1, false)] {
+            let leased = vec![ipv4_tag([10, 0, 0, 5], 24), lease_tag(at)];
+            let cert = f.cert(&f.ca, leased.clone(), NOW + 1_000);
+            let tbs = f.tbs(leased);
+            let r = check(&f, &f.policy(), &tbs, &f.renewal(cert, &tbs));
+            if ok {
+                r.unwrap();
+            } else {
+                refused(r, "before its IPv4 lease time");
+            }
         }
     }
 

@@ -228,6 +228,11 @@ fn issue_token_signs_its_issue_time() {
     let token: yip_ca::policy::BootstrapToken =
         postcard::from_bytes(&hex_decode(hex.trim())).expect("token decodes");
     assert!((before..=after).contains(&token.issued_at_unix));
+    let printed = out
+        .lines()
+        .find_map(|l| l.strip_prefix("issued_at="))
+        .expect("issue-token printed issued_at=<unix>");
+    assert_eq!(printed.trim().parse::<u64>().unwrap(), token.issued_at_unix);
     assert_eq!(token.not_after_unix, token.issued_at_unix + 600);
     assert_eq!(token.node_ipv4, Some(([10, 0, 0, 5], 24)));
     let admin_pub: [u8; 32] = hex_decode(&admin.ca_public).try_into().unwrap();
@@ -238,6 +243,27 @@ fn issue_token_signs_its_issue_time() {
             &ed25519_dalek::Signature::from_bytes(&token.admin_signature),
         )
         .expect("signed by the admin key");
+}
+
+/// A token that does not decode (one from an older `yip-ca`, say) is
+/// refused before anything is sent, with a hint to re-issue it.
+#[test]
+fn enroll_with_an_undecodable_token_says_to_reissue_it() {
+    let err = run_err(&[
+        "enroll",
+        "--server",
+        "127.0.0.1:9",
+        "--client-key",
+        &"22".repeat(32),
+        "--member",
+        &"11".repeat(32),
+        "--network",
+        &"33".repeat(16),
+        "--token",
+        "00",
+    ]);
+    assert!(err.contains("bad --token"), "{err}");
+    assert!(err.contains("re-issue it"), "{err}");
 }
 
 #[test]

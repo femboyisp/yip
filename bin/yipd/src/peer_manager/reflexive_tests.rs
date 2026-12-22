@@ -1471,7 +1471,9 @@ fn a_cert_routes_update_lost_on_a_full_worker_queue_is_sent_again() {
     a.pm.reconcile_v4_owners();
     assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), None);
     share_with_shards(&mut a.pm, &tx);
-    // Twice into the full queue: lost both times, and kept once, not piled up.
+    // Tried again at the next tick, into the still-full queue: lost again,
+    // and kept once, not piled up.
+    let _ = a.pm.tick(50);
     share_with_shards(&mut a.pm, &tx);
     while let Some(msg) = rx.pop() {
         assert!(
@@ -1484,6 +1486,9 @@ fn a_cert_routes_update_lost_on_a_full_worker_queue_is_sent_again() {
         Some(m.kp.public),
         "the worker never heard"
     );
+    // Not on every loop pass: only a tick sends it again.
+    share_with_shards(&mut a.pm, &tx);
+    assert!(rx.pop().is_none());
 
     // Later ticks change nothing at shard 0, yet the worker catches up.
     let _ = a.pm.tick(100);

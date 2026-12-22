@@ -206,8 +206,12 @@ fn cmd_enroll(args: &[String]) -> Result<(), String> {
         }
         (Some(token_hex), None) => {
             let token: yip_ca::policy::BootstrapToken =
-                postcard::from_bytes(&hex_decode(token_hex.trim())?)
-                    .map_err(|e| format!("bad --token: {e}"))?;
+                postcard::from_bytes(&hex_decode(token_hex.trim())?).map_err(|e| {
+                    format!(
+                        "bad --token: {e} (a token from an older yip-ca? re-issue it with \
+                             the current `yip-ca issue-token`)"
+                    )
+                })?;
             let mut tags = Vec::new();
             if let Some(pq_hex) = flags.get("pq-key") {
                 tags.push((yip_membership::cert::TAG_PQ_ENCAPS_KEY, hex_decode(pq_hex)?));
@@ -322,6 +326,9 @@ fn cmd_issue_token(args: &[String]) -> Result<(), String> {
     token.sign(&admin_key);
     let bytes = postcard::to_allocvec(&token).map_err(|e| format!("encode token: {e}"))?;
     println!("token={}", hex_encode(&bytes));
+    // The lease time of the token's address: a later token for the same
+    // address wins it, and two issued in the same second tie (no owner).
+    println!("issued_at={issued_at_unix}");
     Ok(())
 }
 

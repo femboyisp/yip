@@ -688,7 +688,7 @@ pub struct PeerManager {
     /// Messages for every other shard.
     shard_msgs: Vec<crate::sharding::ShardMsg>,
     /// Peers whose `ShardMsg::CertRoutesV4` a full worker queue dropped:
-    /// their current cert routes go out again at the next drain.
+    /// their current cert routes go out again at the next tick.
     cert_routes_v4_lost: Vec<[u8; 32]>,
     /// Time the system has spent suspended, as every epoch's key steps count
     /// it (see [`DataPlane::set_clock_offset`]); refreshed each tick from
@@ -1414,15 +1414,26 @@ impl PeerManager {
     }
 
     /// Shard 0: a worker queue dropped the `ShardMsg::CertRoutesV4` for
-    /// `peer_pk`. Its cert routes go out again at the next
-    /// [`drain_shard_msgs`](Self::drain_shard_msgs), built then from shard
-    /// 0's table, so they are never older than anything sent since (a
+    /// `peer_pk`. Its cert routes go out again from the next
+    /// [`tick`](Self::tick) (the rate a lost `RelayVia` is announced again
+    /// at, not every loop pass while a queue stays full), built then from
+    /// shard 0's table, so they are never older than anything sent since (a
     /// session epoch carries routes too). Re-running the reconcile would
     /// not do: shard 0's own table already holds the trimmed set, so it
     /// finds nothing to withdraw.
     pub fn cert_routes_v4_lost(&mut self, peer_pk: [u8; 32]) {
         if !self.cert_routes_v4_lost.contains(&peer_pk) {
             self.cert_routes_v4_lost.push(peer_pk);
+        }
+    }
+
+    /// Queue the cert routes of every peer in `cert_routes_v4_lost` again,
+    /// as shard 0's table holds them now.
+    fn requeue_lost_cert_routes_v4(&mut self) {
+        for peer_pk in std::mem::take(&mut self.cert_routes_v4_lost) {
+            let routes = self.route_table_v4.cert_routes_for(&peer_pk);
+            self.shard_msgs
+                .push(crate::sharding::ShardMsg::CertRoutesV4 { peer_pk, routes });
         }
     }
 
@@ -3019,11 +3030,6 @@ impl PeerManager {
 
     /// Drain messages for every other shard.
     pub fn drain_shard_msgs(&mut self) -> std::vec::Drain<'_, crate::sharding::ShardMsg> {
-        for peer_pk in std::mem::take(&mut self.cert_routes_v4_lost) {
-            let routes = self.route_table_v4.cert_routes_for(&peer_pk);
-            self.shard_msgs
-                .push(crate::sharding::ShardMsg::CertRoutesV4 { peer_pk, routes });
-        }
         self.shard_msgs.drain(..)
     }
 
@@ -4408,6 +4414,7 @@ impl PeerManager {
 
     pub fn tick(&mut self, now_ms: u64) -> Option<&[EgressDatagram]> {
         let _ = self.fresh_clock_offset();
+        self.requeue_lost_cert_routes_v4();
         let _ = self.tick_dispatch(now_ms);
         if self.obf_key.is_some() {
             let mut tick_egress = std::mem::take(&mut self.tick_egress);
