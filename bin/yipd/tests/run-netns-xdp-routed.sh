@@ -48,7 +48,9 @@
 #   (AF_PACKET) for A's listen port: from 127.0.0.1 and from A's own
 #   address the redirect program passes them to the kernel, which drops
 #   and counts them (no AF_XDP delivery, kernel UDP +0, in_martian_src
-#   +10); from 169.254.7.7 the shard
+#   +10); from A's own IPv6 address the program drops them (no rings, no
+#   kernel UDP6), while a well-formed IPv6 one is delivered; from 169.254.7.7
+#   the shard
 #   drops them and counts rx_martian; a wrong UDP checksum counts
 #   rx_bad_checksum; a well-formed one is delivered.
 #
@@ -578,6 +580,11 @@ c = rows[0].index("in_martian_src")
 print(sum(int(r[c], 16) for r in rows[1:]))'
 }
 
+# udp6_in <ns>: UDP-over-IPv6 datagrams the namespace's stack delivered.
+udp6_in() {
+    ip netns exec "$1" awk '$1 == "Udp6InDatagrams" { print $2 }' /proc/net/snmp6
+}
+
 # inject <ns> <if> <dst-mac> <src-ip> <dst-ip> <dport> <count> [bad]: write
 # <count> UDP frames from <src-ip> straight onto <if> (AF_PACKET), with a
 # correct UDP checksum unless "bad".
@@ -594,16 +601,24 @@ def csum(b):
 s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
 s.bind((ifn, 0))
 smac = s.getsockname()[4]
-src, dst = socket.inet_aton(sip), socket.inet_aton(dip)
+v6 = ":" in sip
+fam = socket.AF_INET6 if v6 else socket.AF_INET
+src, dst = socket.inet_pton(fam, sip), socket.inet_pton(fam, dip)
 payload = b"martian-probe-payload"
 ulen = 8 + len(payload)
 udp = struct.pack("!HHHH", 40000, int(dport), ulen, 0) + payload
-c = csum(src + dst + struct.pack("!BBH", 0, 17, ulen) + udp) or 0xffff
+pseudo = src + dst + (struct.pack("!IxxxB", ulen, 17) if v6 else struct.pack("!BBH", 0, 17, ulen))
+c = csum(pseudo + udp) or 0xffff
 if bad: c ^= 0x5a5a
 udp = udp[:6] + struct.pack("!H", c) + udp[8:]
-iph = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + ulen, 1, 0, 64, 17, 0, src, dst)
-iph = iph[:10] + struct.pack("!H", csum(iph)) + iph[12:]
-frame = bytes.fromhex(dmac.replace(":", "")) + smac + b"\x08\x00" + iph + udp
+if v6:
+    iph = struct.pack("!IHBB16s16s", 0x60000000, ulen, 17, 64, src, dst)
+    etype = b"\x86\xdd"
+else:
+    iph = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + ulen, 1, 0, 64, 17, 0, src, dst)
+    iph = iph[:10] + struct.pack("!H", csum(iph)) + iph[12:]
+    etype = b"\x08\x00"
+frame = bytes.fromhex(dmac.replace(":", "")) + smac + etype + iph + udp
 for _ in range(int(count)):
     s.send(frame)
 PY
@@ -617,6 +632,10 @@ run_martian_case() {
     kb="$("$YIPD" --genkey)"
     conf "$(k private "$ka")" "$(k public "$ka")" a0 1 \
         "$(k public "$kb")" "$EP_B" "$(k pq_public "$kb")" xdp "$TMP/a.sock" >"$TMP/a.conf"
+    # Dual-stack, so the program takes IPv6 too.
+    ip -n $NS_A addr add fd00:51::1/64 dev a0 nodad
+    ip -n $NS_B addr add fd00:51::2/64 dev b0 nodad
+    sed -i "s/^listen=.*/listen=[::]:$PORT/" "$TMP/a.conf"
     rm -f "$TMP/a.sock"
     YIP_XDP_DEBUG=1 ip netns exec $NS_A "$YIPD" "$TMP/a.conf" >"$TMP/a.log" 2>&1 &
     PID_A=$!
@@ -625,21 +644,26 @@ run_martian_case() {
         sleep 0.2
     done
     mac="$(ip -n $NS_A -o link show a0 | sed -n 's/.*link\/ether \([0-9a-f:]*\).*/\1/p')"
-    # <label> <src-ip> [bad]: inject n frames, then print the counter deltas
-    # "rx martian badsum kernel-in kernel-martian".
+    # <label> <src-ip> [bad|-] [dst-ip]: inject n frames, then print the
+    # counter deltas "rx martian badsum kernel-in kernel-martian" (kernel-in
+    # is UDP over IPv6 for an IPv6 source).
     probe() {
         local r0 m0 b0 r1 m1 b1 k0 k1 km0 km1
         r0="$(xsk_count "$TMP/a.sock" rx_packets)"
         m0="$(xsk_count "$TMP/a.sock" rx_martian)"
         b0="$(xsk_count "$TMP/a.sock" rx_bad_checksum)"
         read -r -a k0 <<<"$(udp_snmp $NS_A)"
+        case "$2" in *:*) k0=("$(udp6_in $NS_A)") ;; esac
         km0="$(martian_src $NS_A)"
-        inject $NS_B b0 "$mac" "$2" 10.51.0.1 $PORT $cnt ${3:-}
+        local bad="${3:-}"
+        [ "$bad" = - ] && bad=""
+        inject $NS_B b0 "$mac" "$2" "${4:-10.51.0.1}" $PORT $cnt $bad
         sleep 1.5
         r1="$(xsk_count "$TMP/a.sock" rx_packets)"
         m1="$(xsk_count "$TMP/a.sock" rx_martian)"
         b1="$(xsk_count "$TMP/a.sock" rx_bad_checksum)"
         read -r -a k1 <<<"$(udp_snmp $NS_A)"
+        case "$2" in *:*) k1=("$(udp6_in $NS_A)") ;; esac
         km1="$(martian_src $NS_A)"
         echo "$((r1 - r0)) $((m1 - m0)) $((b1 - b0)) $((k1[0] - k0[0])) $((km1 - km0))"
     }
@@ -653,6 +677,22 @@ run_martian_case() {
             fail "$tag: from $src: expected 0 0 0 0 $cnt, got $got"
         fi
     done
+    # IPv6 from A's own address: the kernel would accept it, so the program
+    # drops it (XDP_DROP): neither the rings nor the kernel socket get it.
+    got="$(probe own6 fd00:51::1 - fd00:51::1)"
+    echo "      from A's own IPv6 address: $got"
+    if [ "$got" = "0 0 0 0 0" ]; then
+        echo "[PASS] $tag: an IPv6 datagram from A's own address is dropped by the program"
+    else
+        fail "$tag: IPv6 own source: expected 0 0 0 0 0, got $got"
+    fi
+    got="$(probe good6 fd00:51::2 - fd00:51::1)"
+    echo "      well-formed IPv6 from B: $got"
+    if [ "$got" = "$cnt 0 0 0 0" ]; then
+        echo "[PASS] $tag: a well-formed IPv6 datagram from the peer is delivered through the rings"
+    else
+        fail "$tag: IPv6 well-formed: expected $cnt 0 0 0 0, got $got"
+    fi
     got="$(probe ll 169.254.7.7)"
     echo "      from 169.254.7.7: $got"
     if [ "$got" = "0 $cnt 0 0 0" ]; then

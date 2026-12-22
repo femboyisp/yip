@@ -3272,4 +3272,34 @@ mod tests {
             assert_eq!(ld(&r.c().tx_ring_full), u64::from(!staged_big));
         }
     }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn staging_reaps_completions_only_when_the_pool_is_short() {
+        let n = sa("127.0.0.1:9");
+        let mut r = rig_mb(cfg(4, 2048), true, false);
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(n, fill(10, 1)), (n, fill(10, 2))], -1).unwrap();
+        let on_ring = r.tx(0);
+        // Both frames completed, not yet reaped: two chunks free, two on
+        // the completion ring.
+        r.k[0].comp.produce(&[on_ring[0].addr, on_ring[1].addr]);
+        let q = &mut r.path.queues[0];
+        assert_eq!(q.tx_free.len(), 2);
+        let mut done = Done::default();
+        // Exactly enough for a two-descriptor frame: the completions stay
+        // where they are.
+        assert_eq!(
+            q.stage_tx(2030, 2072, &mut done, |b| Some(b.len().min(2072))),
+            Ok(2)
+        );
+        assert_eq!((done.packets, r.k[0].comp.len()), (0, 2));
+        // Short by one for the next: now they are reaped.
+        let q = &mut r.path.queues[0];
+        assert_eq!(
+            q.stage_tx(10, 52, &mut done, |b| Some(b.len().min(52))),
+            Ok(1)
+        );
+        assert_eq!((done.packets, r.k[0].comp.len()), (2, 0));
+    }
 }

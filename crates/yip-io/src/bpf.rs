@@ -51,6 +51,8 @@ pub const BPF_F_XDP_HAS_FRAGS: u32 = 1 << 5;
 
 // XDP return actions
 pub const XDP_PASS: i32 = 2;
+/// XDP action: drop the frame.
+pub const XDP_DROP: i32 = 1;
 
 // Pseudo map FD flag for BPF_LD_IMM64
 pub const BPF_PSEUDO_MAP_FD: u8 = 1;
@@ -470,10 +472,11 @@ fn ld_map_fd(code: &mut Vec<(BpfInsn, Option<u8>)>, reg: u8, fd: RawFd) {
 /// - UDP to `listen_port` (IPv6: no extension headers);
 /// - the destination IP is in the family's local-address map (a family with
 ///   no map is never taken: a v4-only listener does not take IPv6);
-/// - the source is not a martian the kernel would drop (IPv4 `0.0.0.0/8`,
-///   loopback, `224.0.0.0` and up; IPv6 multicast and `::/80`) nor one of
-///   the addresses in that map: the kernel's own filter drops those, where
-///   the redirect would skip it (the shard checks again, and also refuses
+/// - the source is not a martian: IPv4 `0.0.0.0/8`, loopback or one of the
+///   addresses in that map is passed to the kernel, whose martian filter
+///   drops and counts it; IPv4 `224.0.0.0` and up, IPv6 multicast, `::/80`
+///   or an address in the IPv6 map is dropped (`XDP_DROP`), as the kernel
+///   would accept some of those (the shard checks again, and also refuses
 ///   link-local sources sent to a non-link-local address);
 /// - the destination MAC is the interface's (from the MAC map).
 ///
@@ -486,6 +489,7 @@ pub fn bpf_prog_assemble_xdp_filtered(spec: &XdpFilterSpec) -> Vec<BpfInsn> {
     const CHECK_MAC: u8 = 1;
     const PASS: u8 = 2;
     const V6_OWN: u8 = 3;
+    const DROP: u8 = 4;
     let eth_p_ip = (0x0800u16).to_be() as i32;
     let eth_p_ipv6 = (0x86ddu16).to_be() as i32;
     let udp_port = spec.listen_port.to_be() as i32;
@@ -534,24 +538,26 @@ pub fn bpf_prog_assemble_xdp_filtered(spec: &XdpFilterSpec) -> Vec<BpfInsn> {
             op(&mut code, BpfInsn::add64_imm(R2, 38)); // ip6->daddr
             op(&mut code, BpfInsn::call_helper(BPF_FUNC_MAP_LOOKUP_ELEM));
             jmp(&mut code, BpfInsn::jeq_imm(R0, 0, 0), PASS);
-            // Martian sources go to the kernel, whose filter drops them:
-            // multicast (ff00::/8), and ::/80 (unspecified, loopback,
+            // Martian sources are dropped here: the IPv6 stack would accept
+            // some of them (an own address, parts of ::/80), and a frame
+            // passed to it would reach the kernel socket unchecked.
+            // Multicast (ff00::/8), and ::/80 (unspecified, loopback,
             // IPv4-compatible and IPv4-mapped; the rest of it is reserved).
             op(&mut code, BpfInsn::ldx_mem_b(R4, R7, 22)); // ip6->saddr[0]
-            jmp(&mut code, BpfInsn::jeq_imm(R4, 0xff, 0), PASS);
+            jmp(&mut code, BpfInsn::jeq_imm(R4, 0xff, 0), DROP);
             op(&mut code, BpfInsn::ldx_mem_w(R4, R7, 22));
             jmp(&mut code, BpfInsn::jne_imm(R4, 0, 0), V6_OWN);
             op(&mut code, BpfInsn::ldx_mem_w(R4, R7, 26));
             jmp(&mut code, BpfInsn::jne_imm(R4, 0, 0), V6_OWN);
             op(&mut code, BpfInsn::ldx_mem_h(R4, R7, 30));
-            jmp(&mut code, BpfInsn::jeq_imm(R4, 0, 0), PASS);
-            // From one of this host's own addresses: the kernel drops it.
+            jmp(&mut code, BpfInsn::jeq_imm(R4, 0, 0), DROP);
+            // From one of this host's own addresses.
             labels.push((V6_OWN, code.len()));
             ld_map_fd(&mut code, R1, v6);
             op(&mut code, BpfInsn::mov64_reg(R2, R7));
             op(&mut code, BpfInsn::add64_imm(R2, 22)); // ip6->saddr
             op(&mut code, BpfInsn::call_helper(BPF_FUNC_MAP_LOOKUP_ELEM));
-            jmp(&mut code, BpfInsn::jne_imm(R0, 0, 0), PASS);
+            jmp(&mut code, BpfInsn::jne_imm(R0, 0, 0), DROP);
             jmp(&mut code, BpfInsn::ja(0), CHECK_MAC);
         }
         None => jmp(&mut code, BpfInsn::ja(0), PASS),
@@ -582,13 +588,15 @@ pub fn bpf_prog_assemble_xdp_filtered(spec: &XdpFilterSpec) -> Vec<BpfInsn> {
         op(&mut code, BpfInsn::add64_imm(R2, 30)); // ip->daddr
         op(&mut code, BpfInsn::call_helper(BPF_FUNC_MAP_LOOKUP_ELEM));
         jmp(&mut code, BpfInsn::jeq_imm(R0, 0, 0), PASS);
-        // Martian sources go to the kernel, whose filter drops them:
-        // 0.0.0.0/8, loopback, and 224.0.0.0 up (multicast, class E,
-        // the limited broadcast).
+        // Martian sources. 0.0.0.0/8 and loopback go to the kernel, whose
+        // martian filter drops and counts them (`in_martian_src`); so does
+        // a source that is one of this host's addresses (below). 224.0.0.0
+        // and up (multicast, class E, the limited broadcast) is dropped
+        // here: the kernel accepts class E sources.
         op(&mut code, BpfInsn::ldx_mem_b(R4, R7, 26)); // ip->saddr[0]
         jmp(&mut code, BpfInsn::jeq_imm(R4, 0, 0), PASS);
         jmp(&mut code, BpfInsn::jeq_imm(R4, 127, 0), PASS);
-        jmp(&mut code, BpfInsn::jgt_imm(R4, 223, 0), PASS);
+        jmp(&mut code, BpfInsn::jgt_imm(R4, 223, 0), DROP);
         // From one of this host's own addresses: the kernel drops it.
         ld_map_fd(&mut code, R1, v4);
         op(&mut code, BpfInsn::mov64_reg(R2, R7));
@@ -617,6 +625,9 @@ pub fn bpf_prog_assemble_xdp_filtered(spec: &XdpFilterSpec) -> Vec<BpfInsn> {
     op(&mut code, BpfInsn::exit());
     labels.push((PASS, code.len()));
     op(&mut code, BpfInsn::mov64_imm(R0, XDP_PASS));
+    op(&mut code, BpfInsn::exit());
+    labels.push((DROP, code.len()));
+    op(&mut code, BpfInsn::mov64_imm(R0, XDP_DROP));
     op(&mut code, BpfInsn::exit());
 
     code.iter()

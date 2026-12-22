@@ -301,9 +301,11 @@ fn filtered_program_looks_up_only_the_families_it_takes() {
                 assert!(to >= 0 && (to as usize) < p.len(), "jump at {idx} to {to}");
             }
         }
-        // Ends in `r0 = XDP_PASS; exit`.
+        // Ends in `r0 = XDP_PASS; exit; r0 = XDP_DROP; exit`.
         assert_eq!(p[p.len() - 1], BpfInsn::exit());
-        assert_eq!(p[p.len() - 2], BpfInsn::mov64_imm(0, 2));
+        assert_eq!(p[p.len() - 2], BpfInsn::mov64_imm(0, 1));
+        assert_eq!(p[p.len() - 3], BpfInsn::exit());
+        assert_eq!(p[p.len() - 4], BpfInsn::mov64_imm(0, 2));
     }
 }
 

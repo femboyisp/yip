@@ -36,6 +36,7 @@ const MAP: u64 = 0x5_0000_0000; // map references (BPF_PSEUDO_MAP_FD)
 enum Verdict {
     Pass,
     Redirect,
+    Drop,
 }
 
 struct Maps {
@@ -224,6 +225,7 @@ impl Vm<'_> {
                 0x95 => {
                     return match self.r(0) {
                         2 => Verdict::Pass,
+                        1 if !redirected => Verdict::Drop,
                         4 if redirected => Verdict::Redirect,
                         r0 => panic!("exit with r0 = {r0:#x}"),
                     };
@@ -548,8 +550,8 @@ fn filtered_program_takes_only_our_frames() {
 }
 
 #[test]
-fn filtered_program_passes_martian_and_own_sources_to_the_kernel() {
-    use Verdict::{Pass, Redirect};
+fn filtered_program_passes_or_drops_martian_and_own_sources() {
+    use Verdict::{Drop, Pass, Redirect};
     for frags in [false, true] {
         let prog = bpf_prog_assemble_xdp_filtered(&XdpFilterSpec {
             frags,
@@ -565,18 +567,25 @@ fn filtered_program_passes_martian_and_own_sources_to_the_kernel() {
                 .frame(),
             )
         };
+        // The kernel drops and counts these itself: passed to it.
         for m in [
             [0, 0, 0, 0],
             [0, 9, 9, 9],
             [127, 0, 0, 1],
             [127, 255, 255, 254],
+            LOCAL_V4,
+        ] {
+            assert_eq!(v4(m), Pass, "v4 from {m:?}");
+        }
+        // The kernel would accept class E sources: dropped here, with
+        // multicast and the limited broadcast.
+        for m in [
             [224, 0, 0, 1],
             [239, 1, 2, 3],
             [240, 0, 0, 1],
             [255, 255, 255, 255],
-            LOCAL_V4,
         ] {
-            assert_eq!(v4(m), Pass, "v4 from {m:?}");
+            assert_eq!(v4(m), Drop, "v4 from {m:?}");
         }
         for ok in [
             [1, 0, 0, 0],
@@ -614,7 +623,7 @@ fn filtered_program_passes_martian_and_own_sources_to_the_kernel() {
             ("multicast", mcast),
             ("own", LOCAL_V6),
         ] {
-            assert_eq!(v6(m), Pass, "v6 from {what}");
+            assert_eq!(v6(m), Drop, "v6 from {what}");
         }
         // Just outside ::/80 in each of the three words checked, and
         // just below multicast.
