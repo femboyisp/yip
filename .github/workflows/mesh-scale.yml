@@ -35,9 +35,13 @@ on:
 permissions:
   contents: read
 
+# A newer push to a PR cancels the older run. Every other run (push to main,
+# schedule, dispatch) gets its own group per event and commit: with
+# cancel-in-progress off, a run sharing a group would still cancel a *pending*
+# one, so a merge or a nightly run could drop another commit's run.
 concurrency:
-  group: mesh-scale-${{ github.ref }}
-  cancel-in-progress: true
+  group: mesh-scale-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always

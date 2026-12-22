@@ -18,9 +18,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: fuzz-${{ github.ref }}
-  # Only a newer push to a PR cancels a run: a manual dispatch must not cancel
-  # the nightly run (and so file a false failure issue).
+  group: fuzz-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
+  # One group per event: a manual dispatch never shares a group with the
+  # nightly run, so it cannot cancel it, running or pending (which would file
+  # a false failure issue). Only a newer push to a PR cancels a run.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -157,6 +158,8 @@ jobs:
           key: ${{ runner.os }}-cargo-bin-deny-v1
       - name: Install cargo-deny
         run: command -v cargo-deny >/dev/null 2>&1 || cargo install cargo-deny --locked
+      - name: fuzz/Cargo.lock matches Cargo.lock
+        run: python3 scripts/check-fuzz-lock.py
       # cargo-deny finds the repository's deny.toml by walking up from the
       # manifest (the libfuzzer-sys NCSA exception lives there). No --config:
       # newer cargo-deny releases no longer accept it after `check`.

@@ -6,8 +6,11 @@
 //!    every statistic in [`LeakStats`] stays under [`T_GATE`] (4.5).
 //! 2. A deliberate early-exit variable-time comparator fails the t-test (|t| >= 15.0) when the
 //!    inputs differ in the first byte, and a comparator whose leak only the LAST byte decides
-//!    fails the positive tests' gate (some statistic >= 4.5), proving the harness has the power
-//!    to see a small leak, not only a big one.
+//!    fails the positive tests' gate (some statistic >= 4.5). That leak is one matched byte's
+//!    extra work in [`counting_variable_time_cmp`]: [`MATCH_STEPS`] (16) dependent `black_box`
+//!    additions per comparison, 800 per timed sample of [`INNER_REPS`] (50) comparisons, against
+//!    a first-byte leak of 15 whole byte compares. So the harness is shown to detect a leak of
+//!    16 dependent operations (at least 16 cycles) per call, not only a gross one.
 //!
 //! All tests go through the same [`measure`] harness, so the negative controls prove the power
 //! of exactly the measurement the positive tests rely on.
@@ -273,8 +276,6 @@ impl Sample {
 struct LeakStats(Vec<(String, f64)>);
 
 impl LeakStats {
-    /// Panic naming every statistic at or over the gate. Each is checked on its own, so a NaN
-    /// (an empty class) fails rather than being skipped as a max/min fold would.
     /// Every statistic, signed, as `name=value` pairs.
     fn report(&self) -> String {
         let parts: Vec<String> = self
@@ -285,6 +286,8 @@ impl LeakStats {
         parts.join(" ")
     }
 
+    /// Panic naming every statistic at or over the gate. Each is checked on its own, so a NaN
+    /// (an empty class) fails rather than being skipped as a max/min fold would.
     fn assert_under_gate(&self, what: &str) {
         let report = self.report();
         println!("[ct] {what}: {report}");
@@ -355,6 +358,59 @@ fn last_byte_differs<const N: usize>(prng: &mut FastPrng, secret: &[u8; N]) -> [
     let delta = 1 + (prng.next_u64() % 255) as u8;
     input[N - 1] = input[N - 1].wrapping_add(delta);
     input
+}
+
+/// A sample with interleaved classes: `class0[i]` and `class1[i]` alternate.
+fn hand_built_sample(class0: &[f64], class1: &[f64]) -> Sample {
+    let mut is_class1 = Vec::new();
+    let mut durations = Vec::new();
+    for (&a, &b) in class0.iter().zip(class1) {
+        is_class1.extend([false, true]);
+        durations.extend([a, b]);
+    }
+    Sample {
+        is_class1,
+        durations,
+    }
+}
+
+#[test]
+fn cutoff_is_the_pooled_percentile_clamped_to_the_maximum() {
+    let values: Vec<f64> = (1..=100).map(f64::from).collect();
+    let s = hand_built_sample(&values, &values);
+    // 200 pooled samples, each value twice: index 100 holds 51, index 180 holds 91.
+    assert_eq!(s.cutoff(0.50), 51.0);
+    assert_eq!(s.cutoff(0.90), 91.0);
+    // p = 1.0 would index one past the end: clamped to the largest sample.
+    assert_eq!(s.cutoff(1.0), 100.0);
+}
+
+#[test]
+fn crop_loss_z_is_zero_for_identical_classes() {
+    let values: Vec<f64> = (1..=1000).map(f64::from).collect();
+    let s = hand_built_sample(&values, &values);
+    for p in GATE_CROPS {
+        assert_eq!(s.crop_loss_z(s.cutoff(p)), 0.0, "crop p{p}");
+    }
+    assert_eq!(s.t(None), 0.0);
+}
+
+#[test]
+fn crop_loss_z_catches_a_leak_only_in_the_tail() {
+    // Same body; class 1 is slower in its slowest 10% only. The p90 crop drops exactly that
+    // tail, so the cropped t sees two identical bodies, while the crop-loss test sees class 1
+    // lose 10% of its samples and class 0 none.
+    let class0 = vec![10.0; 1000];
+    let mut class1 = vec![10.0; 900];
+    class1.extend(vec![20.0; 100]);
+    let s = hand_built_sample(&class0, &class1);
+    let cutoff = s.cutoff(CONTROL_CROP);
+    assert_eq!(cutoff, 10.0);
+    assert_eq!(s.t(Some(cutoff)), 0.0, "the crop hides the tail");
+    let z = s.crop_loss_z(cutoff);
+    assert!(z.abs() >= T_GATE, "crop-loss z {z} must reach the gate");
+    // And the gate the positive tests use rejects it.
+    assert!(s.leak_stats().0.iter().any(|(_, v)| v.abs() >= T_GATE));
 }
 
 #[test]
