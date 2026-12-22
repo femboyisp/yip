@@ -162,6 +162,20 @@ fn exists(name: &str) -> bool {
 /// kernel cannot, destroyed on drop. A `tunN` an operator created stays.
 #[cfg(target_os = "freebsd")]
 fn open_tun(name: &str) -> Result<(std::fs::File, String, bool), DeviceError> {
+    // A clone renamed to `name` fails with EEXIST if `name` is taken; check
+    // first rather than clone, fail and destroy on every restart. A `yip0`
+    // left by a yipd killed on a kernel without TUNSTRANSIENT is one such.
+    if tun_unit(name).is_none() && exists(name) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "interface {name} already exists (another yipd, or one left by a yipd that \
+                 did not stop cleanly): remove it with `ifconfig {name} destroy`, or set \
+                 another device="
+            ),
+        )
+        .into());
+    }
     let ours = tun_unit(name).is_none() || !exists(name);
     let file = match tun_unit(name) {
         Some(_) => open_rw(&format!("/dev/{name}"))?,

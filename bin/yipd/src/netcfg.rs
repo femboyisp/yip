@@ -23,7 +23,14 @@
 //! - an answer that cannot be read (the tool would not run, failed, or
 //!   printed something else): nothing is touched (fail closed).
 //!
-//! A refusal is logged once per prefix ([`first_refusal`]).
+//! A refusal is logged once per prefix ([`first_refusal`]), and again if
+//! the prefix was installed in between.
+//!
+//! The lookup and the change are two commands, not one transaction: a
+//! route someone adds for the prefix between them (in that instant) is
+//! still replaced (Linux `replace`, BSD `change`) when the lookup had found
+//! only the tunnel's, or makes the `add` fail when it had found nothing.
+//! The next refresh looks again and leaves it alone.
 //!
 //! The argument lists and the decisions are pure functions of their input
 //! for any [`Os`], so the BSD ones are tested on Linux too.
@@ -228,7 +235,8 @@ pub(crate) fn existing_ip(lookup: &Lookup, dev: &str) -> Existing {
             .map(|w| w[1])
             .collect();
         if devs.is_empty() {
-            other.get_or_insert_with(|| format!("a {} route", words[0]));
+            let kind = words.first().copied().unwrap_or("device-less");
+            other.get_or_insert_with(|| format!("a {kind} route"));
         } else if let Some(d) = devs.iter().find(|d| **d != dev) {
             other.get_or_insert_with(|| (*d).to_owned());
         } else {
@@ -423,7 +431,28 @@ pub(crate) fn install_route(
     local: Option<IpAddr>,
 ) -> Result<(), String> {
     let now = look_up(os, dev, net, prefix);
-    run(&[install_cmd(os, dev, net, prefix, local, &now)?])
+    run(&[install_cmd(os, dev, net, prefix, local, &now)?])?;
+    installed(net, prefix);
+    Ok(())
+}
+
+/// Whether [`install_route`] would route `net/prefix` over `dev` now, or
+/// its refusal; nothing is changed.
+pub(crate) fn check_install(
+    os: Os,
+    dev: &str,
+    net: IpAddr,
+    prefix: u8,
+    local: Option<IpAddr>,
+) -> Result<(), String> {
+    let now = look_up(os, dev, net, prefix);
+    install_cmd(os, dev, net, prefix, local, &now).map(|_| ())
+}
+
+/// `net/prefix` is routed over the tunnel now: a later refusal of it is
+/// news, and logged again.
+pub(crate) fn installed(net: IpAddr, prefix: u8) {
+    forget_logged(&format!("{REFUSAL}{net}/{prefix}:"));
 }
 
 /// Remove the tunnel's route for `net/prefix`, if it is there.
@@ -446,15 +475,29 @@ pub(crate) fn remove_route(
 /// route stays refused, and is looked at again, every time; the log says
 /// so once.
 pub(crate) fn first_refusal(err: &str) -> bool {
-    static SEEN: std::sync::Mutex<std::collections::BTreeSet<String>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
-    if !err.starts_with(REFUSAL) {
-        return true;
-    }
-    let mut seen = SEEN
+    !err.starts_with(REFUSAL) || note_once(err)
+}
+
+/// Messages logged once, until [`forget_logged`].
+static LOGGED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether `msg` is new (and should be logged): true once, until
+/// [`forget_logged`] clears it.
+pub(crate) fn note_once(msg: &str) -> bool {
+    LOGGED
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    seen.insert(err.to_owned())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(msg.to_owned())
+}
+
+/// Forget every logged message that starts with `prefix`: the condition
+/// ended, so its return is logged again.
+pub(crate) fn forget_logged(prefix: &str) {
+    LOGGED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|m| !m.starts_with(prefix));
 }
 
 /// Run `cmds` in order, each with this process's stdout and stderr (as a
@@ -586,6 +629,8 @@ destination: fd00::
     fn ip_route_show_exact_is_read_per_route_and_next_hop() {
         let e = |out: &str| existing_ip(&ran(out), "yip0");
         assert_eq!(e(""), Existing::Nothing);
+        // A line of nothing but `\` is no route of the tunnel's.
+        assert_eq!(e("\\\n"), Existing::Elsewhere("a device-less route".into()));
         assert_eq!(e("\n"), Existing::Nothing);
         assert_eq!(e("10.88.0.0/24 dev yip0 scope link \n"), Existing::OnDevice);
         assert_eq!(
@@ -840,6 +885,15 @@ destination: fd00::
         .unwrap_err();
         assert!(first_refusal(&refusal));
         assert!(!first_refusal(&refusal));
+        // Installed in between: refused again is news.
+        installed(ip("10.77.12.0"), 24);
+        assert!(first_refusal(&refusal));
+        assert!(!first_refusal(&refusal));
+        // Only that prefix is forgotten.
+        let other = refusal.replace("10.77.12.0/24", "10.77.13.0/24");
+        assert!(first_refusal(&other));
+        installed(ip("10.77.12.0"), 24);
+        assert!(!first_refusal(&other));
         assert!(first_refusal("`ip -4 route replace` exited 2"));
         assert!(first_refusal("`ip -4 route replace` exited 2"));
     }
