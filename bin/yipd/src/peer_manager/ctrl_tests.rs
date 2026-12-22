@@ -1359,3 +1359,36 @@ fn a_static_exit_route_goes_through_the_route_thread_without_a_controller() {
         "workers leave routes to shard 0"
     );
 }
+
+/// A set worked out before any route thread existed still reaches the
+/// thread spawned later, and a restart on a running thread resends it: the
+/// thread is never left with nothing while the manager thinks it is done.
+/// Here a static exit, with the controller and a relay on one address.
+#[test]
+fn a_route_thread_spawned_later_gets_the_whole_set() {
+    let exit: HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>> =
+        [(generate_keypair().public, vec![v4("0.0.0.0/0")])].into();
+    let shared: std::net::IpAddr = "192.0.2.60".parse().unwrap();
+    let mut pm = plain_pm();
+    pm.ctrl_controller_ips = vec![shared];
+    pm.set_rdv_server_addrs(vec![std::net::SocketAddr::new(shared, 443)]);
+    pm.set_peer_allowed_ips(exit);
+    assert!(pm.ctrl_route_sync.is_none(), "no device yet");
+    let d = pm.ctrl_desired_routes().clone();
+    assert!(d.contains(&Route::Bypass(shared)), "{d:?}");
+    assert!(d.contains(&Route::V4(Ipv4Addr::UNSPECIFIED, 1)), "{d:?}");
+    assert_eq!(pm.ctrl_delivered_routes(), None, "nothing to deliver to");
+
+    pm.set_ctrl_route_device(Some("yipd-test-nodev".into()));
+    pm.start_static_route_sync();
+    assert!(pm.ctrl_route_sync.is_some());
+    assert_eq!(pm.ctrl_delivered_routes(), Some(&d), "the thread got it");
+
+    pm.ctrl_delivered_routes = None;
+    pm.start_static_route_sync();
+    assert_eq!(
+        pm.ctrl_delivered_routes(),
+        Some(&d),
+        "resent to a running thread"
+    );
+}

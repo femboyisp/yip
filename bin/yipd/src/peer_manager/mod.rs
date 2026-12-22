@@ -771,6 +771,9 @@ pub struct PeerManager {
     ctrl_accept_v6: Vec<(Ipv6Addr, u8)>,
     /// The kernel routes last handed to `ctrl_route_sync`.
     ctrl_desired_routes: std::collections::BTreeSet<crate::ctrl_routes::Route>,
+    /// The last set handed to the route thread (`ctrl_desired_routes` is
+    /// computed even with no thread to take it).
+    ctrl_delivered_routes: Option<(std::collections::BTreeSet<crate::ctrl_routes::Route>, bool)>,
     /// The controller's addresses the kernel routes were last built with.
     ctrl_controller_ips: Vec<std::net::IpAddr>,
     /// A peer's endpoint address changed since the kernel routes were built
@@ -1066,6 +1069,7 @@ impl PeerManager {
             ctrl_accept_v4: Vec::new(),
             ctrl_accept_v6: Vec::new(),
             ctrl_desired_routes: std::collections::BTreeSet::new(),
+            ctrl_delivered_routes: None,
             ctrl_controller_ips: Vec::new(),
             ctrl_underlay_dirty: false,
         };
@@ -2468,7 +2472,10 @@ impl PeerManager {
         {
             match crate::ctrl_routes::RouteSync::spawn(crate::ctrl_routes::system_route_ops(device))
             {
-                Ok(rs) => self.ctrl_route_sync = Some(rs),
+                Ok(rs) => {
+                    self.ctrl_route_sync = Some(rs);
+                    self.route_thread_started();
+                }
                 Err(e) => eprintln!("yipd: {e}; controller routes will not reach the kernel"),
             }
         }
@@ -2513,22 +2520,29 @@ impl PeerManager {
     /// controller to start it (shard 0, with a device named): a `/0` goes
     /// in as two `/1` halves with every peer endpoint pinned outside them,
     /// and a pair goes in whole or not at all, as for the controller's.
+    /// With a thread already running (the controller's), it is sent the
+    /// whole set again.
     pub fn start_static_route_sync(&mut self) {
-        if self.shard_id != 0 || self.ctrl_route_sync.is_some() || !self.has_static_exit() {
+        if self.shard_id != 0 {
+            return;
+        }
+        if self.ctrl_route_sync.is_some() {
+            self.route_thread_started();
+            return;
+        }
+        if !self.has_static_exit() {
             return;
         }
         let Some(device) = self.ctrl_route_device.clone() else {
             return;
         };
         match crate::ctrl_routes::RouteSync::spawn(crate::ctrl_routes::system_route_ops(device)) {
-            Ok(rs) => self.ctrl_route_sync = Some(rs),
-            Err(e) => {
-                eprintln!("yipd: {e}; static exit routes will not reach the kernel");
-                return;
+            Ok(rs) => {
+                self.ctrl_route_sync = Some(rs);
+                self.route_thread_started();
             }
+            Err(e) => eprintln!("yipd: {e}; static exit routes will not reach the kernel"),
         }
-        self.ctrl_desired_routes.clear();
-        self.sync_ctrl_kernel_routes();
     }
 
     /// Accept default routes (`0.0.0.0/0`, `::/0`) from the controller.
@@ -2925,20 +2939,41 @@ impl PeerManager {
         // Underlay addresses an exit route must not swallow: peers, the
         // controller, and every relay (primary, secondary, the controller's
         // list, TLS/REALITY ones), or the relay path would loop.
-        let underlay = self
+        let underlay: Vec<std::net::IpAddr> = self
             .peers
             .iter()
             .filter_map(|p| p.endpoint.map(|e| e.ip()))
             .chain(self.ctrl_controller_ips.iter().copied())
-            .chain(self.rdv_server_addrs.iter().map(SocketAddr::ip));
+            .chain(self.rdv_server_addrs.iter().map(SocketAddr::ip))
+            .collect();
+        let known = !underlay.is_empty();
         let desired = crate::ctrl_routes::for_kernel(&desired, underlay);
-        if desired == self.ctrl_desired_routes {
-            return;
-        }
+        // Sent only to a thread that is there, and again to a new one
+        // ([`Self::route_thread_started`]).
         if let Some(rs) = &self.ctrl_route_sync {
-            rs.set(desired.clone());
+            let next = (desired.clone(), known);
+            if self.ctrl_delivered_routes.as_ref() != Some(&next) {
+                rs.set(desired.clone(), known);
+                self.ctrl_delivered_routes = Some(next);
+            }
         }
         self.ctrl_desired_routes = desired;
+    }
+
+    /// A route thread was just spawned: it has nothing yet, so send it the
+    /// whole set, recomputed.
+    fn route_thread_started(&mut self) {
+        self.ctrl_delivered_routes = None;
+        self.ctrl_underlay_dirty = true;
+        self.sync_ctrl_kernel_routes();
+    }
+
+    /// The set the route thread was last given (for tests).
+    #[cfg(test)]
+    pub(crate) fn ctrl_delivered_routes(
+        &self,
+    ) -> Option<&std::collections::BTreeSet<crate::ctrl_routes::Route>> {
+        self.ctrl_delivered_routes.as_ref().map(|(d, _)| d)
     }
 
     /// The renewal state for `yipd cert status`: whether one is running

@@ -572,6 +572,20 @@ pub struct Kernel {
 /// A route whose add fails stays out, so the next call retries it; one
 /// whose delete fails stays recorded, so the next call retries that too.
 pub fn apply(ops: &mut dyn RouteOps, k: &mut Kernel, desired: &BTreeSet<Route>) {
+    apply_known(ops, k, desired, true);
+}
+
+/// [`apply`], told whether any underlay address (peer endpoint, relay,
+/// controller) is known at all. With none known, exits are held back in
+/// both families: nothing is known to keep out of them. A known address that
+/// needs no pin (loopback, or another family's) does not hold an exit back;
+/// a pin wanted in a family that failed holds back that family's exit only.
+pub fn apply_known(
+    ops: &mut dyn RouteOps,
+    k: &mut Kernel,
+    desired: &BTreeSet<Route>,
+    underlay_known: bool,
+) {
     let mut want_pins = BTreeSet::new();
     let mut want_routes = BTreeSet::new();
     for &r in desired {
@@ -631,12 +645,8 @@ pub fn apply(ops: &mut dyn RouteOps, k: &mut Kernel, desired: &BTreeSet<Route>) 
         // A failure is logged; the next apply retries it.
         let _ = install(ops, k, r);
     }
-    // An exit with nothing of the underlay pinned outside it (no peer
-    // endpoint or relay known yet, or every pin failed) would route the
-    // tunnel's own packets into the tunnel: hold it back until one is.
-    let none_pinned = !want_pins.iter().any(|ip| k.pins.contains_key(ip));
     for (v4, failed) in [(true, failed_v4), (false, failed_v6)] {
-        exit_pair(ops, k, &want_routes, v4, failed || none_pinned);
+        exit_pair(ops, k, &want_routes, v4, failed || !underlay_known);
     }
 
     let unwanted: Vec<IpAddr> = k
@@ -775,10 +785,20 @@ fn exit_pair(
     }
 }
 
+/// The route thread's next early retry: none once every wanted exit half
+/// is in, else 100 ms, doubling each time up to 1 s.
+fn next_retry(prev: Option<Duration>, exit_missing: bool) -> Option<Duration> {
+    exit_missing.then(|| {
+        prev.map_or(Duration::from_millis(100), |d| {
+            (d * 2).min(Duration::from_secs(1))
+        })
+    })
+}
+
 /// Handle to the background route thread (`yipd-ctrl-routes`).
 #[derive(Debug)]
 pub struct RouteSync {
-    tx: mpsc::Sender<BTreeSet<Route>>,
+    tx: mpsc::Sender<(BTreeSet<Route>, bool)>,
 }
 
 impl RouteSync {
@@ -788,13 +808,13 @@ impl RouteSync {
     }
 
     fn spawn_with_refresh(mut ops: Box<dyn RouteOps>, refresh: Duration) -> Result<Self, String> {
-        let (tx, rx) = mpsc::channel::<BTreeSet<Route>>();
+        let (tx, rx) = mpsc::channel::<(BTreeSet<Route>, bool)>();
         std::thread::Builder::new()
             .name("yipd-ctrl-routes".into())
             .spawn(move || {
                 let _ = yip_io::unpin_current_thread();
                 let mut kernel = Kernel::default();
-                let mut desired = BTreeSet::new();
+                let mut desired = (BTreeSet::new(), false);
                 // While a wanted exit half is not in, retry soon (from
                 // 100 ms, doubling to 1 s) rather than at the next refresh:
                 // until then the traffic it covers leaves outside the tunnel.
@@ -809,24 +829,22 @@ impl RouteSync {
                     while let Ok(newer) = rx.try_recv() {
                         desired = newer;
                     }
-                    apply(ops.as_mut(), &mut kernel, &desired);
+                    apply_known(ops.as_mut(), &mut kernel, &desired.0, desired.1);
                     let exit_missing = desired
+                        .0
                         .iter()
                         .any(|r| r.exit_half().is_some() && !kernel.routes.contains(r));
-                    retry = exit_missing.then(|| {
-                        retry.map_or(Duration::from_millis(100), |d| {
-                            (d * 2).min(Duration::from_secs(1))
-                        })
-                    });
+                    retry = next_retry(retry, exit_missing);
                 }
             })
             .map_err(|e| format!("spawn yipd-ctrl-routes: {e}"))?;
         Ok(Self { tx })
     }
 
-    /// Hands the full desired set to the thread without blocking.
-    pub fn set(&self, desired: BTreeSet<Route>) {
-        let _ = self.tx.send(desired);
+    /// Hands the full desired set to the thread without blocking, with
+    /// whether any underlay address is known ([`apply_known`]).
+    pub fn set(&self, desired: BTreeSet<Route>, underlay_known: bool) {
+        let _ = self.tx.send((desired, underlay_known));
     }
 }
 
@@ -1532,23 +1550,43 @@ mod tests {
             .collect()
     }
 
-    /// With no underlay address to pin (no peer endpoint or relay known),
-    /// an exit stays out: the tunnel's own packets would follow it in.
+    /// With no underlay address known at all, an exit stays out: nothing
+    /// is known to keep out of it. Once one is known it goes in.
     #[test]
-    fn an_exit_waits_until_something_is_pinned() {
+    fn an_exit_waits_until_an_underlay_address_is_known() {
         let [h1, h2] = halves4();
-        let log = Log::default();
-        let mut ops = Fake {
-            log: log.clone(),
-            ..Default::default()
-        };
+        let mut ops = Fake::default();
         let mut k = Kernel::default();
-        apply(&mut ops, &mut k, &set(&[h1, h2]));
+        apply_known(&mut ops, &mut k, &set(&[h1, h2]), false);
         assert!(k.routes.is_empty());
-        assert!(routes_only(&log).is_empty(), "{:?}", routes_only(&log));
         let x: IpAddr = "192.0.2.50".parse().unwrap();
-        apply(&mut ops, &mut k, &set(&[h1, h2, Route::Bypass(x)]));
+        apply_known(&mut ops, &mut k, &for_kernel(&set(&[h1, h2]), [x]), true);
         assert!(k.routes.contains(&h1) && k.routes.contains(&h2));
+    }
+
+    /// The other family's underlay (or a loopback one) needs no pin for an
+    /// exit: it goes in, IPv6-only with an IPv4 underlay and the reverse.
+    #[test]
+    fn an_exit_with_only_the_other_familys_underlay_goes_in() {
+        let v4: IpAddr = "192.0.2.50".parse().unwrap();
+        let v6: IpAddr = "2001:db8::50".parse().unwrap();
+        let all6 = Route::V6(Ipv6Addr::UNSPECIFIED, 0);
+        let all4 = Route::V4(Ipv4Addr::UNSPECIFIED, 0);
+        for (exit, ip) in [
+            (all6, v4),
+            (all4, v6),
+            (all4, IpAddr::from(Ipv4Addr::LOCALHOST)),
+        ] {
+            let want = for_kernel(&set(&[exit]), [ip]);
+            assert!(
+                !want.iter().any(|r| matches!(r, Route::Bypass(_))),
+                "{want:?}"
+            );
+            let mut ops = Fake::default();
+            let mut k = Kernel::default();
+            apply_known(&mut ops, &mut k, &want, true);
+            assert_eq!(k.routes.len(), 2, "{exit:?} with {ip}: {:?}", k.routes);
+        }
     }
 
     /// A half the tunnel holds that an operator's route comes to share
@@ -1841,6 +1879,23 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_exit_half_is_retried_from_100ms_up_to_1s() {
+        let ms = Duration::from_millis;
+        assert_eq!(next_retry(None, false), None);
+        assert_eq!(next_retry(Some(ms(400)), false), None);
+        let mut d = None;
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            d = next_retry(d, true);
+            seen.push(d.unwrap());
+        }
+        assert_eq!(
+            seen,
+            [ms(100), ms(200), ms(400), ms(800), ms(1000), ms(1000)]
+        );
+    }
+
+    #[test]
     fn the_thread_applies_the_latest_set_and_refreshes() {
         let a = Route::v4("10.0.0.2".parse().unwrap(), 32);
         let x: IpAddr = "198.51.100.7".parse().unwrap();
@@ -1853,7 +1908,7 @@ mod tests {
             Duration::from_millis(20),
         )
         .unwrap();
-        sync.set(set(&[a, Route::Bypass(x)]));
+        sync.set(set(&[a, Route::Bypass(x)]), true);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         // The refresh re-pins without a new set.
         while !log.0.lock().unwrap().contains(&format!("repin {x} eth0")) {
