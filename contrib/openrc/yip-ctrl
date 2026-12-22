@@ -28,15 +28,25 @@ start_pre() {
 		chown yip-ctrl:yip-ctrl "$state" && chmod 0700 "$state" || return 1
 	fi
 	# Entries yip-ctrl does not own (a database root made earlier, say) are
-	# reported, never chowned: the service can write here, so a file it
-	# swapped for a hard link to /etc/shadow would be handed to it.
-	foreign=$(find "$state" -xdev -mindepth 1 -maxdepth 1 ! -user yip-ctrl)
+	# reported, never chowned: the service can write here, so a file it swapped
+	# for a hard link to /etc/shadow would be handed to it. The names are the
+	# service user's to choose, so they are shown with anything unusual as "?"
+	# and never put into the printed command, which names only the files
+	# yip-ctrl itself keeps here.
+	foreign=$(find "$state" -xdev -mindepth 1 -maxdepth 1 ! -user yip-ctrl -exec sh -c '
+		for f; do
+			printf "  %s: " "$(stat -c "%U, %h link(s), %F" -- "$f")"
+			printf "%s" "$f" | LC_ALL=C tr -c "A-Za-z0-9._/+=,:@-" "?"
+			printf "\n"
+		done' sh {} +)
 	if [ -n "$foreign" ]; then
-		eerror "$state holds entries yip-ctrl does not own:"
-		echo "$foreign" | while read -r f; do eerror "  $f"; done
-		eerror "Check that each is what you expect (not a link to a file"
-		eerror "elsewhere), then, with the service stopped, run:"
-		eerror "  chown -h yip-ctrl:yip-ctrl $(echo "$foreign" | tr '\n' ' ')"
+		eerror "$state holds entries yip-ctrl does not own"
+		eerror "(names shown with unusual characters as ?):"
+		printf '%s\n' "$foreign" | while IFS= read -r line; do eerror "$line"; done
+		eerror "Stop the service; check that each is a regular file with one link"
+		eerror "that you expect, and move anything else out; then hand yip-ctrl's"
+		eerror "own files over (ignore any it reports missing):"
+		eerror "  chown -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl/ctrl.db /var/lib/yip-ctrl/ctrl.db-wal /var/lib/yip-ctrl/ctrl.db-shm /var/lib/yip-ctrl/ctrl.db.netmap-key"
 		return 1
 	fi
 	if [ ! -f /etc/yip-ctrl/admin-token ]; then

@@ -13,14 +13,24 @@ elif [ -d "$state" ] && [ ! -L "$state" ] && [ "$(stat -c %u "$state")" = 0 ]; t
 fi
 # Entries yip-ctrl does not own (a database root made earlier, say) are
 # reported, never chowned: the service can write here, so a file it swapped
-# for a hard link to /etc/shadow would be handed to it.
-foreign=$(find "$state" -xdev -mindepth 1 -maxdepth 1 ! -user yip-ctrl)
+# for a hard link to /etc/shadow would be handed to it. The names are the
+# service user's to choose, so they are shown with anything unusual as "?"
+# and never put into the printed command, which names only the files
+# yip-ctrl itself keeps here.
+foreign=$(find "$state" -xdev -mindepth 1 -maxdepth 1 ! -user yip-ctrl -exec sh -c '
+    for f; do
+        printf "  %s: " "$(stat -c "%U, %h link(s), %F" -- "$f")"
+        printf "%s" "$f" | LC_ALL=C tr -c "A-Za-z0-9._/+=,:@-" "?"
+        printf "\n"
+    done' sh {} +)
 if [ -n "$foreign" ]; then
-    echo "yip-ctrl: $state holds entries yip-ctrl does not own:"
-    echo "$foreign" | sed 's/^/  /'
-    echo "yip-ctrl: with the service stopped (sv stop yip-ctrl), check that each is"
-    echo "yip-ctrl: what you expect (not a link to a file elsewhere), then run:"
-    echo "  chown -h yip-ctrl:yip-ctrl $(echo "$foreign" | tr '\n' ' ')"
+    printf '%s\n' "yip-ctrl: $state holds entries yip-ctrl does not own" \
+        "(names shown with unusual characters as ?):"
+    printf '%s\n' "$foreign"
+    printf '%s\n' "yip-ctrl: stop the service (sv stop yip-ctrl); check that each is a" \
+        "regular file with one link that you expect, and move anything else out;" \
+        "then hand yip-ctrl's own files over (ignore any it reports missing):" \
+        "  chown -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl/ctrl.db /var/lib/yip-ctrl/ctrl.db-wal /var/lib/yip-ctrl/ctrl.db-shm /var/lib/yip-ctrl/ctrl.db.netmap-key"
     # Not a tight restart loop while it waits for the admin.
     sleep 10
     exit 1

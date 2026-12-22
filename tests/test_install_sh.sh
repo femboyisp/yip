@@ -151,6 +151,37 @@ if [ "${YIP_TEST_AS_ROOT:-}" = 1 ]; then
     chmod 0600 /etc/yip-test-victim /etc/yip-test-victim2
     ln /etc/yip-test-victim /var/lib/yip-ctrl/hardlink
     ln -s /etc/yip-test-victim2 /var/lib/yip-ctrl/symlink
+    # Names the service user could choose, to smuggle a command into the
+    # message an admin pastes as root.
+    touch "/var/lib/yip-ctrl/x; touch pwned1" '/var/lib/yip-ctrl/$(touch pwned2)' \
+        "/var/lib/yip-ctrl/a
+b" /var/lib/yip-ctrl/-rf
+
+    FIXED_CHOWN="  chown -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl/ctrl.db /var/lib/yip-ctrl/ctrl.db-wal /var/lib/yip-ctrl/ctrl.db-shm /var/lib/yip-ctrl/ctrl.db.netmap-key"
+    # check_refusal <label> <output>: the fixed repair command and nothing
+    # else that runs chown; the planted names only escaped, in the listing.
+    check_refusal() {
+        printf '%s\n' "$2" | grep -xF -- "$FIXED_CHOWN" >/dev/null \
+            || { printf '%s\n' "$2"; fail "$1 did not print the fixed repair command"; }
+        if printf '%s\n' "$2" | grep chown | grep -vxF -- "$FIXED_CHOWN" | grep . >/dev/null; then
+            printf '%s\n' "$2"; fail "$1 printed another chown command"
+        fi
+        for raw in "; touch" '$(touch' "-rf "; do
+            if printf '%s\n' "$2" | grep -F -- "$raw" >/dev/null; then
+                printf '%s\n' "$2"; fail "$1 printed a planted name unescaped ($raw)"
+            fi
+        done
+        if printf '%s\n' "$2" | grep -x 'b' >/dev/null; then
+            printf '%s\n' "$2"; fail "$1 printed a planted newline unescaped"
+        fi
+        for shown in "/var/lib/yip-ctrl/x??touch?pwned1" "/var/lib/yip-ctrl/??touch?pwned2?" \
+            "/var/lib/yip-ctrl/a?b" "/var/lib/yip-ctrl/-rf" "/var/lib/yip-ctrl/ctrl.db"; do
+            printf '%s\n' "$2" | grep -F -- ": $shown" >/dev/null \
+                || { printf '%s\n' "$2"; fail "$1 did not list $shown"; }
+        done
+        [ ! -e pwned1 ] && [ ! -e pwned2 ] && [ ! -e /var/lib/yip-ctrl/pwned1 ] \
+            || fail "$1 ran a planted name as a command"
+    }
 
     install_as_root() {
         INIT_SYSTEM=runit LOCAL_TARBALL="$MOCK_TARBALL" LOCAL_SHA256SUMS="$MOCK_SHA256SUMS" \
@@ -161,23 +192,21 @@ if [ "${YIP_TEST_AS_ROOT:-}" = 1 ]; then
         fail "install.sh accepted a state dir with root-owned entries"
     fi
     getent passwd yip-ctrl >/dev/null 2>&1 || { echo "$OUTPUT_ROOT"; fail "the yip-ctrl user was not created"; }
-    echo "$OUTPUT_ROOT" | grep "chown -h yip-ctrl:yip-ctrl .*/var/lib/yip-ctrl/ctrl.db" >/dev/null \
-        || { echo "$OUTPUT_ROOT"; fail "install.sh did not print the repair command"; }
+    check_refusal install.sh "$OUTPUT_ROOT"
     [ "$(owner /var/lib/yip-ctrl)" = yip-ctrl ] || fail "/var/lib/yip-ctrl is $(owner /var/lib/yip-ctrl)'s"
     [ "$(stat -c %a /var/lib/yip-ctrl)" = 700 ] || fail "/var/lib/yip-ctrl is mode $(stat -c %a /var/lib/yip-ctrl)"
     [ "$(owner /var/lib/yip-ctrl/ctrl.db)" = root ] || fail "install.sh chowned ctrl.db itself"
     [ "$(owner /etc/yip-test-victim)" = root ] || fail "a hard-linked root file went to $(owner /etc/yip-test-victim)"
     [ "$(owner /etc/yip-test-victim2)" = root ] || fail "a symlinked root file went to $(owner /etc/yip-test-victim2)"
     [ "$(stat -c %U:%G /etc/yip-ctrl)" = root:yip-ctrl ] || fail "/etc/yip-ctrl is $(stat -c %U:%G /etc/yip-ctrl)"
-    pass "Root case: install.sh refuses root-owned state entries and chowns none of them"
+    pass "Root case: install.sh refuses root-owned state entries, chowns none and quotes no planted name"
 
     # The runit service refuses the same way before it starts yip-ctrl.
     if OUTPUT_RUN=$(sh "$REPO_ROOT/contrib/runit/yip-ctrl/run" 2>&1); then
         echo "$OUTPUT_RUN"
         fail "the runit service started with root-owned state entries"
     fi
-    echo "$OUTPUT_RUN" | grep "chown -h yip-ctrl:yip-ctrl .*/var/lib/yip-ctrl/ctrl.db" >/dev/null \
-        || { echo "$OUTPUT_RUN"; fail "the runit service did not print the repair command"; }
+    check_refusal "the runit service" "$OUTPUT_RUN"
     [ "$(owner /etc/yip-test-victim)" = root ] || fail "the runit service handed over a hard-linked root file"
     pass "Root case: the runit service refuses with the repair command"
 
@@ -187,15 +216,17 @@ if [ "${YIP_TEST_AS_ROOT:-}" = 1 ]; then
         echo "$OUTPUT_RC"
         fail "OpenRC's start_pre accepted root-owned state entries"
     fi
-    echo "$OUTPUT_RC" | grep "chown -h yip-ctrl:yip-ctrl .*/var/lib/yip-ctrl/ctrl.db" >/dev/null \
-        || { echo "$OUTPUT_RC"; fail "OpenRC's start_pre did not print the repair command"; }
+    check_refusal "OpenRC's start_pre" "$OUTPUT_RC"
     [ "$(owner /etc/yip-test-victim)" = root ] || fail "OpenRC's start_pre handed over a hard-linked root file"
     pass "Root case: OpenRC's start_pre refuses with the repair command"
 
     # After the admin's repair (here: drop the planted links, hand over the
     # database), install.sh goes through.
-    rm -f /var/lib/yip-ctrl/hardlink /var/lib/yip-ctrl/symlink
-    chown -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl/ctrl.db
+    rm -f /var/lib/yip-ctrl/hardlink /var/lib/yip-ctrl/symlink "/var/lib/yip-ctrl/x; touch pwned1" \
+        '/var/lib/yip-ctrl/$(touch pwned2)' "/var/lib/yip-ctrl/a
+b" /var/lib/yip-ctrl/-rf
+    # The printed command; ctrl.db-wal and the rest do not exist here.
+    sh -c "$FIXED_CHOWN" 2>/dev/null || true
     OUTPUT_ROOT=$(install_as_root) || { echo "$OUTPUT_ROOT"; fail "install.sh failed after the repair"; }
     pass "Root case: install.sh succeeds once the state dir is yip-ctrl's"
     exit 0

@@ -441,20 +441,29 @@ create_ctrl_user() {
     fi
 }
 
-# Entries in /var/lib/yip-ctrl that yip-ctrl does not own (a database root
-# made earlier, say) are reported, never chowned: the service can write
-# there, so a file it swapped for a hard link to /etc/shadow would be handed
-# to it. Prints them with the repair command and fails.
+# Entries yip-ctrl does not own (a database root made earlier, say) are
+# reported, never chowned: the service can write here, so a file it swapped
+# for a hard link to /etc/shadow would be handed to it. The names are the
+# service user's to choose, so they are shown with anything unusual as "?"
+# and never put into the printed command, which names only the files
+# yip-ctrl itself keeps here.
 check_ctrl_state() {
     [ -d /var/lib/yip-ctrl ] || return 0
-    foreign=$($SUDO find /var/lib/yip-ctrl -xdev -mindepth 1 -maxdepth 1 ! -user yip-ctrl) || return 1
+    foreign=$($SUDO find /var/lib/yip-ctrl -xdev -mindepth 1 -maxdepth 1 ! -user yip-ctrl -exec sh -c '
+            for f; do
+                printf "  %s: " "$(stat -c "%U, %h link(s), %F" -- "$f")"
+                printf "%s" "$f" | LC_ALL=C tr -c "A-Za-z0-9._/+=,:@-" "?"
+                printf "\n"
+            done' sh {} +) || return 1
     [ -z "$foreign" ] && return 0
     {
-        echo "Error: /var/lib/yip-ctrl holds entries yip-ctrl does not own:"
-        echo "$foreign" | sed 's/^/        /'
-        echo "       yip-ctrl cannot use them. With the service stopped, check that"
-        echo "       each is what you expect (not a link to a file elsewhere), then run:"
-        echo "        chown -h yip-ctrl:yip-ctrl $(echo "$foreign" | tr '\n' ' ')"
+        printf '%s\n' "Error: /var/lib/yip-ctrl holds entries yip-ctrl does not own" \
+            "(names shown with unusual characters as ?):"
+        printf '%s\n' "$foreign"
+        printf '%s\n' "yip-ctrl cannot use them. Stop the service; check that each is a" \
+            "regular file with one link that you expect, and move anything else" \
+            "out; then hand yip-ctrl's own files over (ignore any it reports missing):" \
+            "  chown -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl/ctrl.db /var/lib/yip-ctrl/ctrl.db-wal /var/lib/yip-ctrl/ctrl.db-shm /var/lib/yip-ctrl/ctrl.db.netmap-key"
     } >&2
     return 1
 }
