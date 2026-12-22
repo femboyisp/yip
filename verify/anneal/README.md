@@ -20,4 +20,6 @@ cargo-anneal setup
 ./verify/anneal/run-anneal.sh
 ```
 
-CI runs `./verify/anneal/run-anneal.sh` with `bubblewrap` (`linux_bwrap` ExecSeal Tier 1 sandbox) via `.github/workflows/anneal.yml`.
+CI runs `./verify/anneal/run-anneal.sh` via `.github/workflows/anneal.yml`. On GitHub's `ubuntu-24.04` runners `cargo-anneal` elaborates in the `linux_landlock_seccomp` sandbox, and the script fails any receipt that reports a different `elaboration_sandbox`. Set `ANNEAL_EXPECTED_SANDBOX` to the value your machine reports (e.g. `linux_bwrap`) to run it locally.
+
+The script verifies every directory here that has a `request.json`, so a new unit runs without being listed anywhere.

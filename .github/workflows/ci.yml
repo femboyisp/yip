@@ -107,20 +107,29 @@ jobs:
         # forces them to skip; it is unset in the privileged jobs and locally.
         env:
           YIP_SKIP_PRIVILEGED_TESTS: "1"
-        run: cargo test --workspace
+        run: scripts/require-tests.sh -- cargo test --workspace
+      # The shipped binaries are release builds, and the optimizer is what can
+      # turn a constant-time comparison back into an early exit: run the
+      # constant-time tests in release too.
+      - name: Constant-time tests (release)
+        run: scripts/require-tests.sh --each -- cargo test --release -p yip-crypto --test constant_time_tests
+      # scripts/require-tests.sh fails a step whose test filters match nothing
+      # (libtest would print "running 0 tests" and pass).
       - name: DHAT zero-allocation hotpath gate
-        run: cargo test -p yip-bench --test zero_alloc_hotpath
+        run: scripts/require-tests.sh --each -- cargo test -p yip-bench --test zero_alloc_hotpath
       - name: Loom weak-memory SPSC verification
-        run: RUSTFLAGS="--cfg loom" cargo test --package yip-io --test loom_spsc
+        run: RUSTFLAGS="--cfg loom" scripts/require-tests.sh --each -- cargo test --package yip-io --test loom_spsc
       - name: Miri strict-provenance memory check
         run: |
+          set -euo pipefail
           rustup toolchain install nightly --component miri
-          cargo +nightly miri test --package yip-wire --package yip-verify
-          cargo +nightly miri test --package yip-io --test ack_coalesce_test --test spsc_test -- --skip concurrent_producer_consumer_stress
-          cargo +nightly miri test --package yip-io --test umem_test -- test_fill_and_completion_rings test_ring_wraparound_batch_operations
-          cargo +nightly miri test --package yip-transport --lib pmtu::
-          cargo +nightly miri test --package yip-transport --lib counter_map::
-          cargo +nightly miri test --package yip-io --lib af_xdp::
+          scripts/require-tests.sh -- cargo +nightly miri test --package yip-wire --package yip-verify
+          scripts/require-tests.sh --each -- cargo +nightly miri test --package yip-io --test ack_coalesce_test --test spsc_test -- --skip concurrent_producer_consumer_stress
+          # Two exact name filters: require both to match.
+          scripts/require-tests.sh --each --min 2 -- cargo +nightly miri test --package yip-io --test umem_test -- --exact test_fill_and_completion_rings test_ring_wraparound_batch_operations
+          scripts/require-tests.sh --each -- cargo +nightly miri test --package yip-transport --lib pmtu::
+          scripts/require-tests.sh --each -- cargo +nightly miri test --package yip-transport --lib counter_map::
+          scripts/require-tests.sh --each -- cargo +nightly miri test --package yip-io --lib af_xdp::
         env:
           MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-disable-isolation"
 
@@ -131,8 +140,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # taiki-e/install-action is not mirrored on this Forgejo instance; install
-      # the tool directly instead of via the composite action.
+      # Installed with cargo rather than a prebuilt-binary action.
       - name: Cache cargo-shear binary
         uses: actions/cache@v4
         with:
@@ -150,8 +158,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # EmbarkStudios/cargo-deny-action is not mirrored on this Forgejo instance;
-      # install and run cargo-deny directly (same default `cargo deny check`).
+      # Installed and run with cargo rather than cargo-deny-action (same
+      # default `cargo deny check`).
       - name: Cache cargo-deny binary
         uses: actions/cache@v4
         with:
