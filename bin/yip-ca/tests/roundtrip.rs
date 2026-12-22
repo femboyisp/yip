@@ -149,6 +149,97 @@ fn sign_cert_secs_flag_overrides_days_with_exact_seconds_validity() {
     );
 }
 
+fn run_err(args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_yip-ca"))
+        .args(args)
+        .output()
+        .expect("failed to spawn yip-ca");
+    assert!(!output.status.success(), "yip-ca {args:?} must fail");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// An offline re-issue keeps the address's original lease with
+/// `--leased-at`; without it the lease is the cert's start.
+#[test]
+fn sign_cert_leases_the_address_at_the_start_or_at_leased_at() {
+    let key = genkey();
+    let base = [
+        "sign-cert",
+        "--member",
+        &"11".repeat(32),
+        "--member-sign",
+        &"22".repeat(32),
+        "--network",
+        &"33".repeat(16),
+        "--days",
+        "30",
+        "--ca-private",
+        &key.ca_private,
+    ];
+    let with = |extra: &[&str]| -> Vec<String> {
+        base.iter().chain(extra).map(|s| s.to_string()).collect()
+    };
+    let decode = |out: String| Cert::decode(&hex_decode(out.trim())).expect("cert decodes");
+
+    let args = with(&["--node-ipv4", "10.0.0.5/24"]);
+    let fresh = decode(run(&args.iter().map(String::as_str).collect::<Vec<_>>()));
+    assert_eq!(fresh.v4_leased_at(), Some(fresh.not_before));
+
+    let args = with(&["--node-ipv4", "10.0.0.5/24", "--leased-at", "1700000000"]);
+    let kept = decode(run(&args.iter().map(String::as_str).collect::<Vec<_>>()));
+    assert_eq!(kept.v4_leased_at(), Some(1_700_000_000));
+
+    let args = with(&["--leased-at", "1700000000"]);
+    let err = run_err(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(err.contains("needs --node-ipv4"), "{err}");
+
+    let future = (now_secs() + 3_600).to_string();
+    let args = with(&["--node-ipv4", "10.0.0.5/24", "--leased-at", &future]);
+    let err = run_err(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(err.contains("after the certificate's start"), "{err}");
+}
+
+/// `issue-token` signs a token that records when it was issued: the lease
+/// time of its address.
+#[test]
+fn issue_token_signs_its_issue_time() {
+    let admin = genkey();
+    let before = now_secs();
+    let out = run(&[
+        "issue-token",
+        "--network",
+        &"33".repeat(16),
+        "--node",
+        &"11".repeat(32),
+        "--node-sign",
+        &"22".repeat(32),
+        "--node-ipv4",
+        "10.0.0.5/24",
+        "--valid-secs",
+        "600",
+        "--admin-private",
+        &admin.ca_private,
+    ]);
+    let after = now_secs();
+    let hex = out
+        .lines()
+        .find_map(|l| l.strip_prefix("token="))
+        .expect("issue-token printed token=<hex>");
+    let token: yip_ca::policy::BootstrapToken =
+        postcard::from_bytes(&hex_decode(hex.trim())).expect("token decodes");
+    assert!((before..=after).contains(&token.issued_at_unix));
+    assert_eq!(token.not_after_unix, token.issued_at_unix + 600);
+    assert_eq!(token.node_ipv4, Some(([10, 0, 0, 5], 24)));
+    let admin_pub: [u8; 32] = hex_decode(&admin.ca_public).try_into().unwrap();
+    ed25519_dalek::VerifyingKey::from_bytes(&admin_pub)
+        .unwrap()
+        .verify_strict(
+            &token.signing_bytes(),
+            &ed25519_dalek::Signature::from_bytes(&token.admin_signature),
+        )
+        .expect("signed by the admin key");
+}
+
 #[test]
 fn rootset_issued_by_yip_ca_verifies_in_yip_membership() {
     let key = genkey();

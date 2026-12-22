@@ -694,7 +694,7 @@ A member behind NAT (or on a cloud VM whose interface shows only a private addre
 - `advertise=` overrides all of this: an `advertise=` list is published as is, and learned addresses are not.
 - `learn_address=false` (default `true`) turns learning off: the member counts no report and dials no root to collect one, and publishes only its `advertise=` or interface addresses. Its peers still get its reports of their addresses.
 - A member whose directory record changes (it learned a new address) is dialled at the new endpoints the next time a peer opens a session with it. A peer whose endpoint was configured (config file, `yipctl add-peer`, the controller), a root and a live session keep their endpoint.
-- After a restart, a member's record starts again at sequence 0 while its peers still hold the last run's record (with the old learned address); when that record comes back to it through gossip, the member re-signs what it publishes now above it, so the old address does not come back.
+- A member's record sequence starts at the wall clock in milliseconds and each new record takes the larger of that and the last sequence plus one, so after a restart the new record outranks the last run's (with the old learned address) at its peers. If the clock went back across the restart and its peers still hold a higher sequence, the member re-signs above it when that record comes back to it through gossip, so the old address does not come back.
 - A peer whose session ends because it was revoked, its cert expired or it was removed stops counting at once, without the 60-second grace.
 - With `obf_psk`, a response that the report alone would push past the obfuscation MTU budget (a PQ key in the cert and an IPv6 address) goes without it, so the handshake keeps its padding; the member learns its address from other peers, and the responder logs this once. A response too large to be padded anyway (a cert with advertised routes) keeps the report.
 - Turning `learn_address` off with a reload withdraws a learned address already published (the record is re-signed without it).
@@ -1109,7 +1109,15 @@ yip-ca sign-cert \
   --member-sign <32-byte-hex> \
   --network <16-byte-hex> \
   (--days <N> | --secs <N>) \
+  [--node-ipv4 <ip/cidr> | --ipv4-pool <net/cidr> [--pool-state <file>]] \
+  [--leased-at <unix-secs>] \
   [--ca-private <64-byte-hex>]
+
+# A cert with an IPv4 address records when the address was leased: the
+# cert's start, or --leased-at. Mesh peers give an address two valid certs
+# claim to the later lease, so when re-issuing a cert for an address the
+# node keeps, pass the old cert's lease time (its `not_before`, if it was
+# signed without --leased-at): otherwise the re-issue counts as a new lease.
 
 # Sign bootstrap network root set
 yip-ca sign-roots \

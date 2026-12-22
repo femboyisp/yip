@@ -1448,6 +1448,62 @@ fn a_worker_shard_routes_a_mesh_ipv4_only_while_shard_0_does() {
         .any(|m| matches!(m, crate::sharding::ShardMsg::CertRoutesV4 { .. })));
 }
 
+/// Shard 0 withdraws `m`'s address while the worker's queue is full: the
+/// `CertRoutesV4` is dropped, and sent again once the queue drains, though
+/// shard 0's directory does not change again.
+#[test]
+fn a_cert_routes_update_lost_on_a_full_worker_queue_is_sent_again() {
+    use crate::sharding::{share_with_shards, ShardMsg};
+    let (mut a, m, mut worker) = shard0_and_worker(100);
+    let (tx, rx) = yip_io::spsc::spsc_channel::<ShardMsg, 4>();
+    let tx = [Some(tx)];
+    share_with_shards(&mut a.pm, &tx);
+    while rx.pop().is_some() {}
+    while tx[0]
+        .as_ref()
+        .unwrap()
+        .push(ShardMsg::SessionDropped([0; 32]))
+        .is_ok()
+    {}
+
+    let dir = a.pm.membership.as_mut().unwrap();
+    assert!(dir.ingest_record(v4_record_seq(RIVAL_PK, 43, CLAIMED_V4, 300, 2), now_secs()));
+    a.pm.reconcile_v4_owners();
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), None);
+    share_with_shards(&mut a.pm, &tx);
+    // Twice into the full queue: lost both times, and kept once, not piled up.
+    share_with_shards(&mut a.pm, &tx);
+    while let Some(msg) = rx.pop() {
+        assert!(
+            matches!(msg, ShardMsg::SessionDropped(_)),
+            "dropped: {msg:?}"
+        );
+    }
+    assert_eq!(
+        worker.route_table_v4.lookup(CLAIMED_V4),
+        Some(m.kp.public),
+        "the worker never heard"
+    );
+
+    // Later ticks change nothing at shard 0, yet the worker catches up.
+    let _ = a.pm.tick(100);
+    share_with_shards(&mut a.pm, &tx);
+    let mut sent = 0;
+    while let Some(msg) = rx.pop() {
+        if let ShardMsg::CertRoutesV4 { peer_pk, routes } = msg {
+            sent += 1;
+            worker.set_shard_cert_routes(peer_pk, routes);
+        }
+    }
+    assert_eq!(sent, 1);
+    assert_eq!(worker.route_table_v4.lookup(CLAIMED_V4), None);
+    share_with_shards(&mut a.pm, &tx);
+    assert!(
+        !std::iter::from_fn(|| rx.pop()).any(|m| matches!(m, ShardMsg::CertRoutesV4 { .. })),
+        "once delivered, not sent again"
+    );
+}
+
 /// An IPv4 packet from `a` to `dst`.
 fn ipv4_pkt_to(dst: Ipv4Addr) -> Vec<u8> {
     let mut p = vec![0u8; 28];

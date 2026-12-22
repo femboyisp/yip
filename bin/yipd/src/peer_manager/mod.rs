@@ -687,6 +687,9 @@ pub struct PeerManager {
     new_epochs: Vec<crate::sharding::SessionEpochMsg>,
     /// Messages for every other shard.
     shard_msgs: Vec<crate::sharding::ShardMsg>,
+    /// Peers whose `ShardMsg::CertRoutesV4` a full worker queue dropped:
+    /// their current cert routes go out again at the next drain.
+    cert_routes_v4_lost: Vec<[u8; 32]>,
     /// Time the system has spent suspended, as every epoch's key steps count
     /// it (see [`DataPlane::set_clock_offset`]); refreshed each tick from
     /// `suspend_clock`.
@@ -1028,6 +1031,7 @@ impl PeerManager {
             crypto_workers: 0,
             new_epochs: Vec::new(),
             shard_msgs: Vec::new(),
+            cert_routes_v4_lost: Vec::new(),
             clock_offset_ms: 0,
             suspend_clock: yip_io::clock::suspended_ms,
             local_ips: crate::relay_set::interface_ips,
@@ -1406,6 +1410,19 @@ impl PeerManager {
         if let Some(idx) = self.index_of_pubkey(peer_pk) {
             self.peers[idx].relay_track.via = None;
             self.rerun_relay_pass();
+        }
+    }
+
+    /// Shard 0: a worker queue dropped the `ShardMsg::CertRoutesV4` for
+    /// `peer_pk`. Its cert routes go out again at the next
+    /// [`drain_shard_msgs`](Self::drain_shard_msgs), built then from shard
+    /// 0's table, so they are never older than anything sent since (a
+    /// session epoch carries routes too). Re-running the reconcile would
+    /// not do: shard 0's own table already holds the trimmed set, so it
+    /// finds nothing to withdraw.
+    pub fn cert_routes_v4_lost(&mut self, peer_pk: [u8; 32]) {
+        if !self.cert_routes_v4_lost.contains(&peer_pk) {
+            self.cert_routes_v4_lost.push(peer_pk);
         }
     }
 
@@ -3002,6 +3019,11 @@ impl PeerManager {
 
     /// Drain messages for every other shard.
     pub fn drain_shard_msgs(&mut self) -> std::vec::Drain<'_, crate::sharding::ShardMsg> {
+        for peer_pk in std::mem::take(&mut self.cert_routes_v4_lost) {
+            let routes = self.route_table_v4.cert_routes_for(&peer_pk);
+            self.shard_msgs
+                .push(crate::sharding::ShardMsg::CertRoutesV4 { peer_pk, routes });
+        }
         self.shard_msgs.drain(..)
     }
 

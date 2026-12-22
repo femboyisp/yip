@@ -27,7 +27,7 @@ use crate::rpc::{
 };
 
 /// Domain separation for the administrator's signature over a bootstrap token.
-pub const BOOTSTRAP_TOKEN_CONTEXT: &[u8] = b"YIP-CA-BOOTSTRAP-TOKEN-V1";
+pub const BOOTSTRAP_TOKEN_CONTEXT: &[u8] = b"YIP-CA-BOOTSTRAP-TOKEN-V2";
 
 /// Domain separation for a renewing node's signature over its old certificate
 /// and the new request.
@@ -108,6 +108,11 @@ pub struct BootstrapToken {
     /// The overlay IPv4 address and prefix length the certificate must carry,
     /// or `None` for a certificate without one.
     pub node_ipv4: Option<([u8; 4], u8)>,
+    /// Unix time the administrator issued the token: the lease time
+    /// ([`TAG_V4_LEASED_AT`]) of its IPv4 address. Enrolling with the same
+    /// token again yields the same lease, so a token issued later for the
+    /// same address always outranks it.
+    pub issued_at_unix: u64,
     /// Unix time after which the token is no longer accepted.
     pub not_after_unix: u64,
     /// Administrator's Ed25519 signature over [`BootstrapToken::signing_bytes`].
@@ -132,6 +137,7 @@ impl BootstrapToken {
             }
             None => out.push(0),
         }
+        out.extend_from_slice(&self.issued_at_unix.to_be_bytes());
         out.extend_from_slice(&self.not_after_unix.to_be_bytes());
         out
     }
@@ -274,6 +280,12 @@ fn check_token(
     if now.saturating_add(policy.margin_secs) >= token.not_after_unix {
         return Err("bootstrap token has expired".into());
     }
+    // The cert starts no earlier than its address's lease (which mesh peers
+    // ignore otherwise), and, since it starts now, the token is not from
+    // the future, where it would outrank every token issued until then.
+    if token.issued_at_unix > tbs.not_before {
+        return Err("bootstrap token is issued after the certificate starts".into());
+    }
     if token.node_id != tbs.member_pubkey {
         return Err("bootstrap token is for a different node".into());
     }
@@ -283,20 +295,17 @@ fn check_token(
     if token.network_id != tbs.network_id {
         return Err("bootstrap token is for a different network".into());
     }
-    check_token_tags(token, &tbs.tags, tbs.not_before)
+    check_token_tags(token, &tbs.tags)
 }
 
 /// A token-enrolled certificate may carry the node's own post-quantum key
 /// (once) and the token's IPv4 address (exactly, and only if the token has
-/// one) with its lease time, which must be the certificate's `not_before`:
-/// mesh peers give a contested address to the latest lease, and a renewal
-/// keeps the tag, so only a new lease can move an address. Anything else,
-/// advertised routes included, needs an offline `yip-ca sign-cert`.
-fn check_token_tags(
-    token: &BootstrapToken,
-    tags: &[(u8, Vec<u8>)],
-    not_before: u64,
-) -> Result<(), String> {
+/// one) with its lease time, which must be the token's `issued_at_unix`:
+/// mesh peers give a contested address to the latest lease, a renewal keeps
+/// the tag, and enrolling again with the same token leases at the same time,
+/// so only a newer token can move an address. Anything else, advertised
+/// routes included, needs an offline `yip-ca sign-cert`.
+fn check_token_tags(token: &BootstrapToken, tags: &[(u8, Vec<u8>)]) -> Result<(), String> {
     let mut seen_pq = false;
     let mut seen_ipv4 = false;
     let mut seen_lease = false;
@@ -327,8 +336,8 @@ fn check_token_tags(
                 if token.node_ipv4.is_none() {
                     return Err("bootstrap token assigns no IPv4 address to lease".into());
                 }
-                if *value != not_before.to_be_bytes() {
-                    return Err("IPv4 lease time is not the certificate's start".into());
+                if *value != token.issued_at_unix.to_be_bytes() {
+                    return Err("IPv4 lease time is not the bootstrap token's issue time".into());
                 }
             }
             TAG_PQ_ENCAPS_KEY | TAG_NODE_IPV4 | TAG_V4_LEASED_AT => {
@@ -396,6 +405,8 @@ mod tests {
     use yip_membership::cert::{cert_signing_body, TAG_ADVERTISED_ROUTES_V4};
 
     const NOW: u64 = 1_800_000_000;
+    /// When the fixture's tokens were issued: the lease time of their address.
+    const ISSUED: u64 = NOW - 7_200;
     const NET: [u8; 16] = [0x42; 16];
     const NONCE: [u8; 32] = [0x07; 32];
 
@@ -432,6 +443,7 @@ mod tests {
                 node_id: self.node_id,
                 node_sign_pubkey: self.node_sign.verifying_key().to_bytes(),
                 node_ipv4,
+                issued_at_unix: ISSUED,
                 not_after_unix: NOW + 3_600,
                 admin_signature: [0; 64],
             };
@@ -513,8 +525,7 @@ mod tests {
         (TAG_NODE_IPV4, v)
     }
 
-    /// The lease time of an IPv4 address leased at the fixture's
-    /// `not_before`.
+    /// An IPv4 address's lease time.
     fn lease_tag(at: u64) -> (u8, Vec<u8>) {
         (TAG_V4_LEASED_AT, at.to_be_bytes().to_vec())
     }
@@ -546,7 +557,7 @@ mod tests {
         let tbs = f.tbs(vec![
             (TAG_PQ_ENCAPS_KEY, vec![0xaa; 1184]),
             ipv4_tag([10, 0, 0, 5], 24),
-            lease_tag(NOW - 60),
+            lease_tag(ISSUED),
         ]);
         check(
             &f,
@@ -588,7 +599,7 @@ mod tests {
     fn the_token_signature_covers_every_field() {
         let f = fixture();
         let base = f.token(Some(([10, 0, 0, 5], 24)));
-        let edits: [fn(&mut BootstrapToken); 8] = [
+        let edits: [fn(&mut BootstrapToken); 9] = [
             |t| t.token_id[0] ^= 1,
             |t| t.network_id[0] ^= 1,
             |t| t.node_id[0] ^= 1,
@@ -596,6 +607,7 @@ mod tests {
             |t| t.node_ipv4 = Some(([10, 0, 0, 6], 24)),
             |t| t.node_ipv4 = Some(([10, 0, 0, 5], 25)),
             |t| t.node_ipv4 = None,
+            |t| t.issued_at_unix += 1,
             |t| t.not_after_unix += 1,
         ];
         for edit in edits {
@@ -670,20 +682,20 @@ mod tests {
         );
     }
 
-    /// The address's lease time is the certificate's start, given once,
-    /// and only with the token's address: a renewal keeps it, so only a new
-    /// lease can make a mesh peer give a reassigned address to this node.
+    /// The address's lease time is the token's issue time, given once, and
+    /// only with the token's address: a renewal keeps it, and a token used
+    /// again leases at the same time, so only a newer token can make a mesh
+    /// peer give a reassigned address to this node.
     #[test]
     fn a_tokens_address_carries_its_lease_time() {
         let f = fixture();
         let with = EnrollmentCredential::BootstrapToken(f.token(Some(([10, 0, 0, 5], 24))));
         let without = EnrollmentCredential::BootstrapToken(f.token(None));
         let ip = ipv4_tag([10, 0, 0, 5], 24);
-        let nb = f.tbs(vec![]).not_before;
         check(
             &f,
             &f.policy(),
-            &f.tbs(vec![ip.clone(), lease_tag(nb)]),
+            &f.tbs(vec![ip.clone(), lease_tag(ISSUED)]),
             &with,
         )
         .unwrap();
@@ -691,7 +703,10 @@ mod tests {
             check(&f, &f.policy(), &f.tbs(vec![ip.clone()]), &with),
             "lease time",
         );
-        for wrong in [nb - 1, nb + 1, 0] {
+        // Not the certificate's start either: enrolling again with the same
+        // token must not lease the address anew.
+        let nb = f.tbs(vec![]).not_before;
+        for wrong in [ISSUED - 1, ISSUED + 1, nb, 0] {
             refused(
                 check(
                     &f,
@@ -699,20 +714,41 @@ mod tests {
                     &f.tbs(vec![ip.clone(), lease_tag(wrong)]),
                     &with,
                 ),
-                "not the certificate's start",
+                "not the bootstrap token's issue time",
             );
         }
         let short = f.tbs(vec![ip.clone(), (TAG_V4_LEASED_AT, vec![0; 4])]);
         refused(
             check(&f, &f.policy(), &short, &with),
-            "not the certificate's start",
+            "not the bootstrap token's issue time",
         );
         refused(
-            check(&f, &f.policy(), &f.tbs(vec![lease_tag(nb)]), &without),
+            check(&f, &f.policy(), &f.tbs(vec![lease_tag(ISSUED)]), &without),
             "no IPv4 address to lease",
         );
-        let twice = f.tbs(vec![ip, lease_tag(nb), lease_tag(nb)]);
+        let twice = f.tbs(vec![ip, lease_tag(ISSUED), lease_tag(ISSUED)]);
         refused(check(&f, &f.policy(), &twice, &with), "twice");
+    }
+
+    /// A token issued after the cert starts would lease its address past the
+    /// cert's start (which peers ignore), or from the future, ahead of every
+    /// token issued until then.
+    #[test]
+    fn a_token_issued_after_the_cert_starts_is_refused() {
+        let f = fixture();
+        let nb = f.tbs(vec![]).not_before;
+        let mut token = f.token(None);
+        token.issued_at_unix = nb + 1;
+        token.sign(&f.admin);
+        let cred = EnrollmentCredential::BootstrapToken(token.clone());
+        refused(
+            check(&f, &f.policy(), &f.tbs(vec![]), &cred),
+            "issued after the certificate starts",
+        );
+        token.issued_at_unix = nb;
+        token.sign(&f.admin);
+        let cred = EnrollmentCredential::BootstrapToken(token);
+        check(&f, &f.policy(), &f.tbs(vec![]), &cred).unwrap();
     }
 
     #[test]

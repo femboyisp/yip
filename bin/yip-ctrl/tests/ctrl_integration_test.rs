@@ -645,6 +645,7 @@ async fn yip_ca_handoff_verifies_cert_without_ctrl_holding_ca_key() {
         node_id: node_pk,
         node_sign_pubkey: node_sk.verifying_key().to_bytes(),
         node_ipv4: None,
+        issued_at_unix: now_unix() - 600,
         not_after_unix: now_unix() + 600,
         admin_signature: [0u8; 64],
     };

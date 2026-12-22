@@ -171,7 +171,9 @@ cannot live in `environment.etc`.
 
 `--client-key` is the node's certificate signing key (`ca_private=` from the
 node's own `yip-ca genkey`). The certificate carries exactly the token's
-address. Renewal needs no token: `yipd` (or `yip-ca enroll --renew
+address, leased at the time the token was issued: to move an address to
+another node, issue that node a new token; the old holder enrolling again
+with its old token does not take it back. Renewal needs no token: `yipd` (or `yip-ca enroll --renew
 /etc/yip/node.cert`) presents the current, still-valid certificate, and the CA
 issues one with the same keys, address and routes (for at most the CA's
 `--max-ttl`). Only certificates the online CA issued renew online, and it
@@ -269,3 +271,10 @@ Two things wait until step 2 is done:
 - **Nodes still on 0.2.x.** A 0.3.0 CA refuses their renewals (they send no
   real credential). Such a node logs the refusal and, once its certificate
   expires, needs a bootstrap token.
+
+**Bootstrap tokens after 0.3.0** carry the time they were issued, which
+becomes the lease time of the node's address, and are signed in a new format.
+A token made by an older `yip-ca issue-token` is refused: issue a new one with
+the upgraded `yip-ca`, and upgrade the CA (coordinator and signers) and any
+node that enrols with a token together. Certificates already issued, and
+their renewals, are unaffected.

@@ -954,27 +954,35 @@ pub fn reset_shutdown() {
 #[inline]
 /// Send what `manager` has for the other shards to each of them.
 ///
-/// A `RelayVia` that a full worker queue drops is handed back to `manager`
-/// ([`PeerManager::relay_via_lost`](crate::peer_manager::PeerManager::relay_via_lost)),
-/// so the next tick announces it again instead of leaving that worker
-/// sending to the old relay.
+/// A `RelayVia` or `CertRoutesV4` that a full worker queue drops is handed
+/// back to `manager`
+/// ([`PeerManager::relay_via_lost`](crate::peer_manager::PeerManager::relay_via_lost),
+/// [`PeerManager::cert_routes_v4_lost`](crate::peer_manager::PeerManager::cert_routes_v4_lost)),
+/// so it is sent again instead of leaving that worker sending to the old
+/// relay, or routing a mesh IPv4 to a peer that no longer owns it.
 pub(crate) fn share_with_shards<const CAP: usize>(
     manager: &mut crate::peer_manager::PeerManager,
     tx_channels: &[Option<yip_io::spsc::SpscProducer<OutboundPacket, CAP>>],
 ) {
-    // Allocates only when a `RelayVia` is dropped.
-    let mut lost: Vec<[u8; 32]> = Vec::new();
+    // Allocates only when a message is dropped.
+    let mut lost_relay: Vec<[u8; 32]> = Vec::new();
+    let mut lost_routes: Vec<[u8; 32]> = Vec::new();
     for msg in manager.drain_shard_msgs() {
         let mut delivered = true;
         for tx in tx_channels.iter().flatten() {
             delivered &= push_spsc(tx, msg.clone());
         }
-        if let (false, ShardMsg::RelayVia { peer_pk, .. }) = (delivered, &msg) {
-            lost.push(*peer_pk);
+        match (delivered, &msg) {
+            (false, ShardMsg::RelayVia { peer_pk, .. }) => lost_relay.push(*peer_pk),
+            (false, ShardMsg::CertRoutesV4 { peer_pk, .. }) => lost_routes.push(*peer_pk),
+            _ => {}
         }
     }
-    for peer_pk in lost {
+    for peer_pk in lost_relay {
         manager.relay_via_lost(&peer_pk);
+    }
+    for peer_pk in lost_routes {
+        manager.cert_routes_v4_lost(peer_pk);
     }
 }
 

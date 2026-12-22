@@ -61,10 +61,11 @@ pub const TAG_NODE_IPV4: u8 = 2;
 pub const TAG_ADVERTISED_ROUTES_V4: u8 = 3;
 
 /// Tag ID for when the CA leased the member its `node_ipv4`: Unix seconds,
-/// 8 bytes big-endian. Set at the certificate that first grants the
-/// address (a bootstrap-token enrolment or `yip-ca sign-cert`, both at its
-/// `not_before`); a renewal keeps every tag, so it carries the original
-/// lease time on and cannot make an old holder's claim look newer.
+/// 8 bytes big-endian. A bootstrap-token enrolment sets it to the token's
+/// issue time (so enrolling again with the same token leases nothing new),
+/// `yip-ca sign-cert` to the cert's `not_before` or `--leased-at`; a renewal
+/// keeps every tag, so it carries the original lease time on and cannot make
+/// an old holder's claim look newer.
 pub const TAG_V4_LEASED_AT: u8 = 4;
 
 impl Cert {
@@ -112,11 +113,13 @@ impl Cert {
     /// Who wins a mesh IPv4 that several valid certs claim: the larger key.
     /// A cert with a lease time beats one without (a holder from before
     /// lease times, whose renewals cannot add one); between two, the later
-    /// lease wins; between two without, the later `not_before`.
+    /// lease wins; between two without, the later `not_before`. A lease
+    /// after the cert's own start is not one the CA signs and counts as
+    /// none, so no cert can rank above the moment it was issued.
     pub fn v4_claim_rank(&self) -> (bool, u64) {
         match self.v4_leased_at() {
-            Some(at) => (true, at),
-            None => (false, self.not_before),
+            Some(at) if at <= self.not_before => (true, at),
+            _ => (false, self.not_before),
         }
     }
 
@@ -517,6 +520,10 @@ mod tests {
         c.encode(&mut buf);
         assert_eq!(Cert::decode(&buf).unwrap().v4_leased_at(), Some(120));
         assert!((true, 1) > (false, u64::MAX), "a lease beats none");
+        c.set_v4_leased_at(500);
+        assert_eq!(c.v4_claim_rank(), (true, 500), "leased at the start");
+        c.set_v4_leased_at(501);
+        assert_eq!(c.v4_claim_rank(), (false, 500), "leased after it: ignored");
         c.tags = vec![(TAG_V4_LEASED_AT, vec![0; 7])];
         assert_eq!(c.v4_leased_at(), None, "malformed");
     }

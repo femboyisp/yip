@@ -49,7 +49,7 @@ fn usage() -> String {
     "usage: yip-ca <genkey|sign-cert|sign-roots|dealer-gen|serve|issue-token|enroll|network-id> [args]\n\
      \n\
      yip-ca genkey\n\
-     yip-ca sign-cert --member <hex32> --member-sign <hex32> --network <hex16> (--days <N> | --secs <N>) [--ca-private <hex>] [--pq-key <hex>] [--node-ipv4 <ip/cidr>] [--ipv4-pool <net/cidr> [--pool-state <file>]] [--advertise-routes <cidr,...>]\n\
+     yip-ca sign-cert --member <hex32> --member-sign <hex32> --network <hex16> (--days <N> | --secs <N>) [--ca-private <hex>] [--pq-key <hex>] [--node-ipv4 <ip/cidr>] [--ipv4-pool <net/cidr> [--pool-state <file>]] [--leased-at <unix>] [--advertise-routes <cidr,...>]\n\
      yip-ca sign-roots --roots <file> --version <N> [--ca-private <hex>]   (file lines: <pubkey hex> <ip:port> [<pq_public hex>])\n\
      yip-ca dealer-gen --threshold <T> --signers <N> --out-dir <DIR>\n\
      yip-ca serve --role coordinator --bind <ADDR> --threshold <T> --pubkey <FILE> [--admin-pubkey <hex32>] [--max-ttl <SECS>]\n\
@@ -301,7 +301,8 @@ fn cmd_issue_token(args: &[String]) -> Result<(), String> {
         Some(v) => v.parse().map_err(|e| format!("bad --valid-secs: {e}"))?,
         None => SECS_PER_DAY,
     };
-    let not_after_unix = now_secs()?
+    let issued_at_unix = now_secs()?;
+    let not_after_unix = issued_at_unix
         .checked_add(valid_secs)
         .ok_or_else(|| "--valid-secs too large".to_string())?;
     let admin_key = load_ca_private(flags.get("admin-private").map(String::as_str))?;
@@ -314,6 +315,7 @@ fn cmd_issue_token(args: &[String]) -> Result<(), String> {
         node_id,
         node_sign_pubkey,
         node_ipv4,
+        issued_at_unix,
         not_after_unix,
         admin_signature: [0u8; 64],
     };
@@ -407,6 +409,11 @@ fn cmd_sign_cert(args: &[String]) -> Result<(), String> {
         tags.push((yip_membership::cert::TAG_PQ_ENCAPS_KEY, pq_bytes));
     }
 
+    let leased_at = parse_leased_at(
+        flags.get("leased-at").map(String::as_str),
+        flags.contains_key("node-ipv4") || flags.contains_key("ipv4-pool"),
+        not_before,
+    )?;
     let node_ipv4 = match (flags.get("node-ipv4"), flags.get("ipv4-pool")) {
         (Some(_), Some(_)) => {
             return Err("cannot specify both --node-ipv4 and --ipv4-pool".to_string());
@@ -448,7 +455,7 @@ fn cmd_sign_cert(args: &[String]) -> Result<(), String> {
     };
     if let Some((ip4, prefix)) = node_ipv4 {
         cert.set_node_ipv4(ip4, prefix);
-        cert.set_v4_leased_at(not_before);
+        cert.set_v4_leased_at(leased_at.unwrap_or(not_before));
     }
     if !advertised_routes.is_empty() {
         cert.set_advertised_routes_v4(&advertised_routes);
@@ -460,6 +467,32 @@ fn cmd_sign_cert(args: &[String]) -> Result<(), String> {
     cert.encode(&mut buf);
     println!("{}", hex_encode(&buf));
     Ok(())
+}
+
+/// `--leased-at`: keep an address's original lease time when re-issuing its
+/// cert offline, so the re-issue does not count as a new lease. Needs an
+/// address, and may not be after the cert's start (`not_before`), where mesh
+/// peers would ignore it.
+fn parse_leased_at(
+    raw: Option<&str>,
+    has_ipv4: bool,
+    not_before: u64,
+) -> Result<Option<u64>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if !has_ipv4 {
+        return Err("--leased-at needs --node-ipv4 or --ipv4-pool".to_string());
+    }
+    let at: u64 = raw
+        .parse()
+        .map_err(|e| format!("bad --leased-at {raw:?}: {e}"))?;
+    if at > not_before {
+        return Err(format!(
+            "--leased-at {at} is after the certificate's start {not_before}"
+        ));
+    }
+    Ok(Some(at))
 }
 
 // --- sign-roots ---------------------------------------------------------
@@ -727,6 +760,21 @@ fn allocate_from_pool(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn leased_at_needs_an_address_and_is_not_after_the_start() {
+        use super::parse_leased_at;
+        assert_eq!(parse_leased_at(None, false, 100), Ok(None));
+        assert_eq!(parse_leased_at(Some("100"), true, 100), Ok(Some(100)));
+        assert_eq!(parse_leased_at(Some("7"), true, 100), Ok(Some(7)));
+        assert!(parse_leased_at(Some("101"), true, 100)
+            .unwrap_err()
+            .contains("after the certificate's start"));
+        assert!(parse_leased_at(Some("7"), false, 100)
+            .unwrap_err()
+            .contains("needs --node-ipv4"));
+        assert!(parse_leased_at(Some("x"), true, 100).is_err());
+    }
+
     #[test]
     fn a_root_listed_twice_is_refused() {
         let pk = "11".repeat(32);

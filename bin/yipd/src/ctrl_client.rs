@@ -1498,6 +1498,7 @@ mod tests {
             node_id: [0; 32],
             node_sign_pubkey: [0; 32],
             node_ipv4: Some(([10, 42, 0, 7], 16)),
+            issued_at_unix: 0,
             not_after_unix: 0,
             admin_signature: [0; 64],
         };
