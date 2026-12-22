@@ -283,6 +283,7 @@ fn test_sendmmsg_datagrams_roundtrip() {
             fate: 0,
             dst: addr2,
             bytes: format!("egress-datagram-payload-{i}").into_bytes(),
+            df_clear: false,
         })
         .collect();
 
@@ -335,6 +336,7 @@ fn test_dual_stack_ipv4_and_ipv6_sendmmsg_bursts() {
             fate: 0,
             dst: addr4_rx,
             bytes: format!("dual-stack-v4-payload-{i}").into_bytes(),
+            df_clear: false,
         })
         .collect();
 
@@ -344,6 +346,7 @@ fn test_dual_stack_ipv4_and_ipv6_sendmmsg_bursts() {
             fate: 0,
             dst: addr6_rx,
             bytes: format!("dual-stack-v6-payload-{i}").into_bytes(),
+            df_clear: false,
         })
         .collect();
 
@@ -395,6 +398,7 @@ fn test_sendmmsg_datagrams_full_batch_saturation_and_fate() {
                 fate: i as u16,
                 dst: addr2,
                 bytes,
+                df_clear: false,
             }
         })
         .collect();

@@ -54,8 +54,16 @@ const SEND_SLOTS: usize = 256;
 /// reorder buffer can release at once.
 const MAX_TUN_BACKLOG: usize = 16_384;
 /// Send slots TUN writes may hold; the rest stay free for UDP, so a TUN burst
-/// cannot crowd out NACKs, repairs or control packets.
+/// cannot crowd out NACKs or repairs (control packets have
+/// [`TICK_RESERVED_SLOTS`] besides).
 const MAX_TUN_IN_FLIGHT: usize = SEND_SLOTS - 64;
+/// Send slots only `tick`'s datagrams may take: keepalives, loss feedback and
+/// MTU probes. Slots are freed only when their completions are reaped in the
+/// next pass, so without this one burst of ARQ repairs (hundreds, after a loss
+/// report) or data took every slot and the same pass's tick datagrams were
+/// dropped. Probes lost that way made an MTU black-hole check read its rounds
+/// as silent and give up (#538).
+const TICK_RESERVED_SLOTS: usize = 32;
 const TAG_SHIFT: u32 = 56;
 const TAG_UDP_RECV: u64 = 1_u64 << TAG_SHIFT;
 const TAG_TUN_RECV: u64 = 2_u64 << TAG_SHIFT;
@@ -249,6 +257,11 @@ pub struct UringDriver {
     tun_backlog: VecDeque<Vec<u8>>,
     /// Send slots held by TUN writes.
     tun_in_flight: usize,
+    /// Send slots held, of any kind.
+    in_flight_used: usize,
+    /// Set while `tick`'s datagrams are queued: they may take the
+    /// [`TICK_RESERVED_SLOTS`].
+    queuing_tick: bool,
     /// Reusable scratch for a received datagram, so recv dispatch does no
     /// per-packet allocation (poll.rs dispatches from a reused stack buffer).
     recv_scratch: Vec<u8>,
@@ -340,6 +353,8 @@ impl UringDriver {
             free_bufs: Vec::with_capacity(SEND_SLOTS),
             tun_backlog: VecDeque::new(),
             tun_in_flight: 0,
+            in_flight_used: 0,
+            queuing_tick: false,
             recv_scratch: Vec::with_capacity(MAX_WIRE_DATAGRAM),
             cqe_buf: Vec::with_capacity(
                 usize::try_from(RING_ENTRIES).expect("RING_ENTRIES fits usize"),
@@ -487,15 +502,26 @@ impl UringDriver {
         self.force_gso_submit_failure = force;
     }
 
+    /// Free send slots that sends other than `tick`'s may take.
+    fn free_slots_for_others(&self) -> usize {
+        SEND_SLOTS
+            .saturating_sub(self.in_flight_used)
+            .saturating_sub(TICK_RESERVED_SLOTS)
+    }
+
     /// Park a send buffer in a free in-flight slot, or recycle it and fail if
-    /// the table is full.
+    /// the table is full. Only `tick`'s datagrams may take the last
+    /// [`TICK_RESERVED_SLOTS`].
     fn store_in_flight(&mut self, buf: Vec<u8>) -> io::Result<usize> {
-        let Some((idx, slot)) = self
-            .in_flight
-            .iter_mut()
-            .enumerate()
-            .find(|(_, slot)| slot.is_none())
-        else {
+        let found = if self.queuing_tick || self.free_slots_for_others() > 0 {
+            self.in_flight
+                .iter_mut()
+                .enumerate()
+                .find(|(_, slot)| slot.is_none())
+        } else {
+            None
+        };
+        let Some((idx, slot)) = found else {
             self.recycle_buf(buf);
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -503,6 +529,7 @@ impl UringDriver {
             ));
         };
         *slot = Some(buf);
+        self.in_flight_used += 1;
         Ok(idx)
     }
 
@@ -547,6 +574,15 @@ impl UringDriver {
     /// Send one addressed datagram via `sendmsg` (the socket is unconnected —
     /// the addressed seam — so every UDP send needs an explicit destination).
     fn queue_udp_send(&mut self, dg: &EgressDatagram) -> io::Result<()> {
+        // A control datagram yip cannot cut, or a peer behind a path
+        // narrower than yip's smallest datagram (#538): sent at once,
+        // outside the ring, with DF clear for this send only.
+        if dg.df_clear || crate::local_mtu::is_df_clear(dg.dst) {
+            if let Err(e) = crate::local_mtu::send_df_clear(self.udp_fd, &dg.bytes, dg.dst) {
+                eprintln!("uring: DF-clear send to {} dropped: {e}", dg.dst);
+            }
+            return Ok(());
+        }
         let slot_id = self.alloc_in_flight_slot_copy(&dg.bytes, MAX_WIRE_DATAGRAM)?;
         self.send_kind[slot_id] = Some(SendKind::Udp);
         let (payload_ptr, payload_len) = {
@@ -595,7 +631,7 @@ impl UringDriver {
 
     /// Submit held TUN frames while slots are free.
     fn flush_tun_backlog(&mut self) -> io::Result<()> {
-        while self.tun_in_flight < MAX_TUN_IN_FLIGHT && self.in_flight.iter().any(Option::is_none) {
+        while self.tun_in_flight < MAX_TUN_IN_FLIGHT && self.free_slots_for_others() > 0 {
             let Some(buf) = self.tun_backlog.pop_front() else {
                 break;
             };
@@ -627,11 +663,18 @@ impl UringDriver {
         Ok(())
     }
 
+    /// The destination of the datagram in send slot `slot_id`, if any.
+    fn slot_destination(&self, slot_id: usize) -> Option<SocketAddr> {
+        let ctx = self.gso_ctx.get(slot_id)?.as_ref()?;
+        crate::sockaddr_to_std(&ctx.name, ctx.msg.msg_namelen).ok()
+    }
+
     fn release_in_flight_slot(&mut self, slot_id: usize) {
         if slot_id >= self.in_flight.len() {
             return;
         }
         if let Some(buf) = self.in_flight[slot_id].take() {
+            self.in_flight_used -= 1;
             self.recycle_buf(buf);
         }
         self.gso_meta[slot_id] = None;
@@ -665,7 +708,10 @@ impl UringDriver {
         if datagrams.is_empty() {
             return Ok(());
         }
-        if allow_gso && self.gso_enabled {
+        // One destination per GSO run; a DF-clear datagram is sent alone.
+        let df_clear = datagrams.iter().any(|dg| dg.df_clear)
+            || crate::local_mtu::is_df_clear(datagrams[0].dst);
+        if allow_gso && self.gso_enabled && !df_clear {
             if let Some(segment_size) = Self::can_coalesce_gso_tagged(datagrams) {
                 let max_chunk = Self::max_gso_datagrams_for_segment(segment_size);
                 for chunk in datagrams.chunks(max_chunk) {
@@ -810,35 +856,11 @@ impl UringDriver {
     /// `meta.dst`, the one destination `can_coalesce_gso_tagged` guaranteed
     /// every datagram in this send shared.
     fn recover_gso_fallback_datagrams(&self, slot_id: usize) -> Vec<EgressDatagram> {
-        let Some(meta) = self.gso_meta.get(slot_id).and_then(|meta| *meta) else {
-            return Vec::new();
-        };
-        let Some(payload) = self.in_flight.get(slot_id).and_then(|slot| slot.as_ref()) else {
-            return Vec::new();
-        };
-        let segment_len = usize::from(meta.segment_size);
-        let mut datagrams = Vec::with_capacity(meta.datagram_count);
-        for i in 0..meta.datagram_count {
-            let start = i
-                .checked_mul(segment_len)
-                .expect("segment index multiplication should not overflow");
-            let end = start
-                .checked_add(segment_len)
-                .expect("segment end computation should not overflow");
-            if end > payload.len() {
-                break;
-            }
-            datagrams.push(EgressDatagram {
-                fate: 0,
-                dst: meta.dst,
-                bytes: payload[start..end].to_vec(),
-            });
-        }
-        datagrams
+        self.recover_gso_unsent_datagrams(slot_id, 0)
     }
 
-    /// Same as [`Self::recover_gso_fallback_datagrams`] but for a *partial*
-    /// send completion: only the datagrams past `bytes_sent` are recovered.
+    /// The datagrams of a GSO send past its first `bytes_sent` bytes (all of
+    /// them for a failed send, the rest for a partial completion).
     fn recover_gso_unsent_datagrams(
         &self,
         slot_id: usize,
@@ -874,6 +896,8 @@ impl UringDriver {
                 fate: 0,
                 dst: meta.dst,
                 bytes: payload[start..end].to_vec(),
+                // GSO runs never hold DF-clear datagrams.
+                df_clear: false,
             });
         }
         datagrams
@@ -889,9 +913,12 @@ impl UringDriver {
 
     /// Transient UDP-send errno: the socket send buffer is momentarily full, so
     /// drop this datagram rather than tear down the tunnel (parity with
-    /// `poll.rs::send_to_udp`). `EWOULDBLOCK == EAGAIN` on Linux; both listed.
+    /// `poll.rs::send_to_udp`).
     fn is_transient_send_errno(errno: i32) -> bool {
-        errno == libc::EAGAIN || errno == libc::EWOULDBLOCK || errno == libc::ENOBUFS
+        // EMSGSIZE: larger than the interface MTU on a socket that does not
+        // fragment (`set_no_fragment`); dropped like a lost datagram.
+        // (`EWOULDBLOCK` is `EAGAIN` here.)
+        matches!(errno, libc::EAGAIN | libc::ENOBUFS | libc::EMSGSIZE)
     }
 
     /// Wait for at least one completion, retrying on `EINTR`.
@@ -1086,11 +1113,11 @@ impl UringDriver {
                             eprintln!(
                                 "uring: UDP_SEGMENT unsupported ({errno}); disabling GSO and retrying per datagram"
                             );
-                        } else {
-                            eprintln!(
-                                "uring: GSO send completion error ({errno}); retrying per datagram"
-                            );
                         }
+                        // Any other error (EMSGSIZE: segments past the
+                        // interface MTU on a socket that does not fragment):
+                        // the per-datagram retry meets it again, one datagram
+                        // at a time, and reports it there.
                         for datagram in &fallback_datagrams {
                             if let Err(e) = self.queue_udp_send(datagram) {
                                 eprintln!("uring: drop GSO fallback datagram: {e}");
@@ -1107,6 +1134,11 @@ impl UringDriver {
                     // than the tunnel going silently dark forever.
                     let kind = self.send_kind.get(slot_id).and_then(|k| *k);
                     let err = io::Error::from_raw_os_error(errno);
+                    let too_big_to = if errno == libc::EMSGSIZE {
+                        self.slot_destination(slot_id)
+                    } else {
+                        None
+                    };
                     self.release_in_flight_slot(slot_id);
                     match kind {
                         Some(SendKind::Tun) => {
@@ -1114,6 +1146,15 @@ impl UringDriver {
                             continue;
                         }
                         _ => {
+                            if let Some(dst) = too_big_to {
+                                // Larger than the interface takes, on a socket
+                                // that does not fragment: dropped, and told to
+                                // the MTU check. A too-large PLPMTUD probe
+                                // fails this way on every re-probe: not worth
+                                // a line each time.
+                                crate::local_mtu::note_too_big(dst);
+                                continue;
+                            }
                             if Self::is_transient_send_errno(errno) {
                                 eprintln!("uring: udp send dropped on slot {slot_id}: {err}");
                                 continue;
@@ -1280,11 +1321,13 @@ impl UringDriver {
 
         let mut tick_pkts = Vec::new();
         d.tick(now_ms, &mut tick_pkts);
+        self.queuing_tick = true;
         for pkt in &tick_pkts {
             if let Err(e) = self.queue_udp_send(pkt) {
                 eprintln!("uring: drop tick packet: {e}");
             }
         }
+        self.queuing_tick = false;
         d.recycle(&mut tick_pkts);
 
         let mut tun_batch = Vec::new();
@@ -1394,6 +1437,7 @@ mod tests {
                 fate: 0,
                 dst: src,
                 bytes: dg.to_vec(),
+                df_clear: false,
             });
             DispatchOut::Udp(&[])
         }
@@ -1459,6 +1503,39 @@ mod tests {
                     fate: 7,
                     dst: self.dst,
                     bytes: datagram,
+                    df_clear: false,
+                });
+            }
+        }
+
+        fn tick(&mut self, _now_ms: u64, _out: &mut Vec<EgressDatagram>) {}
+    }
+
+    /// Returns three same-length, distinct-fate datagrams (GSO could take
+    /// them as one run); the last is DF-clear when `flag_last`.
+    struct DfClearDispatch {
+        dst: SocketAddr,
+        flag_last: bool,
+    }
+
+    impl Dispatch for DfClearDispatch {
+        fn on_udp(
+            &mut self,
+            _src: SocketAddr,
+            _dg: &[u8],
+            _now_ms: u64,
+            _out: &mut Vec<EgressDatagram>,
+        ) -> DispatchOut<'_> {
+            DispatchOut::None
+        }
+
+        fn on_tun(&mut self, _inner: &[u8], _now_ms: u64, out: &mut Vec<EgressDatagram>) {
+            for i in 1_u8..=3 {
+                out.push(EgressDatagram {
+                    fate: u16::from(i),
+                    dst: self.dst,
+                    bytes: vec![i; 200],
+                    df_clear: self.flag_last && i == 3,
                 });
             }
         }
@@ -1505,6 +1582,7 @@ mod tests {
                     fate: u16::try_from(i).expect("datagram_count fits u16"),
                     dst: self.dst,
                     bytes: datagram,
+                    df_clear: false,
                 });
             }
         }
@@ -1551,6 +1629,7 @@ mod tests {
             fate,
             dst,
             bytes: vec![b'x'; len],
+            df_clear: false,
         }
     }
 
@@ -1814,6 +1893,217 @@ mod tests {
             assert!(got.contains(&datagram), "missing datagram from output");
         }
 
+        // SAFETY: these fds came from `pipe2` and are still open here.
+        unsafe {
+            libc::close(tun_rd);
+            libc::close(tun_wr);
+        }
+        drop(driver);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    /// Send errors dropped like a lost datagram, and the rest.
+    #[test]
+    fn transient_send_errnos() {
+        for errno in [
+            libc::EAGAIN,
+            libc::EWOULDBLOCK,
+            libc::ENOBUFS,
+            libc::EMSGSIZE,
+        ] {
+            assert!(UringDriver::is_transient_send_errno(errno), "{errno}");
+        }
+        for errno in [libc::EBADF, libc::EINVAL, libc::ENETUNREACH] {
+            assert!(!UringDriver::is_transient_send_errno(errno), "{errno}");
+        }
+    }
+
+    /// Answers any datagram with one too large for a 1500-byte link and one
+    /// that fits, both to `dst`.
+    struct TooBigDispatch {
+        dst: SocketAddr,
+        out: Vec<EgressDatagram>,
+    }
+
+    impl Dispatch for TooBigDispatch {
+        fn on_udp(
+            &mut self,
+            _src: SocketAddr,
+            _dg: &[u8],
+            _now_ms: u64,
+            _out: &mut Vec<EgressDatagram>,
+        ) -> DispatchOut<'_> {
+            self.out.clear();
+            for (b, len) in [(1_u8, 1600), (2, 200)] {
+                self.out.push(EgressDatagram {
+                    fate: 0,
+                    dst: self.dst,
+                    bytes: vec![b; len],
+                    df_clear: false,
+                });
+            }
+            DispatchOut::Udp(&self.out)
+        }
+
+        /// A GSO run (distinct fates) of segments too large for the link.
+        fn on_tun(&mut self, _inner: &[u8], _now_ms: u64, out: &mut Vec<EgressDatagram>) {
+            for i in 1_u16..=3 {
+                out.push(EgressDatagram {
+                    fate: i,
+                    dst: self.dst,
+                    bytes: vec![9; 1600],
+                    df_clear: false,
+                });
+            }
+        }
+
+        fn tick(&mut self, _now_ms: u64, _out: &mut Vec<EgressDatagram>) {}
+    }
+
+    /// A datagram larger than the interface MTU, on a socket that does not
+    /// fragment, fails with `EMSGSIZE`: it is dropped, the MTU check is told
+    /// its destination, and the driver goes on (#538). Needs a 1500-byte
+    /// interface: re-runs itself in a fresh user and network namespace with
+    /// `lo` at MTU 1500, and skips where that is not allowed.
+    #[test]
+    fn uring_too_large_datagram_is_noted_and_dropped() {
+        const CHILD: &str = "YIP_IO_URING_MTU_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let exe = std::env::current_exe().expect("test binary");
+            let script = format!(
+                "ip link set lo mtu 1500 up || exit 77; exec '{}' --exact \
+                 uring::tests::uring_too_large_datagram_is_noted_and_dropped \
+                 --nocapture --test-threads=1",
+                exe.display()
+            );
+            let status = std::process::Command::new("unshare")
+                .args(["-rn", "sh", "-c", &script])
+                .env(CHILD, "1")
+                .status();
+            match status {
+                Ok(s) if s.success() => {}
+                Ok(s) if s.code() == Some(77) => {
+                    eprintln!("skipped: cannot set the lo MTU in a namespace");
+                }
+                // libtest exits 101 when a test fails.
+                Ok(s) if s.code() == Some(101) => panic!("child run failed: {s}"),
+                Ok(s) => eprintln!("skipped: unshare -rn not allowed here ({s})"),
+                Err(e) => eprintln!("skipped: no unshare ({e})"),
+            }
+            return;
+        }
+        let a = UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
+        let b = UdpSocket::bind("127.0.0.1:0").expect("bind uring socket");
+        a.set_nonblocking(true).expect("nonblocking");
+        crate::set_no_fragment(&b).unwrap();
+        let (tun_rd, tun_wr) = make_pipe().expect("tun placeholder pipe");
+        let Ok(mut driver) = UringDriver::new(b.as_raw_fd(), tun_rd) else {
+            eprintln!("SKIP uring_too_large_datagram_is_noted_and_dropped: no io_uring");
+            return;
+        };
+        let dst = a.local_addr().unwrap();
+        let before = crate::local_mtu::too_big_seq_toward(dst);
+        let mut dispatch = TooBigDispatch {
+            dst,
+            out: Vec::new(),
+        };
+        a.send_to(b"go", b.local_addr().unwrap()).unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0_u8; 4096];
+        for _ in 0..1024 {
+            driver.poll_once(&mut dispatch).expect("poll_once goes on");
+            while let Ok(n) = a.recv(&mut buf) {
+                got.push((buf[0], n));
+            }
+            if !got.is_empty() && crate::local_mtu::too_big_seq_toward(dst) != before {
+                break;
+            }
+        }
+        assert_eq!(got, [(2, 200)], "only the one that fits");
+        assert_ne!(crate::local_mtu::too_big_seq_toward(dst), before, "noted");
+        // A GSO run of such segments fails as a whole; its datagrams are
+        // retried one by one, which notes them too (and sends none).
+        let before = crate::local_mtu::too_big_seq_toward(dst);
+        write_pipe_once(tun_wr, b"go");
+        for _ in 0..1024 {
+            driver.poll_once(&mut dispatch).expect("poll_once goes on");
+            if crate::local_mtu::too_big_seq_toward(dst) != before {
+                break;
+            }
+        }
+        assert_ne!(
+            crate::local_mtu::too_big_seq_toward(dst),
+            before,
+            "GSO run noted"
+        );
+        assert!(a.recv(&mut buf).is_err(), "nothing over the MTU goes");
+        // SAFETY: these fds came from `pipe2` and are still open here.
+        unsafe {
+            libc::close(tun_rd);
+            libc::close(tun_wr);
+        }
+    }
+
+    /// A DF-clear datagram, or any to a held destination, is never put in
+    /// a GSO run: it goes at once, outside the ring, before the rest.
+    #[test]
+    fn uring_df_clear_datagrams_skip_gso_and_go_first() {
+        let _guard = URING_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _held = crate::local_mtu::DF_CLEAR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let a = UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
+        let b = UdpSocket::bind("127.0.0.1:0").expect("bind uring socket");
+        a.set_nonblocking(true).expect("nonblocking");
+        crate::set_no_fragment(&b).unwrap();
+        let (tun_rd, tun_wr) = make_pipe().expect("tun placeholder pipe");
+        let mut driver = match UringDriver::new(b.as_raw_fd(), tun_rd) {
+            Ok(driver) => driver,
+            Err(_) => {
+                eprintln!("SKIP uring_df_clear_datagrams_skip_gso_and_go_first: no io_uring");
+                // SAFETY: these fds came from `pipe2` and are still open here.
+                unsafe {
+                    libc::close(tun_rd);
+                    libc::close(tun_wr);
+                }
+                return;
+            }
+        };
+        let dst = a.local_addr().unwrap();
+        let run = |driver: &mut UringDriver, flag_last: bool| -> Vec<u8> {
+            let mut dispatch = DfClearDispatch { dst, flag_last };
+            write_pipe_once(tun_wr, b"go");
+            let mut got = Vec::new();
+            let mut buf = [0_u8; 512];
+            for _ in 0..1024 {
+                driver.poll_once(&mut dispatch).expect("poll_once");
+                while let Ok(n) = a.recv(&mut buf) {
+                    assert_eq!(n, 200);
+                    got.push(buf[0]);
+                }
+                if got.len() >= 3 {
+                    break;
+                }
+            }
+            got
+        };
+        // The same run without a DF-clear datagram is coalesced, in order.
+        let before = driver.gso_submission_count();
+        assert_eq!(run(&mut driver, false), [1, 2, 3]);
+        let gso = driver.gso_submission_count() > before;
+        let before = driver.gso_submission_count();
+        assert_eq!(run(&mut driver, true), [3, 1, 2]);
+        assert_eq!(driver.gso_submission_count(), before, "no GSO run");
+        crate::local_mtu::hold_df_clear(dst);
+        let got = run(&mut driver, false);
+        crate::local_mtu::release_df_clear(dst);
+        assert_eq!(got, [1, 2, 3], "all DF-clear, in order");
+        assert_eq!(driver.gso_submission_count(), before, "no GSO run");
+        if !gso {
+            eprintln!("note: no UDP GSO here; the run was sent per datagram");
+        }
         // SAFETY: these fds came from `pipe2` and are still open here.
         unsafe {
             libc::close(tun_rd);
@@ -2238,6 +2528,175 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
         } else {
             eprintln!("SKIP uring_tun_backlog_is_bounded: io_uring unavailable");
+        }
+        // SAFETY: `tun_rd` and `tun_wr` are open pipe file descriptors.
+        unsafe {
+            libc::close(tun_rd);
+            libc::close(tun_wr);
+        }
+    }
+
+    /// Answers one datagram with more sends than the slot table holds (an ARQ
+    /// repair burst after a loss report), then has one control datagram to
+    /// send from `tick`, in the same pass.
+    struct RepairBurstDispatch {
+        /// Where the burst goes, and where the tick datagram goes (apart, so
+        /// the burst cannot overflow the receive buffer the tick's lands in).
+        sink: SocketAddr,
+        dst: SocketAddr,
+        burst_sent: bool,
+        tick_sent: bool,
+    }
+
+    impl Dispatch for RepairBurstDispatch {
+        fn on_udp(
+            &mut self,
+            _src: SocketAddr,
+            _dg: &[u8],
+            _now_ms: u64,
+            out: &mut Vec<EgressDatagram>,
+        ) -> DispatchOut<'_> {
+            if !self.burst_sent {
+                self.burst_sent = true;
+                for _ in 0..SEND_SLOTS + 50 {
+                    out.push(EgressDatagram {
+                        fate: 0,
+                        dst: self.sink,
+                        bytes: b"repair".to_vec(),
+                        df_clear: false,
+                    });
+                }
+            }
+            DispatchOut::Udp(&[])
+        }
+
+        fn on_tun(&mut self, _inner: &[u8], _now_ms: u64, _out: &mut Vec<EgressDatagram>) {}
+
+        fn tick(&mut self, _now_ms: u64, out: &mut Vec<EgressDatagram>) {
+            if self.burst_sent && !self.tick_sent {
+                self.tick_sent = true;
+                out.push(EgressDatagram {
+                    fate: 0,
+                    dst: self.dst,
+                    bytes: b"probe".to_vec(),
+                    df_clear: false,
+                });
+            }
+        }
+    }
+
+    /// A burst of sends that fills the slot table leaves room for the same
+    /// pass's `tick` datagrams: MTU probes and loss feedback are not dropped
+    /// behind ARQ repairs (#538).
+    #[test]
+    fn uring_tick_datagram_is_sent_after_a_burst_fills_the_slots() {
+        let _guard = URING_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let peer = UdpSocket::bind("127.0.0.1:0").expect("bind peer");
+        let sink = UdpSocket::bind("127.0.0.1:0").expect("bind sink");
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind uring socket");
+        sock.set_nonblocking(true).expect("nonblocking");
+        let (tun_rd, tun_wr) = make_pipe().expect("make tun placeholder pipe");
+        let Ok(mut driver) = UringDriver::new(sock.as_raw_fd(), tun_rd) else {
+            eprintln!("SKIP uring_tick_datagram_is_sent_after_a_burst_fills_the_slots: io_uring unavailable");
+            // SAFETY: `tun_rd` and `tun_wr` are open pipe file descriptors.
+            unsafe {
+                libc::close(tun_rd);
+                libc::close(tun_wr);
+            }
+            return;
+        };
+        let mut dispatch = RepairBurstDispatch {
+            sink: sink.local_addr().expect("sink addr"),
+            dst: peer.local_addr().expect("peer addr"),
+            burst_sent: false,
+            tick_sent: false,
+        };
+        peer.send_to(b"nack", sock.local_addr().expect("uring addr"))
+            .expect("send trigger");
+        for _ in 0..200 {
+            driver.poll_once(&mut dispatch).expect("poll_once succeeds");
+            if dispatch.tick_sent {
+                break;
+            }
+        }
+        assert!(dispatch.tick_sent, "the burst and the tick ran");
+        assert!(
+            !driver.queuing_tick,
+            "the reserve is the tick's only while it sends"
+        );
+        assert!(
+            driver.in_flight_used_count() <= SEND_SLOTS,
+            "slot accounting stays within the table"
+        );
+        assert_eq!(driver.in_flight_used_count(), driver.in_flight_used);
+
+        // The burst took every slot but the reserved ones.
+        assert_eq!(
+            driver.in_flight_used_count(),
+            SEND_SLOTS - TICK_RESERVED_SLOTS + 1,
+            "the burst's sends and the tick's one"
+        );
+        // Queued sends are submitted with the next pass.
+        peer.set_read_timeout(Some(Duration::from_millis(10)))
+            .expect("read timeout");
+        let mut buf = [0_u8; 64];
+        let mut got = None;
+        for _ in 0..100 {
+            driver.poll_once(&mut dispatch).expect("poll_once succeeds");
+            if let Ok(n) = peer.recv(&mut buf) {
+                got = Some(buf[..n].to_vec());
+                break;
+            }
+        }
+        assert_eq!(
+            got.as_deref(),
+            Some(&b"probe"[..]),
+            "the tick datagram was sent"
+        );
+        drop(driver);
+        std::thread::sleep(Duration::from_millis(200));
+        // SAFETY: `tun_rd` and `tun_wr` are open pipe file descriptors.
+        unsafe {
+            libc::close(tun_rd);
+            libc::close(tun_wr);
+        }
+    }
+
+    /// TUN writes wait in the backlog rather than take the slots kept for
+    /// `tick`'s datagrams.
+    #[test]
+    fn uring_tun_writes_leave_the_tick_slots_free() {
+        let _guard = URING_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind uring socket");
+        let sink = UdpSocket::bind("127.0.0.1:0").expect("bind sink");
+        let (tun_rd, tun_wr) = make_pipe().expect("make tun placeholder pipe");
+        if let Ok(mut driver) = UringDriver::new(sock.as_raw_fd(), tun_rd) {
+            let dg = EgressDatagram {
+                fate: 0,
+                dst: sink.local_addr().expect("sink addr"),
+                bytes: b"data".to_vec(),
+                df_clear: false,
+            };
+            for _ in 0..100 {
+                driver.queue_udp_send(&dg).expect("a free slot");
+            }
+            for _ in 0..MAX_TUN_IN_FLIGHT {
+                driver.queue_tun_write(b"x").expect("held, not dropped");
+            }
+            assert_eq!(
+                driver.in_flight_used_count(),
+                SEND_SLOTS - TICK_RESERVED_SLOTS
+            );
+            assert_eq!(driver.tun_in_flight, SEND_SLOTS - TICK_RESERVED_SLOTS - 100);
+            assert!(driver.queue_udp_send(&dg).is_err(), "only tick sends left");
+            drop(driver);
+            std::thread::sleep(Duration::from_millis(200));
+        } else {
+            eprintln!("SKIP uring_tun_writes_leave_the_tick_slots_free: io_uring unavailable");
         }
         // SAFETY: `tun_rd` and `tun_wr` are open pipe file descriptors.
         unsafe {

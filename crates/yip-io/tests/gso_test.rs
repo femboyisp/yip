@@ -124,6 +124,7 @@ fn test_batch_udp_socket_send_gso_datagrams_roundtrip_and_fate_safety() {
             fate: f,
             dst: addr2,
             bytes: format!("egress-dg-idx-{i:03}-fate-{f}").into_bytes(),
+            df_clear: false,
         })
         .collect();
 
