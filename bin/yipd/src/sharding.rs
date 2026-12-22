@@ -430,6 +430,11 @@ fn xsk_arm_change(spin: bool, armed: bool, xsk_fds: &[RawFd]) -> Option<bool> {
     }
 }
 
+/// True the first time it sees `flag` clear, and sets it: a warn-once latch.
+fn first_time(flag: &mut bool) -> bool {
+    !std::mem::replace(flag, true)
+}
+
 /// Add (`arm`) or remove every fd in `fds` with `op`, all of them even if
 /// some fail; returns the first error.
 fn rearm_xsk(
@@ -1620,12 +1625,11 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                 poller.disarm(fd)
                             }
                         }) {
-                            if !rearm_warned {
+                            if first_time(&mut rearm_warned) {
                                 eprintln!(
                                     "yipd: warning: driver=xdp: shard {shard_id}: epoll \
                                      re-arm of the AF_XDP sockets failed: {e}; continuing"
                                 );
-                                rearm_warned = true;
                             }
                         }
                         xsk_armed = arm;
@@ -3803,6 +3807,15 @@ mod tests {
                 }
             })
         }
+    }
+
+    #[test]
+    fn first_time_is_true_once() {
+        let mut warned = false;
+        assert!(first_time(&mut warned));
+        assert!(warned);
+        assert!(!first_time(&mut warned));
+        assert!(!first_time(&mut warned));
     }
 
     #[test]

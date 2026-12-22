@@ -795,6 +795,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "makes syscalls")]
     fn a_stopped_thread_leaves_a_pass_unfinished() {
         let (mut w, _rx) = worker(any4());
         let (a, b) = (ip("192.0.2.1"), ip("192.0.2.2"));

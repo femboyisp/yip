@@ -190,6 +190,16 @@ fn kick_retryable(e: &io::Error) -> bool {
     )
 }
 
+/// Whether a stall ending at `until` still holds at `now`; it ends at `until`.
+fn stalled_at(until: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    until.is_some_and(|t| now < t)
+}
+
+/// Which shards own at least one queue, in shard order.
+fn shards_with_queues<T>(per_shard: &[Vec<T>]) -> Vec<bool> {
+    per_shard.iter().map(|q| !q.is_empty()).collect()
+}
+
 /// Marks a TX chunk that carries the continuation of a frame: its
 /// completion is not a datagram of its own.
 const TX_CONT: u32 = u32::MAX;
@@ -728,8 +738,7 @@ impl XskQueue {
 
     /// Whether the TX ring is stalled after a hard kick error.
     fn stalled(&self) -> bool {
-        self.stalled_until
-            .is_some_and(|t| std::time::Instant::now() < t)
+        stalled_at(self.stalled_until, std::time::Instant::now())
     }
 
     /// Frames on the TX ring the kernel has not taken yet.
@@ -1468,7 +1477,7 @@ pub fn open_xdp_data_path(
         queue_fds.push((q, xq.fd()));
         per_shard[shard_of(q, shards)].push(xq);
     }
-    let with_queue: Vec<bool> = per_shard.iter().map(|q| !q.is_empty()).collect();
+    let with_queue = shards_with_queues(&per_shard);
     let mut started = NetMonitor::start(ifindex, Listen::new(listen, v6only), &with_queue)?;
     let filter = crate::bpf::XdpRedirectFilter::try_attach_filtered(
         ifname,
@@ -3477,5 +3486,25 @@ mod tests {
             Ok(1)
         );
         assert_eq!((done.packets, r.k[0].comp.len()), (2, 0));
+    }
+
+    #[test]
+    fn a_stall_ends_exactly_at_its_deadline() {
+        let t = std::time::Instant::now();
+        let d = std::time::Duration::from_millis(1);
+        assert!(!stalled_at(None, t));
+        assert!(stalled_at(Some(t + d), t));
+        assert!(
+            !stalled_at(Some(t), t),
+            "the deadline itself is past the stall"
+        );
+        assert!(!stalled_at(Some(t), t + d));
+    }
+
+    #[test]
+    fn only_shards_holding_a_queue_are_marked() {
+        let per_shard: Vec<Vec<u8>> = vec![vec![1], vec![], vec![2, 3]];
+        assert_eq!(shards_with_queues(&per_shard), [true, false, true]);
+        assert!(shards_with_queues::<u8>(&[]).is_empty());
     }
 }
