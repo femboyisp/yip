@@ -598,6 +598,46 @@ fn setup_xdp<D>(
 
 use crate::config::Config;
 
+/// Packets a worker handles between reads of the clock. One wakeup can drain
+/// 256 TUN reads of up to 64 GRO segments each, plus 1024 datagrams: tens of
+/// milliseconds at a few hundred Mbit/s. Read once per wakeup, the clock then
+/// stood still for all of them, so every send was stamped with the wakeup's
+/// millisecond. Round-trip samples read tens of ms high, the duplicate token
+/// bucket refilled at most 10 ms worth per wakeup, and copy and NACK timers
+/// fired a wakeup late. Reading the clock (vDSO) per 64 packets costs a few
+/// nanoseconds per packet.
+const CLOCK_REFRESH_PACKETS: u32 = 64;
+
+/// The worker's millisecond clock: read at each wakeup and again every
+/// [`CLOCK_REFRESH_PACKETS`] packets within one.
+#[derive(Debug)]
+struct BurstClock {
+    start: std::time::Instant,
+    since_read: u32,
+}
+
+impl BurstClock {
+    fn new(start: std::time::Instant) -> Self {
+        Self {
+            start,
+            since_read: 0,
+        }
+    }
+
+    /// Milliseconds since `start` at `at`, starting a new count of packets.
+    fn read(&mut self, at: std::time::Instant) -> u64 {
+        self.since_read = 0;
+        u64::try_from(at.duration_since(self.start).as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Count `n` handled packets. Once [`CLOCK_REFRESH_PACKETS`] have gone by
+    /// since the last read, read the clock from `now` and return it.
+    fn after_packets(&mut self, n: u32, now: impl FnOnce() -> std::time::Instant) -> Option<u64> {
+        self.since_read = self.since_read.saturating_add(n);
+        (self.since_read >= CLOCK_REFRESH_PACKETS).then(|| self.read(now()))
+    }
+}
+
 /// Receive batches a worker handles before its TUN queue gets its turn: as many
 /// datagrams as the poll driver handles.
 const MAX_UDP_BATCHES: usize = yip_io::poll::MAX_UDP_BATCHES_PER_WAKE * yip_io::MAX_DATAGRAM_BATCH
@@ -659,6 +699,13 @@ pub enum ShardMsg {
     /// shards forward datagrams from these addresses to shard 0 and send
     /// relayed egress to them. Sent before any `RelayVia` that names one.
     RelayAddrs(Vec<std::net::SocketAddr>),
+    /// Shard 0 changed a peer's cert routes after the directory moved a
+    /// mesh IPv4's owner: worker shards, which hold no directory, take the
+    /// new set as is (a superseded or expired holder's `/32` withdrawn).
+    CertRoutesV4 {
+        peer_pk: [u8; 32],
+        routes: Vec<(std::net::Ipv4Addr, u8)>,
+    },
 }
 
 /// Established session epoch parameters replicated across worker shards.
@@ -1448,6 +1495,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 let mut split_offs = Vec::new();
                 let start = std::time::Instant::now();
                 let mut cached_now_ms: u64 = 0;
+                let mut clock = BurstClock::new(start);
                 let mut spsc_batch = Vec::with_capacity(128);
                 let mut tun_batch = Vec::new();
                 let mut drained_jitter = Vec::with_capacity(32);
@@ -1492,9 +1540,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     }
 
                     // Refresh cached_now_ms upon reactor wakeup
-                    let wakeup_now = std::time::Instant::now();
-                    cached_now_ms = u64::try_from(wakeup_now.duration_since(start).as_millis())
-                        .unwrap_or(u64::MAX);
+                    cached_now_ms = clock.read(std::time::Instant::now());
 
                     // AF_XDP: return completed TX chunks, kick a TX ring the
                     // kernel has not emptied.
@@ -1536,6 +1582,11 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     let dg = &rx_datagrams[i];
                                     let payload = &rx_buffers[i][..dg.len];
 
+                                    if let Some(ms) =
+                                        clock.after_packets(1, std::time::Instant::now)
+                                    {
+                                        cached_now_ms = ms;
+                                    }
                                     let out = match manager.on_udp_for_shard(
                                         shard_id,
                                         dg.src,
@@ -1597,6 +1648,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     if ready.tun {
                         let dispatch_pkt =
                             |pkt: &[u8],
+                             now_ms: u64,
                              mgr: &mut crate::peer_manager::PeerManager,
                              tx_chans: &[Option<
                                 yip_io::spsc::SpscProducer<OutboundPacket, 8192>,
@@ -1606,7 +1658,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                              xdp: &mut Option<XdpPath>| {
                                 if !mgr.is_tun_target_established(pkt) {
                                     if shard_id == 0 {
-                                        let egress = mgr.on_tun(pkt, cached_now_ms);
+                                        let egress = mgr.on_tun(pkt, now_ms);
                                         egress_buf.clear();
                                         egress_buf.extend_from_slice(egress);
                                         let send_fd = if let Some(first_dg) = egress_buf.first() {
@@ -1639,7 +1691,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     return;
                                 }
 
-                                mgr.on_tun_into(pkt, cached_now_ms, egress_buf);
+                                mgr.on_tun_into(pkt, now_ms, egress_buf);
                                 if egress_buf.len() >= yip_io::batch::BATCH_SIZE {
                                     let send_fd = if let Some(first_dg) = egress_buf.first() {
                                         select_egress_socket(
@@ -1673,9 +1725,16 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             for &(s, l) in &split_offs {
                                                 packets_this_iter =
                                                     packets_this_iter.wrapping_add(1);
+                                                if let Some(ms) =
+                                                    clock.after_packets(1, std::time::Instant::now)
+                                                {
+                                                    cached_now_ms = ms;
+                                                }
+                                                let now_ms = cached_now_ms;
                                                 ack_compressor.push(&split_out[s..s + l], |p| {
                                                     dispatch_pkt(
                                                         p,
+                                                        now_ms,
                                                         &mut manager,
                                                         &tx_channels,
                                                         &mut egress_batch,
@@ -1686,9 +1745,16 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             }
                                         } else {
                                             packets_this_iter = packets_this_iter.wrapping_add(1);
+                                            if let Some(ms) =
+                                                clock.after_packets(1, std::time::Instant::now)
+                                            {
+                                                cached_now_ms = ms;
+                                            }
+                                            let now_ms = cached_now_ms;
                                             ack_compressor.push(&tun_buf[vnet_len..n], |p| {
                                                 dispatch_pkt(
                                                     p,
+                                                    now_ms,
                                                     &mut manager,
                                                     &tx_channels,
                                                     &mut egress_batch,
@@ -1708,9 +1774,11 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                             }
                         }
 
+                        let now_ms = cached_now_ms;
                         ack_compressor.flush(|p| {
                             dispatch_pkt(
                                 p,
+                                now_ms,
                                 &mut manager,
                                 &tx_channels,
                                 &mut egress_batch,
@@ -1921,6 +1989,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     }
                                     ShardMsg::RelayAddrs(addrs) => {
                                         manager.set_rdv_server_addrs(addrs.clone());
+                                    }
+                                    ShardMsg::CertRoutesV4 { peer_pk, routes } => {
+                                        manager.set_shard_cert_routes(*peer_pk, routes.clone());
                                     }
                                 }
                             }
@@ -2506,6 +2577,87 @@ mod tests {
 
         // Next check right after should not tick
         assert!(!timer.should_tick(t_traffic_next, 1));
+    }
+
+    /// A burst of `packets` handled while a fake clock advances 1 ms every
+    /// `per_ms` packets; returns each packet's stamp and the clock reads made.
+    fn stamp_burst(packets: u32, per_ms: u32) -> (Vec<u64>, Vec<u64>, u32) {
+        let start = std::time::Instant::now();
+        let mut clock = BurstClock::new(start);
+        let mut now_ms = clock.read(start);
+        let (mut stamps, mut truth, mut reads) = (Vec::new(), Vec::new(), 0);
+        for i in 0..packets {
+            let at = start + std::time::Duration::from_millis(u64::from(i / per_ms));
+            if let Some(ms) = clock.after_packets(1, || {
+                reads += 1;
+                at
+            }) {
+                now_ms = ms;
+            }
+            stamps.push(now_ms);
+            truth.push(u64::from(i / per_ms));
+        }
+        (stamps, truth, reads)
+    }
+
+    #[test]
+    fn burst_clock_advances_within_one_long_burst() {
+        // 10,000 packets at 20 per ms: 500 ms inside one wakeup.
+        let (stamps, truth, reads) = stamp_burst(10_000, 20);
+        let lag = stamps.iter().zip(&truth).map(|(s, t)| t - s).max().unwrap();
+        // 64 packets at 20/ms is 3.2 ms: never more than 4 ms behind.
+        assert!(lag <= 4, "clock lags {lag} ms");
+        // The last read was at packet 9,983 (the 156th multiple of 64, less one).
+        assert_eq!(*stamps.last().unwrap(), 9_983 / 20);
+        assert_eq!(
+            reads,
+            10_000 / CLOCK_REFRESH_PACKETS,
+            "one read per 64 packets"
+        );
+    }
+
+    #[test]
+    fn burst_clock_reads_only_after_enough_packets() {
+        let start = std::time::Instant::now();
+        let mut clock = BurstClock::new(start);
+        let later = start + std::time::Duration::from_millis(7);
+        for _ in 1..CLOCK_REFRESH_PACKETS {
+            assert_eq!(clock.after_packets(1, || panic!("read too early")), None);
+        }
+        assert_eq!(clock.after_packets(1, || later), Some(7));
+        // The count starts over after a read, and after a wakeup's read.
+        assert_eq!(clock.after_packets(1, || panic!("read too early")), None);
+        assert_eq!(clock.read(later), 7);
+        assert_eq!(
+            clock.after_packets(CLOCK_REFRESH_PACKETS - 1, || panic!("read too early")),
+            None
+        );
+        assert_eq!(clock.after_packets(1, || later), Some(7));
+    }
+
+    #[test]
+    fn burst_clock_keeps_round_trip_samples_true() {
+        // A sender's 300 ms burst inside one wakeup on a 62 ms path. Each
+        // packet's feedback arrives 62 ms after it truly left; the sample is
+        // taken against its stamp.
+        let (stamps, truth, _) = stamp_burst(6_000, 20);
+        let mut rtt = yip_transport::RttEstimator::new();
+        let mut fed = 0;
+        for (counter, (&stamp, &sent)) in (1u64..).zip(stamps.iter().zip(&truth)) {
+            rtt.on_send(counter, stamp);
+            // Feedback for every 100th packet.
+            if counter % 100 == 0 {
+                rtt.on_feedback(counter, sent + 62);
+                fed += 1;
+            }
+        }
+        assert!(fed > 50);
+        let srtt = rtt.srtt_ms().unwrap();
+        assert!(
+            (62..=66).contains(&srtt),
+            "srtt {srtt} ms on a 62 ms path; a clock frozen for the burst reads up to 362"
+        );
+        assert!(rtt.has_headroom(), "no queueing seen");
     }
 
     #[test]
