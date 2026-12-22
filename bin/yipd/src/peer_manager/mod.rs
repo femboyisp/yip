@@ -4497,7 +4497,10 @@ impl PeerManager {
         let _ = engine.on_normal_sent(now);
         let actions = engine.on_tunnel_sent(now);
         let peer_ep = self.peers[idx].endpoint;
-        let df_clear = self.peers[idx].state.egress_df_clear();
+        let pads = actions
+            .iter()
+            .any(|a| matches!(a, yip_obf::DaitaAction::SendPadding { .. }));
+        let df_clear = pads && self.peers[idx].state.egress_df_clear();
 
         for act in actions {
             match act {
@@ -4508,7 +4511,7 @@ impl PeerManager {
                             out.push(EgressDatagram {
                                 dst,
                                 bytes: junk,
-                                fate: 0,
+                                fate: yip_io::poll::PADDING_FATE,
                                 df_clear,
                             });
                         } else {
@@ -4522,7 +4525,7 @@ impl PeerManager {
                                     let dg = EgressDatagram {
                                         dst,
                                         bytes: masked,
-                                        fate: 0,
+                                        fate: yip_io::poll::PADDING_FATE,
                                         df_clear,
                                     };
                                     self.queue_scheduled_egress(dg, deliver_after_ms, out);
@@ -5319,12 +5322,12 @@ impl PeerManager {
                     continue;
                 };
                 let current_iv = self.peers[i].next_cover_interval_ms.unwrap_or(base_iv);
-                let df_clear = self.peers[i].state.egress_df_clear();
                 if now_ms.saturating_sub(self.peers[i].last_activity_ms) < current_iv
                     || now_ms.saturating_sub(self.peers[i].last_cover_ms) < current_iv
                 {
                     continue;
                 }
+                let df_clear = self.peers[i].state.egress_df_clear();
                 let burst_count = if self.traffic_defense.cover_burst_max <= 1 {
                     1
                 } else {
@@ -5339,7 +5342,7 @@ impl PeerManager {
                     if valid_count == 0 {
                         let bytes = self.build_junk();
                         self.tick_egress.push(EgressDatagram {
-                            fate: 0,
+                            fate: yip_io::poll::PADDING_FATE,
                             dst: endpoint,
                             bytes,
                             df_clear,
@@ -5376,15 +5379,18 @@ impl PeerManager {
             let Some(mut engine) = self.peers[i].daita_engine.take() else {
                 continue;
             };
-            let df_clear = self.peers[i].state.egress_df_clear();
             let actions = engine.on_timer(now_instant);
+            let pads = actions
+                .iter()
+                .any(|a| matches!(a, yip_obf::DaitaAction::SendPadding { .. }));
+            let df_clear = pads && self.peers[i].state.egress_df_clear();
             for act in actions {
                 match act {
                     yip_obf::DaitaAction::SendPadding { timeout } => {
                         let junk = self.build_junk();
                         if timeout.is_zero() {
                             self.tick_egress.push(EgressDatagram {
-                                fate: 0,
+                                fate: yip_io::poll::PADDING_FATE,
                                 dst: endpoint,
                                 bytes: junk,
                                 df_clear,
@@ -5400,7 +5406,7 @@ impl PeerManager {
                                     let dg = EgressDatagram {
                                         dst: endpoint,
                                         bytes: masked,
-                                        fate: 0,
+                                        fate: yip_io::poll::PADDING_FATE,
                                         df_clear,
                                     };
                                     Self::queue_scheduled(

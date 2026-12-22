@@ -70,10 +70,10 @@ const TICK_RESERVED_SLOTS: usize = 32;
 /// to a full buffer.
 const MAX_DF_CLEAR_BACKLOG: usize = 1024;
 /// Of those, how many data may take (a nonzero `fate`: FEC symbols and
-/// repairs). The rest stay for control (`fate` 0: handshakes, rekeys,
-/// gossip, rendezvous, a session's control), so one bulk DF-clear peer
-/// cannot crowd them out. A data symbol of object 0 counts as control, which
-/// costs nothing.
+/// repairs, and padding, [`crate::poll::PADDING_FATE`]). The rest stay for
+/// control (`fate` 0: handshakes, rekeys, gossip, rendezvous, a session's
+/// control), so one bulk DF-clear peer cannot crowd them out. A data symbol
+/// of object 0 counts as control, which costs nothing.
 const MAX_DF_CLEAR_BACKLOG_DATA: usize = 768;
 /// How long a DF-clear datagram waits for the ring's UDP sends to finish
 /// before it goes anyway: one tick timeout, checked before and after each

@@ -3149,9 +3149,13 @@ fn padding_to_a_df_clear_peer_goes_df_clear() {
     );
     // Released: DF set again.
     pm.peers[0].last_cover_ms = 0;
-    if let Some(out) = pm.tick(COVER_TEST_NOW_MS + 2) {
-        assert!(out.iter().all(|d| !d.df_clear));
-    }
+    pm.peers[0].last_activity_ms = 0;
+    pm.peers[0].next_cover_interval_ms = None;
+    let out = pm
+        .tick(COVER_TEST_NOW_MS + 2)
+        .expect("cover again once idle");
+    assert!(!out.is_empty());
+    assert!(out.iter().all(|d| !d.df_clear));
 }
 
 #[test]

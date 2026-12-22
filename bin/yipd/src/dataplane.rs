@@ -1311,6 +1311,9 @@ impl DataPlane {
         if old.df_clear && old.peer_addr == self.peer_addr {
             self.set_df_clear(true);
             self.df_raise = std::mem::take(&mut old.df_raise);
+            // Probe ids go on from the old epoch's, so a resent probe does
+            // not reuse the id of the one still out.
+            self.bh.next_id = old.bh.next_id;
             if self.df_raise.probe.take().is_some() {
                 self.df_raise.tries = self.df_raise.tries.saturating_sub(1);
             }
@@ -3330,7 +3333,15 @@ impl DataPlane {
             self.df_raise.ids = [None; DF_CLEAR_RAISE_TRIES as usize];
             self.df_raise.in_cycle = true;
         }
-        self.df_raise.ids[usize::from(self.df_raise.tries) % self.df_raise.ids.len()] = Some(id);
+        // The first free slot: a rekey takes back the try it resent, so
+        // `tries` would point at the slot of the probe still out.
+        let slot = self
+            .df_raise
+            .ids
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(usize::from(self.df_raise.tries) % self.df_raise.ids.len());
+        self.df_raise.ids[slot] = Some(id);
         self.df_raise.tries += 1;
         self.df_raise.probe = Some((id, now_ms));
         let floor = yip_transport::plpmtu::PLPMTU_LADDER[0];
@@ -7411,8 +7422,12 @@ mod tests {
             newer.df_clear_raise(due + 1).is_some(),
             "sent again at once"
         );
-        // The first probe's id still counts: its ack may yet come.
+        // The first probe's id still counts: its ack may yet come; the
+        // resent one has an id of its own.
+        let second = newer.df_raise.probe.map(|(id, _)| id);
+        assert_ne!(first, second, "a new id");
         assert!(newer.df_raise.ids.contains(&first));
+        assert!(newer.df_raise.ids.contains(&second));
         assert!(
             new.df_raise.ids.iter().all(Option::is_none),
             "moved, not copied"
