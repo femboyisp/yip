@@ -225,8 +225,8 @@ fn issue_token_signs_its_issue_time() {
         .lines()
         .find_map(|l| l.strip_prefix("token="))
         .expect("issue-token printed token=<hex>");
-    let token: yip_ca::policy::BootstrapToken =
-        postcard::from_bytes(&hex_decode(hex.trim())).expect("token decodes");
+    let token =
+        yip_ca::policy::BootstrapToken::decode(&hex_decode(hex.trim())).expect("token decodes");
     assert!((before..=after).contains(&token.issued_at_unix));
     let printed = out
         .lines()
@@ -264,6 +264,38 @@ fn enroll_with_an_undecodable_token_says_to_reissue_it() {
     ]);
     assert!(err.contains("bad --token"), "{err}");
     assert!(err.contains("re-issue it"), "{err}");
+}
+
+/// `show-cert` prints the lease time `sign-cert --leased-at` needs.
+#[test]
+fn show_cert_prints_what_sign_cert_leased() {
+    let key = genkey();
+    let out = run(&[
+        "sign-cert",
+        "--member",
+        &"11".repeat(32),
+        "--member-sign",
+        &"22".repeat(32),
+        "--network",
+        &"33".repeat(16),
+        "--days",
+        "30",
+        "--node-ipv4",
+        "10.0.0.5/24",
+        "--leased-at",
+        "1700000000",
+        "--ca-private",
+        &key.ca_private,
+    ]);
+    let dir = std::env::temp_dir().join(format!("yip-ca-show-cert-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("node.cert");
+    std::fs::write(&path, out.trim()).unwrap();
+    let shown = run(&["show-cert", "--cert", path.to_str().unwrap()]);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+    assert!(shown.contains("v4_leased_at=1700000000\n"), "{shown}");
+    assert!(shown.contains("node_ipv4=10.0.0.5/24\n"), "{shown}");
 }
 
 #[test]
@@ -426,7 +458,7 @@ fn no_subcommand_prints_usage_with_the_roots_file_format() {
     assert!(!output.status.success());
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(
-        err.contains("usage: yip-ca <genkey|sign-cert|sign-roots"),
+        err.contains("usage: yip-ca <genkey|sign-cert|show-cert|sign-roots"),
         "{err}"
     );
     assert!(

@@ -330,6 +330,11 @@ impl PeerManager {
             updates.push((peer.pubkey, routes));
         }
         for (pk, routes) in updates {
+            // An owner whose routes already hold its `/32` is re-pushed on
+            // every generation bump; leave its table (and the workers') be.
+            if routes == self.route_table_v4.cert_routes_for(&pk) {
+                continue;
+            }
             // Worker shards hold no directory: they take shard 0's result.
             if self.num_shards > 1 && self.shard_id == 0 {
                 self.shard_msgs.push(ShardMsg::CertRoutesV4 {

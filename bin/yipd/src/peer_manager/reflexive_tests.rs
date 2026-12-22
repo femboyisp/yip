@@ -1654,3 +1654,161 @@ fn a_reload_that_configures_a_discovered_peer_pins_its_endpoint() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The controller's listing of `n`: its real cert, and an endpoint of the
+/// controller's own.
+fn ctrl_listing(n: &Node) -> yip_proto::ctrl::CtrlPeer {
+    let mut cert = Vec::new();
+    own_record(n).cert.encode(&mut cert);
+    yip_proto::ctrl::CtrlPeer {
+        node_id: crate::config::hex_encode(&n.kp.public[..8]),
+        name: Some("from-ctrl".into()),
+        public_key: crate::config::hex_encode(&n.kp.public),
+        sign_pubkey: crate::config::hex_encode(&[0; 32]),
+        pq_public_key: None,
+        cert_hex: Some(crate::config::hex_encode(&cert)),
+        endpoint: Some("192.0.2.10:443".into()),
+        ipv4: None,
+        ipv6: format!("{}/128", node_addr(&n.kp.public)),
+        routes_v4: Vec::new(),
+        routes_v6: Vec::new(),
+        online: true,
+    }
+}
+
+fn ctrl_delta(
+    full: bool,
+    upsert: Vec<yip_proto::ctrl::CtrlPeer>,
+    remove: Vec<String>,
+) -> yip_proto::ctrl::NetmapDelta {
+    yip_proto::ctrl::NetmapDelta {
+        rev: 1,
+        full_snapshot: full,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers: upsert,
+        remove_peers: remove,
+        keepalive: false,
+        relays: None,
+    }
+}
+
+/// `a`'s view of peer `b`: (endpoint, established).
+fn peer_view(a: &Node, b: &Node) -> Option<(Option<SocketAddr>, bool)> {
+    let i = a.pm.index_of_pubkey(&b.kp.public)?;
+    let p = &a.pm.peers[i];
+    Some((
+        p.endpoint,
+        matches!(p.state, PeerSessionState::Established(_)),
+    ))
+}
+
+/// The controller lists `b`, then removes it, then sends a snapshot without
+/// it. Returns what `a` saw of `b` after the listing and at the end.
+fn listed_then_dropped(a: &mut Node, b: &Node) -> [Option<(Option<SocketAddr>, bool)>; 2] {
+    let _ =
+        a.pm.apply_netmap_delta(&ctrl_delta(false, vec![ctrl_listing(b)], vec![]));
+    let listed = peer_view(a, b);
+    let hex = crate::config::hex_encode(&b.kp.public);
+    let _ =
+        a.pm.apply_netmap_delta(&ctrl_delta(false, vec![], vec![hex]));
+    let _ = a.pm.apply_netmap_delta(&ctrl_delta(true, vec![], vec![]));
+    [listed, peer_view(a, b)]
+}
+
+/// A root of the signed root set is never the controller's: listing it
+/// changes nothing, and dropping it does not end its session.
+#[test]
+fn the_controller_neither_takes_over_nor_removes_a_root() {
+    let (mut a, mut r1, _r2) = mesh();
+    assert!(dial(&mut a, &mut r1, "192.0.2.50:443", 0));
+    let before = peer_view(&a, &r1);
+    assert_eq!(before, Some((Some(r1.ep), true)));
+    let [listed, after] = listed_then_dropped(&mut a, &r1);
+    assert!(!a.pm.is_ctrl_peer(&r1.kp.public));
+    assert_eq!(listed, before, "not taken over");
+    assert_eq!(after, before, "kept, with its session and address");
+}
+
+/// A peer added through the control socket without an endpoint is the
+/// operator's: the controller neither takes it over nor removes it.
+#[test]
+fn the_controller_leaves_an_endpointless_operator_peer_alone() {
+    let mut a = node(
+        46,
+        "203.0.113.46:443",
+        vec!["203.0.113.46:443".parse().unwrap()],
+        &[],
+    );
+    let mut b = node(
+        47,
+        "203.0.113.47:443",
+        vec!["203.0.113.47:443".parse().unwrap()],
+        &[],
+    );
+    let resp = crate::control::dispatch_cmd(
+        &mut a.pm,
+        yip_proto::control::ControlCmd::AddPeer {
+            public_key: crate::config::hex_encode(&b.kp.public),
+            endpoint: None,
+            transport: None,
+            alias: Some("mine".into()),
+            pq_public_key: None,
+        },
+        "yip0",
+        std::time::Instant::now(),
+    );
+    assert!(format!("{resp:?}").contains("peer added"), "{resp:?}");
+    assert!(dial(&mut a, &mut b, "203.0.113.46:443", 0));
+    let before = peer_view(&a, &b);
+    let [listed, after] = listed_then_dropped(&mut a, &b);
+    assert!(!a.pm.is_ctrl_peer(&b.kp.public));
+    assert_eq!(listed, before, "not taken over");
+    assert_eq!(after, before, "kept, with its session and address");
+    let i = a.pm.index_of_pubkey(&b.kp.public).unwrap();
+    assert_eq!(a.pm.peers[i].alias.as_deref(), Some("mine"));
+
+    // Removed by the operator, it is no longer theirs: a mesh member the
+    // controller may then take over.
+    a.pm.remove_peer(&b.kp.public).unwrap();
+    assert!(!a.pm.operator_peers.contains(&b.kp.public));
+}
+
+/// A peer only discovered through the mesh is taken over (the controller's
+/// endpoint, with the session moving to it), and when the controller drops
+/// it the peer and its session stay: only the controller's state goes.
+#[test]
+fn a_peer_the_controller_took_over_keeps_its_session_when_dropped() {
+    let mut a = node(
+        48,
+        "203.0.113.48:443",
+        vec!["203.0.113.48:443".parse().unwrap()],
+        &[],
+    );
+    let mut d = node(
+        49,
+        "203.0.113.49:443",
+        vec!["203.0.113.49:443".parse().unwrap()],
+        &[],
+    );
+    a.pm.admit_member(d.kp.public, vec![d.ep], 0);
+    assert!(dial(&mut a, &mut d, "203.0.113.48:443", 0));
+    let ctrl_ep: SocketAddr = "192.0.2.10:443".parse().unwrap();
+    let [listed, after] = listed_then_dropped(&mut a, &d);
+    assert_eq!(listed, Some((Some(ctrl_ep), true)), "taken over");
+    let i = a.pm.index_of_pubkey(&d.kp.public).unwrap();
+    let PeerSessionState::Established(ref mut epochs) = a.pm.peers[i].state else {
+        panic!("d's session ended");
+    };
+    let dg = epochs
+        .current_mut()
+        .on_tun_packet(&[0x60, 0, 0, 0, 0, 0, 0, 64], 1)
+        .to_vec();
+    assert_eq!(dg[0].dst, ctrl_ep, "the session sends to it");
+    assert_eq!(after, listed, "kept, with its session");
+    assert!(!a.pm.is_ctrl_peer(&d.kp.public));
+    assert!(
+        !a.pm.peers[i].configured_endpoint,
+        "discovery moves it again"
+    );
+}

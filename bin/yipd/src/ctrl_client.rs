@@ -247,14 +247,10 @@ pub fn enroll_with_controller(
         let ca_addr: std::net::SocketAddr = ca_addr_str
             .parse()
             .map_err(|e| format!("invalid ca_addr '{ca_addr_str}': {e}"))?;
-        let bs_bytes = decode_hex(bs_hex)?;
-        let bs_token: yip_ca::policy::BootstrapToken =
-            serde_json::from_slice(&bs_bytes).map_err(|e| {
-                format!(
-                    "decode bootstrap token: {e} (a token from an older yip-ca? re-issue it \
-                     with the current `yip-ca issue-token`)"
-                )
-            })?;
+        // `yip-ca issue-token`'s output: postcard, hex (`token=` optional).
+        let bs_bytes = decode_hex(bs_hex.trim().trim_start_matches("token="))?;
+        let bs_token = yip_ca::policy::BootstrapToken::decode(&bs_bytes)
+            .map_err(|e| format!("decode bootstrap token: {e}"))?;
         let tags = token_cert_tags(&bs_token, p.pq_public_key);
         let net_id = bs_token.network_id;
         let rt = tokio::runtime::Builder::new_current_thread()

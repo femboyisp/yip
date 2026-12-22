@@ -142,6 +142,24 @@ impl BootstrapToken {
         out
     }
 
+    /// The token's wire form, as `yip-ca issue-token` prints it (hex, after
+    /// `token=`) and as `yip-ca enroll --token` and a controller ticket's
+    /// `--bootstrap-token` carry it: postcard.
+    pub fn encode(&self) -> Vec<u8> {
+        postcard::to_allocvec(self).expect("a bootstrap token always encodes")
+    }
+
+    /// Reads [`encode`](Self::encode)'s output. The error says to re-issue
+    /// the token: one from an older `yip-ca` has another format.
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        postcard::from_bytes(bytes).map_err(|e| {
+            format!(
+                "not a bootstrap token ({e}); a token from an older yip-ca has another \
+                 format: re-issue it with the current `yip-ca issue-token`"
+            )
+        })
+    }
+
     /// Signs the token with the administrator key.
     pub fn sign(&mut self, admin_key: &ed25519_dalek::SigningKey) {
         use ed25519_dalek::Signer;
@@ -221,7 +239,16 @@ pub fn authorize(
     if tbs.version != CERT_VERSION {
         return Err(format!("unsupported certificate version {}", tbs.version));
     }
-    check_window(policy, tbs, now)?;
+    check_window(policy, tbs, now).map_err(|e| match req.credential {
+        // The client starts a token's cert no earlier than the token's issue
+        // time, so an issuing machine with a fast clock lands here.
+        EnrollmentCredential::BootstrapToken(token) if token.issued_at_unix > now => format!(
+            "{e}: the bootstrap token was issued {} s ahead of the CA's clock; check the \
+             clock of the machine that ran `yip-ca issue-token` and re-issue the token",
+            token.issued_at_unix - now
+        ),
+        _ => e,
+    })?;
     verify_enrollment_pop(
         req.pop_signature,
         &tbs.member_sign_pubkey,
@@ -762,6 +789,50 @@ mod tests {
         token.sign(&f.admin);
         let cred = EnrollmentCredential::BootstrapToken(token);
         check(&f, &f.policy(), &f.tbs(vec![]), &cred).unwrap();
+    }
+
+    /// The admin's clock runs ahead: the client starts the cert at the
+    /// token's issue time, past the CA's window, and the error says why.
+    #[test]
+    fn a_token_from_a_fast_clock_says_to_check_it() {
+        let f = fixture();
+        let mut token = f.token(None);
+        token.issued_at_unix = NOW + 1_000;
+        token.sign(&f.admin);
+        let cred = EnrollmentCredential::BootstrapToken(token);
+        let mut tbs = f.tbs(vec![]);
+        tbs.not_before = NOW + 1_000;
+        tbs.not_after = NOW + 2_000;
+        refused(
+            check(&f, &f.policy(), &tbs, &cred),
+            "issued 1000 s ahead of the CA's clock",
+        );
+        // Issued at the CA's own second: not ahead, so no clock hint.
+        let mut now_token = f.token(None);
+        now_token.issued_at_unix = NOW;
+        now_token.sign(&f.admin);
+        let err = check(
+            &f,
+            &f.policy(),
+            &tbs,
+            &EnrollmentCredential::BootstrapToken(now_token),
+        )
+        .unwrap_err();
+        assert!(err.contains("start now") && !err.contains("ahead"), "{err}");
+        // A window miss with a token from the past gets no clock hint.
+        let cred = EnrollmentCredential::BootstrapToken(f.token(None));
+        let err = check(&f, &f.policy(), &tbs, &cred).unwrap_err();
+        assert!(err.contains("start now") && !err.contains("ahead"), "{err}");
+        let err = check(&f, &f.policy(), &f.tbs(vec![]), &cred);
+        err.unwrap();
+    }
+
+    #[test]
+    fn a_token_round_trips_and_junk_says_to_reissue() {
+        let token = fixture().token(Some(([10, 0, 0, 5], 24)));
+        assert_eq!(BootstrapToken::decode(&token.encode()), Ok(token));
+        let err = BootstrapToken::decode(&[0; 5]).unwrap_err();
+        assert!(err.contains("re-issue it"), "{err}");
     }
 
     #[test]

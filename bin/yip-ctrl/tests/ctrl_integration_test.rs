@@ -650,7 +650,9 @@ async fn yip_ca_handoff_verifies_cert_without_ctrl_holding_ca_key() {
         admin_signature: [0u8; 64],
     };
     bs_token.admin_signature = admin_sk.sign(&bs_token.signing_bytes()).to_bytes();
-    let bs_hex = hex_encode(serde_json::to_string(&bs_token).unwrap().as_bytes());
+    // As `yip-ca issue-token` prints it (`token=<hex>`), pasted whole into
+    // the ticket.
+    let bs_hex = format!("token={}", hex_encode(&bs_token.encode()));
 
     let (st, body) = http_json(
         ctrl_addr,

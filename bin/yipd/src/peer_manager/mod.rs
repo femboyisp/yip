@@ -761,6 +761,14 @@ pub struct PeerManager {
     ctrl_routes_v6: HashMap<[u8; 32], Vec<(Ipv6Addr, u8)>>,
     /// Peers the controller added; only these does it update or remove.
     ctrl_peers: HashSet<[u8; 32]>,
+    /// The part of `ctrl_peers` the controller took over from mesh
+    /// discovery (not added by it): when the controller drops one, only its
+    /// controller state goes, and the peer and its session stay.
+    ctrl_adopted: HashSet<[u8; 32]>,
+    /// Peers the operator added through the control socket (`yipctl
+    /// add-peer`): configured locally even without an endpoint, so the
+    /// controller never takes them over.
+    operator_peers: HashSet<[u8; 32]>,
     /// Static per-peer allowed IPs from config, kept apart from the controller's.
     static_allowed_v4: HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>>,
     static_allowed_v6: HashMap<[u8; 32], Vec<(Ipv6Addr, u8)>>,
@@ -1062,6 +1070,8 @@ impl PeerManager {
             ctrl_routes_v4: HashMap::new(),
             ctrl_routes_v6: HashMap::new(),
             ctrl_peers: HashSet::new(),
+            ctrl_adopted: HashSet::new(),
+            operator_peers: HashSet::new(),
             static_allowed_v4: HashMap::new(),
             static_allowed_v6: HashMap::new(),
             ctrl_allow_exit: false,
@@ -2790,7 +2800,7 @@ impl PeerManager {
                 Some(idx) if self.ctrl_peers.contains(&pk) => {
                     if let Some(ep) = endpoint {
                         if self.peers[idx].endpoint != Some(ep) {
-                            self.set_endpoint(idx, Some(ep));
+                            self.point_at_configured_endpoint(idx, ep);
                         }
                     }
                     if let Some(ref alias) = peer.name {
@@ -2804,12 +2814,13 @@ impl PeerManager {
                 // controller's entry takes it over.
                 Some(idx) if !self.configured_locally(&pk) => {
                     self.ctrl_peers.insert(pk);
+                    self.ctrl_adopted.insert(pk);
                     if let Some(ep) = endpoint {
                         self.peers[idx].configured_endpoint = true;
                         self.dial_candidates.remove(&pk);
                         self.dir_endpoints.remove(&pk);
                         if self.peers[idx].endpoint != Some(ep) {
-                            self.set_endpoint(idx, Some(ep));
+                            self.point_at_configured_endpoint(idx, ep);
                         }
                     }
                     if let Some(ref alias) = peer.name {
@@ -2866,11 +2877,40 @@ impl PeerManager {
             .update_shard_peer_stats(self.shard_id, self.list_peers());
     }
 
+    /// The controller dropped `pk`. A peer it added goes; one it took over
+    /// from mesh discovery stays, with its session, and only loses what the
+    /// controller gave it (routes, a pinned endpoint): discovery moves it
+    /// again.
     fn forget_ctrl_peer(&mut self, pk: &[u8; 32]) {
         self.ctrl_routes_v4.remove(pk);
         self.ctrl_routes_v6.remove(pk);
         self.ctrl_peers.remove(pk);
+        if self.ctrl_adopted.remove(pk) {
+            if let Some(idx) = self.index_of_pubkey(pk) {
+                self.peers[idx].configured_endpoint = false;
+            }
+            return;
+        }
         let _ = self.remove_peer(pk);
+    }
+
+    /// Point peer `idx` at `ep`, a new configured address: its path and, if
+    /// it has a session, the session's send address follow (a peer without
+    /// one starts probing it afresh).
+    fn point_at_configured_endpoint(&mut self, idx: usize, ep: SocketAddr) {
+        self.set_endpoint(idx, Some(ep));
+        self.peers[idx].path.on_direct_addr(ep);
+        if let PeerSessionState::Established(ref mut epochs) = self.peers[idx].state {
+            epochs.set_peer_addr(ep);
+        } else {
+            self.peers[idx].path.reset(0);
+        }
+    }
+
+    /// Mark `pk` as added by the operator through the control socket
+    /// (`yipctl add-peer`): the controller never takes it over.
+    pub fn mark_operator_peer(&mut self, pk: [u8; 32]) {
+        self.operator_peers.insert(pk);
     }
 
     /// Hands the kernel routes for controller peers (plus static ones, so they
@@ -3019,13 +3059,16 @@ impl PeerManager {
     }
 
     /// Whether `pk` is a peer configured on this node (the config file,
-    /// `yipctl add-peer`), not by the controller nor only discovered through
+    /// `yipctl add-peer`, with or without an endpoint) or a root of the
+    /// signed root set, not by the controller nor only discovered through
     /// the mesh: the controller's network map leaves it alone.
     fn configured_locally(&self, pk: &[u8; 32]) -> bool {
         !self.ctrl_peers.contains(pk)
-            && self
-                .index_of_pubkey(pk)
-                .is_some_and(|i| self.peers[i].is_static || self.peers[i].configured_endpoint)
+            && (self.operator_peers.contains(pk)
+                || self.is_root(*pk)
+                || self
+                    .index_of_pubkey(pk)
+                    .is_some_and(|i| self.peers[i].is_static || self.peers[i].configured_endpoint))
     }
 
     /// Drain messages for every other shard.
@@ -3478,6 +3521,8 @@ impl PeerManager {
     pub fn remove_peer(&mut self, pubkey: &[u8; 32]) -> Result<(), &'static str> {
         self.dial_candidates.remove(pubkey);
         self.dir_endpoints.remove(pubkey);
+        self.operator_peers.remove(pubkey);
+        self.ctrl_adopted.remove(pubkey);
         let node = node_id(pubkey);
         let Some(&idx) = self.by_node.get(&node) else {
             return Err("peer not found");
@@ -3648,16 +3693,10 @@ impl PeerManager {
                 }
                 let mut changed = false;
                 if self.peers[idx].endpoint != new_peer.endpoint {
-                    self.set_endpoint(idx, new_peer.endpoint);
                     if let Some(ep) = new_peer.endpoint {
-                        self.peers[idx].path.on_direct_addr(ep);
-                        if let PeerSessionState::Established(ref mut epochs) = self.peers[idx].state
-                        {
-                            epochs.set_peer_addr(ep);
-                        } else {
-                            self.peers[idx].path.reset(0);
-                        }
+                        self.point_at_configured_endpoint(idx, ep);
                     } else {
+                        self.set_endpoint(idx, None);
                         self.peers[idx].path.clear_direct();
                         if !matches!(self.peers[idx].state, PeerSessionState::Established(_)) {
                             self.peers[idx].path.reset(0);

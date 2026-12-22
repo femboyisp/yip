@@ -1116,8 +1116,14 @@ yip-ca sign-cert \
 # A cert with an IPv4 address records when the address was leased: the
 # cert's start, or --leased-at. Mesh peers give an address two valid certs
 # claim to the later lease, so when re-issuing a cert for an address the
-# node keeps, pass the old cert's lease time (its `not_before`, if it was
-# signed without --leased-at): otherwise the re-issue counts as a new lease.
+# node keeps, copy the old cert's lease time into --leased-at: otherwise the
+# re-issue counts as a new lease. Use the lease time itself, not the old
+# cert's not_before: a renewed cert starts later than its lease, and passing
+# its start would make the re-issue outrank whoever holds the address now.
+
+# Print a certificate's fields, the lease time included (`v4_leased_at=`;
+# `none` for a cert from before lease times, which ranks below any lease)
+yip-ca show-cert --cert <path-to-cert>
 
 # Sign bootstrap network root set
 yip-ca sign-roots \

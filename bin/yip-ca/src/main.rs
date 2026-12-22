@@ -33,6 +33,7 @@ fn main() -> ExitCode {
         Some("enroll") => cmd_enroll(&rest),
         Some("issue-token") => cmd_issue_token(&rest),
         Some("network-id") => cmd_network_id(&rest).map(|id| println!("{id}")),
+        Some("show-cert") => cmd_show_cert(&rest),
         _ => Err(usage()),
     };
 
@@ -46,10 +47,11 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> String {
-    "usage: yip-ca <genkey|sign-cert|sign-roots|dealer-gen|serve|issue-token|enroll|network-id> [args]\n\
+    "usage: yip-ca <genkey|sign-cert|show-cert|sign-roots|dealer-gen|serve|issue-token|enroll|network-id> [args]\n\
      \n\
      yip-ca genkey\n\
      yip-ca sign-cert --member <hex32> --member-sign <hex32> --network <hex16> (--days <N> | --secs <N>) [--ca-private <hex>] [--pq-key <hex>] [--node-ipv4 <ip/cidr>] [--ipv4-pool <net/cidr> [--pool-state <file>]] [--leased-at <unix>] [--advertise-routes <cidr,...>]\n\
+     yip-ca show-cert --cert <FILE>   (prints its fields; copy v4_leased_at= into --leased-at when re-issuing)\n\
      yip-ca sign-roots --roots <file> --version <N> [--ca-private <hex>]   (file lines: <pubkey hex> <ip:port> [<pq_public hex>])\n\
      yip-ca dealer-gen --threshold <T> --signers <N> --out-dir <DIR>\n\
      yip-ca serve --role coordinator --bind <ADDR> --threshold <T> --pubkey <FILE> [--admin-pubkey <hex32>] [--max-ttl <SECS>]\n\
@@ -205,13 +207,10 @@ fn cmd_enroll(args: &[String]) -> Result<(), String> {
             return Err("missing --token (first certificate) or --renew (renewal)".to_string())
         }
         (Some(token_hex), None) => {
-            let token: yip_ca::policy::BootstrapToken =
-                postcard::from_bytes(&hex_decode(token_hex.trim())?).map_err(|e| {
-                    format!(
-                        "bad --token: {e} (a token from an older yip-ca? re-issue it with \
-                             the current `yip-ca issue-token`)"
-                    )
-                })?;
+            let token: yip_ca::policy::BootstrapToken = yip_ca::policy::BootstrapToken::decode(
+                &hex_decode(token_hex.trim().trim_start_matches("token="))?,
+            )
+            .map_err(|e| format!("bad --token: {e}"))?;
             let mut tags = Vec::new();
             if let Some(pq_hex) = flags.get("pq-key") {
                 tags.push((yip_membership::cert::TAG_PQ_ENCAPS_KEY, hex_decode(pq_hex)?));
@@ -287,6 +286,47 @@ fn read_cert_file(path: &str) -> Result<Cert, String> {
         .ok_or_else(|| format!("{path} does not hold a certificate"))
 }
 
+// --- show-cert ----------------------------------------------------------
+
+fn cmd_show_cert(args: &[String]) -> Result<(), String> {
+    let flags = parse_flags(args)?;
+    let cert = read_cert_file(require(&flags, "cert")?)?;
+    print!("{}", show_cert(&cert));
+    Ok(())
+}
+
+/// A certificate's fields, one `key=value` per line. `v4_leased_at` is what
+/// `sign-cert --leased-at` needs to re-issue the cert without a new lease.
+fn show_cert(cert: &Cert) -> String {
+    let opt = |v: Option<String>| v.unwrap_or_else(|| "none".to_string());
+    let routes: Vec<String> = cert
+        .advertised_routes_v4()
+        .iter()
+        .map(|(ip, len)| format!("{ip}/{len}"))
+        .collect();
+    format!(
+        "member={}\nmember_sign={}\nnetwork={}\nnot_before={}\nnot_after={}\n\
+         node_ipv4={}\nv4_leased_at={}\nadvertised_routes={}\npq_key={}\n",
+        hex_encode(&cert.member_pubkey),
+        hex_encode(&cert.member_sign_pubkey),
+        hex_encode(&cert.network_id),
+        cert.not_before,
+        cert.not_after,
+        opt(cert.node_ipv4().map(|(ip, len)| format!("{ip}/{len}"))),
+        opt(cert.v4_leased_at().map(|at| at.to_string())),
+        if routes.is_empty() {
+            "none".to_string()
+        } else {
+            routes.join(",")
+        },
+        if cert.pq_encaps_key().is_some() {
+            "yes"
+        } else {
+            "no"
+        },
+    )
+}
+
 // --- issue-token --------------------------------------------------------
 
 fn cmd_issue_token(args: &[String]) -> Result<(), String> {
@@ -324,7 +364,7 @@ fn cmd_issue_token(args: &[String]) -> Result<(), String> {
         admin_signature: [0u8; 64],
     };
     token.sign(&admin_key);
-    let bytes = postcard::to_allocvec(&token).map_err(|e| format!("encode token: {e}"))?;
+    let bytes = token.encode();
     println!("token={}", hex_encode(&bytes));
     // The lease time of the token's address: a later token for the same
     // address wins it, and two issued in the same second tie (no owner).
@@ -767,6 +807,49 @@ fn allocate_from_pool(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn show_cert_prints_the_lease_time() {
+        let mut cert = yip_membership::cert::Cert {
+            version: 1,
+            member_pubkey: [1; 32],
+            member_sign_pubkey: [2; 32],
+            network_id: [3; 16],
+            not_before: 500,
+            not_after: 900,
+            tags: vec![],
+            ca_sig: [0; 64],
+        };
+        let out = super::show_cert(&cert);
+        assert!(out.contains("not_before=500\n"), "{out}");
+        assert!(out.contains("not_after=900\n"), "{out}");
+        assert!(out.contains("node_ipv4=none\n"), "{out}");
+        assert!(out.contains("v4_leased_at=none\n"), "{out}");
+        assert!(out.contains("advertised_routes=none\n"), "{out}");
+        assert!(out.contains("pq_key=no\n"), "{out}");
+        cert.set_node_ipv4(std::net::Ipv4Addr::new(10, 0, 0, 5), 24);
+        cert.set_v4_leased_at(123);
+        cert.set_advertised_routes_v4(&[(std::net::Ipv4Addr::new(192, 168, 1, 0), 24)]);
+        cert.tags
+            .push((yip_membership::cert::TAG_PQ_ENCAPS_KEY, vec![1; 800]));
+        let out = super::show_cert(&cert);
+        assert!(
+            out.contains(&format!("member={}\n", "01".repeat(32))),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("member_sign={}\n", "02".repeat(32))),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("network={}\n", "03".repeat(16))),
+            "{out}"
+        );
+        assert!(out.contains("node_ipv4=10.0.0.5/24\n"), "{out}");
+        assert!(out.contains("v4_leased_at=123\n"), "{out}");
+        assert!(out.contains("advertised_routes=192.168.1.0/24\n"), "{out}");
+        assert!(out.contains("pq_key=yes\n"), "{out}");
+    }
+
     #[test]
     fn leased_at_needs_an_address_and_is_not_after_the_start() {
         use super::parse_leased_at;
