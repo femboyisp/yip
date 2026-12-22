@@ -160,6 +160,28 @@ impl DaemonTrust {
     }
 }
 
+/// Checks that a control client is about to open a pipe on this machine
+/// (`\\.\pipe\NAME`, one plain component): a remote name
+/// (`\\host\pipe\...`) would be opened over SMB, offering the user's
+/// NTLM credentials to whoever answers, and `..` could climb out of the
+/// pipe namespace.
+///
+/// # Errors
+/// A message naming the problem.
+pub fn check_local_pipe_name(name: &str) -> Result<(), String> {
+    const PREFIX: &str = r"\\.\pipe\";
+    let rest = name
+        .get(..PREFIX.len())
+        .filter(|p| p.eq_ignore_ascii_case(PREFIX))
+        .map(|_| &name[PREFIX.len()..]);
+    match rest {
+        Some(r) if !r.is_empty() && r != "." && r != ".." && !r.contains(['\\', '/']) => Ok(()),
+        _ => Err(format!(
+            r"{name} is not a local pipe name: only \\.\pipe\NAME is opened"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,5 +321,29 @@ mod tests {
         // Administrators may own the pipe but not serve it.
         assert!(!DaemonTrust::root_only().admits_sid(ADMINISTRATORS_SID));
         assert!(DaemonTrust::root_only().admits_pipe_owner(ADMINISTRATORS_SID));
+    }
+
+    #[test]
+    fn only_local_pipe_names_are_opened() {
+        for ok in [r"\\.\pipe\yipd", r"\\.\PIPE\yipd-test-1", r"\\.\pipe\a.b"] {
+            assert!(check_local_pipe_name(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            r"\\host\pipe\yipd",
+            r"\\localhost\pipe\yipd",
+            r"\\?\pipe\yipd",
+            r"//./pipe/yipd",
+            r"\\.\pipe\",
+            r"\\.\pipe\.",
+            r"\\.\pipe\..",
+            r"\\.\pipe\..\UNC\host\share",
+            r"\\.\pipe\a/b",
+            r"\\.\pip",
+            "yipd",
+            "",
+        ] {
+            let e = check_local_pipe_name(bad).unwrap_err();
+            assert!(e.contains("not a local pipe name"), "{bad}: {e}");
+        }
     }
 }

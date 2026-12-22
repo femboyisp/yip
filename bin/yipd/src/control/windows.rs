@@ -12,7 +12,7 @@
 //! and role checks happen before that, on the connection's own thread.
 
 use std::path::Path;
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -21,11 +21,11 @@ use yip_windows::pipe::{
     needs_read_to_identify, ClientIdentity, PipeListener, PipeStream, SQOS_REQUIRED,
 };
 
-use super::pipe_roles::{slot_key, PipePeer, PipeRoles};
+use super::pipe_roles::{mode_on_windows, slot_key, PipePeer, PipeRoles};
 use super::{
     busy_response, command_name, handle_client, no_role_response, send_response, ClientSlot,
     ControlHandle, ControlRequest, ControlResponse, ControlStream, ErrorCode, Grant, MetricsSlot,
-    SocketAccess, CLIENT_TIMEOUT,
+    SocketAccess,
 };
 use crate::config::ControlRolesSpec;
 
@@ -117,7 +117,11 @@ impl ControlHandle {
             })?;
         // The control group, as a local group of this machine (never a
         // domain's): its SID goes in the DACL, and members are told apart by it. None: admins only.
-        let group_sid = match access.group.as_deref() {
+        let (mode_admits_group, mode_warnings) = mode_on_windows(access.mode);
+        for warning in mode_warnings {
+            eprintln!("yipd: control: {warning}");
+        }
+        let group_sid = match access.group.as_deref().filter(|_| mode_admits_group) {
             Some(g) => match yip_windows::pipe::lookup_group_sid(g) {
                 Ok(Some(sid)) => Some(sid),
                 Ok(None) => {
@@ -139,9 +143,14 @@ impl ControlHandle {
             },
             None => None,
         };
-        // Every client a slot may admit, the listening instance and one
-        // spare: a client cannot hold the pipe's instances beyond that.
-        let max_instances = u32::try_from(super::MAX_CONCURRENT_CLIENTS + 2).unwrap_or(u32::MAX);
+        // Every client a slot may admit, the refusals still being
+        // delivered, the one being looked at, the listening instance and
+        // its spare. Every server end is disconnected when it is done with
+        // (see yip_windows::pipe), so a client keeping its end open holds
+        // no instance past that, and the reserved slots stay reachable.
+        let max_instances =
+            u32::try_from(super::MAX_CONCURRENT_CLIENTS + REFUSALS_IN_FLIGHT + 1 + 3)
+                .unwrap_or(u32::MAX);
         let listener =
             PipeListener::bind(name, group_sid.as_deref(), max_instances).map_err(|e| {
                 std::io::Error::new(
@@ -209,12 +218,40 @@ pub(super) fn no_dataplane(cmd: &super::ControlCmd) -> ControlResponse {
 const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(50);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
+/// Refusals (no role, busy, no SQOS) waiting to be delivered: each is
+/// written, then given up to [`LINGER`] for the client to read it and
+/// close, on one thread of its own, so a client that does neither cannot
+/// hold up the accept loop. Beyond this many the connection is dropped
+/// without a reply.
+const REFUSALS_IN_FLIGHT: usize = 8;
+
+/// How long a closing connection waits for its client to read the last
+/// reply and close, before it is disconnected (which throws away what the
+/// client has not read).
+const LINGER: Duration = Duration::from_secs(1);
+
+fn run_refusals(rx: Receiver<(PipeStream, Box<ControlResponse>)>) {
+    for (mut stream, response) in rx {
+        let _ = stream.set_write_timeout(Some(LINGER));
+        if send_response(&mut stream, &response).is_ok() {
+            stream.linger(LINGER);
+        }
+    }
+}
+
 fn run_pipe_listener(
     mut listener: PipeListener,
     req_tx: Sender<ControlRequest>,
     roles: Arc<PipeRoles>,
     metrics: MetricsSlot,
 ) {
+    let (refusals, refusals_rx) = sync_channel(REFUSALS_IN_FLIGHT);
+    if let Err(e) = thread::Builder::new()
+        .name("yipd-control-refuse".into())
+        .spawn(move || run_refusals(refusals_rx))
+    {
+        eprintln!("yipd: control: cannot start the refusal thread: {e}");
+    }
     let mut backoff = ACCEPT_BACKOFF_MIN;
     let mut warned_sqos = false;
     loop {
@@ -232,77 +269,86 @@ fn run_pipe_listener(
                 continue;
             }
         };
-        let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
-        match stream.client_identity() {
-            // Opened without SECURITY_SQOS_PRESENT (dynamic tracking): its
-            // token would be whatever it impersonates when it writes, so it
-            // is never identified; it is told how to open the pipe.
-            Err(e) if needs_read_to_identify(&e) => {
-                if !warned_sqos {
-                    warned_sqos = true;
-                    eprintln!(
-                        "yipd: control: refused a client that opened the pipe without SECURITY_SQOS_PRESENT (logged once)"
-                    );
-                }
-                let mut writer = stream;
-                let _ = send_response(&mut writer, &sqos_required_response());
-            }
-            identity => {
-                let Some((stream, grant, slot)) = admit(stream, &identity, &roles) else {
-                    continue;
-                };
+        let identity = stream.client_identity();
+        // Opened without SECURITY_SQOS_PRESENT (dynamic tracking): its
+        // token would be whatever it impersonates when it writes, so it is
+        // never identified; it is told how to open the pipe.
+        if identity.as_ref().is_err_and(needs_read_to_identify) && !warned_sqos {
+            warned_sqos = true;
+            eprintln!(
+                "yipd: control: refused a client that opened the pipe without SECURITY_SQOS_PRESENT (logged once)"
+            );
+        }
+        match admit(stream, &identity, &roles) {
+            Admission::In(stream, grant, slot) => {
                 let tx = req_tx.clone();
                 let metrics = metrics.clone();
                 let spawned = thread::Builder::new()
                     .name("yipd-control-client".into())
                     .spawn(move || {
                         let _slot = slot;
+                        let mut last = stream.try_clone().ok();
                         handle_client(stream, tx, grant, metrics);
+                        // The last end: let the client read the last reply
+                        // before the instance is disconnected.
+                        if let Some(last) = last.as_mut() {
+                            last.linger(LINGER);
+                        }
                     });
                 if let Err(e) = spawned {
                     eprintln!("yipd: control: cannot start a client thread: {e}");
                 }
             }
+            // Full: dropped (and so disconnected) without a reply.
+            Admission::Refused(stream, response) => {
+                let _ = refusals.try_send((stream, response));
+            }
         }
     }
 }
 
-/// The answer to a client that opened the pipe without
-/// `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`.
-fn sqos_required_response() -> ControlResponse {
-    ControlResponse::err_with(ErrorCode::Forbidden, SQOS_REQUIRED)
+/// What becomes of a connection.
+enum Admission {
+    /// Served with this role, counted in this slot.
+    In(PipeStream, Grant, ClientSlot),
+    /// Told this, then closed.
+    Refused(PipeStream, Box<ControlResponse>),
 }
 
 /// The role and client slot for the client `identity` says this is, or
-/// `None` once it has been told why not.
+/// what to tell it.
 fn admit(
     stream: PipeStream,
     identity: &std::io::Result<ClientIdentity>,
     roles: &PipeRoles,
-) -> Option<(PipeStream, Grant, ClientSlot)> {
-    let grant = identity
-        .as_ref()
-        .ok()
-        .and_then(|id| roles.grant(PipePeer::from(id)));
-    let Some(grant) = grant else {
-        match identity {
-            Ok(id) => eprintln!(
-                "yipd: control: refused pid {} ({}): no control role",
-                id.pid, id.user_sid
-            ),
-            Err(e) => eprintln!("yipd: control: refused a client whose token cannot be read: {e}"),
+) -> Admission {
+    let id = match identity {
+        Ok(id) => id,
+        Err(e) if needs_read_to_identify(e) => {
+            return Admission::Refused(stream, Box::new(sqos_required_response()))
         }
-        let mut writer = stream;
-        let _ = send_response(&mut writer, &no_role_response());
-        return None;
+        Err(e) => {
+            eprintln!("yipd: control: refused a client whose token cannot be read: {e}");
+            return Admission::Refused(stream, Box::new(no_role_response()));
+        }
     };
-    let key = identity.as_ref().map_or(0, |id| slot_key(&id.user_sid));
-    let Some(slot) = ClientSlot::take(key, grant) else {
-        let mut writer = stream;
-        let _ = send_response(&mut writer, &busy_response());
-        return None;
+    let Some(grant) = roles.grant(PipePeer::from(id)) else {
+        eprintln!(
+            "yipd: control: refused pid {} ({}): no control role",
+            id.pid, id.user_sid
+        );
+        return Admission::Refused(stream, Box::new(no_role_response()));
     };
-    Some((stream, grant, slot))
+    let Some(slot) = ClientSlot::take(slot_key(&id.user_sid), grant) else {
+        return Admission::Refused(stream, Box::new(busy_response()));
+    };
+    Admission::In(stream, grant, slot)
+}
+
+/// The answer to a client that opened the pipe without
+/// `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` and static tracking.
+fn sqos_required_response() -> ControlResponse {
+    ControlResponse::err_with(ErrorCode::Forbidden, SQOS_REQUIRED)
 }
 
 #[cfg(test)]

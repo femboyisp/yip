@@ -25,6 +25,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    SECURITY_CONTEXT_TRACKING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Pipes::{
     CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
@@ -357,8 +358,19 @@ pub fn add_pipe_instance(name: &str, max_instances: u32) -> io::Result<OwnedHand
 
 /// The pipe `name` opened with `access` and no `SECURITY_SQOS_PRESENT`:
 /// dynamic tracking at impersonation level, as .NET's
-/// `NamedPipeClientStream` opens it.
+/// `NamedPipeClientStream` opens it unless given a level.
 pub fn open_without_qos(name: &str, access: u32) -> io::Result<std::fs::File> {
+    open_with_flags(name, access, 0)
+}
+
+/// SQOS present at identification level, but with dynamic tracking: the
+/// server must refuse it.
+pub const SQOS_DYNAMIC_IDENTIFICATION: u32 =
+    SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION | SECURITY_CONTEXT_TRACKING;
+
+/// The pipe `name` opened with `access` and `flags` (`CreateFileW`'s
+/// `dwFlagsAndAttributes`: the `SECURITY_*` quality-of-service bits).
+pub fn open_with_flags(name: &str, access: u32, flags: u32) -> io::Result<std::fs::File> {
     let name = wide(name);
     // SAFETY: NUL-terminated name; no security attributes or template.
     let h = unsafe {
@@ -368,7 +380,7 @@ pub fn open_without_qos(name: &str, access: u32) -> io::Result<std::fs::File> {
             0,
             std::ptr::null(),
             OPEN_EXISTING,
-            0,
+            flags,
             std::ptr::null_mut(),
         )
     };

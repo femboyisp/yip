@@ -46,9 +46,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
-    ImpersonateNamedPipeClient, PeekNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    GetNamedPipeServerProcessId, ImpersonateNamedPipeClient, PeekNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentThread, OpenThreadToken, WaitForSingleObject, INFINITE,
@@ -104,6 +104,30 @@ impl Drop for SecurityDescriptor {
     fn drop(&mut self) {
         // SAFETY: allocated by LocalAlloc in `from_sddl`, freed once.
         unsafe { LocalFree(self.0) };
+    }
+}
+
+/// One end of a pipe. A server instance is disconnected
+/// (`DisconnectNamedPipe`) before it is closed: until then it would count
+/// against the pipe's instances for as long as the client keeps its end
+/// open, and a client that never closes could use them all up.
+struct PipeHandle {
+    handle: OwnedHandle,
+    server: bool,
+}
+
+impl PipeHandle {
+    fn raw(&self) -> HANDLE {
+        self.handle.as_raw_handle()
+    }
+}
+
+impl Drop for PipeHandle {
+    fn drop(&mut self) {
+        if self.server {
+            // SAFETY: our own server instance; harmless if not connected.
+            unsafe { DisconnectNamedPipe(self.raw()) };
+        }
     }
 }
 
@@ -181,7 +205,7 @@ pub struct PipeListener {
     /// The most instances at once (connected ones and the listening one).
     max_instances: u32,
     /// The instance waiting for the next client.
-    next: OwnedHandle,
+    next: PipeHandle,
     event: OwnedHandle,
 }
 
@@ -235,7 +259,7 @@ impl PipeListener {
     /// connected instance is kept, so calling again picks it up.
     pub fn accept(&mut self) -> io::Result<PipeStream> {
         loop {
-            let handle = self.next.as_raw_handle();
+            let handle = self.next.raw();
             // SAFETY: `handle` is our listening instance; the OVERLAPPED is
             // kept alive by `overlapped` until the connect completes.
             let outcome = overlapped(handle, &self.event, None, |ov| unsafe {
@@ -277,7 +301,7 @@ fn create_instance(
     sd: &SecurityDescriptor,
     first: bool,
     max_instances: u32,
-) -> io::Result<OwnedHandle> {
+) -> io::Result<PipeHandle> {
     let attrs = SECURITY_ATTRIBUTES {
         nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
         lpSecurityDescriptor: sd.0,
@@ -304,8 +328,11 @@ fn create_instance(
     if h == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: a fresh handle nobody else owns.
-    Ok(unsafe { OwnedHandle::from_raw_handle(h) })
+    Ok(PipeHandle {
+        // SAFETY: a fresh handle nobody else owns.
+        handle: unsafe { OwnedHandle::from_raw_handle(h) },
+        server: true,
+    })
 }
 
 /// Who is on the other end of a [`PipeStream`].
@@ -340,7 +367,7 @@ impl Drop for Impersonation {
 /// A connected control client. Clones share the pipe; each has its own
 /// events and timeouts.
 pub struct PipeStream {
-    handle: Arc<OwnedHandle>,
+    handle: Arc<PipeHandle>,
     group: Option<Arc<crate::sid::Sid>>,
     read_event: OwnedHandle,
     write_event: OwnedHandle,
@@ -352,7 +379,7 @@ pub struct PipeStream {
 impl std::fmt::Debug for PipeStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PipeStream")
-            .field("handle", &self.handle.as_raw_handle())
+            .field("handle", &self.handle.raw())
             .finish_non_exhaustive()
     }
 }
@@ -368,7 +395,7 @@ fn from_ms(ms: u64) -> Option<Duration> {
 }
 
 impl PipeStream {
-    fn new(handle: OwnedHandle, group: Option<Arc<crate::sid::Sid>>) -> io::Result<Self> {
+    fn new(handle: PipeHandle, group: Option<Arc<crate::sid::Sid>>) -> io::Result<Self> {
         Ok(Self {
             handle: Arc::new(handle),
             group,
@@ -409,7 +436,7 @@ impl PipeStream {
     /// enough to open the token. A client that connected anonymously (or at
     /// `SecurityAnonymous`) has no token to read and gets an error.
     pub fn client_identity(&self) -> io::Result<ClientIdentity> {
-        let h = self.handle.as_raw_handle();
+        let h = self.handle.raw();
         let mut pid = 0u32;
         // SAFETY: `h` is a connected pipe instance.
         if unsafe { GetNamedPipeClientProcessId(h, &raw mut pid) } == 0 {
@@ -448,6 +475,27 @@ impl PipeStream {
         })
     }
 
+    /// Before this end is dropped (which disconnects a server instance
+    /// and throws away whatever the client has not read yet): wait up to
+    /// `wait` for the client to close its end, reading and discarding
+    /// anything it still sends.
+    pub fn linger(&mut self, wait: Duration) {
+        let deadline = std::time::Instant::now() + wait;
+        let mut buf = [0u8; 4096];
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            self.read_timeout
+                .store(to_ms(Some(left)), Ordering::Relaxed);
+            match io::Read::read(self, &mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    }
+
     fn result(outcome: Outcome) -> io::Result<usize> {
         match outcome {
             Outcome::Done(n) => Ok(usize::try_from(n).unwrap_or(usize::MAX)),
@@ -470,8 +518,8 @@ pub fn needs_read_to_identify(e: &io::Error) -> bool {
 /// What a client that must reopen the pipe with [`CLIENT_SECURITY_QOS`]
 /// is told.
 pub const SQOS_REQUIRED: &str = "open the control pipe with \
-    SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION (static tracking); \
-    clients without them cannot be identified";
+    SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION and static tracking \
+    (no SECURITY_CONTEXT_TRACKING); other clients cannot be identified";
 
 /// The impersonation level of the impersonation token `token`.
 fn impersonation_level(token: HANDLE) -> io::Result<SECURITY_IMPERSONATION_LEVEL> {
@@ -508,7 +556,7 @@ fn is_disconnect(e: &io::Error) -> bool {
 
 impl io::Read for PipeStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let h = self.handle.as_raw_handle();
+        let h = self.handle.raw();
         let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
         let ptr = buf.as_mut_ptr();
         let timeout = from_ms(self.read_timeout.load(Ordering::Relaxed));
@@ -526,7 +574,7 @@ impl io::Read for PipeStream {
 
 impl io::Write for PipeStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let h = self.handle.as_raw_handle();
+        let h = self.handle.raw();
         let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
         let ptr = buf.as_ptr();
         let timeout = from_ms(self.write_timeout.load(Ordering::Relaxed));
@@ -567,6 +615,10 @@ pub fn connect(name: &str) -> io::Result<PipeStream> {
 /// [`connect`] with explicit trust.
 pub fn connect_trusting(name: &str, trust: &DaemonTrust) -> io::Result<PipeStream> {
     use std::os::windows::fs::OpenOptionsExt;
+    // A remote name would be opened over SMB, with this user's NTLM
+    // credentials offered to whoever answers.
+    crate::trust::check_local_pipe_name(name)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let mut tries = 0;
     let file = loop {
         // Exactly what the DACL grants the control group: asking for
@@ -593,7 +645,13 @@ pub fn connect_trusting(name: &str, trust: &DaemonTrust) -> io::Result<PipeStrea
             format!("{name} is not yipd's: {why}"),
         )
     })?;
-    PipeStream::new(OwnedHandle::from(file), None)
+    PipeStream::new(
+        PipeHandle {
+            handle: OwnedHandle::from(file),
+            server: false,
+        },
+        None,
+    )
 }
 
 /// What Windows says about the server of the pipe `handle`: the owner,

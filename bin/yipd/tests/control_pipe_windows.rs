@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 use yip_windows_testutil::{
-    add_pipe_instance, open_without_qos, token_without_administrators, with_token, TempLocalGroup,
-    TempLocalUser,
+    add_pipe_instance, open_with_flags, open_without_qos, token_without_administrators, with_token,
+    TempLocalGroup, TempLocalUser,
 };
 use yipd::config::ControlRolesSpec;
 use yipd::control::{ControlHandle, SocketAccess};
@@ -370,26 +370,53 @@ fn a_member_does_not_take_an_admins_pipe_on_the_owner_alone() {
     assert!(err.to_string().contains("cannot be read"), "{err}");
 }
 
+/// What a client must be told when it did not open the pipe with
+/// `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` and static tracking.
+fn assert_told_to_use_static_sqos(refused: &Value) {
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(code(refused), "forbidden", "{refused}");
+    let why = refused["error"].as_str().unwrap_or("");
+    assert!(
+        why.contains("SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION")
+            && why.contains("no SECURITY_CONTEXT_TRACKING"),
+        "{refused}"
+    );
+}
+
 #[test]
 fn a_client_without_sqos_is_refused_with_a_hint() {
     let server = Server::start();
-    // Dynamic tracking: never identified, even after it writes, as its
-    // token would be whatever it impersonates then. It is told why and
-    // the pipe is closed.
+    // Dynamic tracking: never identified, as its token would be whatever
+    // it impersonates when it writes. Told why; the pipe is closed.
     let mut client = Client::open_dynamic(&server.name).unwrap();
-    let refused = client.read();
-    assert_eq!(refused["ok"], false, "{refused}");
-    assert_eq!(code(&refused), "forbidden", "{refused}");
-    assert!(
-        refused["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION"),
-        "{refused}"
-    );
+    assert_told_to_use_static_sqos(&client.read());
     // The same client with SQOS gets in.
     let mut client = Client::open_raw(&server.name).unwrap();
     assert_eq!(client.hello()["ok"], true);
+}
+
+#[test]
+fn a_client_without_sqos_that_writes_first_is_still_refused() {
+    let server = Server::start();
+    // Writing before the server looks at it changes nothing: the server
+    // identifies before it reads anything, and never after a read.
+    let mut client = Client::open_dynamic(&server.name).unwrap();
+    client.send_raw("{\"cmd\":\"hello\",\"min_version\":1,\"max_version\":1}\n");
+    assert_told_to_use_static_sqos(&client.read());
+}
+
+#[test]
+fn a_client_with_context_tracking_is_refused() {
+    let server = Server::start();
+    let file = open_with_flags(
+        &server.name,
+        yip_windows::sddl::CLIENT_RIGHTS,
+        yip_windows_testutil::SQOS_DYNAMIC_IDENTIFICATION,
+    )
+    .unwrap();
+    let mut client = Client::from_file(file).unwrap();
+    client.send_raw("{\"cmd\":\"hello\",\"min_version\":1,\"max_version\":1}\n");
+    assert_told_to_use_static_sqos(&client.read());
 }
 
 #[test]
@@ -424,4 +451,52 @@ fn a_member_cannot_add_an_instance_to_the_live_pipe() {
     // And the member still reaches the real server.
     let mut client = with_token(&token, || Client::open_raw(&server.name)).unwrap();
     check_non_admin(&mut client);
+}
+
+#[test]
+#[ignore = "creates local accounts; run on CI with --ignored"]
+fn a_member_holding_every_instance_does_not_lock_out_administrators() {
+    let group = TempLocalGroup::create().unwrap();
+    let user = TempLocalUser::create().unwrap();
+    group.add(&user).unwrap();
+    let server = Server::with_group(Some(group.name()));
+    let token = user.logon_interactive().unwrap();
+    // More connections than the pipe has instances, none ever closed:
+    // the member's slots fill, the rest are refused and disconnected.
+    let mut held = Vec::new();
+    with_token(&token, || {
+        for _ in 0..100 {
+            for _ in 0..50 {
+                match Client::open_raw(&server.name) {
+                    Ok(c) => {
+                        held.push(c);
+                        break;
+                    }
+                    Err(e) if e.raw_os_error() == Some(231) => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    // More than the pipe's instances (64 slots, 8 refusals, 4 spare).
+    assert!(held.len() > 76, "only {} connections opened", held.len());
+    // An administrator still gets in.
+    let started = std::time::Instant::now();
+    let mut admin = loop {
+        match Client::open(&server.name) {
+            Ok(c) => break c,
+            Err(e) if started.elapsed() < Duration::from_secs(10) => {
+                eprintln!("admin connect: {e}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => panic!("administrator locked out: {e}"),
+        }
+    };
+    let hello = admin.hello();
+    assert_eq!(hello["ok"], true, "{hello}");
+    drop(held);
 }

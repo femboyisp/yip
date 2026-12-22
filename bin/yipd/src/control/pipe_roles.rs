@@ -62,7 +62,11 @@ impl PipeRoles {
         access: &SocketAccess,
     ) -> (Self, Vec<String>) {
         let group = access.group.as_deref();
-        let is_group = |p: &ControlPrincipal| matches!(p, ControlPrincipal::Group(g) if group.is_some_and(|c| same_group(g, c)));
+        let computer = std::env::var("COMPUTERNAME").ok();
+        let is_group = |p: &ControlPrincipal| {
+            matches!(p, ControlPrincipal::Group(g)
+                if group.is_some_and(|c| same_group(g, c, computer.as_deref())))
+        };
         let mut warnings = Vec::new();
         let default_read: Vec<_> = group
             .map(|g| ControlPrincipal::Group(g.to_string()))
@@ -115,12 +119,43 @@ impl PipeRoles {
 }
 
 /// Whether two names of the control group are the same group: Windows
-/// account names are case-insensitive, and the control group is always a
-/// local one (`yip_windows::group`), so `HOST\\yip`, `.\\yip` and `yip`
-/// all name it.
-fn same_group(a: &str, b: &str) -> bool {
-    let bare = |n: &str| n.rsplit('\\').next().unwrap_or(n).to_lowercase();
-    bare(a) == bare(b)
+/// account names are case-insensitive, and `.\yip` and `COMPUTER\yip`
+/// (this machine, `computer`) name the local `yip`. Any other domain's
+/// `yip` is a different group.
+fn same_group(a: &str, b: &str, computer: Option<&str>) -> bool {
+    let local = |n: &str| {
+        let n = n.to_lowercase();
+        match n.split_once('\\') {
+            Some((".", g)) => g.to_string(),
+            Some((d, g)) if computer.is_some_and(|c| c.to_lowercase() == d) => g.to_string(),
+            _ => n,
+        }
+    };
+    local(a) == local(b)
+}
+
+/// What `YIP_CONTROL_SOCKET_MODE` means for the pipe: whether the control
+/// group gets its ACE (as on Unix, connecting needs the group's write
+/// bit, `0o020`), and warnings for what Windows does not do.
+pub fn mode_on_windows(mode: Option<u32>) -> (bool, Vec<String>) {
+    let Some(mode) = mode else {
+        return (true, Vec::new());
+    };
+    let group = mode & 0o020 != 0;
+    let mut warnings = Vec::new();
+    if !group {
+        warnings.push(format!(
+            "YIP_CONTROL_SOCKET_MODE {mode:o} gives the control group no write: \
+             the control pipe is for administrators only"
+        ));
+    }
+    if mode & 0o007 != 0 {
+        warnings.push(format!(
+            "YIP_CONTROL_SOCKET_MODE {mode:o} opens the socket to others: \
+             on Windows the control pipe never is"
+        ));
+    }
+    (group, warnings)
 }
 
 fn spec_of(spec: &ControlRolesSpec, tier: ControlTier) -> Option<&Vec<ControlPrincipal>> {
@@ -284,17 +319,43 @@ mod tests {
 
     #[test]
     fn the_control_group_is_matched_without_case_or_machine_prefix() {
-        assert!(same_group("yip", "YIP"));
-        assert!(same_group(r"HOST\yip", "yip"));
-        assert!(same_group(r".\Yip", r"host\YIP"));
-        assert!(!same_group("yip", "yip-operators"));
-        assert!(!same_group(r"yip\x", "yip"));
+        let host = Some("HOST");
+        assert!(same_group("yip", "YIP", host));
+        assert!(same_group(r"HOST\yip", "yip", host));
+        assert!(same_group(r".\Yip", r"host\YIP", host));
+        assert!(!same_group(r"CORP\yip", "yip", host));
+        assert!(!same_group(r"HOST\yip", "yip", None));
+        assert!(!same_group("yip", "yip-operators", host));
+        assert!(!same_group(r"yip\x", "yip", host));
         let spec = ControlRolesSpec {
             operate: Some(vec![ControlPrincipal::Group(r".\YIP".into())]),
             ..Default::default()
         };
         let roles = PipeRoles::resolve(&spec, &access(Some("yip")));
         assert_eq!(roles.group, Some(ControlTier::Operate));
+    }
+
+    #[test]
+    fn the_socket_mode_decides_the_group_ace() {
+        assert_eq!(mode_on_windows(None), (true, vec![]));
+        assert_eq!(mode_on_windows(Some(0o660)), (true, vec![]));
+        assert_eq!(mode_on_windows(Some(0o620)), (true, vec![]));
+        let (group, warnings) = mode_on_windows(Some(0o640));
+        assert!(!group);
+        assert!(
+            warnings.len() == 1 && warnings[0].contains("no write"),
+            "{warnings:?}"
+        );
+        let (group, warnings) = mode_on_windows(Some(0o600));
+        assert!(!group && warnings.len() == 1, "{warnings:?}");
+        for others in [0o661, 0o662, 0o664] {
+            let (group, warnings) = mode_on_windows(Some(others));
+            assert!(group);
+            assert!(
+                warnings.len() == 1 && warnings[0].contains("others"),
+                "{others:o}: {warnings:?}"
+            );
+        }
     }
 
     #[test]
