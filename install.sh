@@ -432,10 +432,12 @@ create_ctrl_user() {
     fi
     [ -d /etc/yip-ctrl ] || $SUDO install -d -m 0750 -o root -g yip-ctrl /etc/yip-ctrl || return 1
     if [ -d /var/lib/yip-ctrl ]; then
-        # An existing state dir: files root created there earlier (a
-        # database made by running yip-ctrl as root, say) become the
-        # service's; -h changes a symlink itself, never its target.
-        $SUDO chown -R -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl || return 1
+        $SUDO chown -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl || return 1
+        # Files root left at the top level earlier (a database made by running
+        # yip-ctrl as root, say) become the service's again. Only root-owned,
+        # single-link regular files: the service can write here, and a hard link
+        # it made to /etc/shadow or a root binary must keep its owner.
+        $SUDO find /var/lib/yip-ctrl -xdev -maxdepth 1 -type f -user root -links 1 -exec chown -h yip-ctrl:yip-ctrl {} + || return 1
     else
         $SUDO install -d -m 0700 -o yip-ctrl -g yip-ctrl /var/lib/yip-ctrl || return 1
     fi

@@ -207,6 +207,17 @@ jobs:
       - name: Run tests/test_install_sh.sh
         run: sh tests/test_install_sh.sh
 
+      # As root over an existing /var/lib/yip-ctrl, in throwaway containers
+      # (no init, no TTY, no privileges): the user is created and a planted
+      # hard link to a root file keeps its owner.
+      - name: Run the install.sh root case in Debian and Alpine
+        run: |
+          for img in debian:stable-slim alpine:3; do
+            echo "== $img"
+            setsid -w docker run --rm --network none -v "$PWD:/src:ro" \
+              -e YIP_TEST_AS_ROOT=1 "$img" sh /src/tests/test_install_sh.sh </dev/null
+          done
+
       # Which jobs each trigger runs: a dispatch with a tag must publish,
       # a push to main must only build.
       - name: Check the release job gates

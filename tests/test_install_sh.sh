@@ -128,6 +128,44 @@ cat "$MOCK_SHA256SUMS"
 echo ""
 
 # -----------------------------------------------------------------------------
+# Root case (YIP_TEST_AS_ROOT=1, as root, in a throwaway container only: it
+# creates the yip-ctrl user and writes /usr/local/bin, /etc and /var/lib).
+# Runs alone. An existing /var/lib/yip-ctrl gets a root-owned ctrl.db handed
+# to yip-ctrl, while a hard link (or symlink) the service user could have
+# planted there to a root-owned file outside keeps that file root's.
+# -----------------------------------------------------------------------------
+if [ "${YIP_TEST_AS_ROOT:-}" = 1 ]; then
+    echo "=== Root case: install as root over an existing /var/lib/yip-ctrl ==="
+    [ "$(id -u)" -eq 0 ] || fail "YIP_TEST_AS_ROOT=1 needs root"
+    if getent passwd yip-ctrl >/dev/null 2>&1; then
+        fail "a yip-ctrl user already exists; run this in a fresh container"
+    fi
+    mkdir -p /var/lib/yip-ctrl
+    chmod 0700 /var/lib/yip-ctrl
+    echo db > /var/lib/yip-ctrl/ctrl.db
+    echo secret > /etc/yip-test-victim
+    echo secret > /etc/yip-test-victim2
+    chmod 0600 /etc/yip-test-victim /etc/yip-test-victim2
+    ln /etc/yip-test-victim /var/lib/yip-ctrl/hardlink
+    ln -s /etc/yip-test-victim2 /var/lib/yip-ctrl/symlink
+
+    OUTPUT_ROOT=$(INIT_SYSTEM=runit \
+        LOCAL_TARBALL="$MOCK_TARBALL" \
+        LOCAL_SHA256SUMS="$MOCK_SHA256SUMS" \
+        sh "$INSTALL_SH" 2>&1) || { echo "$OUTPUT_ROOT"; fail "install as root failed"; }
+
+    getent passwd yip-ctrl >/dev/null 2>&1 || { echo "$OUTPUT_ROOT"; fail "the yip-ctrl user was not created"; }
+    owner() { stat -c %U "$1"; }
+    [ "$(owner /var/lib/yip-ctrl)" = yip-ctrl ] || fail "/var/lib/yip-ctrl is $(owner /var/lib/yip-ctrl)'s"
+    [ "$(owner /var/lib/yip-ctrl/ctrl.db)" = yip-ctrl ] || fail "ctrl.db stayed $(owner /var/lib/yip-ctrl/ctrl.db)'s"
+    [ "$(owner /etc/yip-test-victim)" = root ] || fail "a hard-linked root file went to $(owner /etc/yip-test-victim)"
+    [ "$(owner /etc/yip-test-victim2)" = root ] || fail "a symlinked root file went to $(owner /etc/yip-test-victim2)"
+    [ "$(stat -c %U:%G /etc/yip-ctrl)" = root:yip-ctrl ] || fail "/etc/yip-ctrl is $(stat -c %U:%G /etc/yip-ctrl)"
+    pass "Root case: ctrl.db handed to yip-ctrl; hard- and symlinked root files kept their owner"
+    exit 0
+fi
+
+# -----------------------------------------------------------------------------
 # Test Case 1: Valid install into sandbox paths (systemd)
 # -----------------------------------------------------------------------------
 echo "=== Test Case 1: Valid install into sandbox paths ==="
