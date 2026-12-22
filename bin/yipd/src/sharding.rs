@@ -353,6 +353,12 @@ fn shares_new_epochs(shard_id: usize) -> bool {
     shard_id == 0
 }
 
+/// Whether this shard handles a TUN packet for a peer with no session yet
+/// (starting the handshake): only shard 0 does; the others pass it there.
+fn starts_sessions(shard_id: usize) -> bool {
+    shard_id == 0
+}
+
 /// Whether a worker's batch of egress datagrams is due to be sent.
 fn egress_batch_full(len: usize) -> bool {
     len >= yip_io::batch::BATCH_SIZE
@@ -1657,7 +1663,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                              gso_scratch: &mut yip_io::poll::GsoScratch,
                              xdp: &mut Option<XdpPath>| {
                                 if !mgr.is_tun_target_established(pkt) {
-                                    if shard_id == 0 {
+                                    if starts_sessions(shard_id) {
                                         let egress = mgr.on_tun(pkt, now_ms);
                                         egress_buf.clear();
                                         egress_buf.extend_from_slice(egress);
@@ -1820,7 +1826,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                 match msg {
                                     ShardMsg::Packet(pkt) => {
                                         if !manager.is_tun_target_established(pkt) {
-                                            if shard_id == 0 {
+                                            if starts_sessions(shard_id) {
                                                 let egress = manager.on_tun(pkt, cached_now_ms);
                                                 egress_batch.clear();
                                                 egress_batch.extend_from_slice(egress);
@@ -3660,6 +3666,10 @@ mod tests {
         assert!(shares_new_epochs(0));
         assert!(!shares_new_epochs(1));
         assert!(!shares_new_epochs(3));
+
+        assert!(starts_sessions(0));
+        assert!(!starts_sessions(1));
+        assert!(!starts_sessions(3));
 
         let full = yip_io::batch::BATCH_SIZE;
         assert_eq!(full, 32);
