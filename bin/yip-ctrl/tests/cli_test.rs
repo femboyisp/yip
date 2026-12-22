@@ -129,6 +129,16 @@ fn serve_exits_cleanly_on_sigterm() {
         }
     };
     assert!(listening, "yip-ctrl never started listening");
+    // It must keep serving until signalled, not shut down on its own.
+    std::thread::sleep(Duration::from_millis(500));
+    let early = child.try_wait().unwrap();
+    if early.is_some() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(
+        early.is_none(),
+        "yip-ctrl exited before any signal: {early:?}"
+    );
 
     let sent = Command::new("kill")
         .args(["-TERM", &child.id().to_string()])
