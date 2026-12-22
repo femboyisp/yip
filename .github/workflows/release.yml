@@ -5,12 +5,24 @@ name: Release
   push:
     tags:
       - 'v*'
-  # Pull requests that touch packaging build every target and install-test the
-  # packages; only a tag or a dispatch with a tag publishes.
+    # Every merge builds every release target (no packages, no publish), so
+    # a target-specific break (32-bit musl, #537/#538) shows on main, not at
+    # release time.
+    branches:
+      - main
+  # Pull requests that touch the code, packaging or installer build every
+  # target and install-test the packages; only a tag or a dispatch with a
+  # tag publishes.
   pull_request:
     paths:
+      - 'bin/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'packaging/**'
       - 'contrib/**'
+      - 'install.sh'
+      - 'tests/test_install_sh.sh'
       - '.github/workflows/release.yml'
       - 'rust-toolchain.toml'
   workflow_dispatch:
@@ -20,11 +32,20 @@ name: Release
         required: false
         type: string
 
+# Only publish-release writes (it creates the GitHub release).
 permissions:
-  contents: write
+  contents: read
+
+# A newer merge supersedes a main build; tag and PR runs are never cancelled.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
+  # What every job checks out: a dispatch with a tag builds that tag, not
+  # the branch it was dispatched from; any other run its own ref.
+  RELEASE_REF: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag != '') && format('refs/tags/{0}', startsWith(inputs.tag, 'v') && inputs.tag || format('v{0}', inputs.tag)) || github.ref }}
   RUSTFLAGS: "-D warnings"
 
 jobs:
@@ -69,10 +90,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.RELEASE_REF }}
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
@@ -103,11 +126,15 @@ jobs:
 
       - name: Resolve release tag
         id: vars
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          TAG="${{ inputs.tag }}"
+          TAG="$INPUT_TAG"
           if [ -z "$TAG" ]; then
-            if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-              TAG="${{ github.ref_name }}"
+            if [[ "$REF" == refs/tags/* ]]; then
+              TAG="$REF_NAME"
             else
               # Snapshot builds: rpm and Arch versions cannot carry a hyphen.
               TAG="v0.0.0"
@@ -154,22 +181,40 @@ jobs:
             "target/${{ matrix.target }}/release" dist
 
       - name: Upload release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
 
-  test-packages:
-    name: install-test packages
-    needs: build-release
+  # install.sh in a sandbox: checksums, staging dirs, init detection.
+  install-sh:
+    name: install.sh tests
+    if: github.ref != 'refs/heads/main'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.RELEASE_REF }}
+
+      - name: Run tests/test_install_sh.sh
+        run: sh tests/test_install_sh.sh
+
+  test-packages:
+    name: install-test packages
+    needs: build-release
+    # A main push only builds (see `on`).
+    if: github.ref != 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.RELEASE_REF }}
 
       - name: Download x86_64 artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-x86_64-unknown-linux-musl
           path: dist
@@ -182,6 +227,14 @@ jobs:
           cd ..
           bash packaging/test-packages.sh dist "$VERSION"
 
+      # The runner is a VM booted with systemd: start the real unit, sandbox
+      # and all (no container boots an init system).
+      - name: Smoke-test the yip-ctrl unit's sandbox under systemd
+        run: |
+          mkdir unit-bin
+          tar -xzf dist/yip-v*-x86_64-unknown-linux-musl.tar.gz -C unit-bin --strip-components=1
+          sudo bash packaging/scripts/smoke-ctrl-unit.sh unit-bin/yip-ctrl
+
   # OpenWrt packages: the static musl binaries wrapped by the OpenWrt SDK with a
   # procd init script and UCI config. 24.10 makes .ipk (opkg), 25.12 .apk.
   # One SDK per package architecture; the x86-64 ones are install-tested in
@@ -189,6 +242,8 @@ jobs:
   openwrt:
     name: openwrt (${{ matrix.sdk }} ${{ matrix.release }})
     needs: build-release
+    # A main push only builds (see `on`).
+    if: github.ref != 'refs/heads/main'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -216,10 +271,12 @@ jobs:
             target: armv7-unknown-linux-musleabihf
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.RELEASE_REF }}
 
       - name: Download the ${{ matrix.target }} release artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-${{ matrix.target }}
           path: dist-in
@@ -236,7 +293,7 @@ jobs:
         run: bash packaging/openwrt/test-openwrt.sh "openwrt/rootfs:x86-64-${{ matrix.release }}" openwrt
 
       - name: Upload OpenWrt packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-openwrt-${{ matrix.sdk }}-${{ matrix.release }}
           path: openwrt/*
@@ -244,15 +301,19 @@ jobs:
 
   publish-release:
     name: publish
-    needs: [build-release, test-packages, openwrt]
+    needs: [build-release, install-sh, test-packages, openwrt]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.RELEASE_REF }}
 
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-*
           merge-multiple: true
@@ -266,10 +327,13 @@ jobs:
 
       - name: Resolve release tag
         id: vars
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          TAG="${{ inputs.tag }}"
+          TAG="$INPUT_TAG"
           if [ -z "$TAG" ]; then
-            TAG="${{ github.ref_name }}"
+            TAG="$REF_NAME"
           fi
           case "$TAG" in
             v*) ;;
@@ -281,7 +345,7 @@ jobs:
         run: bash packaging/arch/render-pkgbuild.sh "${{ steps.vars.outputs.tag }}" dist/SHA256SUMS > dist/PKGBUILD
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ steps.vars.outputs.tag }}
           files: |

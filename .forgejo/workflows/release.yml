@@ -5,6 +5,9 @@ name: Release
   push:
     tags:
       - 'v*'
+    # Every merge builds every release target; only a tag publishes.
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       tag:
@@ -12,11 +15,14 @@ name: Release
         required: false
         type: string
 
+# Only publish-release writes (it creates the release).
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  # A dispatch with a tag builds that tag, not the dispatching branch.
+  RELEASE_REF: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag != '') && format('refs/tags/{0}', startsWith(inputs.tag, 'v') && inputs.tag || format('v{0}', inputs.tag)) || github.ref }}
   RUSTFLAGS: "-D warnings"
 
 jobs:
@@ -45,6 +51,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_REF }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -73,11 +81,15 @@ jobs:
 
       - name: Resolve release tag
         id: vars
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          TAG="${{ inputs.tag }}"
+          TAG="$INPUT_TAG"
           if [ -z "$TAG" ]; then
-            if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-              TAG="${{ github.ref_name }}"
+            if [[ "$REF" == refs/tags/* ]]; then
+              TAG="$REF_NAME"
             else
               TAG="v0.0.0-${GITHUB_SHA::8}"
             fi
@@ -145,10 +157,14 @@ jobs:
     name: publish
     needs: build-release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_REF }}
 
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
@@ -165,10 +181,13 @@ jobs:
 
       - name: Resolve release tag
         id: vars
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          TAG="${{ inputs.tag }}"
+          TAG="$INPUT_TAG"
           if [ -z "$TAG" ]; then
-            TAG="${{ github.ref_name }}"
+            TAG="$REF_NAME"
           fi
           case "$TAG" in
             v*) ;;

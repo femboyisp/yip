@@ -274,8 +274,11 @@ fi
 echo "Installing binaries to ${BINDIR}..."
 $SUDO mkdir -p "$BINDIR"
 for bin in $INSTALL_BINS; do
-    $SUDO cp "$ROOT_DIR/$bin" "$BINDIR/$bin"
-    $SUDO chmod 0755 "$BINDIR/$bin"
+    # Copy beside the old binary, then rename over it: cp onto a running
+    # binary fails with "Text file busy" and would leave a half upgrade.
+    $SUDO cp "$ROOT_DIR/$bin" "$BINDIR/$bin.new"
+    $SUDO chmod 0755 "$BINDIR/$bin.new"
+    $SUDO mv -f "$BINDIR/$bin.new" "$BINDIR/$bin"
 done
 
 # --- 6. Configuration Seeding ---
@@ -402,14 +405,26 @@ esac
 # (as contrib/sysusers/yip-ctrl.conf and contrib/tmpfiles/yip-ctrl.conf
 # describe). Created with privileges only, when a service was installed.
 create_ctrl_user() {
+    # useradd and adduser live in sbin, which a user's PATH (kept by sudo
+    # on some systems) may lack.
+    ctrl_path="/usr/sbin:/sbin:/usr/bin:/bin:${PATH}"
+    nologin=$(PATH="$ctrl_path" command -v nologin 2>/dev/null || echo /bin/false)
     if ! getent passwd yip-ctrl >/dev/null 2>&1; then
-        nologin=$(command -v nologin 2>/dev/null || echo /bin/false)
-        if command -v useradd >/dev/null 2>&1; then
-            $SUDO useradd -r -U -d /var/lib/yip-ctrl -M -s "$nologin" -c "yip coordination service" yip-ctrl || return 1
-        elif command -v adduser >/dev/null 2>&1; then
+        if useradd_bin=$(PATH="$ctrl_path" command -v useradd 2>/dev/null); then
+            # -U fails if a yip-ctrl group is already there; join it instead.
+            if getent group yip-ctrl >/dev/null 2>&1; then
+                ctrl_group="-g yip-ctrl"
+            else
+                ctrl_group="-U"
+            fi
+            # shellcheck disable=SC2086 # ctrl_group is two words or one
+            $SUDO "$useradd_bin" -r $ctrl_group -d /var/lib/yip-ctrl -M -s "$nologin" -c "yip coordination service" yip-ctrl || return 1
+        elif adduser_bin=$(PATH="$ctrl_path" command -v adduser 2>/dev/null); then
             # BusyBox (Alpine): the group first, then a system user in it.
-            getent group yip-ctrl >/dev/null 2>&1 || $SUDO addgroup -S yip-ctrl || return 1
-            $SUDO adduser -S -D -H -h /var/lib/yip-ctrl -s "$nologin" -G yip-ctrl -g "yip coordination service" yip-ctrl || return 1
+            if ! getent group yip-ctrl >/dev/null 2>&1; then
+                $SUDO "$(PATH="$ctrl_path" command -v addgroup)" -S yip-ctrl || return 1
+            fi
+            $SUDO "$adduser_bin" -S -D -H -h /var/lib/yip-ctrl -s "$nologin" -G yip-ctrl -g "yip coordination service" yip-ctrl || return 1
         else
             return 1
         fi
@@ -418,9 +433,18 @@ create_ctrl_user() {
     [ -d /etc/yip-ctrl ] || $SUDO install -d -m 0750 -o root -g yip-ctrl /etc/yip-ctrl || return 1
     [ -d /var/lib/yip-ctrl ] || $SUDO install -d -m 0700 -o yip-ctrl -g yip-ctrl /var/lib/yip-ctrl || return 1
 }
+# Only touch this system's accounts when the services went into its own
+# service directory; a staging root (SYSD_DIR=/tmp/root/..., as the tests
+# and image builds use) gets the note below instead.
+CTRL_USER_SKIPPED=1
+case "$DETECTED_INIT" in
+    systemd) [ "$SYSD_DIR" = /etc/systemd/system ] && CTRL_USER_SKIPPED=0 ;;
+    openrc) [ "$OPENRC_DIR" = /etc/init.d ] && CTRL_USER_SKIPPED=0 ;;
+    runit) [ "$RUNIT_DIR" = /etc/sv ] && CTRL_USER_SKIPPED=0 ;;
+esac
 case " $INSTALL_BINS " in
     *" yip-ctrl "*)
-        if [ "$DETECTED_INIT" != none ] && { [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; }; then
+        if [ "$CTRL_USER_SKIPPED" -eq 0 ] && { [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; }; then
             create_ctrl_user || echo "Warning: could not create the yip-ctrl user or its directories." >&2
         fi
         ;;
@@ -432,8 +456,8 @@ echo "Binaries: $BINDIR/{$(echo "$INSTALL_BINS" | sed 's/ /, /g')}"
 echo "Config:   $CONFDIR/yipd.conf.example"
 case " $INSTALL_BINS " in
     *" yip-ctrl "*)
-        if ! getent passwd yip-ctrl >/dev/null 2>&1; then
-            echo "Note: the yip-ctrl service runs as the yip-ctrl user, which does not exist yet."
+        if [ "$CTRL_USER_SKIPPED" -ne 0 ] || ! getent passwd yip-ctrl >/dev/null 2>&1; then
+            echo "Note: the yip-ctrl service runs as the yip-ctrl user, which this installer did not create."
             echo "      Create it and its directories (as root) before enabling the service:"
             echo "        useradd -r -U -d /var/lib/yip-ctrl -M -s /usr/sbin/nologin yip-ctrl"
             echo "      or, on Alpine/BusyBox:"
