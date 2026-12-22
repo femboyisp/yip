@@ -29,7 +29,6 @@ jobs:
   build-yipd:
     name: build-yipd (release)
     runs-on: ubuntu-24.04
-    environment: benchmark-approval
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -59,7 +58,6 @@ jobs:
 
   benchmarks:
     runs-on: ubuntu-24.04
-    environment: benchmark-approval
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -98,7 +96,6 @@ jobs:
     name: iperf-netem (${{ matrix.config.name }})
     needs: [build-yipd]
     runs-on: ubuntu-24.04
-    environment: benchmark-approval
     strategy:
       fail-fast: false
       matrix:
@@ -195,7 +192,6 @@ jobs:
     name: high-rtt-netem (${{ matrix.rtt }} ms, ${{ matrix.cc }})
     needs: [build-yipd]
     runs-on: ubuntu-24.04
-    environment: benchmark-approval
     strategy:
       fail-fast: false
       matrix:
@@ -252,7 +248,6 @@ jobs:
     name: scp-transfer-netem
     needs: [build-yipd]
     runs-on: ubuntu-24.04
-    environment: benchmark-approval
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -317,7 +312,6 @@ jobs:
     name: pipeline-vs-poll
     needs: [build-yipd]
     runs-on: ubuntu-24.04
-    environment: benchmark-approval
     steps:
       - uses: actions/checkout@v4
       - name: Install networking tools
@@ -357,7 +351,6 @@ jobs:
     name: high-rtt-contenders (${{ matrix.rtt }} ms, ${{ matrix.loss }}% loss, ${{ matrix.cc }})
     needs: [build-yipd]
     runs-on: ubuntu-24.04
-    environment: benchmark-approval
     strategy:
       fail-fast: false
       matrix:

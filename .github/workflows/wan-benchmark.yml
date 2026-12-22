@@ -31,7 +31,10 @@ permissions: {}
 jobs:
   wan-benchmark:
     runs-on: ubuntu-22.04
-    environment: benchmark-approval
+    # The AWS/SSH secrets live in the wan-aws environment: a required reviewer
+    # approves each run, and only main may deploy to it. results-pr holds no
+    # secrets and uses no environment.
+    environment: wan-aws
     permissions:
       contents: read
     outputs:
