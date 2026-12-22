@@ -3,6 +3,10 @@ Description=yip self-hosted coordination service
 After=network.target network-online.target
 Wants=network-online.target
 Documentation=https://github.com/femboyisp/yip
+# Stop retrying after 5 failed starts in 5 minutes (a database it cannot
+# open, say) instead of restarting forever; systemctl reset-failed clears it.
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -44,6 +48,13 @@ RestrictRealtime=true
 RestrictNamespaces=true
 LockPersonality=true
 MemoryDenyWriteExecute=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 
 # The database and the keys created beside it (netmap and relay signing keys)
 # live in /var/lib/yip-ctrl, owned by yip-ctrl and the only writable path.

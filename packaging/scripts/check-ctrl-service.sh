@@ -25,10 +25,24 @@ if chroot --help 2>&1 | grep -q userspec; then
 else
     su -s /bin/sh yip-ctrl -c "$serve" 2>/tmp/ctrl.err &
 fi
-sleep 2
+# Wait until it is serving: the process is up and has created its database
+# and netmap key (it does both before listening). Up to 20 s, for slow CI.
 pid=
-for p in /proc/[0-9]*; do
-    [ "$(cat "$p/comm" 2>/dev/null)" = yip-ctrl ] && pid=${p#/proc/}
+i=0
+while [ "$i" -lt 100 ]; do
+    pid=
+    for p in /proc/[0-9]*; do
+        [ "$(cat "$p/comm" 2>/dev/null)" = yip-ctrl ] && pid=${p#/proc/}
+    done
+    if [ -n "$pid" ] && [ -f /var/lib/yip-ctrl/ctrl.db ] && [ -f /var/lib/yip-ctrl/ctrl.db.netmap-key ]; then
+        break
+    fi
+    # It exited (a bad token, an unwritable directory): no use waiting.
+    if [ -z "$pid" ] && [ "$i" -gt 5 ]; then
+        break
+    fi
+    i=$((i + 1))
+    sleep 0.2
 done
 if [ -z "$pid" ]; then
     echo "yip-ctrl is not running as the service user:" >&2

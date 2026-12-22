@@ -396,6 +396,36 @@ case "$DETECTED_INIT" in
         ;;
 esac
 
+# --- 8. The yip-ctrl service user ---
+# The service runs as the unprivileged yip-ctrl user, which owns
+# /var/lib/yip-ctrl and, as a group, may read /etc/yip-ctrl/admin-token
+# (as contrib/sysusers/yip-ctrl.conf and contrib/tmpfiles/yip-ctrl.conf
+# describe). Created with privileges only, when a service was installed.
+create_ctrl_user() {
+    if ! getent passwd yip-ctrl >/dev/null 2>&1; then
+        nologin=$(command -v nologin 2>/dev/null || echo /bin/false)
+        if command -v useradd >/dev/null 2>&1; then
+            $SUDO useradd -r -U -d /var/lib/yip-ctrl -M -s "$nologin" -c "yip coordination service" yip-ctrl || return 1
+        elif command -v adduser >/dev/null 2>&1; then
+            # BusyBox (Alpine): the group first, then a system user in it.
+            getent group yip-ctrl >/dev/null 2>&1 || $SUDO addgroup -S yip-ctrl || return 1
+            $SUDO adduser -S -D -H -h /var/lib/yip-ctrl -s "$nologin" -G yip-ctrl -g "yip coordination service" yip-ctrl || return 1
+        else
+            return 1
+        fi
+        echo "Created the yip-ctrl system user."
+    fi
+    [ -d /etc/yip-ctrl ] || $SUDO install -d -m 0750 -o root -g yip-ctrl /etc/yip-ctrl || return 1
+    [ -d /var/lib/yip-ctrl ] || $SUDO install -d -m 0700 -o yip-ctrl -g yip-ctrl /var/lib/yip-ctrl || return 1
+}
+case " $INSTALL_BINS " in
+    *" yip-ctrl "*)
+        if [ "$DETECTED_INIT" != none ] && { [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; }; then
+            create_ctrl_user || echo "Warning: could not create the yip-ctrl user or its directories." >&2
+        fi
+        ;;
+esac
+
 echo ""
 echo "Installation complete!"
 echo "Binaries: $BINDIR/{$(echo "$INSTALL_BINS" | sed 's/ /, /g')}"
@@ -404,8 +434,13 @@ case " $INSTALL_BINS " in
     *" yip-ctrl "*)
         if ! getent passwd yip-ctrl >/dev/null 2>&1; then
             echo "Note: the yip-ctrl service runs as the yip-ctrl user, which does not exist yet."
-            echo "      Create it before enabling the service, e.g.:"
-            echo "      useradd -r -U -d /var/lib/yip-ctrl -M -s /usr/sbin/nologin yip-ctrl"
+            echo "      Create it and its directories (as root) before enabling the service:"
+            echo "        useradd -r -U -d /var/lib/yip-ctrl -M -s /usr/sbin/nologin yip-ctrl"
+            echo "      or, on Alpine/BusyBox:"
+            echo "        addgroup -S yip-ctrl && adduser -S -D -H -h /var/lib/yip-ctrl -s /sbin/nologin -G yip-ctrl yip-ctrl"
+            echo "      then:"
+            echo "        install -d -m 0750 -o root -g yip-ctrl /etc/yip-ctrl"
+            echo "        install -d -m 0700 -o yip-ctrl -g yip-ctrl /var/lib/yip-ctrl"
         fi
         ;;
 esac

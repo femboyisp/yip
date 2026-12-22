@@ -71,6 +71,12 @@ rustPlatform.buildRustPackage {
       sed "s#/usr/local/bin/#$out/bin/#g" "$unit" > "''${unit##*/}"
       install -Dm644 "''${unit##*/}" "$out/lib/systemd/system/''${unit##*/}"
     done
+    # The yip and yip-operators groups and the yip-ctrl user (yip-ctrl.service
+    # runs as it), and yip-ctrl's directories. On NixOS they apply when the
+    # package is in systemd.packages, with systemd-sysusers enabled
+    # (systemd.sysusers.enable); otherwise declare users.users.yip-ctrl.
+    install -Dm644 -t $out/lib/sysusers.d contrib/sysusers/yip.conf contrib/sysusers/yip-ctrl.conf
+    install -Dm644 -t $out/lib/tmpfiles.d contrib/tmpfiles/yip-ctrl.conf
   '';
 
   meta = {
