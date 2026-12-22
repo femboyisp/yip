@@ -20,7 +20,7 @@
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use yip_membership::cert::{verify_cert, Cert, TAG_NODE_IPV4, TAG_PQ_ENCAPS_KEY};
+use yip_membership::cert::{verify_cert, Cert, TAG_NODE_IPV4, TAG_PQ_ENCAPS_KEY, TAG_V4_LEASED_AT};
 
 use crate::rpc::{
     serde_bytes_64, verify_enrollment_pop, CertTbs, EnrollmentCredential, SignedPolicy,
@@ -283,16 +283,23 @@ fn check_token(
     if token.network_id != tbs.network_id {
         return Err("bootstrap token is for a different network".into());
     }
-    check_token_tags(token, &tbs.tags)
+    check_token_tags(token, &tbs.tags, tbs.not_before)
 }
 
 /// A token-enrolled certificate may carry the node's own post-quantum key
 /// (once) and the token's IPv4 address (exactly, and only if the token has
-/// one). Anything else, advertised routes included, needs an offline
-/// `yip-ca sign-cert`.
-fn check_token_tags(token: &BootstrapToken, tags: &[(u8, Vec<u8>)]) -> Result<(), String> {
+/// one) with its lease time, which must be the certificate's `not_before`:
+/// mesh peers give a contested address to the latest lease, and a renewal
+/// keeps the tag, so only a new lease can move an address. Anything else,
+/// advertised routes included, needs an offline `yip-ca sign-cert`.
+fn check_token_tags(
+    token: &BootstrapToken,
+    tags: &[(u8, Vec<u8>)],
+    not_before: u64,
+) -> Result<(), String> {
     let mut seen_pq = false;
     let mut seen_ipv4 = false;
+    let mut seen_lease = false;
     for (tag, value) in tags {
         match *tag {
             TAG_PQ_ENCAPS_KEY if !seen_pq => {
@@ -315,7 +322,16 @@ fn check_token_tags(token: &BootstrapToken, tags: &[(u8, Vec<u8>)]) -> Result<()
                     return Err("IPv4 address differs from the bootstrap token's".into());
                 }
             }
-            TAG_PQ_ENCAPS_KEY | TAG_NODE_IPV4 => {
+            TAG_V4_LEASED_AT if !seen_lease => {
+                seen_lease = true;
+                if token.node_ipv4.is_none() {
+                    return Err("bootstrap token assigns no IPv4 address to lease".into());
+                }
+                if *value != not_before.to_be_bytes() {
+                    return Err("IPv4 lease time is not the certificate's start".into());
+                }
+            }
+            TAG_PQ_ENCAPS_KEY | TAG_NODE_IPV4 | TAG_V4_LEASED_AT => {
                 return Err(format!("certificate tag {tag} appears twice"));
             }
             other => {
@@ -327,6 +343,9 @@ fn check_token_tags(token: &BootstrapToken, tags: &[(u8, Vec<u8>)]) -> Result<()
     }
     if token.node_ipv4.is_some() && !seen_ipv4 {
         return Err("certificate is missing the bootstrap token's IPv4 address".into());
+    }
+    if token.node_ipv4.is_some() && !seen_lease {
+        return Err("certificate is missing the IPv4 address's lease time".into());
     }
     Ok(())
 }
@@ -494,6 +513,12 @@ mod tests {
         (TAG_NODE_IPV4, v)
     }
 
+    /// The lease time of an IPv4 address leased at the fixture's
+    /// `not_before`.
+    fn lease_tag(at: u64) -> (u8, Vec<u8>) {
+        (TAG_V4_LEASED_AT, at.to_be_bytes().to_vec())
+    }
+
     fn refused(r: Result<(), String>, why: &str) {
         let err = r.expect_err("request must be refused");
         assert!(err.contains(why), "refused for {err:?}, expected {why:?}");
@@ -521,6 +546,7 @@ mod tests {
         let tbs = f.tbs(vec![
             (TAG_PQ_ENCAPS_KEY, vec![0xaa; 1184]),
             ipv4_tag([10, 0, 0, 5], 24),
+            lease_tag(NOW - 60),
         ]);
         check(
             &f,
@@ -644,6 +670,51 @@ mod tests {
         );
     }
 
+    /// The address's lease time is the certificate's start, given once,
+    /// and only with the token's address: a renewal keeps it, so only a new
+    /// lease can make a mesh peer give a reassigned address to this node.
+    #[test]
+    fn a_tokens_address_carries_its_lease_time() {
+        let f = fixture();
+        let with = EnrollmentCredential::BootstrapToken(f.token(Some(([10, 0, 0, 5], 24))));
+        let without = EnrollmentCredential::BootstrapToken(f.token(None));
+        let ip = ipv4_tag([10, 0, 0, 5], 24);
+        let nb = f.tbs(vec![]).not_before;
+        check(
+            &f,
+            &f.policy(),
+            &f.tbs(vec![ip.clone(), lease_tag(nb)]),
+            &with,
+        )
+        .unwrap();
+        refused(
+            check(&f, &f.policy(), &f.tbs(vec![ip.clone()]), &with),
+            "lease time",
+        );
+        for wrong in [nb - 1, nb + 1, 0] {
+            refused(
+                check(
+                    &f,
+                    &f.policy(),
+                    &f.tbs(vec![ip.clone(), lease_tag(wrong)]),
+                    &with,
+                ),
+                "not the certificate's start",
+            );
+        }
+        let short = f.tbs(vec![ip.clone(), (TAG_V4_LEASED_AT, vec![0; 4])]);
+        refused(
+            check(&f, &f.policy(), &short, &with),
+            "not the certificate's start",
+        );
+        refused(
+            check(&f, &f.policy(), &f.tbs(vec![lease_tag(nb)]), &without),
+            "no IPv4 address to lease",
+        );
+        let twice = f.tbs(vec![ip, lease_tag(nb), lease_tag(nb)]);
+        refused(check(&f, &f.policy(), &twice, &with), "twice");
+    }
+
     #[test]
     fn a_token_cannot_add_routes_unknown_tags_or_duplicates() {
         let f = fixture();
@@ -691,6 +762,28 @@ mod tests {
                 ipv4_tag([10, 0, 0, 5], 24),
                 (TAG_ADVERTISED_ROUTES_V4, vec![0]),
             ],
+        ] {
+            let tbs = f.tbs(tags);
+            refused(
+                check(&f, &f.policy(), &tbs, &f.renewal(cert.clone(), &tbs)),
+                "keep",
+            );
+        }
+    }
+
+    /// A renewal keeps the lease time it was issued with, however much later
+    /// it starts, and cannot refresh it (or drop it).
+    #[test]
+    fn a_renewal_keeps_the_original_lease_time() {
+        let f = fixture();
+        let leased = vec![ipv4_tag([10, 0, 0, 5], 24), lease_tag(NOW - 5_000)];
+        let cert = f.cert(&f.ca, leased.clone(), NOW + 1_000);
+        let tbs = f.tbs(leased);
+        check(&f, &f.policy(), &tbs, &f.renewal(cert.clone(), &tbs)).unwrap();
+        let nb = tbs.not_before;
+        for tags in [
+            vec![ipv4_tag([10, 0, 0, 5], 24), lease_tag(nb)],
+            vec![ipv4_tag([10, 0, 0, 5], 24)],
         ] {
             let tbs = f.tbs(tags);
             refused(
