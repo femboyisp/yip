@@ -917,8 +917,9 @@ fn obf_msg2_from_root(seen_as: &str, routes: u8) -> (Node, Node, Vec<u8>, u8, us
 /// IPv6 field would (1430 bytes); the root leaves it out.
 #[test]
 fn an_obfuscated_msg2_keeps_room_for_padding_with_an_ipv6_initiator() {
-    let (_, _, wire, ptype, body_len) = obf_msg2_from_pq_root("[2001:db8:1::10]:443");
+    let (_, r1, wire, ptype, body_len) = obf_msg2_from_pq_root("[2001:db8:1::10]:443");
     assert!(wire.len() <= OBF_MTU_BUDGET, "{} bytes", wire.len());
+    assert!(r1.pm.obf_report_dropped_logged, "the drop is logged");
     assert!(
         obf_pad_max(ptype, body_len + 1) > 0,
         "room for padding: a {body_len}-byte msg2"
@@ -933,6 +934,7 @@ fn an_obfuscated_msg2_past_the_budget_anyway_keeps_the_report() {
     let (mut a, r1, wire, ptype, body_len) = obf_msg2_from_root("[2606:4700::10]:443", 3);
     assert!(wire.len() > OBF_MTU_BUDGET, "{} bytes", wire.len());
     assert_eq!(obf_pad_max(ptype, body_len + 1), 0, "no padding either way");
+    assert!(!r1.pm.obf_report_dropped_logged, "nothing dropped");
     let _ = a.pm.on_udp(r1.ep, &wire, 0);
     let i = a.pm.index_of_pubkey(&r1.kp.public).unwrap();
     assert!(matches!(
@@ -1433,6 +1435,17 @@ fn a_worker_shard_routes_a_mesh_ipv4_only_while_shard_0_does() {
     assert_eq!(worker.route_table_v4.lookup(CLAIMED_V4), Some(m.kp.public));
     to_worker(&mut a, &mut worker);
     assert_eq!(worker.route_table_v4.lookup(CLAIMED_V4), None);
+    // A single-shard node has no workers to tell.
+    let (mut a, mut m) = claimed_v4_pair(100);
+    assert!(dial(&mut a, &mut m, "203.0.113.41:443", 0));
+    let dir = a.pm.membership.as_mut().unwrap();
+    assert!(dir.ingest_record(v4_record_seq(RIVAL_PK, 43, CLAIMED_V4, 300, 2), now_secs()));
+    a.pm.reconcile_v4_owners();
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), None);
+    assert!(!a
+        .pm
+        .drain_shard_msgs()
+        .any(|m| matches!(m, crate::sharding::ShardMsg::CertRoutesV4 { .. })));
 }
 
 /// An IPv4 packet from `a` to `dst`.
@@ -1547,7 +1560,8 @@ fn a_reload_that_configures_a_discovered_peer_pins_its_endpoint() {
         hex(&b.public)
     );
     std::fs::write(&conf, &with_b).unwrap();
-    a.pm.reload_config(Some(conf.to_str().unwrap())).unwrap();
+    let report = a.pm.reload_config(Some(conf.to_str().unwrap())).unwrap();
+    assert_eq!(report.preserved_peers, 1, "b, already known");
     let i = a.pm.index_of_pubkey(&b.public).unwrap();
     assert!(a.pm.peers[i].is_static);
     assert!(a.pm.peers[i].configured_endpoint);

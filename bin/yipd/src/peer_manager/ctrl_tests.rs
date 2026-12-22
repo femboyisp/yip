@@ -484,6 +484,25 @@ fn the_controller_takes_over_a_peer_only_discovered_through_the_mesh() {
     assert!(pm.peers[i].configured_endpoint);
     assert!(!pm.dial_candidates.contains_key(&found));
 
+    // A peer added at runtime with an endpoint (`yipctl add-peer`) is the
+    // operator's too, though not in the config file.
+    let ca2 = SigningKey::from_bytes(&[42; 32]);
+    let mut pm2 = ca_pm(&ca2);
+    let added = generate_keypair().public;
+    pm2.add_peer(PeerConfig {
+        public_key: added,
+        endpoint: Some(sa("198.51.100.31:443")),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    })
+    .unwrap();
+    let mut pa = ctrl_peer(added, Some("10.55.0.8/32"), &[]);
+    pa.cert_hex = Some(signed_cert(&ca2, added, Some("10.55.0.8/24"), &[]));
+    let vetted = pm2.apply_netmap_delta(&delta(true, vec![pa], vec![]));
+    assert!(vetted.upsert_peers.is_empty());
+    assert!(!pm2.is_ctrl_peer(&added));
+
     // A peer from the config file is still the operator's.
     let s = generate_keypair().public;
     let mut pm = static_pm(s);

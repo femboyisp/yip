@@ -138,6 +138,28 @@ async fn a_token_enrols_a_node_and_its_cert_renews() {
     verify_cert(&renewed, &[ca.root_pk], &NET, &node_id, now, 10).unwrap();
 }
 
+/// A token without an address: the cert carries no lease time either (the
+/// CA would refuse one with nothing to lease), only the node's own tags.
+#[tokio::test]
+async fn a_token_without_an_address_gets_no_lease_time() {
+    let ca = start_ca().await;
+    let node_sign = SigningKey::from_bytes(&[0x31; 32]);
+    let node_id = [0x44; 32];
+    let tags = vec![(TAG_PQ_ENCAPS_KEY, vec![0xaa; 1184])];
+    let request = CertRequest {
+        member_pubkey: node_id,
+        network_id: NET,
+        tags: tags.clone(),
+        ttl_secs: 3_600,
+    };
+    let token = token_for(&ca, node_id, &node_sign, None);
+    let cert = enroll_node(ca.addr, &node_sign, request, EnrollAuth::Token(token))
+        .await
+        .expect("a token enrolment without an address must succeed");
+    assert_eq!(cert.tags, tags);
+    assert_eq!(cert.v4_leased_at(), None);
+}
+
 #[tokio::test]
 async fn a_token_for_another_node_is_refused() {
     let ca = start_ca().await;

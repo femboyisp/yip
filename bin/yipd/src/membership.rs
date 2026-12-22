@@ -1759,6 +1759,50 @@ mod tests {
 
     /// The owner leaves (evicted, or its cert expires): the address goes
     /// to the next-newest claimant, not left pointing at nobody.
+    /// Our own record is never evicted, but once our cert has expired (past
+    /// `not_after` and the skew) it owns no mesh IPv4 in our directory, and
+    /// a valid claimant arriving later owns it instead.
+    #[test]
+    fn an_expired_cert_owns_no_ipv4_even_unswept() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let v4 = std::net::Ipv4Addr::new(10, 99, 0, 9);
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+        let mut own = make_cert(
+            &ca,
+            [10u8; 32],
+            sk.verifying_key().to_bytes(),
+            net,
+            0,
+            1_000,
+        );
+        own.set_node_ipv4(v4, 24);
+        own.set_v4_leased_at(0);
+        own.ca_sig = ca.sign(&cert_signing_body(&own)).to_bytes();
+        let mut m = Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            net,
+            own,
+            sk.to_bytes(),
+            empty_roots(),
+            vec![],
+        );
+        let edge = 1_000 + clock_skew_secs();
+        m.sweep(edge);
+        assert_eq!(
+            m.v4_claim(&v4),
+            V4Claim::Owner([10u8; 32]),
+            "valid to the second"
+        );
+        m.sweep(edge + 1);
+        assert!(m.record_for(&[10u8; 32]).is_some(), "ours is kept");
+        assert_eq!(m.v4_claim(&v4), V4Claim::Contested, "but owns nothing");
+        // An older lease, still valid, now wins over the expired newer one.
+        let other = leased_v4_record(&ca, net, v4, 30, 100, None, 1);
+        assert!(m.ingest_record(other, edge + 1));
+        assert_eq!(m.v4_claim(&v4), V4Claim::Owner([30u8; 32]));
+    }
+
     #[test]
     fn the_ipv4_owner_is_recomputed_when_the_winner_leaves() {
         let ca = ca_key(1);
