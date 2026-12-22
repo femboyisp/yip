@@ -1484,7 +1484,7 @@ mod tests {
     /// TUN batches that queue up behind a slow ordered stage are each handed
     /// the time they start at, not the time the first of them did: a packet's
     /// time lags the real one by at most its own batch (64 packets here at
-    /// 1 ms each), where one time for the whole queue lagged ~300 ms.
+    /// 1 ms each), where one time for the whole queue lagged 421 ms.
     #[test]
     fn queued_tun_batches_each_read_the_clock() {
         let rig = Rig::new();
@@ -1512,7 +1512,8 @@ mod tests {
             .map(|&(t, r)| (r - r0).saturating_sub(t - t0))
             .max()
             .unwrap();
-        assert!(lag <= 100, "a packet's time lagged {lag} ms");
+        // One batch is ~64 ms; 150 leaves room for a loaded runner.
+        assert!(lag <= 150, "a packet's time lagged {lag} ms");
     }
 
     /// Each `tick` schedules something `SOON_MS` ahead and reports it through

@@ -1340,9 +1340,10 @@ pub fn run_poll<D: Dispatch>(
             return Err(e);
         }
 
-        let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-
         for ev in &events[..usize::try_from(nfds).expect("non-negative nfds fits usize")] {
+            // Read per event: a drain can take tens of ms, and the next one
+            // must not start from the time before it.
+            let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
             let ready_fd = ev.u64 as RawFd;
             if ready_fd == udp_fd {
                 if let Err(e) = drain_udp(
@@ -2056,6 +2057,91 @@ mod tests {
         assert!(d.stamps.windows(2).all(|w| w[0] <= w[1]));
         let last = *d.stamps.last().unwrap();
         assert!(last >= 5_000 + 40, "last datagram stamped {last}");
+    }
+
+    /// Records every time it is handed, and ends `run_poll` at its first tick
+    /// by queuing a datagram the IPv4 socket cannot send.
+    struct OneWakeup(SlowStamps);
+
+    impl Dispatch for OneWakeup {
+        fn on_udp(
+            &mut self,
+            src: SocketAddr,
+            dg: &[u8],
+            now_ms: u64,
+            out: &mut Vec<EgressDatagram>,
+        ) -> DispatchOut<'_> {
+            self.0.on_udp(src, dg, now_ms, out)
+        }
+
+        fn on_tun(&mut self, inner: &[u8], now_ms: u64, out: &mut Vec<EgressDatagram>) {
+            self.0.on_tun(inner, now_ms, out);
+        }
+
+        fn finish_tun(&mut self, now_ms: u64, _out: &mut Vec<EgressDatagram>) {
+            self.0.stamps.push(now_ms);
+        }
+
+        fn tick(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>) {
+            self.0.stamps.push(now_ms);
+            out.push(EgressDatagram {
+                fate: 0,
+                dst: "[::1]:9".parse().unwrap(),
+                bytes: vec![0],
+                df_clear: false,
+            });
+        }
+    }
+
+    /// The UDP and TUN drains of one wakeup: the second starts from the time
+    /// the first ended at, not from the wakeup's, so times never go back.
+    #[test]
+    fn run_poll_times_never_go_back_across_one_wakeup() {
+        use std::os::fd::IntoRawFd;
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        crate::set_socket_buffers(&sock, 4 << 20).unwrap();
+        let me = sock.local_addr().unwrap();
+        for _ in 0..256 {
+            sock.send_to(&[1; 32], me).unwrap();
+        }
+        let udp_fd = sock.into_raw_fd();
+        // A pipe stands in for the TUN device, holding more than one wakeup
+        // reads (256 reads of up to `MAX_WIRE_DATAGRAM`).
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array.
+        let made = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK) };
+        assert_eq!(made, 0);
+        let (tun_rd, tun_wr) = (fds[0], fds[1]);
+        // SAFETY: `tun_wr` is an open pipe fd.
+        unsafe { libc::fcntl(tun_wr, libc::F_SETPIPE_SZ, 1 << 20) };
+        let chunk = [0u8; MAX_WIRE_DATAGRAM];
+        let mut queued = 0;
+        while queued < 300 * MAX_WIRE_DATAGRAM {
+            // SAFETY: `tun_wr` is open and `chunk` is valid for its length.
+            let n = unsafe { libc::write(tun_wr, chunk.as_ptr().cast(), chunk.len()) };
+            if n <= 0 {
+                break;
+            }
+            queued += usize::try_from(n).unwrap();
+        }
+        assert!(
+            queued > 256 * MAX_WIRE_DATAGRAM,
+            "pipe holds {queued} bytes"
+        );
+
+        let mut d = OneWakeup(slow_stamps());
+        assert!(run_poll(udp_fd, tun_rd, false, false, &mut d).is_err());
+        // SAFETY: all three are open and owned here.
+        unsafe {
+            libc::close(udp_fd);
+            libc::close(tun_rd);
+            libc::close(tun_wr);
+        }
+        let stamps = &d.0.stamps;
+        assert!(stamps.len() > 400, "{} stamps", stamps.len());
+        let back = stamps.windows(2).position(|w| w[1] < w[0]);
+        assert_eq!(back, None, "time went back: {stamps:?}");
+        assert!(*stamps.last().unwrap() >= 100, "two ~77 ms drains");
     }
 
     /// A TUN device that always has another packet must not keep the driver from

@@ -359,6 +359,42 @@ fn starts_sessions(shard_id: usize) -> bool {
     shard_id == 0
 }
 
+/// What a shard does with a packet read from TUN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TunPacketStep {
+    /// The peer has a session: seal and send it.
+    Send,
+    /// No session yet, and this shard starts them: handshake.
+    StartSession,
+    /// No session yet: shard 0 starts it.
+    PassToShardZero,
+}
+
+fn tun_packet_step(established: bool, shard_id: usize) -> TunPacketStep {
+    if established {
+        TunPacketStep::Send
+    } else if starts_sessions(shard_id) {
+        TunPacketStep::StartSession
+    } else {
+        TunPacketStep::PassToShardZero
+    }
+}
+
+/// Counts `n` packets handled on the shard loop's clock, moving `now_ms` on
+/// whenever the clock is read again (every [`CLOCK_REFRESH_PACKETS`]).
+///
+/// [`CLOCK_REFRESH_PACKETS`]: yip_io::poll::CLOCK_REFRESH_PACKETS
+fn count_packets(
+    clock: &mut yip_io::poll::BurstClock,
+    n: u32,
+    now_ms: &mut u64,
+    now: impl FnOnce() -> std::time::Instant,
+) {
+    if let Some(ms) = clock.after_packets(n, now) {
+        *now_ms = ms;
+    }
+}
+
 /// Whether a worker's batch of egress datagrams is due to be sent.
 fn egress_batch_full(len: usize) -> bool {
     len >= yip_io::batch::BATCH_SIZE
@@ -1548,11 +1584,12 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     let dg = &rx_datagrams[i];
                                     let payload = &rx_buffers[i][..dg.len];
 
-                                    if let Some(ms) =
-                                        clock.after_packets(1, std::time::Instant::now)
-                                    {
-                                        cached_now_ms = ms;
-                                    }
+                                    count_packets(
+                                        &mut clock,
+                                        1,
+                                        &mut cached_now_ms,
+                                        std::time::Instant::now,
+                                    );
                                     let out = match manager.on_udp_for_shard(
                                         shard_id,
                                         dg.src,
@@ -1622,8 +1659,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                              egress_buf: &mut Vec<yip_io::poll::EgressDatagram>,
                              gso_scratch: &mut yip_io::poll::GsoScratch,
                              xdp: &mut Option<XdpPath>| {
-                                if !mgr.is_tun_target_established(pkt) {
-                                    if starts_sessions(shard_id) {
+                                match tun_packet_step(mgr.is_tun_target_established(pkt), shard_id)
+                                {
+                                    TunPacketStep::StartSession => {
                                         let egress = mgr.on_tun(pkt, now_ms);
                                         egress_buf.clear();
                                         egress_buf.extend_from_slice(egress);
@@ -1651,10 +1689,15 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                 }
                                             }
                                         }
-                                    } else if let Some(Some(ref tx)) = tx_chans.first() {
-                                        push_spsc(tx, ShardMsg::Packet(pkt.to_vec()));
+                                        return;
                                     }
-                                    return;
+                                    TunPacketStep::PassToShardZero => {
+                                        if let Some(Some(ref tx)) = tx_chans.first() {
+                                            push_spsc(tx, ShardMsg::Packet(pkt.to_vec()));
+                                        }
+                                        return;
+                                    }
+                                    TunPacketStep::Send => {}
                                 }
 
                                 mgr.on_tun_into(pkt, now_ms, egress_buf);
@@ -1691,11 +1734,12 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             for &(s, l) in &split_offs {
                                                 packets_this_iter =
                                                     packets_this_iter.wrapping_add(1);
-                                                if let Some(ms) =
-                                                    clock.after_packets(1, std::time::Instant::now)
-                                                {
-                                                    cached_now_ms = ms;
-                                                }
+                                                count_packets(
+                                                    &mut clock,
+                                                    1,
+                                                    &mut cached_now_ms,
+                                                    std::time::Instant::now,
+                                                );
                                                 let now_ms = cached_now_ms;
                                                 ack_compressor.push(&split_out[s..s + l], |p| {
                                                     dispatch_pkt(
@@ -1711,11 +1755,12 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             }
                                         } else {
                                             packets_this_iter = packets_this_iter.wrapping_add(1);
-                                            if let Some(ms) =
-                                                clock.after_packets(1, std::time::Instant::now)
-                                            {
-                                                cached_now_ms = ms;
-                                            }
+                                            count_packets(
+                                                &mut clock,
+                                                1,
+                                                &mut cached_now_ms,
+                                                std::time::Instant::now,
+                                            );
                                             let now_ms = cached_now_ms;
                                             ack_compressor.push(&tun_buf[vnet_len..n], |p| {
                                                 dispatch_pkt(
@@ -1782,11 +1827,20 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                             }
                             drained_total = drained_total.saturating_add(count);
                             packets_this_iter = packets_this_iter.wrapping_add(count as u64);
+                            count_packets(
+                                &mut clock,
+                                u32::try_from(count).unwrap_or(u32::MAX),
+                                &mut cached_now_ms,
+                                std::time::Instant::now,
+                            );
                             for msg in &spsc_batch {
                                 match msg {
                                     ShardMsg::Packet(pkt) => {
-                                        if !manager.is_tun_target_established(pkt) {
-                                            if starts_sessions(shard_id) {
+                                        match tun_packet_step(
+                                            manager.is_tun_target_established(pkt),
+                                            shard_id,
+                                        ) {
+                                            TunPacketStep::StartSession => {
                                                 let egress = manager.on_tun(pkt, cached_now_ms);
                                                 egress_batch.clear();
                                                 egress_batch.extend_from_slice(egress);
@@ -1825,15 +1879,18 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                     }
                                                 }
                                             }
-                                        } else {
-                                            manager.on_tun_into(
-                                                pkt,
-                                                cached_now_ms,
-                                                &mut egress_batch,
-                                            );
-                                            if egress_batch_full(egress_batch.len()) {
-                                                let send_fd =
-                                                    if let Some(first_dg) = egress_batch.first() {
+                                            // Only shard 0 starts sessions, and only it is sent such packets.
+                                            TunPacketStep::PassToShardZero => {}
+                                            TunPacketStep::Send => {
+                                                manager.on_tun_into(
+                                                    pkt,
+                                                    cached_now_ms,
+                                                    &mut egress_batch,
+                                                );
+                                                if egress_batch_full(egress_batch.len()) {
+                                                    let send_fd = if let Some(first_dg) =
+                                                        egress_batch.first()
+                                                    {
                                                         select_egress_socket(
                                                             &sock,
                                                             &egress_pool,
@@ -1845,13 +1902,14 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                     } else {
                                                         sock_fd
                                                     };
-                                                let _ = send_udp(
-                                                    &mut xdp_path,
-                                                    send_fd,
-                                                    &mut egress_batch,
-                                                    &mut gso,
-                                                );
-                                                manager.recycle(&mut gso.recycle);
+                                                    let _ = send_udp(
+                                                        &mut xdp_path,
+                                                        send_fd,
+                                                        &mut egress_batch,
+                                                        &mut gso,
+                                                    );
+                                                    manager.recycle(&mut gso.recycle);
+                                                }
                                             }
                                         }
                                         if shard_id == 0 {
@@ -2554,16 +2612,30 @@ mod tests {
         let (mut stamps, mut truth, mut reads) = (Vec::new(), Vec::new(), 0);
         for i in 0..packets {
             let at = start + std::time::Duration::from_millis(u64::from(i / per_ms));
-            if let Some(ms) = clock.after_packets(1, || {
+            count_packets(&mut clock, 1, &mut now_ms, || {
                 reads += 1;
                 at
-            }) {
-                now_ms = ms;
-            }
+            });
             stamps.push(now_ms);
             truth.push(u64::from(i / per_ms));
         }
         (stamps, truth, reads)
+    }
+
+    /// Inbox batches count as their packets: a full one reads the clock, a
+    /// small one waits for the next to make up the count.
+    #[test]
+    fn count_packets_moves_the_time_on_per_batch() {
+        let start = std::time::Instant::now();
+        let later = |ms| start + std::time::Duration::from_millis(ms);
+        let mut clock = yip_io::poll::BurstClock::new(start, 1_000);
+        let mut now_ms = clock.read(start);
+        count_packets(&mut clock, 128, &mut now_ms, || later(7));
+        assert_eq!(now_ms, 1_007);
+        count_packets(&mut clock, 32, &mut now_ms, || later(9));
+        assert_eq!(now_ms, 1_007, "32 packets do not read the clock");
+        count_packets(&mut clock, 32, &mut now_ms, || later(12));
+        assert_eq!(now_ms, 1_012, "64 do");
     }
 
     #[test]
@@ -3595,6 +3667,10 @@ mod tests {
         assert!(starts_sessions(0));
         assert!(!starts_sessions(1));
         assert!(!starts_sessions(3));
+        assert_eq!(tun_packet_step(true, 0), TunPacketStep::Send);
+        assert_eq!(tun_packet_step(true, 2), TunPacketStep::Send);
+        assert_eq!(tun_packet_step(false, 0), TunPacketStep::StartSession);
+        assert_eq!(tun_packet_step(false, 2), TunPacketStep::PassToShardZero);
 
         let full = yip_io::batch::BATCH_SIZE;
         assert_eq!(full, 32);
