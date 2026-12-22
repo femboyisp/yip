@@ -1526,6 +1526,15 @@ impl XskSocket {
                 )
             };
             if bind_succeeded(rc) {
+                // `sg` follows this attempt's flags only. The kernel can be
+                // more permissive: `xp_assign_dev` sets the UMEM's SG flag
+                // before it refuses a multi-buffer zero-copy bind and never
+                // clears it, so a plain bind after that leaves the kernel
+                // socket multi-buffer while we record single-buffer. That is
+                // harmless: single-buffer is the stricter side (one TX
+                // segment per frame, and the filter redirects only frames
+                // that fit one chunk), and recording multi-buffer instead
+                // would be wrong when the refusal came before that flag.
                 let (mode, sg, need_wakeup) = bind_outcome(flags);
                 let fd = sock_guard.into_raw();
                 return Ok(Self {

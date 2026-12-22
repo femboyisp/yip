@@ -2237,9 +2237,9 @@ mod tests {
         // attach modes, and which shard reads which queue.
         let summary = XdpSummary {
             ifname: "ens5".to_string(),
-            configured_mode: crate::control::XdpMode::Generic,
+            configured_mode: crate::control::XdpMode::Native,
             bound_mode: XskBindMode::Copy,
-            attached_mode: "generic",
+            attached_mode: "native",
             tx_budget: 2048,
             queues: 2,
             shard_queues: vec![vec![0], vec![1], vec![]],
@@ -2251,12 +2251,12 @@ mod tests {
             frags_refused: None,
             zero_copy_refused: None,
         };
-        let up = xdp_startup_note(Some("ens5"), Some("generic"), Some(Ok(&summary)));
+        let up = xdp_startup_note(Some("ens5"), Some("native"), Some(Ok(&summary)));
         assert_eq!(
             up,
-            "yipd: driver=xdp (xdp_mode=generic): AF_XDP data path on ens5: 2 RX queues, \
+            "yipd: driver=xdp (xdp_mode=native): AF_XDP data path on ens5: 2 RX queues, \
              4096-byte chunks, sockets bound in copy mode (multi-buffer, need-wakeup), XDP \
-             program attached in generic mode (frags-aware), 2048 frames per TX kick; queues \
+             program attached in native mode (frags-aware), 2048 frames per TX kick; queues \
              by shard: shard 0: 0; shard 1: 1; shard 2: none (kernel socket only)"
         );
         // A kernel without multi-buffer or need-wakeup, and a program
@@ -2268,6 +2268,8 @@ mod tests {
             frags_refused: None,
             queues: 1,
             chunk_size: 2048,
+            configured_mode: crate::control::XdpMode::Generic,
+            attached_mode: "generic",
             ..summary.clone()
         };
         let up = xdp_startup_note(Some("ens5"), Some("generic"), Some(Ok(&old)));

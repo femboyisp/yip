@@ -658,7 +658,9 @@ impl XskQueue {
         let built = build(&mut scratch);
         let res = match built {
             Some(len) => {
-                let mut first = true;
+                // Count what was built, not what was reserved: a frame that
+                // came out shorter than `flen` takes fewer chunks.
+                let mut pushed = 0;
                 for (off, n, options) in chain::split(len, cs) {
                     // `tx_free` holds at least `segs` chunks (checked above),
                     // and `len <= flen` needs no more than that.
@@ -670,16 +672,16 @@ impl XskQueue {
                         .copy_from_slice(&scratch[off..off + n]);
                     let i = self.chunk_index(chunk);
                     if let Some(slot) = self.tx_payload.get_mut(i) {
-                        *slot = if first { payload } else { TX_CONT };
+                        *slot = if pushed == 0 { payload } else { TX_CONT };
                     }
-                    first = false;
+                    pushed += 1;
                     self.tx_pending.push(libc::xdp_desc {
                         addr: chunk,
                         len: n as u32,
                         options,
                     });
                 }
-                Ok(segs)
+                Ok(pushed)
             }
             None => Err(StageErr::Build),
         };
@@ -3486,6 +3488,27 @@ mod tests {
             Ok(1)
         );
         assert_eq!((done.packets, r.k[0].comp.len()), (2, 0));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_frame_built_shorter_than_reserved_counts_the_chunks_it_took() {
+        let mut r = rig_mb(cfg(4, 2048), true, false);
+        let q = &mut r.path.queues[0];
+        let mut done = Done::default();
+        // Reserved for two chunks, built into one.
+        assert_eq!(
+            q.stage_tx(10, 2072, &mut done, |b| Some(b.len().min(52))),
+            Ok(1)
+        );
+        assert_eq!((q.tx_pending.len(), q.tx_free.len()), (1, 3));
+        assert_eq!(q.tx_pending[0].len, 52);
+        assert_eq!(q.tx_payload[q.chunk_index(q.tx_pending[0].addr)], 10);
+        // Built into both: the second is a continuation.
+        assert_eq!(q.stage_tx(2030, 2072, &mut done, |b| Some(b.len())), Ok(2));
+        assert_eq!((q.tx_pending.len(), q.tx_free.len()), (3, 1));
+        assert_eq!(q.tx_payload[q.chunk_index(q.tx_pending[1].addr)], 2030);
+        assert_eq!(q.tx_payload[q.chunk_index(q.tx_pending[2].addr)], TX_CONT);
     }
 
     #[test]
