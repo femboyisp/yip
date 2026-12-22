@@ -451,6 +451,51 @@ fn the_route_thread_starts_only_on_shard_0_with_a_device_and_a_client() {
     );
 }
 
+/// A member this node only discovered through the mesh (gossip, not its
+/// config) is not "configured locally": the controller's entry for it
+/// takes it over, with the routes its certificate grants and the
+/// controller's endpoint. A peer from the config file stays untouched.
+#[test]
+fn the_controller_takes_over_a_peer_only_discovered_through_the_mesh() {
+    let ca = SigningKey::from_bytes(&[42; 32]);
+    let mut pm = ca_pm(&ca);
+    let found = generate_keypair().public;
+    let seen: SocketAddr = "198.51.100.30:443".parse().unwrap();
+    pm.admit_member(found, vec![seen], 0);
+    let i = pm.index_of_pubkey(&found).unwrap();
+    assert!(!pm.peers[i].is_static && !pm.peers[i].configured_endpoint);
+
+    let mut p = ctrl_peer(found, Some("10.55.0.6/32"), &["192.168.9.0/24"]);
+    p.cert_hex = Some(signed_cert(
+        &ca,
+        found,
+        Some("10.55.0.6/24"),
+        &["192.168.9.0/24"],
+    ));
+    let vetted = pm.apply_netmap_delta(&delta(true, vec![p], vec![]));
+    assert_eq!(vetted.upsert_peers.len(), 1, "not dropped as local");
+    assert!(pm.is_ctrl_peer(&found));
+    assert_eq!(
+        pm.peer_routes_v4(&found),
+        vec![v4("10.55.0.6/32"), v4("192.168.9.0/24")]
+    );
+    let i = pm.index_of_pubkey(&found).unwrap();
+    assert_eq!(pm.peers[i].endpoint, Some(sa("192.0.2.10:443")));
+    assert!(pm.peers[i].configured_endpoint);
+    assert!(!pm.dial_candidates.contains_key(&found));
+
+    // A peer from the config file is still the operator's.
+    let s = generate_keypair().public;
+    let mut pm = static_pm(s);
+    let vetted = pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(s, Some("10.55.0.7/32"), &[])],
+        vec![],
+    ));
+    assert!(vetted.upsert_peers.is_empty());
+    assert!(!pm.is_ctrl_peer(&s));
+}
+
 #[test]
 fn shard_0_forwards_what_it_vetted_and_workers_do_not() {
     let dir = crate::ctrl_state::test_dir("pm-poll");

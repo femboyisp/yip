@@ -110,7 +110,9 @@ async fn a_token_enrols_a_node_and_its_cert_renews() {
         cert.member_sign_pubkey,
         node_sign.verifying_key().to_bytes()
     );
-    assert_eq!(cert.tags, tags);
+    // The address's lease time is added at enrolment: the cert's start.
+    assert_eq!(cert.tags[..2], tags[..]);
+    assert_eq!(cert.v4_leased_at(), Some(cert.not_before));
     let now = now_unix();
     verify_cert(&cert, &[ca.root_pk], &NET, &node_id, now, 10).unwrap();
 
@@ -122,7 +124,12 @@ async fn a_token_enrols_a_node_and_its_cert_renews() {
     )
     .await
     .expect("a renewal of a valid cert must succeed");
-    assert_eq!(renewed.tags, tags, "a renewal keeps the tags");
+    assert_eq!(renewed.tags, cert.tags, "a renewal keeps the tags");
+    assert_eq!(
+        renewed.v4_leased_at(),
+        Some(cert.not_before),
+        "and the original lease time"
+    );
     assert_eq!(
         renewed.not_after - renewed.not_before,
         cert.not_after - cert.not_before,
