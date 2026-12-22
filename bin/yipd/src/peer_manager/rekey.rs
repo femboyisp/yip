@@ -25,7 +25,8 @@ impl PeerManager {
     /// `RelaySend`'s own fate is `relay_wrap`'s, moot for the inner one).
     fn push_rekey_egress(&mut self, idx: usize, dg: EgressDatagram, via_relay: bool) {
         if via_relay {
-            if let Some(d) = self.relay_wrap(idx, dg.bytes) {
+            if let Some(mut d) = self.relay_wrap(idx, dg.bytes) {
+                d.df_clear = dg.df_clear;
                 self.egress.push(d);
             }
         } else {
@@ -176,6 +177,7 @@ impl PeerManager {
                         fate: 0,
                         dst: target,
                         bytes: p,
+                        df_clear: true,
                     });
                 }
             }
@@ -224,6 +226,7 @@ impl PeerManager {
                     fate: 0,
                     dst: target,
                     bytes: p,
+                    df_clear: true,
                 });
             }
         }
@@ -358,6 +361,7 @@ impl PeerManager {
                     fate: 0,
                     dst: target_ep,
                     bytes: p,
+                    df_clear: true,
                 });
             }
         }
@@ -484,6 +488,7 @@ impl PeerManager {
                             fate: 0,
                             dst: peer_addr,
                             bytes: resp,
+                            df_clear: true,
                         },
                         via_relay,
                     );
@@ -509,6 +514,7 @@ impl PeerManager {
                     fate: 0,
                     dst: peer_addr,
                     bytes: cached,
+                    df_clear: true,
                 },
                 via_relay,
             );
@@ -570,6 +576,7 @@ impl PeerManager {
                 fate: 0,
                 dst: peer_addr,
                 bytes: resp_pkt,
+                df_clear: true,
             },
             via_relay,
         );
@@ -684,8 +691,7 @@ impl PeerManager {
         }
         if let Some(cert) = Cert::decode(responder_payload) {
             self.peers[idx].admitted_cert_not_after = Some(cert.not_after);
-            self.route_table_v4
-                .set_cert_routes_from_cert(self.peers[idx].pubkey, &cert);
+            self.install_cert_routes(self.peers[idx].pubkey, &cert);
         }
         // A direct rekey refreshes the peer's report of our address (#527);
         // through a relay, what a responder reports is not where we are.
@@ -1507,6 +1513,7 @@ mod tests {
             fate: 0,
             dst: ep_b,
             bytes: init_pkt,
+            df_clear: false,
         }];
         pm_a.obf_egress(&mut dgs);
         let wrapped_init = dgs[0].bytes.clone();

@@ -2035,6 +2035,7 @@ mod tests {
                 dst: addr_2,
                 fate: 0,
                 bytes: b"tun-egress-for-peer-2".to_vec(),
+                df_clear: false,
             }],
             ..Default::default()
         };
@@ -2129,6 +2130,7 @@ mod tests {
             dst: addr,
             fate: 0,
             bytes: b"should-be-dropped-while-connecting".to_vec(),
+            df_clear: false,
         }];
 
         // Must succeed without writing into connecting stream
@@ -2147,6 +2149,7 @@ mod tests {
             dst: "127.0.0.1:9000".parse().unwrap(),
             bytes: vec![1, 2, 3],
             fate: 0,
+            df_clear: false,
         };
 
         // DispatchOut::None
@@ -2249,6 +2252,7 @@ mod tests {
             dst: ep_a,
             bytes: vec![0x77; 64],
             fate: 0,
+            df_clear: false,
         };
         let mut sink = Vec::new();
         pm_b.queue_scheduled_egress(scheduled_dg, 200, &mut sink);

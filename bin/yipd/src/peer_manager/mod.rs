@@ -634,6 +634,10 @@ pub struct PeerManager {
     /// [`PeerManager::set_data_symbol_size`], set once before the event loop
     /// starts, like `obf_key`/`cover_traffic_ms`.
     data_symbol_size: u16,
+    /// Whether sessions run the MTU black-hole check (#536): the raw UDP
+    /// transport. QUIC turns it off ([`PeerManager::set_blackhole_check`]);
+    /// relay-reached peers never run it.
+    blackhole_check: bool,
     /// Every new `DataPlane` keeps `data_symbol_size` for life
     /// ([`DataPlane::pin_symbol_size`]): QUIC mode, where the outer QUIC MTU
     /// is fixed and sized for it (#533). Set by
@@ -1002,6 +1006,7 @@ impl PeerManager {
             scheduled_egress: VecDeque::new(),
             tun_egress_scratch: Vec::new(),
             data_symbol_size: DEFAULT_DATA_SYMBOL_SIZE,
+            blackhole_check: true,
             data_symbol_pinned: false,
             max_egress_len: None,
             relay_only,
@@ -2864,6 +2869,17 @@ impl PeerManager {
         self.data_symbol_size = s;
     }
 
+    /// Turn the MTU black-hole check off for every session: QUIC mode, where
+    /// quinn sizes datagrams and the check's raw-UDP size model is wrong.
+    pub fn set_blackhole_check(&mut self, on: bool) {
+        self.blackhole_check = on;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn blackhole_check_enabled(&self) -> bool {
+        self.blackhole_check
+    }
+
     /// Like [`PeerManager::set_data_symbol_size`], and every `DataPlane`
     /// created from now on keeps `s` for life ([`DataPlane::pin_symbol_size`]).
     /// QUIC mode (#533): its outer MTU is fixed and always carries a datagram
@@ -3001,8 +3017,7 @@ impl PeerManager {
             ctrl_send_nonce: 0,
             ctrl_replay: yip_crypto::ReplayWindow::new(),
         };
-        let routes = self.owned_v4_routes(&msg.peer_pk, msg.cert_routes_v4.clone());
-        self.route_table_v4.set_cert_routes(msg.peer_pk, routes);
+        self.install_owned_v4_routes(msg.peer_pk, msg.cert_routes_v4.clone());
         self.install_epoch(
             &msg.peer_pk,
             established,
@@ -4023,7 +4038,7 @@ impl Dispatch for PeerManager {
                 continue;
             };
             let epoch = epochs.epoch();
-            let (codec, recv_cipher, recv_phase, sizes) = epochs.current().inbound_worker_keys();
+            let (codec, recv_cipher, recv_phase) = epochs.current().inbound_worker_keys();
             let item_idx = u8::try_from(work.inbound.len()).unwrap_or(u8::MAX);
             work.inbound_by_slot[i] = item_idx;
             work.inbound.push(InboundWorkItem {
@@ -4034,10 +4049,6 @@ impl Dispatch for PeerManager {
                 codec,
                 recv_cipher,
                 recv_phase,
-                realtime_symbol_size: sizes[0],
-                ack_symbol_size: sizes[1],
-                default_symbol_size: sizes[2],
-                bulk_symbol_size: sizes[3],
                 result: InboundResult::Fallback,
             });
         }
@@ -4491,6 +4502,7 @@ impl PeerManager {
                                 dst,
                                 bytes: junk,
                                 fate: 0,
+                                df_clear: false,
                             });
                         } else {
                             let key = self.obf_key_for_egress(dst, yip_obf::JUNK_TYPE);
@@ -4504,6 +4516,7 @@ impl PeerManager {
                                         dst,
                                         bytes: masked,
                                         fate: 0,
+                                        df_clear: false,
                                     };
                                     self.queue_scheduled_egress(dg, deliver_after_ms, out);
                                 }
@@ -4592,8 +4605,7 @@ impl PeerManager {
                         // so a member that never answers captures nothing
                         // else.
                         if let Some((ip4, _)) = v4_cert.and_then(|c| c.node_ipv4()) {
-                            self.route_table_v4
-                                .set_cert_routes(info.pubkey, vec![(ip4, 32)]);
+                            self.install_owned_v4_routes(info.pubkey, vec![(ip4, 32)]);
                         }
                         self.admit_member(info.pubkey, info.endpoints, now_ms);
                         // The just-admitted peer registered `by_addr`, so this
@@ -4967,6 +4979,8 @@ impl PeerManager {
                 let new_state = match old_state {
                     PeerSessionState::Established(mut epochs) => {
                         epochs.retire_previous_if_due(now_ms);
+                        log_blackhole_fallback(epochs.current_mut());
+                        self.set_path_mtu_checks(i, relay, epochs.current_mut());
                         if let Some(pkts) = epochs.current_mut().tick(now_ms) {
                             if relay {
                                 let owned: Vec<Vec<u8>> =
@@ -4982,6 +4996,7 @@ impl PeerManager {
                                         fate: d.fate,
                                         dst: d.dst,
                                         bytes: d.bytes.clone(),
+                                        df_clear: d.df_clear,
                                     });
                                 }
                             }
@@ -5140,6 +5155,8 @@ impl PeerManager {
             let new_state = match old_state {
                 PeerSessionState::Established(mut epochs) => {
                     epochs.retire_previous_if_due(now_ms);
+                    log_blackhole_fallback(epochs.current_mut());
+                    self.set_path_mtu_checks(i, relay, epochs.current_mut());
                     self.drive_rekey_schedule(i, relay, &mut epochs, now_ms);
                     if let Some(pkts) = epochs.current_mut().tick(now_ms) {
                         if relay {
@@ -5214,6 +5231,7 @@ impl PeerManager {
                                     fate: 0,
                                     dst: handshaking.target,
                                     bytes: pkt,
+                                    df_clear: true,
                                 });
                             }
                         }
@@ -5314,6 +5332,7 @@ impl PeerManager {
                             fate: 0,
                             dst: endpoint,
                             bytes,
+                            df_clear: false,
                         });
                     } else {
                         let b_idx =
@@ -5325,6 +5344,7 @@ impl PeerManager {
                             fate,
                             dst: endpoint,
                             bytes: vec![yip_obf::JUNK_TYPE],
+                            df_clear: false,
                         });
                     }
                 }
@@ -5356,6 +5376,7 @@ impl PeerManager {
                                 fate: 0,
                                 dst: endpoint,
                                 bytes: junk,
+                                df_clear: false,
                             });
                         } else {
                             let key = self.obf_key_for_egress(endpoint, yip_obf::JUNK_TYPE);
@@ -5369,6 +5390,7 @@ impl PeerManager {
                                         dst: endpoint,
                                         bytes: masked,
                                         fate: 0,
+                                        df_clear: false,
                                     };
                                     Self::queue_scheduled(
                                         &mut self.scheduled_egress,
@@ -5523,6 +5545,7 @@ pub(super) fn copy_into_reusable_egress(target: &mut Vec<EgressDatagram>, src: &
         if i < target.len() {
             target[i].fate = s.fate;
             target[i].dst = s.dst;
+            target[i].df_clear = s.df_clear;
             target[i].bytes.clear();
             target[i].bytes.extend_from_slice(&s.bytes);
         } else {
@@ -5530,6 +5553,7 @@ pub(super) fn copy_into_reusable_egress(target: &mut Vec<EgressDatagram>, src: &
                 fate: s.fate,
                 dst: s.dst,
                 bytes: s.bytes.clone(),
+                df_clear: s.df_clear,
             });
         }
     }
@@ -5673,6 +5697,51 @@ pub(crate) fn is_link_scoped_dst(dst: std::net::IpAddr) -> bool {
             let o = a.octets();
             a.is_link_local() || (o[0] == 224 && o[1] == 0 && o[2] == 0) || a.is_broadcast()
         }
+    }
+}
+
+impl PeerManager {
+    /// Tell a session which MTU checks apply to its path (#536, #538): the
+    /// black-hole check on the raw path only; the local interface MTU on
+    /// raw and relay paths, through a relay counting the `RelaySend` header
+    /// against the interface toward the relay server.
+    fn set_path_mtu_checks(&mut self, i: usize, relay: bool, dp: &mut crate::dataplane::DataPlane) {
+        dp.set_blackhole_check(self.blackhole_check && !relay);
+        let via = if relay {
+            self.relay_wrap(i, Vec::new())
+                .map(|d| (d.dst, relay::RELAY_SEND_OVERHEAD))
+        } else {
+            None
+        };
+        dp.set_local_mtu_check(self.blackhole_check, via);
+    }
+}
+
+/// Log the session's MTU black-hole fallback, if one happened since the last
+/// tick (#536).
+fn log_blackhole_fallback(dp: &mut crate::dataplane::DataPlane) {
+    let Some(f) = dp.take_blackhole_note() else {
+        return;
+    };
+    if f.df_clear {
+        eprintln!(
+            "yipd: path toward {} has a hop narrower than the floor: {}-byte probes \
+             pass only with DF clear; sending to it with DF clear (routers fragment), \
+             symbol size {} -> {}",
+            f.peer, f.passed_len, f.from, f.to
+        );
+    } else if let Some(mtu) = f.local_mtu {
+        eprintln!(
+            "yipd: local interface MTU {mtu} toward {}: {}-byte datagrams cannot leave; \
+             symbol size {} -> {}",
+            f.peer, f.lost_len, f.from, f.to
+        );
+    } else {
+        eprintln!(
+            "yipd: MTU black hole toward {}: {}-byte probes lost, {}-byte probes through; \
+             symbol size {} -> {}",
+            f.peer, f.lost_len, f.passed_len, f.from, f.to
+        );
     }
 }
 

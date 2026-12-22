@@ -2545,6 +2545,7 @@ mod tests {
             fate: 0,
             dst,
             bytes: vec![crate::handshake::PacketType::Data as u8, 0],
+            df_clear: false,
         }
     }
 
@@ -3369,6 +3370,7 @@ mod tests {
             fate: 0,
             dst,
             bytes: bytes.to_vec(),
+            df_clear: false,
         }
     }
 

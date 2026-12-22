@@ -487,6 +487,7 @@ impl MockRdv {
             fate: 0,
             dst: self.server,
             bytes,
+            df_clear: false,
         }
     }
 }

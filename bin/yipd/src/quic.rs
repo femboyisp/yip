@@ -1561,6 +1561,7 @@ mod tests {
                 fate: 0,
                 dst: pair.server_addr,
                 bytes: vec![b; 500],
+                df_clear: false,
             })
             .collect();
         let mut out = Vec::new();

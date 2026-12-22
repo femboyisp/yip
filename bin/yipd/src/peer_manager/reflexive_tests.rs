@@ -30,6 +30,28 @@ fn node_with_pq_cert(
     roots: &[(&Node, ())],
     pq_cert: bool,
 ) -> Node {
+    node_with_cert(seed, ep, own_eps, roots, false, |kp, cert| {
+        if pq_cert {
+            let (ek, _) =
+                yip_crypto::derive_pq_keypair(&kp.private, yip_crypto::PqKemAlgorithm::default());
+            cert.tags.push((
+                yip_membership::cert::TAG_PQ_ENCAPS_KEY,
+                ek.as_bytes().to_vec(),
+            ));
+        }
+    })
+}
+
+/// Like [`node`], with its cert changed by `edit` (and signed again); with
+/// `self_root`, the node is in its own root set too.
+fn node_with_cert(
+    seed: u8,
+    ep: &str,
+    own_eps: Vec<SocketAddr>,
+    roots: &[(&Node, ())],
+    self_root: bool,
+    edit: impl FnOnce(&Keypair, &mut Cert),
+) -> Node {
     let kp = generate_keypair();
     let ep: SocketAddr = ep.parse().unwrap();
     let ca = test_ca();
@@ -39,20 +61,17 @@ fn node_with_pq_cert(
         .unwrap()
         .insert(kp.public, (kp.private, [seed; 32]));
     let mut cert = mk_cert(&ca, kp.public, sign.verifying_key().to_bytes());
-    if pq_cert {
-        let (ek, _) =
-            yip_crypto::derive_pq_keypair(&kp.private, yip_crypto::PqKemAlgorithm::default());
-        cert.tags.push((
-            yip_membership::cert::TAG_PQ_ENCAPS_KEY,
-            ek.as_bytes().to_vec(),
-        ));
-        cert.ca_sig = ca
-            .sign(&yip_membership::cert::cert_signing_body(&cert))
-            .to_bytes();
+    edit(&kp, &mut cert);
+    cert.ca_sig = ca
+        .sign(&yip_membership::cert::cert_signing_body(&cert))
+        .to_bytes();
+    let mut roots: Vec<_> = roots.iter().map(|(n, ())| (n.kp.public, n.ep)).collect();
+    if self_root {
+        roots.push((kp.public, ep));
     }
     let roots = RootSet {
         pq_keys: Default::default(),
-        roots: roots.iter().map(|(n, ())| (n.kp.public, n.ep)).collect(),
+        roots,
         version: 0,
         ca_sig: [0u8; 64],
     };
@@ -704,7 +723,7 @@ fn learn_address_is_configurable_and_on_by_default() {
     assert!(!pm.learn_address);
 }
 
-/// With two or more roots, members alone cannot make an address agreed:
+/// With a root in the mesh, members alone cannot make an address agreed:
 /// one reporter must be a root. A root and an admitted member do.
 #[test]
 fn an_admitted_members_report_counts_next_to_a_roots() {
@@ -733,6 +752,64 @@ fn an_admitted_members_report_counts_next_to_a_roots() {
     assert_eq!(own_endpoints(&a).0, vec![], "but no root reported it");
     assert!(dial(&mut a, &mut r1, A_NAT, 0));
     assert_eq!(own_endpoints(&a).0, vec![nat()]);
+}
+
+/// With one root, two members agreeing still publish nothing (two
+/// colluding members cannot plant an address); the root and one member do.
+#[test]
+fn with_one_root_two_members_alone_publish_nothing() {
+    let mut r1 = node(
+        11,
+        "203.0.113.1:443",
+        vec!["203.0.113.1:443".parse().unwrap()],
+        &[],
+    );
+    let mut a = node(13, "192.168.1.2:443", Vec::new(), &[(&r1, ())]);
+    let mut b = node(
+        16,
+        "203.0.113.6:443",
+        vec!["203.0.113.6:443".parse().unwrap()],
+        &[],
+    );
+    let mut c = node(
+        17,
+        "203.0.113.7:443",
+        vec!["203.0.113.7:443".parse().unwrap()],
+        &[],
+    );
+    a.pm.admit_member(b.kp.public, vec![b.ep], 0);
+    a.pm.admit_member(c.kp.public, vec![c.ep], 0);
+    assert!(dial(&mut a, &mut b, A_NAT, 0));
+    assert!(dial(&mut a, &mut c, A_NAT, 0));
+    assert_eq!(a.pm.reflexive.observers(), 2);
+    assert_eq!(own_endpoints(&a).0, vec![], "two members, one root");
+    assert!(dial(&mut a, &mut r1, A_NAT, 0));
+    assert_eq!(own_endpoints(&a).0, vec![nat()], "the root agrees");
+}
+
+/// A node in its own root set never hears its own report: the mesh's only
+/// root, behind NAT, still learns its address from two members.
+#[test]
+fn the_only_root_learns_its_address_from_members() {
+    let mut r = node_with_cert(18, "192.168.1.3:443", Vec::new(), &[], true, |_, _| {});
+    let mut b = node(
+        19,
+        "203.0.113.9:443",
+        vec!["203.0.113.9:443".parse().unwrap()],
+        &[],
+    );
+    let mut c = node(
+        20,
+        "203.0.113.10:443",
+        vec!["203.0.113.10:443".parse().unwrap()],
+        &[],
+    );
+    assert_eq!(r.pm.membership.as_ref().unwrap().roots().len(), 1);
+    r.pm.admit_member(b.kp.public, vec![b.ep], 0);
+    r.pm.admit_member(c.kp.public, vec![c.ep], 0);
+    assert!(dial(&mut r, &mut b, A_NAT, 0));
+    assert!(dial(&mut r, &mut c, A_NAT, 0));
+    assert_eq!(own_endpoints(&r).0, vec![nat()]);
 }
 
 #[test]
@@ -1076,5 +1153,150 @@ fn the_new_owner_of_a_mesh_ipv4_gets_its_route_when_its_cert_arrives() {
     assert_eq!(
         a.pm.route_table_v4.cert_routes_for(&r1.kp.public),
         vec![(v4, 32)]
+    );
+}
+
+// ── Every handshake path filters a superseded cert's mesh IPv4 ──────────
+
+const CLAIMED_V4: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 9);
+
+/// Observer `a` (with a mock relay) and member `m`, whose cert (issued at
+/// 150) claims [`CLAIMED_V4`]. `a`'s directory holds `m`'s record and a
+/// rival record claiming the same address, issued at `rival_not_before`:
+/// before 150 `m` owns the address, after it `m`'s cert is superseded.
+fn claimed_v4_pair(rival_not_before: u64) -> (Node, Node) {
+    let mut a = node(
+        41,
+        "203.0.113.41:443",
+        vec!["203.0.113.41:443".parse().unwrap()],
+        &[],
+    );
+    a.pm.add_relay(
+        mock_server().to_string(),
+        Box::new(MockRdv {
+            server: mock_server(),
+            sent: Default::default(),
+        }),
+    );
+    let m = node_with_cert(
+        42,
+        "203.0.113.42:443",
+        vec!["203.0.113.42:443".parse().unwrap()],
+        &[],
+        false,
+        |_, cert| {
+            cert.not_before = 150;
+            cert.set_node_ipv4(CLAIMED_V4, 24);
+        },
+    );
+    let m_record = own_record(&m);
+    let dir = a.pm.membership.as_mut().unwrap();
+    assert!(dir.ingest_record(m_record, now_secs()));
+    assert!(dir.ingest_record(
+        v4_record([43u8; 32], 43, CLAIMED_V4, rival_not_before),
+        now_secs()
+    ));
+    a.pm.admit_member(m.kp.public, vec![m.ep], 0);
+    (a, m)
+}
+
+fn own_record(n: &Node) -> yip_membership::Record {
+    let m = n.pm.membership.as_ref().unwrap();
+    m.record_for(&n.kp.public).unwrap().clone()
+}
+
+/// Whether `a` routes [`CLAIMED_V4`] to `m`.
+fn routes_claimed_v4(a: &Node, m: &Node) -> bool {
+    a.pm.route_table_v4.lookup(CLAIMED_V4) == Some(m.kp.public)
+}
+
+/// `a` and `m` establish directly, `a`'s routes to `m` are cleared (so
+/// only the rekey can bring them back), and `a` rekeys. Returns whether
+/// the rekey routed [`CLAIMED_V4`] to `m`.
+fn rekey_routes_claimed_v4(rival_not_before: u64) -> bool {
+    let (mut a, mut m) = claimed_v4_pair(rival_not_before);
+    assert!(dial(&mut a, &mut m, "203.0.113.41:443", 0));
+    a.pm.route_table_v4.remove_peer(&m.kp.public);
+    assert!(!routes_claimed_v4(&a, &m));
+    let hex: String = m.kp.public.iter().map(|b| format!("{b:02x}")).collect();
+    a.pm.tick_egress.clear();
+    a.pm.trigger_rekey(&hex, 1_000).expect("a rekeys");
+    let init = std::mem::take(&mut a.pm.tick_egress);
+    assert!(!init.is_empty());
+    let mut resp = Vec::new();
+    for d in init {
+        resp = resp_bytes(&m.pm.on_udp(a.ep, &d.bytes, 1_000));
+    }
+    let resp = resp.first().expect("m answers the rekey").clone();
+    let _ = a.pm.on_udp(m.ep, &resp, 1_000);
+    let i = a.pm.index_of_pubkey(&m.kp.public).unwrap();
+    let PeerSessionState::Established(ref epochs) = a.pm.peers[i].state else {
+        panic!("a stays established");
+    };
+    assert!(epochs.rekey.is_none(), "the rekey completed");
+    routes_claimed_v4(&a, &m)
+}
+
+#[test]
+fn a_rekey_routes_a_mesh_ipv4_only_for_its_owner() {
+    assert!(rekey_routes_claimed_v4(100), "m owns the address");
+    assert!(!rekey_routes_claimed_v4(200), "m's cert is superseded");
+}
+
+/// `m` reaches `a` only through the relay: `a` answers `m`'s relayed Init
+/// as the responder. Returns whether that routed [`CLAIMED_V4`] to `m`.
+fn relayed_init_routes_claimed_v4(rival_not_before: u64) -> bool {
+    let (mut a, mut m) = claimed_v4_pair(rival_not_before);
+    m.pm.admit_member(a.kp.public, vec![a.ep], 0);
+    let i = m.pm.index_of_pubkey(&a.kp.public).unwrap();
+    let init = m.pm.begin_handshake(i, a.ep, false, 0).unwrap();
+    let mut out = None;
+    for d in init {
+        out = Some(has_relayed_handshake_resp(&a.pm.on_udp(
+            mock_server(),
+            &relay_deliver(&m.kp, d.bytes),
+            0,
+        )));
+    }
+    assert_eq!(out, Some(true), "a answers through the relay");
+    let j = a.pm.index_of_pubkey(&m.kp.public).unwrap();
+    assert!(established_tag(&a.pm, j).is_some());
+    assert!(a.pm.peers[j].relay);
+    routes_claimed_v4(&a, &m)
+}
+
+#[test]
+fn a_relayed_init_routes_a_mesh_ipv4_only_for_its_owner() {
+    assert!(relayed_init_routes_claimed_v4(100), "m owns the address");
+    assert!(
+        !relayed_init_routes_claimed_v4(200),
+        "m's cert is superseded"
+    );
+}
+
+/// `a` dials `m`, whose response comes back through the relay: `a`
+/// completes as the initiator. Returns whether that routed
+/// [`CLAIMED_V4`] to `m`.
+fn relayed_resp_routes_claimed_v4(rival_not_before: u64) -> bool {
+    let (mut a, mut m) = claimed_v4_pair(rival_not_before);
+    let i = a.pm.index_of_pubkey(&m.kp.public).unwrap();
+    let init = a.pm.begin_handshake(i, m.ep, false, 0).unwrap();
+    let mut resp = Vec::new();
+    for d in init {
+        resp = resp_bytes(&m.pm.on_udp(a.ep, &d.bytes, 0));
+    }
+    let resp = resp.first().expect("m answers").clone();
+    let _ = a.pm.on_udp(mock_server(), &relay_deliver(&m.kp, resp), 0);
+    assert!(established_tag(&a.pm, i).is_some());
+    assert!(a.pm.peers[i].relay);
+    routes_claimed_v4(&a, &m)
+}
+
+#[test]
+fn a_relayed_resp_routes_a_mesh_ipv4_only_for_its_owner() {
+    assert!(relayed_resp_routes_claimed_v4(100), "m owns the address");
+    assert!(
+        !relayed_resp_routes_claimed_v4(200),
+        "m's cert is superseded"
     );
 }

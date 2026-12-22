@@ -2899,6 +2899,7 @@ fn copy_into_reusable_egress_preserves_capacity() {
         fate: 0,
         dst: "127.0.0.1:1000".parse().unwrap(),
         bytes: Vec::with_capacity(2048),
+        df_clear: false,
     };
     dg0.bytes.extend_from_slice(b"first datagram content");
     target.push(dg0);
@@ -2909,6 +2910,7 @@ fn copy_into_reusable_egress_preserves_capacity() {
         fate: 1,
         dst: "127.0.0.1:2000".parse().unwrap(),
         bytes: b"updated datagram content".to_vec(),
+        df_clear: false,
     }];
 
     copy_into_reusable_egress(&mut target, &src);
@@ -3288,6 +3290,7 @@ fn micro_jitter_queue_overrun_flushes_oldest_without_loss() {
             fate: 0,
             dst: ep,
             bytes: vec![i as u8, (i >> 8) as u8],
+            df_clear: false,
         };
         let deliver_after_ms = now_ms + 10;
         if pm.scheduled_egress.len() >= super::MAX_JITTER_QUEUE {
@@ -3831,6 +3834,7 @@ fn test_peer_manager_dispatch_trait_methods() {
         fate: 0,
         dst: ep,
         bytes: vec![0x99; 32],
+        df_clear: false,
     };
     pm.queue_scheduled_egress(scheduled_dg, deliver_after, &mut out);
 
@@ -3864,6 +3868,7 @@ fn test_queue_scheduled_overrun_pop() {
         fate: 0,
         dst: ep,
         bytes: vec![1, 2, 3],
+        df_clear: false,
     };
 
     // Fill queue to MAX_JITTER_QUEUE (1024 elements)
@@ -3874,6 +3879,7 @@ fn test_queue_scheduled_overrun_pop() {
                 fate: 0,
                 dst: ep,
                 bytes: vec![(i & 0xFF) as u8],
+                df_clear: false,
             },
         });
     }
@@ -3897,6 +3903,7 @@ fn test_queue_scheduled_overrun_pop() {
                 fate: 0,
                 dst: ep,
                 bytes: vec![i as u8],
+                df_clear: false,
             },
         });
     }
@@ -3904,6 +3911,7 @@ fn test_queue_scheduled_overrun_pop() {
         fate: 0,
         dst: ep,
         bytes: vec![99],
+        df_clear: false,
     };
     // >= condition: 5 >= 1024 is false -> small_out remains empty.
     // Mutated < condition: 5 < 1024 is true -> would pop!
@@ -5998,16 +6006,19 @@ fn jitter_helpers_schedule_data_and_steered_data_but_not_handshake() {
                 fate: 0,
                 dst: ep,
                 bytes: vec![crate::handshake::PacketType::Data as u8, 1, 2, 3],
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: ep,
                 bytes: vec![crate::handshake::PacketType::SteeredData as u8, 1, 2, 3],
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: ep,
                 bytes: vec![crate::handshake::PacketType::HandshakeInit as u8, 1, 2, 3],
+                df_clear: false,
             },
         ];
         pm.jitter_unobfuscated_egress(&mut dgs, now);
@@ -6045,6 +6056,7 @@ fn jitter_helpers_schedule_data_and_steered_data_but_not_handshake() {
             fate: 0,
             dst: ep,
             bytes: vec![crate::handshake::PacketType::SteeredData as u8, 1, 2, 3],
+            df_clear: false,
         }];
         pm.obf_egress_with_jitter(&mut dgs, now);
         if dgs.is_empty() && !pm.scheduled_egress.is_empty() {
@@ -6340,6 +6352,7 @@ fn prepare_outbound_batch_guards_and_counters() {
             fate: 0,
             dst: ep,
             bytes: vec![2, 1, 2],
+            df_clear: false,
         },
     });
     Dispatch::prepare_outbound_batch(&mut pm, &mut b1, 206);
@@ -6387,7 +6400,7 @@ fn install_shard_epoch_replicates_cert_routes_v4_to_worker_shard() {
     let (mut shard0, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], 1_000);
     let peer_pk = shard0.peers[0].pubkey;
     let route = (std::net::Ipv4Addr::new(10, 42, 0, 2), 32);
-    shard0.route_table_v4.set_cert_routes(peer_pk, vec![route]);
+    shard0.install_owned_v4_routes(peer_pk, vec![route]);
     assert_eq!(shard0.route_table_v4.cert_routes_for(&peer_pk), vec![route]);
 
     // Build a SessionEpochMsg carrying cert_routes_v4 and install it on a worker shard.
@@ -8840,4 +8853,43 @@ fn peer_stats_cert_status_comes_from_membership() {
         "CA invalid",
         "no certificate on record"
     );
+}
+
+/// The current session of peer 0.
+fn dp0(pm: &mut PeerManager) -> &mut crate::dataplane::DataPlane {
+    match &mut pm.peers[0].state {
+        PeerSessionState::Established(e) => e.current_mut(),
+        _ => panic!("established"),
+    }
+}
+
+/// Each tick tells a session which MTU checks its path takes (#536, #538):
+/// both on a direct path; only the local one, toward the relay server and
+/// counting the wrap, through a relay; neither once turned off (QUIC). A
+/// fallback the session noted is taken (and logged) on the tick.
+#[test]
+fn tick_sets_each_sessions_mtu_checks() {
+    use crate::dataplane::BlackholeFallback;
+    let (mut pm, _tag, ep) = pm_with_established_peer([1; 32], [2; 32], u64::MAX);
+    dp0(&mut pm).set_blackhole_note(BlackholeFallback {
+        peer: ep,
+        from: 1448,
+        to: 1120,
+        lost_len: 1452,
+        passed_len: 1156,
+        local_mtu: None,
+        df_clear: false,
+    });
+    let _ = pm.tick(1_000_000);
+    assert_eq!(dp0(&mut pm).mtu_checks(), (true, true, None));
+    assert!(dp0(&mut pm).take_blackhole_note().is_none(), "taken");
+    pm.set_blackhole_check(false);
+    let _ = pm.tick(2_000_000);
+    assert_eq!(dp0(&mut pm).mtu_checks(), (false, false, None));
+
+    let (mut pm, _local, _peer, _tag) = established_relay_pm(u64::MAX);
+    let _ = pm.tick(1_000_000);
+    let (bh, local, via) = dp0(&mut pm).mtu_checks();
+    assert!(!bh && local, "relay: the local check only");
+    assert_eq!(via, Some((mock_server(), relay::RELAY_SEND_OVERHEAD)));
 }
