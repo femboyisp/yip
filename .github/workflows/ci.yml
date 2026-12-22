@@ -167,6 +167,7 @@ jobs:
           miri 5 --package yip-transport --lib counter_map::
           miri 30 --package yip-transport --lib -- gf256:: feedback:: reorder:: classify:: fec::tests::test_is_seen_and_mark_seen_bounds fec::tests::duplicate_index_is_deduped_not_double_counted
           miri 70 --package yip-io --lib af_xdp::
+          miri 1 --package yip-io --lib gso::tests::udp_segment_cmsg
         env:
           MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-disable-isolation"
 
